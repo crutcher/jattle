@@ -9,7 +9,7 @@ use crate::kinds::code;
 use crate::classes::{is_operator, Prec};
 use crate::stream::{
     bump, bump_as, bump_invisible, bump_trivia, diagnose, diagnose_between, diagnose_next, diagnose_since, diagnose_space, emit, emit_error, give, invisible_error, is_trivia,
-    glue_two, node_at, peek_token, position, quiet_error, reset_node, same, split_last, Ahead, Cat, Ctx, Dotted, Mark, State,
+    glue_two, node_at, peek_token, position, quiet_error, reset_node, same, split_last, Ahead, Brackets, Cat, Ctx, Dotted, Mark, State,
 };
 use crate::tree::Head;
 use crate::token::{Kind, Token};
@@ -65,6 +65,24 @@ pub struct CallState {
     pub has_misplaced_at: bool,
     pub misplaced_a: usize,
     pub misplaced_b: usize,
+}
+
+/// `parse_brackets`'s state: its closer, rule and `generator_is_last`, where the current `parameters`
+/// began (if `has_start`), its counts (up to 2), and whether the last item was a generator. The places
+/// of the `parameters` so far are passed beside it.
+#[derive(Clone, Copy)]
+pub struct BracketsState {
+    pub closer: Kind,
+    pub after: After,
+    pub gen_last: bool,
+    pub has_start: bool,
+    pub start: Mark,
+    pub items: usize,
+    pub semis: usize,
+    pub commas: bool,
+    pub splat: bool,
+    pub trailing: bool,
+    pub generated: bool,
 }
 
 /// The parse functions that others take as their `down`, as JuliaSyntax passes functions.
@@ -1885,6 +1903,273 @@ pub fn atom_plain(d: usize, check: bool, has: bool, mark: Mark, dt: Dotted, ctx:
     }
 }
 
+/// What is behind is a `where`.
+pub fn behind_where(src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.behind_where (m.model src.now tokens.now s.now) }
+{
+    match behind(src, tokens, s) {
+        None => false,
+        Some(h) => same_head(h, Head::Token(Kind::KwWhere)),
+    }
+}
+
+/// What is behind is a splat.
+pub fn behind_splat(src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.behind_splat (m.model src.now tokens.now s.now) }
+{
+    match behind(src, tokens, s) {
+        None => false,
+        Some(h) => same_head(h, Head::Token(Kind::DotDotDot)),
+    }
+}
+
+/// `(...) ->`: an anonymous function's arguments.
+pub fn arrow_after(has: bool, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.arrow_after has (m.model src.now tokens.now s.now) }
+{
+    same(peek_token(2, true, src, tokens, s).kind, Kind::Arrow) && !behind_where(src, tokens, s) && !has
+}
+
+/// `parse_paren`'s rule.
+pub fn paren_rule(has: bool, initial_semi: bool, commas: bool, splat: bool, semis: usize, items: usize, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.paren_rule has initial_semi commas splat semis items (m.model src.now tokens.now s.now) }
+{
+    if commas || (splat && 1 <= semis) || (initial_semi && (semis == 1 || 1 <= items)) {
+        return true;
+    }
+    arrow_after(has, src, tokens, s)
+}
+
+/// `parse_function_signature`'s rule.
+pub fn function_rule(commas: bool, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.function_rule commas (m.model src.now tokens.now s.now) }
+{
+    let k2 = peek_token(2, true, src, tokens, s).kind;
+    (!(same(k2, Kind::LParen) || same(k2, Kind::Dot)) && !was_eventually_call(src, tokens, s)) || commas
+}
+
+/// The rule of `parse_unary` before `(`.
+pub fn unary_rule(initial_semi: bool, commas: bool, splat: bool, semis: usize, items: usize) -> bool
+    ensures { result ≡ spec.unary_rule initial_semi commas splat semis items }
+{
+    commas || splat || (initial_semi && 1 <= items) || (initial_semi && semis == 1) || (semis == 0 && items == 0)
+}
+
+/// The callers' rules for `needs_parameters`.
+pub fn after_rule(after: After, commas: bool, splat: bool, semis: usize, items: usize, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.after_rule after commas splat semis items (m.model src.now tokens.now s.now) }
+{
+    match after {
+        After::AfterCall => true,
+        After::AfterVect => true,
+        After::AfterParen(has, initial_semi) => paren_rule(has, initial_semi, commas, splat, semis, items, src, tokens, s),
+        After::AfterInterp => false,
+        After::AfterFunction => function_rule(commas, src, tokens, s),
+        After::AfterUnary(initial_semi) => unary_rule(initial_semi, commas, splat, semis, items),
+    }
+}
+
+/// A count that only matters up to 2.
+pub fn count_up(n: usize) -> usize
+    ensures { result ≡ spec.count_up n }
+{
+    if 2 <= n { 2 } else { n + 1 }
+}
+
+/// Whether the `parameters` after the last `;` has anything in it.
+pub fn params_open(st: BracketsState, src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.params_open st (m.model src.now tokens.now s.now) }
+{
+    st.has_start && !(st.start.count == s.out.len() && st.start.byte == s.byte)
+}
+
+/// `(` or `.` after the brackets.
+pub fn call_after(src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.call_after (m.model src.now tokens.now s.now) }
+{
+    let k2 = peek_token(2, true, src, tokens, s).kind;
+    same(k2, Kind::LParen) || same(k2, Kind::Dot)
+}
+
+/// What `parse_brackets` found, for its callers.
+pub fn brackets_found(st: BracketsState, needs: bool, parse_call: bool) -> Brackets
+    ensures { result ≡ spec.brackets_found st needs parse_call }
+{
+    Brackets { commas: st.commas, splat: st.splat, semis: st.semis, items: st.items, needs: needs,
+               trailing: st.trailing, parse_call: parse_call }
+}
+
+/// An item's state.
+pub fn item_state(st: BracketsState, src: &[u8], tokens: &[Token], s: &State) -> BracketsState
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.item_state st (m.model src.now tokens.now s.now) }
+{
+    let splat = if st.items == 0 { behind_splat(src, tokens, s) } else { st.splat };
+    let generated = same(peek_token(1, true, src, tokens, s).kind, Kind::KwFor);
+    BracketsState { closer: st.closer, after: st.after, gen_last: st.gen_last, has_start: st.has_start, start: st.start, items: count_up(st.items), semis: st.semis, commas: st.commas, splat: splat, trailing: false, generated: generated }
+}
+
+/// After `,` in brackets.
+pub fn with_commas(st: BracketsState) -> BracketsState
+    ensures { result ≡ record st { commas = true; trailing = true } }
+{
+    BracketsState { closer: st.closer, after: st.after, gen_last: st.gen_last, has_start: st.has_start, start: st.start, items: st.items, semis: st.semis, commas: true, splat: st.splat, trailing: true, generated: st.generated }
+}
+
+/// Brackets that end without their closer.
+pub fn without_trailing(st: BracketsState) -> BracketsState
+    ensures { result ≡ record st { trailing = false } }
+{
+    BracketsState { closer: st.closer, after: st.after, gen_last: st.gen_last, has_start: st.has_start, start: st.start, items: st.items, semis: st.semis, commas: st.commas, splat: st.splat, trailing: false, generated: st.generated }
+}
+
+/// `parse_brackets`'s state at its start.
+pub fn brackets_start(closer: Kind, after: After, gen_last: bool) -> BracketsState
+    ensures { result ≡ spec.brackets_start closer after gen_last }
+{
+    BracketsState { closer: closer, after: after, gen_last: gen_last, has_start: false, start: Mark { byte: 0, count: 0 },
+                    items: 0, semis: 0, commas: false, splat: false, trailing: false, generated: false }
+}
+
+/// The context of `parse_brackets` and `parse_paren`.
+pub fn bracket_ctx(ctx: Ctx) -> Ctx
+    ensures { result ≡ spec.bracket_ctx ctx }
+{
+    Ctx { range_colon_enabled: true, space_sensitive: false, for_generator: ctx.for_generator,
+          end_symbol: ctx.end_symbol, whitespace_newline: true, where_enabled: true }
+}
+
+/// The context with `for` as a generator.
+pub fn with_for_generator(ctx: Ctx) -> Ctx
+    ensures { result ≡ record ctx { for_generator = true } }
+{
+    Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive, for_generator: true,
+          end_symbol: ctx.end_symbol, whitespace_newline: ctx.whitespace_newline, where_enabled: ctx.where_enabled }
+}
+
+/// Each `parameters` node so far, from its tombstone.
+pub fn reset_params(params: &[usize], src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.reset_params params.now (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    for &p in params {
+        reset_node(p, Some(Head::Parameters), None, src, tokens, s);
+    }
+}
+
+/// Skipping to a closer that is not `,` or `;`.
+pub fn skip_to_closer(ctx: Ctx, fuel: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.skip_to_closer ctx fuel (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mut f = fuel;
+    while f > 0 {
+        let k = peek_k(ctx, src, tokens, s);
+        if is_closing_token(ctx, k) && !(same(k, Kind::Comma) || same(k, Kind::Semicolon)) {
+            return;
+        }
+        bump_c(0, ctx, src, tokens, s);
+        f -= 1;
+    }
+}
+
+pub fn close_params(st: BracketsState, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.close_params st (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if params_open(st, src, tokens, s) {
+        emit(st.start, Head::Tombstone, 0, src, tokens, s);
+    }
+}
+
+pub fn missing_closer(closing: Kind, hint: Vec<u8>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.missing_closer closing hint ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mark = position(src, tokens, s);
+    diagnose_between(mark, mark, false, join(bytes_of(b"Expected `"), join(kind_text(closing), join(bytes_of(b"`"), hint))), src, tokens, s);
+    let left = if s.next <= tokens.len() { tokens.len() - s.next } else { 0 };
+    skip_to_closer(ctx, left, src, tokens, s);
+    emit(mark, Head::Error, 1, src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), closing) {
+        bump_c(1, ctx, src, tokens, s);
+    }
+}
+
+pub fn bump_closing_token(closing: Kind, hint: Vec<u8>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_closing_token closing hint ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if same(peek_k(ctx, src, tokens, s), closing) {
+        bump_trivia(true, src, tokens, s);
+        bump_c(1, ctx, src, tokens, s);
+    } else {
+        missing_closer(closing, hint, ctx, src, tokens, s);
+    }
+}
+
+/// The end of `parse_brackets`: the last `parameters`, the caller's rule, and the closer.
+pub fn brackets_end(st: BracketsState, params: &mut Vec<usize>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.brackets_end st params.old ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let open = params_open(st, src, tokens, s);
+    close_params(st, src, tokens, s);
+    if open {
+        params.push(s.out.len());
+    }
+    let needs = after_rule(st.after, st.commas, st.splat, st.semis, st.items, src, tokens, s);
+    let parse_call = call_after(src, tokens, s);
+    if needs {
+        reset_params(params, src, tokens, s);
+    }
+    bump_closing_token(st.closer, bytes_of(b" or `,`"), ctx, src, tokens, s);
+    s.brackets = brackets_found(st, needs, parse_call);
+}
+
+/// `;` in brackets: the `parameters` before it ends, and another begins.
+pub fn semi_step(st: BracketsState, params: &mut Vec<usize>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> BracketsState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ spec.semi_state st (m.model src.now tokens.now s.old) }
+    ensures { params.new ≡ spec.semi_params st params.old (m.model src.now tokens.now s.old) }
+    ensures { m.model src.now tokens.now s.new ≡ spec.semi_stream st ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if st.has_start {
+        emit(st.start, Head::Tombstone, 0, src, tokens, s);
+        params.push(s.out.len());
+    }
+    let start = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    bump_trivia(true, src, tokens, s);
+    BracketsState { closer: st.closer, after: st.after, gen_last: st.gen_last, has_start: true, start: start, items: st.items, semis: count_up(st.semis), commas: st.commas, splat: st.splat, trailing: st.trailing, generated: st.generated }
+}
+
+pub fn bracket_item(d: usize, st: BracketsState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> BracketsState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.bracket_item (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.bracket_item (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mark = position(src, tokens, s);
+    parse_eq_star(d, ctx, src, tokens, s);
+    let st1 = item_state(st, src, tokens, s);
+    if same(peek_token(1, true, src, tokens, s).kind, Kind::KwFor) {
+        parse_generator(d, mark, ctx, src, tokens, s);
+    }
+    st1
+}
+
 // ---- The parse functions
 
 /// `parse_toplevel_from`
@@ -3036,7 +3321,55 @@ pub fn parse_brackets(d: usize, a0: Kind, a1: After, a2: bool, ctx: Ctx, src: &[
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let st = brackets_start(a0, a1, a2);
+    parse_brackets_loop(d - 1, st, Vec::new(), bracket_ctx(ctx), src, tokens, s);
+}
+
+/// `parse_brackets`'s loop.
+pub fn parse_brackets_loop(d: usize, a0: BracketsState, a1: Vec<usize>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ m.runs tokens.now d (spec.BracketsLoop a0 a1) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if d == 0 {
+        too_deep(src, tokens, s);
+        return;
+    }
+    let mut st = a0;
+    let mut params = a1;
+    let mut l = tokens.len();
+    'again: loop {
+        let k = peek_k(ctx, src, tokens, s);
+        if same(k, st.closer) {
+            brackets_end(st, &mut params, ctx, src, tokens, s);
+            return;
+        }
+        if same(k, Kind::Semicolon) {
+            st = semi_step(st, &mut params, ctx, src, tokens, s);
+        } else {
+            if is_closing_token(ctx, k) {
+                brackets_end(without_trailing(st), &mut params, ctx, src, tokens, s);
+                return;
+            }
+            st = bracket_item(d - 1, st, ctx, src, tokens, s);
+            if both(st.generated, st.gen_last) {
+                brackets_end(st, &mut params, ctx, src, tokens, s);
+                return;
+            }
+            let k1 = peek_token(1, true, src, tokens, s).kind;
+            if same(k1, Kind::Comma) {
+                st = with_commas(st);
+                bump_c(1, ctx, src, tokens, s);
+            } else if !(same(k1, Kind::Semicolon) || same(k1, st.closer)) {
+                brackets_end(st, &mut params, ctx, src, tokens, s);
+                return;
+            }
+        }
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_call_arglist`
@@ -3049,7 +3382,7 @@ pub fn parse_call_arglist(d: usize, a0: Kind, ctx: Ctx, src: &[u8], tokens: &[To
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    parse_brackets(d - 1, a0, After::AfterCall, false, with_for_generator(ctx), src, tokens, s);
 }
 
 /// `parse_generator`
