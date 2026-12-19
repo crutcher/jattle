@@ -1,0 +1,75 @@
+-- Characters, decoded from UTF-8 as Julia decodes them.
+--
+-- A lead byte takes up to as many continuation bytes as its form asks for, and stops at the first
+-- byte that isn't one. Any other byte is a character on its own. Whether the result is a valid
+-- character is a separate question, so an overlong form or a surrogate is one invalid character of
+-- all its bytes. This is Julia's `read(::IO, Char)`, and `iterate(::String)` agrees with it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.syntax.specs.Bytes use between
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+pub record Decoded : Type 0 where
+  -- How many bytes the character takes, from 1 to 4.
+  pub width : ℕ
+  -- Whether they are a valid UTF-8 encoding.
+  pub valid : Bool
+  -- The code point, where they are valid.
+  pub point : ℕ
+
+abbrev pub decoded : ℕ → Bool → ℕ → Decoded
+decoded width valid point = record { width = width; valid = valid; point = point }
+
+-- A byte of the form `10xxxxxx`, which continues a character.
+abbrev pub is_continuation : ℕ → Bool
+is_continuation b = between 128 191 b
+
+-- How many continuation bytes a lead byte asks for. Zero for ASCII, for a continuation byte and for
+-- `F8` to `FF`.
+abbrev pub wanted : ℕ → ℕ
+wanted c = cond (between 192 223 c) 1 (cond (between 224 239 c) 2 (cond (between 240 247 c) 3 0))
+
+-- The bits of the lead byte that belong to the code point.
+abbrev pub lead_bits : ℕ → ℕ
+lead_bits c = cond (between 192 223 c) (c - 192) (cond (between 224 239 c) (c - 224) (c - 240))
+
+-- How many of the next `n` bytes are continuation bytes, up to the first that isn't.
+abbrev pub continuations : ℕ → List ℕ → ℕ
+continuations zero text = 0
+continuations (suc n) [] = 0
+continuations (suc n) (b ∷ rest) = cond (is_continuation b) (suc (continuations n rest)) 0
+
+-- The code point, from the lead byte's bits and the next `n` continuation bytes.
+abbrev pub accumulate : ℕ → ℕ → List ℕ → ℕ
+accumulate value zero text = value
+accumulate value (suc n) [] = value
+accumulate value (suc n) (b ∷ rest) = accumulate (value * 64 + (b - 128)) n rest
+
+-- The least code point that needs `n` continuation bytes. Less is an overlong form.
+abbrev pub least : ℕ → ℕ
+least n = cond (eqb n 1) 128 (cond (eqb n 2) 2048 65536)
+
+-- A code point that a character may have: not a surrogate, and at most U+10FFFF.
+abbrev pub is_scalar : ℕ → Bool
+is_scalar p = not (between 55296 57343 p) && leb p 1114111
+
+-- The character that starts with the byte `c`, where `rest` follows it.
+abbrev pub decode : ℕ → List ℕ → Decoded
+decode c rest =
+    let n = continuations (wanted c) rest in
+    let point = accumulate (lead_bits c) n rest in
+    cond (ltb c 128) (decoded 1 true c)
+    (cond (eqb (wanted c) 0) (decoded 1 false 0)
+    (decoded (suc n) (eqb n (wanted c) && leb (least n) point && is_scalar point) point))
+
+-- Whether every character of the bytes is valid, where `fuel` is at least their number.
+abbrev pub valid_from : ℕ → List ℕ → Bool
+valid_from zero text = true
+valid_from (suc fuel) [] = true
+valid_from (suc fuel) (c ∷ rest) =
+    let d = decode c rest in d.valid && valid_from fuel (drop (d.width - 1) rest)
+
+abbrev pub valid_text : List ℕ → Bool
+valid_text text = valid_from (length text) text
