@@ -4,7 +4,7 @@
 
 use crate::classes::{is_block_continuation_keyword, is_contextual_keyword, is_keyword, is_number};
 use crate::kinds::code;
-use crate::stream::{diagnose, peek_token, same, Ahead, Ctx, State};
+use crate::stream::{diagnose, is_trivia, node_at, peek_token, same, Ahead, Ctx, State};
 use crate::tree::Head;
 use crate::token::{Kind, Token};
 
@@ -260,6 +260,212 @@ pub fn is_string_macro_suffix(k: Kind) -> bool
     ensures { result ≡ spec.is_string_macro_suffix k }
 {
     same(k, Kind::Identifier) || is_keyword(k) || is_word_operator(k) || is_number(k)
+}
+
+/// Steps back from `at` past `parens` nodes, at most `fuel` of them.
+pub fn past_parens(fuel: usize, at: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.past_parens (m.model src.now tokens.now s.now) fuel at }
+{
+    let mut f = fuel;
+    let mut i = at;
+    while f > 0 {
+        match node_at(i, src, tokens, s) {
+            None => return i,
+            Some(n) => {
+                if !n.leaf && same_head(n.head, Head::Parens) {
+                    i = i.saturating_sub(1);
+                    f -= 1;
+                } else {
+                    return i;
+                }
+            }
+        }
+    }
+    i
+}
+
+/// Steps back from `at` past tombstones and trivia, a whole subtree at a time.
+pub fn past_trivia(fuel: usize, at: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.past_trivia (m.model src.now tokens.now s.now) fuel at }
+{
+    let mut f = fuel;
+    let mut i = at;
+    while f > 0 {
+        match node_at(i, src, tokens, s) {
+            None => return i,
+            Some(n) => {
+                if same_head(n.head, Head::Tombstone) || is_trivia(n) {
+                    i = if n.leaf { i.saturating_sub(1) } else { i.saturating_sub(n.descendants).saturating_sub(1) };
+                    f -= 1;
+                } else {
+                    return i;
+                }
+            }
+        }
+    }
+    i
+}
+
+/// Where `peek_behind_pos` stops.
+pub fn behind_at(skip_parens: bool, fuel: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.behind_at skip_parens fuel (m.model src.now tokens.now s.now) }
+{
+    let start = if skip_parens { past_parens(fuel, s.out.len(), src, tokens, s) } else { s.out.len() };
+    past_trivia(fuel, start, src, tokens, s)
+}
+
+/// `peek_behind(ps).kind`: the head there, or none before the first node.
+pub fn behind(src: &[u8], tokens: &[Token], s: &State) -> Option<Head>
+    ensures { result ≡ spec.behind (m.model src.now tokens.now s.now) }
+{
+    match node_at(behind_at(true, s.out.len(), src, tokens, s), src, tokens, s) {
+        None => None,
+        Some(n) => Some(n.head),
+    }
+}
+
+/// The last child that is neither a tombstone nor trivia, walking back from `i` to just above
+/// `stop`, or 0.
+pub fn latest_real(fuel: usize, from: usize, stop: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.latest_real (m.model src.now tokens.now s.now) fuel from stop }
+{
+    let mut f = fuel;
+    let mut i = from;
+    while f > 0 {
+        if i <= stop {
+            return 0;
+        }
+        match node_at(i, src, tokens, s) {
+            None => return 0,
+            Some(c) => {
+                if same_head(c.head, Head::Tombstone) {
+                    i = i.saturating_sub(1);
+                } else if is_trivia(c) {
+                    i = i.saturating_sub(c.descendants).saturating_sub(1);
+                } else {
+                    return i;
+                }
+                f -= 1;
+            }
+        }
+    }
+    0
+}
+
+/// The same walk, keeping the earliest such child, or `found` if there is none.
+pub fn earliest_real(fuel: usize, from: usize, stop: usize, found: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.earliest_real (m.model src.now tokens.now s.now) fuel from stop found }
+{
+    let mut f = fuel;
+    let mut i = from;
+    let mut best = found;
+    while f > 0 {
+        if i <= stop {
+            return best;
+        }
+        match node_at(i, src, tokens, s) {
+            None => return best,
+            Some(c) => {
+                if same_head(c.head, Head::Tombstone) {
+                    i = i.saturating_sub(1);
+                } else {
+                    if !is_trivia(c) {
+                        best = i;
+                    }
+                    i = i.saturating_sub(c.descendants).saturating_sub(1);
+                }
+                f -= 1;
+            }
+        }
+    }
+    best
+}
+
+/// Walking back over every node under a node: the earliest leaf that isn't trivia, or `found`.
+pub fn earliest_token(fuel: usize, from: usize, stop: usize, found: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.earliest_token (m.model src.now tokens.now s.now) fuel from stop found }
+{
+    let mut f = fuel;
+    let mut i = from;
+    let mut best = found;
+    while f > 0 {
+        if i <= stop {
+            return best;
+        }
+        match node_at(i, src, tokens, s) {
+            None => return best,
+            Some(c) => {
+                if c.leaf && !is_trivia(c) {
+                    best = i;
+                }
+                i = i.saturating_sub(1);
+                f -= 1;
+            }
+        }
+    }
+    best
+}
+
+/// `first_child_position`
+pub fn first_child(at: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.first_child at (m.model src.now tokens.now s.now) }
+{
+    match node_at(at, src, tokens, s) {
+        None => 0,
+        Some(n) => {
+            let from = at.saturating_sub(1);
+            let stop = at.saturating_sub(n.descendants).saturating_sub(1);
+            let token = earliest_token(n.descendants, from, stop, 0, src, tokens, s);
+            earliest_real(n.descendants, from, stop, token, src, tokens, s)
+        }
+    }
+}
+
+/// `last_child_position`
+pub fn last_child(at: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.last_child at (m.model src.now tokens.now s.now) }
+{
+    match node_at(at, src, tokens, s) {
+        None => 0,
+        Some(n) => latest_real(n.descendants, at.saturating_sub(1), at.saturating_sub(n.descendants).saturating_sub(1), src, tokens, s),
+    }
+}
+
+/// `was_eventually_call`'s loop, from the node at `p`.
+pub fn eventually_call(fuel: usize, at: usize, src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.eventually_call (m.model src.now tokens.now s.now) fuel at }
+{
+    let mut f = fuel;
+    let mut p = at;
+    while f > 0 {
+        match node_at(p, src, tokens, s) {
+            None => return false,
+            Some(b) => {
+                if same_head(b.head, Head::Call) {
+                    return true;
+                }
+                if same_head(b.head, Head::Token(Kind::KwWhere)) || same_head(b.head, Head::Parens) {
+                    p = first_child(p, src, tokens, s);
+                } else if same_head(b.head, Head::Token(Kind::ColonColon)) && (b.flags / 8) % 4 == 1 {
+                    if p == last_child(p, src, tokens, s) {
+                        return false;
+                    }
+                    p = first_child(p, src, tokens, s);
+                } else {
+                    return false;
+                }
+                f -= 1;
+            }
+        }
+    }
+    false
+}
+
+/// `was_eventually_call`
+pub fn was_eventually_call(src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.was_eventually_call (m.model src.now tokens.now s.now) }
+{
+    eventually_call(s.out.len(), behind_at(true, s.out.len(), src, tokens, s), src, tokens, s)
 }
 
 /// A message's bytes, from a literal.

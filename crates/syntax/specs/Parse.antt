@@ -435,24 +435,27 @@ is_string_macro_suffix k = same k Identifier || is_keyword k || is_word_operator
 
 -- ---- Looking back at the output
 
+-- Steps back from `at` past `parens` nodes, at most `fuel` of them.
+abbrev pub past_parens : Stream → ℕ → ℕ → ℕ
+past_parens s zero at = at
+past_parens s (suc f) at = elim (node_at at s) [
+  | none ↦ at
+  | some n ↦ cond (not n.leaf && same_head n.head Parens) (past_parens s f (at - 1)) at
+]
+
+-- Steps back from `at` past tombstones and trivia, a whole subtree at a time.
+abbrev pub past_trivia : Stream → ℕ → ℕ → ℕ
+past_trivia s zero at = at
+past_trivia s (suc f) at = elim (node_at at s) [
+  | none ↦ at
+  | some n ↦ cond (same_head n.head Tombstone || is_trivia n)
+               (past_trivia s f (cond n.leaf (at - 1) (at - suc n.descendants))) at
+]
+
 -- Where `peek_behind_pos` stops: past `parens` nodes at the end if asked, then past tombstones and
 -- trivia. A place counts from 1 at the first node, and 0 is before them all.
 abbrev pub behind_at : Bool → ℕ → Stream → ℕ
-behind_at skip_parens fuel s = past_trivia fuel (cond skip_parens (past_parens fuel s.count) s.count)
-  where
-    past_parens : ℕ → ℕ → ℕ
-    past_parens zero at = at
-    past_parens (suc f) at = elim (node_at at s) [
-      | none ↦ at
-      | some n ↦ cond (not n.leaf && same_head n.head Parens) (past_parens f (at - 1)) at
-    ]
-    past_trivia : ℕ → ℕ → ℕ
-    past_trivia zero at = at
-    past_trivia (suc f) at = elim (node_at at s) [
-      | none ↦ at
-      | some n ↦ cond (same_head n.head Tombstone || is_trivia n)
-                   (past_trivia f (cond n.leaf (at - 1) (at - suc n.descendants))) at
-    ]
+behind_at skip_parens fuel s = past_trivia s fuel (cond skip_parens (past_parens s fuel s.count) s.count)
 
 -- `peek_behind(ps).kind`: the head there, or none before the first node.
 abbrev pub behind : Stream → Option Head
@@ -462,72 +465,65 @@ behind s = elim (node_at (behind_at true s.count s) s) [ | none ↦ none | some 
 abbrev pub behind_is : (Head → Bool) → Stream → Bool
 behind_is test s = elim (behind s) [ | none ↦ false | some h ↦ test h ]
 
--- The children of the inner node at `at` that aren't tombstones, last first.
-abbrev pub children_at : ℕ → Stream → List ℕ
-children_at at s = elim (node_at at s) [
-  | none ↦ []
-  | some n ↦ walk n.descendants (at - 1) (at - suc n.descendants)
-]
-  where
-    walk : ℕ → ℕ → ℕ → List ℕ
-    walk zero i stop = []
-    walk (suc f) i stop = cond (leb i stop) [] (elim (node_at i s) [
-      | none ↦ []
-      | some c ↦ cond (same_head c.head Tombstone) (walk f (i - 1) stop)
-                   (i ∷ walk f (i - suc c.descendants) stop)
-    ])
+-- Walking back over the children of a node, from `i` down to just above `stop`: the last child that
+-- is neither a tombstone nor trivia, or 0.
+abbrev pub latest_real : Stream → ℕ → ℕ → ℕ → ℕ
+latest_real s zero i stop = 0
+latest_real s (suc f) i stop = cond (leb i stop) 0 (elim (node_at i s) [
+  | none ↦ 0
+  | some c ↦ cond (same_head c.head Tombstone) (latest_real s f (i - 1) stop)
+               (cond (is_trivia c) (latest_real s f (i - suc c.descendants) stop) i)
+])
 
--- The non-trivia children of the node at `at`, last first.
-abbrev pub real_children : ℕ → Stream → List ℕ
-real_children at s = keep (children_at at s)
-  where
-    keep : List ℕ → List ℕ
-    keep [] = []
-    keep (c ∷ rest) = elim (node_at c s) [
-      | none ↦ keep rest
-      | some n ↦ cond (is_trivia n) (keep rest) (c ∷ keep rest)
-    ]
+-- The same walk, keeping the earliest such child, or `found` if there is none.
+abbrev pub earliest_real : Stream → ℕ → ℕ → ℕ → ℕ → ℕ
+earliest_real s zero i stop found = found
+earliest_real s (suc f) i stop found = cond (leb i stop) found (elim (node_at i s) [
+  | none ↦ found
+  | some c ↦ cond (same_head c.head Tombstone) (earliest_real s f (i - 1) stop found)
+               (earliest_real s f (i - suc c.descendants) stop (cond (is_trivia c) found i))
+])
+
+-- Walking back over every node under a node: the earliest leaf that isn't trivia, or `found`.
+abbrev pub earliest_token : Stream → ℕ → ℕ → ℕ → ℕ → ℕ
+earliest_token s zero i stop found = found
+earliest_token s (suc f) i stop found = cond (leb i stop) found (elim (node_at i s) [
+  | none ↦ found
+  | some c ↦ earliest_token s f (i - 1) stop (cond (c.leaf && not (is_trivia c)) i found)
+])
 
 -- `first_child_position`: the first non-trivia child, or else the first non-trivia token under the
 -- node, or 0.
 abbrev pub first_child : ℕ → Stream → ℕ
-first_child at s = last_of (real_children at s) (first_token at s)
-  where
-    last_of : List ℕ → ℕ → ℕ
-    last_of [] other = other
-    last_of (c ∷ []) other = c
-    last_of (c ∷ rest) other = last_of rest other
-    scan : ℕ → ℕ → ℕ → ℕ → ℕ
-    scan zero i stop found = found
-    scan (suc f) i stop found = cond (leb i stop) found (elim (node_at i s) [
-      | none ↦ found
-      | some c ↦ scan f (i - 1) stop (cond (c.leaf && not (is_trivia c)) i found)
-    ])
-    first_token : ℕ → Stream → ℕ
-    first_token at s = elim (node_at at s) [
-      | none ↦ 0
-      | some n ↦ scan n.descendants (at - 1) (at - suc n.descendants) 0
-    ]
+first_child at s = elim (node_at at s) [
+  | none ↦ 0
+  | some n ↦ earliest_real s n.descendants (at - 1) (at - suc n.descendants)
+               (earliest_token s n.descendants (at - 1) (at - suc n.descendants) 0)
+]
 
 -- `last_child_position`: the last non-trivia child, or 0.
 abbrev pub last_child : ℕ → Stream → ℕ
-last_child at s = elim (real_children at s) [ | [] ↦ 0 | c ∷ rest ↦ c ]
+last_child at s = elim (node_at at s) [
+  | none ↦ 0
+  | some n ↦ latest_real s n.descendants (at - 1) (at - suc n.descendants)
+]
+
+-- `was_eventually_call`'s loop, from the node at `p`.
+abbrev pub eventually_call : Stream → ℕ → ℕ → Bool
+eventually_call s zero p = false
+eventually_call s (suc f) p = elim (node_at p s) [
+  | none ↦ false
+  | some b ↦
+      cond (same_head b.head Call) true
+        (cond (same_head b.head (HeadToken KwWhere) || same_head b.head Parens) (eventually_call s f (first_child p s))
+          (cond (same_head b.head (HeadToken ColonColon) && eqb (b.flags / 8 % 4) 1)
+             (cond (eqb p (last_child p s)) false (eventually_call s f (first_child p s)))
+             false))
+]
 
 -- `was_eventually_call`: the expression is a call after stripping `where`, `parens` and `::`.
 abbrev pub was_eventually_call : Stream → Bool
-was_eventually_call s = loop s.count (behind_at true s.count s)
-  where
-    loop : ℕ → ℕ → Bool
-    loop zero p = false
-    loop (suc f) p = elim (node_at p s) [
-      | none ↦ false
-      | some b ↦
-          cond (same_head b.head Call) true
-            (cond (same_head b.head (HeadToken KwWhere) || same_head b.head Parens) (loop f (first_child p s))
-              (cond (same_head b.head (HeadToken ColonColon) && eqb (b.flags / 8 % 4) 1)
-                 (cond (eqb p (last_child p s)) false (loop f (first_child p s)))
-                 false))
-    ]
+was_eventually_call s = eventually_call s s.count (behind_at true s.count s)
 
 -- ---- The stream, through a context
 
