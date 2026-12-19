@@ -104,16 +104,22 @@ The spec is a function `lex : List Byte → List Token` in AnTT, written for cla
 
 ### Parser
 
-The spec is a reference parser in AnTT over the token list, written as a plain recursive descent
-that follows Julia's precedence table. Its result is JuliaSyntax's lossless green tree, kept flat in
-postorder (`specs/Tree.antt`): every byte of the source is in exactly one leaf, and the tree holds
-kinds, flags and spans but no values. Reading literals' values is a later layer (#69, #70).
+The spec is a reference parser in AnTT over the token list (`specs/Parse.antt`), which follows
+JuliaSyntax's recursive descent (`julia/parser.jl`) function by function, over a model of its
+`ParseStream` (`specs/Stream.antt`), followed by its `validate_tokens` (`specs/Validate.antt`). Its
+result is JuliaSyntax's lossless green tree, kept flat in postorder (`specs/Tree.antt`): every byte
+of the source is in exactly one leaf, and the tree holds kinds, flags and spans but no values.
+Reading literals' values is a later layer (#69, #70). `tools/spec_parse.py` checks the spec against
+Julia on the parse corpus and on random texts.
 
-- `parse(tokens)` returns exactly `specs.parse tokens`: the same tree and the same diagnostics.
+- `parse(tokens)` returns exactly `specs.parse_all depth src tokens`: the same tree and the same
+  diagnostics.
 - Lossless: the tree is well formed over the source (`well_formed`), and its leaves follow the
   tokens in order, so the source is the concatenation of the leaves' bytes.
-- Total on every token list. Nesting depth is bounded by a stated limit, past which the result is
-  an error value and not a stack overflow.
+- Total on every token list. `depth` bounds nesting: each call of one parse function by another
+  takes one, while a loop's iterations don't. Past it, the parser stops there with the diagnostic
+  "expression is nested too deeply for the parser", and not with a stack overflow. Julia has no such
+  limit, so this is a stated difference for sources nested deeper than it.
 
 ### Lowering
 
