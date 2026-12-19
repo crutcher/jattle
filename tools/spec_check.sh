@@ -5,7 +5,7 @@
 #
 # It copies them into a standalone AnTT project under build/specdev, with a stand-in for the types
 # that Rattle generates from the crate (`Rattle.syntax.types`), made from `enum Kind` in
-# src/token.rt, a record for each `pub struct`, and the constants of src/unicode.rt. The Bazel build is the verdict, and this is only a faster loop.
+# src/token.rt, a record for each `pub struct`, and the constant tables of each file. The Bazel build is the verdict, and this is only a faster loop.
 
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,10 +61,11 @@ while items:
             break
     else:
         raise SystemExit(f"can't order the types: {[i[1] for i in items]}")
-for name, items in re.findall(r"^pub const (\w+): \[u32; \d+\] = \[(.*?)\];", (src / "unicode.rt").read_text(), re.S | re.M):
-    numbers = ", ".join(re.findall(r"\d+", items))
-    print(f"abbrev pub unicode-{name} : List ℕ")
-    print(f"unicode-{name} = [ {numbers} ]")
+for file in sorted(src.glob("*.rt")):
+    for name, items in re.findall(r"^pub const (\w+): \[u32; \d+\] = \[(.*?)\];", file.read_text(), re.S | re.M):
+        numbers = ", ".join(re.findall(r"(?<![/\w])\d+", re.sub(r"//.*", "", items)))
+        print(f"abbrev pub {file.stem}-{name} : List ℕ")
+        print(f"{file.stem}-{name} = [ {numbers} ]")
 PY
 cp -r "$crate/specs" "$project/src/syntax/specs"
 mv "$project/src/syntax/specs/Lib.antt" "$project/src/syntax/specs.antt"
