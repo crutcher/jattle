@@ -1,0 +1,404 @@
+-- Facts about the lexer's spec, which hold of any lexer that meets it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.syntax.specs.Bytes use is_digit, starts_with
+from Rattle.syntax.specs.Lex use
+    Token,
+    ampersand, at_exponent, backslash, bar, caret, colon, dollar, dot, equals, exclaim, first, greater,
+    less, lex, minus, operator, percent, plus, slash, star, tokens, total,
+    Mode, backtick, blanks, code, continuation, closes, continues_line, cooked_rest, chunk, inside, next, prime, quote, raw_rest, is_binary_digit, is_hex_digit, is_octal_digit, at_stray_dot, based, begins, block_rest, comment, digit_run, digits, exponent,
+    fraction, hex, identifier_rest, line_rest, number, number_rest, prefixed, sign, whitespace_rest,
+    word_run
+from Rattle.syntax.types use
+    BinInt, Char, Dollar, ErrorInvalidInterpolationTerminator, Float, HexInt, LParen, OctInt,
+    token-Kind as Kind
+from native.Bool use eqb
+from native.List use drop, length, length-drop, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+pub digits-le : (text : List ℕ) → digits text ≤ length text
+digits-le [] = omega
+digits-le (c ∷ rest) = grind (digits-le rest)
+
+pub word_run-le : (text : List ℕ) → word_run text ≤ length text
+word_run-le [] = omega
+word_run-le (c ∷ rest) = grind (word_run-le rest)
+
+pub digit_run-le : (digit : ℕ → Bool) (text : List ℕ) → digit_run digit text ≤ length text
+digit_run-le digit [] = omega
+digit_run-le digit (c ∷ rest) = grind (digit_run-le digit rest)
+
+pub line_rest-le : (text : List ℕ) → line_rest text ≤ length text
+line_rest-le [] = omega
+line_rest-le (c ∷ rest) = grind (line_rest-le rest)
+
+pub identifier_rest-le : (text : List ℕ) → identifier_rest text ≤ length text
+identifier_rest-le [] = omega
+identifier_rest-le (c ∷ rest) = grind (identifier_rest-le rest)
+
+pub whitespace_rest-le : (seen : Bool) (text : List ℕ) → (whitespace_rest seen text).length ≤ length text
+whitespace_rest-le seen [] = omega
+whitespace_rest-le seen (c ∷ rest) = grind (whitespace_rest-le true rest, whitespace_rest-le false rest)
+
+pub block_rest-le : (paired : Bool) (outer previous : ℕ) (text : List ℕ)
+    → (block_rest paired outer previous text).length ≤ length text
+block_rest-le paired outer previous [] = omega
+block_rest-le paired outer previous (c ∷ rest) =
+    grind (block_rest-le true (suc outer) c rest, block_rest-le true (outer - 1) c rest,
+      block_rest-le false outer c rest)
+
+pub comment-le : (text : List ℕ) → (comment text).length ≤ suc (length text)
+comment-le [] = omega
+comment-le (c ∷ rest) = grind (block_rest-le true 0 c rest, line_rest-le (c ∷ rest))
+
+-- Something is there if a test of the first byte holds.
+pub begins-length : (p : ℕ → Bool) (text : List ℕ) → begins p text ≡ true → 1 ≤ length text
+begins-length p [] holds = absurd cc
+begins-length p (c ∷ rest) holds = omega
+
+pub begins-drop : (p : ℕ → Bool) (n : ℕ) (text : List ℕ) → begins p (drop n text) ≡ true → n < length text
+begins-drop p n text holds = omega (begins-length p (drop n text) holds, length-drop n text)
+
+pub sign-le : (text : List ℕ) → sign text ≤ length text
+sign-le [] = omega
+sign-le (c ∷ rest) = grind
+
+pub at_exponent-length : (text : List ℕ) → at_exponent text ≡ true → 2 ≤ length text
+at_exponent-length [] holds = absurd cc
+at_exponent-length (c ∷ []) holds = absurd grind
+at_exponent-length (c ∷ d ∷ rest) holds = omega
+
+pub at_stray_dot-length : (text : List ℕ) → at_stray_dot text ≡ true → 1 ≤ length text
+at_stray_dot-length [] holds = absurd cc
+at_stray_dot-length (c ∷ rest) holds = omega
+
+pub stray-drop : (n : ℕ) (text : List ℕ) → at_stray_dot (drop n text) ≡ true → n < length text
+stray-drop n text holds = omega (at_stray_dot-length (drop n text) holds, length-drop n text)
+
+pub exponent-le : (text : List ℕ) → at_exponent text ≡ true → (exponent text).length ≤ length text
+exponent-le text holds =
+    let signed = suc (sign (drop 1 text)) in
+    let count = digits (drop signed text) in
+    grind (sign-le (drop 1 text), length-drop 1 text, digits-le (drop signed text),
+      length-drop signed text, at_exponent-length text holds, stray-drop (signed + count) text)
+
+pub fraction-le : (text : List ℕ) → (fraction text).length ≤ length text
+fraction-le text =
+    let count = digit_run is_digit text in
+    let after = drop count text in
+    grind (digit_run-le is_digit text, length-drop count text, begins-length (λ c. eqb c 95) text,
+      exponent-le after, stray-drop count text)
+
+pub based-le : (kind : Kind) (had_digits : Bool) (text : List ℕ)
+    → (based kind had_digits text).length ≤ length text
+based-le kind had_digits text = grind (word_run-le text)
+
+pub hex-le : (text : List ℕ) → (hex text).length ≤ length text
+hex-le text =
+    let whole = digit_run is_hex_digit text in
+    let pointed = begins (λ c. eqb c 46) (drop whole text) && not (begins (λ c. eqb c 46) (drop (suc whole) text)) in
+    let part = cond pointed (suc (digit_run is_hex_digit (drop (suc whole) text))) 0 in
+    let mantissa = whole + part in
+    let had_digits = not (eqb whole 0) || (pointed && not (eqb part 1)) in
+    let after = drop mantissa text in
+    let signed = suc (sign (drop 1 after)) in
+    let count = digit_run is_digit (drop signed after) in
+    let length = mantissa + (signed + count) in
+    grind (digit_run-le is_hex_digit text, begins-drop (λ c. eqb c 46) whole text,
+      digit_run-le is_hex_digit (drop (suc whole) text), length-drop (suc whole) text,
+      length-drop mantissa text, begins-length (λ c. eqb c 112 || eqb c 80) after,
+      sign-le (drop 1 after), length-drop 1 after, digit_run-le is_digit (drop signed after),
+      length-drop signed after, based-le Float had_digits (drop length text), length-drop length text,
+      based-le HexInt had_digits after)
+
+pub prefixed-le : (text : List ℕ) → (prefixed text).length ≤ length text
+prefixed-le [] = omega
+prefixed-le (c ∷ rest) =
+    let binary = digit_run is_binary_digit rest in
+    let octal = digit_run is_octal_digit rest in
+    grind (hex-le rest, digit_run-le is_binary_digit rest, digit_run-le is_octal_digit rest,
+      length-drop binary rest, length-drop octal rest,
+      based-le BinInt (not (eqb binary 0)) (drop binary rest),
+      based-le OctInt (not (eqb octal 0)) (drop octal rest))
+
+pub number_rest-le : (from_dot lone_zero : Bool) (text : List ℕ)
+    → (number_rest from_dot lone_zero text).length ≤ length text
+number_rest-le from_dot lone_zero text =
+    grind (begins-length (λ c. eqb c 46) text, length-drop 1 text, fraction-le (drop 1 text),
+      exponent-le text, prefixed-le text)
+
+pub number-le : (c : ℕ) (rest : List ℕ) → (number c rest).length ≤ suc (length rest)
+number-le c rest =
+    let count = digit_run is_digit rest in
+    grind (digit_run-le is_digit rest, length-drop count rest,
+      number_rest-le (eqb c 46) (eqb c 48 && eqb count 0) (drop count rest))
+
+-- A token fits a text of `n` bytes after its first if it takes that first byte, and no more
+-- than there is.
+abbrev pub Fits : Token → ℕ → Type 0
+Fits t n = (1 ≤ t.length) × (t.length ≤ suc n)
+
+pub star-fits : (rest : List ℕ) → Fits (star rest) (length rest)
+unfolding star
+star-fits [] = (grind, grind)
+star-fits (d ∷ []) = (grind, grind)
+star-fits (d ∷ e ∷ []) = (grind, grind)
+star-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub caret-fits : (rest : List ℕ) → Fits (caret rest) (length rest)
+unfolding caret
+caret-fits [] = (grind, grind)
+caret-fits (d ∷ []) = (grind, grind)
+caret-fits (d ∷ e ∷ []) = (grind, grind)
+caret-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub dollar-fits : (rest : List ℕ) → Fits (dollar rest) (length rest)
+unfolding dollar
+dollar-fits [] = (grind, grind)
+dollar-fits (d ∷ []) = (grind, grind)
+dollar-fits (d ∷ e ∷ []) = (grind, grind)
+dollar-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub percent-fits : (rest : List ℕ) → Fits (percent rest) (length rest)
+unfolding percent
+percent-fits [] = (grind, grind)
+percent-fits (d ∷ []) = (grind, grind)
+percent-fits (d ∷ e ∷ []) = (grind, grind)
+percent-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub backslash-fits : (rest : List ℕ) → Fits (backslash rest) (length rest)
+unfolding backslash
+backslash-fits [] = (grind, grind)
+backslash-fits (d ∷ []) = (grind, grind)
+backslash-fits (d ∷ e ∷ []) = (grind, grind)
+backslash-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub equals-fits : (rest : List ℕ) → Fits (equals rest) (length rest)
+unfolding equals
+equals-fits [] = (grind, grind)
+equals-fits (d ∷ []) = (grind, grind)
+equals-fits (d ∷ e ∷ []) = (grind, grind)
+equals-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub exclaim-fits : (rest : List ℕ) → Fits (exclaim rest) (length rest)
+unfolding exclaim
+exclaim-fits [] = (grind, grind)
+exclaim-fits (d ∷ []) = (grind, grind)
+exclaim-fits (d ∷ e ∷ []) = (grind, grind)
+exclaim-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub greater-fits : (rest : List ℕ) → Fits (greater rest) (length rest)
+unfolding greater
+greater-fits [] = (grind, grind)
+greater-fits (d ∷ []) = (grind, grind)
+greater-fits (d ∷ e ∷ []) = (grind, grind)
+greater-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub less-fits : (rest : List ℕ) → Fits (less rest) (length rest)
+unfolding less
+less-fits [] = (grind, grind)
+less-fits (d ∷ []) = (grind, grind)
+less-fits (d ∷ e ∷ []) = (grind, grind)
+less-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub colon-fits : (rest : List ℕ) → Fits (colon rest) (length rest)
+unfolding colon
+colon-fits [] = (grind, grind)
+colon-fits (d ∷ []) = (grind, grind)
+colon-fits (d ∷ e ∷ []) = (grind, grind)
+colon-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub bar-fits : (rest : List ℕ) → Fits (bar rest) (length rest)
+unfolding bar
+bar-fits [] = (grind, grind)
+bar-fits (d ∷ []) = (grind, grind)
+bar-fits (d ∷ e ∷ []) = (grind, grind)
+bar-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub ampersand-fits : (rest : List ℕ) → Fits (ampersand rest) (length rest)
+unfolding ampersand
+ampersand-fits [] = (grind, grind)
+ampersand-fits (d ∷ []) = (grind, grind)
+ampersand-fits (d ∷ e ∷ []) = (grind, grind)
+ampersand-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub slash-fits : (rest : List ℕ) → Fits (slash rest) (length rest)
+unfolding slash
+slash-fits [] = (grind, grind)
+slash-fits (d ∷ []) = (grind, grind)
+slash-fits (d ∷ e ∷ []) = (grind, grind)
+slash-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub plus-fits : (rest : List ℕ) → Fits (plus rest) (length rest)
+unfolding plus
+plus-fits [] = (grind, grind)
+plus-fits (d ∷ []) = (grind, grind)
+plus-fits (d ∷ e ∷ []) = (grind, grind)
+plus-fits (d ∷ e ∷ f ∷ rest) = (grind, grind)
+
+pub minus-fits : (last : Option Kind) (rest : List ℕ) → Fits (minus last rest) (length rest)
+unfolding minus
+minus-fits last [] = (grind, grind)
+minus-fits last (d ∷ []) = (grind, grind)
+minus-fits last (d ∷ e ∷ rest) = (grind, grind)
+
+pub number-ge : (c : ℕ) (rest : List ℕ) → 1 ≤ (number c rest).length
+number-ge c rest = grind
+
+pub dot-fits : (last : Option Kind) (rest : List ℕ) → Fits (dot last rest) (length rest)
+unfolding dot
+dot-fits last [] = (grind, grind)
+dot-fits last (d ∷ []) = (grind (number-ge 46 (d ∷ [])), grind (number-le 46 (d ∷ [])))
+dot-fits last (d ∷ e ∷ []) = (grind (number-ge 46 (d ∷ e ∷ [])), grind (number-le 46 (d ∷ e ∷ [])))
+dot-fits last (d ∷ e ∷ f ∷ rest) =
+    (grind (number-ge 46 (d ∷ e ∷ f ∷ rest)), grind (number-le 46 (d ∷ e ∷ f ∷ rest)))
+
+pub operator-fits : (last : Option Kind) (c : ℕ) (rest : List ℕ) → Fits (operator last c rest) (length rest)
+unfolding operator
+operator-fits last c rest =
+    (grind (star-fits rest, caret-fits rest, dollar-fits rest, percent-fits rest, backslash-fits rest, equals-fits rest, exclaim-fits rest,
+      greater-fits rest, less-fits rest, colon-fits rest, bar-fits rest, ampersand-fits rest,
+      slash-fits rest, plus-fits rest,
+      minus-fits last rest, dot-fits last rest),
+     grind (star-fits rest, caret-fits rest, dollar-fits rest, percent-fits rest, backslash-fits rest, equals-fits rest, exclaim-fits rest,
+      greater-fits rest, less-fits rest, colon-fits rest, bar-fits rest, ampersand-fits rest,
+      slash-fits rest, plus-fits rest,
+      minus-fits last rest, dot-fits last rest))
+
+pub comment-ge : (text : List ℕ) → 1 ≤ (comment text).length
+comment-ge [] = omega
+comment-ge (c ∷ rest) = grind
+
+-- The first token of a text takes its first byte, and no more than the text has.
+pub first-fits : (last : Option Kind) (c : ℕ) (rest : List ℕ) → Fits (first last c rest) (length rest)
+first-fits last c rest =
+    (grind (comment-ge rest, number-ge c rest, (operator-fits last c rest).0),
+     grind (whitespace_rest-le (eqb c 10) rest, comment-le rest, identifier_rest-le rest,
+       number-le c rest, (operator-fits last c rest).1))
+
+pub blanks-le : (text : List ℕ) → blanks text ≤ length text
+blanks-le [] = omega
+blanks-le (c ∷ rest) = grind (blanks-le rest)
+
+pub raw_rest-le : (m : Mode) (odd : Bool) (text : List ℕ) → raw_rest m odd text ≤ length text
+unfolding closes
+raw_rest-le m odd [] = omega
+raw_rest-le m odd (c ∷ []) = grind (raw_rest-le m true [], raw_rest-le m false [])
+raw_rest-le m odd (c ∷ d ∷ rest) = grind (raw_rest-le m true (d ∷ rest), raw_rest-le m false (d ∷ rest))
+
+pub cooked_rest-le : (m : Mode) (escaped : Bool) (text : List ℕ) → cooked_rest m escaped text ≤ length text
+unfolding closes
+cooked_rest-le m escaped [] = omega
+cooked_rest-le m escaped (c ∷ []) = grind (cooked_rest-le m true [], cooked_rest-le m false [])
+cooked_rest-le m escaped (c ∷ d ∷ rest) =
+    grind (cooked_rest-le m true (d ∷ rest), cooked_rest-le m false (d ∷ rest))
+
+pub continuation-le : (rest : List ℕ) → 1 ≤ length rest → (continuation rest).length ≤ suc (length rest)
+continuation-le [] has = absurd omega
+continuation-le (c ∷ []) has = grind
+continuation-le (c ∷ d ∷ rest) has = grind (blanks-le (d ∷ rest), blanks-le rest)
+
+pub quote-fits : (last : Option Kind) (modes : List Mode) (rest : List ℕ)
+    → Fits (quote last modes rest).token (length rest)
+quote-fits last modes [] = (grind, grind)
+quote-fits last modes (c ∷ []) = (grind, grind)
+quote-fits last modes (c ∷ d ∷ rest) = (grind, grind)
+
+pub backtick-fits : (modes : List Mode) (rest : List ℕ) → Fits (backtick modes rest).token (length rest)
+backtick-fits modes [] = (grind, grind)
+backtick-fits modes (c ∷ []) = (grind, grind)
+backtick-fits modes (c ∷ d ∷ rest) = (grind, grind)
+
+pub code-fits : (last : Option Kind) (modes : List Mode) (c : ℕ) (rest : List ℕ)
+    → Fits (code last modes c rest).token (length rest)
+unfolding code
+code-fits last modes c rest =
+    (grind ((quote-fits last modes rest).0, (backtick-fits modes rest).0, (first-fits last c rest).0),
+     grind ((quote-fits last modes rest).1, (backtick-fits modes rest).1, (first-fits last c rest).1))
+
+pub chunk-fits : (m : Mode) (c : ℕ) (rest : List ℕ)
+    → (1 ≤ chunk m c rest) × (chunk m c rest ≤ suc (length rest))
+unfolding chunk
+chunk-fits m c [] = (grind, grind)
+chunk-fits m c (d ∷ rest) =
+    (grind,
+     grind (raw_rest-le m true (d ∷ rest), raw_rest-le m false (d ∷ rest),
+       cooked_rest-le m true (d ∷ rest), cooked_rest-le m false (d ∷ rest)))
+
+-- Where a literal closes, its delimiter is within the text.
+pub closes-length : (m : Mode) (c : ℕ) (rest : List ℕ) → closes m (c ∷ rest) ≡ true
+    → cond m.triple 3 1 ≤ suc (length rest)
+unfolding closes
+closes-length m c [] holds = grind
+closes-length m c (d ∷ []) holds = grind
+closes-length m c (d ∷ e ∷ rest) holds = grind
+
+pub continues_line-length : (m : Mode) (c : ℕ) (rest : List ℕ) → continues_line m c rest ≡ true → 1 ≤ length rest
+unfolding continues_line
+continues_line-length m c [] holds = absurd grind
+continues_line-length m c (d ∷ rest) holds = omega
+
+pub inside-fits : (last : Option Kind) (m : Mode) (modes : List Mode) (c : ℕ) (rest : List ℕ)
+    → Fits (inside last m modes c rest).token (length rest)
+unfolding inside
+inside-fits last m modes c rest =
+    (grind ((chunk-fits m c rest).0),
+     grind ((chunk-fits m c rest).1, identifier_rest-le rest, closes-length m c rest,
+       continues_line-length m c rest, continuation-le rest))
+
+pub next-fits : (last : Option Kind) (modes : List Mode) (c : ℕ) (rest : List ℕ)
+    → Fits (next last modes c rest).token (length rest)
+next-fits last [] c rest = code-fits last [] c rest
+next-fits last (m ∷ modes) c rest =
+    (grind ((inside-fits last m modes c rest).0, (code-fits last (m ∷ modes) c rest).0),
+     grind ((inside-fits last m modes c rest).1, (code-fits last (m ∷ modes) c rest).1))
+
+-- Lossless: the tokens of a text take all of it, byte for byte.
+pub tokens-total : (fuel : ℕ) (last : Option Kind) (modes : List Mode) (text : List ℕ)
+    → length text ≤ fuel → total (tokens fuel last modes text) ≡ length text
+tokens-total zero last modes [] enough = refl
+tokens-total zero last modes (c ∷ rest) enough = absurd omega
+tokens-total (suc fuel) last modes [] enough = refl
+tokens-total (suc fuel) last modes (c ∷ rest) enough =
+    let s = next last modes c rest in
+    let fits = next-fits last modes c rest in
+    let left = drop s.token.length (c ∷ rest) in
+    let shorter : length left ≤ fuel = omega (length-drop s.token.length (c ∷ rest), fits.0) in
+    omega (tokens-total fuel (some s.token.kind) s.modes left shorter,
+      length-drop s.token.length (c ∷ rest), fits.0, fits.1)
+
+pub lex-total : (text : List ℕ) → total (lex text) ≡ length text
+lex-total text = tokens-total (length text) none [] text omega
+
+-- No token is empty.
+abbrev pub Nonempty : List Token → Type 0
+Nonempty [] = 0 ≤ 0
+Nonempty (t ∷ ts) = (1 ≤ t.length) × Nonempty ts
+
+pub tokens-nonempty : (fuel : ℕ) (last : Option Kind) (modes : List Mode) (text : List ℕ)
+    → Nonempty (tokens fuel last modes text)
+tokens-nonempty zero last modes text = omega
+tokens-nonempty (suc fuel) last modes [] = omega
+tokens-nonempty (suc fuel) last modes (c ∷ rest) =
+    let s = next last modes c rest in
+    ((next-fits last modes c rest).0,
+     tokens-nonempty fuel (some s.token.kind) s.modes (drop s.token.length (c ∷ rest)))
+
+-- More fuel than the text is long changes nothing.
+pub tokens-fuel : (fuel more : ℕ) (last : Option Kind) (modes : List Mode) (text : List ℕ)
+    → length text ≤ fuel → length text ≤ more → tokens fuel last modes text ≡ tokens more last modes text
+tokens-fuel zero zero last modes text enough also = refl
+tokens-fuel zero (suc more) last modes [] enough also = refl
+tokens-fuel zero (suc more) last modes (c ∷ rest) enough also = absurd omega
+tokens-fuel (suc fuel) zero last modes [] enough also = refl
+tokens-fuel (suc fuel) zero last modes (c ∷ rest) enough also = absurd omega
+tokens-fuel (suc fuel) (suc more) last modes [] enough also = refl
+tokens-fuel (suc fuel) (suc more) last modes (c ∷ rest) enough also =
+    let s = next last modes c rest in
+    let fits = next-fits last modes c rest in
+    let left = drop s.token.length (c ∷ rest) in
+    let shorter : length left ≤ fuel = omega (length-drop s.token.length (c ∷ rest), fits.0) in
+    let shorter_too : length left ≤ more = omega (length-drop s.token.length (c ∷ rest), fits.0) in
+    ap (λ ts. s.token ∷ ts) (tokens-fuel fuel more (some s.token.kind) s.modes left shorter shorter_too)
