@@ -43,6 +43,7 @@ def kind_name(kind, point):
 
 def head_name(head):
     """A head as antt prints it, `Token Identifier` or `Token (UnicodeOperator 8901)` or `Call`."""
+    head = re.sub(r"[\w-]+\.(?=\w)", "", head)   # qualified names, as `token-Kind.Colon`
     m = re.fullmatch(r"Token \(?(\w+)(?: (\d+))?\)?", head)
     if m:
         return kind_name(m.group(1), int(m.group(2) or 0))
@@ -95,8 +96,10 @@ def green_text(nodes):
             return
         children, i = [], end - 1
         while i > end - 1 - desc:
-            if head_name(nodes[i][0]) != "TOMBSTONE":
-                children.append(i)
+            if head_name(nodes[i][0]) == "TOMBSTONE":
+                i -= 1          # its children are its parent's, as JuliaSyntax reads it
+                continue
+            children.append(i)
             i -= nodes[i][3] + 1
         out.append(("  " * indent) + f"{name}\t{span}\t{len(children)}")
         for c in reversed(children):
@@ -127,8 +130,10 @@ def spec_parse(sources):
         toks = tokens_of(source)
         items = ", ".join(toks)
         fuel = FUEL_PER_TOKEN * (len(toks) + 1)
+        src = ", ".join(str(b) for b in source)
         lines += [f"p{i} : List Node × List Diagnostic",
-                  f"p{i} = let s = parse_all {fuel} " + (f"[ {items} ]" if toks else "[]") + " in (nodes s, reverse s.diagnostics)", ""]
+                  f"p{i} = let s = parse_all {fuel} " + (f"[ {src} ]" if source else "[]") + " "
+                  + (f"[ {items} ]" if toks else "[]") + " in (nodes s, reverse s.diagnostics)", ""]
     open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
     env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
     results = []

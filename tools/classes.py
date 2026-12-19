@@ -16,7 +16,8 @@ from julia_names import julia_name
 
 GROUPS = ["assignment", "pair", "conditional", "arrow", "lazy_or", "lazy_and", "comparison", "pipe", "colon",
           "plus", "bitshift", "times", "rational", "power", "decl", "where", "dot", "unicode_ops"]
-CLASSES = ["keyword", "contextual_keyword", "block_continuation_keyword", "literal", "number", "operator", "error"]
+CLASSES = ["keyword", "contextual_keyword", "block_continuation_keyword", "literal", "number", "operator", "error",
+           "takes_suffix_flag"]
 
 DUMP = r'''
 const JS = Base.JuliaSyntax
@@ -26,10 +27,23 @@ classes = Symbol.(split(ARGS[2], ","))
 for (i, name) in sort(collect(JS._kind_int_to_str))
     k = JS.Kind(i)
     g = [x for x in groups if getfield(JS, Symbol("is_prec_", x))(k)]
-    c = [x for x in classes if getfield(JS, Symbol("is_", x))(k)]
-    println(name, "\t", join(g, ","), "\t", join(c, ","))
+    c = [x for x in classes if x == :takes_suffix_flag ? JS.Tokenize.optakessuffix(k) : getfield(JS, Symbol("is_", x))(k)]
+    println(name, "\t", join(g, ","), "\t", join(c, ","), "\t", repr(string(JS.untokenize(k))))
 end
 '''
+
+def variants_of(path, enum):
+    body = re.search(rf"pub enum {enum} \{{(.*?)^\}}", path.read_text(), re.S | re.M).group(1)
+    return re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M)
+
+def antt_string(text):
+    """A text as an AnTT quoted text, whose escapes are Rust's."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+def julia_string(lit):
+    """A string literal as Julia's repr writes it, read back."""
+    import ast
+    return ast.literal_eval(lit.replace("\\$", "$"))
 
 def main():
     out = subprocess.run(["julia", "--startup-file=no", "-e", DUMP, ",".join(GROUPS), ",".join(CLASSES)],
@@ -38,6 +52,7 @@ def main():
     kinds = [k for k in re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M) if k != "UnicodeOperator"]
     ours = {julia_name(k): k for k in kinds}
 
+    texts = {}                      # our kind -> untokenize(kind)
     prec = {}                       # our kind -> group
     prec_points = {g: [] for g in GROUPS}
     members = {c: [] for c in CLASSES}
@@ -45,7 +60,9 @@ def main():
     for line in out.split("\n"):
         if not line:
             continue
-        name, groups, classes = line.split("\t")
+        name, groups, classes, text = line.split("\t")
+        if name in ours:
+            texts[ours[name]] = julia_string(text)
         groups = groups.split(",") if groups else []
         classes = classes.split(",") if classes else []
         assert len(groups) <= 1, line
@@ -78,14 +95,23 @@ def main():
              "--",
              "-- A class is a list of kinds, and for `UnicodeOperator`, ranges of code points: each range is",
              "-- its first and last code point.",
-             "from Prim.Native.Nat use ℕ",
+             "from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌",
              "from Rattle.syntax.specs.Unicode use in_ranges",
-             "from Rattle.syntax.types use token-Kind as Kind, UnicodeOperator, classes-Prec as Prec, NoPrec",
+             "from Rattle.syntax.types use token-Kind as Kind, UnicodeOperator, classes-Prec as Prec",
              "from Rattle.syntax.types use",
-             "    " + ", ".join(cname(g) for g in GROUPS),
+             "    " + ", ".join(variants_of(ROOT / "crates/syntax/src/classes.rt", "Prec")),
              "from Rattle.syntax.types use",
-             "    " + ", ".join(sorted(set(prec) | {k for c in CLASSES for k in members[c]})),
-             "from std.Bool use Bool, false, true", "from std.List use List, [], ◌∷◌", ""]
+             "    " + ", ".join(kinds),
+             "from Rattle.syntax.specs.Kinds use code, point",
+             "from Rattle.syntax.types use tree-Head as Head, Token as HeadToken",
+             "from Rattle.syntax.types use",
+             "    " + ", ".join(h for h in variants_of(ROOT / "crates/syntax/src/tree.rt", "Head") if h != "Token"),
+             "from text.TextBytes use bytes",
+             "from native.Bool use eqb, ltb", "from std.Bool use ◌&&◌", "from std.Bool use Bool, false, true", "from std.List use List, [], ◌∷◌", ""]
+    lines += ["-- The UTF-8 encoding of a code point.", "abbrev pub utf8 : ℕ → List ℕ",
+              "utf8 p = cond (ltb p 128) [ p ] (cond (ltb p 2048) [ 192 + p / 64, 128 + p % 64 ]",
+              "    (cond (ltb p 65536) [ 224 + p / 4096, 128 + p / 64 % 64, 128 + p % 64 ]",
+              "      [ 240 + p / 262144, 128 + p / 4096 % 64, 128 + p / 64 % 64, 128 + p % 64 ]))", ""]
     for g in GROUPS:
         rs = ranges(prec_points[g])
         flat = ", ".join(f"{a}, {b}" for a, b in rs)
@@ -105,7 +131,8 @@ def main():
     lines += ["prec (UnicodeOperator p) = prec_of_point p", "prec other = NoPrec", ""]
     for c in CLASSES:
         rs = ranges(points[c])
-        lines += [f"-- JuliaSyntax's `is_{c}`.", f"unfoldable pub is_{c} : Kind → Bool"]
+        doc = "the lexer's `optakessuffix`: whether a suffix sets the flag" if c == "takes_suffix_flag" else f"`is_{c}`"
+        lines += [f"-- JuliaSyntax's {doc}.", f"unfoldable pub is_{c} : Kind → Bool"]
         for k in kinds:
             if k in members[c]:
                 lines.append(f"is_{c} {k} = true")
@@ -113,6 +140,37 @@ def main():
             flat = ", ".join(f"{a}, {b}" for a, b in rs)
             lines.append(f"is_{c} (UnicodeOperator p) = in_ranges p [ {flat} ]")
         lines += [f"is_{c} other = false", ""]
+    # The length of an operator's own text, before any suffix.
+    lines += ["-- The length in bytes of an operator's own text, before any suffix such as `₁`.",
+              "abbrev pub op_length : Kind → ℕ"]
+    for k in kinds:
+        name = julia_name(k)
+        if k in members["operator"] and not name.isalnum():
+            lines.append(f"op_length {k} = {len(name.encode())}")
+    lines += ["op_length (UnicodeOperator p) = cond (ltb p 128) 1 (cond (ltb p 2048) 2 (cond (ltb p 65536) 3 4))",
+              "op_length other = 0", ""]
+    # The text of each kind, as JuliaSyntax's `untokenize` gives it, for messages.
+    lines += ["-- The text of a kind, as JuliaSyntax's `untokenize` gives it, for messages.",
+              "abbrev pub kind_text : Kind → List ℕ"]
+    for k in kinds:
+        if k in texts:
+            lines.append(f"kind_text {k} = bytes {antt_string(texts[k])}")
+    lines += ["kind_text (UnicodeOperator p) = utf8 p", "kind_text other = []", ""]
+    # Precedences: a number for each, to compare them.
+    precs = variants_of(ROOT / "crates/syntax/src/classes.rt", "Prec")
+    lines += ["-- Whether two precedences are the same.", "abbrev pub prec_code : Prec → ℕ"]
+    lines += [f"prec_code {q} = {i}" for i, q in enumerate(precs)]
+    lines += ["", "abbrev pub same_prec : Prec → Prec → Bool", "same_prec a b = eqb (prec_code a) (prec_code b)", ""]
+    # Heads: a number for each, to compare them.
+    heads = variants_of(ROOT / "crates/syntax/src/tree.rt", "Head")
+    lines += ["-- A number for each head, to compare them: a token's kind has its code, and the others count",
+              "-- from 1000.", "abbrev pub head_code : Head → ℕ", "head_code (HeadToken k) = code k"]
+    for i, h in enumerate(heads):
+        if h != "Token":
+            lines.append(f"head_code {h} = {1000 + i}")
+    lines += ["", "-- Whether two heads are the same.", "abbrev pub same_head : Head → Head → Bool",
+              "same_head (HeadToken a) (HeadToken b) = eqb (code a) (code b) && eqb (point a) (point b)",
+              "same_head a b = eqb (head_code a) (head_code b)", ""]
     text = "\n".join(lines).replace("from std.Bool use Bool, false, true", "from std.Bool use Bool, cond, false, true")
     (ROOT / "crates/syntax/specs/Classes.antt").write_text(text)
     print({g: len(prec_points[g]) for g in GROUPS}, {c: (len(members[c]), len(points[c])) for c in CLASSES})

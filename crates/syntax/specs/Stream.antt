@@ -6,10 +6,14 @@
 -- where JuliaSyntax counts from 1.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.syntax.specs.Kinds use code, point
+from Rattle.syntax.specs.Classes use is_takes_suffix_flag
+from Rattle.syntax.specs.Utf8 use decode
+use Rattle.syntax.specs.Unicode as uni
+from native.List use drop, get_elem?, get_or
 from Rattle.syntax.types use
-    Comment, EndMarker, NewlineWs, Whitespace, token-Kind as Kind, token-Token as Token, tree-Head as Head,
+    Comment, EndMarker, Minus, NewlineWs, Whitespace, token-Kind as Kind, token-Token as Token, tree-Head as Head,
     tree-Node as Node, Token as HeadToken, Error
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -43,10 +47,25 @@ skipped skip_newlines Comment = true
 skipped skip_newlines NewlineWs = skip_newlines
 skipped skip_newlines other = false
 
--- Whether an operator token has a suffix, as in `+₁`. The lexer's tokens don't say yet, so for now
--- no token has one (#17).
-abbrev pub suffixed : Token → Bool
-suffixed t = false
+-- Where the last character of `length` bytes at `first` begins: past at most 3 continuation bytes.
+abbrev pub last_start : List ℕ → ℕ → ℕ → ℕ
+last_start src first length = back 3 (first + length - 1)
+  where
+    back : ℕ → ℕ → ℕ
+    back zero i = i
+    back (suc f) i =
+        let b = get_or src i 0 in
+        cond (leb i first) i (cond (leb 128 b && ltb b 192) (back f (i - 1)) i)
+
+-- Whether an operator token at `first` in the source has a suffix, as in `+₁`: JuliaSyntax's lexer
+-- sets the flag when it reads one for a kind that `optakessuffix`. No operator's own text ends in a
+-- character that can be a suffix, so the token has one if it ends in one.
+abbrev pub suffixed : List ℕ → ℕ → Token → Bool
+suffixed src first t =
+    is_takes_suffix_flag t.kind && leb 2 t.length &&
+      (let i = last_start src first t.length in
+       let d = decode (get_or src i 0) (drop (suc i) src) in
+       d.valid && uni.is_operator_suffix d.point)
 
 -- A problem found while parsing: the bytes from `first` up to `stop`, and what is wrong.
 pub record Diagnostic : Type 0 where
@@ -55,10 +74,11 @@ pub record Diagnostic : Type 0 where
   pub warning : Bool
   pub message : List ℕ
 
--- The stream: the tokens not yet read, whether the last one read was whitespace, the next byte, and
+-- The stream: the source, the tokens not yet read, whether the last one read was whitespace, the next byte, and
 -- the output and diagnostics so far, the latest first. `value` is what the last parse function to
 -- give one gave, as JuliaSyntax's `parse_Nary` gives whether it saw a delimiter.
 pub record Stream : Type 0 where
+  pub src : List ℕ
   pub rest : List Token
   pub after_space : Bool
   pub byte : ℕ
@@ -68,8 +88,8 @@ pub record Stream : Type 0 where
   pub value : ℕ
 
 -- A stream over the tokens of a source, before anything is read.
-abbrev pub start : List Token → Stream
-start tokens = record { rest = tokens; after_space = false; byte = 0; out = []; count = 0; diagnostics = []; value = 0 }
+abbrev pub start : List ℕ → List Token → Stream
+start src tokens = record { src = src; rest = tokens; after_space = false; byte = 0; out = []; count = 0; diagnostics = []; value = 0 }
 
 -- A place in the output: JuliaSyntax's `ParseStreamPosition`.
 pub record Mark : Type 0 where
@@ -80,7 +100,7 @@ abbrev pub position : Stream → Mark
 position s = record { byte = s.byte; count = s.count }
 
 -- A token ahead in the input, as `peek_token` gives it: its kind, whether whitespace comes just
--- before it, whether it has a suffix, and its bytes.
+-- before it (JuliaSyntax counts a whitespace token itself as such), whether it has a suffix, and its bytes.
 pub record Ahead : Type 0 where
   pub kind : Kind
   pub space : Bool
@@ -93,15 +113,15 @@ ahead kind space suffix first length =
     record { kind = kind; space = space; suffix = suffix; first = first; length = length }
 
 -- The `n`th token ahead that isn't skipped, counting from 1, or `EndMarker` past the last.
-abbrev pub peek_in : ℕ → Bool → Bool → ℕ → List Token → Ahead
-peek_in n nl space byte [] = ahead EndMarker space false byte 0
-peek_in n nl space byte (t ∷ rest) =
-    cond (skipped nl t.kind) (peek_in n nl true (byte + t.length) rest)
-      (cond (leb n 1) (ahead t.kind space (suffixed t) byte t.length)
-        (peek_in (n - 1) nl (is_whitespace t.kind) (byte + t.length) rest))
+abbrev pub peek_in : List ℕ → ℕ → Bool → Bool → ℕ → List Token → Ahead
+peek_in src n nl space byte [] = ahead EndMarker space false byte 0
+peek_in src n nl space byte (t ∷ rest) =
+    cond (skipped nl t.kind) (peek_in src n nl true (byte + t.length) rest)
+      (cond (leb n 1) (ahead t.kind (space || is_whitespace t.kind) (suffixed src byte t) byte t.length)
+        (peek_in src (n - 1) nl (is_whitespace t.kind) (byte + t.length) rest))
 
 abbrev pub peek_token : ℕ → Bool → Stream → Ahead
-peek_token n nl s = peek_in n nl s.after_space s.byte s.rest
+peek_token n nl s = peek_in s.src n nl s.after_space s.byte s.rest
 
 abbrev pub peek : ℕ → Bool → Stream → Kind
 peek n nl s = (peek_token n nl s).kind
@@ -119,7 +139,7 @@ put n s = record s { out = n ∷ s.out; count = suc s.count }
 abbrev pub take : ℕ → Option Kind → Token → Stream → Stream
 take flags remap t s =
     let space = is_whitespace t.kind in
-    let f0 = cond (suffixed t) (with_flag flags suffixed_flag) flags in
+    let f0 = cond (suffixed s.src s.byte t) (with_flag flags suffixed_flag) flags in
     let f = cond space (with_flag f0 trivia_flag) f0 in
     let k = cond space t.kind (remap_or remap t.kind) in
     record (put (leaf (HeadToken k) f t.length) s) { rest = drop_one s.rest; after_space = space; byte = s.byte + t.length }
@@ -193,3 +213,51 @@ diagnose_next warning message s =
 -- `emit_diagnostic` from a mark to here.
 abbrev pub diagnose_since : Mark → Bool → List ℕ → Stream → Stream
 diagnose_since mark warning message s = diagnose mark.byte s.byte warning message s
+
+-- `emit_diagnostic` between two marks.
+abbrev pub diagnose_between : Mark → Mark → Bool → List ℕ → Stream → Stream
+diagnose_between from to warning message s = diagnose from.byte to.byte warning message s
+
+-- `emit_diagnostic` with `whitespace=true`: on the whitespace before the next token, or on the next
+-- token if there is none. Like `diagnose_next`, it looks past line breaks.
+abbrev pub diagnose_space : Bool → List ℕ → Stream → Stream
+diagnose_space warning message s =
+    let t = peek_token 1 true s in
+    diagnose s.byte (cond (eqb s.byte t.first) (t.first + t.length) t.first) warning message s
+
+-- Changes the node at a place in the output, counting from 1 at the first: `reset_node!`.
+abbrev pub reset_at : ℕ → (Node → Node) → Stream → Stream
+reset_at at f s = record s { out = change (s.count - at) s.out }
+  where
+    change : ℕ → List Node → List Node
+    change i [] = []
+    change zero (n ∷ rest) = f n ∷ rest
+    change (suc i) (n ∷ rest) = n ∷ change i rest
+
+-- The node at a place in the output, counting from 1 at the first.
+abbrev pub node_at : ℕ → Stream → Option Node
+node_at at s = cond (leb at s.count && leb 1 at) (get_elem? s.out (s.count - at)) none
+
+-- Whether a node is trivia.
+abbrev pub is_trivia : Node → Bool
+is_trivia n = eqb (n.flags % 2) 1
+
+-- JuliaSyntax's `bump_glue`: the next two tokens as one leaf of kind `k`. It reads no whitespace.
+abbrev pub glue_two : Kind → Stream → Stream
+glue_two k s = elim s.rest [
+  | [] ↦ s
+  | a ∷ rest ↦ elim rest [
+      | [] ↦ s
+      | b ∷ more ↦ record (put (leaf (HeadToken k) 0 (a.length + b.length)) s)
+                      { rest = more; after_space = is_whitespace b.kind; byte = s.byte + a.length + b.length }
+    ]
+]
+
+-- `bump_split` of the next token into all but its last byte, as `k1` with flags `f1`, and its last
+-- byte, as `h2` with flags `f2`: `+=` as `+` and `=`.
+abbrev pub split_last : Kind → ℕ → Head → ℕ → Stream → Stream
+split_last k1 f1 h2 f2 s = elim s.rest [
+  | [] ↦ s
+  | t ∷ more ↦ record (put (leaf h2 f2 1) (put (leaf (HeadToken k1) f1 (t.length - 1)) s))
+                 { rest = more; after_space = false; byte = s.byte + t.length }
+]
