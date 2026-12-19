@@ -1,0 +1,1 @@
+function begin() end
