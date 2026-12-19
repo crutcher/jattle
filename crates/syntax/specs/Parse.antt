@@ -762,36 +762,54 @@ parse_range go ctx s0 =
          (emit mark (call_head d.dot) infix_flag (go InvalidOps ctx (bump_dotted d.dot 0 false (some Identifier) ctx s))))
       (cond (same k Colon && ctx.range_colon_enabled) (go (RangeColons mark 0) ctx s) (range_splat mark ctx s))
 
+-- In a space-sensitive context, whitespace before the next token and none after it, as in `[a :b]`.
+abbrev pub space_only_before : Ctx → Stream → Bool
+space_only_before ctx s = ctx.space_sensitive && (peek_t 1 ctx s).space && not (peek_t 2 ctx s).space
+
+-- `:<` or `:>`, with no space between.
+abbrev pub colon_lookalike : Ahead → Bool
+colon_lookalike t2 = (same t2.kind Less || same t2.kind Greater) && not t2.space
+
+-- The end of `parse_range`'s loop: a call if there were colons, and a trailing `...`.
+abbrev pub range_finish : Mark → ℕ → Ctx → Stream → Stream
+range_finish mark n ctx s = range_splat mark ctx (cond (leb 1 n) (emit mark Call infix_flag s) s)
+
+-- `:<` or `:>` in a range, where `<:` or `>:` was meant: the recovery.
+abbrev pub range_lookalike : Go → Mark → Kind → Ctx → Stream → Stream
+range_lookalike go mark k2 ctx s =
+    let s1 = bump_trivia false s in
+    let emark = position s1 in
+    let s2 = bump_id 0 ctx (bump_id 0 ctx s1) in
+    let s3 = emit_error emark Error 0
+               (bytes "Invalid `:" ++ kind_text k2 ++ bytes "` found, maybe replace with `" ++ kind_text k2 ++ bytes ":`") s2 in
+    range_splat mark ctx (emit mark Call infix_flag (go InvalidOps ctx s3))
+
+-- A range that ends at a closing token, with its last argument missing.
+abbrev pub range_closing : Mark → Stream → Stream
+range_closing mark s =
+    diagnose_next false (bytes "found unexpected closing token")
+      (emit mark Call infix_flag (invisible_error 0 (bytes "missing last argument in range expression") s))
+
+-- A range with a line break after its `:`.
+abbrev pub range_newline : Mark → Stream → Stream
+range_newline mark s =
+    emit mark Call infix_flag (quiet_error 0 (diagnose_space false (bytes "line break after `:` in range expression") s))
+
 -- `parse_range`'s loop over `:`, with the colons so far. It ends with the trailing `...`.
 abbrev pub parse_range_colons : Go → Go → Mark → ℕ → Ctx → Stream → Stream
 parse_range_colons go again mark n ctx s =
-    let finish = λ (s : Stream). range_splat mark ctx (cond (leb 1 n) (emit mark Call infix_flag s) s) in
-    cond (not (same (peek_k ctx s) Colon)) (finish s)
-      (cond (ctx.space_sensitive && (peek_t 1 ctx s).space && not (peek_t 2 ctx s).space) (finish s)
+    cond (not (same (peek_k ctx s) Colon)) (range_finish mark n ctx s)
+      (cond (space_only_before ctx s) (range_finish mark n ctx s)
          (let t2 = peek_t 2 ctx s in
-          cond ((same t2.kind Less || same t2.kind Greater) && not t2.space)
-            (let s1 = bump_trivia false s in
-             let emark = position s1 in
-             let ks = kind_text t2.kind in
-             let s2 = bump_id 0 ctx (bump_id 0 ctx s1) in
-             let s3 = emit_error emark Error 0 (bytes "Invalid `:" ++ ks ++ bytes "` found, maybe replace with `" ++ ks ++ bytes ":`") s2 in
-             range_splat mark ctx (emit mark Call infix_flag (go InvalidOps ctx s3)))
+          cond (colon_lookalike t2) (range_lookalike go mark t2.kind ctx s)
             (let s1 = bump_id (cond (eqb n 0) 0 trivia_flag) ctx s in
              let had_newline = same (peek_k ctx s1) NewlineWs in
              let t = peek_t 1 ctx s1 in
-             cond (is_closing_token ctx t.kind)
-               (diagnose_next false (bytes "found unexpected closing token")
-                  (emit mark Call infix_flag (bump_invisible_err (bytes "missing last argument in range expression") s1)))
-               (cond had_newline
-                  (emit mark Call infix_flag
-                     (quiet_error 0
-                        (diagnose_space false (bytes "line break after `:` in range expression") s1)))
+             cond (is_closing_token ctx t.kind) (range_closing mark s1)
+               (cond had_newline (range_newline mark s1)
                   (let s2 = go InvalidOps ctx s1 in
                    cond (eqb (suc n) 2) (again (RangeColons mark 0) ctx (emit mark Call infix_flag s2))
                      (again (RangeColons mark (suc n)) ctx s2))))))
-  where
-    bump_invisible_err : List ℕ → Stream → Stream
-    bump_invisible_err message s = invisible_error 0 message s
 
 -- `parse_invalid_ops`
 abbrev pub parse_invalid_ops : Go → Ctx → Stream → Stream

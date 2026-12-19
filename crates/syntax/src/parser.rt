@@ -816,6 +816,73 @@ pub fn is_chain_op(chain: Kind, k: Kind) -> bool
     same(k, chain) || (same(chain, Kind::Plus) && same(k, Kind::PlusPlus))
 }
 
+/// In a space-sensitive context, whitespace before the next token and none after it.
+pub fn space_only_before(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.space_only_before ctx (m.model src.now tokens.now s.now) }
+{
+    ctx.space_sensitive && peek_t(1, ctx, src, tokens, s).space && !peek_t(2, ctx, src, tokens, s).space
+}
+
+/// `:<` or `:>`, with no space between.
+pub fn colon_lookalike(t2: Ahead) -> bool
+    ensures { result ≡ spec.colon_lookalike t2 }
+{
+    (same(t2.kind, Kind::Less) || same(t2.kind, Kind::Greater)) && !t2.space
+}
+
+/// The end of `parse_range`'s loop: a call if there were colons, and a trailing `...`.
+pub fn range_finish(mark: Mark, n: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.range_finish mark n ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if 1 <= n {
+        emit(mark, Head::Call, 8, src, tokens, s);
+    }
+    range_splat(mark, ctx, src, tokens, s);
+}
+
+/// `:<` or `:>` in a range: the recovery. `d` is the depth its call has.
+pub fn range_lookalike(d: usize, mark: Mark, k2: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.range_lookalike (m.runs tokens.now d) mark k2 ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_trivia(false, src, tokens, s);
+    let emark = position(src, tokens, s);
+    bump_id(0, ctx, src, tokens, s);
+    bump_id(0, ctx, src, tokens, s);
+    let message = join(bytes_of(b"Invalid `:"), join(kind_text(k2), join(bytes_of(b"` found, maybe replace with `"),
+                  join(kind_text(k2), bytes_of(b":`")))));
+    emit_error(emark, Head::Error, 0, message, src, tokens, s);
+    parse_invalid_ops(d, ctx, src, tokens, s);
+    emit(mark, Head::Call, 8, src, tokens, s);
+    range_splat(mark, ctx, src, tokens, s);
+}
+
+/// A range that ends at a closing token, with its last argument missing.
+pub fn range_closing(mark: Mark, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.range_closing mark (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    invisible_error(0, bytes_of(b"missing last argument in range expression"), src, tokens, s);
+    emit(mark, Head::Call, 8, src, tokens, s);
+    diagnose_next(false, bytes_of(b"found unexpected closing token"), src, tokens, s);
+}
+
+/// A range with a line break after its `:`.
+pub fn range_newline(mark: Mark, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.range_newline mark (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    diagnose_space(false, bytes_of(b"line break after `:` in range expression"), src, tokens, s);
+    quiet_error(0, src, tokens, s);
+    emit(mark, Head::Call, 8, src, tokens, s);
+}
+
 // ---- The parse functions
 
 /// `parse_toplevel_from`
@@ -1367,6 +1434,7 @@ pub fn parse_range(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
 /// `parse_range_colons`
 pub fn parse_range_colons(d: usize, a0: Mark, a1: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
+    requires starts { a1 ≡ 0 }
     ensures { m.model src.now tokens.now s.new ≡ m.runs tokens.now d (spec.RangeColons a0 a1) ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
@@ -1378,41 +1446,28 @@ pub fn parse_range_colons(d: usize, a0: Mark, a1: usize, ctx: Ctx, src: &[u8], t
     let mut n = a1;
     let mut l = tokens.len();
     'again: loop {
-        let at_colon = same(peek_k(ctx, src, tokens, s), Kind::Colon);
-        if !at_colon || (ctx.space_sensitive && peek_t(1, ctx, src, tokens, s).space && !peek_t(2, ctx, src, tokens, s).space) {
-            if 1 <= n {
-                emit(mark, Head::Call, 8, src, tokens, s);
-            }
-            range_splat(mark, ctx, src, tokens, s);
+        if !same(peek_k(ctx, src, tokens, s), Kind::Colon) {
+            range_finish(mark, n, ctx, src, tokens, s);
+            return;
+        }
+        if space_only_before(ctx, src, tokens, s) {
+            range_finish(mark, n, ctx, src, tokens, s);
             return;
         }
         let t2 = peek_t(2, ctx, src, tokens, s);
-        if (same(t2.kind, Kind::Less) || same(t2.kind, Kind::Greater)) && !t2.space {
-            bump_trivia(false, src, tokens, s);
-            let emark = position(src, tokens, s);
-            bump_id(0, ctx, src, tokens, s);
-            bump_id(0, ctx, src, tokens, s);
-            let message = join(bytes_of(b"Invalid `:"), join(kind_text(t2.kind), join(bytes_of(b"` found, maybe replace with `"),
-                          join(kind_text(t2.kind), bytes_of(b":`")))));
-            emit_error(emark, Head::Error, 0, message, src, tokens, s);
-            parse_invalid_ops(d - 1, ctx, src, tokens, s);
-            emit(mark, Head::Call, 8, src, tokens, s);
-            range_splat(mark, ctx, src, tokens, s);
+        if colon_lookalike(t2) {
+            range_lookalike(d - 1, mark, t2.kind, ctx, src, tokens, s);
             return;
         }
         bump_id(if n == 0 { 0 } else { 1 }, ctx, src, tokens, s);
         let had_newline = same(peek_k(ctx, src, tokens, s), Kind::NewlineWs);
         let t = peek_t(1, ctx, src, tokens, s);
         if is_closing_token(ctx, t.kind) {
-            invisible_error(0, bytes_of(b"missing last argument in range expression"), src, tokens, s);
-            emit(mark, Head::Call, 8, src, tokens, s);
-            diagnose_next(false, bytes_of(b"found unexpected closing token"), src, tokens, s);
+            range_closing(mark, src, tokens, s);
             return;
         }
         if had_newline {
-            diagnose_space(false, bytes_of(b"line break after `:` in range expression"), src, tokens, s);
-            quiet_error(0, src, tokens, s);
-            emit(mark, Head::Call, 8, src, tokens, s);
+            range_newline(mark, src, tokens, s);
             return;
         }
         parse_invalid_ops(d - 1, ctx, src, tokens, s);
