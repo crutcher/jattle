@@ -2,12 +2,16 @@
 //! function. Each `parse_*` takes `d`, the nesting it has left, and does to the state what the
 //! spec's `run` does with that depth (`runs`, in specs/Model.antt).
 
-use crate::stream::{diagnose, Ctx, State};
+use crate::classes::{is_block_continuation_keyword, is_contextual_keyword, is_keyword, is_number};
+use crate::kinds::code;
+use crate::stream::{diagnose, peek_token, same, Ahead, Ctx, State};
+use crate::tree::Head;
 use crate::token::{Kind, Token};
 
 ghost { use Rattle.syntax.specs.Parse as spec };
 ghost { use Rattle.syntax.specs.Model as m };
 ghost { use Rattle.syntax.specs.Stream as st };
+ghost { use Rattle.syntax.specs.Classes as cl };
 
 /// The parse functions that others take as their `down`, as JuliaSyntax passes functions.
 #[derive(Clone, Copy)]
@@ -29,6 +33,233 @@ pub enum Down {
     DownJuxtapose,
     DownImportAtsym,
     DownImport(Kind, bool),
+}
+
+/// A number for each head, to compare them: a token's kind has its code, and the others count
+/// from 1000.
+pub fn head_code(h: Head) -> usize
+    ensures { result ≡ cl.head_code h }
+{
+    match h {
+        Head::Token(k) => code(k) as usize,
+        Head::Block => 1001,
+        Head::Call => 1002,
+        Head::Dotcall => 1003,
+        Head::Comparison => 1004,
+        Head::Curly => 1005,
+        Head::Juxtapose => 1006,
+        Head::StringLit => 1007,
+        Head::Cmdstring => 1008,
+        Head::CharLit => 1009,
+        Head::Macrocall => 1010,
+        Head::Parameters => 1011,
+        Head::Toplevel => 1012,
+        Head::Tuple => 1013,
+        Head::Ref => 1014,
+        Head::Vect => 1015,
+        Head::Parens => 1016,
+        Head::Importpath => 1017,
+        Head::Braces => 1018,
+        Head::Bracescat => 1019,
+        Head::Hcat => 1020,
+        Head::Vcat => 1021,
+        Head::Ncat => 1022,
+        Head::TypedHcat => 1023,
+        Head::TypedVcat => 1024,
+        Head::TypedNcat => 1025,
+        Head::Row => 1026,
+        Head::Nrow => 1027,
+        Head::Generator => 1028,
+        Head::Filter => 1029,
+        Head::Iteration => 1030,
+        Head::Comprehension => 1031,
+        Head::TypedComprehension => 1032,
+        Head::MacroName => 1033,
+        Head::Wrapper => 1034,
+        Head::DotEq => 1035,
+        Head::DotOpEq => 1036,
+        Head::DotAndAnd => 1037,
+        Head::DotOrOr => 1038,
+        Head::DotPrime => 1039,
+        Head::StrMacroName => 1040,
+        Head::CmdMacroName => 1041,
+        Head::Placeholder => 1042,
+        Head::Error => 1043,
+        Head::Tombstone => 1044,
+        Head::ErrorInvalidEscapeSequence => 1045,
+        Head::ErrorNumericOverflow => 1046,
+        Head::ErrorOverLongCharacter => 1047,
+    }
+}
+
+/// Whether two heads are the same.
+pub fn same_head(a: Head, b: Head) -> bool
+    ensures { result ≡ cl.same_head a b }
+{
+    match a {
+        Head::Token(x) => match b {
+            Head::Token(y) => same(x, y),
+            _ => head_code(a) == head_code(b),
+        },
+        _ => head_code(a) == head_code(b),
+    }
+}
+
+/// `is_plain_equals`
+pub fn is_plain_equals(t: Ahead) -> bool
+    ensures { result ≡ spec.is_plain_equals t }
+{
+    same(t.kind, Kind::Eq) && !t.suffix
+}
+
+/// `is_closing_token`
+pub fn is_closing_token(ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.is_closing_token ctx k }
+{
+    same(k, Kind::KwElse) || same(k, Kind::KwElseif) || same(k, Kind::KwCatch) || same(k, Kind::KwFinally)
+        || same(k, Kind::Comma) || same(k, Kind::RParen) || same(k, Kind::RBracket) || same(k, Kind::RBrace)
+        || same(k, Kind::Semicolon) || same(k, Kind::EndMarker) || (same(k, Kind::KwEnd) && !ctx.end_symbol)
+}
+
+/// `is_block_continuation_keyword`, in a context
+pub fn is_continuation(ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.is_continuation ctx k }
+{
+    is_block_continuation_keyword(k) && !(ctx.end_symbol && same(k, Kind::KwEnd))
+}
+
+/// `is_initial_reserved_word`
+pub fn is_initial_reserved_word(ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.is_initial_reserved_word ctx k }
+{
+    (same(k, Kind::KwBegin) || same(k, Kind::KwWhile) || same(k, Kind::KwIf) || same(k, Kind::KwFor)
+        || same(k, Kind::KwTry) || same(k, Kind::KwReturn) || same(k, Kind::KwBreak) || same(k, Kind::KwContinue)
+        || same(k, Kind::KwFunction) || same(k, Kind::KwMacro) || same(k, Kind::KwQuote) || same(k, Kind::KwLet)
+        || same(k, Kind::KwLocal) || same(k, Kind::KwGlobal) || same(k, Kind::KwConst) || same(k, Kind::KwDo)
+        || same(k, Kind::KwStruct) || same(k, Kind::KwModule) || same(k, Kind::KwBaremodule) || same(k, Kind::KwUsing)
+        || same(k, Kind::KwImport) || same(k, Kind::KwExport))
+        && !(same(k, Kind::KwBegin) && ctx.end_symbol)
+}
+
+/// `is_reserved_word`
+pub fn is_reserved_word(k: Kind) -> bool
+    ensures { result ≡ spec.is_reserved_word k }
+{
+    is_keyword(k) && !is_contextual_keyword(k)
+}
+
+/// `peek_initial_reserved_words`
+pub fn peek_initial_reserved_words(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.peek_initial_reserved_words ctx (m.model src.now tokens.now s.now) }
+{
+    let k = peek_token(1, ctx.whitespace_newline, src, tokens, s).kind;
+    if is_initial_reserved_word(ctx, k) {
+        return true;
+    }
+    if is_contextual_keyword(k) {
+        let k2 = peek_token(2, false, src, tokens, s).kind;
+        return (same(k, Kind::KwMutable) && same(k2, Kind::KwStruct)) || (same(k, Kind::KwPrimitive) && same(k2, Kind::KwType))
+            || (same(k, Kind::KwAbstract) && same(k2, Kind::KwType));
+    }
+    false
+}
+
+/// `is_block_form`, of a head
+pub fn is_block_form(h: Head) -> bool
+    ensures { result ≡ spec.is_block_form h }
+{
+    if same_head(h, Head::Block) {
+        return true;
+    }
+    match h {
+        Head::Token(k) => same(k, Kind::KwQuote) || same(k, Kind::KwIf) || same(k, Kind::KwFor) || same(k, Kind::KwWhile)
+            || same(k, Kind::KwLet) || same(k, Kind::KwFunction) || same(k, Kind::KwMacro) || same(k, Kind::KwAbstract)
+            || same(k, Kind::KwPrimitive) || same(k, Kind::KwStruct) || same(k, Kind::KwTry) || same(k, Kind::KwModule),
+        _ => false,
+    }
+}
+
+/// `is_syntactic_unary_op`
+pub fn is_syntactic_unary_op(k: Kind) -> bool
+    ensures { result ≡ spec.is_syntactic_unary_op k }
+{
+    same(k, Kind::Dollar) || same(k, Kind::Amp) || same(k, Kind::ColonColon)
+}
+
+/// `is_type_operator`
+pub fn is_type_operator(k: Kind, isdot: bool) -> bool
+    ensures { result ≡ spec.is_type_operator k isdot }
+{
+    (same(k, Kind::Subtype) || same(k, Kind::Supertype)) && !isdot
+}
+
+/// `is_unary_op`
+pub fn is_unary_op(t: Ahead, isdot: bool) -> bool
+    ensures { result ≡ spec.is_unary_op t isdot }
+{
+    let k = t.kind;
+    !t.suffix
+        && (((same(k, Kind::Subtype) || same(k, Kind::Supertype)) && !isdot)
+            || same(k, Kind::Plus) || same(k, Kind::Minus) || same(k, Kind::Not) || same(k, Kind::Tilde)
+            || same(k, Kind::UnicodeOperator(172)) || same(k, Kind::UnicodeOperator(8730))
+            || same(k, Kind::UnicodeOperator(8731)) || same(k, Kind::UnicodeOperator(8732))
+            || same(k, Kind::UnicodeOperator(8902)) || same(k, Kind::UnicodeOperator(177))
+            || same(k, Kind::UnicodeOperator(8723)))
+}
+
+/// `is_both_unary_and_binary`
+pub fn is_both_unary_and_binary(t: Ahead, isdot: bool) -> bool
+    ensures { result ≡ spec.is_both_unary_and_binary t isdot }
+{
+    let k = t.kind;
+    !t.suffix
+        && (same(k, Kind::Plus) || same(k, Kind::Minus) || same(k, Kind::UnicodeOperator(8902))
+            || same(k, Kind::UnicodeOperator(177)) || same(k, Kind::UnicodeOperator(8723))
+            || ((same(k, Kind::Dollar) || same(k, Kind::Amp) || same(k, Kind::Tilde)) && !isdot))
+}
+
+/// `is_syntactic_operator`
+pub fn is_syntactic_operator(k: Kind) -> bool
+    ensures { result ≡ spec.is_syntactic_operator k }
+{
+    same(k, Kind::AmpAmp) || same(k, Kind::BarBar) || same(k, Kind::Dot) || same(k, Kind::DotDotDot)
+        || same(k, Kind::Arrow) || same(k, Kind::Eq) || same(k, Kind::OpEq) || same(k, Kind::ColonEq)
+}
+
+/// `is_valid_identifier`
+pub fn is_valid_identifier(k: Kind) -> bool
+    ensures { result ≡ spec.is_valid_identifier k }
+{
+    !(is_syntactic_operator(k) || same(k, Kind::Question))
+}
+
+/// `is_radical_op`
+pub fn is_radical_op(k: Kind) -> bool
+    ensures { result ≡ spec.is_radical_op k }
+{
+    same(k, Kind::UnicodeOperator(8730)) || same(k, Kind::UnicodeOperator(8731)) || same(k, Kind::UnicodeOperator(8732))
+}
+
+/// `is_word_operator`
+pub fn is_word_operator(k: Kind) -> bool
+    ensures { result ≡ spec.is_word_operator k }
+{
+    same(k, Kind::KwIn) || same(k, Kind::KwIsa) || same(k, Kind::KwWhere)
+}
+
+/// `is_string_delim`
+pub fn is_string_delim(k: Kind) -> bool
+    ensures { result ≡ spec.is_string_delim k }
+{
+    same(k, Kind::Quote) || same(k, Kind::TripleQuote)
+}
+
+/// `is_string_macro_suffix`
+pub fn is_string_macro_suffix(k: Kind) -> bool
+    ensures { result ≡ spec.is_string_macro_suffix k }
+{
+    same(k, Kind::Identifier) || is_keyword(k) || is_word_operator(k) || is_number(k)
 }
 
 /// A message's bytes, from a literal.
