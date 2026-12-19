@@ -13,11 +13,27 @@ Jattle is, how it is put together, and what is proved about each part.
   while any of its proofs is skipped.
 - **Observably the same as Julia.** For programs in the supported subset, Jattle prints what the
   reference implementation prints. The reference is Julia 1.13.5.
+- **Portable.** Jattle runs wherever Rattle can compile to. So it has no foreign library that can't
+  be replaced: `BigInt` and `BigFloat` are Rattle crates, not GMP and MPFR. A foreign library is
+  allowed only behind an interface that a Rattle version also fills.
+
+## Horizon goals
+
+These shape the design now, though no milestone delivers them yet.
+
+- **Julia's own libraries.** Load or port the upstream `Base` and core library sources, and test
+  compliance over that surface. Until then, Jattle has its own smaller prelude.
+- **Room for a JIT.** Jattle interprets. Its syntax tree and IR follow Julia's (the green tree, then
+  lowered and SSA code, as Julia's `CodeInfo` and `IRCode` are), so that a compiler can later start
+  from the same forms that Julia's own does.
+- **Proofs about Julia programs (stretch).** Carry proofs through the tree and the IR to claims
+  about subsets of Julia programs. This may not be possible. Related work: Belyakova, Chung, Tate
+  and Vitek, *Decidable Subtyping of Existential Types for Julia* (PLDI 2024). It restricts types
+  so that subtyping is decidable, and so bears on the subtyping claims below.
 
 ## Not goals, for now
 
-- A JIT or native code generation. Jattle interprets.
-- Running the upstream `Base` and standard library sources. Jattle has its own smaller prelude.
+- Native code generation. Jattle interprets (but see Horizon goals).
 - `ccall` and other foreign calls, tasks and threads, precompilation, and the package manager.
 - Speed that competes with Julia's compiled code.
 
@@ -79,6 +95,7 @@ values, output, errors
 | Crate | Contents |
 |---|---|
 | `crates/syntax` | Tokens, the lexer, the syntax tree and the parser |
+| `crates/nat`, `crates/bigint`, `crates/bigfloat` | Numbers of any size: naturals, Julia's `BigInt` and `BigFloat` |
 | `crates/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
 | `crates/heap` | The object store, value layout and the garbage collector |
 | `crates/lower` | Scope resolution and lowering from the AST to IR |
