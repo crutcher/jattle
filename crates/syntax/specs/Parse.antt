@@ -26,7 +26,7 @@ from Rattle.syntax.types use
     ErrorInvalidUTF8, Whitespace,
     UnicodeOperator, token-Kind as Kind, token-Token as Token, stream-Ctx as Ctx, stream-Dotted as Dotted,
     stream-Ahead as Ahead, stream-Mark as Mark, stream-Cat as Cat, stream-Brackets as Brackets,
-    parser-CallState as CallState, parser-BracketsState as BracketsState, parser-OpTest as OpTest, ByPrec, PipeGtOp, PipeLtOp, parser-After as After, AfterCall, AfterVect, AfterParen,
+    parser-CallState as CallState, parser-StrState as StrState, parser-BracketsState as BracketsState, parser-OpTest as OpTest, ByPrec, PipeGtOp, PipeLtOp, parser-After as After, AfterCall, AfterVect, AfterParen,
     AfterUnary, AfterInterp, AfterFunction
 from Rattle.syntax.types use
     Block, Braces, Bracescat, Call, CharLit, Comparison, Comprehension, Curly, Dotcall, Filter, Generator, Hcat,
@@ -85,23 +85,6 @@ op_test (ByPrec p) k = same_prec (prec k) p
 op_test PipeGtOp k = same k RPipe
 op_test PipeLtOp k = same k LPipe
 
-
--- `parse_string`'s state: its mark, delimiter and chunk kind, whether it is triple and raw, the
--- reference for dedenting (`indent_ref_i` and `indent_ref_len`, `none` before there is one), the
--- places of the indentation nodes, whether the first chunk is next, the chunks that aren't trivia,
--- and whether the last chunk ended a line.
-pub record StrState : Type 0 where
-  pub mark : Mark
-  pub delim : Kind
-  pub triple : Bool
-  pub chunk : Kind
-  pub raw : Bool
-  pub ref_i : Option ℕ
-  pub ref_len : Option ℕ
-  pub indent_chunks : List ℕ
-  pub first : Bool
-  pub chunks : ℕ
-  pub prev_newline : Bool
 
 -- The parse functions that `run` dispatches on.
 pub data Which : Type 0 where
@@ -179,7 +162,7 @@ pub data Which : Type 0 where
   Paren : Bool → Bool → Which
   -- `parse_string`, with `raw`, and its loop
   StringOf : Bool → Which
-  StringLoop : StrState → Which
+  StringLoop : StrState → List ℕ → Which
   -- `parse_cat`, with its closer and `end_is_symbol`
   CatOf : Kind → Bool → Which
   -- `parse_array`, with its mark, closer and `end_is_symbol`, and its loop with the order to restore,
@@ -1147,6 +1130,10 @@ abbrev pub is_iteration_op : Kind → Bool
 is_iteration_op k = same k Eq || same k KwIn || same k (UnicodeOperator 8712)
 
 -- `parse_iteration_spec`
+-- The head of the node at a place, or `EndMarker`'s.
+abbrev pub head_at : ℕ → Stream → Head
+head_at at s = elim (node_at at s) [ | none ↦ HeadToken EndMarker | some n ↦ n.head ]
+
 -- The lexer's kind of the leaf at a place, or `EndMarker`.
 abbrev pub orig_at : ℕ → Stream → Kind
 orig_at at s = elim (node_at at s) [ | none ↦ EndMarker | some n ↦ cond n.leaf n.orig EndMarker ]
@@ -1528,99 +1515,165 @@ abbrev pub common : List ℕ → ℕ → ℕ → ℕ → ℕ
 common src a b zero = 0
 common src a b (suc max) = cond (eqb (get_or src a 0) (get_or src b 0)) (suc (common src (suc a) (suc b) max)) 0
 
--- `min`, where `none` is JuliaSyntax's `typemax(Int)`.
-abbrev pub min_ref : Option ℕ → ℕ → ℕ
-min_ref none j = j
-min_ref (some n) j = cond (leb n j) n j
+-- `min`, where no length so far is JuliaSyntax's `typemax(Int)`.
+abbrev pub min_len : Bool → ℕ → ℕ → ℕ
+min_len has len j = cond has (cond (leb len j) len j) j
+
+-- The indentation's node becomes whitespace, with `n` bytes.
+abbrev pub widen : ℕ → ℕ → Stream → Stream
+widen at n s = reset_at at (λ m. record m { span = n; head = HeadToken Whitespace; flags = trivia_flag }) s
+
+-- The node after it gives `n` bytes, and becomes a tombstone if it empties.
+abbrev pub narrow : ℕ → ℕ → Bool → Stream → Stream
+narrow at n empty s = reset_at (suc at) (λ m. record m { span = m.span - n; head = cond empty Tombstone m.head }) s
 
 -- `steal_token_bytes!(ps, pos, n)`, and whether the donor became empty, after the indentation's node
--- at `at` was made whitespace: the next leaf gives `n` bytes to it. It gives 1 as the value if the
--- donor became empty.
+-- at `at` was made whitespace: the next leaf gives `n` bytes to it. The indentation's node is a new
+-- tombstone, with no bytes. It gives 1 as the value if the donor became empty.
 abbrev pub steal : ℕ → ℕ → Stream → Stream
 steal at n s =
     let empty : Bool = elim (node_at (suc at) s) [ | none ↦ false | some m ↦ eqb m.span n ] in
-    give (cond empty 1 0)
-      (reset_at (suc at) (λ m. record m { span = m.span - n; head = cond empty Tombstone m.head })
-         (reset_at at (λ m. record m { span = m.span + n; head = HeadToken Whitespace; flags = trivia_flag }) s))
+    give (cond empty 1 0) (narrow at n empty (widen at n s))
+
+-- Each indentation node takes `n` bytes from the chunk after it, which goes if it empties. It gives 1
+-- if a chunk is left.
+abbrev pub dedent : List ℕ → ℕ → Bool → Stream → Stream
+dedent [] n left s = give (cond left 1 0) s
+dedent (p ∷ rest) n left s = let s1 = steal p n s in dedent rest n (left || eqb s1.value 0) s1
+
+-- `parse_string`'s state at its start.
+abbrev pub string_start : Mark → Kind → Bool → StrState
+string_start mark delim raw =
+    record { mark = mark; delim = delim; triple = same delim TripleQuote || same delim TripleBacktick;
+             chunk = cond (is_string_delim delim) String CmdString; raw = raw; has_ref = false; ref_i = 0;
+             has_len = false; ref_len = 0; first = true; any = false; others = false; prev_newline = false }
 
 -- `parse_string(ps, raw)`
 abbrev pub parse_string : Go → Bool → Ctx → Stream → Stream
 parse_string go raw ctx s =
-    let mark = position s in
-    let delim = peek_k ctx s in
-    let triple = same delim TripleQuote || same delim TripleBacktick in
-    let chunk = cond (is_string_delim delim) String CmdString in
-    go (StringLoop (record { mark = mark; delim = delim; triple = triple; chunk = chunk; raw = raw;
-                             ref_i = none; ref_len = none; indent_chunks = []; first = true; chunks = 0;
-                             prev_newline = false }))
-      ctx (bump_c trivia_flag ctx s)
+    go (StringLoop (string_start (position s) (peek_k ctx s) raw) []) ctx (bump_c trivia_flag ctx s)
+
+-- The indentation that a triple-quoted string loses.
+abbrev pub dedent_width : StrState → Bool → ℕ
+dedent_width st had_end = cond (st.triple && st.prev_newline && had_end) 0 (cond st.has_len st.ref_len 0)
+
+-- The closing delimiter, or an error, and an empty chunk if there is none.
+abbrev pub string_close : StrState → Bool → Ctx → Stream → Stream
+string_close st had_end ctx s =
+    cond had_end
+      (bump_c trivia_flag ctx (cond (eqb s.value 0) (bump_invisible st.chunk (cond st.raw 512 0) s) s))
+      (invisible_error trivia_flag (bytes "unterminated string literal") s)
 
 -- The end of `parse_string`: dedenting, the closing delimiter and the node.
-abbrev pub string_end : StrState → Ctx → Stream → Stream
-string_end st ctx s =
+abbrev pub string_end : StrState → List ℕ → Ctx → Stream → Stream
+string_end st indents ctx s =
     let had_end = same (peek_k ctx s) st.delim in
-    let ref_len = cond (st.triple && st.prev_newline && had_end) (some 0) st.ref_len in
-    let n : ℕ = elim ref_len [ | none ↦ 0 | some m ↦ m ] in
-    let s1 = cond (st.triple && leb 1 n) (dedent (reverse st.indent_chunks) n st.chunks s) (give st.chunks s) in
-    let chunks = s1.value in
-    let flags = cond st.raw 512 0 in
-    let s2 = cond had_end
-               (bump_c trivia_flag ctx (cond (eqb chunks 0) (bump_invisible st.chunk flags s1) s1))
-               (invisible_error trivia_flag (bytes "unterminated string literal") s1) in
-    emit st.mark (cond (is_string_delim st.delim) StringLit Cmdstring) ((cond st.triple 256 0) + flags) s2
-  where
-    -- Each indentation node takes `n` bytes from the chunk after it, which goes if it empties. It
-    -- gives the chunks that are left.
-    dedent : List ℕ → ℕ → ℕ → Stream → Stream
-    dedent [] n chunks s = give chunks s
-    dedent (p ∷ rest) n chunks s =
-        let s1 = steal p n s in
-        dedent rest n (cond (eqb s1.value 1) (chunks - 1) chunks) s1
+    let n = dedent_width st had_end in
+    let s1 = cond (st.triple && leb 1 n) (dedent indents n st.others s) (give (cond st.any 1 0) s) in
+    emit st.mark (cond (is_string_delim st.delim) StringLit Cmdstring) (cond st.triple 256 0 + cond st.raw 512 0)
+      (string_close st had_end ctx s1)
 
--- `parse_string`'s loop over chunks and interpolations.
-abbrev pub parse_string_loop : Go → Go → StrState → Ctx → Stream → Stream
-parse_string_loop go again st ctx s =
+-- An interpolation that is not one name or expression in parentheses, or is a generator.
+abbrev pub interp_bad : Brackets → Stream → Bool
+interp_bad b s =
+    not (not b.commas && eqb b.semis 0 && eqb b.items 1) || same_head (head_at (behind_at false s.count s) s) Generator
+
+-- `$(...)`
+abbrev pub interp_parens : Go → Ctx → Stream → Stream
+interp_parens go ctx s =
+    let m = position s in
+    let s1 = go (BracketsOf RParen AfterInterp true) ctx (bump_c trivia_flag ctx s) in
+    emit m Parens 0 (cond (interp_bad s1.brackets s1) (emit_error m Error 0 (bytes "invalid interpolation syntax") s1) s1)
+
+-- A name after `$`.
+abbrev pub interp_name : Kind → Bool
+interp_name k = same k Identifier || is_keyword k || is_word_operator k
+
+-- `$` and what it interpolates.
+abbrev pub interpolation : Go → Ctx → Stream → Stream
+interpolation go ctx s =
+    let s1 = bump_c trivia_flag ctx s in
+    let k = peek_k ctx s1 in
+    cond (same k LParen) (interp_parens go ctx s1)
+      (cond (same k KwVar) (bump_id 0 ctx s1)
+         (cond (interp_name k) (go (Atom true false) ctx s1)
+            (invisible_error 0 (bytes "identifier or parenthesized expression expected after $ in string") s1)))
+
+-- The state after an interpolation at `t`.
+abbrev pub interp_state : StrState → Ahead → StrState
+interp_state st t =
+    cond st.prev_newline
+      (record st { has_ref = true; ref_i = t.first; has_len = true; ref_len = 0; first = false; any = true;
+                   others = true; prev_newline = false })
+      (record st { first = false; any = true; others = true; prev_newline = false })
+
+-- A line break's byte.
+abbrev pub is_newline_byte : ℕ → Bool
+is_newline_byte b = eqb b 10 || eqb b 13
+
+-- The first and the last byte of a token.
+abbrev pub first_byte : Ahead → List ℕ → ℕ
+first_byte t src = get_or src t.first 0
+
+abbrev pub last_byte : Ahead → List ℕ → ℕ
+last_byte t src = get_or src (t.first + t.length - 1) 0
+
+-- A chunk that is just a line break.
+abbrev pub only_newline : Ahead → List ℕ → Bool
+only_newline t src =
+    (eqb t.length 1 && is_newline_byte (last_byte t src)) ||
+      (eqb t.length 2 && eqb (first_byte t src) 13 && eqb (last_byte t src) 10)
+
+-- The first chunk of a triple-quoted string, if it is just a line break: it is left out.
+abbrev pub first_newline : StrState → Ahead → List ℕ → Bool
+first_newline st t src = st.triple && st.first && only_newline t src
+
+-- A chunk at the start of a line in a triple-quoted string: its indentation counts.
+abbrev pub dedents : StrState → Ahead → List ℕ → Bool
+dedents st t src = st.triple && st.prev_newline && not (is_newline_byte (first_byte t src))
+
+-- The indentation so far, with this chunk's.
+abbrev pub indent_state : StrState → Ahead → List ℕ → StrState
+indent_state st t src =
+    cond st.has_ref
+      (record st { has_len = true;
+                   ref_len = min_len st.has_len st.ref_len (common src t.first st.ref_i (min_len st.has_len st.ref_len t.length)) })
+      (record st { has_ref = true; ref_i = t.first; has_len = true; ref_len = indentation src t.first t.length })
+
+-- The state after a chunk.
+abbrev pub chunk_state : StrState → Ahead → List ℕ → StrState
+chunk_state st t src =
+    let dedent = dedents st t src in
+    let st1 = cond dedent (indent_state st t src) st in
+    record st1 { prev_newline = cond st.triple (is_newline_byte (last_byte t src)) st1.prev_newline; first = false;
+                 any = true; others = st1.others || not dedent }
+
+-- The indentation nodes after a chunk.
+abbrev pub chunk_indents : StrState → Ahead → List ℕ → Stream → List ℕ
+chunk_indents st t indents s = cond (dedents st t s.src) (indents ++ [ suc s.count ]) indents
+
+-- A chunk, after an indentation node if its indentation counts.
+abbrev pub chunk_stream : StrState → Ahead → Ctx → Stream → Stream
+chunk_stream st t ctx s = bump_c (cond st.raw 512 0) ctx (cond (dedents st t s.src) (put_tombstone s) s)
+
+-- A token that the lexer found wrong in a string.
+abbrev pub string_error : Kind → Bool
+string_error k = same k ErrorInvalidInterpolationTerminator || same k ErrorInvalidUTF8
+
+-- `parse_string`'s loop over chunks and interpolations, with the indentation nodes so far.
+abbrev pub parse_string_loop : Go → Go → StrState → List ℕ → Ctx → Stream → Stream
+parse_string_loop go again st indents ctx s =
     let t = peek_t 1 ctx s in
     let k = t.kind in
-    let flags = cond st.raw 512 0 in
     cond (same k Dollar)
-      (cond st.raw (string_end st ctx s)
-         (let st1 = cond st.prev_newline (record st { ref_i = some t.first; ref_len = some 0 }) st in
-          let s1 = bump_c trivia_flag ctx s in
-          let k1 = peek_k ctx s1 in
-          let s2 = cond (same k1 LParen)
-                     (let m = position s1 in
-                      let s3 = go (BracketsOf RParen AfterInterp true) ctx (bump_c trivia_flag ctx s1) in
-                      let b = s3.brackets in
-                      let simple = not b.commas && eqb b.semis 0 && eqb b.items 1 in
-                      let generator : Bool = elim (node_at (behind_at false s3.count s3) s3) [
-                                        | none ↦ false | some n ↦ same_head n.head Generator ] in
-                      emit m Parens 0
-                        (cond (not simple || generator) (emit_error m Error 0 (bytes "invalid interpolation syntax") s3) s3))
-                     (cond (same k1 KwVar) (bump_id 0 ctx s1)
-                        (cond (same k1 Identifier || is_keyword k1 || is_word_operator k1) (go (Atom true false) ctx s1)
-                           (invisible_error 0 (bytes "identifier or parenthesized expression expected after $ in string") s1))) in
-          again (StringLoop (record st1 { first = false; chunks = suc st1.chunks; prev_newline = false })) ctx s2))
+      (cond st.raw (string_end st indents ctx s) (again (StringLoop (interp_state st t) indents) ctx (interpolation go ctx s)))
       (cond (same k st.chunk)
-         (let b = get_or s.src (t.first + t.length - 1) 0 in
-          let only_newline = (eqb t.length 1 && (eqb b 10 || eqb b 13)) ||
-                             (eqb t.length 2 && eqb (get_or s.src t.first 0) 13 && eqb b 10) in
-          cond (st.triple && st.first && only_newline)
-            (again (StringLoop (record st { first = false; prev_newline = true })) ctx (bump_c trivia_flag ctx s))
-            (let b0 = get_or s.src t.first 0 in
-             let dedent = st.triple && st.prev_newline && not (eqb b0 10) && not (eqb b0 13) in
-             let st1 = cond dedent
-                         (elim st.ref_i as (λ _. StrState) [
-                            | none ↦ record st { ref_i = some t.first; ref_len = some (indentation s.src t.first t.length) }
-                            | some ref ↦ record st { ref_len = some (min_ref st.ref_len (common s.src t.first ref (min_ref st.ref_len t.length))) } ])
-                         st in
-             let s1 = cond dedent (put_tombstone s) s in
-             let st2 = cond dedent (record st1 { indent_chunks = s1.count ∷ st1.indent_chunks }) st1 in
-             let st3 = cond st.triple (record st2 { prev_newline = eqb b 10 || eqb b 13 }) st2 in
-             again (StringLoop (record st3 { first = false; chunks = suc st3.chunks })) ctx (bump_c flags ctx s1)))
-         (cond (same k ErrorInvalidInterpolationTerminator || same k ErrorInvalidUTF8)
-            (again (StringLoop (record st { chunks = suc st.chunks })) ctx (bump_c 0 ctx s))
-            (string_end st ctx s)))
+         (cond (first_newline st t s.src)
+            (again (StringLoop (record st { first = false; prev_newline = true }) indents) ctx (bump_c trivia_flag ctx s))
+            (again (StringLoop (chunk_state st t s.src) (chunk_indents st t indents s)) ctx (chunk_stream st t ctx s)))
+         (cond (string_error k)
+            (again (StringLoop (record st { any = true; others = true }) indents) ctx (bump_c 0 ctx s))
+            (string_end st indents ctx s)))
 
 -- What ends `var"..."`: whitespace, an operator, a bracket, a separator, `@` or the end.
 abbrev pub var_ends : Ahead → Bool
@@ -2315,10 +2368,6 @@ parse_do go ctx0 s0 =
     emit mark (HeadToken KwDo) 0 (bump_closing_token KwEnd [] ctx (parse_block go Eq (position s2) ctx s2))
 
 -- `parse_import_atsym(ps, allow_quotes)`
--- The head of the node at a place, or `EndMarker`'s.
-abbrev pub head_at : ℕ → Stream → Head
-head_at at s = elim (node_at at s) [ | none ↦ HeadToken EndMarker | some n ↦ n.head ]
-
 -- Into parentheses, if the node at `p` is one.
 abbrev pub into_parens : ℕ → Stream → ℕ
 into_parens p s = cond (same_head (head_at p s) Parens) (first_child p s) p
@@ -2678,7 +2727,7 @@ dispatch go again (Import word prefix) ctx s = parse_import go word prefix ctx s
 dispatch go again Imports ctx s = parse_imports go ctx s
 dispatch go again (CatOf closer end_is_symbol) ctx s = parse_cat go closer end_is_symbol ctx s
 dispatch go again (StringOf raw) ctx s = parse_string go raw ctx s
-dispatch go again (StringLoop st) ctx s = parse_string_loop go again st ctx s
+dispatch go again (StringLoop st indents) ctx s = parse_string_loop go again st indents ctx s
 dispatch go again (Array mark closer end_is_symbol) ctx s = parse_array go mark closer end_is_symbol ctx s
 dispatch go again (ArrayLoop mark closer saved dim bp) ctx s = parse_array_loop go again mark closer saved dim bp ctx s
 dispatch go again (ArrayInner b mark dim bp) ctx s = parse_array_inner go again b mark dim bp ctx s

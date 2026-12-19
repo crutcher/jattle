@@ -9,9 +9,11 @@ use crate::kinds::code;
 use crate::classes::{is_operator, Prec};
 use crate::stream::{
     bump, bump_as, bump_invisible, bump_trivia, diagnose, diagnose_between, diagnose_next, diagnose_since, diagnose_space, emit, emit_error, give, invisible_error, is_trivia,
-    glue_two, node_at, peek_token, position, put_placeholder, split_dot_dotdot, split_into_dots, quiet_error, reset_node, same, split_last, Ahead, Brackets, Cat, Ctx, Sep, Dotted, Mark, State,
+    glue_two, node_at, peek_token, position, put_placeholder, put_tombstone, split_dot_dotdot, split_into_dots, quiet_error, reset_node, same, split_last, Ahead, Brackets, Cat, Ctx, Sep, Dotted, Mark, State,
 };
 use crate::tree::{Head, Node};
+
+ghost { from native.List use get_or };
 use crate::token::{Kind, Token};
 
 ghost { use Rattle.syntax.specs.Parse as spec };
@@ -83,6 +85,27 @@ pub struct BracketsState {
     pub splat: bool,
     pub trailing: bool,
     pub generated: bool,
+}
+
+/// `parse_string`'s state: its mark, delimiter and kind of chunk, whether it is triple-quoted or raw,
+/// the reference indentation's place (if `has_ref`) and width (if `has_len`), whether the next chunk
+/// is the first, whether there are chunks and chunks that dedenting can't remove, and whether the last
+/// chunk ended a line. The indentation nodes so far are passed beside it.
+#[derive(Clone, Copy)]
+pub struct StrState {
+    pub mark: Mark,
+    pub delim: Kind,
+    pub triple: bool,
+    pub chunk: Kind,
+    pub raw: bool,
+    pub has_ref: bool,
+    pub ref_i: usize,
+    pub has_len: bool,
+    pub ref_len: usize,
+    pub first: bool,
+    pub any: bool,
+    pub others: bool,
+    pub prev_newline: bool,
 }
 
 /// The parse functions that others take as their `down`, as JuliaSyntax passes functions.
@@ -560,6 +583,7 @@ pub fn peek_k2(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Kind
 pub fn peek_t(n: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Ahead
     requires { m.fits src.now tokens.now s.now }
     ensures { result ≡ spec.peek_t n ctx (m.model src.now tokens.now s.now) }
+    ensures in_source { result.first + result.length ≤ length src.now }
 {
     peek_token(n, ctx.whitespace_newline, src, tokens, s)
 }
@@ -3554,6 +3578,358 @@ pub fn cat_items(d: usize, mark: Mark, closer: Kind, end_is_symbol: bool, ctx: C
     parse_array(d, mark, closer, end_is_symbol, ctx, src, tokens, s);
 }
 
+/// A byte of the source, or 0 past its end.
+pub fn byte_at(src: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or src.now i 0 }
+{
+    if i < src.len() { src[i] } else { 0 }
+}
+
+/// A space or a tab.
+pub fn is_indentation(b: u8) -> bool
+    ensures { result ≡ spec.is_indentation b }
+{
+    b == 32 || b == 9
+}
+
+/// A line break's byte.
+pub fn is_newline_byte(b: u8) -> bool
+    ensures { result ≡ spec.is_newline_byte b }
+{
+    b == 10 || b == 13
+}
+
+/// The first byte of a token.
+pub fn first_byte(t: Ahead, src: &[u8]) -> u8
+    ensures { result ≡ spec.first_byte t src.now }
+{
+    byte_at(src, t.first)
+}
+
+/// The last byte of a token.
+pub fn last_byte(t: Ahead, src: &[u8]) -> u8
+    requires { t.first + t.length ≤ length src.now }
+    ensures { result ≡ spec.last_byte t src.now }
+{
+    let e = t.first + t.length;
+    byte_at(src, if e >= 1 { e - 1 } else { 0 })
+}
+
+/// A chunk that is just a line break.
+pub fn only_newline(t: Ahead, src: &[u8]) -> bool
+    requires { t.first + t.length ≤ length src.now }
+    ensures { result ≡ spec.only_newline t src.now }
+{
+    let b = last_byte(t, src);
+    if t.length == 1 {
+        return is_newline_byte(b);
+    }
+    t.length == 2 && first_byte(t, src) == 13 && b == 10
+}
+
+/// The first chunk of a triple-quoted string, if it is just a line break.
+pub fn first_newline(st: StrState, t: Ahead, src: &[u8]) -> bool
+    requires { t.first + t.length ≤ length src.now }
+    ensures { result ≡ spec.first_newline st t src.now }
+{
+    st.triple && st.first && only_newline(t, src)
+}
+
+/// A chunk at the start of a line in a triple-quoted string.
+pub fn dedents(st: StrState, t: Ahead, src: &[u8]) -> bool
+    ensures { result ≡ spec.dedents st t src.now }
+{
+    st.triple && st.prev_newline && !is_newline_byte(first_byte(t, src))
+}
+
+/// `min`, where no length so far is JuliaSyntax's `typemax(Int)`.
+pub fn min_len(has: bool, len: usize, j: usize) -> usize
+    ensures { result ≡ spec.min_len has len j }
+    ensures below { result ≤ j }
+{
+    if has && len <= j { len } else { j }
+}
+
+/// How many bytes at `at` in the source are indentation, at most `max`.
+pub fn indentation(src: &[u8], at: usize, max: usize) -> usize
+    ensures { result ≡ spec.indentation src.now at max }
+{
+    let mut p = at;
+    let mut f = max;
+    let mut c = 0;
+    while f > 0 {
+        if p >= src.len() {
+            return c;
+        }
+        if !is_indentation(src[p]) {
+            return c;
+        }
+        c += 1;
+        p += 1;
+        f -= 1;
+    }
+    c
+}
+
+/// How many bytes at `a` and at `b` in the source agree, at most `max`.
+pub fn common(src: &[u8], a: usize, b: usize, max: usize) -> usize
+    requires { a + max ≤ length src.now }
+    requires { b ≤ length src.now }
+    ensures { result ≡ spec.common src.now a b max }
+{
+    let mut i = a;
+    let mut j = b;
+    let mut f = max;
+    let mut c = 0;
+    while f > 0 {
+        if byte_at(src, i) != byte_at(src, j) {
+            return c;
+        }
+        c += 1;
+        i += 1;
+        j += 1;
+        f -= 1;
+    }
+    c
+}
+
+/// The indentation so far, with this chunk's.
+pub fn indent_state(st: StrState, t: Ahead, src: &[u8]) -> StrState
+    requires { t.first + t.length ≤ length src.now }
+    requires { st.ref_i ≤ length src.now }
+    ensures { result ≡ spec.indent_state st t src.now }
+    ensures ref_ok { result.ref_i ≤ length src.now }
+{
+    if st.has_ref {
+        let w = min_len(st.has_len, st.ref_len, t.length);
+        StrState { mark: st.mark, delim: st.delim, triple: st.triple, chunk: st.chunk, raw: st.raw, has_ref: st.has_ref, ref_i: st.ref_i, has_len: true, ref_len: min_len(st.has_len, st.ref_len, common(src, t.first, st.ref_i, w)), first: st.first, any: st.any, others: st.others, prev_newline: st.prev_newline }
+    } else {
+        StrState { mark: st.mark, delim: st.delim, triple: st.triple, chunk: st.chunk, raw: st.raw, has_ref: true, ref_i: t.first, has_len: true, ref_len: indentation(src, t.first, t.length), first: st.first, any: st.any, others: st.others, prev_newline: st.prev_newline }
+    }
+}
+
+/// The state after a chunk.
+pub fn chunk_state(st: StrState, t: Ahead, src: &[u8]) -> StrState
+    requires { t.first + t.length ≤ length src.now }
+    requires { st.ref_i ≤ length src.now }
+    ensures { result ≡ spec.chunk_state st t src.now }
+    ensures ref_ok { result.ref_i ≤ length src.now }
+{
+    let dedent = dedents(st, t, src);
+    let st1 = if dedent { indent_state(st, t, src) } else { st };
+    let prev_newline = if st.triple { is_newline_byte(last_byte(t, src)) } else { st1.prev_newline };
+    StrState { mark: st1.mark, delim: st1.delim, triple: st1.triple, chunk: st1.chunk, raw: st1.raw, has_ref: st1.has_ref,
+               ref_i: st1.ref_i, has_len: st1.has_len, ref_len: st1.ref_len, first: false, any: true,
+               others: st1.others || !dedent, prev_newline: prev_newline }
+}
+
+/// The state after an interpolation at `t`.
+pub fn interp_state(st: StrState, t: Ahead, src: &[u8]) -> StrState
+    requires { t.first + t.length ≤ length src.now }
+    requires { st.ref_i ≤ length src.now }
+    ensures { result ≡ spec.interp_state st t }
+    ensures ref_ok { result.ref_i ≤ length src.now }
+{
+    if st.prev_newline {
+        StrState { mark: st.mark, delim: st.delim, triple: st.triple, chunk: st.chunk, raw: st.raw, has_ref: true, ref_i: t.first, has_len: true, ref_len: 0, first: false, any: true, others: true, prev_newline: false }
+    } else {
+        StrState { mark: st.mark, delim: st.delim, triple: st.triple, chunk: st.chunk, raw: st.raw, has_ref: st.has_ref, ref_i: st.ref_i, has_len: st.has_len, ref_len: st.ref_len, first: false, any: true, others: true, prev_newline: false }
+    }
+}
+
+/// The state after the first chunk, a line break.
+pub fn first_newline_state(st: StrState) -> StrState
+    ensures { result ≡ record st { first = false; prev_newline = true } }
+{
+    StrState { mark: st.mark, delim: st.delim, triple: st.triple, chunk: st.chunk, raw: st.raw, has_ref: st.has_ref, ref_i: st.ref_i, has_len: st.has_len, ref_len: st.ref_len, first: false, any: st.any, others: st.others, prev_newline: true }
+}
+
+/// The state after an error token.
+pub fn error_state(st: StrState) -> StrState
+    ensures { result ≡ record st { any = true; others = true } }
+{
+    StrState { mark: st.mark, delim: st.delim, triple: st.triple, chunk: st.chunk, raw: st.raw, has_ref: st.has_ref, ref_i: st.ref_i, has_len: st.has_len, ref_len: st.ref_len, first: st.first, any: true, others: true, prev_newline: st.prev_newline }
+}
+
+/// `parse_string`'s state at its start.
+pub fn string_start(mark: Mark, delim: Kind, raw: bool) -> StrState
+    ensures { result ≡ spec.string_start mark delim raw }
+{
+    StrState { mark: mark, delim: delim, triple: same(delim, Kind::TripleQuote) || same(delim, Kind::TripleBacktick),
+               chunk: if is_string_delim(delim) { Kind::String } else { Kind::CmdString }, raw: raw, has_ref: false,
+               ref_i: 0, has_len: false, ref_len: 0, first: true, any: false, others: false, prev_newline: false }
+}
+
+/// A token that the lexer found wrong in a string.
+pub fn string_error(k: Kind) -> bool
+    ensures { result ≡ spec.string_error k }
+{
+    same(k, Kind::ErrorInvalidInterpolationTerminator) || same(k, Kind::ErrorInvalidUTF8)
+}
+
+/// A name after `$`.
+pub fn interp_name(k: Kind) -> bool
+    ensures { result ≡ spec.interp_name k }
+{
+    same(k, Kind::Identifier) || is_keyword(k) || is_word_operator(k)
+}
+
+/// An interpolation that is not one expression in parentheses, or is a generator.
+pub fn interp_bad(b: Brackets, src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.interp_bad b (m.model src.now tokens.now s.now) }
+{
+    if !(!b.commas && b.semis == 0 && b.items == 1) {
+        return true;
+    }
+    let at = behind_at(false, s.out.len(), src, tokens, s);
+    same_head(head_at(at, src, tokens, s), Head::Generator)
+}
+
+/// The indentation that a triple-quoted string loses.
+pub fn dedent_width(st: StrState, had_end: bool) -> usize
+    ensures { result ≡ spec.dedent_width st had_end }
+{
+    if st.triple && st.prev_newline && had_end { 0 } else if st.has_len { st.ref_len } else { 0 }
+}
+
+/// The indentation's node becomes whitespace.
+pub fn widen(at: usize, n: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.widen at n (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    if at >= 1 && at - 1 < s.out.len() {
+        let m0 = s.out[at - 1];
+        s.out[at - 1] = Node { head: Head::Token(Kind::Whitespace), flags: 1, span: n, descendants: m0.descendants,
+                               leaf: m0.leaf, orig: m0.orig };
+    }
+}
+
+/// The node after it gives `n` bytes.
+pub fn narrow(at: usize, n: usize, empty: bool, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.narrow at n empty (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    if at < s.out.len() {
+        let m1 = s.out[at];
+        let span = if m1.span >= n { m1.span - n } else { 0 };
+        s.out[at] = Node { head: if empty { Head::Tombstone } else { m1.head }, flags: m1.flags, span: span,
+                           descendants: m1.descendants, leaf: m1.leaf, orig: m1.orig };
+    }
+}
+
+/// `steal_token_bytes!`
+pub fn steal(at: usize, n: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.steal at n (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let empty = match node_at_after(at, src, tokens, s) {
+        None => false,
+        Some(m1) => m1.span == n,
+    };
+    widen(at, n, src, tokens, s);
+    narrow(at, n, empty, src, tokens, s);
+    give(if empty { 1 } else { 0 }, src, tokens, s);
+}
+
+/// The node after the one at a place.
+pub fn node_at_after(at: usize, src: &[u8], tokens: &[Token], s: &State) -> Option<Node>
+    ensures { result ≡ st.node_at (at + 1) (m.model src.now tokens.now s.now) }
+{
+    if at < s.out.len() { Some(s.out[at]) } else { None }
+}
+
+/// Each indentation node takes `n` bytes from the chunk after it.
+pub fn dedent(indents: &[usize], n: usize, left: bool, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.dedent indents.now n left (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let mut any = left;
+    for &p in indents {
+        steal(p, n, src, tokens, s);
+        any = any || s.value == 0;
+    }
+    give(if any { 1 } else { 0 }, src, tokens, s);
+}
+
+pub fn string_close(st: StrState, had_end: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.string_close st had_end ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if !had_end {
+        invisible_error(1, bytes_of(b"unterminated string literal"), src, tokens, s);
+        return;
+    }
+    if s.value == 0 {
+        bump_invisible(st.chunk, if st.raw { 512 } else { 0 }, src, tokens, s);
+    }
+    bump_c(1, ctx, src, tokens, s);
+}
+
+pub fn string_end(st: StrState, indents: &[usize], ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.string_end st indents.now ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let had_end = same(peek_k(ctx, src, tokens, s), st.delim);
+    let n = dedent_width(st, had_end);
+    if st.triple && 1 <= n {
+        dedent(indents, n, st.others, src, tokens, s);
+    } else {
+        give(if st.any { 1 } else { 0 }, src, tokens, s);
+    }
+    string_close(st, had_end, ctx, src, tokens, s);
+    let f: u16 = if st.triple { 256 } else { 0 };
+    let g: u16 = if st.raw { 512 } else { 0 };
+    emit(st.mark, if is_string_delim(st.delim) { Head::StringLit } else { Head::Cmdstring }, f + g, src, tokens, s);
+}
+
+/// A chunk, after an indentation node if its indentation counts.
+pub fn chunk_step(st: StrState, t: Ahead, indents: &mut Vec<usize>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { indents.new ≡ spec.chunk_indents st t indents.old (m.model src.now tokens.now s.old) }
+    ensures { m.model src.now tokens.now s.new ≡ spec.chunk_stream st t ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if dedents(st, t, src) {
+        put_tombstone(src, tokens, s);
+        indents.push(s.out.len());
+    }
+    bump_c(if st.raw { 512 } else { 0 }, ctx, src, tokens, s);
+}
+
+pub fn interp_parens(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.interp_parens (m.runs tokens.now d) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mk = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    parse_brackets(d, Kind::RParen, After::AfterInterp, true, ctx, src, tokens, s);
+    if interp_bad(s.brackets, src, tokens, s) {
+        emit_error(mk, Head::Error, 0, bytes_of(b"invalid interpolation syntax"), src, tokens, s);
+    }
+    emit(mk, Head::Parens, 0, src, tokens, s);
+}
+
+pub fn interpolation(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.interpolation (m.runs tokens.now d) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_c(1, ctx, src, tokens, s);
+    let k = peek_k(ctx, src, tokens, s);
+    if same(k, Kind::LParen) {
+        interp_parens(d, ctx, src, tokens, s);
+    } else if same(k, Kind::KwVar) {
+        bump_id(0, ctx, src, tokens, s);
+    } else if interp_name(k) {
+        parse_atom(d, true, false, ctx, src, tokens, s);
+    } else {
+        invisible_error(0, bytes_of(b"identifier or parenthesized expression expected after $ in string"), src, tokens, s);
+    }
+}
+
 // ---- The parse functions
 
 /// `parse_toplevel_from`
@@ -4898,7 +5274,58 @@ pub fn parse_string(d: usize, a0: bool, ctx: Ctx, src: &[u8], tokens: &[Token], 
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    let delim = peek_k(ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    parse_string_loop(d - 1, string_start(mark, delim, a0), Vec::new(), ctx, src, tokens, s);
+}
+
+/// `parse_string`'s loop over chunks and interpolations.
+pub fn parse_string_loop(d: usize, a0: StrState, a1: Vec<usize>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    requires ref_ok { a0.ref_i ≤ length src.now }
+    ensures { m.model src.now tokens.now s.new ≡ m.runs tokens.now d (spec.StringLoop a0 a1) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if d == 0 {
+        too_deep(src, tokens, s);
+        return;
+    }
+    let mut st = a0;
+    let mut indents = a1;
+    let mut l = tokens.len();
+    'again: loop {
+        let t = peek_t(1, ctx, src, tokens, s);
+        let k = t.kind;
+        if same(k, Kind::Dollar) {
+            if st.raw {
+                string_end(st, &indents, ctx, src, tokens, s);
+                return;
+            }
+            let st1 = interp_state(st, t, src);
+            interpolation(d - 1, ctx, src, tokens, s);
+            st = st1;
+        } else if same(k, st.chunk) {
+            if first_newline(st, t, src) {
+                bump_c(1, ctx, src, tokens, s);
+                st = first_newline_state(st);
+            } else {
+                let st1 = chunk_state(st, t, src);
+                chunk_step(st, t, &mut indents, ctx, src, tokens, s);
+                st = st1;
+            }
+        } else if string_error(k) {
+            bump_c(0, ctx, src, tokens, s);
+            st = error_state(st);
+        } else {
+            string_end(st, &indents, ctx, src, tokens, s);
+            return;
+        }
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_cat`
