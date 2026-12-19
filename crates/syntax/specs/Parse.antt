@@ -10,16 +10,16 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.syntax.specs.Stream use
     Ahead, Mark, Stream, bump, bump_as, bump_invisible, bump_invisible_error, bump_trivia, diagnose_between,
     Cat, diagnose_next, diagnose_since, diagnose_space, emit, emit_error, give, glue_two, invisible_error, is_trivia, node_at, peek,
-    peek_token, position, put_tombstone, quiet_error, reset_at, same, split_last, start, trivia_flag, with_flag
+    peek_token, position, put_placeholder, put_tombstone, quiet_error, split_dot_dotdot, split_into_dots, reset_at, same, split_last, start, trivia_flag, with_flag
 from Rattle.syntax.specs.Classes use
     is_block_continuation_keyword, is_contextual_keyword, is_error, is_keyword, is_literal, is_number,
     is_operator, kind_text, prec, same_head, same_prec
 from Rattle.syntax.types use
-    Amp, AmpAmp, Arrow, At, BarBar, BinInt, Char, Colon, ColonColon, ColonEq, Comma, Dollar, Dot, DotDotDot,
+    Amp, AmpAmp, Arrow, At, BarBar, DotDot, BinInt, Char, Colon, ColonColon, ColonEq, Comma, Dollar, Dot, DotDotDot,
     EndMarker, Eq, ErrorInvalidOperator, ErrorStarStar, Float, Float32, Greater, HexInt, Identifier, Integer,
     KwAbstract, KwBaremodule, KwBegin, KwBreak, KwCatch, KwConst, KwContinue, KwDo, KwElse, KwElseif, KwEnd,
     KwExport, KwFinally, KwFor, KwFunction, KwGlobal, KwIf, KwImport, KwIn, KwIsa, KwLet, KwLocal, KwMacro,
-    KwDoc, KwModule, KwMutable, KwOuter, KwPrimitive, KwQuote, KwReturn, KwStruct, KwTry, KwType, KwUsing, KwVar, KwWhere,
+    KwAs, KwDoc, KwModule, KwMutable, KwOuter, KwPublic, KwPrimitive, KwQuote, KwReturn, KwStruct, KwTry, KwType, KwUsing, KwVar, KwWhere,
     KwWhile, LBrace, LBracket, LParen, LPipe, Less, Minus, NewlineWs, Not, OctInt, OpEq, Plus, PlusPlus,
     Prime, Question, Quote, RBrace, RBracket, RPipe, RParen, Semicolon, Star, Subtype, Supertype, Tilde,
     TripleQuote, Backtick, TripleBacktick, LongArrow, String, CmdString, ErrorInvalidInterpolationTerminator,
@@ -27,7 +27,7 @@ from Rattle.syntax.types use
     UnicodeOperator, token-Kind as Kind, token-Token as Token
 from Rattle.syntax.types use
     Block, Braces, Bracescat, Call, CharLit, Comparison, Comprehension, Curly, Dotcall, Filter, Generator, Hcat,
-    CmdMacroName, Cmdstring, Iteration, MacroName, Macrocall, Ncat, Nrow, StrMacroName, Parameters, Ref, Row, TypedComprehension, TypedHcat, TypedNcat, TypedVcat, Vcat, Vect, DotAndAnd, DotEq, DotOpEq, DotOrOr, Error, Juxtapose, Parens, StringLit,
+    CmdMacroName, Cmdstring, Importpath, Iteration, MacroName, Macrocall, Ncat, Nrow, StrMacroName, Parameters, Ref, Row, TypedComprehension, TypedHcat, TypedNcat, TypedVcat, Vcat, Vect, DotAndAnd, DotEq, DotOpEq, DotOrOr, Error, Juxtapose, Parens, StringLit,
     Tombstone, Toplevel, Tuple, tree-Head as Head, tree-Node as Node, Token as HeadToken
 from Rattle.syntax.types use
     classes-Prec as Prec, Arrow as PArrow, Assignment, Bitshift, Colon as PColon, Comparison as PComparison,
@@ -112,6 +112,8 @@ pub data After : Type 0 where
   AfterUnary : Bool → After
   -- `parse_string`'s `$(...)`: never `parameters`
   AfterInterp : After
+  -- `parse_function_signature`'s `(...)`: `parameters` if it is an anonymous function's arguments
+  AfterFunction : After
 
 -- `parse_string`'s state: its mark, delimiter and chunk kind, whether it is triple and raw, the
 -- reference for dedenting (`indent_ref_i` and `indent_ref_len`, `none` before there is one), the
@@ -164,12 +166,10 @@ pub data Which : Type 0 where
   ToplevelFrom : Mark → Which
   -- `parse_stmts`
   Stmts : Which
-  -- `parse_Nary` for statements (`block` false) or a block (true)
-  Nary : Bool → Which
+  -- `parse_Nary` for statements (`block` false) or a block (true), with its `down`
+  Nary : Bool → Which → Which
   -- `parse_Nary`'s loop, with how many delimiters it has seen
-  NaryLoop : Bool → ℕ → Which
-  -- What a statement is: `parse_public` for statements, and `parse_eq` in a block
-  Statement : Bool → Which
+  NaryLoop : Bool → Which → ℕ → Which
   Eq : Which
   EqStar : Which
   -- `parse_assignment`, with its `down`
@@ -251,8 +251,29 @@ pub data Which : Type 0 where
   -- `parse_macro_name`, and `parse_space_separated_exprs` with how many so far
   MacroNameOf : Which
   SpaceSeparated : ℕ → Which
-  -- `parse_do`, which comes with reserved words
+  -- `parse_do`
   DoBlock : Which
+  -- `parse_comma_separated`, with its `down` and how many so far
+  CommaSep : Which → ℕ → Which
+  -- `parse_public`, `parse_docstring` with its `down`, and `parse_struct_field`
+  Public : Which
+  Docstring : Which → Which
+  StructField : Which
+  -- `parse_if_elseif`, with `is_elseif` and `is_elseif_whitespace_err`
+  IfElseif : Bool → Bool → Which
+  -- `parse_global_local_const_vars`, `parse_function_signature` with `is_function`, `parse_try` and
+  -- `parse_catch`
+  Vars : Which
+  FunctionSignature : Bool → Which
+  Try : Which
+  Catch : Which
+  -- `parse_import_atsym` with `allow_quotes`, `parse_import_path` and its loop, `parse_import` with its
+  -- word and `has_import_prefix`, and `parse_imports`
+  ImportAtsym : Bool → Which
+  ImportPath : Which
+  ImportRest : Which
+  Import : Kind → Bool → Which
+  Imports : Which
   -- What later layers of #17 will parse: reserved words, and brackets, strings and macros in atoms
   Resword : Which
   AtomLater : Which
@@ -281,21 +302,21 @@ nary_closer block k =
       (same k NewlineWs)
 
 -- `parse_Nary`: things separated by delimiters. It gives 1 if a node is to be emitted around them.
-abbrev pub parse_nary : Go → Bool → Ctx → Stream → Stream
-parse_nary go block ctx s0 =
+abbrev pub parse_nary : Go → Bool → Which → Ctx → Stream → Stream
+parse_nary go block down ctx s0 =
     let s = bump_trivia true s0 in
     let k = peek_in ctx s in
     cond (nary_closer block k) (give 1 s)
-      (go (NaryLoop block 0) ctx (cond (nary_delimiter block k) s (go (Statement block) ctx s)))
+      (go (NaryLoop block down 0) ctx (cond (nary_delimiter block k) s (go down ctx s)))
 
 -- `parse_Nary`'s loop.
-abbrev pub parse_nary_loop : Go → Bool → ℕ → Ctx → Stream → Stream
-parse_nary_loop go block n ctx s0 =
+abbrev pub parse_nary_loop : Go → Bool → Which → ℕ → Ctx → Stream → Stream
+parse_nary_loop go block down n ctx s0 =
     cond (not (nary_delimiter block (peek_in ctx s0))) (give (cond (eqb n 0) 0 1) s0)
       (let s = bump trivia_flag ctx.whitespace_newline s0 in
        let k = peek_in ctx s in
        cond (same k EndMarker || nary_closer block k) (give 1 s)
-         (go (NaryLoop block (suc n)) ctx (cond (nary_delimiter block k) s (go (Statement block) ctx s))))
+         (go (NaryLoop block down (suc n)) ctx (cond (nary_delimiter block k) s (go down ctx s))))
 
 -- Bumps tokens until a line break or the end. `fuel` bounds it: each bump reads a token.
 abbrev pub bump_while_not_newline : ℕ → Stream → Stream
@@ -309,7 +330,7 @@ bump_while_not_newline (suc n) s =
 abbrev pub parse_stmts : Go → Ctx → Stream → Stream
 parse_stmts go ctx s0 =
     let mark = position s0 in
-    let s1 = go (Nary false) ctx s0 in
+    let s1 = go (Nary false Public) ctx s0 in
     let junk = position s1 in
     let s2 = junk_to_line_end s1 in
     let s3 = cond (eqb junk.count s2.count) s2
@@ -796,7 +817,7 @@ parse_range_colons go mark n ctx s =
                   (emit mark Call infix_flag (bump_invisible_err (bytes "missing last argument in range expression") s1)))
                (cond had_newline
                   (emit mark Call infix_flag
-                     (invisible_error 0 []
+                     (quiet_error 0
                         (diagnose_space false (bytes "line break after `:` in range expression") s1)))
                   (let s2 = go InvalidOps ctx s1 in
                    cond (eqb (suc n) 2) (go (RangeColons mark 0) ctx (emit mark Call infix_flag s2))
@@ -967,6 +988,8 @@ after_rule (AfterParen has initial_semi) commas splat semis items s =
     commas || (splat && leb 1 semis) || (initial_semi && (eqb semis 1 || leb 1 items)) ||
       (same (peek 2 true s) Arrow && not (behind_is (λ h. same_head h (HeadToken KwWhere)) s) && not has)
 after_rule AfterInterp commas splat semis items s = false
+after_rule AfterFunction commas splat semis items s =
+    (not (same (peek 2 true s) LParen || same (peek 2 true s) Dot) && not (was_eventually_call s)) || commas
 after_rule (AfterUnary initial_semi) commas splat semis items s =
     commas || splat || (initial_semi && leb 1 items) || (initial_semi && eqb semis 1) ||
       (eqb semis 0 && eqb items 0)
@@ -983,8 +1006,9 @@ brackets_end go st ctx s =
     let needs = after_rule st.after st.commas st.splat st.semis st.items s1 in
     let s2 = cond needs (reset_all params s1) s1 in
     let s3 = bump_closing_token st.closer (bytes " or `,`") ctx s2 in
+    let parse_call = same (peek 2 true s1) LParen || same (peek 2 true s1) Dot in
     record s3 { brackets = record { commas = st.commas; splat = st.splat; semis = st.semis; items = st.items;
-                                    needs = needs; trailing = st.trailing } }
+                                    needs = needs; trailing = st.trailing; parse_call = parse_call } }
   where
     reset_all : List ℕ → Stream → Stream
     reset_all [] s = s
@@ -1156,7 +1180,7 @@ parse_macro_name go ctx s0 =
       | some b ↦
           cond (not b.leaf && same_head b.head Parens)
             (diagnose_since mark true (bytes "parenthesizing macro names is unnecessary") s1)
-            (cond (not (on_token is_error b.head) && (b.leaf || same_head b.head (HeadToken KwVar))) s1
+            (cond (not (same_head b.head Error || on_token is_error b.head) && (b.leaf || same_head b.head (HeadToken KwVar))) s1
                (emit_error mark Error 0 (bytes "invalid macro name") s1))
     ]
 
@@ -1647,7 +1671,7 @@ parse_atom go check has ctx s0 =
       (cond (same k Backtick || same k TripleBacktick) (go (StringOf true) ctx s)
       (cond (is_literal k) (bump_c 0 ctx s)
       (cond (is_closing_token ctx k)
-         (invisible_error 0 []
+         (quiet_error 0
             (diagnose_next false (cond (same k EndMarker) (bytes "premature end of input")
                                     (bytes "unexpected `" ++ kind_text k ++ bytes "`")) s))
          (bump_error 0 (bytes "invalid syntax atom") ctx s))))))))))))))))))
@@ -1673,29 +1697,397 @@ parse_atom go check has ctx s0 =
         cond (is_closing_token ctx t.kind && (not (is_keyword t.kind) || t.space)) (bump_c 0 ctx s)
           (let s1 = bump_c trivia_flag ctx s in
            let s2 = cond t.space
-                      (bump_trivia_error trivia_flag false (bytes "whitespace not allowed after `:` used for quoting") s1)
+                      (bump_trivia_error trivia_flag true (bytes "whitespace not allowed after `:` used for quoting") s1)
                       s1 in
            emit mark (HeadToken KwQuote) 256 (go (Atom false false) (without_end_symbol ctx) s2))
-
--- `parse_resword`: reserved words. Coming in #17: for now an error.
-abbrev pub parse_resword : Go → Ctx → Stream → Stream
-parse_resword go ctx s = bump_error 0 (bytes "reserved words are not parsed yet") ctx s
 
 -- What later layers will parse: for now an error over one token.
 abbrev pub parse_later : Go → Ctx → Stream → Stream
 parse_later go ctx s = bump_error 0 (bytes "not parsed yet") ctx s
 
--- A statement: `parse_public` and `parse_docstring` at the top, and `parse_eq` in a block.
--- Docstrings and `public` come with strings and reserved words (#17).
-abbrev pub parse_statement : Go → Bool → Ctx → Stream → Stream
-parse_statement go block ctx s = go Eq ctx s
+-- ---- Statements, blocks and reserved words
+
+-- `normal_context`
+abbrev pub normal_ctx : Ctx → Ctx
+normal_ctx ctx = record ctx { range_colon_enabled = true; space_sensitive = false; where_enabled = true;
+                              for_generator = false; end_symbol = false; whitespace_newline = false }
+
+-- `parse_block(ps, down, mark)`
+abbrev pub parse_block : Go → Which → Mark → Ctx → Stream → Stream
+parse_block go down mark ctx s = emit mark Block 0 (go (Nary true down) ctx s)
+
+-- `parse_comma_separated(ps, down)`'s loop: it gives how many it parsed.
+abbrev pub parse_comma_separated : Go → Which → ℕ → Ctx → Stream → Stream
+parse_comma_separated go down n ctx s0 =
+    let s = go down ctx s0 in
+    cond (same (peek_k ctx s) Comma) (go (CommaSep down (suc n)) ctx (bump_c trivia_flag ctx s)) (give (suc n) s)
+
+-- `bump_semicolon_trivia`
+abbrev pub bump_semicolon_trivia : Ctx → Stream → Stream
+bump_semicolon_trivia ctx s = go (length s.rest) s
+  where
+    go : ℕ → Stream → Stream
+    go zero s = s
+    go (suc f) s = cond (same (peek_k ctx s) Semicolon || same (peek_k ctx s) NewlineWs) (go f (bump_c trivia_flag ctx s)) s
+
+-- `parse_public`
+abbrev pub parse_public : Go → Ctx → Stream → Stream
+parse_public go ctx s =
+    cond (same (peek_k ctx s) KwPublic)
+      (let k2 = peek_k2 ctx s in
+       cond (same k2 LParen || same k2 Eq || same k2 LBracket)
+         (go (Docstring Eq) ctx (diagnose_next true (bytes "using public as an identifier is deprecated") s))
+         (go Resword ctx s))
+      (go (Docstring Eq) ctx s)
+
+-- `parse_docstring(ps, down)`
+abbrev pub parse_docstring : Go → Which → Ctx → Stream → Stream
+parse_docstring go down ctx s0 =
+    let mark = position s0 in
+    let s = go down ctx s0 in
+    cond (not (behind_is (λ h. same_head h StringLit) s)) s
+      (let k = peek_k ctx s in
+       cond (is_closing_token ctx k) s
+         (cond (same k NewlineWs)
+            (let k2 = peek_k2 ctx s in
+             cond (is_closing_token ctx k2 || same k2 NewlineWs) s
+               (emit mark (HeadToken KwDoc) 0 (go down ctx (bump_c trivia_flag ctx s))))
+            (emit mark (HeadToken KwDoc) 0 (go down ctx s))))
+
+-- `parse_struct_field`
+abbrev pub parse_struct_field : Go → Ctx → Stream → Stream
+parse_struct_field go ctx s =
+    let mark = position s in
+    cond (same (peek_k ctx s) KwConst) (emit mark (HeadToken KwConst) 0 (go Eq ctx (bump_c trivia_flag ctx s)))
+      (go Eq ctx s)
+
+-- `parse_if_elseif(ps, is_elseif, is_elseif_whitespace_err)`
+abbrev pub parse_if_elseif : Go → Bool → Bool → Ctx → Stream → Stream
+parse_if_elseif go is_elseif ws_err ctx s0 =
+    let mark = position s0 in
+    let word = cond ws_err KwElseif (peek_k ctx s0) in
+    let s = cond ws_err s0 (bump_c trivia_flag ctx s0) in
+    let k = peek_k ctx s in
+    let s1 = cond (same k NewlineWs || same k KwEnd)
+               (bump_trivia_error 0 true (bytes "missing condition in `" ++ kind_text word ++ bytes "`") s)
+               (go Cond ctx s) in
+    let s2 = bump_trivia true (parse_block go Eq (position s1) ctx s1) in
+    let k2 = peek_k ctx s2 in
+    let s3 = cond (same k2 KwElseif) (go (IfElseif true false) ctx s2)
+               (cond (same k2 KwElse)
+                  (let emark = position s2 in
+                   let s4 = bump_c trivia_flag ctx s2 in
+                   cond (same (peek_k ctx s4) KwIf)
+                     (go (IfElseif true true) ctx
+                        (emit_error emark Error trivia_flag (bytes "use `elseif` instead of `else if`") (bump_c trivia_flag ctx s4)))
+                     (parse_block go Eq (position s4) ctx s4))
+                  s2) in
+    emit mark (HeadToken word) 0 (cond is_elseif s3 (bump_closing_token KwEnd [] ctx s3))
+
+-- `parse_global_local_const_vars`: it gives 1 if there was a plain `=`.
+abbrev pub parse_vars : Go → Ctx → Stream → Stream
+parse_vars go ctx s0 =
+    let mark = position s0 in
+    let s = go (CommaList false) ctx s0 in
+    let n = s.value in
+    let d = peek_dotted false ctx s in
+    let s1 = cond (op_test (ByPrec Assignment) d.t.kind)
+               (go (AssignmentAfter mark (CommaList true)) ctx (cond (leb 1 n) (emit mark Tuple 0 s) s)) s in
+    give (cond (same d.t.kind Eq && not d.dot) 1 0) s1
+
+-- `parse_function_signature(ps, is_function)`: it gives 1 if there is a body.
+abbrev pub parse_function_signature : Go → Bool → Ctx → Stream → Stream
+parse_function_signature go is_function ctx s0 =
+    let mark = position s0 in
+    let pre : Stream =
+        cond (not is_function)
+          (let s1 = go (UnaryPrefix false) ctx s0 in
+           cond (is_initial_reserved_word ctx (orig_at (behind_at true s1.count s1) s1))
+             (emit_error mark Error 0 (bytes "invalid macro name") s1) s1)
+          (cond (not (same (peek_k ctx s0) LParen)) (go (UnaryPrefix false) ctx s0)
+             (let s1 = bump_c trivia_flag ctx s0 in
+              let empty_tuple = same (peek 1 true s1) RParen in
+              let s2 = go (BracketsOf RParen AfterFunction true) ctx s1 in
+              let b = s2.brackets in
+              cond b.needs
+                (let ambiguous = not b.commas && not b.splat && eqb b.semis 0 && eqb b.items 1 &&
+                                 behind_is (λ h. same_head h Macrocall || same_head h (HeadToken Dollar)) s2 in
+                 let s3 = emit mark Tuple (parens_flag + delim_flags s2) s2 in
+                 cond ambiguous
+                   (emit_error mark Error 0 (bytes "Ambiguous signature. Add a trailing comma if this is a 1-argument anonymous function; remove parentheses if this is a macro call acting as function signature.") s3)
+                   s3)
+                (cond empty_tuple (emit mark Tuple parens_flag s2) (emit mark Parens parens_flag s2)))) in
+    let anon = is_function && same (peek_k ctx s0) LParen && pre.brackets.needs in
+    let needs_call = not (is_function && same (peek_k ctx s0) LParen) || pre.brackets.parse_call in
+    let s1 = cond (is_function && not anon && is_reserved_word (orig_at (behind_at true pre.count pre) pre))
+               (emit_error mark Error 0 (bytes "invalid function name") pre) pre in
+    let s2 = cond needs_call (go (CallChain mark false) ctx s1) s1 in
+    let sig = behind s2 in
+    let sig_is : (Head → Bool) → Bool = λ test. elim sig [ | none ↦ false | some h ↦ test h ] in
+    cond (needs_call && sig_is (λ h. same_head h (HeadToken Identifier) || same_head h (HeadToken KwVar) ||
+                                     same_head h (HeadToken Dollar)) && same (peek 1 true s2) KwEnd)
+      (give 0 s2)
+      (let s3 = cond (needs_call && not (sig_is (λ h. same_head h Call || same_head h Macrocall)))
+                  (emit_error mark Error 0
+                     (bytes "Invalid signature in " ++ cond is_function (bytes "function") (bytes "macro") ++ bytes " definition") s2)
+                  s2 in
+       let s4 = cond (is_function && same (peek_k ctx s3) ColonColon)
+                  (emit mark (HeadToken ColonColon) infix_flag (go CallExpr ctx (bump_c trivia_flag ctx s3))) s3 in
+       give 1 (cond (same (peek_k ctx s4) KwWhere) (go (WhereChain mark) ctx s4) s4))
+
+-- `parse_catch`
+abbrev pub parse_catch : Go → Ctx → Stream → Stream
+parse_catch go ctx s0 =
+    let mark = position s0 in
+    let s = bump_c trivia_flag ctx s0 in
+    let k = peek_k ctx s in
+    let s1 = cond (same k NewlineWs || same k Semicolon || is_closing_token ctx k) (put_placeholder s)
+               (let m = position s in
+                let s2 = go EqStar ctx s in
+                cond (behind_is (λ h. same_head h (HeadToken Identifier) || same_head h (HeadToken KwVar) ||
+                                      same_head h (HeadToken Dollar)) s2) s2
+                  (emit_error m Error 0 (bytes "a variable name is expected after `catch`") s2)) in
+    emit mark (HeadToken KwCatch) 0 (parse_block go Eq (position s1) ctx s1)
+
+-- `parse_try`
+abbrev pub parse_try : Go → Ctx → Stream → Stream
+parse_try go ctx s0 =
+    let mark = position s0 in
+    let s = bump_c trivia_flag ctx s0 in
+    let s1 = bump_trivia true (parse_block go Eq (position s) ctx s) in
+    let has_catch = same (peek_k ctx s1) KwCatch in
+    let s2 = bump_trivia true (cond has_catch (go Catch ctx s1) s1) in
+    let s3 = bump_trivia true
+               (cond (same (peek_k ctx s2) KwElse)
+                  (let else_mark = position s2 in
+                   let s4 = bump_c trivia_flag ctx s2 in
+                   let s5 = parse_block go Eq (position s4) ctx s4 in
+                   emit else_mark (HeadToken KwElse) 0
+                     (cond has_catch s5 (emit_error else_mark Error 0 (bytes "Expected `catch` before `else`") s5)))
+                  s2) in
+    let has_finally = same (peek_k ctx s3) KwFinally in
+    let s4 = bump_trivia true
+               (cond has_finally
+                  (let fmark = position s3 in
+                   let s5 = bump_c trivia_flag ctx s3 in
+                   emit fmark (HeadToken KwFinally) 0 (parse_block go Eq (position s5) ctx s5))
+                  s3) in
+    let s5 = cond (not has_catch && same (peek_k ctx s4) KwCatch)
+               (let m = position s4 in
+                diagnose_since m true (bytes "`catch` after `finally` will execute out of order") (go Catch ctx s4))
+               s4 in
+    let missing = not has_catch && not has_finally in
+    let s6 = emit mark (HeadToken KwTry) 0
+               (bump_closing_token KwEnd [] ctx (cond missing (quiet_error trivia_flag s5) s5)) in
+    cond missing (diagnose_since mark false (bytes "try without catch or finally") s6) s6
+
+-- `parse_do`
+abbrev pub parse_do : Go → Ctx → Stream → Stream
+parse_do go ctx0 s0 =
+    let mark = position s0 in
+    let s = bump_c trivia_flag ctx0 s0 in
+    let ctx = normal_ctx ctx0 in
+    let m = position s in
+    let k = peek_k ctx s in
+    let s1 = cond (same k NewlineWs || same k Semicolon) (bump_c trivia_flag ctx s) (go (CommaSep Range 0) ctx s) in
+    let s2 = emit m Tuple 0 s1 in
+    emit mark (HeadToken KwDo) 0 (bump_closing_token KwEnd [] ctx (parse_block go Eq (position s2) ctx s2))
+
+-- `parse_import_atsym(ps, allow_quotes)`
+abbrev pub parse_import_atsym : Go → Bool → Ctx → Stream → Stream
+parse_import_atsym go allow_quotes ctx s0 =
+    let s = bump_trivia true s0 in
+    let mark = position s in
+    cond (same (peek_k ctx s) At)
+      (emit mark MacroName 0 (go MacroNameOf ctx (bump_c trivia_flag ctx s)))
+      (let s1 = cond (allow_quotes && same (peek_k ctx s) Colon && not (is_closing_token ctx (peek_k2 ctx s)))
+                  (diagnose_next true (bytes "quoting with `:` is not required here") s) s in
+       let s2 = go (UnaryPrefix false) ctx s1 in
+       let p0 = s2.count in
+       let head_at : ℕ → Head = λ at. elim (node_at at s2) [ | none ↦ HeadToken EndMarker | some n ↦ n.head ] in
+       let parens0 = same_head (head_at p0) Parens in
+       let p1 = cond parens0 (first_child p0 s2) p0 in
+       let quote1 = allow_quotes && same_head (head_at p1) (HeadToken KwQuote) in
+       let p2 = cond quote1 (first_child p1 s2) p1 in
+       let parens2 = quote1 && same_head (head_at p2) Parens in
+       let p3 = cond parens2 (first_child p2 s2) p2 in
+       let warn = parens0 || parens2 in
+       elim (node_at p3 s2) [
+         | none ↦ emit_error mark Error 0 (bytes "expected identifier") s2
+         | some b ↦
+             let s3 = cond (warn && not (b.leaf && same b.orig DotDot))
+                        (diagnose_since mark true (bytes "parentheses are not required here") s2) s2 in
+             cond ((b.leaf && on_token (λ k. same k Identifier || is_operator k) b.head) ||
+                   (not b.leaf && (same_head b.head (HeadToken Dollar) || same_head b.head (HeadToken KwVar)))) s3
+               (emit_error mark Error 0 (bytes "expected identifier") s3)
+       ])
+
+-- `parse_import_path`'s leading dots
+abbrev pub import_dots : Ctx → Stream → Stream
+import_dots ctx s = go (length s.rest) true s
+  where
+    go : ℕ → Bool → Stream → Stream
+    go zero first s = s
+    go (suc f) first s0 =
+        let t = peek_t 1 ctx s0 in
+        let s = cond (not first && t.space) (diagnose_space true (bytes "space between dots in import path") s0) s0 in
+        cond (same t.kind Dot) (go f false (bump_c 0 ctx s))
+          (cond (same t.kind DotDot) (go f false (split_into_dots 2 s))
+             (cond (same t.kind DotDotDot) (go f false (split_into_dots 3 s)) s))
+
+-- `parse_import_path`'s loop after the first name
+abbrev pub import_rest : Go → Ctx → Stream → Stream
+import_rest go ctx s =
+    let t = peek_t 1 ctx s in
+    let k = t.kind in
+    cond (same k Dot)
+      (let s1 = cond (is_operator (peek_t 2 ctx s).kind)
+                  (bump_trivia true (cond t.space (diagnose_space true (bytes "space between dots in import path") s) s))
+                  (bump_disallowed_space ctx s) in
+       go ImportRest ctx (go (ImportAtsym true) ctx (bump_c trivia_flag ctx s1)))
+      (cond (same k DotDotDot) (go ImportRest ctx (split_dot_dotdot s)) s)
+
+-- `parse_import_path`
+abbrev pub parse_import_path : Go → Ctx → Stream → Stream
+parse_import_path go ctx s0 =
+    let mark = position s0 in
+    let s = import_dots ctx (bump_trivia true s0) in
+    emit mark Importpath 0 (go ImportRest ctx (go (ImportAtsym false) ctx s))
+
+-- `parse_import(ps, word, has_import_prefix)`: it gives 1 if there was `as`.
+abbrev pub parse_import : Go → Kind → Bool → Ctx → Stream → Stream
+parse_import go word prefix ctx s0 =
+    let mark = position s0 in
+    let s = go ImportPath ctx s0 in
+    cond (same (peek_k ctx s) KwAs)
+      (let s1 = emit mark (HeadToken KwAs) 0 (go (ImportAtsym false) ctx (bump_c trivia_flag ctx s)) in
+       give 1 (cond (same word KwUsing && not prefix)
+                 (emit_error mark Error 0 (bytes "`using` with `as` renaming requires a `:` and context module") s1) s1))
+      (give 0 s)
+
+-- `parse_imports`
+abbrev pub parse_imports : Go → Ctx → Stream → Stream
+parse_imports go ctx s0 =
+    let mark = position s0 in
+    let word = peek_k ctx s0 in
+    let s = bump_c trivia_flag ctx s0 in
+    let emark = position s in
+    let s1 = go (Import word false) ctx s in
+    let initial_as = eqb s1.value 1 in
+    let t = peek_t 1 ctx s1 in
+    let prefix = same t.kind Colon && not t.space in
+    let comma = not prefix && same t.kind Comma in
+    let s2 = cond prefix
+               (let s3 = bump_c trivia_flag ctx s1 in
+                cond initial_as (emit_error emark Error 0 (bytes "`as` before `:` in import/using") s3) s3)
+               (cond comma (bump_c trivia_flag ctx s1) s1) in
+    let s3 = cond (prefix || comma)
+               (let s4 = go (CommaSep (Import word prefix) 0) ctx s2 in
+                cond (same (peek_k ctx s4) Colon)
+                  (let em = position s4 in
+                   emit_error em Error trivia_flag
+                     (bytes "`:` can only be used when importing a single module. Split imports into multiple lines")
+                     (go (CommaSep (Import word prefix) 0) ctx (bump_c trivia_flag ctx s4)))
+                  s4)
+               s2 in
+    emit mark (HeadToken word) 0 (cond prefix (emit mark (HeadToken Colon) 0 s3) s3)
+
+-- `parse_resword`
+abbrev pub parse_resword : Go → Ctx → Stream → Stream
+parse_resword go ctx0 s0 =
+    let ctx = normal_ctx ctx0 in
+    let s = bump_trivia true s0 in
+    let mark = position s in
+    let word = peek_k ctx s in
+    let end_word = λ (s : Stream). bump_closing_token KwEnd [] ctx s in
+    cond (same word KwBegin || same word KwQuote)
+      (let s1 = bump_c trivia_flag ctx s in
+       let s2 = emit mark Block 0 (end_word (go (Nary true (Docstring Eq)) ctx s1)) in
+       cond (same word KwQuote) (emit mark (HeadToken KwQuote) 0 s2) s2)
+    (cond (same word KwWhile)
+       (let s1 = go Cond ctx (bump_c trivia_flag ctx s) in
+        emit mark (HeadToken KwWhile) 0 (end_word (parse_block go Eq (position s1) ctx s1)))
+    (cond (same word KwFor)
+       (let s1 = go IterationSpecs ctx (bump_c trivia_flag ctx s) in
+        emit mark (HeadToken KwFor) 0 (end_word (parse_block go Eq (position s1) ctx s1)))
+    (cond (same word KwLet)
+       (let s1 = bump_c trivia_flag ctx s in
+        let m = position s1 in
+        let k = peek_k ctx s1 in
+        let s2 = emit m Block 0 (cond (same k NewlineWs || same k Semicolon) s1 (go (CommaSep EqStar 0) ctx s1)) in
+        let k2 = peek_k ctx s2 in
+        let s3 = cond (same k2 NewlineWs || same k2 Semicolon) (bump_c trivia_flag ctx s2)
+                   (cond (same k2 KwEnd) s2
+                      (recover (λ k. is_closing_token ctx k || same k NewlineWs) trivia_flag (position s2)
+                         (bytes "let variables should end in `;` or newline") ctx s2)) in
+        emit mark (HeadToken KwLet) 0 (end_word (parse_block go Eq (position s3) ctx s3)))
+    (cond (same word KwIf) (go (IfElseif false false) ctx s)
+    (cond (same word KwGlobal || same word KwLocal)
+       (let s1 = bump_c trivia_flag ctx s in
+        let has_const = same (peek_k ctx s1) KwConst in
+        let const_mark = position s1 in
+        let s2 = go Vars ctx (cond has_const (bump_c trivia_flag ctx s1) s1) in
+        let had = eqb s2.value 1 in
+        let s3 = cond has_const
+                   (let s4 = emit const_mark (HeadToken KwConst) 0 s2 in
+                    cond had s4 (emit_error mark Error 0 (bytes "expected assignment after `const`") s4))
+                   s2 in
+        emit mark (HeadToken word) 0 s3)
+    (cond (same word KwConst)
+       (let s1 = bump_c trivia_flag ctx s in
+        let scope_k = peek_k ctx s1 in
+        let has_scope = same scope_k KwLocal || same scope_k KwGlobal in
+        let scope_mark = position s1 in
+        let s2 = go Vars ctx (cond has_scope (bump_c trivia_flag ctx s1) s1) in
+        let had = eqb s2.value 1 in
+        let s3 = emit mark (HeadToken KwConst) 0 (cond has_scope (emit scope_mark (HeadToken scope_k) 0 s2) s2) in
+        cond had s3 (emit_error mark Error 0 (bytes "expected assignment after `const`") s3))
+    (cond (same word KwFunction || same word KwMacro)
+       (let s1 = go (FunctionSignature (same word KwFunction)) ctx (bump_trivia true (bump_c trivia_flag ctx s)) in
+        cond (eqb s1.value 1) (emit mark (HeadToken word) 0 (end_word (parse_block go Eq (position s1) ctx s1)))
+          (emit mark (HeadToken word) 0 (bump trivia_flag true s1)))
+    (cond (same word KwAbstract)
+       (let s1 = go (ComparisonExpr true) ctx (bump_c trivia_flag ctx (bump_c trivia_flag ctx s)) in
+        emit mark (HeadToken KwAbstract) 0 (end_word (bump_semicolon_trivia ctx s1)))
+    (cond (same word KwStruct || same word KwMutable)
+       (let is_mut = same word KwMutable in
+        let s1 = bump_c trivia_flag ctx (cond is_mut (bump_c trivia_flag ctx s) s) in
+        let s2 = go (ComparisonExpr true) ctx s1 in
+        emit mark (HeadToken KwStruct) (cond is_mut 256 0)
+          (end_word (parse_block go (Docstring StructField) (position s2) ctx s2)))
+    (cond (same word KwPrimitive)
+       (let s1 = bump_c trivia_flag ctx (bump_c trivia_flag ctx s) in
+        let sctx = space_sensitive ctx in
+        let s2 = go Cond sctx (go (ComparisonExpr true) sctx s1) in
+        emit mark (HeadToken KwPrimitive) 0 (end_word (bump_semicolon_trivia ctx s2)))
+    (cond (same word KwTry) (go Try ctx s)
+    (cond (same word KwReturn)
+       (let s1 = bump_c trivia_flag ctx s in
+        let k = peek_k ctx s1 in
+        emit mark (HeadToken KwReturn) 0 (cond (same k NewlineWs || is_closing_token ctx k) s1 (go Eq ctx s1)))
+    (cond (same word KwBreak || same word KwContinue)
+       (let s1 = emit mark (HeadToken word) 0 (bump_c trivia_flag ctx s) in
+        let k = peek_k ctx s1 in
+        cond (same k NewlineWs || same k Semicolon || same k RParen || same k Colon || same k EndMarker ||
+                (same k KwEnd && not ctx.end_symbol)) s1
+          (recover (λ k. is_closing_token ctx k || same k NewlineWs) trivia_flag (position s1)
+             (bytes "unexpected token after " ++ kind_text word) ctx s1))
+    (cond (same word KwModule || same word KwBaremodule)
+       (let s1 = bump_c trivia_flag ctx s in
+        let s2 = cond (is_reserved_word (peek_k ctx s1)) (bump_error 0 (bytes "Invalid module name") ctx s1)
+                   (go (UnaryPrefix false) ctx s1) in
+        emit mark (HeadToken KwModule) (cond (same word KwBaremodule) 256 0)
+          (end_word (parse_block go Public (position s2) ctx s2)))
+    (cond (same word KwExport || same word KwPublic)
+       (emit mark (HeadToken word) 0 (go (CommaSep (ImportAtsym false) 0) ctx (bump_c trivia_flag ctx s)))
+    (cond (same word KwImport || same word KwUsing) (go Imports ctx s)
+       (bump_error trivia_flag (bytes "invalid `do` syntax") ctx s)))))))))))))))))
 
 abbrev pub dispatch : Go → Which → Ctx → Stream → Stream
 dispatch go (ToplevelFrom mark) ctx s = parse_toplevel_from go mark ctx s
 dispatch go Stmts ctx s = parse_stmts go ctx s
-dispatch go (Nary block) ctx s = parse_nary go block ctx s
-dispatch go (NaryLoop block n) ctx s = parse_nary_loop go block n ctx s
-dispatch go (Statement block) ctx s = parse_statement go block ctx s
+dispatch go (Nary block down) ctx s = parse_nary go block down ctx s
+dispatch go (NaryLoop block down n) ctx s = parse_nary_loop go block down n ctx s
 dispatch go Eq ctx s = parse_eq go ctx s
 dispatch go EqStar ctx s = parse_eq_star go ctx s
 dispatch go (AssignmentExpr down) ctx s = parse_assignment go down ctx s
@@ -1750,7 +2142,21 @@ dispatch go (Paren check has) ctx s = parse_paren go check has ctx s
 dispatch go (CallChainLoop st) ctx s = parse_call_chain_loop go st ctx s
 dispatch go MacroNameOf ctx s = parse_macro_name go ctx s
 dispatch go (SpaceSeparated n) ctx s = parse_space_separated go n ctx s
-dispatch go DoBlock ctx s = s
+dispatch go DoBlock ctx s = parse_do go ctx s
+dispatch go (CommaSep down n) ctx s = parse_comma_separated go down n ctx s
+dispatch go Public ctx s = parse_public go ctx s
+dispatch go (Docstring down) ctx s = parse_docstring go down ctx s
+dispatch go StructField ctx s = parse_struct_field go ctx s
+dispatch go (IfElseif is_elseif ws_err) ctx s = parse_if_elseif go is_elseif ws_err ctx s
+dispatch go Vars ctx s = parse_vars go ctx s
+dispatch go (FunctionSignature is_function) ctx s = parse_function_signature go is_function ctx s
+dispatch go Try ctx s = parse_try go ctx s
+dispatch go Catch ctx s = parse_catch go ctx s
+dispatch go (ImportAtsym allow_quotes) ctx s = parse_import_atsym go allow_quotes ctx s
+dispatch go ImportPath ctx s = parse_import_path go ctx s
+dispatch go ImportRest ctx s = import_rest go ctx s
+dispatch go (Import word prefix) ctx s = parse_import go word prefix ctx s
+dispatch go Imports ctx s = parse_imports go ctx s
 dispatch go (CatOf closer end_is_symbol) ctx s = parse_cat go closer end_is_symbol ctx s
 dispatch go (StringOf raw) ctx s = parse_string go raw ctx s
 dispatch go (StringLoop st) ctx s = parse_string_loop go st ctx s
