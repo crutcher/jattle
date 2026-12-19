@@ -9,9 +9,9 @@ use crate::kinds::code;
 use crate::classes::{is_operator, Prec};
 use crate::stream::{
     bump, bump_as, bump_invisible, bump_trivia, diagnose, diagnose_between, diagnose_next, diagnose_since, diagnose_space, emit, emit_error, give, invisible_error, is_trivia,
-    glue_two, node_at, peek_token, position, quiet_error, reset_node, same, split_last, Ahead, Brackets, Cat, Ctx, Dotted, Mark, State,
+    glue_two, node_at, peek_token, position, put_placeholder, split_dot_dotdot, split_into_dots, quiet_error, reset_node, same, split_last, Ahead, Brackets, Cat, Ctx, Dotted, Mark, State,
 };
-use crate::tree::Head;
+use crate::tree::{Head, Node};
 use crate::token::{Kind, Token};
 
 ghost { use Rattle.syntax.specs.Parse as spec };
@@ -1101,7 +1101,23 @@ pub fn parse_unary_paren(d: usize, mark: Mark, dt: Dotted, t2: Ahead, ctx: Ctx, 
     ensures { m.model src.now tokens.now s.new ≡ spec.parse_unary_paren (m.runs tokens.now d) mark dt t2 ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
-    // TODO: with brackets
+    bump_dotted(dt.dot, 0, true, Some(Kind::Identifier), ctx, src, tokens, s);
+    let op_pos = s.out.len();
+    let ws_mark = position(src, tokens, s);
+    if t2.space {
+        bump_trivia(true, src, tokens, s);
+        emit(ws_mark, Head::Tombstone, 0, src, tokens, s);
+    }
+    let ws_error_pos = s.out.len();
+    let ws_end = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    let initial_semi = same(peek_token(1, true, src, tokens, s).kind, Kind::Semicolon);
+    parse_brackets(d, Kind::RParen, After::AfterUnary(initial_semi), true, ctx, src, tokens, s);
+    if s.brackets.needs {
+        unary_call(d, mark, dt, t2.space, op_pos, ws_mark, ws_end, ws_error_pos, ctx, src, tokens, s);
+        return;
+    }
+    unary_parens(d, mark, dt, op_pos, ws_end, ctx, src, tokens, s);
 }
 
 /// Whether what is behind is a `tuple` or a `where`, before `->`.
@@ -2168,6 +2184,673 @@ pub fn bracket_item(d: usize, st: BracketsState, ctx: Ctx, src: &[u8], tokens: &
         parse_generator(d, mark, ctx, src, tokens, s);
     }
     st1
+}
+
+/// `peek_skip_newline_in_gen`
+pub fn peek_skip_newline_in_gen(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Kind
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.peek_skip_newline_in_gen ctx (m.model src.now tokens.now s.now) }
+{
+    let k = peek_k(ctx, src, tokens, s);
+    if ctx.for_generator && same(k, Kind::NewlineWs) { peek_k2(ctx, src, tokens, s) } else { k }
+}
+
+/// `=`, `in` or `∈`
+pub fn is_iteration_op(k: Kind) -> bool
+    ensures { result ≡ spec.is_iteration_op k }
+{
+    same(k, Kind::Eq) || same(k, Kind::KwIn) || same(k, Kind::UnicodeOperator(8712))
+}
+
+/// `outer` before an iteration's variable.
+pub fn outer_var(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.outer_var ctx (m.model src.now tokens.now s.now) }
+{
+    let at = behind_at(true, s.out.len(), src, tokens, s);
+    same(orig_at(at, src, tokens, s), Kind::KwOuter) && !is_iteration_op(peek_skip_newline_in_gen(ctx, src, tokens, s))
+}
+
+/// The closers of `recover`'s callers.
+pub fn pick_closer(iter: bool, ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.pick_closer iter ctx k }
+{
+    if iter {
+        same(k, Kind::Comma) || same(k, Kind::NewlineWs) || is_closing_token(ctx, k)
+    } else {
+        is_closing_token(ctx, k) || same(k, Kind::NewlineWs)
+    }
+}
+
+/// `(::)` where identifiers aren't checked.
+pub fn paren_colons(check: bool, k: Kind, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.paren_colons check k (m.model src.now tokens.now s.now) }
+{
+    !check && same(k, Kind::ColonColon) && same(peek_token(2, true, src, tokens, s).kind, Kind::RParen)
+}
+
+/// A tuple's flags: in parentheses, and a trailing comma.
+pub fn tuple_flags(src: &[u8], tokens: &[Token], s: &State) -> u16
+    ensures { result ≡ 256 + spec.delim_flags (m.model src.now tokens.now s.now) }
+{
+    if s.brackets.trailing { 768 } else { 256 }
+}
+
+/// `recover`'s skipping to a closer.
+pub fn recover_skip(iter: bool, ctx: Ctx, fuel: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.recover_skip iter ctx fuel (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mut f = fuel;
+    while f > 0 {
+        let k = peek_k(ctx, src, tokens, s);
+        if same(k, Kind::EndMarker) {
+            invisible_error(1, bytes_of(b"premature end of input"), src, tokens, s);
+            return;
+        }
+        if pick_closer(iter, ctx, k) {
+            return;
+        }
+        bump_c(0, ctx, src, tokens, s);
+        f -= 1;
+    }
+}
+
+pub fn recover(iter: bool, flags: u16, mark: Mark, message: Vec<u8>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.recover iter flags mark message ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let left = if s.next <= tokens.len() { tokens.len() - s.next } else { 0 };
+    let k = peek_k(ctx, src, tokens, s);
+    if same(k, Kind::EndMarker) {
+        invisible_error(1, bytes_of(b"premature end of input"), src, tokens, s);
+    } else if !pick_closer(iter, ctx, k) {
+        bump_c(0, ctx, src, tokens, s);
+        recover_skip(iter, ctx, left, src, tokens, s);
+    }
+    emit_error(mark, Head::Error, flags, message, src, tokens, s);
+}
+
+pub fn outer_spec(d: usize, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.outer_spec (m.runs tokens.now d) mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let at = s.out.len();
+    reset_node(at, Some(Head::Token(Kind::KwOuter)), Some(1), src, tokens, s);
+    parse_pipe_lt(d, ctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwOuter), 0, src, tokens, s);
+}
+
+pub fn iteration_rest(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.iteration_rest (m.runs tokens.now d) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if is_iteration_op(peek_skip_newline_in_gen(ctx, src, tokens, s)) {
+        bump_c(1, ctx, src, tokens, s);
+        parse_pipe_lt(d, ctx, src, tokens, s);
+    } else {
+        let mark = position(src, tokens, s);
+        recover(true, 0, mark, bytes_of(b"invalid iteration spec: expected one of `=` `in` or `\xe2\x88\x88`"), ctx, src, tokens, s);
+    }
+}
+
+pub fn generator_step(d: usize, space: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.generator_step (m.runs tokens.now d) space ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if !space {
+        invisible_error(1, bytes_of(b"Expected space before `for` in generator"), src, tokens, s);
+    }
+    bump_c(1, ctx, src, tokens, s);
+    let iter_mark = position(src, tokens, s);
+    parse_iteration_specs(d, ctx, src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), Kind::KwIf) {
+        bump_c(1, ctx, src, tokens, s);
+        parse_cond(d, ctx, src, tokens, s);
+        emit(iter_mark, Head::Filter, 0, src, tokens, s);
+    }
+}
+
+pub fn paren_brackets(d: usize, mark: Mark, has: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.paren_brackets (m.runs tokens.now d) mark has ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let initial_semi = same(peek_k(ctx, src, tokens, s), Kind::Semicolon);
+    parse_brackets(d, Kind::RParen, After::AfterParen(has, initial_semi), true, ctx, src, tokens, s);
+    if s.brackets.needs {
+        let f = tuple_flags(src, tokens, s);
+        emit(mark, Head::Tuple, f, src, tokens, s);
+    } else if 1 <= s.brackets.semis {
+        emit(mark, Head::Block, 256, src, tokens, s);
+    } else {
+        emit(mark, Head::Parens, 0, src, tokens, s);
+    }
+}
+
+pub fn unary_call(d: usize, mark: Mark, dt: Dotted, space: bool, op_pos: usize, ws_mark: Mark, ws_end: Mark, ws_error_pos: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.unary_call (m.runs tokens.now d) mark dt space op_pos ws_mark ws_end ws_error_pos ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let op_k = dt.t.kind;
+    if space {
+        reset_node(ws_error_pos, Some(Head::Error), None, src, tokens, s);
+        diagnose_between(ws_mark, ws_end, false, bytes_of(b"whitespace not allowed between prefix function call and argument list"), src, tokens, s);
+    }
+    let f = delim_flags(src, tokens, s);
+    if is_type_operator(op_k, dt.dot) {
+        emit(mark, Head::Token(op_k), f, src, tokens, s);
+        reset_node(op_pos, Some(Head::Token(op_k)), Some(1), src, tokens, s);
+    } else {
+        emit(mark, Head::Call, f, src, tokens, s);
+    }
+    parse_call_chain(d, mark, false, ctx, src, tokens, s);
+    parse_factor_with(d, mark, ctx, src, tokens, s);
+}
+
+pub fn unary_parens(d: usize, mark: Mark, dt: Dotted, op_pos: usize, before: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.unary_parens (m.runs tokens.now d) mark dt op_pos before ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let op_k = dt.t.kind;
+    if 1 <= s.brackets.semis {
+        emit(before, Head::Block, 256, src, tokens, s);
+    } else {
+        emit(before, Head::Parens, 0, src, tokens, s);
+    }
+    parse_call_chain(d, before, false, ctx, src, tokens, s);
+    parse_factor_with(d, before, ctx, src, tokens, s);
+    if is_type_operator(op_k, dt.dot) {
+        emit(mark, Head::Token(op_k), 16, src, tokens, s);
+        reset_node(op_pos, Some(Head::Token(op_k)), Some(1), src, tokens, s);
+    } else if dt.dot {
+        emit(mark, Head::Dotcall, 16, src, tokens, s);
+        reset_node(op_pos, Some(Head::Tombstone), None, src, tokens, s);
+    } else {
+        emit(mark, Head::Call, 16, src, tokens, s);
+    }
+}
+
+/// 1 if the declaration had a plain `=`.
+pub fn vars_given(dt: Dotted) -> usize
+    ensures { result ≡ spec.vars_given dt }
+{
+    if same(dt.t.kind, Kind::Eq) && !dt.dot { 1 } else { 0 }
+}
+
+/// `global x, y = ...`: the assignment.
+pub fn vars_assignment(d: usize, mark: Mark, n: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.vars_assignment (m.runs tokens.now d) mark n ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if 1 <= n {
+        emit(mark, Head::Tuple, 0, src, tokens, s);
+    }
+    parse_assignment_after(d, mark, Down::DownCommaList, ctx, src, tokens, s);
+}
+
+/// What ends a macro call's arguments.
+pub fn space_sep_ends(ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.space_sep_ends ctx k }
+{
+    is_closing_token(ctx, k) || same(k, Kind::NewlineWs) || (ctx.for_generator && same(k, Kind::KwFor))
+}
+
+/// A macro's name, as an atom.
+pub fn good_macro_name(b: Node) -> bool
+    ensures { result ≡ spec.good_macro_name b }
+{
+    let bad = same_head(b.head, Head::Error) || match b.head {
+        Head::Token(k) => is_error(k),
+        _ => false,
+    };
+    !bad && (b.leaf || same_head(b.head, Head::Token(Kind::KwVar)))
+}
+
+/// `public` as an identifier.
+pub fn public_ident(k2: Kind) -> bool
+    ensures { result ≡ spec.public_ident k2 }
+{
+    same(k2, Kind::LParen) || same(k2, Kind::Eq) || same(k2, Kind::LBracket)
+}
+
+/// What is behind is a string.
+pub fn behind_string(src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.behind_string (m.model src.now tokens.now s.now) }
+{
+    match behind(src, tokens, s) {
+        None => false,
+        Some(h) => same_head(h, Head::StringLit),
+    }
+}
+
+/// After a docstring, a closer or a blank line.
+pub fn doc_ends(ctx: Ctx, k2: Kind) -> bool
+    ensures { result ≡ spec.doc_ends ctx k2 }
+{
+    is_closing_token(ctx, k2) || same(k2, Kind::NewlineWs)
+}
+
+pub fn macro_name_check(mark: Mark, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.macro_name_check mark (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let at = behind_at(false, s.out.len(), src, tokens, s);
+    match node_at(at, src, tokens, s) {
+        None => emit_error(mark, Head::Error, 0, bytes_of(b"invalid macro name"), src, tokens, s),
+        Some(b) => {
+            if !b.leaf && same_head(b.head, Head::Parens) {
+                diagnose_since(mark, true, bytes_of(b"parenthesizing macro names is unnecessary"), src, tokens, s);
+            } else if !good_macro_name(b) {
+                emit_error(mark, Head::Error, 0, bytes_of(b"invalid macro name"), src, tokens, s);
+            }
+        }
+    }
+}
+
+pub fn parse_block(d: usize, down: Down, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.parse_block (m.runs tokens.now d) (m.which_of down) mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    parse_nary(d, true, down, ctx, src, tokens, s);
+    emit(mark, Head::Block, 0, src, tokens, s);
+}
+
+pub fn doc_rest(d: usize, down: Down, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.doc_rest (m.runs tokens.now d) (m.which_of down) mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = peek_k(ctx, src, tokens, s);
+    if is_closing_token(ctx, k) {
+        return;
+    }
+    if same(k, Kind::NewlineWs) {
+        if doc_ends(ctx, peek_k2(ctx, src, tokens, s)) {
+            return;
+        }
+        bump_c(1, ctx, src, tokens, s);
+    }
+    call_down(d, down, ctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwDoc), 0, src, tokens, s);
+}
+
+pub fn if_condition(d: usize, word: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.if_condition (m.runs tokens.now d) word ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = peek_k(ctx, src, tokens, s);
+    if same(k, Kind::NewlineWs) || same(k, Kind::KwEnd) {
+        bump_trivia_error(0, true, join(bytes_of(b"missing condition in `"), join(kind_text(word), bytes_of(b"`"))), src, tokens, s);
+    } else {
+        parse_cond(d, ctx, src, tokens, s);
+    }
+}
+
+pub fn else_branch(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.else_branch (m.runs tokens.now d) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let emark = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), Kind::KwIf) {
+        bump_c(1, ctx, src, tokens, s);
+        emit_error(emark, Head::Error, 1, bytes_of(b"use `elseif` instead of `else if`"), src, tokens, s);
+        parse_if_elseif(d, true, true, ctx, src, tokens, s);
+    } else {
+        let mark = position(src, tokens, s);
+        parse_block(d, Down::DownEq, mark, ctx, src, tokens, s);
+    }
+}
+
+pub fn else_part(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.else_part (m.runs tokens.now d) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = peek_k(ctx, src, tokens, s);
+    if same(k, Kind::KwElseif) {
+        parse_if_elseif(d, true, false, ctx, src, tokens, s);
+    } else if same(k, Kind::KwElse) {
+        else_branch(d, ctx, src, tokens, s);
+    }
+}
+
+/// `normal_context`
+pub fn normal_ctx(ctx: Ctx) -> Ctx
+    ensures { result ≡ spec.normal_ctx ctx }
+{
+    Ctx { range_colon_enabled: true, space_sensitive: false, for_generator: false, end_symbol: false,
+          whitespace_newline: false, where_enabled: true }
+}
+
+/// What ends a line.
+pub fn ends_line(k: Kind) -> bool
+    ensures { result ≡ spec.ends_line k }
+{
+    same(k, Kind::NewlineWs) || same(k, Kind::Semicolon)
+}
+
+/// After `catch`, what ends the line.
+pub fn catch_bare(ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.catch_bare ctx k }
+{
+    ends_line(k) || is_closing_token(ctx, k)
+}
+
+/// A name behind.
+pub fn behind_name(src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.behind_name (m.model src.now tokens.now s.now) }
+{
+    match behind(src, tokens, s) {
+        None => false,
+        Some(h) => same_head(h, Head::Token(Kind::Identifier)) || same_head(h, Head::Token(Kind::KwVar))
+            || same_head(h, Head::Token(Kind::Dollar)),
+    }
+}
+
+/// The head of the node at a place, or `EndMarker`'s.
+pub fn head_at(at: usize, src: &[u8], tokens: &[Token], s: &State) -> Head
+    ensures { result ≡ spec.head_at at (m.model src.now tokens.now s.now) }
+{
+    match node_at(at, src, tokens, s) {
+        None => Head::Token(Kind::EndMarker),
+        Some(n) => n.head,
+    }
+}
+
+/// Into parentheses, if the node at `p` is one.
+pub fn into_parens(p: usize, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.into_parens p (m.model src.now tokens.now s.now) }
+{
+    if same_head(head_at(p, src, tokens, s), Head::Parens) { first_child(p, src, tokens, s) } else { p }
+}
+
+/// Whether the node at `p` is a quote, where quotes are allowed.
+pub fn is_quote_at(allow: bool, p: usize, src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.is_quote_at allow p (m.model src.now tokens.now s.now) }
+{
+    allow && same_head(head_at(p, src, tokens, s), Head::Token(Kind::KwQuote))
+}
+
+/// Whether what `import` names had parentheses that it doesn't need.
+pub fn import_warn(allow: bool, src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.import_warn allow (m.model src.now tokens.now s.now) }
+{
+    let p0 = s.out.len();
+    let p1 = into_parens(p0, src, tokens, s);
+    if same_head(head_at(p0, src, tokens, s), Head::Parens) {
+        return true;
+    }
+    is_quote_at(allow, p1, src, tokens, s) && same_head(head_at(first_child(p1, src, tokens, s), src, tokens, s), Head::Parens)
+}
+
+/// The node that `import` names.
+pub fn import_node(allow: bool, src: &[u8], tokens: &[Token], s: &State) -> usize
+    ensures { result ≡ spec.import_node allow (m.model src.now tokens.now s.now) }
+{
+    let p1 = into_parens(s.out.len(), src, tokens, s);
+    if is_quote_at(allow, p1, src, tokens, s) { into_parens(first_child(p1, src, tokens, s), src, tokens, s) } else { p1 }
+}
+
+/// A name that `import` can take.
+pub fn good_import(b: Node) -> bool
+    ensures { result ≡ spec.good_import b }
+{
+    if b.leaf {
+        match b.head {
+            Head::Token(k) => same(k, Kind::Identifier) || is_operator(k),
+            _ => false,
+        }
+    } else {
+        same_head(b.head, Head::Token(Kind::Dollar)) || same_head(b.head, Head::Token(Kind::KwVar))
+    }
+}
+
+/// `:` right after the first import.
+pub fn import_prefix(t: Ahead) -> bool
+    ensures { result ≡ spec.import_prefix t }
+{
+    same(t.kind, Kind::Colon) && !t.space
+}
+
+/// `.`, `..` or `...`
+pub fn is_dots(k: Kind) -> bool
+    ensures { result ≡ spec.is_dots k }
+{
+    same(k, Kind::Dot) || same(k, Kind::DotDot) || same(k, Kind::DotDotDot)
+}
+
+/// Dots at the start of an import path, each its own token.
+pub fn dots_split(k: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.dots_split k ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if same(k, Kind::Dot) {
+        bump_c(0, ctx, src, tokens, s);
+    } else if same(k, Kind::DotDot) {
+        split_into_dots(2, src, tokens, s);
+    } else {
+        split_into_dots(3, src, tokens, s);
+    }
+}
+
+/// Whitespace between the dots of an import path.
+pub fn dots_space(first: bool, t: Ahead, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.dots_space first t (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if !first && t.space {
+        diagnose_space(true, bytes_of(b"space between dots in import path"), src, tokens, s);
+    }
+}
+
+/// The leading dots of an import path.
+pub fn import_dots_go(ctx: Ctx, fuel: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.import_dots_go ctx fuel true (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mut f = fuel;
+    let mut first = true;
+    while f > 0 {
+        let t = peek_t(1, ctx, src, tokens, s);
+        dots_space(first, t, src, tokens, s);
+        if !is_dots(t.kind) {
+            return;
+        }
+        dots_split(t.kind, ctx, src, tokens, s);
+        first = false;
+        f -= 1;
+    }
+}
+
+pub fn import_dots(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.import_dots ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let left = if s.next <= tokens.len() { tokens.len() - s.next } else { 0 };
+    import_dots_go(ctx, left, src, tokens, s);
+}
+
+pub fn import_check(mark: Mark, warn: bool, p: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.import_check mark warn p (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    match node_at(p, src, tokens, s) {
+        None => {
+            if warn {
+                diagnose_since(mark, true, bytes_of(b"parentheses are not required here"), src, tokens, s);
+            }
+            emit_error(mark, Head::Error, 0, bytes_of(b"expected identifier"), src, tokens, s);
+        }
+        Some(b) => {
+            if warn && !(b.leaf && same(b.orig, Kind::DotDot)) {
+                diagnose_since(mark, true, bytes_of(b"parentheses are not required here"), src, tokens, s);
+            }
+            if !good_import(b) {
+                emit_error(mark, Head::Error, 0, bytes_of(b"expected identifier"), src, tokens, s);
+            }
+        }
+    }
+}
+
+pub fn quote_warning(allow: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.quote_warning allow ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if allow && same(peek_k(ctx, src, tokens, s), Kind::Colon) && !is_closing_token(ctx, peek_k2(ctx, src, tokens, s)) {
+        diagnose_next(true, bytes_of(b"quoting with `:` is not required here"), src, tokens, s);
+    }
+}
+
+pub fn import_dot(t: Ahead, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.import_dot t ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if is_operator(peek_t(2, ctx, src, tokens, s).kind) {
+        if t.space {
+            diagnose_space(true, bytes_of(b"space between dots in import path"), src, tokens, s);
+        }
+        bump_trivia(true, src, tokens, s);
+    } else {
+        bump_disallowed_space(ctx, src, tokens, s);
+    }
+    bump_c(1, ctx, src, tokens, s);
+}
+
+pub fn imports_sep(emark: Mark, initial_as: bool, prefix: bool, comma: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.imports_sep emark initial_as prefix comma ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if prefix {
+        bump_c(1, ctx, src, tokens, s);
+        if initial_as {
+            emit_error(emark, Head::Error, 0, bytes_of(b"`as` before `:` in import/using"), src, tokens, s);
+        }
+    } else if comma {
+        bump_c(1, ctx, src, tokens, s);
+    }
+}
+
+pub fn try_end(mark: Mark, missing: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.try_end mark missing ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if missing {
+        quiet_error(1, src, tokens, s);
+    }
+    bump_closing_token(Kind::KwEnd, Vec::new(), ctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwTry), 0, src, tokens, s);
+    if missing {
+        diagnose_since(mark, false, bytes_of(b"try without catch or finally"), src, tokens, s);
+    }
+}
+
+pub fn catch_var(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.catch_var (m.runs tokens.now d) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mk = position(src, tokens, s);
+    parse_eq_star(d, ctx, src, tokens, s);
+    if !behind_name(src, tokens, s) {
+        emit_error(mk, Head::Error, 0, bytes_of(b"a variable name is expected after `catch`"), src, tokens, s);
+    }
+}
+
+pub fn try_else(d: usize, has_catch: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.try_else (m.runs tokens.now d) has_catch ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if !same(peek_k(ctx, src, tokens, s), Kind::KwElse) {
+        return;
+    }
+    let else_mark = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    let bmark = position(src, tokens, s);
+    parse_block(d, Down::DownEq, bmark, ctx, src, tokens, s);
+    if !has_catch {
+        emit_error(else_mark, Head::Error, 0, bytes_of(b"Expected `catch` before `else`"), src, tokens, s);
+    }
+    emit(else_mark, Head::Token(Kind::KwElse), 0, src, tokens, s);
+}
+
+pub fn try_finally(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.try_finally (m.runs tokens.now d) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if !same(peek_k(ctx, src, tokens, s), Kind::KwFinally) {
+        return;
+    }
+    let fmark = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    let bmark = position(src, tokens, s);
+    parse_block(d, Down::DownEq, bmark, ctx, src, tokens, s);
+    emit(fmark, Head::Token(Kind::KwFinally), 0, src, tokens, s);
+}
+
+pub fn try_late_catch(d: usize, has_catch: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.try_late_catch (m.runs tokens.now d) has_catch ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if !has_catch && same(peek_k(ctx, src, tokens, s), Kind::KwCatch) {
+        let mk = position(src, tokens, s);
+        parse_catch(d, ctx, src, tokens, s);
+        diagnose_since(mk, true, bytes_of(b"`catch` after `finally` will execute out of order"), src, tokens, s);
+    }
+}
+
+pub fn import_as(d: usize, mark: Mark, word: Kind, prefix: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.import_as (m.runs tokens.now d) mark word prefix ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_c(1, ctx, src, tokens, s);
+    parse_import_atsym(d, false, ctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwAs), 0, src, tokens, s);
+    if same(word, Kind::KwUsing) && !prefix {
+        emit_error(mark, Head::Error, 0, bytes_of(b"`using` with `as` renaming requires a `:` and context module"), src, tokens, s);
+    }
+    give(1, src, tokens, s);
+}
+
+pub fn imports_list(d: usize, word: Kind, prefix: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.imports_list (m.runs tokens.now d) word prefix ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    parse_comma_separated(d, Down::DownImport(word, prefix), 0, ctx, src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), Kind::Colon) {
+        let em = position(src, tokens, s);
+        bump_c(1, ctx, src, tokens, s);
+        parse_comma_separated(d, Down::DownImport(word, prefix), 0, ctx, src, tokens, s);
+        emit_error(em, Head::Error, 1, bytes_of(b"`:` can only be used when importing a single module. Split imports into multiple lines"), src, tokens, s);
+    }
 }
 
 // ---- The parse functions
@@ -3395,7 +4078,20 @@ pub fn parse_generator(d: usize, a0: Mark, ctx: Ctx, src: &[u8], tokens: &[Token
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = a0;
+    let mut l = tokens.len();
+    'again: loop {
+        let t = peek_t(1, ctx, src, tokens, s);
+        if !same(t.kind, Kind::KwFor) {
+            emit(mark, Head::Generator, 0, src, tokens, s);
+            return;
+        }
+        generator_step(d - 1, t.space, ctx, src, tokens, s);
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_iteration_specs`
@@ -3408,7 +4104,8 @@ pub fn parse_iteration_specs(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    parse_iteration_specs_loop(d - 1, mark, ctx, src, tokens, s);
 }
 
 /// `parse_iteration_specs_loop`
@@ -3421,7 +4118,20 @@ pub fn parse_iteration_specs_loop(d: usize, a0: Mark, ctx: Ctx, src: &[u8], toke
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = a0;
+    let mut l = tokens.len();
+    'again: loop {
+        parse_iteration_spec(d - 1, ctx, src, tokens, s);
+        if !same(peek_k(ctx, src, tokens, s), Kind::Comma) {
+            emit(mark, Head::Iteration, 0, src, tokens, s);
+            return;
+        }
+        bump_c(1, ctx, src, tokens, s);
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_iteration_spec`
@@ -3434,7 +4144,13 @@ pub fn parse_iteration_spec(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s:
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    parse_pipe_lt(d - 1, space_sensitive(ctx), src, tokens, s);
+    if outer_var(ctx, src, tokens, s) {
+        outer_spec(d - 1, mark, ctx, src, tokens, s);
+    }
+    iteration_rest(d - 1, ctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwIn), 0, src, tokens, s);
 }
 
 /// `parse_paren`
@@ -3447,7 +4163,28 @@ pub fn parse_paren(d: usize, a0: bool, a1: bool, ctx: Ctx, src: &[u8], tokens: &
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let bctx = bracket_ctx(ctx);
+    let mark = position(src, tokens, s);
+    bump_c(1, bctx, src, tokens, s);
+    let k = peek_dotted(false, bctx, src, tokens, s).t.kind;
+    if same(k, Kind::RParen) {
+        bump_c(1, bctx, src, tokens, s);
+        emit(mark, Head::Tuple, 256, src, tokens, s);
+        return;
+    }
+    if is_syntactic_operator(k) {
+        parse_atom(d - 1, a0, false, bctx, src, tokens, s);
+        bump_closing_token(Kind::RParen, Vec::new(), bctx, src, tokens, s);
+        emit(mark, Head::Parens, 0, src, tokens, s);
+        return;
+    }
+    if paren_colons(a0, k, src, tokens, s) {
+        bump_c(0, bctx, src, tokens, s);
+        bump(1, true, src, tokens, s);
+        emit(mark, Head::Parens, 0, src, tokens, s);
+        return;
+    }
+    paren_brackets(d - 1, mark, a1, bctx, src, tokens, s);
 }
 
 /// `parse_string`
@@ -3525,7 +4262,10 @@ pub fn parse_macro_name(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mu
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    bump_disallowed_space(ctx, src, tokens, s);
+    let mark = position(src, tokens, s);
+    parse_atom(d - 1, false, false, ctx, src, tokens, s);
+    macro_name_check(mark, src, tokens, s);
 }
 
 /// `parse_space_separated`
@@ -3538,7 +4278,20 @@ pub fn parse_space_separated(d: usize, a0: usize, ctx: Ctx, src: &[u8], tokens: 
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mut n = a0;
+    let mut l = tokens.len();
+    'again: loop {
+        if space_sep_ends(ctx, peek_k(ctx, src, tokens, s)) {
+            give(n, src, tokens, s);
+            return;
+        }
+        parse_eq(d - 1, ctx, src, tokens, s);
+        n = count_up(n);
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_do`
@@ -3551,7 +4304,20 @@ pub fn parse_do(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    let nctx = normal_ctx(ctx);
+    let mk = position(src, tokens, s);
+    if ends_line(peek_k(nctx, src, tokens, s)) {
+        bump_c(1, nctx, src, tokens, s);
+    } else {
+        parse_comma_separated(d - 1, Down::DownRange, 0, nctx, src, tokens, s);
+    }
+    emit(mk, Head::Tuple, 0, src, tokens, s);
+    let bmark = position(src, tokens, s);
+    parse_block(d - 1, Down::DownEq, bmark, nctx, src, tokens, s);
+    bump_closing_token(Kind::KwEnd, Vec::new(), nctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwDo), 0, src, tokens, s);
 }
 
 /// `parse_comma_separated`
@@ -3564,7 +4330,22 @@ pub fn parse_comma_separated(d: usize, a0: Down, a1: usize, ctx: Ctx, src: &[u8]
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let down = a0;
+    let mut n = a1;
+    let mut l = tokens.len();
+    'again: loop {
+        call_down(d - 1, down, ctx, src, tokens, s);
+        if !same(peek_k(ctx, src, tokens, s), Kind::Comma) {
+            give(count_up(n), src, tokens, s);
+            return;
+        }
+        bump_c(1, ctx, src, tokens, s);
+        n = count_up(n);
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_public`
@@ -3577,7 +4358,16 @@ pub fn parse_public(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut St
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    if same(peek_k(ctx, src, tokens, s), Kind::KwPublic) {
+        if public_ident(peek_k2(ctx, src, tokens, s)) {
+            diagnose_next(true, bytes_of(b"using public as an identifier is deprecated"), src, tokens, s);
+            parse_docstring(d - 1, Down::DownEq, ctx, src, tokens, s);
+        } else {
+            parse_resword(d - 1, ctx, src, tokens, s);
+        }
+        return;
+    }
+    parse_docstring(d - 1, Down::DownEq, ctx, src, tokens, s);
 }
 
 /// `parse_docstring`
@@ -3590,7 +4380,12 @@ pub fn parse_docstring(d: usize, a0: Down, ctx: Ctx, src: &[u8], tokens: &[Token
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    call_down(d - 1, a0, ctx, src, tokens, s);
+    if !behind_string(src, tokens, s) {
+        return;
+    }
+    doc_rest(d - 1, a0, mark, ctx, src, tokens, s);
 }
 
 /// `parse_struct_field`
@@ -3603,7 +4398,14 @@ pub fn parse_struct_field(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), Kind::KwConst) {
+        bump_c(1, ctx, src, tokens, s);
+        parse_eq(d - 1, ctx, src, tokens, s);
+        emit(mark, Head::Token(Kind::KwConst), 0, src, tokens, s);
+        return;
+    }
+    parse_eq(d - 1, ctx, src, tokens, s);
 }
 
 /// `parse_if_elseif`
@@ -3616,7 +4418,20 @@ pub fn parse_if_elseif(d: usize, a0: bool, a1: bool, ctx: Ctx, src: &[u8], token
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    let word = if a1 { Kind::KwElseif } else { peek_k(ctx, src, tokens, s) };
+    if !a1 {
+        bump_c(1, ctx, src, tokens, s);
+    }
+    if_condition(d - 1, word, ctx, src, tokens, s);
+    let bmark = position(src, tokens, s);
+    parse_block(d - 1, Down::DownEq, bmark, ctx, src, tokens, s);
+    bump_trivia(true, src, tokens, s);
+    else_part(d - 1, ctx, src, tokens, s);
+    if !a0 {
+        bump_closing_token(Kind::KwEnd, Vec::new(), ctx, src, tokens, s);
+    }
+    emit(mark, Head::Token(word), 0, src, tokens, s);
 }
 
 /// `parse_vars`
@@ -3629,7 +4444,14 @@ pub fn parse_vars(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Stat
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    parse_comma(d - 1, false, ctx, src, tokens, s);
+    let n = s.value;
+    let dt = peek_dotted(false, ctx, src, tokens, s);
+    if op_test(OpTest::ByPrec(Prec::Assignment), dt.t.kind) {
+        vars_assignment(d - 1, mark, n, ctx, src, tokens, s);
+    }
+    give(vars_given(dt), src, tokens, s);
 }
 
 /// `parse_function_signature`
@@ -3655,7 +4477,23 @@ pub fn parse_try(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    let bmark = position(src, tokens, s);
+    parse_block(d - 1, Down::DownEq, bmark, ctx, src, tokens, s);
+    bump_trivia(true, src, tokens, s);
+    let has_catch = same(peek_k(ctx, src, tokens, s), Kind::KwCatch);
+    if has_catch {
+        parse_catch(d - 1, ctx, src, tokens, s);
+    }
+    bump_trivia(true, src, tokens, s);
+    try_else(d - 1, has_catch, ctx, src, tokens, s);
+    bump_trivia(true, src, tokens, s);
+    let has_finally = same(peek_k(ctx, src, tokens, s), Kind::KwFinally);
+    try_finally(d - 1, ctx, src, tokens, s);
+    bump_trivia(true, src, tokens, s);
+    try_late_catch(d - 1, has_catch, ctx, src, tokens, s);
+    try_end(mark, !has_catch && !has_finally, ctx, src, tokens, s);
 }
 
 /// `parse_catch`
@@ -3668,7 +4506,16 @@ pub fn parse_catch(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    if catch_bare(ctx, peek_k(ctx, src, tokens, s)) {
+        put_placeholder(src, tokens, s);
+    } else {
+        catch_var(d - 1, ctx, src, tokens, s);
+    }
+    let bmark = position(src, tokens, s);
+    parse_block(d - 1, Down::DownEq, bmark, ctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwCatch), 0, src, tokens, s);
 }
 
 /// `parse_import_atsym`
@@ -3681,7 +4528,19 @@ pub fn parse_import_atsym(d: usize, a0: bool, ctx: Ctx, src: &[u8], tokens: &[To
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    bump_trivia(true, src, tokens, s);
+    let mark = position(src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), Kind::At) {
+        bump_c(1, ctx, src, tokens, s);
+        parse_macro_name(d - 1, ctx, src, tokens, s);
+        emit(mark, Head::MacroName, 0, src, tokens, s);
+        return;
+    }
+    quote_warning(a0, ctx, src, tokens, s);
+    parse_unary_prefix(d - 1, false, ctx, src, tokens, s);
+    let warn = import_warn(a0, src, tokens, s);
+    let p = import_node(a0, src, tokens, s);
+    import_check(mark, warn, p, src, tokens, s);
 }
 
 /// `parse_import_path`
@@ -3694,7 +4553,12 @@ pub fn parse_import_path(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &m
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    bump_trivia(true, src, tokens, s);
+    import_dots(ctx, src, tokens, s);
+    parse_import_atsym(d - 1, false, ctx, src, tokens, s);
+    import_rest(d - 1, ctx, src, tokens, s);
+    emit(mark, Head::Importpath, 0, src, tokens, s);
 }
 
 /// `import_rest`
@@ -3707,7 +4571,22 @@ pub fn import_rest(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mut l = tokens.len();
+    'again: loop {
+        let t = peek_t(1, ctx, src, tokens, s);
+        if same(t.kind, Kind::Dot) {
+            import_dot(t, ctx, src, tokens, s);
+            parse_import_atsym(d - 1, true, ctx, src, tokens, s);
+        } else if same(t.kind, Kind::DotDotDot) {
+            split_dot_dotdot(src, tokens, s);
+        } else {
+            return;
+        }
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_import`
@@ -3720,7 +4599,13 @@ pub fn parse_import(d: usize, a0: Kind, a1: bool, ctx: Ctx, src: &[u8], tokens: 
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    parse_import_path(d - 1, ctx, src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), Kind::KwAs) {
+        import_as(d - 1, mark, a0, a1, ctx, src, tokens, s);
+        return;
+    }
+    give(0, src, tokens, s);
 }
 
 /// `parse_imports`
@@ -3733,7 +4618,23 @@ pub fn parse_imports(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut S
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    let word = peek_k(ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    let emark = position(src, tokens, s);
+    parse_import(d - 1, word, false, ctx, src, tokens, s);
+    let initial_as = s.value == 1;
+    let t = peek_t(1, ctx, src, tokens, s);
+    let prefix = import_prefix(t);
+    let comma = !prefix && same(t.kind, Kind::Comma);
+    imports_sep(emark, initial_as, prefix, comma, ctx, src, tokens, s);
+    if prefix || comma {
+        imports_list(d - 1, word, prefix, ctx, src, tokens, s);
+    }
+    if prefix {
+        emit(mark, Head::Token(Kind::Colon), 0, src, tokens, s);
+    }
+    emit(mark, Head::Token(word), 0, src, tokens, s);
 }
 
 /// `parse_resword`
