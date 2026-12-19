@@ -3,9 +3,14 @@
 
 Run tools/spec_check.sh first: this uses the project that it sets up under build/specdev.
 
-  spec_lex.py FILE...                 each file against Julia
-  spec_lex.py --fuzz N SEED [ALPHABET]  N random texts, ASCII unless ALPHABET says otherwise
-  spec_lex.py --utf8 N SEED           decoding alone, on N random byte strings
+  spec_lex.py [--binary] FILE...                 each file against Julia
+  spec_lex.py [--binary] --fuzz N SEED [ALPHABET]  N random texts, ASCII unless ALPHABET says otherwise
+  spec_lex.py --utf8 N SEED                      decoding alone, on N random byte strings
+
+--binary runs the compiled lexer (bazel build //tests/conformance/lexer:lex_unproved first) in place
+of evaluating the spec with antt. It is proved to give what the spec gives, and is far faster, so it
+suits large fuzzing runs.
+
 """
 import random, re, subprocess, sys, os, tempfile
 
@@ -13,25 +18,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = ROOT + "/build/specdev"
 ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
 JULIA = os.path.expanduser("~/.juliaup/bin/julia")
-
-NAMES = {
-    "BoolLiteral": "Bool", "At": "@", "Comma": ",", "Semicolon": ";", "LBracket": "[", "RBracket": "]",
-    "LBrace": "{", "RBrace": "}", "LParen": "(", "RParen": ")", "Question": "?", "Dollar": "$", "Tilde": "~",
-    "Eq": "=", "EqEq": "==", "EqEqEq": "===", "PairArrow": "=>", "Not": "!", "NotEq": "!=", "NotEqEq": "!==",
-    "Greater": ">", "GreaterEq": ">=", "Supertype": ">:", "RShift": ">>", "URShift": ">>>", "Less": "<",
-    "LessEq": "<=", "Subtype": "<:", "LPipe": "<|", "LShift": "<<", "LongLeftArrow": "<--",
-    "LongLeftRightArrow": "<-->", "Colon": ":", "ColonColon": "::", "ColonEq": ":=", "Bar": "|", "RPipe": "|>",
-    "BarBar": "||", "Amp": "&", "AmpAmp": "&&", "Percent": "%", "Slash": "/", "SlashSlash": "//",
-    "Backslash": "\\", "Dot": ".", "DotDot": "..", "DotDotDot": "...", "Plus": "+", "PlusPlus": "++",
-    "Minus": "-", "Arrow": "->", "LongArrow": "-->", "Star": "*", "Caret": "^", "OpEq": "op=",
-    "ErrorStarStar": "Error**", "Quote": '"', "TripleQuote": '"""', "Backtick": "`", "TripleBacktick": "```",
-    "Prime": "'",
-}
-
-def julia_name(kind):
-    if kind.startswith("Kw"):
-        return kind[2:].lower()
-    return NAMES.get(kind, kind)
+sys.path.insert(0, ROOT + "/tests/conformance/lexer")
+from julia_names import julia_name
 
 def spec_tokens(texts):
     lines = ["from Rattle.syntax.specs.Lex use lex", "from Rattle.syntax.types use token-Token as Token", "from std.List use List, [], ◌∷◌", ""]
@@ -47,6 +35,17 @@ def spec_tokens(texts):
             sys.exit(out.stdout + out.stderr)
         results.append(re.findall(r"kind = Rattle\.syntax\.types\.(\w+)(?: (\d+))?; length = (\d+)", out.stdout))
     return [[(chr(int(p)) if k == "UnicodeOperator" else julia_name(k), int(n)) for k, p, n in r] for r in results]
+
+def binary_tokens(texts):
+    lexer = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
+    body = re.search(r"pub enum Kind \{(.*?)^\}", open(ROOT + "/crates/syntax/src/token.rt").read(), re.S | re.M).group(1)
+    kinds = re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M)
+    results = []
+    for text in texts:
+        out = subprocess.run([lexer], input=bytes(text), capture_output=True, check=True).stdout.decode()
+        rows = [tuple(int(x) for x in line.split("\t")) for line in out.split("\n") if line]
+        results.append([(chr(p) if kinds[k] == "UnicodeOperator" else julia_name(kinds[k]), n) for k, p, n in rows])
+    return results
 
 DUMP = r'''
 const T = Base.JuliaSyntax.Tokenize
@@ -83,7 +82,7 @@ def julia_tokens(texts):
 
 def compare(texts):
     bad = crashed = 0
-    for text, mine, theirs in zip(texts, spec_tokens(texts), julia_tokens(texts)):
+    for text, mine, theirs in zip(texts, (binary_tokens if BINARY else spec_tokens)(texts), julia_tokens(texts)):
         if theirs is None:
             crashed += 1
             continue
@@ -135,6 +134,9 @@ def compare_utf8(texts):
     print(f"{len(texts) - bad} of {len(texts)} agree")
     return bad
 
+BINARY = sys.argv[1] == "--binary"
+if BINARY:
+    del sys.argv[1]
 if sys.argv[1] == "--utf8":
     rng = random.Random(int(sys.argv[3]))
     # Lead bytes of every form, both ends of the continuation range, and the edges of validity.
