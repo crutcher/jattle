@@ -81,6 +81,15 @@ if [ $build = yes ]; then
   bazel test //...
 fi
 
+step "The differential tests agree with Julia $reference_julia"
+if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+  for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
+    tools/difftest.py "$crate" --fuzz 5000 --seed 1 || fail "$crate differs from Julia"
+  done
+else
+  echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
+fi
+
 step "The conformance expectations are what Julia $reference_julia gives"
 if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
   tests/conformance/regenerate.sh
