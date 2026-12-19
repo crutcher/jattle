@@ -3,13 +3,13 @@
 //! spec's `run` does with that depth (`runs`, in specs/Model.antt).
 
 use crate::classes::{
-    bytes_of, is_block_continuation_keyword, is_contextual_keyword, is_keyword, is_literal, is_number, join, kind_text, prec,
+    bytes_of, is_error, is_block_continuation_keyword, is_contextual_keyword, is_keyword, is_literal, is_number, join, kind_text, prec,
 };
 use crate::kinds::code;
 use crate::classes::{is_operator, Prec};
 use crate::stream::{
-    bump, bump_as, bump_trivia, diagnose, diagnose_next, diagnose_space, emit, emit_error, give, invisible_error, is_trivia,
-    glue_two, node_at, peek_token, position, quiet_error, reset_node, same, split_last, Ahead, Ctx, Dotted, Mark, State,
+    bump, bump_as, bump_invisible, bump_trivia, diagnose, diagnose_between, diagnose_next, diagnose_since, diagnose_space, emit, emit_error, give, invisible_error, is_trivia,
+    glue_two, node_at, peek_token, position, quiet_error, reset_node, same, split_last, Ahead, Cat, Ctx, Dotted, Mark, State,
 };
 use crate::tree::Head;
 use crate::token::{Kind, Token};
@@ -44,6 +44,27 @@ pub enum After {
     AfterInterp,
     /// `parse_function_signature`'s `(...)`: `parameters` if it is an anonymous function's arguments
     AfterFunction,
+}
+
+/// `parse_call_chain`'s state: its mark, whether it is a macro call and its name is still being read,
+/// `maybe_strmac`, the last identifier's place and kind, the `@` that `macro_atname_range` names (if
+/// `has_atname`), and the recovery from a misplaced `@` (`saw_misplaced_atsym`, and
+/// `misplaced_atsym_mark` if `has_misplaced_at`).
+#[derive(Clone, Copy)]
+pub struct CallState {
+    pub mark: Mark,
+    pub macrocall: bool,
+    pub processing: bool,
+    pub strmac: bool,
+    pub last_at: usize,
+    pub last_orig: Kind,
+    pub has_atname: bool,
+    pub atname_from: Mark,
+    pub atname_to: Mark,
+    pub misplaced: bool,
+    pub has_misplaced_at: bool,
+    pub misplaced_a: usize,
+    pub misplaced_b: usize,
 }
 
 /// The parse functions that others take as their `down`, as JuliaSyntax passes functions.
@@ -883,6 +904,13 @@ pub fn range_newline(mark: Mark, src: &[u8], tokens: &[Token], s: &mut State)
     emit(mark, Head::Call, 8, src, tokens, s);
 }
 
+/// The node behind is a number.
+pub fn behind_number(src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.behind_is (spec.on_token cl.is_number) (m.model src.now tokens.now s.now) }
+{
+    prev_number(behind(src, tokens, s))
+}
+
 /// What is behind is a number.
 pub fn prev_number(prev: Option<Head>) -> bool
     ensures { result ≡ spec.prev_is (spec.on_token cl.is_number) prev }
@@ -1073,6 +1101,788 @@ pub fn bare_prefix(ctx: Ctx, k: Kind, k2: Kind) -> bool
     ensures { result ≡ spec.bare_prefix ctx k k2 }
 {
     (same(k, Kind::Amp) || same(k, Kind::Dollar)) && (is_closing_token(ctx, k2) || same(k2, Kind::NewlineWs))
+}
+
+/// The lexer's kind of the leaf at a place, or `EndMarker`.
+pub fn orig_at(at: usize, src: &[u8], tokens: &[Token], s: &State) -> Kind
+    ensures { result ≡ spec.orig_at at (m.model src.now tokens.now s.now) }
+{
+    match node_at(at, src, tokens, s) {
+        None => Kind::EndMarker,
+        Some(n) => if n.leaf { n.orig } else { Kind::EndMarker },
+    }
+}
+
+/// `TRAILING_COMMA_FLAG` if the brackets ended in a comma.
+pub fn delim_flags(src: &[u8], tokens: &[Token], s: &State) -> u16
+    ensures { result ≡ spec.delim_flags (m.model src.now tokens.now s.now) }
+{
+    if s.brackets.trailing { 512 } else { 0 }
+}
+
+/// A call's flags: in parentheses if it is a macro call, and a trailing comma.
+pub fn call_flags(macrocall: bool, src: &[u8], tokens: &[Token], s: &State) -> u16
+    ensures { result ≡ cond macrocall 256 0 + spec.delim_flags (m.model src.now tokens.now s.now) }
+{
+    let t: u16 = if s.brackets.trailing { 512 } else { 0 };
+    if macrocall { 256 + t } else { t }
+}
+
+/// An array's flags: its own, and its dimension in the high byte.
+pub fn cat_flags(c: Cat) -> u16
+    ensures { result ≡ spec.cat_flags c }
+{
+    c.flags | ((c.dim % 256 * 256) as u16)
+}
+
+/// `with_space_sensitive`
+pub fn space_sensitive(ctx: Ctx) -> Ctx
+    ensures { result ≡ spec.space_sensitive ctx }
+{
+    Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: true, for_generator: ctx.for_generator,
+          end_symbol: ctx.end_symbol, whitespace_newline: false, where_enabled: ctx.where_enabled }
+}
+
+/// The context with `end` as a symbol.
+pub fn with_end_symbol(ctx: Ctx) -> Ctx
+    ensures { result ≡ record ctx { end_symbol = true } }
+{
+    Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive,
+          for_generator: ctx.for_generator, end_symbol: true, whitespace_newline: ctx.whitespace_newline,
+          where_enabled: ctx.where_enabled }
+}
+
+/// An opening bracket, a string or a command.
+pub fn chain_opener(k: Kind) -> bool
+    ensures { result ≡ spec.chain_opener k }
+{
+    same(k, Kind::LParen) || same(k, Kind::LBracket) || same(k, Kind::LBrace) || is_string_delim(k)
+        || same(k, Kind::Backtick) || same(k, Kind::TripleBacktick)
+}
+
+/// After whitespace, in a space-sensitive context, an opener starts another expression.
+pub fn chain_stops(st: CallState, ctx: Ctx, t: Ahead) -> bool
+    ensures { result ≡ spec.chain_stops st ctx t }
+{
+    !st.macrocall && ctx.space_sensitive && t.space && chain_opener(t.kind)
+}
+
+/// `(`, `[`, `{`, `'` or `.`: what goes on with a macro's name.
+pub fn macro_goes_on(k: Kind) -> bool
+    ensures { result ≡ spec.macro_goes_on k }
+{
+    same(k, Kind::LParen) || same(k, Kind::LBracket) || same(k, Kind::LBrace) || same(k, Kind::Prime) || same(k, Kind::Dot)
+}
+
+/// A macro call's arguments start.
+pub fn macro_args_start(st: CallState, t: Ahead) -> bool
+    ensures { result ≡ spec.macro_args_start st t }
+{
+    st.macrocall && (t.space || !macro_goes_on(t.kind))
+}
+
+/// `@doc` with one argument and a line break.
+pub fn doc_body(st: CallState, sctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.doc_body st sctx (m.model src.now tokens.now s.now) }
+{
+    let k2 = peek_k2(sctx, src, tokens, s);
+    same(st.last_orig, Kind::KwDoc) && s.value == 1 && same(peek_k(sctx, src, tokens, s), Kind::NewlineWs)
+        && !is_closing_token(sctx, k2) && !same(k2, Kind::NewlineWs)
+}
+
+/// The state after a macro call's arguments.
+pub fn chain_closed(st: CallState) -> CallState
+    ensures { result ≡ spec.chain_closed st }
+{
+    CallState { mark: st.mark, macrocall: false, processing: false, strmac: false, last_at: st.last_at, last_orig: st.last_orig, has_atname: false, atname_from: st.atname_from, atname_to: st.atname_to, misplaced: st.misplaced, has_misplaced_at: st.has_misplaced_at, misplaced_a: st.misplaced_a, misplaced_b: st.misplaced_b }
+}
+
+/// The state after a call's arguments, or the macro call's.
+pub fn chain_after(st: CallState) -> CallState
+    ensures { result ≡ spec.chain_after st }
+{
+    if st.macrocall { chain_closed(st) } else { CallState { mark: st.mark, macrocall: st.macrocall, processing: false, strmac: false, last_at: st.last_at, last_orig: st.last_orig, has_atname: st.has_atname, atname_from: st.atname_from, atname_to: st.atname_to, misplaced: st.misplaced, has_misplaced_at: st.has_misplaced_at, misplaced_a: st.misplaced_a, misplaced_b: st.misplaced_b } }
+}
+
+/// The state without `maybe_strmac`.
+pub fn without_strmac(st: CallState) -> CallState
+    ensures { result ≡ record st { strmac = false } }
+{
+    CallState { mark: st.mark, macrocall: st.macrocall, processing: st.processing, strmac: false, last_at: st.last_at, last_orig: st.last_orig, has_atname: st.has_atname, atname_from: st.atname_from, atname_to: st.atname_to, misplaced: st.misplaced, has_misplaced_at: st.has_misplaced_at, misplaced_a: st.misplaced_a, misplaced_b: st.misplaced_b }
+}
+
+/// The state at a `.`.
+pub fn dot_state(st: CallState) -> CallState
+    ensures { result ≡ spec.dot_state st }
+{
+    CallState { mark: st.mark, macrocall: st.macrocall, processing: st.processing, strmac: false, last_at: st.last_at, last_orig: st.last_orig, has_atname: st.has_atname, atname_from: st.atname_from, atname_to: st.atname_to, misplaced: st.has_atname || st.misplaced, has_misplaced_at: st.has_misplaced_at, misplaced_a: st.misplaced_a, misplaced_b: st.misplaced_b }
+}
+
+/// The state after a field name.
+pub fn name_state(st: CallState, aterror: usize, count: usize, at: usize, orig: Kind) -> CallState
+    ensures { result ≡ spec.name_state st aterror count at orig }
+{
+    if st.misplaced {
+        CallState { mark: st.mark, macrocall: st.macrocall, processing: st.processing, strmac: true, last_at: at, last_orig: orig, has_atname: st.has_atname, atname_from: st.atname_from, atname_to: st.atname_to, misplaced: st.misplaced, has_misplaced_at: true, misplaced_a: aterror, misplaced_b: count }
+    } else {
+        CallState { mark: st.mark, macrocall: st.macrocall, processing: st.processing, strmac: true, last_at: at, last_orig: orig, has_atname: st.has_atname, atname_from: st.atname_from, atname_to: st.atname_to, misplaced: st.misplaced, has_misplaced_at: st.has_misplaced_at, misplaced_a: st.misplaced_a, misplaced_b: st.misplaced_b }
+    }
+}
+
+/// A string or a command right after a name: a string macro.
+pub fn strmac_start(st: CallState, t: Ahead) -> bool
+    ensures { result ≡ spec.strmac_start st t }
+{
+    (is_string_delim(t.kind) || same(t.kind, Kind::Backtick) || same(t.kind, Kind::TripleBacktick)) && !t.space && st.strmac
+        && (same(st.last_orig, Kind::Identifier) || is_contextual_keyword(st.last_orig) || is_word_operator(st.last_orig))
+}
+
+/// A string macro's suffix: its kind.
+pub fn suffix_kind(k: Kind) -> Kind
+    ensures { result ≡ spec.suffix_kind k }
+{
+    if same(k, Kind::Identifier) || is_keyword(k) || is_word_operator(k) { Kind::String } else { k }
+}
+
+/// `.` before an operator, which is a dotted operator.
+pub fn dot_operator(k2: Kind) -> bool
+    ensures { result ≡ spec.dot_operator k2 }
+{
+    is_operator(k2) && !is_word_operator(k2) && !same(k2, Kind::Colon) && !same(k2, Kind::Dollar)
+        && !same(k2, Kind::Prime) && !same(k2, Kind::Question)
+}
+
+/// Whether the chain goes on.
+pub fn chain_goes_on(st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.chain_goes_on st ctx (m.model src.now tokens.now s.now) }
+{
+    let t = peek_t(1, ctx, src, tokens, s);
+    let k = t.kind;
+    if same(k, Kind::LParen) || same(k, Kind::LBracket) {
+        return true;
+    }
+    if same(k, Kind::Dot) && !dot_operator(peek_k2(ctx, src, tokens, s)) {
+        return true;
+    }
+    (same(k, Kind::Prime) && !t.space) || same(k, Kind::LBrace) || strmac_start(st, t)
+}
+
+/// `parse_call_chain`'s state at its start.
+pub fn chain_start(mark: Mark, macrocall: bool, src: &[u8], tokens: &[Token], s: &State) -> CallState
+    ensures { result ≡ spec.chain_start mark macrocall (m.model src.now tokens.now s.now) }
+{
+    let at = behind_at(true, s.out.len(), src, tokens, s);
+    CallState { mark: mark, macrocall: macrocall, processing: macrocall, strmac: true, last_at: at,
+                last_orig: orig_at(at, src, tokens, s), has_atname: false, atname_from: mark, atname_to: mark,
+                misplaced: false, has_misplaced_at: false, misplaced_a: 0, misplaced_b: 0 }
+}
+
+pub fn macro_name_done(st: CallState, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.macro_name_done st (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if st.processing {
+        emit(st.mark, Head::MacroName, 0, src, tokens, s);
+    }
+}
+
+pub fn bump_disallowed_space(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_disallowed_space ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if peek_t(1, ctx, src, tokens, s).space {
+        bump_trivia_error(1, false, bytes_of(b"whitespace is not allowed here"), src, tokens, s);
+    }
+}
+
+pub fn fix_atname(st: CallState, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.fix_atname st (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if st.has_atname {
+        diagnose_between(st.atname_from, st.atname_to, false, bytes_of(b"`@` must appear on first or last macro name component"), src, tokens, s);
+        reset_node(st.atname_to.count, Some(Head::Tombstone), None, src, tokens, s);
+        reset_node(st.atname_from.count, Some(Head::Error), None, src, tokens, s);
+    }
+}
+
+pub fn undo_misplaced(st: CallState, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.undo_misplaced st (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if st.misplaced && st.has_misplaced_at {
+        reset_node(st.misplaced_b, Some(Head::Tombstone), None, src, tokens, s);
+        reset_node(st.misplaced_a, Some(Head::Tombstone), None, src, tokens, s);
+    }
+}
+
+pub fn chain_prime(st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.chain_prime st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.chain_prime st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_id(0, ctx, src, tokens, s);
+    emit(st.mark, Head::Call, 24, src, tokens, s);
+    without_strmac(st)
+}
+
+pub fn dot_prime(st: CallState, emark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.dot_prime st emark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_id(0, ctx, src, tokens, s);
+    emit_error(emark, Head::Error, 0, bytes_of(b"the .' operator for transpose is discontinued"), src, tokens, s);
+    emit(st.mark, Head::Dotcall, 24, src, tokens, s);
+}
+
+pub fn chain_macro_args(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.chain_macro_args (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let sctx = space_sensitive(ctx);
+    macro_name_done(st, src, tokens, s);
+    parse_space_separated(d, 0, sctx, src, tokens, s);
+    if doc_body(st, sctx, src, tokens, s) {
+        bump_c(0, sctx, src, tokens, s);
+        parse_eq(d, sctx, src, tokens, s);
+    }
+    emit(st.mark, Head::Macrocall, 0, src, tokens, s);
+}
+
+pub fn chain_paren(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.chain_paren (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.chain_paren (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    macro_name_done(st, src, tokens, s);
+    bump_disallowed_space(ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    parse_call_arglist(d, Kind::RParen, ctx, src, tokens, s);
+    let flags = call_flags(st.macrocall, src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), Kind::KwDo) {
+        parse_do(d, ctx, src, tokens, s);
+    }
+    emit(st.mark, if st.macrocall { Head::Macrocall } else { Head::Call }, flags, src, tokens, s);
+    chain_closed(st)
+}
+
+pub fn chain_bracket(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.chain_bracket (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.chain_bracket (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    macro_name_done(st, src, tokens, s);
+    let mk = position(src, tokens, s);
+    bump_disallowed_space(ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    parse_cat(d, Kind::RBracket, ctx.end_symbol, with_end_symbol(ctx), src, tokens, s);
+    let c = s.cat;
+    let f = cat_flags(c);
+    if st.macrocall {
+        emit(mk, c.head, f, src, tokens, s);
+        emit(st.mark, Head::Macrocall, 0, src, tokens, s);
+    } else {
+        emit(st.mark, typed_head(c.head), f, src, tokens, s);
+    }
+    chain_after(st)
+}
+
+pub fn chain_brace(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.chain_brace (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.chain_brace (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    macro_name_done(st, src, tokens, s);
+    let mk = position(src, tokens, s);
+    bump_disallowed_space(ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    parse_call_arglist(d, Kind::RBrace, ctx, src, tokens, s);
+    let f = delim_flags(src, tokens, s);
+    if st.macrocall {
+        emit(mk, Head::Braces, f, src, tokens, s);
+        emit(st.mark, Head::Macrocall, 0, src, tokens, s);
+    } else {
+        emit(st.mark, Head::Curly, f, src, tokens, s);
+    }
+    chain_after(st)
+}
+
+pub fn chain_strmac(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.chain_strmac (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.chain_strmac (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = peek_t(1, ctx, src, tokens, s).kind;
+    reset_node(st.last_at, Some(if is_string_delim(k) { Head::StrMacroName } else { Head::CmdMacroName }), None, src, tokens, s);
+    parse_string(d, true, ctx, src, tokens, s);
+    let t1 = peek_t(1, ctx, src, tokens, s);
+    if !t1.space && is_string_macro_suffix(t1.kind) {
+        bump_as(suffix_kind(t1.kind), 0, ctx.whitespace_newline, src, tokens, s);
+    }
+    emit(st.mark, Head::Macrocall, 0, src, tokens, s);
+    without_strmac(st)
+}
+
+pub fn dot_paren(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.dot_paren (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.dot_paren (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if st.macrocall {
+        macro_name_done(st, src, tokens, s);
+        quiet_error(1, src, tokens, s);
+        diagnose_since(st.mark, false, bytes_of(b"dot call syntax not supported for macros"), src, tokens, s);
+    }
+    bump_disallowed_space(ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    parse_call_arglist(d, Kind::RParen, ctx, src, tokens, s);
+    emit(st.mark, Head::Dotcall, delim_flags(src, tokens, s), src, tokens, s);
+    if st.macrocall { CallState { mark: st.mark, macrocall: st.macrocall, processing: false, strmac: st.strmac, last_at: st.last_at, last_orig: st.last_orig, has_atname: st.has_atname, atname_from: st.atname_from, atname_to: st.atname_to, misplaced: st.misplaced, has_misplaced_at: st.has_misplaced_at, misplaced_a: st.misplaced_a, misplaced_b: st.misplaced_b } } else { st }
+}
+
+pub fn dot_colon(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.dot_colon (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mk = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    bump_disallowed_space(ctx, src, tokens, s);
+    parse_atom(d, false, false, ctx, src, tokens, s);
+    emit(mk, Head::Token(Kind::KwQuote), 256, src, tokens, s);
+    emit(st.mark, Head::Token(Kind::Dot), 0, src, tokens, s);
+}
+
+pub fn dot_dollar(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.dot_dollar (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mk = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    parse_atom(d, true, false, ctx, src, tokens, s);
+    if st.macrocall {
+        emit_error(mk, Head::Error, 0, bytes_of(b"invalid macro name"), src, tokens, s);
+    } else {
+        emit(mk, Head::Token(Kind::Dollar), 0, src, tokens, s);
+    }
+    emit(st.mark, Head::Token(Kind::Dot), 0, src, tokens, s);
+}
+
+pub fn dot_at(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.dot_at (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.dot_at (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mk = position(src, tokens, s);
+    if st.macrocall {
+        bump_error(1, bytes_of(b"repeated `@` in macro module path"), ctx, src, tokens, s);
+    } else {
+        bump_c(1, ctx, src, tokens, s);
+    }
+    parse_macro_name(d, ctx, src, tokens, s);
+    let at = behind_at(true, s.out.len(), src, tokens, s);
+    let orig = orig_at(at, src, tokens, s);
+    if !st.macrocall {
+        emit(mk, Head::MacroName, 0, src, tokens, s);
+    }
+    let to = position(src, tokens, s);
+    emit(st.mark, Head::Token(Kind::Dot), 0, src, tokens, s);
+    CallState { mark: st.mark, macrocall: true, processing: st.processing, strmac: st.strmac, last_at: at, last_orig: orig, has_atname: true, atname_from: mk, atname_to: to, misplaced: st.misplaced, has_misplaced_at: st.has_misplaced_at, misplaced_a: st.misplaced_a, misplaced_b: st.misplaced_b }
+}
+
+pub fn dot_name(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.dot_name (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.dot_name (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    undo_misplaced(st, src, tokens, s);
+    let mnm = position(src, tokens, s);
+    if st.misplaced {
+        quiet_error(1, src, tokens, s);
+    }
+    let aterror = s.out.len();
+    parse_atom(d, false, false, ctx, src, tokens, s);
+    if st.misplaced {
+        emit(mnm, Head::MacroName, 0, src, tokens, s);
+    }
+    let count = s.out.len();
+    let at = behind_at(true, count, src, tokens, s);
+    let orig = orig_at(at, src, tokens, s);
+    emit(st.mark, Head::Token(Kind::Dot), 0, src, tokens, s);
+    name_state(st, aterror, count, at, orig)
+}
+
+pub fn chain_dot(d: usize, st0: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.chain_dot (m.runs tokens.now d) st0 ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.chain_dot (m.runs tokens.now d) st0 ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_disallowed_space(ctx, src, tokens, s);
+    let emark = position(src, tokens, s);
+    let st = dot_state(st0);
+    fix_atname(st0, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    let k3 = peek_k(ctx, src, tokens, s);
+    if same(k3, Kind::LParen) {
+        return dot_paren(d, st, ctx, src, tokens, s);
+    }
+    if same(k3, Kind::Colon) {
+        dot_colon(d, st, ctx, src, tokens, s);
+        return st;
+    }
+    if same(k3, Kind::Dollar) {
+        dot_dollar(d, st, ctx, src, tokens, s);
+        return CallState { mark: st.mark, macrocall: st.macrocall, processing: st.processing, strmac: st.strmac, last_at: st.last_at, last_orig: Kind::Dollar, has_atname: st.has_atname, atname_from: st.atname_from, atname_to: st.atname_to, misplaced: st.misplaced, has_misplaced_at: st.has_misplaced_at, misplaced_a: st.misplaced_a, misplaced_b: st.misplaced_b };
+    }
+    if same(k3, Kind::At) {
+        return dot_at(d, st, ctx, src, tokens, s);
+    }
+    if same(k3, Kind::Prime) {
+        dot_prime(st, emark, ctx, src, tokens, s);
+        return st;
+    }
+    dot_name(d, st, ctx, src, tokens, s)
+}
+
+pub fn chain_step(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> CallState
+    requires { m.fits src.now tokens.now s.old }
+    ensures { result ≡ (spec.chain_step (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
+    ensures { m.model src.now tokens.now s.new ≡ (spec.chain_step (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).1 }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = peek_t(1, ctx, src, tokens, s).kind;
+    if same(k, Kind::LParen) {
+        return chain_paren(d, st, ctx, src, tokens, s);
+    }
+    if same(k, Kind::LBracket) {
+        return chain_bracket(d, st, ctx, src, tokens, s);
+    }
+    if same(k, Kind::Dot) {
+        return chain_dot(d, st, ctx, src, tokens, s);
+    }
+    if same(k, Kind::Prime) {
+        return chain_prime(st, ctx, src, tokens, s);
+    }
+    if same(k, Kind::LBrace) {
+        return chain_brace(d, st, ctx, src, tokens, s);
+    }
+    chain_strmac(d, st, ctx, src, tokens, s)
+}
+
+/// `ParseState(ps, end_symbol=false)`
+pub fn without_end_symbol(ctx: Ctx) -> Ctx
+    ensures { result ≡ spec.without_end_symbol ctx }
+{
+    Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive,
+          for_generator: ctx.for_generator, end_symbol: false, whitespace_newline: ctx.whitespace_newline,
+          where_enabled: ctx.where_enabled }
+}
+
+/// `:` before a closer, which is a bare `:`.
+pub fn bare_colon(ctx: Ctx, t: Ahead) -> bool
+    ensures { result ≡ spec.bare_colon ctx t }
+{
+    is_closing_token(ctx, t.kind) && (!is_keyword(t.kind) || t.space)
+}
+
+/// `=` where an atom was expected.
+pub fn stray_equals(check: bool, d: Dotted) -> bool
+    ensures { result ≡ spec.stray_equals check d }
+{
+    check && same(d.t.kind, Kind::Eq) && is_plain_equals(d.t)
+}
+
+/// `var` right before a string.
+pub fn var_string(k: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.var_string k ctx (m.model src.now tokens.now s.now) }
+{
+    if !same(k, Kind::KwVar) {
+        return false;
+    }
+    let t2 = peek_t(2, ctx, src, tokens, s);
+    same(t2.kind, Kind::Quote) && !t2.space
+}
+
+/// A reserved word that a closer ends, where identifiers are checked.
+pub fn closing_word(check: bool, ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.closing_word check ctx k }
+{
+    check && is_closing_token(ctx, k)
+}
+
+/// A command's opener.
+pub fn is_backtick(k: Kind) -> bool
+    ensures { result ≡ spec.is_backtick k }
+{
+    same(k, Kind::Backtick) || same(k, Kind::TripleBacktick)
+}
+
+/// What ends `var"..."`.
+pub fn var_ends(t: Ahead) -> bool
+    ensures { result ≡ spec.var_ends t }
+{
+    let k = t.kind;
+    t.space || is_operator(k) || same(k, Kind::LParen) || same(k, Kind::RParen) || same(k, Kind::LBracket)
+        || same(k, Kind::RBracket) || same(k, Kind::LBrace) || same(k, Kind::RBrace) || same(k, Kind::Comma)
+        || same(k, Kind::Semicolon) || same(k, Kind::At) || same(k, Kind::EndMarker)
+}
+
+/// A string's opener.
+pub fn string_opener(k: Kind) -> bool
+    ensures { result ≡ spec.string_opener k }
+{
+    same(k, Kind::Backtick) || same(k, Kind::Quote) || same(k, Kind::TripleQuote) || same(k, Kind::TripleBacktick)
+}
+
+pub fn operator_atom(check: bool, dt: Dotted, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.operator_atom check dt mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = dt.t.kind;
+    bump_dotted(dt.dot, 0, true, Some(if is_syntactic_operator(k) { k } else { Kind::Identifier }), ctx, src, tokens, s);
+    if both(check, !is_valid_identifier(k)) {
+        emit_error(mark, Head::Error, 0, bytes_of(b"invalid identifier"), src, tokens, s);
+    }
+}
+
+pub fn dotted_atom(check: bool, dt: Dotted, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.dotted_atom check dt mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if is_operator(dt.t.kind) {
+        operator_atom(check, dt, mark, ctx, src, tokens, s);
+        return;
+    }
+    bump_id(0, ctx, src, tokens, s);
+    if check {
+        emit_error(mark, Head::Error, 0, bytes_of(b"invalid identifier"), src, tokens, s);
+    }
+}
+
+pub fn char_close(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.char_close ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if same(peek_k(ctx, src, tokens, s), Kind::Prime) {
+        bump_c(1, ctx, src, tokens, s);
+    } else {
+        invisible_error(1, bytes_of(b"unterminated character literal"), src, tokens, s);
+    }
+}
+
+pub fn char_body(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.char_body ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = peek_k(ctx, src, tokens, s);
+    if same(k, Kind::Prime) {
+        invisible_error(0, bytes_of(b"empty character literal"), src, tokens, s);
+        bump_c(1, ctx, src, tokens, s);
+        return;
+    }
+    if same(k, Kind::EndMarker) {
+        invisible_error(0, bytes_of(b"unterminated character literal"), src, tokens, s);
+        return;
+    }
+    if same(k, Kind::Char) || is_error(k) {
+        bump_c(0, ctx, src, tokens, s);
+    } else {
+        bump_as(Kind::Char, 0, ctx.whitespace_newline, src, tokens, s);
+    }
+    char_close(ctx, src, tokens, s);
+}
+
+pub fn char_atom(mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.char_atom mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_c(1, ctx, src, tokens, s);
+    char_body(ctx, src, tokens, s);
+    emit(mark, Head::CharLit, 0, src, tokens, s);
+}
+
+pub fn quote_atom(d: usize, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.quote_atom (m.runs tokens.now d) mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let t = peek_t(2, ctx, src, tokens, s);
+    if bare_colon(ctx, t) {
+        bump_c(0, ctx, src, tokens, s);
+        return;
+    }
+    bump_c(1, ctx, src, tokens, s);
+    if t.space {
+        bump_trivia_error(1, true, bytes_of(b"whitespace not allowed after `:` used for quoting"), src, tokens, s);
+    }
+    parse_atom(d, false, false, without_end_symbol(ctx), src, tokens, s);
+    emit(mark, Head::Token(Kind::KwQuote), 256, src, tokens, s);
+}
+
+pub fn var_after(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.var_after ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let t = peek_t(1, ctx, src, tokens, s);
+    if var_ends(t) {
+        return;
+    }
+    if is_string_macro_suffix(t.kind) {
+        bump_error(1, bytes_of(b"suffix not allowed after `var\"...\"` syntax"), ctx, src, tokens, s);
+    } else if string_opener(t.kind) {
+        invisible_error(1, bytes_of(b"`var\"...\"` syntax not supported as string macro name"), src, tokens, s);
+    }
+}
+
+pub fn parse_var(mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.parse_var mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_c(1, ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    if same(peek_k(ctx, src, tokens, s), Kind::String) {
+        bump_as(Kind::Identifier, 512, ctx.whitespace_newline, src, tokens, s);
+    } else {
+        bump_invisible(Kind::Identifier, 512, src, tokens, s);
+    }
+    if same(peek_k(ctx, src, tokens, s), Kind::Quote) {
+        bump_c(1, ctx, src, tokens, s);
+    } else {
+        invisible_error(1, bytes_of(b"unterminated `var\"\"` identifier"), src, tokens, s);
+    }
+    var_after(ctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwVar), 0, src, tokens, s);
+}
+
+pub fn keyword_atom(check: bool, mark: Mark, k: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.keyword_atom check mark k ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if var_string(k, ctx, src, tokens, s) {
+        parse_var(mark, ctx, src, tokens, s);
+    } else if closing_word(check, ctx, k) {
+        bump_error(0, bytes_of(b"invalid identifier"), ctx, src, tokens, s);
+    } else {
+        bump_id(0, ctx, src, tokens, s);
+    }
+}
+
+pub fn closing_atom(k: Kind, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.closing_atom k (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let message = if same(k, Kind::EndMarker) { bytes_of(b"premature end of input") }
+                  else { join(bytes_of(b"unexpected `"), join(kind_text(k), bytes_of(b"`"))) };
+    diagnose_next(false, message, src, tokens, s);
+    quiet_error(0, src, tokens, s);
+}
+
+pub fn atom_rest(d: usize, k: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.atom_rest (m.runs tokens.now d) k ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if is_string_delim(k) {
+        parse_string(d, false, ctx, src, tokens, s);
+    } else if is_backtick(k) {
+        parse_string(d, true, ctx, src, tokens, s);
+    } else if is_literal(k) {
+        bump_c(0, ctx, src, tokens, s);
+    } else if is_closing_token(ctx, k) {
+        closing_atom(k, src, tokens, s);
+    } else {
+        bump_error(0, bytes_of(b"invalid syntax atom"), ctx, src, tokens, s);
+    }
+}
+
+pub fn bracket_atom(d: usize, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bracket_atom (m.runs tokens.now d) mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_c(1, ctx, src, tokens, s);
+    parse_cat(d, Kind::RBracket, ctx.end_symbol, ctx, src, tokens, s);
+    let c = s.cat;
+    emit(mark, c.head, cat_flags(c), src, tokens, s);
+}
+
+pub fn atom_brackets(d: usize, check: bool, has: bool, mark: Mark, k: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.atom_brackets (m.runs tokens.now d) check has mark k ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if is_keyword(k) {
+        keyword_atom(check, mark, k, ctx, src, tokens, s);
+    } else if same(k, Kind::LParen) {
+        parse_paren(d, check, has, ctx, src, tokens, s);
+    } else if same(k, Kind::LBracket) {
+        bracket_atom(d, mark, ctx, src, tokens, s);
+    } else if same(k, Kind::LBrace) {
+        bump_c(1, ctx, src, tokens, s);
+        parse_cat(d, Kind::RBrace, ctx.end_symbol, ctx, src, tokens, s);
+        emit_braces(mark, src, tokens, s);
+    } else if same(k, Kind::At) {
+        bump_c(1, ctx, src, tokens, s);
+        parse_macro_name(d, ctx, src, tokens, s);
+        parse_call_chain(d, mark, true, ctx, src, tokens, s);
+    } else {
+        atom_rest(d, k, ctx, src, tokens, s);
+    }
+}
+
+pub fn atom_plain(d: usize, check: bool, has: bool, mark: Mark, dt: Dotted, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.atom_plain (m.runs tokens.now d) check has mark dt ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = dt.t.kind;
+    if is_error(k) {
+        bump_c(0, ctx, src, tokens, s);
+    } else if same(k, Kind::Prime) {
+        char_atom(mark, ctx, src, tokens, s);
+    } else if same(k, Kind::Char) {
+        bump_id(0, ctx, src, tokens, s);
+    } else if same(k, Kind::Colon) {
+        quote_atom(d, mark, ctx, src, tokens, s);
+    } else if stray_equals(check, dt) {
+        bump_error(0, bytes_of(b"unexpected `=`"), ctx, src, tokens, s);
+    } else if same(k, Kind::Identifier) {
+        bump_c(0, ctx, src, tokens, s);
+    } else if is_word_operator(k) {
+        bump_id(0, ctx, src, tokens, s);
+    } else if is_operator(k) {
+        operator_atom(check, dt, mark, ctx, src, tokens, s);
+    } else {
+        atom_brackets(d, check, has, mark, k, ctx, src, tokens, s);
+    }
 }
 
 // ---- The parse functions
@@ -2157,7 +2967,43 @@ pub fn parse_call_chain(d: usize, a0: Mark, a1: bool, ctx: Ctx, src: &[u8], toke
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    if behind_number(src, tokens, s) && same(peek_k(ctx, src, tokens, s), Kind::LParen) {
+        return;
+    }
+    let st = chain_start(a0, a1, src, tokens, s);
+    parse_call_chain_loop(d - 1, st, ctx, src, tokens, s);
+}
+
+/// `parse_call_chain`'s loop.
+pub fn parse_call_chain_loop(d: usize, a0: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ m.runs tokens.now d (spec.CallChainLoop a0) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if d == 0 {
+        too_deep(src, tokens, s);
+        return;
+    }
+    let mut st = a0;
+    let mut l = tokens.len();
+    'again: loop {
+        let t = peek_t(1, ctx, src, tokens, s);
+        if chain_stops(st, ctx, t) {
+            return;
+        }
+        if macro_args_start(st, t) {
+            chain_macro_args(d - 1, st, ctx, src, tokens, s);
+            return;
+        }
+        if !chain_goes_on(st, ctx, src, tokens, s) {
+            return;
+        }
+        st = chain_step(d - 1, st, ctx, src, tokens, s);
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_atom`
@@ -2170,7 +3016,14 @@ pub fn parse_atom(d: usize, a0: bool, a1: bool, ctx: Ctx, src: &[u8], tokens: &[
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    bump_trivia(true, src, tokens, s);
+    let mark = position(src, tokens, s);
+    let dt = peek_dotted(false, ctx, src, tokens, s);
+    if dt.dot {
+        dotted_atom(a0, dt, mark, ctx, src, tokens, s);
+        return;
+    }
+    atom_plain(d - 1, a0, a1, mark, dt, ctx, src, tokens, s);
 }
 
 /// `parse_brackets`
