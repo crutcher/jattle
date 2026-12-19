@@ -35,28 +35,23 @@ abbrev pub same : Kind → Kind → Bool
 same a b = eqb (code a) (code b) && eqb (point a) (point b)
 
 -- Whitespace, a line break or a comment: JuliaSyntax's `is_whitespace`.
-unfoldable pub is_whitespace : Kind → Bool
-is_whitespace Whitespace = true
-is_whitespace NewlineWs = true
-is_whitespace Comment = true
-is_whitespace other = false
+abbrev pub is_whitespace : Kind → Bool
+is_whitespace k = same k Whitespace || same k NewlineWs || same k Comment
 
 -- What `peek` passes over: whitespace and comments, and line breaks too if `skip_newlines`.
-unfoldable pub skipped : Bool → Kind → Bool
-skipped skip_newlines Whitespace = true
-skipped skip_newlines Comment = true
-skipped skip_newlines NewlineWs = skip_newlines
-skipped skip_newlines other = false
+abbrev pub skipped : Bool → Kind → Bool
+skipped skip_newlines k = same k Whitespace || same k Comment || (skip_newlines && same k NewlineWs)
+
+-- Steps back from `i` over continuation bytes, at most `f` of them, but not before `first`.
+abbrev pub back_over : List ℕ → ℕ → ℕ → ℕ → ℕ
+back_over src first zero i = i
+back_over src first (suc f) i =
+    let b = get_or src i 0 in
+    cond (leb i first) i (cond (leb 128 b && ltb b 192) (back_over src first f (i - 1)) i)
 
 -- Where the last character of `length` bytes at `first` begins: past at most 3 continuation bytes.
 abbrev pub last_start : List ℕ → ℕ → ℕ → ℕ
-last_start src first length = back 3 (first + length - 1)
-  where
-    back : ℕ → ℕ → ℕ
-    back zero i = i
-    back (suc f) i =
-        let b = get_or src i 0 in
-        cond (leb i first) i (cond (leb 128 b && ltb b 192) (back f (i - 1)) i)
+last_start src first length = back_over src first 3 (first + length - 1)
 
 -- Whether an operator token at `first` in the source has a suffix, as in `+₁`: JuliaSyntax's lexer
 -- sets the flag when it reads one for a kind that `optakessuffix`. No operator's own text ends in a
@@ -68,23 +63,12 @@ suffixed src first t =
        let d = decode (get_or src i 0) (drop (suc i) src) in
        d.valid && uni.is_operator_suffix d.point)
 
--- A problem found while parsing: the bytes from `first` up to `stop`, and what is wrong.
-
--- What `parse_brackets` found: whether there were commas, whether the first item was a splat, the
--- semicolons, the items, whether the caller wanted `parameters` nodes, and a trailing comma.
-
 abbrev pub no_brackets : Brackets
 no_brackets = record { commas = false; splat = false; semis = 0; items = 0; needs = false; trailing = false;
                        parse_call = false }
 
--- What `parse_array_separator` found: nothing that separates (`stop`, JuliaSyntax's `typemin`), or a
--- separator with its dimension and its number of `;` (0 for whitespace). Its binding power is
--- minus that number.
-
--- What `parse_cat` found: the head of the array, its flags and its dimension.
-
--- The stream: the source, the tokens not yet read, whether the last one read was whitespace, the next byte, and
--- the output and diagnostics so far, in order. `value` is what the last parse function to
+-- The stream: the source, the tokens not yet read, whether the last one read was whitespace, the
+-- next byte, and the output and diagnostics so far, in order. `value` is what the last parse function to
 -- give one gave, as JuliaSyntax's `parse_Nary` gives whether it saw a delimiter.
 pub record Stream : Type 0 where
   pub src : List ℕ
@@ -106,13 +90,8 @@ start src tokens = record { src = src; rest = tokens; after_space = false; byte 
                           brackets = no_brackets; sep = record { stop = true; dim = 0; semis = 0 };
                           cat = record { head = Error; flags = 0; dim = 0 }; array_order = 0 }
 
--- A place in the output: JuliaSyntax's `ParseStreamPosition`.
-
 abbrev pub position : Stream → Mark
 position s = record { byte = s.byte; count = s.count }
-
--- A token ahead in the input, as `peek_token` gives it: its kind, whether whitespace comes just
--- before it (JuliaSyntax counts a whitespace token itself as such), whether it has a suffix, and its bytes.
 
 abbrev pub ahead : Kind → Bool → Bool → ℕ → ℕ → Ahead
 ahead kind space suffix first length =
@@ -140,6 +119,11 @@ leaf head flags span orig = record { head = head; flags = flags; span = span; de
 abbrev pub put : Node → Stream → Stream
 put n s = record s { out = s.out ++ [ n ]; count = suc s.count }
 
+-- A token's kind, or `remap` if there is one.
+abbrev pub remap_or : Option Kind → Kind → Kind
+remap_or none k = k
+remap_or (some r) k = r
+
 -- Reads one token into the output, with `flags`. Whitespace is trivia besides, and any other token
 -- gets `remap` as its kind if there is one.
 abbrev pub take : ℕ → Option Kind → Token → Stream → Stream
@@ -148,24 +132,19 @@ take flags remap t s =
     let f0 = cond (suffixed s.src s.byte t) (with_flag flags suffixed_flag) flags in
     let f = cond space (with_flag f0 trivia_flag) f0 in
     let k = cond space t.kind (remap_or remap t.kind) in
-    record (put (leaf (HeadToken k) f t.length t.kind) s) { rest = drop_one s.rest; after_space = space; byte = s.byte + t.length }
-  where
-    remap_or : Option Kind → Kind → Kind
-    remap_or none k = k
-    remap_or (some r) k = r
-    drop_one : List Token → List Token
-    drop_one [] = []
-    drop_one (x ∷ xs) = xs
+    record (put (leaf (HeadToken k) f t.length t.kind) s) { rest = drop 1 s.rest; after_space = space; byte = s.byte + t.length }
+
+-- `bump_until`'s loop over the tokens left.
+abbrev pub bump_go : Bool → Bool → ℕ → Option Kind → List Token → Stream → Stream
+bump_go upto nl flags remap [] s = s
+bump_go upto nl flags remap (t ∷ rest) s =
+    cond (skipped nl t.kind) (bump_go upto nl flags remap rest (take flags remap t s))
+      (cond upto (take flags remap t s) s)
 
 -- Reads the skipped tokens before the next one, and with `upto`, that one too: `_bump_until_n`.
 -- Nothing is read at the end of the input.
 abbrev pub bump_until : Bool → Bool → ℕ → Option Kind → Stream → Stream
-bump_until upto nl flags remap s = go s.rest s
-  where
-    go : List Token → Stream → Stream
-    go [] s = s
-    go (t ∷ rest) s = cond (skipped nl t.kind) (go rest (take flags remap t s))
-                        (cond upto (take flags remap t s) s)
+bump_until upto nl flags remap s = bump_go upto nl flags remap s.rest s
 
 -- JuliaSyntax's `bump`: reads the next token and what is skipped before it.
 abbrev pub bump : ℕ → Bool → Stream → Stream
