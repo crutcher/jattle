@@ -1,0 +1,333 @@
+-- What JuliaSyntax does after parsing (`validate_tokens`, in julia/julia_parse_stream.jl): it checks
+-- each leaf, gives the error tokens their messages, checks the escapes of characters and strings and
+-- the range of floating point literals, and sorts the diagnostics by their first byte.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.syntax.specs.Stream use Diagnostic, Stream, is_trivia, same
+from Rattle.syntax.specs.Classes use kind_text, utf8
+from Rattle.syntax.specs.Utf8 use decode
+use Rattle.syntax.specs.Unicode as uni
+from Rattle.syntax.types use
+    Char, ErrorAmbiguousNumericConstant, ErrorAmbiguousNumericDotMultiply, ErrorEofMultiComment,
+    ErrorHexFloatMustContainP, ErrorIdentifierStart, ErrorInvalidInterpolationTerminator, ErrorInvalidNumericConstant,
+    ErrorInvalidOperator, ErrorInvalidUTF8, ErrorInvisibleChar, ErrorStarStar, ErrorUnknownCharacter, Float,
+    Float32, String, token-Kind as Kind, tree-Head as Head, tree-Node as Node, Token as HeadToken,
+    ErrorInvalidEscapeSequence, ErrorNumericOverflow, ErrorOverLongCharacter, Tombstone, EndMarker
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌, reverse
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+abbrev pub diagnostic : ℕ → ℕ → Bool → List ℕ → Diagnostic
+diagnostic first stop warning message = record { first = first; stop = stop; warning = warning; message = message }
+
+-- ---- Escapes: `unescape_julia_string`
+
+-- The value of a hexadecimal digit, or none.
+abbrev pub hex_value : ℕ → Option ℕ
+hex_value b =
+    cond (leb 48 b && leb b 57) (some (b - 48))
+      (cond (leb 97 b && leb b 102) (some (b - 87)) (cond (leb 65 b && leb b 70) (some (b - 55)) none))
+
+-- What unescaping found: the bytes, the diagnostics (latest first), and whether there was an error.
+pub record Unescaped : Type 0 where
+  pub out : List ℕ
+  pub diagnostics : List Diagnostic
+  pub error : Bool
+
+-- The bytes of a C escape `\c`, or none.
+abbrev pub c_escape : ℕ → Option ℕ
+c_escape c =
+    cond (eqb c 110) (some 10) (cond (eqb c 116) (some 9) (cond (eqb c 114) (some 13) (cond (eqb c 101) (some 27)
+      (cond (eqb c 98) (some 8) (cond (eqb c 102) (some 12) (cond (eqb c 118) (some 11) (cond (eqb c 97) (some 7)
+        (cond (eqb c 92 || eqb c 39 || eqb c 34 || eqb c 36 || eqb c 96) (some c) none))))))))
+
+-- Up to `m` hexadecimal digits after `i`, before `e`: their value, and the place of the last one read.
+-- `k` counts as JuliaSyntax's loop does: 1 if none was read.
+pub record Digits : Type 0 where
+  pub n : ℕ
+  pub i : ℕ
+  pub k : ℕ
+
+abbrev pub hex_digits : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Digits
+hex_digits src zero i e n k = record { n = n; i = i; k = suc k }
+hex_digits src (suc m) i e n k =
+    cond (not (ltb (i + 1) e)) (record { n = n; i = i; k = suc k })
+      (elim (hex_value (get_or src (i + 1) 0)) [
+        | none ↦ record { n = n; i = i; k = suc k }
+        | some v ↦ hex_digits src m (i + 1) e (n * 16 + v) (suc k)
+      ])
+
+abbrev pub oct_digits : List ℕ → ℕ → ℕ → ℕ → ℕ → Digits
+oct_digits src zero i e n = record { n = n; i = i; k = 0 }
+oct_digits src (suc m) i e n =
+    let c = get_or src (i + 1) 0 in
+    cond (ltb (i + 1) e && leb 48 c && leb c 55) (oct_digits src m (i + 1) e (n * 8 + (c - 48)))
+      (record { n = n; i = i; k = 0 })
+
+-- `unescape_julia_string` over the source bytes from `i` up to `e`. `fuel` bounds the steps.
+abbrev pub unescape : ℕ → List ℕ → ℕ → ℕ → Unescaped → Unescaped
+unescape zero src i e u = u
+unescape (suc f) src i e u =
+    cond (not (ltb i e)) u
+      (let c = get_or src i 0 in
+       cond (not (eqb c 92))
+         (cond (eqb c 13 && ltb (i + 1) e && eqb (get_or src (i + 1) 0) 10)
+            (unescape f src (i + 2) e (record u { out = u.out ++ [ 10 ] }))
+            (unescape f src (i + 1) e (record u { out = u.out ++ [ cond (eqb c 13) 10 c ] })))
+         (let start = i in
+          cond (not (ltb (i + 1) e))
+            (record u { error = true; diagnostics = diagnostic start e false (bytes "invalid escape sequence") ∷ u.diagnostics })
+            (let c1 = get_or src (i + 1) 0 in
+             cond (eqb c1 120 || eqb c1 117 || eqb c1 85)
+               (let m = cond (eqb c1 120) 2 (cond (eqb c1 117) 4 8) in
+                let d = hex_digits src m (i + 1) e 0 0 in
+                cond (eqb d.k 1 || ltb 1114111 d.n)
+                  (unescape f src (d.i + 1) e
+                     (record u { error = true;
+                                 diagnostics = diagnostic start (d.i + 1) false
+                                   (cond (eqb m 2) (bytes "invalid hex escape sequence") (bytes "invalid unicode escape sequence"))
+                                   ∷ u.diagnostics }))
+                  (unescape f src (d.i + 1) e (record u { out = u.out ++ cond (eqb m 2) [ d.n ] (utf8 d.n) })))
+               (cond (leb 48 c1 && leb c1 55)
+                  (let d = oct_digits src 2 (i + 1) e (c1 - 48) in
+                   cond (ltb 255 d.n)
+                     (unescape f src (d.i + 1) e
+                        (record u { error = true;
+                                    diagnostics = diagnostic start (d.i + 1) false (bytes "invalid octal escape sequence") ∷ u.diagnostics }))
+                     (unescape f src (d.i + 1) e (record u { out = u.out ++ [ d.n ] })))
+                  (elim (c_escape c1) [
+                    | none ↦ unescape f src (i + 2) e
+                                (record u { error = true;
+                                            diagnostics = diagnostic start (i + 2) false (bytes "invalid escape sequence") ∷ u.diagnostics })
+                    | some b ↦ unescape f src (i + 2) e (record u { out = u.out ++ [ b ] })
+                  ])))))
+
+abbrev pub unescape_range : List ℕ → ℕ → ℕ → Unescaped
+unescape_range src i e = unescape (e - i) src i e (record { out = []; diagnostics = []; error = false })
+
+-- How many bytes Julia's `read(io, Char)` takes from these: the lead byte, and as many continuation
+-- bytes after it as its leading ones allow.
+abbrev pub read_char : List ℕ → ℕ
+read_char [] = 0
+read_char (b ∷ rest) =
+    let more = cond (leb 192 b && ltb b 224) 1 (cond (leb 224 b && ltb b 240) 2 (cond (leb 240 b && ltb b 248) 3 0)) in
+    suc (continuations more rest)
+  where
+    continuations : ℕ → List ℕ → ℕ
+    continuations zero rest = 0
+    continuations (suc m) [] = 0
+    continuations (suc m) (c ∷ more) = cond (leb 128 c && ltb c 192) (suc (continuations m more)) 0
+
+-- ---- `repr`, for messages
+
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit d = cond (ltb d 10) (48 + d) (87 + d)
+
+-- `\x` and two hexadecimal digits.
+abbrev pub hex_byte : ℕ → List ℕ
+hex_byte b = [ 92, 120, hex_digit (b / 16), hex_digit (b % 16) ]
+
+-- The hexadecimal digits of `u`, at least `d` of them.
+abbrev pub hex_of : ℕ → ℕ → List ℕ
+hex_of d u = pad (digits 8 u [])
+  where
+    digits : ℕ → ℕ → List ℕ → List ℕ
+    digits zero u acc = acc
+    digits (suc f) u acc = cond (eqb u 0) acc (digits f (u / 16) (hex_digit (u % 16) ∷ acc))
+    pad1 : ℕ → List ℕ → List ℕ
+    pad1 zero ds = ds
+    pad1 (suc n) ds = 48 ∷ pad1 n ds
+    pad : List ℕ → List ℕ
+    pad ds = cond (ltb (length ds) d) (pad1 (d - length ds) ds) ds
+
+-- Julia's `isprint`
+abbrev pub is_print : ℕ → Bool
+is_print p = cond (ltb p 128) (leb 32 p && ltb p 127) (uni.is_print p)
+
+-- Julia's `repr` of the character whose bytes start the list (`show(io, c::Char)`).
+abbrev pub repr_char : List ℕ → List ℕ
+repr_char [] = []
+repr_char (b ∷ rest) =
+    let d = decode b rest in
+    let named = cond (eqb d.point 0) (some 48) (cond (eqb d.point 7) (some 97) (cond (eqb d.point 8) (some 98)
+                  (cond (eqb d.point 9) (some 116) (cond (eqb d.point 10) (some 110) (cond (eqb d.point 11) (some 118)
+                    (cond (eqb d.point 12) (some 102) (cond (eqb d.point 13) (some 114) (cond (eqb d.point 27) (some 101)
+                      (cond (eqb d.point 39) (some 39) (cond (eqb d.point 92) (some 92) none)))))))))) in
+    cond (not d.valid) ([ 39 ] ++ invalid (take d.width (b ∷ rest)) ++ [ 39 ])
+      (elim named [
+        | some c ↦ [ 39, 92, c, 39 ]
+        | none ↦ cond (is_print d.point) ([ 39 ] ++ take d.width (b ∷ rest) ++ [ 39 ])
+                   ([ 39, 92, cond (leb d.point 127) 120 (cond (leb d.point 65535) 117 85) ] ++ hex_of 2 d.point ++ [ 39 ])
+      ])
+  where
+    invalid : List ℕ → List ℕ
+    invalid [] = []
+    invalid (x ∷ xs) = hex_byte x ++ invalid xs
+
+-- Julia's `repr` of a string made only of invalid bytes: each as `\x` and two digits.
+abbrev pub repr_invalid : List ℕ → List ℕ
+repr_invalid bs = [ 34 ] ++ go bs ++ [ 34 ]
+  where
+    go : List ℕ → List ℕ
+    go [] = []
+    go (x ∷ xs) = hex_byte x ++ go xs
+
+-- The message of an error token (`_token_error_descriptions`), from its bytes.
+abbrev pub token_error : Kind → List ℕ → Option (List ℕ)
+token_error k text =
+    cond (same k ErrorInvisibleChar) (some (bytes "invisible character " ++ repr_char text))
+    (cond (same k ErrorUnknownCharacter) (some (bytes "unknown unicode character " ++ repr_char text))
+    (cond (same k ErrorIdentifierStart) (some (bytes "identifier cannot begin with character " ++ repr_char text))
+    (cond (same k ErrorInvalidUTF8) (some (bytes "invalid UTF-8 sequence " ++ repr_invalid text))
+    (cond (same k ErrorEofMultiComment) (some (bytes "unterminated multi-line comment #= ... =#"))
+    (cond (same k ErrorInvalidNumericConstant) (some (bytes "invalid numeric constant"))
+    (cond (same k ErrorHexFloatMustContainP) (some (bytes "hex float literal must contain `p` or `P`"))
+    (cond (same k ErrorAmbiguousNumericConstant)
+       (some (bytes "ambiguous `.` syntax; add whitespace to clarify (eg `1.+2` might be `1.0+2` or `1 .+ 2`)"))
+    (cond (same k ErrorAmbiguousNumericDotMultiply)
+       (some (bytes "numeric constant cannot be implicitly multiplied because it ends with `.`"))
+    (cond (same k ErrorInvalidInterpolationTerminator)
+       (some (bytes "interpolated variable ends with invalid character; use `$(...)` instead"))
+    (cond (same k ErrorInvalidOperator) (some (bytes "invalid operator"))
+    (cond (same k ErrorStarStar)
+       (some (bytes "use `x^y` instead of `x**y` for exponentiation, and `x...` instead of `**x` for splatting"))
+       none)))))))))))
+
+-- ---- Floating point literals
+
+-- A literal's value as `m` times `base` to the power `e`, with `e` as a sign and a size.
+pub record Scaled : Type 0 where
+  pub m : ℕ
+  pub base : ℕ
+  pub negative : Bool
+  pub e : ℕ
+  pub digits : ℕ
+
+-- Reads digits in base `b` (10 or 16), past `_`: the value, the number of digits read, and how many
+-- of them come after a `.`.
+pub record Read : Type 0 where
+  pub value : ℕ
+  pub digits : ℕ
+  pub frac : ℕ
+  pub rest : List ℕ
+
+abbrev pub digit_in : ℕ → ℕ → Option ℕ
+digit_in b c = elim (hex_value c) [ | none ↦ none | some v ↦ cond (ltb v b) (some v) none ]
+
+abbrev pub read_digits : ℕ → ℕ → Bool → List ℕ → Read → Read
+read_digits zero b dot text r = r
+read_digits (suc f) b dot [] r = r
+read_digits (suc f) b dot (c ∷ text) r =
+    cond (eqb c 95) (read_digits f b dot text (record r { rest = text }))
+      (cond (eqb c 46 && not dot) (read_digits f b true text (record r { rest = text }))
+         (elim (digit_in b c) [
+           | none ↦ r
+           | some v ↦ read_digits f b dot text
+                        (record r { value = r.value * b + v; digits = cond (eqb r.value 0 && eqb v 0) r.digits (suc r.digits);
+                                    frac = cond dot (suc r.frac) r.frac; rest = text })
+         ]))
+
+-- A decimal exponent after `e`, `E`, `f`, or `p` for hexadecimal: its sign and size.
+abbrev pub read_exponent : List ℕ → Bool × ℕ
+read_exponent [] = (false, 0)
+read_exponent (c ∷ rest) =
+    let neg = eqb c 45 in
+    let r = read_digits (suc (length rest)) 10 true (cond (eqb c 45 || eqb c 43) rest (c ∷ rest))
+              (record { value = 0; digits = 0; frac = 0; rest = [] }) in
+    (neg, r.value)
+
+-- The value of a literal's text.
+abbrev pub scaled : List ℕ → Scaled
+scaled text =
+    let hex = eqb (get_or text 0 0) 48 && (eqb (get_or text 1 0) 120 || eqb (get_or text 1 0) 88) in
+    let body = cond hex (drop 2 text) text in
+    let r = read_digits (length body) (cond hex 16 10) false body (record { value = 0; digits = 0; frac = 0; rest = body }) in
+    let x : Bool × ℕ = elim r.rest [ | [] ↦ (false, 0) | c ∷ more ↦ read_exponent more ] in
+    -- the value is m × base^(x − frac), with base 2 and 4 bits a digit for hexadecimal
+    let frac = cond hex (r.frac * 4) r.frac in
+    let neg = cond x.0 true (ltb x.1 frac) in
+    let size = cond x.0 (x.1 + frac) (cond (ltb x.1 frac) (frac - x.1) (x.1 - frac)) in
+    record { m = r.value; base = cond hex 2 10; negative = neg; e = size; digits = r.digits }
+
+-- Whether `m × base^±e` is at least `n × 2^k` (`k` signed as `kneg` and `kk`).
+abbrev pub at_least : Scaled → ℕ → Bool → ℕ → Bool
+at_least v n kneg kk =
+    let left = v.m * cond v.negative 1 (v.base ^ v.e) * cond kneg (2 ^ kk) 1 in
+    let right = n * cond kneg 1 (2 ^ kk) * cond v.negative (v.base ^ v.e) 1 in
+    leb right left
+
+-- The diagnostic of a floating point literal, if it overflows, or underflows to zero. The bounds
+-- are where rounding to nearest gives infinity, or zero: (2^54 − 1)·2^970 and 2^-1075 for Float64,
+-- and (2^25 − 1)·2^103 and 2^-150 for Float32. Literals far out are decided by their digits.
+abbrev pub float_check : Bool → List ℕ → Option (Bool × List ℕ)
+float_check single text =
+    let v = scaled text in
+    let overflow =
+        cond (eqb v.base 10 && not v.negative && leb (cond single 40 310) (v.digits + v.e)) true
+          (cond (eqb v.base 10 && v.negative && leb (v.digits + 400) v.e) false
+             (cond single (at_least v (2 ^ 25 - 1) false 103) (at_least v (2 ^ 54 - 1) false 970))) in
+    let underflow =
+        not (eqb v.m 0) &&
+          (cond (eqb v.base 10 && v.negative && leb (v.digits + cond single 50 330) v.e) true
+             (cond (eqb v.base 10 && not v.negative && leb 1 (v.digits + v.e)) false
+                (not (at_least v 1 true (cond single 150 1075)) || not (at_least v 2 true (cond single 151 1076))))) in
+    cond overflow (some (false, bytes "overflow in floating point literal"))
+      (cond underflow (some (true, bytes "underflow to zero in floating point literal")) none)
+
+-- ---- The pass
+
+-- Checks the leaves, in order: the source, the nodes in postorder still to check, the first byte of
+-- the next leaf, and the nodes and diagnostics so far.
+abbrev pub check : List ℕ → List Node → ℕ → List Node → List Diagnostic → List Node × List Diagnostic
+check src [] at done ds = (reverse done, ds)
+check src (n ∷ rest) at done ds =
+    cond (not n.leaf || is_tombstone n.head) (check src rest at (n ∷ done) ds)
+      (let e = at + n.span in
+       let text = take n.span (drop at src) in
+       let k = kind_of n.head in
+       let error_node = λ (h : Head). record n { head = h; flags = 0 } in
+       cond (same k Float || same k Float32)
+         (elim (float_check (same k Float32) text) [
+           | none ↦ check src rest e (n ∷ done) ds
+           | some w ↦ cond w.0 (check src rest e (n ∷ done) (diagnostic at e true w.1 ∷ ds))
+                        (check src rest e (error_node ErrorNumericOverflow ∷ done) (diagnostic at e false w.1 ∷ ds))
+         ])
+       (cond (same k Char)
+         (let u = unescape_range src at e in
+          cond u.error (check src rest e (error_node ErrorInvalidEscapeSequence ∷ done) (u.diagnostics ++ ds))
+            (cond (eqb (read_char u.out) (length u.out)) (check src rest e (n ∷ done) ds)
+               (check src rest e (error_node ErrorOverLongCharacter ∷ done)
+                  (diagnostic at e false (bytes "character literal contains multiple characters") ∷ ds))))
+       (cond (same k String && not (eqb (n.flags / 512 % 2) 1))
+         (let u = unescape_range src at e in
+          cond u.error (check src rest e (error_node ErrorInvalidEscapeSequence ∷ done) (u.diagnostics ++ ds))
+            (check src rest e (n ∷ done) ds))
+         (elim (token_error k text) [
+           | none ↦ check src rest e (n ∷ done) ds
+           | some message ↦ check src rest e (n ∷ done) (diagnostic at e false message ∷ ds)
+         ]))))
+  where
+    is_tombstone : Head → Bool
+    is_tombstone Tombstone = true
+    is_tombstone other = false
+    kind_of : Head → Kind
+    kind_of (HeadToken k) = k
+    kind_of other = EndMarker
+
+-- A stable sort of diagnostics by their first byte.
+abbrev pub sort_by_first : List Diagnostic → List Diagnostic
+sort_by_first [] = []
+sort_by_first (d ∷ rest) = insert_last d (sort_by_first rest)
+  where
+    -- `d` came before everything in the sorted rest, so it goes before those with its first byte.
+    insert_last : Diagnostic → List Diagnostic → List Diagnostic
+    insert_last d [] = d ∷ []
+    insert_last d (x ∷ more) = cond (leb d.first x.first) (d ∷ x ∷ more) (x ∷ insert_last d more)
+
+-- `validate_tokens`: the nodes, in postorder, and the diagnostics, in order.
+abbrev pub validate : Stream → List Node × List Diagnostic
+validate s =
+    let r = check s.src (reverse s.out) 0 [] [] in
+    (r.0, sort_by_first (reverse s.diagnostics ++ reverse r.1))

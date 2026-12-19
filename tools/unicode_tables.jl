@@ -38,6 +38,7 @@ tables = [
     ("operator_suffix", "Characters that can follow an operator as part of it, as in `+₁`", T.isopsuffix),
     ("operator", "Operators of one character, each its own kind", c -> haskey(ops, c) && !haskey(aliases, c)),
     ("operator_without_suffix", "Operators that take no suffix", c -> haskey(ops, c) && !T.optakessuffix(ops[c])),
+    ("print", "Printable characters, as Julia's `isprint`, which `repr` uses", isprint),
 ]
 
 const_name(name) = uppercase(name)
