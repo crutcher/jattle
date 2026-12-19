@@ -941,6 +941,50 @@ pub fn juxtapose_string(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bo
     prev_string || is_string_delim(peek_t(1, ctx, src, tokens, s).kind)
 }
 
+/// Both, as one fact for a caller to branch on.
+pub fn both(a: bool, b: bool) -> bool
+    ensures { result ≡ (a && b) }
+{
+    a && b
+}
+
+/// Whether juxtaposition goes on.
+pub fn juxtaposes_at(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.juxtaposes_at ctx (m.model src.now tokens.now s.now) }
+{
+    let k = peek_t(1, ctx, src, tokens, s).kind;
+    let candidate = juxtapose_candidate(ctx, src, tokens, s);
+    let string_case = juxtapose_string(ctx, src, tokens, s);
+    juxtaposes(candidate, string_case, ctx, k)
+}
+
+/// One more term of a juxtaposition. `d` is the depth its calls have.
+pub fn juxtapose_term(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.juxtapose_term (m.runs tokens.now d) ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let k = peek_t(1, ctx, src, tokens, s).kind;
+    let candidate = juxtapose_candidate(ctx, src, tokens, s);
+    let string_case = juxtapose_string(ctx, src, tokens, s);
+    if both(candidate, string_case) {
+        invisible_error(1, bytes_of(b"cannot juxtapose string literal"), src, tokens, s);
+    }
+    if is_radical_op(k) {
+        parse_unary(d, ctx, src, tokens, s);
+    } else {
+        parse_factor(d, ctx, src, tokens, s);
+    }
+}
+
+/// Whether `parse_juxtapose`'s loop goes on.
+pub fn juxtaposes(candidate: bool, string_case: bool, ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ (candidate && (string_case || not (spec.is_initial_reserved_word ctx k))) }
+{
+    candidate && (string_case || !is_initial_reserved_word(ctx, k))
+}
+
 /// Whether `parse_unary` finds no initial operator.
 pub fn not_unary_start(d: Dotted) -> bool
     ensures { result ≡ spec.not_unary_start d }
@@ -1891,11 +1935,11 @@ pub fn parse_juxtapose(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut
     }
     let mark = position(src, tokens, s);
     parse_unary(d - 1, ctx, src, tokens, s);
-    parse_juxtapose_loop(d - 1, mark, 1, ctx, src, tokens, s);
+    parse_juxtapose_loop(d - 1, mark, false, ctx, src, tokens, s);
 }
 
 /// `parse_juxtapose_loop`
-pub fn parse_juxtapose_loop(d: usize, a0: Mark, a1: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+pub fn parse_juxtapose_loop(d: usize, a0: Mark, a1: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
     ensures { m.model src.now tokens.now s.new ≡ m.runs tokens.now d (spec.JuxtaposeLoop a0 a1) ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
@@ -1905,32 +1949,21 @@ pub fn parse_juxtapose_loop(d: usize, a0: Mark, a1: usize, ctx: Ctx, src: &[u8],
         return;
     }
     let mark = a0;
-    let mut n = a1;
+    let mut several = a1;
     let mut l = tokens.len();
     'again: loop {
-        let k = peek_t(1, ctx, src, tokens, s).kind;
-        let candidate = juxtapose_candidate(ctx, src, tokens, s);
-        let string_case = juxtapose_string(ctx, src, tokens, s);
-        let juxtapose = candidate && (string_case || !is_initial_reserved_word(ctx, k));
-        if !juxtapose {
-            if 2 <= n {
+        if !juxtaposes_at(ctx, src, tokens, s) {
+            if several {
                 emit(mark, Head::Juxtapose, 0, src, tokens, s);
             }
             return;
         }
-        if candidate && string_case {
-            invisible_error(1, bytes_of(b"cannot juxtapose string literal"), src, tokens, s);
-        }
-        if is_radical_op(k) {
-            parse_unary(d - 1, ctx, src, tokens, s);
-        } else {
-            parse_factor(d - 1, ctx, src, tokens, s);
-        }
+        juxtapose_term(d - 1, ctx, src, tokens, s);
         if l == 0 {
             return;
         }
         l -= 1;
-        n += 1;
+        several = true;
     }
 }
 
