@@ -53,6 +53,14 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 - A spec is written to be read. The plain implementation follows it function by function, and a
   faster one takes the same contract text.
 
+## Decisions and Julia's bugs
+
+- Decisions that shape the design are recorded in [`adr/`](adr/README.md). Read them before
+  changing what they cover.
+- A bug found in Julia itself gets an issue labelled `upstream-julia`, with a minimal reproduction,
+  to report upstream later. Jattle copies Julia's behaviour by default. It may fix a proven bug
+  instead, under [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md), which then gets a case file.
+
 ## Tracking work
 
 GitHub issues are the plan. Each milestone has an epic issue with a task list, and each task is an

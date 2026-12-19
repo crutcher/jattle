@@ -38,6 +38,9 @@ kinds, and every part of Jattle says which it has.
 So the specs are Jattle's definition of Julia's semantics, the proofs tie the code to the specs, and
 the conformance tests tie the specs to Julia. A wrong spec is a bug that the proofs cannot find.
 
+Where Julia itself is proven wrong, Jattle may do the correct thing instead, as
+[ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md) allows. Each such difference is listed there.
+
 Every Rattle proof also rests on Rattle's own trusted base, which its
 [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.
 Rattle is a research preview and is not security audited. A verified program can still abort when it
