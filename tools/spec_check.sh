@@ -5,7 +5,7 @@
 #
 # It copies them into a standalone AnTT project under build/specdev, with a stand-in for the types
 # that Rattle generates from the crate (`Rattle.syntax.types`), made from `enum Kind` in
-# src/token.rt, with `struct Token` as a record of its fields, and the constants of src/unicode.rt. The Bazel build is the verdict, and this is only a faster loop.
+# src/token.rt, a record for each `pub struct`, and the constants of src/unicode.rt. The Bazel build is the verdict, and this is only a faster loop.
 
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,24 +22,25 @@ JSON
 printf 'pub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
 [ -f "$project/Try.antt" ] && cp "$project/Try.antt" "$project/src/Try.antt" || echo '-- Texts to evaluate go here.' > "$project/src/Try.antt"
 printf 'pub mod types\npub mod specs\n' > "$project/src/syntax.antt"
-python3 - "$crate/src/token.rt" "$crate/src/unicode.rt" > "$project/src/syntax/types.antt" <<'PY'
-import re, sys
-body = re.search(r"pub enum Kind \{(.*?)^\}", open(sys.argv[1]).read(), re.S | re.M).group(1)
-print("-- Made by tools/spec_check.sh from `enum Kind` in src/token.rt, as Rattle would make it.")
+python3 - "$crate/src" > "$project/src/syntax/types.antt" <<'PY'
+import pathlib, re, sys
+src = pathlib.Path(sys.argv[1])
+body = re.search(r"pub enum Kind \{(.*?)^\}", (src / "token.rt").read_text(), re.S | re.M).group(1)
+print("-- Made by tools/spec_check.sh from the crate's source, as Rattle would make it.")
 print("from Prim.Native.Nat use ℕ")
 print("from std.Bool use Bool")
 print("from std.List use List, [], ◌∷◌")
 print("pub data token-Kind : Type 0 where")
 for name, payload in re.findall(r"^\s*(\w+)(\(u32\))?,", body, re.M):
     print(f"  {name} : {'ℕ → ' if payload else ''}token-Kind")
-print("pub record token-Token : Type 0 where")
-print("  pub kind : token-Kind")
-print("  pub length : ℕ")
-print("pub record utf8-Decoded : Type 0 where")
-print("  pub width : ℕ")
-print("  pub valid : Bool")
-print("  pub point : ℕ")
-for name, items in re.findall(r"^pub const (\w+): \[u32; \d+\] = \[(.*?)\];", open(sys.argv[2]).read(), re.S | re.M):
+# Each struct is a record of its fields, named after its module.
+types = {"bool": "Bool", "u8": "ℕ", "u32": "ℕ", "usize": "ℕ", "Kind": "token-Kind"}
+for file in sorted(src.glob("*.rt")):
+    for name, fields in re.findall(r"^pub struct (\w+) \{(.*?)^\}", file.read_text(), re.S | re.M):
+        print(f"pub record {file.stem}-{name} : Type 0 where")
+        for field, ty in re.findall(r"^\s*pub (\w+): (\w+),", fields, re.M):
+            print(f"  pub {field} : {types[ty]}")
+for name, items in re.findall(r"^pub const (\w+): \[u32; \d+\] = \[(.*?)\];", (src / "unicode.rt").read_text(), re.S | re.M):
     numbers = ", ".join(re.findall(r"\d+", items))
     print(f"abbrev pub unicode-{name} : List ℕ")
     print(f"unicode-{name} = [ {numbers} ]")
