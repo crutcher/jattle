@@ -34,7 +34,7 @@ def julia_name(kind):
     return NAMES.get(kind, kind)
 
 def spec_tokens(texts):
-    lines = ["from Rattle.syntax.specs.Lex use Token, lex", "from std.List use List, [], ◌∷◌", ""]
+    lines = ["from Rattle.syntax.specs.Lex use lex", "from Rattle.syntax.types use token-Token as Token", "from std.List use List, [], ◌∷◌", ""]
     for i, text in enumerate(texts):
         items = ", ".join(str(b) for b in text)
         lines += [f"t{i} : List Token", f"t{i} = lex " + (f"[ {items} ]" if text else "[]"), ""]
@@ -106,7 +106,7 @@ end
 '''
 
 def compare_utf8(texts):
-    lines = ["from Rattle.syntax.specs.Utf8 use Decoded, decode", "from Prim.Native.Nat use suc, zero, ℕ, ◌-◌",
+    lines = ["from Rattle.syntax.specs.Utf8 use decode", "from Rattle.syntax.types use utf8-Decoded as Decoded", "from Prim.Native.Nat use suc, zero, ℕ, ◌-◌",
              "from native.List use drop, length", "from std.List use List, [], ◌∷◌", "",
              "chars : ℕ → List ℕ → List Decoded", "chars zero text = []", "chars (suc fuel) [] = []",
              "chars (suc fuel) (c ∷ rest) = let d = decode c rest in d ∷ chars fuel (drop (d.width - 1) rest)", ""]

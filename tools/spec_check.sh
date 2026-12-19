@@ -5,7 +5,7 @@
 #
 # It copies them into a standalone AnTT project under build/specdev, with a stand-in for the types
 # that Rattle generates from the crate (`Rattle.syntax.types`), made from `enum Kind` in
-# src/token.rt. The Bazel build is the verdict, and this is only a faster loop.
+# src/token.rt, with `struct Token` as a record of its fields. The Bazel build is the verdict, and this is only a faster loop.
 
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -27,9 +27,17 @@ import re, sys
 body = re.search(r"pub enum Kind \{(.*?)^\}", open(sys.argv[1]).read(), re.S | re.M).group(1)
 print("-- Made by tools/spec_check.sh from `enum Kind` in src/token.rt, as Rattle would make it.")
 print("from Prim.Native.Nat use ℕ")
+print("from std.Bool use Bool")
 print("pub data token-Kind : Type 0 where")
 for name, payload in re.findall(r"^\s*(\w+)(\(u32\))?,", body, re.M):
     print(f"  {name} : {'ℕ → ' if payload else ''}token-Kind")
+print("pub record token-Token : Type 0 where")
+print("  pub kind : token-Kind")
+print("  pub length : ℕ")
+print("pub record utf8-Decoded : Type 0 where")
+print("  pub width : ℕ")
+print("  pub valid : Bool")
+print("  pub point : ℕ")
 PY
 cp -r "$crate/specs" "$project/src/syntax/specs"
 mv "$project/src/syntax/specs/Lib.antt" "$project/src/syntax/specs.antt"

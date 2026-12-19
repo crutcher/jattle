@@ -1,0 +1,129 @@
+//! Characters, decoded from UTF-8 as Julia decodes them.
+//!
+//! Each function has a contract that it returns what its namesake in `specs/Utf8.antt` does.
+
+ghost { use Rattle.syntax.specs.Utf8 as spec };
+
+/// A character: how many bytes it takes (1 to 4), whether they are valid UTF-8, and its code point
+/// where they are.
+#[derive(Clone, Copy)]
+pub struct Decoded {
+    pub width: usize,
+    pub valid: bool,
+    pub point: u32,
+}
+
+/// A byte of the form `10xxxxxx`, which continues a character.
+pub fn is_continuation(b: u8) -> bool
+    ensures { result ≡ spec.is_continuation b }
+{
+    128 <= b && b <= 191
+}
+
+/// How many continuation bytes a lead byte asks for.
+pub fn wanted(c: u8) -> usize
+    ensures { result ≡ spec.wanted c }
+{
+    if 192 <= c && c <= 223 {
+        1
+    } else if 224 <= c && c <= 239 {
+        2
+    } else if 240 <= c && c <= 247 {
+        3
+    } else {
+        0
+    }
+}
+
+/// The bits of the lead byte that belong to the code point.
+pub fn lead_bits(c: u8) -> u32
+    ensures { result ≡ spec.lead_bits c }
+{
+    if 192 <= c && c <= 223 {
+        (c - 192) as u32
+    } else if 224 <= c && c <= 239 {
+        (c - 224) as u32
+    } else if 240 <= c {
+        (c - 240) as u32
+    } else {
+        0
+    }
+}
+
+/// How many of the first `n` bytes are continuation bytes, up to the first that isn't.
+pub fn continuations(n: usize, rest: &[u8]) -> usize
+    ensures { result ≡ spec.continuations n rest.now }
+{
+    let mut k = 0;
+    while k < n && k < rest.len() && is_continuation(rest[k]) {
+        k += 1;
+    }
+    k
+}
+
+/// The code point, from the lead byte's bits and the low six bits of the next `n` bytes.
+pub fn accumulate(lead: u32, n: usize, rest: &[u8]) -> u32
+    requires { lead < 32 }
+    requires { n ≤ 3 }
+    requires { n ≤ length rest.now }
+    ensures { result ≡ spec.accumulate lead n rest.now }
+{
+    let mut value = lead;
+    let mut k = 0;
+    while k < n {
+        value = value * 64 + (rest[k] % 64) as u32;
+        k += 1;
+    }
+    value
+}
+
+/// The least code point that needs `n` continuation bytes. Less is an overlong form.
+pub fn least(n: usize) -> u32
+    ensures { result ≡ spec.least n }
+{
+    if n == 1 {
+        128
+    } else if n == 2 {
+        2048
+    } else {
+        65536
+    }
+}
+
+/// A code point that a character may have: not a surrogate, and at most U+10FFFF.
+pub fn is_scalar(p: u32) -> bool
+    ensures { result ≡ spec.is_scalar p }
+{
+    !(55296 <= p && p <= 57343) && p <= 1114111
+}
+
+/// The character that starts with the byte `c`, where `rest` follows it.
+pub fn decode(c: u8, rest: &[u8]) -> Decoded
+    ensures { result ≡ spec.decode c rest.now }
+{
+    if c < 128 {
+        return Decoded { width: 1, valid: true, point: c as u32 };
+    }
+    let w = wanted(c);
+    if w == 0 {
+        return Decoded { width: 1, valid: false, point: 0 };
+    }
+    let n = continuations(w, rest);
+    let point = accumulate(lead_bits(c), n, rest);
+    Decoded { width: n + 1, valid: n == w && least(n) <= point && is_scalar(point), point }
+}
+
+/// Whether every character of the bytes is valid.
+pub fn valid_text(text: &[u8]) -> bool
+    ensures { result ≡ spec.valid_text text.now }
+{
+    let mut i = 0;
+    while i < text.len() {
+        let d = decode(text[i], &text[i + 1..]);
+        if !d.valid {
+            return false;
+        }
+        i += d.width;
+    }
+    true
+}
