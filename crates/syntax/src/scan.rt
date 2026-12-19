@@ -9,6 +9,7 @@ use crate::unicode;
 use crate::utf8::decode;
 
 ghost { use Rattle.syntax.specs.Lex as spec };
+ghost { from native.List use get_elem? };
 
 /// Whitespace, in or out of ASCII.
 pub fn is_space_point(p: u32) -> bool
@@ -96,4 +97,97 @@ pub fn line_rest(text: &[u8]) -> usize
         i += 1;
     }
     i
+}
+
+/// Where a block comment ends: how many bytes it takes, and whether it closed before the end of
+/// the text, which makes it a comment and not `ErrorEofMultiComment`.
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub length: usize,
+    pub closed: bool,
+}
+
+/// The rest of a block comment `#= .. =#`, which nests. `previous` is the byte before `text`, and
+/// `paired` says that it was the second byte of a `#=` or a `=#`, so that it can't also start one.
+/// `outer` counts the comments around this one.
+pub fn block_rest(paired: bool, outer: usize, previous: u8, text: &[u8]) -> Block
+    requires { outer ≤ length text.now }
+    ensures { result.length ≡ (spec.block_rest paired outer previous text.now).length }
+    ensures closed { result.closed ≡ spec.is_comment (spec.block_rest paired outer previous text.now).kind }
+{
+    let mut i = 0;
+    let mut pairs = paired;
+    let mut depth = outer;
+    let mut before = previous;
+    while i < text.len() {
+        let c = text[i];
+        let opens = !pairs & (before == 35) & (c == 61);
+        let closes = !pairs & (before == 61) & (c == 35);
+        if opens {
+            pairs = true;
+            depth += 1;
+        } else if closes {
+            if depth == 0 {
+                return Block { length: i + 1, closed: true };
+            }
+            pairs = true;
+            depth -= 1;
+        } else {
+            pairs = false;
+        }
+        before = c;
+        i += 1;
+    }
+    Block { length: i, closed: false }
+}
+
+/// How many more bytes an identifier takes. A `!` before a `=` isn't one of them.
+pub fn continues_identifier(c: u8, rest: &[u8]) -> bool
+    ensures { result ≡ spec.continues_identifier c rest.now }
+{
+    identifier_at(c, rest) && !(c == 33 && bytes::starts_with(61, rest))
+}
+
+pub fn identifier_rest(text: &[u8]) -> usize
+    ensures { result ≡ spec.identifier_rest text.now }
+{
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        let rest = &text[i + 1..];
+        if !continues_identifier(c, rest) {
+            break;
+        }
+        i += decode(c, rest).width;
+    }
+    i
+}
+
+/// A comment's extent, after its `#`.
+pub fn comment_extent(rest: &[u8]) -> Block
+    ensures { result.length ≡ (spec.comment_extent rest.now).length }
+    ensures closed { result.closed ≡ spec.is_comment (spec.comment_extent rest.now).kind }
+{
+    if bytes::starts_with(61, rest) {
+        let inner = block_rest(true, 0, 61, &rest[1..]);
+        Block { length: inner.length + 2, closed: inner.closed }
+    } else {
+        Block { length: line_rest(rest) + 1, closed: true }
+    }
+}
+
+/// A comment, where `text` starts at its `#`: a line comment, or a block comment that nests. One
+/// whose text isn't valid UTF-8 is `ErrorInvalidUTF8` instead, of the same length.
+pub fn comment(text: &[u8]) -> Token
+    requires { get_elem? text.now 0 ≡ Some 35 }
+    ensures { result ≡ spec.comment (drop 1 text.now) }
+{
+    let extent = comment_extent(&text[1..]);
+    if !extent.closed {
+        Token { kind: Kind::ErrorEofMultiComment, length: extent.length }
+    } else if crate::utf8::valid_text(&text[..extent.length]) {
+        Token { kind: Kind::Comment, length: extent.length }
+    } else {
+        Token { kind: Kind::ErrorInvalidUTF8, length: extent.length }
+    }
 }
