@@ -1,0 +1,130 @@
+//! The laws of `Nat`'s operations, as property tests (crates/check). The crate has only tests, so
+//! that `nat` itself stays `#![total]`.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests {
+    use nat::Nat;
+    use check::{check, edgy_u64, falsify, more, Choices, Config, Property};
+    use testkit::{Recorder, Text};
+
+    /// A natural of a few limbs, each an edge value about half the time.
+    fn nat(c: &mut Choices) -> Nat {
+        let mut limbs = Vec::new();
+        while limbs.len() < 64 && more(c, 3) {
+            limbs.push(edgy_u64(c));
+        }
+        Nat::from_limbs(limbs)
+    }
+
+    fn put(why: &mut Text, name: &[u8], n: &Nat) {
+        why.push(name);
+        why.push(b" = [");
+        let limbs = n.to_limbs();
+        let mut i = 0;
+        while i < limbs.len() {
+            if i > 0 {
+                why.push(b", ");
+            }
+            why.push_hex(limbs[i]);
+            i += 1;
+        }
+        why.push(b"] ");
+    }
+
+    /// `(a + b) - b == a`
+    struct AddsBack;
+
+    impl Property for AddsBack {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nat(c);
+            let b = nat(c);
+            put(why, b"a", &a);
+            put(why, b"b", &b);
+            a.add(&b).sub(&b).equal(&a)
+        }
+    }
+
+    /// `a * (b + c) == a * b + a * c`
+    struct Distributes;
+
+    impl Property for Distributes {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nat(c);
+            let b = nat(c);
+            let d = nat(c);
+            put(why, b"a", &a);
+            put(why, b"b", &b);
+            put(why, b"c", &d);
+            a.mul(&b.add(&d)).equal(&a.mul(&b).add(&a.mul(&d)))
+        }
+    }
+
+    /// `a * b == b * a`, and `mul_small_add` is `a * f + t`.
+    struct Multiplies;
+
+    impl Property for Multiplies {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nat(c);
+            let b = nat(c);
+            let f = edgy_u64(c);
+            let t = edgy_u64(c);
+            put(why, b"a", &a);
+            put(why, b"b", &b);
+            let small = a.mul_small_add(f, t).equal(&a.mul(&Nat::from_u64(f)).add(&Nat::from_u64(t)));
+            small && a.mul(&b).equal(&b.mul(&a))
+        }
+    }
+
+    /// Exactly one of `a < b`, `a == b` and `b < a`.
+    struct Orders;
+
+    impl Property for Orders {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nat(c);
+            let b = if more(c, 1) { nat(c) } else { a.add(&Nat::zero()) };
+            put(why, b"a", &a);
+            put(why, b"b", &b);
+            let lt = a.less(&b);
+            let eq = a.equal(&b);
+            let gt = b.less(&a);
+            (lt as u8) + (eq as u8) + (gt as u8) == 1
+        }
+    }
+
+    /// `a + b == a * b`, which is false, to show that a false law is found and shrunk.
+    struct False;
+
+    impl Property for False {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let a = nat(c);
+            let b = nat(c);
+            a.add(&b).equal(&a.mul(&b))
+        }
+    }
+
+    #[test]
+    fn finds_a_false_law() {
+        let found = falsify(&False, Config::new());
+        assert!(matches!(found, Some(_)));
+        if let Some((stream, _)) = found {
+            // a = 0 (no limbs), and b = 1 (one limb, edge value 1): `more`, `0`, then `more` `1` `1` `0`.
+            assert!(stream.len() <= 5);
+        }
+    }
+
+    #[test]
+    fn laws() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        let config = Config { cases: 500, seed: 1 };
+        check(b"adds_back", &AddsBack, config, &mut recorder);
+        check(b"distributes", &Distributes, config, &mut recorder);
+        check(b"multiplies", &Multiplies, config, &mut recorder);
+        check(b"orders", &Orders, config, &mut recorder);
+        recorder.finish()
+    }
+}
