@@ -123,7 +123,7 @@ DIAG = re.compile(r"first = (\d+); stop = (\d+); warning = std\.Bool\.(\w+); mes
 
 def spec_parse(sources):
     """The spec's (green text, diagnostics) for each source."""
-    lines = ["from Rattle.syntax.specs.Parse use parse_all", "from Rattle.syntax.specs.Stream use Diagnostic",
+    lines = ["from Rattle.syntax.specs.Parse use parse_all", "from Rattle.syntax.types use stream-Diagnostic as Diagnostic",
              "from Rattle.syntax.specs.Validate use validate",
              "from Rattle.syntax.types use", "    token-Token as Token, token-Kind as Kind, tree-Node as Node, " + ", ".join(KINDS),
              "from Prim.Native.Nat use ℕ", "from std.List use List, [], ◌∷◌, reverse", "",
