@@ -34,7 +34,8 @@ crate.
 ## The loop
 
 1. Write the spec function in `specs/`, then the code and its contract.
-2. Run and test before proving, with a `proved = False` target beside the proved one.
+2. Run and test before proving, with a `proved = False` target beside the proved one. Its name must
+   end in `_unproved`: `tools/presubmit.sh` refuses any other target that skips proofs.
 3. `bazel run //crates/NAME:NAME.dev` rechecks what changed and prints open goals. Give each loop
    its invariant first.
 4. `bazel build //crates/NAME` is the verdict. `bazel test //...` runs the tests.
@@ -63,6 +64,6 @@ issue.
   epic. Don't keep plans in files.
 - A milestone is delivered as one stack of small pull requests (`gh stack`), each of which builds
   and proves on its own and closes its issue.
-- A pull request states the results of `bazel build //...` and `bazel test //...`, since there is
-  no CI yet (#6).
+- `tools/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
+  (#6). `tools/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.
 - A later milestone's epic is split into task issues when its turn comes.
