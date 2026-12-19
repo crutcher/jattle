@@ -1,0 +1,141 @@
+-- The parser: JuliaSyntax's recursive descent, over the stream of Stream.antt.
+--
+-- Each parse function follows the one of the same name in JuliaSyntax's `julia/parser.jl`, and
+-- takes the context (`Ctx`, JuliaSyntax's `ParseState`) and the stream, and gives the stream after
+-- it. JuliaSyntax passes functions as arguments (`down`), and calls itself in loops and nested
+-- forms. Here a function that recurs is named by a value of `Which`, and `run` dispatches on it
+-- with fuel, which every call takes one of. So each function below is plain, and takes `go`, the
+-- run with what fuel is left, for its calls.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.syntax.specs.Stream use
+    Mark, Stream, bump, bump_trivia, emit, emit_error, give, peek, position, same, start, trivia_flag
+from Rattle.syntax.types use
+    EndMarker, Error, KwCatch, KwElse, KwElseif, KwEnd, KwFinally, NewlineWs, Semicolon, Toplevel,
+    token-Kind as Kind, token-Token as Token, tree-Node as Node
+from native.List use length
+from text.TextBytes use bytes
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, reverse
+
+-- JuliaSyntax's `ParseState`, without its stream.
+pub record Ctx : Type 0 where
+  -- Disable range colon for parsing ternary conditional operator
+  pub range_colon_enabled : Bool
+  -- In space-sensitive mode "x -y" is 2 expressions, not a subtraction
+  pub space_sensitive : Bool
+  -- Seeing `for` stops parsing macro arguments and makes a generator
+  pub for_generator : Bool
+  -- Treat 'end' like a normal symbol instead of a reserved word
+  pub end_symbol : Bool
+  -- Treat newline like ordinary whitespace instead of as a potential separator
+  pub whitespace_newline : Bool
+  -- Enable parsing `where` with high precedence
+  pub where_enabled : Bool
+
+-- `toplevel` with `;` between its statements: JuliaSyntax's TOPLEVEL_SEMICOLONS_FLAG.
+abbrev pub toplevel_semicolons : ℕ
+toplevel_semicolons = 256
+
+abbrev pub normal : Ctx
+normal = record { range_colon_enabled = true; space_sensitive = false; for_generator = false;
+                  end_symbol = false; whitespace_newline = false; where_enabled = true }
+
+-- The parse functions that `run` dispatches on.
+pub data Which : Type 0 where
+  -- `parse_toplevel`'s loop, with the mark of the whole
+  ToplevelFrom : Mark → Which
+  -- `parse_stmts`
+  Stmts : Which
+  -- `parse_Nary` for statements (`block` false) or a block (true)
+  Nary : Bool → Which
+  -- `parse_Nary`'s loop, with how many delimiters it has seen
+  NaryLoop : Bool → ℕ → Which
+  -- What a statement is: `parse_public` for statements, and `parse_eq` in a block
+  Statement : Bool → Which
+
+abbrev pub Go : Type 0
+Go = Which → Ctx → Stream → Stream
+
+-- The `peek` of a context: line breaks are skipped where they are whitespace.
+abbrev pub peek_in : Ctx → Stream → Kind
+peek_in ctx s = peek 1 ctx.whitespace_newline s
+
+-- `parse_toplevel`'s loop: statements until the end of the input.
+abbrev pub parse_toplevel_from : Go → Mark → Ctx → Stream → Stream
+parse_toplevel_from go mark ctx s =
+    cond (same (peek 1 true s) EndMarker) (emit mark Toplevel 0 (bump_trivia true s))
+      (go (ToplevelFrom mark) ctx (go Stmts ctx (bump_trivia true s)))
+
+-- The delimiters of `parse_Nary`: `;` between statements, and in a block also a line break.
+abbrev pub nary_delimiter : Bool → Kind → Bool
+nary_delimiter block k = same k Semicolon || (block && same k NewlineWs)
+
+-- What ends `parse_Nary`: a line break after statements, and `end` and the like after a block.
+abbrev pub nary_closer : Bool → Kind → Bool
+nary_closer block k =
+    cond block (same k KwEnd || same k KwElse || same k KwElseif || same k KwCatch || same k KwFinally)
+      (same k NewlineWs)
+
+-- `parse_Nary`: things separated by delimiters. It gives 1 if a node is to be emitted around them.
+abbrev pub parse_nary : Go → Bool → Ctx → Stream → Stream
+parse_nary go block ctx s0 =
+    let s = bump_trivia true s0 in
+    let k = peek_in ctx s in
+    cond (nary_closer block k) (give 1 s)
+      (go (NaryLoop block 0) ctx (cond (nary_delimiter block k) s (go (Statement block) ctx s)))
+
+-- `parse_Nary`'s loop.
+abbrev pub parse_nary_loop : Go → Bool → ℕ → Ctx → Stream → Stream
+parse_nary_loop go block n ctx s0 =
+    cond (not (nary_delimiter block (peek_in ctx s0))) (give (cond (eqb n 0) 0 1) s0)
+      (let s = bump trivia_flag ctx.whitespace_newline s0 in
+       let k = peek_in ctx s in
+       cond (same k EndMarker || nary_closer block k) (give 1 s)
+         (go (NaryLoop block (suc n)) ctx (cond (nary_delimiter block k) s (go (Statement block) ctx s))))
+
+-- Bumps tokens until a line break or the end. `fuel` bounds it: each bump reads a token.
+abbrev pub bump_while_not_newline : ℕ → Stream → Stream
+bump_while_not_newline zero s = s
+bump_while_not_newline (suc n) s =
+    cond (same (peek 1 false s) EndMarker || same (peek 1 false s) NewlineWs) s
+      (bump_while_not_newline n (bump 0 false s))
+
+-- `parse_stmts`: statements separated by `;`, up to a line break, and then anything left on the
+-- line as an error.
+abbrev pub parse_stmts : Go → Ctx → Stream → Stream
+parse_stmts go ctx s0 =
+    let mark = position s0 in
+    let s1 = go (Nary false) ctx s0 in
+    let junk = position s1 in
+    let s2 = junk_to_line_end s1 in
+    let s3 = cond (eqb junk.count s2.count) s2
+               (emit_error junk Error trivia_flag (bytes "extra tokens after end of expression") s2) in
+    cond (eqb s1.value 1) (emit mark Toplevel toplevel_semicolons s3) s3
+  where
+    junk_to_line_end : Stream → Stream
+    junk_to_line_end s = bump_while_not_newline (length s.rest) s
+
+-- For now, a statement is one token (#17).
+abbrev pub parse_statement : Go → Bool → Ctx → Stream → Stream
+parse_statement go block ctx s = bump 0 ctx.whitespace_newline s
+
+abbrev pub dispatch : Go → Which → Ctx → Stream → Stream
+dispatch go (ToplevelFrom mark) ctx s = parse_toplevel_from go mark ctx s
+dispatch go Stmts ctx s = parse_stmts go ctx s
+dispatch go (Nary block) ctx s = parse_nary go block ctx s
+dispatch go (NaryLoop block n) ctx s = parse_nary_loop go block n ctx s
+dispatch go (Statement block) ctx s = parse_statement go block ctx s
+
+-- Runs a parse function with fuel. Out of fuel, it gives the stream as it is.
+abbrev pub run : ℕ → Which → Ctx → Stream → Stream
+run zero w ctx s = s
+run (suc n) w ctx s = dispatch (run n) w ctx s
+
+-- The parse of a whole source, from its tokens: JuliaSyntax's `parse!` with `rule=:all`.
+abbrev pub parse_all : ℕ → List Token → Stream
+parse_all fuel tokens = let s = start tokens in run fuel (ToplevelFrom (position s)) normal s
+
+-- The nodes of the parse, in postorder.
+abbrev pub nodes : Stream → List Node
+nodes s = reverse s.out

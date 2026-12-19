@@ -1,0 +1,195 @@
+-- What the parser reads and writes: JuliaSyntax's `ParseStream`, as a value.
+--
+-- The input is the lexer's tokens, whitespace and comments included. The output is the tree in
+-- postorder (Tree.antt), latest node first. Each function here follows the one of the same name in
+-- JuliaSyntax's `core/parse_stream.jl` and `julia/julia_parse_stream.jl`. Bytes count from 0 here,
+-- where JuliaSyntax counts from 1.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.syntax.specs.Kinds use code, point
+from Rattle.syntax.types use
+    Comment, EndMarker, NewlineWs, Whitespace, token-Kind as Kind, token-Token as Token, tree-Head as Head,
+    tree-Node as Node, Token as HeadToken, Error
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- Flags, as JuliaSyntax's bits (src/tree.rt).
+abbrev pub trivia_flag : ℕ
+trivia_flag = 1
+
+abbrev pub suffixed_flag : ℕ
+suffixed_flag = 4
+
+-- `flags | bit`, for a flag of one bit.
+abbrev pub with_flag : ℕ → ℕ → ℕ
+with_flag flags bit = cond (eqb (flags / bit % 2) 1) flags (flags + bit)
+
+-- Whether two kinds are the same.
+abbrev pub same : Kind → Kind → Bool
+same a b = eqb (code a) (code b) && eqb (point a) (point b)
+
+-- Whitespace, a line break or a comment: JuliaSyntax's `is_whitespace`.
+unfoldable pub is_whitespace : Kind → Bool
+is_whitespace Whitespace = true
+is_whitespace NewlineWs = true
+is_whitespace Comment = true
+is_whitespace other = false
+
+-- What `peek` passes over: whitespace and comments, and line breaks too if `skip_newlines`.
+unfoldable pub skipped : Bool → Kind → Bool
+skipped skip_newlines Whitespace = true
+skipped skip_newlines Comment = true
+skipped skip_newlines NewlineWs = skip_newlines
+skipped skip_newlines other = false
+
+-- Whether an operator token has a suffix, as in `+₁`. The lexer's tokens don't say yet, so for now
+-- no token has one (#17).
+abbrev pub suffixed : Token → Bool
+suffixed t = false
+
+-- A problem found while parsing: the bytes from `first` up to `stop`, and what is wrong.
+pub record Diagnostic : Type 0 where
+  pub first : ℕ
+  pub stop : ℕ
+  pub warning : Bool
+  pub message : List ℕ
+
+-- The stream: the tokens not yet read, whether the last one read was whitespace, the next byte, and
+-- the output and diagnostics so far, the latest first. `value` is what the last parse function to
+-- give one gave, as JuliaSyntax's `parse_Nary` gives whether it saw a delimiter.
+pub record Stream : Type 0 where
+  pub rest : List Token
+  pub after_space : Bool
+  pub byte : ℕ
+  pub out : List Node
+  pub count : ℕ
+  pub diagnostics : List Diagnostic
+  pub value : ℕ
+
+-- A stream over the tokens of a source, before anything is read.
+abbrev pub start : List Token → Stream
+start tokens = record { rest = tokens; after_space = false; byte = 0; out = []; count = 0; diagnostics = []; value = 0 }
+
+-- A place in the output: JuliaSyntax's `ParseStreamPosition`.
+pub record Mark : Type 0 where
+  pub byte : ℕ
+  pub count : ℕ
+
+abbrev pub position : Stream → Mark
+position s = record { byte = s.byte; count = s.count }
+
+-- A token ahead in the input, as `peek_token` gives it: its kind, whether whitespace comes just
+-- before it, whether it has a suffix, and its bytes.
+pub record Ahead : Type 0 where
+  pub kind : Kind
+  pub space : Bool
+  pub suffix : Bool
+  pub first : ℕ
+  pub length : ℕ
+
+abbrev pub ahead : Kind → Bool → Bool → ℕ → ℕ → Ahead
+ahead kind space suffix first length =
+    record { kind = kind; space = space; suffix = suffix; first = first; length = length }
+
+-- The `n`th token ahead that isn't skipped, counting from 1, or `EndMarker` past the last.
+abbrev pub peek_in : ℕ → Bool → Bool → ℕ → List Token → Ahead
+peek_in n nl space byte [] = ahead EndMarker space false byte 0
+peek_in n nl space byte (t ∷ rest) =
+    cond (skipped nl t.kind) (peek_in n nl true (byte + t.length) rest)
+      (cond (leb n 1) (ahead t.kind space (suffixed t) byte t.length)
+        (peek_in (n - 1) nl (is_whitespace t.kind) (byte + t.length) rest))
+
+abbrev pub peek_token : ℕ → Bool → Stream → Ahead
+peek_token n nl s = peek_in n nl s.after_space s.byte s.rest
+
+abbrev pub peek : ℕ → Bool → Stream → Kind
+peek n nl s = (peek_token n nl s).kind
+
+-- A leaf for a token, with its head and flags.
+abbrev pub leaf : Head → ℕ → ℕ → Node
+leaf head flags span = record { head = head; flags = flags; span = span; descendants = 0; leaf = true }
+
+-- Appends a node to the output.
+abbrev pub put : Node → Stream → Stream
+put n s = record s { out = n ∷ s.out; count = suc s.count }
+
+-- Reads one token into the output, with `flags`. Whitespace is trivia besides, and any other token
+-- gets `remap` as its kind if there is one.
+abbrev pub take : ℕ → Option Kind → Token → Stream → Stream
+take flags remap t s =
+    let space = is_whitespace t.kind in
+    let f0 = cond (suffixed t) (with_flag flags suffixed_flag) flags in
+    let f = cond space (with_flag f0 trivia_flag) f0 in
+    let k = cond space t.kind (remap_or remap t.kind) in
+    record (put (leaf (HeadToken k) f t.length) s) { rest = drop_one s.rest; after_space = space; byte = s.byte + t.length }
+  where
+    remap_or : Option Kind → Kind → Kind
+    remap_or none k = k
+    remap_or (some r) k = r
+    drop_one : List Token → List Token
+    drop_one [] = []
+    drop_one (x ∷ xs) = xs
+
+-- Reads the skipped tokens before the next one, and with `upto`, that one too: `_bump_until_n`.
+-- Nothing is read at the end of the input.
+abbrev pub bump_until : Bool → Bool → ℕ → Option Kind → Stream → Stream
+bump_until upto nl flags remap s = go s.rest s
+  where
+    go : List Token → Stream → Stream
+    go [] s = s
+    go (t ∷ rest) s = cond (skipped nl t.kind) (go rest (take flags remap t s))
+                        (cond upto (take flags remap t s) s)
+
+-- JuliaSyntax's `bump`: reads the next token and what is skipped before it.
+abbrev pub bump : ℕ → Bool → Stream → Stream
+bump flags nl s = bump_until true nl flags none s
+
+-- `bump` with `remap_kind`.
+abbrev pub bump_as : Kind → ℕ → Bool → Stream → Stream
+bump_as k flags nl s = bump_until true nl flags (some k) s
+
+-- JuliaSyntax's `bump_trivia`: reads only what is skipped before the next token.
+abbrev pub bump_trivia : Bool → Stream → Stream
+bump_trivia nl s = bump_until false nl 0 none s
+
+-- Gives a value.
+abbrev pub give : ℕ → Stream → Stream
+give v s = record s { value = v }
+
+-- Records a diagnostic.
+abbrev pub diagnose : ℕ → ℕ → Bool → List ℕ → Stream → Stream
+diagnose first stop warning message s =
+    record s { diagnostics = record { first = first; stop = stop; warning = warning; message = message } ∷ s.diagnostics }
+
+-- JuliaSyntax's `emit`: a node over everything read since `mark`.
+abbrev pub emit : Mark → Head → ℕ → Stream → Stream
+emit mark head flags s =
+    put (record { head = head; flags = flags; span = s.byte - mark.byte; descendants = s.count - mark.count; leaf = false }) s
+
+-- `emit` with `error`: the node, and a diagnostic over its bytes.
+abbrev pub emit_error : Mark → Head → ℕ → List ℕ → Stream → Stream
+emit_error mark head flags message s = emit mark head flags (diagnose mark.byte s.byte false message s)
+
+-- JuliaSyntax's `bump_invisible`: an empty leaf.
+abbrev pub bump_invisible : Kind → ℕ → Stream → Stream
+bump_invisible k flags s = put (leaf (HeadToken k) flags 0) s
+
+-- `bump_invisible` with `error`: the leaf, and an empty diagnostic where it is.
+abbrev pub bump_invisible_error : Kind → ℕ → List ℕ → Stream → Stream
+bump_invisible_error k flags message s = bump_invisible k flags (diagnose s.byte s.byte false message s)
+
+-- An invisible `error` node: `bump_invisible(ps, K"error", ...)`. JuliaSyntax's `error` kind is a
+-- head, not a token's kind, so it is written here.
+abbrev pub invisible_error : ℕ → List ℕ → Stream → Stream
+invisible_error flags message s = put (leaf Error flags 0) (diagnose s.byte s.byte false message s)
+
+-- JuliaSyntax's `emit_diagnostic` at the next token, which skips line breaks to find it.
+abbrev pub diagnose_next : Bool → List ℕ → Stream → Stream
+diagnose_next warning message s =
+    let t = peek_token 1 true s in
+    diagnose t.first (t.first + t.length) warning message s
+
+-- `emit_diagnostic` from a mark to here.
+abbrev pub diagnose_since : Mark → Bool → List ℕ → Stream → Stream
+diagnose_since mark warning message s = diagnose mark.byte s.byte warning message s

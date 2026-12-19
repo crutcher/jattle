@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Compares the parser's spec, evaluated by antt, with Julia's own parser.
+
+Run tools/spec_check.sh first: this uses the project that it sets up under build/specdev. The
+tokens come from the proved lexer (bazel build //tests/conformance/lexer:lex_unproved first).
+
+  spec_parse.py FILE.jl...                 each file against its .green (and the diagnostics of its
+                                           .tree) in the parse corpus, or against Julia elsewhere
+  spec_parse.py --corpus [SUBSTRING]       the parse corpus, or the files whose path has SUBSTRING
+  spec_parse.py --text 'SOURCE'...         texts against Julia
+  -v                                       show the first difference of each file that differs
+
+The trees are compared as tools/green.jl writes them, and the diagnostics by kind, bytes and message.
+"""
+import glob, os, re, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+S = ROOT + "/build/specdev"
+ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
+JULIA = os.path.expanduser("~/.juliaup/bin/julia")
+LEXER = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
+FUEL_PER_TOKEN = 64
+sys.path.insert(0, ROOT + "/tests/conformance/lexer")
+from julia_names import julia_name
+
+def variants(path, enum):
+    body = re.search(rf"pub enum {enum} \{{(.*?)^\}}", open(ROOT + path).read(), re.S | re.M).group(1)
+    return re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M)
+
+KINDS = variants("/crates/syntax/src/token.rt", "Kind")
+HEAD_NAMES = {
+    "StringLit": "string", "Cmdstring": "cmdstring", "CharLit": "char", "MacroName": "macro_name",
+    "TypedHcat": "typed_hcat", "TypedVcat": "typed_vcat", "TypedNcat": "typed_ncat",
+    "TypedComprehension": "typed_comprehension", "DotEq": ".=", "DotOpEq": ".op=", "DotAndAnd": ".&&",
+    "DotOrOr": ".||", "DotPrime": ".'", "StrMacroName": "StrMacroName", "CmdMacroName": "CmdMacroName",
+    "Placeholder": "Placeholder", "Error": "error", "ErrorInvalidEscapeSequence": "ErrorInvalidEscapeSequence",
+    "ErrorNumericOverflow": "ErrorNumericOverflow", "ErrorOverLongCharacter": "ErrorOverLongCharacter",
+    "Tombstone": "TOMBSTONE",
+}
+
+def kind_name(kind, point):
+    return chr(point) if kind == "UnicodeOperator" else julia_name(kind)
+
+def head_name(head):
+    """A head as antt prints it, `Token Identifier` or `Token (UnicodeOperator 8901)` or `Call`."""
+    m = re.fullmatch(r"Token \(?(\w+)(?: (\d+))?\)?", head)
+    if m:
+        return kind_name(m.group(1), int(m.group(2) or 0))
+    return HEAD_NAMES.get(head, head.lower())
+
+def untokenize(name, flags):
+    """JuliaSyntax's untokenize(head), from julia/julia_parse_stream.jl."""
+    s = name
+    if flags & 1:
+        s += "-t"
+    call = flags & (3 << 3)
+    s += {1 << 3: "-i", 2 << 3: "-pre", 3 << 3: "-post"}.get(call, "")
+    if name in ("nrow", "ncat", "typed_ncat"):
+        n = (flags >> 8) & 0xff
+        if n:
+            s += f"-{n}"
+    else:
+        if name in ("string", "cmdstring", "Identifier"):
+            if flags & 256:
+                s += "-s"
+            if flags & 512:
+                s += "-r"
+        elif name in ("tuple", "block", "macrocall"):
+            if flags & 256:
+                s += "-p"
+        elif name == "quote" and flags & 256:
+            s += "-:"
+        elif name == "toplevel" and flags & 256:
+            s += "-;"
+        elif name == "function" and flags & 256:
+            s += "-="
+        elif name == "struct" and flags & 256:
+            s += "-mut"
+        elif name == "module" and flags & 256:
+            s += "-bare"
+        if name in ("tuple", "call", "dotcall", "macrocall", "vect", "curly", "braces", "<:", ">:") and flags & 512:
+            s += "-,"
+    if flags & 4:
+        s += "-suf"
+    return s
+
+def green_text(nodes):
+    """The nodes in postorder, as (head, flags, span, descendants, leaf), written as green.jl does."""
+    out = []
+    def write(end, indent):
+        head, flags, span, desc, leaf = nodes[end]
+        name = untokenize(head_name(head), flags)
+        if leaf:
+            out.append(("  " * indent) + f"{name}\t{span}")
+            return
+        children, i = [], end - 1
+        while i > end - 1 - desc:
+            if head_name(nodes[i][0]) != "TOMBSTONE":
+                children.append(i)
+            i -= nodes[i][3] + 1
+        out.append(("  " * indent) + f"{name}\t{span}\t{len(children)}")
+        for c in reversed(children):
+            write(c, indent + 1)
+    if nodes:
+        write(len(nodes) - 1, 0)
+    return "\n".join(out) + "\n"
+
+def tokens_of(source):
+    out = subprocess.run([LEXER], input=source, capture_output=True, check=True).stdout.decode()
+    rows = [tuple(int(x) for x in line.split("\t")) for line in out.split("\n") if line]
+    terms = []
+    for k, p, n in rows:
+        kind = f"(UnicodeOperator {p})" if KINDS[k] == "UnicodeOperator" else KINDS[k]
+        terms.append(f"tok {kind} {n}")
+    return terms
+
+NODE = re.compile(r"head = ([^;]*); flags = (\d+); span = (\d+); descendants = (\d+); leaf = std\.Bool\.(\w+)")
+DIAG = re.compile(r"first = (\d+); stop = (\d+); warning = std\.Bool\.(\w+); message = ((?:\d+ ∷ )*\[\])")
+
+def spec_parse(sources):
+    """The spec's (green text, diagnostics) for each source."""
+    lines = ["from Rattle.syntax.specs.Parse use parse_all, nodes", "from Rattle.syntax.specs.Stream use Diagnostic",
+             "from Rattle.syntax.types use", "    token-Token as Token, token-Kind as Kind, tree-Node as Node, " + ", ".join(KINDS),
+             "from Prim.Native.Nat use ℕ", "from std.List use List, [], ◌∷◌, reverse", "",
+             "tok : Kind → ℕ → Token", "tok k n = record { kind = k; length = n }", ""]
+    for i, source in enumerate(sources):
+        toks = tokens_of(source)
+        items = ", ".join(toks)
+        fuel = FUEL_PER_TOKEN * (len(toks) + 1)
+        lines += [f"p{i} : List Node × List Diagnostic",
+                  f"p{i} = let s = parse_all {fuel} " + (f"[ {items} ]" if toks else "[]") + " in (nodes s, reverse s.diagnostics)", ""]
+    open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
+    env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
+    results = []
+    for i in range(len(sources)):
+        out = subprocess.run([ANTT, "nf", "src/Try.antt", f"p{i}"], cwd=S, env=env, capture_output=True, text=True)
+        if out.returncode != 0:
+            sys.exit(out.stdout + out.stderr)
+        text = out.stdout.replace("\n", " ")
+        text = re.sub(r"\s+", " ", text)
+        split = text.find("first = ")
+        node_part = text if split < 0 else text[:split]
+        nodes = [(re.sub(r"Rattle\.syntax\.types\.", "", h), int(f), int(sp), int(d), l == "true")
+                 for h, f, sp, d, l in NODE.findall(node_part)]
+        diags = []
+        for first, stop, warning, message in DIAG.findall(text):
+            msg = bytes(int(b) for b in re.findall(r"\d+", message)).decode("utf-8", "replace")
+            diags.append(("warning" if warning == "true" else "error", int(first) + 1, int(stop), msg))
+        results.append((green_text(nodes), diags))
+    return results
+
+JULIA_DUMP = r'''
+const JS = Base.JuliaSyntax
+include(joinpath(ARGS[1], "green.jl")) # defines print_node and main; main(ARGS[1]) is guarded below
+'''
+
+def julia_parse(sources):
+    """Julia's (green text, diagnostics) for each source."""
+    results = []
+    with tempfile.TemporaryDirectory() as d:
+        for i, source in enumerate(sources):
+            path = f"{d}/{i}.jl"
+            open(path, "wb").write(source)
+            green = subprocess.run([JULIA, "--startup-file=no", ROOT + "/tests/conformance/tools/green.jl", path],
+                                   capture_output=True, text=True, check=True).stdout
+            tree = subprocess.run([JULIA, "--startup-file=no", ROOT + "/tests/conformance/tools/tree.jl", path],
+                                  capture_output=True, text=True, check=True).stdout
+            results.append((green, diagnostics_of(tree)))
+    return results
+
+def diagnostics_of(tree_text):
+    out = []
+    for line in tree_text.split("\n"):
+        f = line.split("\t")
+        if len(f) == 4 and f[0] in ("error", "warning"):
+            out.append((f[0], int(f[1]), int(f[2]), f[3]))
+    return out
+
+def expected_of(path):
+    base = path[:-len(".jl")]
+    if os.path.exists(base + ".green"):
+        return open(base + ".green", encoding="utf-8").read(), diagnostics_of(open(base + ".tree", encoding="utf-8").read())
+    return julia_parse([open(path, "rb").read()])[0]
+
+def first_difference(a, b):
+    al, bl = a.split("\n"), b.split("\n")
+    for i, (x, y) in enumerate(zip(al, bl)):
+        if x != y:
+            return i, x, y
+    return min(len(al), len(bl)), "", ""
+
+def compare(names, sources, expected, verbose):
+    bad = 0
+    for name, (mine, mine_d), (theirs, theirs_d) in zip(names, spec_parse(sources), expected):
+        if mine == theirs and sorted(mine_d) == sorted(theirs_d):
+            continue
+        bad += 1
+        if verbose:
+            if mine != theirs:
+                i, x, y = first_difference(mine, theirs)
+                print(f"DIFFERS {name}: tree line {i + 1}\n  spec : {x!r}\n  julia: {y!r}")
+            else:
+                print(f"DIFFERS {name}: diagnostics\n  spec : {mine_d}\n  julia: {theirs_d}")
+        else:
+            print(f"DIFFERS {name}")
+    print(f"{len(sources) - bad} of {len(sources)} agree")
+    return bad
+
+def main(args):
+    verbose = "-v" in args
+    args = [a for a in args if a != "-v"]
+    if args and args[0] == "--text":
+        sources = [a.encode() for a in args[1:]]
+        return compare([repr(a) for a in args[1:]], sources, julia_parse(sources), verbose)
+    if args and args[0] == "--corpus":
+        paths = sorted(glob.glob(ROOT + "/tests/conformance/parse/**/*.jl", recursive=True))
+        if len(args) > 1:
+            paths = [p for p in paths if args[1] in p]
+    else:
+        paths = args
+    sources = [open(p, "rb").read() for p in paths]
+    return compare([os.path.relpath(p, ROOT) for p in paths], sources, [expected_of(p) for p in paths], verbose)
+
+if __name__ == "__main__":
+    sys.exit(1 if main(sys.argv[1:]) else 0)
