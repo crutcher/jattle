@@ -1,0 +1,68 @@
+# Working in this repository
+
+Jattle is Julia's core, written in Rattle and verified as it is built. Read [the spec](docs/SPEC.md)
+first: it says what each part claims, and what counts as done.
+
+## Before writing code
+
+Rattle looks like Rust and AnTT looks like Agda or Lean, but neither is, and habits from those give
+wrong text. In the Rattle checkout (see [the toolchain page](docs/TOOLCHAIN.md)), read:
+
+| To write | Read |
+|---|---|
+| Rattle code, contracts or proofs (`.rt`, `specs/`, `proofs/`) | `skills/rattle/SKILL.md`, then `rattle/docs/GUIDE.md` |
+| AnTT definitions or proofs (`.antt`) | `skills/antt/SKILL.md` |
+| A large or fast program | `skills/rattle/references/large.md` |
+
+Check that `rattle/build/rattle` exists in the Rattle checkout. Building it takes hours.
+
+## Layout
+
+Each crate under `crates/` has:
+
+| Path | Contents |
+|---|---|
+| `src/` | Code and contracts, in `.rt` files |
+| `specs/` | The AnTT definitions that contracts name. This is what a reader trusts. |
+| `proofs/` | Proofs, loop invariants and measures |
+| `lemmas/` | Proofs that other crates import |
+| `BUILD.bazel` | A `rattle_library` or `rattle_binary`, and a `rattle_test` |
+
+Split a crate before it passes about a thousand lines, since a build reproves the whole of an edited
+crate.
+
+## The loop
+
+1. Write the spec function in `specs/`, then the code and its contract.
+2. Run and test before proving, with a `proved = False` target beside the proved one.
+3. `bazel run //crates/NAME:NAME.dev` rechecks what changed and prints open goals. Give each loop
+   its invariant first.
+4. `bazel build //crates/NAME` is the verdict. `bazel test //...` runs the tests.
+5. Plant a bug for each claim and see the build refuse it.
+
+## Rules
+
+These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer), in short:
+
+- Never get a pass by weakening a contract, strengthening a `requires`, or adding
+  `proved = False`, `unproved` or `axioms` to a shipped target. If a goal stays open, say which and
+  why on the issue.
+- Code that handles Julia input never panics. Julia errors are values.
+- Recursion over input has an explicit depth bound.
+- A spec is written to be read. The plain implementation follows it function by function, and a
+  faster one takes the same contract text.
+
+## Tracking work
+
+GitHub issues are the plan. Each milestone has an epic issue with a task list, and each task is an
+issue.
+
+- Pick up an issue by labelling it `status:in-progress`. Use `status:blocked` with a comment that
+  names what it waits for.
+- Work that turns up along the way becomes a new issue under the right milestone, linked from its
+  epic. Don't keep plans in files.
+- A milestone is delivered as one stack of small pull requests (`gh stack`), each of which builds
+  and proves on its own and closes its issue.
+- A pull request states the results of `bazel build //...` and `bazel test //...`, since there is
+  no CI yet (#6).
+- A later milestone's epic is split into task issues when its turn comes.
