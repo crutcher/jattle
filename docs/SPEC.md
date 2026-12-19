@@ -112,8 +112,10 @@ of the source is in exactly one leaf, and the tree holds kinds, flags and spans 
 Reading literals' values is a later layer (#69, #70). `tools/spec_parse.py` checks the spec against
 Julia on the parse corpus and on random texts.
 
-- `parse(tokens)` returns exactly `specs.parse_all depth src tokens`: the same tree and the same
-  diagnostics.
+- `parse_all(depth, src, tokens)` returns a state whose model is exactly
+  `specs.parse_all depth src tokens`: the same tree and the same diagnostics, for tokens that cover
+  no more of the source than there is, as the lexer's do. `validate_tokens` follows it as its own
+  step (#92).
 - Lossless: the tree is well formed over the source (`well_formed`), and its leaves follow the
   tokens in order, so the source is the concatenation of the leaves' bytes.
 - Total on every token list. `depth` bounds nesting: each call of one parse function by another
