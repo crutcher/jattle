@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Compares the lexer's spec, evaluated by antt, with Julia's own lexer.
+
+Run tools/spec_check.sh first: this uses the project that it sets up under build/specdev.
+
+  spec_lex.py FILE...                 each file against Julia
+  spec_lex.py --fuzz N SEED [ALPHABET]  N random texts, ASCII unless ALPHABET says otherwise
+  spec_lex.py --utf8 N SEED           decoding alone, on N random byte strings
+"""
+import random, re, subprocess, sys, os, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+S = ROOT + "/build/specdev"
+ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
+JULIA = os.path.expanduser("~/.juliaup/bin/julia")
+
+NAMES = {
+    "BoolLiteral": "Bool", "At": "@", "Comma": ",", "Semicolon": ";", "LBracket": "[", "RBracket": "]",
+    "LBrace": "{", "RBrace": "}", "LParen": "(", "RParen": ")", "Question": "?", "Dollar": "$", "Tilde": "~",
+    "Eq": "=", "EqEq": "==", "EqEqEq": "===", "PairArrow": "=>", "Not": "!", "NotEq": "!=", "NotEqEq": "!==",
+    "Greater": ">", "GreaterEq": ">=", "Supertype": ">:", "RShift": ">>", "URShift": ">>>", "Less": "<",
+    "LessEq": "<=", "Subtype": "<:", "LPipe": "<|", "LShift": "<<", "LongLeftArrow": "<--",
+    "LongLeftRightArrow": "<-->", "Colon": ":", "ColonColon": "::", "ColonEq": ":=", "Bar": "|", "RPipe": "|>",
+    "BarBar": "||", "Amp": "&", "AmpAmp": "&&", "Percent": "%", "Slash": "/", "SlashSlash": "//",
+    "Backslash": "\\", "Dot": ".", "DotDot": "..", "DotDotDot": "...", "Plus": "+", "PlusPlus": "++",
+    "Minus": "-", "Arrow": "->", "LongArrow": "-->", "Star": "*", "Caret": "^", "OpEq": "op=",
+    "ErrorStarStar": "Error**", "Quote": '"', "TripleQuote": '"""', "Backtick": "`", "TripleBacktick": "```",
+    "Prime": "'",
+}
+
+def julia_name(kind):
+    if kind.startswith("Kw"):
+        return kind[2:].lower()
+    return NAMES.get(kind, kind)
+
+def spec_tokens(texts):
+    lines = ["from Rattle.syntax.specs.Lex use Token, lex", "from std.List use List, [], ◌∷◌", ""]
+    for i, text in enumerate(texts):
+        items = ", ".join(str(b) for b in text)
+        lines += [f"t{i} : List Token", f"t{i} = lex " + (f"[ {items} ]" if text else "[]"), ""]
+    open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
+    env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
+    results = []
+    for i in range(len(texts)):
+        out = subprocess.run([ANTT, "nf", "src/Try.antt", f"t{i}"], cwd=S, env=env, capture_output=True, text=True)
+        if out.returncode != 0:
+            sys.exit(out.stdout + out.stderr)
+        results.append(re.findall(r"kind = Rattle\.syntax\.types\.(\w+)(?: (\d+))?; length = (\d+)", out.stdout))
+    return [[(chr(int(p)) if k == "UnicodeOperator" else julia_name(k), int(n)) for k, p, n in r] for r in results]
+
+DUMP = r'''
+const T = Base.JuliaSyntax.Tokenize
+for path in ARGS
+    text = read(path, String)
+    tokens = try
+        collect(T.tokenize(text))
+    catch e
+        # Julia 1.13.5 throws on a word followed by an overlong encoding (#40). Such texts are set aside.
+        e isa Base.InvalidCharError || (println(stderr, "on ", repr(text), ": ", sprint(showerror, e)); exit(1))
+        print("CRASH\n")
+        continue
+    end
+    for t in tokens
+        k = Base.JuliaSyntax.kind(t)
+        k == Base.JuliaSyntax.K"EndMarker" && continue
+        print(k, '\t', t.endbyte - t.startbyte + 1, '\x1e')
+    end
+    println()
+end
+'''
+
+def julia_tokens(texts):
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for i, text in enumerate(texts):
+            paths.append(f"{d}/{i}.jl"); open(paths[-1], "wb").write(bytes(text))
+        open(f"{d}/dump.jl", "w").write(DUMP)
+        out = subprocess.run([JULIA, "--startup-file=no", f"{d}/dump.jl", *paths], capture_output=True, text=True)
+        if out.returncode != 0:
+            sys.exit("Julia's lexer failed:\n" + "\n".join(out.stderr.splitlines()[:12]))
+    return [None if line == "CRASH" else [(a.split("\t")[0], int(a.split("\t")[1])) for a in line.split("\x1e") if a]
+            for line in out.stdout.split("\n")[:len(texts)]]
+
+def compare(texts):
+    bad = crashed = 0
+    for text, mine, theirs in zip(texts, spec_tokens(texts), julia_tokens(texts)):
+        if theirs is None:
+            crashed += 1
+            continue
+        if mine != theirs:
+            bad += 1
+            at = next((i for i, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
+            offset = sum(n for _, n in theirs[:at])
+            print(f"DIFFERS at token {at}, byte {offset}: {bytes(text)[max(0, offset - 10):offset + 12]!r}")
+            print("  spec :", mine[at:at + 3]); print("  julia:", theirs[at:at + 3])
+    print(f"{len(texts) - bad - crashed} of {len(texts) - crashed} agree" + (f", and Julia's lexer crashed on {crashed} more" if crashed else ""))
+    return bad
+
+CHARS = r'''
+for path in ARGS
+    for c in read(path, String)
+        print(ncodeunits(c), ' ', isvalid(c) ? 1 : 0, ' ', isvalid(c) ? Int(c) : 0, '\x1e')
+    end
+    println()
+end
+'''
+
+def compare_utf8(texts):
+    lines = ["from Rattle.syntax.specs.Utf8 use Decoded, decode", "from Prim.Native.Nat use suc, zero, ℕ, ◌-◌",
+             "from native.List use drop, length", "from std.List use List, [], ◌∷◌", "",
+             "chars : ℕ → List ℕ → List Decoded", "chars zero text = []", "chars (suc fuel) [] = []",
+             "chars (suc fuel) (c ∷ rest) = let d = decode c rest in d ∷ chars fuel (drop (d.width - 1) rest)", ""]
+    for i, text in enumerate(texts):
+        items = ", ".join(str(b) for b in text)
+        lines += [f"t{i} : List Decoded", f"t{i} = chars {len(text)} " + (f"[ {items} ]" if text else "[]"), ""]
+    open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
+    env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for i, text in enumerate(texts):
+            paths.append(f"{d}/{i}.bin"); open(paths[-1], "wb").write(bytes(text))
+        open(f"{d}/chars.jl", "w").write(CHARS)
+        out = subprocess.run([JULIA, "--startup-file=no", f"{d}/chars.jl", *paths], capture_output=True, text=True, check=True)
+    theirs = [[tuple(int(x) for x in a.split()) for a in line.split("\x1e") if a.strip()] for line in out.stdout.split("\n")[:len(texts)]]
+    bad = 0
+    for i, text in enumerate(texts):
+        got = subprocess.run([ANTT, "nf", "src/Try.antt", f"t{i}"], cwd=S, env=env, capture_output=True, text=True)
+        if got.returncode != 0:
+            sys.exit(got.stdout + got.stderr)
+        mine = [(int(w), 1 if v == "true" else 0, int(p) if v == "true" else 0) for w, v, p in
+                re.findall(r"width = (\d+); valid = std\.Bool\.(\w+); point = (\d+)", got.stdout)]
+        if mine != theirs[i]:
+            bad += 1
+            print("DIFFERS:", bytes(text).hex(" "), "\n  spec :", mine, "\n  julia:", theirs[i])
+    print(f"{len(texts) - bad} of {len(texts)} agree")
+    return bad
+
+if sys.argv[1] == "--utf8":
+    rng = random.Random(int(sys.argv[3]))
+    # Lead bytes of every form, both ends of the continuation range, and the edges of validity.
+    interesting = [0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xed, 0xef,
+                   0xf0, 0xf4, 0xf5, 0xf7, 0xf8, 0xff]
+    texts = [[rng.choice(interesting) if rng.random() < 0.7 else rng.randrange(256) for _ in range(rng.randint(0, 16))]
+             for _ in range(int(sys.argv[2]))]
+    sys.exit(1 if compare_utf8(texts) else 0)
+if sys.argv[1] == "--fuzz":
+    rng = random.Random(int(sys.argv[3]))
+    # An alphabet of `hex:` and hex digits gives raw bytes, such as ones that aren't valid UTF-8.
+    given = sys.argv[4] if len(sys.argv) > 4 else None
+    alphabet = (bytes.fromhex(given[4:]) if given.startswith("hex:") else given) if given else (
+        b"ab_!xe \n\r\t#=-<>.:|&+*/\\^%$~?@,;()[]{}" + b"ifendo")
+    if isinstance(alphabet, str):
+        # Characters, not bytes, so that a character outside ASCII stays whole.
+        texts = [list("".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24))).encode())
+                 for _ in range(int(sys.argv[2]))]
+    else:
+        texts = [[rng.choice(alphabet) for _ in range(rng.randint(0, 24))] for _ in range(int(sys.argv[2]))]
+    sys.exit(1 if compare(texts) else 0)
+sys.exit(1 if compare([list(open(p, "rb").read()) for p in sys.argv[1:]]) else 0)

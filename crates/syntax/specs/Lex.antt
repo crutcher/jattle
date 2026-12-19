@@ -1,0 +1,683 @@
+-- What the lexer returns: the tokens of a source text, as Julia's own lexer gives them.
+--
+-- A token is a kind and a length in bytes. The tokens of a text follow one another with no gap, so
+-- their lengths add up to the text's. Whitespace, comments and errors are tokens too.
+--
+-- This covers ASCII source. A byte outside ASCII is a token of the kind `Unsupported` in code,
+-- and plain text inside a literal.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.syntax.specs.Bytes use
+    at_line_break, between, is_digit, is_identifier_continue, is_identifier_start, is_space, starts_with
+from Rattle.syntax.types use
+    Amp, AmpAmp, Arrow, At, Backslash, Bar, BarBar, BoolLiteral, Caret, Colon, ColonColon, ColonEq,
+    Comma, Comment, Dollar, Dot, DotDot, DotDotDot, Eq, EqEq, EqEqEq, ErrorEofMultiComment,
+    ErrorInvalidOperator, ErrorStarStar, ErrorUnknownCharacter, Greater, GreaterEq, Identifier,
+    Integer, KwAbstract, KwAs, KwBaremodule, KwBegin, KwBreak, KwCatch, KwConst, KwContinue, KwDo,
+    KwDoc, KwElse, KwElseif, KwEnd, KwExport, KwFinally, KwFor, KwFunction, KwGlobal, KwIf, KwImport,
+    KwIn, KwIsa, KwLet, KwLocal, KwMacro, KwModule, KwMutable, KwOuter, KwPrimitive, KwPublic,
+    KwQuote, KwReturn, KwStruct, KwTry, KwType, KwUsing, KwVar, KwWhere, KwWhile, LBrace, LBracket,
+    LParen, LPipe, LShift, Less, LessEq, LongArrow, LongLeftArrow, LongLeftRightArrow, Minus,
+    NewlineWs, Not, NotEq, NotEqEq, OpEq, PairArrow, Percent, Plus, PlusPlus, Question, RBrace,
+    RBracket, RParen, RPipe, RShift, Semicolon, Slash, SlashSlash, Star, Subtype, Supertype, Tilde,
+    URShift, Unsupported, Whitespace, token-Kind as Kind
+from Rattle.syntax.types use
+    BinInt, ErrorAmbiguousNumericConstant, ErrorAmbiguousNumericDotMultiply, ErrorHexFloatMustContainP,
+    ErrorInvalidNumericConstant, Float, Float32, HexInt, OctInt
+from Rattle.syntax.types use
+    Backtick, Char, CmdString, ErrorInvalidInterpolationTerminator, Prime, Quote, String, TripleBacktick,
+    TripleQuote
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+pub record Token : Type 0 where
+  pub kind : Kind
+  pub length : ℕ
+
+abbrev pub token : Kind → ℕ → Token
+token kind length = record { kind = kind; length = length }
+
+-- The same token, one byte longer.
+abbrev pub longer : Token → Token
+longer t = token t.kind (suc t.length)
+
+-- The same token, `n` bytes longer.
+abbrev pub extend : ℕ → Token → Token
+extend n t = token t.kind (n + t.length)
+
+-- ---- Whitespace
+
+abbrev pub whitespace_kind : Bool → Kind
+whitespace_kind has_line_break = cond has_line_break NewlineWs Whitespace
+
+-- The rest of a run of whitespace. `seen` says that the run has a line feed already, and then it
+-- ends before the next line break, so that each line break gets a token of its own.
+abbrev pub whitespace_rest : Bool → List ℕ → Token
+whitespace_rest seen [] = token (whitespace_kind seen) 0
+whitespace_rest seen (c ∷ rest) =
+    cond (is_space c && not (seen && at_line_break (c ∷ rest)))
+      (longer (whitespace_rest (seen || eqb c 10) rest))
+      (token (whitespace_kind seen) 0)
+
+-- ---- Comments
+
+-- How many bytes are left on this line.
+abbrev pub line_rest : List ℕ → ℕ
+line_rest [] = 0
+line_rest (c ∷ rest) = cond (at_line_break (c ∷ rest)) 0 (suc (line_rest rest))
+
+-- A block comment's end, at a `=#`. `outer` counts the comments around this one.
+abbrev pub close_block : ℕ → Token → Token
+close_block zero inside = token Comment 1
+close_block (suc outer) inside = longer inside
+
+-- The rest of a block comment `#= .. =#`, which nests. `previous` is the byte before these. `paired`
+-- says that it was the second byte of a `#=` or a `=#`, so that it can't also start one: `#=#` opens
+-- a comment and doesn't close it.
+abbrev pub block_rest : Bool → ℕ → ℕ → List ℕ → Token
+block_rest paired outer previous [] = token ErrorEofMultiComment 0
+block_rest paired outer previous (c ∷ rest) =
+    cond (not paired && eqb previous 35 && eqb c 61)
+      (longer (block_rest true (suc outer) c rest))
+      (cond (not paired && eqb previous 61 && eqb c 35)
+        (close_block outer (block_rest true (outer - 1) c rest))
+        (longer (block_rest false outer c rest)))
+
+-- A comment, after its `#`.
+abbrev pub comment : List ℕ → Token
+comment [] = token Comment 1
+comment (c ∷ rest) =
+    cond (eqb c 61)
+      (longer (longer (block_rest true 0 c rest)))
+      (token Comment (suc (line_rest (c ∷ rest))))
+
+-- ---- Words
+
+-- How many more bytes an identifier takes. A `!` before a `=` isn't one of them: `a!=b` is `a != b`.
+abbrev pub identifier_rest : List ℕ → ℕ
+identifier_rest [] = 0
+identifier_rest (c ∷ rest) =
+    cond (is_identifier_continue c && not (eqb c 33 && starts_with 61 rest))
+      (suc (identifier_rest rest))
+      0
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (b ∷ bs) = false
+same (a ∷ xs) [] = false
+same (a ∷ xs) (b ∷ bs) = eqb a b && same xs bs
+
+-- The kind of the first of these words that is the text, or else `otherwise`.
+abbrev pub lookup : List ℕ → List (List ℕ × Kind) → Kind → Kind
+lookup text [] otherwise = otherwise
+lookup text (entry ∷ entries) otherwise = cond (same text entry.0) entry.1 (lookup text entries otherwise)
+
+abbrev pub words : List (List ℕ × Kind)
+words =
+    [ (bytes "baremodule", KwBaremodule), (bytes "begin", KwBegin), (bytes "break", KwBreak),
+      (bytes "catch", KwCatch), (bytes "const", KwConst), (bytes "continue", KwContinue),
+      (bytes "do", KwDo), (bytes "else", KwElse), (bytes "elseif", KwElseif), (bytes "end", KwEnd),
+      (bytes "export", KwExport), (bytes "finally", KwFinally), (bytes "for", KwFor),
+      (bytes "function", KwFunction), (bytes "global", KwGlobal), (bytes "if", KwIf),
+      (bytes "import", KwImport), (bytes "let", KwLet), (bytes "local", KwLocal),
+      (bytes "macro", KwMacro), (bytes "module", KwModule), (bytes "public", KwPublic),
+      (bytes "quote", KwQuote), (bytes "return", KwReturn), (bytes "struct", KwStruct),
+      (bytes "try", KwTry), (bytes "using", KwUsing), (bytes "while", KwWhile), (bytes "in", KwIn),
+      (bytes "isa", KwIsa), (bytes "where", KwWhere), (bytes "abstract", KwAbstract),
+      (bytes "as", KwAs), (bytes "doc", KwDoc), (bytes "mutable", KwMutable),
+      (bytes "outer", KwOuter), (bytes "primitive", KwPrimitive), (bytes "type", KwType),
+      (bytes "var", KwVar), (bytes "true", BoolLiteral), (bytes "false", BoolLiteral) ]
+
+-- A word is a keyword, `true` or `false`, or an identifier.
+abbrev pub word_kind : List ℕ → Kind
+word_kind text = lookup text words Identifier
+
+-- ---- Numbers
+
+-- A byte that can start an operator which takes a dot before it, as `+` does in `.+`.
+abbrev pub starts_dotted : ℕ → Bool
+starts_dotted c =
+    eqb c 33 || eqb c 37 || eqb c 38 || eqb c 42 || eqb c 43 || eqb c 45 || eqb c 46 || eqb c 47
+    || eqb c 60 || eqb c 61 || eqb c 62 || eqb c 92 || eqb c 94 || eqb c 124 || eqb c 126
+
+-- Whether the token before this one was a `.` or a `@`.
+unfoldable pub after_dot : Option Kind → Bool
+after_dot (some Dot) = true
+after_dot other = false
+
+unfoldable pub after_at : Option Kind → Bool
+after_at (some At) = true
+after_at other = false
+
+-- Dots after a `@` are a macro's name, as in `@.` and `@...`.
+abbrev pub dots : Option Kind → Kind → Kind
+dots last kind = cond (after_at last) Identifier kind
+
+-- A byte that reads as a multiplication after `1.`, as in `1.x` and `1.(`: the start of an
+-- identifier, or one of ( [ { @ ` "
+abbrev pub juxtaposes : ℕ → Bool
+juxtaposes c =
+    is_identifier_start c || eqb c 40 || eqb c 91 || eqb c 123 || eqb c 64 || eqb c 96 || eqb c 34
+
+-- Whether the bytes begin with one that `p` holds of.
+abbrev pub begins : (ℕ → Bool) → List ℕ → Bool
+begins p [] = false
+begins p (c ∷ rest) = p c
+
+abbrev pub is_hex_digit : ℕ → Bool
+is_hex_digit c = is_digit c || between 97 102 c || between 65 70 c
+
+abbrev pub is_binary_digit : ℕ → Bool
+is_binary_digit c = between 48 49 c
+
+abbrev pub is_octal_digit : ℕ → Bool
+is_octal_digit c = between 48 55 c
+
+-- How many digits follow.
+abbrev pub digits : List ℕ → ℕ
+digits [] = 0
+digits (c ∷ rest) = cond (is_digit c) (suc (digits rest)) 0
+
+-- How many bytes a run of digits takes, where `digit` says what a digit is. A `_` is part of the
+-- run if a digit follows it, as in `1_000`.
+abbrev pub digit_run : (ℕ → Bool) → List ℕ → ℕ
+digit_run digit [] = 0
+digit_run digit (c ∷ rest) =
+    cond (cond (eqb c 95) (begins digit rest) (digit c)) (suc (digit_run digit rest)) 0
+
+-- How many bytes of digits and of bytes that can start an identifier follow.
+abbrev pub word_run : List ℕ → ℕ
+word_run [] = 0
+word_run (c ∷ rest) = cond (is_digit c || is_identifier_start c) (suc (word_run rest)) 0
+
+-- Whether an exponent starts here: `e`, `E` or `f`, and then a digit or a sign.
+abbrev pub at_exponent : List ℕ → Bool
+at_exponent [] = false
+at_exponent (c ∷ rest) =
+    (eqb c 101 || eqb c 69 || eqb c 102) && begins (λ d. is_digit d || eqb d 43 || eqb d 45) rest
+
+-- Whether a `.` is here that can't follow a number: one that no `.` or operator follows.
+abbrev pub at_stray_dot : List ℕ → Bool
+at_stray_dot [] = false
+at_stray_dot (c ∷ rest) = eqb c 46 && not (begins starts_dotted rest)
+
+-- One for a sign that is here, or else zero.
+abbrev pub sign : List ℕ → ℕ
+sign text = cond (begins (λ c. eqb c 43 || eqb c 45) text) 1 0
+
+-- An exponent, at its letter: `e5`, `E-3`, `f0`. With `f` the number is a `Float32`.
+abbrev pub exponent : List ℕ → Token
+exponent text =
+    let signed = suc (sign (drop 1 text)) in
+    let count = digits (drop signed text) in
+    cond (eqb count 0) (token ErrorInvalidNumericConstant signed)
+    (cond (at_stray_dot (drop (signed + count) text))
+      (token ErrorInvalidNumericConstant (suc (signed + count)))
+      (token (cond (begins (λ c. eqb c 102) text) Float32 Float) (signed + count)))
+
+-- What follows a number's `.`: the digits of its fraction and an exponent, if any.
+abbrev pub fraction : List ℕ → Token
+fraction text =
+    let count = digit_run is_digit text in
+    let after = drop count text in
+    cond (begins (λ c. eqb c 95) text) (token ErrorInvalidNumericConstant 1)
+    (cond (at_exponent after) (extend count (exponent after))
+    (cond (at_stray_dot after) (token ErrorInvalidNumericConstant (suc count))
+    (cond (eqb count 0 && begins juxtaposes after) (token ErrorAmbiguousNumericDotMultiply 0)
+    (token Float count))))
+
+-- A number that ends in a word is an error that takes the word, as in `0b123` and `0xenomorph`.
+-- So is one with no digits.
+abbrev pub based : Kind → Bool → List ℕ → Token
+based kind had_digits after =
+    cond (not had_digits || begins (λ c. is_digit c || is_identifier_start c) after)
+      (token ErrorInvalidNumericConstant (word_run after))
+      (token kind 0)
+
+-- What follows `0x`: hex digits, and for a float a `.`, more digits and a `p` with its exponent.
+abbrev pub hex : List ℕ → Token
+hex text =
+    let whole = digit_run is_hex_digit text in
+    let pointed = begins (λ c. eqb c 46) (drop whole text) && not (begins (λ c. eqb c 46) (drop (suc whole) text)) in
+    let part = cond pointed (suc (digit_run is_hex_digit (drop (suc whole) text))) 0 in
+    let mantissa = whole + part in
+    let had_digits = not (eqb whole 0) || (pointed && not (eqb part 1)) in
+    let after = drop mantissa text in
+    cond (begins (λ c. eqb c 112 || eqb c 80) after)
+      (let signed = suc (sign (drop 1 after)) in
+       let count = digit_run is_digit (drop signed after) in
+       let length = mantissa + (signed + count) in
+       cond (eqb count 0 || not had_digits) (token ErrorInvalidNumericConstant length)
+       (cond pointed (token Float length) (extend length (based Float had_digits (drop length text)))))
+    (cond pointed (token ErrorHexFloatMustContainP mantissa)
+    (extend mantissa (based HexInt had_digits after)))
+
+-- What follows a lone `0`: `x`, `b` or `o` and the digits of that base.
+abbrev pub prefixed : List ℕ → Token
+prefixed [] = token Integer 0
+prefixed (c ∷ rest) =
+    cond (eqb c 120) (longer (hex rest))
+    (cond (eqb c 98)
+      (let count = digit_run is_binary_digit rest in
+       extend (suc count) (based BinInt (not (eqb count 0)) (drop count rest)))
+    (cond (eqb c 111)
+      (let count = digit_run is_octal_digit rest in
+       extend (suc count) (based OctInt (not (eqb count 0)) (drop count rest)))
+    (token Integer 0)))
+
+-- What follows the first digits of a number. `from_dot` says that it began with a `.`, as `.5`
+-- does, and `lone_zero` that it is just `0` so far.
+abbrev pub number_rest : Bool → Bool → List ℕ → Token
+number_rest from_dot lone_zero text =
+    let kind = cond from_dot Float Integer in
+    cond (begins (λ c. eqb c 46) text)
+      (cond (begins (λ c. eqb c 46) (drop 1 text)) (token kind 0)
+      (cond from_dot (token ErrorInvalidNumericConstant 1)
+      (cond (begins starts_dotted (drop 1 text)) (token ErrorAmbiguousNumericConstant 1)
+      (longer (fraction (drop 1 text))))))
+    (cond (at_exponent text) (exponent text)
+    (cond (lone_zero && not from_dot) (prefixed text)
+    (token kind 0)))
+
+-- A number that starts with the byte `c`, which is a digit, or a `.` before a digit.
+abbrev pub number : ℕ → List ℕ → Token
+number c rest =
+    let count = digit_run is_digit rest in
+    extend (suc count) (number_rest (eqb c 46) (eqb c 48 && eqb count 0) (drop count rest))
+
+-- ---- Operators
+
+-- Whether the bytes begin with `a` and then `b`.
+abbrev pub starts_with_two : ℕ → ℕ → List ℕ → Bool
+starts_with_two a b [] = false
+starts_with_two a b (c ∷ rest) = eqb c a && starts_with b rest
+
+-- * ** *=
+unfoldable pub star : List ℕ → Token
+star rest =
+    cond (starts_with 42 rest) (token ErrorStarStar 2) (cond (starts_with 61 rest) (token OpEq 2) (token Star 1))
+
+-- ^ ^=
+unfoldable pub caret : List ℕ → Token
+caret rest =
+    cond (starts_with 61 rest) (token OpEq 2) (token Caret 1)
+
+-- $ $=
+unfoldable pub dollar : List ℕ → Token
+dollar rest =
+    cond (starts_with 61 rest) (token OpEq 2) (token Dollar 1)
+
+-- % %=
+unfoldable pub percent : List ℕ → Token
+percent rest =
+    cond (starts_with 61 rest) (token OpEq 2) (token Percent 1)
+
+-- \ \=
+unfoldable pub backslash : List ℕ → Token
+backslash rest =
+    cond (starts_with 61 rest) (token OpEq 2) (token Backslash 1)
+
+-- = == === =>
+unfoldable pub equals : List ℕ → Token
+equals rest =
+    cond (starts_with_two 61 61 rest) (token EqEqEq 3)
+    (cond (starts_with 61 rest) (token EqEq 2) (cond (starts_with 62 rest) (token PairArrow 2) (token Eq 1)))
+
+-- ! != !==
+unfoldable pub exclaim : List ℕ → Token
+exclaim rest =
+    cond (starts_with_two 61 61 rest) (token NotEqEq 3) (cond (starts_with 61 rest) (token NotEq 2) (token Not 1))
+
+-- > >= >: >> >>= >>> >>>=
+unfoldable pub greater : List ℕ → Token
+greater rest =
+    cond (starts_with_two 62 62 rest)
+      (cond (starts_with 61 (drop 2 rest)) (token OpEq 4) (token URShift 3))
+    (cond (starts_with_two 62 61 rest) (token OpEq 3)
+    (cond (starts_with 62 rest) (token RShift 2)
+    (cond (starts_with 61 rest) (token GreaterEq 2) (cond (starts_with 58 rest) (token Supertype 2) (token Greater 1)))))
+
+-- < <= <: <| << <<= <-- <-->, and `<---` is an error
+unfoldable pub less : List ℕ → Token
+less rest =
+    cond (starts_with_two 60 61 rest) (token OpEq 3)
+    (cond (starts_with 60 rest) (token LShift 2)
+    (cond (starts_with 61 rest) (token LessEq 2)
+    (cond (starts_with 58 rest) (token Subtype 2)
+    (cond (starts_with 124 rest) (token LPipe 2)
+    (cond (starts_with_two 45 45 rest)
+      (cond (starts_with 45 (drop 2 rest)) (token ErrorInvalidOperator 4)
+      (cond (starts_with 62 (drop 2 rest)) (token LongLeftRightArrow 4) (token LongLeftArrow 3)))
+    (token Less 1))))))
+
+-- : :: :=
+unfoldable pub colon : List ℕ → Token
+colon rest =
+    cond (starts_with 58 rest) (token ColonColon 2) (cond (starts_with 61 rest) (token ColonEq 2) (token Colon 1))
+
+-- | |= |> ||
+unfoldable pub bar : List ℕ → Token
+bar rest =
+    cond (starts_with 61 rest) (token OpEq 2)
+    (cond (starts_with 62 rest) (token RPipe 2) (cond (starts_with 124 rest) (token BarBar 2) (token Bar 1)))
+
+-- & && &=
+unfoldable pub ampersand : List ℕ → Token
+ampersand rest =
+    cond (starts_with 38 rest) (token AmpAmp 2) (cond (starts_with 61 rest) (token OpEq 2) (token Amp 1))
+
+-- / // //= /=
+unfoldable pub slash : List ℕ → Token
+slash rest =
+    cond (starts_with_two 47 61 rest) (token OpEq 3)
+    (cond (starts_with 47 rest) (token SlashSlash 2) (cond (starts_with 61 rest) (token OpEq 2) (token Slash 1)))
+
+-- + ++ +=
+unfoldable pub plus : List ℕ → Token
+plus rest =
+    cond (starts_with 43 rest) (token PlusPlus 2) (cond (starts_with 61 rest) (token OpEq 2) (token Plus 1))
+
+-- - --> -> -=, and `--` is an error. After a `.`, `->` is `-` and `>`.
+unfoldable pub minus : Option Kind → List ℕ → Token
+minus last rest =
+    cond (starts_with_two 45 62 rest) (token LongArrow 3)
+    (cond (starts_with 45 rest) (token ErrorInvalidOperator 2)
+    (cond (not (after_dot last) && starts_with 62 rest) (token Arrow 2)
+    (cond (starts_with 61 rest) (token OpEq 2) (token Minus 1))))
+
+-- . .. ..., and `..` before an operator that takes a dot is an error. A `.` before a digit starts
+-- a number.
+unfoldable pub dot : Option Kind → List ℕ → Token
+dot last rest =
+    cond (starts_with_two 46 46 rest) (token (dots last DotDotDot) 3)
+    (cond (starts_with 46 rest)
+      (cond (begins starts_dotted (drop 1 rest)) (token ErrorInvalidOperator 3) (token (dots last DotDot) 2))
+    (cond (begins is_digit rest) (number 46 rest) (token (dots last Dot) 1)))
+
+-- An operator or a delimiter that starts with the byte `c`, where `rest` follows it and `last` is
+-- the kind of the token before it, if any.
+unfoldable pub operator : Option Kind → ℕ → List ℕ → Token
+operator last c rest =
+    -- [ ] { } ( ) , ; @ ? ~
+    cond (eqb c 91) (token LBracket 1)
+    (cond (eqb c 93) (token RBracket 1)
+    (cond (eqb c 123) (token LBrace 1)
+    (cond (eqb c 125) (token RBrace 1)
+    (cond (eqb c 40) (token LParen 1)
+    (cond (eqb c 41) (token RParen 1)
+    (cond (eqb c 44) (token Comma 1)
+    (cond (eqb c 59) (token Semicolon 1)
+    (cond (eqb c 64) (token At 1)
+    (cond (eqb c 63) (token Question 1)
+    (cond (eqb c 126) (token Tilde 1)
+    (cond (eqb c 42) (star rest)
+    (cond (eqb c 94) (caret rest)
+    (cond (eqb c 36) (dollar rest)
+    (cond (eqb c 37) (percent rest)
+    (cond (eqb c 92) (backslash rest)
+    (cond (eqb c 61) (equals rest)
+    (cond (eqb c 33) (exclaim rest)
+    (cond (eqb c 62) (greater rest)
+    (cond (eqb c 60) (less rest)
+    (cond (eqb c 58) (colon rest)
+    (cond (eqb c 124) (bar rest)
+    (cond (eqb c 38) (ampersand rest)
+    (cond (eqb c 47) (slash rest)
+    (cond (eqb c 43) (plus rest)
+    (cond (eqb c 45) (minus last rest)
+    (cond (eqb c 46) (dot last rest)
+    -- Bytes outside ASCII
+    (cond (leb 128 c) (token Unsupported 1)
+    (token ErrorUnknownCharacter 1))))))))))))))))))))))))))))
+
+-- ---- Strings, characters and commands
+
+-- A literal that is open: a string, a character or a command. They nest, since the code that a
+-- string interpolates can hold strings.
+pub record Mode : Type 0 where
+  -- Three delimiters open and close it, as in `"""`.
+  pub triple : Bool
+  -- It is raw: a `$` and a `\` are just text. Commands, characters and strings after a name are.
+  pub raw : Bool
+  -- The delimiter: `"`, `'` or `` ` ``.
+  pub delimiter : ℕ
+  -- How many `(` are open in the code that it interpolates. At zero, the text is the literal's own.
+  pub depth : ℕ
+
+abbrev pub mode : Bool → Bool → ℕ → ℕ → Mode
+mode triple raw delimiter depth = record { triple = triple; raw = raw; delimiter = delimiter; depth = depth }
+
+-- A token, and the literals that are open after it.
+pub record Step : Type 0 where
+  pub token : Token
+  pub modes : List Mode
+
+abbrev pub step : Token → List Mode → Step
+step token modes = record { token = token; modes = modes }
+
+-- Whether the token before was a name: an identifier, or a keyword that can be one.
+unfoldable pub after_name : Option Kind → Bool
+after_name (some Identifier) = true
+after_name (some KwAbstract) = true
+after_name (some KwAs) = true
+after_name (some KwDoc) = true
+after_name (some KwMutable) = true
+after_name (some KwOuter) = true
+after_name (some KwPrimitive) = true
+after_name (some KwPublic) = true
+after_name (some KwType) = true
+after_name (some KwVar) = true
+after_name (some KwIn) = true
+after_name (some KwIsa) = true
+after_name (some KwWhere) = true
+after_name other = false
+
+-- Whether the token before ends a value, so that a `'` after it is the adjoint operator and
+-- doesn't start a character.
+unfoldable pub after_value : Option Kind → Bool
+after_value (some Dot) = true
+after_value (some RParen) = true
+after_value (some RBracket) = true
+after_value (some RBrace) = true
+after_value (some Prime) = true
+after_value (some KwEnd) = true
+after_value (some BoolLiteral) = true
+after_value (some Integer) = true
+after_value (some BinInt) = true
+after_value (some HexInt) = true
+after_value (some OctInt) = true
+after_value (some Float) = true
+after_value (some Float32) = true
+after_value (some String) = true
+after_value (some Char) = true
+after_value (some CmdString) = true
+after_value last = after_name last
+
+unfoldable pub after_dollar : Option Kind → Bool
+after_dollar (some Dollar) = true
+after_dollar other = false
+
+unfoldable pub after_identifier : Option Kind → Bool
+after_identifier (some Identifier) = true
+after_identifier other = false
+
+unfoldable pub after_prime : Option Kind → Bool
+after_prime (some Prime) = true
+after_prime other = false
+
+-- A `"`, which opens a string. After a name it is raw, as in `r"\d+"`.
+abbrev pub quote : Option Kind → List Mode → List ℕ → Step
+quote last modes rest =
+    let triple = starts_with_two 34 34 rest in
+    step (cond triple (token TripleQuote 3) (token Quote 1)) (mode triple (after_name last) 34 0 ∷ modes)
+
+-- A `` ` ``, which opens a command.
+abbrev pub backtick : List Mode → List ℕ → Step
+backtick modes rest =
+    let triple = starts_with_two 96 96 rest in
+    step (cond triple (token TripleBacktick 3) (token Backtick 1)) (mode triple true 96 0 ∷ modes)
+
+-- A `'`, which is the adjoint operator after a value, and else opens a character.
+abbrev pub prime : Option Kind → List Mode → Step
+prime last modes =
+    step (token Prime 1) (cond (after_value last) modes (mode false true 39 0 ∷ modes))
+
+-- Whether the literal's closing delimiter is here.
+unfoldable pub closes : Mode → List ℕ → Bool
+closes m [] = false
+closes m (c ∷ rest) = eqb c m.delimiter && (not m.triple || starts_with_two m.delimiter m.delimiter rest)
+
+-- A line break inside a triple-quoted literal ends a chunk, so that the parser can take the
+-- indentation off each line. This is its length, for the byte `c` before `rest`.
+abbrev pub line_break : ℕ → List ℕ → ℕ
+line_break c rest = cond (eqb c 13 && starts_with 10 rest) 2 1
+
+-- How many bytes a chunk of raw text takes. `odd` says that an odd number of `\` come just
+-- before, which makes a delimiter here part of the text.
+abbrev pub raw_rest : Mode → Bool → List ℕ → ℕ
+raw_rest m odd [] = 0
+raw_rest m odd (c ∷ rest) =
+    cond (odd && eqb c m.delimiter) (suc (raw_rest m false rest))
+    (cond (closes m (c ∷ rest)) 0
+    (cond (m.triple && (eqb c 10 || eqb c 13)) (line_break c rest)
+    (suc (raw_rest m (eqb c 92 && not odd) rest))))
+
+-- How many bytes a chunk of text with escapes takes. `escaped` says that a `\` comes just before.
+-- The chunk ends before a `$`, the closing delimiter, or a `\` at the end of a line.
+abbrev pub cooked_rest : Mode → Bool → List ℕ → ℕ
+cooked_rest m escaped [] = 0
+cooked_rest m escaped (c ∷ rest) =
+    cond escaped (suc (cooked_rest m false rest))
+    (cond (eqb c 36) 0
+    (cond (m.triple && (eqb c 10 || eqb c 13)) (line_break c rest)
+    (cond (closes m (c ∷ rest)) 0
+    (cond (eqb c 92 && (starts_with 13 rest || starts_with 10 rest)) 0
+    (suc (cooked_rest m (eqb c 92) rest))))))
+
+-- How many bytes a chunk of a literal's text takes, where its first byte `c` is text: no `$` or
+-- `\` that means something, and not the closing delimiter.
+unfoldable pub chunk : Mode → ℕ → List ℕ → ℕ
+chunk m c rest =
+    cond (m.triple && (eqb c 10 || eqb c 13)) (line_break c rest)
+      (suc (cond m.raw (raw_rest m (eqb c 92) rest) (cooked_rest m (eqb c 92) rest)))
+
+-- How many spaces and tabs follow.
+abbrev pub blanks : List ℕ → ℕ
+blanks [] = 0
+blanks (c ∷ rest) = cond (eqb c 32 || eqb c 9) (suc (blanks rest)) 0
+
+-- A `\` at the end of a line joins the next line on: it, the line break and the blanks after
+-- them are whitespace. This is for the text after the `\`.
+abbrev pub continuation : List ℕ → Token
+continuation rest =
+    let broken = cond (starts_with_two 13 10 rest) 2 1 in
+    token Whitespace (suc (broken + blanks (drop broken rest)))
+
+abbrev pub chunk_kind : Mode → Kind
+chunk_kind m = cond (eqb m.delimiter 39) Char (cond (eqb m.delimiter 96) CmdString String)
+
+abbrev pub closing_kind : Mode → Kind
+closing_kind m =
+    cond (eqb m.delimiter 39) Prime
+    (cond (eqb m.delimiter 96) (cond m.triple TripleBacktick Backtick) (cond m.triple TripleQuote Quote))
+
+-- A byte that can start an operator.
+abbrev pub starts_operator : ℕ → Bool
+starts_operator c = starts_dotted c || eqb c 36 || eqb c 39 || eqb c 58 || eqb c 63
+
+-- A byte that can never be part of an identifier.
+abbrev pub never_in_identifier : ℕ → Bool
+never_in_identifier c =
+    leb c 35 || between 37 42 c || between 44 47 c || eqb c 58 || eqb c 59 || eqb c 63 || eqb c 64
+    || between 91 93 c || eqb c 96 || eqb c 123 || eqb c 125 || eqb c 127
+
+-- After a `$` in a literal comes `(` and code, or a name.
+unfoldable pub interpolates_code : Option Kind → ℕ → Bool
+interpolates_code last c = after_dollar last && eqb c 40
+
+unfoldable pub interpolates_name : Option Kind → ℕ → Bool
+interpolates_name last c = after_dollar last && is_identifier_start c
+
+-- After an interpolated name, only an operator or a byte that no identifier has may follow.
+unfoldable pub ends_name_badly : Option Kind → ℕ → Bool
+ends_name_badly last c = after_identifier last && not (starts_operator c || never_in_identifier c)
+
+-- A `$` interpolates, except in raw text.
+unfoldable pub starts_interpolation : Mode → ℕ → Bool
+starts_interpolation m c = not m.raw && eqb c 36
+
+-- A `\` at the end of a line continues it, except in raw text.
+unfoldable pub continues_line : Mode → ℕ → List ℕ → Bool
+continues_line m c rest = not m.raw && eqb c 92 && (starts_with 13 rest || starts_with 10 rest)
+
+-- In `'''` the middle `'` is the character, and not the end of an empty one.
+unfoldable pub is_quoted_prime : Option Kind → Mode → List ℕ → Bool
+is_quoted_prime last m rest = eqb m.delimiter 39 && after_prime last && starts_with 39 rest
+
+-- The first token of the text inside a literal `m`, which isn't in interpolated code.
+unfoldable pub inside : Option Kind → Mode → List Mode → ℕ → List ℕ → Step
+inside last m modes c rest =
+    let here = m ∷ modes in
+    cond (interpolates_code last c) (step (token LParen 1) (mode m.triple m.raw m.delimiter 1 ∷ modes))
+    (cond (interpolates_name last c)
+      (let n = suc (identifier_rest rest) in step (token (word_kind (take n (c ∷ rest))) n) here)
+    (cond (ends_name_badly last c) (step (token ErrorInvalidInterpolationTerminator 1) here)
+    (cond (starts_interpolation m c) (step (token Dollar 1) here)
+    (cond (continues_line m c rest) (step (continuation rest) here)
+    (cond (closes m (c ∷ rest))
+      (cond (is_quoted_prime last m rest) (step (token Char 1) here)
+        (step (token (closing_kind m) (cond m.triple 3 1)) modes))
+    (step (token (chunk_kind m) (chunk m c rest)) here))))))
+
+-- ---- A text
+
+-- The first token of code, which isn't inside a literal.
+abbrev pub first : Option Kind → ℕ → List ℕ → Token
+first last c rest =
+    cond (is_space c) (longer (whitespace_rest (eqb c 10) rest))
+    (cond (eqb c 35) (comment rest)
+    (cond (is_identifier_start c)
+      (let n = suc (identifier_rest rest) in token (word_kind (take n (c ∷ rest))) n)
+    (cond (is_digit c) (number c rest)
+    (operator last c rest))))
+
+-- The first token of code, where it may open a literal.
+unfoldable pub code : Option Kind → List Mode → ℕ → List ℕ → Step
+code last modes c rest =
+    cond (eqb c 34) (quote last modes rest)
+    (cond (eqb c 96) (backtick modes rest)
+    (cond (eqb c 39) (prime last modes)
+    (step (first last c rest) modes)))
+
+-- The first token of a text that isn't empty. `last` is the kind of the token before it, and
+-- `modes` are the literals that are open, the innermost first.
+abbrev pub next : Option Kind → List Mode → ℕ → List ℕ → Step
+next last [] c rest = code last [] c rest
+next last (m ∷ modes) c rest =
+    cond (eqb m.depth 0) (inside last m modes c rest)
+    -- Interpolated code ends at the `)` that closes its `(`.
+    (cond (eqb c 40) (step (token LParen 1) (mode m.triple m.raw m.delimiter (suc m.depth) ∷ modes))
+    (cond (eqb c 41) (step (token RParen 1) (mode m.triple m.raw m.delimiter (m.depth - 1) ∷ modes))
+    (code last (m ∷ modes) c rest)))
+
+-- The tokens of a text. Each token takes a byte at least, so `fuel` as large as the text's
+-- length is enough.
+abbrev pub tokens : ℕ → Option Kind → List Mode → List ℕ → List Token
+tokens zero last modes text = []
+tokens (suc fuel) last modes [] = []
+tokens (suc fuel) last modes (c ∷ rest) =
+    let s = next last modes c rest in
+    s.token ∷ tokens fuel (some s.token.kind) s.modes (drop s.token.length (c ∷ rest))
+
+abbrev pub lex : List ℕ → List Token
+lex text = tokens (length text) none [] text
+
+-- ---- What the tokens add up to
+
+-- The lengths of the tokens, added up.
+abbrev pub total : List Token → ℕ
+total [] = 0
+total (t ∷ ts) = t.length + total ts
