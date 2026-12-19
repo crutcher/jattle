@@ -36,7 +36,7 @@ items = []
 for file in sorted(src.glob("*.rt")):
     text = file.read_text()
     for name, variants in re.findall(r"^pub enum (\w+) \{(.*?)^\}", text, re.S | re.M):
-        cases = re.findall(r"^\s*(\w+)(?:\((\w+)\))?,", variants, re.M)
+        cases = [(c, p) for c, p in re.findall(r"^\s*(\w+)(?:\(([\w, ]+)\))?,", variants, re.M)]
         items.append(("data", f"{file.stem}-{name}", name, cases))
     for name, fields in re.findall(r"^pub struct (\w+) \{(.*?)^\}", text, re.S | re.M):
         items.append(("record", f"{file.stem}-{name}", name, re.findall(r"^\s*pub (\w+): ([\w<>]+),", fields, re.M)))
@@ -45,12 +45,13 @@ done = set(types)
 while items:
     for item in items:
         kind, full, short, parts = item
-        needs = {re.sub(r"^Vec<(.*)>$", r"\1", t) for _, t in parts if t}
+        needs = {re.sub(r"^Vec<(.*)>$", r"\1", x.strip()) for _, t in parts if t for x in t.split(",")}
         if needs <= done | {""}:
             if kind == "data":
                 print(f"pub data {full} : Type 0 where")
                 for case, payload in parts:
-                    print(f"  {case} : {(types.get(payload) or local[payload]) + ' → ' if payload else ''}{full}")
+                    args = "".join((types.get(x.strip()) or local[x.strip()]) + " → " for x in payload.split(",")) if payload else ""
+                    print(f"  {case} : {args}{full}")
             else:
                 print(f"pub record {full} : Type 0 where")
                 for field, ty in parts:
