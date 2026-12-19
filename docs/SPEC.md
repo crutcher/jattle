@@ -1,0 +1,221 @@
+# Jattle: specification
+
+Jattle is a new implementation of the core of the Julia language, written in
+[Rattle](https://github.com/anthropics/rattle) and verified as it is built. This page says what
+Jattle is, how it is put together, and what is proved about each part.
+
+## Goals
+
+- **A core Julia interpreter.** Jattle reads Julia source and runs it: a parser, lowering to an
+  intermediate representation (IR), a type system with subtyping, multiple dispatch, an interpreter
+  with a garbage-collected heap, and a core slice of `Base`.
+- **Verified as it is built.** Each layer lands with a specification and proofs. A layer is not done
+  while any of its proofs is skipped.
+- **Observably the same as Julia.** For programs in the supported subset, Jattle prints what the
+  reference implementation prints. The reference is Julia 1.13.5.
+
+## Not goals, for now
+
+- A JIT or native code generation. Jattle interprets.
+- Running the upstream `Base` and standard library sources. Jattle has its own smaller prelude.
+- `ccall` and other foreign calls, tasks and threads, precompilation, and the package manager.
+- Speed that competes with Julia's compiled code.
+
+Each of these can become a later milestone. None is assumed by the design below.
+
+## What "verified" means here
+
+Julia has no formal semantics, so nothing can prove that Jattle "is Julia". The claims are of two
+kinds, and every part of Jattle says which it has.
+
+- **Proved.** A property stated in AnTT in a crate's `specs/` folder and proved in its `proofs/`
+  folder. The build fails unless the proof checks. To trust it, a reader reads the contract and the
+  spec, and not the code.
+- **Tested.** Agreement with reference Julia, checked by running the same programs through both and
+  comparing output (see [Conformance](#conformance)). This is how the specs themselves are held to
+  Julia's behaviour.
+
+So the specs are Jattle's definition of Julia's semantics, the proofs tie the code to the specs, and
+the conformance tests tie the specs to Julia. A wrong spec is a bug that the proofs cannot find.
+
+Every Rattle proof also rests on Rattle's own trusted base, which its
+[threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.
+Rattle is a research preview and is not security audited. A verified program can still abort when it
+runs out of stack or heap.
+
+### Rules for every layer
+
+- The crate builds with `bazel build`, with all proofs checked.
+- No `proved = False`, `unproved` module, or `axioms` in a crate's rule, unless the layer's issue
+  says so and says why. Development binaries with `proved = False` are allowed beside the proved
+  target, for running and timing.
+- A contract is never weakened to make a proof pass. If a claim can't be proved, the issue records
+  which goal is open and why.
+- Each claim is checked by planting a bug and seeing the proof fail.
+- Code that handles Julia input never panics: the crates are `#![never_panics]` or `#![total]`.
+  Every Julia error is a value.
+
+## Architecture
+
+```
+source bytes
+   │  lex            crates/syntax
+   ▼
+tokens
+   │  parse          crates/syntax
+   ▼
+syntax tree (AST)
+   │  lower          crates/lower
+   ▼
+IR (per method: slots, statements, jumps)
+   │  evaluate       crates/eval ── types (crates/types) ── heap (crates/heap)
+   ▼
+values, output, errors
+```
+
+| Crate | Contents |
+|---|---|
+| `crates/syntax` | Tokens, the lexer, the AST, the parser and the printer |
+| `crates/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
+| `crates/heap` | The object store, value layout and the garbage collector |
+| `crates/lower` | Scope resolution and lowering from the AST to IR |
+| `crates/eval` | The interpreter, method tables and dispatch |
+| `crates/base` | Builtin functions, and the prelude written in Julia |
+| `crates/cli` | The `jattle` executable: run a file, or a REPL |
+| `tests/conformance` | Julia programs with the output that reference Julia gives |
+
+A crate keeps code in `src/`, specifications in `specs/`, proofs in `proofs/`, and lemmas for other
+crates in `lemmas/`. Crates stay near a thousand lines, since a build reproves the whole of an
+edited crate.
+
+## Claims, by part
+
+### Lexer
+
+The spec is a function `lex : List Byte → List Token` in AnTT, written for clarity.
+
+- `tokenize(src)` returns exactly `specs.lex src`.
+- Lossless: the texts of the tokens, joined, are the source. Whitespace, comments and invalid bytes
+  are tokens too.
+- Total: it ends without panicking on every byte string, including invalid UTF-8.
+
+### Parser
+
+The spec is a reference parser in AnTT over the token list, written as a plain recursive descent
+that follows Julia's precedence table.
+
+- `parse(tokens)` returns exactly `specs.parse tokens`: the same tree, or the same first error.
+- Round trip: for every well-formed tree `t`, `parse(lex(print(t)))` is `t`.
+- Total on every token list. Nesting depth is bounded by a stated limit, past which the result is
+  an error value and not a stack overflow.
+
+### Lowering
+
+Julia defines much of its semantics by lowering, and Jattle does the same: the meaning of a program
+is the meaning of its IR. So lowering is part of the definition and has no semantic theorem. Its
+claims are structural.
+
+- `lower(tree)` returns exactly `specs.lower tree`.
+- The IR it returns is well formed: every jump lands on a statement, every slot is in range, and
+  every use of a value is of one that an earlier statement defines.
+- Total.
+
+### Types and subtyping
+
+The spec is a declarative subtype relation, given as inference rules in AnTT. It is built in two
+stages. Stage A covers `Any`, `Union{}`, nominal abstract and concrete types with their declared
+supertypes, tuples (with a trailing `Vararg`), and finite unions. Stage B adds parametric types,
+type variables with bounds and `UnionAll`, following Zappa Nardelli et al., *Julia Subtyping: A
+Rational Reconstruction* (OOPSLA 2018).
+
+- Stage A: `is_subtype(a, b)` is true exactly when the relation holds (sound and complete). The
+  relation is proved reflexive and transitive.
+- Stage B: `is_subtype` ends, and is sound for the relation. Completeness is proved for the
+  fragment where it holds, and that fragment is stated.
+- Total.
+
+### Dispatch
+
+The spec says which method a call selects: the applicable method that is more specific than every
+other applicable one.
+
+- If `dispatch` returns a method, that method is applicable to the argument types, and no other
+  applicable method is strictly more specific.
+- If it reports no method, none is applicable. If it reports an ambiguity, at least two applicable
+  methods are each not less specific than every other.
+- A method cache, when added, returns what the uncached search returns.
+
+### Heap and garbage collection
+
+Values live in an object store that the interpreter owns, and refer to each other by handle. The
+model of the store is a finite map from handles to objects.
+
+- Every handle that is reachable from the roots names a live object whose layout matches its type.
+- Reads and writes act on the model as map lookup and update.
+- A collection leaves the model unchanged on everything reachable from the roots.
+
+### Interpreter
+
+The spec is a definitional interpreter in AnTT over IR and the heap model, with a step budget
+(fuel), so that it is a total function.
+
+- Refinement: if `run` returns an outcome (a value or a thrown exception) with an output trace, then
+  for some fuel `specs.eval` returns the same outcome and trace.
+- `run` never panics. Julia errors, including `StackOverflowError` at a stated depth limit, are
+  outcomes.
+- Builtins (integer and float arithmetic, comparisons, conversions) each have a contract that gives
+  their result as a mathematical function. `Int64` arithmetic wraps, integer division by zero
+  throws `DivideError`, and `Float64` follows IEEE 754 with NaN allowed.
+
+### Command line
+
+The driver that reads files and writes output is proved memory safe and free of panics. Its
+functional claim is that it prints the output trace that `run` gives.
+
+## How Rattle shapes the design
+
+- **No unwinding.** A Rattle panic aborts the process, so Julia exceptions are ordinary values: each
+  evaluation step returns either a value or a thrown exception, and `try` inspects it.
+- **Ownership, not a collector.** Rattle has no garbage collector and values have one owner. Julia's
+  object graph is therefore a store indexed by handles, with a collector written in Jattle.
+- **Raw pointers are costly to prove.** The store uses indices and the library's slot types before
+  any raw pointer. A faster layout can come later behind the same model.
+- **Stack overflow is outside every theorem.** Recursion over input (the parser, the evaluator)
+  carries an explicit depth bound.
+- **Plain first, fast later.** Each part starts as a plain version that follows its spec function
+  by function. A faster version takes the same contract text.
+- **Operators are obligations.** `+`, indexing and `as` need proofs and are unchecked at run time,
+  which is why Julia's wrapping arithmetic uses the `wrapping_` methods.
+
+## Language coverage
+
+| Milestone | Julia features |
+|---|---|
+| M0 Foundations | None. Toolchain, build, conformance harness. |
+| M1 Lexer | All tokens of Julia source, ASCII identifiers first and Unicode after |
+| M2 Parser | Expressions, statements, definitions, with a printer |
+| M3 Expressions | `Int64`, `Float64`, `Bool`, `Nothing`, arithmetic, comparison, `println` of these |
+| M4 Lowering and control flow | Variables, scopes, `if`, `while`, `for` over ranges, `&&`, short functions, `let`, `begin` |
+| M5 Types | `abstract type`, `struct`, `mutable struct`, tuples, unions, `isa`, `<:`, `typeof` |
+| M6 Functions and dispatch | Generic functions, methods, multiple dispatch, closures, varargs, keyword arguments |
+| M7 Heap and arrays | The collector, `Vector`, `String`, `Symbol`, `Char`, indexing, iteration protocol |
+| M8 Parametric types | `struct P{T}`, `where`, `UnionAll`, parametric methods, `Vector{T}`, `Dict{K,V}` |
+| M9 Exceptions and text | `try`, `catch`, `finally`, `throw`, `error`, string interpolation, `show` and `print` |
+| M10 Modules and the CLI | `module`, `import`, `using`, `const`, `global`, the prelude in Julia, a REPL |
+| M11 Metaprogramming | `quote`, `Expr`, `eval`, `macro`, hygiene |
+
+Each milestone is one stack of pull requests. Its issues say what is proved and what is tested.
+
+## Conformance
+
+`tests/conformance` holds small Julia programs, each with the standard output and exit status that
+Julia 1.13.5 gives. A test passes when Jattle gives the same. The expected output is checked in, so
+the tests need no Julia. A script regenerates it from a Julia install.
+
+Programs outside the supported subset must fail with a clear "not supported" error, and never with
+different behaviour.
+
+## Toolchain
+
+Jattle builds with Bazel against a Rattle checkout at a pinned commit. See
+[TOOLCHAIN.md](TOOLCHAIN.md).
