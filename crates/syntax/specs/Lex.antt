@@ -3,9 +3,16 @@
 -- A token is a kind and a length in bytes. The tokens of a text follow one another with no gap, so
 -- their lengths add up to the text's. Whitespace, comments and errors are tokens too.
 --
--- This covers ASCII source. A byte outside ASCII is a token of the kind `Unsupported` in code,
--- and plain text inside a literal.
+-- Outside ASCII, the classes of characters come from Julia's own tables (`Unicode.antt`). One
+-- thing is still left out: Julia continues an identifier through any character that doesn't start a
+-- new grapheme cluster (#42), and here an identifier takes only identifier characters.
+--
+-- One deliberate difference from Julia 1.13.5: its lexer throws on a word followed directly by an
+-- overlong encoding, such as `x` and then `C0 80` (#45). Here that character is `ErrorInvalidUTF8`,
+-- as every other invalid character after a word is in Julia.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.syntax.specs.Utf8 use decode, valid_text
+use Rattle.syntax.specs.Unicode as uni
 from Rattle.syntax.specs.Bytes use
     at_line_break, between, is_digit, is_identifier_continue, is_identifier_start, is_space, starts_with
 from Rattle.syntax.types use
@@ -26,7 +33,9 @@ from Rattle.syntax.types use
 from Rattle.syntax.types use
     Backtick, Char, CmdString, ErrorInvalidInterpolationTerminator, Prime, Quote, String, TripleBacktick,
     TripleQuote
-from native.Bool use eqb, leb
+from Rattle.syntax.types use
+    ErrorIdentifierStart, ErrorInvalidUTF8, ErrorInvisibleChar, UnicodeOperator
+from native.Bool use eqb, leb, ltb
 from native.List use drop, length, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -48,6 +57,46 @@ longer t = token t.kind (suc t.length)
 abbrev pub extend : ℕ → Token → Token
 extend n t = token t.kind (n + t.length)
 
+-- ---- Characters
+
+-- Whether the bytes begin with `a` and then `b`.
+abbrev pub starts_with_two : ℕ → ℕ → List ℕ → Bool
+starts_with_two a b [] = false
+starts_with_two a b (c ∷ rest) = eqb c a && starts_with b rest
+
+
+-- Whether a test of code points holds of the character that starts with the byte `c`. An ASCII
+-- byte is its own code point, and an invalid character fails every test.
+unfoldable pub char_at : (ℕ → Bool) → ℕ → List ℕ → Bool
+char_at p c rest = cond (ltb c 128) (p c) ((decode c rest).valid && p (decode c rest).point)
+
+-- The same, for the first character of the bytes.
+unfoldable pub begins_char : (ℕ → Bool) → List ℕ → Bool
+begins_char p [] = false
+begins_char p (c ∷ rest) = char_at p c rest
+
+-- How many bytes the first character takes.
+abbrev pub width_at : List ℕ → ℕ
+width_at [] = 0
+width_at (c ∷ rest) = (decode c rest).width
+
+-- How many bytes a run of characters takes, each of which `p` accepts, given its first byte and
+-- what follows. `skip` counts the bytes of the last character that are still to pass over.
+abbrev pub run : (ℕ → List ℕ → Bool) → ℕ → List ℕ → ℕ
+run p skip [] = 0
+run p (suc skip) (c ∷ rest) = suc (run p skip rest)
+run p zero (c ∷ rest) = cond (p c rest) (suc (run p ((decode c rest).width - 1) rest)) 0
+
+-- Classes of code points, in and out of ASCII.
+abbrev pub is_space_point : ℕ → Bool
+is_space_point p = cond (ltb p 128) (is_space p) (uni.is_space p)
+
+abbrev pub is_identifier_start_point : ℕ → Bool
+is_identifier_start_point p = cond (ltb p 128) (is_identifier_start p) (uni.is_identifier_start p)
+
+abbrev pub is_identifier_point : ℕ → Bool
+is_identifier_point p = cond (ltb p 128) (is_identifier_continue p) (uni.is_identifier p)
+
 -- ---- Whitespace
 
 abbrev pub whitespace_kind : Bool → Kind
@@ -55,11 +104,13 @@ whitespace_kind has_line_break = cond has_line_break NewlineWs Whitespace
 
 -- The rest of a run of whitespace. `seen` says that the run has a line feed already, and then it
 -- ends before the next line break, so that each line break gets a token of its own.
-abbrev pub whitespace_rest : Bool → List ℕ → Token
-whitespace_rest seen [] = token (whitespace_kind seen) 0
-whitespace_rest seen (c ∷ rest) =
-    cond (is_space c && not (seen && at_line_break (c ∷ rest)))
-      (longer (whitespace_rest (seen || eqb c 10) rest))
+-- `skip` counts the bytes of the last character that are still to pass over.
+abbrev pub whitespace_rest : Bool → ℕ → List ℕ → Token
+whitespace_rest seen skip [] = token (whitespace_kind seen) 0
+whitespace_rest seen (suc skip) (c ∷ rest) = longer (whitespace_rest seen skip rest)
+whitespace_rest seen zero (c ∷ rest) =
+    cond (char_at is_space_point c rest && not (seen && at_line_break (c ∷ rest)))
+      (longer (whitespace_rest (seen || eqb c 10) ((decode c rest).width - 1) rest))
       (token (whitespace_kind seen) 0)
 
 -- ---- Comments
@@ -86,23 +137,39 @@ block_rest paired outer previous (c ∷ rest) =
         (close_block outer (block_rest true (outer - 1) c rest))
         (longer (block_rest false outer c rest)))
 
--- A comment, after its `#`.
-abbrev pub comment : List ℕ → Token
-comment [] = token Comment 1
-comment (c ∷ rest) =
+-- ---- Characters outside ASCII
+
+unfoldable pub is_comment : Kind → Bool
+is_comment Comment = true
+is_comment other = false
+
+-- A comment whose text isn't valid UTF-8 is an error instead, of the same length. `text` starts
+-- where the token does.
+unfoldable pub checked : Token → List ℕ → Token
+checked t text = cond (is_comment t.kind && not (valid_text (take t.length text))) (token ErrorInvalidUTF8 t.length) t
+
+-- ---- Comments, continued
+
+-- A comment's extent, after its `#`.
+unfoldable pub comment_extent : List ℕ → Token
+comment_extent [] = token Comment 1
+comment_extent (c ∷ rest) =
     cond (eqb c 61)
       (longer (longer (block_rest true 0 c rest)))
       (token Comment (suc (line_rest (c ∷ rest))))
 
+-- A comment, after its `#`.
+abbrev pub comment : List ℕ → Token
+comment rest = checked (comment_extent rest) (35 ∷ rest)
+
 -- ---- Words
 
 -- How many more bytes an identifier takes. A `!` before a `=` isn't one of them: `a!=b` is `a != b`.
+abbrev pub continues_identifier : ℕ → List ℕ → Bool
+continues_identifier c rest = char_at is_identifier_point c rest && not (eqb c 33 && starts_with 61 rest)
+
 abbrev pub identifier_rest : List ℕ → ℕ
-identifier_rest [] = 0
-identifier_rest (c ∷ rest) =
-    cond (is_identifier_continue c && not (eqb c 33 && starts_with 61 rest))
-      (suc (identifier_rest rest))
-      0
+identifier_rest text = run continues_identifier 0 text
 
 abbrev pub same : List ℕ → List ℕ → Bool
 same [] [] = true
@@ -135,6 +202,47 @@ words =
 abbrev pub word_kind : List ℕ → Kind
 word_kind text = lookup text words Identifier
 
+-- A word that starts with the byte `c`, which can start an identifier.
+abbrev pub word : ℕ → List ℕ → Token
+word c rest =
+    let w = (decode c rest).width in
+    let n = w + identifier_rest (drop (w - 1) rest) in
+    token (word_kind (take n (c ∷ rest))) n
+
+-- A character outside ASCII, in code, where `after` is what follows it. The order of the tests is
+-- Julia's: whitespace, then `−`, `÷` and `⊻` (which take a `=`), an identifier, an operator, and
+-- the errors.
+-- A character that starts no token: an error of its width.
+unfoldable pub non_ascii_error : ℕ → ℕ → Token
+non_ascii_error width p =
+    cond (uni.is_invisible p) (token ErrorInvisibleChar width)
+    (cond (uni.is_identifier p) (token ErrorIdentifierStart width)
+    (token ErrorUnknownCharacter width))
+
+-- An operator of one character, or else an error. `·` (U+00B7) and `·` (U+0387) are `⋅` (U+22C5).
+unfoldable pub non_ascii_symbol : ℕ → ℕ → Token
+non_ascii_symbol width p =
+    cond (uni.is_operator p) (token (UnicodeOperator p) width)
+    (cond (eqb p 183 || eqb p 903) (token (UnicodeOperator 8901) width)
+    (non_ascii_error width p))
+
+-- `−`, `÷` and `⊻`, which take a `=` after them.
+unfoldable pub with_equals : ℕ → Kind → List ℕ → Token
+with_equals width kind after = cond (starts_with 61 after) (token OpEq (suc width)) (token kind width)
+
+unfoldable pub non_ascii_char : Bool → ℕ → ℕ → List ℕ → Token
+non_ascii_char valid width p after =
+    cond (not valid) (token ErrorInvalidUTF8 width)
+    (cond (uni.is_space p) (extend width (whitespace_rest false 0 after))
+    (cond (eqb p 8722) (with_equals width Minus after)
+    (cond (eqb p 247 || eqb p 8891) (with_equals width (UnicodeOperator p) after)
+    (cond (uni.is_identifier_start p) (token Identifier (width + identifier_rest after))
+    (non_ascii_symbol width p)))))
+
+abbrev pub non_ascii : ℕ → List ℕ → Token
+non_ascii c rest =
+    let d = decode c rest in non_ascii_char d.valid d.width d.point (drop (d.width - 1) rest)
+
 -- ---- Numbers
 
 -- A byte that can start an operator which takes a dot before it, as `+` does in `.+`.
@@ -160,7 +268,11 @@ dots last kind = cond (after_at last) Identifier kind
 -- identifier, or one of ( [ { @ ` "
 abbrev pub juxtaposes : ℕ → Bool
 juxtaposes c =
-    is_identifier_start c || eqb c 40 || eqb c 91 || eqb c 123 || eqb c 64 || eqb c 96 || eqb c 34
+    is_identifier_start_point c || eqb c 40 || eqb c 91 || eqb c 123 || eqb c 64 || eqb c 96 || eqb c 34
+
+-- A character that can start an operator which takes a dot before it, in or out of ASCII.
+abbrev pub is_dotted_point : ℕ → Bool
+is_dotted_point p = cond (ltb p 128) (starts_dotted p) (uni.is_dotted_operator_start p)
 
 -- Whether the bytes begin with one that `p` holds of.
 abbrev pub begins : (ℕ → Bool) → List ℕ → Bool
@@ -190,23 +302,27 @@ digit_run digit (c ∷ rest) =
 
 -- How many bytes of digits and of bytes that can start an identifier follow.
 abbrev pub word_run : List ℕ → ℕ
-word_run [] = 0
-word_run (c ∷ rest) = cond (is_digit c || is_identifier_start c) (suc (word_run rest)) 0
+word_run text = run (char_at (λ p. is_digit p || is_identifier_start_point p)) 0 text
+
+-- Whether the bytes begin with the Unicode minus `−` (U+2212, the bytes E2 88 92).
+abbrev pub at_unicode_minus : List ℕ → Bool
+at_unicode_minus [] = false
+at_unicode_minus (c ∷ rest) = eqb c 226 && starts_with_two 136 146 rest
 
 -- Whether an exponent starts here: `e`, `E` or `f`, and then a digit or a sign.
 abbrev pub at_exponent : List ℕ → Bool
 at_exponent [] = false
 at_exponent (c ∷ rest) =
-    (eqb c 101 || eqb c 69 || eqb c 102) && begins (λ d. is_digit d || eqb d 43 || eqb d 45) rest
+    (eqb c 101 || eqb c 69 || eqb c 102) && (begins (λ d. is_digit d || eqb d 43 || eqb d 45) rest || at_unicode_minus rest)
 
 -- Whether a `.` is here that can't follow a number: one that no `.` or operator follows.
 abbrev pub at_stray_dot : List ℕ → Bool
 at_stray_dot [] = false
-at_stray_dot (c ∷ rest) = eqb c 46 && not (begins starts_dotted rest)
+at_stray_dot (c ∷ rest) = eqb c 46 && not (begins_char is_dotted_point rest)
 
--- One for a sign that is here, or else zero.
+-- How many bytes a sign that is here takes: `+`, `-` or `−`.
 abbrev pub sign : List ℕ → ℕ
-sign text = cond (begins (λ c. eqb c 43 || eqb c 45) text) 1 0
+sign text = cond (begins (λ c. eqb c 43 || eqb c 45) text) 1 (cond (at_unicode_minus text) 3 0)
 
 -- An exponent, at its letter: `e5`, `E-3`, `f0`. With `f` the number is a `Float32`.
 abbrev pub exponent : List ℕ → Token
@@ -226,14 +342,14 @@ fraction text =
     cond (begins (λ c. eqb c 95) text) (token ErrorInvalidNumericConstant 1)
     (cond (at_exponent after) (extend count (exponent after))
     (cond (at_stray_dot after) (token ErrorInvalidNumericConstant (suc count))
-    (cond (eqb count 0 && begins juxtaposes after) (token ErrorAmbiguousNumericDotMultiply 0)
+    (cond (eqb count 0 && begins_char juxtaposes after) (token ErrorAmbiguousNumericDotMultiply 0)
     (token Float count))))
 
 -- A number that ends in a word is an error that takes the word, as in `0b123` and `0xenomorph`.
 -- So is one with no digits.
 abbrev pub based : Kind → Bool → List ℕ → Token
 based kind had_digits after =
-    cond (not had_digits || begins (λ c. is_digit c || is_identifier_start c) after)
+    cond (not had_digits || begins_char (λ p. is_digit p || is_identifier_start_point p) after)
       (token ErrorInvalidNumericConstant (word_run after))
       (token kind 0)
 
@@ -276,7 +392,7 @@ number_rest from_dot lone_zero text =
     cond (begins (λ c. eqb c 46) text)
       (cond (begins (λ c. eqb c 46) (drop 1 text)) (token kind 0)
       (cond from_dot (token ErrorInvalidNumericConstant 1)
-      (cond (begins starts_dotted (drop 1 text)) (token ErrorAmbiguousNumericConstant 1)
+      (cond (begins_char is_dotted_point (drop 1 text)) (token ErrorAmbiguousNumericConstant 1)
       (longer (fraction (drop 1 text))))))
     (cond (at_exponent text) (exponent text)
     (cond (lone_zero && not from_dot) (prefixed text)
@@ -289,11 +405,6 @@ number c rest =
     extend (suc count) (number_rest (eqb c 46) (eqb c 48 && eqb count 0) (drop count rest))
 
 -- ---- Operators
-
--- Whether the bytes begin with `a` and then `b`.
-abbrev pub starts_with_two : ℕ → ℕ → List ℕ → Bool
-starts_with_two a b [] = false
-starts_with_two a b (c ∷ rest) = eqb c a && starts_with b rest
 
 -- * ** *=
 unfoldable pub star : List ℕ → Token
@@ -394,13 +505,14 @@ unfoldable pub dot : Option Kind → List ℕ → Token
 dot last rest =
     cond (starts_with_two 46 46 rest) (token (dots last DotDotDot) 3)
     (cond (starts_with 46 rest)
-      (cond (begins starts_dotted (drop 1 rest)) (token ErrorInvalidOperator 3) (token (dots last DotDot) 2))
+      (cond (begins_char is_dotted_point (drop 1 rest)) (token ErrorInvalidOperator (suc (suc (width_at (drop 1 rest)))))
+        (token (dots last DotDot) 2))
     (cond (begins is_digit rest) (number 46 rest) (token (dots last Dot) 1)))
 
 -- An operator or a delimiter that starts with the byte `c`, where `rest` follows it and `last` is
--- the kind of the token before it, if any.
-unfoldable pub operator : Option Kind → ℕ → List ℕ → Token
-operator last c rest =
+-- the kind of the token before it, if any. It takes no suffix yet.
+unfoldable pub operator_token : Option Kind → ℕ → List ℕ → Token
+operator_token last c rest =
     -- [ ] { } ( ) , ; @ ? ~
     cond (eqb c 91) (token LBracket 1)
     (cond (eqb c 93) (token RBracket 1)
@@ -430,8 +542,52 @@ operator last c rest =
     (cond (eqb c 45) (minus last rest)
     (cond (eqb c 46) (dot last rest)
     -- Bytes outside ASCII
-    (cond (leb 128 c) (token Unsupported 1)
+    (cond (leb 128 c) (non_ascii c rest)
     (token ErrorUnknownCharacter 1))))))))))))))))))))))))))))
+
+-- The operators that take a suffix, as in `+₁` and `≤′`: all of them but a few.
+unfoldable pub takes_suffix : Kind → Bool
+takes_suffix EqEq = true
+takes_suffix EqEqEq = true
+takes_suffix PairArrow = true
+takes_suffix NotEq = true
+takes_suffix NotEqEq = true
+takes_suffix Greater = true
+takes_suffix GreaterEq = true
+takes_suffix RShift = true
+takes_suffix URShift = true
+takes_suffix Less = true
+takes_suffix LessEq = true
+takes_suffix LPipe = true
+takes_suffix LShift = true
+takes_suffix LongLeftArrow = true
+takes_suffix LongLeftRightArrow = true
+takes_suffix Bar = true
+takes_suffix RPipe = true
+takes_suffix Amp = true
+takes_suffix Percent = true
+takes_suffix Slash = true
+takes_suffix SlashSlash = true
+takes_suffix Backslash = true
+takes_suffix Plus = true
+takes_suffix PlusPlus = true
+takes_suffix Minus = true
+takes_suffix LongArrow = true
+takes_suffix Star = true
+takes_suffix Caret = true
+takes_suffix ErrorStarStar = true
+takes_suffix ErrorInvalidOperator = true
+takes_suffix Prime = true
+takes_suffix (UnicodeOperator p) = not (uni.is_operator_without_suffix p)
+takes_suffix other = false
+
+-- The token, with the suffix that follows it if its kind takes one. `text` starts where it does.
+unfoldable pub with_suffix : Token → List ℕ → Token
+with_suffix t text =
+    cond (takes_suffix t.kind) (extend (run (char_at uni.is_operator_suffix) 0 (drop t.length text)) t) t
+
+abbrev pub operator : Option Kind → ℕ → List ℕ → Token
+operator last c rest = with_suffix (operator_token last c rest) (c ∷ rest)
 
 -- ---- Strings, characters and commands
 
@@ -521,9 +677,10 @@ backtick modes rest =
     step (cond triple (token TripleBacktick 3) (token Backtick 1)) (mode triple true 96 0 ∷ modes)
 
 -- A `'`, which is the adjoint operator after a value, and else opens a character.
-abbrev pub prime : Option Kind → List Mode → Step
-prime last modes =
-    step (token Prime 1) (cond (after_value last) modes (mode false true 39 0 ∷ modes))
+abbrev pub prime : Option Kind → List Mode → List ℕ → Step
+prime last modes rest =
+    cond (after_value last) (step (with_suffix (token Prime 1) (39 ∷ rest)) modes)
+      (step (token Prime 1) (mode false true 39 0 ∷ modes))
 
 -- Whether the literal's closing delimiter is here.
 unfoldable pub closes : Mode → List ℕ → Bool
@@ -598,12 +755,20 @@ never_in_identifier c =
 unfoldable pub interpolates_code : Option Kind → ℕ → Bool
 interpolates_code last c = after_dollar last && eqb c 40
 
-unfoldable pub interpolates_name : Option Kind → ℕ → Bool
-interpolates_name last c = after_dollar last && is_identifier_start c
+unfoldable pub interpolates_name : Option Kind → ℕ → List ℕ → Bool
+interpolates_name last c rest = after_dollar last && char_at is_identifier_start_point c rest
 
--- After an interpolated name, only an operator or a byte that no identifier has may follow.
-unfoldable pub ends_name_badly : Option Kind → ℕ → Bool
-ends_name_badly last c = after_identifier last && not (starts_operator c || never_in_identifier c)
+-- A character that is never part of an identifier, or that starts an operator. An invalid one
+-- never is part of one.
+unfoldable pub never_identifier_at : ℕ → List ℕ → Bool
+never_identifier_at c rest =
+    cond (ltb c 128) (never_in_identifier c)
+      (not (decode c rest).valid || uni.is_never_identifier (decode c rest).point
+       || uni.is_operator_start (decode c rest).point)
+
+-- After an interpolated name, only an operator or a character that no identifier has may follow.
+unfoldable pub ends_name_badly : Option Kind → ℕ → List ℕ → Bool
+ends_name_badly last c rest = after_identifier last && not (starts_operator c || never_identifier_at c rest)
 
 -- A `$` interpolates, except in raw text.
 unfoldable pub starts_interpolation : Mode → ℕ → Bool
@@ -617,30 +782,34 @@ continues_line m c rest = not m.raw && eqb c 92 && (starts_with 13 rest || start
 unfoldable pub is_quoted_prime : Option Kind → Mode → List ℕ → Bool
 is_quoted_prime last m rest = eqb m.delimiter 39 && after_prime last && starts_with 39 rest
 
+-- A chunk of a literal's text. Text that isn't valid UTF-8 makes it an error of the same length.
+abbrev pub chunk_token : Mode → ℕ → List ℕ → Token
+chunk_token m c rest =
+    let n = chunk m c rest in
+    token (cond (valid_text (take n (c ∷ rest))) (chunk_kind m) ErrorInvalidUTF8) n
+
 -- The first token of the text inside a literal `m`, which isn't in interpolated code.
 unfoldable pub inside : Option Kind → Mode → List Mode → ℕ → List ℕ → Step
 inside last m modes c rest =
     let here = m ∷ modes in
     cond (interpolates_code last c) (step (token LParen 1) (mode m.triple m.raw m.delimiter 1 ∷ modes))
-    (cond (interpolates_name last c)
-      (let n = suc (identifier_rest rest) in step (token (word_kind (take n (c ∷ rest))) n) here)
-    (cond (ends_name_badly last c) (step (token ErrorInvalidInterpolationTerminator 1) here)
+    (cond (interpolates_name last c rest) (step (word c rest) here)
+    (cond (ends_name_badly last c rest) (step (token ErrorInvalidInterpolationTerminator (decode c rest).width) here)
     (cond (starts_interpolation m c) (step (token Dollar 1) here)
     (cond (continues_line m c rest) (step (continuation rest) here)
     (cond (closes m (c ∷ rest))
       (cond (is_quoted_prime last m rest) (step (token Char 1) here)
         (step (token (closing_kind m) (cond m.triple 3 1)) modes))
-    (step (token (chunk_kind m) (chunk m c rest)) here))))))
+    (step (chunk_token m c rest) here))))))
 
 -- ---- A text
 
 -- The first token of code, which isn't inside a literal.
 abbrev pub first : Option Kind → ℕ → List ℕ → Token
 first last c rest =
-    cond (is_space c) (longer (whitespace_rest (eqb c 10) rest))
+    cond (is_space c) (longer (whitespace_rest (eqb c 10) 0 rest))
     (cond (eqb c 35) (comment rest)
-    (cond (is_identifier_start c)
-      (let n = suc (identifier_rest rest) in token (word_kind (take n (c ∷ rest))) n)
+    (cond (is_identifier_start c) (word c rest)
     (cond (is_digit c) (number c rest)
     (operator last c rest))))
 
@@ -649,7 +818,7 @@ unfoldable pub code : Option Kind → List Mode → ℕ → List ℕ → Step
 code last modes c rest =
     cond (eqb c 34) (quote last modes rest)
     (cond (eqb c 96) (backtick modes rest)
-    (cond (eqb c 39) (prime last modes)
+    (cond (eqb c 39) (prime last modes rest)
     (step (first last c rest) modes)))
 
 -- The first token of a text that isn't empty. `last` is the kind of the token before it, and
