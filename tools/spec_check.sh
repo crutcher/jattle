@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks crates/syntax's specs and lemmas with AnTT alone, without the Rattle compiler.
 #
-#   tools/spec_check.sh [--no-cache] [--allow-holes]
+#   tools/spec_check.sh [--no-cache] [--allow-holes]      (SPEC_PROJECT=DIR sets up DIR in place of build/specdev)
 #
 # It copies them into a standalone AnTT project under build/specdev, with a stand-in for the types
 # that Rattle generates from the crate (`Rattle.syntax.types`), made from `enum Kind` in
@@ -11,7 +11,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 rattle=${RATTLE:-$root/../rattle}
 antt=$rattle/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt
-project=$root/build/specdev
+project=${SPEC_PROJECT:-$root/build/specdev}
 crate=$root/crates/syntax
 
 rm -rf "$project/src"
