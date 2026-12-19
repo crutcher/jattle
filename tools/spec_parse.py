@@ -122,7 +122,8 @@ DIAG = re.compile(r"first = (\d+); stop = (\d+); warning = std\.Bool\.(\w+); mes
 
 def spec_parse(sources):
     """The spec's (green text, diagnostics) for each source."""
-    lines = ["from Rattle.syntax.specs.Parse use parse_all, nodes", "from Rattle.syntax.specs.Stream use Diagnostic",
+    lines = ["from Rattle.syntax.specs.Parse use parse_all", "from Rattle.syntax.specs.Stream use Diagnostic",
+             "from Rattle.syntax.specs.Validate use validate",
              "from Rattle.syntax.types use", "    token-Token as Token, token-Kind as Kind, tree-Node as Node, " + ", ".join(KINDS),
              "from Prim.Native.Nat use ℕ", "from std.List use List, [], ◌∷◌, reverse", "",
              "tok : Kind → ℕ → Token", "tok k n = record { kind = k; length = n }", ""]
@@ -133,7 +134,7 @@ def spec_parse(sources):
         src = ", ".join(str(b) for b in source)
         lines += [f"p{i} : List Node × List Diagnostic",
                   f"p{i} = let s = parse_all {fuel} " + (f"[ {src} ]" if source else "[]") + " "
-                  + (f"[ {items} ]" if toks else "[]") + " in (nodes s, reverse s.diagnostics)", ""]
+                  + (f"[ {items} ]" if toks else "[]") + " in validate s", ""]
     open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
     env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
     results = []
