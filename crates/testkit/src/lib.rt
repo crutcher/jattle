@@ -1,0 +1,199 @@
+//! What the testing libraries share: a channel for reports, a recorder of failures, and a seeded
+//! generator of random numbers. See docs/design/testing.md.
+
+#![targets("x86_64-linux")]
+
+use std::io;
+
+/// Writes `bytes` to standard error, for a report that a test makes. False if a write fails.
+pub fn report(bytes: &[u8]) -> bool
+    always io { ⊤ }
+{
+    let mut waiting: &[u8] = bytes;
+    while waiting.len() > 0 {
+        match io::write(2, waiting) {
+            Ok(count) => {
+                if count == 0 {
+                    return false;
+                }
+                waiting = waiting.split_at(count).1;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// A message, built in pieces.
+#[derive(Drop)]
+pub struct Text {
+    bytes: Vec<u8>,
+}
+
+impl Text {
+    pub fn new() -> Text {
+        Text { bytes: Vec::new() }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    pub fn push_text(&mut self, other: &Text) {
+        self.bytes.extend_from_slice(&other.bytes);
+    }
+
+    pub fn push_byte(&mut self, byte: u8) {
+        self.bytes.push(byte);
+    }
+
+    /// `n` in decimal.
+    pub fn push_decimal(&mut self, n: u64) {
+        let mut digits: Vec<u8> = Vec::new();
+        let mut left = n;
+        loop {
+            digits.push(b'0' + (left % 10) as u8);
+            left /= 10;
+            if left == 0 {
+                break;
+            }
+        }
+        while let Some(d) = digits.pop() {
+            self.bytes.push(d);
+        }
+    }
+
+    /// `n` in hex, with no leading zeros.
+    pub fn push_hex(&mut self, n: u64) {
+        let mut started = false;
+        let mut shift: u32 = 64;
+        while shift > 0 {
+            shift -= 4;
+            let d = ((n >> shift) & 15) as u8;
+            if d != 0 || started || shift == 0 {
+                self.bytes.push(if d < 10 { b'0' + d } else { b'a' + d - 10 });
+                started = true;
+            }
+        }
+    }
+
+    /// Writes the message to standard error. False if a write fails.
+    pub fn report(&self) -> bool
+        always io { ⊤ }
+    {
+        report(&self.bytes)
+    }
+}
+
+/// The failures of a test. It can't be dropped: `finish` gives the test's exit status, so a test
+/// that records a failure can't forget to fail.
+pub struct Recorder {
+    failures: u64,
+}
+
+impl Recorder {
+    pub fn new() -> Recorder {
+        Recorder { failures: 0 }
+    }
+
+    /// Reports a failure, and remembers it.
+    pub fn fail(&mut self, message: &Text)
+        always io { ⊤ }
+    {
+        message.report();
+        report(b"\n");
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    pub fn failures(&self) -> u64 {
+        self.failures
+    }
+
+    /// The exit status of the test: 0 if nothing failed, and 1 if something did.
+    pub fn finish(self) -> u8 {
+        let Recorder { failures } = self;
+        if failures == 0 {
+            return 0;
+        }
+        1
+    }
+}
+
+/// A seeded generator of random numbers (splitmix64). The same seed gives the same numbers.
+#[derive(Clone, Copy)]
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng { state: seed }
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    /// A number from 0 to `n - 1`, or 0 if `n` is 0. It is nearly uniform, which is enough for tests.
+    pub fn below(&mut self, n: u64) -> u64
+        ensures { 0 < n → result < n }
+    {
+        let x = self.next();
+        if n == 0 {
+            return 0;
+        }
+        x % n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{report, Recorder, Rng, Text};
+
+    #[test]
+    fn prints()
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        assert!(report(b"testkit: a report from a test\n"));
+    }
+
+    #[test]
+    fn formats_numbers()
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut text = Text::new();
+        text.push(b"testkit: ");
+        text.push_decimal(1234567890);
+        text.push_byte(b' ');
+        text.push_hex(0xdeadbeef);
+        text.push_byte(b' ');
+        text.push_hex(0);
+        text.push_byte(b'\n');
+        assert!(text.report());
+    }
+
+    #[test]
+    fn records_nothing() -> u8 {
+        let recorder = Recorder::new();
+        recorder.finish()
+    }
+
+    #[test]
+    fn is_reproducible() {
+        let mut a = Rng::new(7);
+        let mut b = Rng::new(7);
+        let mut i = 0;
+        while i < 100 {
+            assert!(a.next() == b.next());
+            assert!(a.below(10) < 10);
+            b.below(10);
+            i += 1;
+        }
+    }
+}

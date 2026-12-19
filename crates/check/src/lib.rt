@@ -1,0 +1,405 @@
+//! Property-based testing, in the style of Hypothesis: a test case is a stream of choices, from
+//! which generators draw their values, and a failing case is shrunk by shrinking its stream. So no
+//! generator needs a shrinker of its own, and a shrunk case is always one its generators can make.
+//! See docs/design/testing.md.
+//!
+//! ```
+//! struct AddsBack;
+//! impl Property for AddsBack {
+//!     fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+//!         let a = edgy_u64(c);
+//!         ...
+//!     }
+//! }
+//!
+//! #[test]
+//! fn adds_back() -> u8 requires io { [] ≡ io.old } always io { ⊤ } {
+//!     let mut recorder = Recorder::new();
+//!     check(b"adds_back", &AddsBack, Config::new(), &mut recorder);
+//!     recorder.finish()
+//! }
+//! ```
+
+#![targets("x86_64-linux")]
+
+use testkit::{Recorder, Rng, Text};
+
+/// How many choices a case may make. Past it, every draw gives 0, which ends any generator that
+/// draws `more` before each element.
+const LIMIT: usize = 8192;
+
+/// The stream of choices of one test case: drawn at random, or replayed from a stream given.
+#[derive(Drop)]
+pub struct Choices {
+    given: Vec<u64>,
+    made: Vec<u64>,
+    replay: bool,
+    rng: Rng,
+}
+
+impl Choices {
+    /// Choices drawn at random from `seed`.
+    pub fn random(seed: u64) -> Choices {
+        Choices { given: Vec::new(), made: Vec::new(), replay: false, rng: Rng::new(seed) }
+    }
+
+    /// Choices replayed from `given`. A draw takes the next one, made no larger than its bound, and
+    /// past the end it gives 0.
+    pub fn replaying(given: Vec<u64>) -> Choices {
+        Choices { given, made: Vec::new(), replay: true, rng: Rng::new(0) }
+    }
+
+    /// A number from 0 to `max`.
+    pub fn draw(&mut self, max: u64) -> u64
+        ensures { result ≤ max }
+    {
+        let i = self.made.len();
+        let mut value: u64 = 0;
+        if i < LIMIT {
+            if self.replay {
+                if i < self.given.len() {
+                    value = self.given[i];
+                    if value > max {
+                        value = max;
+                    }
+                }
+            } else if max == u64::MAX {
+                value = self.rng.next();
+            } else {
+                value = self.rng.below(max + 1);
+            }
+        }
+        self.made.push(value);
+        value
+    }
+
+    /// The choices made so far.
+    pub fn made(&self) -> Vec<u64> {
+        self.made.clone()
+    }
+}
+
+// ---- Generators
+
+/// A number from `low` to `high` (or `low`, if `high` is less).
+pub fn word(c: &mut Choices, low: u64, high: u64) -> u64 {
+    if high <= low {
+        c.draw(0);
+        return low;
+    }
+    low + c.draw(high - low)
+}
+
+pub fn boolean(c: &mut Choices) -> bool {
+    c.draw(1) == 1
+}
+
+/// Whether a sequence goes on, about `1 - 1/(average + 1)` of the time. A sequence that draws this
+/// before each element shrinks by deleting elements, since a 0 here ends it.
+pub fn more(c: &mut Choices, average: u64) -> bool {
+    c.draw(average) != 0
+}
+
+/// Edge values of a word, the simplest first.
+const EDGES: [u64; 10] = [
+    0,
+    1,
+    2,
+    0xffff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000,
+    0x7fff_ffff_ffff_ffff,
+    0x1_0000_0000,
+    0xffff_ffff,
+    0xffff_ffff_ffff_fffe,
+    10,
+];
+
+/// Any word, an edge value about half the time.
+pub fn edgy_u64(c: &mut Choices) -> u64 {
+    let pick = c.draw(19);
+    if pick < 10 {
+        return EDGES[pick as usize];
+    }
+    c.draw(u64::MAX)
+}
+
+/// Bytes, about `average` of them, biased to ASCII.
+pub fn bytes(c: &mut Choices, average: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < LIMIT && more(c, average) {
+        let ascii = c.draw(3) != 0;
+        let b = if ascii { c.draw(127) } else { c.draw(255) };
+        out.push((b & 255) as u8);
+    }
+    out
+}
+
+// ---- Properties and the runner
+
+/// A property of generated values.
+pub trait Property {
+    /// Whether the property holds for the values drawn from `c`. On a failure it may say why in
+    /// `why`, such as the values it drew, which the report prints for the shrunk case.
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool;
+}
+
+/// How a property is checked.
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub cases: u64,
+    pub seed: u64,
+}
+
+impl Config {
+    pub fn new() -> Config {
+        Config { cases: 200, seed: 1 }
+    }
+}
+
+/// The stream of a case, if it fails. It is the prefix that the property drew.
+fn fails<P: Property>(p: &P, stream: &[u64]) -> Option<Vec<u64>> {
+    let mut given: Vec<u64> = Vec::new();
+    given.extend_from_slice(stream);
+    let mut c = Choices::replaying(given);
+    let mut why = Text::new();
+    if p.holds(&mut c, &mut why) {
+        return None;
+    }
+    Some(c.made())
+}
+
+/// Whether `a` is simpler than `b`: shorter, or as long and smaller at the first choice that differs.
+fn simpler(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len();
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `stream` without `count` choices from `at`.
+fn without(stream: &[u64], at: usize, count: usize) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < stream.len() {
+        if i < at || i - at >= count {
+            out.push(stream[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `stream` with choice `at` set to `value`.
+fn with(stream: &[u64], at: usize, value: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    out.extend_from_slice(stream);
+    if at < out.len() {
+        out[at] = value;
+    }
+    out
+}
+
+/// The simplest failing stream that shrinking finds from `stream`, which fails.
+fn shrink<P: Property>(p: &P, stream: Vec<u64>) -> Vec<u64> {
+    let mut best = stream;
+    let mut rounds = 0;
+    let mut better = true;
+    while better && rounds < 100 {
+        better = false;
+        rounds += 1;
+        // Delete blocks of choices, the largest first.
+        let mut size = 8;
+        while size > 0 {
+            let mut at = 0;
+            while at < best.len() {
+                let tried = without(&best, at, size);
+                let mut kept = false;
+                if let Some(found) = fails(p, &tried) {
+                    if simpler(&found, &best) {
+                        best = found;
+                        better = true;
+                        kept = true;
+                    }
+                }
+                if !kept {
+                    at += 1;
+                }
+            }
+            size /= 2;
+        }
+        // Make each choice as small as it can be: 0 if that fails, or else the least value that
+        // fails, by halving the gap between one that passes and one that fails.
+        let mut at = 0;
+        while at < best.len() {
+            let v = best[at];
+            if v > 0 {
+                let mut passes: u64 = 0;
+                let mut failing: u64 = v;
+                if let Some(found) = fails(p, &with(&best, at, 0)) {
+                    if simpler(&found, &best) {
+                        best = found;
+                        better = true;
+                    }
+                    failing = 0;
+                }
+                while failing - passes > 1 {
+                    let mid = passes + (failing - passes) / 2;
+                    let mut kept = false;
+                    if let Some(found) = fails(p, &with(&best, at, mid)) {
+                        if simpler(&found, &best) {
+                            best = found;
+                            better = true;
+                            kept = true;
+                        }
+                    }
+                    if kept {
+                        failing = mid;
+                    } else {
+                        passes = mid;
+                    }
+                }
+            }
+            at += 1;
+        }
+    }
+    best
+}
+
+/// A shrunk failing case of `p` among `config.cases` generated ones, as its stream and the number of
+/// the case that first failed, or `None` if every case holds.
+pub fn falsify<P: Property>(p: &P, config: Config) -> Option<(Vec<u64>, u64)> {
+    let mut k: u64 = 0;
+    while k < config.cases {
+        let seed = config.seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(k);
+        let mut c = Choices::random(seed);
+        let mut why = Text::new();
+        if !p.holds(&mut c, &mut why) {
+            return Some((shrink(p, c.made()), k));
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Checks `p` on `config.cases` generated cases. On a failure, it reports the shrunk case with its
+/// seed and its stream, and records the failure.
+pub fn check<P: Property>(name: &[u8], p: &P, config: Config, recorder: &mut Recorder)
+    always io { ⊤ }
+{
+    if let Some((small, k)) = falsify(p, config) {
+        {
+            let mut again = Choices::replaying(small.clone());
+            let mut explained = Text::new();
+            p.holds(&mut again, &mut explained);
+            let mut message = Text::new();
+            message.push(b"property ");
+            message.push(name);
+            message.push(b" fails (seed ");
+            message.push_decimal(config.seed);
+            message.push(b", case ");
+            message.push_decimal(k);
+            message.push(b")\n  shrunk choices:");
+            let mut i = 0;
+            while i < small.len() {
+                message.push_byte(b' ');
+                message.push_hex(small[i]);
+                i += 1;
+            }
+            message.push(b"\n  ");
+            message.push_text(&explained);
+            recorder.fail(&message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bytes, check, falsify, word, Choices, Config, Property};
+    use testkit::{Recorder, Text};
+
+    /// Fails for words of 1000 or more.
+    struct Small;
+
+    impl Property for Small {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let x = word(c, 0, 1000000);
+            why.push(b"x = ");
+            why.push_decimal(x);
+            x < 1000
+        }
+    }
+
+    /// Fails for byte strings with a byte 0xff.
+    struct NoFf;
+
+    impl Property for NoFf {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let b = bytes(c, 8);
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == 0xff {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+
+    /// Always holds.
+    struct Holds;
+
+    impl Property for Holds {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            bytes(c, 4);
+            true
+        }
+    }
+
+    #[test]
+    fn shrinks_a_word_to_the_least_that_fails() {
+        let found = falsify(&Small, Config::new());
+        assert!(matches!(found, Some(_)));
+        if let Some((stream, _)) = found {
+            assert!(stream.len() == 1);
+            assert!(stream[0] == 1000);
+        }
+    }
+
+    #[test]
+    fn shrinks_bytes_to_one() {
+        let found = falsify(&NoFf, Config { cases: 2000, seed: 3 });
+        assert!(matches!(found, Some(_)));
+        if let Some((stream, _)) = found {
+            // one more byte, not ASCII, 0xff, and no more
+            assert!(stream.len() == 4);
+            assert!(stream[0] == 1 && stream[1] == 0 && stream[2] == 255 && stream[3] == 0);
+        }
+    }
+
+    #[test]
+    fn passes_what_holds() {
+        assert!(matches!(falsify(&Holds, Config::new()), None));
+    }
+
+    #[test]
+    fn reports_a_failure() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        check(b"small", &Small, Config::new(), &mut recorder);
+        // The report is printed. This test inverts the result, since the property is meant to fail.
+        if recorder.finish() == 1 {
+            return 0;
+        }
+        1
+    }
+}
