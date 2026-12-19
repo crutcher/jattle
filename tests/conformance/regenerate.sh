@@ -12,3 +12,7 @@ found=$(julia --startup-file=no -e 'print(VERSION)')
 for source in lex/*.jl; do
   julia --startup-file=no tools/tokens.jl "$source" > "${source%.jl}.tokens"
 done
+
+find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
+  julia --startup-file=no tools/tree.jl "$source" > "${source%.jl}.tree"
+done
