@@ -1,9 +1,10 @@
 -- The syntax tree: JuliaSyntax's lossless green tree, kept flat in postorder (src/tree.rt). Each
--- node comes after its children, and says how many it has and how many bytes it spans.
+-- node comes after its subtree's other nodes, and says how many they are and how many bytes it
+-- spans.
 --
 -- A list of nodes is well formed when it is exactly one tree: read in order, each leaf has no
--- children, each inner node has at least as many trees before it as it says, and its span is the
--- sum of theirs. Then every byte of the root's span belongs to exactly one leaf.
+-- descendants, and each inner node's descendants are whole trees just before it, whose spans add up
+-- to its own. Then every byte of the root's span belongs to exactly one leaf.
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
 from Rattle.syntax.types use tree-Node as Node
 from native.Bool use eqb, leb
@@ -11,32 +12,43 @@ from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
--- Takes `k` trees off the stack, whose spans add up to `room`, and gives what is left.
-abbrev pub take_children : ℕ → ℕ → List ℕ → Option (List ℕ)
-take_children zero room stack = cond (eqb room 0) (some stack) none
-take_children (suc k) room [] = none
-take_children (suc k) room (span ∷ rest) = cond (leb span room) (take_children k (room - span) rest) none
+-- A tree read so far: its span in bytes, and how many nodes it has.
+pub record Read : Type 0 where
+  pub span : ℕ
+  pub size : ℕ
 
--- A tree of `span` bytes on top of what is left, if anything is.
-abbrev pub on_top : ℕ → Option (List ℕ) → Option (List ℕ)
-on_top span none = none
-on_top span (some rest) = some (span ∷ rest)
+abbrev pub read : ℕ → ℕ → Read
+read span size = record { span = span; size = size }
 
--- One node, read with the spans of the trees before it on the stack, the latest first.
-abbrev pub push : Node → List ℕ → Option (List ℕ)
+-- Takes trees off the stack that have `count` nodes and `room` bytes between them, and gives what is
+-- left. `fuel` bounds the trees taken: one has at least one node, so `count` is enough.
+abbrev pub take_trees : ℕ → ℕ → ℕ → List Read → Option (List Read)
+take_trees zero count room stack = cond (eqb count 0 && eqb room 0) (some stack) none
+take_trees (suc fuel) count room [] = cond (eqb count 0 && eqb room 0) (some []) none
+take_trees (suc fuel) count room (t ∷ rest) =
+    cond (eqb count 0) (cond (eqb room 0) (some (t ∷ rest)) none)
+      (cond (leb t.size count && leb t.span room) (take_trees fuel (count - t.size) (room - t.span) rest) none)
+
+-- A tree on top of what is left, if anything is.
+abbrev pub on_top : Read → Option (List Read) → Option (List Read)
+on_top t none = none
+on_top t (some rest) = some (t ∷ rest)
+
+-- One node, read with the trees before it on the stack, the latest first.
+abbrev pub push : Node → List Read → Option (List Read)
 push n stack =
-    cond n.leaf (cond (eqb n.children 0) (some (n.span ∷ stack)) none)
-      (on_top n.span (take_children n.children n.span stack))
+    cond n.leaf (cond (eqb n.descendants 0) (some (read n.span 1 ∷ stack)) none)
+      (on_top (read n.span (suc n.descendants)) (take_trees n.descendants n.descendants n.span stack))
 
 -- Reads the rest of the nodes, if the stack is there.
-abbrev pub trees : List Node → Option (List ℕ) → Option (List ℕ)
+abbrev pub trees : List Node → Option (List Read) → Option (List Read)
 trees nodes none = none
 trees [] (some stack) = some stack
 trees (n ∷ rest) (some stack) = trees rest (push n stack)
 
--- Whether the nodes are exactly one tree, spanning `length` bytes.
-abbrev pub one_tree : Option (List ℕ) → ℕ → Bool
-one_tree (some (span ∷ [])) length = eqb span length
+-- Whether the nodes left exactly one tree, spanning `length` bytes.
+abbrev pub one_tree : Option (List Read) → ℕ → Bool
+one_tree (some (t ∷ [])) length = eqb t.span length
 one_tree other length = false
 
 -- Whether the nodes are one tree over a source of `length` bytes.

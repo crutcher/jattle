@@ -14,7 +14,7 @@ S = ROOT + "/build/specdev"
 ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
 
 def postorder(path):
-    """The nodes of a .green file in postorder, as (leaf, span, children)."""
+    """The nodes of a .green file in postorder, as (leaf, span, descendants)."""
     lines = [l for l in open(path, encoding="utf-8").read().split("\n") if l]
     out, i = [], 0
     def node():
@@ -24,22 +24,23 @@ def postorder(path):
         if len(fields) == 2:
             out.append((True, int(fields[1]), 0))
             return
+        start = len(out)
         for _ in range(int(fields[2])):
             node()
-        out.append((False, int(fields[1]), int(fields[2])))
+        out.append((False, int(fields[1]), len(out) - start))
     node()
     assert i == len(lines), path
     return out
 
 def term(nodes):
-    items = ", ".join(f"n {'true' if leaf else 'false'} {span} {children}" for leaf, span, children in nodes)
+    items = ", ".join(f"n {'true' if leaf else 'false'} {span} {descendants}" for leaf, span, descendants in nodes)
     return f"[ {items} ]"
 
 def main(paths):
     lines = ["from Rattle.syntax.specs.Tree use well_formed", "from Rattle.syntax.types use Block, tree-Node as Node",
              "from Prim.Native.Nat use ℕ", "from std.Bool use Bool, false, true", "from std.List use List, [], ◌∷◌", "",
              "n : Bool → ℕ → ℕ → Node",
-             "n leaf span children = record { head = Block; flags = 0; span = span; children = children; leaf = leaf }", ""]
+             "n leaf span descendants = record { head = Block; flags = 0; span = span; descendants = descendants; leaf = leaf }", ""]
     for k, path in enumerate(paths):
         size = os.path.getsize(path[:-len(".green")] + ".jl")
         lines += [f"t{k} : Bool", f"t{k} = well_formed {term(postorder(path))} {size}", ""]
