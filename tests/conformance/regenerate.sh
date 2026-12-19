@@ -23,4 +23,5 @@ done
 
 find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
   julia --startup-file=no tools/tree.jl "$source" > "${source%.jl}.tree"
+  julia --startup-file=no tools/green.jl "$source" > "${source%.jl}.green"
 done
