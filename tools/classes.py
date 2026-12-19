@@ -115,10 +115,11 @@ def main():
              "    " + ", ".join(h for h in variants_of(ROOT / "crates/syntax/src/tree.rt", "Head") if h != "Token"),
              "from text.TextBytes use bytes",
              "from native.Bool use eqb, ltb", "from std.Bool use ◌&&◌", "from std.Bool use Bool, false, true", "from std.List use List, [], ◌∷◌", ""]
-    lines += ["-- The UTF-8 encoding of a code point.", "abbrev pub utf8 : ℕ → List ℕ",
+    lines += ["-- The UTF-8 encoding of a code point. Past U+1FFFFF, which no character is, the first byte keeps",
+              "-- only the bits that fit, so that every byte is below 256.", "abbrev pub utf8 : ℕ → List ℕ",
               "utf8 p = cond (ltb p 128) [ p ] (cond (ltb p 2048) [ 192 + p / 64, 128 + p % 64 ]",
               "    (cond (ltb p 65536) [ 224 + p / 4096, 128 + p / 64 % 64, 128 + p % 64 ]",
-              "      [ 240 + p / 262144, 128 + p / 4096 % 64, 128 + p / 64 % 64, 128 + p % 64 ]))", ""]
+              "      [ 240 + p / 262144 % 8, 128 + p / 4096 % 64, 128 + p / 64 % 64, 128 + p % 64 ]))", ""]
     lines += ["-- The precedence of an operator outside ASCII.", "abbrev pub prec_of_point : ℕ → Prec",
               "prec_of_point p ="]
     expr = "NoPrec"
@@ -189,7 +190,8 @@ def main():
           "//! Julia 1.13.5: don't edit it by hand. A class is a list of kinds, and for `UnicodeOperator`, a",
           "//! table of ranges of code points, as the first and last code point of each.", "",
           "use crate::token::Kind;", "use crate::kinds::{code, member, point};", "use crate::unicode::in_ranges;", "",
-          "ghost { use Rattle.syntax.specs.Classes as spec };", "",
+          "ghost { use Rattle.syntax.specs.Classes as spec };",
+          "",
           "/// The precedence of an operator, from loosest to tightest, as JuliaSyntax groups them.",
           "#[derive(Clone, Copy)]", "pub enum Prec {", "    /// Not a binary operator", "    NoPrec,"]
     rt += [f"    {q}," for q in precs if q != "NoPrec"] + ["}", ""]
@@ -244,6 +246,29 @@ def main():
         else:
             rt += [f"    member(code(kind), &[{codes(ks)}])" if ks else "    false"]
         rt += ["}", ""]
+    rt += ["/// A message's bytes, from a literal.", "pub fn bytes_of(text: &[u8]) -> Vec<u8>", "    ensures { result ≡ text.now }", "{",
+           "    let mut out = Vec::new();", "    let mut i = 0;", "    while i < text.len() {", "        out.push(text[i]);",
+           "        i += 1;", "    }", "    out", "}", "",
+           "/// Two messages, one after the other.", "pub fn join(a: Vec<u8>, b: Vec<u8>) -> Vec<u8>", "    ensures { result ≡ a ++ b }", "{",
+           "    let mut out = a;", "    let mut i = 0;", "    while i < b.len() {", "        out.push(b[i]);", "        i += 1;", "    }", "    out", "}", "",
+           "/// The UTF-8 encoding of a code point.", "pub fn utf8_of(p: u32) -> Vec<u8>", "    ensures { result ≡ spec.utf8 p }", "{",
+           "    let mut out = Vec::new();",
+           "    if p < 128 {", "        out.push(p as u8);",
+           "    } else if p < 2048 {", "        out.push((192 + p / 64) as u8);", "        out.push((128 + p % 64) as u8);",
+           "    } else if p < 65536 {", "        out.push((224 + p / 4096) as u8);", "        out.push((128 + p / 64 % 64) as u8);", "        out.push((128 + p % 64) as u8);",
+           "    } else {", "        out.push((240 + p / 262144 % 8) as u8);", "        out.push((128 + p / 4096 % 64) as u8);", "        out.push((128 + p / 64 % 64) as u8);", "        out.push((128 + p % 64) as u8);",
+           "    }", "    out", "}", "",
+           "/// The text of a kind, as JuliaSyntax's `untokenize` gives it, for messages.", "pub fn kind_text(kind: Kind) -> Vec<u8>",
+           "    ensures { result ≡ spec.kind_text kind }", "{", "    match kind {"]
+    for pat, k in zip(kind_patterns, all_kinds):
+        if k == "UnicodeOperator":
+            rt.append("        Kind::UnicodeOperator(p) => utf8_of(p),")
+        elif k in texts:
+            lit = texts[k].encode()
+            rt.append(f"        Kind::{k} => bytes_of(&[{', '.join(str(b) for b in lit)}]),")
+        else:
+            rt.append(f"        Kind::{k} => Vec::new(),")
+    rt += ["    }", "}", ""]
     (ROOT / "crates/syntax/src/classes.rt").write_text("\n".join(rt))
     (ROOT / "crates/syntax/lemmas/Classes.antt").write_text("\n".join(lem))
     print({g: len(prec_points[g]) for g in GROUPS}, {c: (len(members[c]), len(points[c])) for c in CLASSES})
