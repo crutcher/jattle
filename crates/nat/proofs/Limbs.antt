@@ -1,0 +1,212 @@
+-- Facts about the value of a list of limbs, on top of those in Rattle's core library.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Limbs use AreLimbs, limb_weight, value_below
+from Rattle.nat.specs use Trimmed, value
+from RattleGenerated.Prelude use eqb, Bool, List, [], cond, false, true, ◌++◌, ◌∷◌, ◌⊎◌, inl, inr
+from native.Bits use two-pow-pos
+from native.Decide use le_ind
+from native.Nat use le-mul_of_pos_right, mul-le-mul_right, mul-pos
+from native.Numerals use add-one
+from native.List use
+    drop, elements, ext_get_or, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length, lengths, replicate, take
+from std.Option use some
+from std.Path use ap, refl, ◌≡◌
+
+-- ---- From Rattle's core library (`proofs/Numbers/Floats/Limbs.antt`), which other libraries can't import
+
+pub limb_weight-zero : limb_weight 0 ≡ 1
+unfolding limb_weight
+limb_weight-zero = refl
+
+pub value_below-zero : (xs : List ℕ) → value_below xs 0 ≡ 0
+unfolding value_below
+value_below-zero _ = refl
+
+pub value_below-suc : (xs : List ℕ) (i : ℕ)
+    → value_below xs (i + 1) ≡ value_below xs i + get_or xs i 0 * limb_weight i
+unfolding value_below
+value_below-suc _ i = rw (add-one i)
+
+pub value_below_same : (xs ys : List ℕ) (n : ℕ)
+    → ((i : ℕ) → i < n → get_or xs i 0 ≡ get_or ys i 0)
+    → value_below xs n ≡ value_below ys n
+unfolding value_below
+value_below_same _ _ zero _ = refl
+value_below_same xs ys (suc n) agree =
+    rw (agree n (omega only), value_below_same xs ys n λ i inside. agree i (omega only inside))
+
+pub value_below_zeros : (xs : List ℕ) (n m : ℕ)
+    → ((i : ℕ) → n ≤ i → get_or xs i 0 ≡ 0)
+    → n ≤ m
+    → value_below xs m ≡ value_below xs n
+unfolding value_below
+value_below_zeros xs n m empty =
+    le_ind (λ i. value_below xs i ≡ value_below xs n) refl
+      (λ i past so_far. rw (empty i past) (omega only so_far)) m
+
+-- ---- Weights and values
+
+pub limb_weight-suc : (i : ℕ) → limb_weight (i + 1) ≡ limb_weight i * 2 ^ 64
+unfolding limb_weight
+limb_weight-suc i = grind (add-one i)
+
+pub weight-pos : (i : ℕ) → 0 < limb_weight i
+weight-pos zero = grind only (limb_weight-zero)
+weight-pos (suc i) = grind (limb_weight-suc i, weight-pos i, two-pow-pos 64, mul-pos (weight-pos i) (two-pow-pos 64))
+
+pub value-nil : value [] ≡ 0
+value-nil = value_below-zero []
+
+pub value-single : (x : ℕ) → value [ x ] ≡ x
+value-single x = grind (value_below-suc [ x ] 0, value_below-zero [ x ], limb_weight-zero)
+
+-- The limbs below the end keep their value when one is pushed.
+pub value_below-push : (xs : List ℕ) (v k : ℕ) → k ≤ length xs → value_below (xs ++ [ v ]) k ≡ value_below xs k
+value_below-push xs v k le = value_below_same (xs ++ [ v ]) xs k λ i lt. grind (elements, lengths)
+
+pub value-push : (xs : List ℕ) (v : ℕ) → value (xs ++ [ v ]) ≡ value xs + v * limb_weight (length xs)
+value-push xs v =
+    let len : length (xs ++ [ v ]) ≡ length xs + 1 = grind (lengths) in
+    let top : get_or (xs ++ [ v ]) (length xs) 0 ≡ v = grind (elements, lengths) in
+    grind only (len, top, value_below-suc (xs ++ [ v ]) (length xs), value_below-push xs v (length xs) (omega only))
+
+-- Limbs that are 0 at the top add nothing.
+pub value-take : (xs : List ℕ) (n : ℕ)
+    → n ≤ length xs → ((i : ℕ) → n ≤ i → get_or xs i 0 ≡ 0) → value (take n xs) ≡ value xs
+value-take xs n le zeros =
+    let len : length (take n xs) ≡ n = grind (lengths) in
+    let same : value_below (take n xs) n ≡ value_below xs n =
+      value_below_same (take n xs) xs n λ i lt. grind (elements, lengths) in
+    let up : value_below xs (length xs) ≡ value_below xs n = value_below_zeros xs n (length xs) zeros le in
+    grind only (len, same, up)
+
+-- A trimmed number is 0 just when it has no limbs.
+pub value-pos : (xs : List ℕ) → Trimmed xs → 0 < length xs → 0 < value xs
+value-pos xs trimmed nonempty =
+    let top : 0 < get_or xs (length xs - 1) 0 = trimmed nonempty in
+    let len : length xs ≡ (length xs - 1) + 1 = omega only (nonempty) in
+    let step = value_below-suc xs (length xs - 1) in
+    let w = weight-pos (length xs - 1) in
+    grind (len, step, w, top)
+
+-- One step of adding with a carry, scaled by the weight `w` of the limb.
+pub add-step : (vo va vb s x y w : ℕ) (cin cout : Bool)
+    → vo + cond cin w 0 ≡ va + vb
+    → s + cond cout (2 ^ 64) 0 ≡ x + y + cond cin 1 0
+    → vo + s * w + cond cout (w * 2 ^ 64) 0 ≡ (va + x * w) + (vb + y * w)
+add-step vo va vb s x y w true true before word = grind (ap (λ t. t * w) word)
+add-step vo va vb s x y w true false before word = grind (ap (λ t. t * w) word)
+add-step vo va vb s x y w false true before word = grind (ap (λ t. t * w) word)
+add-step vo va vb s x y w false false before word = grind (ap (λ t. t * w) word)
+
+pub value-zero-iff : (xs : List ℕ) → Trimmed xs → eqb (value xs) 0 ≡ eqb (length xs) 0
+value-zero-iff [] _ = grind (value-nil)
+value-zero-iff (x ∷ xs) trimmed = grind (value-pos (x ∷ xs) trimmed (omega only))
+
+-- Past the end, limbs are 0.
+pub value-ext : (xs : List ℕ) (n : ℕ) → length xs ≤ n → value_below xs n ≡ value xs
+value-ext xs n le = value_below_zeros xs (length xs) n (λ i past. grind (elements, lengths)) le
+
+-- ---- Comparing
+
+pub value_fits : (xs : List ℕ) (n : ℕ) → AreLimbs xs → value_below xs n < limb_weight n
+unfolding value_below limb_weight
+value_fits _ zero _ = omega only
+value_fits xs (suc n) fit =
+    omega only (value_fits xs n fit, mul-le-mul_right (limb_weight n) (fit n))
+
+-- Each item of a list of words is a limb.
+pub limbs-of-items : (xs : List ℕ) → ((i v : ℕ) → get_elem? xs i ≡ some v → v < 2 ^ 64) → AreLimbs xs
+limbs-of-items xs each i =
+    let cases : (i < length xs) ⊎ (length xs ≤ i) = omega only in
+    elim cases [
+      | inl inside ↦ each i (get_or xs i 0) (grind (elements, lengths, get_elem?-eq-get_or))
+      | inr past ↦ grind (elements, lengths, two-pow-pos 64)
+    ]
+
+pub weight-mono : (i j : ℕ) → i ≤ j → limb_weight i ≤ limb_weight j
+weight-mono i j le =
+    le_ind (λ k. limb_weight i ≤ limb_weight k) (omega only)
+      (λ k _ so_far. grind (limb_weight-suc k, le-mul_of_pos_right (limb_weight k) (two-pow-pos 64), so_far)) j le
+
+-- A trimmed number with more limbs is larger.
+pub shorter-less : (xs ys : List ℕ) → AreLimbs xs → Trimmed ys → length xs < length ys → value xs < value ys
+shorter-less xs ys fit trimmed shorter =
+    let top : 0 < get_or ys (length ys - 1) 0 = trimmed (omega only shorter) in
+    let len : length ys ≡ (length ys - 1) + 1 = omega only shorter in
+    let step = value_below-suc ys (length ys - 1) in
+    let below = value_fits xs (length xs) fit in
+    let mono = weight-mono (length xs) (length ys - 1) (omega only shorter) in
+    let w = mul-le-mul_right (limb_weight (length ys - 1)) top in
+    grind (len, step, below, mono, w)
+
+-- The top limb that differs decides.
+pub top-differs : (xs ys : List ℕ) (j n : ℕ)
+    → AreLimbs xs → j < n
+    → ((k : ℕ) → j < k → get_or xs k 0 ≡ get_or ys k 0)
+    → get_or xs j 0 < get_or ys j 0
+    → value_below xs n < value_below ys n
+top-differs xs ys j n fit inside same top =
+    let first : value_below xs (j + 1) < value_below ys (j + 1) =
+      grind (value_below-suc xs j, value_below-suc ys j, value_fits xs j fit, mul-le-mul_right (limb_weight j) top) in
+    le_ind (λ m. value_below xs m < value_below ys m) first
+      (λ m past so_far. grind (value_below-suc xs m, value_below-suc ys m, same m (omega only past), so_far)) n (omega only inside)
+
+-- ---- Subtracting and multiplying
+
+pub sub-step : (vo va vb d x y w : ℕ) (bin bout : Bool)
+    → vo + vb ≡ va + cond bin w 0
+    → d + y + cond bin 1 0 ≡ x + cond bout (2 ^ 64) 0
+    → (vo + d * w) + (vb + y * w) ≡ (va + x * w) + cond bout (w * 2 ^ 64) 0
+sub-step vo va vb d x y w true true before word = grind (ap (λ t. t * w) word)
+sub-step vo va vb d x y w true false before word = grind (ap (λ t. t * w) word)
+sub-step vo va vb d x y w false true before word = grind (ap (λ t. t * w) word)
+sub-step vo va vb d x y w false false before word = grind (ap (λ t. t * w) word)
+
+pub mul-step : (vo va c low high x f t w : ℕ)
+    → vo + c * w ≡ va * f + t
+    → low + high * 2 ^ 64 ≡ x * f + c
+    → (vo + low * w) + high * (w * 2 ^ 64) ≡ (va + x * w) * f + t
+mul-step vo va c low high x f t w before word = grind (ap (λ s. s * w) word)
+
+-- The value of a list whose first limb is given.
+pub value_below-cons : (x : ℕ) (ys : List ℕ) (n : ℕ) → value_below (x ∷ ys) (n + 1) ≡ x + 2 ^ 64 * value_below ys n
+value_below-cons x ys zero = grind (value_below-suc (x ∷ ys) 0, value_below-zero (x ∷ ys), value_below-zero ys, limb_weight-zero)
+value_below-cons x ys (suc n) =
+    grind (value_below-suc (x ∷ ys) (n + 1), value_below-suc ys n, value_below-cons x ys n, limb_weight-suc n, elements)
+
+pub value-cons : (x : ℕ) (ys : List ℕ) → value (x ∷ ys) ≡ x + 2 ^ 64 * value ys
+value-cons x ys = grind (value_below-cons x ys (length ys))
+
+-- Limbs of 0 below a number shift it up.
+pub value-shift : (k : ℕ) (xs : List ℕ) → value (replicate k 0 ++ xs) ≡ value xs * limb_weight k
+unfolding replicate
+value-shift zero xs = grind (limb_weight-zero)
+value-shift (suc k) xs = grind (value-cons 0 (replicate k 0 ++ xs), value-shift k xs, limb_weight-suc k)
+
+-- ---- Lists
+
+pub take-snoc : (xs : List ℕ) (i : ℕ) → i < length xs → take (i + 1) xs ≡ take i xs ++ [ get_or xs i 0 ]
+take-snoc xs i inside = ext_get_or 0 _ _ (grind (lengths, inside)) λ k _. grind (lengths, elements, inside)
+
+pub replicate-snoc : (k : ℕ) → replicate {A = ℕ} (k + 1) 0 ≡ replicate {A = ℕ} k 0 ++ [ 0 ]
+replicate-snoc k = ext_get_or 0 _ _ (grind (lengths)) λ j _. grind (lengths, elements)
+
+pub drop-step : (xs : List ℕ) (i x : ℕ) (rest : List ℕ)
+    → drop i xs ≡ x ∷ rest → (get_or xs i 0 ≡ x) × (drop (i + 1) xs ≡ rest) × (i < length xs)
+drop-step xs i x rest split =
+    let head : get_or (drop i xs) 0 0 ≡ x = grind (split) in
+    let len : length (drop i xs) ≡ length rest + 1 = grind (split) in
+    ( grind (elements, lengths, head)
+    , ext_get_or 0 _ _ (grind (lengths, len)) (λ k _. grind (elements, lengths, split, ap (λ l. get_or l (k + 1) 0) split))
+    , grind (lengths, len) )
+
+-- One limb of `a * f + t`, where `it` is what is left of `a`.
+pub mul-small-step : (vo w c low high x f t va : ℕ) (it rest : List ℕ)
+    → it ≡ x ∷ rest
+    → vo + w * (c + value it * f) ≡ va * f + t
+    → low + high * 2 ^ 64 ≡ x * f + c
+    → (vo + low * w) + (w * 2 ^ 64) * (high + value rest * f) ≡ va * f + t
+mul-small-step vo w c low high x f t va it rest split before word =
+    let v : value it ≡ x + 2 ^ 64 * value rest = grind (split, value-cons x rest) in
+    grind (before, v, ap (λ s. w * s) word)

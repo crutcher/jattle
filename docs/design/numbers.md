@@ -1,0 +1,39 @@
+# Numbers of any size: a survey of uses, and the design
+
+The epic is #99. This page lists every expected user of big numbers before the crates are built, so that each layer is designed for all of them and not just its first user. The surface comes from Julia 1.13.5's own wrappers: `Base.GMP.MPZ`, `Base.GMP.MPQ` and the `Base` functions with `BigFloat` methods.
+
+## Users
+
+| User | Needs |
+|---|---|
+| `BigInt` (#96): what `Base.GMP.MPZ` wraps | `add`, `sub`, `mul`, `neg` and their `_ui`/`_si` forms. Division in three roundings: `tdiv` (truncate), `fdiv` (floor), `cdiv` (ceiling), each as `_q`, `_r` or `_qr`. `mul_2exp` and `fdiv_q_2exp`, which are shifts. `and`, `ior`, `xor` and `com` on two's complement. `gcd`, `gcdext`, `lcm`, `invert`, `powm`, `pow_ui`, `sqrt`, `fac_ui`, `bin_ui`. `popcount`, `scan0`, `scan1`, `tstbit`, `setbit`. `sizeinbase`. `get_str`/`set_str` in bases 2 to 62. `get_d`/`set_d`. `cmp`, `cmp_si`, `cmp_ui`, `cmp_d`. `export` and limb access, which `hash` and `digits` use. |
+| `Rational{BigInt}` (`Base.GMP.MPQ`) | `gcd` and exact division to keep fractions canonical, plus `add`, `sub`, `mul`, `div` and `cmp`. |
+| `BigFloat` (#97) | **Mantissas:** shifts, `mul`, division with a remainder, an integer square root, the length in bits, trailing zeros, and rounding to a precision in each rounding mode (with guard and sticky bits). **Values:** exact conversion to and from `BigInt`, `Float64` and decimal text. **Later:** `exp`, `log`, the trigonometric functions, `pow`, `hypot`, `cbrt` and `fma`, all correctly rounded. |
+| Exact values of literals (#95) | Reading digits in bases 2, 8, 10 and 16, with `_` (`mul_small_add`). The length in bits, which decides `Int64`, `Int128` or `BigInt`. |
+| `validate_tokens` (#92) | `m · 10^e` and `m · 2^e` compared with bounds: powers, shifts and comparison. |
+| `Float64` and `Float32` (M4) | Correctly rounded conversion from a literal's exact `m × base^e`. That is the same rounding as `BigFloat`'s, at a precision of 53 or 24 bits. Printing the shortest text that reads back as the same float. |
+| `Int128` and `UInt128` (M4) | Rattle's native `u128`, so no big numbers. |
+| `hash`, `show` and `digits` | Limbs, and text in a base. |
+
+## Layers
+
+Each user sees only the outermost layer it needs. The shared parts underneath are internal.
+
+1. **`Nat`** (`crates/nat`, #94): naturals as trimmed `u64` limbs, with the model `ℕ`. It is the magnitude of all the others. Its surface is the union of the needs above, on magnitudes:
+   - **Arithmetic:** `add`, `sub`, `mul`, `mul_small_add`, `divrem`, `divrem_small`, `pow`, `isqrt` and `gcd`.
+   - **Bits:** `bit_length`, `shl`, `shr`, `test_bit`, `set_bit`, `popcount`, `trailing_zeros`, `low_bits` (mod `2^k`), and `and`, `or`, `xor` and `and_not`.
+   - **Comparison:** `less`, `equal`, and comparison with a word.
+   - **Conversion:** to and from `u64` and `u128`, and from limbs.
+   - **Text:** `to_digits` and `from_digits` in bases 2 to 62.
+   - **Rounding:** `round_to(n, p, mode)` keeps the top `p` bits under a rounding mode, and says how far it shifted and whether it was exact.
+2. **Shared internal parts of `Nat`**, which none of its users see:
+   - **Carry chains.** One proved pattern serves `add`, `sub`, `mul_small_add` and the shifts. Each walks limbs with a word of carry, and they share one set of lemmas on `value_below` (the limb lemmas in `proofs/Limbs.antt`, exported through `lemmas/` for the crates above).
+   - **`divrem_small`.** Text in a base and decimal conversion both use it.
+   - **`round_to`.** It serves `BigFloat`, conversion to `Float64` and `Float32`, the values of float literals, and `validate_tokens`.
+3. **`BigInt`** (`crates/bigint`, #96): a sign and a `Nat`, with the model `ℤ`. The three division roundings come from `Nat.divrem` and an adjustment. Two's complement bit operations come from the magnitude operations, through the identity `-x = !(x - 1)`.
+4. **`BigFloat`** (`crates/bigfloat`, #97): a sign, a `Nat` mantissa, an exponent, a precision and the special values. Every operation is the exact result passed through `round_to`.
+
+## Tooling, from the start
+
+- **Differential fuzzing** (T1, #100). One driver protocol serves every number crate: an operation per line, with operands in hex. The operations are generated from one table, which also gives the Julia expression for each one, so Julia's GMP and MPFR are the oracle. Generators favour edge cases, failures are shrunk, and each failure is kept as a regression test.
+- **Proof tooling.** A tool reads a crate's `.dev` output and prints, for each open goal, its facts by name and a skeleton answer with its imports. The limb lemmas form a library that the number crates share.

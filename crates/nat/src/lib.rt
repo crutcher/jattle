@@ -1,0 +1,227 @@
+//! Natural numbers of any size, as limbs of 64 bits, the lowest first.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+
+ghost { from native.List use get_or };
+ghost { from Rattle.core.specs.Numbers.Limbs use limb_weight };
+
+/// A natural number. Its top limb isn't 0, so each number has just one list of limbs.
+#[derive(Drop)]
+pub struct Nat {
+    limbs: Vec<u64>,
+    ghost trimmed: { specs.Trimmed limbs },
+}
+
+impl Model for Nat {
+    ghost Value = { ℕ };
+    ghost Nat = { λ limbs. specs.value limbs };
+}
+
+impl Nat {
+    pub fn zero() -> Nat
+        ensures { result ≡ 0 }
+    {
+        Nat { limbs: Vec::new() }
+    }
+
+    pub fn from_u64(x: u64) -> Nat
+        ensures { result ≡ x }
+    {
+        let mut limbs = Vec::new();
+        if x != 0 {
+            limbs.push(x);
+        }
+        Nat { limbs }
+    }
+
+    /// The number that `limbs` hold, the lowest first. Top limbs of 0 are dropped.
+    pub fn from_limbs(limbs: Vec<u64>) -> Nat
+        ensures { result ≡ specs.value limbs }
+    {
+        let mut limbs = limbs;
+        trim(&mut limbs);
+        Nat { limbs }
+    }
+
+    /// The limbs, the lowest first, with no top limb of 0.
+    pub fn to_limbs(&self) -> Vec<u64>
+        ensures value { specs.value result ≡ self.now }
+        ensures trimmed { specs.Trimmed result }
+    {
+        self.limbs.clone()
+    }
+
+    pub fn is_zero(&self) -> bool
+        ensures { result ≡ eqb self.now 0 }
+    {
+        self.limbs.len() == 0
+    }
+
+    pub fn less(&self, other: &Nat) -> bool
+        ensures { result ≡ ltb self.now other.now }
+    {
+        less_limbs(&self.limbs, &other.limbs)
+    }
+
+    pub fn equal(&self, other: &Nat) -> bool
+        ensures { result ≡ eqb self.now other.now }
+    {
+        !less_limbs(&self.limbs, &other.limbs) && !less_limbs(&other.limbs, &self.limbs)
+    }
+
+    /// `self - other`, which must not be negative.
+    pub fn sub(&self, other: &Nat) -> Nat
+        requires { other.now ≤ self.now }
+        ensures { result ≡ self.now - other.now }
+    {
+        Nat { limbs: sub_limbs(&self.limbs, &other.limbs) }
+    }
+
+    /// `self * factor + term`
+    pub fn mul_small_add(&self, factor: u64, term: u64) -> Nat
+        ensures { result ≡ self.now * factor + term }
+    {
+        Nat { limbs: mul_small_limbs(&self.limbs, factor, term) }
+    }
+
+    pub fn mul(&self, other: &Nat) -> Nat
+        ensures { result ≡ self.now * other.now }
+    {
+        Nat { limbs: mul_limbs(&self.limbs, &other.limbs) }
+    }
+
+    pub fn add(&self, other: &Nat) -> Nat
+        ensures { result ≡ self.now + other.now }
+    {
+        Nat { limbs: add_limbs(&self.limbs, &other.limbs) }
+    }
+}
+
+/// Limb `i`, or 0 past the end.
+fn limb(xs: &[u64], i: usize) -> u64
+    ensures { result ≡ get_or xs.now i 0 }
+{
+    if i < xs.len() {
+        return xs[i];
+    }
+    0
+}
+
+/// Drops the top limbs that are 0.
+fn trim(limbs: &mut Vec<u64>)
+    ensures value { specs.value limbs.new ≡ specs.value limbs.old }
+    ensures trimmed { specs.Trimmed limbs.new }
+{
+    let mut n = limbs.len();
+    while n > 0 && limbs[n - 1] == 0 {
+        n -= 1;
+    }
+    limbs.truncate(n);
+}
+
+fn add_limbs(a: &[u64], b: &[u64]) -> Vec<u64>
+    ensures value { specs.value result ≡ specs.value a.now + specs.value b.now }
+    ensures trimmed { specs.Trimmed result }
+{
+    let n = if a.len() < b.len() { b.len() } else { a.len() };
+    let mut out = Vec::new();
+    let mut carry = false;
+    let mut i = 0;
+    while i < n {
+        let (s, c) = limb(a, i).carrying_add(limb(b, i), carry);
+        out.push(s);
+        carry = c;
+        i += 1;
+    }
+    if carry {
+        out.push(1);
+    }
+    trim(&mut out);
+    out
+}
+
+fn less_limbs(a: &[u64], b: &[u64]) -> bool
+    requires { specs.Trimmed a.now × specs.Trimmed b.now }
+    ensures { result ≡ ltb (specs.value a.now) (specs.value b.now) }
+{
+    if a.len() != b.len() {
+        return a.len() < b.len();
+    }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    false
+}
+
+fn sub_limbs(a: &[u64], b: &[u64]) -> Vec<u64>
+    requires { specs.value b.now ≤ specs.value a.now }
+    ensures value { specs.value result ≡ specs.value a.now - specs.value b.now }
+    ensures trimmed { specs.Trimmed result }
+{
+    let n = if a.len() < b.len() { b.len() } else { a.len() };
+    let mut out = Vec::new();
+    let mut borrow = false;
+    let mut i = 0;
+    while i < n {
+        let (d, o) = limb(a, i).borrowing_sub(limb(b, i), borrow);
+        out.push(d);
+        borrow = o;
+        i += 1;
+    }
+    trim(&mut out);
+    out
+}
+
+/// `a * factor + term`
+fn mul_small_limbs(a: &[u64], factor: u64, term: u64) -> Vec<u64>
+    ensures value { specs.value result ≡ specs.value a.now * factor + term }
+    ensures trimmed { specs.Trimmed result }
+{
+    let mut out = Vec::new();
+    let mut carry = term;
+    for &x in a {
+        let (low, high) = x.carrying_mul(factor, carry);
+        out.push(low);
+        carry = high;
+    }
+    out.push(carry);
+    trim(&mut out);
+    out
+}
+
+/// `a` shifted up by `words` limbs, which multiplies it by `2^(64 words)`.
+fn shift_limbs(a: &[u64], words: usize) -> Vec<u64>
+    ensures { specs.value result ≡ specs.value a.now * limb_weight words }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < words {
+        out.push(0);
+        k += 1;
+    }
+    for &x in a {
+        out.push(x);
+    }
+    out
+}
+
+fn mul_limbs(a: &[u64], b: &[u64]) -> Vec<u64>
+    ensures value { specs.value result ≡ specs.value a.now * specs.value b.now }
+    ensures trimmed { specs.Trimmed result }
+{
+    let mut acc = Vec::new();
+    let mut j = 0;
+    while j < b.len() {
+        let row = shift_limbs(&mul_small_limbs(a, b[j], 0), j);
+        acc = add_limbs(&acc, &row);
+        j += 1;
+    }
+    acc
+}
