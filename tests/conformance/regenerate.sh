@@ -13,6 +13,14 @@ for source in lex/*.jl; do
   julia --startup-file=no tools/tokens.jl "$source" > "${source%.jl}.tokens"
 done
 
+# The expected tokens in fixed/ are written by hand: Julia gets them wrong (ADR 0001). Once Julia gives
+# them too, the bug is fixed upstream, and its case can be closed.
+for source in fixed/*.jl; do
+  if julia --startup-file=no tools/tokens.jl "$source" | cmp -s - "${source%.jl}.tokens"; then
+    echo "note: Julia $reference now agrees on $source: close its ADR 0001 case" >&2
+  fi
+done
+
 find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
   julia --startup-file=no tools/tree.jl "$source" > "${source%.jl}.tree"
 done

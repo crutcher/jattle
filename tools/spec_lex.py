@@ -80,11 +80,24 @@ def julia_tokens(texts):
     return [None if line == "CRASH" else [(a.split("\t")[0], int(a.split("\t")[1])) for a in line.split("\x1e") if a]
             for line in out.stdout.split("\n")[:len(texts)]]
 
+CLOSERS = {'"', '"""', '`', '```'}
+
+def prime_after_closer(tokens):
+    """Where Julia's tokens have a `'` right after a literal's closing delimiter: there its lexer opens
+    a character, and the spec has the adjoint operator instead (#47, ADR 0001 case 0002). In code a
+    delimiter is only followed directly by a `'` when it closes a literal."""
+    return next((i for i in range(1, len(tokens)) if tokens[i - 1][0] in CLOSERS and tokens[i][0] == "'"), None)
+
 def compare(texts):
-    bad = crashed = 0
+    bad = crashed = fixed = 0
     for text, mine, theirs in zip(texts, (binary_tokens if BINARY else spec_tokens)(texts), julia_tokens(texts)):
         if theirs is None:
             crashed += 1
+            continue
+        at = prime_after_closer(theirs)
+        if at is not None and mine[:at] == theirs[:at] and mine[at:at + 1] == [("'", 1)]:
+            # Set aside: the tokens agree up to the `'`, and the spec reads it as the adjoint.
+            fixed += 1
             continue
         if mine != theirs:
             bad += 1
@@ -92,7 +105,9 @@ def compare(texts):
             offset = sum(n for _, n in theirs[:at])
             print(f"DIFFERS at token {at}, byte {offset}: {bytes(text)[max(0, offset - 10):offset + 12]!r}")
             print("  spec :", mine[at:at + 3]); print("  julia:", theirs[at:at + 3])
-    print(f"{len(texts) - bad - crashed} of {len(texts) - crashed} agree" + (f", and Julia's lexer crashed on {crashed} more" if crashed else ""))
+    checked = len(texts) - crashed - fixed
+    print(f"{checked - bad} of {checked} agree" + (f", and Julia's lexer crashed on {crashed} more" if crashed else "")
+          + (f"; {fixed} more were set aside for a ' after a closing delimiter (#47), and agree up to it" if fixed else ""))
     return bad
 
 CHARS = r'''
