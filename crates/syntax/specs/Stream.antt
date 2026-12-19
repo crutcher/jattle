@@ -74,6 +74,19 @@ pub record Diagnostic : Type 0 where
   pub warning : Bool
   pub message : List ℕ
 
+-- What `parse_brackets` found: whether there were commas, whether the first item was a splat, the
+-- semicolons, the items, whether the caller wanted `parameters` nodes, and a trailing comma.
+pub record Brackets : Type 0 where
+  pub commas : Bool
+  pub splat : Bool
+  pub semis : ℕ
+  pub items : ℕ
+  pub needs : Bool
+  pub trailing : Bool
+
+abbrev pub no_brackets : Brackets
+no_brackets = record { commas = false; splat = false; semis = 0; items = 0; needs = false; trailing = false }
+
 -- The stream: the source, the tokens not yet read, whether the last one read was whitespace, the next byte, and
 -- the output and diagnostics so far, the latest first. `value` is what the last parse function to
 -- give one gave, as JuliaSyntax's `parse_Nary` gives whether it saw a delimiter.
@@ -86,10 +99,12 @@ pub record Stream : Type 0 where
   pub count : ℕ
   pub diagnostics : List Diagnostic
   pub value : ℕ
+  pub brackets : Brackets
 
 -- A stream over the tokens of a source, before anything is read.
 abbrev pub start : List ℕ → List Token → Stream
-start src tokens = record { src = src; rest = tokens; after_space = false; byte = 0; out = []; count = 0; diagnostics = []; value = 0 }
+start src tokens = record { src = src; rest = tokens; after_space = false; byte = 0; out = []; count = 0; diagnostics = []; value = 0;
+                          brackets = no_brackets }
 
 -- A place in the output: JuliaSyntax's `ParseStreamPosition`.
 pub record Mark : Type 0 where
@@ -126,9 +141,9 @@ peek_token n nl s = peek_in s.src n nl s.after_space s.byte s.rest
 abbrev pub peek : ℕ → Bool → Stream → Kind
 peek n nl s = (peek_token n nl s).kind
 
--- A leaf for a token, with its head and flags.
-abbrev pub leaf : Head → ℕ → ℕ → Node
-leaf head flags span = record { head = head; flags = flags; span = span; descendants = 0; leaf = true }
+-- A leaf for a token, with its head, flags, span and the lexer's kind.
+abbrev pub leaf : Head → ℕ → ℕ → Kind → Node
+leaf head flags span orig = record { head = head; flags = flags; span = span; descendants = 0; leaf = true; orig = orig }
 
 -- Appends a node to the output.
 abbrev pub put : Node → Stream → Stream
@@ -142,7 +157,7 @@ take flags remap t s =
     let f0 = cond (suffixed s.src s.byte t) (with_flag flags suffixed_flag) flags in
     let f = cond space (with_flag f0 trivia_flag) f0 in
     let k = cond space t.kind (remap_or remap t.kind) in
-    record (put (leaf (HeadToken k) f t.length) s) { rest = drop_one s.rest; after_space = space; byte = s.byte + t.length }
+    record (put (leaf (HeadToken k) f t.length t.kind) s) { rest = drop_one s.rest; after_space = space; byte = s.byte + t.length }
   where
     remap_or : Option Kind → Kind → Kind
     remap_or none k = k
@@ -185,7 +200,8 @@ diagnose first stop warning message s =
 -- JuliaSyntax's `emit`: a node over everything read since `mark`.
 abbrev pub emit : Mark → Head → ℕ → Stream → Stream
 emit mark head flags s =
-    put (record { head = head; flags = flags; span = s.byte - mark.byte; descendants = s.count - mark.count; leaf = false }) s
+    put (record { head = head; flags = flags; span = s.byte - mark.byte; descendants = s.count - mark.count;
+                  leaf = false; orig = EndMarker }) s
 
 -- `emit` with `error`: the node, and a diagnostic over its bytes.
 abbrev pub emit_error : Mark → Head → ℕ → List ℕ → Stream → Stream
@@ -193,7 +209,7 @@ emit_error mark head flags message s = emit mark head flags (diagnose mark.byte 
 
 -- JuliaSyntax's `bump_invisible`: an empty leaf.
 abbrev pub bump_invisible : Kind → ℕ → Stream → Stream
-bump_invisible k flags s = put (leaf (HeadToken k) flags 0) s
+bump_invisible k flags s = put (leaf (HeadToken k) flags 0 k) s
 
 -- `bump_invisible` with `error`: the leaf, and an empty diagnostic where it is.
 abbrev pub bump_invisible_error : Kind → ℕ → List ℕ → Stream → Stream
@@ -202,7 +218,7 @@ bump_invisible_error k flags message s = bump_invisible k flags (diagnose s.byte
 -- An invisible `error` node: `bump_invisible(ps, K"error", ...)`. JuliaSyntax's `error` kind is a
 -- head, not a token's kind, so it is written here.
 abbrev pub invisible_error : ℕ → List ℕ → Stream → Stream
-invisible_error flags message s = put (leaf Error flags 0) (diagnose s.byte s.byte false message s)
+invisible_error flags message s = put (leaf Error flags 0 EndMarker) (diagnose s.byte s.byte false message s)
 
 -- JuliaSyntax's `emit_diagnostic` at the next token, which skips line breaks to find it.
 abbrev pub diagnose_next : Bool → List ℕ → Stream → Stream
@@ -248,7 +264,7 @@ glue_two k s = elim s.rest [
   | [] ↦ s
   | a ∷ rest ↦ elim rest [
       | [] ↦ s
-      | b ∷ more ↦ record (put (leaf (HeadToken k) 0 (a.length + b.length)) s)
+      | b ∷ more ↦ record (put (leaf (HeadToken k) 0 (a.length + b.length) k) s)
                       { rest = more; after_space = is_whitespace b.kind; byte = s.byte + a.length + b.length }
     ]
 ]
@@ -258,6 +274,6 @@ glue_two k s = elim s.rest [
 abbrev pub split_last : Kind → ℕ → Head → ℕ → Stream → Stream
 split_last k1 f1 h2 f2 s = elim s.rest [
   | [] ↦ s
-  | t ∷ more ↦ record (put (leaf h2 f2 1) (put (leaf (HeadToken k1) f1 (t.length - 1)) s))
+  | t ∷ more ↦ record (put (leaf h2 f2 1 t.kind) (put (leaf (HeadToken k1) f1 (t.length - 1) t.kind) s))
                  { rest = more; after_space = false; byte = s.byte + t.length }
 ]

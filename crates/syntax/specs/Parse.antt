@@ -19,13 +19,13 @@ from Rattle.syntax.types use
     EndMarker, Eq, ErrorInvalidOperator, ErrorStarStar, Float, Float32, Greater, HexInt, Identifier, Integer,
     KwAbstract, KwBaremodule, KwBegin, KwBreak, KwCatch, KwConst, KwContinue, KwDo, KwElse, KwElseif, KwEnd,
     KwExport, KwFinally, KwFor, KwFunction, KwGlobal, KwIf, KwImport, KwIn, KwIsa, KwLet, KwLocal, KwMacro,
-    KwModule, KwMutable, KwPrimitive, KwQuote, KwReturn, KwStruct, KwTry, KwType, KwUsing, KwVar, KwWhere,
+    KwModule, KwMutable, KwOuter, KwPrimitive, KwQuote, KwReturn, KwStruct, KwTry, KwType, KwUsing, KwVar, KwWhere,
     KwWhile, LBrace, LBracket, LParen, LPipe, Less, Minus, NewlineWs, Not, OctInt, OpEq, Plus, PlusPlus,
     Prime, Question, Quote, RBrace, RBracket, RPipe, RParen, Semicolon, Star, Subtype, Supertype, Tilde,
     TripleQuote, Backtick, TripleBacktick, LongArrow,
     UnicodeOperator, token-Kind as Kind, token-Token as Token
 from Rattle.syntax.types use
-    Block, Call, CharLit, Comparison, Dotcall, DotAndAnd, DotEq, DotOpEq, DotOrOr, Error, Juxtapose, Parens, StringLit,
+    Block, Call, CharLit, Comparison, Curly, Dotcall, Filter, Generator, Iteration, Parameters, DotAndAnd, DotEq, DotOpEq, DotOrOr, Error, Juxtapose, Parens, StringLit,
     Tombstone, Toplevel, Tuple, tree-Head as Head, tree-Node as Node, Token as HeadToken
 from Rattle.syntax.types use
     classes-Prec as Prec, Arrow as PArrow, Assignment, Bitshift, Colon as PColon, Comparison as PComparison,
@@ -67,6 +67,13 @@ infix_flag = 8
 abbrev pub prefix_op_flag : ℕ
 prefix_op_flag = 16
 
+abbrev pub postfix_op_flag : ℕ
+postfix_op_flag = 24
+
+-- `PARENS_FLAG`, of `tuple`, `block` and `macrocall`
+abbrev pub parens_flag : ℕ
+parens_flag = 256
+
 abbrev pub short_form_function_flag : ℕ
 short_form_function_flag = 256
 
@@ -91,6 +98,30 @@ abbrev pub op_test : OpTest → Kind → Bool
 op_test (ByPrec p) k = same_prec (prec k) p
 op_test PipeGtOp k = same k RPipe
 op_test PipeLtOp k = same k LPipe
+
+-- Whose rule `parse_brackets` applies: JuliaSyntax passes it an `after_parse` function.
+pub data After : Type 0 where
+  -- `parse_call_arglist` and `parse_vect`: always `parameters`
+  AfterCall : After
+  AfterVect : After
+  -- `parse_paren`, with `has_unary_prefix` and whether a `;` came first
+  AfterParen : Bool → Bool → After
+  -- `parse_unary` before `(`, with whether a `;` came first
+  AfterUnary : Bool → After
+
+-- `parse_brackets`'s state: its closer, rule and `generator_is_last`, the places of the `parameters`
+-- so far, where the current one began, and its counts.
+pub record BracketsState : Type 0 where
+  pub closer : Kind
+  pub after : After
+  pub gen_last : Bool
+  pub params : List ℕ
+  pub param_start : Option Mark
+  pub items : ℕ
+  pub semis : ℕ
+  pub commas : Bool
+  pub splat : Bool
+  pub trailing : Bool
 
 -- The parse functions that `run` dispatches on.
 pub data Which : Type 0 where
@@ -156,6 +187,20 @@ pub data Which : Type 0 where
   CallChain : Mark → Bool → Which
   -- `parse_atom`, with `check_identifiers` and `has_unary_prefix`
   Atom : Bool → Bool → Which
+  -- `parse_brackets`, with its closer, rule and `generator_is_last`, and its loop
+  BracketsOf : Kind → After → Bool → Which
+  BracketsLoop : BracketsState → Which
+  -- `parse_call_arglist`, with its closer
+  CallArglist : Kind → Which
+  -- `parse_generator`, with its mark
+  Generator : Mark → Which
+  IterationSpecs : Which
+  IterationSpecsLoop : Mark → Which
+  IterationSpec : Which
+  -- `parse_paren`, with `check_identifiers` and `has_unary_prefix`
+  Paren : Bool → Bool → Which
+  -- `parse_call_chain`'s loop, with `maybe_strmac` and the last identifier's place and kind
+  CallChainLoop : Mark → Bool → ℕ → Kind → Which
   -- What later layers of #17 will parse: reserved words, and brackets, strings and macros in atoms
   Resword : Which
   AtomLater : Which
@@ -790,7 +835,282 @@ parse_juxtapose_loop go mark n ctx s =
                   (invisible_error trivia_flag (bytes "cannot juxtapose string literal") s) s in
        go (JuxtaposeLoop mark (suc n)) ctx (cond (is_radical_op k) (go Unary ctx s1) (go Factor ctx s1)))
 
--- `parse_unary`. Prefix calls with brackets, `+(a, b)`, wait for brackets (#17).
+-- ---- Brackets, calls and parentheses
+
+-- `bump_disallowed_space`
+abbrev pub bump_disallowed_space : Ctx → Stream → Stream
+bump_disallowed_space ctx s =
+    cond (peek_t 1 ctx s).space (bump_trivia_error trivia_flag false (bytes "whitespace is not allowed here") s) s
+
+-- `bump_closing_token(ps, closing_kind, hint)`
+abbrev pub bump_closing_token : Kind → List ℕ → Ctx → Stream → Stream
+bump_closing_token closing hint ctx s =
+    cond (same (peek_k ctx s) closing) (bump_c trivia_flag ctx (bump_trivia true s))
+      (let mark = position s in
+       let s1 = diagnose_between mark mark false (bytes "Expected `" ++ kind_text closing ++ bytes "`" ++ hint) s in
+       let s2 = emit mark Error trivia_flag (skip (length s1.rest) s1) in
+       cond (same (peek_k ctx s2) closing) (bump_c trivia_flag ctx s2) s2)
+  where
+    skip : ℕ → Stream → Stream
+    skip zero s = s
+    skip (suc f) s =
+        let k = peek_k ctx s in
+        cond (is_closing_token ctx k && not (same k Comma || same k Semicolon)) s (skip f (bump_c 0 ctx s))
+
+-- `recover(is_closer, ps, flags, mark, error)`
+abbrev pub recover : (Kind → Bool) → ℕ → Mark → List ℕ → Ctx → Stream → Stream
+recover is_closer flags mark message ctx s = emit_error mark Error flags message (skip (suc (length s.rest)) s)
+  where
+    skip : ℕ → Stream → Stream
+    skip zero s = s
+    skip (suc f) s =
+        let k = peek_k ctx s in
+        cond (same k EndMarker) (invisible_error trivia_flag (bytes "premature end of input") s)
+          (cond (is_closer k) s (skip f (bump_c 0 ctx s)))
+
+-- The context of `parse_brackets` and `parse_paren`.
+abbrev pub bracket_ctx : Ctx → Ctx
+bracket_ctx ctx = record ctx { range_colon_enabled = true; space_sensitive = false; where_enabled = true;
+                               whitespace_newline = true }
+
+-- `with_space_sensitive`
+abbrev pub space_sensitive : Ctx → Ctx
+space_sensitive ctx = record ctx { space_sensitive = true; whitespace_newline = false }
+
+-- `TRAILING_COMMA_FLAG` if the brackets ended in a comma: their `delim_flags`.
+abbrev pub delim_flags : Stream → ℕ
+delim_flags s = cond s.brackets.trailing 512 0
+
+-- The callers' rules, which decide `needs_parameters` (and so whether parentheses are a tuple, or a
+-- call's arguments) from what the brackets held, before the closer.
+abbrev pub after_rule : After → Bool → Bool → ℕ → ℕ → Stream → Bool
+after_rule AfterCall commas splat semis items s = true
+after_rule AfterVect commas splat semis items s = true
+after_rule (AfterParen has initial_semi) commas splat semis items s =
+    commas || (splat && leb 1 semis) || (initial_semi && (eqb semis 1 || leb 1 items)) ||
+      (same (peek 2 true s) Arrow && not (behind_is (λ h. same_head h (HeadToken KwWhere)) s) && not has)
+after_rule (AfterUnary initial_semi) commas splat semis items s =
+    commas || splat || (initial_semi && leb 1 items) || (initial_semi && eqb semis 1) ||
+      (eqb semis 0 && eqb items 0)
+
+-- The end of `parse_brackets`: the last `parameters`, the caller's rule, and the closer.
+abbrev pub brackets_end : Go → BracketsState → Ctx → Stream → Stream
+brackets_end go st ctx s =
+    let s1 : Stream = elim st.param_start [
+          | none ↦ s
+          | some m ↦ cond (eqb m.count s.count && eqb m.byte s.byte) s (emit m Tombstone 0 s) ] in
+    let params : List ℕ = elim st.param_start [
+          | none ↦ st.params
+          | some m ↦ cond (eqb m.count s.count && eqb m.byte s.byte) st.params (s1.count ∷ st.params) ] in
+    let needs = after_rule st.after st.commas st.splat st.semis st.items s1 in
+    let s2 = cond needs (reset_all params s1) s1 in
+    let s3 = bump_closing_token st.closer (bytes " or `,`") ctx s2 in
+    record s3 { brackets = record { commas = st.commas; splat = st.splat; semis = st.semis; items = st.items;
+                                    needs = needs; trailing = st.trailing } }
+  where
+    reset_all : List ℕ → Stream → Stream
+    reset_all [] s = s
+    reset_all (p ∷ rest) s = reset_all rest (reset_at p (λ m. record m { head = Parameters }) s)
+
+-- `parse_brackets`'s loop.
+abbrev pub parse_brackets_loop : Go → BracketsState → Ctx → Stream → Stream
+parse_brackets_loop go st ctx s =
+    let k = peek_k ctx s in
+    cond (same k st.closer) (brackets_end go st ctx s)
+      (cond (same k Semicolon)
+         (let s1 : Stream = elim st.param_start [ | none ↦ s | some m ↦ emit m Tombstone 0 s ] in
+          let params : List ℕ = elim st.param_start [ | none ↦ st.params | some m ↦ s1.count ∷ st.params ] in
+          let start = position s1 in
+          go (BracketsLoop (record st { params = params; param_start = some start; semis = suc st.semis }))
+            ctx (bump_trivia true (bump_c trivia_flag ctx s1)))
+         (cond (is_closing_token ctx k) (brackets_end go (record st { trailing = false }) ctx s)
+            (let mark = position s in
+             let s1 = go EqStar ctx s in
+             let items = suc st.items in
+             let splat = cond (eqb items 1) (behind_is (λ h. same_head h (HeadToken DotDotDot)) s1) st.splat in
+             let st1 = record st { trailing = false; items = items; splat = splat } in
+             let k1 = peek 1 true s1 in
+             cond (same k1 KwFor)
+               (let s2 = go (Generator mark) ctx s1 in
+                cond st.gen_last (brackets_end go st1 ctx s2) (after_item go st1 (peek 1 true s2) ctx s2))
+               (after_item go st1 k1 ctx s1))))
+  where
+    after_item : Go → BracketsState → Kind → Ctx → Stream → Stream
+    after_item go st k ctx s =
+        cond (same k Comma)
+          (go (BracketsLoop (record st { commas = true; trailing = true })) ctx (bump_c trivia_flag ctx s))
+          (cond (same k Semicolon || same k st.closer) (go (BracketsLoop st) ctx s) (brackets_end go st ctx s))
+
+-- `parse_brackets(ps, closing_kind, generator_is_last)`
+abbrev pub parse_brackets : Go → Kind → After → Bool → Ctx → Stream → Stream
+parse_brackets go closer after gen_last ctx s =
+    go (BracketsLoop (record { closer = closer; after = after; gen_last = gen_last; params = [];
+                               param_start = none; items = 0; semis = 0; commas = false; splat = false;
+                               trailing = false }))
+      (bracket_ctx ctx) s
+
+-- `parse_call_arglist(ps, closer)`
+abbrev pub parse_call_arglist : Go → Kind → Ctx → Stream → Stream
+parse_call_arglist go closer ctx s = go (BracketsOf closer AfterCall false) (record ctx { for_generator = true }) s
+
+-- `parse_generator`'s loop
+abbrev pub parse_generator : Go → Mark → Ctx → Stream → Stream
+parse_generator go mark ctx s =
+    let t = peek_t 1 ctx s in
+    cond (not (same t.kind KwFor)) (emit mark Generator 0 s)
+      (let s1 = cond t.space s (invisible_error trivia_flag (bytes "Expected space before `for` in generator") s) in
+       let s2 = bump_c trivia_flag ctx s1 in
+       let iter_mark = position s2 in
+       let s3 = go IterationSpecs ctx s2 in
+       go (Generator mark) ctx
+         (cond (same (peek_k ctx s3) KwIf) (emit iter_mark Filter 0 (go Cond ctx (bump_c trivia_flag ctx s3))) s3))
+
+-- `parse_iteration_specs`
+abbrev pub parse_iteration_specs : Go → Ctx → Stream → Stream
+parse_iteration_specs go ctx s = go (IterationSpecsLoop (position s)) ctx s
+
+-- `parse_comma_separated(ps, parse_iteration_spec)`, then the `iteration` node
+abbrev pub parse_iteration_specs_loop : Go → Mark → Ctx → Stream → Stream
+parse_iteration_specs_loop go mark ctx s0 =
+    let s = go IterationSpec ctx s0 in
+    cond (same (peek_k ctx s) Comma) (go (IterationSpecsLoop mark) ctx (bump_c trivia_flag ctx s))
+      (emit mark Iteration 0 s)
+
+-- `peek_skip_newline_in_gen`
+abbrev pub peek_skip_newline_in_gen : Ctx → Stream → Kind
+peek_skip_newline_in_gen ctx s =
+    let k = peek_k ctx s in cond (ctx.for_generator && same k NewlineWs) (peek_k2 ctx s) k
+
+-- `=`, `in` or `∈`
+abbrev pub is_iteration_op : Kind → Bool
+is_iteration_op k = same k Eq || same k KwIn || same k (UnicodeOperator 8712)
+
+-- `parse_iteration_spec`
+abbrev pub parse_iteration_spec : Go → Ctx → Stream → Stream
+parse_iteration_spec go ctx s0 =
+    let mark = position s0 in
+    let s = go PipeLt (space_sensitive ctx) s0 in
+    let outer : Bool = elim (node_at (behind_at true s.count s) s) [ | none ↦ false | some n ↦ n.leaf && same n.orig KwOuter ] in
+    let s1 = cond (outer && not (is_iteration_op (peek_skip_newline_in_gen ctx s)))
+               (emit mark (HeadToken KwOuter) 0
+                  (go PipeLt ctx (reset_at s.count (λ m. record m { head = HeadToken KwOuter; flags = trivia_flag }) s)))
+               s in
+    let s2 = cond (is_iteration_op (peek_skip_newline_in_gen ctx s1)) (go PipeLt ctx (bump_c trivia_flag ctx s1))
+               (recover (λ k. same k Comma || same k NewlineWs || is_closing_token ctx k) 0 (position s1)
+                  (bytes "invalid iteration spec: expected one of `=` `in` or `∈`") ctx s1) in
+    emit mark (HeadToken KwIn) 0 s2
+
+-- `parse_paren(ps, check_identifiers, has_unary_prefix)`
+abbrev pub parse_paren : Go → Bool → Bool → Ctx → Stream → Stream
+parse_paren go check has ctx0 s0 =
+    let ctx = bracket_ctx ctx0 in
+    let mark = position s0 in
+    let s = bump_c trivia_flag ctx s0 in
+    let d = peek_dotted false ctx s in
+    let k = d.t.kind in
+    cond (same k RParen) (emit mark Tuple parens_flag (bump_c trivia_flag ctx s))
+      (cond (is_syntactic_operator k)
+         (emit mark Parens 0 (bump_closing_token RParen [] ctx (go (Atom check false) ctx s)))
+         (cond (not check && same k ColonColon && same (peek 2 true s) RParen)
+            (emit mark Parens 0 (bump trivia_flag true (bump_c 0 ctx s)))
+            (let initial_semi = same (peek_k ctx s) Semicolon in
+             let s1 = go (BracketsOf RParen (AfterParen has initial_semi) true) ctx s in
+             cond s1.brackets.needs (emit mark Tuple (parens_flag + delim_flags s1) s1)
+               (cond (leb 1 s1.brackets.semis) (emit mark Block parens_flag s1) (emit mark Parens 0 s1)))))
+
+-- `parse_unary` with a unary operator before `(`: a prefix call `+(a, b)`, or the operator applied
+-- to parentheses `+(a)`.
+abbrev pub parse_unary_paren : Go → Mark → Dotted → Ahead → Ctx → Stream → Stream
+parse_unary_paren go mark d t2 ctx s =
+    let op_k = d.t.kind in
+    let s1 = bump_dotted d.dot 0 true (some Identifier) ctx s in
+    let op_pos = s1.count in
+    let ws_mark = position s1 in
+    let s2 = cond t2.space (emit ws_mark Tombstone 0 (bump_trivia true s1)) s1 in
+    let ws_error_pos = s2.count in
+    let ws_mark_end = position s2 in
+    let mark_before_paren = position s2 in
+    let s3 = bump_c trivia_flag ctx s2 in
+    let initial_semi = same (peek 1 true s3) Semicolon in
+    let s4 = go (BracketsOf RParen (AfterUnary initial_semi) true) ctx s3 in
+    cond s4.brackets.needs
+      (let s5 = cond t2.space
+                  (diagnose_between ws_mark ws_mark_end false
+                     (bytes "whitespace not allowed between prefix function call and argument list")
+                     (reset_at ws_error_pos (λ m. record m { head = Error }) s4))
+                  s4 in
+       let s6 = cond (is_type_operator op_k d.dot)
+                  (reset_at op_pos (λ m. record m { flags = trivia_flag; head = HeadToken op_k })
+                     (emit mark (HeadToken op_k) (delim_flags s5) s5))
+                  (emit mark Call (delim_flags s5) s5) in
+       go (FactorWith mark) ctx (go (CallChain mark false) ctx s6))
+      (let s5 = cond (leb 1 s4.brackets.semis) (emit mark_before_paren Block parens_flag s4)
+                  (emit mark_before_paren Parens 0 s4) in
+       let s6 = go (FactorWith mark_before_paren) ctx (go (CallChain mark_before_paren false) ctx s5) in
+       cond (is_type_operator op_k d.dot)
+         (reset_at op_pos (λ m. record m { flags = trivia_flag; head = HeadToken op_k })
+            (emit mark (HeadToken op_k) prefix_op_flag s6))
+         (cond d.dot (reset_at op_pos (λ m. record m { head = Tombstone }) (emit mark Dotcall prefix_op_flag s6))
+            (emit mark Call prefix_op_flag s6)))
+
+-- The lexer's kind of the leaf at a place, or `EndMarker`.
+abbrev pub orig_at : ℕ → Stream → Kind
+orig_at at s = elim (node_at at s) [ | none ↦ EndMarker | some n ↦ cond n.leaf n.orig EndMarker ]
+
+-- `parse_call_chain`: calls, indexing, field access, `'` and curly braces after an atom. Macro calls,
+-- string macros, indexing and `do` come with later layers (#17).
+abbrev pub parse_call_chain : Go → Mark → Bool → Ctx → Stream → Stream
+parse_call_chain go mark is_macrocall ctx s =
+    cond (behind_is (on_token is_number) s && same (peek_k ctx s) LParen) s
+      (let at = behind_at true s.count s in
+       go (CallChainLoop mark true at (orig_at at s)) ctx s)
+
+-- `parse_call_chain`'s loop, with `maybe_strmac` and the last identifier's place and kind.
+abbrev pub parse_call_chain_loop : Go → Mark → Bool → ℕ → Kind → Ctx → Stream → Stream
+parse_call_chain_loop go mark strmac last_at last_orig ctx s =
+    let t = peek_t 1 ctx s in
+    let k = t.kind in
+    let again = λ (s : Stream). go (CallChainLoop mark false last_at last_orig) ctx s in
+    cond (ctx.space_sensitive && t.space &&
+            (same k LParen || same k LBracket || same k LBrace || is_string_delim k || same k Backtick ||
+               same k TripleBacktick)) s
+      (cond (same k LParen)
+         (let s1 = go (CallArglist RParen) ctx (bump_c trivia_flag ctx (bump_disallowed_space ctx s)) in
+          again (emit mark Call (delim_flags s1) s1))
+      (cond (same k Dot)
+         (let k2 = peek_k2 ctx s in
+          cond (is_operator k2 && not (is_word_operator k2) && not (same k2 Colon) && not (same k2 Dollar) &&
+                  not (same k2 Prime) && not (same k2 Question)) s
+            (let s1 = bump_disallowed_space ctx s in
+             let emark = position s1 in
+             let s2 = bump_c trivia_flag ctx s1 in
+             let k3 = peek_k ctx s2 in
+             cond (same k3 LParen)
+               (let s3 = go (CallArglist RParen) ctx (bump_c trivia_flag ctx (bump_disallowed_space ctx s2)) in
+                again (emit mark Dotcall (delim_flags s3) s3))
+             (cond (same k3 Colon)
+               (let m = position s2 in
+                let s3 = go (Atom false false) ctx (bump_disallowed_space ctx (bump_c trivia_flag ctx s2)) in
+                again (emit mark (HeadToken Dot) 0 (emit m (HeadToken KwQuote) 256 s3)))
+             (cond (same k3 Dollar)
+               (let m = position s2 in
+                let s3 = go (Atom true false) ctx (bump_c trivia_flag ctx s2) in
+                go (CallChainLoop mark false last_at Dollar) ctx
+                  (emit mark (HeadToken Dot) 0 (emit m (HeadToken Dollar) 0 s3)))
+             (cond (same k3 At) s2
+             (cond (same k3 Prime)
+               (let s3 = emit_error emark Error 0 (bytes "the .' operator for transpose is discontinued") (bump_id 0 ctx s2) in
+                again (emit mark Dotcall postfix_op_flag s3))
+               (let s3 = go (Atom false false) ctx s2 in
+                let at = behind_at true s3.count s3 in
+                go (CallChainLoop mark true at (orig_at at s3)) ctx (emit mark (HeadToken Dot) 0 s3))))))))
+      (cond (same k Prime && not t.space) (again (emit mark Call postfix_op_flag (bump_id 0 ctx s)))
+      (cond (same k LBrace)
+         (let s1 = go (CallArglist RBrace) ctx (bump_c trivia_flag ctx (bump_disallowed_space ctx s)) in
+          again (emit mark Curly (delim_flags s1) s1))
+         s))))
+
+-- `parse_unary`
 abbrev pub parse_unary : Go → Ctx → Stream → Stream
 parse_unary go ctx s0 =
     let mark = position s0 in
@@ -812,7 +1132,7 @@ parse_unary go ctx s0 =
             (go (FactorWith mark) ctx (glue k2 s)))
          (cond (is_closing_token ctx k2 || same k2 NewlineWs || same k2 Eq) (go (Atom true false) ctx s)
             (cond (same k2 LBrace || (not (is_unary_op op_t d.dot) && same k2 LParen)) (go Factor ctx s)
-               (cond (same k2 LParen) (go AtomLater ctx s)
+               (cond (same k2 LParen) (parse_unary_paren go mark d t2 ctx s)
                   (let s1 = cond (is_unary_op op_t d.dot) (bump_dotted d.dot 0 false (some Identifier) ctx s)
                               (emit_error mark Error 0 (bytes "not a unary operator")
                                  (bump_dotted d.dot 0 true (some Identifier) ctx s)) in
@@ -877,10 +1197,6 @@ parse_unary_prefix go has ctx s =
           emit mark (HeadToken k) (cond (same k ColonColon) prefix_op_flag 0) s2))
       (go (Atom true has) ctx s)
 
--- `parse_call_chain`: calls, indexing, field access and the like after an atom. Coming in #17.
-abbrev pub parse_call_chain : Go → Mark → Bool → Ctx → Stream → Stream
-parse_call_chain go mark is_macrocall ctx s = s
-
 -- `parse_atom`, with `check_identifiers`. Brackets, strings and macros wait for later layers (#17).
 abbrev pub parse_atom : Go → Bool → Bool → Ctx → Stream → Stream
 parse_atom go check has ctx s0 =
@@ -902,14 +1218,15 @@ parse_atom go check has ctx s0 =
       (cond (is_keyword k)
          (cond (same k KwVar && same (peek_t 2 ctx s).kind Quote && not (peek_t 2 ctx s).space) (go AtomLater ctx s)
             (cond (check && is_closing_token ctx k) (bump_error 0 (bytes "invalid identifier") ctx s) (bump_id 0 ctx s)))
-      (cond (same k LParen || same k LBracket || same k LBrace || same k At || is_string_delim k ||
+      (cond (same k LParen) (go (Paren check has) ctx s)
+      (cond (same k LBracket || same k LBrace || same k At || is_string_delim k ||
                same k Backtick || same k TripleBacktick) (go AtomLater ctx s)
       (cond (is_literal k) (bump_c 0 ctx s)
       (cond (is_closing_token ctx k)
          (invisible_error 0 []
             (diagnose_next false (cond (same k EndMarker) (bytes "premature end of input")
                                     (bytes "unexpected `" ++ kind_text k ++ bytes "`")) s))
-         (bump_error 0 (bytes "invalid syntax atom") ctx s)))))))))))))
+         (bump_error 0 (bytes "invalid syntax atom") ctx s))))))))))))))
   where
     operator_atom : Dotted → Kind → Mark → Stream → Stream
     operator_atom d k mark s =
@@ -998,6 +1315,15 @@ dispatch go (CallChain mark is_macrocall) ctx s = parse_call_chain go mark is_ma
 dispatch go (Atom check has) ctx s = parse_atom go check has ctx s
 dispatch go Resword ctx s = parse_resword go ctx s
 dispatch go AtomLater ctx s = parse_later go ctx s
+dispatch go (BracketsOf closer after gen_last) ctx s = parse_brackets go closer after gen_last ctx s
+dispatch go (BracketsLoop st) ctx s = parse_brackets_loop go st ctx s
+dispatch go (CallArglist closer) ctx s = parse_call_arglist go closer ctx s
+dispatch go (Generator mark) ctx s = parse_generator go mark ctx s
+dispatch go IterationSpecs ctx s = parse_iteration_specs go ctx s
+dispatch go (IterationSpecsLoop mark) ctx s = parse_iteration_specs_loop go mark ctx s
+dispatch go IterationSpec ctx s = parse_iteration_spec go ctx s
+dispatch go (Paren check has) ctx s = parse_paren go check has ctx s
+dispatch go (CallChainLoop mark strmac at orig) ctx s = parse_call_chain_loop go mark strmac at orig ctx s
 
 -- Runs a parse function with fuel. Out of fuel, it gives the stream as it is.
 abbrev pub run : ℕ → Which → Ctx → Stream → Stream
