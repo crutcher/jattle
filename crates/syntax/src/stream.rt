@@ -11,6 +11,8 @@ use crate::utf8::decode;
 ghost { use Rattle.syntax.specs.Stream as spec };
 ghost { use Rattle.syntax.specs.Model as m };
 ghost { from native.List use get_elem? };
+ghost { from std.List use List };
+ghost { from Rattle.syntax.types use token-Token as TokenValue };
 
 /// A problem found while parsing: the bytes from `first` up to `stop`, and what is wrong.
 #[derive(Drop)]
@@ -173,6 +175,7 @@ pub fn suffixed(src: &[u8], first: usize, t: Token) -> bool
 pub fn peek_token(n: usize, nl: bool, src: &[u8], tokens: &[Token], s: &State) -> Ahead
     requires { m.fits src.now tokens.now s.now }
     ensures { result ≡ spec.peek_token n nl (m.model src.now tokens.now s.now) }
+    ensures in_source { result.first + result.length ≤ length src.now }
 {
     let mut i = s.next;
     let mut k = n;
@@ -319,4 +322,222 @@ pub fn emit(mark: Mark, head: Head, flags: u16, src: &[u8], tokens: &[Token], s:
 {
     let n = Node { head, flags, span: s.byte.saturating_sub(mark.byte), descendants: s.out.len().saturating_sub(mark.count), leaf: false, orig: Kind::EndMarker };
     s.out.push(n);
+}
+
+/// A stream over the tokens of a source, before anything is read.
+pub fn start() -> State
+    ensures { (src : List ℕ) (tokens : List TokenValue) → m.model src tokens result ≡ spec.start src tokens }
+{
+    State {
+        next: 0, after_space: false, byte: 0, out: Vec::new(), diagnostics: Vec::new(), value: 0,
+        brackets: Brackets { commas: false, splat: false, semis: 0, items: 0, needs: false, trailing: false, parse_call: false },
+        sep: Sep { stop: true, dim: 0, semis: 0 },
+        cat: Cat { head: Head::Error, flags: 0, dim: 0 },
+        array_order: 0,
+    }
+}
+
+/// `emit` with `error`: the node, and a diagnostic over its bytes.
+pub fn emit_error(mark: Mark, head: Head, flags: u16, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.emit_error mark head flags message (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let byte = s.byte;
+    diagnose(mark.byte, byte, false, message, src, tokens, s);
+    emit(mark, head, flags, src, tokens, s);
+}
+
+/// JuliaSyntax's `bump_invisible`: an empty leaf.
+pub fn bump_invisible(k: Kind, flags: u16, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_invisible k flags (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    put(Node { head: Head::Token(k), flags, span: 0, descendants: 0, leaf: true, orig: k }, src, tokens, s);
+}
+
+/// `bump_invisible` with `error`: the leaf, and an empty diagnostic where it is.
+pub fn bump_invisible_error(k: Kind, flags: u16, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_invisible_error k flags message (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let byte = s.byte;
+    diagnose(byte, byte, false, message, src, tokens, s);
+    bump_invisible(k, flags, src, tokens, s);
+}
+
+/// An invisible `error` leaf, and its diagnostic.
+pub fn invisible_error(flags: u16, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.invisible_error flags message (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let byte = s.byte;
+    diagnose(byte, byte, false, message, src, tokens, s);
+    put(Node { head: Head::Error, flags, span: 0, descendants: 0, leaf: true, orig: Kind::EndMarker }, src, tokens, s);
+}
+
+/// An invisible `error` leaf with no message, and no diagnostic.
+pub fn quiet_error(flags: u16, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.quiet_error flags (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    put(Node { head: Head::Error, flags, span: 0, descendants: 0, leaf: true, orig: Kind::EndMarker }, src, tokens, s);
+}
+
+/// An empty leaf that isn't part of the tree.
+pub fn put_tombstone(src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.put_tombstone (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    put(Node { head: Head::Tombstone, flags: 0, span: 0, descendants: 0, leaf: true, orig: Kind::EndMarker }, src, tokens, s);
+}
+
+/// The `□` of `catch` with no variable.
+pub fn put_placeholder(src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.put_placeholder (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    put(Node { head: Head::Placeholder, flags: 0, span: 0, descendants: 0, leaf: true, orig: Kind::EndMarker }, src, tokens, s);
+}
+
+/// JuliaSyntax's `emit_diagnostic` at the next token, which skips line breaks to find it.
+pub fn diagnose_next(warning: bool, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.diagnose_next warning message (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let t = peek_token(1, true, src, tokens, s);
+    diagnose(t.first, t.first + t.length, warning, message, src, tokens, s);
+}
+
+/// `emit_diagnostic` from a mark to here.
+pub fn diagnose_since(mark: Mark, warning: bool, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.diagnose_since mark warning message (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let byte = s.byte;
+    diagnose(mark.byte, byte, warning, message, src, tokens, s);
+}
+
+/// `emit_diagnostic` between two marks.
+pub fn diagnose_between(from: Mark, to: Mark, warning: bool, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.diagnose_between from to warning message (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    diagnose(from.byte, to.byte, warning, message, src, tokens, s);
+}
+
+/// `emit_diagnostic` with `whitespace=true`: on the whitespace before the next token, or on the next
+/// token if there is none.
+pub fn diagnose_space(warning: bool, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.diagnose_space warning message (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let t = peek_token(1, true, src, tokens, s);
+    let byte = s.byte;
+    let stop = if byte == t.first { t.first + t.length } else { t.first };
+    diagnose(byte, stop, warning, message, src, tokens, s);
+}
+
+/// `reset_node!`: the node at a place, counting from 1 at the first, gets the head and flags given.
+pub fn reset_node(at: usize, head: Option<Head>, flags: Option<u16>, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.reset_node at head flags (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    if at >= 1 && at - 1 < s.out.len() {
+        let n = s.out[at - 1];
+        let h = match head { None => n.head, Some(x) => x };
+        let f = match flags { None => n.flags, Some(x) => x };
+        s.out[at - 1] = Node { head: h, flags: f, span: n.span, descendants: n.descendants, leaf: n.leaf, orig: n.orig };
+    }
+}
+
+/// The node at a place in the output, counting from 1 at the first.
+pub fn node_at(at: usize, src: &[u8], tokens: &[Token], s: &State) -> Option<Node>
+    ensures { result ≡ spec.node_at at (m.model src.now tokens.now s.now) }
+{
+    if at >= 1 && at - 1 < s.out.len() { Some(s.out[at - 1]) } else { None }
+}
+
+/// Whether a node is trivia.
+pub fn is_trivia(n: Node) -> bool
+    ensures { result ≡ spec.is_trivia n }
+{
+    n.flags % 2 == 1
+}
+
+/// JuliaSyntax's `bump_glue`: the next two tokens as one leaf of kind `k`.
+pub fn glue_two(k: Kind, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.glue_two k (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if s.next < tokens.len() && s.next + 1 < tokens.len() {
+        let a = tokens[s.next];
+        let b = tokens[s.next + 1];
+        s.out.push(Node { head: Head::Token(k), flags: 0, span: a.length + b.length, descendants: 0, leaf: true, orig: k });
+        s.next += 2;
+        s.after_space = is_whitespace(b.kind);
+        s.byte += a.length + b.length;
+    }
+}
+
+/// `bump_split` of the next token into all but its last byte, as `k1` with flags `f1`, and its last
+/// byte, as `h2` with flags `f2`.
+pub fn split_last(k1: Kind, f1: u16, h2: Head, f2: u16, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.split_last k1 f1 h2 f2 (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if s.next < tokens.len() {
+        let t = tokens[s.next];
+        s.out.push(Node { head: Head::Token(k1), flags: f1, span: t.length.saturating_sub(1), descendants: 0, leaf: true, orig: t.kind });
+        s.out.push(Node { head: h2, flags: f2, span: 1, descendants: 0, leaf: true, orig: t.kind });
+        s.next += 1;
+        s.after_space = false;
+        s.byte += t.length;
+    }
+}
+
+/// `bump_split` of the next token (`..` or `...`) into `n` single dots.
+pub fn split_into_dots(n: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.split_into_dots n (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if s.next < tokens.len() {
+        let t = tokens[s.next];
+        put_dots(n, src, tokens, s);
+        s.next += 1;
+        s.after_space = false;
+        s.byte += t.length;
+    }
+}
+
+/// `n` single dots in the output.
+pub fn put_dots(n: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.put_dots n (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let mut left = n;
+    while left > 0 {
+        put(Node { head: Head::Token(Kind::Dot), flags: 0, span: 1, descendants: 0, leaf: true, orig: Kind::Dot }, src, tokens, s);
+        left -= 1;
+    }
+}
+
+/// `...` as a `.` and `..`.
+pub fn split_dot_dotdot(src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.split_dot_dotdot (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    if s.next < tokens.len() {
+        let t = tokens[s.next];
+        s.out.push(Node { head: Head::Token(Kind::Dot), flags: 1, span: 1, descendants: 0, leaf: true, orig: Kind::Dot });
+        s.out.push(Node { head: Head::Token(Kind::DotDot), flags: 0, span: 2, descendants: 0, leaf: true, orig: t.kind });
+        s.next += 1;
+        s.after_space = false;
+        s.byte += t.length;
+    }
 }

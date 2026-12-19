@@ -10,7 +10,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.syntax.specs.Stream use
     Stream, bump, bump_as, bump_invisible, bump_invisible_error, bump_trivia, diagnose_between,
     diagnose, diagnose_next, diagnose_since, diagnose_space, emit, emit_error, give, glue_two, invisible_error, is_trivia, node_at, peek,
-    peek_token, position, put_placeholder, put_tombstone, quiet_error, split_dot_dotdot, split_into_dots, reset_at, same, split_last, start, trivia_flag, with_flag
+    peek_token, position, put_placeholder, put_tombstone, quiet_error, split_dot_dotdot, split_into_dots, reset_at, same, split_last, start, trivia_flag, with_flag, reset_node
 from Rattle.syntax.specs.Classes use
     is_block_continuation_keyword, is_contextual_keyword, is_error, is_keyword, is_literal, is_number,
     is_operator, kind_text, prec, same_head, same_prec
@@ -750,9 +750,9 @@ parse_comparison_loop go again mark initial initial_dot n op_pos op_dotted ctx s
        again (ComparisonLoop mark initial initial_dot (suc n) (position s1) d.dot) ctx (go PipeLt ctx s1))
       (cond (eqb n 1)
          (cond (is_type_operator initial.kind initial_dot)
-            (emit mark (HeadToken initial.kind) 0 (reset_at op_pos.count (λ m. record m { flags = trivia_flag }) s))
+            (emit mark (HeadToken initial.kind) 0 (reset_node op_pos.count none (some trivia_flag) s))
             (emit mark (call_head op_dotted) infix_flag
-               (cond op_dotted (reset_at op_pos.count (λ m. record m { head = Tombstone; flags = trivia_flag }) s) s)))
+               (cond op_dotted (reset_node op_pos.count (some (Tombstone)) (some trivia_flag) s) s)))
          (cond (leb 2 n) (emit mark Comparison 0 s) s))
 
 -- `parse_pipe_lt`
@@ -997,7 +997,7 @@ brackets_end go st ctx s =
   where
     reset_all : List ℕ → Stream → Stream
     reset_all [] s = s
-    reset_all (p ∷ rest) s = reset_all rest (reset_at p (λ m. record m { head = Parameters }) s)
+    reset_all (p ∷ rest) s = reset_all rest (reset_node p (some (Parameters)) none s)
 
 -- `parse_brackets`'s loop.
 abbrev pub parse_brackets_loop : Go → Go → BracketsState → Ctx → Stream → Stream
@@ -1080,7 +1080,7 @@ parse_iteration_spec go ctx s0 =
     let outer : Bool = elim (node_at (behind_at true s.count s) s) [ | none ↦ false | some n ↦ n.leaf && same n.orig KwOuter ] in
     let s1 = cond (outer && not (is_iteration_op (peek_skip_newline_in_gen ctx s)))
                (emit mark (HeadToken KwOuter) 0
-                  (go PipeLt ctx (reset_at s.count (λ m. record m { head = HeadToken KwOuter; flags = trivia_flag }) s)))
+                  (go PipeLt ctx (reset_node s.count (some (HeadToken KwOuter)) (some trivia_flag) s)))
                s in
     let s2 = cond (is_iteration_op (peek_skip_newline_in_gen ctx s1)) (go PipeLt ctx (bump_c trivia_flag ctx s1))
                (recover (λ k. same k Comma || same k NewlineWs || is_closing_token ctx k) 0 (position s1)
@@ -1124,10 +1124,10 @@ parse_unary_paren go mark d t2 ctx s =
       (let s5 = cond t2.space
                   (diagnose_between ws_mark ws_mark_end false
                      (bytes "whitespace not allowed between prefix function call and argument list")
-                     (reset_at ws_error_pos (λ m. record m { head = Error }) s4))
+                     (reset_node ws_error_pos (some (Error)) none s4))
                   s4 in
        let s6 = cond (is_type_operator op_k d.dot)
-                  (reset_at op_pos (λ m. record m { flags = trivia_flag; head = HeadToken op_k })
+                  (reset_node op_pos (some (HeadToken op_k)) (some trivia_flag)
                      (emit mark (HeadToken op_k) (delim_flags s5) s5))
                   (emit mark Call (delim_flags s5) s5) in
        go (FactorWith mark) ctx (go (CallChain mark false) ctx s6))
@@ -1135,9 +1135,9 @@ parse_unary_paren go mark d t2 ctx s =
                   (emit mark_before_paren Parens 0 s4) in
        let s6 = go (FactorWith mark_before_paren) ctx (go (CallChain mark_before_paren false) ctx s5) in
        cond (is_type_operator op_k d.dot)
-         (reset_at op_pos (λ m. record m { flags = trivia_flag; head = HeadToken op_k })
+         (reset_node op_pos (some (HeadToken op_k)) (some trivia_flag)
             (emit mark (HeadToken op_k) prefix_op_flag s6))
-         (cond d.dot (reset_at op_pos (λ m. record m { head = Tombstone }) (emit mark Dotcall prefix_op_flag s6))
+         (cond d.dot (reset_node op_pos (some (Tombstone)) none (emit mark Dotcall prefix_op_flag s6))
             (emit mark Call prefix_op_flag s6)))
 
 -- The lexer's kind of the leaf at a place, or `EndMarker`.
@@ -1222,8 +1222,8 @@ parse_call_chain_loop go again st ctx s =
            let emark = position s1 in
            let atfix : Stream = elim st.atname [
                  | none ↦ s1
-                 | some r ↦ reset_at r.0.count (λ m. record m { head = Error })
-                              (reset_at r.1.count (λ m. record m { head = Tombstone })
+                 | some r ↦ reset_node r.0.count (some (Error)) none
+                              (reset_node r.1.count (some (Tombstone)) none
                                  (diagnose_between r.0 r.1 false (bytes "`@` must appear on first or last macro name component") s1)) ] in
            let st1 : CallState = elim st.atname [ | none ↦ st | some r ↦ record st { misplaced = true } ] in
            let s2 = bump_c trivia_flag ctx atfix in
@@ -1257,8 +1257,8 @@ parse_call_chain_loop go again st ctx s =
              (let s3 = emit_error emark Error 0 (bytes "the .' operator for transpose is discontinued") (bump_id 0 ctx s2) in
               next st1 (emit mark Dotcall postfix_op_flag s3))
              (let s3 : Stream = cond st1.misplaced
-                          (elim st1.misplaced_at [ | none ↦ s2 | some r ↦ reset_at r.0 (λ m. record m { head = Tombstone })
-                                                                         (reset_at r.1 (λ m. record m { head = Tombstone }) s2) ])
+                          (elim st1.misplaced_at [ | none ↦ s2 | some r ↦ reset_node r.0 (some (Tombstone)) none
+                                                                         (reset_node r.1 (some (Tombstone)) none s2) ])
                           s2 in
               let macro_name_mark = position s3 in
               let s4 = cond st1.misplaced (quiet_error trivia_flag s3) s3 in
@@ -1281,7 +1281,7 @@ parse_call_chain_loop go again st ctx s =
     (cond ((is_string_delim k || same k Backtick || same k TripleBacktick) && not t.space && st.strmac &&
              (same st.last_orig Identifier || is_contextual_keyword st.last_orig || is_word_operator st.last_orig))
        (let name = cond (is_string_delim k) StrMacroName CmdMacroName in
-        let s1 = go (StringOf true) ctx (reset_at st.last_at (λ m. record m { head = name }) s) in
+        let s1 = go (StringOf true) ctx (reset_node st.last_at (some (name)) none s) in
         let t1 = peek_t 1 ctx s1 in
         let k1 = t1.kind in
         let s2 = cond (not t1.space && is_string_macro_suffix k1)
@@ -1570,7 +1570,7 @@ parse_unary go ctx s0 =
                    let s2 = go Unary ctx s1 in
                    cond (is_type_operator op_k d.dot)
                      (emit mark (HeadToken op_k) prefix_op_flag
-                        (reset_at op_pos.count (λ m. record m { flags = trivia_flag }) s2))
+                        (reset_node op_pos.count none (some trivia_flag) s2))
                      (emit mark (call_head d.dot) prefix_op_flag s2))))))
   where
     -- `bump_glue(ps, kind(t2), EMPTY_FLAGS)`: the sign and the number as one token.
