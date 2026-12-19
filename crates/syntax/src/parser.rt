@@ -4,7 +4,11 @@
 
 use crate::classes::{bytes_of, is_block_continuation_keyword, is_contextual_keyword, is_keyword, is_number, join, kind_text};
 use crate::kinds::code;
-use crate::stream::{diagnose, is_trivia, node_at, peek_token, same, Ahead, Ctx, State};
+use crate::classes::is_operator;
+use crate::stream::{
+    bump, bump_as, bump_trivia, diagnose, emit, emit_error, is_trivia, node_at, peek_token, position, same, Ahead, Ctx,
+    Dotted, Mark, State,
+};
 use crate::tree::Head;
 use crate::token::{Kind, Token};
 
@@ -466,6 +470,173 @@ pub fn was_eventually_call(src: &[u8], tokens: &[Token], s: &State) -> bool
     ensures { result ≡ spec.was_eventually_call (m.model src.now tokens.now s.now) }
 {
     eventually_call(s.out.len(), behind_at(true, s.out.len(), src, tokens, s), src, tokens, s)
+}
+
+/// `peek` through a context: line breaks are skipped where they are whitespace.
+pub fn peek_k(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Kind
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.peek_k ctx (m.model src.now tokens.now s.now) }
+{
+    peek_token(1, ctx.whitespace_newline, src, tokens, s).kind
+}
+
+/// The kind of the token after the next.
+pub fn peek_k2(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Kind
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.peek_k2 ctx (m.model src.now tokens.now s.now) }
+{
+    peek_token(2, ctx.whitespace_newline, src, tokens, s).kind
+}
+
+/// `peek_token` through a context.
+pub fn peek_t(n: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Ahead
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.peek_t n ctx (m.model src.now tokens.now s.now) }
+{
+    peek_token(n, ctx.whitespace_newline, src, tokens, s)
+}
+
+/// `bump` through a context.
+pub fn bump_c(flags: u16, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { flags < 1024 }
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_c flags ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump(flags, ctx.whitespace_newline, src, tokens, s);
+}
+
+/// `bump(ps, remap_kind=K"Identifier")`, with flags
+pub fn bump_id(flags: u16, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { flags < 1024 }
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_id flags ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_as(Kind::Identifier, flags, ctx.whitespace_newline, src, tokens, s);
+}
+
+/// `bump(ps, flags, error=msg)`: the token in an `error` node.
+pub fn bump_error(flags: u16, message: Vec<u8>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { flags < 1024 }
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_error flags message ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mark = position(src, tokens, s);
+    bump_c(flags, ctx, src, tokens, s);
+    emit_error(mark, Head::Error, flags, message, src, tokens, s);
+}
+
+/// `bump_trivia(ps, flags, skip_newlines=nl, error=msg)`
+pub fn bump_trivia_error(flags: u16, nl: bool, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_trivia_error flags nl message (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let mark = position(src, tokens, s);
+    bump_trivia(nl, src, tokens, s);
+    emit_error(mark, Head::Error, flags, message, src, tokens, s);
+}
+
+/// `peek_dotted_op_token`: the next token, or the operator after a `.` right before it.
+pub fn peek_dotted(allow_space: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Dotted
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.peek_dotted allow_space ctx (m.model src.now tokens.now s.now) }
+{
+    let t = peek_t(1, ctx, src, tokens, s);
+    let t2 = peek_t(2, ctx, src, tokens, s);
+    if same(t.kind, Kind::Dot) && is_operator(t2.kind) && (allow_space || !t2.space) {
+        Dotted { dot: true, t: t2 }
+    } else {
+        Dotted { dot: false, t }
+    }
+}
+
+/// `bump_dotted`, with its `remap_kind` if there is one. With `dot_node`, the `.` and the operator
+/// become a `.` node.
+pub fn bump_dotted(isdot: bool, flags: u16, dot_node: bool, remap: Option<Kind>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { flags < 1024 }
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_dotted isdot flags dot_node remap ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let dotmark = position(src, tokens, s);
+    if isdot {
+        bump_c(1, ctx, src, tokens, s);
+    }
+    match remap {
+        None => bump_c(flags, ctx, src, tokens, s),
+        Some(k) => bump_as(k, flags, ctx.whitespace_newline, src, tokens, s),
+    }
+    if isdot && dot_node {
+        emit(dotmark, Head::Token(Kind::Dot), 0, src, tokens, s);
+    }
+}
+
+/// `isdot ? K"dotcall" : K"call"`
+pub fn call_head(isdot: bool) -> Head
+    ensures { result ≡ spec.call_head isdot }
+{
+    if isdot { Head::Dotcall } else { Head::Call }
+}
+
+/// `dotted(k)`: the head of a dotted syntactic operator.
+pub fn dotted(k: Kind) -> Head
+    ensures { result ≡ spec.dotted k }
+{
+    if same(k, Kind::BarBar) {
+        Head::DotOrOr
+    } else if same(k, Kind::AmpAmp) {
+        Head::DotAndAnd
+    } else if same(k, Kind::Eq) {
+        Head::DotEq
+    } else {
+        Head::DotOpEq
+    }
+}
+
+/// The flags of a token as a node's: the suffix flag, if it has one.
+pub fn token_flags(t: Ahead) -> u16
+    ensures { result ≡ spec.token_flags t }
+{
+    if t.suffix { 4 } else { 0 }
+}
+
+/// `emit_braces(ps, mark, ckind, cflags, dim)`
+pub fn emit_braces(mark: Mark, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.emit_braces mark (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let c = s.cat;
+    if same_head(c.head, Head::Hcat) {
+        emit(mark, Head::Row, 0, src, tokens, s);
+    } else if same_head(c.head, Head::Ncat) {
+        emit(mark, Head::Nrow, ((c.dim % 256) * 256) as u16, src, tokens, s);
+    }
+    if same_head(c.head, Head::Vect) || same_head(c.head, Head::Comprehension) {
+        emit(mark, Head::Braces, if c.flags == 512 { 512 } else { 0 }, src, tokens, s);
+    } else {
+        emit(mark, Head::Bracescat, 0, src, tokens, s);
+    }
+}
+
+/// The head of indexing `a[...]` for what `parse_cat` found.
+pub fn typed_head(h: Head) -> Head
+    ensures { result ≡ spec.typed_head h }
+{
+    if same_head(h, Head::Vect) {
+        Head::Ref
+    } else if same_head(h, Head::Hcat) {
+        Head::TypedHcat
+    } else if same_head(h, Head::Vcat) {
+        Head::TypedVcat
+    } else if same_head(h, Head::Comprehension) {
+        Head::TypedComprehension
+    } else {
+        Head::TypedNcat
+    }
 }
 
 /// Past the nesting limit: a diagnostic, and nothing more is read there.
