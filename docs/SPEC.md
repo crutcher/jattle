@@ -78,7 +78,7 @@ values, output, errors
 
 | Crate | Contents |
 |---|---|
-| `crates/syntax` | Tokens, the lexer, the AST, the parser and the printer |
+| `crates/syntax` | Tokens, the lexer, the syntax tree and the parser |
 | `crates/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
 | `crates/heap` | The object store, value layout and the garbage collector |
 | `crates/lower` | Scope resolution and lowering from the AST to IR |
@@ -105,10 +105,13 @@ The spec is a function `lex : List Byte → List Token` in AnTT, written for cla
 ### Parser
 
 The spec is a reference parser in AnTT over the token list, written as a plain recursive descent
-that follows Julia's precedence table.
+that follows Julia's precedence table. Its result is JuliaSyntax's lossless green tree, kept flat in
+postorder (`specs/Tree.antt`): every byte of the source is in exactly one leaf, and the tree holds
+kinds, flags and spans but no values. Reading literals' values is a later layer (#69, #70).
 
-- `parse(tokens)` returns exactly `specs.parse tokens`: the same tree, or the same first error.
-- Round trip: for every well-formed tree `t`, `parse(lex(print(t)))` is `t`.
+- `parse(tokens)` returns exactly `specs.parse tokens`: the same tree and the same diagnostics.
+- Lossless: the tree is well formed over the source (`well_formed`), and its leaves follow the
+  tokens in order, so the source is the concatenation of the leaves' bytes.
 - Total on every token list. Nesting depth is bounded by a stated limit, past which the result is
   an error value and not a stack overflow.
 
@@ -196,7 +199,7 @@ functional claim is that it prints the output trace that `run` gives.
 |---|---|
 | M0 Foundations | None. Toolchain, build, conformance harness. |
 | M1 Lexer | All tokens of Julia source, ASCII identifiers first and Unicode after |
-| M2 Parser | Expressions, statements, definitions, with a printer |
+| M2 Parser | Expressions, statements, definitions, as JuliaSyntax's green tree |
 | M3 Test matchers | None. A matcher library for Rattle tests (`crates/expect`), and the lexer's and parser's tests rewritten with it |
 | M4 Expressions | `Int64`, `Float64`, `Bool`, `Nothing`, arithmetic, comparison, `println` of these |
 | M5 Lowering and control flow | Variables, scopes, `if`, `while`, `for` over ranges, `&&`, short functions, `let`, `begin` |
@@ -206,7 +209,7 @@ functional claim is that it prints the output trace that `run` gives.
 | M9 Parametric types | `struct P{T}`, `where`, `UnionAll`, parametric methods, `Vector{T}`, `Dict{K,V}` |
 | M10 Exceptions and text | `try`, `catch`, `finally`, `throw`, `error`, string interpolation, `show` and `print` |
 | M11 Modules and the CLI | `module`, `import`, `using`, `const`, `global`, the prelude in Julia, a REPL |
-| M12 Metaprogramming | `quote`, `Expr`, `eval`, `macro`, hygiene |
+| M12 Metaprogramming | `quote`, `Expr`, `eval`, `macro`, hygiene, printing an `Expr` as source |
 
 Each milestone is one stack of pull requests. Its issues say what is proved and what is tested.
 

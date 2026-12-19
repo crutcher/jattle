@@ -31,7 +31,7 @@ print("from std.Bool use Bool")
 print("from std.List use List, [], ◌∷◌")
 # Enums are data types and structs are records, each named after its module, in an order in which
 # each comes after the types that it names.
-types = {"bool": "Bool", "u8": "ℕ", "u32": "ℕ", "usize": "ℕ"}
+types = {"bool": "Bool", "u8": "ℕ", "u16": "ℕ", "u32": "ℕ", "usize": "ℕ"}
 items = []
 for file in sorted(src.glob("*.rt")):
     text = file.read_text()
