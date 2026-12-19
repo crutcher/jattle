@@ -9,7 +9,7 @@ use crate::kinds::code;
 use crate::classes::{is_operator, Prec};
 use crate::stream::{
     bump, bump_as, bump_trivia, diagnose, diagnose_next, diagnose_space, emit, emit_error, give, invisible_error, is_trivia,
-    node_at, peek_token, position, quiet_error, reset_node, same, split_last, Ahead, Ctx, Dotted, Mark, State,
+    glue_two, node_at, peek_token, position, quiet_error, reset_node, same, split_last, Ahead, Ctx, Dotted, Mark, State,
 };
 use crate::tree::Head;
 use crate::token::{Kind, Token};
@@ -883,6 +883,154 @@ pub fn range_newline(mark: Mark, src: &[u8], tokens: &[Token], s: &mut State)
     emit(mark, Head::Call, 8, src, tokens, s);
 }
 
+/// What is behind is a number.
+pub fn prev_number(prev: Option<Head>) -> bool
+    ensures { result ≡ spec.prev_is (spec.on_token cl.is_number) prev }
+{
+    match prev {
+        None => false,
+        Some(h) => match h {
+            Head::Token(k) => is_number(k),
+            _ => false,
+        },
+    }
+}
+
+/// What is behind keeps juxtaposition from starting.
+pub fn prev_blocks(ctx: Ctx, prev: Option<Head>) -> bool
+    ensures { result ≡ spec.prev_blocks ctx prev }
+{
+    match prev {
+        None => false,
+        Some(h) => {
+            if is_block_form(h) {
+                return true;
+            }
+            match h {
+                Head::Token(k) => is_syntactic_unary_op(k) || is_initial_reserved_word(ctx, k),
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Whether the next token can be juxtaposed with what is behind.
+pub fn juxtapose_candidate(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.juxtapose_candidate ctx (m.model src.now tokens.now s.now) }
+{
+    let t = peek_t(1, ctx, src, tokens, s);
+    let k = t.kind;
+    let prev = behind(src, tokens, s);
+    if t.space {
+        return false;
+    }
+    let start = prev_number(prev) || (!is_number(k) && !same(k, Kind::At) && !prev_blocks(ctx, prev));
+    start && (!is_operator(k) || is_radical_op(k)) && !is_closing_token(ctx, k)
+}
+
+/// Whether a string is on either side of the juxtaposition.
+pub fn juxtapose_string(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.juxtapose_string ctx (m.model src.now tokens.now s.now) }
+{
+    let prev_string = match behind(src, tokens, s) {
+        None => false,
+        Some(h) => same_head(h, Head::StringLit),
+    };
+    prev_string || is_string_delim(peek_t(1, ctx, src, tokens, s).kind)
+}
+
+/// Whether `parse_unary` finds no initial operator.
+pub fn not_unary_start(d: Dotted) -> bool
+    ensures { result ≡ spec.not_unary_start d }
+{
+    let k = d.t.kind;
+    !is_operator(k) || is_word_operator(k) || same(k, Kind::Colon) || same(k, Kind::Prime)
+        || (is_syntactic_unary_op(k) && !d.dot) || is_syntactic_operator(k)
+}
+
+/// A sign that is glued to the number after it.
+pub fn signed_number(d: Dotted, t2: Ahead) -> bool
+    ensures { result ≡ spec.signed_number d t2 }
+{
+    let op_k = d.t.kind;
+    let k2 = t2.kind;
+    (same(op_k, Kind::Minus) || same(op_k, Kind::Plus)) && !d.t.suffix && !d.dot && !t2.space
+        && (same(k2, Kind::Integer) || same(k2, Kind::Float) || same(k2, Kind::Float32)
+            || (same(op_k, Kind::Plus) && (same(k2, Kind::BinInt) || same(k2, Kind::HexInt) || same(k2, Kind::OctInt))))
+}
+
+/// `^`, `[` or `{`, which bind tighter than a sign.
+pub fn power_or_bracket(k3: Kind) -> bool
+    ensures { result ≡ spec.power_or_bracket k3 }
+{
+    op_test(OpTest::ByPrec(Prec::Power), k3) || same(k3, Kind::LBracket) || same(k3, Kind::LBrace)
+}
+
+/// A closing token, a line break or `=`: the operator stands alone.
+pub fn ends_operand(ctx: Ctx, k2: Kind) -> bool
+    ensures { result ≡ spec.ends_operand ctx k2 }
+{
+    is_closing_token(ctx, k2) || same(k2, Kind::NewlineWs) || same(k2, Kind::Eq)
+}
+
+/// `{` or, after an operator that isn't unary, `(`: a call with brackets.
+pub fn prefix_call_bracket(d: Dotted, k2: Kind) -> bool
+    ensures { result ≡ spec.prefix_call_bracket d k2 }
+{
+    same(k2, Kind::LBrace) || (!is_unary_op(d.t, d.dot) && same(k2, Kind::LParen))
+}
+
+/// `parse_unary`'s plain case. `d` is the depth its calls have.
+pub fn unary_plain(d: usize, mark: Mark, dt: Dotted, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.unary_plain (m.runs tokens.now d) mark dt ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let op_k = dt.t.kind;
+    if is_unary_op(dt.t, dt.dot) {
+        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+    } else {
+        bump_dotted(dt.dot, 0, true, Some(Kind::Identifier), ctx, src, tokens, s);
+        emit_error(mark, Head::Error, 0, bytes_of(b"not a unary operator"), src, tokens, s);
+    }
+    let op_pos = position(src, tokens, s);
+    parse_unary(d, ctx, src, tokens, s);
+    if is_type_operator(op_k, dt.dot) {
+        reset_node(op_pos.count, None, Some(1), src, tokens, s);
+        emit(mark, Head::Token(op_k), 16, src, tokens, s);
+    } else {
+        emit(mark, call_head(dt.dot), 16, src, tokens, s);
+    }
+}
+
+/// `parse_unary` with a unary operator before `(`. `d` is the depth its calls have.
+pub fn parse_unary_paren(d: usize, mark: Mark, dt: Dotted, t2: Ahead, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.parse_unary_paren (m.runs tokens.now d) mark dt t2 ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    // TODO: with brackets
+}
+
+/// Whether what is behind is a `tuple` or a `where`, before `->`.
+pub fn behind_tuple_or_where(src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.behind_tuple_or_where (m.model src.now tokens.now s.now) }
+{
+    match behind(src, tokens, s) {
+        None => false,
+        Some(h) => same_head(h, Head::Tuple) || same_head(h, Head::Token(Kind::KwWhere)),
+    }
+}
+
+/// `&` or `$` that stands alone, before a closer or a line break.
+pub fn bare_prefix(ctx: Ctx, k: Kind, k2: Kind) -> bool
+    ensures { result ≡ spec.bare_prefix ctx k k2 }
+{
+    (same(k, Kind::Amp) || same(k, Kind::Dollar)) && (is_closing_token(ctx, k2) || same(k2, Kind::NewlineWs))
+}
+
 // ---- The parse functions
 
 /// `parse_toplevel_from`
@@ -1741,7 +1889,9 @@ pub fn parse_juxtapose(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    parse_unary(d - 1, ctx, src, tokens, s);
+    parse_juxtapose_loop(d - 1, mark, 1, ctx, src, tokens, s);
 }
 
 /// `parse_juxtapose_loop`
@@ -1754,7 +1904,34 @@ pub fn parse_juxtapose_loop(d: usize, a0: Mark, a1: usize, ctx: Ctx, src: &[u8],
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = a0;
+    let mut n = a1;
+    let mut l = tokens.len();
+    'again: loop {
+        let k = peek_t(1, ctx, src, tokens, s).kind;
+        let candidate = juxtapose_candidate(ctx, src, tokens, s);
+        let string_case = juxtapose_string(ctx, src, tokens, s);
+        let juxtapose = candidate && (string_case || !is_initial_reserved_word(ctx, k));
+        if !juxtapose {
+            if 2 <= n {
+                emit(mark, Head::Juxtapose, 0, src, tokens, s);
+            }
+            return;
+        }
+        if candidate && string_case {
+            invisible_error(1, bytes_of(b"cannot juxtapose string literal"), src, tokens, s);
+        }
+        if is_radical_op(k) {
+            parse_unary(d - 1, ctx, src, tokens, s);
+        } else {
+            parse_factor(d - 1, ctx, src, tokens, s);
+        }
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+        n += 1;
+    }
 }
 
 /// `parse_unary`
@@ -1767,7 +1944,33 @@ pub fn parse_unary(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    bump_trivia(true, src, tokens, s);
+    let dt = peek_dotted(false, ctx, src, tokens, s);
+    if not_unary_start(dt) {
+        parse_factor(d - 1, ctx, src, tokens, s);
+        return;
+    }
+    let t2 = peek_t(if dt.dot { 3 } else { 2 }, ctx, src, tokens, s);
+    let k2 = t2.kind;
+    if signed_number(dt, t2) {
+        if power_or_bracket(peek_token(3, ctx.whitespace_newline, src, tokens, s).kind) {
+            bump_id(0, ctx, src, tokens, s);
+            parse_factor(d - 1, ctx, src, tokens, s);
+            emit(mark, Head::Call, 16, src, tokens, s);
+        } else {
+            glue_two(k2, src, tokens, s);
+            parse_factor_with(d - 1, mark, ctx, src, tokens, s);
+        }
+    } else if ends_operand(ctx, k2) {
+        parse_atom(d - 1, true, false, ctx, src, tokens, s);
+    } else if prefix_call_bracket(dt, k2) {
+        parse_factor(d - 1, ctx, src, tokens, s);
+    } else if same(k2, Kind::LParen) {
+        parse_unary_paren(d - 1, mark, dt, t2, ctx, src, tokens, s);
+    } else {
+        unary_plain(d - 1, mark, dt, ctx, src, tokens, s);
+    }
 }
 
 /// `parse_factor`
@@ -1780,7 +1983,9 @@ pub fn parse_factor(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut St
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    parse_call(d - 1, ctx, src, tokens, s);
+    parse_factor_with(d - 1, mark, ctx, src, tokens, s);
 }
 
 /// `parse_factor_with`
@@ -1793,7 +1998,14 @@ pub fn parse_factor_with(d: usize, a0: Mark, ctx: Ctx, src: &[u8], tokens: &[Tok
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = a0;
+    parse_decl_with(d - 1, mark, ctx, src, tokens, s);
+    let dt = peek_dotted(false, ctx, src, tokens, s);
+    if op_test(OpTest::ByPrec(Prec::Power), dt.t.kind) {
+        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        parse_factor_after(d - 1, ctx, src, tokens, s);
+        emit(mark, call_head(dt.dot), 8, src, tokens, s);
+    }
 }
 
 /// `parse_factor_after`
@@ -1806,7 +2018,14 @@ pub fn parse_factor_after(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    parse_juxtapose(d - 1, ctx, src, tokens, s);
+    let dt = peek_dotted(false, ctx, src, tokens, s);
+    if op_test(OpTest::ByPrec(Prec::Power), dt.t.kind) {
+        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        parse_factor_after(d - 1, ctx, src, tokens, s);
+        emit(mark, call_head(dt.dot), 8, src, tokens, s);
+    }
 }
 
 /// `parse_decl_with`
@@ -1819,7 +2038,30 @@ pub fn parse_decl_with(d: usize, a0: Mark, ctx: Ctx, src: &[u8], tokens: &[Token
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = a0;
+    let mut l = tokens.len();
+    'again: loop {
+        let k = peek_k(ctx, src, tokens, s);
+        if same(k, Kind::ColonColon) {
+            bump_c(1, ctx, src, tokens, s);
+            parse_where(d - 1, Down::DownCall, ctx, src, tokens, s);
+            emit(mark, Head::Token(Kind::ColonColon), 8, src, tokens, s);
+        } else {
+            if same(k, Kind::Arrow) {
+                if !behind_tuple_or_where(src, tokens, s) {
+                    emit(mark, Head::Tuple, 0, src, tokens, s);
+                }
+                bump_c(1, ctx, src, tokens, s);
+                parse_eq_star(d - 1, ctx, src, tokens, s);
+                emit(mark, Head::Token(Kind::Arrow), 0, src, tokens, s);
+            }
+            return;
+        }
+        if l == 0 {
+            return;
+        }
+        l -= 1;
+    }
 }
 
 /// `parse_call`
@@ -1832,7 +2074,13 @@ pub fn parse_call(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Stat
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    if peek_initial_reserved_words(ctx, src, tokens, s) {
+        parse_resword(d - 1, ctx, src, tokens, s);
+        return;
+    }
+    let mark = position(src, tokens, s);
+    parse_unary_prefix(d - 1, false, ctx, src, tokens, s);
+    parse_call_chain(d - 1, mark, false, ctx, src, tokens, s);
 }
 
 /// `parse_unary_prefix`
@@ -1845,7 +2093,25 @@ pub fn parse_unary_prefix(d: usize, a0: bool, ctx: Ctx, src: &[u8], tokens: &[To
         too_deep(src, tokens, s);
         return;
     }
-    // TODO
+    let mark = position(src, tokens, s);
+    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let k = dt.t.kind;
+    if is_syntactic_unary_op(k) && !dt.dot {
+        let k2 = peek_k2(ctx, src, tokens, s);
+        if bare_prefix(ctx, k, k2) {
+            bump_c(0, ctx, src, tokens, s);
+            return;
+        }
+        bump_c(1, ctx, src, tokens, s);
+        if same(k, Kind::Amp) || same(k, Kind::ColonColon) {
+            parse_where(d - 1, Down::DownCall, ctx, src, tokens, s);
+        } else {
+            parse_unary_prefix(d - 1, true, ctx, src, tokens, s);
+        }
+        emit(mark, Head::Token(k), if same(k, Kind::ColonColon) { 16 } else { 0 }, src, tokens, s);
+    } else {
+        parse_atom(d - 1, true, a0, ctx, src, tokens, s);
+    }
 }
 
 /// `parse_call_chain`

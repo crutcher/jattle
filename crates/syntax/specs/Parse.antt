@@ -894,24 +894,41 @@ parse_where go down ctx s0 =
     let s = go down ctx s0 in
     cond (ctx.where_enabled && same (peek_k ctx s) KwWhere) (go (WhereChain mark) ctx s) s
 
+-- A test of the head behind; false if there is none.
+abbrev pub prev_is : (Head → Bool) → Option Head → Bool
+prev_is test none = false
+prev_is test (some h) = test h
+
+-- What is behind keeps juxtaposition from starting: a block, a syntactic unary operator or a
+-- reserved word.
+abbrev pub prev_blocks : Ctx → Option Head → Bool
+prev_blocks ctx prev =
+    prev_is is_block_form prev || prev_is (on_token is_syntactic_unary_op) prev ||
+      prev_is (on_token (is_initial_reserved_word ctx)) prev
+
+-- Whether the next token can be juxtaposed with what is behind.
+abbrev pub juxtapose_candidate : Ctx → Stream → Bool
+juxtapose_candidate ctx s =
+    let t = peek_t 1 ctx s in
+    let k = t.kind in
+    let prev = behind s in
+    not t.space &&
+      (prev_is (on_token is_number) prev || (not (is_number k) && not (same k At) && not (prev_blocks ctx prev))) &&
+      (not (is_operator k) || is_radical_op k) && not (is_closing_token ctx k)
+
+-- Whether a string is on either side of the juxtaposition.
+abbrev pub juxtapose_string : Ctx → Stream → Bool
+juxtapose_string ctx s = prev_is (λ h. same_head h StringLit) (behind s) || is_string_delim (peek_t 1 ctx s).kind
+
 -- `parse_juxtapose`
 abbrev pub parse_juxtapose : Go → Ctx → Stream → Stream
 parse_juxtapose go ctx s = go (JuxtaposeLoop (position s) 1) ctx (go Unary ctx s)
 
 abbrev pub parse_juxtapose_loop : Go → Go → Mark → ℕ → Ctx → Stream → Stream
 parse_juxtapose_loop go again mark n ctx s =
-    let t = peek_t 1 ctx s in
-    let k = t.kind in
-    let prev = behind s in
-    let prev_is : (Head → Bool) → Bool = λ test. elim prev [ | none ↦ false | some h ↦ test h ] in
-    let candidate =
-        not t.space &&
-          (prev_is (on_token is_number) ||
-             (not (is_number k) && not (same k At) &&
-                not (prev_is is_block_form || prev_is (on_token is_syntactic_unary_op) ||
-                       prev_is (on_token (is_initial_reserved_word ctx))))) &&
-          (not (is_operator k) || is_radical_op k) && not (is_closing_token ctx k) in
-    let string_case = prev_is (λ h. same_head h StringLit) || is_string_delim k in
+    let k = (peek_t 1 ctx s).kind in
+    let candidate = juxtapose_candidate ctx s in
+    let string_case = juxtapose_string ctx s in
     let juxtapose = candidate && (string_case || not (is_initial_reserved_word ctx k)) in
     cond (not juxtapose) (cond (leb 2 n) (emit mark Juxtapose 0 s) s)
       (let s1 = cond (candidate && string_case)
@@ -1540,42 +1557,64 @@ parse_cat go closer end_is_symbol ctx0 s =
             (cond (same k1 KwFor) (parse_comprehension go mark closer ctx s1)
                (go (Array mark closer end_is_symbol) ctx s1))))
 
+-- Whether `parse_unary` finds no initial operator.
+abbrev pub not_unary_start : Dotted → Bool
+not_unary_start d =
+    let k = d.t.kind in
+    not (is_operator k) || is_word_operator k || same k Colon || same k Prime ||
+      (is_syntactic_unary_op k && not d.dot) || is_syntactic_operator k
+
+-- A sign that is glued to the number after it, as in `-2`.
+abbrev pub signed_number : Dotted → Ahead → Bool
+signed_number d t2 =
+    let op_k = d.t.kind in
+    let k2 = t2.kind in
+    (same op_k Minus || same op_k Plus) && not d.t.suffix && not d.dot && not t2.space &&
+      (same k2 Integer || same k2 Float || same k2 Float32 ||
+         (same op_k Plus && (same k2 BinInt || same k2 HexInt || same k2 OctInt)))
+
+-- `^`, `[` or `{`, which bind tighter than a sign.
+abbrev pub power_or_bracket : Kind → Bool
+power_or_bracket k3 = op_test (ByPrec Power) k3 || same k3 LBracket || same k3 LBrace
+
+-- A closing token, a line break or `=`: the operator stands alone.
+abbrev pub ends_operand : Ctx → Kind → Bool
+ends_operand ctx k2 = is_closing_token ctx k2 || same k2 NewlineWs || same k2 Eq
+
+-- `{` or, after an operator that isn't unary, `(`: a call with brackets.
+abbrev pub prefix_call_bracket : Dotted → Kind → Bool
+prefix_call_bracket d k2 = same k2 LBrace || (not (is_unary_op d.t d.dot) && same k2 LParen)
+
+-- `parse_unary`'s plain case: a unary operator applied to what follows.
+abbrev pub unary_plain : Go → Mark → Dotted → Ctx → Stream → Stream
+unary_plain go mark d ctx s =
+    let op_k = d.t.kind in
+    let s1 = cond (is_unary_op d.t d.dot) (bump_dotted d.dot 0 false (some Identifier) ctx s)
+               (emit_error mark Error 0 (bytes "not a unary operator")
+                  (bump_dotted d.dot 0 true (some Identifier) ctx s)) in
+    let op_pos = position s1 in
+    let s2 = go Unary ctx s1 in
+    cond (is_type_operator op_k d.dot)
+      (emit mark (HeadToken op_k) prefix_op_flag (reset_node op_pos.count none (some trivia_flag) s2))
+      (emit mark (call_head d.dot) prefix_op_flag s2)
+
 -- `parse_unary`
 abbrev pub parse_unary : Go → Ctx → Stream → Stream
 parse_unary go ctx s0 =
     let mark = position s0 in
     let s = bump_trivia true s0 in
     let d = peek_dotted false ctx s in
-    let op_t = d.t in
-    let op_k = op_t.kind in
-    cond (not (is_operator op_k) || is_word_operator op_k || same op_k Colon || same op_k Prime ||
-            (is_syntactic_unary_op op_k && not d.dot) || is_syntactic_operator op_k)
-      (go Factor ctx s)
+    cond (not_unary_start d) (go Factor ctx s)
       (let t2 = peek_t (cond d.dot 3 2) ctx s in
        let k2 = t2.kind in
-       cond ((same op_k Minus || same op_k Plus) && not op_t.suffix && not d.dot && not t2.space &&
-               (same k2 Integer || same k2 Float || same k2 Float32 ||
-                  (same op_k Plus && (same k2 BinInt || same k2 HexInt || same k2 OctInt))))
-         (let k3 = peek 3 ctx.whitespace_newline s in
-          cond (op_test (ByPrec Power) k3 || same k3 LBracket || same k3 LBrace)
+       cond (signed_number d t2)
+         (cond (power_or_bracket (peek 3 ctx.whitespace_newline s))
             (emit mark Call prefix_op_flag (go Factor ctx (bump_id 0 ctx s)))
-            (go (FactorWith mark) ctx (glue k2 s)))
-         (cond (is_closing_token ctx k2 || same k2 NewlineWs || same k2 Eq) (go (Atom true false) ctx s)
-            (cond (same k2 LBrace || (not (is_unary_op op_t d.dot) && same k2 LParen)) (go Factor ctx s)
+            (go (FactorWith mark) ctx (glue_two k2 s)))
+         (cond (ends_operand ctx k2) (go (Atom true false) ctx s)
+            (cond (prefix_call_bracket d k2) (go Factor ctx s)
                (cond (same k2 LParen) (parse_unary_paren go mark d t2 ctx s)
-                  (let s1 = cond (is_unary_op op_t d.dot) (bump_dotted d.dot 0 false (some Identifier) ctx s)
-                              (emit_error mark Error 0 (bytes "not a unary operator")
-                                 (bump_dotted d.dot 0 true (some Identifier) ctx s)) in
-                   let op_pos = position s1 in
-                   let s2 = go Unary ctx s1 in
-                   cond (is_type_operator op_k d.dot)
-                     (emit mark (HeadToken op_k) prefix_op_flag
-                        (reset_node op_pos.count none (some trivia_flag) s2))
-                     (emit mark (call_head d.dot) prefix_op_flag s2))))))
-  where
-    -- `bump_glue(ps, kind(t2), EMPTY_FLAGS)`: the sign and the number as one token.
-    glue : Kind → Stream → Stream
-    glue k s = glue_two k s
+                  (unary_plain go mark d ctx s)))))
 
 -- `parse_factor`
 abbrev pub parse_factor : Go → Ctx → Stream → Stream
@@ -1594,6 +1633,10 @@ parse_factor_with go mark ctx s0 =
 abbrev pub parse_factor_after : Go → Ctx → Stream → Stream
 parse_factor_after go ctx s = parse_RtoL go JuxtaposeExpr (ByPrec Power) FactorAfter ctx s
 
+-- Whether what is behind is a `tuple` or a `where`, before `->`.
+abbrev pub behind_tuple_or_where : Stream → Bool
+behind_tuple_or_where s = prev_is (λ h. same_head h Tuple || same_head h (HeadToken KwWhere)) (behind s)
+
 -- `parse_decl_with_initial_ex`: `::` repeatedly, then `->`
 abbrev pub parse_decl_with : Go → Go → Mark → Ctx → Stream → Stream
 parse_decl_with go again mark ctx s =
@@ -1601,9 +1644,7 @@ parse_decl_with go again mark ctx s =
       (again (DeclWith mark) ctx
          (emit mark (HeadToken ColonColon) infix_flag (go (WhereExpr CallExpr) ctx (bump_c trivia_flag ctx s))))
       (cond (same (peek_k ctx s) Arrow)
-         (let kb_tuple = behind_is (λ h. same_head h Tuple) s in
-          let kb_where = behind_is (λ h. same_head h (HeadToken KwWhere)) s in
-          let s1 = cond (kb_tuple || kb_where) s (emit mark Tuple 0 s) in
+         (let s1 = cond (behind_tuple_or_where s) s (emit mark Tuple 0 s) in
           emit mark (HeadToken Arrow) 0 (go EqStar ctx (bump_c trivia_flag ctx s1)))
          s)
 
@@ -1613,6 +1654,10 @@ parse_call go ctx s =
     cond (peek_initial_reserved_words ctx s) (go Resword ctx s)
       (go (CallChain (position s) false) ctx (go (UnaryPrefix false) ctx s))
 
+-- `&` or `$` that stands alone, before a closer or a line break.
+abbrev pub bare_prefix : Ctx → Kind → Kind → Bool
+bare_prefix ctx k k2 = (same k Amp || same k Dollar) && (is_closing_token ctx k2 || same k2 NewlineWs)
+
 -- `parse_unary_prefix`, with `has_unary_prefix`
 abbrev pub parse_unary_prefix : Go → Bool → Ctx → Stream → Stream
 parse_unary_prefix go has ctx s =
@@ -1621,7 +1666,7 @@ parse_unary_prefix go has ctx s =
     let k = d.t.kind in
     cond (is_syntactic_unary_op k && not d.dot)
       (let k2 = peek_k2 ctx s in
-       cond ((same k Amp || same k Dollar) && (is_closing_token ctx k2 || same k2 NewlineWs)) (bump_c 0 ctx s)
+       cond (bare_prefix ctx k k2) (bump_c 0 ctx s)
          (let s1 = bump_c trivia_flag ctx s in
           let s2 = cond (same k Amp || same k ColonColon) (go (WhereExpr CallExpr) ctx s1) (go (UnaryPrefix true) ctx s1) in
           emit mark (HeadToken k) (cond (same k ColonColon) prefix_op_flag 0) s2))
