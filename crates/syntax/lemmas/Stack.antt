@@ -1,0 +1,148 @@
+-- Facts about the stack of open literals and the token loop, for the proofs of src/lexer.rt.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.syntax.specs.Lemmas.Lex use next-fits, tokens-fuel
+from Rattle.syntax.specs.Lemmas.Utf8 use drop-at
+from Rattle.syntax.specs.Lex use code, inside, lex, mode, next, tokens
+from Rattle.syntax.specs.Stack use apply, depth_of, shallow, with
+from Rattle.syntax.types use Depth, Pop
+from Rattle.syntax.types use literals-Mode as Mode, token-Kind as Kind, token-Token as Token
+from native.List use drop, drop-drop, drop-length, drop_of_length-le, get_elem?, length, length-drop, take, take-append-drop
+from std.Bool use true
+from std.List use List, [], reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- The stack is a Vec with its innermost literal last; the spec's has it first.
+
+pub reverse-snoc : (v : List Mode) (x : Mode) → reverse (v ++ [ x ]) ≡ x ∷ reverse v
+reverse-snoc v x = reverse-append v [ x ]
+
+pub drop-at-mode : (xs : List Mode) (k : ℕ) (b : Mode) → get_elem? xs k ≡ some b → drop k xs ≡ b ∷ drop (suc k) xs
+drop-at-mode [] k b found = absurd cc
+drop-at-mode (x ∷ xs) zero b found = cc
+drop-at-mode (x ∷ xs) (suc k) b found = drop-at-mode xs k b found
+
+pub nonempty : (v : List Mode) (x : Mode) → get_elem? v (length v - 1) ≡ some x → 1 ≤ length v
+nonempty [] x found = absurd cc
+nonempty (m ∷ ms) x found = omega
+
+pub split-last : (v : List Mode) (x : Mode) → get_elem? v (length v - 1) ≡ some x → v ≡ take (length v - 1) v ++ [ x ]
+split-last v x found =
+    let n = length v in
+    let positive : 1 ≤ n = nonempty v x found in
+    let tail : drop (n - 1) v ≡ [ x ] =
+      drop-at-mode v (n - 1) x found ∙ ap (λ k. x ∷ drop k v) (let e : suc (n - 1) ≡ n = omega in e) ∙ ap (λ t. x ∷ t) (drop-length v) in
+    sym (take-append-drop (n - 1) v) ∙ ap (λ t. take (n - 1) v ++ t) tail
+
+pub reverse-last : (v : List Mode) (x : Mode) → get_elem? v (length v - 1) ≡ some x
+    → reverse v ≡ x ∷ reverse (take (length v - 1) v)
+reverse-last v x found = ap reverse (split-last v x found) ∙ reverse-snoc (take (length v - 1) v) x
+
+pub reverse-empty : (v : List Mode) → length v ≡ 0 → reverse v ≡ []
+reverse-empty [] none_there = refl
+reverse-empty (m ∷ ms) none_there = absurd omega
+
+-- ---- Depths stay below the bytes read, so `depth + 1` can't overflow.
+
+pub shallow-head : (n : ℕ) (m : Mode) (ms : List Mode) → shallow n (m ∷ ms) ≡ true → m.depth ≤ n
+shallow-head n m ms holds = grind (holds)
+
+pub shallow-mono : (n k : ℕ) (ms : List Mode) → n ≤ k → shallow n ms ≡ true → shallow k ms ≡ true
+shallow-mono n k [] le holds = refl
+shallow-mono n k (m ∷ ms) le holds = grind (holds, shallow-mono n k ms le)
+
+pub next-shallow : (n : ℕ) (last : Option Kind) (ms : List Mode) (c : ℕ) (rest : List ℕ)
+    → shallow n ms ≡ true → shallow (n + 1) (next last ms c rest).modes ≡ true
+unfolding code inside
+next-shallow n last [] c rest holds = grind
+next-shallow n last (m ∷ ms) c rest holds =
+    let top : m.depth ≤ n = shallow-head n m ms holds in
+    let below : shallow n ms ≡ true = grind (holds) in
+    let below_too : shallow (n + 1) ms ≡ true = shallow-mono n (n + 1) ms omega below in
+    grind (top, below_too)
+
+-- ---- One step of the loop.
+
+pub tokens-step : (src : List ℕ) (i c : ℕ) (last : Option Kind) (ms : List Mode) → get_elem? src i ≡ some c
+    → tokens (length (drop i src)) last ms (drop i src)
+      ≡ (next last ms c (drop (i + 1) src)).token
+        ∷ tokens (length (drop (i + (next last ms c (drop (i + 1) src)).token.length) src))
+            (some (next last ms c (drop (i + 1) src)).token.kind)
+            (next last ms c (drop (i + 1) src)).modes
+            (drop (i + (next last ms c (drop (i + 1) src)).token.length) src)
+tokens-step src i c last ms found =
+    let rest = drop (i + 1) src in
+    let s = next last ms c rest in
+    let shape : drop i src ≡ c ∷ rest = drop-at src i c found ∙ ap (λ k. c ∷ drop k src) (let e : suc i ≡ i + 1 = omega in e) in
+    let fits = next-fits last ms c rest in
+    let x = drop (i + s.token.length) src in
+    let joined : drop s.token.length (c ∷ rest) ≡ x = ap (drop s.token.length) (sym shape) ∙ drop-drop s.token.length i src in
+    let shorter : length x ≤ length rest = omega (length-drop (i + s.token.length) src, length-drop (i + 1) src, fits.0) in
+    let opened : tokens (length (drop i src)) last ms (drop i src)
+        ≡ s.token ∷ tokens (length rest) (some s.token.kind) s.modes (drop s.token.length (c ∷ rest)) =
+      ap (λ t. tokens (length t) last ms t) shape in
+    opened ∙ ap (λ t. s.token ∷ tokens (length rest) (some s.token.kind) s.modes t) joined
+      ∙ ap (λ t. s.token ∷ t) (tokens-fuel (length rest) (length x) (some s.token.kind) s.modes x shorter omega)
+
+pub tokens-end : (src : List ℕ) (i : ℕ) (last : Option Kind) (ms : List Mode) → length src ≤ i
+    → tokens (length (drop i src)) last ms (drop i src) ≡ []
+tokens-end src i last ms beyond = rw (drop_of_length-le src beyond) refl
+
+-- ---- Pop and Depth, done on the Vec by pop and then push.
+
+pub last-exists : (m : Mode) (ms : List Mode) → (x : Mode) × (get_elem? (m ∷ ms) (length ms) ≡ some x)
+last-exists m [] = (m, refl)
+last-exists m (y ∷ ys) = last-exists y ys
+
+pub pop-reverse : (v : List Mode) → reverse (take (length v - 1) v) ≡ apply Pop (reverse v)
+pop-reverse [] = refl
+pop-reverse (m ∷ ms) =
+    let found = last-exists m ms in
+    let at : get_elem? (m ∷ ms) (length (m ∷ ms) - 1) ≡ some found.0 =
+      ap (λ k. get_elem? (m ∷ ms) k) (let e : length (m ∷ ms) - 1 ≡ length ms = omega in e) ∙ found.1 in
+    rw (reverse-last (m ∷ ms) found.0 at) refl
+
+pub depth-reverse : (v : List Mode) (x : Mode) (d : ℕ) → get_elem? v (length v - 1) ≡ some x
+    → reverse (take (length v - 1) v ++ [ mode x.triple x.raw x.delimiter d ]) ≡ apply (Depth d) (reverse v)
+depth-reverse v x d found =
+    reverse-snoc (take (length v - 1) v) (mode x.triple x.raw x.delimiter d)
+      ∙ sym (ap (apply (Depth d)) (reverse-last v x found))
+
+-- ---- The token loop, in the terms its invariant uses.
+
+pub append-snoc : (a : List Token) (t : Token) (r : List Token) → a ++ (t ∷ r) ≡ (a ++ [ t ]) ++ r
+append-snoc [] t r = refl
+append-snoc (x ∷ xs) t r = ap (λ l. x ∷ l) (append-snoc xs t r)
+
+pub append-nil : (a : List Token) → a ++ [] ≡ a
+append-nil [] = refl
+append-nil (x ∷ xs) = ap (λ l. x ∷ l) (append-nil xs)
+
+pub drop-shape : (src : List ℕ) (i c : ℕ) → get_elem? src i ≡ some c → drop i src ≡ c ∷ drop (i + 1) src
+drop-shape src i c found = drop-at src i c found ∙ ap (λ k. c ∷ drop k src) (let e : suc i ≡ i + 1 = omega in e)
+
+pub loop-step : (src : List ℕ) (i c : ℕ) (last : Option Kind) (ms : List Mode) (done : List Token)
+    → get_elem? src i ≡ some c
+    → lex src ≡ done ++ tokens (length (drop i src)) last ms (drop i src)
+    → lex src ≡ (done ++ [ (next last ms c (drop (i + 1) src)).token ])
+        ++ tokens (length (drop (i + (next last ms c (drop (i + 1) src)).token.length) src))
+            (some (next last ms c (drop (i + 1) src)).token.kind)
+            (next last ms c (drop (i + 1) src)).modes
+            (drop (i + (next last ms c (drop (i + 1) src)).token.length) src)
+loop-step src i c last ms done found holds =
+    holds ∙ ap (λ r. done ++ r) (tokens-step src i c last ms found) ∙ append-snoc done _ _
+
+pub loop-end : (src : List ℕ) (i : ℕ) (last : Option Kind) (ms : List Mode) (done : List Token)
+    → length src ≤ i → lex src ≡ done ++ tokens (length (drop i src)) last ms (drop i src) → lex src ≡ done
+loop-end src i last ms done beyond holds =
+    holds ∙ ap (λ r. done ++ r) (tokens-end src i last ms beyond) ∙ append-nil done
+
+pub shallow-step : (i : ℕ) (last : Option Kind) (ms : List Mode) (c : ℕ) (rest : List ℕ)
+    → shallow i ms ≡ true → shallow (i + (next last ms c rest).token.length) (next last ms c rest).modes ≡ true
+shallow-step i last ms c rest holds =
+    shallow-mono (i + 1) (i + (next last ms c rest).token.length) (next last ms c rest).modes
+      (omega (next-fits last ms c rest).0) (next-shallow i last ms c rest holds)
+
+pub depth-bound : (n : ℕ) (top : Option Mode) (ms : List Mode) → shallow n (with top ms) ≡ true → depth_of top ≤ n
+depth-bound n none ms holds = omega
+depth-bound n (some m) ms holds = shallow-head n m ms holds
