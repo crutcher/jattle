@@ -197,15 +197,16 @@ functional claim is that it prints the output trace that `run` gives.
 | M0 Foundations | None. Toolchain, build, conformance harness. |
 | M1 Lexer | All tokens of Julia source, ASCII identifiers first and Unicode after |
 | M2 Parser | Expressions, statements, definitions, with a printer |
-| M3 Expressions | `Int64`, `Float64`, `Bool`, `Nothing`, arithmetic, comparison, `println` of these |
-| M4 Lowering and control flow | Variables, scopes, `if`, `while`, `for` over ranges, `&&`, short functions, `let`, `begin` |
-| M5 Types | `abstract type`, `struct`, `mutable struct`, tuples, unions, `isa`, `<:`, `typeof` |
-| M6 Functions and dispatch | Generic functions, methods, multiple dispatch, closures, varargs, keyword arguments |
-| M7 Heap and arrays | The collector, `Vector`, `String`, `Symbol`, `Char`, indexing, iteration protocol |
-| M8 Parametric types | `struct P{T}`, `where`, `UnionAll`, parametric methods, `Vector{T}`, `Dict{K,V}` |
-| M9 Exceptions and text | `try`, `catch`, `finally`, `throw`, `error`, string interpolation, `show` and `print` |
-| M10 Modules and the CLI | `module`, `import`, `using`, `const`, `global`, the prelude in Julia, a REPL |
-| M11 Metaprogramming | `quote`, `Expr`, `eval`, `macro`, hygiene |
+| M3 Test matchers | None. A matcher library for Rattle tests (`crates/expect`), and the lexer's and parser's tests rewritten with it |
+| M4 Expressions | `Int64`, `Float64`, `Bool`, `Nothing`, arithmetic, comparison, `println` of these |
+| M5 Lowering and control flow | Variables, scopes, `if`, `while`, `for` over ranges, `&&`, short functions, `let`, `begin` |
+| M6 Types | `abstract type`, `struct`, `mutable struct`, tuples, unions, `isa`, `<:`, `typeof` |
+| M7 Functions and dispatch | Generic functions, methods, multiple dispatch, closures, varargs, keyword arguments |
+| M8 Heap and arrays | The collector, `Vector`, `String`, `Symbol`, `Char`, indexing, iteration protocol |
+| M9 Parametric types | `struct P{T}`, `where`, `UnionAll`, parametric methods, `Vector{T}`, `Dict{K,V}` |
+| M10 Exceptions and text | `try`, `catch`, `finally`, `throw`, `error`, string interpolation, `show` and `print` |
+| M11 Modules and the CLI | `module`, `import`, `using`, `const`, `global`, the prelude in Julia, a REPL |
+| M12 Metaprogramming | `quote`, `Expr`, `eval`, `macro`, hygiene |
 
 Each milestone is one stack of pull requests. Its issues say what is proved and what is tested.
 

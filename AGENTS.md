@@ -75,3 +75,6 @@ issue.
 - `tools/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
   (#6). `tools/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.
 - A later milestone's epic is split into task issues when its turn comes.
+- Milestones that add Julia features are `M1`, `M2` and so on. Milestones for tooling (test libraries,
+  build, conformance infrastructure) are `T1`, `T2` and so on. Their order relative to each other is
+  stated in the epics ("starts after ..."), never by renumbering.
