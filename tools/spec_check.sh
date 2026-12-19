@@ -25,21 +25,42 @@ printf 'pub mod types\npub mod specs\n' > "$project/src/syntax.antt"
 python3 - "$crate/src" > "$project/src/syntax/types.antt" <<'PY'
 import pathlib, re, sys
 src = pathlib.Path(sys.argv[1])
-body = re.search(r"pub enum Kind \{(.*?)^\}", (src / "token.rt").read_text(), re.S | re.M).group(1)
 print("-- Made by tools/spec_check.sh from the crate's source, as Rattle would make it.")
 print("from Prim.Native.Nat use ℕ")
 print("from std.Bool use Bool")
 print("from std.List use List, [], ◌∷◌")
-print("pub data token-Kind : Type 0 where")
-for name, payload in re.findall(r"^\s*(\w+)(\(u32\))?,", body, re.M):
-    print(f"  {name} : {'ℕ → ' if payload else ''}token-Kind")
-# Each struct is a record of its fields, named after its module.
-types = {"bool": "Bool", "u8": "ℕ", "u32": "ℕ", "usize": "ℕ", "Kind": "token-Kind"}
+# Enums are data types and structs are records, each named after its module, in an order in which
+# each comes after the types that it names.
+types = {"bool": "Bool", "u8": "ℕ", "u32": "ℕ", "usize": "ℕ"}
+items = []
 for file in sorted(src.glob("*.rt")):
-    for name, fields in re.findall(r"^pub struct (\w+) \{(.*?)^\}", file.read_text(), re.S | re.M):
-        print(f"pub record {file.stem}-{name} : Type 0 where")
-        for field, ty in re.findall(r"^\s*pub (\w+): (\w+),", fields, re.M):
-            print(f"  pub {field} : {types[ty]}")
+    text = file.read_text()
+    for name, variants in re.findall(r"^pub enum (\w+) \{(.*?)^\}", text, re.S | re.M):
+        cases = re.findall(r"^\s*(\w+)(?:\((\w+)\))?,", variants, re.M)
+        items.append(("data", f"{file.stem}-{name}", name, cases))
+    for name, fields in re.findall(r"^pub struct (\w+) \{(.*?)^\}", text, re.S | re.M):
+        items.append(("record", f"{file.stem}-{name}", name, re.findall(r"^\s*pub (\w+): (\w+),", fields, re.M)))
+local = {short: full for _, full, short, _ in items}
+done = set(types)
+while items:
+    for item in items:
+        kind, full, short, parts = item
+        needs = {t for _, t in parts if t}
+        if needs <= done | {""}:
+            if kind == "data":
+                print(f"pub data {full} : Type 0 where")
+                for case, payload in parts:
+                    print(f"  {case} : {(types.get(payload) or local[payload]) + ' → ' if payload else ''}{full}")
+            else:
+                print(f"pub record {full} : Type 0 where")
+                for field, ty in parts:
+                    print(f"  pub {field} : {types.get(ty) or local[ty]}")
+            done.add(short)
+            types[short] = full
+            items.remove(item)
+            break
+    else:
+        raise SystemExit(f"can't order the types: {[i[1] for i in items]}")
 for name, items in re.findall(r"^pub const (\w+): \[u32; \d+\] = \[(.*?)\];", (src / "unicode.rt").read_text(), re.S | re.M):
     numbers = ", ".join(re.findall(r"\d+", items))
     print(f"abbrev pub unicode-{name} : List ℕ")
