@@ -1,8 +1,16 @@
 //! What the parser reads and writes: JuliaSyntax's `ParseStream` (specs/Stream.antt). The types here
 //! are the ones the spec uses, so that the parser's results are the spec's values.
 
-use crate::token::Kind;
-use crate::tree::Head;
+use crate::classes::is_takes_suffix_flag;
+use crate::kinds::{code, point};
+use crate::token::{Kind, Token};
+use crate::tree::{Head, Node};
+use crate::unicode::is_operator_suffix;
+use crate::utf8::decode;
+
+ghost { use Rattle.syntax.specs.Stream as spec };
+ghost { use Rattle.syntax.specs.Model as m };
+ghost { from native.List use get_elem? };
 
 /// A problem found while parsing: the bytes from `first` up to `stop`, and what is wrong.
 #[derive(Drop)]
@@ -84,4 +92,231 @@ pub struct Ctx {
 pub struct Dotted {
     pub dot: bool,
     pub t: Ahead,
+}
+
+/// The parser's state: how many tokens it has read, whether the last was whitespace, the next byte,
+/// the output and diagnostics so far, and what the last parse function to give something gave. The
+/// source and its tokens are passed beside it. specs/Model.antt says which spec `Stream` it is.
+#[derive(Drop)]
+pub struct State {
+    pub next: usize,
+    pub after_space: bool,
+    pub byte: usize,
+    pub out: Vec<Node>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub value: usize,
+    pub brackets: Brackets,
+    pub sep: Sep,
+    pub cat: Cat,
+    pub array_order: usize,
+}
+
+/// Whether two kinds are the same.
+pub fn same(a: Kind, b: Kind) -> bool
+    ensures { result ≡ spec.same a b }
+{
+    code(a) == code(b) && point(a) == point(b)
+}
+
+/// Whitespace, a line break or a comment: JuliaSyntax's `is_whitespace`.
+pub fn is_whitespace(k: Kind) -> bool
+    ensures { result ≡ spec.is_whitespace k }
+{
+    same(k, Kind::Whitespace) || same(k, Kind::NewlineWs) || same(k, Kind::Comment)
+}
+
+/// What `peek` passes over: whitespace and comments, and line breaks too if `nl`.
+pub fn skipped(nl: bool, k: Kind) -> bool
+    ensures { result ≡ spec.skipped nl k }
+{
+    same(k, Kind::Whitespace) || same(k, Kind::Comment) || (nl && same(k, Kind::NewlineWs))
+}
+
+/// Where the last character of `width` bytes at `first` begins.
+pub fn last_start(src: &[u8], first: usize, width: usize) -> usize
+    requires { 1 ≤ width }
+    requires { first + width ≤ length src.now }
+    ensures { result ≡ spec.last_start src.now first width }
+    ensures in_source { result < length src.now }
+{
+    let mut i = first + width - 1;
+    let mut f: usize = 3;
+    while f > 0 {
+        if i <= first {
+            return i;
+        }
+        let b = src[i];
+        if 128 <= b && b < 192 {
+            i -= 1;
+            f -= 1;
+        } else {
+            return i;
+        }
+    }
+    i
+}
+
+/// Whether an operator token at `first` in the source has a suffix, as in `+₁`.
+pub fn suffixed(src: &[u8], first: usize, t: Token) -> bool
+    requires { first + t.length ≤ length src.now }
+    ensures { result ≡ spec.suffixed src.now first t }
+{
+    if !is_takes_suffix_flag(t.kind) || t.length < 2 {
+        return false;
+    }
+    let i = last_start(src, first, t.length);
+    let d = decode(src[i], &src[i + 1..]);
+    d.valid && is_operator_suffix(d.point)
+}
+
+/// The `n`th token ahead that isn't skipped, counting from 1, or `EndMarker` past the last.
+pub fn peek_token(n: usize, nl: bool, src: &[u8], tokens: &[Token], s: &State) -> Ahead
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.peek_token n nl (m.model src.now tokens.now s.now) }
+{
+    let mut i = s.next;
+    let mut k = n;
+    let mut space = s.after_space;
+    let mut byte = s.byte;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if skipped(nl, t.kind) {
+            space = true;
+        } else if k <= 1 {
+            return Ahead { kind: t.kind, space: space || is_whitespace(t.kind), suffix: suffixed(src, byte, t), first: byte, length: t.length };
+        } else {
+            k -= 1;
+            space = is_whitespace(t.kind);
+        }
+        byte += t.length;
+        i += 1;
+    }
+    Ahead { kind: Kind::EndMarker, space, suffix: false, first: byte, length: 0 }
+}
+
+/// `flags | bit`, for a flag of one bit.
+pub fn with_flag(flags: u16, bit: u16) -> u16
+    requires { 1 ≤ bit }
+    requires { flags + bit < 65536 }
+    ensures { result ≡ spec.with_flag flags bit }
+{
+    if (flags / bit) % 2 == 1 { flags } else { flags + bit }
+}
+
+/// A token's kind, or `remap` if there is one.
+pub fn remap_or(remap: Option<Kind>, k: Kind) -> Kind
+    ensures { result ≡ spec.remap_or remap k }
+{
+    match remap {
+        None => k,
+        Some(r) => r,
+    }
+}
+
+/// Appends a node to the output.
+pub fn put(n: Node, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.put n (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    s.out.push(n);
+}
+
+/// Reads the next token, `t`, into the output, with `flags`.
+fn take(flags: u16, remap: Option<Kind>, t: Token, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { flags < 1024 }
+    requires { get_elem? tokens.now s.old.next ≡ Some t }
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.take flags remap t (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+    ensures next { s.new.next ≡ s.old.next + 1 }
+{
+    let space = is_whitespace(t.kind);
+    let f0 = if suffixed(src, s.byte, t) { with_flag(flags, 4) } else { flags };
+    let f = if space { with_flag(f0, 1) } else { f0 };
+    let k = if space { t.kind } else { remap_or(remap, t.kind) };
+    s.out.push(Node { head: Head::Token(k), flags: f, span: t.length, descendants: 0, leaf: true, orig: t.kind });
+    s.next += 1;
+    s.after_space = space;
+    s.byte += t.length;
+}
+
+/// Reads the skipped tokens before the next one, and with `upto`, that one too: `_bump_until_n`.
+pub fn bump_until(upto: bool, nl: bool, flags: u16, remap: Option<Kind>, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { flags < 1024 }
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_until upto nl flags remap (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    while s.next < tokens.len() {
+        let t = tokens[s.next];
+        if skipped(nl, t.kind) {
+            take(flags, remap, t, src, tokens, s);
+        } else {
+            if upto {
+                take(flags, remap, t, src, tokens, s);
+            }
+            return;
+        }
+    }
+}
+
+/// JuliaSyntax's `bump`: reads the next token and what is skipped before it.
+pub fn bump(flags: u16, nl: bool, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { flags < 1024 }
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump flags nl (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_until(true, nl, flags, None, src, tokens, s);
+}
+
+/// `bump` with `remap_kind`.
+pub fn bump_as(k: Kind, flags: u16, nl: bool, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { flags < 1024 }
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_as k flags nl (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_until(true, nl, flags, Some(k), src, tokens, s);
+}
+
+/// JuliaSyntax's `bump_trivia`: reads only what is skipped before the next token.
+pub fn bump_trivia(nl: bool, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_trivia nl (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_until(false, nl, 0, None, src, tokens, s);
+}
+
+/// The place in the output: JuliaSyntax's `position`.
+pub fn position(src: &[u8], tokens: &[Token], s: &State) -> Mark
+    ensures { result ≡ spec.position (m.model src.now tokens.now s.now) }
+{
+    Mark { byte: s.byte, count: s.out.len() }
+}
+
+/// Gives a value.
+pub fn give(v: usize, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.give v (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    s.value = v;
+}
+
+/// Records a diagnostic.
+pub fn diagnose(first: usize, stop: usize, warning: bool, message: Vec<u8>, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.diagnose first stop warning message (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    s.diagnostics.push(Diagnostic { first, stop, warning, message });
+}
+
+/// JuliaSyntax's `emit`: a node over everything read since `mark`.
+pub fn emit(mark: Mark, head: Head, flags: u16, src: &[u8], tokens: &[Token], s: &mut State)
+    ensures { m.model src.now tokens.now s.new ≡ spec.emit mark head flags (m.model src.now tokens.now s.old) }
+    ensures same_input { (s.new.next ≡ s.old.next) × (s.new.byte ≡ s.old.byte) }
+{
+    let n = Node { head, flags, span: s.byte.saturating_sub(mark.byte), descendants: s.out.len().saturating_sub(mark.count), leaf: false, orig: Kind::EndMarker };
+    s.out.push(n);
 }

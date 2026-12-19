@@ -45,7 +45,7 @@ done = set(types)
 while items:
     for item in items:
         kind, full, short, parts = item
-        needs = {t for _, t in parts if t}
+        needs = {re.sub(r"^Vec<(.*)>$", r"\1", t) for _, t in parts if t}
         if needs <= done | {""}:
             if kind == "data":
                 print(f"pub data {full} : Type 0 where")
@@ -54,7 +54,9 @@ while items:
             else:
                 print(f"pub record {full} : Type 0 where")
                 for field, ty in parts:
-                    print(f"  pub {field} : {types.get(ty) or local[ty]}")
+                    inner = re.fullmatch(r"Vec<(.*)>", ty)
+                    name = types.get(ty) or (("List " + (types.get(inner.group(1)) or local[inner.group(1)])) if inner else local[ty])
+                    print(f"  pub {field} : {name}")
             done.add(short)
             types[short] = full
             items.remove(item)
