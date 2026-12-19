@@ -6,10 +6,10 @@
 -- forms. Here a function that recurs is named by a value of `Which`, and `run` dispatches on it
 -- with fuel, which every call takes one of. So each function below is plain, and takes `go`, the
 -- run with what fuel is left, for its calls.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.syntax.specs.Stream use
     Ahead, Mark, Stream, bump, bump_as, bump_invisible, bump_invisible_error, bump_trivia, diagnose_between,
-    diagnose_next, diagnose_space, emit, emit_error, give, glue_two, invisible_error, is_trivia, node_at, peek,
+    Cat, diagnose_next, diagnose_space, emit, emit_error, give, glue_two, invisible_error, is_trivia, node_at, peek,
     peek_token, position, reset_at, same, split_last, start, trivia_flag, with_flag
 from Rattle.syntax.specs.Classes use
     is_block_continuation_keyword, is_contextual_keyword, is_error, is_keyword, is_literal, is_number,
@@ -25,7 +25,8 @@ from Rattle.syntax.types use
     TripleQuote, Backtick, TripleBacktick, LongArrow,
     UnicodeOperator, token-Kind as Kind, token-Token as Token
 from Rattle.syntax.types use
-    Block, Call, CharLit, Comparison, Curly, Dotcall, Filter, Generator, Iteration, Parameters, DotAndAnd, DotEq, DotOpEq, DotOrOr, Error, Juxtapose, Parens, StringLit,
+    Block, Braces, Bracescat, Call, CharLit, Comparison, Comprehension, Curly, Dotcall, Filter, Generator, Hcat,
+    Iteration, Ncat, Nrow, Parameters, Ref, Row, TypedComprehension, TypedHcat, TypedNcat, TypedVcat, Vcat, Vect, DotAndAnd, DotEq, DotOpEq, DotOrOr, Error, Juxtapose, Parens, StringLit,
     Tombstone, Toplevel, Tuple, tree-Head as Head, tree-Node as Node, Token as HeadToken
 from Rattle.syntax.types use
     classes-Prec as Prec, Arrow as PArrow, Assignment, Bitshift, Colon as PColon, Comparison as PComparison,
@@ -199,6 +200,15 @@ pub data Which : Type 0 where
   IterationSpec : Which
   -- `parse_paren`, with `check_identifiers` and `has_unary_prefix`
   Paren : Bool → Bool → Which
+  -- `parse_cat`, with its closer and `end_is_symbol`
+  CatOf : Kind → Bool → Which
+  -- `parse_array`, with its mark, closer and `end_is_symbol`, and its loop with the order to restore,
+  -- the dimension and the binding power
+  Array : Mark → Kind → Bool → Which
+  ArrayLoop : Mark → Kind → ℕ → ℕ → ℕ → Which
+  -- `parse_array_inner`'s loop, with the binding power it was called with, its mark, dimension and
+  -- binding power
+  ArrayInner : ℕ → Mark → ℕ → ℕ → Which
   -- `parse_call_chain`'s loop, with `maybe_strmac` and the last identifier's place and kind
   CallChainLoop : Mark → Bool → ℕ → Kind → Which
   -- What later layers of #17 will parse: reserved words, and brackets, strings and macros in atoms
@@ -523,6 +533,25 @@ dotted k = cond (same k BarBar) DotOrOr (cond (same k AmpAmp) DotAndAnd (cond (s
 abbrev pub token_flags : Ahead → ℕ
 token_flags t = cond t.suffix 4 0
 
+abbrev pub cat_of : Head → ℕ → ℕ → Cat
+cat_of head flags dim = record { head = head; flags = flags; dim = dim }
+
+-- `emit_braces(ps, mark, ckind, cflags, dim)`
+abbrev pub emit_braces : Mark → Stream → Stream
+emit_braces mark s =
+    let c = s.cat in
+    let s1 = cond (same_head c.head Hcat) (emit mark Row 0 s)
+               (cond (same_head c.head Ncat) (emit mark Nrow (c.dim * 256) s) s) in
+    cond (same_head c.head Vect || same_head c.head Comprehension)
+      (emit mark Braces (cond (eqb c.flags 512) 512 0) s1)
+      (emit mark Bracescat 0 s1)
+
+-- The head of indexing `a[...]` for what `parse_cat` found.
+abbrev pub typed_head : Head → Head
+typed_head h =
+    cond (same_head h Vect) Ref (cond (same_head h Hcat) TypedHcat (cond (same_head h Vcat) TypedVcat
+      (cond (same_head h Comprehension) TypedComprehension TypedNcat)))
+
 -- ---- The parse functions
 
 -- `parse_LtoR(ps, down, is_op)`'s loop
@@ -801,7 +830,9 @@ parse_where_chain go mark ctx0 s =
     cond (not (same (peek_k ctx s) KwWhere)) s
       (let s1 = bump_trivia true (bump_c trivia_flag ctx s) in
        cond (same (peek_k ctx s1) LBrace)
-         (go (WhereChain mark) ctx0 (emit mark (HeadToken KwWhere) 0 (go AtomLater ctx s1)))
+         (let m = position s1 in
+          let s2 = go (CatOf RBrace ctx.end_symbol) ctx (bump_c trivia_flag ctx s1) in
+          go (WhereChain mark) ctx0 (emit mark (HeadToken KwWhere) 0 (emit_braces m s2)))
          (go (WhereChain mark) ctx0 (emit mark (HeadToken KwWhere) 0 (go (ComparisonExpr false) ctx s1))))
 
 -- `parse_where`
@@ -1058,7 +1089,7 @@ abbrev pub orig_at : ℕ → Stream → Kind
 orig_at at s = elim (node_at at s) [ | none ↦ EndMarker | some n ↦ cond n.leaf n.orig EndMarker ]
 
 -- `parse_call_chain`: calls, indexing, field access, `'` and curly braces after an atom. Macro calls,
--- string macros, indexing and `do` come with later layers (#17).
+-- string macros and `do` come with later layers (#17).
 abbrev pub parse_call_chain : Go → Mark → Bool → Ctx → Stream → Stream
 parse_call_chain go mark is_macrocall ctx s =
     cond (behind_is (on_token is_number) s && same (peek_k ctx s) LParen) s
@@ -1104,11 +1135,133 @@ parse_call_chain_loop go mark strmac last_at last_orig ctx s =
                (let s3 = go (Atom false false) ctx s2 in
                 let at = behind_at true s3.count s3 in
                 go (CallChainLoop mark true at (orig_at at s3)) ctx (emit mark (HeadToken Dot) 0 s3))))))))
+      (cond (same k LBracket)
+         (let s1 = go (CatOf RBracket ctx.end_symbol) (record ctx { end_symbol = true })
+                     (bump_c trivia_flag ctx (bump_disallowed_space ctx s)) in
+          again (emit mark (typed_head s1.cat.head) (s1.cat.flags + s1.cat.dim * 256) s1))
       (cond (same k Prime && not t.space) (again (emit mark Call postfix_op_flag (bump_id 0 ctx s)))
       (cond (same k LBrace)
          (let s1 = go (CallArglist RBrace) ctx (bump_c trivia_flag ctx (bump_disallowed_space ctx s)) in
           again (emit mark Curly (delim_flags s1) s1))
-         s))))
+         s)))))
+
+-- ---- Arrays: `[...]` and `{...}`
+
+abbrev pub sep_mismatch : List ℕ
+sep_mismatch = bytes "cannot mix space and ;; separators in an array expression, except to wrap a line"
+
+abbrev pub separator : Bool → ℕ → ℕ → Stream → Stream
+separator stop dim semis s = record s { sep = record { stop = stop; dim = dim; semis = semis } }
+
+-- `parse_array_separator`
+abbrev pub parse_array_separator : Ctx → Stream → Stream
+parse_array_separator ctx s =
+    let mark = position s in
+    let t = peek_token 1 true s in
+    cond (same t.kind Semicolon)
+      (let s1 = semis (length s.rest) 1 (bump_trivia true s) in
+       let n = s1.value in
+       let had_newline = same (peek_k ctx s1) NewlineWs in
+       let s2 = bump_trivia true s1 in
+       cond (eqb n 2)
+         (cond (eqb s2.array_order 1)
+            (cond had_newline (separator false 2 0 s2)
+               (separator false n n (emit_error mark Error trivia_flag sep_mismatch s2)))
+            (separator false n n (record s2 { array_order = 2 })))
+         (separator false n n s2))
+      (let t1 = peek_t 1 ctx s in
+       let k = t1.kind in
+       cond (same k NewlineWs)
+         (let s1 = bump_trivia true s in
+          cond (same (peek_k ctx s1) RBracket) (separator true 0 0 s1) (separator false 1 1 s1))
+         (cond (same k Comma)
+            (separator false 1 1 (bump_error trivia_flag (bytes "unexpected comma in array expression") ctx s))
+            (cond (t1.space && not (is_closing_token ctx k))
+               (cond (eqb s.array_order 2)
+                  (separator false 2 0 (bump_trivia_error trivia_flag true sep_mismatch s))
+                  (separator false 2 0 (record s { array_order = 1 })))
+               (separator true 0 0 s))))
+  where
+    -- The `;` in a row, bumped, and their number as the value.
+    semis : ℕ → ℕ → Stream → Stream
+    semis zero n s = give n s
+    semis (suc f) n s0 =
+        let s = bump_c trivia_flag ctx s0 in
+        let t = peek_t 1 ctx s in
+        cond (not (same t.kind Semicolon)) (give n s)
+          (semis f (suc n) (cond t.space (bump_disallowed_space ctx s) s))
+
+-- A `row` node for whitespace, and else an `nrow` of the dimension.
+abbrev pub emit_row : Mark → ℕ → ℕ → Stream → Stream
+emit_row mark semis dim s = cond (eqb semis 0) (emit mark Row 0 s) (emit mark Nrow (dim * 256) s)
+
+-- `parse_array_inner(ps, binding_power)`'s loop, with its mark, the dimension and the binding power
+-- so far, as numbers of `;`. It gives what stopped it in `sep`.
+abbrev pub parse_array_inner : Go → ℕ → Mark → ℕ → ℕ → Ctx → Stream → Stream
+parse_array_inner go b mark dim bp ctx s =
+    cond (leb (suc b) bp) (separator false dim bp s)
+      (cond (is_closing_token ctx (peek_k ctx s)) (separator true 0 0 s)
+         (cond (eqb bp b)
+            (let m = position s in
+             let s1 = parse_array_separator ctx (go EqStar ctx s) in
+             go (ArrayInner b m s1.sep.dim s1.sep.semis) ctx s1)
+            (let s1 = go (ArrayInner bp mark dim bp) ctx s in
+             let next = s1.sep in
+             go (ArrayInner b mark next.dim next.semis) ctx (emit_row mark bp dim s1))))
+
+-- `parse_array`'s loop, with its mark and closer, and the dimension and binding power so far.
+abbrev pub parse_array_loop : Go → Mark → Kind → ℕ → ℕ → ℕ → Ctx → Stream → Stream
+parse_array_loop go mark closer saved dim bp ctx s =
+    let s1 = go (ArrayInner bp mark 0 bp) ctx s in
+    let next = s1.sep in
+    cond next.stop
+      (let s2 = bump_closing_token closer [] ctx s1 in
+       record s2 { array_order = saved;
+                   cat = cond (eqb bp 1) (cat_of Vcat 0 0) (cond (eqb bp 0) (cat_of Hcat 0 0) (cat_of Ncat 0 dim)) })
+      (go (ArrayLoop mark closer saved next.dim next.semis) ctx (emit_row mark bp dim s1))
+
+-- `parse_array(ps, mark, closer, end_is_symbol)`
+abbrev pub parse_array : Go → Mark → Kind → Bool → Ctx → Stream → Stream
+parse_array go mark closer end_is_symbol ctx0 s0 =
+    let ctx = record ctx0 { end_symbol = end_is_symbol } in
+    let saved = s0.array_order in
+    let s = parse_array_separator ctx (record s0 { array_order = 0 }) in
+    cond s.sep.stop
+      (record (bump_closing_token closer [] ctx s) { array_order = saved; cat = cat_of Hcat 0 0 })
+      (go (ArrayLoop mark closer saved s.sep.dim s.sep.semis) ctx s)
+
+-- `parse_vect(ps, closer, prefix_trailing_comma)`
+abbrev pub parse_vect : Go → Kind → Bool → Ctx → Stream → Stream
+parse_vect go closer prefix_trailing ctx s0 =
+    let s = go (BracketsOf closer AfterVect true) ctx s0 in
+    let f = cond (eqb s.brackets.items 0 && prefix_trailing) 512 (delim_flags s) in
+    record s { cat = cat_of Vect f 0 }
+
+-- `parse_comprehension(ps, mark, closer)`
+abbrev pub parse_comprehension : Go → Mark → Kind → Ctx → Stream → Stream
+parse_comprehension go mark closer ctx0 s =
+    let ctx = record ctx0 { whitespace_newline = true; space_sensitive = false; end_symbol = false } in
+    record (bump_closing_token closer [] ctx (go (Generator mark) ctx s)) { cat = cat_of Comprehension 0 0 }
+
+-- `parse_cat(ps, closer, end_is_symbol)`: after the opening bracket. It gives what it found in `cat`.
+abbrev pub parse_cat : Go → Kind → Bool → Ctx → Stream → Stream
+parse_cat go closer end_is_symbol ctx0 s =
+    let ctx = record ctx0 { range_colon_enabled = true; space_sensitive = true; where_enabled = true;
+                            whitespace_newline = false; for_generator = true } in
+    let k = peek 1 true s in
+    let mark = position s in
+    cond (same k closer) (parse_vect go closer false ctx s)
+      (cond (same k Semicolon)
+         (let saved = s.array_order in
+          let s1 = parse_array_separator ctx (record (bump_trivia true s) { array_order = 0 }) in
+          record (bump_closing_token closer [] ctx s1) { array_order = saved; cat = cat_of Ncat 0 s1.sep.dim })
+         (let s1 = go EqStar ctx s in
+          let k1 = peek 1 true s1 in
+          cond (same k1 Comma || (is_closing_token ctx k1 && not (same k1 Semicolon)))
+            (parse_vect go closer (same k1 Comma)
+               ctx (cond (same k1 Comma) (bump trivia_flag true s1) s1))
+            (cond (same k1 KwFor) (parse_comprehension go mark closer ctx s1)
+               (go (Array mark closer end_is_symbol) ctx s1))))
 
 -- `parse_unary`
 abbrev pub parse_unary : Go → Ctx → Stream → Stream
@@ -1219,14 +1372,18 @@ parse_atom go check has ctx s0 =
          (cond (same k KwVar && same (peek_t 2 ctx s).kind Quote && not (peek_t 2 ctx s).space) (go AtomLater ctx s)
             (cond (check && is_closing_token ctx k) (bump_error 0 (bytes "invalid identifier") ctx s) (bump_id 0 ctx s)))
       (cond (same k LParen) (go (Paren check has) ctx s)
-      (cond (same k LBracket || same k LBrace || same k At || is_string_delim k ||
+      (cond (same k LBracket)
+         (let s1 = go (CatOf RBracket ctx.end_symbol) ctx (bump_c trivia_flag ctx s) in
+          emit mark s1.cat.head (s1.cat.flags + s1.cat.dim * 256) s1)
+      (cond (same k LBrace) (emit_braces mark (go (CatOf RBrace ctx.end_symbol) ctx (bump_c trivia_flag ctx s)))
+      (cond (same k At || is_string_delim k ||
                same k Backtick || same k TripleBacktick) (go AtomLater ctx s)
       (cond (is_literal k) (bump_c 0 ctx s)
       (cond (is_closing_token ctx k)
          (invisible_error 0 []
             (diagnose_next false (cond (same k EndMarker) (bytes "premature end of input")
                                     (bytes "unexpected `" ++ kind_text k ++ bytes "`")) s))
-         (bump_error 0 (bytes "invalid syntax atom") ctx s))))))))))))))
+         (bump_error 0 (bytes "invalid syntax atom") ctx s))))))))))))))))
   where
     operator_atom : Dotted → Kind → Mark → Stream → Stream
     operator_atom d k mark s =
@@ -1324,6 +1481,10 @@ dispatch go (IterationSpecsLoop mark) ctx s = parse_iteration_specs_loop go mark
 dispatch go IterationSpec ctx s = parse_iteration_spec go ctx s
 dispatch go (Paren check has) ctx s = parse_paren go check has ctx s
 dispatch go (CallChainLoop mark strmac at orig) ctx s = parse_call_chain_loop go mark strmac at orig ctx s
+dispatch go (CatOf closer end_is_symbol) ctx s = parse_cat go closer end_is_symbol ctx s
+dispatch go (Array mark closer end_is_symbol) ctx s = parse_array go mark closer end_is_symbol ctx s
+dispatch go (ArrayLoop mark closer saved dim bp) ctx s = parse_array_loop go mark closer saved dim bp ctx s
+dispatch go (ArrayInner b mark dim bp) ctx s = parse_array_inner go b mark dim bp ctx s
 
 -- Runs a parse function with fuel. Out of fuel, it gives the stream as it is.
 abbrev pub run : ℕ → Which → Ctx → Stream → Stream
