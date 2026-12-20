@@ -18,12 +18,15 @@ proofs: the widest is the one to import, and a narrower copy is a sign of a lemm
 Where it looks:
 - AnTT's `native` (antt/lib/native/src) and `std` (antt/lib/src) libraries;
 - Rattle's libraries' specs (`Rattle.<crate>.specs.*`), lemmas under `specs/Lemmas` included;
+- Rattle's logic libraries (`RattleIntegers`, `RattleIeee`, `RattleSep`, ...), each named by its
+  `antt-project.json`;
 - Jattle's crates: `specs/` and `lemmas/` (importable from other crates) and `proofs/` (only from the
   crate itself), marked as such.
 Rattle's own `proofs/` directories aren't listed, since no other crate can import them.
 """
 
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -45,6 +48,16 @@ def sources():
     ]
     for crate in sorted((RATTLE / "rattle/library").glob("*/specs")):
         out.append((f"Rattle.{crate.parent.name}.specs", crate, ""))
+    # Rattle's logic libraries (RattleIntegers, RattleIeee, RattleSep, ...), each named by its antt-project.json.
+    for project in sorted((RATTLE / "rattle/logic").rglob("antt-project.json")):
+        if "/tests/" in str(project):
+            continue
+        try:
+            name = json.loads(project.read_text()).get("name")
+        except (OSError, ValueError):
+            continue
+        if name and (project.parent / "src").is_dir():
+            out.append((name, project.parent / "src", ""))
     for crate in sorted((ROOT / "crates").iterdir()):
         if (crate / "specs").is_dir():
             out.append((f"Rattle.{crate.name}.specs", crate / "specs", ""))
