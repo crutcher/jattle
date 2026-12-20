@@ -456,13 +456,20 @@ def gen_m4_expr(c):
             sp = b" " if c.draw(1) else b""
             return expr(depth - 1) + sp + op + sp + expr(depth - 1)
         if k == 5:
-            return [b"-", b"!", b"+"][c.draw(2)] + expr(depth - 1)
+            # In parentheses: `+` then `+(x;)` would lex as the `++` operator's call.
+            return b"(" + [b"-", b"!", b"+"][c.draw(2)] + expr(depth - 1) + b")"
         if k == 6:
             # Parentheses, and now and then a block in them, `(a; b)`, whose parse holds a TOMBSTONE (#308).
             inner = [expr(depth - 1) for _ in range([1, 1, 1, 2, 3][c.draw(4)])]
             return b"(" + b"; ".join(inner) + (b";" if c.draw(7) == 0 else b"") + b")"
         if k == 7:
-            return b"f(" + b", ".join(expr(depth - 1) for _ in range(c.draw(3))) + b")"
+            # Arguments, now and then a keyword one, bare or in parentheses (`kw` in Julia's Expr, #307).
+            def argument():
+                if c.draw(4) == 0:
+                    kw = [b"x", b"y"][c.draw(1)] + b" = " + expr(depth - 1)
+                    return b"(" + kw + b")" if c.draw(1) else kw
+                return expr(depth - 1)
+            return b"f(" + b", ".join(argument() for _ in range(c.draw(3))) + b")"
         return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
 
     out = bytearray()
@@ -517,23 +524,36 @@ def gen_m4_program(c):
             return "(" + "; ".join(expr(depth - 1) for _ in range([1, 1, 2][c.draw(2)])) + ")"
         if k == 8:
             f = calls[c.draw(len(calls) - 1)]
-            return f + "(" + ", ".join(argument(depth - 1) for _ in range(c.draw(3))) + ")"
+            names = ["x", "y"]
+            return f + "(" + ", ".join(argument(depth - 1, names) for _ in range(c.draw(3))) + ")"
         if k == 9:
             return expr(depth - 1) + " < " + expr(depth - 1) + " <= " + expr(depth - 1)
         return "(" + ["x", "y"][c.draw(1)] + " = " + expr(depth - 1) + ")"
 
-    def argument(depth):
-        # A call's argument: an assignment there is a keyword argument in Julia (#307), so it is
-        # put inside an infix call.
+    def argument(depth, names):
+        # A call's argument: an assignment there, in parentheses or not, is a keyword argument in
+        # Julia (#307), which no builtin takes. Each name once in a call: a repeated one is an error
+        # in Julia's lowering.
         a = expr(depth)
-        return "1 * " + a if a.lstrip("(").startswith(("x = ", "y = ")) else a
+        inner = a.lstrip("(")
+        for n in ("x", "y"):
+            if inner.startswith(n + " = "):
+                # Already a keyword argument, in parentheses: once per name, or in an infix call.
+                if n in names:
+                    names.remove(n)
+                    return a
+                return "1 * " + a
+        if names and c.draw(9) == 0:
+            return names.pop() + " = " + a
+        return a
 
     def statement():
         k = c.draw(5)
         if k < 2:
             return ["x", "y"][c.draw(1)] + " = " + expr(c.draw(3))
         if k == 2:
-            return "println(" + ", ".join(argument(c.draw(2)) for _ in range(c.draw(3))) + ")"
+            names = ["x", "y"]
+            return "println(" + ", ".join(argument(c.draw(2), names) for _ in range(c.draw(3))) + ")"
         if k == 3:
             return "begin " + "; ".join(statement() for _ in range(1 + c.draw(1))) + " end"
         return expr(c.draw(3))

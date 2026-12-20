@@ -48,6 +48,8 @@ pub enum Expr {
     Lit(Lit),
     Sym(Vec<u8>),
     Head(Head),
+    /// `kw`, the head of a keyword argument.
+    Kw,
     App(Box<(Expr, Expr)>),
 }
 
@@ -56,6 +58,7 @@ impl Model for Expr {
     ghost Lit = { specs.lit };
     ghost Sym = { specs.sym };
     ghost Head = { specs.head };
+    ghost Kw = { specs.kw };
     ghost App = { λ pair. specs.app pair.0 pair.1 };
 }
 
@@ -140,7 +143,7 @@ fn is_infix(n: &Node) -> bool
 /// their one argument, an infix call its operator applied to its first argument, and any other node
 /// its head. With the arguments still to apply, the latest first.
 fn start(n: &Node, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
-    ensures { specs.inner_expr n.now (reverse rev) ≡ specs.apply result.0 (reverse result.1) }
+    ensures { specs.inner_expr n.now (reverse rev) ≡ specs.apply result.0 (specs.keywords (specs.prefix_call n.now) false (reverse result.1)) }
 {
     let mut rest = rev;
     let parens = same_head(n.head, Head::Parens);
@@ -169,17 +172,56 @@ fn start(n: &Node, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
 fn inner_expr(n: &Node, rev: Vec<Expr>) -> Expr
     ensures { result ≡ specs.inner_expr n.now (reverse rev) }
 {
+    let k = prefix_call(n);
     let (mut f, mut rest) = start(n, rev);
-    // The earliest argument is at the end.
+    // The earliest argument is at the end: the callee, then the rest, keyword arguments among them.
+    let mut later = false;
     while rest.len() > 0 {
         match rest.pop() {
             Some(a) => {
-                f = Expr::App(Box::new((f, a)));
+                let b = if k & later { to_kw(a) } else { a };
+                f = Expr::App(Box::new((f, b)));
             }
             None => {}
         }
+        later = true;
     }
     f
+}
+
+/// Whether a node is a prefix call (`specs.prefix_call`).
+fn prefix_call(n: &Node) -> bool
+    ensures { result ≡ specs.prefix_call n.now }
+{
+    same_head(n.head, Head::Call) & ((n.flags / 8) % 4 == 0)
+}
+
+/// An `=` argument as a keyword argument (`specs.to_kw`).
+fn to_kw(e: Expr) -> Expr
+    ensures { result ≡ specs.to_kw e }
+{
+    match e {
+        Expr::App(p) => {
+            let (g, b) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, a) = *q;
+                    match h {
+                        Expr::Head(hd) => {
+                            if same_head(hd, Head::Token(Kind::Eq)) {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Kw, a))), b)))
+                            } else {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd), a))), b)))
+                            }
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, a))), b))),
+                    }
+                }
+                other => Expr::App(Box::new((other, b))),
+            }
+        }
+        other => other,
+    }
 }
 
 /// The `Expr` of a tree (`specs.to_expr`): none unless the nodes are one tree with an `Expr`. The

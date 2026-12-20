@@ -31,6 +31,9 @@ has them, by name, on [`base`](../base)'s values.
   - Comparisons with a float are exact (`9007199254740993 > 9007199254740992.0`).
   - `false * x` is a zero with `x`'s sign, even for NaN and the infinities (Julia's strong zero), and
     `false + x` is `x` itself, `-0.0` too (`ifelse(b, 1 + x, x)`).
+- **Keyword arguments:** no builtin takes one, so a call with a keyword argument is a `MethodError`,
+  after its arguments are evaluated as Julia's lowering orders them (`kwcall`): the compound ones in
+  source order, then the keyword values that are names, then the positional names (#307).
 - **Conversions:** `Float64(x)`, `Int64(x)` and `Bool(x)` of one value: exact, or `InexactError`
   (`Int64(2.5)`, `Bool(2)`); `nothing` is a `MethodError`.
   - Unary `-` negates; `print` writes Julia's shortest digits (`base::print::print_float`).

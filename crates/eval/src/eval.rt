@@ -220,6 +220,45 @@ fn seq(f: u64, x: &Expr, st: &mut State) -> Outcome
     }
 }
 
+/// A call's argument, a keyword argument's value (`e.eval f (e.arg_of a)`).
+fn argument(f: u64, a: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.eval f (e.arg_of a.now) st.old).0 }
+    ensures state { st.new ≡ (e.eval f (e.arg_of a.now) st.old).1 }
+{
+    match a {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Kw => eval(f, &p.1, st),
+                _ => eval(f, a, st),
+            },
+            _ => eval(f, a, st),
+        },
+        _ => eval(f, a, st),
+    }
+}
+
+/// Whether a spine has a keyword argument (`e.has_kw`).
+fn has_kw(x: &Expr) -> bool
+    ensures { result ≡ e.has_kw x.now }
+{
+    match x {
+        Expr::App(pair) => {
+            let here = match &pair.1 {
+                Expr::App(p) => match &p.0 {
+                    Expr::App(q) => match &q.0 {
+                        Expr::Kw => true,
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            };
+            here | has_kw(&pair.0)
+        }
+        _ => false,
+    }
+}
+
 /// A call's argument values (`e.values`).
 fn values(f: u64, x: &Expr, st: &mut State) -> Got
     ensures { result ≡ (e.values (e.eval f) x.now st.old).0 }
@@ -250,9 +289,97 @@ fn call(f: u64, x: &Expr, st: &mut State) -> Outcome
 {
     match callee(x) {
         None => Outcome::Thrown(Exception::Unsupported),
-        Some(n) => match values(f, x, st) {
-            Got::Values(vs) => builtins::call(&n, &vs, &mut st.out),
-            Got::Threw(err) => Outcome::Thrown(err),
+        Some(n) => {
+            if has_kw(x) {
+                return kwcall(f, n, x, st);
+            }
+            match values(f, x, st) {
+                Got::Values(vs) => builtins::call(&n, &vs, &mut st.out),
+                Got::Threw(err) => Outcome::Thrown(err),
+            }
+        }
+    }
+}
+
+/// Whether pass `m` of a keyword call evaluates argument `a` (`e.pick`).
+fn pick(m: u64, a: &Expr) -> bool
+    ensures { result ≡ e.pick m a.now }
+{
+    let kw = is_kw(a);
+    let atom_value = match a {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Kw => is_atom(&p.1),
+                _ => is_atom(a),
+            },
+            _ => is_atom(a),
+        },
+        _ => is_atom(a),
+    };
+    if m == 0 {
+        !atom_value
+    } else if m == 1 {
+        kw & atom_value
+    } else {
+        !kw & is_atom(a)
+    }
+}
+
+/// Whether an argument is a keyword argument (`e.is_kw`).
+fn is_kw(a: &Expr) -> bool
+    ensures { result ≡ e.is_kw a.now }
+{
+    match a {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Kw => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// One pass of a keyword call over its arguments after the callee (`e.pass`).
+fn pass(f: u64, m: u64, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.pass (e.eval f) m x.now st.old).0 }
+    ensures state { st.new ≡ (e.pass (e.eval f) m x.now st.old).1 }
+{
+    match x {
+        Expr::App(pair) => match &pair.0 {
+            Expr::App(_) => match pass(f, m, &pair.0, st) {
+                Outcome::Ok(_) => {
+                    if pick(m, &pair.1) {
+                        match argument(f, &pair.1, st) {
+                            Outcome::Ok(_) => Outcome::Ok(Value::Nothing),
+                            Outcome::Thrown(err) => Outcome::Thrown(err),
+                        }
+                    } else {
+                        Outcome::Ok(Value::Nothing)
+                    }
+                }
+                Outcome::Thrown(err) => Outcome::Thrown(err),
+            },
+            _ => Outcome::Ok(Value::Nothing),
+        },
+        _ => Outcome::Ok(Value::Nothing),
+    }
+}
+
+/// A call with a keyword argument: the three passes, then `MethodError` (`e.kwcall`).
+fn kwcall(f: u64, n: Vec<u8>, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.kwcall (e.eval f) n x.now st.old).0 }
+    ensures state { st.new ≡ (e.kwcall (e.eval f) n x.now st.old).1 }
+{
+    match pass(f, 0, x, st) {
+        Outcome::Thrown(err) => Outcome::Thrown(err),
+        Outcome::Ok(_) => match pass(f, 1, x, st) {
+            Outcome::Thrown(err) => Outcome::Thrown(err),
+            Outcome::Ok(_) => match pass(f, 2, x, st) {
+                Outcome::Thrown(err) => Outcome::Thrown(err),
+                Outcome::Ok(_) => Outcome::Thrown(Exception::MethodError(n)),
+            },
         },
     }
 }
@@ -482,6 +609,7 @@ pub fn eval(fuel: u64, x: &Expr, st: &mut State) -> Outcome
         Expr::Lit(l) => lit_value(l),
         Expr::Sym(n) => read_var(n, st),
         Expr::Head(h) => node(fuel - 1, *h, x, st),
+        Expr::Kw => Outcome::Thrown(Exception::Unsupported),
         Expr::App(pair) => match head_of(&pair.0) {
             None => Outcome::Thrown(Exception::Unsupported),
             Some(h) => node(fuel - 1, h, x, st),

@@ -27,7 +27,9 @@ none for trivia, and its size in green nodes), and an inner node takes the entri
 cover. The rules for M4: an infix call puts its operator first; parentheses give what they hold; a
 number's leaf may start with its sign, which JuliaSyntax glues on (`-1`); hex, octal and binary
 integers are literals with their base; `true` and `false` are `Bool` literals; a `TOMBSTONE` node
-isn't in the tree, and its children belong to its parent, as in `(a; b)`; any other node is its
+isn't in the tree, and its children belong to its parent, as in `(a; b)`; in a call written `f(...)`
+(the PREFIX_CALL flag), an `=` argument after the callee is a keyword argument, `(kw x v)`, in
+parentheses too (#307; `kw` is an `Expr` of its own, as no green node is one); any other node is its
 green head over its arguments in order. Unlike JuliaSyntax, an integer wider than 64 bits stays a
 literal with its exact value, where Julia makes it a `@int128_str`, `@uint128_str` or `@big_str`
 macro call (#293). A literal keeps its
@@ -45,6 +47,9 @@ exact value; rounding a float is the evaluator's.
   S-expression. Presubmit runs it when this crate or the difftest tools change.
 
 ## Pitfalls
+
+- **Parameters aren't moved yet.** `f(a; x = 1)` keeps its `parameters` last, with `=` inside, where
+  Julia moves them second with `kw` (#327).
 
 - **A literal's text includes its sign.** The first run of the differential test found that `-1`
   read as 0, here and in `syntax`'s `float_check` (#294). Read a number past `sign_width`.
