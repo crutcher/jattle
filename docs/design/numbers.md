@@ -25,6 +25,7 @@ Each user sees only the outermost layer it needs. The shared parts underneath ar
      - Counts of bits (`bit_length`, `trailing_zeros`, `popcount`) are `u128`. A `Vec` has no proved bound on its length, so 64 bits for each limb can overflow a `u64`. Shift amounts and bit indices are `u64`.
      - The logic operations share one loop over limbs. Their proof goes bit by bit, through one lemma: bit `k` of a number is bit `k % 64` of limb `k / 64` (`proofs/Bits.antt`). The operations on `ℕ` are those of AnTT's `native.Bits`, and `and_not(a, b)` is `a - bit_and a b`.
      - `shl` is `mul_small_limbs` by `2^(k % 64)`, then a shift by whole limbs, so it reuses the proved carry chain. `shr` drops whole limbs, then divides by `2^(k % 64)` with `divrem_small`, which text in a base will share. `divrem_small` goes from the top limb down, through `u128`, and writes each quotient limb in place.
+     - `divrem` by a `Nat` is the same long division, with each limb's step done a bit at a time (`limb_step`: double the remainder, bring down a bit, take the divisor away if it fits). Both share one invariant, `value (drop i out) · d + rem ≡ value (drop i a)`. It is `O(64 · n · m)`, and a faster step (Knuth's algorithm D) can replace `limb_step` without changing what it promises.
    - **Comparison:** `less`, `equal`, and comparison with a word.
    - **Conversion:** to and from `u64` and `u128`, and from limbs.
    - **Text:** `to_digits` and `from_digits` in bases 2 to 62.
