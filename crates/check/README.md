@@ -1,0 +1,103 @@
+# check: property-based testing
+
+`check` tests a property of generated values in the style of Hypothesis: a test case is a stream
+of choices, generators draw their values from it, and a failing case is shrunk by shrinking the
+stream. No generator needs a shrinker of its own, and a shrunk case is always one that the
+generators can make. Its design is in [docs/design/testing.md](../../docs/design/testing.md).
+
+**Use it when** a property should hold for many values: a law (`(a + b) - b == a`), a round trip
+(`from_text(to_text(x)) == x`), or agreement between two ways of computing a thing. Pair it with
+[`expect`](../expect)'s `verify_that!` and `note!`, so a failure says what was drawn, what was
+expected and what was found.
+
+**Not for** comparing with Julia: that is `tools/difftest.py`, which uses the same model in Python.
+
+## Writing a property
+
+```rust
+use check::{check, edgy, vec_of, words, Choices, Config, Gen, Property};
+use expect::{eq, note, verify_that};
+
+struct AddsBack;
+
+impl Property for AddsBack {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = edgy(0, 1000).draw(c);
+        let b = words(0, 1000).draw(c);
+        note!(why, a, b);
+        verify_that!(why, (a + b) - b, eq(a))
+    }
+}
+
+#[test]
+fn laws() -> u8 requires io { [] ≡ io.old } always io { ⊤ } {
+    let mut recorder = Recorder::new();
+    check(b"adds_back", &AddsBack, Config::new(), &mut recorder);
+    recorder.finish()
+}
+```
+
+A failure prints the property's name, the seed and case, the shrunk choices, and what the property
+wrote into `why` for the shrunk case.
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `gens` | `Gen<T>`, generators as values, and the combinators. |
+| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runner: `check`, `falsify`. |
+
+### `gens`: generators and combinators
+
+`Gen<T>` has one method, `draw(&self, c) -> T`, and a ghost member `gives : Self → T → Type 0`,
+which `draw` promises. So a proved test can use what it drew: after `let x = words(1, 9).draw(c)`,
+`1 ≤ x ≤ 9` is a fact, and `x - 1` or `x as u32` need no check of their own. Each constructor's
+contract names its fields, so `gives` reaches the test.
+
+| Generator | Draws | `gives` |
+|---|---|---|
+| `words(low, high)` | a word from `low` to `high`, evenly | `specs.in_range low high` |
+| `edgy(low, high)` | about half the time an edge (`low`, `low + 1`, `high`, `high - 1`, a power of two between), otherwise any | `specs.in_range low high` |
+| `any_word()` | any word, an edge of a word (0, 1, `2^64 - 1`, `2^63`, ...) about half the time | anything |
+| `booleans()` | `false` or `true` | anything |
+| `pick(&options)` | one of `options`, which mustn't be empty | `specs.one_of_list` |
+| `one_of(a, b)` | a value from `a` or from `b` | either one's `gives` |
+| `vec_of(g, average, max)` | about `average` values from `g`, at most `max` | at most `max`, each as `g` gives (`specs.each`) |
+| `(a, b)`, `(a, b, c)` | a value from each | each one's `gives` |
+
+The first choice is always the simplest value (`low`, `false`, the first option, the first
+generator, an empty list), since shrinking lowers choices toward 0.
+
+**Map and filter** take no closures here, as in `expect`. Write a struct that implements `Gen`: its
+`draw` draws the parts and builds, or draws until a check passes. Give it a `gives`, `⊤` if
+nothing more is known.
+
+## Semantics
+
+- **The stream.** `Choices::draw(max)` gives a number from 0 to `max`. In a random case it is drawn
+  from a seeded generator; when a stream is replayed it is the next given choice, lowered to `max`,
+  or 0 past the end. A case makes at most 8,192 choices, after which every draw is 0, which ends any
+  list that draws `more` before each item.
+- **Shrinking.** In rounds (at most 100, while one finds something simpler), it deletes blocks of
+  choices, the largest first, and then makes each choice as small as it can: 0 if that still fails,
+  or else the least failing value, found by halving the gap between a passing and a failing one. A
+  change is kept when the property still fails. "Simpler" is shorter, then smaller at the first
+  difference.
+- **Determinism.** A run with the same `Config` (cases and seed) draws the same cases.
+
+## How it is checked
+
+- **Proofs:** the generators' contracts (`gives`, the ranges of `word` and `draw`), with
+  `proofs/Invariants.antt`'s loop invariants.
+- **Tests:** `src/lib.rt`'s tests check that shrinking reaches the least failing case through each
+  combinator: a list shrinks to its one least failing item, `edgy` finds its top edge and its least
+  power of two, `pick`, `one_of` and pairs shrink to their least.
+- **Mutation testing:** `tools/mutants.py check`.
+
+## Pitfalls
+
+- **`gen` is a keyword** (reserved, as in Rust 2024): the module is `gens`.
+- **`pick` of an empty slice** asserts. Every other generator has a value for every range: `words`
+  and `edgy` give `low` when `high` is less.
+- **Draw in a fixed order.** A generator that draws a different number of choices depending on an
+  earlier one is fine, but one that reads state outside the stream isn't reproducible.

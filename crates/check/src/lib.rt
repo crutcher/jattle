@@ -22,11 +22,15 @@
 
 #![targets("x86_64-linux")]
 
+pub mod gens;
+
+pub use gens::{any_word, booleans, edgy, one_of, pick, vec_of, words, AnyWord, Booleans, Edgy, Gen, OneOf, Pick, VecOf, Words};
+
 use testkit::{Recorder, Rng, Text};
 
 /// How many choices a case may make. Past it, every draw gives 0, which ends any generator that
 /// draws `more` before each element.
-const LIMIT: usize = 8192;
+pub(crate) const LIMIT: usize = 8192;
 
 /// The stream of choices of one test case: drawn at random, or replayed from a stream given.
 #[derive(Drop)]
@@ -81,16 +85,12 @@ impl Choices {
 
 // ---- Generators
 
-/// A number from `low` to `high` (or `low`, if `high` is less).
+/// A number from `low` to `high` (or `low`, if `high` is less): `words(low, high).draw(c)`.
 pub fn word(c: &mut Choices, low: u64, high: u64) -> u64
     ensures at_least { low ≤ result }
     ensures at_most { result ≤ max low high }
 {
-    if high <= low {
-        c.draw(0);
-        return low;
-    }
-    low + c.draw(high - low)
+    words(low, high).draw(c)
 }
 
 pub fn boolean(c: &mut Choices) -> bool {
@@ -104,7 +104,7 @@ pub fn more(c: &mut Choices, average: u64) -> bool {
 }
 
 /// Edge values of a word, the simplest first.
-const EDGES: [u64; 10] = [
+pub(crate) const EDGES: [u64; 10] = [
     0,
     1,
     2,
@@ -119,11 +119,7 @@ const EDGES: [u64; 10] = [
 
 /// Any word, an edge value about half the time.
 pub fn edgy_u64(c: &mut Choices) -> u64 {
-    let pick = c.draw(19);
-    if pick < 10 {
-        return EDGES[pick as usize];
-    }
-    c.draw(u64::MAX)
+    any_word().draw(c)
 }
 
 /// Bytes, about `average` of them, biased to ASCII.
@@ -324,7 +320,9 @@ pub fn check<P: Property>(name: &[u8], p: &P, config: Config, recorder: &mut Rec
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes, check, edgy_u64, falsify, word, Choices, Config, Property};
+    use super::{
+        booleans, bytes, check, edgy, edgy_u64, falsify, one_of, pick, vec_of, word, words, Choices, Config, Gen, Property,
+    };
     use testkit::{Recorder, Text};
 
     /// Fails for words of 1000 or more.
@@ -431,5 +429,113 @@ mod tests {
             return 0;
         }
         1
+    }
+
+    // ---- Combinators: what shrinking finds through each
+
+    /// The stream that `p` fails on, shrunk.
+    fn shrunk<P: Property>(p: &P) -> Vec<u64> {
+        match falsify(p, Config::new()) {
+            Some((stream, _)) => stream,
+            None => Vec::new(),
+        }
+    }
+
+    /// Fails for a list with an item of 1000 or more.
+    struct AllSmall;
+
+    impl Property for AllSmall {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let items = vec_of(words(0, 1000000), 4, 64).draw(c);
+            let mut i = 0;
+            while i < items.len() {
+                if items[i] >= 1000 {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn a_list_shrinks_to_one_least_item() {
+        let mut c = Choices::replaying(shrunk(&AllSmall));
+        let items = vec_of(words(0, 1000000), 4, 64).draw(&mut c);
+        assert!(items.len() == 1);
+        assert!(items[0] == 1000);
+    }
+
+    /// Fails at the top of the range.
+    struct NotTop;
+
+    impl Property for NotTop {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            edgy(5, 99).draw(c) != 99
+        }
+    }
+
+    /// Fails for a power of two.
+    struct NoPower;
+
+    impl Property for NoPower {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let x = edgy(5, 1000).draw(c);
+            x & (x - 1) != 0
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn edgy_finds_the_edges() {
+        let mut top = Choices::replaying(shrunk(&NotTop));
+        assert!(edgy(5, 99).draw(&mut top) == 99);
+        let mut power = Choices::replaying(shrunk(&NoPower));
+        assert!(edgy(5, 1000).draw(&mut power) == 8);
+    }
+
+    /// Fails for 30.
+    struct Not30;
+
+    impl Property for Not30 {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let options: [u64; 3] = [10, 20, 30];
+            pick(&options).draw(c) != 30
+        }
+    }
+
+    /// Fails from 100 on: only `one_of`'s second generator can.
+    struct Below100;
+
+    impl Property for Below100 {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let options: [u64; 2] = [1, 2];
+            one_of(pick(&options), words(100, 200)).draw(c) < 100
+        }
+    }
+
+    /// Fails for the pair `(7, true)` and above.
+    struct NotSevenTrue;
+
+    impl Property for NotSevenTrue {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let (a, b) = (words(0, 10), booleans()).draw(c);
+            !(b && a >= 7)
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn choosing_and_pairs_shrink_to_the_least() {
+        let options: [u64; 3] = [10, 20, 30];
+        let mut c = Choices::replaying(shrunk(&Not30));
+        assert!(pick(&options).draw(&mut c) == 30);
+        let few: [u64; 2] = [1, 2];
+        let mut d = Choices::replaying(shrunk(&Below100));
+        assert!(one_of(pick(&few), words(100, 200)).draw(&mut d) == 100);
+        let mut e = Choices::replaying(shrunk(&NotSevenTrue));
+        let (a, b) = (words(0, 10), booleans()).draw(&mut e);
+        assert!(a == 7 && b);
     }
 }
