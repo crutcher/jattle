@@ -3,6 +3,10 @@
 Jattle is Julia's core, written in Rattle and verified as it is built. Read [the spec](docs/SPEC.md)
 first: it says what each part claims, and what counts as done.
 
+The plan and the process live in GitHub issues. Start at the pinned entry issue,
+[#246](https://github.com/crutcher/jattle/issues/246): the epics that order all open work, how work
+lands, and how to pick up where the last session stopped (#39 holds the current state).
+
 ## Before writing code
 
 Rattle looks like Rust and AnTT looks like Agda or Lean, but neither is, and habits from those give
