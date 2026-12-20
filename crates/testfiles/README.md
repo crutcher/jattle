@@ -56,7 +56,8 @@ let expected = find(FILES, b"expected/one.txt");
 | `is_space(b)` | whether `b` is a space, a tab, `\r` or `\n` | none |
 
 `specs.Spans n spans` says that each `(start, end)` has `start ≤ end ≤ n`, so slicing the text with
-it is proved safe.
+it is proved safe. To slice with a span taken by index (`let (a, b) = spans[1]`), add
+`Rattle.testfiles.specs`' `Spans-at` to the crate's `default_tactic`: it gives that one span's bounds.
 
 ## How it is checked
 

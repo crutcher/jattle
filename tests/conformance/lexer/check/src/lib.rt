@@ -1,0 +1,119 @@
+//! The lexer against Julia on the corpus: each `.jl` file's tokens, named as Julia names them, are
+//! the lines of the `.tokens` file beside it (a kind name and a length, and maybe a third column,
+//! which isn't compared). A difference names the token and byte where the lists part, and shows the
+//! three tokens from there on each side, as a matcher's failure.
+
+#![targets("x86_64-linux")]
+
+use corpus::Checker;
+use expect::{eq, verify_that, Text};
+use syntax::token::Kind;
+use syntax_matchers::{lex, names::names};
+use testfiles::{lines, words};
+
+/// Julia's name of a token, and its length.
+type Named = (Vec<u8>, usize);
+
+/// Julia's name of a kind: its own name, or for an operator outside ASCII its character.
+fn julia_name(kind: Kind) -> Vec<u8> {
+    let mut out = Vec::new();
+    match names(kind) {
+        Some((_, julia)) => out.extend_from_slice(julia.as_bytes()),
+        None => {
+            if let Kind::UnicodeOperator(c) = kind {
+                if let Some(ch) = char::from_u32(c) {
+                    let mut buffer = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The tokens of a `.tokens` file: on each line, a name and a length in decimal.
+fn expected_tokens(text: &[u8]) -> Vec<Named> {
+    let mut out = Vec::new();
+    for (start, end) in lines(text) {
+        let line = &text[start..end];
+        let fields = words(line);
+        if fields.len() < 2 {
+            continue;
+        }
+        let (a, b) = fields[0];
+        let (c, d) = fields[1];
+        let mut n: usize = 0;
+        let mut i = c;
+        while i < d {
+            let digit = line[i];
+            if digit >= b'0' && digit <= b'9' && n < 100000000 {
+                n = n * 10 + (digit - b'0') as usize;
+            }
+            i += 1;
+        }
+        out.push((line[a..b].to_vec(), n));
+    }
+    out
+}
+
+/// Up to three tokens from `at`.
+fn window(all: &Vec<Named>, at: usize) -> Vec<Named> {
+    let mut out = Vec::new();
+    let mut i = at;
+    while i < all.len() && i - at < 3 {
+        out.push(all[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The lexer's checker: its tokens, named as Julia names them, against a `.tokens` file.
+pub struct Lexes;
+
+impl Checker for Lexes {
+    fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool {
+        let mut ours: Vec<Named> = Vec::new();
+        for p in lex(source).iter() {
+            ours.push((julia_name(p.kind), p.text.len()));
+        }
+        let julia = expected_tokens(expected);
+        let mut at = 0;
+        while at < ours.len() && at < julia.len() && ours[at] == julia[at] {
+            at += 1;
+        }
+        if at == ours.len() && at == julia.len() {
+            return true;
+        }
+        let mut byte: u64 = 0;
+        let mut k = 0;
+        while k < at && k < julia.len() {
+            byte = byte.saturating_add(julia[k].1 as u64);
+            k += 1;
+        }
+        why.push(b"differs at token ");
+        why.push_decimal(at as u64);
+        why.push(b", byte ");
+        why.push_decimal(byte);
+        why.push(b"\n");
+        verify_that!(why, window(&ours, at), eq(window(&julia, at)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use corpus::run;
+    use lex_files::FILES;
+    use testkit::Recorder;
+
+    use super::Lexes;
+
+    #[test]
+    fn lexes_as_julia() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"lexer", FILES, b".jl", b".tokens", b"", &Lexes, &mut recorder);
+        recorder.finish()
+    }
+}

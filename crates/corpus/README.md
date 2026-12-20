@@ -1,0 +1,57 @@
+# corpus: one runner for conformance corpora
+
+A conformance corpus is a set of source files, each beside what it should give: `x.jl` and
+`x.tokens` for the lexer, `x.jl` and `x.green` for the parser. `corpus::run` checks every pair with a
+`Checker`, treats a listed set of known differences as cases that must still differ, and prints a
+summary. The files come from [`rattle_files`](../testfiles/README.md), so a test is an ordinary
+`rattle_test`, and changing a corpus file reruns it.
+
+**Use it when** a part of Jattle is checked against Julia on files: the lexer and parser today, and
+the conformance harness (#5) and compliance tests (#120) next.
+
+**Not for** generated cases (that is `check`, or `tools/difftest.py` against Julia itself).
+
+## Using it
+
+```rust
+use corpus::{run, Checker};
+
+struct Lexes;
+impl Checker for Lexes {
+    /// Whether `source` gives `expected`; on a difference, say where in `why`.
+    fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool { .. }
+}
+
+run(b"lexer", FILES, b".jl", b".tokens", KNOWN_TXT, &Lexes, &mut recorder);
+```
+
+`tests/conformance/lexer/check` is a whole example: the corpus crate is made by
+`tests/conformance/corpus`'s `rattle_files`, and the checker compares token lists.
+
+## Semantics
+
+- **Pairs.** Each file whose path ends `source_end` is a source, and its expected file is the same
+  path ending `expected_end` instead. A source with no expected file is a failure.
+- **Known differences.** `known` is a text of paths, one a line; what follows a `#` is a comment, and
+  blank lines are skipped (`listed`). A listed source must differ, and fails if it agrees, so the list
+  stays true; a listed path that is no file of the corpus fails too. Every other source must agree.
+- **Reports.** A failure prints the source's path and what the checker wrote into `why`, through the
+  `Recorder`. At the end, a summary: `NAME: N agree, and K differ as known`.
+
+| Item | What it does |
+|---|---|
+| `Checker::agrees(source, expected, why)` | Your comparison. |
+| `run(name, files, source_end, expected_end, known, checker, recorder)` | Checks the corpus. `#[partial]`, since it prints. |
+| `listed(text)` | The paths a known-differences text lists. |
+| `ends_with(text, end)`, `with_end(path, from, to)` | The path helpers `run` uses. |
+
+## How it is checked
+
+- **Proofs:** the runner is proved to slice only within its texts (through `testfiles`' spans).
+- **Tests:** the lexer's conformance (`//tests/conformance/lexer/check:lex_test`) runs through it.
+  A changed `.tokens` file was seen to fail with the file, the token, the byte and both windows.
+
+## Pitfalls
+
+- **A checker that slices spans taken by index** needs `testfiles`' `Spans-at` in its crate's
+  `default_tactic`, as the lexer's does.
