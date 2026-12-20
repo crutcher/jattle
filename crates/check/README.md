@@ -89,8 +89,9 @@ nothing more is known.
 
 - **Proofs:** the generators' contracts (`gives`, the ranges of `word` and `draw`), with
   `proofs/Invariants.antt`'s loop invariants.
-- **Tests:** `src/lib.rt`'s tests check that shrinking reaches the least failing case through each
-  combinator: a list shrinks to its one least failing item, `edgy` finds its top edge and its least
+- **Tests:** `crates/check/tests` (a package of its own, since its tests use `expect`, whose own
+  tests use `check`) checks with `assert_that!` that shrinking reaches the least failing case through
+  each combinator: a list shrinks to its one least failing item, `edgy` finds its top edge and its least
   power of two, `pick`, `one_of` and pairs shrink to their least.
 - **Mutation testing:** `tools/mutants.py check`.
 

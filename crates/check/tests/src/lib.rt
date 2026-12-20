@@ -1,0 +1,236 @@
+//! `check`'s own tests: shrinking reaches the least failing case, through each combinator, and a
+//! failure is reported. They live in a package of their own because they use `expect`, whose own
+//! tests use `check`.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests {
+    use check::{
+        booleans, bytes, check, edgy, edgy_u64, falsify, one_of, pick, vec_of, word, words, Choices, Config, Gen, Property,
+    };
+    use testkit::{Recorder, Text};
+    use expect::{assert_that, elements_are, eq, none, some};
+
+    /// Fails for words of 1000 or more.
+    struct Small;
+
+    impl Property for Small {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let x = word(c, 0, 1000000);
+            why.push(b"x = ");
+            why.push_decimal(x);
+            x < 1000
+        }
+    }
+
+    /// Fails for byte strings with a byte 0xff.
+    struct NoFf;
+
+    impl Property for NoFf {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let b = bytes(c, 8);
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == 0xff {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+
+    /// Fails for a first word above 1000, then draws a second. Its least failing case is the edge value
+    /// `2^64 - 1` and then the edge value 0. To reach it, shrinking lowers the first choice from a word
+    /// drawn at random to an edge value, which changes what each later choice means.
+    struct EdgeThenMore;
+
+    impl Property for EdgeThenMore {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let a = edgy_u64(c);
+            edgy_u64(c);
+            a <= 1000
+        }
+    }
+
+    /// Always holds.
+    struct Holds;
+
+    impl Property for Holds {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            bytes(c, 4);
+            true
+        }
+    }
+
+    /// The stream that `p` fails on with `config`, shrunk, or nothing.
+    fn falsified<P: Property>(p: &P, config: Config) -> Option<Vec<u64>> {
+        match falsify(p, config) {
+            Some((stream, _)) => Some(stream),
+            None => None,
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn shrinks_a_word_to_the_least_that_fails()
+        always io { ⊤ }
+    {
+        assert_that!(falsified(&Small, Config::new()), some(elements_are![eq(1000)]));
+    }
+
+    #[test]
+    #[partial]
+    fn shrinks_bytes_to_one()
+        always io { ⊤ }
+    {
+        // one more byte, not ASCII, 0xff, and no more
+        assert_that!(falsified(&NoFf, Config { cases: 2000, seed: 3 }), some(elements_are![eq(1), eq(0), eq(255), eq(0)]));
+    }
+
+    #[test]
+    #[partial]
+    fn shrinks_past_a_word_drawn_at_random()
+        always io { ⊤ }
+    {
+        let mut k: u64 = 0;
+        while k < 20 {
+            assert_that!(falsified(&EdgeThenMore, Config { cases: 200, seed: k }), some(elements_are![eq(3), eq(0)]));
+            k += 1;
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn passes_what_holds()
+        always io { ⊤ }
+    {
+        assert_that!(falsify(&Holds, Config::new()), none());
+    }
+
+    #[test]
+    fn reports_a_failure() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        check(b"small", &Small, Config::new(), &mut recorder);
+        // The report is printed. This test inverts the result, since the property is meant to fail.
+        if recorder.finish() == 1 {
+            return 0;
+        }
+        1
+    }
+
+    // ---- Combinators: what shrinking finds through each
+
+    /// The stream that `p` fails on, shrunk.
+    fn shrunk<P: Property>(p: &P) -> Vec<u64> {
+        match falsify(p, Config::new()) {
+            Some((stream, _)) => stream,
+            None => Vec::new(),
+        }
+    }
+
+    /// Fails for a list with an item of 1000 or more.
+    struct AllSmall;
+
+    impl Property for AllSmall {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let items = vec_of(words(0, 1000000), 4, 64).draw(c);
+            let mut i = 0;
+            while i < items.len() {
+                if items[i] >= 1000 {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn a_list_shrinks_to_one_least_item()
+        always io { ⊤ }
+    {
+        let mut c = Choices::replaying(shrunk(&AllSmall));
+        assert_that!(vec_of(words(0, 1000000), 4, 64).draw(&mut c), elements_are![eq(1000)]);
+    }
+
+    /// Fails at the top of the range.
+    struct NotTop;
+
+    impl Property for NotTop {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            edgy(5, 99).draw(c) != 99
+        }
+    }
+
+    /// Fails for a power of two.
+    struct NoPower;
+
+    impl Property for NoPower {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let x = edgy(5, 1000).draw(c);
+            x & (x - 1) != 0
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn edgy_finds_the_edges()
+        always io { ⊤ }
+    {
+        let mut top = Choices::replaying(shrunk(&NotTop));
+        assert_that!(edgy(5, 99).draw(&mut top), eq(99));
+        let mut power = Choices::replaying(shrunk(&NoPower));
+        assert_that!(edgy(5, 1000).draw(&mut power), eq(8));
+    }
+
+    /// Fails for 30.
+    struct Not30;
+
+    impl Property for Not30 {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let options: [u64; 3] = [10, 20, 30];
+            pick(&options).draw(c) != 30
+        }
+    }
+
+    /// Fails from 100 on: only `one_of`'s second generator can.
+    struct Below100;
+
+    impl Property for Below100 {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let options: [u64; 2] = [1, 2];
+            one_of(pick(&options), words(100, 200)).draw(c) < 100
+        }
+    }
+
+    /// Fails for the pair `(7, true)` and above.
+    struct NotSevenTrue;
+
+    impl Property for NotSevenTrue {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let (a, b) = (words(0, 10), booleans()).draw(c);
+            !(b && a >= 7)
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn choosing_and_pairs_shrink_to_the_least()
+        always io { ⊤ }
+    {
+        let options: [u64; 3] = [10, 20, 30];
+        let mut c = Choices::replaying(shrunk(&Not30));
+        assert_that!(pick(&options).draw(&mut c), eq(30));
+        let few: [u64; 2] = [1, 2];
+        let mut d = Choices::replaying(shrunk(&Below100));
+        assert_that!(one_of(pick(&few), words(100, 200)).draw(&mut d), eq(100));
+        let mut e = Choices::replaying(shrunk(&NotSevenTrue));
+        assert_that!((words(0, 10), booleans()).draw(&mut e), eq((7, true)));
+    }
+}
