@@ -35,8 +35,9 @@ operation's contract is the mathematical function.
 | `to_text(base)` | Julia's `string(x; base)`, bases 2 to 62: a `-` for a negative integer, then `Nat::to_text`'s digits. Its contract is that reading it back gives `self` (`specs.read_signed base result ≡ Some self`). |
 | `from_text(text, base)` | `specs.read_signed base text`: what Julia's `parse(BigInt, text; base)` reads, a `-` or `+` or neither, then one digit or more; `None` for anything else |
 | `to_f64` | `of_int binary64 self` (RattleIeee): Julia's `Float64(x)`, nearest with ties to even, and `±Inf` past the largest float. Built by `Nat::to_f64_bits` on the magnitude. |
+| `trunc_f64(x)` | `specs.truncated x`: Julia's `trunc(BigInt, x)`, the float's value rounded toward zero, or `None` for an infinity or a NaN, where Julia throws. Read from the bit pattern's fields; `proofs/Floats.antt` proves each kind of pattern (normal, subnormal, special) against RattleIeee's `of_bits`. |
 
-From `Float64` back (`BigInt(x)` for an integral `x`, `trunc` and the rest) is still to come (#197).
+`floor`, `ceil` and `round` to `BigInt`, and the exact `BigInt(x)`, are still to come (#197).
 
 ## Representation
 
