@@ -153,8 +153,8 @@ is the meaning of its IR. So lowering is part of the definition and has no seman
 claims are structural.
 
 - `lower(tree)` returns exactly `specs.lower tree`.
-- The IR it returns is well formed: every jump lands on a statement, every slot is in range, and
-  every use of a value is of one that an earlier statement defines.
+- The IR it returns is well formed (`ir::well_formed`): every jump lands on a statement, every slot
+  is in range, and every use of an SSA value is dominated by the statement that defines it (#102).
 - Total.
 
 ### Types and subtyping

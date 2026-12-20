@@ -139,13 +139,103 @@ fn slot_ok(n: usize, s: usize) -> bool
     (1 <= s) & (s <= n)
 }
 
-/// An `SSAValue` that statement `i` may use (`specs.ssa_ok`).
+// ---- Dominance: the statements reachable without passing one
+
+/// Marks statement `s` reached, unless it is `j` or isn't a statement (`specs.mark`). Whether a mark
+/// was new.
+fn mark(j: usize, s: usize, ms: &mut Vec<bool>) -> bool
+    ensures { ms.new ≡ specs.mark j s ms.old }
+    ensures same { result ≡ false → ms.new ≡ ms.old }
+    ensures len { length ms.new ≡ length ms.old }
+{
+    if (s == j) | (s == 0) {
+        return false;
+    }
+    if s - 1 < ms.len() {
+        if !ms[s - 1] {
+            ms[s - 1] = true;
+            return true;
+        }
+    }
+    false
+}
+
+/// The marks that statement `p`, reached, spreads along its edges (`specs.spread`). Whether one was
+/// new.
+fn spread(j: usize, p: usize, s: &Stmt, ms: &mut Vec<bool>) -> bool
+    requires { p ≤ length ms.old }
+    ensures { ms.new ≡ specs.spread j p s.now ms.old }
+    ensures same { result ≡ false → ms.new ≡ ms.old }
+    ensures len { length ms.new ≡ length ms.old }
+{
+    match s {
+        Stmt::Goto(l) => mark(j, *l, ms),
+        Stmt::GotoIfNot(_, l) => {
+            let a = mark(j, p + 1, ms);
+            let b = mark(j, *l, ms);
+            a | b
+        }
+        Stmt::Ret(_) => false,
+        Stmt::Unreachable => false,
+        _ => mark(j, p + 1, ms),
+    }
+}
+
+/// One pass over the code (`specs.pass`): each statement that is marked spreads its marks. Whether a
+/// mark was new.
+fn pass(j: usize, code: &[Stmt], ms: &mut Vec<bool>) -> bool
+    requires { length ms.old ≡ length code.now }
+    ensures { ms.new ≡ specs.pass j 1 code.now ms.old }
+    ensures same { result ≡ false → ms.new ≡ ms.old }
+    ensures len { length ms.new ≡ length ms.old }
+{
+    let mut changed = false;
+    let mut k: usize = 0;
+    while k < code.len() {
+        if ms[k] {
+            if spread(j, k + 1, &code[k], ms) {
+                changed = true;
+            }
+        }
+        k += 1;
+    }
+    changed
+}
+
+/// The statements reachable from the entry without passing statement `j` (`specs.avoiding`), as
+/// marks: passes until one marks nothing new, and at most one per statement.
+fn avoiding(code: &[Stmt], j: usize) -> Vec<bool>
+    ensures { result ≡ specs.avoiding code.now j }
+{
+    let mut ms: Vec<bool> = Vec::new();
+    while ms.len() < code.len() {
+        ms.push(false);
+    }
+    mark(j, 1, &mut ms);
+    let mut fuel = code.len();
+    while fuel > 0 {
+        if !pass(j, code, &mut ms) {
+            return ms;
+        }
+        fuel -= 1;
+    }
+    ms
+}
+
+/// An `SSAValue` that statement `i` may use (`specs.ssa_ok`): of an earlier statement that has a value
+/// and dominates `i`.
 fn ssa_ok(code: &[Stmt], i: usize, j: usize) -> bool
     ensures { result ≡ specs.ssa_ok code.now i j }
 {
     if (1 <= j) & (j < i) {
         if j - 1 < code.len() {
-            return has_value(&code[j - 1]);
+            if has_value(&code[j - 1]) {
+                let reach = avoiding(code, j);
+                if i - 1 < reach.len() {
+                    return !reach[i - 1];
+                }
+                return true;
+            }
         }
     }
     false

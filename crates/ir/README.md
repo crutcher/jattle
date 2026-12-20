@@ -19,20 +19,36 @@ locals; and atomic operands only. `IRCode` (Phi nodes, basic blocks, types) is a
 | `Target`, `Rhs` | An assignment's left side (a slot or a global) and its value (a call's, or an operand's). |
 | `Stmt` | `Call` (callee first), `Atom` (an operand read into SSA, as `%5 = x`), `Assign`, `Goto`, `GotoIfNot`, `Ret`, `Unreachable` (a `ReturnNode` with no value), `Newvar`, `Isdefined`. |
 | `CodeInfo` | `code`, `slotnames` (arguments first) and `nargs`. |
-| `well_formed(ci)` | Equal to `specs.well_formed`: the arguments among the slots; at least one statement; every slot in range; every jump to a statement; every `SSAValue` of an earlier statement that has a value (a call, an atom or `isdefined`); every call with a callee; and the last statement a terminator (`goto`, `return` or `unreachable`), so control can't run off the end. |
+| `well_formed(ci)` | Equal to `specs.well_formed`: the arguments among the slots; at least one statement; every slot in range; every jump to a statement; every `SSAValue` of an earlier statement that has a value (a call, an atom or `isdefined`) and dominates the use; every call with a callee; and the last statement a terminator (`goto`, `return` or `unreachable`), so control can't run off the end. |
 
-**Not yet** (#333's checklist): dominance of each SSA use by its definition, which SPEC.md will
-claim; and a printer in `CodeInfo`'s style. `method`, `EnterNode` and `new` come with M6, M7 and
+## Dominance
+
+Statement *j* dominates statement *i* when every path from the entry (statement 1) to *i* passes
+*j*. `avoiding(code, j)` marks the statements that the entry reaches without passing *j*, by passes
+over the code that spread each mark along its edges (to the next statement, and to a jump's
+target); *j* dominates *i* when *i* is unmarked. The spec (`specs.avoiding`) runs as many passes as
+there are statements, enough for the fixed point; the code stops at the first pass that marks
+nothing new, which `proofs/Dominance.antt`'s `fixed` shows gives the same marks. Each SSA use costs
+a few passes over the code, so a check is about quadratic in its length.
+
+A use in code that can't be reached is dominated by anything, as in Julia.
+
+**Not yet** (#333's checklist): a proof that the passes compute dominance over paths (the spec says
+it as an algorithm); and a printer in `CodeInfo`'s style. `method`, `EnterNode` and `new` come with M6, M7 and
 M10.
 
 ## How it is checked
 
 - **Proofs:** every function is proved equal to its spec. The checker's loop and the SSA bound
-  past the code's end are proved in `proofs/Checks.antt`, the rest by the tactic. Four planted bugs
-  were refused: an SSA use of its own statement, a `goto` counted as having a value, a jump to
-  statement 0, and the terminator read from the first statement.
+  past the code's end are proved in `proofs/Checks.antt`; dominance's passes, and the early stop, in
+  `proofs/Dominance.antt`; the rest by the tactic. Ten planted bugs were refused: an SSA use of its
+  own statement, a `goto` counted as having a value, a jump to statement 0, the terminator read from
+  the first statement, a branch's second edge dropped, a `goto` spread to the next statement, the
+  early stop inverted, the wrong mark read, the avoided statement marked; and a false `fixed`.
 - **Tests:** `src/tests.rt` (`bazel test //crates/ir:ir_test`) checks lowered code that is
-  accepted, a branch and a loop among it, and ten ways to be out of range.
+  accepted, a branch and a loop among it, and ten ways to be out of range; and dominance: a value
+  used where branches join, or after a loop that defines it, is refused, and on its own branch, or
+  before the loop, accepted.
 - **Not checked:** against Julia. The lowering difftest (#335) will be the first to compare shapes.
 
 ## Pitfalls
