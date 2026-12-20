@@ -15,6 +15,36 @@ const OPS = Dict(
         JS.parse!(ps; rule = :atom)
         isempty(ps.diagnostics) ? :none : join(("$(d.level) $(d.message)" for d in ps.diagnostics), "; ")
     end,
+    # If t is one integer literal, its value (as JuliaSyntax parses it) in hex, its base and how many
+    # digits it has, or `notint`.
+    "int" => t -> begin
+        s = text_of(t)
+        kinds = [JS.kind(x) for x in JS.Tokenize.tokenize(s) if JS.kind(x) != JS.Kind("EndMarker")]
+        (length(kinds) == 1 && kinds[1] in JS.Kind.(("Integer", "HexInt", "BinInt", "OctInt"))) || return :notint
+        v = BigInt(JS.parsestmt(JS.SyntaxNode, s).val)
+        lower = lowercase(s)
+        base = startswith(lower, "0x") ? 16 : startswith(lower, "0b") ? 2 : startswith(lower, "0o") ? 8 : 10
+        body = base == 10 ? s : s[3:end]
+        "$(string(v, base = 16)) $base $(count(!=('_'), body))"
+    end,
+    # If t is one float literal, its exact value, from its text, as a reduced fraction in hex, or
+    # `notfloat`.
+    "scaled" => t -> begin
+        s = text_of(t)
+        kinds = [JS.kind(x) for x in JS.Tokenize.tokenize(s) if JS.kind(x) != JS.Kind("EndMarker")]
+        (length(kinds) == 1 && kinds[1] in (JS.Kind("Float"), JS.Kind("Float32"))) || return :notfloat
+        u = lowercase(replace(s, "_" => ""))
+        hex = startswith(u, "0x")
+        body = hex ? u[3:end] : u
+        cut = findfirst(c -> c in (hex ? ('p',) : ('e', 'f')), body)
+        mantissa = cut === nothing ? body : body[1:cut-1]
+        exponent = cut === nothing ? 0 : parse(Int, body[cut+1:end])
+        whole, frac = occursin('.', mantissa) ? split(mantissa, '.'; limit = 2) : (mantissa, "")
+        digits = whole * frac
+        m = isempty(digits) ? big(0) : parse(BigInt, digits; base = hex ? 16 : 10)
+        q = hex ? m * (big(2) // 1)^(exponent - 4 * length(frac)) : m * (big(10) // 1)^(exponent - length(frac))
+        "$(string(numerator(q), base = 16))/$(string(denominator(q), base = 16))"
+    end,
     # t parsed whole, and each diagnostic, in order, as `first,last,level,message;`, or `-`.
     "validate" => t -> begin
         ps = JS.ParseStream(text_of(t))
