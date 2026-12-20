@@ -20,7 +20,7 @@ says what each is for and when an agent reaches for it. Their own tests run with
 | `lemmas.py` | Finds lemmas by name or by the symbols they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. Run it before proving a general lemma. |
 | `goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. |
 | `answer_unfolded.py` | Writes answers for goals that only need a spec's definition opened. |
-| `spec_check.sh` | Checks `crates/syntax`'s specs and lemmas with AnTT alone, without the Rattle compiler: faster, while writing specs. |
+| `spec_check.sh` | Checks `crates/lexer`'s and `crates/syntax`'s specs and lemmas with AnTT alone, without the Rattle compiler: faster, while writing specs. |
 
 ## The syntax crate's specs against Julia
 

@@ -2,7 +2,7 @@
 
 - **Issue:** #45 (`upstream-julia`)
 - **Julia:** 1.13.5, `Base.JuliaSyntax.Tokenize.lex_identifier`
-- **Applies to:** the lexer's spec, `crates/syntax/specs/Lex.antt` (#40)
+- **Applies to:** the lexer's spec, `crates/lexer/specs/Lex.antt` (#40)
 
 ## The bug
 

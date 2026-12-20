@@ -59,7 +59,7 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
   A failure reads:
 
   ```
-  crates/syntax/src/lexer.rt:120: expect_that!(tokens.len(), eq(3))
+  crates/lexer/src/lexer.rt:120: expect_that!(tokens.len(), eq(3))
     Expected: is equal to 3
       Actual: 4,
         which isn't equal to 3

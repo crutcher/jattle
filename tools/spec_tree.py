@@ -37,7 +37,7 @@ def term(nodes):
     return f"[ {items} ]"
 
 def main(paths):
-    lines = ["from Rattle.syntax.specs.Tree use well_formed", "from Rattle.syntax.types use Block, EndMarker, tree-Node as Node",
+    lines = ["from Rattle.syntax.specs.Tree use well_formed", "from Rattle.syntax.types use Block, tree-Node as Node", "from Rattle.lexer.types use EndMarker",
              "from Prim.Native.Nat use ℕ", "from std.Bool use Bool, false, true", "from std.List use List, [], ◌∷◌", "",
              "n : Bool → ℕ → ℕ → Node",
              "n leaf span descendants = record { head = Block; flags = 0; span = span; descendants = descendants; leaf = leaf; orig = EndMarker }", ""]

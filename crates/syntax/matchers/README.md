@@ -1,6 +1,6 @@
 # syntax_matchers: matchers for the syntax crate's tests
 
-`syntax_matchers` is [`expect`](../../expect/README.md) for `syntax`'s values. It lexes source into tokens with their text (`Piece`), and matches them by kind and text, so a lexer test reads as the tokens it expects and a failure shows the source it came from. It parses source into a green tree, written as Julia's own parser writes it (`tests/conformance/tools/green.jl`), and matches that against Julia's tree, showing the smallest subtree that differs. The lexer's and the parser's unit tests live here, and both conformance tests (`tests/conformance/lexer`, `tests/conformance/parser`) report through it.
+`syntax_matchers` is [`expect`](../../expect/README.md) for `lexer`'s and `syntax`'s values. It lexes source into tokens with their text (`Piece`), and matches them by kind and text, so a lexer test reads as the tokens it expects and a failure shows the source it came from. It parses source into a green tree, written as Julia's own parser writes it (`tests/conformance/tools/green.jl`), and matches that against Julia's tree, showing the smallest subtree that differs. The lexer's and the parser's unit tests live here, and both conformance tests (`tests/conformance/lexer`, `tests/conformance/parser`) report through it.
 
 **Use it when** a test checks what the lexer or the parser makes of some source.
 
@@ -10,7 +10,7 @@
 
 ```rattle
 use expect::{expect_that, Recorder};
-use syntax::token::Kind;
+use lexer::token::Kind;
 use syntax_matchers::{lex, tok, tokens_are};
 
 #[test]

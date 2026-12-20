@@ -1,0 +1,226 @@
+-- Facts about scanning, for the proofs of src/scan.rt.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lexer.specs.Bytes use at_line_break, starts_with
+from Rattle.lexer.specs.Lemmas.Utf8 use decode-width
+from Rattle.lexer.specs.Lemmas.Lex use block_rest-le, line_rest-le
+from Rattle.lexer.specs.Lex use
+    checked, comment, comment_extent, is_comment, same, block_rest, char_at, close_block, extend, is_space_point, line_rest, longer, run, token, whitespace_kind, whitespace_rest
+from Rattle.lexer.types use Comment, ErrorEofMultiComment, ErrorInvalidUTF8
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.lexer.specs.Utf8 use decode, valid_text
+from Rattle.lexer.types use token-Token as Token
+from native.Bool use eqb
+from native.List use drop, drop-drop, drop_of_length-le, get_elem?, length, length-drop, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, drop_at
+
+-- ---- Lines
+
+-- The element at `i` is the first of the bytes from `i` on.
+
+pub line_rest-step : (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c → at_line_break (drop i text) ≡ false
+    → line_rest (drop i text) ≡ suc (line_rest (drop (i + 1) text))
+line_rest-step text i c found not_break =
+    let shape : drop i text ≡ c ∷ drop (suc i) text = drop_at text i found in
+    let next : drop (i + 1) text ≡ drop (suc i) text = ap (λ n. drop n text) (let e : i + 1 ≡ suc i = omega in e) in
+    grind (shape, next, not_break)
+
+-- The same, where the loop knows only that a byte is there.
+pub line_rest-next : (text : List ℕ) (i : ℕ) → i < length text → at_line_break (drop i text) ≡ false
+    → line_rest (drop i text) ≡ suc (line_rest (drop (i + 1) text))
+line_rest-next text i there not_break = go (drop i text) refl
+  where
+    go : (t : List ℕ) → drop i text ≡ t → line_rest (drop i text) ≡ suc (line_rest (drop (i + 1) text))
+    go [] same = absurd (omega (length-drop i text, ap length same))
+    go (c ∷ rest) same =
+      let found : get_elem? text i ≡ some c = sym (at_drop text i) ∙ ap (λ t. get_elem? t 0) same in
+      line_rest-step text i c found not_break
+
+pub line_rest-break : (t : List ℕ) → at_line_break t ≡ true → line_rest t ≡ 0
+line_rest-break [] holds = absurd cc
+line_rest-break (c ∷ rest) holds = grind (holds)
+
+pub line_rest-end : (text : List ℕ) (i : ℕ) → length text ≤ i → line_rest (drop i text) ≡ 0
+line_rest-end text i beyond = rw (drop_of_length-le text beyond) refl
+
+-- ---- Whitespace
+
+pub extend-zero : (t : Token) → extend 0 t ≡ t
+extend-zero t = ap (λ n. token t.kind n) (let e : 0 + t.length ≡ t.length = omega in e)
+
+pub longer-extend : (k : ℕ) (t : Token) → longer (extend k t) ≡ extend (suc k) t
+longer-extend k t = ap (λ n. token t.kind n) (let e : suc (k + t.length) ≡ suc k + t.length = omega in e)
+
+pub extend-extend : (a b : ℕ) (t : Token) → extend a (extend b t) ≡ extend (a + b) t
+extend-extend a b t = ap (λ n. token t.kind n) (let e : a + (b + t.length) ≡ (a + b) + t.length = omega in e)
+
+-- Passing over `k` bytes is dropping them.
+pub whitespace_rest-skip : (seen : Bool) (k : ℕ) (t : List ℕ) → k ≤ length t
+    → whitespace_rest seen k t ≡ extend k (whitespace_rest seen 0 (drop k t))
+whitespace_rest-skip seen zero t fits = sym (extend-zero (whitespace_rest seen 0 t))
+whitespace_rest-skip seen (suc k) [] fits = absurd omega
+whitespace_rest-skip seen (suc k) (c ∷ rest) fits =
+    ap longer (whitespace_rest-skip seen k rest omega) ∙ longer-extend k (whitespace_rest seen 0 (drop k rest))
+
+pub whitespace_rest-step : (text : List ℕ) (i c : ℕ) (seen : Bool) → get_elem? text i ≡ some c
+    → char_at is_space_point c (drop (suc i) text) ≡ true
+    → not (seen && at_line_break (drop i text)) ≡ true
+    → whitespace_rest seen 0 (drop i text)
+      ≡ extend (decode c (drop (suc i) text)).width
+          (whitespace_rest (seen || eqb c 10) 0 (drop (i + (decode c (drop (suc i) text)).width) text))
+whitespace_rest-step text i c seen found space go_on =
+    let rest = drop (suc i) text in
+    let w = (decode c rest).width in
+    let fits = decode-width c rest in
+    let shape : drop i text ≡ c ∷ rest = drop_at text i found in
+    let go_on_here : not (seen && at_line_break (c ∷ rest)) ≡ true = subst (λ t. not (seen && at_line_break t) ≡ true) shape go_on in
+    let joined : drop (w - 1) rest ≡ drop (i + w) text = drop-drop (w - 1) (suc i) text ∙ ap (λ n. drop n text) (let e : suc i + (w - 1) ≡ i + w = omega in e) in
+    let skipped = whitespace_rest-skip (seen || eqb c 10) (w - 1) rest (omega (length-drop (suc i) text, fits.1)) in
+    let opened : whitespace_rest seen 0 (c ∷ rest) ≡ longer (whitespace_rest (seen || eqb c 10) (w - 1) rest) = grind (space, go_on_here) in
+    ap (whitespace_rest seen 0) shape ∙ opened ∙ ap longer skipped
+      ∙ longer-extend (w - 1) (whitespace_rest (seen || eqb c 10) 0 (drop (w - 1) rest))
+      ∙ ap (λ t. extend (suc (w - 1)) (whitespace_rest (seen || eqb c 10) 0 t)) joined
+      ∙ ap (λ n. extend n (whitespace_rest (seen || eqb c 10) 0 (drop (i + w) text))) (let e : suc (w - 1) ≡ w = omega in e)
+
+pub whitespace_rest-end : (text : List ℕ) (i : ℕ) (seen : Bool) → length text ≤ i
+    → whitespace_rest seen 0 (drop i text) ≡ token (whitespace_kind seen) 0
+whitespace_rest-end text i seen beyond = rw (drop_of_length-le text beyond) refl
+
+pub whitespace_rest-stop : (text : List ℕ) (i c : ℕ) (seen : Bool) → get_elem? text i ≡ some c
+    → (char_at is_space_point c (drop (suc i) text) && not (seen && at_line_break (drop i text))) ≡ false
+    → whitespace_rest seen 0 (drop i text) ≡ token (whitespace_kind seen) 0
+whitespace_rest-stop text i c seen found stop =
+    let shape : drop i text ≡ c ∷ drop (suc i) text = drop_at text i found in
+    let stop_here = subst (λ t. (char_at is_space_point c (drop (suc i) text) && not (seen && at_line_break t)) ≡ false) shape stop in
+    ap (whitespace_rest seen 0) shape ∙ grind (stop_here)
+
+-- ---- Block comments
+
+pub block_rest-open : (text : List ℕ) (i c : ℕ) (paired : Bool) (outer previous : ℕ) → get_elem? text i ≡ some c
+    → (not paired && eqb previous 35 && eqb c 61) ≡ true
+    → block_rest paired outer previous (drop i text) ≡ longer (block_rest true (suc outer) c (drop (i + 1) text))
+block_rest-open text i c paired outer previous found opens =
+    let shape : drop i text ≡ c ∷ drop (suc i) text = drop_at text i found in
+    let next : drop (i + 1) text ≡ drop (suc i) text = ap (λ n. drop n text) (let e : i + 1 ≡ suc i = omega in e) in
+    ap (block_rest paired outer previous) shape ∙ grind (opens) ∙ ap (λ t. longer (block_rest true (suc outer) c t)) (sym next)
+
+pub block_rest-close : (text : List ℕ) (i c : ℕ) (paired : Bool) (outer previous : ℕ) → get_elem? text i ≡ some c
+    → (not paired && eqb previous 35 && eqb c 61) ≡ false
+    → (not paired && eqb previous 61 && eqb c 35) ≡ true
+    → block_rest paired outer previous (drop i text) ≡ close_block outer (block_rest true (outer - 1) c (drop (i + 1) text))
+block_rest-close text i c paired outer previous found not_open closes =
+    let shape : drop i text ≡ c ∷ drop (suc i) text = drop_at text i found in
+    let next : drop (i + 1) text ≡ drop (suc i) text = ap (λ n. drop n text) (let e : i + 1 ≡ suc i = omega in e) in
+    ap (block_rest paired outer previous) shape ∙ grind (not_open, closes)
+      ∙ ap (λ t. close_block outer (block_rest true (outer - 1) c t)) (sym next)
+
+pub block_rest-other : (text : List ℕ) (i c : ℕ) (paired : Bool) (outer previous : ℕ) → get_elem? text i ≡ some c
+    → (not paired && eqb previous 35 && eqb c 61) ≡ false
+    → (not paired && eqb previous 61 && eqb c 35) ≡ false
+    → block_rest paired outer previous (drop i text) ≡ longer (block_rest false outer c (drop (i + 1) text))
+block_rest-other text i c paired outer previous found not_open not_close =
+    let shape : drop i text ≡ c ∷ drop (suc i) text = drop_at text i found in
+    let next : drop (i + 1) text ≡ drop (suc i) text = ap (λ n. drop n text) (let e : i + 1 ≡ suc i = omega in e) in
+    ap (block_rest paired outer previous) shape ∙ grind (not_open, not_close)
+      ∙ ap (λ t. longer (block_rest false outer c t)) (sym next)
+
+pub block_rest-end : (text : List ℕ) (i : ℕ) (paired : Bool) (outer previous : ℕ) → length text ≤ i
+    → block_rest paired outer previous (drop i text) ≡ token ErrorEofMultiComment 0
+block_rest-end text i paired outer previous beyond = rw (drop_of_length-le text beyond) refl
+
+-- ---- Runs of characters
+
+-- Passing over `k` bytes is dropping them.
+pub run-skip : (p : ℕ → List ℕ → Bool) (k : ℕ) (t : List ℕ) → k ≤ length t → run p k t ≡ k + run p 0 (drop k t)
+run-skip p zero t fits = omega
+run-skip p (suc k) [] fits = absurd omega
+run-skip p (suc k) (c ∷ rest) fits = grind (run-skip p k rest omega)
+
+pub run-step : (p : ℕ → List ℕ → Bool) (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c
+    → p c (drop (suc i) text) ≡ true
+    → run p 0 (drop i text) ≡ (decode c (drop (suc i) text)).width + run p 0 (drop (i + (decode c (drop (suc i) text)).width) text)
+run-step p text i c found takes =
+    let rest = drop (suc i) text in
+    let w = (decode c rest).width in
+    let fits = decode-width c rest in
+    let shape : drop i text ≡ c ∷ rest = drop_at text i found in
+    let joined : drop (w - 1) rest ≡ drop (i + w) text = drop-drop (w - 1) (suc i) text ∙ ap (λ n. drop n text) (let e : suc i + (w - 1) ≡ i + w = omega in e) in
+    let skipped = run-skip p (w - 1) rest (omega (length-drop (suc i) text, fits.1)) in
+    ap (run p 0) shape ∙ grind (takes, skipped, joined, fits.0)
+
+pub run-stop : (p : ℕ → List ℕ → Bool) (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c
+    → p c (drop (suc i) text) ≡ false → run p 0 (drop i text) ≡ 0
+run-stop p text i c found stops =
+    let shape : drop i text ≡ c ∷ drop (suc i) text = drop_at text i found in
+    ap (run p 0) shape ∙ grind (stops)
+
+pub run-end : (p : ℕ → List ℕ → Bool) (text : List ℕ) (i : ℕ) → length text ≤ i → run p 0 (drop i text) ≡ 0
+run-end p text i beyond = rw (drop_of_length-le text beyond) refl
+
+pub extend-longer : (i : ℕ) (t : Token) → extend i (longer t) ≡ extend (i + 1) t
+extend-longer i t = ap (λ n. token t.kind n) (let e : i + suc t.length ≡ (i + 1) + t.length = omega in e)
+
+pub close_block-inner : (outer : ℕ) (t : Token) → (outer ≡ 0 → ⊥) → close_block outer t ≡ longer t
+close_block-inner zero t not_zero = absurd (not_zero refl)
+close_block-inner (suc outer) t not_zero = refl
+
+-- A block comment ends closed, as a comment, or at the end of the text.
+pub block_rest-kind : (paired : Bool) (outer previous : ℕ) (t : List ℕ)
+    → ((block_rest paired outer previous t).kind ≡ Comment) ⊎ ((block_rest paired outer previous t).kind ≡ ErrorEofMultiComment)
+block_rest-kind paired outer previous [] = inr refl
+block_rest-kind paired zero previous (c ∷ rest) =
+    let a = block_rest-kind true 1 c rest in
+    let d = block_rest-kind false 0 c rest in
+    grind (a, d)
+block_rest-kind paired (suc outer) previous (c ∷ rest) =
+    let a = block_rest-kind true (suc (suc outer)) c rest in
+    let b = block_rest-kind true outer c rest in
+    let d = block_rest-kind false (suc outer) c rest in
+    grind (a, b, d)
+
+-- A comment ends as a comment, or at the end of the text in a block comment.
+pub comment_extent-kind : (rest : List ℕ)
+    → ((comment_extent rest).kind ≡ Comment) ⊎ ((comment_extent rest).kind ≡ ErrorEofMultiComment)
+unfolding comment_extent
+comment_extent-kind [] = inl refl
+comment_extent-kind (c ∷ rest) = let inner = block_rest-kind true 0 c rest in grind (inner)
+
+-- A comment, from its extent's length and whether it closed.
+pub comment-parts : (rest : List ℕ) (n : ℕ) (closed : Bool)
+    → (comment_extent rest).length ≡ n → is_comment (comment_extent rest).kind ≡ closed
+    → comment rest
+      ≡ cond (not closed) (token ErrorEofMultiComment n)
+          (cond (valid_text (take n (35 ∷ rest))) (token Comment n) (token ErrorInvalidUTF8 n))
+unfolding checked
+comment-parts rest n closed length kind =
+    elim (comment_extent-kind rest) [
+      inl is ↦ grind (length, kind, is)
+    | inr is ↦ grind (length, kind, is)
+    ]
+
+pub comment_extent-le : (rest : List ℕ) → (comment_extent rest).length ≤ suc (length rest)
+unfolding comment_extent
+comment_extent-le [] = omega
+comment_extent-le (c ∷ rest) =
+    grind (block_rest-le true 0 c rest, line_rest-le (c ∷ rest))
+
+-- ---- Comparing words
+
+pub same-lengths : (a b : List ℕ) → (length a ≡ length b → ⊥) → same a b ≡ false
+same-lengths [] [] differ = absurd (differ refl)
+same-lengths [] (y ∷ ys) differ = refl
+same-lengths (x ∷ xs) [] differ = refl
+same-lengths (x ∷ xs) (y ∷ ys) differ = grind (same-lengths xs ys (λ e. differ (ap suc e)))
+
+pub same-step : (a b : List ℕ) (i x y : ℕ) → get_elem? a i ≡ some x → get_elem? b i ≡ some y
+    → same (drop i a) (drop i b) ≡ (eqb x y && same (drop (i + 1) a) (drop (i + 1) b))
+same-step a b i x y at_a at_b =
+    let next_a : drop (i + 1) a ≡ drop (suc i) a = ap (λ n. drop n a) (let e : i + 1 ≡ suc i = omega in e) in
+    let next_b : drop (i + 1) b ≡ drop (suc i) b = ap (λ n. drop n b) (let e : i + 1 ≡ suc i = omega in e) in
+    rw (drop_at a i at_a, drop_at b i at_b, next_a, next_b) refl
+
+pub same-end : (a b : List ℕ) (i : ℕ) → length a ≤ i → length b ≤ i → same (drop i a) (drop i b) ≡ true
+same-end a b i done_a done_b = rw (drop_of_length-le a done_a, drop_of_length-le b done_b) refl

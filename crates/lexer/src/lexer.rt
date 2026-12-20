@@ -1,0 +1,215 @@
+//! The lexer: Julia source to tokens, proved to give what `specs/Lex.antt`'s `lex` gives.
+
+use crate::kinds::{after_name, after_value};
+use crate::literals::{
+    chunk_token, closes, closing_kind, continuation, continues_line, ends_name_badly, interpolates_code,
+    interpolates_name, is_quoted_prime, starts_interpolation, Mode,
+};
+use crate::ops::{operator, starts_with_two, with_suffix};
+use crate::scan::{comment, whitespace_rest, word};
+use crate::numbers::number;
+use crate::token::{Kind, Token};
+use crate::utf8::decode;
+
+ghost { use Rattle.lexer.specs.Lex as spec };
+ghost { use Rattle.lexer.specs.Stack as stack };
+ghost { from native.List use length };
+ghost { from std.List use List, ◌∷◌ };
+ghost { from Rattle.lexer.types use literals-Mode as Mode_value };
+
+/// How a token changes the literals that are open: none, one more, one fewer, or how many `(` the
+/// innermost one's code has open.
+#[derive(Clone, Copy)]
+pub enum Change {
+    Keep,
+    Push(Mode),
+    Pop,
+    Depth(usize),
+}
+
+/// A token, and how it changes the literals that are open.
+#[derive(Clone, Copy)]
+pub struct Out {
+    pub token: Token,
+    pub change: Change,
+}
+
+ghost { from std.Option use Option };
+
+/// A `"`, which opens a string. After a name it is raw, as in `r"\d+"`.
+pub fn quote(last: Option<Kind>, rest: &[u8]) -> Out
+    ensures token { (ms : List Mode_value) → result.token ≡ (spec.quote last ms rest.now).token }
+    ensures change { (ms : List Mode_value) → stack.apply result.change ms ≡ (spec.quote last ms rest.now).modes }
+{
+    let triple = starts_with_two(34, 34, rest);
+    let m = Mode { triple, raw: after_name(last), delimiter: 34, depth: 0 };
+    let token = if triple { Token { kind: Kind::TripleQuote, length: 3 } } else { Token { kind: Kind::Quote, length: 1 } };
+    Out { token, change: Change::Push(m) }
+}
+
+/// A `` ` ``, which opens a command.
+pub fn backtick(rest: &[u8]) -> Out
+    ensures token { (ms : List Mode_value) → result.token ≡ (spec.backtick ms rest.now).token }
+    ensures change { (ms : List Mode_value) → stack.apply result.change ms ≡ (spec.backtick ms rest.now).modes }
+{
+    let triple = starts_with_two(96, 96, rest);
+    let m = Mode { triple, raw: true, delimiter: 96, depth: 0 };
+    let token = if triple { Token { kind: Kind::TripleBacktick, length: 3 } } else { Token { kind: Kind::Backtick, length: 1 } };
+    Out { token, change: Change::Push(m) }
+}
+
+/// A `'`, which is the adjoint operator after a value, and else opens a character. `text` is the
+/// `'` and then `rest`.
+pub fn prime(last: Option<Kind>, rest: &[u8], text: &[u8]) -> Out
+    requires { text.now ≡ 39 ∷ rest.now }
+    ensures token { (ms : List Mode_value) → result.token ≡ (spec.prime last ms rest.now).token }
+    ensures change { (ms : List Mode_value) → stack.apply result.change ms ≡ (spec.prime last ms rest.now).modes }
+{
+    if after_value(last) {
+        return Out { token: with_suffix(Token { kind: Kind::Prime, length: 1 }, text), change: Change::Keep };
+    }
+    let m = Mode { triple: false, raw: true, delimiter: 39, depth: 0 };
+    Out { token: Token { kind: Kind::Prime, length: 1 }, change: Change::Push(m) }
+}
+
+/// The first token of the text inside a literal `m`, which isn't in interpolated code. `text` is
+/// `c` and then `rest`.
+pub fn inside(last: Option<Kind>, m: Mode, c: u8, rest: &[u8], text: &[u8]) -> Out
+    requires { text.now ≡ c ∷ rest.now }
+    ensures token { (ms : List Mode_value) → result.token ≡ (spec.inside last m ms c rest.now).token }
+    ensures change { (ms : List Mode_value) → stack.apply result.change (m ∷ ms) ≡ (spec.inside last m ms c rest.now).modes }
+{
+    if interpolates_code(last, c) {
+        return Out { token: Token { kind: Kind::LParen, length: 1 }, change: Change::Depth(1) };
+    }
+    if interpolates_name(last, c, rest) {
+        return Out { token: word(c, rest, text), change: Change::Keep };
+    }
+    if ends_name_badly(last, c, rest) {
+        let width = decode(c, rest).width;
+        return Out { token: Token { kind: Kind::ErrorInvalidInterpolationTerminator, length: width }, change: Change::Keep };
+    }
+    if starts_interpolation(m, c) {
+        return Out { token: Token { kind: Kind::Dollar, length: 1 }, change: Change::Keep };
+    }
+    if continues_line(m, c, rest) {
+        return Out { token: continuation(rest), change: Change::Keep };
+    }
+    if closes(m, text) {
+        if is_quoted_prime(last, m, rest) {
+            return Out { token: Token { kind: Kind::Char, length: 1 }, change: Change::Keep };
+        }
+        let length = if m.triple { 3 } else { 1 };
+        return Out { token: Token { kind: closing_kind(m), length }, change: Change::Pop };
+    }
+    Out { token: chunk_token(m, c, rest, text), change: Change::Keep }
+}
+
+/// The first token of code, which isn't inside a literal. `text` is `c` and then `rest`.
+pub fn first(last: Option<Kind>, c: u8, rest: &[u8], text: &[u8]) -> Token
+    requires { text.now ≡ c ∷ rest.now }
+    ensures { result ≡ spec.first last c rest.now }
+{
+    if crate::bytes::is_space(c) {
+        let t = whitespace_rest(c == 10, rest);
+        return Token { kind: t.kind, length: t.length + 1 };
+    }
+    if c == 35 {
+        return comment(text);
+    }
+    if crate::bytes::is_identifier_start(c) {
+        return word(c, rest, text);
+    }
+    if crate::bytes::is_digit(c) {
+        return number(c, rest);
+    }
+    operator(last, c, rest, text)
+}
+
+/// The first token of code, where it may open a literal.
+pub fn code(last: Option<Kind>, c: u8, rest: &[u8], text: &[u8]) -> Out
+    requires { text.now ≡ c ∷ rest.now }
+    ensures token { (ms : List Mode_value) → result.token ≡ (spec.code last ms c rest.now).token }
+    ensures change { (ms : List Mode_value) → stack.apply result.change ms ≡ (spec.code last ms c rest.now).modes }
+{
+    if c == 34 {
+        return quote(last, rest);
+    }
+    if c == 96 {
+        return backtick(rest);
+    }
+    if c == 39 {
+        return prime(last, rest, text);
+    }
+    Out { token: first(last, c, rest, text), change: Change::Keep }
+}
+
+/// The first token of a text that isn't empty, where `top` is the innermost literal that is open.
+pub fn next(last: Option<Kind>, top: Option<Mode>, c: u8, rest: &[u8], text: &[u8]) -> Out
+    requires { text.now ≡ c ∷ rest.now }
+    requires { stack.depth_of top < 9223372036854775808 }
+    ensures token { (ms : List Mode_value) → result.token ≡ (spec.next last (stack.with top ms) c rest.now).token }
+    ensures change { (ms : List Mode_value) → stack.apply result.change (stack.with top ms) ≡ (spec.next last (stack.with top ms) c rest.now).modes }
+{
+    match top {
+        None => code(last, c, rest, text),
+        Some(m) => {
+            if m.depth == 0 {
+                return inside(last, m, c, rest, text);
+            }
+            if c == 40 {
+                return Out { token: Token { kind: Kind::LParen, length: 1 }, change: Change::Depth(m.depth + 1) };
+            }
+            if c == 41 {
+                return Out { token: Token { kind: Kind::RParen, length: 1 }, change: Change::Depth(m.depth - 1) };
+            }
+            code(last, c, rest, text)
+        }
+    }
+}
+
+ghost { from std.List use reverse };
+ghost { from native.List use take };
+
+/// Applies a change to the stack of open literals, which has the innermost last.
+pub fn apply(modes: &mut Vec<Mode>, change: Change)
+    ensures { reverse modes.new ≡ stack.apply change (reverse modes.old) }
+{
+    match change {
+        Change::Keep => {}
+        Change::Push(m) => modes.push(m),
+        Change::Pop => {
+            modes.pop();
+        }
+        Change::Depth(d) => {
+            if let Some(m) = modes.pop() {
+                modes.push(Mode { triple: m.triple, raw: m.raw, delimiter: m.delimiter, depth: d });
+            }
+        }
+    }
+}
+
+/// The innermost literal that is open, if there is one: the spec's stack is it and then the rest.
+pub fn top(modes: &Vec<Mode>) -> Option<Mode>
+    ensures { reverse modes.now ≡ stack.with result (reverse (take (length modes.now - 1) modes.now)) }
+{
+    if modes.len() == 0 { None } else { Some(modes[modes.len() - 1]) }
+}
+
+/// The tokens of Julia source, as Julia's own lexer gives them.
+pub fn tokenize(src: &[u8]) -> Vec<Token>
+    ensures { result ≡ spec.lex src.now }
+{
+    let mut tokens = Vec::new();
+    let mut modes: Vec<Mode> = Vec::new();
+    let mut last: Option<Kind> = None;
+    let mut i = 0;
+    while i < src.len() {
+        let out = next(last, top(&modes), src[i], &src[i + 1..], &src[i..]);
+        apply(&mut modes, out.change);
+        tokens.push(out.token);
+        last = Some(out.token.kind);
+        i += out.token.length;
+    }
+    tokens
+}

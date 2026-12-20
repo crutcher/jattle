@@ -28,7 +28,7 @@ def variants(path, enum):
     body = re.search(rf"pub enum {enum} \{{(.*?)^\}}", open(ROOT + path).read(), re.S | re.M).group(1)
     return re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M)
 
-KINDS = variants("/crates/syntax/src/token.rt", "Kind")
+KINDS = variants("/crates/lexer/src/token.rt", "Kind")
 HEAD_NAMES = {
     "StringLit": "string", "Cmdstring": "cmdstring", "CharLit": "char", "MacroName": "macro_name",
     "TypedHcat": "typed_hcat", "TypedVcat": "typed_vcat", "TypedNcat": "typed_ncat",
@@ -125,7 +125,8 @@ def spec_parse(sources):
     """The spec's (green text, diagnostics) for each source."""
     lines = ["from Rattle.syntax.specs.Parse use parse_all", "from Rattle.syntax.types use stream-Diagnostic as Diagnostic",
              "from Rattle.syntax.specs.Validate use validate",
-             "from Rattle.syntax.types use", "    token-Token as Token, token-Kind as Kind, tree-Node as Node, " + ", ".join(KINDS),
+             "from Rattle.syntax.types use tree-Node as Node",
+             "from Rattle.lexer.types use", "    token-Token as Token, token-Kind as Kind, " + ", ".join(KINDS),
              "from Prim.Native.Nat use ℕ", "from std.List use List, [], ◌∷◌, reverse", "",
              "tok : Kind → ℕ → Token", "tok k n = record { kind = k; length = n }", ""]
     for i, source in enumerate(sources):
@@ -146,7 +147,7 @@ def spec_parse(sources):
         text = re.sub(r"\s+", " ", text)
         split = text.find("first = ")
         node_part = text if split < 0 else text[:split]
-        nodes = [(re.sub(r"Rattle\.syntax\.types\.", "", h), int(f), int(sp), int(d), l == "true")
+        nodes = [(re.sub(r"Rattle\.(?:lexer|syntax)\.types\.", "", h), int(f), int(sp), int(d), l == "true")
                  for h, f, sp, d, l in NODE.findall(node_part)]
         diags = []
         for first, stop, warning, message in DIAG.findall(text):

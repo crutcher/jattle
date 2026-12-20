@@ -1,0 +1,408 @@
+//! Numbers: Julia's numeric literals, and the errors around them.
+//!
+//! Each function has a contract that it returns what its namesake in `specs/Lex.antt` does. A
+//! spec's `drop k text` is the slice `&text[k..]`, and its `extend n t` is a token `n` bytes longer.
+
+use crate::bytes::{self, starts_with};
+use crate::scan::is_identifier_start_point;
+use crate::token::{Kind, Token};
+use crate::unicode;
+use crate::utf8::decode;
+
+ghost { use Rattle.lexer.specs.Lex as spec };
+ghost { use Rattle.lexer.specs.Bytes as bytes_spec };
+ghost { from native.List use length };
+
+/// A byte that can start an operator which takes a dot before it, as `+` does in `.+`.
+pub fn starts_dotted(c: u32) -> bool
+    ensures { result ≡ spec.starts_dotted c }
+{
+    c == 33 || c == 37 || c == 38 || c == 42 || c == 43 || c == 45 || c == 46 || c == 47
+        || c == 60 || c == 61 || c == 62 || c == 92 || c == 94 || c == 124 || c == 126
+}
+
+/// A character that can start an operator which takes a dot before it, in or out of ASCII.
+pub fn is_dotted_point(p: u32) -> bool
+    ensures { result ≡ spec.is_dotted_point p }
+{
+    if p < 128 { starts_dotted(p) } else { unicode::is_dotted_operator_start(p) }
+}
+
+/// A character that reads as a multiplication after `1.`, as in `1.x` and `1.(`.
+pub fn juxtaposes(p: u32) -> bool
+    ensures { result ≡ spec.juxtaposes p }
+{
+    is_identifier_start_point(p) || p == 40 || p == 91 || p == 123 || p == 64 || p == 96 || p == 34
+}
+
+/// A digit, or a character that can start an identifier.
+pub fn is_word_point(p: u32) -> bool
+    ensures { result ≡ (bytes_spec.is_digit p || spec.is_identifier_start_point p) }
+{
+    (p < 128 && bytes::is_digit(p as u8)) || is_identifier_start_point(p)
+}
+
+/// Whether the first character of the bytes is one that `test` holds of.
+pub fn dotted_at(text: &[u8]) -> bool
+    ensures { result ≡ spec.begins_char spec.is_dotted_point text.now }
+{
+    if text.len() == 0 {
+        return false;
+    }
+    if text[0] < 128 {
+        return is_dotted_point(text[0] as u32);
+    }
+    let d = decode(text[0], &text[1..]);
+    d.valid && is_dotted_point(d.point)
+}
+
+pub fn juxtaposes_at(text: &[u8]) -> bool
+    ensures { result ≡ spec.begins_char spec.juxtaposes text.now }
+{
+    if text.len() == 0 {
+        return false;
+    }
+    if text[0] < 128 {
+        return juxtaposes(text[0] as u32);
+    }
+    let d = decode(text[0], &text[1..]);
+    d.valid && juxtaposes(d.point)
+}
+
+pub fn word_at(c: u8, rest: &[u8]) -> bool
+    ensures { result ≡ spec.char_at (λ p. bytes_spec.is_digit p || spec.is_identifier_start_point p) c rest.now }
+{
+    if c < 128 {
+        return is_word_point(c as u32);
+    }
+    let d = decode(c, rest);
+    d.valid && is_word_point(d.point)
+}
+
+pub fn word_begins(text: &[u8]) -> bool
+    ensures { result ≡ spec.begins_char (λ p. bytes_spec.is_digit p || spec.is_identifier_start_point p) text.now }
+{
+    text.len() > 0 && word_at(text[0], &text[1..])
+}
+
+/// How many bytes of digits and of characters that can start an identifier follow.
+pub fn word_run(text: &[u8]) -> usize
+    ensures { result ≡ spec.word_run text.now }
+{
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        let rest = &text[i + 1..];
+        if !word_at(c, rest) {
+            break;
+        }
+        i += decode(c, rest).width;
+    }
+    i
+}
+
+pub fn is_hex_digit(c: u8) -> bool
+    ensures { result ≡ spec.is_hex_digit c }
+{
+    bytes::is_digit(c) || (97 <= c && c <= 102) || (65 <= c && c <= 70)
+}
+
+pub fn is_binary_digit(c: u8) -> bool
+    ensures { result ≡ spec.is_binary_digit c }
+{
+    48 <= c && c <= 49
+}
+
+pub fn is_octal_digit(c: u8) -> bool
+    ensures { result ≡ spec.is_octal_digit c }
+{
+    48 <= c && c <= 55
+}
+
+/// Whether the bytes begin with a digit of this base.
+pub fn begins_decimal(text: &[u8]) -> bool
+    ensures { result ≡ spec.begins bytes_spec.is_digit text.now }
+{
+    text.len() > 0 && bytes::is_digit(text[0])
+}
+
+/// Whether the bytes begin with a digit of this base.
+pub fn begins_hex(text: &[u8]) -> bool
+    ensures { result ≡ spec.begins spec.is_hex_digit text.now }
+{
+    text.len() > 0 && is_hex_digit(text[0])
+}
+
+/// Whether the bytes begin with a digit of this base.
+pub fn begins_binary(text: &[u8]) -> bool
+    ensures { result ≡ spec.begins spec.is_binary_digit text.now }
+{
+    text.len() > 0 && is_binary_digit(text[0])
+}
+
+/// Whether the bytes begin with a digit of this base.
+pub fn begins_octal(text: &[u8]) -> bool
+    ensures { result ≡ spec.begins spec.is_octal_digit text.now }
+{
+    text.len() > 0 && is_octal_digit(text[0])
+}
+
+/// How many digits follow.
+pub fn digits(text: &[u8]) -> usize
+    ensures { result ≡ spec.digits text.now }
+{
+    let mut i = 0;
+    while i < text.len() && bytes::is_digit(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// How many bytes a run of digits takes. A `_` is part of the run if a digit follows it.
+pub fn decimal_run(text: &[u8]) -> usize
+    ensures { result ≡ spec.digit_run bytes_spec.is_digit text.now }
+{
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        let takes = if c == 95 { begins_decimal(&text[i + 1..]) } else { bytes::is_digit(c) };
+        if !takes {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// How many bytes a run of digits takes. A `_` is part of the run if a digit follows it.
+pub fn hex_run(text: &[u8]) -> usize
+    ensures { result ≡ spec.digit_run spec.is_hex_digit text.now }
+{
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        let takes = if c == 95 { begins_hex(&text[i + 1..]) } else { is_hex_digit(c) };
+        if !takes {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// How many bytes a run of digits takes. A `_` is part of the run if a digit follows it.
+pub fn binary_run(text: &[u8]) -> usize
+    ensures { result ≡ spec.digit_run spec.is_binary_digit text.now }
+{
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        let takes = if c == 95 { begins_binary(&text[i + 1..]) } else { is_binary_digit(c) };
+        if !takes {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// How many bytes a run of digits takes. A `_` is part of the run if a digit follows it.
+pub fn octal_run(text: &[u8]) -> usize
+    ensures { result ≡ spec.digit_run spec.is_octal_digit text.now }
+{
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        let takes = if c == 95 { begins_octal(&text[i + 1..]) } else { is_octal_digit(c) };
+        if !takes {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Whether the bytes begin with the Unicode minus `−` (E2 88 92).
+pub fn at_unicode_minus(text: &[u8]) -> bool
+    ensures { result ≡ spec.at_unicode_minus text.now }
+{
+    text.len() >= 3 && text[0] == 226 && text[1] == 136 && text[2] == 146
+}
+
+/// Whether an exponent starts here: `e`, `E` or `f`, and then a digit or a sign.
+pub fn at_exponent(text: &[u8]) -> bool
+    ensures { result ≡ spec.at_exponent text.now }
+{
+    if text.len() == 0 {
+        return false;
+    }
+    let c = text[0];
+    let rest = &text[1..];
+    let letter = c == 101 || c == 69 || c == 102;
+    let next = rest.len() > 0 && (bytes::is_digit(rest[0]) || rest[0] == 43 || rest[0] == 45);
+    letter && (next || at_unicode_minus(rest))
+}
+
+/// Whether a `.` is here that no `.` or operator follows.
+pub fn at_stray_dot(text: &[u8]) -> bool
+    ensures { result ≡ spec.at_stray_dot text.now }
+{
+    text.len() > 0 && text[0] == 46 && !dotted_at(&text[1..])
+}
+
+/// How many bytes a sign that is here takes: `+`, `-` or `−`.
+pub fn sign(text: &[u8]) -> usize
+    ensures { result ≡ spec.sign text.now }
+{
+    if text.len() > 0 && (text[0] == 43 || text[0] == 45) {
+        1
+    } else if at_unicode_minus(text) {
+        3
+    } else {
+        0
+    }
+}
+
+/// An exponent, at its letter: `e5`, `E-3`, `f0`. With `f` the number is a `Float32`.
+pub fn exponent(text: &[u8]) -> Token
+    requires { 1 ≤ length text.now }
+    ensures { result ≡ spec.exponent text.now }
+{
+    let signed = sign(&text[1..]) + 1;
+    let count = digits(&text[signed..]);
+    if count == 0 {
+        return Token { kind: Kind::ErrorInvalidNumericConstant, length: signed };
+    }
+    if at_stray_dot(&text[signed + count..]) {
+        return Token { kind: Kind::ErrorInvalidNumericConstant, length: signed + count + 1 };
+    }
+    let kind = if starts_with(102, text) { Kind::Float32 } else { Kind::Float };
+    Token { kind, length: signed + count }
+}
+
+/// What follows a number's `.`: the digits of its fraction and an exponent, if any.
+pub fn fraction(text: &[u8]) -> Token
+    ensures { result ≡ spec.fraction text.now }
+{
+    let count = decimal_run(text);
+    let after = &text[count..];
+    if starts_with(95, text) {
+        return Token { kind: Kind::ErrorInvalidNumericConstant, length: 1 };
+    }
+    if at_exponent(after) {
+        let e = exponent(after);
+        return Token { kind: e.kind, length: count + e.length };
+    }
+    if at_stray_dot(after) {
+        return Token { kind: Kind::ErrorInvalidNumericConstant, length: count + 1 };
+    }
+    if count == 0 && juxtaposes_at(after) {
+        return Token { kind: Kind::ErrorAmbiguousNumericDotMultiply, length: 0 };
+    }
+    Token { kind: Kind::Float, length: count }
+}
+
+/// A number that ends in a word is an error that takes the word. So is one with no digits.
+pub fn based(kind: Kind, had_digits: bool, after: &[u8]) -> Token
+    ensures { result ≡ spec.based kind had_digits after.now }
+{
+    if !had_digits || word_begins(after) {
+        Token { kind: Kind::ErrorInvalidNumericConstant, length: word_run(after) }
+    } else {
+        Token { kind, length: 0 }
+    }
+}
+
+/// What follows `0x`: hex digits, and for a float a `.`, more digits and a `p` with its exponent.
+pub fn hex(text: &[u8]) -> Token
+    ensures { result ≡ spec.hex text.now }
+{
+    let whole = hex_run(text);
+    let pointed = starts_with(46, &text[whole..]) && !starts_with(46, &text[whole + 1..]);
+    let part = if pointed { hex_run(&text[whole + 1..]) + 1 } else { 0 };
+    let mantissa = whole + part;
+    let had_digits = whole != 0 || (pointed && part != 1);
+    let after = &text[mantissa..];
+    if starts_with(112, after) || starts_with(80, after) {
+        let signed = sign(&after[1..]) + 1;
+        let count = decimal_run(&after[signed..]);
+        let length = mantissa + (signed + count);
+        if count == 0 || !had_digits {
+            return Token { kind: Kind::ErrorInvalidNumericConstant, length };
+        }
+        if pointed {
+            return Token { kind: Kind::Float, length };
+        }
+        let b = based(Kind::Float, had_digits, &text[length..]);
+        return Token { kind: b.kind, length: length + b.length };
+    }
+    if pointed {
+        return Token { kind: Kind::ErrorHexFloatMustContainP, length: mantissa };
+    }
+    let b = based(Kind::HexInt, had_digits, after);
+    Token { kind: b.kind, length: mantissa + b.length }
+}
+
+/// What follows a lone `0`: `x`, `b` or `o` and the digits of that base.
+pub fn prefixed(text: &[u8]) -> Token
+    ensures { result ≡ spec.prefixed text.now }
+{
+    if text.len() == 0 {
+        return Token { kind: Kind::Integer, length: 0 };
+    }
+    let c = text[0];
+    let rest = &text[1..];
+    if c == 120 {
+        let h = hex(rest);
+        return Token { kind: h.kind, length: h.length + 1 };
+    }
+    if c == 98 {
+        let count = binary_run(rest);
+        let b = based(Kind::BinInt, count != 0, &rest[count..]);
+        return Token { kind: b.kind, length: (count + 1) + b.length };
+    }
+    if c == 111 {
+        let count = octal_run(rest);
+        let b = based(Kind::OctInt, count != 0, &rest[count..]);
+        return Token { kind: b.kind, length: (count + 1) + b.length };
+    }
+    Token { kind: Kind::Integer, length: 0 }
+}
+
+/// What follows the first digits of a number. `from_dot` says that it began with a `.`, and
+/// `lone_zero` that it is just `0` so far.
+pub fn number_rest(from_dot: bool, lone_zero: bool, text: &[u8]) -> Token
+    ensures { result ≡ spec.number_rest from_dot lone_zero text.now }
+{
+    let kind = if from_dot { Kind::Float } else { Kind::Integer };
+    if starts_with(46, text) {
+        let rest = &text[1..];
+        if starts_with(46, rest) {
+            return Token { kind, length: 0 };
+        }
+        if from_dot {
+            return Token { kind: Kind::ErrorInvalidNumericConstant, length: 1 };
+        }
+        if dotted_at(rest) {
+            return Token { kind: Kind::ErrorAmbiguousNumericConstant, length: 1 };
+        }
+        let f = fraction(rest);
+        return Token { kind: f.kind, length: f.length + 1 };
+    }
+    if at_exponent(text) {
+        return exponent(text);
+    }
+    if lone_zero && !from_dot {
+        return prefixed(text);
+    }
+    Token { kind, length: 0 }
+}
+
+/// A number that starts with the byte `c`, which is a digit, or a `.` before a digit.
+pub fn number(c: u8, rest: &[u8]) -> Token
+    ensures { result ≡ spec.number c rest.now }
+{
+    let count = decimal_run(rest);
+    let r = number_rest(c == 46, c == 48 && count == 0, &rest[count..]);
+    Token { kind: r.kind, length: (count + 1) + r.length }
+}

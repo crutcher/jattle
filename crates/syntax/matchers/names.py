@@ -3,7 +3,7 @@
 
   python3 crates/syntax/matchers/names.py
 
-Run it when `Kind` (crates/syntax/src/token.rt) or `Head` (crates/syntax/src/tree.rt) changes. The
+Run it when `Kind` (crates/lexer/src/token.rt) or `Head` (crates/syntax/src/tree.rt) changes. The
 `match`es are exhaustive, so a kind or head that is added or renamed fails the build until this runs
 again. Julia's names come from tests/conformance/lexer/julia_names.py and tools/spec_parse.py
 (`HEAD_NAMES`), as the conformance tests and the spec checks read them.
@@ -18,7 +18,7 @@ sys.path.insert(0, str(root / "tools"))
 from julia_names import julia_name  # noqa: E402
 from spec_parse import HEAD_NAMES  # noqa: E402
 
-body = re.search(r"pub enum Kind \{(.*?)^\}", (root / "crates/syntax/src/token.rt").read_text(), re.S | re.M).group(1)
+body = re.search(r"pub enum Kind \{(.*?)^\}", (root / "crates/lexer/src/token.rt").read_text(), re.S | re.M).group(1)
 kinds = re.findall(r"^\s*(\w+)(\(\w+\))?,", body, re.M)
 
 
@@ -42,10 +42,11 @@ for name, payload in heads:
 
 out = f"""//! Each token kind's name, in Jattle (its variant) and in Julia (as JuliaSyntax prints it, and as
 //! the conformance corpus writes it), and each tree head's name in Julia. Written by names.py from
-//! crates/syntax/src/token.rt and tree.rt; don't edit it by hand. The `match`es are exhaustive, so
-//! a kind or head that is added or renamed fails the build until names.py runs again.
+//! crates/lexer/src/token.rt and crates/syntax/src/tree.rt; don't edit it by hand. The `match`es
+//! are exhaustive, so a kind or head that is added or renamed fails the build until names.py runs
+//! again.
 
-use syntax::token::Kind;
+use lexer::token::Kind;
 use syntax::tree::Head;
 
 /// The names of `kind` in Jattle and in Julia, or `None` for an operator outside ASCII, which
