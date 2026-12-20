@@ -93,7 +93,7 @@ Describing values (`Show`) and writing a failure (`run::failure`) each have one 
 
 1. Find where a test can print, which is #49's first question, since it decides `testkit`'s report channel. (Done.)
 2. `testkit` and the first `expect` layer (#49). (Done.)
-3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user. (Done; its combinators and regressions are still to come, #105.)
+3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user. (Done, and its combinators: `Gen`, in `crates/check/src/gens.rt`. Regressions are still to come, #105.)
 4. difftest moves to the choice stream. (Done.)
 5. The rest of `expect`: combinators (#50), containers and text (#51), `Option`, `Result` and fields (#52). Then the lexer's and parser's tests move to it (#53, #54). (Done.)
 6. `Text`, `report` and `Show` move into the `show` crate, so any crate can implement `Show` (#168). (Done.)
@@ -105,8 +105,8 @@ Work built before a testing mechanic existed moves onto it once it is there. Eac
 | Existing work | Moves onto | Issue |
 |---|---|---|
 | The lexer's and parser's tests | `expect` matchers | #53, #54 |
-| `Nat`'s laws | `expect` matchers | #127 |
-| `testkit`'s and `check`'s own tests | `expect` matchers | #128 |
+| `Nat`'s laws | `expect` matchers (done) | #127 |
+| `testkit`'s and `check`'s own tests | `expect` matchers, in packages of their own (`crates/testkit/tests`, `crates/check/tests`) to break the cycle with `expect` (done) | #128 |
 | The lexer's and parser's fuzzing | `check` and `crates/fuzz` | #119 |
 | `Nat`'s laws | long runs in `crates/fuzz` | #129 |
 | The drivers' round trips | `check` properties | #130 |
