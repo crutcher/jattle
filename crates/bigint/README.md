@@ -20,9 +20,13 @@ operation's contract is the mathematical function.
 | `less`, `equal` | `ltb_ℤ self other`, `eqb_ℤ self other` |
 | `PartialEq`, `Eq`, `PartialOrd`, `Ord` | ℤ's order (`int_cmp`), with the traits' laws proved from core's `int_total` |
 | `add`, `sub`, `mul` | `self +ℤ other`, `self -ℤ other`, `self *ℤ other` |
+| `is_zero` | `eqb_ℤ self (pos 0)` |
+| `divide(d, how)` | `(quotient_by how self d, remainder_by how self d)`, for `how` one of `Truncate`, `Floor` or `Ceiling`, and `d` not 0 |
+| `div`, `rem` | Julia's `div` and `rem`: `self /ℤ d` (truncated), and what is left, with `self`'s sign |
+| `fld`, `modulo` | Julia's `fld` and `mod`: the quotient rounded down, and what is left, with `d`'s sign |
+| `cld` | Julia's `cld`: the quotient rounded up |
 
-The rest of the survey in docs/design/numbers.md is to come: Julia's three divisions (`div`, `fld`,
-`cld`) and their remainders, `pow`, `gcd`, shifts, two's-complement bit operations, conversions to
+The rest of the survey in docs/design/numbers.md is to come: `pow`, `gcd`, shifts, two's-complement bit operations, conversions to
 and from the fixed-width integers and `Float64`, and text in bases 2 to 62.
 
 ## Representation
@@ -39,6 +43,8 @@ or `neg_ℤ (pos magnitude)`.
 - **Laws:** `crates/bigint/laws` states them as `check` properties with `expect` matchers on the integers themselves. `BigInt` has `PartialEq` and `Show`, in decimal, so a failure shows both values.
 
 ## Pitfalls
+
+- **Division by zero is a precondition,** not an error value: Julia throws `DivideError` there, and the interpreter checks before it calls. `divrem` of `Nat` underneath rounds toward zero; `divide` steps the quotient's magnitude by one, and takes the remainder `|d| - r` to the other side, when the rounding is away from zero.
 
 - **`from_negated_nat(0)` is zero, not negative.** The invariant keeps zero's sign positive, and every constructor goes through it.
 - **`less` and `equal` stay beside the traits:** their contracts are `ltb_ℤ` and `eqb_ℤ`, which proofs about integers use directly; the traits' are `int_cmp`'s, for generic code and `<`, `==`.
