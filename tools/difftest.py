@@ -111,7 +111,19 @@ def gen_base(c):
     return 2 + c.draw(60)
 
 
-GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base}
+def gen_precision(c):
+    """A precision in bits: a common one, or any from 1 to 300."""
+    if c.draw(1) == 0:
+        return [1, 2, 24, 53, 64, 113, 128, 63, 65][c.draw(8)]
+    return 1 + c.draw(299)
+
+
+def gen_mode(c):
+    return c.draw(3)
+
+
+GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
+              "precision": gen_precision, "mode": gen_mode}
 
 
 def size(n):
@@ -144,6 +156,7 @@ CRATES = {
             "lowbits": ["nat", "shift"],
             "setbit": ["nat", "shift"],
             "shr": ["nat", "shift"],
+            "round": ["nat", "precision", "mode"],
             "todigits": ["nat", "base"],
             "fromdigits": ["nat", "word"],
             "pow": ["nat", "exponent"],

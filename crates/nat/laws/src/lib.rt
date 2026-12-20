@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 mod tests {
-    use nat::Nat;
+    use nat::{Nat, Rounding};
     use check::{check, edgy_u64, falsify, more, word, Choices, Config, Property};
     use testkit::{Recorder, Text};
 
@@ -304,6 +304,54 @@ mod tests {
         }
     }
 
+    /// The value that `round_to` stands for: `m * 2^e`, as a `Nat`.
+    fn rounded(a: &Nat, p: u64, mode: Rounding) -> (Nat, bool) {
+        if p == 0 {
+            return (Nat::zero(), false);
+        }
+        let (m, e, exact) = a.round_to(p, mode);
+        if e > 4096 {
+            return (Nat::zero(), exact);
+        }
+        (m.shl(e as u64), exact)
+    }
+
+    fn one_of(n: &Nat, a: &Nat, b: &Nat) -> bool {
+        n.equal(a) || n.equal(b)
+    }
+
+    /// Toward zero and away from zero bracket the number, a unit apart unless exact; both nearest
+    /// modes are within half a unit; and an exact result is the same in every mode.
+    struct Rounds;
+
+    impl Property for Rounds {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nat(c);
+            let p = word(c, 1, 140);
+            put(why, b"a", &a);
+            why.push(b"p = ");
+            why.push_decimal(p);
+            let (down, exact) = rounded(&a, p, Rounding::ToZero);
+            let (up, _) = rounded(&a, p, Rounding::AwayFromZero);
+            let (even, _) = rounded(&a, p, Rounding::NearestEven);
+            let (away, _) = rounded(&a, p, Rounding::NearestAway);
+            if a.less(&down) || up.less(&a) {
+                return false;
+            }
+            if exact {
+                return down.equal(&a) && up.equal(&a) && even.equal(&a) && away.equal(&a);
+            }
+            // Nearest: each is down or up, and the nearer one when the two differ in distance.
+            let below = a.sub(&down);
+            let above = up.sub(&a);
+            let pick_down = below.less(&above);
+            let pick_up = above.less(&below);
+            let even_ok = one_of(&even, &down, &up) && (!pick_down || even.equal(&down)) && (!pick_up || even.equal(&up));
+            let away_ok = one_of(&away, &down, &up) && (!pick_down || away.equal(&down)) && (pick_down || away.equal(&up));
+            !down.equal(&a) && even_ok && away_ok
+        }
+    }
+
     /// `shr` undoes `shl`, and the bits it drops are the low bits.
     struct ShiftsBack;
 
@@ -362,6 +410,7 @@ mod tests {
         check(b"roots", &Roots, config, &mut recorder);
         check(b"counts_ones", &CountsOnes, config, &mut recorder);
         check(b"digits", &Digits, config, &mut recorder);
+        check(b"rounds", &Rounds, config, &mut recorder);
         check(b"shifts_back", &ShiftsBack, config, &mut recorder);
         recorder.finish()
     }

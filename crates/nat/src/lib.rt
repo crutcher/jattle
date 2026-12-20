@@ -12,6 +12,20 @@ ghost { from native.Bits use test_bit };
 ghost { from native.Gcd use gcd };
 ghost { from RattleGenerated.Prelude use bit_and, bit_or, bit_xor };
 
+/// How `round_to` rounds a magnitude. A caller with a sign maps its own modes to these: rounding
+/// toward negative infinity is `ToZero` for a positive number and `AwayFromZero` for a negative one.
+#[derive(Clone, Copy)]
+pub enum Rounding {
+    /// Drop the bits below: truncate.
+    ToZero,
+    /// Round up if any bit below is set.
+    AwayFromZero,
+    /// To the nearest, and a tie to the even one (IEEE's default).
+    NearestEven,
+    /// To the nearest, and a tie away from zero.
+    NearestAway,
+}
+
 /// A logic operation on bits.
 #[derive(Clone, Copy)]
 enum Logic {
@@ -249,6 +263,34 @@ impl Nat {
             acc = mul_small_limbs(&acc, base, d as u64);
         }
         Nat { limbs: acc }
+    }
+
+    // ---- Rounding
+
+    /// `self` kept to its top `p` bits under `mode`, as `(m, e, exact)`: the rounded value is
+    /// `m * 2^e`, with `m < 2^p` and `e` as small as that allows, and `exact` says that nothing was
+    /// lost. When rounding up carries to `2^p`, the result is `2^(p-1)` with `e` one more.
+    pub fn round_to(&self, p: u64, mode: Rounding) -> (Nat, u128, bool)
+        requires { 0 < p }
+        ensures value { result.0 * 2 ^ result.1 ≡ specs.round_value mode self.now p }
+        ensures fits { result.0 < 2 ^ p }
+        ensures shift { result.1 ≡ specs.width (specs.round_value mode self.now p) - p }
+        ensures exact { result.2 ≡ eqb (specs.round_value mode self.now p) self.now }
+    {
+        let w = self.bit_length();
+        if w <= p as u128 {
+            return (self.clone(), 0, true);
+        }
+        let s = w - p as u128;
+        // Read here so that the bound on the limbs, and so on `s / 64`, is known at the cast.
+        let len = self.limbs.len() as u128;
+        let words = if s / 64 < len { (s / 64) as usize } else { self.limbs.len() };
+        let (rounded, exact) = round_limbs(&self.limbs, words, (s % 64) as u32, mode);
+        let r = Nat { limbs: rounded };
+        if r.bit_length() > p as u128 {
+            return (Nat::from_u64(1).shl(p - 1), s + 1, false);
+        }
+        (r, s, exact)
     }
 
     // ---- Bits
@@ -599,4 +641,37 @@ fn limb_step(rem: &[u64], x: u64, d: &[u64]) -> (u64, Vec<u64>)
         }
     }
     (q, r)
+}
+
+/// Whether `mode` rounds up, from what the remainder is: 0 (`none`), or above or below half a unit
+/// (neither means a tie), and whether the quotient is `odd`.
+fn decide(mode: Rounding, odd: bool, none: bool, above: bool, below: bool) -> bool
+    ensures { result ≡ specs.decide mode odd none above below }
+{
+    match mode {
+        Rounding::ToZero => false,
+        Rounding::AwayFromZero => !none,
+        Rounding::NearestEven => above || (!below && !above && odd),
+        Rounding::NearestAway => !below,
+    }
+}
+
+/// `a / 2^s` rounded by `mode`, for `s = 64 words + bits`, and whether that was exact.
+fn round_limbs(a: &[u64], words: usize, bits: u32, mode: Rounding) -> (Vec<u64>, bool)
+    requires { (words ≤ length a.now) × (bits < 64) }
+    ensures value { specs.value result.0 ≡ specs.rounded mode (specs.value a.now) (64 * words + bits) }
+    ensures exact { result.1 ≡ eqb (specs.value a.now % 2 ^ (64 * words + bits)) 0 }
+    ensures trimmed { specs.Trimmed result.0 }
+{
+    let (q, _) = divrem_small_limbs(&a[words..], 1 << bits);
+    let rem = low_limbs(a, words, bits);
+    let twice = mul_small_limbs(&rem, 2, 0);
+    let unit = Nat::power_of_two(words, bits);
+    let above = less_limbs(&unit.limbs, &twice);
+    let below = less_limbs(&twice, &unit.limbs);
+    let odd = limb(&q, 0) % 2 == 1;
+    let none = rem.len() == 0;
+    let up = decide(mode, odd, none, above, below);
+    let out = if up { add_limbs(&q, &[1]) } else { q };
+    (out, none)
 }
