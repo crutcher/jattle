@@ -1,5 +1,6 @@
 """Julia's name for each of Jattle's token kinds, as JuliaSyntax prints them. Used by
-tools/spec_lex.py and compare.py."""
+tools/spec_lex.py, tools/classes.py, tools/spec_parse.py and
+crates/syntax/matchers/names.py."""
 
 NAMES = {
     "BoolLiteral": "Bool", "At": "@", "Comma": ",", "Semicolon": ";", "LBracket": "[", "RBracket": "]",

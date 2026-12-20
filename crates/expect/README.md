@@ -189,3 +189,4 @@ impl Matcher<u64> for Even {
 - **A text matcher's pattern prints as bytes** (`b"fn"`), even when the value is a `&str`.
 - **There is no `field!` macro.** Rattle takes only numbers, `true`, `false` and paths for a macro's variables in ghost text, so a macro can't write `t.kind` into `ghost get`. Write the `Part` impl, as above.
 - **A `Part`'s field has to be visible to its ghost text,** so a field of another crate's struct must be `pub`.
+- **Import the macros by name in another crate:** `use expect::{expect_that, verify_that, elements_are};`. A macro of another crate isn't in scope otherwise.

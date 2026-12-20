@@ -1,0 +1,158 @@
+//! Matchers for `syntax`'s values, over `expect`: tokens now, trees in #54. Its tests are the
+//! lexer's.
+//!
+//! A test lexes with `lex`, which gives each token with its text (a `Piece`), and checks the list
+//! with `tokens_are!`:
+//!
+//! ```
+//! expect_that!(&mut recorder, lex(b"a + 1"), tokens_are![
+//!     tok(Kind::Identifier, b"a"), tok(Kind::Whitespace, b" "), tok(Kind::Plus, b"+"),
+//!     tok(Kind::Whitespace, b" "), tok(Kind::Integer, b"1"),
+//! ]);
+//! ```
+//!
+//! A failure shows each token as `Plus "+" at 2`: its kind, its text and where it starts, so the
+//! source around the token that differs is in the message.
+//!
+//! Kinds are compared by `syntax::kinds::code` and `point`, which number them, since `Kind` has no
+//! `PartialEq` (deriving one would cost the syntax crate a proof that grows with the square of its
+//! 127 kinds).
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod names;
+
+use expect::show::push_quoted;
+use expect::list::{Cons, Nil};
+use expect::{all_of, eq, field, AllOf, Equals, Field, Matcher, Part, Show, Text};
+use syntax::kinds::{code, point};
+use syntax::lexer::tokenize;
+use syntax::token::Kind;
+
+/// A token with its text: its kind, the kind's numbers (`code`, `point`), where it starts in the
+/// source, and the bytes that it covers.
+#[derive(Clone, Drop)]
+pub struct Piece {
+    pub kind: Kind,
+    pub code: u8,
+    pub point: u32,
+    pub start: usize,
+    pub text: Vec<u8>,
+}
+
+/// The tokens of `src`, as `syntax::lexer::tokenize` gives them, each with its text. A token that
+/// would run past the end of `src` is cut at the end, which the lexer never does.
+pub fn lex(src: &[u8]) -> Vec<Piece> {
+    let tokens = tokenize(src);
+    let mut out: Vec<Piece> = Vec::new();
+    let mut start: usize = 0;
+    for token in tokens.iter() {
+        let from = if start < src.len() { start } else { src.len() };
+        let rest = &src[from..];
+        let n = if token.length < rest.len() { token.length } else { rest.len() };
+        let mut text: Vec<u8> = Vec::new();
+        text.extend_from_slice(&rest[..n]);
+        out.push(Piece { kind: token.kind, code: code(token.kind), point: point(token.kind), start: from, text });
+        start = from + n;
+    }
+    out
+}
+
+/// Writes a kind's Jattle name, or for an operator outside ASCII, `UnicodeOperator` and its
+/// character.
+pub fn push_kind(out: &mut Text, kind: Kind) {
+    match names::names(kind) {
+        Some((jattle, _)) => out.push(jattle.as_bytes()),
+        None => {
+            out.push(b"UnicodeOperator(");
+            if let Kind::UnicodeOperator(c) = kind {
+                out.push(b"U+");
+                out.push_hex(c as u64);
+            }
+            out.push_byte(b')');
+        }
+    }
+}
+
+impl Show for Piece {
+    /// `Plus "+" at 2`.
+    fn show(&self, out: &mut Text) {
+        push_kind(out, self.kind);
+        out.push_byte(b' ');
+        push_quoted(out, &self.text, true);
+        out.push(b" at ");
+        out.push_decimal(self.start as u64);
+    }
+}
+
+/// `kind_is(k)`: matches a piece of kind `k`, by its `code` and `point`.
+#[derive(Clone, Copy)]
+pub struct KindIs {
+    pub kind: Kind,
+    pub code: u8,
+    pub point: u32,
+}
+
+pub fn kind_is(kind: Kind) -> KindIs {
+    KindIs { kind, code: code(kind), point: point(kind) }
+}
+
+impl Matcher<Piece> for KindIs {
+    ghost spec = { λ m p. eqb p.code m.code && eqb p.point m.point };
+
+    fn matches(&self, actual: &Piece) -> bool {
+        actual.code == self.code && actual.point == self.point
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"is " } else { b"isn't " });
+        push_kind(out, self.kind);
+    }
+}
+
+/// A piece's text, as a `Part`.
+#[derive(Clone, Copy)]
+pub struct TextOf;
+
+impl Part<Piece> for TextOf {
+    type Of = Vec<u8>;
+
+    ghost get = { λ _ p. p.text };
+
+    fn get<'a>(&self, whole: &'a Piece) -> &'a Vec<u8> {
+        &whole.text
+    }
+
+    fn name(&self) -> &'static str {
+        "text"
+    }
+}
+
+/// `text_is(t)`: matches a piece whose text is `t`.
+pub fn text_is(text: &[u8]) -> Field<TextOf, Equals<Vec<u8>>> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(text);
+    field(TextOf, eq(bytes))
+}
+
+/// What `tok` gives: `all_of![kind_is(k), text_is(t)]`.
+pub type Tok = AllOf<Cons<KindIs, Cons<Field<TextOf, Equals<Vec<u8>>>, Nil>>>;
+
+/// `tok(k, t)`: matches a piece of kind `k` whose text is `t`. It is `all_of!` of `kind_is` and
+/// `text_is`, so a failure says which part differs.
+pub fn tok(kind: Kind, text: &[u8]) -> Tok {
+    all_of![kind_is(kind), text_is(text)]
+}
+
+/// `tokens_are![a, b, c]`: matches a list of three pieces, which `a`, `b` and `c` match in order.
+/// It is `expect`'s `elements_are!`, named for what it reads.
+#[macro_export]
+macro_rules! tokens_are {
+    ($($matcher:expr),* $(,)?) => {
+        expect::elements_are![$($matcher),*]
+    };
+}
+
+#[cfg(test)]
+mod tests;
