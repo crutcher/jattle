@@ -1,0 +1,502 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Lowering (#24): desugaring `ast`'s `Expr` to a small core (`specs/Desugar.antt`, #334), then scope
+//! resolution, then linearizing to `ir`'s CodeInfo.
+
+use ast::{spine, Expr, Lit};
+use core::marker::Model;
+use lexer::token::Kind as TokenKind;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+
+ghost { from std.List use reverse, map };
+ghost { from native.List use length };
+ghost { use Rattle.ast.specs as a };
+ghost { use Rattle.lower.specs.Desugar as ds };
+
+/// A scope block's kind (`specs.Kind`).
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Hard,
+    Neutral,
+}
+
+impl Model for Kind {
+    ghost Value = { ds.Kind };
+    ghost Hard = { ds.hard };
+    ghost Neutral = { ds.neutral };
+}
+
+/// The core tree (`ds.Core`): what scope resolution sees. See `specs/Desugar.antt` for each form.
+#[derive(Drop)]
+#[total]
+pub enum Core {
+    Lit(Lit),
+    Ref(Vec<u8>),
+    Quoted(Vec<u8>),
+    Head(Head),
+    Named(Vec<u8>),
+    Kw,
+    App(Box<(Core, Core)>),
+    Assign(Vec<u8>, Box<Core>),
+    DeclLocal(Vec<u8>),
+    DeclGlobal(Vec<u8>),
+    Scope(Kind, Box<Core>),
+    LetIn(Kind, Vec<u8>, Box<(Core, Core)>),
+    LetNew(Kind, Vec<u8>, Box<Core>),
+    LoopFor(Vec<u8>, Box<(Core, Core)>),
+    Seq(Box<(Core, Core)>),
+    Bad,
+}
+
+impl Model for Core {
+    ghost Value = { ds.Core };
+    ghost Lit = { ds.lit };
+    ghost Ref = { ds.ref };
+    ghost Quoted = { ds.quoted };
+    ghost Head = { ds.head };
+    ghost Named = { ds.named };
+    ghost Kw = { ds.kw };
+    ghost App = { λ pair. ds.app pair.0 pair.1 };
+    ghost Assign = { ds.assign };
+    ghost DeclLocal = { ds.decl_local };
+    ghost DeclGlobal = { ds.decl_global };
+    ghost Scope = { ds.scope };
+    ghost LetIn = { λ k x pair. ds.let_in k x pair.0 pair.1 };
+    ghost LetNew = { ds.let_new };
+    ghost LoopFor = { λ x pair. ds.loop_for x pair.0 pair.1 };
+    ghost Seq = { λ pair. ds.seq pair.0 pair.1 };
+    ghost Bad = { ds.bad };
+}
+
+fn app(f: Core, a: Core) -> Core
+    ensures { result ≡ ds.app f a }
+{
+    Core::App(Box::new((f, a)))
+}
+
+/// `desugar` (`ds.desugar`): `ast`'s `Expr` as the core tree.
+pub fn desugar(e: Expr) -> Core
+    ensures { result ≡ ds.desugar e }
+{
+    dsg(1152921504606846976, e)
+}
+
+/// `ds.dsg`, with `n` levels of nesting left.
+fn dsg(n: u64, e: Expr) -> Core
+    ensures { result ≡ ds.dsg n e }
+{
+    if n == 0 {
+        return Core::Bad;
+    }
+    let (h, rev) = spine(e);
+    shape(n - 1, h, rev)
+}
+
+/// `f` applied to the arguments, given the latest first, each desugared (`ds.capply` of their
+/// `map`).
+fn generic_from(n: u64, f: Core, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.capply f (map (ds.dsg n) (reverse rev)) }
+{
+    let mut g = f;
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => {
+                g = app(g, dsg(n, a));
+            }
+            None => {}
+        }
+    }
+    g
+}
+
+/// A node from its spine (`ds.shape`).
+fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.shape (ds.dsg n) h (reverse rev) }
+{
+    match h {
+        Expr::Lit(l) => {
+            if rev.len() == 0 { Core::Lit(l) } else { Core::Bad }
+        }
+        Expr::Sym(t) => {
+            if rev.len() == 0 { Core::Ref(t) } else { Core::Bad }
+        }
+        Expr::Head(hd) => by_head(n, hd, rev),
+        Expr::Kw => kw_of(n, rev),
+        Expr::Named(t) => named_of(n, t, rev),
+        Expr::App(_) => Core::Bad,
+    }
+}
+
+/// A keyword argument, its name quoted.
+fn kw_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.shape (ds.dsg n) a.kw (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(k)) => generic_from(n, app(Core::Kw, Core::Quoted(k)), rest),
+        Some(_) => Core::Bad,
+        None => Core::Bad,
+    }
+}
+
+/// `x op= r` as `x = x op r`.
+fn named_of(n: u64, t: Vec<u8>, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.shape (ds.dsg n) (a.named t) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    match rest.pop() {
+        Some(Expr::Sym(x)) => match rest.pop() {
+            Some(r) => {
+                let mut op = t;
+                op.pop();
+                let call = app(app(app(Core::Head(Head::Call), Core::Ref(op)), Core::Ref(x.clone())), dsg(n, r));
+                Core::Assign(x, Box::new(call))
+            }
+            None => Core::Bad,
+        },
+        Some(_) => Core::Bad,
+        None => Core::Bad,
+    }
+}
+
+/// `x = v` (`ds.eq_of`).
+fn eq_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.eq_of (ds.dsg n) hd (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() == 2 {
+        if is_sym(&rest[1]) {
+            match rest.pop() {
+                Some(Expr::Sym(x)) => match rest.pop() {
+                    Some(v) => return Core::Assign(x, Box::new(dsg(n, v))),
+                    None => return Core::Bad,
+                },
+                Some(_) => return Core::Bad,
+                None => return Core::Bad,
+            }
+        }
+    }
+    generic_from(n, Core::Head(hd), rest)
+}
+
+fn is_sym(e: &Expr) -> bool
+    ensures { result ≡ ds.is_sym e.now }
+{
+    match e {
+        Expr::Sym(_) => true,
+        _ => false,
+    }
+}
+
+/// A declaration's maker: `global` or `local`.
+fn decl(global: bool, x: Vec<u8>) -> Core
+    ensures { result ≡ ds.mk global x }
+{
+    if global { Core::DeclGlobal(x) } else { Core::DeclLocal(x) }
+}
+
+/// One declaration (`ds.decl1`): a name, or a name and its value.
+fn decl1(n: u64, global: bool, e: Expr) -> Core
+    ensures { result ≡ ds.decl1 (ds.dsg n) (ds.mk global) e }
+{
+    match e {
+        Expr::Sym(x) => decl(global, x),
+        Expr::App(p) => {
+            let (g, v) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, lhs) = *q;
+                    match h {
+                        Expr::Head(hd) => match lhs {
+                            Expr::Sym(x) => {
+                                if same_head(hd, Head::Token(TokenKind::Eq)) {
+                                    let value = dsg(n, v);
+                                    Core::Seq(Box::new((decl(global, x.clone()), Core::Assign(x, Box::new(value)))))
+                                } else {
+                                    Core::Bad
+                                }
+                            }
+                            _ => Core::Bad,
+                        },
+                        _ => Core::Bad,
+                    }
+                }
+                _ => Core::Bad,
+            }
+        }
+        _ => Core::Bad,
+    }
+}
+
+/// A `local` or `global` statement's declarations, the latest first (`ds.decls`).
+fn decls(n: u64, global: bool, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.decls (ds.dsg n) (ds.mk global) (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(x) => {
+            if rest.len() == 0 {
+                decl1(n, global, x)
+            } else {
+                let first = decl1(n, global, x);
+                Core::Seq(Box::new((first, decls(n, global, rest))))
+            }
+        }
+        None => Core::Bad,
+    }
+}
+
+/// A `let`'s binding around `inner` (`ds.let1`).
+fn let1(n: u64, b: Expr, inner: Core) -> Core
+    ensures { result ≡ ds.let1 (ds.dsg n) b inner }
+{
+    match b {
+        Expr::Sym(x) => Core::LetNew(Kind::Hard, x, Box::new(inner)),
+        Expr::App(p) => {
+            let (g, v) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, lhs) = *q;
+                    match h {
+                        Expr::Head(hd) => match lhs {
+                            Expr::Sym(x) => {
+                                if same_head(hd, Head::Token(TokenKind::Eq)) {
+                                    Core::LetIn(Kind::Hard, x, Box::new((dsg(n, v), inner)))
+                                } else {
+                                    Core::Bad
+                                }
+                            }
+                            _ => Core::Bad,
+                        },
+                        _ => Core::Bad,
+                    }
+                }
+                _ => Core::Bad,
+            }
+        }
+        _ => Core::Bad,
+    }
+}
+
+/// A `let`'s bindings, the latest first, around its body (`ds.lets`).
+fn lets(n: u64, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.lets (ds.dsg n) (reverse rev) body }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(b) => {
+            if rest.len() == 0 {
+                let1(n, b, body)
+            } else {
+                let inner = lets(n, rest, body);
+                let1(n, b, inner)
+            }
+        }
+        None => Core::Scope(Kind::Hard, Box::new(body)),
+    }
+}
+
+/// A `for`'s spec around `inner` (`ds.for1`).
+fn for1(n: u64, sp: Expr, inner: Core) -> Core
+    ensures { result ≡ ds.for1 (ds.dsg n) sp inner }
+{
+    match sp {
+        Expr::App(p) => {
+            let (g, it) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, lhs) = *q;
+                    match h {
+                        Expr::Head(hd) => match lhs {
+                            Expr::Sym(x) => {
+                                if same_head(hd, Head::Token(TokenKind::Eq)) {
+                                    Core::LoopFor(x, Box::new((dsg(n, it), inner)))
+                                } else {
+                                    Core::Bad
+                                }
+                            }
+                            _ => Core::Bad,
+                        },
+                        _ => Core::Bad,
+                    }
+                }
+                _ => Core::Bad,
+            }
+        }
+        _ => Core::Bad,
+    }
+}
+
+/// A `for` spec's variable (`ds.spec_var`).
+fn spec_var(sp: &Expr) -> Vec<u8>
+    ensures { result ≡ ds.spec_var sp.now }
+{
+    match sp {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_) => match &q.1 {
+                    Expr::Sym(x) => x.clone(),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// A `for`'s specs, the latest first, around its body (`ds.fors`).
+fn fors(n: u64, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.fors (ds.dsg n) (reverse rev) body }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(sp) => {
+            if rest.len() == 0 {
+                for1(n, sp, body)
+            } else {
+                let x = spec_var(&sp);
+                let copied = Core::LetIn(Kind::Neutral, x.clone(), Box::new((Core::Ref(x), body)));
+                let inner = fors(n, rest, copied);
+                for1(n, sp, inner)
+            }
+        }
+        None => Core::Bad,
+    }
+}
+
+fn is_block(e: &Expr) -> bool
+    ensures { result ≡ ds.is_block e.now }
+{
+    match e {
+        Expr::Head(h) => same_head(*h, Head::Block),
+        _ => false,
+    }
+}
+
+/// The parts of a `let`'s bindings or a `for`'s specs, the latest first (`ds.parts`).
+fn parts(e: Expr) -> Vec<Expr>
+    ensures { reverse result ≡ ds.parts e }
+{
+    let (h, rev) = spine(e);
+    if is_block(&h) {
+        return rev;
+    }
+    let mut one = Vec::new();
+    one.push(ast::fold(h, rev));
+    one
+}
+
+/// `while c; body end`, its body a neutral block (`ds.while_of`).
+fn while_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.while_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    match rest.pop() {
+        Some(c) => match rest.pop() {
+            Some(body) => {
+                let cond = dsg(n, c);
+                let block = Core::Scope(Kind::Neutral, Box::new(dsg(n, body)));
+                app(app(Core::Head(Head::Token(TokenKind::KwWhile)), cond), block)
+            }
+            None => Core::Bad,
+        },
+        None => Core::Bad,
+    }
+}
+
+/// `for` (`ds.for_of`).
+fn for_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.for_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    match rest.pop() {
+        Some(sps) => match rest.pop() {
+            Some(body) => {
+                let b = dsg(n, body);
+                fors(n, parts(sps), b)
+            }
+            None => Core::Bad,
+        },
+        None => Core::Bad,
+    }
+}
+
+/// `let` (`ds.let_of`).
+fn let_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.let_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    match rest.pop() {
+        Some(binds) => match rest.pop() {
+            Some(body) => {
+                let b = dsg(n, body);
+                lets(n, parts(binds), b)
+            }
+            None => Core::Bad,
+        },
+        None => Core::Bad,
+    }
+}
+
+/// A head over its arguments (`ds.by_head`).
+fn by_head(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.by_head (ds.dsg n) hd (reverse rev) }
+{
+    if same_head(hd, Head::Token(TokenKind::Eq)) {
+        return eq_of(n, hd, rev);
+    }
+    if same_head(hd, Head::Token(TokenKind::KwLocal)) {
+        return decls(n, false, rev);
+    }
+    if same_head(hd, Head::Token(TokenKind::KwGlobal)) {
+        return decls(n, true, rev);
+    }
+    if same_head(hd, Head::Token(TokenKind::KwWhile)) {
+        return while_of(n, rev);
+    }
+    if same_head(hd, Head::Token(TokenKind::KwFor)) {
+        return for_of(n, rev);
+    }
+    if same_head(hd, Head::Token(TokenKind::KwLet)) {
+        return let_of(n, rev);
+    }
+    generic_from(n, Core::Head(hd), rev)
+}
+
+/// The first statement of a program, desugared: for tests and the drivers. `bad` if the source
+/// doesn't parse to a statement.
+pub fn desugar_first(src: &[u8]) -> Core
+    requires { length src.now < 2 ^ 60 }
+{
+    let (nodes, _) = syntax::validate::parse_validated(2000, src);
+    match ast::to_expr(src, &nodes) {
+        Some(top) => {
+            let (_, mut rev) = spine(top);
+            match rev.pop() {
+                Some(e) => desugar(e),
+                None => Core::Bad,
+            }
+        }
+        None => Core::Bad,
+    }
+}
+
+#[cfg(test)]
+mod tests;

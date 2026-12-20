@@ -1,0 +1,173 @@
+-- The core tree and `desugar` (#334): the forms that scopes see, from `ast`'s `Expr`, as JuliaLowering's
+-- `expand_forms_2` gives them to `resolve_scopes`. What scopes don't care about stays as `Expr`'s
+-- spine (a head applied to its arguments), with names as references.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.List use length, take
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from Rattle.ast.specs use Expr, Lit, spine
+from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, app as e_app
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call
+from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet
+from Rattle.syntax.specs.Classes use same_head
+
+-- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
+pub data Kind : Type 0 where
+  hard : Kind
+  neutral : Kind
+
+pub data Core : Type 0 where
+  lit : Lit → Core
+  -- A name read: a variable, which scope resolution binds.
+  ref : List ℕ → Core
+  -- A name that isn't a variable: a keyword argument's.
+  quoted : List ℕ → Core
+  head : Head → Core
+  named : List ℕ → Core
+  kw : Core
+  app : Core → Core → Core
+  -- `x = e`.
+  assign : List ℕ → Core → Core
+  -- `local x` and `global x`.
+  decl_local : List ℕ → Core
+  decl_global : List ℕ → Core
+  -- A scope block.
+  scope : Kind → Core → Core
+  -- A scope block whose local `x` starts as a value from outside it (`let x = e`, and a `for`'s copied
+  -- variables), or starts undefined (`let x`).
+  let_in : Kind → List ℕ → Core → Core → Core
+  let_new : Kind → List ℕ → Core → Core
+  -- `for x in xs; body end`: the body a neutral block with `x` local in it.
+  loop_for : List ℕ → Core → Core → Core
+  -- Two in order, the value the second's: `local x = 1` is a declaration then an assignment.
+  seq : Core → Core → Core
+  -- What no parse gives (or out of fuel).
+  bad : Core
+
+-- How many nodes a core tree has: a measure for recursion over it.
+abbrev pub csize : Core → ℕ
+csize (app f a) = csize f + csize a + 1
+csize (assign x v) = csize v + 1
+csize (scope k b) = csize b + 1
+csize (let_in k x v b) = csize v + csize b + 1
+csize (let_new k x b) = csize b + 1
+csize (loop_for x it b) = csize it + csize b + 1
+csize (seq a b) = csize a + csize b + 1
+csize other = 1
+
+-- `f` applied to the arguments, the first first.
+abbrev pub capply : Core → List Core → Core
+capply f [] = f
+capply f (a ∷ rest) = capply (app f a) rest
+
+-- `x += y` is `x = x + y`: `+=`'s text without its `=`.
+abbrev pub op_of : List ℕ → List ℕ
+op_of t = take (length t - 1) t
+
+-- `for`'s variable, from its spec `x = xs`.
+abbrev pub spec_var : Expr → List ℕ
+spec_var (e_app (e_app (e_head h) (e_sym x)) it) = x
+spec_var other = []
+
+abbrev pub is_sym : Expr → Bool
+is_sym (e_sym t) = true
+is_sym other = false
+
+-- A declaration's maker: `global`'s or `local`'s.
+abbrev pub mk : Bool → List ℕ → Core
+mk g x = cond g (decl_global x) (decl_local x)
+
+abbrev pub is_block : Expr → Bool
+is_block (e_head h) = same_head h Block
+is_block other = false
+
+-- The parts of a `let`'s bindings or a `for`'s specs: a `block`'s arguments, or the one.
+abbrev pub parts : Expr → List Expr
+parts e = let (h, args) = spine e in cond (is_block h) args (e ∷ [])
+
+-- Each helper below takes `d`, which is `dsg` one level down, so that only `dsg` recurses.
+
+-- One declaration of `local` or `global` (`mk`): a name, or a name and its value.
+abbrev pub decl1 : (Expr → Core) → (List ℕ → Core) → Expr → Core
+decl1 d mk (e_sym x) = mk x
+decl1 d mk (e_app (e_app (e_head h) (e_sym x)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x (d v))) bad
+decl1 d mk other = bad
+
+abbrev pub decls : (Expr → Core) → (List ℕ → Core) → List Expr → Core
+decls d mk [] = bad
+decls d mk (x ∷ []) = decl1 d mk x
+decls d mk (x ∷ rest) = seq (decl1 d mk x) (decls d mk rest)
+
+-- `let`'s bindings, around its body: one hard block each, the first outermost; none, one block.
+abbrev pub let1 : (Expr → Core) → Expr → Core → Core
+let1 d (e_sym x) inner = let_new hard x inner
+let1 d (e_app (e_app (e_head h) (e_sym x)) v) inner = cond (same_head h (HeadToken Eq)) (let_in hard x (d v) inner) bad
+let1 d other inner = bad
+
+abbrev pub lets : (Expr → Core) → List Expr → Core → Core
+lets d [] body = scope hard body
+lets d (b ∷ []) body = let1 d b body
+lets d (b ∷ rest) body = let1 d b (lets d rest body)
+
+-- `for`'s specs, around its body: one loop each, the first outermost; each outer variable is copied
+-- into the innermost body, as flisp's `expand-for` does (a neutral block of its own).
+abbrev pub for1 : (Expr → Core) → Expr → Core → Core
+for1 d (e_app (e_app (e_head h) (e_sym x)) it) inner = cond (same_head h (HeadToken Eq)) (loop_for x (d it) inner) bad
+for1 d other inner = bad
+
+abbrev pub fors : (Expr → Core) → List Expr → Core → Core
+fors d [] body = bad
+fors d (sp ∷ []) body = for1 d sp body
+fors d (sp ∷ rest) body = for1 d sp (fors d rest (let_in neutral (spec_var sp) (ref (spec_var sp)) body))
+
+abbrev pub generic : (Expr → Core) → Head → List Expr → Core
+generic d h args = capply (head h) (map d args)
+
+abbrev pub while_of : (Expr → Core) → List Expr → Core
+while_of d (c ∷ body ∷ []) = capply (head (HeadToken KwWhile)) (d c ∷ scope neutral (d body) ∷ [])
+while_of d args = bad
+
+abbrev pub for_of : (Expr → Core) → List Expr → Core
+for_of d (sps ∷ body ∷ []) = fors d (parts sps) (d body)
+for_of d args = bad
+
+abbrev pub let_of : (Expr → Core) → List Expr → Core
+let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
+let_of d args = bad
+
+-- `x = v`; with any other left side, `=` stays a head over its arguments (M5 assigns names only).
+abbrev pub eq_of : (Expr → Core) → Head → List Expr → Core
+eq_of d h (e_sym x ∷ v ∷ []) = assign x (d v)
+eq_of d h args = generic d h args
+
+-- `x = v`, a declaration, a loop, a `let`, or any other head over its arguments.
+abbrev pub by_head : (Expr → Core) → Head → List Expr → Core
+by_head d h args =
+    cond (same_head h (HeadToken Eq)) (eq_of d h args)
+     (cond (same_head h (HeadToken KwLocal)) (decls d decl_local args)
+      (cond (same_head h (HeadToken KwGlobal)) (decls d decl_global args)
+        (cond (same_head h (HeadToken KwWhile)) (while_of d args)
+          (cond (same_head h (HeadToken KwFor)) (for_of d args)
+            (cond (same_head h (HeadToken KwLet)) (let_of d args) (generic d h args))))))
+
+-- A node from its spine: a literal, a name, a head over its arguments, a keyword argument (its name
+-- quoted), or `x op= v`.
+abbrev pub shape : (Expr → Core) → Expr → List Expr → Core
+shape d (e_lit l) [] = lit l
+shape d (e_sym t) [] = ref t
+shape d (e_head h) args = by_head d h args
+shape d e_kw (e_sym k ∷ rest) = capply kw (quoted k ∷ map d rest)
+shape d (e_named t) (e_sym x ∷ r ∷ []) = assign x (capply (head Call) (ref (op_of t) ∷ ref x ∷ d r ∷ []))
+shape d other args = bad
+
+-- `desugar`, with `n` levels of nesting left.
+abbrev pub dsg : ℕ → Expr → Core
+dsg zero e = bad
+dsg (suc n) e = let (h, args) = spine e in shape (dsg n) h args
+
+-- Enough fuel for any expression that fits in memory.
+abbrev pub fuel : ℕ
+fuel = 1152921504606846976
+
+abbrev pub desugar : Expr → Core
+desugar e = dsg fuel e
