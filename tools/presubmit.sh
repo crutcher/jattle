@@ -87,6 +87,11 @@ sys.exit(1 if bad else 0)
 EOF
 echo "none"
 
+step "No crate is past the line budget"
+# A warning, not a failure: AGENTS.md's rule is to split a crate before it gets there (#143).
+python3 tools/crate_size.py > /dev/null
+echo "measured (tools/crate_size.py lists every crate)"
+
 if [ $smoke = yes ]; then
   step "What changed since $base"
   changed=$(git diff --name-only "$(git merge-base "$base" HEAD)" HEAD)

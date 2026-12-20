@@ -37,8 +37,10 @@ Each crate under `crates/` has:
 | `lemmas/` | Proofs that other crates import |
 | `BUILD.bazel` | A `rattle_library` or `rattle_binary`, and a `rattle_test` |
 
-Split a crate before it passes about a thousand lines, since a build reproves the whole of an edited
-crate.
+An edit reruns its crate's whole theorem check, so keep each crate small enough that an edit's proof
+comes back while you wait: split a crate when an edit's reproof passes about 30 seconds
+(`tools/crate_size.py --time CRATE`). Time follows the proofs' difficulty more than their length, but
+lines are the cheap proxy: presubmit warns past 10,000 lines of code, specs and proofs (#143).
 
 ## The loop
 
