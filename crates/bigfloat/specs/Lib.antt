@@ -6,7 +6,7 @@ from RattleGenerated.Prelude use Bool, false, true, cond, not, eqb, ltb, leb, �
 from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, eqb_ℤ, magnitude, floor_div, modulo
 from std.Bool use beq
 from RattleIeee.Float use Float, nan, inf, fin
-from Rattle.nat.specs use width, round_value, root
+from Rattle.nat.specs use width, round_value, root, rounded
 from Rattle.nat.types use Rounding
 from Rattle.nat.types use ToZero as MagToZero, AwayFromZero as MagAway, NearestEven as MagEven, NearestAway as MagNearAway
 from Rattle.bigfloat.types use Mode, Nearest, ToZero, FromZero, Up, Down, Class, Nan, Inf, Zero, Finite
@@ -274,3 +274,35 @@ abbrev pub of_float_value : Mode → ℕ → Float → Big
 of_float_value _ _ (nan _ _ _) = big_nan
 of_float_value _ _ (inf s) = big_inf s
 of_float_value mode p (fin s m e) = round_exact mode p s m e
+
+-- What a magnitude rounds to past binary64's largest value: an infinity, or the largest finite
+-- value when rounding toward zero.
+abbrev pub overflow_bits : Rounding → ℕ
+overflow_bits MagToZero = 2047 * 2 ^ 52 - 1
+overflow_bits MagAway = 2047 * 2 ^ 52
+overflow_bits MagEven = 2047 * 2 ^ 52
+overflow_bits MagNearAway = 2047 * 2 ^ 52
+
+-- The binary64 pattern, without its sign, of `n × 2^k` (`0 < n`) rounded by `rm`. Its last kept bit
+-- is at `q = max (e - 53) (-1074)`, for the value's exponent `e` (the value is below 2^e and at least
+-- 2^(e-1)): 53 bits for a normal number, and the fixed unit 2^-1074 for a subnormal one. The digits
+-- `m` there are rounded by nat's `rounded`; a carry to 2^53 moves up one place. The pattern is then
+-- `(q + 1074)·2^52 + m`, which is a normal number's exponent field and digits, and a subnormal's
+-- digits. Past the largest finite pattern it overflows.
+abbrev pub f64_magnitude : Rounding → ℕ → ℤ → ℕ
+f64_magnitude rm n k =
+    let e = pos (width n) +ℤ k in
+    let q = cond (ltb_ℤ (e -ℤ pos 53) (neg_ℤ (pos 1074))) (neg_ℤ (pos 1074)) (e -ℤ pos 53) in
+    let m = cond (ltb_ℤ q k) (n * 2 ^ magnitude (k -ℤ q)) (rounded rm n (magnitude (q -ℤ k))) in
+    let carry = eqb m (2 ^ 53) in
+    let t = magnitude (q +ℤ pos 1074) + cond carry 1 0 in
+    let bits = t * 2 ^ 52 + cond carry (2 ^ 52) m in
+    cond (leb (2047 * 2 ^ 52) bits) (overflow_bits rm) bits
+
+-- A value's binary64 pattern, as Julia's `Float64(x, mode)` gives it (MPFR's mpfr_get_d): a NaN is the
+-- quiet NaN 0x7FF8000000000000, and the rest keep their sign.
+abbrev pub to_f64_bits : Mode → ℕ → Big → ℕ
+to_f64_bits _ _ big_nan = 2047 * 2 ^ 52 + 2 ^ 51
+to_f64_bits _ _ (big_inf s) = cond s (2 ^ 63) 0 + 2047 * 2 ^ 52
+to_f64_bits _ _ (big_zero s) = cond s (2 ^ 63) 0
+to_f64_bits mode p (big_fin s m e) = cond s (2 ^ 63) 0 + f64_magnitude (magnitude_mode mode s) m (e -ℤ pos p)

@@ -6,6 +6,9 @@
 #![targets("x86_64-linux")]
 #![total]
 
+ghost { from RattleIeee.Bits use of_bits };
+ghost { from RattleIeee.Float use binary64 };
+
 use core::marker::Model;
 use bigint::BigInt;
 use nat::{Nat, Rounding};
@@ -54,6 +57,43 @@ pub struct BigFloat {
 impl Model for BigFloat {
     ghost Value = { specs.Mp };
     ghost BigFloat = { λ precision class negative mantissa exponent. mp precision (specs.as_big class negative mantissa exponent) };
+}
+
+/// The binary64 pattern, without its sign, of `n × 2^k` rounded by `rm`, where `e` is the value's
+/// exponent (`specs.f64_magnitude`). Kept in `Nat` until it is known to be below the largest pattern.
+fn f64_magnitude(n: &Nat, e: i128, k: i128, rm: Rounding) -> u64
+    requires { (0 < n.now) × (width n.now < 2 ^ 62) }
+    requires exponent { e ≡ pos (width n.now) +ℤ k }
+    requires ranges { (ltb_ℤ e (neg_ℤ (pos (2 ^ 64))) ≡ false) × (ltb_ℤ (pos (2 ^ 64)) e ≡ false) × (ltb_ℤ k (neg_ℤ (pos (2 ^ 64))) ≡ false) × (ltb_ℤ (pos (2 ^ 64)) k ≡ false) }
+    ensures { result ≡ specs.f64_magnitude rm n.now k }
+    ensures small { result ≤ 2047 * 2 ^ 52 }
+{
+    let q = if e - 53 < -1074 { -1074 } else { e - 53 };
+    let m = if q < k { n.shl((k - q) as u64) } else { n.round_at((q - k) as u64, rm) };
+    let carry = m.equal(&Nat::from_u64(9007199254740992));
+    let t = (q + 1074) as u128 + if carry { 1 } else { 0 };
+    if t >= 2047 {
+        return overflow_bits(rm);
+    }
+    let low = if carry { Nat::from_u64(4503599627370496) } else { m };
+    let bits = Nat::from_u64(t as u64).shl(52).add(&low);
+    if !bits.less(&Nat::from_u64(9218868437227405312)) {
+        return overflow_bits(rm);
+    }
+    match bits.to_u64() {
+        Some(b) => b,
+        None => overflow_bits(rm),
+    }
+}
+
+/// `specs.overflow_bits`.
+fn overflow_bits(rm: Rounding) -> u64
+    ensures { result ≡ specs.overflow_bits rm }
+{
+    match rm {
+        Rounding::ToZero => 9218868437227405311,
+        _ => 9218868437227405312,
+    }
 }
 
 /// Julia's mode as a rounding of the magnitude of a number with this sign.
@@ -150,6 +190,25 @@ impl BigFloat {
         // A normal number: (2^52 + digits) × 2^(field - 1075).
         let m = Nat::from_u64(4503599627370496 + digits);
         BigFloat::from_exact(precision, mode, negative, &m, field as i128 - 1075)
+    }
+
+    /// The `Float64` nearest `self` in `mode`, as Julia's `Float64(self, mode)` (`specs.to_f64_bits`,
+    /// MPFR's mpfr_get_d): rounded to 53 bits, or to the unit 2^-1074 below the normal range, and
+    /// past the largest finite value an infinity or, toward zero, that value.
+    pub fn to_f64(&self, mode: Mode) -> f64
+        ensures { result ≡ of_bits binary64 (specs.to_f64_bits mode (specs.precision_of self.now) (specs.value_of self.now)) }
+    {
+        let sign: u64 = if self.negative { 9223372036854775808 } else { 0 };
+        match self.class {
+            Class::Nan => f64::from_bits(9221120237041090560),
+            Class::Inf => f64::from_bits(sign + 9218868437227405312),
+            Class::Zero => f64::from_bits(sign),
+            Class::Finite => {
+                let rm = magnitude_mode(mode, self.negative);
+                let k = self.exponent as i128 - self.precision as i128;
+                f64::from_bits(sign + f64_magnitude(&self.mantissa, self.exponent as i128, k, rm))
+            }
+        }
     }
 
     // ---- Arithmetic

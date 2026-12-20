@@ -210,6 +210,7 @@ CRATES = {
             "div": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
             "sqrt": ["int", "precision", "bfexp", "precision", "bfmode"],
             "fromf64": ["f64", "precision", "bfmode"],
+            "tof64": ["int", "precision", "bfexp", "bfmode"],
             "fma": ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
         },
     },
