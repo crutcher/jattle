@@ -460,6 +460,22 @@ def gen_f64_bits(c):
     return c.draw(W - 1)
 
 
+def gen_f64_whole(c):
+    """A Float64's bits, often a whole number: small ones, ones near ±2^63 (where Int64(x) stops), and
+    halves; otherwise any of gen_f64_bits'."""
+    import struct
+    k = c.draw(3)
+    if k == 0:
+        v = float(c.draw(2000) - 1000)
+    elif k == 1:
+        v = float([2**63, -2**63, 2**63 - 1024, -2**63 + 1024, 2**62, 2**53, 2**53 + 2][c.draw(6)])
+    elif k == 2:
+        v = (c.draw(2000) - 1000) + 0.5
+    else:
+        return gen_f64_bits(c)
+    return struct.unpack("<Q", struct.pack("<d", v))[0]
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -487,7 +503,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits}
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole}
 
 
 def size(n):
@@ -546,6 +562,11 @@ CRATES = {
         "driver": "//crates/base/driver:base_driver_unproved",
         "binary": "bazel-bin/crates/base/driver/base_driver_unproved",
         "ops": {
+            "feq": ["f64bits", "f64bits"],
+            "flt": ["f64bits", "f64bits"],
+            "fle": ["f64bits", "f64bits"],
+            "itof": ["word", "word"],
+            "ftoi": ["f64whole", "word"],
             "fadd": ["f64bits", "f64bits"],
             "fsub": ["f64bits", "f64bits"],
             "fmul": ["f64bits", "f64bits"],
