@@ -45,6 +45,10 @@ OPS = Dict(
     "round" => round_to,
     "pow" => (a, e) -> a^Int(e),
     "gcd" => (a, b) -> gcd(a, b),
+    # The Float64 nearest a / b. At 8192 bits the BigFloat quotient is exact or further from a binary64
+    # tie than its own error, for the generator's sizes, so rounding it again rounds a / b once.
+    "ratiof64" => (a, b) -> iszero(b) ? :error :
+        reinterpret(UInt64, setprecision(() -> Float64(BigFloat(a) / BigFloat(b)), BigFloat, 8192)),
     "div" => (a, b) -> iszero(b) ? :error : div(a, b),
     "rem" => (a, b) -> iszero(b) ? :error : rem(a, b),
     "divsmall" => (a, d) -> iszero(d) ? :error : div(a, d),

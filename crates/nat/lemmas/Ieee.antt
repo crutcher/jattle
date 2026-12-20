@@ -6,7 +6,7 @@ from Rattle.nat.specs use width, round_up, rounded, round_value
 from Rattle.nat.types use Rounding, NearestEven
 from Rattle.nat.specs.Lemmas.Widths use width-of-bounds, rounded-le, width-size, width-shift, width-bounds
 from Rattle.facts.specs.Lemmas.Arith use mod-scaled, compare-scaled
-from Rattle.facts.specs.Lemmas.Floats use odd-same, of_bits-normal, units-in, units-over, of_bits-inf
+from Rattle.facts.specs.Lemmas.Floats use odd-same, of_bits-normal, units-in, units-over, of_bits-inf, of_bits-units
 from RattleGenerated.Prelude use Bool, cond, eqb, ltb, leb, not, false, true, ◌&&◌, ◌||◌, ◌⊎◌, inl, inr
 from RattleIeee.Round use nearest, size, round, units, odd
 from RattleIeee.Float use Format, binary64, Float, fin, inf
@@ -16,7 +16,7 @@ from RattleSep.Proofs.Ieee.Digits use size-lt, size_reaches, size-gt
 from native.Bits use two-pow-pos, two-pow-le-two-pow, two-pow-lt-two-pow
 from native.Nat use
     div-add-mod, div-one, mod-lt, mul_assoc, mul-div-mul_right, mul-lt-mul_of_pos_right, mul-le-mul_right, pow-add,
-    pow-zero, pow-suc, le_of_mul-le-mul_right, le-div_iff_mul-le, div-lt_iff_lt-mul, mul-le-mul_left
+    pow-zero, pow-suc, le_of_mul-le-mul_right, le-div_iff_mul-le, div-lt_iff_lt-mul, mul-le-mul_left, div-div-eq-div-mul
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 
 -- IEEE's `nearest`, given how twice the remainder compares with the unit, rounds as `NearestEven`.
@@ -164,3 +164,81 @@ float-over s n m e wide value fits shift big =
     let scaled : 2 ^ 1024 * 2 ^ 1074 ≤ (q * 2 ^ sh) * 2 ^ 1074 = mul-le-mul_right {m = 2 ^ 1024} {n = q * 2 ^ sh} (2 ^ 1074) (grind (lo, mono)) in
     let over : 2 ^ 2098 ≤ q * 2 ^ (sh + 1074) = grind (scaled, pow-add 2 1024 1074, pow-add 2 sh 1074) in
     of_bits-inf s ∙ sym (units-over s q (sh + 1074) over) ∙ sym (round-int s n wide)
+
+-- ---- A ratio's float: what `round` computes for `num / den`, in nat's terms
+
+-- Where `round` cuts the quotient `num * 2 ^ 1074 / den`: its width less 53, or 0.
+abbrev pub ratio_cut : ℕ → ℕ → ℕ
+ratio_cut num den = width (num * 2 ^ 1074 / den) - 53
+
+-- The quotient by `den * 2 ^ cut`, rounded to nearest by its remainder, ties to even.
+abbrev pub ratio_rounded : ℕ → ℕ → ℕ
+ratio_rounded num den =
+    let u = den * 2 ^ ratio_cut num den in
+    num * 2 ^ 1074 / u + cond (round_up NearestEven (num * 2 ^ 1074 / u) (num * 2 ^ 1074 % u) u) 1 0
+
+-- IEEE's `round` of a ratio is `units` of its rounded quotient at its cut.
+pub round-ratio : (s : Bool) (num den : ℕ)
+    → round binary64 s num den ≡ units binary64 s (ratio_rounded num den) (ratio_cut num den)
+round-ratio s num den =
+    let n = num * 2 ^ 1074 in
+    let k = ratio_cut num den in
+    let u = den * 2 ^ k in
+    grind (width-size (n / den), nearest-even (n / u) (n % u) u)
+
+-- The quotient before rounding is `num * 2 ^ 1074 / den` cut by `2 ^ k`.
+pub ratio-quotient : (num den : ℕ) → num * 2 ^ 1074 / (den * 2 ^ ratio_cut num den) ≡ num * 2 ^ 1074 / den / 2 ^ ratio_cut num den
+ratio-quotient num den = sym (div-div-eq-div-mul (num * 2 ^ 1074) den (2 ^ ratio_cut num den))
+
+-- The rounded quotient has at most 53 bits, or is 2 ^ 53 after a carry.
+pub ratio-top : (num den : ℕ) → ratio_rounded num den ≤ 2 ^ 53
+ratio-top num den =
+    let w = num * 2 ^ 1074 / den in
+    let k = ratio_cut num den in
+    let q = w / 2 ^ k in
+    let unit = two-pow-pos k in
+    let small : q < 2 ^ 53 =
+      let c : (w ≡ 0) ⊎ (0 < w) = omega in
+      elim c [
+        | inl z ↦ grind (z)
+        | inr nz ↦
+            let b = width-bounds w nz in
+            let wide : w < 2 ^ 53 * 2 ^ k =
+              let le : width w ≤ 53 + k = omega only in
+              grind (b.1, two-pow-le-two-pow (width w) (53 + k) le, pow-add 2 53 k) in
+            (div-lt_iff_lt-mul {k = 2 ^ k} {x = w} {y = 2 ^ 53} unit).1 wide
+      ] in
+    grind (ratio-quotient num den, small)
+
+-- Cut at all, the quotient has its top bit: 2 ^ 52 or more.
+pub ratio-low : (num den : ℕ) → 0 < ratio_cut num den → 2 ^ 52 ≤ ratio_rounded num den
+ratio-low num den cut =
+    let w = num * 2 ^ 1074 / den in
+    let k = ratio_cut num den in
+    let unit = two-pow-pos k in
+    let nz : 0 < w = let c : (w ≡ 0) ⊎ (0 < w) = omega in elim c [ | inl z ↦ absurd (grind (cut, z)) | inr p ↦ p ] in
+    let b = width-bounds w nz in
+    let at : 2 ^ 52 * 2 ^ k ≤ w = grind (b.0, pow-add 2 52 k, cut) in
+    let q : 2 ^ 52 ≤ w / 2 ^ k = (le-div_iff_mul-le {k = 2 ^ k} {x = 2 ^ 52} {y = w} unit).1 at in
+    grind (ratio-quotient num den, q)
+
+-- Cut at 2046 or more, it is past the largest float.
+pub ratio-over : (num den : ℕ) → 2046 ≤ ratio_cut num den → 2 ^ 2098 ≤ ratio_rounded num den * 2 ^ ratio_cut num den
+ratio-over num den big =
+    let k = ratio_cut num den in
+    let low = ratio-low num den (omega only (big)) in
+    let scaled : 2 ^ 52 * 2 ^ k ≤ ratio_rounded num den * 2 ^ k = mul-le-mul_right {m = 2 ^ 52} {n = ratio_rounded num den} (2 ^ k) low in
+    let mono : 2 ^ 2098 ≤ 2 ^ (52 + k) = two-pow-le-two-pow 2098 (52 + k) (omega only (big)) in
+    grind (scaled, mono, pow-add 2 52 k)
+
+-- The float of a ratio, as a pattern: in range, the sign then `k * 2 ^ 52 + q`; past it, an infinity.
+pub float-ratio : (s : Bool) (num den : ℕ) → ratio_rounded num den * 2 ^ ratio_cut num den < 2 ^ 2098
+    → of_bits binary64 (cond s (2 ^ 63) 0 + (ratio_cut num den * 2 ^ 52 + ratio_rounded num den)) ≡ round binary64 s num den
+float-ratio s num den finite =
+    of_bits-units s (ratio_rounded num den) (ratio_cut num den) (ratio-top num den) (ratio-low num den) finite
+      ∙ sym (round-ratio s num den)
+
+pub float-ratio-over : (s : Bool) (num den : ℕ) → 2 ^ 2098 ≤ ratio_rounded num den * 2 ^ ratio_cut num den
+    → of_bits binary64 (cond s (2 ^ 63) 0 + 2047 * 2 ^ 52) ≡ round binary64 s num den
+float-ratio-over s num den over =
+    of_bits-inf s ∙ sym (units-over s (ratio_rounded num den) (ratio_cut num den) over) ∙ sym (round-ratio s num den)

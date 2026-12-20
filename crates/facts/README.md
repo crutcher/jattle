@@ -73,7 +73,10 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - **Patterns and fields**
   - `of_bits-fields s x t`: a normal pattern, `sign + (x * 2 ^ 52 + t)` for a field `x` from 1 to 2046 and digits `t < 2 ^ 52`, reads as `odd 53 s (2 ^ 52 + t) (x - 1) 1074`.
   - `of_bits-normal s k m`: the same, for a 53-digit significand `m`: `sign + (k * 2 ^ 52 + m)` reads as `odd 53 s m k 1074`.
+  - `of_bits-subnormal s t`: the field 0 with digits `t < 2 ^ 52`, `sign + t`, reads as `odd 53 s t 0 1074` (zero too).
+  - `of_bits-units s q k`: a rounded significand `q ≤ 2 ^ 53` at `k` (its top bit set when `k > 0`), below `2 ^ 2098`, has the pattern `sign + (k * 2 ^ 52 + q)`: one formula for a subnormal, a normal value and a carry to `2 ^ 53`.
   - `of_bits-inf s`: the field all ones with no digits is `inf s`.
+  - `pow-lt-index i j`: `2 ^ i < 2 ^ j` gives `i < j`.
   - `word-fields b`: a word is its sign, field and digits; `float-fields x`: a float that `fits` is what its pattern's fields spell.
 - **`units`** (IEEE's `round`'s last step): `units-in` (in range it is `odd 54`) and `units-over` (past it, `inf`).
 
