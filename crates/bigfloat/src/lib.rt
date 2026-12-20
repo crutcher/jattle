@@ -112,6 +112,23 @@ fn overflow_bits(rm: Rounding) -> u64
     }
 }
 
+/// A value's sign: -1, 0 for a zero or a NaN, 1 (`specs.sign_of`).
+fn sign_of(x: &BigFloat) -> i8
+    ensures { result ≡ specs.sign_of (specs.value_of x.now) }
+{
+    match x.class {
+        Class::Nan => 0,
+        Class::Zero => 0,
+        _ => {
+            if x.negative {
+                -1
+            } else {
+                1
+            }
+        }
+    }
+}
+
 /// Julia's mode as a rounding of the magnitude of a number with this sign.
 fn magnitude_mode(mode: Mode, negative: bool) -> Rounding
     ensures { result ≡ specs.magnitude_mode mode negative }
@@ -420,6 +437,100 @@ impl BigFloat {
         let power = Nat::from_u64(10).pow((-exponent) as u64);
         let width = power.bit_length() as u64;
         BigFloat::ratio(precision, mode, negative, digits, &power, width, 0)
+    }
+
+    /// The order of two finite magnitudes (`specs.abs_cmp`, `mag_cmp` at their last bits): by MPFR
+    /// exponent first, since a mantissa has exactly its precision's bits; at one exponent, by the
+    /// mantissas aligned.
+    fn abs_cmp_fin(&self, other: &BigFloat) -> i8
+        requires { (specs.is_finite (specs.value_of self.now) ≡ true) × (specs.is_finite (specs.value_of other.now) ≡ true) }
+        ensures { result ≡ specs.abs_cmp (specs.precision_of self.now) (specs.value_of self.now) (specs.precision_of other.now) (specs.value_of other.now) }
+    {
+        if self.exponent > other.exponent {
+            return 1;
+        }
+        if self.exponent < other.exponent {
+            return -1;
+        }
+        let (a, b) = if self.precision >= other.precision {
+            (self.mantissa.clone(), other.mantissa.shl(self.precision - other.precision))
+        } else {
+            (self.mantissa.shl(other.precision - self.precision), other.mantissa.clone())
+        };
+        if a.less(&b) {
+            return -1;
+        }
+        if b.less(&a) {
+            return 1;
+        }
+        0
+    }
+
+    /// The order of two values that aren't NaN, as numbers (`specs.real_cmp`).
+    fn real_cmp(&self, other: &BigFloat) -> i8
+        ensures { result ≡ specs.real_cmp (specs.precision_of self.now) (specs.value_of self.now) (specs.precision_of other.now) (specs.value_of other.now) }
+    {
+        let sa = sign_of(self);
+        let sb = sign_of(other);
+        if sa != sb {
+            return if sa < sb { -1 } else { 1 };
+        }
+        if sa == 0 {
+            return 0;
+        }
+        let mag = match (self.class, other.class) {
+            (Class::Inf, Class::Inf) => 0,
+            (Class::Inf, _) => 1,
+            (_, Class::Inf) => -1,
+            _ => self.abs_cmp_fin(other),
+        };
+        if sa == 1 { mag } else { -mag }
+    }
+
+    /// `self == other`, as Julia's `==` (`specs.eq_value`): false with a NaN, and `-0 == 0`.
+    pub fn eq(&self, other: &BigFloat) -> bool
+        ensures { result ≡ specs.eq_value (specs.precision_of self.now) (specs.value_of self.now) (specs.precision_of other.now) (specs.value_of other.now) }
+    {
+        let nan = matches!(self.class, Class::Nan) | matches!(other.class, Class::Nan);
+        !nan & (self.real_cmp(other) == 0)
+    }
+
+    /// `self < other`, as Julia's `<` (`specs.lt_value`): false with a NaN.
+    pub fn lt(&self, other: &BigFloat) -> bool
+        ensures { result ≡ specs.lt_value (specs.precision_of self.now) (specs.value_of self.now) (specs.precision_of other.now) (specs.value_of other.now) }
+    {
+        let nan = matches!(self.class, Class::Nan) | matches!(other.class, Class::Nan);
+        !nan & (self.real_cmp(other) == -1)
+    }
+
+    /// `self <= other`, as Julia's `<=` (`specs.le_value`): false with a NaN.
+    pub fn le(&self, other: &BigFloat) -> bool
+        ensures { result ≡ specs.le_value (specs.precision_of self.now) (specs.value_of self.now) (specs.precision_of other.now) (specs.value_of other.now) }
+    {
+        let nan = matches!(self.class, Class::Nan) | matches!(other.class, Class::Nan);
+        !nan & (self.real_cmp(other) != 1)
+    }
+
+    /// Julia's `cmp(self, other)`, a total order (`specs.total_cmp`): NaN above all and equal to itself,
+    /// `-0` below `+0`. `isless` is `total_cmp < 0` and `isequal` is `total_cmp == 0`.
+    pub fn total_cmp(&self, other: &BigFloat) -> i8
+        ensures { result ≡ specs.total_cmp (specs.precision_of self.now) (specs.value_of self.now) (specs.precision_of other.now) (specs.value_of other.now) }
+    {
+        match (self.class, other.class) {
+            (Class::Nan, Class::Nan) => 0,
+            (Class::Nan, _) => 1,
+            (_, Class::Nan) => -1,
+            (Class::Zero, Class::Zero) => {
+                if self.negative == other.negative {
+                    0
+                } else if self.negative {
+                    -1
+                } else {
+                    1
+                }
+            }
+            _ => self.real_cmp(other),
+        }
     }
 
     /// `self + other`, rounded to `precision` bits by `mode`, as Julia's `+` under

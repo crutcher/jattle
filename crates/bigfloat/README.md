@@ -28,11 +28,12 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `sqrt(p, mode)` | `specs.sqrt_value`, MPFR's `mpfr_sqrt`: NaN for a NaN and below zero (Julia's `sqrt` throws a `DomainError` there before it calls MPFR); `√-0 = -0`, `√∞ = ∞`. Otherwise `specs.root_value`: the exponent split as `j + 2h`, the integer root (`nat`'s `root`) of `m·2^(j + 2(p+2))`, doubled, with a sticky bit, rounded at `h - p - 3`. |
 | `negate()` | `neg_big`, exactly, at the same precision |
 | `ldexp(k, p, mode)` | `specs.ldexp_value`, MPFR's `mpfr_mul_2si`: `self × 2^k` rounded to `p` (exact unless it leaves the range). Julia's `ldexp`, which, like the other operations, rounds to the default precision. |
+| `eq`, `lt`, `le`, `total_cmp` | Julia's `==`, `<`, `<=` (`specs.eq_value`, `lt_value`, `le_value`: false with a NaN, `-0 == 0`) and `cmp` (`specs.total_cmp`: a total order, NaN above all and equal to itself, `-0` below `+0`; `isless` and `isequal` follow it). `specs.real_cmp` orders values exactly; the code compares MPFR exponents first (`mag-above`), and aligns mantissas only at one exponent. |
 | `precision()` | the value's precision |
 | `class()`, `is_negative()`, `mantissa()`, `exponent()` | the representation, for drivers and tests |
 
 
-Comparison, conversion to `BigInt`, and the exact literal form (#95) are the next layers (#97).
+Conversion to `BigInt` and the exact literal form (#95) are the next layers (#97).
 
 ## Semantics (`specs/Lib.antt`)
 

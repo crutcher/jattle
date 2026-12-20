@@ -28,6 +28,8 @@ two(op) = (a, pa, ka, b, pb, kb, p, m) -> (pa < 1 || pb < 1 || p < 1) ? :error :
     show_float(under(() -> op(x, y), p, m))
 end
 
+compare4(x, y) = Symbol(join([Int(x == y), Int(x < y), Int(x <= y), cmp(x, y)], "_"))
+
 OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
@@ -73,6 +75,10 @@ OPS = Dict(
         end
         Symbol(string(x))
     end,
+    # ==, <, <= and cmp, as one answer: `eq lt le cmp`.
+    "cmp" => (a, pa, ka, b, pb, kb) -> (pa < 1 || pb < 1) ? :error : compare4(scaled(a, pa, ka), scaled(b, pb, kb)),
+    "cmpf" => (w, pa, v, pb) -> (pa < 1 || pb < 1) ? :error :
+        compare4(BigFloat(reinterpret(Float64, UInt64(w)); precision = Int(pa)), BigFloat(reinterpret(Float64, UInt64(v)); precision = Int(pb))),
     "dec" => (a, e, p, m) -> p < 1 ? :error :
         show_float(parse(BigFloat, string(a) * "e" * string(e); precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))),
     "fromf64" => (w, p, m) -> p < 1 ? :error : show_float(BigFloat(reinterpret(Float64, UInt64(w)), MODES[Int(m) + 1]; precision = Int(p))),
