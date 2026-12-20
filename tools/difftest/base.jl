@@ -10,7 +10,15 @@ catch e
     e isa DivideError ? :DivideError : rethrow()
 end
 
+f64(x) = reinterpret(Float64, UInt64(x))
+bits(x::Float64) = reinterpret(UInt64, x)
+
 const OPS = Dict(
+    "fadd" => (a, b) -> bits(f64(a) + f64(b)),
+    "fsub" => (a, b) -> bits(f64(a) - f64(b)),
+    "fmul" => (a, b) -> bits(f64(a) * f64(b)),
+    "fdiv" => (a, b) -> bits(f64(a) / f64(b)),
+    "fneg" => (a, b) -> bits(-f64(a)),
     "iadd" => (a, b) -> word(i64(a) + i64(b)),
     "isub" => (a, b) -> word(i64(a) - i64(b)),
     "imul" => (a, b) -> word(i64(a) * i64(b)),
