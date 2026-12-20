@@ -20,7 +20,7 @@ come out as their green head over their arguments, which may not be Julia's form
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `node`, `apply`, `leaf_expr`, `inner_expr`, and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+| [`Lib.antt`](specs/Lib.antt) | `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, `inner_expr`, and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
 
 The conversion is a stack machine over the postorder: each subtree leaves an entry (its `Expr`, or
 none for trivia, and its size in green nodes), and an inner node takes the entries its `descendants`

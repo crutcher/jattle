@@ -1,8 +1,11 @@
-//! Calls eval's builtins on lines of standard input, for tools/difftest.py `eval`. See README.md.
+//! Runs M4 programs and calls eval's builtins on lines of standard input, for tools/difftest.py `eval`. See
+//! README.md.
 
 use base::values::{Exception, Outcome, Value};
-use driver_unproved::{hex_word, lines, put_hex_limbs, read_all, words, write_all};
+use driver_unproved::{hex_text, hex_word, lines, put_hex_bytes, put_hex_limbs, read_all, words, write_all};
 use eval::builtins;
+use eval::eval as evaluator;
+use syntax::validate::parse_validated;
 
 /// The builtins' names, in the order of `tools/difftest/eval.jl`'s `NAMES`.
 fn name(k: u64) -> &'static [u8] {
@@ -45,6 +48,15 @@ fn name(k: u64) -> &'static [u8] {
     }
 }
 
+/// What a run printed, in hex, or `-` for nothing.
+fn put_printed(out: &mut Vec<u8>, printed: &[u8]) {
+    out.push(32);
+    if printed.len() == 0 {
+        out.push(45);
+    }
+    put_hex_bytes(out, printed);
+}
+
 /// A value from its tag (0 an `Int64`, 1 a `Bool`, 2 `nothing`) and a word.
 fn value(tag: u64, w: u64) -> Value {
     if tag == 0 {
@@ -78,6 +90,9 @@ fn put_outcome(out: &mut Vec<u8>, o: Outcome) {
         Outcome::Thrown(Exception::DivideError) => out.extend_from_slice(b"DivideError"),
         Outcome::Thrown(Exception::MethodError(_)) => out.extend_from_slice(b"MethodError"),
         Outcome::Thrown(Exception::Unsupported) => out.extend_from_slice(b"Unsupported"),
+        Outcome::Thrown(Exception::UndefVarError(_)) => out.extend_from_slice(b"UndefVarError"),
+        Outcome::Thrown(Exception::TypeError) => out.extend_from_slice(b"TypeError"),
+        Outcome::Thrown(Exception::StackOverflowError) => out.extend_from_slice(b"StackOverflowError"),
         Outcome::Thrown(_) => out.extend_from_slice(b"other"),
     }
 }
@@ -90,15 +105,35 @@ fn main() -> u8 {
     for (start, end) in lines(&src) {
         let line = &src[start..end];
         let w = words(line);
-        if w.len() < 9 {
+        if w.len() < 2 {
             continue;
         }
         let op = &line[w[0].0..w[0].1];
-        let mut a: Vec<u64> = Vec::new();
-        for k in 1..9 {
-            a.push(hex_word(&line[w[k].0..w[k].1]));
-        }
-        if op == b"call" {
+        if op == b"run" {
+            // `run t`: the program `t` (in hex), parsed and run; its outcome, then what it printed.
+            let text = hex_text(&line[w[1].0..w[1].1]);
+            let (nodes, found) = parse_validated(2000, &text);
+            let mut errors = false;
+            for d in &found {
+                errors = errors || !d.warning;
+            }
+            if errors {
+                out.extend_from_slice(b"error -");
+            } else {
+                match ast::to_expr(&text, &nodes) {
+                    Some(x) => {
+                        let mut printed: Vec<u8> = Vec::new();
+                        put_outcome(&mut out, evaluator::run(100000, &x, &mut printed));
+                        put_printed(&mut out, &printed);
+                    }
+                    None => out.extend_from_slice(b"none -"),
+                }
+            }
+        } else if (op == b"call") & (w.len() >= 9) {
+            let mut a: Vec<u64> = Vec::new();
+            for k in 1..9 {
+                a.push(hex_word(&line[w[k].0..w[k].1]));
+            }
             // `call k n t1 v1 t2 v2 t3 v3`: builtin `k` on the first `n` values; then the printed bytes
             // in hex, or `-`.
             let mut vs: Vec<Value> = Vec::new();
@@ -109,15 +144,7 @@ fn main() -> u8 {
             }
             let mut printed: Vec<u8> = Vec::new();
             put_outcome(&mut out, builtins::call(name(a[0]), &vs, &mut printed));
-            out.push(32);
-            if printed.len() == 0 {
-                out.push(45);
-            }
-            let digits = b"0123456789abcdef";
-            for &c in &printed {
-                out.push(digits[(c / 16) as usize]);
-                out.push(digits[(c % 16) as usize]);
-            }
+            put_printed(&mut out, &printed);
         } else {
             out.extend_from_slice(b"unknown");
         }

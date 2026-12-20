@@ -434,6 +434,68 @@ def gen_m4_expr(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_m4_program(c):
+    """Programs for M4's evaluator (#286): statements, as `;` or line breaks, of Int64, Bool and
+    `nothing` expressions over the builtins `eval` has, globals `x` and `y` (and `z`, never set),
+    comparison chains, `&&`, `||`, `begin` blocks, and `print` and `println`. No floats, wide
+    literals or other functions: those are Unsupported, by design (#305, #289, #293)."""
+    ops = ["+", "-", "*", "\u00f7", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "\u22bb", "<<", ">>", ">>>",
+           "===", "!==", "&&", "||", "\u2264", "\u2260"]
+    # Not `&(..)`: Julia reads it as the old `ccall` address syntax, an error.
+    calls = ["div", "rem", "mod", "fld", "cld", "xor", "println", "print", "+", "*", "|"]
+
+    def literal():
+        k = c.draw(9)
+        if k < 7:
+            return str(c.draw(20))
+        return ["9223372036854775807", "-9223372036854775808", "4611686018427387904"][k - 7]
+
+    def expr(depth):
+        k = c.draw(10) if depth > 0 else c.draw(2)
+        if k == 0:
+            return literal()
+        if k == 1:
+            return ["x", "y", "x", "y", "x", "y", "true", "z"][c.draw(7)]
+        if k == 2:
+            return ["true", "false", "nothing"][c.draw(2)]
+        if k in (3, 4, 5):
+            # Spaced: unspaced, `<` then `|(...)` would lex as `<|`.
+            return expr(depth - 1) + " " + ops[c.draw(len(ops) - 1)] + " " + expr(depth - 1)
+        if k == 6:
+            return ["-", "!", "~", "+"][c.draw(3)] + "(" + expr(depth - 1) + ")"
+        if k == 7:
+            return "(" + expr(depth - 1) + ")"
+        if k == 8:
+            f = calls[c.draw(len(calls) - 1)]
+            return f + "(" + ", ".join(argument(depth - 1) for _ in range(c.draw(3))) + ")"
+        if k == 9:
+            return expr(depth - 1) + " < " + expr(depth - 1) + " <= " + expr(depth - 1)
+        return "(" + ["x", "y"][c.draw(1)] + " = " + expr(depth - 1) + ")"
+
+    def argument(depth):
+        # A call's argument: an assignment there is a keyword argument in Julia (#307), so it is
+        # put inside an infix call.
+        a = expr(depth)
+        return "1 * " + a if a.lstrip("(").startswith(("x = ", "y = ")) else a
+
+    def statement():
+        k = c.draw(5)
+        if k < 2:
+            return ["x", "y"][c.draw(1)] + " = " + expr(c.draw(3))
+        if k == 2:
+            return "println(" + ", ".join(argument(c.draw(2)) for _ in range(c.draw(3))) + ")"
+        if k == 3:
+            return "begin " + "; ".join(statement() for _ in range(1 + c.draw(1))) + " end"
+        return expr(c.draw(3))
+
+    # Most programs set `x` and `y` first, so that fewer stop at an UndefVarError.
+    out = [] if c.draw(3) == 0 else ["x = " + literal() + "; y = " + ["true", "false", literal()][c.draw(2)], "\n"]
+    for i in range(1 + c.draw(4)):
+        out.append(statement())
+        out.append(["; ", "\n"][c.draw(1)])
+    return int.from_bytes("".join(out[:-1]).encode(), "big")
+
+
 def gen_shift_count(c):
     """An Int64 shift count as a word: small, around 64, negative (shifting the other way), or any."""
     k = c.draw(3)
@@ -545,7 +607,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
               "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near,
-              "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
+              "m4prog": gen_m4_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
 def size(n):
@@ -605,6 +667,7 @@ CRATES = {
         "binary": "bazel-bin/crates/eval/driver/eval_driver_unproved",
         "ops": {
             "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
+            "run": ["m4prog"],
         },
     },
     "base": {

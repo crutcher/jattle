@@ -1,0 +1,470 @@
+//! `eval` over `ast`'s `Expr` (`specs/Eval.antt`, #286): each function mirrors the spec's, with the
+//! spec's `eval f` as the code's `eval(f, ..)`. They call each other, measured by the expression's
+//! size; fuel bounds the nesting, as in the spec.
+
+use ast::{Expr, Lit};
+use base::int64;
+use base::print;
+use base::values::{Exception, Outcome, Value};
+use core::marker::Model;
+use lexer::scan::same;
+use lexer::token::Kind;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+
+use crate::builtins;
+
+ghost { use Rattle.eval.specs.Eval as e };
+
+/// A global: its name and value.
+#[derive(Drop)]
+pub struct Binding {
+    pub name: Vec<u8>,
+    pub value: Value,
+}
+
+impl Model for Binding {
+    ghost Value = { e.Binding };
+    ghost Binding = { λ name value. record { name = name; value = value } };
+}
+
+/// The globals, in the order they were first set, and what the program has printed.
+#[derive(Drop)]
+pub struct State {
+    pub globals: Vec<Binding>,
+    pub out: Vec<u8>,
+}
+
+impl Model for State {
+    ghost Value = { e.State };
+    ghost State = { λ globals out. record { globals = globals; out = out } };
+}
+
+/// A call's argument values, or the first exception (`e.Got`).
+#[derive(Drop)]
+pub enum Got {
+    Values(Vec<Value>),
+    Threw(Exception),
+}
+
+impl Model for Got {
+    ghost Value = { e.Got };
+    ghost Values = { e.got };
+    ghost Threw = { e.threw };
+}
+
+/// Where a comparison chain has got to after its first comparison (`e.Chain`).
+#[derive(Drop)]
+pub enum Chain {
+    Left(Value),
+    Pending(Value, Vec<u8>),
+    Stopped(Outcome),
+}
+
+impl Model for Chain {
+    ghost Value = { e.Chain };
+    ghost Left = { e.left };
+    ghost Pending = { e.pending };
+    ghost Stopped = { e.stopped };
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    print::append(&mut out, bytes);
+    out
+}
+
+/// A global's value (`e.lookup`).
+fn lookup(globals: &[Binding], n: &[u8]) -> Option<Value>
+    ensures { result ≡ e.lookup n.now globals.now }
+{
+    for g in globals {
+        if same(&g.name, n) {
+            return Some(g.value);
+        }
+    }
+    None
+}
+
+/// A global set (`e.bind`).
+fn bind(globals: &mut Vec<Binding>, n: &[u8], v: Value)
+    ensures { globals.new ≡ e.bind n.now v globals.old }
+{
+    let mut k: usize = 0;
+    while k < globals.len() {
+        if same(&globals[k].name, n) {
+            globals[k].value = v;
+            return;
+        }
+        k += 1;
+    }
+    globals.push(Binding { name: copy(n), value: v });
+}
+
+/// A name's value (`e.read_var`).
+fn read_var(n: &[u8], st: &State) -> Outcome
+    ensures { result ≡ e.read_var n.now st.now }
+{
+    match lookup(&st.globals, n) {
+        Some(v) => Outcome::Ok(v),
+        None => {
+            if same(n, b"nothing") {
+                Outcome::Ok(Value::Nothing)
+            } else if builtins::op_of(n) == 0 {
+                Outcome::Thrown(Exception::UndefVarError(copy(n)))
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+    }
+}
+
+/// A literal's value (`e.lit_value`).
+fn lit_value(l: &Lit) -> Outcome
+    ensures { result ≡ e.lit_value l.now }
+{
+    match l {
+        Lit::Int(neg, il) => {
+            if il.base != 10 {
+                return Outcome::Thrown(Exception::Unsupported);
+            }
+            match il.value.to_u64() {
+                Some(w) => {
+                    let top: u64 = 0x8000000000000000;
+                    if (*neg & (w <= top)) | (!*neg & (w < top)) {
+                        Outcome::Ok(Value::Int(if *neg { int64::neg(w) } else { w }))
+                    } else {
+                        Outcome::Thrown(Exception::Unsupported)
+                    }
+                }
+                None => Outcome::Thrown(Exception::Unsupported),
+            }
+        }
+        Lit::Float(_, _, _) => Outcome::Thrown(Exception::Unsupported),
+        Lit::Bool(x) => Outcome::Ok(Value::Bool(*x)),
+    }
+}
+
+/// The head at the bottom of a spine (`e.head_of`).
+fn head_of(x: &Expr) -> Option<Head>
+    ensures { result ≡ e.head_of x.now }
+{
+    match x {
+        Expr::Head(h) => Some(*h),
+        Expr::App(pair) => head_of(&pair.0),
+        _ => None,
+    }
+}
+
+/// A call's callee (`e.callee`).
+fn callee(x: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ e.callee x.now }
+{
+    match x {
+        Expr::App(pair) => match &pair.0 {
+            Expr::Head(_) => match &pair.1 {
+                Expr::Sym(n) => Some(copy(n)),
+                _ => None,
+            },
+            Expr::App(_) => callee(&pair.0),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Statements in order (`e.seq`).
+fn seq(f: u64, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.seq (e.eval f) x.now st.old).0 }
+    ensures state { st.new ≡ (e.seq (e.eval f) x.now st.old).1 }
+{
+    match x {
+        Expr::App(pair) => match seq(f, &pair.0, st) {
+            Outcome::Ok(_) => eval(f, &pair.1, st),
+            Outcome::Thrown(err) => Outcome::Thrown(err),
+        },
+        _ => Outcome::Ok(Value::Nothing),
+    }
+}
+
+/// A call's argument values (`e.values`).
+fn values(f: u64, x: &Expr, st: &mut State) -> Got
+    ensures { result ≡ (e.values (e.eval f) x.now st.old).0 }
+    ensures state { st.new ≡ (e.values (e.eval f) x.now st.old).1 }
+{
+    match x {
+        Expr::App(pair) => match &pair.0 {
+            Expr::App(_) => match values(f, &pair.0, st) {
+                Got::Values(mut vs) => match eval(f, &pair.1, st) {
+                    Outcome::Ok(v) => {
+                        vs.push(v);
+                        Got::Values(vs)
+                    }
+                    Outcome::Thrown(err) => Got::Threw(err),
+                },
+                Got::Threw(err) => Got::Threw(err),
+            },
+            _ => Got::Values(Vec::new()),
+        },
+        _ => Got::Values(Vec::new()),
+    }
+}
+
+/// A call of a builtin (`e.call`).
+fn call(f: u64, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.call (e.eval f) x.now st.old).0 }
+    ensures state { st.new ≡ (e.call (e.eval f) x.now st.old).1 }
+{
+    match callee(x) {
+        None => Outcome::Thrown(Exception::Unsupported),
+        Some(n) => match values(f, x, st) {
+            Got::Values(vs) => builtins::call(&n, &vs, &mut st.out),
+            Got::Threw(err) => Outcome::Thrown(err),
+        },
+    }
+}
+
+/// A comparison's result (`e.compared`).
+fn compared(w: Value, o: Outcome) -> Chain
+    ensures { result ≡ e.compared w o }
+{
+    match o {
+        Outcome::Ok(Value::Bool(true)) => Chain::Left(w),
+        Outcome::Ok(Value::Bool(false)) => Chain::Stopped(Outcome::Ok(Value::Bool(false))),
+        Outcome::Ok(_) => Chain::Stopped(Outcome::Thrown(Exception::TypeError)),
+        Outcome::Thrown(err) => Chain::Stopped(Outcome::Thrown(err)),
+    }
+}
+
+/// One comparison, `v op w`, with what it prints (`e.test`).
+fn test(v: Value, op: &[u8], w: Value, st: &mut State) -> Chain
+    ensures { result ≡ (e.test v op.now w st.old).0 }
+    ensures state { st.new ≡ (e.test v op.now w st.old).1 }
+{
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(v);
+    vs.push(w);
+    compared(w, builtins::call(op, &vs, &mut st.out))
+}
+
+/// Whether an expression is a literal or a name (`e.is_atom`).
+fn is_atom(x: &Expr) -> bool
+    ensures { result ≡ e.is_atom x.now }
+{
+    match x {
+        Expr::Lit(_) => true,
+        Expr::Sym(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a spine holds a head and two arguments (`e.opens`).
+fn opens(x: &Expr) -> bool
+    ensures { result ≡ e.opens x.now }
+{
+    match x {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_) => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A chain's first comparison, its right side first unless it is an atom (`e.first`).
+fn first(f: u64, g: &Expr, y: &Expr, st: &mut State) -> Chain
+    ensures { result ≡ (e.first (e.eval f) g.now y.now st.old).0 }
+    ensures state { st.new ≡ (e.first (e.eval f) g.now y.now st.old).1 }
+{
+    match g {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_) => match &p.1 {
+                    Expr::Sym(op) => {
+                        if is_atom(y) {
+                            match eval(f, &q.1, st) {
+                                Outcome::Ok(v) => match eval(f, y, st) {
+                                    Outcome::Ok(w) => test(v, op, w, st),
+                                    Outcome::Thrown(err) => Chain::Stopped(Outcome::Thrown(err)),
+                                },
+                                Outcome::Thrown(err) => Chain::Stopped(Outcome::Thrown(err)),
+                            }
+                        } else {
+                            match eval(f, y, st) {
+                                Outcome::Ok(w) => match eval(f, &q.1, st) {
+                                    Outcome::Ok(v) => test(v, op, w, st),
+                                    Outcome::Thrown(err) => Chain::Stopped(Outcome::Thrown(err)),
+                                },
+                                Outcome::Thrown(err) => Chain::Stopped(Outcome::Thrown(err)),
+                            }
+                        }
+                    }
+                    _ => Chain::Stopped(Outcome::Thrown(Exception::Unsupported)),
+                },
+                _ => Chain::Stopped(Outcome::Thrown(Exception::Unsupported)),
+            },
+            _ => Chain::Stopped(Outcome::Thrown(Exception::Unsupported)),
+        },
+        _ => Chain::Stopped(Outcome::Thrown(Exception::Unsupported)),
+    }
+}
+
+/// One more argument of a chain (`e.link`).
+fn link(f: u64, c: Chain, a: &Expr, st: &mut State) -> Chain
+    ensures { result ≡ (e.link (e.eval f) c a.now st.old).0 }
+    ensures state { st.new ≡ (e.link (e.eval f) c a.now st.old).1 }
+{
+    match c {
+        Chain::Left(v) => match a {
+            Expr::Sym(op) => Chain::Pending(v, copy(op)),
+            _ => Chain::Stopped(Outcome::Thrown(Exception::Unsupported)),
+        },
+        Chain::Pending(v, op) => match eval(f, a, st) {
+            Outcome::Ok(w) => test(v, &op, w, st),
+            Outcome::Thrown(err) => Chain::Stopped(Outcome::Thrown(err)),
+        },
+        Chain::Stopped(o) => Chain::Stopped(o),
+    }
+}
+
+/// A comparison chain's arguments (`e.chain`).
+fn chain(f: u64, x: &Expr, st: &mut State) -> Chain
+    ensures { result ≡ (e.chain (e.eval f) x.now st.old).0 }
+    ensures state { st.new ≡ (e.chain (e.eval f) x.now st.old).1 }
+{
+    match x {
+        Expr::App(pair) => {
+            if opens(&pair.0) {
+                first(f, &pair.0, &pair.1, st)
+            } else {
+                let c = chain(f, &pair.0, st);
+                link(f, c, &pair.1, st)
+            }
+        }
+        _ => Chain::Stopped(Outcome::Thrown(Exception::Unsupported)),
+    }
+}
+
+/// A chain's outcome (`e.finish`).
+fn finish(c: Chain) -> Outcome
+    ensures { result ≡ e.finish c }
+{
+    match c {
+        Chain::Left(_) => Outcome::Ok(Value::Bool(true)),
+        Chain::Stopped(o) => o,
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `x = e` (`e.assign`).
+fn assign(f: u64, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.assign (e.eval f) x.now st.old).0 }
+    ensures state { st.new ≡ (e.assign (e.eval f) x.now st.old).1 }
+{
+    match x {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_) => match &q.1 {
+                    Expr::Sym(n) => match eval(f, &p.1, st) {
+                        Outcome::Ok(v) => {
+                            bind(&mut st.globals, n, v);
+                            Outcome::Ok(v)
+                        }
+                        Outcome::Thrown(err) => Outcome::Thrown(err),
+                    },
+                    _ => Outcome::Thrown(Exception::Unsupported),
+                },
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `a && b` and `a || b` (`e.short`).
+fn short(is_and: bool, f: u64, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.short is_and (e.eval f) x.now st.old).0 }
+    ensures state { st.new ≡ (e.short is_and (e.eval f) x.now st.old).1 }
+{
+    match x {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_) => match eval(f, &q.1, st) {
+                    Outcome::Ok(Value::Bool(c)) => {
+                        if c {
+                            if is_and { eval(f, &p.1, st) } else { Outcome::Ok(Value::Bool(true)) }
+                        } else if is_and {
+                            Outcome::Ok(Value::Bool(false))
+                        } else {
+                            eval(f, &p.1, st)
+                        }
+                    }
+                    Outcome::Ok(_) => Outcome::Thrown(Exception::TypeError),
+                    Outcome::Thrown(err) => Outcome::Thrown(err),
+                },
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// An inner node, by its head (`e.node`).
+fn node(f: u64, h: Head, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.node (e.eval f) h x.now st.old).0 }
+    ensures state { st.new ≡ (e.node (e.eval f) h x.now st.old).1 }
+{
+    if same_head(h, Head::Toplevel) | same_head(h, Head::Block) {
+        seq(f, x, st)
+    } else if same_head(h, Head::Call) {
+        call(f, x, st)
+    } else if same_head(h, Head::Comparison) {
+        let c = chain(f, x, st);
+        finish(c)
+    } else if same_head(h, Head::Token(Kind::Eq)) {
+        assign(f, x, st)
+    } else if same_head(h, Head::Token(Kind::AmpAmp)) {
+        short(true, f, x, st)
+    } else if same_head(h, Head::Token(Kind::BarBar)) {
+        short(false, f, x, st)
+    } else {
+        Outcome::Thrown(Exception::Unsupported)
+    }
+}
+
+/// An expression's outcome, with `fuel` levels of nesting left (`e.eval`).
+pub fn eval(fuel: u64, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.eval fuel x.now st.old).0 }
+    ensures state { st.new ≡ (e.eval fuel x.now st.old).1 }
+{
+    if fuel == 0 {
+        return Outcome::Thrown(Exception::StackOverflowError);
+    }
+    match x {
+        Expr::Lit(l) => lit_value(l),
+        Expr::Sym(n) => read_var(n, st),
+        Expr::Head(h) => node(fuel - 1, *h, x, st),
+        Expr::App(pair) => match head_of(&pair.0) {
+            None => Outcome::Thrown(Exception::Unsupported),
+            Some(h) => node(fuel - 1, h, x, st),
+        },
+    }
+}
+
+/// A program's outcome, from no globals, with what it prints appended to `out` (`e.run`).
+pub fn run(fuel: u64, x: &Expr, out: &mut Vec<u8>) -> Outcome
+    ensures { result ≡ (e.run fuel x.now).0 }
+    ensures printed { out.new ≡ out.old ++ (e.run fuel x.now).1 }
+{
+    let mut st = State { globals: Vec::new(), out: Vec::new() };
+    let o = eval(fuel, x, &mut st);
+    print::append(out, &st.out);
+    o
+}
