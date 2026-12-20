@@ -1,0 +1,95 @@
+//! The shortest decimal of a Float64 (`specs/Shortest.antt`, #289): Julia's Ryu digits, found by an
+//! exact search over `Nat`, everything scaled by 2^1077 · 10^400.
+
+use nat::Nat;
+
+ghost { use Rattle.base.specs.Shortest as s };
+
+/// Whether `y` reads back as the float (`s.inside`), given its interval's ends.
+fn inside(lo: &Nat, hi: &Nat, even: bool, y: &Nat) -> bool
+    ensures { result ≡ cond even (leb lo.now y.now && leb y.now hi.now) (ltb lo.now y.now && ltb y.now hi.now) }
+{
+    if even {
+        !y.less(lo) & !hi.less(y)
+    } else {
+        lo.less(y) & y.less(hi)
+    }
+}
+
+/// The candidate at `kk` (`s.at`), given the float's value and interval and `10^k`, scaled.
+fn at(b: u64, v: &Nat, lo: &Nat, hi: &Nat, kk: u64, ten: &Nat) -> Option<Nat>
+    requires { (v.now ≡ s.value b) × (lo.now ≡ s.low_end b) × (hi.now ≡ s.high_end b) × (ten.now ≡ s.ten kk) }
+    ensures { result ≡ s.at b kk }
+{
+    let even = s_even(b);
+    let (q, _) = v.divrem(ten);
+    let f = q.mul(ten);
+    let c = f.add(ten);
+    let fin = inside(lo, hi, even, &f);
+    let cin = inside(lo, hi, even, &c);
+    if fin & cin {
+        let below = v.sub(&f);
+        let above = c.sub(v);
+        if below.less(&above) {
+            return Some(q);
+        }
+        if above.less(&below) {
+            return Some(q.add(&Nat::from_u64(1)));
+        }
+        if !q.test_bit(0) {
+            return Some(q);
+        }
+        return Some(q.add(&Nat::from_u64(1)));
+    }
+    if fin {
+        return Some(q);
+    }
+    if cin {
+        return Some(q.add(&Nat::from_u64(1)));
+    }
+    None
+}
+
+/// Whether the float's significand is even (`s.significand b % 2 ≡ 0`).
+fn s_even(b: u64) -> bool
+    ensures { result ≡ eqb (s.significand b % 2) 0 }
+{
+    b % 2 == 0
+}
+
+/// A positive finite float's shortest digits and `kk`, its decimal exponent plus 400
+/// (`s.shortest`): from its bits.
+pub fn shortest(b: u64) -> Option<(Nat, u64)>
+    ensures { result ≡ s.shortest b }
+{
+    let field = b / 4503599627370496;
+    let low = b % 4503599627370496;
+    let binade = if field == 0 { 1 } else { field };
+    let sig = if field == 0 { low } else { 4503599627370496 + low };
+    let unit = Nat::from_u64(1).shl(binade).mul(&Nat::from_u64(10).pow(400));
+    let v = Nat::from_u64(4 * sig).mul(&unit);
+    let shift = if (low == 0) & (field > 1) { 1 } else { 0 };
+    let down = if 4 * sig >= 2 { 4 * sig - 2 } else { 0 };
+    let lo = Nat::from_u64(down + shift).mul(&unit);
+    let hi = Nat::from_u64(4 * sig + 2).mul(&unit);
+    // Down from kk = 709. Where 10^k is above the interval's top, the floor is 0 and the ceiling too
+    // high, so there is no candidate: those `kk` are passed by comparing alone. `ten` is 10^k scaled,
+    // a tenth of the one before.
+    let mut kk: u64 = 709;
+    let mut ten = Nat::from_u64(10).pow(709).shl(1077);
+    'skip: while (kk > 0) & !lo.is_zero() & hi.less(&ten) {
+        kk -= 1;
+        ten = ten.divrem_small(10).0;
+    }
+    'find: loop {
+        match at(b, &v, &lo, &hi, kk, &ten) {
+            Some(d) => return Some((d, kk)),
+            None => {}
+        }
+        if kk == 0 {
+            return None;
+        }
+        kk -= 1;
+        ten = ten.divrem_small(10).0;
+    }
+}
