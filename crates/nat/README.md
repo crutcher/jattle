@@ -70,6 +70,9 @@ Every function is total and proved. A `requires` is the only way an operation ca
   value (`specs.round_value`), `m < 2^p`, and `exact` when nothing was lost. It is what a float of `p`
   bits keeps. A mode is about magnitudes: a signed caller maps its own, so that rounding down is
   `ToZero` for a positive number and `AwayFromZero` for a negative one.
+  `round_at(d, mode)` rounds at a fixed place instead: `self / 2^d` rounded (`specs.rounded`), as a
+  format with a smallest unit needs (binary64's subnormals). It builds no power above `self`, so `d`
+  may be far past `self`'s width.
 
 ## Representation
 
