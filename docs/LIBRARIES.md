@@ -8,7 +8,7 @@ The libraries and tools that other work stands on. Start here to find a utility 
 |---|---|---|---|
 | `testkit` | What a proved test needs: printing a failure (`report`), building a message (`Text`), a linear failure recorder (`Recorder`), and a seeded generator (`Rng`). | `crates/testkit` | its `src/lib.rt` (README to come, #145) |
 | `check` | Property-based testing: a test case is a stream of choices that generators draw from, and failures shrink by shrinking the stream. | `crates/check` | its `src/lib.rt`, and docs/design/testing.md (README to come, #145) |
-| `expect` | Matchers for tests (`expect_that!`, `assert_that!`), with failures that say what was expected and found. | `crates/expect` (M3, under way) | its README |
+| `expect` | Matchers for tests, googletest-style: `verify_that!` (for `check` properties), `expect_that!` and `assert_that!`, over comparisons, combinators, containers, text, `Option`/`Result`, tuples and fields. Each matcher's result is proved to be its spec, and a failure says what was expected and found. | `crates/expect` | its README |
 | `nat` | Naturals of any size, proved: arithmetic, bits, division, powers, roots, gcd, and text in a base. The magnitude under `BigInt` and `BigFloat`. | `crates/nat` | docs/design/numbers.md (README to come, #145) |
 | `nat` proof libraries | Lemmas about limb lists (`Limbs`), limbs as bits (`Bits`), ℕ facts (`Arith`), and digits (`Digits`). To move into shared libraries (#118, #134). | `crates/nat/proofs` | file headers |
 | `syntax` lemmas | Lemmas about scanning, UTF-8, the token stack, and literal classes. Exported as `Rattle.syntax.specs.Lemmas.*`. | `crates/syntax/lemmas` | file headers |

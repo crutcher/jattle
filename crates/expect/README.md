@@ -69,6 +69,10 @@ Each returns or ensures `M-Matcher.spec m actual`, so `if expect_that!(..) { .. 
 | `starts_with(p)` | a list that begins with the slice `p` | core's `starts_with eq items p` |
 | `ends_with(p)` | a list that ends with `p` | core's `ends_with eq items p` |
 | `contains_substring(p)` | a list with `p` as a run of its elements | `has_infix eq items p` |
+| `some(m)`, `none()` | `Some(x)` where `m` matches `x`; `None` | `some_is m a`, `is_none a` |
+| `ok(m)`, `err(m)` | `Ok(x)` or `Err(e)` that `m` matches | `ok_is m a`, `err_is m a` |
+| `(ma, mb)`, `(ma, mb, mc)` | a pair or triple, part by part | `ma a.0 && mb a.1 ..` |
+| `field(part, m)` | a value whose part, as the `Part` impl `part` reads it, `m` matches | `m (get part a)` |
 
 A container is any `Seq`: a `Vec<T>`, a `&[T]`, a `String` or a `&str`, whose `items` are its elements (a string's are its bytes). The text matchers take any list whose elements have `PartialEq`, so `contains_substring(&[8, 9])` matches `vec![7, 8, 9]`. The pattern is written as bytes: `starts_with(b"fn")`, or `"ción".as_bytes()`.
 
@@ -95,6 +99,33 @@ crates/expect/src/tests.rt:341: verify_that!(sum.wrapping_sub(b), eq(a))
       which isn't equal to 0
 ```
 
+## Parts of a value
+
+A tuple of matchers matches a tuple: `some((elements_are![eq(1000)], anything()))` matches what `check`'s `falsify` returns for a shrunk case of one choice, 1000. A struct's field needs a `Part`, a few lines that say which field it is:
+
+```rattle
+#[derive(Clone, Copy)]
+struct TokenKind;
+
+impl Part<Token> for TokenKind {
+    type Of = Kind;
+
+    ghost get = { λ _ t. t.kind };
+
+    fn get<'a>(&self, whole: &'a Token) -> &'a Kind {
+        &whole.kind
+    }
+
+    fn name(&self) -> &'static str {
+        "kind"
+    }
+}
+
+expect_that!(&mut recorder, tokens, each(field(TokenKind, ne(Kind::Error))));
+```
+
+`get` is proved to return the ghost `get`, so a proof sees through `field` as through any matcher. A failure reads "whose field kind is Error, which is equal to Error".
+
 ## Modules
 
 | Module | What it has |
@@ -104,6 +135,8 @@ crates/expect/src/tests.rt:341: verify_that!(sum.wrapping_sub(b), eq(a))
 | `combine` | The combinators: `not`, `all_of!`, `any_of!`. |
 | `contain` | The container matchers: `is_empty`, `has_len`, `contains`, `each`, `elements_are!`, `unordered_elements_are!`. |
 | `text` | The text matchers: `starts_with`, `ends_with`, `contains_substring`. |
+| `option` | `some`, `none`, `ok`, `err`. |
+| `parts` | Tuples of matchers, and `field` with its `Part` trait. |
 | `list` | Internal: the list of matchers that `all_of!` and the container matchers hold. |
 | `seq` | Internal mechanics, but public: `Seq`, the elements of a container as a slice. |
 | `show` | `Show`, which prints a value into a failure. Internal mechanics, but public, since users implement it. |
@@ -154,3 +187,5 @@ impl Matcher<u64> for Even {
 - **`all_of!` and `any_of!` stop at the first part that decides,** as `&&` and `||` do. A part after it isn't run.
 - **`unordered_elements_are!` searches with backtracking.** Its worst case grows fast with the lists' lengths, so keep its lists short, or sort the values and use `elements_are!`.
 - **A text matcher's pattern prints as bytes** (`b"fn"`), even when the value is a `&str`.
+- **There is no `field!` macro.** Rattle takes only numbers, `true`, `false` and paths for a macro's variables in ghost text, so a macro can't write `t.kind` into `ghost get`. Write the `Part` impl, as above.
+- **A `Part`'s field has to be visible to its ghost text,** so a field of another crate's struct must be `pub`.
