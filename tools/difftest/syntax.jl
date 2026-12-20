@@ -15,6 +15,9 @@ const OPS = Dict(
         JS.parse!(ps; rule = :atom)
         isempty(ps.diagnostics) ? :none : join(("$(d.level) $(d.message)" for d in ps.diagnostics), "; ")
     end,
+    # repr of t's first character, and of t as a string of invalid bytes, as bytes in hex.
+    "reprchar" => t -> bytes2hex(codeunits(repr(String(text_of(t))[1]))),
+    "reprinvalid" => t -> bytes2hex(codeunits(repr(String(text_of(t))))),
     # t's escapes decoded by unescape_julia_string: the bytes in hex (or `-`), 1 if any was bad, and
     # each diagnostic as `first,last,message;`.
     "unescape" => t -> begin
