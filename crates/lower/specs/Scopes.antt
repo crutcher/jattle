@@ -1,0 +1,305 @@
+-- Scope resolution (#334): which binding each name of a top-level expression (TLE) is, as Julia 1.13's
+-- flisp `resolve-scopes` decides in a file run non-interactively, outside functions. #334's survey has
+-- the rules (R1–R6) and the programs they were checked on.
+--
+-- A block's names are bound when it is entered, from what it declares and assigns directly (not in a
+-- nested block): its `local`s (with a `let`'s or a `for`'s variable) are new locals; its `global`s are
+-- globals; and a name it only assigns is, at the top, a global, and below it the local or explicit
+-- global an enclosing block has, or else a new local of the block. The last, in a neutral block not
+-- within a hard one, warns when a global of that name exists. A name read is the innermost binding,
+-- or a global.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.Bool use eqb
+from native.List use length
+from Rattle.lexer.specs.Lex use same
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.ast.specs use Lit
+from Rattle.syntax.types use tree-Head as Head
+from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral
+from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
+    app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad
+
+-- ---- Names (compared by `lexer`'s `same`)
+
+abbrev pub has : List (List ℕ) → List ℕ → Bool
+has [] x = false
+has (y ∷ ys) x = same y x || has ys x
+
+-- ---- What a block declares and assigns directly
+
+-- The names a block assigns, declares `local`, and declares `global` (these the last first, the order
+-- flisp checks them in), directly: a nested block's are its own, but a `let`'s value and a `for`'s
+-- iterator are the enclosing block's.
+pub record Direct : Type 0 where
+  pub assigned : List (List ℕ)
+  pub locals : List (List ℕ)
+  pub globals : List (List ℕ)
+
+abbrev pub none_direct : Direct
+none_direct = record { assigned = []; locals = []; globals = [] }
+
+abbrev pub join : Direct → Direct → Direct
+join a b = record { assigned = a.assigned ++ b.assigned; locals = a.locals ++ b.locals; globals = b.globals ++ a.globals }
+
+abbrev pub direct : Core → Direct
+direct (c_app f a) = join (direct f) (direct a)
+direct (assign x v) = join (record { assigned = x ∷ []; locals = []; globals = [] }) (direct v)
+direct (decl_local x) = record { assigned = []; locals = x ∷ []; globals = [] }
+direct (next_elem x) = record { assigned = x ∷ []; locals = []; globals = [] }
+direct (decl_global x) = record { assigned = []; locals = []; globals = x ∷ [] }
+direct (c_seq a b) = join (direct a) (direct b)
+direct (let_in k x v body) = direct v
+direct (loop_for it body) = join (direct it) (direct body)
+direct other = none_direct
+
+-- ---- Bindings, frames and the state
+
+-- What a name is bound to in a frame: a local (its id), a global the block declares, or (at the top)
+-- a global the block assigns.
+pub data Bound : Type 0 where
+  local : ℕ → Bound
+  declared : Bound
+  implicit : Bound
+
+pub record Frame : Type 0 where
+  pub top : Bool
+  pub binds : List (List ℕ × Bound)
+
+abbrev pub in_frame : List (List ℕ × Bound) → List ℕ → Option Bound
+in_frame [] x = none
+in_frame ((y, b) ∷ rest) x = cond (same y x) (some b) (in_frame rest x)
+
+-- The binding a name has in the enclosing frames, innermost first.
+abbrev pub lookup : List Frame → List ℕ → Option Bound
+lookup [] x = none
+lookup (f ∷ fs) x = elim (in_frame f.binds x) [ | some b ↦ some b | none ↦ lookup fs x ]
+
+-- `lookup` as an assignment sees it: the top frame's globals don't count (flisp's
+-- `exclude-top-level-globals`), nor does any implicit global.
+abbrev pub outer : Bound → Bool → Option Bound
+outer (local k) top = some (local k)
+outer declared top = cond top none (some declared)
+outer implicit top = none
+
+abbrev pub lookup_assign : List Frame → List ℕ → Option Bound
+lookup_assign [] x = none
+lookup_assign (f ∷ fs) x = elim (in_frame f.binds x) [
+  | some b ↦ elim (outer b f.top) [ | some o ↦ some o | none ↦ lookup_assign fs x ]
+  | none ↦ lookup_assign fs x
+]
+
+-- `lookup` as the warning sees it: implicit globals don't count.
+abbrev pub lookup_warn : List Frame → List ℕ → Bool
+lookup_warn [] x = false
+lookup_warn (f ∷ fs) x = elim (in_frame f.binds x) [
+  | some b ↦ elim b [ | local k ↦ true | declared ↦ true | implicit ↦ lookup_warn fs x ]
+  | none ↦ lookup_warn fs x
+]
+
+-- ---- The resolved tree
+
+pub data Res : Type 0 where
+  r_lit : Lit → Res
+  r_quoted : List ℕ → Res
+  r_head : Head → Res
+  r_named : List ℕ → Res
+  r_kw : Res
+  r_app : Res → Res → Res
+  -- A local, by its binding's id, and a global of `Main`, by its name.
+  slot : ℕ → Res
+  global : List ℕ → Res
+  set_slot : ℕ → Res → Res
+  set_global : List ℕ → Res → Res
+  -- A scope block, with the ids of the locals it binds: each is undefined when the block is entered.
+  block : List ℕ → Res → Res
+  -- `local k` starts as the value, which is evaluated before the block (`let`, and a `for`'s copies).
+  init : ℕ → Res → Res → Res
+  -- `for`: the iterator, and what each iteration runs.
+  loop : Res → Res → Res
+  -- A local, and a global, taking the iteration's element.
+  take_slot : ℕ → Res
+  take_global : List ℕ → Res
+  r_seq : Res → Res → Res
+  -- A declaration's value: `nothing`.
+  void : Res
+  r_bad : Res
+
+-- How many nodes a resolved tree has: a measure for recursion over it.
+abbrev pub rsize : Res → ℕ
+rsize (r_app f a) = rsize f + rsize a + 1
+rsize (set_slot k v) = rsize v + 1
+rsize (set_global x v) = rsize v + 1
+rsize (block ids b) = rsize b + 1
+rsize (init k v b) = rsize v + rsize b + 1
+rsize (loop it b) = rsize it + rsize b + 1
+rsize (r_seq a b) = rsize a + rsize b + 1
+rsize other = 1
+
+-- The lowering errors (`syntax: ...`), E1 and E2 of the survey.
+pub data Error : Type 0 where
+  both : List ℕ → Error
+  enclosing : List ℕ → Error
+
+-- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
+-- name each), and the first error.
+pub record State : Type 0 where
+  pub names : List (List ℕ)
+  pub warns : List (List ℕ)
+  pub err : Option Error
+
+abbrev pub fail : State → Error → State
+fail st e = elim st.err [
+  | some old ↦ st
+  | none ↦ record { names = st.names; warns = st.warns; err = some e }
+]
+
+abbrev pub fresh : State → List ℕ → State
+fresh st x = record { names = st.names ++ (x ∷ []); warns = st.warns; err = st.err }
+
+abbrev pub warn : State → List ℕ → State
+warn st x = record { names = st.names; warns = st.warns ++ (x ∷ []); err = st.err }
+
+-- A block being opened: its frame's bindings so far, its new locals' ids, and the state.
+pub record Opening : Type 0 where
+  pub binds : List (List ℕ × Bound)
+  pub ids : List ℕ
+  pub st : State
+
+-- Each declared or bound local not yet in the frame, a new local.
+abbrev pub open_locals : List (List ℕ) → Opening → Opening
+open_locals [] o = o
+open_locals (x ∷ xs) o = open_locals xs (elim (in_frame o.binds x) [
+  | some b ↦ o
+  | none ↦ record { binds = o.binds ++ ((x, local (length o.st.names)) ∷ []); ids = o.ids ++ (length o.st.names ∷ []); st = fresh o.st x }
+])
+
+-- Each declared global: E1 if the block also has it local, E2 if an enclosing block does.
+abbrev pub open_globals : List Frame → List (List ℕ) → Opening → Opening
+open_globals env [] o = o
+open_globals env (g ∷ gs) o = open_globals env gs (elim (in_frame o.binds g) [
+  | some b ↦ elim b [
+      | local k ↦ record { binds = o.binds; ids = o.ids; st = fail o.st (both g) }
+      | declared ↦ o
+      | implicit ↦ o
+    ]
+  | none ↦ elim (lookup env g) [
+      | some b ↦ elim b [
+          | local k ↦ record { binds = o.binds ++ ((g, declared) ∷ []); ids = o.ids; st = fail o.st (enclosing g) }
+          | declared ↦ record { binds = o.binds ++ ((g, declared) ∷ []); ids = o.ids; st = o.st }
+          | implicit ↦ record { binds = o.binds ++ ((g, declared) ∷ []); ids = o.ids; st = o.st }
+        ]
+      | none ↦ record { binds = o.binds ++ ((g, declared) ∷ []); ids = o.ids; st = o.st }
+    ]
+])
+
+-- Whether a global by this name exists (G(x) of the survey): one of `known`, or one the TLE's top
+-- scope assigns.
+abbrev pub implicit_in : List Frame → List ℕ → Bool
+implicit_in [] x = false
+implicit_in (f ∷ fs) x = elim (in_frame f.binds x) [
+  | some b ↦ elim b [ | local k ↦ implicit_in fs x | declared ↦ implicit_in fs x | implicit ↦ true ]
+  | none ↦ implicit_in fs x
+]
+
+-- Each name the block only assigns: at the top a global; below, an enclosing local or explicit global
+-- if there is one (nothing to add); or else a new local, with the warning in a neutral block that no
+-- hard block encloses, when a global of that name exists.
+abbrev pub open_assigned : List (List ℕ) → List Frame → Bool → Bool → List (List ℕ) → Opening → Opening
+open_assigned known env top neutral_ok [] o = o
+open_assigned known env top neutral_ok (a ∷ rest) o = open_assigned known env top neutral_ok rest (elim (in_frame o.binds a) [
+  | some b ↦ o
+  | none ↦ cond top (record { binds = o.binds ++ ((a, implicit) ∷ []); ids = o.ids; st = o.st })
+      (elim (lookup_assign env a) [
+        | some b ↦ o
+        | none ↦
+            let st = cond (neutral_ok && (has known a || implicit_in env a) && not (lookup_warn env a)) (warn o.st a) o.st in
+            record { binds = o.binds ++ ((a, local (length o.st.names)) ∷ []); ids = o.ids ++ (length o.st.names ∷ []); st = fresh st a }
+      ])
+])
+
+-- Opening a block: its frame and the ids of its new locals. `def` is its own variable, if it has one
+-- (a `let`'s, a `for`'s copy: a `local-def`), which gets the first id but is found after the block's
+-- `local`s, as flisp lists them (`locals-nondef`, then `locals-def`; a name in both is two locals).
+-- `neutral_ok` is whether it is a neutral block that no hard block encloses.
+abbrev pub def_names : Option (List ℕ) → List (List ℕ)
+def_names (some x) = x ∷ []
+def_names none = []
+
+abbrev pub def_ids : ℕ → Option (List ℕ) → List ℕ
+def_ids k (some x) = k ∷ []
+def_ids k none = []
+
+abbrev pub def_binds : ℕ → Option (List ℕ) → List (List ℕ × Bound)
+def_binds k (some x) = (x, local k) ∷ []
+def_binds k none = []
+
+abbrev pub open_block : List (List ℕ) → List Frame → Bool → Bool → Option (List ℕ) → Direct → State → Frame × List ℕ × State
+open_block known env top neutral_ok def d st =
+  let k = length st.names in
+  let st0 : State = record { names = st.names ++ def_names def; warns = st.warns; err = st.err } in
+  let o1 = open_locals d.locals (record { binds = []; ids = def_ids k def; st = st0 }) in
+  let o1d : Opening = record { binds = o1.binds ++ def_binds k def; ids = o1.ids; st = o1.st } in
+  let o2 = open_globals env d.globals o1d in
+  let o3 = open_assigned known env top neutral_ok d.assigned o2 in
+  (record { top = top; binds = o3.binds }, o3.ids, o3.st)
+
+-- ---- Resolving
+
+abbrev pub is_hard : Kind → Bool
+is_hard hard = true
+is_hard neutral = false
+
+-- A name read: the innermost binding, or a global.
+abbrev pub read : List Frame → List ℕ → Res
+read env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ slot k | declared ↦ global x | implicit ↦ global x ] | none ↦ global x ]
+
+abbrev pub write : List Frame → List ℕ → Res → Res
+write env x v = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ set_slot k v | declared ↦ set_global x v | implicit ↦ set_global x v ] | none ↦ set_global x v ]
+
+-- `res known env in_hard c st`: `c` resolved in the frames `env`, `in_hard` if a hard block encloses it.
+abbrev pub res : List (List ℕ) → List Frame → Bool → Core → State → Res × State
+res known env h (c_lit l) st = (r_lit l, st)
+res known env h (ref x) st = (read env x, st)
+res known env h (c_quoted k) st = (r_quoted k, st)
+res known env h (c_head g) st = (r_head g, st)
+res known env h (c_named t) st = (r_named t, st)
+res known env h c_kw st = (r_kw, st)
+res known env h (c_app f a) st =
+  let rf = res known env h f st in
+  let ra = res known env h a rf.1 in
+  (r_app rf.0 ra.0, ra.1)
+res known env h (assign x v) st = let rv = res known env h v st in (write env x rv.0, rv.1)
+res known env h (decl_local x) st = (void, st)
+res known env h (decl_global x) st = (void, st)
+res known env h (c_seq a b) st =
+  let ra = res known env h a st in
+  let rb = res known env h b ra.1 in
+  (r_seq ra.0 rb.0, rb.1)
+res known env h (scope k body) st =
+  let o = open_block known env false (not (is_hard k) && not h) none (direct body) st in
+  let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
+  (block o.1 rb.0, rb.1)
+res known env h (let_in k x v body) st =
+  let rv = res known env h v st in
+  let o = open_block known env false (not (is_hard k) && not h) (some x) (direct body) rv.1 in
+  let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
+  (init (length rv.1.names) rv.0 (block o.1 rb.0), rb.1)
+res known env h (loop_for it body) st =
+  let ri = res known env h it st in
+  let rb = res known env h body ri.1 in
+  (loop ri.0 rb.0, rb.1)
+res known env h (next_elem x) st =
+  (elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ take_slot k | declared ↦ take_global x | implicit ↦ take_global x ] | none ↦ take_global x ], st)
+res known env h c_bad st = (r_bad, st)
+
+abbrev pub start : State
+start = record { names = []; warns = []; err = none }
+
+-- A TLE resolved, given the globals that exist when it is lowered: its top scope, then the rest.
+abbrev pub resolve : List (List ℕ) → Core → Res × State
+resolve known c =
+  let o = open_block known [] true false none (direct c) start in
+  let r = res known (o.0 ∷ []) false c o.2 in
+  (block o.1 r.0, r.1)

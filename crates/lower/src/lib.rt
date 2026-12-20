@@ -4,6 +4,8 @@
 //! Lowering (#24): desugaring `ast`'s `Expr` to a small core (`specs/Desugar.antt`, #334), then scope
 //! resolution, then linearizing to `ir`'s CodeInfo.
 
+pub mod scopes;
+
 use ast::{spine, Expr, Lit};
 use core::marker::Model;
 use lexer::token::Kind as TokenKind;
@@ -44,8 +46,8 @@ pub enum Core {
     DeclGlobal(Vec<u8>),
     Scope(Kind, Box<Core>),
     LetIn(Kind, Vec<u8>, Box<(Core, Core)>),
-    LetNew(Kind, Vec<u8>, Box<Core>),
-    LoopFor(Vec<u8>, Box<(Core, Core)>),
+    LoopFor(Box<(Core, Core)>),
+    NextElem(Vec<u8>),
     Seq(Box<(Core, Core)>),
     Bad,
 }
@@ -64,8 +66,8 @@ impl Model for Core {
     ghost DeclGlobal = { ds.decl_global };
     ghost Scope = { ds.scope };
     ghost LetIn = { λ k x pair. ds.let_in k x pair.0 pair.1 };
-    ghost LetNew = { ds.let_new };
-    ghost LoopFor = { λ x pair. ds.loop_for x pair.0 pair.1 };
+    ghost LoopFor = { λ pair. ds.loop_for pair.0 pair.1 };
+    ghost NextElem = { ds.next_elem };
     ghost Seq = { λ pair. ds.seq pair.0 pair.1 };
     ghost Bad = { ds.bad };
 }
@@ -257,7 +259,7 @@ fn let1(n: u64, b: Expr, inner: Core) -> Core
     ensures { result ≡ ds.let1 (ds.dsg n) b inner }
 {
     match b {
-        Expr::Sym(x) => Core::LetNew(Kind::Hard, x, Box::new(inner)),
+        Expr::Sym(x) => Core::Scope(Kind::Hard, Box::new(Core::Seq(Box::new((Core::DeclLocal(x), inner))))),
         Expr::App(p) => {
             let (g, v) = *p;
             match g {
@@ -316,7 +318,7 @@ fn for1(n: u64, sp: Expr, inner: Core) -> Core
                         Expr::Head(hd) => match lhs {
                             Expr::Sym(x) => {
                                 if same_head(hd, Head::Token(TokenKind::Eq)) {
-                                    Core::LoopFor(x, Box::new((dsg(n, it), inner)))
+                                    Core::LoopFor(Box::new((dsg(n, it), inner)))
                                 } else {
                                     Core::Bad
                                 }
@@ -352,19 +354,46 @@ fn spec_var(sp: &Expr) -> Vec<u8>
     }
 }
 
-/// A `for`'s specs, the latest first, around its body (`ds.fors`).
-fn fors(n: u64, rev: Vec<Expr>, body: Core) -> Core
-    ensures { result ≡ ds.fors (ds.dsg n) (reverse rev) body }
+/// The loop's variable, declared and given its element, then the rest (`ds.takes`).
+fn takes(x: Vec<u8>, rest: Core) -> Core
+    ensures { result ≡ ds.takes x rest }
+{
+    let decl = Core::DeclLocal(x.clone());
+    Core::Seq(Box::new((decl, Core::Seq(Box::new((Core::NextElem(x), rest))))))
+}
+
+/// The outer variables' copies around `inner` (`ds.copies`), the first outermost, the last holding
+/// `inner`; `cs` in source order.
+fn copies(cs: Vec<Vec<u8>>, inner: Core) -> Core
+    ensures { result ≡ ds.copies cs inner }
+{
+    let mut rest = cs;
+    if rest.len() == 0 {
+        return Core::Scope(Kind::Neutral, Box::new(inner));
+    }
+    let c = rest.remove(0);
+    let within = if rest.len() == 0 { inner } else { copies(rest, inner) };
+    Core::LetIn(Kind::Neutral, c.clone(), Box::new((Core::Ref(c), within)))
+}
+
+/// A `for`'s specs, the latest first, around its body (`ds.fors`); `cs` are the outer variables so
+/// far, in source order.
+fn fors(n: u64, rev: Vec<Expr>, cs: Vec<Vec<u8>>, body: Core) -> Core
+    ensures { result ≡ ds.fors (ds.dsg n) (reverse rev) cs body }
 {
     let mut rest = rev;
     match rest.pop() {
         Some(sp) => {
+            let x = spec_var(&sp);
             if rest.len() == 0 {
-                for1(n, sp, body)
+                let inner = copies(cs, takes(x, body));
+                for1(n, sp, inner)
             } else {
-                let x = spec_var(&sp);
-                let copied = Core::LetIn(Kind::Neutral, x.clone(), Box::new((Core::Ref(x), body)));
-                let inner = fors(n, rest, copied);
+                let mut more = Vec::new();
+                more.push(x.clone());
+                let mut older = cs;
+                older.append(&mut more);
+                let inner = Core::Scope(Kind::Neutral, Box::new(takes(x, fors(n, rest, older, body))));
                 for1(n, sp, inner)
             }
         }
@@ -427,7 +456,7 @@ fn for_of(n: u64, rev: Vec<Expr>) -> Core
         Some(sps) => match rest.pop() {
             Some(body) => {
                 let b = dsg(n, body);
-                fors(n, parts(sps), b)
+                fors(n, parts(sps), Vec::new(), b)
             }
             None => Core::Bad,
         },

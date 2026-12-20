@@ -1,0 +1,122 @@
+//! Resolves the scopes of top-level expressions on lines of standard input, for tools/difftest.py
+//! `lower`. See README.md.
+
+use driver_unproved::{hex_text, hex_word, lines, read_all, words, write_all};
+use lower::scopes::{resolve, Error};
+use lower::{desugar_first, Core};
+
+/// The names a case's known globals are drawn from, as in `tools/difftest/lower.jl`.
+fn name(k: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    match k {
+        0 => v.push(b'x'),
+        1 => v.push(b'y'),
+        2 => v.push(b'z'),
+        _ => v.push(b'i'),
+    }
+    v
+}
+
+/// Whether `a` sorts before `b`, byte by byte.
+fn before(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while (i < a.len()) & (i < b.len()) {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+/// The names, sorted, joined by commas.
+fn put_sorted(out: &mut Vec<u8>, names: &[Vec<u8>]) {
+    let mut order: Vec<usize> = Vec::new();
+    let mut k = 0;
+    while k < names.len() {
+        let mut at = order.len();
+        while (at > 0) && before(&names[k], &names[order[at - 1]]) {
+            at -= 1;
+        }
+        order.insert(at, k);
+        k += 1;
+    }
+    let mut first = true;
+    for &i in &order {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.extend_from_slice(&names[i]);
+    }
+}
+
+fn main() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    let mut out: Vec<u8> = Vec::new();
+    for (start, end) in lines(&src) {
+        let line = &src[start..end];
+        let w = words(line);
+        if w.len() < 3 {
+            continue;
+        }
+        let op = &line[w[0].0..w[0].1];
+        if op == b"scopes" {
+            // `scopes known t`: the TLE `t` (in hex) resolved with the globals in the bitmask `known`:
+            // `L:` its locals, `W:` the names it warns about, `E:` its error, each sorted.
+            let mask = hex_word(&line[w[1].0..w[1].1]);
+            let text = hex_text(&line[w[2].0..w[2].1]);
+            let mut known: Vec<Vec<u8>> = Vec::new();
+            let mut k = 0;
+            while k < 4 {
+                if (mask >> k) & 1 == 1 {
+                    known.push(name(k));
+                }
+                k += 1;
+            }
+            let core = desugar_first(&text);
+            match core {
+                Core::Bad => out.extend_from_slice(b"bad"),
+                c => {
+                    let (_, st) = resolve(&known, c);
+                    // On an error, Julia stops lowering: the error alone.
+                    match &st.err {
+                        Some(_) => out.extend_from_slice(b"L: W: E:"),
+                        None => {}
+                    }
+                    match &st.err {
+                        Some(_) => {}
+                        None => {
+                    out.extend_from_slice(b"L:");
+                    put_sorted(&mut out, &st.names);
+                    out.extend_from_slice(b" W:");
+                    put_sorted(&mut out, &st.warns);
+                    out.extend_from_slice(b" E:");
+                        }
+                    }
+                    match &st.err {
+                        Some(Error::Both(x)) => {
+                            out.extend_from_slice(b"both:");
+                            out.extend_from_slice(x);
+                        }
+                        Some(Error::Enclosing(x)) => {
+                            out.extend_from_slice(b"enclosing:");
+                            out.extend_from_slice(x);
+                        }
+                        None => out.push(b'-'),
+                    }
+                }
+            }
+        } else {
+            out.extend_from_slice(b"unknown");
+        }
+        out.push(10);
+    }
+    if write_all(&out) {
+        0
+    } else {
+        1
+    }
+}
