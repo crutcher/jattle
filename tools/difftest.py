@@ -251,6 +251,21 @@ def gen_float_literal(c):
     return int.from_bytes(out, "big")
 
 
+def gen_escape_text(c):
+    """The inside of a string literal, biased to escapes: plain bytes, `\\r\\n` and `\\r`, one-letter
+    escapes good and bad, `\\x`, `\\u` and `\\U` with too few, enough or too many hex digits (some out
+    of Unicode's range), octal escapes up to and past 255, multi-byte UTF-8, and a `\\` at the end."""
+    pieces = [b"a", b"Z", b" ", b"\r\n", b"\r", b"\n", "\u00e9".encode(), "\u2200".encode(), b"\\", b"\\n", b"\\t",
+              b"\\e", b"\\q", b"\\$", b"\\\"", b"\\x", b"\\u", b"\\U", b"\\0", b"\\3", b"\\7", b"\\8", b"{"]
+    hexes = b"0123456789abcdefABCDEFg"
+    out = bytearray()
+    for _ in range(c.draw(8)):
+        out += pieces[c.draw(len(pieces) - 1)]
+        for _ in range(c.draw(9) if c.draw(1) else 0):
+            out.append(hexes[c.draw(len(hexes) - 1)])
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -276,7 +291,7 @@ def gen_int(c):
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
-              "floatlit": gen_float_literal}
+              "floatlit": gen_float_literal, "esctext": gen_escape_text}
 
 
 def size(n):
@@ -315,6 +330,7 @@ CRATES = {
         "binary": "bazel-bin/crates/syntax/driver/syntax_driver_unproved",
         "ops": {
             "float": ["floatlit"],
+            "unescape": ["esctext"],
         },
     },
     "bigint": {
