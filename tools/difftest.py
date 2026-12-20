@@ -446,6 +446,20 @@ def gen_shift_count(c):
     return edgy_word(c)
 
 
+F64_EDGES = [0, 1 << 63, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000000,
+             0x7ff8000000000001, 0xfff8000000000002, 0x7ff0000000000001, 0xfff0000000000003, 0x7ff7ffffffffffff,
+             0x0000000000000001, 0x8000000000000001, 0x000fffffffffffff, 0x0010000000000000, 0x7fefffffffffffff,
+             0xffefffffffffffff, 0x3ff0000000000000, 0xbff0000000000000, 0x4000000000000000, 0x3fe0000000000000]
+
+
+def gen_f64_bits(c):
+    """A Float64's bits: zeros, infinities, quiet and signalling NaNs with payloads and either sign,
+    subnormals, the extremes, ±1, or any bits."""
+    if c.draw(1):
+        return F64_EDGES[c.draw(len(F64_EDGES) - 1)]
+    return c.draw(W - 1)
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -473,7 +487,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count}
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits}
 
 
 def size(n):
@@ -532,6 +546,11 @@ CRATES = {
         "driver": "//crates/base/driver:base_driver_unproved",
         "binary": "bazel-bin/crates/base/driver/base_driver_unproved",
         "ops": {
+            "fadd": ["f64bits", "f64bits"],
+            "fsub": ["f64bits", "f64bits"],
+            "fmul": ["f64bits", "f64bits"],
+            "fdiv": ["f64bits", "f64bits"],
+            "fneg": ["f64bits", "f64bits"],
             "iadd": ["word", "word"],
             "isub": ["word", "word"],
             "imul": ["word", "word"],
