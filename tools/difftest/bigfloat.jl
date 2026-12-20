@@ -31,6 +31,7 @@ end
 OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
+    "div" => two(/),
     "ldexp" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
         x = BigFloat(a; precision = Int(pa))
         show_float(under(() -> ldexp(x, Int(k)), p, m))

@@ -97,5 +97,8 @@ belongs to.
 - **A PR in a GitHub stack merges only through `gh stack merge`.**
 - **`gh stack submit` fails on a stale remote-tracking branch** ("stale info") of the same name as an
   old, deleted one: `git fetch --prune` first.
+- **Presubmit skips its Julia stages, with a warning, when `julia` isn't on the PATH** (it is in
+  `~/.juliaup/bin`, which a non-interactive shell may not have). It still says "Presubmit passed":
+  look for `skipped`.
 - **Never `git checkout FILE` to undo a planted bug:** it discards every uncommitted change in the
   file. Restore from a copy, and write planting scripts to restore in a `finally`.

@@ -18,12 +18,13 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `from_bigint(x, p, mode)` | `mp p (round_exact mode p (x < 0) (magnitude x) 0)`: Julia's `BigFloat(x, mode; precision = p)` |
 | `mul(other, p, mode)` | `specs.mul_value`, MPFR's `mpfr_mul`: NaN with a NaN or for `0 × ∞`; infinities and zeros take the signs' exclusive or; otherwise the exact product `m1·m2 × 2^(e1 - p1 + e2 - p2)` rounded. Julia's `*` under `setprecision(p)` and `setrounding(mode)`: the result has the given precision, not the operands'. |
 | `add(other, p, mode)`, `sub(other, p, mode)` | `specs.add_value`, MPFR's `mpfr_add` (`sub` adds `neg_big` of `other`): NaN with a NaN or for `∞ - ∞`; an infinity with an infinity; a zero's partner rounded to `p`; zeros of one sign keep it. Otherwise `specs.sum_value`: both operands at the lower exponent, added or subtracted by sign, and rounded; an exact zero is `-0` under `Down` and `+0` otherwise. Julia's `+` and `-` under `setprecision(p)` and `setrounding(mode)`. |
+| `div(other, p, mode)` | `specs.div_value`, MPFR's `mpfr_div`: NaN with a NaN, for `0/0` and `∞/∞`; an infinity for `∞/x` and `x/0`; a zero for `0/x` and `x/∞`; each signed by the signs' exclusive or. Otherwise `specs.ratio_value`: the quotient `p + 2 + width b` bits further, doubled, with a sticky bit for a remainder, rounded. Julia's `/` under `setprecision(p)` and `setrounding(mode)`. |
 | `negate()` | `neg_big`, exactly, at the same precision |
 | `ldexp(k, p, mode)` | `specs.ldexp_value`, MPFR's `mpfr_mul_2si`: `self × 2^k` rounded to `p` (exact unless it leaves the range). Julia's `ldexp`, which, like the other operations, rounds to the default precision. |
 | `precision()` | the value's precision |
 | `class()`, `is_negative()`, `mantissa()`, `exponent()` | the representation, for drivers and tests |
 
-Arithmetic (`/`, `sqrt` and `fma`), conversion to and from `Float64`,
+Arithmetic (`sqrt` and `fma`), conversion to and from `Float64`,
 and text are the next layers (#97).
 
 ## Semantics (`specs/Lib.antt`)
@@ -43,6 +44,12 @@ and text are the next layers (#97).
   `sticky-same`, `sticky-same-sub` and `round_value-shift`). So a sum costs `O(p + q)` bits whatever
   the exponents.
 
+- **Quotients.** A ratio isn't an integer, so `ratio_value` rounds MPFR's way: with `K = p + 2 +
+  width b`, the quotient `q` of `a·2^K / b` has at least `p + 2` bits, and the ratio lies strictly
+  between `2q` and `2q + 2` when the division isn't exact. Every point where rounding to `p` bits
+  changes is even there, so `2q + 1` rounds as the ratio does. `proofs/Round.antt`'s `ratio-exact`
+  checks that an exact division rounds as its quotient.
+
 ## Representation
 
 `BigFloat { precision, class, negative, mantissa, exponent }`, with the invariant
@@ -57,13 +64,16 @@ range. The model is `mp precision (specs.as_big class negative mantissa exponent
 - **Planted bugs:** six were refused (the exponent off by one, overflow's largest value, underflow's
   tie, `Up` and `Down` swapped, the width off by one, zero's sign), and nine in `add` and `sub` (the
   gap `T` two short, `<` for `≤` at the gap, both exact zeros' signs, the larger magnitude's sign, an
-  infinity's sign, a zero's partner's sign, the wrong operand's precision, `negate` keeping the sign).
+  infinity's sign, a zero's partner's sign, the wrong operand's precision, `negate` keeping the sign), and seven in `div` (the shift two short, no sticky bit, the sticky
+  bit reversed, the exponent off by one, `0/0` as a zero, `x/0`'s sign, `x/∞`'s sign).
 - **Julia:** `tools/difftest.py bigfloat` compares with MPFR: `from_bigint` through Julia's
   `BigFloat(a, mode; precision = p)` (20,000 cases, and every tie of small integers at precisions 1
   and 2 in each mode), and `mul` through `*` under `setprecision` and `setrounding` (20,000 cases); `ldexp`, `+` and `-` on operands
   `a × 2^k`, with `k` small, about a precision's width, near the range's edge or anywhere (43,000
   cases), and 295 chosen edges: far apart in each mode, exact cancellation, cancellation to a power
-  of two, sums that overflow, and differences at the bottom of the range.
+  of two, sums that overflow, and differences at the bottom of the range; `/` on the same operands (20,000 cases), and every
+  ratio of integers from -8 to 8 at precisions 1 to 4 in each mode, with quotients past the range
+  (5,830 cases).
 
 ## Pitfalls
 
