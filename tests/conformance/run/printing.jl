@@ -1,0 +1,10 @@
+# print and println of each M4 value.
+println(0)
+println(-1, 42, -9223372036854775808, 9223372036854775807)
+println(true, false)
+println(nothing)
+print(1)
+print(2, 3)
+println()
+println()
+print(true)
