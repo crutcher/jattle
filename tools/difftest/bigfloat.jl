@@ -59,6 +59,20 @@ OPS = Dict(
         abs(Int(m) - 1 - parse(Int, ex)) > 131072 && return :toolarge
         Symbol(replace(mant, "." => "") * ":" * string(parse(Int, ex)))
     end,
+    # Julia's string(x); toolarge past the crate's limits (#253): a precision past 2^16, a binary
+    # exponent or a decimal scale past 2^17.
+    "str" => (a, pa, k) -> pa < 1 ? :error : begin
+        x = scaled(a, pa, k)
+        if isfinite(x) && !iszero(x)
+            p = precision(x)
+            p > 65536 && return :toolarge
+            abs(exponent(x) + 1 - p) > 131072 && return :toolarge
+            m = 1 + ndigits(big(2)^p)
+            e = parse(Int, split(Base.MPFR.string_mpfr(x, "%Re"), 'e')[2])
+            abs(m - 1 - e) > 131072 && return :toolarge
+        end
+        Symbol(string(x))
+    end,
     "dec" => (a, e, p, m) -> p < 1 ? :error :
         show_float(parse(BigFloat, string(a) * "e" * string(e); precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))),
     "fromf64" => (w, p, m) -> p < 1 ? :error : show_float(BigFloat(reinterpret(Float64, UInt64(w)), MODES[Int(m) + 1]; precision = Int(p))),

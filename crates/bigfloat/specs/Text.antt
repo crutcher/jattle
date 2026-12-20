@@ -14,8 +14,9 @@ from RattleGenerated.Prelude use Option, Some, None
 from Rattle.nat.specs use round_up
 from Rattle.nat.types use NearestEven
 from native.List use get_or, length, take, drop
-from std.List use List, [], ◌∷◌
-from Rattle.bigfloat.specs use Mp, mp, Big, big_nan, big_inf, round_exact, decimal_value
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use replicate
+from Rattle.bigfloat.specs use Mp, mp, Big, big_nan, big_inf, big_zero, big_fin, round_exact, decimal_value
 from Rattle.bigfloat.types use Mode, ParseError, Invalid, TooLarge, Nul
 
 -- ---- Julia's trailing whitespace
@@ -244,3 +245,63 @@ scientific m num den =
     cond (out_of_range t scale_limit) None
       (cond (eqb d (10 ^ m)) (Some (record { digits = 10 ^ (m - 1); exponent = e +ℤ pos 1 }))
         (Some (record { digits = d; exponent = e })))
+
+-- ---- BigFloat to text: Julia's `string(x)`
+
+-- The decimal digits of `n`, as ASCII, the most significant first, by fuel.
+abbrev pub digits_f : ℕ → ℕ → List ℕ
+digits_f zero n = (48 + n % 10) ∷ []
+digits_f (suc f) n = cond (ltb n 10) ((48 + n) ∷ []) (digits_f f (n / 10) ++ ((48 + n % 10) ∷ []))
+
+abbrev pub digits_of : ℕ → List ℕ
+digits_of n = digits_f n n
+
+-- An integer in decimal, with a `-` when it is negative.
+abbrev pub int_text : ℤ → List ℕ
+int_text e = cond (ltb_ℤ e (pos 0)) (45 ∷ digits_of (magnitude e)) (digits_of (magnitude e))
+
+-- How many of the first `n` digits are left once trailing zeros are stripped, keeping the first: by
+-- fuel.
+abbrev pub kept_f : ℕ → List ℕ → ℕ → ℕ
+kept_f zero _ n = n
+kept_f (suc f) l n = cond (ltb 1 n && eqb (at l (n - 1)) 48) (kept_f f l (n - 1)) n
+
+abbrev pub kept : List ℕ → ℕ
+kept l = kept_f (length l) l (length l)
+
+-- Julia's `_prettify_bigfloat` of MPFR's `d.ddd…e±X`, given the digits `ds` (the first is the integer
+-- digit) and the exponent `e`: trailing zeros stripped, with "0" for an empty fraction; written plain
+-- when -5 < e < 6, and as `d.ddd` `e` `X` otherwise.
+abbrev pub pretty : List ℕ → ℤ → List ℕ
+pretty ds e =
+    let int = take 1 ds in
+    let f0 = drop 1 (take (kept ds) ds) in
+    let f = cond (eqb (length f0) 0) (48 ∷ []) f0 in
+    let x = magnitude e in
+    cond (ltb_ℤ (neg_ℤ (pos 5)) e && ltb_ℤ e (pos 6))
+      (cond (ltb_ℤ e (pos 0))
+        (48 ∷ 46 ∷ replicate (x - 1) 48 ++ int ++ cond (eqb (length f0) 0) [] f)
+        (cond (eqb x 0) (int ++ (46 ∷ f))
+          (cond (ltb x (length f)) (int ++ take x f ++ (46 ∷ drop x f))
+            (int ++ f ++ replicate (x - length f) 48 ++ (46 ∷ 48 ∷ [])))))
+      (int ++ (46 ∷ f) ++ (101 ∷ int_text e))
+
+-- Past these the text isn't computed (#253): a precision past 2^16, or a binary exponent past 2^17.
+abbrev pub text_limit : ℕ
+text_limit = 2 ^ 16
+
+abbrev pub text_digits : Bool → Option Decimal → Option (List ℕ)
+text_digits _ None = None
+text_digits s (Some d) = Some (cond s (45 ∷ []) [] ++ pretty (digits_of (Decimal.digits d)) (Decimal.exponent d))
+
+-- Julia's `string(x)` for a BigFloat of precision `p` (to nearest, whatever the rounding mode):
+-- `NaN`, `Inf`, `-Inf`, `0.0`, `-0.0`, or the `sig_digits p` digits written by `pretty`. `None` past
+-- the limits.
+abbrev pub text_of : ℕ → Big → Option (List ℕ)
+text_of _ big_nan = Some (78 ∷ 97 ∷ 78 ∷ [])
+text_of _ (big_inf s) = Some (cond s (45 ∷ 73 ∷ 110 ∷ 102 ∷ []) (73 ∷ 110 ∷ 102 ∷ []))
+text_of _ (big_zero s) = Some (cond s (45 ∷ 48 ∷ 46 ∷ 48 ∷ []) (48 ∷ 46 ∷ 48 ∷ []))
+text_of p (big_fin s m e) =
+    let k = e -ℤ pos p in
+    cond (ltb text_limit p || out_of_range k scale_limit) None
+      (text_digits s (scientific (sig_digits p) (m * 2 ^ positive_part k) (2 ^ negative_part k)))

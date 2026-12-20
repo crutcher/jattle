@@ -258,6 +258,7 @@ CRATES = {
             "dec": ["int", "decexp", "precision", "bfmode"],
             "parse": ["floattext", "precision", "bfmode"],
             "sci": ["int", "precision", "bfexp", "precision"],
+            "str": ["int", "precision", "bfexp"],
             "tof64": ["int", "precision", "bfexp", "bfmode"],
             "fma": ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
         },
