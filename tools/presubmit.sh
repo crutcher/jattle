@@ -81,6 +81,10 @@ if [ $build = yes ]; then
   bazel test //...
 fi
 
+step "The tools' own tests pass"
+python3 -m unittest discover -s tools -p '*_test.py' 2>&1 | tail -3
+python3 -m unittest discover -s tools -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"
+
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
   for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do

@@ -5,11 +5,18 @@ and through Julia, and the results must agree.
     tools/difftest.py nat                       the regressions, then 1000 generated cases, seed 1
     tools/difftest.py nat --fuzz 20000 --seed 7
     tools/difftest.py nat --only mul            only some operations
+    tools/difftest.py nat --replay '3 1 0 2'    one case, from its stream of choices
     tools/difftest.py nat --save                keep each shrunk failure as a regression
 
 Each crate has a driver (a Rattle binary that reads `op a b ...` lines with operands in hex), and an
 operation table for Julia, `tools/difftest/CRATE.jl`. The regressions in tests/difftest/CRATE/regressions.txt
-run every time. A failure is shrunk to a smaller case that still fails, and printed with its seed.
+run every time.
+
+Cases are made as `crates/check` makes them (docs/design/testing.md): generators draw from a stream of
+choices, and the stream is the case. A failure is shrunk by shrinking its stream, so no kind of operand
+needs a shrinker of its own, and a shrunk case is always one the generators can make. A failure is
+printed as its operation line and its stream, which `--replay` runs again. Regressions are kept as
+operation lines, which stay the same when a generator changes and a stream would mean something else.
 """
 
 import argparse
@@ -19,7 +26,6 @@ import random
 import subprocess
 import sys
 import threading
-import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 JULIA = os.environ.get("JULIA", "julia")
@@ -27,57 +33,77 @@ JULIA = os.environ.get("JULIA", "julia")
 W = 1 << 64
 
 
+# ---- Choices
+
+class Choices:
+    """The stream of choices of one case: drawn at random, or replayed from a stream given. A replayed
+    draw takes the next choice, made no larger than its bound, and past the end it gives 0."""
+
+    LIMIT = 8192
+
+    def __init__(self, given=None, rng=None):
+        self.given = given
+        self.rng = rng
+        self.made = []
+
+    def draw(self, top):
+        """A number from 0 to `top`."""
+        i = len(self.made)
+        if i >= self.LIMIT:
+            value = 0
+        elif self.given is not None:
+            value = min(self.given[i], top) if i < len(self.given) else 0
+        else:
+            value = self.rng.randint(0, top)
+        self.made.append(value)
+        return value
+
+
+def more(c, average):
+    """Whether a sequence goes on. A 0 ends it, so a sequence shrinks by deleting elements."""
+    return c.draw(average) != 0
+
+
+# Edge values of a word, the simplest first. The same as crates/check's.
+EDGES = [0, 1, 2, W - 1, 1 << 63, (1 << 63) - 1, 1 << 32, (1 << 32) - 1, W - 2, 10]
+
+
+def edgy_word(c):
+    """Any word, an edge value about half the time."""
+    pick = c.draw(19)
+    if pick < len(EDGES):
+        return EDGES[pick]
+    return c.draw(W - 1)
+
+
 # ---- Operands
 
-def gen_nat(rng):
-    """A natural, biased to the edges of limbs."""
-    kind = rng.random()
-    if kind < 0.1:
-        return rng.choice([0, 1, 2, W - 1, W, W + 1, W * W - 1, W * W])
-    if kind < 0.2:
-        k = rng.randint(1, 6)
-        return rng.choice([W ** k - 1, W ** k, W ** k + 1, 1 << rng.randint(0, 64 * k)])
-    k = rng.choice([1, 1, 2, 2, 3, 4, 5, 8, rng.randint(1, 40)])
-    n = 0
-    for _ in range(k):
-        n = n * W + rng.choice([0, 1, W - 1, 1 << 63, rng.getrandbits(64), rng.getrandbits(64), rng.getrandbits(64)])
+def gen_nat(c):
+    """A natural of a few limbs, or now and then of many, each limb an edge value about half the time."""
+    average = 20 if c.draw(7) == 7 else 3
+    n, k = 0, 0
+    while k < 64 and more(c, average):
+        n += edgy_word(c) << (64 * k)
+        k += 1
     return n
 
 
-def gen_word(rng):
-    return rng.choice([0, 1, 2, 10, W - 1, 1 << 63, rng.getrandbits(64), rng.getrandbits(rng.randint(1, 64))])
+def gen_word(c):
+    return edgy_word(c)
 
 
-def gen_shift(rng):
-    """A shift or bit index: near the edges of limbs, or small."""
-    if rng.random() < 0.5:
-        return max(0, 64 * rng.randint(0, 5) + rng.choice([-1, 0, 1]))
-    return rng.randint(0, 400)
+def gen_shift(c):
+    """A shift or a bit index: small, or near the edge of a limb."""
+    if c.draw(1) == 0:
+        return c.draw(400)
+    return max(0, 64 * c.draw(5) + c.draw(2) - 1)
 
 
 GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift}
 
 
-def shrinks(n, kind):
-    """Smaller operands to try in place of `n`: fewer limbs first, then limbs zeroed or made 1, then fewer bits."""
-    out = [0, 1]
-    k = (n.bit_length() + 63) // 64
-    limbs = [(n >> (64 * i)) % W for i in range(k)]
-    if k > 1:
-        out.append(n % W ** (k - 1))  # drop the top limb
-        out.append(n >> 64)  # drop the bottom limb
-    for i, limb in enumerate(limbs):
-        if limb > 1:
-            out.append(n - (limb - 1) * W ** i)  # this limb to 1
-        if limb:
-            out.append(n - limb * W ** i)  # this limb to 0
-    if k <= 2:
-        out += [n >> 1, n >> 8, n & (n - 1) if n else 0]  # fewer bits, or the lowest set bit cleared
-    return [m for m in dict.fromkeys(out) if 0 <= m < n]
-
-
-def size(case):
-    return (sum(a.bit_length() for a in case[1]), case[1])
+def size(n):
+    return n.bit_length()
 
 
 # ---- Crates
@@ -107,15 +133,33 @@ CRATES = {
             "divsmall": ["nat", "word"],
             "remsmall": ["nat", "word"],
         },
-        # Cases worth more than their share: operands that are equal, or one apart.
-        "tweak": lambda rng, op, args: [args[0]] * 2 if op in ("sub", "lt", "eq", "and", "or", "xor", "andnot") and rng.random() < 0.2 else args,
+        # Operations whose second operand is worth making equal to the first now and then.
+        "same": {"sub", "lt", "eq", "and", "or", "xor", "andnot"},
     },
 }
+
+
+def make_case(spec, ops, c):
+    """The case that choices `c` make: an operation and its operands."""
+    op = ops[c.draw(len(ops) - 1)]
+    kinds = spec["ops"][op]
+    args = [GENERATORS[kinds[0]](c)]
+    if len(kinds) == 2 and op in spec.get("same", ()) and c.draw(4) == 4:
+        args.append(args[0])
+    else:
+        args += [GENERATORS[kind](c) for kind in kinds[1:]]
+    return (op, args)
 
 
 def line(op, args):
     return " ".join([op] + [format(a, "x") for a in args])
 
+
+def show_stream(stream):
+    return " ".join(format(v, "x") for v in stream)
+
+
+# ---- Running
 
 def run_driver(crate, lines):
     binary = ROOT / CRATES[crate]["binary"]
@@ -157,31 +201,55 @@ def run_julia(crate, lines):
 
 
 def compare(crate, cases):
-    """The cases on which the driver and Julia disagree, with both answers."""
+    """For each case, None if the driver and Julia agree, or else both answers."""
     lines = [line(op, args) for op, args in cases]
+    if not lines:
+        return []
     got, want = run_driver(crate, lines), run_julia(crate, lines)
     if len(got) != len(lines) or len(want) != len(lines):
         sys.exit(f"error: {len(lines)} cases gave {len(got)} answers from the driver and {len(want)} from Julia")
-    return [(case, g, w) for case, g, w in zip(cases, got, want) if g != w]
+    return [None if g == w else (g, w) for g, w in zip(got, want)]
 
 
-def shrink(crate, case):
-    """A smaller case that still fails, found greedily."""
-    op, args = case
-    kinds = CRATES[crate]["ops"][op]
-    for _ in range(500):
-        tries = []
-        for i, (a, kind) in enumerate(zip(args, kinds)):
-            for smaller in shrinks(a, kind):
-                tries.append((op, args[:i] + [smaller] + args[i + 1:]))
-        if not tries:
-            return (op, args)
-        failing = compare(crate, tries)
-        if not failing:
-            return (op, args)
-        op, args = min((f[0] for f in failing), key=size)
-    return (op, args)
+# ---- Shrinking on the stream
 
+def simpler(a, b):
+    """Whether stream `a` is simpler than `b`: shorter, or as long and smaller where they first differ."""
+    return (len(a), a) < (len(b), b)
+
+
+def candidates(stream):
+    """Streams a little simpler than `stream`: runs of choices deleted, and single choices made smaller,
+    with or without the choices after them."""
+    out = []
+    for run in (8, 4, 2, 1):
+        for at in range(len(stream) - run + 1):
+            out.append(stream[:at] + stream[at + run:])
+    for at, v in enumerate(stream):
+        for smaller in (0, 1, v >> 32, v >> 8, v >> 1, v - 1, v & (v - 1)):
+            if 0 <= smaller < v:
+                # A smaller choice often makes the next ones mean something else (an edge value in place
+                # of a word drawn at random), so also try it with them deleted.
+                for drop in (0, 1, 2):
+                    out.append(stream[:at] + [smaller] + stream[at + 1 + drop:])
+    return list(dict.fromkeys(tuple(s) for s in out))
+
+
+def shrink(make, fails, stream, rounds=200):
+    """The simplest failing stream that greedy steps reach from `stream`. `make` turns a stream into a
+    case and the stream it really used, and `fails` says which of a list of cases fail. Each round
+    tries every candidate in one batch, so a round is one run of the driver and one of the oracle."""
+    for _ in range(rounds):
+        tried = [make(list(s)) for s in candidates(stream)]
+        verdicts = fails([case for case, _ in tried])
+        better = [used for (_, used), bad in zip(tried, verdicts) if bad and simpler(used, stream)]
+        if not better:
+            break
+        stream = min(better, key=lambda s: (len(s), s))
+    return stream
+
+
+# ---- The command
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -189,15 +257,35 @@ def main():
     ap.add_argument("--fuzz", type=int, default=1000, help="how many cases to generate")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--only", nargs="*", help="only these operations")
+    ap.add_argument("--replay", help="run one case from its stream of choices, in hex")
     ap.add_argument("--save", action="store_true", help="keep shrunk failures as regressions")
     ap.add_argument("--no-build", action="store_true", help="use the driver as it was last built")
     args = ap.parse_args()
     spec = CRATES[args.crate]
+    ops = args.only or sorted(spec["ops"])
 
     if not args.no_build:
         built = subprocess.run(["bazel", "build", spec["driver"]], cwd=ROOT, capture_output=True, text=True)
         if built.returncode != 0:
             sys.exit(f"error: building {spec['driver']} failed:\n{built.stderr[-3000:]}")
+
+    def make(stream):
+        c = Choices(given=stream)
+        case = make_case(spec, ops, c)
+        return case, c.made
+
+    def fails(cases):
+        return [v is not None for v in compare(args.crate, cases)]
+
+    if args.replay is not None:
+        case, used = make([int(w, 16) for w in args.replay.split()])
+        verdict = compare(args.crate, [case])[0]
+        print(f"  {line(*case)}\n    stream: {show_stream(used)}")
+        if verdict:
+            print(f"    driver: {verdict[0]}\n    julia:  {verdict[1]}")
+            return 1
+        print("    agree")
+        return 0
 
     regressions = ROOT / f"tests/difftest/{args.crate}/regressions.txt"
     old = []
@@ -208,32 +296,34 @@ def main():
                 old.append((words[0], [int(w, 16) for w in words[1:]]))
 
     rng = random.Random(args.seed)
-    ops = args.only or sorted(spec["ops"])
     new = []
     for _ in range(args.fuzz):
-        op = rng.choice(ops)
-        operands = [GENERATORS[kind](rng) for kind in spec["ops"][op]]
-        new.append((op, spec.get("tweak", lambda r, o, a: a)(rng, op, operands)))
+        c = Choices(rng=rng)
+        new.append((make_case(spec, ops, c), c.made))
 
-    failures = compare(args.crate, old + new)
+    verdicts = compare(args.crate, old + [case for case, _ in new])
+    bad_old = [(case, v) for case, v in zip(old, verdicts[:len(old)]) if v]
+    bad_new = [(stream, v) for (_, stream), v in zip(new, verdicts[len(old):]) if v]
+    total = len(old) + len(new)
     print(f"{args.crate}: {len(old)} regressions and {len(new)} generated cases (seed {args.seed}): "
-          f"{len(old) + len(new) - len(failures)} agree, {len(failures)} differ")
-    if not failures:
-        return 0
+          f"{total - len(bad_old) - len(bad_new)} agree, {len(bad_old) + len(bad_new)} differ")
+    for case, (g, w) in bad_old[:5]:
+        print(f"  regression {line(*case)}\n    driver: {g}\n    julia:  {w}")
     seen = set()
-    for (case, got, want) in failures[:5]:
-        small = shrink(args.crate, case)
-        text = line(*small)
+    for stream, _ in bad_new[:5]:
+        small = shrink(make, fails, stream)
+        case, used = make(small)
+        text = line(*case)
         if text in seen:
             continue
         seen.add(text)
-        g, w = compare(args.crate, [small])[0][1:]
-        print(f"  {text}\n    driver: {g}\n    julia:  {w}")
+        g, w = compare(args.crate, [case])[0]
+        print(f"  {text}\n    stream: {show_stream(used)}\n    driver: {g}\n    julia:  {w}")
         if args.save:
             regressions.parent.mkdir(parents=True, exist_ok=True)
             with regressions.open("a") as f:
                 f.write(f"{text}  # seed {args.seed}\n")
-    return 1
+    return 1 if bad_old or bad_new else 0
 
 
 if __name__ == "__main__":
