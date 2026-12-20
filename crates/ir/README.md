@@ -19,7 +19,7 @@ locals; and atomic operands only. `IRCode` (Phi nodes, basic blocks, types) is a
 | `Target`, `Rhs` | An assignment's left side (a slot or a global) and its value (a call's, or an operand's). |
 | `Stmt` | `Call` (callee first), `Atom` (an operand read into SSA, as `%5 = x`), `Assign`, `Goto`, `GotoIfNot`, `Ret`, `Unreachable` (a `ReturnNode` with no value), `Newvar`, `Isdefined`. |
 | `CodeInfo` | `code`, `slotnames` (arguments first) and `nargs`. |
-| `well_formed(ci)` | Equal to `specs.well_formed`: the arguments among the slots; at least one statement; every slot in range; every jump to a statement; every `SSAValue` of an earlier statement that has a value (a call, an atom or `isdefined`) and dominates the use; every call with a callee; and the last statement a terminator (`goto`, `return` or `unreachable`), so control can't run off the end. |
+| `well_formed(ci)` | Equal to `specs.well_formed`: the arguments among the slots; at least one statement; every slot in range; every jump to a statement; every `SSAValue` of an earlier statement that has a value (a call, an atom or `isdefined`) and dominates the use; every argument (of a call, a branch, a return or an assignment) not a global of `Main`, which may be undefined and so is read by an `atom` statement of its own, as JuliaLowering's `is_valid_ir_argument` requires (#345; so an argument's read throws only for an undefined slot, as in Julia); every call with a callee; and the last statement a terminator (`goto`, `return` or `unreachable`), so control can't run off the end. |
 
 ## Dominance
 
@@ -41,14 +41,15 @@ M10.
 
 - **Proofs:** every function is proved equal to its spec. The checker's loop and the SSA bound
   past the code's end are proved in `proofs/Checks.antt`; dominance's passes, and the early stop, in
-  `proofs/Dominance.antt`; the rest by the tactic. Ten planted bugs were refused: an SSA use of its
+  `proofs/Dominance.antt`; the rest by the tactic. Thirteen planted bugs were refused (three for #345's argument rule): an SSA use of its
   own statement, a `goto` counted as having a value, a jump to statement 0, the terminator read from
   the first statement, a branch's second edge dropped, a `goto` spread to the next statement, the
   early stop inverted, the wrong mark read, the avoided statement marked; and a false `fixed`.
 - **Tests:** `src/tests.rt` (`bazel test //crates/ir:ir_test`) checks lowered code that is
   accepted, a branch and a loop among it, and ten ways to be out of range; and dominance: a value
   used where branches join, or after a loop that defines it, is refused, and on its own branch, or
-  before the loop, accepted.
+  before the loop, accepted; and a `Main` global read by its own statement accepted, but refused as an
+  argument, a return value, a condition or an assigned value.
 - **Not checked:** against Julia. The lowering difftest (#335) will be the first to compare shapes.
 
 ## Pitfalls
