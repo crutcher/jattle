@@ -53,6 +53,12 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
   (`--corpus`), on texts, and on random texts (`--fuzz`).
   [`tools/spec_tree.py`](../../tools/spec_tree.py) checks that Julia's own trees in the corpus are
   `well_formed` (312 of 312 at the split, #143). Both are run by hand, not by presubmit.
+- **Float literals against Julia:** [`tools/difftest.py`](../../tools/difftest.py) `syntax` runs
+  `validate::float_check` through [`driver`](driver) on literals biased to the edges of Float64's and
+  Float32's ranges, and compares each diagnostic with JuliaSyntax's
+  ([`tools/difftest/syntax.jl`](../../tools/difftest/syntax.jl)). Its regressions
+  (`tests/difftest/syntax/regressions.txt`) hold the ties and the two spec bugs it and a planted bug
+  found (#272). Presubmit runs it when this crate or the difftest tools change.
 - **Conformance:** [`tests/conformance/parser/check`](../../tests/conformance/parser/check) matches
   the parser's green tree with Julia's `.green` for each of the 312 files of
   `tests/conformance/parse`. 304 agree; the other 8 are in
@@ -63,7 +69,8 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
   `rattle_test` of its own.
 - **Not proved:** that `parse_all`'s tree is `well_formed`. [docs/SPEC.md](../../docs/SPEC.md)
   states it as the goal, and #21 tracks the proof (#108: deep nesting breaks it as stated); no
-  theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.py` bear on it. `validate` has no Rattle code (#92). No mutation run is recorded.
+  theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.py` bear on it. Of
+  `validate`, only `float_check` has Rattle code so far (#92). No mutation run is recorded.
 
 ## Pitfalls
 

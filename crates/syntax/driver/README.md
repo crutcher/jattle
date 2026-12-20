@@ -1,0 +1,42 @@
+# syntax_driver_unproved: syntax's checks, a line at a time
+
+Runs [`syntax`](..)'s checks on lines of standard input, for the differential test against
+JuliaSyntax ([`tools/difftest.py`](../../../tools/difftest.py) `syntax`). The checks are proved; this
+driver is unproved because it only reads and writes, through
+[`driver_unproved`](../../../tests/driver)'s IO helpers.
+
+## Running it
+
+```sh
+bazel build //crates/syntax/driver:syntax_driver_unproved
+printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd -p) \
+  | bazel-bin/crates/syntax/driver/syntax_driver_unproved
+# warning underflow to zero in floating point literal
+# error overflow in floating point literal
+```
+
+- **Input:** one operation a line, with a text as its bytes in hex, the most significant first.
+  - `float t`: lexes `t` with `lexer::tokenize`. If it is one `Float` or `Float32` token, the
+    answer is `validate::float_check`'s, with a Float32 for `Float32`.
+- **Output:** one line for each operation: `none`, or the diagnostic as `warning MESSAGE` or
+  `error MESSAGE`. `notfloat` when the text isn't one float literal, and `unknown` for an operation
+  it doesn't know.
+- **A line of fewer than two words gives no output line,** so the answers no longer line up with the
+  input; `difftest.py` stops when the counts differ.
+- **Exit code:** 1 if reading or writing fails, and 0 otherwise.
+
+## How it is checked
+
+- **Unproved,** and not tested on its own: only through the differential test.
+- **The differential test:** `tools/difftest.py syntax` builds the driver, runs its regressions
+  ([`tests/difftest/syntax/regressions.txt`](../../../tests/difftest/syntax/regressions.txt)) and
+  generated literals through it and through Julia's oracle
+  ([`tools/difftest/oracle.jl`](../../../tools/difftest/oracle.jl), with
+  [`tools/difftest/syntax.jl`](../../../tools/difftest/syntax.jl)), and reports each difference,
+  shrunk. The oracle reads a literal's kind from JuliaSyntax's raw lexer (`JuliaSyntax.Tokenize`):
+  `JuliaSyntax.tokenize` validates too, and an overflowing literal then has an error kind.
+- **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
+  `crates/syntax/` or `tools/difftest*` changes. Both are skipped, with a warning, when Julia 1.13.5
+  isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
+- **The operation tables:** `tools/difftest_test.py` checks that the operations this driver names
+  are those of `difftest.py` and of `syntax.jl`.
