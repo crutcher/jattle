@@ -26,6 +26,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | `literal` | Numeric literals' exact values: `scaled` (a float as `m × base^±e`), `int_literal`, and `literal_values`, one per node. |
 | `validate` | `validate_tokens` (#92): each leaf's check (`leaf_check`: float ranges by `float_check` on exact values, escapes, error tokens' messages), the walk (`check`) and the stable sort of the diagnostics (`sort_by_first`). |
 | `messages` | `token_error`: the message of each error token kind, with Julia's `repr` of the character (`repr_char`) or invalid bytes (`repr_invalid`) it names. For `validate_tokens` (#92). |
+| `shape` | `well_formed`: whether nodes in postorder are one tree over the source (`specs/Tree.antt`). Proved equal to the spec; the difftest runs it on every parse (#21). |
 | `escapes` | `unescape`: the escapes of character and string literals (`unescape_range`), as the bytes they stand for and a diagnostic for each bad one. For `validate_tokens` (#92) and literal values (#70). |
 
 ## Specs
@@ -42,7 +43,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 
 [`lemmas/`](lemmas) (`Classes`, generated, and `Model`) is what other crates may import.
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
-`validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`) and the pass (`Pass.antt`).
+`validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`).
 
 ## How it is checked
 

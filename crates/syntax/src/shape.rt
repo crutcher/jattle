@@ -1,0 +1,85 @@
+//! Whether a list of nodes in postorder is exactly one tree over the source (`specs/Tree.antt`'s
+//! `well_formed`): each leaf has no descendants, and each inner node's descendants are whole trees
+//! just before it, whose spans add up to its own. A checker for #21's claim, run on parses by the
+//! syntax difftest until the claim is proved.
+
+use crate::tree::Node;
+use core::marker::Model;
+
+ghost { use Rattle.syntax.specs.Tree as t };
+ghost { from Prim.Native.Nat use suc };
+ghost { from std.List use reverse };
+ghost { from std.Option use some, none };
+
+/// A tree read so far: its span in bytes, and how many nodes it has besides its root, `more`
+/// (`t.Read`, whose size is `more + 1`, which can't overflow here).
+#[derive(Clone, Copy)]
+pub struct Read {
+    pub span: usize,
+    pub more: usize,
+}
+
+impl Model for Read {
+    ghost Value = { t.Read };
+    ghost Read = { λ span more. record { span = span; size = suc more } };
+}
+
+/// Takes trees off the top of the stack that have `count` nodes and `room` bytes between them
+/// (`t.take_trees`, with the stack's top at the end). False if they don't.
+fn take_trees(count: usize, room: usize, stack: &mut Vec<Read>) -> bool
+    ensures fits { result ≡ true → some (reverse stack.new) ≡ t.take_trees count count room (reverse stack.old) }
+    ensures misfit { result ≡ false → none ≡ t.take_trees count count room (reverse stack.old) }
+{
+    let mut c = count;
+    let mut r = room;
+    // The spec's fuel: one less each tree taken.
+    let mut fuel = count;
+    while c > 0 {
+        if fuel == 0 {
+            return false;
+        }
+        let top = match stack.pop() {
+            Some(x) => x,
+            None => return false,
+        };
+        if (top.more >= c) | (top.span > r) {
+            return false;
+        }
+        c -= top.more + 1;
+        r -= top.span;
+        fuel -= 1;
+    }
+    r == 0
+}
+
+/// One node, read with the trees before it on the stack (`t.push`). False if it doesn't fit.
+fn push(n: &Node, stack: &mut Vec<Read>) -> bool
+    ensures fits { result ≡ true → some (reverse stack.new) ≡ t.push n.now (reverse stack.old) }
+    ensures misfit { result ≡ false → none ≡ t.push n.now (reverse stack.old) }
+{
+    if n.leaf {
+        if n.descendants != 0 {
+            return false;
+        }
+        stack.push(Read { span: n.span, more: 0 });
+        return true;
+    }
+    if !take_trees(n.descendants, n.span, stack) {
+        return false;
+    }
+    stack.push(Read { span: n.span, more: n.descendants });
+    true
+}
+
+/// Whether the nodes are one tree over a source of `length` bytes (`t.well_formed`).
+pub fn well_formed(nodes: &[Node], length: usize) -> bool
+    ensures { result ≡ t.well_formed nodes.now length }
+{
+    let mut stack: Vec<Read> = Vec::new();
+    for n in nodes {
+        if !push(n, &mut stack) {
+            return false;
+        }
+    }
+    (stack.len() == 1) && (stack[0].span == length)
+}

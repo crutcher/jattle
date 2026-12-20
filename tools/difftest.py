@@ -380,6 +380,23 @@ def gen_int_literal(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_any_text(c):
+    """Julia-shaped text for the tree's shape: brackets, blocks and keywords (balanced or not),
+    operators, calls, macros, comments, strings and characters, interpolation, and indented
+    triple-quoted strings, whose indentation the parser steals from their chunks."""
+    pieces = [b"(", b")", b"[", b"]", b"{", b"}", b",", b";", b"\n", b" ", b"x", b"1", b"2.5", b"begin", b"end", b"if",
+              b"elseif", b"else", b"function", b"f(x)", b"=", b"+", b"-", b"*", b"->", b".", b"..", b"...", b"'", b'"s"',
+              b'"""\n  a\n  b\n  """', b'"""\n\ta $x\n\t"""', b'```\n  c\n ```', b"@m", b"::", b"<:", b"where", b"for i in 1:2",
+              b"let", b"try", b"catch", b"do", b"import A.B", b"using", b"export", b"#c", b"#= c =#", b"$", b":", b"?", b"&&", b"||",
+              b"'a'", b"return", b"struct S", b"module M", b"quote", b"\\", b"x...", b".+", b"[1 2; 3 4]", b"(;)", b"a.b", b"`cmd`"]
+    out = bytearray()
+    for _ in range(1 + c.draw(15)):
+        out += pieces[c.draw(len(pieces) - 1)]
+        if c.draw(2) == 0:
+            out += b" "
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -407,7 +424,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal}
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text}
 
 
 def size(n):
@@ -452,6 +469,7 @@ CRATES = {
             "validate": ["source"],
             "int": ["intlit"],
             "scaled": ["floatlit"],
+            "wellformed": ["anytext"],
         },
     },
     "bigint": {
