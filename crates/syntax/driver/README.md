@@ -20,6 +20,8 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
     answer is `validate::float_check`'s, with a Float32 for `Float32`.
   - `unescape t`: `escapes::unescape` of all of `t`.
   - `reprchar t`, `reprinvalid t`: `messages::repr_char` and `messages::repr_invalid` of `t`.
+  - `wellformed t`: whether `parser::parse_all`'s tree of `t` is one tree over it
+    (`shape::well_formed`, #21).
   - `int t`: `literal::int_literal` of `t`, if it is one integer literal.
   - `scaled t`: `literal::scaled` of `t`, if it is one float literal.
   - `validate t`: `t` lexed, parsed and validated, by `validate::parse_validated`.
@@ -30,6 +32,8 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
     then each diagnostic as `first,last,message;`, counting bytes from 1 and `last` inclusive, as
     JuliaSyntax does.
   - `reprchar`, `reprinvalid`: the bytes of the `repr`, in hex.
+  - `wellformed`: `1` or `0`. The oracle always answers `1`: JuliaSyntax's trees are one tree by
+    construction, so this tests the parser's shape until #21 proves it.
   - `int`: the value in hex, the base, and how many digits, or `notint`.
   - `scaled`: the exact value as a reduced fraction `n/d`, both in hex, or `notfloat`. The oracle
     computes it from the text as a `Rational{BigInt}`, apart from the spec.

@@ -15,6 +15,8 @@ const OPS = Dict(
         JS.parse!(ps; rule = :atom)
         isempty(ps.diagnostics) ? :none : join(("$(d.level) $(d.message)" for d in ps.diagnostics), "; ")
     end,
+    # JuliaSyntax's trees are one tree over the source by construction (#21): the driver checks its own.
+    "wellformed" => t -> "1",
     # If t is one integer literal, its value (as JuliaSyntax parses it) in hex, its base and how many
     # digits it has, or `notint`.
     "int" => t -> begin
