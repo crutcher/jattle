@@ -8,7 +8,10 @@ use ast::to_expr;
 use base::values::Outcome;
 use core::marker::Model;
 use eval::eval::run;
+use syntax::classes::is_error;
+use syntax::parser::same_head;
 use syntax::stream::Diagnostic;
+use syntax::tree::{Head, Node};
 use syntax::validate::parse_validated;
 
 /// The parser's nesting bound (`specs.depth`).
@@ -47,6 +50,83 @@ fn has_error(found: &[Diagnostic]) -> bool
     false
 }
 
+/// Whether a node is an error (`specs.error_head`).
+fn error_head(h: Head) -> bool
+    ensures { result ≡ specs.error_head h }
+{
+    match h {
+        Head::Token(k) => is_error(k),
+        _ => {
+            same_head(h, Head::Error) | same_head(h, Head::ErrorInvalidEscapeSequence) | same_head(h, Head::ErrorNumericOverflow)
+                | same_head(h, Head::ErrorOverLongCharacter)
+        }
+    }
+}
+
+/// The postorder index of the first error node (`specs.first_error` from 0).
+fn first_error(nodes: &[Node]) -> Option<usize>
+    ensures { result ≡ specs.first_error nodes.now 0 }
+{
+    let mut i: usize = 0;
+    while i < nodes.len() {
+        if error_head(nodes[i].head) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the root's child that holds node `err` starts, walking back from the one ending at `start`
+/// (`specs.child_with`, with the nodes' count as fuel).
+fn child_with(nodes: &[Node], start: usize, err: usize) -> usize
+    ensures { result ≡ specs.child_with (length nodes.now) nodes.now start err }
+{
+    let mut f: usize = nodes.len();
+    let mut j: usize = start;
+    while f > 0 {
+        if j >= nodes.len() {
+            return 0;
+        }
+        let d = nodes[j].descendants;
+        let s = if d <= j { j - d } else { 0 };
+        if (s <= err) & (err <= j) {
+            return s;
+        }
+        if s == 0 {
+            return 0;
+        }
+        j = s - 1;
+        f -= 1;
+    }
+    0
+}
+
+/// The tree of the statements before the first error (`specs.before_error`).
+fn before_error(nodes: &[Node]) -> Option<Vec<Node>>
+    ensures { result ≡ specs.before_error nodes.now }
+{
+    if nodes.len() < 2 {
+        return None;
+    }
+    let Some(err) = first_error(nodes) else {
+        return None
+    };
+    let last = nodes.len() - 1;
+    let s = child_with(nodes, last - 1, err);
+    let mut kept: Vec<Node> = Vec::new();
+    let mut i: usize = 0;
+    while (i < s) & (i < nodes.len()) {
+        kept.push(nodes[i]);
+        i += 1;
+    }
+    let mut root = nodes[last];
+    root.descendants = s;
+    root.leaf = false;
+    kept.push(root);
+    Some(kept)
+}
+
 /// A source's ending, with what the program prints appended to `out` (`specs.interpret`).
 pub fn interpret(src: &[u8], out: &mut Vec<u8>) -> Ending
     ensures { result ≡ (specs.interpret src.now).0 }
@@ -57,7 +137,17 @@ pub fn interpret(src: &[u8], out: &mut Vec<u8>) -> Ending
     }
     let (nodes, found) = parse_validated(DEPTH, src);
     if has_error(&found) {
-        return Ending::SyntaxError;
+        // The statements before the first error run, as Julia's `include` runs them (#315).
+        return match before_error(&nodes) {
+            None => Ending::SyntaxError,
+            Some(kept) => match to_expr(src, &kept) {
+                None => Ending::SyntaxError,
+                Some(x) => match run(FUEL, &x, out) {
+                    Outcome::Ok(_) => Ending::SyntaxError,
+                    Outcome::Thrown(e) => Ending::Ran(Outcome::Thrown(e)),
+                },
+            },
+        };
     }
     match to_expr(src, &nodes) {
         None => Ending::SyntaxError,

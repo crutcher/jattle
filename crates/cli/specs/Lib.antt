@@ -1,12 +1,16 @@
 -- What the command line does with a source file (#291): parse it as JuliaSyntax's `parse!` does,
 -- build its `Expr`, and run it from no globals. Its output is `run`'s, and so is its outcome.
-from Prim.Native.Nat use ℕ, ◌^◌
-from native.Bool use leb
-from native.List use length
-from std.Bool use Bool, cond, true, false, not, ◌||◌
-from std.List use List, [], ◌∷◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌
+from native.Bool use leb, ltb, eqb
+from native.List use length, take, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from Rattle.base.specs use Outcome
+from Rattle.base.specs use Outcome, ok, thrown
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Error, ErrorInvalidEscapeSequence, ErrorNumericOverflow,
+    ErrorOverLongCharacter
+from Rattle.syntax.specs.Classes use same_head
+use Rattle.syntax.specs.Classes as cl
 from Rattle.syntax.types use stream-Diagnostic as Diagnostic, tree-Node as Node
 use Rattle.syntax.specs.Validate as v
 use Rattle.syntax.specs.Parse as p
@@ -46,8 +50,60 @@ finish none = (syntax_error, [])
 finish (some x) = (ran (e.run fuel x).0, (e.run fuel x).1)
 
 -- After the parse: a syntax error, or its `Expr` run.
+-- ---- A syntax error after statements that run (#315)
+--
+-- Julia's `include` runs the top-level statements before the first one that holds an error, then
+-- throws the `ParseError` (JuliaSyntax's `_core_parser_hook` truncates the toplevel there).
+
+-- Whether a node is an error: an error token's kind, or an error head (JuliaSyntax's `is_error`).
+abbrev pub error_head : Head → Bool
+error_head (HeadToken k) = cl.is_error k
+error_head h = same_head h Error || same_head h ErrorInvalidEscapeSequence || same_head h ErrorNumericOverflow
+  || same_head h ErrorOverLongCharacter
+
+-- The postorder index of the first error node, counting from `i`.
+abbrev pub first_error : List Node → ℕ → Option ℕ
+first_error [] i = none
+first_error (n ∷ rest) i = cond (error_head (Node.head n)) (some i) (first_error rest (i + 1))
+
+-- Walking back over the root's children from the one that ends at `j`: where the child whose subtree
+-- holds node `err` starts. 0 when none does, or fuel runs out.
+abbrev pub child_with : ℕ → List Node → ℕ → ℕ → ℕ
+child_with zero ns j err = 0
+child_with (suc f) ns j err = elim (get_elem? ns j) [
+  | none ↦ 0
+  | some n ↦
+      let s = j - Node.descendants n in
+      cond (leb s err && leb err j) s (cond (eqb s 0) 0 (child_with f ns (s - 1) err))
+]
+
+-- The tree of the statements before the first error: the root's children before the one that holds
+-- it, under the root (an inner node, as a toplevel is). None without an error node, or a root.
+abbrev pub before_error : List Node → Option (List Node)
+before_error ns = cond (ltb (length ns) 2) none
+  (elim (first_error ns 0) [
+    | none ↦ none
+    | some err ↦ elim (get_elem? ns (length ns - 1)) [
+        | none ↦ none
+        | some root ↦
+            let s = child_with (length ns) ns (length ns - 2) err in
+            some (take s ns ++ (record root { descendants = s; leaf = false } ∷ []))
+      ]
+  ])
+
+-- The statements before the error, run: an exception they throw, or else the syntax error, after what
+-- they print.
+unfoldable pub partial : Option a.Expr → Ending × List ℕ
+partial none = (syntax_error, [])
+partial (some x) = let q = e.run fuel x in (elim q.0 [ | ok v ↦ syntax_error | thrown z ↦ ran (thrown z) ], q.1)
+
+-- What a parse with an error gives: the statements before it run, if there is a tree of them.
+unfoldable pub salvage : List ℕ → Option (List Node) → Ending × List ℕ
+salvage src none = (syntax_error, [])
+salvage src (some ns) = partial (a.to_expr src ns)
+
 unfoldable pub after : List ℕ → List Node × List Diagnostic → Ending × List ℕ
-after src r = cond (has_error r.1) (syntax_error, []) (finish (a.to_expr src r.0))
+after src r = cond (has_error r.1) (salvage src (before_error r.0)) (finish (a.to_expr src r.0))
 
 -- A source's ending, and what it prints. 1152921504606846976 is 2^60.
 unfoldable pub interpret : List ℕ → Ending × List ℕ
