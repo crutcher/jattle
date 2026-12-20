@@ -37,6 +37,7 @@ OPS = Dict(
     "shl" => (a, k) -> a << Int(k),
     "lowbits" => (a, k) -> a & ((big(1) << Int(k)) - 1),
     "shr" => (a, k) -> a >> Int(k),
+    "tof64" => a -> reinterpret(UInt64, Float64(a)),
     "todigits" => (a, b) -> 2 <= b <= 62 ? string(a, base = Int(b)) : :error,
     "fromtext" => (t, b) -> !(2 <= b <= 62) ? :error :
         something(tryparse(BigInt, iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256)))), base = Int(b)), :none),
