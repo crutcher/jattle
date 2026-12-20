@@ -469,7 +469,12 @@ def gen_m4_expr(c):
                     kw = [b"x", b"y"][c.draw(1)] + b" = " + expr(depth - 1)
                     return b"(" + kw + b")" if c.draw(1) else kw
                 return expr(depth - 1)
-            return b"f(" + b", ".join(argument() for _ in range(c.draw(3))) + b")"
+            positional = b", ".join(argument() for _ in range(c.draw(3)))
+            if c.draw(4) == 0:
+                # Parameters after a `;` (#327): Julia's Expr has them second, `kw` inside.
+                params = b", ".join([b"x = " + expr(depth - 1), expr(depth - 1), b"y = " + expr(depth - 1)][:1 + c.draw(2)])
+                return b"f(" + positional + b"; " + params + b")"
+            return b"f(" + positional + b")"
         return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
 
     out = bytearray()
