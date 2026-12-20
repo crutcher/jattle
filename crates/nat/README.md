@@ -61,7 +61,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 - **Floats:** `to_f64()` is `of_int binary64 (pos self)`, RattleIeee's IEEE rounding of the integer:
   Julia's `Float64(n)`, nearest with ties to even, and `Inf` past the largest float.
   `to_f64_bits(negative)` gives the bit pattern with a sign, which `BigInt` uses; its contract is
-  `of_bits binary64 result ≡ round binary64 negative self 1`. `proofs/Ieee.antt` holds the proof:
+  `of_bits binary64 result ≡ round binary64 negative self 1`. `lemmas/Ieee.antt` holds the proof:
   RattleIeee's `round` of an integer is `round_to`'s `NearestEven` quotient, and each of the four
   cases (zero, fewer than 53 bits, more, and past the largest float) builds that float's pattern.
 
@@ -87,12 +87,18 @@ Every function is total and proved. A `requires` is the only way an operation ca
 | `Bits.antt` | Limbs as bits: a limb of a value, logic on limbs, counting ones |
 | `Digits.antt` | Digit lists and their values |
 | `Round.antt` | Rounding: `log2-unique`, `round-core`, and the cases that carry into a new bit |
-| `Ieee.antt` | IEEE's rounding (RattleIeee, with RattleSep's `size` lemmas) in `nat`'s terms: `round-int`, `odd-same`, `of_bits-normal`, and the four cases of `to_f64_bits` |
 | `Invariants.antt` | Each loop's invariant |
 | `Impls.antt` | The comparison traits' laws |
 | `Lib.antt` | The answers to the goals the default tactic leaves |
 
-General facts about `ℕ`, bits and lists go to [`facts`](../facts), not here. Search before proving
+`lemmas/` holds what other crates import, as `Rattle.nat.specs.Lemmas.*`:
+
+| File | What it proves |
+|---|---|
+| `Widths.antt` | `log2` and `width` fixed by their bounds (`log2-unique`, `width-of-bounds`, `width-bounds`), `width` as RattleIeee's `size` (`width-size`), `width-shift`, and `rounded-le` |
+| `Ieee.antt` | IEEE's rounding in `nat`'s terms: `round-int` (IEEE's `round` of an integer is `rounded NearestEven`'s quotient), `round-int-small`, and the four cases of an integer's float pattern (`float-zero`, `float-small`, `float-large`, `float-over`) |
+
+General facts about `ℕ`, bits, lists and binary64 go to [`facts`](../facts), not here. Search before proving
 one: `tools/lemmas.py`.
 
 ## How it is checked
