@@ -476,6 +476,19 @@ def gen_f64_whole(c):
     return struct.unpack("<Q", struct.pack("<d", v))[0]
 
 
+def gen_int_near(c):
+    """An Int64 word where floats stop being exact or Int64 ends: small, 2^53 and its neighbours, ±2^62,
+    ±2^63 and their neighbours; otherwise any edgy word."""
+    k = c.draw(2)
+    if k == 0:
+        v = c.draw(2000) - 1000
+    elif k == 1:
+        v = [2**53, 2**53 + 1, 2**53 - 1, -(2**53) - 1, 2**62, -(2**62), 2**63 - 1, -(2**63), -(2**63) + 1][c.draw(8)]
+    else:
+        return edgy_word(c)
+    return v % W
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -503,7 +516,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole}
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near}
 
 
 def size(n):
@@ -562,6 +575,9 @@ CRATES = {
         "driver": "//crates/base/driver:base_driver_unproved",
         "binary": "bazel-bin/crates/base/driver/base_driver_unproved",
         "ops": {
+            "iltf": ["intnear", "f64whole"],
+            "flti": ["f64whole", "intnear"],
+            "ieqf": ["intnear", "f64whole"],
             "feq": ["f64bits", "f64bits"],
             "flt": ["f64bits", "f64bits"],
             "fle": ["f64bits", "f64bits"],
