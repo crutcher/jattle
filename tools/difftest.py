@@ -104,6 +104,23 @@ def gen_exponent(c):
     return c.draw(20)
 
 
+# Julia's digits, and characters that aren't digits in any base. No space, sign or `_`, which Julia's
+# `parse` reads and `Nat::from_text` doesn't.
+TEXT_CHARS = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+NOT_DIGITS = b"!/:@[`{~"
+
+
+def gen_text(c):
+    """Text of up to 8 characters, mostly digits, as a number whose bytes are the text."""
+    out = bytearray()
+    for _ in range(c.draw(8)):
+        if c.draw(9) == 0:
+            out.append(NOT_DIGITS[c.draw(len(NOT_DIGITS) - 1)])
+        else:
+            out.append(TEXT_CHARS[c.draw(len(TEXT_CHARS) - 1)])
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_base(c):
     """A base for digits: a common one, or any from 2 to 62."""
     if c.draw(1) == 0:
@@ -129,7 +146,7 @@ def gen_int(c):
     return -n if negative else n
 
 
-GENERATORS = {"int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
+GENERATORS = {"text": gen_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode}
 
 
@@ -196,6 +213,7 @@ CRATES = {
             "round": ["nat", "precision", "mode"],
             "todigits": ["nat", "base"],
             "fromdigits": ["nat", "word"],
+            "fromtext": ["text", "base"],
             "pow": ["nat", "exponent"],
             "gcd": ["nat", "nat"],
             "div": ["nat", "nat"],
