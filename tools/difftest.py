@@ -575,6 +575,9 @@ CRATES = {
         "driver": "//crates/base/driver:base_driver_unproved",
         "binary": "bazel-bin/crates/base/driver/base_driver_unproved",
         "ops": {
+            "printi": ["intnear", "word"],
+            "printb": ["word", "word"],
+            "printn": ["word", "word"],
             "iltf": ["intnear", "f64whole"],
             "flti": ["f64whole", "intnear"],
             "ieqf": ["intnear", "f64whole"],
