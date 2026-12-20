@@ -77,7 +77,9 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 - **Not proved:** that `parse_all`'s tree is `well_formed`. [docs/SPEC.md](../../docs/SPEC.md)
   states it as the goal, and #21 tracks the proof (#108: deep nesting breaks it as stated); no
   theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.py` bear on it. Of
-  `validate_tokens` is proved, but nothing yet joins it to `parse_all` in one function (#22). No mutation run is recorded.
+  `parse_validated` (lex, parse, validate) is proved equal to the spec's whole pipeline: `fits`
+  carries `leaf_span s.out ≤ s.byte` through every stream function, so a parse's leaves fit in its
+  source (#277). No mutation run is recorded.
 
 ## Pitfalls
 

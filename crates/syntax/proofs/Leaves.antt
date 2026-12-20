@@ -1,0 +1,118 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Leaves ⦃this_target : ThisTarget⦄ where
+
+-- The leaves never take more bytes than the parser has read (#277): changing one node changes
+-- `leaf_span` by the difference of its leaf bytes, and `steal` moves bytes from one leaf to another.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.syntax.specs.Model as m
+from Rattle.syntax.crate.needs use
+    stream-reset_node-returns-clause-leaves-goal, parser-steal-returns-clause-leaves-goal,
+    parser-parse_all-returns-clause-leaves-goal, validate-parse_validated-parse_all-state-requires-goal
+from Rattle.lexer.specs.Lemmas.Lex use lex-total
+from Rattle.syntax.specs.Validate use leaf_span, leaf_bytes, checked_span, checked
+from Rattle.syntax.specs.Stream use Stream, modify, node_at, reset_at
+from Rattle.syntax.specs.Parse use stealable, widen, narrow
+from Rattle.syntax.types use tree-Node as Node, Token as HeadToken, Tombstone
+from Rattle.lexer.types use Whitespace
+from Rattle.syntax.specs.Stream use trivia_flag
+from native.List use get_elem?, set
+from std.List use List, [], ◌∷◌
+from std.Option use some, none
+from std.Bool use Bool, cond, true, false
+from RattleGenerated.Prelude use inl, inr
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+-- Changing the node at `i` changes the leaves' bytes by the difference of its own.
+pub modify-span : (f : Node → Node) (xs : List Node) (i : ℕ) {x : Node} → get_elem? xs i ≡ some x
+    → leaf_span (modify f i xs) + leaf_bytes x ≡ leaf_span xs + leaf_bytes (f x)
+modify-span f [] i found = absurd (grind (found))
+modify-span f (y ∷ ys) zero found = grind (found)
+modify-span f (y ∷ ys) (suc i) {x} found = grind (modify-span f ys i {x = x} (grind (found)))
+
+-- Changing the node at `i` leaves the others alone.
+pub modify-other : (f : Node → Node) (xs : List Node) (i j : ℕ) → ¬ (i ≡ j) → get_elem? (modify f i xs) j ≡ get_elem? xs j
+modify-other f [] i j ne = refl
+modify-other f (y ∷ ys) zero zero ne = absurd (ne refl)
+modify-other f (y ∷ ys) zero (suc j) ne = grind
+modify-other f (y ∷ ys) (suc i) zero ne = grind
+modify-other f (y ∷ ys) (suc i) (suc j) ne = grind (modify-other f ys i j (λ e. ne (ap suc e)))
+
+-- A node replaced by one with the same leaf bytes leaves the leaves' bytes as they were.
+pub set-keep : (xs : List Node) (i : ℕ) (x y : Node) → get_elem? xs i ≡ some y → leaf_bytes x ≡ leaf_bytes y
+    → leaf_span (set xs i x) ≡ leaf_span xs
+set-keep [] i x y found same = absurd (grind (found))
+set-keep (z ∷ zs) zero x y found same = grind (found, same)
+set-keep (z ∷ zs) (suc i) x y found same = grind (set-keep zs i x y (grind (found)) same)
+
+-- `steal` where it can: the empty first leaf gains `n` bytes, which the second gives.
+pub steal-core : (s : Stream) (at n : ℕ) (e : Bool) (a b : Node) → 1 ≤ at
+    → get_elem? (Stream.out s) (at - 1) ≡ some a → get_elem? (Stream.out s) at ≡ some b
+    → Node.leaf a ≡ true → Node.leaf b ≡ true → Node.span a ≡ 0 → n ≤ Node.span b
+    → leaf_span (Stream.out (narrow at n e (widen at n s))) ≡ leaf_span (Stream.out s)
+steal-core s at n e a b one fa fb la lb za nb =
+    let g = λ (m : Node). record m { span = n; head = HeadToken Whitespace; flags = trivia_flag } in
+    let h = λ (m : Node). record m { span = Node.span m - n; head = cond e Tombstone (Node.head m) } in
+    let out1 = modify g (at - 1) (Stream.out s) in
+    let first : leaf_span out1 + leaf_bytes a ≡ leaf_span (Stream.out s) + leaf_bytes (g a) = modify-span g (Stream.out s) (at - 1) fa in
+    let still : get_elem? out1 at ≡ some b =
+      modify-other g (Stream.out s) (at - 1) at (λ q. absurd (omega only (q, one))) ∙ fb in
+    let second : leaf_span (modify h at out1) + leaf_bytes b ≡ leaf_span out1 + leaf_bytes (h b) = modify-span h out1 at still in
+    let w1 : Stream.out (widen at n s) ≡ out1 = grind (one) in
+    let w2 : Stream.out (narrow at n e (widen at n s)) ≡ modify h at (Stream.out (widen at n s)) = grind in
+    grind (first, second, w1, w2, la, lb, za, nb)
+
+-- Where `steal` can, as `stealable` reads the two nodes.
+pub steal-leaves : (s : Stream) (at n : ℕ) (e : Bool) → stealable at n s ≡ true
+    → leaf_span (Stream.out (narrow at n e (widen at n s))) ≡ leaf_span (Stream.out s)
+steal-leaves s at n e ok =
+    elim (node_at at s) as (λ o. node_at at s ≡ o → leaf_span (Stream.out (narrow at n e (widen at n s))) ≡ leaf_span (Stream.out s)) [
+      | none ↦ λ e1. absurd (grind (ok, e1))
+      | some a ↦ λ e1.
+          elim (node_at (suc at) s) as (λ o. node_at (suc at) s ≡ o → leaf_span (Stream.out (narrow at n e (widen at n s))) ≡ leaf_span (Stream.out s)) [
+            | none ↦ λ e2. absurd (grind (ok, e1, e2))
+            | some b ↦ λ e2.
+                let one : 1 ≤ at = grind (e1) in
+                let fa : get_elem? (Stream.out s) (at - 1) ≡ some a = grind (e1, one) in
+                let fb : get_elem? (Stream.out s) at ≡ some b = grind (e2) in
+                let facts : (Node.leaf a ≡ true) × (Node.leaf b ≡ true) × (Node.span a ≡ 0) × (n ≤ Node.span b) = grind (ok, e1, e2) in
+                steal-core s at n e a b one fa fb facts.0 facts.1 facts.2 facts.3
+          ] refl
+    ] refl
+
+-- The leaves `validate` checks are some of the leaves.
+pub checked-le-leaf : (xs : List Node) → checked_span xs ≤ leaf_span xs
+checked-le-leaf [] = omega
+checked-le-leaf (x ∷ xs) = grind (checked-le-leaf xs)
+
+pub stream-reset_node-returns-clause-leaves {𝓁} : stream-reset_node-returns-clause-leaves-goal {𝓁}
+stream-reset_node-returns-clause-leaves known =
+    elim known.after-if-at-ge1.branch [
+      | inl way ↦
+          let old : way.deref_mut.result.old ≡ known.args.s.old.out = grind (way.deref_mut.ensures.before) in
+          let new : way.deref_mut.result.new ≡ way.borrow-deref_mut.new = grind (way.deref_mut.ensures.after) in
+          let y = way.element-value-2.value in
+          let at-old : get_elem? known.args.s.old.out (known.args.at - 1) ≡ some y = grind (way.element-value-2.is, old) in
+          let same-node : way.element-value.value ≡ y = grind (way.element-value.is, way.deref-n.ensures.value, at-old) in
+          let e = way.element-value.value in
+          let x : Node = record { head = way.match-head.h; flags = way.match-flags.f; span = Node.span e; descendants = Node.descendants e;
+                                  leaf = Node.leaf e; orig = Node.orig e } in
+          grind (way.end-value, old, new, way.s-out-is, known.end-s,
+            set-keep known.args.s.old.out (known.args.at - 1) x y at-old (grind (same-node)))
+      | inr way ↦ grind (way.s-out-is, known.end-s)
+    ]
+
+pub parser-steal-returns-clause-leaves {𝓁} : parser-steal-returns-clause-leaves-goal {𝓁}
+parser-steal-returns-clause-leaves known =
+    let s0 = m.model known.args.src.now known.args.tokens.now known.args.s.old in
+    let ok : stealable known.args.at known.args.n s0 ≡ true = grind (known.stealable.ensures.value, known.if-not-stealable.is) in
+    let core = steal-leaves s0 known.args.at known.args.n known.match-node_at_after.empty ok in
+    grind (core, known.widen.ensures.value, known.narrow.ensures.value, known.give-2.ensures.value)
+
+pub parser-parse_all-returns-clause-leaves {𝓁} : parser-parse_all-returns-clause-leaves-goal {𝓁}
+parser-parse_all-returns-clause-leaves known =
+    let after = known.parse_toplevel_from.ensures.fits in
+    grind (after, checked-le-leaf known.borrow-parse_toplevel_from.new.out)
+
+pub validate-parse_validated-parse_all-state-requires {𝓁} : validate-parse_validated-parse_all-state-requires-goal {𝓁}
+validate-parse_validated-parse_all-state-requires known =
+    grind (known.deref.ensures.value, known.tokenize-tokens.ensures.value, lex-total known.args.src.now)
