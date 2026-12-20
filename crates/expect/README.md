@@ -57,6 +57,32 @@ Each returns or ensures `M-Matcher.spec m actual`, so `if expect_that!(..) { .. 
 | `eq(x)`, `ne(x)` | a value equal to `x`, or not | `PartialEq`'s `eq a x`, or its `not` |
 | `lt(x)`, `le(x)`, `gt(x)`, `ge(x)` | a value less than `x`, and so on | `is_lt (partial_cmp a x)`, and so on |
 | `anything()` | every value | `true` |
+| `not(m)` | what `m` doesn't | `not` of `m`'s |
+| `all_of![a, b, ..]` | what each of them matches | `all_hold [a, b, ..]`: `a x && b x && ..` |
+| `any_of![a, b, ..]` | what one of them matches | `any_holds [a, b, ..]`: `a x \|\| b x \|\| ..` |
+
+## In a property of `check`
+
+A property says what it drew with `note!`, and states its checks with `verify_that!` into its `why`. A failure then reads as a test's does, after the values:
+
+```rattle
+impl Property for AddsBack {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = word(c, 0, 1000);
+        let b = word(c, 0, 1000);
+        note!(why, a, b);
+        verify_that!(why, (a + b) - b, eq(a)) && verify_that!(why, a + b, ge(a))
+    }
+}
+```
+
+```
+a = 0, b = 0
+crates/expect/src/tests.rt:341: verify_that!(sum.wrapping_sub(b), eq(a))
+  Expected: is equal to 0
+    Actual: 1,
+      which isn't equal to 0
+```
 
 ## Modules
 
@@ -64,8 +90,10 @@ Each returns or ensures `M-Matcher.spec m actual`, so `if expect_that!(..) { .. 
 |---|---|
 | `compare` | The comparisons: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `anything`. |
 | `matcher` | The `Matcher` trait. |
+| `combine` | The combinators: `not`, `all_of!`, `any_of!`. |
+| `list` | Internal: the list of matchers that `all_of!` and the container matchers hold. |
 | `show` | `Show`, which prints a value into a failure. Internal mechanics, but public, since users implement it. |
-| `run` | Internal: what the three macros call, and the one function that writes a failure. |
+| `run` | Internal: what the three checks and `note!` call, and the one function that writes a failure. |
 
 ## Writing a matcher
 
@@ -108,3 +136,5 @@ impl Matcher<u64> for Even {
 - **A matcher's text has no contract.** Test it, as `src/tests.rt` does.
 - **A failure's text has the check's line.** A test of that text takes the line with `let line = line!();` on the same line as the check.
 - **`eq(x)` needs `PartialEq` and `Show` on the value's type.** For a type with an equality of its own, such as a method `equal`, write a small matcher.
+- **`check`'s generators aren't total,** so in a `#![total]` crate a property's `holds` is `#[partial]`.
+- **`all_of!` and `any_of!` stop at the first part that decides,** as `&&` and `||` do. A part after it isn't run.

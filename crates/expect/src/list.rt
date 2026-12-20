@@ -1,0 +1,98 @@
+//! Internal: a list of matchers, which `all_of!`, `any_of!`, `elements_are!` and
+//! `unordered_elements_are!` share. Users never name it.
+//!
+//! Its ghost member `tests` is the list of the matchers' specs, and the outer matchers' specs are
+//! functions of that list (`all_hold`, `any_holds`). The macro `matcher_list!` builds one:
+//! `Cons { head: a, tail: Cons { head: b, tail: Nil } }`. Each method recurses down the list, so no loop needs an invariant, and each list has its own
+//! impl, so the recursion is over types and has no depth to bound.
+
+use crate::Matcher;
+use testkit::Text;
+
+/// The end of a list of matchers.
+#[derive(Clone, Copy)]
+pub struct Nil;
+
+/// A matcher, and the rest of the list.
+#[derive(Drop)]
+pub struct Cons<M, R> {
+    pub head: M,
+    pub tail: R,
+}
+
+/// A list of matchers of `T`.
+pub trait Matchers<T> {
+    /// The matchers' specs, in order.
+    ghost tests: { Self → List (T → Bool) };
+
+    /// Whether every matcher matches `actual`.
+    fn all(&self, actual: &T) -> bool
+        ensures { result ≡ specs.all_hold (tests self.now) actual.now };
+
+    /// Whether some matcher matches `actual`.
+    fn any(&self, actual: &T) -> bool
+        ensures { result ≡ specs.any_holds (tests self.now) actual.now };
+
+    /// The matchers' descriptions, with `joiner` between them. `first` says that none is written yet.
+    fn describe_joined(&self, positive: bool, joiner: &[u8], first: bool, out: &mut Text);
+
+    /// The explanation of the first matcher that doesn't match `actual`, if one doesn't.
+    fn explain_first_failure(&self, actual: &T, out: &mut Text);
+
+    /// Each matcher's explanation, with ", and " between them.
+    fn explain_each(&self, actual: &T, first: bool, out: &mut Text);
+}
+
+impl<T> Matchers<T> for Nil {
+    ghost tests = { λ _. [] };
+
+    fn all(&self, _actual: &T) -> bool {
+        true
+    }
+
+    fn any(&self, _actual: &T) -> bool {
+        false
+    }
+
+    fn describe_joined(&self, _positive: bool, _joiner: &[u8], _first: bool, _out: &mut Text) {}
+
+    fn explain_first_failure(&self, _actual: &T, _out: &mut Text) {}
+
+    fn explain_each(&self, _actual: &T, _first: bool, _out: &mut Text) {}
+}
+
+impl<T, M: Matcher<T>, R: Matchers<T>> Matchers<T> for Cons<M, R> {
+    ghost tests = { λ l. M-Matcher.spec l.head ∷ R-Matchers.tests l.tail };
+
+    fn all(&self, actual: &T) -> bool {
+        self.head.matches(actual) && self.tail.all(actual)
+    }
+
+    fn any(&self, actual: &T) -> bool {
+        self.head.matches(actual) || self.tail.any(actual)
+    }
+
+    fn describe_joined(&self, positive: bool, joiner: &[u8], first: bool, out: &mut Text) {
+        if !first {
+            out.push(joiner);
+        }
+        self.head.describe(positive, out);
+        self.tail.describe_joined(positive, joiner, false, out);
+    }
+
+    fn explain_first_failure(&self, actual: &T, out: &mut Text) {
+        if self.head.matches(actual) {
+            self.tail.explain_first_failure(actual, out);
+        } else {
+            self.head.explain(actual, out);
+        }
+    }
+
+    fn explain_each(&self, actual: &T, first: bool, out: &mut Text) {
+        if !first {
+            out.push(b", and ");
+        }
+        self.head.explain(actual, out);
+        self.tail.explain_each(actual, false, out);
+    }
+}

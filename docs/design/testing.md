@@ -69,6 +69,26 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
   - **`Seq`, what a container matcher sees:** the elements of a `Vec<T>`, a `&[T]`, a `String` or a `&str`, as a slice. So one matcher serves all of them, and text matchers are container matchers over bytes.
 - **What the library proves of itself:** it is memory safe; matching, describing and showing are total; and each matcher's result is its spec. The tests check the text, and a planted bug in each matcher fails the build or a test.
 
+### Recurring shapes in today's tests
+
+| Where | Shape | What it becomes |
+|---|---|---|
+| `nat/laws`, every property | Draw values, print each into `why` with a helper (`put`), then return a conjunction of `.equal(..)` tests. A failure says only which values were drawn. | `note!(why, a, b)` prints the drawn values through `Show`, and each check is `verify_that!(why, .., eq(..))`, so a failure says which law failed and both sides. |
+| `nat/laws` | One test that runs every property with one recorder and one config. | Left to `check` (#132). |
+| `check`'s tests | `falsify` gives `Option<(Vec<u64>, u64)>`, and the test asserts `matches!(found, Some(_))`, then the stream's length and each choice. | `assert_that!(found, some((elements_are![eq(1000)], anything())))`: a tuple of matchers matches a tuple (#52). |
+| `testkit`'s tests | Text is printed for a person to read, and nothing checks it. | `expect_that!(&mut recorder, text.bytes(), eq(b"..."))`, as `expect`'s own tests do. |
+| `syntax`'s tests | Bare `assert!`s on `bool`s, and a conformance test that compares token lines in Python. | Token matchers and `tokens_are!` (#53), tree matchers (#54). |
+| Tests of messages (`expect`'s own) | A text that should read exactly so, where the line number is part of it. | `let line = line!();` beside the check, and the expected text built with it. |
+
+So beside the generic matchers, the plan has these helpers:
+
+- **`note!(why, a, b)`** (#50) writes `a = ..., b = ...` into a property's `why`, through `Show`. It is how a property says what it drew. Its checks are then `verify_that!(why, ..) && verify_that!(why, ..)`, as `expect`'s test `a_property_checks_with_matchers` does with `check` itself.
+- **Tuples of matchers** (#52) match tuples, so a pair from a search or a generator needs no field matcher.
+- **A number equal to this one, with both printed** (#127) is just `eq`, once the number has `PartialEq` and `Show`. A type with an equality of its own, such as `Nat`'s `equal`, gets a small matcher of its own (the README says how).
+- **Token and tree matchers** (#53, #54) live with the tests of `syntax`, since they know its types. They are built on `elements_are!`'s list and its "first element that differs".
+
+Describing values (`Show`) and writing a failure (`run::failure`) each have one place.
+
 ## Order
 
 1. Find where a test can print, which is #49's first question, since it decides `testkit`'s report channel.

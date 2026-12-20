@@ -1,7 +1,8 @@
 //! The tests of the matchers: what they match, what a proof learns from them, and the text of a
 //! failure.
 
-use crate::{anything, eq, ge, gt, le, lt, ne, Matcher, Recorder, Show, Text};
+use crate::{anything, eq, ge, gt, le, lt, ne, not, Matcher, Recorder, Show, Text};
+use check::{check, falsify, word, Choices, Config, Property};
 
 /// Checks that `text` says `expected`. A failure shows both.
 #[partial]
@@ -266,6 +267,129 @@ fn expect_that_fails_the_test_at_its_end() -> u8
         return 0;
     }
     1
+}
+
+// ---- Combinators
+
+fn learns_not(x: u64) {
+    if not(eq(3)).matches(&x) {
+        prove! { x ≢ 3 };
+    }
+}
+
+fn learns_all_of(x: u64) {
+    if all_of![gt(2), lt(5), ne(3)].matches(&x) {
+        prove! { (2 < x) × (x < 5) × (x ≢ 3) };
+    }
+}
+
+fn learns_any_of(x: u64) {
+    if any_of![eq(1), eq(2)].matches(&x) {
+        prove! { (x ≡ 1) ⊎ (x ≡ 2) };
+    } else {
+        prove! { (x ≢ 1) × (x ≢ 2) };
+    }
+}
+
+#[test]
+fn proofs_see_through_combinators() {
+    learns_not(4);
+    learns_all_of(4);
+    learns_any_of(2);
+}
+
+#[test]
+fn combines() {
+    let x: u64 = 4;
+    assert!(not(eq(3)).matches(&x) && !not(eq(4)).matches(&x));
+    assert!(all_of![gt(2), lt(5)].matches(&x) && !all_of![gt(2), lt(4)].matches(&x));
+    assert!(any_of![eq(1), eq(4)].matches(&x) && !any_of![eq(1), eq(2)].matches(&x));
+    assert!(not(any_of![eq(1), eq(2)]).matches(&x));
+    assert!(all_of![anything()].matches(&x));
+}
+
+#[test]
+#[partial]
+fn combinators_say_which_part_failed() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let mut why = Text::new();
+    let x: u64 = 4;
+    let first = line!(); verify_that!(&mut why, x, all_of![gt(2), lt(4), ne(3)]);
+    let second = line!(); verify_that!(&mut why, x, any_of![eq(1), eq(2)]);
+    let third = line!(); verify_that!(&mut why, x, not(all_of![gt(2), lt(5)]));
+    let mut expected = at(first);
+    expected.push(b"verify_that!(x, all_of![gt(2), lt(4), ne(3)])\n  Expected: is greater than 2, and is less than 4, and isn't equal to 3\n    Actual: 4,\n      which isn't less than 4\n");
+    expected.push_text(&at(second));
+    expected.push(b"verify_that!(x, any_of![eq(1), eq(2)])\n  Expected: is equal to 1, or is equal to 2\n    Actual: 4,\n      which isn't equal to 1, and which isn't equal to 2\n");
+    expected.push_text(&at(third));
+    expected.push(b"verify_that!(x, not(all_of![gt(2), lt(5)]))\n  Expected: isn't greater than 2, or isn't less than 5\n    Actual: 4,\n      which is greater than 2, and is less than 5");
+    says(&mut recorder, &why, &expected);
+    recorder.finish()
+}
+
+// ---- A property of `check`, with its checks as matchers
+
+/// `a + b - b == a`, and `a + b >= a`, for small words. `broken` adds 1 too many.
+struct AddsBack {
+    broken: bool,
+}
+
+// The check is on one line with its line's number, which the test of its report needs.
+const BACK_LINE: u32 = line!(); fn adds_back(why: &mut Text, sum: u64, a: u64, b: u64) -> bool { verify_that!(why, sum.wrapping_sub(b), eq(a)) }
+
+impl Property for AddsBack {
+    #[partial]
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = word(c, 0, 1000);
+        let b = word(c, 0, 1000);
+        note!(why, a, b);
+        let sum = if self.broken { a + b + 1 } else { a + b };
+        adds_back(why, sum, a, b) && verify_that!(why, sum, ge(a))
+    }
+}
+
+#[test]
+#[partial]
+fn a_property_checks_with_matchers() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    check(b"adds_back", &AddsBack { broken: false }, Config::new(), &mut recorder);
+    let holds = match falsify(&AddsBack { broken: false }, Config::new()) {
+        Some(_) => false,
+        None => true,
+    };
+    expect_that!(&mut recorder, holds, eq(true));
+    // The broken one fails, and shrinks to a = 0 and b = 0, which its explanation gives.
+    let mut why = Text::new();
+    if let Some((stream, _)) = falsify(&AddsBack { broken: true }, Config::new()) {
+        let mut again = Choices::replaying(stream);
+        AddsBack { broken: true }.holds(&mut again, &mut why);
+    }
+    let mut expected = text(b"a = 0, b = 0\n");
+    expected.push_text(&at(BACK_LINE));
+    expected.push(b"verify_that!(sum.wrapping_sub(b), eq(a))\n  Expected: is equal to 0\n    Actual: 1,\n      which isn't equal to 0");
+    says(&mut recorder, &why, &expected);
+    recorder.finish()
+}
+
+#[test]
+#[partial]
+fn notes_values() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let mut why = Text::new();
+    let x: u64 = 3;
+    let name: &str = "y";
+    note!(&mut why, x, name, x + 1);
+    says(&mut recorder, &why, &text(b"x = 3, name = \"y\", x + 1 = 4"));
+    recorder.finish()
 }
 
 // ---- A matcher of a user's own: README.md's example
