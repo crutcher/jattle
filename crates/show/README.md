@@ -9,7 +9,8 @@ type can only be implemented in the type's crate or in this one.
 your crate defines the value's type.
 
 **Not for** Julia's own printing (`show`, `print` and `string` in M10), whose output is a language feature
-with its own spec, or for parsing.
+with its own spec, or for parsing. The one exception is Julia's digit alphabet (`digits`), which numbers'
+text in a base shares: `Nat` and `BigInt` write and read their digits through it.
 
 The testing libraries re-export it, so tests keep writing `testkit::Text` and `expect::Show`.
 
@@ -17,6 +18,7 @@ The testing libraries re-export it, so tests keep writing `testkit::Text` and `e
 
 | Module | What it holds |
 |---|---|
+| `digits` | Julia's digit alphabet for bases 2 to 62, proved: `digit_char(d, base)` writes a digit (`specs.digit_char`), and `digit_value(c, base)` reads one, or gives `None` (`specs.digit_value`). Up to base 36 a letter reads in either case. `specs/Lib.antt` proves that reading a written digit gives it back (`digit_value-char`). |
 | `text` | `Text`: `new`, `bytes`, `push`, `push_text`, `push_byte`, `push_decimal` and `push_hex` (for `u64`), and `report`. The free function `report(bytes)` writes bytes to standard error. |
 | `values` | `Show`, with `show` and `show_list`, and its implementations: integers (in decimal), `bool`, `char`, `&str` and `String` (quoted, with escapes), `Vec` and slices, `Option`, `Result`, and pairs and triples. `push_quoted` writes bytes between quotes, with escapes. |
 
@@ -44,8 +46,8 @@ them directly.
 
 ## How it is checked
 
-- **Proofs:** totality, for all but the three printing functions.
-- **Tests:** `crates/show/src/tests.rt` prints through `report`, and checks the exact bytes that `push_decimal`, `push_hex`, `push_quoted` and the wide integers' `Show` write. `expect`'s tests check `Show`'s output for each type, its escapes included. (`expect` can't be a test dependency here, since it depends on `show`, so these use `assert!` on bytes.)
+- **Proofs:** totality, for all but the two printing functions, and the digit alphabet's contracts and round trip.
+- **Tests:** `crates/show/src/tests.rt` prints through `report`, and checks the exact bytes that every `Show` implementation, `push_decimal`, `push_hex` and `push_quoted` write, each kind of escape included, and the whole digit alphabet in bases 36 and 62. A mutation run over the crate runs only these tests, so they have to cover it on their own. (`expect` can't be a test dependency here, since it depends on `show`, so these use `assert!` on bytes.)
 
 ## Pitfalls
 
