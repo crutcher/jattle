@@ -62,6 +62,17 @@ belongs to.
 
 ## Rattle code and contracts
 
+- **A NaN that `MaybeNan` arithmetic gives has no bits you may rely on.** Rattle's model forgets
+  them (`forget_nan_bits`), and `to_bits` of one may give any NaN. Julia's `===` and `reinterpret`
+  do see the bits (x86: `0/0` is `0xfff8…`), so `base::float64` checks for a NaN and makes the bits
+  itself. Plain `f64` operators also carry a proof goal that the result isn't NaN.
+- **`as` must be exact outside the dialect.** Round an integer to a float with
+  `f64::rounded_from(i64)`, cut a float to an integer with `core::num::casts::FloatCast::cast`
+  (saturating), and read a word as signed with `cast_signed`.
+- **When a float contract fights the tactic, state the spec in the operations the code uses**
+  (`to_int`: the range, then the cast rounding back to `x`), let the difftest show it is Julia's,
+  and file the proof that it equals the declarative form (#301).
+
 - **A cast out of range is a goal, not a wrap.** `w as i64` for `w ≥ 2^63` must be proved impossible.
   Build `i64::MIN` as `-MAX - 1`, and draw test values already in range.
 - **`x as f64` on an integer is defined only when it is exact** (`|x| ≤ 2^53`).
