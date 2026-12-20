@@ -512,11 +512,40 @@ def gen_int(c):
     return -n if negative else n
 
 
+EVAL_NAMES = 34
+
+
+def gen_builtin(c):
+    """A builtin of eval's driver, by its index in tools/difftest/eval.jl's NAMES."""
+    return c.draw(EVAL_NAMES - 1)
+
+
+def gen_arity(c):
+    """How many arguments a call has: two most often."""
+    return [0, 1, 1, 2, 2, 2, 3, 3][c.draw(7)]
+
+
+def gen_vtag(c):
+    """A value's type: an Int64 most often, then a Bool, then nothing."""
+    return [0, 0, 0, 1, 1, 2][c.draw(5)]
+
+
+def gen_vword(c):
+    """A value's word: small (divisors, shift counts, -1), near an edge, or any."""
+    k = c.draw(2)
+    if k == 0:
+        return (c.draw(140) - 70) % W
+    if k == 1:
+        return gen_int_near(c)
+    return edgy_word(c)
+
+
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near}
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near,
+              "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
 def size(n):
@@ -569,6 +598,13 @@ CRATES = {
         "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
         "ops": {
             "expr": ["m4expr"],
+        },
+    },
+    "eval": {
+        "driver": "//crates/eval/driver:eval_driver_unproved",
+        "binary": "bazel-bin/crates/eval/driver/eval_driver_unproved",
+        "ops": {
+            "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
         },
     },
     "base": {
