@@ -151,6 +151,22 @@ def gen_bfmode(c):
     return c.draw(4)
 
 
+def gen_bfexp(c):
+    """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
+    exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
+    negative = c.draw(1) == 1
+    k = c.draw(3)
+    if k == 0:
+        n = c.draw(8)
+    elif k == 1:
+        n = c.draw(700)
+    elif k == 2:
+        n = (1 << 62) - 400 + c.draw(800)
+    else:
+        n = c.draw(1 << 63 - 1)
+    return -n if negative else n
+
+
 def gen_int(c):
     """A signed integer: a sign, then a natural biased to limb edges."""
     negative = c.draw(1) == 1
@@ -159,7 +175,7 @@ def gen_int(c):
 
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
-              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode}
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp}
 
 
 def size(n):
@@ -175,6 +191,9 @@ CRATES = {
         "ops": {
             "frombig": ["int", "precision", "bfmode"],
             "mul": ["int", "precision", "int", "precision", "precision", "bfmode"],
+            "ldexp": ["int", "precision", "bfexp", "precision", "bfmode"],
+            "add": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+            "sub": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
         },
     },
     "bigint": {

@@ -17,10 +17,13 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `nan(p)`, `inf(p, negative)`, `zero(p, negative)` | `mp p big_nan`, `mp p (big_inf s)`, `mp p (big_zero s)` |
 | `from_bigint(x, p, mode)` | `mp p (round_exact mode p (x < 0) (magnitude x) 0)`: Julia's `BigFloat(x, mode; precision = p)` |
 | `mul(other, p, mode)` | `specs.mul_value`, MPFR's `mpfr_mul`: NaN with a NaN or for `0 × ∞`; infinities and zeros take the signs' exclusive or; otherwise the exact product `m1·m2 × 2^(e1 - p1 + e2 - p2)` rounded. Julia's `*` under `setprecision(p)` and `setrounding(mode)`: the result has the given precision, not the operands'. |
+| `add(other, p, mode)`, `sub(other, p, mode)` | `specs.add_value`, MPFR's `mpfr_add` (`sub` adds `neg_big` of `other`): NaN with a NaN or for `∞ - ∞`; an infinity with an infinity; a zero's partner rounded to `p`; zeros of one sign keep it. Otherwise `specs.sum_value`: both operands at the lower exponent, added or subtracted by sign, and rounded; an exact zero is `-0` under `Down` and `+0` otherwise. Julia's `+` and `-` under `setprecision(p)` and `setrounding(mode)`. |
+| `negate()` | `neg_big`, exactly, at the same precision |
+| `ldexp(k, p, mode)` | `specs.ldexp_value`, MPFR's `mpfr_mul_2si`: `self × 2^k` rounded to `p` (exact unless it leaves the range). Julia's `ldexp`, which, like the other operations, rounds to the default precision. |
 | `precision()` | the value's precision |
 | `class()`, `is_negative()`, `mantissa()`, `exponent()` | the representation, for drivers and tests |
 
-Arithmetic (`+` and `-`, then `/`, `sqrt` and `fma`), conversion to and from `Float64`,
+Arithmetic (`/`, `sqrt` and `fma`), conversion to and from `Float64`,
 and text are the next layers (#97).
 
 ## Semantics (`specs/Lib.antt`)
@@ -34,6 +37,12 @@ and text are the next layers (#97).
   - **Underflow** (the exact value below `2^(emin - 1)`): zero or the least value by the mode; to
     nearest, below `2^(emin - 2)`, and exactly it (a tie, 0 is even), go to zero (`specs.underflow`).
 
+- **Sums far apart.** When the exponents differ by more than `T = p + q + 2` (`q`, the smaller
+  operand's precision), `add` doesn't build the exact sum: it moves the smaller operand up to the gap
+  `T`, which rounds the same (`proofs/Round.antt`'s `far-sum` and `far-diff`, from `nat`'s
+  `sticky-same`, `sticky-same-sub` and `round_value-shift`). So a sum costs `O(p + q)` bits whatever
+  the exponents.
+
 ## Representation
 
 `BigFloat { precision, class, negative, mantissa, exponent }`, with the invariant
@@ -46,12 +55,19 @@ range. The model is `mp precision (specs.as_big class negative mantissa exponent
   (`overflowed`, `underflowed`, `is_power`, `normalized`), with `proofs/Round.antt` and `nat`'s
   exported `round_value-wide`.
 - **Planted bugs:** six were refused (the exponent off by one, overflow's largest value, underflow's
-  tie, `Up` and `Down` swapped, the width off by one, zero's sign).
+  tie, `Up` and `Down` swapped, the width off by one, zero's sign), and nine in `add` and `sub` (the
+  gap `T` two short, `<` for `≤` at the gap, both exact zeros' signs, the larger magnitude's sign, an
+  infinity's sign, a zero's partner's sign, the wrong operand's precision, `negate` keeping the sign).
 - **Julia:** `tools/difftest.py bigfloat` compares with MPFR: `from_bigint` through Julia's
   `BigFloat(a, mode; precision = p)` (20,000 cases, and every tie of small integers at precisions 1
-  and 2 in each mode), and `mul` through `*` under `setprecision` and `setrounding` (20,000 cases).
+  and 2 in each mode), and `mul` through `*` under `setprecision` and `setrounding` (20,000 cases); `ldexp`, `+` and `-` on operands
+  `a × 2^k`, with `k` small, about a precision's width, near the range's edge or anywhere (43,000
+  cases), and 295 chosen edges: far apart in each mode, exact cancellation, cancellation to a power
+  of two, sums that overflow, and differences at the bottom of the range.
 
 ## Pitfalls
 
 - **MPFR's exponent is `e` in `0.m × 2^e`;** Julia's `exponent(x)` is one less.
 - **Exponent sums need `i128`:** `emax + emax` overflows `i64`.
+- **Precisions are below `2^62`** (a requirement, and part of `Canonical`), so that `p + q + 2`
+  fits a shift; MPFR's own limit is far lower.

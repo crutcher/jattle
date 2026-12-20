@@ -18,7 +18,23 @@ end
 # `f` of the operands under precision `p` and mode `m`, as Julia's operators round.
 under(f, p, m) = setprecision(() -> setrounding(f, BigFloat, MODES[Int(m) + 1]), BigFloat, Int(p))
 
+# `a × 2^k` at precision `p`: `a` to nearest, then scaled (exactly, unless it leaves MPFR's range).
+scaled(a, p, k) = under(() -> ldexp(BigFloat(a; precision = Int(p)), Int(k)), p, 0)
+
+# `op` of two scaled operands, `a × 2^ka` and `b × 2^kb`.
+two(op) = (a, pa, ka, b, pb, kb, p, m) -> (pa < 1 || pb < 1 || p < 1) ? :error : begin
+    x = scaled(a, pa, ka)
+    y = scaled(b, pb, kb)
+    show_float(under(() -> op(x, y), p, m))
+end
+
 OPS = Dict(
+    "add" => two(+),
+    "sub" => two(-),
+    "ldexp" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = BigFloat(a; precision = Int(pa))
+        show_float(under(() -> ldexp(x, Int(k)), p, m))
+    end,
     "mul" => (a, pa, b, pb, p, m) -> (pa < 1 || pb < 1 || p < 1) ? :error : begin
         x = BigFloat(a; precision = Int(pa))
         y = BigFloat(b; precision = Int(pb))
