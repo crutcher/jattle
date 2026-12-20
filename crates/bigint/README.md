@@ -32,9 +32,10 @@ operation's contract is the mathematical function.
 | `from_i64`, `from_u64`, `from_i128`, `from_u128` | The integer itself (`pos x` for the unsigned ones) |
 | `to_i64`, `to_i128` | `specs.within lo hi self`: `Some self` if it fits the type, and `None` where Julia's `Int64(x)` would throw |
 | `to_u64`, `to_u128` | `specs.unsigned_within hi self`: `Some n` for `pos n` below `hi`, and `None` for a negative or larger integer |
+| `to_text(base)` | Julia's `string(x; base)`, bases 2 to 62: a `-` for a negative integer, then `Nat::to_text`'s digits. Its contract is that reading it back gives `self` (`specs.read_signed base result ≡ Some self`). |
+| `from_text(text, base)` | `specs.read_signed base text`: what Julia's `parse(BigInt, text; base)` reads, a `-` or `+` or neither, then one digit or more; `None` for anything else |
 
-The rest of the survey in docs/design/numbers.md is to come: conversions to and from `Float64`, and text in
-bases 2 to 62.
+The rest of the survey in docs/design/numbers.md is to come: conversions to and from `Float64`.
 
 ## Representation
 
@@ -51,6 +52,9 @@ or `neg_ℤ (pos magnitude)`.
 
 ## Pitfalls
 
+- **`from_text` reads `Int`'s grammar, not all of what Julia's `parse(BigInt, …)` takes.** Julia's also reads a
+  second sign and spaces, through GMP (`"--5"` is 5, and `"- -5"` too), which `Int`'s rejects. That looks like a
+  bug in Julia (#189).
 - **Division by zero is a precondition,** not an error value: Julia throws `DivideError` there, and the interpreter checks before it calls. `divrem` of `Nat` underneath rounds toward zero; `divide` steps the quotient's magnitude by one, and takes the remainder `|d| - r` to the other side, when the rounding is away from zero.
 
 - **`from_negated_nat(0)` is zero, not negative.** The invariant keeps zero's sign positive, and every constructor goes through it.
