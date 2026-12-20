@@ -1,0 +1,89 @@
+-- Julia's BigFloat, as MPFR defines it. A value is NaN, an infinity, a signed zero, or
+-- `± 0.m × 2^e`: a mantissa `m` of exactly `p` bits (`2^(p-1) ≤ m < 2^p`), and an exponent `e` in
+-- MPFR's range [emin, emax]. Every operation's result is its exact value, rounded by `round_exact`.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use Bool, false, true, cond, not, eqb, ltb, leb, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, eqb_ℤ
+from Rattle.nat.specs use width, round_value
+from Rattle.nat.types use Rounding
+from Rattle.nat.types use ToZero as MagToZero, AwayFromZero as MagAway, NearestEven as MagEven, NearestAway as MagNearAway
+from Rattle.bigfloat.types use Mode, Nearest, ToZero, FromZero, Up, Down, Class, Nan, Inf, Zero, Finite
+from std.Path use ◌≡◌
+
+-- A value, given its precision `p`.
+pub data Big : Type 0 where
+  big_nan : Big
+  big_inf : Bool → Big
+  big_zero : Bool → Big
+  -- The sign, the mantissa of `p` bits, and the exponent: `± m × 2^(e - p)`.
+  big_fin : Bool → ℕ → ℤ → Big
+
+-- A BigFloat: its precision and its value.
+pub data Mp : Type 0 where
+  mp : ℕ → Big → Mp
+
+-- MPFR's exponent range under Julia: ±(2^62 - 1).
+abbrev pub emax : ℤ
+emax = pos (2 ^ 62 - 1)
+
+abbrev pub emin : ℤ
+emin = neg_ℤ (pos (2 ^ 62 - 1))
+
+-- Julia's mode, as a rounding of the magnitude: `Down` rounds a negative number's magnitude up.
+abbrev pub magnitude_mode : Mode → Bool → Rounding
+magnitude_mode Nearest _ = MagEven
+magnitude_mode ToZero _ = MagToZero
+magnitude_mode FromZero _ = MagAway
+magnitude_mode Up negative = cond negative MagToZero MagAway
+magnitude_mode Down negative = cond negative MagAway MagToZero
+
+-- `r` with exactly `p` bits: shifted down if it is wider (`round_value` leaves zeros there), or up.
+abbrev pub to_width : ℕ → ℕ → ℕ
+to_width p r = cond (leb p (width r)) (r / 2 ^ (width r - p)) (r * 2 ^ (p - width r))
+
+-- Past emax: an infinity when the mode rounds away from zero, else the largest finite value.
+abbrev pub overflow : Rounding → ℕ → Bool → Big
+overflow MagToZero p s = big_fin s (2 ^ p - 1) emax
+overflow MagAway p s = big_inf s
+overflow MagEven p s = big_inf s
+overflow MagNearAway p s = big_inf s
+
+-- Below 2^(emin - 1), the least positive value. `e0` is the exact value's exponent (it lies in
+-- [2^(e0-1), 2^e0)), and `power` says whether it is exactly 2^(e0-1). To nearest, a value below
+-- 2^(emin - 2), or exactly it (a tie, and 0 is even), goes to zero.
+abbrev pub underflow : Rounding → ℕ → Bool → ℤ → Bool → Big
+underflow MagToZero p s _ _ = big_zero s
+underflow MagAway p s _ _ = big_fin s (2 ^ (p - 1)) emin
+underflow MagNearAway p s e0 power =
+    cond (ltb_ℤ e0 (emin -ℤ pos 1)) (big_zero s) (big_fin s (2 ^ (p - 1)) emin)
+underflow MagEven p s e0 power =
+    cond (ltb_ℤ e0 (emin -ℤ pos 1) || (eqb_ℤ e0 (emin -ℤ pos 1) && power)) (big_zero s) (big_fin s (2 ^ (p - 1)) emin)
+
+-- `± n × 2^k`, exactly, rounded to `p` bits by `mode`: what every operation gives.
+abbrev pub round_exact : Mode → ℕ → Bool → ℕ → ℤ → Big
+round_exact mode p s n k =
+    let rm = magnitude_mode mode s in
+    let r = round_value rm n p in
+    let e = pos (width r) +ℤ k in
+    let e0 = pos (width n) +ℤ k in
+    cond (eqb n 0) (big_zero s)
+      (cond (ltb_ℤ emax e) (overflow rm p s)
+        (cond (ltb_ℤ e0 emin) (underflow rm p s e0 (eqb n (2 ^ (width n - 1))))
+          (big_fin s (to_width p r) e)))
+
+-- A struct's fields as a value.
+abbrev pub as_big : Class → Bool → ℕ → ℤ → Big
+as_big Nan _ _ _ = big_nan
+as_big Inf s _ _ = big_inf s
+as_big Zero s _ _ = big_zero s
+as_big Finite s m e = big_fin s m e
+
+-- Each value has one form: a precision of at least 1, and a finite value's mantissa of exactly
+-- `p` bits and exponent in range.
+abbrev pub Canonical : ℕ → Class → ℕ → ℤ → Type 0
+Canonical p Finite m e = (1 ≤ p) × (2 ^ (p - 1) ≤ m) × (m < 2 ^ p) × (ltb_ℤ e emin ≡ false) × (ltb_ℤ emax e ≡ false)
+Canonical p _ m e = 1 ≤ p
+
+-- A BigFloat's precision.
+abbrev pub precision_of : Mp → ℕ
+precision_of (mp p _) = p

@@ -146,6 +146,11 @@ def gen_mode(c):
     return c.draw(3)
 
 
+def gen_bfmode(c):
+    """One of Julia's five rounding modes for BigFloat."""
+    return c.draw(4)
+
+
 def gen_int(c):
     """A signed integer: a sign, then a natural biased to limb edges."""
     negative = c.draw(1) == 1
@@ -154,7 +159,7 @@ def gen_int(c):
 
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
-              "precision": gen_precision, "mode": gen_mode}
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode}
 
 
 def size(n):
@@ -164,6 +169,13 @@ def size(n):
 # ---- Crates
 
 CRATES = {
+    "bigfloat": {
+        "driver": "//crates/bigfloat/driver:bigfloat_driver_unproved",
+        "binary": "bazel-bin/crates/bigfloat/driver/bigfloat_driver_unproved",
+        "ops": {
+            "frombig": ["int", "precision", "bfmode"],
+        },
+    },
     "bigint": {
         "driver": "//crates/bigint/driver:bigint_driver_unproved",
         "binary": "bazel-bin/crates/bigint/driver/bigint_driver_unproved",
