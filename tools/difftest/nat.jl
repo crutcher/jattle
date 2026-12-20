@@ -18,6 +18,8 @@ OPS = Dict(
     "shl" => (a, k) -> a << Int(k),
     "lowbits" => (a, k) -> a & ((big(1) << Int(k)) - 1),
     "shr" => (a, k) -> a >> Int(k),
+    "todigits" => (a, b) -> 2 <= b <= 62 ? string(a, base = Int(b)) : :error,
+    "fromdigits" => (d, b) -> foldl((acc, x) -> acc * b + x, reverse(digits(d, base = 256)); init = big(0)),
     "pow" => (a, e) -> a^Int(e),
     "gcd" => (a, b) -> gcd(a, b),
     "div" => (a, b) -> iszero(b) ? :error : div(a, b),

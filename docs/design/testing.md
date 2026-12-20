@@ -37,3 +37,17 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
 2. `testkit` and the first `expect` layer (#49).
 3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user.
 4. difftest moves to the choice stream. (Done.)
+
+## Back-ports
+
+Work built before a testing mechanic existed moves onto it once it is there. Each move is an issue labelled `backport`, "blocked by" the mechanic's issue, so the tracker's graph shows it waiting. A new mechanic gets its back-ports filed when it is planned, not when it ships.
+
+| Existing work | Moves onto | Issue |
+|---|---|---|
+| The lexer's and parser's tests | `expect` matchers | #53, #54 |
+| `Nat`'s laws | `expect` matchers | #127 |
+| `testkit`'s and `check`'s own tests | `expect` matchers | #128 |
+| The lexer's and parser's fuzzing | `check` and `crates/fuzz` | #119 |
+| `Nat`'s laws | long runs in `crates/fuzz` | #129 |
+| The drivers' round trips | `check` properties | #130 |
+| The lexer's and parser's contracts | mutation runs (`tools/mutants.py`) | #131 |
