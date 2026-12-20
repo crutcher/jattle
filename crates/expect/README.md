@@ -1,6 +1,6 @@
 # expect: matchers for tests
 
-`expect` checks values in Rattle tests the way googletest does: `expect_that!(&mut recorder, tokens.len(), eq(3))`. A failure says where the check is, what it wanted, what it found and why that doesn't match. Each matcher is a generic struct whose `matches` is proved to return its spec, so a proved test can use a match as a fact. It sits on [`testkit`](../testkit/src/lib.rt) (the `Text` that messages are built in, and the linear `Recorder`), and its design is in [docs/design/testing.md](../../docs/design/testing.md#the-matchers-expect).
+`expect` checks values in Rattle tests the way googletest does: `expect_that!(&mut recorder, tokens.len(), eq(3))`. A failure says where the check is, what it wanted, what it found and why that doesn't match. Each matcher is a generic struct whose `matches` is proved to return its spec, so a proved test can use a match as a fact. It sits on [`show`](../show) (the `Text` that messages are built in, and `Show`) and [`testkit`](../testkit/src/lib.rt) (the linear `Recorder`), and its design is in [docs/design/testing.md](../../docs/design/testing.md#the-matchers-expect).
 
 **Use it when** a test compares values and a failure should say what differed: unit tests, `check` properties (through `verify_that!`), and proved tests that want to learn a fact from a check.
 
@@ -93,7 +93,7 @@ impl Property for AddsBack {
 
 ```
 a = 0, b = 0
-crates/expect/src/tests.rt:341: verify_that!(sum.wrapping_sub(b), eq(a))
+crates/expect/src/tests.rt:341: verify_that!((a + b) - b, eq(a))
   Expected: is equal to 0
     Actual: 1,
       which isn't equal to 0

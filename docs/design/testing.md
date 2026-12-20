@@ -16,14 +16,14 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
 ## Layers
 
 1. **`testkit`** (internal, shared): what both libraries need from the test runtime.
-   - **A report channel.** A failure has to be printed from a test, and in Rattle that means a test with `io` clauses (`println!` needs `#[unconfined]`). The kit has the one place that writes.
+   - **A report channel.** A failure has to be printed from a test, and in Rattle that means a test with `io` clauses (`println!` needs `#[unconfined]`). The one place that writes is `report`, now in the `show` crate (#168), which `testkit` re-exports.
    - **A recorder of failures,** which is linear, so it can't be dropped with failures unreported.
    - **A deterministic generator of random numbers** (`splitmix64`), seeded.
 2. **`expect`** (M3): matchers and `expect_that!`/`assert_that!` over the kit's recorder. See [the matchers](#the-matchers-expect).
 3. **`check`** (#105): property tests over the kit.
    - **One stream of choices.** Generators draw bounded words from it, and the stream is the test case.
    - **Shrinking works on the stream,** so no generator needs a shrinker of its own, and a shrunk case is always one that the generator can make.
-   - **Regressions** are kept as streams.
+   - **Regressions** are to be kept as streams (#105; not yet: `check` has no regressions file or replay).
    - A property's checks are `expect` matchers.
 4. **`tools/difftest.py`** (#100), the Julia oracle. It is Python, but it takes the same model: generators draw from a choice stream, and shrinking works on the stream. A failing stream from `check` and a failing case from difftest read the same way, and `--replay STREAM` runs a case again.
    - **Shrinking is batched.** Each round tries every candidate stream in one run of the driver and one of the oracle, and keeps the simplest that fails.
@@ -40,7 +40,7 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
 | The lexer's tests (#53) | `Vec<Token>`, `Kind`, source bytes | Elements in order, a token's kind and length. A failure shows the source around the first token that differs. |
 | The parser's tests (#54) | Trees, and their S-expressions | A node's head and children, recursively. A failure shows the smallest subtree that differs. So users write matchers of their own, for recursive types. |
 | `check`'s properties (#105) | Anything that a generator draws | A check that writes why it failed into the property's `why`, and returns a `bool`. No recorder, and no printing. |
-| `Nat`, `BigInt`, `BigFloat` | Numbers, `Vec<u64>` limbs | Equality and order, and the value printed in the failure (limbs in hex, through an impl of the user's). |
+| `Nat`, `BigInt`, `BigFloat` | Numbers, `Vec<u64>` limbs | Equality and order, and the value printed in the failure: `Nat` and `BigInt` implement `PartialEq`, `Ord` and `Show` (in decimal) themselves (#172, #174). |
 | Lowering and the interpreter | IR, values, `Result`s of Julia errors | `ok`, `err`, `some`, `none`, a field of a struct, and matchers of their own. |
 | Diagnostics | Messages, as bytes or `&str` | `starts_with`, `ends_with`, `contains_substring`. |
 | Proved tests | Anything | A matcher's result as a fact: `eq(3).matches(&x)` is true only if `x ≡ 3`, and code after `assert_that!` knows that the value matched. |
@@ -76,11 +76,11 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
 | `nat/laws`, every property | Draw values, print each into `why` with a helper (`put`), then return a conjunction of `.equal(..)` tests. A failure says only which values were drawn. | `note!(why, a, b)` prints the drawn values through `Show`, and each check is `verify_that!(why, .., eq(..))`, so a failure says which law failed and both sides. |
 | `nat/laws` | One test that runs every property with one recorder and one config. | Left to `check` (#132). |
 | `check`'s tests | `falsify` gives `Option<(Vec<u64>, u64)>`, and the test asserts `matches!(found, Some(_))`, then the stream's length and each choice. | `assert_that!(found, some((elements_are![eq(1000)], anything())))`: a tuple of matchers matches a tuple (#52). |
-| `testkit`'s tests | Text is printed for a person to read, and nothing checks it. | `expect_that!(&mut recorder, text.bytes(), eq(b"..."))`, as `expect`'s own tests do. |
+| `show`'s tests (from `testkit`) | Text is printed for a person to read, and nothing checks it. | `expect_that!(&mut recorder, text.bytes(), eq(b"..."))`, as `expect`'s own tests do. |
 | `syntax`'s tests | Bare `assert!`s on `bool`s, and a conformance test that compares token lines in Python. | `crates/syntax/matchers`: tokens with their text, `tok` and `tokens_are!` (#53); green trees and `tree_is`, which shows the smallest subtree that differs (#54). Both conformance tests report through `expect_that!`. |
 | Tests of messages (`expect`'s own) | A text that should read exactly so, where the line number is part of it. | `let line = line!();` beside the check, and the expected text built with it. |
 
-So beside the generic matchers, the plan has these helpers:
+So beside the generic matchers, there are these helpers:
 
 - **`note!(why, a, b)`** (#50) writes `a = ..., b = ...` into a property's `why`, through `Show`. It is how a property says what it drew. Its checks are then `verify_that!(why, ..) && verify_that!(why, ..)`, as `expect`'s test `a_property_checks_with_matchers` does with `check` itself.
 - **Tuples of matchers** (#52) match tuples, so a pair from a search or a generator needs no field matcher.
@@ -91,11 +91,12 @@ Describing values (`Show`) and writing a failure (`run::failure`) each have one 
 
 ## Order
 
-1. Find where a test can print, which is #49's first question, since it decides `testkit`'s report channel.
-2. `testkit` and the first `expect` layer (#49).
-3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user.
+1. Find where a test can print, which is #49's first question, since it decides `testkit`'s report channel. (Done.)
+2. `testkit` and the first `expect` layer (#49). (Done.)
+3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user. (Done; its combinators and regressions are still to come, #105.)
 4. difftest moves to the choice stream. (Done.)
-5. The rest of `expect`: combinators (#50), containers and text (#51), `Option`, `Result` and fields (#52). Then the lexer's and parser's tests move to it (#53, #54).
+5. The rest of `expect`: combinators (#50), containers and text (#51), `Option`, `Result` and fields (#52). Then the lexer's and parser's tests move to it (#53, #54). (Done.)
+6. `Text`, `report` and `Show` move into the `show` crate, so any crate can implement `Show` (#168). (Done.)
 
 ## Back-ports
 

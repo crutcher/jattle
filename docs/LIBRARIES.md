@@ -14,7 +14,8 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `nat` | Naturals of any size, proved: arithmetic, bits, division, powers, roots, gcd, and text in a base. The magnitude under `BigInt` and `BigFloat`. | `crates/nat` | docs/design/numbers.md (README to come, #145) |
 | `bigint` | Integers of any size: a sign and a `Nat`, with `ℤ` contracts that compose with Rattle's fixed-width integers. Arithmetic and comparison so far. | `crates/bigint` | its README |
 | `facts` | General AnTT facts that crates share: lists, ℕ (powers, gcd, division) and bits (counting ones, logic). Imported as `Rattle.facts.specs.Lemmas.*`. | `crates/facts` | its README |
-| `nat` proof libraries | Lemmas about limb lists (`Limbs`), limbs as bits (`Bits`), digits (`Digits`) and rounding (`Round`). To move into the limb library (#118). | `crates/nat/proofs` | file headers |
+| `nat` proof libraries | Lemmas about limb lists (`Limbs`), limbs as bits (`Bits`), digits (`Digits`) and rounding (`Round`). They stay here until a second crate works on limbs (#118). | `crates/nat/proofs` | file headers |
+| `driver_unproved` | What the drivers that `tools/difftest.py` runs share: reading standard input, splitting lines and words, writing output, and hex numbers. Unproved, for development only. To move onto `Nat`'s proved text (#140). | `tests/driver` | its `src/lib.rt` |
 | `syntax` lemmas | Lemmas about scanning, UTF-8, the token stack, and literal classes. Exported as `Rattle.syntax.specs.Lemmas.*`. | `crates/syntax/lemmas` | file headers |
 | `fuzz` | Long, time-budgeted runs with a corpus, using `check`'s stream and shrinker. | `crates/fuzz` (planned, #124) | — |
 | `bench` | Timing Rattle code with a robust estimate and a baseline. | `crates/bench` (planned, #125) | — |

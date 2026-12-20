@@ -22,7 +22,7 @@ The testing libraries re-export it, so tests keep writing `testkit::Text` and `e
 
 ## Semantics
 
-- **Writing is total.** Everything here is proved to end and never to panic, except the three functions that print: `report`, `Text::report`, and testkit's `Recorder::fail`. They are `#[partial]` and say `always io { ⊤ }`.
+- **Writing is total.** Everything here is proved to end and never to panic, except the two functions that print, `report` and `Text::report`. They are `#[partial]` and say `always io { ⊤ }`.
 - **`report` stops at a failed write,** or at a write of no bytes, and returns `false`. It never retries forever.
 - **Lists:** `show_list` prints `[a, b, c]` by default. A type may print its lists another way: `u8` prints a list of bytes as `b"text"`, with `\xNN` for the bytes outside ASCII's printable ones.
 - **Text has no contract** beyond totality: what a value looks like is tested, not specified.
@@ -45,7 +45,7 @@ them directly.
 ## How it is checked
 
 - **Proofs:** totality, for all but the three printing functions.
-- **Tests:** `crates/show/src/tests.rt` prints through `report`, and checks that `push_decimal` and `push_hex` format numbers. `expect`'s tests check `Show`'s output for each type, its escapes included.
+- **Tests:** `crates/show/src/tests.rt` prints through `report`, and checks the exact bytes that `push_decimal`, `push_hex`, `push_quoted` and the wide integers' `Show` write. `expect`'s tests check `Show`'s output for each type, its escapes included. (`expect` can't be a test dependency here, since it depends on `show`, so these use `assert!` on bytes.)
 
 ## Pitfalls
 
