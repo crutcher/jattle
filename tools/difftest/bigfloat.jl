@@ -30,6 +30,12 @@ end
 
 compare4(x, y) = Symbol(join([Int(x == y), Int(x < y), Int(x <= y), cmp(x, y)], "_"))
 
+function toint(x, m)
+    isfinite(x) || return :none
+    !iszero(x) && exponent(x) + 1 - precision(x) > 2^32 && return :toolarge
+    round(BigInt, x, MODES[Int(m) + 1])
+end
+
 OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
@@ -79,6 +85,10 @@ OPS = Dict(
     "cmp" => (a, pa, ka, b, pb, kb) -> (pa < 1 || pb < 1) ? :error : compare4(scaled(a, pa, ka), scaled(b, pb, kb)),
     "cmpf" => (w, pa, v, pb) -> (pa < 1 || pb < 1) ? :error :
         compare4(BigFloat(reinterpret(Float64, UInt64(w)); precision = Int(pa)), BigFloat(reinterpret(Float64, UInt64(v)); precision = Int(pb))),
+    # round(BigInt, x, mode), as `none` where Julia throws InexactError; toolarge past a binary exponent
+    # of 2^32, which no case here reaches.
+    "toint" => (a, pa, k, m) -> pa < 1 ? :error : toint(scaled(a, pa, k), m),
+    "tointf" => (w, pa, m) -> pa < 1 ? :error : toint(BigFloat(reinterpret(Float64, UInt64(w)); precision = Int(pa)), m),
     "dec" => (a, e, p, m) -> p < 1 ? :error :
         show_float(parse(BigFloat, string(a) * "e" * string(e); precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))),
     "fromf64" => (w, p, m) -> p < 1 ? :error : show_float(BigFloat(reinterpret(Float64, UInt64(w)), MODES[Int(m) + 1]; precision = Int(p))),

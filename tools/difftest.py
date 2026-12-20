@@ -259,6 +259,8 @@ CRATES = {
             "parse": ["floattext", "precision", "bfmode"],
             "sci": ["int", "precision", "bfexp", "precision"],
             "str": ["int", "precision", "bfexp"],
+            "toint": ["int", "precision", "bfexp", "bfmode"],
+            "tointf": ["f64", "precision", "bfmode"],
             "cmp": ["int", "precision", "bfexp", "int", "precision", "bfexp"],
             "cmpf": ["f64", "precision", "f64", "precision"],
             "tof64": ["int", "precision", "bfexp", "bfmode"],
