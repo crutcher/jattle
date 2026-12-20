@@ -122,7 +122,14 @@ def gen_mode(c):
     return c.draw(3)
 
 
-GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
+def gen_int(c):
+    """A signed integer: a sign, then a natural biased to limb edges."""
+    negative = c.draw(1) == 1
+    n = gen_nat(c)
+    return -n if negative else n
+
+
+GENERATORS = {"int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode}
 
 
@@ -133,6 +140,19 @@ def size(n):
 # ---- Crates
 
 CRATES = {
+    "bigint": {
+        "driver": "//crates/bigint/driver:bigint_driver_unproved",
+        "binary": "bazel-bin/crates/bigint/driver/bigint_driver_unproved",
+        "ops": {
+            "add": ["int", "int"],
+            "sub": ["int", "int"],
+            "mul": ["int", "int"],
+            "neg": ["int"],
+            "lt": ["int", "int"],
+            "eq": ["int", "int"],
+        },
+        "same": {"sub", "lt", "eq", "add"},
+    },
     "nat": {
         "driver": "//crates/nat/driver:nat_driver_unproved",
         "binary": "bazel-bin/crates/nat/driver/nat_driver_unproved",
