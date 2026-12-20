@@ -1,0 +1,128 @@
+-- Jattle's IR (#333), as #102's spike chose: Julia's untyped lowered `CodeInfo`. A flat list of
+-- statements, 1-based, where statement i defines `SSAValue(i)`; jumps to statement indices; slots for
+-- arguments and locals; and atomic operands only.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from Rattle.base.specs use Value
+
+-- The module a global is in.
+pub data Module : Type 0 where
+  main : Module
+  base : Module
+  core : Module
+
+-- An operand: a slot (`SlotNumber`, from 1), the value of an earlier statement (`SSAValue`, from 1),
+-- a global (`GlobalRef`), or a literal.
+pub data Operand : Type 0 where
+  slot : ℕ → Operand
+  ssa : ℕ → Operand
+  global : Module → List ℕ → Operand
+  literal : Value → Operand
+
+-- What an assignment's left side is: a slot, or a global.
+pub data Target : Type 0 where
+  to_slot : ℕ → Target
+  to_global : Module → List ℕ → Target
+
+-- A value an assignment takes: a call's, or an operand's.
+pub data Rhs : Type 0 where
+  rhs_call : List Operand → Rhs
+  rhs_atom : Operand → Rhs
+
+-- A statement:
+-- - `call`: `Expr(:call, f, args...)`, the callee first;
+-- - `atom`: an operand alone, as `%5 = x` reads a slot;
+-- - `assign`: `Expr(:(=), target, rhs)`;
+-- - `goto` and `gotoifnot`: `GotoNode(i)` and `GotoIfNot(cond, i)`;
+-- - `ret`: `ReturnNode(val)`, and `unreachable`, a `ReturnNode` with no value;
+-- - `newvar`: `NewvarNode(slot)`, which makes a slot undefined;
+-- - `isdefined`: `Expr(:isdefined, slot)`.
+pub data Stmt : Type 0 where
+  call : List Operand → Stmt
+  atom : Operand → Stmt
+  assign : Target → Rhs → Stmt
+  goto : ℕ → Stmt
+  gotoifnot : Operand → ℕ → Stmt
+  ret : Operand → Stmt
+  unreachable : Stmt
+  newvar : ℕ → Stmt
+  isdefined : ℕ → Stmt
+
+pub record CodeInfo : Type 0 where
+  pub code : List Stmt
+  pub slotnames : List (List ℕ)
+  pub nargs : ℕ
+
+-- ---- Well-formedness, structurally (dominance is next, #333)
+
+-- Whether a statement has a value that an `SSAValue` may name.
+abbrev pub has_value : Stmt → Bool
+has_value (call xs) = true
+has_value (atom x) = true
+has_value (isdefined s) = true
+has_value other = false
+
+-- Whether a statement ends a path: control can't run past it.
+abbrev pub is_terminator : Stmt → Bool
+is_terminator (goto l) = true
+is_terminator (ret x) = true
+is_terminator unreachable = true
+is_terminator other = false
+
+-- A slot among `n`, a jump to a statement, an `SSAValue` of an earlier statement (`i` uses it) that
+-- has a value.
+abbrev pub slot_ok : ℕ → ℕ → Bool
+slot_ok n s = leb 1 s && leb s n
+
+abbrev pub label_ok : List Stmt → ℕ → Bool
+label_ok code l = leb 1 l && leb l (length code)
+
+abbrev pub ssa_ok : List Stmt → ℕ → ℕ → Bool
+ssa_ok code i j = leb 1 j && ltb j i && elim (get_elem? code (j - 1)) [ | some s ↦ has_value s | none ↦ false ]
+
+abbrev pub operand_ok : List Stmt → ℕ → ℕ → Operand → Bool
+operand_ok code n i (slot s) = slot_ok n s
+operand_ok code n i (ssa j) = ssa_ok code i j
+operand_ok code n i (global m x) = true
+operand_ok code n i (literal v) = true
+
+abbrev pub operands_ok : List Stmt → ℕ → ℕ → List Operand → Bool
+operands_ok code n i [] = true
+operands_ok code n i (x ∷ xs) = operand_ok code n i x && operands_ok code n i xs
+
+abbrev pub target_ok : ℕ → Target → Bool
+target_ok n (to_slot s) = slot_ok n s
+target_ok n (to_global m x) = true
+
+abbrev pub rhs_ok : List Stmt → ℕ → ℕ → Rhs → Bool
+rhs_ok code n i (rhs_call xs) = leb 1 (length xs) && operands_ok code n i xs
+rhs_ok code n i (rhs_atom x) = operand_ok code n i x
+
+-- Statement `i` (from 1) of `code`, with `n` slots.
+abbrev pub stmt_ok : List Stmt → ℕ → ℕ → Stmt → Bool
+stmt_ok code n i (call xs) = leb 1 (length xs) && operands_ok code n i xs
+stmt_ok code n i (atom x) = operand_ok code n i x
+stmt_ok code n i (assign t r) = target_ok n t && rhs_ok code n i r
+stmt_ok code n i (goto l) = label_ok code l
+stmt_ok code n i (gotoifnot c l) = operand_ok code n i c && label_ok code l
+stmt_ok code n i (ret x) = operand_ok code n i x
+stmt_ok code n i unreachable = true
+stmt_ok code n i (newvar s) = slot_ok n s
+stmt_ok code n i (isdefined s) = slot_ok n s
+
+-- The statements from `i` on.
+abbrev pub stmts_ok : List Stmt → ℕ → ℕ → List Stmt → Bool
+stmts_ok code n i [] = true
+stmts_ok code n i (s ∷ rest) = stmt_ok code n i s && stmts_ok code n (i + 1) rest
+
+-- Well formed: the arguments among the slots, at least one statement, each in range, and the last a
+-- terminator, so that control can't run off the end.
+abbrev pub well_formed : CodeInfo → Bool
+well_formed ci =
+  leb (CodeInfo.nargs ci) (length (CodeInfo.slotnames ci)) && leb 1 (length (CodeInfo.code ci))
+    && stmts_ok (CodeInfo.code ci) (length (CodeInfo.slotnames ci)) 1 (CodeInfo.code ci)
+    && elim (get_elem? (CodeInfo.code ci) (length (CodeInfo.code ci) - 1)) [ | some s ↦ is_terminator s | none ↦ false ]

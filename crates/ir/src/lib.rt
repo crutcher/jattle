@@ -1,0 +1,225 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Jattle's IR (#333): Julia's untyped lowered `CodeInfo` (`specs/Lib.antt`), and a checker proved to
+//! decide its well-formedness.
+
+use base::values::Value;
+use core::marker::Model;
+
+/// The module a global is in (`specs.Module`).
+#[derive(Clone, Copy)]
+pub enum Module {
+    Main,
+    Base,
+    Core,
+}
+
+impl Model for Module {
+    ghost Value = { specs.Module };
+    ghost Main = { specs.main };
+    ghost Base = { specs.base };
+    ghost Core = { specs.core };
+}
+
+/// An operand (`specs.Operand`): a slot or an SSA value (both from 1), a global, or a literal.
+#[derive(Drop)]
+pub enum Operand {
+    Slot(usize),
+    Ssa(usize),
+    Global(Module, Vec<u8>),
+    Literal(Value),
+}
+
+impl Model for Operand {
+    ghost Value = { specs.Operand };
+    ghost Slot = { specs.slot };
+    ghost Ssa = { specs.ssa };
+    ghost Global = { specs.global };
+    ghost Literal = { specs.literal };
+}
+
+/// An assignment's left side (`specs.Target`).
+#[derive(Drop)]
+pub enum Target {
+    ToSlot(usize),
+    ToGlobal(Module, Vec<u8>),
+}
+
+impl Model for Target {
+    ghost Value = { specs.Target };
+    ghost ToSlot = { specs.to_slot };
+    ghost ToGlobal = { specs.to_global };
+}
+
+/// An assignment's value (`specs.Rhs`): a call's, or an operand's.
+#[derive(Drop)]
+pub enum Rhs {
+    Call(Vec<Operand>),
+    Atom(Operand),
+}
+
+impl Model for Rhs {
+    ghost Value = { specs.Rhs };
+    ghost Call = { specs.rhs_call };
+    ghost Atom = { specs.rhs_atom };
+}
+
+/// A statement (`specs.Stmt`), as lowered `CodeInfo` has them.
+#[derive(Drop)]
+pub enum Stmt {
+    Call(Vec<Operand>),
+    Atom(Operand),
+    Assign(Target, Rhs),
+    Goto(usize),
+    GotoIfNot(Operand, usize),
+    Ret(Operand),
+    Unreachable,
+    Newvar(usize),
+    Isdefined(usize),
+}
+
+impl Model for Stmt {
+    ghost Value = { specs.Stmt };
+    ghost Call = { specs.call };
+    ghost Atom = { specs.atom };
+    ghost Assign = { specs.assign };
+    ghost Goto = { specs.goto };
+    ghost GotoIfNot = { specs.gotoifnot };
+    ghost Ret = { specs.ret };
+    ghost Unreachable = { specs.unreachable };
+    ghost Newvar = { specs.newvar };
+    ghost Isdefined = { specs.isdefined };
+}
+
+/// Lowered code (`specs.CodeInfo`): its statements, its slots' names (the arguments first), and how
+/// many arguments it has.
+#[derive(Drop)]
+pub struct CodeInfo {
+    pub code: Vec<Stmt>,
+    pub slotnames: Vec<Vec<u8>>,
+    pub nargs: usize,
+}
+
+impl Model for CodeInfo {
+    ghost Value = { specs.CodeInfo };
+    ghost CodeInfo = { λ code slotnames nargs. record { code = code; slotnames = slotnames; nargs = nargs } };
+}
+
+// ---- Well-formedness
+
+/// Whether a statement has a value (`specs.has_value`).
+fn has_value(s: &Stmt) -> bool
+    ensures { result ≡ specs.has_value s.now }
+{
+    match s {
+        Stmt::Call(_) => true,
+        Stmt::Atom(_) => true,
+        Stmt::Isdefined(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a statement ends a path (`specs.is_terminator`).
+fn is_terminator(s: &Stmt) -> bool
+    ensures { result ≡ specs.is_terminator s.now }
+{
+    match s {
+        Stmt::Goto(_) => true,
+        Stmt::Ret(_) => true,
+        Stmt::Unreachable => true,
+        _ => false,
+    }
+}
+
+/// A slot among `n` (`specs.slot_ok`).
+fn slot_ok(n: usize, s: usize) -> bool
+    ensures { result ≡ specs.slot_ok n s }
+{
+    (1 <= s) & (s <= n)
+}
+
+/// An `SSAValue` that statement `i` may use (`specs.ssa_ok`).
+fn ssa_ok(code: &[Stmt], i: usize, j: usize) -> bool
+    ensures { result ≡ specs.ssa_ok code.now i j }
+{
+    if (1 <= j) & (j < i) {
+        if j - 1 < code.len() {
+            return has_value(&code[j - 1]);
+        }
+    }
+    false
+}
+
+/// An operand in range (`specs.operand_ok`).
+fn operand_ok(code: &[Stmt], n: usize, i: usize, x: &Operand) -> bool
+    ensures { result ≡ specs.operand_ok code.now n i x.now }
+{
+    match x {
+        Operand::Slot(s) => slot_ok(n, *s),
+        Operand::Ssa(j) => ssa_ok(code, i, *j),
+        _ => true,
+    }
+}
+
+/// Operands in range (`specs.operands_ok`).
+fn operands_ok(code: &[Stmt], n: usize, i: usize, xs: &[Operand]) -> bool
+    ensures { result ≡ specs.operands_ok code.now n i xs.now }
+{
+    for x in xs {
+        if !operand_ok(code, n, i, x) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Statement `i` (from 1) in range (`specs.stmt_ok`).
+fn stmt_ok(code: &[Stmt], n: usize, i: usize, s: &Stmt) -> bool
+    ensures { result ≡ specs.stmt_ok code.now n i s.now }
+{
+    match s {
+        Stmt::Call(xs) => (1 <= xs.len()) & operands_ok(code, n, i, xs),
+        Stmt::Atom(x) => operand_ok(code, n, i, x),
+        Stmt::Assign(t, r) => {
+            let t_ok = match t {
+                Target::ToSlot(slot) => slot_ok(n, *slot),
+                Target::ToGlobal(_, _) => true,
+            };
+            let r_ok = match r {
+                Rhs::Call(xs) => (1 <= xs.len()) & operands_ok(code, n, i, xs),
+                Rhs::Atom(x) => operand_ok(code, n, i, x),
+            };
+            t_ok & r_ok
+        }
+        Stmt::Goto(l) => (1 <= *l) & (*l <= code.len()),
+        Stmt::GotoIfNot(c, l) => operand_ok(code, n, i, c) & (1 <= *l) & (*l <= code.len()),
+        Stmt::Ret(x) => operand_ok(code, n, i, x),
+        Stmt::Unreachable => true,
+        Stmt::Newvar(slot) => slot_ok(n, *slot),
+        Stmt::Isdefined(slot) => slot_ok(n, *slot),
+    }
+}
+
+/// Whether lowered code is well formed (`specs.well_formed`): its arguments among its slots, at least
+/// one statement, each in range, and the last a terminator.
+pub fn well_formed(ci: &CodeInfo) -> bool
+    ensures { result ≡ specs.well_formed ci.now }
+{
+    let n = ci.slotnames.len();
+    let code: &[Stmt] = &ci.code;
+    if (ci.nargs > n) | (code.len() == 0) {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < code.len() {
+        if !stmt_ok(code, n, k + 1, &code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    is_terminator(&code[code.len() - 1])
+}
+
+#[cfg(test)]
+mod tests;
