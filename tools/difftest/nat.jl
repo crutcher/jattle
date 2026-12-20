@@ -15,5 +15,8 @@ OPS = Dict(
     "testbit" => (a, k) -> isodd(a >> Int(k)),
     "shl" => (a, k) -> a << Int(k),
     "lowbits" => (a, k) -> a & ((big(1) << Int(k)) - 1),
+    "shr" => (a, k) -> a >> Int(k),
+    "divsmall" => (a, d) -> iszero(d) ? :error : div(a, d),
+    "remsmall" => (a, d) -> iszero(d) ? :error : rem(a, d),
     "setbit" => (a, k) -> a | (big(1) << Int(k)),
 )

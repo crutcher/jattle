@@ -103,6 +103,9 @@ CRATES = {
             "shl": ["nat", "shift"],
             "lowbits": ["nat", "shift"],
             "setbit": ["nat", "shift"],
+            "shr": ["nat", "shift"],
+            "divsmall": ["nat", "word"],
+            "remsmall": ["nat", "word"],
         },
         # Cases worth more than their share: operands that are equal, or one apart.
         "tweak": lambda rng, op, args: [args[0]] * 2 if op in ("sub", "lt", "eq", "and", "or", "xor", "andnot") and rng.random() < 0.2 else args,
