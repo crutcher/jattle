@@ -3,7 +3,9 @@
 -- TODO(#203): `of_bits` lemmas like these also live in nat's proofs/Ieee.antt; one exported IEEE
 -- lemma library should hold both.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.bigint.specs use truncated, signed, fractional
+from Rattle.bigint.specs use truncated, signed, fractional, nearest_int
+from Rattle.nat.specs use round_up
+from Rattle.nat.types use NearestEven
 from RattleIeee.Float use Float, binary64, fin, inf, nan, up, down
 from RattleIeee.Round use odd
 from RattleIeee.Bits use of_bits, of_fields
@@ -14,7 +16,7 @@ from RattleSep.Proofs.Ieee.Class use fits
 from RattleIeee.Bits use to_bits
 from RattleTriples.Tests use T
 from RattleIntegers.Integer use ℤ
-from RattleGenerated.Prelude use not, Bool, cond, eqb, leb, false, true, Option, Some, None, ◌⊎◌, inl, inr
+from RattleGenerated.Prelude use ◌||◌, ◌&&◌, ltb, not, Bool, cond, eqb, leb, false, true, Option, Some, None, ◌⊎◌, inl, inr
 from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow
 from native.Nat use
     div-add-mod, le-div_iff_mul-le, div-lt_iff_lt-mul, mul-le-mul_right, mul-lt-mul_of_pos_right,
@@ -230,3 +232,104 @@ frac-normal s x t lo hi small =
                 grind (read, value, scaled, zero_iff, near.0, near.1)
           ]
     ]
+
+-- ---- Rounding to the nearest integer, ties to even
+
+-- `a / b` rounded to the nearest integer, a tie to the even one.
+abbrev pub near : ℕ → ℕ → ℕ
+near a b = a / b + cond (round_up NearestEven (a / b) (a % b) b) 1 0
+
+-- Equal ratios leave remainders in the same ratio.
+pub ratio-rem : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → (a % b) * d ≡ (c % d) * b
+ratio-rem a b c d pb pd same =
+    grind (div-add-mod a b, div-add-mod c d, ratio-div a b c d pb pd same, same)
+
+-- Two numbers in the ratio of two positives compare with them alike.
+pub compare-ratio : (x y b d : ℕ) → 0 < b → 0 < d → x * d ≡ y * b
+    → (ltb b x ≡ ltb d y) × (eqb x b ≡ eqb y d)
+compare-ratio x y b d pb pd same =
+    let cases : (x < b) ⊎ (x ≡ b) ⊎ (b < x) = omega in
+    elim cases [
+      | inl lt ↦
+          let s1 : x * d < b * d = mul-lt-mul_of_pos_right {m = x} {n = b} {k = d} lt pd in
+          let s2 : y < d = lt_of_mul-lt-mul_right b {m = y} {n = d} (grind (s1, same)) in
+          (grind_qf (lt, s2), grind_qf (lt, s2))
+      | inr rest ↦ elim rest [
+          | inl eq ↦
+              let s2 : y ≡ d = grind (eq, same, mul-lt-mul_of_pos_right {m = y} {n = d} {k = b}, mul-lt-mul_of_pos_right {m = d} {n = y} {k = b}, pb) in
+              (grind_qf (eq, s2), grind_qf (eq, s2))
+          | inr gt ↦
+              let s1 : b * d < x * d = mul-lt-mul_of_pos_right {m = b} {n = x} {k = d} gt pd in
+              let s2 : d < y = lt_of_mul-lt-mul_right b {m = d} {n = y} (grind (s1, same)) in
+              (grind_qf (gt, s2), grind_qf (gt, s2))
+        ]
+    ]
+
+-- Equal ratios round alike.
+pub near-ratio : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → near a b ≡ near c d
+near-ratio a b c d pb pd same =
+    let q = ratio-div a b c d pb pd same in
+    let r = ratio-rem a b c d pb pd same in
+    let cmp = compare-ratio (2 * (a % b)) (2 * (c % d)) b d pb pd (grind (r)) in
+    grind (q, cmp.0, cmp.1)
+
+-- What `odd` builds, rounded: its value `q * 2 ^ k / 2 ^ l`, rounded, with its sign.
+pub near-odd : (d : ℕ) (s : Bool) (q k l : ℕ) → nearest_int (odd d s q k l) ≡ Some (signed s (near (q * 2 ^ k) (2 ^ l)))
+near-odd d s zero k l = grind (refl)
+near-odd d s (suc q) k l =
+    let hv = odd_sign d s (suc q) k l in
+    grind (hv, near-ratio _ _ _ _ (down_pos _) (two-pow-pos l) hv.1)
+
+-- The three kinds of pattern.
+pub near-special : (s : Bool) (t : ℕ) → t < 2 ^ 52
+    → nearest_int (of_bits binary64 (cond s (2 ^ 63) 0 + (2047 * 2 ^ 52 + t))) ≡ None
+near-special false t small = grind_qf (small)
+near-special true t small = grind_qf (small)
+
+pub near-subnormal : (s : Bool) (t : ℕ) → t < 2 ^ 52
+    → nearest_int (of_bits binary64 (cond s (2 ^ 63) 0 + (0 * 2 ^ 52 + t))) ≡ Some (signed s 0)
+near-subnormal s t small =
+    let b = cond s (2 ^ 63) 0 + (0 * 2 ^ 52 + t) in
+    let read : of_bits binary64 b ≡ odd 53 s t 0 1074 =
+      elim s as (λ s'. of_bits binary64 (cond s' (2 ^ 63) 0 + (0 * 2 ^ 52 + t)) ≡ odd 53 s' t 0 1074) [
+        | false ↦
+            let bb = 0 + (0 * 2 ^ 52 + t) in
+            let sign : leb (2 ^ 63) bb ≡ false = grind_qf (small) in
+            let field : bb % 2 ^ 63 / 2 ^ 52 ≡ zero = omega in
+            let digits : bb % 2 ^ 52 ≡ t = omega in
+            rw (sign, field, digits) refl
+        | true ↦
+            let bb = 2 ^ 63 + (0 * 2 ^ 52 + t) in
+            let sign : leb (2 ^ 63) bb ≡ true = grind_qf (small) in
+            let field : bb % 2 ^ 63 / 2 ^ 52 ≡ zero = omega in
+            let digits : bb % 2 ^ 52 ≡ t = omega in
+            rw (sign, field, digits) refl
+      ] in
+    let lt : t < 2 ^ 1074 = grind (small, two-pow-lt-two-pow 52 1074 (omega only)) in
+    let half : 2 * t < 2 ^ 1074 = grind (small, two-pow-lt-two-pow 53 1074 (omega only), pow-add 2 1 52) in
+    let zero_q : t * 2 ^ 0 / 2 ^ 1074 ≡ 0 = grind (div-eq_of_lt lt, pow-zero 2) in
+    let rem : t * 2 ^ 0 % 2 ^ 1074 ≡ t = grind (mod-eq_of_lt lt, pow-zero 2) in
+    grind (read, near-odd 53 s t 0 1074, zero_q, rem, half)
+
+pub near-normal : (s : Bool) (x t : ℕ) → 1 ≤ x → x ≤ 2046 → t < 2 ^ 52
+    → nearest_int (of_bits binary64 (cond s (2 ^ 63) 0 + (x * 2 ^ 52 + t)))
+      ≡ Some (signed s (near ((2 ^ 52 + t) * 2 ^ (x - 1)) (2 ^ 1074)))
+near-normal s x t lo hi small =
+    grind (of_bits-fields s x t lo hi small, near-odd 53 s (2 ^ 52 + t) (x - 1) 1074)
+
+-- The code's test: up past half (`2 ^ (g - 1)`), or at half when the quotient is odd.
+pub near-code : (m g : ℕ) → 1 ≤ g
+    → near m (2 ^ g) ≡ m / 2 ^ g + cond (ltb (2 ^ (g - 1)) (m % 2 ^ g) || (eqb (m % 2 ^ g) (2 ^ (g - 1)) && eqb (m / 2 ^ g % 2) 1)) 1 0
+near-code m g one =
+    let twice : 2 ^ g ≡ 2 * 2 ^ (g - 1) = grind (pow-add 2 1 (g - 1), one) in
+    grind_qf (twice)
+
+-- An exact multiple rounds to itself.
+pub near-whole : (c : ℕ) → near c 1 ≡ c
+near-whole c = grind_qf
+
+-- Below one half rounds to zero.
+pub near-small : (m g : ℕ) → 2 * m < 2 ^ g → near m (2 ^ g) ≡ 0
+near-small m g half =
+    let lt : m < 2 ^ g = omega only (half) in
+    grind_qf (div-eq_of_lt lt, mod-eq_of_lt lt, half)
