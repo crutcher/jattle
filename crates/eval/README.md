@@ -51,6 +51,7 @@ has them, by name, on [`base`](../base)'s values.
 |---|---|
 | [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var` (a global, or Base's `nothing`, `Inf` and `NaN`), `lit_value` (with `float_lit`: a float literal's exact value `m × base^±e` rounded once by RattleIeee's `round`, through `nat`'s `ratio_to_f64_bits`; a zero first; `Float32`, and a net exponent past 5000, unsupported), the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
 | [`Builtins.antt`](specs/Builtins.antt) | `op_of`, `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `print_value`, `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
+| [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `M A`, a step over the `State` that gives an `A` or fails (`StateT State (Either Exception)`), with `pure`, `bind`, `throw`, `lift` and `traverse`; the monad laws and `traverse-snoc` (one more at the end is one more step after the rest) proved; and `values-is-traverse`, which proves the hand-threaded `values` a traverse. #336's `eval_ir` is written with it. |
 | [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
 
 ## How it is checked
