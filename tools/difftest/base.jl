@@ -14,6 +14,9 @@ f64(x) = reinterpret(Float64, UInt64(x))
 bits(x::Float64) = reinterpret(UInt64, x)
 
 const OPS = Dict(
+    "printi" => (a, b) -> bytes2hex(codeunits(string(i64(a)))),
+    "printb" => (a, b) -> bytes2hex(codeunits(string(a != 0))),
+    "printn" => (a, b) -> bytes2hex(codeunits(string(nothing))),
     "iltf" => (a, b) -> i64(a) < f64(b),
     "flti" => (a, b) -> f64(a) < i64(b),
     "ieqf" => (a, b) -> i64(a) == f64(b),
