@@ -1,0 +1,97 @@
+use super::{well_formed, CodeInfo, Module, Operand, Rhs, Stmt, Target};
+use base::values::Value;
+
+fn name(b: u8) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.push(b);
+    v
+}
+
+/// Code with `n` slots, all of them locals.
+#[partial]
+fn code(stmts: Vec<Stmt>, n: usize) -> CodeInfo {
+    let mut slotnames = Vec::new();
+    let mut k = 0;
+    while k < n {
+        slotnames.push(name(b'a'));
+        k += 1;
+    }
+    CodeInfo { code: stmts, slotnames, nargs: 0 }
+}
+
+fn plus(a: Operand, b: Operand) -> Stmt {
+    let mut xs = Vec::new();
+    xs.push(Operand::Global(Module::Base, name(b'+')));
+    xs.push(a);
+    xs.push(b);
+    Stmt::Call(xs)
+}
+
+/// `x = 1; if x < 2; x = x + 1; end; return x`, as Julia lowers it (slot 1 is `x`).
+fn branchy() -> Vec<Stmt> {
+    let mut s = Vec::new();
+    s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Literal(Value::Int(1)))));
+    s.push(Stmt::Atom(Operand::Slot(1)));
+    let mut lt = Vec::new();
+    lt.push(Operand::Global(Module::Base, name(b'<')));
+    lt.push(Operand::Ssa(2));
+    lt.push(Operand::Literal(Value::Int(2)));
+    s.push(Stmt::Call(lt));
+    s.push(Stmt::GotoIfNot(Operand::Ssa(3), 7));
+    s.push(plus(Operand::Slot(1), Operand::Literal(Value::Int(1))));
+    s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Ssa(5))));
+    s.push(Stmt::Atom(Operand::Slot(1)));
+    s.push(Stmt::Ret(Operand::Ssa(7)));
+    s
+}
+
+#[test]
+#[partial]
+fn accepts_lowered_code() {
+    assert!(well_formed(&code(branchy(), 1)));
+    let mut one = Vec::new();
+    one.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    assert!(well_formed(&code(one, 0)));
+    let mut loop_ = Vec::new();
+    loop_.push(Stmt::Newvar(1));
+    loop_.push(Stmt::Isdefined(1));
+    loop_.push(Stmt::GotoIfNot(Operand::Ssa(2), 1));
+    loop_.push(Stmt::Unreachable);
+    assert!(well_formed(&code(loop_, 1)));
+}
+
+#[test]
+#[partial]
+fn refuses_what_is_out_of_range() {
+    // A slot past the slots.
+    assert!(!well_formed(&code(branchy(), 0)));
+    // No statements.
+    assert!(!well_formed(&code(Vec::new(), 0)));
+    // More arguments than slots.
+    let mut one = Vec::new();
+    one.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    assert!(!well_formed(&CodeInfo { code: one, slotnames: Vec::new(), nargs: 1 }));
+    // An SSA value of itself, of a later statement, and of one with no value.
+    let mut own = Vec::new();
+    own.push(Stmt::Ret(Operand::Ssa(1)));
+    assert!(!well_formed(&code(own, 0)));
+    let mut assigned = Vec::new();
+    assigned.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Literal(Value::Int(1)))));
+    assigned.push(Stmt::Ret(Operand::Ssa(1)));
+    assert!(!well_formed(&code(assigned, 1)));
+    // A jump past the end, and to statement 0.
+    let mut far = Vec::new();
+    far.push(Stmt::Goto(2));
+    assert!(!well_formed(&code(far, 0)));
+    let mut zero = Vec::new();
+    zero.push(Stmt::Goto(0));
+    assert!(!well_formed(&code(zero, 0)));
+    // Code that runs off its end, and a call with no callee.
+    let mut open = Vec::new();
+    open.push(Stmt::Atom(Operand::Literal(Value::Int(1))));
+    assert!(!well_formed(&code(open, 0)));
+    let mut empty = Vec::new();
+    empty.push(Stmt::Call(Vec::new()));
+    empty.push(Stmt::Unreachable);
+    assert!(!well_formed(&code(empty, 0)));
+}

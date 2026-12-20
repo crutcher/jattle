@@ -89,7 +89,7 @@ syntax tree (green, lossless)
 Expr (AST)
    │  lower          crates/lower
    ▼
-IR (per method: slots, statements, jumps)
+IR (per method: slots, statements, jumps)    crates/ir
    │  evaluate       crates/eval ── types (crates/types) ── heap (crates/heap)
    ▼
 values, output, errors
@@ -103,6 +103,7 @@ values, output, errors
 | `crates/nat`, `crates/bigint`, `crates/bigfloat` | Numbers of any size: naturals, Julia's `BigInt` and `BigFloat` |
 | `crates/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
 | `crates/heap` | The object store, value layout and the garbage collector |
+| `crates/ir` | The IR, Julia's untyped lowered `CodeInfo`, and its well-formedness |
 | `crates/lower` | Scope resolution and lowering from the AST to IR |
 | `crates/eval` | The interpreter, method tables and dispatch |
 | `crates/base` | Builtin functions, and the prelude written in Julia |
