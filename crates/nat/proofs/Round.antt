@@ -5,16 +5,10 @@ from Rattle.nat.types use Rounding, ToZero, AwayFromZero, NearestEven, NearestAw
 from RattleGenerated.Prelude use Bool, cond, eqb, ltb, leb, not, false, true, ◌&&◌, ◌||◌, ◌⊎◌, inl, inr
 from Rattle.facts.specs.Lemmas.Arith use mod-low
 from native.Bits use log2_self-le, lt-log2_self, two-pow-pos, two-pow-le-two-pow, two-pow-lt-two-pow
-from native.Nat use mul-div-mul_right, mul-lt-mul_of_pos_right
 from native.Nat use
     div-add-mod, div-one, mod-one, mod-lt, div-lt_iff_lt-mul, le-div_iff_mul-le, pow-add, pow-zero, pow-suc,
     mod-eq_of_lt, div-eq_of_lt
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
-from Prim.Native.Nat use compare
-from RattleIeee.Round use nearest, size, round, units
-from RattleIeee.Float use Format, binary64, Float
-from native.Nat use mul-le-mul_right, div-one
-from RattleSep.Proofs.Ieee.Digits use size-lt, size_reaches, size-gt
 
 -- `log2` is fixed by its bounds.
 pub log2-unique : (n k : ℕ) → 2 ^ k ≤ n → n < 2 ^ (k + 1) → log2 n ≡ k
@@ -171,83 +165,3 @@ round-carry mode n w p r bl m pos gt high low ri pb rb mi =
     ( grind (m-is, v)
     , grind (v, width-pow (p + s))
     , grind (v, high, ws) )
-
--- ---- IEEE's rounding (RattleIeee.Round) in these terms, for conversions to floats (#197)
-
--- IEEE's `size` is `width`.
-pub width-size : (n : ℕ) → width n ≡ size n
-width-size n = width-of-bounds n (size n) (size-lt n) (λ pos. size_reaches n (size n - 1) (omega only pos))
-
--- IEEE's `nearest`, given how twice the remainder compares with the unit, rounds as `NearestEven`.
-pub nearest-even : (q r u : ℕ) → nearest q (compare (r * 2) u) ≡ q + cond (round_up NearestEven q r u) 1 0
-nearest-even q r u =
-    let two : 0 < 2 = omega only in
-    let bit = mod-lt q two in
-    grind_qf (bit)
-
--- A remainder scales with what it divides.
-pub mod-scaled : (n k c : ℕ) → 0 < c → (n * c) % (k * c) ≡ (n % k) * c
-mod-scaled n k c pos =
-    let q = mul-div-mul_right {m = c} n k pos in
-    let whole = div-add-mod (n * c) (k * c) in
-    let part = div-add-mod n k in
-    grind (q, whole, part)
-
--- So does a comparison.
-pub compare-scaled : (a b c : ℕ) → 0 < c → compare (a * c) (b * c) ≡ compare a b
-compare-scaled a b c pos =
-    let cases : (a < b) ⊎ (a ≡ b) ⊎ (b < a) = omega in
-    elim cases [
-      | inl lt ↦ let s = mul-lt-mul_of_pos_right {m = a} {n = b} {k = c} lt pos in grind_qf (lt, s)
-      | inr rest ↦
-          elim rest [
-            | inl eq ↦ grind_qf (eq)
-            | inr gt ↦ let s = mul-lt-mul_of_pos_right {m = b} {n = a} {k = c} gt pos in grind_qf (gt, s)
-          ]
-    ]
-
--- What IEEE's `round` computes from an integer `n` of 53 bits or more: scaled up by `2 ^ low`, cut at
--- `size - 53`, and rounded by `nearest`, it is `rounded NearestEven n (width n - 53)`.
-pub round-quotient : (n l : ℕ) → 53 ≤ width n →
-    nearest (n * 2 ^ l / 2 ^ ((width n - 53) + l)) (compare (n * 2 ^ l % 2 ^ ((width n - 53) + l) * 2) (2 ^ ((width n - 53) + l)))
-      ≡ rounded NearestEven n (width n - 53)
-round-quotient n l wide =
-    let sh = width n - 53 in
-    let c = 2 ^ l in
-    let pos : 0 < c = two-pow-pos l in
-    let split : 2 ^ (sh + l) ≡ 2 ^ sh * c = pow-add 2 sh l in
-    let q : n * c / (2 ^ sh * c) ≡ n / 2 ^ sh = mul-div-mul_right {m = c} n (2 ^ sh) pos in
-    let r : n * c % (2 ^ sh * c) ≡ (n % 2 ^ sh) * c = mod-scaled n (2 ^ sh) c pos in
-    let cmp : compare ((n % 2 ^ sh) * 2 * c) (2 ^ sh * c) ≡ compare ((n % 2 ^ sh) * 2) (2 ^ sh) =
-      compare-scaled ((n % 2 ^ sh) * 2) (2 ^ sh) c pos in
-    let near = nearest-even (n / 2 ^ sh) (n % 2 ^ sh) (2 ^ sh) in
-    grind (split, q, r, cmp, near)
-
--- Shifting a nonzero number up by `l` bits widens it by `l`.
-pub width-shift : (n l : ℕ) → 0 < n → width (n * 2 ^ l) ≡ width n + l
-width-shift n l pos =
-    let w = size n in
-    let is : width n ≡ w = width-size n in
-    let below : n < 2 ^ w = size-lt n in
-    let one : 2 ^ 0 ≤ n = grind (pow-zero 2, pos) in
-    let wide : 0 < w = size-gt n 0 one in
-    let above : 2 ^ (w - 1) ≤ n = size_reaches n (w - 1) (omega only wide) in
-    let c = two-pow-pos l in
-    let hi : n * 2 ^ l < 2 ^ w * 2 ^ l = mul-lt-mul_of_pos_right {m = n} {n = 2 ^ w} {k = 2 ^ l} below c in
-    let lo : 2 ^ (w - 1) * 2 ^ l ≤ n * 2 ^ l = mul-le-mul_right (2 ^ l) above in
-    let p1 = pow-add 2 w l in
-    let p2 = pow-add 2 (w - 1) l in
-    let back : w - 1 + l ≡ w + l - 1 = omega only wide in
-    grind (width-of-bounds (n * 2 ^ l) (w + l) (grind (hi, p1)) (λ _. grind (lo, p2, back)), is)
-
--- IEEE's `round` of an integer of 53 bits or more, in binary64: the quotient `rounded NearestEven`
--- keeps, as `units` of the smallest subnormal (2 ^ -1074).
-pub round-int : (s : Bool) (n : ℕ) → 53 ≤ width n →
-    round binary64 s n 1 ≡ units binary64 s (rounded NearestEven n (width n - 53)) ((width n - 53) + 1074)
-round-int s n wide =
-    let pos : 0 < n = grind (wide) in
-    let shifted = width-shift n 1074 pos in
-    let sized : size (n * 2 ^ 1074 / 1) ≡ width n + 1074 = grind (div-one (n * 2 ^ 1074), width-size (n * 2 ^ 1074), shifted) in
-    let k : size (n * 2 ^ 1074 / 1) - 53 ≡ (width n - 53) + 1074 = omega only (sized, wide) in
-    let q = round-quotient n 1074 wide in
-    grind (k, q, div-one (n * 2 ^ 1074))
