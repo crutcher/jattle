@@ -35,7 +35,7 @@ Each user sees only the outermost layer it needs. The shared parts underneath ar
    - **Text:** `to_digits` and `from_digits` in bases 2 to 62.
    - **Rounding:** `round_to(n, p, mode)` keeps the top `p` bits under a rounding mode, and says how far it shifted and whether it was exact.
 2. **Shared internal parts of `Nat`**, which none of its users see:
-   - **Carry chains.** One proved pattern serves `add`, `sub`, `mul_small_add` and the shifts. Each walks limbs with a word of carry, and they share one set of lemmas on `value_below` (the limb lemmas in `proofs/Limbs.antt`, exported through `lemmas/` for the crates above).
+   - **Carry chains.** One proved pattern serves `add`, `sub`, `mul_small_add` and the shifts. Each walks limbs with a word of carry, and they share one set of lemmas on `value_below` (the limb lemmas in `proofs/Limbs.antt`, to be exported through `lemmas/` for the crates above (#118)).
    - **`divrem_small`.** Text in a base and decimal conversion both use it.
    - **`round_to`.** It serves `BigFloat`, conversion to `Float64` and `Float32`, the values of float literals, and `validate_tokens`.
 3. **`BigInt`** (`crates/bigint`, #96): a sign and a `Nat`, with the model `ℤ`. The three division roundings come from `Nat.divrem` and an adjustment. Two's complement bit operations come from the magnitude operations, through the identity `-x = !(x - 1)`.
@@ -43,5 +43,5 @@ Each user sees only the outermost layer it needs. The shared parts underneath ar
 
 ## Tooling, from the start
 
-- **Differential fuzzing** (T1, #100). One driver protocol serves every number crate: an operation per line, with operands in hex. The operations are generated from one table, which also gives the Julia expression for each one, so Julia's GMP and MPFR are the oracle. Generators favour edge cases, failures are shrunk, and each failure is kept as a regression test.
+- **Differential fuzzing** (T1, #100). One driver protocol serves every number crate: an operation per line, with operands in hex. Each operation is named in three tables that must agree: its operand kinds in `tools/difftest.py`, its Julia expression in `tools/difftest/CRATE.jl` (so Julia's GMP and MPFR are the oracle), and the driver's dispatch. `tools/difftest_test.py` checks that they agree, and an operation that either side doesn't know stops the run. Generators favour edge cases, failures are shrunk, and each failure is kept as a regression test.
 - **Proof tooling.** A tool reads a crate's `.dev` output and prints, for each open goal, its facts by name and a skeleton answer with its imports. The limb lemmas form a library that the number crates share.

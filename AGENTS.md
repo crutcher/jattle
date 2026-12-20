@@ -16,6 +16,10 @@ wrong text. In the Rattle checkout (see [the toolchain page](docs/TOOLCHAIN.md))
 
 Check that `rattle/build/rattle` exists in the Rattle checkout. Building it takes hours.
 
+## Before writing a utility
+
+Look in [the index of foundation libraries](docs/LIBRARIES.md) first, and in Rattle's and AnTT's libraries before proving a general lemma. A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet the standard on that page: docs written for agents, grouped by meaning, and tested beyond their proofs.
+
 ## Layout
 
 Each crate under `crates/` has:

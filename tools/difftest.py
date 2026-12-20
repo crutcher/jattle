@@ -228,6 +228,10 @@ def compare(crate, cases):
     got, want = run_driver(crate, lines), run_julia(crate, lines)
     if len(got) != len(lines) or len(want) != len(lines):
         sys.exit(f"error: {len(lines)} cases gave {len(got)} answers from the driver and {len(want)} from Julia")
+    for text, g, w in zip(lines, got, want):
+        if g == "unknown" or w == "unknown":
+            side = "the driver" if g == "unknown" else "Julia"
+            sys.exit(f"error: {side} doesn't know the operation in `{text}`: the operation tables are out of step")
     return [None if g == w else (g, w) for g, w in zip(got, want)]
 
 

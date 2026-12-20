@@ -4,6 +4,7 @@
 """
 
 import random
+import re
 import unittest
 
 import difftest
@@ -88,6 +89,28 @@ class ShrinkTest(unittest.TestCase):
     def test_a_passing_stream_is_left_alone(self):
         stream = [0, 1, 3, 0]
         self.assertEqual(shrink(nat_from, lambda ns: [False] * len(ns), stream), stream)
+
+
+class TablesTest(unittest.TestCase):
+    """The operation tables of each crate, and the edge values, are written in several places: they must agree."""
+
+    def test_operation_tables_agree(self):
+        for crate, spec in difftest.CRATES.items():
+            julia = (difftest.ROOT / f"tools/difftest/{crate}.jl").read_text()
+            julia_ops = set(re.findall(r'^\s*"(\w+)" =>', julia, re.M))
+            driver = (difftest.ROOT / spec["driver"].split(":")[0].lstrip("/") / "src/main.rt").read_text()
+            driver_ops = set(re.findall(r'op == b"(\w+)"', driver))
+            self.assertEqual(set(spec["ops"]), julia_ops, f"{crate}: difftest.py and {crate}.jl")
+            self.assertEqual(set(spec["ops"]), driver_ops, f"{crate}: difftest.py and the driver")
+
+    def test_edges_and_limit_match_check(self):
+        source = (difftest.ROOT / "crates/check/src/lib.rt").read_text()
+        block = source[source.index("const EDGES"):]
+        block = block[block.index("= [") + 3:block.index("];")]
+        edges = [int(v.replace("_", ""), 0) for v in re.findall(r"0x[0-9a-f_]+|\d+", block)]
+        self.assertEqual(edges, difftest.EDGES)
+        limit = int(re.search(r"const LIMIT: usize = (\d+);", source).group(1))
+        self.assertEqual(limit, Choices.LIMIT)
 
 
 if __name__ == "__main__":
