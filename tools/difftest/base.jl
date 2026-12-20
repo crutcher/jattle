@@ -14,6 +14,15 @@ f64(x) = reinterpret(Float64, UInt64(x))
 bits(x::Float64) = reinterpret(UInt64, x)
 
 const OPS = Dict(
+    "feq" => (a, b) -> f64(a) == f64(b),
+    "flt" => (a, b) -> f64(a) < f64(b),
+    "fle" => (a, b) -> f64(a) <= f64(b),
+    "itof" => (a, b) -> bits(Float64(i64(a))),
+    "ftoi" => (a, b) -> try
+        word(Int64(f64(a)))
+    catch e
+        e isa InexactError ? :InexactError : rethrow()
+    end,
     "fadd" => (a, b) -> bits(f64(a) + f64(b)),
     "fsub" => (a, b) -> bits(f64(a) - f64(b)),
     "fmul" => (a, b) -> bits(f64(a) * f64(b)),

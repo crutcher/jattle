@@ -13,7 +13,7 @@ depends on this crate.
 
 | Module | What it holds |
 |---|---|
-| `float64` | `Float64` arithmetic (`specs/Float64.antt`): `fadd`, `fsub`, `fmul`, `fdiv` (IEEE binary64, round to nearest, through `MaybeNan<f64>`) and `fneg`, with NaN bits as Julia gives them on x86: an invalid operation gives the default NaN `0xfff8000000000000`, a NaN operand propagates (the first, quieted), and negation flips the sign bit. |
+| `float64` | `Float64` arithmetic (`specs/Float64.antt`): `fadd`, `fsub`, `fmul`, `fdiv` (IEEE binary64, round to nearest, through `MaybeNan<f64>`) and `fneg`, with NaN bits as Julia gives them on x86: an invalid operation gives the default NaN `0xfff8000000000000`, a NaN operand propagates (the first, quieted), and negation flips the sign bit. `feq`, `flt`, `fle` are IEEE's comparisons; `to_float` is `Float64(i)` (rounded to nearest), and `to_int` is `Int64(x)`, exact or `InexactError`. |
 | `int64` | `Int64` builtins on two's complement words (`specs/Int64.antt`): `add`, `sub`, `mul`, `neg` wrap; `div`, `fld`, `cld`, `remainder`, `modulo` give an `Outcome`, `DivideError` on a zero divisor and on `typemin ÷ -1` for `div`, `fld` and `cld` (whose `rem` and `mod` are 0); `less`; `band`, `bor`, `bxor`, `bnot`; `shl`, `sshr` (`>>`), `ushr` (`>>>`) by any `Int64` count, a negative one shifting the other way. |
 | `values` | `Value` (`Int(u64)`, an `Int64` as its two's complement word; `Float(f64)`; `Bool`; `Nothing`), `Exception` (M4's: `DivideError`, `InexactError`, `MethodError(name)`, `UndefVarError(name)`, `TypeError`, `StackOverflowError`), `Outcome` (`Ok(value)` or `Thrown(exception)`), each with a `Model` to its spec type; `same`, Julia's `===` (`specs.identical`: a float by its bits); and `Show` for each, for tests. |
 
@@ -21,7 +21,7 @@ depends on this crate.
 
 | File | What it defines |
 |---|---|
-| [`Float64.antt`](specs/Float64.antt) | `default_nan`, `quiet`, `julia` (an operation's NaN bits from its operands and IEEE's result), and each operation. |
+| [`Float64.antt`](specs/Float64.antt) | `default_nan`, `quiet`, `julia` (an operation's NaN bits from its operands and IEEE's result), each operation, the comparisons, and the conversions (`to_int` in the operations the code uses: in range, and the cast toward zero rounding back to `x`). |
 | [`Int64.antt`](specs/Int64.antt) | The `Int64` builtins over words: `is_neg`, `mag`, `of_signed`, the quotient and remainder toward zero, and each builtin. |
 | [`Lib.antt`](specs/Lib.antt) | `Value` (a float is Rattle's IEEE `Float`, which `f64` is), `signed` (the `Int64` a word stands for), `identical`, `Exception`, `Outcome`. |
 

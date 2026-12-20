@@ -16,11 +16,13 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
 - **Input:** one operation a line, `op a b`, with each operand an `Int64` as its word, or a
   `Float64` as its bits, in hex.
   - `fadd`, `fsub`, `fmul`, `fdiv`, `fneg` (`fneg` ignores `b`)
+  - `feq`, `flt`, `fle`; `itof` (`Float64(a)` of a word) and `ftoi` (`Int64(a)` of float bits); both ignore `b`
   - `iadd`, `isub`, `imul`, `ineg`, `inot`, `iand`, `ior`, `ixor` (`ineg` and `inot` ignore `b`)
   - `idiv`, `irem`, `imod`, `ifld`, `icld`
   - `ilt`
   - `ishl`, `isshr`, `iushr` (`b` is the count)
-- **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, or `DivideError`.
+- **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt` and the float
+  comparisons, or `DivideError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with
   the input; `difftest.py` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
