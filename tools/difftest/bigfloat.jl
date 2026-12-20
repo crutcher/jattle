@@ -32,6 +32,10 @@ OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
     "div" => two(/),
+    "tof64" => (a, pa, k, m) -> pa < 1 ? :error : begin
+        y = Float64(scaled(a, pa, k), MODES[Int(m) + 1])
+        isnan(y) ? :nan : Symbol(string(reinterpret(UInt64, y), base = 16))
+    end,
     "fromf64" => (w, p, m) -> p < 1 ? :error : show_float(BigFloat(reinterpret(Float64, UInt64(w)), MODES[Int(m) + 1]; precision = Int(p))),
     "fma" => (a, pa, ka, b, pb, kb, c, pc, kc, p, m) -> (pa < 1 || pb < 1 || pc < 1 || p < 1) ? :error : begin
         x, y, z = scaled(a, pa, ka), scaled(b, pb, kb), scaled(c, pc, kc)
