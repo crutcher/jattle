@@ -15,6 +15,14 @@ function show_float(x::BigFloat)
     Symbol((signbit(x) ? "-" : "") * string(m, base = 16) * ":" * string(e))
 end
 
+# `f` of the operands under precision `p` and mode `m`, as Julia's operators round.
+under(f, p, m) = setprecision(() -> setrounding(f, BigFloat, MODES[Int(m) + 1]), BigFloat, Int(p))
+
 OPS = Dict(
+    "mul" => (a, pa, b, pb, p, m) -> (pa < 1 || pb < 1 || p < 1) ? :error : begin
+        x = BigFloat(a; precision = Int(pa))
+        y = BigFloat(b; precision = Int(pb))
+        show_float(under(() -> x * y, p, m))
+    end,
     "frombig" => (a, p, m) -> p < 1 ? :error : show_float(BigFloat(a, MODES[Int(m) + 1]; precision = Int(p))),
 )
