@@ -3,7 +3,8 @@
 -- MPFR's range [emin, emax]. Every operation's result is its exact value, rounded by `round_exact`.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from RattleGenerated.Prelude use Bool, false, true, cond, not, eqb, ltb, leb, ◌&&◌, ◌||◌
-from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, eqb_ℤ
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, eqb_ℤ, magnitude
+from std.Bool use beq
 from Rattle.nat.specs use width, round_value
 from Rattle.nat.types use Rounding
 from Rattle.nat.types use ToZero as MagToZero, AwayFromZero as MagAway, NearestEven as MagEven, NearestAway as MagNearAway
@@ -81,8 +82,8 @@ as_big Finite s m e = big_fin s m e
 -- Each value has one form: a precision of at least 1, and a finite value's mantissa of exactly
 -- `p` bits and exponent in range.
 abbrev pub Canonical : ℕ → Class → ℕ → ℤ → Type 0
-Canonical p Finite m e = (1 ≤ p) × (2 ^ (p - 1) ≤ m) × (m < 2 ^ p) × (ltb_ℤ e emin ≡ false) × (ltb_ℤ emax e ≡ false)
-Canonical p _ m e = 1 ≤ p
+Canonical p Finite m e = (1 ≤ p) × (p < 2 ^ 62) × (2 ^ (p - 1) ≤ m) × (m < 2 ^ p) × (ltb_ℤ e emin ≡ false) × (ltb_ℤ emax e ≡ false)
+Canonical p _ m e = (1 ≤ p) × (p < 2 ^ 62)
 
 -- A BigFloat's precision.
 abbrev pub precision_of : Mp → ℕ
@@ -113,3 +114,56 @@ mul_value _ _ _ (big_fin s _ _) _ (big_inf t) = big_inf (xor s t)
 mul_value _ _ _ (big_fin s _ _) _ (big_zero t) = big_zero (xor s t)
 mul_value mode p p1 (big_fin s m e) p2 (big_fin t n f) =
     round_exact mode p (xor s t) (m * n) ((e -ℤ pos p1) +ℤ (f -ℤ pos p2))
+
+-- ---- Sums
+
+-- The sign MPFR gives an exact zero sum of opposite signs: + but rounding down.
+abbrev pub is_down : Mode → Bool
+is_down Down = true
+is_down Nearest = false
+is_down ToZero = false
+is_down FromZero = false
+is_down Up = false
+
+-- The exact sum of `± m × 2^x` and `± n × 2^y` (each at its last bit's exponent), rounded to `p` bits:
+-- both written at the lower exponent, added or subtracted by sign, and an exact zero signed as MPFR does.
+abbrev pub sum_value : Mode → ℕ → Bool → ℕ → ℤ → Bool → ℕ → ℤ → Big
+sum_value mode p s m x t n y =
+    let lo = cond (ltb_ℤ x y) x y in
+    let a = m * 2 ^ magnitude (x -ℤ lo) in
+    let b = n * 2 ^ magnitude (y -ℤ lo) in
+    cond (beq s t) (round_exact mode p s (a + b) lo)
+      (cond (ltb b a) (round_exact mode p s (a - b) lo)
+        (cond (ltb a b) (round_exact mode p t (b - a) lo) (big_zero (is_down mode))))
+
+-- A sum, rounded to `p` bits by `mode`, as MPFR's mpfr_add: NaN with a NaN or for ∞ - ∞, an infinity
+-- with an infinity, a zero's partner rounded, and two zeros of one sign that zero.
+abbrev pub add_value : Mode → ℕ → ℕ → Big → ℕ → Big → Big
+add_value _ _ _ big_nan _ _ = big_nan
+add_value _ _ _ (big_inf _) _ big_nan = big_nan
+add_value _ _ _ (big_inf s) _ (big_inf t) = cond (beq s t) (big_inf s) big_nan
+add_value _ _ _ (big_inf s) _ (big_zero _) = big_inf s
+add_value _ _ _ (big_inf s) _ (big_fin _ _ _) = big_inf s
+add_value _ _ _ (big_zero _) _ big_nan = big_nan
+add_value _ _ _ (big_zero _) _ (big_inf t) = big_inf t
+add_value mode _ _ (big_zero s) _ (big_zero t) = cond (beq s t) (big_zero s) (big_zero (is_down mode))
+add_value mode p _ (big_zero _) p2 (big_fin t n y) = round_exact mode p t n (y -ℤ pos p2)
+add_value _ _ _ (big_fin _ _ _) _ big_nan = big_nan
+add_value _ _ _ (big_fin _ _ _) _ (big_inf t) = big_inf t
+add_value mode p p1 (big_fin s m x) _ (big_zero _) = round_exact mode p s m (x -ℤ pos p1)
+add_value mode p p1 (big_fin s m x) p2 (big_fin t n y) = sum_value mode p s m (x -ℤ pos p1) t n (y -ℤ pos p2)
+
+-- A value with its sign flipped (a NaN stays a NaN).
+abbrev pub neg_big : Big → Big
+neg_big big_nan = big_nan
+neg_big (big_inf s) = big_inf (not s)
+neg_big (big_zero s) = big_zero (not s)
+neg_big (big_fin s m e) = big_fin (not s) m e
+
+-- `x × 2^k` (x at precision `q`), rounded to `p` bits by `mode`, as Julia's `ldexp` (MPFR's
+-- mpfr_mul_2si), which rounds to the default precision like the other operations.
+abbrev pub ldexp_value : Mode → ℕ → ℕ → Big → ℤ → Big
+ldexp_value _ _ _ big_nan _ = big_nan
+ldexp_value _ _ _ (big_inf s) _ = big_inf s
+ldexp_value _ _ _ (big_zero s) _ = big_zero s
+ldexp_value mode p q (big_fin s m e) k = round_exact mode p s m ((e -ℤ pos q) +ℤ k)
