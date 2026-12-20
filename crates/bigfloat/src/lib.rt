@@ -213,6 +213,83 @@ impl BigFloat {
         }
     }
 
+    /// `self × y + z`, rounded once to `precision` bits by `mode`, as Julia's `fma` under
+    /// `setprecision(precision)` and `setrounding(mode)` (`specs.fma_value`, MPFR's mpfr_fma).
+    pub fn fma(&self, y: &BigFloat, z: &BigFloat, precision: u64, mode: Mode) -> BigFloat
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures { result ≡ mp precision (specs.fma_value mode precision (specs.precision_of self.now) (specs.value_of self.now) (specs.precision_of y.now) (specs.value_of y.now) (specs.precision_of z.now) (specs.value_of z.now)) }
+    {
+        let negative = self.negative != y.negative;
+        match (self.class, y.class) {
+            (Class::Nan, _) => BigFloat::nan(precision),
+            (_, Class::Nan) => BigFloat::nan(precision),
+            (Class::Inf, Class::Zero) => BigFloat::nan(precision),
+            (Class::Zero, Class::Inf) => BigFloat::nan(precision),
+            (Class::Inf, _) => BigFloat::fma_inf(precision, negative, z),
+            (_, Class::Inf) => BigFloat::fma_inf(precision, negative, z),
+            (Class::Zero, _) => BigFloat::fma_zero(precision, mode, negative, z),
+            (_, Class::Zero) => BigFloat::fma_zero(precision, mode, negative, z),
+            (Class::Finite, Class::Finite) => {
+                // The exact product, then one rounding with z, as add does (specs.fma_fin).
+                let product = self.mantissa.mul(&y.mantissa);
+                let k = (self.exponent as i128 - self.precision as i128) + (y.exponent as i128 - y.precision as i128);
+                match z.class {
+                    Class::Nan => BigFloat::nan(precision),
+                    Class::Inf => BigFloat::inf(precision, z.negative),
+                    Class::Zero => BigFloat::from_exact(precision, mode, negative, &product, k),
+                    Class::Finite => {
+                        let kz = z.exponent as i128 - z.precision as i128;
+                        if k >= kz {
+                            BigFloat::sum_ordered(precision, mode, negative, &product, k, z.negative, &z.mantissa, kz, z.precision)
+                        } else {
+                            BigFloat::sum_ordered(precision, mode, z.negative, &z.mantissa, kz, negative, &product, k, self.precision + y.precision)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `x·y + z` for an infinite product of sign `negative` (`specs.fma_inf`).
+    fn fma_inf(precision: u64, negative: bool, z: &BigFloat) -> BigFloat
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures { result ≡ mp precision (specs.fma_inf negative (specs.value_of z.now)) }
+    {
+        match z.class {
+            Class::Nan => BigFloat::nan(precision),
+            Class::Inf => {
+                if z.negative == negative {
+                    BigFloat::inf(precision, negative)
+                } else {
+                    BigFloat::nan(precision)
+                }
+            }
+            _ => BigFloat::inf(precision, negative),
+        }
+    }
+
+    /// `x·y + z` for a zero product of sign `negative` (`specs.fma_zero`).
+    fn fma_zero(precision: u64, mode: Mode, negative: bool, z: &BigFloat) -> BigFloat
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures { result ≡ mp precision (specs.fma_zero mode precision negative (specs.precision_of z.now) (specs.value_of z.now)) }
+    {
+        match z.class {
+            Class::Nan => BigFloat::nan(precision),
+            Class::Inf => BigFloat::inf(precision, z.negative),
+            Class::Zero => {
+                if z.negative == negative {
+                    BigFloat::zero(precision, negative)
+                } else {
+                    BigFloat::zero(precision, matches!(mode, Mode::Down))
+                }
+            }
+            Class::Finite => {
+                let k = z.exponent as i128 - z.precision as i128;
+                BigFloat::from_exact(precision, mode, z.negative, &z.mantissa, k)
+            }
+        }
+    }
+
     /// `self + other`, rounded to `precision` bits by `mode`, as Julia's `+` under
     /// `setprecision(precision)` and `setrounding(mode)` (`specs.add_value`, MPFR's mpfr_add).
     pub fn add(&self, other: &BigFloat, precision: u64, mode: Mode) -> BigFloat
@@ -302,7 +379,7 @@ impl BigFloat {
     fn sum_ordered(precision: u64, mode: Mode, s: bool, m: &Nat, x: i128, t: bool, n: &Nat, y: i128, q: u64) -> BigFloat
         requires { (1 ≤ precision) × (precision < 2 ^ 62) }
         requires order { ltb_ℤ x y ≡ false }
-        requires sizes { (0 < m.now) × (0 < n.now) × (n.now < 2 ^ q) × (q < 2 ^ 62) }
+        requires sizes { (0 < m.now) × (0 < n.now) × (n.now < 2 ^ q) × (q < 2 ^ 63) }
         requires ranges { (ltb_ℤ x (neg_ℤ (pos (2 ^ 64))) ≡ false) × (ltb_ℤ (pos (2 ^ 64)) x ≡ false) × (ltb_ℤ y (neg_ℤ (pos (2 ^ 64))) ≡ false) × (ltb_ℤ (pos (2 ^ 64)) y ≡ false) }
         ensures { result ≡ mp precision (specs.sum_value mode precision s m.now x t n.now y) }
     {

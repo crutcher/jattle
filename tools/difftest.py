@@ -196,6 +196,7 @@ CRATES = {
             "sub": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
             "div": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
             "sqrt": ["int", "precision", "bfexp", "precision", "bfmode"],
+            "fma": ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
         },
     },
     "bigint": {
