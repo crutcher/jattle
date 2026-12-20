@@ -99,7 +99,12 @@ def gen_shift(c):
     return max(0, 64 * c.draw(5) + c.draw(2) - 1)
 
 
-GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift}
+def gen_exponent(c):
+    """A small exponent, so that powers stay a few hundred limbs."""
+    return c.draw(20)
+
+
+GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent}
 
 
 def size(n):
@@ -130,13 +135,15 @@ CRATES = {
             "lowbits": ["nat", "shift"],
             "setbit": ["nat", "shift"],
             "shr": ["nat", "shift"],
+            "pow": ["nat", "exponent"],
+            "gcd": ["nat", "nat"],
             "div": ["nat", "nat"],
             "rem": ["nat", "nat"],
             "divsmall": ["nat", "word"],
             "remsmall": ["nat", "word"],
         },
         # Operations whose second operand is worth making equal to the first now and then.
-        "same": {"sub", "lt", "eq", "and", "or", "xor", "andnot", "div", "rem"},
+        "same": {"sub", "lt", "eq", "and", "or", "xor", "andnot", "div", "rem", "gcd"},
     },
 }
 
