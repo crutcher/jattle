@@ -1,0 +1,224 @@
+//! Julia's `BigFloat`, with MPFR's semantics: each value has its own precision, and is NaN, a
+//! signed infinity, a signed zero, or `± 0.m × 2^e` with a mantissa of exactly that many bits and an
+//! exponent in MPFR's range. Every operation's result is its exact value, rounded by Julia's mode
+//! (`specs.round_exact`). See README.md.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+use bigint::BigInt;
+use nat::{Nat, Rounding};
+
+ghost { from RattleIntegers.Integer use pos, neg_ℤ, magnitude, ltb_ℤ, ◌+ℤ◌ };
+ghost { from RattleGenerated.Prelude use eqb };
+ghost { from Rattle.nat.specs use width };
+ghost { from Rattle.bigfloat.specs use mp, Big, big_nan, big_inf, big_zero, big_fin };
+
+/// Julia's rounding modes for `BigFloat`: `RoundNearest` (ties to even), `RoundToZero`,
+/// `RoundFromZero`, `RoundUp` and `RoundDown`.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Nearest,
+    ToZero,
+    FromZero,
+    Up,
+    Down,
+}
+
+/// What a value is: the fields that matter for each are in `specs.as_big`.
+#[derive(Clone, Copy)]
+pub enum Class {
+    Nan,
+    Inf,
+    Zero,
+    Finite,
+}
+
+/// The largest and least exponents, as MPFR has them under Julia.
+const EMAX: i128 = 4611686018427387903;
+const EMIN: i128 = -4611686018427387903;
+
+/// A `BigFloat`. A finite value is `± mantissa × 2^(exponent - precision)`, with a mantissa of exactly
+/// `precision` bits.
+#[derive(Drop)]
+pub struct BigFloat {
+    precision: u64,
+    class: Class,
+    negative: bool,
+    mantissa: Nat,
+    exponent: i64,
+    ghost canonical: { specs.Canonical precision class mantissa exponent },
+}
+
+impl Model for BigFloat {
+    ghost Value = { specs.Mp };
+    ghost BigFloat = { λ precision class negative mantissa exponent. mp precision (specs.as_big class negative mantissa exponent) };
+}
+
+/// Julia's mode as a rounding of the magnitude of a number with this sign.
+fn magnitude_mode(mode: Mode, negative: bool) -> Rounding
+    ensures { result ≡ specs.magnitude_mode mode negative }
+{
+    match mode {
+        Mode::Nearest => Rounding::NearestEven,
+        Mode::ToZero => Rounding::ToZero,
+        Mode::FromZero => Rounding::AwayFromZero,
+        Mode::Up => if negative { Rounding::ToZero } else { Rounding::AwayFromZero },
+        Mode::Down => if negative { Rounding::AwayFromZero } else { Rounding::ToZero },
+    }
+}
+
+impl BigFloat {
+    pub fn nan(precision: u64) -> BigFloat
+        requires { 1 ≤ precision }
+        ensures { result ≡ mp precision big_nan }
+    {
+        BigFloat { precision, class: Class::Nan, negative: false, mantissa: Nat::zero(), exponent: 0 }
+    }
+
+    pub fn inf(precision: u64, negative: bool) -> BigFloat
+        requires { 1 ≤ precision }
+        ensures { result ≡ mp precision (big_inf negative) }
+    {
+        BigFloat { precision, class: Class::Inf, negative, mantissa: Nat::zero(), exponent: 0 }
+    }
+
+    pub fn zero(precision: u64, negative: bool) -> BigFloat
+        requires { 1 ≤ precision }
+        ensures { result ≡ mp precision (big_zero negative) }
+    {
+        BigFloat { precision, class: Class::Zero, negative, mantissa: Nat::zero(), exponent: 0 }
+    }
+
+    pub fn precision(&self) -> u64
+        ensures { result ≡ specs.precision_of self.now }
+    {
+        self.precision
+    }
+
+    /// What the value is: NaN, an infinity, a zero, or finite.
+    pub fn class(&self) -> Class {
+        self.class
+    }
+
+    /// The sign bit (a NaN's is false).
+    pub fn is_negative(&self) -> bool {
+        self.negative
+    }
+
+    /// A finite value's mantissa, of exactly `precision` bits, and 0 for the rest.
+    pub fn mantissa(&self) -> Nat {
+        self.mantissa.clone()
+    }
+
+    /// A finite value's exponent: the value is `± 0.mantissa × 2^exponent`. 0 for the rest.
+    pub fn exponent(&self) -> i64 {
+        self.exponent
+    }
+
+    /// `x`, rounded to `precision` bits by `mode`, as Julia's `BigFloat(x; precision)` under
+    /// `rounding`.
+    pub fn from_bigint(x: &BigInt, precision: u64, mode: Mode) -> BigFloat
+        requires { 1 ≤ precision }
+        ensures { result ≡ mp precision (specs.round_exact mode precision (ltb_ℤ x.now (pos 0)) (magnitude x.now) (pos 0)) }
+    {
+        BigFloat::from_exact(precision, mode, x.is_negative(), &x.magnitude(), 0)
+    }
+
+    /// `± n × 2^k`, rounded to `precision` bits by `mode`: what every operation gives
+    /// (`specs.round_exact`, part by part).
+    fn from_exact(precision: u64, mode: Mode, negative: bool, n: &Nat, k: i128) -> BigFloat
+        requires { 1 ≤ precision }
+        requires bounded { (ltb_ℤ k (neg_ℤ (pos (2 ^ 100))) ≡ false) × (ltb_ℤ (pos (2 ^ 100)) k ≡ false) }
+        ensures { result ≡ mp precision (specs.round_exact mode precision negative n.now k) }
+    {
+        if n.is_zero() {
+            return BigFloat::zero(precision, negative);
+        }
+        let rm = magnitude_mode(mode, negative);
+        let (m, shift, _) = n.round_to(precision, rm);
+        // Past a shift of 2^110 the exponent is past EMAX, since |k| ≤ 2^100.
+        if shift > (1u128 << 110) {
+            return BigFloat::overflowed(precision, rm, negative);
+        }
+        let (mantissa, width) = normalized(m, shift, precision);
+        let e = width as i128 + k;
+        if e > EMAX {
+            return BigFloat::overflowed(precision, rm, negative);
+        }
+        // The exact value's exponent. A number 2^110 bits wide is far above EMIN.
+        let length = n.bit_length();
+        if length < (1u128 << 110) && (length as i128) + k < EMIN {
+            return BigFloat::underflowed(precision, rm, negative, (length as i128) + k, is_power(n));
+        }
+        BigFloat { precision, class: Class::Finite, negative, mantissa, exponent: e as i64 }
+    }
+
+    /// Past EMAX (`specs.overflow`): an infinity, or toward zero the largest finite value.
+    fn overflowed(precision: u64, rm: Rounding, negative: bool) -> BigFloat
+        requires { 1 ≤ precision }
+        ensures { result ≡ mp precision (specs.overflow rm precision negative) }
+    {
+        match rm {
+            Rounding::ToZero => {
+                let most = Nat::from_u64(1).shl(precision).sub(&Nat::from_u64(1));
+                BigFloat { precision, class: Class::Finite, negative, mantissa: most, exponent: EMAX as i64 }
+            }
+            Rounding::AwayFromZero => BigFloat::inf(precision, negative),
+            Rounding::NearestEven => BigFloat::inf(precision, negative),
+            Rounding::NearestAway => BigFloat::inf(precision, negative),
+        }
+    }
+
+    /// Below 2^(EMIN - 1) (`specs.underflow`): zero, or the least positive value. `e0` is the exact
+    /// value's exponent, and `power` whether it is exactly 2^(e0 - 1).
+    fn underflowed(precision: u64, rm: Rounding, negative: bool, e0: i128, power: bool) -> BigFloat
+        requires { 1 ≤ precision }
+        ensures { result ≡ mp precision (specs.underflow rm precision negative e0 power) }
+    {
+        let to_zero = match rm {
+            Rounding::ToZero => true,
+            Rounding::AwayFromZero => false,
+            Rounding::NearestAway => e0 < EMIN - 1,
+            Rounding::NearestEven => e0 < EMIN - 1 || (e0 == EMIN - 1 && power),
+        };
+        if to_zero {
+            return BigFloat::zero(precision, negative);
+        }
+        let least = Nat::from_u64(1).shl(precision - 1);
+        BigFloat { precision, class: Class::Finite, negative, mantissa: least, exponent: EMIN as i64 }
+    }
+}
+
+/// Whether `n` is a power of two: its lowest one is its top bit.
+fn is_power(n: &Nat) -> bool
+    requires { 0 < n.now }
+    ensures { result ≡ eqb n.now (2 ^ (width n.now - 1)) }
+{
+    let length = n.bit_length();
+    match n.trailing_zeros() {
+        Some(t) => length > 0 && t == length - 1,
+        None => false,
+    }
+}
+
+/// The rounded value `m × 2^shift`, as `round_to` gives it, written with exactly `precision` bits:
+/// `(to_width precision r, width r)`.
+fn normalized(m: Nat, shift: u128, precision: u64) -> (Nat, u128)
+    requires { 1 ≤ precision }
+    requires small { shift ≤ 2 ^ 110 }
+    requires fits { m < 2 ^ precision }
+    requires positive { 0 < m }
+    requires shift_is { shift ≡ width (m * 2 ^ shift) - precision }
+    ensures mantissa { result.0 ≡ specs.to_width precision (m * 2 ^ shift) }
+    ensures width { result.1 ≡ width (m * 2 ^ shift) }
+    ensures full { (2 ^ (precision - 1) ≤ result.0) × (result.0 < 2 ^ precision) }
+    ensures bound { result.1 ≤ 2 ^ 111 }
+{
+    if shift > 0 {
+        return (m, shift + precision as u128);
+    }
+    let w = m.bit_length();
+    (m.shl(precision - w as u64), w)
+}

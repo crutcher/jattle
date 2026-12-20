@@ -1,0 +1,20 @@
+# `BigFloat`'s operations, for tools/difftest/oracle.jl. Operands are `BigInt`s: an integer, a
+# precision, and a mode (0 Nearest, 1 ToZero, 2 FromZero, 3 Up, 4 Down).
+const MODES = [RoundNearest, RoundToZero, RoundFromZero, RoundUp, RoundDown]
+
+# A BigFloat as the driver writes it: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for ± 0.M × 2^E.
+function show_float(x::BigFloat)
+    isnan(x) && return :nan
+    isinf(x) && return Symbol(x > 0 ? "inf" : "-inf")
+    iszero(x) && return Symbol(signbit(x) ? "-0" : "0")
+    p = precision(x)
+    e = exponent(x) + 1
+    m = setprecision(BigFloat, p + 64) do
+        BigInt(ldexp(abs(x), p - e))
+    end
+    Symbol((signbit(x) ? "-" : "") * string(m, base = 16) * ":" * string(e))
+end
+
+OPS = Dict(
+    "frombig" => (a, p, m) -> p < 1 ? :error : show_float(BigFloat(a, MODES[Int(m) + 1]; precision = Int(p))),
+)
