@@ -29,6 +29,11 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A proof checks the code against the spec, not the spec against Julia.** BigFloat's parser was
+  proved equal to a spec that stripped U+2028 and U+2029, which Julia's `isspace` keeps (they are
+  Zl and Zp, not Zs); only the comparison with Julia found it. Write a spec's edge cases into
+  difftest's edges, not only its generators.
+- **To list what a goal knows, answer it with `known.zzz`**: the error names every fact.
 - **When a proof passes on the first try, plant a false conclusion** and see the build refuse it. A
   file left out of the build passes silently.
 - **`grind` can't conclude that a product is zero only when a factor is.** Split on the factor and use

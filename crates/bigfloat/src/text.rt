@@ -1,0 +1,293 @@
+//! Text to BigFloat: Julia's `tryparse(BigFloat, s)` (`specs/Text.antt`). Each helper is one of the
+//! spec's functions, and each loop keeps the rest of the text as the spec reads it.
+
+use nat::Nat;
+use crate::{BigFloat, Mode, ParseError};
+
+ghost { use Rattle.bigfloat.specs.Text as t };
+ghost { from native.List use take, drop, length };
+
+/// The byte at `i`, or 256 past the end (`t.at`).
+fn at(s: &[u8], i: usize) -> u64
+    ensures { result ≡ t.at s.now i }
+{
+    if i < s.len() {
+        return s[i] as u64;
+    }
+    256
+}
+
+/// `t.lower`: a letter in lower case.
+fn lower(b: u64) -> u64
+    ensures { result ≡ t.lower b }
+{
+    if (65 <= b) & (b <= 90) {
+        return b + 32;
+    }
+    b
+}
+
+/// `t.c_space`: C's `isspace`.
+fn c_space(b: u64) -> bool
+    ensures { result ≡ t.c_space b }
+{
+    (b == 32) | ((9 <= b) & (b <= 13))
+}
+
+/// `t.wide_space`: one of Julia's three-byte spaces.
+fn wide_space(a: u64, b: u64, c: u64) -> bool
+    ensures { result ≡ t.wide_space a b c }
+{
+    ((a == 225) & (b == 154) & (c == 128))
+        | ((a == 226) & (b == 128) & (((128 <= c) & (c <= 138)) | (c == 175)))
+        | ((a == 226) & (b == 129) & (c == 159))
+        | ((a == 227) & (b == 128) & (c == 128))
+}
+
+/// `t.space_end`: the length of the space that ends the first `e` bytes, or 0.
+fn space_end(s: &[u8], e: usize) -> usize
+    ensures { result ≡ t.space_end s.now e }
+{
+    if e >= 1 {
+        if c_space(at(s, e - 1)) {
+            return 1;
+        }
+    }
+    if e >= 2 {
+        let last = at(s, e - 1);
+        if (at(s, e - 2) == 194) & ((last == 133) | (last == 160)) {
+            return 2;
+        }
+    }
+    if e >= 3 {
+        if wide_space(at(s, e - 3), at(s, e - 2), at(s, e - 1)) {
+            return 3;
+        }
+    }
+    0
+}
+
+/// Where the text ends once Julia's trailing spaces are stripped (`t.stripped_end`).
+fn stripped_end(s: &[u8]) -> usize
+    ensures { result ≡ t.stripped_end (length s.now) s.now (length s.now) }
+    ensures bound { result ≤ length s.now }
+{
+    let mut e = s.len();
+    loop {
+        let k = space_end(s, e);
+        if k == 0 {
+            return e;
+        }
+        e -= k;
+    }
+}
+
+/// Whether the text holds a 0 byte (`t.has_nul`).
+fn has_nul(s: &[u8]) -> bool
+    ensures { result ≡ t.has_nul s.now }
+{
+    for &b in s {
+        if b == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where the text resumes after leading C spaces from `i` (`t.skip_spaces`).
+fn skip_spaces(s: &[u8], i: usize) -> usize
+    ensures { drop result s.now ≡ t.skip_spaces (drop i s.now) }
+    ensures bound { (i ≤ result) × ((result ≡ i) ⊎ (result ≤ length s.now)) }
+{
+    let mut j = i;
+    while j < s.len() {
+        if !c_space(s[j] as u64) {
+            return j;
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Whether the text from `i` begins with `w`, in any case (`t.matches`).
+fn matches(s: &[u8], w: &[u8], i: usize) -> bool
+    requires { i + length w.now < 2 ^ 62 }
+    ensures { result ≡ t.matches s.now w.now i }
+{
+    let mut j = 0;
+    while j < w.len() {
+        if lower(at(s, i + j)) != w[j] as u64 {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether the text from `i` is a NaN's optional tail, `(` [0-9A-Za-z_]* `)` (`t.nan_tail`).
+fn nan_tail(s: &[u8], i: usize) -> bool
+    ensures { result ≡ t.nan_tail (drop i s.now) }
+{
+    if i >= s.len() {
+        return true;
+    }
+    if s[i] != 40 {
+        return false;
+    }
+    let mut j = i + 1;
+    while j < s.len() {
+        let b = s[j];
+        if b == 41 {
+            return j + 1 == s.len();
+        }
+        let ok = ((48 <= b) & (b <= 57)) | ((65 <= b) & (b <= 90)) | ((97 <= b) & (b <= 122)) | (b == 95);
+        if !ok {
+            return false;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// A digit's value in `base`, or `base` (`t.digit`).
+fn digit(base: u64, b: u64) -> u64
+    ensures { result ≡ t.digit base b }
+{
+    let l = lower(b);
+    let v = if (48 <= b) & (b <= 57) { b - 48 } else if (97 <= l) & (l <= 102) { l - 87 } else { 16 };
+    if v < base {
+        return v;
+    }
+    base
+}
+
+/// An exponent marker's scale in `base`, or 0 (`t.marker`).
+fn marker(base: u64, b: u64) -> u64
+    ensures { result ≡ t.marker base b }
+{
+    let l = lower(b);
+    if base == 10 {
+        return if (l == 101) | (b == 64) { 1 } else { 0 };
+    }
+    if base == 2 {
+        return if (l == 101) | (l == 112) | (b == 64) { 1 } else { 0 };
+    }
+    if l == 112 {
+        return 1;
+    }
+    if b == 64 { 4 } else { 0 }
+}
+
+/// A run of digits from `i`, read into `acc` (`t.run`): the value, the count, and where it stops.
+fn run(s: &[u8], i: usize, base: u64, acc: Nat) -> (Nat, u64, usize)
+    requires { (1 ≤ base) × (base ≤ 16) }
+    requires short { length s.now < 2 ^ 60 }
+    ensures value { result.0 ≡ t.Run.acc (t.run base acc 0 (drop i s.now)) }
+    ensures count { result.1 ≡ t.Run.count (t.run base acc 0 (drop i s.now)) }
+    ensures rest { drop result.2 s.now ≡ t.Run.rest (t.run base acc 0 (drop i s.now)) }
+    ensures bound { result.1 ≤ length s.now }
+    ensures stop { (result.2 ≡ i + result.1) × ((result.2 ≡ i) ⊎ (result.2 ≤ length s.now)) }
+{
+    let mut value = acc;
+    let mut n: u64 = 0;
+    let mut j = i;
+    while j < s.len() {
+        let d = digit(base, s[j] as u64);
+        if d >= base {
+            return (value, n, j);
+        }
+        value = value.mul_small_add(base, d);
+        n += 1;
+        j += 1;
+    }
+    (value, n, j)
+}
+
+/// The reading of a number in `base` from position `i`, with sign `negative`, as a result
+/// (`t.result_of` of `t.number`).
+fn number(s: &[u8], i: usize, negative: bool, base: u64, precision: u64, mode: Mode) -> Result<BigFloat, ParseError>
+    requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+    requires bases { (base ≡ 2) ⊎ (base ≡ 10) ⊎ (base ≡ 16) }
+    requires short { (length s.now < 2 ^ 60) × (i ≤ length s.now + 2) }
+    ensures { result ≡ t.result_of mode precision (t.number negative base s.now i) }
+{
+    let (whole, nw, j) = run(s, i, base, Nat::zero());
+    let point = at(s, j) == 46;
+    let j2 = if point { j + 1 } else { j };
+    let (d, nf, r) = run(s, j2, base, whole);
+    let m = marker(base, at(s, r));
+    let b1 = at(s, r + 1);
+    let after = if (b1 == 43) | (b1 == 45) { r + 2 } else { r + 1 };
+    let (ex, ne, r2) = run(s, after, 10, Nat::zero());
+    let ending = if m > 0 { r2 } else { r };
+    if (nw + nf == 0) | ((m > 0) & (ne == 0)) | (ending < s.len()) {
+        return Err(ParseError::Invalid);
+    }
+    if d.is_zero() {
+        return Ok(BigFloat::zero(precision, negative));
+    }
+    // |k| ≥ ex·m - 4·nf, and nf < 2^60: past 2^66 the exponent is past every limit.
+    if !ex.less(&Nat::from_u128(1u128 << 66)) {
+        return Err(ParseError::TooLarge);
+    }
+    let e = match ex.to_u128() {
+        Some(e) => e as i128,
+        None => 0,
+    };
+    let scaled = if m > 0 { e * (m as i128) } else { 0 };
+    let signed = if b1 == 45 { -scaled } else { scaled };
+    let k = signed - (nf as i128) * (if base == 16 { 4 } else { 1 });
+    let limit: i128 = if base == 10 { 30000 } else { 18446744073709551616 };
+    if (k < -limit) | (k > limit) {
+        return Err(ParseError::TooLarge);
+    }
+    if base == 10 {
+        return Ok(BigFloat::from_decimal(negative, &d, k as i64, precision, mode));
+    }
+    Ok(BigFloat::from_exact(precision, mode, negative, &d, k))
+}
+
+/// `text` as a BigFloat of `precision` bits, rounded by `mode`, as Julia's
+/// `tryparse(BigFloat, text; precision, rounding)` (`t.parse_result`): `Invalid` where Julia gives
+/// `nothing`, `Nul` where it throws (a 0 byte), and `TooLarge` past the exponents this crate computes
+/// exactly (#253).
+pub fn parse(text: &[u8], precision: u64, mode: Mode) -> Result<BigFloat, ParseError>
+    requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+    requires short { length text.now < 2 ^ 60 }
+    ensures { result ≡ t.parse_result mode precision text.now }
+{
+    let end = stripped_end(text);
+    let s = &text[..end];
+    if has_nul(s) {
+        return Err(ParseError::Nul);
+    }
+    let u = skip_spaces(s, 0);
+    let first = at(s, u);
+    let negative = first == 45;
+    let v = if (first == 43) | (first == 45) { u + 1 } else { u };
+    let left = s.len() - v;
+    if matches(s, b"@inf@", v) & (left == 5) {
+        return Ok(BigFloat::inf(precision, negative));
+    }
+    if matches(s, b"@nan@", v) & (left == 5) {
+        return Ok(BigFloat::nan(precision));
+    }
+    if matches(s, b"infinity", v) & (left == 8) {
+        return Ok(BigFloat::inf(precision, negative));
+    }
+    if matches(s, b"inf", v) & (left == 3) {
+        return Ok(BigFloat::inf(precision, negative));
+    }
+    if matches(s, b"nan", v) {
+        if nan_tail(s, v + 3) {
+            return Ok(BigFloat::nan(precision));
+        }
+    }
+    if (at(s, v) == 48) & (lower(at(s, v + 1)) == 120) {
+        return number(s, v + 2, negative, 16, precision, mode);
+    }
+    if (at(s, v) == 48) & (lower(at(s, v + 1)) == 98) {
+        return number(s, v + 2, negative, 2, precision, mode);
+    }
+    number(s, v, negative, 10, precision, mode)
+}

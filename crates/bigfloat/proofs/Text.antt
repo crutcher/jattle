@@ -1,0 +1,87 @@
+-- Text: stripping Julia's trailing spaces by fuel, and reading a number from an offset.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, ◌⊎◌, inl, inr, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from native.List use drop, length, get_or-drop, drop-drop, length-drop
+from std.List use List
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.bigfloat.specs.Text use space_end, stripped_end, number, at, Reading, matches, reading, reading_from, skip_spaces, nan_tail, lower, r_inf, r_nan
+
+-- A space ends no more than the text there is.
+pub space_end-le : (t : List ℕ) (e : ℕ) → space_end t e ≤ e
+space_end-le t e = grind
+
+-- Any fuel of at least `e` strips the same: each step takes a byte or more.
+pub stripped-fuel : (f g : ℕ) (t : List ℕ) (e : ℕ) → e ≤ f → e ≤ g → stripped_end f t e ≡ stripped_end g t e
+stripped-fuel zero zero t e lf lg = refl
+stripped-fuel zero (suc g) t e lf lg = let z : e ≡ 0 = omega only (lf) in grind (z, space_end-le t e)
+stripped-fuel (suc f) zero t e lf lg = let z : e ≡ 0 = omega only (lg) in grind (z, space_end-le t e)
+stripped-fuel (suc f) (suc g) t e lf lg =
+    let k = space_end t e in
+    let c : (k ≡ 0) ⊎ (0 < k) = omega in
+    elim c [
+      | inl z ↦ grind (z)
+      | inr nz ↦
+          let le = space_end-le t e in
+          let ih = stripped-fuel f g t (e - k) (omega only (lf, le, nz)) (omega only (lg, le, nz)) in
+          grind (ih, nz)
+    ]
+
+-- One step of the code's loop: the answer from `e` is the answer from `e - k`.
+pub stripped-step : (t : List ℕ) (e : ℕ) → 0 < space_end t e
+    → stripped_end e t e ≡ stripped_end (e - space_end t e) t (e - space_end t e)
+stripped-step t zero nz = absurd (grind (nz))
+stripped-step t (suc e) nz =
+    let le = space_end-le t (suc e) in
+    let k = space_end t (suc e) in
+    let f = stripped-fuel e (suc e - k) t (suc e - k) (omega only (le, nz)) (omega only) in
+    grind (f, nz)
+
+-- Reading a number from position `i` of the text after `a` bytes is reading it from `a + i`.
+pub number-shift : (sg : Bool) (base : ℕ) (s : List ℕ) (a i : ℕ) → number sg base (drop a s) i ≡ number sg base s (a + i)
+number-shift sg base s a i =
+    let at-d : (k : ℕ) → at (drop a s) k ≡ at s (a + k) = λ k. get_or-drop a s k 256 in
+    let dd : (k : ℕ) → drop k (drop a s) ≡ drop (a + k) s = λ k. drop-drop k a s in
+    let len : length (drop a s) ≡ length s - a = length-drop a s in
+    grind (at-d, dd, len)
+
+-- Matching a word in the text after `v` bytes is matching it from `v`.
+pub matches-drop : (w u : List ℕ) (v i : ℕ) → matches (drop v u) w i ≡ matches u w (v + i)
+matches-drop [] u v i = refl
+matches-drop (c ∷ more) u v i =
+    let ih = matches-drop more u v (i + 1) in
+    let a : at (drop v u) i ≡ at u (v + i) = get_or-drop v u i 256 in
+    let sum : v + (i + 1) ≡ (v + i) + 1 = omega only in
+    grind (ih, a, sum)
+
+-- `reading_from` with the code's positions: the text `u`, and `v` past its spaces and sign.
+abbrev pub reading_at : List ℕ → Bool → ℕ → Reading
+reading_at u sg v =
+    cond (matches u (64 ∷ 105 ∷ 110 ∷ 102 ∷ 64 ∷ []) v && eqb (length u - v) 5) (r_inf sg)
+      (cond (matches u (64 ∷ 110 ∷ 97 ∷ 110 ∷ 64 ∷ []) v && eqb (length u - v) 5) r_nan
+        (cond (matches u (105 ∷ 110 ∷ 102 ∷ 105 ∷ 110 ∷ 105 ∷ 116 ∷ 121 ∷ []) v && eqb (length u - v) 8) (r_inf sg)
+          (cond (matches u (105 ∷ 110 ∷ 102 ∷ []) v && eqb (length u - v) 3) (r_inf sg)
+            (cond (matches u (110 ∷ 97 ∷ 110 ∷ []) v && nan_tail (drop (v + 3) u)) r_nan
+              (cond (eqb (at u v) 48 && eqb (lower (at u (v + 1))) 120) (number sg 16 u (v + 2))
+                (cond (eqb (at u v) 48 && eqb (lower (at u (v + 1))) 98) (number sg 2 u (v + 2))
+                  (number sg 10 u v)))))))
+
+-- The text after `v` bytes reads as the positions from `v` do.
+pub reading_from-drop : (u : List ℕ) (sg : Bool) (v : ℕ) → reading_from sg (drop v u) ≡ reading_at u sg v
+reading_from-drop u sg v =
+    let m : (w : List ℕ) → matches (drop v u) w 0 ≡ matches u w v = λ w. grind (matches-drop w u v 0) in
+    let a : (k : ℕ) → at (drop v u) k ≡ at u (v + k) = λ k. get_or-drop v u k 256 in
+    let n : (b k : ℕ) → number sg b (drop v u) k ≡ number sg b u (v + k) = λ b k. number-shift sg b u v k in
+    grind (m, a, n, length-drop v u, drop-drop 3 v u)
+
+-- The whole text's reading, with the code's positions: `us` past the leading spaces, and `v` past
+-- the sign too.
+pub reading-at : (u : List ℕ) (us : ℕ) → skip_spaces u ≡ drop us u
+    → reading u ≡ reading_at u (eqb (at u us) 45) (cond (eqb (at u us) 43 || eqb (at u us) 45) (us + 1) us)
+reading-at u us skipped =
+    let first : at (drop us u) 0 ≡ at u us = grind (get_or-drop us u 0 256) in
+    let v = cond (eqb (at u us) 43 || eqb (at u us) 45) (us + 1) us in
+    let rest : cond (eqb (at u us) 43 || eqb (at u us) 45) (drop 1 (drop us u)) (drop us u) ≡ drop v u =
+      grind (drop-drop 1 us u) in
+    let r = reading_from-drop u (eqb (at u us) 45) v in
+    grind (skipped, first, rest, r)
