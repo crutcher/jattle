@@ -107,6 +107,8 @@ nothing more is known.
 ## Pitfalls
 
 - **`gen` is a keyword** (reserved, as in Rust 2024): the module is `gens`.
+- **A list must draw `more` before each item** to shrink by deleting items, as `vec_of` and `bytes`
+  do. A list that draws its length first shrinks only by lowering the length, and its items stay.
 - **`pick` of an empty slice** asserts. Every other generator has a value for every range: `words`
   and `edgy` give `low` when `high` is less.
 - **Draw in a fixed order.** A generator that draws a different number of choices depending on an
