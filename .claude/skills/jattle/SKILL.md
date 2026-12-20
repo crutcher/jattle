@@ -1,0 +1,90 @@
+---
+name: jattle
+description: Supplements the rattle and antt skills for work in this repository (Jattle, Julia's core in Rattle). Use with them for any .rt, .antt, proof, test or tooling work here - where the shared libraries and tools are, the patterns that work, and the corrections that cost a build cycle.
+---
+
+# Working in Jattle
+
+Read the `rattle` and `antt` skills first; this adds what is particular to this repository. Then
+[AGENTS.md](../../../AGENTS.md) for the rules, and [docs/PITFALLS.md](../../../docs/PITFALLS.md) for
+every mistake that has cost a cycle here. This page has the ones that cost most.
+
+## Corrections to the general skills
+
+- **Enum variants are bare in clauses:** `types.Below`, even when the enum is inside a module (its
+  type is then `compare-Side`, but the variant is still `types.Below`).
+- **`from` and `mod` lines go in a file's header**, above every declaration. In `proofs/Lib.antt` the
+  header is the `ThisTarget` import, then `mod proofs ⦃this_target : ThisTarget⦄ where`, then the
+  rest. Never append an import at the end of a file.
+- **Implicit arguments are given by name:** `mul-div-mul_right {m = c} n k pos`.
+- **A variable named after an imported constructor is a pattern** (`pos`, `zero`, `true`): call it
+  `nz`, `none`.
+- **Out-of-range casts and shifts are goals, not wraps**: `w as i64`, `1u64 << k` for `k ≥ 64`,
+  `u128` sums. In tests, `checked_add`; for a minimum, `-MAX - 1`.
+- **Another crate can't import a crate's `proofs/`.** Shared lemmas go in `lemmas/` (exported as
+  `Rattle.CRATE.specs.Lemmas.*`, listed in `specs/Lemmas.antt`, with `pub mod Lemmas` in the header
+  of `specs/Lib.antt`).
+
+## Before you write anything
+
+| Need | Look in |
+|---|---|
+| A lemma about ℕ, bits, lists, ratios or binary64 | `tools/lemmas.py WORDS` (or `--name`), then `crates/facts` |
+| Widths, IEEE rounding of integers | `crates/nat/lemmas` (`Widths`, `Ieee`) |
+| Numbers of any size | `crates/nat`, `crates/bigint` (READMEs list each contract) |
+| Showing a value in a failure | `crates/show` (`Show`, `Text`) |
+| Property tests | `crates/check` (`Gen`: `words`, `edgy`, `pick`, `one_of`, `vec_of`, tuples; `check_kept`) |
+| Matchers | `crates/expect` (`verify_that!`, `note!`, `assert_that!`, `eq`, `some`, `elements_are!`) |
+| Generated `Nat`s | `crates/nat/testing` (`nats()`, `shifts()`) |
+| Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/testfiles` (`lines`, `words`, `blocks`, `find`) |
+| A corpus checked against Julia | `crates/corpus` (`run`, a `Checker`, known differences) |
+| Every library | `docs/LIBRARIES.md`; every tool, `tools/README.md` |
+
+A utility that existed but wasn't found is a defect: file it with the `findability` label.
+
+## The loop, as it is done here
+
+1. Spec in `specs/`, then code and contract. `bazel run //crates/NAME:NAME.dev` (add `-- --only
+   PREFIX`) after each edit, filtered: `| sed 's/\x1b\[[0-9;]*m//g' | grep -E '^error|^    goal'`.
+2. To learn a record's fields or a loop's name, give `record { zzz = ⊤; }`: the error lists them.
+3. `bazel build //crates/NAME` is the verdict. Grep its output for `did NOT complete`.
+4. **Plant bugs:** for each claim, change the code (an off-by-one, a flipped sign, a dropped check)
+   and see the build refuse it. Do it in a script that restores the file in a `finally`, from a copy.
+   **Never** `git checkout FILE` to undo a plant: it throws away uncommitted work.
+5. **When a proof passes on the first try, plant a false conclusion** in it. A file left out of the
+   build passes silently.
+6. Compare with Julia where there is a driver: `tools/difftest.py CRATE --fuzz 20000 --seed N
+   --no-build`, and hand-picked edges through the driver and `julia -e`.
+7. A law in the crate's `laws` package: `check` and `expect`, with `note!` and `verify_that!`. Break
+   it once to see it fail readably.
+8. Mutation runs: `tools/mutants.py CRATE --all`; list equivalent survivors, with why, in
+   `tests/mutants/CRATE.txt`.
+
+## Proof patterns that work here
+
+- **Answer by branch:** `elim known.if-x.branch [ | inl way ↦ .. | inr way ↦ .. ]`, with each arm's
+  facts as `way.STEP.FIELD`.
+- **Typed steps:** `let s : a ≡ b = grind (facts) in ..`. When `grind` can't see through a power or
+  `limb_weight`, give the value as a typed fact.
+- **Zero products:** split on the factor and use `mul-pos`; `grind` won't.
+- **Bit patterns with large constants:** spell out the fields and `rw (sign, field, digits) refl`.
+- **Write decisions without short circuits** (`|`, `&` on `bool`) when the contract states a formula.
+- **A test-only crate whose test code needs invariants** puts that code outside `#[cfg(test)]`, so the
+  proofs can name it (see `tests/conformance/lexer/check`).
+
+## Tests
+
+- A library's tests that use `expect`, when `expect`'s tests use the library, live in a package of
+  their own (`crates/check/tests`), or the build has a cycle.
+- `Recorder` is linear: `finish` it on every path; read `failures()` first if you need the count.
+- A test with `assert_that!` declares `always io { ⊤ }`.
+
+## Workflow
+
+- Issues are the plan; recheck open issues periodically. Decisions for the maintainer go on issues
+  with the `decision` label.
+- More than one step: a stack (`gh stack init`, `submit --auto --open`, `merge TOP --squash --yes`).
+  Smoke-check the layers below (`tools/presubmit.sh --smoke origin/main`) and run full
+  `tools/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
+- Commit messages and PR bodies say what changed and how it was checked.
+- When a mistake costs you a cycle, add it to `docs/PITFALLS.md`.

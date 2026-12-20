@@ -16,7 +16,9 @@ wrong text. In the Rattle checkout (see [the toolchain page](docs/TOOLCHAIN.md))
 
 Check that `rattle/build/rattle` exists in the Rattle checkout. Building it takes hours.
 
-Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
+The `jattle` skill (`.claude/skills/jattle/SKILL.md`) supplements those two for this repository:
+where the shared libraries and tools are, the loop and the patterns that work here, and corrections
+to the general skills. Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
 cycle here, grouped by where they bite. Add one when it costs you a cycle.
 
 ## Before writing a utility
