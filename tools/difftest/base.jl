@@ -14,6 +14,13 @@ f64(x) = reinterpret(Float64, UInt64(x))
 bits(x::Float64) = reinterpret(UInt64, x)
 
 const OPS = Dict(
+    # Ryu's shortest digits and decimal exponent of a positive finite float; `skip` for the rest.
+    "fshort" => (a, b) -> begin
+        x = f64(a % (UInt64(1) << 63))
+        (iszero(x) || !isfinite(x)) && return "skip"
+        d, e = Base.Ryu.reduce_shortest(x)
+        string(d) * " " * string(e)
+    end,
     "printi" => (a, b) -> bytes2hex(codeunits(string(i64(a)))),
     "printb" => (a, b) -> bytes2hex(codeunits(string(a != 0))),
     "printn" => (a, b) -> bytes2hex(codeunits(string(nothing))),
