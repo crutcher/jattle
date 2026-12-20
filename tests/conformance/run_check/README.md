@@ -16,13 +16,13 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
   - `&&` and `||`, including non-`Bool` operands;
   - globals and blocks;
   - `Bool`'s own arithmetic;
-  - printing of each value.
+  - printing of each value;
+  - Float64 literals, arithmetic with promotion, and printing.
 
   Each `.out` file is the status line, then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ:
-  - Float64 printing (#305, #289);
   - Julia running the statements before a syntax error (#315).
 
   One that starts to agree fails the test until it leaves the list.

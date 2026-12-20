@@ -1,7 +1,7 @@
 -- M4's builtins (#286), called by name on values: `Int64` arithmetic, comparison and bit operations,
 -- `Bool`'s own rules for them (`true * false` is a `Bool`, `true + true` an `Int64`), `==` and `===`,
--- `!` and `~`, and `print` and `println`. A float among the arguments isn't supported yet (#305, #289),
--- nor is a name outside this table.
+-- `!` and `~`, `print` and `println`, and `/`. A Float64 meets an Int64 or a Bool as Julia promotes
+-- them (`+ - * /`, the comparisons exactly); a name outside this table isn't supported.
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -12,6 +12,12 @@ from Rattle.base.specs use
     Value, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, unsupported, identical
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
+use Rattle.base.specs.Float64 as f
+from RattleIeee.Float use Float
+from Rattle.core.specs.Numbers.F64 use to_bits
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use binary64
+from Prim.Native.Nat use ◌^◌
 use Rattle.base.specs.Print as p
 
 -- A builtin's operation, by its name: 0 for a name that isn't one. Aliases (`div` and `÷`, `≤` and
@@ -52,10 +58,11 @@ op_of n =
   cond (same n (bytes "~")) 24 (
   cond (same n (bytes "println")) 25 (
   cond (same n (bytes "print")) 26 (
-  0))))))))))))))))))))))))))))))))))
+  cond (same n (bytes "/")) 27 (
+  0)))))))))))))))))))))))))))))))))))
 
 -- Operations 1 to 14 compute (`+ - * ÷ % mod fld cld & | ⊻ << >> >>>`), 15 to 22 compare
--- (`== != < <= > >= === !==`), 23 is `!`, 24 `~`, 25 `println` and 26 `print`.
+-- (`== != < <= > >= === !==`), 23 is `!`, 24 `~`, 25 `println`, 26 `print` and 27 `/`.
 
 -- A number as an Int64 word: a `Bool` is 0 or 1, as Julia promotes it.
 abbrev pub as_int : Value → Option ℕ
@@ -63,12 +70,65 @@ as_int (int w) = some w
 as_int (bool b) = some (cond b 1 0)
 as_int other = none
 
--- `==`: numbers by their value, anything else as `===`.
+abbrev pub is_float : Value → Bool
+is_float (float x) = true
+is_float other = false
+
+-- A number with a float, compared exactly as Julia compares them (no rounding of the Int64): whether
+-- the first is below the second, and whether they are equal. None when one isn't a number.
+abbrev pub float_cmp : Value → Value → Option (Bool × Bool)
+float_cmp (float x) (float y) = some (f.flt x y, f.feq x y)
+float_cmp (float x) b = elim (as_int b) [ | some w ↦ some (f.float_lt_int x w, f.int_eq_float w x) | none ↦ none ]
+float_cmp a (float y) = elim (as_int a) [ | some w ↦ some (f.int_lt_float w y, f.int_eq_float w y) | none ↦ none ]
+float_cmp a b = none
+
+-- `==`: numbers by their value, exactly with a float, anything else as `===`.
 abbrev pub equal : Value → Value → Bool
-equal a b = elim (as_int a) [
-  | some x ↦ elim (as_int b) [ | some y ↦ eqb x y | none ↦ identical a b ]
-  | none ↦ identical a b
-]
+equal a b = cond (is_float a || is_float b)
+  (elim (float_cmp a b) [ | some r ↦ r.1 | none ↦ identical a b ])
+  (elim (as_int a) [
+    | some x ↦ elim (as_int b) [ | some y ↦ eqb x y | none ↦ identical a b ]
+    | none ↦ identical a b
+  ])
+
+-- A number as a Float64, as Julia promotes an Int64 or a Bool to meet one.
+abbrev pub as_float : Value → Option Float
+as_float (float x) = some x
+as_float v = elim (as_int v) [ | some w ↦ some (f.to_float w) | none ↦ none ]
+
+-- A zero with a float's sign, by its bits.
+abbrev pub signed_zero : Float → Float
+signed_zero x = of_bits binary64 (cond (leb (2 ^ 63) (to_bits x)) (2 ^ 63) 0)
+
+-- `*` of a Bool and a float: `true` gives the float, `false` a zero with its sign, NaN and infinities
+-- too (Julia's `false` is a strong zero). None for any other pair.
+abbrev pub strong : Value → Value → Option Float
+strong (bool c) (float y) = some (cond c y (signed_zero y))
+strong (float x) (bool c) = some (cond c x (signed_zero x))
+strong a b = none
+
+-- An operation with a float among two values: `+ - * /` on the promoted floats, and the comparisons
+-- exactly. The integer division and remainder of floats aren't supported yet; bit operations on a
+-- float are `MethodError`, as in Julia.
+abbrev pub floats : ℕ → List ℕ → Value → Value → Outcome
+floats o name a b =
+  cond (leb 17 o && leb o 20)
+    (elim (float_cmp (cond (leb 19 o) b a) (cond (leb 19 o) a b)) [
+      | some r ↦ ok (bool (cond (eqb o 17 || eqb o 19) r.0 (r.0 || r.1)))
+      | none ↦ thrown (method_error name)
+    ])
+    (elim (as_float a) [
+      | some x ↦ elim (as_float b) [
+          | some y ↦
+              cond (eqb o 1) (ok (float (f.fadd x y))) (
+              cond (eqb o 2) (ok (float (f.fsub x y))) (
+              cond (eqb o 3) (elim (strong a b) [ | some r ↦ ok (float r) | none ↦ ok (float (f.fmul x y)) ]) (
+              cond (eqb o 27) (ok (float (f.fdiv x y))) (
+              cond (leb 4 o && leb o 8) (thrown unsupported) (thrown (method_error name))))))
+          | none ↦ thrown (method_error name)
+        ]
+      | none ↦ thrown (method_error name)
+    ])
 
 -- An operation on two Int64 words.
 abbrev pub ints : ℕ → List ℕ → ℕ → ℕ → Outcome
@@ -90,8 +150,9 @@ ints o name x y =
   cond (eqb o 17) (ok (bool (i.less x y))) (
   cond (eqb o 18) (ok (bool (not (i.less y x)))) (
   cond (eqb o 19) (ok (bool (i.less y x))) (
-  cond (eqb o 20) (ok (bool (not (i.less x y))))
-    (thrown (method_error name)))))))))))))))))))
+  cond (eqb o 20) (ok (bool (not (i.less x y)))) (
+  cond (eqb o 27) (ok (float (f.fdiv (f.to_float x) (f.to_float y))))
+    (thrown (method_error name))))))))))))))))))))
 
 -- Two numbers: their words, or `MethodError`.
 abbrev pub on_ints : ℕ → List ℕ → Value → Value → Outcome
@@ -121,19 +182,20 @@ binary o name a b =
   cond (eqb o 16) (ok (bool (not (equal a b)))) (
   cond (eqb o 21) (ok (bool (identical a b))) (
   cond (eqb o 22) (ok (bool (not (identical a b))))
-    (numbers o name a b))))
+    (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b)))))
 
 -- An operation on one value: `+` and `-` give an Int64; `*`, `&`, `|` and `⊻` give the number back;
 -- `!` and `~` negate. A comparison of one argument is a function, which isn't supported, and `===`
 -- of any but two is Julia's `ArgumentError`, which isn't either.
 abbrev pub unary : ℕ → List ℕ → Value → Outcome
 unary o name a =
-  cond (eqb o 1) (elim (as_int a) [ | some x ↦ ok (int x) | none ↦ thrown (method_error name) ]) (
-  cond (eqb o 2) (elim (as_int a) [ | some x ↦ ok (int (i.neg x)) | none ↦ thrown (method_error name) ]) (
-  cond (eqb o 3 || eqb o 9 || eqb o 10 || eqb o 11) (elim (as_int a) [ | some x ↦ ok a | none ↦ thrown (method_error name) ]) (
+  cond (eqb o 1) (elim (as_int a) [ | some x ↦ ok (int x) | none ↦ cond (is_float a) (ok a) (thrown (method_error name)) ]) (
+  cond (eqb o 2) (elim (as_int a) [ | some x ↦ ok (int (i.neg x)) | none ↦ elim a [ | float x ↦ ok (float (f.fneg x)) | other ↦ thrown (method_error name) ] ]) (
+  cond (eqb o 3) (elim (as_int a) [ | some x ↦ ok a | none ↦ cond (is_float a) (ok a) (thrown (method_error name)) ]) (
+  cond (eqb o 9 || eqb o 10 || eqb o 11) (elim (as_int a) [ | some x ↦ ok a | none ↦ thrown (method_error name) ]) (
   cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | other ↦ thrown (method_error name) ]) (
   cond (eqb o 24) (elim a [ | bool b ↦ ok (bool (not b)) | int w ↦ ok (int (i.bnot w)) | other ↦ thrown (method_error name) ]) (
-  cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name)))))))
+  cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name))))))))
 
 -- Two or more arguments, from the left: `a + b + c` is `(a + b) + c`.
 abbrev pub fold : ℕ → List ℕ → Value → List Value → Outcome
@@ -162,23 +224,18 @@ abbrev pub print_value : Value → List ℕ
 print_value (int w) = p.print_int w
 print_value (bool b) = p.print_bool b
 print_value nothing = p.print_nothing
-print_value (float x) = []
+print_value (float x) = p.print_float (to_bits x)
 
 abbrev pub print_all : List Value → List ℕ
 print_all [] = []
 print_all (v ∷ vs) = print_value v ++ print_all vs
 
-abbrev pub any_float : List Value → Bool
-any_float [] = false
-any_float ((float x) ∷ vs) = true
-any_float (v ∷ vs) = any_float vs
-
 -- A call of a builtin: its outcome.
 abbrev pub call : List ℕ → List Value → Outcome
-call name vs = cond (any_float vs || eqb (op_of name) 0) (thrown unsupported)
+call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 25 || eqb (op_of name) 26) (ok nothing) (apply (op_of name) name vs))
 
 -- And the bytes it prints.
 abbrev pub printed : List ℕ → List Value → List ℕ
-printed name vs = cond (any_float vs) []
-  (cond (eqb (op_of name) 25) (print_all vs ++ (10 ∷ [])) (cond (eqb (op_of name) 26) (print_all vs) []))
+printed name vs =
+  cond (eqb (op_of name) 25) (print_all vs ++ (10 ∷ [])) (cond (eqb (op_of name) 26) (print_all vs) [])

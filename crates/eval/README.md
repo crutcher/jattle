@@ -7,9 +7,7 @@ the conformance run (#292) will use it.
 **Use it when** you need to run an M4 program (`eval::run`), or call one of Julia's builtins as M4
 has them, by name, on [`base`](../base)'s values.
 
-**Not for** the builtins' arithmetic itself, which is `base`'s (`int64`, `float64`, `print`). Float
-literals have their values (#305), but a builtin with a float argument is `Unsupported` until
-float printing (#289) and promotion land.
+**Not for** the builtins' arithmetic itself, which is `base`'s (`int64`, `float64`, `print`).
 
 ## Modules
 
@@ -27,16 +25,23 @@ float printing (#289) and promotion land.
   - `!` and `~` negate a `Bool`; `~` also inverts an `Int64`'s bits.
 - **Equality:** `==` compares numbers by value, and anything else as `===`.
 - **Several arguments:** `+`, `*`, `&`, `|` and `⊻` fold any number from two, from the left.
+- **Floats:**
+  - A `Float64` meets an `Int64` or a `Bool` as Julia promotes them, for `+ - * /`.
+  - `/` always gives a float, `Int64`s included.
+  - Comparisons with a float are exact (`9007199254740993 > 9007199254740992.0`).
+  - `false * x` is a zero with `x`'s sign, even for NaN and the infinities (Julia's strong zero).
+  - Unary `-` negates; `print` writes Julia's shortest digits (`base::print::print_float`).
+  - `÷ % mod fld cld` of floats are `Unsupported` for now, and bit operations on a float are a `MethodError`.
 - **Errors:**
   - The wrong number of arguments, or a non-number, is a `MethodError` carrying the name.
   - A comparison of one argument (a function in Julia) is `Unsupported`, as is `===` of any but two (an `ArgumentError` in Julia).
-  - So is a name outside the table, and any float.
+  - So is a name outside the table.
 
 ## Specs
 
 | File | What it defines |
 |---|---|
-| [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var`, `lit_value` (with `float_lit`: a float literal's exact value `m × base^±e` rounded once by RattleIeee's `round`, through `nat`'s `ratio_to_f64_bits`; a zero first; `Float32`, and a net exponent past 5000, unsupported), the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
+| [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var` (a global, or Base's `nothing`, `Inf` and `NaN`), `lit_value` (with `float_lit`: a float literal's exact value `m × base^±e` rounded once by RattleIeee's `round`, through `nat`'s `ratio_to_f64_bits`; a zero first; `Float32`, and a net exponent past 5000, unsupported), the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
 | [`Builtins.antt`](specs/Builtins.antt) | `op_of`, `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `print_value`, `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
 | [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
 
