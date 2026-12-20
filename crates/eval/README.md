@@ -29,7 +29,10 @@ has them, by name, on [`base`](../base)'s values.
   - A `Float64` meets an `Int64` or a `Bool` as Julia promotes them, for `+ - * /`.
   - `/` always gives a float, `Int64`s included.
   - Comparisons with a float are exact (`9007199254740993 > 9007199254740992.0`).
-  - `false * x` is a zero with `x`'s sign, even for NaN and the infinities (Julia's strong zero).
+  - `false * x` is a zero with `x`'s sign, even for NaN and the infinities (Julia's strong zero), and
+    `false + x` is `x` itself, `-0.0` too (`ifelse(b, 1 + x, x)`).
+- **Conversions:** `Float64(x)`, `Int64(x)` and `Bool(x)` of one value: exact, or `InexactError`
+  (`Int64(2.5)`, `Bool(2)`); `nothing` is a `MethodError`.
   - Unary `-` negates; `print` writes Julia's shortest digits (`base::print::print_float`).
   - `÷ % mod fld cld` of floats are `Unsupported` for now, and bit operations on a float are a `MethodError`.
 - **Errors:**

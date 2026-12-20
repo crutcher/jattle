@@ -1,7 +1,7 @@
 # Operations of eval's driver, for oracle.jl: Julia's builtins called by name on Int64, Bool and
 # nothing, with what they print.
 
-const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/"]
+const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/", "Float64", "Int64", "Bool"]
 
 value(tag, w) = tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : tag == 3 ? reinterpret(Float64, UInt64(w)) : nothing
 
@@ -24,7 +24,8 @@ function call(k, n, t1, v1, t2, v2, t3, v3)
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
     catch e
         # `===` of any but two arguments is an ArgumentError, which M4 reports as unsupported.
-        e isa DivideError ? :DivideError : e isa MethodError ? :MethodError : e isa ArgumentError ? :Unsupported : rethrow()
+        e isa DivideError ? :DivideError : e isa MethodError ? :MethodError : e isa InexactError ? :InexactError :
+            e isa ArgumentError ? :Unsupported : rethrow()
     end
     printed = take!(io)
     # Which NaN a fold of three or more gives when NaNs meet isn't stable (LLVM may commute the
@@ -50,7 +51,8 @@ function run(t)
         e isa Base.Meta.ParseError || (e isa ErrorException && startswith(e.msg, "syntax:")) ? :error :
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError :
         e isa UndefVarError ? :UndefVarError : e isa TypeError ? :TypeError :
-        e isa StackOverflowError ? :StackOverflowError : e isa ArgumentError ? :Unsupported : rethrow()
+        e isa StackOverflowError ? :StackOverflowError : e isa InexactError ? :InexactError :
+        e isa ArgumentError ? :Unsupported : rethrow()
     end
     printed = take!(io)
     shown = result isa Symbol ? string(result) : show_value(result)

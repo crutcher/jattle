@@ -27,7 +27,7 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
 - **Output:** two words a line.
   - The outcome: `i` and an `Int64`'s word in hex, `f` and a `Float64`'s bits (`fnan` for a NaN
     from a call of three or more, whose payload Julia doesn't fix), `true`, `false`, `nothing`, or the exception's
-    name (`DivideError`, `MethodError`, `UndefVarError`, `TypeError`, `StackOverflowError`,
+    name (`DivideError`, `InexactError`, `MethodError`, `UndefVarError`, `TypeError`, `StackOverflowError`,
     `Unsupported`).
   - The bytes printed, in hex, or `-` for none.
 - **A line of fewer than two words gives no output line,** so the answers no longer line up with

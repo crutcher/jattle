@@ -491,6 +491,7 @@ def gen_m4_program(c):
     with_floats = c.draw(1) == 1
     if with_floats:
         ops = [o for o in ops if o not in ("\u00f7", "%")] + ["/"]
+        calls = calls + ["Float64", "Int64", "Bool"]
         calls = [f for f in calls if f not in ("div", "rem", "mod", "fld", "cld")]
 
     def literal():
@@ -625,7 +626,7 @@ def gen_int(c):
     return -n if negative else n
 
 
-EVAL_NAMES = 35
+EVAL_NAMES = 38
 
 
 def gen_builtin(c):
