@@ -8,7 +8,7 @@ import unittest
 import pathlib
 import tempfile
 
-from mutants import all_mutants, code_lines, mutants_of, read_known, stale_known
+from mutants import all_mutants, code_lines, crate_sources, mutants_of, read_known, stale_known
 
 SOURCE = """\
 //! A crate.
@@ -88,7 +88,22 @@ class KnownTest(unittest.TestCase):
     def test_stale_entries_are_found(self):
         lines = SOURCE.split("\n")
         known = {("plus-to-minus", "let y = x - 1;"): "fine", ("plus-to-minus", "let z = 9;"): "gone"}
-        self.assertEqual(stale_known(known, lines), [("plus-to-minus", "let z = 9;")])
+        self.assertEqual(stale_known(known, [lines]), [("plus-to-minus", "let z = 9;")])
+
+    def test_an_entry_matches_in_any_file(self):
+        other = "fn f(z: u64) -> u64 {\n    let z = 8 + 1;\n    z\n}".split("\n")
+        known = {("plus-to-minus", "let z = 8 - 1;"): "fine", ("plus-to-minus", "let y = x - 1;"): "fine"}
+        self.assertEqual(stale_known(known, [SOURCE.split("\n"), other]), [])
+
+    def test_a_crate_is_every_source_but_tests(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d) / "src"
+            (src / "inner").mkdir(parents=True)
+            for f in ["lib.rt", "tests.rt", "text.rt", "inner/deep.rt"]:
+                (src / f).write_text("")
+            self.assertEqual([str(p.relative_to(src)) for p in crate_sources(pathlib.Path(d))],
+                             ["inner/deep.rt", "lib.rt", "text.rt"])
+            self.assertEqual(crate_sources(pathlib.Path(d), ["text.rt"]), [src / "text.rt"])
 
     def test_a_missing_file_lists_nothing(self):
         self.assertEqual(read_known(pathlib.Path("/nonexistent/x.txt")), {})

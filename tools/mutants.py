@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
 """Mutation testing for proofs: is each contract strong enough to refuse a wrong body?
 
-    tools/mutants.py //crates/nat:nat crates/nat/src/lib.rt                 30 mutants at random
-    tools/mutants.py //crates/nat:nat crates/nat/src/lib.rt --fn shr        only in `fn shr`
-    tools/mutants.py //crates/nat:nat crates/nat/src/lib.rt --all --list    list them, and build none
-    tools/mutants.py //crates/check:check crates/check/src/lib.rt --test //crates/check:check_test
-                                                                            also run the crate's tests
-    tools/mutants.py //crates/nat:nat crates/nat/src/lib.rt --check-known   check the known-survivors list
+    tools/mutants.py nat                        30 mutants at random, from every file of crates/nat/src
+    tools/mutants.py nat --fn shr               only in `fn shr`
+    tools/mutants.py expect --file run.rt       only in crates/expect/src/run.rt (repeatable)
+    tools/mutants.py nat --all --list           list them all, and build none
+    tools/mutants.py nat --check-known          check the known-survivors list, and build nothing
 
-It makes small changes to the code, one at a time (a comparison, an operator, a negation, a literal),
-and builds the target with each. A proved crate should refuse every one: a change that still proves
+It makes small changes to the crate's code, one at a time (a comparison, an operator, a negation, a
+literal, a deleted statement), and checks each: `bazel build //crates/NAME:NAME`, then the crate's tests
+(every test target under crates/NAME, its laws included; `--no-tests` skips them, and `--test TARGET`
+adds others). A proved crate should refuse every one: a change that still proves and passes
 ("survives") shows a contract that says too little, or code whose result doesn't depend on it. Some
 survivors are equivalent to the original, such as `i < n` for `i != n` in a loop that counts up to n;
 read each one.
 
-Contracts, ghost code, comments and tests are left alone. The file is restored after each build, and
-on any exit. A build that runs past `--timeout` counts as neither.
+Contracts, ghost code, comments and tests (test modules, and files named tests.rt) are left alone.
+Each file is restored after each build, and on any exit. A build that runs past `--timeout` counts as
+neither.
 
-Survivors that mean the same as the original are listed, with the reason, in tests/mutants/NAME.txt
-(NAME is the target's name), one a line: `operator | the changed line | why`. A listed survivor
-doesn't fail the run, and a listed mutant that is now killed is reported, so that the list stays true.
+Survivors that mean the same as the original are listed, with the reason, in tests/mutants/NAME.txt,
+one a line: `operator | the changed line | why`. An entry matches that change in any of the crate's
+files. A listed survivor doesn't fail the run, and a listed mutant that is now killed is reported, so
+that the list stays true.
 """
 
 import argparse
@@ -137,10 +140,25 @@ def read_known(path):
     return known
 
 
-def stale_known(known, lines):
-    """The listed mutants that the source no longer makes, so that their entries can go."""
-    made = {(name, new.strip()) for _, name, new in all_mutants(lines)}
+def stale_known(known, files):
+    """The listed mutants that no file of the crate makes any more, so that their entries can go.
+    `files` is a list of each file's lines."""
+    made = {(name, new.strip()) for lines in files for _, name, new in all_mutants(lines)}
     return sorted(k for k in known if k not in made)
+
+
+def crate_sources(crate_dir, only_files=()):
+    """The crate's source files that may be mutated: every .rt under src/ but tests.rt."""
+    src = crate_dir / "src"
+    if only_files:
+        return [src / f for f in only_files]
+    return sorted(p for p in src.rglob("*.rt") if p.name != "tests.rt")
+
+
+def crate_tests(name):
+    """Every test target under crates/NAME."""
+    done = subprocess.run(["bazel", "query", f"tests(//crates/{name}/...)"], cwd=ROOT, capture_output=True, text=True)
+    return [t for t in done.stdout.split() if t.startswith("//")]
 
 
 def build(target, timeout, tests=()):
@@ -158,8 +176,9 @@ def build(target, timeout, tests=()):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target")
-    ap.add_argument("source")
+    ap.add_argument("crate", help="the crate's name, as in crates/NAME")
+    ap.add_argument("--file", action="append", default=[], metavar="FILE",
+                    help="only mutate this file of the crate's src/ (repeatable)")
     ap.add_argument("--fn", dest="only_fn", help="only mutate this function")
     ap.add_argument("--count", type=int, default=30, help="how many mutants to build, at random")
     ap.add_argument("--all", action="store_true", help="build every mutant")
@@ -167,65 +186,80 @@ def main():
     ap.add_argument("--list", action="store_true", help="list the mutants, and build none")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--known", help="the known-survivors file (default tests/mutants/NAME.txt)")
+    ap.add_argument("--no-tests", action="store_true", help="only build; don't run the crate's tests")
     ap.add_argument("--test", action="append", default=[], metavar="TARGET",
-                    help="a test target that must also pass, so a mutant that breaks behaviour is killed (repeatable)")
+                    help="another test target that must also pass (repeatable)")
     ap.add_argument("--check-known", action="store_true",
-                    help="check that each listed survivor is still a mutant of the source, and build nothing")
+                    help="check that each listed survivor is still a mutant of the crate, and build nothing")
     args = ap.parse_args()
-    known_path = pathlib.Path(args.known) if args.known else ROOT / "tests/mutants" / (args.target.rsplit(":", 1)[-1] + ".txt")
+    name = args.crate.rstrip("/").rsplit("/", 1)[-1]
+    crate_dir = ROOT / "crates" / name
+    if not (crate_dir / "src").is_dir():
+        sys.exit(f"error: crates/{name}/src isn't a directory")
+    target = f"//crates/{name}:{name}"
+    known_path = pathlib.Path(args.known) if args.known else ROOT / "tests/mutants" / f"{name}.txt"
     known = read_known(known_path)
 
-    path = pathlib.Path(args.source) if pathlib.Path(args.source).is_absolute() else ROOT / args.source
-    original = path.read_text()
-    lines = original.split("\n")
-    mutants = all_mutants(lines, args.only_fn)
+    paths = crate_sources(crate_dir, args.file)
+    originals = {p: p.read_text() for p in paths}
+    lines_of = {p: originals[p].split("\n") for p in paths}
+    rel = {p: str(p.relative_to(ROOT)) for p in paths}
+    mutants = [(p, i, op, new) for p in paths for i, op, new in all_mutants(lines_of[p], args.only_fn)]
     if not args.all and len(mutants) > args.count:
         mutants = sorted(random.Random(args.seed).sample(mutants, args.count))
     if args.check_known:
-        stale = stale_known(known, lines)
-        for name, new in stale:
-            print(f"  {known_path}: no longer a mutant of {args.source}: {name} | {new}")
+        stale = stale_known(known, [lines_of[p] for p in crate_sources(crate_dir)] if args.file else list(lines_of.values()))
+        for op, new in stale:
+            print(f"  {known_path}: no longer a mutant of crates/{name}: {op} | {new}")
         print(f"{len(known)} listed, {len(stale)} stale")
         return 1 if stale else 0
     if args.list:
-        for i, name, new in mutants:
-            print(f"{args.source}:{i + 1}: {name}: {new.strip()}")
+        for p, i, op, new in mutants:
+            print(f"{rel[p]}:{i + 1}: {op}: {new.strip()}")
         print(f"{len(mutants)} mutant(s)")
         return 0
 
-    if build(args.target, args.timeout, args.test) != "survived":
-        sys.exit(f"error: {args.target} doesn't build, or its tests don't pass, as it is")
+    tests = ([] if args.no_tests else crate_tests(name)) + args.test
+    if build(target, args.timeout, tests) != "survived":
+        sys.exit(f"error: {target} doesn't build, or its tests don't pass, as it is")
 
-    def restore(*_):
-        path.write_text(original)
+    def restore_all():
+        for p, text in originals.items():
+            p.write_text(text)
+
+    def on_signal(*_):
+        restore_all()
         sys.exit(130)
 
-    signal.signal(signal.SIGINT, restore)
-    signal.signal(signal.SIGTERM, restore)
-    survivors, counts = [], {"killed": 0, "survived": 0, "equivalent": 0, "timeout": 0}
-    stale = []
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    survivors, stale = [], []
+    counts = {"killed": 0, "survived": 0, "equivalent": 0, "timeout": 0}
     try:
-        for n, (i, name, new) in enumerate(mutants, 1):
-            changed = lines[:i] + [new] + lines[i + 1:]
-            path.write_text("\n".join(changed))
-            verdict = build(args.target, args.timeout, args.test)
-            listed = (name, new.strip()) in known
+        for n, (p, i, op, new) in enumerate(mutants, 1):
+            lines = lines_of[p]
+            p.write_text("\n".join(lines[:i] + [new] + lines[i + 1:]))
+            try:
+                verdict = build(target, args.timeout, tests)
+            finally:
+                p.write_text(originals[p])
+            listed = (op, new.strip()) in known
             if verdict == "survived" and listed:
                 verdict = "equivalent"
             elif verdict == "killed" and listed:
-                stale.append((i, name, new))
+                stale.append((p, i, op, new))
             counts[verdict] += 1
-            print(f"[{n}/{len(mutants)}] {verdict:8} {args.source}:{i + 1}: {name}: {new.strip()}", flush=True)
+            print(f"[{n}/{len(mutants)}] {verdict:8} {rel[p]}:{i + 1}: {op}: {new.strip()}", flush=True)
             if verdict == "survived":
-                survivors.append((i, name, new))
+                survivors.append((p, i, op, new))
     finally:
-        path.write_text(original)
+        restore_all()
     print(f"\n{counts['killed']} killed, {counts['survived']} survived, {counts['equivalent']} known to be equivalent, "
           f"{counts['timeout']} timed out")
-    for i, name, new in survivors:
-        print(f"  survived {args.source}:{i + 1}: {name}\n    was: {lines[i].strip()}\n    now: {new.strip()}")
-    for i, name, new in stale:
-        print(f"  listed in {known_path.relative_to(ROOT)} but killed now: {name} | {new.strip()}")
+    for p, i, op, new in survivors:
+        print(f"  survived {rel[p]}:{i + 1}: {op}\n    was: {lines_of[p][i].strip()}\n    now: {new.strip()}")
+    for p, i, op, new in stale:
+        print(f"  listed in {known_path.relative_to(ROOT)} but killed now: {op} | {new.strip()}")
     return 1 if survivors or stale else 0
 
 
