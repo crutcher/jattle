@@ -1,0 +1,218 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Julia's `Expr` from the green tree (`specs/Lib.antt`, #284): a stack machine over the tree's
+//! postorder, as JuliaSyntax's `node_to_expr` is in effect. Each subtree leaves an entry, its `Expr`
+//! or nothing for trivia; an inner node takes the entries its `descendants` cover and builds itself
+//! from their `Expr`s. The stack is a `Vec` whose end is the spec's stack's top, so the spec's lists
+//! are the code's reversed.
+
+use core::marker::Model;
+use lexer::token::Kind;
+use syntax::classes::bytes_of;
+use syntax::literal::{int_literal, minus, scaled, sign_width, IntLiteral, Scaled};
+use syntax::messages::piece;
+use syntax::parser::same_head;
+use syntax::stream::{is_trivia, same};
+use syntax::tree::{Head, Node};
+use syntax::validate::kind_of;
+
+ghost { from std.List use reverse };
+ghost { from std.Option use some, none };
+ghost { from native.List use length, take, drop };
+ghost { from Rattle.syntax.specs.Validate use leaf_span };
+
+/// A literal's value: an integer literal's, a float literal's, or a Bool's (`specs.Lit`). A number's
+/// leaf may start with its sign, which JuliaSyntax glues on (`-1`).
+#[derive(Drop)]
+pub enum Lit {
+    /// Whether it is negative, and its magnitude.
+    Int(bool, IntLiteral),
+    /// Whether it is a Float32, whether it is negative, and its magnitude.
+    Float(bool, bool, Scaled),
+    Bool(bool),
+}
+
+impl Model for Lit {
+    ghost Value = { specs.Lit };
+    ghost Int = { specs.int };
+    ghost Float = { specs.float };
+    ghost Bool = { specs.bool };
+}
+
+/// Julia's `Expr` as an application spine (`specs.Expr`): a node is its head applied to its
+/// arguments one at a time.
+#[derive(Drop)]
+#[total]
+pub enum Expr {
+    Lit(Lit),
+    Sym(Vec<u8>),
+    Head(Head),
+    App(Box<(Expr, Expr)>),
+}
+
+impl Model for Expr {
+    ghost Value = { specs.Expr };
+    ghost Lit = { specs.lit };
+    ghost Sym = { specs.sym };
+    ghost Head = { specs.head };
+    ghost App = { λ pair. specs.app pair.0 pair.1 };
+}
+
+/// A subtree read so far: how many green nodes it has besides its root (`more`, so that its size is
+/// `more + 1` and can't overflow), and its `Expr`, or none for trivia (`specs.Entry`).
+#[derive(Drop)]
+pub struct Entry {
+    pub more: usize,
+    pub expr: Option<Expr>,
+}
+
+impl Model for Entry {
+    ghost Value = { specs.Entry };
+    ghost Entry = { λ more expr. record { size = more + 1; expr = expr } };
+}
+
+/// A leaf from its text (`specs.leaf_expr`).
+fn leaf_expr(text: &[u8], h: Head) -> Expr
+    requires { length text.now < 2 ^ 60 }
+    ensures { result ≡ specs.leaf_expr text.now h }
+{
+    let k = kind_of(h);
+    let negative = minus(text);
+    let body = &text[sign_width(text)..];
+    if same(k, Kind::Integer) {
+        return Expr::Lit(Lit::Int(negative, int_literal(body)));
+    }
+    if same(k, Kind::Float) {
+        return Expr::Lit(Lit::Float(false, negative, scaled(body)));
+    }
+    if same(k, Kind::Float32) {
+        return Expr::Lit(Lit::Float(true, negative, scaled(body)));
+    }
+    if same(k, Kind::BoolLiteral) {
+        return Expr::Lit(Lit::Bool(text.len() == 4));
+    }
+    Expr::Sym(bytes_of(text))
+}
+
+/// The arguments of an inner node, off the top of the stack (`specs.take_args`): their `Expr`s, the
+/// latest first (the spec's list reversed), or none if the entries don't cover `count` nodes.
+fn take_args(count: usize, stack: &mut Vec<Entry>) -> Option<Vec<Expr>>
+    ensures {
+        specs.take_args count count (reverse stack.old) []
+          ≡ elim result [ | None ↦ none | Some rev ↦ some (reverse rev, reverse stack.new) ]
+    }
+{
+    let mut c = count;
+    let mut rev: Vec<Expr> = Vec::new();
+    // The spec's fuel: one less each entry taken.
+    let mut fuel = count;
+    while c > 0 {
+        if fuel == 0 {
+            return None;
+        }
+        let top = match stack.pop() {
+            Some(e) => e,
+            None => return None,
+        };
+        let Entry { more, expr } = top;
+        if more >= c {
+            return None;
+        }
+        c -= more + 1;
+        match expr {
+            Some(x) => rev.push(x),
+            None => {}
+        }
+        fuel -= 1;
+    }
+    Some(rev)
+}
+
+/// Whether a call is infix (`specs.is_infix`).
+fn is_infix(n: &Node) -> bool
+    ensures { result ≡ specs.is_infix n.now }
+{
+    (n.flags / 8) % 4 == 1
+}
+
+/// Where an inner node's spine starts, from its arguments given the latest first: parentheses give
+/// their one argument, an infix call its operator applied to its first argument, and any other node
+/// its head. With the arguments still to apply, the latest first.
+fn start(n: &Node, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
+    ensures { specs.inner_expr n.now (reverse rev) ≡ specs.apply result.0 (reverse result.1) }
+{
+    let mut rest = rev;
+    let parens = same_head(n.head, Head::Parens);
+    if parens && (rest.len() == 1) {
+        return match rest.pop() {
+            Some(a) => (a, Vec::new()),
+            None => (Expr::Head(n.head), Vec::new()),
+        };
+    }
+    if !parens && same_head(n.head, Head::Call) && is_infix(n) && (rest.len() >= 2) {
+        match rest.pop() {
+            Some(a) => match rest.pop() {
+                Some(b) => {
+                    let f = Expr::App(Box::new((Expr::App(Box::new((Expr::Head(n.head), b))), a)));
+                    return (f, rest);
+                }
+                None => {}
+            },
+            None => {}
+        }
+    }
+    (Expr::Head(n.head), rest)
+}
+
+/// An inner node from its arguments, given the latest first (`specs.inner_expr` of them reversed).
+fn inner_expr(n: &Node, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.inner_expr n.now (reverse rev) }
+{
+    let (mut f, mut rest) = start(n, rev);
+    // The earliest argument is at the end.
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => {
+                f = Expr::App(Box::new((f, a)));
+            }
+            None => {}
+        }
+    }
+    f
+}
+
+/// The `Expr` of a tree (`specs.to_expr`): none unless the nodes are one tree with an `Expr`. The
+/// leaves must fit in the source, as a parse's do.
+pub fn to_expr(src: &[u8], nodes: &[Node]) -> Option<Expr>
+    requires { (length src.now < 2 ^ 60) × (leaf_span nodes.now ≤ length src.now) }
+    ensures { result ≡ specs.to_expr src.now nodes.now }
+{
+    let mut stack: Vec<Entry> = Vec::new();
+    let mut at: usize = 0;
+    for n in nodes {
+        if n.leaf {
+            let expr = if is_trivia(*n) { None } else { Some(leaf_expr(piece(src, at, at + n.span), n.head)) };
+            stack.push(Entry { more: 0, expr });
+            at += n.span;
+        } else {
+            match take_args(n.descendants, &mut stack) {
+                None => return None,
+                Some(rev) => {
+                    let expr = if is_trivia(*n) { None } else { Some(inner_expr(n, rev)) };
+                    stack.push(Entry { more: n.descendants, expr });
+                }
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return None;
+    }
+    match stack.pop() {
+        Some(e) => {
+            let Entry { more, expr } = e;
+            expr
+        }
+        None => None,
+    }
+}
