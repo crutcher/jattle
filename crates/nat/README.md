@@ -1,0 +1,104 @@
+# nat: naturals of any size
+
+`Nat` is a natural number of any size, held as limbs of 64 bits, the lowest first. Its model is `ℕ`:
+each operation's contract is the mathematical function on `self.now` (`Prim.Native.Nat`'s `+`, `/`,
+`^`, `native.Bits`' `test_bit`, `native.Gcd`'s `gcd`), so a caller's proofs never see limbs. It is
+the magnitude under [`BigInt`](../bigint), and will be under `BigFloat` (#97).
+
+**Use it when** you need a natural number past `u128`, or the magnitude of a signed or floating type
+built on it.
+
+**Not for** signed integers (use [`BigInt`](../bigint)), or for proofs about limbs from another
+crate: the limb lemmas in `proofs/` are the crate's own until a second crate needs them (#118).
+
+## The surface
+
+Every function is total and proved. A `requires` is the only way an operation can be refused.
+
+- **Making and reading**
+
+  | Operation | Contract (on the models) |
+  |---|---|
+  | `zero()`, `from_u64(x)`, `from_u128(x)` | `0`, `x`, `x` |
+  | `from_limbs(limbs)`, `to_limbs()` | `specs.value limbs`, the lowest limb first; `to_limbs` gives limbs with no top 0 (`specs.Trimmed`) |
+  | `to_u64()`, `to_u128()` | `Some self` if it is below `2^64` (`2^128`), and `None` otherwise |
+  | `clone`, `is_zero` | `self`, `eqb self 0` |
+
+- **Comparison:** `less` and `equal` (`ltb`, `eqb`), and `PartialEq`, `Eq`, `PartialOrd` and `Ord`
+  (`cmp.nat_cmp`, with the traits' laws proved from core's `nat_total`). `Show` writes decimal.
+
+- **Arithmetic**
+
+  | Operation | Contract |
+  |---|---|
+  | `add`, `mul`, `pow(e)` | `self + other`, `self * other`, `self ^ e` |
+  | `sub` | `self - other`, which requires `other ≤ self` |
+  | `mul_small_add(f, t)` | `self * f + t`, for a word `f` and `t` |
+  | `divrem(d)`, `divrem_small(d)` | `(self / d, self % d)`, which requires `0 < d` |
+  | `gcd` | `gcd self other` |
+  | `isqrt` | the `r` with `r * r ≤ self < (r + 1) * (r + 1)` |
+
+- **Bits**
+
+  | Operation | Contract |
+  |---|---|
+  | `shl(k)`, `shr(k)`, `low_bits(k)` | `self * 2^k`, `self / 2^k`, `self % 2^k` |
+  | `test_bit(k)`, `set_bit(k)` | `test_bit self k`, `bit_or self (2^k)` |
+  | `and`, `or`, `xor`, `and_not` | `bit_and`, `bit_or`, `bit_xor`, and `self - bit_and self other` (the bits of `self` that `other` lacks) |
+  | `bit_length` | the `w` with `self < 2^w`, and `2^(w-1) ≤ self` when `w > 0` |
+  | `trailing_zeros` | the place of the lowest set bit (`IsLowestOne`), or `None` for 0 |
+  | `popcount` | `count_ones self self`, the number of ones |
+
+- **Text:** `to_digits(base)` gives the digits in a base from 2 to 256, the most significant first, with
+  no leading 0 (`specs.of_digits`, `specs.AllBelow`, `specs.Leading`); 0 has none. `from_digits(digits,
+  base)` reads them back. Julia's `string` and `parse` take bases 2 to 62; mapping digits to characters
+  is the caller's.
+
+- **Rounding:** `round_to(p, mode)` keeps the top `p` bits under a `Rounding` mode (`ToZero`,
+  `AwayFromZero`, `NearestEven`, `NearestAway`): it returns `(m, s, exact)` with `m * 2^s` the rounded
+  value (`specs.round_value`), `m < 2^p`, and `exact` when nothing was lost. It is what a float of `p`
+  bits keeps. A mode is about magnitudes: a signed caller maps its own, so that rounding down is
+  `ToZero` for a positive number and `AwayFromZero` for a negative one.
+
+## Representation
+
+`Nat { limbs: Vec<u64> }`, the lowest first, with the invariant that the top limb isn't 0
+(`specs.Trimmed`), so each number has just one list of limbs and 0 has none. The model is
+`specs.value limbs`, which is core's `value_below` over all the limbs.
+
+## Proofs
+
+`proofs/` holds the crate's lemmas, grouped by what they are about:
+
+| File | What it proves |
+|---|---|
+| `Limbs.antt` | Values of limb lists: pushing, taking, extending, and that more limbs make a larger number (`shorter-less`, `long-at-least`) |
+| `Bits.antt` | Limbs as bits: a limb of a value, logic on limbs, counting ones |
+| `Digits.antt` | Digit lists and their values |
+| `Round.antt` | Rounding: `log2-unique`, `round-core`, and the cases that carry into a new bit |
+| `Invariants.antt` | Each loop's invariant |
+| `Impls.antt` | The comparison traits' laws |
+| `Lib.antt` | The answers to the goals the default tactic leaves |
+
+General facts about `ℕ`, bits and lists go to [`facts`](../facts), not here. Search before proving
+one: `tools/lemmas.py`.
+
+## How it is checked
+
+- **Proofs:** every contract is proved, and the build checks each one.
+- **Mutation testing:** `tools/mutants.py nat --all`; the survivors that mean the same as the original
+  are listed, with why, in `tests/mutants/nat.txt`.
+- **Julia:** `tools/difftest.py nat` compares each operation with Julia's `BigInt` on naturals biased
+  to limb edges.
+- **Laws:** `crates/nat/laws` states them as `check` properties: subtraction undoes addition,
+  multiplication distributes, division and remainder rebuild the number, roots, gcds, digits,
+  rounding and the rest.
+
+## Pitfalls
+
+- **`sub` requires `other ≤ self`.** There is no saturating form: compare first (`less`), as `BigInt`
+  does.
+- **`to_digits` gives digit values, not characters.** `0` has no digits, so print it as `"0"` yourself.
+- **`trailing_zeros` and `bit_length` return `u128`,** since a number can have more than `2^64` bits in
+  the model, even if not in memory.
+- **`round_to` requires `0 < p`.**
