@@ -4,7 +4,7 @@
 
 **Use it when** a test checks what the lexer or the parser makes of some source.
 
-**Not for:** proving the lexer or the parser. Their contracts (`tokenize` ensures `spec.lex`, `parse_all` its spec) do that; these tests check readable cases against Julia and give readable failures.
+**Not for** proving the lexer or the parser. Their contracts (`tokenize` ensures `spec.lex`, `parse_all` its spec) do that; these tests check readable cases against Julia and give readable failures.
 
 ## A test
 
@@ -68,7 +68,7 @@ and a failure shows the subtree of the first line that differs, on each side:
 |---|---|
 | `lex(src)` | The tokens of `src` as `Piece`s: kind, `code` and `point`, start, and text. |
 | `tok(k, t)` | Matches a piece of kind `k` with text `t`: `all_of![kind_is(k), text_is(t)]`. |
-| `kind_is(k)` | Matches a piece of kind `k`, by `syntax::kinds::code` and `point`. Its spec is `eqb` of those numbers. |
+| `kind_is(k)` | Matches a piece of kind `k`, by `lexer::kinds::code` and `point`. Its spec is `eqb` of those numbers. |
 | `text_is(t)` | Matches a piece whose text is `t` (`field(TextOf, eq(..))`). |
 | `tokens_are![..]` | `expect`'s `elements_are!`, over pieces. |
 | `tree::parse(src)`, `tree::green(nodes)`, `tree::green_of(src)` | The parser's nodes, in postorder; their green text as `Line`s in preorder (depth, head with flag suffixes, span, children); both at once. |
@@ -90,7 +90,8 @@ and a failure shows the subtree of the first line that differs, on each side:
 
 The lexer's tests are this crate's tests. The matchers are proved (each `matches` returns its spec) and tested on their own (`kinds_match_by_their_numbers`, `a_token_failure_shows_the_tokens`). Planted bugs in `kind_is` and `TextOf` fail the build, and one in `lex` fails the lexer's tests.
 
-The lexer's conformance test runs `tests/conformance/lexer/check`, an unproved binary over this crate, on each corpus file. A difference prints as an `expect_that!` failure, with the file, the token and the byte where the lists part.
+The lexer's conformance test runs `tests/conformance/lexer/check` (`lexer_conformance`, a proved crate since #218) on each
+corpus file. A difference prints as an `expect_that!` failure, with the file, the token and the byte where the lists part.
 
 The parser's conformance test runs `tests/conformance/parser/check` on each file of the parse corpus, against its `.green`. Today 304 of the 312 trees agree. The other 8 are listed in `tests/conformance/parser/known_differences.txt` with their reason (literals' escapes, #70), and are checked to still differ, so one that starts to agree has to leave the list. Planted changes to a `.green` file, to that list, to `untokenize` and to tombstones each fail a test.
 

@@ -1,0 +1,48 @@
+# laws: the laws of nat's `Nat`, as property tests
+
+This package states the laws of [`nat`](../README.md)'s operations as [`check`](../../check/README.md)
+properties, written with [`expect`](../../expect/README.md)'s `note!` and `verify_that!`. It is a
+crate of tests only, apart from `nat`, so that `nat` itself stays `#![total]` (the crate's own
+comment). Its numbers come from [`nat_testing`](../testing/src/lib.rt), which is built on `nat`, so
+as a test dependency of `nat` it would be a build cycle ([PITFALLS](../../../docs/PITFALLS.md)).
+`nat` has no tests of its own beside these.
+
+## What it checks
+
+`Nat`'s operations, on numbers that `nat_testing::nats()` draws: a few limbs, now and then many,
+each limb an edge value about half the time (the same mix as `tools/difftest.py`'s `gen_nat`).
+Shifts and bit indices come from `shifts()` (at most 400).
+
+- **Arithmetic:** `(a + b) - b == a`; `*` distributes over `+` and commutes; `mul_small_add` is
+  `a * f + t`; `pow` adds exponents, and `2^k` is `1 << k`.
+- **Order:** exactly one of `<`, `==`, `>`, and the traits agree with `less` and `equal`.
+- **Bits:** `or`, `and`, `and_not` and `xor` split sums and numbers; shifts move the bit length and
+  trailing zeros by `k`; `shr` undoes `shl`; `low_bits`; `popcount`.
+- **Division:** `divrem` and `divrem_small` rebuild the number with a remainder below the divisor,
+  and agree on one-limb divisors; `gcd` divides both and scales; `isqrt` brackets its number.
+- **Text and digits:** `to_digits`/`from_digits` round trip in bases 2 to 256, and `to_text`/
+  `from_text` in bases 2 to 62; a letter's case doesn't matter up to base 36.
+- **Rounding:** `round_to` in each of the four modes brackets the number, nearest modes are within
+  half a unit, and an exact result is the same in every mode.
+
+`finds_a_false_law` checks the checker: `a + b == a * b` must be found false and shrink to a stream
+of at most 7 choices.
+
+## Running it
+
+```
+bazel test //crates/nat/laws:laws_test
+```
+
+`laws` runs every property with `check_all!` at 500 cases, seed 1, so a run is reproducible. A
+failure prints `property NAME fails (seed 1, case K)`, the shrunk choices, the same stream as
+Rattle source to keep with `check_kept`, the values `note!` drew, and the `verify_that!` that
+failed with both sides.
+
+## How it is checked
+
+- **Tests only.** The properties are `#[cfg(test)]` code; the crate has no specs of its own.
+- **Mutation testing:** `tools/mutants.py nat` runs every test under `crates/nat`, these laws
+  included, against each mutant of `nat`.
+- **Julia:** `tools/difftest.py nat` compares the same operations with Julia's `BigInt`, on the same
+  distribution of numbers.

@@ -1,0 +1,87 @@
+# syntax: Julia's parser and green tree, proved equal to its spec
+
+`parse_all(depth, src, tokens)` parses Julia source, from [`lexer`](../lexer)'s tokens, into
+JuliaSyntax's lossless green tree, kept flat in postorder: every byte of the source is in one leaf,
+and the tree holds kinds, flags and spans but no values. The spec is a reference parser in AnTT,
+[`specs/Parse.antt`](specs/Parse.antt), which follows JuliaSyntax's recursive descent
+(`julia/parser.jl`) function by function, over a model of its `ParseStream`
+([`specs/Stream.antt`](specs/Stream.antt)). The parser in Rattle is proved equal to it, function by
+function. [`syntax_matchers`](matchers) and the parser's conformance test use it; lowering, still
+planned (`crates/lower` in [docs/SPEC.md](../../docs/SPEC.md)), will.
+
+**Use it when** you need the tree Julia 1.13.5's parser gives for some source, or, in a proof, what
+the parser's spec says (`Rattle.syntax.specs.*`, and the lemmas as `Rattle.syntax.specs.Lemmas.*`).
+
+**Not for** tokens alone (use [`lexer`](../lexer)), the values of literals (#69, #70), or
+JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
+
+## Modules
+
+| Module | What it has |
+|---|---|
+| `tree` | `Head` (a token's kind, or a syntax kind such as `Call`), `Node` (a node in postorder: its head, flags, span and how many descendants it has), and the flag bits (`TRIVIA`, `INFIX`, ...). |
+| `classes` | The classes of token kinds the parser tests, `Prec`, and range tables for `UnicodeOperator`. **Generated.** |
+| `stream` | JuliaSyntax's `ParseStream`: `State`, `Ctx`, `Mark`, `Diagnostic`, and the peek and bump functions. Its types are the ones the spec uses. |
+| `parser` | The recursive descent: each `parse_*` takes `d`, the nesting it has left. `parse_all` is the entry. |
+
+## Specs
+
+| File | What it defines |
+|---|---|
+| [`Classes.antt`](specs/Classes.antt) | The kind classes, `prec`, `kind_text`, and `utf8` (a code point's bytes). **Generated.** |
+| [`Tree.antt`](specs/Tree.antt) | `well_formed`: a list of nodes in postorder that is exactly one tree, whose leaves cover its span. |
+| [`Stream.antt`](specs/Stream.antt) | `ParseStream` as a value, and its functions (`peek`, `bump`, `emit`, ...). Bytes count from 0, where JuliaSyntax counts from 1. |
+| [`Parse.antt`](specs/Parse.antt) | The parser: a recursive function is named by a `Which`, and `run` dispatches on it with fuel. `parse_all` is the whole source. |
+| [`Model.antt`](specs/Model.antt) | Which spec `Stream` a Rattle `State` is (`model`), `total` (the tokens' bytes), and `runs`, `run` at a depth. |
+| [`Validate.antt`](specs/Validate.antt) | `validate`: JuliaSyntax's `validate_tokens` (error messages, escapes, float ranges, sorted diagnostics). Spec only. |
+
+[`lemmas/`](lemmas) (`Classes`, generated, and `Model`) is what other crates may import.
+[`proofs/`](proofs) holds the loop invariants and the answers for `stream`.
+
+## How it is checked
+
+- **Proofs:** the crate is `#![total]`. `parse_all`'s contract is
+  `m.model src tokens result ≡ spec.parse_all depth src tokens`, given
+  `m.total tokens ≤ length src`; each stream and parse function is proved equal to its namesake.
+  `bazel build //crates/syntax` is the verdict.
+- **The spec against Julia:** [`tools/spec_parse.py`](../../tools/spec_parse.py) evaluates the spec
+  with AnTT (after [`tools/spec_check.sh`](../../tools/spec_check.sh)), on tokens from the proved
+  lexer, and compares trees and diagnostics (through `validate`) with Julia: on the parse corpus
+  (`--corpus`), on texts, and on random texts (`--fuzz`).
+  [`tools/spec_tree.py`](../../tools/spec_tree.py) checks that Julia's own trees in the corpus are
+  `well_formed` (312 of 312 at the split, #143). Both are run by hand, not by presubmit.
+- **Conformance:** [`tests/conformance/parser/check`](../../tests/conformance/parser/check) matches
+  the parser's green tree with Julia's `.green` for each of the 312 files of
+  `tests/conformance/parse`. 304 agree; the other 8 are in
+  [`known_differences.txt`](../../tests/conformance/parser/known_differences.txt) (escapes and
+  over-long characters, #70) and must still differ. Presubmit reruns `regenerate.sh` when Julia is on
+  the path, and fails if the expectations change.
+- **Unit tests:** in [`syntax_matchers`](matchers) (`src/tests.rt`, `parses_*`). This crate has no
+  `rattle_test` of its own.
+- **Not proved:** that `parse_all`'s tree is `well_formed`. [docs/SPEC.md](../../docs/SPEC.md)
+  states it as the goal, and #21 tracks the proof (#108: deep nesting breaks it as stated); no
+  theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.py` bear on it. `validate` has no Rattle code (#92). No mutation run is recorded.
+
+## Pitfalls
+
+- **`parse_all` requires tokens that cover no more than the source.** Pass `tokenize(src)` of the
+  same `src`.
+- **`depth` is a nesting limit, not fuel for the whole parse.** Past it the parser stops with
+  "expression is nested too deeply for the parser". The tests and `spec_parse.py` use 2000
+  (`syntax_matchers::tree::DEPTH`).
+- **The diagnostics are before `validate_tokens`:** no messages for error tokens, and a bad escape
+  or a long character is a plain `String` or `Char` (#70, #92).
+- **`Prec` shares variant names** with `Kind` (`Arrow`, `Colon`, `Dot`, `Plus`) and with `Head`
+  (`Comparison`). AnTT variants are bare, so a spec that imports both renames one, as
+  `Parse.antt` does (`Arrow as PArrow`, `Colon as PColon`, `Plus as PPlus`, `Comparison as
+  PComparison`). In Rattle, qualify them (`Kind::Plus`, `Prec::Plus`).
+- **Compare kinds with `stream::same`,** by number: `Kind` has no `PartialEq`.
+- **Generated files are not edited by hand.** [`tools/classes.py`](../../tools/classes.py), under
+  Julia 1.13.5, writes `specs/Classes.antt`, `src/classes.rt` and `lemmas/Classes.antt` from
+  JuliaSyntax and from `Kind`, `Prec` and `Head`; rerun it when any of them changes. When `Kind` or
+  `Head` changes, also rerun `matchers/names.py`; a new head may need a name in `spec_parse.py`'s
+  `HEAD_NAMES`.
+- **The crate is over the size budget:** 13,400 lines against
+  [`tools/crate_size.py`](../../tools/crate_size.py)'s 10,000 (#143), and an edit reproves all of it,
+  in about 39 s. While working, check one module with
+  `bazel run //crates/syntax:syntax.dev -- --only PREFIX`.

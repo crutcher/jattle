@@ -87,6 +87,11 @@ sys.exit(1 if bad else 0)
 EOF
 echo "none"
 
+step "Every crate's README meets docs/CRATES.md's baseline"
+python3 tools/crate_docs.py > /tmp/crate_docs.$$ || { grep -v " ok$" /tmp/crate_docs.$$; rm -f /tmp/crate_docs.$$; fail "a crate's README is missing or lacks a section that docs/CRATES.md requires"; }
+rm -f /tmp/crate_docs.$$
+echo "all of them"
+
 step "No crate is past the line budget"
 # A warning, not a failure: AGENTS.md's rule is to split a crate before it gets there (#143).
 python3 tools/crate_size.py > /dev/null

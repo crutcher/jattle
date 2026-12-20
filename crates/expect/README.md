@@ -4,7 +4,7 @@
 
 **Use it when** a test compares values and a failure should say what differed: unit tests, `check` properties (through `verify_that!`), and proved tests that want to learn a fact from a check.
 
-**Not for:**
+**Not for**:
 - Checks in shipped code. A test's failure prints and aborts; library code returns errors as values.
 - Generating values or shrinking them. That is [`check`](../check/src/lib.rt).
 - Comparing with Julia. That is `tools/difftest.py`.
