@@ -18,6 +18,7 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `from_bigint(x, p, mode)` | `mp p (round_exact mode p (x < 0) (magnitude x) 0)`: Julia's `BigFloat(x, mode; precision = p)` |
 | `from_f64(x, p, mode)` | `specs.of_float_value`, MPFR's `mpfr_set_d`: RattleIeee's value of `x` (`fin s m e` is `± m × 2^e`) rounded to `p` bits; NaN and the infinities carry over, and a zero keeps its sign. Julia's `BigFloat(x, mode; precision = p)`. |
 | `to_f64(mode)` | `specs.to_f64_bits`, MPFR's `mpfr_get_d`: the binary64 pattern. The last kept bit is at `max(e - 53, -1074)` (53 bits, or the unit 2^-1074 below the normal range), the digits there rounded by `nat`'s `rounded` (`Nat::round_at`), a carry moving up one place, and past the largest finite value an infinity or, toward zero, that value. NaN gives `0x7FF8000000000000`. Julia's `Float64(x, mode)`. |
+| `from_binary(negative, digits, e, p, mode)` | `specs.round_exact` of `± digits × 2^e`, rounded once (a hex or binary literal's value, #95); `from_bigint` then `ldexp` would round twice near the bottom of the range. `|e| ≤ 2^64`. |
 | `from_decimal(negative, digits, e, p, mode)` | `specs.decimal_value`: the decimal `± digits × 10^e` rounded to `p` bits, an integer when `e ≥ 0` and otherwise the ratio `digits / 10^-e` (`ratio_value`, through the `ratio` that `div` uses too). What `parse` gives a decimal. `e` is bounded by `DECIMAL_LIMIT` (30,000), past which exact powers of ten are too large (#253). |
 | `text::parse(text, p, mode)` | `specs.Text.parse_result`: Julia's `tryparse(BigFloat, text; precision = p, rounding = mode)`, which strips trailing whitespace (Julia's `isspace`: category Zs, not U+2028 or U+2029) and hands the rest to MPFR's `mpfr_set_str` in base 0. `Err(Invalid)` where Julia gives `nothing`; `Err(Nul)` where it throws (a 0 byte); `Err(TooLarge)` past a decimal exponent of 30,000 or a binary one of 2^64, where Julia gives a value (#253). Decimals round through `from_decimal`, and hex and binary numbers through `round_exact`. |
 | `text::to_text(x)` | `specs.Text.text_of`: Julia's `string(x)`, which is MPFR's `%Re` (`sig_digits p = 1 + ceil(p·log₁₀2)` digits, to nearest, ties to even) through Julia's `_prettify_bigfloat` (trailing zeros stripped; plain for decimal exponents from -4 to 5, `d.ddde±X` otherwise). `NaN`, `Inf`, `-Inf`, `0.0`, `-0.0`. `None` past a precision of 2^16, or a binary exponent or decimal scale of 2^17 (#253). `text::sci` gives the digits and exponent alone. |
@@ -34,7 +35,7 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `class()`, `is_negative()`, `mantissa()`, `exponent()` | the representation, for drivers and tests |
 
 
-The exact literal form (#95) is the next layer (#97).
+Every operation in #97's list is done. The stated limits on text (#253) are the open part.
 
 ## Semantics (`specs/Lib.antt`)
 
