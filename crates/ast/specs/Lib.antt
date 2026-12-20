@@ -9,8 +9,8 @@ from std.Option use Option, some, none
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from native.Bool use eqb, leb
 from native.List use drop, length, take
-from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Parens, Tombstone
-from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral
+from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Parens, Tombstone, Token as HeadToken
+from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq
 from Rattle.syntax.specs.Literal use IntLiteral, int_literal
 from Rattle.syntax.specs.Validate use Scaled, scaled, kind_of, sign_width, minus
 from Rattle.syntax.specs.Stream use same, is_trivia
@@ -27,6 +27,8 @@ pub data Expr : Type 0 where
   lit : Lit → Expr
   sym : List ℕ → Expr
   head : Head → Expr
+  -- `kw`, the head of a keyword argument (`(kw x 1)`), which no green node has.
+  kw : Expr
   app : Expr → Expr → Expr
 
 -- `f` applied to the arguments, the first first.
@@ -35,6 +37,7 @@ abbrev pub size : Expr → ℕ
 size (lit _) = 1
 size (sym _) = 1
 size (head _) = 1
+size kw = 1
 size (app f a) = size f + size a + 1
 
 abbrev pub apply : Expr → List Expr → Expr
@@ -72,10 +75,26 @@ only other = none
 
 -- An inner node, from its arguments in source order: parentheses give what they hold, an infix
 -- call puts its operator first, and any other node is its head over its arguments.
+-- An `=` argument is a keyword argument, `(kw x v)`, in a prefix call (JuliaSyntax's
+-- `_fixup_Expr_children!`, after it has stripped the argument's parentheses).
+abbrev pub to_kw : Expr → Expr
+to_kw (app (app (head h) a) b) = cond (same_head h (HeadToken Eq)) (app (app kw a) b) (app (app (head h) a) b)
+to_kw e = e
+
+-- The arguments of a prefix call (`k`), once `later` than the callee: `to_kw`'s; the callee stays.
+abbrev pub keywords : Bool → Bool → List Expr → List Expr
+keywords k later [] = []
+keywords k later (a ∷ rest) = cond (k && later) (to_kw a) a ∷ keywords k true rest
+
+-- A call written `f(...)`: JuliaSyntax's PREFIX_CALL flag, bits 3 and 4 of the flags both 0 (1 is
+-- an infix call, 2 a prefix operator as in `-x`, 3 a postfix one).
+abbrev pub prefix_call : Node → Bool
+prefix_call n = same_head n.head Call && eqb (n.flags / 8 % 4) 0
+
 abbrev pub inner_expr : Node → List Expr → Expr
 inner_expr n args =
     cond (same_head n.head Parens) (elim (only args) [ | some a ↦ a | none ↦ node n.head args ])
-      (cond (same_head n.head Call && is_infix n) (node n.head (swap args)) (node n.head args))
+      (cond (same_head n.head Call && is_infix n) (node n.head (swap args)) (node n.head (keywords (prefix_call n) false args)))
 
 -- A subtree read so far: how many green nodes it has, and its `Expr`, or none for trivia.
 pub record Entry : Type 0 where

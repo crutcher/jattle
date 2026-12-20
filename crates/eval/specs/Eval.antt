@@ -18,9 +18,9 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.ast.specs use Expr, lit, sym, head, app, Lit, int as lit_int, float as lit_float, bool as lit_bool
+from Rattle.ast.specs use Expr, lit, sym, head, kw, app, Lit, int as lit_int, float as lit_float, bool as lit_bool
 from Rattle.base.specs use
-    Value, int, float, bool, nothing, Outcome, ok, thrown, Exception, undef_var_error, type_error, stack_overflow,
+    Value, int, float, bool, nothing, Outcome, ok, thrown, Exception, undef_var_error, type_error, stack_overflow, method_error,
     unsupported
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.syntax.specs.Validate use Scaled
@@ -106,6 +106,7 @@ head_of (head h) = some h
 head_of (app f a) = head_of f
 head_of (lit l) = none
 head_of (sym n) = none
+head_of kw = none
 
 -- A call's callee: the name that is its first argument.
 abbrev pub callee : Expr → Option (List ℕ)
@@ -123,6 +124,26 @@ pub data Got : Type 0 where
   got : List Value → Got
   threw : Exception → Got
 
+-- A call's argument: a keyword argument `(kw x v)` (#307) gives its value `v`.
+abbrev pub arg_of : Expr → Expr
+arg_of (app (app kw k) v) = v
+arg_of a = a
+
+abbrev pub is_kw : Expr → Bool
+is_kw (app (app kw k) v) = true
+is_kw a = false
+
+-- Whether a spine has a keyword argument.
+abbrev pub has_kw : Expr → Bool
+has_kw (app f a) = is_kw a || has_kw f
+has_kw other = false
+
+-- Whether an expression is an atom (a literal or a name), which Julia's lowering doesn't move.
+abbrev pub is_atom : Expr → Bool
+is_atom (lit l) = true
+is_atom (sym n) = true
+is_atom other = false
+
 abbrev pub values : (Expr → State → Outcome × State) → Expr → State → Got × State
 values ev (app (head h) c) s = (got [], s)
 values ev (app (app f c) a) s =
@@ -133,14 +154,51 @@ values ev (app (app f c) a) s =
   ]
 values ev other s = (got [], s)
 
--- `f(a, ...)` of a builtin by its name, with what it prints.
+-- A keyword call's arguments go in three passes, as Julia's lowering orders them (`Core.kwcall`): the
+-- compound ones (positional, or keyword values) in source order (pass 0), then the keyword values that
+-- are atoms (1), then the positional atoms (2). Atoms only read, so the passes show in which error comes
+-- first. Whether pass `m` evaluates argument `a`:
+abbrev pub pick : ℕ → Expr → Bool
+pick m a = cond (eqb m 0) (not (is_atom (arg_of a)))
+  (cond (eqb m 1) (is_kw a && is_atom (arg_of a)) (not (is_kw a) && is_atom a))
+
+-- One pass over a call's arguments after the callee: `nothing`, or the first exception.
+abbrev pub pass : (Expr → State → Outcome × State) → ℕ → Expr → State → Outcome × State
+pass ev m (app (head h) c) s = (ok nothing, s)
+pass ev m (app (app f c) a) s =
+  let r = pass ev m (app f c) s in
+  elim r.0 [
+    | ok v ↦ cond (pick m a)
+        (let q = ev (arg_of a) r.1 in (elim q.0 [ | ok w ↦ ok nothing | thrown e ↦ thrown e ], q.1))
+        (ok nothing, r.1)
+    | thrown e ↦ (thrown e, r.1)
+  ]
+pass ev m other s = (ok nothing, s)
+
+-- A call with a keyword argument: the three passes, and then a `MethodError`, since no builtin takes
+-- keywords.
+abbrev pub kwcall : (Expr → State → Outcome × State) → List ℕ → Expr → State → Outcome × State
+kwcall ev n e s =
+  let r0 = pass ev 0 e s in
+  elim r0.0 [
+    | thrown x ↦ (thrown x, r0.1)
+    | ok v ↦ let r1 = pass ev 1 e r0.1 in elim r1.0 [
+        | thrown x ↦ (thrown x, r1.1)
+        | ok w ↦ let r2 = pass ev 2 e r1.1 in elim r2.0 [
+            | thrown x ↦ (thrown x, r2.1)
+            | ok u ↦ (thrown (method_error n), r2.1)
+          ]
+      ]
+  ]
+
+-- `f(a, ...)` of a builtin by its name, with what it prints; with a keyword argument, `kwcall`.
 abbrev pub call : (Expr → State → Outcome × State) → Expr → State → Outcome × State
 call ev e s = elim (callee e) [
   | none ↦ (thrown unsupported, s)
-  | some n ↦ let r = values ev e s in elim r.0 [
+  | some n ↦ cond (has_kw e) (kwcall ev n e s) (let r = values ev e s in elim r.0 [
       | got vs ↦ (b.call n vs, emit r.1 (b.printed n vs))
       | threw x ↦ (thrown x, r.1)
-    ]
+    ])
 ]
 
 -- Where a chain `a < b <= c` has got to after its first comparison: a value waiting for its
@@ -160,12 +218,6 @@ compared w (thrown e) = stopped (thrown e)
 -- One comparison, `v op w`, with what it prints.
 abbrev pub test : Value → List ℕ → Value → State → Chain × State
 test v op w s = (compared w (b.call op (v ∷ w ∷ [])), emit s (b.printed op (v ∷ w ∷ [])))
-
--- Whether an expression is an atom (a literal or a name), which Julia's lowering doesn't move.
-abbrev pub is_atom : Expr → Bool
-is_atom (lit l) = true
-is_atom (sym n) = true
-is_atom other = false
 
 -- Whether a spine holds just a head and two arguments: a chain's first operand and operator.
 abbrev pub opens : Expr → Bool
@@ -240,6 +292,7 @@ eval zero e s = (thrown stack_overflow, s)
 eval (suc f) (lit l) s = (lit_value l, s)
 eval (suc f) (sym n) s = (read_var n s, s)
 eval (suc f) (head h) s = node (eval f) h (head h) s
+eval (suc f) kw s = (thrown unsupported, s)
 eval (suc f) (app g a) s = elim (head_of g) [ | none ↦ (thrown unsupported, s) | some h ↦ node (eval f) h (app g a) s ]
 
 -- A program: its outcome and its output, from no globals.
