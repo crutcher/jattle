@@ -130,11 +130,13 @@ CRATES = {
             "lowbits": ["nat", "shift"],
             "setbit": ["nat", "shift"],
             "shr": ["nat", "shift"],
+            "div": ["nat", "nat"],
+            "rem": ["nat", "nat"],
             "divsmall": ["nat", "word"],
             "remsmall": ["nat", "word"],
         },
         # Operations whose second operand is worth making equal to the first now and then.
-        "same": {"sub", "lt", "eq", "and", "or", "xor", "andnot"},
+        "same": {"sub", "lt", "eq", "and", "or", "xor", "andnot", "div", "rem"},
     },
 }
 
