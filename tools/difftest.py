@@ -185,6 +185,7 @@ CRATES = {
             "not": ["int"],
             "totext": ["int", "base"],
             "tof64": ["int"],
+            "truncf64": ["word"],
             "fromtext": ["signedtext", "base"],
             "toi64": ["int"],
             "tou64": ["int"],
