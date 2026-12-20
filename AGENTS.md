@@ -18,7 +18,7 @@ Check that `rattle/build/rattle` exists in the Rattle checkout. Building it take
 
 ## Before writing a utility
 
-Look in [the index of foundation libraries](docs/LIBRARIES.md) first, and in Rattle's and AnTT's libraries before proving a general lemma. A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet the standard on that page: docs written for agents, grouped by meaning, and tested beyond their proofs.
+Look in [the index of foundation libraries](docs/LIBRARIES.md) first. Before proving a general lemma, search for it with `tools/lemmas.py` (by the symbols it states, such as `tools/lemmas.py take ++ get_or`). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet the standard on that page: docs written for agents, grouped by meaning, and tested beyond their proofs.
 
 ## Layout
 
