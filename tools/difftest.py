@@ -164,6 +164,14 @@ def gen_f64(c):
     return (sign << 63) | (field << 52) | digits
 
 
+def gen_decexp(c):
+    """A decimal exponent within BigFloat's DECIMAL_LIMIT (30000): small, a few hundred, or near it."""
+    negative = c.draw(1) == 1
+    k = c.draw(2)
+    n = c.draw(30) if k == 0 else c.draw(400) if k == 1 else 30000 - c.draw(20)
+    return -n if negative else n
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -188,7 +196,7 @@ def gen_int(c):
 
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
-              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64}
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp}
 
 
 def size(n):
@@ -210,6 +218,7 @@ CRATES = {
             "div": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
             "sqrt": ["int", "precision", "bfexp", "precision", "bfmode"],
             "fromf64": ["f64", "precision", "bfmode"],
+            "dec": ["int", "decexp", "precision", "bfmode"],
             "tof64": ["int", "precision", "bfexp", "bfmode"],
             "fma": ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
         },

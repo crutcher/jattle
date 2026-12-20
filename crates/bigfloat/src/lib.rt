@@ -18,6 +18,10 @@ ghost { from RattleGenerated.Prelude use eqb };
 ghost { from Rattle.nat.specs use width };
 ghost { from Rattle.bigfloat.specs use mp, Big, big_nan, big_inf, big_zero, big_fin };
 
+/// The largest decimal exponent that `from_decimal`, and so `parse`, takes: past it the exact powers
+/// of ten are too large to compute (#253). `10^30000` is about 100,000 bits.
+pub const DECIMAL_LIMIT: i64 = 30000;
+
 /// Julia's rounding modes for `BigFloat`: `RoundNearest` (ties to even), `RoundToZero`,
 /// `RoundFromZero`, `RoundUp` and `RoundDown`.
 #[derive(Clone, Copy)]
@@ -254,12 +258,8 @@ impl BigFloat {
             (Class::Zero, _) => BigFloat::zero(precision, negative),
             (_, Class::Inf) => BigFloat::zero(precision, negative),
             (Class::Finite, Class::Finite) => {
-                // The quotient K bits further, doubled, with a sticky bit for a remainder (specs.ratio_value).
-                let shift = precision + 2 + other.precision;
-                let (q, r) = self.mantissa.shl(shift).divrem(&other.mantissa);
-                let n = q.mul_small_add(2, if r.is_zero() { 0 } else { 1 });
-                let k = (self.exponent as i128 - self.precision as i128) - (other.exponent as i128 - other.precision as i128) - shift as i128 - 1;
-                BigFloat::from_exact(precision, mode, negative, &n, k)
+                let k = (self.exponent as i128 - self.precision as i128) - (other.exponent as i128 - other.precision as i128);
+                BigFloat::ratio(precision, mode, negative, &self.mantissa, &other.mantissa, other.precision, k)
             }
         }
     }
@@ -373,6 +373,41 @@ impl BigFloat {
                 BigFloat::from_exact(precision, mode, z.negative, &z.mantissa, k)
             }
         }
+    }
+
+    /// `± a/b × 2^k`, rounded to `precision` bits by `mode` (`specs.ratio_value`): the quotient
+    /// `K = precision + 2 + wb` bits further (`wb` is `b`'s width), doubled, with a sticky bit for a
+    /// remainder. What `div` and `from_decimal` share.
+    fn ratio(precision: u64, mode: Mode, negative: bool, a: &Nat, b: &Nat, wb: u64, k: i128) -> BigFloat
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        requires sizes { (0 < a.now) × (0 < b.now) × (wb ≡ width b.now) × (wb < 2 ^ 62) }
+        requires bounded { (ltb_ℤ k (neg_ℤ (pos (2 ^ 96))) ≡ false) × (ltb_ℤ (pos (2 ^ 96)) k ≡ false) }
+        ensures { result ≡ mp precision (specs.ratio_value mode precision negative a.now b.now k) }
+    {
+        let shift = precision + 2 + wb;
+        let (q, r) = a.shl(shift).divrem(b);
+        let n = q.mul_small_add(2, if r.is_zero() { 0 } else { 1 });
+        BigFloat::from_exact(precision, mode, negative, &n, k - shift as i128 - 1)
+    }
+
+    /// The decimal `± digits × 10^exponent`, rounded to `precision` bits by `mode`
+    /// (`specs.decimal_value`): what `parse` gives a decimal number. The exponent is bounded by
+    /// `DECIMAL_LIMIT`, past which the exact powers of ten are too large (#253).
+    pub fn from_decimal(negative: bool, digits: &Nat, exponent: i64, precision: u64, mode: Mode) -> BigFloat
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        requires bounded { (ltb_ℤ exponent (neg_ℤ types.DECIMAL_LIMIT) ≡ false) × (ltb_ℤ types.DECIMAL_LIMIT exponent ≡ false) }
+        ensures { result ≡ mp precision (specs.decimal_value mode precision negative digits.now exponent) }
+    {
+        if digits.is_zero() {
+            return BigFloat::zero(precision, negative);
+        }
+        if exponent >= 0 {
+            let whole = digits.mul(&Nat::from_u64(10).pow(exponent as u64));
+            return BigFloat::from_exact(precision, mode, negative, &whole, 0);
+        }
+        let power = Nat::from_u64(10).pow((-exponent) as u64);
+        let width = power.bit_length() as u64;
+        BigFloat::ratio(precision, mode, negative, digits, &power, width, 0)
     }
 
     /// `self + other`, rounded to `precision` bits by `mode`, as Julia's `+` under
