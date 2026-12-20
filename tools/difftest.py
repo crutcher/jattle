@@ -151,6 +151,19 @@ def gen_bfmode(c):
     return c.draw(4)
 
 
+def gen_f64(c):
+    """A Float64's bit pattern, by its fields: a sign, an exponent field at its edges (subnormals and
+    zero, the smallest normals, around 1, where integers stop being exact, the largest, and the
+    infinities and NaNs) or anywhere, and digits that are edgy or anywhere."""
+    sign = c.draw(1)
+    if c.draw(1) == 0:
+        field = [0, 1, 2, 1022, 1023, 1024, 1075, 1076, 2045, 2046, 2047][c.draw(10)]
+    else:
+        field = c.draw(2047)
+    digits = edgy_word(c) % (1 << 52) if c.draw(1) == 0 else [0, 1, (1 << 52) - 1, 1 << 51][c.draw(3)]
+    return (sign << 63) | (field << 52) | digits
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -175,7 +188,7 @@ def gen_int(c):
 
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
-              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp}
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64}
 
 
 def size(n):
@@ -196,6 +209,7 @@ CRATES = {
             "sub": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
             "div": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
             "sqrt": ["int", "precision", "bfexp", "precision", "bfmode"],
+            "fromf64": ["f64", "precision", "bfmode"],
             "fma": ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
         },
     },

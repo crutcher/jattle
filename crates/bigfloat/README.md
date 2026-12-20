@@ -16,6 +16,7 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 |---|---|
 | `nan(p)`, `inf(p, negative)`, `zero(p, negative)` | `mp p big_nan`, `mp p (big_inf s)`, `mp p (big_zero s)` |
 | `from_bigint(x, p, mode)` | `mp p (round_exact mode p (x < 0) (magnitude x) 0)`: Julia's `BigFloat(x, mode; precision = p)` |
+| `from_f64(x, p, mode)` | `specs.of_float_value`, MPFR's `mpfr_set_d`: RattleIeee's value of `x` (`fin s m e` is `± m × 2^e`) rounded to `p` bits; NaN and the infinities carry over, and a zero keeps its sign. Julia's `BigFloat(x, mode; precision = p)`. |
 | `mul(other, p, mode)` | `specs.mul_value`, MPFR's `mpfr_mul`: NaN with a NaN or for `0 × ∞`; infinities and zeros take the signs' exclusive or; otherwise the exact product `m1·m2 × 2^(e1 - p1 + e2 - p2)` rounded. Julia's `*` under `setprecision(p)` and `setrounding(mode)`: the result has the given precision, not the operands'. |
 | `add(other, p, mode)`, `sub(other, p, mode)` | `specs.add_value`, MPFR's `mpfr_add` (`sub` adds `neg_big` of `other`): NaN with a NaN or for `∞ - ∞`; an infinity with an infinity; a zero's partner rounded to `p`; zeros of one sign keep it. Otherwise `specs.sum_value`: both operands at the lower exponent, added or subtracted by sign, and rounded; an exact zero is `-0` under `Down` and `+0` otherwise. Julia's `+` and `-` under `setprecision(p)` and `setrounding(mode)`. |
 | `div(other, p, mode)` | `specs.div_value`, MPFR's `mpfr_div`: NaN with a NaN, for `0/0` and `∞/∞`; an infinity for `∞/x` and `x/0`; a zero for `0/x` and `x/∞`; each signed by the signs' exclusive or. Otherwise `specs.ratio_value`: the quotient `p + 2 + width b` bits further, doubled, with a sticky bit for a remainder, rounded. Julia's `/` under `setprecision(p)` and `setrounding(mode)`. |
@@ -26,7 +27,7 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `precision()` | the value's precision |
 | `class()`, `is_negative()`, `mantissa()`, `exponent()` | the representation, for drivers and tests |
 
-Conversion to and from `Float64`,
+Conversion to `Float64`,
 and text are the next layers (#97).
 
 ## Semantics (`specs/Lib.antt`)
