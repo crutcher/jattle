@@ -12,7 +12,7 @@
 -- arguments are read by walking down to the head and back up, as left folds: `seq`, `values` and
 -- `chain`. `eval (suc f)` gives `eval f` to them as the function that evaluates a part, so that
 -- nothing here is mutually recursive; the code is, measured by `size`.
-from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌*◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -20,9 +20,12 @@ from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.ast.specs use Expr, lit, sym, head, app, Lit, int as lit_int, float as lit_float, bool as lit_bool
 from Rattle.base.specs use
-    Value, int, bool, nothing, Outcome, ok, thrown, Exception, undef_var_error, type_error, stack_overflow,
+    Value, int, float, bool, nothing, Outcome, ok, thrown, Exception, undef_var_error, type_error, stack_overflow,
     unsupported
 from Rattle.syntax.specs.Literal use IntLiteral
+from Rattle.syntax.specs.Validate use Scaled
+from RattleIeee.Round use round
+from RattleIeee.Float use binary64
 from Rattle.syntax.types use tree-Head as Head, Toplevel, Block, Call, Comparison, Token as HeadToken
 from Rattle.lexer.types use Eq, AmpAmp, BarBar
 from Rattle.syntax.specs.Classes use same_head
@@ -68,13 +71,27 @@ read_var n s = elim (lookup n (State.globals s)) [
 
 -- ---- Literals
 
--- An integer literal: a decimal one that an `Int64` holds (`-9223372036854775808` does); any other,
--- floats among them, isn't supported yet (#293, #305).
+-- A float literal's value (#305): `m × base^±e` (`Scaled`) rounded once to the nearest binary64, ties
+-- to even, subnormals as the format has them, as Julia's parser gives it. A zero is first, whatever its
+-- exponent; a net exponent past 5000, which Julia rejects in a nonzero literal, isn't supported (nor a
+-- base of 0, which no literal has);
+-- `Float32` literals aren't yet.
+abbrev pub float_lit : Bool → Bool → Scaled → Outcome
+float_lit single neg sc =
+  cond single (thrown unsupported)
+    (cond (eqb (Scaled.m sc) 0) (ok (float (round binary64 neg 0 1)))
+      (cond (ltb 5000 (Scaled.e sc) || eqb (Scaled.base sc) 0) (thrown unsupported)
+        (ok (float (cond (Scaled.negative sc)
+          (round binary64 neg (Scaled.m sc) (Scaled.base sc ^ Scaled.e sc))
+          (round binary64 neg (Scaled.m sc * Scaled.base sc ^ Scaled.e sc) 1))))))
+
+-- An integer literal: a decimal one that an `Int64` holds (`-9223372036854775808` does); any other
+-- isn't supported yet (#293). A float literal: `float_lit`.
 abbrev pub lit_value : Lit → Outcome
 lit_value (lit_int neg l) =
   cond (eqb (IntLiteral.base l) 10 && cond neg (leb (IntLiteral.value l) (2 ^ 63)) (ltb (IntLiteral.value l) (2 ^ 63)))
     (ok (int (cond neg (i.neg (IntLiteral.value l)) (IntLiteral.value l)))) (thrown unsupported)
-lit_value (lit_float single neg m) = thrown unsupported
+lit_value (lit_float single neg sc) = float_lit single neg sc
 lit_value (lit_bool x) = ok (bool x)
 
 -- ---- Spines

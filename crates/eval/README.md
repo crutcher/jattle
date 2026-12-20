@@ -7,9 +7,9 @@ the conformance run (#292) will use it.
 **Use it when** you need to run an M4 program (`eval::run`), or call one of Julia's builtins as M4
 has them, by name, on [`base`](../base)'s values.
 
-**Not for** the builtins' arithmetic itself, which is `base`'s (`int64`, `float64`, `print`). Not
-for floats yet: a float argument is `Unsupported` until its literals (#305) and printing (#289)
-land.
+**Not for** the builtins' arithmetic itself, which is `base`'s (`int64`, `float64`, `print`). Float
+literals have their values (#305), but a builtin with a float argument is `Unsupported` until
+float printing (#289) and promotion land.
 
 ## Modules
 
@@ -36,7 +36,7 @@ land.
 
 | File | What it defines |
 |---|---|
-| [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var`, `lit_value`, the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
+| [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var`, `lit_value` (with `float_lit`: a float literal's exact value `m × base^±e` rounded once by RattleIeee's `round`, through `nat`'s `ratio_to_f64_bits`; a zero first; `Float32`, and a net exponent past 5000, unsupported), the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
 | [`Builtins.antt`](specs/Builtins.antt) | `op_of`, `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `print_value`, `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
 | [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
 
@@ -61,6 +61,10 @@ land.
   - three arguments allowed to `==`;
   - `≤` named as `<`.
 - **The differential test:** [`tools/difftest.py`](../../tools/difftest.py) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type, Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/difftest/eval.jl`](../../tools/difftest/eval.jl)), including what they print. 65,000 cases on four seeds agree, with the regressions in [`tests/difftest/eval`](../../tests/difftest/eval).
+- **Float literals:** `tools/difftest.py eval`'s `floatlit` runs `floatlit`'s literals against Julia's
+  own values, bit for bit. These are decimal and hex literals at the edges of the range, ties below the least
+  subnormal, and long mantissas. 30,000 agree, with 12 regressions. Three planted bugs in
+  `float_lit` were refused.
 - **Whole programs:** `tools/difftest.py eval` also runs generated programs (`m4prog`) through `run`, against Julia's `include_string` in a fresh module whose `print` and `println` write to a buffer. The programs set globals, print, and use every builtin, chains, `&&`, `||` and `begin` blocks. 20,000 programs on four seeds agree, as do the regressions:
   - the chain order;
   - `&&` and `||` on non-`Bool`s;

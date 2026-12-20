@@ -16,6 +16,8 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
 - **Input:** one operation a line.
   - `run t`: the program `t` (its bytes as a number in hex), parsed, converted by `ast::to_expr`,
     and run by `eval::run` with fuel 100,000. `error` if it doesn't parse, `none` if it has no `Expr`.
+  - `floatlit t`: the literal `t` (its bytes in hex) run as a program: `f` and its float's bits
+    in hex, or how it ends (`error` if it doesn't parse).
   - `call k n t1 v1 t2 v2 t3 v3`, each word in hex:
     - `k` is the builtin's index in [`tools/difftest/eval.jl`](../../../tools/difftest/eval.jl)'s
       `NAMES`, which the driver's `name` lists in the same order.

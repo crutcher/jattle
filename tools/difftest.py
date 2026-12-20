@@ -691,6 +691,7 @@ CRATES = {
         "ops": {
             "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
             "run": ["m4prog"],
+            "floatlit": ["floatlit"],
         },
     },
     "base": {
