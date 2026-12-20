@@ -16,10 +16,11 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `fuzz` | Long, time-budgeted runs with a corpus, using `check`'s stream and shrinker. | `crates/fuzz` (planned, #124) | — |
 | `bench` | Timing Rattle code with a robust estimate and a baseline. | `crates/bench` (planned, #125) | — |
 | `tools/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | its docstring |
+| `tools/lemmas.py` | Finds lemmas by name or by the shape of what they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. | `tools/` | its docstring |
 | `tools/mutants.py` | Mutation testing for proofs: which small changes to the code still prove. | `tools/` | its docstring |
 | `tools/difftest.py` | Differential testing against Julia, with generated and shrunk cases. | `tools/` | its docstring |
 
-Outside this repository, look in Rattle's core library (`Rattle.core.specs.Lemmas.*`) and AnTT's standard library (`native.*`, `std.*`) before proving a general lemma. Until the lemma search exists (#146), the rattle skill's `grep` recipe is the way.
+Before proving a general lemma, search for it: `tools/lemmas.py drop ∷ get_elem?` finds statements by the symbols they mention, across AnTT's libraries (`native.*`, `std.*`), Rattle's (`Rattle.core.specs.Lemmas.*` and the rest) and Jattle's crates, and lists the shared ones first.
 
 ## The standard
 
