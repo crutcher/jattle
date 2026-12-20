@@ -174,6 +174,7 @@ CRATES = {
         "binary": "bazel-bin/crates/bigfloat/driver/bigfloat_driver_unproved",
         "ops": {
             "frombig": ["int", "precision", "bfmode"],
+            "mul": ["int", "precision", "int", "precision", "precision", "bfmode"],
         },
     },
     "bigint": {

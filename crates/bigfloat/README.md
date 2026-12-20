@@ -16,10 +16,11 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 |---|---|
 | `nan(p)`, `inf(p, negative)`, `zero(p, negative)` | `mp p big_nan`, `mp p (big_inf s)`, `mp p (big_zero s)` |
 | `from_bigint(x, p, mode)` | `mp p (round_exact mode p (x < 0) (magnitude x) 0)`: Julia's `BigFloat(x, mode; precision = p)` |
+| `mul(other, p, mode)` | `specs.mul_value`, MPFR's `mpfr_mul`: NaN with a NaN or for `0 × ∞`; infinities and zeros take the signs' exclusive or; otherwise the exact product `m1·m2 × 2^(e1 - p1 + e2 - p2)` rounded. Julia's `*` under `setprecision(p)` and `setrounding(mode)`: the result has the given precision, not the operands'. |
 | `precision()` | the value's precision |
 | `class()`, `is_negative()`, `mantissa()`, `exponent()` | the representation, for drivers and tests |
 
-Arithmetic (`*`, then `+` and `-`, then `/`, `sqrt` and `fma`), conversion to and from `Float64`,
+Arithmetic (`+` and `-`, then `/`, `sqrt` and `fma`), conversion to and from `Float64`,
 and text are the next layers (#97).
 
 ## Semantics (`specs/Lib.antt`)
@@ -46,8 +47,9 @@ range. The model is `mp precision (specs.as_big class negative mantissa exponent
   exported `round_value-wide`.
 - **Planted bugs:** six were refused (the exponent off by one, overflow's largest value, underflow's
   tie, `Up` and `Down` swapped, the width off by one, zero's sign).
-- **Julia:** `tools/difftest.py bigfloat` compares with MPFR through Julia's `BigFloat(a, mode;
-  precision = p)`: 20,000 cases, and every tie of small integers at precisions 1 and 2 in each mode.
+- **Julia:** `tools/difftest.py bigfloat` compares with MPFR: `from_bigint` through Julia's
+  `BigFloat(a, mode; precision = p)` (20,000 cases, and every tie of small integers at precisions 1
+  and 2 in each mode), and `mul` through `*` under `setprecision` and `setrounding` (20,000 cases).
 
 ## Pitfalls
 
