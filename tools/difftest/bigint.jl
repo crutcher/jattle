@@ -11,6 +11,9 @@ OPS = Dict(
     "xor" => (a, b) -> a ⊻ b,
     "not" => a -> ~a,
     "truncf64" => w -> (x = reinterpret(Float64, UInt64(w)); isfinite(x) ? trunc(BigInt, x) : :none),
+    "floorf64" => w -> (x = reinterpret(Float64, UInt64(w)); isfinite(x) ? floor(BigInt, x) : :none),
+    "ceilf64" => w -> (x = reinterpret(Float64, UInt64(w)); isfinite(x) ? ceil(BigInt, x) : :none),
+    "exactf64" => w -> (x = reinterpret(Float64, UInt64(w)); isfinite(x) && isinteger(x) ? BigInt(x) : :none),
     "tof64" => a -> reinterpret(UInt64, Float64(a)),
     "totext" => (a, b) -> 2 <= b <= 62 ? string(a, base = Int(b)) : :error,
     "fromtext" => (t, b) -> !(2 <= b <= 62) ? :error :
