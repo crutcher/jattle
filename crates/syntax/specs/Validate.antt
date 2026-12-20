@@ -5,7 +5,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.syntax.specs.Stream use Stream, is_trivia, same
 from Rattle.syntax.types use stream-Diagnostic as Diagnostic
 from Rattle.syntax.specs.Classes use kind_text, utf8
-from Rattle.lexer.specs.Utf8 use decode
+from Rattle.lexer.specs.Utf8 use decode, wanted, least
 use Rattle.lexer.specs.Unicode as uni
 from Rattle.lexer.types use
     Char, ErrorAmbiguousNumericConstant, ErrorAmbiguousNumericDotMultiply, ErrorEofMultiComment,
@@ -16,7 +16,7 @@ from Rattle.syntax.types use
     tree-Head as Head, tree-Node as Node, Token as HeadToken, ErrorInvalidEscapeSequence,
     ErrorNumericOverflow, ErrorOverLongCharacter, Tombstone
 from native.Bool use eqb, leb, ltb
-from native.List use drop, get_or, length, take
+from native.List use drop, get_or, length, take, replicate
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌, reverse
 from std.Option use Option, none, some
@@ -132,50 +132,64 @@ hex_digit d = cond (ltb d 10) (48 + d) (87 + d)
 abbrev pub hex_byte : ℕ → List ℕ
 hex_byte b = [ 92, 120, hex_digit (b / 16), hex_digit (b % 16) ]
 
+-- Each byte as `\x` and two hexadecimal digits.
+abbrev pub hex_escapes : List ℕ → List ℕ
+hex_escapes [] = []
+hex_escapes (x ∷ xs) = hex_byte x ++ hex_escapes xs
+
+-- The hexadecimal digits of `u` before `acc`, the most significant first, at most `f` of them, and
+-- none for 0.
+abbrev pub hex_rev : ℕ → ℕ → List ℕ → List ℕ
+hex_rev zero u acc = acc
+hex_rev (suc f) u acc = cond (eqb u 0) acc (hex_rev f (u / 16) (hex_digit (u % 16) ∷ acc))
+
 -- The hexadecimal digits of `u`, at least `d` of them.
 abbrev pub hex_of : ℕ → ℕ → List ℕ
-hex_of d u = pad (digits 8 u [])
-  where
-    digits : ℕ → ℕ → List ℕ → List ℕ
-    digits zero u acc = acc
-    digits (suc f) u acc = cond (eqb u 0) acc (digits f (u / 16) (hex_digit (u % 16) ∷ acc))
-    pad1 : ℕ → List ℕ → List ℕ
-    pad1 zero ds = ds
-    pad1 (suc n) ds = 48 ∷ pad1 n ds
-    pad : List ℕ → List ℕ
-    pad ds = cond (ltb (length ds) d) (pad1 (d - length ds) ds) ds
+hex_of d u = let ds = hex_rev 8 u [] in replicate (d - length ds) 48 ++ ds
 
 -- Julia's `isprint`
 abbrev pub is_print : ℕ → Bool
 is_print p = cond (ltb p 128) (leb 32 p && ltb p 127) (uni.is_print p)
+
+-- The letter of a character that `repr` writes as a one-letter escape, such as `n` for a line feed.
+abbrev pub named_escape : ℕ → Option ℕ
+named_escape p =
+    cond (eqb p 0) (some 48) (cond (eqb p 7) (some 97) (cond (eqb p 8) (some 98)
+      (cond (eqb p 9) (some 116) (cond (eqb p 10) (some 110) (cond (eqb p 11) (some 118)
+        (cond (eqb p 12) (some 102) (cond (eqb p 13) (some 114) (cond (eqb p 27) (some 101)
+          (cond (eqb p 39) (some 39) (cond (eqb p 92) (some 92) none))))))))))
+
+-- An invalid character whose bytes are complete and not overlong: a surrogate, or past U+10FFFF.
+-- Julia's `repr` writes it by its code point all the same (`\ud800`, `\U140000`), and only a
+-- malformed or overlong one as its bytes.
+abbrev pub shown_by_point : ℕ → List ℕ → Bool
+shown_by_point b rest =
+    let d = decode b rest in
+    not d.valid && leb 1 (wanted b) && eqb (d.width - 1) (wanted b) && leb (least (d.width - 1)) d.point
+
+-- `\x`, `\u` or `\U` and the hexadecimal digits of a code point, as `repr` writes one.
+abbrev pub point_escape : ℕ → List ℕ
+point_escape p = [ 92, cond (leb p 127) 120 (cond (leb p 65535) 117 85) ] ++ hex_of 2 p
 
 -- Julia's `repr` of the character whose bytes start the list (`show(io, c::Char)`).
 abbrev pub repr_char : List ℕ → List ℕ
 repr_char [] = []
 repr_char (b ∷ rest) =
     let d = decode b rest in
-    let named = cond (eqb d.point 0) (some 48) (cond (eqb d.point 7) (some 97) (cond (eqb d.point 8) (some 98)
-                  (cond (eqb d.point 9) (some 116) (cond (eqb d.point 10) (some 110) (cond (eqb d.point 11) (some 118)
-                    (cond (eqb d.point 12) (some 102) (cond (eqb d.point 13) (some 114) (cond (eqb d.point 27) (some 101)
-                      (cond (eqb d.point 39) (some 39) (cond (eqb d.point 92) (some 92) none)))))))))) in
-    cond (not d.valid) ([ 39 ] ++ invalid (take d.width (b ∷ rest)) ++ [ 39 ])
-      (elim named [
+    cond (not d.valid && not (shown_by_point b rest)) ([ 39 ] ++ hex_escapes (take d.width (b ∷ rest)) ++ [ 39 ])
+      (elim (named_escape d.point) [
         | some c ↦ [ 39, 92, c, 39 ]
         | none ↦ cond (is_print d.point) ([ 39 ] ++ take d.width (b ∷ rest) ++ [ 39 ])
-                   ([ 39, 92, cond (leb d.point 127) 120 (cond (leb d.point 65535) 117 85) ] ++ hex_of 2 d.point ++ [ 39 ])
+                   ([ 39 ] ++ point_escape d.point ++ [ 39 ])
       ])
-  where
-    invalid : List ℕ → List ℕ
-    invalid [] = []
-    invalid (x ∷ xs) = hex_byte x ++ invalid xs
 
--- Julia's `repr` of a string made only of invalid bytes: each as `\x` and two digits.
+-- Julia's `repr` of an invalid character's bytes, as an ErrorInvalidUTF8 token holds them: by its
+-- code point if `shown_by_point`, else each byte as `\x` and two digits.
 abbrev pub repr_invalid : List ℕ → List ℕ
-repr_invalid bs = [ 34 ] ++ go bs ++ [ 34 ]
-  where
-    go : List ℕ → List ℕ
-    go [] = []
-    go (x ∷ xs) = hex_byte x ++ go xs
+repr_invalid [] = [ 34, 34 ]
+repr_invalid (b ∷ rest) =
+    cond (shown_by_point b rest) ([ 34 ] ++ point_escape (decode b rest).point ++ [ 34 ])
+      ([ 34 ] ++ hex_escapes (b ∷ rest) ++ [ 34 ])
 
 -- The message of an error token (`_token_error_descriptions`), from its bytes.
 abbrev pub token_error : Kind → List ℕ → Option (List ℕ)

@@ -19,12 +19,14 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   - `float t`: lexes `t` with `lexer::tokenize`. If it is one `Float` or `Float32` token, the
     answer is `validate::float_check`'s, with a Float32 for `Float32`.
   - `unescape t`: `escapes::unescape` of all of `t`.
+  - `reprchar t`, `reprinvalid t`: `messages::repr_char` and `messages::repr_invalid` of `t`.
 - **Output:** one line for each operation, and `unknown` for an operation it doesn't know.
   - `float`: `none`, or the diagnostic as `warning MESSAGE` or `error MESSAGE`. `notfloat` when the
     text isn't one float literal.
   - `unescape`: the bytes in hex (`-` for none), then `1` if any escape was bad and `0` otherwise,
     then each diagnostic as `first,last,message;`, counting bytes from 1 and `last` inclusive, as
     JuliaSyntax does.
+  - `reprchar`, `reprinvalid`: the bytes of the `repr`, in hex.
 - **A line of fewer than two words gives no output line,** so the answers no longer line up with the
   input; `difftest.py` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.

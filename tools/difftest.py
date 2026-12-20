@@ -266,6 +266,55 @@ def gen_escape_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_char_text(c):
+    """A character's bytes, as an error token starts with one, then maybe a byte more: control
+    characters and the ones `repr` names (`\\e`, `'`, `\\`; not NUL, which a text can't start with here),
+    printable ASCII, code points across
+    Unicode (unassigned, private use, format characters, the last one), and bad UTF-8: overlong forms,
+    surrogates, past U+10FFFF, a lone continuation, and a lead cut short."""
+    points = [7, 8, 9, 10, 11, 12, 13, 27, 31, 32, 39, 65, 92, 126, 127, 0x80, 0x85, 0xa0, 0xad, 0xe9, 0x378, 0x200b,
+              0x2028, 0x2200, 0xe000, 0xfeff, 0xfffd, 0xffff, 0x10000, 0x1f600, 0xe0001, 0x10ffff]
+    bad = [b"\xc0\x80", b"\xc1\xbf", b"\xe0\x80\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xf8\x88\x80\x80\x80",
+           b"\x80", b"\xbf", b"\xc3", b"\xe2\x88", b"\xf0\x9f\x98", b"\xff"]
+    k = c.draw(3)
+    if k == 0:
+        out = bad[c.draw(len(bad) - 1)]
+    else:
+        p = points[c.draw(len(points) - 1)] if k == 1 else c.draw(0x10ffff)
+        if 0xd800 <= p <= 0xdfff or p == 0:
+            p = 0xfffd
+        out = chr(p).encode("utf-8", "surrogatepass")
+    if c.draw(2) == 0:
+        out += [b"a", b"\x80", b"\xc3", b"'"][c.draw(3)]
+    return int.from_bytes(out, "big")
+
+
+def gen_invalid_text(c):
+    """One invalid character's bytes, as an ErrorInvalidUTF8 token holds them (JuliaSyntax makes each
+    its own token): a continuation byte without a lead, `F8` to `FF`, a lead cut short, an overlong
+    form, a surrogate, or a code point past U+10FFFF. The continuation bytes are drawn at random."""
+
+    def cont(lo=0x80, hi=0xbf):
+        return bytes([lo + c.draw(hi - lo)])
+
+    k = c.draw(6)
+    if k == 0:
+        return int.from_bytes(cont(), "big")
+    if k == 1:
+        return 0xf8 + c.draw(7)
+    if k == 2:
+        lead = [0xc2 + c.draw(0xdf - 0xc2), 0xe1 + c.draw(0xec - 0xe1), 0xf1 + c.draw(2)][c.draw(2)]
+        need = 1 if lead < 0xe0 else 2 if lead < 0xf0 else 3
+        return int.from_bytes(bytes([lead]) + b"".join(cont() for _ in range(c.draw(need - 1))), "big")
+    if k == 3:
+        form = [b"\xc0" + cont(), b"\xc1" + cont(), b"\xe0" + cont(0x80, 0x9f) + cont(), b"\xf0" + cont(0x80, 0x8f) + cont() + cont()]
+        return int.from_bytes(form[c.draw(3)], "big")
+    if k == 4:
+        return int.from_bytes(b"\xed" + cont(0xa0, 0xbf) + cont(), "big")
+    lead = [0xf4, 0xf5, 0xf6, 0xf7][c.draw(3)]
+    return int.from_bytes(bytes([lead]) + (cont(0x90, 0xbf) if lead == 0xf4 else cont()) + cont() + cont(), "big")
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -291,7 +340,8 @@ def gen_int(c):
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
-              "floatlit": gen_float_literal, "esctext": gen_escape_text}
+              "floatlit": gen_float_literal, "esctext": gen_escape_text,
+              "chartext": gen_char_text, "invalidtext": gen_invalid_text}
 
 
 def size(n):
@@ -331,6 +381,8 @@ CRATES = {
         "ops": {
             "float": ["floatlit"],
             "unescape": ["esctext"],
+            "reprchar": ["chartext"],
+            "reprinvalid": ["invalidtext"],
         },
     },
     "bigint": {

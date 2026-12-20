@@ -1,0 +1,226 @@
+//! The messages of error tokens (`v.token_error`, JuliaSyntax's `_token_error_descriptions`), with
+//! Julia's `repr` of the character or bytes they name (`v.repr_char`, `v.repr_invalid`). Used by
+//! `validate_tokens` (#92).
+
+use lexer::token::Kind;
+use lexer::utf8::{decode, least, wanted};
+use crate::classes::{bytes_of, join};
+use crate::escapes::append;
+use crate::stream::same;
+
+ghost { use Rattle.syntax.specs.Validate as v };
+ghost { from std.List use reverse };
+ghost { from native.List use take, length };
+
+/// A hexadecimal digit's byte (`v.hex_digit`).
+fn hex_digit(d: u8) -> u8
+    requires { d < 16 }
+    ensures { result ≡ v.hex_digit d }
+{
+    if d < 10 {
+        48 + d
+    } else {
+        87 + d
+    }
+}
+
+/// `b` as `\x` and two hexadecimal digits, after what `out` holds (`v.hex_byte`).
+fn push_hex_byte(out: &mut Vec<u8>, b: u8)
+    ensures { out.new ≡ out.old ++ v.hex_byte b }
+{
+    out.push(92);
+    out.push(120);
+    out.push(hex_digit(b / 16));
+    out.push(hex_digit(b % 16));
+}
+
+/// Each of `bytes` as `\x` and two digits, after what `out` holds (`v.hex_escapes`).
+fn push_hex_escapes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ v.hex_escapes bytes.now }
+{
+    for &b in bytes {
+        push_hex_byte(out, b);
+    }
+}
+
+/// The hexadecimal digits of `u`, at least `d` of them (`v.hex_of`).
+fn hex_of(d: u64, u: u32) -> Vec<u8>
+    ensures { result ≡ v.hex_of d u }
+{
+    // The digits, the least significant first: `v.hex_rev` builds them the other way round.
+    let mut ds: Vec<u8> = Vec::new();
+    let mut x = u;
+    let mut f: u64 = 8;
+    while (f > 0) & (x != 0) {
+        ds.push(hex_digit((x % 16) as u8));
+        x /= 16;
+        f -= 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let n = ds.len() as u64;
+    let mut z: u64 = 0;
+    while z + n < d {
+        out.push(48);
+        z += 1;
+    }
+    let mut k = ds.len();
+    while k > 0 {
+        k -= 1;
+        out.push(ds[k]);
+    }
+    out
+}
+
+/// Julia's `isprint` (`v.is_print`).
+fn is_print(p: u32) -> bool
+    ensures { result ≡ v.is_print p }
+{
+    if p < 128 {
+        (32 <= p) & (p < 127)
+    } else {
+        lexer::unicode::is_print(p)
+    }
+}
+
+/// The letter `repr` writes after `\` for a character with one (`v.named_escape`).
+fn named_escape(p: u32) -> Option<u8>
+    ensures { result ≡ v.named_escape p }
+{
+    if p == 0 {
+        Some(48)
+    } else if p == 7 {
+        Some(97)
+    } else if p == 8 {
+        Some(98)
+    } else if p == 9 {
+        Some(116)
+    } else if p == 10 {
+        Some(110)
+    } else if p == 11 {
+        Some(118)
+    } else if p == 12 {
+        Some(102)
+    } else if p == 13 {
+        Some(114)
+    } else if p == 27 {
+        Some(101)
+    } else if p == 39 {
+        Some(39)
+    } else if p == 92 {
+        Some(92)
+    } else {
+        None
+    }
+}
+
+/// Whether the character that starts with `c` is invalid but complete and not overlong, which
+/// `repr` writes by its code point (`v.shown_by_point`).
+fn shown_by_point(c: u8, rest: &[u8]) -> bool
+    ensures { result ≡ v.shown_by_point c rest.now }
+{
+    let d = decode(c, rest);
+    let w = wanted(c);
+    !d.valid & (w >= 1) && (d.width - 1 == w) && (least(d.width - 1) <= d.point)
+}
+
+/// `\x`, `\u` or `\U` and a code point's digits, after what `out` holds (`v.point_escape`).
+fn push_point_escape(out: &mut Vec<u8>, p: u32)
+    ensures { out.new ≡ out.old ++ v.point_escape p }
+{
+    out.push(92);
+    out.push(if p <= 127 { 120 } else if p <= 65535 { 117 } else { 85 });
+    append(out, &hex_of(2, p));
+}
+
+/// Julia's `repr` of the character whose bytes start `text` (`v.repr_char`), or nothing for no bytes.
+pub fn repr_char(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ v.repr_char text.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if text.len() == 0 {
+        return out;
+    }
+    let d = decode(text[0], &text[1..]);
+    out.push(39);
+    if !d.valid && !shown_by_point(text[0], &text[1..]) {
+        push_hex_escapes(&mut out, &text[..d.width]);
+    } else {
+        match named_escape(d.point) {
+            Some(c) => {
+                out.push(92);
+                out.push(c);
+            }
+            None => {
+                if is_print(d.point) {
+                    append(&mut out, &text[..d.width]);
+                } else {
+                    push_point_escape(&mut out, d.point);
+                }
+            }
+        }
+    }
+    out.push(39);
+    out
+}
+
+/// Julia's `repr` of an invalid character's bytes (`v.repr_invalid`): by its code point if
+/// `shown_by_point`, else each byte as `\x` and two digits.
+pub fn repr_invalid(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ v.repr_invalid bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.push(34);
+    if bytes.len() > 0 {
+        if shown_by_point(bytes[0], &bytes[1..]) {
+            push_point_escape(&mut out, decode(bytes[0], &bytes[1..]).point);
+        } else {
+            push_hex_escapes(&mut out, bytes);
+        }
+    }
+    out.push(34);
+    out
+}
+
+/// The message of an error token of kind `k` with the bytes `text` (`v.token_error`), or none for a
+/// kind that isn't one.
+pub fn token_error(k: Kind, text: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ v.token_error k text.now }
+{
+    if same(k, Kind::ErrorInvisibleChar) {
+        return Some(join(bytes_of(b"invisible character "), repr_char(text)));
+    }
+    if same(k, Kind::ErrorUnknownCharacter) {
+        return Some(join(bytes_of(b"unknown unicode character "), repr_char(text)));
+    }
+    if same(k, Kind::ErrorIdentifierStart) {
+        return Some(join(bytes_of(b"identifier cannot begin with character "), repr_char(text)));
+    }
+    if same(k, Kind::ErrorInvalidUTF8) {
+        return Some(join(bytes_of(b"invalid UTF-8 sequence "), repr_invalid(text)));
+    }
+    if same(k, Kind::ErrorEofMultiComment) {
+        return Some(bytes_of(b"unterminated multi-line comment #= ... =#"));
+    }
+    if same(k, Kind::ErrorInvalidNumericConstant) {
+        return Some(bytes_of(b"invalid numeric constant"));
+    }
+    if same(k, Kind::ErrorHexFloatMustContainP) {
+        return Some(bytes_of(b"hex float literal must contain `p` or `P`"));
+    }
+    if same(k, Kind::ErrorAmbiguousNumericConstant) {
+        return Some(bytes_of(b"ambiguous `.` syntax; add whitespace to clarify (eg `1.+2` might be `1.0+2` or `1 .+ 2`)"));
+    }
+    if same(k, Kind::ErrorAmbiguousNumericDotMultiply) {
+        return Some(bytes_of(b"numeric constant cannot be implicitly multiplied because it ends with `.`"));
+    }
+    if same(k, Kind::ErrorInvalidInterpolationTerminator) {
+        return Some(bytes_of(b"interpolated variable ends with invalid character; use `$(...)` instead"));
+    }
+    if same(k, Kind::ErrorInvalidOperator) {
+        return Some(bytes_of(b"invalid operator"));
+    }
+    if same(k, Kind::ErrorStarStar) {
+        return Some(bytes_of(b"use `x^y` instead of `x**y` for exponentiation, and `x...` instead of `**x` for splatting"));
+    }
+    None
+}
