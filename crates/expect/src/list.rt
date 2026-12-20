@@ -6,7 +6,7 @@
 //! `Cons { head: a, tail: Cons { head: b, tail: Nil } }`. Each method recurses down the list, so no loop needs an invariant, and each list has its own
 //! impl, so the recursion is over types and has no depth to bound.
 
-use crate::Matcher;
+use crate::{Matcher, Show};
 use testkit::Text;
 
 /// The end of a list of matchers.
@@ -41,6 +41,29 @@ pub trait Matchers<T> {
 
     /// Each matcher's explanation, with ", and " between them.
     fn explain_each(&self, actual: &T, first: bool, out: &mut Text);
+
+    /// How many matchers there are. Text only: it saturates, and has no contract.
+    fn count(&self) -> usize;
+
+    /// Whether the matchers match `items` in order, one each, and there are as many of each.
+    fn pairwise(&self, items: &[T]) -> bool
+        ensures { result ≡ specs.pairwise (tests self.now) items.now };
+
+    /// Whether each matcher can take a different element of `items` that `free` allows, so that
+    /// every element that `free` allows is taken. `free` is the same after.
+    fn pairs_up(&self, items: &[T], free: &mut [bool]) -> bool
+        requires { length free.old ≡ length items.now }
+        ensures value { result ≡ specs.pairs_up (tests self.now) items.now free.old }
+        ensures same { free.new ≡ free.old };
+
+    /// The matchers' descriptions, numbered from `at`: "[0] is a, [1] is b".
+    fn describe_numbered(&self, at: usize, out: &mut Text);
+
+    /// If an element from `at` on doesn't match its matcher, explains the first that doesn't, and
+    /// gives true. Elements past the matchers, and matchers past the elements, aren't looked at.
+    fn explain_first_mismatch(&self, at: usize, items: &[T], out: &mut Text) -> bool
+    where
+        T: Show;
 }
 
 impl<T> Matchers<T> for Nil {
@@ -59,6 +82,32 @@ impl<T> Matchers<T> for Nil {
     fn explain_first_failure(&self, _actual: &T, _out: &mut Text) {}
 
     fn explain_each(&self, _actual: &T, _first: bool, _out: &mut Text) {}
+
+    fn count(&self) -> usize {
+        0
+    }
+
+    fn pairwise(&self, items: &[T]) -> bool {
+        items.len() == 0
+    }
+
+    fn pairs_up(&self, _items: &[T], free: &mut [bool]) -> bool {
+        for &f in free.iter() {
+            if f {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn describe_numbered(&self, _at: usize, _out: &mut Text) {}
+
+    fn explain_first_mismatch(&self, _at: usize, _items: &[T], _out: &mut Text) -> bool
+    where
+        T: Show,
+    {
+        false
+    }
 }
 
 impl<T, M: Matcher<T>, R: Matchers<T>> Matchers<T> for Cons<M, R> {
@@ -95,4 +144,66 @@ impl<T, M: Matcher<T>, R: Matchers<T>> Matchers<T> for Cons<M, R> {
         self.head.explain(actual, out);
         self.tail.explain_each(actual, false, out);
     }
+
+    fn count(&self) -> usize {
+        self.tail.count().saturating_add(1)
+    }
+
+    fn pairwise(&self, items: &[T]) -> bool {
+        if items.len() == 0 {
+            return false;
+        }
+        self.head.matches(&items[0]) && self.tail.pairwise(&items[1..])
+    }
+
+    fn pairs_up(&self, items: &[T], free: &mut [bool]) -> bool {
+        let mut i: usize = 0;
+        while i < items.len() {
+            if free[i] && self.head.matches(&items[i]) {
+                free[i] = false;
+                let rest = self.tail.pairs_up(items, free);
+                free[i] = true;
+                if rest {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn describe_numbered(&self, at: usize, out: &mut Text) {
+        if at > 0 {
+            out.push(b", ");
+        }
+        out.push_byte(b'[');
+        out.push_decimal(at as u64);
+        out.push(b"] ");
+        self.head.describe(true, out);
+        self.tail.describe_numbered(at.saturating_add(1), out);
+    }
+
+    fn explain_first_mismatch(&self, at: usize, items: &[T], out: &mut Text) -> bool
+    where
+        T: Show,
+    {
+        if at >= items.len() {
+            return false;
+        }
+        if !self.head.matches(&items[at]) {
+            explain_element(&self.head, at, &items[at], out);
+            return true;
+        }
+        self.tail.explain_first_mismatch(at.saturating_add(1), items, out)
+    }
+}
+
+/// Writes "whose element [i] is x, " and `m`'s explanation of `x`.
+pub fn explain_element<T: Show, M: Matcher<T>>(m: &M, i: usize, x: &T, out: &mut Text) {
+    out.push(b"whose element [");
+    out.push_decimal(i as u64);
+    out.push(b"] is ");
+    x.show(out);
+    out.push(b", ");
+    m.explain(x, out);
 }

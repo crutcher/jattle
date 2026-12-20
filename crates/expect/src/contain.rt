@@ -1,0 +1,258 @@
+//! Containers: `is_empty`, `has_len`, `contains`, `each`, `elements_are!` and
+//! `unordered_elements_are!`.
+//!
+//! Each matches any `Seq`: a `Vec<T>`, a `&[T]`, a `String` or a `&str`. Their specs, in
+//! specs/Lib.antt, are functions of the list of elements:
+//! - `is_empty()`: `is_nil`. `has_len(m)`: `m`'s spec of the length.
+//! - `contains(m)`: `any_item`, some element matches. `each(m)`: `all_items`, every element
+//!   matches, which an empty list does.
+//! - `elements_are![a, b]`: `pairwise`, the lists of matchers and of elements are as long, and each
+//!   matcher matches the element at its place. `elements_are![]` matches only an empty list.
+//! - `unordered_elements_are![a, b]`: `pairs_up`, each matcher takes a different element that it
+//!   matches, and every element is taken. It searches with backtracking, so a matcher that matches
+//!   several elements never blocks one that matches fewer, but its time grows with the product of
+//!   the lists' lengths in the worst case. Keep such lists short.
+//!
+//! A failure points at the first element that differs (`elements_are!`, `each`), or says how many
+//! elements there are when the count is what differs. Elements are printed with `Show`.
+
+use crate::list::{explain_element, Matchers};
+use crate::seq::Seq;
+use crate::{Matcher, Show};
+use testkit::Text;
+
+ghost { from native.List use replicate };
+
+/// `is_empty()`: matches a container with no elements.
+#[derive(Clone, Copy)]
+pub struct IsEmpty;
+
+pub fn is_empty() -> IsEmpty {
+    IsEmpty
+}
+
+impl<S: Seq> Matcher<S> for IsEmpty {
+    ghost spec = { λ _ a. specs.is_nil (S-Seq.items a) };
+
+    fn matches(&self, actual: &S) -> bool {
+        actual.items().len() == 0
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"is empty" } else { b"isn't empty" });
+    }
+
+    fn explain(&self, actual: &S, out: &mut Text) {
+        out.push(b"which has ");
+        out.push_decimal(actual.items().len() as u64);
+        out.push(b" elements");
+    }
+}
+
+/// `has_len(m)`: matches a container whose number of elements `m` matches.
+#[derive(Drop)]
+pub struct HasLen<M> {
+    pub inner: M,
+}
+
+pub fn has_len<M>(inner: M) -> HasLen<M>
+    ensures { result.inner ≡ inner }
+{
+    HasLen { inner }
+}
+
+impl<S: Seq, M: Matcher<usize>> Matcher<S> for HasLen<M> {
+    ghost spec = { λ m a. M-Matcher.spec m.inner (length (S-Seq.items a)) };
+
+    fn matches(&self, actual: &S) -> bool {
+        self.inner.matches(&actual.items().len())
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(b"has a length that ");
+        self.inner.describe(positive, out);
+    }
+
+    fn explain(&self, actual: &S, out: &mut Text) {
+        let len = actual.items().len();
+        out.push(b"which has length ");
+        out.push_decimal(len as u64);
+        out.push(b", ");
+        self.inner.explain(&len, out);
+    }
+}
+
+/// The first element whose match by `m` is `want`, with its index.
+fn first_where<'a, T, M: Matcher<T>>(m: &M, items: &'a [T], want: bool) -> Option<(usize, &'a T)> {
+    let mut i: usize = 0;
+    for x in items {
+        if m.matches(x) == want {
+            return Some((i, x));
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// `contains(m)`: matches a container with an element that `m` matches.
+#[derive(Drop)]
+pub struct Contains<M> {
+    pub inner: M,
+}
+
+pub fn contains<M>(inner: M) -> Contains<M>
+    ensures { result.inner ≡ inner }
+{
+    Contains { inner }
+}
+
+impl<S: Seq, M: Matcher<S::Item>> Matcher<S> for Contains<M> {
+    ghost spec = { λ m a. specs.any_item (M-Matcher.spec m.inner) (S-Seq.items a) };
+
+    fn matches(&self, actual: &S) -> bool {
+        for x in actual.items() {
+            if self.inner.matches(x) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"contains an element that " } else { b"contains no element that " });
+        self.inner.describe(true, out);
+    }
+
+    fn explain(&self, actual: &S, out: &mut Text) {
+        if let Some((i, _)) = first_where(&self.inner, actual.items(), true) {
+            out.push(b"whose element [");
+            out.push_decimal(i as u64);
+            out.push(b"] matches");
+        } else {
+            out.push(b"which contains no element that matches");
+        }
+    }
+}
+
+/// `each(m)`: matches a container whose every element `m` matches.
+#[derive(Drop)]
+pub struct Each<M> {
+    pub inner: M,
+}
+
+pub fn each<M>(inner: M) -> Each<M>
+    ensures { result.inner ≡ inner }
+{
+    Each { inner }
+}
+
+impl<S: Seq, M: Matcher<S::Item>> Matcher<S> for Each<M>
+where
+    S::Item: Show,
+{
+    ghost spec = { λ m a. specs.all_items (M-Matcher.spec m.inner) (S-Seq.items a) };
+
+    fn matches(&self, actual: &S) -> bool {
+        for x in actual.items() {
+            if !self.inner.matches(x) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"each element " } else { b"some element " });
+        self.inner.describe(positive, out);
+    }
+
+    fn explain(&self, actual: &S, out: &mut Text) {
+        if let Some((i, x)) = first_where(&self.inner, actual.items(), false) {
+            explain_element(&self.inner, i, x, out);
+        } else {
+            out.push(b"whose elements all match");
+        }
+    }
+}
+
+/// `elements_are![a, b, c]`: matches a container of three elements, which `a`, `b` and `c` match
+/// in order.
+#[derive(Drop)]
+pub struct ElementsAre<L> {
+    pub list: L,
+}
+
+impl<S: Seq, L: Matchers<S::Item>> Matcher<S> for ElementsAre<L>
+where
+    S::Item: Show,
+{
+    ghost spec = { λ m a. specs.pairwise (L-Matchers.tests m.list) (S-Seq.items a) };
+
+    fn matches(&self, actual: &S) -> bool {
+        self.list.pairwise(actual.items())
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"has " } else { b"doesn't have " });
+        out.push_decimal(self.list.count() as u64);
+        out.push(b" elements, which in order ");
+        self.list.describe_numbered(0, out);
+    }
+
+    /// The first element that differs, or else the count that does.
+    fn explain(&self, actual: &S, out: &mut Text) {
+        let items = actual.items();
+        if self.list.explain_first_mismatch(0, items, out) {
+            return;
+        }
+        if items.len() != self.list.count() {
+            out.push(b"which has ");
+            out.push_decimal(items.len() as u64);
+            out.push(b" elements");
+        } else {
+            out.push(b"whose elements all match");
+        }
+    }
+}
+
+/// `unordered_elements_are![a, b, c]`: matches a container of three elements, which `a`, `b` and
+/// `c` match in some order, each a different one.
+#[derive(Drop)]
+pub struct UnorderedElementsAre<L> {
+    pub list: L,
+}
+
+impl<S: Seq, L: Matchers<S::Item>> Matcher<S> for UnorderedElementsAre<L>
+where
+    S::Item: Show,
+{
+    ghost spec = {
+        λ m a. specs.pairs_up (L-Matchers.tests m.list) (S-Seq.items a) (replicate (length (S-Seq.items a)) true)
+    };
+
+    fn matches(&self, actual: &S) -> bool {
+        let items = actual.items();
+        let mut free: Vec<bool> = vec![true; items.len()];
+        self.list.pairs_up(items, free.as_mut_slice())
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"has " } else { b"doesn't have " });
+        out.push_decimal(self.list.count() as u64);
+        out.push(b" elements, which in some order ");
+        self.list.describe_numbered(0, out);
+    }
+
+    fn explain(&self, actual: &S, out: &mut Text) {
+        let items = actual.items();
+        if items.len() != self.list.count() {
+            out.push(b"which has ");
+            out.push_decimal(items.len() as u64);
+            out.push(b" elements");
+        } else if self.matches(actual) {
+            out.push(b"whose elements match in some order");
+        } else {
+            out.push(b"whose elements can't each match a different matcher");
+        }
+    }
+}
