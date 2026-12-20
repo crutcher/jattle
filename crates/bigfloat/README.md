@@ -29,11 +29,12 @@ Julia's mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `negate()` | `neg_big`, exactly, at the same precision |
 | `ldexp(k, p, mode)` | `specs.ldexp_value`, MPFR's `mpfr_mul_2si`: `self × 2^k` rounded to `p` (exact unless it leaves the range). Julia's `ldexp`, which, like the other operations, rounds to the default precision. |
 | `eq`, `lt`, `le`, `total_cmp` | Julia's `==`, `<`, `<=` (`specs.eq_value`, `lt_value`, `le_value`: false with a NaN, `-0 == 0`) and `cmp` (`specs.total_cmp`: a total order, NaN above all and equal to itself, `-0` below `+0`; `isless` and `isequal` follow it). `specs.real_cmp` orders values exactly; the code compares MPFR exponents first (`mag-above`), and aligns mantissas only at one exponent. |
+| `to_bigint(mode)` | `specs.to_int_value`: Julia's `round(BigInt, x, mode)` (`trunc` is `ToZero`, `floor` `Down`, `ceil` `Up`): exact for `k ≥ 0`, otherwise the mantissa rounded at `2^-k` by `Nat::round_at`. `None` for NaN and the infinities (Julia throws InexactError), and past a binary exponent of 2^32. |
 | `precision()` | the value's precision |
 | `class()`, `is_negative()`, `mantissa()`, `exponent()` | the representation, for drivers and tests |
 
 
-Conversion to `BigInt` and the exact literal form (#95) are the next layers (#97).
+The exact literal form (#95) is the next layer (#97).
 
 ## Semantics (`specs/Lib.antt`)
 
