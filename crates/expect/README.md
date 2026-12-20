@@ -1,0 +1,110 @@
+# expect: matchers for tests
+
+`expect` checks values in Rattle tests the way googletest does: `expect_that!(&mut recorder, tokens.len(), eq(3))`. A failure says where the check is, what it wanted, what it found and why that doesn't match. Each matcher is a generic struct whose `matches` is proved to return its spec, so a proved test can use a match as a fact. It sits on [`testkit`](../testkit/src/lib.rt) (the `Text` that messages are built in, and the linear `Recorder`), and its design is in [docs/design/testing.md](../../docs/design/testing.md#the-matchers-expect).
+
+**Use it when** a test compares values and a failure should say what differed: unit tests, `check` properties (through `verify_that!`), and proved tests that want to learn a fact from a check.
+
+**Not for:**
+- Checks in shipped code. A test's failure prints and aborts; library code returns errors as values.
+- Generating values or shrinking them. That is [`check`](../check/src/lib.rt).
+- Comparing with Julia. That is `tools/difftest.py`.
+
+## A test
+
+```rattle
+use expect::{eq, gt, Recorder};
+
+#[test]
+#[partial]
+fn lexes() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let tokens = tokenize(b"a + 1");
+    expect_that!(&mut recorder, tokens.len(), eq(5));
+    assert_that!(tokens[0].length, gt(0));
+    recorder.finish()
+}
+```
+
+- The io clauses let the test print. A test in a `#![total]` crate that prints is `#[partial]`, since IO isn't total.
+- `recorder.finish()` is the test's status: 1 if a check failed. The recorder is linear, so a test can't drop it and lose its failures.
+
+A failure prints:
+
+```
+crates/syntax/src/lexer.rt:120: expect_that!(tokens.len(), eq(5))
+  Expected: is equal to 5
+    Actual: 4,
+      which isn't equal to 5
+```
+
+## The three checks
+
+| Check | On a failure | Gives |
+|---|---|---|
+| `verify_that!(why, actual, m)` | writes it into `why`, a `&mut Text`, on a line of its own | whether it matched |
+| `expect_that!(recorder, actual, m)` | prints it, and records it in `recorder`, a `&mut Recorder` | whether it matched |
+| `assert_that!(actual, m)` | prints it, and aborts the test | nothing; after it, the spec holds |
+
+Each returns or ensures `M-Matcher.spec m actual`, so `if expect_that!(..) { .. }` knows the match in its branch. `actual` is borrowed, not moved, and its type needs `Show`.
+
+## Matchers
+
+| Matcher | Matches | Spec |
+|---|---|---|
+| `eq(x)`, `ne(x)` | a value equal to `x`, or not | `PartialEq`'s `eq a x`, or its `not` |
+| `lt(x)`, `le(x)`, `gt(x)`, `ge(x)` | a value less than `x`, and so on | `is_lt (partial_cmp a x)`, and so on |
+| `anything()` | every value | `true` |
+
+## Modules
+
+| Module | What it has |
+|---|---|
+| `compare` | The comparisons: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `anything`. |
+| `matcher` | The `Matcher` trait. |
+| `show` | `Show`, which prints a value into a failure. Internal mechanics, but public, since users implement it. |
+| `run` | Internal: what the three macros call, and the one function that writes a failure. |
+
+## Writing a matcher
+
+A matcher is a struct, an impl of `Matcher<T>`, and a function that makes it:
+
+```rattle
+/// `even()`: matches an even number.
+#[derive(Clone, Copy)]
+pub struct Even;
+
+impl Matcher<u64> for Even {
+    ghost spec = { λ _ a. eqb (a % 2) 0 };
+
+    fn matches(&self, actual: &u64) -> bool {
+        *actual % 2 == 0
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"is even" } else { b"is odd" });
+    }
+}
+```
+
+- `spec` is what `matches` is proved to return. Write it with spec functions that a reader trusts, such as a trait's ghost members (`T-PartialEq.eq`).
+- `describe(positive, out)` says what a match is, or with `positive` false what a mismatch is. `not` flips it.
+- `explain` is optional. By default it is "which" and the description that holds of the value.
+- Make the struct `Drop` or `Copy`: the macros drop the matcher after the check.
+
+## How it is tested
+
+- **Proofs.** The crate is `#![total]`: matching, describing and showing end and never panic. Each matcher's `matches` is proved to return its spec. Proved helpers in `src/tests.rt` show that a proof sees through each matcher: after `eq(3).matches(&x)` gives true, `x ≡ 3`.
+- **Tests,** written with `expect` itself: each matcher's results, and the exact text of its failures, against texts built with `line!()`. The test `compares` is total, so the build proves its `assert!`s.
+- **Planted bugs.** For each matcher, a bug in `matches` fails the build, and a bug in its text fails a test. The pull requests list them.
+
+## Pitfalls
+
+- **The first argument of `verify_that!` and `expect_that!` is a `&mut`.** Write `expect_that!(&mut recorder, ..)` for a recorder of the test's own, and `verify_that!(why, ..)` where `why` is already a `&mut Text`.
+- **A test that prints needs `requires io { [] ≡ io.old }` and `always io { ⊤ }`,** and in a `#![total]` crate, `#[partial]`. A helper that prints needs only `always io { ⊤ }`, so that it can be called after other IO.
+- **`assert!` in a test of a confined crate prints nothing** when it fails. Prefer `expect_that!`, which shows both sides.
+- **A matcher's text has no contract.** Test it, as `src/tests.rt` does.
+- **A failure's text has the check's line.** A test of that text takes the line with `let line = line!();` on the same line as the check.
+- **`eq(x)` needs `PartialEq` and `Show` on the value's type.** For a type with an equality of its own, such as a method `equal`, write a small matcher.

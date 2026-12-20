@@ -1,0 +1,310 @@
+//! The tests of the matchers: what they match, what a proof learns from them, and the text of a
+//! failure.
+
+use crate::{anything, eq, ge, gt, le, lt, ne, Matcher, Recorder, Show, Text};
+
+/// Checks that `text` says `expected`. A failure shows both.
+#[partial]
+fn says(recorder: &mut Recorder, text: &Text, expected: &Text)
+    always io { ⊤ }
+{
+    expect_that!(recorder, text.bytes(), eq(expected.bytes()));
+}
+
+/// The start of a failure's text at `line` of this file.
+fn at(line: u32) -> Text {
+    let mut out = Text::new();
+    out.push(b"crates/expect/src/tests.rt:");
+    out.push_decimal(line as u64);
+    out.push(b": ");
+    out
+}
+
+/// A text of `bytes`.
+fn text(bytes: &[u8]) -> Text {
+    let mut out = Text::new();
+    out.push(bytes);
+    out
+}
+
+// ---- What a proof learns from a matcher
+
+fn learns_eq(x: u64) {
+    if eq(3).matches(&x) {
+        prove! { x ≡ 3 };
+    } else {
+        prove! { x ≢ 3 };
+    }
+}
+
+fn learns_ne(x: u64) {
+    if ne(3).matches(&x) {
+        prove! { x ≢ 3 };
+    }
+}
+
+fn learns_order(x: u64) {
+    if lt(3).matches(&x) {
+        prove! { x < 3 };
+    }
+    if le(3).matches(&x) {
+        prove! { x ≤ 3 };
+    }
+    if gt(3).matches(&x) {
+        prove! { 3 < x };
+    }
+    if ge(3).matches(&x) {
+        prove! { 3 ≤ x };
+    }
+}
+
+fn learns_verify(x: u64, why: &mut Text) {
+    if verify_that!(why, x, eq(7)) {
+        prove! { x ≡ 7 };
+    }
+}
+
+#[partial]
+fn learns_assert(x: u64)
+    always io { ⊤ }
+{
+    assert_that!(x, lt(10));
+    prove! { x < 10 };
+}
+
+#[test]
+fn proofs_see_through_matchers() {
+    learns_eq(3);
+    learns_eq(4);
+    learns_ne(4);
+    learns_order(2);
+    let mut why = Text::new();
+    learns_verify(7, &mut why);
+}
+
+// ---- What matches. The build proves that none of these asserts fails.
+
+#[test]
+fn compares() {
+    let x: u64 = 5;
+    assert!(eq(5).matches(&x) && !eq(6).matches(&x));
+    assert!(ne(6).matches(&x) && !ne(5).matches(&x));
+    assert!(lt(6).matches(&x) && !lt(5).matches(&x));
+    assert!(le(5).matches(&x) && !le(4).matches(&x));
+    assert!(gt(4).matches(&x) && !gt(5).matches(&x));
+    assert!(ge(5).matches(&x) && !ge(6).matches(&x));
+    assert!(anything().matches(&x));
+    let y: i32 = -2;
+    assert!(lt(0).matches(&y) && ge(-2).matches(&y) && !gt(-2).matches(&y));
+}
+
+#[test]
+#[partial]
+fn compares_lists_and_text() {
+    let v: Vec<u8> = vec![1, 2];
+    assert!(eq(vec![1, 2]).matches(&v) && !eq(vec![1]).matches(&v));
+    let s: &str = "ab";
+    assert!(eq("ab").matches(&s) && ne("abc").matches(&s));
+}
+
+// ---- The text of a failure
+
+#[test]
+#[partial]
+fn passes_say_nothing() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let mut why = Text::new();
+    let x: u64 = 5;
+    expect_that!(&mut recorder, verify_that!(&mut why, x, eq(5)), eq(true));
+    expect_that!(&mut recorder, verify_that!(&mut why, x, anything()), eq(true));
+    says(&mut recorder, &why, &text(b""));
+    recorder.finish()
+}
+
+#[test]
+#[partial]
+fn a_failure_says_what_and_where() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let mut why = Text::new();
+    let x: u64 = 5;
+    let line = line!(); let matched = verify_that!(&mut why, x + 1, eq(5));
+    expect_that!(&mut recorder, matched, eq(false));
+    let mut expected = at(line);
+    expected.push(b"verify_that!(x + 1, eq(5))\n  Expected: is equal to 5\n    Actual: 6,\n      which isn't equal to 5");
+    says(&mut recorder, &why, &expected);
+    recorder.finish()
+}
+
+#[test]
+#[partial]
+fn failures_take_a_line_each() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let mut why = Text::new();
+    let x: i32 = -3;
+    let first = line!(); verify_that!(&mut why, x, ge(0));
+    let second = line!(); verify_that!(&mut why, x, ne(-3));
+    let mut expected = at(first);
+    expected.push(b"verify_that!(x, ge(0))\n  Expected: is greater than or equal to 0\n    Actual: -3,\n      which isn't greater than or equal to 0\n");
+    expected.push_text(&at(second));
+    expected.push(b"verify_that!(x, ne(-3))\n  Expected: isn't equal to -3\n    Actual: -3,\n      which is equal to -3");
+    says(&mut recorder, &why, &expected);
+    recorder.finish()
+}
+
+#[test]
+#[partial]
+fn describes_each_comparison() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let mut out = Text::new();
+    eq(1).describe(true, &mut out);
+    out.push(b"; ");
+    eq(1).describe(false, &mut out);
+    out.push(b"; ");
+    ne(1).describe(true, &mut out);
+    out.push(b"; ");
+    ne(1).describe(false, &mut out);
+    out.push(b"; ");
+    lt(1).describe(true, &mut out);
+    out.push(b"; ");
+    le(1).describe(false, &mut out);
+    out.push(b"; ");
+    gt(1).describe(true, &mut out);
+    out.push(b"; ");
+    ge(1).describe(true, &mut out);
+    out.push(b"; ");
+    Matcher::<u64>::describe(&anything(), true, &mut out);
+    out.push(b"; ");
+    Matcher::<u64>::describe(&anything(), false, &mut out);
+    says(
+        &mut recorder,
+        &out,
+        &text(b"is equal to 1; isn't equal to 1; isn't equal to 1; is equal to 1; is less than 1; isn't less than or equal to 1; is greater than 1; is greater than or equal to 1; is anything; is nothing"),
+    );
+    recorder.finish()
+}
+
+#[test]
+#[partial]
+fn shows_values() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let mut out = Text::new();
+    let bytes: Vec<u8> = vec![b'a', b'"', b'\n', 0, 0xff];
+    bytes.show(&mut out);
+    out.push(b" ");
+    let words: Vec<u64> = vec![1, 2, 3];
+    words.show(&mut out);
+    out.push(b" ");
+    let quoted: &str = "\"π\"\t";
+    quoted.show(&mut out);
+    out.push(b" ");
+    let options: (Option<i64>, Option<bool>) = (Some(-12), None);
+    options.show(&mut out);
+    out.push(b" ");
+    let results: (Result<u8, char>, Result<u8, char>) = (Ok(1), Err('x'));
+    results.show(&mut out);
+    out.push(b" ");
+    let empty: Vec<u16> = Vec::new();
+    empty.show(&mut out);
+    out.push(b" ");
+    let extremes: (i64, u64, isize) = (-9223372036854775807 - 1, 18446744073709551615, 0);
+    extremes.show(&mut out);
+    says(
+        &mut recorder,
+        &out,
+        &text(b"b\"a\\\"\\n\\x00\\xff\" [1, 2, 3] \"\\\"\xcf\x80\\\"\\t\" (Some(-12), None) (Ok(1), Err('x')) [] (-9223372036854775808, 18446744073709551615, 0)"),
+    );
+    recorder.finish()
+}
+
+#[test]
+#[partial]
+fn expect_that_records_and_assert_that_passes() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let x: u64 = 5;
+    expect_that!(&mut recorder, x, eq(5));
+    assert_that!(x, lt(6));
+    learns_assert(3);
+    let failures = recorder.failures();
+    let status = recorder.finish();
+    if failures != 0 {
+        return 1;
+    }
+    status
+}
+
+#[test]
+#[partial]
+fn expect_that_fails_the_test_at_its_end() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    let x: u64 = 5;
+    // This one is meant to fail, and prints its report.
+    let matched = expect_that!(&mut recorder, x, gt(5));
+    let failures = recorder.failures();
+    // The test inverts the result, since the check is meant to fail.
+    if recorder.finish() == 1 && !matched && failures == 1 {
+        return 0;
+    }
+    1
+}
+
+// ---- A matcher of a user's own: README.md's example
+
+/// `even()`: matches an even number.
+#[derive(Clone, Copy)]
+struct Even;
+
+impl Matcher<u64> for Even {
+    ghost spec = { λ _ a. eqb (a % 2) 0 };
+
+    fn matches(&self, actual: &u64) -> bool {
+        *actual % 2 == 0
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"is even" } else { b"is odd" });
+    }
+}
+
+fn learns_even(x: u64) {
+    if Even.matches(&x) {
+        prove! { x % 2 ≡ 0 };
+    }
+}
+
+#[test]
+#[partial]
+fn a_users_matcher_works_like_the_library_s() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut recorder = Recorder::new();
+    learns_even(4);
+    let mut why = Text::new();
+    let x: u64 = 3;
+    let line = line!(); verify_that!(&mut why, x, Even);
+    let mut expected = at(line);
+    expected.push(b"verify_that!(x, Even)\n  Expected: is even\n    Actual: 3,\n      which is odd");
+    says(&mut recorder, &why, &expected);
+    recorder.finish()
+}

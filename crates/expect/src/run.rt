@@ -1,0 +1,84 @@
+//! Internal: what `verify_that!`, `expect_that!` and `assert_that!` call.
+//!
+//! The three share `failure`, the one place that writes a failure: the file and line, the check
+//! as written, what the matcher wants, the value, and the matcher's explanation. Each returns or
+//! ensures the matcher's spec of the value. Only `expect_that` and `assert_that` print, so only
+//! they are partial and have io clauses; `verify_that` is total.
+
+use crate::{Matcher, Show};
+use testkit::{Recorder, Text};
+
+/// Where a check is written, and its text, which its macro fills in.
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub file: &'static str,
+    pub line: u32,
+    pub actual: &'static str,
+    pub matcher: &'static str,
+}
+
+/// Writes what failed: the place and text of the check, what the matcher wants, the value, and why
+/// it doesn't match.
+fn failure<T: Show, M: Matcher<T>>(check: &[u8], site: Site, actual: &T, matcher: &M, out: &mut Text) {
+    out.push(site.file.as_bytes());
+    out.push_byte(b':');
+    out.push_decimal(site.line as u64);
+    out.push(b": ");
+    out.push(check);
+    out.push(b"!(");
+    out.push(site.actual.as_bytes());
+    out.push(b", ");
+    out.push(site.matcher.as_bytes());
+    out.push(b")\n  Expected: ");
+    matcher.describe(true, out);
+    out.push(b"\n    Actual: ");
+    actual.show(out);
+    out.push(b",\n      ");
+    matcher.explain(actual, out);
+}
+
+/// Whether `actual` matches. If it doesn't, writes why to `why`, on a line of its own if `why`
+/// already has something.
+pub fn verify_that<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site, why: &mut Text) -> bool
+    ensures { result ≡ M-Matcher.spec matcher.now actual.now }
+{
+    if matcher.matches(actual) {
+        return true;
+    }
+    if why.bytes().len() > 0 {
+        why.push_byte(b'\n');
+    }
+    failure(b"verify_that", site, actual, matcher, why);
+    false
+}
+
+/// Whether `actual` matches. If it doesn't, reports why, and records the failure.
+#[partial]
+pub fn expect_that<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site, recorder: &mut Recorder) -> bool
+    ensures { result ≡ M-Matcher.spec matcher.now actual.now }
+    always io { ⊤ }
+{
+    if matcher.matches(actual) {
+        return true;
+    }
+    let mut why = Text::new();
+    failure(b"expect_that", site, actual, matcher, &mut why);
+    recorder.fail(&why);
+    false
+}
+
+/// Returns if `actual` matches. If it doesn't, reports why, and aborts the test.
+#[partial]
+pub fn assert_that<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site)
+    ensures { M-Matcher.spec matcher.now actual.now ≡ true }
+    always io { ⊤ }
+{
+    if matcher.matches(actual) {
+        return;
+    }
+    let mut why = Text::new();
+    failure(b"assert_that", site, actual, matcher, &mut why);
+    why.push_byte(b'\n');
+    why.report();
+    panic!()
+}
