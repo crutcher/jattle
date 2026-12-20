@@ -51,6 +51,8 @@ pub enum Expr {
     /// `kw`, the head of a keyword argument.
     Kw,
     App(Box<(Expr, Expr)>),
+    /// A head named by its text, as an updating operator's (`+=`).
+    Named(Vec<u8>),
 }
 
 impl Model for Expr {
@@ -60,6 +62,7 @@ impl Model for Expr {
     ghost Head = { specs.head };
     ghost Kw = { specs.kw };
     ghost App = { λ pair. specs.app pair.0 pair.1 };
+    ghost Named = { specs.named };
 }
 
 /// A subtree read so far: how many green nodes it has besides its root (`more`, so that its size is
@@ -144,7 +147,7 @@ fn is_infix(n: &Node) -> bool
 /// its head. With the arguments still to apply, the latest first.
 fn start(n: &Node, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
     ensures prefix { specs.prefix_call n.now ≡ true → (result.0 ≡ specs.head n.now.head) × (result.1 ≡ rev) }
-    ensures other { specs.prefix_call n.now ≡ false → specs.inner_expr n.now (reverse rev) ≡ specs.apply result.0 (reverse result.1) }
+    ensures other { specs.prefix_call n.now ≡ false → specs.call_expr n.now (reverse rev) ≡ specs.apply result.0 (reverse result.1) }
 {
     let mut rest = rev;
     let parens = same_head(n.head, Head::Parens);
@@ -169,9 +172,222 @@ fn start(n: &Node, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
     (Expr::Head(n.head), rest)
 }
 
-/// An inner node from its arguments, given the latest first (`specs.inner_expr` of them reversed).
+/// An inner node from its arguments, given the latest first (`specs.inner_expr` of them reversed):
+/// M5's heads by their rules, and any other by `call_expr`.
 fn inner_expr(n: &Node, rev: Vec<Expr>) -> Expr
     ensures { result ≡ specs.inner_expr n.now (reverse rev) }
+{
+    if is_m5(n.head) {
+        return m5_node(n.head, rev);
+    }
+    call_expr(n, rev)
+}
+
+// ---- M5's heads (#332)
+
+/// `f` applied to the arguments, given the latest first (`specs.apply` of them reversed).
+fn fold(f: Expr, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.apply f (reverse rev) }
+{
+    let mut g = f;
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => {
+                g = Expr::App(Box::new((g, a)));
+            }
+            None => {}
+        }
+    }
+    g
+}
+
+/// Whether an expression is a node with head `h` (`specs.has_head`).
+fn has_head(h: Head, e: &Expr) -> bool
+    ensures { result ≡ specs.has_head h e.now }
+{
+    match e {
+        Expr::App(p) => has_head(h, &p.0),
+        Expr::Head(g) => same_head(*g, h),
+        _ => false,
+    }
+}
+
+/// An iteration spec, `x in xs`, as `x = xs` (`specs.to_eq`).
+fn to_eq(e: Expr) -> Expr
+    ensures { result ≡ specs.to_eq e }
+{
+    match e {
+        Expr::App(p) => {
+            let (g, b) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, a) = *q;
+                    match h {
+                        Expr::Head(hd) => {
+                            let to = if same_head(hd, Head::Token(Kind::KwIn)) { Head::Token(Kind::Eq) } else { hd };
+                            Expr::App(Box::new((Expr::App(Box::new((Expr::Head(to), a))), b)))
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, a))), b))),
+                    }
+                }
+                other => Expr::App(Box::new((other, b))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// An `iteration` node's specs, each `=`, under a `block` (`specs.retag`).
+fn retag(e: Expr) -> Expr
+    ensures { result ≡ specs.retag e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            Expr::App(Box::new((retag(f), to_eq(a))))
+        }
+        Expr::Head(h) => {
+            if same_head(h, Head::Iteration) {
+                Expr::Head(Head::Block)
+            } else {
+                Expr::Head(h)
+            }
+        }
+        other => other,
+    }
+}
+
+/// A `for`'s iteration: one spec alone, several in a block (`specs.iterspec`).
+fn iterspec(e: Expr) -> Expr
+    ensures { result ≡ specs.iterspec e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            match f {
+                Expr::Head(h) => {
+                    if same_head(h, Head::Iteration) {
+                        to_eq(a)
+                    } else {
+                        Expr::App(Box::new((Expr::Head(h), a)))
+                    }
+                }
+                g => {
+                    let whole = Expr::App(Box::new((g, a)));
+                    if has_head(Head::Iteration, &whole) { retag(whole) } else { whole }
+                }
+            }
+        }
+        other => {
+            if has_head(Head::Iteration, &other) { retag(other) } else { other }
+        }
+    }
+}
+
+/// Whether a `let`'s one binding leaves its block (`specs.lone`): a name, `=` or `::`.
+fn lone(e: &Expr) -> bool
+    ensures { result ≡ specs.lone e.now }
+{
+    match e {
+        Expr::Sym(_) => true,
+        _ => has_head(Head::Token(Kind::Eq), e) | has_head(Head::Token(Kind::ColonColon), e),
+    }
+}
+
+/// A `let`'s bindings, a lone one out of its block (`specs.let_binds`).
+fn let_binds(e: Expr) -> Expr
+    ensures { result ≡ specs.let_binds e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            match f {
+                Expr::Head(h) => {
+                    if same_head(h, Head::Block) & lone(&a) {
+                        a
+                    } else {
+                        Expr::App(Box::new((Expr::Head(h), a)))
+                    }
+                }
+                g => Expr::App(Box::new((g, a))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// `x += y` from the green tree's `op=` over `x`, `+` and `y`, given the latest first (`specs.op_eq`).
+fn op_eq(rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.op_eq (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 3 {
+        return fold(Expr::Head(Head::Token(Kind::OpEq)), rest);
+    }
+    match rest.pop() {
+        Some(l) => match rest.pop() {
+            Some(o) => match rest.pop() {
+                Some(r) => match o {
+                    Expr::Sym(t) => {
+                        let mut name = t;
+                        name.push(b'=');
+                        Expr::App(Box::new((Expr::App(Box::new((Expr::Named(name), l))), r)))
+                    }
+                    other => {
+                        let f = Expr::App(Box::new((Expr::Head(Head::Token(Kind::OpEq)), l)));
+                        Expr::App(Box::new((Expr::App(Box::new((f, other))), r)))
+                    }
+                },
+                None => Expr::Kw,
+            },
+            None => Expr::Kw,
+        },
+        None => Expr::Kw,
+    }
+}
+
+/// Whether a head has a rule of M5's (`specs.is_m5`).
+fn is_m5(h: Head) -> bool
+    ensures { result ≡ specs.is_m5 h }
+{
+    same_head(h, Head::Token(Kind::Question)) | same_head(h, Head::Token(Kind::OpEq)) | same_head(h, Head::Token(Kind::KwElseif))
+        | same_head(h, Head::Token(Kind::KwFor)) | same_head(h, Head::Token(Kind::KwLet))
+}
+
+/// A node with one of M5's heads, from its arguments given the latest first (`specs.m5_node`).
+fn m5_node(h: Head, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.m5_node h (reverse rev) }
+{
+    if same_head(h, Head::Token(Kind::Question)) {
+        return fold(Expr::Head(Head::Token(Kind::KwIf)), rev);
+    }
+    if same_head(h, Head::Token(Kind::OpEq)) {
+        return op_eq(rev);
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(a) => {
+            let b = if same_head(h, Head::Token(Kind::KwElseif)) {
+                Expr::App(Box::new((Expr::Head(Head::Block), a)))
+            } else if same_head(h, Head::Token(Kind::KwFor)) {
+                iterspec(a)
+            } else {
+                let_binds(a)
+            };
+            rest.push(b);
+        }
+        None => {}
+    }
+    fold(Expr::Head(h), rest)
+}
+
+// ---- Calls, parentheses, and every other head
+
+/// A node that isn't one of M5's, from its arguments given the latest first (`specs.call_expr` of
+/// them reversed).
+fn call_expr(n: &Node, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.call_expr n.now (reverse rev) }
 {
     let k = prefix_call(n);
     let (mut f, mut rest) = start(n, rev);

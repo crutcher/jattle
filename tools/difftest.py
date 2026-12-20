@@ -435,56 +435,110 @@ def gen_any_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def m4_expr(c, depth):
+    """One of M4's expressions, nested `depth` deep."""
+    expr = lambda d: m4_expr(c, d)
+    k = c.draw(9) if depth > 0 else c.draw(3)
+    if k == 0:
+        # Decimal most often; hex, octal and binary (#308) now and then.
+        n = c.draw(1000)
+        # Within 64 bits: Julia makes a wider one a `@uint128_str` macro call, which ast doesn't (#293).
+        return [str(n), str(n), str(n), hex(n), oct(n), bin(n), hex(n * 2**50)][c.draw(6)].encode()
+    if k == 1:
+        return [b"x", b"y", b"zz", b"f"][c.draw(3)]
+    if k == 2:
+        return [b"true", b"false", b"nothing"][c.draw(2)]
+    if k == 3 or k == 4:
+        op = [b"+", b"-", b"*", b"/", b"%", b"^", b"==", b"!=", b"<", b"<=", b">", b">=", b"&&", b"||", b"\xc3\xb7"][c.draw(14)]
+        sp = b" " if c.draw(1) else b""
+        return expr(depth - 1) + sp + op + sp + expr(depth - 1)
+    if k == 5:
+        # In parentheses: `+` then `+(x;)` would lex as the `++` operator's call.
+        return b"(" + [b"-", b"!", b"+"][c.draw(2)] + expr(depth - 1) + b")"
+    if k == 6:
+        # Parentheses, and now and then a block in them, `(a; b)`, whose parse holds a TOMBSTONE (#308).
+        inner = [expr(depth - 1) for _ in range([1, 1, 1, 2, 3][c.draw(4)])]
+        return b"(" + b"; ".join(inner) + (b";" if c.draw(7) == 0 else b"") + b")"
+    if k == 7:
+        # Arguments, now and then a keyword one, bare or in parentheses (`kw` in Julia's Expr, #307).
+        def argument():
+            if c.draw(4) == 0:
+                kw = [b"x", b"y"][c.draw(1)] + b" = " + expr(depth - 1)
+                return b"(" + kw + b")" if c.draw(1) else kw
+            return expr(depth - 1)
+        positional = b", ".join(argument() for _ in range(c.draw(3)))
+        if c.draw(4) == 0:
+            # Parameters after a `;` (#327): Julia's Expr has them second, `kw` inside.
+            params = b", ".join([b"x = " + expr(depth - 1), expr(depth - 1), b"y = " + expr(depth - 1)][:1 + c.draw(2)])
+            return b"f(" + positional + b"; " + params + b")"
+        return b"f(" + positional + b")"
+    return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
+
+
 def gen_m4_expr(c):
     """M4's expressions (#23, #284): integers (decimal, hex, octal, binary), names, `true`, `false`, `nothing`, arithmetic,
     comparisons and their chains, `!`, unary minus, `&&`, `||`, parentheses and blocks in them, calls and assignment, as
     statements separated by `;` or a line break. Floats wait for the evaluator's rounding (#289)."""
-
-    def expr(depth):
-        k = c.draw(9) if depth > 0 else c.draw(3)
-        if k == 0:
-            # Decimal most often; hex, octal and binary (#308) now and then.
-            n = c.draw(1000)
-            # Within 64 bits: Julia makes a wider one a `@uint128_str` macro call, which ast doesn't (#293).
-            return [str(n), str(n), str(n), hex(n), oct(n), bin(n), hex(n * 2**50)][c.draw(6)].encode()
-        if k == 1:
-            return [b"x", b"y", b"zz", b"f"][c.draw(3)]
-        if k == 2:
-            return [b"true", b"false", b"nothing"][c.draw(2)]
-        if k == 3 or k == 4:
-            op = [b"+", b"-", b"*", b"/", b"%", b"^", b"==", b"!=", b"<", b"<=", b">", b">=", b"&&", b"||", b"\xc3\xb7"][c.draw(14)]
-            sp = b" " if c.draw(1) else b""
-            return expr(depth - 1) + sp + op + sp + expr(depth - 1)
-        if k == 5:
-            # In parentheses: `+` then `+(x;)` would lex as the `++` operator's call.
-            return b"(" + [b"-", b"!", b"+"][c.draw(2)] + expr(depth - 1) + b")"
-        if k == 6:
-            # Parentheses, and now and then a block in them, `(a; b)`, whose parse holds a TOMBSTONE (#308).
-            inner = [expr(depth - 1) for _ in range([1, 1, 1, 2, 3][c.draw(4)])]
-            return b"(" + b"; ".join(inner) + (b";" if c.draw(7) == 0 else b"") + b")"
-        if k == 7:
-            # Arguments, now and then a keyword one, bare or in parentheses (`kw` in Julia's Expr, #307).
-            def argument():
-                if c.draw(4) == 0:
-                    kw = [b"x", b"y"][c.draw(1)] + b" = " + expr(depth - 1)
-                    return b"(" + kw + b")" if c.draw(1) else kw
-                return expr(depth - 1)
-            positional = b", ".join(argument() for _ in range(c.draw(3)))
-            if c.draw(4) == 0:
-                # Parameters after a `;` (#327): Julia's Expr has them second, `kw` inside.
-                params = b", ".join([b"x = " + expr(depth - 1), expr(depth - 1), b"y = " + expr(depth - 1)][:1 + c.draw(2)])
-                return b"f(" + positional + b"; " + params + b")"
-            return b"f(" + positional + b")"
-        return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
-
     out = bytearray()
     for i in range(1 + c.draw(2)):
         if i:
             out += [b"; ", b"\n"][c.draw(1)]
         if c.draw(3) == 0:
             out += [b"x", b"y"][c.draw(1)] + b" = "
-        out += expr(c.draw(4))
+        out += m4_expr(c, c.draw(4))
     return int.from_bytes(bytes(out), "big")
+
+
+def gen_m5_program(c):
+    """M5's statements (#332) around M4's expressions: `if`/`elseif`/`else`, `?:`, `while`, `for` (with `=`,
+    `in` or `∈`, and several iterations), `let`, `begin`, compound assignment, `local`, `global`, `break` and
+    `continue`, nested, separated by `;` or line breaks. Half are M4's programs, as before."""
+    if c.draw(1):
+        return gen_m4_expr(c)
+    name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
+    expr = lambda: m4_expr(c, c.draw(2))
+
+    def block(depth):
+        sep = [b"; ", b"\n"][c.draw(1)]
+        return sep.join(stmt(depth) for _ in range(c.draw(2))) if c.draw(5) else b""
+
+    def stmt(depth):
+        k = c.draw(12) if depth > 0 else 0
+        if k <= 1:
+            return expr()
+        if k == 2:
+            s = b"if " + expr() + b"\n" + block(depth - 1)
+            for _ in range(c.draw(2) if c.draw(1) else 0):
+                s += b"\nelseif " + expr() + b"\n" + block(depth - 1)
+            if c.draw(1):
+                s += b"\nelse\n" + block(depth - 1)
+            return s + b"\nend"
+        if k == 3:
+            return b"(" + expr() + b" ? " + expr() + b" : " + expr() + b")"
+        if k == 4:
+            return b"while " + expr() + b"\n" + block(depth - 1) + b"\nend"
+        if k == 5:
+            def spec():
+                return name() + [b" = ", b" in ", b" \xe2\x88\x88 "][c.draw(2)] + expr()
+            specs = b", ".join(spec() for _ in range(1 + (c.draw(3) == 0)))
+            return b"for " + specs + b"\n" + block(depth - 1) + b"\nend"
+        if k == 6:
+            binds = b", ".join([name(), name() + b" = " + expr()][c.draw(1)] for _ in range(c.draw(2)))
+            return b"let " + binds + b"\n" + block(depth - 1) + b"\nend"
+        if k == 7:
+            return b"begin\n" + block(depth - 1) + b"\nend"
+        if k == 8:
+            op = [b"+=", b"-=", b"*=", b"/=", b"%=", b"^=", b"&=", b"|=", b"\xc3\xb7="][c.draw(8)]
+            return name() + b" " + op + b" " + expr()
+        if k == 9:
+            word = [b"local ", b"global "][c.draw(1)]
+            return word + b", ".join([name(), name() + b" = " + expr()][c.draw(1)] for _ in range(1 + c.draw(1)))
+        if k == 10:
+            return [b"break", b"continue"][c.draw(1)]
+        return name() + b" = " + expr()
+
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(stmt(1 + c.draw(2)) for _ in range(1 + c.draw(2))), "big")
 
 
 def gen_m4_program(c):
@@ -684,7 +738,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -737,7 +791,7 @@ CRATES = {
         "driver": "//crates/ast/driver:ast_driver_unproved",
         "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
         "ops": {
-            "expr": ["m4expr"],
+            "expr": ["m5prog"],
         },
     },
     "eval": {

@@ -4,13 +4,13 @@
 -- nested recursion). A head is the green tree's own `Head`; a literal keeps its exact value, and
 -- rounding it to a `Float64` is the evaluator's.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌/◌, ◌%◌
-from std.List use List, [], ◌∷◌, reverse
+from std.List use List, [], ◌∷◌, ◌++◌, reverse
 from std.Option use Option, some, none
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from native.Bool use eqb, leb
 from native.List use drop, length, take
-from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Parens, Tombstone, Token as HeadToken, Parameters
-from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq
+from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Parens, Tombstone, Token as HeadToken, Parameters, Block, Iteration
+from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq, Question, OpEq, KwIf, KwElseif, KwFor, KwLet, KwIn, ColonColon
 from Rattle.syntax.specs.Literal use IntLiteral, int_literal
 from Rattle.syntax.specs.Validate use Scaled, scaled, kind_of, sign_width, minus
 from Rattle.syntax.specs.Stream use same, is_trivia
@@ -30,6 +30,8 @@ pub data Expr : Type 0 where
   -- `kw`, the head of a keyword argument (`(kw x 1)`), which no green node has.
   kw : Expr
   app : Expr → Expr → Expr
+  -- A head named by its text, which no green node has either: an updating operator's (`+=`, #332).
+  named : List ℕ → Expr
 
 -- `f` applied to the arguments, the first first.
 -- How many nodes an expression has: a measure for recursion over it.
@@ -38,6 +40,7 @@ size (lit _) = 1
 size (sym _) = 1
 size (head _) = 1
 size kw = 1
+size (named _) = 1
 size (app f a) = size f + size a + 1
 
 abbrev pub apply : Expr → List Expr → Expr
@@ -112,10 +115,77 @@ keywords k later (a ∷ rest) = cond (k && later && not (is_params a)) (to_kw a)
 abbrev pub prefix_call : Node → Bool
 prefix_call n = same_head n.head Call && eqb (n.flags / 8 % 4) 0
 
-abbrev pub inner_expr : Node → List Expr → Expr
-inner_expr n args =
+-- ---- M5's heads (#332), as JuliaSyntax's `_node_to_expr` rewrites them
+
+-- The first argument rewritten.
+abbrev pub first_arg : (Expr → Expr) → List Expr → List Expr
+first_arg g [] = []
+first_arg g (a ∷ rest) = g a ∷ rest
+
+-- An `elseif`'s condition, in a block (where Julia keeps its line number).
+abbrev pub in_block : Expr → Expr
+in_block c = app (head Block) c
+
+-- Whether an expression is a node with head `h`.
+abbrev pub has_head : Head → Expr → Bool
+has_head h (app f a) = has_head h f
+has_head h (head g) = same_head g h
+has_head h other = false
+
+-- An iteration spec, `x in xs` (also written `=` and `∈`), as `x = xs`.
+abbrev pub to_eq : Expr → Expr
+to_eq (app (app (head h) a) b) = cond (same_head h (HeadToken KwIn)) (app (app (head (HeadToken Eq)) a) b) (app (app (head h) a) b)
+to_eq e = e
+
+-- An `iteration` node's specs, each `=`, under a `block`.
+abbrev pub retag : Expr → Expr
+retag (app f a) = app (retag f) (to_eq a)
+retag (head h) = cond (same_head h Iteration) (head Block) (head h)
+retag e = e
+
+-- A `for`'s iteration (`_append_iterspec!`): one spec alone, several in a block.
+abbrev pub iterspec : Expr → Expr
+iterspec (app (head h) a) = cond (same_head h Iteration) (to_eq a) (app (head h) a)
+iterspec e = cond (has_head Iteration e) (retag e) e
+
+-- A `let`'s bindings: one name, `=` or `::` alone leaves its block.
+abbrev pub lone : Expr → Bool
+lone (sym t) = true
+lone e = has_head (HeadToken Eq) e || has_head (HeadToken ColonColon) e
+
+abbrev pub let_binds : Expr → Expr
+let_binds (app (head h) a) = cond (same_head h Block && lone a) a (app (head h) a)
+let_binds e = e
+
+-- `x += y`: the green tree's `op=` over `x`, `+` and `y` is `+=` over `x` and `y`.
+abbrev pub op_eq : List Expr → Expr
+op_eq (l ∷ sym t ∷ r ∷ []) = app (app (named (t ++ (61 ∷ []))) l) r
+op_eq args = node (HeadToken OpEq) args
+
+-- Whether a head is one of these.
+abbrev pub is_m5 : Head → Bool
+is_m5 h = same_head h (HeadToken Question) || same_head h (HeadToken OpEq) || same_head h (HeadToken KwElseif)
+  || same_head h (HeadToken KwFor) || same_head h (HeadToken KwLet)
+
+-- `?:` is `if`; `op=` its operator's head; and the first argument of `elseif`, `for` and `let` as above.
+abbrev pub m5_node : Head → List Expr → Expr
+m5_node h args =
+    cond (same_head h (HeadToken Question)) (node (HeadToken KwIf) args)
+      (cond (same_head h (HeadToken OpEq)) (op_eq args)
+        (cond (same_head h (HeadToken KwElseif)) (node h (first_arg in_block args))
+          (cond (same_head h (HeadToken KwFor)) (node h (first_arg iterspec args))
+            (node h (first_arg let_binds args)))))
+
+-- ---- Calls, parentheses, and every other head
+
+abbrev pub call_expr : Node → List Expr → Expr
+call_expr n args =
     cond (same_head n.head Parens) (elim (only args) [ | some a ↦ a | none ↦ node n.head args ])
       (cond (same_head n.head Call && is_infix n) (node n.head (swap args)) (node n.head (keywords (prefix_call n) false (cond (prefix_call n) (move_params args) args))))
+
+-- An inner node, from its arguments in source order.
+abbrev pub inner_expr : Node → List Expr → Expr
+inner_expr n args = cond (is_m5 n.head) (m5_node n.head args) (call_expr n args)
 
 -- A subtree read so far: how many green nodes it has, and its `Expr`, or none for trivia.
 pub record Entry : Type 0 where
