@@ -129,6 +129,13 @@ belongs to.
 - **Never `git checkout FILE` to undo a planted bug:** it discards every uncommitted change in the
   file. Restore from a copy, and write planting scripts to restore in a `finally`.
 
+## Shell
+
+- **Quote a heredoc that holds Markdown: `<<'EOF'`, not `<<EOF`.** Unquoted, the shell runs each
+  backticked word as a command and drops it: a README edit in Python lost every `` `name` `` it
+  wrote (#328). Use an unquoted heredoc only to substitute a shell variable, and then keep backticks
+  out of it.
+
 ## Julia oracles
 
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
