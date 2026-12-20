@@ -399,6 +399,41 @@ def gen_any_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_m4_expr(c):
+    """M4's expressions (#23, #284): integers, names, `true`, `false`, `nothing`, arithmetic,
+    comparisons and their chains, `!`, unary minus, `&&`, `||`, parentheses, calls and assignment, as
+    statements separated by `;` or a line break. Floats wait for the evaluator's rounding (#289)."""
+
+    def expr(depth):
+        k = c.draw(9) if depth > 0 else c.draw(3)
+        if k == 0:
+            return str(c.draw(1000)).encode()
+        if k == 1:
+            return [b"x", b"y", b"zz", b"f"][c.draw(3)]
+        if k == 2:
+            return [b"true", b"false", b"nothing"][c.draw(2)]
+        if k == 3 or k == 4:
+            op = [b"+", b"-", b"*", b"/", b"%", b"^", b"==", b"!=", b"<", b"<=", b">", b">=", b"&&", b"||", b"\xc3\xb7"][c.draw(14)]
+            sp = b" " if c.draw(1) else b""
+            return expr(depth - 1) + sp + op + sp + expr(depth - 1)
+        if k == 5:
+            return [b"-", b"!", b"+"][c.draw(2)] + expr(depth - 1)
+        if k == 6:
+            return b"(" + expr(depth - 1) + b")"
+        if k == 7:
+            return b"f(" + b", ".join(expr(depth - 1) for _ in range(c.draw(3))) + b")"
+        return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
+
+    out = bytearray()
+    for i in range(1 + c.draw(2)):
+        if i:
+            out += [b"; ", b"\n"][c.draw(1)]
+        if c.draw(3) == 0:
+            out += [b"x", b"y"][c.draw(1)] + b" = "
+        out += expr(c.draw(4))
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -426,7 +461,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text}
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr}
 
 
 def size(n):
@@ -472,6 +507,13 @@ CRATES = {
             "int": ["intlit"],
             "scaled": ["floatlit"],
             "wellformed": ["anytext"],
+        },
+    },
+    "ast": {
+        "driver": "//crates/ast/driver:ast_driver_unproved",
+        "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
+        "ops": {
+            "expr": ["m4expr"],
         },
     },
     "bigint": {

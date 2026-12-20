@@ -1,0 +1,139 @@
+//! Runs ast's conversion on lines of standard input, for tools/difftest.py `ast`. See README.md.
+
+use ast::{to_expr, Expr, Lit};
+use driver_unproved::{lines, read_all, words, write_all};
+use syntax::validate::parse_validated;
+use syntax::tree::Head;
+
+/// A hex digit's value.
+fn nibble(c: u8) -> u8 {
+    if c >= 97 {
+        c - 87
+    } else if c >= 65 {
+        c - 55
+    } else {
+        c - 48
+    }
+}
+
+/// The bytes of a number in hex, the most significant first: how difftest writes a text. A text
+/// never starts with a zero byte, so `0` is the empty text.
+fn text_of(hex: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if (hex.len() == 1) && (hex[0] == 48) {
+        return out;
+    }
+    let mut i = 0;
+    if hex.len() % 2 == 1 {
+        out.push(nibble(hex[0]));
+        i = 1;
+    }
+    while i + 1 < hex.len() {
+        out.push(nibble(hex[i]) * 16 + nibble(hex[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+/// A head's name as Julia's `Expr` has it: a syntax head's, or a token head's kind's.
+fn put_head(out: &mut Vec<u8>, h: Head) {
+    match h {
+        Head::Token(k) => match lexer::names::names(k) {
+            Some((_, julia)) => out.extend_from_slice(julia.as_bytes()),
+            None => out.extend_from_slice(b"?op"),
+        },
+        other => match syntax_matchers::names::head_name(other) {
+            Some(name) => out.extend_from_slice(name.as_bytes()),
+            None => out.extend_from_slice(b"?head"),
+        },
+    }
+}
+
+/// An `Expr` as an S-expression: `(head arg ...)`, `:symbol`, or a literal.
+fn put_expr(out: &mut Vec<u8>, e: &Expr) {
+    match e {
+        Expr::Lit(Lit::Int(negative, v)) => {
+            if *negative && !v.value.is_zero() {
+                out.push(45);
+            }
+            out.extend_from_slice(&v.value.to_text(10));
+        }
+        Expr::Lit(Lit::Float(_, _, _)) => out.extend_from_slice(b"float"),
+        Expr::Lit(Lit::Bool(b)) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Expr::Sym(name) => {
+            out.push(58);
+            out.extend_from_slice(name);
+        }
+        Expr::Head(h) => {
+            out.push(40);
+            put_head(out, *h);
+            out.push(41);
+        }
+        Expr::App(_) => {
+            // The spine: the head at the bottom-left, the arguments from the bottom up.
+            let mut args: Vec<&Expr> = Vec::new();
+            let mut f = e;
+            loop {
+                match f {
+                    Expr::App(pair) => {
+                        args.push(&pair.1);
+                        f = &pair.0;
+                    }
+                    _ => break,
+                }
+            }
+            out.push(40);
+            match f {
+                Expr::Head(h) => put_head(out, *h),
+                other => put_expr(out, other),
+            }
+            let mut k = args.len();
+            while k > 0 {
+                k -= 1;
+                out.push(32);
+                put_expr(out, args[k]);
+            }
+            out.push(41);
+        }
+    }
+}
+
+fn main() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    let mut out: Vec<u8> = Vec::new();
+    for (start, end) in lines(&src) {
+        let line = &src[start..end];
+        let w = words(line);
+        if w.len() < 2 {
+            continue;
+        }
+        let op = &line[w[0].0..w[0].1];
+        if op == b"expr" {
+            // expr t: the Expr of t's parse, `error` if the parse has an error, or `none`.
+            let text = text_of(&line[w[1].0..w[1].1]);
+            let (nodes, found) = parse_validated(2000, &text);
+            let mut errors = false;
+            for d in &found {
+                errors = errors || !d.warning;
+            }
+            if errors {
+                out.extend_from_slice(b"error");
+            } else {
+                match to_expr(&text, &nodes) {
+                    Some(e) => put_expr(&mut out, &e),
+                    None => out.extend_from_slice(b"none"),
+                }
+            }
+        } else {
+            out.extend_from_slice(b"unknown");
+        }
+        out.push(10);
+    }
+    if write_all(&out) {
+        0
+    } else {
+        1
+    }
+}

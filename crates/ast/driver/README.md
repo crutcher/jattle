@@ -1,0 +1,29 @@
+# ast_driver_unproved: ast's conversion, a line at a time
+
+Runs [`ast`](..)'s conversion on lines of standard input, for the differential test against
+JuliaSyntax ([`tools/difftest.py`](../../../tools/difftest.py) `ast`). The conversion is proved; this
+driver is unproved because it only reads and writes.
+
+## Running it
+
+```sh
+bazel build //crates/ast/driver:ast_driver_unproved
+printf 'expr %s\n' $(printf '1 + x * 2' | xxd -p) | bazel-bin/crates/ast/driver/ast_driver_unproved
+# (toplevel (call :+ 1 (call :* :x 2)))
+```
+
+- **Input:** one operation a line, with a text as its bytes in hex, the most significant first.
+  - `expr t`: `t` lexed, parsed and validated (`syntax::validate::parse_validated`), then
+    `ast::to_expr` of the nodes.
+- **Output:** the `Expr` as an S-expression: `(head arg ...)`, a symbol as `:name`, an integer in
+  decimal, `true` or `false`, and `float` for a float (until floats are rounded, #289). `error` when
+  the parse has an error, `none` when there is no `Expr`.
+- **Exit code:** 1 if reading or writing fails, and 0 otherwise.
+
+## How it is checked
+
+- **Unproved,** and tested only through the differential test.
+- **The oracle,** [`tools/difftest/ast.jl`](../../../tools/difftest/ast.jl), prints JuliaSyntax's
+  `parseall(Expr, ...)` the same way, line numbers left out, and `error` on a `ParseError`.
+- **The operation tables:** `tools/difftest_test.py` checks that this driver's operations are those
+  of `difftest.py` and of `ast.jl`.

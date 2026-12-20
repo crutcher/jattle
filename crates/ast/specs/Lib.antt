@@ -1,0 +1,112 @@
+-- Julia's `Expr`, the abstract tree that JuliaSyntax builds from the green tree (`node_to_expr`,
+-- #284), for M4's subset. It is an application spine: a node is its head applied to its arguments one
+-- at a time, so that the type is binary, as AnTT's data types must be (a `List Expr` field would be
+-- nested recursion). A head is the green tree's own `Head`; a literal keeps its exact value, and
+-- rounding it to a `Float64` is the evaluator's.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Parens
+from Rattle.lexer.types use Integer, Float, Float32, BoolLiteral
+from Rattle.syntax.specs.Literal use IntLiteral, int_literal
+from Rattle.syntax.specs.Validate use Scaled, scaled, kind_of, sign_width, minus
+from Rattle.syntax.specs.Stream use same, is_trivia
+from Rattle.syntax.specs.Classes use same_head
+
+-- A literal's value: an integer literal's (whether it is negative, and its magnitude), a float
+-- literal's (whether it is a Float32, whether it is negative, and its magnitude), or a Bool's.
+pub data Lit : Type 0 where
+  int : Bool → IntLiteral → Lit
+  float : Bool → Bool → Scaled → Lit
+  bool : Bool → Lit
+
+pub data Expr : Type 0 where
+  lit : Lit → Expr
+  sym : List ℕ → Expr
+  head : Head → Expr
+  app : Expr → Expr → Expr
+
+-- `f` applied to the arguments, the first first.
+abbrev pub apply : Expr → List Expr → Expr
+apply f [] = f
+apply f (a ∷ rest) = apply (app f a) rest
+
+-- A node: its head applied to its arguments.
+abbrev pub node : Head → List Expr → Expr
+node h args = apply (head h) args
+
+-- A leaf, from its text: a literal, or a symbol (an identifier, or an operator in call position,
+-- which the parser gives the identifier's kind). A number's leaf may start with its sign (`-1`).
+abbrev pub leaf_expr : List ℕ → Head → Expr
+leaf_expr text h =
+    let k = kind_of h in
+    let body = drop (sign_width text) text in
+    cond (same k Integer) (lit (int (minus text) (int_literal body)))
+      (cond (same k Float) (lit (float false (minus text) (scaled body)))
+         (cond (same k Float32) (lit (float true (minus text) (scaled body)))
+            (cond (same k BoolLiteral) (lit (bool (eqb (length text) 4))) (sym text))))
+
+-- The first two arguments swapped: an infix call's operator goes first.
+abbrev pub swap : List Expr → List Expr
+swap (a ∷ b ∷ rest) = b ∷ a ∷ rest
+swap other = other
+
+-- Whether a call is infix (`a + b`): the call-type bits of its flags.
+abbrev pub is_infix : Node → Bool
+is_infix n = eqb (n.flags / 8 % 4) 1
+
+-- One argument alone, if there is exactly one.
+abbrev pub only : List Expr → Option Expr
+only (a ∷ []) = some a
+only other = none
+
+-- An inner node, from its arguments in source order: parentheses give what they hold, an infix
+-- call puts its operator first, and any other node is its head over its arguments.
+abbrev pub inner_expr : Node → List Expr → Expr
+inner_expr n args =
+    cond (same_head n.head Parens) (elim (only args) [ | some a ↦ a | none ↦ node n.head args ])
+      (cond (same_head n.head Call && is_infix n) (node n.head (swap args)) (node n.head args))
+
+-- A subtree read so far: how many green nodes it has, and its `Expr`, or none for trivia.
+pub record Entry : Type 0 where
+  pub size : ℕ
+  pub expr : Option Expr
+
+abbrev pub keep : Option Expr → List Expr → List Expr
+keep none acc = acc
+keep (some x) acc = x ∷ acc
+
+-- The arguments of an inner node: the entries that cover `count` green nodes, off the top of the stack
+-- (the latest first), as their `Expr`s in source order, and what is left. `fuel` bounds the entries.
+abbrev pub take_args : ℕ → ℕ → List Entry → List Expr → Option (List Expr × List Entry)
+take_args zero count stack acc = cond (eqb count 0) (some (acc, stack)) none
+take_args (suc f) count [] acc = cond (eqb count 0) (some (acc, [])) none
+take_args (suc f) count (e ∷ rest) acc =
+    cond (eqb count 0) (some (acc, e ∷ rest))
+      (cond (leb e.size count) (take_args f (count - e.size) rest (keep e.expr acc)) none)
+
+-- One green node, read with the entries before it; `at` is where its bytes start, if a leaf.
+abbrev pub step : List ℕ → Node → ℕ → List Entry → Option (List Entry)
+step src n at stack =
+    cond n.leaf
+      (some (record { size = 1; expr = cond (is_trivia n) none (some (leaf_expr (take n.span (drop at src)) n.head)) } ∷ stack))
+      (elim (take_args n.descendants n.descendants stack []) [
+        | none ↦ none
+        | some r ↦ some (record { size = suc n.descendants; expr = cond (is_trivia n) none (some (inner_expr n r.0)) } ∷ r.1)
+      ])
+
+-- The entries of the nodes left, from byte `at`.
+abbrev pub entries : List ℕ → List Node → ℕ → Option (List Entry) → Option (List Entry)
+entries src [] at st = st
+entries src (n ∷ rest) at none = none
+entries src (n ∷ rest) at (some st) = entries src rest (at + cond n.leaf n.span 0) (step src n at st)
+
+-- The `Expr` of a tree: the one entry left, if the nodes are one tree with an `Expr`.
+abbrev pub to_expr : List ℕ → List Node → Option Expr
+to_expr src nodes = elim (entries src nodes 0 (some [])) [
+  | none ↦ none
+  | some stack ↦ elim stack [ | [] ↦ none | e ∷ more ↦ elim more [ | [] ↦ e.expr | x ∷ m ↦ none ] ]
+]
