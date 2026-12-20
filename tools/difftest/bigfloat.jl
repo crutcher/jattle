@@ -32,6 +32,10 @@ OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
     "div" => two(/),
+    "fma" => (a, pa, ka, b, pb, kb, c, pc, kc, p, m) -> (pa < 1 || pb < 1 || pc < 1 || p < 1) ? :error : begin
+        x, y, z = scaled(a, pa, ka), scaled(b, pb, kb), scaled(c, pc, kc)
+        show_float(under(() -> fma(x, y, z), p, m))
+    end,
     # Julia's sqrt throws a DomainError below zero, where MPFR (and the crate) give NaN.
     "sqrt" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
         x = scaled(a, pa, k)
