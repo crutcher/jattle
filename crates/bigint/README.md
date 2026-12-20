@@ -18,6 +18,7 @@ operation's contract is the mathematical function.
 | `clone`, `is_negative`, `magnitude` | `self`, `ltb_ℤ self (pos 0)`, `magnitude self` |
 | `negate` | `neg_ℤ self` |
 | `less`, `equal` | `ltb_ℤ self other`, `eqb_ℤ self other` |
+| `PartialEq`, `Eq`, `PartialOrd`, `Ord` | ℤ's order (`int_cmp`), with the traits' laws proved from core's `int_total` |
 | `add`, `sub`, `mul` | `self +ℤ other`, `self -ℤ other`, `self *ℤ other` |
 
 The rest of the survey in docs/design/numbers.md is to come: Julia's three divisions (`div`, `fld`,
@@ -40,4 +41,5 @@ or `neg_ℤ (pos magnitude)`.
 ## Pitfalls
 
 - **`from_negated_nat(0)` is zero, not negative.** The invariant keeps zero's sign positive, and every constructor goes through it.
-- **No `PartialEq` or `Show` yet**, so a matcher can't take a `BigInt` directly. The laws compare canonical text instead. A matcher for numbers is planned (#139).
+- **No `Show` yet** (#168), so a matcher can't take a `BigInt` directly. The laws compare canonical text instead.
+- **`less` and `equal` stay beside the traits:** their contracts are `ltb_ℤ` and `eqb_ℤ`, which proofs about integers use directly; the traits' are `int_cmp`'s, for generic code and `<`, `==`.
