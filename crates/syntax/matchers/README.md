@@ -66,9 +66,9 @@ and a failure shows the subtree of the first line that differs, on each side:
 
 | Item | What it is |
 |---|---|
-| `lex(src)` | The tokens of `src` as `Piece`s: kind, `code` and `point`, start, and text. |
+| `lex(src)` | The tokens of `src` as `Piece`s: kind, start, and text. |
 | `tok(k, t)` | Matches a piece of kind `k` with text `t`: `all_of![kind_is(k), text_is(t)]`. |
-| `kind_is(k)` | Matches a piece of kind `k`, by `lexer::kinds::code` and `point`. Its spec is `eqb` of those numbers. |
+| `kind_is(k)` | Matches a piece of kind `k`: `field(KindOf, eq(k))`, by `Kind`'s `==`. |
 | `text_is(t)` | Matches a piece whose text is `t` (`field(TextOf, eq(..))`). |
 | `tokens_are![..]` | `expect`'s `elements_are!`, over pieces. |
 | `tree::parse(src)`, `tree::green(nodes)`, `tree::green_of(src)` | The parser's nodes, in postorder; their green text as `Line`s in preorder (depth, head with flag suffixes, span, children); both at once. |
