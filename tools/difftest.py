@@ -350,7 +350,9 @@ def gen_source_text(c):
             body = [b"a", b"\\n", b"\\x41", b"\\u2200", b"\\q", b"ab", b"\\777", "\u00e9".encode(), b"\\U110000", b""][c.draw(9)]
             return b"'" + body + b"'"
         if k == 2:
-            return text(gen_float_literal(c))
+            # A sign before a number is glued onto it, and its value reads past the sign.
+            sign = [b"", b"", b"-", b"+", "\u2212".encode()][c.draw(4)]
+            return sign + (text(gen_float_literal(c)) if c.draw(1) else str(c.draw(99)).encode())
         if k == 3:
             return ["\u200b".encode(), "\u00a0".encode(), b"\xff", b"\xed\xa0\x80", b"\xf5\x80\x80\x80", "\u2603".encode(), b"\x80"][c.draw(6)]
         if k == 4:
