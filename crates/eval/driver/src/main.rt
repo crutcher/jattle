@@ -1,0 +1,131 @@
+//! Calls eval's builtins on lines of standard input, for tools/difftest.py `eval`. See README.md.
+
+use base::values::{Exception, Outcome, Value};
+use driver_unproved::{hex_word, lines, put_hex_limbs, read_all, words, write_all};
+use eval::builtins;
+
+/// The builtins' names, in the order of `tools/difftest/eval.jl`'s `NAMES`.
+fn name(k: u64) -> &'static [u8] {
+    match k {
+        0 => b"+",
+        1 => b"-",
+        2 => b"*",
+        3 => b"\xc3\xb7",
+        4 => b"div",
+        5 => b"%",
+        6 => b"rem",
+        7 => b"mod",
+        8 => b"fld",
+        9 => b"cld",
+        10 => b"&",
+        11 => b"|",
+        12 => b"\xe2\x8a\xbb",
+        13 => b"xor",
+        14 => b"<<",
+        15 => b">>",
+        16 => b">>>",
+        17 => b"==",
+        18 => b"!=",
+        19 => b"\xe2\x89\xa0",
+        20 => b"<",
+        21 => b"<=",
+        22 => b"\xe2\x89\xa4",
+        23 => b">",
+        24 => b">=",
+        25 => b"\xe2\x89\xa5",
+        26 => b"===",
+        27 => b"\xe2\x89\xa1",
+        28 => b"!==",
+        29 => b"\xe2\x89\xa2",
+        30 => b"!",
+        31 => b"~",
+        32 => b"println",
+        33 => b"print",
+        _ => b"?",
+    }
+}
+
+/// A value from its tag (0 an `Int64`, 1 a `Bool`, 2 `nothing`) and a word.
+fn value(tag: u64, w: u64) -> Value {
+    if tag == 0 {
+        Value::Int(w)
+    } else if tag == 1 {
+        Value::Bool(w % 2 == 1)
+    } else {
+        Value::Nothing
+    }
+}
+
+fn put_word(out: &mut Vec<u8>, w: u64) {
+    let mut limbs = Vec::new();
+    if w != 0 {
+        limbs.push(w);
+    }
+    put_hex_limbs(out, &limbs);
+}
+
+/// An outcome: `i` and a word, `true`, `false`, `nothing`, or the exception's name.
+fn put_outcome(out: &mut Vec<u8>, o: Outcome) {
+    match o {
+        Outcome::Ok(Value::Int(w)) => {
+            out.push(105);
+            put_word(out, w);
+        }
+        Outcome::Ok(Value::Bool(true)) => out.extend_from_slice(b"true"),
+        Outcome::Ok(Value::Bool(false)) => out.extend_from_slice(b"false"),
+        Outcome::Ok(Value::Nothing) => out.extend_from_slice(b"nothing"),
+        Outcome::Ok(Value::Float(_)) => out.extend_from_slice(b"float"),
+        Outcome::Thrown(Exception::DivideError) => out.extend_from_slice(b"DivideError"),
+        Outcome::Thrown(Exception::MethodError(_)) => out.extend_from_slice(b"MethodError"),
+        Outcome::Thrown(Exception::Unsupported) => out.extend_from_slice(b"Unsupported"),
+        Outcome::Thrown(_) => out.extend_from_slice(b"other"),
+    }
+}
+
+fn main() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    let mut out: Vec<u8> = Vec::new();
+    for (start, end) in lines(&src) {
+        let line = &src[start..end];
+        let w = words(line);
+        if w.len() < 9 {
+            continue;
+        }
+        let op = &line[w[0].0..w[0].1];
+        let mut a: Vec<u64> = Vec::new();
+        for k in 1..9 {
+            a.push(hex_word(&line[w[k].0..w[k].1]));
+        }
+        if op == b"call" {
+            // `call k n t1 v1 t2 v2 t3 v3`: builtin `k` on the first `n` values; then the printed bytes
+            // in hex, or `-`.
+            let mut vs: Vec<Value> = Vec::new();
+            let mut i = 0;
+            while (i < a[1]) & (i < 3) {
+                vs.push(value(a[2 + 2 * i as usize], a[3 + 2 * i as usize]));
+                i += 1;
+            }
+            let mut printed: Vec<u8> = Vec::new();
+            put_outcome(&mut out, builtins::call(name(a[0]), &vs, &mut printed));
+            out.push(32);
+            if printed.len() == 0 {
+                out.push(45);
+            }
+            let digits = b"0123456789abcdef";
+            for &c in &printed {
+                out.push(digits[(c / 16) as usize]);
+                out.push(digits[(c % 16) as usize]);
+            }
+        } else {
+            out.extend_from_slice(b"unknown");
+        }
+        out.push(10);
+    }
+    if write_all(&out) {
+        0
+    } else {
+        1
+    }
+}

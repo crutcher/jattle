@@ -7,7 +7,8 @@ depends on this crate.
 
 **Use it when** you need a Julia value as the interpreter holds it, or the outcome of evaluating.
 
-**Not for** Julia's printing of values (#288, #289), or types beyond M4's (M6 extends these).
+**Not for** a `Float64`'s printing (#289), calling a builtin by its name (`crates/eval`), or types
+beyond M4's (M6 extends these).
 
 ## Modules
 
@@ -16,7 +17,7 @@ depends on this crate.
 | `float64` | `Float64` arithmetic (`specs/Float64.antt`): `fadd`, `fsub`, `fmul`, `fdiv` (IEEE binary64, round to nearest, through `MaybeNan<f64>`) and `fneg`, with NaN bits as Julia gives them on x86: an invalid operation gives the default NaN `0xfff8000000000000`, a NaN operand propagates (the first, quieted), and negation flips the sign bit. `feq`, `flt`, `fle` are IEEE's comparisons; `to_float` is `Float64(i)` (rounded to nearest), and `to_int` is `Int64(x)`, exact or `InexactError`. `int_lt_float`, `float_lt_int` and `int_eq_float` compare an `Int64` with a `Float64` exactly, as Julia does (`2^53 + 1 != Float64(2^53)`). |
 | `int64` | `Int64` builtins on two's complement words (`specs/Int64.antt`): `add`, `sub`, `mul`, `neg` wrap; `div`, `fld`, `cld`, `remainder`, `modulo` give an `Outcome`, `DivideError` on a zero divisor and on `typemin ÷ -1` for `div`, `fld` and `cld` (whose `rem` and `mod` are 0); `less`; `band`, `bor`, `bxor`, `bnot`; `shl`, `sshr` (`>>`), `ushr` (`>>>`) by any `Int64` count, a negative one shifting the other way. |
 | `print` | Julia's `print` of an `Int64` (`print_int`: a `-`, then the decimal magnitude, `push_decimal`), a `Bool` (`print_bool`) and `nothing` (`print_nothing`), as bytes after what an output `Vec` holds (`specs/Print.antt`). A `Float64`'s printing is #289. |
-| `values` | `Value` (`Int(u64)`, an `Int64` as its two's complement word; `Float(f64)`; `Bool`; `Nothing`), `Exception` (M4's: `DivideError`, `InexactError`, `MethodError(name)`, `UndefVarError(name)`, `TypeError`, `StackOverflowError`), `Outcome` (`Ok(value)` or `Thrown(exception)`), each with a `Model` to its spec type; `same`, Julia's `===` (`specs.identical`: a float by its bits); and `Show` for each, for tests. |
+| `values` | `Value` (`Int(u64)`, an `Int64` as its two's complement word; `Float(f64)`; `Bool`; `Nothing`), `Exception` (M4's: `DivideError`, `InexactError`, `MethodError(name)`, `UndefVarError(name)`, `TypeError`, `StackOverflowError`, and `Unsupported` for what M4 doesn't support yet), `Outcome` (`Ok(value)` or `Thrown(exception)`), each with a `Model` to its spec type; `same`, Julia's `===` (`specs.identical`: a float by its bits); and `Show` for each, for tests. |
 
 ## Specs
 

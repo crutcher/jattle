@@ -1,0 +1,37 @@
+# eval_driver_unproved: eval's builtins, a line at a time
+
+Calls [`eval`](..)'s builtins on lines of standard input, for the differential test against Julia
+([`tools/difftest.py`](../../../tools/difftest.py) `eval`). The builtins are proved; this driver is
+unproved because it only reads and writes.
+
+## Running it
+
+```sh
+bazel build //crates/eval/driver:eval_driver_unproved
+printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bin/crates/eval/driver/eval_driver_unproved
+# true -
+# nothing 2d373066616c73650a
+```
+
+- **Input:** one call a line, `call k n t1 v1 t2 v2 t3 v3`, each word in hex.
+  - `k` is the builtin's index in [`tools/difftest/eval.jl`](../../../tools/difftest/eval.jl)'s
+    `NAMES`, which the driver's `name` lists in the same order.
+  - The call takes the first `n` values (at most three).
+  - Each value is a tag and a word: `0` an `Int64` (the word), `1` a `Bool` (the word's low bit),
+    `2` `nothing`.
+- **Output:** two words a line.
+  - The outcome: `i` and an `Int64`'s word in hex, `true`, `false`, `nothing`, or the exception's
+    name (`DivideError`, `MethodError`, `Unsupported`).
+  - The bytes printed, in hex, or `-` for none.
+- **A line of fewer than nine words gives no output line,** so the answers no longer line up with
+  the input; `difftest.py` stops when the counts differ.
+- **Exit code:** 1 if reading or writing fails, and 0 otherwise.
+
+## How it is checked
+
+- **Unproved,** and tested only through the differential test.
+- **The oracle,** [`tools/difftest/eval.jl`](../../../tools/difftest/eval.jl), looks each name up in
+  Julia's `Base`. It calls the function on the values as a tuple, and captures what it prints.
+- **The operation tables:** `tools/difftest_test.py` checks that this driver's operations are those
+  of `difftest.py` and of `eval.jl`. The names are listed twice, in `eval.jl`'s `NAMES` and the
+  driver's `name`; a mismatch shows up as differences in the test.
