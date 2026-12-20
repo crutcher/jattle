@@ -15,4 +15,15 @@ const OPS = Dict(
         JS.parse!(ps; rule = :atom)
         isempty(ps.diagnostics) ? :none : join(("$(d.level) $(d.message)" for d in ps.diagnostics), "; ")
     end,
+    # t's escapes decoded by unescape_julia_string: the bytes in hex (or `-`), 1 if any was bad, and
+    # each diagnostic as `first,last,message;`.
+    "unescape" => t -> begin
+        buf = Vector{UInt8}(text_of(t))
+        io = IOBuffer()
+        ds = JS.Diagnostic[]
+        bad = JS.unescape_julia_string(io, buf, 1, length(buf) + 1, ds)
+        bytes = take!(io)
+        out = isempty(bytes) ? "-" : bytes2hex(bytes)
+        out * (bad ? " 1" : " 0") * join((" $(d.first_byte),$(d.last_byte),$(d.message);" for d in ds))
+    end,
 )

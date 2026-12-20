@@ -1,0 +1,222 @@
+//! The escapes of character and string literals (`v.unescape_range`, JuliaSyntax's
+//! `unescape_julia_string`): the bytes they stand for, and a diagnostic for each bad one. Used by
+//! `validate_tokens` (#92) for the diagnostics, and by literal values (#70) for the bytes.
+
+use crate::classes::{bytes_of, utf8_of};
+use crate::literal::hex_digit;
+use crate::stream::Diagnostic;
+
+ghost { use Rattle.syntax.specs.Validate as v };
+ghost { from RattleGenerated.Prelude use cond, ltb, eqb, length };
+ghost { from Prim.Native.Nat use suc };
+ghost { from native.List use get_or };
+ghost { from text.TextBytes use bytes };
+ghost { use Rattle.syntax.specs.Classes as spec };
+ghost { from std.List use reverse };
+
+/// Up to `m` hex digits after `i`, before `e` (`v.hex_digits` from 0): their value, the place of the
+/// last one read, and `k`, which is one more than the digits read.
+fn hex_digits(src: &[u8], m: u64, i: usize, e: usize) -> (u64, usize, u64)
+    requires { (m ≤ 8) × (i < e) × (e ≤ length src.now) }
+    ensures n { result.0 ≡ v.Digits.n (v.hex_digits src.now m i e 0 0) }
+    ensures at { result.1 ≡ v.Digits.i (v.hex_digits src.now m i e 0 0) }
+    ensures k { result.2 ≡ v.Digits.k (v.hex_digits src.now m i e 0 0) }
+    ensures bound { (result.0 < 16 ^ m) × (i ≤ result.1) × (result.1 < e) }
+{
+    let mut n: u64 = 0;
+    let mut j = i;
+    let mut k: u64 = 0;
+    let mut left = m;
+    while (left > 0) & (j + 1 < e) {
+        let d = hex_digit(src[j + 1] as u64);
+        if d >= 16 {
+            break;
+        }
+        n = n * 16 + d;
+        j += 1;
+        k += 1;
+        left -= 1;
+    }
+    (n, j, k + 1)
+}
+
+/// Up to `m` octal digits after `i`, before `e`, after the value `n` (`v.oct_digits`): the value, and
+/// the place of the last one read.
+fn oct_digits(src: &[u8], m: u64, i: usize, e: usize, n: u64) -> (u64, usize)
+    requires { (m ≤ 2) × (n < 8) × (i < e) × (e ≤ length src.now) }
+    ensures n { result.0 ≡ v.Digits.n (v.oct_digits src.now m i e n) }
+    ensures at { result.1 ≡ v.Digits.i (v.oct_digits src.now m i e n) }
+    ensures bound { (result.0 < 8 ^ (m + 1)) × (i ≤ result.1) × (result.1 < e) }
+{
+    let mut value = n;
+    let mut j = i;
+    let mut left = m;
+    while (left > 0) & (j + 1 < e) {
+        let c = src[j + 1] as u64;
+        if (c < 48) | (c > 55) {
+            break;
+        }
+        value = value * 8 + (c - 48);
+        j += 1;
+        left -= 1;
+    }
+    (value, j)
+}
+
+/// The byte of a one-letter escape `\c` (`v.c_escape`), or none.
+fn c_escape(c: u8) -> Option<u8>
+    ensures { result ≡ v.c_escape c }
+{
+    if c == 110 {
+        Some(10)
+    } else if c == 116 {
+        Some(9)
+    } else if c == 114 {
+        Some(13)
+    } else if c == 101 {
+        Some(27)
+    } else if c == 98 {
+        Some(8)
+    } else if c == 102 {
+        Some(12)
+    } else if c == 118 {
+        Some(11)
+    } else if c == 97 {
+        Some(7)
+    } else if (c == 92) | (c == 39) | (c == 34) | (c == 36) | (c == 96) {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+/// A diagnostic for a bad escape, as an error.
+fn bad(first: usize, stop: usize, message: &[u8]) -> Diagnostic
+    ensures { result ≡ v.diagnostic first stop false message.now }
+{
+    Diagnostic { first, stop, warning: false, message: bytes_of(message) }
+}
+
+/// How many hex digits the escape letter takes: 2 after `x`, 4 after `u`, 8 after `U`.
+fn hex_width(c: u8) -> u64
+    ensures { result ≡ cond (eqb c 120) 2 (cond (eqb c 117) 4 8) }
+{
+    if c == 120 {
+        2
+    } else if c == 117 {
+        4
+    } else {
+        8
+    }
+}
+
+/// The diagnostic of a bad hex (`m` = 2) or Unicode escape.
+fn hex_bad(first: usize, stop: usize, m: u64) -> Diagnostic
+    ensures { result ≡ v.diagnostic first stop false (cond (eqb m 2) (bytes "invalid hex escape sequence") (bytes "invalid unicode escape sequence")) }
+{
+    if m == 2 {
+        bad(first, stop, b"invalid hex escape sequence")
+    } else {
+        bad(first, stop, b"invalid unicode escape sequence")
+    }
+}
+
+/// The bytes of a good hex escape: the byte itself after `x`, else the character's UTF-8.
+fn hex_bytes(m: u64, n: u64) -> Vec<u8>
+    requires { (m ≡ 2 → n < 256) × (n ≤ 1114111) }
+    ensures { result ≡ cond (eqb m 2) [ n ] (spec.utf8 n) }
+{
+    if m == 2 {
+        let mut one = Vec::new();
+        one.push(n as u8);
+        one
+    } else {
+        utf8_of(n as u32)
+    }
+}
+
+/// `bytes` after what `out` holds.
+fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+/// One byte or escape at `i`, before `e`, onto `out`, `found` and `error`: one step of
+/// `v.unescape`, for any fuel. Returns where the next one starts. A `\` must have a byte after it.
+fn step(src: &[u8], i: usize, e: usize, out: &mut Vec<u8>, found: &mut Vec<Diagnostic>, error: &mut bool) -> usize
+    requires { (i < e) × (e ≤ length src.now) × (get_or src.now i 0 ≡ 92 → i + 1 < e) }
+    ensures next { (i < result) × (result ≤ e) }
+    ensures step {
+        (f : ℕ) → v.unescape (suc f) src.now i e (record { out = out.old; diagnostics = reverse found.old; error = error.old })
+          ≡ v.unescape f src.now result e (record { out = out.new; diagnostics = reverse found.new; error = error.new })
+    }
+{
+    let c = src[i];
+    if c != 92 {
+        if (c == 13) & (i + 1 < e) && (src[i + 1] == 10) {
+            out.push(10);
+            return i + 2;
+        }
+        out.push(if c == 13 { 10 } else { c });
+        return i + 1;
+    }
+    let c1 = src[i + 1];
+    if (c1 == 120) | (c1 == 117) | (c1 == 85) {
+        let m = hex_width(c1);
+        let (n, j, k) = hex_digits(src, m, i + 1, e);
+        if (k == 1) | (n > 1114111) {
+            *error = true;
+            found.push(hex_bad(i, j + 1, m));
+        } else {
+            append(out, &hex_bytes(m, n));
+        }
+        return j + 1;
+    }
+    if (48 <= c1) & (c1 <= 55) {
+        let (n, j) = oct_digits(src, 2, i + 1, e, (c1 - 48) as u64);
+        if n > 255 {
+            *error = true;
+            found.push(bad(i, j + 1, b"invalid octal escape sequence"));
+        } else {
+            out.push(n as u8);
+        }
+        return j + 1;
+    }
+    match c_escape(c1) {
+        None => {
+            *error = true;
+            found.push(bad(i, i + 2, b"invalid escape sequence"));
+        }
+        Some(b) => out.push(b),
+    }
+    i + 2
+}
+
+/// The escapes of `src` from `start` up to `e` (`v.unescape_range`): the bytes, the diagnostics in the
+/// order found (the spec's list is the latest first), and whether any escape was bad.
+pub fn unescape(src: &[u8], start: usize, e: usize) -> (Vec<u8>, Vec<Diagnostic>, bool)
+    requires { (start ≤ e) × (e ≤ length src.now) }
+    ensures out { result.0 ≡ v.Unescaped.out (v.unescape_range src.now start e) }
+    ensures diagnostics { reverse result.1 ≡ v.Unescaped.diagnostics (v.unescape_range src.now start e) }
+    ensures error { result.2 ≡ v.Unescaped.error (v.unescape_range src.now start e) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut found: Vec<Diagnostic> = Vec::new();
+    let mut error = false;
+    let mut i = start;
+    // The spec's fuel: at least what is left, and one less each step.
+    let mut fuel = e - start;
+    while i < e {
+        if (src[i] == 92) & (i + 1 >= e) {
+            error = true;
+            found.push(bad(i, e, b"invalid escape sequence"));
+            break;
+        }
+        i = step(src, i, e, &mut out, &mut found, &mut error);
+        fuel -= 1;
+    }
+    (out, found, error)
+}
