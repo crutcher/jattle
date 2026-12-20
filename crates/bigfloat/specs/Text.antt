@@ -1,0 +1,190 @@
+-- Text to BigFloat: Julia's `tryparse(BigFloat, s)`, which strips trailing whitespace (Julia's
+-- `isspace`) and hands the rest to MPFR's `mpfr_set_str` in base 0, which must read all of it.
+--
+-- MPFR's grammar: C spaces, an optional sign, then `nan` (with an optional `(` [0-9A-Za-z_]* `)`),
+-- `inf`, `infinity`, `@nan@` or `@inf@`, in any case; or a number: `0x` or `0b` (any case) for
+-- base 16 or 2, else base 10; digits with one optional point, at least one digit; then an optional
+-- exponent, a marker and a signed decimal number: `e` in bases 10 and 2 (the base to that power),
+-- `p` in bases 16 and 2 (2 to that power), and `@` in any base (the base to that power).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use Bool, false, true, cond, not, eqb, ltb, leb, ◌&&◌, ◌||◌, Result, Ok, Err
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, magnitude
+from native.List use get_or, length, take, drop
+from std.List use List, [], ◌∷◌
+from Rattle.bigfloat.specs use Mp, mp, Big, big_nan, big_inf, round_exact, decimal_value
+from Rattle.bigfloat.types use Mode, ParseError, Invalid, TooLarge, Nul
+
+-- ---- Julia's trailing whitespace
+
+-- C's `isspace`: space, and tab through carriage return.
+abbrev pub c_space : ℕ → Bool
+c_space b = eqb b 32 || (leb 9 b && leb b 13)
+
+-- The byte at `i`, or 256 (no byte) past the end.
+abbrev pub at : List ℕ → ℕ → ℕ
+at t i = get_or t i 256
+
+-- A three-byte space of Julia's (category Zs): U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000. Not
+-- U+2028 or U+2029, which are separators of lines (Zl) and paragraphs (Zp), and which Julia keeps.
+abbrev pub wide_space : ℕ → ℕ → ℕ → Bool
+wide_space a b c =
+    (eqb a 225 && eqb b 154 && eqb c 128)
+    || (eqb a 226 && eqb b 128 && ((leb 128 c && leb c 138) || eqb c 175))
+    || (eqb a 226 && eqb b 129 && eqb c 159)
+    || (eqb a 227 && eqb b 128 && eqb c 128)
+
+-- The length of the space character of Julia's that ends the first `e` bytes of `t`, or 0: an ASCII
+-- space, U+0085 or U+00A0 (two bytes), or a three-byte space.
+abbrev pub space_end : List ℕ → ℕ → ℕ
+space_end t e =
+    cond (leb 1 e && c_space (at t (e - 1))) 1
+      (cond (leb 2 e && eqb (at t (e - 2)) 194 && (eqb (at t (e - 1)) 133 || eqb (at t (e - 1)) 160)) 2
+        (cond (leb 3 e && wide_space (at t (e - 3)) (at t (e - 2)) (at t (e - 1))) 3 0))
+
+-- Where the text ends once trailing spaces are stripped, from `e`, with fuel `f` (each step takes
+-- one byte or more, so `e` is enough).
+abbrev pub stripped_end : ℕ → List ℕ → ℕ → ℕ
+stripped_end zero t e = e
+stripped_end (suc f) t e = cond (eqb (space_end t e) 0) e (stripped_end f t (e - space_end t e))
+
+-- Julia's `rstrip`.
+abbrev pub stripped : List ℕ → List ℕ
+stripped t = take (stripped_end (length t) t (length t)) t
+
+-- ---- MPFR's grammar
+
+-- Leading C spaces dropped.
+abbrev pub skip_spaces : List ℕ → List ℕ
+skip_spaces [] = []
+skip_spaces (b ∷ rest) = cond (c_space b) (skip_spaces rest) (b ∷ rest)
+
+-- A byte in lower case, for letters.
+abbrev pub lower : ℕ → ℕ
+lower b = cond (leb 65 b && leb b 90) (b + 32) b
+
+-- Whether `t`, from `i`, begins with `w` (lower case), ignoring the case of `t`'s letters.
+abbrev pub matches : List ℕ → List ℕ → ℕ → Bool
+matches _ [] _ = true
+matches t (c ∷ more) i = eqb (lower (at t i)) c && matches t more (i + 1)
+
+-- A NaN's optional `(` [0-9A-Za-z_]* `)`, which must end the text.
+abbrev pub nan_chars : List ℕ → Bool
+nan_chars [] = false
+nan_chars (b ∷ rest) =
+    cond (eqb b 41) (eqb (length rest) 0)
+      ((leb 48 b && leb b 57 || leb 65 b && leb b 90 || leb 97 b && leb b 122 || eqb b 95) && nan_chars rest)
+
+abbrev pub nan_tail : List ℕ → Bool
+nan_tail [] = true
+nan_tail (b ∷ rest) = eqb b 40 && nan_chars rest
+
+-- A digit's value in `base` (2, 10 or 16), or `base` when the byte isn't one.
+abbrev pub digit : ℕ → ℕ → ℕ
+digit base b =
+    let v = cond (leb 48 b && leb b 57) (b - 48)
+      (cond (leb 97 (lower b) && leb (lower b) 102) (lower b - 87) 16) in
+    cond (ltb v base) v base
+
+-- A run of digits read into `acc`, counted in `n`: what the code's loops keep.
+pub record Run : Type 0 where
+  pub acc : ℕ
+  pub count : ℕ
+  pub rest : List ℕ
+
+abbrev pub run : ℕ → ℕ → ℕ → List ℕ → Run
+run base acc n [] = record { acc = acc; count = n; rest = [] }
+run base acc n (b ∷ rest) =
+    cond (ltb (digit base b) base) (run base (acc * base + digit base b) (n + 1) rest)
+      (record { acc = acc; count = n; rest = b ∷ rest })
+
+-- What a text reads as.
+pub data Reading : Type 0 where
+  r_nan : Reading
+  r_inf : Bool → Reading
+  r_dec : Bool → ℕ → ℤ → Reading
+  r_bin : Bool → ℕ → ℤ → Reading
+  r_none : Reading
+
+-- An exponent marker's scale, as a power of the reading's base: `0` when the byte isn't a marker in
+-- `base`; 1 for `e` and `@` in base 10 (powers of 10); in base 2, 1 for each (powers of 2); in base
+-- 16, 1 for `p` (powers of 2) and 4 for `@` (powers of 16 are powers of 2 four times over).
+abbrev pub marker : ℕ → ℕ → ℕ
+marker base b =
+    cond (eqb base 10) (cond (eqb (lower b) 101 || eqb b 64) 1 0)
+      (cond (eqb base 2) (cond (eqb (lower b) 101 || eqb (lower b) 112 || eqb b 64) 1 0)
+        (cond (eqb (lower b) 112) 1 (cond (eqb b 64) 4 0)))
+
+-- How many powers of the reading's own scale (10, or 2) one fraction digit is: 1, but 4 in base 16.
+abbrev pub digit_scale : ℕ → ℕ
+digit_scale base = cond (eqb base 16) 4 1
+
+-- A signed value from a sign and a magnitude.
+abbrev pub signed : Bool → ℕ → ℤ
+signed s n = cond s (neg_ℤ (pos n)) (pos n)
+
+-- The reading of a number in `base`, from position `i` of `s`, with sign `sg`. A digit is one byte,
+-- so each place follows from the counts of the runs before it: the whole part's digits, a point, the
+-- fraction's digits, then an exponent marker, its sign, and its decimal digits. The text must end
+-- there.
+abbrev pub number : Bool → ℕ → List ℕ → ℕ → Reading
+number sg base s i =
+    let w = run base 0 0 (drop i s) in
+    let j = i + Run.count w in
+    let j2 = cond (eqb (at s j) 46) (j + 1) j in
+    let f = run base (Run.acc w) 0 (drop j2 s) in
+    let r = j2 + Run.count f in
+    let m = marker base (at s r) in
+    let b1 = at s (r + 1) in
+    let after = cond (eqb b1 43 || eqb b1 45) (r + 2) (r + 1) in
+    let x = run 10 0 0 (drop after s) in
+    let has_exp = ltb 0 m in
+    let ending = cond has_exp (after + Run.count x) r in
+    let e = cond has_exp (signed (eqb b1 45) (Run.acc x * m)) (pos 0) in
+    let k = e -ℤ pos (Run.count f * digit_scale base) in
+    cond (eqb (Run.count w + Run.count f) 0 || (has_exp && eqb (Run.count x) 0) || ltb ending (length s)) r_none
+      (cond (eqb base 10) (r_dec sg (Run.acc f) k) (r_bin sg (Run.acc f) k))
+
+-- What the text reads as after its leading spaces and sign: `sg` is the sign, and `v` the rest.
+abbrev pub reading_from : Bool → List ℕ → Reading
+reading_from s v =
+    cond (matches v (64 ∷ 105 ∷ 110 ∷ 102 ∷ 64 ∷ []) 0 && eqb (length v) 5) (r_inf s)
+      (cond (matches v (64 ∷ 110 ∷ 97 ∷ 110 ∷ 64 ∷ []) 0 && eqb (length v) 5) r_nan
+        (cond (matches v (105 ∷ 110 ∷ 102 ∷ 105 ∷ 110 ∷ 105 ∷ 116 ∷ 121 ∷ []) 0 && eqb (length v) 8) (r_inf s)
+          (cond (matches v (105 ∷ 110 ∷ 102 ∷ []) 0 && eqb (length v) 3) (r_inf s)
+            (cond (matches v (110 ∷ 97 ∷ 110 ∷ []) 0 && nan_tail (drop 3 v)) r_nan
+              (cond (eqb (at v 0) 48 && eqb (lower (at v 1)) 120) (number s 16 v 2)
+                (cond (eqb (at v 0) 48 && eqb (lower (at v 1)) 98) (number s 2 v 2)
+                  (number s 10 v 0)))))))
+
+-- The reading of a whole text, as mpfr_set_str reads it in base 0.
+abbrev pub reading : List ℕ → Reading
+reading t =
+    let u = skip_spaces t in
+    reading_from (eqb (at u 0) 45) (cond (eqb (at u 0) 43 || eqb (at u 0) 45) (drop 1 u) u)
+
+-- ---- The result
+
+-- Whether a list holds a 0 byte: Julia throws an ArgumentError passing such a string to C.
+abbrev pub has_nul : List ℕ → Bool
+has_nul [] = false
+has_nul (b ∷ rest) = eqb b 0 || has_nul rest
+
+-- Past these exponents the exact value is too large to compute (decimal), or beyond any BigFloat
+-- (binary), and `parse` says so instead of giving Julia's answer (#253).
+abbrev pub out_of_range : ℤ → ℕ → Bool
+out_of_range e limit = ltb_ℤ e (neg_ℤ (pos limit)) || ltb_ℤ (pos limit) e
+
+abbrev pub result_of : Mode → ℕ → Reading → Result Mp ParseError
+result_of _ _ r_none = Err Invalid
+result_of _ p r_nan = Ok (mp p big_nan)
+result_of _ p (r_inf s) = Ok (mp p (big_inf s))
+result_of mode p (r_dec s d e) =
+    cond (ltb 0 d && out_of_range e 30000) (Err TooLarge) (Ok (mp p (decimal_value mode p s d e)))
+result_of mode p (r_bin s d e) =
+    cond (ltb 0 d && out_of_range e (2 ^ 64)) (Err TooLarge) (Ok (mp p (round_exact mode p s d e)))
+
+-- `parse(BigFloat, text)`, rounded to `p` bits by `mode`.
+abbrev pub parse_result : Mode → ℕ → List ℕ → Result Mp ParseError
+parse_result mode p t =
+    let u = stripped t in
+    cond (has_nul u) (Err Nul) (result_of mode p (reading u))

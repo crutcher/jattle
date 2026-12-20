@@ -36,6 +36,17 @@ OPS = Dict(
         y = Float64(scaled(a, pa, k), MODES[Int(m) + 1])
         isnan(y) ? :nan : Symbol(string(reinterpret(UInt64, y), base = 16))
     end,
+    # The text is the number's bytes, the most significant first. `nothing` is `invalid`; Julia throws
+    # for a 0 byte, which is `nul`.
+    "parse" => (t, p, m) -> p < 1 ? :error : begin
+        text = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
+        try
+            r = tryparse(BigFloat, text; precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))
+            r === nothing ? :invalid : show_float(r)
+        catch e
+            e isa ArgumentError ? :nul : rethrow()
+        end
+    end,
     "dec" => (a, e, p, m) -> p < 1 ? :error :
         show_float(parse(BigFloat, string(a) * "e" * string(e); precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))),
     "fromf64" => (w, p, m) -> p < 1 ? :error : show_float(BigFloat(reinterpret(Float64, UInt64(w)), MODES[Int(m) + 1]; precision = Int(p))),

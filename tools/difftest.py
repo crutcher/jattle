@@ -172,6 +172,43 @@ def gen_decexp(c):
     return -n if negative else n
 
 
+def gen_float_text(c):
+    """Text for parse(BigFloat, ...), as a number whose bytes are the text: spaces, a sign, then a word
+    (inf, infinity, nan with a tail, @inf@, @nan@) in any case or a number (an optional 0x or 0b
+    prefix, digits, a point, and an exponent with e, p or @), then trailing spaces, Unicode ones too.
+    Sometimes a byte is replaced with any byte but a digit, 0 included. Exponents stay below 10000, so
+    that no text is past BigFloat's DECIMAL_LIMIT."""
+    out = bytearray()
+    for _ in range(c.draw(3) if c.draw(2) == 0 else 0):
+        out += [b" ", b"\t", b"\n", b"\x0b", b"\x0c", b"\r"][c.draw(5)]
+    out += [b"", b"", b"-", b"+"][c.draw(3)]
+    if c.draw(4) == 0:
+        word = [b"inf", b"infinity", b"nan", b"@inf@", b"@nan@", b"nan()", b"nan(x_1)", b"nan(", b"infin"][c.draw(8)]
+        out += bytes(ch ^ 32 if 97 <= ch <= 122 and c.draw(1) else ch for ch in word)
+    else:
+        prefix, digits = [(b"", b"0123456789"), (b"0x", b"0123456789abcdefABCDEF"), (b"0X", b"0123456789aF"),
+                          (b"0b", b"01"), (b"0B", b"01")][c.draw(4) if c.draw(1) else 0]
+        out += prefix
+        for _ in range(c.draw(6)):
+            out.append(digits[c.draw(len(digits) - 1)])
+        if c.draw(1):
+            out += b"."
+            for _ in range(c.draw(5)):
+                out.append(digits[c.draw(len(digits) - 1)])
+        if c.draw(1):
+            out += [b"e", b"E", b"p", b"P", b"@"][c.draw(4)]
+            out += [b"", b"-", b"+"][c.draw(2)]
+            for _ in range(c.draw(4)):
+                out.append(48 + c.draw(9))
+    for _ in range(c.draw(2) if c.draw(2) == 0 else 0):
+        out += [b" ", b"\t", "\u00a0".encode(), "\u2000".encode(), "\u3000".encode(), "\u0085".encode(), "\u202f".encode(), "\u2028".encode()][c.draw(7)]
+    if out and c.draw(7) == 0:
+        # Any byte but a digit, which could lengthen an exponent past the limit.
+        b = c.draw(255)
+        out[c.draw(len(out) - 1)] = 58 if 48 <= b <= 57 else b
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -196,7 +233,7 @@ def gen_int(c):
 
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
-              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp}
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text}
 
 
 def size(n):
@@ -219,6 +256,7 @@ CRATES = {
             "sqrt": ["int", "precision", "bfexp", "precision", "bfmode"],
             "fromf64": ["f64", "precision", "bfmode"],
             "dec": ["int", "decexp", "precision", "bfmode"],
+            "parse": ["floattext", "precision", "bfmode"],
             "tof64": ["int", "precision", "bfexp", "bfmode"],
             "fma": ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
         },
