@@ -1,0 +1,135 @@
+use super::{desugar_first as first, Core, Kind};
+
+#[partial]
+fn is_name(x: &Vec<u8>, want: &[u8]) -> bool {
+    x.as_slice() == want
+}
+
+#[partial]
+fn is_ref(c: &Core, want: &[u8]) -> bool {
+    match c {
+        Core::Ref(x) => is_name(x, want),
+        _ => false,
+    }
+}
+
+#[test]
+#[partial]
+fn compound_assignment_is_an_assignment_of_a_call() {
+    // `x += 1` is `x = +(x, 1)`.
+    let ok = match first(b"x += 1") {
+        Core::Assign(x, v) => is_name(&x, b"x") && match *v {
+            Core::App(p) => match p.0 {
+                Core::App(q) => is_ref(&q.1, b"x") && match q.0 {
+                    Core::App(r) => is_ref(&r.1, b"+"),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(ok);
+}
+
+#[test]
+#[partial]
+fn let_makes_a_hard_block_per_binding() {
+    // `let x = 1, y` is a block for `x`, holding a block for `y`.
+    let ok = match first(b"let x = 1, y\nx\nend") {
+        Core::LetIn(Kind::Hard, x, p) => is_name(&x, b"x") && match p.1 {
+            Core::LetNew(Kind::Hard, y, _) => is_name(&y, b"y"),
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(ok);
+    // No bindings: one hard block.
+    let empty = match first(b"let\nend") {
+        Core::Scope(Kind::Hard, _) => true,
+        _ => false,
+    };
+    assert!(empty);
+}
+
+#[test]
+#[partial]
+fn for_copies_outer_variables_into_the_innermost_body() {
+    let ok = match first(b"for i = 1, j = 2\nend") {
+        Core::LoopFor(i, p) => is_name(&i, b"i") && match p.1 {
+            Core::LoopFor(j, q) => is_name(&j, b"j") && match q.1 {
+                Core::LetIn(Kind::Neutral, c, r) => is_name(&c, b"i") && is_ref(&r.0, b"i"),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(ok);
+}
+
+#[test]
+#[partial]
+fn declarations_and_while() {
+    // `local a, b` declares both; `local a = 1` declares `a`, then assigns it. (`local a, b = 1` is a
+    // tuple's destructuring in Julia, which M5 doesn't have.)
+    let two = match first(b"local a, b") {
+        Core::Seq(p) => match (&p.0, &p.1) {
+            (Core::DeclLocal(a), Core::DeclLocal(b)) => is_name(a, b"a") && is_name(b, b"b"),
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(two);
+    let valued = match first(b"local a = 1") {
+        Core::Seq(p) => match (&p.0, &p.1) {
+            (Core::DeclLocal(a), Core::Assign(a2, _)) => is_name(a, b"a") && is_name(a2, b"a"),
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(valued);
+    let tuple = match first(b"local a, b = 1") {
+        Core::Bad => true,
+        _ => false,
+    };
+    assert!(tuple);
+    let global = match first(b"global g") {
+        Core::DeclGlobal(g) => is_name(&g, b"g"),
+        _ => false,
+    };
+    assert!(global);
+    // `while`'s body is a neutral block; its condition is outside it.
+    let w = match first(b"while c\nend") {
+        Core::App(p) => match p.1 {
+            Core::Scope(Kind::Neutral, _) => match p.0 {
+                Core::App(q) => is_ref(&q.1, b"c"),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(w);
+}
+
+#[test]
+#[partial]
+fn a_keyword_argument_name_is_quoted() {
+    // `f(k = 1)`: the call's argument is `kw` over the quoted `k`.
+    let ok = match first(b"f(k = 1)") {
+        Core::App(p) => match p.1 {
+            Core::App(q) => match q.0 {
+                Core::App(r) => match (&r.0, &r.1) {
+                    (Core::Kw, Core::Quoted(k)) => is_name(k, b"k"),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(ok);
+}
