@@ -1,11 +1,11 @@
 # eval: the interpreter of M4
 
-M4's interpreter (#286, under #23): its builtins, called by name, and next `eval` over
-[`ast`](../ast)'s `Expr`. Each is written as a spec in `specs/` and proved equal to it. The command
-line (#291) and the conformance run (#292) use it.
+M4's interpreter (#286, under #23): its builtins, called by name, and `eval` over [`ast`](../ast)'s
+`Expr`. Each is written as a spec in `specs/` and proved equal to it. The command line (#291) and
+the conformance run (#292) will use it.
 
-**Use it when** you need to run Julia's builtins as M4 has them, by name, on
-[`base`](../base)'s values.
+**Use it when** you need to run an M4 program (`eval::run`), or call one of Julia's builtins as M4
+has them, by name, on [`base`](../base)'s values.
 
 **Not for** the builtins' arithmetic itself, which is `base`'s (`int64`, `float64`, `print`). Not
 for floats yet: a float argument is `Unsupported` until its literals (#305) and printing (#289)
@@ -15,6 +15,7 @@ land.
 
 | Module | What it holds |
 |---|---|
+| `eval` | `run(fuel, expr, out)`: a program's outcome, from no globals, with what it prints appended to `out`. `eval(fuel, expr, state)` evaluates in a `State` (the globals, as `Binding`s in the order they were first set, and the output). A node is an application spine, and its arguments are read by walking down to its head and back up: `seq` (statements), `values` (a call's arguments), and `chain` with `first` and `link` (comparisons). `assign`, `short` (`&&` and `\|\|`) and `node` (dispatch on the head) complete it. They call each other, measured by the expression's `size`; `fuel` bounds the nesting, and running out of it is a `StackOverflowError`. |
 | `builtins` | `op_of(name)`: a builtin's operation by its name, 0 for any other name. Aliases share one: `÷` and `div`, `%` and `rem`, `⊻` and `xor`, `!=` and `≠`, `<=` and `≤`, `>=` and `≥`, `===` and `≡`, `!==` and `≢`. `call(name, values, out)` runs it, and appends what `print` and `println` write to `out`. The other functions are `apply` (an operation on the values), `binary` (on two of them) and `equal` (`==`). |
 
 **What a call gives**, as Julia does:
@@ -35,21 +36,45 @@ land.
 
 | File | What it defines |
 |---|---|
+| [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var`, `lit_value`, the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
 | [`Builtins.antt`](specs/Builtins.antt) | `op_of`, `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `print_value`, `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
 | [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
 
 ## How it is checked
 
-- **Proofs:** every function in `builtins` is proved equal to its spec. `apply`'s fold is proved in `proofs/Builtins.antt`, and the rest by the tactic.
-- **Planted bugs:** five were refused when this was written:
+- **Proofs:** every function is proved equal to its spec.
+  - `builtins`: `apply`'s fold is proved in `proofs/Builtins.antt`, and the rest by the tactic.
+  - `eval`: the mutual recursion's sizes are in `proofs/Invariants.antt`. `bind`'s loop and `eval`'s fuel step are proved in `proofs/Eval.antt`, and the rest by the tactic.
+- **Planted bugs in `eval`:** eight were refused:
+  - a chain's operands in order (no hoisting);
+  - `||` evaluating its right side after `true`;
+  - a global's new value not stored;
+  - `nothing` misspelt;
+  - `-9223372036854775808` refused;
+  - statements giving the first value;
+  - fuel not spent;
+  - a chain's operator dropped.
+- **Planted bugs in `builtins`:** five were refused:
   - `rem` of two `Bool`s giving the left;
   - `+(true)` staying a `Bool`;
   - `<=` as `<`;
   - three arguments allowed to `==`;
   - `≤` named as `<`.
 - **The differential test:** [`tools/difftest.py`](../../tools/difftest.py) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type, Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/difftest/eval.jl`](../../tools/difftest/eval.jl)), including what they print. 65,000 cases on four seeds agree, with the regressions in [`tests/difftest/eval`](../../tests/difftest/eval).
+- **Whole programs:** `tools/difftest.py eval` also runs generated programs (`m4prog`) through `run`, against Julia's `include_string` in a fresh module whose `print` and `println` write to a buffer. The programs set globals, print, and use every builtin, chains, `&&`, `||` and `begin` blocks. 20,000 programs on four seeds agree, as do the regressions:
+  - the chain order;
+  - `&&` and `||` on non-`Bool`s;
+  - typemin;
+  - an empty program.
 
 ## Pitfalls
+
+- **Julia doesn't evaluate a chain left to right.** In `a < b < c`, a compound `b` runs before
+  `a` (lowering's `expand-compare-chain` puts it in a temporary). An atom `b` (a literal or a name)
+  is read in place.
+- **An `=` in a prefix call's arguments is a keyword argument in Julia,** even in parentheses:
+  `xor(true, (x = false))` is a `MethodError`, and doesn't assign. `ast` doesn't mark it yet (#307),
+  so the program generator keeps assignments out of call arguments.
 
 - **In the Julia oracle, pass mixed arguments as a tuple, not an array:** `[-70, false]` promotes
   the `Bool` to an `Int64`, and `println` then prints `-700`.

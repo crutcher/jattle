@@ -1,0 +1,226 @@
+-- The definitional interpreter of M4 (#286): `eval` over `ast`'s `Expr`, with fuel, so that it is
+-- total. What it covers:
+-- - `Int64`, `Bool` and `nothing`;
+-- - globals;
+-- - calls of the builtins by name (`Builtins.antt`);
+-- - comparison chains;
+-- - `&&` and `||`;
+-- - what `print` and `println` write, as the state's output.
+-- What it doesn't is `Unsupported`, as are floats (#305, #289) and wide integer literals (#293).
+--
+-- An inner node is an application spine, `app (app (head h) a) b`, its head at the bottom. Its
+-- arguments are read by walking down to the head and back up, as left folds: `seq`, `values` and
+-- `chain`. `eval (suc f)` gives `eval f` to them as the function that evaluates a part, so that
+-- nothing here is mutually recursive; the code is, measured by `size`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.ast.specs use Expr, lit, sym, head, app, Lit, int as lit_int, float as lit_float, bool as lit_bool
+from Rattle.base.specs use
+    Value, int, bool, nothing, Outcome, ok, thrown, Exception, undef_var_error, type_error, stack_overflow,
+    unsupported
+from Rattle.syntax.specs.Literal use IntLiteral
+from Rattle.syntax.types use tree-Head as Head, Toplevel, Block, Call, Comparison, Token as HeadToken
+from Rattle.lexer.types use Eq, AmpAmp, BarBar
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.specs.Lex use same
+use Rattle.base.specs.Int64 as i
+use Rattle.eval.specs.Builtins as b
+
+-- ---- State
+
+pub record Binding : Type 0 where
+  pub name : List ℕ
+  pub value : Value
+
+-- The globals, in the order they were first set, and the output so far.
+pub record State : Type 0 where
+  pub globals : List Binding
+  pub out : List ℕ
+
+abbrev pub lookup : List ℕ → List Binding → Option Value
+lookup n [] = none
+lookup n (g ∷ rest) = cond (same (Binding.name g) n) (some (Binding.value g)) (lookup n rest)
+
+-- A global set: its binding's value replaced, or a new binding at the end.
+abbrev pub bind : List ℕ → Value → List Binding → List Binding
+bind n v [] = record { name = n; value = v } ∷ []
+bind n v (g ∷ rest) =
+  cond (same (Binding.name g) n) (record { name = Binding.name g; value = v } ∷ rest) (g ∷ bind n v rest)
+
+abbrev pub set_global : List ℕ → Value → State → State
+set_global n v s = record { globals = bind n v (State.globals s); out = State.out s }
+
+abbrev pub emit : State → List ℕ → State
+emit s bs = record { globals = State.globals s; out = State.out s ++ bs }
+
+-- A name's value: a global's; Base's `nothing`; a builtin, as a value, isn't supported; any other is
+-- `UndefVarError`.
+abbrev pub read_var : List ℕ → State → Outcome
+read_var n s = elim (lookup n (State.globals s)) [
+  | some v ↦ ok v
+  | none ↦ cond (same n (bytes "nothing")) (ok nothing)
+      (cond (eqb (b.op_of n) 0) (thrown (undef_var_error n)) (thrown unsupported))
+]
+
+-- ---- Literals
+
+-- An integer literal: a decimal one that an `Int64` holds (`-9223372036854775808` does); any other,
+-- floats among them, isn't supported yet (#293, #305).
+abbrev pub lit_value : Lit → Outcome
+lit_value (lit_int neg l) =
+  cond (eqb (IntLiteral.base l) 10 && cond neg (leb (IntLiteral.value l) (2 ^ 63)) (ltb (IntLiteral.value l) (2 ^ 63)))
+    (ok (int (cond neg (i.neg (IntLiteral.value l)) (IntLiteral.value l)))) (thrown unsupported)
+lit_value (lit_float single neg m) = thrown unsupported
+lit_value (lit_bool x) = ok (bool x)
+
+-- ---- Spines
+
+-- The head at the bottom of a spine.
+abbrev pub head_of : Expr → Option Head
+head_of (head h) = some h
+head_of (app f a) = head_of f
+head_of (lit l) = none
+head_of (sym n) = none
+
+-- A call's callee: the name that is its first argument.
+abbrev pub callee : Expr → Option (List ℕ)
+callee (app (head h) (sym n)) = some n
+callee (app (app f c) a) = callee (app f c)
+callee other = none
+
+-- Statements, in order: the last one's outcome, `nothing` for none, or the first exception.
+abbrev pub seq : (Expr → State → Outcome × State) → Expr → State → Outcome × State
+seq ev (app f a) s = let r = seq ev f s in elim r.0 [ | ok v ↦ ev a r.1 | thrown e ↦ (thrown e, r.1) ]
+seq ev other s = (ok nothing, s)
+
+-- A call's argument values, in order, or the first exception.
+pub data Got : Type 0 where
+  got : List Value → Got
+  threw : Exception → Got
+
+abbrev pub values : (Expr → State → Outcome × State) → Expr → State → Got × State
+values ev (app (head h) c) s = (got [], s)
+values ev (app (app f c) a) s =
+  let r = values ev (app f c) s in
+  elim r.0 [
+    | got vs ↦ let q = ev a r.1 in elim q.0 [ | ok v ↦ (got (vs ++ (v ∷ [])), q.1) | thrown e ↦ (threw e, q.1) ]
+    | threw e ↦ (threw e, r.1)
+  ]
+values ev other s = (got [], s)
+
+-- `f(a, ...)` of a builtin by its name, with what it prints.
+abbrev pub call : (Expr → State → Outcome × State) → Expr → State → Outcome × State
+call ev e s = elim (callee e) [
+  | none ↦ (thrown unsupported, s)
+  | some n ↦ let r = values ev e s in elim r.0 [
+      | got vs ↦ (b.call n vs, emit r.1 (b.printed n vs))
+      | threw x ↦ (thrown x, r.1)
+    ]
+]
+
+-- Where a chain `a < b <= c` has got to after its first comparison: a value waiting for its
+-- operator, a value and an operator waiting for the right side, or decided (false, or an exception).
+pub data Chain : Type 0 where
+  left : Value → Chain
+  pending : Value → List ℕ → Chain
+  stopped : Outcome → Chain
+
+-- A comparison's result: true goes on, false stops, any other value is a `TypeError`.
+abbrev pub compared : Value → Outcome → Chain
+compared w (ok (bool true)) = left w
+compared w (ok (bool false)) = stopped (ok (bool false))
+compared w (ok other) = stopped (thrown type_error)
+compared w (thrown e) = stopped (thrown e)
+
+-- One comparison, `v op w`, with what it prints.
+abbrev pub test : Value → List ℕ → Value → State → Chain × State
+test v op w s = (compared w (b.call op (v ∷ w ∷ [])), emit s (b.printed op (v ∷ w ∷ [])))
+
+-- Whether an expression is an atom (a literal or a name), which Julia's lowering doesn't move.
+abbrev pub is_atom : Expr → Bool
+is_atom (lit l) = true
+is_atom (sym n) = true
+is_atom other = false
+
+-- Whether a spine holds just a head and two arguments: a chain's first operand and operator.
+abbrev pub opens : Expr → Bool
+opens (app (app (head h) a) c) = true
+opens other = false
+
+-- A chain's first comparison, `a op b`. Julia's lowering (`expand-compare-chain`) evaluates `b`
+-- first, into a temporary, unless it is an atom: `f() < g() < h()` calls `g`, then `f`.
+abbrev pub first : (Expr → State → Outcome × State) → Expr → Expr → State → Chain × State
+first ev (app (app (head h) a) (sym op)) y s =
+  cond (is_atom y)
+    (let r = ev a s in elim r.0 [
+      | ok v ↦ let q = ev y r.1 in elim q.0 [ | ok w ↦ test v op w q.1 | thrown e ↦ (stopped (thrown e), q.1) ]
+      | thrown e ↦ (stopped (thrown e), r.1)
+    ])
+    (let q = ev y s in elim q.0 [
+      | ok w ↦ let r = ev a q.1 in elim r.0 [ | ok v ↦ test v op w r.1 | thrown e ↦ (stopped (thrown e), r.1) ]
+      | thrown e ↦ (stopped (thrown e), q.1)
+    ])
+first ev other y s = (stopped (thrown unsupported), s)
+
+-- One more argument of a chain, after its first comparison.
+abbrev pub link : (Expr → State → Outcome × State) → Chain → Expr → State → Chain × State
+link ev (left v) (sym op) s = (pending v op, s)
+link ev (left v) other s = (stopped (thrown unsupported), s)
+link ev (pending v op) a s =
+  let r = ev a s in elim r.0 [ | ok w ↦ test v op w r.1 | thrown e ↦ (stopped (thrown e), r.1) ]
+link ev (stopped o) a s = (stopped o, s)
+
+abbrev pub chain : (Expr → State → Outcome × State) → Expr → State → Chain × State
+chain ev (app g y) s = cond (opens g) (first ev g y s) (let r = chain ev g s in link ev r.0 y r.1)
+chain ev other s = (stopped (thrown unsupported), s)
+
+-- A chain's outcome: true when every comparison held.
+abbrev pub finish : Chain → Outcome
+finish (left v) = ok (bool true)
+finish (stopped o) = o
+finish other = thrown unsupported
+
+-- `x = e`: the value of `e`, which the global `x` takes.
+abbrev pub assign : (Expr → State → Outcome × State) → Expr → State → Outcome × State
+assign ev (app (app (head h) (sym n)) x) s =
+  let r = ev x s in elim r.0 [ | ok v ↦ (ok v, set_global n v r.1) | thrown e ↦ (thrown e, r.1) ]
+assign ev other s = (thrown unsupported, s)
+
+-- `a && b` and `a || b`: the left a `Bool`, or `TypeError`; the right only if the left doesn't decide,
+-- and then as it is.
+abbrev pub short : Bool → (Expr → State → Outcome × State) → Expr → State → Outcome × State
+short is_and ev (app (app (head h) x) y) s =
+  let r = ev x s in
+  elim r.0 [
+    | ok (bool c) ↦ cond c (cond is_and (ev y r.1) (ok (bool true), r.1)) (cond is_and (ok (bool false), r.1) (ev y r.1))
+    | ok other ↦ (thrown type_error, r.1)
+    | thrown e ↦ (thrown e, r.1)
+  ]
+short is_and ev other s = (thrown unsupported, s)
+
+-- An inner node, by its head.
+abbrev pub node : (Expr → State → Outcome × State) → Head → Expr → State → Outcome × State
+node ev h e s =
+  cond (same_head h Toplevel || same_head h Block) (seq ev e s) (
+  cond (same_head h Call) (call ev e s) (
+  cond (same_head h Comparison) (let r = chain ev e s in (finish r.0, r.1)) (
+  cond (same_head h (HeadToken Eq)) (assign ev e s) (
+  cond (same_head h (HeadToken AmpAmp)) (short true ev e s) (
+  cond (same_head h (HeadToken BarBar)) (short false ev e s) (thrown unsupported, s))))))
+
+-- Evaluating with `fuel` levels of nesting left; none left is `StackOverflowError`. A bare head is a
+-- node with no arguments: `(toplevel)` of an empty program, `(block)` of `begin end`.
+abbrev pub eval : ℕ → Expr → State → Outcome × State
+eval zero e s = (thrown stack_overflow, s)
+eval (suc f) (lit l) s = (lit_value l, s)
+eval (suc f) (sym n) s = (read_var n s, s)
+eval (suc f) (head h) s = node (eval f) h (head h) s
+eval (suc f) (app g a) s = elim (head_of g) [ | none ↦ (thrown unsupported, s) | some h ↦ node (eval f) h (app g a) s ]
+
+-- A program: its outcome and its output, from no globals.
+abbrev pub run : ℕ → Expr → Outcome × List ℕ
+run fuel e = let r = eval fuel e (record { globals = []; out = [] }) in (r.0, State.out r.1)

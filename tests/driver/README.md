@@ -17,6 +17,8 @@ its round trips, such as hex to limbs and back, as `check` properties.
 | `words(line)` | each word's `(start, end)`, split at spaces (only `' '`, not tabs) |
 | `hex_limbs(text)` | the number in hex, as limbs; digits in either case, and any other byte reads as 0 |
 | `hex_word(text)` | the lowest limb of `hex_limbs(text)`, or 0 for empty text |
+| `hex_text(hex)` | the bytes of a number in hex, the most significant first: how difftest writes a text, `0` for the empty one |
+| `put_hex_bytes(out, bytes)` | appends each byte as two lowercase hex digits |
 | `put_hex_limbs(out, limbs)` | appends lowercase hex with no leading zeros, and `0` for zero |
 | `put_number(out, n)` | appends `n` in decimal |
 
