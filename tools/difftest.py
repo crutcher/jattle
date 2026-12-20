@@ -194,6 +194,7 @@ CRATES = {
             "ldexp": ["int", "precision", "bfexp", "precision", "bfmode"],
             "add": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
             "sub": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+            "div": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
         },
     },
     "bigint": {
