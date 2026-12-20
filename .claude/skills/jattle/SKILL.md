@@ -82,7 +82,8 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 
 ## Workflow
 
-- Issues are the plan; recheck open issues periodically. Decisions for the maintainer go on issues
+- Issues are the plan. Start at the pinned entry issue, #246: the plan's epics, the process, and how
+  to re-enter. File each new issue under the epic it serves. Recheck open issues periodically. Decisions for the maintainer go on issues
   with the `decision` label. Before each new cycle, check those issues for the maintainer's answers
   (`gh issue list --label decision --json number,comments`), and act on any answer at once.
 - More than one step: a stack (`gh stack init`, `submit --auto --open`, `merge TOP --squash --yes`).
