@@ -290,29 +290,79 @@ def gen_char_text(c):
 
 
 def gen_invalid_text(c):
-    """One invalid character's bytes, as an ErrorInvalidUTF8 token holds them (JuliaSyntax makes each
-    its own token): a continuation byte without a lead, `F8` to `FF`, a lead cut short, an overlong
-    form, a surrogate, or a code point past U+10FFFF. The continuation bytes are drawn at random."""
+    """An ErrorInvalidUTF8 token's text: one invalid character, or, as a string's text can be, several
+    characters with at least one invalid among them, and the ones `escape_string` treats apart (quotes,
+    `$`, `\\`, control characters, NUL before an octal digit, a hex digit after an unprintable
+    character, printable and unprintable Unicode)."""
+    out = bytearray(gen_one_invalid(c))
+    for _ in range(c.draw(5) if c.draw(1) else 0):
+        k = c.draw(2)
+        if k == 0:
+            piece = gen_one_invalid(c)
+        elif k == 1:
+            piece = [b'"', b"$", b"\\", b"\x00", b"0", b"7", b"a", b"F", b"g", b" ", b"\t", b"\n", b"\x1b", b"\x7f", b"\x01"][c.draw(14)]
+        else:
+            piece = ["\u00e9", "\u0085", "\u200b", "\U000e0001", "\u2200", "\U0001f600", "\u00a0"][c.draw(6)].encode()
+        # Before or after; never a NUL first, which the number that carries the text would lose.
+        out = bytearray(piece) + out if c.draw(1) and piece[0] != 0 else out + piece
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_one_invalid(c):
+    """One invalid character's bytes: a continuation byte without a lead, `F8` to `FF`, a lead cut
+    short, an overlong form, a surrogate, or a code point past U+10FFFF, continuation bytes at random."""
 
     def cont(lo=0x80, hi=0xbf):
         return bytes([lo + c.draw(hi - lo)])
 
     k = c.draw(6)
     if k == 0:
-        return int.from_bytes(cont(), "big")
+        return cont()
     if k == 1:
-        return 0xf8 + c.draw(7)
+        return bytes([0xf8 + c.draw(7)])
     if k == 2:
         lead = [0xc2 + c.draw(0xdf - 0xc2), 0xe1 + c.draw(0xec - 0xe1), 0xf1 + c.draw(2)][c.draw(2)]
         need = 1 if lead < 0xe0 else 2 if lead < 0xf0 else 3
-        return int.from_bytes(bytes([lead]) + b"".join(cont() for _ in range(c.draw(need - 1))), "big")
+        return bytes([lead]) + b"".join(cont() for _ in range(c.draw(need - 1)))
     if k == 3:
         form = [b"\xc0" + cont(), b"\xc1" + cont(), b"\xe0" + cont(0x80, 0x9f) + cont(), b"\xf0" + cont(0x80, 0x8f) + cont() + cont()]
-        return int.from_bytes(form[c.draw(3)], "big")
+        return form[c.draw(3)]
     if k == 4:
-        return int.from_bytes(b"\xed" + cont(0xa0, 0xbf) + cont(), "big")
+        return b"\xed" + cont(0xa0, 0xbf) + cont()
     lead = [0xf4, 0xf5, 0xf6, 0xf7][c.draw(3)]
-    return int.from_bytes(bytes([lead]) + (cont(0x90, 0xbf) if lead == 0xf4 else cont()) + cont() + cont(), "big")
+    return bytes([lead]) + (cont(0x90, 0xbf) if lead == 0xf4 else cont()) + cont() + cont()
+
+
+def gen_source_text(c):
+    """A few lines of Julia dense with what validate_tokens checks: strings and characters with
+    escapes (good and bad, and characters of several), float literals at the range edges, and error
+    tokens (invisible and unknown characters, invalid UTF-8, `**`, `1.+2`, a hex float without `p`, an
+    unterminated comment), among names, calls and assignments."""
+
+    def text(n):
+        return n.to_bytes((n.bit_length() + 7) // 8, "big")
+
+    def item():
+        k = c.draw(9)
+        if k == 0:
+            return b'"' + text(gen_escape_text(c)) + b'"'
+        if k == 1:
+            body = [b"a", b"\\n", b"\\x41", b"\\u2200", b"\\q", b"ab", b"\\777", "\u00e9".encode(), b"\\U110000", b""][c.draw(9)]
+            return b"'" + body + b"'"
+        if k == 2:
+            return text(gen_float_literal(c))
+        if k == 3:
+            return ["\u200b".encode(), "\u00a0".encode(), b"\xff", b"\xed\xa0\x80", b"\xf5\x80\x80\x80", "\u2603".encode(), b"\x80"][c.draw(6)]
+        if k == 4:
+            return [b"x**y", b"1.+2", b"0x1.8", b"2.x", b"#= open", b"x = 1", b"f(x, 2)", b"[1, 2]"][c.draw(7)]
+        return [b"x", b"y", b"f(", b")", b"+", b"=", b"1", b"begin", b"end"][c.draw(8)]
+
+    out = bytearray()
+    for i in range(1 + c.draw(5)):
+        if i:
+            out += [b" ", b"\n", b"; ", b", "][c.draw(3)]
+        out += item()
+    return int.from_bytes(bytes(out), "big")
 
 
 def gen_bfexp(c):
@@ -341,7 +391,8 @@ def gen_int(c):
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
-              "chartext": gen_char_text, "invalidtext": gen_invalid_text}
+              "chartext": gen_char_text, "invalidtext": gen_invalid_text,
+              "source": gen_source_text}
 
 
 def size(n):
@@ -383,6 +434,7 @@ CRATES = {
             "unescape": ["esctext"],
             "reprchar": ["chartext"],
             "reprinvalid": ["invalidtext"],
+            "validate": ["source"],
         },
     },
     "bigint": {

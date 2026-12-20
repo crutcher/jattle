@@ -20,6 +20,8 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
     answer is `validate::float_check`'s, with a Float32 for `Float32`.
   - `unescape t`: `escapes::unescape` of all of `t`.
   - `reprchar t`, `reprinvalid t`: `messages::repr_char` and `messages::repr_invalid` of `t`.
+  - `validate t`: `t` lexed (`lexer::tokenize`), parsed (`parser::parse_all`) and validated
+    (`validate::validate_tokens`).
 - **Output:** one line for each operation, and `unknown` for an operation it doesn't know.
   - `float`: `none`, or the diagnostic as `warning MESSAGE` or `error MESSAGE`. `notfloat` when the
     text isn't one float literal.
@@ -27,6 +29,8 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
     then each diagnostic as `first,last,message;`, counting bytes from 1 and `last` inclusive, as
     JuliaSyntax does.
   - `reprchar`, `reprinvalid`: the bytes of the `repr`, in hex.
+  - `validate`: each diagnostic, in order, as `first,last,warning|error,message;`, counting bytes
+    from 1, or `-` for none.
 - **A line of fewer than two words gives no output line,** so the answers no longer line up with the
   input; `difftest.py` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.

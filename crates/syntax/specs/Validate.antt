@@ -111,17 +111,10 @@ abbrev pub unescape_range : List ℕ → ℕ → ℕ → Unescaped
 unescape_range src i e = unescape (e - i) src i e (record { out = []; diagnostics = []; error = false })
 
 -- How many bytes Julia's `read(io, Char)` takes from these: the lead byte, and as many continuation
--- bytes after it as its leading ones allow.
+-- bytes after it as its leading ones allow, which is `decode`'s width.
 abbrev pub read_char : List ℕ → ℕ
 read_char [] = 0
-read_char (b ∷ rest) =
-    let more = cond (leb 192 b && ltb b 224) 1 (cond (leb 224 b && ltb b 240) 2 (cond (leb 240 b && ltb b 248) 3 0)) in
-    suc (continuations more rest)
-  where
-    continuations : ℕ → List ℕ → ℕ
-    continuations zero rest = 0
-    continuations (suc m) [] = 0
-    continuations (suc m) (c ∷ more) = cond (leb 128 c && ltb c 192) (suc (continuations m more)) 0
+read_char (b ∷ rest) = (decode b rest).width
 
 -- ---- `repr`, for messages
 
@@ -183,13 +176,53 @@ repr_char (b ∷ rest) =
                    ([ 39 ] ++ point_escape d.point ++ [ 39 ])
       ])
 
--- Julia's `repr` of an invalid character's bytes, as an ErrorInvalidUTF8 token holds them: by its
--- code point if `shown_by_point`, else each byte as `\x` and two digits.
+-- The letter of a control character from `\a` (7) to `\r` (13): `abtnvfr`.
+abbrev pub control_letter : ℕ → ℕ
+control_letter b =
+    cond (eqb b 7) 97 (cond (eqb b 8) 98 (cond (eqb b 9) 116 (cond (eqb b 10) 110 (cond (eqb b 11) 118
+      (cond (eqb b 12) 102 114)))))
+
+-- Whether what follows starts with a hexadecimal digit, so that `\u` and `\U` write all their digits.
+abbrev pub full_hex : List ℕ → Bool
+full_hex [] = false
+full_hex (c ∷ more) = elim (hex_value c) [ | none ↦ false | some v ↦ true ]
+
+-- Whether what follows starts with an octal digit, so that a NUL is written `\x00`, not `\0`.
+abbrev pub octal_next : List ℕ → Bool
+octal_next [] = false
+octal_next (c ∷ more) = leb 48 c && leb c 55
+
+-- One character of a string, as Julia's `escape_string(io, s, ('"', '$'))` writes it, from its first
+-- byte `b` and the bytes after it. `after` is what follows the character.
+abbrev pub escape_char : ℕ → List ℕ → List ℕ
+escape_char b rest =
+    let d = decode b rest in
+    let after = drop (d.width - 1) rest in
+    cond (ltb b 128)
+      (cond (eqb b 34 || eqb b 36) [ 92, b ]
+      (cond (eqb b 0) (cond (octal_next after) (hex_byte 0) [ 92, 48 ])
+      (cond (eqb b 27) [ 92, 101 ]
+      (cond (eqb b 92) [ 92, 92 ]
+      (cond (leb 7 b && leb b 13) [ 92, control_letter b ]
+      (cond (leb 32 b && ltb b 127) [ b ] (hex_byte b)))))))
+      (cond (d.valid || shown_by_point b rest)
+         (cond (is_print d.point) (take d.width (b ∷ rest))
+            (cond (leb d.point 65535) ([ 92, 117 ] ++ hex_of (cond (full_hex after) 4 2) d.point)
+               ([ 92, 85 ] ++ hex_of (cond (full_hex after) 8 4) d.point)))
+         (hex_escapes (take d.width (b ∷ rest))))
+
+-- Each character of the bytes, escaped (`escape_char`), with `f` as fuel.
+abbrev pub escape_chars : ℕ → List ℕ → List ℕ
+escape_chars zero bs = []
+escape_chars (suc f) [] = []
+escape_chars (suc f) (b ∷ rest) = escape_char b rest ++ escape_chars f (drop ((decode b rest).width - 1) rest)
+
+-- Julia's `repr` of an ErrorInvalidUTF8 token's text, a string with some invalid character in it
+-- (`print_quoted`): each character escaped, between quotes. A malformed or overlong character comes
+-- out as its bytes, `\x` and two digits each; a surrogate or a code point past U+10FFFF by its code
+-- point.
 abbrev pub repr_invalid : List ℕ → List ℕ
-repr_invalid [] = [ 34, 34 ]
-repr_invalid (b ∷ rest) =
-    cond (shown_by_point b rest) ([ 34 ] ++ point_escape (decode b rest).point ++ [ 34 ])
-      ([ 34 ] ++ hex_escapes (b ∷ rest) ++ [ 34 ])
+repr_invalid bs = [ 34 ] ++ escape_chars (length bs) bs ++ [ 34 ]
 
 -- The message of an error token (`_token_error_descriptions`), from its bytes.
 abbrev pub token_error : Kind → List ℕ → Option (List ℕ)
@@ -305,53 +338,68 @@ float_check single text =
 
 -- ---- The pass
 
+abbrev pub is_tombstone : Head → Bool
+is_tombstone Tombstone = true
+is_tombstone other = false
+
+-- A token head's kind, or EndMarker for any other head.
+abbrev pub kind_of : Head → Kind
+kind_of (HeadToken k) = k
+kind_of other = EndMarker
+
+-- Whether `check` looks at a node: a leaf that isn't a tombstone.
+abbrev pub checked : Node → Bool
+checked n = n.leaf && not (is_tombstone n.head)
+
+-- A checked leaf from `at`, with the bytes `text`: the node as it stays, or as an error, and the
+-- diagnostics it gives, the latest first.
+abbrev pub leaf_check : List ℕ → Node → ℕ → Node × List Diagnostic
+leaf_check src n at =
+    let e = at + n.span in
+    let text = take n.span (drop at src) in
+    let k = kind_of n.head in
+    let error_node = λ (h : Head). record n { head = h; flags = 0 } in
+    cond (same k Float || same k Float32)
+      (elim (float_check (same k Float32) text) [
+        | none ↦ (n, [])
+        | some w ↦ cond w.0 (n, [ diagnostic at e true w.1 ]) (error_node ErrorNumericOverflow, [ diagnostic at e false w.1 ])
+      ])
+    (cond (same k Char)
+      (let u = unescape_range src at e in
+       cond u.error (error_node ErrorInvalidEscapeSequence, u.diagnostics)
+         (cond (eqb (read_char u.out) (length u.out)) (n, [])
+            (error_node ErrorOverLongCharacter, [ diagnostic at e false (bytes "character literal contains multiple characters") ])))
+    (cond (same k String && not (eqb (n.flags / 512 % 2) 1))
+      (let u = unescape_range src at e in
+       cond u.error (error_node ErrorInvalidEscapeSequence, u.diagnostics) (n, []))
+      (elim (token_error k text) [
+        | none ↦ (n, [])
+        | some message ↦ (n, [ diagnostic at e false message ])
+      ])))
+
 -- Checks the leaves, in order: the source, the nodes in postorder still to check, the first byte of
--- the next leaf, and the nodes and diagnostics so far.
+-- the next leaf, and the nodes and diagnostics so far, both the latest first.
 abbrev pub check : List ℕ → List Node → ℕ → List Node → List Diagnostic → List Node × List Diagnostic
 check src [] at done ds = (reverse done, ds)
 check src (n ∷ rest) at done ds =
-    cond (not n.leaf || is_tombstone n.head) (check src rest at (n ∷ done) ds)
-      (let e = at + n.span in
-       let text = take n.span (drop at src) in
-       let k = kind_of n.head in
-       let error_node = λ (h : Head). record n { head = h; flags = 0 } in
-       cond (same k Float || same k Float32)
-         (elim (float_check (same k Float32) text) [
-           | none ↦ check src rest e (n ∷ done) ds
-           | some w ↦ cond w.0 (check src rest e (n ∷ done) (diagnostic at e true w.1 ∷ ds))
-                        (check src rest e (error_node ErrorNumericOverflow ∷ done) (diagnostic at e false w.1 ∷ ds))
-         ])
-       (cond (same k Char)
-         (let u = unescape_range src at e in
-          cond u.error (check src rest e (error_node ErrorInvalidEscapeSequence ∷ done) (u.diagnostics ++ ds))
-            (cond (eqb (read_char u.out) (length u.out)) (check src rest e (n ∷ done) ds)
-               (check src rest e (error_node ErrorOverLongCharacter ∷ done)
-                  (diagnostic at e false (bytes "character literal contains multiple characters") ∷ ds))))
-       (cond (same k String && not (eqb (n.flags / 512 % 2) 1))
-         (let u = unescape_range src at e in
-          cond u.error (check src rest e (error_node ErrorInvalidEscapeSequence ∷ done) (u.diagnostics ++ ds))
-            (check src rest e (n ∷ done) ds))
-         (elim (token_error k text) [
-           | none ↦ check src rest e (n ∷ done) ds
-           | some message ↦ check src rest e (n ∷ done) (diagnostic at e false message ∷ ds)
-         ]))))
-  where
-    is_tombstone : Head → Bool
-    is_tombstone Tombstone = true
-    is_tombstone other = false
-    kind_of : Head → Kind
-    kind_of (HeadToken k) = k
-    kind_of other = EndMarker
+    cond (not (checked n)) (check src rest at (n ∷ done) ds)
+      (let r = leaf_check src n at in check src rest (at + n.span) (r.0 ∷ done) (r.1 ++ ds))
+
+-- How many bytes the checked leaves take: where `check` ends.
+abbrev pub checked_span : List Node → ℕ
+checked_span [] = 0
+checked_span (n ∷ rest) = cond (checked n) n.span 0 + checked_span rest
+
+-- `d` among diagnostics sorted by their first byte: `d` came before all of them, so it goes before
+-- those with its first byte.
+abbrev pub insert_last : Diagnostic → List Diagnostic → List Diagnostic
+insert_last d [] = d ∷ []
+insert_last d (x ∷ more) = cond (leb d.first x.first) (d ∷ x ∷ more) (x ∷ insert_last d more)
 
 -- A stable sort of diagnostics by their first byte.
 abbrev pub sort_by_first : List Diagnostic → List Diagnostic
 sort_by_first [] = []
 sort_by_first (d ∷ rest) = insert_last d (sort_by_first rest)
-  where
-    -- `d` came before everything in the sorted rest, so it goes before those with its first byte.
-    insert_last : Diagnostic → List Diagnostic → List Diagnostic
-    insert_last d [] = d ∷ []
-    insert_last d (x ∷ more) = cond (leb d.first x.first) (d ∷ x ∷ more) (x ∷ insert_last d more)
 
 -- `validate_tokens`: the nodes, in postorder, and the diagnostics, in order.
 abbrev pub validate : Stream → List Node × List Diagnostic

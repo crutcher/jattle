@@ -15,6 +15,12 @@ const OPS = Dict(
         JS.parse!(ps; rule = :atom)
         isempty(ps.diagnostics) ? :none : join(("$(d.level) $(d.message)" for d in ps.diagnostics), "; ")
     end,
+    # t parsed whole, and each diagnostic, in order, as `first,last,level,message;`, or `-`.
+    "validate" => t -> begin
+        ps = JS.ParseStream(text_of(t))
+        JS.parse!(ps; rule = :all)
+        isempty(ps.diagnostics) ? "-" : join(("$(d.first_byte),$(d.last_byte),$(d.level),$(d.message);" for d in ps.diagnostics))
+    end,
     # repr of t's first character, and of t as a string of invalid bytes, as bytes in hex.
     "reprchar" => t -> bytes2hex(codeunits(repr(String(text_of(t))[1]))),
     "reprinvalid" => t -> bytes2hex(codeunits(repr(String(text_of(t))))),

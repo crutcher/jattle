@@ -33,6 +33,11 @@ belongs to.
   proved equal to a spec that stripped U+2028 and U+2029, which Julia's `isspace` keeps (they are
   Zl and Zp, not Zs); only the comparison with Julia found it. Write a spec's edge cases into
   difftest's edges, not only its generators.
+- **Write each spec function's difftest when the spec is written, not when the code is.**
+  `validate_tokens`' spec was compared with Julia only through `spec_parse.py`, by hand, on the
+  corpus, which has none of its edges. Its difftest, written with the code, found four bugs at
+  once: the underflow tie, zero's overflow, invalid characters shown by code point, and an
+  invalid-UTF-8 token holding a whole string's text.
 - **A planted bug that survives may be a spec bug.** Swapping `||` for `&&` in the float underflow
   check survived because the spec's two tests were the same bound (`v ≥ 2^-1075` written twice).
   So the spec missed the tie at `2^-1075`, which rounds to even, to zero, and which Julia warns on
