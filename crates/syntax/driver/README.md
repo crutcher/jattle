@@ -20,6 +20,8 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
     answer is `validate::float_check`'s, with a Float32 for `Float32`.
   - `unescape t`: `escapes::unescape` of all of `t`.
   - `reprchar t`, `reprinvalid t`: `messages::repr_char` and `messages::repr_invalid` of `t`.
+  - `int t`: `literal::int_literal` of `t`, if it is one integer literal.
+  - `scaled t`: `literal::scaled` of `t`, if it is one float literal.
   - `validate t`: `t` lexed (`lexer::tokenize`), parsed (`parser::parse_all`) and validated
     (`validate::validate_tokens`).
 - **Output:** one line for each operation, and `unknown` for an operation it doesn't know.
@@ -29,6 +31,9 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
     then each diagnostic as `first,last,message;`, counting bytes from 1 and `last` inclusive, as
     JuliaSyntax does.
   - `reprchar`, `reprinvalid`: the bytes of the `repr`, in hex.
+  - `int`: the value in hex, the base, and how many digits, or `notint`.
+  - `scaled`: the exact value as a reduced fraction `n/d`, both in hex, or `notfloat`. The oracle
+    computes it from the text as a `Rational{BigInt}`, apart from the spec.
   - `validate`: each diagnostic, in order, as `first,last,warning|error,message;`, counting bytes
     from 1, or `-` for none.
 - **A line of fewer than two words gives no output line,** so the answers no longer line up with the

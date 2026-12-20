@@ -365,6 +365,21 @@ def gen_source_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_int_literal(c):
+    """An integer literal: decimal, or `0x`, `0b` or `0o` and digits, with `_` between some and leading
+    zeros, short or past 128 bits."""
+    prefix, digits = [(b"", b"0123456789"), (b"0x", b"0123456789abcdefABCDEF"), (b"0b", b"01"), (b"0o", b"01234567")][c.draw(3)]
+    out = bytearray(prefix)
+    n = 1 + (c.draw(5) if c.draw(1) else c.draw(45))
+    for i in range(n):
+        if i and c.draw(7) == 0:
+            out += b"_"
+        out.append(digits[c.draw(len(digits) - 1)])
+    if out[0] == 48 and not prefix and len(out) > 1 and c.draw(1):
+        out[0] = 49
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -392,7 +407,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text}
+              "source": gen_source_text, "intlit": gen_int_literal}
 
 
 def size(n):
@@ -435,6 +450,8 @@ CRATES = {
             "reprchar": ["chartext"],
             "reprinvalid": ["invalidtext"],
             "validate": ["source"],
+            "int": ["intlit"],
+            "scaled": ["floatlit"],
         },
     },
     "bigint": {

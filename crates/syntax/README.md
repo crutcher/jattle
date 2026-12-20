@@ -59,7 +59,8 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 - **Float literals and escapes against Julia:** [`tools/difftest.py`](../../tools/difftest.py) `syntax`
   runs `validate::float_check` through [`driver`](driver) on literals biased to the edges of
   Float64's and Float32's ranges, `escapes::unescape` on texts dense with escapes, and
-  `messages::repr_char` and `repr_invalid` on good and bad characters, and the whole pass
+  `messages::repr_char` and `repr_invalid` on good and bad characters, literal values
+  (`literal::int_literal` and `scaled`, #273), and the whole pass
   (`validate`: lexed, parsed and validated) on texts dense with what it checks, and compares
   each answer with JuliaSyntax's
   ([`tools/difftest/syntax.jl`](../../tools/difftest/syntax.jl)). Its regressions
