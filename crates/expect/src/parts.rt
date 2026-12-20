@@ -1,0 +1,160 @@
+//! Parts of a value: tuples of matchers, and `field`.
+//!
+//! A pair or a triple of matchers is a matcher of a pair or a triple of values, part by part:
+//! `(eq(1), anything())` matches `(1, x)` for any `x`. Its spec is the `&&` of the parts' specs,
+//! and a failure explains the first part that doesn't match, by its place (`[0]`, `[1]`, `[2]`).
+//!
+//! `field(TokenKind, eq(Kind::Comma))` matches a value whose part, as the `Part` impl `TokenKind`
+//! reads it, matches. The impl's ghost member `get` says which part, so the spec is the inner
+//! matcher's spec of that part. A failure names the part. README.md has the impl to copy.
+//!
+//! There is no `field!` macro: a macro can't write a field's name into ghost text, since Rattle
+//! takes only numbers, `true`, `false` and paths there.
+
+use crate::{Matcher, Show};
+use testkit::Text;
+
+/// Writes "whose [i] is x, " and `m`'s explanation of `x`, if `m` doesn't match `x`, and gives
+/// whether it wrote.
+fn explain_part<T: Show, M: Matcher<T>>(m: &M, i: u64, x: &T, out: &mut Text) -> bool {
+    if m.matches(x) {
+        return false;
+    }
+    out.push(b"whose [");
+    out.push_decimal(i);
+    out.push(b"] is ");
+    x.show(out);
+    out.push(b", ");
+    m.explain(x, out);
+    true
+}
+
+/// Writes "[i] that " and `m`'s description.
+fn describe_part<T, M: Matcher<T>>(m: &M, i: u64, positive: bool, out: &mut Text) {
+    out.push_byte(b'[');
+    out.push_decimal(i);
+    out.push(b"] that ");
+    m.describe(positive, out);
+}
+
+impl<A: Show, B: Show, MA: Matcher<A>, MB: Matcher<B>> Matcher<(A, B)> for (MA, MB) {
+    ghost spec = { λ m a. MA-Matcher.spec m.0 a.0 && MB-Matcher.spec m.1 a.1 };
+
+    fn matches(&self, actual: &(A, B)) -> bool {
+        self.0.matches(&actual.0) && self.1.matches(&actual.1)
+    }
+
+    /// "has [0] that is a, and [1] that is b", or "has [0] that isn't a, or [1] that isn't b".
+    fn describe(&self, positive: bool, out: &mut Text) {
+        let joiner: &[u8] = if positive { b", and " } else { b", or " };
+        out.push(b"has ");
+        describe_part(&self.0, 0, positive, out);
+        out.push(joiner);
+        describe_part(&self.1, 1, positive, out);
+    }
+
+    fn explain(&self, actual: &(A, B), out: &mut Text) {
+        if explain_part(&self.0, 0, &actual.0, out) || explain_part(&self.1, 1, &actual.1, out) {
+            return;
+        }
+        out.push(b"whose parts all match");
+    }
+}
+
+impl<A: Show, B: Show, C: Show, MA: Matcher<A>, MB: Matcher<B>, MC: Matcher<C>> Matcher<(A, B, C)>
+    for (MA, MB, MC)
+{
+    ghost spec = { λ m a. MA-Matcher.spec m.0 a.0 && MB-Matcher.spec m.1 a.1 && MC-Matcher.spec m.2 a.2 };
+
+    fn matches(&self, actual: &(A, B, C)) -> bool {
+        self.0.matches(&actual.0) && self.1.matches(&actual.1) && self.2.matches(&actual.2)
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        let joiner: &[u8] = if positive { b", and " } else { b", or " };
+        out.push(b"has ");
+        describe_part(&self.0, 0, positive, out);
+        out.push(joiner);
+        describe_part(&self.1, 1, positive, out);
+        out.push(joiner);
+        describe_part(&self.2, 2, positive, out);
+    }
+
+    fn explain(&self, actual: &(A, B, C), out: &mut Text) {
+        if explain_part(&self.0, 0, &actual.0, out)
+            || explain_part(&self.1, 1, &actual.1, out)
+            || explain_part(&self.2, 2, &actual.2, out)
+        {
+            return;
+        }
+        out.push(b"whose parts all match");
+    }
+}
+
+/// A part of a `T` that a matcher can look at, such as a struct's field. `get` is the part, and
+/// `name` names it in a failure.
+///
+/// ```
+/// #[derive(Clone, Copy)]
+/// struct TokenKind;
+///
+/// impl Part<Token> for TokenKind {
+///     type Of = Kind;
+///     ghost get = { λ _ t. t.kind };
+///     fn get<'a>(&self, whole: &'a Token) -> &'a Kind { &whole.kind }
+///     fn name(&self) -> &'static str { "kind" }
+/// }
+/// ```
+pub trait Part<T> {
+    type Of;
+
+    ghost get: { Self → T → Self-Of };
+
+    fn get<'a>(&self, whole: &'a T) -> &'a Self::Of
+        ensures { result.now ≡ get self.now whole.now };
+
+    /// The part's name, for a failure.
+    fn name(&self) -> &'static str;
+}
+
+/// `field(part, m)`: matches a `T` whose part, as `part` reads it, `m` matches.
+#[derive(Drop)]
+pub struct Field<P, M> {
+    pub part: P,
+    pub inner: M,
+}
+
+pub fn field<P, M>(part: P, inner: M) -> Field<P, M>
+    ensures part { result.part ≡ part }
+    ensures inner { result.inner ≡ inner }
+{
+    Field { part, inner }
+}
+
+impl<T, P: Part<T>, M: Matcher<P::Of>> Matcher<T> for Field<P, M>
+where
+    P::Of: Show,
+{
+    ghost spec = { λ m a. M-Matcher.spec m.inner (P-Part.get m.part a) };
+
+    fn matches(&self, actual: &T) -> bool {
+        self.inner.matches(self.part.get(actual))
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(b"has field ");
+        out.push(self.part.name().as_bytes());
+        out.push(b" that ");
+        self.inner.describe(positive, out);
+    }
+
+    fn explain(&self, actual: &T, out: &mut Text) {
+        let x = self.part.get(actual);
+        out.push(b"whose field ");
+        out.push(self.part.name().as_bytes());
+        out.push(b" is ");
+        x.show(out);
+        out.push(b", ");
+        self.inner.explain(x, out);
+    }
+}

@@ -2,7 +2,8 @@
 //! failure.
 
 use crate::{
-    anything, contains, contains_substring, each, ends_with, eq, ge, gt, has_len, is_empty, le, lt, ne, not,
+    anything, contains, contains_substring, each, ends_with, eq, err, ge, gt, has_len, is_empty, le, lt, ne, none,
+    not, ok, some, field, Part,
     starts_with, Matcher, Recorder, Show, Text,
 };
 use check::{check, falsify, word, Choices, Config, Property};
@@ -583,6 +584,165 @@ fn text_failures_show_the_text() -> u8
     expected.push(b"verify_that!(bytes, not(contains_substring(b\"\\t\")))\n  Expected: doesn't contain b\"\\t\"\n    Actual: b\"a\\tb\",\n      which contains b\"\\t\"\n");
     expected.push_text(&at(c));
     expected.push(b"verify_that!(name, ends_with(b\"lex\"))\n  Expected: ends with b\"lex\"\n    Actual: \"lexer\",\n      which doesn't end with b\"lex\"");
+    says(&mut r, &why, &expected);
+    r.finish()
+}
+
+// ---- Option, Result, tuples and fields
+
+fn learns_some(o: Option<u64>) {
+    if some(eq(3)).matches(&o) {
+        prove! { o ≡ Some 3 };
+    }
+    if none().matches(&o) {
+        prove! { o ≡ None };
+    }
+}
+
+fn learns_ok(r: Result<u64, u8>) {
+    if ok(gt(3)).matches(&r) {
+        prove! { (x : ℕ) → r ≡ Ok x → 3 < x };
+    }
+    if err(eq(7)).matches(&r) {
+        prove! { r ≡ Err 7 };
+    }
+}
+
+fn learns_pair(p: (u64, bool)) {
+    if (lt(3), eq(true)).matches(&p) {
+        prove! { (p.0 < 3) × (p.1 ≡ true) };
+    }
+}
+
+/// A token, as a test of `field`.
+#[derive(Clone, Copy)]
+struct Word {
+    pub kind: u64,
+    pub length: usize,
+}
+
+impl Show for Word {
+    fn show(&self, out: &mut Text) {
+        out.push(b"Word(");
+        self.kind.show(out);
+        out.push(b", ");
+        self.length.show(out);
+        out.push_byte(b')');
+    }
+}
+
+/// `Word`'s `kind`, as a `Part`.
+#[derive(Clone, Copy)]
+struct WordKind;
+
+impl Part<Word> for WordKind {
+    type Of = u64;
+
+    ghost get = { λ _ w. w.kind };
+
+    fn get<'a>(&self, whole: &'a Word) -> &'a u64 {
+        &whole.kind
+    }
+
+    fn name(&self) -> &'static str {
+        "kind"
+    }
+}
+
+/// `Word`'s `length`, as a `Part`.
+#[derive(Clone, Copy)]
+struct WordLength;
+
+impl Part<Word> for WordLength {
+    type Of = usize;
+
+    ghost get = { λ _ w. w.length };
+
+    fn get<'a>(&self, whole: &'a Word) -> &'a usize {
+        &whole.length
+    }
+
+    fn name(&self) -> &'static str {
+        "length"
+    }
+}
+
+fn learns_field(w: Word) {
+    if field(WordKind, eq(3)).matches(&w) {
+        prove! { w.kind ≡ 3 };
+    }
+}
+
+#[test]
+fn proofs_see_through_options_and_fields() {
+    learns_some(Some(3));
+    learns_ok(Ok(4));
+    learns_pair((1, true));
+    learns_field(Word { kind: 3, length: 1 });
+}
+
+#[test]
+#[partial]
+fn matches_options_results_and_parts() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let some3: Option<u64> = Some(3);
+    let nothing: Option<u64> = None;
+    let good: Result<u64, u8> = Ok(4);
+    let bad: Result<u64, u8> = Err(7);
+    expect_that!(&mut r, some3, some(eq(3)));
+    expect_that!(&mut r, some(eq(4)).matches(&some3) || some(anything()).matches(&nothing), eq(false));
+    expect_that!(&mut r, nothing, none());
+    expect_that!(&mut r, none().matches(&some3), eq(false));
+    expect_that!(&mut r, good, ok(eq(4)));
+    expect_that!(&mut r, ok(anything()).matches(&bad) || err(anything()).matches(&good), eq(false));
+    expect_that!(&mut r, bad, err(eq(7)));
+    let pair: (u64, &str) = (1, "a");
+    expect_that!(&mut r, pair, (eq(1), anything()));
+    expect_that!(&mut r, (eq(1), eq("b")).matches(&pair), eq(false));
+    let triple: (u64, u64, u64) = (1, 2, 3);
+    expect_that!(&mut r, triple, (lt(2), eq(2), gt(2)));
+    let words: Vec<Word> = vec![Word { kind: 1, length: 2 }, Word { kind: 5, length: 1 }];
+    expect_that!(&mut r, words, elements_are![field(WordKind, eq(1)), field(WordLength, eq(1))]);
+    // A search's result: a stream and a count, as `check`'s `falsify` gives.
+    let found: Option<(Vec<u64>, u64)> = Some((vec![1000], 7));
+    expect_that!(&mut r, found, some((elements_are![eq(1000)], anything())));
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn option_and_part_failures_say_which() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let mut why = Text::new();
+    let nothing: Option<u64> = None;
+    let some4: Option<u64> = Some(4);
+    let bad: Result<u64, u8> = Err(7);
+    let pair: (u64, bool) = (1, false);
+    let word = Word { kind: 5, length: 1 };
+    let a = line!(); verify_that!(&mut why, nothing, some(eq(3)));
+    let b = line!(); verify_that!(&mut why, some4, some(eq(3)));
+    let c = line!(); verify_that!(&mut why, bad, ok(anything()));
+    let d = line!(); verify_that!(&mut why, pair, (eq(1), eq(true)));
+    let e = line!(); verify_that!(&mut why, word, field(WordKind, eq(1)));
+    let f = line!(); verify_that!(&mut why, some4, none());
+    let mut expected = at(a);
+    expected.push(b"verify_that!(nothing, some(eq(3)))\n  Expected: is Some, with a value that is equal to 3\n    Actual: None,\n      which is None\n");
+    expected.push_text(&at(b));
+    expected.push(b"verify_that!(some4, some(eq(3)))\n  Expected: is Some, with a value that is equal to 3\n    Actual: Some(4),\n      which isn't equal to 3\n");
+    expected.push_text(&at(c));
+    expected.push(b"verify_that!(bad, ok(anything()))\n  Expected: is Ok, with a value that is anything\n    Actual: Err(7),\n      which is Err\n");
+    expected.push_text(&at(d));
+    expected.push(b"verify_that!(pair, (eq(1), eq(true)))\n  Expected: has [0] that is equal to 1, and [1] that is equal to true\n    Actual: (1, false),\n      whose [1] is false, which isn't equal to true\n");
+    expected.push_text(&at(e));
+    expected.push(b"verify_that!(word, field(WordKind, eq(1)))\n  Expected: has field kind that is equal to 1\n    Actual: Word(5, 1),\n      whose field kind is 5, which isn't equal to 1\n");
+    expected.push_text(&at(f));
+    expected.push(b"verify_that!(some4, none())\n  Expected: is None\n    Actual: Some(4),\n      which is Some");
     says(&mut r, &why, &expected);
     r.finish()
 }
