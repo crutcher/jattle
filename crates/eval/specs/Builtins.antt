@@ -9,7 +9,7 @@ from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.base.specs use
-    Value, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, unsupported, identical
+    Value, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
@@ -59,10 +59,14 @@ op_of n =
   cond (same n (bytes "println")) 25 (
   cond (same n (bytes "print")) 26 (
   cond (same n (bytes "/")) 27 (
-  0)))))))))))))))))))))))))))))))))))
+  cond (same n (bytes "Float64")) 28 (
+  cond (same n (bytes "Int64")) 29 (
+  cond (same n (bytes "Bool")) 30 (
+  0))))))))))))))))))))))))))))))))))))))
 
 -- Operations 1 to 14 compute (`+ - * ÷ % mod fld cld & | ⊻ << >> >>>`), 15 to 22 compare
--- (`== != < <= > >= === !==`), 23 is `!`, 24 `~`, 25 `println`, 26 `print` and 27 `/`.
+-- (`== != < <= > >= === !==`), 23 is `!`, 24 `~`, 25 `println`, 26 `print`, 27 `/`, and 28 to 30 convert
+-- (`Float64`, `Int64`, `Bool`).
 
 -- A number as an Int64 word: a `Bool` is 0 or 1, as Julia promotes it.
 abbrev pub as_int : Value → Option ℕ
@@ -107,6 +111,13 @@ strong (bool c) (float y) = some (cond c y (signed_zero y))
 strong (float x) (bool c) = some (cond c x (signed_zero x))
 strong a b = none
 
+-- `+` of a Bool and a float: `true` adds 1, `false` gives the float as it is, `-0.0` too (Julia's
+-- `ifelse(x, oneunit(y) + y, y)`). None for any other pair.
+abbrev pub plus_bool : Value → Value → Option Float
+plus_bool (bool c) (float y) = some (cond c (f.fadd (f.to_float 1) y) y)
+plus_bool (float y) (bool c) = some (cond c (f.fadd (f.to_float 1) y) y)
+plus_bool a b = none
+
 -- An operation with a float among two values: `+ - * /` on the promoted floats, and the comparisons
 -- exactly. The integer division and remainder of floats aren't supported yet; bit operations on a
 -- float are `MethodError`, as in Julia.
@@ -120,7 +131,7 @@ floats o name a b =
     (elim (as_float a) [
       | some x ↦ elim (as_float b) [
           | some y ↦
-              cond (eqb o 1) (ok (float (f.fadd x y))) (
+              cond (eqb o 1) (elim (plus_bool a b) [ | some r ↦ ok (float r) | none ↦ ok (float (f.fadd x y)) ]) (
               cond (eqb o 2) (ok (float (f.fsub x y))) (
               cond (eqb o 3) (elim (strong a b) [ | some r ↦ ok (float r) | none ↦ ok (float (f.fmul x y)) ]) (
               cond (eqb o 27) (ok (float (f.fdiv x y))) (
@@ -184,6 +195,20 @@ binary o name a b =
   cond (eqb o 22) (ok (bool (not (identical a b))))
     (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b)))))
 
+-- A conversion of one value (28 `Float64`, 29 `Int64`, 30 `Bool`): exact, or `InexactError`; `nothing`
+-- is a `MethodError`.
+abbrev pub convert : ℕ → List ℕ → Value → Outcome
+convert o name nothing = thrown (method_error name)
+convert o name (float x) =
+  cond (eqb o 28) (ok (float x))
+    (cond (eqb o 29) (f.to_int x)
+      (cond (f.feq x (f.to_float 0)) (ok (bool false)) (cond (f.feq x (f.to_float 1)) (ok (bool true)) (thrown inexact_error))))
+convert o name v = elim (as_int v) [
+  | some w ↦ cond (eqb o 28) (ok (float (f.to_float w)))
+      (cond (eqb o 29) (ok (int w)) (cond (eqb w 0) (ok (bool false)) (cond (eqb w 1) (ok (bool true)) (thrown inexact_error))))
+  | none ↦ thrown (method_error name)
+]
+
 -- An operation on one value: `+` and `-` give an Int64; `*`, `&`, `|` and `⊻` give the number back;
 -- `!` and `~` negate. A comparison of one argument is a function, which isn't supported, and `===`
 -- of any but two is Julia's `ArgumentError`, which isn't either.
@@ -195,7 +220,8 @@ unary o name a =
   cond (eqb o 9 || eqb o 10 || eqb o 11) (elim (as_int a) [ | some x ↦ ok a | none ↦ thrown (method_error name) ]) (
   cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | other ↦ thrown (method_error name) ]) (
   cond (eqb o 24) (elim a [ | bool b ↦ ok (bool (not b)) | int w ↦ ok (int (i.bnot w)) | other ↦ thrown (method_error name) ]) (
-  cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name))))))))
+  cond (leb 28 o && leb o 30) (convert o name a) (
+  cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name)))))))))
 
 -- Two or more arguments, from the left: `a + b + c` is `(a + b) + c`.
 abbrev pub fold : ℕ → List ℕ → Value → List Value → Outcome
