@@ -25,6 +25,8 @@ const OPS = Dict(
     "printf" => (a, b) -> bytes2hex(codeunits(string(f64(a)))),
     "printb" => (a, b) -> bytes2hex(codeunits(string(a != 0))),
     "printn" => (a, b) -> bytes2hex(codeunits(string(nothing))),
+    "frem" => (a, b) -> bits(rem(f64(a), f64(b))),
+    "fround" => (a, b) -> bits(round(f64(a))),
     "iltf" => (a, b) -> i64(a) < f64(b),
     "flti" => (a, b) -> f64(a) < i64(b),
     "ieqf" => (a, b) -> i64(a) == f64(b),

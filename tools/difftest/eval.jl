@@ -16,10 +16,6 @@ function call(k, n, t1, v1, t2, v2, t3, v3)
     # A tuple: an array would promote a Bool among Int64s.
     args = (value(t1, v1), value(t2, v2), value(t3, v3))[1:min(n, 3)]
     io = IOBuffer()
-    # M4 doesn't divide floats with remainders yet (÷, rem, mod, fld, cld): Unsupported, by design.
-    if length(args) == 2 && all(a -> a isa Number, args) && any(a -> a isa Float64, args) && NAMES[k + 1] in ("÷", "div", "%", "rem", "mod", "fld", "cld")
-        return "Unsupported -"
-    end
     result = try
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
     catch e

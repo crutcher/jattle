@@ -15,7 +15,7 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
 
 - **Input:** one operation a line, `op a b`, with each operand an `Int64` as its word, or a
   `Float64` as its bits, in hex.
-  - `fadd`, `fsub`, `fmul`, `fdiv`, `fneg` (`fneg` ignores `b`)
+  - `fadd`, `fsub`, `fmul`, `fdiv`, `fneg` (`fneg` ignores `b`), `frem`, `fround` (ignores `b`)
   - `fshort` (`b` ignored): the shortest digits of the float with `a`'s bits and no sign, and its
     decimal exponent, in decimal: `d e`; `skip` for zero, an infinity or a NaN
   - `printi` (a word), `printb` (`a != 0`), `printn`, `printf` (float bits): the printed bytes, in hex

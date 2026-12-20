@@ -14,11 +14,17 @@ from RattleIntegers.Integer use pos, negsuc, ltb_ℤ, eqb_ℤ
 from std.Bool use not
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, true, false, ◌&&◌
-from Prim.Native.Nat use ◌*◌, ◌/◌, ◌%◌, ◌-◌
+from Prim.Native.Nat use ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌+◌
 from RattleIeee.Arithmetic use add, sub, mul, div
 from Rattle.core.specs.Numbers.F64 use to_bits, from_bits
 from RattleGenerated.Prelude use bit_or, bit_xor
 from std.Bool use cond
+from std.Bool use ◌||◌
+from RattleIeee.Round use round
+from RattleIeee.Bits use of_bits
+from Rattle.nat.specs use round_up
+from Rattle.nat.types use NearestEven
+use Rattle.base.specs.Shortest as sh
 
 -- x86's default NaN, which an invalid operation gives.
 abbrev pub default_nan : Float
@@ -105,3 +111,48 @@ float_lt_int x w =
 abbrev pub int_eq_float : ℕ → Float → Bool
 int_eq_float w x =
     not (is_nan x) && le minus_two63 x && lt x two63 && eqb (against w x) 1 && eq (of_int binary64 (float_as_signed 64 x)) x
+
+-- ---- Remainders and rounding to an integer (#323), exactly, as Julia's `rem` and `round` give them
+
+-- A finite float's magnitude (its pattern without the sign) times 2^1074: a whole number.
+abbrev pub units : ℕ → ℕ
+units m = sh.significand m * 2 ^ (sh.binade m - 1)
+
+-- `rem(x, y)`: for finite nonzero `x` and `y`, the exact remainder of their magnitudes with `x`'s sign
+-- (a remainder of floats is always a float); else NaN (`0x7ff8…`) for an infinite `x`, a NaN or zero
+-- `y`, and otherwise `x` itself.
+abbrev pub frem : Float → Float → Float
+frem x y =
+  let bx = to_bits x in
+  let mx = bx % 2 ^ 63 in
+  let my = to_bits y % 2 ^ 63 in
+  cond (ltb mx 9218868437227405312 && ltb 0 mx && ltb my 9218868437227405312 && ltb 0 my)
+    (round binary64 (leb (2 ^ 63) bx) (units mx % units my) (2 ^ 1074))
+    (cond (eqb mx 9218868437227405312 || ltb 9218868437227405312 my || eqb my 0) (of_bits binary64 9221120237041090560) x)
+
+-- `round(x)`: the nearest integer, ties to even, with `x`'s sign (`-0.3` gives `-0.0`); an infinity
+-- stays, and a NaN is quieted (`rint`).
+abbrev pub fround : Float → Float
+fround x =
+  let b = to_bits x in
+  let m = b % 2 ^ 63 in
+  cond (ltb 9218868437227405312 m) (quiet x)
+    (cond (eqb m 9218868437227405312) x
+      (round binary64 (leb (2 ^ 63) b)
+        (units m / 2 ^ 1074 + cond (round_up NearestEven (units m / 2 ^ 1074) (units m % 2 ^ 1074) (2 ^ 1074)) 1 0) 1))
+
+-- `copysign(r, y)`: `r`'s magnitude with `y`'s sign, by their patterns.
+abbrev pub copysign : Float → Float → Float
+copysign r y = of_bits binary64 (to_bits r % 2 ^ 63 + cond (leb (2 ^ 63) (to_bits y)) (2 ^ 63) 0)
+
+-- `mod(x, y)`: `x` itself for a finite `x` and an infinite `y`; else `rem(x, y)`, a zero taking `y`'s
+-- sign, and moved by `y` (rounded) when its sign and `y`'s differ (Julia's `mod` for floats).
+abbrev pub fmod : Float → Float → Float
+fmod x y =
+  let mx = to_bits x % 2 ^ 63 in
+  let my = to_bits y % 2 ^ 63 in
+  cond (eqb my 9218868437227405312 && ltb mx 9218868437227405312) x
+    (let r = frem x y in
+     let zero = of_int binary64 (pos 0) in
+     cond (feq r zero) (copysign r y)
+       (cond (not (eqb (cond (flt zero r) 1 0) (cond (flt zero y) 1 0))) (fadd r y) r))
