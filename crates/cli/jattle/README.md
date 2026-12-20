@@ -17,7 +17,8 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
 - **Output:** on standard output, what the program prints. When it ends in an exception, then on standard error a line, as Julia's
   `ERROR: ` and the exception: `DivideError: integer division error`, `MethodError`,
   `UndefVarError`, `TypeError: ...`, `StackOverflowError`, or `not supported by jattle yet` for
-  what M4 doesn't have (floats, strings, other functions).
+  what M4 doesn't have (strings, other functions). At a syntax error, the statements before it
+  run first, as in Julia.
 - **Exit code:** 0 when the program finishes; 1 on an exception, a syntax error (`ERROR: syntax
   error`), a file too large, a failed read or write, or no file named (`ERROR: usage: jattle FILE`).
   Julia exits 1 on an error too.
