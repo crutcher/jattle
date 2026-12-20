@@ -16,13 +16,13 @@ lists them).
 
 | Module | What it holds |
 |---|---|
-| `lib` | `Expr` (a literal, a symbol, a head, `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`. |
+| `lib` | `Expr` (a literal, a symbol, a head, `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348). |
 
 ## Specs
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, `inner_expr` (M5's heads by `m5_node`, any other by `call_expr`), the M5 rules (`op_eq`, `first_arg` with `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, `inner_expr` (M5's heads by `m5_node`, any other by `call_expr`), the M5 rules (`op_eq`, `first_arg` with `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
 
 The conversion is a stack machine over the postorder: each subtree leaves an entry (its `Expr`, or
 none for trivia, and its size in green nodes), and an inner node takes the entries its `descendants`
@@ -45,12 +45,19 @@ literal with its exact value, where Julia makes it a `@int128_str`, `@uint128_st
 macro call (#293). A literal keeps its
 exact value; rounding a float is the evaluator's.
 
+## Lemmas
+
+[`lemmas/Spine.antt`](lemmas/Spine.antt), exported as `Rattle.ast.specs.Lemmas.Spine` for the passes
+built on `ast`: `spine-apply` (`apply (spine e).0 (spine e).1 ≡ e`), `spine-of-apply` (and back, for
+a head that isn't an application), `spine-head` (the head isn't one), `spine-smaller` (each argument
+is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
+
 ## How it is checked
 
 - **Proofs:** `to_expr` returns exactly `specs.to_expr`, given that the leaves fit in the source
   (every parse's do, #282). Total. `proofs/Stack.antt` relates the `Vec` stacks to the spec's lists
   (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
-  heads (`proofs/Heads.antt`).
+  heads (`proofs/Heads.antt`), and five for spines (#348).
 - **The differential test:** [`tools/difftest.py`](../../tools/difftest.py) `ast` runs
   [`driver`](driver) on programs (`m5prog`): half M4's (`m4expr`: numbers with and without signs,
   names, `true`, `false`, `nothing`, arithmetic, comparisons and their chains, `!`, `&&`, `||`,

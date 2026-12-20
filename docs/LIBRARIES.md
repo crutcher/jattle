@@ -23,6 +23,7 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `driver_unproved` | What the drivers that `tools/difftest.py` runs share: reading standard input, splitting lines and words, writing output, and hex numbers. Unproved, for development only. To move onto `Nat`'s proved text (#140). | `tests/driver` | its `src/lib.rt` |
 | `lexer` lemmas | Lemmas about scanning, UTF-8, the token stack, and literal classes. Exported as `Rattle.lexer.specs.Lemmas.*`. | `crates/lexer/lemmas` | file headers |
 | `syntax` lemmas | Lemmas about the parser's token classes and its model of the stream. Exported as `Rattle.syntax.specs.Lemmas.*`. | `crates/syntax/lemmas` | file headers |
+| `ast` lemmas | Spines (`Spine`): `spine` takes an `Expr` apart into its head and arguments, `apply` puts it back, and each argument is smaller, so a pass recurses over arguments as a list (#348). Exported as `Rattle.ast.specs.Lemmas.*`. | `crates/ast/lemmas` | file headers |
 | `fuzz` | Long, time-budgeted runs with a corpus, using `check`'s stream and shrinker. | `crates/fuzz` (planned, #124) | — |
 | `bench` | Timing Rattle code with a robust estimate and a baseline. | `crates/bench` (planned, #125) | — |
 | `tools/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | `tools/README.md`, and its docstring |
