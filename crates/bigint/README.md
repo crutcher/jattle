@@ -36,10 +36,9 @@ or `neg_ℤ (pos magnitude)`.
 - **Proofs:** every contract is proved, and the build checks each one.
 - **Mutation testing:** `tools/mutants.py //crates/bigint:bigint crates/bigint/src/lib.rt --all` kills every mutant.
 - **Julia:** `tools/difftest.py bigint`, with signed operands biased to limb edges, compares each operation with Julia's `BigInt`.
-- **Laws:** `crates/bigint/laws` states them as `check` properties with `expect` matchers, comparing integers by their canonical text, so a failure shows both values.
+- **Laws:** `crates/bigint/laws` states them as `check` properties with `expect` matchers on the integers themselves. `BigInt` has `PartialEq` and `Show`, in decimal, so a failure shows both values.
 
 ## Pitfalls
 
 - **`from_negated_nat(0)` is zero, not negative.** The invariant keeps zero's sign positive, and every constructor goes through it.
-- **No `Show` yet** (#168), so a matcher can't take a `BigInt` directly. The laws compare canonical text instead.
 - **`less` and `equal` stay beside the traits:** their contracts are `ltb_ℤ` and `eqb_ℤ`, which proofs about integers use directly; the traits' are `int_cmp`'s, for generic code and `<`, `==`.
