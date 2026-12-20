@@ -1,7 +1,6 @@
 -- Reading a float back as an integer: what `of_bits` builds from each kind of pattern, rounded toward
 -- zero (`specs.truncated`). Uses RattleIeee's definitions and RattleSep's `odd_sign`.
--- TODO(#203): `of_bits` lemmas like these also live in nat's proofs/Ieee.antt; one exported IEEE
--- lemma library should hold both.
+-- The general facts (ratios, a pattern's fields) are in crates/facts (Arith, Floats).
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.bigint.specs use truncated, signed, fractional, nearest_int
 from Rattle.nat.specs use round_up
@@ -22,20 +21,8 @@ from native.Nat use
     div-add-mod, le-div_iff_mul-le, div-lt_iff_lt-mul, mul-le-mul_right, mul-lt-mul_of_pos_right,
     le_of_mul-le-mul_right, lt_of_mul-lt-mul_right, mul-div-mul_right, pow-add, div-eq_of_lt, mul_assoc, mod-eq_of_lt, mod-lt, mul-pos, pow-zero
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
-
--- Equal ratios have equal integer quotients.
-pub ratio-div : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → a / b ≡ c / d
-ratio-div a b c d pb pd same =
-    let q = a / b in
-    let lo : q * b ≤ a = (le-div_iff_mul-le {k = b} {x = q} {y = a} pb).0 (omega only) in
-    let hi : a < (q + 1) * b = (div-lt_iff_lt-mul {k = b} {x = a} {y = q + 1} pb).0 (omega only) in
-    let lo2 : q * d * b ≤ c * b = grind (mul-le-mul_right d lo, same) in
-    let hi2 : c * b < (q + 1) * d * b = grind (mul-lt-mul_of_pos_right {m = a} {n = (q + 1) * b} {k = d} hi pd, same) in
-    let lo3 : q * d ≤ c = le_of_mul-le-mul_right {m = q * d} {n = c} {k = b} lo2 pb in
-    let hi3 : c < (q + 1) * d = lt_of_mul-lt-mul_right b {m = c} {n = (q + 1) * d} hi2 in
-    let up_ : q ≤ c / d = (le-div_iff_mul-le {k = d} {x = q} {y = c} pd).1 lo3 in
-    let down_ : c / d < q + 1 = (div-lt_iff_lt-mul {k = d} {x = c} {y = q + 1} pd).1 hi3 in
-    omega only (up_, down_)
+from Rattle.facts.specs.Lemmas.Arith use ratio-div, ratio-rem, ratio-mod-zero, compare-ratio, mod-scaled
+from Rattle.facts.specs.Lemmas.Floats use of_bits-fields, word-fields, float-fields
 
 -- What `odd` builds, rounded toward zero: its value `q * 2 ^ k / 2 ^ l`, with its sign.
 pub trunc-odd : (d : ℕ) (s : Bool) (q k l : ℕ) → truncated (odd d s q k l) ≡ Some (signed s (q * 2 ^ k / 2 ^ l))
@@ -43,24 +30,6 @@ trunc-odd d s zero k l = grind (refl)
 trunc-odd d s (suc q) k l =
     let hv = odd_sign d s (suc q) k l in
     grind (hv, ratio-div _ _ _ _ (down_pos _) (two-pow-pos l) hv.1)
-
--- A normal pattern: the sign, the exponent's field `x` from 1 to 2046, and 52 digits `t`.
-pub of_bits-fields : (s : Bool) (x t : ℕ) → 1 ≤ x → x ≤ 2046 → t < 2 ^ 52
-    → of_bits binary64 (cond s (2 ^ 63) 0 + (x * 2 ^ 52 + t)) ≡ odd 53 s (2 ^ 52 + t) (x - 1) 1074
-of_bits-fields false x t lo hi small =
-    let b = x * 2 ^ 52 + t in
-    let sign : leb (2 ^ 63) (0 + b) ≡ false = grind_qf (hi, small) in
-    let field : (0 + b) % 2 ^ 63 / 2 ^ 52 ≡ suc (x - 1) = omega in
-    let ordinary : eqb (suc (x - 1)) 2047 ≡ false = grind_qf (hi) in
-    let digits : (0 + b) % 2 ^ 52 ≡ t = omega in
-    rw (sign, field, ordinary, digits) refl
-of_bits-fields true x t lo hi small =
-    let b = 2 ^ 63 + (x * 2 ^ 52 + t) in
-    let sign : leb (2 ^ 63) b ≡ true = grind_qf in
-    let field : b % 2 ^ 63 / 2 ^ 52 ≡ suc (x - 1) = omega in
-    let ordinary : eqb (suc (x - 1)) 2047 ≡ false = grind_qf (hi) in
-    let digits : b % 2 ^ 52 ≡ t = omega in
-    rw (sign, field, ordinary, digits) refl
 
 -- A subnormal pattern (the field 0) is below 1, so it rounds to zero.
 pub trunc-subnormal : (s : Bool) (t : ℕ) → t < 2 ^ 52
@@ -108,49 +77,7 @@ trunc-normal s x t lo hi small =
           grind (read, value, shifted, below)
     ]
 
--- A word is its sign, its exponent's field and its digits.
-pub word-fields : (b : ℕ) → b < 2 ^ 64
-    → b ≡ cond (leb (2 ^ 63) b) (2 ^ 63) 0 + ((b / 2 ^ 52 % 2048) * 2 ^ 52 + b % 2 ^ 52)
-word-fields b small =
-    let cases : (b < 2 ^ 63) ⊎ (2 ^ 63 ≤ b) = omega in
-    elim cases [
-      | inl lo ↦ let s : leb (2 ^ 63) b ≡ false = grind_qf (lo) in rw s (omega only (lo))
-      | inr hi ↦ let s : leb (2 ^ 63) b ≡ true = grind_qf (hi) in rw s (omega only (hi, small))
-    ]
-
--- A float is what its pattern's fields spell.
-pub float-fields : (x : Float) → T (fits binary64 x)
-    → x ≡ of_bits binary64 (cond (leb (2 ^ 63) (to_bits binary64 x)) (2 ^ 63) 0
-        + ((to_bits binary64 x / 2 ^ 52 % 2048) * 2 ^ 52 + to_bits binary64 x % 2 ^ 52))
-float-fields x held =
-    let b = to_bits binary64 x in
-    let small : b < 2 ^ 64 = grind (to_bits-lt binary64 x held) in
-    sym (of_bits-to_bits binary64 x held) ∙ ap (of_bits binary64) (word-fields b small)
-
 -- ---- Fractions
-
--- Of two equal ratios, one divides evenly just when the other does.
-pub ratio-mod-zero : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → eqb (a % b) 0 ≡ eqb (c % d) 0
-ratio-mod-zero a b c d pb pd same =
-    let pa = div-add-mod a b in
-    let pc = div-add-mod c d in
-    let qs = ratio-div a b c d pb pd same in
-    let ra = mod-lt a pb in
-    let rc = mod-lt c pd in
-    -- (a % b) * d = (c % d) * b, from the equal ratios and equal quotients.
-    let rem : (a % b) * d ≡ (c % d) * b = grind (pa, pc, qs, same) in
-    let ca : (a % b ≡ 0) ⊎ (0 < a % b) = omega in
-    let cc : (c % d ≡ 0) ⊎ (0 < c % d) = omega in
-    elim ca [
-      | inl za ↦ elim cc [
-          | inl zc ↦ grind_qf (za, zc)
-          | inr pc ↦ absurd (grind (mul-pos pc pb, rem, za))
-        ]
-      | inr pa ↦ elim cc [
-          | inl zc ↦ absurd (grind (mul-pos pa pd, rem, zc))
-          | inr pc ↦ grind_qf (pa, pc)
-        ]
-    ]
 
 -- What `odd` builds has a fraction just when `q * 2 ^ k / 2 ^ l` does.
 pub frac-odd : (d : ℕ) (s : Bool) (q k l : ℕ) → fractional (odd d s q k l) ≡ not (eqb (q * 2 ^ k % 2 ^ l) 0)
@@ -158,14 +85,6 @@ frac-odd d s zero k l = grind (refl)
 frac-odd d s (suc q) k l =
     let hv = odd_sign d s (suc q) k l in
     grind (hv, ratio-mod-zero _ _ _ _ (down_pos _) (two-pow-pos l) hv.1)
-
--- A remainder scales with what it divides.
-pub mod-scaled : (n k c : ℕ) → 0 < c → (n * c) % (k * c) ≡ (n % k) * c
-mod-scaled n k c nz =
-    let q = mul-div-mul_right {m = c} n k nz in
-    let whole = div-add-mod (n * c) (k * c) in
-    let part = div-add-mod n k in
-    grind (q, whole, part)
 
 -- The three kinds of pattern, as the code reads them.
 pub frac-special : (s : Bool) (t : ℕ) → t < 2 ^ 52
@@ -238,32 +157,6 @@ frac-normal s x t lo hi small =
 -- `a / b` rounded to the nearest integer, a tie to the even one.
 abbrev pub near : ℕ → ℕ → ℕ
 near a b = a / b + cond (round_up NearestEven (a / b) (a % b) b) 1 0
-
--- Equal ratios leave remainders in the same ratio.
-pub ratio-rem : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → (a % b) * d ≡ (c % d) * b
-ratio-rem a b c d pb pd same =
-    grind (div-add-mod a b, div-add-mod c d, ratio-div a b c d pb pd same, same)
-
--- Two numbers in the ratio of two positives compare with them alike.
-pub compare-ratio : (x y b d : ℕ) → 0 < b → 0 < d → x * d ≡ y * b
-    → (ltb b x ≡ ltb d y) × (eqb x b ≡ eqb y d)
-compare-ratio x y b d pb pd same =
-    let cases : (x < b) ⊎ (x ≡ b) ⊎ (b < x) = omega in
-    elim cases [
-      | inl lt ↦
-          let s1 : x * d < b * d = mul-lt-mul_of_pos_right {m = x} {n = b} {k = d} lt pd in
-          let s2 : y < d = lt_of_mul-lt-mul_right b {m = y} {n = d} (grind (s1, same)) in
-          (grind_qf (lt, s2), grind_qf (lt, s2))
-      | inr rest ↦ elim rest [
-          | inl eq ↦
-              let s2 : y ≡ d = grind (eq, same, mul-lt-mul_of_pos_right {m = y} {n = d} {k = b}, mul-lt-mul_of_pos_right {m = d} {n = y} {k = b}, pb) in
-              (grind_qf (eq, s2), grind_qf (eq, s2))
-          | inr gt ↦
-              let s1 : b * d < x * d = mul-lt-mul_of_pos_right {m = b} {n = x} {k = d} gt pd in
-              let s2 : d < y = lt_of_mul-lt-mul_right b {m = d} {n = y} (grind (s1, same)) in
-              (grind_qf (gt, s2), grind_qf (gt, s2))
-        ]
-    ]
 
 -- Equal ratios round alike.
 pub near-ratio : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → near a b ≡ near c d

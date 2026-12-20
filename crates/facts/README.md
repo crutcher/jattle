@@ -1,6 +1,6 @@
 # facts: general AnTT facts that Jattle's crates share
 
-Lemmas about ℕ, its bits, and lists, proved once and imported by any crate that needs them. The crate has
+Lemmas about ℕ, its bits, lists, and binary64 floats, proved once and imported by any crate that needs them. The crate has
 no code: its lemmas are in `lemmas/`, which Rattle serves as `Rattle.facts.specs.Lemmas.*`.
 
 **Use it when** a proof needs a fact about numbers, bits or lists that says nothing about your crate's
@@ -30,6 +30,7 @@ statement does.
 | `Lists` | Facts about lists. |
 | `Arith` | Powers, the greatest common divisor, and division with remainders. |
 | `Bits` | Single bits, counting ones, and logic on bits. |
+| `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -45,6 +46,12 @@ statement does.
   - `divides-as n q r d`: from `q * d + r ≡ n` and `r < d`, get `(q ≡ n / d) × (r ≡ n % d)`. A quotient and a remainder below the divisor are the division's.
   - `mod-mixed l w d p`: from `l < w` and `0 < p`, get `(l + w * d) % (w * p) ≡ l + w * (d % p)`. Cutting a number at a weight `w * p` keeps what is below `w`.
   - `mod-low x r b u`: from `b ≤ u`, get `(x + 2 ^ u * r) % 2 ^ b ≡ x % 2 ^ b`. The low bits of a number come from its part below `2 ^ u`.
+- **Ratios and scaling:** two fractions `a / b` and `c / d` with `a * d ≡ c * b`, and `0 < b`, `0 < d`
+  - `ratio-div`: `a / b ≡ c / d`. Equal ratios have equal quotients.
+  - `ratio-rem`: `(a % b) * d ≡ (c % d) * b`. Their remainders are in the same ratio.
+  - `ratio-mod-zero`: `eqb (a % b) 0 ≡ eqb (c % d) 0`. One divides evenly just when the other does.
+  - `compare-ratio x y b d`: from `x * d ≡ y * b`, `x` compares with `b` as `y` with `d` (`ltb` and `eqb`).
+  - `mod-scaled n k c`: `(n * c) % (k * c) ≡ (n % k) * c`, and `compare-scaled a b c`: `compare (a * c) (b * c) ≡ compare a b`, for `0 < c`.
 
 ### `Bits`
 - **One bit** (`native.Bits`' `test_bit`)
@@ -56,6 +63,19 @@ statement does.
   - `count_ones-le w n`: `count_ones w n ≤ w`.
 - **Logic**
   - `test_bit-and_not m n k`: `test_bit (m - bit_and m n) k ≡ (test_bit m k && not (test_bit n k))`. `m - bit_and m n` keeps the bits of `m` that `n` lacks.
+
+### `Floats`
+For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSep's lemmas).
+- **What `odd` builds** (a float from `q * 2 ^ k / 2 ^ l`, in lowest terms)
+  - `odd-part-unique a b x y`: odd `a` and `b` with `a * 2 ^ x ≡ b * 2 ^ y` are equal, and so are `x` and `y`.
+  - `odd-pos`: `odd` of a nonzero number, unfolded.
+  - `odd-same d e s a i b j l`: the float depends only on the value `a * 2 ^ i`, whatever digits `d` and `e` allow.
+- **Patterns and fields**
+  - `of_bits-fields s x t`: a normal pattern, `sign + (x * 2 ^ 52 + t)` for a field `x` from 1 to 2046 and digits `t < 2 ^ 52`, reads as `odd 53 s (2 ^ 52 + t) (x - 1) 1074`.
+  - `of_bits-normal s k m`: the same, for a 53-digit significand `m`: `sign + (k * 2 ^ 52 + m)` reads as `odd 53 s m k 1074`.
+  - `of_bits-inf s`: the field all ones with no digits is `inf s`.
+  - `word-fields b`: a word is its sign, field and digits; `float-fields x`: a float that `fits` is what its pattern's fields spell.
+- **`units`** (IEEE's `round`'s last step): `units-in` (in range it is `odd 54`) and `units-over` (past it, `inf`).
 
 ## How it is checked
 

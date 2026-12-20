@@ -1,0 +1,107 @@
+-- Facts about binary64 floats as RattleIeee defines them: the value that `odd` builds, a pattern's
+-- fields, and `units`. For converting numbers to and from floats; see ../README.md.
+from Prim.Native.Nat use compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, ltb, leb, not, false, true, ◌&&◌, ◌||◌, ◌⊎◌, inl, inr
+from RattleIeee.Round use odd, units, count_trailing_zeros, minus
+from RattleIeee.Float use Format, binary64, Float, fin, inf
+from RattleIeee.Bits use of_bits, to_bits
+from RattleSep.Proofs.Ieee.Digits use zeros_divide, odd_after_zeros
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits, to_bits-lt
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleTriples.Tests use T
+from native.Bits use two-pow-pos
+from native.Nat use pow-add, pow-zero, pow-suc
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+-- An odd number times a power of two has one such form.
+pub odd-part-unique : (a b x y : ℕ) → a % 2 ≡ 1 → b % 2 ≡ 1 → a * 2 ^ x ≡ b * 2 ^ y → (a ≡ b) × (x ≡ y)
+odd-part-unique a b zero zero _ _ same = (grind (same, pow-zero 2), refl)
+odd-part-unique a b zero (suc y) oa _ same = absurd (grind (same, pow-zero 2, pow-suc 2 y, oa))
+odd-part-unique a b (suc x) zero _ ob same = absurd (grind (same, pow-zero 2, pow-suc 2 x, ob))
+odd-part-unique a b (suc x) (suc y) oa ob same =
+    let half : a * 2 ^ x ≡ b * 2 ^ y = grind (same, pow-suc 2 x, pow-suc 2 y) in
+    let rest = odd-part-unique a b x y oa ob half in
+    (rest.0, ap suc rest.1)
+
+-- `odd` of a nonzero number, unfolded.
+pub odd-pos : (d : ℕ) (s : Bool) (a k l : ℕ) → 0 < a
+    → odd d s a k l ≡ fin s (a / 2 ^ count_trailing_zeros d a) (minus (k + count_trailing_zeros d a) l)
+odd-pos d s zero k l never = absurd (omega only never)
+odd-pos d s (suc a) k l _ = refl
+
+-- The float `odd` builds depends only on the value `a * 2 ^ i`, given enough digits for each.
+pub odd-same : (d e : ℕ) (s : Bool) (a i b j l : ℕ) → 0 < a → a < 2 ^ d → 0 < b → b < 2 ^ e
+    → a * 2 ^ i ≡ b * 2 ^ j → odd d s a i l ≡ odd e s b j l
+odd-same d e s a i b j l pa la pb lb same =
+    let t = count_trailing_zeros d a in
+    let u = count_trailing_zeros e b in
+    let oa = odd_after_zeros d a pa la in
+    let ob = odd_after_zeros e b pb lb in
+    let ra = zeros_divide d a in
+    let rb = zeros_divide e b in
+    let joined : (a / 2 ^ t) * 2 ^ (t + i) ≡ (b / 2 ^ u) * 2 ^ (u + j) =
+      grind (ra, rb, same, pow-add 2 t i, pow-add 2 u j) in
+    let parts = odd-part-unique (a / 2 ^ t) (b / 2 ^ u) (t + i) (u + j) oa ob joined in
+    let exps : i + t ≡ j + u = omega only (parts.1) in
+    grind (odd-pos d s a i l pa, odd-pos e s b j l pb, parts.0, exps)
+
+-- A normal pattern: the sign, the exponent's field `x` from 1 to 2046, and 52 digits `t`.
+pub of_bits-fields : (s : Bool) (x t : ℕ) → 1 ≤ x → x ≤ 2046 → t < 2 ^ 52
+    → of_bits binary64 (cond s (2 ^ 63) 0 + (x * 2 ^ 52 + t)) ≡ odd 53 s (2 ^ 52 + t) (x - 1) 1074
+of_bits-fields false x t lo hi small =
+    let b = x * 2 ^ 52 + t in
+    let sign : leb (2 ^ 63) (0 + b) ≡ false = grind_qf (hi, small) in
+    let field : (0 + b) % 2 ^ 63 / 2 ^ 52 ≡ suc (x - 1) = omega in
+    let ordinary : eqb (suc (x - 1)) 2047 ≡ false = grind_qf (hi) in
+    let digits : (0 + b) % 2 ^ 52 ≡ t = omega in
+    rw (sign, field, ordinary, digits) refl
+of_bits-fields true x t lo hi small =
+    let b = 2 ^ 63 + (x * 2 ^ 52 + t) in
+    let sign : leb (2 ^ 63) b ≡ true = grind_qf in
+    let field : b % 2 ^ 63 / 2 ^ 52 ≡ suc (x - 1) = omega in
+    let ordinary : eqb (suc (x - 1)) 2047 ≡ false = grind_qf (hi) in
+    let digits : b % 2 ^ 52 ≡ t = omega in
+    rw (sign, field, ordinary, digits) refl
+
+-- A normal float's pattern: the sign, then `k * 2 ^ 52 + m` for a significand `m` of 53 digits, whose
+-- leading one carries into the exponent's field (which is `k + 1`).
+pub of_bits-normal : (s : Bool) (k m : ℕ) → 2 ^ 52 ≤ m → m < 2 ^ 53 → k ≤ 2045
+    → of_bits binary64 (cond s (2 ^ 63) 0 + (k * 2 ^ 52 + m)) ≡ odd 53 s m k 1074
+of_bits-normal s k m low high finite =
+    let t = m - 2 ^ 52 in
+    let spelled : k * 2 ^ 52 + m ≡ (k + 1) * 2 ^ 52 + t = omega only (low) in
+    let whole : 2 ^ 52 + t ≡ m = omega only (low) in
+    let field : (k + 1) - 1 ≡ k = omega only in
+    let read = of_bits-fields s (k + 1) t (omega only) (omega only (finite)) (omega only (high, low)) in
+    grind (read, spelled, whole, field)
+
+-- `units` in range is `odd`, and past it an infinity.
+pub units-in : (s : Bool) (q k : ℕ) → q * 2 ^ k < 2 ^ 2098 → units binary64 s q k ≡ odd 54 s q k 1074
+units-in s q k lt = grind_qf (lt)
+
+pub units-over : (s : Bool) (q k : ℕ) → 2 ^ 2098 ≤ q * 2 ^ k → units binary64 s q k ≡ inf s
+units-over s q k ge = grind_qf (ge)
+
+-- An infinity is the exponent's field all ones, with no digits.
+pub of_bits-inf : (s : Bool) → of_bits binary64 (cond s (2 ^ 63) 0 + 2047 * 2 ^ 52) ≡ inf s
+of_bits-inf false = grind_qf
+of_bits-inf true = grind_qf
+
+-- A word is its sign, its exponent's field and its digits.
+pub word-fields : (b : ℕ) → b < 2 ^ 64
+    → b ≡ cond (leb (2 ^ 63) b) (2 ^ 63) 0 + ((b / 2 ^ 52 % 2048) * 2 ^ 52 + b % 2 ^ 52)
+word-fields b small =
+    let cases : (b < 2 ^ 63) ⊎ (2 ^ 63 ≤ b) = omega in
+    elim cases [
+      | inl lo ↦ let s : leb (2 ^ 63) b ≡ false = grind_qf (lo) in rw s (omega only (lo))
+      | inr hi ↦ let s : leb (2 ^ 63) b ≡ true = grind_qf (hi) in rw s (omega only (hi, small))
+    ]
+
+-- A float is what its pattern's fields spell.
+pub float-fields : (x : Float) → T (fits binary64 x)
+    → x ≡ of_bits binary64 (cond (leb (2 ^ 63) (to_bits binary64 x)) (2 ^ 63) 0
+        + ((to_bits binary64 x / 2 ^ 52 % 2048) * 2 ^ 52 + to_bits binary64 x % 2 ^ 52))
+float-fields x held =
+    let b = to_bits binary64 x in
+    let small : b < 2 ^ 64 = grind (to_bits-lt binary64 x held) in
+    sym (of_bits-to_bits binary64 x held) ∙ ap (of_bits binary64) (word-fields b small)
