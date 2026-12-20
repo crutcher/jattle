@@ -254,30 +254,40 @@ scaled text =
     let size = cond x.0 (x.1 + frac) (cond (ltb x.1 frac) (frac - x.1) (x.1 - frac)) in
     record { m = r.value; base = cond hex 2 10; negative = neg; e = size; digits = r.digits }
 
--- Whether `m × base^±e` is at least `n × 2^k` (`k` signed as `kneg` and `kk`).
-abbrev pub at_least : Scaled → ℕ → Bool → ℕ → Bool
-at_least v n kneg kk =
+-- How `m × base^±e` compares with `n × 2^k` (`k` signed as `kneg` and `kk`): 0 below, 1 equal, 2 above.
+-- Both sides are multiplied by the negative powers, so that they are whole numbers.
+abbrev pub order : Scaled → ℕ → Bool → ℕ → ℕ
+order v n kneg kk =
     let left = v.m * cond v.negative 1 (v.base ^ v.e) * cond kneg (2 ^ kk) 1 in
     let right = n * cond kneg 1 (2 ^ kk) * cond v.negative (v.base ^ v.e) 1 in
-    leb right left
+    cond (ltb left right) 0 (cond (eqb left right) 1 2)
 
--- The diagnostic of a floating point literal, if it overflows, or underflows to zero. The bounds
--- are where rounding to nearest gives infinity, or zero: (2^54 − 1)·2^970 and 2^-1075 for Float64,
--- and (2^25 − 1)·2^103 and 2^-150 for Float32. Literals far out are decided by their digits.
+-- Whether a literal's value rounds to infinity: from (2^54 − 1)·2^970 for Float64, and from
+-- (2^25 − 1)·2^103 for Float32, where rounding to nearest gives it. Decimals far out are decided by
+-- their digits.
+abbrev pub overflows : Bool → Scaled → Bool
+overflows single v =
+    cond (eqb v.base 10 && not v.negative && leb (cond single 40 310) (v.digits + v.e)) true
+      (cond (eqb v.base 10 && v.negative && leb (v.digits + 400) v.e) false
+         (leb 1 (cond single (order v (2 ^ 25 - 1) false 103) (order v (2 ^ 54 - 1) false 970))))
+
+-- Whether a literal's value is not zero but rounds to zero: at most 2^-1075 for Float64, and 2^-150
+-- for Float32. The bound itself is half the least subnormal, and rounds to even, which is zero.
+-- Decimals far out are decided by their digits.
+abbrev pub underflows : Bool → Scaled → Bool
+underflows single v =
+    not (eqb v.m 0) &&
+      (cond (eqb v.base 10 && v.negative && leb (v.digits + cond single 50 330) v.e) true
+         (cond (eqb v.base 10 && not v.negative && leb 1 (v.digits + v.e)) false
+            (leb (order v 1 true (cond single 150 1075)) 1)))
+
+-- The diagnostic of a floating point literal, if it overflows, or underflows to zero: whether it is
+-- a warning, and its message.
 abbrev pub float_check : Bool → List ℕ → Option (Bool × List ℕ)
 float_check single text =
     let v = scaled text in
-    let overflow =
-        cond (eqb v.base 10 && not v.negative && leb (cond single 40 310) (v.digits + v.e)) true
-          (cond (eqb v.base 10 && v.negative && leb (v.digits + 400) v.e) false
-             (cond single (at_least v (2 ^ 25 - 1) false 103) (at_least v (2 ^ 54 - 1) false 970))) in
-    let underflow =
-        not (eqb v.m 0) &&
-          (cond (eqb v.base 10 && v.negative && leb (v.digits + cond single 50 330) v.e) true
-             (cond (eqb v.base 10 && not v.negative && leb 1 (v.digits + v.e)) false
-                (not (at_least v 1 true (cond single 150 1075)) || not (at_least v 2 true (cond single 151 1076))))) in
-    cond overflow (some (false, bytes "overflow in floating point literal"))
-      (cond underflow (some (true, bytes "underflow to zero in floating point literal")) none)
+    cond (overflows single v) (some (false, bytes "overflow in floating point literal"))
+      (cond (underflows single v) (some (true, bytes "underflow to zero in floating point literal")) none)
 
 -- ---- The pass
 

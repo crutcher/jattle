@@ -33,6 +33,11 @@ belongs to.
   proved equal to a spec that stripped U+2028 and U+2029, which Julia's `isspace` keeps (they are
   Zl and Zp, not Zs); only the comparison with Julia found it. Write a spec's edge cases into
   difftest's edges, not only its generators.
+- **A planted bug that survives may be a spec bug.** Swapping `||` for `&&` in the float underflow
+  check survived because the spec's two tests were the same bound (`v ≥ 2^-1075` written twice).
+  So the spec missed the tie at `2^-1075`, which rounds to even, to zero, and which Julia warns on
+  (`0x1p-1075`). Before you call a survivor equivalent, check that the spec says what Julia does
+  there.
 - **To list what a goal knows, answer it with `known.zzz`**: the error names every fact.
 - **When a proof passes on the first try, plant a false conclusion** and see the build refuse it. A
   file left out of the build passes silently.

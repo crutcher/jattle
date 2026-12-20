@@ -1,0 +1,264 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Validate ⦃this_target : ThisTarget⦄ where
+
+-- validate_tokens' range check: `order` in base 2, as powers of two times numbers, and what
+-- `float_check` needs of `scaled`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.syntax.specs.Validate use order, Scaled, Read, read_digits, scaled, digit_in, hex_value
+from native.List use drop, length, length-drop, get_or
+from std.List use List, [], ◌∷◌
+from native.Nat use pow-zero, pow-suc, pow-succ', mul_comm, one-le-pow
+from std.Path use subst
+from Rattle.nat.specs.Lemmas.Widths use width-bounds, scale-cmp
+from native.Bool use eqb
+from std.Bool use ◌&&◌, ◌||◌
+from native.Bool use leb, ltb
+from std.Option use some, none
+from std.Bool use Bool, cond, true, false, not
+from RattleGenerated.Prelude use ◌⊎◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from native.Nat use pow-add, mul_assoc, mul-pos, mul-le-mul_left, mul-le-mul_right, mul-lt-mul_of_pos_right
+from native.Bits use two-pow-pos, two-pow-le-two-pow
+from std.Logic use inl, inr
+from Rattle.syntax.crate.needs use
+    validate-float_check-overflows-requires-goal, validate-float_check-underflows-requires-goal,
+    validate-order-returns-goal, validate-order-returns-then-is_zero-goal, validate-order-returns-then-not-less-goal,
+    validate-order-returns-then-not-less-2-goal, validate-order-returns-then-not-less-3-goal,
+    validate-order-small-2-requires-goal
+from Rattle.nat.specs use width
+from Rattle.nat.specs.Lemmas.Widths use width-of-bounds
+
+-- 0, 1 or 2 as `a` is below, equal to or above `b`: `order`'s result, of its two sides.
+abbrev pub three : ℕ → ℕ → ℕ
+three a b = cond (ltb a b) 0 (cond (eqb a b) 1 2)
+
+-- In base 2, `order` compares `m × 2^el` with `n × 2^er`.
+pub order-two : (s : Scaled) (n : ℕ) (kneg : Bool) (kk : ℕ) → Scaled.base s ≡ 2
+    → order s n kneg kk
+      ≡ three (Scaled.m s * 2 ^ (cond (Scaled.negative s) 0 (Scaled.e s) + cond kneg kk 0))
+              (n * 2 ^ (cond (Scaled.negative s) (Scaled.e s) 0 + cond kneg 0 kk))
+order-two s n kneg kk two =
+    let e = Scaled.e s in
+    let m = Scaled.m s in
+    elim (Scaled.negative s) as (λ neg. order (record s { negative = neg }) n kneg kk ≡ three (m * 2 ^ (cond neg 0 e + cond kneg kk 0)) (n * 2 ^ (cond neg e 0 + cond kneg 0 kk))) [
+      | true ↦ elim kneg as (λ k. order (record s { negative = true }) n k kk ≡ three (m * 2 ^ (0 + cond k kk 0)) (n * 2 ^ (e + cond k 0 kk))) [
+          | true ↦ grind (two, pow-add 2 e 0, mul_assoc)
+          | false ↦ grind (two, pow-add 2 e kk, mul_assoc)
+        ]
+      | false ↦ elim kneg as (λ k. order (record s { negative = false }) n k kk ≡ three (m * 2 ^ (e + cond k kk 0)) (n * 2 ^ (0 + cond k 0 kk))) [
+          | true ↦ grind (two, pow-add 2 e kk, mul_assoc)
+          | false ↦ grind (two, pow-add 2 e 0, mul_assoc)
+        ]
+    ]
+
+-- A common positive factor cancels.
+pub three-scale : (a b c : ℕ) → 0 < c → three (a * c) (b * c) ≡ three a b
+three-scale a b c pos = let both = scale-cmp a b c pos in grind (both.0, both.1)
+
+-- With the larger power on the left, cancel the smaller.
+pub two-ge : (m n el er : ℕ) → er ≤ el → three (m * 2 ^ el) (n * 2 ^ er) ≡ three (m * 2 ^ (el - er)) n
+two-ge m n el er le =
+    let d = el - er in
+    let e : el ≡ d + er = omega in
+    let re : m * 2 ^ el ≡ m * 2 ^ d * 2 ^ er =
+      ap (λ k. m * 2 ^ k) e ∙ ap (λ x. m * x) (pow-add 2 d er) ∙ sym (mul_assoc m (2 ^ d) (2 ^ er)) in
+    ap (λ x. three x (n * 2 ^ er)) re ∙ three-scale (m * 2 ^ d) n (2 ^ er) (two-pow-pos er)
+
+-- With the larger power on the right, cancel the smaller.
+pub two-lt : (m n el er : ℕ) → el < er → three (m * 2 ^ el) (n * 2 ^ er) ≡ three m (n * 2 ^ (er - el))
+two-lt m n el er lt =
+    let d = er - el in
+    let e : er ≡ d + el = omega in
+    let re : n * 2 ^ er ≡ n * 2 ^ d * 2 ^ el =
+      ap (λ k. n * 2 ^ k) e ∙ ap (λ x. n * x) (pow-add 2 d el) ∙ sym (mul_assoc n (2 ^ d) (2 ^ el)) in
+    ap (λ x. three (m * 2 ^ el) x) re ∙ three-scale m (n * 2 ^ d) (2 ^ el) (two-pow-pos el)
+
+-- The answers for `order`'s base-2 path. Each has `two` (the base), `el` and `er` (the exponents that
+-- `exponents` gives), and the step that its branch adds.
+
+pub validate-order-returns-then-is_zero {𝓁} : validate-order-returns-then-is_zero-goal {𝓁}
+validate-order-returns-then-is_zero known =
+    let s = known.args.s.now in
+    let two : Scaled.base s ≡ 2 = grind (known.requires.bases, known.if-base-eq10.is, known.fields_of-s.is) in
+    let el = cond (Scaled.negative s) 0 (Scaled.e s) + cond known.args.kneg known.args.kk 0 in
+    let er = cond (Scaled.negative s) (Scaled.e s) 0 + cond known.args.kneg 0 known.args.kk in
+    let m0 : Scaled.m s ≡ 0 = grind (known.is_zero.ensures.value, known.if-is_zero.is, known.fields_of-s.is) in
+    let pos : 0 < known.args.n * 2 ^ er = mul-pos known.requires.positive (two-pow-pos er) in
+    grind (order-two s known.args.n known.args.kneg known.args.kk two, m0, pos)
+
+pub validate-order-returns-then-not-less {𝓁} : validate-order-returns-then-not-less-goal {𝓁}
+validate-order-returns-then-not-less known =
+    let s = known.args.s.now in
+    let n = known.args.n in
+    let two : Scaled.base s ≡ 2 = grind (known.requires.bases, known.if-base-eq10.is, known.fields_of-s.is) in
+    let el = cond (Scaled.negative s) 0 (Scaled.e s) + cond known.args.kneg known.args.kk 0 in
+    let er = cond (Scaled.negative s) (Scaled.e s) 0 + cond known.args.kneg 0 known.args.kk in
+    let el-is = known.exponents-el.ensures.left in
+    let er-is = known.exponents-el.ensures.right in
+    let le : er ≤ el = grind (known.less.ensures.value, known.if-not-less.is, el-is, er-is) in
+    let big : 64 ≤ el - er =
+      grind (known.sub-d.ensures.value, known.less-then-not-less.ensures.value, known.from_u64-then-not-less.ensures.value,
+        known.if-not-less-then-not-less.is, el-is, er-is) in
+    let m1 : 1 ≤ Scaled.m s = grind (known.is_zero.ensures.value, known.if-is_zero.is, known.fields_of-s.is) in
+    let p : 2 ^ 64 ≤ 2 ^ (el - er) = two-pow-le-two-pow 64 (el - er) big in
+    let q : 1 * 2 ^ (el - er) ≤ Scaled.m s * 2 ^ (el - er) = mul-le-mul_right (2 ^ (el - er)) m1 in
+    let spec = order-two s n known.args.kneg known.args.kk two ∙ two-ge (Scaled.m s) n el er le in
+    grind (spec, p, q, known.ranges.n)
+
+pub validate-order-returns-then-not-less-2 {𝓁} : validate-order-returns-then-not-less-2-goal {𝓁}
+validate-order-returns-then-not-less-2 known =
+    let s = known.args.s.now in
+    let n = known.args.n in
+    let two : Scaled.base s ≡ 2 = grind (known.requires.bases, known.if-base-eq10.is, known.fields_of-s.is) in
+    let el = cond (Scaled.negative s) 0 (Scaled.e s) + cond known.args.kneg known.args.kk 0 in
+    let er = cond (Scaled.negative s) (Scaled.e s) 0 + cond known.args.kneg 0 known.args.kk in
+    let el-is = known.exponents-el.ensures.left in
+    let er-is = known.exponents-el.ensures.right in
+    let le : er ≤ el = grind (known.less.ensures.value, known.if-not-less.is, el-is, er-is) in
+    let shift : known.small.result ≡ el - er = grind (known.small.ensures.value, known.sub-d.ensures.value, el-is, er-is) in
+    let spec = order-two s n known.args.kneg known.args.kk two ∙ two-ge (Scaled.m s) n el er le in
+    grind (spec, shift, known.three-then-not-less.ensures.value, known.shl.ensures.value, known.from_u64-nn.ensures.value,
+      known.fields_of-s.is)
+
+pub validate-order-returns-then-not-less-3 {𝓁} : validate-order-returns-then-not-less-3-goal {𝓁}
+validate-order-returns-then-not-less-3 known =
+    let s = known.args.s.now in
+    let n = known.args.n in
+    let two : Scaled.base s ≡ 2 = grind (known.requires.bases, known.if-base-eq10.is, known.fields_of-s.is) in
+    let el = cond (Scaled.negative s) 0 (Scaled.e s) + cond known.args.kneg known.args.kk 0 in
+    let er = cond (Scaled.negative s) (Scaled.e s) 0 + cond known.args.kneg 0 known.args.kk in
+    let el-is = known.exponents-el.ensures.left in
+    let er-is = known.exponents-el.ensures.right in
+    let lt : el < er = grind (known.less.ensures.value, known.if-not-less.is, el-is, er-is) in
+    let w = known.bit_length.result in
+    let wide : w ≤ er - el =
+      grind (known.sub-d-2.ensures.value, known.less-2.ensures.value, known.from_u128.ensures.value, known.if-not-less-2.is,
+        el-is, er-is) in
+    let below : Scaled.m s < 2 ^ w = grind (known.bit_length.ensures.below, known.fields_of-s.is) in
+    let p : 2 ^ w ≤ 2 ^ (er - el) = two-pow-le-two-pow w (er - el) wide in
+    let q : 1 * 2 ^ (er - el) ≤ n * 2 ^ (er - el) = mul-le-mul_right (2 ^ (er - el)) known.requires.positive in
+    let spec = order-two s n known.args.kneg known.args.kk two ∙ two-lt (Scaled.m s) n el er lt in
+    grind (spec, below, p, q)
+
+pub validate-order-small-2-requires {𝓁} : validate-order-small-2-requires-goal {𝓁}
+validate-order-small-2-requires known =
+    let s = known.args.s.now in
+    let w = known.bit_length.result in
+    let w-is : width known.fields_of-s.m ≡ w =
+      width-of-bounds known.fields_of-s.m w known.bit_length.ensures.below known.bit_length.ensures.least in
+    let m-is : Scaled.m s ≡ known.fields_of-s.m = grind (known.fields_of-s.is) in
+    let narrow : width known.fields_of-s.m < 2 ^ 62 = grind (known.requires.size, m-is) in
+    grind (w-is, narrow, known.sub-d-2.ensures.value, known.less-2.ensures.value, known.from_u128.ensures.value,
+      known.if-not-less-2.is)
+
+pub validate-order-returns {𝓁} : validate-order-returns-goal {𝓁}
+validate-order-returns known =
+    let s = known.args.s.now in
+    let n = known.args.n in
+    let two : Scaled.base s ≡ 2 = grind (known.requires.bases, known.if-base-eq10.is, known.fields_of-s.is) in
+    let el = cond (Scaled.negative s) 0 (Scaled.e s) + cond known.args.kneg known.args.kk 0 in
+    let er = cond (Scaled.negative s) (Scaled.e s) 0 + cond known.args.kneg 0 known.args.kk in
+    let el-is = known.exponents-el.ensures.left in
+    let er-is = known.exponents-el.ensures.right in
+    let lt : el < er = grind (known.less.ensures.value, known.if-not-less.is, el-is, er-is) in
+    let shift : known.small-2.result ≡ er - el = grind (known.small-2.ensures.value, known.sub-d-2.ensures.value, el-is, er-is) in
+    let spec = order-two s n known.args.kneg known.args.kk two ∙ two-lt (Scaled.m s) n el er lt in
+    grind (spec, shift, known.three-2.ensures.value, known.shl-2.ensures.value, known.from_u64-nn.ensures.value,
+      known.fields_of-s.is)
+
+-- ---- What `float_check` needs of `scaled`: a base of 10 or 2, and a count and value no larger than
+-- the text allows.
+
+-- A digit is below its base.
+pub digit_in-lt : (b c v : ℕ) → digit_in b c ≡ some v → v < b
+digit_in-lt b c v found =
+    elim (hex_value c) as (λ h. elim h [ | none ↦ none | some w ↦ cond (ltb w b) (some w) none ] ≡ some v → v < b) [
+      | none ↦ λ e. absurd (grind (e))
+      | some w ↦ λ e. grind (e)
+    ] found
+
+-- One more digit in base `b ≤ 16` multiplies the bound by at most 16, which is 4 bits.
+pub digit-step : (a b v l : ℕ) → b ≤ 16 → v < b → (a * b + v + 1) * 2 ^ (4 * l) ≤ (a + 1) * 2 ^ (4 * suc l)
+digit-step a b v l small lt =
+    let ab : a * b ≤ a * 16 = mul-le-mul_left a small in
+    let first : a * b + v + 1 ≤ (a + 1) * 16 = omega only (ab, lt, small) in
+    let grow : (a * b + v + 1) * 2 ^ (4 * l) ≤ (a + 1) * 16 * 2 ^ (4 * l) = mul-le-mul_right (2 ^ (4 * l)) first in
+    let split : 2 ^ (4 * suc l) ≡ 2 ^ 4 * 2 ^ (4 * l) = ap (λ k. 2 ^ k) (let e : 4 * suc l ≡ 4 + 4 * l = omega in e) ∙ pow-add 2 4 (4 * l) in
+    grind (grow, split, mul_assoc (a + 1) 16 (2 ^ (4 * l)))
+
+-- The value read is below the start's value plus one, shifted by 4 bits a byte of text.
+pub read-value-lt : (f b : ℕ) (dot : Bool) (t : List ℕ) (r : Read) → b ≤ 16
+    → Read.value (read_digits f b dot t r) < (Read.value r + 1) * 2 ^ (4 * length t)
+read-value-lt zero b dot t r small = grind (mul-le-mul_left (Read.value r + 1) (two-pow-pos (4 * length t)))
+read-value-lt (suc f) b dot [] r small = grind (pow-zero 2)
+read-value-lt (suc f) b dot (c ∷ t) r small =
+    let l = length t in
+    let ih : (dot' : Bool) (r' : Read) → Read.value (read_digits f b dot' t r') < (Read.value r' + 1) * 2 ^ (4 * l) =
+      λ dot' r'. read-value-lt f b dot' t r' small in
+    let more : (Read.value r + 1) * 2 ^ (4 * l) ≤ (Read.value r + 1) * 2 ^ (4 * suc l) =
+      mul-le-mul_left (Read.value r + 1) (two-pow-le-two-pow (4 * l) (4 * suc l) (omega only)) in
+    let here : Read.value r < (Read.value r + 1) * 2 ^ (4 * suc l) =
+      grind (mul-le-mul_left (Read.value r + 1) (two-pow-pos (4 * suc l))) in
+    let step : (v : ℕ) → digit_in b c ≡ some v
+        → (Read.value r * b + v + 1) * 2 ^ (4 * l) ≤ (Read.value r + 1) * 2 ^ (4 * suc l) =
+      λ v found. digit-step (Read.value r) b v l small (digit_in-lt b c v found) in
+    grind (ih, more, here, step)
+
+-- Each byte of text adds at most one digit to the count.
+pub read-digits-le : (f b : ℕ) (dot : Bool) (t : List ℕ) (r : Read) → Read.digits (read_digits f b dot t r) ≤ Read.digits r + length t
+read-digits-le zero b dot t r = omega
+read-digits-le (suc f) b dot [] r = omega
+read-digits-le (suc f) b dot (c ∷ t) r =
+    let ih : (dot' : Bool) (r' : Read) → Read.digits (read_digits f b dot' t r') ≤ Read.digits r' + length t =
+      λ dot' r'. read-digits-le f b dot' t r' in
+    grind (ih)
+
+-- A number below `2^k` takes at most `k` bits.
+pub width-le : (n k : ℕ) → n < 2 ^ k → width n ≤ k
+width-le n k lt =
+    let cases : (n ≡ 0) ⊎ (0 < n) = omega in
+    elim cases [
+      | inl z ↦ grind (z)
+      | inr pos ↦
+          let bounds = width-bounds n pos in
+          let c : (width n ≤ k) ⊎ (k < width n) = omega in
+          elim c [
+            | inl ok ↦ ok
+            | inr big ↦ absurd (let p = two-pow-le-two-pow k (width n - 1) (omega only (big)) in omega only (p, bounds.0, lt))
+          ]
+    ]
+
+-- A literal's value has base 10 or 2, at most as many digits as its text has bytes, and at most 4
+-- bits a byte.
+pub scaled-fits : (t : List ℕ) → length t < 2 ^ 60
+    → ((Scaled.base (scaled t) ≡ 10) ⊎ (Scaled.base (scaled t) ≡ 2)) × (Scaled.digits (scaled t) < 2 ^ 60)
+      × (width (Scaled.m (scaled t)) < 2 ^ 62)
+scaled-fits t short =
+    let hex = eqb (get_or t 0 0) 48 && (eqb (get_or t 1 0) 120 || eqb (get_or t 1 0) 88) in
+    let body = cond hex (drop 2 t) t in
+    let b = cond hex 16 10 in
+    let r0 : Read = record { value = 0; digits = 0; frac = 0; rest = body } in
+    let r = read_digits (length body) b false body r0 in
+    let within : length body ≤ length t = grind (length-drop 2 t) in
+    let small : b ≤ 16 = grind in
+    let value : Read.value r < 1 * 2 ^ (4 * length body) = read-value-lt (length body) b false body r0 small in
+    let bits : width (Read.value r) ≤ 4 * length body = width-le (Read.value r) (4 * length body) (grind (value)) in
+    let count : Read.digits r ≤ 0 + length body = read-digits-le (length body) b false body r0 in
+    let m-is : Scaled.m (scaled t) ≡ Read.value r = refl in
+    let d-is : Scaled.digits (scaled t) ≡ Read.digits r = refl in
+    let base-is : Scaled.base (scaled t) ≡ cond hex 2 10 = refl in
+    let base : (Scaled.base (scaled t) ≡ 10) ⊎ (Scaled.base (scaled t) ≡ 2) =
+      elim hex as (λ h. let x : ℕ = cond h 2 10 in (x ≡ 10) ⊎ (x ≡ 2)) [ | true ↦ inr refl | false ↦ inl refl ] in
+    (subst (λ x. (x ≡ 10) ⊎ (x ≡ 2)) (sym base-is) base,
+     grind (d-is, count, within, short),
+     grind (m-is, bits, within, short))
+
+pub validate-float_check-overflows-requires {𝓁} : validate-float_check-overflows-requires-goal {𝓁}
+validate-float_check-overflows-requires known =
+    subst (λ x. ((Scaled.base x ≡ 10) ⊎ (Scaled.base x ≡ 2)) × (Scaled.digits x < 2 ^ 60) × (width (Scaled.m x) < 2 ^ 62))
+      (sym known.scaled-s.ensures.value) (scaled-fits known.args.text.now known.requires)
+
+pub validate-float_check-underflows-requires {𝓁} : validate-float_check-underflows-requires-goal {𝓁}
+validate-float_check-underflows-requires known =
+    subst (λ x. ((Scaled.base x ≡ 10) ⊎ (Scaled.base x ≡ 2)) × (Scaled.digits x < 2 ^ 60) × (width (Scaled.m x) < 2 ^ 62))
+      (sym known.scaled-s.ensures.value) (scaled-fits known.args.text.now known.requires)

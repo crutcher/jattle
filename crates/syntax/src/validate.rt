@@ -1,0 +1,144 @@
+//! `validate_tokens` (#92), in parts, each the spec's (`specs/Validate.antt`): first the range check
+//! of floating point literals (`float_check`), on their exact values (`literal::scaled`).
+
+use nat::Nat;
+use crate::literal::{scaled, Scaled};
+use crate::classes::bytes_of;
+
+ghost { use Rattle.syntax.specs.Validate as v };
+ghost { from RattleGenerated.Prelude use cond, ltb, eqb };
+ghost { from Rattle.nat.specs use width };
+ghost { from native.List use length };
+
+/// A number known to fit in 64 bits, as a `u64`.
+fn small(x: &Nat) -> u64
+    requires { x.now < 2 ^ 64 }
+    ensures { result ≡ x.now }
+{
+    match x.to_u64() {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+/// The exponents of two on each side of `order` in base 2: `m × 2^el` against `n × 2^er`.
+fn exponents(s: &Scaled, kneg: bool, kk: u64) -> (Nat, Nat)
+    ensures left { result.0 ≡ cond s.now.negative 0 s.now.e + cond kneg kk 0 }
+    ensures right { result.1 ≡ cond s.now.negative s.now.e 0 + cond kneg 0 kk }
+{
+    let k = Nat::from_u64(kk);
+    let zero = Nat::zero();
+    if s.negative {
+        if kneg { (zero.add(&k), s.e.add(&zero)) } else { (zero.add(&zero), s.e.add(&k)) }
+    } else if kneg {
+        (s.e.add(&k), zero.add(&zero))
+    } else {
+        (s.e.add(&zero), zero.add(&k))
+    }
+}
+
+/// 0, 1 or 2 as `a` is below, equal to or above `b`.
+fn three(a: &Nat, b: &Nat) -> u8
+    ensures { result ≡ cond (ltb a.now b.now) 0 (cond (eqb a.now b.now) 1 2) }
+{
+    if a.less(b) {
+        return 0;
+    }
+    if b.less(a) {
+        return 2;
+    }
+    1
+}
+
+/// How `m × base^±e` compares with `n × 2^±kk` (`v.order`): 0 below, 1 equal, 2 above. In base 10
+/// the exponent is bounded by the caller's guards, and the powers are computed. In base 2 both sides
+/// are powers of two times a number, and the exponents decide unless they are within 64 bits of each
+/// other, so that a binary exponent of any size costs nothing. A shift is at most `m`'s width, which
+/// the caller bounds.
+pub fn order(s: &Scaled, n: u64, kneg: bool, kk: u64) -> u8
+    requires bases { (s.now.base ≡ 10 → s.now.e < 2 ^ 62) × ((s.now.base ≡ 10) ⊎ (s.now.base ≡ 2)) }
+    requires size { width s.now.m < 2 ^ 62 }
+    requires positive { 0 < n }
+    ensures { result ≡ v.order s.now n kneg kk }
+{
+    let nn = Nat::from_u64(n);
+    if s.base == 10 {
+        let one = Nat::from_u64(1);
+        let two_kk = Nat::from_u64(1).shl(kk);
+        let e = small(&s.e);
+        let p = Nat::from_u64(10).pow(e);
+        let left = s.m.mul(if s.negative { &one } else { &p }).mul(if kneg { &two_kk } else { &one });
+        let right = nn.mul(if kneg { &one } else { &two_kk }).mul(if s.negative { &p } else { &one });
+        return three(&left, &right);
+    }
+    // Base 2: m × 2^el against n × 2^er.
+    if s.m.is_zero() {
+        return 0;
+    }
+    let (el, er) = exponents(s, kneg, kk);
+    if !el.less(&er) {
+        let d = el.sub(&er);
+        if !d.less(&Nat::from_u64(64)) {
+            return 2;
+        }
+        return three(&s.m.shl(small(&d)), &nn);
+    }
+    let d = er.sub(&el);
+    if !d.less(&Nat::from_u128(s.m.bit_length())) {
+        return 0;
+    }
+    three(&s.m, &nn.shl(small(&d)))
+}
+
+/// Whether a literal's value rounds to infinity (`v.overflows`).
+fn overflows(single: bool, s: &Scaled) -> bool
+    requires { ((s.now.base ≡ 10) ⊎ (s.now.base ≡ 2)) × (s.now.digits < 2 ^ 60) × (width s.now.m < 2 ^ 62) }
+    ensures { result ≡ v.overflows single s.now }
+{
+    if s.base == 10 {
+        let de = s.e.add(&Nat::from_u64(s.digits));
+        if !s.negative & !de.less(&Nat::from_u64(if single { 40 } else { 310 })) {
+            return true;
+        }
+        if s.negative & !s.e.less(&Nat::from_u64(s.digits + 400)) {
+            return false;
+        }
+    }
+    let o = if single { order(s, (1 << 25) - 1, false, 103) } else { order(s, (1 << 54) - 1, false, 970) };
+    o >= 1
+}
+
+/// Whether a literal's value is not zero but rounds to zero (`v.underflows`).
+fn underflows(single: bool, s: &Scaled) -> bool
+    requires { ((s.now.base ≡ 10) ⊎ (s.now.base ≡ 2)) × (s.now.digits < 2 ^ 60) × (width s.now.m < 2 ^ 62) }
+    ensures { result ≡ v.underflows single s.now }
+{
+    if s.m.is_zero() {
+        return false;
+    }
+    if s.base == 10 {
+        if s.negative & !s.e.less(&Nat::from_u64(s.digits + if single { 50 } else { 330 })) {
+            return true;
+        }
+        if !s.negative & !s.e.add(&Nat::from_u64(s.digits)).less(&Nat::from_u64(1)) {
+            return false;
+        }
+    }
+    order(s, 1, true, if single { 150 } else { 1075 }) <= 1
+}
+
+/// A floating point literal's diagnostic, if it overflows, or underflows to zero (`v.float_check`):
+/// whether it is a warning, and its message. `single` is for a Float32 literal.
+pub fn float_check(single: bool, text: &[u8]) -> Option<(bool, Vec<u8>)>
+    requires { length text.now < 2 ^ 60 }
+    ensures { result ≡ v.float_check single text.now }
+{
+    let s = scaled(text);
+    if overflows(single, &s) {
+        return Some((false, bytes_of(b"overflow in floating point literal")));
+    }
+    if underflows(single, &s) {
+        return Some((true, bytes_of(b"underflow to zero in floating point literal")));
+    }
+    None
+}

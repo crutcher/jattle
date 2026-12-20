@@ -23,6 +23,8 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | `classes` | The classes of token kinds the parser tests, `Prec`, and range tables for `UnicodeOperator`. **Generated.** |
 | `stream` | JuliaSyntax's `ParseStream`: `State`, `Ctx`, `Mark`, `Diagnostic`, and the peek and bump functions. Its types are the ones the spec uses. |
 | `parser` | The recursive descent: each `parse_*` takes `d`, the nesting it has left. `parse_all` is the entry. |
+| `literal` | Numeric literals' exact values: `scaled` (a float as `m × base^±e`), `int_literal`, and `literal_values`, one per node. |
+| `validate` | `validate_tokens`, in parts (#92): so far `float_check`, a float literal's overflow or underflow, on its exact value. |
 
 ## Specs
 
@@ -33,10 +35,11 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | [`Stream.antt`](specs/Stream.antt) | `ParseStream` as a value, and its functions (`peek`, `bump`, `emit`, ...). Bytes count from 0, where JuliaSyntax counts from 1. |
 | [`Parse.antt`](specs/Parse.antt) | The parser: a recursive function is named by a `Which`, and `run` dispatches on it with fuel. `parse_all` is the whole source. |
 | [`Model.antt`](specs/Model.antt) | Which spec `Stream` a Rattle `State` is (`model`), `total` (the tokens' bytes), and `runs`, `run` at a depth. |
-| [`Validate.antt`](specs/Validate.antt) | `validate`: JuliaSyntax's `validate_tokens` (error messages, escapes, float ranges, sorted diagnostics). Spec only. |
+| [`Validate.antt`](specs/Validate.antt) | `validate`: JuliaSyntax's `validate_tokens` (error messages, escapes, float ranges, sorted diagnostics). The code has `float_check` so far. |
+| [`Literal.antt`](specs/Literal.antt) | Integer literals' values (`int_literal`) and `values`, a value per node. |
 
 [`lemmas/`](lemmas) (`Classes`, generated, and `Model`) is what other crates may import.
-[`proofs/`](proofs) holds the loop invariants and the answers for `stream`.
+[`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`) and `validate` (`Validate.antt`).
 
 ## How it is checked
 
