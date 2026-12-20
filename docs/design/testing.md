@@ -77,7 +77,7 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
 | `nat/laws` | One test that runs every property with one recorder and one config. | Left to `check` (#132). |
 | `check`'s tests | `falsify` gives `Option<(Vec<u64>, u64)>`, and the test asserts `matches!(found, Some(_))`, then the stream's length and each choice. | `assert_that!(found, some((elements_are![eq(1000)], anything())))`: a tuple of matchers matches a tuple (#52). |
 | `testkit`'s tests | Text is printed for a person to read, and nothing checks it. | `expect_that!(&mut recorder, text.bytes(), eq(b"..."))`, as `expect`'s own tests do. |
-| `syntax`'s tests | Bare `assert!`s on `bool`s, and a conformance test that compares token lines in Python. | `crates/syntax/matchers` (#53): tokens with their text, `tok` and `tokens_are!`, and the conformance test reporting through `expect_that!`. Tree matchers next (#54). |
+| `syntax`'s tests | Bare `assert!`s on `bool`s, and a conformance test that compares token lines in Python. | `crates/syntax/matchers`: tokens with their text, `tok` and `tokens_are!` (#53); green trees and `tree_is`, which shows the smallest subtree that differs (#54). Both conformance tests report through `expect_that!`. |
 | Tests of messages (`expect`'s own) | A text that should read exactly so, where the line number is part of it. | `let line = line!();` beside the check, and the expected text built with it. |
 
 So beside the generic matchers, the plan has these helpers:

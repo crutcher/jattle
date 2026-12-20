@@ -1,10 +1,12 @@
-"""Writes src/names.rt: each token kind's name in Jattle and in Julia, as a `match` over `Kind`.
+"""Writes src/names.rt: each token kind's and each tree head's name in Jattle and in Julia, as
+`match`es over `Kind` and `Head`.
 
   python3 crates/syntax/matchers/names.py
 
-Run it when `Kind` (crates/syntax/src/token.rt) changes. The `match` is exhaustive, so a kind that
-is added or renamed fails the build until this runs again. Julia's names come from
-tests/conformance/lexer/julia_names.py, as the conformance tests read them.
+Run it when `Kind` (crates/syntax/src/token.rt) or `Head` (crates/syntax/src/tree.rt) changes. The
+`match`es are exhaustive, so a kind or head that is added or renamed fails the build until this runs
+again. Julia's names come from tests/conformance/lexer/julia_names.py and tools/spec_parse.py
+(`HEAD_NAMES`), as the conformance tests and the spec checks read them.
 """
 import pathlib
 import re
@@ -12,7 +14,9 @@ import sys
 
 root = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / "tests/conformance/lexer"))
+sys.path.insert(0, str(root / "tools"))
 from julia_names import julia_name  # noqa: E402
+from spec_parse import HEAD_NAMES  # noqa: E402
 
 body = re.search(r"pub enum Kind \{(.*?)^\}", (root / "crates/syntax/src/token.rt").read_text(), re.S | re.M).group(1)
 kinds = re.findall(r"^\s*(\w+)(\(\w+\))?,", body, re.M)
@@ -28,12 +32,21 @@ for name, payload in kinds:
         continue
     arms.append(f"        Kind::{name} => ({quoted(name)}, {quoted(julia_name(name))}),")
 
+heads_body = re.search(r"pub enum Head \{(.*?)^\}", (root / "crates/syntax/src/tree.rt").read_text(), re.S | re.M).group(1)
+heads = re.findall(r"^\s*(\w+)(\(\w+\))?,", heads_body, re.M)
+head_arms = []
+for name, payload in heads:
+    if payload:
+        continue
+    head_arms.append(f"        Head::{name} => {quoted(HEAD_NAMES.get(name, name.lower()))},")
+
 out = f"""//! Each token kind's name, in Jattle (its variant) and in Julia (as JuliaSyntax prints it, and as
-//! the conformance corpus writes it). Written by names.py from crates/syntax/src/token.rt; don't
-//! edit it by hand. The `match` is exhaustive, so a kind that is added or renamed fails the build
-//! until names.py runs again.
+//! the conformance corpus writes it), and each tree head's name in Julia. Written by names.py from
+//! crates/syntax/src/token.rt and tree.rt; don't edit it by hand. The `match`es are exhaustive, so
+//! a kind or head that is added or renamed fails the build until names.py runs again.
 
 use syntax::token::Kind;
+use syntax::tree::Head;
 
 /// The names of `kind` in Jattle and in Julia, or `None` for an operator outside ASCII, which
 /// Julia names by its character.
@@ -43,6 +56,15 @@ pub fn names(kind: Kind) -> Option<(&'static str, &'static str)> {{
         Kind::UnicodeOperator(_) => return None,
     }})
 }}
+
+/// Julia's name of a head that isn't a token's kind, as JuliaSyntax prints it in a green tree, or
+/// `None` for `Head::Token`, which is named by its kind.
+pub fn head_name(head: Head) -> Option<&'static str> {{
+    Some(match head {{
+{chr(10).join(head_arms)}
+        Head::Token(_) => return None,
+    }})
+}}
 """
 (pathlib.Path(__file__).parent / "src/names.rt").write_text(out)
-print(f"wrote {len(arms)} kinds")
+print(f"wrote {len(arms)} kinds and {len(head_arms)} heads")
