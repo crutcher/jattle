@@ -50,7 +50,20 @@ function run(t)
     shown * " " * (isempty(printed) ? "-" : bytes2hex(printed))
 end
 
+# A float literal's value: `f` and its bits in hex; `error` where Julia's parser refuses it; an integer as
+# `show_value` gives it, and a Float32 literal, which M4 doesn't support yet, as `Unsupported`.
+function floatlit(t)
+    v = try
+        include_string(Module(), text_of(t))
+    catch e
+        e = e isa LoadError ? e.error : e
+        e isa Base.Meta.ParseError ? (return "error") : rethrow()
+    end
+    v isa Float64 ? "f" * string(reinterpret(UInt64, v), base = 16) : show_value(v)
+end
+
 const OPS = Dict(
     "call" => call,
+    "floatlit" => floatlit,
     "run" => run,
 )
