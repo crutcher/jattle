@@ -39,7 +39,7 @@ Each user sees only the outermost layer it needs. The shared parts underneath ar
    - **Carry chains.** One proved pattern serves `add`, `sub`, `mul_small_add` and the shifts. Each walks limbs with a word of carry, and they share one set of lemmas on `value_below` (the limb lemmas in `proofs/Limbs.antt`, to be exported through `lemmas/` for the crates above (#118)).
    - **`divrem_small`.** Text in a base and decimal conversion both use it.
    - **`round_to`.** It serves `BigFloat`, conversion to `Float64` and `Float32`, the values of float literals, and `validate_tokens`.
-3. **`BigInt`** (`crates/bigint`, #96): a sign and a `Nat`, with the model `ℤ`. The three division roundings come from `Nat.divrem` and an adjustment. Two's complement bit operations come from the magnitude operations, through the identity `-x = !(x - 1)`.
+3. **`BigInt`** (`crates/bigint`, #96): a sign and a `Nat`, with the model `ℤ` of Rattle's own integer contracts (`RattleIntegers`), so its contracts compose with `i64`'s. It is built on `Nat`'s contracts, not on limbs, so it needs facts about `ℤ` (in `std.Int` and `RattleIntegers`), not a limb library (#118). Its first layer is arithmetic and comparison, proved by the default tactic case by case on the signs. The three division roundings come from `Nat.divrem` and an adjustment. Two's complement bit operations come from the magnitude operations, through the identity `-x = !(x - 1)`.
 4. **`BigFloat`** (`crates/bigfloat`, #97): a sign, a `Nat` mantissa, an exponent, a precision and the special values. Every operation is the exact result passed through `round_to`.
 
 ## Tooling, from the start

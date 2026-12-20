@@ -1,0 +1,129 @@
+//! The laws of `BigInt`'s operations, as property tests (crates/check) whose checks are `expect`'s
+//! matchers, so a failure says what was expected and found. The crate has only tests.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests {
+    use bigint::BigInt;
+    use check::{check, edgy_u64, more, Choices, Config, Property};
+    use expect::{eq, verify_that};
+    use nat::Nat;
+    use testkit::{Recorder, Text};
+
+    /// An integer: a sign, then a few limbs, each an edge value about half the time.
+    fn int(c: &mut Choices) -> BigInt {
+        let negative = c.draw(1) == 1;
+        let mut limbs = Vec::new();
+        while limbs.len() < 64 && more(c, 3) {
+            limbs.push(edgy_u64(c));
+        }
+        let n = Nat::from_limbs(limbs);
+        if negative {
+            return BigInt::from_negated_nat(n);
+        }
+        BigInt::from_nat(n)
+    }
+
+    const HEX: &[u8] = b"0123456789abcdef";
+
+    /// An integer as text, `-` and hex digits: one text for each integer, so equal texts are equal
+    /// integers, and a failure shows both.
+    fn text(n: &BigInt) -> Vec<u8> {
+        let mut out = Vec::new();
+        if n.is_negative() {
+            out.push(b'-');
+        }
+        let digits = n.magnitude().to_digits(16);
+        if digits.len() == 0 {
+            out.push(b'0');
+        }
+        for d in digits {
+            out.push(HEX[(d % 16) as usize]);
+        }
+        out
+    }
+
+    fn put(why: &mut Text, name: &[u8], n: &BigInt) {
+        why.push(name);
+        why.push(b" = ");
+        why.push(&text(n));
+        why.push(b" ");
+    }
+
+    /// `(a + b) - b == a`, and `a - b == a + (-b)`.
+    struct AddsBack;
+
+    impl Property for AddsBack {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = int(c);
+            let b = int(c);
+            put(why, b"a", &a);
+            put(why, b"b", &b);
+            why.push(b"\n");
+            verify_that!(why, text(&a.add(&b).sub(&b)), eq(text(&a)))
+                && verify_that!(why, text(&a.sub(&b)), eq(text(&a.add(&b.negate()))))
+        }
+    }
+
+    /// `a + b == b + a`, `a * b == b * a`, and `a * (b + c) == a * b + a * c`.
+    struct Ring;
+
+    impl Property for Ring {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = int(c);
+            let b = int(c);
+            let d = int(c);
+            put(why, b"a", &a);
+            put(why, b"b", &b);
+            put(why, b"c", &d);
+            why.push(b"\n");
+            verify_that!(why, text(&a.add(&b)), eq(text(&b.add(&a))))
+                && verify_that!(why, text(&a.mul(&b)), eq(text(&b.mul(&a))))
+                && verify_that!(why, text(&a.mul(&b.add(&d))), eq(text(&a.mul(&b).add(&a.mul(&d)))))
+        }
+    }
+
+    /// `-(-a) == a`, `a + (-a) == 0`, and zero is never negative.
+    struct Negates;
+
+    impl Property for Negates {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = int(c);
+            put(why, b"a", &a);
+            why.push(b"\n");
+            verify_that!(why, text(&a.negate().negate()), eq(text(&a)))
+                && verify_that!(why, text(&a.add(&a.negate())), eq(b"0".to_vec()))
+        }
+    }
+
+    /// Exactly one of `a < b`, `a == b` and `b < a`, and `a < b` just when `a - b` is negative.
+    struct Orders;
+
+    impl Property for Orders {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = int(c);
+            let b = if more(c, 1) { int(c) } else { a.clone() };
+            put(why, b"a", &a);
+            put(why, b"b", &b);
+            why.push(b"\n");
+            let lt = a.less(&b);
+            let one = (lt as u8) + (a.equal(&b) as u8) + (b.less(&a) as u8);
+            verify_that!(why, one, eq(1)) && verify_that!(why, a.sub(&b).is_negative(), eq(lt))
+        }
+    }
+
+    #[test]
+    fn laws() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        let config = Config { cases: 500, seed: 1 };
+        check(b"adds_back", &AddsBack, config, &mut recorder);
+        check(b"ring", &Ring, config, &mut recorder);
+        check(b"negates", &Negates, config, &mut recorder);
+        check(b"orders", &Orders, config, &mut recorder);
+        recorder.finish()
+    }
+}
