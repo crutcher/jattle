@@ -1,0 +1,229 @@
+//! `Show`: how a value is printed in a failure.
+//!
+//! Every check prints the value that it was given, and most matchers print what they expect, so
+//! the types of both need `Show`. This module has it for integers (in decimal), `bool`, `char`,
+//! `&str` and `String` (quoted, with escapes), `Vec<T>` and `&[T]`, `Option`, `Result`, and pairs
+//! and triples. A user implements it for a type of their own, such as a token.
+//!
+//! A list prints as `[a, b]`, except a list of bytes, which prints as `b"text"`, with `\xNN` for
+//! the bytes outside ASCII's printable ones. That is `show_list`, which `u8` overrides. Text has no
+//! contract: showing is proved total, and its output is tested.
+
+use testkit::Text;
+
+/// How a value is printed in a failure. Implement it for a type that a test matches on.
+pub trait Show {
+    /// Writes the value to `out`, as a test's reader would want to see it.
+    fn show(&self, out: &mut Text);
+
+    /// Prints a list of these, as `[a, b, c]`. A type may print its lists in another way, as `u8`
+    /// prints `b"text"`.
+    fn show_list(items: &[Self], out: &mut Text) {
+        out.push_byte(b'[');
+        let mut first = true;
+        for item in items {
+            if !first {
+                out.push(b", ");
+            }
+            item.show(out);
+            first = false;
+        }
+        out.push_byte(b']');
+    }
+}
+
+/// Prints `bytes` between quotes, with `\` before a quote or a `\`, and `\n`, `\t`, `\r` and `\xNN`
+/// for the other control bytes. A byte from 0x80 on is printed as it is if `utf8` is true, and as
+/// `\xNN` if it isn't.
+pub fn push_quoted(out: &mut Text, bytes: &[u8], utf8: bool) {
+    out.push_byte(b'"');
+    for &b in bytes {
+        if b == b'"' || b == b'\\' {
+            out.push_byte(b'\\');
+            out.push_byte(b);
+        } else if b == b'\n' {
+            out.push(b"\\n");
+        } else if b == b'\t' {
+            out.push(b"\\t");
+        } else if b == b'\r' {
+            out.push(b"\\r");
+        } else if b < 0x20 || b == 0x7f || (b >= 0x80 && !utf8) {
+            out.push(b"\\x");
+            push_hex_byte(out, b);
+        } else {
+            out.push_byte(b);
+        }
+    }
+    out.push_byte(b'"');
+}
+
+/// A byte as two hex digits.
+fn push_hex_byte(out: &mut Text, b: u8) {
+    let digits = b"0123456789abcdef";
+    out.push_byte(digits[(b >> 4) as usize]);
+    out.push_byte(digits[(b & 15) as usize]);
+}
+
+/// A signed number in decimal.
+fn push_signed(out: &mut Text, n: i64) {
+    if n < 0 {
+        out.push_byte(b'-');
+    }
+    out.push_decimal(n.unsigned_abs());
+}
+
+impl Show for u8 {
+    fn show(&self, out: &mut Text) {
+        out.push_decimal(*self as u64);
+    }
+
+    fn show_list(items: &[u8], out: &mut Text) {
+        out.push_byte(b'b');
+        push_quoted(out, items, false);
+    }
+}
+
+impl Show for u16 {
+    fn show(&self, out: &mut Text) {
+        out.push_decimal(*self as u64);
+    }
+}
+
+impl Show for u32 {
+    fn show(&self, out: &mut Text) {
+        out.push_decimal(*self as u64);
+    }
+}
+
+impl Show for u64 {
+    fn show(&self, out: &mut Text) {
+        out.push_decimal(*self);
+    }
+}
+
+impl Show for usize {
+    fn show(&self, out: &mut Text) {
+        out.push_decimal(*self as u64);
+    }
+}
+
+impl Show for i8 {
+    fn show(&self, out: &mut Text) {
+        push_signed(out, *self as i64);
+    }
+}
+
+impl Show for i16 {
+    fn show(&self, out: &mut Text) {
+        push_signed(out, *self as i64);
+    }
+}
+
+impl Show for i32 {
+    fn show(&self, out: &mut Text) {
+        push_signed(out, *self as i64);
+    }
+}
+
+impl Show for i64 {
+    fn show(&self, out: &mut Text) {
+        push_signed(out, *self);
+    }
+}
+
+impl Show for isize {
+    fn show(&self, out: &mut Text) {
+        push_signed(out, *self as i64);
+    }
+}
+
+impl Show for bool {
+    fn show(&self, out: &mut Text) {
+        out.push(if *self { b"true" } else { b"false" });
+    }
+}
+
+impl Show for char {
+    fn show(&self, out: &mut Text) {
+        let mut buffer = [0u8; 4];
+        let text = self.encode_utf8(&mut buffer);
+        out.push_byte(b'\'');
+        out.push(text.as_bytes());
+        out.push_byte(b'\'');
+    }
+}
+
+impl<'a> Show for &'a str {
+    fn show(&self, out: &mut Text) {
+        push_quoted(out, self.as_bytes(), true);
+    }
+}
+
+impl Show for String {
+    fn show(&self, out: &mut Text) {
+        push_quoted(out, self.as_bytes(), true);
+    }
+}
+
+impl<T: Show> Show for Vec<T> {
+    fn show(&self, out: &mut Text) {
+        T::show_list(self.as_slice(), out);
+    }
+}
+
+impl<'a, T: Show> Show for &'a [T] {
+    fn show(&self, out: &mut Text) {
+        T::show_list(*self, out);
+    }
+}
+
+impl<T: Show> Show for Option<T> {
+    fn show(&self, out: &mut Text) {
+        match self {
+            Some(x) => {
+                out.push(b"Some(");
+                x.show(out);
+                out.push_byte(b')');
+            }
+            None => out.push(b"None"),
+        }
+    }
+}
+
+impl<T: Show, E: Show> Show for Result<T, E> {
+    fn show(&self, out: &mut Text) {
+        match self {
+            Ok(x) => {
+                out.push(b"Ok(");
+                x.show(out);
+            }
+            Err(e) => {
+                out.push(b"Err(");
+                e.show(out);
+            }
+        }
+        out.push_byte(b')');
+    }
+}
+
+impl<A: Show, B: Show> Show for (A, B) {
+    fn show(&self, out: &mut Text) {
+        out.push_byte(b'(');
+        self.0.show(out);
+        out.push(b", ");
+        self.1.show(out);
+        out.push_byte(b')');
+    }
+}
+
+impl<A: Show, B: Show, C: Show> Show for (A, B, C) {
+    fn show(&self, out: &mut Text) {
+        out.push_byte(b'(');
+        self.0.show(out);
+        out.push(b", ");
+        self.1.show(out);
+        out.push(b", ");
+        self.2.show(out);
+        out.push_byte(b')');
+    }
+}

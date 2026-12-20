@@ -19,7 +19,7 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
    - **A report channel.** A failure has to be printed from a test, and in Rattle that means a test with `io` clauses (`println!` needs `#[unconfined]`). The kit has the one place that writes.
    - **A recorder of failures,** which is linear, so it can't be dropped with failures unreported.
    - **A deterministic generator of random numbers** (`splitmix64`), seeded.
-2. **`expect`** (M3): matchers and `expect_that!`/`assert_that!` over the kit's recorder.
+2. **`expect`** (M3): matchers and `expect_that!`/`assert_that!` over the kit's recorder. See [the matchers](#the-matchers-expect).
 3. **`check`** (#105): property tests over the kit.
    - **One stream of choices.** Generators draw bounded words from it, and the stream is the test case.
    - **Shrinking works on the stream,** so no generator needs a shrinker of its own, and a shrunk case is always one that the generator can make.
@@ -31,12 +31,51 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
    - **Regressions are operation lines, not streams.** A stream means something else once a generator changes, but a line doesn't.
    - **The engine has its own tests** (`tools/difftest_test.py`, run by presubmit), with no driver or Julia. A planted carry bug shrinks to `2 · (2^64 - 1)`.
 
+## The matchers (`expect`)
+
+### Who uses them, and for what
+
+| User | Values | Needs |
+|---|---|---|
+| The lexer's tests (#53) | `Vec<Token>`, `Kind`, source bytes | Elements in order, a token's kind and length. A failure shows the source around the first token that differs. |
+| The parser's tests (#54) | Trees, and their S-expressions | A node's head and children, recursively. A failure shows the smallest subtree that differs. So users write matchers of their own, for recursive types. |
+| `check`'s properties (#105) | Anything that a generator draws | A check that writes why it failed into the property's `why`, and returns a `bool`. No recorder, and no printing. |
+| `Nat`, `BigInt`, `BigFloat` | Numbers, `Vec<u64>` limbs | Equality and order, and the value printed in the failure (limbs in hex, through an impl of the user's). |
+| Lowering and the interpreter | IR, values, `Result`s of Julia errors | `ok`, `err`, `some`, `none`, a field of a struct, and matchers of their own. |
+| Diagnostics | Messages, as bytes or `&str` | `starts_with`, `ends_with`, `contains_substring`. |
+| Proved tests | Anything | A matcher's result as a fact: `eq(3).matches(&x)` is true only if `x ≡ 3`, and code after `assert_that!` knows that the value matched. |
+| Tests in a `#![total]` crate (`syntax`, `nat`) | | Matching is total. Printing isn't, so a test that prints is `#[partial]`. |
+
+### Design
+
+- **A matcher is a generic struct**, with no `dyn` and no closure. `Matcher<T>` has a ghost member `spec : Self → T → Bool`, and `matches` ensures `result ≡ spec self.now actual.now`. So `eq(x)`'s spec is `PartialEq`'s `eq a x`, and a proof sees through it.
+- **Text has no contract.** `describe(positive, out)` says what the matcher wants, or with `positive` false what it rules out, such as "is equal to 3" and "isn't equal to 3". `not` just flips it. `explain(actual, out)` says why this value did or didn't match. By default that is "which " and the description that holds.
+- **`Show` prints values,** into the kit's `Text`. Users implement it for their own types. A list of bytes prints as `b"text"`, and anything else as `[a, b]`, since `show_list` is a method that `u8` overrides.
+- **Three ways to check, over one function that writes the failure.**
+  - `verify_that!(why, actual, matcher)` writes the failure into `why`, a `&mut Text`, and returns the result. It is for `check`'s properties and for testing matchers.
+  - `expect_that!(&mut recorder, actual, matcher)` reports the failure, records it, and returns the result. The test goes on, and fails when it returns `recorder.finish()`.
+  - `assert_that!(actual, matcher)` reports the failure and aborts. After it, the spec holds.
+
+  A failure reads:
+
+  ```
+  crates/syntax/src/lexer.rt:120: expect_that!(tokens.len(), eq(3))
+    Expected: is equal to 3
+      Actual: 4,
+        which isn't equal to 3
+  ```
+- **Internal components that users don't see:**
+  - **A list of matchers,** `Nil` and `Cons<M, R>`, which a macro builds from `a, b, c`. Its ghost member is the list of the matchers' specs, `List (T → Bool)`. `all_of!`, `any_of!`, `elements_are!` and `unordered_elements_are!` are each a spec over that list (`all`, `any`, pairwise, and a matching), and each recurses down the list, so no loop needs an invariant.
+  - **`Seq`, what a container matcher sees:** the elements of a `Vec<T>`, a `&[T]`, a `String` or a `&str`, as a slice. So one matcher serves all of them, and text matchers are container matchers over bytes.
+- **What the library proves of itself:** it is memory safe; matching, describing and showing are total; and each matcher's result is its spec. The tests check the text, and a planted bug in each matcher fails the build or a test.
+
 ## Order
 
 1. Find where a test can print, which is #49's first question, since it decides `testkit`'s report channel.
 2. `testkit` and the first `expect` layer (#49).
 3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user.
 4. difftest moves to the choice stream. (Done.)
+5. The rest of `expect`: combinators (#50), containers and text (#51), `Option`, `Result` and fields (#52). Then the lexer's and parser's tests move to it (#53, #54).
 
 ## Back-ports
 
