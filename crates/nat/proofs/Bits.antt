@@ -1,0 +1,250 @@
+-- Limbs as bits: a limb of a number is a quotient and a remainder by powers of 2, and so is each bit.
+-- Every bit operation of `Nat` is proved through these.
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Limbs use AreLimbs, limb_weight, value_below
+from Rattle.nat.specs use value, logic, word_logic
+from Rattle.nat.types use Logic, And, Or, Xor, AndNot
+from std.Bool use beq
+from Rattle.nat.crate.proofs.Limbs use
+    limb_weight-zero, limb_weight-suc, value-cons, value-nil, value-ext, value_below-cons, value_below-zero, value_fits,
+    weight-pos, value_below-suc, value_below_same
+from RattleGenerated.Prelude use
+    Bool, List, [], ◌∷◌, ◌⊎◌, inl, inr, ◌&&◌, ◌||◌, ltb, eqb, not, bit_and, bit_or, bit_xor, true, false, take, ◌++◌
+from native.Bits use
+    test_bit, test_bit-div-two-pow, test_bit-mod-two-pow, two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow, log2_self-le,
+    lt-log2_self, eq_of_test_bit-eq, test_bit_def, bit_and-two-pow-sub-one, test_bit-bit_and, test_bit-bit_or,
+    test_bit-bit_xor, test_bit-bit_not, bit_not, bit_not_of_lt, bit_and-bit_not-add, test_bit_of_lt-two-pow,
+    lt-two-pow_self, bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow, zero-bit_and, zero-bit_or, zero-bit_xor
+from native.List use drop, elements, get_or, length, lengths
+from native.Nat use
+    add-mul-div_left, add-mul-mod_self_left, div-add-mod, div-div-eq-div-mul, mod-eq_of_lt, pow-add, mul-add-div, mod-lt,
+    mul-le-mul_left, mul-le-mul_right, mul-lt-mul_of_pos_right
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+pub weight-pow : (i : ℕ) → limb_weight i ≡ 2 ^ (64 * i)
+weight-pow zero = grind only (limb_weight-zero)
+weight-pow (suc i) = grind (limb_weight-suc i, weight-pow i, pow-add 2 (64 * i) 64)
+
+pub value_below-nil : (n : ℕ) → value_below [] n ≡ 0
+value_below-nil n = grind (value-ext [] n (omega only), value-nil)
+
+-- The limbs from `w` up hold the number's quotient by the weight of limb `w`.
+pub value-drop : (xs : List ℕ) (w : ℕ) → value xs ≡ value_below xs w + limb_weight w * value (drop w xs)
+value-drop xs zero = grind (value_below-zero xs, limb_weight-zero)
+value-drop [] (suc w) = grind (value_below-nil (suc w), value-nil)
+value-drop (x ∷ ys) (suc w) =
+    grind (value-cons x ys, value-drop ys w, value_below-cons x ys w, limb_weight-suc w)
+
+pub value-div-weight : (xs : List ℕ) (w : ℕ) → AreLimbs xs → value xs / limb_weight w ≡ value (drop w xs)
+value-div-weight xs w fit =
+    let split = value-drop xs w in
+    let low = value_fits xs w fit in
+    grind (split, low, add-mul-div_left (value_below xs w) (value (drop w xs)) (weight-pos w))
+
+pub value-mod-weight : (xs : List ℕ) (w : ℕ) → AreLimbs xs → value xs % limb_weight w ≡ value_below xs w
+value-mod-weight xs w fit =
+    let split = value-drop xs w in
+    let low = value_fits xs w fit in
+    grind (split, low, add-mul-mod_self_left (value_below xs w) (limb_weight w) (value (drop w xs)), mod-eq_of_lt low)
+
+-- The first limb of a list is its value's remainder by 2^64.
+pub value-mod-word : (xs : List ℕ) → AreLimbs xs → value xs % 2 ^ 64 ≡ get_or xs 0 0
+value-mod-word [] _ = grind (value-nil)
+value-mod-word (x ∷ ys) fit =
+    let small : x < 2 ^ 64 = grind (fit 0) in
+    grind (value-cons x ys, add-mul-mod_self_left x (2 ^ 64) (value ys), mod-eq_of_lt small)
+
+pub drop-limbs : (xs : List ℕ) (w : ℕ) → AreLimbs xs → AreLimbs (drop w xs)
+drop-limbs xs w fit i = grind (elements, lengths, fit (w + i))
+
+-- Limb `i` of a number.
+pub limb-of-value : (xs : List ℕ) (i : ℕ) → AreLimbs xs → value xs / limb_weight i % 2 ^ 64 ≡ get_or xs i 0
+limb-of-value xs i fit =
+    grind (value-div-weight xs i fit, value-mod-word (drop i xs) (drop-limbs xs i fit), elements, lengths)
+
+-- Bit `k` of a number is bit `k % 64` of limb `k / 64`.
+pub test_bit-value : (xs : List ℕ) (k : ℕ) → AreLimbs xs
+    → test_bit (value xs) k ≡ test_bit (get_or xs (k / 64) 0) (k % 64)
+test_bit-value xs k fit =
+    let q = k / 64 in
+    let r = k % 64 in
+    let split : k ≡ 64 * q + r = omega only in
+    let shifted : test_bit (value xs / 2 ^ (64 * q)) r ≡ test_bit (value xs) (64 * q + r) =
+      test_bit-div-two-pow (64 * q) (value xs) r in
+    let low : test_bit (value xs / 2 ^ (64 * q) % 2 ^ 64) r ≡ test_bit (value xs / 2 ^ (64 * q)) r =
+      grind (test_bit-mod-two-pow 64 (value xs / 2 ^ (64 * q)) r) in
+    let limb : value xs / 2 ^ (64 * q) % 2 ^ 64 ≡ get_or xs q 0 = grind (limb-of-value xs q fit, weight-pow q) in
+    grind only (split, shifted, low, limb)
+
+-- ---- Powers
+
+-- A power of 2 is a limb weight times a power below 2^64.
+pub pow-split : (k : ℕ) → 2 ^ k ≡ limb_weight (k / 64) * 2 ^ (k % 64)
+pow-split k =
+    let split : k ≡ 64 * (k / 64) + k % 64 = omega only in
+    grind (weight-pow (k / 64), pow-add 2 (64 * (k / 64)) (k % 64), split)
+
+-- `1 << r` on a word.
+pub small-pow : (r : ℕ) → r < 64 → 1 * 2 ^ r % 2 ^ 64 ≡ 2 ^ r
+small-pow r lt = grind (mod-eq_of_lt (two-pow-lt-two-pow r 64 lt))
+
+-- ---- Widths
+
+-- A number whose top limb is `t`, at `n`, takes `64 n + log2 t + 1` bits.
+pub width-of-top : (xs : List ℕ) (n t : ℕ) → AreLimbs xs → length xs ≡ n + 1 → get_or xs n 0 ≡ t → 0 < t
+    → (value xs < 2 ^ (64 * n + (log2 t + 1))) × (2 ^ (64 * n + log2 t) ≤ value xs)
+width-of-top xs n t fit len top pos =
+    let split : value xs ≡ value_below xs n + t * limb_weight n = grind (value_below-suc xs n, len, top) in
+    let low = value_fits xs n fit in
+    let w = weight-pow n in
+    let hi : t + 1 ≤ 2 ^ (log2 t + 1) = grind (lt-log2_self t) in
+    let lo : 2 ^ log2 t ≤ t = log2_self-le t pos in
+    let up = mul-le-mul_right (limb_weight n) hi in
+    let down = mul-le-mul_right (limb_weight n) lo in
+    ( grind (split, low, w, up, pow-add 2 (64 * n) (log2 t + 1))
+    , grind (split, w, down, pow-add 2 (64 * n) (log2 t)) )
+
+-- ---- Remainders
+
+-- What is below a weight stays when the part above is cut.
+pub mod-mixed : (l w d p : ℕ) → l < w → 0 < p → (l + w * d) % (w * p) ≡ l + w * (d % p)
+mod-mixed l w d p lt pos =
+    let parts : d ≡ p * (d / p) + d % p = sym (div-add-mod d p) in
+    let small : d % p + 1 ≤ p = omega only (mod-lt d pos) in
+    let fits : w * (d % p + 1) ≤ w * p = mul-le-mul_left w small in
+    let total : l + w * d ≡ (l + w * (d % p)) + (w * p) * (d / p) = grind (parts) in
+    let below : l + w * (d % p) < w * p = grind (fits, lt) in
+    grind only (total, add-mul-mod_self_left (l + w * (d % p)) (w * p) (d / p), mod-eq_of_lt below)
+
+-- A word's low bits are those of any number that it starts.
+pub mod-low : (x r b : ℕ) → b ≤ 64 → (x + 2 ^ 64 * r) % 2 ^ b ≡ x % 2 ^ b
+mod-low x r b le =
+    let split : 2 ^ 64 ≡ 2 ^ b * 2 ^ (64 - b) = grind (pow-add 2 b (64 - b)) in
+    grind (split, add-mul-mod_self_left x (2 ^ b) (2 ^ (64 - b) * r))
+
+-- The low `64 w + b` bits of a number with more than `w` limbs.
+pub value-low : (xs : List ℕ) (w b : ℕ) → AreLimbs xs → w < length xs → b < 64
+    → value xs % 2 ^ (64 * w + b) ≡ value_below xs w + get_or xs w 0 % 2 ^ b * limb_weight w
+value-low xs w b fit inside small =
+    let d = value (drop w xs) in
+    let split = value-drop xs w in
+    let low = value_fits xs w fit in
+    let parts : d ≡ d % 2 ^ 64 + 2 ^ 64 * (d / 2 ^ 64) = grind (div-add-mod d (2 ^ 64)) in
+    let word : d % 2 ^ 64 ≡ get_or xs w 0 = grind (value-mod-word (drop w xs) (drop-limbs xs w fit), elements, lengths) in
+    let head : d % 2 ^ b ≡ get_or xs w 0 % 2 ^ b =
+      grind (parts, word, mod-low (d % 2 ^ 64) (d / 2 ^ 64) b (omega only small)) in
+    let p : 2 ^ (64 * w + b) ≡ limb_weight w * 2 ^ b = grind (weight-pow w, pow-add 2 (64 * w) b) in
+    let cut = mod-mixed (value_below xs w) (limb_weight w) d (2 ^ b) low (two-pow-pos b) in
+    grind (split, p, cut, head)
+
+-- A number of `n` limbs is below any power of 2 of at least `64 n` bits.
+pub value-below-pow : (xs : List ℕ) (k : ℕ) → AreLimbs xs → 64 * length xs ≤ k → value xs < 2 ^ k
+value-below-pow xs k fit le =
+    grind (value_fits xs (length xs) fit, weight-pow (length xs), two-pow-le-two-pow (64 * length xs) k le)
+
+-- ---- The lowest bit that is set
+
+pub value_below-of-zeros : (xs : List ℕ) (i : ℕ) → ((j : ℕ) → j < i → get_or xs j 0 ≡ 0) → value_below xs i ≡ 0
+value_below-of-zeros xs i zeros =
+    grind (value_below_same xs [] i (λ j lt. grind (zeros j lt, elements)), value_below-nil i)
+
+pub lowest-one : (xs : List ℕ) (i t : ℕ) → AreLimbs xs
+    → ((j : ℕ) → j < i → get_or xs j 0 ≡ 0)
+    → t < 64 → get_or xs i 0 % 2 ^ t ≡ 0 → get_or xs i 0 / 2 ^ t % 2 ≡ 1
+    → (value xs % 2 ^ (64 * i + t) ≡ 0) × (value xs / 2 ^ (64 * i + t) % 2 ≡ 1)
+lowest-one xs i t fit zeros small low one =
+    let d = value (drop i xs) in
+    let split : value xs ≡ limb_weight i * d = grind (value-drop xs i, value_below-of-zeros xs i zeros) in
+    let parts : d ≡ d % 2 ^ 64 + 2 ^ 64 * (d / 2 ^ 64) = grind (div-add-mod d (2 ^ 64)) in
+    let word : d % 2 ^ 64 ≡ get_or xs i 0 = grind (value-mod-word (drop i xs) (drop-limbs xs i fit), elements, lengths) in
+    let head : d % 2 ^ t ≡ 0 = grind (parts, word, low, mod-low (d % 2 ^ 64) (d / 2 ^ 64) t (omega only small)) in
+    let p : 2 ^ (64 * i + t) ≡ limb_weight i * 2 ^ t = grind (weight-pow i, pow-add 2 (64 * i) t) in
+    let cut = mod-mixed 0 (limb_weight i) d (2 ^ t) (weight-pos i) (two-pow-pos t) in
+    let k = 64 * i + t in
+    let bit : test_bit (value xs) k ≡ test_bit (get_or xs i 0) t =
+      let q : k / 64 ≡ i = omega only small in
+      let r : k % 64 ≡ t = omega only small in
+      grind (test_bit-value xs k fit, q, r) in
+    ( grind (split, p, cut, head)
+    , grind (bit, test_bit_def (value xs) k, test_bit_def (get_or xs i 0) t, one) )
+
+-- ---- Logic, limb by limb
+
+-- If each limb of `out` is `f` of those of `a` and `b`, and `f` and `F` act alike on each bit, then `out` is `F` of `a` and `b`.
+pub value-bitwise : (f F : ℕ → ℕ → ℕ) (g : Bool → Bool → Bool)
+    → ((x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → f x y < 2 ^ 64)
+    → ((x y r : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → r < 64 → test_bit (f x y) r ≡ g (test_bit x r) (test_bit y r))
+    → ((m n k : ℕ) → test_bit (F m n) k ≡ g (test_bit m k) (test_bit n k))
+    → (a b out : List ℕ) → AreLimbs a → AreLimbs b
+    → ((j : ℕ) → get_or out j 0 ≡ f (get_or a j 0) (get_or b j 0))
+    → value out ≡ F (value a) (value b)
+value-bitwise f F g fits word whole a b out fa fb each =
+    let fo : AreLimbs out = λ j. grind (each j, fits (get_or a j 0) (get_or b j 0) (fa j) (fb j)) in
+    eq_of_test_bit-eq (value out) (F (value a) (value b)) λ k.
+      let q = k / 64 in
+      let r = k % 64 in
+      let lo = test_bit-value out k fo in
+      let w = word (get_or a q 0) (get_or b q 0) r (fa q) (fb q) (omega only) in
+      let ta = test_bit-value a k fa in
+      let tb = test_bit-value b k fb in
+      grind only (lo, each q, w, ta, tb, whole (value a) (value b) k)
+
+-- `m - bit_and m n` keeps the bits of `m` that `n` lacks.
+pub test_bit-and_not : (m n k : ℕ) → test_bit (m - bit_and m n) k ≡ (test_bit m k && not (test_bit n k))
+test_bit-and_not m n k =
+    let fits = lt-two-pow_self m in
+    let add = bit_and-bit_not-add m m n in
+    let le = bit_and-le_left m n in
+    let small : bit_and m n < 2 ^ m = omega only (le, fits) in
+    let same : m - bit_and m n ≡ bit_and m (bit_not m n) =
+      grind (add, le, fits, mod-eq_of_lt fits, mod-eq_of_lt small) in
+    let cases : (k < m) ⊎ (m ≤ k) = omega only in
+    elim cases [
+      | inl lt ↦ grind (same, test_bit-bit_and m (bit_not m n) k, test_bit-bit_not m n k, lt)
+      | inr ge ↦ grind (same, test_bit-bit_and m (bit_not m n) k, test_bit_of_lt-two-pow m m k fits ge)
+    ]
+
+-- What each logic operation does to one bit.
+abbrev pub bit_logic : Logic → Bool → Bool → Bool
+bit_logic And p q = p && q
+bit_logic Or p q = p || q
+bit_logic Xor p q = not (beq p q)
+bit_logic AndNot p q = p && not q
+
+pub logic-fits : (op : Logic) (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → word_logic op x y < 2 ^ 64
+logic-fits And x y fx fy = grind (bit_and-le_left x y)
+logic-fits Or x y fx fy = bit_or-lt-two-pow 64 x y fx fy
+logic-fits Xor x y fx fy = bit_xor-lt-two-pow 64 x y fx fy
+logic-fits AndNot x y fx fy = grind (bit_and-le_left x (2 ^ 64 - 1 - y))
+
+pub logic-word : (op : Logic) (x y r : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → r < 64
+    → test_bit (word_logic op x y) r ≡ bit_logic op (test_bit x r) (test_bit y r)
+logic-word And x y r _ _ _ = test_bit-bit_and x y r
+logic-word Or x y r _ _ _ = test_bit-bit_or x y r
+logic-word Xor x y r _ _ _ = test_bit-bit_xor x y r
+logic-word AndNot x y r fx fy lt =
+    grind (bit_not_of_lt 64 y fy, test_bit-bit_and x (bit_not 64 y) r, test_bit-bit_not 64 y r, lt)
+
+pub logic-whole : (op : Logic) (m n k : ℕ) → test_bit (logic op m n) k ≡ bit_logic op (test_bit m k) (test_bit n k)
+logic-whole And m n k = test_bit-bit_and m n k
+logic-whole Or m n k = test_bit-bit_or m n k
+logic-whole Xor m n k = test_bit-bit_xor m n k
+logic-whole AndNot m n k = test_bit-and_not m n k
+
+pub logic-zero : (op : Logic) → word_logic op 0 0 ≡ 0
+logic-zero And = zero-bit_and 0
+logic-zero Or = zero-bit_or 0
+logic-zero Xor = zero-bit_xor 0
+logic-zero AndNot = zero-bit_and (2 ^ 64 - 1 - 0)
+
+-- The limbs of `out` are those of `a` and `b` under `op`.
+pub value-logic : (op : Logic) (a b out : List ℕ) → AreLimbs a → AreLimbs b
+    → ((j : ℕ) → get_or out j 0 ≡ word_logic op (get_or a j 0) (get_or b j 0))
+    → value out ≡ logic op (value a) (value b)
+value-logic op a b out fa fb each =
+    value-bitwise (word_logic op) (logic op) (bit_logic op) (logic-fits op) (logic-word op) (logic-whole op) a b out fa fb each
+
+pub value-take-below : (xs : List ℕ) (n : ℕ) → n ≤ length xs → value (take n xs) ≡ value_below xs n
+value-take-below xs n le =
+    let len : length (take n xs) ≡ n = grind (lengths, le) in
+    grind (len, value_below_same (take n xs) xs n (λ i lt. grind (elements, lengths, lt, le)))

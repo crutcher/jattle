@@ -22,6 +22,9 @@ Each user sees only the outermost layer it needs. The shared parts underneath ar
 1. **`Nat`** (`crates/nat`, #94): naturals as trimmed `u64` limbs, with the model `ℕ`. It is the magnitude of all the others. Its surface is the union of the needs above, on magnitudes:
    - **Arithmetic:** `add`, `sub`, `mul`, `mul_small_add`, `divrem`, `divrem_small`, `pow`, `isqrt` and `gcd`.
    - **Bits:** `bit_length`, `shl`, `shr`, `test_bit`, `set_bit`, `popcount`, `trailing_zeros`, `low_bits` (mod `2^k`), and `and`, `or`, `xor` and `and_not`.
+     - Counts of bits (`bit_length`, `trailing_zeros`, `popcount`) are `u128`. A `Vec` has no proved bound on its length, so 64 bits for each limb can overflow a `u64`. Shift amounts and bit indices are `u64`.
+     - The logic operations share one loop over limbs. Their proof goes bit by bit, through one lemma: bit `k` of a number is bit `k % 64` of limb `k / 64` (`proofs/Bits.antt`). The operations on `ℕ` are those of AnTT's `native.Bits`, and `and_not(a, b)` is `a - bit_and a b`.
+     - `shl` is `mul_small_limbs` by `2^(k % 64)`, then a shift by whole limbs, so it reuses the proved carry chain. `shr` waits for `divrem_small`, which it will share with text in a base.
    - **Comparison:** `less`, `equal`, and comparison with a word.
    - **Conversion:** to and from `u64` and `u128`, and from limbs.
    - **Text:** `to_digits` and `from_digits` in bases 2 to 62.
