@@ -106,6 +106,24 @@ def gen_ratio_den(c):
     return gen_nat(c) or 1
 
 
+def gen_f64_print(c):
+    """A float's bits for printing: any pattern, or a value where Julia's layout changes (10^-6 to
+    10^8, so plain and exponent forms both), short decimals among them, and whole numbers."""
+    import struct
+    k = c.draw(3)
+    if k == 0:
+        return gen_f64_bits(c)
+    if k == 1:
+        x = float(c.draw(10 ** 6)) * 10.0 ** (c.draw(14) - 9)
+    elif k == 2:
+        x = float(c.draw(1 << 53)) / float(1 << c.draw(60))
+    else:
+        x = float(c.draw(10 ** 7))
+    if c.draw(1):
+        x = -x
+    return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+
 def gen_word(c):
     return edgy_word(c)
 
@@ -629,7 +647,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -700,6 +718,7 @@ CRATES = {
         "ops": {
             "fshort": ["f64bits", "word"],
             "printi": ["intnear", "word"],
+            "printf": ["f64print", "word"],
             "printb": ["word", "word"],
             "printn": ["word", "word"],
             "iltf": ["intnear", "f64whole"],
