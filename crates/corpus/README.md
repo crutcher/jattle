@@ -25,7 +25,8 @@ impl Checker for Lexes {
 run(b"lexer", FILES, b".jl", b".tokens", KNOWN_TXT, &Lexes, &mut recorder);
 ```
 
-`tests/conformance/lexer/check` is a whole example: the corpus crate is made by
+`tests/conformance/lexer/check` and `tests/conformance/parser/check` are whole examples (the parser's
+with known differences): the corpus crate is made by
 `tests/conformance/corpus`'s `rattle_files`, and the checker compares token lists.
 
 ## Semantics
@@ -48,8 +49,10 @@ run(b"lexer", FILES, b".jl", b".tokens", KNOWN_TXT, &Lexes, &mut recorder);
 ## How it is checked
 
 - **Proofs:** the runner is proved to slice only within its texts (through `testfiles`' spans).
-- **Tests:** the lexer's conformance (`//tests/conformance/lexer/check:lex_test`) runs through it.
-  A changed `.tokens` file was seen to fail with the file, the token, the byte and both windows.
+- **Tests:** the lexer's and parser's conformance (`//tests/conformance/lexer/check:lex_test`,
+  `//tests/conformance/parser/check:parse_test`) run through it. A changed `.tokens` file was seen to
+  fail with the file, the token, the byte and both windows; a known difference taken off the list
+  failed as "differs", and a listed path with no file as "no such file".
 
 ## Pitfalls
 
