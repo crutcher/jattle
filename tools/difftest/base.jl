@@ -1,0 +1,31 @@
+# Operations of base's driver, for oracle.jl: Julia's Int64 builtins on words, written back as words.
+
+i64(x) = reinterpret(Int64, UInt64(x))
+word(x::Int64) = reinterpret(UInt64, x)
+
+# The result as a word, or the exception's name.
+outcome(f) = try
+    word(f())
+catch e
+    e isa DivideError ? :DivideError : rethrow()
+end
+
+const OPS = Dict(
+    "iadd" => (a, b) -> word(i64(a) + i64(b)),
+    "isub" => (a, b) -> word(i64(a) - i64(b)),
+    "imul" => (a, b) -> word(i64(a) * i64(b)),
+    "ineg" => (a, b) -> word(-i64(a)),
+    "inot" => (a, b) -> word(~i64(a)),
+    "iand" => (a, b) -> word(i64(a) & i64(b)),
+    "ior" => (a, b) -> word(i64(a) | i64(b)),
+    "ixor" => (a, b) -> word(i64(a) ⊻ i64(b)),
+    "idiv" => (a, b) -> outcome(() -> div(i64(a), i64(b))),
+    "irem" => (a, b) -> outcome(() -> rem(i64(a), i64(b))),
+    "imod" => (a, b) -> outcome(() -> mod(i64(a), i64(b))),
+    "ifld" => (a, b) -> outcome(() -> fld(i64(a), i64(b))),
+    "icld" => (a, b) -> outcome(() -> cld(i64(a), i64(b))),
+    "ilt" => (a, b) -> i64(a) < i64(b),
+    "ishl" => (a, b) -> word(i64(a) << i64(b)),
+    "isshr" => (a, b) -> word(i64(a) >> i64(b)),
+    "iushr" => (a, b) -> word(i64(a) >>> i64(b)),
+)

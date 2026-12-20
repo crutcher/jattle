@@ -434,6 +434,18 @@ def gen_m4_expr(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_shift_count(c):
+    """An Int64 shift count as a word: small, around 64, negative (shifting the other way), or any."""
+    k = c.draw(3)
+    if k == 0:
+        return c.draw(70)
+    if k == 1:
+        return W - 1 - c.draw(70)
+    if k == 2:
+        return [63, 64, 65, 127, 128][c.draw(4)]
+    return edgy_word(c)
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -461,7 +473,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr}
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count}
 
 
 def size(n):
@@ -514,6 +526,29 @@ CRATES = {
         "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
         "ops": {
             "expr": ["m4expr"],
+        },
+    },
+    "base": {
+        "driver": "//crates/base/driver:base_driver_unproved",
+        "binary": "bazel-bin/crates/base/driver/base_driver_unproved",
+        "ops": {
+            "iadd": ["word", "word"],
+            "isub": ["word", "word"],
+            "imul": ["word", "word"],
+            "ineg": ["word", "word"],
+            "inot": ["word", "word"],
+            "iand": ["word", "word"],
+            "ior": ["word", "word"],
+            "ixor": ["word", "word"],
+            "idiv": ["word", "word"],
+            "irem": ["word", "word"],
+            "imod": ["word", "word"],
+            "ifld": ["word", "word"],
+            "icld": ["word", "word"],
+            "ilt": ["word", "word"],
+            "ishl": ["word", "shiftcount"],
+            "isshr": ["word", "shiftcount"],
+            "iushr": ["word", "shiftcount"],
         },
     },
     "bigint": {
