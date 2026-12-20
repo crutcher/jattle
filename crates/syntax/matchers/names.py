@@ -1,5 +1,5 @@
-"""Writes src/names.rt: each token kind's and each tree head's name in Jattle and in Julia, as
-`match`es over `Kind` and `Head`.
+"""Writes crates/lexer/src/names.rt (each token kind's name in Jattle and in Julia) and src/names.rt
+(each tree head's name in Julia), as `match`es over `Kind` and `Head`.
 
   python3 crates/syntax/matchers/names.py
 
@@ -40,14 +40,12 @@ for name, payload in heads:
         continue
     head_arms.append(f"        Head::{name} => {quoted(HEAD_NAMES.get(name, name.lower()))},")
 
-out = f"""//! Each token kind's name, in Jattle (its variant) and in Julia (as JuliaSyntax prints it, and as
-//! the conformance corpus writes it), and each tree head's name in Julia. Written by names.py from
-//! crates/lexer/src/token.rt and crates/syntax/src/tree.rt; don't edit it by hand. The `match`es
-//! are exhaustive, so a kind or head that is added or renamed fails the build until names.py runs
-//! again.
+kinds_out = f"""//! Each token kind's name, in Jattle (its variant) and in Julia (as JuliaSyntax prints it, and as
+//! the conformance corpus writes it). Written by crates/syntax/matchers/names.py from token.rt; don't
+//! edit it by hand. The `match` is exhaustive, so a kind that is added or renamed fails the build
+//! until names.py runs again.
 
-use lexer::token::Kind;
-use syntax::tree::Head;
+use crate::token::Kind;
 
 /// The names of `kind` in Jattle and in Julia, or `None` for an operator outside ASCII, which
 /// Julia names by its character.
@@ -57,6 +55,13 @@ pub fn names(kind: Kind) -> Option<(&'static str, &'static str)> {{
         Kind::UnicodeOperator(_) => return None,
     }})
 }}
+"""
+heads_out = f"""//! Each tree head's name in Julia, and (from crates/lexer) each token kind's. Written by names.py
+//! from crates/syntax/src/tree.rt; don't edit it by hand. The `match` is exhaustive, so a head that
+//! is added or renamed fails the build until names.py runs again.
+
+pub use lexer::names::names;
+use syntax::tree::Head;
 
 /// Julia's name of a head that isn't a token's kind, as JuliaSyntax prints it in a green tree, or
 /// `None` for `Head::Token`, which is named by its kind.
@@ -67,5 +72,6 @@ pub fn head_name(head: Head) -> Option<&'static str> {{
     }})
 }}
 """
-(pathlib.Path(__file__).parent / "src/names.rt").write_text(out)
+(root / "crates/lexer/src/names.rt").write_text(kinds_out)
+(pathlib.Path(__file__).parent / "src/names.rt").write_text(heads_out)
 print(f"wrote {len(arms)} kinds and {len(head_arms)} heads")
