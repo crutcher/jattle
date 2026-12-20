@@ -1,0 +1,132 @@
+//! The exact values of numeric literals (#95): a float literal's text as `m × base^±e`, unrounded
+//! (`specs.Validate.scaled`). Float64, Float32 and BigFloat values are each one correctly rounded
+//! conversion from it.
+
+use nat::Nat;
+use core::marker::Model;
+
+ghost { use Rattle.syntax.specs.Validate as v };
+ghost { from native.List use drop, length, get_or };
+ghost { from std.Option use some, none };
+ghost { from RattleGenerated.Prelude use cond, ltb, false };
+
+/// A literal's value: `m × base^e`, or `m / base^e` when `negative`, with `digits` significant
+/// digits (`v.Scaled`).
+#[derive(Drop)]
+pub struct Scaled {
+    pub m: Nat,
+    pub base: u64,
+    pub negative: bool,
+    pub e: Nat,
+    pub digits: u64,
+}
+
+impl Model for Scaled {
+    ghost Value = { v.Scaled };
+    ghost Scaled = { λ m base negative e digits. record { m = m; base = base; negative = negative; e = e; digits = digits } };
+}
+
+/// The digits of `text` from `start` in base `b`, past `_`, and past one `.` unless `dot` (`v.read_digits`
+/// from a fresh `Read`): the value, the digits read (leading zeros aside), the digits after a `.`, and
+/// where the reading stops.
+fn read_digits(text: &[u8], start: usize, b: u64, dot: bool) -> (Nat, u64, u64, usize)
+    requires { (2 ≤ b) × (b ≤ 16) × (length text.now < 2 ^ 60) }
+    ensures value { result.0 ≡ v.Read.value (v.read_digits (length (drop start text.now)) b dot (drop start text.now) (record { value = 0; digits = 0; frac = 0; rest = drop start text.now })) }
+    ensures digits { result.1 ≡ v.Read.digits (v.read_digits (length (drop start text.now)) b dot (drop start text.now) (record { value = 0; digits = 0; frac = 0; rest = drop start text.now })) }
+    ensures frac { result.2 ≡ v.Read.frac (v.read_digits (length (drop start text.now)) b dot (drop start text.now) (record { value = 0; digits = 0; frac = 0; rest = drop start text.now })) }
+    ensures rest { drop result.3 text.now ≡ v.Read.rest (v.read_digits (length (drop start text.now)) b dot (drop start text.now) (record { value = 0; digits = 0; frac = 0; rest = drop start text.now })) }
+    ensures stop { (start ≤ result.3) × ((result.3 ≡ start) ⊎ (result.3 ≤ length text.now)) }
+    ensures counts { (result.1 ≤ length text.now) × (result.2 ≤ length text.now) }
+{
+    let mut value = Nat::zero();
+    let mut digits: u64 = 0;
+    let mut frac: u64 = 0;
+    let mut seen_dot = dot;
+    let mut i = start;
+    while i < text.len() {
+        let c = text[i] as u64;
+        if c == 95 {
+            i += 1;
+        } else if (c == 46) & !seen_dot {
+            seen_dot = true;
+            i += 1;
+        } else {
+            let d = hex_digit(c);
+            if d >= b {
+                return (value, digits, frac, i);
+            }
+            if !(value.is_zero() & (d == 0)) {
+                digits += 1;
+            }
+            if seen_dot {
+                frac += 1;
+            }
+            value = value.mul_small_add(b, d);
+            i += 1;
+        }
+    }
+    (value, digits, frac, i)
+}
+
+/// The byte at `i`, or 0 past the end (`get_or text i 0`).
+fn at(text: &[u8], i: usize) -> u64
+    ensures { result ≡ get_or text.now i 0 }
+{
+    if i < text.len() {
+        return text[i] as u64;
+    }
+    0
+}
+
+/// A hex digit's value, or 16 (`v.hex_value`, none as 16).
+fn hex_digit(c: u64) -> u64
+    ensures { (result < 16 → v.hex_value c ≡ some result) × (16 ≤ result → v.hex_value c ≡ none) × (result ≤ 16) }
+{
+    if (48 <= c) & (c <= 57) {
+        return c - 48;
+    }
+    if (97 <= c) & (c <= 102) {
+        return c - 87;
+    }
+    if (65 <= c) & (c <= 70) {
+        return c - 55;
+    }
+    16
+}
+
+/// The exponent after the letter at `rest`, if there is one: its sign at `rest + 1`, then decimal
+/// digits (`v.read_exponent` of the text after the letter), or `(false, 0)` at the end.
+fn exponent_after(text: &[u8], rest: usize) -> (bool, Nat)
+    requires { (length text.now < 2 ^ 60) × (rest ≤ length text.now) }
+    ensures sign { result.0 ≡ (cond (ltb rest (length text.now)) (v.read_exponent (drop (rest + 1) text.now)) (false, 0)).0 }
+    ensures value { result.1 ≡ (cond (ltb rest (length text.now)) (v.read_exponent (drop (rest + 1) text.now)) (false, 0)).1 }
+{
+    if rest >= text.len() {
+        return (false, Nat::zero());
+    }
+    let c = at(text, rest + 1);
+    let from = if (c == 45) | (c == 43) { rest + 2 } else { rest + 1 };
+    let (value, _, _, _) = read_digits(text, from, 10, true);
+    (c == 45, value)
+}
+
+/// A float literal's exact value (`v.scaled`): the digits in base 10, or 16 after `0x`, and an
+/// exponent after the letter that ends them (`e`, `E`, `f` or `p`), as `m × base^±e`, with base 2 and
+/// four bits a digit for hexadecimal.
+pub fn scaled(text: &[u8]) -> Scaled
+    requires { length text.now < 2 ^ 60 }
+    ensures { result ≡ v.scaled text.now }
+{
+    let c1 = at(text, 1);
+    let hex = (at(text, 0) == 48) & ((c1 == 120) | (c1 == 88));
+    let start = if hex { 2 } else { 0 };
+    let b = if hex { 16 } else { 10 };
+    let (m, digits, frac, rest) = read_digits(text, start, b, false);
+    let (x_neg, x) = exponent_after(text, rest);
+    let frac = if hex { frac * 4 } else { frac };
+    let fracn = Nat::from_u64(frac);
+    let below = x.less(&fracn);
+    let negative = x_neg | below;
+    let e = if x_neg { x.add(&fracn) } else if below { fracn.sub(&x) } else { x.sub(&fracn) };
+    Scaled { m, base: if hex { 2 } else { 10 }, negative, e, digits }
+}
