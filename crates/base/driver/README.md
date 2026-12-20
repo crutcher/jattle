@@ -1,0 +1,32 @@
+# base_driver_unproved: base's builtins, a line at a time
+
+Runs [`base`](..)'s builtins on lines of standard input, for the differential test against Julia
+([`tools/difftest.py`](../../../tools/difftest.py) `base`). The builtins are proved; this driver is
+unproved because it only reads and writes.
+
+## Running it
+
+```sh
+bazel build //crates/base/driver:base_driver_unproved
+printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | bazel-bin/crates/base/driver/base_driver_unproved
+# DivideError
+# fffffffffffffffc
+```
+
+- **Input:** one operation a line, `op a b`, with each operand an `Int64` as its word in hex.
+  - `iadd`, `isub`, `imul`, `ineg`, `inot`, `iand`, `ior`, `ixor` (`ineg` and `inot` ignore `b`)
+  - `idiv`, `irem`, `imod`, `ifld`, `icld`
+  - `ilt`
+  - `ishl`, `isshr`, `iushr` (`b` is the count)
+- **Output:** the result as a word in hex, `1` or `0` for `ilt`, or `DivideError`.
+- **A line of fewer than three words gives no output line,** so the answers no longer line up with
+  the input; `difftest.py` stops when the counts differ.
+- **Exit code:** 1 if reading or writing fails, and 0 otherwise.
+
+## How it is checked
+
+- **Unproved,** and tested only through the differential test.
+- **The oracle,** [`tools/difftest/base.jl`](../../../tools/difftest/base.jl), reinterprets the words
+  as `Int64` and applies Julia's own operators.
+- **The operation tables:** `tools/difftest_test.py` checks that this driver's operations are those
+  of `difftest.py` and of `base.jl`.
