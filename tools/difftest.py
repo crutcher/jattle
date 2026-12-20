@@ -209,6 +209,48 @@ def gen_float_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_float_literal(c):
+    """A float literal as Julia writes one, biased to the edges of Float64's and Float32's ranges:
+    decimal (exponent letter e or E, or f for a Float32) or hexadecimal (p), with `_` between some
+    digits, a point, and an exponent near where values overflow or round to zero. Some mantissas are
+    the edges themselves (the largest Float64, half the least subnormal, ...), at their full length."""
+
+    def digits(alphabet, n):
+        out = bytearray()
+        for i in range(n):
+            if i and c.draw(9) == 0:
+                out += b"_"
+            out.append(alphabet[c.draw(len(alphabet) - 1)])
+        return bytes(out)
+
+    def mantissa(alphabet, edges):
+        if c.draw(2) == 0:
+            return edges[c.draw(len(edges) - 1)]
+        out = b"0." + b"0" * c.draw(30) if c.draw(4) == 0 else b""
+        out += digits(alphabet, 1 + c.draw(19))
+        if not out.startswith(b"0.") and c.draw(1):
+            out += b"." + digits(alphabet, c.draw(12))
+        return out
+
+    def exponent(edges, top):
+        sign = [b"", b"-", b"+"][c.draw(2)]
+        n = edges[c.draw(len(edges) - 1)] + c.draw(4) - 2 if c.draw(3) else c.draw(top)
+        return sign + str(max(n, 0)).encode()
+
+    if c.draw(2) == 0:
+        edges = [b"1", b"1.8", b"1.fffffffffffff8", b"1.fffffffffffff", b"1.fffffffffffff7", b"1.0000000000001",
+                 b"1.fffffe", b"1.ffffff", b"1.fffffefffffff", b"0.8", b"2"]
+        return int.from_bytes(b"0x" + mantissa(b"0123456789abcdef", edges) + b"p"
+                              + exponent([0, 126, 128, 149, 150, 151, 1022, 1024, 1074, 1075, 1076, 1077], 3000), "big")
+    edges = [b"1.7976931348623157", b"1.7976931348623158", b"1.797693134862315807937", b"1.7976931348623159",
+             b"2.4703282292062327", b"2.4703282292062328", b"2.470328229206232720882", b"4.9406564584124654",
+             b"3.4028235", b"3.40282357", b"1.4012984643", b"7.006492321624085", b"7.0064923216240862", b"1"]
+    out = mantissa(b"0123456789", edges)
+    if c.draw(4):
+        out += [b"e", b"E", b"f"][c.draw(2)] + exponent([38, 39, 45, 46, 50, 307, 308, 309, 310, 323, 324, 325, 330, 400], 1000)
+    return int.from_bytes(out, "big")
+
+
 def gen_bfexp(c):
     """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
     exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
@@ -233,7 +275,8 @@ def gen_int(c):
 
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
-              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text}
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
+              "floatlit": gen_float_literal}
 
 
 def size(n):
@@ -265,6 +308,13 @@ CRATES = {
             "cmpf": ["f64", "precision", "f64", "precision"],
             "tof64": ["int", "precision", "bfexp", "bfmode"],
             "fma": ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+        },
+    },
+    "syntax": {
+        "driver": "//crates/syntax/driver:syntax_driver_unproved",
+        "binary": "bazel-bin/crates/syntax/driver/syntax_driver_unproved",
+        "ops": {
+            "float": ["floatlit"],
         },
     },
     "bigint": {
