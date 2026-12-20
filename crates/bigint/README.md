@@ -25,8 +25,11 @@ operation's contract is the mathematical function.
 | `div`, `rem` | Julia's `div` and `rem`: `self /ℤ d` (truncated), and what is left, with `self`'s sign |
 | `fld`, `modulo` | Julia's `fld` and `mod`: the quotient rounded down, and what is left, with `d`'s sign |
 | `cld` | Julia's `cld`: the quotient rounded up |
+| `pow(e)` | `power self e` (core's), so negative just when `self` is and `e` is odd |
+| `gcd` | `pos (gcd (magnitude self) (magnitude other))`, never negative, as Julia's `gcd` |
+| `shl(k)`, `shr(k)` | `self *ℤ pos (2 ^ k)`, and `floor_div self (2 ^ k)`: Julia's `<<` and `>>`, which shifts in copies of the sign bit |
 
-The rest of the survey in docs/design/numbers.md is to come: `pow`, `gcd`, shifts, two's-complement bit operations, conversions to
+The rest of the survey in docs/design/numbers.md is to come: two's-complement bit operations, conversions to
 and from the fixed-width integers and `Float64`, and text in bases 2 to 62.
 
 ## Representation
