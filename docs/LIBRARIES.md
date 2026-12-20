@@ -26,6 +26,8 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `tools/mutants.py` | Mutation testing for proofs: which small changes to the code still prove. | `tools/` | its docstring |
 | `tools/difftest.py` | Differential testing against Julia, with generated and shrunk cases. | `tools/` | its docstring |
 
+Mistakes that libraries' users have made, and how to avoid them, are on [the pitfalls page](PITFALLS.md).
+
 Before proving a general lemma, search for it: `tools/lemmas.py drop ∷ get_elem?` finds statements by the symbols they mention, across AnTT's libraries (`native.*`, `std.*`), Rattle's (`Rattle.core.specs.Lemmas.*` and the rest) and Jattle's crates, and lists the shared ones first.
 
 ## The standard

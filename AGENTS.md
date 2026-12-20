@@ -16,6 +16,9 @@ wrong text. In the Rattle checkout (see [the toolchain page](docs/TOOLCHAIN.md))
 
 Check that `rattle/build/rattle` exists in the Rattle checkout. Building it takes hours.
 
+Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
+cycle here, grouped by where they bite. Add one when it costs you a cycle.
+
 ## Before writing a utility
 
 Look in [the index of foundation libraries](docs/LIBRARIES.md) first. Before proving a general lemma, search for it with `tools/lemmas.py` (by the symbols it states, such as `tools/lemmas.py take ++ get_or`). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet the standard on that page: docs written for agents, grouped by meaning, and tested beyond their proofs.

@@ -1,0 +1,101 @@
+# Pitfalls
+
+Mistakes that cost a rewrite or a build cycle here, and how to avoid them. Rattle's and AnTT's own
+skills (`skills/rattle/SKILL.md`, `skills/antt/SKILL.md` in the Rattle checkout) come first; this page
+adds what they leave you to find out. When a mistake costs you a cycle, add it here, in the group it
+belongs to.
+
+## AnTT: names, imports and syntax
+
+- **`from` lines go in the file's header,** above every declaration. In a `proofs/Lib.antt`, the
+  header is `from RattleGenerated.Prelude use ThisTarget`, then `mod proofs ⦃this_target : ThisTarget⦄
+  where`, then the `from` lines. An import appended at the end of a file is refused.
+- **No type ascription.** Write `let x : T = e in …`, not `(e : T)`.
+- **A variable named after an imported constructor is a pattern.** After `from RattleIntegers.Integer
+  use pos`, a clause argument named `pos` matches `ℤ.pos`. The same goes for `zero`, `true`, `false`.
+  Call it `nz`, `none`, and so on.
+- **Implicit arguments are given by name:** `mul-div-mul_right {m = c} n k pos`. `{c}` is read as a
+  level.
+- **`elim` takes a name, or something in parentheses:** `elim (power_is a e) [ … ]`.
+- **Where names live:**
+  - `T` (a `Bool` as a proposition) is in `RattleTriples.Tests`, not the prelude.
+  - `||` and `&&` need `◌||◌` and `◌&&◌` imported. `×`, `→`, `⊥`, `¬` are built in, and importing
+    `◌×◌` is an error.
+  - `native.Nat` mixes styles: `mul_assoc`, but `mul-pos`, `pow-add`, `mul-div-mul_right`.
+  - Before proving a general lemma, search: `tools/lemmas.py`.
+- **Enum variants are bare in clauses:** `types.Below`, even when the type has a module prefix
+  (`compare-Side`).
+- **A trait's ghost member shadows a namespace:** a member named `specs` hides `specs.*` in clauses.
+
+## Proofs and tactics
+
+- **When a proof passes on the first try, plant a false conclusion** and see the build refuse it. A
+  file left out of the build passes silently.
+- **`grind` can't conclude that a product is zero only when a factor is.** Split on the factor and use
+  `mul-pos`.
+- **`grind_qf` has a step limit.** On a bit pattern with large constants, spell out the fields:
+  `let sign : leb (2 ^ 63) b ≡ false = … in rw (sign, field, digits) refl`.
+- **`omega` doesn't know `2 ^ 0 = 1`, or what `limb_weight` is.** Give such values as typed facts.
+- **A struct's invariant is a record:** `known.invariant_of-self.trimmed`, not
+  `known.invariant_of-self`.
+- **A `Vec`'s facts:** in `vec-Vec-facts`, the item bound is `.1`, which `limbs-of-items` takes. A
+  `Vec` clone's `ensures` needs `auto` in `grind`.
+- **Other crates can't see a crate's `proofs/`.** A lemma another crate needs goes in `specs/` or
+  `lemmas/` (#203).
+- **Proofs through `&mut [bool]`** are easier than through a `Vec`'s deref, since writes are plain
+  `set` facts.
+
+## Rattle code and contracts
+
+- **A cast out of range is a goal, not a wrap.** `w as i64` for `w ≥ 2^63` must be proved impossible.
+  Build `i64::MIN` as `-MAX - 1`, and draw test values already in range.
+- **`x as f64` on an integer is defined only when it is exact** (`|x| ≤ 2^53`).
+- **A shift by the width or more is a goal:** `1u64 << k` needs `k < 64`.
+- **`u128` sums are goals too.** In tests, `checked_add` and compare the `Option`s.
+- **Short-circuit `||` and `&&` give the proof a tree of branches.** For a decision that the contract
+  states as a formula, write `|` and `&` on `bool`, so the fact is the formula.
+- **A function that isn't total still needs every bound proved;** a `requires` or an `assert!` states
+  what the code needs.
+- **An `f64` argument carries `fits`:** `known.ranges.x.0`, which RattleSep's `of_bits-to_bits` needs.
+- **A constant that names other constants** needs `const_eval = True` on its crate.
+- **Rattle enforces the orphan rule.** `Show` and the comparison traits are implemented in the type's
+  crate, or in the trait's (this is why `show` is a crate of its own).
+- **A linear value must be passed on:** a `Recorder` is `finish`ed, not dropped.
+- **`gen` is a keyword** (reserved, as in Rust 2024), so a module can't be named `gen`.
+
+## Macros and tests
+
+- **Line numbers in expected text break when lines move.** Use `let line = line!();` on the line of
+  the check.
+- **A macro variable inside ghost text** may be only a number, `true`/`false` or a path. This is why
+  there is no `field!` macro.
+- **`&mut` and macros:** `&mut $why` fails when the argument is itself a `&mut` parameter. Take a
+  `&mut` expression.
+- **Macros from another crate** are imported by name: `use expect::{expect_that, …}`.
+- **IO in a `#![total]` crate:** a test that prints is `#[partial]`, and so is a `Property::holds`
+  that calls `check`'s generators. A test with `assert_that!` declares `always io { ⊤ }`.
+- **A generator's value is a fact only if the generator says so:** `check`'s `Gen` has `gives`, and
+  each constructor names its fields, so `words(1, 9).draw(c)` gives `1 ≤ x ≤ 9`.
+- **A library's tests that use `expect`** live in a package of their own (`crates/check/tests`)
+  when `expect`'s tests use the library: test dependencies are built with the library, so the two
+  would be a cycle.
+- **Reading a file in a test:** there is no `include_bytes!`, and `rattle_test` takes no data. Use
+  `rattle_files` and `testfiles` (`crates/testfiles/README.md`). No spaces in the file's path.
+- **A mutation run of a library runs only its own tests,** not its users': cover it in its own tests.
+
+## Crates and the build
+
+- **A crate takes its package's `src/`, `proofs/` and `specs/`.** Generated sources must be a crate's
+  root (the compiler finds modules relative to the root, and a generated file is under `bazel-out`),
+  so `rattle_files` makes a crate of its own, in a package of its own.
+- **A second checkout or worktree** needs `../rattle` beside it (a link will do) and a copy of
+  `user.bazelrc`, which git doesn't track. Worktrees under `.claude/` are in `.bazelignore`, so that
+  `bazel //...` doesn't build them.
+
+## Workflow
+
+- **A PR in a GitHub stack merges only through `gh stack merge`.**
+- **`gh stack submit` fails on a stale remote-tracking branch** ("stale info") of the same name as an
+  old, deleted one: `git fetch --prune` first.
+- **Never `git checkout FILE` to undo a planted bug:** it discards every uncommitted change in the
+  file. Restore from a copy, and write planting scripts to restore in a `finally`.
