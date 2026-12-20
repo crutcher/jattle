@@ -32,6 +32,15 @@ OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
     "div" => two(/),
+    # Julia's sqrt throws a DomainError below zero, where MPFR (and the crate) give NaN.
+    "sqrt" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        try
+            show_float(under(() -> sqrt(x), p, m))
+        catch e
+            e isa DomainError ? :domain : rethrow()
+        end
+    end,
     "ldexp" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
         x = BigFloat(a; precision = Int(pa))
         show_float(under(() -> ldexp(x, Int(k)), p, m))

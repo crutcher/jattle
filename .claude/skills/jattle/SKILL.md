@@ -82,7 +82,8 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 ## Workflow
 
 - Issues are the plan; recheck open issues periodically. Decisions for the maintainer go on issues
-  with the `decision` label.
+  with the `decision` label. Before each new cycle, check those issues for the maintainer's answers
+  (`gh issue list --label decision --json number,comments`), and act on any answer at once.
 - More than one step: a stack (`gh stack init`, `submit --auto --open`, `merge TOP --squash --yes`).
   Smoke-check the layers below (`tools/presubmit.sh --smoke origin/main`) and run full
   `tools/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
