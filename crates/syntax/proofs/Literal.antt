@@ -2,9 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod Literal ⦃this_target : ThisTarget⦄ where
 
 -- Literal values: reading digits by fuel, which the code's loops spend one byte at a time.
-from Rattle.syntax.crate.needs use literal-read_digits-loop-i-preserved-goal, literal-scaled-returns-goal, literal-exponent_after-returns-goal
+from Rattle.syntax.crate.needs use literal-read_digits-loop-i-preserved-goal, literal-scaled-returns-goal, literal-exponent_after-returns-goal, literal-literal_values-loop-n-preserved-goal
+from native.List use take, take_of_length-le, drop-take
+from std.List use append_assoc
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.syntax.specs.Validate use read_digits, read_exponent, Read
+from Rattle.syntax.specs.Literal use values
+from Rattle.syntax.types use tree-Node as Node
+from RattleGenerated.Prelude use min
 from native.List use get_or, get_elem?-eq-get_or, drop_of_length-le, get_or-eq_default
 from native.Bool use eqb, ltb
 from std.Bool use false
@@ -85,6 +90,26 @@ rest-exp text rest =
       | inr past ↦ grind (drop_of_length-le text {i = rest} past, past)
     ]
 
+-- An offset past the text reads the same as the text's end: only `drop` sees it.
+pub values-clamp : (src : List ℕ) (x : ℕ) (rest : List Node) → values src x rest ≡ values src (min x (length src)) rest
+values-clamp src x [] = refl
+values-clamp src x (n ∷ rest) =
+    let c : (x ≤ length src) ⊎ (length src < x) = omega in
+    elim c [
+      | inl inside ↦ let m : min x (length src) ≡ x = grind (inside) in grind (m)
+      | inr past ↦
+          let m : min x (length src) ≡ length src = grind (past) in
+          let d1 : drop x src ≡ [] = drop_of_length-le src {i = x} (omega only (past)) in
+          let d2 : drop (length src) src ≡ [] = drop_of_length-le src {i = length src} (omega only) in
+          let i1 = values-clamp src (x + Node.span n) rest in
+          let i2 = values-clamp src (length src + Node.span n) rest in
+          let same_min : min (x + Node.span n) (length src) ≡ min (length src + Node.span n) (length src) = grind (past) in
+          let i3 = values-clamp src x rest in
+          let i4 = values-clamp src (length src) rest in
+          let same_end : min (length src) (length src) ≡ min x (length src) = grind (past) in
+          grind (m, d1, d2, i1, i2, i3, i4, same_min, same_end)
+    ]
+
 -- ---- Answers: one byte read per step, and the exponent read with as much fuel as text
 
 pub literal-read_digits-loop-i-preserved {𝓁} : literal-read_digits-loop-i-preserved-goal {𝓁}
@@ -119,3 +144,34 @@ literal-exponent_after-returns known =
     let ea = exponent-at t known.args.rest in
     let same = read-value-rest (length (drop from t)) 10 true (drop from t) 0 0 0 (drop from t) [] in
     grind (ea, same)
+
+-- A leaf's bytes, clamped to the text, are the spec's `take span (drop b src)`; the next offset is the
+-- spec's, clamped.
+pub slice-clamp : (src : List ℕ) (b span : ℕ) → b ≤ length src
+    → take (min (b + span) (length src) - b) (drop b src) ≡ take span (drop b src)
+slice-clamp src b span inside =
+    let c : (b + span ≤ length src) ⊎ (length src < b + span) = omega in
+    elim c [
+      | inl fits ↦ let k : min (b + span) (length src) - b ≡ span = grind (fits) in grind (k)
+      | inr over ↦
+          let k : min (b + span) (length src) - b ≡ length src - b = grind (over) in
+          let all1 = take_of_length-le (drop b src) {i = length src - b} (grind (length-drop b src)) in
+          let all2 = take_of_length-le (drop b src) {i = span} (grind (length-drop b src, over)) in
+          grind (k, all1, all2)
+    ]
+
+pub literal-literal_values-loop-n-preserved {𝓁} : literal-literal_values-loop-n-preserved-goal {𝓁}
+literal-literal_values-loop-n-preserved known =
+    let src = known.args.src.now in
+    let n = known.in-Some.field-0.now in
+    let rest = known.borrow-next.new in
+    let inv = known.loop-n.invariant in
+    let b = known.loop-n.b in
+    elim known.if-leaf.branch [
+      | inl way ↦
+          let vc = values-clamp src (b + Node.span n) rest in
+          let sc = slice-clamp src b (Node.span n) inv.0 in
+          let dt = drop-take b way.if-span-len.end src in
+          grind (inv.0, inv.1, vc, sc, dt, way.if-span-len, way.index, way.leaf_value, way.push, way.borrow-push, way.out-is, way.b-is, append_assoc)
+      | inr way ↦ grind (inv.0, inv.1, way.push-else-leaf, way.borrow-push-else-leaf, way.out-is, way.b-is, append_assoc)
+    ]
