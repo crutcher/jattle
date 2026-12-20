@@ -7,10 +7,12 @@ from RattleGenerated.Prelude use Bool, cond, eqb, ltb, leb, not, false, true, �
 from RattleIeee.Round use size
 from RattleSep.Proofs.Ieee.Digits use size-lt, size_reaches, size-gt
 from native.Bits use log2_self-le, lt-log2_self, two-pow-pos, two-pow-le-two-pow, two-pow-lt-two-pow
+from native.Nat use lt_of_mul-lt-mul_right, mul-pos, mul_assoc, mul-div-mul_right
 from native.Nat use
     div-add-mod, div-one, mod-one, mod-lt, div-lt_iff_lt-mul, le-div_iff_mul-le, pow-add, pow-zero, pow-suc,
     mod-eq_of_lt, div-eq_of_lt, mul-lt-mul_of_pos_right, mul-le-mul_right
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Arith use divides-as, mod-scaled
 
 -- `log2` is fixed by its bounds.
 pub log2-unique : (n k : ℕ) → 2 ^ k ≤ n → n < 2 ^ (k + 1) → log2 n ≡ k
@@ -92,4 +94,357 @@ round_value-wide mode n p nz one =
     elim cases [
       | inl le ↦ absurd (omega only (two-pow-le-two-pow (width r) (w - 1) le, lt))
       | inr gt ↦ omega only (gt)
+    ]
+
+-- ---- When two numbers round alike
+
+-- Rounding to `p` bits sees only the quotient at `s = width n - p`, whether the remainder is 0, and how
+-- twice it compares with the unit. Two numbers that agree on those round alike.
+pub round_value-same : (mode : Rounding) (n n' p : ℕ) → width n ≡ width n'
+    → n / 2 ^ (width n - p) ≡ n' / 2 ^ (width n - p)
+    → ltb 0 (n % 2 ^ (width n - p)) ≡ ltb 0 (n' % 2 ^ (width n - p))
+    → ltb (2 ^ (width n - p)) (2 * (n % 2 ^ (width n - p))) ≡ ltb (2 ^ (width n - p)) (2 * (n' % 2 ^ (width n - p)))
+    → eqb (2 * (n % 2 ^ (width n - p))) (2 ^ (width n - p)) ≡ eqb (2 * (n' % 2 ^ (width n - p))) (2 ^ (width n - p))
+    → round_value mode n p ≡ round_value mode n' p
+round_value-same ToZero n n' p w q z lt eq = grind (w, q)
+round_value-same AwayFromZero n n' p w q z lt eq = grind (w, q, z)
+round_value-same NearestEven n n' p w q z lt eq = grind (w, q, lt, eq)
+round_value-same NearestAway n n' p w q z lt eq =
+    let le : leb (2 ^ (width n - p)) (2 * (n % 2 ^ (width n - p))) ≡ leb (2 ^ (width n - p)) (2 * (n' % 2 ^ (width n - p))) =
+      grind_qf (lt, eq) in
+    grind (w, q, le)
+
+-- A remainder `c·U + a`, with `0 < a` and `2a < U`, is on the same side of half of `2V·U` as `c·U` with
+-- any other such `a`: past it when `V ≤ c`, and below it otherwise. Never at it.
+pub half-side : (c U V a : ℕ) → 0 < a → 2 * a < U
+    → (ltb (2 * V * U) (2 * (c * U + a)) ≡ leb V c) × (eqb (2 * (c * U + a)) (2 * V * U) ≡ false)
+half-side c U V a nz small =
+    let cases : (V ≤ c) ⊎ (c < V) = omega in
+    elim cases [
+      | inl ge ↦
+          let m : V * U ≤ c * U = mul-le-mul_right U ge in
+          let past : 2 * V * U < 2 * (c * U + a) = grind (m, nz) in
+          (grind_qf (past, ge), grind_qf (past))
+      | inr lt ↦
+          let m : (c + 1) * U ≤ V * U = mul-le-mul_right U (omega only (lt)) in
+          let below : 2 * (c * U + a) < 2 * V * U = grind (m, small) in
+          (grind_qf (below, lt), grind_qf (below))
+    ]
+
+-- Two numbers that differ only below `A·2^D`, by positive parts small enough, round alike.
+pub sticky-same : (mode : Rounding) (A D a b p : ℕ) → 0 < A → 0 < a → 0 < b → 2 * a < 2 ^ D → 2 * b < 2 ^ D
+    → 2 * a < 2 ^ (width (A * 2 ^ D + a) - p) → 2 * b < 2 ^ (width (A * 2 ^ D + a) - p)
+    → round_value mode (A * 2 ^ D + a) p ≡ round_value mode (A * 2 ^ D + b) p
+sticky-same mode A D a b p nzA nza nzb sa sb ta tb =
+    let n = A * 2 ^ D + a in
+    let n' = A * 2 ^ D + b in
+    let wa = width-bounds A nzA in
+    let wA = width A in
+    let unit = two-pow-pos D in
+    -- Both have the width of A, plus D.
+    let lo : 2 ^ (wA - 1) * 2 ^ D ≤ A * 2 ^ D = mul-le-mul_right (2 ^ D) wa.0 in
+    let hi : (A + 1) * 2 ^ D ≤ 2 ^ wA * 2 ^ D = mul-le-mul_right (2 ^ D) (omega only (wa.1)) in
+    let one : 1 ≤ wA =
+      let c : (wA ≡ 0) ⊎ (1 ≤ wA) = omega in
+      elim c [ | inl z ↦ absurd (grind (wa.1, z, pow-zero 2, nzA)) | inr o ↦ o ] in
+    let e1 : 2 ^ (wA - 1) * 2 ^ D ≡ 2 ^ (wA + D - 1) = grind (pow-add 2 (wA - 1) D, one) in
+    let e2 : 2 ^ wA * 2 ^ D ≡ 2 ^ (wA + D) = sym (pow-add 2 wA D) in
+    let wn : width n ≡ wA + D = width-of-bounds n (wA + D) (grind (hi, e2, sa)) (λ _. grind (lo, e1)) in
+    let wn' : width n' ≡ wA + D = width-of-bounds n' (wA + D) (grind (hi, e2, sb)) (λ _. grind (lo, e1)) in
+    let s = wA + D - p in
+    let same = round_value-same mode n n' p (grind (wn, wn')) in
+    let cases : (s ≤ D) ⊎ (D < s) = omega in
+    elim cases [
+      | inl le ↦
+          -- The quotient is A·2^(D-s), and the remainders are a and b, both below half.
+          let split : 2 ^ D ≡ 2 ^ (D - s) * 2 ^ s = grind (pow-add 2 (D - s) s, le) in
+          let ua : a < 2 ^ s = grind (ta, wn) in
+          let ub : b < 2 ^ s = grind (tb, wn) in
+          let qa = divides-as n (A * 2 ^ (D - s)) a (2 ^ s) (grind (split)) ua in
+          let qb = divides-as n' (A * 2 ^ (D - s)) b (2 ^ s) (grind (split)) ub in
+          same (grind (qa.0, qb.0, wn)) (grind (qa.1, qb.1, wn, nza, nzb))
+            (grind (qa.1, qb.1, wn, ta, tb)) (grind (qa.1, qb.1, wn, ta, tb))
+      | inr gt ↦
+          -- The quotient is A / 2^(s-D), and each remainder is (A % 2^(s-D))·2^D plus a or b.
+          let u = 2 ^ (s - D) in
+          let pu = two-pow-pos (s - D) in
+          let parts = div-add-mod A u in
+          let c = A % u in
+          let cu = mod-lt A pu in
+          let split : 2 ^ s ≡ u * 2 ^ D = grind (pow-add 2 (s - D) D, gt) in
+          let room : (c + 1) * 2 ^ D ≤ u * 2 ^ D = mul-le-mul_right {m = c + 1} {n = u} (2 ^ D) (omega only (cu)) in
+          let ra : c * 2 ^ D + a < 2 ^ s = grind (split, room, sa) in
+          let rb : c * 2 ^ D + b < 2 ^ s = grind (split, room, sb) in
+          let qa = divides-as n (A / u) (c * 2 ^ D + a) (2 ^ s) (grind (parts, split)) ra in
+          let qb = divides-as n' (A / u) (c * 2 ^ D + b) (2 ^ s) (grind (parts, split)) rb in
+          let half : 2 ^ s ≡ 2 * 2 ^ (s - D - 1) * 2 ^ D = grind (split, pow-add 2 1 (s - D - 1), gt) in
+          let ha = half-side c (2 ^ D) (2 ^ (s - D - 1)) a nza sa in
+          let hb = half-side c (2 ^ D) (2 ^ (s - D - 1)) b nzb sb in
+          same (grind (qa.0, qb.0, wn)) (grind (qa.1, qb.1, wn, nza, nzb))
+            (grind (qa.1, qb.1, wn, half, ha.0, hb.0)) (grind (qa.1, qb.1, wn, half, ha.1, hb.1))
+    ]
+
+-- A remainder `c·U - a`, with `1 ≤ c`, `0 < a` and `2a < U`, is past half of `2V·U` just when `V < c`,
+-- and never at it.
+pub half-side-sub : (c U V a : ℕ) → 1 ≤ c → 0 < a → 2 * a < U
+    → (ltb (2 * V * U) (2 * (c * U - a)) ≡ ltb V c) × (eqb (2 * (c * U - a)) (2 * V * U) ≡ false)
+half-side-sub c U V a one nz small =
+    let base : U ≤ c * U = grind (mul-le-mul_right U one) in
+    let cases : (V < c) ⊎ (c ≤ V) = omega in
+    elim cases [
+      | inl gt ↦
+          let m : (V + 1) * U ≤ c * U = mul-le-mul_right U (omega only (gt)) in
+          let past : 2 * V * U < 2 * (c * U - a) = grind (m, small, base) in
+          (grind_qf (past, gt), grind_qf (past))
+      | inr le ↦
+          let m : c * U ≤ V * U = mul-le-mul_right U le in
+          let below : 2 * (c * U - a) < 2 * V * U = grind (m, nz, base, small) in
+          (grind_qf (below, le), grind_qf (below))
+    ]
+
+-- A borrow: one unit less of S, and S - a more.
+pub borrow : (Q S a : ℕ) → 1 ≤ Q → a < S → (Q - 1) * S + (S - a) ≡ Q * S - a
+borrow Q S a one small =
+    let qq : Q ≡ (Q - 1) + 1 = omega only (one) in
+    let e : Q * S ≡ (Q - 1) * S + S = grind (qq) in
+    omega only (e, small)
+
+-- No power of two lies strictly between `A·2^D - a` and `A·2^D`, for `0 < a` with `2a < 2^D`.
+pub no-power-between : (A D a w : ℕ) → 0 < A → 0 < a → 2 * a < 2 ^ D → A * 2 ^ D - a < 2 ^ w → 2 ^ w < A * 2 ^ D → ⊥
+no-power-between A D a w nzA nza small above below =
+    let base : 2 ^ D ≤ A * 2 ^ D = grind (mul-le-mul_right {m = 1} {n = A} (2 ^ D) (omega only (nzA))) in
+    let cases : (D ≤ w) ⊎ (w < D) = omega in
+    elim cases [
+      | inl ge ↦
+          let split : 2 ^ w ≡ 2 ^ (w - D) * 2 ^ D = grind (pow-add 2 (w - D) D, ge) in
+          let x_lt : 2 ^ (w - D) < A = lt_of_mul-lt-mul_right (2 ^ D) {m = 2 ^ (w - D)} {n = A} (grind (split, below)) in
+          let m : 2 ^ (w - D) * 2 ^ D ≤ (A - 1) * 2 ^ D = mul-le-mul_right {m = 2 ^ (w - D)} {n = A - 1} (2 ^ D) (omega only (x_lt)) in
+          absurd (grind (split, m, above, small, base))
+      | inr lt ↦
+          let half : 2 ^ D ≡ 2 * 2 ^ (D - 1) = grind (pow-add 2 1 (D - 1), lt) in
+          let low : 2 ^ w ≤ 2 ^ (D - 1) = two-pow-le-two-pow w (D - 1) (omega only (lt)) in
+          absurd (grind (half, low, above, small, base))
+    ]
+
+-- Two differences `A·2^D - a` and `A·2^D - b`, with small positive `a` and `b`, have one width.
+pub sub-same-width : (A D a b : ℕ) → 0 < A → 0 < a → 0 < b → 2 * a < 2 ^ D → 2 * b < 2 ^ D
+    → width (A * 2 ^ D - a) ≡ width (A * 2 ^ D - b)
+sub-same-width A D a b nzA nza nzb sa sb =
+    let n = A * 2 ^ D - a in
+    let n' = A * 2 ^ D - b in
+    let base : 2 ^ D ≤ A * 2 ^ D = grind (mul-le-mul_right {m = 1} {n = A} (2 ^ D) (omega only (nzA))) in
+    let below_a : (A - 1) * 2 ^ D < n = grind (base, sa, nza) in
+    let below_b : (A - 1) * 2 ^ D < n' = grind (base, sb, nzb) in
+    let wn = width-bounds n (grind (below_a, base, sa)) in
+    let wn' = width-bounds n' (grind (below_b, base, sb)) in
+    -- A power of two 2^j can't lie strictly between (A-1)·2^D and A·2^D unless j < D, where the
+    -- two numbers, both above 2^(D-1), share the width D.
+    let w = width n in
+    let w' = width n' in
+    let cases : (w ≡ w') ⊎ (w < w') ⊎ (w' < w) = omega in
+    elim cases [
+      | inl eq ↦ eq
+      | inr rest ↦ elim rest [
+          | inl lt ↦
+              -- 2^w ≤ n' < A·2^D and n < 2^w, so 2^w is strictly inside the interval.
+              let up : 2 ^ w ≤ n' = grind (wn'.0, two-pow-le-two-pow w (w' - 1) (omega only (lt))) in
+              absurd (no-power-between A D a w nzA nza sa (grind (wn.1)) (grind (up, nzb, base, sb)))
+          | inr gt ↦
+              let up : 2 ^ w' ≤ n = grind (wn.0, two-pow-le-two-pow w' (w - 1) (omega only (gt))) in
+              absurd (no-power-between A D b w' nzA nzb sb (grind (wn'.1)) (grind (up, nza, base, sa)))
+        ]
+    ]
+
+-- A sum `A·2^D + a`, with `a < 2^D`, is as wide as A, and D more.
+pub sum-width : (A D a : ℕ) → 0 < A → a < 2 ^ D → width (A * 2 ^ D + a) ≡ width A + D
+sum-width A D a nzA small =
+    let wa = width-bounds A nzA in
+    let wA = width A in
+    let one : 1 ≤ wA =
+      let c : (wA ≡ 0) ⊎ (1 ≤ wA) = omega in
+      elim c [ | inl z ↦ absurd (grind (wa.1, z, pow-zero 2, nzA)) | inr o ↦ o ] in
+    let lo : 2 ^ (wA - 1) * 2 ^ D ≤ A * 2 ^ D = mul-le-mul_right (2 ^ D) wa.0 in
+    let hi : (A + 1) * 2 ^ D ≤ 2 ^ wA * 2 ^ D = mul-le-mul_right (2 ^ D) (omega only (wa.1)) in
+    let e1 : 2 ^ (wA - 1) * 2 ^ D ≡ 2 ^ (wA + D - 1) = grind (pow-add 2 (wA - 1) D, one) in
+    let e2 : 2 ^ wA * 2 ^ D ≡ 2 ^ (wA + D) = sym (pow-add 2 wA D) in
+    width-of-bounds (A * 2 ^ D + a) (wA + D) (grind (hi, e2, small)) (λ _. grind (lo, e1))
+
+-- Such a sum, with `0 < a`, isn't a power of two.
+pub sum-not-power : (A D a : ℕ) → 0 < A → 0 < a → a < 2 ^ D
+    → eqb (A * 2 ^ D + a) (2 ^ (width (A * 2 ^ D + a) - 1)) ≡ false
+sum-not-power A D a nzA nza small =
+    let w = sum-width A D a nzA small in
+    let wa = width-bounds A nzA in
+    let one : 1 ≤ width A =
+      let c : (width A ≡ 0) ⊎ (1 ≤ width A) = omega in
+      elim c [ | inl z ↦ absurd (grind (wa.1, z, pow-zero 2, nzA)) | inr o ↦ o ] in
+    let lo : 2 ^ (width A - 1) * 2 ^ D ≤ A * 2 ^ D = mul-le-mul_right (2 ^ D) wa.0 in
+    let e1 : 2 ^ (width A - 1) * 2 ^ D ≡ 2 ^ (width A + D - 1) = grind (pow-add 2 (width A - 1) D, one) in
+    let above : 2 ^ (width A + D - 1) < A * 2 ^ D + a = grind (lo, e1, nza) in
+    grind_qf (w, above)
+
+-- A difference `A·2^D - a`, with `0 < a` and `2a < 2^D`, isn't a power of two either.
+pub no-power-at : (A D a w : ℕ) → 0 < A → 0 < a → 2 * a < 2 ^ D → A * 2 ^ D - a ≡ 2 ^ w → ⊥
+no-power-at A D a w nzA nza small is =
+    let base : 2 ^ D ≤ A * 2 ^ D = grind (mul-le-mul_right {m = 1} {n = A} (2 ^ D) (omega only (nzA))) in
+    let cases : (D ≤ w) ⊎ (w < D) = omega in
+    elim cases [
+      | inl ge ↦
+          let split : 2 ^ w ≡ 2 ^ (w - D) * 2 ^ D = grind (pow-add 2 (w - D) D, ge) in
+          let x_lt : 2 ^ (w - D) < A = lt_of_mul-lt-mul_right (2 ^ D) {m = 2 ^ (w - D)} {n = A} (grind (split, is, nza, base, small)) in
+          let m : 2 ^ (w - D) * 2 ^ D ≤ (A - 1) * 2 ^ D = mul-le-mul_right {m = 2 ^ (w - D)} {n = A - 1} (2 ^ D) (omega only (x_lt)) in
+          absurd (grind (split, m, is, small, base))
+      | inr lt ↦
+          let half : 2 ^ D ≡ 2 * 2 ^ (D - 1) = grind (pow-add 2 1 (D - 1), lt) in
+          let low : 2 ^ w ≤ 2 ^ (D - 1) = two-pow-le-two-pow w (D - 1) (omega only (lt)) in
+          absurd (grind (half, low, is, small, base))
+    ]
+
+pub sub-not-power : (A D a : ℕ) → 0 < A → 0 < a → 2 * a < 2 ^ D
+    → eqb (A * 2 ^ D - a) (2 ^ (width (A * 2 ^ D - a) - 1)) ≡ false
+sub-not-power A D a nzA nza small =
+    let c : (A * 2 ^ D - a ≡ 2 ^ (width (A * 2 ^ D - a) - 1)) ⊎ (eqb (A * 2 ^ D - a) (2 ^ (width (A * 2 ^ D - a) - 1)) ≡ false) = grind_qf in
+    elim c [
+      | inl is ↦ absurd (no-power-at A D a (width (A * 2 ^ D - a) - 1) nzA nza small is)
+      | inr ne ↦ ne
+    ]
+
+-- The same for differences: `A·2^D - a` and `A·2^D - b`, with small positive `a` and `b`, round alike.
+pub sticky-same-sub : (mode : Rounding) (A D a b p : ℕ) → 0 < A → 0 < a → 0 < b → 2 * a < 2 ^ D → 2 * b < 2 ^ D
+    → 2 * a < 2 ^ (width (A * 2 ^ D - a) - p) → 2 * b < 2 ^ (width (A * 2 ^ D - a) - p)
+    → round_value mode (A * 2 ^ D - a) p ≡ round_value mode (A * 2 ^ D - b) p
+sticky-same-sub mode A D a b p nzA nza nzb sa sb ta tb =
+    let n = A * 2 ^ D - a in
+    let n' = A * 2 ^ D - b in
+    let unit = two-pow-pos D in
+    let base : 2 ^ D ≤ A * 2 ^ D = grind (mul-le-mul_right {m = 1} {n = A} (2 ^ D) (omega only (nzA))) in
+    -- Both lie in ((A - 1)·2^D, A·2^D), so they have one width.
+    let below_a : (A - 1) * 2 ^ D < n = grind (base, sa, nza) in
+    let below_b : (A - 1) * 2 ^ D < n' = grind (base, sb, nzb) in
+    let wn = width-bounds n (grind (below_a, base, sa)) in
+    let wn' = width-bounds n' (grind (below_b, base, sb)) in
+    let same_width : width n ≡ width n' = sub-same-width A D a b nzA nza nzb sa sb in
+    let s = width n - p in
+    let same = round_value-same mode n n' p same_width in
+    let cases : (s ≤ D) ⊎ (D < s) = omega in
+    elim cases [
+      | inl le ↦
+          let split : 2 ^ D ≡ 2 ^ (D - s) * 2 ^ s = grind (pow-add 2 (D - s) s, le) in
+          let ps = two-pow-pos s in
+          let Q = A * 2 ^ (D - s) in
+          let q1 : 1 ≤ Q = grind (mul-pos nzA (two-pow-pos (D - s))) in
+          let qs : Q * 2 ^ s ≡ A * 2 ^ D = grind (split, mul_assoc A (2 ^ (D - s)) (2 ^ s)) in
+          let ua : a < 2 ^ s = omega only (ta) in
+          let ub : b < 2 ^ s = omega only (tb) in
+          let qa = divides-as n (Q - 1) (2 ^ s - a) (2 ^ s) (grind (borrow Q (2 ^ s) a q1 ua, qs)) (omega only (nza, ua)) in
+          let qb = divides-as n' (Q - 1) (2 ^ s - b) (2 ^ s) (grind (borrow Q (2 ^ s) b q1 ub, qs)) (omega only (nzb, ub)) in
+          same (grind (qa.0, qb.0)) (grind (qa.1, qb.1, ta, tb, nza, nzb))
+            (grind (qa.1, qb.1, ta, tb)) (grind (qa.1, qb.1, ta, tb))
+      | inr gt ↦
+          let u = 2 ^ (s - D) in
+          let pu = two-pow-pos (s - D) in
+          let parts = div-add-mod A u in
+          let c = A % u in
+          let cu = mod-lt A pu in
+          let split : 2 ^ s ≡ u * 2 ^ D = grind (pow-add 2 (s - D) D, gt) in
+          let half : 2 ^ s ≡ 2 * 2 ^ (s - D - 1) * 2 ^ D = grind (split, pow-add 2 1 (s - D - 1), gt) in
+          let zc : (c ≡ 0) ⊎ (1 ≤ c) = omega in
+          elim zc [
+            | inl z ↦
+                -- No remainder in A: the difference borrows, and its remainder is 2^s - a, past half.
+                let Q = A / u in
+                let whole : A ≡ u * Q = grind (parts, z) in
+                let q1 : 1 ≤ Q = grind (whole, nzA) in
+                let qs : Q * 2 ^ s ≡ A * 2 ^ D = grind (whole, split, mul_assoc u Q (2 ^ D)) in
+                let ua : a < 2 ^ s = grind (ta) in
+                let ub : b < 2 ^ s = grind (tb) in
+                let qa = divides-as n (Q - 1) (2 ^ s - a) (2 ^ s) (grind (borrow Q (2 ^ s) a q1 ua, qs)) (omega only (nza, ua)) in
+                let qb = divides-as n' (Q - 1) (2 ^ s - b) (2 ^ s) (grind (borrow Q (2 ^ s) b q1 ub, qs)) (omega only (nzb, ub)) in
+                same (grind (qa.0, qb.0)) (grind (qa.1, qb.1, ta, tb, nza, nzb))
+                  (grind (qa.1, qb.1, ta, tb)) (grind (qa.1, qb.1, ta, tb))
+            | inr one ↦
+                let room : (c + 1) * 2 ^ D ≤ u * 2 ^ D = mul-le-mul_right {m = c + 1} {n = u} (2 ^ D) (omega only (cu)) in
+                let low : 2 ^ D ≤ c * 2 ^ D = grind (mul-le-mul_right (2 ^ D) one) in
+                let ra : c * 2 ^ D - a < 2 ^ s = grind (split, room, low, sa) in
+                let rb : c * 2 ^ D - b < 2 ^ s = grind (split, room, low, sb) in
+                let qa = divides-as n (A / u) (c * 2 ^ D - a) (2 ^ s) (grind (parts, split, low, sa)) ra in
+                let qb = divides-as n' (A / u) (c * 2 ^ D - b) (2 ^ s) (grind (parts, split, low, sb)) rb in
+                let ha = half-side-sub c (2 ^ D) (2 ^ (s - D - 1)) a one nza sa in
+                let hb = half-side-sub c (2 ^ D) (2 ^ (s - D - 1)) b one nzb sb in
+                same (grind (qa.0, qb.0)) (grind (qa.1, qb.1, low, sa, sb))
+                  (grind (qa.1, qb.1, half, ha.0, hb.0)) (grind (qa.1, qb.1, half, ha.1, hb.1))
+          ]
+    ]
+
+-- Rounding off no bits changes nothing.
+pub rounded-none : (mode : Rounding) (n : ℕ) → rounded mode n 0 ≡ n
+rounded-none ToZero n = grind (pow-zero 2, div-one n)
+rounded-none AwayFromZero n = grind (pow-zero 2, div-one n, mod-one n)
+rounded-none NearestEven n = grind (pow-zero 2, div-one n, mod-one n)
+rounded-none NearestAway n = grind (pow-zero 2, div-one n, mod-one n)
+
+-- An exact remainder never rounds up.
+pub round_up-exact : (mode : Rounding) (q unit : ℕ) → 0 < unit → round_up mode q 0 unit ≡ false
+round_up-exact ToZero q unit _ = refl
+round_up-exact AwayFromZero q unit _ = refl
+round_up-exact NearestEven q unit pos = grind (pos)
+round_up-exact NearestAway q unit pos = grind (pos)
+
+-- Comparisons survive multiplying both sides by a positive number.
+pub scale-cmp : (x y c : ℕ) → 0 < c → (ltb (x * c) (y * c) ≡ ltb x y) × (eqb (x * c) (y * c) ≡ eqb x y)
+scale-cmp x y c pos =
+    let cases : (x < y) ⊎ (x ≡ y) ⊎ (y < x) = omega in
+    elim cases [
+      | inl lt ↦ let m = mul-lt-mul_of_pos_right {m = x} {n = y} {k = c} lt pos in (grind_qf (lt, m), grind_qf (lt, m))
+      | inr rest ↦ elim rest [
+          | inl eq ↦ (grind (eq), grind (eq))
+          | inr gt ↦ let m = mul-lt-mul_of_pos_right {m = y} {n = x} {k = c} gt pos in (grind_qf (gt, m), grind_qf (gt, m))
+        ]
+    ]
+
+-- A rounding decision survives scaling its remainder and unit together.
+pub round_up-scaled : (mode : Rounding) (q r u c : ℕ) → 0 < c → round_up mode q (r * c) (u * c) ≡ round_up mode q r u
+round_up-scaled ToZero q r u c pos = refl
+round_up-scaled AwayFromZero q r u c pos = let s = scale-cmp 0 r c pos in grind (s.0)
+round_up-scaled NearestEven q r u c pos =
+    let lt = scale-cmp u (2 * r) c pos in
+    let eq = scale-cmp (2 * r) u c pos in
+    grind (lt.0, eq.1)
+round_up-scaled NearestAway q r u c pos =
+    let lt = scale-cmp u (2 * r) c pos in
+    let eq = scale-cmp u (2 * r) c pos in
+    grind_qf (lt.0, eq.1)
+
+-- Rounding commutes with multiplying by a power of two.
+pub round_value-shift : (mode : Rounding) (n p j : ℕ) → 0 < n → round_value mode (n * 2 ^ j) p ≡ round_value mode n p * 2 ^ j
+round_value-shift mode n p j nz =
+    let w = width n in
+    let ws = width-shift n j nz in
+    let pj = two-pow-pos j in
+    let cases : (p ≤ w) ⊎ (w < p) = omega in
+    elim cases [
+      | inl le ↦
+          let s = w - p in
+          let s' : width (n * 2 ^ j) - p ≡ s + j = omega only (ws, le) in
+          let unit : 2 ^ (s + j) ≡ 2 ^ s * 2 ^ j = pow-add 2 s j in
+          let q : (n * 2 ^ j) / (2 ^ s * 2 ^ j) ≡ n / 2 ^ s = mul-div-mul_right {m = 2 ^ j} n (2 ^ s) pj in
+          let r : (n * 2 ^ j) % (2 ^ s * 2 ^ j) ≡ (n % 2 ^ s) * 2 ^ j = mod-scaled n (2 ^ s) (2 ^ j) pj in
+          let d = round_up-scaled mode (n / 2 ^ s) (n % 2 ^ s) (2 ^ s) (2 ^ j) pj in
+          grind (s', unit, q, r, d, mul_assoc (rounded mode n s) (2 ^ s) (2 ^ j))
+      | inr lt ↦
+          let exact : round_value mode n p ≡ n = grind (rounded-none mode n, pow-zero 2, lt) in
+          let c2 : (width (n * 2 ^ j) - p ≡ 0) ⊎ (0 < width (n * 2 ^ j) - p) = omega in
+          elim c2 [
+            | inl z ↦ grind (exact, z, rounded-none mode (n * 2 ^ j), pow-zero 2)
+            | inr pos ↦
+                let s' = width (n * 2 ^ j) - p in
+                let small : s' ≤ j = omega only (ws, lt) in
+                let split : 2 ^ j ≡ 2 ^ (j - s') * 2 ^ s' = grind (pow-add 2 (j - s') s', small) in
+                let whole : n * 2 ^ j ≡ (n * 2 ^ (j - s')) * 2 ^ s' = grind (split, mul_assoc n (2 ^ (j - s')) (2 ^ s')) in
+                let ps = two-pow-pos s' in
+                let q : (n * 2 ^ j) / 2 ^ s' ≡ n * 2 ^ (j - s') = grind (whole, mul-div-mul_right {m = 2 ^ s'} (n * 2 ^ (j - s')) 1 ps) in
+                let r : (n * 2 ^ j) % 2 ^ s' ≡ 0 = grind (whole, mod-scaled (n * 2 ^ (j - s')) 1 (2 ^ s') ps) in
+                let d = round_up-exact mode (n * 2 ^ (j - s')) (2 ^ s') ps in
+                grind (exact, q, r, d, whole)
+          ]
     ]
