@@ -4,6 +4,9 @@
     tools/mutants.py //crates/nat:nat crates/nat/src/lib.rt                 30 mutants at random
     tools/mutants.py //crates/nat:nat crates/nat/src/lib.rt --fn shr        only in `fn shr`
     tools/mutants.py //crates/nat:nat crates/nat/src/lib.rt --all --list    list them, and build none
+    tools/mutants.py //crates/check:check crates/check/src/lib.rt --test //crates/check:check_test
+                                                                            also run the crate's tests
+    tools/mutants.py //crates/nat:nat crates/nat/src/lib.rt --check-known   check the known-survivors list
 
 It makes small changes to the code, one at a time (a comparison, an operator, a negation, a literal),
 and builds the target with each. A proved crate should refuse every one: a change that still proves
@@ -116,24 +119,41 @@ def all_mutants(lines, only_fn=None):
 
 
 def read_known(path):
-    """{(operator, changed line): why} from a known-survivors file."""
+    """{(operator, changed line): why} from a known-survivors file. A malformed line, or an operator
+    that this tool doesn't have, is an error that names the line."""
     known = {}
+    names = {name for name, _, _ in OPERATORS} | {"delete-statement"}
     if path.exists():
-        for line in path.read_text().splitlines():
+        for n, line in enumerate(path.read_text().splitlines(), 1):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            name, new, why = (part.strip() for part in line.split(" | ", 2))
+            parts = [part.strip() for part in line.split(" | ", 2)]
+            if len(parts) != 3 or not all(parts):
+                sys.exit(f"error: {path}:{n}: expected `operator | changed line | why`")
+            name, new, why = parts
+            if name not in names:
+                sys.exit(f"error: {path}:{n}: no operator is named `{name}`")
             known[(name, new)] = why
     return known
 
 
-def build(target, timeout):
-    """'killed' if the build fails, 'survived' if it succeeds, 'timeout' if it takes too long."""
-    try:
-        done = subprocess.run(["bazel", "build", target], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return "timeout"
-    return "survived" if done.returncode == 0 else "killed"
+def stale_known(known, lines):
+    """The listed mutants that the source no longer makes, so that their entries can go."""
+    made = {(name, new.strip()) for _, name, new in all_mutants(lines)}
+    return sorted(k for k in known if k not in made)
+
+
+def build(target, timeout, tests=()):
+    """'killed' if the build fails or a test fails, 'survived' if both pass, 'timeout' if either takes
+    too long."""
+    for command in [["bazel", "build", target]] + ([["bazel", "test", *tests]] if tests else []):
+        try:
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        if done.returncode != 0:
+            return "killed"
+    return "survived"
 
 
 def main():
@@ -147,6 +167,10 @@ def main():
     ap.add_argument("--list", action="store_true", help="list the mutants, and build none")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--known", help="the known-survivors file (default tests/mutants/NAME.txt)")
+    ap.add_argument("--test", action="append", default=[], metavar="TARGET",
+                    help="a test target that must also pass, so a mutant that breaks behaviour is killed (repeatable)")
+    ap.add_argument("--check-known", action="store_true",
+                    help="check that each listed survivor is still a mutant of the source, and build nothing")
     args = ap.parse_args()
     known_path = pathlib.Path(args.known) if args.known else ROOT / "tests/mutants" / (args.target.rsplit(":", 1)[-1] + ".txt")
     known = read_known(known_path)
@@ -157,14 +181,20 @@ def main():
     mutants = all_mutants(lines, args.only_fn)
     if not args.all and len(mutants) > args.count:
         mutants = sorted(random.Random(args.seed).sample(mutants, args.count))
+    if args.check_known:
+        stale = stale_known(known, lines)
+        for name, new in stale:
+            print(f"  {known_path}: no longer a mutant of {args.source}: {name} | {new}")
+        print(f"{len(known)} listed, {len(stale)} stale")
+        return 1 if stale else 0
     if args.list:
         for i, name, new in mutants:
             print(f"{args.source}:{i + 1}: {name}: {new.strip()}")
         print(f"{len(mutants)} mutant(s)")
         return 0
 
-    if build(args.target, args.timeout) != "survived":
-        sys.exit(f"error: {args.target} doesn't build as it is")
+    if build(args.target, args.timeout, args.test) != "survived":
+        sys.exit(f"error: {args.target} doesn't build, or its tests don't pass, as it is")
 
     def restore(*_):
         path.write_text(original)
@@ -178,7 +208,7 @@ def main():
         for n, (i, name, new) in enumerate(mutants, 1):
             changed = lines[:i] + [new] + lines[i + 1:]
             path.write_text("\n".join(changed))
-            verdict = build(args.target, args.timeout)
+            verdict = build(args.target, args.timeout, args.test)
             listed = (name, new.strip()) in known
             if verdict == "survived" and listed:
                 verdict = "equivalent"

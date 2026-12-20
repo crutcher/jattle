@@ -8,7 +8,7 @@ import unittest
 import pathlib
 import tempfile
 
-from mutants import all_mutants, code_lines, mutants_of, read_known
+from mutants import all_mutants, code_lines, mutants_of, read_known, stale_known
 
 SOURCE = """\
 //! A crate.
@@ -74,6 +74,21 @@ class KnownTest(unittest.TestCase):
             path = pathlib.Path(d) / "x.txt"
             path.write_text("# a comment\n\nlt-to-le | return a <= b; | reached only when a != b\n")
             self.assertEqual(read_known(path), {("lt-to-le", "return a <= b;"): "reached only when a != b"})
+
+    def test_a_malformed_line_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "x.txt"
+            path.write_text("lt-to-le | return a <= b;\n")
+            with self.assertRaises(SystemExit):
+                read_known(path)
+            path.write_text("no-such-operator | return a <= b; | why\n")
+            with self.assertRaises(SystemExit):
+                read_known(path)
+
+    def test_stale_entries_are_found(self):
+        lines = SOURCE.split("\n")
+        known = {("plus-to-minus", "let y = x - 1;"): "fine", ("plus-to-minus", "let z = 9;"): "gone"}
+        self.assertEqual(stale_known(known, lines), [("plus-to-minus", "let z = 9;")])
 
     def test_a_missing_file_lists_nothing(self):
         self.assertEqual(read_known(pathlib.Path("/nonexistent/x.txt")), {})

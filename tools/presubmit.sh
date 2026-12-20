@@ -84,6 +84,10 @@ fi
 step "The tools' own tests pass"
 python3 -m unittest discover -s tools -p '*_test.py' 2>&1 | tail -3
 python3 -m unittest discover -s tools -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"
+for known in tests/mutants/*.txt; do
+  name=$(basename "$known" .txt)
+  tools/mutants.py "//crates/$name:$name" "crates/$name/src/lib.rt" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
+done
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then

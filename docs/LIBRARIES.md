@@ -1,0 +1,41 @@
+# Foundation libraries
+
+The libraries and tools that other work stands on. Start here to find a utility before writing one: rebuilding something that already exists, or misusing it, is the failure this index is for. A library's README says what it gives, and its modules and items say the rest.
+
+## Index
+
+| Library | What it gives | Where | Docs |
+|---|---|---|---|
+| `testkit` | What a proved test needs: printing a failure (`report`), building a message (`Text`), a linear failure recorder (`Recorder`), and a seeded generator (`Rng`). | `crates/testkit` | its `src/lib.rt` (README to come, #145) |
+| `check` | Property-based testing: a test case is a stream of choices that generators draw from, and failures shrink by shrinking the stream. | `crates/check` | its `src/lib.rt`, and docs/design/testing.md (README to come, #145) |
+| `expect` | Matchers for tests (`expect_that!`, `assert_that!`), with failures that say what was expected and found. | `crates/expect` (M3, under way) | its README |
+| `nat` | Naturals of any size, proved: arithmetic, bits, division, powers, roots, gcd, and text in a base. The magnitude under `BigInt` and `BigFloat`. | `crates/nat` | docs/design/numbers.md (README to come, #145) |
+| `nat` proof libraries | Lemmas about limb lists (`Limbs`), limbs as bits (`Bits`), ℕ facts (`Arith`), and digits (`Digits`). To move into shared libraries (#118, #134). | `crates/nat/proofs` | file headers |
+| `syntax` lemmas | Lemmas about scanning, UTF-8, the token stack, and literal classes. Exported as `Rattle.syntax.specs.Lemmas.*`. | `crates/syntax/lemmas` | file headers |
+| `fuzz` | Long, time-budgeted runs with a corpus, using `check`'s stream and shrinker. | `crates/fuzz` (planned, #124) | — |
+| `bench` | Timing Rattle code with a robust estimate and a baseline. | `crates/bench` (planned, #125) | — |
+| `tools/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | its docstring |
+| `tools/mutants.py` | Mutation testing for proofs: which small changes to the code still prove. | `tools/` | its docstring |
+| `tools/difftest.py` | Differential testing against Julia, with generated and shrunk cases. | `tools/` | its docstring |
+
+Outside this repository, look in Rattle's core library (`Rattle.core.specs.Lemmas.*`) and AnTT's standard library (`native.*`, `std.*`) before proving a general lemma. Until the lemma search exists (#146), the rattle skill's `grep` recipe is the way.
+
+## The standard
+
+Agents are the main readers, so the docs let them drill down: this index, then a library's README, then a module, then an item.
+
+- **A library's README:**
+  - a summary paragraph, with "use it when" and "not for";
+  - a module map, one line per module;
+  - quick examples;
+  - how the library is tested;
+  - "Pitfalls", which records misuse that has happened.
+- **A module** starts with a header: one summary line, then its semantics.
+- **An item:**
+  - a one-line summary;
+  - its semantics: what it promises, its contract in words, and its edge cases;
+  - an example where use isn't obvious.
+- **AnTT lemma libraries** follow the same shape: one file per concept (lists, arithmetic, bits, digits, limbs), a one-line comment per lemma, and documented rule sets.
+- **Grouping is by meaning,** not by history or by the first user.
+- **Testing:** a foundation library has tests of its own beyond its proofs, and mutation runs with tests (#117) with no unexplained survivors.
+- **Findability and misuse are defects.** A utility that existed but wasn't found when it was needed, or one that was misused and needed several rewrites, gets an issue labelled `findability`. The fix goes into the docs, this index or the grouping, so that it doesn't happen again.
