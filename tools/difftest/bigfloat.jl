@@ -47,6 +47,18 @@ OPS = Dict(
             e isa ArgumentError ? :nul : rethrow()
         end
     end,
+    # m significant digits of a × 2^k (to nearest), and the decimal exponent: MPFR's %.(m-1)Re.
+    "sci" => (a, pa, k, m) -> (pa < 1 || m < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        (isfinite(x) && !iszero(x)) || return :special
+        # Past a binary exponent or a scale of 2^17 the crate says toolarge (#253).
+        abs(exponent(x) + 1 - precision(x)) > 131072 && return :toolarge
+        # Not abs(x): it rounds to the default precision.
+        s = lstrip(Base.MPFR.string_mpfr(x, "%.$(Int(m) - 1)Re"), '-')
+        mant, ex = split(s, 'e')
+        abs(Int(m) - 1 - parse(Int, ex)) > 131072 && return :toolarge
+        Symbol(replace(mant, "." => "") * ":" * string(parse(Int, ex)))
+    end,
     "dec" => (a, e, p, m) -> p < 1 ? :error :
         show_float(parse(BigFloat, string(a) * "e" * string(e); precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))),
     "fromf64" => (w, p, m) -> p < 1 ? :error : show_float(BigFloat(reinterpret(Float64, UInt64(w)), MODES[Int(m) + 1]; precision = Int(p))),

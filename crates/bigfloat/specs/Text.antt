@@ -8,7 +8,11 @@
 -- `p` in bases 16 and 2 (2 to that power), and `@` in any base (the base to that power).
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
 from RattleGenerated.Prelude use Bool, false, true, cond, not, eqb, ltb, leb, ◌&&◌, ◌||◌, Result, Ok, Err
-from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, magnitude
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, magnitude, positive_part, negative_part
+from Prim.Native.Nat use ◌/◌, ◌%◌
+from RattleGenerated.Prelude use Option, Some, None
+from Rattle.nat.specs use round_up
+from Rattle.nat.types use NearestEven
 from native.List use get_or, length, take, drop
 from std.List use List, [], ◌∷◌
 from Rattle.bigfloat.specs use Mp, mp, Big, big_nan, big_inf, round_exact, decimal_value
@@ -188,3 +192,55 @@ abbrev pub parse_result : Mode → ℕ → List ℕ → Result Mp ParseError
 parse_result mode p t =
     let u = stripped t in
     cond (has_nul u) (Err Nul) (result_of mode p (reading u))
+
+-- ---- BigFloat to text: MPFR's digits (`%Re`)
+
+-- How many decimal digits `n` has (1 for 0), by fuel: `n` is enough, since each step divides by 10.
+abbrev pub dlen_f : ℕ → ℕ → ℕ
+dlen_f zero _ = 1
+dlen_f (suc f) n = cond (ltb n 10) 1 (1 + dlen_f f (n / 10))
+
+abbrev pub dlen : ℕ → ℕ
+dlen n = dlen_f n n
+
+-- How many significant digits MPFR writes for `p` bits (mpfr_get_str_ndigits): `1 + ceil(p·log10 2)`,
+-- which is one more than the digits of 2^p, since 2^p is never a power of 10. Checked against MPFR for
+-- every p up to 5000, and for 10^5, 10^6 and 10^7.
+abbrev pub sig_digits : ℕ → ℕ
+sig_digits p = 1 + dlen (2 ^ p)
+
+-- The decimal exponent `E` of `num / den` (both positive): `10^E ≤ num/den < 10^(E+1)`. With `a` and
+-- `b` digits, the ratio lies strictly between 10^(a-b-1) and 10^(a-b+1), so it is `a - b` when the
+-- ratio reaches 10^(a-b), and one less otherwise.
+abbrev pub dec_exp : ℕ → ℕ → ℤ
+dec_exp num den =
+    let d = pos (dlen num) -ℤ pos (dlen den) in
+    cond (leb (den * 10 ^ positive_part d) (num * 10 ^ negative_part d)) d (d -ℤ pos 1)
+
+-- `num/den × 10^t` rounded to the nearest integer, a tie to the even one (nat's `round_up`).
+abbrev pub scale_round : ℕ → ℕ → ℤ → ℕ
+scale_round num den t =
+    let a = num * 10 ^ positive_part t in
+    let b = den * 10 ^ negative_part t in
+    a / b + cond (round_up NearestEven (a / b) (a % b) b) 1 0
+
+-- A number's `m` significant decimal digits, and its decimal exponent: `digits × 10^(exponent - m + 1)`.
+pub record Decimal : Type 0 where
+  pub digits : ℕ
+  pub exponent : ℤ
+
+-- Past this scale the power of ten is too large to compute exactly (#253): `scientific` says so.
+abbrev pub scale_limit : ℕ
+scale_limit = 2 ^ 17
+
+-- MPFR's `m` significant digits of `num/den` (both positive), rounded to nearest, ties to even: the
+-- ratio at the scale `t = m - 1 - E` rounded, and a carry to 10^m moved into the exponent. `None` past
+-- the scale limit.
+abbrev pub scientific : ℕ → ℕ → ℕ → Option Decimal
+scientific m num den =
+    let e = dec_exp num den in
+    let t = pos (m - 1) -ℤ e in
+    let d = scale_round num den t in
+    cond (out_of_range t scale_limit) None
+      (cond (eqb d (10 ^ m)) (Some (record { digits = 10 ^ (m - 1); exponent = e +ℤ pos 1 }))
+        (Some (record { digits = d; exponent = e })))
