@@ -7,6 +7,7 @@
 mod tests {
     use nat::{Nat, Rounding};
     use check::{check, edgy_u64, falsify, more, word, Choices, Config, Gen, Property};
+    use expect::{eq, le, lt, none, note, some, verify_that};
     use nat_testing::{nats, shifts};
     use testkit::{Recorder, Text};
 
@@ -15,19 +16,9 @@ mod tests {
         nats().draw(c)
     }
 
-    fn put(why: &mut Text, name: &[u8], n: &Nat) {
-        why.push(name);
-        why.push(b" = [");
-        let limbs = n.to_limbs();
-        let mut i = 0;
-        while i < limbs.len() {
-            if i > 0 {
-                why.push(b", ");
-            }
-            why.push_hex(limbs[i]);
-            i += 1;
-        }
-        why.push(b"] ");
+    /// A shift or a bit index, as `nat_testing::shifts` draws it (at most 400).
+    fn shift(c: &mut Choices) -> u64 {
+        shifts().draw(c)
     }
 
     /// `(a + b) - b == a`
@@ -37,9 +28,8 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let b = nat(c);
-            put(why, b"a", &a);
-            put(why, b"b", &b);
-            a.add(&b).sub(&b).equal(&a)
+            note!(why, a, b);
+            verify_that!(why, a.add(&b).sub(&b), eq(a.clone()))
         }
     }
 
@@ -51,10 +41,8 @@ mod tests {
             let a = nat(c);
             let b = nat(c);
             let d = nat(c);
-            put(why, b"a", &a);
-            put(why, b"b", &b);
-            put(why, b"c", &d);
-            a.mul(&b.add(&d)).equal(&a.mul(&b).add(&a.mul(&d)))
+            note!(why, a, b, d);
+            verify_that!(why, a.mul(&b.add(&d)), eq(a.mul(&b).add(&a.mul(&d))))
         }
     }
 
@@ -67,32 +55,27 @@ mod tests {
             let b = nat(c);
             let f = edgy_u64(c);
             let t = edgy_u64(c);
-            put(why, b"a", &a);
-            put(why, b"b", &b);
-            let small = a.mul_small_add(f, t).equal(&a.mul(&Nat::from_u64(f)).add(&Nat::from_u64(t)));
-            small && a.mul(&b).equal(&b.mul(&a))
+            note!(why, a, b, f, t);
+            verify_that!(why, a.mul_small_add(f, t), eq(a.mul(&Nat::from_u64(f)).add(&Nat::from_u64(t))))
+                && verify_that!(why, a.mul(&b), eq(b.mul(&a)))
         }
     }
 
-    /// Exactly one of `a < b`, `a == b` and `b < a`.
+    /// Exactly one of `a < b`, `a == b` and `b < a`, and the traits agree with `less` and `equal`.
     struct Orders;
 
     impl Property for Orders {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
-            let b = if more(c, 1) { nat(c) } else { a.add(&Nat::zero()) };
-            put(why, b"a", &a);
-            put(why, b"b", &b);
-            let lt = a.less(&b);
-            let eq = a.equal(&b);
-            let gt = b.less(&a);
-            (lt as u8) + (eq as u8) + (gt as u8) == 1
+            let b = if more(c, 1) { nat(c) } else { a.clone() };
+            note!(why, a, b);
+            let lt_ = a.less(&b);
+            let eq_ = a.equal(&b);
+            let gt_ = b.less(&a);
+            verify_that!(why, (lt_ as u8) + (eq_ as u8) + (gt_ as u8), eq(1u8))
+                && verify_that!(why, a < b, eq(lt_))
+                && verify_that!(why, a == b, eq(eq_))
         }
-    }
-
-    /// A shift or a bit index: small, or near the edge of a limb (as `gen_shift` in tools/difftest.py).
-    fn shift(c: &mut Choices) -> u64 {
-        shifts().draw(c)
     }
 
     /// `or` and `and` split a sum, and `and_not` and `and` split a number.
@@ -102,12 +85,10 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let b = nat(c);
-            put(why, b"a", &a);
-            put(why, b"b", &b);
-            let sum = a.or(&b).add(&a.and(&b)).equal(&a.add(&b));
-            let parts = a.and_not(&b).add(&a.and(&b)).equal(&a);
-            let xor = a.xor(&b).equal(&a.or(&b).and_not(&a.and(&b)));
-            sum && parts && xor
+            note!(why, a, b);
+            verify_that!(why, a.or(&b).add(&a.and(&b)), eq(a.add(&b)))
+                && verify_that!(why, a.and_not(&b).add(&a.and(&b)), eq(a.clone()))
+                && verify_that!(why, a.xor(&b), eq(a.or(&b).and_not(&a.and(&b))))
         }
     }
 
@@ -119,22 +100,21 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let k = shift(c);
-            put(why, b"a", &a);
-            why.push(b"k = ");
-            why.push_decimal(k);
+            note!(why, a, k);
             let up = a.shl(k);
-            let low = up.low_bits(k).is_zero();
-            let one = Nat::from_u64(1).shl(k).equal(&Nat::zero().set_bit(k));
-            let bit = up.test_bit(k) == a.test_bit(0);
+            let common = verify_that!(why, up.low_bits(k), eq(Nat::zero()))
+                && verify_that!(why, Nat::from_u64(1).shl(k), eq(Nat::zero().set_bit(k)))
+                && verify_that!(why, up.test_bit(k), eq(a.test_bit(0)));
             if a.is_zero() {
-                return low && one && bit && up.is_zero() && up.trailing_zeros().is_none();
+                return common && verify_that!(why, up.clone(), eq(Nat::zero())) && verify_that!(why, up.trailing_zeros(), none());
             }
-            let length = a.bit_length().checked_add(k as u128) == Some(up.bit_length());
-            let zeros = match (up.trailing_zeros(), a.trailing_zeros()) {
-                (Some(t), Some(u)) => u.checked_add(k as u128) == Some(t),
-                _ => false,
+            let shifted_zeros = match a.trailing_zeros() {
+                Some(t) => t.checked_add(k as u128),
+                None => None,
             };
-            low && one && bit && length && zeros
+            common
+                && verify_that!(why, a.bit_length().checked_add(k as u128), some(eq(up.bit_length())))
+                && verify_that!(why, up.trailing_zeros(), eq(shifted_zeros))
         }
     }
 
@@ -145,12 +125,12 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let k = shift(c);
-            put(why, b"a", &a);
-            why.push(b"k = ");
-            why.push_decimal(k);
+            note!(why, a, k);
             let low = a.low_bits(k);
             let high = a.and_not(&low);
-            low.bit_length() <= (k as u128) && high.add(&low).equal(&a) && high.low_bits(k).is_zero()
+            verify_that!(why, low.bit_length(), le(k as u128))
+                && verify_that!(why, high.add(&low), eq(a.clone()))
+                && verify_that!(why, high.low_bits(k), eq(Nat::zero()))
         }
     }
 
@@ -161,14 +141,12 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let d = edgy_u64(c);
-            put(why, b"a", &a);
-            why.push(b"d = ");
-            why.push_hex(d);
+            note!(why, a, d);
             if d == 0 {
                 return true;
             }
             let (q, r) = a.divrem_small(d);
-            r < d && q.mul_small_add(d, r).equal(&a)
+            verify_that!(why, r, lt(d)) && verify_that!(why, q.mul_small_add(d, r), eq(a.clone()))
         }
     }
 
@@ -180,17 +158,16 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let d = nat(c);
-            put(why, b"a", &a);
-            put(why, b"d", &d);
+            note!(why, a, d);
             if d.is_zero() {
                 return true;
             }
             let (q, r) = a.divrem(&d);
-            let parts = r.less(&d) && q.mul(&d).add(&r).equal(&a);
+            let parts = verify_that!(why, r.clone(), lt(d.clone())) && verify_that!(why, q.mul(&d).add(&r), eq(a.clone()));
             let limbs = d.to_limbs();
             if limbs.len() == 1 {
                 let (qs, rs) = a.divrem_small(limbs[0]);
-                return parts && qs.equal(&q) && Nat::from_u64(rs).equal(&r);
+                return parts && verify_that!(why, qs, eq(q.clone())) && verify_that!(why, Nat::from_u64(rs), eq(r.clone()));
             }
             parts
         }
@@ -204,18 +181,14 @@ mod tests {
             let a = nat(c);
             let e = word(c, 0, 12);
             let f = word(c, 0, 12);
-            put(why, b"a", &a);
-            why.push(b"e = ");
-            why.push_decimal(e);
-            why.push(b" f = ");
-            why.push_decimal(f);
-            let sum = a.pow(e + f).equal(&a.pow(e).mul(&a.pow(f)));
-            let two = Nat::from_u64(2).pow(e).equal(&Nat::from_u64(1).shl(e));
-            sum && two
+            note!(why, a, e, f);
+            verify_that!(why, a.pow(e + f), eq(a.pow(e).mul(&a.pow(f))))
+                && verify_that!(why, Nat::from_u64(2).pow(e), eq(Nat::from_u64(1).shl(e)))
         }
     }
 
-    /// The gcd divides both numbers, and what is left when it is divided out has gcd 1.
+    /// The gcd divides both numbers, what is left when it is divided out has gcd 1, and
+    /// `gcd(k a, k b) == k gcd(a, b)`.
     struct Gcds;
 
     impl Property for Gcds {
@@ -223,19 +196,17 @@ mod tests {
             let a = nat(c);
             let b = nat(c);
             let k = nat(c);
-            put(why, b"a", &a);
-            put(why, b"b", &b);
-            put(why, b"k", &k);
+            note!(why, a, b, k);
             let g = a.gcd(&b);
             if g.is_zero() {
-                return a.is_zero() && b.is_zero();
+                return verify_that!(why, a.clone(), eq(Nat::zero())) && verify_that!(why, b.clone(), eq(Nat::zero()));
             }
             let (qa, ra) = a.divrem(&g);
             let (qb, rb) = b.divrem(&g);
-            let one = qa.gcd(&qb).equal(&Nat::from_u64(1));
-            // gcd(k a, k b) == k gcd(a, b)
-            let scaled = k.mul(&a).gcd(&k.mul(&b)).equal(&k.mul(&g));
-            ra.is_zero() && rb.is_zero() && one && scaled
+            verify_that!(why, ra, eq(Nat::zero()))
+                && verify_that!(why, rb, eq(Nat::zero()))
+                && verify_that!(why, qa.gcd(&qb), eq(Nat::from_u64(1)))
+                && verify_that!(why, k.mul(&a).gcd(&k.mul(&b)), eq(k.mul(&g)))
         }
     }
 
@@ -246,14 +217,14 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let b = nat(c);
-            put(why, b"a", &a);
-            put(why, b"b", &b);
+            note!(why, a, b);
             let r = b.isqrt();
             let one = Nat::from_u64(1);
-            let brackets = !b.less(&r.mul(&r)) && b.less(&r.add(&one).mul(&r.add(&one)));
             // Any extra up to 2a: b mod (2a + 1).
             let (_, small) = b.divrem(&a.add(&a).add(&one));
-            brackets && a.mul(&a).add(&small).isqrt().equal(&a)
+            verify_that!(why, r.mul(&r), le(b.clone()))
+                && verify_that!(why, b.clone(), lt(r.add(&one).mul(&r.add(&one))))
+                && verify_that!(why, a.mul(&a).add(&small).isqrt(), eq(a.clone()))
         }
     }
 
@@ -265,12 +236,9 @@ mod tests {
             let a = nat(c);
             let b = nat(c);
             let k = shift(c);
-            put(why, b"a", &a);
-            put(why, b"b", &b);
-            let sum = a.popcount().checked_add(b.popcount());
-            let parts = a.or(&b).popcount().checked_add(a.and(&b).popcount());
-            let ones = Nat::from_u64(1).shl(k).sub(&Nat::from_u64(1)).popcount() == (k as u128);
-            sum == parts && ones
+            note!(why, a, b, k);
+            verify_that!(why, a.popcount().checked_add(b.popcount()), eq(a.or(&b).popcount().checked_add(a.and(&b).popcount())))
+                && verify_that!(why, Nat::from_u64(1).shl(k).sub(&Nat::from_u64(1)).popcount(), eq(k as u128))
         }
     }
 
@@ -282,15 +250,12 @@ mod tests {
             let a = nat(c);
             let base = word(c, 2, 256);
             let d = word(c, 0, 255);
-            put(why, b"a", &a);
-            why.push(b"base = ");
-            why.push_decimal(base);
+            note!(why, a, base, d);
             let mut digits = a.to_digits(base);
-            let back = Nat::from_digits(&digits, base).equal(&a);
-            let none = !a.is_zero() || digits.len() == 0;
+            let back = verify_that!(why, Nat::from_digits(&digits, base), eq(a.clone()))
+                && verify_that!(why, !a.is_zero() || digits.len() == 0, eq(true));
             digits.push(d as u8);
-            let more = Nat::from_digits(&digits, base).equal(&a.mul_small_add(base, d));
-            back && none && more
+            back && verify_that!(why, Nat::from_digits(&digits, base), eq(a.mul_small_add(base, d)))
         }
     }
 
@@ -302,27 +267,18 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let base = word(c, 2, 62);
-            put(why, b"a", &a);
-            why.push(b"base = ");
-            why.push_decimal(base);
+            note!(why, a, base);
             let text = a.to_text(base);
-            let back = match Nat::from_text(&text, base) {
-                Some(n) => n.equal(&a),
-                None => false,
-            };
-            let leading = text.len() > 0 && (text[0] != b'0' || (a.is_zero() && text.len() == 1));
+            let back = verify_that!(why, Nat::from_text(&text, base), some(eq(a.clone())))
+                && verify_that!(why, text[0] != b'0' || (a.is_zero() && text.len() == 1), eq(true));
             if base > 36 {
-                return back && leading;
+                return back;
             }
             let mut upper: Vec<u8> = Vec::new();
             for &ch in &text {
                 upper.push(if b'a' <= ch && ch <= b'z' { ch - 32 } else { ch });
             }
-            let same = match Nat::from_text(&upper, base) {
-                Some(n) => n.equal(&a),
-                None => false,
-            };
-            back && leading && same
+            back && verify_that!(why, Nat::from_text(&upper, base), some(eq(a.clone())))
         }
     }
 
@@ -338,10 +294,6 @@ mod tests {
         (m.shl(e as u64), exact)
     }
 
-    fn one_of(n: &Nat, a: &Nat, b: &Nat) -> bool {
-        n.equal(a) || n.equal(b)
-    }
-
     /// Toward zero and away from zero bracket the number, a unit apart unless exact; both nearest
     /// modes are within half a unit; and an exact result is the same in every mode.
     struct Rounds;
@@ -350,27 +302,32 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let p = word(c, 1, 140);
-            put(why, b"a", &a);
-            why.push(b"p = ");
-            why.push_decimal(p);
+            note!(why, a, p);
             let (down, exact) = rounded(&a, p, Rounding::ToZero);
             let (up, _) = rounded(&a, p, Rounding::AwayFromZero);
             let (even, _) = rounded(&a, p, Rounding::NearestEven);
             let (away, _) = rounded(&a, p, Rounding::NearestAway);
-            if a.less(&down) || up.less(&a) {
+            if !(verify_that!(why, down.clone(), le(a.clone())) && verify_that!(why, a.clone(), le(up.clone()))) {
                 return false;
             }
             if exact {
-                return down.equal(&a) && up.equal(&a) && even.equal(&a) && away.equal(&a);
+                return verify_that!(why, down.clone(), eq(a.clone()))
+                    && verify_that!(why, up.clone(), eq(a.clone()))
+                    && verify_that!(why, even.clone(), eq(a.clone()))
+                    && verify_that!(why, away.clone(), eq(a.clone()));
             }
-            // Nearest: each is down or up, and the nearer one when the two differ in distance.
+            // Nearest: each is down or up, and the nearer one when the two differ in distance; a tie
+            // goes up for NearestAway.
             let below = a.sub(&down);
             let above = up.sub(&a);
-            let pick_down = below.less(&above);
-            let pick_up = above.less(&below);
-            let even_ok = one_of(&even, &down, &up) && (!pick_down || even.equal(&down)) && (!pick_up || even.equal(&up));
-            let away_ok = one_of(&away, &down, &up) && (!pick_down || away.equal(&down)) && (pick_down || away.equal(&up));
-            !down.equal(&a) && even_ok && away_ok
+            let nearer_down = below < above;
+            let nearer_up = above < below;
+            let even_is = if nearer_down { down.clone() } else if nearer_up { up.clone() } else { even.clone() };
+            let away_is = if nearer_down { down.clone() } else { up.clone() };
+            verify_that!(why, down.clone(), lt(a.clone()))
+                && verify_that!(why, even == down || even == up, eq(true))
+                && verify_that!(why, even.clone(), eq(even_is))
+                && verify_that!(why, away.clone(), eq(away_is))
         }
     }
 
@@ -381,12 +338,9 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let a = nat(c);
             let k = shift(c);
-            put(why, b"a", &a);
-            why.push(b"k = ");
-            why.push_decimal(k);
-            let back = a.shl(k).shr(k).equal(&a);
-            let parts = a.shr(k).shl(k).add(&a.low_bits(k)).equal(&a);
-            back && parts
+            note!(why, a, k);
+            verify_that!(why, a.shl(k).shr(k), eq(a.clone()))
+                && verify_that!(why, a.shr(k).shl(k).add(&a.low_bits(k)), eq(a.clone()))
         }
     }
 
