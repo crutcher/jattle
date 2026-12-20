@@ -37,6 +37,15 @@ fn laws() -> u8 requires io { [] ≡ io.old } always io { ⊤ } {
 }
 ```
 
+A test of many properties is one call, each named by its struct:
+
+```rust
+#[test]
+fn laws() -> u8 requires io { [] ≡ io.old } always io { ⊤ } {
+    check_all!(Config { cases: 500, seed: 1 }; AddsBack, Distributes, Multiplies)
+}
+```
+
 A failure prints the property's name, the seed and case, the shrunk choices, and what the property
 wrote into `why` for the shrunk case. It also prints the shrunk stream as Rattle source
 (`&[0x3e8]`), to keep as a regression:
@@ -54,7 +63,7 @@ source, so they are reviewed with it, and need no file to read.
 | Module | What it holds |
 |---|---|
 | `gens` | `Gen<T>`, generators as values, and the combinators. |
-| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check`, `check_kept`, `falsify`. |
+| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check`, `check_kept`, `falsify`, and the macro `check_all!`. |
 
 ### `gens`: generators and combinators
 
