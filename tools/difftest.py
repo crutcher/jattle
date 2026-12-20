@@ -400,14 +400,17 @@ def gen_any_text(c):
 
 
 def gen_m4_expr(c):
-    """M4's expressions (#23, #284): integers, names, `true`, `false`, `nothing`, arithmetic,
-    comparisons and their chains, `!`, unary minus, `&&`, `||`, parentheses, calls and assignment, as
+    """M4's expressions (#23, #284): integers (decimal, hex, octal, binary), names, `true`, `false`, `nothing`, arithmetic,
+    comparisons and their chains, `!`, unary minus, `&&`, `||`, parentheses and blocks in them, calls and assignment, as
     statements separated by `;` or a line break. Floats wait for the evaluator's rounding (#289)."""
 
     def expr(depth):
         k = c.draw(9) if depth > 0 else c.draw(3)
         if k == 0:
-            return str(c.draw(1000)).encode()
+            # Decimal most often; hex, octal and binary (#308) now and then.
+            n = c.draw(1000)
+            # Within 64 bits: Julia makes a wider one a `@uint128_str` macro call, which ast doesn't (#293).
+            return [str(n), str(n), str(n), hex(n), oct(n), bin(n), hex(n * 2**50)][c.draw(6)].encode()
         if k == 1:
             return [b"x", b"y", b"zz", b"f"][c.draw(3)]
         if k == 2:
@@ -419,7 +422,9 @@ def gen_m4_expr(c):
         if k == 5:
             return [b"-", b"!", b"+"][c.draw(2)] + expr(depth - 1)
         if k == 6:
-            return b"(" + expr(depth - 1) + b")"
+            # Parentheses, and now and then a block in them, `(a; b)`, whose parse holds a TOMBSTONE (#308).
+            inner = [expr(depth - 1) for _ in range([1, 1, 1, 2, 3][c.draw(4)])]
+            return b"(" + b"; ".join(inner) + (b";" if c.draw(7) == 0 else b"") + b")"
         if k == 7:
             return b"f(" + b", ".join(expr(depth - 1) for _ in range(c.draw(3))) + b")"
         return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
@@ -464,7 +469,7 @@ def gen_m4_program(c):
         if k == 6:
             return ["-", "!", "~", "+"][c.draw(3)] + "(" + expr(depth - 1) + ")"
         if k == 7:
-            return "(" + expr(depth - 1) + ")"
+            return "(" + "; ".join(expr(depth - 1) for _ in range([1, 1, 2][c.draw(2)])) + ")"
         if k == 8:
             f = calls[c.draw(len(calls) - 1)]
             return f + "(" + ", ".join(argument(depth - 1) for _ in range(c.draw(3))) + ")"
