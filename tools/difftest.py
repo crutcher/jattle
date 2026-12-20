@@ -121,6 +121,13 @@ def gen_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_signed_text(c):
+    """Text as gen_text makes it, after a `-`, a `+` or neither."""
+    sign = [b"", b"-", b"+"][c.draw(2)]
+    digits = gen_text(c)
+    return int.from_bytes(sign + digits.to_bytes((digits.bit_length() + 7) // 8, "big"), "big")
+
+
 def gen_base(c):
     """A base for digits: a common one, or any from 2 to 62."""
     if c.draw(1) == 0:
@@ -146,7 +153,7 @@ def gen_int(c):
     return -n if negative else n
 
 
-GENERATORS = {"text": gen_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
+GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode}
 
 
@@ -176,6 +183,8 @@ CRATES = {
             "or": ["int", "int"],
             "xor": ["int", "int"],
             "not": ["int"],
+            "totext": ["int", "base"],
+            "fromtext": ["signedtext", "base"],
             "toi64": ["int"],
             "tou64": ["int"],
             "toi128": ["int"],

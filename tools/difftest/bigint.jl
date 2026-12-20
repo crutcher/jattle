@@ -10,6 +10,9 @@ OPS = Dict(
     "or" => (a, b) -> a | b,
     "xor" => (a, b) -> a ⊻ b,
     "not" => a -> ~a,
+    "totext" => (a, b) -> 2 <= b <= 62 ? string(a, base = Int(b)) : :error,
+    "fromtext" => (t, b) -> !(2 <= b <= 62) ? :error :
+        something(tryparse(BigInt, iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256)))), base = Int(b)), :none),
     "toi64" => a -> typemin(Int64) <= a <= typemax(Int64) ? Int64(a) : :none,
     "tou64" => a -> 0 <= a <= typemax(UInt64) ? UInt64(a) : :none,
     "toi128" => a -> typemin(Int128) <= a <= typemax(Int128) ? Int128(a) : :none,
