@@ -13,7 +13,7 @@ def gh(*args):
     return json.loads(subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout)
 
 issues = gh("issue", "list", "-R", REPO, "--state", "all", "--limit", "500", "--json",
-            "number,title,state,labels,milestone,url,closedAt")
+            "number,title,state,labels,milestone,url,closedAt,body")
 prs = gh("pr", "list", "-R", REPO, "--state", "all", "--limit", "500", "--json", "number,title,state,url,mergedAt")
 milestones = gh("api", f"repos/{REPO}/milestones?state=all&per_page=100")
 
@@ -50,10 +50,106 @@ for m in sorted(milestones, key=lambda m: order(m["title"])):
         "order": order(m["title"]), "milestone": m["title"], "code": m["title"].split()[0],
         "name": m["title"].split(" ", 1)[1], "about": m["description"],
         "tasks": len(tasks), "done": done, "active": active, "planned": len(tasks) - done - active,
-        "split": len(tasks) > 0,
+        "split": len(tasks) > 0, "track": "Tooling" if m["title"].startswith("T") else "Feature",
         "phase": "Done" if tasks and done == len(tasks) else "Active" if done or active else "Ahead",
     })
 json.dump(ms, open(f"{out}/milestones.json", "w"), indent=0)
+
+# The graph of open work: each open issue with its progress, and the open issues it waits on (GitHub's
+# "blocked by" links). Progress is an issue's checklist if it has one; or else, for an epic, the share of
+# its milestone's tasks that are done; or else 0. The handoff issue isn't work, so it is left out.
+by_number = {r["number"]: r for r in rows}
+
+# A card's name: a few words. Rules give most; these read better said by hand.
+SHORT = {
+    5: "Conformance harness", 21: "Parser losslessness", 22: "Parser conformance", 42: "Grapheme clusters",
+    27: "Heap and arrays", 30: "Modules and the CLI", 43: "Bidi formatting", 44: "Julia test library", 45: "Upstream: overlong UTF-8", 47: "Upstream: ' after string",
+    49: "Matcher trait", 50: "Matcher combinators", 51: "Container matchers", 52: "Option/Result matchers",
+    53: "Lexer tests → matchers", 54: "Parser tests → matchers", 69: "Integer literal values", 70: "String escapes",
+    73: "Identifier normalization", 92: "validate_tokens", 95: "Literal values", 96: "BigInt", 97: "BigFloat",
+    99: "Big numbers", 100: "Differential fuzzing", 101: "Horizon", 105: "Property testing", 108: "Depth exhaustion",
+    109: "Leaves vs tokens", 110: "Float literal bugs", 117: "Mutation testing", 118: "Shared limb lemmas",
+    119: "Fuzz lexer & parser", 120: "Julia test files", 121: "Benchmarks", 122: "Faster Nat", 123: "Tracker graph",
+}
+
+def short_name(number, title):
+    if number in SHORT:
+        return SHORT[number]
+    m = re.match(r"[MT]\d+: (.*)", title)
+    if m:  # an epic: its milestone's name
+        title = m.group(1)
+    head = title.split(":", 1)[0] if ":" in title and len(title.split(":", 1)[0].split()) <= 3 else title
+    head = re.sub(r"\s*\(.*?\)", "", head).split(",")[0]
+    words = head.split()
+    return " ".join(words[:4]) + ("…" if len(words) > 4 else "")
+
+# Each card's color says what kind of work it is. The first rule that fits decides.
+def category(row, labels):
+    code = row["milestone"].split()[0] if row["milestone"] != "None" else ""
+    title = row["title"]
+    if "bug" in labels or "upstream-julia" in labels:
+        return "Bugs"
+    if code in ("T1", "T3") or code == "M3" or "area:testing" in labels or "conformance" in labels:
+        return "Testing"
+    if code in ("T2", "T4"):
+        return "Tooling"
+    if code in ("T5", "M0") or "infra" in labels or "Horizon" in title:
+        return "Infrastructure"
+    if re.search(r"\b(Nat|BigInt|BigFloat|[Bb]ig numbers|numeric literals)\b", title):
+        return "Numbers"
+    if "area:syntax" in labels or code in ("M1", "M2") or "validate_tokens" in title:
+        return "Syntax"
+    return "Semantics"
+
+def summary(body):
+    """The first paragraph of an issue's text, as plain words."""
+    for para in re.split(r"\n\s*\n", body or ""):
+        para = para.strip()
+        if not para or para.startswith(("#", "- [", "* [", "|", "```", "<!--")):
+            continue
+        # Lines that only point elsewhere ("Part of #37. Depends on #49.") say nothing on their own.
+        bare = re.sub(r"#\d+|[^A-Za-z ]", " ", para)
+        if len(para) < 90 and re.match(r"(Part of|Split (from|out of)|Related|related|Restated in|See the claims|Depends on|Stage [AB])", para):
+            continue
+        if len(bare.split()) < 4:
+            continue
+        text = re.sub(r"<[^>]+>", " ", para)
+        text = re.sub(r"^\s*[-*] ", "", text, flags=re.M)
+        text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+        text = text.replace("`", "").replace("**", "")
+        text = " ".join(text.split())
+        return text if len(text) <= 420 else text[:419].rsplit(" ", 1)[0] + "…"
+    return ""
+milestone_share = {m["milestone"]: (m["done"], m["tasks"]) for m in ms}
+graph = []
+for issue in sorted(issues, key=lambda i: i["number"]):
+    labels = [l["name"] for l in issue["labels"]]
+    if issue["state"] != "OPEN" or "handoff" in labels:
+        continue
+    row = by_number[issue["number"]]
+    body = issue.get("body") or ""
+    boxes = re.findall(r"^\s*[-*] \[([ xX])\]", body, re.M)
+    if boxes:
+        done, total = sum(b != " " for b in boxes), len(boxes)
+    elif row["kind"] == "Epic":
+        done, total = milestone_share.get(row["milestone"], (0, 0))
+    else:
+        done, total = 0, 0
+    blockers = gh("api", f"repos/{REPO}/issues/{issue['number']}/dependencies/blocked_by")
+    waits = sorted(b["number"] for b in blockers if b["state"] == "open" and b["number"] in by_number)
+    code = row["milestone"].split()[0] if row["milestone"] != "None" else ""
+    graph.append({
+        "number": row["number"], "short": short_name(row["number"], row["title"]), "title": row["title"],
+        "summary": (next((m["about"] for m in ms if m["milestone"] == row["milestone"]), "") if row["kind"] == "Epic" and code
+                    else "") or summary(body), "category": category(row, labels), "url": row["url"], "milestone": row["milestone"], "code": code,
+        "track": "Tooling" if code.startswith("T") else "Feature", "kind": row["kind"], "status": row["status"],
+        "done": done, "total": total, "percent": round(100 * done / total) if total else 0,
+        "waits_on": " ".join(str(n) for n in waits),
+    })
+open_numbers = {g["number"] for g in graph}
+for g in graph:
+    g["waits_on"] = " ".join(n for n in g["waits_on"].split() if int(n) in open_numbers)
+json.dump(graph, open(f"{out}/graph.json", "w"), indent=0)
 
 # The toolchain: how far Rattle's bootstrap has got, and how long it may take yet.
 import datetime, glob, time
@@ -130,4 +226,4 @@ facts = [
     {"key": "open_prs", "label": "Pull requests open", "value": str(sum(p["state"] == "OPEN" for p in prs)), "detail": ""},
 ]
 json.dump(facts, open(f"{out}/facts.json", "w"), indent=0)
-print(json.dumps(boot, indent=1)); print(toolchain, len(rows), "issues", len(ms), "milestones")
+print(json.dumps(boot, indent=1)); print(toolchain, len(rows), "issues", len(ms), "milestones", len(graph), "open in the graph")
