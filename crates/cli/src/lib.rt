@@ -1,0 +1,66 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The command line's core (#291): `interpret` takes a source file to its ending and output, proved
+//! equal to `specs.interpret`. The `jattle` binary reads the file and writes what this gives.
+
+use ast::to_expr;
+use base::values::Outcome;
+use core::marker::Model;
+use eval::eval::run;
+use syntax::stream::Diagnostic;
+use syntax::validate::parse_validated;
+
+/// The parser's nesting bound (`specs.depth`).
+pub const DEPTH: usize = 2000;
+
+/// The evaluator's fuel (`specs.fuel`).
+pub const FUEL: u64 = 1000000;
+
+/// How a run ends (`specs.Ending`).
+#[derive(Drop)]
+pub enum Ending {
+    /// The program ran: its value, or the exception it threw.
+    Ran(Outcome),
+    /// The source has a syntax error, or parses to no `Expr`.
+    SyntaxError,
+    /// The source has 2^60 bytes or more.
+    TooLarge,
+}
+
+impl Model for Ending {
+    ghost Value = { specs.Ending };
+    ghost Ran = { specs.ran };
+    ghost SyntaxError = { specs.syntax_error };
+    ghost TooLarge = { specs.too_large };
+}
+
+/// Whether a diagnostic is an error (`specs.has_error`).
+fn has_error(found: &[Diagnostic]) -> bool
+    ensures { result ≡ specs.has_error found.now }
+{
+    for d in found {
+        if !d.warning {
+            return true;
+        }
+    }
+    false
+}
+
+/// A source's ending, with what the program prints appended to `out` (`specs.interpret`).
+pub fn interpret(src: &[u8], out: &mut Vec<u8>) -> Ending
+    ensures { result ≡ (specs.interpret src.now).0 }
+    ensures printed { out.new ≡ out.old ++ (specs.interpret src.now).1 }
+{
+    if src.len() >= 0x1000000000000000 {
+        return Ending::TooLarge;
+    }
+    let (nodes, found) = parse_validated(DEPTH, src);
+    if has_error(&found) {
+        return Ending::SyntaxError;
+    }
+    match to_expr(src, &nodes) {
+        None => Ending::SyntaxError,
+        Some(x) => Ending::Ran(run(FUEL, &x, out)),
+    }
+}

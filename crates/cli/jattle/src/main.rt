@@ -1,0 +1,82 @@
+//! `jattle FILE`: runs a Julia file of M4's subset (#291). It prints what the program prints, and
+//! on an exception or a syntax error, a line on standard error and exit code 1, as `julia FILE` does.
+//! What it prints is `cli::interpret`'s output, which is proved to be `run`'s; this file only reads
+//! and writes, and is proved never to panic.
+
+use base::values::{Exception, Outcome};
+use cli::{interpret, Ending};
+use std::env;
+use std::fs;
+use std::io;
+
+/// Writes all of `bytes` to `file`. False if a write fails, or takes nothing.
+#[never_panics]
+#[unconfined]
+fn write_all(file: u32, bytes: &[u8]) -> bool {
+    let mut waiting: &[u8] = bytes;
+    while waiting.len() > 0 {
+        let Ok(count) = io::write(file, waiting) else {
+            return false
+        };
+        if count == 0 {
+            return false;
+        }
+        waiting = waiting.split_at(count).1;
+    }
+    true
+}
+
+/// The name Julia gives an exception.
+#[never_panics]
+fn name(e: &Exception) -> &'static [u8] {
+    match e {
+        Exception::DivideError => b"DivideError: integer division error",
+        Exception::InexactError => b"InexactError",
+        Exception::MethodError(_) => b"MethodError",
+        Exception::UndefVarError(_) => b"UndefVarError",
+        Exception::TypeError => b"TypeError: non-boolean used in boolean context",
+        Exception::StackOverflowError => b"StackOverflowError",
+        Exception::Unsupported => b"not supported by jattle yet",
+    }
+}
+
+/// The error line on standard error, and exit code 1.
+#[never_panics]
+#[unconfined]
+fn fail(message: &[u8]) -> u8 {
+    let mut line: Vec<u8> = Vec::new();
+    line.extend_from_slice(b"ERROR: ");
+    line.extend_from_slice(message);
+    line.push(10);
+    write_all(2, &line);
+    1
+}
+
+#[never_panics]
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = env::args();
+    let Some(_program) = arguments.next_bytes() else {
+        return 2
+    };
+    let Some(path) = arguments.next_bytes() else {
+        return fail(b"usage: jattle FILE");
+    };
+    let Ok(path) = String::from_utf8(path.to_vec()) else {
+        return fail(b"the path isn't UTF-8");
+    };
+    let Ok(src) = fs::read(path) else {
+        return fail(b"can't read the file");
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let ending = interpret(&src, &mut out);
+    if !write_all(1, &out) {
+        return 1;
+    }
+    match ending {
+        Ending::Ran(Outcome::Ok(_)) => 0,
+        Ending::Ran(Outcome::Thrown(e)) => fail(name(&e)),
+        Ending::SyntaxError => fail(b"syntax error"),
+        Ending::TooLarge => fail(b"the file is too large"),
+    }
+}
