@@ -1,0 +1,44 @@
+"""Tests of tools/crate_docs.py: crate kinds, and what a README must hold.
+
+    python3 -m unittest discover -s tools -p '*_test.py'
+"""
+
+import pathlib
+import unittest
+from unittest import mock
+
+import crate_docs
+
+
+class KindTest(unittest.TestCase):
+    def test_kinds(self):
+        self.assertEqual(crate_docs.kind_of(pathlib.Path("crates/nat"), "nat"), "library")
+        self.assertEqual(crate_docs.kind_of(pathlib.Path("crates/nat/laws"), "laws"), "test package")
+        self.assertEqual(crate_docs.kind_of(pathlib.Path("tests/conformance/parser/check"), "parser_conformance"), "test package")
+        self.assertEqual(crate_docs.kind_of(pathlib.Path("crates/nat/driver"), "nat_driver_unproved"), "binary")
+
+
+class ProblemsTest(unittest.TestCase):
+    def check(self, text, package="crates/nat", target="nat"):
+        readme = mock.MagicMock()
+        readme.exists.return_value = text is not None
+        readme.read_text.return_value = text
+        root = mock.MagicMock()
+        root.__truediv__.return_value.__truediv__.return_value = readme
+        with mock.patch.object(crate_docs, "ROOT", root), mock.patch.object(crate_docs, "kind_of", return_value="library"):
+            return crate_docs.problems(pathlib.Path(package), target)
+
+    def test_a_complete_library_readme_passes(self):
+        text = "# nat: naturals\n\nSummary.\n\n**Use it when** x. **Not for** y.\n\n## How it is checked\n\n## Pitfalls\n"
+        self.assertEqual(self.check(text), [])
+
+    def test_missing_parts_are_named(self):
+        self.assertEqual(self.check(None), ["no README.md"])
+        found = self.check("# natural: numbers\n\n## Pitfalls\n")
+        self.assertIn("the title isn't `# nat: what it is`", found)
+        self.assertIn("no **Use it when**", found)
+        self.assertIn("no ## How it is checked", found)
+
+
+if __name__ == "__main__":
+    unittest.main()

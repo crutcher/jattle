@@ -39,6 +39,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/testfiles` (`lines`, `words`, `blocks`, `find`) |
 | A corpus checked against Julia | `crates/corpus` (`run`, a `Checker`, known differences) |
 | Every library | `docs/LIBRARIES.md`; every tool, `tools/README.md` |
+| What a new crate needs (README sections, checks) | `docs/CRATES.md`, checked by `tools/crate_docs.py` |
 
 A utility that existed but wasn't found is a defect: file it with the `findability` label.
 

@@ -37,6 +37,9 @@ Each crate under `crates/` has:
 | `lemmas/` | Proofs that other crates import |
 | `BUILD.bazel` | A `rattle_library` or `rattle_binary`, and a `rattle_test` |
 
+Every crate has a README that meets [docs/CRATES.md](docs/CRATES.md)'s baseline, which presubmit
+checks; a foundation library meets [docs/LIBRARIES.md](docs/LIBRARIES.md)'s standard too.
+
 An edit reruns its crate's whole theorem check, so keep each crate small enough that an edit's proof
 comes back while you wait: split a crate when an edit's reproof passes about 30 seconds
 (`tools/crate_size.py --time CRATE`). Time follows the proofs' difficulty more than their length, but

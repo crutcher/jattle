@@ -1,0 +1,102 @@
+# lexer: Julia source to tokens, proved equal to its spec
+
+`tokenize(src)` cuts Julia source into tokens, as Julia 1.13.5's own lexer (JuliaSyntax's
+`Tokenize`) does. A token is a kind and a length in bytes. Whitespace, comments and invalid bytes
+are tokens too, so the tokens cover the source with no gap. Its contract is `result ≡ spec.lex src`,
+where `lex` in [`specs/Lex.antt`](specs/Lex.antt) is a reference lexer in AnTT, written for clarity.
+The parser ([`syntax`](../syntax)) reads these tokens, and so do
+[`syntax_matchers`](../syntax/matchers), the conformance test and the driver `lex_unproved`
+([`tests/conformance/lexer`](../../tests/conformance/lexer)).
+
+**Use it when** you need Julia's tokens, decode UTF-8 as Julia does, or test a character against
+Julia's classes outside ASCII; or, in a proof, when you need what the lexer's spec promises
+(`Rattle.lexer.specs.Lemmas.*`).
+
+**Not for** trees or parsing (use [`syntax`](../syntax)), or for the values of literals: a token has
+no value, only a span (reading literals is #69, #70).
+
+## Modules
+
+| Module | What it has |
+|---|---|
+| `bytes` | Classes of ASCII bytes: digits, identifier bytes, space, line breaks. |
+| `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. |
+| `utf8` | Characters decoded from UTF-8 as Julia decodes them: `Decoded`, `decode`, `valid_text`. |
+| `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
+| `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words. |
+| `numbers` | Numeric literals, and the errors around them. |
+| `kinds` | `code(kind)` and `point(kind)`, a kind as numbers, and the tests on the token before (`after_value`, `after_name`, ...). **Generated.** |
+| `ops` | Operators and delimiters, and characters outside ASCII in code. |
+| `literals` | String, character and command literals, and the code they interpolate. |
+| `lexer` | `tokenize`, and the stack of open literals it keeps (`Change`, `apply`, `top`). |
+
+Each function's contract is that it returns what its namesake in the spec returns.
+
+## Specs
+
+| File | What it defines |
+|---|---|
+| [`Bytes.antt`](specs/Bytes.antt) | The ASCII byte classes. |
+| [`Utf8.antt`](specs/Utf8.antt) | `decode` and `valid_text`: Julia's `read(::IO, Char)`. An overlong form or a surrogate is one invalid character of all its bytes. |
+| [`Unicode.antt`](specs/Unicode.antt) | The classes outside ASCII, as range tables. **Generated.** |
+| [`Kinds.antt`](specs/Kinds.antt) | `code`: each kind's place in `enum Kind`. **Generated.** |
+| [`Lex.antt`](specs/Lex.antt) | `lex`: the tokens of a source text. The spec of the crate. |
+| [`Stack.antt`](specs/Stack.antt) | How a token changes the literals that are open, innermost first. |
+
+[`lemmas/`](lemmas) holds what other crates import, as `Rattle.lexer.specs.Lemmas.*`
+([`specs/Lemmas.antt`](specs/Lemmas.antt) lists them). `Lex.antt` there has facts that hold of any
+lexer that meets the spec: each token takes its first byte and no more than there is (`*-fits`),
+`lex-total` (the lengths add up to the source's: lossless), and `tokens-nonempty`. The others
+(`Utf8`, `Unicode`, `Scan`, `Numbers`, `Literals`, `Stack`, `Kinds`, `Members`) serve the proofs of
+the module of the same name. [`proofs/`](proofs) holds the crate's own answers and loop invariants.
+
+## Where it differs from Julia
+
+- **Left out (M10):** Julia continues an identifier through any character that doesn't start a new
+  grapheme cluster (#42); here an identifier takes only identifier characters. Julia gives
+  `ErrorBidiFormatting` for unbalanced bidirectional embeddings in a comment or string (#43); here
+  it is the ordinary token.
+- **Fixed on purpose** ([ADR 0001](../../adr/0001-fix-proven-julia-bugs/README.md)): a word followed
+  directly by an overlong encoding gives `ErrorInvalidUTF8`, where Julia throws
+  ([case 0001](../../adr/0001-fix-proven-julia-bugs/0001-overlong-utf8-after-word.md), #45); and a
+  `'` right after a closing `"` or `` ` `` is the adjoint, where Julia opens a character
+  ([case 0002](../../adr/0001-fix-proven-julia-bugs/0002-prime-after-closing-delimiter.md), #47).
+
+## How it is checked
+
+- **Proofs:** the crate is `#![total]`, and every function is proved to return what the spec
+  returns; `tokenize` is proved equal to `lex`. Losslessness is proved of the spec (`lex-total`),
+  so it holds of `tokenize`. `bazel build //crates/lexer` is the verdict; an edit reproves in about
+  8 s (`tools/crate_size.py --time lexer`).
+- **The spec against Julia:** [`tools/spec_lex.py`](../../tools/spec_lex.py) evaluates `lex` with
+  AnTT (after [`tools/spec_check.sh`](../../tools/spec_check.sh)) and compares it with Julia's
+  lexer, on files or on random texts (`--fuzz`), and `--utf8` compares decoding. `--binary` runs the
+  compiled lexer instead, which is faster for long fuzzing runs. These are run by hand, not by
+  presubmit.
+- **Conformance:** [`tests/conformance/lexer/check`](../../tests/conformance/lexer/check) lexes each
+  file of `tests/conformance/lex` and checks Julia's tokens, written by `regenerate.sh` from Julia
+  1.13.5; `tests/conformance/fixed` holds the hand-written tokens of the ADR cases. Presubmit reruns
+  `regenerate.sh` when Julia is on the path, and fails if the expectations change.
+- **Unit tests:** the lexer's tests are in [`syntax_matchers`](../syntax/matchers) (`src/tests.rt`),
+  written with its matchers. `lexer_test` here runs one smoke test, `classes`, in `src/bytes.rt`.
+- **Not checked:** no mutation run is recorded for this crate (`tests/mutants/` has none).
+
+## Pitfalls
+
+- **Generated files are not edited by hand.** Rerun the generator instead:
+  - [`tools/kinds.py`](../../tools/kinds.py), after changing `enum Kind` in `src/token.rt` or a
+    test on kinds in `specs/Lex.antt` (it reads their clauses, such as `after_value`'s): writes
+    `src/kinds.rt`, `specs/Kinds.antt`, `lemmas/Kinds.antt` and `proofs/Kinds.antt`. Then rerun
+    `crates/syntax/matchers/names.py`, and `tools/classes.py` for the parser.
+  - [`tools/unicode_tables.jl`](../../tools/unicode_tables.jl), under Julia 1.13.5 only: writes
+    `src/unicode.rt`, `specs/Unicode.antt` and `proofs/UnicodeTables.antt`.
+  - [`tools/answer_unfolded.py`](../../tools/answer_unfolded.py) `MODULE FILE`, after a module's
+    code changes: writes `proofs/LexerUnfolded.antt`, `LiteralsUnfolded.antt` and
+    `OpsUnfolded.antt`.
+- **`Kind` has no `PartialEq`.** Compare kinds by `kinds::code` and `kinds::point`, as
+  `syntax::stream::same` and `syntax_matchers::kind_is` do.
+- **A token has a length, not a place.** Its start is the sum of the lengths before it.
+- **Other crates can't import `proofs/`.** A fact the parser or a test needs goes in `lemmas/`.
+- **`spec_check.sh` is a faster loop, not the verdict.** It builds stand-ins for the types Rattle
+  generates; at the split (#143), 7 modules failed under it, as before, because they import
+  `Rattle.core`. Trust `bazel build`.

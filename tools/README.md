@@ -16,6 +16,7 @@ says what each is for and when an agent reaches for it. Their own tests run with
 
 | Tool | What it is for |
 |---|---|
+| `crate_docs.py` | Checks each crate's README against `docs/CRATES.md`'s baseline for its kind (library, test package, binary): the title, and the sections it requires. Presubmit runs it. |
 | `crate_size.py` | Lines of code, specs and proofs per crate, largest first, with a warning past the budget (presubmit runs it); `--time CRATE` times an edit's reproof. AGENTS.md's rule on splitting crates rests on it (#143). |
 | `lemmas.py` | Finds lemmas by name or by the symbols they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. Run it before proving a general lemma. |
 | `goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. |
