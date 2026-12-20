@@ -104,7 +104,14 @@ def gen_exponent(c):
     return c.draw(20)
 
 
-GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent}
+def gen_base(c):
+    """A base for digits: a common one, or any from 2 to 62."""
+    if c.draw(1) == 0:
+        return [2, 10, 16, 8, 36, 62][c.draw(5)]
+    return 2 + c.draw(60)
+
+
+GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base}
 
 
 def size(n):
@@ -137,6 +144,8 @@ CRATES = {
             "lowbits": ["nat", "shift"],
             "setbit": ["nat", "shift"],
             "shr": ["nat", "shift"],
+            "todigits": ["nat", "base"],
+            "fromdigits": ["nat", "word"],
             "pow": ["nat", "exponent"],
             "gcd": ["nat", "nat"],
             "div": ["nat", "nat"],
