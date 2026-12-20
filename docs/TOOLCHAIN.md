@@ -48,7 +48,7 @@ If your `~/.bazelrc` uses a config that this repository doesn't define, such as
 
 ```sh
 bazel build //...                          # build and prove everything
-bazel run //crates/syntax:syntax.dev       # recheck only what changed, without a verdict
+bazel run //crates/lexer:lexer.dev        # recheck only what changed, without a verdict
 bazel test //...                           # unit and conformance tests
 tools/presubmit.sh                         # everything above, before a pull request is pushed or merged
 ```

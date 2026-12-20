@@ -78,7 +78,7 @@ runs out of stack or heap.
 
 ```
 source bytes
-   │  lex            crates/syntax
+   │  lex            crates/lexer
    ▼
 tokens
    │  parse          crates/syntax
@@ -94,7 +94,8 @@ values, output, errors
 
 | Crate | Contents |
 |---|---|
-| `crates/syntax` | Tokens, the lexer, the syntax tree and the parser |
+| `crates/lexer` | Bytes, UTF-8 and Unicode classes, tokens and the lexer |
+| `crates/syntax` | The syntax tree and the parser, over `crates/lexer`'s tokens |
 | `crates/nat`, `crates/bigint`, `crates/bigfloat` | Numbers of any size: naturals, Julia's `BigInt` and `BigFloat` |
 | `crates/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
 | `crates/heap` | The object store, value layout and the garbage collector |

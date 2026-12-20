@@ -22,7 +22,7 @@ sys.path.insert(0, ROOT + "/tests/conformance/lexer")
 from julia_names import julia_name
 
 def spec_tokens(texts):
-    lines = ["from Rattle.syntax.specs.Lex use lex", "from Rattle.syntax.types use token-Token as Token", "from std.List use List, [], ◌∷◌", ""]
+    lines = ["from Rattle.lexer.specs.Lex use lex", "from Rattle.lexer.types use token-Token as Token", "from std.List use List, [], ◌∷◌", ""]
     for i, text in enumerate(texts):
         items = ", ".join(str(b) for b in text)
         lines += [f"t{i} : List Token", f"t{i} = lex " + (f"[ {items} ]" if text else "[]"), ""]
@@ -33,12 +33,12 @@ def spec_tokens(texts):
         out = subprocess.run([ANTT, "nf", "src/Try.antt", f"t{i}"], cwd=S, env=env, capture_output=True, text=True)
         if out.returncode != 0:
             sys.exit(out.stdout + out.stderr)
-        results.append(re.findall(r"kind = Rattle\.syntax\.types\.(\w+)(?: (\d+))?; length = (\d+)", out.stdout))
+        results.append(re.findall(r"kind = Rattle\.lexer\.types\.(\w+)(?: (\d+))?; length = (\d+)", out.stdout))
     return [[(chr(int(p)) if k == "UnicodeOperator" else julia_name(k), int(n)) for k, p, n in r] for r in results]
 
 def binary_tokens(texts):
     lexer = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
-    body = re.search(r"pub enum Kind \{(.*?)^\}", open(ROOT + "/crates/syntax/src/token.rt").read(), re.S | re.M).group(1)
+    body = re.search(r"pub enum Kind \{(.*?)^\}", open(ROOT + "/crates/lexer/src/token.rt").read(), re.S | re.M).group(1)
     kinds = re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M)
     results = []
     for text in texts:
@@ -120,7 +120,7 @@ end
 '''
 
 def compare_utf8(texts):
-    lines = ["from Rattle.syntax.specs.Utf8 use decode", "from Rattle.syntax.types use utf8-Decoded as Decoded", "from Prim.Native.Nat use suc, zero, ℕ, ◌-◌",
+    lines = ["from Rattle.lexer.specs.Utf8 use decode", "from Rattle.lexer.types use utf8-Decoded as Decoded", "from Prim.Native.Nat use suc, zero, ℕ, ◌-◌",
              "from native.List use drop, length", "from std.List use List, [], ◌∷◌", "",
              "chars : ℕ → List ℕ → List Decoded", "chars zero text = []", "chars (suc fuel) [] = []",
              "chars (suc fuel) (c ∷ rest) = let d = decode c rest in d ∷ chars fuel (drop (d.width - 1) rest)", ""]

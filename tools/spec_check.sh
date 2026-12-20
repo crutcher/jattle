@@ -1,81 +1,92 @@
 #!/bin/bash
-# Checks crates/syntax's specs and lemmas with AnTT alone, without the Rattle compiler.
+# Checks crates/lexer's and crates/syntax's specs and lemmas with AnTT alone, without the Rattle compiler.
 #
 #   tools/spec_check.sh [--no-cache] [--allow-holes]      (SPEC_PROJECT=DIR sets up DIR in place of build/specdev)
 #
 # It copies them into a standalone AnTT project under build/specdev, with a stand-in for the types
-# that Rattle generates from the crate (`Rattle.syntax.types`), made from `enum Kind` in
-# src/token.rt, a record for each `pub struct`, and the constant tables of each file. The Bazel build is the verdict, and this is only a faster loop.
+# that Rattle generates from each crate (`Rattle.lexer.types`, `Rattle.syntax.types`): a data type for
+# each `pub enum`, a record for each `pub struct`, and the constant tables of each file. The Bazel build is the verdict, and this is only a faster loop.
 
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 rattle=${RATTLE:-$root/../rattle}
 antt=$rattle/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt
 project=${SPEC_PROJECT:-$root/build/specdev}
-crate=$root/crates/syntax
 
 rm -rf "$project/src"
-mkdir -p "$project/src/syntax"
+mkdir -p "$project/src/lexer" "$project/src/syntax"
 cat > "$project/antt-project.json" <<JSON
 {"name": "Rattle", "mounts": {"std": "$rattle/antt/lib", "native": "$rattle/antt/lib/native", "text": "$rattle/antt/lib/native-text"}, "native-extensions": ["nat", "char", "string"]}
 JSON
-printf 'pub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
+printf 'pub mod lexer\npub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
 [ -f "$project/Try.antt" ] && cp "$project/Try.antt" "$project/src/Try.antt" || echo '-- Texts to evaluate go here.' > "$project/src/Try.antt"
-printf 'pub mod types\npub mod specs\n' > "$project/src/syntax.antt"
-python3 - "$crate/src" > "$project/src/syntax/types.antt" <<'PY'
-import pathlib, re, sys
-src = pathlib.Path(sys.argv[1])
-print("-- Made by tools/spec_check.sh from the crate's source, as Rattle would make it.")
-print("from Prim.Native.Nat use ℕ")
-print("from std.Bool use Bool")
-print("from std.List use List, [], ◌∷◌")
-# Enums are data types and structs are records, each named after its module, in an order in which
-# each comes after the types that it names.
-types = {"bool": "Bool", "u8": "ℕ", "u16": "ℕ", "u32": "ℕ", "usize": "ℕ", "Vec<u8>": "List ℕ"}
-items = []
-for file in sorted(src.glob("*.rt")):
-    text = file.read_text()
-    for name, variants in re.findall(r"^pub enum (\w+) \{(.*?)^\}", text, re.S | re.M):
-        cases = [(c, p) for c, p in re.findall(r"^\s*(\w+)(?:\(([\w, ]+)\))?,", variants, re.M)]
-        items.append(("data", f"{file.stem}-{name}", name, cases))
-    for name, fields in re.findall(r"^pub struct (\w+) \{(.*?)^\}", text, re.S | re.M):
-        items.append(("record", f"{file.stem}-{name}", name, re.findall(r"^\s*pub (\w+): ([\w<>]+),", fields, re.M)))
-local = {short: full for _, full, short, _ in items}
-done = set(types)
-while items:
-    for item in items:
-        kind, full, short, parts = item
-        needs = {re.sub(r"^Vec<(.*)>$", r"\1", x.strip()) for _, t in parts if t for x in t.split(",")}
-        if needs <= done | {""}:
-            if kind == "data":
-                print(f"pub data {full} : Type 0 where")
-                for case, payload in parts:
-                    args = "".join((types.get(x.strip()) or local[x.strip()]) + " → " for x in payload.split(",")) if payload else ""
-                    print(f"  {case} : {args}{full}")
-            else:
-                print(f"pub record {full} : Type 0 where")
-                for field, ty in parts:
-                    inner = re.fullmatch(r"Vec<(.*)>", ty)
-                    name = types.get(ty) or (("List " + (types.get(inner.group(1)) or local[inner.group(1)])) if inner else local[ty])
-                    print(f"  pub {field} : {name}")
-            done.add(short)
-            types[short] = full
-            items.remove(item)
-            break
-    else:
-        raise SystemExit(f"can't order the types: {[i[1] for i in items]}")
-for file in sorted(src.glob("*.rt")):
-    for name, items in re.findall(r"^pub const (\w+): \[u32; \d+\] = \[(.*?)\];", file.read_text(), re.S | re.M):
-        numbers = ", ".join(re.findall(r"(?<![/\w])\d+", re.sub(r"//.*", "", items)))
-        print(f"abbrev pub {file.stem}-{name} : List ℕ")
-        print(f"{file.stem}-{name} = [ {numbers} ]")
+# Each crate's types, the lexer's first: the parser's may name them.
+python3 - "$root" "$project/src" <<'PY'
+import contextlib, pathlib, re, sys
+root, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+outside = {}
+for crate in ("lexer", "syntax"):
+  with open(out / crate / "types.antt", "w") as f, contextlib.redirect_stdout(f):
+    src = root / "crates" / crate / "src"
+    print("-- Made by tools/spec_check.sh from the crate's source, as Rattle would make it.")
+    print("from Prim.Native.Nat use ℕ")
+    print("from std.Bool use Bool")
+    print("from std.List use List, [], ◌∷◌")
+    # Enums are data types and structs are records, each named after its module, in an order in which
+    # each comes after the types that it names.
+    types = {"bool": "Bool", "u8": "ℕ", "u16": "ℕ", "u32": "ℕ", "usize": "ℕ", "Vec<u8>": "List ℕ"}
+    if outside:
+        print("from Rattle.lexer.types use " + ", ".join(sorted(set(outside.values()))))
+        types.update(outside)
+    items = []
+    for file in sorted(src.glob("*.rt")):
+        text = file.read_text()
+        for name, variants in re.findall(r"^pub enum (\w+) \{(.*?)^\}", text, re.S | re.M):
+            cases = [(c, p) for c, p in re.findall(r"^\s*(\w+)(?:\(([\w, ]+)\))?,", variants, re.M)]
+            items.append(("data", f"{file.stem}-{name}", name, cases))
+        for name, fields in re.findall(r"^pub struct (\w+) \{(.*?)^\}", text, re.S | re.M):
+            items.append(("record", f"{file.stem}-{name}", name, re.findall(r"^\s*pub (\w+): ([\w<>]+),", fields, re.M)))
+    local = {**outside, **{short: full for _, full, short, _ in items}}
+    if crate == "lexer":
+        outside = {short: full for _, full, short, _ in items}
+    done = set(types)
+    while items:
+        for item in items:
+            kind, full, short, parts = item
+            needs = {re.sub(r"^Vec<(.*)>$", r"\1", x.strip()) for _, t in parts if t for x in t.split(",")}
+            if needs <= done | {""}:
+                if kind == "data":
+                    print(f"pub data {full} : Type 0 where")
+                    for case, payload in parts:
+                        args = "".join((types.get(x.strip()) or local[x.strip()]) + " → " for x in payload.split(",")) if payload else ""
+                        print(f"  {case} : {args}{full}")
+                else:
+                    print(f"pub record {full} : Type 0 where")
+                    for field, ty in parts:
+                        inner = re.fullmatch(r"Vec<(.*)>", ty)
+                        name = types.get(ty) or (("List " + (types.get(inner.group(1)) or local[inner.group(1)])) if inner else local[ty])
+                        print(f"  pub {field} : {name}")
+                done.add(short)
+                types[short] = full
+                items.remove(item)
+                break
+        else:
+            raise SystemExit(f"can't order the types: {[i[1] for i in items]}")
+    for file in sorted(src.glob("*.rt")):
+        for name, items in re.findall(r"^pub const (\w+): \[u32; \d+\] = \[(.*?)\];", file.read_text(), re.S | re.M):
+            numbers = ", ".join(re.findall(r"(?<![/\w])\d+", re.sub(r"//.*", "", items)))
+            print(f"abbrev pub {file.stem}-{name} : List ℕ")
+            print(f"{file.stem}-{name} = [ {numbers} ]")
 PY
-cp -r "$crate/specs" "$project/src/syntax/specs"
-mv "$project/src/syntax/specs/Lib.antt" "$project/src/syntax/specs.antt"
-cp -r "$crate/lemmas" "$project/src/syntax/specs/Lemmas"
+for crate in lexer syntax; do
+  printf 'pub mod types\npub mod specs\n' > "$project/src/$crate.antt"
+  cp -r "$root/crates/$crate/specs" "$project/src/$crate/specs"
+  mv "$project/src/$crate/specs/Lib.antt" "$project/src/$crate/specs.antt"
+  cp -r "$root/crates/$crate/lemmas" "$project/src/$crate/specs/Lemmas"
+done
 
 cd "$project"
 status=0
-ANTT_CACHE_DIR=$project/cache "$antt" check "$@" src 2>&1 | sed "s|src/syntax/||g" || status=${PIPESTATUS[0]}
+ANTT_CACHE_DIR=$project/cache "$antt" check "$@" src 2>&1 | sed -E "s#src/(lexer|syntax)/#\1/#g" || status=${PIPESTATUS[0]}
 echo "exit $status"
 exit "$status"

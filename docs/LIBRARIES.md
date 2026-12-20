@@ -21,7 +21,8 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `nat` proof libraries | Lemmas about limb lists (`Limbs`), limbs as bits (`Bits`), digits (`Digits`) and rounding (`Round`). They stay here until a second crate works on limbs (#118). | `crates/nat/proofs` | file headers |
 | `nat` lemmas | What other crates import from `nat`: widths (`Widths`) and IEEE's rounding of an integer and its float patterns (`Ieee`). Exported as `Rattle.nat.specs.Lemmas.*`. | `crates/nat/lemmas` | its README's Proofs section |
 | `driver_unproved` | What the drivers that `tools/difftest.py` runs share: reading standard input, splitting lines and words, writing output, and hex numbers. Unproved, for development only. To move onto `Nat`'s proved text (#140). | `tests/driver` | its `src/lib.rt` |
-| `syntax` lemmas | Lemmas about scanning, UTF-8, the token stack, and literal classes. Exported as `Rattle.syntax.specs.Lemmas.*`. | `crates/syntax/lemmas` | file headers |
+| `lexer` lemmas | Lemmas about scanning, UTF-8, the token stack, and literal classes. Exported as `Rattle.lexer.specs.Lemmas.*`. | `crates/lexer/lemmas` | file headers |
+| `syntax` lemmas | Lemmas about the parser's token classes and its model of the stream. Exported as `Rattle.syntax.specs.Lemmas.*`. | `crates/syntax/lemmas` | file headers |
 | `fuzz` | Long, time-budgeted runs with a corpus, using `check`'s stream and shrinker. | `crates/fuzz` (planned, #124) | — |
 | `bench` | Timing Rattle code with a robust estimate and a baseline. | `crates/bench` (planned, #125) | — |
 | `tools/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | `tools/README.md`, and its docstring |
