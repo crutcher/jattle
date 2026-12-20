@@ -1,0 +1,167 @@
+-- Facts for rounding to a precision: widths, what each mode does, and when rounding is exact.
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.nat.specs use width, round_up, rounded, decide, round_value
+from Rattle.nat.types use Rounding, ToZero, AwayFromZero, NearestEven, NearestAway
+from RattleGenerated.Prelude use Bool, cond, eqb, ltb, leb, not, false, true, ◌&&◌, ◌||◌, ◌⊎◌, inl, inr
+from Rattle.nat.crate.proofs.Bits use mod-low
+from native.Bits use log2_self-le, lt-log2_self, two-pow-pos, two-pow-le-two-pow, two-pow-lt-two-pow
+from native.Nat use
+    div-add-mod, div-one, mod-one, mod-lt, div-lt_iff_lt-mul, le-div_iff_mul-le, pow-add, pow-zero, pow-suc,
+    mod-eq_of_lt, div-eq_of_lt
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+-- `log2` is fixed by its bounds.
+pub log2-unique : (n k : ℕ) → 2 ^ k ≤ n → n < 2 ^ (k + 1) → log2 n ≡ k
+log2-unique n k low high =
+    let pos : 0 < n = grind (low, two-pow-pos k) in
+    let lo = log2_self-le n pos in
+    let hi = lt-log2_self n in
+    let cases : (log2 n < k) ⊎ ((k < log2 n) ⊎ (log2 n ≡ k)) = omega only in
+    elim cases [
+      | inl lt ↦ absurd (grind (two-pow-le-two-pow (suc (log2 n)) k (omega only lt), hi, low))
+      | inr (inl gt) ↦ absurd (grind (two-pow-le-two-pow (k + 1) (log2 n) (omega only gt), lo, high))
+      | inr (inr eq) ↦ eq
+    ]
+
+-- `width` is fixed by its bounds.
+pub width-of-bounds : (n w : ℕ) → n < 2 ^ w → (0 < w → 2 ^ (w - 1) ≤ n) → width n ≡ w
+width-of-bounds n w high low =
+    let cases : (w ≡ 0) ⊎ (0 < w) = omega only in
+    elim cases [
+      | inl z ↦ grind (z, high, pow-zero 2)
+      | inr pos ↦
+          let l = low pos in
+          let back : w ≡ (w - 1) + 1 = omega only pos in
+          let up : n < 2 ^ ((w - 1) + 1) = grind (high, back) in
+          grind (log2-unique n (w - 1) l up, two-pow-pos (w - 1), l, pos)
+    ]
+
+pub width-pow : (k : ℕ) → width (2 ^ k) ≡ k + 1
+width-pow k = width-of-bounds (2 ^ k) (k + 1) (grind (two-pow-lt-two-pow k (k + 1) (omega only))) (λ _. grind (refl))
+
+-- Rounding off no bits changes nothing.
+pub rounded-none : (mode : Rounding) (n : ℕ) → rounded mode n 0 ≡ n
+rounded-none ToZero n = grind (pow-zero 2, div-one n)
+rounded-none AwayFromZero n = grind (pow-zero 2, div-one n, mod-one n)
+rounded-none NearestEven n = grind (pow-zero 2, div-one n, mod-one n)
+rounded-none NearestAway n = grind (pow-zero 2, div-one n, mod-one n)
+
+-- An exact remainder never rounds up.
+pub round_up-exact : (mode : Rounding) (q unit : ℕ) → 0 < unit → round_up mode q 0 unit ≡ false
+round_up-exact ToZero q unit _ = refl
+round_up-exact AwayFromZero q unit _ = refl
+round_up-exact NearestEven q unit pos = grind (pos)
+round_up-exact NearestAway q unit pos = grind (pos)
+
+-- What code computes is `round_up`.
+pub decide-is : (mode : Rounding) (q rem unit : ℕ) (odd none above below : Bool)
+    → odd ≡ eqb (q % 2) 1 → none ≡ eqb rem 0 → above ≡ ltb unit (2 * rem) → below ≡ ltb (2 * rem) unit
+    → decide mode odd none above below ≡ round_up mode q rem unit
+decide-is ToZero q rem unit odd none above below o n a b = refl
+decide-is AwayFromZero q rem unit odd none above below o n a b = grind (n)
+decide-is NearestEven q rem unit odd none above below o n a b = grind (o, a, b)
+decide-is NearestAway q rem unit odd none above below o n a b = grind (b)
+
+-- The top `p` bits of a number of `p + s` bits.
+pub top-bits : (n s p : ℕ) → 0 < p → n < 2 ^ (p + s) → 2 ^ (p + s - 1) ≤ n
+    → (2 ^ (p - 1) ≤ n / 2 ^ s) × (n / 2 ^ s < 2 ^ p)
+top-bits n s p pos high low =
+    let back : p + s - 1 ≡ (p - 1) + s = omega only pos in
+    let split : 2 ^ (p + s - 1) ≡ 2 ^ (p - 1) * 2 ^ s = grind (pow-add 2 (p - 1) s, back) in
+    let whole : 2 ^ (p + s) ≡ 2 ^ p * 2 ^ s = pow-add 2 p s in
+    ( (le-div_iff_mul-le (two-pow-pos s)).1 (grind (split, low))
+    , (div-lt_iff_lt-mul (two-pow-pos s)).1 (grind (whole, high)) )
+
+-- Rounding adds at most one.
+pub rounded-le : (mode : Rounding) (n s : ℕ) → rounded mode n s ≤ n / 2 ^ s + 1
+rounded-le mode n s = grind (refl)
+
+-- A number with exactly `p` bits, scaled by `2^s`, has `p + s` bits.
+pub width-scaled : (r s p : ℕ) → 0 < p → 2 ^ (p - 1) ≤ r → r < 2 ^ p → width (r * 2 ^ s) ≡ p + s
+width-scaled r s p pos low high =
+    let up : r * 2 ^ s < 2 ^ (p + s) = grind (pow-add 2 p s, high, two-pow-pos s) in
+    let back : p + s - 1 ≡ (p - 1) + s = omega only pos in
+    let down : 2 ^ (p + s - 1) ≤ r * 2 ^ s = grind (pow-add 2 (p - 1) s, low, back) in
+    width-of-bounds (r * 2 ^ s) (p + s) up (λ _. down)
+
+-- Rounding is exact just when the remainder is 0.
+pub rounded-exact : (mode : Rounding) (n s : ℕ) → eqb (rounded mode n s * 2 ^ s) n ≡ eqb (n % 2 ^ s) 0
+rounded-exact mode n s =
+    let q = n / 2 ^ s in
+    let rem = n % 2 ^ s in
+    let parts : n ≡ q * 2 ^ s + rem = grind (div-add-mod n (2 ^ s)) in
+    let small : rem < 2 ^ s = mod-lt n (two-pow-pos s) in
+    let cases : (rem ≡ 0) ⊎ (0 < rem) = omega only in
+    elim cases [
+      | inl z ↦ grind (z, parts, round_up-exact mode q (2 ^ s) (two-pow-pos s))
+      | inr pos ↦ grind (pos, parts, small)
+    ]
+
+-- What `round_limbs` computes is `rounded`: the quotient, plus one if `decide` says so from the flags.
+pub round-core : (mode : Rounding) (n s q rem twice unit l out : ℕ) (odd none above below up : Bool)
+    → q ≡ n / 2 ^ s → rem ≡ n % 2 ^ s → twice ≡ rem * 2 + 0 → unit ≡ 2 ^ s
+    → l ≡ q % 2 ^ 64 → odd ≡ eqb (l % 2) 1 → none ≡ eqb rem 0
+    → above ≡ ltb unit twice → below ≡ ltb twice unit
+    → up ≡ decide mode odd none above below → out ≡ q + cond up 1 0
+    → out ≡ rounded mode n s
+round-core mode n s q rem twice unit l out odd none above below up qi ri ti ui li oi ni ai bi upi outi =
+    let one : 1 ≤ 64 = omega only in
+    let parts : q ≡ q % 2 ^ 64 + 2 ^ 64 * (q / 2 ^ 64) = grind (div-add-mod q (2 ^ 64)) in
+    let low : q % 2 ≡ l % 2 = grind (mod-low (q % 2 ^ 64) (q / 2 ^ 64) 1 one, parts, li, pow-suc 2 0, pow-zero 2) in
+    let same = decide-is mode q rem unit odd none above below (grind (oi, low)) ni (grind (ai, ti)) (grind (bi, ti)) in
+    grind (outi, upi, same, qi, ri, ui)
+
+-- ---- The three cases of `round_to`
+
+-- The number fits in `p` bits already.
+pub round-small : (mode : Rounding) (n w p : ℕ) → w ≤ p → n < 2 ^ w → (0 < w → 2 ^ (w - 1) ≤ n)
+    → (n * 2 ^ 0 ≡ round_value mode n p) × (n < 2 ^ p) × (0 ≡ width (round_value mode n p) - p)
+      × (true ≡ eqb (round_value mode n p) n)
+round-small mode n w p le high low =
+    let wn = width-of-bounds n w high low in
+    let s0 : width n - p ≡ 0 = omega only (wn, le) in
+    let v : round_value mode n p ≡ n = grind (s0, rounded-none mode n, pow-zero 2) in
+    ( grind (v, pow-zero 2)
+    , grind (high, two-pow-le-two-pow w p le)
+    , grind (v, wn, le)
+    , grind (v) )
+
+-- Rounding stays below `2^p`: the result is the rounded quotient, shifted by `w - p`.
+pub round-fits : (mode : Rounding) (n w p r bl : ℕ) (exact : Bool) → 0 < p → p < w → n < 2 ^ w → 2 ^ (w - 1) ≤ n
+    → r ≡ rounded mode n (w - p) → exact ≡ eqb (n % 2 ^ (w - p)) 0 → r < 2 ^ bl → bl ≤ p
+    → (r * 2 ^ (w - p) ≡ round_value mode n p) × (r < 2 ^ p) × (w - p ≡ width (round_value mode n p) - p)
+      × (exact ≡ eqb (round_value mode n p) n)
+round-fits mode n w p r bl exact pos gt high low ri ei rb le =
+    let s = w - p in
+    let wn = width-of-bounds n w high (λ _. low) in
+    let v : round_value mode n p ≡ r * 2 ^ s = grind (wn, ri) in
+    let ws : w ≡ p + s = omega only gt in
+    let top = top-bits n s p pos (grind (high, ws)) (grind (low, ws)) in
+    let fits : r < 2 ^ p = grind (rb, two-pow-le-two-pow bl p le) in
+    let above : 2 ^ (p - 1) ≤ r = grind (top.0, ri) in
+    let width-r = width-scaled r s p pos above fits in
+    ( sym v
+    , fits
+    , grind (v, width-r)
+    , grind (v, ei, rounded-exact mode n s, ri) )
+
+-- Rounding up carried to `2^p`: the result is `2^(p - 1)`, shifted one further.
+pub round-carry : (mode : Rounding) (n w p r bl m : ℕ) → 0 < p → p < w → n < 2 ^ w → 2 ^ (w - 1) ≤ n
+    → r ≡ rounded mode n (w - p) → p < bl → (0 < bl → 2 ^ (bl - 1) ≤ r) → m ≡ 1 * 2 ^ (p - 1)
+    → (m * 2 ^ (w - p + 1) ≡ round_value mode n p) × (w - p + 1 ≡ width (round_value mode n p) - p)
+      × (false ≡ eqb (round_value mode n p) n)
+round-carry mode n w p r bl m pos gt high low ri pb rb mi =
+    let s = w - p in
+    let wn = width-of-bounds n w high (λ _. low) in
+    let ws : w ≡ p + s = omega only gt in
+    let top = top-bits n s p pos (grind (high, ws)) (grind (low, ws)) in
+    let most : r ≤ 2 ^ p = grind (rounded-le mode n s, ri, top.1) in
+    let least : 2 ^ p ≤ r = grind (rb (omega only pb), two-pow-le-two-pow p (bl - 1) (omega only pb)) in
+    let r-is : r ≡ 2 ^ p = omega only (most, least) in
+    let v : round_value mode n p ≡ 2 ^ (p + s) = grind (wn, ri, r-is, pow-add 2 p s) in
+    let m-is : m * 2 ^ (s + 1) ≡ 2 ^ (p + s) =
+      let back : (p - 1) + (s + 1) ≡ p + s = omega only pos in
+      grind (mi, pow-add 2 (p - 1) (s + 1), back) in
+    ( grind (m-is, v)
+    , grind (v, width-pow (p + s))
+    , grind (v, high, ws) )
