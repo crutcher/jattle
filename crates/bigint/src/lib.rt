@@ -9,7 +9,15 @@ use core::marker::Model;
 use nat::Nat;
 use show::{Show, Text};
 
-ghost { from RattleIntegers.Integer use neg_ℤ, pos, magnitude, ltb_ℤ, eqb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌ };
+ghost { from RattleIntegers.Integer use neg_ℤ, pos, magnitude, ltb_ℤ, eqb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌/ℤ◌, ◌%ℤ◌ };
+
+/// How a division rounds its quotient: Julia's `div` truncates, `fld` rounds down, and `cld` up.
+#[derive(Clone, Copy)]
+pub enum Division {
+    Truncate,
+    Floor,
+    Ceiling,
+}
 
 /// An integer. Zero is never negative, so each integer has just one sign and magnitude.
 #[derive(Drop)]
@@ -50,6 +58,12 @@ impl BigInt {
         ensures { result ≡ self.now }
     {
         BigInt { negative: self.negative, magnitude: self.magnitude.clone() }
+    }
+
+    pub fn is_zero(&self) -> bool
+        ensures { result ≡ eqb_ℤ self.now (pos 0) }
+    {
+        self.magnitude.is_zero()
     }
 
     pub fn is_negative(&self) -> bool
@@ -113,6 +127,72 @@ impl BigInt {
         ensures { result ≡ self.now *ℤ other.now }
     {
         BigInt::with_sign(self.negative != other.negative, self.magnitude.mul(&other.magnitude))
+    }
+
+    // ---- Division
+
+    /// `self / d` rounded as `how` says, and what is left, `self - d * q`. `d` isn't 0.
+    pub fn divide(&self, d: &BigInt, how: Division) -> (BigInt, BigInt)
+        requires { ¬ (d.now ≡ pos 0) }
+        ensures quotient { result.0 ≡ specs.quotient_by how self.now d.now }
+        ensures remainder { result.1 ≡ specs.remainder_by how self.now d.now }
+    {
+        let (q, r) = self.magnitude.divrem(&d.magnitude);
+        let differ = self.negative != d.negative;
+        // Step the quotient's magnitude by one when rounding takes it away from zero.
+        let step = !r.is_zero()
+            && match how {
+                Division::Truncate => false,
+                Division::Floor => differ,
+                Division::Ceiling => !differ,
+            };
+        if !step {
+            return (BigInt::with_sign(differ, q), BigInt::with_sign(self.negative, r));
+        }
+        let q = q.add(&Nat::from_u64(1));
+        // The remainder is now `|d| - r`, on the other side from `self`.
+        let r = d.magnitude.sub(&r);
+        (BigInt::with_sign(differ, q), BigInt::with_sign(!self.negative, r))
+    }
+
+    /// Julia's `div`: the quotient, truncated.
+    pub fn div(&self, d: &BigInt) -> BigInt
+        requires { ¬ (d.now ≡ pos 0) }
+        ensures { result ≡ self.now /ℤ d.now }
+    {
+        self.divide(d, Division::Truncate).0
+    }
+
+    /// Julia's `rem`: the remainder of `div`, with the sign of `self`.
+    pub fn rem(&self, d: &BigInt) -> BigInt
+        requires { ¬ (d.now ≡ pos 0) }
+        ensures { result ≡ specs.remainder_by types.Truncate self.now d.now }
+    {
+        self.divide(d, Division::Truncate).1
+    }
+
+    /// Julia's `fld`: the quotient, rounded down.
+    pub fn fld(&self, d: &BigInt) -> BigInt
+        requires { ¬ (d.now ≡ pos 0) }
+        ensures { result ≡ specs.quotient_by types.Floor self.now d.now }
+    {
+        self.divide(d, Division::Floor).0
+    }
+
+    /// Julia's `mod`: the remainder of `fld`, with the sign of `d`.
+    pub fn modulo(&self, d: &BigInt) -> BigInt
+        requires { ¬ (d.now ≡ pos 0) }
+        ensures { result ≡ specs.remainder_by types.Floor self.now d.now }
+    {
+        self.divide(d, Division::Floor).1
+    }
+
+    /// Julia's `cld`: the quotient, rounded up.
+    pub fn cld(&self, d: &BigInt) -> BigInt
+        requires { ¬ (d.now ≡ pos 0) }
+        ensures { result ≡ specs.quotient_by types.Ceiling self.now d.now }
+    {
+        self.divide(d, Division::Ceiling).0
     }
 
     /// The integer with this sign and magnitude, keeping zero positive.
