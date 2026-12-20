@@ -64,6 +64,12 @@ Every function is total and proved. A `requires` is the only way an operation ca
   `of_bits binary64 result ≡ round binary64 negative self 1`. `lemmas/Ieee.antt` holds the proof:
   RattleIeee's `round` of an integer is `round_to`'s `NearestEven` quotient, and each of the four
   cases (zero, fewer than 53 bits, more, and past the largest float) builds that float's pattern.
+  `ratio_to_f64_bits(den, negative)` does the same for the ratio `self / den` (`den` nonzero):
+  `of_bits binary64 result ≡ round binary64 negative self den`, the nearest float with subnormals,
+  rounded once. A decimal literal's exact value goes through it (#305). The code follows `round`
+  step by step: `self * 2^1074 / den`, cut to 53 bits at `k`, divided by `den * 2^k`, rounded by twice the
+  remainder; the pattern is `sign + (k * 2^52 + q)`, which `facts`'s `of_bits-units` reads for a
+  subnormal, a normal value and a carry alike. `proofs/Ratio.antt` answers its goals.
 
 - **Rounding:** `round_to(p, mode)` keeps the top `p` bits under a `Rounding` mode (`ToZero`,
   `AwayFromZero`, `NearestEven`, `NearestAway`): it returns `(m, s, exact)` with `m * 2^s` the rounded
@@ -100,7 +106,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 |---|---|
 | `Widths.antt` | `log2` and `width` fixed by their bounds (`log2-unique`, `width-of-bounds`, `width-bounds`), `width` as RattleIeee's `size` (`width-size`), `width-shift`, `rounded-le`; rounding off bits: `round_value-wide`, `round_value-same`, `round_value-shift` (rounding commutes with `× 2^j`), and the sticky lemmas for sums far apart (`sticky-same`, `sticky-same-sub`, `sum-width`, `sub-same-width`, `sum-not-power`, `sub-not-power`) |
 | `Roots.antt` | `specs.root`, the integer square root (by fuel, two bits a step): `root-bounds`, `root-unique`, `square-le` |
-| `Ieee.antt` | IEEE's rounding in `nat`'s terms: `round-int` (IEEE's `round` of an integer is `rounded NearestEven`'s quotient), `round-int-small`, and the four cases of an integer's float pattern (`float-zero`, `float-small`, `float-large`, `float-over`) |
+| `Ieee.antt` | IEEE's rounding in `nat`'s terms: `round-int` (IEEE's `round` of an integer is `rounded NearestEven`'s quotient), `round-int-small`, and the four cases of an integer's float pattern (`float-zero`, `float-small`, `float-large`, `float-over`); a ratio's: `ratio_cut` and `ratio_rounded` (what `round` computes for `num / den`), `round-ratio`, the bounds `ratio-top`, `ratio-low` and `ratio-over`, and its pattern (`float-ratio`, `float-ratio-over`) |
 
 General facts about `ℕ`, bits, lists and binary64 go to [`facts`](../facts), not here. Search before proving
 one: `tools/lemmas.py`.

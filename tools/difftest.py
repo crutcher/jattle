@@ -88,6 +88,24 @@ def gen_nat(c):
     return n
 
 
+def gen_ratio_num(c):
+    """A numerator for a ratio's float: any natural, or a small one shifted (ties, exact values)."""
+    if c.draw(2) == 0:
+        return (2 * c.draw(1 << 20) + 1) << c.draw(60)
+    return gen_nat(c)
+
+
+def gen_ratio_den(c):
+    """A denominator for a ratio's float, never 0: a power of ten (a decimal literal), a power of two
+    deep enough for subnormals and below, or any natural."""
+    k = c.draw(3)
+    if k == 0:
+        return 10 ** c.draw(400)
+    if k == 1:
+        return 2 ** c.draw(1200)
+    return gen_nat(c) or 1
+
+
 def gen_word(c):
     return edgy_word(c)
 
@@ -611,7 +629,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -780,6 +798,7 @@ CRATES = {
             "fromdigits": ["nat", "word"],
             "fromtext": ["text", "base"],
             "tof64": ["nat"],
+            "ratiof64": ["rationum", "ratioden"],
             "pow": ["nat", "exponent"],
             "gcd": ["nat", "nat"],
             "div": ["nat", "nat"],
