@@ -28,6 +28,7 @@ no value, only a span (reading literals is #69, #70).
 | `kinds` | `code(kind)` and `point(kind)`, a kind as numbers, and the tests on the token before (`after_value`, `after_name`, ...). **Generated.** |
 | `ops` | Operators and delimiters, and characters outside ASCII in code. |
 | `literals` | String, character and command literals, and the code they interpolate. |
+| `names` | Each kind's name in Jattle and in Julia, for `Kind`'s `Show` and the conformance checks. **Generated** by `crates/syntax/matchers/names.py`. |
 | `lexer` | `tokenize`, and the stack of open literals it keeps (`Change`, `apply`, `top`). |
 
 Each function's contract is that it returns what its namesake in the spec returns.
