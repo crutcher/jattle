@@ -25,11 +25,15 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
    - **Shrinking works on the stream,** so no generator needs a shrinker of its own, and a shrunk case is always one that the generator can make.
    - **Regressions** are kept as streams.
    - A property's checks are `expect` matchers.
-4. **`tools/difftest.py`** (#100), the Julia oracle. It is Python, but it takes the same model: generators draw from a choice stream, and shrinking works on the stream. A failing stream from `check` and a failing case from difftest read the same way.
+4. **`tools/difftest.py`** (#100), the Julia oracle. It is Python, but it takes the same model: generators draw from a choice stream, and shrinking works on the stream. A failing stream from `check` and a failing case from difftest read the same way, and `--replay STREAM` runs a case again.
+   - **Shrinking is batched.** Each round tries every candidate stream in one run of the driver and one of the oracle, and keeps the simplest that fails.
+   - **The candidates:** runs of choices deleted; and single choices lowered, alone or with the next one or two deleted. Lowering an "edge or random word" choice to an edge value leaves a stale word after it, which has to go in the same step. `check` doesn't need that step, since its binary search and clamping on replay reach the same cases.
+   - **Regressions are operation lines, not streams.** A stream means something else once a generator changes, but a line doesn't.
+   - **The engine has its own tests** (`tools/difftest_test.py`, run by presubmit), with no driver or Julia. A planted carry bug shrinks to `2 · (2^64 - 1)`.
 
 ## Order
 
 1. Find where a test can print, which is #49's first question, since it decides `testkit`'s report channel.
 2. `testkit` and the first `expect` layer (#49).
 3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user.
-4. difftest moves to the choice stream.
+4. difftest moves to the choice stream. (Done.)
