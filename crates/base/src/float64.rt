@@ -2,6 +2,7 @@
 //! NaN bits made here as Julia sees them on x86, since `MaybeNan` doesn't say which NaN it gives.
 
 use core::num::MaybeNan;
+use nat::Nat;
 use crate::values::{Exception, Outcome, Value};
 
 ghost { use Rattle.base.specs.Float64 as f };
@@ -184,4 +185,81 @@ pub fn int_eq_float(w: u64, x: f64) -> bool
     let lo = f64::rounded_from(-9223372036854775807 - 1);
     let t: i64 = core::num::casts::FloatCast::cast(x);
     !x.is_nan() && (lo <= x) && (x < hi) && (against(w, x) == 1) && (f64::rounded_from(t) == x)
+}
+
+/// A finite float's magnitude times 2^1074, from its pattern without the sign (`f.units`).
+fn units(m: u64) -> Nat
+    ensures { result ≡ f.units m }
+{
+    let field = m / 4503599627370496;
+    let low = m % 4503599627370496;
+    let binade = if field == 0 { 1 } else { field };
+    let sig = if field == 0 { low } else { 4503599627370496 + low };
+    Nat::from_u64(sig).shl(binade - 1)
+}
+
+/// Julia's `rem` of two floats (`f.frem`): exact, with `x`'s sign.
+pub fn frem(x: f64, y: f64) -> f64
+    ensures { result ≡ f.frem x y }
+{
+    let bx = x.to_bits();
+    let mx = bx % 9223372036854775808;
+    let my = y.to_bits() % 9223372036854775808;
+    if (mx < 9218868437227405312) & (mx > 0) & (my < 9218868437227405312) & (my > 0) {
+        let (_, r) = units(mx).divrem(&units(my));
+        return f64::from_bits(r.ratio_to_f64_bits(&Nat::from_u64(1).shl(1074), bx >= 9223372036854775808));
+    }
+    if (mx == 9218868437227405312) | (my > 9218868437227405312) | (my == 0) {
+        return f64::from_bits(9221120237041090560);
+    }
+    x
+}
+
+/// Julia's `round` of a float (`f.fround`): the nearest integer, ties to even.
+pub fn fround(x: f64) -> f64
+    ensures { result ≡ f.fround x }
+{
+    let b = x.to_bits();
+    let m = b % 9223372036854775808;
+    if m > 9218868437227405312 {
+        return quiet(x);
+    }
+    if m == 9218868437227405312 {
+        return x;
+    }
+    let u = units(m);
+    let unit = Nat::from_u64(1).shl(1074);
+    let (q, r) = u.divrem(&unit);
+    let twice = r.shl(1);
+    let up = unit.less(&twice) | (twice.equal(&unit) & q.test_bit(0));
+    let n = if up { q.add(&Nat::from_u64(1)) } else { q };
+    f64::from_bits(n.ratio_to_f64_bits(&Nat::from_u64(1), b >= 9223372036854775808))
+}
+
+/// `r`'s magnitude with `y`'s sign (`f.copysign`).
+pub fn copysign(r: f64, y: f64) -> f64
+    ensures { result ≡ f.copysign r y }
+{
+    let sign: u64 = if y.to_bits() >= 9223372036854775808 { 9223372036854775808 } else { 0 };
+    f64::from_bits(r.to_bits() % 9223372036854775808 + sign)
+}
+
+/// Julia's `mod` of two floats (`f.fmod`).
+pub fn fmod(x: f64, y: f64) -> f64
+    ensures { result ≡ f.fmod x y }
+{
+    let mx = x.to_bits() % 9223372036854775808;
+    let my = y.to_bits() % 9223372036854775808;
+    if (my == 9218868437227405312) & (mx < 9218868437227405312) {
+        return x;
+    }
+    let r = frem(x, y);
+    let zero = to_float(0);
+    if feq(r, zero) {
+        return copysign(r, y);
+    }
+    if flt(zero, r) != flt(zero, y) {
+        return fadd(r, y);
+    }
+    r
 }

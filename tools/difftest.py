@@ -479,20 +479,18 @@ def gen_m4_program(c):
     """Programs for M4's evaluator (#286): statements, as `;` or line breaks, of Int64, Bool and
     `nothing` expressions over the builtins `eval` has, globals `x` and `y` (and `z`, never set),
     comparison chains, `&&`, `||`, `begin` blocks, and `print` and `println`; half of them with
-    floats and `/`, the other half with the integer division and remainder. No wide literals or other
-    functions: those are Unsupported, by design (#293)."""
+    floats, `/` and the conversions. No wide literals or other functions: those are Unsupported, by
+    design (#293)."""
     ops = ["+", "-", "*", "\u00f7", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "\u22bb", "<<", ">>", ">>>",
            "===", "!==", "&&", "||", "\u2264", "\u2260"]
     # Not `&(..)`: Julia reads it as the old `ccall` address syntax, an error.
     calls = ["div", "rem", "mod", "fld", "cld", "xor", "println", "print", "+", "*", "|"]
 
-    # A program has floats, or the integer division and remainder (÷ %, div rem mod fld cld), never
-    # both: M4 doesn't divide floats that way yet.
+    # Half the programs have floats, `/` and the conversions.
     with_floats = c.draw(1) == 1
     if with_floats:
-        ops = [o for o in ops if o not in ("\u00f7", "%")] + ["/"]
+        ops = ops + ["/"]
         calls = calls + ["Float64", "Int64", "Bool"]
-        calls = [f for f in calls if f not in ("div", "rem", "mod", "fld", "cld")]
 
     def literal():
         k = c.draw(11 if with_floats else 8)
@@ -735,6 +733,8 @@ CRATES = {
             "printf": ["f64print", "word"],
             "printb": ["word", "word"],
             "printn": ["word", "word"],
+            "frem": ["f64print", "f64print"],
+            "fround": ["f64print", "word"],
             "iltf": ["intnear", "f64whole"],
             "flti": ["f64whole", "intnear"],
             "ieqf": ["intnear", "f64whole"],
