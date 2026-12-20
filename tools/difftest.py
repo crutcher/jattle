@@ -189,6 +189,7 @@ CRATES = {
             "floorf64": ["word"],
             "ceilf64": ["word"],
             "exactf64": ["word"],
+            "roundf64": ["word"],
             "fromtext": ["signedtext", "base"],
             "toi64": ["int"],
             "tou64": ["int"],

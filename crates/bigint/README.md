@@ -38,8 +38,7 @@ operation's contract is the mathematical function.
 | `trunc_f64(x)` | `specs.truncated x`: Julia's `trunc(BigInt, x)`, the float's value rounded toward zero, or `None` for an infinity or a NaN, where Julia throws. Read from the bit pattern's fields; `proofs/Floats.antt` proves each kind of pattern (normal, subnormal, special) against RattleIeee's `of_bits`. |
 | `floor_f64(x)`, `ceil_f64(x)` | `specs.floored x`, `specs.ceiled x`: Julia's `floor(BigInt, x)` and `ceil(BigInt, x)`, the truncation stepped by one when the value has a fraction (`specs.fractional`) on that side |
 | `from_f64(x)` | `specs.exact_int x`: Julia's `BigInt(x)`, the value if it is whole, and `None` where Julia throws `InexactError` |
-
-`round(BigInt, x)`, ties to even, is still to come (#197).
+| `round_f64(x)` | `specs.nearest_int x`: Julia's `round(BigInt, x)`, to the nearest integer with a tie to the even one (`nat`'s `round_up NearestEven` on the value's quotient and remainder) |
 
 ## Representation
 
