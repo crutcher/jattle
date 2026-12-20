@@ -3,7 +3,7 @@
 -- TODO(#203): `of_bits` lemmas like these also live in nat's proofs/Ieee.antt; one exported IEEE
 -- lemma library should hold both.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.bigint.specs use truncated, signed
+from Rattle.bigint.specs use truncated, signed, fractional
 from RattleIeee.Float use Float, binary64, fin, inf, nan, up, down
 from RattleIeee.Round use odd
 from RattleIeee.Bits use of_bits, of_fields
@@ -14,11 +14,11 @@ from RattleSep.Proofs.Ieee.Class use fits
 from RattleIeee.Bits use to_bits
 from RattleTriples.Tests use T
 from RattleIntegers.Integer use ℤ
-from RattleGenerated.Prelude use Bool, cond, eqb, leb, false, true, Option, Some, None, ◌⊎◌, inl, inr
-from native.Bits use two-pow-pos, two-pow-lt-two-pow
+from RattleGenerated.Prelude use not, Bool, cond, eqb, leb, false, true, Option, Some, None, ◌⊎◌, inl, inr
+from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow
 from native.Nat use
     div-add-mod, le-div_iff_mul-le, div-lt_iff_lt-mul, mul-le-mul_right, mul-lt-mul_of_pos_right,
-    le_of_mul-le-mul_right, lt_of_mul-lt-mul_right, mul-div-mul_right, pow-add, div-eq_of_lt, mul_assoc
+    le_of_mul-le-mul_right, lt_of_mul-lt-mul_right, mul-div-mul_right, pow-add, div-eq_of_lt, mul_assoc, mod-eq_of_lt, mod-lt, mul-pos, pow-zero
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 
 -- Equal ratios have equal integer quotients.
@@ -124,3 +124,109 @@ float-fields x held =
     let b = to_bits binary64 x in
     let small : b < 2 ^ 64 = grind (to_bits-lt binary64 x held) in
     sym (of_bits-to_bits binary64 x held) ∙ ap (of_bits binary64) (word-fields b small)
+
+-- ---- Fractions
+
+-- Of two equal ratios, one divides evenly just when the other does.
+pub ratio-mod-zero : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → eqb (a % b) 0 ≡ eqb (c % d) 0
+ratio-mod-zero a b c d pb pd same =
+    let pa = div-add-mod a b in
+    let pc = div-add-mod c d in
+    let qs = ratio-div a b c d pb pd same in
+    let ra = mod-lt a pb in
+    let rc = mod-lt c pd in
+    -- (a % b) * d = (c % d) * b, from the equal ratios and equal quotients.
+    let rem : (a % b) * d ≡ (c % d) * b = grind (pa, pc, qs, same) in
+    let ca : (a % b ≡ 0) ⊎ (0 < a % b) = omega in
+    let cc : (c % d ≡ 0) ⊎ (0 < c % d) = omega in
+    elim ca [
+      | inl za ↦ elim cc [
+          | inl zc ↦ grind_qf (za, zc)
+          | inr pc ↦ absurd (grind (mul-pos pc pb, rem, za))
+        ]
+      | inr pa ↦ elim cc [
+          | inl zc ↦ absurd (grind (mul-pos pa pd, rem, zc))
+          | inr pc ↦ grind_qf (pa, pc)
+        ]
+    ]
+
+-- What `odd` builds has a fraction just when `q * 2 ^ k / 2 ^ l` does.
+pub frac-odd : (d : ℕ) (s : Bool) (q k l : ℕ) → fractional (odd d s q k l) ≡ not (eqb (q * 2 ^ k % 2 ^ l) 0)
+frac-odd d s zero k l = grind (refl)
+frac-odd d s (suc q) k l =
+    let hv = odd_sign d s (suc q) k l in
+    grind (hv, ratio-mod-zero _ _ _ _ (down_pos _) (two-pow-pos l) hv.1)
+
+-- A remainder scales with what it divides.
+pub mod-scaled : (n k c : ℕ) → 0 < c → (n * c) % (k * c) ≡ (n % k) * c
+mod-scaled n k c nz =
+    let q = mul-div-mul_right {m = c} n k nz in
+    let whole = div-add-mod (n * c) (k * c) in
+    let part = div-add-mod n k in
+    grind (q, whole, part)
+
+-- The three kinds of pattern, as the code reads them.
+pub frac-special : (s : Bool) (t : ℕ) → t < 2 ^ 52
+    → fractional (of_bits binary64 (cond s (2 ^ 63) 0 + (2047 * 2 ^ 52 + t))) ≡ false
+frac-special false t small = grind_qf (small)
+frac-special true t small = grind_qf (small)
+
+pub frac-subnormal : (s : Bool) (t : ℕ) → t < 2 ^ 52
+    → fractional (of_bits binary64 (cond s (2 ^ 63) 0 + (0 * 2 ^ 52 + t))) ≡ not (eqb t 0)
+frac-subnormal false t small =
+    let b = (0 + (0 * 2 ^ 52 + t)) in
+    let sign : leb (2 ^ 63) b ≡ false = grind_qf (small) in
+    let field : b % 2 ^ 63 / 2 ^ 52 ≡ zero = omega in
+    let digits : b % 2 ^ 52 ≡ t = omega in
+    let read : of_bits binary64 b ≡ odd 53 false t 0 1074 = rw (sign, field, digits) refl in
+    let lt : t < 2 ^ 1074 = grind (small, two-pow-lt-two-pow 52 1074 (omega only)) in
+    let below : t * 2 ^ 0 % 2 ^ 1074 ≡ t = grind (mod-eq_of_lt lt, pow-zero 2) in
+    grind (read, frac-odd 53 false t 0 1074, below)
+frac-subnormal true t small =
+    let b = (2 ^ 63 + (0 * 2 ^ 52 + t)) in
+    let sign : leb (2 ^ 63) b ≡ true = grind_qf (small) in
+    let field : b % 2 ^ 63 / 2 ^ 52 ≡ zero = omega in
+    let digits : b % 2 ^ 52 ≡ t = omega in
+    let read : of_bits binary64 b ≡ odd 53 true t 0 1074 = rw (sign, field, digits) refl in
+    let lt : t < 2 ^ 1074 = grind (small, two-pow-lt-two-pow 52 1074 (omega only)) in
+    let below : t * 2 ^ 0 % 2 ^ 1074 ≡ t = grind (mod-eq_of_lt lt, pow-zero 2) in
+    grind (read, frac-odd 53 true t 0 1074, below)
+
+pub frac-normal : (s : Bool) (x t : ℕ) → 1 ≤ x → x ≤ 2046 → t < 2 ^ 52
+    → fractional (of_bits binary64 (cond s (2 ^ 63) 0 + (x * 2 ^ 52 + t)))
+      ≡ cond (leb 1075 x) false
+          (cond (leb 53 (1075 - x)) true (not (eqb ((2 ^ 52 + t) % 2 ^ (1075 - x)) 0)))
+frac-normal s x t lo hi small =
+    let m = 2 ^ 52 + t in
+    let read = of_bits-fields s x t lo hi small in
+    let value = frac-odd 53 s m (x - 1) 1074 in
+    let cases : (1075 ≤ x) ⊎ ((x < 1075) × (53 ≤ 1075 - x)) ⊎ ((x < 1075) × (1075 - x < 53)) = omega in
+    elim cases [
+      | inl big ↦
+          let split : 2 ^ (x - 1) ≡ 2 ^ (x - 1075) * 2 ^ 1074 = grind (pow-add 2 (x - 1075) 1074, big) in
+          let whole : m * 2 ^ (x - 1) % 2 ^ 1074 ≡ 0 =
+            grind (split, mul_assoc m (2 ^ (x - 1075)) (2 ^ 1074), mod-scaled (m * 2 ^ (x - 1075)) 1 (2 ^ 1074) (two-pow-pos 1074)) in
+          grind (read, value, whole, big)
+      | inr rest ↦
+          elim rest [
+            | inl tiny ↦
+                let small_v : m * 2 ^ (x - 1) < 2 ^ 1074 =
+                  let up = mul-lt-mul_of_pos_right {m = m} {n = 2 ^ 53} {k = 2 ^ (x - 1)} (omega only (small)) (two-pow-pos (x - 1)) in
+                  grind (up, pow-add 2 53 (x - 1), two-pow-le-two-pow (53 + (x - 1)) 1074 (omega only (tiny.1, lo))) in
+                let kept : m * 2 ^ (x - 1) % 2 ^ 1074 ≡ m * 2 ^ (x - 1) = mod-eq_of_lt small_v in
+                let nz : 0 < m * 2 ^ (x - 1) = grind (two-pow-pos (x - 1)) in
+                grind (read, value, kept, nz, tiny.0, tiny.1)
+            | inr near ↦
+                let split : 2 ^ 1074 ≡ 2 ^ (1075 - x) * 2 ^ (x - 1) = grind (pow-add 2 (1075 - x) (x - 1), near.0, lo) in
+                let scaled : m * 2 ^ (x - 1) % 2 ^ 1074 ≡ (m % 2 ^ (1075 - x)) * 2 ^ (x - 1) =
+                  grind (split, mod-scaled m (2 ^ (1075 - x)) (2 ^ (x - 1)) (two-pow-pos (x - 1))) in
+                let p = two-pow-pos (x - 1) in
+                let zero_iff : eqb ((m % 2 ^ (1075 - x)) * 2 ^ (x - 1)) 0 ≡ eqb (m % 2 ^ (1075 - x)) 0 =
+                  let c : (m % 2 ^ (1075 - x) ≡ 0) ⊎ (0 < m % 2 ^ (1075 - x)) = omega in
+                  elim c [
+                    | inl z ↦ grind (z)
+                    | inr q ↦ let r = mul-pos q p in grind_qf (q, r)
+                  ] in
+                grind (read, value, scaled, zero_iff, near.0, near.1)
+          ]
+    ]
