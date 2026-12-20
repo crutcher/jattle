@@ -38,6 +38,8 @@ OPS = Dict(
     "lowbits" => (a, k) -> a & ((big(1) << Int(k)) - 1),
     "shr" => (a, k) -> a >> Int(k),
     "todigits" => (a, b) -> 2 <= b <= 62 ? string(a, base = Int(b)) : :error,
+    "fromtext" => (t, b) -> !(2 <= b <= 62) ? :error :
+        something(tryparse(BigInt, iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256)))), base = Int(b)), :none),
     "fromdigits" => (d, b) -> foldl((acc, x) -> acc * b + x, reverse(digits(d, base = 256)); init = big(0)),
     "round" => round_to,
     "pow" => (a, e) -> a^Int(e),

@@ -49,10 +49,14 @@ Every function is total and proved. A `requires` is the only way an operation ca
   | `trailing_zeros` | the place of the lowest set bit (`IsLowestOne`), or `None` for 0 |
   | `popcount` | `count_ones self self`, the number of ones |
 
-- **Text:** `to_digits(base)` gives the digits in a base from 2 to 256, the most significant first, with
-  no leading 0 (`specs.of_digits`, `specs.AllBelow`, `specs.Leading`); 0 has none. `from_digits(digits,
-  base)` reads them back. Julia's `string` and `parse` take bases 2 to 62; mapping digits to characters
-  is the caller's.
+- **Text:** `to_text(base)` writes the number as Julia's `string(n; base)` does, for bases 2 to 62, in
+  [`show`](../show)'s digit alphabet: most significant first, no leading 0, and `0` for 0. Its contract
+  is that reading it back gives the number (`specs.read base result ≡ Some self`). `from_text(text,
+  base)` is `specs.read base text`: what Julia's `parse` reads, or `None` for empty text or a character
+  that isn't a digit below the base. Up to base 36, letters read in either case. Under these are
+  `to_digits(base)`, the digit values in a base from 2 to 256 with no leading 0
+  (`specs.of_digits`, `specs.AllBelow`, `specs.Leading`; 0 has none), and `from_digits(digits, base)`.
+  `Show` writes `to_text(10)`.
 
 - **Rounding:** `round_to(p, mode)` keeps the top `p` bits under a `Rounding` mode (`ToZero`,
   `AwayFromZero`, `NearestEven`, `NearestAway`): it returns `(m, s, exact)` with `m * 2^s` the rounded
@@ -98,7 +102,8 @@ one: `tools/lemmas.py`.
 
 - **`sub` requires `other ≤ self`.** There is no saturating form: compare first (`less`), as `BigInt`
   does.
-- **`to_digits` gives digit values, not characters.** `0` has no digits, so print it as `"0"` yourself.
+- **`to_digits` gives digit values, not characters,** and `0` has none: for text, use `to_text`.
+- **`from_text` reads no sign, space or `_`,** which Julia's `parse` accepts around the digits.
 - **`trailing_zeros` and `bit_length` return `u128`,** since a number can have more than `2^64` bits in
   the model, even if not in memory.
 - **`round_to` requires `0 < p`.**
