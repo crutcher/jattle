@@ -130,6 +130,8 @@ CRATES = {
             "andnot": ["nat", "nat"],
             "bitlen": ["nat"],
             "tz": ["nat"],
+            "popcount": ["nat"],
+            "isqrt": ["nat"],
             "testbit": ["nat", "shift"],
             "shl": ["nat", "shift"],
             "lowbits": ["nat", "shift"],

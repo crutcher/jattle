@@ -11,6 +11,8 @@ OPS = Dict(
     "xor" => (a, b) -> xor(a, b),
     "andnot" => (a, b) -> a & ~b,
     "bitlen" => a -> iszero(a) ? 0 : ndigits(a, base = 2),
+    "popcount" => a -> count_ones(a),
+    "isqrt" => a -> isqrt(a),
     "tz" => a -> iszero(a) ? :none : trailing_zeros(a),
     "testbit" => (a, k) -> isodd(a >> Int(k)),
     "shl" => (a, k) -> a << Int(k),
