@@ -1,0 +1,161 @@
+//! One runner for conformance corpora. A corpus is files that `rattle_files` embedded (`FILES`):
+//! each source (`x.jl`) beside what it should give (`x.tokens`, `x.green`). `run` checks each pair
+//! with a `Checker`, and each pair listed as a known difference must still differ, so that the list
+//! stays true. It prints a summary, and records each failure. See README.md.
+//!
+//! ```
+//! struct Lexes;
+//! impl Checker for Lexes {
+//!     fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool { .. }
+//! }
+//!
+//! run(b"lexer", FILES, b".jl", b".tokens", KNOWN_TXT, &Lexes, &mut recorder);
+//! ```
+
+#![targets("x86_64-linux")]
+
+use testfiles::{find, lines};
+use testkit::{Recorder, Text};
+
+/// Compares a source with what it should give.
+pub trait Checker {
+    /// Whether `source` gives `expected`. On a difference it may say where in `why`.
+    fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool;
+}
+
+/// Whether `text` ends with `end`.
+pub fn ends_with(text: &[u8], end: &[u8]) -> bool {
+    if end.len() > text.len() {
+        return false;
+    }
+    let start = text.len() - end.len();
+    let mut i = 0;
+    while i < end.len() {
+        if text[start + i] != end[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `path` with `from` at its end made `to`. Requires that it ends with `from`.
+pub fn with_end(path: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let keep = if from.len() <= path.len() { path.len() - from.len() } else { 0 };
+    out.extend_from_slice(&path[..keep]);
+    out.extend_from_slice(to);
+    out
+}
+
+/// The paths a known-differences file lists: one a line, with what follows a `#` and the spaces
+/// around it left out, and blank lines skipped.
+pub fn listed(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (start, end) in lines(text) {
+        let line = &text[start..end];
+        let mut stop = 0;
+        while stop < line.len() && line[stop] != b'#' {
+            stop += 1;
+        }
+        while stop > 0 && (line[stop - 1] == b' ' || line[stop - 1] == b'\t') {
+            stop -= 1;
+        }
+        let mut begin = 0;
+        while begin < stop && (line[begin] == b' ' || line[begin] == b'\t') {
+            begin += 1;
+        }
+        if begin < stop {
+            out.push(line[begin..stop].to_vec());
+        }
+    }
+    out
+}
+
+fn is_listed(known: &Vec<Vec<u8>>, path: &[u8]) -> bool {
+    let mut i = 0;
+    while i < known.len() {
+        if known[i].as_slice() == path {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks each pair of `files`: each file ending `source_end` against the file of the same name
+/// ending `expected_end`. A pair whose source `known` lists (`listed`'s format) must differ, and any
+/// other must agree. A source with no expected file, and a listed path that is no source, are
+/// failures too. `name` heads the summary.
+#[partial]
+pub fn run<C: Checker>(
+    name: &[u8],
+    files: &[(&[u8], &[u8])],
+    source_end: &[u8],
+    expected_end: &[u8],
+    known: &[u8],
+    checker: &C,
+    recorder: &mut Recorder,
+)
+    always io { ⊤ }
+{
+    let listed_paths = listed(known);
+    let mut agree: u64 = 0;
+    let mut differ: u64 = 0;
+    let mut i = 0;
+    while i < files.len() {
+        let (path, source) = files[i];
+        i += 1;
+        if !ends_with(path, source_end) {
+            continue;
+        }
+        let expected_path = with_end(path, source_end, expected_end);
+        let Some(expected) = find(files, &expected_path) else {
+            let mut message = Text::new();
+            message.push(path);
+            message.push(b": no expected file ");
+            message.push(&expected_path);
+            message.push(b"\n");
+            recorder.fail(&message);
+            continue;
+        };
+        let mut why = Text::new();
+        let agrees = checker.agrees(source, expected, &mut why);
+        let is_known = is_listed(&listed_paths, path);
+        if agrees && !is_known {
+            agree += 1;
+        } else if !agrees && is_known {
+            differ += 1;
+        } else {
+            let mut message = Text::new();
+            message.push(path);
+            if is_known {
+                message.push(b": agrees now, so it leaves the known differences\n");
+            } else {
+                message.push(b": differs\n");
+                message.push_text(&why);
+                message.push(b"\n");
+            }
+            recorder.fail(&message);
+        }
+    }
+    // A listed path that is no source of the corpus is out of date.
+    let mut k = 0;
+    while k < listed_paths.len() {
+        if find(files, &listed_paths[k]).is_none() {
+            let mut message = Text::new();
+            message.push(&listed_paths[k]);
+            message.push(b": listed as a known difference, but no such file\n");
+            recorder.fail(&message);
+        }
+        k += 1;
+    }
+    let mut summary = Text::new();
+    summary.push(name);
+    summary.push(b": ");
+    summary.push_decimal(agree);
+    summary.push(b" agree, and ");
+    summary.push_decimal(differ);
+    summary.push(b" differ as known\n");
+    summary.report();
+}
