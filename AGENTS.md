@@ -78,6 +78,10 @@ issue.
   and proves on its own and closes its issue.
 - `tools/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
   (#6). `tools/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.
+- In a stack, the full check runs on the top layer only, since it is slow. Between layers,
+  `tools/presubmit.sh --smoke BASE` (BASE being the layer below) builds and tests what depends on
+  the change, and runs the quick checks. The stack merges once its top layer has passed, and the hook
+  lets through any commit that the passed one stands on.
 - A later milestone's epic is split into task issues when its turn comes.
 - Milestones that add Julia features are `M1`, `M2` and so on. Milestones for tooling (test libraries,
   build, conformance infrastructure) are `T1`, `T2` and so on. Their order relative to each other is

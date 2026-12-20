@@ -2,10 +2,18 @@
 # The check that stands in for CI: run it before a pull request is pushed or merged.
 #
 #   tools/presubmit.sh                 check the commit that is checked out
+#   tools/presubmit.sh --smoke [BASE]  a quick check of what changed since BASE (default origin/main)
 #   tools/presubmit.sh --no-build      skip Bazel, to try the other steps. This is never a pass.
 #   tools/presubmit.sh --install-hook  make `git push` refuse a commit that hasn't passed
 #
-# A pass writes the commit's hash to build/presubmit.ok, which the hook reads.
+# A pass writes the commit's hash to build/presubmit.ok, which the hook reads. The hook also lets
+# through a commit that the passed commit stands on, so that a stack of pull requests is pushed once
+# its top layer has passed.
+#
+# For a stack, run the full check on the top layer only. Between layers, --smoke builds and tests the
+# Bazel targets that depend on the changed files, runs the tools' tests if tools/ changed, and a short
+# Julia comparison for a crate that changed. It skips the conformance regeneration and the long runs.
+# A smoke pass is never a pass for the hook.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,13 +29,13 @@ if [ "${1:-}" = --install-hook ]; then
 root=$(git rev-parse --show-toplevel)
 passed=$(cat "$root/build/presubmit.ok" 2> /dev/null || true)
 while read -r _ local_hash _ _; do
-  case $local_hash in
-    0000000000000000000000000000000000000000 | "$passed") ;;
-    *)
-      echo "error: $local_hash hasn't passed tools/presubmit.sh (the last pass was ${passed:-none})" >&2
-      exit 1
-      ;;
-  esac
+  [ "$local_hash" = 0000000000000000000000000000000000000000 ] && continue
+  # The passed commit, or one it stands on (a lower layer of a stack whose top has passed).
+  if [ -n "$passed" ] && git merge-base --is-ancestor "$local_hash" "$passed" 2> /dev/null; then
+    continue
+  fi
+  echo "error: $local_hash hasn't passed tools/presubmit.sh, and the last pass (${passed:-none}) doesn't stand on it" >&2
+  exit 1
 done
 EOF
   chmod +x "$hook"
@@ -37,7 +45,13 @@ fi
 
 build=yes
 [ "${1:-}" = --no-build ] && build=no
-rm -f "$stamp"
+smoke=no
+if [ "${1:-}" = --smoke ]; then
+  smoke=yes
+  base=${2:-origin/main}
+else
+  rm -f "$stamp"
+fi
 
 step() { echo; echo "== $1"; }
 fail() { echo "error: $1" >&2; exit 1; }
@@ -72,6 +86,60 @@ for path in subprocess.run(["git", "ls-files", "*BUILD.bazel"], capture_output=T
 sys.exit(1 if bad else 0)
 EOF
 echo "none"
+
+if [ $smoke = yes ]; then
+  step "What changed since $base"
+  changed=$(git diff --name-only "$(git merge-base "$base" HEAD)" HEAD)
+  echo "$changed" | sed 's/^/  /'
+  [ -n "$changed" ] || { echo "nothing"; exit 0; }
+
+  step "The Bazel targets that depend on what changed build, and their tests pass"
+  packages=$(python3 - "$changed" <<'PY'
+import os, sys
+seen = set()
+for path in sys.argv[1].split():
+    d = os.path.dirname(path)
+    while d and not os.path.exists(os.path.join(d, "BUILD.bazel")):
+        d = os.path.dirname(d)
+    if d and not d.startswith(".claude"):
+        seen.add(f"//{d}:all")
+print(" + ".join(sorted(seen)))
+PY
+)
+  if [ -n "$packages" ]; then
+    targets=$(bazel query "rdeps(//..., $packages)" 2> /dev/null | grep -v '^@' || true)
+    if [ -n "$targets" ]; then
+      bazel build $targets
+      tests=$(bazel query "tests(rdeps(//..., $packages))" 2> /dev/null | grep -v '^@' || true)
+      [ -z "$tests" ] || bazel test $tests
+    fi
+  else
+    echo "no Bazel package changed"
+  fi
+
+  if echo "$changed" | grep -q '^tools/'; then
+    step "The tools' own tests pass"
+    python3 -m unittest discover -s tools -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"
+    echo "passed"
+  fi
+  for known in tests/mutants/*.txt; do
+    name=$(basename "$known" .txt)
+    tools/mutants.py "//crates/$name:$name" "crates/$name/src/lib.rt" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
+  done
+
+  if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+    for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
+      if echo "$changed" | grep -qE "^(crates/$crate/|tools/difftest)"; then
+        step "A short comparison of $crate with Julia $reference_julia"
+        tools/difftest.py "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
+      fi
+    done
+  fi
+
+  echo
+  echo "The smoke check passed for $(git rev-parse HEAD). It is not a presubmit pass: run the full check on the top of the stack."
+  exit 0
+fi
 
 if [ $build = yes ]; then
   step "Everything builds, and every proof checks"
