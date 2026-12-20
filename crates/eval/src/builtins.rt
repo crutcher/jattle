@@ -1,6 +1,7 @@
 //! M4's builtins by name (`specs/Builtins.antt`, #286): `op_of` names the operation, `call` runs it on
 //! values and appends what `print` and `println` write.
 
+use base::float64;
 use base::int64;
 use base::print;
 use base::values::{same as identical, Exception, Outcome, Value};
@@ -115,6 +116,9 @@ pub fn op_of(n: &[u8]) -> u64
     if same(n, b"print") {
         return 26;
     }
+    if same(n, b"/") {
+        return 27;
+    }
     0
 }
 
@@ -138,10 +142,124 @@ fn as_int(a: Value) -> Option<u64>
     }
 }
 
+/// Whether a value is a float (`b.is_float`).
+fn is_float(a: Value) -> bool
+    ensures { result ≡ b.is_float a }
+{
+    match a {
+        Value::Float(_) => true,
+        _ => false,
+    }
+}
+
+/// A number with a float, compared exactly: below, and equal (`b.float_cmp`).
+fn float_cmp(a: Value, c: Value) -> Option<(bool, bool)>
+    ensures { result ≡ b.float_cmp a c }
+{
+    match a {
+        Value::Float(x) => match c {
+            Value::Float(y) => Some((float64::flt(x, y), float64::feq(x, y))),
+            _ => match as_int(c) {
+                Some(w) => Some((float64::float_lt_int(x, w), float64::int_eq_float(w, x))),
+                None => None,
+            },
+        },
+        _ => match c {
+            Value::Float(y) => match as_int(a) {
+                Some(w) => Some((float64::int_lt_float(w, y), float64::int_eq_float(w, y))),
+                None => None,
+            },
+            _ => None,
+        },
+    }
+}
+
+/// A number as a Float64, promoted (`b.as_float`).
+fn as_float(a: Value) -> Option<f64>
+    ensures { result ≡ b.as_float a }
+{
+    match a {
+        Value::Float(x) => Some(x),
+        _ => match as_int(a) {
+            Some(w) => Some(float64::to_float(w)),
+            None => None,
+        },
+    }
+}
+
+/// A zero with a float's sign (`b.signed_zero`).
+fn signed_zero(y: f64) -> f64
+    ensures { result ≡ b.signed_zero y }
+{
+    f64::from_bits(if y.to_bits() >= 9223372036854775808 { 9223372036854775808 } else { 0 })
+}
+
+/// `*` of a Bool and a float (`b.strong`): the float, or a zero with its sign.
+fn strong(a: Value, c: Value) -> Option<f64>
+    ensures { result ≡ b.strong a c }
+{
+    match a {
+        Value::Bool(x) => match c {
+            Value::Float(y) => Some(if x { y } else { signed_zero(y) }),
+            _ => None,
+        },
+        Value::Float(y) => match c {
+            Value::Bool(x) => Some(if x { y } else { signed_zero(y) }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An operation with a float among two values (`b.floats`).
+fn floats(o: u64, name: &[u8], a: Value, c: Value) -> Outcome
+    ensures { result ≡ b.floats o name.now a c }
+{
+    if (17 <= o) & (o <= 20) {
+        let cmp = if 19 <= o { float_cmp(c, a) } else { float_cmp(a, c) };
+        return match cmp {
+            Some((below, same_value)) => {
+                Outcome::Ok(Value::Bool(if (o == 17) | (o == 19) { below } else { below | same_value }))
+            }
+            None => method_error(name),
+        };
+    }
+    match as_float(a) {
+        Some(x) => match as_float(c) {
+            Some(y) => {
+                if o == 1 {
+                    Outcome::Ok(Value::Float(float64::fadd(x, y)))
+                } else if o == 2 {
+                    Outcome::Ok(Value::Float(float64::fsub(x, y)))
+                } else if o == 3 {
+                    match strong(a, c) {
+                        Some(r) => Outcome::Ok(Value::Float(r)),
+                        None => Outcome::Ok(Value::Float(float64::fmul(x, y))),
+                    }
+                } else if o == 27 {
+                    Outcome::Ok(Value::Float(float64::fdiv(x, y)))
+                } else if (4 <= o) & (o <= 8) {
+                    Outcome::Thrown(Exception::Unsupported)
+                } else {
+                    method_error(name)
+                }
+            }
+            None => method_error(name),
+        },
+        None => method_error(name),
+    }
+}
+
 /// `==` (`b.equal`).
 pub fn equal(a: Value, c: Value) -> bool
     ensures { result ≡ b.equal a c }
 {
+    if is_float(a) | is_float(c) {
+        return match float_cmp(a, c) {
+            Some((_, same_value)) => same_value,
+            None => identical(a, c),
+        };
+    }
     match as_int(a) {
         Some(x) => match as_int(c) {
             Some(y) => x == y,
@@ -191,6 +309,8 @@ fn ints(o: u64, name: &[u8], x: u64, y: u64) -> Outcome
         Outcome::Ok(Value::Bool(int64::less(y, x)))
     } else if o == 20 {
         Outcome::Ok(Value::Bool(!int64::less(x, y)))
+    } else if o == 27 {
+        Outcome::Ok(Value::Float(float64::fdiv(float64::to_float(x), float64::to_float(y))))
     } else {
         method_error(name)
     }
@@ -255,6 +375,8 @@ pub fn binary(o: u64, name: &[u8], a: Value, c: Value) -> Outcome
         Outcome::Ok(Value::Bool(identical(a, c)))
     } else if o == 22 {
         Outcome::Ok(Value::Bool(!identical(a, c)))
+    } else if is_float(a) | is_float(c) {
+        floats(o, name, a, c)
     } else {
         numbers(o, name, a, c)
     }
@@ -267,14 +389,22 @@ fn unary(o: u64, name: &[u8], a: Value) -> Outcome
     if o == 1 {
         match as_int(a) {
             Some(x) => Outcome::Ok(Value::Int(x)),
-            None => method_error(name),
+            None => if is_float(a) { Outcome::Ok(a) } else { method_error(name) },
         }
     } else if o == 2 {
         match as_int(a) {
             Some(x) => Outcome::Ok(Value::Int(int64::neg(x))),
-            None => method_error(name),
+            None => match a {
+                Value::Float(x) => Outcome::Ok(Value::Float(float64::fneg(x))),
+                _ => method_error(name),
+            },
         }
-    } else if (o == 3) | (o == 9) | (o == 10) | (o == 11) {
+    } else if o == 3 {
+        match as_int(a) {
+            Some(_) => Outcome::Ok(a),
+            None => if is_float(a) { Outcome::Ok(a) } else { method_error(name) },
+        }
+    } else if (o == 9) | (o == 10) | (o == 11) {
         match as_int(a) {
             Some(_) => Outcome::Ok(a),
             None => method_error(name),
@@ -335,18 +465,6 @@ pub fn apply(o: u64, name: &[u8], vs: &[Value]) -> Outcome
     Outcome::Ok(acc)
 }
 
-/// Whether a float is among the values (`b.any_float`).
-fn any_float(vs: &[Value]) -> bool
-    ensures { result ≡ b.any_float vs.now }
-{
-    for &v in vs {
-        if let Value::Float(_) = v {
-            return true;
-        }
-    }
-    false
-}
-
 /// What `print` writes of the values (`b.print_all`).
 fn print_all(out: &mut Vec<u8>, vs: &[Value])
     ensures { out.new ≡ out.old ++ b.print_all vs.now }
@@ -356,7 +474,7 @@ fn print_all(out: &mut Vec<u8>, vs: &[Value])
             Value::Int(w) => print::print_int(out, w),
             Value::Bool(x) => print::print_bool(out, x),
             Value::Nothing => print::print_nothing(out),
-            Value::Float(_) => {}
+            Value::Float(x) => print::print_float(out, x),
         }
     }
 }
@@ -367,7 +485,7 @@ pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures printed { out.new ≡ out.old ++ b.printed name.now vs.now }
 {
     let o = op_of(name);
-    if any_float(vs) | (o == 0) {
+    if o == 0 {
         return Outcome::Thrown(Exception::Unsupported);
     }
     if (o == 25) | (o == 26) {

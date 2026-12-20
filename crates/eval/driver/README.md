@@ -23,9 +23,10 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
       `NAMES`, which the driver's `name` lists in the same order.
     - The call takes the first `n` values (at most three).
     - Each value is a tag and a word: `0` an `Int64` (the word), `1` a `Bool` (the word's low bit),
-      `2` `nothing`.
+      `2` `nothing`, `3` a `Float64` (the word's bits).
 - **Output:** two words a line.
-  - The outcome: `i` and an `Int64`'s word in hex, `true`, `false`, `nothing`, or the exception's
+  - The outcome: `i` and an `Int64`'s word in hex, `f` and a `Float64`'s bits (`fnan` for a NaN
+    from a call of three or more, whose payload Julia doesn't fix), `true`, `false`, `nothing`, or the exception's
     name (`DivideError`, `MethodError`, `UndefVarError`, `TypeError`, `StackOverflowError`,
     `Unsupported`).
   - The bytes printed, in hex, or `-` for none.

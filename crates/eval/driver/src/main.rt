@@ -44,6 +44,7 @@ fn name(k: u64) -> &'static [u8] {
         31 => b"~",
         32 => b"println",
         33 => b"print",
+        34 => b"/",
         _ => b"?",
     }
 }
@@ -57,12 +58,14 @@ fn put_printed(out: &mut Vec<u8>, printed: &[u8]) {
     put_hex_bytes(out, printed);
 }
 
-/// A value from its tag (0 an `Int64`, 1 a `Bool`, 2 `nothing`) and a word.
+/// A value from its tag (0 an `Int64`, 1 a `Bool`, 2 `nothing`, 3 a `Float64` by its bits) and a word.
 fn value(tag: u64, w: u64) -> Value {
     if tag == 0 {
         Value::Int(w)
     } else if tag == 1 {
         Value::Bool(w % 2 == 1)
+    } else if tag == 3 {
+        Value::Float(f64::from_bits(w))
     } else {
         Value::Nothing
     }
@@ -86,7 +89,10 @@ fn put_outcome(out: &mut Vec<u8>, o: Outcome) {
         Outcome::Ok(Value::Bool(true)) => out.extend_from_slice(b"true"),
         Outcome::Ok(Value::Bool(false)) => out.extend_from_slice(b"false"),
         Outcome::Ok(Value::Nothing) => out.extend_from_slice(b"nothing"),
-        Outcome::Ok(Value::Float(_)) => out.extend_from_slice(b"float"),
+        Outcome::Ok(Value::Float(f)) => {
+            out.push(102);
+            put_word(out, f.to_bits());
+        }
         Outcome::Thrown(Exception::DivideError) => out.extend_from_slice(b"DivideError"),
         Outcome::Thrown(Exception::MethodError(_)) => out.extend_from_slice(b"MethodError"),
         Outcome::Thrown(Exception::Unsupported) => out.extend_from_slice(b"Unsupported"),
@@ -169,7 +175,13 @@ fn main() -> u8 {
                 i += 1;
             }
             let mut printed: Vec<u8> = Vec::new();
-            put_outcome(&mut out, builtins::call(name(a[0]), &vs, &mut printed));
+            let o = builtins::call(name(a[0]), &vs, &mut printed);
+            // Which NaN a fold of three or more gives when NaNs meet isn't stable in Julia (LLVM may
+            // commute the additions), so such a NaN is `fnan` on both sides.
+            match o {
+                Outcome::Ok(Value::Float(f)) if (vs.len() >= 3) & f.is_nan() => out.extend_from_slice(b"fnan"),
+                other => put_outcome(&mut out, other),
+            }
             put_printed(&mut out, &printed);
         } else {
             out.extend_from_slice(b"unknown");

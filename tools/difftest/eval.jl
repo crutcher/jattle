@@ -1,13 +1,14 @@
 # Operations of eval's driver, for oracle.jl: Julia's builtins called by name on Int64, Bool and
 # nothing, with what they print.
 
-const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print"]
+const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/"]
 
-value(tag, w) = tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : nothing
+value(tag, w) = tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : tag == 3 ? reinterpret(Float64, UInt64(w)) : nothing
 
 show_value(x::Int64) = "i" * string(reinterpret(UInt64, x), base = 16)
 show_value(x::Bool) = string(x)
 show_value(::Nothing) = "nothing"
+show_value(x::Float64) = "f" * string(reinterpret(UInt64, x), base = 16)
 show_value(x) = "Unsupported"
 
 function call(k, n, t1, v1, t2, v2, t3, v3)
@@ -15,6 +16,10 @@ function call(k, n, t1, v1, t2, v2, t3, v3)
     # A tuple: an array would promote a Bool among Int64s.
     args = (value(t1, v1), value(t2, v2), value(t3, v3))[1:min(n, 3)]
     io = IOBuffer()
+    # M4 doesn't divide floats with remainders yet (÷, rem, mod, fld, cld): Unsupported, by design.
+    if length(args) == 2 && all(a -> a isa Number, args) && any(a -> a isa Float64, args) && NAMES[k + 1] in ("÷", "div", "%", "rem", "mod", "fld", "cld")
+        return "Unsupported -"
+    end
     result = try
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
     catch e
@@ -22,7 +27,9 @@ function call(k, n, t1, v1, t2, v2, t3, v3)
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError : e isa ArgumentError ? :Unsupported : rethrow()
     end
     printed = take!(io)
-    shown = result isa Symbol ? string(result) : show_value(result)
+    # Which NaN a fold of three or more gives when NaNs meet isn't stable (LLVM may commute the
+    # additions): `fnan` here and in the driver.
+    shown = result isa Symbol ? string(result) : (length(args) >= 3 && result isa Float64 && isnan(result)) ? "fnan" : show_value(result)
     shown * " " * (isempty(printed) ? "-" : bytes2hex(printed))
 end
 

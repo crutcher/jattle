@@ -478,15 +478,25 @@ def gen_m4_expr(c):
 def gen_m4_program(c):
     """Programs for M4's evaluator (#286): statements, as `;` or line breaks, of Int64, Bool and
     `nothing` expressions over the builtins `eval` has, globals `x` and `y` (and `z`, never set),
-    comparison chains, `&&`, `||`, `begin` blocks, and `print` and `println`. No floats, wide
-    literals or other functions: those are Unsupported, by design (#305, #289, #293)."""
+    comparison chains, `&&`, `||`, `begin` blocks, and `print` and `println`; half of them with
+    floats and `/`, the other half with the integer division and remainder. No wide literals or other
+    functions: those are Unsupported, by design (#293)."""
     ops = ["+", "-", "*", "\u00f7", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "\u22bb", "<<", ">>", ">>>",
            "===", "!==", "&&", "||", "\u2264", "\u2260"]
     # Not `&(..)`: Julia reads it as the old `ccall` address syntax, an error.
     calls = ["div", "rem", "mod", "fld", "cld", "xor", "println", "print", "+", "*", "|"]
 
+    # A program has floats, or the integer division and remainder (÷ %, div rem mod fld cld), never
+    # both: M4 doesn't divide floats that way yet.
+    with_floats = c.draw(1) == 1
+    if with_floats:
+        ops = [o for o in ops if o not in ("\u00f7", "%")] + ["/"]
+        calls = [f for f in calls if f not in ("div", "rem", "mod", "fld", "cld")]
+
     def literal():
-        k = c.draw(9)
+        k = c.draw(11 if with_floats else 8)
+        if k >= 9:
+            return ["1.5", "0.1", "2.0e-3", "1e300", "-0.0", "3.0"][c.draw(5)]
         if k < 7:
             return str(c.draw(20))
         return ["9223372036854775807", "-9223372036854775808", "4611686018427387904"][k - 7]
@@ -615,7 +625,7 @@ def gen_int(c):
     return -n if negative else n
 
 
-EVAL_NAMES = 34
+EVAL_NAMES = 35
 
 
 def gen_builtin(c):
@@ -629,12 +639,15 @@ def gen_arity(c):
 
 
 def gen_vtag(c):
-    """A value's type: an Int64 most often, then a Bool, then nothing."""
-    return [0, 0, 0, 1, 1, 2][c.draw(5)]
+    """A value's type: an Int64 most often, then a Float64, a Bool, and nothing."""
+    return [0, 0, 0, 3, 3, 1, 1, 2][c.draw(7)]
 
 
 def gen_vword(c):
-    """A value's word: small (divisors, shift counts, -1), near an edge, or any."""
+    """A value's word: small (divisors, shift counts, -1), near an edge, any, or a float's bits (read as
+    the float when the tag says so)."""
+    if c.draw(4) == 0:
+        return gen_f64_print(c)
     k = c.draw(2)
     if k == 0:
         return (c.draw(140) - 70) % W
