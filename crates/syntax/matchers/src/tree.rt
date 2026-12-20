@@ -1,0 +1,339 @@
+//! Syntax trees as green text, and `tree_is`, which matches one against the text that Julia's own
+//! parser gives.
+//!
+//! `parse(src)` runs syntax's parser, and `green(&nodes)` writes its tree as
+//! tests/conformance/tools/green.jl writes JuliaSyntax's: a `Line` for each node, in preorder,
+//! with its depth, its head and the suffixes of its flags (`call-i`, `(-t`), its span, and for an
+//! inner node its number of children. A `Tombstone` is no child: its children are its parent's,
+//! as JuliaSyntax reads it. `green_text(text)` reads that format back.
+//!
+//! `tree_is(lines)` matches a tree whose lines are those, by the lines' `PartialEq` (`Line`'s is
+//! derived). A failure shows the smallest subtree that differs: the subtree of the first line that
+//! differs, on each side.
+
+use crate::names::{head_name, names};
+use expect::{Matcher, Show, Text};
+use syntax::lexer::tokenize;
+use syntax::parser::parse_all;
+use syntax::token::Kind;
+use syntax::tree::{Head, Node};
+
+/// How deep the parser may nest, as tools/spec_parse.py evaluates the spec.
+pub const DEPTH: usize = 2000;
+
+/// One node of a green tree: its depth, its head with the suffixes of its flags, its span in bytes,
+/// and for an inner node its number of children.
+#[derive(Clone, PartialEq, Drop)]
+pub struct Line {
+    pub depth: usize,
+    pub head: Vec<u8>,
+    pub span: usize,
+    pub children: Option<usize>,
+}
+
+impl Show for Line {
+    /// As green.jl writes it: two spaces for each level, then the head, a tab and the span, and for
+    /// an inner node a tab and the number of children.
+    fn show(&self, out: &mut Text) {
+        for _ in 0..self.depth {
+            out.push(b"  ");
+        }
+        out.push(&self.head);
+        out.push_byte(b'\t');
+        out.push_decimal(self.span as u64);
+        if let Some(n) = self.children {
+            out.push_byte(b'\t');
+            out.push_decimal(n as u64);
+        }
+    }
+
+    /// One line each, after a line break, so that a tree reads as green.jl writes it.
+    fn show_list(items: &[Line], out: &mut Text) {
+        for line in items {
+            out.push(b"\n        ");
+            line.show(out);
+        }
+    }
+}
+
+/// The nodes of `src`'s green tree, in postorder, as syntax's parser builds them.
+#[partial]
+pub fn parse(src: &[u8]) -> Vec<Node> {
+    let tokens = tokenize(src);
+    let state = parse_all(DEPTH, src, &tokens);
+    state.out
+}
+
+/// Julia's name of a head, before the suffixes of its flags.
+fn push_head(out: &mut Vec<u8>, head: Head) {
+    match head {
+        Head::Token(kind) => match names(kind) {
+            Some((_, julia)) => out.extend_from_slice(julia.as_bytes()),
+            None => {
+                if let Kind::UnicodeOperator(c) = kind {
+                    if let Some(ch) = char::from_u32(c) {
+                        let mut buffer = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                    }
+                }
+            }
+        },
+        _ => {
+            if let Some(name) = head_name(head) {
+                out.extend_from_slice(name.as_bytes());
+            }
+        }
+    }
+}
+
+/// Whether `name` is one of `names`.
+fn is_one_of(name: &[u8], names: &[&[u8]]) -> bool {
+    for n in names {
+        if name == *n {
+            return true;
+        }
+    }
+    false
+}
+
+/// A head's name with the suffixes of its flags, as JuliaSyntax's `untokenize(head)` writes it
+/// (tools/spec_parse.py has the same rules).
+pub fn untokenize(head: Head, flags: u16) -> Vec<u8> {
+    let mut s: Vec<u8> = Vec::new();
+    push_head(&mut s, head);
+    let name: Vec<u8> = s.clone();
+    if flags & 1 != 0 {
+        s.extend_from_slice(b"-t");
+    }
+    let call = flags & (3 << 3);
+    if call == 1 << 3 {
+        s.extend_from_slice(b"-i");
+    } else if call == 2 << 3 {
+        s.extend_from_slice(b"-pre");
+    } else if call == 3 << 3 {
+        s.extend_from_slice(b"-post");
+    }
+    if is_one_of(&name, &[b"nrow", b"ncat", b"typed_ncat"]) {
+        let n = (flags >> 8) & 0xff;
+        if n != 0 {
+            s.push(b'-');
+            let mut digits = Text::new();
+            digits.push_decimal(n as u64);
+            s.extend_from_slice(digits.bytes());
+        }
+    } else {
+        if is_one_of(&name, &[b"string", b"cmdstring", b"Identifier"]) {
+            if flags & 256 != 0 {
+                s.extend_from_slice(b"-s");
+            }
+            if flags & 512 != 0 {
+                s.extend_from_slice(b"-r");
+            }
+        } else if is_one_of(&name, &[b"tuple", b"block", b"macrocall"]) {
+            if flags & 256 != 0 {
+                s.extend_from_slice(b"-p");
+            }
+        } else if flags & 256 != 0 {
+            if name.as_slice() == b"quote" {
+                s.extend_from_slice(b"-:");
+            } else if name.as_slice() == b"toplevel" {
+                s.extend_from_slice(b"-;");
+            } else if name.as_slice() == b"function" {
+                s.extend_from_slice(b"-=");
+            } else if name.as_slice() == b"struct" {
+                s.extend_from_slice(b"-mut");
+            } else if name.as_slice() == b"module" {
+                s.extend_from_slice(b"-bare");
+            }
+        }
+        let commas: &[&[u8]] = &[b"tuple", b"call", b"dotcall", b"macrocall", b"vect", b"curly", b"braces", b"<:", b">:"];
+        if is_one_of(&name, commas) && flags & 512 != 0 {
+            s.extend_from_slice(b"-,");
+        }
+    }
+    if flags & 4 != 0 {
+        s.extend_from_slice(b"-suf");
+    }
+    s
+}
+
+/// Whether a node is a tombstone, which is no child of its parent.
+fn is_tombstone(node: &Node) -> bool {
+    match node.head {
+        Head::Tombstone => true,
+        _ => false,
+    }
+}
+
+/// The green tree of `nodes`, which are in postorder with the root last, as lines in preorder.
+/// A node whose count of descendants runs past the start is cut there.
+#[partial]
+pub fn green(nodes: &[Node]) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    if nodes.len() == 0 {
+        return out;
+    }
+    // What is left to write, the next on top: a node's index and depth.
+    let mut todo: Vec<(usize, usize)> = Vec::new();
+    todo.push((nodes.len() - 1, 0));
+    while let Some((end, depth)) = todo.pop() {
+        let Some(node) = nodes.get(end) else { continue };
+        let head = untokenize(node.head, node.flags);
+        if node.leaf {
+            out.push(Line { depth, head, span: node.span, children: None });
+            continue;
+        }
+        // The children, the last first: each starts below the one after it.
+        let mut children: Vec<usize> = Vec::new();
+        let first = end.saturating_sub(node.descendants);
+        let mut i = end;
+        while i > first {
+            i -= 1;
+            let Some(child) = nodes.get(i) else { break };
+            if is_tombstone(child) {
+                continue;
+            }
+            children.push(i);
+            i = i.saturating_sub(child.descendants);
+            if i < first {
+                break;
+            }
+        }
+        out.push(Line { depth, head, span: node.span, children: Some(children.len()) });
+        for &c in children.iter() {
+            todo.push((c, depth.saturating_add(1)));
+        }
+    }
+    out
+}
+
+/// The lines of a green tree's text, as green.jl writes it. A line that doesn't read is left out.
+#[partial]
+pub fn green_text(text: &[u8]) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    for line in text.split(|&b| b == b'\n') {
+        let mut spaces: usize = 0;
+        let mut rest: &[u8] = line;
+        while rest.len() > 0 && rest[0] == b' ' {
+            rest = &rest[1..];
+            spaces = spaces.saturating_add(1);
+        }
+        let mut fields = rest.split(|&b| b == b'\t');
+        let Some(head) = fields.next() else { continue };
+        if head.is_empty() {
+            continue;
+        }
+        let span = number(fields.next().unwrap_or(b"0"));
+        let children = match fields.next() {
+            Some(n) => Some(number(n)),
+            None => None,
+        };
+        out.push(Line { depth: spaces / 2, head: head.to_vec(), span, children });
+    }
+    out
+}
+
+/// A decimal number, or what its digits make of it.
+fn number(digits: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for &d in digits {
+        if d >= b'0' && d <= b'9' {
+            n = n.saturating_mul(10).saturating_add((d - b'0') as usize);
+        }
+    }
+    n
+}
+
+/// A line of a tree written in preorder, which knows its depth.
+pub trait Nested {
+    fn depth(&self) -> usize;
+}
+
+impl Nested for Line {
+    fn depth(&self) -> usize {
+        self.depth
+    }
+}
+
+/// `tree_is(lines)`: matches a tree, written as lines in preorder, whose lines are `lines`.
+#[derive(Drop)]
+pub struct TreeIs<L> {
+    pub expected: Vec<L>,
+}
+
+pub fn tree_is<L>(expected: Vec<L>) -> TreeIs<L>
+    ensures { result.expected ≡ expected }
+{
+    TreeIs { expected }
+}
+
+/// The index of the first line where `a` and `b` differ, or the shorter's length.
+fn first_difference<L: PartialEq>(a: &[L], b: &[L]) -> usize {
+    let mut at: usize = 0;
+    for x in a {
+        if at >= b.len() || *x != b[at] {
+            return at;
+        }
+        at = at.saturating_add(1);
+    }
+    at
+}
+
+/// Writes the subtree that starts at line `at`: it and the lines after it that are deeper.
+fn show_subtree<L: Show + Nested>(lines: &[L], at: usize, out: &mut Text) {
+    if at >= lines.len() {
+        out.push(b"\n        (nothing)");
+        return;
+    }
+    let (_, rest) = lines.split_at(at);
+    let mut top: usize = 0;
+    let mut first = true;
+    for line in rest {
+        if first {
+            top = line.depth();
+            first = false;
+        } else if line.depth() <= top {
+            return;
+        }
+        out.push(b"\n        ");
+        line.show(out);
+    }
+}
+
+impl<L: PartialEq + Show + Nested> Matcher<Vec<L>> for TreeIs<L> {
+    ghost spec = { λ m a. specs.list_eq L-PartialEq.eq a m.expected };
+
+    fn matches(&self, actual: &Vec<L>) -> bool {
+        actual.as_slice() == self.expected.as_slice()
+    }
+
+    fn describe(&self, positive: bool, out: &mut Text) {
+        out.push(if positive { b"is the tree" } else { b"isn't the tree" });
+        for line in self.expected.iter() {
+            out.push(b"\n        ");
+            line.show(out);
+        }
+    }
+
+    /// The smallest subtree that differs: that of the first line that differs, on each side.
+    fn explain(&self, actual: &Vec<L>, out: &mut Text) {
+        let at = first_difference(actual.as_slice(), self.expected.as_slice());
+        if at == actual.len() && at == self.expected.len() {
+            out.push(b"which is the tree");
+            return;
+        }
+        out.push(b"which differs at line ");
+        out.push_decimal(at as u64);
+        out.push(b", in the subtree");
+        show_subtree(actual.as_slice(), at, out);
+        out.push(b"\n      where the expected tree has");
+        show_subtree(self.expected.as_slice(), at, out);
+    }
+}
+
+/// The green tree of `src`, as a test reads it.
+#[partial]
+pub fn green_of(src: &[u8]) -> Vec<Line> {
+    green(&parse(src))
+}
+
