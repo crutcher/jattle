@@ -1,0 +1,46 @@
+# tools
+
+The scripts that build, check and track Jattle. Each one's docstring says how to run it; this page
+says what each is for and when an agent reaches for it. Their own tests run with
+`python3 -m unittest discover -s tools -p '*_test.py'`, which `tools/presubmit.sh` runs too.
+
+## Checking a change
+
+| Tool | What it is for |
+|---|---|
+| `presubmit.sh` | The check that stands in for CI. Run it before a pull request is pushed or merged: everything builds and proves, the tests pass, the tools' tests pass, the known mutants are still mutants, and the differential tests agree with Julia. `--smoke [BASE]` checks only what depends on the changes since `BASE`, for the layers below the top of a stack. |
+| `mutants.py` | Mutation testing for proofs: small changes to a crate's code, each built and tested, to show that the contracts refuse a wrong body. `tools/mutants.py NAME` mutates every file of `crates/NAME/src`; known equivalent mutants are listed in `tests/mutants/NAME.txt`. |
+| `difftest.py` | Differential testing against Julia: generated operations go through a crate's driver and through Julia, and must agree. Its generators draw from a choice stream, as `check` does, and a failing case shrinks. `tools/difftest.py nat --fuzz 20000`. |
+
+## Writing proofs
+
+| Tool | What it is for |
+|---|---|
+| `lemmas.py` | Finds lemmas by name or by the symbols they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. Run it before proving a general lemma. |
+| `goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. |
+| `answer_unfolded.py` | Writes answers for goals that only need a spec's definition opened. |
+| `spec_check.sh` | Checks `crates/syntax`'s specs and lemmas with AnTT alone, without the Rattle compiler: faster, while writing specs. |
+
+## The syntax crate's specs against Julia
+
+| Tool | What it is for |
+|---|---|
+| `spec_lex.py`, `spec_parse.py` | Compare the lexer's and parser's specs, evaluated by AnTT, with Julia's own lexer and parser. |
+| `spec_tree.py` | Checks that the green trees Julia's parser gives are well formed by `specs/Tree.antt`. |
+| `classes.py`, `kinds.py` | Generate `specs/Classes.antt` (token kind classes, from JuliaSyntax) and the numbering of token kinds from `enum Kind`. |
+| `unicode_tables.jl` | Writes `specs/Unicode.antt`: the classes of non-ASCII characters that Julia's lexer uses, as sorted ranges of code points, taken from Julia's own functions. |
+
+## Tracking work
+
+| Tool | What it is for |
+|---|---|
+| `dashboard_data.py` | Writes the progress tracker's data (issues, milestones, the graph of open work) from GitHub and the local build, for the tracker artifact. |
+
+## Pitfalls
+
+- **`presubmit.sh` refuses a dirty tree** and any target that skips proofs unless its name ends in
+  `_unproved`.
+- **`mutants.py` edits the source in place** and restores it after each build, and on Ctrl-C. Don't
+  edit the crate while it runs, and run two at once only in separate worktrees.
+- **`difftest.py` needs the reference Julia** (`juliaup`, the version in `presubmit.sh`); presubmit
+  skips it otherwise.

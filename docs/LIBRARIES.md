@@ -7,7 +7,7 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | Library | What it gives | Where | Docs |
 |---|---|---|---|
 | `show` | How values read in diagnostics: `Text` (a message built in pieces), `report` (to standard error), and `Show`, which any crate implements for its own types. | `crates/show` | its README |
-| `testkit` | What a proved test needs: a linear failure recorder (`Recorder`) and a seeded generator (`Rng`). It re-exports `show`'s `Text` and `report`. | `crates/testkit` | its `src/lib.rt` (README to come, #145) |
+| `testkit` | What a proved test needs: a linear failure recorder (`Recorder`) and a seeded generator (`Rng`). It re-exports `show`'s `Text` and `report`. | `crates/testkit` | its README |
 | `check` | Property-based testing: a test case is a stream of choices that generators draw from, and failures shrink by shrinking the stream. Generators are values (`Gen`, with `words`, `edgy`, `pick`, `one_of`, `vec_of` and tuples), and promise what they give. | `crates/check` | its README |
 | `nat_testing` | Generators for tests of `Nat` and the crates on it: `nats()` (the same mix as difftest's `gen_nat`) and `shifts()` (at most 400), as `check::Gen`s. difftest's tests check that the two mixes match. | `crates/nat/testing` | its `src/lib.rt` |
 | `testfiles` and `rattle_files` | Reading files in tests: `rattle_files` (`bazel/files.bzl`) embeds files as a crate of byte constants (Rattle has no `include_bytes!`), and `testfiles` splits them into lines, words and blocks, as spans proved to lie in the text, and finds files by path. | `crates/testfiles`, `bazel/files.bzl` | its README |
@@ -22,10 +22,10 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `syntax` lemmas | Lemmas about scanning, UTF-8, the token stack, and literal classes. Exported as `Rattle.syntax.specs.Lemmas.*`. | `crates/syntax/lemmas` | file headers |
 | `fuzz` | Long, time-budgeted runs with a corpus, using `check`'s stream and shrinker. | `crates/fuzz` (planned, #124) | — |
 | `bench` | Timing Rattle code with a robust estimate and a baseline. | `crates/bench` (planned, #125) | — |
-| `tools/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | its docstring |
-| `tools/lemmas.py` | Finds lemmas by name or by the shape of what they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. | `tools/` | its docstring |
-| `tools/mutants.py` | Mutation testing for proofs: which small changes to the code still prove. | `tools/` | its docstring |
-| `tools/difftest.py` | Differential testing against Julia, with generated and shrunk cases. | `tools/` | its docstring |
+| `tools/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | `tools/README.md`, and its docstring |
+| `tools/lemmas.py` | Finds lemmas by name or by the shape of what they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. | `tools/` | `tools/README.md`, and its docstring |
+| `tools/mutants.py` | Mutation testing for proofs: which small changes to the code still prove. | `tools/` | `tools/README.md`, and its docstring |
+| `tools/difftest.py` | Differential testing against Julia, with generated and shrunk cases. | `tools/` | `tools/README.md`, and its docstring |
 
 Mistakes that libraries' users have made, and how to avoid them, are on [the pitfalls page](PITFALLS.md).
 
