@@ -24,7 +24,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | `stream` | JuliaSyntax's `ParseStream`: `State`, `Ctx`, `Mark`, `Diagnostic`, and the peek and bump functions. Its types are the ones the spec uses. |
 | `parser` | The recursive descent: each `parse_*` takes `d`, the nesting it has left. `parse_all` is the entry. |
 | `literal` | Numeric literals' exact values: `scaled` (a float as `m × base^±e`), `int_literal`, and `literal_values`, one per node. |
-| `validate` | `validate_tokens`, in parts (#92): so far `float_check`, a float literal's overflow or underflow, on its exact value. |
+| `validate` | `validate_tokens` (#92): each leaf's check (`leaf_check`: float ranges by `float_check` on exact values, escapes, error tokens' messages), the walk (`check`) and the stable sort of the diagnostics (`sort_by_first`). |
 | `messages` | `token_error`: the message of each error token kind, with Julia's `repr` of the character (`repr_char`) or invalid bytes (`repr_invalid`) it names. For `validate_tokens` (#92). |
 | `escapes` | `unescape`: the escapes of character and string literals (`unescape_range`), as the bytes they stand for and a diagnostic for each bad one. For `validate_tokens` (#92) and literal values (#70). |
 
@@ -37,12 +37,12 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | [`Stream.antt`](specs/Stream.antt) | `ParseStream` as a value, and its functions (`peek`, `bump`, `emit`, ...). Bytes count from 0, where JuliaSyntax counts from 1. |
 | [`Parse.antt`](specs/Parse.antt) | The parser: a recursive function is named by a `Which`, and `run` dispatches on it with fuel. `parse_all` is the whole source. |
 | [`Model.antt`](specs/Model.antt) | Which spec `Stream` a Rattle `State` is (`model`), `total` (the tokens' bytes), and `runs`, `run` at a depth. |
-| [`Validate.antt`](specs/Validate.antt) | `validate`: JuliaSyntax's `validate_tokens` (error messages, escapes, float ranges, sorted diagnostics). The code has `float_check` (`validate`), `unescape_range` (`escapes`) and `token_error` (`messages`) so far. |
+| [`Validate.antt`](specs/Validate.antt) | `validate`: JuliaSyntax's `validate_tokens` (error messages, escapes, float ranges, sorted diagnostics). All of it has Rattle code: `validate`, `escapes` and `messages`. |
 | [`Literal.antt`](specs/Literal.antt) | Integer literals' values (`int_literal`) and `values`, a value per node. |
 
 [`lemmas/`](lemmas) (`Classes`, generated, and `Model`) is what other crates may import.
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
-`validate` (`Validate.antt`), `escapes` (`Escapes.antt`) and `messages` (`Messages.antt`).
+`validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`) and the pass (`Pass.antt`).
 
 ## How it is checked
 
@@ -59,7 +59,8 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 - **Float literals and escapes against Julia:** [`tools/difftest.py`](../../tools/difftest.py) `syntax`
   runs `validate::float_check` through [`driver`](driver) on literals biased to the edges of
   Float64's and Float32's ranges, `escapes::unescape` on texts dense with escapes, and
-  `messages::repr_char` and `repr_invalid` on good and bad characters, and compares
+  `messages::repr_char` and `repr_invalid` on good and bad characters, and the whole pass
+  (`validate`: lexed, parsed and validated) on texts dense with what it checks, and compares
   each answer with JuliaSyntax's
   ([`tools/difftest/syntax.jl`](../../tools/difftest/syntax.jl)). Its regressions
   (`tests/difftest/syntax/regressions.txt`) hold the ties and the two spec bugs it and a planted bug
@@ -75,7 +76,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 - **Not proved:** that `parse_all`'s tree is `well_formed`. [docs/SPEC.md](../../docs/SPEC.md)
   states it as the goal, and #21 tracks the proof (#108: deep nesting breaks it as stated); no
   theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.py` bear on it. Of
-  `validate`, only `float_check`, the escapes and the token messages have Rattle code so far (#92). No mutation run is recorded.
+  `validate_tokens` is proved, but nothing yet joins it to `parse_all` in one function (#22). No mutation run is recorded.
 
 ## Pitfalls
 

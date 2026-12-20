@@ -1,14 +1,23 @@
-//! `validate_tokens` (#92), in parts, each the spec's (`specs/Validate.antt`): first the range check
-//! of floating point literals (`float_check`), on their exact values (`literal::scaled`).
+//! `validate_tokens` (#92), each part the spec's (`specs/Validate.antt`): the range check of floating
+//! point literals (`float_check`), on their exact values (`literal::scaled`); one leaf's check
+//! (`leaf_check`), with the escapes (`escapes`) and the error tokens' messages (`messages`); the walk
+//! over the leaves (`check`); and the stable sort of the diagnostics (`sort_by_first`).
 
 use nat::Nat;
 use crate::literal::{scaled, Scaled};
 use crate::classes::bytes_of;
+use crate::escapes::unescape;
+use crate::messages::{piece, token_error};
+use crate::stream::{same, Diagnostic};
+use crate::tree::{Head, Node};
+use lexer::token::Kind;
+use lexer::utf8::decode;
 
 ghost { use Rattle.syntax.specs.Validate as v };
 ghost { from RattleGenerated.Prelude use cond, ltb, eqb };
 ghost { from Rattle.nat.specs use width };
-ghost { from native.List use length };
+ghost { from native.List use length, take, drop };
+ghost { from std.List use reverse, ◌++◌ };
 
 /// A number known to fit in 64 bits, as a `u64`.
 fn small(x: &Nat) -> u64
@@ -144,4 +153,173 @@ pub fn float_check(single: bool, text: &[u8]) -> Option<(bool, Vec<u8>)>
         return Some((true, bytes_of(b"underflow to zero in floating point literal")));
     }
     None
+}
+
+/// Whether a head is a tombstone (`v.is_tombstone`).
+fn is_tombstone(h: Head) -> bool
+    ensures { result ≡ v.is_tombstone h }
+{
+    match h {
+        Head::Tombstone => true,
+        _ => false,
+    }
+}
+
+/// A token head's kind, or EndMarker for any other head (`v.kind_of`).
+fn kind_of(h: Head) -> Kind
+    ensures { result ≡ v.kind_of h }
+{
+    match h {
+        Head::Token(k) => k,
+        _ => Kind::EndMarker,
+    }
+}
+
+/// Whether `check` looks at a node: a leaf that isn't a tombstone (`v.checked`).
+fn checked(n: &Node) -> bool
+    ensures { result ≡ v.checked n.now }
+{
+    n.leaf && !is_tombstone(n.head)
+}
+
+/// A node as an error of kind `h`, its flags cleared.
+fn error_node(n: &Node, h: Head) -> Node
+    ensures { result ≡ record n.now { head = h; flags = 0 } }
+{
+    Node { head: h, flags: 0, span: n.span, descendants: n.descendants, leaf: n.leaf, orig: n.orig }
+}
+
+/// How many bytes Julia's `read(io, Char)` takes from `bytes` (`v.read_char`).
+fn read_char(bytes: &[u8]) -> usize
+    ensures { result ≡ v.read_char bytes.now }
+{
+    if bytes.len() == 0 {
+        return 0;
+    }
+    decode(bytes[0], &bytes[1..]).width
+}
+
+/// One diagnostic, as a list.
+fn one(first: usize, stop: usize, warning: bool, message: Vec<u8>) -> Vec<Diagnostic>
+    ensures { result ≡ [ v.diagnostic first stop warning message ] }
+{
+    let mut ds = Vec::new();
+    ds.push(Diagnostic { first, stop, warning, message });
+    ds
+}
+
+/// A checked leaf from `at` (`v.leaf_check`): the node as it stays or as an error, and its
+/// diagnostics in the order found (the spec's list is their reverse).
+pub fn leaf_check(src: &[u8], n: &Node, at: usize) -> (Node, Vec<Diagnostic>)
+    requires { (length src.now < 2 ^ 60) × (at + n.now.span ≤ length src.now) }
+    ensures node { result.0 ≡ (v.leaf_check src.now n.now at).0 }
+    ensures diagnostics { reverse result.1 ≡ (v.leaf_check src.now n.now at).1 }
+{
+    let e = at + n.span;
+    let text = piece(src, at, e);
+    let k = kind_of(n.head);
+    if same(k, Kind::Float) | same(k, Kind::Float32) {
+        match float_check(same(k, Kind::Float32), text) {
+            None => {
+                return (*n, Vec::new());
+            }
+            Some(w) => {
+                let (warning, message) = w;
+                if warning {
+                    return (*n, one(at, e, true, message));
+                }
+                return (error_node(n, Head::ErrorNumericOverflow), one(at, e, false, message));
+            }
+        }
+    }
+    if same(k, Kind::Char) {
+        let (out, found, error) = unescape(src, at, e);
+        if error {
+            return (error_node(n, Head::ErrorInvalidEscapeSequence), found);
+        }
+        if read_char(&out) == out.len() {
+            return (*n, Vec::new());
+        }
+        return (error_node(n, Head::ErrorOverLongCharacter), one(at, e, false, bytes_of(b"character literal contains multiple characters")));
+    }
+    if same(k, Kind::String) & ((n.flags / 512) % 2 != 1) {
+        let (_, found, error) = unescape(src, at, e);
+        if error {
+            return (error_node(n, Head::ErrorInvalidEscapeSequence), found);
+        }
+        return (*n, Vec::new());
+    }
+    match token_error(k, text) {
+        None => {
+            return (*n, Vec::new());
+        }
+        Some(message) => {
+            return (*n, one(at, e, false, message));
+        }
+    }
+}
+
+/// Checks the leaves, in order (`v.check` from the start): the nodes, each as it stays or as an
+/// error, and the diagnostics in the order found.
+pub fn check(src: &[u8], nodes: &[Node]) -> (Vec<Node>, Vec<Diagnostic>)
+    requires { (length src.now < 2 ^ 60) × (v.checked_span nodes.now ≤ length src.now) }
+    ensures nodes { result.0 ≡ (v.check src.now nodes.now 0 [] []).0 }
+    ensures diagnostics { reverse result.1 ≡ (v.check src.now nodes.now 0 [] []).1 }
+{
+    let mut out: Vec<Node> = Vec::new();
+    let mut found: Vec<Diagnostic> = Vec::new();
+    let mut at: usize = 0;
+    for n in nodes {
+        if checked(n) {
+            let (m, mut more) = leaf_check(src, n, at);
+            out.push(m);
+            found.append(&mut more);
+            at += n.span;
+        } else {
+            out.push(*n);
+        }
+    }
+    (out, found)
+}
+
+/// `d` among diagnostics sorted by their first byte, before those with its first byte
+/// (`v.insert_last`).
+fn insert_last(sorted: &mut Vec<Diagnostic>, d: Diagnostic)
+    ensures { sorted.new ≡ v.insert_last d sorted.old }
+{
+    let mut p = 0;
+    while (p < sorted.len()) && (sorted[p].first < d.first) {
+        p += 1;
+    }
+    let mut tail = sorted.split_off(p);
+    sorted.push(d);
+    sorted.append(&mut tail);
+}
+
+/// A stable sort of diagnostics by their first byte (`v.sort_by_first`).
+pub fn sort_by_first(ds: Vec<Diagnostic>) -> Vec<Diagnostic>
+    ensures { result ≡ v.sort_by_first ds }
+{
+    let mut rest = ds;
+    let mut sorted: Vec<Diagnostic> = Vec::new();
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(d) => insert_last(&mut sorted, d),
+            None => {}
+        }
+    }
+    sorted
+}
+
+/// `validate_tokens` (`v.validate`, of a stream with this source, these nodes and these diagnostics):
+/// the nodes, and all the diagnostics, sorted by their first byte.
+pub fn validate_tokens(src: &[u8], nodes: &[Node], diagnostics: Vec<Diagnostic>) -> (Vec<Node>, Vec<Diagnostic>)
+    requires { (length src.now < 2 ^ 60) × (v.checked_span nodes.now ≤ length src.now) }
+    ensures nodes { result.0 ≡ (v.check src.now nodes.now 0 [] []).0 }
+    ensures diagnostics { result.1 ≡ v.sort_by_first (diagnostics ++ reverse (v.check src.now nodes.now 0 [] []).1) }
+{
+    let (out, mut found) = check(src, nodes);
+    let mut all = diagnostics;
+    all.append(&mut found);
+    (out, sort_by_first(all))
 }
