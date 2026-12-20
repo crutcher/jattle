@@ -112,6 +112,16 @@ class TablesTest(unittest.TestCase):
         limit = int(re.search(r"const LIMIT: usize = (\d+);", source).group(1))
         self.assertEqual(limit, Choices.LIMIT)
 
+    def test_nat_mix_matches_nat_testing(self):
+        """gen_nat draws the same mix as crates/nat/testing's nats(), so laws and difftest test the same
+        numbers."""
+        source = (difftest.ROOT / "crates/nat/testing/src/lib.rt").read_text()
+        const = lambda name: int(re.search(rf"pub const {name}: \w+ = (\d+);", source).group(1))
+        gen = (difftest.ROOT / "tools/difftest.py").read_text()
+        body = gen[gen.index("def gen_nat"):gen.index("def gen_word")]
+        self.assertIn(f"average = {const('LONG_AVERAGE_LIMBS')} if c.draw({const('LONG_ONE_IN') - 1}) == {const('LONG_ONE_IN') - 1} else {const('AVERAGE_LIMBS')}", body)
+        self.assertIn(f"while k < {const('MAX_LIMBS')} and more(c, average)", body)
+
 
 if __name__ == "__main__":
     unittest.main()
