@@ -6,7 +6,7 @@
 #[cfg(test)]
 mod tests {
     use nat::Nat;
-    use check::{check, edgy_u64, falsify, more, Choices, Config, Property};
+    use check::{check, edgy_u64, falsify, more, word, Choices, Config, Property};
     use testkit::{Recorder, Text};
 
     /// A natural of a few limbs, each an edge value about half the time.
@@ -93,6 +93,70 @@ mod tests {
         }
     }
 
+    /// A shift or a bit index, near the edges of limbs.
+    fn shift(c: &mut Choices) -> u64 {
+        word(c, 0, 200)
+    }
+
+    /// `or` and `and` split a sum, and `and_not` and `and` split a number.
+    struct SplitsBits;
+
+    impl Property for SplitsBits {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nat(c);
+            let b = nat(c);
+            put(why, b"a", &a);
+            put(why, b"b", &b);
+            let sum = a.or(&b).add(&a.and(&b)).equal(&a.add(&b));
+            let parts = a.and_not(&b).add(&a.and(&b)).equal(&a);
+            let xor = a.xor(&b).equal(&a.or(&b).and_not(&a.and(&b)));
+            sum && parts && xor
+        }
+    }
+
+    /// Shifting by `k` adds `k` to the bit length and to the trailing zeros, sets bit `k` of 1 alone,
+    /// and leaves nothing in the low `k` bits.
+    struct Shifts;
+
+    impl Property for Shifts {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nat(c);
+            let k = shift(c);
+            put(why, b"a", &a);
+            why.push(b"k = ");
+            why.push_decimal(k);
+            let up = a.shl(k);
+            let low = up.low_bits(k).is_zero();
+            let one = Nat::from_u64(1).shl(k).equal(&Nat::zero().set_bit(k));
+            let bit = up.test_bit(k) == a.test_bit(0);
+            if a.is_zero() {
+                return low && one && bit && up.is_zero() && up.trailing_zeros().is_none();
+            }
+            let length = a.bit_length().checked_add(k as u128) == Some(up.bit_length());
+            let zeros = match (up.trailing_zeros(), a.trailing_zeros()) {
+                (Some(t), Some(u)) => u.checked_add(k as u128) == Some(t),
+                _ => false,
+            };
+            low && one && bit && length && zeros
+        }
+    }
+
+    /// The low `k` bits and the rest give back the number, and the low bits fit in `k` bits.
+    struct Splits;
+
+    impl Property for Splits {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nat(c);
+            let k = shift(c);
+            put(why, b"a", &a);
+            why.push(b"k = ");
+            why.push_decimal(k);
+            let low = a.low_bits(k);
+            let high = a.and_not(&low);
+            low.bit_length() <= (k as u128) && high.add(&low).equal(&a) && high.low_bits(k).is_zero()
+        }
+    }
+
     /// `a + b == a * b`, which is false, to show that a false law is found and shrunk.
     struct False;
 
@@ -125,6 +189,9 @@ mod tests {
         check(b"distributes", &Distributes, config, &mut recorder);
         check(b"multiplies", &Multiplies, config, &mut recorder);
         check(b"orders", &Orders, config, &mut recorder);
+        check(b"splits_bits", &SplitsBits, config, &mut recorder);
+        check(b"shifts", &Shifts, config, &mut recorder);
+        check(b"splits", &Splits, config, &mut recorder);
         recorder.finish()
     }
 }

@@ -48,7 +48,14 @@ def gen_word(rng):
     return rng.choice([0, 1, 2, 10, W - 1, 1 << 63, rng.getrandbits(64), rng.getrandbits(rng.randint(1, 64))])
 
 
-GENERATORS = {"nat": gen_nat, "word": gen_word}
+def gen_shift(rng):
+    """A shift or bit index: near the edges of limbs, or small."""
+    if rng.random() < 0.5:
+        return max(0, 64 * rng.randint(0, 5) + rng.choice([-1, 0, 1]))
+    return rng.randint(0, 400)
+
+
+GENERATORS = {"nat": gen_nat, "word": gen_word, "shift": gen_shift}
 
 
 def shrinks(n, kind):
@@ -86,9 +93,19 @@ CRATES = {
             "mulsmall": ["nat", "word", "word"],
             "lt": ["nat", "nat"],
             "eq": ["nat", "nat"],
+            "and": ["nat", "nat"],
+            "or": ["nat", "nat"],
+            "xor": ["nat", "nat"],
+            "andnot": ["nat", "nat"],
+            "bitlen": ["nat"],
+            "tz": ["nat"],
+            "testbit": ["nat", "shift"],
+            "shl": ["nat", "shift"],
+            "lowbits": ["nat", "shift"],
+            "setbit": ["nat", "shift"],
         },
         # Cases worth more than their share: operands that are equal, or one apart.
-        "tweak": lambda rng, op, args: [args[0]] * 2 if op in ("sub", "lt", "eq") and len(args) == 2 and rng.random() < 0.2 else args,
+        "tweak": lambda rng, op, args: [args[0]] * 2 if op in ("sub", "lt", "eq", "and", "or", "xor", "andnot") and rng.random() < 0.2 else args,
     },
 }
 

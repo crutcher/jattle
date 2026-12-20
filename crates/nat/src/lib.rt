@@ -7,6 +7,19 @@ use core::marker::Model;
 
 ghost { from native.List use get_or };
 ghost { from Rattle.core.specs.Numbers.Limbs use limb_weight };
+ghost { from Rattle.core.specs.Numbers.Bits use IsLowestOne };
+ghost { from native.Bits use test_bit };
+ghost { from RattleGenerated.Prelude use bit_and, bit_or, bit_xor };
+
+/// A logic operation on bits.
+#[derive(Clone, Copy)]
+enum Logic {
+    And,
+    Or,
+    Xor,
+    /// The bits of the first that the second lacks.
+    AndNot,
+}
 
 /// A natural number. Its top limb isn't 0, so each number has just one list of limbs.
 #[derive(Drop)]
@@ -97,6 +110,93 @@ impl Nat {
         ensures { result ≡ self.now + other.now }
     {
         Nat { limbs: add_limbs(&self.limbs, &other.limbs) }
+    }
+
+    // ---- Bits
+
+    /// The number of bits it takes: the least `n` with `self < 2^n`.
+    pub fn bit_length(&self) -> u128
+        ensures below { self.now < 2 ^ result }
+        ensures least { 0 < self.now → 2 ^ (result - 1) ≤ self.now }
+    {
+        let n = self.limbs.len();
+        if n == 0 {
+            return 0;
+        }
+        let top = self.limbs[n - 1];
+        64 * ((n - 1) as u128) + (64 - top.leading_zeros()) as u128
+    }
+
+    /// Bit `k`.
+    pub fn test_bit(&self, k: u64) -> bool
+        ensures { result ≡ test_bit self.now k }
+    {
+        let x = limb(&self.limbs, (k / 64) as usize);
+        (x >> ((k % 64) as u32)) & 1 == 1
+    }
+
+    /// The place of the lowest bit that is set, or nothing for 0.
+    pub fn trailing_zeros(&self) -> Option<u128>
+        ensures { IsLowestOne result self.now }
+    {
+        let mut i = 0;
+        while i < self.limbs.len() {
+            let x = self.limbs[i];
+            if x != 0 {
+                return Some(64 * (i as u128) + x.trailing_zeros() as u128);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// `self * 2^k`
+    pub fn shl(&self, k: u64) -> Nat
+        ensures { result ≡ self.now * 2 ^ k }
+    {
+        let row = mul_small_limbs(&self.limbs, 1 << ((k % 64) as u32), 0);
+        let mut out = shift_limbs(&row, (k / 64) as usize);
+        trim(&mut out);
+        Nat { limbs: out }
+    }
+
+    /// `self % 2^k`: the low `k` bits.
+    pub fn low_bits(&self, k: u64) -> Nat
+        ensures { result ≡ self.now % 2 ^ k }
+    {
+        Nat { limbs: low_limbs(&self.limbs, (k / 64) as usize, (k % 64) as u32) }
+    }
+
+    /// `self` with bit `k` set.
+    pub fn set_bit(&self, k: u64) -> Nat
+        ensures { result ≡ bit_or self.now (2 ^ k) }
+    {
+        self.or(&Nat::from_u64(1).shl(k))
+    }
+
+    pub fn and(&self, other: &Nat) -> Nat
+        ensures { result ≡ bit_and self.now other.now }
+    {
+        Nat { limbs: logic_limbs(&self.limbs, &other.limbs, Logic::And) }
+    }
+
+    pub fn or(&self, other: &Nat) -> Nat
+        ensures { result ≡ bit_or self.now other.now }
+    {
+        Nat { limbs: logic_limbs(&self.limbs, &other.limbs, Logic::Or) }
+    }
+
+    pub fn xor(&self, other: &Nat) -> Nat
+        ensures { result ≡ bit_xor self.now other.now }
+    {
+        Nat { limbs: logic_limbs(&self.limbs, &other.limbs, Logic::Xor) }
+    }
+
+    /// The bits of `self` that `other` lacks.
+    pub fn and_not(&self, other: &Nat) -> Nat
+        ensures { result ≡ self.now - bit_and self.now other.now }
+    {
+        Nat { limbs: logic_limbs(&self.limbs, &other.limbs, Logic::AndNot) }
     }
 }
 
@@ -226,3 +326,50 @@ fn mul_limbs(a: &[u64], b: &[u64]) -> Vec<u64>
     acc
 }
 
+
+fn word_logic(op: Logic, x: u64, y: u64) -> u64
+    ensures { result ≡ specs.word_logic op x y }
+{
+    match op {
+        Logic::And => x & y,
+        Logic::Or => x | y,
+        Logic::Xor => x ^ y,
+        Logic::AndNot => x & !y,
+    }
+}
+
+/// One logic operation on each pair of limbs.
+fn logic_limbs(a: &[u64], b: &[u64], op: Logic) -> Vec<u64>
+    ensures value { specs.value result ≡ specs.logic op (specs.value a.now) (specs.value b.now) }
+    ensures trimmed { specs.Trimmed result }
+{
+    let n = if a.len() < b.len() { b.len() } else { a.len() };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(word_logic(op, limb(a, i), limb(b, i)));
+        i += 1;
+    }
+    trim(&mut out);
+    out
+}
+
+/// The low `64 words + bits` bits of `a`.
+fn low_limbs(a: &[u64], words: usize, bits: u32) -> Vec<u64>
+    requires { bits < 64 }
+    ensures value { specs.value result ≡ specs.value a.now % 2 ^ (64 * words + bits) }
+    ensures trimmed { specs.Trimmed result }
+{
+    let n = if words < a.len() { words } else { a.len() };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(a[i]);
+        i += 1;
+    }
+    if words < a.len() {
+        out.push(a[words] & ((1 << bits) - 1));
+    }
+    trim(&mut out);
+    out
+}
