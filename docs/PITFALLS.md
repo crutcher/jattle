@@ -141,7 +141,8 @@ belongs to.
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
   the `Bool` to an `Int64`, so `println(args...)` prints `-700`. The difference looked like an
   interpreter bug for a cycle (#286).
-- **Check Julia's evaluation order instead of assuming left to right.** A comparison chain runs its
-  second operand first when it is compound (`expand-compare-chain`). An `=` among a prefix call's
+- **Check Julia's evaluation order, on the reference Julia, instead of assuming it.** It changes
+  between versions: 1.13's flisp ran a comparison chain's compound second operand first
+  (`expand-compare-chain`, #309), and 1.14's JuliaLowering runs it left to right (#366). An `=` among a prefix call's
   arguments is a keyword argument, even in parentheses (#307). Print from each operand
   (`begin print(1); 1 end`) to see the order.

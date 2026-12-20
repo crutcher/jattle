@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-reference=1.13.5
+reference=$(cat ../../tools/reference_julia)
 found=$(julia --startup-file=no -e 'print(VERSION)')
 [ "$found" = "$reference" ] || { echo "error: the reference is Julia $reference, and this is $found" >&2; exit 1; }
 

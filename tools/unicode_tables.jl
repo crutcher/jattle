@@ -3,12 +3,13 @@
 #
 #   julia --startup-file=no tools/unicode_tables.jl
 #
-# Run it under the reference Julia (1.13.5) only, and check the result in.
+# Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 
 const T = Base.JuliaSyntax.Tokenize
 const JS = Base.JuliaSyntax
 
-VERSION == v"1.13.5" || error("the reference is Julia 1.13.5, and this is $VERSION")
+const REFERENCE = VersionNumber(strip(read(joinpath(@__DIR__, "reference_julia"), String)))
+VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
 
 function ranges(test)
     found = Tuple{UInt32, UInt32}[]

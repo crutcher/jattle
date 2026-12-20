@@ -18,7 +18,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-reference_julia=1.13.5
+# The reference Julia, one version for every tool: tools/reference_julia (#366).
+reference_julia=$(cat tools/reference_julia)
 stamp=build/presubmit.ok
 
 if [ "${1:-}" = --install-hook ]; then
