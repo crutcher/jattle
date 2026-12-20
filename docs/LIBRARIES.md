@@ -6,7 +6,8 @@ The libraries and tools that other work stands on. Start here to find a utility 
 
 | Library | What it gives | Where | Docs |
 |---|---|---|---|
-| `testkit` | What a proved test needs: printing a failure (`report`), building a message (`Text`), a linear failure recorder (`Recorder`), and a seeded generator (`Rng`). | `crates/testkit` | its `src/lib.rt` (README to come, #145) |
+| `show` | How values read in diagnostics: `Text` (a message built in pieces), `report` (to standard error), and `Show`, which any crate implements for its own types. | `crates/show` | its README |
+| `testkit` | What a proved test needs: a linear failure recorder (`Recorder`) and a seeded generator (`Rng`). It re-exports `show`'s `Text` and `report`. | `crates/testkit` | its `src/lib.rt` (README to come, #145) |
 | `check` | Property-based testing: a test case is a stream of choices that generators draw from, and failures shrink by shrinking the stream. | `crates/check` | its `src/lib.rt`, and docs/design/testing.md (README to come, #145) |
 | `expect` | Matchers for tests, googletest-style: `verify_that!` (for `check` properties), `expect_that!` and `assert_that!`, over comparisons, combinators, containers, text, `Option`/`Result`, tuples and fields. Each matcher's result is proved to be its spec, and a failure says what was expected and found. | `crates/expect` | its README |
 | `syntax_matchers` | `expect` for `syntax`: `lex` gives tokens with their text, matched by `tok`/`kind_is`/`text_is` and `tokens_are!`; `green_of` gives the parser's tree as Julia's green text, matched by `tree_is`, whose failure shows the smallest subtree that differs; kind and head names in Jattle and Julia. The lexer's and parser's unit tests live there. | `crates/syntax/matchers` | its README |
