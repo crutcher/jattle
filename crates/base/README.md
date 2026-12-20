@@ -24,7 +24,7 @@ beyond M4's (M6 extends these).
 
 | File | What it defines |
 |---|---|
-| [`Float64.antt`](specs/Float64.antt) | `default_nan`, `quiet`, `julia` (an operation's NaN bits from its operands and IEEE's result), each operation, the comparisons (the mixed ones by the algorithm they run, with #301 to prove it the exact comparison), and the conversions (`to_int` in the operations the code uses: in range, and the cast toward zero rounding back to `x`). |
+| [`Float64.antt`](specs/Float64.antt) | `default_nan`, `quiet`, `julia` (an operation's NaN bits from its operands and IEEE's result), each operation, the comparisons (the mixed ones by the algorithm they run, and `exact_int`, an Int64's exact value as a float, against which `proofs/Mixed.antt` proves them), and the conversions (`to_int` in the operations the code uses: in range, and the cast toward zero rounding back to `x`). |
 | [`Int64.antt`](specs/Int64.antt) | The `Int64` builtins over words: `is_neg`, `mag`, `of_signed`, the quotient and remainder toward zero, and each builtin. |
 | [`Print.antt`](specs/Print.antt) | `decimal` (with `decimal_go`, the digits by fuel), `print_int`, `print_bool`, `print_nothing`, and for floats `zeros`, `layout` and `print_float`. |
 | [`Shortest.antt`](specs/Shortest.antt) | `field`, `binade`, `significand`, `unit`, `value`, `low_end`, `high_end`, `inside`, `ten`, `at` (the candidate at a power of ten), `search`, `shortest`. |
@@ -41,6 +41,14 @@ beyond M4's (M6 extends these).
   The float operations are compared bit for bit, on zeros, infinities, quiet and signalling NaNs
   with payloads and either sign, subnormals and the extremes. Seven planted bugs in `int64`, and five
   in `float64`, were refused by their proofs when they were written.
+- **Mixed comparisons, exactly (#301):** `proofs/Mixed.antt` proves the algorithm's specs equal to
+  IEEE's comparisons with the integer's exact value: for every word `w < 2^64` and every `x` of
+  binary64, `int_lt_float w x ≡ lt (exact_int w) x`, `float_lt_int x w ≡ lt x (exact_int w)` and
+  `int_eq_float w x ≡ eq (exact_int w) x`. The way: `lt` and `eq` depend only on values (`lt-value`,
+  from `below` being unchanged when both sides are scaled); `of_int` of `x` cut toward zero is exact
+  (`trunc-value`: `round_whole` when small, `round_exact` when `x` is whole); and the whole part
+  `q`, with `q * D ≤ N < q * D + D`, decides the rest (`core-lt`, `core-gt`, `core-eq`). Thirteen
+  planted false conclusions and spec bugs were refused (`le` for `lt` at `2^63` among them).
 - **Shortest digits:** `fshort` against Julia's `Base.Ryu.reduce_shortest` agrees on 60,000 floats over three seeds (zeros, subnormals, extremes, NaN payloads skipped) and 20 regressions (2^53 and its neighbours, 1e21 to 1e23, a binade's first float). Seven planted bugs in `shortest` were refused (ties, the lopsided interval, the even ends, the search's start, the skip's guard and its bound).
 - **Remainders:** `frem` and `fround` against Julia's `rem` and `round` agree on 40,000 cases and 18 regressions (signed zeros, subnormals, 1e308 rem 1e-308, ties); three planted bugs in `frem` and `fmod` were refused.
 - **Printing floats:** `printf` against Julia's `string(x)` agrees on 60,000 floats over three seeds (any pattern, and values from 10^-6 to 10^8 where the layout changes) and 18 regressions. Five planted bugs in the layout were refused.

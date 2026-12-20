@@ -1,0 +1,440 @@
+-- Mixed Int64 and Float64 comparisons, exactly (#301): `int_lt_float`, `float_lt_int` and `int_eq_float`
+-- equal `lt` and `eq` with the integer as the exact float `exact_int`.
+--
+-- The way: a float's comparisons depend only on its value (`lt-value`, `eq-value`, from `below` and
+-- `level` being unchanged when both sides are scaled); `of_int` of `x` cut toward zero is exact; and
+-- with `x`'s value N / D and q = N / D cut, q * D ≤ N < (q + 1) * D decides the rest (`core-lt`).
+from RattleIntegers.Integer use ℤ, pos as zpos, negsuc, neg_ℤ, ltb_ℤ, eqb_ℤ
+from Rattle.base.specs use signed
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from RattleIeee.Float use Float, fin, inf, nan, up, down, binary64
+from RattleIeee.Compare use below, level, lt, eq, le
+from RattleIeee.Convert use of_int, to_signed
+from RattleIeee.Round use round
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Exact use HasValue, round_exact, round_whole
+from RattleSep.Proofs.Ieee.Numbers use pow-lt, pow_pos
+from native.Nat use pow-add
+from Rattle.base.specs.Float64 use two63, minus_two63, exact_int, int_neg, int_mag, int_lt_float, float_lt_int, int_eq_float, against
+from RattleSep.Proofs.Ieee.Fits use up_pos, down_pos
+from native.Bool use eqb, leb, ltb
+from native.Nat use mul-le-mul_right
+from std.Bool use Bool, true, false, cond, not, beq, ◌&&◌, ◌||◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+-- ---- Comparisons depend only on values
+
+pub ltb-scale : (a b k : ℕ) → 0 < k → ltb (a * k) (b * k) ≡ ltb a b
+ltb-scale a b k pos =
+  let cases : (a < b) ⊎ (b ≤ a) = omega in
+  elim cases [
+    | inl lt ↦ let m = mul-le-mul_right {m = a + 1} {n = b} k (omega only (lt)) in grind (lt, m)
+    | inr ge ↦ let m = mul-le-mul_right {m = b} {n = a} k ge in grind (ge, m)
+  ]
+
+pub eqb-scale : (a b k : ℕ) → 0 < k → eqb (a * k) (b * k) ≡ eqb a b
+eqb-scale a b k pos = grind (ltb-scale a b k pos, ltb-scale b a k pos)
+
+pub below-scale : (s t : Bool) (a b k : ℕ) → 0 < k → below s (a * k) t (b * k) ≡ below s a t b
+below-scale false false a b k pos = ltb-scale a b k pos
+below-scale false true a b k pos = refl
+below-scale true false a b k pos = grind (ltb-scale 0 (a + b) k pos)
+below-scale true true a b k pos = ltb-scale b a k pos
+
+pub level-scale : (s t : Bool) (a b k : ℕ) → 0 < k → level s (a * k) t (b * k) ≡ level s a t b
+level-scale s t a b k pos = grind (eqb-scale a b k pos, eqb-scale a 0 k pos)
+
+-- With `y`'s value ±a / c, `y < x` compares a * down e with x's m * up e * c.
+pub lt-value : (y : Float) (sy : Bool) (a c : ℕ) → HasValue y sy a c → 0 < c → (s : Bool) (m : ℕ) (e : ℤ)
+  → lt y (fin s m e) ≡ below sy (a * down e) s (m * up e * c)
+lt-value (nan _ _ _) sy a c hv pos s m e = absurd hv
+lt-value (inf _) sy a c hv pos s m e = absurd hv
+lt-value (fin t my ey) sy a c hv pos s m e =
+  let l : my * up ey * down e * c ≡ a * down e * down ey = grind (hv.1) in
+  let r : m * up e * down ey * c ≡ m * up e * c * down ey = grind in
+  let scaled = sym (below-scale t s (my * up ey * down e) (m * up e * down ey) c pos) in
+  grind (hv.0, scaled, l, r, below-scale sy s (a * down e) (m * up e * c) (down ey) (down_pos ey))
+
+pub lt-value-r : (y : Float) (sy : Bool) (a c : ℕ) → HasValue y sy a c → 0 < c → (s : Bool) (m : ℕ) (e : ℤ)
+  → lt (fin s m e) y ≡ below s (m * up e * c) sy (a * down e)
+lt-value-r (nan _ _ _) sy a c hv pos s m e = absurd hv
+lt-value-r (inf _) sy a c hv pos s m e = absurd hv
+lt-value-r (fin t my ey) sy a c hv pos s m e =
+  let l : my * up ey * down e * c ≡ a * down e * down ey = grind (hv.1) in
+  let r : m * up e * down ey * c ≡ m * up e * c * down ey = grind in
+  let scaled = sym (below-scale s t (m * up e * down ey) (my * up ey * down e) c pos) in
+  grind (hv.0, scaled, l, r, below-scale s sy (m * up e * c) (a * down e) (down ey) (down_pos ey))
+
+pub eq-value : (y : Float) (sy : Bool) (a c : ℕ) → HasValue y sy a c → 0 < c → (s : Bool) (m : ℕ) (e : ℤ)
+  → eq y (fin s m e) ≡ level sy (a * down e) s (m * up e * c)
+eq-value (nan _ _ _) sy a c hv pos s m e = absurd hv
+eq-value (inf _) sy a c hv pos s m e = absurd hv
+eq-value (fin t my ey) sy a c hv pos s m e =
+  let l : my * up ey * down e * c ≡ a * down e * down ey = grind (hv.1) in
+  let r : m * up e * down ey * c ≡ m * up e * c * down ey = grind in
+  let scaled = sym (level-scale t s (my * up ey * down e) (m * up e * down ey) c pos) in
+  grind (hv.0, scaled, l, r, level-scale sy s (a * down e) (m * up e * c) (down ey) (down_pos ey))
+
+-- ---- The range's ends, exactly
+
+pub two63-value : HasValue two63 false (2 ^ 63) 1
+two63-value =
+  round_exact binary64 false (2 ^ 63) 1 1 (63 + 1074) (omega only) (pow-lt {i = 0} {j = 53} (omega only))
+    (grind (pow-lt {i = 63 + 1074} {j = 1074 + 1024} (omega only))) (grind (pow-add 2 63 1074))
+
+pub minus_two63-value : HasValue minus_two63 true (2 ^ 63) 1
+minus_two63-value =
+  let same : suc (2 ^ 63 - 1) ≡ 2 ^ 63 = grind (pow_pos 63) in
+  let v = round_exact binary64 true (2 ^ 63) 1 1 (63 + 1074) (omega only) (pow-lt {i = 0} {j = 53} (omega only))
+    (grind (pow-lt {i = 63 + 1074} {j = 1074 + 1024} (omega only))) (grind (pow-add 2 63 1074)) in
+  grind (v, same)
+
+-- ---- The core: an integer ±A against a value ±N / D whose whole part is q
+
+-- A product step: a < b gives a * D + D ≤ b * D.
+pub mul-step : (a b D : ℕ) → a < b → a * D + D ≤ b * D
+mul-step a b D lt = grind (mul-le-mul_right {m = a + 1} {n = b} D (omega only (lt)))
+
+-- What a whole part tells: ±A < ±N / D exactly when ±A < ±q, or A = q (same sign) and q < N / D.
+pub core-lt : (a s : Bool) (A q N D : ℕ) → 0 < D → q * D ≤ N → N < q * D + D → (a ≡ true → 0 < A)
+  → below a (A * D) s N ≡ cond (below a A s q) true (cond (level a A s q) (below s (q * D) s N) false)
+core-lt a s A q N D pos lo hi nz =
+  let cases : (A < q) ⊎ ((A ≡ q) ⊎ (q < A)) = omega in
+  elim cases [
+    | inl lt ↦ grind (lt, mul-step A q D lt, lo, hi, pos, nz, mul-le-mul_right {m = 1} {n = A} D)
+    | inr more ↦ elim more [
+        | inl same ↦ grind (same, lo, hi, pos, nz)
+        | inr gt ↦ grind (gt, mul-step q A D gt, lo, hi, pos, nz, mul-le-mul_right {m = 1} {n = A} D)
+      ]
+  ]
+
+-- ±N / D < ±A exactly when ±q < ±A, or ±A = ±q and N / D < q.
+pub core-gt : (a s : Bool) (A q N D : ℕ) → 0 < D → q * D ≤ N → N < q * D + D → (a ≡ true → 0 < A)
+  → below s N a (A * D) ≡ cond (below s q a A) true (cond (below a A s q) false (below s N s (q * D)))
+core-gt a s A q N D pos lo hi nz =
+  let cases : (A < q) ⊎ ((A ≡ q) ⊎ (q < A)) = omega in
+  elim cases [
+    | inl lt ↦ grind (lt, mul-step A q D lt, lo, hi, pos, nz, mul-le-mul_right {m = 1} {n = A} D, mul-le-mul_right {m = 1} {n = q} D)
+    | inr more ↦ elim more [
+        | inl same ↦ grind (same, lo, hi, pos, nz)
+        | inr gt ↦ grind (gt, mul-step q A D gt, lo, hi, pos, nz, mul-le-mul_right {m = 1} {n = A} D, mul-le-mul_right {m = 1} {n = q} D)
+      ]
+  ]
+
+-- ±A = ±N / D exactly when ±A = ±q and q = N / D.
+pub core-eq : (a s : Bool) (A q N D : ℕ) → 0 < D → q * D ≤ N → N < q * D + D → (a ≡ true → 0 < A)
+  → level a (A * D) s N ≡ (level a A s q && level s (q * D) s N)
+core-eq a s A q N D pos lo hi nz =
+  let cases : (A < q) ⊎ ((A ≡ q) ⊎ (q < A)) = omega in
+  elim cases [
+    | inl lt ↦ grind (lt, mul-step A q D lt, lo, hi, pos, nz, mul-le-mul_right {m = 1} {n = A} D)
+    | inr more ↦ elim more [
+        | inl same ↦ grind (same, lo, hi, pos, nz)
+        | inr gt ↦ grind (gt, mul-step q A D gt, lo, hi, pos, nz, mul-le-mul_right {m = 1} {n = A} D)
+      ]
+  ]
+
+-- ---- Integers as a sign and a magnitude
+
+abbrev pub signed_of : Bool → ℕ → ℤ
+signed_of s n = cond s (neg_ℤ (zpos n)) (zpos n)
+
+-- An Int64 word's value is its sign and magnitude.
+pub signed-word : (w : ℕ) → w < 2 ^ 64 → signed w ≡ signed_of (int_neg w) (int_mag w)
+signed-word w small = grind (small, pow-add 2 63 1)
+
+pub ltb-signed : (a s : Bool) (A q : ℕ) → ltb_ℤ (signed_of a A) (signed_of s q) ≡ below a A s q
+ltb-signed false false A q = grind
+ltb-signed false true A zero = grind
+ltb-signed false true A (suc q) = grind
+ltb-signed true false zero q = grind
+ltb-signed true false (suc A) q = grind
+ltb-signed true true zero zero = grind
+ltb-signed true true zero (suc q) = grind
+ltb-signed true true (suc A) zero = grind
+ltb-signed true true (suc A) (suc q) = grind
+
+pub eqb-signed : (a s : Bool) (A q : ℕ) → eqb_ℤ (signed_of a A) (signed_of s q) ≡ level a A s q
+eqb-signed false false A q = grind
+eqb-signed false true A zero = grind
+eqb-signed false true A (suc q) = grind
+eqb-signed true false zero q = grind
+eqb-signed true false (suc A) q = grind
+eqb-signed true true zero zero = grind
+eqb-signed true true zero (suc q) = grind
+eqb-signed true true (suc A) zero = grind
+eqb-signed true true (suc A) (suc q) = grind
+
+-- ---- `of_int` of `x` cut toward zero is exact
+
+pub of_int-signed : (s : Bool) (q : ℕ) → of_int binary64 (signed_of s q) ≡ round binary64 (s && ltb 0 q) q 1
+of_int-signed false q = refl
+of_int-signed true zero = refl
+of_int-signed true (suc q) = grind
+
+pub round-scaled : (s : Bool) (m k : ℕ) → m < 2 ^ 53 → m * 2 ^ k < 2 ^ 1024
+  → HasValue (round binary64 s (m * 2 ^ k) 1) s (m * 2 ^ k) 1
+round-scaled s m k short small =
+  let big = mul-step (m * 2 ^ k) (2 ^ 1024) (2 ^ 1074) small in
+  round_exact binary64 s (m * 2 ^ k) 1 m (k + 1074) (omega only) short
+    (grind (big, pow-add 2 k 1074, pow-add 2 1074 1024, pow_pos 1074))
+    (grind (pow-add 2 k 1074))
+
+-- The whole part of a float of binary64, as an `of_int`, has its value.
+pub trunc-value : (s : Bool) (m : ℕ) (e : ℤ) → fits binary64 (fin s m e) ≡ true
+  → HasValue (round binary64 (s && ltb 0 (m * up e / down e)) (m * up e / down e) 1) (s && ltb 0 (m * up e / down e)) (m * up e / down e) 1
+unfolding fits
+trunc-value s zero e ok = grind (round_whole binary64 (s && ltb 0 0) 0 (omega only))
+trunc-value s (suc m) (zpos k) ok =
+  let short : suc m < 2 ^ 53 = grind (ok) in
+  let small : suc m * 2 ^ k < 2 ^ 1024 = grind (ok) in
+  grind (round-scaled (s && ltb 0 (suc m * 2 ^ k)) (suc m) k short small)
+trunc-value s (suc m) (negsuc k) ok =
+  let short : suc m < 2 ^ 53 = grind (ok) in
+  let q-le : suc m / 2 ^ suc k ≤ suc m = grind (pow_pos (suc k)) in
+  grind (round_whole binary64 (s && ltb 0 (suc m / 2 ^ suc k)) (suc m / 2 ^ suc k) (omega only (short, q-le)))
+
+-- ---- `x`, finite: its value N / D, and its whole part q
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+-- The sign of a zero doesn't matter to `below` or `level`.
+pub below-zero : (s s' t : Bool) (q D b : ℕ) → (q ≡ 0 ⊎ s' ≡ s) → below s' (q * D) t b ≡ below s (q * D) t b
+below-zero s s' t q D b h = elim h [ | inl z ↦ grind (z) | inr same ↦ grind (same) ]
+
+pub level-zero : (s s' t : Bool) (q D b : ℕ) → (q ≡ 0 ⊎ s' ≡ s) → level s' (q * D) t b ≡ level s (q * D) t b
+level-zero s s' t q D b h = elim h [ | inl z ↦ grind (z) | inr same ↦ grind (same) ]
+
+pub signed-zero : (s : Bool) (q : ℕ) → q ≡ 0 ⊎ (s && ltb 0 q) ≡ s
+signed-zero s zero = inl refl
+signed-zero false (suc q) = inr refl
+signed-zero true (suc q) = inr (grind)
+
+-- The whole part: q * D ≤ N < q * D + D.
+pub whole-part : (N D : ℕ) → 0 < D → (N / D * D ≤ N) × (N < N / D * D + D)
+whole-part N D pos = grind (pos)
+
+-- Below 2^63 times D, the whole part is below 2^63 (and at most, at most).
+pub whole-below : (q N D B : ℕ) → q * D ≤ N → N < B * D → q < B
+whole-below q N D B lo hi =
+  elim (bool-cases (ltb q B)) [
+    | inl y ↦ grind (y)
+    | inr n ↦ absurd (grind (n, lo, hi, mul-le-mul_right {m = B} {n = q} D (grind (n))))
+  ]
+
+pub whole-atmost : (q N D B : ℕ) → 0 < D → q * D ≤ N → N ≤ B * D → q ≤ B
+whole-atmost q N D B pos lo hi =
+  elim (bool-cases (leb q B)) [
+    | inl y ↦ grind (y)
+    | inr n ↦ absurd (grind (n, lo, hi, mul-step B q D (grind (n))))
+  ]
+
+-- ---- `i < x`
+
+-- In range, -2^63 ≤ x < 2^63, the algorithm decides by the whole part.
+pub lt-in-range : (w : ℕ) (s : Bool) (m : ℕ) (e : ℤ) → w < 2 ^ 64 → fits binary64 (fin s m e) ≡ true
+  → le two63 (fin s m e) ≡ false → lt (fin s m e) minus_two63 ≡ false
+  → int_lt_float w (fin s m e) ≡ lt (exact_int w) (fin s m e)
+lt-in-range w s m e small ok above below-min =
+  let N = m * up e in
+  let D = down e in
+  let q = N / D in
+  let a = int_neg w in
+  let A = int_mag w in
+  let pos = down_pos e in
+  let wp = whole-part N D pos in
+  let le2 = lt-value two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let eq2 = eq-value two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let ltm = lt-value-r minus_two63 true (2 ^ 63) 1 minus_two63-value (omega only) s m e in
+  let r1 : s ≡ false → N < 2 ^ 63 * D = λ sf. grind (sf, above, le2, eq2) in
+  let r2 : s ≡ true → N ≤ 2 ^ 63 * D = λ st. grind (st, below-min, ltm) in
+  let t-is : float_as_signed 64 (fin s m e) ≡ signed_of s q =
+    elim (bool-cases s) [
+      | inl st ↦ grind (st, whole-atmost q N D (2 ^ 63) pos wp.0 (r2 st))
+      | inr sf ↦ grind (sf, whole-below q N D (2 ^ 63) wp.0 (r1 sf))
+    ] in
+  let i-is = signed-word w small in
+  let tv = lt-value (round binary64 (s && ltb 0 q) q 1) (s && ltb 0 q) q 1 (trunc-value s m e ok) (omega only) s m e in
+  let trunc : lt (of_int binary64 (float_as_signed 64 (fin s m e))) (fin s m e) ≡ below s (q * D) s N =
+    grind (t-is, of_int-signed s q, tv, below-zero s (s && ltb 0 q) s q D N (signed-zero s q)) in
+  let nz : a ≡ true → 0 < A = λ an. grind (an, small) in
+  let ex = lt-value (exact_int w) a A 1 (refl, grind) (omega only) s m e in
+  grind (above, below-min, t-is, i-is, ltb-signed a s A q, eqb-signed a s A q, trunc, ex,
+    core-lt a s A q N D pos wp.0 wp.1 nz)
+
+-- ---- `x < i`
+
+pub below-zero-r : (s s' t : Bool) (q D b : ℕ) → (q ≡ 0 ⊎ s' ≡ s) → below t b s' (q * D) ≡ below t b s (q * D)
+below-zero-r s s' t q D b h = elim h [ | inl z ↦ grind (z) | inr same ↦ grind (same) ]
+
+pub gt-in-range : (w : ℕ) (s : Bool) (m : ℕ) (e : ℤ) → w < 2 ^ 64 → fits binary64 (fin s m e) ≡ true
+  → le two63 (fin s m e) ≡ false → lt (fin s m e) minus_two63 ≡ false
+  → float_lt_int (fin s m e) w ≡ lt (fin s m e) (exact_int w)
+gt-in-range w s m e small ok above below-min =
+  let N = m * up e in
+  let D = down e in
+  let q = N / D in
+  let a = int_neg w in
+  let A = int_mag w in
+  let pos = down_pos e in
+  let wp = whole-part N D pos in
+  let le2 = lt-value two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let eq2 = eq-value two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let ltm = lt-value-r minus_two63 true (2 ^ 63) 1 minus_two63-value (omega only) s m e in
+  let r1 : s ≡ false → N < 2 ^ 63 * D = λ sf. grind (sf, above, le2, eq2) in
+  let r2 : s ≡ true → N ≤ 2 ^ 63 * D = λ st. grind (st, below-min, ltm) in
+  let t-is : float_as_signed 64 (fin s m e) ≡ signed_of s q =
+    elim (bool-cases s) [
+      | inl st ↦ grind (st, whole-atmost q N D (2 ^ 63) pos wp.0 (r2 st))
+      | inr sf ↦ grind (sf, whole-below q N D (2 ^ 63) wp.0 (r1 sf))
+    ] in
+  let i-is = signed-word w small in
+  let tv = lt-value-r (round binary64 (s && ltb 0 q) q 1) (s && ltb 0 q) q 1 (trunc-value s m e ok) (omega only) s m e in
+  let trunc : lt (fin s m e) (of_int binary64 (float_as_signed 64 (fin s m e))) ≡ below s N s (q * D) =
+    grind (t-is, of_int-signed s q, tv, below-zero-r s (s && ltb 0 q) s q D N (signed-zero s q)) in
+  let nz : a ≡ true → 0 < A = λ an. grind (an, small) in
+  let ex = lt-value-r (exact_int w) a A 1 (refl, grind) (omega only) s m e in
+  grind (above, below-min, t-is, i-is, ltb-signed a s A q, eqb-signed a s A q, trunc, ex,
+    core-gt a s A q N D pos wp.0 wp.1 nz)
+
+-- ---- `i == x`
+
+pub eq-in-range : (w : ℕ) (s : Bool) (m : ℕ) (e : ℤ) → w < 2 ^ 64 → fits binary64 (fin s m e) ≡ true
+  → le minus_two63 (fin s m e) ≡ true → lt (fin s m e) two63 ≡ true
+  → int_eq_float w (fin s m e) ≡ eq (exact_int w) (fin s m e)
+eq-in-range w s m e small ok above-min below-top =
+  let N = m * up e in
+  let D = down e in
+  let q = N / D in
+  let a = int_neg w in
+  let A = int_mag w in
+  let pos = down_pos e in
+  let wp = whole-part N D pos in
+  let ltt = lt-value-r two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let ltm = lt-value minus_two63 true (2 ^ 63) 1 minus_two63-value (omega only) s m e in
+  let eqm = eq-value minus_two63 true (2 ^ 63) 1 minus_two63-value (omega only) s m e in
+  let r1 : s ≡ false → N < 2 ^ 63 * D = λ sf. grind (sf, below-top, ltt) in
+  let r2 : s ≡ true → N ≤ 2 ^ 63 * D = λ st. grind (st, above-min, ltm, eqm) in
+  let t-is : float_as_signed 64 (fin s m e) ≡ signed_of s q =
+    elim (bool-cases s) [
+      | inl st ↦ grind (st, whole-atmost q N D (2 ^ 63) pos wp.0 (r2 st))
+      | inr sf ↦ grind (sf, whole-below q N D (2 ^ 63) wp.0 (r1 sf))
+    ] in
+  let i-is = signed-word w small in
+  let tv = eq-value (round binary64 (s && ltb 0 q) q 1) (s && ltb 0 q) q 1 (trunc-value s m e ok) (omega only) s m e in
+  let trunc : eq (of_int binary64 (float_as_signed 64 (fin s m e))) (fin s m e) ≡ level s (q * D) s N =
+    grind (t-is, of_int-signed s q, tv, level-zero s (s && ltb 0 q) s q D N (signed-zero s q)) in
+  let nz : a ≡ true → 0 < A = λ an. grind (an, small) in
+  let ex = eq-value (exact_int w) a A 1 (refl, grind) (omega only) s m e in
+  grind (above-min, below-top, t-is, i-is, ltb-signed a s A q, eqb-signed a s A q, trunc, ex,
+    core-eq a s A q N D pos wp.0 wp.1 nz)
+
+-- ---- The whole statements: every x of binary64
+
+pub inf-sides : (y : Float) (sy : Bool) (a c : ℕ) → HasValue y sy a c → (s : Bool)
+  → (lt y (inf s) ≡ not s) × (lt (inf s) y ≡ s) × (eq y (inf s) ≡ false) × (eq (inf s) y ≡ false)
+inf-sides (nan _ _ _) sy a c hv s = absurd hv
+inf-sides (inf _) sy a c hv s = absurd hv
+inf-sides (fin t m e) sy a c hv s = (grind, grind, grind, grind)
+
+pub mag-bounds : (w : ℕ) → w < 2 ^ 64
+  → (int_neg w ≡ false → int_mag w < 2 ^ 63) × (int_neg w ≡ true → int_mag w ≤ 2 ^ 63) × (int_neg w ≡ true → 0 < int_mag w)
+mag-bounds w small = (λ n. grind (n), λ n. grind (n, small, pow-add 2 63 1), λ n. grind (n, small))
+
+pub exact-value : (w : ℕ) → HasValue (exact_int w) (int_neg w) (int_mag w) 1
+exact-value w = (refl, grind)
+
+-- `i < x`, exactly, for every x of binary64.
+pub int_lt_float-exact : (w : ℕ) (x : Float) → w < 2 ^ 64 → fits binary64 x ≡ true
+  → int_lt_float w x ≡ lt (exact_int w) x
+int_lt_float-exact w (nan a b c) small ok = refl
+int_lt_float-exact w (inf s) small ok =
+  let t = inf-sides two63 false (2 ^ 63) 1 two63-value s in
+  let mn = inf-sides minus_two63 true (2 ^ 63) 1 minus_two63-value s in
+  let ex = inf-sides (exact_int w) (int_neg w) (int_mag w) 1 (exact-value w) s in
+  grind (t.0, t.2, mn.1, ex.0)
+int_lt_float-exact w (fin s m e) small ok =
+  let N = m * up e in
+  let D = down e in
+  let A = int_mag w in
+  let b = mag-bounds w small in
+  let le2 = lt-value two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let eq2 = eq-value two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let ltm = lt-value-r minus_two63 true (2 ^ 63) 1 minus_two63-value (omega only) s m e in
+  let ex = lt-value (exact_int w) (int_neg w) A 1 (exact-value w) (omega only) s m e in
+  let pos = down_pos e in
+  let big = mul-le-mul_right {m = 1} {n = 2 ^ 63} D (grind (pow_pos 63)) in
+  elim (bool-cases (le two63 (fin s m e))) [
+    | inl above ↦
+        let lo : A * D + D ≤ 2 ^ 63 * D ⊎ int_neg w ≡ true =
+          elim (bool-cases (int_neg w)) [ | inl n ↦ inr n | inr p ↦ inl (mul-step A (2 ^ 63) D (b.0 p)) ] in
+        grind (above, le2, eq2, ex, lo, big, pos, b.2)
+    | inr above ↦ elim (bool-cases (lt (fin s m e) minus_two63)) [
+        | inl under ↦ grind (above, under, ltm, ex, mul-le-mul_right {m = A} {n = 2 ^ 63} D, b.1)
+        | inr under ↦ lt-in-range w s m e small ok above under
+      ]
+  ]
+
+-- `x < i`, exactly, for every x of binary64.
+pub float_lt_int-exact : (w : ℕ) (x : Float) → w < 2 ^ 64 → fits binary64 x ≡ true
+  → float_lt_int x w ≡ lt x (exact_int w)
+float_lt_int-exact w (nan a b c) small ok = refl
+float_lt_int-exact w (inf s) small ok =
+  let t = inf-sides two63 false (2 ^ 63) 1 two63-value s in
+  let mn = inf-sides minus_two63 true (2 ^ 63) 1 minus_two63-value s in
+  let ex = inf-sides (exact_int w) (int_neg w) (int_mag w) 1 (exact-value w) s in
+  grind (t.0, t.2, mn.1, ex.1)
+float_lt_int-exact w (fin s m e) small ok =
+  let N = m * up e in
+  let D = down e in
+  let A = int_mag w in
+  let b = mag-bounds w small in
+  let le2 = lt-value two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let eq2 = eq-value two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let ltm = lt-value-r minus_two63 true (2 ^ 63) 1 minus_two63-value (omega only) s m e in
+  let ex = lt-value-r (exact_int w) (int_neg w) A 1 (exact-value w) (omega only) s m e in
+  let pos = down_pos e in
+  elim (bool-cases (le two63 (fin s m e))) [
+    | inl above ↦
+        let lo : A * D + D ≤ 2 ^ 63 * D ⊎ int_neg w ≡ true =
+          elim (bool-cases (int_neg w)) [ | inl n ↦ inr n | inr p ↦ inl (mul-step A (2 ^ 63) D (b.0 p)) ] in
+        grind (above, le2, eq2, ex, lo, pos)
+    | inr above ↦ elim (bool-cases (lt (fin s m e) minus_two63)) [
+        | inl under ↦ grind (above, under, ltm, ex, mul-le-mul_right {m = A} {n = 2 ^ 63} D, b.1, pos)
+        | inr under ↦ gt-in-range w s m e small ok above under
+      ]
+  ]
+
+-- `i == x`, exactly, for every x of binary64.
+pub int_eq_float-exact : (w : ℕ) (x : Float) → w < 2 ^ 64 → fits binary64 x ≡ true
+  → int_eq_float w x ≡ eq (exact_int w) x
+int_eq_float-exact w (nan a b c) small ok = refl
+int_eq_float-exact w (inf s) small ok =
+  let t = inf-sides two63 false (2 ^ 63) 1 two63-value s in
+  let mn = inf-sides minus_two63 true (2 ^ 63) 1 minus_two63-value s in
+  let ex = inf-sides (exact_int w) (int_neg w) (int_mag w) 1 (exact-value w) s in
+  grind (t.1, mn.0, mn.2, ex.2)
+int_eq_float-exact w (fin s m e) small ok =
+  let N = m * up e in
+  let D = down e in
+  let A = int_mag w in
+  let b = mag-bounds w small in
+  let ltt = lt-value-r two63 false (2 ^ 63) 1 two63-value (omega only) s m e in
+  let ltm = lt-value minus_two63 true (2 ^ 63) 1 minus_two63-value (omega only) s m e in
+  let eqm = eq-value minus_two63 true (2 ^ 63) 1 minus_two63-value (omega only) s m e in
+  let ex = eq-value (exact_int w) (int_neg w) A 1 (exact-value w) (omega only) s m e in
+  let pos = down_pos e in
+  elim (bool-cases (le minus_two63 (fin s m e))) [
+    | inr low ↦ grind (low, ltm, eqm, ex, mul-le-mul_right {m = A} {n = 2 ^ 63} D, b.1, b.2, pos)
+    | inl low ↦ elim (bool-cases (lt (fin s m e) two63)) [
+        | inr high ↦
+            let lo : A * D + D ≤ 2 ^ 63 * D ⊎ int_neg w ≡ true =
+              elim (bool-cases (int_neg w)) [ | inl n ↦ inr n | inr p ↦ inl (mul-step A (2 ^ 63) D (b.0 p)) ] in
+            grind (high, ltt, ex, lo, pos, b.2, mul-le-mul_right {m = 1} {n = A} D)
+        | inl high ↦ eq-in-range w s m e small ok low high
+      ]
+  ]
