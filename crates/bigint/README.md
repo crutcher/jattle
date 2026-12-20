@@ -34,8 +34,9 @@ operation's contract is the mathematical function.
 | `to_u64`, `to_u128` | `specs.unsigned_within hi self`: `Some n` for `pos n` below `hi`, and `None` for a negative or larger integer |
 | `to_text(base)` | Julia's `string(x; base)`, bases 2 to 62: a `-` for a negative integer, then `Nat::to_text`'s digits. Its contract is that reading it back gives `self` (`specs.read_signed base result ≡ Some self`). |
 | `from_text(text, base)` | `specs.read_signed base text`: what Julia's `parse(BigInt, text; base)` reads, a `-` or `+` or neither, then one digit or more; `None` for anything else |
+| `to_f64` | `of_int binary64 self` (RattleIeee): Julia's `Float64(x)`, nearest with ties to even, and `±Inf` past the largest float. Built by `Nat::to_f64_bits` on the magnitude. |
 
-The rest of the survey in docs/design/numbers.md is to come: conversions to and from `Float64`.
+From `Float64` back (`BigInt(x)` for an integral `x`, `trunc` and the rest) is still to come (#197).
 
 ## Representation
 

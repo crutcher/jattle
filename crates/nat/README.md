@@ -58,6 +58,13 @@ Every function is total and proved. A `requires` is the only way an operation ca
   (`specs.of_digits`, `specs.AllBelow`, `specs.Leading`; 0 has none), and `from_digits(digits, base)`.
   `Show` writes `to_text(10)`.
 
+- **Floats:** `to_f64()` is `of_int binary64 (pos self)`, RattleIeee's IEEE rounding of the integer:
+  Julia's `Float64(n)`, nearest with ties to even, and `Inf` past the largest float.
+  `to_f64_bits(negative)` gives the bit pattern with a sign, which `BigInt` uses; its contract is
+  `of_bits binary64 result ≡ round binary64 negative self 1`. `proofs/Ieee.antt` holds the proof:
+  RattleIeee's `round` of an integer is `round_to`'s `NearestEven` quotient, and each of the four
+  cases (zero, fewer than 53 bits, more, and past the largest float) builds that float's pattern.
+
 - **Rounding:** `round_to(p, mode)` keeps the top `p` bits under a `Rounding` mode (`ToZero`,
   `AwayFromZero`, `NearestEven`, `NearestAway`): it returns `(m, s, exact)` with `m * 2^s` the rounded
   value (`specs.round_value`), `m < 2^p`, and `exact` when nothing was lost. It is what a float of `p`
@@ -80,6 +87,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 | `Bits.antt` | Limbs as bits: a limb of a value, logic on limbs, counting ones |
 | `Digits.antt` | Digit lists and their values |
 | `Round.antt` | Rounding: `log2-unique`, `round-core`, and the cases that carry into a new bit |
+| `Ieee.antt` | IEEE's rounding (RattleIeee, with RattleSep's `size` lemmas) in `nat`'s terms: `round-int`, `odd-same`, `of_bits-normal`, and the four cases of `to_f64_bits` |
 | `Invariants.antt` | Each loop's invariant |
 | `Impls.antt` | The comparison traits' laws |
 | `Lib.antt` | The answers to the goals the default tactic leaves |
