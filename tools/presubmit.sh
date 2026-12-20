@@ -159,6 +159,14 @@ if [ $build = yes ]; then
   bazel test //...
 fi
 
+step "jattle runs a long file (#310)"
+# A file's top level is one node, and the interpreter recurses along its arguments: 300,000 statements
+# need jattle's own deep stack.
+long=$(mktemp --suffix=.jl)
+python3 -c 'import sys; open(sys.argv[1], "w").write("x = 1\n" * 300000 + "println(x + 1)\n")' "$long"
+[ "$(bazel-bin/crates/cli/jattle/jattle "$long")" = "2" ] || fail "jattle doesn't run 300,000 statements"
+rm -f "$long"
+
 step "The tools' own tests pass"
 python3 -m unittest discover -s tools -p '*_test.py' 2>&1 | tail -3
 python3 -m unittest discover -s tools -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"

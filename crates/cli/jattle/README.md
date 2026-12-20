@@ -30,4 +30,8 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
   `run`'s; that this file writes those bytes and no others is by reading its 80 lines, not yet a
   proof: `main` is `#[unconfined]`, because `std::fs::read` is. #313 tracks the proof of its
   writes.
+- **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is
+  one node, so `main` runs `interpret` on a thread with a 1 GiB stack (`thread::join_with_stack`),
+  reserved, not used until needed (#310). 2,000,000 statements run (in 31 s, with 2 GiB of memory);
+  presubmit runs 300,000. The stack is outside every theorem (SPEC.md).
 - **Tested:** by the conformance programs (#292), against `julia`'s output and exit code.
