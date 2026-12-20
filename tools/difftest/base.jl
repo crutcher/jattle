@@ -22,6 +22,7 @@ const OPS = Dict(
         string(d) * " " * string(e)
     end,
     "printi" => (a, b) -> bytes2hex(codeunits(string(i64(a)))),
+    "printf" => (a, b) -> bytes2hex(codeunits(string(f64(a)))),
     "printb" => (a, b) -> bytes2hex(codeunits(string(a != 0))),
     "printn" => (a, b) -> bytes2hex(codeunits(string(nothing))),
     "iltf" => (a, b) -> i64(a) < f64(b),
