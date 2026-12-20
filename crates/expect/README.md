@@ -60,6 +60,17 @@ Each returns or ensures `M-Matcher.spec m actual`, so `if expect_that!(..) { .. 
 | `not(m)` | what `m` doesn't | `not` of `m`'s |
 | `all_of![a, b, ..]` | what each of them matches | `all_hold [a, b, ..]`: `a x && b x && ..` |
 | `any_of![a, b, ..]` | what one of them matches | `any_holds [a, b, ..]`: `a x \|\| b x \|\| ..` |
+| `is_empty()` | a container with no elements | `is_nil items` |
+| `has_len(m)` | a container whose length `m` matches | `m (length items)` |
+| `contains(m)` | a container with an element that `m` matches | `any_item m items` |
+| `each(m)` | a container whose every element `m` matches (an empty one too) | `all_items m items` |
+| `elements_are![a, b, ..]` | a container of as many elements, matched in order | `pairwise [a, b, ..] items` |
+| `unordered_elements_are![a, b, ..]` | a container of as many elements, matched in some order, one each | `pairs_up [a, b, ..] items` |
+| `starts_with(p)` | a list that begins with the slice `p` | core's `starts_with eq items p` |
+| `ends_with(p)` | a list that ends with `p` | core's `ends_with eq items p` |
+| `contains_substring(p)` | a list with `p` as a run of its elements | `has_infix eq items p` |
+
+A container is any `Seq`: a `Vec<T>`, a `&[T]`, a `String` or a `&str`, whose `items` are its elements (a string's are its bytes). The text matchers take any list whose elements have `PartialEq`, so `contains_substring(&[8, 9])` matches `vec![7, 8, 9]`. The pattern is written as bytes: `starts_with(b"fn")`, or `"ción".as_bytes()`.
 
 ## In a property of `check`
 
@@ -91,7 +102,10 @@ crates/expect/src/tests.rt:341: verify_that!(sum.wrapping_sub(b), eq(a))
 | `compare` | The comparisons: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `anything`. |
 | `matcher` | The `Matcher` trait. |
 | `combine` | The combinators: `not`, `all_of!`, `any_of!`. |
+| `contain` | The container matchers: `is_empty`, `has_len`, `contains`, `each`, `elements_are!`, `unordered_elements_are!`. |
+| `text` | The text matchers: `starts_with`, `ends_with`, `contains_substring`. |
 | `list` | Internal: the list of matchers that `all_of!` and the container matchers hold. |
+| `seq` | Internal mechanics, but public: `Seq`, the elements of a container as a slice. |
 | `show` | `Show`, which prints a value into a failure. Internal mechanics, but public, since users implement it. |
 | `run` | Internal: what the three checks and `note!` call, and the one function that writes a failure. |
 
@@ -138,3 +152,5 @@ impl Matcher<u64> for Even {
 - **`eq(x)` needs `PartialEq` and `Show` on the value's type.** For a type with an equality of its own, such as a method `equal`, write a small matcher.
 - **`check`'s generators aren't total,** so in a `#![total]` crate a property's `holds` is `#[partial]`.
 - **`all_of!` and `any_of!` stop at the first part that decides,** as `&&` and `||` do. A part after it isn't run.
+- **`unordered_elements_are!` searches with backtracking.** Its worst case grows fast with the lists' lengths, so keep its lists short, or sort the values and use `elements_are!`.
+- **A text matcher's pattern prints as bytes** (`b"fn"`), even when the value is a `&str`.

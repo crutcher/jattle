@@ -1,7 +1,10 @@
 //! The tests of the matchers: what they match, what a proof learns from them, and the text of a
 //! failure.
 
-use crate::{anything, eq, ge, gt, le, lt, ne, not, Matcher, Recorder, Show, Text};
+use crate::{
+    anything, contains, contains_substring, each, ends_with, eq, ge, gt, has_len, is_empty, le, lt, ne, not,
+    starts_with, Matcher, Recorder, Show, Text,
+};
 use check::{check, falsify, word, Choices, Config, Property};
 
 /// Checks that `text` says `expected`. A failure shows both.
@@ -431,4 +434,155 @@ fn a_users_matcher_works_like_the_library_s() -> u8
     expected.push(b"verify_that!(x, Even)\n  Expected: is even\n    Actual: 3,\n      which is odd");
     says(&mut recorder, &why, &expected);
     recorder.finish()
+}
+
+// ---- Containers and text
+
+fn learns_len(v: &Vec<u64>) {
+    if has_len(eq(3)).matches(v) {
+        prove! { length v.now ≡ 3 };
+    }
+    if is_empty().matches(v) {
+        prove! { length v.now ≡ 0 };
+    }
+}
+
+fn learns_elements(v: &Vec<u64>) {
+    if elements_are![eq(1), gt(5)].matches(v) {
+        prove! { length v.now ≡ 2 };
+    }
+}
+
+#[test]
+fn proofs_see_through_containers() {
+    learns_len(&vec![1, 2, 3]);
+    learns_elements(&vec![1, 7]);
+}
+
+#[test]
+#[partial]
+fn matches_containers() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let v: Vec<u64> = vec![1, 2, 3];
+    let none: Vec<u64> = Vec::new();
+    let s: &[u64] = &[4, 5];
+    expect_that!(&mut r, is_empty().matches(&none) && !is_empty().matches(&v), eq(true));
+    expect_that!(&mut r, has_len(eq(3)).matches(&v) && has_len(lt(3)).matches(&s), eq(true));
+    expect_that!(&mut r, contains(eq(2)).matches(&v) && !contains(eq(9)).matches(&v), eq(true));
+    expect_that!(&mut r, !contains(anything()).matches(&none), eq(true));
+    expect_that!(&mut r, each(lt(4)).matches(&v) && !each(lt(3)).matches(&v) && each(eq(9)).matches(&none), eq(true));
+    expect_that!(&mut r, elements_are![eq(1), eq(2), eq(3)].matches(&v), eq(true));
+    expect_that!(&mut r, elements_are![eq(1), eq(2)].matches(&v), eq(false));
+    expect_that!(&mut r, elements_are![eq(1), eq(2), eq(3), eq(4)].matches(&v), eq(false));
+    expect_that!(&mut r, elements_are![].matches(&none), eq(true));
+    expect_that!(&mut r, elements_are![eq(4), ge(5)].matches(&s), eq(true));
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn matches_in_any_order() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let v: Vec<u64> = vec![1, 2, 3];
+    expect_that!(&mut r, v, unordered_elements_are![eq(3), eq(1), eq(2)]);
+    expect_that!(&mut r, unordered_elements_are![eq(3), eq(1)].matches(&v), eq(false));
+    expect_that!(&mut r, unordered_elements_are![eq(3), eq(1), eq(2), eq(2)].matches(&v), eq(false));
+    let twice: Vec<u64> = vec![1, 1, 2];
+    expect_that!(&mut r, unordered_elements_are![eq(1), eq(2), eq(2)].matches(&twice), eq(false));
+    // Taking 1 for `ge(1)` first leaves 2 for `eq(1)`, so the search has to go back.
+    let pair: Vec<u64> = vec![1, 2];
+    expect_that!(&mut r, pair, unordered_elements_are![ge(1), eq(1)]);
+    let none: Vec<u64> = Vec::new();
+    expect_that!(&mut r, none, unordered_elements_are![]);
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn matches_text() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let bytes: &[u8] = b"hello, world";
+    let owned: Vec<u8> = vec![b'a', b'b', b'c'];
+    let text: &str = "función";
+    let string: String = String::from("xyz");
+    expect_that!(&mut r, bytes, all_of![starts_with(b"hello"), ends_with(b"world"), contains_substring(b", w")]);
+    expect_that!(&mut r, owned, all_of![starts_with(b"ab"), ends_with(b"c"), contains_substring(b"abc")]);
+    expect_that!(&mut r, text, all_of![starts_with(b"fun"), ends_with("ción".as_bytes()), contains_substring(b"nc")]);
+    expect_that!(&mut r, string, all_of![starts_with(b""), ends_with(b""), contains_substring(b"")]);
+    expect_that!(&mut r, starts_with(b"world").matches(&bytes), eq(false));
+    expect_that!(&mut r, ends_with(b"hello").matches(&bytes), eq(false));
+    expect_that!(&mut r, contains_substring(b"wor ld").matches(&bytes), eq(false));
+    expect_that!(&mut r, contains_substring(b"abcd").matches(&owned), eq(false));
+    let empty: &[u8] = b"";
+    expect_that!(&mut r, contains_substring(b"").matches(&empty) && !starts_with(b"a").matches(&empty), eq(true));
+    // Text matchers work on any list, by its elements' `PartialEq`.
+    let words: Vec<u64> = vec![7, 8, 9];
+    expect_that!(&mut r, words, contains_substring(&[8, 9]));
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn container_failures_point_at_the_element() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let mut why = Text::new();
+    let v: Vec<u64> = vec![1, 2, 3];
+    let a = line!(); verify_that!(&mut why, v, elements_are![eq(1), eq(5), gt(9)]);
+    let b = line!(); verify_that!(&mut why, v, elements_are![eq(1), eq(2)]);
+    let c = line!(); verify_that!(&mut why, v, each(lt(3)));
+    let d = line!(); verify_that!(&mut why, v, has_len(eq(2)));
+    let e = line!(); verify_that!(&mut why, v, is_empty());
+    let f = line!(); verify_that!(&mut why, v, contains(gt(5)));
+    let g = line!(); verify_that!(&mut why, v, unordered_elements_are![eq(1), eq(1), eq(3)]);
+    let mut expected = at(a);
+    expected.push(b"verify_that!(v, elements_are![eq(1), eq(5), gt(9)])\n  Expected: has 3 elements, which in order [0] is equal to 1, [1] is equal to 5, [2] is greater than 9\n    Actual: [1, 2, 3],\n      whose element [1] is 2, which isn't equal to 5\n");
+    expected.push_text(&at(b));
+    expected.push(b"verify_that!(v, elements_are![eq(1), eq(2)])\n  Expected: has 2 elements, which in order [0] is equal to 1, [1] is equal to 2\n    Actual: [1, 2, 3],\n      which has 3 elements\n");
+    expected.push_text(&at(c));
+    expected.push(b"verify_that!(v, each(lt(3)))\n  Expected: each element is less than 3\n    Actual: [1, 2, 3],\n      whose element [2] is 3, which isn't less than 3\n");
+    expected.push_text(&at(d));
+    expected.push(b"verify_that!(v, has_len(eq(2)))\n  Expected: has a length that is equal to 2\n    Actual: [1, 2, 3],\n      which has length 3, which isn't equal to 2\n");
+    expected.push_text(&at(e));
+    expected.push(b"verify_that!(v, is_empty())\n  Expected: is empty\n    Actual: [1, 2, 3],\n      which has 3 elements\n");
+    expected.push_text(&at(f));
+    expected.push(b"verify_that!(v, contains(gt(5)))\n  Expected: contains an element that is greater than 5\n    Actual: [1, 2, 3],\n      which contains no element that matches\n");
+    expected.push_text(&at(g));
+    expected.push(b"verify_that!(v, unordered_elements_are![eq(1), eq(1), eq(3)])\n  Expected: has 3 elements, which in some order [0] is equal to 1, [1] is equal to 1, [2] is equal to 3\n    Actual: [1, 2, 3],\n      whose elements can't each match a different matcher");
+    says(&mut r, &why, &expected);
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn text_failures_show_the_text() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let mut why = Text::new();
+    let name: &str = "lexer";
+    let bytes: &[u8] = b"a\tb";
+    let a = line!(); verify_that!(&mut why, name, starts_with(b"parse"));
+    let b = line!(); verify_that!(&mut why, bytes, not(contains_substring(b"\t")));
+    let c = line!(); verify_that!(&mut why, name, ends_with(b"lex"));
+    let mut expected = at(a);
+    expected.push(b"verify_that!(name, starts_with(b\"parse\"))\n  Expected: starts with b\"parse\"\n    Actual: \"lexer\",\n      which doesn't start with b\"parse\"\n");
+    expected.push_text(&at(b));
+    expected.push(b"verify_that!(bytes, not(contains_substring(b\"\\t\")))\n  Expected: doesn't contain b\"\\t\"\n    Actual: b\"a\\tb\",\n      which contains b\"\\t\"\n");
+    expected.push_text(&at(c));
+    expected.push(b"verify_that!(name, ends_with(b\"lex\"))\n  Expected: ends with b\"lex\"\n    Actual: \"lexer\",\n      which doesn't end with b\"lex\"");
+    says(&mut r, &why, &expected);
+    r.finish()
 }
