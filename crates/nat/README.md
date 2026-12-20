@@ -36,7 +36,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
   | `mul_small_add(f, t)` | `self * f + t`, for a word `f` and `t` |
   | `divrem(d)`, `divrem_small(d)` | `(self / d, self % d)`, which requires `0 < d` |
   | `gcd` | `gcd self other` |
-  | `isqrt` | the `r` with `r * r ≤ self < (r + 1) * (r + 1)` |
+  | `isqrt` | `specs.root self`: the `r` with `r * r ≤ self < (r + 1) * (r + 1)` |
 
 - **Bits**
 
@@ -95,7 +95,8 @@ Every function is total and proved. A `requires` is the only way an operation ca
 
 | File | What it proves |
 |---|---|
-| `Widths.antt` | `log2` and `width` fixed by their bounds (`log2-unique`, `width-of-bounds`, `width-bounds`), `width` as RattleIeee's `size` (`width-size`), `width-shift`, and `rounded-le` |
+| `Widths.antt` | `log2` and `width` fixed by their bounds (`log2-unique`, `width-of-bounds`, `width-bounds`), `width` as RattleIeee's `size` (`width-size`), `width-shift`, `rounded-le`; rounding off bits: `round_value-wide`, `round_value-same`, `round_value-shift` (rounding commutes with `× 2^j`), and the sticky lemmas for sums far apart (`sticky-same`, `sticky-same-sub`, `sum-width`, `sub-same-width`, `sum-not-power`, `sub-not-power`) |
+| `Roots.antt` | `specs.root`, the integer square root (by fuel, two bits a step): `root-bounds`, `root-unique`, `square-le` |
 | `Ieee.antt` | IEEE's rounding in `nat`'s terms: `round-int` (IEEE's `round` of an integer is `rounded NearestEven`'s quotient), `round-int-small`, and the four cases of an integer's float pattern (`float-zero`, `float-small`, `float-large`, `float-over`) |
 
 General facts about `ℕ`, bits, lists and binary64 go to [`facts`](../facts), not here. Search before proving
