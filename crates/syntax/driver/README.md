@@ -22,8 +22,7 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   - `reprchar t`, `reprinvalid t`: `messages::repr_char` and `messages::repr_invalid` of `t`.
   - `int t`: `literal::int_literal` of `t`, if it is one integer literal.
   - `scaled t`: `literal::scaled` of `t`, if it is one float literal.
-  - `validate t`: `t` lexed (`lexer::tokenize`), parsed (`parser::parse_all`) and validated
-    (`validate::validate_tokens`).
+  - `validate t`: `t` lexed, parsed and validated, by `validate::parse_validated`.
 - **Output:** one line for each operation, and `unknown` for an operation it doesn't know.
   - `float`: `none`, or the diagnostic as `warning MESSAGE` or `error MESSAGE`. `notfloat` when the
     text isn't one float literal.
