@@ -1,0 +1,535 @@
+//! Scope resolution (`specs/Scopes.antt`, #334): which binding each name of a top-level expression is,
+//! as Julia 1.13's `resolve-scopes` decides in a file, outside functions.
+
+use crate::{Core, Kind};
+use ast::Lit;
+use core::marker::Model;
+use lexer::scan::same;
+use syntax::tree::Head;
+
+ghost { use Rattle.lower.specs.Scopes as sc };
+ghost { from native.List use length };
+
+/// What a name is bound to in a frame (`sc.Bound`).
+#[derive(Clone, Copy)]
+pub enum Bound {
+    Local(usize),
+    Declared,
+    Implicit,
+}
+
+impl Model for Bound {
+    ghost Value = { sc.Bound };
+    ghost Local = { sc.local };
+    ghost Declared = { sc.declared };
+    ghost Implicit = { sc.implicit };
+}
+
+/// A block's frame (`sc.Frame`): whether it is the top scope, and its bindings.
+#[derive(Drop)]
+pub struct Frame {
+    pub top: bool,
+    pub binds: Vec<(Vec<u8>, Bound)>,
+}
+
+impl Model for Frame {
+    ghost Value = { sc.Frame };
+    ghost Frame = { λ top binds. record { top = top; binds = binds } };
+}
+
+/// A lowering error (`sc.Error`).
+#[derive(Drop)]
+pub enum Error {
+    /// `syntax: variable "x" declared both local and global`
+    Both(Vec<u8>),
+    /// ``syntax: `global x`: x is a local variable in its enclosing scope``
+    Enclosing(Vec<u8>),
+}
+
+impl Model for Error {
+    ghost Value = { sc.Error };
+    ghost Both = { sc.both };
+    ghost Enclosing = { sc.enclosing };
+}
+
+/// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
+#[derive(Drop)]
+pub struct State {
+    pub names: Vec<Vec<u8>>,
+    pub warns: Vec<Vec<u8>>,
+    pub err: Option<Error>,
+}
+
+impl Model for State {
+    ghost Value = { sc.State };
+    ghost State = { λ names warns err. record { names = names; warns = warns; err = err } };
+}
+
+/// What a block declares and assigns directly (`sc.Direct`).
+#[derive(Drop)]
+pub struct Direct {
+    pub assigned: Vec<Vec<u8>>,
+    pub locals: Vec<Vec<u8>>,
+    pub globals: Vec<Vec<u8>>,
+}
+
+impl Model for Direct {
+    ghost Value = { sc.Direct };
+    ghost Direct = { λ assigned locals globals. record { assigned = assigned; locals = locals; globals = globals } };
+}
+
+/// The resolved tree (`sc.Res`).
+#[derive(Drop)]
+#[total]
+pub enum Res {
+    Lit(Lit),
+    Quoted(Vec<u8>),
+    Head(Head),
+    Named(Vec<u8>),
+    Kw,
+    App(Box<(Res, Res)>),
+    Slot(usize),
+    Global(Vec<u8>),
+    SetSlot(usize, Box<Res>),
+    SetGlobal(Vec<u8>, Box<Res>),
+    Block(Vec<usize>, Box<Res>),
+    Init(usize, Box<(Res, Res)>),
+    Loop(Box<(Res, Res)>),
+    TakeSlot(usize),
+    TakeGlobal(Vec<u8>),
+    Seq(Box<(Res, Res)>),
+    Void,
+    Bad,
+}
+
+impl Model for Res {
+    ghost Value = { sc.Res };
+    ghost Lit = { sc.r_lit };
+    ghost Quoted = { sc.r_quoted };
+    ghost Head = { sc.r_head };
+    ghost Named = { sc.r_named };
+    ghost Kw = { sc.r_kw };
+    ghost App = { λ pair. sc.r_app pair.0 pair.1 };
+    ghost Slot = { sc.slot };
+    ghost Global = { sc.global };
+    ghost SetSlot = { sc.set_slot };
+    ghost SetGlobal = { sc.set_global };
+    ghost Block = { sc.block };
+    ghost Init = { λ k pair. sc.init k pair.0 pair.1 };
+    ghost Loop = { λ pair. sc.loop pair.0 pair.1 };
+    ghost TakeSlot = { sc.take_slot };
+    ghost TakeGlobal = { sc.take_global };
+    ghost Seq = { λ pair. sc.r_seq pair.0 pair.1 };
+    ghost Void = { sc.void };
+    ghost Bad = { sc.r_bad };
+}
+
+/// A name's bytes, copied.
+fn copy(x: &[u8]) -> Vec<u8>
+    ensures { result ≡ x.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    base::print::append(&mut out, x);
+    out
+}
+
+fn one(x: Vec<u8>) -> Vec<Vec<u8>>
+    ensures { result ≡ x ∷ [] }
+{
+    let mut v = Vec::new();
+    v.push(x);
+    v
+}
+
+// ---- Lookups
+
+/// A name's binding in a frame (`sc.in_frame`).
+fn in_frame(binds: &[(Vec<u8>, Bound)], x: &[u8]) -> Option<Bound>
+    ensures { result ≡ sc.in_frame binds.now x.now }
+{
+    for b in binds {
+        if same(&b.0, x) {
+            return Some(b.1);
+        }
+    }
+    None
+}
+
+/// The innermost binding (`sc.lookup`); `env` innermost first.
+fn lookup(env: &[Frame], x: &[u8]) -> Option<Bound>
+    ensures { result ≡ sc.lookup env.now x.now }
+{
+    for f in env {
+        match in_frame(&f.binds, x) {
+            Some(b) => return Some(b),
+            None => {}
+        }
+    }
+    None
+}
+
+fn outer(b: Bound, top: bool) -> Option<Bound>
+    ensures { result ≡ sc.outer b top }
+{
+    match b {
+        Bound::Local(k) => Some(Bound::Local(k)),
+        Bound::Declared => if top { None } else { Some(Bound::Declared) },
+        Bound::Implicit => None,
+    }
+}
+
+/// The binding an assignment finds (`sc.lookup_assign`).
+fn lookup_assign(env: &[Frame], x: &[u8]) -> Option<Bound>
+    ensures { result ≡ sc.lookup_assign env.now x.now }
+{
+    for f in env {
+        match in_frame(&f.binds, x) {
+            Some(b) => match outer(b, f.top) {
+                Some(o) => return Some(o),
+                None => {}
+            },
+            None => {}
+        }
+    }
+    None
+}
+
+/// Whether the warning sees a binding (`sc.lookup_warn`).
+fn lookup_warn(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.lookup_warn env.now x.now }
+{
+    for f in env {
+        match in_frame(&f.binds, x) {
+            Some(Bound::Implicit) => {}
+            Some(_) => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// Whether the top scope assigns the name (`sc.implicit_in`).
+fn implicit_in(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.implicit_in env.now x.now }
+{
+    for f in env {
+        match in_frame(&f.binds, x) {
+            Some(Bound::Implicit) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has(list: &[Vec<u8>], x: &[u8]) -> bool
+    ensures { result ≡ sc.has list.now x.now }
+{
+    for y in list {
+        if same(y, x) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- What a block declares and assigns
+
+fn none_direct() -> Direct
+    ensures { result ≡ sc.none_direct }
+{
+    Direct { assigned: Vec::new(), locals: Vec::new(), globals: Vec::new() }
+}
+
+fn join(a: Direct, b: Direct) -> Direct
+    ensures { result ≡ sc.join a b }
+{
+    let Direct { mut assigned, mut locals, globals: mut g1 } = a;
+    let Direct { assigned: mut a2, locals: mut l2, mut globals } = b;
+    assigned.append(&mut a2);
+    locals.append(&mut l2);
+    globals.append(&mut g1);
+    Direct { assigned, locals, globals }
+}
+
+/// What a core tree declares and assigns directly (`sc.direct`).
+fn direct(c: &Core) -> Direct
+    ensures { result ≡ sc.direct c.now }
+{
+    match c {
+        Core::App(p) => join(direct(&p.0), direct(&p.1)),
+        Core::Assign(x, v) => {
+            let mine = Direct { assigned: one(copy(x)), locals: Vec::new(), globals: Vec::new() };
+            join(mine, direct(v))
+        }
+        Core::DeclLocal(x) => Direct { assigned: Vec::new(), locals: one(copy(x)), globals: Vec::new() },
+        Core::NextElem(x) => Direct { assigned: one(copy(x)), locals: Vec::new(), globals: Vec::new() },
+        Core::DeclGlobal(x) => Direct { assigned: Vec::new(), locals: Vec::new(), globals: one(copy(x)) },
+        Core::Seq(p) => join(direct(&p.0), direct(&p.1)),
+        Core::LetIn(_, _, p) => direct(&p.0),
+        Core::LoopFor(p) => join(direct(&p.0), direct(&p.1)),
+        _ => none_direct(),
+    }
+}
+
+// ---- Opening a block
+
+/// A block being opened (`sc.Opening`).
+#[derive(Drop)]
+pub struct Opening {
+    pub binds: Vec<(Vec<u8>, Bound)>,
+    pub ids: Vec<usize>,
+    pub st: State,
+}
+
+impl Model for Opening {
+    ghost Value = { sc.Opening };
+    ghost Opening = { λ binds ids st. record { binds = binds; ids = ids; st = st } };
+}
+
+/// The first error stays (`sc.fail`).
+fn fail(st: &mut State, e: Error)
+    ensures { st.new ≡ sc.fail st.old e }
+{
+    match &st.err {
+        Some(_) => {}
+        None => {
+            st.err = Some(e);
+        }
+    }
+}
+
+/// Each local not yet in the frame, a new one (`sc.open_locals`).
+fn open_locals(xs: &[Vec<u8>], o: &mut Opening)
+    ensures { o.new ≡ sc.open_locals xs.now o.old }
+{
+    for x in xs {
+        match in_frame(&o.binds, x) {
+            Some(_) => {}
+            None => {
+                let k = o.st.names.len();
+                o.binds.push((copy(x), Bound::Local(k)));
+                o.ids.push(k);
+                o.st.names.push(copy(x));
+            }
+        }
+    }
+}
+
+/// Each declared global, with E1 and E2 (`sc.open_globals`).
+fn open_globals(env: &[Frame], gs: &[Vec<u8>], o: &mut Opening)
+    ensures { o.new ≡ sc.open_globals env.now gs.now o.old }
+{
+    for g in gs {
+        match in_frame(&o.binds, g) {
+            Some(Bound::Local(_)) => fail(&mut o.st, Error::Both(copy(g))),
+            Some(_) => {}
+            None => match lookup(env, g) {
+                Some(Bound::Local(_)) => {
+                    o.binds.push((copy(g), Bound::Declared));
+                    fail(&mut o.st, Error::Enclosing(copy(g)));
+                }
+                _ => o.binds.push((copy(g), Bound::Declared)),
+            },
+        }
+    }
+}
+
+/// Each name the block only assigns (`sc.open_assigned`).
+fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, neutral_ok: bool, xs: &[Vec<u8>], o: &mut Opening)
+    ensures { o.new ≡ sc.open_assigned known.now env.now top neutral_ok xs.now o.old }
+{
+    for a in xs {
+        match in_frame(&o.binds, a) {
+            Some(_) => {}
+            None => {
+                if top {
+                    o.binds.push((copy(a), Bound::Implicit));
+                } else {
+                    match lookup_assign(env, a) {
+                        Some(_) => {}
+                        None => {
+                            let exists = has(known, a) | implicit_in(env, a);
+                            if neutral_ok & exists & !lookup_warn(env, a) {
+                                o.st.warns.push(copy(a));
+                            }
+                            let k = o.st.names.len();
+                            o.binds.push((copy(a), Bound::Local(k)));
+                            o.ids.push(k);
+                            o.st.names.push(copy(a));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn def_names(def: &Option<Vec<u8>>) -> Vec<Vec<u8>>
+    ensures { result ≡ sc.def_names def.now }
+{
+    match def {
+        Some(x) => one(copy(x)),
+        None => Vec::new(),
+    }
+}
+
+fn def_ids(k: usize, def: &Option<Vec<u8>>) -> Vec<usize>
+    ensures { result ≡ sc.def_ids k def.now }
+{
+    let mut v = Vec::new();
+    match def {
+        Some(_) => v.push(k),
+        None => {}
+    }
+    v
+}
+
+fn def_binds(k: usize, def: Option<Vec<u8>>) -> Vec<(Vec<u8>, Bound)>
+    ensures { result ≡ sc.def_binds k def }
+{
+    let mut v = Vec::new();
+    match def {
+        Some(x) => v.push((x, Bound::Local(k))),
+        None => {}
+    }
+    v
+}
+
+/// A block's frame and its new locals' ids (`sc.open_block`): its own variable (`def`) gets the first
+/// id, but is found after its `local`s.
+fn open_block(
+    known: &[Vec<u8>],
+    env: &[Frame],
+    top: bool,
+    neutral_ok: bool,
+    def: Option<Vec<u8>>,
+    d: &Direct,
+    st: State,
+) -> (Frame, Vec<usize>, State)
+    ensures { result ≡ sc.open_block known.now env.now top neutral_ok def d.now st }
+{
+    let State { mut names, warns, err } = st;
+    let k = names.len();
+    let mut more = def_names(&def);
+    names.append(&mut more);
+    let ids = def_ids(k, &def);
+    let mut tail = def_binds(k, def);
+    let mut o = Opening { binds: Vec::new(), ids, st: State { names, warns, err } };
+    open_locals(&d.locals, &mut o);
+    o.binds.append(&mut tail);
+    open_globals(env, &d.globals, &mut o);
+    open_assigned(known, env, top, neutral_ok, &d.assigned, &mut o);
+    let Opening { binds, ids, st } = o;
+    (Frame { top, binds }, ids, st)
+}
+
+// ---- Resolving
+
+fn is_hard(k: Kind) -> bool
+    ensures { result ≡ sc.is_hard k }
+{
+    match k {
+        Kind::Hard => true,
+        Kind::Neutral => false,
+    }
+}
+
+/// A name read (`sc.read`).
+fn read(env: &[Frame], x: Vec<u8>) -> Res
+    ensures { result ≡ sc.read env.now x }
+{
+    match lookup(env, &x) {
+        Some(Bound::Local(k)) => Res::Slot(k),
+        _ => Res::Global(x),
+    }
+}
+
+/// A name assigned (`sc.write`).
+fn write(env: &[Frame], x: Vec<u8>, v: Res) -> Res
+    ensures { result ≡ sc.write env.now x v }
+{
+    match lookup(env, &x) {
+        Some(Bound::Local(k)) => Res::SetSlot(k, Box::new(v)),
+        _ => Res::SetGlobal(x, Box::new(v)),
+    }
+}
+
+/// A core tree resolved in the frames `env`, innermost first (`sc.res`). `env` is as it was after.
+fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> (Res, State)
+    ensures { result ≡ sc.res known.now env.old h c st }
+    ensures same { env.new ≡ env.old }
+{
+    match c {
+        Core::Lit(l) => (Res::Lit(l), st),
+        Core::Ref(x) => (read(env, x), st),
+        Core::Quoted(k) => (Res::Quoted(k), st),
+        Core::Head(g) => (Res::Head(g), st),
+        Core::Named(t) => (Res::Named(t), st),
+        Core::Kw => (Res::Kw, st),
+        Core::App(p) => {
+            let (f, a) = *p;
+            let (rf, st1) = res(known, env, h, f, st);
+            let (ra, st2) = res(known, env, h, a, st1);
+            (Res::App(Box::new((rf, ra))), st2)
+        }
+        Core::Assign(x, v) => {
+            let (rv, st1) = res(known, env, h, *v, st);
+            (write(env, x, rv), st1)
+        }
+        Core::DeclLocal(_) => (Res::Void, st),
+        Core::DeclGlobal(_) => (Res::Void, st),
+        Core::Seq(p) => {
+            let (a, b) = *p;
+            let (ra, st1) = res(known, env, h, a, st);
+            let (rb, st2) = res(known, env, h, b, st1);
+            (Res::Seq(Box::new((ra, rb))), st2)
+        }
+        Core::Scope(k, body) => {
+            let body = *body;
+            let hard = is_hard(k);
+            let d = direct(&body);
+            let (fr, ids, st1) = open_block(known, env, false, !hard & !h, None, &d, st);
+            env.insert(0, fr);
+            let (rb, st2) = res(known, env, h | hard, body, st1);
+            env.remove(0);
+            (Res::Block(ids, Box::new(rb)), st2)
+        }
+        Core::LetIn(k, x, p) => {
+            let (v, body) = *p;
+            let hard = is_hard(k);
+            let (rv, st1) = res(known, env, h, v, st);
+            let id = st1.names.len();
+            let d = direct(&body);
+            let (fr, ids, st2) = open_block(known, env, false, !hard & !h, Some(x), &d, st1);
+            env.insert(0, fr);
+            let (rb, st3) = res(known, env, h | hard, body, st2);
+            env.remove(0);
+            (Res::Init(id, Box::new((rv, Res::Block(ids, Box::new(rb))))), st3)
+        }
+        Core::LoopFor(p) => {
+            let (it, body) = *p;
+            let (ri, st1) = res(known, env, h, it, st);
+            let (rb, st2) = res(known, env, h, body, st1);
+            (Res::Loop(Box::new((ri, rb))), st2)
+        }
+        Core::NextElem(x) => match lookup(env, &x) {
+            Some(Bound::Local(k)) => (Res::TakeSlot(k), st),
+            _ => (Res::TakeGlobal(x), st),
+        },
+        Core::Bad => (Res::Bad, st),
+    }
+}
+
+/// A top-level expression resolved (`sc.resolve`), given the globals that exist when it is lowered:
+/// its tree, each binding id's name, the warnings, and the first error.
+pub fn resolve(known: &[Vec<u8>], c: Core) -> (Res, State)
+    ensures { result ≡ sc.resolve known.now c }
+{
+    let st = State { names: Vec::new(), warns: Vec::new(), err: None };
+    let d = direct(&c);
+    let mut env: Vec<Frame> = Vec::new();
+    let (fr, ids, st1) = open_block(known, &env, true, false, None, &d, st);
+    env.insert(0, fr);
+    let (r, st2) = res(known, &mut env, false, c, st1);
+    (Res::Block(ids, Box::new(r)), st2)
+}

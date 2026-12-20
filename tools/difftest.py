@@ -541,6 +541,48 @@ def gen_m5_program(c):
     return int.from_bytes(sep.join(stmt(1 + c.draw(2)) for _ in range(1 + c.draw(2))), "big")
 
 
+def gen_scope_known(c):
+    """Which of x, y, z and i are globals before the TLE, as a bitmask (#334)."""
+    return c.draw(15)
+
+
+def gen_scope_tle(c):
+    """One top-level expression over M5's scope constructs (#334): assignments, compound ones, reads,
+    `local` and `global` (with and without values), `let` (no, one or two bindings), `for` (one or two
+    specs, over `1:2`), `while false`, `if` and `begin`, nested. Loops end, so that Julia's include does."""
+    name = lambda: [b"x", b"y", b"z", b"i"][c.draw(3)]
+    expr = lambda: [name(), b"1", name() + b" + 1"][c.draw(2)]
+
+    def block(depth):
+        return b"\n".join(stmt(depth) for _ in range(c.draw(2)))
+
+    def stmt(depth):
+        k = c.draw(10) if depth > 0 else c.draw(4)
+        if k == 0:
+            return name() + b" = " + expr()
+        if k == 1:
+            return name() + b" += 1"
+        if k == 2:
+            return name()
+        if k == 3:
+            return b"local " + [name(), name() + b" = " + expr(), name() + b", " + name()][c.draw(2)]
+        if k == 4:
+            return b"global " + [name(), name() + b" = " + expr()][c.draw(1)]
+        if k == 5:
+            binds = [b"", b" " + name(), b" " + name() + b" = " + expr(), b" " + name() + b" = " + expr() + b", " + name()][c.draw(3)]
+            return b"let" + binds + b"\n" + block(depth - 1) + b"\nend"
+        if k == 6:
+            specs = name() + b" = 1:2" + ([b"", b", " + name() + b" = 1:2"][c.draw(1)])
+            return b"for " + specs + b"\n" + block(depth - 1) + b"\nend"
+        if k == 7:
+            return b"while false\n" + block(depth - 1) + b"\nend"
+        if k == 8:
+            return b"if true\n" + block(depth - 1) + b"\nelse\n" + block(depth - 1) + b"\nend"
+        return b"begin\n" + block(depth - 1) + b"\nend"
+
+    return int.from_bytes(stmt(1 + c.draw(2)), "big")
+
+
 def gen_m4_program(c):
     """Programs for M4's evaluator (#286): statements, as `;` or line breaks, of Int64, Bool and
     `nothing` expressions over the builtins `eval` has, globals `x` and `y` (and `z`, never set),
@@ -738,7 +780,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -792,6 +834,13 @@ CRATES = {
         "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
         "ops": {
             "expr": ["m5prog"],
+        },
+    },
+    "lower": {
+        "driver": "//crates/lower/driver:lower_driver_unproved",
+        "binary": "bazel-bin/crates/lower/driver/lower_driver_unproved",
+        "ops": {
+            "scopes": ["scopeknown", "scopetle"],
         },
     },
     "eval": {

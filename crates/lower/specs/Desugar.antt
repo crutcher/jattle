@@ -33,12 +33,13 @@ pub data Core : Type 0 where
   decl_global : List ℕ → Core
   -- A scope block.
   scope : Kind → Core → Core
-  -- A scope block whose local `x` starts as a value from outside it (`let x = e`, and a `for`'s copied
-  -- variables), or starts undefined (`let x`).
+  -- A scope block whose own local `x` (a `local-def`) starts as a value from outside it (`let x = e`,
+  -- and a `for`'s copied variables). `let x` is a block declaring `local x`, as flisp makes it.
   let_in : Kind → List ℕ → Core → Core → Core
-  let_new : Kind → List ℕ → Core → Core
-  -- `for x in xs; body end`: the body a neutral block with `x` local in it.
-  loop_for : List ℕ → Core → Core → Core
+  -- `for`: the iterator, and what each iteration runs (outside the iterator's scope).
+  loop_for : Core → Core → Core
+  -- `x` takes the iteration's element.
+  next_elem : List ℕ → Core
   -- Two in order, the value the second's: `local x = 1` is a declaration then an assignment.
   seq : Core → Core → Core
   -- What no parse gives (or out of fuel).
@@ -50,8 +51,7 @@ csize (app f a) = csize f + csize a + 1
 csize (assign x v) = csize v + 1
 csize (scope k b) = csize b + 1
 csize (let_in k x v b) = csize v + csize b + 1
-csize (let_new k x b) = csize b + 1
-csize (loop_for x it b) = csize it + csize b + 1
+csize (loop_for it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
 csize other = 1
 
@@ -100,7 +100,7 @@ decls d mk (x ∷ rest) = seq (decl1 d mk x) (decls d mk rest)
 
 -- `let`'s bindings, around its body: one hard block each, the first outermost; none, one block.
 abbrev pub let1 : (Expr → Core) → Expr → Core → Core
-let1 d (e_sym x) inner = let_new hard x inner
+let1 d (e_sym x) inner = scope hard (seq (decl_local x) inner)
 let1 d (e_app (e_app (e_head h) (e_sym x)) v) inner = cond (same_head h (HeadToken Eq)) (let_in hard x (d v) inner) bad
 let1 d other inner = bad
 
@@ -109,16 +109,28 @@ lets d [] body = scope hard body
 lets d (b ∷ []) body = let1 d b body
 lets d (b ∷ rest) body = let1 d b (lets d rest body)
 
--- `for`'s specs, around its body: one loop each, the first outermost; each outer variable is copied
--- into the innermost body, as flisp's `expand-for` does (a neutral block of its own).
+-- `for`'s specs, around its body, as flisp's `expand-for` nests them: one loop each, the first
+-- outermost. Each iteration of an outer loop is a neutral block holding its variable (`local x`, then
+-- the element) and the next loop. The innermost one copies each outer variable first, a neutral block
+-- each (`let_in`, its variable a `local-def`), the last of them holding the loop's variable and the
+-- body; with nothing to copy, a neutral block holds them.
 abbrev pub for1 : (Expr → Core) → Expr → Core → Core
-for1 d (e_app (e_app (e_head h) (e_sym x)) it) inner = cond (same_head h (HeadToken Eq)) (loop_for x (d it) inner) bad
+for1 d (e_app (e_app (e_head h) (e_sym x)) it) inner = cond (same_head h (HeadToken Eq)) (loop_for (d it) inner) bad
 for1 d other inner = bad
 
-abbrev pub fors : (Expr → Core) → List Expr → Core → Core
-fors d [] body = bad
-fors d (sp ∷ []) body = for1 d sp body
-fors d (sp ∷ rest) body = for1 d sp (fors d rest (let_in neutral (spec_var sp) (ref (spec_var sp)) body))
+-- The loop's variable, declared and given its element, then the rest.
+abbrev pub takes : List ℕ → Core → Core
+takes x rest = seq (decl_local x) (seq (next_elem x) rest)
+
+abbrev pub copies : List (List ℕ) → Core → Core
+copies [] inner = scope neutral inner
+copies (c ∷ []) inner = let_in neutral c (ref c) inner
+copies (c ∷ cs) inner = let_in neutral c (ref c) (copies cs inner)
+
+abbrev pub fors : (Expr → Core) → List Expr → List (List ℕ) → Core → Core
+fors d [] cs body = bad
+fors d (sp ∷ []) cs body = for1 d sp (copies cs (takes (spec_var sp) body))
+fors d (sp ∷ rest) cs body = for1 d sp (scope neutral (takes (spec_var sp) (fors d rest (cs ++ (spec_var sp ∷ [])) body)))
 
 abbrev pub generic : (Expr → Core) → Head → List Expr → Core
 generic d h args = capply (head h) (map d args)
@@ -128,7 +140,7 @@ while_of d (c ∷ body ∷ []) = capply (head (HeadToken KwWhile)) (d c ∷ scop
 while_of d args = bad
 
 abbrev pub for_of : (Expr → Core) → List Expr → Core
-for_of d (sps ∷ body ∷ []) = fors d (parts sps) (d body)
+for_of d (sps ∷ body ∷ []) = fors d (parts sps) [] (d body)
 for_of d args = bad
 
 abbrev pub let_of : (Expr → Core) → List Expr → Core

@@ -1,0 +1,23 @@
+# lower_driver_unproved: lower's scope resolution, for the differential test
+
+Reads lines of standard input and resolves each case's scopes with [`lower`](..), for
+[`tools/difftest.py`](../../../tools/difftest.py) `lower` (#334).
+
+## Running it
+
+`bazel build //crates/lower/driver:lower_driver_unproved`, then lines on standard input:
+
+- `scopes KNOWN T`: the top-level expression `T` (its bytes in hex), with the globals in the bitmask
+  `KNOWN` (bit 0 `x`, 1 `y`, 2 `z`, 3 `i`) already defined. It prints `L:` its locals, `W:` the
+  names it warns about, and `E:` its lowering error (`both:x` for E1, `enclosing:x` for E2, `-` for
+  none), each sorted; on an error, the error alone, as Julia stops there. A source that doesn't
+  desugar prints `bad`.
+
+The oracle is [`tools/difftest/lower.jl`](../../../tools/difftest/lower.jl).
+
+It is `_unproved` because it only reads and writes: the resolution it calls is proved. Proving its
+input and output would follow #313 (`jattle`'s I/O).
+
+## How it is checked
+
+Through the differential test, which compares its output with Julia's for each case.
