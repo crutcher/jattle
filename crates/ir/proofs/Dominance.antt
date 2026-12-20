@@ -1,0 +1,105 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Dominance ⦃this_target : ThisTarget⦄ where
+
+-- Dominance's steps: a mark already set, a pass that changes nothing, and the passes' loop.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use inl, inr, ◌&&◌
+from Rattle.ir.crate.needs use
+    mark-returns-goal, pass-loop-k-preserved-goal, avoiding-loop-ms-preserved-goal, avoiding-returns-then-not-pass-goal,
+    ssa_ok-returns-then-i-len-goal, ssa_ok-returns-then-has_value-goal
+from Rattle.ir.specs use Stmt, spread, pass, passes, avoiding, unreachable
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from native.List use drop, length, get_elem?, get_or, set, replicate, get_elem?-eq-get_or, get_or-eq_default, set_of_length-le, lengths
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+-- Setting an element to what it is changes nothing.
+pub set-same : {A : Type 0} (l : List A) (i : ℕ) {a : A} → get_elem? l i ≡ some a → set l i a ≡ l
+set-same [] i h = refl
+set-same (x ∷ xs) zero h = grind (h)
+set-same (x ∷ xs) (suc i) h = ap (λ r. x ∷ r) (set-same xs i h)
+
+pub replicate-snoc : {A : Type 0} (n : ℕ) (a : A) → replicate (n + 1) a ≡ replicate n a ++ (a ∷ [])
+unfolding replicate
+replicate-snoc zero a = refl
+replicate-snoc (suc n) a = grind (replicate-snoc n a)
+
+-- A pass that changes nothing is a fixed point of every number of passes.
+pub fixed : (j : ℕ) (code : List Stmt) (ms : List Bool) → pass j 1 code ms ≡ ms → (k : ℕ) → passes j k code ms ≡ ms
+fixed j code ms h zero = refl
+fixed j code ms h (suc k) = ap (λ m. passes j k code m) h ∙ fixed j code ms h k
+
+-- One statement more of a pass.
+pub pass-step : (j k : ℕ) (code : List Stmt) {s : Stmt} (ms : List Bool) → get_elem? code k ≡ some s
+  → pass j (k + 1) (drop k code) ms ≡ pass j (k + 1 + 1) (drop (k + 1) code) (cond (get_or ms k false) (spread j (k + 1) s ms) ms)
+pass-step j k code {s} ms found =
+  let next : drop k code ≡ s ∷ drop (k + 1) code = drop_next code k found ∙ ap (λ i. s ∷ drop i code) (omega only) in
+  let km : k + 1 - 1 ≡ k = omega only in
+  grind (next, km)
+
+pub mark-returns {𝓁} : mark-returns-goal {𝓁}
+mark-returns known = elim known.if-s-len.branch [
+  | inl way ↦
+      let at : get_elem? known.args.ms.old (known.args.s - 1) ≡ some true =
+        grind (way.deref.ensures.value, way.element-value.is, way.if-not-deref.is) in
+      grind (known.if-s-s.is, known.end-ms, set-same known.args.ms.old (known.args.s - 1) at)
+  | inr way ↦
+      let out = set_of_length-le known.args.ms.old (known.args.s - 1) true (grind (way.if-s-len.is, known.len.ensures.value)) in
+      grind (known.if-s-s.is, known.end-ms, out)
+]
+
+pub pass-loop-k-preserved {𝓁} : pass-loop-k-preserved-goal {𝓁}
+pass-loop-k-preserved known =
+  let inv = known.loop-k.invariant in
+  let ms = known.loop-k.ms in
+  let k = known.loop-k.k in
+  let code = known.args.code.now in
+  let v = known.element-value.value in
+  let got : get_or ms k false ≡ v =
+    grind (get_elem?-eq-get_or ms false {n = k} (grind (inv.1, known.loop-k-test.is, known.len.ensures.value)),
+      known.deref.ensures.value, known.element-value.is) in
+  elim known.if-deref.branch [
+    | inl way ↦
+        let st = pass-step known.args.j k code ms way.element-code.is in
+        let kept : known.if-deref.changed ≡ false → known.if-deref.ms ≡ known.args.ms.old =
+          elim way.if-spread.branch [
+            | inl w ↦ λ c. absurd (grind (c, way.changed-is, w.changed-is))
+            | inr w ↦ λ c. grind (c, way.changed-is, way.ms-is, way.spread.ensures.same (grind (w.if-spread.is)), inv.3 (grind (c, way.changed-is, w.changed-is)), w.changed-is)
+          ] in
+        grind (inv.0, inv.1, inv.2, st, got, way.if-deref.is, way.spread.ensures.value, way.spread.ensures.len, way.ms-is,
+          known.k.is, known.loop-k-test.is, known.len.ensures.value, kept)
+    | inr way ↦
+        let found = get_elem?-eq-get_or code unreachable {n = k} (grind (known.loop-k-test.is, known.len.ensures.value)) in
+        let st = pass-step known.args.j k code ms found in
+        grind (inv.0, inv.1, inv.2, inv.3, st, got, way.if-deref.is, way.ms-is, way.changed-is, known.k.is,
+          known.loop-k-test.is, known.len.ensures.value)
+  ]
+
+pub avoiding-loop-ms-preserved {𝓁} : avoiding-loop-ms-preserved-goal {𝓁}
+avoiding-loop-ms-preserved known =
+  let inv = known.loop-ms.invariant in
+  grind (inv, known.push.ensures.value, replicate-snoc (length known.loop-ms.ms) false, known.loop-ms-test.is,
+    known.len.ensures.value, known.len-2.ensures.value, lengths)
+
+pub avoiding-returns-then-not-pass {𝓁} : avoiding-returns-then-not-pass-goal {𝓁}
+avoiding-returns-then-not-pass known =
+  let inv = known.loop-fuel.invariant in
+  let same = known.pass.ensures.same (grind (known.if-not-pass.is)) in
+  let fix : pass known.args.j 1 known.args.code.now known.loop-fuel.ms ≡ known.loop-fuel.ms = sym known.pass.ensures.value ∙ same in
+  grind (inv.1, same, fixed known.args.j known.args.code.now known.loop-fuel.ms fix known.loop-fuel.fuel)
+
+pub ssa_ok-returns-then-i-len {𝓁} : ssa_ok-returns-then-i-len-goal {𝓁}
+ssa_ok-returns-then-i-len known =
+  let reach = known.avoiding-reach.result in
+  let at = get_elem?-eq-get_or reach false {n = known.args.i - 1} (grind (known.if-i-len.is, known.len-then-has_value.ensures.value)) in
+  grind (known.if-j-j.is, known.element-code.is, known.has_value.ensures.value, known.if-has_value.is,
+    known.avoiding-reach.ensures.value, known.deref.ensures.value, known.element-value.is, at)
+
+pub ssa_ok-returns-then-has_value {𝓁} : ssa_ok-returns-then-has_value-goal {𝓁}
+ssa_ok-returns-then-has_value known =
+  let reach = known.avoiding-reach.result in
+  let past = get_or-eq_default reach false {n = known.args.i - 1} (grind (known.if-i-len.is, known.len-then-has_value.ensures.value)) in
+  grind (known.if-j-j.is, known.element-code.is, known.has_value.ensures.value, known.if-has_value.is,
+    known.avoiding-reach.ensures.value, past)

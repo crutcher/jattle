@@ -3,7 +3,7 @@
 -- arguments and locals; and atomic operands only.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from native.Bool use eqb, leb, ltb
-from native.List use length, get_elem?
+from native.List use length, get_elem?, get_or, set, replicate
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
@@ -57,7 +57,7 @@ pub record CodeInfo : Type 0 where
   pub slotnames : List (List ℕ)
   pub nargs : ℕ
 
--- ---- Well-formedness, structurally (dominance is next, #333)
+-- ---- Well-formedness
 
 -- Whether a statement has a value that an `SSAValue` may name.
 abbrev pub has_value : Stmt → Bool
@@ -81,8 +81,46 @@ slot_ok n s = leb 1 s && leb s n
 abbrev pub label_ok : List Stmt → ℕ → Bool
 label_ok code l = leb 1 l && leb l (length code)
 
+-- ---- Dominance
+--
+-- Statement j dominates statement i when every path from the entry (statement 1) to i passes j. So
+-- j dominates i exactly when i can't be reached from the entry without passing j: `avoiding code j`
+-- marks the statements that can, by passes over the code that spread each mark along its edges
+-- (to the next statement, and to a jump's target). Each pass that changes a mark adds one, so as
+-- many passes as there are statements reach the fixed point.
+
+-- Statement `s` reached, unless it is `j` (which the paths avoid) or isn't a statement.
+abbrev pub mark : ℕ → ℕ → List Bool → List Bool
+mark j s ms = cond (eqb s j || eqb s 0) ms (set ms (s - 1) true)
+
+-- The marks that statement `p`, reached, spreads.
+abbrev pub spread : ℕ → ℕ → Stmt → List Bool → List Bool
+spread j p (goto l) ms = mark j l ms
+spread j p (gotoifnot c l) ms = mark j l (mark j (p + 1) ms)
+spread j p (ret x) ms = ms
+spread j p unreachable ms = ms
+spread j p other ms = mark j (p + 1) ms
+
+-- One pass, over the statements from `p` on, each read as it stands when the pass comes to it.
+abbrev pub pass : ℕ → ℕ → List Stmt → List Bool → List Bool
+pass j p [] ms = ms
+pass j p (s ∷ rest) ms = pass j (p + 1) rest (cond (get_or ms (p - 1) false) (spread j p s ms) ms)
+
+abbrev pub passes : ℕ → ℕ → List Stmt → List Bool → List Bool
+passes j zero code ms = ms
+passes j (suc k) code ms = passes j k code (pass j 1 code ms)
+
+-- The statements reachable from the entry without passing statement `j`.
+abbrev pub avoiding : List Stmt → ℕ → List Bool
+avoiding code j = passes j (length code) code (mark j 1 (replicate (length code) false))
+
+abbrev pub dominates : List Stmt → ℕ → ℕ → Bool
+dominates code j i = not (get_or (avoiding code j) (i - 1) false)
+
+-- An `SSAValue` that statement `i` may use: of an earlier statement that has a value and dominates
+-- `i`.
 abbrev pub ssa_ok : List Stmt → ℕ → ℕ → Bool
-ssa_ok code i j = leb 1 j && ltb j i && elim (get_elem? code (j - 1)) [ | some s ↦ has_value s | none ↦ false ]
+ssa_ok code i j = leb 1 j && ltb j i && elim (get_elem? code (j - 1)) [ | some s ↦ has_value s && dominates code j i | none ↦ false ]
 
 abbrev pub operand_ok : List Stmt → ℕ → ℕ → Operand → Bool
 operand_ok code n i (slot s) = slot_ok n s
