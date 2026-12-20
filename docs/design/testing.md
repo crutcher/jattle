@@ -50,7 +50,7 @@ The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, 
 
 - **A matcher is a generic struct**, with no `dyn` and no closure. `Matcher<T>` has a ghost member `spec : Self → T → Bool`, and `matches` ensures `result ≡ spec self.now actual.now`. So `eq(x)`'s spec is `PartialEq`'s `eq a x`, and a proof sees through it.
 - **Text has no contract.** `describe(positive, out)` says what the matcher wants, or with `positive` false what it rules out, such as "is equal to 3" and "isn't equal to 3". `not` just flips it. `explain(actual, out)` says why this value did or didn't match. By default that is "which " and the description that holds.
-- **`Show` prints values,** into the kit's `Text`. Users implement it for their own types. A list of bytes prints as `b"text"`, and anything else as `[a, b]`, since `show_list` is a method that `u8` overrides.
+- **`Show` prints values,** into a `Text`. Both live in the `show` crate (#168), not here, so a type's own crate can implement `Show`: Rattle enforces the orphan rule, and a production crate shouldn't depend on a test library. A list of bytes prints as `b"text"`, and anything else as `[a, b]`, since `show_list` is a method that `u8` overrides.
 - **Three ways to check, over one function that writes the failure.**
   - `verify_that!(why, actual, matcher)` writes the failure into `why`, a `&mut Text`, and returns the result. It is for `check`'s properties and for testing matchers.
   - `expect_that!(&mut recorder, actual, matcher)` reports the failure, records it, and returns the result. The test goes on, and fails when it returns `recorder.finish()`.

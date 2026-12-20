@@ -1,0 +1,53 @@
+# show: how values read in diagnostics
+
+`Text` is a message built in pieces, and `report` writes one to standard error. `Show` is how a value of
+a type writes itself into a `Text`. Any crate may depend on this one and implement `Show` for its own
+types, as Rust keeps `Debug` in core. That matters because Rattle enforces the orphan rule: `Show` for a
+type can only be implemented in the type's crate or in this one.
+
+**Use it when** a value has to be read by a person in a test's failure, an error message, or a log, and
+your crate defines the value's type.
+
+**Not for** Julia's own printing (`show`, `print` and `string` in M10), whose output is a language feature
+with its own spec, or for parsing.
+
+The testing libraries re-export it, so tests keep writing `testkit::Text` and `expect::Show`.
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `text` | `Text`: `new`, `bytes`, `push`, `push_text`, `push_byte`, `push_decimal` and `push_hex` (for `u64`), and `report`. The free function `report(bytes)` writes bytes to standard error. |
+| `values` | `Show`, with `show` and `show_list`, and its implementations: integers (in decimal), `bool`, `char`, `&str` and `String` (quoted, with escapes), `Vec` and slices, `Option`, `Result`, and pairs and triples. `push_quoted` writes bytes between quotes, with escapes. |
+
+## Semantics
+
+- **Writing is total.** Everything here is proved to end and never to panic, except the three functions that print: `report`, `Text::report`, and testkit's `Recorder::fail`. They are `#[partial]` and say `always io { ⊤ }`.
+- **`report` stops at a failed write,** or at a write of no bytes, and returns `false`. It never retries forever.
+- **Lists:** `show_list` prints `[a, b, c]` by default. A type may print its lists another way: `u8` prints a list of bytes as `b"text"`, with `\xNN` for the bytes outside ASCII's printable ones.
+- **Text has no contract** beyond totality: what a value looks like is tested, not specified.
+
+## Implementing `Show`
+
+```rattle
+use show::{Show, Text};
+
+impl Show for Nat {
+    fn show(&self, out: &mut Text) {
+        // decimal, from the proved to_digits(10)
+    }
+}
+```
+
+`Nat` and `BigInt` implement it in decimal, as Julia prints them. So `expect`'s `eq(x)` and `note!` work on
+them directly.
+
+## How it is checked
+
+- **Proofs:** totality, for all but the three printing functions.
+- **Tests:** `crates/show/src/tests.rt` prints through `report`, and checks that `push_decimal` and `push_hex` format numbers. `expect`'s tests check `Show`'s output for each type, its escapes included.
+
+## Pitfalls
+
+- **A test that prints must be `#[partial]`** in a `#![total]` crate, since IO isn't total.
+- **Implement `Show` in the type's own crate.** A third crate can't, because of the orphan rule. That rule is why this crate exists, and why `Show` doesn't live in `expect`.

@@ -139,7 +139,7 @@ expect_that!(&mut recorder, tokens, each(field(TokenKind, ne(Kind::Error))));
 | `parts` | Tuples of matchers, and `field` with its `Part` trait. |
 | `list` | Internal: the list of matchers that `all_of!` and the container matchers hold. |
 | `seq` | Internal mechanics, but public: `Seq`, the elements of a container as a slice. |
-| `show` | `Show`, which prints a value into a failure. Internal mechanics, but public, since users implement it. |
+| (re-exported) | `Show` and `push_quoted` come from the [`show`](../show) crate, so a type's own crate can implement `Show` (Rattle enforces the orphan rule). `Text` comes from there too, through `testkit`. |
 | `run` | Internal: what the three checks and `note!` call, and the one function that writes a failure. |
 
 ## Writing a matcher
@@ -182,7 +182,7 @@ impl Matcher<u64> for Even {
 - **`assert!` in a test of a confined crate prints nothing** when it fails. Prefer `expect_that!`, which shows both sides.
 - **A matcher's text has no contract.** Test it, as `src/tests.rt` does.
 - **A failure's text has the check's line.** A test of that text takes the line with `let line = line!();` on the same line as the check.
-- **`eq(x)` needs `PartialEq` and `Show` on the value's type.** For a type with an equality of its own, such as a method `equal`, write a small matcher.
+- **`eq(x)` needs `PartialEq` and `Show` on the value's type.** Implement both in the type's own crate, as `Nat` and `BigInt` do; `Show` is in the `show` crate so that any crate can. For a type with only an equality method of its own, write a small matcher.
 - **`check`'s generators aren't total,** so in a `#![total]` crate a property's `holds` is `#[partial]`.
 - **`all_of!` and `any_of!` stop at the first part that decides,** as `&&` and `||` do. A part after it isn't run.
 - **`unordered_elements_are!` searches with backtracking.** Its worst case grows fast with the lists' lengths, so keep its lists short, or sort the values and use `elements_are!`.
