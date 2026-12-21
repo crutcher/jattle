@@ -772,3 +772,139 @@ call-corr ev go c h sp fsp f ys rs pr nk ip = λ s rs1 m.
   let hk = has_kw-apply (a.app (a.head h sp) (a.sym f fsp)) (reverse ys) refl nk in
   let cp = classify-pos (reverse rs) ip in
   grind (co, ce, hk, cp.0, cp.1)
+
+-- ---- Comparison chains (layer 4f)
+
+-- A chain's later arguments, each linked in turn (`eval`'s `link`, left to right).
+abbrev pub linksE : (Expr → State → Outcome × State) → e.Chain → List Expr → State → e.Chain × State
+linksE ev ch [] s = (ch, s)
+linksE ev ch (x ∷ xs) s = let r = e.link ev ch x s in linksE ev r.0 xs r.1
+
+-- A chain's outcome, with the state.
+abbrev pub finL : e.Chain × State → Outcome × State
+finL r = (e.finish r.0, r.1)
+
+-- A decided chain stays decided.
+pub linksE-stopped : (ev : Expr → State → Outcome × State) (o : Outcome) (xs : List Expr) (s : State)
+    → linksE ev (e.stopped o) xs s ≡ (e.stopped o, s)
+linksE-stopped ev o [] s = refl
+linksE-stopped ev o (x ∷ xs) s = linksE-stopped ev o xs s
+
+-- A builtin's printing keeps the states matched.
+pub print-matches : (f : List ℕ) (vs : List Value) (s : State) (rs : rv.RState) → Matches s rs
+    → Matches (e.emit s (b.printed f vs)) (rv.with_process (printed (b.printed f vs) (rv.RState.process rs)) rs)
+print-matches f vs s rs m =
+  let pa = printed-agrees (b.printed f vs) (rv.RState.process rs) in
+  (grind (m.0), grind (m.1, pa))
+
+-- A chain's later arguments and their translations: the same operator, and corresponding operands.
+abbrev pub ChainPairs : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List Res → Type 0
+ChainPairs ev go [] [] = Unit {0}
+ChainPairs ev go (a.sym op osp ∷ z ∷ P) (global op2 ∷ rz ∷ Q) = (op ≡ op2) × StepRel (ev z) (go rz) × ChainPairs ev go P Q
+ChainPairs ev go P Q = ⊥
+
+-- One comparison, then the rest of the chain: the builtin's value goes on as the last comparison, or
+-- its exception stops the chain; what it prints, alike.
+pub test-then : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+    (P : List Expr) (Q : List Res) (op op2 : List ℕ) → op ≡ op2
+    → ((w2 t2 : Value) → StepRel (λ s0. finL (linksE ev (e.left w2 t2) P s0)) (λ rs0. rv.links_r go c w2 t2 Q rs0))
+    → (w w2 : Value) → StepRel (λ s2. finL (linksE ev (e.compared w2 (b.call_full op (w ∷ w2 ∷ []))) P (e.emit s2 (b.printed op (w ∷ w2 ∷ [])))))
+        (λ rs2. rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3))
+test-then ev go c P Q op op2 eq ih w w2 = λ s2 rs2 m2.
+  let pm = print-matches op (w ∷ w2 ∷ []) s2 rs2 m2 in
+  elim (b.call_full op (w ∷ w2 ∷ [])) as (λ o. b.call_full op (w ∷ w2 ∷ []) ≡ o
+      → OutRel (finL (linksE ev (e.compared w2 (b.call_full op (w ∷ w2 ∷ []))) P (e.emit s2 (b.printed op (w ∷ w2 ∷ []))))).0
+          (rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)).0
+        × Matches (finL (linksE ev (e.compared w2 (b.call_full op (w ∷ w2 ∷ []))) P (e.emit s2 (b.printed op (w ∷ w2 ∷ []))))).1
+          (rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)).1) [
+    | ok t2 ↦ λ ec.
+        let r = ih w2 t2 (e.emit s2 (b.printed op (w ∷ w2 ∷ []))) (rv.with_process (printed (b.printed op (w ∷ w2 ∷ [])) (rv.RState.process rs2)) rs2) pm in
+        grind (r, ec, eq)
+    | thrown x ↦ λ ec. grind (ec, eq, pm, linksE-stopped ev (thrown x) P (e.emit s2 (b.printed op (w ∷ w2 ∷ []))))
+  ] refl
+
+-- A chain's later links, from its last right operand `w` and comparison `t`, against `links_r`:
+-- each `t` decides, then the next operand and comparison; the last comparison's value.
+pub links-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+    (P : List Expr) (Q : List Res) → ChainPairs ev (go c) P Q
+    → (w t : Value) → StepRel (λ s. finL (linksE ev (e.left w t) P s)) (λ rs. rv.links_r go c w t Q rs)
+links-corr ev go c [] [] cp w t = λ s rs m. (refl, m)
+links-corr ev go c (a.sym op osp ∷ z ∷ P) (global op2 ∷ rz ∷ Q) cp w t = λ s rs m.
+  let ih : (w2 t2 : Value) → StepRel (λ s0. finL (linksE ev (e.left w2 t2) P s0)) (λ rs0. rv.links_r go c w2 t2 Q rs0) =
+    links-corr ev go c P Q cp.2 in
+  elim t as (λ u. t ≡ u → OutRel (finL (linksE ev (e.left w t) (a.sym op osp ∷ z ∷ P) s)).0
+          (rv.links_r go c w t (global op2 ∷ rz ∷ Q) rs).0
+        × Matches (finL (linksE ev (e.left w t) (a.sym op osp ∷ z ∷ P) s)).1
+          (rv.links_r go c w t (global op2 ∷ rz ∷ Q) rs).1) [
+    | bool true ↦ λ et.
+        let b = bind-corr (ev z) (go c rz)
+          (λ w2 s2. finL (linksE ev (e.compared w2 (b.call_full op (w ∷ w2 ∷ []))) P (e.emit s2 (b.printed op (w ∷ w2 ∷ [])))))
+          (λ w2 s2. rv.then_r (rv.op_r (global op2) w w2 s2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)) cp.1
+          (λ w2 s2 rs2 m2. test-then ev go c P Q op op2 cp.0 ih w w2 s2 rs2 m2) s rs m in
+        grind (b, et, linksE-stopped)
+    | bool false ↦ λ et. grind (et, linksE-stopped ev (ok (bool false)) P s, m)
+    | other ↦ λ et. grind (et, linksE-stopped ev (thrown (type_error other)) P s, m)
+  ] refl
+links-corr ev go c P Q cp w t = absurd cp
+
+-- Past its first comparison, a chain's spine doesn't open.
+pub opens-long : (g x o y : Expr) (L : List Expr) → e.opens (a.apply (a.app (a.app (a.app g x) o) y) L) ≡ false
+opens-long g x o y [] = refl
+opens-long g x o y (z ∷ L) = opens-long (a.app g x) o y z L
+
+pub linksE-snoc : (ev : Expr → State → Outcome × State) (ch : e.Chain) (L : List Expr) (z : Expr) (s : State)
+    → linksE ev ch (L ++ (z ∷ [])) s ≡ (let r = linksE ev ch L s in e.link ev r.0 z r.1)
+linksE-snoc ev ch [] z s = refl
+linksE-snoc ev ch (x ∷ L) z s = let r = e.link ev ch x s in linksE-snoc ev r.0 L z r.1
+
+-- `eval`'s chain over its spine: the first comparison, then the later links in order (the list
+-- reversed for the induction).
+pub chain-apply : (ev : Expr → State → Outcome × State) (hd x o y : Expr) (ys : List Expr) (s : State)
+    → e.chain ev (a.apply hd (x ∷ o ∷ y ∷ reverse ys)) s
+      ≡ (let r0 = e.chain ev (a.apply hd (x ∷ o ∷ y ∷ [])) s in linksE ev r0.0 (reverse ys) r0.1)
+chain-apply ev hd x o y [] s = refl
+chain-apply ev hd x o y (z ∷ ys) s =
+  let ae : a.apply hd (x ∷ o ∷ y ∷ reverse (z ∷ ys)) ≡ a.app (a.apply hd (x ∷ o ∷ y ∷ reverse ys)) z =
+    ap (λ l. a.apply hd (x ∷ o ∷ y ∷ l)) (reverse-cons z ys) ∙ apply-snoc hd (x ∷ o ∷ y ∷ reverse ys) z in
+  let op = opens-long hd x o y (reverse ys) in
+  let ih = chain-apply ev hd x o y ys s in
+  let r0 = e.chain ev (a.apply hd (x ∷ o ∷ y ∷ [])) s in
+  let ls = linksE-snoc ev r0.0 (reverse ys) z r0.1 in
+  grind (ae, op, ih, ls, reverse-cons z ys)
+
+-- The first comparison and the links after it, as binds.
+pub chain-first : (ev : Expr → State → Outcome × State) (h : Head) (sp osp : a.Span) (x y : Expr) (op : List ℕ) (P : List Expr) (s : State)
+    → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
+      ≡ then_e (ev x s) (λ v s1. then_e (ev y s1) (λ w s2.
+          finL (linksE ev (e.compared w (b.call_full op (v ∷ w ∷ []))) P (e.emit s2 (b.printed op (v ∷ w ∷ []))))))
+chain-first ev h sp osp x y op P s =
+  elim (ev x s).0 as (λ o1. (ev x s).0 ≡ o1 → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
+      ≡ then_e (o1, (ev x s).1) (λ v s1. then_e (ev y s1) (λ w s2.
+          finL (linksE ev (e.compared w (b.call_full op (v ∷ w ∷ []))) P (e.emit s2 (b.printed op (v ∷ w ∷ []))))))) [
+    | ok v ↦ λ e1. elim (ev y (ev x s).1).0 as (λ o2. (ev y (ev x s).1).0 ≡ o2
+          → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
+            ≡ then_e (ok v, (ev x s).1) (λ v0 s1. then_e (ev y s1) (λ w s2.
+                finL (linksE ev (e.compared w (b.call_full op (v0 ∷ w ∷ []))) P (e.emit s2 (b.printed op (v0 ∷ w ∷ []))))))) [
+        | ok w ↦ λ e2. grind (e1, e2)
+        | thrown z ↦ λ e2. grind (e1, e2, linksE-stopped ev (thrown z) P (ev y (ev x s).1).1)
+      ] refl
+    | thrown z ↦ λ e1. grind (e1, linksE-stopped ev (thrown z) P (ev x s).1)
+  ] refl
+
+-- A comparison chain: its operands left to right, each comparison after its right operand, a later
+-- link only after a `true`; the last comparison's value (#499).
+pub chain-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+    (h : Head) (sp osp : a.Span) (x y : Expr) (op op2 : List ℕ) (rx ry : Res) (P : List Expr) (Q : List Res)
+    → StepRel (ev x) (go c rx) → StepRel (ev y) (go c ry) → op ≡ op2 → ChainPairs ev (go c) P Q
+    → StepRel (λ s. finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1))
+        (λ rs. rv.chain_r go c (rx ∷ global op2 ∷ ry ∷ Q) rs)
+chain-corr ev go c h sp osp x y op op2 rx ry P Q sx sy eq cp = λ s rs m.
+  let lc = links-corr ev go c P Q cp in
+  let b = bind-corr (ev x) (go c rx)
+    (λ v s1. then_e (ev y s1) (λ w s2. finL (linksE ev (e.compared w (b.call_full op (v ∷ w ∷ []))) P (e.emit s2 (b.printed op (v ∷ w ∷ []))))))
+    (λ v s1. rv.then_r (go c ry s1) (λ w s2. rv.then_r (rv.op_r (global op2) v w s2) (λ t s3. rv.links_r go c w t Q s3))) sx
+    (λ v. bind-corr (ev y) (go c ry)
+      (λ w s2. finL (linksE ev (e.compared w (b.call_full op (v ∷ w ∷ []))) P (e.emit s2 (b.printed op (v ∷ w ∷ [])))))
+      (λ w s2. rv.then_r (rv.op_r (global op2) v w s2) (λ t s3. rv.links_r go c w t Q s3)) sy
+      (λ w. test-then ev go c P Q op op2 eq lc v w)) s rs m in
+  grind (b, chain-first ev h sp osp x y op P s)
