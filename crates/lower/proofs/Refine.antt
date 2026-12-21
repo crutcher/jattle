@@ -40,6 +40,7 @@ from Rattle.eval.specs.Lemmas.Walk use walk, at, ended, walk-append, then_walk
 use Rattle.lower.specs.Lower as lw
 use Rattle.lower.specs.Reval as rv
 from Rattle.lower.crate.proofs.Reval use init-other
+from Rattle.lower.crate.proofs.RevalLen use reval-len, set_local-len, undefine-len
 use Rattle.lower.specs.Scopes as sc
 from Rattle.lower.specs.Scopes use Res
 from Rattle.lower.specs.Lower use rspine
@@ -211,6 +212,21 @@ abbrev pub Extends : lw.Build → lw.Build → Type 0
 Extends b b' = (seg : List Item) × (lw.Build.items b' ≡ lw.Build.items b ++ seg) × (lw.Build.labels b ≤ lw.Build.labels b')
   × (lw.Build.extra b ≤ lw.Build.extra b')
 
+-- Room for a node's merge slots, past every local's slot: `reval`'s locals fit in the context's
+-- bindings, and the frame holds the bindings' slots and every merge slot up to the build's `extra`.
+abbrev pub Room : lw.Ctx → lw.Build → Machine → rv.RState → Type 0
+Room c b' m s = (length (rv.RState.locals s) ≤ lw.Ctx.slots c)
+  × (lw.Ctx.slots c + lw.Build.extra b' ≤ length (Frame.slots (Machine.frame m)))
+  × (lw.Ctx.slots c + lw.Build.extra b' < lw.top)
+
+-- Room for a part of a node, after earlier parts: they keep the slots' and the locals' counts.
+pub room-at : (c : lw.Ctx) (b1 b2 : lw.Build) (m m' : Machine) (s s' : rv.RState)
+    → Room c b2 m s → lw.Build.extra b1 ≤ lw.Build.extra b2
+    → length (Frame.slots (Machine.frame m')) ≡ length (Frame.slots (Machine.frame m))
+    → length (rv.RState.locals s') ≡ length (rv.RState.locals s)
+    → Room c b1 m' s'
+room-at c b1 b2 m m' s s' r le es el = (grind (r.0, el), grind (r.1, le, es), grind (r.2, le))
+
 -- A node's lemma, for every build and state: `cmp` only appends, and the code it emits, walked, does
 -- what `reval` does with the node.
 abbrev pub NodeSim : ℕ → ℕ → lw.Ctx → rv.RCtx → Res → Type 0
@@ -220,6 +236,7 @@ NodeSim n f c rc r =
      → Linear.items lin ≡ lw.Build.items (lw.cmp n c r b).1 ++ post → numbered lin ≡ true
      → Agree m s
      → count (lw.Build.items (lw.cmp n c r b).1) ≤ length (Frame.values (Machine.frame m))
+     → Room c (lw.cmp n c r b).1 m s
      → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp n c r b).1) + 1) (lw.cmp n c r b).0 m
          (rv.reval f rc r s).0 (rv.reval f rc r s).1)
 
@@ -253,10 +270,11 @@ pub values-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → (args : List Res) �
          → Linear.items lin ≡ lw.Build.items (lw.values (lw.cmp n) c args b).1 ++ post → numbered lin ≡ true
          → Agree m s
          → count (lw.Build.items (lw.values (lw.cmp n) c args b).1) ≤ length (Frame.values (Machine.frame m))
+         → Room c (lw.values (lw.cmp n) c args b).1 m s
          → VSim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.values (lw.cmp n) c args b).1) + 1)
              (lw.values (lw.cmp n) c args b).0 m (rv.values_r (rv.reval f) rc args s).0 (rv.values_r (rv.reval f) rc args s).1)
 values-sim n f c rc [] ih b =
-  (([], grind (append-nil), grind, grind), λ post lin m s is h same room. (0, m, refl, tt, same, λ t lt. refl, refl, refl))
+  (([], grind (append-nil), grind, grind), λ post lin m s is h same room rm. (0, m, refl, tt, same, λ t lt. refl, refl, refl))
 values-sim n f c rc (x ∷ xs) ih b =
   let r = lw.cmp n c x b in
   let rs = lw.values (lw.cmp n) c xs r.1 in
@@ -265,11 +283,11 @@ values-sim n f c rc (x ∷ xs) ih b =
   let ext1 = head.0 in
   let ext2 = tail.0 in
   let ext : Extends b (lw.values (lw.cmp n) c (x ∷ xs) b).1 = (ext1.0 ++ ext2.0, grind (ext1.1, ext2.1, append_assoc), grind (ext1.2, ext2.2), grind (ext1.3, ext2.3)) in
-  (ext, λ post lin m s is h same room.
+  (ext, λ post lin m s is h same room rm.
     let is1 : Linear.items lin ≡ lw.Build.items r.1 ++ (ext2.0 ++ post) = grind (is, ext2.1, append_assoc) in
     let room1 : count (lw.Build.items r.1) ≤ length (Frame.values (Machine.frame m)) =
       grind (room, ext2.1, count-append (lw.Build.items r.1) ext2.0) in
-    let sim1 = head.1 (ext2.0 ++ post) lin m s is1 h same room1 in
+    let sim1 = head.1 (ext2.0 ++ post) lin m s is1 h same room1 (room-at c r.1 (lw.values (lw.cmp n) c (x ∷ xs) b).1 m m s s rm (grind (ext2.3)) refl refl) in
     elim (rv.reval f rc x s).0 as (λ fl. (rv.reval f rc x s).0 ≡ fl → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items r.1) + 1) r.0 m fl (rv.reval f rc x s).1 → VSim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m (rv.values_r (rv.reval f) rc (x ∷ xs) s).0 (rv.values_r (rv.reval f) rc (x ∷ xs) s).1) [
       | rv.value v ↦ λ e sm.
           let m1 = sm.1 in
@@ -277,7 +295,7 @@ values-sim n f c rc (x ∷ xs) ih b =
           let le12 : count (lw.Build.items r.1) + 1 - 1 ≤ count (lw.Build.items rs.1) + 1 - 1 = grind (ext2.1, count-append (lw.Build.items r.1) ext2.0) in
           let le01 : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items r.1) + 1 - 1 = grind (ext1.1, count-append (lw.Build.items b) ext1.0) in
           let room2 : count (lw.Build.items rs.1) ≤ length (Frame.values (Machine.frame m1)) = grind (room, sm.6) in
-          let t = tail.1 post lin m1 s1 is h sm.4 room2 in
+          let t = tail.1 post lin m1 s1 is h sm.4 room2 (room-at c rs.1 (lw.values (lw.cmp n) c (x ∷ xs) b).1 m m1 s s1 rm (grind) sm.7 (reval-len f rc x s)) in
           let vs-is : rv.values_r (rv.reval f) rc (x ∷ xs) s ≡ (rv.cons_vals v (rv.values_r (rv.reval f) rc xs s1).0, (rv.values_r (rv.reval f) rc xs s1).1) =
             grind (e) in
           subst (λ (q : rv.Vals × rv.RState). VSim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q.0 q.1) (sym vs-is) (
@@ -356,6 +374,7 @@ pub call-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (fname : List ℕ) (args 
          → Linear.items lin ≡ lw.Build.items (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1 ++ post → numbered lin ≡ true
          → Agree m s
          → count (lw.Build.items (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1) ≤ length (Frame.values (Machine.frame m))
+         → Room c (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1 m s
          → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1) + 1)
              (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).0 m
              (rv.call_r (rv.reval f) rc (sc.global fname ∷ args) s).0 (rv.call_r (rv.reval f) rc (sc.global fname ∷ args) s).1)
@@ -368,14 +387,14 @@ call-sim n f c rc fname args nokw each b =
   let vsim = values-sim n f c rc ps each b in
   let items-em : lw.Build.items em.1 ≡ lw.Build.items vr.1 ++ (item (lw.Build.temps vr.1) callst ∷ []) = refl in
   let ext : Extends b em.1 = (vsim.0.0 ++ (item (lw.Build.temps vr.1) callst ∷ []), grind (items-em, vsim.0.1, append_assoc), grind (vsim.0.2), grind (vsim.0.3)) in
-  (grind (cn, ext), λ post lin m s is h same room.
+  (grind (cn, ext), λ post lin m s is h same room rm.
     let t = lw.Build.temps vr.1 in
     let xs = lw.Build.items vr.1 in
     let shape : Linear.items lin ≡ xs ++ (item t callst ∷ post) = grind (is, cn, items-em, append_assoc) in
     let room1 : count xs ≤ length (Frame.values (Machine.frame m)) = grind (room, cn, items-em, count-append xs (item t callst ∷ [])) in
     let le : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items vr.1) + 1 - 1 = grind (vsim.0.1, count-append (lw.Build.items b) vsim.0.0) in
     let j2 : count (lw.Build.items em.1) + 1 ≡ count xs + 2 = grind (items-em, count-append xs (item t callst ∷ [])) in
-    let v1 = vsim.1 (item t callst ∷ post) lin m s shape h same room1 in
+    let v1 = vsim.1 (item t callst ∷ post) lin m s shape h same room1 (room-at c vr.1 (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1 m m s s rm (grind (cn)) refl refl) in
     let cr : rv.call_r (rv.reval f) rc (sc.global fname ∷ args) s ≡ rv.call_vals fname (rv.values_r (rv.reval f) rc ps s) = grind (nokw) in
     let core : Sim lin (count (lw.Build.items b) + 1) (count xs + 2) (l_temp t) m (rv.call_vals fname (rv.values_r (rv.reval f) rc ps s)).0 (rv.call_vals fname (rv.values_r (rv.reval f) rc ps s)).1 =
       elim (rv.values_r (rv.reval f) rc ps s).0 as (λ vv. (rv.values_r (rv.reval f) rc ps s).0 ≡ vv → VSim lin (count (lw.Build.items b) + 1) (count (lw.Build.items vr.1) + 1) vr.0 m vv (rv.values_r (rv.reval f) rc ps s).1
@@ -424,9 +443,9 @@ pub call-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a : Res) (h : Head) (
 call-node n f c rc g a h fname args sp hc nokw each = λ b.
   let cs = call-sim n f c rc fname args nokw each b in
   let ec : lw.cmp (suc n) c (sc.r_app g a) b ≡ lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b = grind (sp, hc) in
-  (grind (cs.0, ec), λ post lin m s is h2 same room.
+  (grind (cs.0, ec), λ post lin m s is h2 same room rm.
     let er : rv.reval (suc f) rc (sc.r_app g a) s ≡ rv.call_r (rv.reval f) rc (sc.global fname ∷ args) s = grind (sp, hc) in
-    let inner = cs.1 post lin m s (grind (is, ec)) h2 same (grind (room, ec)) in
+    let inner = cs.1 post lin m s (grind (is, ec)) h2 same (grind (room, ec)) (room-at c (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1 (lw.cmp (suc n) c (sc.r_app g a) b).1 m m s s rm (grind (ec)) refl refl) in
     grind (inner, ec, er))
 
 -- ---- Locals
@@ -520,13 +539,13 @@ set-slot-node n f c rc k v small ih = λ b.
   let child = ih b in
   let items-e : lw.Build.items (lw.emit_ asg r.1) ≡ lw.Build.items r.1 ++ (item (lw.Build.temps r.1) asg ∷ []) = refl in
   let ext : Extends b (lw.emit_ asg r.1) = (child.0.0 ++ (item (lw.Build.temps r.1) asg ∷ []), grind (items-e, child.0.1, append_assoc), grind (child.0.2), grind (child.0.3)) in
-  (grind (ext, ec), λ post lin m s is h agree room.
+  (grind (ext, ec), λ post lin m s is h agree room rm.
     let xs = lw.Build.items r.1 in
     let t = lw.Build.temps r.1 in
     let shape : Linear.items lin ≡ xs ++ (item t asg ∷ post) = grind (is, ec, items-e, append_assoc) in
     let room1 : count xs ≤ length (Frame.values (Machine.frame m)) = grind (room, ec, items-e, count-append xs (item t asg ∷ [])) in
     let j2 : count (lw.Build.items (lw.cmp (suc n) c (sc.set_slot k v) b).1) + 1 ≡ count xs + 2 = grind (ec, items-e, count-append xs (item t asg ∷ [])) in
-    let sim1 = child.1 (item t asg ∷ post) lin m s shape h agree room1 in
+    let sim1 = child.1 (item t asg ∷ post) lin m s shape h agree room1 (room-at c r.1 (lw.emit_ asg r.1) m m s s (grind (rm, ec)) (grind) refl refl) in
     let er : rv.reval (suc f) rc (sc.set_slot k v) s ≡ rv.then_r (rv.reval f rc v s) (λ w s1. (rv.value w, rv.set_local k w s1)) = refl in
     let core : Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.then_r (rv.reval f rc v s) (λ w s1. (rv.value w, rv.set_local k w s1))).0
         (rv.then_r (rv.reval f rc v s) (λ w s1. (rv.value w, rv.set_local k w s1))).1 =
@@ -587,13 +606,13 @@ set-global-node n f c rc x v ih = λ b.
   let child = ih b in
   let items-e : lw.Build.items (lw.emit_ asg r.1) ≡ lw.Build.items r.1 ++ (item (lw.Build.temps r.1) asg ∷ []) = refl in
   let ext : Extends b (lw.emit_ asg r.1) = (child.0.0 ++ (item (lw.Build.temps r.1) asg ∷ []), grind (items-e, child.0.1, append_assoc), grind (child.0.2), grind (child.0.3)) in
-  (ext, λ post lin m s is h agree room.
+  (ext, λ post lin m s is h agree room rm.
     let xs = lw.Build.items r.1 in
     let t = lw.Build.temps r.1 in
     let shape : Linear.items lin ≡ xs ++ (item t asg ∷ post) = grind (is, items-e, append_assoc) in
     let room1 : count xs ≤ length (Frame.values (Machine.frame m)) = grind (room, items-e, count-append xs (item t asg ∷ [])) in
     let j2 : count (lw.Build.items (lw.emit_ asg r.1)) + 1 ≡ count xs + 2 = grind (items-e, count-append xs (item t asg ∷ [])) in
-    let sim1 = child.1 (item t asg ∷ post) lin m s shape h agree room1 in
+    let sim1 = child.1 (item t asg ∷ post) lin m s shape h agree room1 (room-at c r.1 (lw.emit_ asg r.1) m m s s (grind (rm, ec)) (grind) refl refl) in
     let RV = rv.reval f rc v s in
     let core : Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.then_r RV (λ w s1. rv.store_global x w s1)).0
         (rv.then_r RV (λ w s1. rv.store_global x w s1)).1 =
@@ -643,20 +662,20 @@ seq-node n f c rc x y ihx ihy = λ b.
   let cx = ihx b in
   let cy = ihy rx.1 in
   let ext : Extends b ry.1 = (cx.0.0 ++ cy.0.0, grind (cx.0.1, cy.0.1, append_assoc), grind (cx.0.2, cy.0.2), grind (cx.0.3, cy.0.3)) in
-  (ext, λ post lin m s is h agree room.
+  (ext, λ post lin m s is h agree room rm.
     let shape-x : Linear.items lin ≡ lw.Build.items rx.1 ++ (cy.0.0 ++ post) = grind (is, cy.0.1, append_assoc) in
     let room-x : count (lw.Build.items rx.1) ≤ length (Frame.values (Machine.frame m)) =
       grind (room, cy.0.1, count-append (lw.Build.items rx.1) cy.0.0) in
     let le : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items rx.1) + 1 - 1 =
       grind (cx.0.1, count-append (lw.Build.items b) cx.0.0) in
-    let sx = cx.1 (cy.0.0 ++ post) lin m s shape-x h agree room-x in
+    let sx = cx.1 (cy.0.0 ++ post) lin m s shape-x h agree room-x (room-at c rx.1 ry.1 m m s s rm cy.0.3 refl refl) in
     let RX = rv.reval f rc x s in
     elim RX.0 as (λ fl. RX.0 ≡ fl → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rx.1) + 1) rx.0 m fl RX.1
         → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m
             (rv.then_r (fl, RX.1) (λ w s1. rv.reval f rc y s1)).0 (rv.then_r (fl, RX.1) (λ w s1. rv.reval f rc y s1)).1) [
       | rv.value w ↦ λ e sm.
           let m1 = sm.1 in
-          let sy = cy.1 post lin m1 RX.1 is h sm.4 (grind (room, sm.6)) in
+          let sy = cy.1 post lin m1 RX.1 is h sm.4 (grind (room, sm.6)) (room-at c ry.1 ry.1 m m1 s RX.1 rm (grind) sm.7 (reval-len f rc x s)) in
           let RY = rv.reval f rc y RX.1 in
           elim RY.0 as (λ g. RY.0 ≡ g → Sim lin (count (lw.Build.items rx.1) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m1 g RY.1
               → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m g RY.1) [
@@ -744,11 +763,11 @@ block-node n f c rc ids body small ih = λ b.
   let rb = lw.cmp n c body bn in
   let nx = newvars-extends ids b in
   let cb = ih bn in
-  (( nx.0 ++ cb.0.0, grind (nx.1, cb.0.1, append_assoc), grind (nx.2, cb.0.2), grind (nx.3, cb.0.3)), λ post lin m s is h agree room.
+  (( nx.0 ++ cb.0.0, grind (nx.1, cb.0.1, append_assoc), grind (nx.2, cb.0.2), grind (nx.3, cb.0.3)), λ post lin m s is h agree room rm.
     let nv = newvars-sim lin ids b (cb.0.0 ++ post) m s small (grind (is, cb.0.1, append_assoc)) agree in
     let m1 = nv.0 in
     let s1 = rv.undefine ids s in
-    let sb = cb.1 post lin m1 s1 is h nv.2 (grind (room, nv.4)) in
+    let sb = cb.1 post lin m1 s1 is h nv.2 (grind (room, nv.4)) (room-at c rb.1 rb.1 m m1 s s1 rm (grind) nv.5 (undefine-len ids s)) in
     let le : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items bn) + 1 - 1 = grind (nx.1, count-append (lw.Build.items b) nx.0) in
     let RB = rv.reval f rc body s1 in
     elim RB.0 as (λ g. RB.0 ≡ g → Sim lin (count (lw.Build.items bn) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m1 g RB.1
@@ -813,14 +832,14 @@ init-plain-node n f c rc k v body small nb ihv ihb = λ b.
   let item-a = item (lw.Build.temps rv1.1) asg in
   let items-a : lw.Build.items ba ≡ lw.Build.items rv1.1 ++ (item-a ∷ []) = refl in
   let ext : Extends b rb.1 = (cv.0.0 ++ ((item-a ∷ []) ++ cb.0.0), grind (cv.0.1, cb.0.1, items-a, append_assoc), grind (cv.0.2, cb.0.2), grind (cv.0.3, cb.0.3)) in
-  (grind (ec, ext), λ post lin m s is h agree room.
+  (grind (ec, ext), λ post lin m s is h agree room rm.
     let xs = lw.Build.items rv1.1 in
     let t = lw.Build.temps rv1.1 in
     let is-r : Linear.items lin ≡ lw.Build.items rb.1 ++ post = grind (is, ec) in
     let shape-a : Linear.items lin ≡ xs ++ (item-a ∷ (cb.0.0 ++ post)) = grind (is-r, cb.0.1, items-a, append_assoc) in
     let room-v : count xs ≤ length (Frame.values (Machine.frame m)) =
       grind (room, ec, cb.0.1, items-a, count-append xs (item-a ∷ []), count-append (lw.Build.items ba) cb.0.0) in
-    let sv = cv.1 (item-a ∷ (cb.0.0 ++ post)) lin m s shape-a h agree room-v in
+    let sv = cv.1 (item-a ∷ (cb.0.0 ++ post)) lin m s shape-a h agree room-v (room-at c rv1.1 rb.1 m m s s (grind (rm, ec)) (grind (cb.0.3)) refl refl) in
     let le1 : count (lw.Build.items b) + 1 - 1 ≤ count xs + 1 - 1 = grind (cv.0.1, count-append (lw.Build.items b) cv.0.0) in
     let RV = rv.reval f rc v s in
     let er : rv.reval (suc f) rc (sc.init k v body) s ≡ rv.then_r RV (λ w s1. rv.reval f rc body (rv.set_local k w s1)) =
@@ -840,7 +859,7 @@ init-plain-node n f c rc k v body small nb ihv ihb = λ b.
             let wa = assign-walks lin xs (cb.0.0 ++ post) t k rv1.0 w m1 shape-a reads in
             let agree2 : Agree m2 s2 =
               (grind (sm.4.0), λ j lt. grind (sm.4.1 j (grind (lt, lengths)), sm.4.2, lt, elements, lengths), grind (sm.4.2, lengths)) in
-            let sb = cb.1 post lin m2 s2 is-r h agree2 (grind (room, sm.6)) in
+            let sb = cb.1 post lin m2 s2 is-r h agree2 (grind (room, sm.6)) (room-at c rb.1 rb.1 m m2 s s2 (grind (rm, ec)) (grind) (grind (sm.7, lengths)) (set_local-len k w s1 ∙ reval-len f rc v s)) in
             let ja : count (lw.Build.items ba) + 1 ≡ count xs + 2 = grind (items-a, count-append xs (item-a ∷ [])) in
             let le2 : count xs + 1 - 1 ≤ count (lw.Build.items ba) + 1 - 1 = grind (ja) in
             let RB = rv.reval f rc body s2 in
@@ -896,7 +915,7 @@ init-block-node n f c rc k v ids inner small smalls ihv ihi = λ b.
   let item-a = item (lw.Build.temps bn) asg in
   let items-a : lw.Build.items ba ≡ lw.Build.items bn ++ (item-a ∷ []) = refl in
   let ext : Extends b rb.1 = (cv.0.0 ++ (nx.0 ++ ((item-a ∷ []) ++ cb.0.0)), grind (cv.0.1, nx.1, cb.0.1, items-a, append_assoc), grind (cv.0.2, nx.2, cb.0.2), grind (cv.0.3, nx.3, cb.0.3)) in
-  (grind (ec, ext), λ post lin m s is h agree room.
+  (grind (ec, ext), λ post lin m s is h agree room rm.
     let xs = lw.Build.items bn in
     let t = lw.Build.temps bn in
     let is-r : Linear.items lin ≡ lw.Build.items rb.1 ++ post = grind (is, ec) in
@@ -906,7 +925,7 @@ init-block-node n f c rc k v ids inner small smalls ihv ihi = λ b.
     let room-v : count (lw.Build.items rv1.1) ≤ length (Frame.values (Machine.frame m)) =
       grind (room, ec, cb.0.1, items-a, nx.1, count-append xs (item-a ∷ []), count-append (lw.Build.items ba) cb.0.0,
         count-append (lw.Build.items rv1.1) nx.0) in
-    let sv = cv.1 (nx.0 ++ ((item-a ∷ []) ++ (cb.0.0 ++ post))) lin m s shape-v h agree room-v in
+    let sv = cv.1 (nx.0 ++ ((item-a ∷ []) ++ (cb.0.0 ++ post))) lin m s shape-v h agree room-v (room-at c rv1.1 rb.1 m m s s (grind (rm, ec)) (grind (nx.3, cb.0.3)) refl refl) in
     let le1 : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items rv1.1) + 1 - 1 = grind (cv.0.1, count-append (lw.Build.items b) cv.0.0) in
     let RV = rv.reval f rc v s in
     let er : rv.reval (suc f) rc (sc.init k v (sc.block ids inner)) s
@@ -929,7 +948,8 @@ init-block-node n f c rc k v ids inner small smalls ihv ihi = λ b.
             let wa = assign-walks lin xs (cb.0.0 ++ post) t k rv1.0 w m1n shape-a reads in
             let agree2 : Agree m2 s2 =
               (grind (nv.2.0), λ j lt. grind (nv.2.1 j (grind (lt, lengths)), nv.2.2, lt, elements, lengths), grind (nv.2.2, lengths)) in
-            let sb = cb.1 post lin m2 s2 is-r h agree2 (grind (room, sm.6, nv.4)) in
+            let sb = cb.1 post lin m2 s2 is-r h agree2 (grind (room, sm.6, nv.4)) (room-at c rb.1 rb.1 m m2 s s2 (grind (rm, ec)) (grind) (grind (sm.7, nv.5, lengths))
+              (set_local-len k w (rv.undefine ids s1) ∙ undefine-len ids s1 ∙ reval-len f rc v s)) in
             let ja : count (lw.Build.items ba) + 1 ≡ count xs + 2 = grind (items-a, count-append xs (item-a ∷ [])) in
             let wpre : walk (renumber lin) (sm.0 + length ids + 1) (count (lw.Build.items b) + 1) m ≡ at (count (lw.Build.items ba) + 1) m2 =
               walk-append (renumber lin) (sm.0 + length ids) 1 (count (lw.Build.items b) + 1) m
