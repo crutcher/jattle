@@ -1,0 +1,198 @@
+-- `eval_ir` (#336): Julia's untyped lowered `CodeInfo` (crates/ir) run as Julia's own interpreter runs
+-- it. A frame holds the slots and the value of each statement run so far; each statement is a step,
+-- which goes on to the next, jumps, or returns; and fuel bounds the steps, so that it is total. Its
+-- effects are #347's monad over a `Machine`: the frame, and the process (Process.antt), whose globals
+-- and trace of events it changes.
+--
+-- What it covers is what M5's lowering makes: calls of Base's builtins by name (`Builtins.antt`, as
+-- the tree evaluator calls them), Main's globals, slots, branches, and `print`'s writes as events.
+-- A function as a value, and a callee other than a builtin's name, aren't supported yet.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.Bool use eqb
+from native.List use length, get_elem?, get_or, set, replicate
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.base.specs use Value, bool, Outcome, ok, thrown, Exception, undef_var_error, type_error, unsupported
+from Rattle.ir.specs use
+    CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
+    unreachable, newvar, isdefined, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
+from Rattle.eval.specs.Process use Process, find, held, assignable, set_globals, emit, printed, start, uncaught
+from Rattle.eval.specs.Monad use Step, done, fail, MS, pure, bind, throw, traverse
+use Rattle.ir.specs as ir
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Eval as e
+use Rattle.eval.specs.Builtins as b
+
+-- ---- The machine
+
+-- A frame: each slot's value, none where it is undefined; and each statement's value, once it has run.
+pub record Frame : Type 0 where
+  pub slots : List (Option Value)
+  pub values : List (Option Value)
+
+pub record Machine : Type 0 where
+  pub frame : Frame
+  pub process : Process
+
+-- The frame of a new run: every slot undefined, and no statement run.
+abbrev pub entry : CodeInfo → Process → Machine
+entry ci p =
+  record { frame = record { slots = replicate (length (CodeInfo.slotnames ci)) none;
+                            values = replicate (length (CodeInfo.code ci)) none };
+           process = p }
+
+-- Slot `s` (from 1) set to `x` (none makes it undefined).
+abbrev pub put_slot : ℕ → Option Value → Machine → Machine
+put_slot s x m =
+  record { frame = record { slots = set (Frame.slots (Machine.frame m)) (s - 1) x; values = Frame.values (Machine.frame m) };
+           process = Machine.process m }
+
+-- Statement `i`'s value (from 1).
+abbrev pub put_value : ℕ → Value → Machine → Machine
+put_value i v m =
+  record { frame = record { slots = Frame.slots (Machine.frame m); values = set (Frame.values (Machine.frame m)) (i - 1) (some v) };
+           process = Machine.process m }
+
+abbrev pub with_process : Process → Machine → Machine
+with_process p m = record { frame = Machine.frame m; process = p }
+
+-- ---- Operands
+
+-- A global of Main: its binding's value, `UndefVarError` if it holds none, and Base's names as Main sees
+-- them where it has no binding (`e.base_name`).
+abbrev pub read_global : List ℕ → Process → Outcome
+read_global n p = elim (find n (Process.globals p)) [
+  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ thrown (undef_var_error n) ]
+  | none ↦ e.base_name n
+]
+
+-- An operand's value. An undefined slot is `UndefVarError` with its name; an `SSAValue` of a statement
+-- that hasn't run can't be in well-formed code, and isn't supported.
+abbrev pub read : CodeInfo → Operand → Machine → Outcome
+read ci (slot s) m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) [
+  | some v ↦ ok v
+  | none ↦ thrown (undef_var_error (get_or (CodeInfo.slotnames ci) (s - 1) []))
+]
+read ci (ssa j) m = elim (get_or (Frame.values (Machine.frame m)) (j - 1) none) [ | some v ↦ ok v | none ↦ thrown unsupported ]
+read ci (global main n) m = read_global n (Machine.process m)
+read ci (global base n) m = e.base_name n
+read ci (global core n) m = thrown unsupported
+read ci (literal v) m = ok v
+
+abbrev pub read_m : CodeInfo → Operand → MS Machine Value
+read_m ci x m = elim (read ci x m) [ | ok v ↦ (done v, m) | thrown y ↦ (fail y, m) ]
+
+-- ---- Calls
+
+-- A callee: a builtin's name, as a global of Base. Any other is read (which may throw) and then isn't
+-- supported, as no other value is a function yet.
+abbrev pub callee_m : CodeInfo → Operand → MS Machine (List ℕ)
+callee_m ci (global base n) = pure n
+callee_m ci f = bind (read_m ci f) (λ v. throw unsupported)
+
+-- A builtin applied, and what it prints, as a write.
+abbrev pub invoke : List ℕ → List Value → MS Machine Value
+invoke n vs m =
+  let m1 = with_process (printed (b.printed n vs) (Machine.process m)) m in
+  elim (b.call n vs) [ | ok v ↦ (done v, m1) | thrown y ↦ (fail y, m1) ]
+
+-- Values before a traverse's: what a loop over the arguments has read so far.
+abbrev pub prepend : List Value → Step (List Value) → Step (List Value)
+prepend vs (done rest) = done (vs ++ rest)
+prepend vs (fail y) = fail y
+
+-- A call: its callee, then its arguments in order, then the builtin.
+abbrev pub call_m : CodeInfo → List Operand → MS Machine Value
+call_m ci [] = throw unsupported
+call_m ci (f ∷ args) = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoke n vs))
+
+-- ---- Statements
+
+-- Where control goes after a statement.
+pub data Control : Type 0 where
+  next : Control
+  jump : ℕ → Control
+  returned : Value → Control
+
+-- Statement `i` keeps its value, and control goes on.
+abbrev pub stored : ℕ → Value → MS Machine Control
+stored i v m = (done next, put_value i v m)
+
+-- `GotoIfNot`: a `Bool` decides; any other value is a `TypeError`.
+abbrev pub decide : Value → ℕ → Step Control
+decide (bool c) l = cond c (done next) (done (jump l))
+decide other l = fail type_error
+
+abbrev pub branch : Value → ℕ → MS Machine Control
+branch v l m = (decide v l, m)
+
+-- An assignment's target takes the value. A global of Main is assigned if its kind allows it; any
+-- other global isn't supported yet.
+abbrev pub store : Target → Value → MS Machine Control
+store (to_slot s) v m = (done next, put_slot s (some v) m)
+store (to_global main n) v m =
+  cond (assignable (find n (Process.globals (Machine.process m))))
+    (done next, with_process (set_globals (pr.assign n v (Process.globals (Machine.process m))) (Machine.process m)) m)
+    (fail unsupported, m)
+store (to_global other n) v m = (fail unsupported, m)
+
+abbrev pub rhs_m : CodeInfo → Rhs → MS Machine Value
+rhs_m ci (rhs_call xs) = call_m ci xs
+rhs_m ci (rhs_atom x) = read_m ci x
+
+-- Whether slot `s` holds a value.
+abbrev pub defined : ℕ → Machine → Bool
+defined s m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) [ | some v ↦ true | none ↦ false ]
+
+-- Statement `i`, run.
+abbrev pub step : CodeInfo → ℕ → Stmt → MS Machine Control
+step ci i (call xs) = bind (call_m ci xs) (λ v. stored i v)
+step ci i (atom x) = bind (read_m ci x) (λ v. stored i v)
+step ci i (assign t r) = bind (rhs_m ci r) (λ v. store t v)
+step ci i (goto l) = pure (jump l)
+step ci i (gotoifnot c l) = bind (read_m ci c) (λ v. branch v l)
+step ci i (ret x) = bind (read_m ci x) (λ v. pure (returned v))
+step ci i unreachable = throw unsupported
+step ci i (newvar s) = λ m. (done next, put_slot s none m)
+step ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
+
+-- ---- Running
+
+-- How a run ends: with an outcome, or out of fuel.
+pub data Result : Type 0 where
+  finished : Outcome → Result
+  out_of_fuel : Result
+
+-- Statement `i` (from 1), if there is one.
+abbrev pub stmt_at : CodeInfo → ℕ → Option Stmt
+stmt_at ci i = cond (eqb i 0) none (get_elem? (CodeInfo.code ci) (i - 1))
+
+-- From statement `i`, with `f` steps left. Past the code (which well-formed code never reaches) isn't
+-- supported.
+abbrev pub run_from : CodeInfo → ℕ → ℕ → Machine → Result × Machine
+run_from ci zero i m = (out_of_fuel, m)
+run_from ci (suc f) i m = elim (stmt_at ci i) [
+  | none ↦ (finished (thrown unsupported), m)
+  | some st ↦ let r = step ci i st m in elim r.0 [
+      | done c ↦ elim c [
+          | next ↦ run_from ci f (suc i) r.1
+          | jump l ↦ run_from ci f l r.1
+          | returned v ↦ (finished (ok v), r.1)
+        ]
+      | fail y ↦ (finished (thrown y), r.1)
+    ]
+]
+
+-- `CodeInfo` run from its first statement, in a process: how it ends, and the process after.
+abbrev pub eval_ir : ℕ → CodeInfo → Process → Result × Process
+eval_ir fuel ci p = let r = run_from ci fuel 1 (entry ci p) in (r.0, Machine.process r.1)
+
+-- An exception that ends a program is the trace's last event.
+abbrev pub ending : Result → Process → Process
+ending (finished (thrown y)) p = emit (uncaught y) p
+ending other p = p
+
+-- A program: a top-level thunk run in a new process.
+abbrev pub run_ir : ℕ → CodeInfo → Result × Process
+run_ir fuel ci = let r = eval_ir fuel ci start in (r.0, ending r.0 r.1)
