@@ -1302,3 +1302,186 @@ if-else-node n f c rc g a k t x rest h sp hd ihk iht ihx =
     (rv.reval f rc k) (rv.reval f rc t) (rv.reval f rc x)
     (λ b. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ]) (λ s. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ])
     ihk iht ihx (reval-len f rc k) (reval-len f rc t) (reval-len f rc x)
+
+-- ---- Comparison chains
+
+-- A comparison's call (`call_op`) only appends.
+pub op-extends : (op : Res) (x y : LOperand) (b : lw.Build) → Extends b (lw.call_op op x y b).1
+op-extends (sc.global f) x y b = ((item (lw.Build.temps b) (l_call (l_global base f ∷ x ∷ y ∷ [])) ∷ []), refl, λ lt. grind, λ lt. grind)
+op-extends other x y b = ((item (lw.Build.temps b) l_unreachable ∷ []), refl, λ lt. grind, λ lt. grind)
+
+-- A comparison keeps the number of locals.
+pub op-len : (op : Res) (x y : Value) (s : rv.RState) → length (rv.RState.locals (rv.op_r op x y s).1) ≡ length (rv.RState.locals s)
+op-len (sc.global f) x y s = refl
+op-len other x y s = refl
+
+-- A comparison's call, on operands that read their values, walked: what `op_r` does (a builtin's call,
+-- or `Unsupported` for any other operator).
+pub op-sim : (lin : Linear) (op : Res) (x y : LOperand) (xv yv : Value) (b : lw.Build) (post : List Item) (m : Machine) (s : rv.RState)
+    → Linear.items lin ≡ lw.Build.items (lw.call_op op x y b).1 ++ post → numbered lin ≡ true
+    → AllStable lin (x ∷ y ∷ []) (xv ∷ yv ∷ []) (count (lw.Build.items b) + 1 - 1) m → Agree m s
+    → count (lw.Build.items (lw.call_op op x y b).1) ≤ length (Frame.values (Machine.frame m))
+    → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.call_op op x y b).1) + 1) (lw.call_op op x y b).0 m
+        (rv.op_r op xv yv s).0 (rv.op_r op xv yv s).1
+op-sim lin (sc.global f) x y xv yv b post m s is h st agree room =
+  let xs = lw.Build.items b in
+  let it = item (lw.Build.temps b) (l_call (l_global base f ∷ x ∷ y ∷ [])) in
+  let c1 : count (xs ++ (it ∷ [])) ≡ count xs + 1 = grind (count-append xs (it ∷ [])) in
+  let cs = call-step lin xs post (lw.Build.temps b) f (x ∷ y ∷ []) (xv ∷ yv ∷ []) m s (grind (is, append_assoc)) h st agree (grind (room, c1)) in
+  grind (cs, c1)
+op-sim lin other x y xv yv b post m s is h st agree room =
+  (1, m, unreachable-walks lin (lw.Build.items b) post (lw.Build.temps b) m (grind (is, append_assoc)), agree.0)
+
+-- A chain's later links, each a comparison and its right operand, each a node; a lone operator isn't a
+-- chain the parser makes (`links` and `links_r` differ on it).
+abbrev pub Links : (Res → Type 0) → List Res → Type 0
+Links P [] = Unit {0}
+Links P (op ∷ []) = ⊥
+Links P (op ∷ z ∷ rest) = P z × Links P rest
+
+-- What a chain's later links do, walked: as `Sim`, but a link that doesn't hold ends them early with
+-- `false`, at statement `p` (the one after the chain's `false` label).
+abbrev pub LSim : Linear → ℕ → ℕ → ℕ → LOperand → Machine → rv.Flow → rv.RState → Type 0
+LSim lin p j j' op m (rv.value v) s' =
+  (k : ℕ) × (m' : Machine) × Agree m' s' × Keeps (j - 1) m m'
+  × (length (Frame.values (Machine.frame m')) ≡ length (Frame.values (Machine.frame m)))
+  × (length (Frame.slots (Machine.frame m')) ≡ length (Frame.slots (Machine.frame m)))
+  × (((walk (renumber lin) k j m ≡ at j' m') × Stable lin op (j' - 1) m' v)
+     ⊎ ((v ≡ bool false) × (walk (renumber lin) k j m ≡ at p m')))
+LSim lin p j j' op m (rv.threw y) s' =
+  (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ ended (finished (thrown y)) m') × (Machine.process m' ≡ rv.RState.process s')
+LSim lin p j j' op m other s' = Unit {0}
+
+-- A walk that keeps the values, then the links' `LSim`: the whole's.
+pub lsim-then : (lin : Linear) (p j j1 j2 : ℕ) (op : LOperand) (m m1 : Machine) (k1 : ℕ) (fl : rv.Flow) (s' : rv.RState)
+    → j - 1 ≤ j1 - 1 → walk (renumber lin) k1 j m ≡ at j1 m1 → Keeps (j - 1) m m1
+    → length (Frame.values (Machine.frame m1)) ≡ length (Frame.values (Machine.frame m))
+    → length (Frame.slots (Machine.frame m1)) ≡ length (Frame.slots (Machine.frame m))
+    → LSim lin p j1 j2 op m1 fl s' → LSim lin p j j2 op m fl s'
+lsim-then lin p j j1 j2 op m m1 k1 (rv.value v) s' le w kp lv ls sm =
+  (k1 + sm.0, sm.1, sm.2, keeps-trans (j - 1) (j1 - 1) m m1 sm.1 le kp sm.3, sm.4 ∙ lv, sm.5 ∙ ls,
+   elim sm.6 [
+     | inl a ↦ inl (walk-then (renumber lin) k1 sm.0 j j1 m m1 (at j2 sm.1) w a.0, a.1)
+     | inr q ↦ inr (q.0, walk-then (renumber lin) k1 sm.0 j j1 m m1 (at p sm.1) w q.1)
+   ])
+lsim-then lin p j j1 j2 op m m1 k1 (rv.threw y) s' le w kp lv ls sm =
+  (k1 + sm.0, sm.1, walk-then (renumber lin) k1 sm.0 j j1 m m1 (ended (finished (thrown y)) sm.1) w sm.2, sm.3)
+lsim-then lin p j j1 j2 op m m1 k1 rv.broke s' le w kp lv ls sm = tt
+lsim-then lin p j j1 j2 op m m1 k1 rv.continued s' le w kp lv ls sm = tt
+lsim-then lin p j j1 j2 op m m1 k1 (rv.returned v) s' le w kp lv ls sm = tt
+lsim-then lin p j j1 j2 op m m1 k1 rv.starved s' le w kp lv ls sm = tt
+
+-- A chain's later links, as `links` lowers them: each a branch to the `false` label `lf` unless the
+-- comparison before holds, the right operand's code, and the comparison's call. Walked, they do what
+-- `links_r` does.
+pub links-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (rest : List Res) → Links (NodeSim n f c rc) rest
+    → (prev t : LOperand) (lf : ℕ) (b : lw.Build)
+    → Extends b (lw.links (lw.cmp n) c prev t rest lf b).1
+      × ((post : List Item) (lin : Linear) (m : Machine) (s : rv.RState) (pv tv : Value) (pre2 post2 : List Item)
+         → Linear.items lin ≡ lw.Build.items (lw.links (lw.cmp n) c prev t rest lf b).1 ++ post → numbered lin ≡ true
+         → Agree m s
+         → count (lw.Build.items (lw.links (lw.cmp n) c prev t rest lf b).1) ≤ length (Frame.values (Machine.frame m))
+         → Room c (lw.links (lw.cmp n) c prev t rest lf b).1 m s
+         → InRange (lw.links (lw.cmp n) c prev t rest lf b).1 lin
+         → Stable lin prev (count (lw.Build.items b) + 1 - 1) m pv → Stable lin t (count (lw.Build.items b) + 1 - 1) m tv
+         → Linear.items lin ≡ pre2 ++ (label lf ∷ post2) → lf < Linear.labels lin
+         → LSim lin (count pre2 + 1) (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.links (lw.cmp n) c prev t rest lf b).1) + 1)
+             (lw.links (lw.cmp n) c prev t rest lf b).0 m
+             (rv.links_r (rv.reval f) rc pv tv rest s).0 (rv.links_r (rv.reval f) rc pv tv rest s).1)
+links-sim n f c rc [] ih prev t lf b =
+  (([], grind (append-nil), λ lt. grind, λ lt. grind), λ post lin m s pv tv pre2 post2 is h agree room rm lab sp st isl small.
+    (0, m, agree, λ i lt. refl, refl, refl, inl (refl, st)))
+links-sim n f c rc (op ∷ []) ih prev t lf b = absurd ih
+links-sim n f c rc (op ∷ z ∷ rest) ih prev t lf b =
+  let gi = l_gotoifnot t lf in
+  let bg = lw.emit_ gi b in
+  let rz = lw.cmp n c z bg in
+  let t2 = lw.call_op op prev rz.0 rz.1 in
+  let rr = lw.links (lw.cmp n) c rz.0 t2.0 rest lf t2.1 in
+  let cz = ih.0 bg in
+  let co = op-extends op prev rz.0 rz.1 in
+  let rec = links-sim n f c rc rest ih.1 rz.0 t2.0 lf t2.1 in
+  let iG = item (lw.Build.temps b) gi in
+  let ext : Extends b rr.1 = ((iG ∷ []) ++ (cz.0.0 ++ (co.0 ++ rec.0.0)),
+      grind (rec.0.1, co.1, cz.0.1, append_assoc),
+      λ lt. let h2 = rec.0.2 (grind (lt)) in let h1 = co.2 (grind (lt, h2)) in let h0 = cz.0.2 (grind (lt, h1, h2)) in grind (lt, h0, h1, h2),
+      λ lt. let h2 = rec.0.3 (grind (lt)) in let h1 = co.3 (grind (lt, h2)) in let h0 = cz.0.3 (grind (lt, h1, h2)) in grind (lt, h0, h1, h2)) in
+  (ext, λ post lin m s pv tv pre2 post2 is h agree room rm lab sp st isl small.
+    let J = count (lw.Build.items b) + 1 in
+    let P = count pre2 + 1 in
+    let cZ = count (lw.Build.items rz.1) in
+    let cT = count (lw.Build.items t2.1) in
+    let cR = count (lw.Build.items rr.1) in
+    let is-t : Linear.items lin ≡ lw.Build.items t2.1 ++ (rec.0.0 ++ post) = grind (is, rec.0.1, append_assoc) in
+    let is-z : Linear.items lin ≡ lw.Build.items rz.1 ++ (co.0 ++ (rec.0.0 ++ post)) = grind (is-t, co.1, append_assoc) in
+    let shape-g : Linear.items lin ≡ lw.Build.items b ++ (iG ∷ (cz.0.0 ++ (co.0 ++ (rec.0.0 ++ post)))) = grind (is-z, cz.0.1, append_assoc) in
+    let c-bg : count (lw.Build.items bg) ≡ count (lw.Build.items b) + 1 = grind (count-append (lw.Build.items b) (iG ∷ [])) in
+    let c-z : count (lw.Build.items b) + 1 ≤ cZ = grind (c-bg, cz.0.1, count-append (lw.Build.items bg) cz.0.0) in
+    let c-t : cZ ≤ cT = grind (co.1, count-append (lw.Build.items rz.1) co.0) in
+    let c-r : cT ≤ cR = grind (rec.0.1, count-append (lw.Build.items t2.1) rec.0.0) in
+    let reads-t : read (renumber lin) (operand (tables lin).0 t) m ≡ ok tv = st m (λ i lt. refl) in
+    let gw = gotoifnot-walks lin (lw.Build.items b) (cz.0.0 ++ (co.0 ++ (rec.0.0 ++ post))) pre2 post2 (lw.Build.temps b) lf t tv m
+      shape-g isl h small reads-t in
+    let lr : lw.Build.labels t2.1 ≤ lw.Build.labels rr.1 = rec.0.2 (grind (lab.0, lab.1)) in
+    let lo : lw.Build.labels rz.1 ≤ lw.Build.labels t2.1 = co.2 (grind (lab.0, lab.1, lr)) in
+    let xr : lw.Build.extra t2.1 ≤ lw.Build.extra rr.1 = rec.0.3 (grind (rm.2)) in
+    let xo : lw.Build.extra rz.1 ≤ lw.Build.extra t2.1 = co.3 (grind (rm.2, xr)) in
+    let RUN : rv.RState → rv.Flow × rv.RState = λ s1. rv.then_r (rv.reval f rc z s1)
+      (λ w s2. rv.then_r (rv.op_r op pv w s2) (λ t2v s3. rv.links_r (rv.reval f) rc w t2v rest s3)) in
+    let F : rv.RState → rv.Flow × rv.RState = λ s1. (rv.value (bool false), s1) in
+    elim tv as (λ u. tv ≡ u → LSim lin P J (cR + 1) rr.0 m (rv.decide_r u RUN F s).0 (rv.decide_r u RUN F s).1) [
+      | bool q ↦ λ eq. elim q as (λ p. q ≡ p → LSim lin P J (cR + 1) rr.0 m (rv.decide_r (bool p) RUN F s).0 (rv.decide_r (bool p) RUN F s).1) [
+          | true ↦ λ eq2.
+              let st1 : walk (renumber lin) 1 J m ≡ at (count (lw.Build.items bg) + 1) m = grind (gw, eq, eq2, c-bg) in
+              let sz = cz.1 (co.0 ++ (rec.0.0 ++ post)) lin m s is-z h agree (grind (room, c-t, c-r))
+                (room-at c rz.1 rr.1 m m s s rm (λ lt. grind (xo, xr)) refl refl) (in-range-at rz.1 rr.1 lin lab (λ lt. grind (lo, lr))) in
+              let RZ = rv.reval f rc z s in
+              elim RZ.0 as (λ g. RZ.0 ≡ g → Sim lin (count (lw.Build.items bg) + 1) (cZ + 1) rz.0 m g RZ.1
+                  → LSim lin P J (cR + 1) rr.0 m
+                      (rv.then_r (g, RZ.1) (λ w s2. rv.then_r (rv.op_r op pv w s2) (λ t2v s3. rv.links_r (rv.reval f) rc w t2v rest s3))).0
+                      (rv.then_r (g, RZ.1) (λ w s2. rv.then_r (rv.op_r op pv w s2) (λ t2v s3. rv.links_r (rv.reval f) rc w t2v rest s3))).1) [
+                | rv.value w ↦ λ e2 smz.
+                    let m1 = smz.1 in
+                    let s1 = RZ.1 in
+                    let kz : Keeps (J - 1) m m1 = λ i lt. smz.5 i (grind (lt, c-bg)) in
+                    let sp1 : Stable lin prev (cZ + 1 - 1) m1 pv = stable-later lin prev (J - 1) (cZ + 1 - 1) m m1 pv sp (grind (c-z)) kz in
+                    let ops-st : AllStable lin (prev ∷ rz.0 ∷ []) (pv ∷ w ∷ []) (cZ + 1 - 1) m1 = (sp1, (smz.3, tt)) in
+                    let so = op-sim lin op prev rz.0 pv w rz.1 (rec.0.0 ++ post) m1 s1 is-t h ops-st smz.4 (grind (room, smz.6, c-r)) in
+                    let RO = rv.op_r op pv w s1 in
+                    elim RO.0 as (λ g3. RO.0 ≡ g3 → Sim lin (cZ + 1) (cT + 1) t2.0 m1 g3 RO.1
+                        → LSim lin P J (cR + 1) rr.0 m
+                            (rv.then_r (g3, RO.1) (λ t2v s3. rv.links_r (rv.reval f) rc w t2v rest s3)).0
+                            (rv.then_r (g3, RO.1) (λ t2v s3. rv.links_r (rv.reval f) rc w t2v rest s3)).1) [
+                      | rv.value t2v ↦ λ e3 smo.
+                          let m2 = smo.1 in
+                          let s2 = RO.1 in
+                          let sp2 : Stable lin rz.0 (cT + 1 - 1) m2 w = stable-later lin rz.0 (cZ + 1 - 1) (cT + 1 - 1) m1 m2 w smz.3 (grind (c-t)) smo.5 in
+                          let lr2 = rec.1 post lin m2 s2 w t2v pre2 post2 is h smo.4 (grind (room, smz.6, smo.6))
+                            (room-at c rr.1 rr.1 m m2 s s2 rm (λ lt. grind) (grind (smo.7, smz.7)) (op-len op pv w s1 ∙ reval-len f rc z s))
+                            lab sp2 smo.3 isl small in
+                          let w1 = walk-then (renumber lin) 1 smz.0 J (count (lw.Build.items bg) + 1) m m (at (cZ + 1) m1) st1 smz.2 in
+                          let w2 = walk-then (renumber lin) (1 + smz.0) smo.0 J (cZ + 1) m m1 (at (cT + 1) m2) w1 smo.2 in
+                          let kp : Keeps (J - 1) m m2 = keeps-trans (J - 1) (cZ + 1 - 1) m m1 m2 (grind (c-z)) kz smo.5 in
+                          lsim-then lin P J (cT + 1) (cR + 1) rr.0 m m2 (1 + smz.0 + smo.0)
+                            (rv.links_r (rv.reval f) rc w t2v rest s2).0 (rv.links_r (rv.reval f) rc w t2v rest s2).1
+                            (grind (c-z, c-t)) w2 kp (grind (smo.6, smz.6)) (grind (smo.7, smz.7)) lr2
+                      | rv.threw y ↦ λ e3 smo.
+                          (1 + smz.0 + smo.0, smo.1,
+                           walk-then (renumber lin) (1 + smz.0) smo.0 J (cZ + 1) m m1 _
+                             (walk-then (renumber lin) 1 smz.0 J (count (lw.Build.items bg) + 1) m m (at (cZ + 1) m1) st1 smz.2) smo.2, smo.3)
+                      | rv.broke ↦ λ e3 smo. tt
+                      | rv.continued ↦ λ e3 smo. tt
+                      | rv.returned u ↦ λ e3 smo. tt
+                      | rv.starved ↦ λ e3 smo. tt
+                    ] refl so
+                | rv.threw y ↦ λ e2 smz.
+                    (1 + smz.0, smz.1, walk-then (renumber lin) 1 smz.0 J (count (lw.Build.items bg) + 1) m m _ st1 smz.2, smz.3)
+                | rv.broke ↦ λ e2 smz. tt
+                | rv.continued ↦ λ e2 smz. tt
+                | rv.returned u ↦ λ e2 smz. tt
+                | rv.starved ↦ λ e2 smz. tt
+              ] refl sz
+          | false ↦ λ eq2. (1, m, agree, λ i lt. refl, refl, refl, inr (refl, grind (gw, eq, eq2)))
+        ] refl
+      | other ↦ λ eq. (1, m, grind (gw, eq), agree.0)
+    ] refl)
