@@ -29,6 +29,8 @@ function error_code(msg)
     # JuliaLowering's (1.14): a `local` and a `global` of one name in one scope, by the later one's kind.
     a = match(r"^syntax: (global|local) variable name `([^`]*)` conflicts with an existing (?:local|global) variable from the same scope", msg)
     a !== nothing && return a.captures[1] * ":" * a.captures[2]
+    # A destructuring from a tuple literal of fewer elements (#378).
+    startswith(msg, "syntax: more variables on left hand side than right hand") && return "short"
     "other"
 end
 

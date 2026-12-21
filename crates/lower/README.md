@@ -57,7 +57,10 @@ declares and assigns directly (`direct`; a nested block's are its own):
 
 A name read is its innermost binding, or a global. Binding ids are the order the locals were made.
 A destructuring's names are assigned names of its block, in order, as an assignment's is; its
-pattern resolves as a read would (`r_destructure`), since a write looks a name up as a read does.
+pattern resolves as a read would (`r_destructure`), since a write looks a name up as a read does. One
+from a tuple literal of fewer elements than its pattern is Julia's syntax error (`short_tuple`), which
+JuliaLowering finds while desugaring, before any scope: `any_short` looks for it first, so it comes
+before every scope error of its statement (the difftest found the order).
 
 ## Linearizing
 

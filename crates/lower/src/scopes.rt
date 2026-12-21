@@ -5,6 +5,7 @@ use crate::{Core, Kind};
 use ast::Lit;
 use core::marker::Model;
 use lexer::scan::same;
+use syntax::parser::same_head;
 use syntax::tree::Head;
 
 ghost { use Rattle.lower.specs.Scopes as sc };
@@ -43,11 +44,14 @@ impl Model for Frame {
 #[derive(Drop)]
 pub enum Error {
     Conflict(bool, Vec<u8>),
+    /// More names than a tuple literal on the right has elements (`sc.short_tuple`).
+    ShortTuple,
 }
 
 impl Model for Error {
     ghost Value = { sc.Error };
     ghost Conflict = { sc.conflict };
+    ghost ShortTuple = { sc.short_tuple };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -405,6 +409,51 @@ fn write(env: &[Frame], x: Vec<u8>, v: Res) -> Res
     }
 }
 
+/// A tuple literal's elements counted (`sc.tuple_count`).
+fn tuple_count(c: &Core) -> Option<u64>
+    ensures { result ≡ sc.tuple_count c.now }
+{
+    match c {
+        Core::Head(h) => {
+            if same_head(*h, Head::Tuple) { Some(0) } else { None }
+        }
+        Core::App(p) => match tuple_count(&p.0) {
+            Some(k) => Some(k.saturating_add(1)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a destructuring's tuple literal is short of its pattern (`sc.short`).
+fn short(p: &Core, v: &Core) -> bool
+    ensures { result ≡ sc.short p.now v.now }
+{
+    match tuple_count(v) {
+        Some(m) => match tuple_count(p) {
+            Some(n) => m < n,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether a destructuring anywhere in a tree is short (`sc.any_short`).
+fn any_short(c: &Core) -> bool
+    ensures { result ≡ sc.any_short c.now }
+{
+    match c {
+        Core::App(p) => any_short(&p.0) | any_short(&p.1),
+        Core::Assign(_, v) => any_short(v),
+        Core::Scope(_, b) => any_short(b),
+        Core::LetIn(_, _, p) => any_short(&p.0) | any_short(&p.1),
+        Core::LoopFor(_, p) => any_short(&p.0) | any_short(&p.1),
+        Core::Seq(p) => any_short(&p.0) | any_short(&p.1),
+        Core::Destructure(p) => short(&p.0, &p.1) | any_short(&p.1),
+        _ => false,
+    }
+}
+
 /// A core tree resolved in the frames `env`, innermost first (`sc.res`). `env` is as it was after.
 fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> (Res, State)
     ensures { result ≡ sc.res known.now env.old h c st }
@@ -482,7 +531,10 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
 pub fn resolve(known: &[Vec<u8>], c: Core) -> (Res, State)
     ensures { result ≡ sc.resolve known.now c }
 {
-    let st = State { names: Vec::new(), warns: Vec::new(), err: None };
+    let mut st = State { names: Vec::new(), warns: Vec::new(), err: None };
+    if any_short(&c) {
+        fail(&mut st, Error::ShortTuple);
+    }
     let d = direct(&c);
     let mut env: Vec<Frame> = Vec::new();
     let (fr, ids, st1) = open_block(known, &env, true, false, None, &d, st);
