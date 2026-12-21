@@ -55,38 +55,10 @@ temp-reads lin xs ys t s m v is h room =
 
 -- ---- Layer 2: a global read, outside an index
 
--- How one statement at `count xs + 1`, whose operand is `op`, ends as a flow says: with the value
--- `op` reads after it, at the next statement; or with the exception.
-abbrev pub Ends : Linear → List Item → LOperand → Machine → rv.Flow → Type 0
-Ends lin xs op m (rv.value v) =
-  (walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) (put_value (count xs + 1) v m))
-  × (read (renumber lin) (operand (tables lin).0 op) (put_value (count xs + 1) v m) ≡ ok v)
-Ends lin xs op m (rv.threw y) = walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown y)) m
-Ends lin xs op m other = ⊥
-
--- `reval`'s value or exception for a global, and the code `cmp` emits for it, walked: the same value,
--- which the node's operand reads after one statement, or the same exception.
-pub global-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) (b : lw.Build) (post : List Item) (lin : Linear)
-    (m : Machine) (s : rv.RState)
-    → lw.Ctx.target c ≡ none → rv.RCtx.target rc ≡ none
-    → Linear.items lin ≡ lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1 ++ post → numbered lin ≡ true
-    → Machine.process m ≡ rv.RState.process s
-    → count (lw.Build.items b) < length (Frame.values (Machine.frame m))
-    → Ends lin (lw.Build.items b) (lw.cmp (suc n) c (sc.global x) b).0 m (rv.reval (suc f) rc (sc.global x) s).0
-global-node n f c rc x b post lin m s tc trc is h same room =
-  let xs = lw.Build.items b in
-  let op : (lw.cmp (suc n) c (sc.global x) b).0 ≡ l_temp (lw.Build.temps b) = grind (tc) in
-  let shape : Linear.items lin ≡ xs ++ (item (lw.Build.temps b) (l_atom (l_global main x)) ∷ post) = grind (is, tc, append_assoc) in
-  let walks = global-walks lin xs post (lw.Build.temps b) x m shape in
-  let ev : (rv.reval (suc f) rc (sc.global x) s).0 ≡ rv.flow_of (read_global x (Machine.process m)) = grind (trc, same) in
-  let core : Ends lin xs (l_temp (lw.Build.temps b)) m (rv.flow_of (read_global x (Machine.process m))) =
-    elim (read_global x (Machine.process m)) as (λ o. read_global x (Machine.process m) ≡ o → Ends lin xs (l_temp (lw.Build.temps b)) m (rv.flow_of o)) [
-      | ok v ↦ λ e. (grind (walks, e), temp-reads lin xs post (lw.Build.temps b) (l_atom (l_global main x)) m v shape h room)
-      | thrown y ↦ λ e. grind (walks, e)
-    ] refl in
-  let core2 : Ends lin xs (lw.cmp (suc n) c (sc.global x) b).0 m (rv.flow_of (read_global x (Machine.process m))) =
-    subst (λ (q : LOperand). Ends lin xs q m (rv.flow_of (read_global x (Machine.process m)))) (sym op) core in
-  subst (λ (fl : rv.Flow). Ends lin xs (lw.cmp (suc n) c (sc.global x) b).0 m fl) (sym ev) core2
+-- The values of the statements before `i` (from 0) are as they were: a node's code writes only its own
+-- statements' values, so an earlier node's operand still reads what it did.
+abbrev pub Keeps : ℕ → Machine → Machine → Type 0
+Keeps i m m' = (t : ℕ) → t < i → get_or (Frame.values (Machine.frame m')) t none ≡ get_or (Frame.values (Machine.frame m)) t none
 
 -- ---- The general conclusion: from statement `j`, some steps reach `j'` (the node's end) with its
 -- operand reading `reval`'s value; or the run ends with `reval`'s exception. The process is
@@ -94,7 +66,7 @@ global-node n f c rc x b post lin m s tc trc is h same room =
 abbrev pub Sim : Linear → ℕ → ℕ → LOperand → Machine → rv.Flow → rv.RState → Type 0
 Sim lin j j' op m (rv.value v) s' =
   (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ at j' m') × (read (renumber lin) (operand (tables lin).0 op) m' ≡ ok v)
-  × (Machine.process m' ≡ rv.RState.process s')
+  × (Machine.process m' ≡ rv.RState.process s') × Keeps (j - 1) m m'
 Sim lin j j' op m (rv.threw y) s' =
   (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ ended (finished (thrown y)) m') × (Machine.process m' ≡ rv.RState.process s')
 Sim lin j j' op m other s' = Unit {0}
@@ -107,6 +79,38 @@ unreachable-walks lin xs ys t m is =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some unreachable =
     grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t l_unreachable) in
   grind (found)
+
+-- ---- Layer 2: a global read, outside an index
+
+-- `reval`'s value or exception for a global, and the code `cmp` emits for it, walked: one statement,
+-- which stores the value for the node's operand to read, or ends the run with the exception.
+pub global-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) (b : lw.Build) (post : List Item) (lin : Linear)
+    (m : Machine) (s : rv.RState)
+    → lw.Ctx.target c ≡ none → rv.RCtx.target rc ≡ none
+    → Linear.items lin ≡ lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1 ++ post → numbered lin ≡ true
+    → Machine.process m ≡ rv.RState.process s
+    → count (lw.Build.items b) < length (Frame.values (Machine.frame m))
+    → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1) + 1)
+        (lw.cmp (suc n) c (sc.global x) b).0 m (rv.reval (suc f) rc (sc.global x) s).0 (rv.reval (suc f) rc (sc.global x) s).1
+global-node n f c rc x b post lin m s tc trc is h same room =
+  let xs = lw.Build.items b in
+  let t = lw.Build.temps b in
+  let item1 = item t (l_atom (l_global main x)) in
+  let shape : Linear.items lin ≡ xs ++ (item1 ∷ post) = grind (is, tc, append_assoc) in
+  let walks = global-walks lin xs post t x m shape in
+  let j' : count (lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1) + 1 ≡ count xs + 2 = grind (tc, count-append xs (item1 ∷ [])) in
+  let op : (lw.cmp (suc n) c (sc.global x) b).0 ≡ l_temp t = grind (tc) in
+  let st : (rv.reval (suc f) rc (sc.global x) s).1 ≡ s = grind (trc) in
+  let ev : (rv.reval (suc f) rc (sc.global x) s).0 ≡ rv.flow_of (read_global x (Machine.process m)) = grind (trc, same) in
+  let core : Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of (read_global x (Machine.process m))) s =
+    elim (read_global x (Machine.process m)) as (λ o. read_global x (Machine.process m) ≡ o → Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) s) [
+      | ok v ↦ λ e.
+          let keeps : Keeps (count xs) m (put_value (count xs + 1) v m) = λ i lt. grind (lt, elements, lengths) in
+          (1, put_value (count xs + 1) v m, grind (walks, e), temp-reads lin xs post t (l_atom (l_global main x)) m v shape h room,
+            grind (same), grind (keeps))
+      | thrown y ↦ λ e. (1, m, grind (walks, e), same)
+    ] refl in
+  grind (core, j', op, st, ev)
 
 -- ---- Layer 2: a literal
 
@@ -125,7 +129,7 @@ literal-node n f c rc l b post lin m s is same =
           (lw.cmp (suc n) c (sc.r_lit l) b).0 m (rv.reval (suc f) rc (sc.r_lit l) s).0 (rv.reval (suc f) rc (sc.r_lit l) s).1) [
     | ok v ↦ λ ev.
         let j = count (lw.Build.items b) + 1 in
-        let here : Sim lin j j (l_literal v) m (rv.value v) s = (0, m, refl, refl, same) in
+        let here : Sim lin j j (l_literal v) m (rv.value v) s = (0, m, refl, refl, same, λ t lt. refl) in
         grind (ev, here)
     | thrown y ↦ λ ev.
         let shape : Linear.items lin ≡ lw.Build.items b ++ (item (lw.Build.temps b) l_unreachable ∷ post) = grind (is, ev, append_assoc) in
