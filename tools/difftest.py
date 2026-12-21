@@ -1033,9 +1033,10 @@ def gen_report_text(c):
 def gen_program_text(c):
     """A program for a syntax error's whole report (#533): as gen_report_text's pieces, but never a
     closing bracket first (Julia 1.14.0-rc1 crashes on one, #537) and no bare `\`, a Base name that jattle
-    refuses before it reaches the error. Two known differences are left out until they are fixed: an
-    invalid escape (`"\q"`, whose adjoint in brackets #538 parses differently) and `;;` (a call's
-    `parameters` move first in Julia's tree, which decides the error node it lifts, #296)."""
+    refuses before it reaches the error. Two known differences are left out: a closed string that a `'`
+    could follow (ADR 0001 case 0002, #47: Julia's lexer swallows what follows `"…"'`, which jattle
+    fixes), and `;;` (a call's `parameters` move first in Julia's tree, which decides the error node it
+    lifts, #296)."""
     pieces = [b"\n", b"\t", b" ", b"x = 1\n", b"y = ", b"1 2", b"(", b")", b"[", b"]", b"g(1,", b"\n  2 3)", b"begin\n", b"end",
               "一二 = ".encode(), "é = 2\n".encode(), "β = ".encode(), b"@@", b"\"s", b"'", b"1 +", b"=",
               b"\r\n", b"#c\n", b"if true", b"::", "😀".encode(), b"  ", b"(1,\n2,\n3 4)", b"function f(\n", b"z = [1 2;\n3 4 5\n", b"let\n"]
