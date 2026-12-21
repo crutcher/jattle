@@ -1,0 +1,75 @@
+-- Running lowered code a number of steps at a time (#336): `walk` runs `k` statements and stops where
+-- control is, so a proof about a segment of code can run just that segment, and `run_from` is `walk`
+-- followed by the rest. Exported for lowering's proofs; see ../README.md.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from std.Path use ap, refl, ◌≡◌
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, run_from, stmt_at, step, Control, next, jump, returned
+from Rattle.eval.specs.Monad use done, fail
+from Rattle.base.specs use ok, thrown, unsupported
+from std.Option use some, none
+
+-- Where `k` statements leave a run: at statement `i`, or ended.
+pub data Walked : Type 0 where
+  at : ℕ → Machine → Walked
+  ended : Result → Machine → Walked
+
+-- `k` statements from statement `i`, each going where it sends control.
+abbrev pub walk : CodeInfo → ℕ → ℕ → Machine → Walked
+walk ci zero i m = at i m
+walk ci (suc k) i m = elim (stmt_at ci i) [
+  | none ↦ ended (finished (thrown unsupported)) m
+  | some st ↦ elim (step ci i st m).0 [
+      | done c ↦ elim c [
+          | next ↦ walk ci k (suc i) (step ci i st m).1
+          | jump l ↦ walk ci k l (step ci i st m).1
+          | returned v ↦ ended (finished (ok v)) (step ci i st m).1
+        ]
+      | fail y ↦ ended (finished (thrown y)) (step ci i st m).1
+    ]
+]
+
+-- After a walk: the run goes on from where it is, or has ended.
+abbrev pub resume : CodeInfo → ℕ → Walked → Result × Machine
+resume ci f (at i m) = run_from ci f i m
+resume ci f (ended r m) = (r, m)
+
+-- A run with `k + f` fuel is `k` statements, then the rest with `f`.
+pub run_from-walk : (ci : CodeInfo) (k f i : ℕ) (m : Machine) → run_from ci (k + f) i m ≡ resume ci f (walk ci k i m)
+run_from-walk ci zero f i m = grind
+run_from-walk ci (suc k) f i m =
+  let n : suc k + f ≡ suc (k + f) = omega in
+  elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → run_from ci (suc k + f) i m ≡ resume ci f (walk ci (suc k) i m)) [
+    | none ↦ λ e. grind (e, n)
+    | some st ↦ λ e.
+        elim (step ci i st m).0 as (λ x. (step ci i st m).0 ≡ x → run_from ci (suc k + f) i m ≡ resume ci f (walk ci (suc k) i m)) [
+          | done c ↦ λ d. elim c as (λ y. c ≡ y → run_from ci (suc k + f) i m ≡ resume ci f (walk ci (suc k) i m)) [
+              | next ↦ λ q. grind (e, n, d, q, run_from-walk ci k f (suc i) (step ci i st m).1)
+              | jump l ↦ λ q. grind (e, n, d, q, run_from-walk ci k f l (step ci i st m).1)
+              | returned v ↦ λ q. grind (e, n, d, q)
+            ] refl
+          | fail y ↦ λ d. grind (e, n, d)
+        ] refl
+  ] refl
+
+-- Walks compose: `j` statements, then `k` more.
+abbrev pub then_walk : CodeInfo → ℕ → Walked → Walked
+then_walk ci k (at i m) = walk ci k i m
+then_walk ci k (ended r m) = ended r m
+
+pub walk-append : (ci : CodeInfo) (j k i : ℕ) (m : Machine) → walk ci (j + k) i m ≡ then_walk ci k (walk ci j i m)
+walk-append ci zero k i m = grind
+walk-append ci (suc j) k i m =
+  let n : suc j + k ≡ suc (j + k) = omega in
+  elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → walk ci (suc j + k) i m ≡ then_walk ci k (walk ci (suc j) i m)) [
+    | none ↦ λ e. grind (e, n)
+    | some st ↦ λ e.
+        elim (step ci i st m).0 as (λ x. (step ci i st m).0 ≡ x → walk ci (suc j + k) i m ≡ then_walk ci k (walk ci (suc j) i m)) [
+          | done c ↦ λ d. elim c as (λ y. c ≡ y → walk ci (suc j + k) i m ≡ then_walk ci k (walk ci (suc j) i m)) [
+              | next ↦ λ q. grind (e, n, d, q, walk-append ci j k (suc i) (step ci i st m).1)
+              | jump l ↦ λ q. grind (e, n, d, q, walk-append ci j k l (step ci i st m).1)
+              | returned v ↦ λ q. grind (e, n, d, q)
+            ] refl
+          | fail y ↦ λ d. grind (e, n, d)
+        ] refl
+  ] refl

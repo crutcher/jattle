@@ -63,6 +63,16 @@ the conformance run (#292) will use it.
 | [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `MS S A`, a step over a state `S` that gives an `A` or fails (`StateT S (Either Exception)`); `M` is it over the tree evaluator's `State`, with `pure`, `bind`, `throw`, `lift` and `traverse`; the monad laws and `traverse-snoc` (one more at the end is one more step after the rest) proved; and `values-is-traverse`, which proves the hand-threaded `values` a traverse. #336's `eval_ir` is written with it. |
 | [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
 
+## Exported lemmas (`lemmas/Walk.antt`, #336)
+
+For lowering's proofs, which run one segment of lowered code at a time: `Rattle.eval.specs.Lemmas.Walk`.
+
+| Name | Says |
+|---|---|
+| `walk ci k i m` | `k` statements from statement `i`, each going where it sends control: `at j m'`, or `ended r m'`. |
+| `run_from-walk` | A run with `k + f` fuel is `walk` for `k` statements, then the rest with `f` (`resume`). |
+| `walk-append` | Walks compose: `j + k` statements are `j`, then `k` (`then_walk`). |
+
 ## How it is checked
 
 - **Proofs:** every function is proved equal to its spec.
