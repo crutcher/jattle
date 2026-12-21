@@ -159,6 +159,9 @@ claims are structural.
 
 ### Types and subtyping
 
+[`design/types.md`](design/types.md) surveys what Julia 1.14 does on Stage A, and where its `<:` departs
+from set semantics (#540, #541).
+
 The spec is a declarative subtype relation, given as inference rules in AnTT. It is built in two
 stages. Stage A covers `Any`, `Union{}`, nominal abstract and concrete types with their declared
 supertypes, tuples (with a trailing `Vararg`), and finite unions. Stage B adds parametric types,
