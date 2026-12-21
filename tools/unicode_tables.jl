@@ -33,34 +33,6 @@ const aliases = Dict('−' => '-', '·' => '⋅', '·' => '⋅')
 isop(c) = (haskey(ops, c) || c in own) && !haskey(aliases, c)
 kindof(c) = c in own ? JS.Kind(string(c)) : JS.Kind("Operator")
 
-# Characters an identifier's normalization could change (#73). JuliaSyntax's `normalize_identifier` is
-# NFC (utf8proc's STABLE | COMPOSE) with Base's `_julia_charmap` fold. A character is unstable if the fold
-# maps it, if NFC changes it alone, or if it could join a neighbour: a combining mark, a Hangul jamo, or
-# any character that follows another in some decomposition.
-# Every other character is NFC, fold-free, and can't compose with what's next to it, so an identifier of
-# them is its own normal form, and comparing bytes compares names as Julia does.
-const U = Base.Unicode
-const marks = (U.UTF8PROC_CATEGORY_MN, U.UTF8PROC_CATEGORY_MC, U.UTF8PROC_CATEGORY_ME)
-isjamo(c) = 0x1100 <= UInt32(c) <= 0x11ff || 0xa960 <= UInt32(c) <= 0xa97f || 0xd7b0 <= UInt32(c) <= 0xd7ff
-# The characters that can follow another in a decomposition: what can join a neighbour in a composition.
-# Mostly marks and jamo, but not only (Unicode 16's Kirat Rai U+16D67 is a letter).
-const partners = Set{Char}()
-for u in 0x80:0x10ffff
-    (0xd800 <= u <= 0xdfff) && continue
-    union!(partners, collect(U.normalize(string(Char(u)), :NFD))[2:end])
-end
-isunstable(c) = haskey(U._julia_charmap, UInt32(c)) || U.normalize(string(c), :NFC) != string(c) ||
-    U.category_code(c) in marks || isjamo(c) || c in partners
-# The check that makes that so: whatever a character decomposes to, its parts after the first are
-# unstable, so no composition can join two stable characters.
-for u in 0x80:0x10ffff
-    (0xd800 <= u <= 0xdfff) && continue
-    parts = collect(U.normalize(string(Char(u)), :NFD))
-    for c in parts[2:end]
-        isunstable(c) || error("U+$(string(u, base = 16)) decomposes with U+$(string(UInt32(c), base = 16)), which isn't unstable")
-    end
-end
-
 tables = [
     ("space", "Whitespace", T.iswhitespace),
     ("identifier_start", "Characters that can start an identifier", T.is_identifier_start_char),
@@ -73,7 +45,6 @@ tables = [
     ("operator", "Operators of one character", isop),
     ("operator_without_suffix", "Operators that take no suffix", c -> isop(c) && !T.optakessuffix(kindof(c))),
     ("print", "Printable characters, as Julia's `isprint`, which `repr` uses", isprint),
-    ("unstable", "Characters that an identifier's normalization (NFC and Julia's fold) could change, or that could join a neighbour (#73)", isunstable),
 ]
 
 const_name(name) = uppercase(name)
