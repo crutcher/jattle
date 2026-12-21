@@ -1,0 +1,254 @@
+//! Lowering's labelled linear form (`specs/Linear.antt`, #335), and `renumber`, proved to give the spec's
+//! `CodeInfo`. The tables of statement indices are `Vec`s indexed by id, so renumbering is linear in the
+//! code's length.
+
+use base::print;
+use base::values::Value;
+use core::marker::Model;
+
+use crate::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+
+ghost { use Rattle.ir.specs.Linear as lin };
+ghost { from native.List use get_or, replicate };
+
+/// An operand (`lin.LOperand`): a value of an earlier statement is named by its temporary id.
+#[derive(Drop)]
+pub enum LOperand {
+    Slot(usize),
+    Temp(usize),
+    Global(Module, Vec<u8>),
+    Literal(Value),
+}
+
+impl Model for LOperand {
+    ghost Value = { lin.LOperand };
+    ghost Slot = { lin.l_slot };
+    ghost Temp = { lin.l_temp };
+    ghost Global = { lin.l_global };
+    ghost Literal = { lin.l_literal };
+}
+
+/// An assignment's left side (`lin.LTarget`).
+#[derive(Drop)]
+pub enum LTarget {
+    ToSlot(usize),
+    ToGlobal(Module, Vec<u8>),
+}
+
+impl Model for LTarget {
+    ghost Value = { lin.LTarget };
+    ghost ToSlot = { lin.l_to_slot };
+    ghost ToGlobal = { lin.l_to_global };
+}
+
+/// An assignment's value (`lin.LRhs`).
+#[derive(Drop)]
+pub enum LRhs {
+    Call(Vec<LOperand>),
+    Atom(LOperand),
+}
+
+impl Model for LRhs {
+    ghost Value = { lin.LRhs };
+    ghost Call = { lin.l_rhs_call };
+    ghost Atom = { lin.l_rhs_atom };
+}
+
+/// A statement (`lin.LStmt`), whose jumps go to labels.
+#[derive(Drop)]
+pub enum LStmt {
+    Call(Vec<LOperand>),
+    Atom(LOperand),
+    Assign(LTarget, LRhs),
+    Goto(usize),
+    GotoIfNot(LOperand, usize),
+    Ret(LOperand),
+    Unreachable,
+    Newvar(usize),
+    Isdefined(usize),
+}
+
+impl Model for LStmt {
+    ghost Value = { lin.LStmt };
+    ghost Call = { lin.l_call };
+    ghost Atom = { lin.l_atom };
+    ghost Assign = { lin.l_assign };
+    ghost Goto = { lin.l_goto };
+    ghost GotoIfNot = { lin.l_gotoifnot };
+    ghost Ret = { lin.l_ret };
+    ghost Unreachable = { lin.l_unreachable };
+    ghost Newvar = { lin.l_newvar };
+    ghost Isdefined = { lin.l_isdefined };
+}
+
+/// A statement with the temporary that names its value, or a label (`lin.Item`).
+#[derive(Drop)]
+pub enum Item {
+    Item(usize, LStmt),
+    Label(usize),
+}
+
+impl Model for Item {
+    ghost Value = { lin.Item };
+    ghost Item = { lin.item };
+    ghost Label = { lin.label };
+}
+
+/// Lowered code before numbering (`lin.Linear`).
+#[derive(Drop)]
+pub struct Linear {
+    pub items: Vec<Item>,
+    pub temps: usize,
+    pub labels: usize,
+    pub slotnames: Vec<Vec<u8>>,
+    pub nargs: usize,
+}
+
+impl Model for Linear {
+    ghost Value = { lin.Linear };
+    ghost Linear = {
+        λ items temps labels slotnames nargs. record { items = items; temps = temps; labels = labels; slotnames = slotnames; nargs = nargs }
+    };
+}
+
+/// `n` zeros.
+fn zeros(n: usize) -> Vec<usize>
+    ensures { result ≡ replicate n 0 }
+{
+    let mut out: Vec<usize> = Vec::new();
+    while out.len() < n {
+        out.push(0);
+    }
+    out
+}
+
+/// Each temporary's statement index and each label's next statement (`lin.tables`).
+pub fn tables(l: &Linear) -> (Vec<usize>, Vec<usize>)
+    ensures { result ≡ lin.tables l.now }
+{
+    let mut ts = zeros(l.temps);
+    let mut ls = zeros(l.labels);
+    // How many statements have gone by: the next one's index is one more.
+    let mut seen: usize = 0;
+    for it in l.items.iter() {
+        match it {
+            Item::Item(t, _) => {
+                if *t < ts.len() {
+                    ts[*t] = seen + 1;
+                }
+                seen += 1;
+            }
+            Item::Label(k) => {
+                if *k < ls.len() {
+                    ls[*k] = seen + 1;
+                }
+            }
+        }
+    }
+    (ts, ls)
+}
+
+/// An element of a table, 0 past its end.
+fn at(table: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or table.now i 0 }
+{
+    if i < table.len() { table[i] } else { 0 }
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    print::append(&mut out, bytes);
+    out
+}
+
+/// An operand, numbered (`lin.operand`).
+pub fn operand(ts: &[usize], x: &LOperand) -> Operand
+    ensures { result ≡ lin.operand ts.now x.now }
+{
+    match x {
+        LOperand::Slot(s) => Operand::Slot(*s),
+        LOperand::Temp(t) => Operand::Ssa(at(ts, *t)),
+        LOperand::Global(m, n) => Operand::Global(*m, copy(n)),
+        LOperand::Literal(v) => Operand::Literal(*v),
+    }
+}
+
+/// Operands, numbered (`lin.operands`).
+pub fn operands(ts: &[usize], xs: &[LOperand]) -> Vec<Operand>
+    ensures { result ≡ lin.operands ts.now xs.now }
+{
+    let mut out: Vec<Operand> = Vec::new();
+    for x in xs {
+        out.push(operand(ts, x));
+    }
+    out
+}
+
+fn target(t: &LTarget) -> Target
+    ensures { result ≡ lin.target t.now }
+{
+    match t {
+        LTarget::ToSlot(s) => Target::ToSlot(*s),
+        LTarget::ToGlobal(m, n) => Target::ToGlobal(*m, copy(n)),
+    }
+}
+
+fn rhs(ts: &[usize], r: &LRhs) -> Rhs
+    ensures { result ≡ lin.rhs ts.now r.now }
+{
+    match r {
+        LRhs::Call(xs) => Rhs::Call(operands(ts, xs)),
+        LRhs::Atom(x) => Rhs::Atom(operand(ts, x)),
+    }
+}
+
+/// A statement, numbered (`lin.stmt`).
+pub fn stmt(ts: &[usize], ls: &[usize], s: &LStmt) -> Stmt
+    ensures { result ≡ lin.stmt ts.now ls.now s.now }
+{
+    match s {
+        LStmt::Call(xs) => Stmt::Call(operands(ts, xs)),
+        LStmt::Atom(x) => Stmt::Atom(operand(ts, x)),
+        LStmt::Assign(t, r) => Stmt::Assign(target(t), rhs(ts, r)),
+        LStmt::Goto(k) => Stmt::Goto(at(ls, *k)),
+        LStmt::GotoIfNot(c, k) => Stmt::GotoIfNot(operand(ts, c), at(ls, *k)),
+        LStmt::Ret(x) => Stmt::Ret(operand(ts, x)),
+        LStmt::Unreachable => Stmt::Unreachable,
+        LStmt::Newvar(v) => Stmt::Newvar(*v),
+        LStmt::Isdefined(v) => Stmt::Isdefined(*v),
+    }
+}
+
+/// The statements, numbered, with the labels dropped (`lin.stmts`).
+pub fn stmts(ts: &[usize], ls: &[usize], items: &[Item]) -> Vec<Stmt>
+    ensures { result ≡ lin.stmts ts.now ls.now items.now }
+{
+    let mut out: Vec<Stmt> = Vec::new();
+    for it in items {
+        if let Item::Item(_, s) = it {
+            out.push(stmt(ts, ls, s));
+        }
+    }
+    out
+}
+
+/// The slots' names, copied.
+fn names(ns: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ ns.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for n in ns {
+        out.push(copy(n));
+    }
+    out
+}
+
+/// Lowered code, numbered (`lin.renumber`).
+pub fn renumber(l: &Linear) -> CodeInfo
+    ensures { result ≡ lin.renumber l.now }
+{
+    let (ts, ls) = tables(l);
+    CodeInfo { code: stmts(&ts, &ls, &l.items), slotnames: names(&l.slotnames), nargs: l.nargs }
+}

@@ -1,0 +1,103 @@
+-- The labelled linear form (#335): what lowering emits before its statements are numbered, as in
+-- JuliaLowering's linear IR. A statement's value is named by a temporary id, a jump's target by a label
+-- id, and a label stands between the statements, naming the next one. `renumber` makes `CodeInfo`:
+-- one pass records each temporary's and each label's statement index, in tables indexed by id, and a
+-- second rewrites the statements. Ids come from counters, so the tables are as long as the counters.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.List use get_or, set, replicate
+from std.List use List, [], ◌∷◌
+from Rattle.base.specs use Value
+from Rattle.ir.specs use
+    Module, Operand, slot, ssa, global, literal, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom, Stmt, call, atom,
+    assign, goto, gotoifnot, ret, unreachable, newvar, isdefined, CodeInfo
+
+pub data LOperand : Type 0 where
+  l_slot : ℕ → LOperand
+  l_temp : ℕ → LOperand
+  l_global : Module → List ℕ → LOperand
+  l_literal : Value → LOperand
+
+pub data LTarget : Type 0 where
+  l_to_slot : ℕ → LTarget
+  l_to_global : Module → List ℕ → LTarget
+
+pub data LRhs : Type 0 where
+  l_rhs_call : List LOperand → LRhs
+  l_rhs_atom : LOperand → LRhs
+
+-- `ir`'s statements, with labels for jump targets.
+pub data LStmt : Type 0 where
+  l_call : List LOperand → LStmt
+  l_atom : LOperand → LStmt
+  l_assign : LTarget → LRhs → LStmt
+  l_goto : ℕ → LStmt
+  l_gotoifnot : LOperand → ℕ → LStmt
+  l_ret : LOperand → LStmt
+  l_unreachable : LStmt
+  l_newvar : ℕ → LStmt
+  l_isdefined : ℕ → LStmt
+
+-- A statement with the temporary that names its value, or a label.
+pub data Item : Type 0 where
+  item : ℕ → LStmt → Item
+  label : ℕ → Item
+
+-- Lowered code before numbering: its items, how many temporaries and labels it uses, and its slots.
+pub record Linear : Type 0 where
+  pub items : List Item
+  pub temps : ℕ
+  pub labels : ℕ
+  pub slotnames : List (List ℕ)
+  pub nargs : ℕ
+
+-- ---- The tables
+
+-- Each temporary's statement and each label's next statement, as indices from `i`.
+abbrev pub scan : List Item → ℕ → List ℕ → List ℕ → List ℕ × List ℕ
+scan [] i ts ls = (ts, ls)
+scan (item t s ∷ rest) i ts ls = scan rest (suc i) (set ts t i) ls
+scan (label l ∷ rest) i ts ls = scan rest i ts (set ls l i)
+
+abbrev pub tables : Linear → List ℕ × List ℕ
+tables lin = scan (Linear.items lin) 1 (replicate (Linear.temps lin) 0) (replicate (Linear.labels lin) 0)
+
+-- ---- Rewriting
+
+abbrev pub operand : List ℕ → LOperand → Operand
+operand ts (l_slot s) = slot s
+operand ts (l_temp t) = ssa (get_or ts t 0)
+operand ts (l_global m n) = global m n
+operand ts (l_literal v) = literal v
+
+abbrev pub operands : List ℕ → List LOperand → List Operand
+operands ts [] = []
+operands ts (x ∷ xs) = operand ts x ∷ operands ts xs
+
+abbrev pub target : LTarget → Target
+target (l_to_slot s) = to_slot s
+target (l_to_global m n) = to_global m n
+
+abbrev pub rhs : List ℕ → LRhs → Rhs
+rhs ts (l_rhs_call xs) = rhs_call (operands ts xs)
+rhs ts (l_rhs_atom x) = rhs_atom (operand ts x)
+
+abbrev pub stmt : List ℕ → List ℕ → LStmt → Stmt
+stmt ts ls (l_call xs) = call (operands ts xs)
+stmt ts ls (l_atom x) = atom (operand ts x)
+stmt ts ls (l_assign t r) = assign (target t) (rhs ts r)
+stmt ts ls (l_goto l) = goto (get_or ls l 0)
+stmt ts ls (l_gotoifnot c l) = gotoifnot (operand ts c) (get_or ls l 0)
+stmt ts ls (l_ret x) = ret (operand ts x)
+stmt ts ls l_unreachable = unreachable
+stmt ts ls (l_newvar s) = newvar s
+stmt ts ls (l_isdefined s) = isdefined s
+
+abbrev pub stmts : List ℕ → List ℕ → List Item → List Stmt
+stmts ts ls [] = []
+stmts ts ls (item t s ∷ rest) = stmt ts ls s ∷ stmts ts ls rest
+stmts ts ls (label l ∷ rest) = stmts ts ls rest
+
+abbrev pub renumber : Linear → CodeInfo
+renumber lin =
+  let tb = tables lin in
+  record { code = stmts tb.0 tb.1 (Linear.items lin); slotnames = Linear.slotnames lin; nargs = Linear.nargs lin }
