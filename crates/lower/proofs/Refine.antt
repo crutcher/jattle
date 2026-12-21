@@ -13,7 +13,8 @@ from Rattle.ir.specs.Linear use LOperand, LStmt
 from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base, slot
 from Rattle.ir.specs.Linear use l_slot
-from Rattle.ir.specs.Linear use l_temp, l_assign, l_to_slot, l_rhs_atom
+from Rattle.ir.specs.Linear use l_temp, l_assign, l_to_slot, l_rhs_atom, l_newvar
+from Rattle.ir.specs use newvar
 from Rattle.ir.specs use assign, to_slot, rhs_atom, to_global
 from Rattle.ir.specs.Linear use l_to_global
 from Rattle.eval.specs.Process use Process, find, assignable, set_globals
@@ -672,3 +673,88 @@ seq-node n f c rc x y ihx ihy = λ b.
       | rv.returned u ↦ λ e sm. tt
       | rv.starved ↦ λ e sm. tt
     ] refl sx)
+
+-- ---- Blocks
+
+-- Each id is below the counters' top, so `sat_add k 1` is `k + 1`.
+abbrev pub AllSmall : List ℕ → Type 0
+AllSmall [] = Unit {0}
+AllSmall (k ∷ ks) = (k < lw.top) × AllSmall ks
+
+-- A `newvar` statement, walked: the slot made undefined, and the run going on.
+pub newvar-walks : (lin : Linear) (xs ys : List Item) (t k : ℕ) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_newvar (k + 1)) ∷ ys)
+    → walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) (put_slot (k + 1) none m)
+newvar-walks lin xs ys t k m is =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (newvar (k + 1)) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_newvar (k + 1))) in
+  grind (found)
+
+-- `newvars` only appends.
+pub newvars-extends : (ids : List ℕ) (b : lw.Build) → Extends b (lw.newvars ids b)
+newvars-extends [] b = ([], grind (append-nil))
+newvars-extends (k ∷ ks) b =
+  let b1 = lw.emit_ (l_newvar (lw.sat_add k 1)) b in
+  let r = newvars-extends ks b1 in
+  ((item (lw.Build.temps b) (l_newvar (lw.sat_add k 1)) ∷ []) ++ r.0, grind (r.1, append_assoc))
+
+-- A block's locals made undefined: its `newvar`s, walked, do what `reval`'s `undefine` does.
+pub newvars-sim : (lin : Linear) (ids : List ℕ) (b : lw.Build) (post : List Item) (m : Machine) (s : rv.RState) → AllSmall ids
+    → Linear.items lin ≡ lw.Build.items (lw.newvars ids b) ++ post → Agree m s
+    → (m' : Machine) × (walk (renumber lin) (length ids) (count (lw.Build.items b) + 1) m ≡ at (count (lw.Build.items (lw.newvars ids b)) + 1) m')
+      × Agree m' (rv.undefine ids s) × Keeps (count (lw.Build.items b)) m m'
+      × (length (Frame.values (Machine.frame m')) ≡ length (Frame.values (Machine.frame m)))
+newvars-sim lin [] b post m s small is agree = (m, refl, agree, λ i lt. refl, refl)
+newvars-sim lin (k ∷ ks) b post m s small is agree =
+  let b1 = lw.emit_ (l_newvar (lw.sat_add k 1)) b in
+  let sat : lw.sat_add k 1 ≡ k + 1 = grind (small.0) in
+  let item1 = item (lw.Build.temps b) (l_newvar (k + 1)) in
+  let items1 : lw.Build.items b1 ≡ lw.Build.items b ++ (item1 ∷ []) = grind (sat) in
+  let rest = newvars-extends ks b1 in
+  let shape : Linear.items lin ≡ lw.Build.items b ++ (item1 ∷ (rest.0 ++ post)) = grind (is, rest.1, items1, append_assoc) in
+  let m1 = put_slot (k + 1) none m in
+  let s1 = rv.with_locals (set (rv.RState.locals s) k none) s in
+  let agree1 : Agree m1 s1 =
+    (agree.0, λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths)) in
+  let tail = newvars-sim lin ks b1 post m1 s1 small.1 (grind (is, sat)) agree1 in
+  let w1 = newvar-walks lin (lw.Build.items b) (rest.0 ++ post) (lw.Build.temps b) k m shape in
+  let lk : length (k ∷ ks) ≡ 1 + length ks = grind (lengths) in
+  (tail.0,
+   ap (λ q. walk (renumber lin) q (count (lw.Build.items b) + 1) m) lk
+     ∙ walk-append (renumber lin) 1 (length ks) (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) (length ks)) w1
+     ∙ grind (tail.1, items1, count-append (lw.Build.items b) (item1 ∷ [])),
+   tail.2,
+   λ i lt. grind (tail.3 i (grind (lt, items1, count-append (lw.Build.items b) (item1 ∷ [])))),
+   grind (tail.4))
+
+-- A block: its locals made undefined, then its body, does what `reval` does with it.
+pub block-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (ids : List ℕ) (body : Res) → AllSmall ids → NodeSim n f c rc body
+    → NodeSim (suc n) (suc f) c rc (sc.block ids body)
+block-node n f c rc ids body small ih = λ b.
+  let bn = lw.newvars ids b in
+  let rb = lw.cmp n c body bn in
+  let nx = newvars-extends ids b in
+  let cb = ih bn in
+  (( nx.0 ++ cb.0.0, grind (nx.1, cb.0.1, append_assoc)), λ post lin m s is h agree room.
+    let nv = newvars-sim lin ids b (cb.0.0 ++ post) m s small (grind (is, cb.0.1, append_assoc)) agree in
+    let m1 = nv.0 in
+    let s1 = rv.undefine ids s in
+    let sb = cb.1 post lin m1 s1 is h nv.2 (grind (room, nv.4)) in
+    let le : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items bn) + 1 - 1 = grind (nx.1, count-append (lw.Build.items b) nx.0) in
+    let RB = rv.reval f rc body s1 in
+    elim RB.0 as (λ g. RB.0 ≡ g → Sim lin (count (lw.Build.items bn) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m1 g RB.1
+        → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m g RB.1) [
+      | rv.value u ↦ λ e sm.
+          (length ids + sm.0, sm.1,
+           walk-append (renumber lin) (length ids) sm.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm.0) nv.1 ∙ sm.2,
+           sm.3, sm.4,
+           keeps-trans (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items bn) + 1 - 1) m m1 sm.1 le (λ i lt. nv.3 i (grind (lt))) sm.5,
+           sm.6 ∙ nv.4)
+      | rv.threw z ↦ λ e sm.
+          (length ids + sm.0, sm.1,
+           walk-append (renumber lin) (length ids) sm.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm.0) nv.1 ∙ sm.2, sm.3)
+      | rv.broke ↦ λ e sm. tt
+      | rv.continued ↦ λ e sm. tt
+      | rv.returned u ↦ λ e sm. tt
+      | rv.starved ↦ λ e sm. tt
+    ] refl sb)
