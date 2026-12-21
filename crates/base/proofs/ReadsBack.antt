@@ -1,0 +1,358 @@
+-- A printed Float64 reads back as itself (#322). `shortest` takes its digits only from inside the
+-- float's rounding interval; reading them rounds to the float. This file starts with the first half.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.base.specs.Shortest use at, search, shortest, ten, value, inside, low_end, high_end, unit, significand, binade, field
+from std.Bool use Bool, false, true
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleGenerated.Prelude use ◌⊎◌, inl, inr
+from Rattle.nat.specs use round_up
+from Rattle.nat.types use NearestEven
+from native.Bool use eqb, ltb, leb
+from std.Bool use cond, ◌&&◌, ◌||◌
+from native.Nat use div-eq_of_lt-le, mod-add-div, mod-lt, le-div_iff_mul-le, div-lt_iff_lt-mul, pow-add, mul-pos
+from native.Nat use le_of_mul-le-mul_right, lt_of_mul-lt-mul_right, one-le-pow, mul-le-mul_right, mul-lt-mul_of_pos_right, mul-le-mul_left
+from native.Bits use two-pow-pos, two-pow-le-two-pow
+from Rattle.nat.specs use width
+from Rattle.nat.specs.Lemmas.Widths use width-of-bounds, width-bounds
+from Rattle.nat.specs.Lemmas.Ieee use ratio_cut, ratio_rounded, float-ratio
+from RattleIeee.Round use round
+from RattleIeee.Float use binary64
+from RattleIeee.Bits use of_bits
+from native.Nat use div-add-mod'
+from std.Logic use ◌↔◌
+
+-- A candidate `at` gives is inside the interval: the floor `q`, or the ceiling `q + 1`, at `10^k`.
+pub at-in-interval : (b kk d : ℕ) → at b kk ≡ some d → inside b (d * ten kk) ≡ true
+at-in-interval b kk d found =
+  let q = value b / ten kk in
+  let up : (q + 1) * ten kk ≡ q * ten kk + ten kk = omega in
+  elim (inside b (q * ten kk)) as (λ x. inside b (q * ten kk) ≡ x → inside b (d * ten kk) ≡ true) [
+    | true ↦ λ ef.
+        elim (inside b (q * ten kk + ten kk)) as (λ y. inside b (q * ten kk + ten kk) ≡ y → inside b (d * ten kk) ≡ true) [
+          | true ↦ λ ec. grind (found, ef, ec, up)
+          | false ↦ λ ec. grind (found, ef, ec)
+        ] refl
+    | false ↦ λ ef. grind (found, ef, up)
+  ] refl
+
+-- So is the one `search` finds, at its `kk`.
+pub search-in-interval : (b top d kk : ℕ) → search b top ≡ some (d, kk) → inside b (d * ten kk) ≡ true
+search-in-interval b zero d kk found =
+  elim (at b 0) as (λ z. at b 0 ≡ z → inside b (d * ten kk) ≡ true) [
+    | some d0 ↦ λ ea. let e1 : d0 ≡ d = grind (found, ea) in let e2 : 0 ≡ kk = grind (found, ea) in
+        grind (at-in-interval b 0 d0 ea, e1, e2)
+    | none ↦ λ ea. absurd (grind (found, ea))
+  ] refl
+search-in-interval b (suc top) d kk found =
+  elim (at b (suc top)) as (λ z. at b (suc top) ≡ z → inside b (d * ten kk) ≡ true) [
+    | some d0 ↦ λ ea. let e1 : d0 ≡ d = grind (found, ea) in let e2 : suc top ≡ kk = grind (found, ea) in
+        grind (at-in-interval b (suc top) d0 ea, e1, e2)
+    | none ↦ λ ea. search-in-interval b top d kk (grind (found, ea))
+  ] refl
+
+-- #322's first half: the shortest digits `d` at `kk` stand for `d × 10^(kk - 400)`, which is inside
+-- the float's interval (scaled by 2^1077 · 10^400, as `inside` takes it).
+pub shortest-in-interval : (b d kk : ℕ) → shortest b ≡ some (d, kk) → inside b (d * ten kk) ≡ true
+shortest-in-interval b d kk found = search-in-interval b 709 d kk found
+
+
+-- ---- Reading back: rounding to nearest, ties to even
+
+-- How `X` is placed against `S` units `U`: within half a unit, its ends counted only when `S` is even.
+abbrev pub Near : ℕ → ℕ → ℕ → Type 0
+Near x u s = cond (eqb (s % 2) 0)
+  (((2 * s - 1) * u ≤ 2 * x) × (2 * x ≤ (2 * s + 1) * u))
+  (((2 * s - 1) * u < 2 * x) × (2 * x < (2 * s + 1) * u))
+
+-- Then `X / U`, rounded to nearest by its remainder, ties to even, is `S`.
+pub near-rounds : (x u s : ℕ) → 0 < u → 0 < s → Near x u s
+    → x / u + cond (round_up NearestEven (x / u) (x % u) u) 1 0 ≡ s
+near-rounds x u s up sp nr =
+  let p = s * u in
+  let up1 : (s + 1) * u ≡ p + u = grind (refl) in
+  let dn1 : (s - 1) * u + u ≡ p = grind (sp) in
+  let tw : (2 * s - 1) * u + u ≡ 2 * p = grind (sp) in
+  let tw2 : (2 * s + 1) * u ≡ 2 * p + u = grind (refl) in
+  let dm = mod-add-div x u in
+  let ml = mod-lt x up in
+  let ev : (eqb (s % 2) 0 ≡ true) ⊎ (eqb (s % 2) 0 ≡ false) = elim (eqb (s % 2) 0) as (λ z. (z ≡ true) ⊎ (z ≡ false)) [ | true ↦ inl refl | false ↦ inr refl ] in
+  elim ev [
+    | inl even ↦
+        let n2 : ((2 * s - 1) * u ≤ 2 * x) × (2 * x ≤ (2 * s + 1) * u) = subst (λ b. cond b (((2 * s - 1) * u ≤ 2 * x) × (2 * x ≤ (2 * s + 1) * u)) (((2 * s - 1) * u < 2 * x) × (2 * x < (2 * s + 1) * u))) even nr in
+        let cases : (p ≤ x) ⊎ (x < p) = omega in
+        elim cases [
+          | inl ge ↦
+              let q : x / u ≡ s = div-eq_of_lt-le u (grind (ge)) (omega (up1, tw2, n2.1, ge)) in
+              grind (q, dm, ml, n2.1, tw2, even)
+          | inr lt ↦
+              let q : x / u ≡ s - 1 = div-eq_of_lt-le u (omega (dn1, tw, n2.0, lt)) (grind (lt, dn1, sp)) in
+              grind (q, dm, ml, n2.0, tw, dn1, even, sp)
+        ]
+    | inr odd ↦
+        let n2 : ((2 * s - 1) * u < 2 * x) × (2 * x < (2 * s + 1) * u) = subst (λ b. cond b (((2 * s - 1) * u ≤ 2 * x) × (2 * x ≤ (2 * s + 1) * u)) (((2 * s - 1) * u < 2 * x) × (2 * x < (2 * s + 1) * u))) odd nr in
+        let cases : (p ≤ x) ⊎ (x < p) = omega in
+        elim cases [
+          | inl ge ↦
+              let q : x / u ≡ s = div-eq_of_lt-le u (grind (ge)) (omega (up1, tw2, n2.1, ge)) in
+              grind (q, dm, ml, n2.1, tw2, odd)
+          | inr lt ↦
+              let q : x / u ≡ s - 1 = div-eq_of_lt-le u (omega (dn1, tw, n2.0, lt)) (grind (lt, dn1, sp)) in
+              grind (q, dm, ml, n2.0, tw, dn1, odd, sp)
+        ]
+  ]
+
+-- ---- Reading back: the cut, and the significand at it
+
+-- The quotient `num × 2^1074 / den` has `53 + c` bits, so the cut is `c`.
+pub cut-normal : (num den c : ℕ) → 0 < den → 2 ^ 52 * 2 ^ c * den ≤ num * 2 ^ 1074 → num * 2 ^ 1074 < 2 ^ 53 * 2 ^ c * den
+    → ratio_cut num den ≡ c
+cut-normal num den c dp lo hi =
+  let n = num * 2 ^ 1074 / den in
+  let nlo : 2 ^ 52 * 2 ^ c ≤ n = (le-div_iff_mul-le dp).1 lo in
+  let nhi : n < 2 ^ 53 * 2 ^ c = (div-lt_iff_lt-mul dp).1 hi in
+  let p53 : 2 ^ (53 + c) ≡ 2 ^ 53 * 2 ^ c = pow-add 2 53 c in
+  let p52 : 2 ^ (53 + c - 1) ≡ 2 ^ 52 * 2 ^ c = let e : 53 + c - 1 ≡ 52 + c = omega in ap (λ k. 2 ^ k) e ∙ pow-add 2 52 c in
+  let w : width n ≡ 53 + c = width-of-bounds n (53 + c) (grind (nhi, p53)) (λ _. grind (nlo, p52)) in
+  grind (w)
+
+-- A quotient under `2^53` has no cut.
+pub cut-low : (num den : ℕ) → 0 < den → num * 2 ^ 1074 < 2 ^ 53 * den → ratio_cut num den ≡ 0
+cut-low num den dp hi =
+  let n = num * 2 ^ 1074 / den in
+  let nhi : n < 2 ^ 53 = (div-lt_iff_lt-mul dp).1 (grind (hi)) in
+  let cases : (n ≡ 0) ⊎ (0 < n) = omega in
+  elim cases [
+    | inl z ↦ grind (z)
+    | inr pos ↦
+        let wb = width-bounds n pos in
+        let small : width n ≤ 53 =
+          let c2 : (width n ≤ 53) ⊎ (54 ≤ width n) = omega in
+          elim c2 [
+            | inl ok ↦ ok
+            | inr big ↦ absurd (omega (wb.0, two-pow-le-two-pow 53 (width n - 1) (omega (big)), nhi))
+          ] in
+        grind (small)
+  ]
+
+-- At its cut, the rounded quotient is `S`, when `num × 2^1074` is near `S` units of `den × 2^c`.
+pub rounded-at : (num den c s : ℕ) → 0 < den → 0 < s → ratio_cut num den ≡ c → Near (num * 2 ^ 1074) (den * 2 ^ c) s
+    → ratio_rounded num den ≡ s
+rounded-at num den c s dp sp cut nr =
+  let up : 0 < den * 2 ^ c = mul-pos dp (two-pow-pos c) in
+  grind (cut, near-rounds (num * 2 ^ 1074) (den * 2 ^ c) s up sp nr)
+
+-- ---- Reading back: the interval, in units of the float's last place
+
+-- The extra quarter below the first float of a binade (but the first normal one).
+abbrev pub edge : ℕ → ℕ
+edge b = cond (eqb (b % 2 ^ 52) 0 && ltb 1 (field b)) 1 0
+
+-- A value `y` (scaled by 2^1077 · 10^400) that is `num / den`, inside the interval: `X = num × 2^1074`
+-- against `U = den × 2^(binade - 1)`. Its bounds, either way, and `Near` (ends only when `S` is even).
+pub rb-bounds : (b y num den : ℕ) → 0 < den → y * den ≡ num * 2 ^ 1077 * 10 ^ 400 → inside b y ≡ true
+    → ((4 * significand b - 2 + edge b) * (den * 2 ^ (binade b - 1)) ≤ 4 * (num * 2 ^ 1074))
+      × (4 * (num * 2 ^ 1074) ≤ (4 * significand b + 2) * (den * 2 ^ (binade b - 1)))
+      × Near (num * 2 ^ 1074) (den * 2 ^ (binade b - 1)) (significand b)
+rb-bounds b y num den dp ey ins =
+  let S = significand b in
+  let c = binade b - 1 in
+  let U = den * 2 ^ c in
+  let X = num * 2 ^ 1074 in
+  let T = 10 ^ 400 in
+  let tp : 0 < T = grind (one-le-pow 400 10 (grind (refl))) in
+  let bin : 1 ≤ binade b = grind (refl) in
+  let two : 2 ^ binade b ≡ 2 * 2 ^ c = let e : binade b ≡ 1 + c = omega (bin) in ap (λ k. 2 ^ k) e ∙ pow-add 2 1 c in
+  let eight : 2 ^ 1077 ≡ 8 * 2 ^ 1074 = pow-add 2 3 1074 in
+  let lden : low_end b * den ≡ (2 * ((4 * S - 2 + edge b) * U)) * T = grind (two) in
+  let hden : high_end b * den ≡ (2 * ((4 * S + 2) * U)) * T = grind (two) in
+  let yden : y * den ≡ (2 * (4 * X)) * T = grind (ey, eight) in
+  let le-scale : (a z : ℕ) → (2 * a) * T ≤ (2 * z) * T → a ≤ z = λ a z h. omega (le_of_mul-le-mul_right h tp) in
+  let lt-scale : (a z : ℕ) → (2 * a) * T < (2 * z) * T → a < z = λ a z h. omega (lt_of_mul-lt-mul_right T h) in
+  let lo-le : low_end b ≤ y → (4 * S - 2 + edge b) * U ≤ 4 * X = λ h.
+    let m : low_end b * den ≤ y * den = grind only (h) in
+    le-scale ((4 * S - 2 + edge b) * U) (4 * X) (subst (λ z. z ≤ (2 * (4 * X)) * T) lden (subst (λ z. low_end b * den ≤ z) yden m)) in
+  let lo-lt : low_end b < y → (4 * S - 2 + edge b) * U < 4 * X = λ h.
+    let m : low_end b * den < y * den = grind only (h, dp) in
+    lt-scale ((4 * S - 2 + edge b) * U) (4 * X) (subst (λ z. z < (2 * (4 * X)) * T) lden (subst (λ z. low_end b * den < z) yden m)) in
+  let hi-le : y ≤ high_end b → 4 * X ≤ (4 * S + 2) * U = λ h.
+    let m : y * den ≤ high_end b * den = grind only (h) in
+    le-scale (4 * X) ((4 * S + 2) * U) (subst (λ z. (2 * (4 * X)) * T ≤ z) hden (subst (λ z. z ≤ high_end b * den) yden m)) in
+  let hi-lt : y < high_end b → 4 * X < (4 * S + 2) * U = λ h.
+    let m : y * den < high_end b * den = grind only (h, dp) in
+    lt-scale (4 * X) ((4 * S + 2) * U) (subst (λ z. (2 * (4 * X)) * T < z) hden (subst (λ z. z < high_end b * den) yden m)) in
+  let e1 : edge b ≤ 1 = grind (refl) in
+  let coef : 4 * S - 2 + edge b ≡ 2 * (2 * S - 1) + edge b = omega in
+  let f1 : (4 * S - 2 + edge b) * U ≡ 2 * ((2 * S - 1) * U) + edge b * U =
+    ap (λ z. z * U) coef ∙ grind (refl) in
+  let f2 : (4 * S + 2) * U ≡ 2 * ((2 * S + 1) * U) = let c2 : 4 * S + 2 ≡ 2 * (2 * S + 1) = omega in ap (λ z. z * U) c2 ∙ grind (refl) in
+  let near-le : (4 * S - 2 + edge b) * U ≤ 4 * X → (2 * S - 1) * U ≤ 2 * X = λ h. omega (h, f1) in
+  let near-lt : (4 * S - 2 + edge b) * U < 4 * X → (2 * S - 1) * U < 2 * X = λ h. omega (h, f1) in
+  let near-hi-le : 4 * X ≤ (4 * S + 2) * U → 2 * X ≤ (2 * S + 1) * U = λ h. omega (h, f2) in
+  let near-hi-lt : 4 * X < (4 * S + 2) * U → 2 * X < (2 * S + 1) * U = λ h. omega (h, f2) in
+  elim (eqb (S % 2) 0) as (λ z. eqb (S % 2) 0 ≡ z
+      → ((4 * S - 2 + edge b) * U ≤ 4 * X) × (4 * X ≤ (4 * S + 2) * U) × Near X U S) [
+    | true ↦ λ ev.
+        let ib : (low_end b ≤ y) × (y ≤ high_end b) = grind (ins, ev) in
+        let l = lo-le ib.0 in
+        let h = hi-le ib.1 in
+        (l, h, subst (λ q. cond q (((2 * S - 1) * U ≤ 2 * X) × (2 * X ≤ (2 * S + 1) * U)) (((2 * S - 1) * U < 2 * X) × (2 * X < (2 * S + 1) * U))) (sym ev) (near-le l, near-hi-le h))
+    | false ↦ λ ev.
+        let ib : (low_end b < y) × (y < high_end b) = grind (ins, ev) in
+        let l = lo-lt ib.0 in
+        let h = hi-lt ib.1 in
+        (omega (l), omega (h), subst (λ q. cond q (((2 * S - 1) * U ≤ 2 * X) × (2 * X ≤ (2 * S + 1) * U)) (((2 * S - 1) * U < 2 * X) × (2 * X < (2 * S + 1) * U))) (sym ev) (near-lt l, near-hi-lt h))
+  ] refl
+
+-- ---- Reading back: the bits, case by case
+
+-- A normal float, away from the bottom of its binade: the cut is `c`, the significand `S`, and no
+-- overflow.
+pub bits-normal : (num den c s : ℕ) → 0 < den → 2 ^ 52 ≤ s → s < 2 ^ 53 → c ≤ 2045
+    → Near (num * 2 ^ 1074) (den * 2 ^ c) s → 2 ^ 52 * (den * 2 ^ c) ≤ num * 2 ^ 1074
+    → 4 * (num * 2 ^ 1074) ≤ (4 * s + 2) * (den * 2 ^ c)
+    → (ratio_cut num den ≡ c) × (ratio_rounded num den ≡ s) × (ratio_rounded num den * 2 ^ ratio_cut num den < 2 ^ 2098)
+bits-normal num den c s dp s52 s53 cl nr lo hi =
+  let X = num * 2 ^ 1074 in
+  let P = 2 ^ c in
+  let U = den * P in
+  let pp : 0 < P = two-pow-pos c in
+  let up : 0 < U = mul-pos dp pp in
+  let top : (4 * s + 2) * U ≤ (4 * (2 ^ 53 - 1) + 2) * U = mul-le-mul_right U (omega (s53)) in
+  let e53 : (4 * (2 ^ 53 - 1) + 2) * U + 2 * U ≡ 4 * (2 ^ 53 * U) = grind (refl) in
+  let hiX : X < 2 ^ 53 * U = omega (hi, top, e53, up) in
+  let lo2 : 2 ^ 52 * P * den ≤ X = grind (lo) in
+  let hi2 : X < 2 ^ 53 * P * den = grind (hiX) in
+  let cut = cut-normal num den c dp lo2 hi2 in
+  let sp : 0 < s = omega (s52, two-pow-pos 52) in
+  let r = rounded-at num den c s dp sp cut nr in
+  let ov : s * P < 2 ^ 53 * 2 ^ 2045 =
+    let a : s * P < 2 ^ 53 * P = mul-lt-mul_of_pos_right s53 pp in
+    let b2 : 2 ^ 53 * P ≤ 2 ^ 53 * 2 ^ 2045 = mul-le-mul_left (2 ^ 53) (two-pow-le-two-pow c 2045 cl) in
+    omega (a, b2) in
+  let p2098 : 2 ^ 2098 ≡ 2 ^ 53 * 2 ^ 2045 = pow-add 2 53 2045 in
+  (cut, r, grind (cut, r, ov, p2098))
+
+-- The bottom of a binade (but the first normal one), from below: a quarter-place gap, so the
+-- quotient has one bit less. The cut is `c - 1`, and the significand rounds up to `2^53`.
+pub bits-edge : (num den c : ℕ) → 0 < den → 1 ≤ c → c ≤ 2045
+    → (4 * 2 ^ 52 - 1) * (den * 2 ^ c) ≤ 4 * (num * 2 ^ 1074) → num * 2 ^ 1074 < 2 ^ 52 * (den * 2 ^ c)
+    → (ratio_cut num den ≡ c - 1) × (ratio_rounded num den ≡ 2 ^ 53) × (ratio_rounded num den * 2 ^ ratio_cut num den < 2 ^ 2098)
+bits-edge num den c dp c1 cl lo hi =
+  let X = num * 2 ^ 1074 in
+  let P' = 2 ^ (c - 1) in
+  let U' = den * P' in
+  let pp : 0 < P' = two-pow-pos (c - 1) in
+  let pc : 2 ^ c ≡ 2 * P' = let e : c ≡ 1 + (c - 1) = omega in ap (λ k. 2 ^ k) e ∙ pow-add 2 1 (c - 1) in
+  let uu : den * 2 ^ c ≡ 2 * U' = grind (pc) in
+  let lo' : (4 * 2 ^ 52 - 1) * (2 * U') ≤ 4 * X = subst (λ z. (4 * 2 ^ 52 - 1) * z ≤ 4 * X) uu lo in
+  let hi' : X < 2 ^ 52 * (2 * U') = subst (λ z. X < 2 ^ 52 * z) uu hi in
+  let lo2 : 2 ^ 52 * P' * den ≤ X = grind (lo') in
+  let hi2 : X < 2 ^ 53 * P' * den = grind (hi') in
+  let cut = cut-normal num den (c - 1) dp lo2 hi2 in
+  let ev : eqb (2 ^ 53 % 2) 0 ≡ true = grind (refl) in
+  let nr : Near X U' (2 ^ 53) =
+    subst (λ q. cond q (((2 * 2 ^ 53 - 1) * U' ≤ 2 * X) × (2 * X ≤ (2 * 2 ^ 53 + 1) * U')) (((2 * 2 ^ 53 - 1) * U' < 2 * X) × (2 * X < (2 * 2 ^ 53 + 1) * U')))
+      (sym ev) (grind (lo'), grind (hi')) in
+  let r = rounded-at num den (c - 1) (2 ^ 53) dp (two-pow-pos 53) cut nr in
+  let ov : 2 ^ 53 * P' < 2 ^ 2098 =
+    let b2 : 2 ^ 53 * P' ≤ 2 ^ 53 * 2 ^ 2044 = mul-le-mul_left (2 ^ 53) (two-pow-le-two-pow (c - 1) 2044 (omega (cl))) in
+    let p2097 : 2 ^ 2097 ≡ 2 ^ 53 * 2 ^ 2044 = pow-add 2 53 2044 in
+    let lt97 : 2 ^ 2097 < 2 ^ 2098 = grind (refl) in
+    omega (b2, p2097, lt97) in
+  (cut, r, grind (cut, r, ov))
+
+-- The first binade (and the subnormals): the quotient is under `2^53`, so there is no cut.
+pub bits-low : (num den s : ℕ) → 0 < den → 0 < s → s < 2 ^ 53
+    → Near (num * 2 ^ 1074) (den * 2 ^ 0) s → 4 * (num * 2 ^ 1074) ≤ (4 * s + 2) * (den * 2 ^ 0)
+    → (ratio_cut num den ≡ 0) × (ratio_rounded num den ≡ s) × (ratio_rounded num den * 2 ^ ratio_cut num den < 2 ^ 2098)
+bits-low num den s dp sp s53 nr hi =
+  let X = num * 2 ^ 1074 in
+  let top : (4 * s + 2) * den ≤ (4 * (2 ^ 53 - 1) + 2) * den = mul-le-mul_right den (omega (s53)) in
+  let e53 : (4 * (2 ^ 53 - 1) + 2) * den + 2 * den ≡ 4 * (2 ^ 53 * den) = grind (refl) in
+  let hi1 : 4 * X ≤ (4 * s + 2) * den = grind (hi) in
+  let hiX : X < 2 ^ 53 * den = omega (hi1, top, e53, dp) in
+  let cut = cut-low num den dp hiX in
+  let r = rounded-at num den 0 s dp sp cut nr in
+  let lt : s < 2 ^ 2098 = omega (s53, two-pow-le-two-pow 53 2098 (omega)) in
+  (cut, r, grind (cut, r, lt))
+
+-- ---- #322: a printed Float64 reads back as itself
+
+-- What the bits come to: the cut's binade and the rounded significand, as the float's pattern.
+abbrev pub Bits : ℕ → ℕ → ℕ → Type 0
+Bits num den b = (ratio_cut num den * 2 ^ 52 + ratio_rounded num den ≡ b) × (ratio_rounded num den * 2 ^ ratio_cut num den < 2 ^ 2098)
+
+-- A float past the first binade: away from its binade's bottom, or at it.
+pub rb-bits-high : (b y num den : ℕ) → 0 < den → b < 2047 * 2 ^ 52 → y * den ≡ num * 2 ^ 1077 * 10 ^ 400
+    → inside b y ≡ true → 2 ≤ b / 2 ^ 52 → Bits num den b
+rb-bits-high b y num den dp bl ey ins f2 =
+  let rb = rb-bounds b y num den dp ey ins in
+  let F = b / 2 ^ 52 in
+  let m = b % 2 ^ 52 in
+  let X = num * 2 ^ 1074 in
+  let c = F - 1 in
+  let U = den * 2 ^ c in
+  let hb : F * 2 ^ 52 + m ≡ b = div-add-mod' b (2 ^ 52) in
+  let mb : m < 2 ^ 52 = mod-lt b (two-pow-pos 52) in
+  let fl : F < 2047 = (div-lt_iff_lt-mul (two-pow-pos 52)).1 bl in
+  let hS : significand b ≡ 2 ^ 52 + m = grind (f2) in
+  let hc : binade b - 1 ≡ c = grind (f2) in
+  let up : 0 < U = mul-pos dp (two-pow-pos c) in
+  let nr : Near X U (2 ^ 52 + m) = subst (λ z. Near X (den * 2 ^ z) (2 ^ 52 + m)) hc (subst (λ z. Near X (den * 2 ^ (binade b - 1)) z) hS rb.2) in
+  let lo4 : (4 * (2 ^ 52 + m) - 2 + edge b) * U ≤ 4 * X = subst (λ z. (4 * (2 ^ 52 + m) - 2 + edge b) * (den * 2 ^ z) ≤ 4 * X) hc (subst (λ z. (4 * z - 2 + edge b) * (den * 2 ^ (binade b - 1)) ≤ 4 * X) hS rb.0) in
+  let hi4 : 4 * X ≤ (4 * (2 ^ 52 + m) + 2) * U = subst (λ z. 4 * X ≤ (4 * (2 ^ 52 + m) + 2) * (den * 2 ^ z)) hc (subst (λ z. 4 * X ≤ (4 * z + 2) * (den * 2 ^ (binade b - 1))) hS rb.1) in
+  let side : (2 ^ 52 * U ≤ X) ⊎ (X < 2 ^ 52 * U) = omega in
+  elim side [
+    | inl ge ↦
+        let r = bits-normal num den c (2 ^ 52 + m) dp (omega) (omega (mb, pow-add 2 1 52)) (omega (fl)) nr ge hi4 in
+        (grind (r.0, r.1, hb, f2), r.2)
+    | inr lt ↦
+        let small : (4 * (2 ^ 52 + m) - 2 + edge b) * U < (4 * 2 ^ 52) * U = omega (lo4, lt) in
+        let coeff : 4 * (2 ^ 52 + m) - 2 + edge b < 4 * 2 ^ 52 = lt_of_mul-lt-mul_right U small in
+        let eb : edge b ≤ 1 = grind (refl) in
+        let m0 : m ≡ 0 = omega (coeff, eb) in
+        let e1 : edge b ≡ 1 = grind (m0, f2) in
+        let lo' : (4 * 2 ^ 52 - 1) * U ≤ 4 * X = grind (lo4, m0, e1) in
+        let r = bits-edge num den c dp (omega) (omega (fl)) lo' lt in
+        (grind (r.0, r.1, hb, f2, m0, pow-add 2 1 52), r.2)
+  ]
+
+pub rb-bits : (b y num den : ℕ) → 0 < den → 0 < b → b < 2047 * 2 ^ 52 → y * den ≡ num * 2 ^ 1077 * 10 ^ 400
+    → inside b y ≡ true → Bits num den b
+rb-bits b y num den dp bp bl ey ins =
+  let rb = rb-bounds b y num den dp ey ins in
+  let F = b / 2 ^ 52 in
+  let m = b % 2 ^ 52 in
+  let X = num * 2 ^ 1074 in
+  let hb : F * 2 ^ 52 + m ≡ b = div-add-mod' b (2 ^ 52) in
+  let mb : m < 2 ^ 52 = mod-lt b (two-pow-pos 52) in
+  let fl : F < 2047 = (div-lt_iff_lt-mul (two-pow-pos 52)).1 bl in
+  let cases : (F ≡ 0) ⊎ ((F ≡ 1) ⊎ (2 ≤ F)) = omega in
+  elim cases [
+    | inl f0 ↦
+        let hS : significand b ≡ m = grind (f0) in
+        let hc : binade b - 1 ≡ 0 = grind (f0) in
+        let nr0 : Near X (den * 2 ^ 0) m = subst (λ z. Near X (den * 2 ^ z) m) hc (subst (λ z. Near X (den * 2 ^ (binade b - 1)) z) hS rb.2) in
+        let hi0 : 4 * X ≤ (4 * m + 2) * (den * 2 ^ 0) = subst (λ z. 4 * X ≤ (4 * m + 2) * (den * 2 ^ z)) hc (subst (λ z. 4 * X ≤ (4 * z + 2) * (den * 2 ^ (binade b - 1))) hS rb.1) in
+        let r = bits-low num den m dp (omega (hb, f0, bp)) (omega (mb, two-pow-le-two-pow 52 53 (omega))) nr0 hi0 in
+        (grind (r.0, r.1, hb, f0), r.2)
+    | inr (inl f1) ↦
+        let hS : significand b ≡ 2 ^ 52 + m = grind (f1) in
+        let hc : binade b - 1 ≡ 0 = grind (f1) in
+        let nr0 : Near X (den * 2 ^ 0) (2 ^ 52 + m) = subst (λ z. Near X (den * 2 ^ z) (2 ^ 52 + m)) hc (subst (λ z. Near X (den * 2 ^ (binade b - 1)) z) hS rb.2) in
+        let hi0 : 4 * X ≤ (4 * (2 ^ 52 + m) + 2) * (den * 2 ^ 0) = subst (λ z. 4 * X ≤ (4 * (2 ^ 52 + m) + 2) * (den * 2 ^ z)) hc (subst (λ z. 4 * X ≤ (4 * z + 2) * (den * 2 ^ (binade b - 1))) hS rb.1) in
+        let r = bits-low num den (2 ^ 52 + m) dp (grind (two-pow-pos 52)) (omega (mb, pow-add 2 1 52)) nr0 hi0 in
+        (grind (r.0, r.1, hb, f1), r.2)
+    | inr (inr f2) ↦ rb-bits-high b y num den dp bl ey ins f2
+  ]
+
+-- A value `y` (scaled by 2^1077 · 10^400) that is `num / den` and inside a positive finite float's
+-- interval rounds, as reading a literal rounds it, to that float.
+pub reads-back : (b y num den : ℕ) → 0 < den → 0 < b → b < 2047 * 2 ^ 52 → y * den ≡ num * 2 ^ 1077 * 10 ^ 400
+    → inside b y ≡ true → round binary64 false num den ≡ of_bits binary64 b
+reads-back b y num den dp bp bl ey ins =
+  let bits = rb-bits b y num den dp bp bl ey ins in
+  let fr = float-ratio false num den bits.1 in
+  let e : cond false (2 ^ 63) 0 + (ratio_cut num den * 2 ^ 52 + ratio_rounded num den) ≡ b = grind (bits.0) in
+  sym fr ∙ ap (of_bits binary64) e
