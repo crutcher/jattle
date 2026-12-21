@@ -4,6 +4,8 @@
 -- one pass records each temporary's and each label's statement index, in tables indexed by id, and a
 -- second rewrites the statements. Ids come from counters, so the tables are as long as the counters.
 from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true, false, not, ◌&&◌, ◌||◌
 from native.List use get_or, set, replicate
 from std.List use List, [], ◌∷◌
 from Rattle.base.specs use Value
@@ -101,3 +103,42 @@ abbrev pub renumber : Linear → CodeInfo
 renumber lin =
   let tb = tables lin in
   record { code = stmts tb.0 tb.1 (Linear.items lin); slotnames = Linear.slotnames lin; nargs = Linear.nargs lin }
+
+-- ---- Numbered code (#336)
+
+-- Whether an operand's temporary, if it names one, is below `n`.
+abbrev pub temp_below : ℕ → LOperand → Bool
+temp_below n (l_temp t) = ltb t n
+temp_below n other = true
+
+abbrev pub temps_below : ℕ → List LOperand → Bool
+temps_below n [] = true
+temps_below n (x ∷ xs) = temp_below n x && temps_below n xs
+
+-- Whether a statement's operands name only temporaries below `n`.
+abbrev pub uses_below : ℕ → LStmt → Bool
+uses_below n (l_call xs) = temps_below n xs
+uses_below n (l_atom x) = temp_below n x
+uses_below n (l_assign t (l_rhs_call xs)) = temps_below n xs
+uses_below n (l_assign t (l_rhs_atom x)) = temp_below n x
+uses_below n (l_gotoifnot c l) = temp_below n c
+uses_below n (l_ret x) = temp_below n x
+uses_below n other = true
+
+-- Whether label `l` is placed among the items.
+abbrev pub has_label : ℕ → List Item → Bool
+has_label l [] = false
+has_label l (label k ∷ rest) = eqb k l || has_label l rest
+has_label l (item t s ∷ rest) = has_label l rest
+
+-- Items from statement `k` on: each statement's temporary is its own index among them, from `k`, and its
+-- operands name temporaries below `n`; no label is placed twice. Then `k` plus the statements is `n`.
+abbrev pub numbered_from : ℕ → ℕ → List Item → Bool
+numbered_from n k [] = eqb k n
+numbered_from n k (item t s ∷ rest) = eqb t k && uses_below n s && numbered_from n (suc k) rest
+numbered_from n k (label l ∷ rest) = not (has_label l rest) && numbered_from n k rest
+
+-- Lowered code that `renumber` maps faithfully: statement `i` (from 0) is temporary `i`, which becomes
+-- `SSAValue(i + 1)`; every temporary used is one of them; and each label names one place.
+abbrev pub numbered : Linear → Bool
+numbered lin = numbered_from (Linear.temps lin) 0 (Linear.items lin)

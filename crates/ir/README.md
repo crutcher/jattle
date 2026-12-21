@@ -30,7 +30,11 @@ Operands (`LOperand`) name an earlier statement's value by its temporary. `renum
 `CodeInfo`, equal to `specs/Linear.antt`'s `renumber`: `tables` records each temporary's statement
 index and each label's next statement in `Vec`s indexed by id (ids come from counters, `temps` and
 `labels`), and `stmts` rewrites the statements, dropping the labels; so it is linear in the code's
-length.
+length. `numbered(l)` (`specs.numbered`, #336) says when `renumber` maps the code faithfully: statement `i`
+(from 0) is temporary `i`, so it becomes `SSAValue(i + 1)`; every temporary an operand uses is below the
+count (one past it, `renumber` would send to statement 0); and each label is placed once. `lower`'s
+tests check it on every generated program; it is the premise of #336's bridge from `renumber`'s code
+to the labelled code.
 
 ## Basic blocks
 
