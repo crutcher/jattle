@@ -87,7 +87,11 @@ literal, positional or keyword; then the keyword values, inline then the blocks'
 arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes keywords.
 `f(;)` is an ordinary call. Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
 Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
-and `t[i]` one of `Base.getindex` (#378); a tuple with an assignment among its elements would be a
+and `t[i]` one of `Base.getindex` (#378), `t` evaluated first and once. In an index, `end` and `begin`
+are `Base.lastindex` and `Base.firstindex` of `t`'s value, with the index's position for several
+indices (`lastindex(t, k)`), as Julia's lowering gives them (#417): `Ctx.target`, which a nested
+index replaces (`ref_node`, `indices`, `read_global`). The tree evaluator doesn't have them; the
+generated programs it is compared on don't use them. A tuple with an assignment among its elements would be a
 named tuple, which M5 doesn't have, so it is `unreachable` too. A destructuring (#378) is lowered as
 Julia 1.14 lowers it: from a tuple literal of as many elements (and no assignment among them), each
 element is evaluated, then each pattern assigned, and the value is `Core.tuple` of them, which is why

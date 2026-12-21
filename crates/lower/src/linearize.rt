@@ -41,11 +41,17 @@ pub struct Ctx {
     pub slots: usize,
     pub loops: Vec<(usize, usize)>,
     pub elem: LOperand,
+    /// Inside an index of `x[i, ...]` (#417): `x`'s value, the index's position from 1, and how many.
+    pub target: Option<LOperand>,
+    pub pos: u64,
+    pub count: u64,
 }
 
 impl Model for Ctx {
     ghost Value = { lw.Ctx };
-    ghost Ctx = { λ slots loops elem. record { slots = slots; loops = loops; elem = elem } };
+    ghost Ctx = {
+        λ slots loops elem target pos count. record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count }
+    };
 }
 
 fn copy(bytes: &[u8]) -> Vec<u8>
@@ -54,6 +60,16 @@ fn copy(bytes: &[u8]) -> Vec<u8>
     let mut out: Vec<u8> = Vec::new();
     base::print::append(&mut out, bytes);
     out
+}
+
+/// An index's target, copied.
+fn dup_target(t: &Option<LOperand>) -> Option<LOperand>
+    ensures { result ≡ t.now }
+{
+    match t {
+        Some(x) => Some(dup(x)),
+        None => None,
+    }
 }
 
 /// An operand, copied.
@@ -500,8 +516,61 @@ fn ref_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
 {
     let mut xs: Vec<LOperand> = Vec::new();
     xs.push(LOperand::Global(Module::Base, b"getindex".to_vec()));
-    values(n, c, rev, b, &mut xs);
+    let mut rest = rev;
+    match rest.pop() {
+        None => emit(LStmt::Call(xs), b),
+        Some(x) => {
+            let t = cmp(n, c, x, b);
+            xs.push(dup(&t));
+            let m = rest.len() as u64;
+            indices(n, c, &t, 1, m, rest, b, &mut xs);
+            emit(LStmt::Call(xs), b)
+        }
+    }
+}
+
+/// The indices' values, index `k` on of `m`, into the value `t` (`lw.indices`).
+fn indices(n: u64, c: &Ctx, t: &LOperand, k: u64, m: u64, rev: Vec<Res>, b: &mut Build, out: &mut Vec<LOperand>)
+    ensures { out.new ≡ out.old ++ (lw.indices (lw.cmp n) c.now t.now k m (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.indices (lw.cmp n) c.now t.now k m (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    if let Some(i) = rest.pop() {
+        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m };
+        let v = cmp(n, &at, i, b);
+        out.push(v);
+        indices(n, c, t, k.saturating_add(1), m, rest, b, out);
+    }
+}
+
+/// `end` (`lastindex`) or `begin` (`firstindex`) in an index into `t` (`lw.index_end`).
+fn index_end(f: &[u8], t: &LOperand, c: &Ctx, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.index_end f.now t.now c.now b.old).0 }
+    ensures { b.new ≡ (lw.index_end f.now t.now c.now b.old).1 }
+{
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(LOperand::Global(Module::Base, copy(f)));
+    xs.push(dup(t));
+    if c.count != 1 {
+        xs.push(LOperand::Literal(Value::Int(c.pos)));
+    }
     emit(LStmt::Call(xs), b)
+}
+
+/// A global read, `end` and `begin` inside an index being its value's end (`lw.read_global`).
+fn read_global(x: Vec<u8>, c: &Ctx, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.read_global x c.now b.old).0 }
+    ensures { b.new ≡ (lw.read_global x c.now b.old).1 }
+{
+    if let Some(t) = &c.target {
+        if lexer::scan::same(&x, b"end") {
+            return index_end(b"lastindex", t, c, b);
+        }
+        if lexer::scan::same(&x, b"begin") {
+            return index_end(b"firstindex", t, c, b);
+        }
+    }
+    emit(LStmt::Atom(LOperand::Global(Module::Main, x)), b)
 }
 
 /// `for` (`lw.for_node`).
@@ -538,7 +607,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     } else {
         ex
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -825,6 +894,17 @@ fn if_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     meet(s, le, b)
 }
 
+/// The loops' labels, copied.
+fn copy_loops(loops: &[(usize, usize)]) -> Vec<(usize, usize)>
+    ensures { result ≡ loops.now }
+{
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &x in loops {
+        out.push(x);
+    }
+    out
+}
+
 /// A loop's labels before the enclosing ones.
 fn inside(l: (usize, usize), loops: &[(usize, usize)]) -> Vec<(usize, usize)>
     ensures { result ≡ l ∷ loops.now }
@@ -852,7 +932,14 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     let ex = new_label(b);
     place(top, b);
     let vk = cmp(n, c, k, b);
-    let inner = Ctx { slots: c.slots, loops: inside((top, ex), &c.loops), elem: dup(&c.elem) };
+    let inner = Ctx {
+        slots: c.slots,
+        loops: inside((top, ex), &c.loops),
+        elem: dup(&c.elem),
+        target: dup_target(&c.target),
+        pos: c.pos,
+        count: c.count,
+    };
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
     emit_(LStmt::Goto(top), b);
@@ -945,7 +1032,7 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
     match x {
         Res::Lit(l) => literal(&l, b),
         Res::Slot(k) => emit(LStmt::Atom(LOperand::Slot(k.saturating_add(1))), b),
-        Res::Global(g) => emit(LStmt::Atom(LOperand::Global(Module::Main, g)), b),
+        Res::Global(g) => read_global(g, c, b),
         Res::SetSlot(k, v) => {
             let r = cmp(n - 1, c, *v, b);
             assigned(LTarget::ToSlot(k.saturating_add(1)), r, b)
@@ -1029,7 +1116,7 @@ fn slot_names(names: &[Vec<u8>], extra: usize) -> Vec<Vec<u8>>
 pub fn lower(names: &[Vec<u8>], r: Res) -> Linear
     ensures { result ≡ lw.lower names.now r }
 {
-    let c = Ctx { slots: names.len(), loops: Vec::new(), elem: LOperand::Literal(Value::Nothing) };
+    let c = Ctx { slots: names.len(), loops: Vec::new(), elem: LOperand::Literal(Value::Nothing), target: None, pos: 0, count: 0 };
     let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0 };
     let v = cmp(FUEL, &c, r, &mut b);
     emit_(LStmt::Ret(v), &mut b);
