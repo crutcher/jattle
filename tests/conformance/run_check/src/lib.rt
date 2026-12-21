@@ -7,7 +7,7 @@
 #![targets("x86_64-linux")]
 
 use base::values::Outcome;
-use cli::{interpret_line, render_logs, report, Ending};
+use cli::{interpret_line, render_logs, report, stderr_report, Ending};
 use corpus::Checker;
 use expect::Text;
 
@@ -42,6 +42,30 @@ impl Checker for Runs {
     }
 }
 
+/// A program that ends in a syntax error (#533): all that `jattle FILE` writes to stderr, its log
+/// records and its report, against what `julia FILE` writes (`.err`, the path written `FILE`).
+pub struct Reports;
+
+impl Checker for Reports {
+    fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool {
+        let mut out: Vec<u8> = Vec::new();
+        let mut line: Option<usize> = None;
+        let mut logs = Vec::new();
+        let ending = interpret_line(source, &mut out, &mut line, &mut logs);
+        let mut err: Vec<u8> = Vec::new();
+        render_logs(b"FILE", source, &logs, &mut err);
+        stderr_report(b"FILE", source, &ending, &line, &mut err);
+        if err.as_slice() == expected {
+            return true;
+        }
+        why.push(b"jattle writes:\n");
+        why.push(&err);
+        why.push(b"\nJulia writes:\n");
+        why.push(expected);
+        false
+    }
+}
+
 /// The status line of a refusal, as `cli::report` gives `Unsupported`.
 const REFUSAL: &[u8] = b"not supported by jattle yet\n";
 
@@ -65,7 +89,7 @@ mod tests {
     use run_files::{FILES, TESTS_CONFORMANCE_RUN_KNOWN_DIFFERENCES_TXT};
     use testkit::Recorder;
 
-    use super::{Refuses, Runs};
+    use super::{Refuses, Reports, Runs};
 
     #[test]
     fn runs_as_julia() -> u8
@@ -74,6 +98,17 @@ mod tests {
     {
         let mut recorder = Recorder::new();
         run(b"run", FILES, b".jl", b".out", TESTS_CONFORMANCE_RUN_KNOWN_DIFFERENCES_TXT, &Runs, &mut recorder);
+        recorder.finish()
+    }
+
+    /// A syntax error's report, all of stderr, as Julia's (#533).
+    #[test]
+    fn reports_syntax_errors_as_julia() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"syntax_errors", syntax_error_files::FILES, b".jl", b".err", b"", &Reports, &mut recorder);
         recorder.finish()
     }
 

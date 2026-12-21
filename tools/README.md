@@ -10,7 +10,7 @@ says what each is for and when an agent reaches for it. Their own tests run with
 |---|---|
 | `presubmit.sh` | The check that stands in for CI. Run it before a pull request is pushed or merged: everything builds and proves, the tests pass, the tools' tests pass, the known mutants are still mutants, and the differential tests agree with Julia. `--smoke [BASE]` checks only what depends on the changes since `BASE`, for the layers below the top of a stack. |
 | `mutants.py` | Mutation testing for proofs: small changes to a crate's code, each built and tested, to show that the contracts refuse a wrong body. `tools/mutants.py NAME` mutates every file of `crates/NAME/src`; known equivalent mutants are listed in `tests/mutants/NAME.txt`. |
-| `difftest.py` | Differential testing against Julia: generated operations go through a crate's driver and through Julia, and must agree. Its generators draw from a choice stream, as `check` does, and a failing case shrinks. `tools/difftest.py nat --fuzz 20000`. |
+| `difftest.py` | Differential testing against Julia: generated operations go through a crate's driver and through Julia, and must agree. A driver's `refused` agrees with any answer, as a refusal is never a wrong answer (#5), and the summary counts them. Its generators draw from a choice stream, as `check` does, and a failing case shrinks. `tools/difftest.py nat --fuzz 20000`. |
 
 ## Writing proofs
 

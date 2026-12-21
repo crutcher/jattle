@@ -335,10 +335,15 @@ pub fn render_logs(path: &[u8], src: &[u8], logs: &[Log], out: &mut Vec<u8>)
 
 /// What `jattle FILE` writes to stderr after the program's output (`specs.stderr_report`, #367): the
 /// default binding's rendering of how the run ended.
-pub fn stderr_report(path: &[u8], ending: &Ending, line: &Option<usize>, out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.stderr_report path.now ending.now line.now }
+pub fn stderr_report(path: &[u8], src: &[u8], ending: &Ending, line: &Option<usize>, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.stderr_report path.now src.now ending.now line.now }
 {
     match ending {
+        Ending::SyntaxError => {
+            out.extend_from_slice(b"ERROR: LoadError: ");
+            syntax_report(path, src, out);
+            starting_at(path, line, out);
+        }
         Ending::Ran(Outcome::Ok(_)) => {}
         Ending::TooLarge => {
             out.extend_from_slice(b"ERROR: the file is too large");
@@ -355,6 +360,42 @@ pub fn stderr_report(path: &[u8], ending: &Ending, line: &Option<usize>, out: &m
             starting_at(path, line, out);
         }
     }
+}
+
+/// A syntax error's stack frame (`specs.frame`, #533).
+fn frame(path: &[u8], src: &[u8], at: &Option<usize>, out: &mut Vec<u8>)
+    requires { elim at.now [ | None ↦ ⊤ | Some b ↦ b < 2 ^ 60 ] }
+    ensures { out.new ≡ out.old ++ specs.frame path.now src.now at.now }
+{
+    if let Some(b) = at {
+        out.extend_from_slice(b"Stacktrace:");
+        out.push(10);
+        out.extend_from_slice(b" [1] top-level scope");
+        out.push(10);
+        out.extend_from_slice(b"   @ ");
+        out.extend_from_slice(path);
+        out.push(58);
+        base::print::push_decimal(out, lines::line_at(src, *b) as u64);
+        out.push(58);
+        base::print::push_decimal(out, (*b - report::line_start(src, *b) + 1) as u64);
+        out.push(10);
+    }
+}
+
+/// A syntax error's report, after `ERROR: LoadError: ` (`specs.syntax_report`, #533).
+pub fn syntax_report(path: &[u8], src: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.syntax_report path.now src.now }
+{
+    if src.len() >= 0x1000000000000000 {
+        out.extend_from_slice(b"ParseError:");
+        out.push(10);
+        return;
+    }
+    let (nodes, found) = parse_validated(DEPTH, src);
+    parse_error_text(src, path, &found, out);
+    out.push(10);
+    let at = err_byte(&nodes);
+    frame(path, src, &at, out);
 }
 
 /// Its exit status (`specs.exit_code`): 0 for a run that finishes, 1 otherwise.
@@ -464,20 +505,38 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
     }
 }
 
-/// A syntax error's line: that of the top-level statement holding the first error node
-/// (`specs.err_line`).
+/// Where a syntax error is (`specs.err_byte`, #533): the least first byte of an error node, the one
+/// Julia's hook lifts.
+pub fn err_byte(nodes: &[Node]) -> Option<usize>
+    requires { v.leaf_span nodes.now < 2 ^ 60 }
+    ensures { result ≡ specs.err_byte nodes.now }
+    ensures bound { elim result [ | None ↦ ⊤ | Some b ↦ b ≤ v.leaf_span nodes.now ] }
+{
+    let mut acc: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < nodes.len() {
+        if error_head(nodes[i].head) {
+            let b = lines::first_byte(nodes, i);
+            acc = match acc {
+                None => Some(b),
+                Some(a) => Some(if a <= b { a } else { b }),
+            };
+        }
+        i += 1;
+    }
+    acc
+}
+
+/// A syntax error's line, as `julia FILE` reports a `ParseError` (`specs.err_line`): the lifted error
+/// node's.
 fn err_line(src: &[u8], nodes: &[Node]) -> Option<usize>
     requires { v.leaf_span nodes.now < 2 ^ 60 }
     ensures { result ≡ specs.err_line src.now nodes.now }
 {
-    if nodes.len() < 2 {
-        return None;
+    match err_byte(nodes) {
+        None => None,
+        Some(b) => Some(lines::line_at(src, b)),
     }
-    let Some(err) = first_error(nodes) else {
-        return None
-    };
-    let s = child_with(nodes, nodes.len() - 2, err);
-    Some(lines::line_at(src, lines::bytes_before(nodes, s)))
 }
 
 /// A source's ending, with what the program prints appended to `out` (`specs.interpret`).

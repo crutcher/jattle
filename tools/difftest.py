@@ -1030,11 +1030,28 @@ def gen_report_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_program_text(c):
+    """A program for a syntax error's whole report (#533): as gen_report_text's pieces, but never a
+    closing bracket first (Julia 1.14.0-rc1 crashes on one, #537) and no bare `\`, a Base name that jattle
+    refuses before it reaches the error. Two known differences are left out until they are fixed: an
+    invalid escape (`"\q"`, whose adjoint in brackets #538 parses differently) and `;;` (a call's
+    `parameters` move first in Julia's tree, which decides the error node it lifts, #296)."""
+    pieces = [b"\n", b"\t", b" ", b"x = 1\n", b"y = ", b"1 2", b"(", b")", b"[", b"]", b"g(1,", b"\n  2 3)", b"begin\n", b"end",
+              "一二 = ".encode(), "é = 2\n".encode(), "β = ".encode(), b"@@", b"\"s", b"'", b"1 +", b"=",
+              b"\r\n", b"#c\n", b"if true", b"::", "😀".encode(), b"  ", b"(1,\n2,\n3 4)", b"function f(\n", b"z = [1 2;\n3 4 5\n", b"let\n"]
+    out = bytearray()
+    for _ in range(1 + c.draw(11)):
+        out += pieces[c.draw(len(pieces) - 1)]
+    if out[:1] in (b")", b"]"):
+        out = b"\n" + out
+    return int.from_bytes(bytes(out), "big")
+
+
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1097,6 +1114,7 @@ CRATES = {
         "ops": {
             "showerror": ["reporttext"],
             "showerrorany": ["source"],
+            "stderr": ["programtext"],
         },
     },
     "lower": {
@@ -1322,7 +1340,8 @@ def run_julia(crate, lines):
 
 
 def compare(crate, cases):
-    """For each case, None if the driver and Julia agree, or else both answers."""
+    """For each case, None if the driver and Julia agree, or else both answers. A driver's `refused` agrees
+    with any answer: jattle refusing what it doesn't support is never a wrong answer (#5)."""
     lines = [line(op, args) for op, args in cases]
     if not lines:
         return []
@@ -1333,7 +1352,12 @@ def compare(crate, cases):
         if g == "unknown" or w == "unknown":
             side = "the driver" if g == "unknown" else "Julia"
             sys.exit(f"error: {side} doesn't know the operation in `{text}`: the operation tables are out of step")
-    return [None if g == w else (g, w) for g, w in zip(got, want)]
+    REFUSED[0] += sum(1 for g in got if g == "refused")
+    return [None if g == w or g == "refused" else (g, w) for g, w in zip(got, want)]
+
+
+# How many answers were `refused`, for the summary.
+REFUSED = [0]
 
 
 # ---- Shrinking on the stream
@@ -1431,7 +1455,8 @@ def main():
     bad_new = [(stream, v) for (_, stream), v in zip(new, verdicts[len(old):]) if v]
     total = len(old) + len(new)
     print(f"{args.crate}: {len(old)} regressions and {len(new)} generated cases (seed {args.seed}): "
-          f"{total - len(bad_old) - len(bad_new)} agree, {len(bad_old) + len(bad_new)} differ")
+          f"{total - len(bad_old) - len(bad_new)} agree, {len(bad_old) + len(bad_new)} differ"
+          + (f" ({REFUSED[0]} of those agreeing refused)" if REFUSED[0] else ""))
     for case, (g, w) in bad_old[:5]:
         print(f"  regression {line(*case)}\n    driver: {g}\n    julia:  {w}")
     seen = set()

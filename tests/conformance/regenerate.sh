@@ -43,6 +43,14 @@ for source in run/*.jl; do
   rm -f "$out" "$err"
 done
 
+# Programs that end in a syntax error (#533): all that `julia FILE` writes to stderr, its absolute path
+# written FILE (jattle names the file by the path given, #487).
+for source in syntax_errors/*.jl; do
+  # Julia writes the path in full, and in a stack frame with `~` for the home directory.
+  julia --startup-file=no "$source" 2>&1 > /dev/null | sed -e "s#$PWD/$source#FILE#g" -e "s#${PWD/#$HOME/\~}/$source#FILE#g" \
+    > "${source%.jl}.err" || true
+done
+
 # Programs Jattle must refuse (unsupported/README.md): each must be valid Julia, run without error.
 for source in unsupported/*.jl; do
   julia --startup-file=no "$source" > /dev/null 2>&1 || { echo "error: Julia doesn't run $source" >&2; exit 1; }

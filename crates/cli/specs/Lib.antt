@@ -171,13 +171,26 @@ stop_at (some x) = (rn.run_program_at fuel x).2
 abbrev pub line_in : List ℕ → List Node → Option ℕ
 line_in src ns = Lines.stmt_line src ns (stop_at (a.to_expr src ns))
 
--- A syntax error's line: that of the top-level statement holding the first error node, as `julia FILE`
--- reports a `ParseError`.
-abbrev pub err_line : List ℕ → List Node → Option ℕ
-err_line src ns = cond (ltb (length ns) 2) none (elim (first_error ns 0) [
-  | none ↦ none
-  | some err ↦ some (Lines.line_at src (Lines.bytes_before ns (child_with (length ns) ns (length ns - 2) err)))
+-- Where a syntax error is (#533): the first byte of the error node Julia's hook lifts in place of its
+-- top-level statement (`_nested_error`, the first in pre-order, so the earliest in the source). It is
+-- the least first byte of an error node, from index `i` on, `acc` the least so far; `f` bounds the
+-- steps.
+abbrev pub least_error_from : ℕ → List Node → ℕ → Option ℕ → Option ℕ
+least_error_from zero ns i acc = acc
+least_error_from (suc f) ns i acc = least_error_from f ns (suc i) (elim (get_elem? ns i) [
+  | some n ↦ cond (error_head (Node.head n))
+      (some (elim acc [ | none ↦ Lines.first_byte ns i | some b ↦ cond (leb b (Lines.first_byte ns i)) b (Lines.first_byte ns i) ]))
+      acc
+  | none ↦ acc
 ])
+
+abbrev pub err_byte : List Node → Option ℕ
+err_byte ns = least_error_from (length ns) ns 0 none
+
+-- A syntax error's line, as `julia FILE` reports a `ParseError` (`in expression starting at`): the
+-- lifted error node's.
+abbrev pub err_line : List ℕ → List Node → Option ℕ
+err_line src ns = elim (err_byte ns) [ | none ↦ none | some b ↦ some (Lines.line_at src b) ]
 
 -- A line found, or another.
 abbrev pub or_line : Option ℕ → Option ℕ → Option ℕ
@@ -302,11 +315,26 @@ starting_at path none = []
 -- What `jattle FILE` writes to stderr after the program's output: nothing for a run that finishes;
 -- for one that stops (an exception, a syntax or a lowering error), `ERROR: LoadError: `, `report`'s
 -- text and where its statement starts; for a file too large or a run out of fuel, jattle's own line.
-abbrev pub stderr_report : List ℕ → Ending → Option ℕ → List ℕ
-stderr_report path (ran (ok v)) line = []
-stderr_report path too_large line = bytes "ERROR: the file is too large" ++ (10 ∷ [])
-stderr_report path ran_out line = bytes "ERROR: jattle ran out of fuel" ++ (10 ∷ [])
-stderr_report path other line = bytes "ERROR: LoadError: " ++ report other ++ (10 ∷ []) ++ starting_at path line
+-- A syntax error's stack frame (#533): `top-level scope` at the lifted error node, its line and its
+-- byte's column.
+abbrev pub frame : List ℕ → List ℕ → Option ℕ → List ℕ
+frame path src none = []
+frame path src (some b) =
+    bytes "Stacktrace:" ++ (10 ∷ []) ++ bytes " [1] top-level scope" ++ (10 ∷ []) ++ bytes "   @ " ++ path ++ (58 ∷ [])
+      ++ pr.decimal (Lines.line_at src b) ++ (58 ∷ []) ++ pr.decimal (suc (b - rp.line_start src b)) ++ (10 ∷ [])
+
+-- A syntax error's report, after `ERROR: LoadError: ` (#533): the `ParseError`'s text, the file named
+-- by its path, then the stack frame.
+abbrev pub syntax_report : List ℕ → List ℕ → List ℕ
+syntax_report path src = cond (leb 1152921504606846976 (length src)) (bytes "ParseError:" ++ (10 ∷ []))
+  (parse_error_text src path (validated src).1 ++ (10 ∷ []) ++ frame path src (err_byte (validated src).0))
+
+abbrev pub stderr_report : List ℕ → List ℕ → Ending → Option ℕ → List ℕ
+stderr_report path src (ran (ok v)) line = []
+stderr_report path src too_large line = bytes "ERROR: the file is too large" ++ (10 ∷ [])
+stderr_report path src ran_out line = bytes "ERROR: jattle ran out of fuel" ++ (10 ∷ [])
+stderr_report path src syntax_error line = bytes "ERROR: LoadError: " ++ syntax_report path src ++ starting_at path line
+stderr_report path src other line = bytes "ERROR: LoadError: " ++ report other ++ (10 ∷ []) ++ starting_at path line
 
 -- Its exit status: 0 for a run that finishes, 1 otherwise, as `julia FILE`'s.
 abbrev pub exit_code : Ending → ℕ
