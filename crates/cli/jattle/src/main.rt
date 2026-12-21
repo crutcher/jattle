@@ -4,7 +4,7 @@
 //! and writes, and is proved never to panic.
 
 use base::values::{Exception, Outcome};
-use cli::{interpret, Ending};
+use cli::{interpret_line, Ending};
 use std::env;
 use std::fs;
 use std::io;
@@ -42,6 +42,30 @@ fn name(e: &Exception) -> &'static [u8] {
     }
 }
 
+/// `julia FILE`'s last line after an uncaught error: `in expression starting at FILE:LINE` (#360).
+#[never_panics]
+#[unconfined]
+fn starting_at(path: &[u8], line: usize) {
+    let mut text: Vec<u8> = Vec::new();
+    text.extend_from_slice(b"in expression starting at ");
+    text.extend_from_slice(path);
+    text.push(b':');
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = line;
+    if n == 0 {
+        digits.push(b'0');
+    }
+    while n > 0 {
+        digits.push(b'0' + (n % 10) as u8);
+        n /= 10;
+    }
+    while let Some(d) = digits.pop() {
+        text.push(d);
+    }
+    text.push(10);
+    write_all(2, &text);
+}
+
 /// The error line on standard error, and exit code 1.
 #[never_panics]
 #[unconfined]
@@ -67,6 +91,7 @@ fn main() -> u8 {
     let Ok(path) = String::from_utf8(path.to_vec()) else {
         return fail(b"the path isn't UTF-8");
     };
+    let shown: Vec<u8> = path.as_bytes().to_vec();
     let Ok(src) = fs::read(path) else {
         return fail(b"can't read the file");
     };
@@ -76,18 +101,25 @@ fn main() -> u8 {
         1 << 30,
         || {
             let mut printed: Vec<u8> = Vec::new();
-            let ending = interpret(&src, &mut printed);
-            (ending, printed)
+            let mut line: Option<usize> = None;
+            let ending = interpret_line(&src, &mut printed, &mut line);
+            (ending, printed, line)
         },
         || (),
     );
-    let (ending, out) = ran;
+    let (ending, out, line) = ran;
     if !write_all(1, &out) {
         return 1;
     }
     match ending {
         Ending::Ran(Outcome::Ok(_)) => 0,
-        Ending::Ran(Outcome::Thrown(e)) => fail(name(&e)),
+        Ending::Ran(Outcome::Thrown(e)) => {
+            let code = fail(name(&e));
+            if let Some(l) = line {
+                starting_at(&shown, l);
+            }
+            code
+        }
         Ending::SyntaxError => fail(b"syntax error"),
         Ending::TooLarge => fail(b"the file is too large"),
         // Julia's line names the variable; its first word, `syntax`, is what the conformance tests read.
