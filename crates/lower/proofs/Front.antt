@@ -15,6 +15,7 @@ from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, 
 from Rattle.base.specs use tuple, of_list, method_error
 from text.TextBytes use bytes
 from Rattle.ast.specs.Lemmas.Spine use spine-apply
+from Rattle.lower.crate.proofs.Refine use Supp, SuppNode, SuppCall, Each, Links, EachArg
 from Rattle.lower.specs.Reval use RCtx
 from Rattle.base.specs use unsupported
 from Rattle.lexer.specs.Lex use same
@@ -1726,3 +1727,128 @@ corr (suc k) c tc (suc n) (suc m) y e0 le =
     (rv.reval (suc k) c (glob (dsg (suc m) y))) (rv.reval (suc k) c (glob (dsg (suc m) y)))
     (λ s. ap (λ z. e.eval (suc k) z s) (sym (spine-apply y))) (λ rs. refl)
     (corr-shape k c tc n m (a.spine y).0 (a.spine y).1 (corr k c tc) (grind (le)) e0)
+
+-- ---- What pass (i) needs of a translation (layer 6a)
+
+-- `Supp` of an application, through its spine.
+abbrev pub SuppSp : ℕ → lw.Ctx → Res × List Res → Type 0
+SuppSp N c p = elim p.0 [ | r_head h ↦ SuppNode (Supp N) c h p.1 | other ↦ Unit {0} ]
+
+-- A head over its parts' translations is supported when its parts are, for its head.
+pub supp-refold : (N : ℕ) (c : lw.Ctx) (h : Head) (rs : List Res) → SuppNode (Supp N) c h rs → Supp (suc N) c (lw.refold (r_head h) rs)
+supp-refold N c h [] sn = sn
+supp-refold N c h (r ∷ rs) sn =
+  let ra = refold-app (r_head h) r rs in
+  let rr : lw.rspine (r_app ra.0 ra.1) ≡ (r_head h, r ∷ rs) = ap lw.rspine (sym ra.2) ∙ rspine-node h (r ∷ rs) in
+  let st : Supp (suc N) c (r_app ra.0 ra.1) = subst (λ p. SuppSp N c p) (sym rr) sn in
+  subst (λ z. Supp (suc N) c z) (sym ra.2) st
+
+pub supp-each : (N : ℕ) (c : lw.Ctx) (P : Expr → Type 0) (g : Expr → Res) → ((y : Expr) → P y → Supp N c (g y))
+    → (L : List Expr) → EachE P L → Each (Supp N c) (map g L)
+supp-each N c P g ih [] e0 = tt
+supp-each N c P g ih (y ∷ L) e0 = (ih y e0.0, supp-each N c P g ih L e0.1)
+
+pub supp-links : (N : ℕ) (c : lw.Ctx) (P : Expr → Type 0) (m : ℕ) → ((y : Expr) → P y → Supp N c (glob (dsg (suc m) y)))
+    → (L : List Expr) → ChainRest P L → Links (Supp N c) (map glob (map (dsg (suc m)) L))
+supp-links N c P m ih [] e0 = tt
+supp-links N c P m ih (a.sym op osp ∷ z ∷ L) e0 = (ih z e0.0, supp-links N c P m ih L e0.1)
+supp-links N c P m ih L e0 = absurd e0
+
+-- A call's classified arguments, each supported, with no block.
+pub supp-eacharg : (N : ℕ) (c : lw.Ctx) (n0 m0 : ℕ)
+    → ((y : Expr) → M4 (suc n0) y → Supp N c (glob (dsg (suc (suc m0)) y)))
+    → ((y : Expr) → M4 (suc n0) y → Supp N c (glob (dsg (suc m0) y)))
+    → (L : List Expr) → EachE (CallArg (M4 (suc n0))) L
+    → EachArg (Supp N c) (lw.classify (map glob (map (dsg (suc (suc m0))) L)))
+      × (lw.blocks_of (lw.classify (map glob (map (dsg (suc (suc m0))) L))) ≡ [])
+supp-eacharg N c n0 m0 hp hk [] e0 = (tt, refl)
+supp-eacharg N c n0 m0 hp hk (a.app (a.app a.kw (a.sym k ksp)) v ∷ L) e0 =
+  let r = supp-eacharg N c n0 m0 hp hk L e0.1 in
+  let rest = lw.classify (map glob (map (dsg (suc (suc m0))) L)) in
+  subst (λ z. EachArg (Supp N c) (z ∷ rest) × (lw.blocks_of (z ∷ rest) ≡ [])) (sym (sort-kw (suc m0) k ksp v))
+    ((hk v e0.0, r.0), r.1)
+supp-eacharg N c n0 m0 hp hk (y ∷ L) e0 =
+  let r = supp-eacharg N c n0 m0 hp hk L e0.1 in
+  let rest = lw.classify (map glob (map (dsg (suc (suc m0))) L)) in
+  subst (λ z. EachArg (Supp N c) (z ∷ rest) × (lw.blocks_of (z ∷ rest) ≡ [])) (sym (sort-pos n0 (suc m0) y e0.0))
+    ((hp y e0.0, r.0), r.1)
+
+pub eacharg-pos : (P : Res → Type 0) (cs : List lw.CallArg) → EachArg P cs → Each P (lw.pos_of cs)
+eacharg-pos P [] e0 = tt
+eacharg-pos P (lw.i_kw v ∷ xs) e0 = eacharg-pos P xs e0.1
+eacharg-pos P (lw.i_pos r ∷ xs) e0 = (e0.0, eacharg-pos P xs e0.1)
+eacharg-pos P (lw.i_blk es ∷ xs) e0 = eacharg-pos P xs e0
+
+-- What the induction gives: each M4 expression's translation, supported.
+abbrev pub SIH : ℕ → lw.Ctx → Type 0
+SIH N c = (n m : ℕ) (y : Expr) → M4 n y → n ≤ N → 2 * n ≤ m → Supp N c (glob (dsg m y))
+
+-- A call of a builtin's translation, supported.
+pub supp-call : (N : ℕ) (c : lw.Ctx) (fn : List ℕ) (fsp : a.Span) (rest : List Expr) (n m1 : ℕ) → SIH N c → n ≤ N
+    → 2 * n + 1 ≤ suc m1 → M4Call (M4 n) (a.sym fn fsp ∷ rest)
+    → SuppCall (Supp N) c (global fn ∷ map glob (map (dsg (suc m1)) rest))
+supp-call N c fn fsp rest zero m1 ih l1 l2 e0 =
+  subst (λ L. SuppCall (Supp N) c (global fn ∷ map glob (map (dsg (suc m1)) L))) (sym (each-zero rest e0.0)) tt
+supp-call N c fn fsp rest (suc n0) zero ih l1 l2 e0 = absurd (grind (l2))
+supp-call N c fn fsp rest (suc n0) (suc m0) ih l1 l2 e0 =
+  let cs = lw.classify (map glob (map (dsg (suc (suc m0))) rest)) in
+  let ea = supp-eacharg N c n0 m0 (λ y ey. ih (suc n0) (suc (suc m0)) y ey l1 (grind (l2))) (λ y ey. ih (suc n0) (suc m0) y ey l1 (grind (l2))) rest e0.0 in
+  elim (lw.has_kw cs) as (λ z. lw.has_kw cs ≡ z → SuppCall (Supp N) c (global fn ∷ map glob (map (dsg (suc (suc m0))) rest))) [
+    | true ↦ λ hk. subst (λ b. cond b (EachArg (Supp N c) cs × Each (Supp N c) (lw.blocks_of cs)) (Each (Supp N c) (lw.pos_of cs))) (sym hk)
+        (ea.0, subst (λ l. Each (Supp N c) l) (sym ea.1) tt)
+    | false ↦ λ hk. subst (λ b. cond b (EachArg (Supp N c) cs × Each (Supp N c) (lw.blocks_of cs)) (Each (Supp N c) (lw.pos_of cs))) (sym hk)
+        (eacharg-pos (Supp N c) cs ea.0)
+  ] refl
+
+-- A generic head's node, supported from its head's condition on the parts.
+pub supp-generic : (N : ℕ) (c : lw.Ctx) (h : Head) (m : ℕ) (args : List Expr)
+    → SuppNode (Supp N) c h (map glob (map (dsg m) args)) → Supp (suc N) c (glob (capply (c_head h) (map (dsg m) args)))
+supp-generic N c h m args sn =
+  subst (λ z. Supp (suc N) c z) (sym (glob-capply (c_head h) (map (dsg m) args))) (supp-refold N c h (map glob (map (dsg m) args)) sn)
+
+pub supp-eachmap : (N : ℕ) (c : lw.Ctx) (n m : ℕ) (args : List Expr) → SIH N c → n ≤ N → 2 * n ≤ m → EachE (M4 n) args
+    → Each (Supp N c) (map glob (map (dsg m) args))
+supp-eachmap N c n m args ih l1 l2 ea =
+  subst (λ z. Each (Supp N c) z) (sym (map-glob (dsg m) args))
+    (supp-each N c (M4 n) (λ y. glob (dsg m y)) (λ y ey. ih n m y ey l1 l2) args ea)
+
+pub supp-node : (N : ℕ) (c : lw.Ctx) (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → SIH N c → n ≤ N
+    → 2 * n + 1 ≤ m → M4Node (M4 n) h args → Supp (suc N) c (glob (by_head (dsg m) h sp args))
+supp-node N c n m Toplevel sp args ih l1 l2 e0 = supp-generic N c Toplevel m args (supp-eachmap N c n m args ih l1 (grind (l2)) e0)
+supp-node N c n m Block sp args ih l1 l2 e0 = supp-generic N c Block m args (supp-eachmap N c n m args ih l1 (grind (l2)) e0)
+supp-node N c n zero Call sp args ih l1 l2 e0 = absurd (grind (l2))
+supp-node N c n (suc m1) Call sp (a.sym fn fsp ∷ rest) ih l1 l2 e0 =
+  let bh : by_head (dsg (suc m1)) Call sp (a.sym fn fsp ∷ rest) ≡ capply (c_head Call) (map (dsg (suc m1)) (a.sym fn fsp ∷ rest)) = grind (e0.1) in
+  subst (λ z. Supp (suc N) c (glob z)) (sym bh)
+    (supp-generic N c Call (suc m1) (a.sym fn fsp ∷ rest) (supp-call N c fn fsp rest n m1 ih l1 l2 e0))
+supp-node N c n (suc m1) Call sp other ih l1 l2 e0 = absurd e0
+supp-node N c n zero Comparison sp args ih l1 l2 e0 = absurd (grind (l2))
+supp-node N c n (suc m1) Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) ih l1 l2 e0 =
+  supp-generic N c Comparison (suc m1) (x ∷ a.sym op osp ∷ y ∷ rest)
+    (ih n (suc m1) x e0.0 l1 (grind (l2)), ih n (suc m1) y e0.1 l1 (grind (l2)),
+     supp-links N c (M4 n) m1 (λ z ez. ih n (suc m1) z ez l1 (grind (l2))) rest e0.2)
+supp-node N c n (suc m1) Comparison sp other ih l1 l2 e0 = absurd e0
+supp-node N c n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) ih l1 l2 e0 = ih n m v e0 l1 (grind (l2))
+supp-node N c n m (HeadToken Eq) sp other ih l1 l2 e0 = absurd e0
+supp-node N c n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) ih l1 l2 e0 =
+  supp-generic N c (HeadToken AmpAmp) m (x ∷ y ∷ []) (ih n m x e0.0 l1 (grind (l2)), ih n m y e0.1 l1 (grind (l2)))
+supp-node N c n m (HeadToken AmpAmp) sp other ih l1 l2 e0 = absurd e0
+supp-node N c n m (HeadToken BarBar) sp (x ∷ y ∷ []) ih l1 l2 e0 =
+  supp-generic N c (HeadToken BarBar) m (x ∷ y ∷ []) (ih n m x e0.0 l1 (grind (l2)), ih n m y e0.1 l1 (grind (l2)))
+supp-node N c n m (HeadToken BarBar) sp other ih l1 l2 e0 = absurd e0
+supp-node N c n m other sp args ih l1 l2 e0 = absurd e0
+
+pub supp-shape : (N : ℕ) (c : lw.Ctx) (n m : ℕ) (h0 : Expr) (args : List Expr) → SIH N c → n ≤ N → 2 * n + 1 ≤ m
+    → M4Spine (M4 n) h0 args → Supp (suc N) c (glob (shape (dsg m) h0 args))
+supp-shape N c n m (a.lit l sp) [] ih l1 l2 e0 = tt
+supp-shape N c n m (a.sym x sp) [] ih l1 l2 e0 = tt
+supp-shape N c n m (a.head h sp) args ih l1 l2 e0 = supp-node N c n m h sp args ih l1 l2 e0
+supp-shape N c n m other args ih l1 l2 e0 = absurd e0
+
+-- Every M4 expression's translation is supported, with as much fuel as its nesting.
+pub supp-m4 : (N : ℕ) (c : lw.Ctx) → SIH N c
+supp-m4 N c zero m y e0 l1 l2 = absurd e0
+supp-m4 zero c (suc n) m y e0 l1 l2 = absurd (grind (l1))
+supp-m4 (suc N) c (suc n) zero y e0 l1 l2 = absurd (grind (l2))
+supp-m4 (suc N) c (suc n) (suc m) y e0 l1 l2 =
+  supp-shape N c n m (a.spine y).0 (a.spine y).1 (supp-m4 N c) (grind (l1)) (grind (l2)) e0
