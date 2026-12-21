@@ -12,6 +12,8 @@ sx(e::Expr) = "(" * join([string(e.head); [sx(a) for a in e.args if !(a isa Line
 sx(x) = "?" * string(typeof(x))
 
 const OPS = Dict(
+    # The name Julia makes of a name's text (#527): JuliaSyntax's normalization, as hex bytes.
+    "symbol" => t -> bytes2hex(codeunits(JS.normalize_identifier(text_of(t)))),
     # The Expr of t's parse, line numbers removed, or `error` if the parse has an error.
     "expr" => t -> begin
         e = try
