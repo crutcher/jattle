@@ -1,0 +1,102 @@
+-- Basic blocks (#355): the blocks partition the statements, in order.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length, set, replicate, get_or, length-set, get_or-set_same, get_or-set-ne, length-replicate, set_of_length-le
+from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.ir.specs use Stmt, goto, gotoifnot, ret, unreachable
+from Rattle.ir.specs.Blocks use start_at, lead_one, lead, leaders, starts_from, starts, ranges, block_ranges, upto, stmts_of, next_last
+
+-- ---- Counting
+
+pub upto-split : (a k m : ℕ) → upto a (k + m) ≡ upto a k ++ upto (a + k) m
+upto-split a zero m = grind
+upto-split a (suc k) m = grind (upto-split (a + 1) k m)
+
+-- ---- Marks: their number stays, and a start once marked stays marked
+
+pub start_at-length : (s : ℕ) (ms : List Bool) → length (start_at s ms) ≡ length ms
+start_at-length s ms = grind (length-set ms (s - 1) true)
+
+pub start_at-keeps : (s i : ℕ) (ms : List Bool) → get_or ms i false ≡ true → get_or (start_at s ms) i false ≡ true
+start_at-keeps s i ms h =
+  let same-or-not : (i ≡ s - 1) ⊎ (i ≡ s - 1 → ⊥) = grind in
+  let inside : (s - 1 < length ms) ⊎ (length ms ≤ s - 1) = grind in
+  elim same-or-not [
+    | inl e ↦ elim inside [
+        | inl lt ↦ grind (e, get_or-set_same ms (s - 1) true false lt)
+        | inr ge ↦ grind (h, set_of_length-le ms (s - 1) true ge)
+      ]
+    | inr ne ↦ grind (h, get_or-set-ne ms (s - 1) i true false (λ q. ne (sym q)))
+  ]
+
+pub lead_one-length : (p : ℕ) (x : Stmt) (ms : List Bool) → length (lead_one p x ms) ≡ length ms
+lead_one-length p (goto l) ms = grind (start_at-length)
+lead_one-length p (gotoifnot c l) ms = grind (start_at-length)
+lead_one-length p (ret y) ms = grind (start_at-length)
+lead_one-length p unreachable ms = grind (start_at-length)
+lead_one-length p other ms = grind
+
+pub lead_one-keeps : (p i : ℕ) (x : Stmt) (ms : List Bool) → get_or ms i false ≡ true → get_or (lead_one p x ms) i false ≡ true
+lead_one-keeps p i (goto l) ms h = start_at-keeps l i _ (start_at-keeps (p + 1) i ms h)
+lead_one-keeps p i (gotoifnot c l) ms h = start_at-keeps l i _ (start_at-keeps (p + 1) i ms h)
+lead_one-keeps p i (ret y) ms h = start_at-keeps (p + 1) i ms h
+lead_one-keeps p i unreachable ms h = start_at-keeps (p + 1) i ms h
+lead_one-keeps p i other ms h = grind (h)
+
+pub lead-length : (p : ℕ) (code : List Stmt) (ms : List Bool) → length (lead p code ms) ≡ length ms
+lead-length p [] ms = refl
+lead-length p (x ∷ rest) ms = lead-length (p + 1) rest (lead_one p x ms) ∙ lead_one-length p x ms
+
+pub lead-keeps : (p i : ℕ) (code : List Stmt) (ms : List Bool) → get_or ms i false ≡ true → get_or (lead p code ms) i false ≡ true
+lead-keeps p i [] ms h = h
+lead-keeps p i (x ∷ rest) ms h = lead-keeps (p + 1) i rest (lead_one p x ms) (lead_one-keeps p i x ms h)
+
+-- ---- The starts: increasing, after `lo`, at most `n`
+
+pub above : ℕ → ℕ → List ℕ → Type 0
+above lo n [] = Unit {0}
+above lo n (x ∷ xs) = (lo < x) × (x ≤ n) × above x n xs
+
+pub starts_from-above : (lo n p : ℕ) (bs : List Bool) → lo < p → p + length bs ≤ n + 1 → above lo n (starts_from p bs)
+unfolding above
+starts_from-above lo n p [] lt le = tt
+starts_from-above lo n p (true ∷ bs) lt le = (lt, grind (le), starts_from-above p n (p + 1) bs (grind) (grind (le)))
+starts_from-above lo n p (false ∷ bs) lt le = starts_from-above lo n (p + 1) bs (grind (lt)) (grind (le))
+
+-- ---- The ranges of such starts cover their statements
+
+pub cover : (n s : ℕ) (rest : List ℕ) → s ≤ n → above s n rest → stmts_of (ranges n (s ∷ rest)) ≡ upto s (n + 1 - s)
+unfolding above
+cover n s [] le ab = append-nil (upto s (n + 1 - s))
+cover n s (t ∷ r) le ab =
+  let st : s < t = ab.0 in
+  let tn : t ≤ n = ab.1 in
+  let k : t - 1 + 1 - s ≡ t - s = grind (st) in
+  let sum : (t - s) + (n + 1 - t) ≡ n + 1 - s = grind (st, tn) in
+  let at : s + (t - s) ≡ t = grind (st) in
+  grind (k, cover n t r tn ab.2, upto-split s (t - s) (n + 1 - t), sum, at)
+
+-- ---- The theorem
+
+-- Marks whose first is set: their ranges cover the statements.
+pub from-head : (n : ℕ) (l : List Bool) → get_or l 0 false ≡ true → length l ≡ n → 0 < n
+    → stmts_of (ranges n (starts_from 1 l)) ≡ upto 1 n
+from-head n [] h len pos = absurd (grind (len, pos))
+from-head n (b ∷ bs) h len pos =
+  let bt : b ≡ true = grind (h) in
+  let ab : above 1 n (starts_from 2 bs) = starts_from-above 1 n 2 bs (grind) (grind (len)) in
+  grind (bt, cover n 1 (starts_from 2 bs) (grind (pos)) ab)
+
+-- The blocks of code with a statement are its statements, each once, in order.
+pub blocks-partition : (code : List Stmt) → 0 < length code → stmts_of (block_ranges code) ≡ upto 1 (length code)
+blocks-partition code pos =
+  let n = length code in
+  let init = start_at 1 (replicate n false) in
+  let first : get_or (leaders code) 0 false ≡ true =
+    lead-keeps 1 0 code init (grind (pos, get_or-set_same, length-replicate n false)) in
+  let len : length (leaders code) ≡ n =
+    lead-length 1 code init ∙ start_at-length 1 (replicate n false) ∙ length-replicate n false in
+  from-head n (leaders code) first len pos
