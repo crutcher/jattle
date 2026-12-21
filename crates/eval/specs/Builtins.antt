@@ -8,10 +8,10 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from native.List use length, get_elem?
-from Prim.Native.Nat use ◌-◌
+from Prim.Native.Nat use ◌-◌, ◌+◌
 from text.TextBytes use bytes
 from Rattle.base.specs use
-    Value, Values, tuple, vnil, vcons, of_list, to_list, bounds_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical
+    Value, Values, tuple, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
@@ -67,11 +67,14 @@ op_of n =
   cond (same n (bytes "tuple")) 31 (
   cond (same n (bytes "length")) 32 (
   cond (same n (bytes "getindex")) 33 (
-  0)))))))))))))))))))))))))))))))))))))))))
+  cond (same n (bytes "getfield")) 34 (
+  cond (same n (bytes "indexed_iterate")) 35 (
+  0)))))))))))))))))))))))))))))))))))))))))))
 
 -- Operations 1 to 14 compute (`+ - * ÷ % mod fld cld & | ⊻ << >> >>>`), 15 to 22 compare
 -- (`== != < <= > >= === !==`), 23 is `!`, 24 `~`, 25 `println`, 26 `print`, 27 `/`, and 28 to 30 convert
--- (`Float64`, `Int64`, `Bool`); 31 is `tuple` (as `Core.tuple`), 32 `length` and 33 `getindex` (#378).
+-- (`Float64`, `Int64`, `Bool`); 31 is `tuple` (as `Core.tuple`), 32 `length`, 33 `getindex`, 34 `getfield`
+-- (as `Core.getfield`) and 35 `indexed_iterate`, which destructuring calls (#378).
 
 -- A number as an Int64 word: a `Bool` is 0 or 1, as Julia promotes it.
 abbrev pub as_int : Value → Option ℕ
@@ -320,6 +323,37 @@ index_of name (v ∷ i ∷ []) = elim (as_int i) [
 ]
 index_of name other = thrown (method_error name)
 
+-- `getfield(t, i)`: a tuple's element at an `Int64` position; another position is a `TypeError`.
+-- Lowering calls it only on tuples: on anything else it isn't supported yet.
+abbrev pub field_of : List ℕ → List Value → Outcome
+field_of name (v ∷ i ∷ []) = elim v [
+  | tuple xs ↦ elim i [ | int k ↦ element (to_list xs) k | other ↦ thrown type_error ]
+  | other ↦ thrown unsupported
+]
+field_of name other = thrown unsupported
+
+-- Two values as a tuple.
+abbrev pub pair : Value → Value → Value
+pair a b = tuple (vcons a (vcons b vnil))
+
+-- `indexed_iterate(v, i)` (`first`) or `indexed_iterate(v, i, state)`: of a tuple, its element at `i`
+-- and the next position; a number iterates once, `(v, nothing)`, and has no more after; `nothing`
+-- doesn't iterate. Lowering gives an `Int64` position: another isn't supported yet.
+abbrev pub iterate_at : List ℕ → Value → Value → Bool → Outcome
+iterate_at name v i first = elim v [
+  | tuple xs ↦ elim i [
+      | int k ↦ elim (element (to_list xs) k) [ | ok x ↦ ok (pair x (int (k + 1))) | thrown y ↦ thrown y ]
+      | other ↦ thrown unsupported
+    ]
+  | nothing ↦ thrown (method_error name)
+  | other ↦ cond first (ok (pair other nothing)) (thrown bounds_error)
+]
+
+abbrev pub iterate_of : List ℕ → List Value → Outcome
+iterate_of name (v ∷ i ∷ []) = iterate_at name v i true
+iterate_of name (v ∷ i ∷ s ∷ []) = iterate_at name v i false
+iterate_of name other = thrown (method_error name)
+
 -- A call of a builtin: its outcome.
 unfoldable pub call : List ℕ → List Value → Outcome
 call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
@@ -327,7 +361,9 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
   (cond (eqb (op_of name) 32) (length_of name vs)
   (cond (eqb (op_of name) 33) (index_of name vs)
-  (apply (op_of name) name vs)))))
+  (cond (eqb (op_of name) 34) (field_of name vs)
+  (cond (eqb (op_of name) 35) (iterate_of name vs)
+  (apply (op_of name) name vs)))))))
 
 -- And the bytes it prints.
 unfoldable pub printed : List ℕ → List Value → List ℕ

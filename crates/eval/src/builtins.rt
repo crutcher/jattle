@@ -8,7 +8,7 @@ use base::values::{same as identical, Exception, Outcome, Value};
 use lexer::scan::same;
 
 ghost { use Rattle.eval.specs.Builtins as b };
-ghost { from Rattle.base.specs use thrown, method_error };
+ghost { from Rattle.base.specs use thrown, method_error, ok };
 ghost { use Rattle.base.specs.Float64 as f64s };
 
 /// A builtin's operation by its name, or 0 (`b.op_of`).
@@ -137,6 +137,12 @@ pub fn op_of(n: &[u8]) -> u64
     }
     if same(n, b"getindex") {
         return 33;
+    }
+    if same(n, b"getfield") {
+        return 34;
+    }
+    if same(n, b"indexed_iterate") {
+        return 35;
     }
     0
 }
@@ -634,6 +640,7 @@ fn length_of(name: &[u8], vs: &[Value]) -> Outcome
 /// The element at position `k`, from 1 (`b.element`).
 fn element(xs: &[Value], k: u64) -> Outcome
     ensures { result ≡ b.element xs.now k }
+    ensures found { (x : _) → result ≡ ok x → k ≤ length xs.now }
 {
     if k == 0 || k > xs.len() as u64 {
         return Outcome::Thrown(Exception::BoundsError);
@@ -667,6 +674,68 @@ fn index_of(name: &[u8], vs: &[Value]) -> Outcome
     }
 }
 
+/// `getfield` (`b.field_of`).
+fn field_of(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.field_of name.now vs.now }
+{
+    if vs.len() != 2 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match &vs[0] {
+        Value::Tuple(xs) => match &vs[1] {
+            Value::Int(k) => element(xs, *k),
+            _ => Outcome::Thrown(Exception::TypeError),
+        },
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// Two values as a tuple (`b.pair`).
+fn pair(a: Value, c: Value) -> Value
+    ensures { result ≡ b.pair a c }
+{
+    let mut xs = Vec::new();
+    xs.push(a);
+    xs.push(c);
+    Value::Tuple(xs)
+}
+
+/// `indexed_iterate` with or without a state (`b.iterate_at`).
+fn iterate_at(name: &[u8], v: &Value, i: &Value, first: bool) -> Outcome
+    ensures { result ≡ b.iterate_at name.now v.now i.now first }
+{
+    match v {
+        Value::Tuple(xs) => match i {
+            Value::Int(k) => match element(xs, *k) {
+                Outcome::Ok(x) => Outcome::Ok(pair(x, Value::Int(*k + 1))),
+                Outcome::Thrown(y) => Outcome::Thrown(y),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        Value::Nothing => method_error(name),
+        other => {
+            if first {
+                Outcome::Ok(pair(other.clone(), Value::Nothing))
+            } else {
+                Outcome::Thrown(Exception::BoundsError)
+            }
+        }
+    }
+}
+
+/// `indexed_iterate` (`b.iterate_of`).
+fn iterate_of(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.iterate_of name.now vs.now }
+{
+    if vs.len() == 2 {
+        return iterate_at(name, &vs[0], &vs[1], true);
+    }
+    if vs.len() == 3 {
+        return iterate_at(name, &vs[0], &vs[1], false);
+    }
+    method_error(name)
+}
+
 /// A call of a builtin by name (`b.call`), appending what it prints (`b.printed`) to `out`.
 pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ b.call name.now vs.now }
@@ -691,6 +760,12 @@ pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     }
     if o == 33 {
         return index_of(name, vs);
+    }
+    if o == 34 {
+        return field_of(name, vs);
+    }
+    if o == 35 {
+        return iterate_of(name, vs);
     }
     apply(o, name, vs)
 }
