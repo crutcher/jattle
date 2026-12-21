@@ -131,7 +131,7 @@ property found that gap first: a keyword call.
 ### The refinement theorem's node lemmas (`proofs/Refine.antt`, #336)
 
 Each `cmp` case's code, walked from its first statement (`walk`, from eval's lemmas), does what `reval`
-does with the node. The statement is on #336. So far: `global-node`, a global read outside an index.
+does with the node. The statement is on #336; `Sim` is its general conclusion (some steps reach the node's end with its operand reading `reval`'s value, or end the run with its exception; the process is `reval`'s). So far: `literal-node` (no code for a value; `unreachable` for a wide integer, `unreachable-walks`) and `global-node`, a global read outside an index.
 With `reval`'s value, the walk reaches the next statement, and the node's operand reads that value
 (`temp-reads`). With `reval`'s exception, the walk ends with it. `global-walks` is the statement's step.
 
