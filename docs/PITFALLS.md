@@ -188,3 +188,8 @@ belongs to.
   and with a logger installed, as the oracle runs it: without one, a statement JuliaLowering can't
   lower (an `&x`, #405) falls back to flisp, with flisp's message and order. Probe through the
   oracle's own `scopes` function to be sure.
+- **Squashing with `git reset --soft` stages only what was committed before.** Edits made after the
+  last work-in-progress commit stay unstaged, so a plain `git commit` after the reset leaves them out.
+  The presubmit's guard reports it ("there are changes that aren't committed"), and the presubmit
+  then passed on the working tree, not on the commit. Run `git add -A` between the reset and the
+  commit, and check `git status --short` is empty before pushing (#437).
