@@ -4,14 +4,18 @@
 use core::marker::Model;
 use show::{Show, Text};
 
-/// A value: an `Int64` as its 64-bit word (two's complement), a `Float64`, a `Bool`, or `nothing`. `==`
-/// (derived, for tests) compares floats as floats, so a NaN isn't equal to itself; `same` is Julia's `===`.
-#[derive(Clone, PartialEq, Drop)]
+/// A value: an `Int64` as its 64-bit word (two's complement), a `Float64`, a `Bool`, `nothing`, or a
+/// `Tuple` of values. `==` (derived, for tests) compares floats as floats, so a NaN isn't equal to
+/// itself; `same` is Julia's `===`.
+#[derive(Drop)]
+#[total]
 pub enum Value {
     Int(u64),
     Float(f64),
     Bool(bool),
     Nothing,
+    /// Its elements (`specs.tuple` of `specs.of_list`).
+    Tuple(Vec<Value>),
 }
 
 impl Model for Value {
@@ -20,6 +24,33 @@ impl Model for Value {
     ghost Float = { specs.float };
     ghost Bool = { specs.bool };
     ghost Nothing = { specs.nothing };
+    ghost Tuple = { λ xs. specs.tuple (specs.of_list xs) };
+}
+
+/// A copy (proved equal to the original). Written, since Rattle derives no `Clone` for a type that
+/// recurs under a model.
+impl Clone for Value {
+    ghost is_clone = { λ original copy. copy ≡ original };
+
+    #[total]
+    fn clone(&self) -> Value {
+        match self {
+            Value::Int(w) => Value::Int(*w),
+            Value::Float(x) => Value::Float(*x),
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Nothing => Value::Nothing,
+            Value::Tuple(xs) => Value::Tuple(xs.clone()),
+        }
+    }
+}
+
+/// `==` on values, for tests: Julia's `===` (`same`), so a NaN equals itself and `0.0` isn't `-0.0`.
+impl PartialEq for Value {
+    ghost eq = { specs.identical };
+
+    fn eq(&self, other: &Value) -> bool {
+        same(self, other)
+    }
 }
 
 /// An exception M4's programs can throw.
@@ -71,25 +102,56 @@ pub fn same(a: &Value, b: &Value) -> bool
         (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
         (Value::Bool(x), Value::Bool(y)) => *x == *y,
         (Value::Nothing, Value::Nothing) => true,
+        (Value::Tuple(xs), Value::Tuple(ys)) => {
+            if xs.len() != ys.len() {
+                return false;
+            }
+            let mut i = 0;
+            while i < xs.len() {
+                if !same(&xs[i], &ys[i]) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
         _ => false,
     }
 }
 
 impl Show for Value {
     fn show(&self, out: &mut Text) {
-        match *self {
-            Value::Int(w) => {
-                out.push(b"Int64(0x");
-                out.push_hex(w);
-                out.push_byte(b')');
+        show_value(self, out);
+    }
+}
+
+/// How a value shows in a failure: `Int64(0x..)`, `Float64(bits 0x..)`, `true`, `nothing`, or
+/// `Tuple(..)` of its elements.
+fn show_value(v: &Value, out: &mut Text) {
+    match v {
+        Value::Int(w) => {
+            out.push(b"Int64(0x");
+            out.push_hex(*w);
+            out.push_byte(b')');
+        }
+        Value::Float(x) => {
+            out.push(b"Float64(bits 0x");
+            out.push_hex(x.to_bits());
+            out.push_byte(b')');
+        }
+        Value::Bool(b) => out.push(if *b { b"true" } else { b"false" }),
+        Value::Nothing => out.push(b"nothing"),
+        Value::Tuple(xs) => {
+            out.push(b"Tuple(");
+            let mut i = 0;
+            while i < xs.len() {
+                if i > 0 {
+                    out.push(b", ");
+                }
+                show_value(&xs[i], out);
+                i += 1;
             }
-            Value::Float(x) => {
-                out.push(b"Float64(bits 0x");
-                out.push_hex(x.to_bits());
-                out.push_byte(b')');
-            }
-            Value::Bool(b) => out.push(if b { b"true" } else { b"false" }),
-            Value::Nothing => out.push(b"nothing"),
+            out.push_byte(b')');
         }
     }
 }
