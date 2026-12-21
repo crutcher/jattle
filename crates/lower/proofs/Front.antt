@@ -1499,3 +1499,230 @@ pairs-rev ev go (x ∷ L) (q ∷ R) pr =
       (pairs-snoc ev go (reverse L) (reverse R) x q (pairs-rev ev go L R pr.1) pr.0))
 pairs-rev ev go [] (q ∷ R) pr = absurd pr
 pairs-rev ev go (x ∷ L) [] pr = absurd pr
+
+-- ---- The induction (layer 5b)
+
+-- A correspondence carried across equal steps on each side.
+pub steprel-eq : (A A2 : State → Outcome × State) (B B2 : rv.RState → rv.Flow × rv.RState)
+    → ((s : State) → A s ≡ A2 s) → ((rs : rv.RState) → B rs ≡ B2 rs) → StepRel A2 B2 → StepRel A B
+steprel-eq A A2 B B2 ea eb st = λ s rs m.
+  subst (λ z. OutRel z.0 (B rs).0 × Matches z.1 (B rs).1) (sym (ea s))
+    (subst (λ z. OutRel (A2 s).0 z.0 × Matches (A2 s).1 z.1) (sym (eb rs)) (st s rs m))
+
+-- A call's argument that isn't a keyword argument is covered itself.
+pub callarg-nokw : (P : Expr → Type 0) (y : Expr) → e.is_kw y ≡ false → CallArg P y → P y
+callarg-nokw P (a.app (a.app a.kw (a.sym k sp)) v) h ca = absurd (grind (h))
+callarg-nokw P other h ca = ca
+
+-- With no keyword argument, a call's arguments are covered themselves, and translate positional.
+pub each-nokw : (P : Expr → Type 0) (L : List Expr) → kw_any L ≡ false → EachE (CallArg P) L → EachE P L
+each-nokw P [] k e0 = tt
+each-nokw P (y ∷ L) k e0 =
+  (callarg-nokw P y (grind (k)) e0.0, each-nokw P L (grind (k)) e0.1)
+
+pub ispos-of : (n m : ℕ) (L : List Expr) → EachE (M4 (suc n)) L → EachR IsPos (map glob (map (dsg (suc m)) L))
+ispos-of n m [] e0 = tt
+ispos-of n m (y ∷ L) e0 = (sort-pos n m y e0.0, ispos-of n m L e0.1)
+
+-- Arguments of M4 nested nowhere: none.
+pub each-zero : (L : List Expr) → EachE (CallArg (M4 zero)) L → L ≡ []
+each-zero [] e0 = refl
+each-zero (a.app (a.app a.kw (a.sym k sp)) v ∷ L) e0 = absurd e0.0
+each-zero (y ∷ L) e0 = absurd e0.0
+
+pub each-m4-zero : (L : List Expr) → EachE (M4 zero) L → L ≡ []
+each-m4-zero [] e0 = refl
+each-m4-zero (y ∷ L) e0 = absurd e0.0
+
+-- A chain's later arguments and their translations.
+pub chainpairs-of : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState) (P : Expr → Type 0) (m : ℕ)
+    → ((y : Expr) → P y → StepRel (ev y) (go (glob (dsg (suc m) y)))) → (L : List Expr) → ChainRest P L
+    → ChainPairs ev go L (map glob (map (dsg (suc m)) L))
+chainpairs-of ev go P m ih [] e0 = tt
+chainpairs-of ev go P m ih (a.sym op osp ∷ z ∷ L) e0 = (refl, ih z e0.0, chainpairs-of ev go P m ih L e0.1)
+chainpairs-of ev go P m ih L e0 = absurd e0
+
+pub map-glob : (d : Expr → Core) (L : List Expr) → map glob (map d L) ≡ map (λ y. glob (d y)) L
+map-glob d [] = refl
+map-glob d (y ∷ L) = ap (λ l. glob (d y) ∷ l) (map-glob d L)
+
+pub ispos-any : (n m : ℕ) (L : List Expr) → EachE (M4 n) L → EachR IsPos (map glob (map (dsg (suc m)) L))
+ispos-any zero m [] e0 = tt
+ispos-any zero m (y ∷ L) e0 = absurd e0.0
+ispos-any (suc n0) m L e0 = ispos-of n0 m L e0
+
+-- What the induction gives at fuel `k`: each M4 expression, desugared with enough fuel, corresponds.
+abbrev pub IH : ℕ → RCtx → Type 0
+IH k c = (n m : ℕ) (y : Expr) → M4 n y → 2 * n ≤ m → StepRel (e.eval k y) (rv.reval k c (glob (dsg m y)))
+
+-- A node whose desugaring is its head over its parts: both sides dispatch on the head, to steps that
+-- correspond.
+pub generic-node : (k : ℕ) (c : RCtx) (h : Head) (sp : a.Span) (m : ℕ) (args : List Expr)
+    (A2 : State → Outcome × State) (B2 : rv.RState → rv.Flow × rv.RState)
+    → ((s : State) → e.node (e.eval k) h (a.apply (a.head h sp) args) s ≡ A2 s)
+    → ((rs : rv.RState) → rv.node_r k (rv.reval k) c h (map glob (map (dsg m) args)) rs ≡ B2 rs)
+    → by_head (dsg m) h sp args ≡ capply (c_head h) (map (dsg m) args)
+    → StepRel A2 B2
+    → StepRel (e.eval (suc k) (a.apply (a.head h sp) args)) (rv.reval (suc k) c (glob (by_head (dsg m) h sp args)))
+generic-node k c h sp m args A2 B2 na nb bh st =
+  steprel-eq (e.eval (suc k) (a.apply (a.head h sp) args)) A2 (rv.reval (suc k) c (glob (by_head (dsg m) h sp args))) B2
+    (λ s. eval-node k h sp args s ∙ na s)
+    (λ rs. ap (λ z. rv.reval (suc k) c (glob z) rs) bh
+      ∙ ap (λ r. rv.reval (suc k) c r rs) (glob-capply (c_head h) (map (dsg m) args))
+      ∙ reval-node k c h (map glob (map (dsg m) args)) rs ∙ nb rs)
+    st
+
+-- `toplevel` and `block`: the parts in order.
+pub seq-core : (k : ℕ) (c : RCtx) (h : Head) (sp : a.Span) (n m : ℕ) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
+    → EachE (M4 n) args
+    → StepRel (λ s. e.seq (e.eval k) (a.apply (a.head h sp) args) s) (λ rs. rv.seq_r (rv.reval k) c (map glob (map (dsg m) args)) rs)
+seq-core k c h sp n m args ih le ea =
+  let R = map glob (map (dsg m) args) in
+  let pr0 = pairs-of (e.eval k) (rv.reval k c) (M4 n) (λ y. glob (dsg m y)) (λ y ey. ih n m y ey (grind (le))) args ea in
+  let pr : PairRel (e.eval k) (rv.reval k c) args R = subst (λ z. PairRel (e.eval k) (rv.reval k c) args z) (sym (map-glob (dsg m) args)) pr0 in
+  let sc0 = seq-corr (e.eval k) (rv.reval k) c h sp (reverse args) (reverse R) (pairs-rev (e.eval k) (rv.reval k c) args R pr) in
+  steprel-eq (λ s. e.seq (e.eval k) (a.apply (a.head h sp) args) s) (λ s. e.seq (e.eval k) (a.apply (a.head h sp) (reverse (reverse args))) s)
+    (λ rs. rv.seq_r (rv.reval k) c R rs) (λ rs. rv.seq_r (rv.reval k) c (reverse (reverse R)) rs)
+    (λ s. ap (λ l. e.seq (e.eval k) (a.apply (a.head h sp) l) s) (sym (reverse-reverse args)))
+    (λ rs. ap (λ l. rv.seq_r (rv.reval k) c l rs) (sym (reverse-reverse R)))
+    sc0
+
+-- A call with no keyword argument.
+pub call-pos : (k : ℕ) (c : RCtx) (sp fsp : a.Span) (fn : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c → 2 * n + 1 ≤ suc m1
+    → EachE (M4 n) rest → kw_any rest ≡ false
+    → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+        (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
+call-pos k c sp fsp fn rest n m1 ih le ea kn =
+  let R = map glob (map (dsg (suc m1)) rest) in
+  let pr0 = pairs-of (e.eval k) (rv.reval k c) (M4 n) (λ y. glob (dsg (suc m1) y)) (λ y ey. ih n (suc m1) y ey (grind (le))) rest ea in
+  let pr : PairRel (e.eval k) (rv.reval k c) rest R = subst (λ z. PairRel (e.eval k) (rv.reval k c) rest z) (sym (map-glob (dsg (suc m1)) rest)) pr0 in
+  let nk : kw_any (reverse (reverse rest)) ≡ false = subst (λ l. kw_any l ≡ false) (sym (reverse-reverse rest)) kn in
+  let ip : EachR IsPos (reverse (reverse R)) = subst (λ l. EachR IsPos l) (sym (reverse-reverse R)) (ispos-any n m1 rest ea) in
+  let cc = call-corr (e.eval k) (rv.reval k) c Call sp fsp fn (reverse rest) (reverse R) (pairs-rev (e.eval k) (rv.reval k c) rest R pr) nk ip in
+  steprel-eq (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+    (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ reverse (reverse rest))) s)
+    (λ rs. rv.call_r (rv.reval k) c (global fn ∷ R) rs) (λ rs. rv.call_r (rv.reval k) c (global fn ∷ reverse (reverse R)) rs)
+    (λ s. ap (λ l. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ l)) s) (sym (reverse-reverse rest)))
+    (λ rs. ap (λ l. rv.call_r (rv.reval k) c (global fn ∷ l) rs) (sym (reverse-reverse R)))
+    cc
+
+-- A call with a keyword argument.
+pub call-kw : (k : ℕ) (c : RCtx) (sp fsp : a.Span) (fn : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c → 2 * n + 1 ≤ suc m1
+    → M4Call (M4 n) (a.sym fn fsp ∷ rest) → kw_any rest ≡ true
+    → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+        (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
+call-kw k c sp fsp fn rest zero m1 ih le e0 kn = absurd (grind (kn, each-zero rest e0.0))
+call-kw k c sp fsp fn rest (suc n0) zero ih le e0 kn = absurd (grind (le))
+call-kw k c sp fsp fn rest (suc n0) (suc m0) ih le e0 kn =
+  call-kw-corr (e.eval k) (rv.reval k) c Call sp fsp fn rest (map glob (map (dsg (suc (suc m0))) rest))
+    (kwargs-of (e.eval k) (rv.reval k c) n0 m0
+      (λ y ey. ih (suc n0) (suc (suc m0)) y ey (grind (le)))
+      (λ y ey. ih (suc n0) (suc m0) y ey (grind (le))) rest e0.0)
+    kn (e0.2 kn)
+
+pub call-any : (k : ℕ) (c : RCtx) (sp fsp : a.Span) (fn : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c → 2 * n + 1 ≤ suc m1
+    → M4Call (M4 n) (a.sym fn fsp ∷ rest)
+    → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+        (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
+call-any k c sp fsp fn rest n m1 ih le e0 =
+  elim (kw_any rest) as (λ z. kw_any rest ≡ z
+      → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+          (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)) [
+    | false ↦ λ kn. call-pos k c sp fsp fn rest n m1 ih le (each-nokw (M4 n) rest kn e0.0) kn
+    | true ↦ λ kn. call-kw k c sp fsp fn rest n m1 ih le e0 kn
+  ] refl
+
+-- A comparison chain.
+pub chain-core : (k : ℕ) (c : RCtx) (sp osp : a.Span) (x y : Expr) (op : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c
+    → 2 * n + 1 ≤ suc m1 → M4Chain (M4 n) (x ∷ a.sym op osp ∷ y ∷ rest)
+    → StepRel (λ s. finL (e.chain (e.eval k) (a.apply (a.head Comparison sp) (x ∷ a.sym op osp ∷ y ∷ rest)) s))
+        (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs)
+chain-core k c sp osp x y op rest n m1 ih le e0 =
+  let hd = a.head Comparison sp in
+  let cc = chain-corr (e.eval k) (rv.reval k) c Comparison sp osp x y op op (glob (dsg (suc m1) x)) (glob (dsg (suc m1) y))
+    rest (map glob (map (dsg (suc m1)) rest))
+    (ih n (suc m1) x e0.0 (grind (le))) (ih n (suc m1) y e0.1 (grind (le))) refl
+    (chainpairs-of (e.eval k) (rv.reval k c) (M4 n) m1 (λ z ez. ih n (suc m1) z ez (grind (le))) rest e0.2) in
+  steprel-eq (λ s. finL (e.chain (e.eval k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ rest)) s))
+    (λ s. finL (let r0 = e.chain (e.eval k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE (e.eval k) r0.0 rest r0.1))
+    (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs)
+    (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs)
+    (λ s. ap finL (subst (λ l. e.chain (e.eval k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ l)) s
+        ≡ (let r0 = e.chain (e.eval k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE (e.eval k) r0.0 l r0.1))
+      (reverse-reverse rest) (chain-apply (e.eval k) hd x (a.sym op osp) y (reverse rest) s)))
+    (λ rs. refl)
+    cc
+
+-- An M4 node, by its head: the step of the induction.
+pub corr-node : (k : ℕ) (c : RCtx) (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
+    → M4Node (M4 n) h args
+    → StepRel (e.eval (suc k) (a.apply (a.head h sp) args)) (rv.reval (suc k) c (glob (by_head (dsg m) h sp args)))
+corr-node k c n m Toplevel sp args ih le e0 =
+  generic-node k c Toplevel sp m args (λ s. e.seq (e.eval k) (a.apply (a.head Toplevel sp) args) s)
+    (λ rs. rv.seq_r (rv.reval k) c (map glob (map (dsg m) args)) rs) (λ s. refl) (λ rs. refl) refl
+    (seq-core k c Toplevel sp n m args ih le e0)
+corr-node k c n m Block sp args ih le e0 =
+  generic-node k c Block sp m args (λ s. e.seq (e.eval k) (a.apply (a.head Block sp) args) s)
+    (λ rs. rv.seq_r (rv.reval k) c (map glob (map (dsg m) args)) rs) (λ s. refl) (λ rs. refl) refl
+    (seq-core k c Block sp n m args ih le e0)
+corr-node k c n zero Call sp args ih le e0 = absurd (grind (le))
+corr-node k c n (suc m1) Call sp (a.sym fn fsp ∷ rest) ih le e0 =
+  generic-node k c Call sp (suc m1) (a.sym fn fsp ∷ rest)
+    (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+    (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs) (λ s. refl) (λ rs. refl)
+    (grind (e0.1))
+    (call-any k c sp fsp fn rest n m1 ih le e0)
+corr-node k c n (suc m1) Call sp other ih le e0 = absurd e0
+corr-node k c n zero Comparison sp args ih le e0 = absurd (grind (le))
+corr-node k c n (suc m1) Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) ih le e0 =
+  generic-node k c Comparison sp (suc m1) (x ∷ a.sym op osp ∷ y ∷ rest)
+    (λ s. finL (e.chain (e.eval k) (a.apply (a.head Comparison sp) (x ∷ a.sym op osp ∷ y ∷ rest)) s))
+    (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs) (λ s. refl) (λ rs. refl) refl
+    (chain-core k c sp osp x y op rest n m1 ih le e0)
+corr-node k c n (suc m1) Comparison sp other ih le e0 = absurd e0
+corr-node k c n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) ih le e0 =
+  steprel-eq (e.eval (suc k) (a.apply (a.head (HeadToken Eq) sp) (a.sym x xsp ∷ v ∷ [])))
+    (λ s. e.assign (e.eval k) (a.app (a.app (a.head (HeadToken Eq) sp) (a.sym x xsp)) v) s)
+    (rv.reval (suc k) c (glob (by_head (dsg m) (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []))))
+    (λ rs. rv.then_r (rv.reval k c (glob (dsg m v)) rs) (λ w s1. rv.store_global x w s1))
+    (λ s. eval-node k (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) s) (λ rs. refl)
+    (assign-corr (e.eval k) (rv.reval k c (glob (dsg m v))) (HeadToken Eq) sp xsp x v (ih n m v e0 (grind (le))))
+corr-node k c n m (HeadToken Eq) sp other ih le e0 = absurd e0
+corr-node k c n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) ih le e0 =
+  generic-node k c (HeadToken AmpAmp) sp m (x ∷ y ∷ [])
+    (λ s. e.short true (e.eval k) (a.app (a.app (a.head (HeadToken AmpAmp) sp) x) y) s)
+    (λ rs. rv.then_r (rv.reval k c (glob (dsg m x)) rs) (λ v. rv.decide_r v (rv.reval k c (glob (dsg m y))) (λ s2. (rv.value (bool false), s2))))
+    (λ s. refl) (λ rs. refl) refl
+    (and-corr (e.eval k) (rv.reval k c (glob (dsg m x))) (rv.reval k c (glob (dsg m y))) (HeadToken AmpAmp) sp x y
+      (ih n m x e0.0 (grind (le))) (ih n m y e0.1 (grind (le))))
+corr-node k c n m (HeadToken AmpAmp) sp other ih le e0 = absurd e0
+corr-node k c n m (HeadToken BarBar) sp (x ∷ y ∷ []) ih le e0 =
+  generic-node k c (HeadToken BarBar) sp m (x ∷ y ∷ [])
+    (λ s. e.short false (e.eval k) (a.app (a.app (a.head (HeadToken BarBar) sp) x) y) s)
+    (λ rs. rv.then_r (rv.reval k c (glob (dsg m x)) rs) (λ v. rv.decide_r v (λ s2. (rv.value (bool true), s2)) (rv.reval k c (glob (dsg m y)))))
+    (λ s. refl) (λ rs. refl) refl
+    (or-corr (e.eval k) (rv.reval k c (glob (dsg m x))) (rv.reval k c (glob (dsg m y))) (HeadToken BarBar) sp x y
+      (ih n m x e0.0 (grind (le))) (ih n m y e0.1 (grind (le))))
+corr-node k c n m (HeadToken BarBar) sp other ih le e0 = absurd e0
+corr-node k c n m other sp args ih le e0 = absurd e0
+
+-- A spine of M4's: a literal, a name, or a node.
+pub corr-shape : (k : ℕ) (c : RCtx) → RCtx.target c ≡ none → (n m : ℕ) (h0 : Expr) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
+    → M4Spine (M4 n) h0 args
+    → StepRel (e.eval (suc k) (a.apply h0 args)) (rv.reval (suc k) c (glob (shape (dsg m) h0 args)))
+corr-shape k c tc n m (a.lit l sp) [] ih le e0 = lit-corr k c l sp
+corr-shape k c tc n m (a.sym x sp) [] ih le e0 = sym-corr k c x sp tc
+corr-shape k c tc n m (a.head h sp) args ih le e0 = corr-node k c n m h sp args ih le e0
+corr-shape k c tc n m other args ih le e0 = absurd e0
+
+-- Pass (ii)'s induction: outside an index, `eval` of an M4 expression corresponds to `reval` of its
+-- translation, desugared with twice its nesting in fuel, at the same fuel.
+pub corr : (k : ℕ) (c : RCtx) → RCtx.target c ≡ none → IH k c
+corr zero c tc n m y e0 le = zero-corr c y (glob (dsg m y))
+corr (suc k) c tc zero m y e0 le = absurd e0
+corr (suc k) c tc (suc n) zero y e0 le = absurd (grind (le))
+corr (suc k) c tc (suc n) (suc m) y e0 le =
+  steprel-eq (e.eval (suc k) y) (e.eval (suc k) (a.apply (a.spine y).0 (a.spine y).1))
+    (rv.reval (suc k) c (glob (dsg (suc m) y))) (rv.reval (suc k) c (glob (dsg (suc m) y)))
+    (λ s. ap (λ z. e.eval (suc k) z s) (sym (spine-apply y))) (λ rs. refl)
+    (corr-shape k c tc n m (a.spine y).0 (a.spine y).1 (corr k c tc) (grind (le)) e0)
