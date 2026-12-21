@@ -11,7 +11,10 @@
 -- - a block's locals are made undefined as it is entered (`NewvarNode`), so each iteration of a loop
 --   starts them afresh; a `let`'s block, after its variable's value is computed outside it and before
 --   the variable takes it;
--- - what M5 doesn't lower (`for`, #373; keyword arguments; a literal no `Int64` holds, #293; other heads)
+-- - a destructuring (#378) assigns each target as Julia 1.14 does: from a tuple literal of as many
+--   elements, each element evaluated and then each target assigned; otherwise through
+--   `Base.indexed_iterate` and `Core.getfield` on the value, evaluated once;
+-- - what M5 doesn't lower (`for`, #338; keyword arguments; a literal no `Int64` holds, #293; other heads)
 --   is `unreachable`, which `eval_ir` reports as unsupported.
 -- Fuel bounds the recursion, as `desugar`'s does: each level gives the next `cmp n` to its helpers.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
@@ -20,7 +23,9 @@ from std.Bool use Bool, cond, true, false, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from RattleGenerated.Prelude use min
-from Rattle.base.specs use Value, bool, nothing, ok, thrown
+from Rattle.base.specs use Value, bool, int, nothing, ok, thrown
+from native.Bool use eqb
+from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref
 from text.TextBytes use bytes
@@ -31,7 +36,7 @@ from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
     l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear
 from Rattle.lower.specs.Scopes use
-    Res, r_lit, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void
+    Res, r_lit, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure
 use Rattle.eval.specs.Eval as e
 
 -- ---- The builder
@@ -274,6 +279,87 @@ abbrev pub app_node : (Ctx → Res → Build → LOperand × Build) → Ctx → 
 app_node go c (r_head h, args) b = node go c h args b
 app_node go c other b = unsupported b
 
+-- ---- Destructuring (#378)
+
+-- A pattern's leaf as an assignment's target: a local's slot, or a Main global.
+abbrev pub target_of : Res → Option LTarget
+target_of (slot k) = some (l_to_slot (sat_add k 1))
+target_of (global x) = some (l_to_global main x)
+target_of other = none
+
+-- A builtin's call, emitted.
+abbrev pub call_of : LOperand → List LOperand → Build → LOperand × Build
+call_of f xs b = emit (l_call (f ∷ xs)) b
+
+-- The state argument of `indexed_iterate` after the first element.
+abbrev pub state_args : Option LOperand → List LOperand
+state_args none = []
+state_args (some s) = s ∷ []
+
+-- `Base.indexed_iterate(x, i[, s])`, emitted.
+abbrev pub iterate_op : LOperand → ℕ → Option LOperand → Build → LOperand × Build
+iterate_op x i s b = call_of (l_global base (bytes "indexed_iterate")) (x ∷ l_literal (int i) ∷ state_args s) b
+
+-- `Core.getfield(p, k)`, emitted.
+abbrev pub field_op : LOperand → ℕ → Build → LOperand × Build
+field_op p k b = call_of (l_global core (bytes "getfield")) (p ∷ l_literal (int k) ∷ []) b
+
+abbrev pub is_empty : List Res → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+-- The patterns `qs` take the elements of `x` from position `i` on, through `indexed_iterate` and
+-- `getfield` of its pair; the state is taken only when another element follows, as Julia does. `unp`
+-- destructures an element into its pattern.
+abbrev pub unpack_args : (Res → LOperand → Build → Build) → List Res → LOperand → ℕ → Option LOperand → Build → Build
+unpack_args unp [] x i s b = b
+unpack_args unp (q ∷ qs) x i s b =
+  let p = iterate_op x i s b in
+  let e = field_op p.0 1 p.1 in
+  let b2 = unp q e.0 e.1 in
+  cond (is_empty qs) b2 (let st = field_op p.0 2 b2 in unpack_args unp qs x (sat_add i 1) (some st.0) st.1)
+
+-- A pattern takes a value: a target is assigned it; a tuple's patterns take its elements.
+abbrev pub unpack : ℕ → Res → LOperand → Build → Build
+unpack zero p x b = (unsupported b).1
+unpack (suc n) p x b = elim (target_of p) [
+  | some t ↦ emit_ (l_assign t (l_rhs_atom x)) b
+  | none ↦ unpack_args (unpack n) (rspine p).1 x 1 none b
+]
+
+-- Each pattern takes its value, in order.
+abbrev pub assign_each : (Res → LOperand → Build → Build) → List Res → List LOperand → Build → Build
+assign_each unp (q ∷ qs) (x ∷ xs) b = assign_each unp qs xs (unp q x b)
+assign_each unp qs xs b = b
+
+-- An application of `f` to the arguments, the first first: a spine put back together.
+abbrev pub refold : Res → List Res → Res
+refold f [] = f
+refold f (a ∷ rest) = refold (r_app f a) rest
+
+-- A tuple literal's elements.
+abbrev pub tuple_lit : Res → Option (List Res)
+tuple_lit v = let r = rspine v in elim r.0 [ | r_head h ↦ cond (same_head h Tuple) (some r.1) none | other ↦ none ]
+
+-- The value evaluated once, and the patterns `ps` taking its elements in turn; the value its own.
+abbrev pub whole_node : (Ctx → Res → Build → LOperand × Build) → (Res → LOperand → Build → Build)
+    → Ctx → List Res → Res → Build → LOperand × Build
+whole_node go unp c ps v b = let x = go c v b in (x.0, unpack_args unp ps x.0 1 none x.1)
+
+-- `p = v`: from a tuple literal of as many elements (and no assignment among them, which would be a
+-- named tuple), its elements evaluated, then each pattern assigned, the value `Core.tuple` of them;
+-- otherwise the value evaluated once, its elements taken in turn, the value its own.
+abbrev pub destructure_node : (Ctx → Res → Build → LOperand × Build) → (Res → LOperand → Build → Build)
+    → Ctx → Res → Res → Build → LOperand × Build
+destructure_node go unp c p v b =
+  let ps = (rspine p).1 in
+  elim (tuple_lit v) [
+    | some vs ↦ cond (eqb (length vs) (length ps) && not (has_assign vs))
+        (let r = values go c vs b in call_of (l_global core (bytes "tuple")) r.0 (assign_each unp ps r.0 r.1))
+        (whole_node go unp c ps v b)
+    | none ↦ whole_node go unp c ps v b
+  ]
+
 -- ---- Lowering
 
 abbrev pub cmp : ℕ → Ctx → Res → Build → LOperand × Build
@@ -291,6 +377,7 @@ cmp (suc n) c (r_seq x y) b = cmp n c y (cmp n c x b).1
 cmp (suc n) c void b = (nothing_op, b)
 cmp (suc n) c (r_head h) b = node (cmp n) c h [] b
 cmp (suc n) c (r_app f a) b = app_node (cmp n) c (rspine (r_app f a)) b
+cmp (suc n) c (r_destructure p v) b = destructure_node (cmp n) (unpack n) c p v b
 cmp (suc n) c other b = unsupported b
 
 -- Enough fuel for any tree that fits in memory.

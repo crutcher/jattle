@@ -5,15 +5,33 @@ mod Tuples ⦃this_target : ThisTarget⦄ where
 
 from Rattle.lower.crate.needs use linearize-tuple_node-returns-then-has_assign-goal,
     linearize-tuple_node-returns-then-has_assign-clause-unnamed-2-goal, linearize-tuple_node-returns-goal,
-    linearize-tuple_node-returns-clause-unnamed-2-goal, linearize-cmp-returns-clause-unnamed-2-goal
-from std.Bool use Bool, true, false, ◌||◌
-from std.List use List, [], ◌∷◌, ◌++◌, reverse, reverse-cons
+    linearize-tuple_node-returns-clause-unnamed-2-goal, linearize-cmp-returns-clause-unnamed-2-goal,
+    linearize-assign_each-returns-goal, linearize-destructure_node-returns-then-same_head-has_assign-goal,
+    linearize-destructure_node-returns-then-same_head-has_assign-clause-unnamed-2-goal,
+    linearize-destructure_node-returns-goal, linearize-destructure_node-returns-clause-unnamed-2-goal
+from Rattle.lower.specs.Lower use refold, rspine_go, rspine, tuple_lit, destructure_node, whole_node
+from Rattle.lower.specs.Scopes use r_lit, r_quoted, r_named, r_kw, r_app, slot, global, set_slot, set_global, block,
+    init, loop, take_slot, take_global, r_seq, r_destructure, void, r_bad
+from Rattle.lower.crate.proofs.Desugar use popped
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from native.List use drop, length, drop_of_length-le, get_elem?
+from native.List use length-reverse as nlength-reverse
+from std.Bool use Bool, true, false, ◌||◌, false≢true
+from std.List use List, [], ◌∷◌, ◌++◌, reverse, reverse-cons, length-reverse
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 from Rattle.lower.specs.Lower use has_assign, is_assign
 from Rattle.lower.specs.Scopes use Res, r_head
 from Rattle.lower.specs.Lower use cmp, node, Ctx, Build
 from Rattle.syntax.types use tree-Head as Head
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from Rattle.lower.specs.Lower use values, call_of, assign_each, unsupported, unpack
+from Rattle.ir.specs.Linear use LOperand, l_global
+from Rattle.ir.specs use core
+from Rattle.syntax.types use Tuple
+from Rattle.syntax.specs.Classes use same_head
+from native.Bool use eqb
+from std.Bool use not, ◌&&◌
+from text.TextBytes use bytes
 
 or-false : (a : Bool) → a || false ≡ a
 or-false true = refl
@@ -88,3 +106,170 @@ linearize-cmp-returns-clause-unnamed-2 known = elim known.match-x.branch [
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ grind
     | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way)))))))))) ↦ grind
   ]
+
+-- ---- Destructuring (#378): each pattern takes its value, in order.
+
+pub linearize-assign_each-returns {𝓁} : linearize-assign_each-returns-goal {𝓁}
+linearize-assign_each-returns known = elim known.after-match-pop.branch [
+  | inl way ↦
+      let q = way.in-Some.field-0 in
+      let shape = popped known.args.rev {x = q} (grind (known.pop.ensures.last, way.in-Some.is)) known.pop.ensures.rest in
+      elim way.if-j-len.branch [
+        | inl w ↦
+            let next = drop_next known.args.xs.now known.args.j w.element-xs.is in
+            grind (shape, next, w.dup.ensures.value, w.unpack.ensures.value, w.assign_each.ensures.value)
+        | inr w ↦
+            let past = drop_of_length-le known.args.xs.now {i = known.args.j} (grind (w.if-j-len.is, way.len.ensures.value)) in
+            grind (shape, past, w.end-b)
+      ]
+  | inr way ↦ grind (way.in-None.is, known.pop.ensures.some, way.end-b)
+]
+
+-- A spine put back together is the tree it came from.
+pub refold-rspine_go : (x : Res) (acc : List Res) → refold (rspine_go x acc).0 (rspine_go x acc).1 ≡ refold x acc
+refold-rspine_go (r_app f a) acc = refold-rspine_go f (a ∷ acc)
+refold-rspine_go (r_lit _) acc = refl
+refold-rspine_go (r_quoted _) acc = refl
+refold-rspine_go (r_head _) acc = refl
+refold-rspine_go (r_named _) acc = refl
+refold-rspine_go r_kw acc = refl
+refold-rspine_go (slot _) acc = refl
+refold-rspine_go (global _) acc = refl
+refold-rspine_go (set_slot _ _) acc = refl
+refold-rspine_go (set_global _ _) acc = refl
+refold-rspine_go (block _ _) acc = refl
+refold-rspine_go (init _ _ _) acc = refl
+refold-rspine_go (loop _ _) acc = refl
+refold-rspine_go (take_slot _) acc = refl
+refold-rspine_go (take_global _) acc = refl
+refold-rspine_go (r_seq _ _) acc = refl
+refold-rspine_go (r_destructure _ _) acc = refl
+refold-rspine_go void acc = refl
+refold-rspine_go r_bad acc = refl
+
+pub refold-rspine : (x : Res) → refold (rspine x).0 (rspine x).1 ≡ x
+refold-rspine x = refold-rspine_go x []
+
+-- The fast path: a tuple literal of as many elements, with no assignment among them.
+pub destructure-fast : (go : Ctx → Res → Build → LOperand × Build) (unp : Res → LOperand → Build → Build)
+    (c : Ctx) (p v : Res) (b : Build) {pb : Res} {pr : List Res} {h : Head} {vr : List Res}
+    → rspine p ≡ (pb, pr) → rspine v ≡ (r_head h, vr)
+    → same_head h Tuple ≡ true → eqb (length vr) (length pr) ≡ true → has_assign vr ≡ false
+    → destructure_node go unp c p v b
+      ≡ (let r = values go c vr b in call_of (l_global core (bytes "tuple")) r.0 (assign_each unp pr r.0 r.1))
+destructure-fast go unp c p v b sp sv th le ha = grind (sp, sv, th, le, ha)
+
+-- Otherwise: the value evaluated once.
+pub destructure-whole : (go : Ctx → Res → Build → LOperand × Build) (unp : Res → LOperand → Build → Build)
+    (c : Ctx) (p v : Res) (b : Build) {pb : Res} {pr : List Res}
+    → rspine p ≡ (pb, pr)
+    → ((h : Head) (vr : List Res) → rspine v ≡ (r_head h, vr)
+        → same_head h Tuple && (eqb (length vr) (length pr) && not (has_assign vr)) ≡ false)
+    → destructure_node go unp c p v b ≡ whole_node go unp c pr v b
+destructure-whole go unp c p v b {pb} {pr} sp other =
+    let r = rspine v in
+    elim r.0 as (λ z. r.0 ≡ z → destructure_node go unp c p v b ≡ whole_node go unp c pr v b) [
+      | r_head h ↦ λ e. grind (sp, e, other h r.1 (grind (e)))
+      | other ↦ λ e. grind (sp, e)
+    ] refl
+
+-- What the code takes apart, as the spec's `rspine`.
+spine-of : (x : Res) {r : Res × List Res} {e : List Res} → e ≡ [] → rspine_go x (reverse e) ≡ (r.0, reverse r.1)
+    → rspine x ≡ (r.0, reverse r.1)
+spine-of x {r} {e} empty got = ap (λ l. rspine_go x (reverse l)) (sym empty) ∙ got
+
+and-parts : (a b c : Bool) → (a && b) && not c ≡ true → (a ≡ true) × (b ≡ true) × (c ≡ false)
+and-parts true true false _ = (refl, refl, refl)
+and-parts true true true e = absurd (false≢true e)
+and-parts true false _ e = absurd (false≢true e)
+and-parts false _ _ e = absurd (false≢true e)
+
+pub linearize-destructure_node-returns-then-same_head-has_assign {𝓁} : linearize-destructure_node-returns-then-same_head-has_assign-goal {𝓁}
+linearize-destructure_node-returns-then-same_head-has_assign known =
+    let sp = spine-of known.args.p {r = known.rspine_go-prev.result} known.new.ensures.value known.rspine_go-prev.ensures.value in
+    let sv = spine-of known.args.v {r = known.rspine_go-bottom.result} known.new-2.ensures.value known.rspine_go-bottom.ensures.value in
+    let parts = and-parts known.same_head.result (eqb known.len.result known.len-in-Head.result) known.has_assign.result
+      known.if-same_head-has_assign.is in
+    let fast = destructure-fast (cmp known.args.n) (unpack known.args.n) known.args.c.now known.args.p known.args.v
+      known.args.b.old sp (sv ∙ ap (λ z. (z, reverse known.rspine_go-bottom.result.1)) known.in-Head.is)
+      (sym known.same_head.ensures.value ∙ parts.0)
+      (let lv : length (reverse known.rspine_go-bottom.result.1) ≡ known.len.result =
+         nlength-reverse known.rspine_go-bottom.result.1 ∙ sym known.len.ensures.value in
+       let lp : length (reverse known.rspine_go-prev.result.1) ≡ known.len-in-Head.result =
+         nlength-reverse known.rspine_go-prev.result.1 ∙ sym known.len-in-Head.ensures.value in
+       ap (λ a. eqb a (length (reverse known.rspine_go-prev.result.1))) lv ∙ ap (λ a. eqb known.len.result a) lp ∙ parts.1)
+      (has_assign-reverse known.rspine_go-bottom.result.1 ∙ grind (known.has_assign.ensures.value, known.deref.ensures.value, parts.2)) in
+    grind (fast, known.values.ensures.value, known.new-xs.ensures.value, known.assign_each.ensures.value,
+      known.deref-then-same_head-has_assign.ensures.value, known.to_vec.ensures.value, known.call_of.ensures.value)
+
+pub linearize-destructure_node-returns-then-same_head-has_assign-clause-unnamed-2 {𝓁} : linearize-destructure_node-returns-then-same_head-has_assign-clause-unnamed-2-goal {𝓁}
+linearize-destructure_node-returns-then-same_head-has_assign-clause-unnamed-2 known =
+    let sp = spine-of known.args.p {r = known.rspine_go-prev.result} known.new.ensures.value known.rspine_go-prev.ensures.value in
+    let sv = spine-of known.args.v {r = known.rspine_go-bottom.result} known.new-2.ensures.value known.rspine_go-bottom.ensures.value in
+    let parts = and-parts known.same_head.result (eqb known.len.result known.len-in-Head.result) known.has_assign.result
+      known.if-same_head-has_assign.is in
+    let fast = destructure-fast (cmp known.args.n) (unpack known.args.n) known.args.c.now known.args.p known.args.v
+      known.args.b.old sp (sv ∙ ap (λ z. (z, reverse known.rspine_go-bottom.result.1)) known.in-Head.is)
+      (sym known.same_head.ensures.value ∙ parts.0)
+      (let lv : length (reverse known.rspine_go-bottom.result.1) ≡ known.len.result =
+         nlength-reverse known.rspine_go-bottom.result.1 ∙ sym known.len.ensures.value in
+       let lp : length (reverse known.rspine_go-prev.result.1) ≡ known.len-in-Head.result =
+         nlength-reverse known.rspine_go-prev.result.1 ∙ sym known.len-in-Head.ensures.value in
+       ap (λ a. eqb a (length (reverse known.rspine_go-prev.result.1))) lv ∙ ap (λ a. eqb known.len.result a) lp ∙ parts.1)
+      (has_assign-reverse known.rspine_go-bottom.result.1 ∙ grind (known.has_assign.ensures.value, known.deref.ensures.value, parts.2)) in
+    grind (fast, known.values.ensures.value, known.new-xs.ensures.value, known.assign_each.ensures.value,
+      known.deref-then-same_head-has_assign.ensures.value, known.to_vec.ensures.value, known.call_of.ensures.value)
+
+pub linearize-destructure_node-returns {𝓁} : linearize-destructure_node-returns-goal {𝓁}
+linearize-destructure_node-returns known =
+    let sp = spine-of known.args.p {r = known.rspine_go-prev.result} known.new.ensures.value known.rspine_go-prev.ensures.value in
+    let sv = spine-of known.args.v {r = known.rspine_go-bottom.result} known.new-2.ensures.value known.rspine_go-bottom.ensures.value in
+    let back : known.refold.result ≡ known.args.v =
+      known.refold.ensures.value ∙ ap (λ r. refold r.0 r.1) (sym sv) ∙ refold-rspine known.args.v in
+    let pr = reverse known.rspine_go-prev.result.1 in
+    let other : (h : Head) (vr : List Res) → rspine known.args.v ≡ (r_head h, vr)
+        → same_head h Tuple && (eqb (length vr) (length pr) && not (has_assign vr)) ≡ false =
+      λ h vr e. elim known.after-match-bottom.branch [
+        | inl way ↦
+            let hd : r_head h ≡ r_head way.in-Head.field-0 = ap (λ r. r.0) (sym e ∙ sv) ∙ way.in-Head.is in
+            let rv : vr ≡ reverse known.rspine_go-bottom.result.1 = ap (λ r. r.1) (sym e ∙ sv) in
+            let lv : length vr ≡ way.len.result =
+              ap length rv ∙ nlength-reverse known.rspine_go-bottom.result.1 ∙ sym way.len.ensures.value in
+            let lp : length pr ≡ way.len-in-Head.result =
+              nlength-reverse known.rspine_go-prev.result.1 ∙ sym way.len-in-Head.ensures.value in
+            let ha : has_assign vr ≡ way.has_assign.result =
+              ap has_assign rv ∙ has_assign-reverse known.rspine_go-bottom.result.1
+              ∙ sym (way.has_assign.ensures.value ∙ grind (way.deref.ensures.value)) in
+            grind (hd, lv, lp, ha, way.same_head.ensures.value, way.if-same_head-has_assign.is)
+        | inr way ↦ absurd (grind (e, sv, way.in_default.is))
+      ] in
+    let whole = destructure-whole (cmp known.args.n) (unpack known.args.n) known.args.c.now known.args.p known.args.v
+      known.args.b.old sp other in
+    grind (whole, back, known.cmp-x.ensures, known.dup.ensures.value, known.unpack_args.ensures.value)
+
+pub linearize-destructure_node-returns-clause-unnamed-2 {𝓁} : linearize-destructure_node-returns-clause-unnamed-2-goal {𝓁}
+linearize-destructure_node-returns-clause-unnamed-2 known =
+    let sp = spine-of known.args.p {r = known.rspine_go-prev.result} known.new.ensures.value known.rspine_go-prev.ensures.value in
+    let sv = spine-of known.args.v {r = known.rspine_go-bottom.result} known.new-2.ensures.value known.rspine_go-bottom.ensures.value in
+    let back : known.refold.result ≡ known.args.v =
+      known.refold.ensures.value ∙ ap (λ r. refold r.0 r.1) (sym sv) ∙ refold-rspine known.args.v in
+    let pr = reverse known.rspine_go-prev.result.1 in
+    let other : (h : Head) (vr : List Res) → rspine known.args.v ≡ (r_head h, vr)
+        → same_head h Tuple && (eqb (length vr) (length pr) && not (has_assign vr)) ≡ false =
+      λ h vr e. elim known.after-match-bottom.branch [
+        | inl way ↦
+            let hd : r_head h ≡ r_head way.in-Head.field-0 = ap (λ r. r.0) (sym e ∙ sv) ∙ way.in-Head.is in
+            let rv : vr ≡ reverse known.rspine_go-bottom.result.1 = ap (λ r. r.1) (sym e ∙ sv) in
+            let lv : length vr ≡ way.len.result =
+              ap length rv ∙ nlength-reverse known.rspine_go-bottom.result.1 ∙ sym way.len.ensures.value in
+            let lp : length pr ≡ way.len-in-Head.result =
+              nlength-reverse known.rspine_go-prev.result.1 ∙ sym way.len-in-Head.ensures.value in
+            let ha : has_assign vr ≡ way.has_assign.result =
+              ap has_assign rv ∙ has_assign-reverse known.rspine_go-bottom.result.1
+              ∙ sym (way.has_assign.ensures.value ∙ grind (way.deref.ensures.value)) in
+            grind (hd, lv, lp, ha, way.same_head.ensures.value, way.if-same_head-has_assign.is)
+        | inr way ↦ absurd (grind (e, sv, way.in_default.is))
+      ] in
+    let whole = destructure-whole (cmp known.args.n) (unpack known.args.n) known.args.c.now known.args.p known.args.v
+      known.args.b.old sp other in
+    grind (whole, back, known.cmp-x.ensures, known.dup.ensures.value, known.unpack_args.ensures.value)

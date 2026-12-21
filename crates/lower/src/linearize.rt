@@ -15,7 +15,7 @@ use syntax::tree::Head;
 use crate::scopes::Res;
 
 ghost { from std.List use reverse };
-ghost { from native.List use length, replicate };
+ghost { from native.List use length, replicate, drop };
 ghost { from std.List use [], ◌∷◌, ◌++◌ };
 ghost { use Rattle.lower.specs.Lower as lw };
 
@@ -257,6 +257,135 @@ fn ref_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     xs.push(LOperand::Global(Module::Base, b"getindex".to_vec()));
     values(n, c, rev, b, &mut xs);
     emit(LStmt::Call(xs), b)
+}
+
+/// A pattern's leaf as an assignment's target (`lw.target_of`).
+fn target_of(p: &Res) -> Option<LTarget>
+    ensures { result ≡ lw.target_of p.now }
+{
+    match p {
+        Res::Slot(k) => Some(LTarget::ToSlot(k.saturating_add(1))),
+        Res::Global(x) => Some(LTarget::ToGlobal(Module::Main, copy(x))),
+        _ => None,
+    }
+}
+
+/// A builtin's call, emitted (`lw.call_of`).
+fn call_of(f: LOperand, xs: Vec<LOperand>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.call_of f xs b.old).0 }
+    ensures { b.new ≡ (lw.call_of f xs b.old).1 }
+{
+    let mut all: Vec<LOperand> = Vec::new();
+    all.push(f);
+    for x in xs {
+        all.push(x);
+    }
+    emit(LStmt::Call(all), b)
+}
+
+/// `Base.indexed_iterate(x, i[, s])` (`lw.iterate_op`).
+fn iterate_op(x: &LOperand, i: u64, s: Option<LOperand>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.iterate_op x.now i s b.old).0 }
+    ensures { b.new ≡ (lw.iterate_op x.now i s b.old).1 }
+{
+    let mut args: Vec<LOperand> = Vec::new();
+    args.push(dup(x));
+    args.push(LOperand::Literal(Value::Int(i)));
+    if let Some(st) = s {
+        args.push(st);
+    }
+    call_of(LOperand::Global(Module::Base, b"indexed_iterate".to_vec()), args, b)
+}
+
+/// `Core.getfield(p, k)` (`lw.field_op`).
+fn field_op(p: &LOperand, k: u64, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.field_op p.now k b.old).0 }
+    ensures { b.new ≡ (lw.field_op p.now k b.old).1 }
+{
+    let mut args: Vec<LOperand> = Vec::new();
+    args.push(dup(p));
+    args.push(LOperand::Literal(Value::Int(k)));
+    call_of(LOperand::Global(Module::Core, b"getfield".to_vec()), args, b)
+}
+
+/// The patterns, the latest first, take `x`'s elements from position `i` on (`lw.unpack_args`).
+fn unpack_args(n: u64, rev: Vec<Res>, x: LOperand, i: u64, s: Option<LOperand>, b: &mut Build)
+    ensures { b.new ≡ lw.unpack_args (lw.unpack n) (reverse rev) x i s b.old }
+{
+    let mut rest = rev;
+    if let Some(q) = rest.pop() {
+        let p = iterate_op(&x, i, s, b);
+        let e = field_op(&p, 1, b);
+        unpack(n, q, e, b);
+        if rest.len() > 0 {
+            let st = field_op(&p, 2, b);
+            unpack_args(n, rest, x, i.saturating_add(1), Some(st), b);
+        }
+    }
+}
+
+/// A pattern takes a value (`lw.unpack`).
+fn unpack(n: u64, p: Res, x: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.unpack n p x b.old }
+{
+    if n == 0 {
+        let _ = unsupported(b);
+        return;
+    }
+    match target_of(&p) {
+        Some(t) => emit_(LStmt::Assign(t, LRhs::Atom(x)), b),
+        None => {
+            let (_, rev) = rspine_go(p, Vec::new());
+            unpack_args(n - 1, rev, x, 1, None, b);
+        }
+    }
+}
+
+/// Each pattern, the latest first, takes its value from `xs` at `j` on (`lw.assign_each`).
+fn assign_each(n: u64, rev: Vec<Res>, xs: &[LOperand], j: usize, b: &mut Build)
+    ensures { b.new ≡ lw.assign_each (lw.unpack n) (reverse rev) (drop j xs.now) b.old }
+{
+    let mut rest = rev;
+    if let Some(q) = rest.pop() {
+        if j < xs.len() {
+            unpack(n, q, dup(&xs[j]), b);
+            assign_each(n, rest, xs, j + 1, b);
+        }
+    }
+}
+
+/// A spine put back together: `f` applied to the arguments, the latest first (`lw.refold`).
+fn refold(f: Res, rev: Vec<Res>) -> Res
+    ensures { result ≡ lw.refold f (reverse rev) }
+{
+    let mut g = f;
+    let mut rest = rev;
+    while rest.len() > 0 {
+        if let Some(a) = rest.pop() {
+            g = Res::App(Box::new((g, a)));
+        }
+    }
+    g
+}
+
+/// `p = v` (`lw.destructure_node`).
+fn destructure_node(n: u64, c: &Ctx, p: Res, v: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.destructure_node (lw.cmp n) (lw.unpack n) c.now p v b.old).0 }
+    ensures { b.new ≡ (lw.destructure_node (lw.cmp n) (lw.unpack n) c.now p v b.old).1 }
+{
+    let (_, prev) = rspine_go(p, Vec::new());
+    let (bottom, vrev) = rspine_go(v, Vec::new());
+    if let Res::Head(h) = &bottom {
+        if same_head(*h, Head::Tuple) & (vrev.len() == prev.len()) & !has_assign(&vrev) {
+            let mut xs: Vec<LOperand> = Vec::new();
+            values(n, c, vrev, b, &mut xs);
+            assign_each(n, prev, &xs, 0, b);
+            return call_of(LOperand::Global(Module::Core, b"tuple".to_vec()), xs, b);
+        }
+    }
+    let x = cmp(n, c, refold(bottom, vrev), b);
+    unpack_args(n, prev, dup(&x), 1, None, b);
+    x
 }
 
 /// `x op y` (`lw.call_op`).
@@ -562,6 +691,10 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
         Res::App(p) => {
             let (bottom, rev) = rspine_go(Res::App(p), Vec::new());
             app_node(n - 1, c, bottom, rev, b)
+        }
+        Res::Destructure(p) => {
+            let (pt, v) = *p;
+            destructure_node(n - 1, c, pt, v, b)
         }
         _ => unsupported(b),
     }
