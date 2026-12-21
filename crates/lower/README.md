@@ -82,8 +82,8 @@ there its own); Julia's first pass (`prep`) evaluates, in source order, each tha
 literal, positional or keyword; then the keyword values, inline then the blocks', their tuple (Julia's
 `NamedTuple`), and `Core.kwcall(nt, f, positional...)`, the names and literals among the positional
 arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes keywords.
-`f(;)` is an ordinary call. What M5 doesn't lower (wide literals, #293; implicit multiplication,
-#395; other heads) is `unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
+`f(;)` is an ordinary call. Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
+Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378); a tuple with an assignment among its elements would be a
 named tuple, which M5 doesn't have, so it is `unreachable` too. A destructuring (#378) is lowered as
 Julia 1.14 lowers it: from a tuple literal of as many elements (and no assignment among them), each
@@ -138,6 +138,9 @@ assignment in one statement makes a global the next ones see.
   and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
   reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
   `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **Implicit multiplication** (#395): `by_head` is proved equal to the spec; three planted bugs were
+  refused (`+` for `*`, the case skipped, the callee without its `call` head). 12 hand-picked
+  programs agree with Julia 1.14, and `m5run` generates `2x` and `3(…)`.
 - **Keyword arguments** (#379): `kw_split`, `sort_arg`, `classify`, `any_kw`, `pos_of`,
   `first_pass`, `prep`, `arg_ops`, `kw_node` and `call_node` are proved equal to the spec
   (`proofs/Kwargs.antt`); eight planted bugs were refused (in eval: the tuple not read, the error's
