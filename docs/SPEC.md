@@ -176,6 +176,9 @@ Rational Reconstruction* (OOPSLA 2018).
 
 ### Dispatch
 
+[`design/world-age.md`](design/world-age.md) records how Julia 1.14 decides which methods and bindings a
+call can see (world age), and M7's model of it (#351).
+
 The spec says which method a call selects: the applicable method that is more specific than every
 other applicable one.
 
