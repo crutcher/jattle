@@ -93,6 +93,11 @@ python3 tools/crate_docs.py > /tmp/crate_docs.$$ || { grep -v " ok$" /tmp/crate_
 rm -f /tmp/crate_docs.$$
 echo "all of them"
 
+step "The proof ledgers check (#369)"
+python3 tools/proof_ledger.py > /tmp/proof_ledger.$$ 2>&1 || { cat /tmp/proof_ledger.$$; rm -f /tmp/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }
+head -1 /tmp/proof_ledger.$$
+rm -f /tmp/proof_ledger.$$
+
 step "No crate is past the line budget"
 # A warning, not a failure: AGENTS.md's rule is to split a crate before it gets there (#143).
 python3 tools/crate_size.py > /dev/null

@@ -129,7 +129,9 @@ an issue or one step of it. Its exits:
 ### Land: one layer becomes a merge
 
 1. Commit. The message says what changed and how it was checked, and ends with the session's
-   trailer lines.
+   trailer lines. A new public contract or theorem gets a row in its crate's `PROOFS.md`, and a
+   status that changed is changed there (#369; `tools/proof_ledger.py` checks the ledgers in
+   presubmit).
 2. Run the presubmit, which is the only gate, since there is no CI:
    - the full `tools/presubmit.sh` on a single PR, or on the top layer of a stack;
    - `tools/presubmit.sh --smoke BASE` between the layers of a stack.
