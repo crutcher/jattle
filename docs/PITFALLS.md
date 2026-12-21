@@ -176,3 +176,6 @@ belongs to.
   run spun for two and a half hours before anyone looked (#335). Parenthesize what a generator
   splices into a condition. The watchdog in `run_julia` now stops a case that takes more than
   `JULIA_PATIENCE` seconds and names it. The driver's `outoffuel` points to the same case.
+- **`--only zzz` doesn't check a crate's specs.** It compiles the clauses it selects, none, so a
+  spec with a missing import (`Option`, `||`) passes it and fails on the next full `.dev` run. To
+  check a new spec alone, run `.dev` with `--only` naming a function whose contract uses it.

@@ -16,7 +16,7 @@ lists them).
 
 | Module | What it holds |
 |---|---|
-| `lib` | `Expr` (a literal, a symbol, a head, `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348). |
+| `lib` | `Expr` (a literal, a symbol, a head, `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
 
 ## Specs
 

@@ -52,6 +52,8 @@ pub enum Core {
     NextElem(Vec<u8>),
     /// `for outer x`: an enclosing scope's local `x` takes the iteration's element (#338).
     NextOuter(Vec<u8>),
+    /// The iteration's element, as a value (#390).
+    TheElem,
     Seq(Box<(Core, Core)>),
     /// `a, (b, c) = v`: the pattern, then the value (#378).
     Destructure(Box<(Core, Core)>),
@@ -75,6 +77,7 @@ impl Model for Core {
     ghost LoopFor = { λ later pair. ds.loop_for later pair.0 pair.1 };
     ghost NextElem = { ds.next_elem };
     ghost NextOuter = { ds.next_outer };
+    ghost TheElem = { ds.the_elem };
     ghost Seq = { λ pair. ds.seq pair.0 pair.1 };
     ghost Destructure = { λ pair. ds.destructure pair.0 pair.1 };
     ghost Bad = { ds.bad };
@@ -423,18 +426,15 @@ fn for1(n: u64, later: bool, sp: Expr, inner: Core) -> Core
                                     Core::Bad
                                 }
                             }
-                            // `outer x = it`.
-                            Expr::App(r) => match &*r {
-                                (Expr::Head(o), Expr::Sym(_)) => {
-                                    if same_head(hd, Head::Token(TokenKind::Eq)) & same_head(*o, Head::Token(TokenKind::KwOuter)) {
-                                        Core::LoopFor(later, Box::new((dsg(n, it), inner)))
-                                    } else {
-                                        Core::Bad
-                                    }
+                            // `outer x = it`, or a pattern of names (#390).
+                            other => {
+                                let ok = if is_outer(&other) { true } else { pat(&dsg(n, other)) };
+                                if same_head(hd, Head::Token(TokenKind::Eq)) & ok {
+                                    Core::LoopFor(later, Box::new((dsg(n, it), inner)))
+                                } else {
+                                    Core::Bad
                                 }
-                                _ => Core::Bad,
-                            },
-                            _ => Core::Bad,
+                            }
                         },
                         _ => Core::Bad,
                     }
@@ -469,6 +469,19 @@ fn spec_var(sp: &Expr) -> Vec<u8>
     }
 }
 
+/// Whether a spec's left side is `outer x` (`ds.is_outer`).
+fn is_outer(l: &Expr) -> bool
+    ensures { result ≡ ds.is_outer l.now }
+{
+    match l {
+        Expr::App(r) => match &**r {
+            (Expr::Head(o), Expr::Sym(_)) => same_head(*o, Head::Token(TokenKind::KwOuter)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether a `for` spec is `outer x = it` (`ds.spec_outer`).
 fn spec_outer(sp: &Expr) -> bool
     ensures { result ≡ ds.spec_outer sp.now }
@@ -476,13 +489,7 @@ fn spec_outer(sp: &Expr) -> bool
     match sp {
         Expr::App(p) => match &p.0 {
             Expr::App(q) => match &q.0 {
-                Expr::Head(_) => match &q.1 {
-                    Expr::App(r) => match &**r {
-                        (Expr::Head(_), Expr::Sym(_)) => true,
-                        _ => false,
-                    },
-                    _ => false,
-                },
+                Expr::Head(_) => is_outer(&q.1),
                 _ => false,
             },
             _ => false,
@@ -491,15 +498,60 @@ fn spec_outer(sp: &Expr) -> bool
     }
 }
 
+/// A spec whose variable is a pattern of names: the pattern (`ds.spec_pat`).
+fn spec_pat(n: u64, sp: &Expr) -> Option<Core>
+    ensures { result ≡ ds.spec_pat (ds.dsg n) sp.now }
+{
+    match sp {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_) => match &q.1 {
+                    Expr::Sym(_) => None,
+                    l => {
+                        let c = dsg(n, ast::copy_expr(l));
+                        if pat(&c) { Some(c) } else { None }
+                    }
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The names a later spec copies of an earlier one (`ds.spec_names`).
+fn spec_names(n: u64, sp: &Expr) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.spec_names (ds.dsg n) sp.now }
+{
+    if spec_outer(sp) {
+        return Vec::new();
+    }
+    match spec_pat(n, sp) {
+        Some(p) => pnames(&p),
+        None => {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            out.push(spec_var(sp));
+            out
+        }
+    }
+}
+
 /// A spec's variable taking the element (`ds.takes_of`).
-fn takes_of(sp: &Expr, rest: Core) -> Core
-    ensures { result ≡ ds.takes_of sp.now rest }
+fn takes_of(n: u64, sp: &Expr, rest: Core) -> Core
+    ensures { result ≡ ds.takes_of (ds.dsg n) sp.now rest }
 {
     let x = spec_var(sp);
     if spec_outer(sp) {
-        Core::Seq(Box::new((Core::NextOuter(x), rest)))
-    } else {
-        takes(x, rest)
+        return Core::Seq(Box::new((Core::NextOuter(x), rest)));
+    }
+    match spec_pat(n, sp) {
+        Some(p) => {
+            let names = pnames(&p);
+            let destructure = Core::Destructure(Box::new((p, Core::TheElem)));
+            Core::Seq(Box::new((decl_all(false, names), Core::Seq(Box::new((destructure, rest))))))
+        }
+        None => takes(x, rest),
     }
 }
 
@@ -535,16 +587,13 @@ fn fors(n: u64, later: bool, rev: Vec<Expr>, cs: Vec<Vec<u8>>, body: Core) -> Co
         Some(sp) => {
             let x = spec_var(&sp);
             if rest.len() == 0 {
-                let inner = copies(cs, takes_of(&sp, body));
+                let inner = copies(cs, takes_of(n, &sp, body));
                 for1(n, later, sp, inner)
             } else {
-                let mut more = Vec::new();
-                if !spec_outer(&sp) {
-                    more.push(x.clone());
-                }
+                let mut more = spec_names(n, &sp);
                 let mut older = cs;
                 older.append(&mut more);
-                let inner = Core::Scope(Kind::Neutral, Box::new(takes_of(&sp, fors(n, true, rest, older, body))));
+                let inner = Core::Scope(Kind::Neutral, Box::new(takes_of(n, &sp, fors(n, true, rest, older, body))));
                 for1(n, later, sp, inner)
             }
         }
