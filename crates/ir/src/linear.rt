@@ -252,3 +252,81 @@ pub fn renumber(l: &Linear) -> CodeInfo
     let (ts, ls) = tables(l);
     CodeInfo { code: stmts(&ts, &ls, &l.items), slotnames: names(&l.slotnames), nargs: l.nargs }
 }
+
+/// Whether an operand's temporary, if it names one, is below `n` (`lin.temp_below`).
+fn temp_below(n: usize, x: &LOperand) -> bool
+    ensures { result ≡ lin.temp_below n x.now }
+{
+    match x {
+        LOperand::Temp(t) => *t < n,
+        _ => true,
+    }
+}
+
+/// Whether the operands name only temporaries below `n` (`lin.temps_below`).
+fn temps_below(n: usize, xs: &[LOperand]) -> bool
+    ensures { result ≡ lin.temps_below n xs.now }
+{
+    for x in xs {
+        if !temp_below(n, x) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a statement's operands name only temporaries below `n` (`lin.uses_below`).
+fn uses_below(n: usize, s: &LStmt) -> bool
+    ensures { result ≡ lin.uses_below n s.now }
+{
+    match s {
+        LStmt::Call(xs) => temps_below(n, xs),
+        LStmt::Atom(x) => temp_below(n, x),
+        LStmt::Assign(_, LRhs::Call(xs)) => temps_below(n, xs),
+        LStmt::Assign(_, LRhs::Atom(x)) => temp_below(n, x),
+        LStmt::GotoIfNot(c, _) => temp_below(n, c),
+        LStmt::Ret(x) => temp_below(n, x),
+        _ => true,
+    }
+}
+
+/// Whether label `l` is placed among the items (`lin.has_label`).
+fn has_label(l: usize, items: &[Item]) -> bool
+    ensures { result ≡ lin.has_label l items.now }
+{
+    for it in items {
+        if let Item::Label(k) = it {
+            if *k == l {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `renumber` maps the code faithfully (`lin.numbered`, #336): statement `i` is temporary `i`,
+/// every temporary used is one of them, and each label names one place.
+pub fn numbered(code: &Linear) -> bool
+    ensures { result ≡ lin.numbered code.now }
+{
+    let n = code.temps;
+    let mut k: usize = 0;
+    let mut i: usize = 0;
+    while i < code.items.len() {
+        match &code.items[i] {
+            Item::Item(t, st) => {
+                if (*t != k) | !uses_below(n, st) {
+                    return false;
+                }
+                k += 1;
+            }
+            Item::Label(l) => {
+                if has_label(*l, code.items.split_at(i + 1).1) {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    k == n
+}
