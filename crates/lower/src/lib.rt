@@ -4,6 +4,7 @@
 //! Lowering (#24): desugaring `ast`'s `Expr` to a small core (`specs/Desugar.antt`, #334), then scope
 //! resolution, then linearizing to `ir`'s CodeInfo.
 
+pub mod linearize;
 pub mod scopes;
 
 use ast::{spine, Expr, Lit};
@@ -223,6 +224,16 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                                 } else {
                                     Core::Bad
                                 }
+                            }
+                            _ => Core::Bad,
+                        },
+                        // `global x += v`: the declaration, then the compound assignment.
+                        Expr::Named(t) => match lhs {
+                            Expr::Sym(x) => {
+                                let mut rev: Vec<Expr> = Vec::new();
+                                rev.push(v);
+                                rev.push(Expr::Sym(x.clone()));
+                                Core::Seq(Box::new((decl(global, x), named_of(n, t, rev))))
                             }
                             _ => Core::Bad,
                         },
@@ -527,5 +538,40 @@ pub fn desugar_first(src: &[u8]) -> Core
     }
 }
 
+/// A program's first statement, desugared, resolved with no globals known, lowered and numbered:
+/// for tests and drivers. None if resolution reports an error.
+pub fn lower_first(src: &[u8]) -> Option<ir::CodeInfo>
+    requires { length src.now < 2 ^ 60 }
+{
+    let core = desugar_first(src);
+    let (r, st) = scopes::resolve(&Vec::new(), core);
+    if st.err.is_some() {
+        return None;
+    }
+    let lin = linearize::lower(&st.names, r);
+    Some(ir::linear::renumber(&lin))
+}
+
+/// The tree evaluator's run of a program, for tests and drivers that compare it with lowering: its outcome and what it printed, or none if it doesn't
+/// parse to an `Expr`.
+#[partial]
+pub fn tree_run(src: &[u8]) -> Option<(base::values::Outcome, Vec<u8>)> {
+    if src.len() >= 0x1000000000000000 {
+        return None;
+    }
+    let (nodes, _) = syntax::validate::parse_validated(2000, src);
+    match ast::to_expr(src, &nodes) {
+        Some(x) => {
+            let mut out: Vec<u8> = Vec::new();
+            let o = eval::eval::run(1000000, &x, &mut out);
+            Some((o, out))
+        }
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lower_tests;

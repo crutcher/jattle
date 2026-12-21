@@ -1,11 +1,13 @@
 //! `eval_ir` on hand-built `CodeInfo`, shaped as Julia lowers M5's forms: arithmetic and printing,
-//! globals, a loop over slots, and each way a run ends.
+//! globals, a loop over slots, and each way a run ends. Checked with `expect`, so a failure shows the
+//! run's ending and its trace.
 
 use base::values::{Exception, Outcome, Value};
+use expect::{elements_are, eq, expect_that, is_empty, some, Recorder};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
 use crate::eval_ir::{run_ir, Run};
-use crate::process::{BindingKind, Event, Process, Stream};
+use crate::process::{find, BindingKind, Event, Stream};
 
 fn bytes(text: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
@@ -38,42 +40,29 @@ fn code(stmts: Vec<Stmt>, slots: &[&[u8]]) -> CodeInfo {
     CodeInfo { code: stmts, slotnames, nargs: 0 }
 }
 
-fn is_int(r: &Run, n: u64) -> bool {
-    match r {
-        Run::Finished(Outcome::Ok(Value::Int(v))) => *v == n,
-        _ => false,
-    }
+fn returned(v: Value) -> Run {
+    Run::Finished(Outcome::Ok(v))
 }
 
-fn threw_undef(r: &Run, name: &[u8]) -> bool {
-    match r {
-        Run::Finished(Outcome::Thrown(Exception::UndefVarError(n))) => n.as_slice() == name,
-        _ => false,
-    }
+fn threw(e: Exception) -> Run {
+    Run::Finished(Outcome::Thrown(e))
 }
 
-/// The bytes written to stdout, in order.
-fn stdout(p: &Process) -> Vec<u8> {
-    let mut out = Vec::new();
-    for e in p.trace.iter() {
-        if let Event::Write(Stream::Stdout, b) = e {
-            out.extend_from_slice(b);
-        }
-    }
-    out
+fn wrote(text: &[u8]) -> Event {
+    Event::Write(Stream::Stdout, bytes(text))
 }
 
-/// Whether the trace's last event is an uncaught exception.
-fn ends_uncaught(p: &Process) -> bool {
-    match p.trace.last() {
-        Some(Event::Uncaught(_)) => true,
-        _ => false,
-    }
+fn uncaught(e: Exception) -> Event {
+    Event::Uncaught(e)
 }
 
 #[test]
 #[partial]
-fn assigns_a_global_and_prints_it() {
+fn assigns_a_global_and_prints_it() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     // x = 1 + 2; println(x); return x
     let mut s = Vec::new();
     let mut plus = Vec::new();
@@ -87,20 +76,20 @@ fn assigns_a_global_and_prints_it() {
     println.push(Operand::Ssa(2));
     s.push(Stmt::Call(println));
     s.push(Stmt::Ret(Operand::Ssa(2)));
-    let (r, p) = run_ir(1000, &code(s, &[]));
-    assert!(is_int(&r, 3));
-    assert!(stdout(&p).as_slice() == b"3\n");
-    assert!(p.trace.len() == 1);
-    assert!(p.globals.len() == 1);
-    assert!(match p.globals[0].kind {
-        BindingKind::Assigned(Value::Int(3)) => true,
-        _ => false,
-    });
+    let (run, p) = run_ir(1000, &code(s, &[]));
+    expect_that!(&mut r, run, eq(returned(Value::Int(3))));
+    expect_that!(&mut r, p.trace, elements_are![eq(wrote(b"3\n"))]);
+    expect_that!(&mut r, find(&p.globals, b"x"), some(eq(BindingKind::Assigned(Value::Int(3)))));
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn runs_a_loop_over_slots() {
+fn runs_a_loop_over_slots() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     // i = 1; s = 0; while i <= 3; s = s + i; i = i + 1; end; return s
     let mut s = Vec::new();
     s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(int(1))));
@@ -113,62 +102,75 @@ fn runs_a_loop_over_slots() {
     s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Ssa(7))));
     s.push(Stmt::Goto(3));
     s.push(Stmt::Ret(Operand::Slot(2)));
-    let (r, p) = run_ir(1000, &code(s, &[b"i", b"s"]));
-    assert!(is_int(&r, 6));
-    assert!(p.trace.len() == 0);
+    let (run, p) = run_ir(1000, &code(s, &[b"i", b"s"]));
+    expect_that!(&mut r, run, eq(returned(Value::Int(6))));
+    expect_that!(&mut r, p.trace, is_empty());
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn an_undefined_slot_is_an_undef_var_error() {
+fn an_undefined_slot_is_an_undef_var_error() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     let mut s = Vec::new();
     s.push(Stmt::Newvar(1));
     s.push(Stmt::Isdefined(1));
     s.push(Stmt::GotoIfNot(Operand::Ssa(2), 4));
     s.push(Stmt::Ret(Operand::Slot(1)));
-    let (r, p) = run_ir(1000, &code(s, &[b"y"]));
-    assert!(threw_undef(&r, b"y"));
-    assert!(ends_uncaught(&p));
+    let (run, p) = run_ir(1000, &code(s, &[b"y"]));
+    expect_that!(&mut r, run, eq(threw(Exception::UndefVarError(bytes(b"y")))));
+    expect_that!(&mut r, p.trace, elements_are![eq(uncaught(Exception::UndefVarError(bytes(b"y"))))]);
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn an_unbound_global_is_an_undef_var_error() {
+fn reads_globals_and_base_names() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     let mut s = Vec::new();
     s.push(Stmt::Atom(Operand::Global(Module::Main, bytes(b"z"))));
     s.push(Stmt::Ret(Operand::Ssa(1)));
-    let (r, p) = run_ir(1000, &code(s, &[]));
-    assert!(threw_undef(&r, b"z"));
-    assert!(ends_uncaught(&p));
+    let (run, _) = run_ir(1000, &code(s, &[]));
+    expect_that!(&mut r, run, eq(threw(Exception::UndefVarError(bytes(b"z")))));
     // Base's names, as Main sees them
     let mut t = Vec::new();
     t.push(Stmt::Atom(Operand::Global(Module::Main, bytes(b"nothing"))));
     t.push(Stmt::Ret(Operand::Ssa(1)));
-    let (r2, _) = run_ir(1000, &code(t, &[]));
-    assert!(match r2 {
-        Run::Finished(Outcome::Ok(Value::Nothing)) => true,
-        _ => false,
-    });
+    let (run2, _) = run_ir(1000, &code(t, &[]));
+    expect_that!(&mut r, run2, eq(returned(Value::Nothing)));
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn a_non_bool_condition_is_a_type_error() {
+fn a_non_bool_condition_is_a_type_error() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     let mut s = Vec::new();
     s.push(Stmt::GotoIfNot(int(1), 2));
     s.push(Stmt::Ret(int(0)));
-    let (r, p) = run_ir(1000, &code(s, &[]));
-    assert!(match r {
-        Run::Finished(Outcome::Thrown(Exception::TypeError)) => true,
-        _ => false,
-    });
-    assert!(ends_uncaught(&p));
+    let (run, p) = run_ir(1000, &code(s, &[]));
+    expect_that!(&mut r, run, eq(threw(Exception::TypeError)));
+    expect_that!(&mut r, p.trace, elements_are![eq(uncaught(Exception::TypeError))]);
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn prints_before_an_exception_stay_in_order() {
-    // print(1); 1 ÷ 0
+fn prints_before_an_exception_stay_in_order() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    // print(1); div(1, 0)
     let mut s = Vec::new();
     let mut print = Vec::new();
     print.push(base(b"print"));
@@ -176,25 +178,23 @@ fn prints_before_an_exception_stay_in_order() {
     s.push(Stmt::Call(print));
     s.push(call3(b"div", int(1), int(0)));
     s.push(Stmt::Ret(Operand::Ssa(2)));
-    let (r, p) = run_ir(1000, &code(s, &[]));
-    assert!(match r {
-        Run::Finished(Outcome::Thrown(Exception::DivideError)) => true,
-        _ => false,
-    });
-    assert!(p.trace.len() == 2);
-    assert!(stdout(&p).as_slice() == b"1");
-    assert!(ends_uncaught(&p));
+    let (run, p) = run_ir(1000, &code(s, &[]));
+    expect_that!(&mut r, run, eq(threw(Exception::DivideError)));
+    expect_that!(&mut r, p.trace, elements_are![eq(wrote(b"1")), eq(uncaught(Exception::DivideError))]);
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn an_endless_loop_runs_out_of_fuel() {
+fn an_endless_loop_runs_out_of_fuel() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     let mut s = Vec::new();
     s.push(Stmt::Goto(1));
-    let (r, p) = run_ir(50, &code(s, &[]));
-    assert!(match r {
-        Run::OutOfFuel => true,
-        _ => false,
-    });
-    assert!(p.trace.len() == 0);
+    let (run, p) = run_ir(50, &code(s, &[]));
+    expect_that!(&mut r, run, eq(Run::OutOfFuel));
+    expect_that!(&mut r, p.trace, is_empty());
+    r.finish()
 }

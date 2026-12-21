@@ -6,11 +6,12 @@
 
 use base::values::Value;
 use core::marker::Model;
+use show::{Show, Text};
 
 pub mod linear;
 
 /// The module a global is in (`specs.Module`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Module {
     Main,
     Base,
@@ -25,7 +26,7 @@ impl Model for Module {
 }
 
 /// An operand (`specs.Operand`): a slot or an SSA value (both from 1), a global, or a literal.
-#[derive(Drop)]
+#[derive(Drop, PartialEq)]
 pub enum Operand {
     Slot(usize),
     Ssa(usize),
@@ -42,7 +43,7 @@ impl Model for Operand {
 }
 
 /// An assignment's left side (`specs.Target`).
-#[derive(Drop)]
+#[derive(Drop, PartialEq)]
 pub enum Target {
     ToSlot(usize),
     ToGlobal(Module, Vec<u8>),
@@ -55,7 +56,7 @@ impl Model for Target {
 }
 
 /// An assignment's value (`specs.Rhs`): a call's, or an operand's.
-#[derive(Drop)]
+#[derive(Drop, PartialEq)]
 pub enum Rhs {
     Call(Vec<Operand>),
     Atom(Operand),
@@ -68,7 +69,7 @@ impl Model for Rhs {
 }
 
 /// A statement (`specs.Stmt`), as lowered `CodeInfo` has them.
-#[derive(Drop)]
+#[derive(Drop, PartialEq)]
 pub enum Stmt {
     Call(Vec<Operand>),
     Atom(Operand),
@@ -328,6 +329,120 @@ pub fn well_formed(ci: &CodeInfo) -> bool
         k += 1;
     }
     is_terminator(&code[code.len() - 1])
+}
+
+// ---- Show, as Julia prints `CodeInfo`: `%3` an SSA value, `_1` a slot, `Base.+` a global.
+
+impl Show for Module {
+    fn show(&self, out: &mut Text) {
+        match self {
+            Module::Main => out.push(b"Main"),
+            Module::Base => out.push(b"Base"),
+            Module::Core => out.push(b"Core"),
+        }
+    }
+}
+
+impl Show for Operand {
+    fn show(&self, out: &mut Text) {
+        match self {
+            Operand::Slot(s) => {
+                out.push_byte(b'_');
+                out.push_decimal(*s as u64);
+            }
+            Operand::Ssa(i) => {
+                out.push_byte(b'%');
+                out.push_decimal(*i as u64);
+            }
+            Operand::Global(m, n) => {
+                m.show(out);
+                out.push_byte(b'.');
+                out.push(n);
+            }
+            Operand::Literal(v) => v.show(out),
+        }
+    }
+}
+
+impl Show for Target {
+    fn show(&self, out: &mut Text) {
+        match self {
+            Target::ToSlot(s) => {
+                out.push_byte(b'_');
+                out.push_decimal(*s as u64);
+            }
+            Target::ToGlobal(m, n) => {
+                m.show(out);
+                out.push_byte(b'.');
+                out.push(n);
+            }
+        }
+    }
+}
+
+/// A call's operands as `f(a, b)`.
+fn show_call(xs: &[Operand], out: &mut Text) {
+    let mut k: usize = 0;
+    for x in xs {
+        if k == 1 {
+            out.push_byte(b'(');
+        } else if k > 1 {
+            out.push(b", ");
+        }
+        x.show(out);
+        k = k.saturating_add(1);
+    }
+    if k <= 1 {
+        out.push_byte(b'(');
+    }
+    out.push_byte(b')');
+}
+
+impl Show for Rhs {
+    fn show(&self, out: &mut Text) {
+        match self {
+            Rhs::Call(xs) => show_call(xs, out),
+            Rhs::Atom(x) => x.show(out),
+        }
+    }
+}
+
+impl Show for Stmt {
+    /// `Base.+(_1, 1)`, `_1 = %5`, `goto #7 if not %3`, `return %7`.
+    fn show(&self, out: &mut Text) {
+        match self {
+            Stmt::Call(xs) => show_call(xs, out),
+            Stmt::Atom(x) => x.show(out),
+            Stmt::Assign(t, r) => {
+                t.show(out);
+                out.push(b" = ");
+                r.show(out);
+            }
+            Stmt::Goto(l) => {
+                out.push(b"goto #");
+                out.push_decimal(*l as u64);
+            }
+            Stmt::GotoIfNot(c, l) => {
+                out.push(b"goto #");
+                out.push_decimal(*l as u64);
+                out.push(b" if not ");
+                c.show(out);
+            }
+            Stmt::Ret(x) => {
+                out.push(b"return ");
+                x.show(out);
+            }
+            Stmt::Unreachable => out.push(b"unreachable"),
+            Stmt::Newvar(s) => {
+                out.push(b"newvar _");
+                out.push_decimal(*s as u64);
+            }
+            Stmt::Isdefined(s) => {
+                out.push(b"isdefined _");
+                out.push_decimal(*s as u64);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

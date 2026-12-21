@@ -62,8 +62,10 @@ M10.
   accepted, a branch and a loop among it, and ten ways to be out of range; and dominance: a value
   used where branches join, or after a loop that defines it, is refused, and on its own branch, or
   before the loop, accepted; and a `Main` global read by its own statement accepted, but refused as an
-  argument, a return value, a condition or an assigned value. And `renumber`: a labelled branch with
-  its temporaries out of order is numbered as written by hand, and is well formed.
+  argument, a return value, a condition or an assigned value. And `renumber` (with `expect`: the
+  types have `PartialEq` and a `Show` in `CodeInfo`'s style, `_1`, `%3`, `Base.+(_1, 1)`): a labelled
+  branch with its temporaries out of order is numbered as written by hand, and is well formed. The
+  other tests' move to `expect` is #375.
 - **Not checked:** against Julia. The lowering difftest (#335) will be the first to compare shapes.
 
 ## Pitfalls

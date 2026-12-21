@@ -1,0 +1,556 @@
+//! Lowering's linearization (#335, layer 2): a resolved top-level expression (`scopes::Res`) to `ir`'s
+//! labelled linear form, proved equal to `specs/Lower.antt`. Each function mirrors the spec's, with the
+//! spec's `cmp n` as the code's `cmp(n, ..)`; a node's arguments come latest first (`rev`), as
+//! `desugar`'s do, and each is taken by popping it.
+
+use base::values::{Outcome, Value};
+use core::marker::Model;
+use eval::eval::lit_value;
+use ir::linear::{Item, LOperand, LRhs, LStmt, LTarget, Linear};
+use ir::Module;
+use lexer::token::Kind as TokenKind;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+
+use crate::scopes::Res;
+
+ghost { from std.List use reverse };
+ghost { from native.List use length, replicate };
+ghost { from std.List use [], ◌∷◌, ◌++◌ };
+ghost { use Rattle.lower.specs.Lower as lw };
+
+/// What has been emitted, and the counters (`lw.Build`).
+#[derive(Drop)]
+pub struct Build {
+    pub items: Vec<Item>,
+    pub temps: usize,
+    pub labels: usize,
+    pub extra: usize,
+}
+
+impl Model for Build {
+    ghost Value = { lw.Build };
+    ghost Build = { λ items temps labels extra. record { items = items; temps = temps; labels = labels; extra = extra } };
+}
+
+/// The bindings' slots, and each enclosing loop's labels, the innermost first (`lw.Ctx`).
+#[derive(Drop)]
+pub struct Ctx {
+    pub slots: usize,
+    pub loops: Vec<(usize, usize)>,
+}
+
+impl Model for Ctx {
+    ghost Value = { lw.Ctx };
+    ghost Ctx = { λ slots loops. record { slots = slots; loops = loops } };
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    base::print::append(&mut out, bytes);
+    out
+}
+
+/// An operand, copied.
+fn dup(x: &LOperand) -> LOperand
+    ensures { result ≡ x.now }
+{
+    match x {
+        LOperand::Slot(s) => LOperand::Slot(*s),
+        LOperand::Temp(t) => LOperand::Temp(*t),
+        LOperand::Global(m, n) => LOperand::Global(*m, copy(n)),
+        LOperand::Literal(v) => LOperand::Literal(*v),
+    }
+}
+
+/// A statement, named by the next temporary (`lw.emit`).
+fn emit(s: LStmt, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.emit s b.old).0 }
+    ensures { b.new ≡ (lw.emit s b.old).1 }
+{
+    let t = b.temps;
+    b.items.push(Item::Item(t, s));
+    b.temps = t.saturating_add(1);
+    LOperand::Temp(t)
+}
+
+/// A statement whose value isn't used (`lw.emit_`).
+fn emit_(s: LStmt, b: &mut Build)
+    ensures { b.new ≡ lw.emit_ s b.old }
+{
+    let _ = emit(s, b);
+}
+
+/// A new label (`lw.new_label`).
+fn new_label(b: &mut Build) -> usize
+    ensures { result ≡ (lw.new_label b.old).0 }
+    ensures { b.new ≡ (lw.new_label b.old).1 }
+{
+    let l = b.labels;
+    b.labels = l.saturating_add(1);
+    l
+}
+
+/// A label, naming the next statement (`lw.place`).
+fn place(l: usize, b: &mut Build)
+    ensures { b.new ≡ lw.place l b.old }
+{
+    b.items.push(Item::Label(l));
+}
+
+/// A slot where branches meet (`lw.merge_slot`).
+fn merge_slot(c: &Ctx, b: &mut Build) -> usize
+    ensures { result ≡ (lw.merge_slot c.now b.old).0 }
+    ensures { b.new ≡ (lw.merge_slot c.now b.old).1 }
+{
+    let s = c.slots.saturating_add(b.extra).saturating_add(1);
+    b.extra = b.extra.saturating_add(1);
+    s
+}
+
+/// What isn't lowered (`lw.unsupported`).
+fn unsupported(b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.unsupported b.old).0 }
+    ensures { b.new ≡ (lw.unsupported b.old).1 }
+{
+    emit_(LStmt::Unreachable, b);
+    LOperand::Literal(Value::Nothing)
+}
+
+/// `s = v` (`lw.set_to`).
+fn set_to(s: usize, v: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.set_to s v b.old }
+{
+    emit_(LStmt::Assign(LTarget::ToSlot(s), LRhs::Atom(v)), b);
+}
+
+/// An assignment's target takes the value, which is the assignment's (`lw.assigned`).
+fn assigned(t: LTarget, v: LOperand, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.assigned t (v, b.old)).0 }
+    ensures { b.new ≡ (lw.assigned t (v, b.old)).1 }
+{
+    let r = dup(&v);
+    emit_(LStmt::Assign(t, LRhs::Atom(v)), b);
+    r
+}
+
+/// A block's locals, undefined (`lw.newvars`).
+fn newvars(ids: &[usize], b: &mut Build)
+    ensures { b.new ≡ lw.newvars ids.now b.old }
+{
+    for &k in ids {
+        emit_(LStmt::Newvar(k.saturating_add(1)), b);
+    }
+}
+
+/// A literal's value, or unsupported (`lw.literal`).
+fn literal(l: &ast::Lit, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.literal l.now b.old).0 }
+    ensures { b.new ≡ (lw.literal l.now b.old).1 }
+{
+    match lit_value(l) {
+        Outcome::Ok(v) => LOperand::Literal(v),
+        Outcome::Thrown(_) => unsupported(b),
+    }
+}
+
+/// An application's bottom and its arguments, the latest first (`lw.rspine_go`, its list reversed).
+fn rspine_go(x: Res, rev: Vec<Res>) -> (Res, Vec<Res>)
+    ensures { lw.rspine_go x (reverse rev) ≡ (result.0, reverse result.1) }
+{
+    match x {
+        Res::App(p) => {
+            let (f, a) = *p;
+            let mut more = rev;
+            more.push(a);
+            rspine_go(f, more)
+        }
+        other => (other, rev),
+    }
+}
+
+/// Each argument in order, their operands appended to `out` (`lw.values`).
+fn values(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build, out: &mut Vec<LOperand>)
+    ensures { out.new ≡ out.old ++ (lw.values (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.values (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    if let Some(x) = rest.pop() {
+        let v = cmp(n, c, x, b);
+        out.push(v);
+        values(n, c, rest, b, out);
+    }
+}
+
+/// Statements in order: the last one's value (`lw.seq_node`).
+fn seq_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.seq_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.seq_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => LOperand::Literal(Value::Nothing),
+        Some(x) => {
+            if rest.len() == 0 {
+                cmp(n, c, x, b)
+            } else {
+                let _ = cmp(n, c, x, b);
+                seq_node(n, c, rest, b)
+            }
+        }
+    }
+}
+
+/// A builtin's call (`lw.call_node`).
+fn call_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.call_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.call_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Res::Global(f)) => {
+            let mut xs: Vec<LOperand> = Vec::new();
+            xs.push(LOperand::Global(Module::Base, f));
+            values(n, c, rest, b, &mut xs);
+            emit(LStmt::Call(xs), b)
+        }
+        _ => unsupported(b),
+    }
+}
+
+/// `x op y` (`lw.call_op`).
+fn call_op(op: Res, x: LOperand, y: LOperand, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.call_op op x y b.old).0 }
+    ensures { b.new ≡ (lw.call_op op x y b.old).1 }
+{
+    match op {
+        Res::Global(f) => {
+            let mut xs: Vec<LOperand> = Vec::new();
+            xs.push(LOperand::Global(Module::Base, f));
+            xs.push(x);
+            xs.push(y);
+            emit(LStmt::Call(xs), b)
+        }
+        _ => unsupported(b),
+    }
+}
+
+/// Where branches meet: the slot read (`lw.meet`).
+fn meet(s: usize, l: usize, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.meet s l b.old).0 }
+    ensures { b.new ≡ (lw.meet s l b.old).1 }
+{
+    place(l, b);
+    emit(LStmt::Atom(LOperand::Slot(s)), b)
+}
+
+/// `x && y` (`lw.and_node`).
+fn and_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.and_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.and_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(x) = rest.pop() else { return unsupported(b) };
+    let Some(y) = rest.pop() else { return unsupported(b) };
+    if rest.len() != 0 {
+        return unsupported(b);
+    }
+    let vx = cmp(n, c, x, b);
+    let lf = new_label(b);
+    let le = new_label(b);
+    let s = merge_slot(c, b);
+    emit_(LStmt::GotoIfNot(vx, lf), b);
+    let vy = cmp(n, c, y, b);
+    set_to(s, vy, b);
+    emit_(LStmt::Goto(le), b);
+    place(lf, b);
+    set_to(s, LOperand::Literal(Value::Bool(false)), b);
+    meet(s, le, b)
+}
+
+/// `x || y` (`lw.or_node`).
+fn or_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.or_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.or_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(x) = rest.pop() else { return unsupported(b) };
+    let Some(y) = rest.pop() else { return unsupported(b) };
+    if rest.len() != 0 {
+        return unsupported(b);
+    }
+    let vx = cmp(n, c, x, b);
+    let lr = new_label(b);
+    let le = new_label(b);
+    let s = merge_slot(c, b);
+    emit_(LStmt::GotoIfNot(vx, lr), b);
+    set_to(s, LOperand::Literal(Value::Bool(true)), b);
+    emit_(LStmt::Goto(le), b);
+    place(lr, b);
+    let vy = cmp(n, c, y, b);
+    set_to(s, vy, b);
+    meet(s, le, b)
+}
+
+/// A chain's later links (`lw.links`).
+fn links(n: u64, c: &Ctx, prev: LOperand, t: LOperand, rev: Vec<Res>, lf: usize, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.links (lw.cmp n) c.now prev t (reverse rev) lf b.old).0 }
+    ensures { b.new ≡ (lw.links (lw.cmp n) c.now prev t (reverse rev) lf b.old).1 }
+{
+    let mut rest = rev;
+    let Some(op) = rest.pop() else { return t };
+    let Some(z) = rest.pop() else { return unsupported(b) };
+    emit_(LStmt::GotoIfNot(t, lf), b);
+    let vz = cmp(n, c, z, b);
+    let t2 = call_op(op, prev, dup(&vz), b);
+    links(n, c, vz, t2, rest, lf, b)
+}
+
+/// `a < b <= c` (`lw.chain_node`).
+fn chain_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.chain_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.chain_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(a) = rest.pop() else { return unsupported(b) };
+    let Some(op) = rest.pop() else { return unsupported(b) };
+    let Some(y) = rest.pop() else { return unsupported(b) };
+    let va = cmp(n, c, a, b);
+    let vy = cmp(n, c, y, b);
+    let t1 = call_op(op, va, dup(&vy), b);
+    let lf = new_label(b);
+    let le = new_label(b);
+    let s = merge_slot(c, b);
+    let r = links(n, c, vy, t1, rest, lf, b);
+    set_to(s, r, b);
+    emit_(LStmt::Goto(le), b);
+    place(lf, b);
+    set_to(s, LOperand::Literal(Value::Bool(false)), b);
+    meet(s, le, b)
+}
+
+/// `if`'s `else`, or `nothing` (`lw.else_part`).
+fn else_part(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.else_part (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.else_part (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => LOperand::Literal(Value::Nothing),
+        Some(x) => cmp(n, c, x, b),
+    }
+}
+
+/// `if` and `elseif` (`lw.if_node`).
+fn if_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.if_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.if_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(k) = rest.pop() else { return unsupported(b) };
+    let Some(t) = rest.pop() else { return unsupported(b) };
+    let vk = cmp(n, c, k, b);
+    let lx = new_label(b);
+    let le = new_label(b);
+    let s = merge_slot(c, b);
+    emit_(LStmt::GotoIfNot(vk, lx), b);
+    let vt = cmp(n, c, t, b);
+    set_to(s, vt, b);
+    emit_(LStmt::Goto(le), b);
+    place(lx, b);
+    let vx = else_part(n, c, rest, b);
+    set_to(s, vx, b);
+    meet(s, le, b)
+}
+
+/// A loop's labels before the enclosing ones.
+fn inside(l: (usize, usize), loops: &[(usize, usize)]) -> Vec<(usize, usize)>
+    ensures { result ≡ l ∷ loops.now }
+{
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    out.push(l);
+    for &x in loops {
+        out.push(x);
+    }
+    out
+}
+
+/// `while` (`lw.while_node`).
+fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.while_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.while_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(k) = rest.pop() else { return unsupported(b) };
+    let Some(body) = rest.pop() else { return unsupported(b) };
+    if rest.len() != 0 {
+        return unsupported(b);
+    }
+    let top = new_label(b);
+    let ex = new_label(b);
+    place(top, b);
+    let vk = cmp(n, c, k, b);
+    let inner = Ctx { slots: c.slots, loops: inside((top, ex), &c.loops) };
+    emit_(LStmt::GotoIfNot(vk, ex), b);
+    let _ = cmp(n, &inner, body, b);
+    emit_(LStmt::Goto(top), b);
+    place(ex, b);
+    LOperand::Literal(Value::Nothing)
+}
+
+/// `break` and `continue` (`lw.jump_node`).
+fn jump_node(is_continue: bool, c: &Ctx, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.jump_node is_continue c.now b.old).0 }
+    ensures { b.new ≡ (lw.jump_node is_continue c.now b.old).1 }
+{
+    if c.loops.len() == 0 {
+        return unsupported(b);
+    }
+    let (t, x) = c.loops[0];
+    emit_(LStmt::Goto(if is_continue { t } else { x }), b);
+    LOperand::Literal(Value::Nothing)
+}
+
+/// `return` (`lw.return_node`).
+fn return_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.return_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.return_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => emit_(LStmt::Ret(LOperand::Literal(Value::Nothing)), b),
+        Some(x) => {
+            let v = cmp(n, c, x, b);
+            emit_(LStmt::Ret(v), b);
+        }
+    }
+    LOperand::Literal(Value::Nothing)
+}
+
+/// An inner node, by its head (`lw.node`).
+fn node(n: u64, c: &Ctx, h: Head, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.node (lw.cmp n) c.now h (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.node (lw.cmp n) c.now h (reverse rev) b.old).1 }
+{
+    if same_head(h, Head::Call) {
+        call_node(n, c, rev, b)
+    } else if same_head(h, Head::Block) | same_head(h, Head::Toplevel) {
+        seq_node(n, c, rev, b)
+    } else if same_head(h, Head::Token(TokenKind::AmpAmp)) {
+        and_node(n, c, rev, b)
+    } else if same_head(h, Head::Token(TokenKind::BarBar)) {
+        or_node(n, c, rev, b)
+    } else if same_head(h, Head::Comparison) {
+        chain_node(n, c, rev, b)
+    } else if same_head(h, Head::Token(TokenKind::KwIf)) | same_head(h, Head::Token(TokenKind::KwElseif)) {
+        if_node(n, c, rev, b)
+    } else if same_head(h, Head::Token(TokenKind::KwWhile)) {
+        while_node(n, c, rev, b)
+    } else if same_head(h, Head::Token(TokenKind::KwBreak)) {
+        jump_node(false, c, b)
+    } else if same_head(h, Head::Token(TokenKind::KwContinue)) {
+        jump_node(true, c, b)
+    } else if same_head(h, Head::Token(TokenKind::KwReturn)) {
+        return_node(n, c, rev, b)
+    } else {
+        unsupported(b)
+    }
+}
+
+/// An application by its spine (`lw.app_node`).
+fn app_node(n: u64, c: &Ctx, bottom: Res, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.app_node (lw.cmp n) c.now (bottom, reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.app_node (lw.cmp n) c.now (bottom, reverse rev) b.old).1 }
+{
+    match bottom {
+        Res::Head(h) => node(n, c, h, rev, b),
+        _ => unsupported(b),
+    }
+}
+
+/// A resolved tree lowered, with `n` levels of fuel (`lw.cmp`).
+fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.cmp n c.now x b.old).0 }
+    ensures { b.new ≡ (lw.cmp n c.now x b.old).1 }
+{
+    if n == 0 {
+        return unsupported(b);
+    }
+    match x {
+        Res::Lit(l) => literal(&l, b),
+        Res::Slot(k) => emit(LStmt::Atom(LOperand::Slot(k.saturating_add(1))), b),
+        Res::Global(g) => emit(LStmt::Atom(LOperand::Global(Module::Main, g)), b),
+        Res::SetSlot(k, v) => {
+            let r = cmp(n - 1, c, *v, b);
+            assigned(LTarget::ToSlot(k.saturating_add(1)), r, b)
+        }
+        Res::SetGlobal(g, v) => {
+            let r = cmp(n - 1, c, *v, b);
+            assigned(LTarget::ToGlobal(Module::Main, g), r, b)
+        }
+        Res::Block(ids, body) => {
+            newvars(&ids, b);
+            cmp(n - 1, c, *body, b)
+        }
+        Res::Init(k, p) => {
+            let (v, body) = *p;
+            let r = cmp(n - 1, c, v, b);
+            match body {
+                Res::Block(ids, inner) => {
+                    newvars(&ids, b);
+                    let _ = assigned(LTarget::ToSlot(k.saturating_add(1)), r, b);
+                    cmp(n - 1, c, *inner, b)
+                }
+                other => {
+                    let _ = assigned(LTarget::ToSlot(k.saturating_add(1)), r, b);
+                    cmp(n - 1, c, other, b)
+                }
+            }
+        }
+        Res::Seq(p) => {
+            let (x1, y) = *p;
+            let _ = cmp(n - 1, c, x1, b);
+            cmp(n - 1, c, y, b)
+        }
+        Res::Void => LOperand::Literal(Value::Nothing),
+        Res::Head(h) => node(n - 1, c, h, Vec::new(), b),
+        Res::App(p) => {
+            let (bottom, rev) = rspine_go(Res::App(p), Vec::new());
+            app_node(n - 1, c, bottom, rev, b)
+        }
+        _ => unsupported(b),
+    }
+}
+
+/// Enough fuel for any tree that fits in memory (`lw.fuel`).
+pub const FUEL: u64 = 1152921504606846976;
+
+/// The slots' names: the bindings', then an empty one for each merge slot.
+fn slot_names(names: &[Vec<u8>], extra: usize) -> Vec<Vec<u8>>
+    ensures { result ≡ names.now ++ replicate extra [] }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for name in names {
+        out.push(copy(name));
+    }
+    let mut k: usize = 0;
+    while k < extra {
+        out.push(Vec::new());
+        k += 1;
+    }
+    out
+}
+
+/// A resolved top-level expression, with its bindings' names, lowered: its value returned at the
+/// end (`lw.lower`).
+pub fn lower(names: &[Vec<u8>], r: Res) -> Linear
+    ensures { result ≡ lw.lower names.now r }
+{
+    let c = Ctx { slots: names.len(), loops: Vec::new() };
+    let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0 };
+    let v = cmp(FUEL, &c, r, &mut b);
+    emit_(LStmt::Ret(v), &mut b);
+    Linear { items: b.items, temps: b.temps, labels: b.labels, slotnames: slot_names(names, b.extra), nargs: 0 }
+}

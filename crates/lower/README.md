@@ -1,15 +1,19 @@
 # lower: lowering, from ast's Expr toward ir's CodeInfo
 
 Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then scope resolution
-(#334), then linearizing to [`ir`](../ir)'s `CodeInfo` (#335). The first two stages are here:
+(#334), then linearizing to [`ir`](../ir)'s `CodeInfo` (#335):
 - `desugar(e)` gives [`ast`](../ast)'s `Expr` as the core tree that scope resolution reads, and
   `desugar_first(src)` parses a program and desugars its first statement, for tests and drivers;
 - `scopes::resolve(known, core)` resolves one top-level expression as Julia 1.14 does in a file:
   its tree with each name bound (`Res`), each binding id's name, the names it warns about, and its
-  first lowering error.
+  first lowering error;
+- `linearize::lower(names, res)` lowers a resolved expression to `ir`'s labelled linear form, which
+  `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
+  statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
+  that compare the two.
 
 **Use it when** you need a program's meaning past its syntax: what declares and assigns which
-names, and where scope blocks are.
+names, where scope blocks are, and the code that runs it.
 
 **Not for** the syntax tree's own shape (use `ast`), or for running code (use `eval`).
 
@@ -34,19 +38,32 @@ down, so that only `dsg` recurses, and the fuel (2^60) is more than any expressi
 
 ## Scope resolution
 
-`specs/Scopes.antt`, following #334's survey, redone for Julia 1.14 (JuliaLowering's scope rules, #366). A block's
-names are bound when it is entered (`open_block`), from what it declares and assigns directly
-(`direct`; a nested block's are its own):
-- its `local`s, then its own variable (`local-def`: a `let`'s, a `for` copy's) are new locals; a
-  name in both is two locals, and the `local` is found first;
-- its `global`s are globals, checked from the last: E1 if the block has the name local, E2 if an
-  enclosing block does;
-- a name it only assigns is, at the top, a global (`implicit`); below, the local or explicit global
-  an enclosing block has (the top scope's globals don't count: flisp's `exclude-top-level-globals`);
-  or else a new local, which warns in a neutral block that no hard block encloses when a global of
-  that name exists (one of `known`, or one the top scope assigns).
+`specs/Scopes.antt`, following #334's survey, redone for Julia 1.14 (JuliaLowering's
+`enter_scope!`, #366). A block's names are bound when it is entered (`open_block`), from what it
+declares and assigns directly (`direct`; a nested block's are its own):
+- its declarations first, in tree order: a `local` is a new local, a `global` a global, the same
+  again nothing, and a `local` and a `global` of one name an error, worded by the later one's kind;
+  a `let`'s or a `for` copy's variable is the block's first `local`;
+- then each name it only assigns: at the top, a global; below, an existing local stays, and a global
+  declared below the top scope stays; otherwise (no binding, or a top-scope global) it is a new local,
+  which warns in a permeable block (neutral, with no hard block around it) when a global of that
+  name exists.
 
 A name read is its innermost binding, or a global. Binding ids are the order the locals were made.
+
+## Linearizing
+
+`specs/Lower.antt` (#335), as JuliaLowering's `compile`: each form gives an operand that holds its
+value and emits the statements that compute it. A slot or a Main global is read by a statement of
+its own where it stands, so a call's arguments are read left to right; a call's callee is Base's
+name; `&&`, `||`, comparison chains and `if` branch to labels, their values meeting in a slot of
+their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
+`continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
+(`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. What
+M5 doesn't lower (`for`, #373; keyword arguments; wide literals, #293; other heads) is
+`unreachable`, which `eval_ir` reports as unsupported. Differences from Julia 1.14's statements,
+kept until the values exist (#368): the callee is `Base`'s name where Julia reads `Main.:+` and calls
+it (M7), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
 
 ## How it is checked
 
@@ -56,6 +73,16 @@ A name read is its innermost binding, or a global. Binding ids are the order the
   a neutral `let`, no copy of an outer `for` variable, `local` and `global` swapped, `+=`'s operator
   kept with its `=`, `let` dropped, a keyword argument's name as a variable, and an empty `let` with no
   block.
+- **Linearizing:** proved equal to `specs/Lower.antt`, with `ir`'s `pop` read through `popped` and
+  `snoc-rev` in the tactic; its measures are desugar's (`proofs/Invariants.antt`). Six planted bugs
+  were refused (a branch's join before its `false`, a loop jumping to its exit, `break` and
+  `continue` swapped, a slot unnumbered, a chain's operands swapped, merge slots colliding).
+- **Lowering end to end** (`src/lower_tests.rt`, with `expect` and `check`): programs lowered,
+  well formed and run by `eval_ir` (calls and globals, `&&`, `||`, chains, `if`, `elseif`, `?:`,
+  `let`, `while` with `break` and `continue`, Julia's soft scope in a file, `UndefVarError`s); and the
+  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ lower` gives the tree
+  evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
+  spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
 - **Tests:** `src/tests.rt` parses programs (through `desugar_first`, outside `#[cfg(test)]` so that
   its proof can be answered) and checks their cores: compound assignment, `let`'s
   blocks (with and without values, and with none), `for`'s copies, declarations, `while`, and a
