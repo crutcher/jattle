@@ -1,15 +1,16 @@
-# run_conformance: M4's programs against Julia
+# run_conformance: M4's and M5's programs against Julia
 
 Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`, the core of
 `jattle FILE` (#291). It must give the status and output that the reference Julia (1.14, `tools/reference_julia`) gives (#292).
 
 ## What it checks
 
-- **Which crate:** [`cli`](../../../crates/cli), and through it the lexer, parser, `ast` and `eval`.
+- **Which crate:** [`cli`](../../../crates/cli), and through it the lexer, parser, `ast`, `lower` (each
+  statement lowered, #335) and `eval`.
 - **Which claims:** a program's printed output, byte for byte, and how it ends: `ok`, or the exception
   Julia names on its `ERROR:` line (`DivideError`, `MethodError`, `UndefVarError`, `TypeError`,
-  `ParseError`, ...).
-- **On what data:** hand-written programs over M4's subset. They cover:
+  `ParseError`, `BoundsError`, and `syntax` for a lowering error, ...).
+- **On what data:** hand-written programs over M4's and M5's subsets. They cover:
   - wrapping arithmetic and its errors (`÷ 0`, typemin `÷ -1`);
   - bit operations and shifts;
   - comparisons and their chains, with Julia's evaluation order;
@@ -17,7 +18,12 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
   - globals and blocks;
   - `Bool`'s own arithmetic;
   - printing of each value;
-  - Float64 literals, arithmetic with promotion, and printing.
+  - Float64 literals, arithmetic with promotion, and printing;
+  - M5 (#340): `if`, `elseif`, `?:` and `while` with `break` and `continue` (`control_flow`); `for` over
+    ranges, tuples and a number, nested and with two specs (`loops`); tuples, their comparisons,
+    destructuring and the swap (`tuples`); ranges (`ranges`); `let`, `local` and `global`
+    (`scopes_let`); and the errors `BoundsError` (`bounds_error`, `destructure_error`) and a lowering
+    error after what runs before it (`lowering_error`). None uses a string literal: strings are M10's.
 
   Each `.out` file is the status line, then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.

@@ -569,7 +569,9 @@ def gen_scope_tle(c):
         k = c.draw(10) if depth > 0 else c.draw(4)
         if k == 0:
             if c.draw(3) == 0:
-                return pattern() + b" = " + expr()
+                # Now and then from a tuple literal, short of the pattern too (Julia's syntax error).
+                rhs = [expr(), b"(" + expr() + b",)", b"(1, 2)"][c.draw(2)]
+                return pattern() + b" = " + rhs
             return name() + b" = " + expr()
         if k == 1:
             return name() + b" += 1"
@@ -601,8 +603,8 @@ def gen_m5_run_program(c):
     to 0 just before it), so that it runs at most three times. Tuples (#378) are held only in `tt`, which
     no other expression names, with scalar elements, and meet only indexing, `length`, `==`, `===` and
     printing (nested there): Julia orders tuples with `<`, which M5 doesn't. Destructuring (#378): a
-    pattern of distinct names (nested, or after `local` or `global`) from a tuple literal of at least as
-    many elements (fewer is Julia's syntax error), from `tt`, or from a scalar. `for` (#338) over a short
+    pattern of distinct names (nested, or after `local` or `global`) from a tuple literal (fewer elements
+    than names is Julia's syntax error), from `tt`, or from a scalar. `for` (#338) over a short
     range (of small literals, empty too), a tuple literal, `tt`, or a scalar (a number iterates once,
     `nothing` not at all), with one or two specs, `break` and `continue`. Not yet: a destructuring loop
     variable, keyword arguments (#379), `^`, strings, and literals no `Int64` holds."""
@@ -671,7 +673,7 @@ def gen_m5_run_program(c):
             pattern = b", ".join(rng_names)
             extra = c.draw(1)
             rhs = [b"(" + b", ".join(argument(depth) for _ in range(len(rng_names) + extra)) + b")", b"tt", expr(depth),
-                   b"(" + b", ".join(reversed(rng_names)) + b")"][c.draw(3)]
+                   b"(" + b", ".join(reversed(rng_names)) + b")", b"(" + argument(depth) + b",)"][c.draw(4)]
         word = [b"", b"", b"local ", b"global "][c.draw(3)]
         return word + pattern + b" = " + rhs
 

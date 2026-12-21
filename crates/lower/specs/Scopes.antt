@@ -11,7 +11,10 @@
 -- hard block around it) when a global of that name exists. A name read is the innermost binding, or a
 -- global.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
-from native.Bool use eqb
+from native.Bool use eqb, ltb
+from RattleGenerated.Prelude use min
+from Rattle.syntax.types use Tuple
+from Rattle.syntax.specs.Classes use same_head
 from native.List use length
 from Rattle.lexer.specs.Lex use same
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -136,6 +139,8 @@ rsize other = 1
 -- the same scope`` when it is `global` (`true`), and the reverse when it is `local`.
 pub data Error : Type 0 where
   conflict : Bool → List ℕ → Error
+  -- `a, b = (1,)`: more names than a tuple literal on the right has elements (#378).
+  short_tuple : Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -226,6 +231,32 @@ read env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ slot k | 
 abbrev pub write : List Frame → List ℕ → Res → Res
 write env x v = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ set_slot k v | declared ↦ set_global x v | implicit ↦ set_global x v ] | none ↦ set_global x v ]
 
+-- A tuple literal's elements counted: none for anything else.
+abbrev pub tuple_count : Core → Option ℕ
+tuple_count (c_head h) = cond (same_head h Tuple) (some 0) none
+tuple_count (c_app f a) = elim (tuple_count f) [ | some k ↦ some (min (k + 1) 18446744073709551615) | none ↦ none ]
+tuple_count other = none
+
+-- A destructuring from a tuple literal of fewer elements than its pattern: Julia's syntax error. (A
+-- nested pattern's is a `BoundsError` when it runs: its value is built before it is taken apart.)
+abbrev pub short : Core → Core → Bool
+short p v = elim (tuple_count v) [
+  | some m ↦ elim (tuple_count p) [ | some n ↦ ltb m n | none ↦ false ]
+  | none ↦ false
+]
+
+-- Whether a destructuring anywhere in a tree is short. Julia finds it while desugaring, before any
+-- scope is resolved, so it comes before every scope error of its statement.
+abbrev pub any_short : Core → Bool
+any_short (c_app f a) = any_short f || any_short a
+any_short (assign x v) = any_short v
+any_short (scope k b) = any_short b
+any_short (let_in k x v b) = any_short v || any_short b
+any_short (loop_for l it b) = any_short it || any_short b
+any_short (c_seq a b) = any_short a || any_short b
+any_short (destructure p v) = short p v || any_short v
+any_short other = false
+
 -- `res known env in_hard c st`: `c` resolved in the frames `env`, `in_hard` if a hard block encloses it.
 abbrev pub res : List (List ℕ) → List Frame → Bool → Core → State → Res × State
 res known env h (c_lit l) st = (r_lit l, st)
@@ -272,6 +303,6 @@ start = record { names = []; warns = []; err = none }
 -- A TLE resolved, given the globals that exist when it is lowered: its top scope, then the rest.
 abbrev pub resolve : List (List ℕ) → Core → Res × State
 resolve known c =
-  let o = open_block known [] true false none (direct c) start in
+  let o = open_block known [] true false none (direct c) (cond (any_short c) (fail start short_tuple) start) in
   let r = res known (o.0 ∷ []) false c o.2 in
   (block o.1 r.0, r.1)

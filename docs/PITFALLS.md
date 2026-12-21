@@ -150,6 +150,11 @@ belongs to.
 
 ## Julia oracles
 
+- **`julia` is 1.14 only inside the repo.** juliaup's directory override makes the repo's `julia` the
+  reference 1.14; anywhere else (`/tmp`, the scratchpad) it is the default, 1.13. A program written
+  in the scratchpad and run there gets 1.13's answers: `a, b = (1,)` was a `BoundsError` there and is
+  a `syntax` error in 1.14, and the presubmit's regeneration caught it (#340). Run probes from the
+  repo, or check `VERSION` first.
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
   the `Bool` to an `Int64`, so `println(args...)` prints `-700`. The difference looked like an
   interpreter bug for a cycle (#286).
