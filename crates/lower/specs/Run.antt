@@ -16,7 +16,7 @@ from std.Option use Option, some, none
 from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo
 from Rattle.ir.specs.Linear use renumber
-from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported
+from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported, Event, emit_all, log, soft_scope
 from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
 from Rattle.lower.specs.Desugar use desugar
 from Rattle.lower.specs.Scopes use resolve, State, Error
@@ -47,7 +47,19 @@ lower_stmt known e =
   let q = resolve known (desugar e) in
   elim (State.err q.1) [ | none ↦ Ok (renumber (lower (State.names q.1) q.0)) | some x ↦ Err x ]
 
--- One statement run in process `p` with `fuel` steps: the run goes on with its value, or stops.
+-- A statement's warnings, with `known` the globals that exist: each name, and where it is first
+-- assigned in its block (#360).
+abbrev pub stmt_warns : List (List ℕ) → a.Expr → List (List ℕ × Option a.Span)
+stmt_warns known e = State.warns (resolve known (desugar e)).1
+
+-- The warnings as log records (#367), each place its first byte.
+abbrev pub logs_of : List (List ℕ × Option a.Span) → List Event
+logs_of [] = []
+logs_of ((x, at) ∷ ws) = log (soft_scope x (elim at [ | some sp ↦ some (a.Span.start sp) | none ↦ none ])) ∷ logs_of ws
+
+-- One statement run in process `p` with `fuel` steps: the run goes on with its value, or stops. Its
+-- lowering's warnings come first, as Julia logs them before it runs the statement; a lowering error
+-- stops it with none (Julia reports the error alone).
 pub data Step : Type 0 where
   go_on : Value → Process → Step
   stop : Ended → Process → Step
@@ -56,7 +68,7 @@ abbrev pub run_one : ℕ → a.Expr → Process → Step
 run_one fuel e p = elim (lower_stmt (names (Process.globals p)) e) [
   | Err x ↦ stop (lowering_error x) p
   | Ok ci ↦
-      let r = eval_ir fuel ci p in
+      let r = eval_ir fuel ci (emit_all (logs_of (stmt_warns (names (Process.globals p)) e)) p) in
       elim r.0 [
         | out_of_fuel ↦ stop ran_out r.1
         | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]

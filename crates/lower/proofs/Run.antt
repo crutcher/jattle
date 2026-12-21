@@ -3,10 +3,11 @@ mod Run ⦃this_target : ThisTarget⦄ where
 
 -- A lowered run (#335, layer 3): a statement lowers unless resolution reports an error, and the run
 -- goes on from where each statement left it.
-from Rattle.lower.crate.needs use run-lower_stmt-returns-in-Some-goal, run-lower_stmt-returns-goal,
+from Rattle.lower.crate.needs use run-lower_stmt_warns-returns-in-Some-goal, run-lower_stmt_warns-returns-goal,
+    run-lower_stmt_warns-returns-in-Some-clause-warns-goal, run-lower_stmt_warns-returns-clause-warns-goal,
     run-run_stmts-returns-in-Stop-goal, run-run_stmts-loop-k-preserved-goal, run-run_stmts-returns-in-Stop-2-goal,
     run-run_stmts-loop-rest-preserved-goal, run-run_one-returns-in-Err-goal, run-run_one-returns-goal
-from Rattle.eval.specs.Process use emit, uncaught
+from Rattle.eval.specs.Process use emit, uncaught, emit_all
 from Rattle.eval.specs.EvalIr use eval_ir, Result, finished, out_of_fuel
 from Rattle.base.specs use ok, thrown
 from Rattle.ir.specs use CodeInfo
@@ -48,14 +49,30 @@ pub lower_stmt-at : (known : List (List ℕ)) (e : Expr) (q : Res × State) → 
   → rn.lower_stmt known e ≡ elim (State.err q.1) [ | none ↦ Ok (renumber (lower (State.names q.1) q.0)) | some x ↦ Err x ]
 lower_stmt-at known e q eq = ap (λ q. elim (State.err q.1) [ | none ↦ Ok (renumber (lower (State.names q.1) q.0)) | some x ↦ Err x ]) eq
 
-pub run-lower_stmt-returns-in-Some {𝓁} : run-lower_stmt-returns-in-Some-goal {𝓁}
-run-lower_stmt-returns-in-Some known =
+pub stmt_warns-at : (known : List (List ℕ)) (e : Expr) (q : Res × State) → resolve known (desugar e) ≡ q
+  → rn.stmt_warns known e ≡ State.warns q.1
+stmt_warns-at known e q eq = ap (λ q. State.warns q.1) eq
+
+pub run-lower_stmt_warns-returns-in-Some {𝓁} : run-lower_stmt_warns-returns-in-Some-goal {𝓁}
+run-lower_stmt_warns-returns-in-Some known =
   let at = lower_stmt-at known.args.known.now known.args.e known.resolve-r.result
     (sym (known.resolve-r.ensures.value ∙ ap (resolve known.args.known.now) known.desugar.ensures.value)) in
   grind only (at, known.in-Some.is, known.fields_of-st.is)
 
-pub run-lower_stmt-returns {𝓁} : run-lower_stmt-returns-goal {𝓁}
-run-lower_stmt-returns known =
+pub run-lower_stmt_warns-returns-in-Some-clause-warns {𝓁} : run-lower_stmt_warns-returns-in-Some-clause-warns-goal {𝓁}
+run-lower_stmt_warns-returns-in-Some-clause-warns known =
+  let at = stmt_warns-at known.args.known.now known.args.e known.resolve-r.result
+    (sym (known.resolve-r.ensures.value ∙ ap (resolve known.args.known.now) known.desugar.ensures.value)) in
+  grind only (at, known.fields_of-st.is)
+
+pub run-lower_stmt_warns-returns-clause-warns {𝓁} : run-lower_stmt_warns-returns-clause-warns-goal {𝓁}
+run-lower_stmt_warns-returns-clause-warns known =
+  let at = stmt_warns-at known.args.known.now known.args.e known.resolve-r.result
+    (sym (known.resolve-r.ensures.value ∙ ap (resolve known.args.known.now) known.desugar.ensures.value)) in
+  grind only (at, known.fields_of-st.is)
+
+pub run-lower_stmt_warns-returns {𝓁} : run-lower_stmt_warns-returns-goal {𝓁}
+run-lower_stmt_warns-returns known =
   let at = lower_stmt-at known.args.known.now known.args.e known.resolve-r.result
     (sym (known.resolve-r.ensures.value ∙ ap (resolve known.args.known.now) known.desugar.ensures.value)) in
   grind only (at, known.in-None.is, known.fields_of-st.is, known.deref.ensures.value, known.lower-lin.ensures.value,
@@ -143,7 +160,7 @@ pub run_one-unlowered : (fuel : ℕ) (e : Expr) (p : Process) (x : Error) → rn
 run_one-unlowered fuel e p x l = ap (λ lo. elim lo [
   | Err y ↦ stop (lowering_error y) p
   | Ok ci ↦
-      let r = eval_ir fuel ci p in
+      let r = eval_ir fuel ci (emit_all (rn.logs_of (rn.stmt_warns (rn.names (Process.globals p)) e)) p) in
       elim r.0 [
         | out_of_fuel ↦ stop ran_out r.1
         | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
@@ -151,7 +168,7 @@ run_one-unlowered fuel e p x l = ap (λ lo. elim lo [
 ]) l
 
 pub run_one-lowered : (fuel : ℕ) (e : Expr) (p : Process) (ci : CodeInfo) (q : Result × Process)
-  → rn.lower_stmt (rn.names (Process.globals p)) e ≡ Ok ci → eval_ir fuel ci p ≡ q
+  → rn.lower_stmt (rn.names (Process.globals p)) e ≡ Ok ci → eval_ir fuel ci (emit_all (rn.logs_of (rn.stmt_warns (rn.names (Process.globals p)) e)) p) ≡ q
   → rn.run_one fuel e p ≡ elim q.0 [
       | out_of_fuel ↦ stop ran_out q.1
       | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) q.1) | ok w ↦ go_on w q.1 ]
@@ -159,7 +176,7 @@ pub run_one-lowered : (fuel : ℕ) (e : Expr) (p : Process) (ci : CodeInfo) (q :
 run_one-lowered fuel e p ci q l r = ap (λ lo. elim lo [
   | Err y ↦ stop (lowering_error y) p
   | Ok c ↦
-      let r = eval_ir fuel c p in
+      let r = eval_ir fuel c (emit_all (rn.logs_of (rn.stmt_warns (rn.names (Process.globals p)) e)) p) in
       elim r.0 [
         | out_of_fuel ↦ stop ran_out r.1
         | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
@@ -174,7 +191,7 @@ run-run_one-returns-in-Err known =
   let kq : known.deref-2.result.now ≡ rn.names (Process.globals known.args.p) =
     grind only (known.deref-2.ensures.value, known.names-known.ensures.value, known.deref.ensures.value, known.fields_of-p.is) in
   let lo : rn.lower_stmt (rn.names (Process.globals known.args.p)) known.args.e ≡ Err known.in-Err.field-0 =
-    ap (λ k. rn.lower_stmt k known.args.e) (sym kq) ∙ sym known.lower_stmt.ensures.value ∙ known.in-Err.is in
+    ap (λ k. rn.lower_stmt k known.args.e) (sym kq) ∙ sym known.lower_stmt_warns-res.ensures.value ∙ known.in-Err.is in
   sym (run_one-unlowered known.args.fuel known.args.e known.args.p known.in-Err.field-0 lo)
 
 pub run-run_one-returns {𝓁} : run-run_one-returns-goal {𝓁}
@@ -182,9 +199,13 @@ run-run_one-returns known =
   let kq : known.deref-2.result.now ≡ rn.names (Process.globals known.args.p) =
     grind only (known.deref-2.ensures.value, known.names-known.ensures.value, known.deref.ensures.value, known.fields_of-p.is) in
   let lo : rn.lower_stmt (rn.names (Process.globals known.args.p)) known.args.e ≡ Ok known.in-Ok.field-0 =
-    ap (λ k. rn.lower_stmt k known.args.e) (sym kq) ∙ sym known.lower_stmt.ensures.value ∙ known.in-Ok.is in
+    ap (λ k. rn.lower_stmt k known.args.e) (sym kq) ∙ sym known.lower_stmt_warns-res.ensures.value ∙ known.in-Ok.is in
+  let pe : known.borrow-emit_logs.new ≡ emit_all (rn.logs_of (rn.stmt_warns (rn.names (Process.globals known.args.p)) known.args.e)) known.args.p =
+    let w1 : known.lower_stmt_warns-res.result.1 ≡ rn.stmt_warns known.deref-2.result.now known.args.e = known.lower_stmt_warns-res.ensures.warns in
+    let w2 = w1 ∙ ap (λ k. rn.stmt_warns k known.args.e) kq in
+    known.emit_logs.ensures.value ∙ ap (λ w. emit_all (rn.logs_of w) known.args.p) w2 in
   let l = run_one-lowered known.args.fuel known.args.e known.args.p known.in-Ok.field-0 known.eval_ir-r.result lo
-    (sym known.eval_ir-r.ensures.value) in
+    (ap (λ q. eval_ir known.args.fuel known.in-Ok.field-0 q) (sym pe) ∙ sym known.eval_ir-r.ensures.value) in
   elim known.match-r.branch [
     | inl way ↦ grind only (l, way.in-OutOfFuel.is, way.value-is)
     | inr way ↦ elim way.match-r-in-Finished.branch [
