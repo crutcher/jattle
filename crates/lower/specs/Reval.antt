@@ -23,7 +23,7 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.eval.specs.Process use Process, find, assignable, assign, set_globals, printed
 from Rattle.eval.specs.EvalIr use read_global, kw_error
 from Rattle.lower.specs.Scopes use
-    Res, r_lit, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void
+    Res, r_lit, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void, loop, take_slot, take_global, r_elem
 from Rattle.lower.specs.Lower use rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, i_kw, i_pos, i_blk
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
@@ -54,6 +54,8 @@ pub record RCtx : Type 0 where
   pub target : Option Value
   pub pos : ℕ
   pub count : ℕ
+  -- The innermost `for`'s element, which its variable takes (`nothing` outside one).
+  pub elem : Value
 
 abbrev pub with_locals : List (Option Value) → RState → RState
 with_locals ls s = record { locals = ls; process = RState.process s }
@@ -178,7 +180,7 @@ tuple_r go c args s = cond (has_assign args) (threw unsupported, s) (call_vals (
 
 -- The context of index `k` of `m` into the value `t`.
 abbrev pub at_index_r : RCtx → Value → ℕ → ℕ → RCtx
-at_index_r c t k m = record { names = RCtx.names c; in_loop = RCtx.in_loop c; target = some t; pos = k; count = m }
+at_index_r c t k m = record { names = RCtx.names c; in_loop = RCtx.in_loop c; target = some t; pos = k; count = m; elem = RCtx.elem c }
 
 abbrev pub indices_r : (RCtx → Res → RState → Flow × RState) → RCtx → Value → ℕ → ℕ → List Res → RState → Vals × RState
 indices_r go c t k m [] s = (got [], s)
@@ -262,7 +264,7 @@ return_r go c (x ∷ xs) s = then_r (go c x s) (λ v s1. (returned v, s1))
 
 -- The context inside a loop.
 abbrev pub in_loop_r : RCtx → RCtx
-in_loop_r c = record { names = RCtx.names c; in_loop = true; target = RCtx.target c; pos = RCtx.pos c; count = RCtx.count c }
+in_loop_r c = record { names = RCtx.names c; in_loop = true; target = RCtx.target c; pos = RCtx.pos c; count = RCtx.count c; elem = RCtx.elem c }
 
 -- `while`, with fuel for its iterations: the condition, then the body, until the condition is false or
 -- the body breaks; `nothing`.
@@ -276,6 +278,36 @@ while_r (suc f) go c k body s = then_r (go c k s) (λ v. decide_r v
       | other ↦ (other, r.1)
     ])
   (λ s1. (value nothing, s1)))
+
+-- ---- `for` (#338, #436), in `for_node`'s order
+
+-- The context of a `for`'s body: inside a loop, its element the iteration's.
+abbrev pub for_ctx_r : RCtx → Value → RCtx
+for_ctx_r c ev = record { names = RCtx.names c; in_loop = true; target = RCtx.target c; pos = RCtx.pos c; count = RCtx.count c; elem = ev }
+
+-- The iterations, with fuel for them: while `iterate`'s result `n` isn't `nothing`, its element and
+-- state (`getfield` 1 and 2), the body, then `iterate` of the iterable and the state. The body's
+-- `break` ends the loop with `nothing`; in a `for` with several specs, a later spec's loop's `break`
+-- ends the outer ones too (`later`).
+abbrev pub iter_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Bool → Value → Res → Value → RState → Flow × RState
+iter_r zero go c later iv body n s = (starved, s)
+iter_r (suc f) go c later iv body n s =
+  then_r (invoke_r (bytes "===") (n ∷ nothing ∷ []) s) (λ d s1.
+  then_r (invoke_r (bytes "!") (d ∷ []) s1) (λ g s2. decide_r g
+    (λ s3. then_r (invoke_r (bytes "getfield") (n ∷ int 1 ∷ []) s3) (λ ev s4.
+      then_r (invoke_r (bytes "getfield") (n ∷ int 2 ∷ []) s4) (λ sv s5.
+        let r = go (for_ctx_r c ev) body s5 in elim r.0 [
+          | value w ↦ then_r (invoke_r (bytes "iterate") (iv ∷ sv ∷ []) r.1) (λ n2 s6. iter_r f go c later iv body n2 s6)
+          | continued ↦ then_r (invoke_r (bytes "iterate") (iv ∷ sv ∷ []) r.1) (λ n2 s6. iter_r f go c later iv body n2 s6)
+          | broke ↦ (cond later broke (value nothing), r.1)
+          | other ↦ (other, r.1)
+        ])))
+    (λ s3. (value nothing, s3)) s2))
+
+-- `for`: the iterable, `iterate` of it, then the iterations.
+abbrev pub for_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Bool → Res → Res → RState → Flow × RState
+for_r f go c later it body s =
+  then_r (go c it s) (λ iv s1. then_r (invoke_r (bytes "iterate") (iv ∷ []) s1) (λ n s2. iter_r f go c later iv body n s2))
 
 -- An inner node, by its head; `while` takes the fuel left.
 abbrev pub node_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Head → List Res → RState → Flow × RState
@@ -328,6 +360,10 @@ reval (suc f) c (init k v (block ids body)) s = then_r (reval f c v s) (λ w s1.
 reval (suc f) c (init k v body) s = then_r (reval f c v s) (λ w s1. reval f c body (set_local k w s1))
 reval (suc f) c (r_seq x y) s = then_r (reval f c x s) (λ w s1. reval f c y s1)
 reval (suc f) c void s = (value nothing, s)
+reval (suc f) c (loop later it body) s = for_r f (reval f) c later it body s
+reval (suc f) c (take_slot k) s = (value nothing, set_local k (RCtx.elem c) s)
+reval (suc f) c (take_global x) s = then_r (store_global x (RCtx.elem c) s) (λ w s1. (value nothing, s1))
+reval (suc f) c r_elem s = (value (RCtx.elem c), s)
 reval (suc f) c (r_head h) s = node_r f (reval f) c h [] s
 reval (suc f) c (r_app g a) s = elim (rspine (r_app g a)).0 [
     | r_head h ↦ node_r f (reval f) c h (rspine (r_app g a)).1 s
