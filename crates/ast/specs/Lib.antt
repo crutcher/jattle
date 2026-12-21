@@ -31,8 +31,9 @@ pub record Span : Type 0 where
   pub stop : ℕ
 
 pub data Expr : Type 0 where
-  lit : Lit → Expr
-  sym : List ℕ → Expr
+  -- A leaf, with its span.
+  lit : Lit → Span → Expr
+  sym : List ℕ → Span → Expr
   -- A node's head, with the node's span.
   head : Head → Span → Expr
   -- `kw`, the head of a keyword argument (`(kw x 1)`), which no green node has.
@@ -44,8 +45,8 @@ pub data Expr : Type 0 where
 -- `f` applied to the arguments, the first first.
 -- How many nodes an expression has: a measure for recursion over it.
 abbrev pub size : Expr → ℕ
-size (lit _) = 1
-size (sym _) = 1
+size (lit _ _) = 1
+size (sym _ _) = 1
 size (head _ _) = 1
 size kw = 1
 size (named _ _) = 1
@@ -78,14 +79,14 @@ node h sp args = apply (head h sp) args
 
 -- A leaf, from its text: a literal, or a symbol (an identifier, or an operator in call position,
 -- which the parser gives the identifier's kind). A number's leaf may start with its sign (`-1`).
-abbrev pub leaf_expr : List ℕ → Head → Expr
-leaf_expr text h =
+abbrev pub leaf_expr : List ℕ → Head → Span → Expr
+leaf_expr text h sp =
     let k = kind_of h in
     let body = drop (sign_width text) text in
-    cond (same k Integer || same k HexInt || same k OctInt || same k BinInt) (lit (int (minus text) (int_literal body)))
-      (cond (same k Float) (lit (float false (minus text) (scaled body)))
-         (cond (same k Float32) (lit (float true (minus text) (scaled body)))
-            (cond (same k BoolLiteral) (lit (bool (eqb (length text) 4))) (sym text))))
+    cond (same k Integer || same k HexInt || same k OctInt || same k BinInt) (lit (int (minus text) (int_literal body)) sp)
+      (cond (same k Float) (lit (float false (minus text) (scaled body)) sp)
+         (cond (same k Float32) (lit (float true (minus text) (scaled body)) sp)
+            (cond (same k BoolLiteral) (lit (bool (eqb (length text) 4)) sp) (sym text sp))))
 
 -- The first two arguments swapped: an infix call's operator goes first.
 abbrev pub swap : List Expr → List Expr
@@ -175,7 +176,7 @@ iterspec e = cond (has_head Iteration e) (retag e) e
 
 -- A `let`'s bindings: one name, `=` or `::` alone leaves its block.
 abbrev pub lone : Expr → Bool
-lone (sym t) = true
+lone (sym t sp) = true
 lone e = has_head (HeadToken Eq) e || has_head (HeadToken ColonColon) e
 
 abbrev pub let_binds : Expr → Expr
@@ -185,8 +186,8 @@ let_binds e = e
 -- `x += y`: the green tree's `op=` over `x`, `+` and `y` is `+=` over `x` and `y`; an `op=` over its
 -- operator alone (`:+=`, 1.14) is the symbol `+=`.
 abbrev pub op_eq : Span → List Expr → Expr
-op_eq sp (l ∷ sym t ∷ r ∷ []) = app (app (named (t ++ (61 ∷ [])) sp) l) r
-op_eq sp (sym t ∷ []) = sym (t ++ (61 ∷ []))
+op_eq sp (l ∷ sym t ts ∷ r ∷ []) = app (app (named (t ++ (61 ∷ [])) sp) l) r
+op_eq sp (sym t ts ∷ []) = sym (t ++ (61 ∷ [])) sp
 op_eq sp args = node OpEq sp args
 
 -- Whether a head is one of these.
@@ -217,7 +218,7 @@ dots_name flags = cond (eqb (flags / 256 % 256) 2) (46 ∷ 46 ∷ []) (46 ∷ 46
 
 abbrev pub inner_expr : Node → Span → List Expr → Expr
 inner_expr n sp args =
-    cond (same_head n.head DotsIdentifier) (sym (dots_name n.flags))
+    cond (same_head n.head DotsIdentifier) (sym (dots_name n.flags) sp)
       (cond (is_m5 n.head) (m5_node n.head sp args) (call_expr n sp args))
 
 -- A subtree read so far: how many green nodes it has, and its `Expr`, or none for trivia.
@@ -238,6 +239,10 @@ take_args (suc f) count (e ∷ rest) acc =
     cond (eqb count 0) (some (acc, e ∷ rest))
       (cond (leb e.size count) (take_args f (count - e.size) rest (keep e.expr acc)) none)
 
+-- A leaf's span, `at` being where its bytes start.
+abbrev pub leaf_span_of : Node → ℕ → Span
+leaf_span_of n at = record { start = at; stop = at + n.span }
+
 -- An inner node's span, `at` being where the bytes after its subtree start.
 abbrev pub inner_span : Node → ℕ → Span
 inner_span n at = record { start = at - n.span; stop = at }
@@ -247,7 +252,7 @@ inner_span n at = record { start = at - n.span; stop = at }
 abbrev pub step : List ℕ → Node → ℕ → List Entry → Option (List Entry)
 step src n at stack =
     cond n.leaf
-      (some (record { size = 1; expr = cond (is_trivia n) none (some (leaf_expr (take n.span (drop at src)) n.head)) } ∷ stack))
+      (some (record { size = 1; expr = cond (is_trivia n) none (some (leaf_expr (take n.span (drop at src)) n.head (leaf_span_of n at))) } ∷ stack))
       (cond (same_head n.head Tombstone) (some (record { size = 1; expr = none } ∷ stack)) (elim (take_args n.descendants n.descendants stack []) [
         | none ↦ none
         | some r ↦ some (record { size = suc n.descendants; expr = cond (is_trivia n) none (some (inner_expr n (inner_span n at) r.0)) } ∷ r.1)
