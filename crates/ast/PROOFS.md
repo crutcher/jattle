@@ -1,0 +1,8 @@
+# ast: proof ledger
+
+What `ast` claims, and how each claim stands (#369; the format is `tools/proof_ledger.py`'s).
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `ast.to_expr` | `to_expr` is `specs.to_expr`: Julia's `Expr` from the green tree, for M4's and M5's heads | proved: `to_expr` | `normalize.symbol_of` |
+| `ast.julia` | `specs.to_expr` is JuliaSyntax's `Expr` on M5's programs | checked: `difftest ast expr` | `syntax.julia`, `normalize.symbol_of-julia` |

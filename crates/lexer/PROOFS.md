@@ -1,0 +1,10 @@
+# lexer: proof ledger
+
+What `lexer` claims, and how each claim stands (#369; the format is `tools/proof_ledger.py`'s).
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `lexer.tokenize` | `tokenize` is the spec's `lex` | proved: `tokenize` | |
+| `lexer.lossless` | the tokens of `lex` cover the text exactly: their lengths add up to its length | proved: `lex-total` | |
+| `lexer.julia` | `lex` is Julia 1.14's lexer, but for the ADR 0001 cases | checked: `lexes_as_julia` on the conformance corpus, and by `tools/spec_lex.py` by hand | |
+| `lexer.text_width` | `text_width` is `spec.text_width`, Julia's `textwidth` | proved: `text_width` | |
