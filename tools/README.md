@@ -31,6 +31,7 @@ says what each is for and when an agent reaches for it. Their own tests run with
 | `spec_tree.py` | Checks that the green trees Julia's parser gives are well formed by `specs/Tree.antt`. |
 | `classes.py`, `kinds.py` | Generate `specs/Classes.antt` (token kind classes, from JuliaSyntax) and the numbering of token kinds from `enum Kind`. |
 | `unicode_tables.jl` | Writes `specs/Unicode.antt`: the classes of non-ASCII characters that Julia's lexer uses, as sorted ranges of code points, taken from Julia's own functions. |
+| `base_names.jl` | Writes `crates/eval/src/base_names.rt` and `crates/eval/specs/BaseNames.antt`: the names Base and Core export (`names(Base)`, `names(Core)`), which Jattle refuses rather than calls undefined when it doesn't model them (#513). Run it under the reference Julia, after a bump of `reference_julia`. It stops if the names' bytes outgrow the 10000 that `types` can hold. |
 
 ## Tracking work
 
