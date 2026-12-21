@@ -16,6 +16,15 @@ from Rattle.base.specs use tuple, of_list, method_error
 from text.TextBytes use bytes
 from Rattle.ast.specs.Lemmas.Spine use spine-apply
 from Rattle.lower.crate.proofs.Refine use Supp, SuppNode, SuppCall, Each, Links, EachArg
+from Rattle.lower.crate.proofs.Refine use lower-refines, Refines, rctx0, state0, ctx0
+from Rattle.ir.specs.Linear use Linear, renumber
+from Rattle.ir.specs.Lemmas.Renumber use count
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.EvalIr use eval_ir, finished
+from Rattle.lower.specs.Desugar use desugar
+from Rattle.lower.specs.Run use lower_stmt, stmt_warns
+from RattleGenerated.Prelude use Ok, Err, Result, ◌<◌, ◌⊎◌
+from native.List use length
 from Rattle.lower.specs.Reval use RCtx
 from Rattle.base.specs use unsupported
 from Rattle.lexer.specs.Lex use same
@@ -1852,3 +1861,67 @@ supp-m4 zero c (suc n) m y e0 l1 l2 = absurd (grind (l1))
 supp-m4 (suc N) c (suc n) zero y e0 l1 l2 = absurd (grind (l2))
 supp-m4 (suc N) c (suc n) (suc m) y e0 l1 l2 =
   supp-shape N c n m (a.spine y).0 (a.spine y).1 (supp-m4 N c) (grind (l1)) (grind (l2)) e0
+
+-- ---- The composition (layer 6b): an M4 statement lowered runs as `eval` runs it
+
+-- `lower_stmt`'s body, of the resolver's result.
+abbrev pub lowered : Res × sc.State → Result CodeInfo sc.Error
+lowered q = elim (sc.State.err q.1) [ | none ↦ Ok (renumber (lw.lower (sc.State.names q.1) q.0)) | some x ↦ Err x ]
+
+-- An M4 statement lowers, with no error and no warning, to its translation in a block.
+pub lower_stmt-m4 : (known : List (List ℕ)) (e0 : Expr) → Flat (desugar e0) ≡ true
+    → (lower_stmt known e0 ≡ Ok (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) × (stmt_warns known e0 ≡ [])
+lower_stmt-m4 known e0 fl =
+  let rf = resolve-flat known (desugar e0) fl in
+  (ap lowered rf, ap (λ q. sc.State.warns q.1) rf)
+
+-- A `State` against a process: its globals and output.
+abbrev pub MatchesP : State → Process → Type 0
+MatchesP s q = (Process.globals q ≡ globals_of (State.globals s)) × (out_of (Process.trace q) ≡ State.out s)
+
+-- Code runs as `eval` ran: with enough fuel it finishes with `eval`'s outcome, in a process that
+-- matches `eval`'s state; but for `eval`'s own running out of nesting fuel, which claims nothing.
+abbrev pub RunsAs : CodeInfo → Process → Outcome → State → Type 0
+RunsAs ci p (ok v) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (ok v), q)) × MatchesP s1 q
+RunsAs ci p (thrown x) s1 = (x ≡ stack_overflow)
+  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (thrown x), q)) × MatchesP s1 q)
+
+pub runs-of : (ci : CodeInfo) (p : Process) (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState)
+    → OutRel o fl → Matches s1 rs1 → Refines ci p fl rs1 → RunsAs ci p o s1
+runs-of ci p (ok v) (rv.value w) s1 rs1 eq m rf =
+  (rf.0, rv.RState.process rs1,
+   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (ok z), rv.RState.process rs1)) (sym eq) (rf.1 f)), m)
+runs-of ci p (thrown x) (rv.threw y) s1 rs1 eq m rf =
+  inr (rf.0, rv.RState.process rs1,
+   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (thrown z), rv.RState.process rs1)) (sym eq) (rf.1 f)), m)
+runs-of ci p (thrown x) rv.starved s1 rs1 eq m rf = inl eq
+runs-of ci p (ok v) (rv.threw y) s1 rs1 eq m rf = absurd eq
+runs-of ci p (ok v) rv.starved s1 rs1 eq m rf = absurd eq
+runs-of ci p (ok v) rv.broke s1 rs1 eq m rf = absurd eq
+runs-of ci p (ok v) rv.continued s1 rs1 eq m rf = absurd eq
+runs-of ci p (ok v) (rv.returned u) s1 rs1 eq m rf = absurd eq
+runs-of ci p (thrown x) (rv.value w) s1 rs1 eq m rf = absurd eq
+runs-of ci p (thrown x) rv.broke s1 rs1 eq m rf = absurd eq
+runs-of ci p (thrown x) rv.continued s1 rs1 eq m rf = absurd eq
+runs-of ci p (thrown x) (rv.returned u) s1 rs1 eq m rf = absurd eq
+
+-- The fuel a lowered statement's `reval` has inside its block: `lw.fuel` less one.
+abbrev pub inner_fuel : ℕ
+inner_fuel = 1152921504606846975
+
+-- #336: an M4 statement, lowered and run by `eval_ir`, runs as the tree evaluator `eval` runs it,
+-- from matched states: the same value or exception, and the same globals and output after. (The code's
+-- size bounds are `lower-refines`' premises.)
+pub m4-lowers : (n : ℕ) (e0 : Expr) (s : State) (p : Process) → M4 n e0 → 2 * n ≤ lw.fuel
+    → Matches s (state0 [] p)
+    → count (Linear.items (lw.lower [] (r_block [] (glob (desugar e0))))) < lw.top
+    → Linear.labels (lw.lower [] (r_block [] (glob (desugar e0)))) < lw.top
+    → length (Linear.slotnames (lw.lower [] (r_block [] (glob (desugar e0))))) < lw.top
+    → RunsAs (renumber (lw.lower [] (r_block [] (glob (desugar e0))))) p (e.eval inner_fuel e0 s).0 (e.eval inner_fuel e0 s).1
+m4-lowers n e0 s p m4 le m c1 c2 c3 =
+  let g = glob (desugar e0) in
+  let sup = supp-m4 inner_fuel (ctx0 []) n lw.fuel e0 m4 (grind (le)) le in
+  let lr = lower-refines [] (r_block [] g) p (tt, sup) c1 c2 c3 in
+  let cr = corr inner_fuel (rctx0 []) refl n lw.fuel e0 m4 le s (state0 [] p) m in
+  runs-of (renumber (lw.lower [] (r_block [] g))) p (e.eval inner_fuel e0 s).0 (rv.reval inner_fuel (rctx0 []) g (state0 [] p)).0
+    (e.eval inner_fuel e0 s).1 (rv.reval inner_fuel (rctx0 []) g (state0 [] p)).1 cr.0 cr.1 lr
