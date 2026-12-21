@@ -36,7 +36,8 @@ that scopes don't care about. It adds forms for what they do care about:
 | `scope kind body` | a scope block: `while`'s body (neutral), an empty `let` (hard) |
 | `let_in kind x v body` | `let x = v`: a hard block whose own local `x` (a `local-def`) starts as `v`, evaluated outside it; one block per binding, the first outermost. `let x` is a hard block declaring `local x`, as flisp makes it |
 | `loop_for it each`, `next_elem x` | `for`: the iterator, and what each iteration runs. As flisp's `expand-for` nests it, each outer iteration is a neutral block that declares its variable, takes the element (`next_elem`), and holds the next loop; the innermost copies each outer variable first (a neutral `let_in` each), the last of them holding the loop's variable and the body |
-| `bad` | what no parse gives: `local (a, b) = 1` (a tuple's destructuring, which M5 doesn't have) |
+| `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
+| `bad` | what no parse gives |
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
 down, so that only `dsg` recurses, and the fuel (2^60) is more than any expression's size.
@@ -55,6 +56,8 @@ declares and assigns directly (`direct`; a nested block's are its own):
   name exists.
 
 A name read is its innermost binding, or a global. Binding ids are the order the locals were made.
+A destructuring's names are assigned names of its block, in order, as an assignment's is; its
+pattern resolves as a read would (`r_destructure`), since a write looks a name up as a read does.
 
 ## Linearizing
 
@@ -112,6 +115,12 @@ assignment in one statement makes a global the next ones see.
   property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ lower` gives the tree
   evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
+- **Destructuring** (#378): desugaring (`pat`, `tup`, `pnames`, `decl_all`, and `eq_of`'s and
+  `decl1`'s new cases, with `eq_of-other` in `proofs/Desugar.antt`) and scope resolution are proved
+  equal to the spec. Six planted bugs were refused (a pattern taken on either part, the names in
+  reverse, the pattern and the value swapped, the names not assigned, `local` declared `global`,
+  and a false `eq_of-other`). The scopes difftest's `scopetle` destructures (plain, nested, after
+  `local` and `global`).
 - **Tests:** `src/tests.rt` parses programs (through `desugar_first`, outside `#[cfg(test)]` so that
   its proof can be answered) and checks their cores, written as S-expressions and compared with
   `expect`: compound assignment (and `global x += 1`), `let`'s
@@ -127,7 +136,8 @@ assignment in one statement makes a global the next ones see.
   with one or two specs, `while false`, `if`, `begin`, nested), and compares its locals, warnings and
   error with Julia's ([`tools/difftest/lower.jl`](../../tools/difftest/lower.jl)): the locals from
   `Meta.lower`'s slots (a `#k#x` rename counts as `x`), the warnings and the error from
-  `include_string` in a module with those globals. 12,000 cases over three seeds agree; about 2% warn,
+  `include_string` in a module with those globals. 12,000 cases over three seeds agree (and 45,000 more,
+  both ops, once it destructured); about 2% warn,
   2% are E1 and 0.6% E2. Warnings are compared sorted: their order is #340's.
 
   `lower`'s `run` (`m5run`) runs whole programs through `run::run_program` and through Julia's
@@ -153,4 +163,4 @@ assignment in one statement makes a global the next ones see.
   statement gave `y = 2; local y = y` the wrong scopes; the difftest found it.
 
 - **`local a, b = 1` is a tuple's destructuring,** `local (a, b) = 1`, not two declarations. A test
-  assumed otherwise.
+  assumed otherwise. Lowering doesn't run it yet (#378's L3c): it is `unreachable`.

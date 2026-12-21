@@ -553,26 +553,32 @@ def gen_scope_known(c):
 
 def gen_scope_tle(c):
     """One top-level expression over M5's scope constructs (#334): assignments, compound ones, reads,
-    `local` and `global` (with and without values), `let` (no, one or two bindings), `for` (one or two
-    specs, over `1:2`), `while false`, `if` and `begin`, nested. Loops end, so that Julia's include does."""
+    `local` and `global` (with and without values), destructuring (`a, b = v`, nested, and after
+    `local` or `global`, #378), `let` (no, one or two bindings), `for` (one or two specs, over `1:2`),
+    `while false`, `if` and `begin`, nested. Loops end, so that Julia's include does."""
     name = lambda: [b"x", b"y", b"z", b"i"][c.draw(3)]
     expr = lambda: [name(), b"1", name() + b" + 1"][c.draw(2)]
 
     def block(depth):
         return b"\n".join(stmt(depth) for _ in range(c.draw(2)))
 
+    def pattern():
+        return [name() + b", " + name(), b"(" + name() + b", (" + name() + b", " + name() + b"))", name() + b","][c.draw(2)]
+
     def stmt(depth):
         k = c.draw(10) if depth > 0 else c.draw(4)
         if k == 0:
+            if c.draw(3) == 0:
+                return pattern() + b" = " + expr()
             return name() + b" = " + expr()
         if k == 1:
             return name() + b" += 1"
         if k == 2:
             return name()
         if k == 3:
-            return b"local " + [name(), name() + b" = " + expr(), name() + b", " + name()][c.draw(2)]
+            return b"local " + [name(), name() + b" = " + expr(), name() + b", " + name(), pattern() + b" = " + expr()][c.draw(3)]
         if k == 4:
-            return b"global " + [name(), name() + b" = " + expr()][c.draw(1)]
+            return b"global " + [name(), name() + b" = " + expr(), pattern() + b" = " + expr()][c.draw(2)]
         if k == 5:
             binds = [b"", b" " + name(), b" " + name() + b" = " + expr(), b" " + name() + b" = " + expr() + b", " + name()][c.draw(3)]
             return b"let" + binds + b"\n" + block(depth - 1) + b"\nend"
