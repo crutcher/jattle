@@ -32,6 +32,7 @@ says what each is for and when an agent reaches for it. Their own tests run with
 | `classes.py`, `kinds.py` | Generate `specs/Classes.antt` (token kind classes, from JuliaSyntax) and the numbering of token kinds from `enum Kind`. |
 | `unicode_tables.jl` | Writes `specs/Unicode.antt`: the classes of non-ASCII characters that Julia's lexer uses, as sorted ranges of code points, taken from Julia's own functions. |
 | `nfc_tables.jl` | Writes `crates/normalize/src/tables.rt`: the data NFC needs (combining classes, canonical decompositions, compositions), from Julia's own utf8proc, each table checked against `Base.Unicode.normalize` on every code point (#524); and `src/samples.rt`, test inputs with Julia's NFC (#526). Run it under the reference Julia. |
+| `builtin_types.jl` | Writes `crates/types/src/builtins.rt`: Julia's builtin nominal types for M6 (#25), each with its name, supertype, flags and size as Julia declares them. Run it under the reference Julia. |
 | `base_names.jl` | Writes `crates/eval/src/base_names.rt` and `crates/eval/specs/BaseNames.antt`: the names Base and Core export (`names(Base)`, `names(Core)`), which Jattle refuses rather than calls undefined when it doesn't model them (#513). Run it under the reference Julia, after a bump of `reference_julia`. It stops if the names' bytes outgrow the 10000 that `types` can hold. |
 
 ## Tracking work
