@@ -20,9 +20,10 @@ from Rattle.lower.crate.proofs.Refine use lower-refines, Refines, rctx0, state0,
 from Rattle.ir.specs.Linear use Linear, renumber
 from Rattle.ir.specs.Lemmas.Renumber use count
 from Rattle.ir.specs use CodeInfo
-from Rattle.eval.specs.EvalIr use eval_ir, finished
+from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
 from Rattle.lower.specs.Desugar use desugar
-from Rattle.lower.specs.Run use lower_stmt, stmt_warns
+from Rattle.lower.specs.Run use lower_stmt, stmt_warns, run_one, run_stmts, logs_of, names, Ended, ran, ran_out, Step, go_on, stop
+from Rattle.eval.specs.Process use emit_all, uncaught
 from RattleGenerated.Prelude use Ok, Err, Result, ◌<◌, ◌⊎◌
 from native.List use length
 from Rattle.lower.specs.Reval use RCtx
@@ -1925,3 +1926,111 @@ m4-lowers n e0 s p m4 le m c1 c2 c3 =
   let cr = corr inner_fuel (rctx0 []) refl n lw.fuel e0 m4 le s (state0 [] p) m in
   runs-of (renumber (lw.lower [] (r_block [] g))) p (e.eval inner_fuel e0 s).0 (rv.reval inner_fuel (rctx0 []) g (state0 [] p)).0
     (e.eval inner_fuel e0 s).1 (rv.reval inner_fuel (rctx0 []) g (state0 [] p)).1 cr.0 cr.1 lr
+
+-- ---- Programs (layer 7a): each top-level statement in turn, as Julia's `include` runs a file
+
+-- What a statement needs: M4, nested `n` levels, and code within `lower-refines`' bounds.
+abbrev pub StmtOk : Expr → Type 0
+StmtOk x = (n : ℕ) × M4 n x × (2 * n ≤ lw.fuel)
+  × (count (Linear.items (lw.lower [] (r_block [] (glob (desugar x))))) < lw.top)
+  × (Linear.labels (lw.lower [] (r_block [] (glob (desugar x)))) < lw.top)
+  × (length (Linear.slotnames (lw.lower [] (r_block [] (glob (desugar x))))) < lw.top)
+
+-- The reference: each statement run by `eval` in turn, from the state the one before left; the last
+-- statement's value, or the first exception.
+abbrev pub evalS : Value → List Expr → State → Outcome × State
+evalS v [] s = (ok v, s)
+evalS v (x ∷ xs) s = let r = e.eval inner_fuel x s in elim r.0 [ | ok w ↦ evalS w xs r.1 | thrown y ↦ (thrown y, r.1) ]
+
+abbrev pub stepS : List Expr → Outcome → State → Outcome × State
+stepS xs (ok w) s1 = evalS w xs s1
+stepS xs (thrown y) s1 = (thrown y, s1)
+
+pub stepS-eq : (xs : List Expr) (o : Outcome) (s1 : State)
+    → stepS xs o s1 ≡ elim o [ | ok w ↦ evalS w xs s1 | thrown y ↦ (thrown y, s1) ]
+stepS-eq xs (ok w) s1 = refl
+stepS-eq xs (thrown y) s1 = refl
+
+-- A statement's run: with enough fuel it goes on with `eval`'s value, or stops with its exception.
+abbrev pub OneRuns : Expr → Process → Outcome → State → Type 0
+OneRuns x p (ok w) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ go_on w q) × MatchesP s1 q
+OneRuns x p (thrown y) s1 = (y ≡ stack_overflow)
+  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ stop (ran (thrown y)) q) × MatchesP s1 q)
+
+-- Matched states, after a recorded uncaught exception.
+pub matches-uncaught : (s : State) (q : Process) (y : _) → MatchesP s q → MatchesP s (emit (uncaught y) q)
+matches-uncaught s q y m = (m.0, grind (m.1, out_of-append (Process.trace q) (uncaught y ∷ []), append-nil))
+
+pub one-of : (x : Expr) (p : Process) (ci : CodeInfo) (o : Outcome) (s1 : State)
+    → ((F : ℕ) → run_one F x p ≡ elim (eval_ir F ci (emit_all [] p)).0 [
+        | out_of_fuel ↦ stop ran_out (eval_ir F ci (emit_all [] p)).1
+        | finished o2 ↦ elim o2 [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) (eval_ir F ci (emit_all [] p)).1)
+                                 | ok w ↦ go_on w (eval_ir F ci (emit_all [] p)).1 ]
+      ])
+    → RunsAs ci (emit_all [] p) o s1 → OneRuns x p o s1
+one-of x p ci (ok w) s1 ro ra = (ra.0, ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), ra.3)
+one-of x p ci (thrown y) s1 ro (inl ov) = inl ov
+one-of x p ci (thrown y) s1 ro (inr ra) =
+  inr (ra.0, emit (uncaught y) ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), matches-uncaught s1 ra.1 y ra.3)
+
+-- One M4 statement, through `run_one`: as `eval` runs it.
+pub stmt-runs : (x : Expr) (p : Process) (s : State) → StmtOk x → MatchesP s p
+    → OneRuns x p (e.eval inner_fuel x s).0 (e.eval inner_fuel x s).1
+stmt-runs x p s ok0 m =
+  let fl = dsg-flat ok0.0 lw.fuel x ok0.2 ok0.1 in
+  let ls = lower_stmt-m4 (names (Process.globals p)) x fl in
+  let ci = renumber (lw.lower [] (r_block [] (glob (desugar x)))) in
+  let m2 : Matches s (state0 [] (emit_all [] p)) = (m.0, grind (m.1, append-nil)) in
+  let ra = m4-lowers ok0.0 x s (emit_all [] p) ok0.1 ok0.2 m2 ok0.3 ok0.4 ok0.5 in
+  one-of x p ci (e.eval inner_fuel x s).0 (e.eval inner_fuel x s).1 (λ F. grind (ls.0, ls.1)) ra
+
+-- Statements run in turn: with enough fuel each, they end with `evalS`'s outcome, in a matched process;
+-- but for `eval` running out of nesting fuel.
+abbrev pub ProgRuns : List Expr → Value → Process → Outcome → State → Type 0
+ProgRuns xs v p (ok w) s1 = (K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (ok w), q)) × MatchesP s1 q
+ProgRuns xs v p (thrown y) s1 = (y ≡ stack_overflow)
+  ⊎ ((K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (thrown y), q)) × MatchesP s1 q)
+
+-- `run_stmts` after its first statement's step.
+abbrev pub afterOne : ℕ → List Expr → Step → Ended × Process
+afterOne F xs st = elim st [ | go_on w q ↦ run_stmts F w xs q | stop x q ↦ (x, q) ]
+
+-- A first statement that goes on, then the rest.
+pub prog-cons : (x : Expr) (xs : List Expr) (v w : Value) (p q : Process) (k : ℕ) → ((f : ℕ) → run_one (k + f) x p ≡ go_on w q)
+    → (o2 : Outcome) (s2 : State) → ProgRuns xs w q o2 s2 → ProgRuns (x ∷ xs) v p o2 s2
+prog-cons x xs v w p q k h (ok u) s2 pr =
+  (k + pr.0, pr.1, λ f.
+    let e1 : k + (pr.0 + f) ≡ (k + pr.0) + f = omega in
+    let e2 : pr.0 + (k + f) ≡ (k + pr.0) + f = omega in
+    let a1 : run_one ((k + pr.0) + f) x p ≡ go_on w q = subst (λ z. run_one z x p ≡ go_on w q) e1 (h (pr.0 + f)) in
+    let a2 : run_stmts ((k + pr.0) + f) w xs q ≡ (ran (ok u), pr.1) =
+      subst (λ z. run_stmts z w xs q ≡ (ran (ok u), pr.1)) e2 (pr.2 (k + f)) in
+    ap (afterOne ((k + pr.0) + f) xs) a1 ∙ a2, pr.3)
+prog-cons x xs v w p q k h (thrown y) s2 (inl ov) = inl ov
+prog-cons x xs v w p q k h (thrown y) s2 (inr pr) =
+  inr (k + pr.0, pr.1, λ f.
+    let e1 : k + (pr.0 + f) ≡ (k + pr.0) + f = omega in
+    let e2 : pr.0 + (k + f) ≡ (k + pr.0) + f = omega in
+    let a1 : run_one ((k + pr.0) + f) x p ≡ go_on w q = subst (λ z. run_one z x p ≡ go_on w q) e1 (h (pr.0 + f)) in
+    let a2 : run_stmts ((k + pr.0) + f) w xs q ≡ (ran (thrown y), pr.1) =
+      subst (λ z. run_stmts z w xs q ≡ (ran (thrown y), pr.1)) e2 (pr.2 (k + f)) in
+    ap (afterOne ((k + pr.0) + f) xs) a1 ∙ a2, pr.3)
+
+-- A first statement that stops the run.
+pub prog-step : (x : Expr) (xs : List Expr) (v : Value) (p : Process)
+    → ((w : Value) (q : Process) (s1 : State) → MatchesP s1 q → ProgRuns xs w q (evalS w xs s1).0 (evalS w xs s1).1)
+    → (o : Outcome) (s1 : State) → OneRuns x p o s1 → ProgRuns (x ∷ xs) v p (stepS xs o s1).0 (stepS xs o s1).1
+prog-step x xs v p ih (ok w) s1 one =
+  prog-cons x xs v w p one.1 one.0 one.2 (evalS w xs s1).0 (evalS w xs s1).1 (ih w one.1 s1 one.3)
+prog-step x xs v p ih (thrown y) s1 (inl ov) = inl ov
+prog-step x xs v p ih (thrown y) s1 (inr one) = inr (one.0, one.1, λ f. ap (afterOne (one.0 + f) xs) (one.2 f), one.3)
+
+-- #336 at the program level: M4 statements, each lowered and run by `eval_ir` in turn (`run_stmts`),
+-- run as `eval` runs them in turn, from matched states.
+pub prog-runs : (xs : List Expr) (v : Value) (p : Process) (s : State) → EachE StmtOk xs → MatchesP s p
+    → ProgRuns xs v p (evalS v xs s).0 (evalS v xs s).1
+prog-runs [] v p s e0 m = (0, p, λ f. refl, m)
+prog-runs (x ∷ xs) v p s e0 m =
+  let o = e.eval inner_fuel x s in
+  let st = prog-step x xs v p (λ w q s1 m1. prog-runs xs w q s1 e0.1 m1) o.0 o.1 (stmt-runs x p s e0.0 m) in
+  subst (λ z. ProgRuns (x ∷ xs) v p z.0 z.1) (stepS-eq xs o.0 o.1) st
