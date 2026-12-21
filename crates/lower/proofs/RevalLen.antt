@@ -7,8 +7,11 @@ from Prim.Native.Nat use ℕ, suc, zero
 from native.List use length, lengths, set
 from std.List use List, [], ◌∷◌, ◌++◌
 from text.TextBytes use bytes
-from std.Bool use cond
-from std.Option use none
+from std.Bool use cond, not, ◌&&◌
+from native.Bool use eqb
+from std.Option use none, some, Option
+from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
+from Prim.Native.Nat use ◌-◌
 from std.Path use refl, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, bool, nothing, int
 from std.Bool use Bool
@@ -259,6 +262,75 @@ set_local-len k w t = grind (lengths)
 pub store-len : (x : List ℕ) (w : Value) (t : rv.RState) → N (rv.store_global x w t).1 ≡ N t
 store-len x w t = grind
 
+-- Destructuring keeps it (#436): a target assigned, patterns taking elements, each pattern in turn.
+pub assign-target-len : (tg : LTarget) (v : Value) (t : rv.RState) → N (rv.assign_target_r tg v t).1 ≡ N t
+assign-target-len (l_to_slot j) v t = set_local-len (j - 1) v t
+assign-target-len (l_to_global md x) v t = then-len2 (rv.store_global x v t) (λ w s1. (rv.value nothing, s1)) t (store-len x v t) (λ w s1. refl)
+
+abbrev pub UKeeps : (Res → Value → rv.RState → rv.Flow × rv.RState) → Type 0
+UKeeps unp = (q : Res) (e : Value) (t : rv.RState) → N (unp q e t).1 ≡ N t
+
+pub unpack-args-len : (unp : Res → Value → rv.RState → rv.Flow × rv.RState) → UKeeps unp
+    → (qs : List Res) (x : Value) (i : ℕ) (st : Option Value) (t : rv.RState) → N (rv.unpack_args_r unp qs x i st t).1 ≡ N t
+unpack-args-len unp hu [] x i st t = refl
+unpack-args-len unp hu (q ∷ qs) x i st t =
+  then-len2 (rv.invoke_r (bytes "indexed_iterate") (x ∷ int i ∷ rv.state_vals st) t) _ t refl (λ p s1.
+  then-len2 (rv.invoke_r (bytes "getfield") (p ∷ int 1 ∷ []) s1) _ s1 refl (λ e s2.
+  then-len2 (unp q e s2) _ s2 (hu q e s2) (λ u s3.
+    elim (lw.is_empty qs) as (λ bq. N (cond bq (rv.value nothing, s3)
+        (rv.then_r (rv.invoke_r (bytes "getfield") (p ∷ int 2 ∷ []) s3) (λ sv s4. rv.unpack_args_r unp qs x (lw.sat_add i 1) (some sv) s4))).1 ≡ N s3) [
+      | true ↦ refl
+      | false ↦ then-len2 (rv.invoke_r (bytes "getfield") (p ∷ int 2 ∷ []) s3) _ s3 refl (λ sv s4. unpack-args-len unp hu qs x (lw.sat_add i 1) (some sv) s4)
+    ])))
+
+pub unpack-len : (n : ℕ) → UKeeps (rv.unpack_r n)
+unpack-len zero q e t = refl
+unpack-len (suc n) q e t =
+  let K : Option LTarget → rv.Flow × rv.RState = λ o. elim o [
+      | some tg ↦ rv.assign_target_r tg e t
+      | none ↦ rv.unpack_args_r (rv.unpack_r n) (lw.rspine q).1 e 1 none t
+    ] in
+  elim (lw.target_of q) as (λ o. N (K o).1 ≡ N t) [
+    | some tg ↦ assign-target-len tg e t
+    | none ↦ unpack-args-len (rv.unpack_r n) (unpack-len n) (lw.rspine q).1 e 1 none t
+  ]
+
+pub assign-each-len : (unp : Res → Value → rv.RState → rv.Flow × rv.RState) → UKeeps unp
+    → (qs : List Res) (ws : List Value) (t : rv.RState) → N (rv.assign_each_r unp qs ws t).1 ≡ N t
+assign-each-len unp hu (q ∷ qs) (w ∷ ws) t = then-len2 (unp q w t) _ t (hu q w t) (λ u s1. assign-each-len unp hu qs ws s1)
+assign-each-len unp hu [] ws t = refl
+assign-each-len unp hu (q ∷ qs) [] t = refl
+
+pub destructure-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (unp : Res → Value → rv.RState → rv.Flow × rv.RState) → UKeeps unp
+    → (c : rv.RCtx) (p v : Res) (t : rv.RState) → N (rv.destructure_r go unp c p v t).1 ≡ N t
+destructure-len go hg unp hu c p v t =
+  let ps = (lw.rspine p).1 in
+  let WHOLE = rv.whole_r go unp c ps v t in
+  let whole : N WHOLE.1 ≡ N t =
+    then-len2 (go c v t) _ t (hg c v t) (λ x s1. then-len2 (rv.unpack_args_r unp ps x 1 none s1) _ s1 (unpack-args-len unp hu ps x 1 none s1) (λ u s2. refl)) in
+  let TAIL : rv.Vals × rv.RState → rv.Flow × rv.RState = λ r. elim r.0 [
+      | rv.got ws ↦ rv.then_r (rv.assign_each_r unp ps ws r.1) (λ u s2. rv.invoke_r (bytes "tuple") ws s2)
+      | rv.stopped x ↦ (x, r.1)
+    ] in
+  let fast : (vs : List Res) → N (TAIL (rv.values_r go c vs t)).1 ≡ N t = λ vs.
+    let R = rv.values_r go c vs t in
+    elim R.0 as (λ z. N (TAIL (z, R.1)).1 ≡ N t) [
+      | rv.got ws ↦ then-len2 (rv.assign_each_r unp ps ws R.1) _ R.1 (assign-each-len unp hu ps ws R.1) (λ u s2. refl) ∙ values-len go hg c vs t
+      | rv.stopped x ↦ values-len go hg c vs t
+    ] in
+  let BODY : Option (List Res) → rv.Flow × rv.RState = λ o. elim o [
+      | some vs ↦ cond (eqb (length vs) (length ps) && not (lw.has_assign vs)) (TAIL (rv.values_r go c vs t)) WHOLE
+      | none ↦ WHOLE
+    ] in
+  elim (lw.tuple_lit v) as (λ o. N (BODY o).1 ≡ N t) [
+    | some vs ↦ elim (eqb (length vs) (length ps) && not (lw.has_assign vs)) as (λ bq. N (cond bq (TAIL (rv.values_r go c vs t)) WHOLE).1 ≡ N t) [
+        | true ↦ fast vs
+        | false ↦ whole
+      ]
+    | none ↦ whole
+  ]
+
 -- A `for`'s iterations keep it (#436): each step's builtins, the body, and the rest.
 pub iter-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (later : Bool) (iv : Value) (body : Res) (n : Value) (t : rv.RState) → N (rv.iter_r fuel go c later iv body n t).1 ≡ N t
@@ -308,6 +380,7 @@ reval-len (suc f) c (sc.r_app g a) t =
     | sc.r_head h ↦ λ e. grind (e, node-len f (rv.reval f) (reval-len f) c h (lw.rspine (sc.r_app g a)).1 t)
     | other ↦ λ e. grind (e)
   ] refl
+reval-len (suc f) c (sc.r_destructure p v) t = destructure-len (rv.reval f) (reval-len f) (rv.unpack_r f) (unpack-len f) c p v t
 reval-len (suc f) c (sc.loop later it body) t =
   then-len2 (rv.reval f c it t) _ t (reval-len f c it t) (λ iv s1.
     then-len2 (rv.invoke_r (bytes "iterate") (iv ∷ []) s1) _ s1 refl (λ n s2. iter-len f (rv.reval f) (reval-len f) c later iv body n s2))

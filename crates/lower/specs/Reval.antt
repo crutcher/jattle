@@ -8,7 +8,8 @@
 -- - what `lower` leaves `unreachable` throws `Unsupported` when it is reached.
 -- Not yet (they throw `Unsupported`, so the theorem's first fragment leaves them out): keyword calls,
 -- `for`, and destructuring.
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
 from native.Bool use eqb
 from native.List use length, get_or, set
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -23,8 +24,9 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.eval.specs.Process use Process, find, assignable, assign, set_globals, printed
 from Rattle.eval.specs.EvalIr use read_global, kw_error
 from Rattle.lower.specs.Scopes use
-    Res, r_lit, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void, loop, take_slot, take_global, r_elem
-from Rattle.lower.specs.Lower use rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, i_kw, i_pos, i_blk
+    Res, r_lit, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void, loop, take_slot, take_global, r_elem, r_destructure
+from Rattle.lower.specs.Lower use rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, i_kw, i_pos, i_blk,
+    tuple_lit, is_empty, target_of
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
 
@@ -343,6 +345,63 @@ store_global x v s = cond (assignable (find x (Process.globals (RState.process s
   (value v, with_process (set_globals (assign x v (Process.globals (RState.process s))) (RState.process s)) s)
   (threw unsupported, s)
 
+-- ---- Destructuring (#436), in `destructure_node`'s order
+
+-- The state argument of `indexed_iterate` after the first element.
+abbrev pub state_vals : Option Value → List Value
+state_vals none = []
+state_vals (some v) = v ∷ []
+
+-- The patterns `qs` take the elements of `x` from position `i` on: `indexed_iterate` of it (with the
+-- state, after the first), the element its pair's `getfield` 1, and, when another pattern follows, the
+-- state its `getfield` 2. `unp` takes an element into its pattern.
+abbrev pub unpack_args_r : (Res → Value → RState → Flow × RState) → List Res → Value → ℕ → Option Value → RState → Flow × RState
+unpack_args_r unp [] x i st s = (value nothing, s)
+unpack_args_r unp (q ∷ qs) x i st s =
+  then_r (invoke_r (bytes "indexed_iterate") (x ∷ int i ∷ state_vals st) s) (λ p s1.
+  then_r (invoke_r (bytes "getfield") (p ∷ int 1 ∷ []) s1) (λ e s2.
+  then_r (unp q e s2) (λ u s3. cond (is_empty qs) (value nothing, s3)
+    (then_r (invoke_r (bytes "getfield") (p ∷ int 2 ∷ []) s3) (λ sv s4. unpack_args_r unp qs x (sat_add i 1) (some sv) s4)))))
+
+-- A value assigned to a pattern's target, as `lower` finds it (`target_of`): a local, whose slot is
+-- one past its index, or a global.
+abbrev pub assign_target_r : LTarget → Value → RState → Flow × RState
+assign_target_r (l_to_slot j) v s = (value nothing, set_local (j - 1) v s)
+assign_target_r (l_to_global md x) v s = then_r (store_global x v s) (λ w s1. (value nothing, s1))
+
+-- A pattern takes a value, with fuel for its depth: a local or a global (its target) is assigned it;
+-- any other pattern's parts (a tuple's) take its elements.
+abbrev pub unpack_r : ℕ → Res → Value → RState → Flow × RState
+unpack_r zero p v s = (starved, s)
+unpack_r (suc n) p v s = elim (target_of p) [
+  | some t ↦ assign_target_r t v s
+  | none ↦ unpack_args_r (unpack_r n) (rspine p).1 v 1 none s
+]
+
+-- Each pattern takes its value, in order.
+abbrev pub assign_each_r : (Res → Value → RState → Flow × RState) → List Res → List Value → RState → Flow × RState
+assign_each_r unp (q ∷ qs) (w ∷ ws) s = then_r (unp q w s) (λ u s1. assign_each_r unp qs ws s1)
+assign_each_r unp qs ws s = (value nothing, s)
+
+-- The value evaluated once, and the patterns taking its elements in turn; the value its own.
+abbrev pub whole_r : (RCtx → Res → RState → Flow × RState) → (Res → Value → RState → Flow × RState) → RCtx → List Res → Res → RState → Flow × RState
+whole_r go unp c ps v s = then_r (go c v s) (λ x s1. then_r (unpack_args_r unp ps x 1 none s1) (λ u s2. (value x, s2)))
+
+-- `p = v`: from a tuple literal of as many elements (and no assignment among them), its elements'
+-- values, then each pattern assigned, the value `Core.tuple` of them; otherwise `whole_r`.
+abbrev pub destructure_r : (RCtx → Res → RState → Flow × RState) → (Res → Value → RState → Flow × RState) → RCtx → Res → Res → RState → Flow × RState
+destructure_r go unp c p v s =
+  let ps = (rspine p).1 in
+  elim (tuple_lit v) [
+    | some vs ↦ cond (eqb (length vs) (length ps) && not (has_assign vs))
+        (let r = values_r go c vs s in elim r.0 [
+          | got ws ↦ then_r (assign_each_r unp ps ws r.1) (λ u s2. invoke_r (bytes "tuple") ws s2)
+          | stopped x ↦ (x, r.1)
+        ])
+        (whole_r go unp c ps v s)
+    | none ↦ whole_r go unp c ps v s
+  ]
+
 -- ---- reval
 
 abbrev pub reval : ℕ → RCtx → Res → RState → Flow × RState
@@ -361,6 +420,7 @@ reval (suc f) c (init k v body) s = then_r (reval f c v s) (λ w s1. reval f c b
 reval (suc f) c (r_seq x y) s = then_r (reval f c x s) (λ w s1. reval f c y s1)
 reval (suc f) c void s = (value nothing, s)
 reval (suc f) c (loop later it body) s = for_r f (reval f) c later it body s
+reval (suc f) c (r_destructure p v) s = destructure_r (reval f) (unpack_r f) c p v s
 reval (suc f) c (take_slot k) s = (value nothing, set_local k (RCtx.elem c) s)
 reval (suc f) c (take_global x) s = then_r (store_global x (RCtx.elem c) s) (λ w s1. (value nothing, s1))
 reval (suc f) c r_elem s = (value (RCtx.elem c), s)
