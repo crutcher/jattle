@@ -6,6 +6,7 @@ The libraries and tools that other work stands on. Start here to find a utility 
 
 | Library | What it gives | Where | Docs |
 |---|---|---|---|
+| `normalize` | Identifiers' Unicode normalization, as Julia's (#73): for now the NFC data, generated from Julia's utf8proc (combining classes, decompositions, compositions), with proved lookups. | `crates/normalize` | its README |
 | `show` | How values read in diagnostics: `Text` (a message built in pieces), `report` (to standard error), and `Show`, which any crate implements for its own types. | `crates/show` | its README |
 | `testkit` | What a proved test needs: a linear failure recorder (`Recorder`) and a seeded generator (`Rng`). It re-exports `show`'s `Text` and `report`. | `crates/testkit` | its README |
 | `check` | Property-based testing: a test case is a stream of choices that generators draw from, and failures shrink by shrinking the stream. Generators are values (`Gen`, with `words`, `edgy`, `pick`, `one_of`, `vec_of` and tuples), and promise what they give. | `crates/check` | its README |
