@@ -7,6 +7,7 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from Rattle.ast.specs use Expr, Lit, spine
+from Rattle.ast.specs use Span
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters
 from Rattle.lexer.specs.Lex use same
@@ -29,8 +30,8 @@ pub data Core : Type 0 where
   named : List ℕ → Core
   kw : Core
   app : Core → Core → Core
-  -- `x = e`.
-  assign : List ℕ → Core → Core
+  -- `x = e`, with the `=` node's span (#360).
+  assign : List ℕ → Span → Core → Core
   -- `local x` and `global x`.
   decl_local : List ℕ → Core
   decl_global : List ℕ → Core
@@ -57,19 +58,19 @@ pub data Core : Type 0 where
   seq : Core → Core → Core
   -- `a, (b, c) = v`: the pattern (a `tuple` head over names and patterns, `pat`), then the value
   -- (#378).
-  destructure : Core → Core → Core
+  destructure : Core → Span → Core → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
 -- How many nodes a core tree has: a measure for recursion over it.
 abbrev pub csize : Core → ℕ
 csize (app f a) = csize f + csize a + 1
-csize (assign x v) = csize v + 1
+csize (assign x sp v) = csize v + 1
 csize (scope k b) = csize b + 1
 csize (let_in k x v b) = csize v + csize b + 1
 csize (loop_for l it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
-csize (destructure p v) = csize p + csize v + 1
+csize (destructure p sp v) = csize p + csize v + 1
 csize other = 1
 
 -- `f` applied to the arguments, the first first.
@@ -141,11 +142,11 @@ decl_all mk (x ∷ xs) = seq (mk x) (decl_all mk xs)
 -- One declaration of `local` or `global` (`mk`): a name, or a name and its value.
 abbrev pub decl1 : (Expr → Core) → (List ℕ → Core) → Expr → Core
 decl1 d mk (e_sym x) = mk x
-decl1 d mk (e_app (e_app (e_head h _) (e_sym x)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x (d v))) bad
-decl1 d mk (e_app (e_app (e_named t) (e_sym x)) v) =
-  seq (mk x) (assign x (capply (head Call) (ref (op_of t) ∷ ref x ∷ d v ∷ [])))
-decl1 d mk (e_app (e_app (e_head h _) l) v) =
-  cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all mk (pnames (d l))) (destructure (d l) (d v))) bad
+decl1 d mk (e_app (e_app (e_head h sp) (e_sym x)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x sp (d v))) bad
+decl1 d mk (e_app (e_app (e_named t sp) (e_sym x)) v) =
+  seq (mk x) (assign x sp (capply (head Call) (ref (op_of t) ∷ ref x ∷ d v ∷ [])))
+decl1 d mk (e_app (e_app (e_head h sp) l) v) =
+  cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all mk (pnames (d l))) (destructure (d l) sp (d v))) bad
 decl1 d mk other = bad
 
 abbrev pub decls : (Expr → Core) → (List ℕ → Core) → List Expr → Core
@@ -186,11 +187,16 @@ spec_pat d (e_app (e_app (e_head h _) (e_sym x)) it) = none
 spec_pat d (e_app (e_app (e_head h _) l) it) = cond (pat (d l)) (some (d l)) none
 spec_pat d other = none
 
+-- A spec's span: its `=` node's (a loop's variables never warn, so only for completeness).
+abbrev pub spec_span : Expr → Span
+spec_span (e_app (e_app (e_head h sp) l) it) = sp
+spec_span other = record { start = 0; stop = 0 }
+
 -- A spec's variable taking the element: its own local; with `outer`, an enclosing scope's; a pattern's
 -- names, each its own local, destructuring it.
 abbrev pub takes_of : (Expr → Core) → Expr → Core → Core
 takes_of d sp rest = cond (spec_outer sp) (seq (next_outer (spec_var sp)) rest) (elim (spec_pat d sp) [
-  | some p ↦ seq (decl_all decl_local (pnames p)) (seq (destructure p the_elem) rest)
+  | some p ↦ seq (decl_all decl_local (pnames p)) (seq (destructure p (spec_span sp) the_elem) rest)
   | none ↦ takes (spec_var sp) rest
 ])
 
@@ -227,10 +233,10 @@ let_of d args = bad
 
 -- `x = v`; a pattern of names is destructured; with any other left side, `=` stays a head over its
 -- arguments.
-abbrev pub eq_of : (Expr → Core) → Head → List Expr → Core
-eq_of d h (e_sym x ∷ v ∷ []) = assign x (d v)
-eq_of d h (l ∷ v ∷ []) = cond (pat (d l)) (destructure (d l) (d v)) (generic d h (l ∷ v ∷ []))
-eq_of d h args = generic d h args
+abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
+eq_of d h sp (e_sym x ∷ v ∷ []) = assign x sp (d v)
+eq_of d h sp (l ∷ v ∷ []) = cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))
+eq_of d h sp args = generic d h args
 
 -- ---- Keyword names (#397)
 
@@ -273,9 +279,9 @@ has_dup (x ∷ xs) = mem x xs || has_dup xs
 
 -- `x = v`, a declaration, a loop, a `let`, implicit multiplication (`2c`, Julia's `*(2, c)`, #395), or any
 -- other head over its arguments.
-abbrev pub by_head : (Expr → Core) → Head → List Expr → Core
-by_head d h args =
-    cond (same_head h (HeadToken Eq)) (eq_of d h args)
+abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
+by_head d h sp args =
+    cond (same_head h (HeadToken Eq)) (eq_of d h sp args)
      (cond (same_head h (HeadToken KwLocal)) (decls d decl_local args)
       (cond (same_head h (HeadToken KwGlobal)) (decls d decl_global args)
         (cond (same_head h (HeadToken KwWhile)) (while_of d args)
@@ -290,9 +296,9 @@ by_head d h args =
 abbrev pub shape : (Expr → Core) → Expr → List Expr → Core
 shape d (e_lit l) [] = lit l
 shape d (e_sym t) [] = ref t
-shape d (e_head h _) args = by_head d h args
+shape d (e_head h sp) args = by_head d h sp args
 shape d e_kw (e_sym k ∷ rest) = capply kw (quoted k ∷ map d rest)
-shape d (e_named t) (e_sym x ∷ r ∷ []) = assign x (capply (head Call) (ref (op_of t) ∷ ref x ∷ d r ∷ []))
+shape d (e_named t sp) (e_sym x ∷ r ∷ []) = assign x sp (capply (head Call) (ref (op_of t) ∷ ref x ∷ d r ∷ []))
 shape d other args = bad
 
 -- `desugar`, with `n` levels of nesting left.

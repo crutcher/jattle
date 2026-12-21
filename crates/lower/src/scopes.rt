@@ -2,7 +2,7 @@
 //! as Julia 1.14's JuliaLowering decides in a file, outside functions (#366).
 
 use crate::{Core, Kind};
-use ast::Lit;
+use ast::{Lit, Span};
 use core::marker::Model;
 use lexer::scan::same;
 use syntax::parser::same_head;
@@ -67,7 +67,8 @@ impl Model for Error {
 #[derive(Drop)]
 pub struct State {
     pub names: Vec<Vec<u8>>,
-    pub warns: Vec<Vec<u8>>,
+    /// Each warning's name, and where the name is first assigned in its block (#360).
+    pub warns: Vec<(Vec<u8>, Option<Span>)>,
     pub err: Option<Error>,
 }
 
@@ -241,7 +242,7 @@ fn direct(c: &Core) -> Direct
 {
     match c {
         Core::App(p) => join(direct(&p.0), direct(&p.1)),
-        Core::Assign(x, v) => {
+        Core::Assign(x, _, v) => {
             let mine = Direct { assigned: one(copy(x)), decls: Vec::new() };
             join(mine, direct(v))
         }
@@ -251,7 +252,7 @@ fn direct(c: &Core) -> Direct
         Core::Seq(p) => join(direct(&p.0), direct(&p.1)),
         Core::LetIn(_, _, p) => direct(&p.0),
         Core::LoopFor(_, p) => join(direct(&p.0), direct(&p.1)),
-        Core::Destructure(p) => {
+        Core::Destructure(p, _) => {
             let mine = Direct { assigned: crate::pnames(&p.0), decls: Vec::new() };
             join(mine, direct(&p.1))
         }
@@ -318,12 +319,50 @@ fn open_decls(ds: &[(Vec<u8>, bool)], o: &mut Opening)
     }
 }
 
+/// The first of two places, if either (`sc.first_of`).
+fn first_of(a: Option<Span>, b: Option<Span>) -> Option<Span>
+    ensures { result ≡ sc.first_of a b }
+{
+    match a {
+        Some(x) => Some(x),
+        None => b,
+    }
+}
+
+/// Where a name is first assigned in a block, nested blocks too (`sc.first_assign`, #360).
+fn first_assign(x: &[u8], c: &Core) -> Option<Span>
+    ensures { result ≡ sc.first_assign x.now c.now }
+{
+    match c {
+        Core::App(p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
+        Core::Assign(y, sp, v) => {
+            if same(x, y) {
+                Some(*sp)
+            } else {
+                first_assign(x, v)
+            }
+        }
+        Core::Destructure(p, sp) => {
+            if crate::mem(x, &crate::pnames(&p.0)) {
+                Some(*sp)
+            } else {
+                first_assign(x, &p.1)
+            }
+        }
+        Core::Seq(p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
+        Core::Scope(_, b) => first_assign(x, b),
+        Core::LetIn(_, _, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
+        Core::LoopFor(_, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
+        _ => None,
+    }
+}
+
 /// A new local for an assigned name, which warns when `ambiguous` (`sc.new_local`).
-fn new_local(ambiguous: bool, a: &[u8], o: &mut Opening)
-    ensures { o.new ≡ sc.new_local ambiguous a.now o.old }
+fn new_local(ambiguous: bool, a: &[u8], at: Option<Span>, o: &mut Opening)
+    ensures { o.new ≡ sc.new_local ambiguous a.now at o.old }
 {
     if ambiguous {
-        o.st.warns.push(copy(a));
+        o.st.warns.push((copy(a), at));
     }
     let k = o.st.names.len();
     o.binds.push((copy(a), Bound::Local(k)));
@@ -332,8 +371,8 @@ fn new_local(ambiguous: bool, a: &[u8], o: &mut Opening)
 }
 
 /// Each name the block only assigns (`sc.open_assigned`).
-fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, permeable: bool, xs: &[Vec<u8>], o: &mut Opening)
-    ensures { o.new ≡ sc.open_assigned known.now env.now top permeable xs.now o.old }
+fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, permeable: bool, body: &Core, xs: &[Vec<u8>], o: &mut Opening)
+    ensures { o.new ≡ sc.open_assigned known.now env.now top permeable body.now xs.now o.old }
 {
     for a in xs {
         match in_frame(&o.binds, a) {
@@ -343,11 +382,11 @@ fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, permeable: bool, x
                     o.binds.push((copy(a), Bound::Implicit));
                 } else {
                     match lookup(env, a) {
-                        None => new_local(permeable & has(known, a), a, o),
+                        None => new_local(permeable & has(known, a), a, first_assign(a, body), o),
                         Some(Bound::Local(_)) => {}
                         Some(_) => {
                             if top_global(env, a) {
-                                new_local(permeable, a, o);
+                                new_local(permeable, a, first_assign(a, body), o);
                             }
                         }
                     }
@@ -377,15 +416,16 @@ fn open_block(
     permeable: bool,
     def: Option<Vec<u8>>,
     d: &Direct,
+    body: &Core,
     st: State,
 ) -> (Frame, Vec<usize>, State)
-    ensures { result ≡ sc.open_block known.now env.now top permeable def d.now st }
+    ensures { result ≡ sc.open_block known.now env.now top permeable def d.now body.now st }
 {
     let ds = def_decl(def);
     let mut o = Opening { binds: Vec::new(), ids: Vec::new(), st };
     open_decls(&ds, &mut o);
     open_decls(&d.decls, &mut o);
-    open_assigned(known, env, top, permeable, &d.assigned, &mut o);
+    open_assigned(known, env, top, permeable, body, &d.assigned, &mut o);
     let Opening { binds, ids, st } = o;
     (Frame { top, binds }, ids, st)
 }
@@ -461,7 +501,7 @@ fn outers(c: &Core) -> Vec<Vec<u8>>
             out.append(&mut more);
             out
         }
-        Core::Assign(_, v) => outers(v),
+        Core::Assign(_, _, v) => outers(v),
         Core::Seq(p) => {
             let mut out = outers(&p.0);
             let mut more = outers(&p.1);
@@ -501,12 +541,12 @@ fn jl_first(c: &Core) -> Option<Error>
 {
     match c {
         Core::App(p) => jl_or_else(jl_first(&p.0), &p.1),
-        Core::Assign(_, v) => jl_first(v),
+        Core::Assign(_, _, v) => jl_first(v),
         Core::Scope(_, b) => jl_first(b),
         Core::LetIn(_, _, p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::LoopFor(_, p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::Seq(p) => jl_or_else(jl_first(&p.0), &p.1),
-        Core::Destructure(p) => {
+        Core::Destructure(p, _) => {
             if short(&p.0, &p.1) {
                 Some(Error::ShortTuple)
             } else {
@@ -534,12 +574,12 @@ fn has_invalid(c: &Core) -> bool
 {
     match c {
         Core::App(p) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::Assign(_, v) => has_invalid(v),
+        Core::Assign(_, _, v) => has_invalid(v),
         Core::Scope(_, b) => has_invalid(b),
         Core::LetIn(_, _, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::LoopFor(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Seq(p) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::Destructure(p) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::Destructure(p, _) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Invalid => true,
         _ => false,
     }
@@ -575,7 +615,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let (ra, st2) = res(known, env, h, a, st1);
             (Res::App(Box::new((rf, ra))), st2)
         }
-        Core::Assign(x, v) => {
+        Core::Assign(x, _, v) => {
             let (rv, st1) = res(known, env, h, *v, st);
             (write(env, x, rv), st1)
         }
@@ -592,7 +632,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let hard = is_hard(k);
             let d = direct(&body);
             let st0 = check_outers(env, outers(&body), st);
-            let (fr, ids, st1) = open_block(known, env, false, !hard & !h, None, &d, st0);
+            let (fr, ids, st1) = open_block(known, env, false, !hard & !h, None, &d, &body, st0);
             env.insert(0, fr);
             let (rb, st2) = res(known, env, h | hard, body, st1);
             env.remove(0);
@@ -605,7 +645,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let id = st1.names.len();
             let d = direct(&body);
             let st1b = check_outers(env, outers(&body), st1);
-            let (fr, ids, st2) = open_block(known, env, false, !hard & !h, Some(x), &d, st1b);
+            let (fr, ids, st2) = open_block(known, env, false, !hard & !h, Some(x), &d, &body, st1b);
             env.insert(0, fr);
             let (rb, st3) = res(known, env, h | hard, body, st2);
             env.remove(0);
@@ -621,7 +661,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             Some(Bound::Local(k)) => (Res::TakeSlot(k), st),
             _ => (Res::TakeGlobal(x), st),
         },
-        Core::Destructure(p) => {
+        Core::Destructure(p, _) => {
             let (pt, v) = *p;
             let (rv, st1) = res(known, env, h, v, st);
             let (rp, st2) = res(known, env, h, pt, st1);
@@ -656,7 +696,7 @@ pub fn resolve(known: &[Vec<u8>], c: Core) -> (Res, State)
     }
     let d = direct(&c);
     let mut env: Vec<Frame> = Vec::new();
-    let (fr, ids, st1) = open_block(known, &env, true, false, None, &d, st);
+    let (fr, ids, st1) = open_block(known, &env, true, false, None, &d, &c, st);
     env.insert(0, fr);
     let (r, st2) = res(known, &mut env, false, c, st1);
     (Res::Block(ids, Box::new(r)), st2)
