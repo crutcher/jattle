@@ -10,7 +10,7 @@ pub mod lines;
 use ast::to_expr;
 use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
-use eval::process::{Event, Stream};
+use eval::process::{Event, Log, Stream};
 use lower::run::{run_program_at, Ended};
 pub use lower::scopes::Error as ScopeError;
 use syntax::classes::is_error;
@@ -21,6 +21,8 @@ use syntax::validate::parse_validated;
 
 ghost { use Rattle.lower.specs.Run as rn };
 ghost { use Rattle.syntax.specs.Validate as v };
+ghost { use Rattle.base.specs.Print as pr };
+ghost { use Rattle.cli.specs.Lines as ln };
 
 /// The parser's nesting bound (`specs.depth`).
 pub const DEPTH: usize = 2000;
@@ -63,6 +65,17 @@ fn stdout_of(trace: &[Event], out: &mut Vec<u8>)
     }
 }
 
+/// What a run logged, in order (`specs.logs_of_trace`, #367).
+fn logs_of_trace(trace: &[Event], logs: &mut Vec<Log>)
+    ensures { logs.new ≡ logs.old ++ specs.logs_of_trace trace.now }
+{
+    for e in trace {
+        if let Event::Log(Log::SoftScope(x, at)) = e {
+            logs.push(Log::SoftScope(x.clone(), *at));
+        }
+    }
+}
+
 /// Statements before a syntax error that end normally end at it (`specs.settle`).
 fn settle(e: Ending) -> Ending
     ensures { result ≡ specs.settle e }
@@ -75,14 +88,16 @@ fn settle(e: Ending) -> Ending
 
 /// An `Expr` run through lowering from no globals (`specs.lowered`), appending what it writes to
 /// stdout to `out`.
-fn lowered(x: ast::Expr, out: &mut Vec<u8>, at: &mut u64) -> Ending
+fn lowered(x: ast::Expr, out: &mut Vec<u8>, at: &mut u64, logs: &mut Vec<Log>) -> Ending
     ensures { result ≡ (specs.lowered specs.fuel x).0 }
     ensures printed { out.new ≡ out.old ++ (specs.lowered specs.fuel x).1 }
     ensures at { at.new ≡ (rn.run_program_at specs.fuel x).2 }
+    ensures logs { logs.new ≡ logs.old ++ specs.logs_in (Some x) }
 {
     let (ended, p, k) = run_program_at(FUEL, x);
     *at = k;
     stdout_of(&p.trace, out);
+    logs_of_trace(&p.trace, logs);
     match ended {
         Ended::Ran(o) => Ending::Ran(o),
         Ended::LoweringError(x) => Ending::LoweringError(x),
@@ -231,6 +246,75 @@ fn starting_at(path: &[u8], line: &Option<usize>, out: &mut Vec<u8>)
         out.push(b':');
         base::print::print_int(out, *l as u64);
         out.push(10);
+    }
+}
+
+/// A log record as Julia's console logger renders it (`specs.render_log`, #367): lowering's
+/// soft-scope warning, then `└ @ FILE:LINE`.
+pub fn render_log(path: &[u8], src: &[u8], l: &Log, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.render_log path.now src.now l.now }
+{
+    match l {
+        Log::SoftScope(x, at) => {
+            out.push(226);
+            out.push(148);
+            out.push(140);
+            msg1(x, out);
+            msg2(x, out);
+            msg3(x, out);
+            out.push(10);
+            out.push(226);
+            out.push(148);
+            out.push(148);
+            base::print::append(out, b" @ ");
+            base::print::append(out, path);
+            place(src, *at, out);
+            out.push(10);
+        }
+    }
+}
+
+/// The warning's message, in three pieces (`specs.msg1`, `msg2`, `msg3`).
+fn msg1(x: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.msg1 x.now }
+{
+    base::print::append(out, b" Warning: Assignment to `");
+    base::print::append(out, x);
+    base::print::append(out, b"` in soft scope is ambiguous because a global variable by the same name exists: `");
+}
+
+fn msg2(x: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.msg2 x.now }
+{
+    base::print::append(out, x);
+    base::print::append(out, b"` will be treated as a new local. Disambiguate by using `local ");
+    base::print::append(out, x);
+}
+
+fn msg3(x: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.msg3 x.now }
+{
+    base::print::append(out, b"` to suppress this warning or `global ");
+    base::print::append(out, x);
+    base::print::append(out, b"` to assign to the existing global variable.");
+}
+
+/// `:LINE` for a place, the line of its byte; nothing for none (`specs.place_of`).
+fn place(src: &[u8], at: Option<u64>, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.place_of src.now at }
+{
+    if let Some(k) = at {
+        out.push(58);
+        base::print::print_int(out, lines::line_at(src, k as usize) as u64);
+    }
+}
+
+/// Log records, each rendered (`specs.render_logs`).
+pub fn render_logs(path: &[u8], src: &[u8], logs: &[Log], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.render_logs path.now src.now logs.now }
+{
+    for l in logs {
+        render_log(path, src, l, out);
     }
 }
 
@@ -387,15 +471,17 @@ pub fn interpret(src: &[u8], out: &mut Vec<u8>) -> Ending
     ensures printed { out.new ≡ out.old ++ (specs.interpret src.now).1 }
 {
     let mut line: Option<usize> = None;
-    interpret_line(src, out, &mut line)
+    let mut logs: Vec<Log> = Vec::new();
+    interpret_line(src, out, &mut line, &mut logs)
 }
 
 /// `interpret`, and the line of the top-level statement that stopped the run, if one did
 /// (`specs.run_line`, #360): `julia FILE`'s `in expression starting at FILE:LINE`.
-pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>) -> Ending
+pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>, logs: &mut Vec<Log>) -> Ending
     ensures { result ≡ (specs.interpret src.now).0 }
     ensures printed { out.new ≡ out.old ++ (specs.interpret src.now).1 }
     ensures line { line.new ≡ specs.run_line src.now }
+    ensures logs { logs.new ≡ logs.old ++ specs.run_logs src.now }
 {
     *line = None;
     if src.len() >= 0x1000000000000000 {
@@ -414,7 +500,7 @@ pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>) -
                     Ending::SyntaxError
                 }
                 Some(x) => {
-                    let e = settle(lowered(x, out, &mut at));
+                    let e = settle(lowered(x, out, &mut at, logs));
                     salvaged = lines::stmt_line(src, &kept, at);
                     e
                 }
@@ -433,7 +519,7 @@ pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>) -
             Ending::SyntaxError
         }
         Some(x) => {
-            let e = lowered(x, out, &mut at);
+            let e = lowered(x, out, &mut at, logs);
             *line = lines::stmt_line(src, &nodes, at);
             e
         }

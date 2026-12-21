@@ -26,7 +26,7 @@ use Rattle.ast.specs as a
 use Rattle.lower.specs.Run as rn
 use Rattle.lower.specs.Scopes as sc
 use Rattle.eval.specs.Builtins as Builtins
-from Rattle.eval.specs.Process use Process, Event, write, stdout
+from Rattle.eval.specs.Process use Process, Event, write, stdout, log, Log, soft_scope
 
 -- How a run ends: with the program's outcome, at a syntax error (or a parse with no `Expr`), or
 -- refused, for a source of 2^60 bytes or more.
@@ -49,6 +49,12 @@ abbrev pub ending_of : rn.Ended → Ending
 ending_of (rn.ran o) = ran o
 ending_of (rn.lowering_error x) = lowering_error x
 ending_of rn.ran_out = ran_out
+
+-- What a run logged, in order (#367).
+abbrev pub logs_of_trace : List Event → List Log
+logs_of_trace [] = []
+logs_of_trace (log l ∷ es) = l ∷ logs_of_trace es
+logs_of_trace (other ∷ es) = logs_of_trace es
 
 -- An `Expr` run through lowering from no globals: its ending, and what it wrote to stdout.
 abbrev pub lowered : ℕ → a.Expr → Ending × List ℕ
@@ -177,6 +183,48 @@ line_after src r = cond (has_error r.1)
 
 abbrev pub run_line : List ℕ → Option ℕ
 run_line src = cond (leb 1152921504606846976 (length src)) none (line_after src (validated src))
+
+-- ---- What a run logged (#367)
+
+-- An `Expr`'s run's log records; none for a parse with no `Expr`.
+abbrev pub logs_in : Option a.Expr → List Log
+logs_in none = []
+logs_in (some x) = logs_of_trace (Process.trace (rn.run_program_at fuel x).1)
+
+-- A source's run's log records, as `interpret` runs it: with a syntax error, those of the statements
+-- before it.
+abbrev pub logs_after : List ℕ → List Node × List Diagnostic → List Log
+logs_after src r = cond (has_error r.1)
+  (elim (before_error r.0) [ | none ↦ [] | some ns ↦ logs_in (a.to_expr src ns) ])
+  (logs_in (a.to_expr src r.0))
+
+abbrev pub run_logs : List ℕ → List Log
+run_logs src = cond (leb 1152921504606846976 (length src)) [] (logs_after src (validated src))
+
+-- A log record as Julia 1.14's console logger renders it for `julia FILE`: lowering's soft-scope
+-- warning, then `└ @ FILE:LINE`, its place's line (#360). The box corners are UTF-8.
+-- The warning's message, in three pieces.
+abbrev pub msg1 : List ℕ → List ℕ
+msg1 x = bytes " Warning: Assignment to `" ++ x ++ bytes "` in soft scope is ambiguous because a global variable by the same name exists: `"
+
+abbrev pub msg2 : List ℕ → List ℕ
+msg2 x = x ++ bytes "` will be treated as a new local. Disambiguate by using `local " ++ x
+
+abbrev pub msg3 : List ℕ → List ℕ
+msg3 x = bytes "` to suppress this warning or `global " ++ x ++ bytes "` to assign to the existing global variable."
+
+-- `:LINE` for a place, the line of its byte.
+abbrev pub place_of : List ℕ → Option ℕ → List ℕ
+place_of src (some k) = (58 ∷ []) ++ pr.print_int (Lines.line_at src k)
+place_of src none = []
+
+abbrev pub render_log : List ℕ → List ℕ → Log → List ℕ
+render_log path src (soft_scope x at) =
+  (226 ∷ 148 ∷ 140 ∷ []) ++ (msg1 x ++ (msg2 x ++ (msg3 x ++ ((10 ∷ 226 ∷ 148 ∷ 148 ∷ []) ++ (bytes " @ " ++ (path ++ (place_of src at ++ (10 ∷ []))))))))
+
+abbrev pub render_logs : List ℕ → List ℕ → List Log → List ℕ
+render_logs path src [] = []
+render_logs path src (l ∷ ls) = render_log path src l ++ render_logs path src ls
 
 -- ---- The uncaught error's report (#367)
 
