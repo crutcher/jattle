@@ -48,7 +48,7 @@ from Rattle.lower.crate.proofs.RevalLen use reval-len, set_local-len, undefine-l
 use Rattle.lower.specs.Scopes as sc
 from Rattle.lower.specs.Scopes use Res
 from Rattle.lower.specs.Lower use rspine
-from Rattle.syntax.types use tree-Head as Head, Call, Token as HeadToken, Comparison, Tuple
+from Rattle.syntax.types use tree-Head as Head, Call, Token as HeadToken, Comparison, Tuple, Ref
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwBreak, KwContinue, KwReturn, KwWhile
 from std.Logic use ◌⊎◌
 from Rattle.syntax.specs.Classes use same_head
@@ -465,6 +465,100 @@ values-sim n f c rc (x ∷ xs) ih b =
           subst (λ (q2 : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q2.0 q2.1) (sym q) sm
       | rv.starved ↦ λ e sm.
           let q : rv.values_r (rv.reval f) rc (x ∷ xs) s ≡ (rv.stopped rv.starved, (rv.reval f rc x s).1) = grind (e) in
+          subst (λ (q2 : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q2.0 q2.1) (sym q) sm
+    ] refl sim1)
+
+pub indices-stops : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (tv : Value) (k mm : ℕ) (args : List Res) (s : rv.RState) (x : Value)
+    → (rv.indices_r go c tv k mm args s).0 ≡ rv.stopped (rv.value x) → ⊥
+indices-stops go c tv k mm [] s x e = grind (e)
+indices-stops go c tv k mm (a ∷ rest) s x e =
+  elim (go (rv.at_index_r c tv k mm) a s).0 as (λ fl. (go (rv.at_index_r c tv k mm) a s).0 ≡ fl → ⊥) [
+    | rv.value v ↦ λ ev. elim (rv.indices_r go c tv (lw.sat_add k 1) mm rest (go (rv.at_index_r c tv k mm) a s).1).0 as (λ vv. (rv.indices_r go c tv (lw.sat_add k 1) mm rest (go (rv.at_index_r c tv k mm) a s).1).0 ≡ vv → ⊥) [
+        | rv.got vs ↦ λ e2. grind (e, ev, e2)
+        | rv.stopped g ↦ λ e2. indices-stops go c tv (lw.sat_add k 1) mm rest (go (rv.at_index_r c tv k mm) a s).1 x (grind (e, ev, e2))
+      ] refl
+    | other ↦ λ ev. grind (e, ev)
+  ] refl
+
+-- The indices of `x[i, ...]`, each a node in the context of its place into the value `t` (`at_index`): as
+-- `values-sim`, each index's `Tgt` being `t`'s operand, which reads its value stably.
+pub indices-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → (args : List Res) → Each (λ i. (t : LOperand) (tv : Value) (k mm : ℕ) → NodeSim n f (lw.at_index c t k mm) (rv.at_index_r rc tv k mm) i) args
+    → (t : LOperand) (tv : Value) (k mm : ℕ) (b : lw.Build)
+    → Extends b (lw.indices (lw.cmp n) c t k mm args b).1
+      × ((post : List Item) (lin : Linear) (m : Machine) (s : rv.RState)
+         → Linear.items lin ≡ lw.Build.items (lw.indices (lw.cmp n) c t k mm args b).1 ++ post → numbered lin ≡ true
+         → Agree m s
+         → count (lw.Build.items (lw.indices (lw.cmp n) c t k mm args b).1) ≤ length (Frame.values (Machine.frame m))
+         → Room c (lw.indices (lw.cmp n) c t k mm args b).1 m s
+         → InRange (lw.indices (lw.cmp n) c t k mm args b).1 lin
+         → Stable lin t (count (lw.Build.items b) + 1 - 1) m tv
+         → VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.indices (lw.cmp n) c t k mm args b).1) + 1)
+             (lw.indices (lw.cmp n) c t k mm args b).0 m (rv.indices_r (rv.reval f) rc tv k mm args s).0 (rv.indices_r (rv.reval f) rc tv k mm args s).1)
+indices-sim n f c rc [] ih t tv k mm b =
+  (([], grind (append-nil), λ lt. grind, λ lt. grind), λ post lin m s is h same room rm lab st. (0, m, refl, tt, same, λ i lt. refl, refl, refl))
+indices-sim n f c rc (x ∷ xs) ih t tv k mm b =
+  let r = lw.cmp n (lw.at_index c t k mm) x b in
+  let rs = lw.indices (lw.cmp n) c t (lw.sat_add k 1) mm xs r.1 in
+  let head = ih.0 t tv k mm b in
+  let tail = indices-sim n f c rc xs ih.1 t tv (lw.sat_add k 1) mm r.1 in
+  let ext1 = head.0 in
+  let ext2 = tail.0 in
+  let ext : Extends b (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 = (ext1.0 ++ ext2.0, grind (ext1.1, ext2.1, append_assoc), λ lt. let h1 = ext2.2 (grind (lt)) in let h0 = ext1.2 (grind (lt, h1)) in grind (lt, h0, h1), λ lt. let h1 = ext2.3 (grind (lt)) in let h0 = ext1.3 (grind (lt, h1)) in grind (lt, h0, h1)) in
+  (ext, λ post lin m s is h same room rm lab st.
+    let is1 : Linear.items lin ≡ lw.Build.items r.1 ++ (ext2.0 ++ post) = grind (is, ext2.1, append_assoc) in
+    let room1 : count (lw.Build.items r.1) ≤ length (Frame.values (Machine.frame m)) =
+      grind (room, ext2.1, count-append (lw.Build.items r.1) ext2.0) in
+    let sim1 = head.1 (ext2.0 ++ post) lin m s is1 h same room1 (room-at c r.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 m m s s rm ext2.3 refl refl)
+      (in-range-at r.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 lin lab ext2.2) ((tv, refl, st), refl, refl) in
+    elim (rv.reval f (rv.at_index_r rc tv k mm) x s).0 as (λ fl. (rv.reval f (rv.at_index_r rc tv k mm) x s).0 ≡ fl → Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items r.1) + 1) r.0 m fl (rv.reval f (rv.at_index_r rc tv k mm) x s).1 → VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m (rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s).0 (rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s).1) [
+      | rv.value v ↦ λ e sm.
+          let m1 = sm.1 in
+          let s1 = (rv.reval f (rv.at_index_r rc tv k mm) x s).1 in
+          let le12 : count (lw.Build.items r.1) + 1 - 1 ≤ count (lw.Build.items rs.1) + 1 - 1 = grind (ext2.1, count-append (lw.Build.items r.1) ext2.0) in
+          let le01 : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items r.1) + 1 - 1 = grind (ext1.1, count-append (lw.Build.items b) ext1.0) in
+          let room2 : count (lw.Build.items rs.1) ≤ length (Frame.values (Machine.frame m1)) = grind (room, sm.6) in
+          let t = tail.1 post lin m1 s1 is h sm.4 room2 (room-at c rs.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 m m1 s s1 rm (λ lt. grind) sm.7 (reval-len f (rv.at_index_r rc tv k mm) x s))
+            (in-range-at rs.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 lin lab (λ lt. grind))
+            (stable-later lin t (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items r.1) + 1 - 1) m m1 tv st le01 sm.5) in
+          let vs-is : rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s ≡ (rv.cons_vals v (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).0, (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1) =
+            grind (e) in
+          subst (λ (q : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q.0 q.1) (sym vs-is) (
+          elim (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).0 as (λ vv. (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).0 ≡ vv
+              → VSim lin (lw.Ctx.loops c) (count (lw.Build.items r.1) + 1) (count (lw.Build.items rs.1) + 1) rs.0 m1 vv (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1
+              → VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m (rv.cons_vals v vv) (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1) [
+            | rv.got vs ↦ λ e2 t2.
+                let w : walk (renumber lin) (sm.0 + t2.0) (count (lw.Build.items b) + 1) m ≡ at (count (lw.Build.items rs.1) + 1) t2.1 =
+                  walk-append (renumber lin) sm.0 t2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) t2.0) sm.2 ∙ t2.2 in
+                let st : Stable lin r.0 (count (lw.Build.items rs.1) + 1 - 1) t2.1 v = λ m3 kept3. sm.3 m3 (keeps-trans (count (lw.Build.items r.1) + 1 - 1) (count (lw.Build.items rs.1) + 1 - 1) m1 t2.1 m3 le12 t2.5 kept3) in
+                (sm.0 + t2.0, t2.1, w, (st, t2.3), t2.4, keeps-trans (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items r.1) + 1 - 1) m m1 t2.1 le01 sm.5 t2.5, t2.6 ∙ sm.6, t2.7 ∙ sm.7)
+            | rv.stopped fl2 ↦ λ e2 t2. elim fl2 as (λ g. fl2 ≡ g → VSim lin (lw.Ctx.loops c) (count (lw.Build.items r.1) + 1) (count (lw.Build.items rs.1) + 1) rs.0 m1 (rv.stopped g) (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1
+                  → VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m (rv.stopped g) (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1) [
+                | rv.threw y ↦ λ eg t3. sim-then lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items r.1) + 1) (count (lw.Build.items rs.1) + 1)
+                    (l_literal nothing) m m1 sm.0 (rv.threw y) (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1 le01 sm.2 sm.5 sm.6 sm.7 t3
+                | rv.broke ↦ λ eg t3. sim-then lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items r.1) + 1) (count (lw.Build.items rs.1) + 1)
+                    (l_literal nothing) m m1 sm.0 rv.broke (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1 le01 sm.2 sm.5 sm.6 sm.7 t3
+                | rv.continued ↦ λ eg t3. sim-then lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items r.1) + 1) (count (lw.Build.items rs.1) + 1)
+                    (l_literal nothing) m m1 sm.0 rv.continued (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1 le01 sm.2 sm.5 sm.6 sm.7 t3
+                | rv.returned u ↦ λ eg t3. sim-then lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items r.1) + 1) (count (lw.Build.items rs.1) + 1)
+                    (l_literal nothing) m m1 sm.0 (rv.returned u) (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1 le01 sm.2 sm.5 sm.6 sm.7 t3
+                | rv.value x ↦ λ eg t3. absurd (indices-stops (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1 x (e2 ∙ ap rv.stopped eg))
+                | rv.starved ↦ λ eg t3. tt
+              ] refl t2
+          ] refl t)
+      | rv.threw y ↦ λ e sm.
+          let q : rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s ≡ (rv.stopped (rv.threw y), (rv.reval f (rv.at_index_r rc tv k mm) x s).1) = grind (e) in
+          subst (λ (q2 : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q2.0 q2.1) (sym q) sm
+      | rv.broke ↦ λ e sm.
+          let q : rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s ≡ (rv.stopped rv.broke, (rv.reval f (rv.at_index_r rc tv k mm) x s).1) = grind (e) in
+          subst (λ (q2 : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q2.0 q2.1) (sym q) sm
+      | rv.continued ↦ λ e sm.
+          let q : rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s ≡ (rv.stopped rv.continued, (rv.reval f (rv.at_index_r rc tv k mm) x s).1) = grind (e) in
+          subst (λ (q2 : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q2.0 q2.1) (sym q) sm
+      | rv.returned u ↦ λ e sm.
+          let q : rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s ≡ (rv.stopped (rv.returned u), (rv.reval f (rv.at_index_r rc tv k mm) x s).1) = grind (e) in
+          subst (λ (q2 : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q2.0 q2.1) (sym q) sm
+      | rv.starved ↦ λ e sm.
+          let q : rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s ≡ (rv.stopped rv.starved, (rv.reval f (rv.at_index_r rc tv k mm) x s).1) = grind (e) in
           subst (λ (q2 : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q2.0 q2.1) (sym q) sm
     ] refl sim1)
 
@@ -2233,3 +2327,92 @@ global-any-node n f c rc x = λ b.
             ] refl
         ] refl
   ] refl
+
+-- ---- Indexing
+
+-- `x[i, ...]`, as `ref_node` lowers it: `x`'s code, then the indices' (each in its place into `x`'s
+-- value, `indices-sim`), then `Base.getindex` of them all; walked, what `ref_r` does.
+pub ref-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a x : Res) (is : List Res)
+    → rspine (sc.r_app g a) ≡ (sc.r_head Ref, x ∷ is) → NodeSim n f c rc x
+    → Each (λ i. (t : LOperand) (tv : Value) (k mm : ℕ) → NodeSim n f (lw.at_index c t k mm) (rv.at_index_r rc tv k mm) i) is
+    → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
+ref-node n f c rc g a x is sp ihx ihi = λ b.
+  let rx = lw.cmp n c x b in
+  let rs = lw.indices (lw.cmp n) c rx.0 1 (length is) is rx.1 in
+  let callst = l_call (l_global base (bytes "getindex") ∷ rx.0 ∷ rs.0) in
+  let em = lw.emit callst rs.1 in
+  let ec : lw.cmp (suc n) c (sc.r_app g a) b ≡ em = grind (sp) in
+  let cx = ihx b in
+  let ci = (indices-sim n f c rc is ihi rx.0 nothing 1 (length is) rx.1).0 in
+  let it = item (lw.Build.temps rs.1) callst in
+  let items-em : lw.Build.items em.1 ≡ lw.Build.items rs.1 ++ (it ∷ []) = refl in
+  let ext : Extends b em.1 = (cx.0.0 ++ (ci.0 ++ (it ∷ [])), grind (items-em, ci.1, cx.0.1, append_assoc),
+      λ lt. let h1 = ci.2 (grind (lt)) in let h0 = cx.0.2 (grind (lt, h1)) in grind (lt, h0, h1),
+      λ lt. let h1 = ci.3 (grind (lt)) in let h0 = cx.0.3 (grind (lt, h1)) in grind (lt, h0, h1)) in
+  (grind (ec, ext), λ post lin m s is2 h agree room rm lab tg.
+    let lp = lw.Ctx.loops c in
+    let rm' : Room c em.1 m s = grind (rm, ec) in
+    let lab' : InRange em.1 lin = grind (lab, ec) in
+    let xs = lw.Build.items rs.1 in
+    let t = lw.Build.temps rs.1 in
+    let J = count (lw.Build.items b) + 1 in
+    let cX = count (lw.Build.items rx.1) in
+    let cS = count xs in
+    let shape : Linear.items lin ≡ xs ++ (it ∷ post) = grind (is2, ec, items-em, append_assoc) in
+    let is-x : Linear.items lin ≡ lw.Build.items rx.1 ++ (ci.0 ++ (it ∷ post)) = grind (shape, ci.1, append_assoc) in
+    let c-em : count (lw.Build.items em.1) ≡ cS + 1 = grind (items-em, count-append xs (it ∷ [])) in
+    let le-xs : cX ≤ cS = grind (ci.1, count-append (lw.Build.items rx.1) ci.0) in
+    let le0 : J - 1 ≤ cX + 1 - 1 = grind (cx.0.1, count-append (lw.Build.items b) cx.0.0) in
+    let xi : lw.Build.extra rx.1 ≤ lw.Build.extra rs.1 = ci.3 (grind (rm'.2)) in
+    let li : lw.Build.labels rx.1 ≤ lw.Build.labels rs.1 = ci.2 (grind (lab'.0, lab'.1)) in
+    let sx = cx.1 (ci.0 ++ (it ∷ post)) lin m s is-x h agree (grind (room, ec, c-em, le-xs))
+      (room-at c rx.1 em.1 m m s s rm' (λ lt. xi) refl refl) (in-range-at rx.1 em.1 lin lab' (λ lt. li)) tg in
+    let RX = rv.reval f rc x s in
+    let REF : rv.Flow → rv.Flow × rv.RState = λ fl. elim fl [
+        | rv.value tv ↦ rv.call_vals (bytes "getindex")
+            (rv.cons_vals tv (rv.indices_r (rv.reval f) rc tv 1 (length is) is RX.1).0, (rv.indices_r (rv.reval f) rc tv 1 (length is) is RX.1).1)
+        | other ↦ (other, RX.1)
+      ] in
+    let core : Sim lin lp J (cS + 2) (l_temp t) m (REF RX.0).0 (REF RX.0).1 =
+      elim RX.0 as (λ fl. RX.0 ≡ fl → Sim lin lp J (cX + 1) rx.0 m fl RX.1 → Sim lin lp J (cS + 2) (l_temp t) m (REF fl).0 (REF fl).1) [
+        | rv.value tv ↦ λ e sm.
+            let m1 = sm.1 in
+            let s1 = RX.1 in
+            let II = rv.indices_r (rv.reval f) rc tv 1 (length is) is s1 in
+            let vi = (indices-sim n f c rc is ihi rx.0 tv 1 (length is) rx.1).1 (it ∷ post) lin m1 s1 shape h sm.4 (grind (room, ec, c-em, sm.6))
+              (room-at c rs.1 em.1 m m1 s s1 rm' (λ lt. grind) sm.7 (reval-len f rc x s)) (in-range-at rs.1 em.1 lin lab' (λ lt. grind)) sm.3 in
+            elim II.0 as (λ vv. II.0 ≡ vv → VSim lin lp (cX + 1) (cS + 1) rs.0 m1 vv II.1
+                → Sim lin lp J (cS + 2) (l_temp t) m (rv.call_vals (bytes "getindex") (rv.cons_vals tv vv, II.1)).0
+                    (rv.call_vals (bytes "getindex") (rv.cons_vals tv vv, II.1)).1) [
+              | rv.got vs ↦ λ e2 w1.
+                  let all : AllStable lin (rx.0 ∷ rs.0) (tv ∷ vs) (cS + 1 - 1) w1.1 =
+                    (stable-later lin rx.0 (cX + 1 - 1) (cS + 1 - 1) m1 w1.1 tv sm.3 (grind (le-xs)) w1.5, w1.3) in
+                  let room2 : cS < length (Frame.values (Machine.frame w1.1)) = grind (room, ec, c-em, sm.6, w1.6) in
+                  let cst = call-step lin lp base xs post t (bytes "getindex") (rx.0 ∷ rs.0) (tv ∷ vs) w1.1 II.1 tt shape h all w1.4 room2 in
+                  sim-then lin lp J (cX + 1) (cS + 2) (l_temp t) m m1 sm.0 _ _ le0 sm.2 sm.5 sm.6 sm.7
+                    (sim-then lin lp (cX + 1) (cS + 1) (cS + 2) (l_temp t) m1 w1.1 w1.0 _ _ (grind (le-xs)) w1.2 w1.5 w1.6 w1.7 cst)
+              | rv.stopped fl ↦ λ e2 w1. elim fl as (λ gg. fl ≡ gg → VSim lin lp (cX + 1) (cS + 1) rs.0 m1 (rv.stopped gg) II.1
+                    → Sim lin lp J (cS + 2) (l_temp t) m (rv.call_vals (bytes "getindex") (rv.cons_vals tv (rv.stopped gg), II.1)).0
+                        (rv.call_vals (bytes "getindex") (rv.cons_vals tv (rv.stopped gg), II.1)).1) [
+                  | rv.threw y ↦ λ eg w2. sim-then lin lp J (cX + 1) (cS + 2) (l_temp t) m m1 sm.0 (rv.threw y) II.1 le0 sm.2 sm.5 sm.6 sm.7 w2
+                  | rv.value z ↦ λ eg w2. absurd (indices-stops (rv.reval f) rc tv 1 (length is) is s1 z (e2 ∙ ap rv.stopped eg))
+                  | rv.broke ↦ λ eg w2. sim-then lin lp J (cX + 1) (cS + 2) (l_temp t) m m1 sm.0 rv.broke II.1 le0 sm.2 sm.5 sm.6 sm.7 w2
+                  | rv.continued ↦ λ eg w2. sim-then lin lp J (cX + 1) (cS + 2) (l_temp t) m m1 sm.0 rv.continued II.1 le0 sm.2 sm.5 sm.6 sm.7 w2
+                  | rv.returned u ↦ λ eg w2. sim-then lin lp J (cX + 1) (cS + 2) (l_temp t) m m1 sm.0 (rv.returned u) II.1 le0 sm.2 sm.5 sm.6 sm.7 w2
+                  | rv.starved ↦ λ eg w2. tt
+                ] refl w1
+            ] refl vi
+        | rv.threw y ↦ λ e sm. sm
+        | rv.broke ↦ λ e sm. sm
+        | rv.continued ↦ λ e sm. sm
+        | rv.returned u ↦ λ e sm. sm
+        | rv.starved ↦ λ e sm. tt
+      ] refl sx in
+    let er : rv.reval (suc f) rc (sc.r_app g a) s ≡ REF RX.0 = grind (sp) in
+    grind (core, ec, er, c-em))
+
+-- A bare `Ref` head: `Base.getindex` of nothing.
+pub ref-empty-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → NodeSim (suc n) (suc f) c rc (sc.r_head Ref)
+ref-empty-node n f c rc =
+  node-via n f c rc (sc.r_head Ref) (vcall (lw.cmp n) c base (bytes "getindex") []) (λ s. rv.call_vals (bytes "getindex") (rv.values_r (rv.reval f) rc [] s))
+    (λ b. refl) (λ s. refl) (vcall-sim n f c rc base (bytes "getindex") [] tt tt)
