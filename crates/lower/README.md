@@ -140,7 +140,7 @@ checks against Julia's.
 
 **The induction, `pass-refines`.**
 - **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
-- **What `Supp` leaves out:** destructuring, `for` and keyword arguments, which `reval` doesn't run yet (#436), and a chain ending in a lone operator. Shapes that both sides take for `Unsupported` are covered.
+- **What `Supp` leaves out:** destructuring and `for`, which `reval` doesn't run yet (#436), and a chain ending in a lone operator. Shapes that both sides take for `Unsupported` are covered.
 - **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
 
 **What a node's lemma says.** `Simulates c rc code run` says, for every build `b` (`SimAt`), three things:
@@ -181,6 +181,7 @@ checks against Julia's.
 | assignment | `set-slot-node`, `set-global-node` | The value's code, then the store (`assign-walks`, `assign-global-walks`). |
 | sequence, block, `let` | `seq-node`, `seq-list-sim`, `block-node`, `init-plain-node`, `init-block-node` | Parts in order; `newvars-sim` makes a block's locals undefined. |
 | call, tuple | `vcall-sim` (`call-any`, `tuple-any`) | The arguments' values (`values-sim`), then the builtin (`call-step`; `Callable`). |
+| keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the positional arguments left for later, then `Core.kwcall`'s error (`kwcall-walks`). |
 | `&&`, `||`, `if` | `diamond-sim` | One shape for all three: condition, branch, two arms into a merge slot, the slot's read (`merge-read`, `agree-past`). |
 | comparison chain | `chain-sim`, `links-sim` | Each link branches to the chain's `false` label (`LSim`). |
 | `while` | `while-sim`, `while-run` | By induction on the iterations; the body in `loop_ctx`. |
