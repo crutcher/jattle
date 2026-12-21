@@ -36,6 +36,13 @@ beyond M4's (M6 extends these).
 the crates built on base: `element_is_smaller` (an element of a tuple is smaller than the tuple, by
 `size`), which ends recursion over a tuple's elements (eval's `print_value`).
 
+[`lemmas/ReadsBack.antt`](lemmas/ReadsBack.antt), exported as `Rattle.base.specs.Lemmas.ReadsBack`
+(#322): `shortest-in-interval` (the shortest digits are inside the float's rounding interval) and
+`reads-back` (a value `num / den` inside a positive finite float's interval has `round binary64 false
+num den ≡ of_bits binary64 b`), with `near-rounds` (rounding to nearest, ties to even, of a quotient
+within half a unit) and the cases of the bits (`bits-normal`, `bits-edge` at the bottom of a binade,
+`bits-low` for the first binade and the subnormals). eval's `prints-back` builds on it.
+
 ## How it is checked
 
 - **Proofs:** `same` returns exactly `specs.identical`. Two planted bugs were refused when it was
