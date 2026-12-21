@@ -26,34 +26,71 @@ def status(issue, labels):
             return word
     return "Planned"
 
+# Each card's color says what kind of work it is. The first rule that fits decides.
+def category(row, labels):
+    code = row["milestone"].split()[0] if row["milestone"] != "None" else ""
+    title = row["title"]
+    if "bug" in labels or "upstream-julia" in labels:
+        return "Bugs"
+    if code in ("T1", "T3") or code == "M3" or "area:testing" in labels or "conformance" in labels:
+        return "Testing"
+    if code in ("T2", "T4"):
+        return "Tooling"
+    if code in ("T5", "M0") or "infra" in labels or "Horizon" in title:
+        return "Infrastructure"
+    if re.search(r"\b(Nat|BigInt|BigFloat|[Bb]ig numbers|numeric literals)\b", title):
+        return "Numbers"
+    if "area:syntax" in labels or code in ("M1", "M2") or "validate_tokens" in title:
+        return "Syntax"
+    return "Semantics"
+
 rows = []
 for issue in sorted(issues, key=lambda i: i["number"]):
     labels = [l["name"] for l in issue["labels"]]
-    rows.append({
+    row = {
         "number": issue["number"], "title": issue["title"],
         "milestone": (issue["milestone"] or {}).get("title", "None"),
         "status": status(issue, labels), "kind": "Epic" if "epic" in labels else "Task",
         "decision": "decision" in labels, "url": issue["url"],
-    })
+    }
+    row["category"] = category(row, labels)
+    rows.append(row)
 json.dump(rows, open(f"{out}/issues.json", "w"), indent=0)
 
 def order(title):
     m = re.match(r"([MST])(\d+)", title)
     return "MTS".index(m.group(1)) * 100 + int(m.group(2))
 
+# A count of tasks for each status that status() gives, under these keys. "not_started" counts the
+# Planned status alone; a milestone's older "planned" also counts the tasks that wait on a decision.
+STATUS_KEYS = (("Done", "done"), ("In progress", "in_progress"), ("In review", "in_review"),
+               ("Blocked", "blocked"), ("Needs your decision", "decision"), ("Planned", "not_started"))
+
+def by_status(tasks):
+    return {key: sum(r["status"] == word for r in tasks) for word, key in STATUS_KEYS}
+
 ms = []
+areas = []
 for m in sorted(milestones, key=lambda m: order(m["title"])):
     tasks = [r for r in rows if r["milestone"] == m["title"] and r["kind"] == "Task"]
     done = sum(r["status"] == "Done" for r in tasks)
     active = sum(r["status"] in ("In progress", "In review", "Blocked") for r in tasks)
+    code = m["title"].split()[0]
     ms.append({
-        "order": order(m["title"]), "milestone": m["title"], "code": m["title"].split()[0],
+        "order": order(m["title"]), "milestone": m["title"], "code": code,
         "name": m["title"].split(" ", 1)[1], "about": m["description"],
         "tasks": len(tasks), "done": done, "active": active, "planned": len(tasks) - done - active,
         "split": len(tasks) > 0, "track": "Tooling" if m["title"].startswith("T") else "Feature",
         "phase": "Done" if tasks and done == len(tasks) else "Active" if done or active else "Ahead",
+        **by_status(tasks),
     })
+    # The milestone's tasks by work area (each issue's category), largest first.
+    for area in sorted({r["category"] for r in tasks}, key=lambda a: (-sum(r["category"] == a for r in tasks), a)):
+        mine = [r for r in tasks if r["category"] == area]
+        areas.append({"key": f"{code}/{area}", "milestone": m["title"], "code": code, "area": area,
+                      "tasks": len(mine), **by_status(mine)})
 json.dump(ms, open(f"{out}/milestones.json", "w"), indent=0)
+json.dump(areas, open(f"{out}/areas.json", "w"), indent=0)
 
 # The graph of open work: each open issue with its progress, and the open issues it waits on (GitHub's
 # "blocked by" links). Progress is an issue's checklist if it has one; or else, for an epic, the share of
@@ -82,24 +119,6 @@ def short_name(number, title):
     head = re.sub(r"\s*\(.*?\)", "", head).split(",")[0]
     words = head.split()
     return " ".join(words[:4]) + ("…" if len(words) > 4 else "")
-
-# Each card's color says what kind of work it is. The first rule that fits decides.
-def category(row, labels):
-    code = row["milestone"].split()[0] if row["milestone"] != "None" else ""
-    title = row["title"]
-    if "bug" in labels or "upstream-julia" in labels:
-        return "Bugs"
-    if code in ("T1", "T3") or code == "M3" or "area:testing" in labels or "conformance" in labels:
-        return "Testing"
-    if code in ("T2", "T4"):
-        return "Tooling"
-    if code in ("T5", "M0") or "infra" in labels or "Horizon" in title:
-        return "Infrastructure"
-    if re.search(r"\b(Nat|BigInt|BigFloat|[Bb]ig numbers|numeric literals)\b", title):
-        return "Numbers"
-    if "area:syntax" in labels or code in ("M1", "M2") or "validate_tokens" in title:
-        return "Syntax"
-    return "Semantics"
 
 def summary(body):
     """The first paragraph of an issue's text, as plain words."""
@@ -141,7 +160,7 @@ for issue in sorted(issues, key=lambda i: i["number"]):
     graph.append({
         "number": row["number"], "short": short_name(row["number"], row["title"]), "title": row["title"],
         "summary": (next((m["about"] for m in ms if m["milestone"] == row["milestone"]), "") if row["kind"] == "Epic" and code
-                    else "") or summary(body), "category": category(row, labels), "url": row["url"], "milestone": row["milestone"], "code": code,
+                    else "") or summary(body), "category": row["category"], "url": row["url"], "milestone": row["milestone"], "code": code,
         "track": "Tooling" if code.startswith("T") else "Feature", "kind": row["kind"], "status": row["status"],
         "done": done, "total": total, "percent": round(100 * done / total) if total else 0,
         "waits_on": " ".join(str(n) for n in waits),
@@ -149,6 +168,21 @@ for issue in sorted(issues, key=lambda i: i["number"]):
 open_numbers = {g["number"] for g in graph}
 for g in graph:
     g["waits_on"] = " ".join(n for n in g["waits_on"].split() if int(n) in open_numbers)
+
+# An issue's depth is the longest chain of open "blocked by" links before it: 0 for what can start
+# now, and one more than its deepest blocker otherwise. A link that closes a loop counts for nothing.
+by_open = {g["number"]: g for g in graph}
+depths = {}
+def depth(number, visiting=frozenset()):
+    if number in depths:
+        return depths[number]
+    if number in visiting:
+        return -1
+    waits = [int(n) for n in by_open[number]["waits_on"].split()]
+    depths[number] = d = max((depth(w, visiting | {number}) + 1 for w in waits), default=0)
+    return d
+for g in graph:
+    g["depth"] = depth(g["number"])
 json.dump(graph, open(f"{out}/graph.json", "w"), indent=0)
 
 # The toolchain: how far Rattle's bootstrap has got, and how long it may take yet.
