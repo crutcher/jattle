@@ -3,6 +3,7 @@
 and Jattle's crates. Run it before proving a general lemma: the one you need may exist already.
 
     tools/lemmas.py drop ∷                     statements that mention both `drop` and `∷`
+    tools/lemmas.py drop drop                  `drop` at least twice, as `drop m (drop n l)` has it
     tools/lemmas.py 'reverse (' ++             reverse of an append
     tools/lemmas.py --name take                lemmas whose name has `take`
     tools/lemmas.py --rulesets                 the named rule sets, with what each holds
@@ -26,6 +27,7 @@ Rattle's own `proofs/` directories aren't listed, since no other crate can impor
 """
 
 import argparse
+import collections
 import json
 import os
 import pathlib
@@ -121,13 +123,16 @@ def reach(module, note):
 
 
 def score(query, name, statement, by_name):
-    """How well a declaration fits the query: None if it doesn't mention every word."""
+    """How well a declaration fits the query: None if it doesn't mention every word, as many times as
+    the query does (`drop drop` asks for two `drop`s, the shape of `drop m (drop n l)`, #515)."""
     if by_name:
         return 1.0 if all(q in name for q in query) else None
-    symbols = set(TOKEN.findall(statement)) | {name}
-    if not all(q in symbols or q in statement for q in query):
-        return None
-    exact = sum(q in symbols for q in query)
+    counts = collections.Counter(TOKEN.findall(statement) + [name])
+    wanted = collections.Counter(query)
+    for q, n in wanted.items():
+        if (counts[q] or statement.count(q)) < n:
+            return None
+    exact = sum(min(counts[q], n) for q, n in wanted.items())
     return exact + len(query) / (1 + len(statement) / 40)
 
 
