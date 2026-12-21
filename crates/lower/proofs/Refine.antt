@@ -14,7 +14,11 @@ from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base, slot
 from Rattle.ir.specs.Linear use l_slot
 from Rattle.ir.specs.Linear use l_temp, l_assign, l_to_slot, l_rhs_atom
-from Rattle.ir.specs use assign, to_slot, rhs_atom
+from Rattle.ir.specs use assign, to_slot, rhs_atom, to_global
+from Rattle.ir.specs.Linear use l_to_global
+from Rattle.eval.specs.Process use Process, find, assignable, set_globals
+use Rattle.eval.specs.Process as pr
+from std.Bool use cond
 from Rattle.eval.specs.EvalIr use put_slot
 from Rattle.base.specs use undef_var_error
 from Rattle.ir.specs.Linear use l_call
@@ -540,3 +544,131 @@ set-slot-node n f c rc k v small ih = λ b.
         | rv.starved ↦ λ e sm. tt
       ] refl sim1 in
     grind (core, ec, j2))
+
+-- ---- Globals assigned, and sequences
+
+-- An assignment of an operand to a global of Main, walked: if the binding's kind allows it, the global
+-- set and the run going on; otherwise ended with `Unsupported`, as `eval_ir`'s `store` has it.
+pub assign-global-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (x : List ℕ) (op : LOperand) (w : Value) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_assign (l_to_global main x) (l_rhs_atom op)) ∷ ys)
+    → read (renumber lin) (operand (tables lin).0 op) m ≡ ok w
+    → walk (renumber lin) 1 (count xs + 1) m
+      ≡ cond (assignable (find x (Process.globals (Machine.process m))))
+          (at (count xs + 2) (with_process (set_globals (pr.assign x w (Process.globals (Machine.process m))) (Machine.process m)) m))
+          (ended (finished (thrown unsupported)) m)
+assign-global-walks lin xs ys t x op w m is reads =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (assign (to_global main x) (rhs_atom (operand (tables lin).0 op))) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_assign (l_to_global main x) (l_rhs_atom op))) in
+  elim (assignable (find x (Process.globals (Machine.process m)))) as (λ q. assignable (find x (Process.globals (Machine.process m))) ≡ q
+      → walk (renumber lin) 1 (count xs + 1) m ≡ cond q
+          (at (count xs + 2) (with_process (set_globals (pr.assign x w (Process.globals (Machine.process m))) (Machine.process m)) m))
+          (ended (finished (thrown unsupported)) m)) [
+    | true ↦ λ e. grind (found, reads, e)
+    | false ↦ λ e. grind (found, reads, e)
+  ] refl
+
+-- An assignment to a global of Main: the value's code, then the assignment, does what `reval` does.
+-- Both decide on the same binding's kind (`Agree` makes the processes equal): the global set in both,
+-- the node's operand the value's own; or `Unsupported`.
+pub set-global-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) (v : Res) → NodeSim n f c rc v
+    → NodeSim (suc n) (suc f) c rc (sc.set_global x v)
+set-global-node n f c rc x v ih = λ b.
+  let r = lw.cmp n c v b in
+  let asg = l_assign (l_to_global main x) (l_rhs_atom r.0) in
+  let ec : lw.cmp (suc n) c (sc.set_global x v) b ≡ (r.0, lw.emit_ asg r.1) = refl in
+  let child = ih b in
+  let items-e : lw.Build.items (lw.emit_ asg r.1) ≡ lw.Build.items r.1 ++ (item (lw.Build.temps r.1) asg ∷ []) = refl in
+  let ext : Extends b (lw.emit_ asg r.1) = (child.0.0 ++ (item (lw.Build.temps r.1) asg ∷ []), grind (items-e, child.0.1, append_assoc)) in
+  (ext, λ post lin m s is h agree room.
+    let xs = lw.Build.items r.1 in
+    let t = lw.Build.temps r.1 in
+    let shape : Linear.items lin ≡ xs ++ (item t asg ∷ post) = grind (is, items-e, append_assoc) in
+    let room1 : count xs ≤ length (Frame.values (Machine.frame m)) = grind (room, items-e, count-append xs (item t asg ∷ [])) in
+    let j2 : count (lw.Build.items (lw.emit_ asg r.1)) + 1 ≡ count xs + 2 = grind (items-e, count-append xs (item t asg ∷ [])) in
+    let sim1 = child.1 (item t asg ∷ post) lin m s shape h agree room1 in
+    let RV = rv.reval f rc v s in
+    let core : Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.then_r RV (λ w s1. rv.store_global x w s1)).0
+        (rv.then_r RV (λ w s1. rv.store_global x w s1)).1 =
+      elim RV.0 as (λ fl. RV.0 ≡ fl → Sim lin (count (lw.Build.items b) + 1) (count xs + 1) r.0 m fl RV.1
+          → Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.then_r (fl, RV.1) (λ w s1. rv.store_global x w s1)).0
+              (rv.then_r (fl, RV.1) (λ w s1. rv.store_global x w s1)).1) [
+        | rv.value w ↦ λ e sm.
+            let m1 = sm.1 in
+            let s1 = RV.1 in
+            let reads : read (renumber lin) (operand (tables lin).0 r.0) m1 ≡ ok w = sm.3 m1 (λ i lt. refl) in
+            let gw = assign-global-walks lin xs post t x r.0 w m1 shape reads in
+            let pe : Machine.process m1 ≡ rv.RState.process s1 = sm.4.0 in
+            elim (assignable (find x (Process.globals (rv.RState.process s1)))) as (λ q. assignable (find x (Process.globals (rv.RState.process s1))) ≡ q
+                → Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.store_global x w s1).0 (rv.store_global x w s1).1) [
+              | true ↦ λ q.
+                  let p2 = set_globals (pr.assign x w (Process.globals (Machine.process m1))) (Machine.process m1) in
+                  let m2 = with_process p2 m1 in
+                  let wk : walk (renumber lin) (sm.0 + 1) (count (lw.Build.items b) + 1) m ≡ at (count xs + 2) m2 =
+                    walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ grind (gw, q, pe) in
+                  let stable : Stable lin r.0 (count xs + 2 - 1) m2 w = λ m3 kept. sm.3 m3 (λ i lt. grind (kept i (grind (lt)))) in
+                  let here : Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.value w)
+                      (rv.with_process (set_globals (pr.assign x w (Process.globals (rv.RState.process s1))) (rv.RState.process s1)) s1) =
+                    (sm.0 + 1, m2, wk, stable, (grind (pe), sm.4.1, sm.4.2), λ i lt. grind (sm.5 i lt), grind (sm.6)) in
+                  grind (here, q)
+              | false ↦ λ q.
+                  let wk : walk (renumber lin) (sm.0 + 1) (count (lw.Build.items b) + 1) m ≡ ended (finished (thrown unsupported)) m1 =
+                    walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ grind (gw, q, pe) in
+                  let here : Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.threw unsupported) s1 = (sm.0 + 1, m1, wk, pe) in
+                  grind (here, q)
+            ] refl
+        | rv.threw y ↦ λ e sm. sm
+        | rv.broke ↦ λ e sm. tt
+        | rv.continued ↦ λ e sm. tt
+        | rv.returned w ↦ λ e sm. tt
+        | rv.starved ↦ λ e sm. tt
+      ] refl sim1 in
+    grind (core, j2))
+
+-- A sequence: the first's code, then the second's, does what `reval` does: the second's value, or the
+-- first exception.
+pub seq-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (x y : Res) → NodeSim n f c rc x → NodeSim n f c rc y
+    → NodeSim (suc n) (suc f) c rc (sc.r_seq x y)
+seq-node n f c rc x y ihx ihy = λ b.
+  let rx = lw.cmp n c x b in
+  let ry = lw.cmp n c y rx.1 in
+  let ec : lw.cmp (suc n) c (sc.r_seq x y) b ≡ ry = refl in
+  let cx = ihx b in
+  let cy = ihy rx.1 in
+  let ext : Extends b ry.1 = (cx.0.0 ++ cy.0.0, grind (cx.0.1, cy.0.1, append_assoc)) in
+  (ext, λ post lin m s is h agree room.
+    let shape-x : Linear.items lin ≡ lw.Build.items rx.1 ++ (cy.0.0 ++ post) = grind (is, cy.0.1, append_assoc) in
+    let room-x : count (lw.Build.items rx.1) ≤ length (Frame.values (Machine.frame m)) =
+      grind (room, cy.0.1, count-append (lw.Build.items rx.1) cy.0.0) in
+    let le : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items rx.1) + 1 - 1 =
+      grind (cx.0.1, count-append (lw.Build.items b) cx.0.0) in
+    let sx = cx.1 (cy.0.0 ++ post) lin m s shape-x h agree room-x in
+    let RX = rv.reval f rc x s in
+    elim RX.0 as (λ fl. RX.0 ≡ fl → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rx.1) + 1) rx.0 m fl RX.1
+        → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m
+            (rv.then_r (fl, RX.1) (λ w s1. rv.reval f rc y s1)).0 (rv.then_r (fl, RX.1) (λ w s1. rv.reval f rc y s1)).1) [
+      | rv.value w ↦ λ e sm.
+          let m1 = sm.1 in
+          let sy = cy.1 post lin m1 RX.1 is h sm.4 (grind (room, sm.6)) in
+          let RY = rv.reval f rc y RX.1 in
+          elim RY.0 as (λ g. RY.0 ≡ g → Sim lin (count (lw.Build.items rx.1) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m1 g RY.1
+              → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m g RY.1) [
+            | rv.value u ↦ λ e2 sm2.
+                (sm.0 + sm2.0, sm2.1,
+                 walk-append (renumber lin) sm.0 sm2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm2.0) sm.2 ∙ sm2.2,
+                 sm2.3, sm2.4, keeps-trans (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items rx.1) + 1 - 1) m m1 sm2.1 le sm.5 sm2.5,
+                 sm2.6 ∙ sm.6)
+            | rv.threw z ↦ λ e2 sm2.
+                (sm.0 + sm2.0, sm2.1,
+                 walk-append (renumber lin) sm.0 sm2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm2.0) sm.2 ∙ sm2.2,
+                 sm2.3)
+            | rv.broke ↦ λ e2 sm2. tt
+            | rv.continued ↦ λ e2 sm2. tt
+            | rv.returned u ↦ λ e2 sm2. tt
+            | rv.starved ↦ λ e2 sm2. tt
+          ] refl sy
+      | rv.threw z ↦ λ e sm. sm
+      | rv.broke ↦ λ e sm. tt
+      | rv.continued ↦ λ e sm. tt
+      | rv.returned u ↦ λ e sm. tt
+      | rv.starved ↦ λ e sm. tt
+    ] refl sx)
