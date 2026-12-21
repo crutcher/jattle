@@ -1,0 +1,15 @@
+# types: proof ledger
+
+What `types` claims, and how each claim stands (#369; the format is `tools/proof_ledger.py`'s).
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `types.same_list` | `same_list` is `specs.same_list` | proved: `same_list` | |
+| `types.same_node` | `same_node` is `specs.same_node` | proved: `same_node` | `types.same_list` |
+| `types.same_node-eq` | `specs.same_node a b ≡ true` gives `a ≡ b` | proved: `same_node-eq` | |
+| `types.find` | `find` is `specs.find`: the first node of the store that is the same | proved: `find` | `types.same_node` |
+| `types.intern` | `intern` is `specs.intern`, and keeps a distinct store distinct | proved: `intern` | `types.find`, `types.distinct-snoc` |
+| `types.distinct-snoc` | a node the store doesn't hold, added, leaves it distinct | proved: `distinct-snoc` | `types.same_node-eq` |
+| `types.builtins` | `builtins` is `specs.builtins`, the generated declarations | proved: `builtins` | |
+| `types.builtins-julia` | the builtin declarations are Julia 1.14's (names, supertypes, flags, sizes) | checked: `builtin_declarations`, and by `tools/builtin_types.jl`, which reads them from Julia | |
+| `types.nominal_le` | `nominal_le` is `specs.nominal_le`: `b` is `a` or among its supertypes | proved: `nominal_le` | |
