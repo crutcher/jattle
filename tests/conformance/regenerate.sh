@@ -42,3 +42,8 @@ for source in run/*.jl; do
   { echo "$status"; [ -z "$warnings" ] || echo "$warnings"; cat "$out"; } > "${source%.jl}.out"
   rm -f "$out" "$err"
 done
+
+# Programs Jattle must refuse (unsupported/README.md): each must be valid Julia, run without error.
+for source in unsupported/*.jl; do
+  julia --startup-file=no "$source" > /dev/null 2>&1 || { echo "error: Julia doesn't run $source" >&2; exit 1; }
+done
