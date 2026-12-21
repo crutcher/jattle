@@ -119,17 +119,20 @@ passes relate `reval` to the tree evaluator. It makes each of `lower`'s choices,
 - `end` and `begin` in an index are the indexed value's `lastindex` and `firstindex`;
 - what `lower` leaves `unreachable` throws `Unsupported`.
 
-A node ends as a `Flow`: a value, an exception, `break`, `continue`, `return`, or out of fuel. Keyword
-calls, `for` and destructuring aren't in it yet; they throw `Unsupported`.
+A node ends as a `Flow`: a value, an exception, `break`, `continue`, `return`, or out of fuel.
+Destructuring isn't in it yet; it throws `Unsupported`.
 
 Its executable twin, `reval::reval` (`src/reval.rt`, #434), is proved equal to the spec. The property
 `reval_agrees_with_lowered_code` difftests the spec itself: on 3000 generated programs, `reval` of the
 resolved tree gives what `eval_ir` gives on the lowered code (the outcome, the globals and every event).
-It skips a run out of fuel on either side, and `reval`'s `Unsupported` (its forms not yet in it: `for`
-and destructuring, #436). Keyword calls are in it (`prep_r`, `args_r`, `kw_r`: Julia's first pass, the
+It skips a run out of fuel on either side, and `reval`'s `Unsupported` (destructuring, not yet in it:
+#436). Keyword calls are in it (`prep_r`, `args_r`, `kw_r`: Julia's first pass, the
 keyword values and their tuple, the positional arguments, then `kw_error`, in `kw_node`'s order);
 `reval_runs_keyword_calls` compares it with the lowered code on the programs `lowers_keyword_calls`
-checks against Julia's.
+checks against Julia's. `for` is in it (`for_r`, `iter_r`: the iterable, `iterate` of it, then while its
+result isn't `nothing`, the element and state by `getfield`, the body with the element in `RCtx.elem`,
+and `iterate` of the iterable and the state; a later spec's `break` ends the outer loops too, in
+`for_node`'s order); `reval_runs_for_loops` does the same for `lowers_for`'s programs without patterns.
 
 ### The refinement theorem (`proofs/Refine.antt`, #336)
 
@@ -140,7 +143,7 @@ checks against Julia's.
 
 **The induction, `pass-refines`.**
 - **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
-- **What `Supp` leaves out:** destructuring and `for`, which `reval` doesn't run yet (#436), and a chain ending in a lone operator. Shapes that both sides take for `Unsupported` are covered.
+- **What `Supp` leaves out:** destructuring, which `reval` doesn't run yet, and `for`, whose node lemma is next (#436); and a chain ending in a lone operator. Shapes that both sides take for `Unsupported` are covered.
 - **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
 
 **What a node's lemma says.** `Simulates c rc code run` says, for every build `b` (`SimAt`), three things:
