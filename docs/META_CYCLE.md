@@ -51,9 +51,10 @@ decision that is the maintainer's.
 2. Read the latest comment on #39, the current state.
 3. Go to `Decisions`.
 
-The tracker (https://claude.ai/artifact/533mgg18Kk1yuMFNYikVYM) shows the open work by dependency.
-The schedule project (https://github.com/users/crutcher/projects/4, read with `tools/schedule.py
-list`) holds the order to take it in.
+The tracker (https://claude.ai/artifact/533mgg18Kk1yuMFNYikVYM) shows the open work by iteration
+(its Schedule view) or by dependency (its Dependencies view). The schedule project
+(https://github.com/users/crutcher/projects/4, read with `tools/schedule.py list`) holds the order
+to take it in, and the two-week iteration that order puts each issue in.
 
 ### Decisions: before every cycle
 
@@ -68,11 +69,16 @@ list`) holds the order to take it in.
 
 ### Pick: choose the next item
 
-- Take the highest-ranked open item whose blockers are closed, under the work in progress:
-  `tools/schedule.py list` prints the open issues in schedule order, first to last. The order is the
-  "Jattle schedule" project (https://github.com/users/crutcher/projects/4), which the maintainer
-  reshuffles by dragging; it is separate from the "blocked by" links, which still say what can start
-  (the tracker's leftmost column, "Can start now").
+- Take the current iteration's highest-ranked open item whose blockers are closed, under the work in
+  progress: `tools/schedule.py list` prints the open issues in schedule order, first to last, each
+  with its iteration. The order is the "Jattle schedule" project
+  (https://github.com/users/crutcher/projects/4), which the maintainer reshuffles by dragging; it is
+  separate from the "blocked by" links, which still say what can start (the tracker's Dependencies
+  view, leftmost column, "Can start now"). If nothing in the current iteration can start, take the
+  next iteration's highest-ranked item that can.
+- The iterations are derived from the order (`schedule.py sync`). An issue ranked above an issue it
+  waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's
+  Schedule view draws its arrow in red. Its blocker still goes first.
 - Label it `status:in-progress`.
 - Keep the budget about 40:60 between tooling and features: harnesses, fuzzers, matchers, lemma
   libraries and proof tools on one side, Julia's surface on the other.
@@ -189,7 +195,7 @@ Post a summary on #39. Run a parsimony scan with it (below).
 
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
-| Tracker refresh | every merge, at least every few | inline: `tools/schedule.py sync` (Rank follows the maintainer's drags), `tools/dashboard_data.py`, then the upload; see the dashboard's notes | the datasets' `updated.at` |
+| Tracker refresh | every merge, at least every few | inline: `tools/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony scan: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) | every few merges, and at layer and milestone boundaries | a read-only background agent, which reports only its conclusions | `parsimony` issues; #39 |

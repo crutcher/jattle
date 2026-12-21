@@ -37,8 +37,8 @@ says what each is for and when an agent reaches for it. Their own tests run with
 
 | Tool | What it is for |
 |---|---|
-| `dashboard_data.py` | Writes the progress tracker's data (issues, milestones and their work areas, the graph of open work, each open issue's schedule rank) from GitHub and the local build, for the tracker artifact. |
-| `schedule.py` | The schedule order of the open issues: a rough plan of what comes next, kept in the GitHub project "Jattle schedule" (https://github.com/users/crutcher/projects/4), separate from the "blocked by" links. The maintainer reorders it by dragging items in the project. `list` prints the open issues in that order (rank, number, title, iteration), `json` gives the same as JSON, `add N` puts a newly filed issue last, `move N --after M` (or `--first`) moves one, and `sync` renumbers the Rank field to follow a drag. |
+| `dashboard_data.py` | Writes the progress tracker's data (issues, milestones and their work areas, the graph of open work, each open issue's schedule rank and iteration, and the iterations themselves in `iterations.json`) from GitHub and the local build, for the tracker artifact. |
+| `schedule.py` | The schedule order of the open issues: a rough plan of what comes next, kept in the GitHub project "Jattle schedule" (https://github.com/users/crutcher/projects/4), separate from the "blocked by" links. The maintainer reorders it by dragging items in the project. `list` prints the open issues in that order (rank, number, title, iteration), `json` gives the same as JSON, `add N` puts a newly filed issue last, `move N --after M` (or `--first`) moves one, and `sync` renumbers the Rank field to follow a drag. `sync` (and `add` and `move`) also derive each open issue's two-week Iteration from the order: tasks are walked in order, and each takes the earliest iteration that has room (`--per-iteration N`, 8 by default) and is later than the iterations of its open blockers; an epic takes no room and goes in the iteration of its milestone's last open task, or with none, the first one after its blockers. It adds iterations to the field when the issues need more. |
 
 ## Pitfalls
 
@@ -49,9 +49,19 @@ says what each is for and when an agent reaches for it. Their own tests run with
 - **The schedule's truth is the project's dragged order, not the Rank field.** Dragging an item
   doesn't change its Rank; `schedule.py list` reads the dragged order, and `schedule.py sync` brings
   Rank back into step (the tracker refresh runs it first). A view sorted by Rank can't be dragged.
-- **`schedule.py` makes one GitHub call per change.** Many changes in a burst (a reseed of every
-  rank) hit GitHub's secondary rate limit; wait a few minutes and run `sync` again, which picks up
-  where it stopped.
+- **Iterations are derived; don't set them by hand.** `sync` overwrites an Iteration set in the
+  project. To move an issue to another iteration, drag it. A blocker later in the order can't push an
+  issue back, so an issue ranked above what it waits on lands before it: `sync` prints each such pair
+  ("placed before its blocker"), and the tracker draws its arrow in red. A blocker that is closed or
+  outside the project (#246, #39) is ignored.
+- **Adding iterations replaces the field's configuration.** `updateProjectV2Field` takes the whole
+  list of iterations; `sync` sends each existing one with its `id`, which keeps the issues in it.
+  An iteration sent without its id would get a new one, and its issues would lose their iteration.
+  If GitHub refuses, `sync` puts the overflow in the last iteration and names it.
+- **`schedule.py` makes one GitHub call per change,** and waits a second after each. It writes an
+  issue's Rank or Iteration only when it changes, but a reshuffle near the top of the order can move
+  many issues' iterations at once. A burst can still hit GitHub's secondary rate limit; wait a few
+  minutes and run `sync` again, which picks up where it stopped.
 - **`difftest.py` needs the reference Julia** (`juliaup`, the version in `presubmit.sh`); presubmit
   skips it otherwise.
 - **`difftest.py` stops a case that Julia doesn't finish in `DIFFTEST_PATIENCE` seconds** (300 by
