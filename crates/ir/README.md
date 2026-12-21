@@ -36,6 +36,18 @@ count (one past it, `renumber` would send to statement 0); and each label is pla
 tests check it on every generated program; it is the premise of #336's bridge from `renumber`'s code
 to the labelled code.
 
+### Exported lemmas (`lemmas/Renumber.antt`, #336)
+
+For lowering's proofs, which read a node's meaning off the numbered code that `eval_ir` runs:
+`Rattle.ir.specs.Lemmas.Renumber`.
+
+| Lemma | Says |
+|---|---|
+| `stmts-append` | A segment of items becomes a segment of statements: `stmts` distributes over `++`. |
+| `numbered-temps` | In `numbered` code, temporary `t` (below the count) is statement `t + 1`. |
+| `numbered-labels` | In `numbered` code, a label placed after `pre` is statement `count pre + 1`. |
+| `scan-append`, `scan-unplaced`, `scan-labels-length`, `numbered-once`, `scan-temps` | Their steps: the tables over two segments; an unplaced label's entry; the table's length; a label placed once; the temporaries' table from statement `k` on. |
+
 ## Basic blocks
 
 `blocks` cuts the statements into basic blocks as Julia 1.14's `Compiler.compute_basic_blocks`

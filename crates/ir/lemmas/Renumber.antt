@@ -1,0 +1,82 @@
+-- `renumber` on numbered code (#336): what lowering's proofs need to read the labelled code's meaning off
+-- the `CodeInfo` that `eval_ir` runs. Exported for lower; see ../README.md.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use get_or, set, replicate, length, lengths, elements
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.ir.specs use Stmt
+from Rattle.ir.specs.Linear use Item, item, label, Linear, scan, tables, stmts, numbered, numbered_from, has_label
+
+-- A segment of items becomes a segment of statements: `stmts` distributes over `++`.
+pub stmts-append : (ts ls : List ℕ) (xs ys : List Item) → stmts ts ls (xs ++ ys) ≡ stmts ts ls xs ++ stmts ts ls ys
+stmts-append ts ls [] ys = refl
+stmts-append ts ls (item t s ∷ xs) ys = grind (stmts-append ts ls xs ys)
+stmts-append ts ls (label l ∷ xs) ys = stmts-append ts ls xs ys
+
+-- The temporaries' table, from statement `k` (index `k + 1`) on: an earlier temporary keeps its entry,
+-- and every later one, below the count, is its own index plus one.
+pub scan-temps : (n k : ℕ) (xs : List Item) (ts ls : List ℕ) → numbered_from n k xs ≡ true → length ts ≡ n
+    → (t : ℕ) → t < n → get_or (scan xs (k + 1) ts ls).0 t 0 ≡ cond (ltb t k) (get_or ts t 0) (t + 1)
+scan-temps n k [] ts ls h len t below = grind (h, below)
+scan-temps n k (item u s ∷ xs) ts ls h len t below =
+  let ih = scan-temps n (k + 1) xs (set ts k (k + 1)) ls (grind (h)) (grind (len, lengths)) t below in
+  grind (ih, h, len, below, elements, lengths)
+scan-temps n k (label l ∷ xs) ts ls h len t below = scan-temps n k xs ts (set ls l (k + 1)) (grind (h)) len t below
+
+-- So in numbered code, temporary `t` is statement `t + 1`.
+pub numbered-temps : (lin : Linear) → numbered lin ≡ true → (t : ℕ) → t < Linear.temps lin
+    → get_or (tables lin).0 t 0 ≡ t + 1
+numbered-temps lin h t below =
+  grind (scan-temps (Linear.temps lin) 0 (Linear.items lin) (replicate (Linear.temps lin) 0) (replicate (Linear.labels lin) 0) h
+    (grind (lengths)) t below)
+
+-- ---- Labels
+
+-- How many statements the items hold.
+abbrev pub count : List Item → ℕ
+count [] = 0
+count (item t s ∷ xs) = suc (count xs)
+count (label l ∷ xs) = count xs
+
+-- The tables over two segments: the second's scan starts where the first's ends.
+pub scan-append : (xs ys : List Item) (i : ℕ) (ts ls : List ℕ)
+    → scan (xs ++ ys) i ts ls ≡ scan ys (i + count xs) (scan xs i ts ls).0 (scan xs i ts ls).1
+scan-append [] ys i ts ls = grind
+scan-append (item t s ∷ xs) ys i ts ls = grind (scan-append xs ys (suc i) (set ts t i) ls)
+scan-append (label k ∷ xs) ys i ts ls = grind (scan-append xs ys i ts (set ls k i))
+
+-- A label that the items don't place keeps its entry.
+pub scan-unplaced : (l : ℕ) (xs : List Item) (i : ℕ) (ts ls : List ℕ) → has_label l xs ≡ false
+    → get_or (scan xs i ts ls).1 l 0 ≡ get_or ls l 0
+scan-unplaced l [] i ts ls h = refl
+scan-unplaced l (item t s ∷ xs) i ts ls h = scan-unplaced l xs (suc i) (set ts t i) ls h
+scan-unplaced l (label k ∷ xs) i ts ls h =
+  grind (scan-unplaced l xs i ts (set ls k i) (grind (h)), h, elements)
+
+-- The labels' table keeps its length.
+pub scan-labels-length : (xs : List Item) (i : ℕ) (ts ls : List ℕ) → length (scan xs i ts ls).1 ≡ length ls
+scan-labels-length [] i ts ls = refl
+scan-labels-length (item t s ∷ xs) i ts ls = scan-labels-length xs (suc i) (set ts t i) ls
+scan-labels-length (label k ∷ xs) i ts ls = grind (scan-labels-length xs i ts (set ls k i), lengths)
+
+-- Numbered code places a label once: none after it.
+pub numbered-once : (n k : ℕ) (pre post : List Item) (l : ℕ) → numbered_from n k (pre ++ (label l ∷ post)) ≡ true
+    → has_label l post ≡ false
+numbered-once n k [] post l h = grind (h)
+numbered-once n k (item t s ∷ pre) post l h = numbered-once n (suc k) pre post l (grind (h))
+numbered-once n k (label m ∷ pre) post l h = numbered-once n k pre post l (grind (h))
+
+-- So in numbered code, a label placed after `pre` is the statement after `pre`'s statements.
+pub numbered-labels : (lin : Linear) (pre post : List Item) (l : ℕ) → Linear.items lin ≡ pre ++ (label l ∷ post)
+    → numbered lin ≡ true → l < Linear.labels lin → get_or (tables lin).1 l 0 ≡ count pre + 1
+numbered-labels lin pre post l is h below =
+  let ts0 = replicate (Linear.temps lin) 0 in
+  let ls0 = replicate (Linear.labels lin) 0 in
+  let r = scan pre 1 ts0 ls0 in
+  let split = scan-append pre (label l ∷ post) 1 ts0 ls0 in
+  let once = numbered-once (Linear.temps lin) 0 pre post l (grind (h, is)) in
+  let keep = scan-unplaced l post (1 + count pre) r.0 (set r.1 l (1 + count pre)) once in
+  let len = scan-labels-length pre 1 ts0 ls0 in
+  grind (is, split, keep, len, below, lengths, elements)
