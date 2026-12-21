@@ -307,6 +307,11 @@ fn expr(c: &mut Choices, depth: u64, out: &mut Vec<u8>) {
         6 => {
             out.extend_from_slice(if boolean(c) { b"print(" } else { b"println(" });
             expr(c, depth - 1, out);
+            // Now and then a keyword argument (#379): its value goes in Julia's order, then a MethodError.
+            if word(c, 0, 3) == 0 {
+                out.extend_from_slice(b", k = ");
+                expr(c, depth - 1, out);
+            }
             out.push(b')');
         }
         _ => {
@@ -315,6 +320,30 @@ fn expr(c: &mut Choices, depth: u64, out: &mut Vec<u8>) {
             out.push(b')');
         }
     }
+}
+
+#[test]
+#[partial]
+fn lowers_keyword_calls() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let no_kw = || threw(Exception::MethodError(bytes(b"print")));
+    // No builtin takes keywords: Julia's MethodError, after the arguments (#379).
+    runs_as(&mut r, b"print(1; x = 2)", no_kw(), b"");
+    runs_as(&mut r, b"print((x = 1))", no_kw(), b"");
+    runs_as(&mut r, b"y = 3; print(; y)", no_kw(), b"");
+    runs_as(&mut r, b"+(1, 2; x = 3)", threw(Exception::MethodError(bytes(b"+"))), b"");
+    // Julia's order: arguments that aren't names or literals first, in order; then the keyword values,
+    // inline then after the `;`; then the names and literals among the positional ones.
+    runs_as(&mut r, b"print(a = 1, (print(3); 4); b = (print(5); 6))", no_kw(), b"35");
+    runs_as(&mut r, b"print(x = (print(5); 1), (print(2); 3))", no_kw(), b"52");
+    runs_as(&mut r, b"print(q, x = (print(1); 2))", threw(Exception::UndefVarError(bytes(b"q"))), b"1");
+    runs_as(&mut r, b"print(x = q; y = (print(1); 2))", threw(Exception::UndefVarError(bytes(b"q"))), b"");
+    // An empty `;` is no keyword: an ordinary call.
+    runs_as(&mut r, b"print(1;)", returned(Value::Nothing), b"1");
+    r.finish()
 }
 
 /// A program: some statements in a `begin` block, so that every name is a global.

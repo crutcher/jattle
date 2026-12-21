@@ -13,7 +13,9 @@ from native.List use length, get_elem?, get_or, set, replicate
 from std.Bool use Bool, cond, true, false
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, bool, Outcome, ok, thrown, Exception, undef_var_error, type_error, unsupported
+from Rattle.base.specs use Value, bool, Outcome, ok, thrown, Exception, undef_var_error, type_error, unsupported, method_error
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
@@ -103,10 +105,29 @@ abbrev pub prepend : List Value → Step (List Value) → Step (List Value)
 prepend vs (done rest) = done (vs ++ rest)
 prepend vs (fail y) = fail y
 
--- A call: its callee, then its arguments in order, then the builtin.
+-- Whether a callee is `Core.kwcall`, which a call with keyword arguments lowers to (#379).
+abbrev pub is_kwcall : Operand → Bool
+is_kwcall (global core n) = same n (bytes "kwcall")
+is_kwcall other = false
+
+-- What `Core.kwcall` of a builtin throws: no builtin takes keywords, so Julia's `MethodError`, naming
+-- the builtin as Julia's message does (and as the tree evaluator's `kwcall`). A callee that isn't a
+-- builtin isn't supported, as in any call.
+abbrev pub kw_error : List ℕ → Exception
+kw_error n = cond (eqb (b.op_of n) 0) unsupported (method_error n)
+
+-- `Core.kwcall(nt, f, args...)`: the keyword values' tuple, then the callee, then the arguments in
+-- order, then the error.
+abbrev pub kwcall_m : CodeInfo → List Operand → MS Machine Value
+kwcall_m ci (nt ∷ f ∷ args) =
+  bind (read_m ci nt) (λ t. bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. throw (kw_error n))))
+kwcall_m ci other = throw unsupported
+
+-- A call: its callee, then its arguments in order, then the builtin; or `Core.kwcall`.
 abbrev pub call_m : CodeInfo → List Operand → MS Machine Value
 call_m ci [] = throw unsupported
-call_m ci (f ∷ args) = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoke n vs))
+call_m ci (f ∷ args) = cond (is_kwcall f) (kwcall_m ci args)
+  (bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoke n vs)))
 
 -- ---- Statements
 

@@ -76,9 +76,14 @@ its own where it stands, so a call's arguments are read left to right; a call's 
 name; `&&`, `||`, comparison chains and `if` branch to labels, their values meeting in a slot of
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
-(`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. What
-M5 doesn't lower (a destructuring loop variable, `for (a, b) in …`; keyword arguments; wide literals, #293; other heads) is
-`unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
+(`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
+sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values, a bare name
+there its own); Julia's first pass (`prep`) evaluates, in source order, each that isn't a name or a
+literal, positional or keyword; then the keyword values, inline then the blocks', their tuple (Julia's
+`NamedTuple`), and `Core.kwcall(nt, f, positional...)`, the names and literals among the positional
+arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes keywords.
+`f(;)` is an ordinary call. What M5 doesn't lower (wide literals, #293; implicit multiplication,
+#395; other heads) is `unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378); a tuple with an assignment among its elements would be a
 named tuple, which M5 doesn't have, so it is `unreachable` too. A destructuring (#378) is lowered as
 Julia 1.14 lowers it: from a tuple literal of as many elements (and no assignment among them), each
@@ -133,6 +138,15 @@ assignment in one statement makes a global the next ones see.
   and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
   reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
   `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **Keyword arguments** (#379): `kw_split`, `sort_arg`, `classify`, `any_kw`, `pos_of`,
+  `first_pass`, `prep`, `arg_ops`, `kw_node` and `call_node` are proved equal to the spec
+  (`proofs/Kwargs.antt`); eight planted bugs were refused (in eval: the tuple not read, the error's
+  condition flipped, `kwcall` misspelled; here: a global not simple, a keyword value pushed before the
+  later ones', the blocks' values before the inline ones, a block taken for an argument, an empty
+  block taken for a keyword). 23 hand-picked programs agree with Julia 1.14, the order-sensitive ones
+  among them (an undefined name read after a keyword value prints), and so do 60,042 generated
+  cases; the tree evaluator's `kwcall` (#307) orders the arguments the same way, and the property
+  `lowering_agrees_with_the_tree_evaluator` now makes some keyword calls.
 - **A pattern loop variable** (#390): `for (a, b) in xs` (`spec_pat`, `spec_names`, `takes_of`,
   `the_elem`) is proved equal to the spec; seven planted bugs were refused (a pattern dropped, its
   names declared global, a later spec not copying them, the element resolved to nothing, and three in
@@ -192,8 +206,8 @@ assignment in one statement makes a global the next ones see.
   `include_string`, and compares the outcome and every byte printed: several statements, some on
   one line with `;`, of assignments, `+=`, `local` and `global`, `let`, `if`/`elseif`, `while` with a
   counter and `break`/`continue`, `&&`, `||`, comparisons, and calls of `println` and arithmetic.
-  It avoids what M5 doesn't lower yet: keyword arguments (an assignment as an argument is put in
-  `begin … end`). It destructures (#378: distinct names, nested, after `local` or `global`, from a
+  Its `print` and `println` take keyword arguments now and then (#379: inline, in parentheses or
+  not, and after a `;`, a bare name there too; distinct names). It destructures (#378: distinct names, nested, after `local` or `global`, from a
   tuple literal of at least as many elements, from `tt` or from a scalar; 1,572 of 5,000 programs do).
   It runs `for` (#338) over short ranges, tuple literals, `tt` and scalars, with one or two specs.
   Tuples (#378) are held only in `tt`,
