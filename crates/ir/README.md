@@ -40,7 +40,12 @@ each `goto`, `gotoifnot`, `return` or `unreachable`, and runs to the statement b
 `leaders(code)` marks the starts, `starts(code)` lists them, and `block_ranges(code)` gives each
 block's first and last statement (Julia's `StmtRange`), each equal to its spec.
 `proofs/Blocks.antt`'s `blocks-partition` proves that the blocks of code with a statement are its
-statements, each once, in order. **Not yet:** successors and predecessors (Julia's `CFG`).
+statements, each once, in order. The edges are Julia's `CFG`'s: `block_for(starts, i)` is the
+block statement `i` is in; `succs(code)` gives each block's successors by its last statement (none
+after a return; a `goto`'s target's block; a branch's target's block, unless it is the next block,
+then the next block; otherwise the next block, if any), in Julia's order; and `preds(code)` gives each
+block's predecessors: 0, the entry's virtual one, for block 1, then each block that has it as a
+successor, in order (quadratic in the blocks).
 
 ## Dominance
 
@@ -64,7 +69,10 @@ M10.
   (their loops in `proofs/BlockLoops.antt`), and the blocks proved a partition. Four planted bugs
   were refused (a start unmarked, a return's next start dropped, a branch's target taken as itself,
   the starts numbered from 0), and two false conclusions (the partition from statement 0, a block
-  one statement short). Tests check five programs' ranges against Julia 1.14's
+  one statement short); for the edges, seven more (a start counted only before the statement, a
+  branch to the next block kept, the last block given a next, a `goto` falling through, the entry's
+  0 on block 0, predecessors numbered from 0, a block's first statement read as its last). Tests
+  check five programs' ranges, and four programs' successors and predecessors, against Julia 1.14's
   `compute_basic_blocks`.
 - **Proofs:** every function is proved equal to its spec. The checker's loop and the SSA bound
   past the code's end are proved in `proofs/Checks.antt`; dominance's passes, and the early stop, in
