@@ -1,11 +1,12 @@
 # Operations of lower's driver, for oracle.jl: Julia's scope resolution of one top-level expression,
-# in a file run non-interactively (#334); JuliaLowering's, from 1.14 (#366).
+# in a file run non-interactively (#334); JuliaLowering's, from 1.14 (#366). And a program run, as
+# eval's `run` (programs.jl): lowering's runs must give what Julia gives (#335).
 
 using Logging
 
 const NAMES = ["x", "y", "z", "i"]
 
-text_of(t) = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
+include(joinpath(@__DIR__, "programs.jl"))
 
 # Lowering's warnings, as `julia file.jl` would print them.
 struct Grab <: AbstractLogger
@@ -78,4 +79,5 @@ end
 
 const OPS = Dict(
     "scopes" => scopes,
+    "run" => run,
 )

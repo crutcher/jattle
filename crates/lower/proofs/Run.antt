@@ -1,0 +1,200 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Run ⦃this_target : ThisTarget⦄ where
+
+-- A lowered run (#335, layer 3): a statement lowers unless resolution reports an error, and the run
+-- goes on from where each statement left it.
+from Rattle.lower.crate.needs use run-lower_stmt-returns-then-is_some-goal, run-lower_stmt-returns-goal,
+    run-run_stmts-returns-in-Stop-goal, run-run_stmts-loop-k-preserved-goal, run-run_stmts-returns-in-Stop-2-goal,
+    run-run_stmts-loop-rest-preserved-goal, run-run_one-returns-else-lower_stmt-goal, run-run_one-returns-goal
+from Rattle.eval.specs.Process use emit, uncaught
+from Rattle.eval.specs.EvalIr use eval_ir, Result, finished, out_of_fuel
+from Rattle.base.specs use ok, thrown
+from Rattle.ir.specs use CodeInfo
+from Rattle.lower.specs.Run use lowering_error, ran, ran_out
+from Rattle.lower.crate.proofs.Desugar use popped
+from Rattle.ast.specs.Lemmas.Spine use spine-apply
+from std.List use ◌∷◌, ◌++◌, [], reverse
+from std.Bool use cond, true, false
+from native.List use length
+from Prim.Native.Nat use ◌≤◌
+from std.Path use refl
+from Rattle.base.specs use Value
+from Rattle.eval.specs.Process use Process
+from Rattle.lower.specs.Run use Ended, Step, go_on, stop
+use Rattle.ast.specs as a
+from Rattle.lower.crate.proofs.Desugar use popped
+from std.List use ◌∷◌, reverse
+from Rattle.base.specs use Value, ok, thrown
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, emit, uncaught
+from Rattle.eval.specs.EvalIr use eval_ir, Result, finished, out_of_fuel
+from Rattle.lower.specs.Run use lowering_error, ran, ran_out
+from RattleLanguage.Proofs.Usable.Lists use split_option
+from std.Logic use inl, inr
+from Prim.Native.Nat use ℕ
+from std.List use List
+from std.Option use some, none
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from Rattle.ast.specs use Expr
+from Rattle.ir.specs.Linear use renumber
+from Rattle.lower.specs.Desugar use desugar
+from Rattle.lower.specs.Scopes use resolve, Res, State
+from Rattle.lower.specs.Lower use lower
+use Rattle.lower.specs.Run as rn
+
+-- `lower_stmt` with the resolution named, so that no tactic unfolds `resolve`.
+pub lower_stmt-at : (known : List (List ℕ)) (e : Expr) (q : Res × State) → resolve known (desugar e) ≡ q
+  → rn.lower_stmt known e ≡ elim (State.err q.1) [ | none ↦ some (renumber (lower (State.names q.1) q.0)) | some _ ↦ none ]
+lower_stmt-at known e q eq = ap (λ q. elim (State.err q.1) [ | none ↦ some (renumber (lower (State.names q.1) q.0)) | some _ ↦ none ]) eq
+
+pub run-lower_stmt-returns-then-is_some {𝓁} : run-lower_stmt-returns-then-is_some-goal {𝓁}
+run-lower_stmt-returns-then-is_some known = elim (split_option known.fields_of-st.err) [
+  | inl n ↦ absurd (grind (n, known.is_some.ensures.value, known.if-is_some.is))
+  | inr s ↦
+      let at = lower_stmt-at known.args.known.now known.args.e known.resolve-r.result
+        (sym (known.resolve-r.ensures.value ∙ ap (resolve known.args.known.now) known.desugar.ensures.value)) in
+      grind only (at, s.1, known.fields_of-st.is)
+]
+
+pub run-lower_stmt-returns {𝓁} : run-lower_stmt-returns-goal {𝓁}
+run-lower_stmt-returns known = elim (split_option known.fields_of-st.err) [
+  | inl n ↦
+      let at = lower_stmt-at known.args.known.now known.args.e known.resolve-r.result
+        (sym (known.resolve-r.ensures.value ∙ ap (resolve known.args.known.now) known.desugar.ensures.value)) in
+      grind only (at, n, known.fields_of-st.is, known.deref.ensures.value, known.lower-lin.ensures.value, known.renumber.ensures.value)
+  | inr s ↦ absurd (grind (s.1, known.is_some.ensures.value, known.if-is_some.is))
+]
+
+
+-- ---- run_stmts, a step at a time
+
+-- `run_stmts` on a statement, with `run_one`'s result named.
+pub run_stmts-cons : (fuel : ℕ) (v : Value) (e : Expr) (es : List Expr) (p : Process) (s : Step) → rn.run_one fuel e p ≡ s
+  → rn.run_stmts fuel v (e ∷ es) p ≡ elim s [ | go_on w q ↦ rn.run_stmts fuel w es q | stop x q ↦ (x, q) ]
+run_stmts-cons fuel v e es p s eq = ap (λ s. elim s [ | go_on w q ↦ rn.run_stmts fuel w es q | stop x q ↦ (x, q) ]) eq
+
+-- `flat` on a statement that is a `toplevel`, and on one that isn't.
+pub flat-top : (e : Expr) (es : List Expr) → rn.top_head (a.spine e).0 ≡ true → rn.flat (e ∷ es) ≡ (a.spine e).1 ++ rn.flat es
+flat-top e es t = ap (λ b. cond b ((a.spine e).1 ++ rn.flat es) (e ∷ rn.flat es)) t
+
+pub flat-other : (e : Expr) (es : List Expr) → rn.top_head (a.spine e).0 ≡ false → rn.flat (e ∷ es) ≡ e ∷ rn.flat es
+flat-other e es t = ap (λ b. cond b ((a.spine e).1 ++ rn.flat es) (e ∷ rn.flat es)) t
+
+-- A list of no elements adds nothing.
+pub empty-append : {A : Type 0} (xs ys : List A) → length xs ≤ 0 → reverse xs ++ ys ≡ ys
+empty-append [] ys n = refl
+empty-append (x ∷ xs) ys n = absurd (grind (n))
+
+pub run-run_stmts-returns-in-Stop {𝓁} : run-run_stmts-returns-in-Stop-goal {𝓁}
+run-run_stmts-returns-in-Stop known =
+  let c = known.in-Some-pop.field-0 in
+  let rk = popped known.loop-k.k {x = c} (grind only (known.pop-c.ensures.last, known.in-Some-pop.is)) known.pop-c.ensures.rest in
+  let st : rn.run_one known.args.fuel c known.loop-k.now ≡ stop known.in-Stop.field-0 known.in-Stop.field-1 =
+    sym known.run_one.ensures.value ∙ known.in-Stop.is in
+  let cs = run_stmts-cons known.args.fuel known.loop-k.last c
+    (reverse known.borrow-pop-then-top_head.new ++ rn.flat (reverse known.borrow-pop.new)) known.loop-k.now _ st in
+  grind only (known.loop-k.invariant, rk, cs)
+
+pub run-run_stmts-loop-k-preserved {𝓁} : run-run_stmts-loop-k-preserved-goal {𝓁}
+run-run_stmts-loop-k-preserved known =
+  let c = known.in-Some-pop.field-0 in
+  let rk = popped known.loop-k.k {x = c} (grind only (known.pop-c.ensures.last, known.in-Some-pop.is)) known.pop-c.ensures.rest in
+  let st : rn.run_one known.args.fuel c known.loop-k.now ≡ go_on known.in-GoOn.field-0 known.in-GoOn.field-1 =
+    sym known.run_one.ensures.value ∙ known.in-GoOn.is in
+  let cs = run_stmts-cons known.args.fuel known.loop-k.last c
+    (reverse known.borrow-pop-then-top_head.new ++ rn.flat (reverse known.borrow-pop.new)) known.loop-k.now _ st in
+  grind only (known.loop-k.invariant, rk, cs)
+
+pub run-run_stmts-returns-in-Stop-2 {𝓁} : run-run_stmts-returns-in-Stop-2-goal {𝓁}
+run-run_stmts-returns-in-Stop-2 known =
+  let e = known.in-Some.field-0 in
+  let rr = popped known.loop-rest.rest {x = e} (grind only (known.pop-e.ensures.last, known.in-Some.is)) known.pop-e.ensures.rest in
+  let sp = known.spine-h.ensures.value in
+  let nt : rn.top_head (a.spine e).0 ≡ false = ap (λ s. rn.top_head s.0) sp ∙ sym known.top_head.ensures.value ∙ known.if-top_head.is in
+  let fl = flat-other e (reverse known.borrow-pop.new) nt in
+  let fe : known.fold.result ≡ e = known.fold.ensures.value ∙ sym (ap (λ s. a.apply s.0 s.1) sp) ∙ spine-apply e in
+  let st : rn.run_one known.args.fuel e known.loop-rest.now ≡ stop known.in-Stop-run_one.field-0 known.in-Stop-run_one.field-1 =
+    ap (λ x. rn.run_one known.args.fuel x known.loop-rest.now) (sym fe) ∙ sym known.run_one-else-top_head.ensures.value
+      ∙ known.in-Stop-run_one.is in
+  let cs = run_stmts-cons known.args.fuel known.loop-rest.last e (rn.flat (reverse known.borrow-pop.new)) known.loop-rest.now _ st in
+  grind only (known.loop-rest.invariant, rr, fl, cs)
+
+pub run-run_stmts-loop-rest-preserved {𝓁} : run-run_stmts-loop-rest-preserved-goal {𝓁}
+run-run_stmts-loop-rest-preserved known =
+  let e = known.in-Some.field-0 in
+  let rr = popped known.loop-rest.rest {x = e} (grind only (known.pop-e.ensures.last, known.in-Some.is)) known.pop-e.ensures.rest in
+  let sp = known.spine-h.ensures.value in
+  elim known.if-top_head.branch [
+    | inl way ↦
+        let n : length way.loop-k.k ≤ 0 = grind only (way.len-then-top_head.ensures.value, way.loop-k-test.is) in
+        let ea = empty-append way.loop-k.k (rn.flat (reverse known.borrow-pop.new)) n in
+        grind only (way.loop-k.invariant, ea, way.now-is, way.last-is)
+    | inr way ↦
+        let nt : rn.top_head (a.spine e).0 ≡ false = ap (λ s. rn.top_head s.0) sp ∙ sym known.top_head.ensures.value ∙ way.if-top_head.is in
+        let fl = flat-other e (reverse known.borrow-pop.new) nt in
+        let fe : way.fold.result ≡ e = way.fold.ensures.value ∙ sym (ap (λ s. a.apply s.0 s.1) sp) ∙ spine-apply e in
+        let st : rn.run_one known.args.fuel e known.loop-rest.now ≡ go_on way.in-GoOn-run_one.field-0 way.in-GoOn-run_one.field-1 =
+          ap (λ x. rn.run_one known.args.fuel x known.loop-rest.now) (sym fe) ∙ sym way.run_one-else-top_head.ensures.value
+            ∙ way.in-GoOn-run_one.is in
+        let cs = run_stmts-cons known.args.fuel known.loop-rest.last e (rn.flat (reverse known.borrow-pop.new)) known.loop-rest.now _ st in
+        grind only (known.loop-rest.invariant, rr, fl, cs, way.now-is, way.last-is)
+  ]
+
+-- ---- run_one, with lowering and `eval_ir` named
+
+pub run_one-unlowered : (fuel : ℕ) (e : Expr) (p : Process) → rn.lower_stmt (rn.names (Process.globals p)) e ≡ none
+  → rn.run_one fuel e p ≡ stop lowering_error p
+run_one-unlowered fuel e p l = ap (λ lo. elim lo [
+  | none ↦ stop lowering_error p
+  | some ci ↦
+      let r = eval_ir fuel ci p in
+      elim r.0 [
+        | out_of_fuel ↦ stop ran_out r.1
+        | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
+      ]
+]) l
+
+pub run_one-lowered : (fuel : ℕ) (e : Expr) (p : Process) (ci : CodeInfo) (q : Result × Process)
+  → rn.lower_stmt (rn.names (Process.globals p)) e ≡ some ci → eval_ir fuel ci p ≡ q
+  → rn.run_one fuel e p ≡ elim q.0 [
+      | out_of_fuel ↦ stop ran_out q.1
+      | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) q.1) | ok w ↦ go_on w q.1 ]
+    ]
+run_one-lowered fuel e p ci q l r = ap (λ lo. elim lo [
+  | none ↦ stop lowering_error p
+  | some c ↦
+      let r = eval_ir fuel c p in
+      elim r.0 [
+        | out_of_fuel ↦ stop ran_out r.1
+        | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
+      ]
+]) l ∙ ap (λ q. elim q.0 [
+  | out_of_fuel ↦ stop ran_out q.1
+  | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) q.1) | ok w ↦ go_on w q.1 ]
+]) r
+
+pub run-run_one-returns-else-lower_stmt {𝓁} : run-run_one-returns-else-lower_stmt-goal {𝓁}
+run-run_one-returns-else-lower_stmt known =
+  let kq : known.deref-2.result.now ≡ rn.names (Process.globals known.args.p) =
+    grind only (known.deref-2.ensures.value, known.names-known.ensures.value, known.deref.ensures.value, known.fields_of-p.is) in
+  let lo : rn.lower_stmt (rn.names (Process.globals known.args.p)) known.args.e ≡ none =
+    ap (λ k. rn.lower_stmt k known.args.e) (sym kq) ∙ sym known.lower_stmt-ci.ensures.value ∙ known.in-None.is in
+  sym (run_one-unlowered known.args.fuel known.args.e known.args.p lo)
+
+pub run-run_one-returns {𝓁} : run-run_one-returns-goal {𝓁}
+run-run_one-returns known =
+  let kq : known.deref-2.result.now ≡ rn.names (Process.globals known.args.p) =
+    grind only (known.deref-2.ensures.value, known.names-known.ensures.value, known.deref.ensures.value, known.fields_of-p.is) in
+  let lo : rn.lower_stmt (rn.names (Process.globals known.args.p)) known.args.e ≡ some known.in-Some.field-0 =
+    ap (λ k. rn.lower_stmt k known.args.e) (sym kq) ∙ sym known.lower_stmt-ci.ensures.value ∙ known.in-Some.is in
+  let l = run_one-lowered known.args.fuel known.args.e known.args.p known.in-Some.field-0 known.eval_ir-r.result lo
+    (sym known.eval_ir-r.ensures.value) in
+  elim known.match-r.branch [
+    | inl way ↦ grind only (l, way.in-OutOfFuel.is, way.value-is)
+    | inr way ↦ elim way.match-r-in-Finished.branch [
+        | inl w ↦
+            grind only (l, way.in-Finished.is, w.in-Thrown.is, w.fields_of-ended.is, w.push.ensures.value,
+              w.copy_exception.ensures.value, w.value-is, way.value-is)
+        | inr w ↦ grind only (l, way.in-Finished.is, w.in-Ok.is, w.value-is, way.value-is)
+      ]
+  ]

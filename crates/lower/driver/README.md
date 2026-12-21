@@ -12,6 +12,11 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   names it warns about, and `E:` its lowering error (`both:x` for E1, `enclosing:x` for E2, `-` for
   none), each sorted; on an error, the error alone, as Julia stops there. A source that doesn't
   desugar prints `bad`.
+- `run T`: the program `T` (in hex) run through lowering from a new process (`lower::run::
+  run_program`, 100,000 steps a statement). It prints its outcome as
+  [`driver_unproved::outcome`](../../../tests/driver) writes one (`error` for a lowering error,
+  `outoffuel`, and `error -` for a source that doesn't parse), then what it printed to standard
+  output in hex (`-` for nothing).
 
 The oracle is [`tools/difftest/lower.jl`](../../../tools/difftest/lower.jl).
 

@@ -1,0 +1,79 @@
+-- A program run through lowering (#335, layer 3), as Julia's `include` runs a file: each top-level
+-- statement in turn is desugared, resolved with the globals that exist when it is reached, lowered,
+-- numbered, and run by `eval_ir` in the process the statements before it left. A run stops at:
+-- - an exception, recorded as the process's `uncaught` event;
+-- - a lowering error (a `local` and a `global` of one name in one scope), which Julia reports as a
+--   syntax error once the statements before it have run;
+-- - a statement out of fuel (each statement has `fuel` steps).
+-- Its outcome is the last statement's value (`nothing` for none), or the exception. A line's statements
+-- separated by `;` are top-level statements each (`flat`).
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, cond, true, false
+from Rattle.syntax.types use tree-Head as Head, Toplevel
+from Rattle.syntax.specs.Classes use same_head
+from std.Option use Option, some, none
+from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
+from Rattle.ir.specs use CodeInfo
+from Rattle.ir.specs.Linear use renumber
+from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start
+from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
+from Rattle.lower.specs.Desugar use desugar
+from Rattle.lower.specs.Scopes use resolve, State
+from Rattle.lower.specs.Lower use lower
+use Rattle.ast.specs as a
+
+-- How a lowered run ends.
+pub data Ended : Type 0 where
+  ran : Outcome → Ended
+  lowering_error : Ended
+  ran_out : Ended
+
+-- The globals' names, in order: what scope resolution takes as the globals that exist.
+abbrev pub names : List Global → List (List ℕ)
+names [] = []
+names (g ∷ gs) = Global.name g ∷ names gs
+
+-- A statement lowered and numbered, with `known` the globals that exist; none on a lowering error.
+abbrev pub lower_stmt : List (List ℕ) → a.Expr → Option CodeInfo
+lower_stmt known e =
+  let q = resolve known (desugar e) in
+  elim (State.err q.1) [ | none ↦ some (renumber (lower (State.names q.1) q.0)) | some _ ↦ none ]
+
+-- One statement run in process `p` with `fuel` steps: the run goes on with its value, or stops.
+pub data Step : Type 0 where
+  go_on : Value → Process → Step
+  stop : Ended → Process → Step
+
+abbrev pub run_one : ℕ → a.Expr → Process → Step
+run_one fuel e p = elim (lower_stmt (names (Process.globals p)) e) [
+  | none ↦ stop lowering_error p
+  | some ci ↦
+      let r = eval_ir fuel ci p in
+      elim r.0 [
+        | out_of_fuel ↦ stop ran_out r.1
+        | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
+      ]
+]
+
+-- The statements run in turn from process `p`, each with `fuel` steps; `v` is the value of the last
+-- one run so far.
+abbrev pub run_stmts : ℕ → Value → List a.Expr → Process → Ended × Process
+run_stmts fuel v [] p = (ran (ok v), p)
+run_stmts fuel v (e ∷ es) p = elim (run_one fuel e p) [ | go_on w q ↦ run_stmts fuel w es q | stop x q ↦ (x, q) ]
+
+-- Whether an expression's head is `toplevel`.
+abbrev pub top_head : a.Expr → Bool
+top_head (a.head h) = same_head h Toplevel
+top_head other = false
+
+-- A program's statements: JuliaSyntax gives `a; b` on a line of a file as a `toplevel` within the
+-- file's, and `include` runs each of its arguments as a top-level statement of its own. (A `toplevel`
+-- holds no `toplevel` in what JuliaSyntax gives: `(a; b)` is a block.)
+abbrev pub flat : List a.Expr → List a.Expr
+flat [] = []
+flat (e ∷ es) = cond (top_head (a.spine e).0) ((a.spine e).1 ++ flat es) (e ∷ flat es)
+
+-- A program's top-level expression run from a new process.
+abbrev pub run_program : ℕ → a.Expr → Ended × Process
+run_program fuel top = run_stmts fuel nothing (flat (a.spine top).1) start

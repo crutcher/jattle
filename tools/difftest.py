@@ -23,12 +23,17 @@ import argparse
 import os
 import pathlib
 import random
+import re
 import subprocess
 import sys
 import threading
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 JULIA = os.environ.get("JULIA", "julia")
+# How long one case may take in Julia, in seconds, before the run stops as hung (the first case includes
+# Julia's start and compiling).
+JULIA_PATIENCE = int(os.environ.get("DIFFTEST_PATIENCE", "300"))
 
 W = 1 << 64
 
@@ -583,6 +588,102 @@ def gen_scope_tle(c):
     return int.from_bytes(stmt(1 + c.draw(2)), "big")
 
 
+def gen_m5_run_program(c):
+    """M5 programs that end, to run (#335): M5's statements over Int64, Bool and `nothing`. `if`/`elseif`/`else`,
+    `?:`, `while`, `let`, `begin`, `local`, `global`, compound assignment, `break` and `continue` (in loops
+    only), `print` and `println`. Each `while` counts on a counter of its own (`k1`, `k2`, `k3` by depth, set
+    to 0 just before it), so that it runs at most three times. Not yet: `for` (#373), keyword arguments,
+    `^`, and literals no `Int64` holds."""
+    name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
+    ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
+
+    def expr(depth):
+        k = c.draw(7) if depth > 0 else c.draw(2)
+        if k == 0:
+            return [str(c.draw(20)).encode(), b"true", b"false", b"nothing", b"-3"][c.draw(4)]
+        if k == 1 or k == 2:
+            return name()
+        if k == 3:
+            return expr(depth - 1) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1)
+        if k == 4:
+            return [b"-", b"!"][c.draw(1)] + b"(" + expr(depth - 1) + b")"
+        if k == 5:
+            return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
+        if k == 6:
+            return b"(" + test(depth - 1) + b" ? " + expr(depth - 1) + b" : " + expr(depth - 1) + b")"
+        return b"(" + name() + b" = " + expr(depth - 1) + b")"
+
+    def test(depth):
+        # A condition: a comparison most often, so that more programs take their branches than stop at
+        # a TypeError.
+        if c.draw(3) == 0:
+            return expr(depth)
+        cmp = [b"<", b"<=", b"==", b"!=", b">", b">="][c.draw(5)]
+        return expr(depth) + b" " + cmp + b" " + expr(depth)
+
+    def argument(depth):
+        # `(x = v)` in a call is a keyword argument, which lowering doesn't take yet: in a block, it is
+        # an assignment.
+        a = expr(depth)
+        if not re.match(rb"\((x|y|i|zz) = ", a):
+            return a
+        depth_at = 0
+        for at, ch in enumerate(a):
+            depth_at += (ch == ord("(")) - (ch == ord(")"))
+            if depth_at == 0:
+                # The assignment's parentheses close at `at`: the whole argument only if that's the end.
+                return b"begin " + a[1:-1] + b" end" if at == len(a) - 1 else a
+        return a
+
+    def block(depth, loop):
+        sep = [b"; ", b"\n"][c.draw(1)]
+        return sep.join(stmt(depth, loop) for _ in range(c.draw(3)))
+
+    def stmt(depth, loop):
+        k = c.draw(11) if depth > 0 else c.draw(3)
+        if k == 0:
+            return name() + b" = " + expr(c.draw(2))
+        if k == 1:
+            op = [b"+=", b"-=", b"*=", b"\xc3\xb7=", b"%=", b"&=", b"|="][c.draw(6)]
+            return name() + b" " + op + b" " + expr(c.draw(1))
+        if k == 2:
+            return [b"print(", b"println("][c.draw(1)] + b", ".join(argument(c.draw(2)) for _ in range(c.draw(2))) + b")"
+        if k == 3:
+            return expr(c.draw(3))
+        if k == 4:
+            s = b"if " + test(c.draw(2)) + b"\n" + block(depth - 1, loop)
+            for _ in range(c.draw(2) if c.draw(1) else 0):
+                s += b"\nelseif " + test(c.draw(2)) + b"\n" + block(depth - 1, loop)
+            if c.draw(1):
+                s += b"\nelse\n" + block(depth - 1, loop)
+            return s + b"\nend"
+        if k == 5 or k == 6:
+            counter = b"k" + str(4 - depth).encode()
+            cond = b"(" + counter + b" = " + counter + b" + 1) <= 3"
+            if c.draw(1):
+                # In parentheses: a test with `||` in it would otherwise take the counter's bound with
+                # it, as in `(k1 <= 3 && a) || true`, and the loop wouldn't end.
+                cond += b" && (" + test(c.draw(1)) + b")"
+            return counter + b" = 0\nwhile " + cond + b"\n" + block(depth - 1, True) + b"\nend"
+        if k == 7:
+            binds = b", ".join([name(), name() + b" = " + expr(c.draw(1))][c.draw(1)] for _ in range(c.draw(2)))
+            return b"let " + binds + b"\n" + block(depth - 1, loop) + b"\nend"
+        if k == 8:
+            return b"begin\n" + block(depth - 1, loop) + b"\nend"
+        if k == 9:
+            # Two names bare: `local a, b = v` is a destructuring assignment.
+            word = [b"local ", b"global "][c.draw(1)]
+            return word + [name(), name() + b" = " + expr(c.draw(1)), name() + b", " + name()][c.draw(2)]
+        if loop:
+            return [b"break", b"continue"][c.draw(1)]
+        return name() + b" = " + expr(c.draw(2))
+
+    # Most programs set the names first, so that fewer stop at an UndefVarError.
+    first = [] if c.draw(3) == 0 else [b"x = 1; y = 2; i = 0; zz = true"]
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(first + [stmt(3, False) for _ in range(1 + c.draw(3))]), "big")
+
+
 def gen_m4_program(c):
     """Programs for M4's evaluator (#286): statements, as `;` or line breaks, of Int64, Bool and
     `nothing` expressions over the builtins `eval` has, globals `x` and `y` (and `z`, never set),
@@ -781,7 +882,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
               "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
-              "m4prog": gen_m4_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
+              "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
 def size(n):
@@ -841,6 +942,7 @@ CRATES = {
         "binary": "bazel-bin/crates/lower/driver/lower_driver_unproved",
         "ops": {
             "scopes": ["scopeknown", "scopetle"],
+            "run": ["m5run"],
         },
     },
     "eval": {
@@ -1025,12 +1127,33 @@ def run_julia(crate, lines):
     writer = threading.Thread(target=feed)
     writer.start()
     out = []
+    # Julia has no fuel: a case that never ends (a generator's bug, as a loop whose bound an `||` takes
+    # away) would hang the run. A watchdog stops Julia when one case takes longer than JULIA_PATIENCE.
+    progress = [time.monotonic()]
+    hung = []
+
+    done = []
+
+    def watch():
+        while julia.poll() is None and not hung and not done:
+            if time.monotonic() - progress[0] > JULIA_PATIENCE:
+                hung.append(len(out))
+                julia.kill()
+                return
+            time.sleep(1)
+
+    threading.Thread(target=watch, daemon=True).start()
     while True:
         answer = julia.stdout.readline()
+        progress[0] = time.monotonic()
         if not answer:
+            if hung:
+                sys.exit(f"error: julia took over {JULIA_PATIENCE} s on case {hung[0]}, which may never end:\n"
+                         f"  {lines[hung[0]]}")
             sys.exit("error: julia stopped before it answered")
         answer = answer.rstrip("\n")
         if answer == "end":
+            done.append(True)
             writer.join()
             return out
         out.append(answer)

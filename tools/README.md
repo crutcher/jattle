@@ -46,3 +46,6 @@ says what each is for and when an agent reaches for it. Their own tests run with
   edit the crate while it runs, and run two at once only in separate worktrees.
 - **`difftest.py` needs the reference Julia** (`juliaup`, the version in `presubmit.sh`); presubmit
   skips it otherwise.
+- **`difftest.py` stops a case that Julia doesn't finish in `DIFFTEST_PATIENCE` seconds** (300 by
+  default) and names it, since Julia runs a program with no fuel. Such a case is usually a
+  generator's bug: a program that never ends.

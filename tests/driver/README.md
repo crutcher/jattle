@@ -22,6 +22,15 @@ its round trips, such as hex to limbs and back, as `check` properties.
 | `put_hex_limbs(out, limbs)` | appends lowercase hex with no leading zeros, and `0` for zero |
 | `put_number(out, n)` | appends `n` in decimal |
 
+`outcome` writes an evaluator's results as [`tools/difftest/programs.jl`](../../tools/difftest/programs.jl)
+writes Julia's, for the `eval` and `lower` drivers:
+
+| Function | Does |
+|---|---|
+| `outcome::put_outcome(out, o)` | `i` and a word in hex, `f` and a float's bits, `true`, `false`, `nothing`, or the exception's name (`other` for the rest) |
+| `outcome::put_printed(out, bytes)` | a space, then the bytes in hex, or `-` for none |
+| `outcome::put_word(out, w)` | a word in hex, `0` for zero |
+
 ## Running it
 
 It is a library, not run on its own: a driver names `//tests/driver:driver_unproved` in its `deps`
