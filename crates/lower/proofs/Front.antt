@@ -4,7 +4,8 @@
 from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false
 mod Front ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, suc, zero
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌-◌
+from RattleGenerated.Prelude use ◌≤◌
 from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
 from std.Bool use Bool, cond
 from std.Option use Option, some, none
@@ -18,6 +19,16 @@ from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, 
 from Rattle.eval.specs.EvalIr use read_global
 use Rattle.lower.specs.Reval as rv
 use Rattle.lower.specs.Scopes as sc
+use Rattle.ast.specs as a
+use Rattle.eval.specs.Builtins as b
+from Rattle.ast.specs use Expr
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Toplevel, Block, Call, Comparison
+from Rattle.lexer.types use Eq, AmpAmp, BarBar
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lower.specs.Desugar use has_dup, names_of, capply, dsg, shape, by_head
+from std.List use map
+from native.Bool use eqb
+from std.Bool use ◌||◌
 from Rattle.lower.specs.Scopes use Res, r_lit, r_quoted, r_head, r_named, r_kw, r_app, r_bad, global, res, read as sc_read, write as sc_write, Frame,
     Bound, local, declared as b_declared, implicit, in_frame, Opening, open_assigned, open_block, direct, Direct, has_invalid, jl_first, first_err,
     resolve, start, block as r_block
@@ -251,3 +262,151 @@ resolve-flat known c fl =
   let nl = nolocals-top (Opening.binds O) ot.0 in
   let rf = res-flat known (record { top = true; binds = Opening.binds O } ∷ []) false c start fl nl in
   grind (fe.0, fe.1, dd, ot.1, ot.2, rf)
+
+-- ---- M4's statements (layer 3)
+--
+-- The forms on which `eval` and the lowering agree: those `eval` runs, with what both refuse alike.
+-- Left out, where they differ: `if`, `while`, `for`, `let`, `local` and `global` (`eval` has no rule,
+-- the lowering runs them); `x op= y` (`named`: `eval` refuses it, desugaring assigns); `f(a; k = v)`'s
+-- `parameters` node; a destructuring; a repeated keyword name (a lowering error); and a keyword call of
+-- a name that isn't a builtin (`eval`'s `MethodError`, the lowering's `Unsupported`).
+
+abbrev pub EachE : (Expr → Type 0) → List Expr → Type 0
+EachE P [] = Unit {0}
+EachE P (x ∷ xs) = P x × EachE P xs
+
+-- A call's argument: a keyword argument `(kw k v)`, its value covered, or itself covered.
+abbrev pub CallArg : (Expr → Type 0) → Expr → Type 0
+CallArg P (a.app (a.app a.kw (a.sym k sp)) v) = P v
+CallArg P e = P e
+
+-- Whether a call's arguments have a keyword argument.
+abbrev pub kw_any : List Expr → Bool
+kw_any [] = false
+kw_any (x ∷ xs) = e.is_kw x || kw_any xs
+
+-- A call of a builtin by its name: its arguments covered, no keyword name twice, and a keyword call
+-- only of a builtin.
+abbrev pub M4Call : (Expr → Type 0) → List Expr → Type 0
+M4Call P (a.sym f sp ∷ rest) = EachE (CallArg P) rest × (has_dup (names_of (a.sym f sp ∷ rest)) ≡ false)
+  × (kw_any rest ≡ true → eqb (b.op_of f) 0 ≡ false)
+M4Call P other = ⊥
+
+-- A chain's arguments after its first: an operator's name, then an operand, in pairs.
+abbrev pub ChainRest : (Expr → Type 0) → List Expr → Type 0
+ChainRest P [] = Unit {0}
+ChainRest P (a.sym op sp ∷ x ∷ rest) = P x × ChainRest P rest
+ChainRest P other = ⊥
+
+abbrev pub M4Chain : (Expr → Type 0) → List Expr → Type 0
+M4Chain P (x ∷ a.sym op sp ∷ y ∷ rest) = P x × P y × ChainRest P rest
+M4Chain P other = ⊥
+
+abbrev pub M4Eq : (Expr → Type 0) → List Expr → Type 0
+M4Eq P (a.sym x sp ∷ v ∷ []) = P v
+M4Eq P other = ⊥
+
+abbrev pub M4Two : (Expr → Type 0) → List Expr → Type 0
+M4Two P (x ∷ y ∷ []) = P x × P y
+M4Two P other = ⊥
+
+-- A node of M4's, by its head.
+abbrev pub M4Node : (Expr → Type 0) → Head → List Expr → Type 0
+M4Node P Toplevel args = EachE P args
+M4Node P Block args = EachE P args
+M4Node P Call args = M4Call P args
+M4Node P Comparison args = M4Chain P args
+M4Node P (HeadToken Eq) args = M4Eq P args
+M4Node P (HeadToken AmpAmp) args = M4Two P args
+M4Node P (HeadToken BarBar) args = M4Two P args
+M4Node P other args = ⊥
+
+abbrev pub M4Spine : (Expr → Type 0) → Expr → List Expr → Type 0
+M4Spine P (a.lit l sp) [] = Unit {0}
+M4Spine P (a.sym x sp) [] = Unit {0}
+M4Spine P (a.head h sp) args = M4Node P h args
+M4Spine P other args = ⊥
+
+-- An M4 statement, nested `n` levels at most.
+abbrev pub M4 : ℕ → Expr → Type 0
+M4 zero ex = ⊥
+M4 (suc n) ex = M4Spine (M4 n) (a.spine ex).0 (a.spine ex).1
+
+-- ---- An M4 statement desugars to a flat tree
+
+abbrev pub AllFlat : List Core → Bool
+AllFlat [] = true
+AllFlat (c ∷ cs) = Flat c && AllFlat cs
+
+pub flat-capply : (f : Core) (cs : List Core) → Flat f ≡ true → AllFlat cs ≡ true → Flat (capply f cs) ≡ true
+flat-capply f [] ff fc = ff
+flat-capply f (c ∷ cs) ff fc =
+  let p = and-parts (Flat c) (AllFlat cs) fc in flat-capply (c_app f c) cs (grind (ff, p.0)) p.1
+
+-- What the induction gives each argument: desugared with less fuel, flat.
+abbrev pub FlatAt : ℕ → ℕ → Expr → Type 0
+FlatAt n m x = M4 n x → Flat (dsg m x) ≡ true
+
+-- A name desugars to a reference, with any fuel.
+pub flat-sym : (m : ℕ) (x : List ℕ) (sp : a.Span) → Flat (dsg (suc m) (a.sym x sp)) ≡ true
+flat-sym m x sp = refl
+
+-- A call's argument: a keyword argument's value is two levels down.
+pub flat-callarg : (n m : ℕ) (x : Expr) → ((y : Expr) (k : ℕ) → 2 * n ≤ k → FlatAt n k y) → 2 * n + 1 ≤ m
+    → CallArg (M4 n) x → Flat (dsg m x) ≡ true
+flat-callarg n zero x ih le ca = absurd (grind (le))
+flat-callarg n (suc m1) (a.app (a.app a.kw (a.sym k ksp)) v) ih le ca =
+  flat-capply c_kw (c_quoted k ∷ dsg m1 v ∷ []) refl (grind (ih v m1 (grind (le)) ca))
+flat-callarg n (suc m1) other ih le ca = ih other (suc m1) (grind (le)) ca
+
+pub flat-callargs : (n m : ℕ) (xs : List Expr) → ((y : Expr) (k : ℕ) → 2 * n ≤ k → FlatAt n k y) → 2 * n + 1 ≤ m
+    → EachE (CallArg (M4 n)) xs → AllFlat (map (dsg m) xs) ≡ true
+flat-callargs n m [] ih le e = refl
+flat-callargs n m (x ∷ xs) ih le e = grind (flat-callarg n m x ih le e.0, flat-callargs n m xs ih le e.1)
+
+pub flat-each : (n m : ℕ) (xs : List Expr) → ((y : Expr) → FlatAt n m y) → EachE (M4 n) xs → AllFlat (map (dsg m) xs) ≡ true
+flat-each n m [] ih e = refl
+flat-each n m (x ∷ xs) ih e = grind (ih x e.0, flat-each n m xs ih e.1)
+
+pub flat-chainrest : (n m : ℕ) (xs : List Expr) → ((y : Expr) → FlatAt n m y) → 1 ≤ m → ChainRest (M4 n) xs → AllFlat (map (dsg m) xs) ≡ true
+flat-chainrest n m [] ih le e = refl
+flat-chainrest n m (a.sym op sp ∷ x ∷ rest) ih le e = grind (ih x e.0, flat-chainrest n m rest ih le e.1, le)
+flat-chainrest n m other ih le e = absurd e
+
+-- A node of M4's desugars flat, its arguments so (`ih`).
+pub flat-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → ((y : Expr) (k : ℕ) → 2 * n ≤ k → FlatAt n k y)
+    → 2 * n + 1 ≤ m → M4Node (M4 n) h args → Flat (by_head (dsg m) h sp args) ≡ true
+flat-node n m Toplevel sp args ih le e = flat-capply (c_head Toplevel) (map (dsg m) args) refl (flat-each n m args (λ y. ih y m (grind (le))) e)
+flat-node n m Block sp args ih le e = flat-capply (c_head Block) (map (dsg m) args) refl (flat-each n m args (λ y. ih y m (grind (le))) e)
+flat-node n m Call sp (a.sym f fsp ∷ rest) ih le e =
+  grind (e.1, flat-capply (c_head Call) (map (dsg m) (a.sym f fsp ∷ rest)) refl
+    (grind (flat-callargs n m rest ih le e.0, le)))
+flat-node n m Call sp other ih le e = absurd e
+flat-node n m Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) ih le e =
+  flat-capply (c_head Comparison) (map (dsg m) (x ∷ a.sym op osp ∷ y ∷ rest)) refl
+    (grind (ih x m (grind (le)) e.0, ih y m (grind (le)) e.1, flat-chainrest n m rest (λ z. ih z m (grind (le))) (grind (le)) e.2, le))
+flat-node n m Comparison sp other ih le e = absurd e
+flat-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) ih le e = ih v m (grind (le)) e
+flat-node n m (HeadToken Eq) sp other ih le e = absurd e
+flat-node n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) ih le e =
+  flat-capply (c_head (HeadToken AmpAmp)) (map (dsg m) (x ∷ y ∷ [])) refl (grind (ih x m (grind (le)) e.0, ih y m (grind (le)) e.1))
+flat-node n m (HeadToken AmpAmp) sp other ih le e = absurd e
+flat-node n m (HeadToken BarBar) sp (x ∷ y ∷ []) ih le e =
+  flat-capply (c_head (HeadToken BarBar)) (map (dsg m) (x ∷ y ∷ [])) refl (grind (ih x m (grind (le)) e.0, ih y m (grind (le)) e.1))
+flat-node n m (HeadToken BarBar) sp other ih le e = absurd e
+flat-node n m other sp args ih le e = absurd e
+
+-- A spine of M4's desugars flat.
+pub flat-shape : (n m : ℕ) (h : Expr) (args : List Expr) → ((y : Expr) (k : ℕ) → 2 * n ≤ k → FlatAt n k y)
+    → 2 * n + 1 ≤ m → M4Spine (M4 n) h args → Flat (shape (dsg m) h args) ≡ true
+flat-shape n m (a.lit l sp) [] ih le e = refl
+flat-shape n m (a.sym x sp) [] ih le e = refl
+flat-shape n m (a.head h sp) args ih le e = flat-node n m h sp args ih le e
+flat-shape n m other args ih le e = absurd e
+
+-- So an M4 statement desugars flat, with twice its nesting in fuel.
+pub dsg-flat : (n m : ℕ) (x : Expr) → 2 * n ≤ m → M4 n x → Flat (dsg m x) ≡ true
+dsg-flat zero m x le e = absurd e
+dsg-flat (suc n) zero x le e = absurd (grind (le))
+dsg-flat (suc n) (suc m) x le e =
+  flat-shape n m (a.spine x).0 (a.spine x).1 (λ y k lk ey. dsg-flat n k y lk ey) (grind (le)) e
