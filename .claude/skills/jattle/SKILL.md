@@ -82,6 +82,8 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 
 ## Workflow
 
+The whole cycle, with every per-event and periodic duty, is [docs/META_CYCLE.md](../../../docs/META_CYCLE.md).
+
 - Issues are the plan. Start at the pinned entry issue, #246: the plan's epics, the process, and how
   to re-enter. File each new issue under the epic it serves. Recheck open issues periodically. Decisions for the maintainer go on issues
   with the `decision` label. Before each new cycle, check those issues for the maintainer's answers

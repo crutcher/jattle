@@ -1,0 +1,203 @@
+# The meta-cycle
+
+This page maps how work on Jattle moves. It lists what is done every time something happens, what is
+done every so often, and what each activity leads to. It is the one place for those rules; before
+this page they were spread over the entry issue (#246), `AGENTS.md`, the `jattle` skill, and the
+maintainer's instructions to agents.
+
+The page describes; it doesn't run anything. A cycle planner is meant to read it with the recent
+history (the merges, the issues, #39) and schedule the near future for task workers. So each activity
+gives:
+- its **trigger**: an event, or a cadence;
+- what it **does**;
+- what it **leads to**;
+- the **evidence** that shows when it last ran.
+
+When the maintainer gives a new "every time" or "every so often" rule, add it here, in the same
+shape.
+
+## The states
+
+```mermaid
+stateDiagram-v2
+    [*] --> Enter
+    Enter --> Decisions
+    Decisions --> Pick
+    Pick --> Build
+    Pick --> Survey: new component or area
+    Survey --> Build
+    Build --> Plant: the build proves it
+    Build --> Spike: a blocker that can be set aside
+    Spike --> Build: continue around it
+    Build --> Ask: a stall that is the maintainer's to decide
+    Ask --> Pick: proceed on the stated assumption
+    Plant --> Check
+    Check --> Land
+    Land --> AfterMerge
+    AfterMerge --> Decisions: every merge
+    AfterMerge --> Recheck: every few merges
+    AfterMerge --> Boundary: a layer, milestone or foundation is done
+    Recheck --> Decisions
+    Boundary --> Decisions
+```
+
+Each merge goes back to `Decisions` and on to the next item. A merge is not a stopping point, and a
+turn never ends on a plan ("next is X"): X is started. Work stops only for a stall, or for a
+decision that is the maintainer's.
+
+### Enter: a session starts or resumes
+
+1. Read #246: the plan, the process, re-entry.
+2. Read the latest comment on #39, the current state.
+3. Go to `Decisions`.
+
+The tracker (https://claude.ai/artifact/533mgg18Kk1yuMFNYikVYM) shows the open work by dependency.
+
+### Decisions: before every cycle
+
+- Run `gh issue list --label decision --state open --json number,comments`.
+- Read every comment by the maintainer newer than the question.
+- Act on an answer at once:
+  1. acknowledge it on the issue;
+  2. drop the `decision` label;
+  3. do what it says, before other work.
+
+**Evidence:** the `decision` label's open issues, and their last comments.
+
+### Pick: choose the next item
+
+- Take the next open item whose blockers are closed, under the epic in progress (the tracker's
+  leftmost column, "Can start now").
+- Label it `status:in-progress`.
+- Keep the budget about 40:60 between tooling and features: harnesses, fuzzers, matchers, lemma
+  libraries and proof tools on one side, Julia's surface on the other.
+
+**Evidence:** the `status:in-progress` label; the issue's timeline.
+
+### Survey: before a new component, or a design in a new area
+
+- **Needs survey:** list the component's expected users and operations, grounded in how Julia
+  really uses it, and design for that whole surface, not only the first user. Factor mechanics that
+  several components share into internal components. Write the survey into the epic or the design
+  doc before the code.
+- **Prior art:** Julia's source, GHC's and Idris 2's, Simon Peyton Jones's papers, and the
+  Typeclassopedia (#344's report). Cite what bears on the design in the issue.
+- **Reference behaviour** is Julia 1.14 (`tools/reference_julia`). Probe it, and don't trust a
+  recorded probe that hasn't been rerun (`docs/PITFALLS.md`).
+
+### Build: a layer
+
+The loop is in `AGENTS.md` and the `jattle` skill: spec, code and contract, `.dev` until no goal is
+open, then `bazel build` for the verdict. A layer is small, builds and proves on its own, and closes
+an issue or one step of it. Its exits:
+
+- **The build proves it:** go to `Plant`.
+- **A blocker that can be set aside without serious rework:** encapsulate it, open a spike (an issue,
+  or a background agent in its own worktree), and continue around it (`Spike`).
+- **A stall that is the maintainer's to decide:** a "Question for the maintainer" comment, with
+  numbered options and the recommended one, labelled `decision`. Proceed on the stated assumption
+  where that is safe (`Ask`). Ask in the session only when work is truly blocked.
+
+### Plant: break it on purpose
+
+- Plant a bug for each claim, and see the build refuse it.
+- When a proof passes on the first try, plant a false conclusion in it too.
+- Back the file up to the scratchpad and restore it from the copy. Never `git checkout FILE`: it
+  throws away uncommitted work.
+
+**Evidence:** the commit message's "Checked:" lines name the plants.
+
+### Check: the tests that apply
+
+- `bazel test //...`.
+- Against Julia, where there is a driver: `tools/difftest.py`, hand-picked edges, and conformance
+  outputs regenerated with `tests/conformance/regenerate.sh`.
+- For a foundation library: its laws (`check`, `expect`) and a mutation run (`tools/mutants.py`),
+  with each survivor explained.
+
+### Land: one layer becomes a merge
+
+1. Commit. The message says what changed and how it was checked, and ends with the session's
+   trailer lines.
+2. Run the presubmit, which is the only gate, since there is no CI:
+   - the full `tools/presubmit.sh` on a single PR, or on the top layer of a stack;
+   - `tools/presubmit.sh --smoke BASE` between the layers of a stack.
+   It runs long, so run it in the background, and don't edit that tree while it runs.
+3. Push, and open the PR. The body says what changed and how it was checked.
+4. Wait until GitHub's mergeable state is known, then squash-merge, with `(#PR)` in the subject: `gh pr merge N --squash
+   --delete-branch`, or `gh stack merge TOP --squash --yes` for a stack.
+
+Agents merge their own layers once the presubmit has passed; the maintainer reviews afterwards.
+
+**Evidence:** `git log origin/main`; each PR's body.
+
+### AfterMerge: every merge
+
+- Close the issue, or tick its checklist.
+- Refresh the tracker (below) after every merge, or at least every few.
+- Every few merges, post a short progress note on #39: what merged, what is in flight, what is
+  next.
+- Then go back to `Decisions`.
+
+### Recheck: every few merges (about three to five), and at the start of a session
+
+Walk all the open issues, not only those in hand:
+- close what is done, naming the PRs that did it;
+- tick the checklist items that have landed;
+- comment where a later change made an issue easier or different;
+- fix missing or wrong blocked-by links (an issue with no link is a defect of the plan);
+- note what is ready next.
+
+Post a summary on #39. Run a parsimony scan with it (below).
+
+**Evidence:** #39's comments that begin "Recheck".
+
+### Boundary: a layer, milestone or foundation is done
+
+- **A milestone ends:** split the next milestone's epic into task issues; survey its needs; run a
+  parsimony scan and a foundation rescan.
+- **A foundation lands** (an AnTT utility library, `expect`, `check`, `fuzz`, `bench`, the limb
+  library, a new testing mechanic): rescan the components built before it. Wherever one would be
+  simpler, better proved or better tested on the new foundation, file a `backport` issue blocked by
+  the foundation, and do the clearly worthwhile ones.
+- **A testing mechanic is planned:** at once, file a `backport` issue for each existing component
+  that should move to it, blocked by the mechanic's issue, and list it under "Back-ports" in
+  `docs/design/testing.md`.
+
+## Hooks: done every time their event happens
+
+| Event | What to do | Where it shows |
+|---|---|---|
+| A mistake costs a cycle | Add it to `docs/PITFALLS.md`, under where it bites | `git log docs/PITFALLS.md` |
+| A bug in Julia itself | An issue labelled `upstream-julia`: version, minimal reproduction, cause, what Jattle does. Nothing goes upstream without the maintainer | the label |
+| A utility existed but wasn't found, or was misused | An issue labelled `findability`; fix the docs, the index (`docs/LIBRARIES.md`) or the grouping | the label |
+| A constraint from another component | Ask whether that component is drawn too narrowly; generalise it when the result is a natural object | the design issue |
+| Work turns up along the way | A new issue under the epic it serves, with blocked-by links. Plans aren't kept in files | the tracker |
+| A choice that is the maintainer's | A `decision` question on the issue, and continue on the stated assumption | the label |
+| The maintainer answers a `decision` | Act at once (see `Decisions`) | the issue |
+| A message from the maintainer that is ambiguous, or that conflicts with the code | Ask before acting; don't silently swap in a corrected reading | the conversation |
+| "Walk me through" a set of items | One item at a time, and wait for each answer | the conversation |
+| A new recurring rule from the maintainer | Add it to this page | `git log docs/META_CYCLE.md` |
+
+## Periodic and background work
+
+| Activity | Cadence | Runs as | Evidence of the last run |
+|---|---|---|---|
+| Tracker refresh | every merge, at least every few | inline: `tools/dashboard_data.py`, then the upload; see the dashboard's notes | the datasets' `updated.at` |
+| Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
+| Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
+| Parsimony scan: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) | every few merges, and at layer and milestone boundaries | a read-only background agent, which reports only its conclusions | `parsimony` issues; #39 |
+| Foundation rescan | when a foundation lands, and at milestone boundaries | a background agent | `backport` issues |
+| Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
+| Presubmit | before each merge | a background job; the tree stays untouched until it ends | the push hook's record; the PR body |
+| Side requests (the tracker, tools) | when asked | a background agent in its own worktree, opening a PR for the coordinator to merge | the PR |
+| Reference Julia bump | when Julia 1.14.0 is released | inline: `tools/reference_julia`, then the regenerated outputs | `git log tools/reference_julia` |
+
+## Concurrency
+
+- **One writer per tree.** A background agent that edits files works in its own git worktree.
+- **The presubmit holds its tree** until it ends.
+- **The tracker has one writer at a time.** Datasets are updated with `if_version`, and an asset
+  is deleted only once nothing references it.
+- **Stacks are built bottom-up on one line of branches**, and merged bottom-up while the upper layers
+  are still being built. Unrelated parallel PRs on the same files conflict.

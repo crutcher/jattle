@@ -137,6 +137,11 @@ belongs to.
   built from half-written code of the next layer. Work on the next layer in a worktree, or wait; if
   it happened, rerun the stages that ran after the edit on the commit alone, with the edits stashed
   (#378).
+- **A git worktree outside the checkout's folder finds no Rattle.** `MODULE.bazel` and presubmit look
+  for `../rattle` beside the tree, and `user.bazelrc`, which can say where else it is, is ignored by
+  git, so a new worktree has none. Presubmit fails at once with "there is no Rattle checkout". In the
+  worktree, write `user.bazelrc` with `common --override_module=rattle=$HOME/git/rattle/rattle` (the
+  full path) before building.
 
 ## Shell
 
