@@ -1,0 +1,208 @@
+-- `reval` keeps the number of locals (#336): no node adds or drops one, as `set_local`, `undefine` and
+-- the rest only replace entries. The refinement theorem's merge slots, past every local's slot, need it.
+from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false
+mod RevalLen ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero
+from native.List use length, lengths, set
+from std.List use List, [], ◌∷◌
+from std.Bool use cond
+from std.Option use none
+from std.Path use refl, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, bool, nothing
+use Rattle.lower.specs.Reval as rv
+use Rattle.lower.specs.Scopes as sc
+use Rattle.lower.specs.Lower as lw
+from Rattle.lower.crate.proofs.Reval use init-other
+from Rattle.lower.specs.Scopes use Res
+from Rattle.syntax.types use tree-Head as Head
+
+abbrev pub N : rv.RState → ℕ
+N s = length (rv.RState.locals s)
+
+-- A runner that keeps the number of locals.
+abbrev pub Keeps : (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Type 0
+Keeps go = (c : rv.RCtx) (r : Res) (s : rv.RState) → N (go c r s).1 ≡ N s
+
+pub then-len : (x : rv.Flow) (t : rv.RState) (k : Value → rv.RState → rv.Flow × rv.RState)
+    → ((v : Value) (t' : rv.RState) → N (k v t').1 ≡ N t') → N (rv.then_r (x, t) k).1 ≡ N t
+then-len (rv.value v) t k hk = hk v t
+then-len (rv.threw y) t k hk = refl
+then-len rv.broke t k hk = refl
+then-len rv.continued t k hk = refl
+then-len (rv.returned v) t k hk = refl
+then-len rv.starved t k hk = refl
+
+-- `then_r` of a pair, its parts named.
+pub then-len2 : (r : rv.Flow × rv.RState) (k : Value → rv.RState → rv.Flow × rv.RState) (t : rv.RState)
+    → N r.1 ≡ N t → ((v : Value) (t' : rv.RState) → N (k v t').1 ≡ N t') → N (rv.then_r r k).1 ≡ N t
+then-len2 r k t hr hk = grind (then-len r.0 r.1 k hk, hr)
+
+pub decide-len : (v : Value) (a o : rv.RState → rv.Flow × rv.RState) (t : rv.RState)
+    → ((t' : rv.RState) → N (a t').1 ≡ N t') → ((t' : rv.RState) → N (o t').1 ≡ N t') → N (rv.decide_r v a o t).1 ≡ N t
+decide-len (bool true) a o t ha ho = ha t
+decide-len (bool false) a o t ha ho = ho t
+decide-len other a o t ha ho = grind
+
+pub invoke-len : (n : List ℕ) (vs : List Value) (t : rv.RState) → N (rv.invoke_r n vs t).1 ≡ N t
+invoke-len n vs t = refl
+
+pub call_vals-len : (n : List ℕ) (vv : rv.Vals) (t : rv.RState) → N (rv.call_vals n (vv, t)).1 ≡ N t
+call_vals-len n (rv.got vs) t = refl
+call_vals-len n (rv.stopped x) t = refl
+
+pub values-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.values_r go c args t).1 ≡ N t
+values-len go hg c [] t = refl
+values-len go hg c (x ∷ xs) t =
+  elim (go c x t).0 as (λ fl. (go c x t).0 ≡ fl → N (rv.values_r go c (x ∷ xs) t).1 ≡ N t) [
+    | rv.value v ↦ λ e. grind (e, values-len go hg c xs (go c x t).1, hg c x t)
+    | other ↦ λ e. grind (e, hg c x t)
+  ] refl
+
+pub seq-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.seq_r go c args t).1 ≡ N t
+seq-len go hg c [] t = refl
+seq-len go hg c (x ∷ []) t = hg c x t
+seq-len go hg c (x ∷ y ∷ zs) t =
+  elim (go c x t).0 as (λ fl. (go c x t).0 ≡ fl → N (rv.seq_r go c (x ∷ y ∷ zs) t).1 ≡ N t) [
+    | rv.value v ↦ λ e. grind (e, seq-len go hg c (y ∷ zs) (go c x t).1, hg c x t)
+    | other ↦ λ e. grind (e, hg c x t)
+  ] refl
+
+pub indices-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (tv : Value) (k m : ℕ) (args : List Res) (t : rv.RState) → N (rv.indices_r go c tv k m args t).1 ≡ N t
+indices-len go hg c tv k m [] t = refl
+indices-len go hg c tv k m (i ∷ is) t =
+  elim (go (rv.at_index_r c tv k m) i t).0 as (λ fl. (go (rv.at_index_r c tv k m) i t).0 ≡ fl → N (rv.indices_r go c tv k m (i ∷ is) t).1 ≡ N t) [
+    | rv.value v ↦ λ e. grind (e, indices-len go hg c tv (lw.sat_add k 1) m is (go (rv.at_index_r c tv k m) i t).1, hg (rv.at_index_r c tv k m) i t)
+    | other ↦ λ e. grind (e, hg (rv.at_index_r c tv k m) i t)
+  ] refl
+
+pub links-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (prev tv : Value) (args : List Res) (t : rv.RState) → N (rv.links_r go c prev tv args t).1 ≡ N t
+links-len go hg c prev tv [] t = refl
+links-len go hg c prev tv (op ∷ z ∷ rest) t =
+  decide-len tv
+    (λ s1. rv.then_r (go c z s1) (λ w s2. rv.then_r (rv.op_r op prev w s2) (λ t2 s3. rv.links_r go c w t2 rest s3)))
+    (λ s1. (rv.value (bool false), s1)) t
+    (λ s1. then-len2 (go c z s1) _ s1 (hg c z s1)
+      (λ w s2. then-len2 (rv.op_r op prev w s2) _ s2 (grind) (λ t2 s3. links-len go hg c w t2 rest s3)))
+    (λ s1. refl)
+links-len go hg c prev tv (op ∷ []) t = decide-len tv (λ s1. (rv.threw _, s1)) (λ s1. (rv.value (bool false), s1)) t (λ s1. refl) (λ s1. refl)
+
+pub call-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.call_r go c args t).1 ≡ N t
+call-len go hg c (sc.global f ∷ args) t =
+  grind (values-len go hg c (lw.pos_of (lw.classify args)) t, call_vals-len f (rv.values_r go c (lw.pos_of (lw.classify args)) t).0 (rv.values_r go c (lw.pos_of (lw.classify args)) t).1)
+call-len go hg c other t = grind
+
+pub tuple-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.tuple_r go c args t).1 ≡ N t
+tuple-len go hg c args t = grind (values-len go hg c args t, call_vals-len _ (rv.values_r go c args t).0 (rv.values_r go c args t).1)
+
+pub ref-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.ref_r go c args t).1 ≡ N t
+ref-len go hg c [] t = refl
+ref-len go hg c (x ∷ is) t =
+  elim (go c x t).0 as (λ fl. (go c x t).0 ≡ fl → N (rv.ref_r go c (x ∷ is) t).1 ≡ N t) [
+    | rv.value tv ↦ λ e. grind (e, hg c x t, indices-len go hg c tv 1 (length is) is (go c x t).1)
+    | other ↦ λ e. grind (e, hg c x t)
+  ] refl
+
+pub global-len : (x : List ℕ) (c : rv.RCtx) (t : rv.RState) → N (rv.global_r x c t).1 ≡ N t
+global-len x c t = grind
+
+pub and-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.and_r go c args t).1 ≡ N t
+and-len go hg c (x ∷ y ∷ []) t =
+  then-len2 (go c x t) _ t (hg c x t) (λ v s1. decide-len v (go c y) _ s1 (hg c y) (λ s2. refl))
+and-len go hg c other t = grind
+
+pub or-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.or_r go c args t).1 ≡ N t
+or-len go hg c (x ∷ y ∷ []) t =
+  then-len2 (go c x t) _ t (hg c x t) (λ v s1. decide-len v _ (go c y) s1 (λ s2. refl) (hg c y))
+or-len go hg c other t = grind
+
+pub chain-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.chain_r go c args t).1 ≡ N t
+chain-len go hg c (a ∷ op ∷ y ∷ rest) t =
+  then-len2 (go c a t) _ t (hg c a t) (λ x s1. then-len2 (go c y s1) _ s1 (hg c y s1)
+    (λ w s2. then-len2 (rv.op_r op x w s2) _ s2 (grind) (λ tv s3. links-len go hg c w tv rest s3)))
+chain-len go hg c other t = grind
+
+pub if-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.if_r go c args t).1 ≡ N t
+if-len go hg c (k ∷ tb ∷ []) t = then-len2 (go c k t) _ t (hg c k t) (λ v s1. decide-len v (go c tb) _ s1 (hg c tb) (λ s2. refl))
+if-len go hg c (k ∷ tb ∷ x ∷ rest) t = then-len2 (go c k t) _ t (hg c k t) (λ v s1. decide-len v (go c tb) (go c x) s1 (hg c tb) (hg c x))
+if-len go hg c other t = grind
+
+pub return-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.return_r go c args t).1 ≡ N t
+return-len go hg c [] t = refl
+return-len go hg c (x ∷ xs) t = then-len2 (go c x t) _ t (hg c x t) (λ v s1. refl)
+
+-- One iteration's body, as `while_r` runs it.
+abbrev pub after_body : ℕ → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → Res → Res → rv.RState → rv.Flow × rv.RState
+after_body fuel go c k body s1 = elim (go (rv.in_loop_r c) body s1).0 [
+    | rv.value w ↦ rv.while_r fuel go c k body (go (rv.in_loop_r c) body s1).1
+    | rv.continued ↦ rv.while_r fuel go c k body (go (rv.in_loop_r c) body s1).1
+    | rv.broke ↦ (rv.value nothing, (go (rv.in_loop_r c) body s1).1)
+    | other ↦ (other, (go (rv.in_loop_r c) body s1).1)
+  ]
+
+pub while-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (k body : Res) (t : rv.RState) → N (rv.while_r fuel go c k body t).1 ≡ N t
+while-len zero go hg c k body t = refl
+while-len (suc fuel) go hg c k body t =
+  let ab : (s1 : rv.RState) → N (after_body fuel go c k body s1).1 ≡ N s1 = λ s1.
+    elim (go (rv.in_loop_r c) body s1).0 as (λ fl. (go (rv.in_loop_r c) body s1).0 ≡ fl → N (after_body fuel go c k body s1).1 ≡ N s1) [
+      | rv.value w ↦ λ e. grind (e, while-len fuel go hg c k body (go (rv.in_loop_r c) body s1).1, hg (rv.in_loop_r c) body s1)
+      | rv.continued ↦ λ e. grind (e, while-len fuel go hg c k body (go (rv.in_loop_r c) body s1).1, hg (rv.in_loop_r c) body s1)
+      | other ↦ λ e. grind (e, hg (rv.in_loop_r c) body s1)
+    ] refl in
+  then-len2 (go c k t) _ t (hg c k t) (λ v s1. decide-len v (after_body fuel go c k body) (λ s2. (rv.value nothing, s2)) s1 ab (λ s2. refl))
+
+pub node-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (h : Head) (args : List Res) (t : rv.RState) → N (rv.node_r fuel go c h args t).1 ≡ N t
+node-len fuel go hg c h args t =
+  let wl : (k body : Res) → N (rv.while_r fuel go c k body t).1 ≡ N t = λ k body. while-len fuel go hg c k body t in
+  grind (call-len go hg c args t, seq-len go hg c args t, and-len go hg c args t, or-len go hg c args t, chain-len go hg c args t,
+    if-len go hg c args t, return-len go hg c args t, tuple-len go hg c args t, ref-len go hg c args t, wl)
+
+pub undefine-len : (ids : List ℕ) (t : rv.RState) → N (rv.undefine ids t) ≡ N t
+undefine-len [] t = refl
+undefine-len (k ∷ ks) t = grind (undefine-len ks (rv.with_locals (set (rv.RState.locals t) k none) t), lengths)
+
+pub set_local-len : (k : ℕ) (w : Value) (t : rv.RState) → N (rv.set_local k w t) ≡ N t
+set_local-len k w t = grind (lengths)
+
+pub store-len : (x : List ℕ) (w : Value) (t : rv.RState) → N (rv.store_global x w t).1 ≡ N t
+store-len x w t = grind
+
+-- So `reval` keeps it, at every fuel.
+pub reval-len : (f : ℕ) → Keeps (rv.reval f)
+reval-len zero c r t = refl
+reval-len (suc f) c (sc.r_lit l) t = refl
+reval-len (suc f) c (sc.slot k) t = refl
+reval-len (suc f) c (sc.global x) t = global-len x c t
+reval-len (suc f) c (sc.set_slot k v) t = then-len2 (rv.reval f c v t) _ t (reval-len f c v t) (λ w s1. set_local-len k w s1)
+reval-len (suc f) c (sc.set_global x v) t = then-len2 (rv.reval f c v t) _ t (reval-len f c v t) (λ w s1. store-len x w s1)
+reval-len (suc f) c (sc.block ids body) t = reval-len f c body (rv.undefine ids t) ∙ undefine-len ids t
+reval-len (suc f) c (sc.init k v (sc.block ids body)) t =
+  then-len2 (rv.reval f c v t) _ t (reval-len f c v t)
+    (λ w s1. reval-len f c body (rv.set_local k w (rv.undefine ids s1)) ∙ set_local-len k w (rv.undefine ids s1) ∙ undefine-len ids s1)
+reval-len (suc f) c (sc.init k v body) t =
+  let io = init-other f c k v body t (λ ids inner e. grind (e)) in
+  grind (io, then-len2 (rv.reval f c v t) (λ w s1. rv.reval f c body (rv.set_local k w s1)) t (reval-len f c v t)
+    (λ w s1. reval-len f c body (rv.set_local k w s1) ∙ set_local-len k w s1))
+reval-len (suc f) c (sc.r_seq x y) t = then-len2 (rv.reval f c x t) _ t (reval-len f c x t) (λ w s1. reval-len f c y s1)
+reval-len (suc f) c sc.void t = refl
+reval-len (suc f) c (sc.r_head h) t = node-len f (rv.reval f) (reval-len f) c h [] t
+reval-len (suc f) c (sc.r_app g a) t =
+  elim (lw.rspine (sc.r_app g a)).0 as (λ bt. (lw.rspine (sc.r_app g a)).0 ≡ bt → N (rv.reval (suc f) c (sc.r_app g a) t).1 ≡ N t) [
+    | sc.r_head h ↦ λ e. grind (e, node-len f (rv.reval f) (reval-len f) c h (lw.rspine (sc.r_app g a)).1 t)
+    | other ↦ λ e. grind (e)
+  ] refl
+reval-len (suc f) c other t = grind
