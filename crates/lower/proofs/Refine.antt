@@ -10,8 +10,10 @@ from std.Option use some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from std.List use append_assoc
 from Rattle.ir.specs.Linear use LOperand
-from Rattle.base.specs use Value, Outcome, ok, thrown
-from Rattle.ir.specs use CodeInfo, atom, global, main, ssa
+from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
+from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable
+from Rattle.ir.specs.Linear use l_unreachable, l_literal
+from Rattle.base.specs use unsupported
 from Rattle.ir.specs.Linear use Linear, Item, item, l_atom, l_global, l_temp, renumber, tables, stmts, stmt, operand, numbered
 from Rattle.ir.specs.Lemmas.Renumber use count, stmts-at, numbered-temp, numbered-temps, stmts-length, count-append, numbered-count
 from Rattle.eval.specs.EvalIr use Machine, Frame, read, read_global, put_value, finished, stmt_at, step
@@ -19,6 +21,8 @@ from Rattle.eval.specs.Lemmas.Walk use walk, at, ended
 use Rattle.lower.specs.Lower as lw
 use Rattle.lower.specs.Reval as rv
 use Rattle.lower.specs.Scopes as sc
+use Rattle.eval.specs.Eval as e
+from Rattle.ast.specs use Lit
 
 -- A global read's statement, walked: as `reval` reads the global, it goes on with the value stored, or
 -- the run ends with the exception.
@@ -83,3 +87,50 @@ global-node n f c rc x b post lin m s tc trc is h same room =
   let core2 : Ends lin xs (lw.cmp (suc n) c (sc.global x) b).0 m (rv.flow_of (read_global x (Machine.process m))) =
     subst (λ (q : LOperand). Ends lin xs q m (rv.flow_of (read_global x (Machine.process m)))) (sym op) core in
   subst (λ (fl : rv.Flow). Ends lin xs (lw.cmp (suc n) c (sc.global x) b).0 m fl) (sym ev) core2
+
+-- ---- The general conclusion: from statement `j`, some steps reach `j'` (the node's end) with its
+-- operand reading `reval`'s value; or the run ends with `reval`'s exception. The process is
+-- `reval`'s either way. (`break`, `continue` and `return` join with the nodes that make them.)
+abbrev pub Sim : Linear → ℕ → ℕ → LOperand → Machine → rv.Flow → rv.RState → Type 0
+Sim lin j j' op m (rv.value v) s' =
+  (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ at j' m') × (read (renumber lin) (operand (tables lin).0 op) m' ≡ ok v)
+  × (Machine.process m' ≡ rv.RState.process s')
+Sim lin j j' op m (rv.threw y) s' =
+  (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ ended (finished (thrown y)) m') × (Machine.process m' ≡ rv.RState.process s')
+Sim lin j j' op m other s' = Unit {0}
+
+-- An `unreachable` statement, walked: the run ends with `Unsupported`.
+pub unreachable-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t l_unreachable ∷ ys)
+    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown unsupported)) m
+unreachable-walks lin xs ys t m is =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some unreachable =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t l_unreachable) in
+  grind (found)
+
+-- ---- Layer 2: a literal
+
+-- A literal `lit_value` gives emits nothing: no step reaches its end, and its operand is the value.
+-- One it doesn't (a wide integer, #293) is `unreachable`, which throws `Unsupported` when it runs, as
+-- `reval`'s literal does.
+pub literal-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (l : Lit) (b : lw.Build) (post : List Item) (lin : Linear)
+    (m : Machine) (s : rv.RState)
+    → Linear.items lin ≡ lw.Build.items (lw.cmp (suc n) c (sc.r_lit l) b).1 ++ post
+    → Machine.process m ≡ rv.RState.process s
+    → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp (suc n) c (sc.r_lit l) b).1) + 1)
+        (lw.cmp (suc n) c (sc.r_lit l) b).0 m (rv.reval (suc f) rc (sc.r_lit l) s).0 (rv.reval (suc f) rc (sc.r_lit l) s).1
+literal-node n f c rc l b post lin m s is same =
+  elim (e.lit_value l) as (λ o. e.lit_value l ≡ o
+      → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp (suc n) c (sc.r_lit l) b).1) + 1)
+          (lw.cmp (suc n) c (sc.r_lit l) b).0 m (rv.reval (suc f) rc (sc.r_lit l) s).0 (rv.reval (suc f) rc (sc.r_lit l) s).1) [
+    | ok v ↦ λ ev.
+        let j = count (lw.Build.items b) + 1 in
+        let here : Sim lin j j (l_literal v) m (rv.value v) s = (0, m, refl, refl, same) in
+        grind (ev, here)
+    | thrown y ↦ λ ev.
+        let shape : Linear.items lin ≡ lw.Build.items b ++ (item (lw.Build.temps b) l_unreachable ∷ post) = grind (is, ev, append_assoc) in
+        let j = count (lw.Build.items b) + 1 in
+        let ends : Sim lin j (count (lw.Build.items b ++ (item (lw.Build.temps b) l_unreachable ∷ [])) + 1) (l_literal nothing)
+            m (rv.threw unsupported) s = (1, m, unreachable-walks lin (lw.Build.items b) post (lw.Build.temps b) m shape, same) in
+        grind (ev, ends)
+  ] refl
