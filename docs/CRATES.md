@@ -52,6 +52,10 @@ between the summary and **How it is checked**.
 - **Public items** have a one-line summary and their contract in words.
 - **A proved library** has tests or laws beyond its proofs, and each claim was checked by planting a
   bug and seeing the build refuse it.
+- **A proof ledger:** a top-level library crate has `PROOFS.md`, one row per claim it makes, with
+  its status and what it rests on (#369). `tools/proof_ledger.py` checks it, and `tools/crate_docs.py`
+  checks that it exists. The README's **How it is checked** tells the story, and the ledger lists the
+  claims.
 - **Size:** under `tools/crate_size.py`'s budget, or with an issue to split it (#143).
 - **Listed:** a library or lemma library has a row in [LIBRARIES.md](LIBRARIES.md); a tool, in
   [tools/README.md](../tools/README.md).

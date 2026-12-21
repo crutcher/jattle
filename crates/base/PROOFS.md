@@ -1,0 +1,13 @@
+# base: proof ledger
+
+What `base` claims, and how each claim stands (#369; the format is `tools/proof_ledger.py`'s).
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `base.int64` | the `Int64` builtins are two's complement arithmetic, as Julia's | proved: `add` | |
+| `base.float64` | the `Float64` builtins are IEEE binary64, as Julia's | proved: `fadd` | |
+| `base.mixed` | mixed comparisons are IEEE's with the integer's exact value | proved: `int_lt_float` | |
+| `base.print` | `print` of an `Int64`, a `Bool`, `nothing` and a `Float64` (shortest digits) | proved: `print_float` | |
+| `base.shortest` | the shortest digits read back as the same float (#322) | proved: `shortest` | |
+| `base.same` | `same` is `===` | proved: `same` | |
+| `base.julia` | the builtins are Julia's | checked: `difftest base iadd`, and the other ops of `difftest base` | |
