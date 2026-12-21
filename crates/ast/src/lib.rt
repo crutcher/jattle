@@ -40,6 +40,18 @@ impl Model for Lit {
     ghost Bool = { specs.bool };
 }
 
+/// Where a node is in the source (`specs.Span`, #360): its first byte, and the byte after its last.
+#[derive(Clone, Copy, Drop)]
+pub struct Span {
+    pub start: usize,
+    pub stop: usize,
+}
+
+impl Model for Span {
+    ghost Value = { specs.Span };
+    ghost Span = { λ start stop. record { start = start; stop = stop } };
+}
+
 /// Julia's `Expr` as an application spine (`specs.Expr`): a node is its head applied to its
 /// arguments one at a time.
 #[derive(Drop)]
@@ -47,7 +59,8 @@ impl Model for Lit {
 pub enum Expr {
     Lit(Lit),
     Sym(Vec<u8>),
-    Head(Head),
+    /// A node's head, with the node's span.
+    Head(Head, Span),
     /// `kw`, the head of a keyword argument.
     Kw,
     App(Box<(Expr, Expr)>),
@@ -83,7 +96,7 @@ pub fn copy_expr(e: &Expr) -> Expr
     match e {
         Expr::Lit(l) => Expr::Lit(copy_lit(l)),
         Expr::Sym(x) => Expr::Sym(x.clone()),
-        Expr::Head(h) => Expr::Head(*h),
+        Expr::Head(h, sp) => Expr::Head(*h, *sp),
         Expr::Kw => Expr::Kw,
         Expr::App(p) => Expr::App(Box::new((copy_expr(&p.0), copy_expr(&p.1)))),
         Expr::Named(t) => Expr::Named(t.clone()),
@@ -193,23 +206,23 @@ fn is_infix(n: &Node) -> bool
 /// Where an inner node's spine starts, from its arguments given the latest first: parentheses give
 /// their one argument, an infix call its operator applied to its first argument, and any other node
 /// its head. With the arguments still to apply, the latest first.
-fn start(n: &Node, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
-    ensures prefix { specs.prefix_call n.now ≡ true → (result.0 ≡ specs.head n.now.head) × (result.1 ≡ rev) }
-    ensures other { specs.prefix_call n.now ≡ false → specs.call_expr n.now (reverse rev) ≡ specs.apply result.0 (reverse result.1) }
+fn start(n: &Node, sp: Span, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
+    ensures prefix { specs.prefix_call n.now ≡ true → (result.0 ≡ specs.head n.now.head sp) × (result.1 ≡ rev) }
+    ensures other { specs.prefix_call n.now ≡ false → specs.call_expr n.now sp (reverse rev) ≡ specs.apply result.0 (reverse result.1) }
 {
     let mut rest = rev;
     let parens = same_head(n.head, Head::Parens);
     if parens && (rest.len() == 1) {
         return match rest.pop() {
             Some(a) => (a, Vec::new()),
-            None => (Expr::Head(n.head), Vec::new()),
+            None => (Expr::Head(n.head, sp), Vec::new()),
         };
     }
     if !parens && same_head(n.head, Head::Call) && is_infix(n) && (rest.len() >= 2) {
         match rest.pop() {
             Some(a) => match rest.pop() {
                 Some(b) => {
-                    let f = Expr::App(Box::new((Expr::App(Box::new((Expr::Head(n.head), b))), a)));
+                    let f = Expr::App(Box::new((Expr::App(Box::new((Expr::Head(n.head, sp), b))), a)));
                     return (f, rest);
                 }
                 None => {}
@@ -217,21 +230,21 @@ fn start(n: &Node, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
             None => {}
         }
     }
-    (Expr::Head(n.head), rest)
+    (Expr::Head(n.head, sp), rest)
 }
 
 /// An inner node from its arguments, given the latest first (`specs.inner_expr` of them reversed):
 /// M5's heads by their rules, and any other by `call_expr`.
-fn inner_expr(n: &Node, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.inner_expr n.now (reverse rev) }
+fn inner_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.inner_expr n.now sp (reverse rev) }
 {
     if same_head(n.head, Head::DotsIdentifier) {
         return Expr::Sym(dots_name(n.flags));
     }
     if is_m5(n.head) {
-        return m5_node(n.head, rev);
+        return m5_node(n.head, sp, rev);
     }
-    call_expr(n, rev)
+    call_expr(n, sp, rev)
 }
 
 /// `..` or `...` as a name (1.14): its numeric flags count the dots (`specs.dots_name`).
@@ -272,7 +285,7 @@ fn has_head(h: Head, e: &Expr) -> bool
 {
     match e {
         Expr::App(p) => has_head(h, &p.0),
-        Expr::Head(g) => same_head(*g, h),
+        Expr::Head(g, _) => same_head(*g, h),
         _ => false,
     }
 }
@@ -288,9 +301,9 @@ fn to_eq(e: Expr) -> Expr
                 Expr::App(q) => {
                     let (h, a) = *q;
                     match h {
-                        Expr::Head(hd) => {
+                        Expr::Head(hd, sp) => {
                             let to = if same_head(hd, Head::Token(Kind::KwIn)) { Head::Token(Kind::Eq) } else { hd };
-                            Expr::App(Box::new((Expr::App(Box::new((Expr::Head(to), a))), b)))
+                            Expr::App(Box::new((Expr::App(Box::new((Expr::Head(to, sp), a))), b)))
                         }
                         other => Expr::App(Box::new((Expr::App(Box::new((other, a))), b))),
                     }
@@ -311,11 +324,11 @@ fn retag(e: Expr) -> Expr
             let (f, a) = *p;
             Expr::App(Box::new((retag(f), to_eq(a))))
         }
-        Expr::Head(h) => {
+        Expr::Head(h, sp) => {
             if same_head(h, Head::Iteration) {
-                Expr::Head(Head::Block)
+                Expr::Head(Head::Block, sp)
             } else {
-                Expr::Head(h)
+                Expr::Head(h, sp)
             }
         }
         other => other,
@@ -330,11 +343,11 @@ fn iterspec(e: Expr) -> Expr
         Expr::App(p) => {
             let (f, a) = *p;
             match f {
-                Expr::Head(h) => {
+                Expr::Head(h, sp) => {
                     if same_head(h, Head::Iteration) {
                         to_eq(a)
                     } else {
-                        Expr::App(Box::new((Expr::Head(h), a)))
+                        Expr::App(Box::new((Expr::Head(h, sp), a)))
                     }
                 }
                 g => {
@@ -367,11 +380,11 @@ fn let_binds(e: Expr) -> Expr
         Expr::App(p) => {
             let (f, a) = *p;
             match f {
-                Expr::Head(h) => {
+                Expr::Head(h, sp) => {
                     if same_head(h, Head::Block) & lone(&a) {
                         a
                     } else {
-                        Expr::App(Box::new((Expr::Head(h), a)))
+                        Expr::App(Box::new((Expr::Head(h, sp), a)))
                     }
                 }
                 g => Expr::App(Box::new((g, a))),
@@ -383,8 +396,8 @@ fn let_binds(e: Expr) -> Expr
 
 /// `x += y` from the green tree's `op=` over `x`, `+` and `y`, given the latest first (`specs.op_eq`);
 /// `+=` from an `op=` over `+` alone.
-fn op_eq(rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.op_eq (reverse rev) }
+fn op_eq(sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.op_eq sp (reverse rev) }
 {
     let mut rest = rev;
     if rest.len() == 1 {
@@ -397,13 +410,13 @@ fn op_eq(rev: Vec<Expr>) -> Expr
             Some(other) => {
                 let mut one = Vec::new();
                 one.push(other);
-                return fold(Expr::Head(Head::OpEq), one);
+                return fold(Expr::Head(Head::OpEq, sp), one);
             }
             None => return Expr::Kw,
         }
     }
     if rest.len() != 3 {
-        return fold(Expr::Head(Head::OpEq), rest);
+        return fold(Expr::Head(Head::OpEq, sp), rest);
     }
     match rest.pop() {
         Some(l) => match rest.pop() {
@@ -415,7 +428,7 @@ fn op_eq(rev: Vec<Expr>) -> Expr
                         Expr::App(Box::new((Expr::App(Box::new((Expr::Named(name), l))), r)))
                     }
                     other => {
-                        let f = Expr::App(Box::new((Expr::Head(Head::OpEq), l)));
+                        let f = Expr::App(Box::new((Expr::Head(Head::OpEq, sp), l)));
                         Expr::App(Box::new((Expr::App(Box::new((f, other))), r)))
                     }
                 },
@@ -436,20 +449,20 @@ fn is_m5(h: Head) -> bool
 }
 
 /// A node with one of M5's heads, from its arguments given the latest first (`specs.m5_node`).
-fn m5_node(h: Head, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.m5_node h (reverse rev) }
+fn m5_node(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.m5_node h sp (reverse rev) }
 {
     if same_head(h, Head::Token(Kind::Question)) {
-        return fold(Expr::Head(Head::Token(Kind::KwIf)), rev);
+        return fold(Expr::Head(Head::Token(Kind::KwIf), sp), rev);
     }
     if same_head(h, Head::OpEq) {
-        return op_eq(rev);
+        return op_eq(sp, rev);
     }
     let mut rest = rev;
     match rest.pop() {
         Some(a) => {
             let b = if same_head(h, Head::Token(Kind::KwElseif)) {
-                Expr::App(Box::new((Expr::Head(Head::Block), a)))
+                Expr::App(Box::new((Expr::Head(Head::Block, sp), a)))
             } else if same_head(h, Head::Token(Kind::KwFor)) {
                 iterspec(a)
             } else {
@@ -459,18 +472,18 @@ fn m5_node(h: Head, rev: Vec<Expr>) -> Expr
         }
         None => {}
     }
-    fold(Expr::Head(h), rest)
+    fold(Expr::Head(h, sp), rest)
 }
 
 // ---- Calls, parentheses, and every other head
 
 /// A node that isn't one of M5's, from its arguments given the latest first (`specs.call_expr` of
 /// them reversed).
-fn call_expr(n: &Node, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.call_expr n.now (reverse rev) }
+fn call_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.call_expr n.now sp (reverse rev) }
 {
     let k = prefix_call(n);
-    let (mut f, mut rest) = start(n, rev);
+    let (mut f, mut rest) = start(n, sp, rev);
     // The earliest argument is at the end: the callee, then the rest, keyword arguments among them.
     let mut later = false;
     // A trailing `parameters` argument, first here, goes just after the callee (#327).
@@ -506,7 +519,7 @@ fn is_params(e: &Expr) -> bool
 {
     match e {
         Expr::App(p) => is_params(&p.0),
-        Expr::Head(h) => same_head(*h, Head::Parameters),
+        Expr::Head(h, _) => same_head(*h, Head::Parameters),
         _ => false,
     }
 }
@@ -542,11 +555,11 @@ fn to_kw(e: Expr) -> Expr
                 Expr::App(q) => {
                     let (h, a) = *q;
                     match h {
-                        Expr::Head(hd) => {
+                        Expr::Head(hd, sp) => {
                             if same_head(hd, Head::Token(Kind::Eq)) {
                                 Expr::App(Box::new((Expr::App(Box::new((Expr::Kw, a))), b)))
                             } else {
-                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd), a))), b)))
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, sp), a))), b)))
                             }
                         }
                         other => Expr::App(Box::new((Expr::App(Box::new((other, a))), b))),
@@ -579,7 +592,8 @@ pub fn to_expr(src: &[u8], nodes: &[Node]) -> Option<Expr>
             match take_args(n.descendants, &mut stack) {
                 None => return None,
                 Some(rev) => {
-                    let expr = if is_trivia(*n) { None } else { Some(inner_expr(n, rev)) };
+                    let sp = Span { start: if at >= n.span { at - n.span } else { 0 }, stop: at };
+                    let expr = if is_trivia(*n) { None } else { Some(inner_expr(n, sp, rev)) };
                     stack.push(Entry { more: n.descendants, expr });
                 }
             }
