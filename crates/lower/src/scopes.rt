@@ -48,6 +48,8 @@ pub enum Error {
     ShortTuple,
     /// A call's keyword name repeated (#397).
     RepeatedKw,
+    /// `&x` (#405).
+    InvalidSyntax,
     /// `for outer x` with no local `x` in an enclosing scope (`sc.outer_missing`).
     OuterMissing,
 }
@@ -57,6 +59,7 @@ impl Model for Error {
     ghost Conflict = { sc.conflict };
     ghost ShortTuple = { sc.short_tuple };
     ghost RepeatedKw = { sc.repeated_kw };
+    ghost InvalidSyntax = { sc.invalid_syntax };
     ghost OuterMissing = { sc.outer_missing };
 }
 
@@ -491,23 +494,23 @@ fn check_outers(env: &[Frame], xs: Vec<Vec<u8>>, st: State) -> State
     st1
 }
 
-/// The first syntax error JuliaLowering finds while desugaring (`sc.first_err`): a short
+/// The first syntax error JuliaLowering finds while desugaring (`sc.jl_first`): a short
 /// destructuring, or a call's repeated keyword name; each node's own before its parts', left to right.
-fn first_err(c: &Core) -> Option<Error>
-    ensures { result ≡ sc.first_err c.now }
+fn jl_first(c: &Core) -> Option<Error>
+    ensures { result ≡ sc.jl_first c.now }
 {
     match c {
-        Core::App(p) => or_else(first_err(&p.0), &p.1),
-        Core::Assign(_, v) => first_err(v),
-        Core::Scope(_, b) => first_err(b),
-        Core::LetIn(_, _, p) => or_else(first_err(&p.0), &p.1),
-        Core::LoopFor(_, p) => or_else(first_err(&p.0), &p.1),
-        Core::Seq(p) => or_else(first_err(&p.0), &p.1),
+        Core::App(p) => jl_or_else(jl_first(&p.0), &p.1),
+        Core::Assign(_, v) => jl_first(v),
+        Core::Scope(_, b) => jl_first(b),
+        Core::LetIn(_, _, p) => jl_or_else(jl_first(&p.0), &p.1),
+        Core::LoopFor(_, p) => jl_or_else(jl_first(&p.0), &p.1),
+        Core::Seq(p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::Destructure(p) => {
             if short(&p.0, &p.1) {
                 Some(Error::ShortTuple)
             } else {
-                first_err(&p.1)
+                jl_first(&p.1)
             }
         }
         Core::KwRepeat => Some(Error::RepeatedKw),
@@ -515,13 +518,42 @@ fn first_err(c: &Core) -> Option<Error>
     }
 }
 
-/// A first error found, or the next part's (`sc.or_else` of `sc.first_err`).
-fn or_else(a: Option<Error>, b: &Core) -> Option<Error>
-    ensures { result ≡ sc.or_else a (sc.first_err b.now) }
+/// A first error found, or the next part's (`sc.or_else` of `sc.jl_first`).
+fn jl_or_else(a: Option<Error>, b: &Core) -> Option<Error>
+    ensures { result ≡ sc.or_else a (sc.jl_first b.now) }
 {
     match a {
         Some(e) => Some(e),
-        None => first_err(b),
+        None => jl_first(b),
+    }
+}
+
+/// Whether a statement has an `&` (`sc.has_invalid`).
+fn has_invalid(c: &Core) -> bool
+    ensures { result ≡ sc.has_invalid c.now }
+{
+    match c {
+        Core::App(p) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::Assign(_, v) => has_invalid(v),
+        Core::Scope(_, b) => has_invalid(b),
+        Core::LetIn(_, _, p) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::LoopFor(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::Seq(p) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::Destructure(p) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::Invalid => true,
+        _ => false,
+    }
+}
+
+/// The statement's first syntax error: an `&` anywhere, before all the others; else `jl_first`'s
+/// (`sc.first_err`).
+fn first_err(c: &Core) -> Option<Error>
+    ensures { result ≡ sc.first_err c.now }
+{
+    if has_invalid(c) {
+        Some(Error::InvalidSyntax)
+    } else {
+        jl_first(c)
     }
 }
 
@@ -608,6 +640,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         }
         Core::TheElem => (Res::Elem, st),
         Core::KwRepeat => (Res::Bad, st),
+        Core::Invalid => (Res::Bad, st),
         Core::Bad => (Res::Bad, st),
     }
 }

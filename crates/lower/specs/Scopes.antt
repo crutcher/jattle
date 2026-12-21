@@ -25,7 +25,7 @@ from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
-    destructure, pnames, next_outer, the_elem, kw_repeat
+    destructure, pnames, next_outer, the_elem, kw_repeat, invalid
 
 -- ---- Names (compared by `lexer`'s `same`)
 
@@ -145,6 +145,8 @@ pub data Error : Type 0 where
   short_tuple : Error
   -- A call's keyword name repeated (#397): Julia's syntax error, before the statement's others.
   repeated_kw : Error
+  -- `&x` (#405): Julia's invalid syntax.
+  invalid_syntax : Error
   -- `for outer x` with no local `x` in an enclosing scope (#338).
   outer_missing : Error
 
@@ -284,16 +286,33 @@ abbrev pub or_else : Option Error → Option Error → Option Error
 or_else (some e) b = some e
 or_else none b = b
 
+abbrev pub jl_first : Core → Option Error
+jl_first (c_app f a) = or_else (jl_first f) (jl_first a)
+jl_first (assign x v) = jl_first v
+jl_first (scope k b) = jl_first b
+jl_first (let_in k x v b) = or_else (jl_first v) (jl_first b)
+jl_first (loop_for l it b) = or_else (jl_first it) (jl_first b)
+jl_first (c_seq a b) = or_else (jl_first a) (jl_first b)
+jl_first (destructure p v) = cond (short p v) (some short_tuple) (jl_first v)
+jl_first kw_repeat = some repeated_kw
+jl_first other = none
+
+-- Whether a statement has an `&`.
+abbrev pub has_invalid : Core → Bool
+has_invalid (c_app f a) = has_invalid f || has_invalid a
+has_invalid (assign x v) = has_invalid v
+has_invalid (scope k b) = has_invalid b
+has_invalid (let_in k x v b) = has_invalid v || has_invalid b
+has_invalid (loop_for l it b) = has_invalid it || has_invalid b
+has_invalid (c_seq a b) = has_invalid a || has_invalid b
+has_invalid (destructure p v) = has_invalid p || has_invalid v
+has_invalid invalid = true
+has_invalid other = false
+
+-- The statement's first syntax error: an `&` anywhere, which JuliaLowering finds before all the
+-- others (#405); else `jl_first`'s.
 abbrev pub first_err : Core → Option Error
-first_err (c_app f a) = or_else (first_err f) (first_err a)
-first_err (assign x v) = first_err v
-first_err (scope k b) = first_err b
-first_err (let_in k x v b) = or_else (first_err v) (first_err b)
-first_err (loop_for l it b) = or_else (first_err it) (first_err b)
-first_err (c_seq a b) = or_else (first_err a) (first_err b)
-first_err (destructure p v) = cond (short p v) (some short_tuple) (first_err v)
-first_err kw_repeat = some repeated_kw
-first_err other = none
+first_err c = cond (has_invalid c) (some invalid_syntax) (jl_first c)
 
 -- `res known env in_hard c st`: `c` resolved in the frames `env`, `in_hard` if a hard block encloses it.
 abbrev pub res : List (List ℕ) → List Frame → Bool → Core → State → Res × State
@@ -339,6 +358,7 @@ res known env h (next_outer x) st = elim (lookup (outside env) x) [
 ]
 res known env h the_elem st = (r_elem, st)
 res known env h kw_repeat st = (r_bad, st)
+res known env h invalid st = (r_bad, st)
 res known env h c_bad st = (r_bad, st)
 
 abbrev pub start : State
