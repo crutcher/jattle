@@ -5,16 +5,20 @@
 //! equal to `specs.interpret`, running it through lowering (#335). The `jattle` binary reads the file
 //! and writes what this gives.
 
+pub mod lines;
+
 use ast::to_expr;
 use base::values::Outcome;
 use core::marker::Model;
 use eval::process::{Event, Stream};
-use lower::run::{run_program, Ended};
+use lower::run::{run_program_at, Ended};
 use syntax::classes::is_error;
 use syntax::parser::same_head;
 use syntax::stream::Diagnostic;
 use syntax::tree::{Head, Node};
 use syntax::validate::parse_validated;
+
+ghost { use Rattle.lower.specs.Run as rn };
 
 /// The parser's nesting bound (`specs.depth`).
 pub const DEPTH: usize = 2000;
@@ -69,11 +73,13 @@ fn settle(e: Ending) -> Ending
 
 /// An `Expr` run through lowering from no globals (`specs.lowered`), appending what it writes to
 /// stdout to `out`.
-fn lowered(x: ast::Expr, out: &mut Vec<u8>) -> Ending
+fn lowered(x: ast::Expr, out: &mut Vec<u8>, at: &mut u64) -> Ending
     ensures { result ≡ (specs.lowered specs.fuel x).0 }
     ensures printed { out.new ≡ out.old ++ (specs.lowered specs.fuel x).1 }
+    ensures at { at.new ≡ (rn.run_program_at specs.fuel x).2 }
 {
-    let (ended, p) = run_program(FUEL, x);
+    let (ended, p, k) = run_program_at(FUEL, x);
+    *at = k;
     stdout_of(&p.trace, out);
     match ended {
         Ended::Ran(o) => Ending::Ran(o),
@@ -176,22 +182,52 @@ pub fn interpret(src: &[u8], out: &mut Vec<u8>) -> Ending
     ensures { result ≡ (specs.interpret src.now).0 }
     ensures printed { out.new ≡ out.old ++ (specs.interpret src.now).1 }
 {
+    let mut line: Option<usize> = None;
+    interpret_line(src, out, &mut line)
+}
+
+/// `interpret`, and the line of the top-level statement that stopped the run, if one did
+/// (`specs.run_line`, #360): `julia FILE`'s `in expression starting at FILE:LINE`.
+pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>) -> Ending
+    ensures { result ≡ (specs.interpret src.now).0 }
+    ensures printed { out.new ≡ out.old ++ (specs.interpret src.now).1 }
+    ensures line { line.new ≡ specs.run_line src.now }
+{
+    *line = None;
     if src.len() >= 0x1000000000000000 {
         return Ending::TooLarge;
     }
     let (nodes, found) = parse_validated(DEPTH, src);
+    let mut at: u64 = 0;
     if has_error(&found) {
         // The statements before the first error run, as Julia's `include` runs them (#315).
         return match before_error(&nodes) {
             None => Ending::SyntaxError,
             Some(kept) => match to_expr(src, &kept) {
-                None => Ending::SyntaxError,
-                Some(x) => settle(lowered(x, out)),
+                None => {
+                    *line = lines::stmt_line(src, &kept, 0);
+                    Ending::SyntaxError
+                }
+                Some(x) => {
+                    let e = settle(lowered(x, out, &mut at));
+                    *line = lines::stmt_line(src, &kept, at);
+                    e
+                }
             },
         };
     }
     match to_expr(src, &nodes) {
-        None => Ending::SyntaxError,
-        Some(x) => lowered(x, out),
+        None => {
+            *line = lines::stmt_line(src, &nodes, 0);
+            Ending::SyntaxError
+        }
+        Some(x) => {
+            let e = lowered(x, out, &mut at);
+            *line = lines::stmt_line(src, &nodes, at);
+            e
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

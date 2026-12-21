@@ -17,6 +17,7 @@ gives.
 | Item | Contract |
 |---|---|
 | `interpret(src, out)` | `specs.interpret src`: `TooLarge` for a source of 2^60 bytes or more (the parser's bound); if a diagnostic is an error, the top-level statements before the first that holds an error node run, as Julia's `include` runs them (#315), and then `SyntaxError`, unless one of them ends otherwise (`before_error`, `partial`, `settle`); with no `Expr`, `SyntaxError`; else how `run_program` with fuel `FUEL` ends it (`lowered`). The output, what the run writes to stdout, is appended to `out`. |
+| `interpret_line(src, out, line)` | `interpret`, and `line` the line of the top-level statement that stopped the run, if one did (`specs.run_line`, #360): what `julia FILE` prints after an uncaught error, `in expression starting at FILE:LINE`. `interpret` calls it. `lines` reads the line off the parse: the top-level statements (`top_stmts`), a node's first byte (`first_byte`), and a byte's line (`line_at`), each equal to `specs/Lines.antt`. |
 | `Ending` | `Ran(Outcome)`, `SyntaxError`, `TooLarge`, `LoweringError` (Julia's `syntax:` error, from lowering), `RanOut` (a statement out of fuel) (`specs.Ending`). |
 | `DEPTH`, `FUEL` | The parser's nesting bound, 2000 (#108), and the evaluator's fuel, 1,000,000 steps a statement. |
 
@@ -24,6 +25,7 @@ gives.
 
 | File | What it defines |
 |---|---|
+| [`Lines.antt`](specs/Lines.antt) | A top-level statement's line (#360): `roots`, `stmts`, `top_stmts`, `first_byte`, `newlines`, `line_at`, `stmt_line`. |
 | [`Lib.antt`](specs/Lib.antt) | `Ending`, `depth`, `fuel`, `has_error`; for a syntax error, `error_head`, `first_error`, `child_with` and `before_error` (the root's children before the one that holds the first error node, under the root); `stdout_of`, `ending_of` and `lowered` (an `Expr` run through lowering); and the layers `validated` (the parse), `finish` (an `Expr` run), `settle`, `partial` and `salvage` (the statements before an error run), `after` (the parse's ending) and `interpret`. The layers are `unfoldable`: tactics don't see inside them, so a proof steps through them with the equations of `proofs/Run.antt` and never expands the parser's spec. |
 
 ## How it is checked
@@ -37,6 +39,11 @@ gives.
   planted bugs were refused (stderr's writes taken as output, a lowering error as a syntax error,
   running out of fuel before a syntax error taken as the syntax error, and another fuel). 300,000
   statements run in 5 s.
+- **A statement's line** (#360): `lines` and `interpret_line` are proved equal to the spec
+  (`proofs/Lines.antt`, `proofs/Run.antt`), the latter with lower's exported `run_program_at-run`.
+  Five planted bugs were refused (a newline counted twice, an inner node's bytes counted, the
+  statements off by one twice, the stopping statement off by one). `src/tests.rt` checks five
+  programs' lines, which `jattle` prints as Julia 1.14 does.
 - **Tests:** through [`jattle`](jattle) and the conformance programs (#292). Its parts are each
   difftested against Julia (`syntax`, `ast`, `eval`, `lower`).
 
