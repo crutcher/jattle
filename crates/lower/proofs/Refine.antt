@@ -36,6 +36,7 @@ from Rattle.ir.specs.Linear use operands
 from Rattle.eval.specs.Lemmas.Walk use walk, at, ended, walk-append, then_walk
 use Rattle.lower.specs.Lower as lw
 use Rattle.lower.specs.Reval as rv
+from Rattle.lower.crate.proofs.Reval use init-other
 use Rattle.lower.specs.Scopes as sc
 from Rattle.lower.specs.Scopes use Res
 from Rattle.lower.specs.Lower use rspine
@@ -758,3 +759,201 @@ block-node n f c rc ids body small ih = λ b.
       | rv.returned u ↦ λ e sm. tt
       | rv.starved ↦ λ e sm. tt
     ] refl sb)
+
+
+-- ---- `init`: a local given a value before its body
+
+-- `init` with a body that isn't a block, as `cmp` lowers it: the value, its assignment, then the body.
+pub cmp-init-other : (n : ℕ) (c : lw.Ctx) (k : ℕ) (v body : Res) (b : lw.Build)
+    → ((ids : List ℕ) (inner : Res) → body ≡ sc.block ids inner → ⊥)
+    → lw.cmp (suc n) c (sc.init k v body) b ≡ lw.cmp n c body (lw.assigned (l_to_slot (lw.sat_add k 1)) (lw.cmp n c v b)).1
+cmp-init-other n c k v (sc.block ids inner) b nb = absurd (nb ids inner refl)
+cmp-init-other n c k v (sc.r_lit l) b nb = refl
+cmp-init-other n c k v (sc.r_quoted x) b nb = refl
+cmp-init-other n c k v (sc.r_head h) b nb = refl
+cmp-init-other n c k v (sc.r_named x) b nb = refl
+cmp-init-other n c k v sc.r_kw b nb = refl
+cmp-init-other n c k v (sc.r_app g a) b nb = refl
+cmp-init-other n c k v (sc.slot j) b nb = refl
+cmp-init-other n c k v (sc.global x) b nb = refl
+cmp-init-other n c k v (sc.set_slot j r) b nb = refl
+cmp-init-other n c k v (sc.set_global x r) b nb = refl
+cmp-init-other n c k v (sc.init j r q) b nb = refl
+cmp-init-other n c k v (sc.loop l it q) b nb = refl
+cmp-init-other n c k v (sc.take_slot j) b nb = refl
+cmp-init-other n c k v (sc.take_global x) b nb = refl
+cmp-init-other n c k v (sc.r_seq a q) b nb = refl
+cmp-init-other n c k v (sc.r_destructure a q) b nb = refl
+cmp-init-other n c k v sc.r_elem b nb = refl
+cmp-init-other n c k v sc.void b nb = refl
+cmp-init-other n c k v sc.r_bad b nb = refl
+
+-- `init` with a body that isn't a block: the value's code, the assignment, then the body's code, does
+-- what `reval` does: the value in the slot and the local, then the body's flow.
+pub init-plain-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (k : ℕ) (v body : Res) → k < lw.top
+    → ((ids : List ℕ) (inner : Res) → body ≡ sc.block ids inner → ⊥)
+    → NodeSim n f c rc v → NodeSim n f c rc body → NodeSim (suc n) (suc f) c rc (sc.init k v body)
+init-plain-node n f c rc k v body small nb ihv ihb = λ b.
+  let rv1 = lw.cmp n c v b in
+  let asg = l_assign (l_to_slot (k + 1)) (l_rhs_atom rv1.0) in
+  let sat : lw.sat_add k 1 ≡ k + 1 = grind (small) in
+  let ba = lw.emit_ asg rv1.1 in
+  let rb = lw.cmp n c body ba in
+  let ec : lw.cmp (suc n) c (sc.init k v body) b ≡ rb = cmp-init-other n c k v body b nb ∙ grind (sat) in
+  let cv = ihv b in
+  let cb = ihb ba in
+  let item-a = item (lw.Build.temps rv1.1) asg in
+  let items-a : lw.Build.items ba ≡ lw.Build.items rv1.1 ++ (item-a ∷ []) = refl in
+  let ext : Extends b rb.1 = (cv.0.0 ++ ((item-a ∷ []) ++ cb.0.0), grind (cv.0.1, cb.0.1, items-a, append_assoc)) in
+  (grind (ec, ext), λ post lin m s is h agree room.
+    let xs = lw.Build.items rv1.1 in
+    let t = lw.Build.temps rv1.1 in
+    let is-r : Linear.items lin ≡ lw.Build.items rb.1 ++ post = grind (is, ec) in
+    let shape-a : Linear.items lin ≡ xs ++ (item-a ∷ (cb.0.0 ++ post)) = grind (is-r, cb.0.1, items-a, append_assoc) in
+    let room-v : count xs ≤ length (Frame.values (Machine.frame m)) =
+      grind (room, ec, cb.0.1, items-a, count-append xs (item-a ∷ []), count-append (lw.Build.items ba) cb.0.0) in
+    let sv = cv.1 (item-a ∷ (cb.0.0 ++ post)) lin m s shape-a h agree room-v in
+    let le1 : count (lw.Build.items b) + 1 - 1 ≤ count xs + 1 - 1 = grind (cv.0.1, count-append (lw.Build.items b) cv.0.0) in
+    let RV = rv.reval f rc v s in
+    let er : rv.reval (suc f) rc (sc.init k v body) s ≡ rv.then_r RV (λ w s1. rv.reval f rc body (rv.set_local k w s1)) =
+      init-other f rc k v body s nb in
+    let core : Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m
+        (rv.then_r RV (λ w s1. rv.reval f rc body (rv.set_local k w s1))).0 (rv.then_r RV (λ w s1. rv.reval f rc body (rv.set_local k w s1))).1 =
+      elim RV.0 as (λ fl. RV.0 ≡ fl → Sim lin (count (lw.Build.items b) + 1) (count xs + 1) rv1.0 m fl RV.1
+          → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m
+              (rv.then_r (fl, RV.1) (λ w s1. rv.reval f rc body (rv.set_local k w s1))).0
+              (rv.then_r (fl, RV.1) (λ w s1. rv.reval f rc body (rv.set_local k w s1))).1) [
+        | rv.value w ↦ λ e sm.
+            let m1 = sm.1 in
+            let s1 = RV.1 in
+            let reads : read (renumber lin) (operand (tables lin).0 rv1.0) m1 ≡ ok w = sm.3 m1 (λ i lt. refl) in
+            let m2 = put_slot (k + 1) (some w) m1 in
+            let s2 = rv.set_local k w s1 in
+            let wa = assign-walks lin xs (cb.0.0 ++ post) t k rv1.0 w m1 shape-a reads in
+            let agree2 : Agree m2 s2 =
+              (grind (sm.4.0), λ j lt. grind (sm.4.1 j (grind (lt, lengths)), sm.4.2, lt, elements, lengths), grind (sm.4.2, lengths)) in
+            let sb = cb.1 post lin m2 s2 is-r h agree2 (grind (room, sm.6)) in
+            let ja : count (lw.Build.items ba) + 1 ≡ count xs + 2 = grind (items-a, count-append xs (item-a ∷ [])) in
+            let le2 : count xs + 1 - 1 ≤ count (lw.Build.items ba) + 1 - 1 = grind (ja) in
+            let RB = rv.reval f rc body s2 in
+            elim RB.0 as (λ g. RB.0 ≡ g → Sim lin (count (lw.Build.items ba) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m2 g RB.1
+                → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m g RB.1) [
+              | rv.value u ↦ λ e2 sm2.
+                  let w12 : walk (renumber lin) (sm.0 + 1 + sm2.0) (count (lw.Build.items b) + 1) m ≡ at (count (lw.Build.items rb.1) + 1) sm2.1 =
+                    walk-append (renumber lin) (sm.0 + 1) sm2.0 (count (lw.Build.items b) + 1) m
+                    ∙ ap (then_walk (renumber lin) sm2.0)
+                        (walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ wa)
+                    ∙ grind (sm2.2, ja) in
+                  let keep-a : Keeps (count xs + 1 - 1) m1 m2 = λ i lt. refl in
+                  (sm.0 + 1 + sm2.0, sm2.1, w12, sm2.3, sm2.4,
+                   keeps-trans (count (lw.Build.items b) + 1 - 1) (count xs + 1 - 1) m m1 sm2.1 le1 sm.5
+                     (keeps-trans (count xs + 1 - 1) (count (lw.Build.items ba) + 1 - 1) m1 m2 sm2.1 le2 keep-a sm2.5),
+                   grind (sm2.6, sm.6))
+              | rv.threw z ↦ λ e2 sm2.
+                  (sm.0 + 1 + sm2.0, sm2.1,
+                   walk-append (renumber lin) (sm.0 + 1) sm2.0 (count (lw.Build.items b) + 1) m
+                   ∙ ap (then_walk (renumber lin) sm2.0)
+                       (walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ wa)
+                   ∙ grind (sm2.2, ja),
+                   sm2.3)
+              | rv.broke ↦ λ e2 sm2. tt
+              | rv.continued ↦ λ e2 sm2. tt
+              | rv.returned u ↦ λ e2 sm2. tt
+              | rv.starved ↦ λ e2 sm2. tt
+            ] refl sb
+        | rv.threw z ↦ λ e sm. sm
+        | rv.broke ↦ λ e sm. tt
+        | rv.continued ↦ λ e sm. tt
+        | rv.returned u ↦ λ e sm. tt
+        | rv.starved ↦ λ e sm. tt
+      ] refl sv in
+    grind (core, ec, er))
+
+-- `init` with a block for its body (a `let`): the value's code, the block's `newvar`s, the assignment,
+-- then the inner body, does what `reval` does: the value in the slot and the local, after the block's
+-- locals are made undefined, then the inner body's flow.
+pub init-block-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (k : ℕ) (v : Res) (ids : List ℕ) (inner : Res) → k < lw.top
+    → AllSmall ids → NodeSim n f c rc v → NodeSim n f c rc inner → NodeSim (suc n) (suc f) c rc (sc.init k v (sc.block ids inner))
+init-block-node n f c rc k v ids inner small smalls ihv ihi = λ b.
+  let rv1 = lw.cmp n c v b in
+  let bn = lw.newvars ids rv1.1 in
+  let asg = l_assign (l_to_slot (k + 1)) (l_rhs_atom rv1.0) in
+  let sat : lw.sat_add k 1 ≡ k + 1 = grind (small) in
+  let ba = lw.emit_ asg bn in
+  let rb = lw.cmp n c inner ba in
+  let ec : lw.cmp (suc n) c (sc.init k v (sc.block ids inner)) b ≡ rb = grind (sat) in
+  let cv = ihv b in
+  let nx = newvars-extends ids rv1.1 in
+  let cb = ihi ba in
+  let item-a = item (lw.Build.temps bn) asg in
+  let items-a : lw.Build.items ba ≡ lw.Build.items bn ++ (item-a ∷ []) = refl in
+  let ext : Extends b rb.1 = (cv.0.0 ++ (nx.0 ++ ((item-a ∷ []) ++ cb.0.0)), grind (cv.0.1, nx.1, cb.0.1, items-a, append_assoc)) in
+  (grind (ec, ext), λ post lin m s is h agree room.
+    let xs = lw.Build.items bn in
+    let t = lw.Build.temps bn in
+    let is-r : Linear.items lin ≡ lw.Build.items rb.1 ++ post = grind (is, ec) in
+    let shape-a : Linear.items lin ≡ xs ++ (item-a ∷ (cb.0.0 ++ post)) = grind (is-r, cb.0.1, items-a, append_assoc) in
+    let shape-n : Linear.items lin ≡ lw.Build.items bn ++ ((item-a ∷ []) ++ (cb.0.0 ++ post)) = grind (shape-a) in
+    let shape-v : Linear.items lin ≡ lw.Build.items rv1.1 ++ (nx.0 ++ ((item-a ∷ []) ++ (cb.0.0 ++ post))) = grind (shape-n, nx.1, append_assoc) in
+    let room-v : count (lw.Build.items rv1.1) ≤ length (Frame.values (Machine.frame m)) =
+      grind (room, ec, cb.0.1, items-a, nx.1, count-append xs (item-a ∷ []), count-append (lw.Build.items ba) cb.0.0,
+        count-append (lw.Build.items rv1.1) nx.0) in
+    let sv = cv.1 (nx.0 ++ ((item-a ∷ []) ++ (cb.0.0 ++ post))) lin m s shape-v h agree room-v in
+    let le1 : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items rv1.1) + 1 - 1 = grind (cv.0.1, count-append (lw.Build.items b) cv.0.0) in
+    let RV = rv.reval f rc v s in
+    let er : rv.reval (suc f) rc (sc.init k v (sc.block ids inner)) s
+        ≡ rv.then_r RV (λ w s1. rv.reval f rc inner (rv.set_local k w (rv.undefine ids s1))) = refl in
+    let core : Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m
+        (rv.then_r RV (λ w s1. rv.reval f rc inner (rv.set_local k w (rv.undefine ids s1)))).0
+        (rv.then_r RV (λ w s1. rv.reval f rc inner (rv.set_local k w (rv.undefine ids s1)))).1 =
+      elim RV.0 as (λ fl. RV.0 ≡ fl → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rv1.1) + 1) rv1.0 m fl RV.1
+          → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m
+              (rv.then_r (fl, RV.1) (λ w s1. rv.reval f rc inner (rv.set_local k w (rv.undefine ids s1)))).0
+              (rv.then_r (fl, RV.1) (λ w s1. rv.reval f rc inner (rv.set_local k w (rv.undefine ids s1)))).1) [
+        | rv.value w ↦ λ e sm.
+            let m1 = sm.1 in
+            let s1 = RV.1 in
+            let nv = newvars-sim lin ids rv1.1 ((item-a ∷ []) ++ (cb.0.0 ++ post)) m1 s1 smalls shape-n sm.4 in
+            let m1n = nv.0 in
+            let reads : read (renumber lin) (operand (tables lin).0 rv1.0) m1n ≡ ok w = sm.3 m1n (λ i lt. nv.3 i (grind (lt))) in
+            let m2 = put_slot (k + 1) (some w) m1n in
+            let s2 = rv.set_local k w (rv.undefine ids s1) in
+            let wa = assign-walks lin xs (cb.0.0 ++ post) t k rv1.0 w m1n shape-a reads in
+            let agree2 : Agree m2 s2 =
+              (grind (nv.2.0), λ j lt. grind (nv.2.1 j (grind (lt, lengths)), nv.2.2, lt, elements, lengths), grind (nv.2.2, lengths)) in
+            let sb = cb.1 post lin m2 s2 is-r h agree2 (grind (room, sm.6, nv.4)) in
+            let ja : count (lw.Build.items ba) + 1 ≡ count xs + 2 = grind (items-a, count-append xs (item-a ∷ [])) in
+            let wpre : walk (renumber lin) (sm.0 + length ids + 1) (count (lw.Build.items b) + 1) m ≡ at (count (lw.Build.items ba) + 1) m2 =
+              walk-append (renumber lin) (sm.0 + length ids) 1 (count (lw.Build.items b) + 1) m
+              ∙ ap (then_walk (renumber lin) 1)
+                  (walk-append (renumber lin) sm.0 (length ids) (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) (length ids)) sm.2 ∙ nv.1)
+              ∙ grind (wa, ja) in
+            let keep-pre : Keeps (count (lw.Build.items b) + 1 - 1) m m2 =
+              λ i lt. grind (nv.3 i (grind (lt, le1)), sm.5 i lt) in
+            let le2 : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items ba) + 1 - 1 =
+              grind (le1, nx.1, ja, count-append (lw.Build.items rv1.1) nx.0) in
+            let RB = rv.reval f rc inner s2 in
+            elim RB.0 as (λ g. RB.0 ≡ g → Sim lin (count (lw.Build.items ba) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m2 g RB.1
+                → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m g RB.1) [
+              | rv.value u ↦ λ e2 sm2.
+                  (sm.0 + length ids + 1 + sm2.0, sm2.1,
+                   walk-append (renumber lin) (sm.0 + length ids + 1) sm2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm2.0) wpre ∙ sm2.2,
+                   sm2.3, sm2.4,
+                   keeps-trans (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items ba) + 1 - 1) m m2 sm2.1 le2 keep-pre sm2.5,
+                   grind (sm2.6, nv.4, sm.6))
+              | rv.threw z ↦ λ e2 sm2.
+                  (sm.0 + length ids + 1 + sm2.0, sm2.1,
+                   walk-append (renumber lin) (sm.0 + length ids + 1) sm2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm2.0) wpre ∙ sm2.2,
+                   sm2.3)
+              | rv.broke ↦ λ e2 sm2. tt
+              | rv.continued ↦ λ e2 sm2. tt
+              | rv.returned u ↦ λ e2 sm2. tt
+              | rv.starved ↦ λ e2 sm2. tt
+            ] refl sb
+        | rv.threw z ↦ λ e sm. sm
+        | rv.broke ↦ λ e sm. tt
+        | rv.continued ↦ λ e sm. tt
+        | rv.returned u ↦ λ e sm. tt
+        | rv.starved ↦ λ e sm. tt
+      ] refl sv in
+    grind (core, ec, er))
