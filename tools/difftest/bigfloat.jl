@@ -44,16 +44,12 @@ OPS = Dict(
         y = Float64(scaled(a, pa, k), MODES[Int(m) + 1])
         isnan(y) ? :nan : Symbol(string(reinterpret(UInt64, y), base = 16))
     end,
-    # The text is the number's bytes, the most significant first. `nothing` is `invalid`; Julia throws
-    # for a 0 byte, which is `nul`.
+    # The text is the number's bytes, the most significant first. `nothing` is `invalid`, a 0 byte
+    # included (Julia 1.14; 1.13 threw).
     "parse" => (t, p, m) -> p < 1 ? :error : begin
         text = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
-        try
-            r = tryparse(BigFloat, text; precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))
-            r === nothing ? :invalid : show_float(r)
-        catch e
-            e isa ArgumentError ? :nul : rethrow()
-        end
+        r = tryparse(BigFloat, text; precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))
+        r === nothing ? :invalid : show_float(r)
     end,
     # m significant digits of a × 2^k (to nearest), and the decimal exponent: MPFR's %.(m-1)Re.
     "sci" => (a, pa, k, m) -> (pa < 1 || m < 1) ? :error : begin
