@@ -44,7 +44,11 @@ the conformance run (#292) will use it.
     `round((x - rem) / y)`, which differs on signed zeros and NaN payloads); bit operations on a float are a
     `MethodError`.
 - **Errors:**
-  - The wrong number of arguments, or a non-number, is a `MethodError` carrying the name.
+  - The wrong number of arguments, or a non-number, is a `MethodError`. It carries the method and the
+    arguments that Julia reports (`b.reported`, #367): an alias under the function's own name (`%` is
+    `rem`), and a generic method's callee where Julia's calls one: `a > b` is `isless(b, a)`,
+    `first(x)` is `iterate(x)`, `last(x)` is `lastindex(x)`, `a, b = x` is `iterate(x)`. Not yet:
+    `div`'s `RoundingMode` argument, and a keyword call's keywords (both empty for now).
   - A comparison of one argument (a function in Julia) is `Unsupported`, as is `===` of any but two (an `ArgumentError` in Julia).
   - So is a name outside the table.
 
