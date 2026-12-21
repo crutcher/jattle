@@ -128,6 +128,15 @@ belongs to.
   look for `skipped`.
 - **Never `git checkout FILE` to undo a planted bug:** it discards every uncommitted change in the
   file. Restore from a copy, and write planting scripts to restore in a `finally`.
+- **A planted "false" conclusion can be true.** `cmp-head`'s `node (cmp (n - 1)) … []` planted as
+  `node (cmp n) … []` was accepted, by a full build too: with no arguments `node` never calls the
+  function it is given, so both sides compute alike. Before reading an accepted plant as a hole,
+  check that the planted statement is false; plant one that fails on a concrete case (#378).
+- **Don't edit the working tree while presubmit runs.** It checks that the tree is clean only at the
+  start, and its later stages build from the files as they are then: a difftest's driver can be
+  built from half-written code of the next layer. Work on the next layer in a worktree, or wait; if
+  it happened, rerun the stages that ran after the edit on the commit alone, with the edits stashed
+  (#378).
 
 ## Shell
 
@@ -135,6 +144,9 @@ belongs to.
   backticked word as a command and drops it: a README edit in Python lost every `` `name` `` it
   wrote (#328). Use an unquoted heredoc only to substitute a shell variable, and then keep backticks
   out of it.
+- **`pkill -f PATTERN` matches the shell that runs it** when the pattern is in its own command
+  line, and kills it with everything after it in the call (exit 144). Find the process with
+  `pgrep -af` first and kill it by its number.
 
 ## Julia oracles
 

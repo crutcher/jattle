@@ -65,8 +65,10 @@ name; `&&`, `||`, comparison chains and `if` branch to labels, their values meet
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. What
-M5 doesn't lower (`for`, #338, after tuples, #378; keyword arguments; wide literals, #293; other heads) is
-`unreachable`, which `eval_ir` reports as unsupported. Differences from Julia 1.14's statements,
+M5 doesn't lower (`for`, #338; keyword arguments; wide literals, #293; other heads) is
+`unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
+and `t[i]` one of `Base.getindex` (#378); a tuple with an assignment among its elements would be a
+named tuple, which M5 doesn't have, so it is `unreachable` too. Differences from Julia 1.14's statements,
 kept until the values exist (#368): the callee is `Base`'s name where Julia reads `Main.:+` and calls
 it (M7), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
 
@@ -91,6 +93,13 @@ assignment in one statement makes a global the next ones see.
   `snoc-rev` in the tactic; its measures are desugar's (`proofs/Invariants.antt`). Six planted bugs
   were refused (a branch's join before its `false`, a loop jumping to its exit, `break` and
   `continue` swapped, a slot unnumbered, a chain's operands swapped, merge slots colliding).
+- **Tuples** (#378): `tuple_node`, `ref_node` and `has_assign` are proved equal to the spec
+  (`proofs/Tuples.antt`: `has_assign-reverse`, since the code reads the elements latest first; and
+  `cmp`'s build split by the kind of expression, which the tactic stopped proving at once when
+  `node` grew). Five planted bugs were refused (`Base.tuple` for `Core.tuple`, a global's assignment
+  missed in a tuple, `getfield` for `getindex`, `Core` callees not resolved, and a false `cmp-head`).
+  `src/lower_tests.rt`'s `lowers_tuples_and_indexing` runs tuples, nesting, printing, `BoundsError`,
+  `==` and a named tuple.
 - **Running programs:** `run::run_program` and its parts are proved equal to `specs/Run.antt`
   (`proofs/Run.antt`), with lemmas that name `lower_stmt`'s and `run_one`'s results so that `grind`
   doesn't unfold them. Twelve planted bugs were refused, among them running out of fuel reported as
@@ -126,8 +135,11 @@ assignment in one statement makes a global the next ones see.
   one line with `;`, of assignments, `+=`, `local` and `global`, `let`, `if`/`elseif`, `while` with a
   counter and `break`/`continue`, `&&`, `||`, comparisons, and calls of `println` and arithmetic.
   It avoids what M5 doesn't lower yet: keyword arguments (an assignment as an argument is put in
-  `begin … end`) and destructuring (`local a, b = v`, #378). 60,000 cases over three seeds agree;
-  it found that a line's `;` statements are top-level statements each.
+  `begin … end`) and destructuring (`local a, b = v`, #378). Tuples (#378) are held only in `tt`,
+  with scalar elements, and meet indexing (`Int64` and `Bool` positions, in and out of range),
+  `length`, `==`, `!=`, `===` and printing (nested there): Julia orders tuples with `<`, which M5
+  doesn't. 60,000 cases over three seeds agree; it found that a line's `;` statements are top-level
+  statements each.
 
 ## Pitfalls
 
