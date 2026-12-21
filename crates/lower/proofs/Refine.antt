@@ -4,7 +4,7 @@ from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false, eqb, ◌||�
 mod Refine ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use get_elem?, get_or, set, length, lengths, elements
+from native.List use get_elem?, get_or, set, length, lengths, elements, replicate
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
@@ -40,7 +40,9 @@ from Rattle.ir.specs.Lemmas.Renumber use count, stmts-at, numbered-temp, numbere
 from Rattle.eval.specs.EvalIr use Machine, Frame, read, read_m, read_global, put_value, finished, stmt_at, step
 from Rattle.eval.specs.Monad use traverse, done, fail
 from Rattle.ir.specs.Linear use operands
-from Rattle.eval.specs.Lemmas.Walk use Walked, walk, at, ended, walk-append, then_walk
+from Rattle.eval.specs.Lemmas.Walk use Walked, walk, at, ended, walk-append, then_walk, run_from-walk
+from Rattle.eval.specs.EvalIr use eval_ir, entry
+from Rattle.ir.specs.Lemmas.Renumber use stmts-length
 use Rattle.lower.specs.Lower as lw
 use Rattle.lower.specs.Reval as rv
 from Rattle.lower.crate.proofs.Reval use init-other
@@ -2840,3 +2842,69 @@ pass-refines (suc n) c rc (sc.take_slot k) il sup = absurd sup
 pass-refines (suc n) c rc sc.r_elem il sup = absurd sup
 pass-refines (suc n) c rc (sc.take_global x) il sup = absurd sup
 pass-refines (suc n) c rc other il sup = unsup-node n n c rc other (λ b. refl) (λ s. refl)
+
+-- ---- The top level
+
+-- The contexts and the state a top-level statement starts in: its bindings' slots, outside any loop or
+-- index, every local undefined, in process `p`.
+abbrev pub ctx0 : List (List ℕ) → lw.Ctx
+ctx0 names = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0 }
+
+abbrev pub rctx0 : List (List ℕ) → rv.RCtx
+rctx0 names = record { names = names; in_loop = false; target = none; pos = 0; count = 0 }
+
+abbrev pub state0 : List (List ℕ) → Process → rv.RState
+state0 names p = record { locals = replicate (length names) none; process = p }
+
+-- What a run of code does, against `reval`'s flow: with enough fuel, for a value or a return, it
+-- returns that value; for an exception, it ends with it; either way leaving `reval`'s process.
+abbrev pub Refines : CodeInfo → Process → rv.Flow → rv.RState → Type 0
+Refines ci p (rv.value v) s = (k : ℕ) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (ok v), rv.RState.process s))
+Refines ci p (rv.returned v) s = (k : ℕ) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (ok v), rv.RState.process s))
+Refines ci p (rv.threw y) s = (k : ℕ) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (thrown y), rv.RState.process s))
+Refines ci p other s = Unit {0}
+
+-- A run that walks to its end ends so, with any fuel past the walk's steps.
+pub ended-runs : (ci : CodeInfo) (p : Process) (k : ℕ) (o : Outcome) (m : Machine)
+    → walk ci k 1 (entry ci p) ≡ ended (finished o) m → (f : ℕ) → eval_ir (k + f) ci p ≡ (finished o, Machine.process m)
+ended-runs ci p k o m w f = grind (run_from-walk ci k f 1 (entry ci p), w)
+
+-- **The linearizing pass's theorem** (#336): a covered top-level statement, lowered and numbered, run
+-- by `eval_ir` from a fresh frame in process `p`, does what `reval` does from the state with every
+-- local undefined (`Refines`). The lowered code's labels and slots are within `top` (any program that
+-- fits in memory), and its numbering is a premise until #467 proves it of every lowered statement.
+pub lower-refines : (names : List (List ℕ)) (r : Res) (p : Process)
+    → Supp lw.fuel (ctx0 names) r → numbered (lw.lower names r) ≡ true
+    → Linear.labels (lw.lower names r) < lw.top → length (Linear.slotnames (lw.lower names r)) < lw.top
+    → Refines (renumber (lw.lower names r)) p (rv.reval lw.fuel (rctx0 names) r (state0 names p)).0 (rv.reval lw.fuel (rctx0 names) r (state0 names p)).1
+lower-refines names r p sup h small-l small-s =
+  let c = ctx0 names in
+  let rc = rctx0 names in
+  let s = state0 names p in
+  let lin = lw.lower names r in
+  let ci = renumber lin in
+  let res = lw.cmp lw.fuel c r lw.empty in
+  let it = item (lw.Build.temps res.1) (l_ret res.0) in
+  let m = entry ci p in
+  let cR = count (lw.Build.items res.1) in
+  let is : Linear.items lin ≡ lw.Build.items res.1 ++ (it ∷ []) = refl in
+  let lc : length (Frame.values (Machine.frame m)) ≡ cR + 1 =
+    grind (lengths, stmts-length (tables lin).0 (tables lin).1 (Linear.items lin), count-append (lw.Build.items res.1) (it ∷ [])) in
+  let ls : length (Frame.slots (Machine.frame m)) ≡ length names + lw.Build.extra res.1 = grind (lengths) in
+  let agree : Agree m s = (refl, λ k lt. grind (elements, lengths, lt), grind (lengths)) in
+  let room : Room c res.1 m s = (grind (lengths), grind (ls), grind (ls, small-s, lengths)) in
+  let lab : InRange res.1 lin = (grind, small-l) in
+  let tg : CtxAgree lin c rc (count (lw.Build.items lw.empty) + 1 - 1) m = (refl, refl, refl, λ k lt. grind (elements, lengths, lt)) in
+  let sm = (pass-refines lw.fuel c rc r refl sup lw.empty).1 (it ∷ []) lin m s is h agree (grind (lc)) room lab tg in
+  let R = rv.reval lw.fuel rc r s in
+  elim R.0 as (λ fl. R.0 ≡ fl → Sim lin [] 1 (cR + 1) res.0 m fl R.1 → Refines ci p fl R.1) [
+    | rv.value v ↦ λ e sm2.
+        let rw = ret-walks lin (lw.Build.items res.1) [] (lw.Build.temps res.1) res.0 v sm2.1 is (sm2.3 sm2.1 (λ i lt. refl)) in
+        let w = walk-then ci sm2.0 1 1 (cR + 1) m sm2.1 (ended (finished (ok v)) sm2.1) sm2.2 rw in
+        (sm2.0 + 1, λ f. grind (ended-runs ci p (sm2.0 + 1) (ok v) sm2.1 w f, sm2.4.0))
+    | rv.returned v ↦ λ e sm2. (sm2.0, λ f. grind (ended-runs ci p sm2.0 (ok v) sm2.1 sm2.2 f, sm2.3))
+    | rv.threw y ↦ λ e sm2. (sm2.0, λ f. grind (ended-runs ci p sm2.0 (thrown y) sm2.1 sm2.2 f, sm2.3))
+    | rv.broke ↦ λ e sm2. tt
+    | rv.continued ↦ λ e sm2. tt
+    | rv.starved ↦ λ e sm2. tt
+  ] refl sm
