@@ -1,0 +1,547 @@
+-- A printed Float64's text read back (#322's second item): `print_float`'s `layout` of the shortest
+-- digits, read as a literal (`syntax`'s `scaled`), is the value `d × 10^(kk - 400)` that
+-- `base`'s `reads-back` rounds to the float. This file starts with the digits.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from native.List use length, length-append, take, drop, take-append-drop, length-drop
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleGenerated.Prelude use ◌⊎◌, inl, inr
+from Rattle.base.specs.Print use decimal, decimal_go, zeros, layout
+from native.List use replicate
+from native.Nat use mod-add-div, mod-lt, div-lt_iff_lt-mul, pow-add, mul-le-mul, mul_assoc
+from text.TextBytes use bytes
+from Rattle.base.specs.Shortest use shortest, search, at, ten, inside, low_end, significand, unit, binade, field
+from Rattle.base.specs.Lemmas.ReadsBack use shortest-in-interval, reads-back
+from Rattle.base.specs use Outcome, ok, float
+use Rattle.eval.specs.Eval as e
+from RattleIeee.Round use round
+from RattleIeee.Float use binary64
+from RattleIeee.Bits use of_bits
+from Rattle.syntax.specs.Validate use read_digits, Read, digit_in, hex_value, scaled, Scaled, read_exponent
+from native.List use get_or
+from std.Option use Option, some, none
+
+-- Digit characters read as a number, after `v`.
+abbrev pub val_of : List ℕ → ℕ → ℕ
+val_of [] v = v
+val_of (c ∷ cs) v = val_of cs (v * 10 + (c - 48))
+
+abbrev pub all_digits : List ℕ → Bool
+all_digits [] = true
+all_digits (c ∷ cs) = leb 48 c && leb c 57 && all_digits cs
+
+pub val-append : (xs ys : List ℕ) (v : ℕ) → val_of (xs ++ ys) v ≡ val_of ys (val_of xs v)
+val-append [] ys v = refl
+val-append (c ∷ xs) ys v = val-append xs ys (v * 10 + (c - 48))
+
+pub digits-append : (xs ys : List ℕ) → all_digits xs ≡ true → all_digits ys ≡ true → all_digits (xs ++ ys) ≡ true
+digits-append [] ys a b = b
+digits-append (c ∷ xs) ys a b = grind (a, digits-append xs ys (grind (a)) b)
+
+-- `decimal_go` lays its digits before what it was given.
+pub dg-append : (f n : ℕ) (acc : List ℕ) → decimal_go f n acc ≡ decimal_go f n [] ++ acc
+dg-append zero n acc = refl
+dg-append (suc f) n acc =
+  elim (eqb n 0) as (λ z. eqb n 0 ≡ z → decimal_go (suc f) n acc ≡ decimal_go (suc f) n [] ++ acc) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e.
+        let a1 = dg-append f (n / 10) ((48 + n % 10) ∷ acc) in
+        let a2 = dg-append f (n / 10) ((48 + n % 10) ∷ []) in
+        grind (e, a1, a2, append_assoc (decimal_go f (n / 10) []) ((48 + n % 10) ∷ []) acc)
+  ] refl
+
+-- Its digits are digits, and read back as the number, with enough of them.
+pub dg-digits : (f n : ℕ) → all_digits (decimal_go f n []) ≡ true
+dg-digits zero n = refl
+dg-digits (suc f) n =
+  elim (eqb n 0) as (λ z. eqb n 0 ≡ z → all_digits (decimal_go (suc f) n []) ≡ true) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e.
+        let ml : n % 10 < 10 = mod-lt n (grind (refl)) in
+        grind (e, dg-append f (n / 10) ((48 + n % 10) ∷ []), digits-append (decimal_go f (n / 10) []) ((48 + n % 10) ∷ []) (dg-digits f (n / 10)) (grind (ml)))
+  ] refl
+
+pub dg-val : (f n : ℕ) → n < 10 ^ f → val_of (decimal_go f n []) 0 ≡ n
+dg-val zero n lt = grind (lt)
+dg-val (suc f) n lt =
+  elim (eqb n 0) as (λ z. eqb n 0 ≡ z → val_of (decimal_go (suc f) n []) 0 ≡ n) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e.
+        let q : n / 10 < 10 ^ f = (div-lt_iff_lt-mul (grind (refl))).1 (grind (lt)) in
+        let ih = dg-val f (n / 10) q in
+        let dm = mod-add-div n 10 in
+        grind (e, dg-append f (n / 10) ((48 + n % 10) ∷ []), val-append (decimal_go f (n / 10) []) ((48 + n % 10) ∷ []) 0, ih, dm)
+  ] refl
+
+-- At most `f` digits.
+pub dg-length : (f n : ℕ) → length (decimal_go f n []) ≤ f
+dg-length zero n = grind (refl)
+dg-length (suc f) n =
+  elim (eqb n 0) as (λ z. eqb n 0 ≡ z → length (decimal_go (suc f) n []) ≤ suc f) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e. grind (e, dg-append f (n / 10) ((48 + n % 10) ∷ []), length-append (decimal_go f (n / 10) []) ((48 + n % 10) ∷ []), dg-length f (n / 10))
+  ] refl
+
+pub decimal-length : (d : ℕ) → length (decimal d) ≤ 20
+decimal-length d = elim (eqb d 0) as (λ z. eqb d 0 ≡ z → length (decimal d) ≤ 20) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e. grind (e, dg-length 20 d)
+  ] refl
+
+-- So `decimal d`, for `d` under `10^20`, is digits that read back as `d`.
+pub decimal-digits : (d : ℕ) → all_digits (decimal d) ≡ true
+decimal-digits d = elim (eqb d 0) as (λ z. eqb d 0 ≡ z → all_digits (decimal d) ≡ true) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e. grind (e, dg-digits 20 d)
+  ] refl
+
+pub decimal-val : (d : ℕ) → d < 10 ^ 20 → val_of (decimal d) 0 ≡ d
+decimal-val d lt = elim (eqb d 0) as (λ z. eqb d 0 ≡ z → val_of (decimal d) 0 ≡ d) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e. grind (e, dg-val 20 d lt)
+  ] refl
+
+-- ---- Reading digits
+
+-- What `read_digits` does over digit characters `cs`, with `rest` after them.
+abbrev pub run : Bool → List ℕ → List ℕ → Read → Read
+run dot [] rest r = r
+run dot (c ∷ cs) rest r = run dot cs rest (record r {
+    value = Read.value r * 10 + (c - 48);
+    digits = cond (eqb (Read.value r) 0 && eqb (c - 48) 0) (Read.digits r) (suc (Read.digits r));
+    frac = cond dot (suc (Read.frac r)) (Read.frac r);
+    rest = cs ++ rest })
+
+-- Reading digits, then the rest.
+pub read-run : (f : ℕ) (dot : Bool) (cs rest : List ℕ) (r : Read) → all_digits cs ≡ true
+    → read_digits (f + length cs) 10 dot (cs ++ rest) r ≡ read_digits f 10 dot rest (run dot cs rest r)
+read-run f dot [] rest r a = ap (λ k. read_digits k 10 dot rest r) (let e : f + 0 ≡ f = omega in e)
+read-run f dot (c ∷ cs) rest r a =
+  let dc : leb 48 c && leb c 57 ≡ true = grind (a) in
+  let di : digit_in 10 c ≡ some (c - 48) = grind (dc) in
+  let n95 : eqb c 95 ≡ false = grind (dc) in
+  let n46 : eqb c 46 ≡ false = grind (dc) in
+  let ih = read-run f dot cs rest (record r {
+    value = Read.value r * 10 + (c - 48);
+    digits = cond (eqb (Read.value r) 0 && eqb (c - 48) 0) (Read.digits r) (suc (Read.digits r));
+    frac = cond dot (suc (Read.frac r)) (Read.frac r);
+    rest = cs ++ rest }) (grind (a)) in
+  let e : f + length (c ∷ cs) ≡ suc (f + length cs) = omega in
+  ap (λ k. read_digits k 10 dot ((c ∷ cs) ++ rest) r) e ∙ grind (di, n95, n46, ih)
+
+pub run-value : (dot : Bool) (cs rest : List ℕ) (r : Read) → Read.value (run dot cs rest r) ≡ val_of cs (Read.value r)
+run-value dot [] rest r = refl
+run-value dot (c ∷ cs) rest r = run-value dot cs rest (record r {
+    value = Read.value r * 10 + (c - 48);
+    digits = cond (eqb (Read.value r) 0 && eqb (c - 48) 0) (Read.digits r) (suc (Read.digits r));
+    frac = cond dot (suc (Read.frac r)) (Read.frac r);
+    rest = cs ++ rest })
+
+pub run-frac : (dot : Bool) (cs rest : List ℕ) (r : Read) → Read.frac (run dot cs rest r) ≡ Read.frac r + cond dot (length cs) 0
+run-frac dot [] rest r = grind (refl)
+run-frac dot (c ∷ cs) rest r = grind (run-frac dot cs rest (record r {
+    value = Read.value r * 10 + (c - 48);
+    digits = cond (eqb (Read.value r) 0 && eqb (c - 48) 0) (Read.digits r) (suc (Read.digits r));
+    frac = cond dot (suc (Read.frac r)) (Read.frac r);
+    rest = cs ++ rest }))
+
+pub run-rest : (dot : Bool) (c : ℕ) (cs rest : List ℕ) (r : Read) → Read.rest (run dot (c ∷ cs) rest r) ≡ rest
+run-rest dot c [] rest r = refl
+run-rest dot c (c2 ∷ cs) rest r = run-rest dot c2 cs rest (record r {
+    value = Read.value r * 10 + (c - 48);
+    digits = cond (eqb (Read.value r) 0 && eqb (c - 48) 0) (Read.digits r) (suc (Read.digits r));
+    frac = cond dot (suc (Read.frac r)) (Read.frac r);
+    rest = c2 ∷ cs ++ rest })
+
+-- What may follow a number's digits in a printed float: nothing, or its exponent's `e`.
+abbrev pub stops : List ℕ → Bool
+stops [] = true
+stops (c ∷ more) = eqb c 101
+
+-- `read_digits` stops there, with any fuel.
+pub read-stops : (g : ℕ) (dot : Bool) (tail : List ℕ) (r : Read) → stops tail ≡ true → read_digits g 10 dot tail r ≡ r
+read-stops zero dot tail r st = refl
+read-stops (suc g) dot [] r st = refl
+read-stops (suc g) dot (c ∷ more) r st = grind (st)
+
+-- A number `pre.post` (both digits), then `tail`, read from the start as `scaled` reads it: the digits'
+-- value, the count after the point, and the tail left.
+pub read-number : (pre post tail : List ℕ) (r0 : Read) → all_digits pre ≡ true → all_digits post ≡ true → stops tail ≡ true
+    → (Read.value (read_digits (length (pre ++ (46 ∷ (post ++ tail)))) 10 false (pre ++ (46 ∷ (post ++ tail))) r0) ≡ val_of post (val_of pre (Read.value r0)))
+      × (Read.frac (read_digits (length (pre ++ (46 ∷ (post ++ tail)))) 10 false (pre ++ (46 ∷ (post ++ tail))) r0) ≡ Read.frac r0 + length post)
+      × (Read.rest (read_digits (length (pre ++ (46 ∷ (post ++ tail)))) 10 false (pre ++ (46 ∷ (post ++ tail))) r0) ≡ tail)
+read-number pre post tail r0 ap0 ap1 st =
+  let text = pre ++ (46 ∷ (post ++ tail)) in
+  let g = length post + length tail in
+  let fuel : length text ≡ suc g + length pre = grind (length-append pre (46 ∷ (post ++ tail)), length-append post tail) in
+  let r1 = run false pre (46 ∷ (post ++ tail)) r0 in
+  let s1 = read-run (suc g) false pre (46 ∷ (post ++ tail)) r0 ap0 in
+  let r2 = record r1 { rest = post ++ tail } in
+  let dot : read_digits (suc g) 10 false (46 ∷ (post ++ tail)) r1 ≡ read_digits g 10 true (post ++ tail) r2 = refl in
+  let r3 = run true post tail r2 in
+  let s2 = read-run (length tail) true post tail r2 ap1 in
+  let g2 : g ≡ length tail + length post = omega in
+  let s2' : read_digits g 10 true (post ++ tail) r2 ≡ read_digits (length tail) 10 true tail r3 = ap (λ k. read_digits k 10 true (post ++ tail) r2) g2 ∙ s2 in
+  let s3 = read-stops (length tail) true tail r3 st in
+  let whole : read_digits (length text) 10 false text r0 ≡ r3 =
+    ap (λ k. read_digits k 10 false text r0) fuel ∙ s1 ∙ dot ∙ s2' ∙ s3 in
+  let v : Read.value r3 ≡ val_of post (val_of pre (Read.value r0)) = run-value true post tail r2 ∙ ap (val_of post) (run-value false pre (46 ∷ (post ++ tail)) r0) in
+  let fr : Read.frac r3 ≡ Read.frac r0 + length post = grind (run-frac true post tail r2, run-frac false pre (46 ∷ (post ++ tail)) r0) in
+  let rs : Read.rest r3 ≡ tail = elim post as (λ ps. post ≡ ps → Read.rest r3 ≡ tail) [
+      | [] ↦ λ e. grind (e)
+      | c ∷ cs ↦ λ e. grind (e, run-rest true c cs tail r2)
+    ] refl in
+  (ap Read.value whole ∙ v, ap Read.frac whole ∙ fr, ap Read.rest whole ∙ rs)
+
+-- The exponent after a number's digits: none, or what follows its `e`.
+abbrev pub exp_of : List ℕ → Bool × ℕ
+exp_of [] = (false, 0)
+exp_of (c ∷ more) = read_exponent more
+
+-- `scaled` of `pre.post` then `tail` (`pre` a digit at least, so not hexadecimal's `0x`): the digits'
+-- value, base 10, and the exponent net of the digits after the point.
+pub scaled-number : (c : ℕ) (pre post tail : List ℕ) → all_digits (c ∷ pre) ≡ true → all_digits post ≡ true → stops tail ≡ true
+    → (Scaled.m (scaled ((c ∷ pre) ++ (46 ∷ (post ++ tail)))) ≡ val_of post (val_of (c ∷ pre) 0))
+      × (Scaled.base (scaled ((c ∷ pre) ++ (46 ∷ (post ++ tail)))) ≡ 10)
+      × (Scaled.negative (scaled ((c ∷ pre) ++ (46 ∷ (post ++ tail)))) ≡ cond (exp_of tail).0 true (ltb (exp_of tail).1 (length post)))
+      × (Scaled.e (scaled ((c ∷ pre) ++ (46 ∷ (post ++ tail))))
+          ≡ cond (exp_of tail).0 ((exp_of tail).1 + length post)
+              (cond (ltb (exp_of tail).1 (length post)) (length post - (exp_of tail).1) ((exp_of tail).1 - length post)))
+scaled-number c pre post tail ad ap1 st =
+  let text = (c ∷ pre) ++ (46 ∷ (post ++ tail)) in
+  let second : (eqb (get_or text 1 0) 120 || eqb (get_or text 1 0) 88) ≡ false =
+    elim pre as (λ ps. pre ≡ ps → (eqb (get_or text 1 0) 120 || eqb (get_or text 1 0) 88) ≡ false) [
+      | [] ↦ λ e. grind (e)
+      | c2 ∷ more ↦ λ e. grind (e, ad)
+    ] refl in
+  let r0 : Read = record { value = 0; digits = 0; frac = 0; rest = text } in
+  let rn = read-number (c ∷ pre) post tail r0 ad ap1 st in
+  grind (second, rn.0, rn.1, rn.2)
+
+-- ---- Zeros, and an exponent read back
+
+pub zeros-digits : (k : ℕ) → all_digits (zeros k) ≡ true
+unfolding replicate
+zeros-digits zero = refl
+zeros-digits (suc k) = grind (zeros-digits k)
+
+pub zeros-val : (k v : ℕ) → val_of (zeros k) v ≡ v * 10 ^ k
+unfolding replicate
+zeros-val zero v = grind (refl)
+zeros-val (suc k) v = grind (zeros-val k (v * 10))
+
+pub zeros-length : (k : ℕ) → length (zeros k) ≡ k
+unfolding replicate
+zeros-length zero = refl
+zeros-length (suc k) = grind (zeros-length k)
+
+-- `decimal k` is a digit and more.
+pub decimal-cons : (k : ℕ) → (c : ℕ) × (cs : List ℕ) × (decimal k ≡ c ∷ cs)
+decimal-cons k = elim (eqb k 0) as (λ z. eqb k 0 ≡ z → (c : ℕ) × (cs : List ℕ) × (decimal k ≡ c ∷ cs)) [
+    | true ↦ λ e. (48, [], grind (e))
+    | false ↦ λ e.
+        let dg = dg-append 19 (k / 10) ((48 + k % 10) ∷ []) in
+        let shape : (c : ℕ) × (cs : List ℕ) × (decimal_go 19 (k / 10) [] ++ ((48 + k % 10) ∷ []) ≡ c ∷ cs) =
+          elim (decimal_go 19 (k / 10) []) as (λ l. (c : ℕ) × (cs : List ℕ) × (l ++ ((48 + k % 10) ∷ []) ≡ c ∷ cs)) [
+            | [] ↦ (48 + k % 10, [], refl)
+            | x ∷ xs ↦ (x, xs ++ ((48 + k % 10) ∷ []), refl)
+          ] in
+        (shape.0, shape.1, grind (e, dg, shape.2))
+  ] refl
+
+-- Digits read to their end, with dot set (as `read_exponent` reads them), fuel to spare: their value.
+pub read-all : (g : ℕ) (cs : List ℕ) (r0 : Read) → all_digits cs ≡ true
+    → Read.value (read_digits (g + length cs) 10 true cs r0) ≡ val_of cs (Read.value r0)
+read-all g cs r0 ad =
+  let rr = read-run g true cs [] r0 ad in
+  let t : cs ++ [] ≡ cs = append-nil cs in
+  let rr' : read_digits (g + length cs) 10 true cs r0 ≡ read_digits g 10 true [] (run true cs [] r0) =
+    subst (λ l. read_digits (g + length cs) 10 true l r0 ≡ read_digits g 10 true [] (run true cs [] r0)) t rr in
+  let end : read_digits g 10 true [] (run true cs [] r0) ≡ run true cs [] r0 = read-stops g true [] (run true cs [] r0) refl in
+  ap Read.value (rr' ∙ end) ∙ run-value true cs [] r0
+
+-- An exponent's digits, read back as `read_exponent` reads them, with or without a `-`.
+pub exp-digits : (k : ℕ) → k < 10 ^ 20 → read_exponent (decimal k) ≡ (false, k)
+exp-digits k lt =
+  let dc = decimal-cons k in
+  let c = dc.0 in
+  let cs = dc.1 in
+  let ad : all_digits (c ∷ cs) ≡ true = subst (λ l. all_digits l ≡ true) dc.2 (decimal-digits k) in
+  let nm : eqb c 45 ≡ false = grind (ad) in
+  let np : eqb c 43 ≡ false = grind (ad) in
+  let r0 : Read = record { value = 0; digits = 0; frac = 0; rest = [] } in
+  let step : read_exponent (c ∷ cs) ≡ (false, Read.value (read_digits (length (c ∷ cs)) 10 true (c ∷ cs) r0)) = grind only (nm, np) in
+  let dv : val_of (c ∷ cs) 0 ≡ k = subst (λ l. val_of l 0 ≡ k) dc.2 (decimal-val k lt) in
+  let f0 : length (c ∷ cs) ≡ 0 + length (c ∷ cs) = omega in
+  let rv : Read.value (read_digits (length (c ∷ cs)) 10 true (c ∷ cs) r0) ≡ k =
+    ap (λ n. Read.value (read_digits n 10 true (c ∷ cs) r0)) f0 ∙ read-all 0 (c ∷ cs) r0 ad ∙ dv in
+  ap read_exponent dc.2 ∙ step ∙ ap (λ v. (false, v)) rv
+
+pub exp-minus : (k : ℕ) → k < 10 ^ 20 → read_exponent (45 ∷ decimal k) ≡ (true, k)
+exp-minus k lt =
+  let dc = decimal-cons k in
+  let c = dc.0 in
+  let cs = dc.1 in
+  let ad : all_digits (c ∷ cs) ≡ true = subst (λ l. all_digits l ≡ true) dc.2 (decimal-digits k) in
+  let r0 : Read = record { value = 0; digits = 0; frac = 0; rest = [] } in
+  let step : read_exponent (45 ∷ c ∷ cs) ≡ (true, Read.value (read_digits (suc (length (c ∷ cs))) 10 true (c ∷ cs) r0)) = refl in
+  let dv : val_of (c ∷ cs) 0 ≡ k = subst (λ l. val_of l 0 ≡ k) dc.2 (decimal-val k lt) in
+  let f1 : suc (length (c ∷ cs)) ≡ 1 + length (c ∷ cs) = omega in
+  let rv : Read.value (read_digits (suc (length (c ∷ cs))) 10 true (c ∷ cs) r0) ≡ k =
+    ap (λ n. Read.value (read_digits n 10 true (c ∷ cs) r0)) f1 ∙ read-all 1 (c ∷ cs) r0 ad ∙ dv in
+  ap (λ l. read_exponent (45 ∷ l)) dc.2 ∙ step ∙ ap (λ v. (true, v)) rv
+
+-- ---- `layout`, branch by branch
+
+pub one-le-pow10 : (k : ℕ) → 1 ≤ 10 ^ k
+one-le-pow10 zero = grind (refl)
+one-le-pow10 (suc k) = grind (one-le-pow10 k)
+
+-- What a printed float's text must read as: `d × 10^(kk - 400)`, exactly, in base 10, with a nonzero
+-- significand and an exponent `float_lit` takes (multiplied out on whichever side is negative).
+abbrev pub Exact : ℕ → ℕ → Scaled → Type 0
+Exact d kk sc = (Scaled.base sc ≡ 10) × (1 ≤ Scaled.m sc) × (Scaled.e sc ≤ 5000)
+  × cond (Scaled.negative sc) (d * 10 ^ kk * 10 ^ Scaled.e sc ≡ Scaled.m sc * 10 ^ 400) (d * 10 ^ kk ≡ Scaled.m sc * 10 ^ Scaled.e sc * 10 ^ 400)
+
+-- `0.000ddd`: the point at or before the digits.
+pub exact-small : (d kk z : ℕ) → 1 ≤ d → d < 10 ^ 20 → kk + length (decimal d) + z ≡ 400
+    → Exact d kk (scaled (bytes "0." ++ (zeros z ++ decimal d)))
+exact-small d kk z dp dl sum =
+  let ds = decimal d in
+  let n = length ds in
+  let post = zeros z ++ ds in
+  let form : bytes "0." ++ post ≡ (48 ∷ []) ++ (46 ∷ (post ++ [])) = ap (λ l. 48 ∷ 46 ∷ l) (sym (append-nil post)) in
+  let ap1 : all_digits post ≡ true = digits-append (zeros z) ds (zeros-digits z) (decimal-digits d) in
+  let sn = scaled-number 48 [] post [] refl ap1 refl in
+  let v : val_of post (val_of (48 ∷ []) 0) ≡ d = val-append (zeros z) ds 0 ∙ grind (zeros-val z 0, decimal-val d dl) in
+  let len : length post ≡ z + n = length-append (zeros z) ds ∙ grind (zeros-length z) in
+  let np : 1 ≤ n = grind (decimal-cons d) in
+  let e400 : z + n ≡ 400 - kk = omega (sum) in
+  let ex : kk + (400 - kk) ≡ 400 = omega (sum) in
+  let pw : 10 ^ kk * 10 ^ (400 - kk) ≡ 10 ^ 400 = sym (pow-add 10 kk (400 - kk)) ∙ ap (λ k. 10 ^ k) ex in
+  subst (λ t. Exact d kk (scaled t)) (sym form)
+    (grind (sn.0, sn.1, sn.2, sn.3, v, len, np, e400, pw, dp))
+
+pub digits-take : (j : ℕ) (cs : List ℕ) → all_digits cs ≡ true → all_digits (take j cs) ≡ true
+digits-take zero cs a = refl
+digits-take (suc j) [] a = refl
+digits-take (suc j) (c ∷ cs) a = grind (a, digits-take j cs (grind (a)))
+
+pub digits-drop : (j : ℕ) (cs : List ℕ) → all_digits cs ≡ true → all_digits (drop j cs) ≡ true
+digits-drop zero cs a = a
+digits-drop (suc j) [] a = refl
+digits-drop (suc j) (c ∷ cs) a = digits-drop j cs (grind (a))
+
+-- `ddd000.0`: the point after the digits and their zeros.
+pub exact-big : (d kk w : ℕ) → 1 ≤ d → d < 10 ^ 20 → kk ≡ 400 + w
+    → Exact d kk (scaled (decimal d ++ (zeros w ++ bytes ".0")))
+exact-big d kk w dp dl kw =
+  let dc = decimal-cons d in
+  let c = dc.0 in
+  let cs = dc.1 in
+  let pre = cs ++ zeros w in
+  let form : decimal d ++ (zeros w ++ bytes ".0") ≡ (c ∷ pre) ++ (46 ∷ ((48 ∷ []) ++ [])) =
+    ap (λ l. l ++ (zeros w ++ bytes ".0")) dc.2 ∙ grind (append_assoc cs (zeros w) (46 ∷ 48 ∷ [])) in
+  let ad0 : all_digits (c ∷ cs) ≡ true = subst (λ l. all_digits l ≡ true) dc.2 (decimal-digits d) in
+  let ad : all_digits (c ∷ pre) ≡ true = digits-append (c ∷ cs) (zeros w) ad0 (zeros-digits w) in
+  let sn = scaled-number c pre (48 ∷ []) [] ad refl refl in
+  let dv : val_of (c ∷ cs) 0 ≡ d = subst (λ l. val_of l 0 ≡ d) dc.2 (decimal-val d dl) in
+  let v0 : val_of (c ∷ pre) 0 ≡ d * 10 ^ w = val-append (c ∷ cs) (zeros w) 0 ∙ zeros-val w (val_of (c ∷ cs) 0) ∙ ap (λ x. x * 10 ^ w) dv in
+  let pw : 10 ^ kk ≡ 10 ^ w * 10 ^ 400 = ap (λ k. 10 ^ k) (omega (kw)) ∙ pow-add 10 w 400 in
+  let pos0 : 1 * 1 ≤ d * 10 ^ w = mul-le-mul dp (one-le-pow10 w) in
+  let pos : 1 ≤ d * 10 ^ w = omega (pos0) in
+  subst (λ t. Exact d kk (scaled t)) (sym form)
+    (grind (sn.0, sn.1, sn.2, sn.3, v0, pw, pos))
+
+-- `dd.ddd`: the point inside the digits, after the first `j`.
+pub exact-mid : (d kk j : ℕ) → 1 ≤ d → d < 10 ^ 20 → 1 ≤ j → j < length (decimal d) → kk + length (decimal d) ≡ 400 + j
+    → Exact d kk (scaled (take j (decimal d) ++ (46 ∷ drop j (decimal d))))
+exact-mid d kk j dp dl j1 jn sum =
+  let ds = decimal d in
+  let n = length ds in
+  let dc = decimal-cons d in
+  let c = dc.0 in
+  let cs = dc.1 in
+  let ad0 : all_digits (c ∷ cs) ≡ true = subst (λ l. all_digits l ≡ true) dc.2 (decimal-digits d) in
+  let tk : take j ds ≡ c ∷ take (j - 1) cs = ap (take j) dc.2 ∙ grind (j1) in
+  let form : take j ds ++ (46 ∷ drop j ds) ≡ (c ∷ take (j - 1) cs) ++ (46 ∷ (drop j ds ++ [])) =
+    ap (λ l. l ++ (46 ∷ drop j ds)) tk ∙ ap (λ l. (c ∷ take (j - 1) cs) ++ (46 ∷ l)) (sym (append-nil (drop j ds))) in
+  let adp : all_digits (c ∷ take (j - 1) cs) ≡ true = subst (λ l. all_digits l ≡ true) tk (digits-take j ds (decimal-digits d)) in
+  let adq : all_digits (drop j ds) ≡ true = digits-drop j ds (decimal-digits d) in
+  let sn = scaled-number c (take (j - 1) cs) (drop j ds) [] adp adq refl in
+  let v : val_of (drop j ds) (val_of (c ∷ take (j - 1) cs) 0) ≡ d =
+    ap (λ l. val_of (drop j ds) (val_of l 0)) (sym tk) ∙ sym (val-append (take j ds) (drop j ds) 0) ∙ ap (λ l. val_of l 0) (take-append-drop j ds) ∙ decimal-val d dl in
+  let len : length (drop j ds) ≡ 400 - kk = length-drop j ds ∙ omega (sum, jn) in
+  let ex : kk + (400 - kk) ≡ 400 = omega (sum, jn) in
+  let pw : 10 ^ kk * 10 ^ (400 - kk) ≡ 10 ^ 400 = sym (pow-add 10 kk (400 - kk)) ∙ ap (λ k. 10 ^ k) ex in
+  let fr : 0 < 400 - kk = omega (sum, jn) in
+  subst (λ t. Exact d kk (scaled t)) (sym form)
+    (grind (sn.0, sn.1, sn.2, sn.3, v, len, pw, fr, dp))
+
+-- The exponent arithmetic: a significand `d × 10^t` at net exponent `±e`.
+pub ar-neg : (d kk e t : ℕ) → kk + e ≡ 400 + t → d * 10 ^ kk * 10 ^ e ≡ d * 10 ^ t * 10 ^ 400
+ar-neg d kk e t sum =
+  let l : 10 ^ kk * 10 ^ e ≡ 10 ^ (400 + t) = sym (pow-add 10 kk e) ∙ ap (λ k. 10 ^ k) sum in
+  let r : 10 ^ (400 + t) ≡ 10 ^ t * 10 ^ 400 = ap (λ k. 10 ^ k) (omega) ∙ pow-add 10 t 400 in
+  mul_assoc d (10 ^ kk) (10 ^ e) ∙ ap (λ z. d * z) (l ∙ r) ∙ sym (mul_assoc d (10 ^ t) (10 ^ 400))
+
+pub ar-pos : (d kk e t : ℕ) → kk ≡ t + e + 400 → d * 10 ^ kk ≡ d * 10 ^ t * 10 ^ e * 10 ^ 400
+ar-pos d kk e t sum =
+  let l : 10 ^ kk ≡ 10 ^ t * 10 ^ e * 10 ^ 400 = ap (λ k. 10 ^ k) sum ∙ pow-add 10 (t + e) 400 ∙ ap (λ z. z * 10 ^ 400) (pow-add 10 t e) in
+  ap (λ z. d * z) l ∙ grind (refl)
+
+-- `d.ddde±x`: one digit, the point, the rest (or `0`), and the exponent of the first digit.
+pub exact-sci : (d kk : ℕ) → 1 ≤ d → d < 10 ^ 20 → kk ≤ 709
+    → (leb 397 (kk + length (decimal d)) && leb (kk + length (decimal d)) 406) ≡ false
+    → Exact d kk (scaled (take 1 (decimal d) ++ (46 ∷ (cond (leb (length (decimal d)) 1) (48 ∷ []) (drop 1 (decimal d))
+        ++ (101 ∷ cond (leb 401 (kk + length (decimal d))) (decimal (kk + length (decimal d) - 401)) (45 ∷ decimal (401 - (kk + length (decimal d)))))))))
+exact-sci d kk dp dl kl out =
+  let ds = decimal d in
+  let n = length ds in
+  let pp = kk + n in
+  let dc = decimal-cons d in
+  let c = dc.0 in
+  let cs = dc.1 in
+  let ad0 : all_digits (c ∷ cs) ≡ true = subst (λ l. all_digits l ≡ true) dc.2 (decimal-digits d) in
+  let adc : all_digits (c ∷ []) ≡ true = grind (ad0) in
+  let tk : take 1 ds ≡ c ∷ [] = ap (take 1) dc.2 in
+  let nl : n ≡ suc (length cs) = ap length dc.2 in
+  let dv : val_of (c ∷ cs) 0 ≡ d = subst (λ l. val_of l 0 ≡ d) dc.2 (decimal-val d dl) in
+  let P = cond (leb n 1) (48 ∷ []) (drop 1 ds) in
+  let E = cond (leb 401 pp) (decimal (pp - 401)) (45 ∷ decimal (401 - pp)) in
+  let adP : all_digits P ≡ true = elim (leb n 1) as (λ z. leb n 1 ≡ z → all_digits (cond z (48 ∷ []) (drop 1 ds)) ≡ true) [
+      | true ↦ λ e. refl
+      | false ↦ λ e. digits-drop 1 ds (decimal-digits d)
+    ] refl in
+  let form : take 1 ds ++ (46 ∷ (P ++ (101 ∷ E))) ≡ (c ∷ []) ++ (46 ∷ (P ++ (101 ∷ E))) = ap (λ l. l ++ (46 ∷ (P ++ (101 ∷ E)))) tk in
+  let sn = scaled-number c [] P (101 ∷ E) adc adP refl in
+  -- The significand and the digits after the point: `10 d` and 1 for a lone digit, else `d` and `n - 1`.
+  let mt : (t : ℕ) × (val_of P (val_of (c ∷ []) 0) ≡ d * 10 ^ t) × (length P ≡ n - 1 + t) × (t ≤ 1) =
+    elim (leb n 1) as (λ z. leb n 1 ≡ z → (t : ℕ) × (val_of (cond z (48 ∷ []) (drop 1 ds)) (val_of (c ∷ []) 0) ≡ d * 10 ^ t) × (length (cond z (48 ∷ []) (drop 1 ds)) ≡ n - 1 + t) × (t ≤ 1)) [
+      | true ↦ λ e.
+          let e1 : n ≤ 1 = grind (e) in
+          let one : cs ≡ [] = elim cs as (λ l. cs ≡ l → cs ≡ []) [ | [] ↦ λ q. q | x ∷ xs ↦ λ q. absurd (omega (e1, nl, ap length q)) ] refl in
+          let d1 : c - 48 ≡ d = grind (dv, one) in
+          (1, grind (d1), grind (e1, nl, one), omega)
+      | false ↦ λ e.
+          let dr : drop 1 ds ≡ cs = ap (drop 1) dc.2 in
+          let v : val_of (drop 1 ds) (val_of (c ∷ []) 0) ≡ d * 10 ^ 0 = grind (dr, dv) in
+          (0, v, grind (dr, nl, length-drop 1 ds), omega)
+    ] refl in
+  let t = mt.0 in
+  -- The exponent: `pp - 401`, or `-(401 - pp)`.
+  let side : (401 ≤ pp) ⊎ (pp < 401) = omega in
+  let result : Exact d kk (scaled ((c ∷ []) ++ (46 ∷ (P ++ (101 ∷ E))))) =
+    elim side [
+      | inl up ↦
+          let ee : E ≡ decimal (pp - 401) = grind (up) in
+          let ln : n ≤ 20 = decimal-length d in
+          let ex : exp_of (101 ∷ E) ≡ (false, pp - 401) = ap read_exponent ee ∙ exp-digits (pp - 401) (omega (kl, ln)) in
+          let frac = length P in
+          elim (ltb (pp - 401) frac) as (λ z. ltb (pp - 401) frac ≡ z → Exact d kk (scaled ((c ∷ []) ++ (46 ∷ (P ++ (101 ∷ E)))))) [
+            | true ↦ λ lt.
+                let lt' : pp - 401 < frac = grind (lt) in
+                let eq = ar-neg d kk (frac - (pp - 401)) t (omega (mt.2, lt', up, nl)) in
+                grind (sn.0, sn.1, sn.2, sn.3, ex, lt, mt.1, eq, kl, dp)
+            | false ↦ λ ge.
+                let ge' : frac ≤ pp - 401 = grind (ge) in
+                let eq = ar-pos d kk ((pp - 401) - frac) t (omega (mt.2, ge', up, nl)) in
+                grind (sn.0, sn.1, sn.2, sn.3, ex, ge, mt.1, eq, kl, dp)
+          ] refl
+      | inr dn ↦
+          let ee : E ≡ 45 ∷ decimal (401 - pp) = grind (dn) in
+          let ex : exp_of (101 ∷ E) ≡ (true, 401 - pp) = ap read_exponent ee ∙ exp-minus (401 - pp) (omega (dn)) in
+          let frac = length P in
+          let eq = ar-neg d kk ((401 - pp) + frac) t (omega (mt.2, dn, nl)) in
+          grind (sn.0, sn.1, sn.2, sn.3, ex, mt.1, eq, kl, dp)
+    ] in
+  subst (λ x. Exact d kk (scaled x)) (sym form) result
+
+-- So every branch: the text `layout` writes reads back as `d × 10^(kk - 400)`.
+pub layout-exact : (d kk : ℕ) → 1 ≤ d → d < 10 ^ 20 → kk ≤ 709 → Exact d kk (scaled (layout d kk))
+layout-exact d kk dp dl kl =
+  let n = length (decimal d) in
+  let pp = kk + n in
+  let np : 1 ≤ n = let dc = decimal-cons d in grind (dc.2) in
+  elim (leb 397 pp && leb pp 406) as (λ z. (leb 397 pp && leb pp 406) ≡ z → Exact d kk (scaled (layout d kk))) [
+    | true ↦ λ plain.
+        elim (leb pp 400) as (λ z2. leb pp 400 ≡ z2 → Exact d kk (scaled (layout d kk))) [
+          | true ↦ λ le400.
+              let lt : layout d kk ≡ bytes "0." ++ (zeros (400 - pp) ++ decimal d) = grind (plain, le400) in
+              let l4 : pp ≤ 400 = grind (le400) in
+              subst (λ t. Exact d kk (scaled t)) (sym lt) (exact-small d kk (400 - pp) dp dl (omega (l4)))
+          | false ↦ λ gt400.
+              let g : 400 < pp = grind (gt400) in
+              elim (leb 400 kk) as (λ z3. leb 400 kk ≡ z3 → Exact d kk (scaled (layout d kk))) [
+                | true ↦ λ big.
+                    let lt : layout d kk ≡ decimal d ++ (zeros (kk - 400) ++ bytes ".0") = grind (plain, gt400, big) in
+                    let b4 : 400 ≤ kk = grind (big) in
+                    subst (λ t. Exact d kk (scaled t)) (sym lt) (exact-big d kk (kk - 400) dp dl (omega (b4)))
+                | false ↦ λ mid.
+                    let k4 : kk < 400 = grind (mid) in
+                    let lt : layout d kk ≡ take (pp - 400) (decimal d) ++ (46 ∷ drop (pp - 400) (decimal d)) = grind (plain, gt400, mid) in
+                    subst (λ t. Exact d kk (scaled t)) (sym lt) (exact-mid d kk (pp - 400) dp dl (omega (g)) (omega (k4)) (omega (g)))
+              ] refl
+        ] refl
+    | false ↦ λ sci.
+        let lt : layout d kk ≡ take 1 (decimal d) ++ (46 ∷ (cond (leb n 1) (48 ∷ []) (drop 1 (decimal d))
+            ++ (101 ∷ cond (leb 401 pp) (decimal (pp - 401)) (45 ∷ decimal (401 - pp))))) = grind (sci) in
+        subst (λ t. Exact d kk (scaled t)) (sym lt) (exact-sci d kk dp dl kl sci)
+  ] refl
+
+-- ---- #322: a printed float reads back as itself
+
+-- The search's `kk` is at most where it starts.
+pub search-kk-le : (b top d kk : ℕ) → search b top ≡ some (d, kk) → kk ≤ top
+search-kk-le b zero d kk found =
+  elim (at b 0) as (λ z. at b 0 ≡ z → kk ≤ 0) [
+    | some d0 ↦ λ ea. grind (found, ea)
+    | none ↦ λ ea. absurd (grind (found, ea))
+  ] refl
+search-kk-le b (suc top) d kk found =
+  elim (at b (suc top)) as (λ z. at b (suc top) ≡ z → kk ≤ suc top) [
+    | some d0 ↦ λ ea. grind (found, ea)
+    | none ↦ λ ea. omega (search-kk-le b top d kk (grind (found, ea)))
+  ] refl
+
+-- A positive float's interval doesn't hold 0, so its digits aren't 0.
+pub digits-pos : (b d kk : ℕ) → 0 < b → inside b (d * ten kk) ≡ true → 1 ≤ d
+digits-pos b d kk bp ins =
+  let cases : (d ≡ 0) ⊎ (1 ≤ d) = omega in
+  elim cases [
+    | inl z ↦
+        let sp : 1 ≤ significand b = grind (bp) in
+        let up : 1 ≤ unit b = grind (refl) in
+        let lp : 0 < low_end b = grind (sp, up) in
+        absurd (grind (ins, z, lp))
+    | inr ok1 ↦ ok1
+  ]
+
+-- #322's claim: a positive finite float's printed text, read as a literal, is the float.
+pub prints-back : (b d kk : ℕ) → 0 < b → b < 2047 * 2 ^ 52 → shortest b ≡ some (d, kk) → d < 2 ^ 64
+    → e.float_lit false false (scaled (layout d kk)) ≡ ok (float (of_bits binary64 b))
+prints-back b d kk bp bl found dl =
+  let ins = shortest-in-interval b d kk found in
+  let dp = digits-pos b d kk bp ins in
+  let kl : kk ≤ 709 = search-kk-le b 709 d kk found in
+  let p64 : 2 ^ 64 < 10 ^ 20 = grind (refl) in
+  let d20 : d < 10 ^ 20 = omega (dl, p64) in
+  let ex = layout-exact d kk dp d20 kl in
+  let sc = scaled (layout d kk) in
+  let m = Scaled.m sc in
+  let ee = Scaled.e sc in
+  let y = d * ten kk in
+  elim (Scaled.negative sc) as (λ z. Scaled.negative sc ≡ z → e.float_lit false false sc ≡ ok (float (of_bits binary64 b))) [
+    | true ↦ λ ng.
+        let eq : d * 10 ^ kk * 10 ^ ee ≡ m * 10 ^ 400 = grind (ex.3, ng) in
+        let ey : y * 10 ^ ee ≡ m * 2 ^ 1077 * 10 ^ 400 = grind (eq) in
+        let rb = reads-back b y m (10 ^ ee) (grind (one-le-pow10 ee)) bp bl ey ins in
+        grind (ex.0, ex.1, ex.2, ng, rb)
+    | false ↦ λ ps.
+        let eq : d * 10 ^ kk ≡ m * 10 ^ ee * 10 ^ 400 = grind (ex.3, ps) in
+        let ey : y * 1 ≡ m * 10 ^ ee * 2 ^ 1077 * 10 ^ 400 = grind (eq) in
+        let rb = reads-back b y (m * 10 ^ ee) 1 (grind (refl)) bp bl ey ins in
+        grind (ex.0, ex.1, ex.2, ps, rb)
+  ] refl

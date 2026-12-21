@@ -97,6 +97,7 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
     table, one per entry.
   - `eval`: the mutual recursion's sizes are in `proofs/Invariants.antt`. `bind`'s loop and `eval`'s fuel step are proved in `proofs/Eval.antt`, and the rest by the tactic.
   - `process`: `assign`'s loop is proved in `proofs/Process.antt`.
+  - A printed float reads back as itself (#322): `proofs/FloatText.antt`'s `prints-back` proves that `float_lit` of `scaled` of `layout d kk`, for the shortest digits of a positive finite float `b`, is `b`. It reads each of `layout`'s four shapes (`exact-small`, `exact-big`, `exact-mid`, `exact-sci`, through `read-number` and `scaled-number`) as `d × 10^(kk - 400)`, and then uses base's `reads-back`.
   - `eval_ir`: `proofs/EvalIr.antt` proves that reading the arguments leaves the machine as it was
     (`reads-keep`), a run with fuel left is a step (`run_from-suc`), and a statement past the code
     is none (`stmt_at-past`); the loops' invariants are in `proofs/Invariants.antt`. Seven planted
