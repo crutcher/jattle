@@ -1,0 +1,27 @@
+# cli_driver_unproved: a syntax error's report, a line at a time
+
+Runs [`cli`](..)'s syntax error report on lines of standard input, for the differential test against
+JuliaSyntax ([`tools/difftest.py`](../../../tools/difftest.py) `cli`). The report is proved; this
+driver is unproved because it only reads and writes.
+
+## Running it
+
+```sh
+bazel build //crates/cli/driver:cli_driver_unproved
+printf 'showerror %s\n' $(printf 'x = (1 +' | xxd -p) | bazel-bin/crates/cli/driver/cli_driver_unproved
+```
+
+- **Input:** one operation a line, with a text as its bytes in hex, the most significant first.
+  - `showerror t` and `showerrorany t`: `t` lexed, parsed and validated
+    (`syntax::validate::parse_validated`), then `cli::parse_error_text` of its diagnostics, the file
+    named `FILE`. The two take their texts from different generators.
+- **Output:** the text in hex, or `ok` when no diagnostic is an error.
+- **Exit code:** 1 if reading or writing fails, and 0 otherwise.
+
+## How it is checked
+
+- **Unproved,** and tested only through the differential test.
+- **The oracle,** [`tools/difftest/cli.jl`](../../../tools/difftest/cli.jl), gives `sprint(showerror,
+  err)` of JuliaSyntax's `ParseError` from `parseall`, warnings alone ignored, as `include` does.
+- **The operation tables:** `tools/difftest_test.py` checks that this driver's operations are those
+  of `difftest.py` and of `cli.jl`.

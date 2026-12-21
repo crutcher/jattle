@@ -1,0 +1,303 @@
+//! A syntax error's report (#533), as JuliaSyntax renders a `ParseError` (`specs/Report.antt`): the
+//! source around each diagnostic, a marker line under it, and its message.
+
+use lexer::utf8::{char_count, char_width, decode, is_space_char, text_width};
+use syntax::stream::Diagnostic;
+
+ghost { use Rattle.cli.specs.Report as r };
+ghost { use Rattle.cli.specs.Lines as ln };
+ghost { use Rattle.base.specs.Print as pr };
+ghost { from native.List use length, take, drop, get_or };
+ghost { from std.List use [], ◌∷◌, ◌++◌ };
+
+/// The bytes from `i` up to `j` (`r.piece`), none past the end.
+pub fn piece(src: &[u8], i: usize, j: usize) -> Vec<u8>
+    ensures { result ≡ r.piece src.now i j }
+    ensures bound { length result ≤ length src.now }
+{
+    let mut out = Vec::new();
+    let hi = if j < src.len() { j } else { src.len() };
+    if i < hi {
+        out.extend_from_slice(&src[i..hi]);
+    }
+    out
+}
+
+/// Where byte `i`'s line starts (`r.line_start`).
+pub fn line_start(src: &[u8], i: usize) -> usize
+    ensures { result ≡ r.line_start src.now i }
+{
+    let mut k = i;
+    while k > 0 {
+        let b = if k - 1 < src.len() { src[k - 1] } else { 0 };
+        if b == 10 {
+            return k;
+        }
+        k -= 1;
+    }
+    0
+}
+
+/// Where the line from byte `k` ends: after its newline, or at the end (`r.line_end`).
+pub fn line_end(src: &[u8], k: usize) -> usize
+    ensures { result ≡ r.line_end src.now k }
+{
+    let mut j = k;
+    while j < src.len() {
+        if src[j] == 10 {
+            return j + 1;
+        }
+        j += 1;
+    }
+    src.len()
+}
+
+/// Where the character holding byte `q - 1` ends (`r.stretch`).
+pub fn stretch(src: &[u8], q: usize) -> usize
+    ensures { result ≡ r.stretch src.now q }
+{
+    let mut k = line_start(src, q.saturating_sub(1));
+    while (k < q) & (k < src.len()) {
+        k += decode(src[k], &src[k + 1..]).width;
+    }
+    // Past the end, the spec steps a byte at a time, so it stops at `q`.
+    if k < q { q } else { k }
+}
+
+/// Byte `i`'s column, from 1 (`r.column`).
+pub fn column(src: &[u8], i: usize) -> usize
+    ensures { result ≡ r.column src.now i }
+{
+    let p = piece(src, line_start(src, i), i);
+    char_count(&p) + 1
+}
+
+/// The tabs among bytes (`r.tabs`).
+pub fn tabs(s: &[u8]) -> usize
+    ensures { result ≡ r.tabs s.now }
+    ensures bound { result ≤ length s.now }
+{
+    let mut n: usize = 0;
+    for &b in s {
+        if b == 9 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// How wide a marker line takes text to be (`r.marker_width`).
+pub fn marker_width(s: &[u8]) -> usize
+    requires { length s.now < 2 ^ 60 }
+    ensures { result ≡ r.marker_width s.now }
+{
+    text_width(s) + 4 * tabs(s)
+}
+
+/// The indent under text (`r.indent`).
+pub fn indent(prefix: &[u8]) -> Vec<u8>
+    ensures { result ≡ r.indent prefix.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < prefix.len() {
+        let d = decode(prefix[i], &prefix[i + 1..]);
+        if is_space_char(d) {
+            let raw = piece(prefix, i, i + d.width);
+            out.extend_from_slice(&raw);
+        } else {
+            push_repeat(char_width(d), &[32], &mut out);
+        }
+        i += d.width;
+    }
+    out
+}
+
+/// A marker line's start (`r.hash_indent`).
+pub fn push_hash_indent(ind: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ r.hash_indent ind.now }
+{
+    if ind.len() == 0 {
+        return;
+    }
+    out.push(35);
+    if ind[0] == 9 {
+        out.extend_from_slice(ind);
+    } else {
+        let d = decode(ind[0], &ind[1..]);
+        let rest = piece(ind, d.width, ind.len());
+        out.extend_from_slice(&rest);
+    }
+}
+
+/// `n` copies of `unit` (`r.repeat`).
+pub fn push_repeat(n: usize, unit: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ r.repeat n unit.now }
+{
+    let mut k: usize = 0;
+    while k < n {
+        out.extend_from_slice(unit);
+        k += 1;
+    }
+}
+
+/// `n` dashes (`r.dashes`).
+pub fn push_dashes(n: usize, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ r.dashes n }
+{
+    push_repeat(n, &[226, 148, 128], out);
+}
+
+/// Under a range on one line (`r.marker_under`).
+pub fn marker_under(prefix: &[u8], hit: &[u8], note: &[u8], out: &mut Vec<u8>)
+    requires { length hit.now < 2 ^ 60 }
+    ensures { out.new ≡ out.old ++ r.marker_under prefix.now hit.now note.now }
+{
+    let ind = indent(prefix);
+    push_hash_indent(&ind, out);
+    let w = marker_width(hit);
+    if w == 0 {
+        out.extend_from_slice(&[226, 148, 148]);
+    } else if w == 1 {
+        out.extend_from_slice(&[226, 149, 153]);
+    } else {
+        out.extend_from_slice(&[226, 148, 148]);
+        push_dashes(w - 2, out);
+        out.extend_from_slice(&[226, 148, 152]);
+    }
+    out.extend_from_slice(&[32, 226, 148, 128, 226, 148, 128, 32]);
+    out.extend_from_slice(note);
+}
+
+/// Over the first line of a range of several (`r.marker_open`).
+pub fn marker_open(prefix: &[u8], rest: &[u8], out: &mut Vec<u8>)
+    requires { length rest.now < 2 ^ 60 }
+    ensures { out.new ≡ out.old ++ r.marker_open prefix.now rest.now }
+{
+    let ind = indent(prefix);
+    push_hash_indent(&ind, out);
+    out.extend_from_slice(&[226, 148, 140]);
+    let w = marker_width(rest);
+    push_dashes(w.saturating_sub(1), out);
+}
+
+/// Under the last line of a range of several (`r.marker_close`).
+pub fn marker_close(upto: &[u8], note: &[u8], out: &mut Vec<u8>)
+    requires { length upto.now < 2 ^ 60 }
+    ensures { out.new ≡ out.old ++ r.marker_close upto.now note.now }
+{
+    let w = marker_width(upto);
+    if w > 1 {
+        out.push(35);
+        push_dashes(w - 2, out);
+    }
+    out.extend_from_slice(&[226, 148, 152]);
+    out.extend_from_slice(&[32, 226, 148, 128, 226, 148, 128, 32]);
+    out.extend_from_slice(note);
+}
+
+/// A newline, unless the byte before `d` is one (`r.ends_line`).
+pub fn push_ends_line(src: &[u8], d: usize, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ r.ends_line src.now d }
+{
+    let k = d.saturating_sub(1);
+    let b = if k < src.len() { src[k] } else { 0 };
+    if b != 10 {
+        out.push(10);
+    }
+}
+
+/// `highlight` of `p` up to `q`, with its note (`r.highlight`).
+pub fn highlight(src: &[u8], p: usize, q: usize, note: &[u8], out: &mut Vec<u8>)
+    requires { length src.now < 2 ^ 60 }
+    ensures { out.new ≡ out.old ++ r.highlight src.now p q note.now }
+{
+    let a = line_start(src, p);
+    let x = line_start(src, a.saturating_sub(1));
+    let q1 = q.saturating_sub(1);
+    let d = line_end(src, if p < q1 { q1 } else { p });
+    let p_line = crate::lines::line_at(src, p);
+    let q_line = crate::lines::line_at(src, q1);
+    let e = stretch(src, q);
+    if q_line <= p_line {
+        out.extend_from_slice(&piece(src, x, d));
+        if d > 0 {
+            push_ends_line(src, d, out);
+        }
+        marker_under(&piece(src, a, p), &piece(src, p, e), note, out);
+    } else {
+        let b = line_end(src, p);
+        let y = line_end(src, b);
+        let c = line_start(src, q1);
+        let z = line_start(src, c.saturating_sub(1));
+        out.extend_from_slice(&piece(src, x, a));
+        marker_open(&piece(src, a, p), &piece(src, p, b), out);
+        out.push(10);
+        out.extend_from_slice(&piece(src, a, p));
+        if q_line - p_line - 1 <= 2 {
+            out.extend_from_slice(&piece(src, p, e));
+        } else {
+            out.extend_from_slice(&piece(src, p, y));
+            out.push(226);
+            out.push(139);
+            out.push(174);
+            out.push(10);
+            out.extend_from_slice(&piece(src, z, e));
+        }
+        out.extend_from_slice(&piece(src, e, d));
+        push_ends_line(src, d, out);
+        marker_close(&piece(src, c, e), note, out);
+    }
+}
+
+/// A diagnostic, as `show_diagnostic` writes it (`r.show_diagnostic`).
+pub fn show_diagnostic(src: &[u8], file: &[u8], d: &Diagnostic, out: &mut Vec<u8>)
+    requires { length src.now < 2 ^ 60 }
+    ensures { out.new ≡ out.old ++ r.show_diagnostic src.now file.now d.now }
+{
+    out.extend_from_slice(b"# ");
+    if d.warning {
+        out.extend_from_slice(b"Warning");
+    } else {
+        out.extend_from_slice(b"Error");
+    }
+    out.extend_from_slice(b" @ ");
+    if file.len() == 0 {
+        out.extend_from_slice(b"line ");
+    } else {
+        out.extend_from_slice(file);
+        out.push(58);
+    }
+    base::print::push_decimal(out, crate::lines::line_at(src, d.first) as u64);
+    out.push(58);
+    base::print::push_decimal(out, column(src, d.first) as u64);
+    out.push(10);
+    highlight(src, d.first, d.stop, &d.message, out);
+}
+
+/// How many diagnostics `showerror` shows (`r.shown_count`).
+pub fn shown_count(ds: &[Diagnostic]) -> usize
+    ensures { result ≡ r.shown_count ds.now }
+    ensures bound { result ≤ length ds.now }
+{
+    let mut i = 0;
+    while i < ds.len() && ds[i].warning {
+        i += 1;
+    }
+    if i < ds.len() { i + 1 } else { i }
+}
+
+/// The first `n` diagnostics, a newline between each two (`r.show_joined` of `take n ds`).
+pub fn show_joined(src: &[u8], file: &[u8], ds: &[Diagnostic], n: usize, out: &mut Vec<u8>)
+    requires { length src.now < 2 ^ 60 }
+    ensures { out.new ≡ out.old ++ r.show_joined src.now file.now (take n ds.now) }
+{
+    let mut i = 0;
+    while i < n && i < ds.len() {
+        if i > 0 {
+            out.push(10);
+        }
+        show_diagnostic(src, file, &ds[i], out);
+        i += 1;
+    }
+}

@@ -22,6 +22,8 @@ gives.
 | `stderr_report(path, ending, line, out)`, `exit_code(ending)` | The default binding (#367): every byte `jattle FILE` writes to stderr after the program's output (`specs.stderr_report`: nothing when the run finishes; `ERROR: LoadError: `, `report`'s text, then `in expression starting at FILE:LINE` when it stops), and its exit status (`specs.exit_code`: 0 only when it finishes). `jattle`'s main writes them and nothing else. |
 | `report(ending, out)` | What follows `ERROR: LoadError: ` on the first line of `julia FILE`'s report of a run that stops (`specs.report`, #367): the exception's text (`render_uncaught`), `ParseError:`, or `syntax: ` and a lowering error's (`lowering_text`: Julia 1.14's text for each kind of scope error, a conflict naming its variable, #418). `jattle` prints it, and the run conformance test compares it with Julia's line. |
 | `render_uncaught(e, out)` | What follows `ERROR: LoadError: ` in `julia FILE`'s report of an uncaught exception (`specs.render_uncaught`, #367): Julia 1.14's text for `UndefVarError`, `DivideError`, `StackOverflowError`, `TypeError` (its value's type, base's `type_of`), `InexactError` (the conversion, and the value as `print` writes it) `BoundsError` (the collection, a range by its length, and the indices, each as `print` writes it, so a range of positions is `0:2`: `described`, `indices`) and `MethodError` (the function, `:` as `(::Colon)`, and the arguments' types: `function_name`, `arg_types`). `jattle` prints it. |
+| `parse_error_text(src, file, found, out)` | A `ParseError`'s text, as JuliaSyntax's `showerror` writes it (`specs.parse_error_text`, #533): `ParseError:`, then the diagnostics up to the first error, each as `report::show_diagnostic` renders it. Layer 3 of #533 makes `jattle` print it. |
+| `report` (module) | The rendering (`specs/Report.antt`): `show_diagnostic` (`# Error @ FILE:LINE:COLUMN`, then `highlight`), `highlight` (the source with one line of context before, and a marker line: `marker_under` for a range on one line, `marker_open` and `marker_close` for one over several, `⋮` for more than two lines between), the line and column (`line_start`, `line_end`, `column`), the marker's indent (`indent`, `push_hash_indent`), its width (`marker_width`: `textwidth`, a tab 4 more), `stretch` (a range ending inside a character takes all of it), `piece`, `shown_count` and `show_joined`. |
 | `Ending` | `Ran(Outcome)`, `SyntaxError`, `TooLarge`, `LoweringError` (Julia's `syntax:` error, from lowering), `RanOut` (a statement out of fuel) (`specs.Ending`). |
 | `DEPTH`, `FUEL` | The parser's nesting bound, 2000 (#108), and the evaluator's fuel, 1,000,000 steps a statement. |
 
@@ -29,6 +31,7 @@ gives.
 
 | File | What it defines |
 |---|---|
+| [`Report.antt`](specs/Report.antt) | A syntax error's report (#533), as JuliaSyntax renders a `ParseError` (`showerror`, `show_diagnostic`, `source_location`, `source_line_range`, `highlight`, `_print_marker_line`), without colour; byte positions from 0, ranges half-open. |
 | [`Lines.antt`](specs/Lines.antt) | A top-level statement's line (#360): `roots`, `stmts`, `top_stmts`, `first_byte`, `newlines`, `line_at`, `stmt_line`. |
 | [`Lib.antt`](specs/Lib.antt) | `Ending`, `depth`, `fuel`, `has_error`; for a syntax error, `error_head`, `first_error`, `child_with` and `before_error` (the root's children before the one that holds the first error node, under the root); `stdout_of`, `ending_of` and `lowered` (an `Expr` run through lowering); and the layers `validated` (the parse), `finish` (an `Expr` run), `settle`, `partial` and `salvage` (the statements before an error run), `after` (the parse's ending) and `interpret`. The layers are `unfoldable`: tactics don't see inside them, so a proof steps through them with the equations of `proofs/Run.antt` and never expands the parser's spec. |
 
@@ -51,10 +54,21 @@ gives.
   statement holding the first error node, unless a statement before it stopped the run; three more
   planted bugs were refused (the search from the root, the error's line preferred, a byte too many),
   and seven programs' lines (syntax and lowering errors among them) agree with Julia 1.14.
+- **A syntax error's report** (#533): `report` and `parse_error_text` are proved equal to
+  `specs/Report.antt` (`proofs/Report.antt`). Planted bugs refused: the marker's indent keeping its
+  first character, `╙` drawn as `└`, `stretch` stopping short, the ⋮ threshold off by one, and a false
+  bound on `line_start`. The spec is checked against Julia by `tools/difftest.py cli` (the driver
+  [`driver`](driver)): 20,000 cases of text dense in what the report draws (tabs, wide and combining
+  characters, ranges over several lines, errors at the end) and 5,000 of Julia-shaped text all agree.
+  Dropping the context line in both spec and code fails 99 of 300.
 - **Tests:** through [`jattle`](jattle) and the conformance programs (#292). Its parts are each
   difftested against Julia (`syntax`, `ast`, `eval`, `lower`).
 
 ## Pitfalls
+
+- **Julia's `source[p:q]` takes whole characters.** A diagnostic can end inside one (an invalid
+  escape `\😀`), and `prevind`/`nextind` round to its end. The spec's `stretch` does the same; the
+  difftest found it (`tests/difftest/cli/regressions.txt`).
 
 - **`grind` expands a spec it can see into, and the parser's is large.** A proof that mentions
   `v.validate (p.parse_all ..)` stops at `grind`'s term limit, even under `only`, if a hypothesis in

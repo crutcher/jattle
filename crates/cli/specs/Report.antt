@@ -1,0 +1,172 @@
+-- A syntax error's report (#533), as JuliaSyntax renders a `ParseError`: `showerror` (parser_api.jl),
+-- `show_diagnostic` (diagnostics.jl), and `source_location`, `source_line_range`, `highlight` and
+-- `_print_marker_line` (source_files.jl), without colour. Byte positions count from 0 here, and a
+-- range is half-open: a diagnostic's `first` up to its `stop`, where JuliaSyntax has `first_byte` and
+-- `last_byte`, from 1 and inclusive.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, take, drop, get_or, replicate
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from text.TextBytes use bytes
+from Rattle.syntax.types use stream-Diagnostic as Diagnostic
+from Rattle.lexer.types use utf8-Decoded as Decoded
+from Rattle.lexer.specs.Utf8 use decode, char_width, text_width, char_count, concat_chars, is_space_char
+from Rattle.cli.specs.Lines use line_at
+use Rattle.base.specs.Print as pr
+
+-- The bytes from `i` up to `j`.
+abbrev pub piece : List ℕ → ℕ → ℕ → List ℕ
+piece src i j = take (j - i) (drop i src)
+
+-- Where byte `i`'s line starts: just after the last newline before it.
+abbrev pub line_start : List ℕ → ℕ → ℕ
+line_start src zero = 0
+line_start src (suc k) = cond (eqb (get_or src k 0) 10) (suc k) (line_start src k)
+
+-- Where the line from byte `k` ends: just after its newline, or at the end of the text. `f` bounds
+-- the steps.
+abbrev pub line_end_from : ℕ → List ℕ → ℕ → ℕ
+line_end_from zero src k = length src
+line_end_from (suc f) src k = cond (eqb (get_or src k 0) 10) (suc k) (line_end_from f src (suc k))
+
+abbrev pub line_end : List ℕ → ℕ → ℕ
+line_end src k = line_end_from (length src - k) src k
+
+-- The first character boundary at or after `q`, walking characters from `k` (a character's start).
+-- `f` bounds the steps.
+abbrev pub boundary_from : ℕ → List ℕ → ℕ → ℕ → ℕ
+boundary_from zero src k q = k
+boundary_from (suc f) src k q =
+    cond (leb q k) k (boundary_from f src (k + Decoded.width (decode (get_or src k 0) (drop (suc k) src))) q)
+
+-- Where the character holding byte `q - 1` ends: Julia's `source[p:q]` takes whole characters, and its
+-- `nextind` after `q` goes on from there. Characters are walked from the line's start, which a
+-- newline begins.
+abbrev pub stretch : List ℕ → ℕ → ℕ
+stretch src q = boundary_from q src (line_start src (q - 1)) q
+
+-- Byte `i`'s column, from 1: the characters before it on its line (`source_location`).
+abbrev pub column : List ℕ → ℕ → ℕ
+column src i = suc (char_count (piece src (line_start src i) i))
+
+-- The tabs among bytes.
+abbrev pub tabs : List ℕ → ℕ
+tabs [] = 0
+tabs (b ∷ bs) = cond (eqb b 9) 1 0 + tabs bs
+
+-- How wide `_print_marker_line` takes text to be: its `textwidth`, and each tab 4 more.
+abbrev pub marker_width : List ℕ → ℕ
+marker_width s = text_width s + 4 * tabs s
+
+-- `n` copies of some bytes.
+abbrev pub repeat : ℕ → List ℕ → List ℕ
+repeat zero unit = []
+repeat (suc n) unit = unit ++ repeat n unit
+
+-- The indent under text: each whitespace character as it is, and each other as spaces as wide as it.
+abbrev pub indent_char : List ℕ → Decoded → List ℕ
+indent_char raw d = cond (is_space_char d) raw (repeat (char_width d) (32 ∷ []))
+
+abbrev pub indent : List ℕ → List ℕ
+indent prefix = concat_chars indent_char prefix
+
+-- A marker line's start: `#` in place of the indent's first character (after it, if that is a tab),
+-- and nothing for no indent.
+abbrev pub hash_indent : List ℕ → List ℕ
+hash_indent [] = []
+hash_indent (c ∷ rest) = 35 ∷ cond (eqb c 9) (c ∷ rest) (drop (Decoded.width (decode c rest) - 1) rest)
+
+-- The marker line's characters: `─`, `└`, `┘`, `┌`, `╙`, and `⋮` for code left out; ` ── ` before a note.
+abbrev pub dash : List ℕ
+dash = 226 ∷ 148 ∷ 128 ∷ []
+
+abbrev pub dashes : ℕ → List ℕ
+dashes n = repeat n dash
+
+abbrev pub lower_left : List ℕ
+lower_left = 226 ∷ 148 ∷ 148 ∷ []
+
+abbrev pub lower_right : List ℕ
+lower_right = 226 ∷ 148 ∷ 152 ∷ []
+
+abbrev pub upper_left : List ℕ
+upper_left = 226 ∷ 148 ∷ 140 ∷ []
+
+abbrev pub narrow : List ℕ
+narrow = 226 ∷ 149 ∷ 153 ∷ []
+
+abbrev pub vdots : List ℕ
+vdots = 226 ∷ 139 ∷ 174 ∷ []
+
+abbrev pub before_note : List ℕ
+before_note = 32 ∷ dash ++ dash ++ (32 ∷ [])
+
+-- Under a range on one line, after the text before it on that line: `└───┘`, `╙` for one column, `└`
+-- for none; then the note.
+abbrev pub marker_under : List ℕ → List ℕ → List ℕ → List ℕ
+marker_under prefix hit note =
+    hash_indent (indent prefix)
+      ++ cond (eqb (marker_width hit) 0) lower_left
+           (cond (eqb (marker_width hit) 1) narrow (lower_left ++ dashes (marker_width hit - 2) ++ lower_right))
+      ++ before_note ++ note
+
+-- Over the first line of a range of several: `┌───` to its line's end.
+abbrev pub marker_open : List ℕ → List ℕ → List ℕ
+marker_open prefix rest = hash_indent (indent prefix) ++ upper_left ++ dashes (marker_width rest - 1)
+
+-- Under its last line, from the line's start: `#───┘`, or `┘` for one column or none; then the note.
+abbrev pub marker_close : List ℕ → List ℕ → List ℕ
+marker_close upto note =
+    cond (ltb 1 (marker_width upto)) (35 ∷ dashes (marker_width upto - 2) ++ lower_right) lower_right
+      ++ before_note ++ note
+
+-- A newline, unless the byte before `d` is one.
+abbrev pub ends_line : List ℕ → ℕ → List ℕ
+ends_line src d = cond (eqb (get_or src (d - 1) 0) 10) [] (10 ∷ [])
+
+-- `highlight` of `p` up to `q`, with one line of context before and none after.
+abbrev pub highlight : List ℕ → ℕ → ℕ → List ℕ → List ℕ
+highlight src p q note =
+    let a = line_start src p in
+    let x = line_start src (a - 1) in
+    let d = line_end src (cond (ltb p (q - 1)) (q - 1) p) in
+    let p_line = line_at src p in
+    let q_line = line_at src (q - 1) in
+    let e = stretch src q in
+    cond (leb q_line p_line)
+      (piece src x d ++ cond (ltb 0 d) (ends_line src d) [] ++ marker_under (piece src a p) (piece src p e) note)
+      (let b = line_end src p in
+       let y = line_end src b in
+       let c = line_start src (q - 1) in
+       let z = line_start src (c - 1) in
+       piece src x a ++ marker_open (piece src a p) (piece src p b) ++ (10 ∷ []) ++ piece src a p
+         ++ cond (leb (q_line - p_line - 1) 2) (piece src p e) (piece src p y ++ vdots ++ (10 ∷ []) ++ piece src z e)
+         ++ piece src e d ++ ends_line src d
+         ++ marker_close (piece src c e) note)
+
+-- Where a diagnostic is: `FILE:LINE:COLUMN`, or `line LINE:COLUMN` for no file.
+abbrev pub location : List ℕ → List ℕ → ℕ → List ℕ
+location src file p =
+    cond (eqb (length file) 0) (bytes "line ") (file ++ (58 ∷ []))
+      ++ pr.decimal (line_at src p) ++ (58 ∷ []) ++ pr.decimal (column src p)
+
+abbrev pub show_diagnostic : List ℕ → List ℕ → Diagnostic → List ℕ
+show_diagnostic src file d =
+    bytes "# " ++ cond (Diagnostic.warning d) (bytes "Warning") (bytes "Error") ++ bytes " @ "
+      ++ location src file (Diagnostic.first d) ++ (10 ∷ [])
+      ++ highlight src (Diagnostic.first d) (Diagnostic.stop d) (Diagnostic.message d)
+
+-- How many diagnostics `showerror` shows: up to the first error, and that error; all of them if none is.
+abbrev pub shown_count : List Diagnostic → ℕ
+shown_count [] = 0
+shown_count (d ∷ ds) = suc (cond (Diagnostic.warning d) (shown_count ds) 0)
+
+-- Diagnostics one after another, a newline between each two.
+abbrev pub show_each : List ℕ → List ℕ → List Diagnostic → List ℕ
+show_each src file [] = []
+show_each src file (d ∷ ds) = (10 ∷ []) ++ show_diagnostic src file d ++ show_each src file ds
+
+abbrev pub show_joined : List ℕ → List ℕ → List Diagnostic → List ℕ
+show_joined src file [] = []
+show_joined src file (d ∷ ds) = show_diagnostic src file d ++ show_each src file ds
