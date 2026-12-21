@@ -53,7 +53,7 @@ the conformance run (#292) will use it.
 | File | What it defines |
 |---|---|
 | [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var` (a global, or Base's `nothing`, `Inf` and `NaN`), `lit_value` (with `float_lit`: a float literal's exact value `m × base^±e` rounded once by RattleIeee's `round`, through `nat`'s `ratio_to_f64_bits`; a zero first; `Float32`, and a net exponent past 5000, unsupported), the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
-| [`Builtins.antt`](specs/Builtins.antt) | `op_of`, `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `close`, `print_value` with `elems` and `more` (a tuple's elements, a `mutual` block), `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
+| [`Builtins.antt`](specs/Builtins.antt) | The builtins' `table` (#350): each `Builtin`'s name (aliases share an operation), operation, and whether it prints and whether it never throws; `op_of` looks a name up in it. Then `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `close`, `print_value` with `elems` and `more` (a tuple's elements, a `mutual` block), `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
 | [`Process.antt`](specs/Process.antt) | The process model (#367): `Stream`, `Event`, `BindingKind`, `Global`, `Process`, `start`, `find`, `held`, `assignable`, `assign`, `emit`, `printed`. |
 | [`EvalIr.antt`](specs/EvalIr.antt) | `eval_ir` (#336): `Frame`, `Machine`, `entry`, `read` (a slot, an `SSAValue`, a global of Main with Base's names behind it, a literal), `callee_m`, `invoke`, `is_kwcall`, `kw_error`, `kwcall_m`, `call_m`, `Control`, `decide`, `store`, `step`, `Result`, `run_from`, `eval_ir`, `ending` and `run_ir`, written with `Monad.antt`'s `MS`. |
 | [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `MS S A`, a step over a state `S` that gives an `A` or fails (`StateT S (Either Exception)`); `M` is it over the tree evaluator's `State`, with `pure`, `bind`, `throw`, `lift` and `traverse`; the monad laws and `traverse-snoc` (one more at the end is one more step after the rest) proved; and `values-is-traverse`, which proves the hand-threaded `values` a traverse. #336's `eval_ir` is written with it. |
@@ -63,6 +63,11 @@ the conformance run (#292) will use it.
 
 - **Proofs:** every function is proved equal to its spec.
   - `builtins`: `apply`'s fold is proved in `proofs/Builtins.antt`, and the rest by the tactic.
+  - The builtins' table (#350): `proofs/Table.antt`'s `table-sound` proves each entry's facts from
+    the spec: its name gives its operation (no earlier entry shadows it), it prints nothing unless
+    marked, and `tuple`, `print` and `println` never throw. Three planted bugs were refused (`print`
+    marked as printing nothing, `length` as never throwing, an alias given another operation).
+    Arity ranges are #350's next layer.
   - `eval`: the mutual recursion's sizes are in `proofs/Invariants.antt`. `bind`'s loop and `eval`'s fuel step are proved in `proofs/Eval.antt`, and the rest by the tactic.
   - `process`: `assign`'s loop is proved in `proofs/Process.antt`.
   - `eval_ir`: `proofs/EvalIr.antt` proves that reading the arguments leaves the machine as it was
