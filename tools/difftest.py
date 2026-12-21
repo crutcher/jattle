@@ -992,11 +992,37 @@ def gen_vword(c):
     return edgy_word(c)
 
 
+def gen_name_text(c):
+    """A name's text for Julia's normalization (#527): up to 6 code points, from a pool of what NFC and
+    Julia's fold touch (the folded characters, marks of several classes, composites and their parts,
+    singletons, exclusions, Hangul), from ranges dense with them, or any scalar value."""
+    pool = [0x61, 0x65, 0x75, 0x41, 0x5f, 0x31, 0x25b, 0xb5, 0xb7, 0x387, 0x2212, 0x210f, 0x3b5, 0x3bc, 0x22c5,
+            0x301, 0x300, 0x308, 0x304, 0x327, 0x323, 0x31b, 0x345, 0x342, 0x344, 0x340, 0x5b0, 0x5bc, 0x5c1, 0x93c,
+            0xe9, 0xc5, 0x212b, 0x2126, 0xf900, 0x1e69, 0x1f00, 0x1fb3, 0x958, 0xf73, 0x1100, 0x1161, 0x11a8,
+            0xac00, 0xac01, 0xb3e, 0xb47, 0xb57, 0x3099, 0x304b, 0x1d15e, 0x1d160, 0x2adc, 0x16d67, 0x16d63]
+    ranges = [(0x300, 0x36f), (0x1100, 0x11ff), (0xac00, 0xd7a3), (0x1e00, 0x1fff), (0x80, 0x24f), (0x370, 0x3ff),
+              (0x590, 0x5ff), (0x900, 0xdff), (0x3040, 0x30ff), (0xf900, 0xfaff), (0x1d100, 0x1d1ff)]
+    out = []
+    for _ in range(1 + c.draw(5)):
+        how = c.draw(3)
+        if how <= 1:
+            p = pool[c.draw(len(pool) - 1)]
+        elif how == 2:
+            lo, hi = ranges[c.draw(len(ranges) - 1)]
+            p = lo + c.draw(hi - lo)
+        else:
+            p = c.draw(0x10ffff)
+            if 0xd800 <= p <= 0xdfff:
+                p = 0x61
+        out.append(p)
+    return int.from_bytes("".join(map(chr, out)).encode("utf-8"), "big")
+
+
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1050,6 +1076,7 @@ CRATES = {
         "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
         "ops": {
             "expr": ["m5prog"],
+            "symbol": ["nametext"],
         },
     },
     "lower": {
