@@ -612,7 +612,8 @@ def gen_m5_run_program(c):
     range (of small literals, empty too), a tuple literal, `tt`, or a scalar (a number iterates once,
     `nothing` not at all), with one or two specs, `break` and `continue`, some `outer`, and some a
     pattern of names (#390). `print` and `println` take keyword arguments now and then (#379), inline
-    or after a `;`. Not yet: `^`, strings, and literals no `Int64` holds."""
+    or after a `;`. Implicit multiplication (`2x`, `3(…)`, #395). Not yet: `^`, strings, and literals no
+    `Int64` holds."""
     name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
     ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
 
@@ -625,6 +626,9 @@ def gen_m5_run_program(c):
         if k == 3:
             return expr(depth - 1) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1)
         if k == 4:
+            if c.draw(3) == 0:
+                # Implicit multiplication (#395): a number before a name or a parenthesized expression.
+                return str(c.draw(9)).encode() + [name(), b"(" + expr(depth - 1) + b")"][c.draw(1)]
             return [b"-", b"!"][c.draw(1)] + b"(" + expr(depth - 1) + b")"
         if k == 5:
             return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
