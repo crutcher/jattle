@@ -99,6 +99,19 @@ class LedgerTest(unittest.TestCase):
         self.assertIn("a status is", text)
         self.assertIn("`composed` is for docs/PROOFS.md", text)
 
+    def test_signatures_with_clauses(self):
+        (self.root / "crates/a/src/more.rt").write_text(
+            "pub fn h(x: u32) -> u32\n    requires { x < 2 ^ 8 }\n    ensures {\n        result ≡ x\n    }\n{\n    x\n}\n"
+            "fn bare(x: u32) -> u32 { x }\n"
+            "fn next(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n")
+        self.ledger([
+            "| `a.h` | a requires before the ensures | proved: `h` | |",
+            "| `a.bare` | no clauses, before one that has them | proved: `bare` | |",
+        ])
+        _, errors = self.load()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("`bare`", errors[0])
+
     def test_a_cycle_is_open(self):
         self.ledger([
             "| `a.p` | p | proved: `f` | `a.q` |",

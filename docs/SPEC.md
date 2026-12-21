@@ -116,6 +116,9 @@ edited crate.
 
 ## Claims, by part
 
+[`PROOFS.md`](PROOFS.md) is the ledger of these claims: each layer's status, and the crate claims it
+rests on (#369).
+
 ### Lexer
 
 The spec is a function `lex : List Byte → List Token` in AnTT, written for clarity.

@@ -1,0 +1,13 @@
+# The proof stack
+
+SPEC.md's claims, layer by layer, each resting on its crates' ledgers (#369). `tools/proof_ledger.py`
+prints each one's transitive status: the weakest of everything under it.
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `stack.lexer` | the lexer is total and lossless, and is Julia's lexer but for the ADR cases | composed | `lexer.tokenize`, `lexer.lossless`, `lexer.julia` |
+| `stack.parser` | the parser's tree is JuliaSyntax's green tree, well formed over the source | composed | `syntax.parse_validated`, `syntax.tree-well_formed`, `syntax.julia` |
+| `stack.expr` | `Expr` is Julia's `Expr` for M5's heads | composed | `ast.to_expr`, `ast.julia` |
+| `stack.lowering` | lowering follows Julia's scope rules, and lowered code runs as the reference interpreter | composed | `lower.lower`, `lower.program-lowers`, `lower.julia` |
+| `stack.interpreter` | the IR interpreter is its spec | composed | `eval.eval_ir`, `eval.julia` |
+| `stack.command_line` | `jattle FILE` does what `julia FILE` does, for the supported language | composed | `cli.interpret`, `cli.stderr_report`, `cli.julia`, `cli.binary` |
