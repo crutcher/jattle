@@ -17,6 +17,14 @@ from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, 
     printed, emit
 from Rattle.eval.specs.EvalIr use read_global
 use Rattle.lower.specs.Reval as rv
+use Rattle.lower.specs.Scopes as sc
+from Rattle.lower.specs.Scopes use Res, r_lit, r_quoted, r_head, r_named, r_kw, r_app, r_bad, global, res, read as sc_read, write as sc_write, Frame,
+    Bound, local, declared as b_declared, implicit, in_frame, Opening, open_assigned, open_block, direct, Direct, has_invalid, jl_first, first_err,
+    resolve, start, block as r_block
+from Rattle.lower.specs.Desugar use Core, lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
+    app as c_app
+from Rattle.lower.specs.Desugar use assign as c_assign
+from std.Bool use ◌&&◌, false≢true
 
 -- ---- The state relation
 
@@ -87,3 +95,159 @@ out_of-append (other ∷ es) fs = grind (out_of-append es fs)
 pub printed-agrees : (bs : List ℕ) (p : Process) → out_of (Process.trace (printed bs p)) ≡ out_of (Process.trace p) ++ bs
 printed-agrees [] p = grind (append-nil)
 printed-agrees (b ∷ bs) p = grind (out_of-append (Process.trace p) (write stdout (b ∷ bs) ∷ []), append-nil)
+
+-- ---- Resolving M4's statements (layer 2)
+--
+-- M4 has no scopes: a statement's `Core` is flat (literals, names, heads, `kw`, applications and
+-- assignments), and resolution at the top binds every name to a global.
+
+-- A tree with no scope, declaration or pattern.
+abbrev pub Flat : Core → Bool
+Flat (c_lit l) = true
+Flat (ref x) = true
+Flat (c_quoted k) = true
+Flat (c_head g) = true
+Flat (c_named t) = true
+Flat c_kw = true
+Flat (c_app f a) = Flat f && Flat a
+Flat (c_assign x sp v) = Flat v
+Flat other = false
+
+-- A flat tree resolved with every name a global.
+abbrev pub glob : Core → Res
+glob (c_lit l) = r_lit l
+glob (ref x) = global x
+glob (c_quoted k) = r_quoted k
+glob (c_head g) = r_head g
+glob (c_named t) = r_named t
+glob c_kw = r_kw
+glob (c_app f a) = r_app (glob f) (glob a)
+glob (c_assign x sp v) = sc.set_global x (glob v)
+glob other = r_bad
+
+-- No frame binds a name locally: each name reads and writes a global.
+abbrev pub NoLocals : List Frame → Type 0
+NoLocals env = (x : List ℕ) → (sc_read env x ≡ global x) × ((v : Res) → sc_write env x v ≡ sc.set_global x v)
+
+pub and-parts : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+and-parts true true e = (refl, refl)
+and-parts true false e = absurd (false≢true e)
+and-parts false b e = absurd (false≢true e)
+
+-- A flat tree resolves to `glob` of it, the state untouched.
+pub res-flat : (known : List (List ℕ)) (env : List Frame) (h : Bool) (c : Core) (st : sc.State) → Flat c ≡ true → NoLocals env
+    → res known env h c st ≡ (glob c, st)
+res-flat known env h (c_lit l) st fl nl = refl
+res-flat known env h (ref x) st fl nl = grind ((nl x).0)
+res-flat known env h (c_quoted k) st fl nl = refl
+res-flat known env h (c_head g) st fl nl = refl
+res-flat known env h (c_named t) st fl nl = refl
+res-flat known env h c_kw st fl nl = refl
+res-flat known env h (c_app f a) st fl nl =
+  let p = and-parts (Flat f) (Flat a) fl in
+  let rf = res-flat known env h f st p.0 nl in
+  let ra = res-flat known env h a st p.1 nl in
+  grind (rf, ra)
+res-flat known env h (c_assign x sp v) st fl nl =
+  let rv = res-flat known env h v st fl nl in
+  grind (rv, (nl x).1 (glob v))
+res-flat known env h other st fl nl = absurd (false≢true fl)
+
+-- ---- The top frame of a flat statement
+
+-- A frame's entries bind nothing locally.
+abbrev pub NoLocalBinds : List (List ℕ × Bound) → Type 0
+NoLocalBinds bs = (x : List ℕ) (k : ℕ) → in_frame bs x ≡ some (local k) → ⊥
+
+-- An entry appended: found if nothing earlier is.
+pub in_frame-snoc : (bs : List (List ℕ × Bound)) (a : List ℕ) (b : Bound) (x : List ℕ)
+    → in_frame (bs ++ ((a, b) ∷ [])) x ≡ elim (in_frame bs x) [ | some c ↦ some c | none ↦ cond (same a x) (some b) none ]
+in_frame-snoc [] a b x = refl
+in_frame-snoc ((y, c) ∷ rest) a b x = grind (in_frame-snoc rest a b x)
+
+pub nolocal-snoc : (bs : List (List ℕ × Bound)) (a : List ℕ) → NoLocalBinds bs → NoLocalBinds (bs ++ ((a, implicit) ∷ []))
+nolocal-snoc bs a nb x k e =
+  let s = in_frame-snoc bs a implicit x in
+  elim (in_frame bs x) as (λ o. in_frame bs x ≡ o → ⊥) [
+    | some c ↦ λ eq. nb x k (eq ∙ grind (s, e, eq))
+    | none ↦ λ eq. elim (same a x) as (λ q. same a x ≡ q → ⊥) [
+        | true ↦ λ q. absurd (grind (s, e, eq, q))
+        | false ↦ λ q. absurd (grind (s, e, eq, q))
+      ] refl
+  ] refl
+
+-- At the top, `open_assigned` only adds implicit globals: no local, no id, the state as it was.
+pub open-assigned-top : (known : List (List ℕ)) (p : Bool) (body : Core) (xs : List (List ℕ)) (o : Opening) → NoLocalBinds (Opening.binds o)
+    → NoLocalBinds (Opening.binds (open_assigned known [] true p body xs o))
+      × (Opening.ids (open_assigned known [] true p body xs o) ≡ Opening.ids o)
+      × (Opening.st (open_assigned known [] true p body xs o) ≡ Opening.st o)
+open-assigned-top known p body [] o nb = (nb, refl, refl)
+open-assigned-top known p body (a ∷ rest) o nb =
+  elim (in_frame (Opening.binds o) a) as (λ q. in_frame (Opening.binds o) a ≡ q
+      → NoLocalBinds (Opening.binds (open_assigned known [] true p body (a ∷ rest) o))
+        × (Opening.ids (open_assigned known [] true p body (a ∷ rest) o) ≡ Opening.ids o)
+        × (Opening.st (open_assigned known [] true p body (a ∷ rest) o) ≡ Opening.st o)) [
+    | some b ↦ λ eq.
+        let ih = open-assigned-top known p body rest o nb in
+        grind (ih.0, ih.1, ih.2, eq)
+    | none ↦ λ eq.
+        let o2 : Opening = record { binds = Opening.binds o ++ ((a, implicit) ∷ []); ids = Opening.ids o; st = Opening.st o } in
+        let ih = open-assigned-top known p body rest o2 (nolocal-snoc (Opening.binds o) a nb) in
+        grind (ih.0, ih.1, ih.2, eq)
+  ] refl
+
+-- A frame with no local entry, alone: every name a global.
+pub nolocals-top : (bs : List (List ℕ × Bound)) → NoLocalBinds bs → NoLocals (record { top = true; binds = bs } ∷ [])
+nolocals-top bs nb x =
+  elim (in_frame bs x) as (λ q. in_frame bs x ≡ q
+      → (sc_read (record { top = true; binds = bs } ∷ []) x ≡ global x)
+        × ((v : Res) → sc_write (record { top = true; binds = bs } ∷ []) x v ≡ sc.set_global x v)) [
+    | some b ↦ λ eq. elim b as (λ c. b ≡ c → (sc_read (record { top = true; binds = bs } ∷ []) x ≡ global x)
+          × ((v : Res) → sc_write (record { top = true; binds = bs } ∷ []) x v ≡ sc.set_global x v)) [
+        | local k ↦ λ e2. absurd (nb x k (eq ∙ grind (e2)))
+        | b_declared ↦ λ e2. (grind (eq, e2), λ v. grind (eq, e2))
+        | implicit ↦ λ e2. (grind (eq, e2), λ v. grind (eq, e2))
+      ] refl
+    | none ↦ λ eq. (grind (eq), λ v. grind (eq))
+  ] refl
+
+-- A flat tree declares nothing.
+pub direct-flat-decls : (c : Core) → Flat c ≡ true → Direct.decls (direct c) ≡ []
+direct-flat-decls (c_lit l) fl = refl
+direct-flat-decls (ref x) fl = refl
+direct-flat-decls (c_quoted k) fl = refl
+direct-flat-decls (c_head g) fl = refl
+direct-flat-decls (c_named t) fl = refl
+direct-flat-decls c_kw fl = refl
+direct-flat-decls (c_app f a) fl =
+  let p = and-parts (Flat f) (Flat a) fl in grind (direct-flat-decls f p.0, direct-flat-decls a p.1)
+direct-flat-decls (c_assign x sp v) fl = grind (direct-flat-decls v fl)
+direct-flat-decls other fl = absurd (false≢true fl)
+
+-- And has no lowering error.
+pub first_err-flat : (c : Core) → Flat c ≡ true → (has_invalid c ≡ false) × (jl_first c ≡ none)
+first_err-flat (c_lit l) fl = (refl, refl)
+first_err-flat (ref x) fl = (refl, refl)
+first_err-flat (c_quoted k) fl = (refl, refl)
+first_err-flat (c_head g) fl = (refl, refl)
+first_err-flat (c_named t) fl = (refl, refl)
+first_err-flat c_kw fl = (refl, refl)
+first_err-flat (c_app f a) fl =
+  let p = and-parts (Flat f) (Flat a) fl in
+  let ff = first_err-flat f p.0 in
+  let fa = first_err-flat a p.1 in
+  (grind (ff.0, fa.0), grind (ff.1, fa.1))
+first_err-flat (c_assign x sp v) fl = first_err-flat v fl
+first_err-flat other fl = absurd (false≢true fl)
+
+-- So a flat statement resolves to `glob` of it, in a block of no locals, with no error.
+pub resolve-flat : (known : List (List ℕ)) (c : Core) → Flat c ≡ true → resolve known c ≡ (r_block [] (glob c), start)
+resolve-flat known c fl =
+  let fe = first_err-flat c fl in
+  let dd = direct-flat-decls c fl in
+  let o0 : Opening = record { binds = []; ids = []; st = start } in
+  let ot = open-assigned-top known false c (Direct.assigned (direct c)) o0 (λ x k e. absurd (grind (e))) in
+  let O = open_assigned known [] true false c (Direct.assigned (direct c)) o0 in
+  let nl = nolocals-top (Opening.binds O) ot.0 in
+  let rf = res-flat known (record { top = true; binds = Opening.binds O } ∷ []) false c start fl nl in
+  grind (fe.0, fe.1, dd, ot.1, ot.2, rf)
