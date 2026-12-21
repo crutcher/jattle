@@ -6,11 +6,11 @@ mod Front ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌-◌
 from RattleGenerated.Prelude use ◌≤◌
-from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil, reverse, reverse-cons
 from std.Bool use Bool, cond
 from std.Option use Option, some, none
-from std.Path use refl, ap, sym, ◌≡◌, ◌∙◌
-from Rattle.base.specs use Value, Outcome, ok, thrown
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing
 from Rattle.lexer.specs.Lex use same
 use Rattle.eval.specs.Eval as e
 from Rattle.eval.specs.Eval use Binding, State, lookup, bind, read_var, set_global
@@ -463,3 +463,117 @@ eval-node f h sp (x ∷ xs) s =
   let e1 : e.eval (suc f) (a.apply (a.head h sp) (x ∷ xs)) s ≡ e.eval (suc f) (a.app ra.0 ra.1) s = ap (λ z. e.eval (suc f) z s) ra.2 in
   e1 ∙ grind (ho, ra.2) ∙ ap (λ z. e.node (e.eval f) h z s) (sym ra.2)
 
+
+-- ---- Outcomes, steps, and sequences (layer 4b)
+
+-- An outcome and a flow correspond: the same value, the same exception, or `eval`'s fuel running out
+-- (`StackOverflowError`) as `reval`'s `starved`.
+abbrev pub OutRel : Outcome → rv.Flow → Type 0
+OutRel (ok v) (rv.value w) = v ≡ w
+OutRel (thrown x) (rv.threw y) = x ≡ y
+OutRel (thrown x) rv.starved = x ≡ stack_overflow
+OutRel o fl = ⊥
+
+-- An `eval` step and a `reval` step correspond from every pair of matched states.
+abbrev pub StepRel : (State → Outcome × State) → (rv.RState → rv.Flow × rv.RState) → Type 0
+StepRel ev go = (s : State) (rs : rv.RState) → Matches s rs → OutRel (ev s).0 (go rs).0 × Matches (ev s).1 (go rs).1
+
+-- Two lists of terms, each pair's steps corresponding.
+abbrev pub PairRel : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List Res → Type 0
+PairRel ev go [] [] = Unit {0}
+PairRel ev go (x ∷ xs) (r ∷ rs) = StepRel (ev x) (go r) × PairRel ev go xs rs
+PairRel ev go xs rs = ⊥
+
+-- An argument added last.
+pub apply-snoc : (g : Expr) (xs : List Expr) (y : Expr) → a.apply g (xs ++ (y ∷ [])) ≡ a.app (a.apply g xs) y
+apply-snoc g [] y = refl
+apply-snoc g (x ∷ xs) y = apply-snoc (a.app g x) xs y
+
+-- A sequence with one more part: the part after the rest's value.
+pub seq_r-snoc : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (r0 : Res) (rs : List Res) (r : Res) (s : rv.RState)
+    → rv.seq_r go c ((r0 ∷ rs) ++ (r ∷ [])) s
+      ≡ (let q = rv.seq_r go c (r0 ∷ rs) s in elim q.0 [ | rv.value v ↦ go c r q.1 | other ↦ (other, q.1) ])
+seq_r-snoc go c r0 [] r s = refl
+seq_r-snoc go c r0 (r1 ∷ rs) r s =
+  let ih = seq_r-snoc go c r1 rs r in
+  let q = go c r0 s in
+  elim q.0 as (λ z. q.0 ≡ z → rv.seq_r go c ((r0 ∷ r1 ∷ rs) ++ (r ∷ [])) s
+      ≡ (let q2 = rv.seq_r go c (r0 ∷ r1 ∷ rs) s in elim q2.0 [ | rv.value v ↦ go c r q2.1 | other ↦ (other, q2.1) ])) [
+    | rv.value v ↦ λ e. grind (e, ih q.1)
+    | other ↦ λ e. grind (e)
+  ] refl
+
+-- `eval`'s bind: a value goes on, an exception stops.
+abbrev pub then_e : Outcome × State → (Value → State → Outcome × State) → Outcome × State
+then_e r k = elim r.0 [ | ok v ↦ k v r.1 | thrown x ↦ (thrown x, r.1) ]
+
+-- Two bound steps, from corresponding outcomes.
+pub bind-out : (K : Value → State → Outcome × State) (L : Value → rv.RState → rv.Flow × rv.RState)
+    → ((v : Value) → StepRel (K v) (L v))
+    → (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState) → OutRel o fl → Matches s1 rs1
+    → OutRel (then_e (o, s1) K).0 (rv.then_r (fl, rs1) L).0 × Matches (then_e (o, s1) K).1 (rv.then_r (fl, rs1) L).1
+bind-out K L kl (ok v) (rv.value w) s1 rs1 eq m = subst (λ (u : Value). OutRel (K v s1).0 (L u rs1).0 × Matches (K v s1).1 (L u rs1).1) eq (kl v s1 rs1 m)
+bind-out K L kl (thrown x) (rv.threw y) s1 rs1 eq m = (eq, m)
+bind-out K L kl (thrown x) rv.starved s1 rs1 eq m = (eq, m)
+bind-out K L kl (ok v) (rv.threw y) s1 rs1 eq m = absurd eq
+bind-out K L kl (ok v) rv.starved s1 rs1 eq m = absurd eq
+bind-out K L kl (ok v) rv.broke s1 rs1 eq m = absurd eq
+bind-out K L kl (ok v) rv.continued s1 rs1 eq m = absurd eq
+bind-out K L kl (ok v) (rv.returned w) s1 rs1 eq m = absurd eq
+bind-out K L kl (thrown x) (rv.value w) s1 rs1 eq m = absurd eq
+bind-out K L kl (thrown x) rv.broke s1 rs1 eq m = absurd eq
+bind-out K L kl (thrown x) rv.continued s1 rs1 eq m = absurd eq
+bind-out K L kl (thrown x) (rv.returned w) s1 rs1 eq m = absurd eq
+
+pub bind-corr : (A : State → Outcome × State) (B : rv.RState → rv.Flow × rv.RState)
+    (K : Value → State → Outcome × State) (L : Value → rv.RState → rv.Flow × rv.RState)
+    → StepRel A B → ((v : Value) → StepRel (K v) (L v)) → StepRel (λ s. then_e (A s) K) (λ rs. rv.then_r (B rs) L)
+bind-corr A B K L ab kl = λ s rs m. let r = ab s rs m in bind-out K L kl (A s).0 (B rs).0 (A s).1 (B rs).1 r.0 r.1
+
+-- `seq_r`'s step, as a bind.
+pub seq_r-then : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (z : Res) (zs : List Res) (r : Res) (s : rv.RState)
+    → rv.seq_r go c ((z ∷ zs) ++ (r ∷ [])) s ≡ rv.then_r (rv.seq_r go c (z ∷ zs) s) (λ v rs1. go c r rs1)
+seq_r-then go c z zs r s =
+  let q = rv.seq_r go c (z ∷ zs) s in
+  seq_r-snoc go c z zs r s ∙ (elim q.0 as (λ w. q.0 ≡ w → (elim w [ | rv.value v ↦ go c r q.1 | other ↦ (other, q.1) ])
+      ≡ rv.then_r (w, q.1) (λ v rs1. go c r rs1)) [
+    | rv.value v ↦ λ e. refl
+    | rv.threw y ↦ λ e. refl
+    | rv.broke ↦ λ e. refl
+    | rv.continued ↦ λ e. refl
+    | rv.returned v ↦ λ e. refl
+    | rv.starved ↦ λ e. refl
+  ] refl)
+
+-- A nonempty list reversed is nonempty.
+pub rev-nonempty : {A : Type 0} (x : A) (xs : List A) → (z : A) × (zs : List A) × (reverse (x ∷ xs) ≡ z ∷ zs)
+rev-nonempty x xs =
+  elim (reverse xs) as (λ q. reverse xs ≡ q → (z : _) × (zs : List _) × (reverse (x ∷ xs) ≡ z ∷ zs)) [
+    | [] ↦ λ e. (x, [], reverse-cons x xs ∙ ap (λ l. l ++ (x ∷ [])) e)
+    | w ∷ ws ↦ λ e. (w, ws ++ (x ∷ []), reverse-cons x xs ∙ ap (λ l. l ++ (x ∷ [])) e)
+  ] refl
+
+-- A sequence (`toplevel`, `block`): each part in turn while each has a value, the last's value, and
+-- `nothing` for none. Its parts' lists are reversed here, for the induction.
+pub seq-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+    (h : Head) (sp : a.Span) (ys : List Expr) (rs : List Res) → PairRel ev (go c) ys rs
+    → StepRel (λ s. e.seq ev (a.apply (a.head h sp) (reverse ys)) s) (λ rs1. rv.seq_r go c (reverse rs) rs1)
+seq-corr ev go c h sp [] [] pr = λ s rs1 m. (refl, m)
+seq-corr ev go c h sp (y ∷ []) (r ∷ []) pr = pr.0
+seq-corr ev go c h sp (y ∷ y2 ∷ ys) (r ∷ r2 ∷ rs) pr = λ s rs1 m.
+  let ih = seq-corr ev go c h sp (y2 ∷ ys) (r2 ∷ rs) pr.1 in
+  let b = bind-corr (λ s0. e.seq ev (a.apply (a.head h sp) (reverse (y2 ∷ ys))) s0) (λ rs0. rv.seq_r go c (reverse (r2 ∷ rs)) rs0)
+    (λ v s1. ev y s1) (λ v rs2. go c r rs2) ih (λ v. pr.0) s rs1 m in
+  let ae : a.apply (a.head h sp) (reverse (y ∷ y2 ∷ ys)) ≡ a.app (a.apply (a.head h sp) (reverse (y2 ∷ ys))) y =
+    ap (a.apply (a.head h sp)) (reverse-cons y (y2 ∷ ys)) ∙ apply-snoc (a.head h sp) (reverse (y2 ∷ ys)) y in
+  let ee : e.seq ev (a.apply (a.head h sp) (reverse (y ∷ y2 ∷ ys))) s ≡ then_e (e.seq ev (a.apply (a.head h sp) (reverse (y2 ∷ ys))) s) (λ v s1. ev y s1) =
+    ap (λ z. e.seq ev z s) ae in
+  let rn = rev-nonempty r2 rs in
+  let re : rv.seq_r go c (reverse (r ∷ r2 ∷ rs)) rs1 ≡ rv.then_r (rv.seq_r go c (reverse (r2 ∷ rs)) rs1) (λ v rs2. go c r rs2) =
+    ap (λ l. rv.seq_r go c l rs1) (reverse-cons r (r2 ∷ rs) ∙ ap (λ l. l ++ (r ∷ [])) rn.2)
+    ∙ seq_r-then go c rn.0 rn.1 r rs1 ∙ ap (λ l. rv.then_r (rv.seq_r go c l rs1) (λ v rs2. go c r rs2)) (sym rn.2) in
+  grind (b, ee, re)
+seq-corr ev go c h sp [] (r ∷ rs) pr = absurd pr
+seq-corr ev go c h sp (y ∷ ys) [] pr = absurd pr
+seq-corr ev go c h sp (y ∷ []) (r ∷ r2 ∷ rs) pr = absurd pr.1
+seq-corr ev go c h sp (y ∷ y2 ∷ ys) (r ∷ []) pr = absurd pr.1
