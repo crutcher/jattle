@@ -345,8 +345,8 @@ length_of name other = thrown (method_error name)
 
 -- The element at position `k`, from 1.
 abbrev pub element : List Value → ℕ → Outcome
-element xs k = cond (eqb k 0) (thrown bounds_error)
-  (elim (get_elem? xs (k - 1)) [ | some v ↦ ok v | none ↦ thrown bounds_error ])
+element xs k = cond (eqb k 0) (thrown (bounds_error (tuple (of_list xs)) (k ∷ [])))
+  (elim (get_elem? xs (k - 1)) [ | some v ↦ ok v | none ↦ thrown (bounds_error (tuple (of_list xs)) (k ∷ [])) ])
 
 -- `getindex(v, i)`: `i` an `Int64` or a `Bool` (as 1 or 0) is a position from 1; a negative `Int64`
 -- is a word past any tuple. A tuple's element there; a number is its own one element; `nothing`, or
@@ -365,7 +365,7 @@ index_plain name v i = elim (as_int i) [
   | some k ↦ elim v [
       | tuple xs ↦ element (to_list xs) k
       | nothing ↦ thrown (method_error name)
-      | other ↦ cond (eqb k 1) (ok other) (thrown bounds_error)
+      | other ↦ cond (eqb k 1) (ok other) (thrown (bounds_error other (k ∷ [])))
     ]
   | none ↦ elim i [
       | float x ↦ elim v [ | tuple xs ↦ float_index (to_list xs) x | other ↦ thrown (method_error name) ]
@@ -375,7 +375,7 @@ index_plain name v i = elim (as_int i) [
 
 -- A range's element at position `k`, from 1 (#338).
 abbrev pub range_at : ℕ → ℕ → ℕ → Outcome
-range_at a z k = cond (i.less k 1 || i.less (range_length a z) k) (thrown bounds_error) (ok (int (i.add a (i.sub k 1))))
+range_at a z k = cond (i.less k 1 || i.less (range_length a z) k) (thrown (bounds_error (range a z) (k ∷ []))) (ok (int (i.add a (i.sub k 1))))
 
 -- A range takes only an `Int64` position here: Julia's `Bool` or float position into a range is an
 -- `ArgumentError` (unsupported), and a range of positions a slice, which M5 doesn't have.
@@ -397,17 +397,31 @@ abbrev pub all_integer : List Value → Bool
 all_integer [] = true
 all_integer (x ∷ xs) = elim (as_int x) [ | some w ↦ all_integer xs | none ↦ false ]
 
+-- Indices as words, as Julia shows them: an integer's (a `Bool` is 0 or 1); 0 for any other.
+abbrev pub word_of : Value → ℕ
+word_of v = elim (as_int v) [ | some w ↦ w | none ↦ 0 ]
+
+abbrev pub words : List Value → List ℕ
+words [] = []
+words (x ∷ xs) = word_of x ∷ words xs
+
+-- A range's position out of range, reported with every index given.
+abbrev pub rebound : Value → List ℕ → Outcome → Outcome
+rebound c ks (thrown e) = thrown (bounds_error c ks)
+rebound c ks o = o
+
 -- `v[]` and `v[i, j, ...]` (#405), as Julia's arrays index: trailing indices must be `1`. A range
 -- takes only `Int64` indices (another is Julia's `ArgumentError`, unsupported), the first in range;
 -- a number takes integers, each `1`, and none; a tuple or `nothing` takes exactly one.
 abbrev pub index_many : List ℕ → Value → List Value → Outcome
-index_many name (range a z) [] = thrown bounds_error
+index_many name (range a z) [] = thrown (bounds_error (range a z) [])
 index_many name (range a z) (int w ∷ rest) =
-  cond (all_int rest) (cond (all_one rest) (range_at a z w) (thrown bounds_error)) (thrown unsupported)
+  cond (all_int rest) (cond (all_one rest) (rebound (range a z) (w ∷ words rest) (range_at a z w)) (thrown (bounds_error (range a z) (w ∷ words rest))))
+    (thrown unsupported)
 index_many name (range a z) other = thrown unsupported
 index_many name (tuple xs) is = thrown (method_error name)
 index_many name nothing is = thrown (method_error name)
-index_many name v is = cond (all_integer is) (cond (all_one is) (ok v) (thrown bounds_error)) (thrown (method_error name))
+index_many name v is = cond (all_integer is) (cond (all_one is) (ok v) (thrown (bounds_error v (words is)))) (thrown (method_error name))
 
 abbrev pub index_of : List ℕ → List Value → Outcome
 index_of name (v ∷ i ∷ []) = elim v [ | range a z ↦ range_index a z i | other ↦ index_plain name other i ]
@@ -458,7 +472,7 @@ end_of at_last name (v ∷ []) = elim v [
   | range a z ↦ ok (int (cond at_last z a))
   | tuple xs ↦ elim (get_elem? (to_list xs) (cond at_last (length (to_list xs) - 1) 0)) [
       | some x ↦ ok x
-      | none ↦ cond at_last (thrown bounds_error) (thrown unsupported)
+      | none ↦ cond at_last (thrown (bounds_error (tuple vnil) (0 ∷ []))) (thrown unsupported)
     ]
   | nothing ↦ thrown (method_error name)
   | other ↦ ok other
@@ -514,9 +528,9 @@ iterate_call name (v ∷ s ∷ []) = iterate_v name v (some s)
 iterate_call name other = thrown (method_error name)
 
 -- `nothing` from `iterate` is the end: `indexed_iterate`'s `BoundsError`.
-abbrev pub or_bounds : Outcome → Outcome
-or_bounds (ok nothing) = thrown bounds_error
-or_bounds o = o
+abbrev pub or_bounds : Value → ℕ → Outcome → Outcome
+or_bounds v k (ok nothing) = thrown (bounds_error v (k ∷ []))
+or_bounds v k o = o
 
 -- `indexed_iterate(v, i[, state])`: of a tuple, its element at `i` and the next position; of anything
 -- else, `iterate(v[, state])`, its end a `BoundsError`. Lowering gives an `Int64` position: another
@@ -527,7 +541,7 @@ iterate_at name v i s = elim v [
       | int k ↦ elim (element (to_list xs) k) [ | ok x ↦ ok (pair x (int (k + 1))) | thrown y ↦ thrown y ]
       | other ↦ thrown unsupported
     ]
-  | other ↦ or_bounds (iterate_v name other s)
+  | other ↦ or_bounds other (word_of i) (iterate_v name other s)
 ]
 
 abbrev pub iterate_of : List ℕ → List Value → Outcome

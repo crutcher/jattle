@@ -664,7 +664,7 @@ fn element(xs: &[Value], k: u64) -> Outcome
     ensures found { (x : _) → result ≡ ok x → k ≤ length xs.now }
 {
     if k == 0 || k > xs.len() as u64 {
-        return Outcome::Thrown(Exception::BoundsError);
+        return Outcome::Thrown(Exception::BoundsError(Value::Tuple(xs.to_vec()), one_word(k)));
     }
     Outcome::Ok(xs[(k - 1) as usize].clone())
 }
@@ -712,6 +712,46 @@ fn all_integer(xs: &[Value]) -> bool
     true
 }
 
+/// One index, as a list.
+fn one_word(k: u64) -> Vec<u64>
+    ensures { result ≡ k ∷ [] }
+{
+    let mut out: Vec<u64> = Vec::new();
+    out.push(k);
+    out
+}
+
+/// An index as a word (`b.word_of`).
+fn word_of(v: &Value) -> u64
+    ensures { result ≡ b.word_of v.now }
+{
+    match as_int(v) {
+        Some(w) => w,
+        None => 0,
+    }
+}
+
+/// Indices as words (`b.words`).
+fn words(xs: &[Value]) -> Vec<u64>
+    ensures { result ≡ b.words xs.now }
+{
+    let mut out: Vec<u64> = Vec::new();
+    for x in xs {
+        out.push(word_of(x));
+    }
+    out
+}
+
+/// A range's position out of range, reported with every index (`b.rebound`).
+fn rebound(c: Value, ks: Vec<u64>, o: Outcome) -> Outcome
+    ensures { result ≡ b.rebound c ks o }
+{
+    match o {
+        Outcome::Thrown(_) => Outcome::Thrown(Exception::BoundsError(c, ks)),
+        other => other,
+    }
+}
+
 /// `v[]` and `v[i, j, ...]` (`b.index_many`).
 fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
     ensures { result ≡ b.index_many name.now v.now is.now }
@@ -719,7 +759,7 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
     match v {
         Value::Range(a, z) => {
             if is.len() == 0 {
-                return Outcome::Thrown(Exception::BoundsError);
+                return Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), Vec::new()));
             }
             let (first, rest) = is.split_at(1);
             match &first[0] {
@@ -727,9 +767,9 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
                     if !all_int(rest) {
                         Outcome::Thrown(Exception::Unsupported)
                     } else if all_one(rest) {
-                        range_at(*a, *z, *w)
+                        rebound(Value::Range(*a, *z), words(is), range_at(*a, *z, *w))
                     } else {
-                        Outcome::Thrown(Exception::BoundsError)
+                        Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), words(is)))
                     }
                 }
                 _ => Outcome::Thrown(Exception::Unsupported),
@@ -743,7 +783,7 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
             } else if all_one(is) {
                 Outcome::Ok(other.clone())
             } else {
-                Outcome::Thrown(Exception::BoundsError)
+                Outcome::Thrown(Exception::BoundsError(other.clone(), words(is)))
             }
         }
     }
@@ -777,7 +817,7 @@ fn float_index(xs: &[Value], x: f64) -> Outcome
 }
 
 /// A range's length, as a word (`b.range_length`).
-fn range_length(a: u64, z: u64) -> u64
+pub fn range_length(a: u64, z: u64) -> u64
     ensures { result ≡ b.range_length a z }
 {
     int64::add(int64::sub(z, a), 1)
@@ -788,7 +828,7 @@ fn range_at(a: u64, z: u64, k: u64) -> Outcome
     ensures { result ≡ b.range_at a z k }
 {
     if int64::less(k, 1) | int64::less(range_length(a, z), k) {
-        Outcome::Thrown(Exception::BoundsError)
+        Outcome::Thrown(Exception::BoundsError(Value::Range(a, z), one_word(k)))
     } else {
         Outcome::Ok(Value::Int(int64::add(a, int64::sub(k, 1))))
     }
@@ -824,7 +864,7 @@ fn index_plain(name: &[u8], v: &Value, i: &Value) -> Outcome
             if k == 1 {
                 Outcome::Ok(v.clone())
             } else {
-                Outcome::Thrown(Exception::BoundsError)
+                Outcome::Thrown(Exception::BoundsError(v.clone(), one_word(k)))
             }
         }
     }
@@ -915,7 +955,7 @@ fn end_of(at_last: bool, name: &[u8], vs: &[Value]) -> Outcome
         Value::Tuple(xs) => {
             let n = xs.len();
             if n == 0 {
-                return if at_last { Outcome::Thrown(Exception::BoundsError) } else { Outcome::Thrown(Exception::Unsupported) };
+                return if at_last { Outcome::Thrown(Exception::BoundsError(Value::Tuple(Vec::new()), one_word(0))) } else { Outcome::Thrown(Exception::Unsupported) };
             }
             Outcome::Ok(xs[if at_last { n - 1 } else { 0 }].clone())
         }
@@ -962,16 +1002,16 @@ fn iterate_at(name: &[u8], v: &Value, i: &Value, s: Option<Value>) -> Outcome
             },
             _ => Outcome::Thrown(Exception::Unsupported),
         },
-        other => or_bounds(iterate_v(name, other, s)),
+        other => or_bounds(other, word_of(i), iterate_v(name, other, s)),
     }
 }
 
 /// `nothing` from `iterate` as `BoundsError` (`b.or_bounds`).
-fn or_bounds(o: Outcome) -> Outcome
-    ensures { result ≡ b.or_bounds o }
+fn or_bounds(v: &Value, k: u64, o: Outcome) -> Outcome
+    ensures { result ≡ b.or_bounds v.now k o }
 {
     match o {
-        Outcome::Ok(Value::Nothing) => Outcome::Thrown(Exception::BoundsError),
+        Outcome::Ok(Value::Nothing) => Outcome::Thrown(Exception::BoundsError(v.clone(), one_word(k))),
         other => other,
     }
 }
