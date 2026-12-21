@@ -15,7 +15,7 @@ import sys
 root = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / "tests/conformance/lexer"))
 sys.path.insert(0, str(root / "tools"))
-from julia_names import julia_name  # noqa: E402
+from julia_names import julia_name, julia_precedence  # noqa: E402
 from spec_parse import HEAD_NAMES  # noqa: E402
 
 body = re.search(r"pub enum Kind \{(.*?)^\}", (root / "crates/lexer/src/token.rt").read_text(), re.S | re.M).group(1)
@@ -27,10 +27,12 @@ def quoted(text):
 
 
 arms = []
+prec_arms = []
 for name, payload in kinds:
     if payload:
         continue
     arms.append(f"        Kind::{name} => ({quoted(name)}, {quoted(julia_name(name))}),")
+    prec_arms.append(f"        Kind::{name} => {quoted(julia_precedence(name))},")
 
 heads_body = re.search(r"pub enum Head \{(.*?)^\}", (root / "crates/syntax/src/tree.rt").read_text(), re.S | re.M).group(1)
 heads = re.findall(r"^\s*(\w+)(\(\w+\))?,", heads_body, re.M)
@@ -55,12 +57,22 @@ pub fn names(kind: Kind) -> Option<(&'static str, &'static str)> {{
         Kind::UnicodeOperator(_) => return None,
     }})
 }}
+
+/// The precedence that Julia 1.14's token of `kind` carries (`PREC_PLUS`, ...), or `""` for none, or
+/// `None` for an operator outside ASCII, whose precedence is its character's. A suffixed operator
+/// carries its base kind's (#366).
+pub fn precedence(kind: Kind) -> Option<&'static str> {{
+    Some(match kind {{
+{chr(10).join(prec_arms)}
+        Kind::UnicodeOperator(_) => return None,
+    }})
+}}
 """
 heads_out = f"""//! Each tree head's name in Julia, and (from crates/lexer) each token kind's. Written by names.py
 //! from crates/syntax/src/tree.rt; don't edit it by hand. The `match` is exhaustive, so a head that
 //! is added or renamed fails the build until names.py runs again.
 
-pub use lexer::names::names;
+pub use lexer::names::{{names, precedence}};
 use syntax::tree::Head;
 
 /// Julia's name of a head that isn't a token's kind, as JuliaSyntax prints it in a green tree, or
