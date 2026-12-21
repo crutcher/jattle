@@ -611,6 +611,44 @@ fn same_globals(a: &Process, b: &Process) -> bool {
 /// `reval` (#434), the semantics lowering's code refines, agrees with `eval_ir` of the lowered code on
 /// generated programs: the outcome, the globals and every event. A run out of fuel on either side, whose
 /// fuels count different things, is skipped.
+/// `reval` of a program's resolved tree gives what `eval_ir` gives on its lowered code: the outcome, the
+/// globals and every event. A run out of fuel on either side, or `reval`'s `Unsupported` (its forms not
+/// yet in it: `for`, destructuring, #436), proves nothing either way.
+#[partial]
+fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
+    if src.len() >= 0x1000000000000000 {
+        return true;
+    }
+    let Some(ci) = lower_first(src) else { return true };
+    let Some((names, res)) = resolve_first(src) else { return true };
+    let (run, lowered) = eval_ir(10000, &ci, start());
+    let mut locals = Vec::new();
+    for _ in names.iter() {
+        locals.push(None);
+    }
+    let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0 };
+    let mut st = RState { locals, process: start() };
+    let flow = reval(10000, &ctx, res, &mut st);
+    let tree: Option<Outcome> = match flow {
+        Flow::Val(v) => Some(Outcome::Ok(v)),
+        Flow::Returned(v) => Some(Outcome::Ok(v)),
+        Flow::Threw(Exception::Unsupported) => None,
+        Flow::Threw(y) => Some(Outcome::Thrown(y)),
+        _ => None,
+    };
+    let code: Option<Outcome> = match run {
+        Run::Finished(o) => Some(o),
+        Run::OutOfFuel => None,
+    };
+    match (code, tree) {
+        (Some(a), Some(b)) => {
+            let globals = same_globals(&lowered, &st.process);
+            verify_that!(why, a, eq(b)) && verify_that!(why, globals, eq(true)) && verify_that!(why, lowered.trace, eq(st.process.trace))
+        }
+        _ => true,
+    }
+}
+
 struct RevalAgrees;
 
 impl Property for RevalAgrees {
@@ -622,39 +660,35 @@ impl Property for RevalAgrees {
         src.extend_from_slice(b"\nend\n");
         let shown = quoted(&src);
         note!(why, shown);
-        if src.len() >= 0x1000000000000000 {
-            return true;
-        }
-        let Some(ci) = lower_first(&src) else { return true };
-        let Some((names, res)) = resolve_first(&src) else { return true };
-        let (run, lowered) = eval_ir(10000, &ci, start());
-        let mut locals = Vec::new();
-        for _ in names.iter() {
-            locals.push(None);
-        }
-        let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0 };
-        let mut st = RState { locals, process: start() };
-        let flow = reval(10000, &ctx, res, &mut st);
-        let tree: Option<Outcome> = match flow {
-            Flow::Val(v) => Some(Outcome::Ok(v)),
-            Flow::Returned(v) => Some(Outcome::Ok(v)),
-            // `reval`'s forms not yet in it (keyword calls, `for`, destructuring) throw `Unsupported`: skipped.
-            Flow::Threw(Exception::Unsupported) => None,
-            Flow::Threw(y) => Some(Outcome::Thrown(y)),
-            _ => None,
-        };
-        let code: Option<Outcome> = match run {
-            Run::Finished(o) => Some(o),
-            Run::OutOfFuel => None,
-        };
-        match (code, tree) {
-            (Some(a), Some(b)) => {
-                let globals = same_globals(&lowered, &st.process);
-                verify_that!(why, a, eq(b)) && verify_that!(why, globals, eq(true)) && verify_that!(why, lowered.trace, eq(st.process.trace))
-            }
-            _ => true,
-        }
+        reval_agrees_on(&src, why)
     }
+}
+
+/// `reval` runs keyword calls in Julia's order (#436), as the lowered code does: on the programs
+/// whose outcomes and output `lowers_keyword_calls` checks against Julia's.
+#[test]
+#[partial]
+fn reval_runs_keyword_calls() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let programs: [&[u8]; 8] = [
+        b"begin\nprint(1; x = 2)\nend\n",
+        b"begin\nprint((x = 1))\nend\n",
+        b"begin\ny = 3; print(; y)\nend\n",
+        b"begin\n+(1, 2; x = 3)\nend\n",
+        b"begin\nprint(a = 1, (print(3); 4); b = (print(5); 6))\nend\n",
+        b"begin\nprint(x = (print(5); 1), (print(2); 3))\nend\n",
+        b"begin\nprint(q, x = (print(1); 2))\nend\n",
+        b"begin\nprint(x = q; y = (print(1); 2))\nend\n",
+    ];
+    for src in programs {
+        let mut why = Text::new();
+        let agrees = reval_agrees_on(src, &mut why);
+        expect_that!(&mut r, agrees, eq(true));
+    }
+    r.finish()
 }
 
 #[test]

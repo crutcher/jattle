@@ -5,7 +5,8 @@ mod RevalLen ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, suc, zero
 from native.List use length, lengths, set
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from text.TextBytes use bytes
 from std.Bool use cond
 from std.Option use none
 from std.Path use refl, ◌≡◌, ◌∙◌
@@ -91,10 +92,86 @@ links-len go hg c prev tv (op ∷ z ∷ rest) t =
     (λ s1. refl)
 links-len go hg c prev tv (op ∷ []) t = decide-len tv (λ s1. (rv.threw _, s1)) (λ s1. (rv.value (bool false), s1)) t (λ s1. refl) (λ s1. refl)
 
+-- A keyword call's passes keep it (#436).
+abbrev pub PN : rv.Prep × rv.RState → ℕ
+PN r = N r.1
+
+pub add-kw-len : (x : rv.RArg) (r : rv.Prep × rv.RState) → PN (rv.add_kw_r x r) ≡ PN r
+add-kw-len x (rv.prepped ks ps, s) = refl
+add-kw-len x (rv.halted f, s) = refl
+
+pub add-pos-len : (x : rv.RArg) (r : rv.Prep × rv.RState) → PN (rv.add_pos_r x r) ≡ PN r
+add-pos-len x (rv.prepped ks ps, s) = refl
+add-pos-len x (rv.halted f, s) = refl
+
+pub prep-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (items : List lw.CallArg) (t : rv.RState) → N (rv.prep_r go c items t).1 ≡ N t
+prep-len go hg c [] t = refl
+prep-len go hg c (lw.i_kw v ∷ xs) t =
+  elim (lw.is_simple v) as (λ q. lw.is_simple v ≡ q → N (rv.prep_r go c (lw.i_kw v ∷ xs) t).1 ≡ N t) [
+    | true ↦ λ e. grind (e, add-kw-len (rv.rlater v) (rv.prep_r go c xs t), prep-len go hg c xs t)
+    | false ↦ λ e. elim (go c v t).0 as (λ fl. (go c v t).0 ≡ fl → N (rv.prep_r go c (lw.i_kw v ∷ xs) t).1 ≡ N t) [
+        | rv.value w ↦ λ e2. grind (e, e2, add-kw-len (rv.rnow w) (rv.prep_r go c xs (go c v t).1), prep-len go hg c xs (go c v t).1, hg c v t)
+        | other ↦ λ e2. grind (e, e2, hg c v t)
+      ] refl
+  ] refl
+prep-len go hg c (lw.i_pos a ∷ xs) t =
+  elim (lw.is_simple a) as (λ q. lw.is_simple a ≡ q → N (rv.prep_r go c (lw.i_pos a ∷ xs) t).1 ≡ N t) [
+    | true ↦ λ e. grind (e, add-pos-len (rv.rlater a) (rv.prep_r go c xs t), prep-len go hg c xs t)
+    | false ↦ λ e. elim (go c a t).0 as (λ fl. (go c a t).0 ≡ fl → N (rv.prep_r go c (lw.i_pos a ∷ xs) t).1 ≡ N t) [
+        | rv.value w ↦ λ e2. grind (e, e2, add-pos-len (rv.rnow w) (rv.prep_r go c xs (go c a t).1), prep-len go hg c xs (go c a t).1, hg c a t)
+        | other ↦ λ e2. grind (e, e2, hg c a t)
+      ] refl
+  ] refl
+prep-len go hg c (lw.i_blk es ∷ xs) t = prep-len go hg c xs t
+
+pub args-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (xs : List rv.RArg) (t : rv.RState) → N (rv.args_r go c xs t).1 ≡ N t
+args-len go hg c [] t = refl
+args-len go hg c (rv.rnow v ∷ xs) t = args-len go hg c xs t
+args-len go hg c (rv.rlater a ∷ xs) t =
+  elim (go c a t).0 as (λ fl. (go c a t).0 ≡ fl → N (rv.args_r go c (rv.rlater a ∷ xs) t).1 ≡ N t) [
+    | rv.value v ↦ λ e. grind (e, args-len go hg c xs (go c a t).1, hg c a t)
+    | other ↦ λ e. grind (e, hg c a t)
+  ] refl
+
+pub kw-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (f : List ℕ) (items : List lw.CallArg) (t : rv.RState) → N (rv.kw_r go c f items t).1 ≡ N t
+kw-len go hg c f items t =
+  let P = rv.prep_r go c items t in
+  let pl = prep-len go hg c items t in
+  elim P.0 as (λ q. P.0 ≡ q → N (rv.kw_r go c f items t).1 ≡ N t) [
+    | rv.halted fl ↦ λ e. grind (e, pl)
+    | rv.prepped ks ps ↦ λ e.
+        let KI = rv.args_r go c ks P.1 in
+        let kl = args-len go hg c ks P.1 in
+        elim KI.0 as (λ q2. KI.0 ≡ q2 → N (rv.kw_r go c f items t).1 ≡ N t) [
+          | rv.stopped fl ↦ λ e2. grind (e, e2, pl, kl)
+          | rv.got kv ↦ λ e2.
+              let KB = rv.values_r go c (lw.blocks_of items) KI.1 in
+              let bl = values-len go hg c (lw.blocks_of items) KI.1 in
+              elim KB.0 as (λ q3. KB.0 ≡ q3 → N (rv.kw_r go c f items t).1 ≡ N t) [
+                | rv.stopped fl ↦ λ e3. grind (e, e2, e3, pl, kl, bl)
+                | rv.got bv ↦ λ e3.
+                    let NT = rv.invoke_r (bytes "tuple") (kv ++ bv) KB.1 in
+                    elim NT.0 as (λ q4. NT.0 ≡ q4 → N (rv.kw_r go c f items t).1 ≡ N t) [
+                      | rv.value tt2 ↦ λ e4.
+                          let RP = rv.args_r go c ps NT.1 in
+                          let rl = args-len go hg c ps NT.1 in
+                          elim RP.0 as (λ q5. RP.0 ≡ q5 → N (rv.kw_r go c f items t).1 ≡ N t) [
+                            | rv.stopped fl ↦ λ e5. grind (e, e2, e3, e4, e5, pl, kl, bl, rl)
+                            | rv.got pv ↦ λ e5. grind (e, e2, e3, e4, e5, pl, kl, bl, rl)
+                          ] refl
+                      | other ↦ λ e4. grind (e, e2, e3, e4, pl, kl, bl)
+                    ] refl
+              ] refl
+        ] refl
+  ] refl
+
 pub call-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.call_r go c args t).1 ≡ N t
 call-len go hg c (sc.global f ∷ args) t =
-  grind (values-len go hg c (lw.pos_of (lw.classify args)) t, call_vals-len f (rv.values_r go c (lw.pos_of (lw.classify args)) t).0 (rv.values_r go c (lw.pos_of (lw.classify args)) t).1)
+  grind (kw-len go hg c f (lw.classify args) t, values-len go hg c (lw.pos_of (lw.classify args)) t, call_vals-len f (rv.values_r go c (lw.pos_of (lw.classify args)) t).0 (rv.values_r go c (lw.pos_of (lw.classify args)) t).1)
 call-len go hg c other t = grind
 
 pub tuple-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go

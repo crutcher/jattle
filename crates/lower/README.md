@@ -125,8 +125,11 @@ calls, `for` and destructuring aren't in it yet; they throw `Unsupported`.
 Its executable twin, `reval::reval` (`src/reval.rt`, #434), is proved equal to the spec. The property
 `reval_agrees_with_lowered_code` difftests the spec itself: on 3000 generated programs, `reval` of the
 resolved tree gives what `eval_ir` gives on the lowered code (the outcome, the globals and every event).
-It skips a run out of fuel on either side, and `reval`'s `Unsupported` (its forms not yet in it). The
-property found that gap first: a keyword call.
+It skips a run out of fuel on either side, and `reval`'s `Unsupported` (its forms not yet in it: `for`
+and destructuring, #436). Keyword calls are in it (`prep_r`, `args_r`, `kw_r`: Julia's first pass, the
+keyword values and their tuple, the positional arguments, then `kw_error`, in `kw_node`'s order);
+`reval_runs_keyword_calls` compares it with the lowered code on the programs `lowers_keyword_calls`
+checks against Julia's.
 
 ### The refinement theorem (`proofs/Refine.antt`, #336)
 
