@@ -7,7 +7,7 @@ use base::values::{Exception, Outcome, Value};
 use check::{boolean, check_kept, word, Choices, Config, Property};
 use eval::eval_ir::{run_ir, Run};
 use eval::process::{start, Event, Process, Stream};
-use expect::{eq, expect_that, note, push_quoted, verify_that, Recorder, Show, Text};
+use expect::{eq, expect_that, note, quoted, verify_that, Recorder, Text};
 use ir::well_formed;
 
 use crate::{lower_first, tree_run};
@@ -60,15 +60,15 @@ fn runs_as(r: &mut Recorder, src: &[u8], want: Run, printed: &[u8])
     always io { ⊤ }
 {
     let got = run(src);
-    let program = Program { text: bytes(src) };
+    let program = quoted(src);
     match got {
         Some((run, p, ok)) => {
             if !(expect_that!(r, ok, eq(true)) & expect_that!(r, run, eq(want)) & expect_that!(r, stdout(&p), eq(bytes(printed)))) {
-                expect_that!(r, program, eq(Program { text: Vec::new() }));
+                expect_that!(r, program, eq(quoted(b"")));
             }
         }
         None => {
-            expect_that!(r, program, eq(Program { text: Vec::new() }));
+            expect_that!(r, program, eq(quoted(b"")));
         }
     }
 }
@@ -150,18 +150,6 @@ fn reports_what_isnt_there() -> u8
 }
 
 // ---- The property: lowering then `eval_ir` agrees with the tree evaluator
-
-/// A program's text, shown quoted.
-#[derive(PartialEq, Drop)]
-struct Program {
-    text: Vec<u8>,
-}
-
-impl Show for Program {
-    fn show(&self, out: &mut Text) {
-        push_quoted(out, &self.text, true);
-    }
-}
 
 const NAMES: [&[u8]; 3] = [b"x", b"y", b"z"];
 const BINARY: [&[u8]; 8] = [b"+", b"-", b"*", b"<", b"<=", b"==", b"!=", b"&"];
@@ -267,11 +255,11 @@ impl Property for LowersAsEvaluated {
     #[partial]
     fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
         let src = program(c);
-        let shown = Program { text: bytes(&src) };
+        let shown = quoted(&src);
         note!(why, shown);
         let Some((want, printed)) = tree_run(&src) else { return true };
         match run(&src) {
-            None => verify_that!(why, shown, eq(Program { text: Vec::new() })),
+            None => verify_that!(why, shown, eq(quoted(b""))),
             Some((got, p, ok)) => {
                 verify_that!(why, ok, eq(true))
                     && verify_that!(why, got, eq(Run::Finished(want)))
@@ -279,6 +267,105 @@ impl Property for LowersAsEvaluated {
             }
         }
     }
+}
+
+/// A statement of M5's: an expression, or `if`, `while` (with `break` and `continue` in its body),
+/// `let` and `local`, nested `depth` levels at most.
+#[partial]
+fn statement(c: &mut Choices, depth: u64, in_loop: bool, out: &mut Vec<u8>) {
+    if depth == 0 {
+        expr(c, 2, out);
+        return;
+    }
+    match word(c, 0, 6) {
+        0 => {
+            out.extend_from_slice(b"if ");
+            expr(c, 2, out);
+            out.push(b'\n');
+            statement(c, depth - 1, in_loop, out);
+            if boolean(c) {
+                out.extend_from_slice(b"\nelseif ");
+                expr(c, 2, out);
+                out.push(b'\n');
+                statement(c, depth - 1, in_loop, out);
+            }
+            if boolean(c) {
+                out.extend_from_slice(b"\nelse\n");
+                statement(c, depth - 1, in_loop, out);
+            }
+            out.extend_from_slice(b"\nend");
+        }
+        1 => {
+            out.extend_from_slice(b"while ");
+            expr(c, 2, out);
+            out.push(b'\n');
+            statement(c, depth - 1, true, out);
+            out.extend_from_slice(b"\nend");
+        }
+        2 => {
+            out.extend_from_slice(b"let ");
+            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+            out.extend_from_slice(b" = ");
+            expr(c, 2, out);
+            out.push(b'\n');
+            statement(c, depth - 1, in_loop, out);
+            out.extend_from_slice(b"\nend");
+        }
+        3 => {
+            out.extend_from_slice(b"begin\nlocal ");
+            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+            out.push(b'\n');
+            statement(c, depth - 1, in_loop, out);
+            out.push(b'\n');
+            statement(c, depth - 1, in_loop, out);
+            out.extend_from_slice(b"\nend");
+        }
+        4 => {
+            if in_loop {
+                out.extend_from_slice(if boolean(c) { b"break" } else { b"continue" });
+            } else {
+                expr(c, 2, out);
+            }
+        }
+        _ => expr(c, 3, out),
+    }
+}
+
+/// Lowering M5's forms gives well-formed code, which `eval_ir` runs to an end (with fuel).
+struct LowersWellFormed;
+
+impl Property for LowersWellFormed {
+    #[partial]
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let mut src: Vec<u8> = Vec::new();
+        src.extend_from_slice(b"begin\n");
+        statement(c, 3, false, &mut src);
+        src.extend_from_slice(b"\nend\n");
+        let shown = quoted(&src);
+        note!(why, shown);
+        if src.len() >= 0x1000000000000000 {
+            return true;
+        }
+        match lower_first(&src) {
+            None => true,
+            Some(ci) => {
+                let ok = well_formed(&ci);
+                let (_, _) = run_ir(10000, &ci);
+                verify_that!(why, ok, eq(true))
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn lowering_m5_gives_well_formed_code() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    check::check(b"lowers_well_formed", &LowersWellFormed, Config { cases: 2000, seed: 2 }, &mut r);
+    r.finish()
 }
 
 #[test]

@@ -1,152 +1,223 @@
+//! Desugaring's core trees, compared as S-expressions with `expect`: `(= x (call + x 1))`. An
+//! application's spine is written flat, its head first; a scope block's kind is `hard` or `neutral`.
+
 use super::{desugar_first as first, Core, Kind};
+use ast::Lit;
+use expect::{eq, expect_that, Recorder};
+use expect::{Show, Text};
+use syntax::parser::same_head;
+use syntax::tree::Head;
 
-#[partial]
-fn is_name(x: &Vec<u8>, want: &[u8]) -> bool {
-    x.as_slice() == want
-}
-
-#[partial]
-fn is_ref(c: &Core, want: &[u8]) -> bool {
-    match c {
-        Core::Ref(x) => is_name(x, want),
-        _ => false,
+fn kind_text(k: &Kind) -> &'static [u8] {
+    match k {
+        Kind::Hard => b"hard",
+        Kind::Neutral => b"neutral",
     }
 }
 
-#[test]
+fn head_text(h: Head, out: &mut Text) {
+    if same_head(h, Head::Call) {
+        out.push(b"call");
+    } else if same_head(h, Head::Block) {
+        out.push(b"block");
+    } else if same_head(h, Head::Toplevel) {
+        out.push(b"toplevel");
+    } else if same_head(h, Head::Comparison) {
+        out.push(b"comparison");
+    } else if let Head::Token(k) = h {
+        k.show(out);
+    } else {
+        out.push(b"head");
+    }
+}
+
+/// A core tree as an S-expression.
 #[partial]
-fn compound_assignment_is_an_assignment_of_a_call() {
-    // `x += 1` is `x = +(x, 1)`.
-    let ok = match first(b"x += 1") {
-        Core::Assign(x, v) => is_name(&x, b"x") && match *v {
-            Core::App(p) => match p.0 {
-                Core::App(q) => is_ref(&q.1, b"x") && match q.0 {
-                    Core::App(r) => is_ref(&r.1, b"+"),
-                    _ => false,
-                },
-                _ => false,
-            },
-            _ => false,
-        },
-        _ => false,
-    };
-    assert!(ok);
+fn sexp(c: &Core, out: &mut Text) {
+    match c {
+        Core::Lit(Lit::Int(neg, l)) => {
+            if *neg {
+                out.push_byte(b'-');
+            }
+            l.value.show(out);
+        }
+        Core::Lit(Lit::Float(_, _, _)) => out.push(b"float"),
+        Core::Lit(Lit::Bool(b)) => out.push(if *b { b"true" } else { b"false" }),
+        Core::Ref(x) => out.push(x),
+        Core::Quoted(k) => {
+            out.push_byte(b':');
+            out.push(k);
+        }
+        Core::Head(h) => {
+            out.push_byte(b'(');
+            head_text(*h, out);
+            out.push_byte(b')');
+        }
+        Core::Named(t) => out.push(t),
+        Core::Kw => out.push(b"kw"),
+        Core::App(_) => {
+            // The spine flat: its bottom first, then its arguments in order.
+            let mut parts: Vec<&Core> = Vec::new();
+            let mut at = c;
+            while let Core::App(p) = at {
+                parts.push(&p.1);
+                at = &p.0;
+            }
+            out.push_byte(b'(');
+            match at {
+                Core::Head(h) => head_text(*h, out),
+                other => sexp(other, out),
+            }
+            while let Some(a) = parts.pop() {
+                out.push_byte(b' ');
+                sexp(a, out);
+            }
+            out.push_byte(b')');
+        }
+        Core::Assign(x, v) => {
+            out.push(b"(= ");
+            out.push(x);
+            out.push_byte(b' ');
+            sexp(v, out);
+            out.push_byte(b')');
+        }
+        Core::DeclLocal(x) => {
+            out.push(b"(local ");
+            out.push(x);
+            out.push_byte(b')');
+        }
+        Core::DeclGlobal(x) => {
+            out.push(b"(global ");
+            out.push(x);
+            out.push_byte(b')');
+        }
+        Core::Scope(k, b) => {
+            out.push(b"(scope ");
+            out.push(kind_text(k));
+            out.push_byte(b' ');
+            sexp(b, out);
+            out.push_byte(b')');
+        }
+        Core::LetIn(k, x, p) => {
+            out.push(b"(let ");
+            out.push(kind_text(k));
+            out.push_byte(b' ');
+            out.push(x);
+            out.push_byte(b' ');
+            sexp(&p.0, out);
+            out.push_byte(b' ');
+            sexp(&p.1, out);
+            out.push_byte(b')');
+        }
+        Core::LoopFor(p) => {
+            out.push(b"(for ");
+            sexp(&p.0, out);
+            out.push_byte(b' ');
+            sexp(&p.1, out);
+            out.push_byte(b')');
+        }
+        Core::NextElem(x) => {
+            out.push(b"(next ");
+            out.push(x);
+            out.push_byte(b')');
+        }
+        Core::Seq(p) => {
+            out.push(b"(seq ");
+            sexp(&p.0, out);
+            out.push_byte(b' ');
+            sexp(&p.1, out);
+            out.push_byte(b')');
+        }
+        Core::Bad => out.push(b"bad"),
+    }
+}
+
+/// A program's first statement, desugared, as an S-expression.
+#[partial]
+fn core_of(src: &[u8]) -> String {
+    let mut t = Text::new();
+    if src.len() < 0x1000000000000000 {
+        sexp(&first(src), &mut t);
+    }
+    let mut s = String::new();
+    for &b in t.bytes() {
+        s.push(b as char);
+    }
+    s
+}
+
+fn text(t: &str) -> String {
+    let mut s = String::new();
+    s.push_str(t);
+    s
 }
 
 #[test]
 #[partial]
-fn let_makes_a_hard_block_per_binding() {
-    // `let x = 1, y` is a block for `x`, holding a block for `y`.
-    let ok = match first(b"let x = 1, y\nx\nend") {
-        Core::LetIn(Kind::Hard, x, p) => is_name(&x, b"x") && match p.1 {
-            Core::Scope(Kind::Hard, b) => match *b {
-                Core::Seq(q) => match q.0 {
-                    Core::DeclLocal(y) => is_name(&y, b"y"),
-                    _ => false,
-                },
-                _ => false,
-            },
-            _ => false,
-        },
-        _ => false,
-    };
-    assert!(ok);
-    // No bindings: one hard block.
-    let empty = match first(b"let\nend") {
-        Core::Scope(Kind::Hard, _) => true,
-        _ => false,
-    };
-    assert!(empty);
+fn compound_assignment_is_an_assignment_of_a_call() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    // `x += 1` is `x = +(x, 1)`; `global x += 1` declares `x` first.
+    expect_that!(&mut r, core_of(b"x += 1"), eq(text("(= x (call + x 1))")));
+    expect_that!(&mut r, core_of(b"global x += 1"), eq(text("(seq (global x) (= x (call + x 1)))")));
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn for_copies_outer_variables_into_the_innermost_body() {
+fn let_makes_a_hard_block_per_binding() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    // `let x = 1, y` is a block for `x`, holding a block for `y`; no bindings, one hard block.
+    expect_that!(&mut r, core_of(b"let x = 1, y\nx\nend"), eq(text("(let hard x 1 (scope hard (seq (local y) (block x))))")));
+    expect_that!(&mut r, core_of(b"let\nend"), eq(text("(scope hard (block))")));
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn for_copies_outer_variables_into_the_innermost_body() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     // `for i = 1, j = 2`: the outer loop's block declares `i` and holds the inner loop, whose
-    // iteration copies `i` (a neutral `let_in`) around `j`'s declaration and the body.
-    let ok = match first(b"for i = 1, j = 2\nend") {
-        Core::LoopFor(p) => match p.1 {
-            Core::Scope(Kind::Neutral, b) => match *b {
-                Core::Seq(q) => match (&q.0, &q.1) {
-                    (Core::DeclLocal(i), Core::Seq(r)) => is_name(i, b"i") && match &r.1 {
-                        Core::LoopFor(inner) => match &inner.1 {
-                            Core::LetIn(Kind::Neutral, c, v) => is_name(c, b"i") && is_ref(&v.0, b"i"),
-                            _ => false,
-                        },
-                        _ => false,
-                    },
-                    _ => false,
-                },
-                _ => false,
-            },
-            _ => false,
-        },
-        _ => false,
-    };
-    assert!(ok);
+    // iteration copies `i` (a neutral `let`) around `j`'s declaration and the body.
+    expect_that!(&mut r, core_of(b"for i = 1, j = 2\nend"),
+        eq(text("(for 1 (scope neutral (seq (local i) (seq (next i) (for 2 (let neutral i i (seq (local j) (seq (next j) (block)))))))))")));
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn declarations_and_while() {
-    // `local a, b` declares both; `local a = 1` declares `a`, then assigns it. (`local a, b = 1` is a
-    // tuple's destructuring in Julia, which M5 doesn't have.)
-    let two = match first(b"local a, b") {
-        Core::Seq(p) => match (&p.0, &p.1) {
-            (Core::DeclLocal(a), Core::DeclLocal(b)) => is_name(a, b"a") && is_name(b, b"b"),
-            _ => false,
-        },
-        _ => false,
-    };
-    assert!(two);
-    let valued = match first(b"local a = 1") {
-        Core::Seq(p) => match (&p.0, &p.1) {
-            (Core::DeclLocal(a), Core::Assign(a2, _)) => is_name(a, b"a") && is_name(a2, b"a"),
-            _ => false,
-        },
-        _ => false,
-    };
-    assert!(valued);
-    let tuple = match first(b"local a, b = 1") {
-        Core::Bad => true,
-        _ => false,
-    };
-    assert!(tuple);
-    let global = match first(b"global g") {
-        Core::DeclGlobal(g) => is_name(&g, b"g"),
-        _ => false,
-    };
-    assert!(global);
+fn declarations_and_while() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    // `local a = 1` declares `a`, then assigns it; `local a, b = 1` is a tuple's destructuring in
+    // Julia, which M5 doesn't have.
+    expect_that!(&mut r, core_of(b"local a, b"), eq(text("(seq (local a) (local b))")));
+    expect_that!(&mut r, core_of(b"local a = 1"), eq(text("(seq (local a) (= a 1))")));
+    expect_that!(&mut r, core_of(b"local a, b = 1"), eq(text("bad")));
+    expect_that!(&mut r, core_of(b"global g"), eq(text("(global g)")));
     // `while`'s body is a neutral block; its condition is outside it.
-    let w = match first(b"while c\nend") {
-        Core::App(p) => match p.1 {
-            Core::Scope(Kind::Neutral, _) => match p.0 {
-                Core::App(q) => is_ref(&q.1, b"c"),
-                _ => false,
-            },
-            _ => false,
-        },
-        _ => false,
-    };
-    assert!(w);
+    expect_that!(&mut r, core_of(b"while c\nend"), eq(text("(KwWhile c (scope neutral (block)))")));
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn a_keyword_argument_name_is_quoted() {
+fn a_keyword_argument_name_is_quoted() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     // `f(k = 1)`: the call's argument is `kw` over the quoted `k`.
-    let ok = match first(b"f(k = 1)") {
-        Core::App(p) => match p.1 {
-            Core::App(q) => match q.0 {
-                Core::App(r) => match (&r.0, &r.1) {
-                    (Core::Kw, Core::Quoted(k)) => is_name(k, b"k"),
-                    _ => false,
-                },
-                _ => false,
-            },
-            _ => false,
-        },
-        _ => false,
-    };
-    assert!(ok);
+    expect_that!(&mut r, core_of(b"f(k = 1)"), eq(text("(call f (kw :k 1))")));
+    r.finish()
 }

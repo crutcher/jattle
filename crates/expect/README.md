@@ -99,6 +99,10 @@ crates/expect/src/tests.rt:341: verify_that!((a + b) - b, eq(a))
       which isn't equal to 0
 ```
 
+## How a value shows
+
+`shown(&x)` is the bytes `x` shows as, for a test of a `Show`: `expect_that!(r, shown(&v), eq(b"Int64(0x1)".to_vec()))`, whose failure prints both sides as byte strings. `quoted(bytes)` is text that shows as a quoted string (quotes and control bytes escaped, bytes past ASCII as they are, so UTF-8 reads as itself) and is equal by its bytes, for a generated program in a property's `note!`.
+
 ## Parts of a value
 
 A tuple of matchers matches a tuple: `some((elements_are![eq(1000)], anything()))` matches what `check`'s `falsify` returns for a shrunk case of one choice, 1000. A struct's field needs a `Part`, a few lines that say which field it is:
@@ -137,6 +141,7 @@ expect_that!(&mut recorder, tokens, each(field(TokenKind, ne(Kind::Error))));
 | `text` | The text matchers: `starts_with`, `ends_with`, `contains_substring`. |
 | `option` | `some`, `none`, `ok`, `err`. |
 | `parts` | Tuples of matchers, and `field` with its `Part` trait. |
+| `showing` | `shown` and `quoted`. |
 | `list` | Internal: the list of matchers that `all_of!` and the container matchers hold. |
 | `seq` | Internal mechanics, but public: `Seq`, the elements of a container as a slice. |
 | (re-exported) | `Show` and `push_quoted` come from the [`show`](../show) crate, so a type's own crate can implement `Show` (Rattle enforces the orphan rule). `Text` comes from there too, through `testkit`. |
