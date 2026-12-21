@@ -16,7 +16,7 @@ lists them).
 
 | Module | What it holds |
 |---|---|
-| `lib` | `Expr` (a literal, a symbol, a head with its node's source `Span` (#360), `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
+| `lib` | `Expr` (a literal, a symbol, a head with its node's source `Span` (#360; leaves and `named` carry theirs too), `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
 
 ## Specs
 
@@ -62,7 +62,7 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 - **Spans (#360):** a node's head carries the node's byte range, from the green tree: an inner node's
   is `inner_span`, from the byte after its subtree back by its width. A head a rewrite makes (`to_eq`,
   `retag`, `in_block`'s `block`, `op_eq`) keeps the span of the node it came from. `lower`'s test
-  `heads_carry_source_spans` checks statements' and a call's. Leaves get theirs in the next layer.
+  `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
 - **The differential test:** [`tools/difftest.py`](../../tools/difftest.py) `ast` runs
   [`driver`](driver) on programs (`m5prog`): half M4's (`m4expr`: numbers with and without signs,
   names, `true`, `false`, `nothing`, arithmetic, comparisons and their chains, `!`, `&&`, `||`,
