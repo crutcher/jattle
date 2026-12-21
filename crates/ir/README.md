@@ -32,6 +32,16 @@ index and each label's next statement in `Vec`s indexed by id (ids come from cou
 `labels`), and `stmts` rewrites the statements, dropping the labels; so it is linear in the code's
 length.
 
+## Basic blocks
+
+`blocks` cuts the statements into basic blocks as Julia 1.14's `Compiler.compute_basic_blocks`
+does (#355, `specs/Blocks.antt`): a block starts at statement 1, at each jump's target, and after
+each `goto`, `gotoifnot`, `return` or `unreachable`, and runs to the statement before the next start.
+`leaders(code)` marks the starts, `starts(code)` lists them, and `block_ranges(code)` gives each
+block's first and last statement (Julia's `StmtRange`), each equal to its spec.
+`proofs/Blocks.antt`'s `blocks-partition` proves that the blocks of code with a statement are its
+statements, each once, in order. **Not yet:** successors and predecessors (Julia's `CFG`).
+
 ## Dominance
 
 Statement *j* dominates statement *i* when every path from the entry (statement 1) to *i* passes
@@ -50,6 +60,12 @@ M10.
 
 ## How it is checked
 
+- **Basic blocks** (#355): `leaders`, `starts` and `block_ranges` are proved equal to the spec
+  (their loops in `proofs/BlockLoops.antt`), and the blocks proved a partition. Four planted bugs
+  were refused (a start unmarked, a return's next start dropped, a branch's target taken as itself,
+  the starts numbered from 0), and two false conclusions (the partition from statement 0, a block
+  one statement short). Tests check five programs' ranges against Julia 1.14's
+  `compute_basic_blocks`.
 - **Proofs:** every function is proved equal to its spec. The checker's loop and the SSA bound
   past the code's end are proved in `proofs/Checks.antt`; dominance's passes, and the early stop, in
   `proofs/Dominance.antt`; `linear`'s loop of zeros in `proofs/Linear.antt`; the rest by the tactic.
