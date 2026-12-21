@@ -9,7 +9,7 @@ and the tree holds kinds, flags and spans but no values. The spec is a reference
 function. [`syntax_matchers`](matchers) and the parser's conformance test use it; lowering, still
 planned (`crates/lower` in [docs/SPEC.md](../../docs/SPEC.md)), will.
 
-**Use it when** you need the tree Julia 1.13.5's parser gives for some source, or, in a proof, what
+**Use it when** you need the tree Julia 1.14's parser gives for some source, or, in a proof, what
 the parser's spec says (`Rattle.syntax.specs.*`, and the lemmas as `Rattle.syntax.specs.Lemmas.*`).
 
 **Not for** tokens alone (use [`lexer`](../lexer)), the values of literals (#69, #70), or
@@ -19,7 +19,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 
 | Module | What it has |
 |---|---|
-| `tree` | `Head` (a token's kind, or a syntax kind such as `Call`), `Node` (a node in postorder: its head, flags, span and how many descendants it has), and the flag bits (`TRIVIA`, `INFIX`, ...). |
+| `tree` | `Head` (a token's kind, or a syntax kind such as `Call`; 1.14's `op=`, `DotsIdentifier` for `..` and `...` as names, and `...` for a splat, all built from tokens), `Node` (a node in postorder: its head, flags, span and how many descendants it has), and the flag bits (`TRIVIA`, `INFIX`, ...). |
 | `classes` | The classes of token kinds the parser tests, `Prec`, and range tables for `UnicodeOperator`. **Generated.** |
 | `stream` | JuliaSyntax's `ParseStream`: `State`, `Ctx`, `Mark`, `Diagnostic`, and the peek and bump functions. Its types are the ones the spec uses. |
 | `parser` | The recursive descent: each `parse_*` takes `d`, the nesting it has left. `parse_all` is the entry. |
@@ -97,7 +97,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
   PComparison`). In Rattle, qualify them (`Kind::Plus`, `Prec::Plus`).
 - **Compare kinds with `stream::same`,** by number: `Kind` has no `PartialEq`.
 - **Generated files are not edited by hand.** [`tools/classes.py`](../../tools/classes.py), under
-  Julia 1.13.5, writes `specs/Classes.antt`, `src/classes.rt` and `lemmas/Classes.antt` from
+  the reference Julia, writes `specs/Classes.antt`, `src/classes.rt` and `lemmas/Classes.antt` from
   JuliaSyntax and from `Kind`, `Prec` and `Head`; rerun it when any of them changes. When `Kind` or
   `Head` changes, also rerun `matchers/names.py`; a new head may need a name in `spec_parse.py`'s
   `HEAD_NAMES`.

@@ -40,7 +40,7 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/crates/nat/driver/nat_dri
   ([`tools/difftest/oracle.jl`](../../../tools/difftest/oracle.jl)), and reports each difference,
   shrunk. A line that differs is a bug in the driver, in `Nat`, or in `nat.jl`.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
-  `crates/nat/` or `tools/difftest*` changes. Both are skipped, with a warning, when Julia 1.13.5 isn't
+  `crates/nat/` or `tools/difftest*` changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`) isn't
   on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
 - **The operation tables:** `tools/difftest_test.py` checks that the operations this driver names
   (`op == b"..."`) are those of `difftest.py` and of `nat.jl`.

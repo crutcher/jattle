@@ -3,6 +3,8 @@
 - **Issue:** #45 (`upstream-julia`)
 - **Julia:** 1.13.5, `Base.JuliaSyntax.Tokenize.lex_identifier`
 - **Applies to:** the lexer's spec, `crates/lexer/specs/Lex.antt` (#40)
+- **Status:** closed. Julia 1.14, the reference since #366, gives `ErrorInvalidUTF8` here, as Jattle does,
+  so there is no difference left to keep.
 
 ## The bug
 

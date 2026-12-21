@@ -54,7 +54,7 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   shrunk. The oracle reads a literal's kind from JuliaSyntax's raw lexer (`JuliaSyntax.Tokenize`):
   `JuliaSyntax.tokenize` validates too, and an overflowing literal then has an error kind.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
-  `crates/syntax/` or `tools/difftest*` changes. Both are skipped, with a warning, when Julia 1.13.5
+  `crates/syntax/` or `tools/difftest*` changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
 - **The operation tables:** `tools/difftest_test.py` checks that the operations this driver names
   are those of `difftest.py` and of `syntax.jl`.

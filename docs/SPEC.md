@@ -12,7 +12,7 @@ Jattle is, how it is put together, and what is proved about each part.
 - **Verified as it is built.** Each layer lands with a specification and proofs. A layer is not done
   while any of its proofs is skipped.
 - **Observably the same as Julia.** For programs in the supported subset, Jattle prints what the
-  reference implementation prints. The reference is Julia 1.13.5.
+  reference implementation prints. The reference is Julia 1.14 (`tools/reference_julia`: 1.14.0-rc1 until 1.14.0 is out, #366).
 - **Portable.** Jattle runs wherever Rattle can compile to. So it has no foreign library that can't
   be replaced: `BigInt` and `BigFloat` are Rattle crates, not GMP and MPFR. A foreign library is
   allowed only behind an interface that a Rattle version also fills.
@@ -247,7 +247,7 @@ Each milestone is one stack of pull requests. Its issues say what is proved and 
 ## Conformance
 
 `tests/conformance` holds small Julia programs, each with the standard output and exit status that
-Julia 1.13.5 gives. A test passes when Jattle gives the same. The expected output is checked in, so
+the reference Julia gives. A test passes when Jattle gives the same. The expected output is checked in, so
 the tests need no Julia. A script regenerates it from a Julia install.
 
 Programs outside the supported subset must fail with a clear "not supported" error, and never with

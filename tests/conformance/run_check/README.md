@@ -1,7 +1,7 @@
 # run_conformance: M4's programs against Julia
 
 Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`, the core of
-`jattle FILE` (#291). It must give the status and output that Julia 1.13.5 gives (#292).
+`jattle FILE` (#291). It must give the status and output that the reference Julia (1.14, `tools/reference_julia`) gives (#292).
 
 ## What it checks
 
@@ -33,12 +33,12 @@ bazel test //tests/conformance/run_check:run_test --test_output=errors
 
 - **On success:** the log says `run: N agree, and M differ as known`.
 - **On a failure:** the log names the program, then what `jattle` gives and what Julia gives.
-- **To add a program:** add `run/NAME.jl` and run `tests/conformance/regenerate.sh`, with Julia
-  1.13.5 on the path.
+- **To add a program:** add `run/NAME.jl` and run `tests/conformance/regenerate.sh`, with the reference
+  Julia on the path.
 
 ## How it is checked
 
 - **Tested only:** the checker is test code, and unproved. A changed expectation (`globals.out`'s
   `202` as `203`) made it fail, naming the program and both outputs.
-- **The expectations:** presubmit regenerates them from Julia 1.13.5, so they can't drift from
+- **The expectations:** presubmit regenerates them from the reference Julia, so they can't drift from
   Julia's.

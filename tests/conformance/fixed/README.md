@@ -9,3 +9,4 @@ rewrite these files. It says when Julia starts to agree with one, so that its ca
 | File | Case | Issue |
 |---|---|---|
 | `prime_after_closer.jl` | [0002](../../../adr/0001-fix-proven-julia-bugs/0002-prime-after-closing-delimiter.md) | #47 |
+| `prime_after_suffixed_prime.jl` | [0003](../../../adr/0001-fix-proven-julia-bugs/0003-prime-after-suffixed-prime.md) | #370 |

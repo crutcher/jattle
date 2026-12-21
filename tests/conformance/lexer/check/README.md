@@ -1,7 +1,7 @@
 # lexer_conformance: the lexer against Julia, on the corpus
 
 This test package checks that the proved [`lexer`](../../../../crates/lexer/README.md) gives, on
-each file of the lexer corpus, the tokens that Julia 1.13.5 gives. Its `Checker`, `Lexes`, names
+each file of the lexer corpus, the tokens that Julia 1.14 gives: each one's name, length and the precedence an operator carries. Its `Checker`, `Lexes`, names
 each token as Julia names it, through
 [`syntax_matchers`](../../../../crates/syntax/matchers/README.md), and compares; [`corpus`](../../../../crates/corpus/README.md) runs it on every file. The checker is a
 library of its own, so its comparison is proved, and its test reads the corpus from `lex_files`, a
@@ -37,5 +37,5 @@ failure names the file (`lex/numbers.jl: differs`), then `differs at token T, by
   runs in this test.
 - **Planted:** a changed `.tokens` line was seen to fail with the file, the token, the byte and both
   windows, and to pass again when restored (#218).
-- **The expectations:** presubmit reruns `regenerate.sh` with Julia 1.13.5 and fails if any
+- **The expectations:** presubmit reruns `regenerate.sh` with the reference Julia and fails if any
   `.tokens` changes.

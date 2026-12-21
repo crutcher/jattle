@@ -57,3 +57,22 @@ def julia_text(kind):
     if kind.startswith("Kw"):
         return kind[2:].lower()
     return TEXT.get(kind, kind)
+
+
+# The eleven operators outside ASCII that keep a kind of their own in Julia 1.14; the others are
+# `Operator`s (crates/syntax/matchers/src/julia.rt has the same rule).
+OWN_POINTS = {0x2208, 0x22c6, 0x00b1, 0x2213, 0x00ac, 0x221a, 0x221b, 0x221c, 0x2254, 0x2a74, 0x2255}
+
+
+def julia_token_name(kind, point, text):
+    """A token's name in Julia 1.14, from its Jattle kind (and code point) and its text (bytes): an
+    operator outside ASCII without a kind of its own, a compound assignment's operator (but `+%`,
+    `-%` and `*%`), and any operator with a suffix are `Operator`s."""
+    if kind == "UnicodeOperator":
+        return chr(point) if point in OWN_POINTS and text == chr(point).encode() else "Operator"
+    if kind == "CompoundOp":
+        return text.decode() if text in (b"+%", b"-%", b"*%") else "Operator"
+    base = julia_text(kind)
+    if base and not base[0].isalnum() and len(text) > len(base.encode()) and text.startswith(base.encode()):
+        return "Operator"
+    return julia_name(kind)

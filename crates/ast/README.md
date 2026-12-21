@@ -36,7 +36,8 @@ parentheses too (#307; `kw` is an `Expr` of its own, as no green node is one), a
 green head over its arguments in order.
 
 The rules for M5's heads (#332), from `_node_to_expr`: `a ? b : c` is `(if a b c)`; `x += y`, whose
-green node is `op=` over `x`, `+` and `y`, is `(+= x y)`, a `Named` head; a `for`'s iteration specs
+green node is `op=` over `x`, `+` and `y`, is `(+= x y)`, a `Named` head, and an `op=` over its
+operator alone (`:+=`) is the symbol `+=`; a `DotsIdentifier` (`..` or `...` as a name) is its symbol; a `for`'s iteration specs
 (green `in`, however written: `=`, `in`, `∈`) are each `=`, alone or in a `block` when there are
 several; an `elseif`'s condition is in a `block` (where Julia keeps its line number); and a `let`'s
 bindings leave their `block` when there is one, and it is a name, an `=` or a `::`. `if`, `while`,

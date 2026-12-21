@@ -200,10 +200,26 @@ fn start(n: &Node, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
 fn inner_expr(n: &Node, rev: Vec<Expr>) -> Expr
     ensures { result ≡ specs.inner_expr n.now (reverse rev) }
 {
+    if same_head(n.head, Head::DotsIdentifier) {
+        return Expr::Sym(dots_name(n.flags));
+    }
     if is_m5(n.head) {
         return m5_node(n.head, rev);
     }
     call_expr(n, rev)
+}
+
+/// `..` or `...` as a name (1.14): its numeric flags count the dots (`specs.dots_name`).
+fn dots_name(flags: u16) -> Vec<u8>
+    ensures { result ≡ specs.dots_name flags }
+{
+    let mut out = Vec::new();
+    out.push(b'.');
+    out.push(b'.');
+    if (flags / 256) % 256 != 2 {
+        out.push(b'.');
+    }
+    out
 }
 
 // ---- M5's heads (#332)
@@ -340,13 +356,29 @@ fn let_binds(e: Expr) -> Expr
     }
 }
 
-/// `x += y` from the green tree's `op=` over `x`, `+` and `y`, given the latest first (`specs.op_eq`).
+/// `x += y` from the green tree's `op=` over `x`, `+` and `y`, given the latest first (`specs.op_eq`);
+/// `+=` from an `op=` over `+` alone.
 fn op_eq(rev: Vec<Expr>) -> Expr
     ensures { result ≡ specs.op_eq (reverse rev) }
 {
     let mut rest = rev;
+    if rest.len() == 1 {
+        match rest.pop() {
+            Some(Expr::Sym(t)) => {
+                let mut name = t;
+                name.push(b'=');
+                return Expr::Sym(name);
+            }
+            Some(other) => {
+                let mut one = Vec::new();
+                one.push(other);
+                return fold(Expr::Head(Head::OpEq), one);
+            }
+            None => return Expr::Kw,
+        }
+    }
     if rest.len() != 3 {
-        return fold(Expr::Head(Head::Token(Kind::OpEq)), rest);
+        return fold(Expr::Head(Head::OpEq), rest);
     }
     match rest.pop() {
         Some(l) => match rest.pop() {
@@ -358,7 +390,7 @@ fn op_eq(rev: Vec<Expr>) -> Expr
                         Expr::App(Box::new((Expr::App(Box::new((Expr::Named(name), l))), r)))
                     }
                     other => {
-                        let f = Expr::App(Box::new((Expr::Head(Head::Token(Kind::OpEq)), l)));
+                        let f = Expr::App(Box::new((Expr::Head(Head::OpEq), l)));
                         Expr::App(Box::new((Expr::App(Box::new((f, other))), r)))
                     }
                 },
@@ -374,7 +406,7 @@ fn op_eq(rev: Vec<Expr>) -> Expr
 fn is_m5(h: Head) -> bool
     ensures { result ≡ specs.is_m5 h }
 {
-    same_head(h, Head::Token(Kind::Question)) | same_head(h, Head::Token(Kind::OpEq)) | same_head(h, Head::Token(Kind::KwElseif))
+    same_head(h, Head::Token(Kind::Question)) | same_head(h, Head::OpEq) | same_head(h, Head::Token(Kind::KwElseif))
         | same_head(h, Head::Token(Kind::KwFor)) | same_head(h, Head::Token(Kind::KwLet))
 }
 
@@ -385,7 +417,7 @@ fn m5_node(h: Head, rev: Vec<Expr>) -> Expr
     if same_head(h, Head::Token(Kind::Question)) {
         return fold(Expr::Head(Head::Token(Kind::KwIf)), rev);
     }
-    if same_head(h, Head::Token(Kind::OpEq)) {
+    if same_head(h, Head::OpEq) {
         return op_eq(rev);
     }
     let mut rest = rev;

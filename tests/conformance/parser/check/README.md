@@ -1,7 +1,7 @@
 # parser_conformance: the parser against Julia, on the parse corpus
 
 This test package checks that the parser gives, on each file of the parse corpus, the green tree
-that Julia 1.13.5's JuliaSyntax gives. Its `Checker`, `Parses`, writes the parser's tree as green
+that Julia 1.14's JuliaSyntax gives. Its `Checker`, `Parses`, writes the parser's tree as green
 text and matches it against the `.green` file with
 [`syntax_matchers`](../../../../crates/syntax/matchers/README.md)' `tree_is`;
 [`corpus`](../../../../crates/corpus/README.md) runs it on every file. The checker is a library of
@@ -39,5 +39,5 @@ the test log on a pass). A failure is one of:
 - **Proofs:** `Parses` is proved like any library. No unproved code runs in this test.
 - **Planted:** with one entry taken off the known differences, the test failed with that file and the
   smallest subtree that differs; a listed path with no file failed as "no such file" (#219).
-- **The expectations:** presubmit reruns `regenerate.sh` with Julia 1.13.5 and fails if any `.green`
+- **The expectations:** presubmit reruns `regenerate.sh` with the reference Julia and fails if any `.green`
   changes.

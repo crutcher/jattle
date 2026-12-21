@@ -22,7 +22,7 @@ JULIA = os.path.expanduser("~/.juliaup/bin/julia")
 LEXER = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
 DEPTH = 2000   # the nesting limit that the spec is evaluated with
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
-from julia_names import julia_name
+from julia_names import julia_name, julia_token_name
 
 def variants(path, enum):
     body = re.search(rf"pub enum {enum} \{{(.*?)^\}}", open(ROOT + path).read(), re.S | re.M).group(1)
@@ -57,7 +57,7 @@ def untokenize(name, flags):
         s += "-t"
     call = flags & (3 << 3)
     s += {1 << 3: "-i", 2 << 3: "-pre", 3 << 3: "-post"}.get(call, "")
-    if name in ("nrow", "ncat", "typed_ncat"):
+    if name in ("nrow", "ncat", "typed_ncat", "DotsIdentifier"):
         n = (flags >> 8) & 0xff
         if n:
             s += f"-{n}"
@@ -82,19 +82,29 @@ def untokenize(name, flags):
             s += "-bare"
         if name in ("tuple", "call", "dotcall", "macrocall", "vect", "curly", "braces", "<:", ">:") and flags & 512:
             s += "-,"
-    if flags & 4:
-        s += "-suf"
     return s
 
-def green_text(nodes):
-    """The nodes in postorder, as (head, flags, span, descendants, leaf), written as green.jl does."""
+def leaf_name(head, text):
+    """A leaf's name in 1.14, as julia_token_name gives it for a token the parser kept."""
+    head = re.sub(r"[\w-]+\.(?=\w)", "", head)
+    m = re.fullmatch(r"Token \(?(\w+)(?: (\d+))?\)?", head)
+    if not m:
+        return head_name(head)
+    return julia_token_name(m.group(1), int(m.group(2) or 0), text)
+
+def green_text(nodes, source=b""):
+    """The nodes in postorder, as (head, flags, span, descendants, leaf), written as green.jl does;
+    the source names the leaves."""
     out = []
+    at = [0]
     def write(end, indent):
         head, flags, span, desc, leaf = nodes[end]
-        name = untokenize(head_name(head), flags)
         if leaf:
-            out.append(("  " * indent) + f"{name}\t{span}")
+            text = source[at[0]:at[0] + span]
+            at[0] += span
+            out.append(("  " * indent) + f"{untokenize(leaf_name(head, text), flags)}\t{span}")
             return
+        name = untokenize(head_name(head), flags)
         children, i = [], end - 1
         while i > end - 1 - desc:
             if head_name(nodes[i][0]) == "TOMBSTONE":
@@ -153,7 +163,7 @@ def spec_parse(sources):
         for first, stop, warning, message in DIAG.findall(text):
             msg = bytes(int(b) for b in re.findall(r"\d+", message)).decode("utf-8", "replace")
             diags.append(("warning" if warning == "true" else "error", int(first) + 1, int(stop), msg))
-        results.append((green_text(nodes), diags))
+        results.append((green_text(nodes, sources[i]), diags))
     return results
 
 JULIA_DUMP = r'''
