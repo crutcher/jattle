@@ -1,7 +1,11 @@
-//! Resolves the scopes of top-level expressions on lines of standard input, for tools/difftest.py
-//! `lower`. See README.md.
+//! Resolves the scopes of top-level expressions, and runs programs through lowering, on lines of
+//! standard input, for tools/difftest.py `lower`. See README.md.
 
+use driver_unproved::outcome::{put_outcome, put_printed};
 use driver_unproved::{hex_text, hex_word, lines, read_all, words, write_all};
+use eval::process::{Event, Stream};
+use lower::run::{run_program, Ended};
+use syntax::validate::parse_validated;
 use lower::scopes::{resolve, Error};
 use lower::{desugar_first, Core};
 
@@ -59,11 +63,43 @@ fn main() -> u8 {
     for (start, end) in lines(&src) {
         let line = &src[start..end];
         let w = words(line);
-        if w.len() < 3 {
+        if w.len() < 2 {
             continue;
         }
         let op = &line[w[0].0..w[0].1];
-        if op == b"scopes" {
+        if op == b"run" {
+            // `run t`: the program `t` (in hex), each top-level statement lowered and run by `eval_ir`
+            // in turn; its outcome (`error` for a lowering error), then what it printed.
+            let text = hex_text(&line[w[1].0..w[1].1]);
+            let (nodes, found) = parse_validated(2000, &text);
+            let mut errors = false;
+            for d in &found {
+                errors = errors || !d.warning;
+            }
+            if errors {
+                out.extend_from_slice(b"error -");
+            } else {
+                match ast::to_expr(&text, &nodes) {
+                    Some(x) => {
+                        let (ended, p) = run_program(100000, x);
+                        match ended {
+                            Ended::Ran(o) => put_outcome(&mut out, o),
+                            Ended::LoweringError => out.extend_from_slice(b"error"),
+                            Ended::RanOut => out.extend_from_slice(b"outoffuel"),
+                        }
+                        let mut printed: Vec<u8> = Vec::new();
+                        for e in &p.trace {
+                            match e {
+                                Event::Write(Stream::Stdout, bytes) => printed.extend_from_slice(bytes),
+                                _ => {}
+                            }
+                        }
+                        put_printed(&mut out, &printed);
+                    }
+                    None => out.extend_from_slice(b"none -"),
+                }
+            }
+        } else if (op == b"scopes") & (w.len() >= 3) {
             // `scopes known t`: the TLE `t` (in hex) resolved with the globals in the bitmask `known`:
             // `L:` its locals, `W:` the names it warns about, `E:` its error, each sorted.
             let mask = hex_word(&line[w[1].0..w[1].1]);

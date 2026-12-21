@@ -10,7 +10,12 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
 - `linearize::lower(names, res)` lowers a resolved expression to `ir`'s labelled linear form, which
   `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
   statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
-  that compare the two.
+  that compare the two;
+- `run::run_program(fuel, top)` runs a whole program through lowering, as Julia's `include` runs a
+  file: each top-level statement in turn desugared, resolved with the globals that exist when it is
+  reached, lowered, numbered and run by `eval_ir` (`run_one`), in the process the statements before
+  it left. It ends (`Ended`) with the last value or the exception (recorded as `uncaught`), at a
+  lowering error, or out of fuel.
 
 **Use it when** you need a program's meaning past its syntax: what declares and assigns which
 names, where scope blocks are, and the code that runs it.
@@ -60,10 +65,19 @@ name; `&&`, `||`, comparison chains and `if` branch to labels, their values meet
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. What
-M5 doesn't lower (`for`, #373; keyword arguments; wide literals, #293; other heads) is
+M5 doesn't lower (`for`, #338, after tuples, #378; keyword arguments; wide literals, #293; other heads) is
 `unreachable`, which `eval_ir` reports as unsupported. Differences from Julia 1.14's statements,
 kept until the values exist (#368): the callee is `Base`'s name where Julia reads `Main.:+` and calls
 it (M7), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
+
+## Running programs
+
+`specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
+with a `toplevel` among them flattened (`flat`): JuliaSyntax gives `a; b` on one line of a file as a
+`toplevel` inside the file's, and `include` runs each of its arguments as a statement of its own, so
+`y = 2; local y = y` lowers its second statement knowing `y` is a global. Each statement has `fuel`
+steps of its own. The globals a statement's scopes know are the process's (`names`), so an
+assignment in one statement makes a global the next ones see.
 
 ## How it is checked
 
@@ -77,6 +91,12 @@ it (M7), and a global is assigned directly where Julia has `declare_global` and 
   `snoc-rev` in the tactic; its measures are desugar's (`proofs/Invariants.antt`). Six planted bugs
   were refused (a branch's join before its `false`, a loop jumping to its exit, `break` and
   `continue` swapped, a slot unnumbered, a chain's operands swapped, merge slots colliding).
+- **Running programs:** `run::run_program` and its parts are proved equal to `specs/Run.antt`
+  (`proofs/Run.antt`), with lemmas that name `lower_stmt`'s and `run_one`'s results so that `grind`
+  doesn't unfold them. Twelve planted bugs were refused, among them running out of fuel reported as
+  a lowering error or as going on, the `uncaught` event replaced, the last value not updated, the
+  lowering error's check inverted, the globals' names reversed, a statement's arguments dropped, a
+  `block` flattened as a `toplevel`, and false conclusions in two lemmas.
 - **Lowering end to end** (`src/lower_tests.rt`, with `expect` and `check`): programs lowered,
   well formed and run by `eval_ir` (calls and globals, `&&`, `||`, chains, `if`, `elseif`, `?:`,
   `let`, `while` with `break` and `continue`, Julia's soft scope in a file, `UndefVarError`s); and the
@@ -101,12 +121,24 @@ it (M7), and a global is assigned directly where Julia has `declare_global` and 
   `include_string` in a module with those globals. 12,000 cases over three seeds agree; about 2% warn,
   2% are E1 and 0.6% E2. Warnings are compared sorted: their order is #340's.
 
+  `lower`'s `run` (`m5run`) runs whole programs through `run::run_program` and through Julia's
+  `include_string`, and compares the outcome and every byte printed: several statements, some on
+  one line with `;`, of assignments, `+=`, `local` and `global`, `let`, `if`/`elseif`, `while` with a
+  counter and `break`/`continue`, `&&`, `||`, comparisons, and calls of `println` and arithmetic.
+  It avoids what M5 doesn't lower yet: keyword arguments (an assignment as an argument is put in
+  `begin … end`) and destructuring (`local a, b = v`, #378). 60,000 cases over three seeds agree;
+  it found that a line's `;` statements are top-level statements each.
+
 ## Pitfalls
 
 - **flisp's block structure decides counts, not just bindings.** A `for` with two specs copies the
   outer variable into the innermost iteration's block, which also holds the loop's variable; a
   `local-def` and a `local` of one name are two locals. The difftest found each; read
   `expand-let`, `expand-for` and `resolve-scopes` before changing the core tree.
+
+- **`a; b` on one line of a file is a `toplevel` inside the file's,** and Julia runs each of its
+  statements on its own, so the second lowers knowing the globals the first made. Running it as one
+  statement gave `y = 2; local y = y` the wrong scopes; the difftest found it.
 
 - **`local a, b = 1` is a tuple's destructuring,** `local (a, b) = 1`, not two declarations. A test
   assumed otherwise.

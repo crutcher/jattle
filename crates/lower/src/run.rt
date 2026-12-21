@@ -1,0 +1,153 @@
+//! A program run through lowering (#335, layer 3; `specs/Run.antt`): each top-level statement in turn
+//! desugared, resolved with the globals that exist, lowered, numbered, and run by `eval_ir` in the
+//! process the statements before it left.
+
+use ast::{fold, spine, Expr};
+use base::values::{Outcome, Value};
+use core::marker::Model;
+use eval::eval_ir::{eval_ir, Run};
+use eval::process::{start, Event, Global, Process};
+use ir::CodeInfo;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+
+ghost { from std.List use reverse };
+ghost { use Rattle.lower.specs.Run as rn };
+ghost { from Rattle.base.specs use nothing };
+
+/// How a lowered run ends (`rn.Ended`).
+#[derive(Drop, PartialEq)]
+pub enum Ended {
+    /// The last statement's value, or the exception that stopped the run.
+    Ran(Outcome),
+    /// A statement that doesn't lower: Julia's syntax error, after the statements before it ran.
+    LoweringError,
+    /// A statement ran out of fuel.
+    RanOut,
+}
+
+impl Model for Ended {
+    ghost Value = { rn.Ended };
+    ghost Ran = { rn.ran };
+    ghost LoweringError = { rn.lowering_error };
+    ghost RanOut = { rn.ran_out };
+}
+
+/// The globals' names, in order (`rn.names`).
+pub fn names(globals: &[Global]) -> Vec<Vec<u8>>
+    ensures { result ≡ rn.names globals.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for g in globals {
+        let mut n: Vec<u8> = Vec::new();
+        base::print::append(&mut n, &g.name);
+        out.push(n);
+    }
+    out
+}
+
+/// A statement lowered and numbered, with `known` the globals that exist; none on a lowering error
+/// (`rn.lower_stmt`).
+pub fn lower_stmt(known: &[Vec<u8>], e: Expr) -> Option<CodeInfo>
+    ensures { result ≡ rn.lower_stmt known.now e }
+{
+    let (r, st) = crate::scopes::resolve(known, crate::desugar(e));
+    if st.err.is_some() {
+        return None;
+    }
+    let lin = crate::linearize::lower(&st.names, r);
+    Some(ir::linear::renumber(&lin))
+}
+
+/// One statement's run (`rn.Step`).
+#[derive(Drop)]
+pub enum Step {
+    /// The run goes on, with the statement's value.
+    GoOn(Value, Process),
+    /// The run stops.
+    Stop(Ended, Process),
+}
+
+impl Model for Step {
+    ghost Value = { rn.Step };
+    ghost GoOn = { rn.go_on };
+    ghost Stop = { rn.stop };
+}
+
+/// One statement run in process `p` with `fuel` steps (`rn.run_one`).
+pub fn run_one(fuel: u64, e: Expr, p: Process) -> Step
+    ensures { result ≡ rn.run_one fuel e p }
+{
+    let known = names(&p.globals);
+    let Some(ci) = lower_stmt(&known, e) else {
+        return Step::Stop(Ended::LoweringError, p)
+    };
+    let (r, after) = eval_ir(fuel, &ci, p);
+    match r {
+        Run::OutOfFuel => Step::Stop(Ended::RanOut, after),
+        Run::Finished(Outcome::Thrown(y)) => {
+            let mut ended = after;
+            ended.trace.push(Event::Uncaught(eval::eval_ir::copy_exception(&y)));
+            Step::Stop(Ended::Ran(Outcome::Thrown(y)), ended)
+        }
+        Run::Finished(Outcome::Ok(w)) => Step::GoOn(w, after),
+    }
+}
+
+/// Whether an expression's head is `toplevel` (`rn.top_head`).
+fn top_head(h: &Expr) -> bool
+    ensures { result ≡ rn.top_head h.now }
+{
+    match h {
+        Expr::Head(hd) => same_head(*hd, Head::Toplevel),
+        _ => false,
+    }
+}
+
+/// The statements, given the latest first, run in turn from process `p` with `fuel` steps each, a
+/// `toplevel`'s arguments each as a statement (`rn.run_stmts` of `rn.flat`, from `nothing`).
+pub fn run_stmts(fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process)
+    ensures { result ≡ rn.run_stmts fuel nothing (rn.flat (reverse rev)) p }
+{
+    let mut rest = rev;
+    let mut now = p;
+    let mut last = Value::Nothing;
+    while rest.len() > 0 {
+        let Some(e) = rest.pop() else {
+            return (Ended::Ran(Outcome::Ok(last)), now)
+        };
+        let (h, kids) = spine(e);
+        if top_head(&h) {
+            let mut k = kids;
+            while k.len() > 0 {
+                let Some(c) = k.pop() else {
+                    return (Ended::Ran(Outcome::Ok(last)), now)
+                };
+                match run_one(fuel, c, now) {
+                    Step::GoOn(w, q) => {
+                        last = w;
+                        now = q;
+                    }
+                    Step::Stop(x, q) => return (x, q),
+                }
+            }
+        } else {
+            match run_one(fuel, fold(h, kids), now) {
+                Step::GoOn(w, q) => {
+                    last = w;
+                    now = q;
+                }
+                Step::Stop(x, q) => return (x, q),
+            }
+        }
+    }
+    (Ended::Ran(Outcome::Ok(last)), now)
+}
+
+/// A program's top-level expression run from a new process (`rn.run_program`).
+pub fn run_program(fuel: u64, top: Expr) -> (Ended, Process)
+    ensures { result ≡ rn.run_program fuel top }
+{
+    let (_, rev) = spine(top);
+    run_stmts(fuel, rev, start())
+}
