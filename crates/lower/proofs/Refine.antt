@@ -398,13 +398,15 @@ abbrev pub Named : Linear → lw.Ctx → rv.RCtx → Type 0
 Named lin c rc = (k : ℕ) → k < lw.Ctx.slots c → get_or (Linear.slotnames lin) k [] ≡ get_or (rv.RCtx.names rc) k []
 
 -- The contexts agree: the lowering's target (the indexed value's operand, for `end` and `begin` in an
--- index, #417) reads `reval`'s target, stably, or neither has one; the index's place agrees; and the
--- locals are named alike.
+-- index, #417) reads `reval`'s target, stably, or neither has one; the index's place agrees; the
+-- locals are named alike; and the innermost `for`'s element operand reads `reval`'s element, stably
+-- (#436).
 abbrev pub CtxAgree : Linear → lw.Ctx → rv.RCtx → ℕ → Machine → Type 0
 CtxAgree lin c rc i m = (elim (lw.Ctx.target c) [
     | none ↦ rv.RCtx.target rc ≡ none
     | some t ↦ (tv : Value) × (rv.RCtx.target rc ≡ some tv) × Stable lin t i m tv
   ]) × (lw.Ctx.pos c ≡ rv.RCtx.pos rc) × (lw.Ctx.count c ≡ rv.RCtx.count rc) × Named lin c rc
+  × Stable lin (lw.Ctx.elem c) i m (rv.RCtx.elem rc)
 
 -- Code, as a function of the build, and the run it should do: for every build and state, the code only
 -- appends, and walked, does what the run does.
@@ -510,7 +512,7 @@ ctx-later lin c rc i i' m m1 tg le kp =
       ]) [
      | none ↦ λ x. x
      | some t ↦ λ x. (x.0, x.1, stable-later lin t i i' m m1 x.0 x.2 le kp)
-   ] tg.0, tg.1, tg.2, tg.3)
+   ] tg.0, tg.1, tg.2, tg.3, stable-later lin (lw.Ctx.elem c) i i' m m1 (rv.RCtx.elem rc) tg.4 le kp)
 
 -- `values_r` stops only on a flow that isn't a value.
 pub values-stops : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (args : List Res) (s : rv.RState) (x : Value)
@@ -630,10 +632,11 @@ pub indices-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → (args : List Res) 
          → Room c (lw.indices (lw.cmp n) c t k mm args b).1 m s
          → InRange (lw.indices (lw.cmp n) c t k mm args b).1 lin
          → Stable lin t (count (lw.Build.items b) + 1 - 1) m tv → Named lin c rc
+         → Stable lin (lw.Ctx.elem c) (count (lw.Build.items b) + 1 - 1) m (rv.RCtx.elem rc)
          → VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.indices (lw.cmp n) c t k mm args b).1) + 1)
              (lw.indices (lw.cmp n) c t k mm args b).0 m (rv.indices_r (rv.reval f) rc tv k mm args s).0 (rv.indices_r (rv.reval f) rc tv k mm args s).1)
 indices-sim n f c rc [] ih t tv k mm b =
-  (([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt), λ post lin m s is h same room rm lab st nm. (0, m, refl, tt, same, λ i lt. refl, refl, refl))
+  (([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt), λ post lin m s is h same room rm lab st nm el. (0, m, refl, tt, same, λ i lt. refl, refl, refl))
 indices-sim n f c rc (x ∷ xs) ih t tv k mm b =
   let r = lw.cmp n (lw.at_index c t k mm) x b in
   let rs = lw.indices (lw.cmp n) c t (lw.sat_add k 1) mm xs r.1 in
@@ -642,12 +645,12 @@ indices-sim n f c rc (x ∷ xs) ih t tv k mm b =
   let ext1 = head.0 in
   let ext2 = tail.0 in
   let ext : Extends b (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 = ext-trans b r.1 rs.1 ext1 ext2 in
-  (ext, λ post lin m s is h same room rm lab st nm.
+  (ext, λ post lin m s is h same room rm lab st nm el.
     let is1 : Linear.items lin ≡ lw.Build.items r.1 ++ (ext2.0 ++ post) = grind (is, ext2.1, append_assoc) in
     let room1 : count (lw.Build.items r.1) ≤ length (Frame.values (Machine.frame m)) =
       grind (room, ext2.1, count-append (lw.Build.items r.1) ext2.0) in
     let sim1 = head.1 (ext2.0 ++ post) lin m s is1 h same room1 (room-at c r.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 m m s s rm ext2.3 refl refl)
-      (in-range-at r.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 lin lab ext2.2) ((tv, refl, st), refl, refl, nm) in
+      (in-range-at r.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 lin lab ext2.2) ((tv, refl, st), refl, refl, nm, el) in
     elim (rv.reval f (rv.at_index_r rc tv k mm) x s).0 as (λ fl. (rv.reval f (rv.at_index_r rc tv k mm) x s).0 ≡ fl → Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items r.1) + 1) r.0 m fl (rv.reval f (rv.at_index_r rc tv k mm) x s).1 → VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m (rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s).0 (rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s).1) [
       | rv.value v ↦ λ e sm.
           let m1 = sm.1 in
@@ -657,7 +660,8 @@ indices-sim n f c rc (x ∷ xs) ih t tv k mm b =
           let room2 : count (lw.Build.items rs.1) ≤ length (Frame.values (Machine.frame m1)) = grind (room, sm.6) in
           let t = tail.1 post lin m1 s1 is h sm.4 room2 (room-at c rs.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 m m1 s s1 rm (λ lt. grind) sm.7 (reval-len f (rv.at_index_r rc tv k mm) x s))
             (in-range-at rs.1 (lw.indices (lw.cmp n) c t k mm (x ∷ xs) b).1 lin lab (λ lt. grind))
-            (stable-later lin t (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items r.1) + 1 - 1) m m1 tv st le01 sm.5) nm in
+            (stable-later lin t (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items r.1) + 1 - 1) m m1 tv st le01 sm.5) nm
+            (stable-later lin (lw.Ctx.elem c) (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items r.1) + 1 - 1) m m1 (rv.RCtx.elem rc) el le01 sm.5) in
           let vs-is : rv.indices_r (rv.reval f) rc tv k mm (x ∷ xs) s ≡ (rv.cons_vals v (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).0, (rv.indices_r (rv.reval f) rc tv (lw.sat_add k 1) mm xs s1).1) =
             grind (e) in
           subst (λ (q : rv.Vals × rv.RState). VSim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items rs.1) + 1) (r.0 ∷ rs.0) m q.0 q.1) (sym vs-is) (
@@ -2671,7 +2675,8 @@ ref-sim n f c rc x is ihx ihi = λ b.
             let s1 = RX.1 in
             let II = rv.indices_r (rv.reval f) rc tv 1 (length is) is s1 in
             let vi = (indices-sim n f c rc is ihi rx.0 tv 1 (length is) rx.1).1 (it ∷ post) lin m1 s1 shape h sm.4 (grind (room, ec, c-em, sm.6))
-              (room-at c rs.1 em.1 m m1 s s1 rm' (λ lt. grind) sm.7 (reval-len f rc x s)) (in-range-at rs.1 em.1 lin lab' (λ lt. grind)) sm.3 tg.3 in
+              (room-at c rs.1 em.1 m m1 s s1 rm' (λ lt. grind) sm.7 (reval-len f rc x s)) (in-range-at rs.1 em.1 lin lab' (λ lt. grind)) sm.3 tg.3
+              (stable-later lin (lw.Ctx.elem c) (J - 1) (cX + 1 - 1) m m1 (rv.RCtx.elem rc) tg.4 (grind (le-xs)) sm.5) in
             elim II.0 as (λ vv. II.0 ≡ vv → VSim lin lp (cX + 1) (cS + 1) rs.0 m1 vv II.1
                 → Sim lin lp J (cS + 2) (l_temp t) m (rv.call_vals (bytes "getindex") (rv.cons_vals tv vv, II.1)).0
                     (rv.call_vals (bytes "getindex") (rv.cons_vals tv vv, II.1)).1) [
@@ -2729,6 +2734,71 @@ slot-any-node n f c rc k inside small = λ b.
 -- `void`: `nothing`, with no code.
 pub void-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → NodeSim (suc n) (suc f) c rc sc.void
 void-node n f c rc = node-via n f c rc sc.void (λ b. (l_literal nothing, b)) (λ s. (rv.value nothing, s)) (λ b. refl) (λ s. refl) (literal-sim c rc nothing)
+
+-- ---- A `for`'s element (#436)
+
+-- The element: the context's operand, which reads `reval`'s element (`CtxAgree`), with no code.
+pub elem-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → NodeSim (suc n) (suc f) c rc sc.r_elem
+elem-node n f c rc = λ b.
+  (([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt), λ post lin m s is h agree room rm lab tg.
+    (0, m, refl, tg.4, agree, λ i lt. refl, refl, refl))
+
+-- The element assigned to a local's slot, as `reval` sets the local; `nothing`.
+pub take-slot-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (k : ℕ) → k < lw.top → NodeSim (suc n) (suc f) c rc (sc.take_slot k)
+take-slot-node n f c rc k small = λ b.
+  let asg = l_assign (l_to_slot (k + 1)) (l_rhs_atom (lw.Ctx.elem c)) in
+  let sat : lw.sat_add k 1 ≡ k + 1 = grind (small) in
+  let ec : lw.cmp (suc n) c (sc.take_slot k) b ≡ (lw.nothing_op, lw.emit_ asg b) = grind (sat) in
+  let ext : Extends b (lw.emit_ asg b) = ext-emit asg b in
+  (grind (ext, ec), λ post lin m s is h agree room rm lab tg.
+    let xs = lw.Build.items b in
+    let t = lw.Build.temps b in
+    let w = rv.RCtx.elem rc in
+    let shape : Linear.items lin ≡ xs ++ (item t asg ∷ post) = grind (is, ec, append_assoc) in
+    let reads : read (renumber lin) (operand (tables lin).0 (lw.Ctx.elem c)) m ≡ ok w = tg.4 m (λ i lt. refl) in
+    let m2 = put_slot (k + 1) (some w) m in
+    let wk : walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) m2 = assign-walks lin xs post t k (lw.Ctx.elem c) w m shape reads in
+    let agree2 : Agree m2 (rv.set_local k w s) =
+      (grind (agree.0), λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths)) in
+    let j2 : count (lw.Build.items (lw.cmp (suc n) c (sc.take_slot k) b).1) + 1 ≡ count xs + 2 = grind (ec, count-append xs (item t asg ∷ [])) in
+    let core : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.set_local k w s) =
+      (1, m2, wk, λ m3 kept. refl, agree2, λ i lt. grind, grind, grind (lengths)) in
+    grind (core, ec, j2))
+
+-- The element assigned to a global of Main, as `reval` stores it: the global set, and `nothing`; or
+-- `Unsupported` in both, when the binding's kind doesn't allow it.
+pub take-global-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) → NodeSim (suc n) (suc f) c rc (sc.take_global x)
+take-global-node n f c rc x = λ b.
+  let asg = l_assign (l_to_global main x) (l_rhs_atom (lw.Ctx.elem c)) in
+  let ec : lw.cmp (suc n) c (sc.take_global x) b ≡ (lw.nothing_op, lw.emit_ asg b) = refl in
+  let ext : Extends b (lw.emit_ asg b) = ext-emit asg b in
+  (ext, λ post lin m s is h agree room rm lab tg.
+    let xs = lw.Build.items b in
+    let t = lw.Build.temps b in
+    let w = rv.RCtx.elem rc in
+    let shape : Linear.items lin ≡ xs ++ (item t asg ∷ post) = grind (is, append_assoc) in
+    let reads : read (renumber lin) (operand (tables lin).0 (lw.Ctx.elem c)) m ≡ ok w = tg.4 m (λ i lt. refl) in
+    let gw = assign-global-walks lin xs post t x (lw.Ctx.elem c) w m shape reads in
+    let pe : Machine.process m ≡ rv.RState.process s = agree.0 in
+    let j2 : count (lw.Build.items (lw.emit_ asg b)) + 1 ≡ count xs + 2 = grind (count-append xs (item t asg ∷ [])) in
+    let RUN = rv.then_r (rv.store_global x w s) (λ w1 s1. (rv.value nothing, s1)) in
+    let core : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m RUN.0 RUN.1 =
+      elim (assignable (find x (Process.globals (rv.RState.process s)))) as (λ q. assignable (find x (Process.globals (rv.RState.process s))) ≡ q
+          → Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m RUN.0 RUN.1) [
+        | true ↦ λ q.
+            let p2 = set_globals (pr.assign x w (Process.globals (Machine.process m))) (Machine.process m) in
+            let m2 = with_process p2 m in
+            let wk : walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) m2 = grind (gw, q, pe) in
+            let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing)
+                (rv.with_process (set_globals (pr.assign x w (Process.globals (rv.RState.process s))) (rv.RState.process s)) s) =
+              (1, m2, wk, λ m3 kept. refl, (grind (pe), agree.1, agree.2), λ i lt. grind, grind, grind) in
+            grind (here, q)
+        | false ↦ λ q.
+            let wk : walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown unsupported)) m = grind (gw, q, pe) in
+            let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.threw unsupported) s = (1, m, wk, pe) in
+            grind (here, q)
+      ] refl in
+    grind (core, j2))
 
 -- `seq_r` of two or more: the first's flow, then on its value the rest's.
 pub seq-then : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (x y : Res) (zs : List Res) (s : rv.RState)
@@ -3585,9 +3655,9 @@ Supp (suc n) c (sc.r_app g a) = elim (rspine (sc.r_app g a)).0 [
   ]
 Supp (suc n) c (sc.r_destructure p v) = ⊥
 Supp (suc n) c (sc.loop l it body) = ⊥
-Supp (suc n) c (sc.take_slot k) = ⊥
-Supp (suc n) c sc.r_elem = ⊥
-Supp (suc n) c (sc.take_global x) = ⊥
+Supp (suc n) c (sc.take_slot k) = k < lw.top
+Supp (suc n) c sc.r_elem = Unit {0}
+Supp (suc n) c (sc.take_global x) = Unit {0}
 Supp (suc n) c other = Unit {0}
 
 -- A `cond` of types, at a known test.
@@ -3822,9 +3892,9 @@ pass-refines (suc n) c rc (sc.r_app g a) il sup =
   ] refl
 pass-refines (suc n) c rc (sc.r_destructure p v) il sup = absurd sup
 pass-refines (suc n) c rc (sc.loop l it body) il sup = absurd sup
-pass-refines (suc n) c rc (sc.take_slot k) il sup = absurd sup
-pass-refines (suc n) c rc sc.r_elem il sup = absurd sup
-pass-refines (suc n) c rc (sc.take_global x) il sup = absurd sup
+pass-refines (suc n) c rc (sc.take_slot k) il sup = take-slot-node n n c rc k sup
+pass-refines (suc n) c rc sc.r_elem il sup = elem-node n n c rc
+pass-refines (suc n) c rc (sc.take_global x) il sup = take-global-node n n c rc x
 pass-refines (suc n) c rc other il sup = unsup-node n n c rc other (λ b. refl) (λ s. refl)
 
 -- ---- Lowered code is ordered (#467)
@@ -3899,7 +3969,7 @@ lower-refines names r p sup small-c small-l small-s =
   let agree : Agree m s = (refl, λ k lt. grind (elements, lengths, lt), grind (lengths)) in
   let room : Room c res.1 m s = (grind (lengths), grind (ls), grind (ls, small-s, lengths)) in
   let lab : InRange res.1 lin = (grind, small-l) in
-  let tg : CtxAgree lin c rc (count (lw.Build.items lw.empty) + 1 - 1) m = (refl, refl, refl, λ k lt. grind (elements, lengths, lt)) in
+  let tg : CtxAgree lin c rc (count (lw.Build.items lw.empty) + 1 - 1) m = (refl, refl, refl, λ k lt. grind (elements, lengths, lt), λ m' kept. refl) in
   let sm = (pass-refines lw.fuel c rc r refl sup lw.empty).1 (it ∷ []) lin m s is h agree (grind (lc)) room lab tg in
   let R = rv.reval lw.fuel rc r s in
   elim R.0 as (λ fl. R.0 ≡ fl → Sim lin [] 1 (cR + 1) res.0 m fl R.1 → Refines ci p fl R.1) [
