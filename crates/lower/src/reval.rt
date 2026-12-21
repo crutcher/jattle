@@ -1,0 +1,640 @@
+//! `reval` (#336, #434): resolved code run as a tree, in code, proved equal to `specs/Reval.antt`. It
+//! is the spec's executable twin: lower's tests check that it agrees with `eval_ir` of the lowered code
+//! on generated programs, before the refinement proofs rely on the spec.
+
+use base::values::{Exception, Outcome, Value};
+use core::marker::Model;
+use eval::process::{self, Process};
+use lexer::token::Kind as TokenKind;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+
+use crate::linearize::{any_kw, classify, has_assign, pos_of, rspine_go, CallArg};
+use crate::scopes::Res;
+
+ghost { from std.List use reverse, [], ◌∷◌ };
+ghost { use Rattle.lower.specs.Reval as rv };
+ghost { use Rattle.lower.specs.Lower as lw };
+
+/// How a node ends (`rv.Flow`).
+#[derive(Drop)]
+pub enum Flow {
+    Val(Value),
+    Threw(Exception),
+    Broke,
+    Continued,
+    Returned(Value),
+    Starved,
+}
+
+impl Model for Flow {
+    ghost Value = { rv.Flow };
+    ghost Val = { rv.value };
+    ghost Threw = { rv.threw };
+    ghost Broke = { rv.broke };
+    ghost Continued = { rv.continued };
+    ghost Returned = { rv.returned };
+    ghost Starved = { rv.starved };
+}
+
+/// The locals and the process (`rv.RState`).
+#[derive(Drop)]
+pub struct RState {
+    pub locals: Vec<Option<Value>>,
+    pub process: Process,
+}
+
+impl Model for RState {
+    ghost Value = { rv.RState };
+    ghost RState = { λ locals process. record { locals = locals; process = process } };
+}
+
+/// The bindings' names, whether a loop encloses, and the index's target (`rv.RCtx`).
+#[derive(Drop)]
+pub struct RCtx {
+    pub names: Vec<Vec<u8>>,
+    pub in_loop: bool,
+    pub target: Option<Value>,
+    pub pos: u64,
+    pub count: u64,
+}
+
+impl Model for RCtx {
+    ghost Value = { rv.RCtx };
+    ghost RCtx = {
+        λ names in_loop target pos count. record { names = names; in_loop = in_loop; target = target; pos = pos; count = count }
+    };
+}
+
+/// Values in order, or how one ended (`rv.Vals`).
+#[derive(Drop)]
+pub enum Vals {
+    Got(Vec<Value>),
+    Stopped(Flow),
+}
+
+impl Model for Vals {
+    ghost Value = { rv.Vals };
+    ghost Got = { rv.got };
+    ghost Stopped = { rv.stopped };
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    base::print::append(&mut out, bytes);
+    out
+}
+
+/// A resolved tree, copied: a `while` runs its parts again.
+fn dup_res(r: &Res) -> Res
+    ensures { result ≡ r.now }
+{
+    match r {
+        Res::Lit(l) => Res::Lit(ast::copy_lit(l)),
+        Res::Quoted(x) => Res::Quoted(copy(x)),
+        Res::Head(h) => Res::Head(*h),
+        Res::Named(x) => Res::Named(copy(x)),
+        Res::Kw => Res::Kw,
+        Res::App(p) => Res::App(Box::new((dup_res(&p.0), dup_res(&p.1)))),
+        Res::Slot(k) => Res::Slot(*k),
+        Res::Global(x) => Res::Global(copy(x)),
+        Res::SetSlot(k, v) => Res::SetSlot(*k, Box::new(dup_res(v))),
+        Res::SetGlobal(x, v) => Res::SetGlobal(copy(x), Box::new(dup_res(v))),
+        Res::Block(ids, body) => Res::Block(ids.to_vec(), Box::new(dup_res(body))),
+        Res::Init(k, p) => Res::Init(*k, Box::new((dup_res(&p.0), dup_res(&p.1)))),
+        Res::Loop(l, p) => Res::Loop(*l, Box::new((dup_res(&p.0), dup_res(&p.1)))),
+        Res::TakeSlot(k) => Res::TakeSlot(*k),
+        Res::TakeGlobal(x) => Res::TakeGlobal(copy(x)),
+        Res::Seq(p) => Res::Seq(Box::new((dup_res(&p.0), dup_res(&p.1)))),
+        Res::Destructure(p) => Res::Destructure(Box::new((dup_res(&p.0), dup_res(&p.1)))),
+        Res::Elem => Res::Elem,
+        Res::Void => Res::Void,
+        Res::Bad => Res::Bad,
+    }
+}
+
+/// An outcome as a flow (`rv.flow_of`).
+fn flow_of(o: Outcome) -> Flow
+    ensures { result ≡ rv.flow_of o }
+{
+    match o {
+        Outcome::Ok(v) => Flow::Val(v),
+        Outcome::Thrown(y) => Flow::Threw(y),
+    }
+}
+
+/// A builtin applied, what it prints written (`rv.invoke_r`).
+fn invoke_r(n: &[u8], vs: Vec<Value>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.invoke_r n.now vs s.old).0 }
+    ensures state { s.new ≡ (rv.invoke_r n.now vs s.old).1 }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let o = eval::builtins::call(n, &vs, &mut out);
+    process::printed(&mut s.process, out);
+    flow_of(o)
+}
+
+/// A value before the others (`rv.cons_vals`).
+fn cons_vals(v: Value, rest: Vals) -> Vals
+    ensures { result ≡ rv.cons_vals v rest }
+{
+    match rest {
+        Vals::Got(vs) => {
+            let mut all: Vec<Value> = Vec::new();
+            all.push(v);
+            for x in vs {
+                all.push(x);
+            }
+            Vals::Got(all)
+        }
+        Vals::Stopped(x) => Vals::Stopped(x),
+    }
+}
+
+/// Each in order (`rv.values_r`), the list the latest first.
+fn values_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Vals
+    ensures { result ≡ (rv.values_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.values_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Vals::Got(Vec::new()),
+        Some(x) => match reval(f, c, x, s) {
+            Flow::Val(v) => {
+                let more = values_r(f, c, rest, s);
+                cons_vals(v, more)
+            }
+            other => Vals::Stopped(other),
+        },
+    }
+}
+
+/// Statements in order (`rv.seq_r`).
+fn seq_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.seq_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.seq_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Flow::Val(Value::Nothing),
+        Some(x) => {
+            if rest.len() == 0 {
+                return reval(f, c, x, s);
+            }
+            match reval(f, c, x, s) {
+                Flow::Val(_) => seq_r(f, c, rest, s),
+                other => other,
+            }
+        }
+    }
+}
+
+/// A builtin of the values, once they all have one (`rv.call_vals`).
+fn call_vals(n: &[u8], vals: Vals, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.call_vals n.now (vals, s.old)).0 }
+    ensures state { s.new ≡ (rv.call_vals n.now (vals, s.old)).1 }
+{
+    match vals {
+        Vals::Got(vs) => invoke_r(n, vs, s),
+        Vals::Stopped(x) => x,
+    }
+}
+
+/// A builtin's call by name (`rv.call_r`).
+fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.call_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.call_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Res::Global(g)) => {
+            let mut items: Vec<CallArg> = Vec::new();
+            classify(rest, &mut items);
+            if any_kw(&items) {
+                return Flow::Threw(Exception::Unsupported);
+            }
+            let mut ps: Vec<Res> = Vec::new();
+            pos_of(items, &mut ps);
+            let vals = values_r(f, c, ps, s);
+            call_vals(&g, vals, s)
+        }
+        _ => Flow::Threw(Exception::Unsupported),
+    }
+}
+
+/// `(a, b, ...)` (`rv.tuple_r`).
+fn tuple_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.tuple_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.tuple_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    if has_assign(&rev) {
+        return Flow::Threw(Exception::Unsupported);
+    }
+    let vals = values_r(f, c, rev, s);
+    call_vals(b"tuple", vals, s)
+}
+
+/// The indices, index `k` on of `m`, into `t` (`rv.indices_r`).
+fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut RState) -> Vals
+    ensures { result ≡ (rv.indices_r (rv.reval f) c.now t.now k m (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.indices_r (rv.reval f) c.now t.now k m (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Vals::Got(Vec::new()),
+        Some(i) => {
+            let at = RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m };
+            match reval(f, &at, i, s) {
+                Flow::Val(v) => {
+                    let more = indices_r(f, c, t, k.saturating_add(1), m, rest, s);
+                    cons_vals(v, more)
+                }
+                other => Vals::Stopped(other),
+            }
+        }
+    }
+}
+
+fn copy_names(names: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ names.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for x in names {
+        out.push(copy(x));
+    }
+    out
+}
+
+/// `x[i, ...]` (`rv.ref_r`).
+fn ref_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.ref_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.ref_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => invoke_r(b"getindex", Vec::new(), s),
+        Some(x) => match reval(f, c, x, s) {
+            Flow::Val(t) => {
+                let m = rest.len() as u64;
+                let vals = indices_r(f, c, &t, 1, m, rest, s);
+                call_vals(b"getindex", cons_vals(t, vals), s)
+            }
+            other => other,
+        },
+    }
+}
+
+/// `end` or `begin` of `t` (`rv.index_end_r`).
+fn index_end_r(n: &[u8], t: &Value, c: &RCtx, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.index_end_r n.now t.now c.now s.old).0 }
+    ensures state { s.new ≡ (rv.index_end_r n.now t.now c.now s.old).1 }
+{
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(t.clone());
+    if c.count != 1 {
+        vs.push(Value::Int(c.pos));
+    }
+    invoke_r(n, vs, s)
+}
+
+/// A global's value, `end` and `begin` in an index the indexed value's ends (`rv.global_r`).
+fn global_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.global_r x.now c.now s.old).0 }
+    ensures state { s.new ≡ (rv.global_r x.now c.now s.old).1 }
+{
+    if let Some(t) = &c.target {
+        if lexer::scan::same(x, b"end") {
+            return index_end_r(b"lastindex", t, c, s);
+        }
+        if lexer::scan::same(x, b"begin") {
+            return index_end_r(b"firstindex", t, c, s);
+        }
+    }
+    flow_of(eval::eval_ir::read_global(x, &s.process))
+}
+
+/// Locals made undefined (`rv.undefine`).
+fn undefine(ids: &[usize], s: &mut RState)
+    ensures { s.new ≡ rv.undefine ids.now s.old }
+{
+    for k in ids {
+        if *k < s.locals.len() {
+            s.locals[*k] = None;
+        }
+    }
+}
+
+/// A local set (`rv.set_local`).
+fn set_local(k: usize, v: Value, s: &mut RState)
+    ensures { s.new ≡ rv.set_local k v s.old }
+{
+    if k < s.locals.len() {
+        s.locals[k] = Some(v);
+    }
+}
+
+/// A global assigned, if its kind allows it (`rv.store_global`).
+fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.store_global x.now v s.old).0 }
+    ensures state { s.new ≡ (rv.store_global x.now v s.old).1 }
+{
+    if process::assignable(process::find(&s.process.globals, x)) {
+        process::assign(&mut s.process.globals, x, v.clone());
+        Flow::Val(v)
+    } else {
+        Flow::Threw(Exception::Unsupported)
+    }
+}
+
+/// `x && y` (`rv.and_r`).
+fn and_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.and_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.and_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Flow::Threw(Exception::Unsupported);
+    }
+    let Some(x) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(y) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    match reval(f, c, x, s) {
+        Flow::Val(Value::Bool(true)) => reval(f, c, y, s),
+        Flow::Val(Value::Bool(false)) => Flow::Val(Value::Bool(false)),
+        Flow::Val(other) => Flow::Threw(Exception::TypeError(other)),
+        other => other,
+    }
+}
+
+/// `x || y` (`rv.or_r`).
+fn or_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.or_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.or_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Flow::Threw(Exception::Unsupported);
+    }
+    let Some(x) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(y) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    match reval(f, c, x, s) {
+        Flow::Val(Value::Bool(true)) => Flow::Val(Value::Bool(true)),
+        Flow::Val(Value::Bool(false)) => reval(f, c, y, s),
+        Flow::Val(other) => Flow::Threw(Exception::TypeError(other)),
+        other => other,
+    }
+}
+
+/// `x op y`, `op` a builtin's name (`rv.op_r`).
+fn op_r(op: Res, x: Value, y: Value, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.op_r op x y s.old).0 }
+    ensures state { s.new ≡ (rv.op_r op x y s.old).1 }
+{
+    match op {
+        Res::Global(g) => {
+            let mut vs: Vec<Value> = Vec::new();
+            vs.push(x);
+            vs.push(y);
+            invoke_r(&g, vs, s)
+        }
+        _ => Flow::Threw(Exception::Unsupported),
+    }
+}
+
+/// A chain's later links (`rv.links_r`).
+fn links_r(f: u64, c: &RCtx, prev: Value, t: Value, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.links_r (rv.reval f) c.now prev t (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.links_r (rv.reval f) c.now prev t (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    if rest.len() == 0 {
+        return Flow::Val(t);
+    }
+    let holds = match t {
+        Value::Bool(b) => b,
+        other => return Flow::Threw(Exception::TypeError(other)),
+    };
+    if !holds {
+        return Flow::Val(Value::Bool(false));
+    }
+    if rest.len() == 1 {
+        return Flow::Threw(Exception::Unsupported);
+    }
+    let Some(op) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(z) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    match reval(f, c, z, s) {
+        Flow::Val(w) => match op_r(op, prev, w.clone(), s) {
+            Flow::Val(t2) => links_r(f, c, w, t2, rest, s),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+/// `a < b <= c` (`rv.chain_r`).
+fn chain_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.chain_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.chain_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    if rest.len() < 3 {
+        return Flow::Threw(Exception::Unsupported);
+    }
+    let Some(a) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(op) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(y) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    match reval(f, c, a, s) {
+        Flow::Val(x) => match reval(f, c, y, s) {
+            Flow::Val(w) => match op_r(op, x, w.clone(), s) {
+                Flow::Val(t) => links_r(f, c, w, t, rest, s),
+                other => other,
+            },
+            other => other,
+        },
+        other => other,
+    }
+}
+
+/// `if` (`rv.if_r`).
+fn if_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.if_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.if_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    if rest.len() < 2 {
+        return Flow::Threw(Exception::Unsupported);
+    }
+    let Some(k) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(t) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let other = rest.pop();
+    match reval(f, c, k, s) {
+        Flow::Val(Value::Bool(true)) => reval(f, c, t, s),
+        Flow::Val(Value::Bool(false)) => match other {
+            None => Flow::Val(Value::Nothing),
+            Some(x) => reval(f, c, x, s),
+        },
+        Flow::Val(v) => Flow::Threw(Exception::TypeError(v)),
+        flow => flow,
+    }
+}
+
+/// `break` and `continue` (`rv.jump_r`).
+fn jump_r(j: Flow, c: &RCtx, s: &RState) -> Flow
+    ensures { result ≡ (rv.jump_r j c.now s.now).0 }
+{
+    if c.in_loop { j } else { Flow::Threw(Exception::Unsupported) }
+}
+
+/// `return x` (`rv.return_r`).
+fn return_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.return_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.return_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Flow::Returned(Value::Nothing),
+        Some(x) => match reval(f, c, x, s) {
+            Flow::Val(v) => Flow::Returned(v),
+            other => other,
+        },
+    }
+}
+
+/// `while`, with fuel for its iterations (`rv.while_r`).
+fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.while_r fuel (rv.reval f) c.now k.now body.now s.old).0 }
+    ensures state { s.new ≡ (rv.while_r fuel (rv.reval f) c.now k.now body.now s.old).1 }
+{
+    if fuel == 0 {
+        return Flow::Starved;
+    }
+    match reval(f, c, dup_res(k), s) {
+        Flow::Val(Value::Bool(true)) => {
+            let inner = RCtx { names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count };
+            match reval(f, &inner, dup_res(body), s) {
+                Flow::Val(_) => while_r(fuel - 1, f, c, k, body, s),
+                Flow::Continued => while_r(fuel - 1, f, c, k, body, s),
+                Flow::Broke => Flow::Val(Value::Nothing),
+                other => other,
+            }
+        }
+        Flow::Val(Value::Bool(false)) => Flow::Val(Value::Nothing),
+        Flow::Val(v) => Flow::Threw(Exception::TypeError(v)),
+        other => other,
+    }
+}
+
+/// An inner node, by its head (`rv.node_r`).
+fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.node_r f (rv.reval f) c.now h (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.node_r f (rv.reval f) c.now h (reverse rev) s.old).1 }
+{
+    if same_head(h, Head::Call) {
+        call_r(f, c, rev, s)
+    } else if same_head(h, Head::Block) | same_head(h, Head::Toplevel) {
+        seq_r(f, c, rev, s)
+    } else if same_head(h, Head::Token(TokenKind::AmpAmp)) {
+        and_r(f, c, rev, s)
+    } else if same_head(h, Head::Token(TokenKind::BarBar)) {
+        or_r(f, c, rev, s)
+    } else if same_head(h, Head::Comparison) {
+        chain_r(f, c, rev, s)
+    } else if same_head(h, Head::Token(TokenKind::KwIf)) | same_head(h, Head::Token(TokenKind::KwElseif)) {
+        if_r(f, c, rev, s)
+    } else if same_head(h, Head::Token(TokenKind::KwWhile)) {
+        if rev.len() != 2 {
+            return Flow::Threw(Exception::Unsupported);
+        }
+        let mut rest = rev;
+        let Some(k) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+        let Some(body) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+        while_r(f, f, c, &k, &body, s)
+    } else if same_head(h, Head::Token(TokenKind::KwBreak)) {
+        jump_r(Flow::Broke, c, s)
+    } else if same_head(h, Head::Token(TokenKind::KwContinue)) {
+        jump_r(Flow::Continued, c, s)
+    } else if same_head(h, Head::Token(TokenKind::KwReturn)) {
+        return_r(f, c, rev, s)
+    } else if same_head(h, Head::Tuple) {
+        tuple_r(f, c, rev, s)
+    } else if same_head(h, Head::Ref) {
+        ref_r(f, c, rev, s)
+    } else {
+        Flow::Threw(Exception::Unsupported)
+    }
+}
+
+/// Resolved code run as a tree, with fuel (`rv.reval`).
+pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.reval f c.now r s.old).0 }
+    ensures state { s.new ≡ (rv.reval f c.now r s.old).1 }
+{
+    if f == 0 {
+        return Flow::Starved;
+    }
+    let g = f - 1;
+    match r {
+        Res::Lit(l) => match eval::eval::lit_value(&l) {
+            Outcome::Ok(v) => Flow::Val(v),
+            Outcome::Thrown(_) => Flow::Threw(Exception::Unsupported),
+        },
+        Res::Slot(k) => {
+            let held = if k < s.locals.len() { s.locals[k].clone() } else { None };
+            match held {
+                Some(v) => Flow::Val(v),
+                None => Flow::Threw(Exception::UndefVarError(if k < c.names.len() { copy(&c.names[k]) } else { Vec::new() })),
+            }
+        }
+        Res::Global(x) => global_r(&x, c, s),
+        Res::SetSlot(k, v) => match reval(g, c, *v, s) {
+            Flow::Val(w) => {
+                set_local(k, w.clone(), s);
+                Flow::Val(w)
+            }
+            other => other,
+        },
+        Res::SetGlobal(x, v) => match reval(g, c, *v, s) {
+            Flow::Val(w) => store_global(&x, w, s),
+            other => other,
+        },
+        Res::Block(ids, body) => {
+            undefine(&ids, s);
+            reval(g, c, *body, s)
+        }
+        Res::Init(k, p) => {
+            let (v, body) = *p;
+            match reval(g, c, v, s) {
+                Flow::Val(w) => match body {
+                    Res::Block(ids, inner) => {
+                        undefine(&ids, s);
+                        set_local(k, w, s);
+                        reval(g, c, *inner, s)
+                    }
+                    other => {
+                        set_local(k, w, s);
+                        reval(g, c, other, s)
+                    }
+                },
+                flow => flow,
+            }
+        }
+        Res::Seq(p) => {
+            let (x, y) = *p;
+            match reval(g, c, x, s) {
+                Flow::Val(_) => reval(g, c, y, s),
+                other => other,
+            }
+        }
+        Res::Void => Flow::Val(Value::Nothing),
+        Res::Head(h) => node_r(g, c, h, Vec::new(), s),
+        Res::App(p) => {
+            let (bottom, rev) = rspine_go(Res::App(p), Vec::new());
+            match bottom {
+                Res::Head(h) => node_r(g, c, h, rev, s),
+                _ => Flow::Threw(Exception::Unsupported),
+            }
+        }
+        _ => Flow::Threw(Exception::Unsupported),
+    }
+}
