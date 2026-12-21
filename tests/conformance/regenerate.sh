@@ -26,15 +26,15 @@ find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
   julia --startup-file=no tools/green.jl "$source" > "${source%.jl}.green"
 done
 
-# Each program's run: its status (`ok`, or the exception's name: `DivideError`, `ParseError`, ...) on
-# the first line, then what it printed, as `julia FILE` gives them.
+# Each program's run: its status (`ok`, or Julia's whole `ERROR:` line after `ERROR: LoadError: `, #367)
+# on the first line, then what it printed, as `julia FILE` gives them.
 for source in run/*.jl; do
   out=$(mktemp)
   err=$(mktemp)
   if julia --startup-file=no "$source" > "$out" 2> "$err"; then
     status=ok
   else
-    status=$(sed -n 's/^ERROR: \(LoadError: \)\{0,1\}\([A-Za-z]*\).*/\2/p' "$err" | head -1)
+    status=$(sed -n 's/^ERROR: \(LoadError: \)\{0,1\}//p' "$err" | head -1)
   fi
   { echo "$status"; cat "$out"; } > "${source%.jl}.out"
   rm -f "$out" "$err"
