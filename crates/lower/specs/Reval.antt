@@ -1,0 +1,268 @@
+-- `reval` (#336): resolved code (`Res`) run as a tree. It is the semantics that `lower`'s code refines,
+-- and `eval` (the tree evaluator over `Expr`) is related to it through desugaring and scope
+-- resolution: the refinement theorem is proved a pass at a time, against this. It makes each choice
+-- `lower` makes, in the same order:
+-- - arguments are evaluated left to right, each when it is reached;
+-- - `&&`, `||` and a chain decide on a `Bool`, and any other value is a `TypeError` at the branch;
+-- - `end` and `begin` in an index are the indexed value's `lastindex` and `firstindex`;
+-- - what `lower` leaves `unreachable` throws `Unsupported` when it is reached.
+-- Not yet (they throw `Unsupported`, so the theorem's first fragment leaves them out): keyword calls,
+-- `for`, and destructuring.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.Bool use eqb
+from native.List use length, get_or, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from Rattle.base.specs use Value, bool, int, nothing, Outcome, ok, thrown, Exception, undef_var_error, type_error, unsupported
+from text.TextBytes use bytes
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.specs.Lex use same
+from Rattle.eval.specs.Process use Process, find, assignable, assign, set_globals, printed
+from Rattle.eval.specs.EvalIr use read_global
+from Rattle.lower.specs.Scopes use
+    Res, r_lit, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void
+from Rattle.lower.specs.Lower use rspine, classify, has_kw, pos_of, has_assign
+use Rattle.eval.specs.Eval as e
+use Rattle.eval.specs.Builtins as b
+
+-- ---- The machine
+
+-- How a node ends: its value; an exception; a `break`, a `continue` or a `return` on its way out; or
+-- out of fuel.
+pub data Flow : Type 0 where
+  value : Value → Flow
+  threw : Exception → Flow
+  broke : Flow
+  continued : Flow
+  returned : Value → Flow
+  starved : Flow
+
+-- The locals, by binding id (none where undefined), and the process.
+pub record RState : Type 0 where
+  pub locals : List (Option Value)
+  pub process : Process
+
+-- The bindings' names (an undefined local's `UndefVarError` names it); whether a loop encloses the
+-- node; and inside an index of `x[i, ...]`, `x`'s value, the index's position from 1 and how many there
+-- are.
+pub record RCtx : Type 0 where
+  pub names : List (List ℕ)
+  pub in_loop : Bool
+  pub target : Option Value
+  pub pos : ℕ
+  pub count : ℕ
+
+abbrev pub with_locals : List (Option Value) → RState → RState
+with_locals ls s = record { locals = ls; process = RState.process s }
+
+abbrev pub with_process : Process → RState → RState
+with_process p s = record { locals = RState.locals s; process = p }
+
+abbrev pub flow_of : Outcome → Flow
+flow_of (ok v) = value v
+flow_of (thrown y) = threw y
+
+-- A builtin applied, as `eval_ir`'s `invoke`: what it prints, as a write, whether or not it throws.
+abbrev pub invoke_r : List ℕ → List Value → RState → Flow × RState
+invoke_r n vs s = (flow_of (b.call_full n vs), with_process (printed (b.printed n vs) (RState.process s)) s)
+
+-- ---- The forms, given `go`, which runs a part
+
+-- Each in order, while each has a value: the values, or how one ended.
+pub data Vals : Type 0 where
+  got : List Value → Vals
+  stopped : Flow → Vals
+
+abbrev pub cons_vals : Value → Vals → Vals
+cons_vals v (got vs) = got (v ∷ vs)
+cons_vals v (stopped x) = stopped x
+
+abbrev pub values_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Vals × RState
+values_r go c [] s = (got [], s)
+values_r go c (x ∷ xs) s = let r = go c x s in elim r.0 [
+  | value v ↦ let rs = values_r go c xs r.1 in (cons_vals v rs.0, rs.1)
+  | other ↦ (stopped other, r.1)
+]
+
+-- Statements in order: the last one's value, `nothing` for none.
+abbrev pub seq_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+seq_r go c [] s = (value nothing, s)
+seq_r go c (x ∷ []) s = go c x s
+seq_r go c (x ∷ y ∷ zs) s = let r = go c x s in elim r.0 [ | value v ↦ seq_r go c (y ∷ zs) r.1 | other ↦ (other, r.1) ]
+
+-- A builtin of the values, once they all have one.
+abbrev pub call_vals : List ℕ → Vals × RState → Flow × RState
+call_vals n (got vs, s) = invoke_r n vs s
+call_vals n (stopped x, s) = (x, s)
+
+-- `f(args...)` of a builtin by its name. With keyword values: not yet.
+abbrev pub call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+call_r go c (global f ∷ args) s = cond (has_kw (classify args)) (threw unsupported, s)
+  (call_vals f (values_r go c (pos_of (classify args)) s))
+call_r go c other s = (threw unsupported, s)
+
+-- `(a, b, ...)`: `Core.tuple` of the values; with an assignment among them, unsupported.
+abbrev pub tuple_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+tuple_r go c args s = cond (has_assign args) (threw unsupported, s) (call_vals (bytes "tuple") (values_r go c args s))
+
+-- The context of index `k` of `m` into the value `t`.
+abbrev pub at_index_r : RCtx → Value → ℕ → ℕ → RCtx
+at_index_r c t k m = record { names = RCtx.names c; in_loop = RCtx.in_loop c; target = some t; pos = k; count = m }
+
+abbrev pub indices_r : (RCtx → Res → RState → Flow × RState) → RCtx → Value → ℕ → ℕ → List Res → RState → Vals × RState
+indices_r go c t k m [] s = (got [], s)
+indices_r go c t k m (i ∷ is) s = let r = go (at_index_r c t k m) i s in elim r.0 [
+  | value v ↦ let rs = indices_r go c t (k + 1) m is r.1 in (cons_vals v rs.0, rs.1)
+  | other ↦ (stopped other, r.1)
+]
+
+-- `x[i, ...]`: `x` once, then the indices, then `getindex`.
+abbrev pub ref_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+ref_r go c [] s = invoke_r (bytes "getindex") [] s
+ref_r go c (x ∷ is) s = let r = go c x s in elim r.0 [
+  | value t ↦ call_vals (bytes "getindex") (cons_vals t (indices_r go c t 1 (length is) is r.1).0, (indices_r go c t 1 (length is) is r.1).1)
+  | other ↦ (other, r.1)
+]
+
+-- `end` (`lastindex`) or `begin` (`firstindex`) of `t`: alone for one index, in its dimension for several.
+abbrev pub index_end_r : List ℕ → Value → RCtx → RState → Flow × RState
+index_end_r f t c s = cond (eqb (RCtx.count c) 1) (invoke_r f (t ∷ []) s) (invoke_r f (t ∷ int (RCtx.pos c) ∷ []) s)
+
+-- A global's value; `end` and `begin` inside an index are the indexed value's ends.
+abbrev pub global_r : List ℕ → RCtx → RState → Flow × RState
+global_r x c s = elim (RCtx.target c) [
+  | some t ↦ cond (same x (bytes "end")) (index_end_r (bytes "lastindex") t c s)
+      (cond (same x (bytes "begin")) (index_end_r (bytes "firstindex") t c s) (flow_of (read_global x (RState.process s)), s))
+  | none ↦ (flow_of (read_global x (RState.process s)), s)
+]
+
+-- A branch on a value: a `Bool` decides; any other is a `TypeError`.
+abbrev pub decide_r : Value → (RState → Flow × RState) → (RState → Flow × RState) → RState → Flow × RState
+decide_r (bool t) on_true on_false s = cond t (on_true s) (on_false s)
+decide_r other on_true on_false s = (threw (type_error other), s)
+
+-- After a part: its value goes on to `k`; anything else ends the node.
+abbrev pub then_r : Flow × RState → (Value → RState → Flow × RState) → Flow × RState
+then_r (value v, s) k = k v s
+then_r (other, s) k = (other, s)
+
+-- `x && y`, and `x || y`.
+abbrev pub and_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+and_r go c (x ∷ y ∷ []) s = then_r (go c x s) (λ v. decide_r v (go c y) (λ s2. (value (bool false), s2)))
+and_r go c other s = (threw unsupported, s)
+
+abbrev pub or_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+or_r go c (x ∷ y ∷ []) s = then_r (go c x s) (λ v. decide_r v (λ s2. (value (bool true), s2)) (go c y))
+or_r go c other s = (threw unsupported, s)
+
+-- `x op y`, where `op` is a builtin's name.
+abbrev pub op_r : Res → Value → Value → RState → Flow × RState
+op_r (global f) x y s = invoke_r f (x ∷ y ∷ []) s
+op_r other x y s = (threw unsupported, s)
+
+-- A chain's later links, after the comparison `t` of a link whose right operand was `prev`: while each
+-- holds, the next operand and comparison; the last comparison's value.
+abbrev pub links_r : (RCtx → Res → RState → Flow × RState) → RCtx → Value → Value → List Res → RState → Flow × RState
+links_r go c prev t [] s = (value t, s)
+links_r go c prev t (op ∷ z ∷ rest) s =
+  decide_r t (λ s1. then_r (go c z s1) (λ w s2. then_r (op_r op prev w s2) (λ t2 s3. links_r go c w t2 rest s3)))
+    (λ s1. (value (bool false), s1)) s
+links_r go c prev t other s = decide_r t (λ s1. (threw unsupported, s1)) (λ s1. (value (bool false), s1)) s
+
+-- `a < b <= c`: the operands left to right, each comparison after its right operand.
+abbrev pub chain_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+chain_r go c (a ∷ op ∷ y ∷ rest) s =
+  then_r (go c a s) (λ x s1. then_r (go c y s1) (λ w s2. then_r (op_r op x w s2) (λ t s3. links_r go c w t rest s3)))
+chain_r go c other s = (threw unsupported, s)
+
+-- `if` (and `elseif`): the branch's value, or `nothing` with no `else`.
+abbrev pub if_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+if_r go c (k ∷ t ∷ []) s = then_r (go c k s) (λ v. decide_r v (go c t) (λ s2. (value nothing, s2)))
+if_r go c (k ∷ t ∷ x ∷ rest) s = then_r (go c k s) (λ v. decide_r v (go c t) (go c x))
+if_r go c other s = (threw unsupported, s)
+
+-- `break` and `continue`, outside a loop unsupported; `return x`.
+abbrev pub jump_r : Flow → RCtx → RState → Flow × RState
+jump_r j c s = cond (RCtx.in_loop c) (j, s) (threw unsupported, s)
+
+abbrev pub return_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+return_r go c [] s = (returned nothing, s)
+return_r go c (x ∷ xs) s = then_r (go c x s) (λ v s1. (returned v, s1))
+
+-- The context inside a loop.
+abbrev pub in_loop_r : RCtx → RCtx
+in_loop_r c = record { names = RCtx.names c; in_loop = true; target = RCtx.target c; pos = RCtx.pos c; count = RCtx.count c }
+
+-- `while`, with fuel for its iterations: the condition, then the body, until the condition is false or
+-- the body breaks; `nothing`.
+abbrev pub while_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Res → Res → RState → Flow × RState
+while_r zero go c k body s = (starved, s)
+while_r (suc f) go c k body s = then_r (go c k s) (λ v. decide_r v
+  (λ s1. let r = go (in_loop_r c) body s1 in elim r.0 [
+      | value w ↦ while_r f go c k body r.1
+      | continued ↦ while_r f go c k body r.1
+      | broke ↦ (value nothing, r.1)
+      | other ↦ (other, r.1)
+    ])
+  (λ s1. (value nothing, s1)))
+
+-- An inner node, by its head; `while` takes the fuel left.
+abbrev pub node_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Head → List Res → RState → Flow × RState
+node_r f go c h args s =
+  cond (same_head h Call) (call_r go c args s) (
+  cond (same_head h Block || same_head h Toplevel) (seq_r go c args s) (
+  cond (same_head h (HeadToken AmpAmp)) (and_r go c args s) (
+  cond (same_head h (HeadToken BarBar)) (or_r go c args s) (
+  cond (same_head h Comparison) (chain_r go c args s) (
+  cond (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) (if_r go c args s) (
+  cond (same_head h (HeadToken KwWhile)) (elim args [
+      | [] ↦ (threw unsupported, s)
+      | k ∷ rest ↦ elim rest [ | [] ↦ (threw unsupported, s) | body ∷ more ↦ elim more [
+          | [] ↦ while_r f go c k body s
+          | _ ∷ _ ↦ (threw unsupported, s) ] ] ]) (
+  cond (same_head h (HeadToken KwBreak)) (jump_r broke c s) (
+  cond (same_head h (HeadToken KwContinue)) (jump_r continued c s) (
+  cond (same_head h (HeadToken KwReturn)) (return_r go c args s) (
+  cond (same_head h Tuple) (tuple_r go c args s) (
+  cond (same_head h Ref) (ref_r go c args s) (threw unsupported, s))))))))))))
+
+-- Locals made undefined, as a block is entered.
+abbrev pub undefine : List ℕ → RState → RState
+undefine [] s = s
+undefine (k ∷ ks) s = undefine ks (with_locals (set (RState.locals s) k none) s)
+
+abbrev pub set_local : ℕ → Value → RState → RState
+set_local k v s = with_locals (set (RState.locals s) k (some v)) s
+
+-- A global assigned, if its kind allows it.
+abbrev pub store_global : List ℕ → Value → RState → Flow × RState
+store_global x v s = cond (assignable (find x (Process.globals (RState.process s))))
+  (value v, with_process (set_globals (assign x v (Process.globals (RState.process s))) (RState.process s)) s)
+  (threw unsupported, s)
+
+-- ---- reval
+
+abbrev pub reval : ℕ → RCtx → Res → RState → Flow × RState
+reval zero c r s = (starved, s)
+reval (suc f) c (r_lit l) s = (elim (e.lit_value l) [ | ok v ↦ value v | thrown y ↦ threw unsupported ], s)
+reval (suc f) c (slot k) s = (elim (get_or (RState.locals s) k none) [
+    | some v ↦ value v
+    | none ↦ threw (undef_var_error (get_or (RCtx.names c) k []))
+  ], s)
+reval (suc f) c (global x) s = global_r x c s
+reval (suc f) c (set_slot k v) s = then_r (reval f c v s) (λ w s1. (value w, set_local k w s1))
+reval (suc f) c (set_global x v) s = then_r (reval f c v s) (λ w s1. store_global x w s1)
+reval (suc f) c (block ids body) s = reval f c body (undefine ids s)
+reval (suc f) c (init k v (block ids body)) s = then_r (reval f c v s) (λ w s1. reval f c body (set_local k w (undefine ids s1)))
+reval (suc f) c (init k v body) s = then_r (reval f c v s) (λ w s1. reval f c body (set_local k w s1))
+reval (suc f) c (r_seq x y) s = then_r (reval f c x s) (λ w s1. reval f c y s1)
+reval (suc f) c void s = (value nothing, s)
+reval (suc f) c (r_head h) s = node_r f (reval f) c h [] s
+reval (suc f) c (r_app g a) s = elim (rspine (r_app g a)).0 [
+    | r_head h ↦ node_r f (reval f) c h (rspine (r_app g a)).1 s
+    | other ↦ (threw unsupported, s)
+  ]
+reval (suc f) c other s = (threw unsupported, s)

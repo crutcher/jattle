@@ -109,6 +109,20 @@ as Julia's (`loop_for`'s `later`). Differences from Julia 1.14's statements,
 kept until the values exist (#368): the callee is `Base`'s name where Julia reads `Main.:+` and calls
 it (M7), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
 
+## Resolved code as a tree (`specs/Reval.antt`, #336)
+
+`reval` runs resolved code (`Res`) as a tree: the semantics that `lower`'s code refines, against which #336's
+refinement theorem is proved one pass at a time. Linearizing is proved against `reval`, and the front
+passes relate `reval` to the tree evaluator. It makes each of `lower`'s choices, in its order:
+- arguments are evaluated left to right;
+- `&&`, `||`, chains and `if` decide on a `Bool`, and any other value is a `TypeError`;
+- `end` and `begin` in an index are the indexed value's `lastindex` and `firstindex`;
+- what `lower` leaves `unreachable` throws `Unsupported`.
+
+A node ends as a `Flow`: a value, an exception, `break`, `continue`, `return`, or out of fuel. Keyword
+calls, `for` and destructuring aren't in it yet. So far the spec is only type-checked; the node proofs
+check it against `lower`'s code, one construct at a time.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
