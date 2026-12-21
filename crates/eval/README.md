@@ -100,6 +100,8 @@ the conformance run (#292) will use it.
   refused (the last element out of range, `length(nothing)` as 0, tuples of different lengths
   `==`, a number's index past 1 throwing `TypeError`, `tuple` dropping arguments, and a false lemma
   on two-element lists). `src/builtins_tests.rt` checks each against Julia 1.14's answers.
+- **`Core` callees** (#378): `eval_ir` takes a global of `Core` as a builtin's name too, as it does
+  `Base`'s, so lowering's `Core.tuple` is the `tuple` builtin.
 - **Printing tuples** (#378): `print_value` writes a tuple as Julia does, `()`, `(1,)` or
   `(1, 2.0)`, recursing on its elements by `base`'s `size` (`proofs/Tuples.antt`: `elems-next`, one
   more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two

@@ -592,8 +592,10 @@ def gen_m5_run_program(c):
     """M5 programs that end, to run (#335): M5's statements over Int64, Bool and `nothing`. `if`/`elseif`/`else`,
     `?:`, `while`, `let`, `begin`, `local`, `global`, compound assignment, `break` and `continue` (in loops
     only), `print` and `println`. Each `while` counts on a counter of its own (`k1`, `k2`, `k3` by depth, set
-    to 0 just before it), so that it runs at most three times. Not yet: `for` (#373), keyword arguments,
-    `^`, and literals no `Int64` holds."""
+    to 0 just before it), so that it runs at most three times. Tuples (#378) are held only in `tt`, which
+    no other expression names, with scalar elements, and meet only indexing, `length`, `==`, `===` and
+    printing (nested there): Julia orders tuples with `<`, which M5 doesn't. Not yet: `for` (#373),
+    keyword arguments (#379), `^`, and literals no `Int64` holds."""
     name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
     ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
 
@@ -611,6 +613,8 @@ def gen_m5_run_program(c):
             return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
         if k == 6:
             return b"(" + test(depth - 1) + b" ? " + expr(depth - 1) + b" : " + expr(depth - 1) + b")"
+        if k == 7 and c.draw(3) == 0:
+            return tuple_expr(depth - 1)
         return b"(" + name() + b" = " + expr(depth - 1) + b")"
 
     def test(depth):
@@ -635,11 +639,40 @@ def gen_m5_run_program(c):
                 return b"begin " + a[1:-1] + b" end" if at == len(a) - 1 else a
         return a
 
+    def tuple_lit(depth):
+        # `(a,)` for one element; an element that is an assignment is in `begin … end`, since in a
+        # tuple's parentheses it would be a named tuple's.
+        items = [argument(c.draw(max(depth, 0))) for _ in range(c.draw(3))]
+        if len(items) == 1:
+            return b"(" + items[0] + b",)"
+        return b"(" + b", ".join(items) + b")"
+
+    def tuple_expr(depth):
+        k = c.draw(4)
+        if k == 0:
+            return b"tt[" + [b"0", b"1", b"2", b"3", b"-1", b"true", b"false", b"i"][c.draw(7)] + b"]"
+        if k == 1:
+            return b"length(" + [b"tt", tuple_lit(depth)][c.draw(1)] + b")"
+        if k == 2:
+            return b"(tt " + [b"==", b"!=", b"==="][c.draw(2)] + b" " + tuple_lit(depth) + b")"
+        if k == 3:
+            return tuple_lit(depth) + b"[" + [b"1", b"2", b"true"][c.draw(2)] + b"]"
+        return b"length(" + argument(depth) + b")"
+
     def block(depth, loop):
         sep = [b"; ", b"\n"][c.draw(1)]
         return sep.join(stmt(depth, loop) for _ in range(c.draw(3)))
 
     def stmt(depth, loop):
+        if c.draw(5) == 0:
+            # Tuples: `tt` set, printed (nested too), or read.
+            k = c.draw(2)
+            if k == 0:
+                return b"tt = " + tuple_lit(1)
+            if k == 1:
+                inner = [b"tt", tuple_lit(1), b"(" + tuple_lit(0) + b", tt)"][c.draw(2)]
+                return [b"print(", b"println("][c.draw(1)] + inner + b")"
+            return tuple_expr(1)
         k = c.draw(11) if depth > 0 else c.draw(3)
         if k == 0:
             return name() + b" = " + expr(c.draw(2))
@@ -679,7 +712,7 @@ def gen_m5_run_program(c):
         return name() + b" = " + expr(c.draw(2))
 
     # Most programs set the names first, so that fewer stop at an UndefVarError.
-    first = [] if c.draw(3) == 0 else [b"x = 1; y = 2; i = 0; zz = true"]
+    first = [] if c.draw(3) == 0 else [b"x = 1; y = 2; i = 0; zz = true; tt = (1, 2.5, nothing)"]
     sep = [b"; ", b"\n"][c.draw(1)]
     return int.from_bytes(sep.join(first + [stmt(3, False) for _ in range(1 + c.draw(3))]), "big")
 

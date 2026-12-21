@@ -22,10 +22,11 @@ from std.Option use Option, some, none
 from RattleGenerated.Prelude use min
 from Rattle.base.specs use Value, bool, nothing, ok, thrown
 from Rattle.ast.specs use Lit
-from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref
+from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn
 from Rattle.syntax.specs.Classes use same_head
-from Rattle.ir.specs use main, base
+from Rattle.ir.specs use main, base, core
 from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
     l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear
@@ -133,6 +134,26 @@ seq_node go c (x ∷ y ∷ zs) b = seq_node go c (y ∷ zs) (go c x b).1
 abbrev pub call_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
 call_node go c (global f ∷ args) b = let r = values go c args b in emit (l_call (l_global base f ∷ r.0)) r.1
 call_node go c other b = unsupported b
+
+-- Whether an assignment is among a tuple's elements: Julia's named tuple, or a syntax error.
+abbrev pub is_assign : Res → Bool
+is_assign (set_slot _ _) = true
+is_assign (set_global _ _) = true
+is_assign other = false
+
+abbrev pub has_assign : List Res → Bool
+has_assign [] = false
+has_assign (r ∷ rs) = is_assign r || has_assign rs
+
+-- `(a, b, ...)`: `Core.tuple` of the values (#378). With an assignment among them it would be a named
+-- tuple, which M5 doesn't have: unsupported.
+abbrev pub tuple_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+tuple_node go c args b = cond (has_assign args) (unsupported b)
+  (let r = values go c args b in emit (l_call (l_global core (bytes "tuple") ∷ r.0)) r.1)
+
+-- `t[i]`: `Base.getindex` of the values.
+abbrev pub ref_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+ref_node go c args b = let r = values go c args b in emit (l_call (l_global base (bytes "getindex") ∷ r.0)) r.1
 
 -- `x op y`, where `op` is a builtin's name.
 abbrev pub call_op : Res → LOperand → LOperand → Build → LOperand × Build
@@ -244,7 +265,9 @@ node go c h args b =
   cond (same_head h (HeadToken KwWhile)) (while_node go c args b) (
   cond (same_head h (HeadToken KwBreak)) (jump_node false c b) (
   cond (same_head h (HeadToken KwContinue)) (jump_node true c b) (
-  cond (same_head h (HeadToken KwReturn)) (return_node go c args b) (unsupported b))))))))))
+  cond (same_head h (HeadToken KwReturn)) (return_node go c args b) (
+  cond (same_head h Tuple) (tuple_node go c args b) (
+  cond (same_head h Ref) (ref_node go c args b) (unsupported b))))))))))))
 
 -- An application by its spine: a node if its bottom is a head.
 abbrev pub app_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Res × List Res → Build → LOperand × Build

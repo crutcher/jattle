@@ -5,6 +5,7 @@ show_value(x::Int64) = "i" * string(reinterpret(UInt64, x), base = 16)
 show_value(x::Bool) = string(x)
 show_value(::Nothing) = "nothing"
 show_value(x::Float64) = "f" * string(reinterpret(UInt64, x), base = 16)
+show_value(x::Tuple) = "t" * bytes2hex(codeunits(sprint(print, x)))
 show_value(x) = "Unsupported"
 
 text_of(t) = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
@@ -25,6 +26,7 @@ function run(t)
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError :
         e isa UndefVarError ? :UndefVarError : e isa TypeError ? :TypeError :
         e isa StackOverflowError ? :StackOverflowError : e isa InexactError ? :InexactError :
+        e isa BoundsError ? :BoundsError :
         e isa ArgumentError ? :Unsupported : rethrow()
     end
     printed = take!(io)
