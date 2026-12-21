@@ -28,7 +28,9 @@ The conversion is a stack machine over the postorder: each subtree leaves an ent
 none for trivia, and its size in green nodes), and an inner node takes the entries its `descendants`
 cover. The rules for M4: an infix call puts its operator first; parentheses give what they hold; a
 number's leaf may start with its sign, which JuliaSyntax glues on (`-1`); hex, octal and binary
-integers are literals with their base; `true` and `false` are `Bool` literals; a `TOMBSTONE` node
+integers are literals with their base; `true` and `false` are `Bool` literals; a name that
+an identifier's normalization could change (NFC, or Julia's fold: `lexer`'s `stable_text`, #73) is an
+`Error` node, which no evaluator runs, so Jattle refuses it rather than compare it as bytes; a `TOMBSTONE` node
 isn't in the tree, and its children belong to its parent, as in `(a; b)`; in a call written `f(...)`
 (the PREFIX_CALL flag), an `=` argument after the callee is a keyword argument, `(kw x v)`, in
 parentheses too (#307; `kw` is an `Expr` of its own, as no green node is one), and a trailing
