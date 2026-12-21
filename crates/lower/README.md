@@ -16,7 +16,8 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   reached, lowered, numbered and run by `eval_ir` (`run_one`), in the process the statements before
   it left. It ends (`Ended`) with the last value or the exception (recorded as `uncaught`), at a
   lowering error (`LoweringError(e)`, with scope resolution's `Error`, for its text, #418; `lower_stmt`
-  gives the `CodeInfo` or the error), or out of fuel.
+  gives the `CodeInfo` or the error), or out of fuel. A statement's lowering warnings are `log` events
+  in the trace, before it runs (`stmt_warns`, `logs_of`, #367), as Julia logs them when it lowers it.
 
 **Use it when** you need a program's meaning past its syntax: what declares and assigns which
 names, where scope blocks are, and the code that runs it.
@@ -60,7 +61,7 @@ declares and assigns directly (`direct`; a nested block's are its own):
   `if` and `begin`, not nested scopes), as Julia 1.14 reports it (`first_assign`: the `=`'s span, or a
   destructuring's, #360). `Core`'s
   `assign` and `destructure` carry the span, from the `=` (or `op=`) node's head; the test
-  `warnings_carry_the_first_assignment` checks #360's nested-`for` probe.
+  `warnings_carry_the_first_assignment` checks six programs against the places Julia 1.14 reports.
 
 A name read is its innermost binding, or a global. Binding ids are the order the locals were made.
 A destructuring's names are assigned names of its block, in order, as an assignment's is; its

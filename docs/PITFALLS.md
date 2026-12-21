@@ -193,3 +193,9 @@ belongs to.
   The presubmit's guard reports it ("there are changes that aren't committed"), and the presubmit
   then passed on the working tree, not on the commit. Run `git add -A` between the reset and the
   commit, and check `git status --short` is empty before pushing (#437).
+- **A probe written down is not a probe run.** #360's decision recorded that Julia's scope warning
+  points at the first assignment anywhere in the scope; #484 built on it, with a test fixing that
+  place. Probing Julia 1.14 again for the rendering (#367) showed the opposite: the first assignment
+  in the block's own body, not in nested scopes (#486). Before building on a recorded Julia behaviour,
+  rerun the probe against the reference Julia, and keep each probe's program in the test that relies
+  on it.

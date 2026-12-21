@@ -2,17 +2,18 @@
 //! desugared, resolved with the globals that exist, lowered, numbered, and run by `eval_ir` in the
 //! process the statements before it left.
 
-use ast::{fold, spine, Expr};
+use ast::{fold, spine, Expr, Span};
 use base::values::{Outcome, Value};
 use core::marker::Model;
 use eval::eval_ir::{eval_ir, Run};
-use eval::process::{start, BindingKind, Event, Global, Process};
+use eval::process::{start, BindingKind, Event, Global, Log, Process};
 use ir::CodeInfo;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
 ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.base.specs use nothing };
 
 /// How a lowered run ends (`rn.Ended`).
@@ -54,13 +55,36 @@ pub fn names(globals: &[Global]) -> Vec<Vec<u8>>
 pub fn lower_stmt(known: &[Vec<u8>], e: Expr) -> Result<CodeInfo, crate::scopes::Error>
     ensures { result ≡ rn.lower_stmt known.now e }
 {
+    let (r, _) = lower_stmt_warns(known, e);
+    r
+}
+
+/// A statement lowered, with its warnings (`rn.lower_stmt`, `rn.stmt_warns`): one resolution for both.
+pub fn lower_stmt_warns(known: &[Vec<u8>], e: Expr) -> (Result<CodeInfo, crate::scopes::Error>, Vec<(Vec<u8>, Option<Span>)>)
+    ensures { result.0 ≡ rn.lower_stmt known.now e }
+    ensures warns { result.1 ≡ rn.stmt_warns known.now e }
+{
     let (r, st) = crate::scopes::resolve(known, crate::desugar(e));
-    let crate::scopes::State { names, warns: _, err } = st;
+    let crate::scopes::State { names, warns, err } = st;
     if let Some(x) = err {
-        return Err(x);
+        return (Err(x), warns);
     }
     let lin = crate::linearize::lower(&names, r);
-    Ok(ir::linear::renumber(&lin))
+    (Ok(ir::linear::renumber(&lin)), warns)
+}
+
+/// The warnings appended as log events, in order (`pr.emit_all` of `rn.logs_of`, #367).
+fn emit_logs(warns: Vec<(Vec<u8>, Option<Span>)>, p: &mut Process)
+    ensures { p.new ≡ pr.emit_all (rn.logs_of warns) p.old }
+{
+    for w in warns {
+        let (x, at) = w;
+        let k = match at {
+            Some(sp) => Some(sp.start as u64),
+            None => None,
+        };
+        p.trace.push(Event::Log(Log::SoftScope(x, k)));
+    }
 }
 
 /// One statement's run (`rn.Step`).
@@ -83,11 +107,14 @@ pub fn run_one(fuel: u64, e: Expr, p: Process) -> Step
     ensures { result ≡ rn.run_one fuel e p }
 {
     let known = names(&p.globals);
-    let ci = match lower_stmt(&known, e) {
+    let (res, warns) = lower_stmt_warns(&known, e);
+    let ci = match res {
         Ok(ci) => ci,
         Err(x) => return Step::Stop(Ended::LoweringError(x), p),
     };
-    let (r, after) = eval_ir(fuel, &ci, p);
+    let mut p1 = p;
+    emit_logs(warns, &mut p1);
+    let (r, after) = eval_ir(fuel, &ci, p1);
     match r {
         Run::OutOfFuel => Step::Stop(Ended::RanOut, after),
         Run::Finished(Outcome::Thrown(y)) => {
