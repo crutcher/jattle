@@ -14,7 +14,10 @@ from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base, slot
 from Rattle.ir.specs.Linear use l_slot
 from Rattle.ir.specs.Linear use l_temp, l_assign, l_to_slot, l_rhs_atom, l_newvar
-from Rattle.ir.specs use newvar
+from Rattle.ir.specs use newvar, gotoifnot, goto
+from Rattle.ir.specs.Linear use l_gotoifnot, l_goto, label
+from Rattle.ir.specs.Lemmas.Renumber use numbered-labels
+from Rattle.base.specs use bool, type_error
 from Rattle.ir.specs use assign, to_slot, rhs_atom, to_global
 from Rattle.ir.specs.Linear use l_to_global
 from Rattle.eval.specs.Process use Process, find, assignable, set_globals
@@ -204,7 +207,7 @@ literal-node n f c rc l b post lin m s is same =
 
 -- A build that only appended to another's items.
 abbrev pub Extends : lw.Build → lw.Build → Type 0
-Extends b b' = (seg : List Item) × (lw.Build.items b' ≡ lw.Build.items b ++ seg)
+Extends b b' = (seg : List Item) × (lw.Build.items b' ≡ lw.Build.items b ++ seg) × (lw.Build.labels b ≤ lw.Build.labels b')
 
 -- A node's lemma, for every build and state: `cmp` only appends, and the code it emits, walked, does
 -- what `reval` does with the node.
@@ -250,7 +253,7 @@ pub values-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → (args : List Res) �
          → VSim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.values (lw.cmp n) c args b).1) + 1)
              (lw.values (lw.cmp n) c args b).0 m (rv.values_r (rv.reval f) rc args s).0 (rv.values_r (rv.reval f) rc args s).1)
 values-sim n f c rc [] ih b =
-  (([], grind (append-nil)), λ post lin m s is h same room. (0, m, refl, tt, same, λ t lt. refl, refl))
+  (([], grind (append-nil), grind), λ post lin m s is h same room. (0, m, refl, tt, same, λ t lt. refl, refl))
 values-sim n f c rc (x ∷ xs) ih b =
   let r = lw.cmp n c x b in
   let rs = lw.values (lw.cmp n) c xs r.1 in
@@ -258,7 +261,7 @@ values-sim n f c rc (x ∷ xs) ih b =
   let tail = values-sim n f c rc xs ih.1 r.1 in
   let ext1 = head.0 in
   let ext2 = tail.0 in
-  let ext : Extends b (lw.values (lw.cmp n) c (x ∷ xs) b).1 = (ext1.0 ++ ext2.0, grind (ext1.1, ext2.1, append_assoc)) in
+  let ext : Extends b (lw.values (lw.cmp n) c (x ∷ xs) b).1 = (ext1.0 ++ ext2.0, grind (ext1.1, ext2.1, append_assoc), grind (ext1.2, ext2.2)) in
   (ext, λ post lin m s is h same room.
     let is1 : Linear.items lin ≡ lw.Build.items r.1 ++ (ext2.0 ++ post) = grind (is, ext2.1, append_assoc) in
     let room1 : count (lw.Build.items r.1) ≤ length (Frame.values (Machine.frame m)) =
@@ -361,7 +364,7 @@ call-sim n f c rc fname args nokw each b =
   let cn : lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b ≡ em = grind (nokw) in
   let vsim = values-sim n f c rc ps each b in
   let items-em : lw.Build.items em.1 ≡ lw.Build.items vr.1 ++ (item (lw.Build.temps vr.1) callst ∷ []) = refl in
-  let ext : Extends b em.1 = (vsim.0.0 ++ (item (lw.Build.temps vr.1) callst ∷ []), grind (items-em, vsim.0.1, append_assoc)) in
+  let ext : Extends b em.1 = (vsim.0.0 ++ (item (lw.Build.temps vr.1) callst ∷ []), grind (items-em, vsim.0.1, append_assoc), grind (vsim.0.2)) in
   (grind (cn, ext), λ post lin m s is h same room.
     let t = lw.Build.temps vr.1 in
     let xs = lw.Build.items vr.1 in
@@ -513,7 +516,7 @@ set-slot-node n f c rc k v small ih = λ b.
   let ec : lw.cmp (suc n) c (sc.set_slot k v) b ≡ (r.0, lw.emit_ asg r.1) = grind (sat) in
   let child = ih b in
   let items-e : lw.Build.items (lw.emit_ asg r.1) ≡ lw.Build.items r.1 ++ (item (lw.Build.temps r.1) asg ∷ []) = refl in
-  let ext : Extends b (lw.emit_ asg r.1) = (child.0.0 ++ (item (lw.Build.temps r.1) asg ∷ []), grind (items-e, child.0.1, append_assoc)) in
+  let ext : Extends b (lw.emit_ asg r.1) = (child.0.0 ++ (item (lw.Build.temps r.1) asg ∷ []), grind (items-e, child.0.1, append_assoc), grind (child.0.2)) in
   (grind (ext, ec), λ post lin m s is h agree room.
     let xs = lw.Build.items r.1 in
     let t = lw.Build.temps r.1 in
@@ -580,7 +583,7 @@ set-global-node n f c rc x v ih = λ b.
   let ec : lw.cmp (suc n) c (sc.set_global x v) b ≡ (r.0, lw.emit_ asg r.1) = refl in
   let child = ih b in
   let items-e : lw.Build.items (lw.emit_ asg r.1) ≡ lw.Build.items r.1 ++ (item (lw.Build.temps r.1) asg ∷ []) = refl in
-  let ext : Extends b (lw.emit_ asg r.1) = (child.0.0 ++ (item (lw.Build.temps r.1) asg ∷ []), grind (items-e, child.0.1, append_assoc)) in
+  let ext : Extends b (lw.emit_ asg r.1) = (child.0.0 ++ (item (lw.Build.temps r.1) asg ∷ []), grind (items-e, child.0.1, append_assoc), grind (child.0.2)) in
   (ext, λ post lin m s is h agree room.
     let xs = lw.Build.items r.1 in
     let t = lw.Build.temps r.1 in
@@ -636,7 +639,7 @@ seq-node n f c rc x y ihx ihy = λ b.
   let ec : lw.cmp (suc n) c (sc.r_seq x y) b ≡ ry = refl in
   let cx = ihx b in
   let cy = ihy rx.1 in
-  let ext : Extends b ry.1 = (cx.0.0 ++ cy.0.0, grind (cx.0.1, cy.0.1, append_assoc)) in
+  let ext : Extends b ry.1 = (cx.0.0 ++ cy.0.0, grind (cx.0.1, cy.0.1, append_assoc), grind (cx.0.2, cy.0.2)) in
   (ext, λ post lin m s is h agree room.
     let shape-x : Linear.items lin ≡ lw.Build.items rx.1 ++ (cy.0.0 ++ post) = grind (is, cy.0.1, append_assoc) in
     let room-x : count (lw.Build.items rx.1) ≤ length (Frame.values (Machine.frame m)) =
@@ -693,11 +696,11 @@ newvar-walks lin xs ys t k m is =
 
 -- `newvars` only appends.
 pub newvars-extends : (ids : List ℕ) (b : lw.Build) → Extends b (lw.newvars ids b)
-newvars-extends [] b = ([], grind (append-nil))
+newvars-extends [] b = ([], grind (append-nil), grind)
 newvars-extends (k ∷ ks) b =
   let b1 = lw.emit_ (l_newvar (lw.sat_add k 1)) b in
   let r = newvars-extends ks b1 in
-  ((item (lw.Build.temps b) (l_newvar (lw.sat_add k 1)) ∷ []) ++ r.0, grind (r.1, append_assoc))
+  ((item (lw.Build.temps b) (l_newvar (lw.sat_add k 1)) ∷ []) ++ r.0, grind (r.1, append_assoc), grind (r.2))
 
 -- A block's locals made undefined: its `newvar`s, walked, do what `reval`'s `undefine` does.
 pub newvars-sim : (lin : Linear) (ids : List ℕ) (b : lw.Build) (post : List Item) (m : Machine) (s : rv.RState) → AllSmall ids
@@ -736,7 +739,7 @@ block-node n f c rc ids body small ih = λ b.
   let rb = lw.cmp n c body bn in
   let nx = newvars-extends ids b in
   let cb = ih bn in
-  (( nx.0 ++ cb.0.0, grind (nx.1, cb.0.1, append_assoc)), λ post lin m s is h agree room.
+  (( nx.0 ++ cb.0.0, grind (nx.1, cb.0.1, append_assoc), grind (nx.2, cb.0.2)), λ post lin m s is h agree room.
     let nv = newvars-sim lin ids b (cb.0.0 ++ post) m s small (grind (is, cb.0.1, append_assoc)) agree in
     let m1 = nv.0 in
     let s1 = rv.undefine ids s in
@@ -804,7 +807,7 @@ init-plain-node n f c rc k v body small nb ihv ihb = λ b.
   let cb = ihb ba in
   let item-a = item (lw.Build.temps rv1.1) asg in
   let items-a : lw.Build.items ba ≡ lw.Build.items rv1.1 ++ (item-a ∷ []) = refl in
-  let ext : Extends b rb.1 = (cv.0.0 ++ ((item-a ∷ []) ++ cb.0.0), grind (cv.0.1, cb.0.1, items-a, append_assoc)) in
+  let ext : Extends b rb.1 = (cv.0.0 ++ ((item-a ∷ []) ++ cb.0.0), grind (cv.0.1, cb.0.1, items-a, append_assoc), grind (cv.0.2, cb.0.2)) in
   (grind (ec, ext), λ post lin m s is h agree room.
     let xs = lw.Build.items rv1.1 in
     let t = lw.Build.temps rv1.1 in
@@ -887,7 +890,7 @@ init-block-node n f c rc k v ids inner small smalls ihv ihi = λ b.
   let cb = ihi ba in
   let item-a = item (lw.Build.temps bn) asg in
   let items-a : lw.Build.items ba ≡ lw.Build.items bn ++ (item-a ∷ []) = refl in
-  let ext : Extends b rb.1 = (cv.0.0 ++ (nx.0 ++ ((item-a ∷ []) ++ cb.0.0)), grind (cv.0.1, nx.1, cb.0.1, items-a, append_assoc)) in
+  let ext : Extends b rb.1 = (cv.0.0 ++ (nx.0 ++ ((item-a ∷ []) ++ cb.0.0)), grind (cv.0.1, nx.1, cb.0.1, items-a, append_assoc), grind (cv.0.2, nx.2, cb.0.2)) in
   (grind (ec, ext), λ post lin m s is h agree room.
     let xs = lw.Build.items bn in
     let t = lw.Build.temps bn in
@@ -957,3 +960,42 @@ init-block-node n f c rc k v ids inner small smalls ihv ihi = λ b.
         | rv.starved ↦ λ e sm. tt
       ] refl sv in
     grind (core, ec, er))
+
+-- ---- Branches
+
+-- A conditional branch to label `l`, placed after `pre`, in numbered code, walked: on `true` the next
+-- statement; on `false` the one after the label; on any other value, a `TypeError`.
+pub gotoifnot-walks : (lin : Linear) (xs ys pre post2 : List Item) (t l : ℕ) (cnd : LOperand) (u : Value) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_gotoifnot cnd l) ∷ ys) → Linear.items lin ≡ pre ++ (label l ∷ post2)
+    → numbered lin ≡ true → l < Linear.labels lin
+    → read (renumber lin) (operand (tables lin).0 cnd) m ≡ ok u
+    → walk (renumber lin) 1 (count xs + 1) m
+      ≡ elim u [
+          | bool q ↦ cond q (at (count xs + 2) m) (at (count pre + 1) m)
+          | other ↦ ended (finished (thrown (type_error other))) m
+        ]
+gotoifnot-walks lin xs ys pre post2 t l cnd u m is isl h small reads =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (gotoifnot (operand (tables lin).0 cnd) (get_or (tables lin).1 l 0)) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_gotoifnot cnd l)) in
+  let target : get_or (tables lin).1 l 0 ≡ count pre + 1 = numbered-labels lin pre post2 l isl h small in
+  elim u as (λ x. u ≡ x → walk (renumber lin) 1 (count xs + 1) m ≡ elim x [
+      | bool q ↦ cond q (at (count xs + 2) m) (at (count pre + 1) m)
+      | other ↦ ended (finished (thrown (type_error other))) m
+    ]) [
+    | bool q ↦ λ e. elim q as (λ y. q ≡ y → walk (renumber lin) 1 (count xs + 1) m ≡ cond y (at (count xs + 2) m) (at (count pre + 1) m)) [
+        | true ↦ λ e2. grind (found, reads, e, e2)
+        | false ↦ λ e2. grind (found, target, reads, e, e2)
+      ] refl
+    | other ↦ λ e. grind (found, reads, e)
+  ] refl
+
+-- A jump to label `l`, placed after `pre`, in numbered code, walked: the statement after the label.
+pub goto-walks : (lin : Linear) (xs ys pre post2 : List Item) (t l : ℕ) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_goto l) ∷ ys) → Linear.items lin ≡ pre ++ (label l ∷ post2)
+    → numbered lin ≡ true → l < Linear.labels lin
+    → walk (renumber lin) 1 (count xs + 1) m ≡ at (count pre + 1) m
+goto-walks lin xs ys pre post2 t l m is isl h small =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (goto (get_or (tables lin).1 l 0)) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_goto l)) in
+  let target : get_or (tables lin).1 l 0 ≡ count pre + 1 = numbered-labels lin pre post2 l isl h small in
+  grind (found, target)
