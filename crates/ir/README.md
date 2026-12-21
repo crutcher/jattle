@@ -21,6 +21,17 @@ locals; and atomic operands only. `IRCode` (Phi nodes, basic blocks, types) is a
 | `CodeInfo` | `code`, `slotnames` (arguments first) and `nargs`. |
 | `well_formed(ci)` | Equal to `specs.well_formed`: the arguments among the slots; at least one statement; every slot in range; every jump to a statement; every `SSAValue` of an earlier statement that has a value (a call, an atom or `isdefined`) and dominates the use; every argument (of a call, a branch, a return or an assignment) not a global of `Main`, which may be undefined and so is read by an `atom` statement of its own, as JuliaLowering's `is_valid_ir_argument` requires (#345; so an argument's read throws only for an undefined slot, as in Julia); every call with a callee; and the last statement a terminator (`goto`, `return` or `unreachable`), so control can't run off the end. |
 
+## The labelled form
+
+`linear` holds what lowering emits before its statements are numbered (#335), as JuliaLowering's
+linear IR: `Linear`, a list of `Item`s, each a statement (`LStmt`, `ir`'s with a label as a jump's
+target) with the temporary id that names its value, or a `Label`, which names the next statement.
+Operands (`LOperand`) name an earlier statement's value by its temporary. `renumber(l)` makes
+`CodeInfo`, equal to `specs/Linear.antt`'s `renumber`: `tables` records each temporary's statement
+index and each label's next statement in `Vec`s indexed by id (ids come from counters, `temps` and
+`labels`), and `stmts` rewrites the statements, dropping the labels; so it is linear in the code's
+length.
+
 ## Dominance
 
 Statement *j* dominates statement *i* when every path from the entry (statement 1) to *i* passes
@@ -41,7 +52,9 @@ M10.
 
 - **Proofs:** every function is proved equal to its spec. The checker's loop and the SSA bound
   past the code's end are proved in `proofs/Checks.antt`; dominance's passes, and the early stop, in
-  `proofs/Dominance.antt`; the rest by the tactic. Thirteen planted bugs were refused (three for #345's argument rule): an SSA use of its
+  `proofs/Dominance.antt`; `linear`'s loop of zeros in `proofs/Linear.antt`; the rest by the tactic.
+  Five planted bugs in `linear` were refused: a label's index one short, statements not counted, a
+  `goto` numbered from the temporaries, a temporary left unnumbered, and an extra statement. Thirteen planted bugs were refused (three for #345's argument rule): an SSA use of its
   own statement, a `goto` counted as having a value, a jump to statement 0, the terminator read from
   the first statement, a branch's second edge dropped, a `goto` spread to the next statement, the
   early stop inverted, the wrong mark read, the avoided statement marked; and a false `fixed`.
@@ -49,7 +62,8 @@ M10.
   accepted, a branch and a loop among it, and ten ways to be out of range; and dominance: a value
   used where branches join, or after a loop that defines it, is refused, and on its own branch, or
   before the loop, accepted; and a `Main` global read by its own statement accepted, but refused as an
-  argument, a return value, a condition or an assigned value.
+  argument, a return value, a condition or an assigned value. And `renumber`: a labelled branch with
+  its temporaries out of order is numbered as written by hand, and is well formed.
 - **Not checked:** against Julia. The lowering difftest (#335) will be the first to compare shapes.
 
 ## Pitfalls
