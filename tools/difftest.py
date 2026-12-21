@@ -554,7 +554,8 @@ def gen_scope_known(c):
 def gen_scope_tle(c):
     """One top-level expression over M5's scope constructs (#334): assignments, compound ones, reads,
     `local` and `global` (with and without values), destructuring (`a, b = v`, nested, and after
-    `local` or `global`, #378), `let` (no, one or two bindings), `for` (one or two specs, over `1:2`),
+    `local` or `global`, #378), `let` (no, one or two bindings), `for` (one or two specs, over `1:2`, some
+    `outer`, #338),
     `while false`, `if` and `begin`, nested. Loops end, so that Julia's include does."""
     name = lambda: [b"x", b"y", b"z", b"i"][c.draw(3)]
     expr = lambda: [name(), b"1", name() + b" + 1"][c.draw(2)]
@@ -585,7 +586,7 @@ def gen_scope_tle(c):
             binds = [b"", b" " + name(), b" " + name() + b" = " + expr(), b" " + name() + b" = " + expr() + b", " + name()][c.draw(3)]
             return b"let" + binds + b"\n" + block(depth - 1) + b"\nend"
         if k == 6:
-            specs = name() + b" = 1:2" + ([b"", b", " + name() + b" = 1:2"][c.draw(1)])
+            specs = [b"", b"outer "][c.draw(1) if c.draw(2) == 0 else 0] + name() + b" = 1:2" + ([b"", b", " + name() + b" = 1:2"][c.draw(1)])
             return b"for " + specs + b"\n" + block(depth - 1) + b"\nend"
         if k == 7:
             return b"while false\n" + block(depth - 1) + b"\nend"
@@ -606,7 +607,7 @@ def gen_m5_run_program(c):
     pattern of distinct names (nested, or after `local` or `global`) from a tuple literal (fewer elements
     than names is Julia's syntax error), from `tt`, or from a scalar. `for` (#338) over a short
     range (of small literals, empty too), a tuple literal, `tt`, or a scalar (a number iterates once,
-    `nothing` not at all), with one or two specs, `break` and `continue`. Not yet: a destructuring loop
+    `nothing` not at all), with one or two specs, `break` and `continue`, and some `outer`. Not yet: a destructuring loop
     variable, keyword arguments (#379), `^`, strings, and literals no `Int64` holds."""
     name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
     ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
@@ -726,7 +727,7 @@ def gen_m5_run_program(c):
             # `for` over something short.
             def iterand():
                 return [str(c.draw(3)).encode() + b":" + str(c.draw(3)).encode(), tuple_lit(1), b"tt", expr(1)][c.draw(3)]
-            specs = name() + [b" in ", b" = "][c.draw(1)] + iterand()
+            specs = [b"", b"outer "][c.draw(1) if c.draw(3) == 0 else 0] + name() + [b" in ", b" = "][c.draw(1)] + iterand()
             if c.draw(3) == 0:
                 specs += b", " + name() + b" in " + iterand()
             return b"for " + specs + b"\n" + block(depth - 1, True) + b"\nend"

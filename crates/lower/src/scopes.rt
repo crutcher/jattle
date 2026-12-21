@@ -46,12 +46,15 @@ pub enum Error {
     Conflict(bool, Vec<u8>),
     /// More names than a tuple literal on the right has elements (`sc.short_tuple`).
     ShortTuple,
+    /// `for outer x` with no local `x` in an enclosing scope (`sc.outer_missing`).
+    OuterMissing,
 }
 
 impl Model for Error {
     ghost Value = { sc.Error };
     ghost Conflict = { sc.conflict };
     ghost ShortTuple = { sc.short_tuple };
+    ghost OuterMissing = { sc.outer_missing };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -438,6 +441,50 @@ fn short(p: &Core, v: &Core) -> bool
     }
 }
 
+/// The `for outer` names directly in a block, in order (`sc.outers`).
+fn outers(c: &Core) -> Vec<Vec<u8>>
+    ensures { result ≡ sc.outers c.now }
+{
+    match c {
+        Core::App(p) => {
+            let mut out = outers(&p.0);
+            let mut more = outers(&p.1);
+            out.append(&mut more);
+            out
+        }
+        Core::Assign(_, v) => outers(v),
+        Core::Seq(p) => {
+            let mut out = outers(&p.0);
+            let mut more = outers(&p.1);
+            out.append(&mut more);
+            out
+        }
+        Core::LetIn(_, _, p) => outers(&p.0),
+        Core::LoopFor(_, p) => {
+            let mut out = outers(&p.0);
+            let mut more = outers(&p.1);
+            out.append(&mut more);
+            out
+        }
+        Core::NextOuter(x) => one(copy(x)),
+        _ => Vec::new(),
+    }
+}
+
+/// Each `for outer` name a local of an enclosing scope, or the error (`sc.check_outers`).
+fn check_outers(env: &[Frame], xs: Vec<Vec<u8>>, st: State) -> State
+    ensures { result ≡ sc.check_outers env.now xs st }
+{
+    let mut st1 = st;
+    for x in &xs {
+        match lookup(env, x) {
+            Some(Bound::Local(_)) => {}
+            _ => fail(&mut st1, Error::OuterMissing),
+        }
+    }
+    st1
+}
+
 /// Whether a destructuring anywhere in a tree is short (`sc.any_short`).
 fn any_short(c: &Core) -> bool
     ensures { result ≡ sc.any_short c.now }
@@ -488,7 +535,8 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let body = *body;
             let hard = is_hard(k);
             let d = direct(&body);
-            let (fr, ids, st1) = open_block(known, env, false, !hard & !h, None, &d, st);
+            let st0 = check_outers(env, outers(&body), st);
+            let (fr, ids, st1) = open_block(known, env, false, !hard & !h, None, &d, st0);
             env.insert(0, fr);
             let (rb, st2) = res(known, env, h | hard, body, st1);
             env.remove(0);
@@ -500,7 +548,8 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let (rv, st1) = res(known, env, h, v, st);
             let id = st1.names.len();
             let d = direct(&body);
-            let (fr, ids, st2) = open_block(known, env, false, !hard & !h, Some(x), &d, st1);
+            let st1b = check_outers(env, outers(&body), st1);
+            let (fr, ids, st2) = open_block(known, env, false, !hard & !h, Some(x), &d, st1b);
             env.insert(0, fr);
             let (rb, st3) = res(known, env, h | hard, body, st2);
             env.remove(0);
@@ -521,6 +570,17 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let (rv, st1) = res(known, env, h, v, st);
             let (rp, st2) = res(known, env, h, pt, st1);
             (Res::Destructure(Box::new((rp, rv))), st2)
+        }
+        Core::NextOuter(x) => {
+            let found = if env.len() > 0 { lookup(&env[1..], &x) } else { None };
+            match found {
+                Some(Bound::Local(k)) => (Res::TakeSlot(k), st),
+                _ => {
+                    let mut st1 = st;
+                    fail(&mut st1, Error::OuterMissing);
+                    (Res::TakeGlobal(x), st1)
+                }
+            }
         }
         Core::Bad => (Res::Bad, st),
     }

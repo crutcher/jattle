@@ -8,7 +8,7 @@ from std.List use List, [], ◌∷◌, ◌++◌, map
 from Rattle.ast.specs use Expr, Lit, spine
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple
-from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet
+from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter
 from Rattle.syntax.specs.Classes use same_head
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
@@ -41,6 +41,8 @@ pub data Core : Type 0 where
   loop_for : Bool → Core → Core → Core
   -- `x` takes the iteration's element.
   next_elem : List ℕ → Core
+  -- `for outer x`: an enclosing scope's local `x` takes the iteration's element (#338).
+  next_outer : List ℕ → Core
   -- Two in order, the value the second's: `local x = 1` is a declaration then an assignment.
   seq : Core → Core → Core
   -- `a, (b, c) = v`: the pattern (a `tuple` head over names and patterns, `pat`), then the value
@@ -72,7 +74,13 @@ op_of t = take (length t - 1) t
 -- `for`'s variable, from its spec `x = xs`.
 abbrev pub spec_var : Expr → List ℕ
 spec_var (e_app (e_app (e_head h) (e_sym x)) it) = x
+spec_var (e_app (e_app (e_head h) (e_app (e_head o) (e_sym x))) it) = x
 spec_var other = []
+
+-- Whether a `for`'s spec is `outer x = it`.
+abbrev pub spec_outer : Expr → Bool
+spec_outer (e_app (e_app (e_head h) (e_app (e_head o) (e_sym x))) it) = true
+spec_outer other = false
 
 abbrev pub is_sym : Expr → Bool
 is_sym (e_sym t) = true
@@ -148,11 +156,17 @@ lets d (b ∷ rest) body = let1 d b (lets d rest body)
 -- body; with nothing to copy, a neutral block holds them.
 abbrev pub for1 : (Expr → Core) → Bool → Expr → Core → Core
 for1 d later (e_app (e_app (e_head h) (e_sym x)) it) inner = cond (same_head h (HeadToken Eq)) (loop_for later (d it) inner) bad
+for1 d later (e_app (e_app (e_head h) (e_app (e_head o) (e_sym x))) it) inner =
+  cond (same_head h (HeadToken Eq) && same_head o (HeadToken KwOuter)) (loop_for later (d it) inner) bad
 for1 d later other inner = bad
 
 -- The loop's variable, declared and given its element, then the rest.
 abbrev pub takes : List ℕ → Core → Core
 takes x rest = seq (decl_local x) (seq (next_elem x) rest)
+
+-- A spec's variable taking the element: its own local, or with `outer` an enclosing scope's.
+abbrev pub takes_of : Expr → Core → Core
+takes_of sp rest = cond (spec_outer sp) (seq (next_outer (spec_var sp)) rest) (takes (spec_var sp) rest)
 
 abbrev pub copies : List (List ℕ) → Core → Core
 copies [] inner = scope neutral inner
@@ -161,9 +175,9 @@ copies (c ∷ cs) inner = let_in neutral c (ref c) (copies cs inner)
 
 abbrev pub fors : (Expr → Core) → Bool → List Expr → List (List ℕ) → Core → Core
 fors d later [] cs body = bad
-fors d later (sp ∷ []) cs body = for1 d later sp (copies cs (takes (spec_var sp) body))
+fors d later (sp ∷ []) cs body = for1 d later sp (copies cs (takes_of sp body))
 fors d later (sp ∷ rest) cs body =
-  for1 d later sp (scope neutral (takes (spec_var sp) (fors d true rest (cs ++ (spec_var sp ∷ [])) body)))
+  for1 d later sp (scope neutral (takes_of sp (fors d true rest (cs ++ cond (spec_outer sp) [] (spec_var sp ∷ [])) body)))
 
 abbrev pub generic : (Expr → Core) → Head → List Expr → Core
 generic d h args = capply (head h) (map d args)

@@ -25,7 +25,7 @@ from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
-    destructure, pnames
+    destructure, pnames, next_outer
 
 -- ---- Names (compared by `lexer`'s `same`)
 
@@ -141,6 +141,8 @@ pub data Error : Type 0 where
   conflict : Bool → List ℕ → Error
   -- `a, b = (1,)`: more names than a tuple literal on the right has elements (#378).
   short_tuple : Error
+  -- `for outer x` with no local `x` in an enclosing scope (#338).
+  outer_missing : Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -245,6 +247,30 @@ short p v = elim (tuple_count v) [
   | none ↦ false
 ]
 
+-- The `for outer` names directly in a block (not in a block within it), in order.
+abbrev pub outers : Core → List (List ℕ)
+outers (c_app f a) = outers f ++ outers a
+outers (assign x v) = outers v
+outers (c_seq a b) = outers a ++ outers b
+outers (let_in k x v body) = outers v
+outers (loop_for l it body) = outers it ++ outers body
+outers (next_outer x) = x ∷ []
+outers other = []
+
+-- Each `for outer` name a block holds is a local of an enclosing scope, or the error: Julia checks them
+-- as the block is entered, before its declarations.
+abbrev pub check_outers : List Frame → List (List ℕ) → State → State
+check_outers env [] st = st
+check_outers env (x ∷ xs) st = check_outers env xs (elim (lookup env x) [
+  | some b ↦ elim b [ | local k ↦ st | declared ↦ fail st outer_missing | implicit ↦ fail st outer_missing ]
+  | none ↦ fail st outer_missing
+])
+
+-- The frames outside the innermost: where `for outer x` looks for its local, not in its own iteration.
+abbrev pub outside : List Frame → List Frame
+outside [] = []
+outside (f ∷ fs) = fs
+
 -- Whether a destructuring anywhere in a tree is short. Julia finds it while desugaring, before any
 -- scope is resolved, so it comes before every scope error of its statement.
 abbrev pub any_short : Core → Bool
@@ -277,12 +303,12 @@ res known env h (c_seq a b) st =
   let rb = res known env h b ra.1 in
   (r_seq ra.0 rb.0, rb.1)
 res known env h (scope k body) st =
-  let o = open_block known env false (not (is_hard k) && not h) none (direct body) st in
+  let o = open_block known env false (not (is_hard k) && not h) none (direct body) (check_outers env (outers body) st) in
   let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
   (block o.1 rb.0, rb.1)
 res known env h (let_in k x v body) st =
   let rv = res known env h v st in
-  let o = open_block known env false (not (is_hard k) && not h) (some x) (direct body) rv.1 in
+  let o = open_block known env false (not (is_hard k) && not h) (some x) (direct body) (check_outers env (outers body) rv.1) in
   let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
   (init (length rv.1.names) rv.0 (block o.1 rb.0), rb.1)
 res known env h (loop_for l it body) st =
@@ -295,6 +321,10 @@ res known env h (destructure p v) st =
   let rv = res known env h v st in
   let rp = res known env h p rv.1 in
   (r_destructure rp.0 rv.0, rp.1)
+res known env h (next_outer x) st = elim (lookup (outside env) x) [
+  | some b ↦ elim b [ | local k ↦ (take_slot k, st) | declared ↦ (take_global x, fail st outer_missing) | implicit ↦ (take_global x, fail st outer_missing) ]
+  | none ↦ (take_global x, fail st outer_missing)
+]
 res known env h c_bad st = (r_bad, st)
 
 abbrev pub start : State

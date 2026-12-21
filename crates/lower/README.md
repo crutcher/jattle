@@ -36,6 +36,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `scope kind body` | a scope block: `while`'s body (neutral), an empty `let` (hard) |
 | `let_in kind x v body` | `let x = v`: a hard block whose own local `x` (a `local-def`) starts as `v`, evaluated outside it; one block per binding, the first outermost. `let x` is a hard block declaring `local x`, as flisp makes it |
 | `loop_for later it each`, `next_elem x` | `for`: whether it is a later spec of the same `for` (whose `break` leaves the whole of it), the iterator, and what each iteration runs. As flisp's `expand-for` nests it, each outer iteration is a neutral block that declares its variable, takes the element (`next_elem`), and holds the next loop; the innermost copies each outer variable first (a neutral `let_in` each), the last of them holding the loop's variable and the body |
+| `next_outer x` | `for outer x` (#338): an enclosing scope's local `x` takes the iteration's element, so the iteration declares no `local x`, and a `for` of several specs doesn't copy it |
 | `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
 | `bad` | what no parse gives |
 
@@ -60,7 +61,11 @@ A destructuring's names are assigned names of its block, in order, as an assignm
 pattern resolves as a read would (`r_destructure`), since a write looks a name up as a read does. One
 from a tuple literal of fewer elements than its pattern is Julia's syntax error (`short_tuple`), which
 JuliaLowering finds while desugaring, before any scope: `any_short` looks for it first, so it comes
-before every scope error of its statement (the difftest found the order).
+before every scope error of its statement (the difftest found the order). `for outer x` needs a local
+`x` in an enclosing scope (Julia 1.14; `outer_missing` if not, a global too); Julia checks a block's
+`outer` names as it enters the block, before its declarations (`check_outers`), which the difftest
+found too, and looks past the iteration's own block, so a body that assigns `x` doesn't make it
+one.
 
 ## Linearizing
 
@@ -127,6 +132,11 @@ assignment in one statement makes a global the next ones see.
   and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
   reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
   `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **`for outer`** (#338): desugaring (`spec_outer`, `takes_of`) and its resolution (`outers`,
+  `check_outers`, `next_outer`) are proved equal to the spec; four planted bugs were refused (the
+  iteration's own block searched, a global taken for a local, the element taken by a new local, the
+  check made after the block's declarations). 9 hand-picked programs agree with Julia 1.14, and both
+  difftest generators make some `outer`; the two differences they found are regressions.
 - **Lowering `for`** (#338): `for_node`, `take_slot` and `take_global` are proved equal to the spec,
   and `later` through desugaring and scopes. Six planted bugs were refused (several specs' `break`
   leaving only the inner one, the element as the state, `continue` with no label, the variable's
