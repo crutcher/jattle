@@ -161,11 +161,125 @@ pub fn op_of(n: &[u8]) -> u64
 
 /// `MethodError` of `name`.
 fn method_error(name: &[u8]) -> Outcome
-    ensures { result ≡ thrown (method_error name.now) }
+    ensures { result ≡ thrown (method_error name.now []) }
 {
     let mut copy: Vec<u8> = Vec::new();
     print::append(&mut copy, name);
-    Outcome::Thrown(Exception::MethodError(copy))
+    Outcome::Thrown(Exception::MethodError(copy, Vec::new()))
+}
+
+/// The bytes of a literal, as a vector.
+fn lit(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    print::append(&mut out, text);
+    out
+}
+
+/// One value, copied, as a list.
+fn one_of(a: &Value) -> Vec<Value>
+    ensures { result ≡ a.now ∷ [] }
+{
+    let mut out: Vec<Value> = Vec::new();
+    out.push(a.clone());
+    out
+}
+
+/// An alias's function, as Julia names it (`b.canonical`).
+fn canonical(o: u64, name: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ b.canonical o name }
+{
+    if o == 4 {
+        return lit(b"div");
+    }
+    if o == 5 {
+        return lit(b"rem");
+    }
+    if o == 11 {
+        return lit(b"xor");
+    }
+    if o == 16 {
+        return lit(b"!=");
+    }
+    if o == 18 {
+        return lit(b"<=");
+    }
+    if o == 20 {
+        return lit(b">=");
+    }
+    if o == 22 {
+        return lit(b"!==");
+    }
+    name
+}
+
+/// The method Julia reports a `MethodError` from (`b.reported`, #367).
+fn reported(o: u64, name: Vec<u8>, vs: Vec<Value>) -> (Vec<u8>, Vec<Value>)
+    ensures { result ≡ b.reported o name vs }
+{
+    let n = vs.len();
+    if n == 1 {
+        if o == 37 {
+            return (lit(b"iterate"), vs);
+        }
+        if o == 38 {
+            return (lit(b"lastindex"), vs);
+        }
+        return (canonical(o, name), vs);
+    }
+    if n == 2 {
+        if (o == 17) | (o == 18) {
+            return (lit(b"isless"), vs);
+        }
+        if (o == 19) | (o == 20) {
+            return (lit(b"isless"), pair_of(&vs[1], &vs[0]));
+        }
+        if o == 35 {
+            return (lit(b"iterate"), one_of(&vs[0]));
+        }
+        if (o == 37) | (o == 38) {
+            return match as_int(&vs[1]) {
+                Some(_) => (lit(b"length"), one_of(&vs[0])),
+                None => (name, vs),
+            };
+        }
+        return (canonical(o, name), vs);
+    }
+    if n == 3 {
+        if o == 35 {
+            return (lit(b"iterate"), pair_of(&vs[0], &vs[2]));
+        }
+        return (canonical(o, name), vs);
+    }
+    (canonical(o, name), vs)
+}
+
+/// A `MethodError` raised without its arguments, given them, as Julia reports it (`b.fill`, #367).
+fn fill(o: u64, vs: Vec<Value>, r: Outcome) -> Outcome
+    ensures { result ≡ b.fill o vs r }
+{
+    match r {
+        Outcome::Thrown(Exception::MethodError(n, args)) => {
+            if args.len() == 0 {
+                let (m, ws) = reported(o, n, vs);
+                Outcome::Thrown(Exception::MethodError(m, ws))
+            } else {
+                Outcome::Thrown(Exception::MethodError(n, args))
+            }
+        }
+        other => other,
+    }
+}
+
+/// Two values, copied, as a list.
+fn pair_of(a: &Value, b: &Value) -> Vec<Value>
+    ensures { result ≡ a.now ∷ b.now ∷ [] }
+{
+    let mut out: Vec<Value> = Vec::new();
+    out.push(a.clone());
+    out.push(b.clone());
+    out
 }
 
 /// A number's word (`b.as_int`).
@@ -584,7 +698,8 @@ pub fn apply(o: u64, name: &[u8], vs: &[Value]) -> Outcome
     let mut acc = vs[0].clone();
     let mut k: usize = 1;
     while k < n {
-        match binary(o, name, &acc, &vs[k]) {
+        let r = binary(o, name, &acc, &vs[k]);
+        match fill(o, pair_of(&acc, &vs[k]), r) {
             Outcome::Ok(w) => acc = w,
             Outcome::Thrown(e) => return Outcome::Thrown(e),
         }
@@ -1106,6 +1221,15 @@ fn iterate_of(name: &[u8], vs: &[Value]) -> Outcome
 
 /// A call of a builtin by name (`b.call`), appending what it prints (`b.printed`) to `out`.
 pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
+    ensures { result ≡ b.call_full name.now vs.now }
+    ensures printed { out.new ≡ out.old ++ b.printed name.now vs.now }
+{
+    let r = call_inner(name, vs, out);
+    fill(op_of(name), vs.to_vec(), r)
+}
+
+/// A call of a builtin by name, its `MethodError` without the arguments (`b.call`).
+fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ b.call name.now vs.now }
     ensures printed { out.new ≡ out.old ++ b.printed name.now vs.now }
 {
