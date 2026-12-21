@@ -207,6 +207,37 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 
 The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
 
+### Against the tree evaluator (`proofs/Front.antt`, `proofs/EvalFuel.antt`, #336 pass (ii))
+
+The refinement theorem relates the code to `reval`. These proofs relate `reval` and the lowered code to `eval`'s tree evaluator, an independent semantics of M4's subset. So lowering is proved correct against it.
+
+**The theorems, from the program down.**
+- **`program-lowers`:** an M4 file, run by `run_program` with enough fuel for each statement, ends with the outcome of `e.run` over the whole file. Its process's globals and output match `eval`'s state.
+  - Nothing is claimed when `eval` runs out of nesting fuel.
+  - Premises: each statement is M4 (`StmtOk`, within `lower-refines`' size bounds), and an inner `toplevel` is not empty (`NestOk`).
+- **`prog-runs`:** the statements run in turn, against `evalS`, `eval` per statement, as Julia's `include` runs them.
+- **`m4-lowers`:** one statement. It composes `lower-refines` with `corr` through `resolve-flat`: an M4 statement resolves with every name a global, and with no error or warning.
+- **`corr`:** the induction on fuel over `M4`. `eval` of an expression corresponds to `reval` of its translation (`glob (dsg m x)`, `2 * n ≤ m`) at the same fuel: the same outcome (`OutRel`), and states that stay matched (`Matches`: the same globals, each assigned, and the same output).
+
+**The forms' correspondences (`StepRel`).**
+
+| Form | Lemma |
+|---|---|
+| Sequences | `seq-corr` |
+| Assignment | `assign-corr` |
+| `&&` and `||` | `and-corr` and `or-corr`, through `decide-corr` |
+| Calls without keywords | `call-corr` |
+| Calls with keywords | `call-kw-corr` |
+| Comparison chains | `chain-corr` |
+
+Calls with keywords compare `eval`'s three passes (`passL`) with `kw_r`'s `prep_r` and reads (`PassRel`, `PrepOut`). `simple-atom` shows that a translation is a name or a literal exactly when the expression is an atom, so both sides read the same arguments later.
+
+**Supporting results.**
+- **`supp-m4`:** every translation meets `lower-refines`' premise.
+- **`eval-mono` (`EvalFuel.antt`):** wherever `eval f` doesn't run out of fuel, `eval g` with `g ≥ f` is the same. Each combinator passes an exception out.
+
+**Found by these proofs:** `eval` required a chain's last comparison to give a `Bool`. Julia returns it as it is (#499).
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
