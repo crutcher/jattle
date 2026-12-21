@@ -13,7 +13,9 @@ from Rattle.ir.specs.Linear use LOperand, LStmt
 from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base, slot
 from Rattle.ir.specs.Linear use l_slot
-from Rattle.ir.specs.Linear use l_temp
+from Rattle.ir.specs.Linear use l_temp, l_assign, l_to_slot, l_rhs_atom
+from Rattle.ir.specs use assign, to_slot, rhs_atom
+from Rattle.eval.specs.EvalIr use put_slot
 from Rattle.base.specs use undef_var_error
 from Rattle.ir.specs.Linear use l_call
 from Rattle.eval.specs.EvalIr use with_process
@@ -78,6 +80,7 @@ Keeps i m m' = (t : ℕ) → t < i → get_or (Frame.values (Machine.frame m')) 
 abbrev pub Agree : Machine → rv.RState → Type 0
 Agree m s = (Machine.process m ≡ rv.RState.process s)
   × ((k : ℕ) → k < length (rv.RState.locals s) → get_or (Frame.slots (Machine.frame m)) k none ≡ get_or (rv.RState.locals s) k none)
+  × (length (rv.RState.locals s) ≤ length (Frame.slots (Machine.frame m)))
 
 -- A statement's value, read in a machine that keeps it, reads alike.
 pub ssa-kept : (ci : CodeInfo) (j : ℕ) (m m' : Machine)
@@ -158,7 +161,7 @@ global-node n f c rc x b post lin m s tc trc is h same room =
                 ≡ get_or (Frame.values (Machine.frame (put_value (count xs + 1) v m))) (count xs + 1 - 1) none =
               grind (kept (count xs) (grind)) in
             grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) (put_value (count xs + 1) v m) m2 same-entry) in
-          (1, put_value (count xs + 1) v m, grind (walks, e), stable, (same.0, same.1), grind (keeps), grind (lengths))
+          (1, put_value (count xs + 1) v m, grind (walks, e), stable, (same.0, same.1, same.2), grind (keeps), grind (lengths))
       | thrown y ↦ λ e. (1, m, grind (walks, e), same.0)
     ] refl in
   grind (core, j', op, st, ev)
@@ -473,7 +476,7 @@ slot-node n f c rc k b post lin m s inside small named is h agree room =
           let fl : (rv.reval (suc f) rc (sc.slot k) s).0 ≡ rv.value v = grind (e) in
           let st : (rv.reval (suc f) rc (sc.slot k) s).1 ≡ s = refl in
           let here : Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.value v) s =
-            (1, put_value (count xs + 1) v m, grind (walks, held, e), stable, (agree.0, agree.1), grind (keeps), grind (lengths)) in
+            (1, put_value (count xs + 1) v m, grind (walks, held, e), stable, (agree.0, agree.1, agree.2), grind (keeps), grind (lengths)) in
           grind (here, fl, st)
       | none ↦ λ e.
           let y = undef_var_error (get_or (rv.RCtx.names rc) k []) in
@@ -482,3 +485,58 @@ slot-node n f c rc k b post lin m s inside small named is h agree room =
           grind (here, fl)
     ] refl in
   grind (core, j', op)
+
+-- An assignment of an operand to a local's slot, walked: the operand's value stored in the slot.
+pub assign-walks : (lin : Linear) (xs ys : List Item) (t k : ℕ) (op : LOperand) (w : Value) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_assign (l_to_slot (k + 1)) (l_rhs_atom op)) ∷ ys)
+    → read (renumber lin) (operand (tables lin).0 op) m ≡ ok w
+    → walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) (put_slot (k + 1) (some w) m)
+assign-walks lin xs ys t k op w m is reads =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (assign (to_slot (k + 1)) (rhs_atom (operand (tables lin).0 op))) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_assign (l_to_slot (k + 1)) (l_rhs_atom op))) in
+  grind (found, reads)
+
+-- An assignment to a local: its value's code (the value's node lemma), then the assignment, does what
+-- `reval` does: the value in the slot and in `reval`'s local, the node's operand the value's own.
+pub set-slot-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (k : ℕ) (v : Res) → k < lw.top → NodeSim n f c rc v
+    → NodeSim (suc n) (suc f) c rc (sc.set_slot k v)
+set-slot-node n f c rc k v small ih = λ b.
+  let r = lw.cmp n c v b in
+  let asg = l_assign (l_to_slot (k + 1)) (l_rhs_atom r.0) in
+  let sat : lw.sat_add k 1 ≡ k + 1 = grind (small) in
+  let ec : lw.cmp (suc n) c (sc.set_slot k v) b ≡ (r.0, lw.emit_ asg r.1) = grind (sat) in
+  let child = ih b in
+  let items-e : lw.Build.items (lw.emit_ asg r.1) ≡ lw.Build.items r.1 ++ (item (lw.Build.temps r.1) asg ∷ []) = refl in
+  let ext : Extends b (lw.emit_ asg r.1) = (child.0.0 ++ (item (lw.Build.temps r.1) asg ∷ []), grind (items-e, child.0.1, append_assoc)) in
+  (grind (ext, ec), λ post lin m s is h agree room.
+    let xs = lw.Build.items r.1 in
+    let t = lw.Build.temps r.1 in
+    let shape : Linear.items lin ≡ xs ++ (item t asg ∷ post) = grind (is, ec, items-e, append_assoc) in
+    let room1 : count xs ≤ length (Frame.values (Machine.frame m)) = grind (room, ec, items-e, count-append xs (item t asg ∷ [])) in
+    let j2 : count (lw.Build.items (lw.cmp (suc n) c (sc.set_slot k v) b).1) + 1 ≡ count xs + 2 = grind (ec, items-e, count-append xs (item t asg ∷ [])) in
+    let sim1 = child.1 (item t asg ∷ post) lin m s shape h agree room1 in
+    let er : rv.reval (suc f) rc (sc.set_slot k v) s ≡ rv.then_r (rv.reval f rc v s) (λ w s1. (rv.value w, rv.set_local k w s1)) = refl in
+    let core : Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.then_r (rv.reval f rc v s) (λ w s1. (rv.value w, rv.set_local k w s1))).0
+        (rv.then_r (rv.reval f rc v s) (λ w s1. (rv.value w, rv.set_local k w s1))).1 =
+      elim (rv.reval f rc v s).0 as (λ fl. (rv.reval f rc v s).0 ≡ fl → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items r.1) + 1) r.0 m fl (rv.reval f rc v s).1
+          → Sim lin (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.then_r (fl, (rv.reval f rc v s).1) (λ w s1. (rv.value w, rv.set_local k w s1))).0
+              (rv.then_r (fl, (rv.reval f rc v s).1) (λ w s1. (rv.value w, rv.set_local k w s1))).1) [
+        | rv.value w ↦ λ e sm.
+            let m1 = sm.1 in
+            let s1 = (rv.reval f rc v s).1 in
+            let reads : read (renumber lin) (operand (tables lin).0 r.0) m1 ≡ ok w = sm.3 m1 (λ i lt. refl) in
+            let m2 = put_slot (k + 1) (some w) m1 in
+            let wk : walk (renumber lin) (sm.0 + 1) (count (lw.Build.items b) + 1) m ≡ at (count xs + 2) m2 =
+              walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ assign-walks lin xs post t k r.0 w m1 shape reads in
+            let stable : Stable lin r.0 (count xs + 2 - 1) m2 w = λ m3 kept. sm.3 m3 (λ i lt. grind (kept i (grind (lt)))) in
+            let agree2 : Agree m2 (rv.set_local k w s1) =
+              (grind (sm.4.0), λ j lt. grind (sm.4.1 j (grind (lt, lengths)), sm.4.2, lt, elements, lengths), grind (sm.4.2, lengths)) in
+            let keeps : Keeps (count (lw.Build.items b) + 1 - 1) m m2 = λ i lt. grind (sm.5 i lt) in
+            (sm.0 + 1, m2, wk, stable, agree2, keeps, grind (sm.6))
+        | rv.threw y ↦ λ e sm. sm
+        | rv.broke ↦ λ e sm. tt
+        | rv.continued ↦ λ e sm. tt
+        | rv.returned x ↦ λ e sm. tt
+        | rv.starved ↦ λ e sm. tt
+      ] refl sim1 in
+    grind (core, ec, j2))
