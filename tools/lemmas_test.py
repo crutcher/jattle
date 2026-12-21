@@ -55,6 +55,14 @@ class LemmasTest(unittest.TestCase):
         hits.sort(reverse=True)
         self.assertEqual([n for _, n in hits], ["take-suc", "take-snoc"])
 
+    def test_a_repeated_word_asks_for_repeats(self):
+        # #515: `drop drop` found `drop`'s 208 statements, not `drop-drop` among the first.
+        twice = "(m n : ℕ) (l : List A) → drop m (drop n l) ≡ drop (n + m) l"
+        once = "(i : ℕ) (l : List A) → length (drop i l) ≡ length l - i"
+        self.assertIsNotNone(lemmas.score(["drop", "drop"], "drop-drop", twice, False))
+        self.assertIsNone(lemmas.score(["drop", "drop"], "length-drop", once, False))
+        self.assertIsNotNone(lemmas.score(["drop"], "length-drop", once, False))
+
     def test_a_word_must_be_mentioned(self):
         self.assertIsNone(lemmas.score(["reverse"], "take-suc", "take (suc j) l ≡ take j l", False))
 

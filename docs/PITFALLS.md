@@ -142,6 +142,10 @@ belongs to.
   git, so a new worktree has none. Presubmit fails at once with "there is no Rattle checkout". In the
   worktree, write `user.bazelrc` with `common --override_module=rattle=$HOME/git/rattle/rattle` (the
   full path) before building.
+- **A Python file restored after a plant can run as the plant.** Python's bytecode cache checks a source's
+  size and its modification time to the second. Restoring a planted `tools/*.py` from a copy of the same
+  size within the same second keeps the planted bytecode, and the tests fail on correct code (#515).
+  After restoring, delete `tools/__pycache__`, or plant with a change of size.
 
 ## Shell
 
