@@ -1,10 +1,10 @@
-//! `jattle FILE`: runs a Julia file of M4's subset (#291). It prints what the program prints, and
-//! on an exception or a syntax error, a line on standard error and exit code 1, as `julia FILE` does.
-//! What it prints is `cli::interpret`'s output, which is proved to be `run`'s; this file only reads
-//! and writes, and is proved never to panic.
+//! `jattle FILE`: runs a Julia file (#291). It prints what the program prints, and on an exception or
+//! a syntax error, Julia's report on standard error and exit code 1, as `julia FILE` does. Every byte
+//! it writes is proved: the output is `cli::interpret_line`'s, and the report and status are the
+//! default binding's (`cli::stderr_report`, `cli::exit_code`, #367). This file only reads and
+//! writes, and is proved never to panic.
 
-use base::values::Outcome;
-use cli::{interpret_line, report, Ending};
+use cli::{exit_code, interpret_line, stderr_report};
 use std::env;
 use std::fs;
 use std::io;
@@ -25,30 +25,6 @@ fn write_all(file: u32, bytes: &[u8]) -> bool {
         waiting = waiting.split_at(count).1;
     }
     true
-}
-
-/// `julia FILE`'s last line after an uncaught error: `in expression starting at FILE:LINE` (#360).
-#[never_panics]
-#[unconfined]
-fn starting_at(path: &[u8], line: usize) {
-    let mut text: Vec<u8> = Vec::new();
-    text.extend_from_slice(b"in expression starting at ");
-    text.extend_from_slice(path);
-    text.push(b':');
-    let mut digits: Vec<u8> = Vec::new();
-    let mut n = line;
-    if n == 0 {
-        digits.push(b'0');
-    }
-    while n > 0 {
-        digits.push(b'0' + (n % 10) as u8);
-        n /= 10;
-    }
-    while let Some(d) = digits.pop() {
-        text.push(d);
-    }
-    text.push(10);
-    write_all(2, &text);
 }
 
 /// The error line on standard error, and exit code 1.
@@ -96,21 +72,12 @@ fn main() -> u8 {
     if !write_all(1, &out) {
         return 1;
     }
-    match ending {
-        Ending::Ran(Outcome::Ok(_)) => 0,
-        Ending::TooLarge => fail(b"the file is too large"),
-        Ending::RanOut => fail(b"jattle ran out of fuel"),
-        // An exception, a syntax error or a lowering error, as `julia FILE` reports it (#367):
-        // `ERROR: LoadError: `, the text (`cli::report`), and where the statement starts.
-        stopped => {
-            let mut message: Vec<u8> = Vec::new();
-            message.extend_from_slice(b"LoadError: ");
-            report(&stopped, &mut message);
-            let code = fail(&message);
-            if let Some(l) = line {
-                starting_at(&shown, l);
-            }
-            code
-        }
+    // How the run ended, as the default binding renders it (#367): `cli::stderr_report`'s bytes and
+    // `cli::exit_code`, both proved to their specs.
+    let mut err: Vec<u8> = Vec::new();
+    stderr_report(&shown, &ending, &line, &mut err);
+    if !write_all(2, &err) {
+        return 1;
     }
+    exit_code(&ending)
 }
