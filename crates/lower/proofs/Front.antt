@@ -26,6 +26,7 @@ from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Toplevel, Bl
 from Rattle.lexer.types use Eq, AmpAmp, BarBar
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lower.specs.Desugar use has_dup, names_of, capply, dsg, shape, by_head
+use Rattle.lower.specs.Lower as lw
 from std.List use map
 from native.Bool use eqb
 from std.Bool use ◌||◌
@@ -410,3 +411,55 @@ dsg-flat zero m x le e = absurd e
 dsg-flat (suc n) zero x le e = absurd (grind (le))
 dsg-flat (suc n) (suc m) x le e =
   flat-shape n m (a.spine x).0 (a.spine x).1 (λ y k lk ey. dsg-flat n k y lk ey) (grind (le)) e
+
+-- ---- The translation's shape (layer 4)
+
+-- A head applied, resolved: the head over its arguments' translations.
+pub glob-capply : (f : Core) (cs : List Core) → glob (capply f cs) ≡ lw.refold (glob f) (map glob cs)
+glob-capply f [] = refl
+glob-capply f (c ∷ cs) = glob-capply (c_app f c) cs
+
+-- A refolded spine taken apart again.
+pub rspine_go-refold : (g : Res) (rs acc : List Res) → lw.rspine_go (lw.refold g rs) acc ≡ lw.rspine_go g (rs ++ acc)
+rspine_go-refold g [] acc = refl
+rspine_go-refold g (r ∷ rs) acc = rspine_go-refold (r_app g r) rs acc
+
+pub rspine-node : (h : Head) (rs : List Res) → lw.rspine (lw.refold (r_head h) rs) ≡ (r_head h, rs)
+rspine-node h rs = grind (rspine_go-refold (r_head h) rs [], append-nil)
+
+-- A refold over an application is an application.
+pub refold-app : (p q : Res) (rs : List Res) → (x : Res) × (y : Res) × (lw.refold (r_app p q) rs ≡ r_app x y)
+refold-app p q [] = (p, q, refl)
+refold-app p q (r ∷ rs) = refold-app (r_app p q) r rs
+
+-- `reval` of a head over arguments is its node's rule over them.
+pub reval-node : (f : ℕ) (c : rv.RCtx) (h : Head) (rs : List Res) (s : rv.RState)
+    → rv.reval (suc f) c (lw.refold (r_head h) rs) s ≡ rv.node_r f (rv.reval f) c h rs s
+reval-node f c h [] s = refl
+reval-node f c h (r ∷ rs) s =
+  let ra = refold-app (r_head h) r rs in
+  let sp = rspine-node h (r ∷ rs) in
+  let sp2 : lw.rspine (r_app ra.0 ra.1) ≡ (r_head h, r ∷ rs) = ap lw.rspine (sym ra.2) ∙ sp in
+  let e1 : rv.reval (suc f) c (lw.refold (r_head h) (r ∷ rs)) s ≡ rv.reval (suc f) c (r_app ra.0 ra.1) s = ap (λ z. rv.reval (suc f) c z s) ra.2 in
+  e1 ∙ grind (sp2)
+
+-- `eval` finds a node's head through its arguments.
+pub head_of-apply : (g : Expr) (args : List Expr) → e.head_of (a.apply g args) ≡ e.head_of g
+head_of-apply g [] = refl
+head_of-apply g (x ∷ xs) = head_of-apply (a.app g x) xs
+
+-- An `apply` over arguments is an application.
+pub apply-app : (g x : Expr) (xs : List Expr) → (p : Expr) × (q : Expr) × (a.apply g (x ∷ xs) ≡ a.app p q)
+apply-app g x [] = (g, x, refl)
+apply-app g x (y ∷ ys) = apply-app (a.app g x) y ys
+
+-- `eval` of a node: its head's rule over the whole expression.
+pub eval-node : (f : ℕ) (h : Head) (sp : a.Span) (args : List Expr) (s : State)
+    → e.eval (suc f) (a.apply (a.head h sp) args) s ≡ e.node (e.eval f) h (a.apply (a.head h sp) args) s
+eval-node f h sp [] s = refl
+eval-node f h sp (x ∷ xs) s =
+  let ra = apply-app (a.head h sp) x xs in
+  let ho = head_of-apply (a.head h sp) (x ∷ xs) in
+  let e1 : e.eval (suc f) (a.apply (a.head h sp) (x ∷ xs)) s ≡ e.eval (suc f) (a.app ra.0 ra.1) s = ap (λ z. e.eval (suc f) z s) ra.2 in
+  e1 ∙ grind (ho, ra.2) ∙ ap (λ z. e.node (e.eval f) h z s) (sym ra.2)
+
