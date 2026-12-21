@@ -36,7 +36,7 @@ says what each is for and when an agent reaches for it. Their own tests run with
 
 | Tool | What it is for |
 |---|---|
-| `dashboard_data.py` | Writes the progress tracker's data (issues, milestones, the graph of open work) from GitHub and the local build, for the tracker artifact. |
+| `dashboard_data.py` | Writes the progress tracker's data (issues, milestones and their work areas, the graph of open work) from GitHub and the local build, for the tracker artifact. |
 
 ## Pitfalls
 
