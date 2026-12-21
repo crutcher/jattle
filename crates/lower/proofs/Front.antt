@@ -1,0 +1,89 @@
+-- Pass (ii) of #336: the front passes against the tree evaluator. On M4's forms, `reval` of a statement's
+-- resolved tree does what `eval` does with the statement. This file starts with the state relation
+-- (`Matches`) and the lemmas that read and write through it.
+from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false
+mod Front ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Bool use Bool, cond
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Outcome, ok, thrown
+from Rattle.lexer.specs.Lex use same
+use Rattle.eval.specs.Eval as e
+from Rattle.eval.specs.Eval use Binding, State, lookup, bind, read_var, set_global
+from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, held, assigned, assignable, assign, set_globals,
+    printed, emit
+from Rattle.eval.specs.EvalIr use read_global
+use Rattle.lower.specs.Reval as rv
+
+-- ---- The state relation
+
+-- `eval`'s bindings as the process's globals: each one assigned its value.
+abbrev pub globals_of : List Binding → List Global
+globals_of [] = []
+globals_of (g ∷ gs) = record { name = Binding.name g; kind = assigned (Binding.value g) } ∷ globals_of gs
+
+-- What a trace wrote to stdout, in order.
+abbrev pub out_of : List Event → List ℕ
+out_of [] = []
+out_of (write stdout bs ∷ es) = bs ++ out_of es
+out_of (other ∷ es) = out_of es
+
+-- `eval`'s state and `reval`'s agree: the same globals, each assigned, and the same output.
+abbrev pub Matches : State → rv.RState → Type 0
+Matches s rs = (Process.globals (rv.RState.process rs) ≡ globals_of (State.globals s))
+  × (out_of (Process.trace (rv.RState.process rs)) ≡ State.out s)
+
+-- ---- Reading and writing globals
+
+-- A name's binding among the globals is its value, assigned, if `eval` has one.
+pub find-globals_of : (n : List ℕ) (gs : List Binding)
+    → find n (globals_of gs) ≡ elim (lookup n gs) [ | some v ↦ some (assigned v) | none ↦ none ]
+find-globals_of n [] = refl
+find-globals_of n (g ∷ gs) = grind (find-globals_of n gs)
+
+-- So a name reads alike.
+pub read-agrees : (n : List ℕ) (s : State) (rs : rv.RState) → Matches s rs
+    → read_global n (rv.RState.process rs) ≡ read_var n s
+read-agrees n s rs m =
+  let f = find-globals_of n (State.globals s) in
+  elim (lookup n (State.globals s)) as (λ o. lookup n (State.globals s) ≡ o → read_global n (rv.RState.process rs) ≡ read_var n s) [
+    | some v ↦ λ eq. grind (m.0, f, eq)
+    | none ↦ λ eq. grind (m.0, f, eq)
+  ] refl
+
+-- Every global is assignable: each is assigned, or there is none.
+pub assignable-globals_of : (n : List ℕ) (gs : List Binding) → assignable (find n (globals_of gs)) ≡ true
+assignable-globals_of n gs =
+  let f = find-globals_of n gs in
+  elim (lookup n gs) as (λ o. lookup n gs ≡ o → assignable (find n (globals_of gs)) ≡ true) [
+    | some v ↦ λ eq. grind (f, eq)
+    | none ↦ λ eq. grind (f, eq)
+  ] refl
+
+-- Assigning a global is `eval`'s `bind`.
+pub assign-globals_of : (n : List ℕ) (v : Value) (gs : List Binding) → assign n v (globals_of gs) ≡ globals_of (bind n v gs)
+assign-globals_of n v [] = refl
+assign-globals_of n v (g ∷ gs) = grind (assign-globals_of n v gs)
+
+-- So a store is `eval`'s `set_global`, and keeps the states matched.
+pub store-agrees : (n : List ℕ) (v : Value) (s : State) (rs : rv.RState) → Matches s rs
+    → ((rv.store_global n v rs).0 ≡ rv.value v) × Matches (set_global n v s) (rv.store_global n v rs).1
+store-agrees n v s rs m =
+  let a = assignable-globals_of n (State.globals s) in
+  (grind (m.0, a), (grind (m.0, a, assign-globals_of n v (State.globals s)), grind (m.0, m.1, a)))
+
+-- ---- Output
+
+-- Output appended to a trace adds to what it wrote.
+pub out_of-append : (es fs : List Event) → out_of (es ++ fs) ≡ out_of es ++ out_of fs
+out_of-append [] fs = refl
+out_of-append (write stdout bs ∷ es) fs = grind (out_of-append es fs, append_assoc)
+out_of-append (other ∷ es) fs = grind (out_of-append es fs)
+
+-- What a builtin prints, as the process records it, is what `eval` adds to its output.
+pub printed-agrees : (bs : List ℕ) (p : Process) → out_of (Process.trace (printed bs p)) ≡ out_of (Process.trace p) ++ bs
+printed-agrees [] p = grind (append-nil)
+printed-agrees (b ∷ bs) p = grind (out_of-append (Process.trace p) (write stdout (b ∷ bs) ∷ []), append-nil)
