@@ -3,10 +3,15 @@ mod EvalIr ⦃this_target : ThisTarget⦄ where
 
 -- `eval_ir`'s lemmas: reading never changes the machine, and a run with fuel left is one step.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
-from Rattle.eval.crate.needs use eval_ir-undefined-loop-out-preserved-goal, eval_ir-run_from-returns-then-i-i-goal,
+from Rattle.eval.crate.needs use eval_ir-call-returns-clause-unnamed-2-goal, eval_ir-undefined-loop-out-preserved-goal, eval_ir-run_from-returns-then-i-i-goal,
     eval_ir-run_from-returns-then-i-i-clause-unnamed-2-goal
-from Rattle.eval.specs.EvalIr use read, read_m, run_from, stmt_at, Machine
-from Rattle.eval.specs.Monad use traverse, done, fail, step-cases
+from Rattle.eval.specs.EvalIr use read, read_m, run_from, stmt_at, Machine, invoke, with_process, callee_m, call_m
+from Rattle.eval.specs.Monad use bind, throw
+from Rattle.ir.specs use global, slot, ssa, literal, main, base, core
+from Rattle.base.specs use Exception, unsupported
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Monad use traverse, done, fail, step-cases, Step
 from Rattle.ir.specs use CodeInfo, Operand, Stmt
 from Rattle.base.specs use Value, Outcome, ok, thrown
 from native.List use length, replicate, lengths, get_elem?, get_elem?-eq-none
@@ -68,3 +73,40 @@ eval_ir-run_from-returns-then-i-i-clause-unnamed-2 known =
     stmt_at-past known.args.ci.now i (grind (known.if-i-i.is, known.len.ensures.value, known.fields_of-ci.is)) in
   let one = run_from-suc known.args.ci.now known.loop-f.f i known.loop-f.m known.loop-f-test.is in
   grind (known.loop-f.invariant, one, past, known.end-m)
+
+-- What a builtin leaves of the machine doesn't hang on its outcome: only on what it printed.
+after-outcome : (o : Outcome) (m1 : Machine)
+    → (elim o as (λ _. Step Value × Machine) [ | ok v ↦ (done v, m1) | thrown y ↦ (fail y, m1) ]).1 ≡ m1
+after-outcome (ok v) _ = refl
+after-outcome (thrown y) _ = refl
+
+pub invoke-machine : (n : List ℕ) (vs : List Value) (m : Machine)
+    → (invoke n vs m).1 ≡ with_process (pr.printed (b.printed n vs) (Machine.process m)) m
+invoke-machine n vs m = after-outcome (b.call n vs) (with_process (pr.printed (b.printed n vs) (Machine.process m)) m)
+
+-- A callee that names a builtin leaves the machine as it was; any other fails.
+callee-done-fails : (ci : CodeInfo) (f : Operand) (m : Machine) {n : List ℕ}
+    → (bind (read_m ci f) (λ v. throw {A = List ℕ} unsupported) m).0 ≡ done n → ⊥
+callee-done-fails ci f m d = elim (step-cases (read_m ci f m).0) [
+  | inl r ↦ absurd (grind (r.1, d))
+  | inr r ↦ absurd (grind (r.1, d))
+]
+
+pub callee-done : (ci : CodeInfo) (f : Operand) (m : Machine) {n : List ℕ}
+    → (callee_m ci f m).0 ≡ done n → callee_m ci f m ≡ (done n, m)
+callee-done ci (global base k) m d = grind (d)
+callee-done ci (global main k) m d = absurd (callee-done-fails ci (global main k) m d)
+callee-done ci (global core k) m d = absurd (callee-done-fails ci (global core k) m d)
+callee-done ci (slot k) m d = absurd (callee-done-fails ci (slot k) m d)
+callee-done ci (ssa k) m d = absurd (callee-done-fails ci (ssa k) m d)
+callee-done ci (literal v) m d = absurd (callee-done-fails ci (literal v) m d)
+
+-- A call that reaches its builtin leaves the machine with only what it printed written.
+pub call_m-machine : (ci : CodeInfo) (f : Operand) (args : List Operand) (m : Machine) {n : List ℕ} {vs : List Value}
+    → (callee_m ci f m).0 ≡ done n → (traverse (read_m ci) args m).0 ≡ done vs
+    → (call_m ci (f ∷ args) m).1 ≡ with_process (pr.printed (b.printed n vs) (Machine.process m)) m
+call_m-machine ci f args m {n} {vs} cf ra =
+    grind (callee-done ci f m cf, ra, reads-keep ci args m, invoke-machine n vs m)
+
+pub eval_ir-call-returns-clause-unnamed-2 {𝓁} : eval_ir-call-returns-clause-unnamed-2-goal {𝓁}
+eval_ir-call-returns-clause-unnamed-2 known = grind (invoke-machine, call_m-machine, callee-done, reads-keep)
