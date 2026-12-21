@@ -390,6 +390,59 @@ call-walks lin xs ys t f ops vs i m is st =
     | thrown y ↦ λ e. grind (found, args, e)
   ] refl
 
+-- ---- Steps and parts
+
+-- Two walks in a row.
+pub walk-then : (ci : CodeInfo) (a b i j : ℕ) (m m' : Machine) (w : Walked)
+    → walk ci a i m ≡ at j m' → walk ci b j m' ≡ w → walk ci (a + b) i m ≡ w
+walk-then ci a b i j m m' w w1 w2 = walk-append ci a b i m ∙ ap (then_walk ci b) w1 ∙ w2
+
+-- A walk that keeps the values, then a part's `Sim`: the whole's.
+pub sim-then : (lin : Linear) (j j1 j2 : ℕ) (op : LOperand) (m m1 : Machine) (k1 : ℕ) (fl : rv.Flow) (s' : rv.RState)
+    → j - 1 ≤ j1 - 1 → walk (renumber lin) k1 j m ≡ at j1 m1 → Keeps (j - 1) m m1
+    → length (Frame.values (Machine.frame m1)) ≡ length (Frame.values (Machine.frame m))
+    → length (Frame.slots (Machine.frame m1)) ≡ length (Frame.slots (Machine.frame m))
+    → Sim lin j1 j2 op m1 fl s' → Sim lin j j2 op m fl s'
+sim-then lin j j1 j2 op m m1 k1 (rv.value v) s' le w kp lv ls sm =
+  (k1 + sm.0, sm.1, walk-then (renumber lin) k1 sm.0 j j1 m m1 (at j2 sm.1) w sm.2, sm.3, sm.4,
+   keeps-trans (j - 1) (j1 - 1) m m1 sm.1 le kp sm.5, sm.6 ∙ lv, sm.7 ∙ ls)
+sim-then lin j j1 j2 op m m1 k1 (rv.threw y) s' le w kp lv ls sm =
+  (k1 + sm.0, sm.1, walk-then (renumber lin) k1 sm.0 j j1 m m1 (ended (finished (thrown y)) sm.1) w sm.2, sm.3)
+sim-then lin j j1 j2 op m m1 k1 rv.broke s' le w kp lv ls sm = tt
+sim-then lin j j1 j2 op m m1 k1 rv.continued s' le w kp lv ls sm = tt
+sim-then lin j j1 j2 op m m1 k1 (rv.returned v) s' le w kp lv ls sm = tt
+sim-then lin j j1 j2 op m m1 k1 rv.starved s' le w kp lv ls sm = tt
+
+-- An operand that reads stably reads so later too, in a machine that kept its values.
+pub stable-later : (lin : Linear) (op : LOperand) (i i' : ℕ) (m m1 : Machine) (v : Value)
+    → Stable lin op i m v → i ≤ i' → Keeps i m m1 → Stable lin op i' m1 v
+stable-later lin op i i' m m1 v st le kp = λ m' kept. st m' (keeps-trans i i' m m1 m' le kp kept)
+
+-- A call of a builtin on operands that read their values, walked: `invoke_r`'s flow and state, the
+-- value stored for the call's operand.
+pub call-step : (lin : Linear) (xs ys : List Item) (t : ℕ) (fname : List ℕ) (ops : List LOperand) (vs : List Value)
+    (m : Machine) (s : rv.RState)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global base fname ∷ ops)) ∷ ys) → numbered lin ≡ true
+    → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (Machine.frame m))
+    → Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r fname vs s).0 (rv.invoke_r fname vs s).1
+call-step lin xs ys t fname ops vs m s is h st agree room =
+  let callst = l_call (l_global base fname ∷ ops) in
+  let mp = with_process (printed (bt.printed fname vs) (Machine.process m)) m in
+  let cw = call-walks lin xs ys t fname ops vs (count xs + 1 - 1) m is st in
+  elim (bt.call_full fname vs) as (λ o. bt.call_full fname vs ≡ o
+      → Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process (printed (bt.printed fname vs) (rv.RState.process s)) s)) [
+    | ok v ↦ λ e2.
+        let m2 = put_value (count xs + 1) v mp in
+        let opis = temp-operand lin xs ys t callst is h in
+        let reads = temp-reads lin xs ys t callst mp v is h room in
+        let stable : Stable lin (l_temp t) (count xs + 2 - 1) m2 v = λ m3 kept.
+          let same-entry : get_or (Frame.values (Machine.frame m3)) (count xs + 1 - 1) none
+              ≡ get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none = grind (kept (count xs) (grind)) in
+          grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) m2 m3 same-entry) in
+        (1, m2, grind (cw, e2), stable, grind (agree), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
+    | thrown y ↦ λ e2. (1, mp, grind (cw, e2), grind (agree.0))
+  ] refl
+
 -- A builtin's call without keywords: its arguments' code (`values-sim`), then the call statement
 -- (`call-walks`), does what `call_r` does: the builtin's value, or the first exception, with what it
 -- printed written.
@@ -428,28 +481,9 @@ call-sim n f c rc fname args nokw each b =
       elim (rv.values_r (rv.reval f) rc ps s).0 as (λ vv. (rv.values_r (rv.reval f) rc ps s).0 ≡ vv → VSim lin (count (lw.Build.items b) + 1) (count (lw.Build.items vr.1) + 1) vr.0 m vv (rv.values_r (rv.reval f) rc ps s).1
           → Sim lin (count (lw.Build.items b) + 1) (count xs + 2) (l_temp t) m (rv.call_vals fname (vv, (rv.values_r (rv.reval f) rc ps s).1)).0 (rv.call_vals fname (vv, (rv.values_r (rv.reval f) rc ps s).1)).1) [
         | rv.got vs ↦ λ e w1.
-            let m1 = w1.1 in
-            let s1 = (rv.values_r (rv.reval f) rc ps s).1 in
-            let mp = with_process (printed (bt.printed fname vs) (Machine.process m1)) m1 in
-            let cw = call-walks lin xs post t fname vr.0 vs (count (lw.Build.items vr.1) + 1 - 1) m1 shape w1.3 in
-            elim (bt.call_full fname vs) as (λ o. bt.call_full fname vs ≡ o
-                → Sim lin (count (lw.Build.items b) + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process (printed (bt.printed fname vs) (rv.RState.process s1)) s1)) [
-              | ok v ↦ λ e2.
-                  let m2 = put_value (count xs + 1) v mp in
-                  let w : walk (renumber lin) (w1.0 + 1) (count (lw.Build.items b) + 1) m ≡ at (count xs + 2) m2 =
-                    walk-append (renumber lin) w1.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) w1.2 ∙ grind (cw, e2) in
-                  let room2 : count xs < length (Frame.values (Machine.frame mp)) = grind (room, cn, items-em, count-append xs (item t callst ∷ []), w1.6) in
-                  let opis = temp-operand lin xs post t callst shape h in
-                  let reads = temp-reads lin xs post t callst mp v shape h room2 in
-                  let stable : Stable lin (l_temp t) (count xs + 2 - 1) m2 v = λ m3 kept.
-                    let same-entry : get_or (Frame.values (Machine.frame m3)) (count xs + 1 - 1) none
-                        ≡ get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none = grind (kept (count xs) (grind)) in
-                    grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) m2 m3 same-entry) in
-                  let keep2 : Keeps (count (lw.Build.items vr.1) + 1 - 1) m1 m2 = λ i lt. grind (lt, elements, lengths) in
-                  (w1.0 + 1, m2, w, stable, grind (w1.4), keeps-trans (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items vr.1) + 1 - 1) m m1 m2 le w1.5 keep2, grind (lengths, w1.6), grind (w1.7))
-              | thrown y ↦ λ e2.
-                  (w1.0 + 1, mp, walk-append (renumber lin) w1.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) w1.2 ∙ grind (cw, e2), grind (w1.4))
-            ] refl
+            let room2 : count xs < length (Frame.values (Machine.frame w1.1)) = grind (room, cn, items-em, count-append xs (item t callst ∷ []), w1.6) in
+            sim-then lin (count (lw.Build.items b) + 1) (count xs + 1) (count xs + 2) (l_temp t) m w1.1 w1.0 _ _ le w1.2 w1.5 w1.6 w1.7
+              (call-step lin xs post t fname vr.0 vs w1.1 (rv.values_r (rv.reval f) rc ps s).1 shape h w1.3 w1.4 room2)
         | rv.stopped fl ↦ λ e w1. elim fl as (λ g. fl ≡ g → VSim lin (count (lw.Build.items b) + 1) (count (lw.Build.items vr.1) + 1) vr.0 m (rv.stopped g) (rv.values_r (rv.reval f) rc ps s).1
               → Sim lin (count (lw.Build.items b) + 1) (count xs + 2) (l_temp t) m (rv.call_vals fname (rv.stopped g, (rv.values_r (rv.reval f) rc ps s).1)).0 (rv.call_vals fname (rv.stopped g, (rv.values_r (rv.reval f) rc ps s).1)).1) [
             | rv.threw y ↦ λ eg w2. w2
@@ -708,22 +742,8 @@ seq-node n f c rc x y ihx ihy = λ b.
           let m1 = sm.1 in
           let sy = cy.1 post lin m1 RX.1 is h sm.4 (grind (room, sm.6)) (room-at c ry.1 ry.1 m m1 s RX.1 rm (λ lt. grind) sm.7 (reval-len f rc x s)) lab in
           let RY = rv.reval f rc y RX.1 in
-          elim RY.0 as (λ g. RY.0 ≡ g → Sim lin (count (lw.Build.items rx.1) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m1 g RY.1
-              → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m g RY.1) [
-            | rv.value u ↦ λ e2 sm2.
-                (sm.0 + sm2.0, sm2.1,
-                 walk-append (renumber lin) sm.0 sm2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm2.0) sm.2 ∙ sm2.2,
-                 sm2.3, sm2.4, keeps-trans (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items rx.1) + 1 - 1) m m1 sm2.1 le sm.5 sm2.5,
-                 sm2.6 ∙ sm.6, sm2.7 ∙ sm.7)
-            | rv.threw z ↦ λ e2 sm2.
-                (sm.0 + sm2.0, sm2.1,
-                 walk-append (renumber lin) sm.0 sm2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm2.0) sm.2 ∙ sm2.2,
-                 sm2.3)
-            | rv.broke ↦ λ e2 sm2. tt
-            | rv.continued ↦ λ e2 sm2. tt
-            | rv.returned u ↦ λ e2 sm2. tt
-            | rv.starved ↦ λ e2 sm2. tt
-          ] refl sy
+          sim-then lin (count (lw.Build.items b) + 1) (count (lw.Build.items rx.1) + 1) (count (lw.Build.items ry.1) + 1) ry.0 m m1 sm.0 RY.0 RY.1
+            le sm.2 sm.5 sm.6 sm.7 sy
       | rv.threw z ↦ λ e sm. sm
       | rv.broke ↦ λ e sm. tt
       | rv.continued ↦ λ e sm. tt
@@ -801,22 +821,8 @@ block-node n f c rc ids body small ih = λ b.
     let sb = cb.1 post lin m1 s1 is h nv.2 (grind (room, nv.4)) (room-at c rb.1 rb.1 m m1 s s1 rm (λ lt. grind) nv.5 (undefine-len ids s)) lab in
     let le : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items bn) + 1 - 1 = grind (nx.1, count-append (lw.Build.items b) nx.0) in
     let RB = rv.reval f rc body s1 in
-    elim RB.0 as (λ g. RB.0 ≡ g → Sim lin (count (lw.Build.items bn) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m1 g RB.1
-        → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m g RB.1) [
-      | rv.value u ↦ λ e sm.
-          (length ids + sm.0, sm.1,
-           walk-append (renumber lin) (length ids) sm.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm.0) nv.1 ∙ sm.2,
-           sm.3, sm.4,
-           keeps-trans (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items bn) + 1 - 1) m m1 sm.1 le (λ i lt. nv.3 i (grind (lt))) sm.5,
-           sm.6 ∙ nv.4, sm.7 ∙ nv.5)
-      | rv.threw z ↦ λ e sm.
-          (length ids + sm.0, sm.1,
-           walk-append (renumber lin) (length ids) sm.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm.0) nv.1 ∙ sm.2, sm.3)
-      | rv.broke ↦ λ e sm. tt
-      | rv.continued ↦ λ e sm. tt
-      | rv.returned u ↦ λ e sm. tt
-      | rv.starved ↦ λ e sm. tt
-    ] refl sb)
+    sim-then lin (count (lw.Build.items b) + 1) (count (lw.Build.items bn) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m m1 (length ids) RB.0 RB.1
+      le nv.1 (λ i lt. nv.3 i (grind (lt))) nv.4 nv.5 sb)
 
 
 -- ---- `init`: a local given a value before its body
@@ -896,31 +902,10 @@ init-plain-node n f c rc k v body small nb ihv ihb = λ b.
             let ja : count (lw.Build.items ba) + 1 ≡ count xs + 2 = grind (items-a, count-append xs (item-a ∷ [])) in
             let le2 : count xs + 1 - 1 ≤ count (lw.Build.items ba) + 1 - 1 = grind (ja) in
             let RB = rv.reval f rc body s2 in
-            elim RB.0 as (λ g. RB.0 ≡ g → Sim lin (count (lw.Build.items ba) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m2 g RB.1
-                → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m g RB.1) [
-              | rv.value u ↦ λ e2 sm2.
-                  let w12 : walk (renumber lin) (sm.0 + 1 + sm2.0) (count (lw.Build.items b) + 1) m ≡ at (count (lw.Build.items rb.1) + 1) sm2.1 =
-                    walk-append (renumber lin) (sm.0 + 1) sm2.0 (count (lw.Build.items b) + 1) m
-                    ∙ ap (then_walk (renumber lin) sm2.0)
-                        (walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ wa)
-                    ∙ grind (sm2.2, ja) in
-                  let keep-a : Keeps (count xs + 1 - 1) m1 m2 = λ i lt. refl in
-                  (sm.0 + 1 + sm2.0, sm2.1, w12, sm2.3, sm2.4,
-                   keeps-trans (count (lw.Build.items b) + 1 - 1) (count xs + 1 - 1) m m1 sm2.1 le1 sm.5
-                     (keeps-trans (count xs + 1 - 1) (count (lw.Build.items ba) + 1 - 1) m1 m2 sm2.1 le2 keep-a sm2.5),
-                   grind (sm2.6, sm.6), grind (sm2.7, sm.7, lengths))
-              | rv.threw z ↦ λ e2 sm2.
-                  (sm.0 + 1 + sm2.0, sm2.1,
-                   walk-append (renumber lin) (sm.0 + 1) sm2.0 (count (lw.Build.items b) + 1) m
-                   ∙ ap (then_walk (renumber lin) sm2.0)
-                       (walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ wa)
-                   ∙ grind (sm2.2, ja),
-                   sm2.3)
-              | rv.broke ↦ λ e2 sm2. tt
-              | rv.continued ↦ λ e2 sm2. tt
-              | rv.returned u ↦ λ e2 sm2. tt
-              | rv.starved ↦ λ e2 sm2. tt
-            ] refl sb
+            let wpre : walk (renumber lin) (sm.0 + 1) (count (lw.Build.items b) + 1) m ≡ at (count (lw.Build.items ba) + 1) m2 =
+              walk-then (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) (count xs + 1) m m1 (at (count (lw.Build.items ba) + 1) m2) sm.2 (grind (wa, ja)) in
+            sim-then lin (count (lw.Build.items b) + 1) (count (lw.Build.items ba) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m m2 (sm.0 + 1) RB.0 RB.1
+              (grind (le1, ja)) wpre (λ i lt. sm.5 i lt) (grind (sm.6)) (grind (sm.7, lengths)) sb
         | rv.threw z ↦ λ e sm. sm
         | rv.broke ↦ λ e sm. tt
         | rv.continued ↦ λ e sm. tt
@@ -995,23 +980,8 @@ init-block-node n f c rc k v ids inner small smalls ihv ihi = λ b.
             let le2 : count (lw.Build.items b) + 1 - 1 ≤ count (lw.Build.items ba) + 1 - 1 =
               grind (le1, nx.1, ja, count-append (lw.Build.items rv1.1) nx.0) in
             let RB = rv.reval f rc inner s2 in
-            elim RB.0 as (λ g. RB.0 ≡ g → Sim lin (count (lw.Build.items ba) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m2 g RB.1
-                → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m g RB.1) [
-              | rv.value u ↦ λ e2 sm2.
-                  (sm.0 + length ids + 1 + sm2.0, sm2.1,
-                   walk-append (renumber lin) (sm.0 + length ids + 1) sm2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm2.0) wpre ∙ sm2.2,
-                   sm2.3, sm2.4,
-                   keeps-trans (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items ba) + 1 - 1) m m2 sm2.1 le2 keep-pre sm2.5,
-                   grind (sm2.6, nv.4, sm.6), grind (sm2.7, nv.5, sm.7, lengths))
-              | rv.threw z ↦ λ e2 sm2.
-                  (sm.0 + length ids + 1 + sm2.0, sm2.1,
-                   walk-append (renumber lin) (sm.0 + length ids + 1) sm2.0 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) sm2.0) wpre ∙ sm2.2,
-                   sm2.3)
-              | rv.broke ↦ λ e2 sm2. tt
-              | rv.continued ↦ λ e2 sm2. tt
-              | rv.returned u ↦ λ e2 sm2. tt
-              | rv.starved ↦ λ e2 sm2. tt
-            ] refl sb
+            sim-then lin (count (lw.Build.items b) + 1) (count (lw.Build.items ba) + 1) (count (lw.Build.items rb.1) + 1) rb.0 m m2 (sm.0 + length ids + 1)
+              RB.0 RB.1 le2 wpre keep-pre (grind (nv.4, sm.6)) (grind (nv.5, sm.7, lengths)) sb
         | rv.threw z ↦ λ e sm. sm
         | rv.broke ↦ λ e sm. tt
         | rv.continued ↦ λ e sm. tt
@@ -1060,11 +1030,6 @@ goto-walks lin xs ys pre post2 t l m is isl h small =
   grind (found, target)
 
 -- ---- Merges
-
--- Two walks in a row.
-pub walk-then : (ci : CodeInfo) (a b i j : ℕ) (m m' : Machine) (w : Walked)
-    → walk ci a i m ≡ at j m' → walk ci b j m' ≡ w → walk ci (a + b) i m ≡ w
-walk-then ci a b i j m m' w w1 w2 = walk-append ci a b i m ∙ ap (then_walk ci b) w1 ∙ w2
 
 -- A slot past every local's leaves the machine agreeing with `reval`'s state.
 pub agree-past : (m : Machine) (s : rv.RState) (k : ℕ) (x : Option Value) → Agree m s → length (rv.RState.locals s) ≤ k
