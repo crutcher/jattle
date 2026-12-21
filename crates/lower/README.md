@@ -4,7 +4,7 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
 (#334), then linearizing to [`ir`](../ir)'s `CodeInfo` (#335). The first two stages are here:
 - `desugar(e)` gives [`ast`](../ast)'s `Expr` as the core tree that scope resolution reads, and
   `desugar_first(src)` parses a program and desugars its first statement, for tests and drivers;
-- `scopes::resolve(known, core)` resolves one top-level expression as Julia 1.13 does in a file:
+- `scopes::resolve(known, core)` resolves one top-level expression as Julia 1.14 does in a file:
   its tree with each name bound (`Res`), each binding id's name, the names it warns about, and its
   first lowering error.
 
@@ -34,7 +34,7 @@ down, so that only `dsg` recurses, and the fuel (2^60) is more than any expressi
 
 ## Scope resolution
 
-`specs/Scopes.antt`, following #334's survey of Julia 1.13.5 (flisp's `resolve-scopes`). A block's
+`specs/Scopes.antt`, following #334's survey, redone for Julia 1.14 (JuliaLowering's scope rules, #366). A block's
 names are bound when it is entered (`open_block`), from what it declares and assigns directly
 (`direct`; a nested block's are its own):
 - its `local`s, then its own variable (`local-def`: a `let`'s, a `for` copy's) are new locals; a

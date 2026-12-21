@@ -3,12 +3,13 @@
 #
 #   julia --startup-file=no tools/unicode_tables.jl
 #
-# Run it under the reference Julia (1.13.5) only, and check the result in.
+# Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 
 const T = Base.JuliaSyntax.Tokenize
 const JS = Base.JuliaSyntax
 
-VERSION == v"1.13.5" || error("the reference is Julia 1.13.5, and this is $VERSION")
+const REFERENCE = VersionNumber(strip(read(joinpath(@__DIR__, "reference_julia"), String)))
+VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
 
 function ranges(test)
     found = Tuple{UInt32, UInt32}[]
@@ -24,8 +25,13 @@ function ranges(test)
     found
 end
 
+# Julia 1.14's operators outside ASCII (#366): `_unicode_ops` maps each to its precedence and makes it a
+# `K"Operator"`; eleven keep a kind of their own. A suffix is decided by the kind.
 const ops = T._unicode_ops
+const own = ('∈', '⋆', '±', '∓', '¬', '√', '∛', '∜', '≔', '⩴', '≕')
 const aliases = Dict('−' => '-', '·' => '⋅', '·' => '⋅')
+isop(c) = (haskey(ops, c) || c in own) && !haskey(aliases, c)
+kindof(c) = c in own ? JS.Kind(string(c)) : JS.Kind("Operator")
 
 tables = [
     ("space", "Whitespace", T.iswhitespace),
@@ -36,8 +42,8 @@ tables = [
     ("operator_start", "Characters that can start an operator", T.is_operator_start_char),
     ("dotted_operator_start", "Characters that can start an operator after a dot", T.is_dottable_operator_start_char),
     ("operator_suffix", "Characters that can follow an operator as part of it, as in `+₁`", T.isopsuffix),
-    ("operator", "Operators of one character, each its own kind", c -> haskey(ops, c) && !haskey(aliases, c)),
-    ("operator_without_suffix", "Operators that take no suffix", c -> haskey(ops, c) && !T.optakessuffix(ops[c])),
+    ("operator", "Operators of one character", isop),
+    ("operator_without_suffix", "Operators that take no suffix", c -> isop(c) && !T.optakessuffix(kindof(c))),
     ("print", "Printable characters, as Julia's `isprint`, which `repr` uses", isprint),
 ]
 

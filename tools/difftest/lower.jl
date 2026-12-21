@@ -1,5 +1,5 @@
-# Operations of lower's driver, for oracle.jl: Julia 1.13's scope resolution of one top-level
-# expression, in a file run non-interactively (#334).
+# Operations of lower's driver, for oracle.jl: Julia's scope resolution of one top-level expression,
+# in a file run non-interactively (#334); JuliaLowering's, from 1.14 (#366).
 
 using Logging
 
@@ -25,10 +25,9 @@ function module_with(known)
 end
 
 function error_code(msg)
-    a = match(r"^syntax: variable \"(.*)\" declared both local and global$", msg)
-    a !== nothing && return "both:" * a.captures[1]
-    b = match(r"^syntax: `global (.*)`: .* is a local variable in its enclosing scope$", msg)
-    b !== nothing && return "enclosing:" * b.captures[1]
+    # JuliaLowering's (1.14): a `local` and a `global` of one name in one scope, by the later one's kind.
+    a = match(r"^syntax: (global|local) variable name `([^`]*)` conflicts with an existing (?:local|global) variable from the same scope", msg)
+    a !== nothing && return a.captures[1] * ":" * a.captures[2]
     "other"
 end
 
@@ -59,15 +58,15 @@ function scopes(known, t)
     if err == "-"
         ci = Meta.lower(module_with(known), ex)
         if ci isa Expr && ci.head == :thunk
-            # A local renamed for a conflict with an enclosing name is `#k#x`; other `#` names and
-            # unnamed slots are lowering's own temporaries.
+            # JuliaLowering's own temporaries are unnamed or named `tmp` (the generator never uses
+            # that name); 1.13's flisp named them `#...` and renamed a conflicting local `#k#x`.
             named = String[]
             for s in ci.args[1].slotnames
                 n = string(s)
                 r = match(r"^#\d+#(.+)$", n)
                 if r !== nothing
                     push!(named, r.captures[1])
-                elseif !startswith(n, "#") && n != ""
+                elseif !startswith(n, "#") && n != "" && n != "tmp"
                     push!(named, n)
                 end
             end

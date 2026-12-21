@@ -11,12 +11,11 @@
 -- - Julia gives `ErrorBidiFormatting` for a comment or string chunk whose bidirectional embeddings
 --   and isolates don't balance (#43), and here it is the ordinary token.
 --
--- Two deliberate differences from Julia 1.13.5 (ADR 0001). First, its lexer throws on a word followed directly by an
--- overlong encoding, such as `x` and then `C0 80` (#45). Here that character is `ErrorInvalidUTF8`,
--- as every other invalid character after a word is in Julia.
---
--- Second, a `'` right after a closing `"` or `` ` `` is the adjoint operator, where Julia's lexer
--- opens a character with it (#47; see `after_value`).
+-- Deliberate differences from Julia (ADR 0001): a `'` right after a closing `"` or `` ` ``, or after a
+-- suffixed adjoint such as `'ᵀ`, is the adjoint operator, where Julia's lexer opens a character with
+-- it (#47 and #370; see `after_value`). A word followed directly by an overlong encoding, such as `x`
+-- and then `C0 80`, gives `ErrorInvalidUTF8` for that character, as Julia 1.14 does (1.13.5 threw:
+-- #45, case 0001, closed).
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
 from Rattle.lexer.specs.Utf8 use decode, valid_text
 use Rattle.lexer.specs.Unicode as uni
@@ -25,14 +24,14 @@ from Rattle.lexer.specs.Bytes use
 from Rattle.lexer.types use numbers-DigitClass as DigitClass, Decimal, Hex, Binary, Octal
 from Rattle.lexer.types use
     Amp, AmpAmp, Arrow, At, Backslash, Bar, BarBar, BoolLiteral, Caret, Colon, ColonColon, ColonEq,
-    Comma, Comment, Dollar, Dot, DotDot, DotDotDot, Eq, EqEq, EqEqEq, ErrorEofMultiComment,
+    Comma, Comment, Dollar, Dot, Eq, EqEq, EqEqEq, ErrorEofMultiComment,
     ErrorInvalidOperator, ErrorStarStar, ErrorUnknownCharacter, Greater, GreaterEq, Identifier,
     Integer, KwAbstract, KwAs, KwBaremodule, KwBegin, KwBreak, KwCatch, KwConst, KwContinue, KwDo,
     KwDoc, KwElse, KwElseif, KwEnd, KwExport, KwFinally, KwFor, KwFunction, KwGlobal, KwIf, KwImport,
     KwIn, KwIsa, KwLet, KwLocal, KwMacro, KwModule, KwMutable, KwOuter, KwPrimitive, KwPublic,
     KwQuote, KwReturn, KwStruct, KwTry, KwType, KwUsing, KwVar, KwWhere, KwWhile, LBrace, LBracket,
     LParen, LPipe, LShift, Less, LessEq, LongArrow, LongLeftArrow, LongLeftRightArrow, Minus,
-    NewlineWs, Not, NotEq, NotEqEq, OpEq, PairArrow, Percent, Plus, PlusPlus, Question, RBrace,
+    NewlineWs, Not, NotEq, NotEqEq, CompoundOp, PairArrow, Percent, Plus, PlusPlus, PlusPercent, MinusPercent, StarPercent, CharQuote, KwTypegroup, Question, RBrace,
     RBracket, RParen, RPipe, RShift, Semicolon, Slash, SlashSlash, Star, Subtype, Supertype, Tilde,
     URShift, Unsupported, Whitespace, token-Kind as Kind, token-Token as Token, literals-Mode as Mode
 from Rattle.lexer.types use
@@ -69,6 +68,15 @@ extend n t = token t.kind (n + t.length)
 abbrev pub starts_with_two : ℕ → ℕ → List ℕ → Bool
 starts_with_two a b [] = false
 starts_with_two a b (c ∷ rest) = eqb c a && starts_with b rest
+
+-- Whether the operator before `rest` is a compound assignment's: a `=` follows, which isn't `==` or
+-- `=>` (Julia 1.14 then lexes the operator as one token and the `=` as another, #366).
+abbrev pub assigns : List ℕ → Bool
+assigns rest = starts_with 61 rest && not (starts_with_two 61 61 rest) && not (starts_with_two 61 62 rest)
+
+-- An operator of `length` bytes, or the compound assignment's operator if an `=` follows it.
+abbrev pub or_compound : Kind → ℕ → List ℕ → Token
+or_compound kind length rest = cond (assigns rest) (token CompoundOp length) (token kind length)
 
 
 -- Whether a test of code points holds of the character that starts with the byte `c`. An ASCII
@@ -198,7 +206,7 @@ words =
       (bytes "import", KwImport), (bytes "let", KwLet), (bytes "local", KwLocal),
       (bytes "macro", KwMacro), (bytes "module", KwModule), (bytes "public", KwPublic),
       (bytes "quote", KwQuote), (bytes "return", KwReturn), (bytes "struct", KwStruct),
-      (bytes "try", KwTry), (bytes "using", KwUsing), (bytes "while", KwWhile), (bytes "in", KwIn),
+      (bytes "try", KwTry), (bytes "typegroup", KwTypegroup), (bytes "using", KwUsing), (bytes "while", KwWhile), (bytes "in", KwIn),
       (bytes "isa", KwIsa), (bytes "where", KwWhere), (bytes "abstract", KwAbstract),
       (bytes "as", KwAs), (bytes "doc", KwDoc), (bytes "mutable", KwMutable),
       (bytes "outer", KwOuter), (bytes "primitive", KwPrimitive), (bytes "type", KwType),
@@ -232,9 +240,9 @@ non_ascii_symbol width p =
     (cond (eqb p 183 || eqb p 903) (token (UnicodeOperator 8901) width)
     (non_ascii_error width p))
 
--- `−`, `÷` and `⊻`, which take a `=` after them.
+-- `−`, `÷` and `⊻`, which can be a compound assignment's operator.
 unfoldable pub with_equals : ℕ → Kind → List ℕ → Token
-with_equals width kind after = cond (starts_with 61 after) (token OpEq (suc width)) (token kind width)
+with_equals width kind after = cond (assigns after) (token CompoundOp width) (token kind width)
 
 unfoldable pub non_ascii_char : Bool → ℕ → ℕ → List ℕ → Token
 non_ascii_char valid width p after =
@@ -265,10 +273,6 @@ after_dot other = false
 unfoldable pub after_at : Option Kind → Bool
 after_at (some At) = true
 after_at other = false
-
--- Dots after a `@` are a macro's name, as in `@.` and `@...`.
-abbrev pub dots : Option Kind → Kind → Kind
-dots last kind = cond (after_at last) Identifier kind
 
 -- A byte that reads as a multiplication after `1.`, as in `1.x` and `1.(`: the start of an
 -- identifier, or one of ( [ { @ ` "
@@ -419,30 +423,32 @@ number c rest =
 
 -- ---- Operators
 
--- * ** *=
+-- * ** *% and the compound `*` and `*%`
 unfoldable pub star : List ℕ → Token
 star rest =
-    cond (starts_with 42 rest) (token ErrorStarStar 2) (cond (starts_with 61 rest) (token OpEq 2) (token Star 1))
+    cond (starts_with 42 rest) (token ErrorStarStar 2)
+    (cond (starts_with 37 rest) (cond (assigns (drop 1 rest)) (token CompoundOp 2) (token StarPercent 2))
+    (cond (assigns rest) (token CompoundOp 1) (token Star 1)))
 
--- ^ ^=
+-- ^, and the compound ^
 unfoldable pub caret : List ℕ → Token
 caret rest =
-    cond (starts_with 61 rest) (token OpEq 2) (token Caret 1)
+    cond (assigns rest) (token CompoundOp 1) (token Caret 1)
 
--- $ $=
+-- $, and the compound $
 unfoldable pub dollar : List ℕ → Token
 dollar rest =
-    cond (starts_with 61 rest) (token OpEq 2) (token Dollar 1)
+    cond (assigns rest) (token CompoundOp 1) (token Dollar 1)
 
--- % %=
+-- %, and the compound %
 unfoldable pub percent : List ℕ → Token
 percent rest =
-    cond (starts_with 61 rest) (token OpEq 2) (token Percent 1)
+    cond (assigns rest) (token CompoundOp 1) (token Percent 1)
 
--- \ \=
+-- \, and the compound \
 unfoldable pub backslash : List ℕ → Token
 backslash rest =
-    cond (starts_with 61 rest) (token OpEq 2) (token Backslash 1)
+    cond (assigns rest) (token CompoundOp 1) (token Backslash 1)
 
 -- = == === =>
 unfoldable pub equals : List ℕ → Token
@@ -455,72 +461,76 @@ unfoldable pub exclaim : List ℕ → Token
 exclaim rest =
     cond (starts_with_two 61 61 rest) (token NotEqEq 3) (cond (starts_with 61 rest) (token NotEq 2) (token Not 1))
 
--- > >= >: >> >>= >>> >>>=
+-- > >= >: >> >>>, and the compound >> and >>>
 unfoldable pub greater : List ℕ → Token
 greater rest =
     cond (starts_with_two 62 62 rest)
-      (cond (starts_with 61 (drop 2 rest)) (token OpEq 4) (token URShift 3))
-    (cond (starts_with_two 62 61 rest) (token OpEq 3)
-    (cond (starts_with 62 rest) (token RShift 2)
-    (cond (starts_with 61 rest) (token GreaterEq 2) (cond (starts_with 58 rest) (token Supertype 2) (token Greater 1)))))
+      (cond (assigns (drop 2 rest)) (token CompoundOp 3) (token URShift 3))
+    (cond (starts_with 62 rest) (cond (assigns (drop 1 rest)) (token CompoundOp 2) (token RShift 2))
+    (cond (starts_with 61 rest) (token GreaterEq 2) (cond (starts_with 58 rest) (token Supertype 2) (token Greater 1))))
 
--- < <= <: <| << <<= <-- <-->, and `<---` is an error
+-- < <= <: <| << <-- <-->, and the compound <<; `<---` is an error
 unfoldable pub less : List ℕ → Token
 less rest =
-    cond (starts_with_two 60 61 rest) (token OpEq 3)
-    (cond (starts_with 60 rest) (token LShift 2)
+    cond (starts_with 60 rest) (cond (assigns (drop 1 rest)) (token CompoundOp 2) (token LShift 2))
     (cond (starts_with 61 rest) (token LessEq 2)
     (cond (starts_with 58 rest) (token Subtype 2)
     (cond (starts_with 124 rest) (token LPipe 2)
     (cond (starts_with_two 45 45 rest)
       (cond (starts_with 45 (drop 2 rest)) (token ErrorInvalidOperator 4)
       (cond (starts_with 62 (drop 2 rest)) (token LongLeftRightArrow 4) (token LongLeftArrow 3)))
-    (token Less 1))))))
+    (token Less 1)))))
 
 -- : :: :=
 unfoldable pub colon : List ℕ → Token
 colon rest =
     cond (starts_with 58 rest) (token ColonColon 2) (cond (starts_with 61 rest) (token ColonEq 2) (token Colon 1))
 
--- | |= |> ||
+-- | |> ||, and the compound |
 unfoldable pub bar : List ℕ → Token
 bar rest =
-    cond (starts_with 61 rest) (token OpEq 2)
+    cond (assigns rest) (token CompoundOp 1)
     (cond (starts_with 62 rest) (token RPipe 2) (cond (starts_with 124 rest) (token BarBar 2) (token Bar 1)))
 
--- & && &=
+-- & &&, and the compound &
 unfoldable pub ampersand : List ℕ → Token
 ampersand rest =
-    cond (starts_with 38 rest) (token AmpAmp 2) (cond (starts_with 61 rest) (token OpEq 2) (token Amp 1))
+    cond (starts_with 38 rest) (token AmpAmp 2) (cond (assigns rest) (token CompoundOp 1) (token Amp 1))
 
--- / // //= /=
+-- / //, and the compound / and //
 unfoldable pub slash : List ℕ → Token
 slash rest =
-    cond (starts_with_two 47 61 rest) (token OpEq 3)
-    (cond (starts_with 47 rest) (token SlashSlash 2) (cond (starts_with 61 rest) (token OpEq 2) (token Slash 1)))
+    cond (starts_with 47 rest) (cond (assigns (drop 1 rest)) (token CompoundOp 2) (token SlashSlash 2))
+    (cond (assigns rest) (token CompoundOp 1) (token Slash 1))
 
--- + ++ +=
+-- + ++ +%, and the compound + and +%
 unfoldable pub plus : List ℕ → Token
 plus rest =
-    cond (starts_with 43 rest) (token PlusPlus 2) (cond (starts_with 61 rest) (token OpEq 2) (token Plus 1))
+    cond (starts_with 43 rest) (token PlusPlus 2)
+    (cond (starts_with 37 rest) (cond (assigns (drop 1 rest)) (token CompoundOp 2) (token PlusPercent 2))
+    (cond (assigns rest) (token CompoundOp 1) (token Plus 1)))
 
--- - --> -> -=, and `--` is an error. After a `.`, `->` is `-` and `>`.
+-- - --> -> -%, and the compound - and -%; `--` is an error. After a `.`, `->` is `-` and `>`.
 unfoldable pub minus : Option Kind → List ℕ → Token
 minus last rest =
     cond (starts_with_two 45 62 rest) (token LongArrow 3)
     (cond (starts_with 45 rest) (token ErrorInvalidOperator 2)
     (cond (not (after_dot last) && starts_with 62 rest) (token Arrow 2)
-    (cond (starts_with 61 rest) (token OpEq 2) (token Minus 1))))
+    (cond (starts_with 37 rest) (cond (assigns (drop 1 rest)) (token CompoundOp 2) (token MinusPercent 2))
+    (cond (assigns rest) (token CompoundOp 1) (token Minus 1)))))
 
--- . .. ..., and `..` before an operator that takes a dot is an error. A `.` before a digit starts
--- a number.
+-- A `.`: one token each, since Julia 1.14 (`..` and `...` are runs of them). After a `@`, `.`, `..`
+-- and `...` are a macro's name, and `..` before an operator that takes a dot is an error. A `.`
+-- before a digit starts a number, unless it follows a `.`.
 unfoldable pub dot : Option Kind → List ℕ → Token
 dot last rest =
-    cond (starts_with_two 46 46 rest) (token (dots last DotDotDot) 3)
-    (cond (starts_with 46 rest)
-      (cond (begins_char is_dotted_point (drop 1 rest)) (token ErrorInvalidOperator (suc (suc (width_at (drop 1 rest)))))
-        (token (dots last DotDot) 2))
-    (cond (begins is_digit rest) (number 46 rest) (token (dots last Dot) 1)))
+    cond (after_at last)
+      (cond (starts_with_two 46 46 rest) (token Identifier 3)
+      (cond (starts_with 46 rest)
+        (cond (begins_char is_dotted_point (drop 1 rest)) (token ErrorInvalidOperator (suc (suc (width_at (drop 1 rest)))))
+          (token Identifier 2))
+      (cond (begins is_digit rest) (number 46 rest) (token Identifier 1))))
+    (cond (begins is_digit rest && not (after_dot last)) (number 46 rest) (token Dot 1))
 
 -- An operator or a delimiter that starts with the byte `c`, where `rest` follows it and `last` is
 -- the kind of the token before it, if any. It takes no suffix yet.
@@ -588,8 +598,9 @@ takes_suffix Minus = true
 takes_suffix LongArrow = true
 takes_suffix Star = true
 takes_suffix Caret = true
-takes_suffix ErrorStarStar = true
-takes_suffix ErrorInvalidOperator = true
+takes_suffix PlusPercent = true
+takes_suffix MinusPercent = true
+takes_suffix StarPercent = true
 takes_suffix Prime = true
 takes_suffix (UnicodeOperator p) = not (uni.is_operator_without_suffix p)
 takes_suffix other = false
@@ -642,7 +653,8 @@ after_name other = false
 -- Whether the token before ends a value, so that a `'` after it is the adjoint operator and
 -- doesn't start a character.
 --
--- A deliberate difference from Julia 1.13.5 (#47, ADR 0001 case 0002): this counts the delimiter
+-- A deliberate difference from Julia (#47, ADR 0001 case 0002; and case 0003, #370, for a suffixed
+-- adjoint, which Julia 1.14 makes an `Operator`): this counts the delimiter
 -- that closes a string or command (`"`, `"""`, `` ` ``, ```` ``` ````), so that `"s"'` is the
 -- adjoint of a string, as in Julia's older parser. Julia's lexer leaves them out, so a `'` there
 -- opens a character that silently takes the code after it. In code, such a delimiter only ever
@@ -653,6 +665,7 @@ after_value (some RParen) = true
 after_value (some RBracket) = true
 after_value (some RBrace) = true
 after_value (some Prime) = true
+after_value (some CharQuote) = true
 after_value (some KwEnd) = true
 after_value (some BoolLiteral) = true
 after_value (some Integer) = true
@@ -679,7 +692,7 @@ after_identifier (some Identifier) = true
 after_identifier other = false
 
 unfoldable pub after_prime : Option Kind → Bool
-after_prime (some Prime) = true
+after_prime (some CharQuote) = true
 after_prime other = false
 
 -- A `"`, which opens a string. After a name it is raw, as in `r"\d+"`.
@@ -698,7 +711,7 @@ backtick modes rest =
 abbrev pub prime : Option Kind → List Mode → List ℕ → Step
 prime last modes rest =
     cond (after_value last) (step (with_suffix (token Prime 1) (39 ∷ rest)) modes)
-      (step (token Prime 1) (mode false true 39 0 ∷ modes))
+      (step (token CharQuote 1) (mode false true 39 0 ∷ modes))
 
 -- Whether the literal's closing delimiter is here.
 unfoldable pub closes : Mode → List ℕ → Bool
@@ -756,7 +769,7 @@ chunk_kind m = cond (eqb m.delimiter 39) Char (cond (eqb m.delimiter 96) CmdStri
 
 abbrev pub closing_kind : Mode → Kind
 closing_kind m =
-    cond (eqb m.delimiter 39) Prime
+    cond (eqb m.delimiter 39) CharQuote
     (cond (eqb m.delimiter 96) (cond m.triple TripleBacktick Backtick) (cond m.triple TripleQuote Quote))
 
 -- A byte that can start an operator.
@@ -796,7 +809,8 @@ starts_interpolation m c = not m.raw && eqb c 36
 unfoldable pub continues_line : Mode → ℕ → List ℕ → Bool
 continues_line m c rest = not m.raw && eqb c 92 && (starts_with 13 rest || starts_with 10 rest)
 
--- In `'''` the middle `'` is the character, and not the end of an empty one.
+-- In `'''` the middle `'` is the character, and not the end of an empty one: it follows the opening
+-- quote.
 unfoldable pub is_quoted_prime : Option Kind → Mode → List ℕ → Bool
 is_quoted_prime last m rest = eqb m.delimiter 39 && after_prime last && starts_with 39 rest
 

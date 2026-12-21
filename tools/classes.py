@@ -1,36 +1,82 @@
 #!/usr/bin/env python3
 """Writes crates/syntax/specs/Classes.antt: the classes of token kinds that Julia's parser tests,
-taken from JuliaSyntax itself under the reference Julia (1.13.5).
+taken from JuliaSyntax itself under the reference Julia (tools/reference_julia).
 
 JuliaSyntax has one kind for each operator outside ASCII, and tests a kind's class by where it falls
 in its list of kinds. Jattle has one kind, `UnicodeOperator`, with the character as payload, so a
 class is a list of Jattle's kinds and a list of ranges of code points.
 
-  tools/classes.py      (with julia 1.13.5 on the path)
+  tools/classes.py      (with the reference Julia on the path)
 """
 import pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+REFERENCE = (ROOT / "tools" / "reference_julia").read_text().strip()
 sys.path.insert(0, str(ROOT / "tests" / "conformance" / "lexer"))
-from julia_names import julia_name
+from julia_names import julia_name, julia_text
 
-GROUPS = ["assignment", "pair", "conditional", "arrow", "lazy_or", "lazy_and", "comparison", "pipe", "colon",
-          "plus", "bitshift", "times", "rational", "power", "decl", "where", "dot", "unicode_ops"]
+GROUPS = ["assignment", "pair", "conditional", "arrow", "lazy_or", "lazy_and", "comparison", "pipe_lt", "pipe_gt",
+          "colon", "plus", "bitshift", "times", "rational", "power", "decl", "where", "dot", "quote", "compound_assign"]
 CLASSES = ["keyword", "contextual_keyword", "block_continuation_keyword", "literal", "number", "operator", "error",
            "takes_suffix_flag"]
 
-DUMP = r'''
+# Julia 1.14 keeps a precedence on each operator token, not on its kind: most operators are the one kind
+# `Operator`, and `is_prec_*` reads the token's numeric flags. So each of Jattle's operator kinds is asked
+# about as a token of its own text, after `x `, as the parse stream holds it; and its suffixed form too,
+# whose precedence has to be the same (Jattle's parser gives a suffixed operator its kind's precedence).
+# Other kinds are asked about by name. Then each operator outside ASCII that 1.14 knows, as `U+n`.
+DUMP = r"""
 const JS = Base.JuliaSyntax
-VERSION == v"1.13.5" || error("the reference is Julia 1.13.5, and this is $VERSION")
+const T = JS.Tokenize
+REFERENCE = VersionNumber(ARGS[3])
+VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
 groups = Symbol.(split(ARGS[1], ","))
 classes = Symbol.(split(ARGS[2], ","))
-for (i, name) in sort(collect(JS._kind_int_to_str))
-    k = JS.Kind(i)
-    g = [x for x in groups if getfield(JS, Symbol("is_prec_", x))(k)]
-    c = [x for x in classes if x == :takes_suffix_flag ? JS.Tokenize.optakessuffix(k) : getfield(JS, Symbol("is_", x))(k)]
-    println(name, "\t", join(g, ","), "\t", join(c, ","), "\t", repr(string(JS.untokenize(k))))
+as_token(k, f) = JS.SyntaxToken(JS.SyntaxHead(k, f), k, false, UInt32(0))
+# The token of `text` after `x` (and a space, unless it's the adjoint), or nothing if it isn't one.
+function token_of(text)
+    before = text == "'" || startswith(text, "'") ? "x" : "x "
+    ts = [t for t in T.tokenize(before * text)]
+    length(ts) == (before == "x" ? 3 : 4) || return nothing
+    t = ts[end - 1]
+    t.endbyte - t.startbyte + 1 == sizeof(text) || return nothing
+    k = T.kind(t)
+    f = JS.EMPTY_FLAGS
+    if (k == JS.K"Operator" || t.op_precedence == T.PREC_COMPOUND_ASSIGN) && t.op_precedence != T.PREC_NONE
+        f |= JS.set_numeric_flags(Int(t.op_precedence))
+    end
+    as_token(k, f)
 end
-'''
+prec_of(t) = join([x for x in groups if getfield(JS, Symbol("is_prec_", x))(t)], ",")
+function show_kind(name, text, jname)
+    t = isempty(text) ? nothing : token_of(text)
+    if t === nothing
+        k = try JS.Kind(jname) catch; return end
+        t = as_token(k, JS.EMPTY_FLAGS)
+        suf = "-"
+    else
+        k = JS.kind(t)
+        ts = token_of(text * "₁")
+        suf = ts === nothing ? "-" : prec_of(ts)
+    end
+    c = [x for x in classes if x == :takes_suffix_flag ? suf != "-" : getfield(JS, Symbol("is_", x))(k)]
+    println(name, "\t", prec_of(t), "\t", join(c, ","), "\t", suf, "\t", repr(string(JS.untokenize(k))))
+end
+for line in eachline(stdin)
+    name, text, jname = split(line, "\t")
+    show_kind(name, text, jname)
+end
+points = Set{Char}()
+for (_, cs) in JS.generic_operators_by_level
+    union!(points, cs)
+end
+for (_, name) in JS._kind_int_to_str
+    length(name) == 1 && !isascii(name[1]) && push!(points, name[1])
+end
+for c in sort(collect(points))
+    show_kind("U+$(Int(c))", string(c), "")
+end
+"""
 
 def variants_of(path, enum):
     body = re.search(rf"pub enum {enum} \{{(.*?)^\}}", path.read_text(), re.S | re.M).group(1)
@@ -46,15 +92,27 @@ def julia_string(lit):
     return ast.literal_eval(lit.replace("\\$", "$"))
 
 def main():
-    out = subprocess.run(["julia", "--startup-file=no", "-e", DUMP, ",".join(GROUPS), ",".join(CLASSES)],
-                         capture_output=True, text=True, check=True).stdout
     body = re.search(r"pub enum Kind \{(.*?)^\}", (ROOT / "crates/lexer/src/token.rt").read_text(), re.S | re.M).group(1)
     found = re.findall(r"^\s*(\w+)(\(\w+\))?,", body, re.M)
     all_kinds = [k for k, _ in found]
     all_kinds_ctors = all_kinds
     kind_patterns = [f"({k} p)" if payload else k for k, payload in found]
     kinds = [k for k in all_kinds if k != "UnicodeOperator"]
-    ours = {julia_name(k): k for k in kinds}
+
+    # Each kind as the dumper takes it: by its text if that isn't a word, and otherwise by its name.
+    # CompoundOp is 1.14's `Operator` as a compound assignment's, which only the lexer's context makes.
+    feed = []
+    for k in kinds:
+        text = julia_text(k)
+        if k == "CompoundOp" or not text or text[0].isalnum():
+            text = ""
+        feed.append(f"{k}\t{text}\t{julia_name(k)}")
+    stdin = "\n".join(feed) + "\n"
+    out = subprocess.run(["julia", "--startup-file=no", "-e", DUMP, ",".join(GROUPS), ",".join(CLASSES), REFERENCE],
+                         input=stdin, capture_output=True, text=True)
+    if out.returncode:
+        sys.exit(out.stderr)
+    out = out.stdout
 
     texts = {}                      # our kind -> untokenize(kind)
     prec = {}                       # our kind -> group
@@ -64,23 +122,26 @@ def main():
     for line in out.split("\n"):
         if not line:
             continue
-        name, groups, classes, text = line.split("\t")
-        if name in ours:
-            texts[ours[name]] = julia_string(text)
+        name, groups, classes, suffixed, text = line.split("\t")
+        if name == "CompoundOp":
+            groups = "compound_assign"
         groups = groups.split(",") if groups else []
         classes = classes.split(",") if classes else []
         assert len(groups) <= 1, line
-        if name in ours:
-            if groups:
-                prec[ours[name]] = groups[0]
-            for c in classes:
-                members[c].append(ours[name])
-        elif len(name) == 1 and ord(name) > 127:
+        if suffixed != "-":
+            assert suffixed.split(",") == groups or not suffixed and not groups, f"a suffix changes the precedence: {line}"
+        if name.startswith("U+"):
+            p = int(name[2:])
             for g in groups:
-                prec_points[g].append(ord(name))
+                prec_points[g].append(p)
             for c in classes:
-                points[c].append(ord(name))
-        # Other kinds are the parser's own (`call`, `block`, ...), or ones Jattle's lexer never gives.
+                points[c].append(p)
+        else:
+            texts[name] = julia_string(text)
+            if groups:
+                prec[name] = groups[0]
+            for c in classes:
+                members[c].append(name)
 
     def ranges(ps):
         found = []
@@ -95,7 +156,7 @@ def main():
         return "".join(w.capitalize() for w in g.split("_"))
 
     lines = ["-- The classes of token kinds that Julia's parser tests. Generated by tools/classes.py from",
-             "-- JuliaSyntax under Julia 1.13.5: don't edit it by hand.",
+             f"-- JuliaSyntax under Julia {REFERENCE}: don't edit it by hand.",
              "--",
              "-- A class is a list of kinds, and for `UnicodeOperator`, ranges of code points: each range is",
              "-- its first and last code point.",
@@ -107,7 +168,7 @@ def main():
              "    " + ", ".join([f"classes-PREC_{g.upper()}" for g in GROUPS if prec_points[g]] +
                            [f"classes-{c.upper()}_POINTS" for c in CLASSES if points[c]]),
              "from Rattle.syntax.types use",
-             "    " + ", ".join(variants_of(ROOT / "crates/syntax/src/classes.rt", "Prec")),
+             "    " + ", ".join(["NoPrec"] + [cname(g) for g in GROUPS]),
              "from Rattle.lexer.types use",
              "    " + ", ".join(kinds),
              "from Rattle.lexer.specs.Kinds use code, point",
@@ -148,8 +209,8 @@ def main():
     lines += ["-- The length in bytes of an operator's own text, before any suffix such as `₁`.",
               "abbrev pub op_length : Kind → ℕ"]
     for k in kinds:
-        name = julia_name(k)
-        if k in members["operator"] and not name.isalnum():
+        name = julia_text(k)
+        if k in members["operator"] and k != "CompoundOp" and not name.isalnum():
             lines.append(f"op_length {k} = {len(name.encode())}")
     lines += ["op_length (UnicodeOperator p) = cond (ltb p 128) 1 (cond (ltb p 2048) 2 (cond (ltb p 65536) 3 4))",
               "op_length other = 0", ""]
@@ -161,7 +222,7 @@ def main():
             lines.append(f"kind_text {k} = bytes {antt_string(texts[k])}")
     lines += ["kind_text (UnicodeOperator p) = utf8 p", "kind_text other = []", ""]
     # Precedences: a number for each, to compare them.
-    precs = variants_of(ROOT / "crates/syntax/src/classes.rt", "Prec")
+    precs = ["NoPrec"] + [cname(g) for g in GROUPS]
     lines += ["-- Whether two precedences are the same.", "abbrev pub prec_code : Prec → ℕ"]
     lines += [f"prec_code {q} = {i}" for i, q in enumerate(precs)]
     lines += ["", "abbrev pub same_prec : Prec → Prec → Bool", "same_prec a b = eqb (prec_code a) (prec_code b)", ""]
@@ -186,9 +247,9 @@ def main():
         return [f"/// {doc}", f"pub const {name}: [u32; {len(flat)}] = ["] + ["    " + r for r in rows] + ["];", ""]
     def codes(ks):
         return ", ".join(str(code_of[k]) for k in ks)
-    precs = variants_of(ROOT / "crates/syntax/src/classes.rt", "Prec")
+    precs = ["NoPrec"] + [cname(g) for g in GROUPS]
     rt = ["//! Classes of token kinds that Julia's parser tests. Generated by tools/classes.py from JuliaSyntax under",
-          "//! Julia 1.13.5: don't edit it by hand. A class is a list of kinds, and for `UnicodeOperator`, a",
+          f"//! Julia {REFERENCE}: don't edit it by hand. A class is a list of kinds, and for `UnicodeOperator`, a",
           "//! table of ranges of code points, as the first and last code point of each.", "",
           "use lexer::token::Kind;", "use lexer::kinds::{code, member, point};", "use lexer::unicode::in_ranges;", "",
           "ghost { use Rattle.syntax.specs.Classes as spec };",

@@ -1,37 +1,21 @@
-//! The lexer against Julia on the corpus: each `.jl` file's tokens, named as Julia names them, are
-//! the lines of the `.tokens` file beside it (a kind name and a length, and maybe a third column,
-//! which isn't compared). A difference names the token and byte where the lists part, and shows the
+//! The lexer against Julia on the corpus: each `.jl` file's tokens, named as Julia 1.14 names them,
+//! are the lines of the `.tokens` file beside it (a kind name, a length, and the precedence an
+//! operator carries). A difference names the token and byte where the lists part, and shows the
 //! three tokens from there on each side, as a matcher's failure.
 
 #![targets("x86_64-linux")]
 
 use corpus::Checker;
 use expect::{eq, verify_that, Text};
-use lexer::token::Kind;
-use syntax_matchers::{lex, names::names};
+use lexer::token::{Kind, Token};
+use syntax_matchers::{julia::julia_token, lex};
 use testfiles::{lines, words};
 
-/// Julia's name of a token, and its length.
-type Named = (Vec<u8>, usize);
+/// Julia's name of a token, its length, and the precedence it carries (`PREC_PLUS`, or empty).
+type Named = (Vec<u8>, usize, Vec<u8>);
 
-/// Julia's name of a kind: its own name, or for an operator outside ASCII its character.
-fn julia_name(kind: Kind) -> Vec<u8> {
-    let mut out = Vec::new();
-    match names(kind) {
-        Some((_, julia)) => out.extend_from_slice(julia.as_bytes()),
-        None => {
-            if let Kind::UnicodeOperator(c) = kind {
-                if let Some(ch) = char::from_u32(c) {
-                    let mut buffer = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The tokens of a `.tokens` file: on each line, a name and a length in decimal.
+/// The tokens of a `.tokens` file: on each line, a name, a length in decimal, and a precedence if the
+/// token carries one.
 fn expected_tokens(text: &[u8]) -> Vec<Named> {
     let mut out = Vec::new();
     for (start, end) in lines(text) {
@@ -51,7 +35,8 @@ fn expected_tokens(text: &[u8]) -> Vec<Named> {
             }
             i += 1;
         }
-        out.push((line[a..b].to_vec(), n));
+        let prec = if fields.len() > 2 { line[fields[2].0..fields[2].1].to_vec() } else { Vec::new() };
+        out.push((line[a..b].to_vec(), n, prec));
     }
     out
 }
@@ -67,14 +52,61 @@ fn window(all: &Vec<Named>, at: usize) -> Vec<Named> {
     out
 }
 
+/// Whether each token is a `$` that interpolates into a string or a command, which 1.14 gives no
+/// precedence (a `$` in code carries `PREC_PLUS`). A frame is a literal's delimiter with depth 0, or
+/// the parentheses of an interpolation, with how many are open.
+fn interpolations(kinds: &[Kind]) -> Vec<bool> {
+    let mut frames: Vec<(Kind, usize)> = Vec::new();
+    let mut out: Vec<bool> = Vec::new();
+    let mut after_dollar = false;
+    for &k in kinds {
+        let n = frames.len();
+        let mut interp = false;
+        if n > 0 && frames[n - 1].1 == 0 {
+            if k == frames[n - 1].0 {
+                frames.pop();
+            } else if k == Kind::Dollar {
+                interp = true;
+            } else if k == Kind::LParen && after_dollar {
+                frames.push((k, 1));
+            }
+        } else if k == Kind::Quote || k == Kind::TripleQuote || k == Kind::Backtick || k == Kind::TripleBacktick {
+            frames.push((k, 0));
+        } else if n > 0 && k == Kind::LParen {
+            let (d, depth) = frames[n - 1];
+            frames[n - 1] = (d, depth.saturating_add(1));
+        } else if n > 0 && k == Kind::RParen {
+            let (d, depth) = frames[n - 1];
+            if depth <= 1 {
+                frames.pop();
+            } else {
+                frames[n - 1] = (d, depth - 1);
+            }
+        }
+        after_dollar = interp;
+        out.push(interp);
+    }
+    out
+}
+
 /// The lexer's checker: its tokens, named as Julia names them, against a `.tokens` file.
 pub struct Lexes;
 
 impl Checker for Lexes {
     fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool {
+        let pieces = lex(source);
+        let mut kinds: Vec<Kind> = Vec::new();
+        for p in pieces.iter() {
+            kinds.push(p.kind);
+        }
+        let interp = interpolations(&kinds);
         let mut ours: Vec<Named> = Vec::new();
-        for p in lex(source).iter() {
-            ours.push((julia_name(p.kind), p.text.len()));
+        let mut i = 0;
+        for p in pieces.iter() {
+            let (name, prec) = julia_token(p.kind, &p.text);
+            let quiet = i < interp.len() && interp[i];
+            ours.push((name, p.text.len(), if quiet { Vec::new() } else { prec }));
+            i = i.saturating_add(1);
         }
         let julia = expected_tokens(expected);
         let mut at = 0;

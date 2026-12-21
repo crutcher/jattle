@@ -19,7 +19,15 @@ S = ROOT + "/build/specdev"
 ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
 JULIA = os.path.expanduser("~/.juliaup/bin/julia")
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
-from julia_names import julia_name
+from julia_names import julia_token_name
+
+def named(text, tokens):
+    """Tokens (kind, code point, length) over a text, as Julia 1.14 names them (julia_token_name)."""
+    out, at = [], 0
+    for k, p, n in tokens:
+        out.append((julia_token_name(k, p, bytes(text[at:at + n])), n))
+        at += n
+    return out
 
 def spec_tokens(texts):
     lines = ["from Rattle.lexer.specs.Lex use lex", "from Rattle.lexer.types use token-Token as Token", "from std.List use List, [], ◌∷◌", ""]
@@ -34,7 +42,7 @@ def spec_tokens(texts):
         if out.returncode != 0:
             sys.exit(out.stdout + out.stderr)
         results.append(re.findall(r"kind = Rattle\.lexer\.types\.(\w+)(?: (\d+))?; length = (\d+)", out.stdout))
-    return [[(chr(int(p)) if k == "UnicodeOperator" else julia_name(k), int(n)) for k, p, n in r] for r in results]
+    return [named(text, [(k, int(p or 0), int(n)) for k, p, n in r]) for text, r in zip(texts, results)]
 
 def binary_tokens(texts):
     lexer = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
@@ -44,7 +52,7 @@ def binary_tokens(texts):
     for text in texts:
         out = subprocess.run([lexer], input=bytes(text), capture_output=True, check=True).stdout.decode()
         rows = [tuple(int(x) for x in line.split("\t")) for line in out.split("\n") if line]
-        results.append([(chr(p) if kinds[k] == "UnicodeOperator" else julia_name(kinds[k]), n) for k, p, n in rows])
+        results.append(named(text, [(kinds[k], p, n) for k, p, n in rows]))
     return results
 
 DUMP = r'''
@@ -54,7 +62,7 @@ for path in ARGS
     tokens = try
         collect(T.tokenize(text))
     catch e
-        # Julia 1.13.5 throws on a word followed by an overlong encoding (#40). Such texts are set aside.
+        # Julia 1.13.5 threw on a word followed by an overlong encoding (#40, fixed in 1.14). Such texts are set aside.
         e isa Base.InvalidCharError || (println(stderr, "on ", repr(text), ": ", sprint(showerror, e)); exit(1))
         print("CRASH\n")
         continue
@@ -82,11 +90,19 @@ def julia_tokens(texts):
 
 CLOSERS = {'"', '"""', '`', '```'}
 
-def prime_after_closer(tokens):
-    """Where Julia's tokens have a `'` right after a literal's closing delimiter: there its lexer opens
-    a character, and the spec has the adjoint operator instead (#47, ADR 0001 case 0002). In code a
-    delimiter is only followed directly by a `'` when it closes a literal."""
-    return next((i for i in range(1, len(tokens)) if tokens[i - 1][0] in CLOSERS and tokens[i][0] == "'"), None)
+def prime_after_closer(tokens, text=b""):
+    """Where Julia's tokens have a `'` right after a literal's closing delimiter, or after a suffixed
+    adjoint: there its lexer opens a character, and the spec has the adjoint operator instead (#47
+    and #370, ADR 0001 cases 0002 and 0003). In code a delimiter is only followed directly by a `'`
+    when it closes a literal."""
+    at = 0
+    for i in range(1, len(tokens)):
+        at += tokens[i - 1][1]
+        before = bytes(text[at - tokens[i - 1][1]:at])
+        suffixed_prime = tokens[i - 1][0] == "Operator" and before.startswith(b"'")
+        if (tokens[i - 1][0] in CLOSERS or suffixed_prime) and tokens[i][0] == "'":
+            return i
+    return None
 
 def compare(texts):
     bad = crashed = fixed = 0
@@ -94,9 +110,11 @@ def compare(texts):
         if theirs is None:
             crashed += 1
             continue
-        at = prime_after_closer(theirs)
-        if at is not None and mine[:at] == theirs[:at] and mine[at:at + 1] == [("'", 1)]:
-            # Set aside: the tokens agree up to the `'`, and the spec reads it as the adjoint.
+        at = prime_after_closer(theirs, text)
+        adjoint = at is not None and at < len(mine) and (mine[at] == ("'", 1) or mine[at][0] == "Operator")
+        if at is not None and mine[:at] == theirs[:at] and adjoint:
+            # Set aside: the tokens agree up to the `'`, and the spec reads it as the adjoint (with
+            # a suffix, an `Operator`).
             fixed += 1
             continue
         if mine != theirs:
@@ -107,7 +125,7 @@ def compare(texts):
             print("  spec :", mine[at:at + 3]); print("  julia:", theirs[at:at + 3])
     checked = len(texts) - crashed - fixed
     print(f"{checked - bad} of {checked} agree" + (f", and Julia's lexer crashed on {crashed} more" if crashed else "")
-          + (f"; {fixed} more were set aside for a ' after a closing delimiter (#47), and agree up to it" if fixed else ""))
+          + (f"; {fixed} more were set aside for a ' after a closing delimiter or a suffixed adjoint (#47, #370), and agree up to it" if fixed else ""))
     return bad
 
 CHARS = r'''

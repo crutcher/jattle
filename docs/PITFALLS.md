@@ -141,7 +141,16 @@ belongs to.
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
   the `Bool` to an `Int64`, so `println(args...)` prints `-700`. The difference looked like an
   interpreter bug for a cycle (#286).
-- **Check Julia's evaluation order instead of assuming left to right.** A comparison chain runs its
-  second operand first when it is compound (`expand-compare-chain`). An `=` among a prefix call's
+- **Check Julia's evaluation order, on the reference Julia, instead of assuming it.** It changes
+  between versions: 1.13's flisp ran a comparison chain's compound second operand first
+  (`expand-compare-chain`, #309), and 1.14's JuliaLowering runs it left to right (#366). An `=` among a prefix call's
   arguments is a keyword argument, even in parentheses (#307). Print from each operand
   (`begin print(1); 1 end`) to see the order.
+- **Julia counts bytes from 1, so its 0 means "none".** JuliaSyntax's `paren_content_byte_index` is
+  0 when unset, and a mark's `byte_index` is never 0. Jattle's bytes count from 0, so a 0 there is a
+  real byte: a macro call at the start of a file matched the unset index (#366). Keep such a value
+  counted from 1, as Julia does, and compare with the mark's byte plus one.
+- **In Julia 1.14 a precedence lives on the token, not on the kind.** Most operators are one kind,
+  `Operator`, and `is_prec_*` reads the token's numeric flags; a few kinds of their own are tested by
+  kind, and `is_prec_colon(:)` is false. Ask 1.14 about a token of the operator's text
+  (`tools/classes.py`), not about a kind by name (#366).

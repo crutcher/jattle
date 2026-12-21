@@ -1,5 +1,5 @@
 //! Scope resolution (`specs/Scopes.antt`, #334): which binding each name of a top-level expression is,
-//! as Julia 1.13's `resolve-scopes` decides in a file, outside functions.
+//! as Julia 1.14's JuliaLowering decides in a file, outside functions (#366).
 
 use crate::{Core, Kind};
 use ast::Lit;
@@ -37,19 +37,17 @@ impl Model for Frame {
     ghost Frame = { λ top binds. record { top = top; binds = binds } };
 }
 
-/// A lowering error (`sc.Error`).
+/// A lowering error (`sc.Error`): a `local` and a `global` of one name in one block, by whether the
+/// later declaration is the `global` (``global variable name `x` conflicts with an existing local
+/// variable from the same scope``) or the `local` (the reverse).
 #[derive(Drop)]
 pub enum Error {
-    /// `syntax: variable "x" declared both local and global`
-    Both(Vec<u8>),
-    /// ``syntax: `global x`: x is a local variable in its enclosing scope``
-    Enclosing(Vec<u8>),
+    Conflict(bool, Vec<u8>),
 }
 
 impl Model for Error {
     ghost Value = { sc.Error };
-    ghost Both = { sc.both };
-    ghost Enclosing = { sc.enclosing };
+    ghost Conflict = { sc.conflict };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -65,17 +63,16 @@ impl Model for State {
     ghost State = { λ names warns err. record { names = names; warns = warns; err = err } };
 }
 
-/// What a block declares and assigns directly (`sc.Direct`).
+/// What a block assigns, and its declarations in tree order (`sc.Direct`).
 #[derive(Drop)]
 pub struct Direct {
     pub assigned: Vec<Vec<u8>>,
-    pub locals: Vec<Vec<u8>>,
-    pub globals: Vec<Vec<u8>>,
+    pub decls: Vec<(Vec<u8>, bool)>,
 }
 
 impl Model for Direct {
     ghost Value = { sc.Direct };
-    ghost Direct = { λ assigned locals globals. record { assigned = assigned; locals = locals; globals = globals } };
+    ghost Direct = { λ assigned decls. record { assigned = assigned; decls = decls } };
 }
 
 /// The resolved tree (`sc.Res`).
@@ -168,54 +165,15 @@ fn lookup(env: &[Frame], x: &[u8]) -> Option<Bound>
     None
 }
 
-fn outer(b: Bound, top: bool) -> Option<Bound>
-    ensures { result ≡ sc.outer b top }
-{
-    match b {
-        Bound::Local(k) => Some(Bound::Local(k)),
-        Bound::Declared => if top { None } else { Some(Bound::Declared) },
-        Bound::Implicit => None,
-    }
-}
-
-/// The binding an assignment finds (`sc.lookup_assign`).
-fn lookup_assign(env: &[Frame], x: &[u8]) -> Option<Bound>
-    ensures { result ≡ sc.lookup_assign env.now x.now }
+/// Whether the innermost binding of a name is a global of the top scope (`sc.top_global`).
+fn top_global(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.top_global env.now x.now }
 {
     for f in env {
         match in_frame(&f.binds, x) {
-            Some(b) => match outer(b, f.top) {
-                Some(o) => return Some(o),
-                None => {}
-            },
+            Some(Bound::Local(_)) => return false,
+            Some(_) => return f.top,
             None => {}
-        }
-    }
-    None
-}
-
-/// Whether the warning sees a binding (`sc.lookup_warn`).
-fn lookup_warn(env: &[Frame], x: &[u8]) -> bool
-    ensures { result ≡ sc.lookup_warn env.now x.now }
-{
-    for f in env {
-        match in_frame(&f.binds, x) {
-            Some(Bound::Implicit) => {}
-            Some(_) => return true,
-            None => {}
-        }
-    }
-    false
-}
-
-/// Whether the top scope assigns the name (`sc.implicit_in`).
-fn implicit_in(env: &[Frame], x: &[u8]) -> bool
-    ensures { result ≡ sc.implicit_in env.now x.now }
-{
-    for f in env {
-        match in_frame(&f.binds, x) {
-            Some(Bound::Implicit) => return true,
-            _ => {}
         }
     }
     false
@@ -237,33 +195,40 @@ fn has(list: &[Vec<u8>], x: &[u8]) -> bool
 fn none_direct() -> Direct
     ensures { result ≡ sc.none_direct }
 {
-    Direct { assigned: Vec::new(), locals: Vec::new(), globals: Vec::new() }
+    Direct { assigned: Vec::new(), decls: Vec::new() }
 }
 
 fn join(a: Direct, b: Direct) -> Direct
     ensures { result ≡ sc.join a b }
 {
-    let Direct { mut assigned, mut locals, globals: mut g1 } = a;
-    let Direct { assigned: mut a2, locals: mut l2, mut globals } = b;
+    let Direct { mut assigned, mut decls } = a;
+    let Direct { assigned: mut a2, decls: mut d2 } = b;
     assigned.append(&mut a2);
-    locals.append(&mut l2);
-    globals.append(&mut g1);
-    Direct { assigned, locals, globals }
+    decls.append(&mut d2);
+    Direct { assigned, decls }
 }
 
-/// What a core tree declares and assigns directly (`sc.direct`).
+fn decl(x: &[u8], global: bool) -> Vec<(Vec<u8>, bool)>
+    ensures { result ≡ (x.now, global) ∷ [] }
+{
+    let mut v = Vec::new();
+    v.push((copy(x), global));
+    v
+}
+
+/// What a core tree assigns and declares directly (`sc.direct`).
 fn direct(c: &Core) -> Direct
     ensures { result ≡ sc.direct c.now }
 {
     match c {
         Core::App(p) => join(direct(&p.0), direct(&p.1)),
         Core::Assign(x, v) => {
-            let mine = Direct { assigned: one(copy(x)), locals: Vec::new(), globals: Vec::new() };
+            let mine = Direct { assigned: one(copy(x)), decls: Vec::new() };
             join(mine, direct(v))
         }
-        Core::DeclLocal(x) => Direct { assigned: Vec::new(), locals: one(copy(x)), globals: Vec::new() },
-        Core::NextElem(x) => Direct { assigned: one(copy(x)), locals: Vec::new(), globals: Vec::new() },
-        Core::DeclGlobal(x) => Direct { assigned: Vec::new(), locals: Vec::new(), globals: one(copy(x)) },
+        Core::DeclLocal(x) => Direct { assigned: Vec::new(), decls: decl(x, false) },
+        Core::DeclGlobal(x) => Direct { assigned: Vec::new(), decls: decl(x, true) },
+        Core::NextElem(x) => Direct { assigned: one(copy(x)), decls: Vec::new() },
         Core::Seq(p) => join(direct(&p.0), direct(&p.1)),
         Core::LetIn(_, _, p) => direct(&p.0),
         Core::LoopFor(p) => join(direct(&p.0), direct(&p.1)),
@@ -298,45 +263,54 @@ fn fail(st: &mut State, e: Error)
     }
 }
 
-/// Each local not yet in the frame, a new one (`sc.open_locals`).
-fn open_locals(xs: &[Vec<u8>], o: &mut Opening)
-    ensures { o.new ≡ sc.open_locals xs.now o.old }
+/// Each declaration in tree order (`sc.open_decls`).
+fn open_decls(ds: &[(Vec<u8>, bool)], o: &mut Opening)
+    ensures { o.new ≡ sc.open_decls ds.now o.old }
 {
-    for x in xs {
+    for d in ds {
+        let x = &d.0;
+        let g = d.1;
         match in_frame(&o.binds, x) {
-            Some(_) => {}
+            Some(Bound::Local(_)) => {
+                if g {
+                    fail(&mut o.st, Error::Conflict(true, copy(x)));
+                }
+            }
+            Some(_) => {
+                if !g {
+                    fail(&mut o.st, Error::Conflict(false, copy(x)));
+                }
+            }
             None => {
-                let k = o.st.names.len();
-                o.binds.push((copy(x), Bound::Local(k)));
-                o.ids.push(k);
-                o.st.names.push(copy(x));
+                if g {
+                    o.binds.push((copy(x), Bound::Declared));
+                } else {
+                    let k = o.st.names.len();
+                    o.binds.push((copy(x), Bound::Local(k)));
+                    o.ids.push(k);
+                    o.st.names.push(copy(x));
+                }
             }
         }
     }
 }
 
-/// Each declared global, with E1 and E2 (`sc.open_globals`).
-fn open_globals(env: &[Frame], gs: &[Vec<u8>], o: &mut Opening)
-    ensures { o.new ≡ sc.open_globals env.now gs.now o.old }
+/// A new local for an assigned name, which warns when `ambiguous` (`sc.new_local`).
+fn new_local(ambiguous: bool, a: &[u8], o: &mut Opening)
+    ensures { o.new ≡ sc.new_local ambiguous a.now o.old }
 {
-    for g in gs {
-        match in_frame(&o.binds, g) {
-            Some(Bound::Local(_)) => fail(&mut o.st, Error::Both(copy(g))),
-            Some(_) => {}
-            None => match lookup(env, g) {
-                Some(Bound::Local(_)) => {
-                    o.binds.push((copy(g), Bound::Declared));
-                    fail(&mut o.st, Error::Enclosing(copy(g)));
-                }
-                _ => o.binds.push((copy(g), Bound::Declared)),
-            },
-        }
+    if ambiguous {
+        o.st.warns.push(copy(a));
     }
+    let k = o.st.names.len();
+    o.binds.push((copy(a), Bound::Local(k)));
+    o.ids.push(k);
+    o.st.names.push(copy(a));
 }
 
 /// Each name the block only assigns (`sc.open_assigned`).
-fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, neutral_ok: bool, xs: &[Vec<u8>], o: &mut Opening)
-    ensures { o.new ≡ sc.open_assigned known.now env.now top neutral_ok xs.now o.old }
+fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, permeable: bool, xs: &[Vec<u8>], o: &mut Opening)
+    ensures { o.new ≡ sc.open_assigned known.now env.now top permeable xs.now o.old }
 {
     for a in xs {
         match in_frame(&o.binds, a) {
@@ -345,17 +319,13 @@ fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, neutral_ok: bool, 
                 if top {
                     o.binds.push((copy(a), Bound::Implicit));
                 } else {
-                    match lookup_assign(env, a) {
-                        Some(_) => {}
-                        None => {
-                            let exists = has(known, a) | implicit_in(env, a);
-                            if neutral_ok & exists & !lookup_warn(env, a) {
-                                o.st.warns.push(copy(a));
+                    match lookup(env, a) {
+                        None => new_local(permeable & has(known, a), a, o),
+                        Some(Bound::Local(_)) => {}
+                        Some(_) => {
+                            if top_global(env, a) {
+                                new_local(permeable, a, o);
                             }
-                            let k = o.st.names.len();
-                            o.binds.push((copy(a), Bound::Local(k)));
-                            o.ids.push(k);
-                            o.st.names.push(copy(a));
                         }
                     }
                 }
@@ -364,61 +334,35 @@ fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, neutral_ok: bool, 
     }
 }
 
-fn def_names(def: &Option<Vec<u8>>) -> Vec<Vec<u8>>
-    ensures { result ≡ sc.def_names def.now }
-{
-    match def {
-        Some(x) => one(copy(x)),
-        None => Vec::new(),
-    }
-}
-
-fn def_ids(k: usize, def: &Option<Vec<u8>>) -> Vec<usize>
-    ensures { result ≡ sc.def_ids k def.now }
+fn def_decl(def: Option<Vec<u8>>) -> Vec<(Vec<u8>, bool)>
+    ensures { result ≡ sc.def_decl def }
 {
     let mut v = Vec::new();
     match def {
-        Some(_) => v.push(k),
+        Some(x) => v.push((x, false)),
         None => {}
     }
     v
 }
 
-fn def_binds(k: usize, def: Option<Vec<u8>>) -> Vec<(Vec<u8>, Bound)>
-    ensures { result ≡ sc.def_binds k def }
-{
-    let mut v = Vec::new();
-    match def {
-        Some(x) => v.push((x, Bound::Local(k))),
-        None => {}
-    }
-    v
-}
-
-/// A block's frame and its new locals' ids (`sc.open_block`): its own variable (`def`) gets the first
-/// id, but is found after its `local`s.
+/// A block's frame and its new locals' ids (`sc.open_block`): its own variable (`def`) is its first
+/// `local`.
 fn open_block(
     known: &[Vec<u8>],
     env: &[Frame],
     top: bool,
-    neutral_ok: bool,
+    permeable: bool,
     def: Option<Vec<u8>>,
     d: &Direct,
     st: State,
 ) -> (Frame, Vec<usize>, State)
-    ensures { result ≡ sc.open_block known.now env.now top neutral_ok def d.now st }
+    ensures { result ≡ sc.open_block known.now env.now top permeable def d.now st }
 {
-    let State { mut names, warns, err } = st;
-    let k = names.len();
-    let mut more = def_names(&def);
-    names.append(&mut more);
-    let ids = def_ids(k, &def);
-    let mut tail = def_binds(k, def);
-    let mut o = Opening { binds: Vec::new(), ids, st: State { names, warns, err } };
-    open_locals(&d.locals, &mut o);
-    o.binds.append(&mut tail);
-    open_globals(env, &d.globals, &mut o);
-    open_assigned(known, env, top, neutral_ok, &d.assigned, &mut o);
+    let ds = def_decl(def);
+    let mut o = Opening { binds: Vec::new(), ids: Vec::new(), st };
+    open_decls(&ds, &mut o);
+    open_decls(&d.decls, &mut o);
+    open_assigned(known, env, top, permeable, &d.assigned, &mut o);
     let Opening { binds, ids, st } = o;
     (Frame { top, binds }, ids, st)
 }

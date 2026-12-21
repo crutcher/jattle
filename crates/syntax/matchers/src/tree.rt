@@ -1,7 +1,7 @@
 //! Syntax trees as green text, and `tree_is`, which matches one against the text that Julia's own
 //! parser gives.
 //!
-//! `parse(src)` runs syntax's parser, and `green(&nodes)` writes its tree as
+//! `parse(src)` runs syntax's parser, and `green(src, &nodes)` writes its tree as
 //! tests/conformance/tools/green.jl writes JuliaSyntax's: a `Line` for each node, in preorder,
 //! with its depth, its head and the suffixes of its flags (`call-i`, `(-t`), its span, and for an
 //! inner node its number of children. A `Tombstone` is no child: its children are its parent's,
@@ -11,6 +11,7 @@
 //! derived). A failure shows the smallest subtree that differs: the subtree of the first line that
 //! differs, on each side.
 
+use crate::julia::{julia_token, own_kind};
 use crate::names::{head_name, names};
 use expect::{Matcher, Show, Text};
 use lexer::lexer::tokenize;
@@ -64,14 +65,17 @@ pub fn parse(src: &[u8]) -> Vec<Node> {
     state.out
 }
 
-/// Julia's name of a head, before the suffixes of its flags.
+/// Julia's name of a head, before the suffixes of its flags. An operator outside ASCII is named by
+/// its character if it keeps a kind of its own in 1.14, and is an `Operator` if not.
 fn push_head(out: &mut Vec<u8>, head: Head) {
     match head {
         Head::Token(kind) => match names(kind) {
             Some((_, julia)) => out.extend_from_slice(julia.as_bytes()),
             None => {
                 if let Kind::UnicodeOperator(c) = kind {
-                    if let Some(ch) = char::from_u32(c) {
+                    if !own_kind(c) {
+                        out.extend_from_slice(b"Operator");
+                    } else if let Some(ch) = char::from_u32(c) {
                         let mut buffer = [0u8; 4];
                         out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
                     }
@@ -101,7 +105,12 @@ fn is_one_of(name: &[u8], names: &[&[u8]]) -> bool {
 pub fn untokenize(head: Head, flags: u16) -> Vec<u8> {
     let mut s: Vec<u8> = Vec::new();
     push_head(&mut s, head);
-    let name: Vec<u8> = s.clone();
+    with_flags(s, flags)
+}
+
+/// A name with the suffixes of a node's flags.
+fn with_flags(name: Vec<u8>, flags: u16) -> Vec<u8> {
+    let mut s: Vec<u8> = name.clone();
     if flags & 1 != 0 {
         s.extend_from_slice(b"-t");
     }
@@ -113,7 +122,7 @@ pub fn untokenize(head: Head, flags: u16) -> Vec<u8> {
     } else if call == 3 << 3 {
         s.extend_from_slice(b"-post");
     }
-    if is_one_of(&name, &[b"nrow", b"ncat", b"typed_ncat"]) {
+    if is_one_of(&name, &[b"nrow", b"ncat", b"typed_ncat", b"DotsIdentifier"]) {
         let n = (flags >> 8) & 0xff;
         if n != 0 {
             s.push(b'-');
@@ -151,10 +160,18 @@ pub fn untokenize(head: Head, flags: u16) -> Vec<u8> {
             s.extend_from_slice(b"-,");
         }
     }
-    if flags & 4 != 0 {
-        s.extend_from_slice(b"-suf");
-    }
     s
+}
+
+/// A leaf's name with its flags: a token the parser kept as the lexer gave it is named as 1.14 names
+/// it, from its text (a suffixed operator is an `Operator`).
+fn leaf_name(node: &Node, text: &[u8]) -> Vec<u8> {
+    if let Head::Token(kind) = node.head {
+        if kind == node.orig {
+            return with_flags(julia_token(kind, text).0, node.flags);
+        }
+    }
+    untokenize(node.head, node.flags)
 }
 
 /// Whether a node is a tombstone, which is no child of its parent.
@@ -165,10 +182,11 @@ fn is_tombstone(node: &Node) -> bool {
     }
 }
 
-/// The green tree of `nodes`, which are in postorder with the root last, as lines in preorder.
-/// A node whose count of descendants runs past the start is cut there.
+/// The green tree of `nodes`, which are in postorder with the root last, as lines in preorder; `src`
+/// is what their leaves cover, in order. A node whose count of descendants runs past the start is
+/// cut there.
 #[partial]
-pub fn green(nodes: &[Node]) -> Vec<Line> {
+pub fn green(src: &[u8], nodes: &[Node]) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     if nodes.len() == 0 {
         return out;
@@ -176,13 +194,19 @@ pub fn green(nodes: &[Node]) -> Vec<Line> {
     // What is left to write, the next on top: a node's index and depth.
     let mut todo: Vec<(usize, usize)> = Vec::new();
     todo.push((nodes.len() - 1, 0));
+    // Where the next leaf starts: leaves come in the order of the source.
+    let mut at: usize = 0;
     while let Some((end, depth)) = todo.pop() {
         let Some(node) = nodes.get(end) else { continue };
-        let head = untokenize(node.head, node.flags);
         if node.leaf {
+            let from = if at < src.len() { at } else { src.len() };
+            let to = if node.span < src.len() - from { from + node.span } else { src.len() };
+            let head = leaf_name(node, &src[from..to]);
+            at = to;
             out.push(Line { depth, head, span: node.span, children: None });
             continue;
         }
+        let head = untokenize(node.head, node.flags);
         // The children, the last first: each starts below the one after it.
         let mut children: Vec<usize> = Vec::new();
         let first = end.saturating_sub(node.descendants);
@@ -334,6 +358,6 @@ impl<L: PartialEq + Show + Nested> Matcher<Vec<L>> for TreeIs<L> {
 /// The green tree of `src`, as a test reads it.
 #[partial]
 pub fn green_of(src: &[u8]) -> Vec<Line> {
-    green(&parse(src))
+    green(src, &parse(src))
 }
 

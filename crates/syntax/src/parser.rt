@@ -9,7 +9,7 @@ use lexer::kinds::code;
 use crate::classes::{is_operator, Prec};
 use crate::stream::{
     bump, bump_as, bump_invisible, bump_trivia, diagnose, diagnose_between, diagnose_next, diagnose_since, diagnose_space, emit, emit_error, give, invisible_error, is_trivia,
-    glue_two, node_at, peek_token, position, put_placeholder, put_tombstone, split_dot_dotdot, split_into_dots, bump_rest, quiet_error, start, reset_node, same, split_last, Ahead, Brackets, Cat, Ctx, Sep, Dotted, Mark, State,
+    glue_two, node_at, peek_token, position, put_placeholder, put_tombstone, bump_rest, quiet_error, start, reset_node, same, Ahead, Brackets, Cat, Ctx, Sep, Dotted, Mark, State,
 };
 use crate::tree::{Head, Node};
 
@@ -46,8 +46,9 @@ pub enum After {
     AfterUnary(bool),
     /// `parse_string`'s `$(...)`: never `parameters`
     AfterInterp,
-    /// `parse_function_signature`'s `(...)`: `parameters` if it is an anonymous function's arguments
-    AfterFunction,
+    /// `parse_function_signature`'s `(...)`, with its mark: `parameters` if it is an anonymous
+    /// function's arguments
+    AfterFunction(Mark),
 }
 
 /// `parse_call_chain`'s state: its mark, whether it is a macro call and its name is still being read,
@@ -186,6 +187,9 @@ pub fn head_code(h: Head) -> usize
         Head::ErrorInvalidEscapeSequence => 1045,
         Head::ErrorNumericOverflow => 1046,
         Head::ErrorOverLongCharacter => 1047,
+        Head::OpEq => 1048,
+        Head::DotsIdentifier => 1049,
+        Head::Splat => 1050,
     }
 }
 
@@ -225,6 +229,20 @@ pub fn is_continuation(ctx: Ctx, k: Kind) -> bool
     is_block_continuation_keyword(k) && !(ctx.end_symbol && same(k, Kind::KwEnd))
 }
 
+/// `is_closer_or_newline`
+pub fn is_closer_or_newline(ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.is_closer_or_newline ctx k }
+{
+    is_closing_token(ctx, k) || same(k, Kind::NewlineWs)
+}
+
+/// `is_nd_resword_closer`: what ends `return`, `break` or `continue`, which have no `end`.
+pub fn is_nd_resword_closer(ctx: Ctx, k: Kind) -> bool
+    ensures { result ≡ spec.is_nd_resword_closer ctx k }
+{
+    is_closer_or_newline(ctx, k) || (same(k, Kind::Colon) && !ctx.range_colon_enabled)
+}
+
 /// `is_initial_reserved_word`
 pub fn is_initial_reserved_word(ctx: Ctx, k: Kind) -> bool
     ensures { result ≡ spec.is_initial_reserved_word ctx k }
@@ -233,7 +251,8 @@ pub fn is_initial_reserved_word(ctx: Ctx, k: Kind) -> bool
         || same(k, Kind::KwTry) || same(k, Kind::KwReturn) || same(k, Kind::KwBreak) || same(k, Kind::KwContinue)
         || same(k, Kind::KwFunction) || same(k, Kind::KwMacro) || same(k, Kind::KwQuote) || same(k, Kind::KwLet)
         || same(k, Kind::KwLocal) || same(k, Kind::KwGlobal) || same(k, Kind::KwConst) || same(k, Kind::KwDo)
-        || same(k, Kind::KwStruct) || same(k, Kind::KwModule) || same(k, Kind::KwBaremodule) || same(k, Kind::KwUsing)
+        || same(k, Kind::KwStruct) || same(k, Kind::KwTypegroup) || same(k, Kind::KwModule) || same(k, Kind::KwBaremodule)
+        || same(k, Kind::KwUsing)
         || same(k, Kind::KwImport) || same(k, Kind::KwExport))
         && !(same(k, Kind::KwBegin) && ctx.end_symbol)
 }
@@ -272,7 +291,8 @@ pub fn is_block_form(h: Head) -> bool
     match h {
         Head::Token(k) => same(k, Kind::KwQuote) || same(k, Kind::KwIf) || same(k, Kind::KwFor) || same(k, Kind::KwWhile)
             || same(k, Kind::KwLet) || same(k, Kind::KwFunction) || same(k, Kind::KwMacro) || same(k, Kind::KwAbstract)
-            || same(k, Kind::KwPrimitive) || same(k, Kind::KwStruct) || same(k, Kind::KwTry) || same(k, Kind::KwModule),
+            || same(k, Kind::KwPrimitive) || same(k, Kind::KwStruct) || same(k, Kind::KwTypegroup) || same(k, Kind::KwTry)
+            || same(k, Kind::KwModule),
         _ => false,
     }
 }
@@ -291,14 +311,29 @@ pub fn is_type_operator(k: Kind, isdot: bool) -> bool
     (same(k, Kind::Subtype) || same(k, Kind::Supertype)) && !isdot
 }
 
-/// `is_unary_op`
+/// JuliaSyntax's `'` kind: the adjoint, or a character's quote, which Jattle's lexer tells apart.
+pub fn is_tick(k: Kind) -> bool
+    ensures { result ≡ spec.is_tick k }
+{
+    same(k, Kind::Prime) || same(k, Kind::CharQuote)
+}
+
+/// `kind(t) == K"'"`: a suffixed `'` (`'ᵀ`) is 1.14's `Operator`.
+pub fn is_tick_token(t: Ahead) -> bool
+    ensures { result ≡ spec.is_tick_token t }
+{
+    is_tick(t.kind) && !t.suffix
+}
+
+/// `is_unary_op`. A suffixed operator is 1.14's `Operator`, which is none of these.
 pub fn is_unary_op(t: Ahead, isdot: bool) -> bool
     ensures { result ≡ spec.is_unary_op t isdot }
 {
     let k = t.kind;
     !t.suffix
         && (((same(k, Kind::Subtype) || same(k, Kind::Supertype)) && !isdot)
-            || same(k, Kind::Plus) || same(k, Kind::Minus) || same(k, Kind::Not) || same(k, Kind::Tilde)
+            || same(k, Kind::Plus) || same(k, Kind::PlusPercent) || same(k, Kind::Minus) || same(k, Kind::MinusPercent)
+            || same(k, Kind::Not) || same(k, Kind::Tilde)
             || same(k, Kind::UnicodeOperator(172)) || same(k, Kind::UnicodeOperator(8730))
             || same(k, Kind::UnicodeOperator(8731)) || same(k, Kind::UnicodeOperator(8732))
             || same(k, Kind::UnicodeOperator(8902)) || same(k, Kind::UnicodeOperator(177))
@@ -311,17 +346,18 @@ pub fn is_both_unary_and_binary(t: Ahead, isdot: bool) -> bool
 {
     let k = t.kind;
     !t.suffix
-        && (same(k, Kind::Plus) || same(k, Kind::Minus) || same(k, Kind::UnicodeOperator(8902))
+        && (same(k, Kind::Plus) || same(k, Kind::PlusPercent) || same(k, Kind::Minus) || same(k, Kind::MinusPercent)
+            || same(k, Kind::UnicodeOperator(8902))
             || same(k, Kind::UnicodeOperator(177)) || same(k, Kind::UnicodeOperator(8723))
             || ((same(k, Kind::Dollar) || same(k, Kind::Amp) || same(k, Kind::Tilde)) && !isdot))
 }
 
-/// `is_syntactic_operator`
+/// `is_syntactic_operator`: `&&`, `||`, `.`, `->`, and the syntactic assignments, of the tokens.
 pub fn is_syntactic_operator(k: Kind) -> bool
     ensures { result ≡ spec.is_syntactic_operator k }
 {
-    same(k, Kind::AmpAmp) || same(k, Kind::BarBar) || same(k, Kind::Dot) || same(k, Kind::DotDotDot)
-        || same(k, Kind::Arrow) || same(k, Kind::Eq) || same(k, Kind::OpEq) || same(k, Kind::ColonEq)
+    same(k, Kind::AmpAmp) || same(k, Kind::BarBar) || same(k, Kind::Dot) || same(k, Kind::Arrow) || same(k, Kind::Eq)
+        || same(k, Kind::ColonEq)
 }
 
 /// `is_valid_identifier`
@@ -633,29 +669,47 @@ pub fn bump_trivia_error(flags: u16, nl: bool, message: Vec<u8>, src: &[u8], tok
     emit_error(mark, Head::Error, flags, message, src, tokens, s);
 }
 
-/// `peek_dotted_op_token`: the next token, or the operator after a `.` right before it.
-pub fn peek_dotted(allow_space: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Dotted
+/// `peek_dotted_op_token`: the next token, or the operator after a `.` right before it, with no
+/// space between. Two dots are the dotted `.` (the operator `..`), unless a third follows.
+pub fn peek_dotted(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Dotted
     requires { m.fits src.now tokens.now s.now }
-    ensures { result ≡ spec.peek_dotted allow_space ctx (m.model src.now tokens.now s.now) }
+    ensures { result ≡ spec.peek_dotted ctx (m.model src.now tokens.now s.now) }
 {
     let t = peek_t(1, ctx, src, tokens, s);
     let t2 = peek_t(2, ctx, src, tokens, s);
-    if same(t.kind, Kind::Dot) && is_operator(t2.kind) && (allow_space || !t2.space) {
-        Dotted { dot: true, t: t2 }
-    } else {
-        Dotted { dot: false, t }
-    }
+    let dot = same(t.kind, Kind::Dot) && !t2.space && is_operator(t2.kind)
+        && !(same(t2.kind, Kind::Dot) && same(peek_t(3, ctx, src, tokens, s).kind, Kind::Dot));
+    let u = if dot { t2 } else { t };
+    Dotted { dot, assign: same(u.kind, Kind::CompoundOp), t: u }
 }
 
-/// `bump_dotted`, with its `remap_kind` if there is one. With `dot_node`, the `.` and the operator
-/// become a `.` node.
-pub fn bump_dotted(isdot: bool, flags: u16, dot_node: bool, remap: Option<Kind>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+/// Whether a token after `..` begins an operand, so that no space is needed: `: :: $ '`.
+pub fn begins_operand(t: Ahead) -> bool
+    ensures { result ≡ spec.begins_operand t }
+{
+    same(t.kind, Kind::Colon) || same(t.kind, Kind::ColonColon) || same(t.kind, Kind::Dollar) || (is_tick(t.kind) && !t.suffix)
+}
+
+/// `bump_dotted(ps, isdot, t, flags)`, with its `remap_kind` if there is one. With `dot_node`, the
+/// `.` and the operator become a `.` node. The dotted `.` is `..`: a `DotsIdentifier`, and an error
+/// if another operator follows with no space between.
+pub fn bump_dotted(isdot: bool, t: Ahead, flags: u16, dot_node: bool, remap: Option<Kind>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { flags < 1024 }
     requires { m.fits src.now tokens.now s.old }
-    ensures { m.model src.now tokens.now s.new ≡ spec.bump_dotted isdot flags dot_node remap ctx (m.model src.now tokens.now s.old) }
+    ensures { m.model src.now tokens.now s.new ≡ spec.bump_dotted isdot t flags dot_node remap ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
     let dotmark = position(src, tokens, s);
+    if isdot && same(t.kind, Kind::Dot) {
+        bump_c(1, ctx, src, tokens, s);
+        bump_c(1, ctx, src, tokens, s);
+        emit(dotmark, Head::DotsIdentifier, 512, src, tokens, s);
+        let nt = peek_t(1, ctx, src, tokens, s);
+        if is_operator(nt.kind) && !nt.space && !begins_operand(nt) {
+            invisible_error(1, bytes_of(b"`..` here is interpreted as a binary operator. A space is required if followed by another operator."), src, tokens, s);
+        }
+        return;
+    }
     if isdot {
         bump_c(1, ctx, src, tokens, s);
     }
@@ -690,11 +744,12 @@ pub fn dotted(k: Kind) -> Head
     }
 }
 
-/// The flags of a token as a node's: the suffix flag, if it has one.
+/// `flags(t)`: a token's flags as a node's. In 1.14 an operator's token carries only its
+/// precedence, as numeric flags, which no output shows; Jattle gives none.
 pub fn token_flags(t: Ahead) -> u16
     ensures { result ≡ spec.token_flags t }
 {
-    if t.suffix { 4 } else { 0 }
+    0
 }
 
 /// `emit_braces(ps, mark, ckind, cflags, dim)`
@@ -748,9 +803,10 @@ pub fn prec_code(p: Prec) -> u8
 {
     match p {
         Prec::NoPrec => 0, Prec::Assignment => 1, Prec::Pair => 2, Prec::Conditional => 3, Prec::Arrow => 4,
-        Prec::LazyOr => 5, Prec::LazyAnd => 6, Prec::Comparison => 7, Prec::Pipe => 8, Prec::Colon => 9,
-        Prec::Plus => 10, Prec::Bitshift => 11, Prec::Times => 12, Prec::Rational => 13, Prec::Power => 14,
-        Prec::Decl => 15, Prec::Where => 16, Prec::Dot => 17, Prec::UnicodeOps => 18,
+        Prec::LazyOr => 5, Prec::LazyAnd => 6, Prec::Comparison => 7, Prec::PipeLt => 8, Prec::PipeGt => 9,
+        Prec::Colon => 10, Prec::Plus => 11, Prec::Bitshift => 12, Prec::Times => 13, Prec::Rational => 14,
+        Prec::Power => 15, Prec::Decl => 16, Prec::Where => 17, Prec::Dot => 18, Prec::Quote => 19,
+        Prec::CompoundAssign => 20,
     }
 }
 
@@ -767,8 +823,8 @@ pub fn op_test(test: OpTest, k: Kind) -> bool
 {
     match test {
         OpTest::ByPrec(p) => same_prec(prec(k), p),
-        OpTest::PipeGtOp => same(k, Kind::RPipe),
-        OpTest::PipeLtOp => same(k, Kind::LPipe),
+        OpTest::PipeGtOp => same_prec(prec(k), Prec::PipeGt),
+        OpTest::PipeLtOp => same_prec(prec(k), Prec::PipeLt),
     }
 }
 
@@ -851,7 +907,7 @@ pub fn without_range_colon(ctx: Ctx) -> Ctx
     ensures { result ≡ spec.without_range_colon ctx }
 {
     Ctx { range_colon_enabled: false, space_sensitive: ctx.space_sensitive, for_generator: ctx.for_generator,
-          end_symbol: ctx.end_symbol, whitespace_newline: ctx.whitespace_newline, where_enabled: ctx.where_enabled }
+          end_symbol: ctx.end_symbol, whitespace_newline: ctx.whitespace_newline, where_enabled: ctx.where_enabled, paren_byte: ctx.paren_byte }
 }
 
 /// `ParseState(ps, where_enabled=false)`
@@ -859,7 +915,7 @@ pub fn without_where(ctx: Ctx) -> Ctx
     ensures { result ≡ spec.without_where ctx }
 {
     Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive, for_generator: ctx.for_generator,
-          end_symbol: ctx.end_symbol, whitespace_newline: ctx.whitespace_newline, where_enabled: false }
+          end_symbol: ctx.end_symbol, whitespace_newline: ctx.whitespace_newline, where_enabled: false, paren_byte: ctx.paren_byte }
 }
 
 /// `parse_range`, after its loop: a trailing `...`
@@ -868,9 +924,13 @@ pub fn range_splat(mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut S
     ensures { m.model src.now tokens.now s.new ≡ spec.range_splat mark ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
-    if same(peek_k(ctx, src, tokens, s), Kind::DotDotDot) {
+    if same(peek_k(ctx, src, tokens, s), Kind::Dot) && same(peek_t(2, ctx, src, tokens, s).kind, Kind::Dot)
+        && same(peek_t(3, ctx, src, tokens, s).kind, Kind::Dot)
+    {
         bump_c(1, ctx, src, tokens, s);
-        emit(mark, Head::Token(Kind::DotDotDot), 0, src, tokens, s);
+        bump_c(1, ctx, src, tokens, s);
+        bump_c(1, ctx, src, tokens, s);
+        emit(mark, Head::Splat, 0, src, tokens, s);
     }
 }
 
@@ -878,7 +938,8 @@ pub fn range_splat(mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut S
 pub fn is_chain_op(chain: Kind, k: Kind) -> bool
     ensures { result ≡ spec.is_chain_op chain k }
 {
-    same(k, chain) || (same(chain, Kind::Plus) && same(k, Kind::PlusPlus))
+    same(k, chain) || (same(chain, Kind::Plus) && (same(k, Kind::PlusPlus) || same(k, Kind::PlusPercent)))
+        || (same(chain, Kind::Star) && same(k, Kind::StarPercent))
 }
 
 /// In a space-sensitive context, whitespace before the next token and none after it.
@@ -1062,7 +1123,7 @@ pub fn not_unary_start(d: Dotted) -> bool
     ensures { result ≡ spec.not_unary_start d }
 {
     let k = d.t.kind;
-    !is_operator(k) || is_word_operator(k) || same(k, Kind::Colon) || same(k, Kind::Prime)
+    !is_operator(k) || is_word_operator(k) || same(k, Kind::Colon) || is_tick_token(d.t)
         || (is_syntactic_unary_op(k) && !d.dot) || is_syntactic_operator(k)
 }
 
@@ -1106,9 +1167,9 @@ pub fn unary_plain(d: usize, mark: Mark, dt: Dotted, ctx: Ctx, src: &[u8], token
 {
     let op_k = dt.t.kind;
     if is_unary_op(dt.t, dt.dot) {
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
     } else {
-        bump_dotted(dt.dot, 0, true, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, true, Some(Kind::Identifier), ctx, src, tokens, s);
         emit_error(mark, Head::Error, 0, bytes_of(b"not a unary operator"), src, tokens, s);
     }
     let op_pos = position(src, tokens, s);
@@ -1127,7 +1188,7 @@ pub fn parse_unary_paren(d: usize, mark: Mark, dt: Dotted, t2: Ahead, ctx: Ctx, 
     ensures { m.model src.now tokens.now s.new ≡ spec.parse_unary_paren (m.runs tokens.now d) mark dt t2 ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
-    bump_dotted(dt.dot, 0, true, Some(Kind::Identifier), ctx, src, tokens, s);
+    bump_dotted(dt.dot, dt.t, 0, true, Some(Kind::Identifier), ctx, src, tokens, s);
     let op_pos = s.out.len();
     let ws_mark = position(src, tokens, s);
     if t2.space {
@@ -1200,7 +1261,7 @@ pub fn space_sensitive(ctx: Ctx) -> Ctx
     ensures { result ≡ spec.space_sensitive ctx }
 {
     Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: true, for_generator: ctx.for_generator,
-          end_symbol: ctx.end_symbol, whitespace_newline: false, where_enabled: ctx.where_enabled }
+          end_symbol: ctx.end_symbol, whitespace_newline: false, where_enabled: ctx.where_enabled, paren_byte: ctx.paren_byte }
 }
 
 /// The context with `end` as a symbol.
@@ -1209,7 +1270,7 @@ pub fn with_end_symbol(ctx: Ctx) -> Ctx
 {
     Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive,
           for_generator: ctx.for_generator, end_symbol: true, whitespace_newline: ctx.whitespace_newline,
-          where_enabled: ctx.where_enabled }
+          where_enabled: ctx.where_enabled, paren_byte: ctx.paren_byte }
 }
 
 /// An opening bracket, a string or a command.
@@ -1228,17 +1289,18 @@ pub fn chain_stops(st: CallState, ctx: Ctx, t: Ahead) -> bool
 }
 
 /// `(`, `[`, `{`, `'` or `.`: what goes on with a macro's name.
-pub fn macro_goes_on(k: Kind) -> bool
-    ensures { result ≡ spec.macro_goes_on k }
+pub fn macro_goes_on(t: Ahead) -> bool
+    ensures { result ≡ spec.macro_goes_on t }
 {
-    same(k, Kind::LParen) || same(k, Kind::LBracket) || same(k, Kind::LBrace) || same(k, Kind::Prime) || same(k, Kind::Dot)
+    same(t.kind, Kind::LParen) || same(t.kind, Kind::LBracket) || same(t.kind, Kind::LBrace) || is_tick_token(t)
+        || same(t.kind, Kind::Dot)
 }
 
 /// A macro call's arguments start.
 pub fn macro_args_start(st: CallState, t: Ahead) -> bool
     ensures { result ≡ spec.macro_args_start st t }
 {
-    st.macrocall && (t.space || !macro_goes_on(t.kind))
+    st.macrocall && (t.space || !macro_goes_on(t))
 }
 
 /// `@doc` with one argument and a line break.
@@ -1306,11 +1368,12 @@ pub fn suffix_kind(k: Kind) -> Kind
 }
 
 /// `.` before an operator, which is a dotted operator.
-pub fn dot_operator(k2: Kind) -> bool
-    ensures { result ≡ spec.dot_operator k2 }
+pub fn dot_operator(t2: Ahead) -> bool
+    ensures { result ≡ spec.dot_operator t2 }
 {
+    let k2 = t2.kind;
     is_operator(k2) && !is_word_operator(k2) && !same(k2, Kind::Colon) && !same(k2, Kind::Dollar)
-        && !same(k2, Kind::Prime) && !same(k2, Kind::Question)
+        && !is_tick_token(t2) && !same(k2, Kind::Question)
 }
 
 /// Whether the chain goes on.
@@ -1323,10 +1386,10 @@ pub fn chain_goes_on(st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &
     if same(k, Kind::LParen) || same(k, Kind::LBracket) {
         return true;
     }
-    if same(k, Kind::Dot) && !dot_operator(peek_k2(ctx, src, tokens, s)) {
+    if same(k, Kind::Dot) && !dot_operator(peek_t(2, ctx, src, tokens, s)) {
         return true;
     }
-    (same(k, Kind::Prime) && !t.space) || same(k, Kind::LBrace) || strmac_start(st, t)
+    (same_prec(prec(k), Prec::Quote) && !t.space) || same(k, Kind::LBrace) || strmac_start(st, t)
 }
 
 /// `parse_call_chain`'s state at its start.
@@ -1393,6 +1456,17 @@ pub fn chain_prime(st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mu
     without_strmac(st)
 }
 
+/// `f.[x]` and `f.{x}`: the brackets parsed as an array, in an error.
+pub fn dot_bracket(d: usize, st: CallState, k: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.dot_bracket (m.runs tokens.now d) st k ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_c(1, ctx, src, tokens, s);
+    parse_cat(d, if same(k, Kind::LBracket) { Kind::RBracket } else { Kind::RBrace }, ctx.end_symbol, with_end_symbol(ctx), src, tokens, s);
+    emit_error(st.mark, Head::Error, 0, bytes_of(b"brackets are not allowed after `.`"), src, tokens, s);
+}
+
 pub fn dot_prime(st: CallState, emark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
     ensures { m.model src.now tokens.now s.new ≡ spec.dot_prime st emark ctx (m.model src.now tokens.now s.old) }
@@ -1410,7 +1484,7 @@ pub fn chain_macro_args(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &
 {
     let sctx = space_sensitive(ctx);
     macro_name_done(st, src, tokens, s);
-    parse_space_separated(d, 0, sctx, src, tokens, s);
+    parse_space_separated(d, ctx.paren_byte > 0 && ctx.paren_byte - 1 == st.mark.byte, 0, sctx, src, tokens, s);
     if doc_body(st, sctx, src, tokens, s) {
         bump_c(0, sctx, src, tokens, s);
         parse_eq(d, sctx, src, tokens, s);
@@ -1615,8 +1689,12 @@ pub fn chain_dot(d: usize, st0: CallState, ctx: Ctx, src: &[u8], tokens: &[Token
     if same(k3, Kind::At) {
         return dot_at(d, st, ctx, src, tokens, s);
     }
-    if same(k3, Kind::Prime) {
+    if is_tick_token(peek_t(1, ctx, src, tokens, s)) {
         dot_prime(st, emark, ctx, src, tokens, s);
+        return st;
+    }
+    if same(k3, Kind::LBracket) || same(k3, Kind::LBrace) {
+        dot_bracket(d, st, k3, ctx, src, tokens, s);
         return st;
     }
     dot_name(d, st, ctx, src, tokens, s)
@@ -1638,7 +1716,7 @@ pub fn chain_step(d: usize, st: CallState, ctx: Ctx, src: &[u8], tokens: &[Token
     if same(k, Kind::Dot) {
         return chain_dot(d, st, ctx, src, tokens, s);
     }
-    if same(k, Kind::Prime) {
+    if same_prec(prec(k), Prec::Quote) {
         return chain_prime(st, ctx, src, tokens, s);
     }
     if same(k, Kind::LBrace) {
@@ -1653,7 +1731,7 @@ pub fn without_end_symbol(ctx: Ctx) -> Ctx
 {
     Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive,
           for_generator: ctx.for_generator, end_symbol: false, whitespace_newline: ctx.whitespace_newline,
-          where_enabled: ctx.where_enabled }
+          where_enabled: ctx.where_enabled, paren_byte: ctx.paren_byte }
 }
 
 /// `:` before a closer, which is a bare `:`.
@@ -1719,8 +1797,14 @@ pub fn operator_atom(check: bool, dt: Dotted, mark: Mark, ctx: Ctx, src: &[u8], 
     ensures fits { m.fits src.now tokens.now s.new }
 {
     let k = dt.t.kind;
-    bump_dotted(dt.dot, 0, true, Some(if is_syntactic_operator(k) { k } else { Kind::Identifier }), ctx, src, tokens, s);
-    if both(check, !is_valid_identifier(k)) {
+    bump_dotted(dt.dot, dt.t, 0, !dt.assign, Some(if is_syntactic_operator(k) { k } else { Kind::Identifier }), ctx, src, tokens, s);
+    if dt.assign {
+        bump_c(1, ctx, src, tokens, s);
+        emit(mark, if dt.dot { Head::DotOpEq } else { Head::OpEq }, 0, src, tokens, s);
+        if check {
+            emit_error(mark, Head::Error, 0, bytes_of(b"invalid identifier"), src, tokens, s);
+        }
+    } else if both(check, !(is_valid_identifier(k) || (dt.dot && same(k, Kind::Dot)))) {
         emit_error(mark, Head::Error, 0, bytes_of(b"invalid identifier"), src, tokens, s);
     }
 }
@@ -1745,7 +1829,7 @@ pub fn char_close(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     ensures { m.model src.now tokens.now s.new ≡ spec.char_close ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
-    if same(peek_k(ctx, src, tokens, s), Kind::Prime) {
+    if is_tick_token(peek_t(1, ctx, src, tokens, s)) {
         bump_c(1, ctx, src, tokens, s);
     } else {
         invisible_error(1, bytes_of(b"unterminated character literal"), src, tokens, s);
@@ -1758,7 +1842,7 @@ pub fn char_body(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     ensures fits { m.fits src.now tokens.now s.new }
 {
     let k = peek_k(ctx, src, tokens, s);
-    if same(k, Kind::Prime) {
+    if is_tick_token(peek_t(1, ctx, src, tokens, s)) {
         invisible_error(0, bytes_of(b"empty character literal"), src, tokens, s);
         bump_c(1, ctx, src, tokens, s);
         return;
@@ -1918,15 +2002,41 @@ pub fn atom_brackets(d: usize, check: bool, has: bool, mark: Mark, k: Kind, ctx:
     }
 }
 
+/// `...` ahead: three dots.
+pub fn three_dots(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.three_dots ctx (m.model src.now tokens.now s.now) }
+{
+    same(peek_k(ctx, src, tokens, s), Kind::Dot) && same(peek_t(2, ctx, src, tokens, s).kind, Kind::Dot)
+        && same(peek_t(3, ctx, src, tokens, s).kind, Kind::Dot)
+}
+
+/// `...` as an atom: a `DotsIdentifier` with 3 as its numeric flags, which as an identifier is an error.
+pub fn dots_atom(check: bool, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.dots_atom check mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_c(1, ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    emit(mark, Head::DotsIdentifier, 768, src, tokens, s);
+    if check {
+        emit_error(mark, Head::Error, 0, bytes_of(b"invalid identifier"), src, tokens, s);
+    }
+}
+
 pub fn atom_plain(d: usize, check: bool, has: bool, mark: Mark, dt: Dotted, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
     ensures { m.model src.now tokens.now s.new ≡ spec.atom_plain (m.runs tokens.now d) check has mark dt ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
     let k = dt.t.kind;
-    if is_error(k) {
+    if three_dots(ctx, src, tokens, s) {
+        dots_atom(check, mark, ctx, src, tokens, s);
+    } else if is_error(k) {
         bump_c(0, ctx, src, tokens, s);
-    } else if same(k, Kind::Prime) {
+    } else if is_tick_token(dt.t) {
         char_atom(mark, ctx, src, tokens, s);
     } else if same(k, Kind::Char) {
         bump_id(0, ctx, src, tokens, s);
@@ -1961,7 +2071,7 @@ pub fn behind_splat(src: &[u8], tokens: &[Token], s: &State) -> bool
 {
     match behind(src, tokens, s) {
         None => false,
-        Some(h) => same_head(h, Head::Token(Kind::DotDotDot)),
+        Some(h) => same_head(h, Head::Splat),
     }
 }
 
@@ -1985,12 +2095,51 @@ pub fn paren_rule(has: bool, initial_semi: bool, commas: bool, splat: bool, semi
 }
 
 /// `parse_function_signature`'s rule.
-pub fn function_rule(commas: bool, src: &[u8], tokens: &[Token], s: &State) -> bool
+pub fn function_rule(mark: Mark, commas: bool, splat: bool, semis: usize, items: usize, src: &[u8], tokens: &[Token], s: &State) -> bool
     requires { m.fits src.now tokens.now s.now }
-    ensures { result ≡ spec.function_rule commas (m.model src.now tokens.now s.now) }
+    ensures { result ≡ spec.function_rule mark commas splat semis items (m.model src.now tokens.now s.now) }
 {
-    let k2 = peek_token(2, true, src, tokens, s).kind;
-    (!(same(k2, Kind::LParen) || same(k2, Kind::Dot)) && !was_eventually_call(src, tokens, s)) || commas
+    (!function_call_after(grouping_parens(commas, splat, semis, items), src, tokens, s)
+        && !function_parsed_call(mark, semis, src, tokens, s))
+        || commas
+}
+
+/// One item alone, which may be parentheses around a function's name.
+pub fn grouping_parens(commas: bool, splat: bool, semis: usize, items: usize) -> bool
+    ensures { result ≡ spec.grouping_parens commas splat semis items }
+{
+    !commas && !splat && semis == 0 && items == 1
+}
+
+/// Past the `)` of `function (...)`: whether a call follows. After grouping parentheses, a line break
+/// right after `)` ends the signature.
+pub fn function_call_after(grouping: bool, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.function_call_after grouping (m.model src.now tokens.now s.now) }
+{
+    let at = if same(peek_token(1, false, src, tokens, s).kind, Kind::RParen) { 2 } else { 3 };
+    let newline_after = grouping && same(peek_token(at, false, src, tokens, s).kind, Kind::NewlineWs);
+    let k = peek_token(2, grouping && !newline_after, src, tokens, s).kind;
+    same(k, Kind::LParen) || same(k, Kind::Dot)
+}
+
+/// `parsed_call`: the parentheses end in a call of their own.
+pub fn function_parsed_call(mark: Mark, semis: usize, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.function_parsed_call mark semis (m.model src.now tokens.now s.now) }
+{
+    semis == 0 && mark.count < behind_at(true, s.out.len(), src, tokens, s) && was_eventually_call(src, tokens, s)
+}
+
+/// `needs_parse_call`: a call follows the brackets; `parse_function_signature` has its own look.
+pub fn after_call(after: After, commas: bool, splat: bool, semis: usize, items: usize, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.after_call after commas splat semis items (m.model src.now tokens.now s.now) }
+{
+    match after {
+        After::AfterFunction(_) => function_call_after(grouping_parens(commas, splat, semis, items), src, tokens, s),
+        _ => call_after(src, tokens, s),
+    }
 }
 
 /// The rule of `parse_unary` before `(`.
@@ -2010,7 +2159,7 @@ pub fn after_rule(after: After, commas: bool, splat: bool, semis: usize, items: 
         After::AfterVect => true,
         After::AfterParen(has, initial_semi) => paren_rule(has, initial_semi, commas, splat, semis, items, src, tokens, s),
         After::AfterInterp => false,
-        After::AfterFunction => function_rule(commas, src, tokens, s),
+        After::AfterFunction(mark) => function_rule(mark, commas, splat, semis, items, src, tokens, s),
         After::AfterUnary(initial_semi) => unary_rule(initial_semi, commas, splat, semis, items),
     }
 }
@@ -2083,7 +2232,7 @@ pub fn bracket_ctx(ctx: Ctx) -> Ctx
     ensures { result ≡ spec.bracket_ctx ctx }
 {
     Ctx { range_colon_enabled: true, space_sensitive: false, for_generator: ctx.for_generator,
-          end_symbol: ctx.end_symbol, whitespace_newline: true, where_enabled: true }
+          end_symbol: ctx.end_symbol, whitespace_newline: true, where_enabled: true, paren_byte: ctx.paren_byte }
 }
 
 /// The context with `for` as a generator.
@@ -2091,7 +2240,7 @@ pub fn with_for_generator(ctx: Ctx) -> Ctx
     ensures { result ≡ record ctx { for_generator = true } }
 {
     Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive, for_generator: true,
-          end_symbol: ctx.end_symbol, whitespace_newline: ctx.whitespace_newline, where_enabled: ctx.where_enabled }
+          end_symbol: ctx.end_symbol, whitespace_newline: ctx.whitespace_newline, where_enabled: ctx.where_enabled, paren_byte: ctx.paren_byte }
 }
 
 /// Each `parameters` node so far, from its tombstone.
@@ -2172,7 +2321,7 @@ pub fn brackets_end(st: BracketsState, params: &mut Vec<usize>, ctx: Ctx, src: &
         params.push(s.out.len());
     }
     let needs = after_rule(st.after, st.commas, st.splat, st.semis, st.items, src, tokens, s);
-    let parse_call = call_after(src, tokens, s);
+    let parse_call = after_call(st.after, st.commas, st.splat, st.semis, st.items, src, tokens, s);
     if needs {
         reset_params(params, src, tokens, s);
     }
@@ -2198,6 +2347,30 @@ pub fn semi_step(st: BracketsState, params: &mut Vec<usize>, ctx: Ctx, src: &[u8
     BracketsState { closer: st.closer, after: st.after, gen_last: st.gen_last, has_start: true, start: start, items: st.items, semis: count_up(st.semis), commas: st.commas, splat: st.splat, trailing: st.trailing, generated: st.generated }
 }
 
+/// Bare parentheses, as `parse_paren`'s (`bare_parens`).
+pub fn is_bare(after: After) -> bool
+    ensures { result ≡ spec.is_bare after }
+{
+    match after {
+        After::AfterParen(_, _) => true,
+        _ => false,
+    }
+}
+
+/// The first item of bare parentheses knows where it starts (`paren_content_byte_index`, 1.14).
+pub fn item_ctx(st: BracketsState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> Ctx
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.item_ctx st ctx (m.model src.now tokens.now s.now) }
+{
+    if is_bare(st.after) && st.items == 0 && st.semis == 0 {
+        Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive,
+              for_generator: ctx.for_generator, end_symbol: ctx.end_symbol, whitespace_newline: ctx.whitespace_newline,
+              where_enabled: ctx.where_enabled, paren_byte: peek_t(1, ctx, src, tokens, s).first + 1 }
+    } else {
+        ctx
+    }
+}
+
 pub fn bracket_item(d: usize, st: BracketsState, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State) -> BracketsState
     requires { m.fits src.now tokens.now s.old }
     ensures { result ≡ (spec.bracket_item (m.runs tokens.now d) st ctx (m.model src.now tokens.now s.old)).0 }
@@ -2205,7 +2378,8 @@ pub fn bracket_item(d: usize, st: BracketsState, ctx: Ctx, src: &[u8], tokens: &
     ensures fits { m.fits src.now tokens.now s.new }
 {
     let mark = position(src, tokens, s);
-    parse_eq_star(d, ctx, src, tokens, s);
+    let ictx = item_ctx(st, ctx, src, tokens, s);
+    parse_eq_star(d, ictx, src, tokens, s);
     let st1 = item_state(st, src, tokens, s);
     if same(peek_token(1, true, src, tokens, s).kind, Kind::KwFor) {
         parse_generator(d, mark, ctx, src, tokens, s);
@@ -2239,11 +2413,13 @@ pub fn outer_var(ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
 }
 
 /// The closers of `recover`'s callers.
-pub fn pick_closer(iter: bool, ctx: Ctx, k: Kind) -> bool
+pub fn pick_closer(iter: usize, ctx: Ctx, k: Kind) -> bool
     ensures { result ≡ spec.pick_closer iter ctx k }
 {
-    if iter {
+    if iter == 1 {
         same(k, Kind::Comma) || same(k, Kind::NewlineWs) || is_closing_token(ctx, k)
+    } else if iter == 2 {
+        is_nd_resword_closer(ctx, k)
     } else {
         is_closing_token(ctx, k) || same(k, Kind::NewlineWs)
     }
@@ -2265,7 +2441,7 @@ pub fn tuple_flags(src: &[u8], tokens: &[Token], s: &State) -> u16
 }
 
 /// `recover`'s skipping to a closer.
-pub fn recover_skip(iter: bool, ctx: Ctx, fuel: usize, src: &[u8], tokens: &[Token], s: &mut State)
+pub fn recover_skip(iter: usize, ctx: Ctx, fuel: usize, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
     ensures { m.model src.now tokens.now s.new ≡ spec.recover_skip iter ctx fuel (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
@@ -2285,7 +2461,7 @@ pub fn recover_skip(iter: bool, ctx: Ctx, fuel: usize, src: &[u8], tokens: &[Tok
     }
 }
 
-pub fn recover(iter: bool, flags: u16, mark: Mark, message: Vec<u8>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+pub fn recover(iter: usize, flags: u16, mark: Mark, message: Vec<u8>, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
     ensures { m.model src.now tokens.now s.new ≡ spec.recover iter flags mark message ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
@@ -2322,7 +2498,7 @@ pub fn iteration_rest(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut 
         parse_pipe_lt(d, ctx, src, tokens, s);
     } else {
         let mark = position(src, tokens, s);
-        recover(true, 0, mark, bytes_of(b"invalid iteration spec: expected one of `=` `in` or `\xe2\x88\x88`"), ctx, src, tokens, s);
+        recover(1, 0, mark, bytes_of(b"invalid iteration spec: expected one of `=` `in` or `\xe2\x88\x88`"), ctx, src, tokens, s);
     }
 }
 
@@ -2429,7 +2605,7 @@ pub fn vars_assignment(d: usize, mark: Mark, n: usize, ctx: Ctx, src: &[u8], tok
 pub fn space_sep_ends(ctx: Ctx, k: Kind) -> bool
     ensures { result ≡ spec.space_sep_ends ctx k }
 {
-    is_closing_token(ctx, k) || same(k, Kind::NewlineWs) || (ctx.for_generator && same(k, Kind::KwFor))
+    is_closing_token(ctx, k) || (ctx.for_generator && same(k, Kind::KwFor))
 }
 
 /// A macro's name, as an atom.
@@ -2561,7 +2737,7 @@ pub fn normal_ctx(ctx: Ctx) -> Ctx
     ensures { result ≡ spec.normal_ctx ctx }
 {
     Ctx { range_colon_enabled: true, space_sensitive: false, for_generator: false, end_symbol: false,
-          whitespace_newline: false, where_enabled: true }
+          whitespace_newline: false, where_enabled: true, paren_byte: ctx.paren_byte }
 }
 
 /// What ends a line.
@@ -2644,6 +2820,7 @@ pub fn good_import(b: Node) -> bool
         }
     } else {
         same_head(b.head, Head::Token(Kind::Dollar)) || same_head(b.head, Head::Token(Kind::KwVar))
+            || same_head(b.head, Head::DotsIdentifier)
     }
 }
 
@@ -2652,26 +2829,6 @@ pub fn import_prefix(t: Ahead) -> bool
     ensures { result ≡ spec.import_prefix t }
 {
     same(t.kind, Kind::Colon) && !t.space
-}
-
-/// `.`, `..` or `...`
-pub fn is_dots(k: Kind) -> bool
-    ensures { result ≡ spec.is_dots k }
-{
-    same(k, Kind::Dot) || same(k, Kind::DotDot) || same(k, Kind::DotDotDot)
-}
-
-/// Dots at the start of an import path, each its own token.
-pub fn dots_split(k: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
-    requires { m.fits src.now tokens.now s.old }
-    ensures { m.model src.now tokens.now s.new ≡ spec.dots_split k ctx (m.model src.now tokens.now s.old) }
-    ensures fits { m.fits src.now tokens.now s.new }
-{
-    if same(k, Kind::Dot) {
-        bump_c(0, ctx, src, tokens, s);
-    } else {
-        split_into_dots(src, tokens, s);
-    }
 }
 
 /// Whitespace between the dots of an import path.
@@ -2696,10 +2853,10 @@ pub fn import_dots_go(ctx: Ctx, fuel: usize, src: &[u8], tokens: &[Token], s: &m
     while f > 0 {
         let t = peek_t(1, ctx, src, tokens, s);
         dots_space(first, t, src, tokens, s);
-        if !is_dots(t.kind) {
+        if !same(t.kind, Kind::Dot) {
             return;
         }
-        dots_split(t.kind, ctx, src, tokens, s);
+        bump_c(0, ctx, src, tokens, s);
         first = false;
         f -= 1;
     }
@@ -2727,7 +2884,7 @@ pub fn import_check(mark: Mark, warn: bool, p: usize, src: &[u8], tokens: &[Toke
             emit_error(mark, Head::Error, 0, bytes_of(b"expected identifier"), src, tokens, s);
         }
         Some(b) => {
-            if warn && !(b.leaf && same(b.orig, Kind::DotDot)) {
+            if warn && !same_head(b.head, Head::DotsIdentifier) {
                 diagnose_since(mark, true, bytes_of(b"parentheses are not required here"), src, tokens, s);
             }
             if !good_import(b) {
@@ -2955,13 +3112,6 @@ pub fn sig_call(src: &[u8], tokens: &[Token], s: &State) -> bool
     }
 }
 
-/// What may follow `break` or `continue`.
-pub fn jump_ends(ctx: Ctx, k: Kind) -> bool
-    ensures { result ≡ spec.jump_ends ctx k }
-{
-    same(k, Kind::NewlineWs) || same(k, Kind::Semicolon) || same(k, Kind::RParen) || same(k, Kind::Colon)
-        || same(k, Kind::EndMarker) || (same(k, Kind::KwEnd) && !ctx.end_symbol)
-}
 
 /// `bump_semicolon_trivia`'s loop.
 pub fn semicolon_trivia_go(ctx: Ctx, fuel: usize, src: &[u8], tokens: &[Token], s: &mut State)
@@ -3006,7 +3156,7 @@ pub fn let_end(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
         bump_c(1, ctx, src, tokens, s);
     } else if !same(k, Kind::KwEnd) {
         let mark = position(src, tokens, s);
-        recover(false, 1, mark, bytes_of(b"let variables should end in `;` or newline"), ctx, src, tokens, s);
+        recover(0, 1, mark, bytes_of(b"let variables should end in `;` or newline"), ctx, src, tokens, s);
     }
 }
 
@@ -3020,17 +3170,72 @@ pub fn const_check(mark: Mark, had: bool, src: &[u8], tokens: &[Token], s: &mut 
     }
 }
 
-pub fn resword_jump(mark: Mark, word: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+/// A label of `break` or `continue`: a name, `$` or `var"..."`.
+pub fn label_ok(src: &[u8], tokens: &[Token], s: &State) -> bool
+    ensures { result ≡ spec.label_ok (m.model src.now tokens.now s.now) }
+{
+    let o = orig_at(behind_at(true, s.out.len(), src, tokens, s), src, tokens, s);
+    if same(o, Kind::Identifier) || is_contextual_keyword(o) {
+        return true;
+    }
+    match behind(src, tokens, s) {
+        None => false,
+        Some(h) => same_head(h, Head::Token(Kind::Dollar)) || same_head(h, Head::Token(Kind::KwVar)),
+    }
+}
+
+/// `break label value`: the value, after a space.
+pub fn break_value(d: usize, word: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
-    ensures { m.model src.now tokens.now s.new ≡ spec.resword_jump mark word ctx (m.model src.now tokens.now s.old) }
+    ensures { m.model src.now tokens.now s.new ≡ spec.break_value (m.runs tokens.now d) word ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    let t2 = peek_t(1, ctx, src, tokens, s);
+    if same(word, Kind::KwBreak) && !is_nd_resword_closer(ctx, t2.kind) {
+        if !t2.space {
+            invisible_error(1, bytes_of(b"expected space after break label"), src, tokens, s);
+        }
+        parse_eq(d, ctx, src, tokens, s);
+    }
+}
+
+/// `break` or `continue`, with a label (1.14), and for `break` a value.
+pub fn resword_jump(d: usize, mark: Mark, word: Kind, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.resword_jump (m.runs tokens.now d) mark word ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
     bump_c(1, ctx, src, tokens, s);
-    emit(mark, Head::Token(word), 0, src, tokens, s);
-    if !jump_ends(ctx, peek_k(ctx, src, tokens, s)) {
-        let mk = position(src, tokens, s);
-        recover(false, 1, mk, join(bytes_of(b"unexpected token after "), kind_text(word)), ctx, src, tokens, s);
+    if is_nd_resword_closer(ctx, peek_k(ctx, src, tokens, s)) {
+        emit(mark, Head::Token(word), 0, src, tokens, s);
+        return;
     }
+    bump_trivia(true, src, tokens, s);
+    let emark = position(src, tokens, s);
+    parse_unary_prefix(d, false, ctx, src, tokens, s);
+    if label_ok(src, tokens, s) {
+        break_value(d, word, ctx, src, tokens, s);
+    } else {
+        emit_error(emark, Head::Error, 1, bytes_of(b"expected identifier for break label"), src, tokens, s);
+    }
+    emit(mark, Head::Token(word), 0, src, tokens, s);
+    if !is_nd_resword_closer(ctx, peek_k(ctx, src, tokens, s)) {
+        let mk = position(src, tokens, s);
+        recover(2, 1, mk, join(bytes_of(b"unexpected token after "), kind_text(word)), ctx, src, tokens, s);
+    }
+}
+
+/// `typegroup`: type definitions in a block, which may refer to each other (1.14).
+pub fn resword_typegroup(d: usize, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.resword_typegroup (m.runs tokens.now d) mark ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_c(1, ctx, src, tokens, s);
+    let bmark = position(src, tokens, s);
+    parse_block(d, Down::DownDocEq, bmark, ctx, src, tokens, s);
+    end_word(ctx, src, tokens, s);
+    emit(mark, Head::Token(Kind::KwTypegroup), 0, src, tokens, s);
 }
 
 pub fn macro_sig(d: usize, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
@@ -3052,7 +3257,7 @@ pub fn function_parens(d: usize, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Tok
 {
     bump_c(1, ctx, src, tokens, s);
     let empty_tuple = same(peek_token(1, true, src, tokens, s).kind, Kind::RParen);
-    parse_brackets(d, Kind::RParen, After::AfterFunction, true, ctx, src, tokens, s);
+    parse_brackets(d, Kind::RParen, After::AfterFunction(mark), true, ctx, src, tokens, s);
     if s.brackets.needs {
         let ambiguous = ambiguous_sig(s.brackets, src, tokens, s);
         let f = tuple_flags(src, tokens, s);
@@ -3255,7 +3460,7 @@ pub fn resword_return(d: usize, mark: Mark, ctx: Ctx, src: &[u8], tokens: &[Toke
 {
     bump_c(1, ctx, src, tokens, s);
     let k = peek_k(ctx, src, tokens, s);
-    if !(same(k, Kind::NewlineWs) || is_closing_token(ctx, k)) {
+    if !is_nd_resword_closer(ctx, k) {
         parse_eq(d, ctx, src, tokens, s);
     }
     emit(mark, Head::Token(Kind::KwReturn), 0, src, tokens, s);
@@ -3291,10 +3496,12 @@ pub fn resword_more(d: usize, mark: Mark, word: Kind, ctx: Ctx, src: &[u8], toke
         resword_struct(d, mark, word, ctx, src, tokens, s);
     } else if same(word, Kind::KwTry) {
         parse_try(d, ctx, src, tokens, s);
+    } else if same(word, Kind::KwTypegroup) {
+        resword_typegroup(d, mark, ctx, src, tokens, s);
     } else if same(word, Kind::KwReturn) {
         resword_return(d, mark, ctx, src, tokens, s);
     } else if same(word, Kind::KwBreak) || same(word, Kind::KwContinue) {
-        resword_jump(mark, word, ctx, src, tokens, s);
+        resword_jump(d, mark, word, ctx, src, tokens, s);
     } else if same(word, Kind::KwModule) || same(word, Kind::KwBaremodule) {
         resword_module(d, mark, word, ctx, src, tokens, s);
     } else if same(word, Kind::KwExport) || same(word, Kind::KwPublic) {
@@ -3334,7 +3541,7 @@ pub fn cat_ctx(ctx: Ctx) -> Ctx
     ensures { result ≡ spec.cat_ctx ctx }
 {
     Ctx { range_colon_enabled: true, space_sensitive: true, for_generator: true, end_symbol: ctx.end_symbol,
-          whitespace_newline: false, where_enabled: true }
+          whitespace_newline: false, where_enabled: true, paren_byte: ctx.paren_byte }
 }
 
 /// The context of a comprehension.
@@ -3342,7 +3549,7 @@ pub fn comprehension_ctx(ctx: Ctx) -> Ctx
     ensures { result ≡ record ctx { whitespace_newline = true; space_sensitive = false; end_symbol = false } }
 {
     Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: false, for_generator: ctx.for_generator,
-          end_symbol: false, whitespace_newline: true, where_enabled: ctx.where_enabled }
+          end_symbol: false, whitespace_newline: true, where_enabled: ctx.where_enabled, paren_byte: ctx.paren_byte }
 }
 
 /// The context with `end` as a symbol or not.
@@ -3351,7 +3558,7 @@ pub fn with_end(ctx: Ctx, end_symbol: bool) -> Ctx
 {
     Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: ctx.space_sensitive,
           for_generator: ctx.for_generator, end_symbol: end_symbol, whitespace_newline: ctx.whitespace_newline,
-          where_enabled: ctx.where_enabled }
+          where_enabled: ctx.where_enabled, paren_byte: ctx.paren_byte }
 }
 
 /// After a comma or the closer: a vector.
@@ -4111,6 +4318,21 @@ pub fn parse_assignment(d: usize, a0: Down, ctx: Ctx, src: &[u8], tokens: &[Toke
     parse_assignment_after(d - 1, mark, a0, ctx, src, tokens, s);
 }
 
+/// The head of an assignment: a short-form function's, an updating operator's, or the operator's own.
+pub fn assign_head(short: bool, assign: bool, isdot: bool, k: Kind) -> Head
+    ensures { result ≡ spec.assign_head short assign isdot k }
+{
+    if short {
+        Head::Token(Kind::KwFunction)
+    } else if assign {
+        if isdot { Head::DotOpEq } else { Head::OpEq }
+    } else if isdot {
+        dotted(k)
+    } else {
+        Head::Token(k)
+    }
+}
+
 /// `parse_assignment_after`
 pub fn parse_assignment_after(d: usize, a0: Mark, a1: Down, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
@@ -4123,35 +4345,33 @@ pub fn parse_assignment_after(d: usize, a0: Mark, a1: Down, ctx: Ctx, src: &[u8]
     }
     let mark = a0;
     let down = a1;
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     let t = dt.t;
     let k = t.kind;
-    if !op_test(OpTest::ByPrec(Prec::Assignment), k) {
+    if !op_test(OpTest::ByPrec(Prec::Assignment), k) && !dt.assign {
         return;
     }
     if same(k, Kind::Tilde) {
         if ctx.space_sensitive && t.space && !peek_t(2, ctx, src, tokens, s).space {
             return;
         }
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
         bump_trivia(true, src, tokens, s);
         parse_assignment(d - 1, down, ctx, src, tokens, s);
         emit(mark, call_head(dt.dot), 8, src, tokens, s);
         return;
     }
     let short = same(k, Kind::Eq) && !dt.dot && was_eventually_call(src, tokens, s);
-    if same(k, Kind::OpEq) {
+    if dt.assign {
         bump_trivia(true, src, tokens, s);
-        if dt.dot {
-            bump_c(1, ctx, src, tokens, s);
-        }
-        split_last(Kind::Identifier, 0, Head::Token(Kind::Eq), 1, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_c(1, ctx, src, tokens, s);
     } else {
-        bump_dotted(dt.dot, 1, false, None, ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 1, false, None, ctx, src, tokens, s);
     }
     bump_trivia(true, src, tokens, s);
     parse_assignment(d - 1, down, ctx, src, tokens, s);
-    let head = if short { Head::Token(Kind::KwFunction) } else if dt.dot { dotted(k) } else { Head::Token(k) };
+    let head = assign_head(short, dt.assign, dt.dot, k);
     emit(mark, head, if short { 256 } else { token_flags(t) }, src, tokens, s);
 }
 
@@ -4217,9 +4437,9 @@ pub fn parse_pair(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Stat
     }
     let mark = position(src, tokens, s);
     parse_cond(d - 1, ctx, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     if op_test(OpTest::ByPrec(Prec::Pair), dt.t.kind) {
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
         parse_pair(d - 1, ctx, src, tokens, s);
         emit(mark, call_head(dt.dot), 8, src, tokens, s);
     }
@@ -4276,7 +4496,7 @@ pub fn parse_arrow(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
     }
     let mark = position(src, tokens, s);
     parse_or(d - 1, ctx, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     let t = dt.t;
     if !op_test(OpTest::ByPrec(Prec::Arrow), t.kind) {
         return;
@@ -4286,7 +4506,7 @@ pub fn parse_arrow(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
         parse_arrow(d - 1, ctx, src, tokens, s);
         emit(mark, Head::Token(t.kind), token_flags(t), src, tokens, s);
     } else {
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
         parse_arrow(d - 1, ctx, src, tokens, s);
         emit(mark, call_head(dt.dot), 8, src, tokens, s);
     }
@@ -4304,10 +4524,10 @@ pub fn parse_or(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     }
     let mark = position(src, tokens, s);
     parse_and(d - 1, ctx, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     let k = dt.t.kind;
     if op_test(OpTest::ByPrec(Prec::LazyOr), k) {
-        bump_dotted(dt.dot, 1, false, None, ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 1, false, None, ctx, src, tokens, s);
         parse_or(d - 1, ctx, src, tokens, s);
         emit(mark, if dt.dot { dotted(k) } else { Head::Token(k) }, token_flags(dt.t), src, tokens, s);
     }
@@ -4325,10 +4545,10 @@ pub fn parse_and(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State
     }
     let mark = position(src, tokens, s);
     parse_comparison(d - 1, false, ctx, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     let k = dt.t.kind;
     if op_test(OpTest::ByPrec(Prec::LazyAnd), k) {
-        bump_dotted(dt.dot, 1, false, None, ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 1, false, None, ctx, src, tokens, s);
         parse_and(d - 1, ctx, src, tokens, s);
         emit(mark, if dt.dot { dotted(k) } else { Head::Token(k) }, token_flags(dt.t), src, tokens, s);
     }
@@ -4352,7 +4572,7 @@ pub fn parse_comparison(d: usize, a0: bool, ctx: Ctx, src: &[u8], tokens: &[Toke
     } else {
         parse_pipe_lt(d - 1, ctx, src, tokens, s);
     }
-    let initial = peek_dotted(false, ctx, src, tokens, s);
+    let initial = peek_dotted(ctx, src, tokens, s);
     let here = position(src, tokens, s);
     parse_comparison_loop(d - 1, mark, initial.t, initial.dot, 0, here, false, ctx, src, tokens, s);
 }
@@ -4376,7 +4596,7 @@ pub fn parse_comparison_loop(d: usize, a0: Mark, a1: Ahead, a2: bool, a3: usize,
     let mut op_dotted = a5;
     let mut l = tokens.len();
     'again: loop {
-        let dt = peek_dotted(false, ctx, src, tokens, s);
+        let dt = peek_dotted(ctx, src, tokens, s);
         if !op_test(OpTest::ByPrec(Prec::Comparison), dt.t.kind) {
             if n == 1 {
                 if is_type_operator(initial.kind, initial_dot) {
@@ -4393,7 +4613,7 @@ pub fn parse_comparison_loop(d: usize, a0: Mark, a1: Ahead, a2: bool, a3: usize,
             }
             return;
         }
-        bump_dotted(dt.dot, 0, true, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, true, Some(Kind::Identifier), ctx, src, tokens, s);
         op_pos = position(src, tokens, s);
         op_dotted = dt.dot;
         parse_pipe_lt(d - 1, ctx, src, tokens, s);
@@ -4417,9 +4637,9 @@ pub fn parse_pipe_lt(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut S
     }
     let mark = position(src, tokens, s);
     parse_pipe_gt(d - 1, ctx, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     if op_test(OpTest::PipeLtOp, dt.t.kind) {
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
         parse_pipe_lt(d - 1, ctx, src, tokens, s);
         emit(mark, call_head(dt.dot), 8, src, tokens, s);
     }
@@ -4453,7 +4673,7 @@ pub fn parse_LtoR_loop(d: usize, a0: Mark, a1: Down, a2: OpTest, ctx: Ctx, src: 
     let mark = a0;
     let mut l = tokens.len();
     'again: loop {
-        let dt = peek_dotted(false, ctx, src, tokens, s);
+        let dt = peek_dotted(ctx, src, tokens, s);
         if !op_test(a2, dt.t.kind) {
             return;
         }
@@ -4482,12 +4702,13 @@ pub fn parse_range(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
     }
     let mark = position(src, tokens, s);
     parse_invalid_ops(d - 1, ctx, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     let k = dt.t.kind;
-    if !same(k, Kind::Colon) && op_test(OpTest::ByPrec(Prec::Colon), k) {
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+    let dots = dt.dot & same(k, Kind::Dot);
+    if !same(k, Kind::Colon) && (op_test(OpTest::ByPrec(Prec::Colon), k) | dots) {
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
         parse_invalid_ops(d - 1, ctx, src, tokens, s);
-        emit(mark, call_head(dt.dot), 8, src, tokens, s);
+        emit(mark, call_head(dt.dot & !dots), 8, src, tokens, s);
         range_splat(mark, ctx, src, tokens, s);
     } else if same(k, Kind::Colon) && ctx.range_colon_enabled {
         parse_range_colons(d - 1, mark, 0, ctx, src, tokens, s);
@@ -4577,12 +4798,12 @@ pub fn parse_invalid_ops_loop(d: usize, a0: Mark, ctx: Ctx, src: &[u8], tokens: 
     let mark = a0;
     let mut l = tokens.len();
     'again: loop {
-        let dt = peek_dotted(false, ctx, src, tokens, s);
+        let dt = peek_dotted(ctx, src, tokens, s);
         if !(same(dt.t.kind, Kind::ErrorInvalidOperator) || same(dt.t.kind, Kind::ErrorStarStar)) {
             return;
         }
         bump_trivia(true, src, tokens, s);
-        bump_dotted(dt.dot, 0, false, None, ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, None, ctx, src, tokens, s);
         parse_expr(d - 1, ctx, src, tokens, s);
         emit(mark, call_head(dt.dot), 8, src, tokens, s);
         if l == 0 {
@@ -4635,7 +4856,7 @@ pub fn parse_chains_loop(d: usize, a0: Mark, a1: Down, a2: OpTest, a3: Kind, ctx
     let mark = a0;
     let mut l = tokens.len();
     'again: loop {
-        let dt = peek_dotted(false, ctx, src, tokens, s);
+        let dt = peek_dotted(ctx, src, tokens, s);
         let t = dt.t;
         if !op_test(a2, t.kind) {
             return;
@@ -4643,7 +4864,7 @@ pub fn parse_chains_loop(d: usize, a0: Mark, a1: Down, a2: OpTest, a3: Kind, ctx
         if ctx.space_sensitive && t.space && is_both_unary_and_binary(t, dt.dot) && !peek_t(2, ctx, src, tokens, s).space {
             return;
         }
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
         call_down(d - 1, a1, ctx, src, tokens, s);
         if is_chain_op(a3, t.kind) && !t.suffix && !dt.dot {
             parse_chain(d - 1, a1, t.kind, ctx, src, tokens, s);
@@ -4668,7 +4889,7 @@ pub fn parse_chain(d: usize, a0: Down, a1: Kind, ctx: Ctx, src: &[u8], tokens: &
     }
     let mut l = tokens.len();
     'again: loop {
-        let dt = peek_dotted(false, ctx, src, tokens, s);
+        let dt = peek_dotted(ctx, src, tokens, s);
         let t = dt.t;
         if !same(t.kind, a1) || t.suffix || dt.dot {
             return;
@@ -4852,7 +5073,7 @@ pub fn parse_unary(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
     }
     let mark = position(src, tokens, s);
     bump_trivia(true, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     if not_unary_start(dt) {
         parse_factor(d - 1, ctx, src, tokens, s);
         return;
@@ -4906,9 +5127,9 @@ pub fn parse_factor_with(d: usize, a0: Mark, ctx: Ctx, src: &[u8], tokens: &[Tok
     }
     let mark = a0;
     parse_decl_with(d - 1, mark, ctx, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     if op_test(OpTest::ByPrec(Prec::Power), dt.t.kind) {
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
         parse_factor_after(d - 1, ctx, src, tokens, s);
         emit(mark, call_head(dt.dot), 8, src, tokens, s);
     }
@@ -4926,9 +5147,9 @@ pub fn parse_factor_after(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &
     }
     let mark = position(src, tokens, s);
     parse_juxtapose(d - 1, ctx, src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     if op_test(OpTest::ByPrec(Prec::Power), dt.t.kind) {
-        bump_dotted(dt.dot, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
+        bump_dotted(dt.dot, dt.t, 0, false, Some(Kind::Identifier), ctx, src, tokens, s);
         parse_factor_after(d - 1, ctx, src, tokens, s);
         emit(mark, call_head(dt.dot), 8, src, tokens, s);
     }
@@ -5000,7 +5221,7 @@ pub fn parse_unary_prefix(d: usize, a0: bool, ctx: Ctx, src: &[u8], tokens: &[To
         return;
     }
     let mark = position(src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     let k = dt.t.kind;
     if is_syntactic_unary_op(k) && !dt.dot {
         let k2 = peek_k2(ctx, src, tokens, s);
@@ -5081,7 +5302,7 @@ pub fn parse_atom(d: usize, a0: bool, a1: bool, ctx: Ctx, src: &[u8], tokens: &[
     }
     bump_trivia(true, src, tokens, s);
     let mark = position(src, tokens, s);
-    let dt = peek_dotted(false, ctx, src, tokens, s);
+    let dt = peek_dotted(ctx, src, tokens, s);
     if dt.dot {
         dotted_atom(a0, dt, mark, ctx, src, tokens, s);
         return;
@@ -5261,13 +5482,14 @@ pub fn parse_paren(d: usize, a0: bool, a1: bool, ctx: Ctx, src: &[u8], tokens: &
     let bctx = bracket_ctx(ctx);
     let mark = position(src, tokens, s);
     bump_c(1, bctx, src, tokens, s);
-    let k = peek_dotted(false, bctx, src, tokens, s).t.kind;
+    let dt = peek_dotted(bctx, src, tokens, s);
+    let k = dt.t.kind;
     if same(k, Kind::RParen) {
         bump_c(1, bctx, src, tokens, s);
         emit(mark, Head::Tuple, 256, src, tokens, s);
         return;
     }
-    if is_syntactic_operator(k) {
+    if is_syntactic_operator(k) || dt.assign {
         parse_atom(d - 1, a0, false, bctx, src, tokens, s);
         bump_closing_token(Kind::RParen, Vec::new(), bctx, src, tokens, s);
         emit(mark, Head::Parens, 0, src, tokens, s);
@@ -5481,29 +5703,49 @@ pub fn parse_macro_name(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mu
 }
 
 /// `parse_space_separated`
-pub fn parse_space_separated(d: usize, a0: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+pub fn parse_space_separated(d: usize, a0: bool, a1: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
-    ensures { m.model src.now tokens.now s.new ≡ m.runs tokens.now d (spec.SpaceSeparated a0) ctx (m.model src.now tokens.now s.old) }
+    ensures { m.model src.now tokens.now s.new ≡ m.runs tokens.now d (spec.SpaceSeparated a0 a1) ctx (m.model src.now tokens.now s.old) }
     ensures fits { m.fits src.now tokens.now s.new }
 {
     if d == 0 {
         too_deep(src, tokens, s);
         return;
     }
-    let mut n = a0;
+    let eats = a0;
+    let mut n = a1;
     let mut l = tokens.len();
     'again: loop {
-        if space_sep_ends(ctx, peek_k(ctx, src, tokens, s)) {
+        let k = peek_k(ctx, src, tokens, s);
+        if space_sep_ends(ctx, k) {
             give(n, src, tokens, s);
             return;
         }
-        parse_eq(d - 1, ctx, src, tokens, s);
-        n = count_up(n);
+        if same(k, Kind::NewlineWs) {
+            if macro_line_ends(eats, ctx, src, tokens, s) {
+                give(n, src, tokens, s);
+                return;
+            }
+            bump_trivia(true, src, tokens, s);
+        } else {
+            parse_eq(d - 1, ctx, src, tokens, s);
+            n = count_up(n);
+        }
         if l == 0 {
             return;
         }
         l -= 1;
     }
+}
+
+/// At a line break in a macro call's arguments, whether the call ends: unless it is the first thing
+/// in bare parentheses, and what follows is no closer, `for` or operator.
+pub fn macro_line_ends(eats: bool, ctx: Ctx, src: &[u8], tokens: &[Token], s: &State) -> bool
+    requires { m.fits src.now tokens.now s.now }
+    ensures { result ≡ spec.macro_line_ends eats ctx (m.model src.now tokens.now s.now) }
+{
+    let t2 = peek_token(1, true, src, tokens, s);
+    !eats || is_closing_token(ctx, t2.kind) || same(t2.kind, Kind::KwFor) || (is_operator(t2.kind) && !is_tick_token(t2))
 }
 
 /// `parse_do`
@@ -5659,8 +5901,8 @@ pub fn parse_vars(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Stat
     let mark = position(src, tokens, s);
     parse_comma(d - 1, false, ctx, src, tokens, s);
     let n = s.value;
-    let dt = peek_dotted(false, ctx, src, tokens, s);
-    if op_test(OpTest::ByPrec(Prec::Assignment), dt.t.kind) {
+    let dt = peek_dotted(ctx, src, tokens, s);
+    if op_test(OpTest::ByPrec(Prec::Assignment), dt.t.kind) || dt.assign {
         vars_assignment(d - 1, mark, n, ctx, src, tokens, s);
     }
     give(vars_given(dt), src, tokens, s);
@@ -5780,6 +6022,20 @@ pub fn parse_import_path(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &m
     emit(mark, Head::Importpath, 0, src, tokens, s);
 }
 
+/// The operator `..` in an import path, after a `.`: `DotsIdentifier` with 2 as its numeric flags.
+pub fn import_dotdot(ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
+    requires { m.fits src.now tokens.now s.old }
+    ensures { m.model src.now tokens.now s.new ≡ spec.import_dotdot ctx (m.model src.now tokens.now s.old) }
+    ensures fits { m.fits src.now tokens.now s.new }
+{
+    bump_disallowed_space(ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    let dotmark = position(src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    bump_c(1, ctx, src, tokens, s);
+    emit(dotmark, Head::DotsIdentifier, 512, src, tokens, s);
+}
+
 /// `import_rest`
 pub fn import_rest(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
@@ -5794,10 +6050,12 @@ pub fn import_rest(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut Sta
     'again: loop {
         let t = peek_t(1, ctx, src, tokens, s);
         if same(t.kind, Kind::Dot) {
-            import_dot(t, ctx, src, tokens, s);
-            parse_import_atsym(d - 1, true, ctx, src, tokens, s);
-        } else if same(t.kind, Kind::DotDotDot) {
-            split_dot_dotdot(src, tokens, s);
+            if same(peek_t(2, ctx, src, tokens, s).kind, Kind::Dot) && same(peek_t(3, ctx, src, tokens, s).kind, Kind::Dot) {
+                import_dotdot(ctx, src, tokens, s);
+            } else {
+                import_dot(t, ctx, src, tokens, s);
+                parse_import_atsym(d - 1, true, ctx, src, tokens, s);
+            }
         } else {
             return;
         }
@@ -5856,6 +6114,21 @@ pub fn parse_imports(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut S
     emit(mark, Head::Token(word), 0, src, tokens, s);
 }
 
+/// `return`, `break` or `continue`: reserved words with no `end`.
+pub fn is_nd_word(k: Kind) -> bool
+    ensures { result ≡ spec.is_nd_word k }
+{
+    same(k, Kind::KwBreak) || same(k, Kind::KwContinue) || same(k, Kind::KwReturn)
+}
+
+/// The context of `return`, `break` and `continue`, which keeps `end_symbol` and `range_colon_enabled`.
+pub fn nd_ctx(ctx: Ctx) -> Ctx
+    ensures { result ≡ spec.nd_ctx ctx }
+{
+    Ctx { range_colon_enabled: ctx.range_colon_enabled, space_sensitive: false, for_generator: false,
+          end_symbol: ctx.end_symbol, whitespace_newline: false, where_enabled: true, paren_byte: ctx.paren_byte }
+}
+
 /// `parse_resword`
 pub fn parse_resword(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut State)
     requires { m.fits src.now tokens.now s.old }
@@ -5866,10 +6139,10 @@ pub fn parse_resword(d: usize, ctx: Ctx, src: &[u8], tokens: &[Token], s: &mut S
         too_deep(src, tokens, s);
         return;
     }
-    let nctx = normal_ctx(ctx);
     bump_trivia(true, src, tokens, s);
+    let word = peek_k(ctx, src, tokens, s);
+    let nctx = if is_nd_word(word) { nd_ctx(ctx) } else { normal_ctx(ctx) };
     let mark = position(src, tokens, s);
-    let word = peek_k(nctx, src, tokens, s);
     if same(word, Kind::KwBegin) || same(word, Kind::KwQuote) {
         resword_block(d - 1, mark, word, nctx, src, tokens, s);
         return;
@@ -5904,7 +6177,7 @@ pub fn normal() -> Ctx
     ensures { result ≡ spec.normal }
 {
     Ctx { range_colon_enabled: true, space_sensitive: false, for_generator: false, end_symbol: false,
-          whitespace_newline: false, where_enabled: true }
+          whitespace_newline: false, where_enabled: true, paren_byte: 0 }
 }
 
 /// The parse of a whole source, from its tokens, with a nesting limit: JuliaSyntax's `parse!` with

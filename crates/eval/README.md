@@ -38,7 +38,8 @@ has them, by name, on [`base`](../base)'s values.
   (`Int64(2.5)`, `Bool(2)`); `nothing` is a `MethodError`.
   - Unary `-` negates; `print` writes Julia's shortest digits (`base::print::print_float`).
   - `rem` and `mod` of floats are Julia's (`base::float64::frem`, `fmod`), and `div`, `fld` and `cld`
-    are `round((x - rem(x, y, mode)) / y)` as in Julia (#323); bit operations on a float are a
+    are `round(x / y - rem(x, y, mode) / y)` as in Julia 1.14 (#323, #366: 1.13 had
+    `round((x - rem) / y)`, which differs on signed zeros and NaN payloads); bit operations on a float are a
     `MethodError`.
 - **Errors:**
   - The wrong number of arguments, or a non-number, is a `MethodError` carrying the name.

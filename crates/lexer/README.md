@@ -1,6 +1,6 @@
 # lexer: Julia source to tokens, proved equal to its spec
 
-`tokenize(src)` cuts Julia source into tokens, as Julia 1.13.5's own lexer (JuliaSyntax's
+`tokenize(src)` cuts Julia source into tokens, as Julia 1.14's own lexer (JuliaSyntax's
 `Tokenize`) does. A token is a kind and a length in bytes. Whitespace, comments and invalid bytes
 are tokens too, so the tokens cover the source with no gap. Its contract is `result ≡ spec.lex src`,
 where `lex` in [`specs/Lex.antt`](specs/Lex.antt) is a reference lexer in AnTT, written for clarity.
@@ -20,7 +20,7 @@ no value, only a span (reading literals is #69, #70).
 | Module | What it has |
 |---|---|
 | `bytes` | Classes of ASCII bytes: digits, identifier bytes, space, line breaks. |
-| `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. |
+| `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Jattle's kinds keep their names, and `syntax_matchers::julia` projects them. |
 | `utf8` | Characters decoded from UTF-8 as Julia decodes them: `Decoded`, `decode`, `valid_text`. |
 | `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
 | `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words. |
@@ -75,8 +75,8 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
   compiled lexer instead, which is faster for long fuzzing runs. These are run by hand, not by
   presubmit.
 - **Conformance:** [`tests/conformance/lexer/check`](../../tests/conformance/lexer/check) lexes each
-  file of `tests/conformance/lex` and checks Julia's tokens, written by `regenerate.sh` from Julia
-  1.13.5; `tests/conformance/fixed` holds the hand-written tokens of the ADR cases. Presubmit reruns
+  file of `tests/conformance/lex` and checks Julia's tokens, written by `regenerate.sh` from the
+  reference Julia; `tests/conformance/fixed` holds the hand-written tokens of the ADR cases. Presubmit reruns
   `regenerate.sh` when Julia is on the path, and fails if the expectations change.
 - **Unit tests:** the lexer's tests are in [`syntax_matchers`](../syntax/matchers) (`src/tests.rt`),
   written with its matchers. `lexer_test` here runs one smoke test, `classes`, in `src/bytes.rt`.
@@ -89,7 +89,7 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
     test on kinds in `specs/Lex.antt` (it reads their clauses, such as `after_value`'s): writes
     `src/kinds.rt`, `specs/Kinds.antt`, `lemmas/Kinds.antt` and `proofs/Kinds.antt`. Then rerun
     `crates/syntax/matchers/names.py`, and `tools/classes.py` for the parser.
-  - [`tools/unicode_tables.jl`](../../tools/unicode_tables.jl), under Julia 1.13.5 only: writes
+  - [`tools/unicode_tables.jl`](../../tools/unicode_tables.jl), under the reference Julia only: writes
     `src/unicode.rt`, `specs/Unicode.antt` and `proofs/UnicodeTables.antt`.
   - [`tools/answer_unfolded.py`](../../tools/answer_unfolded.py) `MODULE FILE`, after a module's
     code changes: writes `proofs/LexerUnfolded.antt`, `LiteralsUnfolded.antt` and
