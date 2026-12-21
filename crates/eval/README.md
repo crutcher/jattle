@@ -16,7 +16,7 @@ the conformance run (#292) will use it.
 | `eval` | `run(fuel, expr, out)`: a program's outcome, from no globals, with what it prints appended to `out`. `eval(fuel, expr, state)` evaluates in a `State` (the globals, as `Binding`s in the order they were first set, and the output). A node is an application spine, and its arguments are read by walking down to its head and back up: `seq` (statements), `values` (a call's arguments), and `chain` with `first` and `link` (comparisons). `assign`, `short` (`&&` and `\|\|`) and `node` (dispatch on the head) complete it. They call each other, measured by the expression's `size`; `fuel` bounds the nesting, and running out of it is a `StackOverflowError`. |
 | `process` | A Julia process (#367): `Process` holds Main's globals (`Global`, a name and its `BindingKind`: `Assigned`, `Constant`, `Declared` or `Imported`, #336) and its `trace` of `Event`s (`Write(stream, bytes)`, `Uncaught(exception)`). `find`, `held`, `assignable`, `assign`, `emit` and `printed` (a builtin's output as a write; nothing printed is no event). |
 | `eval_ir` | `run_ir(fuel, ci)` runs lowered code ([`ir`](../ir)'s `CodeInfo`) as a program in a new process, and gives how it ended (`Run`: `Finished(outcome)` or `OutOfFuel`) and the process, whose trace ends with `Uncaught` if an exception ended it. `eval_ir(fuel, ci, p)` runs it in a given process. A `Machine` is a `Frame` (each slot's value and each statement's) and the process; `step` runs one statement, and `run_from` steps from a statement with fuel. A call's callee is a builtin's name, as a global of Base; its arguments are read left to right. |
-| `builtins` | `op_of(name)`: a builtin's operation by its name, 0 for any other name. Aliases share one: `÷` and `div`, `%` and `rem`, `⊻` and `xor`, `!=` and `≠`, `<=` and `≤`, `>=` and `≥`, `===` and `≡`, `!==` and `≢`. `call(name, values, out)` runs it, and appends what `print` and `println` write to `out`. The other functions are `apply` (an operation on the values), `binary` (on two of them) and `equal` (`==`). |
+| `builtins` | `op_of(name)`: a builtin's operation by its name, 0 for any other name. Aliases share one: `÷` and `div`, `%` and `rem`, `⊻` and `xor`, `!=` and `≠`, `<=` and `≤`, `>=` and `≥`, `===` and `≡`, `!==` and `≢`; 31 to 33 are `tuple` (`Core.tuple`), `length` and `getindex` (#378). `call(name, values, out)` runs it, and appends what `print` and `println` write to `out`. The other functions are `apply` (an operation on the values), `binary` (on two of them) and `equal` (`==`, element by element on tuples, so `(1, 2) == (1, 2.0)`). `length` counts a tuple's elements and is 1 for a number; `getindex` takes an `Int64` or a `Bool` position from 1, a number being its own one element, and throws `BoundsError` out of range (a float index isn't supported yet). |
 
 **What a call gives**, as Julia does:
 - **Integers:** `Int64` arithmetic, comparison and bit operations, through `base::int64`.
@@ -92,6 +92,14 @@ the conformance run (#292) will use it.
   - `<=` as `<`;
   - three arguments allowed to `==`;
   - `≤` named as `<`.
+- **Tuples' builtins** (#378): `tuple`, `length`, `getindex` and tuple `==` are proved equal to
+  `specs/Builtins.antt` (`proofs/Tuples.antt`). `call` and `printed` are `unfoldable` in the spec:
+  with three more operations, `grind` lost its way in `op_of`'s chain wherever it unfolded them, so
+  `eval_ir` reasons through `invoke-machine` and `call_m-machine` (what a call leaves of the machine
+  hangs only on what it printed), and `call`'s own answers say `unfolding`. Six planted bugs were
+  refused (the last element out of range, `length(nothing)` as 0, tuples of different lengths
+  `==`, a number's index past 1 throwing `TypeError`, `tuple` dropping arguments, and a false lemma
+  on two-element lists). `src/builtins_tests.rt` checks each against Julia 1.14's answers.
 - **Printing tuples** (#378): `print_value` writes a tuple as Julia does, `()`, `(1,)` or
   `(1, 2.0)`, recursing on its elements by `base`'s `size` (`proofs/Tuples.antt`: `elems-next`, one
   more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two

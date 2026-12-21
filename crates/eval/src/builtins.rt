@@ -129,6 +129,15 @@ pub fn op_of(n: &[u8]) -> u64
     if same(n, b"Bool") {
         return 30;
     }
+    if same(n, b"tuple") {
+        return 31;
+    }
+    if same(n, b"length") {
+        return 32;
+    }
+    if same(n, b"getindex") {
+        return 33;
+    }
     0
 }
 
@@ -288,9 +297,29 @@ fn floats(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
     }
 }
 
-/// `==` (`b.equal`).
+/// `==` of tuples, element by element, or else of numbers (`b.equal`).
 pub fn equal(a: &Value, c: &Value) -> bool
     ensures { result ≡ b.equal a.now c.now }
+{
+    if let (Value::Tuple(xs), Value::Tuple(ys)) = (a, c) {
+        if xs.len() != ys.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < xs.len() {
+            if !equal(&xs[i], &ys[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    number_equal(a, c)
+}
+
+/// `==` of values that aren't both tuples (`b.number_equal`).
+fn number_equal(a: &Value, c: &Value) -> bool
+    ensures { result ≡ b.number_equal a.now c.now }
 {
     if is_float(a) | is_float(c) {
         return match float_cmp(a, c) {
@@ -588,6 +617,56 @@ fn divide(x: f64, y: f64, rem: f64) -> f64
     float64::fround(float64::fsub(float64::fdiv(x, y), float64::fdiv(rem, y)))
 }
 
+/// `length` (`b.length_of`).
+fn length_of(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.length_of name.now vs.now }
+{
+    if vs.len() != 1 {
+        return method_error(name);
+    }
+    match &vs[0] {
+        Value::Tuple(xs) => Outcome::Ok(Value::Int(xs.len() as u64)),
+        Value::Nothing => method_error(name),
+        _ => Outcome::Ok(Value::Int(1)),
+    }
+}
+
+/// The element at position `k`, from 1 (`b.element`).
+fn element(xs: &[Value], k: u64) -> Outcome
+    ensures { result ≡ b.element xs.now k }
+{
+    if k == 0 || k > xs.len() as u64 {
+        return Outcome::Thrown(Exception::BoundsError);
+    }
+    Outcome::Ok(xs[(k - 1) as usize].clone())
+}
+
+/// `getindex` (`b.index_of`).
+fn index_of(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.index_of name.now vs.now }
+{
+    if vs.len() != 2 {
+        return method_error(name);
+    }
+    let k = match as_int(&vs[1]) {
+        Some(k) => k,
+        None => {
+            return if is_float(&vs[1]) { Outcome::Thrown(Exception::Unsupported) } else { method_error(name) };
+        }
+    };
+    match &vs[0] {
+        Value::Tuple(xs) => element(xs, k),
+        Value::Nothing => method_error(name),
+        v => {
+            if k == 1 {
+                Outcome::Ok(v.clone())
+            } else {
+                Outcome::Thrown(Exception::BoundsError)
+            }
+        }
+    }
+}
+
 /// A call of a builtin by name (`b.call`), appending what it prints (`b.printed`) to `out`.
 pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ b.call name.now vs.now }
@@ -603,6 +682,15 @@ pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
             out.push(10);
         }
         return Outcome::Ok(Value::Nothing);
+    }
+    if o == 31 {
+        return Outcome::Ok(Value::Tuple(vs.to_vec()));
+    }
+    if o == 32 {
+        return length_of(name, vs);
+    }
+    if o == 33 {
+        return index_of(name, vs);
     }
     apply(o, name, vs)
 }
