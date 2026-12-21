@@ -670,11 +670,94 @@ fn element(xs: &[Value], k: u64) -> Outcome
 }
 
 /// `getindex` (`b.index_of`).
+/// Whether each index is an `Int64` (`b.all_int`).
+fn all_int(xs: &[Value]) -> bool
+    ensures { result ≡ b.all_int xs.now }
+{
+    for x in xs {
+        if let Value::Int(_) = x {
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether each index is `1` (`b.all_one`).
+fn all_one(xs: &[Value]) -> bool
+    ensures { result ≡ b.all_one xs.now }
+{
+    for x in xs {
+        match as_int(x) {
+            Some(w) => {
+                if w != 1 {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether each index is an integer (`b.all_integer`).
+fn all_integer(xs: &[Value]) -> bool
+    ensures { result ≡ b.all_integer xs.now }
+{
+    for x in xs {
+        if as_int(x).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// `v[]` and `v[i, j, ...]` (`b.index_many`).
+fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
+    ensures { result ≡ b.index_many name.now v.now is.now }
+{
+    match v {
+        Value::Range(a, z) => {
+            if is.len() == 0 {
+                return Outcome::Thrown(Exception::BoundsError);
+            }
+            let (first, rest) = is.split_at(1);
+            match &first[0] {
+                Value::Int(w) => {
+                    if !all_int(rest) {
+                        Outcome::Thrown(Exception::Unsupported)
+                    } else if all_one(rest) {
+                        range_at(*a, *z, *w)
+                    } else {
+                        Outcome::Thrown(Exception::BoundsError)
+                    }
+                }
+                _ => Outcome::Thrown(Exception::Unsupported),
+            }
+        }
+        Value::Tuple(_) => method_error(name),
+        Value::Nothing => method_error(name),
+        other => {
+            if !all_integer(is) {
+                method_error(name)
+            } else if all_one(is) {
+                Outcome::Ok(other.clone())
+            } else {
+                Outcome::Thrown(Exception::BoundsError)
+            }
+        }
+    }
+}
+
 fn index_of(name: &[u8], vs: &[Value]) -> Outcome
     ensures { result ≡ b.index_of name.now vs.now }
 {
-    if vs.len() != 2 {
+    if vs.len() == 0 {
         return method_error(name);
+    }
+    if vs.len() != 2 {
+        let (v, is) = vs.split_at(1);
+        return index_many(name, &v[0], is);
     }
     match &vs[0] {
         Value::Range(a, z) => range_index(*a, *z, &vs[1]),
@@ -782,9 +865,48 @@ fn colon(name: &[u8], vs: &[Value]) -> Outcome
 }
 
 /// `first` or (`at_last`) `last` (`b.end_of`).
+/// A range's first (or last) `m` elements, at most all of them (`b.cut`).
+fn cut(at_last: bool, a: u64, z: u64, m: u64) -> Value
+    ensures { result ≡ b.cut at_last a z m }
+{
+    let len = range_length(a, z);
+    let k = if int64::less(len, m) { len } else { m };
+    if at_last {
+        Value::Range(int64::add(int64::sub(z, k), 1), z)
+    } else {
+        Value::Range(a, int64::sub(int64::add(a, k), 1))
+    }
+}
+
+/// `first(v, n)` and `last(v, n)` (`b.end_two`).
+fn end_two(at_last: bool, name: &[u8], v: &Value, n: &Value) -> Outcome
+    ensures { result ≡ b.end_two at_last name.now v.now n.now }
+{
+    match v {
+        Value::Nothing => method_error(name),
+        Value::Range(a, z) => match as_int(n) {
+            Some(m) => {
+                if int64::less(m, 0) {
+                    Outcome::Thrown(Exception::Unsupported)
+                } else {
+                    Outcome::Ok(cut(at_last, *a, *z, m))
+                }
+            }
+            None => method_error(name),
+        },
+        _ => match as_int(n) {
+            Some(_) => Outcome::Thrown(Exception::Unsupported),
+            None => method_error(name),
+        },
+    }
+}
+
 fn end_of(at_last: bool, name: &[u8], vs: &[Value]) -> Outcome
     ensures { result ≡ b.end_of at_last name.now vs.now }
 {
+    if vs.len() == 2 {
+        return end_two(at_last, name, &vs[0], &vs[1]);
+    }
     if vs.len() != 1 {
         return method_error(name);
     }

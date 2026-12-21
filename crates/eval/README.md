@@ -67,6 +67,10 @@ the conformance run (#292) will use it.
     the spec: its name gives its operation (no earlier entry shadows it), it prints nothing unless
     marked, and `tuple`, `print` and `println` never throw. Three planted bugs were refused (`print`
     marked as printing nothing, `length` as never throwing, an alias given another operation).
+    `first(r, n)` and `last(r, n)` of a range are ranges, and `v[]` and `v[i, j, ...]` take
+    trailing `1` indices as Julia's arrays do (#405: `end_two`, `cut`, `index_many`, `all_int`,
+    `all_one`, `all_integer`); five planted bugs were refused, and 35 hand-picked programs agree with
+    Julia 1.14.
     Each entry's arity is proved too: fewer arguments than its `min`, or more than its `max`, throw.
     Five planted wrong ranges were refused (`-` of at most one, `!` of two, `+` of at most two,
     `getindex` of one, `iterate` of two); 16 of 19 arity edges agree with Julia 1.14, and the

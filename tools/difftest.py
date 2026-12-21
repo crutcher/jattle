@@ -705,6 +705,14 @@ def gen_m5_run_program(c):
         return word + pattern + b" = " + rhs
 
     def tuple_expr(depth):
+        if c.draw(3) == 0:
+            # #405: `first`/`last` of a range and a count, and several indices (trailing `1`s).
+            small = lambda: [b"0", b"1", b"2", b"3", b"-1"][c.draw(4)]
+            rng = b"(" + small() + b":" + small() + b")"
+            idx = lambda: [b"1", b"2", b"0", b"true", b"i"][c.draw(4)]
+            return [b"length(" + [b"first", b"last"][c.draw(1)] + b"(" + rng + b", " + [b"0", b"2", b"9", b"-1", b"true", b"i"][c.draw(5)] + b"))",
+                    rng + b"[" + idx() + b", " + idx() + b"]",
+                    name() + b"[" + idx() + b", " + idx() + b"]"][c.draw(2)]
         k = c.draw(4)
         if k == 0:
             return b"tt[" + [b"0", b"1", b"2", b"3", b"-1", b"true", b"false", b"i"][c.draw(7)] + b"]"
