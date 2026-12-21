@@ -24,6 +24,7 @@ use Rattle.syntax.specs.Parse as p
 use Rattle.lexer.specs.Lex as lx
 use Rattle.ast.specs as a
 use Rattle.lower.specs.Run as rn
+use Rattle.lower.specs.Scopes as sc
 use Rattle.eval.specs.Builtins as Builtins
 from Rattle.eval.specs.Process use Process, Event, write, stdout
 
@@ -34,7 +35,7 @@ pub data Ending : Type 0 where
   syntax_error : Ending
   too_large : Ending
   -- A statement that doesn't lower: Julia's `syntax:` error (#335).
-  lowering_error : Ending
+  lowering_error : sc.Error → Ending
   -- A statement out of fuel.
   ran_out : Ending
 
@@ -46,7 +47,7 @@ stdout_of (other ∷ es) = stdout_of es
 
 abbrev pub ending_of : rn.Ended → Ending
 ending_of (rn.ran o) = ran o
-ending_of rn.lowering_error = lowering_error
+ending_of (rn.lowering_error x) = lowering_error x
 ending_of rn.ran_out = ran_out
 
 -- An `Expr` run through lowering from no globals: its ending, and what it wrote to stdout.
@@ -214,12 +215,20 @@ render_uncaught (method_error n vs) = bytes "MethodError: no method matching " +
 render_uncaught (bounds_error c ks) = bytes "BoundsError: attempt to access " ++ described c ++ bytes " at index [" ++ indices ks ++ bytes "]"
 render_uncaught (inexact_error n v) = bytes "InexactError: " ++ n ++ bytes "(" ++ Builtins.print_value v ++ bytes ")"
 
+-- A lowering error's text, as Julia 1.14's (#418), after `syntax: `.
+abbrev pub lowering_text : sc.Error → List ℕ
+lowering_text (sc.conflict true n) = bytes "global variable name `" ++ n ++ bytes "` conflicts with an existing local variable from the same scope"
+lowering_text (sc.conflict false n) = bytes "local variable name `" ++ n ++ bytes "` conflicts with an existing global variable from the same scope"
+lowering_text sc.short_tuple = bytes "more variables on left hand side than right hand in tuple assignment"
+lowering_text sc.repeated_kw = bytes "repeated keyword argument name"
+lowering_text sc.invalid_syntax = bytes "invalid syntax: unknown form `&` or number of arguments 1"
+lowering_text sc.outer_missing = bytes "`outer` annotations must match with a local variable in an outer scope but no such variable was found"
+
 -- What follows `ERROR: LoadError: ` on the first line of `julia FILE`'s report of a run that stops: an
--- exception's text, `ParseError:` for a syntax error, and for a lowering error one text for all, until
--- it carries which (#418). Nothing for a run that finishes, is refused, or runs out of fuel, which
--- Julia has no line for.
+-- exception's text, `ParseError:` for a syntax error, and `syntax: ` and a lowering error's text.
+-- Nothing for a run that finishes, is refused, or runs out of fuel, which Julia has no line for.
 abbrev pub report : Ending → List ℕ
 report (ran (thrown e)) = render_uncaught e
 report syntax_error = bytes "ParseError:"
-report lowering_error = bytes "syntax: a variable declared both local and global"
+report (lowering_error x) = bytes "syntax: " ++ lowering_text x
 report other = []

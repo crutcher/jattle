@@ -19,14 +19,16 @@ from Rattle.ir.specs.Linear use renumber
 from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported
 from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
 from Rattle.lower.specs.Desugar use desugar
-from Rattle.lower.specs.Scopes use resolve, State
+from Rattle.lower.specs.Scopes use resolve, State, Error
+from RattleGenerated.Prelude use Result, Ok, Err
 from Rattle.lower.specs.Lower use lower
 use Rattle.ast.specs as a
 
 -- How a lowered run ends.
 pub data Ended : Type 0 where
   ran : Outcome → Ended
-  lowering_error : Ended
+  -- A statement that doesn't lower: which error, for its text (#418).
+  lowering_error : Error → Ended
   ran_out : Ended
 
 -- The globals' names, in order: what scope resolution takes as the globals that exist.
@@ -39,11 +41,11 @@ abbrev pub names : List Global → List (List ℕ)
 names [] = []
 names (g ∷ gs) = elim (Global.kind g) [ | assigned v ↦ Global.name g ∷ names gs | constant v ↦ names gs | declared ↦ names gs | imported ↦ names gs ]
 
--- A statement lowered and numbered, with `known` the globals that exist; none on a lowering error.
-abbrev pub lower_stmt : List (List ℕ) → a.Expr → Option CodeInfo
+-- A statement lowered and numbered, with `known` the globals that exist; or the lowering error.
+abbrev pub lower_stmt : List (List ℕ) → a.Expr → Result CodeInfo Error
 lower_stmt known e =
   let q = resolve known (desugar e) in
-  elim (State.err q.1) [ | none ↦ some (renumber (lower (State.names q.1) q.0)) | some _ ↦ none ]
+  elim (State.err q.1) [ | none ↦ Ok (renumber (lower (State.names q.1) q.0)) | some x ↦ Err x ]
 
 -- One statement run in process `p` with `fuel` steps: the run goes on with its value, or stops.
 pub data Step : Type 0 where
@@ -52,8 +54,8 @@ pub data Step : Type 0 where
 
 abbrev pub run_one : ℕ → a.Expr → Process → Step
 run_one fuel e p = elim (lower_stmt (names (Process.globals p)) e) [
-  | none ↦ stop lowering_error p
-  | some ci ↦
+  | Err x ↦ stop (lowering_error x) p
+  | Ok ci ↦
       let r = eval_ir fuel ci p in
       elim r.0 [
         | out_of_fuel ↦ stop ran_out r.1

@@ -28,8 +28,7 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
   Each `.out` file is the status line, then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
-  programs that must still differ: the two lowering errors, whose texts are one for all in `jattle`
-  (#418). One that starts to agree fails the test until it
+  programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
 
 ## Running it

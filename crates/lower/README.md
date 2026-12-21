@@ -15,7 +15,8 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   file: each top-level statement in turn desugared, resolved with the globals that exist when it is
   reached, lowered, numbered and run by `eval_ir` (`run_one`), in the process the statements before
   it left. It ends (`Ended`) with the last value or the exception (recorded as `uncaught`), at a
-  lowering error, or out of fuel.
+  lowering error (`LoweringError(e)`, with scope resolution's `Error`, for its text, #418; `lower_stmt`
+  gives the `CodeInfo` or the error), or out of fuel.
 
 **Use it when** you need a program's meaning past its syntax: what declares and assigns which
 names, where scope blocks are, and the code that runs it.
