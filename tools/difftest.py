@@ -611,8 +611,8 @@ def gen_m5_run_program(c):
     than names is Julia's syntax error), from `tt`, or from a scalar. `for` (#338) over a short
     range (of small literals, empty too), a tuple literal, `tt`, or a scalar (a number iterates once,
     `nothing` not at all), with one or two specs, `break` and `continue`, some `outer`, and some a
-    pattern of names (#390). Not yet: a destructuring loop
-    variable, keyword arguments (#379), `^`, strings, and literals no `Int64` holds."""
+    pattern of names (#390). `print` and `println` take keyword arguments now and then (#379), inline
+    or after a `;`. Not yet: `^`, strings, and literals no `Int64` holds."""
     name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
     ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
 
@@ -655,6 +655,22 @@ def gen_m5_run_program(c):
                 # The assignment's parentheses close at `at`: the whole argument only if that's the end.
                 return b"begin " + a[1:-1] + b" end" if at == len(a) - 1 else a
         return a
+
+    def call_args():
+        # Positional arguments; now and then keyword ones too (#379), inline (bare or in parentheses) or
+        # after a `;` (a bare name there is `name = name`), their names distinct, as Julia requires.
+        args = [argument(c.draw(2)) for _ in range(c.draw(2))]
+        if c.draw(3) != 0:
+            return b", ".join(args)
+        kw_names = [b"x", b"y", b"i", b"zz"]
+        take = lambda: kw_names.pop(c.draw(len(kw_names) - 1))
+        for _ in range(c.draw(2)):
+            kw = take() + b" = " + expr(c.draw(2))
+            args.insert(c.draw(len(args)), b"(" + kw + b")" if c.draw(2) == 0 else kw)
+        params = []
+        for _ in range(c.draw(2)):
+            params.append(take() if c.draw(2) == 0 else take() + b" = " + expr(c.draw(2)))
+        return b", ".join(args) + ((b"; " + b", ".join(params)) if params or c.draw(3) == 0 else b"")
 
     def tuple_lit(depth):
         # `(a,)` for one element; an element that is an assignment is in `begin … end`, since in a
@@ -717,7 +733,7 @@ def gen_m5_run_program(c):
             op = [b"+=", b"-=", b"*=", b"\xc3\xb7=", b"%=", b"&=", b"|="][c.draw(6)]
             return name() + b" " + op + b" " + expr(c.draw(1))
         if k == 2:
-            return [b"print(", b"println("][c.draw(1)] + b", ".join(argument(c.draw(2)) for _ in range(c.draw(2))) + b")"
+            return [b"print(", b"println("][c.draw(1)] + call_args() + b")"
         if k == 3:
             return expr(c.draw(3))
         if k == 4:

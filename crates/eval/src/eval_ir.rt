@@ -10,6 +10,7 @@ use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
 use crate::builtins;
 use crate::eval::base_name;
+use lexer::scan::same;
 use crate::process::{assign, assignable, find, held, printed, start, Event, Process};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
@@ -224,6 +225,50 @@ fn callee(ci: &CodeInfo, f: &Operand, m: &Machine) -> Named
     }
 }
 
+/// Whether a callee is `Core.kwcall` (`spec.is_kwcall`).
+fn is_kwcall(f: &Operand) -> bool
+    ensures { result ≡ spec.is_kwcall f.now }
+{
+    match f {
+        Operand::Global(Module::Core, n) => same(n, b"kwcall"),
+        _ => false,
+    }
+}
+
+/// What `Core.kwcall` of a builtin throws (`spec.kw_error`).
+fn kw_error(n: &[u8]) -> Exception
+    ensures { result ≡ spec.kw_error n.now }
+{
+    if builtins::op_of(n) == 0 {
+        Exception::Unsupported
+    } else {
+        Exception::MethodError(n.to_vec())
+    }
+}
+
+/// `Core.kwcall(nt, f, args...)`: the tuple, the callee, the arguments, then the error
+/// (`spec.kwcall_m`); it changes nothing.
+fn kwcall(ci: &CodeInfo, xs: &[Operand], m: &Machine) -> Valued
+    ensures { result ≡ (spec.kwcall_m ci.now xs.now m.now).0 }
+    ensures { m.now ≡ (spec.kwcall_m ci.now xs.now m.now).1 }
+{
+    if xs.len() < 2 {
+        return Valued::Fail(Exception::Unsupported);
+    }
+    if let Outcome::Thrown(e) = read(ci, &xs[0], m) {
+        return Valued::Fail(e);
+    }
+    let n = match callee(ci, &xs[1], m) {
+        Named::Done(n) => n,
+        Named::Fail(e) => return Valued::Fail(e),
+    };
+    let (_, args) = xs.split_at(2);
+    match reads(ci, args, m) {
+        Values::Done(_) => Valued::Fail(kw_error(&n)),
+        Values::Fail(e) => Valued::Fail(e),
+    }
+}
+
 /// A call: its callee, then its arguments in order, then the builtin, with what it prints as a write
 /// (`spec.call_m`).
 pub fn call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine) -> Valued
@@ -234,6 +279,9 @@ pub fn call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine) -> Valued
         return Valued::Fail(Exception::Unsupported);
     }
     let (f, args) = xs.split_at(1);
+    if is_kwcall(&f[0]) {
+        return kwcall(ci, args, m);
+    }
     let n = match callee(ci, &f[0], m) {
         Named::Done(n) => n,
         Named::Fail(e) => return Valued::Fail(e),

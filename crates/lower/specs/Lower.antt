@@ -20,14 +20,14 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
 from native.List use length, replicate
 from std.Bool use Bool, cond, true, false, ◌||◌
-from std.List use List, [], ◌∷◌, ◌++◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from RattleGenerated.Prelude use min
 from Rattle.base.specs use Value, bool, int, nothing, ok, thrown
 from native.Bool use eqb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit
-from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters
 from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn
 from Rattle.syntax.specs.Classes use same_head
@@ -137,10 +137,115 @@ seq_node go c [] b = (nothing_op, b)
 seq_node go c (x ∷ []) b = go c x b
 seq_node go c (x ∷ y ∷ zs) b = seq_node go c (y ∷ zs) (go c x b).1
 
--- `f(args...)` of a builtin by its name. A keyword argument (`(kw k v)`, whose spine's bottom isn't a
--- head) is unsupported where it stands.
+-- ---- Keyword arguments (#379)
+
+-- A builtin's call, emitted.
+abbrev pub call_of : LOperand → List LOperand → Build → LOperand × Build
+call_of f xs b = emit (l_call (f ∷ xs)) b
+
+-- A keyword argument by its spine, `(kw :k v)`: its value.
+abbrev pub kw_of : Res × List Res → Option Res
+kw_of (r_kw, (k ∷ v ∷ [])) = some v
+kw_of other = none
+
+-- Whether a spine's bottom is a `parameters` block's (`f(a; k = v)`'s part after the `;`).
+abbrev pub is_block : Res → Bool
+is_block (r_head h) = same_head h Parameters
+is_block other = false
+
+-- A `parameters` entry's value: a keyword's, or a bare name's own (`f(; y)` is `f(; y = y)`).
+abbrev pub entry_val : Res → Res
+entry_val e = elim (kw_of (rspine e)) [ | some v ↦ v | none ↦ e ]
+
+-- A call's argument, sorted: an inline keyword's value, a positional argument, or a block's values.
+pub data CallArg : Type 0 where
+  i_kw : Res → CallArg
+  i_pos : Res → CallArg
+  i_blk : List Res → CallArg
+
+abbrev pub sort_arg : Res → CallArg
+sort_arg a = elim (kw_of (rspine a)) [
+  | some v ↦ i_kw v
+  | none ↦ cond (is_block (rspine a).0) (i_blk (map entry_val (rspine a).1)) (i_pos a)
+]
+
+abbrev pub classify : List Res → List CallArg
+classify [] = []
+classify (a ∷ rest) = sort_arg a ∷ classify rest
+
+-- Whether a call has a keyword value: an inline keyword, or a block's entry (`f(;)` has none).
+abbrev pub has_kw : List CallArg → Bool
+has_kw [] = false
+has_kw (i_kw v ∷ xs) = true
+has_kw (i_pos a ∷ xs) = has_kw xs
+has_kw (i_blk [] ∷ xs) = has_kw xs
+has_kw (i_blk (e ∷ es) ∷ xs) = true
+
+-- The positional arguments, and the blocks' values, in order.
+abbrev pub pos_of : List CallArg → List Res
+pos_of [] = []
+pos_of (i_pos a ∷ xs) = a ∷ pos_of xs
+pos_of (x ∷ xs) = pos_of xs
+
+abbrev pub blocks_of : List CallArg → List Res
+blocks_of [] = []
+blocks_of (i_blk es ∷ xs) = es ++ blocks_of xs
+blocks_of (x ∷ xs) = blocks_of xs
+
+-- Whether Julia reads an argument where it is used, after the others: a name or a literal.
+abbrev pub is_simple : Res → Bool
+is_simple (r_lit l) = true
+is_simple (slot k) = true
+is_simple (global x) = true
+is_simple other = false
+
+-- An argument after Julia's first pass: evaluated (its operand), or to be read where it is used.
+pub data Arg : Type 0 where
+  arg_now : LOperand → Arg
+  arg_later : Res → Arg
+
+abbrev pub add_kw : Arg → (List Arg × List Arg) × Build → (List Arg × List Arg) × Build
+add_kw x p = ((x ∷ p.0.0, p.0.1), p.1)
+
+abbrev pub add_pos : Arg → (List Arg × List Arg) × Build → (List Arg × List Arg) × Build
+add_pos x p = ((p.0.0, x ∷ p.0.1), p.1)
+
+-- One argument in Julia's first pass: a simple one left to be read where it is used, any other
+-- evaluated.
+abbrev pub first_pass : (Ctx → Res → Build → LOperand × Build) → Ctx → Res → Build → Arg × Build
+first_pass go c a b = cond (is_simple a) (arg_later a, b) (let r = go c a b in (arg_now r.0, r.1))
+
+-- Julia's first pass over a call with keywords: each argument that isn't simple, positional or an
+-- inline keyword's value, evaluated in order; the keyword values' and the positional arguments'.
+abbrev pub prep : (Ctx → Res → Build → LOperand × Build) → Ctx → List CallArg → Build → (List Arg × List Arg) × Build
+prep go c [] b = (([], []), b)
+prep go c (i_kw v ∷ xs) b = let r = first_pass go c v b in add_kw r.0 (prep go c xs r.1)
+prep go c (i_pos a ∷ xs) b = let r = first_pass go c a b in add_pos r.0 (prep go c xs r.1)
+prep go c (i_blk es ∷ xs) b = prep go c xs b
+
+-- The operands of arguments after the first pass, those to be read now read.
+abbrev pub arg_ops : (Ctx → Res → Build → LOperand × Build) → Ctx → List Arg → Build → List LOperand × Build
+arg_ops go c [] b = ([], b)
+arg_ops go c (arg_now o ∷ xs) b = let rs = arg_ops go c xs b in (o ∷ rs.0, rs.1)
+arg_ops go c (arg_later v ∷ xs) b = let r = go c v b in let rs = arg_ops go c xs r.1 in (r.0 ∷ rs.0, rs.1)
+
+-- `f(args...; kws...)`, as Julia 1.14 lowers it: the first pass; the keyword values, the inline
+-- keywords' then the blocks', and their tuple (Julia's `NamedTuple`); then `Core.kwcall(nt, f,
+-- args...)`, which reads `f` and the positional arguments.
+abbrev pub kw_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List ℕ → List CallArg → Build → LOperand × Build
+kw_node go c f items b =
+  let p = prep go c items b in
+  let ki = arg_ops go c p.0.0 p.1 in
+  let kb = values go c (blocks_of items) ki.1 in
+  let nt = call_of (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 in
+  let rp = arg_ops go c p.0.1 nt.1 in
+  emit (l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ l_global base f ∷ rp.0)) rp.1
+
+-- `f(args...)` of a builtin by its name; with keyword values, `kw_node`. An empty block (`f(;)`)
+-- is no argument.
 abbrev pub call_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
-call_node go c (global f ∷ args) b = let r = values go c args b in emit (l_call (l_global base f ∷ r.0)) r.1
+call_node go c (global f ∷ args) b = cond (has_kw (classify args)) (kw_node go c f (classify args) b)
+  (let r = values go c (pos_of (classify args)) b in emit (l_call (l_global base f ∷ r.0)) r.1)
 call_node go c other b = unsupported b
 
 -- Whether an assignment is among a tuple's elements: Julia's named tuple, or a syntax error.
@@ -289,10 +394,6 @@ abbrev pub target_of : Res → Option LTarget
 target_of (slot k) = some (l_to_slot (sat_add k 1))
 target_of (global x) = some (l_to_global main x)
 target_of other = none
-
--- A builtin's call, emitted.
-abbrev pub call_of : LOperand → List LOperand → Build → LOperand × Build
-call_of f xs b = emit (l_call (f ∷ xs)) b
 
 -- The state argument of `indexed_iterate` after the first element.
 abbrev pub state_args : Option LOperand → List LOperand
