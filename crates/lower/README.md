@@ -128,7 +128,8 @@ A node ends as a `Flow`: a value, an exception, `break`, `continue`, `return`, o
 every form `lower` lowers.
 
 Its executable twin, `reval::reval` (`src/reval.rt`, #434), is proved equal to the spec. The property
-`reval_agrees_with_lowered_code` difftests the spec itself: on 3000 generated programs, `reval` of the
+`reval_agrees_with_lowered_code` difftests the spec itself: on 3000 generated programs (`statement`:
+`if`, `while`, `for` with patterns and two specs, `let`, `local`, destructuring and keyword calls, #480), `reval` of the
 resolved tree gives what `eval_ir` gives on the lowered code (the outcome, the globals and every event).
 It skips a run out of fuel on either side; `Unsupported` it compares like any outcome. Keyword calls are in it (`prep_r`, `args_r`, `kw_r`: Julia's first pass, the
 keyword values and their tuple, the positional arguments, then `kw_error`, in `kw_node`'s order);

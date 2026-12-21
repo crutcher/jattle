@@ -473,15 +473,15 @@ impl Property for LowersAsEvaluated {
     }
 }
 
-/// A statement of M5's: an expression, or `if`, `while` (with `break` and `continue` in its body),
-/// `let` and `local`, nested `depth` levels at most.
+/// A statement of M5's: an expression, or `if`, `while` and `for` (with `break` and `continue` in
+/// their bodies), `let`, `local` and destructuring, nested `depth` levels at most.
 #[partial]
 fn statement(c: &mut Choices, depth: u64, in_loop: bool, out: &mut Vec<u8>) {
     if depth == 0 {
         expr(c, 2, out);
         return;
     }
-    match word(c, 0, 6) {
+    match word(c, 0, 8) {
         0 => {
             out.extend_from_slice(b"if ");
             expr(c, 2, out);
@@ -531,8 +531,96 @@ fn statement(c: &mut Choices, depth: u64, in_loop: bool, out: &mut Vec<u8>) {
                 expr(c, 2, out);
             }
         }
+        5 => {
+            // `for` (#480): one spec, now and then a second, a later spec's `break` ending both.
+            out.extend_from_slice(b"for ");
+            iter_spec(c, out);
+            if word(c, 0, 3) == 0 {
+                out.extend_from_slice(b", ");
+                iter_spec(c, out);
+            }
+            out.push(b'\n');
+            statement(c, depth - 1, true, out);
+            out.extend_from_slice(b"\nend");
+        }
+        6 => {
+            // Destructuring (#480): from a tuple literal (lowering's fast path, when the counts match)
+            // or from any value, its pattern nested now and then.
+            pattern(c, out);
+            out.extend_from_slice(b" = ");
+            if boolean(c) {
+                tuple_value(c, out);
+            } else {
+                expr(c, 2, out);
+            }
+        }
         _ => expr(c, 3, out),
     }
+}
+
+/// A `for` spec (#480): a name over a range, a tuple or any value, or a pattern over a tuple of tuples
+/// or any value.
+#[partial]
+fn iter_spec(c: &mut Choices, out: &mut Vec<u8>) {
+    if word(c, 0, 3) == 0 {
+        out.push(b'(');
+        pattern(c, out);
+        out.extend_from_slice(b") in ");
+        if boolean(c) {
+            out.push(b'(');
+            tuple_value(c, out);
+            out.extend_from_slice(b", ");
+            tuple_value(c, out);
+            out.push(b')');
+        } else {
+            expr(c, 1, out);
+        }
+        return;
+    }
+    out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+    out.extend_from_slice(b" in ");
+    match word(c, 0, 2) {
+        0 => {
+            out.extend_from_slice(b"1:");
+            out.push(b'0' + word(c, 0, 3) as u8);
+        }
+        1 => tuple_value(c, out),
+        _ => expr(c, 1, out),
+    }
+}
+
+/// A pattern of names: two, or a name and a pair.
+#[partial]
+fn pattern(c: &mut Choices, out: &mut Vec<u8>) {
+    out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+    out.extend_from_slice(b", ");
+    if word(c, 0, 3) == 0 {
+        out.push(b'(');
+        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+        out.extend_from_slice(b", ");
+        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+        out.push(b')');
+    } else {
+        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+    }
+}
+
+/// A tuple literal of two or three values, now and then nested.
+#[partial]
+fn tuple_value(c: &mut Choices, out: &mut Vec<u8>) {
+    out.push(b'(');
+    expr(c, 1, out);
+    out.extend_from_slice(b", ");
+    if boolean(c) {
+        tuple_value(c, out);
+    } else {
+        expr(c, 1, out);
+    }
+    if word(c, 0, 3) == 0 {
+        out.extend_from_slice(b", ");
+        expr(c, 1, out);
+    }
+    out.push(b')');
 }
 
 /// Lowering M5's forms gives well-formed code, which `eval_ir` runs to an end (with fuel).
