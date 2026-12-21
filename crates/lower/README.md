@@ -56,8 +56,9 @@ declares and assigns directly (`direct`; a nested block's are its own):
 - then each name it only assigns: at the top, a global; below, an existing local stays, and a global
   declared below the top scope stays; otherwise (no binding, or a top-scope global) it is a new local,
   which warns in a permeable block (neutral, with no hard block around it) when a global of that
-  name exists. A warning carries where the name is first assigned in the block, nested blocks too,
-  as Julia 1.14 reports it (`first_assign`: the `=`'s span, or a destructuring's, #360). `Core`'s
+  name exists. A warning carries where the name is first assigned in the block's own body (inside
+  `if` and `begin`, not nested scopes), as Julia 1.14 reports it (`first_assign`: the `=`'s span, or a
+  destructuring's, #360). `Core`'s
   `assign` and `destructure` carry the span, from the `=` (or `op=`) node's head; the test
   `warnings_carry_the_first_assignment` checks #360's nested-`for` probe.
 
