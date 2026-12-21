@@ -36,7 +36,7 @@ HEAD_NAMES = {
     "DotOrOr": ".||", "DotPrime": ".'", "StrMacroName": "StrMacroName", "CmdMacroName": "CmdMacroName",
     "Placeholder": "Placeholder", "Error": "error", "ErrorInvalidEscapeSequence": "ErrorInvalidEscapeSequence",
     "ErrorNumericOverflow": "ErrorNumericOverflow", "ErrorOverLongCharacter": "ErrorOverLongCharacter",
-    "Tombstone": "TOMBSTONE",
+    "Tombstone": "TOMBSTONE", "OpEq": "op=", "DotsIdentifier": "DotsIdentifier", "Splat": "...",
 }
 
 def kind_name(kind, point):

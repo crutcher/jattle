@@ -8,86 +8,11 @@
 use corpus::Checker;
 use expect::{eq, verify_that, Text};
 use lexer::token::{Kind, Token};
-use syntax::classes::{prec_of_point, Prec};
-use syntax::stream::suffixed;
-use syntax_matchers::{lex, names::{names, precedence}};
+use syntax_matchers::{julia::julia_token, lex};
 use testfiles::{lines, words};
 
 /// Julia's name of a token, its length, and the precedence it carries (`PREC_PLUS`, or empty).
 type Named = (Vec<u8>, usize, Vec<u8>);
-
-fn bytes(text: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(text.as_bytes());
-    out
-}
-
-/// The name of a precedence class, as Julia 1.14 prints it.
-fn prec_name(p: Prec) -> &'static str {
-    match p {
-        Prec::NoPrec => "",
-        Prec::Assignment => "PREC_ASSIGNMENT",
-        Prec::Pair => "PREC_PAIRARROW",
-        Prec::Conditional => "PREC_CONDITIONAL",
-        Prec::Arrow => "PREC_ARROW",
-        Prec::LazyOr => "PREC_LAZYOR",
-        Prec::LazyAnd => "PREC_LAZYAND",
-        Prec::Comparison => "PREC_COMPARISON",
-        Prec::Pipe => "PREC_PIPE_GT",
-        Prec::Colon => "PREC_COLON",
-        Prec::Plus => "PREC_PLUS",
-        Prec::Bitshift => "PREC_BITSHIFT",
-        Prec::Times => "PREC_TIMES",
-        Prec::Rational => "PREC_RATIONAL",
-        Prec::Power => "PREC_POWER",
-        Prec::Decl => "PREC_DECL",
-        Prec::Where => "PREC_WHERE",
-        Prec::Dot => "PREC_DOT",
-        Prec::UnicodeOps => "",
-    }
-}
-
-/// The eleven operators outside ASCII that keep a kind of their own in Julia 1.14: `∈ ⋆ ± ∓ ¬ √ ∛ ∜ ≔
-/// ⩴ ≕`; the other operators outside ASCII are `Operator`s.
-fn own_kind(c: u32) -> bool {
-    c == 0x2208 || c == 0x22c6 || c == 0x00b1 || c == 0x2213 || c == 0x00ac || c == 0x221a || c == 0x221b
-        || c == 0x221c || c == 0x2254 || c == 0x2a74 || c == 0x2255
-}
-
-/// A token as Julia 1.14 names it (#366): its kind's name, or `Operator` for most operators, and the
-/// precedence it carries. A suffixed operator is an `Operator` with its base precedence; the operator
-/// of a compound assignment carries `PREC_COMPOUND_ASSIGN`, and is `+%`, `-%` or `*%` by name.
-fn julia_token(kind: Kind, text: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let suffix = suffixed(text, 0, Token { kind, length: text.len() });
-    let (name, prec): (Vec<u8>, Vec<u8>) = match kind {
-        Kind::UnicodeOperator(c) => {
-            let p = bytes(prec_name(prec_of_point(c)));
-            let mut own = Vec::new();
-            if let Some(ch) = char::from_u32(c) {
-                let mut buffer = [0u8; 4];
-                own.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
-            }
-            let p = if c == 0x00ac || c == 0x221a || c == 0x221b || c == 0x221c { Vec::new() } else { p };
-            if own_kind(c) { (own, p) } else { (bytes("Operator"), p) }
-        }
-        Kind::CompoundOp => {
-            let name = if text == b"+%" || text == b"-%" || text == b"*%" { text.to_vec() } else { bytes("Operator") };
-            (name, bytes("PREC_COMPOUND_ASSIGN"))
-        }
-        other => {
-            let name = match names(other) {
-                Some((_, julia)) => bytes(julia),
-                None => Vec::new(),
-            };
-            let p = match precedence(other) {
-                Some(p) => bytes(p),
-                None => Vec::new(),
-            };
-            (name, p)
-        }
-    };
-    if suffix { (bytes("Operator"), prec) } else { (name, prec) }
-}
 
 /// The tokens of a `.tokens` file: on each line, a name, a length in decimal, and a precedence if the
 /// token carries one.
@@ -127,15 +52,61 @@ fn window(all: &Vec<Named>, at: usize) -> Vec<Named> {
     out
 }
 
+/// Whether each token is a `$` that interpolates into a string or a command, which 1.14 gives no
+/// precedence (a `$` in code carries `PREC_PLUS`). A frame is a literal's delimiter with depth 0, or
+/// the parentheses of an interpolation, with how many are open.
+fn interpolations(kinds: &[Kind]) -> Vec<bool> {
+    let mut frames: Vec<(Kind, usize)> = Vec::new();
+    let mut out: Vec<bool> = Vec::new();
+    let mut after_dollar = false;
+    for &k in kinds {
+        let n = frames.len();
+        let mut interp = false;
+        if n > 0 && frames[n - 1].1 == 0 {
+            if k == frames[n - 1].0 {
+                frames.pop();
+            } else if k == Kind::Dollar {
+                interp = true;
+            } else if k == Kind::LParen && after_dollar {
+                frames.push((k, 1));
+            }
+        } else if k == Kind::Quote || k == Kind::TripleQuote || k == Kind::Backtick || k == Kind::TripleBacktick {
+            frames.push((k, 0));
+        } else if n > 0 && k == Kind::LParen {
+            let (d, depth) = frames[n - 1];
+            frames[n - 1] = (d, depth.saturating_add(1));
+        } else if n > 0 && k == Kind::RParen {
+            let (d, depth) = frames[n - 1];
+            if depth <= 1 {
+                frames.pop();
+            } else {
+                frames[n - 1] = (d, depth - 1);
+            }
+        }
+        after_dollar = interp;
+        out.push(interp);
+    }
+    out
+}
+
 /// The lexer's checker: its tokens, named as Julia names them, against a `.tokens` file.
 pub struct Lexes;
 
 impl Checker for Lexes {
     fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool {
+        let pieces = lex(source);
+        let mut kinds: Vec<Kind> = Vec::new();
+        for p in pieces.iter() {
+            kinds.push(p.kind);
+        }
+        let interp = interpolations(&kinds);
         let mut ours: Vec<Named> = Vec::new();
-        for p in lex(source).iter() {
+        let mut i = 0;
+        for p in pieces.iter() {
             let (name, prec) = julia_token(p.kind, &p.text);
-            ours.push((name, p.text.len(), prec));
+            let quiet = i < interp.len() && interp[i];
+            ours.push((name, p.text.len(), if quiet { Vec::new() } else { prec }));
+            i = i.saturating_add(1);
         }
         let julia = expected_tokens(expected);
         let mut at = 0;

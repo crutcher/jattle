@@ -34,6 +34,8 @@ OWN_PRECEDENCE = {
     "Plus": "PLUS", "PlusPlus": "PLUS", "Minus": "PLUS", "Arrow": "ARROW", "LongArrow": "ARROW",
     "Star": "TIMES", "Prime": "QUOTE", "PlusPercent": "PLUS", "MinusPercent": "PLUS", "StarPercent": "TIMES",
 }
+# Each kind's text, where it has one: its 1.13 name.
+TEXT = dict(NAMES)
 for kind in OPERATOR:
     NAMES[kind] = "Operator"
 
@@ -48,3 +50,10 @@ def julia_precedence(kind):
     """The precedence that Julia 1.14's token of this kind carries, as `PREC_...`, or ''."""
     p = OPERATOR.get(kind) or OWN_PRECEDENCE.get(kind)
     return f"PREC_{p}" if p else ""
+
+
+def julia_text(kind):
+    """The text of a kind's token, where it has one (an operator's or a delimiter's), or its name."""
+    if kind.startswith("Kw"):
+        return kind[2:].lower()
+    return TEXT.get(kind, kind)
