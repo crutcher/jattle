@@ -128,6 +128,13 @@ resolved tree gives what `eval_ir` gives on the lowered code (the outcome, the g
 It skips a run out of fuel on either side, and `reval`'s `Unsupported` (its forms not yet in it). The
 property found that gap first: a keyword call.
 
+### The refinement theorem's node lemmas (`proofs/Refine.antt`, #336)
+
+Each `cmp` case's code, walked from its first statement (`walk`, from eval's lemmas), does what `reval`
+does with the node. The statement is on #336. So far: `global-node`, a global read outside an index.
+With `reval`'s value, the walk reaches the next statement, and the node's operand reads that value
+(`temp-reads`). With `reval`'s exception, the walk ends with it. `global-walks` is the statement's step.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,

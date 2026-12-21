@@ -46,6 +46,8 @@ For lowering's proofs, which read a node's meaning off the numbered code that `e
 | `stmts-append` | A segment of items becomes a segment of statements: `stmts` distributes over `++`. |
 | `numbered-temps` | In `numbered` code, temporary `t` (below the count) is statement `t + 1`. |
 | `numbered-labels` | In `numbered` code, a label placed after `pre` is statement `count pre + 1`. |
+| `stmts-length`, `stmts-at`, `count-append` | One statement per item that isn't a label; the statement after `xs` is the next item's; `count` over `++`. |
+| `numbered-temp`, `numbered-count` | In numbered code, an item after `xs` has temporary `count xs`, and the counter is the statements' count. |
 | `scan-append`, `scan-unplaced`, `scan-labels-length`, `numbered-once`, `scan-temps` | Their steps: the tables over two segments; an unplaced label's entry; the table's length; a label placed once; the temporaries' table from statement `k` on. |
 
 ## Basic blocks
