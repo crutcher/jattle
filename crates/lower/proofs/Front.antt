@@ -10,7 +10,7 @@ from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil, rever
 from std.Bool use Bool, cond
 from std.Option use Option, some, none
 from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
-from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing
+from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, bool, type_error
 from Rattle.lexer.specs.Lex use same
 use Rattle.eval.specs.Eval as e
 from Rattle.eval.specs.Eval use Binding, State, lookup, bind, read_var, set_global
@@ -577,3 +577,43 @@ seq-corr ev go c h sp [] (r ∷ rs) pr = absurd pr
 seq-corr ev go c h sp (y ∷ ys) [] pr = absurd pr
 seq-corr ev go c h sp (y ∷ []) (r ∷ r2 ∷ rs) pr = absurd pr.1
 seq-corr ev go c h sp (y ∷ y2 ∷ ys) (r ∷ []) pr = absurd pr.1
+
+-- ---- Assignments, `&&` and `||` (layer 4c)
+
+-- `x = v`: the value, which the global takes (`eval`'s `assign` against `reval`'s store, `store-agrees`).
+pub assign-corr : (ev : Expr → State → Outcome × State) (go : rv.RState → rv.Flow × rv.RState) (h : Head) (sp nsp : a.Span)
+    (n : List ℕ) (x : Expr) → StepRel (ev x) go
+    → StepRel (λ s. e.assign ev (a.app (a.app (a.head h sp) (a.sym n nsp)) x) s) (λ rs. rv.then_r (go rs) (λ w s1. rv.store_global n w s1))
+assign-corr ev go h sp nsp n x sx =
+  bind-corr (ev x) go (λ v s1. (ok v, set_global n v s1)) (λ w s1. rv.store_global n w s1) sx
+    (λ v s1 rs1 m. let st = store-agrees n v s1 rs1 m in (grind (st.0), st.1))
+
+-- A decision on a value: a `Bool` takes its branch, any other value is a `TypeError` in both.
+pub decide-corr : (Y N : State → Outcome × State) (GY GN : rv.RState → rv.Flow × rv.RState) → StepRel Y GY → StepRel N GN
+    → (v : Value) → StepRel (λ s1. elim v [ | bool c ↦ cond c (Y s1) (N s1) | other ↦ (thrown (type_error other), s1) ])
+        (λ rs1. rv.decide_r v GY GN rs1)
+decide-corr Y N GY GN sy sn (bool true) = sy
+decide-corr Y N GY GN sy sn (bool false) = sn
+decide-corr Y N GY GN sy sn other = λ s1 rs1 m. (refl, m)
+
+-- `x && y`: `x`'s value decides; `y` only if it is `true`.
+pub and-corr : (ev : Expr → State → Outcome × State) (gx gy : rv.RState → rv.Flow × rv.RState) (h : Head) (sp : a.Span) (x y : Expr)
+    → StepRel (ev x) gx → StepRel (ev y) gy
+    → StepRel (λ s. e.short true ev (a.app (a.app (a.head h sp) x) y) s)
+        (λ rs. rv.then_r (gx rs) (λ v. rv.decide_r v gy (λ s2. (rv.value (bool false), s2))))
+and-corr ev gx gy h sp x y sx sy = λ s rs m.
+  let b = bind-corr (ev x) gx (λ v s1. elim v [ | bool c ↦ cond c (ev y s1) (ok (bool false), s1) | other ↦ (thrown (type_error other), s1) ])
+    (λ v. rv.decide_r v gy (λ s2. (rv.value (bool false), s2))) sx
+    (decide-corr (ev y) (λ s1. (ok (bool false), s1)) gy (λ s2. (rv.value (bool false), s2)) sy (λ s1 rs1 m1. (refl, m1))) s rs m in
+  grind (b)
+
+-- `x || y`: `x`'s value decides; `y` only if it is `false`.
+pub or-corr : (ev : Expr → State → Outcome × State) (gx gy : rv.RState → rv.Flow × rv.RState) (h : Head) (sp : a.Span) (x y : Expr)
+    → StepRel (ev x) gx → StepRel (ev y) gy
+    → StepRel (λ s. e.short false ev (a.app (a.app (a.head h sp) x) y) s)
+        (λ rs. rv.then_r (gx rs) (λ v. rv.decide_r v (λ s2. (rv.value (bool true), s2)) gy))
+or-corr ev gx gy h sp x y sx sy = λ s rs m.
+  let b = bind-corr (ev x) gx (λ v s1. elim v [ | bool c ↦ cond c (ok (bool true), s1) (ev y s1) | other ↦ (thrown (type_error other), s1) ])
+    (λ v. rv.decide_r v (λ s2. (rv.value (bool true), s2)) gy) sx
+    (decide-corr (λ s1. (ok (bool true), s1)) (ev y) (λ s2. (rv.value (bool true), s2)) gy (λ s1 rs1 m1. (refl, m1)) sy) s rs m in
+  grind (b)
