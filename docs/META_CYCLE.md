@@ -6,7 +6,7 @@ this page they were spread over the entry issue (#246), `AGENTS.md`, the `jattle
 maintainer's instructions to agents.
 
 The page describes; it doesn't run anything. A cycle planner is meant to read it with the recent
-history (the merges, the issues, #39) and schedule the near future for task workers. So each activity
+history (the merges, the issues, #39) and the schedule order (`tools/schedule.py list`), and schedule the near future for task workers. So each activity
 gives:
 - its **trigger**: an event, or a cadence;
 - what it **does**;
@@ -52,6 +52,8 @@ decision that is the maintainer's.
 3. Go to `Decisions`.
 
 The tracker (https://claude.ai/artifact/533mgg18Kk1yuMFNYikVYM) shows the open work by dependency.
+The schedule project (https://github.com/users/crutcher/projects/4, read with `tools/schedule.py
+list`) holds the order to take it in.
 
 ### Decisions: before every cycle
 
@@ -66,13 +68,16 @@ The tracker (https://claude.ai/artifact/533mgg18Kk1yuMFNYikVYM) shows the open w
 
 ### Pick: choose the next item
 
-- Take the next open item whose blockers are closed, under the epic in progress (the tracker's
-  leftmost column, "Can start now").
+- Take the highest-ranked open item whose blockers are closed, under the work in progress:
+  `tools/schedule.py list` prints the open issues in schedule order, first to last. The order is the
+  "Jattle schedule" project (https://github.com/users/crutcher/projects/4), which the maintainer
+  reshuffles by dragging; it is separate from the "blocked by" links, which still say what can start
+  (the tracker's leftmost column, "Can start now").
 - Label it `status:in-progress`.
 - Keep the budget about 40:60 between tooling and features: harnesses, fuzzers, matchers, lemma
   libraries and proof tools on one side, Julia's surface on the other.
 
-**Evidence:** the `status:in-progress` label; the issue's timeline.
+**Evidence:** the `status:in-progress` label; the issue's timeline; the schedule project's order.
 
 ### Survey: before a new component, or a design in a new area
 
@@ -173,6 +178,7 @@ Post a summary on #39. Run a parsimony scan with it (below).
 | A utility existed but wasn't found, or was misused | An issue labelled `findability`; fix the docs, the index (`docs/LIBRARIES.md`) or the grouping | the label |
 | A constraint from another component | Ask whether that component is drawn too narrowly; generalise it when the result is a natural object | the design issue |
 | Work turns up along the way | A new issue under the epic it serves, with blocked-by links. Plans aren't kept in files | the tracker |
+| An issue is filed | Add it to the schedule project, last in the order: `tools/schedule.py add N` | `tools/schedule.py list`; the tracker's `rank` |
 | A choice that is the maintainer's | A `decision` question on the issue, and continue on the stated assumption | the label |
 | The maintainer answers a `decision` | Act at once (see `Decisions`) | the issue |
 | A message from the maintainer that is ambiguous, or that conflicts with the code | Ask before acting; don't silently swap in a corrected reading | the conversation |
@@ -183,7 +189,7 @@ Post a summary on #39. Run a parsimony scan with it (below).
 
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
-| Tracker refresh | every merge, at least every few | inline: `tools/dashboard_data.py`, then the upload; see the dashboard's notes | the datasets' `updated.at` |
+| Tracker refresh | every merge, at least every few | inline: `tools/schedule.py sync` (Rank follows the maintainer's drags), `tools/dashboard_data.py`, then the upload; see the dashboard's notes | the datasets' `updated.at` |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony scan: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) | every few merges, and at layer and milestone boundaries | a read-only background agent, which reports only its conclusions | `parsimony` issues; #39 |

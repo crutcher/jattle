@@ -44,6 +44,12 @@ def category(row, labels):
         return "Syntax"
     return "Semantics"
 
+# The schedule order (tools/schedule.py): each open issue's Rank in the "Jattle schedule" project, lower
+# first, or None if it isn't in the project. Closed issues have none.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import schedule
+ranks = {r["number"]: r["rank"] for r in schedule.scheduled(schedule.project())}
+
 rows = []
 for issue in sorted(issues, key=lambda i: i["number"]):
     labels = [l["name"] for l in issue["labels"]]
@@ -51,7 +57,7 @@ for issue in sorted(issues, key=lambda i: i["number"]):
         "number": issue["number"], "title": issue["title"],
         "milestone": (issue["milestone"] or {}).get("title", "None"),
         "status": status(issue, labels), "kind": "Epic" if "epic" in labels else "Task",
-        "decision": "decision" in labels, "url": issue["url"],
+        "decision": "decision" in labels, "url": issue["url"], "rank": ranks.get(issue["number"]),
     }
     row["category"] = category(row, labels)
     rows.append(row)
@@ -163,7 +169,7 @@ for issue in sorted(issues, key=lambda i: i["number"]):
                     else "") or summary(body), "category": row["category"], "url": row["url"], "milestone": row["milestone"], "code": code,
         "track": "Tooling" if code.startswith("T") else "Feature", "kind": row["kind"], "status": row["status"],
         "done": done, "total": total, "percent": round(100 * done / total) if total else 0,
-        "waits_on": " ".join(str(n) for n in waits),
+        "waits_on": " ".join(str(n) for n in waits), "rank": row["rank"],
     })
 open_numbers = {g["number"] for g in graph}
 for g in graph:

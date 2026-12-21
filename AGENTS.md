@@ -86,6 +86,8 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 GitHub issues are the plan. Each milestone has an epic issue with a task list, and each task is an
 issue.
 
+- The schedule order is the GitHub project "Jattle schedule", apart from the "blocked by" links:
+  take the next item from `tools/schedule.py list`, and add each new issue with `tools/schedule.py add N`.
 - Pick up an issue by labelling it `status:in-progress`. Use `status:blocked` with a comment that
   names what it waits for.
 - Work that turns up along the way becomes a new issue under the right milestone, linked from its

@@ -36,7 +36,8 @@ says what each is for and when an agent reaches for it. Their own tests run with
 
 | Tool | What it is for |
 |---|---|
-| `dashboard_data.py` | Writes the progress tracker's data (issues, milestones and their work areas, the graph of open work) from GitHub and the local build, for the tracker artifact. |
+| `dashboard_data.py` | Writes the progress tracker's data (issues, milestones and their work areas, the graph of open work, each open issue's schedule rank) from GitHub and the local build, for the tracker artifact. |
+| `schedule.py` | The schedule order of the open issues: a rough plan of what comes next, kept in the GitHub project "Jattle schedule" (https://github.com/users/crutcher/projects/4), separate from the "blocked by" links. The maintainer reorders it by dragging items in the project. `list` prints the open issues in that order (rank, number, title, iteration), `json` gives the same as JSON, `add N` puts a newly filed issue last, `move N --after M` (or `--first`) moves one, and `sync` renumbers the Rank field to follow a drag. |
 
 ## Pitfalls
 
@@ -44,6 +45,12 @@ says what each is for and when an agent reaches for it. Their own tests run with
   `_unproved`.
 - **`mutants.py` edits the source in place** and restores it after each build, and on Ctrl-C. Don't
   edit the crate while it runs, and run two at once only in separate worktrees.
+- **The schedule's truth is the project's dragged order, not the Rank field.** Dragging an item
+  doesn't change its Rank; `schedule.py list` reads the dragged order, and `schedule.py sync` brings
+  Rank back into step (the tracker refresh runs it first). A view sorted by Rank can't be dragged.
+- **`schedule.py` makes one GitHub call per change.** Many changes in a burst (a reseed of every
+  rank) hit GitHub's secondary rate limit; wait a few minutes and run `sync` again, which picks up
+  where it stopped.
 - **`difftest.py` needs the reference Julia** (`juliaup`, the version in `presubmit.sh`); presubmit
   skips it otherwise.
 - **`difftest.py` stops a case that Julia doesn't finish in `DIFFTEST_PATIENCE` seconds** (300 by
