@@ -5,12 +5,13 @@
 
 use base::values::{Exception, Outcome, Value};
 use check::{boolean, check_kept, word, Choices, Config, Property};
-use eval::eval_ir::{run_ir, Run};
+use eval::eval_ir::{eval_ir, run_ir, Run};
 use eval::process::{start, BindingKind, Event, Global, Process, Stream};
 use expect::{eq, expect_that, note, quoted, verify_that, Recorder, Text};
 use ir::well_formed;
 
-use crate::{lower_first, lower_first_linear, tree_run};
+use crate::reval::{reval, Flow, RCtx, RState};
+use crate::{lower_first, lower_first_linear, resolve_first, tree_run};
 
 /// A program's first statement lowered and run: its ending, its process, and whether its code was
 /// well formed (none if it didn't lower).
@@ -588,5 +589,81 @@ fn lowering_agrees_with_the_tree_evaluator() -> u8
     let mut r = Recorder::new();
     check_kept(b"lowers_as_evaluated", &LowersAsEvaluated, &[], &mut r);
     check::check(b"lowers_as_evaluated", &LowersAsEvaluated, Config { cases: 2000, seed: 1 }, &mut r);
+    r.finish()
+}
+
+/// Whether two processes have the same globals, by name and binding, in order.
+#[partial]
+fn same_globals(a: &Process, b: &Process) -> bool {
+    if a.globals.len() != b.globals.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.globals.len() {
+        if (a.globals[i].name != b.globals[i].name) | (a.globals[i].kind != b.globals[i].kind) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `reval` (#434), the semantics lowering's code refines, agrees with `eval_ir` of the lowered code on
+/// generated programs: the outcome, the globals and every event. A run out of fuel on either side, whose
+/// fuels count different things, is skipped.
+struct RevalAgrees;
+
+impl Property for RevalAgrees {
+    #[partial]
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let mut src: Vec<u8> = Vec::new();
+        src.extend_from_slice(b"begin\n");
+        statement(c, 3, false, &mut src);
+        src.extend_from_slice(b"\nend\n");
+        let shown = quoted(&src);
+        note!(why, shown);
+        if src.len() >= 0x1000000000000000 {
+            return true;
+        }
+        let Some(ci) = lower_first(&src) else { return true };
+        let Some((names, res)) = resolve_first(&src) else { return true };
+        let (run, lowered) = eval_ir(10000, &ci, start());
+        let mut locals = Vec::new();
+        for _ in names.iter() {
+            locals.push(None);
+        }
+        let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0 };
+        let mut st = RState { locals, process: start() };
+        let flow = reval(10000, &ctx, res, &mut st);
+        let tree: Option<Outcome> = match flow {
+            Flow::Val(v) => Some(Outcome::Ok(v)),
+            Flow::Returned(v) => Some(Outcome::Ok(v)),
+            // `reval`'s forms not yet in it (keyword calls, `for`, destructuring) throw `Unsupported`: skipped.
+            Flow::Threw(Exception::Unsupported) => None,
+            Flow::Threw(y) => Some(Outcome::Thrown(y)),
+            _ => None,
+        };
+        let code: Option<Outcome> = match run {
+            Run::Finished(o) => Some(o),
+            Run::OutOfFuel => None,
+        };
+        match (code, tree) {
+            (Some(a), Some(b)) => {
+                let globals = same_globals(&lowered, &st.process);
+                verify_that!(why, a, eq(b)) && verify_that!(why, globals, eq(true)) && verify_that!(why, lowered.trace, eq(st.process.trace))
+            }
+            _ => true,
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn reval_agrees_with_lowered_code() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    check::check(b"reval_agrees", &RevalAgrees, Config { cases: 3000, seed: 3 }, &mut r);
     r.finish()
 }

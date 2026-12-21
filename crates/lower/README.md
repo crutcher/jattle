@@ -120,8 +120,13 @@ passes relate `reval` to the tree evaluator. It makes each of `lower`'s choices,
 - what `lower` leaves `unreachable` throws `Unsupported`.
 
 A node ends as a `Flow`: a value, an exception, `break`, `continue`, `return`, or out of fuel. Keyword
-calls, `for` and destructuring aren't in it yet. So far the spec is only type-checked; the node proofs
-check it against `lower`'s code, one construct at a time.
+calls, `for` and destructuring aren't in it yet; they throw `Unsupported`.
+
+Its executable twin, `reval::reval` (`src/reval.rt`, #434), is proved equal to the spec. The property
+`reval_agrees_with_lowered_code` difftests the spec itself: on 3000 generated programs, `reval` of the
+resolved tree gives what `eval_ir` gives on the lowered code (the outcome, the globals and every event).
+It skips a run out of fuel on either side, and `reval`'s `Unsupported` (its forms not yet in it). The
+property found that gap first: a keyword call.
 
 ## Running programs
 
