@@ -61,8 +61,10 @@ A name read is its innermost binding, or a global. Binding ids are the order the
 A destructuring's names are assigned names of its block, in order, as an assignment's is; its
 pattern resolves as a read would (`r_destructure`), since a write looks a name up as a read does. One
 from a tuple literal of fewer elements than its pattern is Julia's syntax error (`short_tuple`), which
-JuliaLowering finds while desugaring, before any scope: `any_short` looks for it first, so it comes
-before every scope error of its statement (the difftest found the order). `for outer x` needs a local
+JuliaLowering finds while desugaring, before any scope, as it does a call's repeated keyword name
+(`repeated_kw`, #397; desugaring makes such a call `kw_repeat`): `first_err` finds the first of them,
+each node's own before its parts', left to right, so it comes before every scope error of its
+statement (the difftest found the order). `for outer x` needs a local
 `x` in an enclosing scope (Julia 1.14; `outer_missing` if not, a global too); Julia checks a block's
 `outer` names as it enters the block, before its declarations (`check_outers`), which the difftest
 found too, and looks past the iteration's own block, so a body that assigns `x` doesn't make it
@@ -138,6 +140,13 @@ assignment in one statement makes a global the next ones see.
   and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
   reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
   `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **Repeated keyword names** (#397): `entry_name`, `entries_from`, `kw_name_of`, `arg_names`,
+  `names_from`, `mem`, `has_dup`, `by_head` and `first_err` are proved equal to the spec
+  (`proofs/Names.antt`); seven planted bugs were refused (the first name's check dropped, `same`
+  negated, a bare entry's name dropped, the walk stuck on one argument, the check on tuples, the
+  parts checked right to left, the error misnamed). 20 hand-picked programs agree with Julia 1.14
+  both as runs and as scope errors (JuliaLowering's order against short tuples, `for outer` and
+  conflicts), and `m5run` repeats a keyword name now and then.
 - **Implicit multiplication** (#395): `by_head` is proved equal to the spec; three planted bugs were
   refused (`+` for `*`, the case skipped, the callee without its `call` head). 12 hand-picked
   programs agree with Julia 1.14, and `m5run` generates `2x` and `3(…)`.

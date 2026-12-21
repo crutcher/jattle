@@ -179,3 +179,9 @@ belongs to.
 - **`--only zzz` doesn't check a crate's specs.** It compiles the clauses it selects, none, so a
   spec with a missing import (`Option`, `||`) passes it and fails on the next full `.dev` run. To
   check a new spec alone, run `.dev` with `--only` naming a function whose contract uses it.
+- **Julia 1.14 has two lowering paths, and they can disagree.** `include_string` with a file name
+  (`include_string(m, src, "case.jl")`) lowers through JuliaLowering; without one, and `Meta.lower`,
+  through flisp. Their messages differ ("repeated keyword argument name" against "keyword argument
+  "x" repeated in call to …"), and so can their order (flisp reports a repeated keyword name before a
+  short tuple that comes first; JuliaLowering reports the first in the source). The scopes oracle
+  (`tools/difftest/lower.jl`) uses JuliaLowering, which the project follows. Probe with a file name.

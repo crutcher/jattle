@@ -8,7 +8,8 @@ from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from Rattle.ast.specs use Expr, Lit, spine
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, app as e_app
-from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters
+from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter
 from Rattle.syntax.specs.Classes use same_head
@@ -47,6 +48,8 @@ pub data Core : Type 0 where
   next_outer : List ℕ → Core
   -- The iteration's element, as a value: what `for (a, b) in xs` destructures (#390).
   the_elem : Core
+  -- A call whose keyword names repeat: Julia's syntax error (#397), found by `sc.any_repeat`.
+  kw_repeat : Core
   -- Two in order, the value the second's: `local x = 1` is a declaration then an assignment.
   seq : Core → Core → Core
   -- `a, (b, c) = v`: the pattern (a `tuple` head over names and patterns, `pat`), then the value
@@ -226,6 +229,45 @@ eq_of d h (e_sym x ∷ v ∷ []) = assign x (d v)
 eq_of d h (l ∷ v ∷ []) = cond (pat (d l)) (destructure (d l) (d v)) (generic d h (l ∷ v ∷ []))
 eq_of d h args = generic d h args
 
+-- ---- Keyword names (#397)
+
+-- A `parameters` entry's keyword name: a keyword's, or a bare name's own.
+abbrev pub entry_name : Expr → List (List ℕ)
+entry_name (e_app (e_app e_kw (e_sym k)) v) = k ∷ []
+entry_name (e_sym x) = x ∷ []
+entry_name other = []
+
+abbrev pub entry_names : List Expr → List (List ℕ)
+entry_names [] = []
+entry_names (e ∷ es) = entry_name e ++ entry_names es
+
+-- The keyword names a `parameters` block gives, by its spine.
+abbrev pub block_names : Expr × List Expr → List (List ℕ)
+block_names (e_head h, es) = cond (same_head h Parameters) (entry_names es) []
+block_names other = []
+
+-- An inline keyword argument's name.
+abbrev pub kw_name_of : Expr → Option (List ℕ)
+kw_name_of (e_app (e_app e_kw (e_sym k)) v) = some k
+kw_name_of other = none
+
+-- The keyword names a call's argument gives: an inline keyword's, or a block's.
+abbrev pub arg_names : Expr → List (List ℕ)
+arg_names a = elim (kw_name_of a) [ | some k ↦ k ∷ [] | none ↦ block_names (spine a) ]
+
+abbrev pub names_of : List Expr → List (List ℕ)
+names_of [] = []
+names_of (a ∷ rest) = arg_names a ++ names_of rest
+
+-- Whether a name is in a list, and whether a list has a name twice.
+abbrev pub mem : List ℕ → List (List ℕ) → Bool
+mem x [] = false
+mem x (y ∷ ys) = same x y || mem x ys
+
+abbrev pub has_dup : List (List ℕ) → Bool
+has_dup [] = false
+has_dup (x ∷ xs) = mem x xs || has_dup xs
+
 -- `x = v`, a declaration, a loop, a `let`, implicit multiplication (`2c`, Julia's `*(2, c)`, #395), or any
 -- other head over its arguments.
 abbrev pub by_head : (Expr → Core) → Head → List Expr → Core
@@ -236,7 +278,8 @@ by_head d h args =
         (cond (same_head h (HeadToken KwWhile)) (while_of d args)
           (cond (same_head h (HeadToken KwFor)) (for_of d args)
             (cond (same_head h (HeadToken KwLet)) (let_of d args)
-              (cond (same_head h Juxtapose) (capply (app (head Call) (ref (bytes "*"))) (map d args)) (generic d h args)))))))
+              (cond (same_head h Juxtapose) (capply (app (head Call) (ref (bytes "*"))) (map d args))
+                (cond (same_head h Call && has_dup (names_of args)) kw_repeat (generic d h args))))))))
 
 -- A node from its spine: a literal, a name, a head over its arguments, a keyword argument (its name
 -- quoted), or `x op= v`.

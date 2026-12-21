@@ -31,6 +31,8 @@ function error_code(msg)
     a !== nothing && return a.captures[1] * ":" * a.captures[2]
     # A destructuring from a tuple literal of fewer elements (#378).
     startswith(msg, "syntax: more variables on left hand side than right hand") && return "short"
+    # A call's keyword name repeated (#397).
+    startswith(msg, "syntax: repeated keyword argument name") && return "repeated"
     # `for outer x` with no local `x` outside (#338).
     startswith(msg, "syntax: `outer` annotations must match with a local variable") && return "outer"
     "other"

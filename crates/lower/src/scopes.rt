@@ -46,6 +46,8 @@ pub enum Error {
     Conflict(bool, Vec<u8>),
     /// More names than a tuple literal on the right has elements (`sc.short_tuple`).
     ShortTuple,
+    /// A call's keyword name repeated (#397).
+    RepeatedKw,
     /// `for outer x` with no local `x` in an enclosing scope (`sc.outer_missing`).
     OuterMissing,
 }
@@ -54,6 +56,7 @@ impl Model for Error {
     ghost Value = { sc.Error };
     ghost Conflict = { sc.conflict };
     ghost ShortTuple = { sc.short_tuple };
+    ghost RepeatedKw = { sc.repeated_kw };
     ghost OuterMissing = { sc.outer_missing };
 }
 
@@ -488,19 +491,37 @@ fn check_outers(env: &[Frame], xs: Vec<Vec<u8>>, st: State) -> State
     st1
 }
 
-/// Whether a destructuring anywhere in a tree is short (`sc.any_short`).
-fn any_short(c: &Core) -> bool
-    ensures { result ≡ sc.any_short c.now }
+/// The first syntax error JuliaLowering finds while desugaring (`sc.first_err`): a short
+/// destructuring, or a call's repeated keyword name; each node's own before its parts', left to right.
+fn first_err(c: &Core) -> Option<Error>
+    ensures { result ≡ sc.first_err c.now }
 {
     match c {
-        Core::App(p) => any_short(&p.0) | any_short(&p.1),
-        Core::Assign(_, v) => any_short(v),
-        Core::Scope(_, b) => any_short(b),
-        Core::LetIn(_, _, p) => any_short(&p.0) | any_short(&p.1),
-        Core::LoopFor(_, p) => any_short(&p.0) | any_short(&p.1),
-        Core::Seq(p) => any_short(&p.0) | any_short(&p.1),
-        Core::Destructure(p) => short(&p.0, &p.1) | any_short(&p.1),
-        _ => false,
+        Core::App(p) => or_else(first_err(&p.0), &p.1),
+        Core::Assign(_, v) => first_err(v),
+        Core::Scope(_, b) => first_err(b),
+        Core::LetIn(_, _, p) => or_else(first_err(&p.0), &p.1),
+        Core::LoopFor(_, p) => or_else(first_err(&p.0), &p.1),
+        Core::Seq(p) => or_else(first_err(&p.0), &p.1),
+        Core::Destructure(p) => {
+            if short(&p.0, &p.1) {
+                Some(Error::ShortTuple)
+            } else {
+                first_err(&p.1)
+            }
+        }
+        Core::KwRepeat => Some(Error::RepeatedKw),
+        _ => None,
+    }
+}
+
+/// A first error found, or the next part's (`sc.or_else` of `sc.first_err`).
+fn or_else(a: Option<Error>, b: &Core) -> Option<Error>
+    ensures { result ≡ sc.or_else a (sc.first_err b.now) }
+{
+    match a {
+        Some(e) => Some(e),
+        None => first_err(b),
     }
 }
 
@@ -586,6 +607,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             }
         }
         Core::TheElem => (Res::Elem, st),
+        Core::KwRepeat => (Res::Bad, st),
         Core::Bad => (Res::Bad, st),
     }
 }
@@ -596,8 +618,8 @@ pub fn resolve(known: &[Vec<u8>], c: Core) -> (Res, State)
     ensures { result ≡ sc.resolve known.now c }
 {
     let mut st = State { names: Vec::new(), warns: Vec::new(), err: None };
-    if any_short(&c) {
-        fail(&mut st, Error::ShortTuple);
+    if let Some(e) = first_err(&c) {
+        fail(&mut st, e);
     }
     let d = direct(&c);
     let mut env: Vec<Frame> = Vec::new();
