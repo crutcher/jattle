@@ -45,10 +45,30 @@ def category(row, labels):
     return "Semantics"
 
 # The schedule order (tools/schedule.py): each open issue's Rank in the "Jattle schedule" project, lower
-# first, or None if it isn't in the project. Closed issues have none.
+# first, and its Iteration (which `schedule.py sync` derives from the order), or None if it isn't in the
+# project. Closed issues have none.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import schedule
-ranks = {r["number"]: r["rank"] for r in schedule.scheduled(schedule.project())}
+project = schedule.project()
+scheduled = {r["number"]: r for r in schedule.scheduled(project)}
+ranks = {n: r["rank"] for n, r in scheduled.items()}
+
+# The iterations, in order: the current one and those to come, after any that are over but still
+# hold an open issue (as before a sync).
+import datetime
+held = {r["iteration"] for r in scheduled.values()}
+iterations = []
+for it in [i for i in project["iterations"]["completed"] if i["title"] in held] + project["iterations"]["active"]:
+    start = datetime.date.fromisoformat(it["start"])
+    end = start + datetime.timedelta(days=it["duration"] - 1)
+    iterations.append({"order": len(iterations), "title": it["title"], "start": it["start"], "end": end.isoformat(),
+                       "duration": it["duration"], "current": start <= datetime.date.today() <= end,
+                       "open": sum(r["iteration"] == it["title"] for r in scheduled.values())})
+json.dump(iterations, open(f"{out}/iterations.json", "w"), indent=0)
+
+def iteration_of(number):
+    r = scheduled.get(number) or {}
+    return {"iteration": r.get("iteration"), "iteration_start": r.get("iteration_start")}
 
 rows = []
 for issue in sorted(issues, key=lambda i: i["number"]):
@@ -58,6 +78,7 @@ for issue in sorted(issues, key=lambda i: i["number"]):
         "milestone": (issue["milestone"] or {}).get("title", "None"),
         "status": status(issue, labels), "kind": "Epic" if "epic" in labels else "Task",
         "decision": "decision" in labels, "url": issue["url"], "rank": ranks.get(issue["number"]),
+        **iteration_of(issue["number"]),
     }
     row["category"] = category(row, labels)
     rows.append(row)
@@ -170,6 +191,7 @@ for issue in sorted(issues, key=lambda i: i["number"]):
         "track": "Tooling" if code.startswith("T") else "Feature", "kind": row["kind"], "status": row["status"],
         "done": done, "total": total, "percent": round(100 * done / total) if total else 0,
         "waits_on": " ".join(str(n) for n in waits), "rank": row["rank"],
+        "iteration": row["iteration"], "iteration_start": row["iteration_start"],
     })
 open_numbers = {g["number"] for g in graph}
 for g in graph:

@@ -5,7 +5,9 @@
   schedule.py json               the same, as JSON
   schedule.py add N              adds issue N to the project, last in the order
   schedule.py move N --after M   moves issue N to just after issue M (--first: to the top)
-  schedule.py sync               renumbers Rank to follow the order dragged in the project
+  schedule.py sync               renumbers Rank to follow the order dragged in the project, and
+                                 derives each open issue's Iteration from that order
+  --per-iteration N              (add, move, sync) open tasks per iteration; 8 by default
 
 The order is a rough plan of what comes next, separate from dependencies, which stay GitHub's
 "blocked by" links. Its truth is the project's manual order, which the maintainer changes by
@@ -14,15 +16,27 @@ it, so that other views and tools can sort by it. Dragging doesn't change Rank: 
 into step, changing as few ranks as it can. `list` and `json` read the dragged order, so they are
 right even before a sync.
 
+The Iteration field (two-week iterations) is derived from the order too, by `derive`: rescheduling is
+dragging, and the iterations follow on the next sync. Tasks are walked in order, and each takes the
+earliest iteration that has room (`--per-iteration`) and is later than those of its open blockers. An
+epic (labelled `epic`) takes no room: it goes in the iteration of its milestone's last open task, or,
+if its milestone has none, the first one after its blockers. A blocker outside the project, or closed,
+is ignored; one later in the order can't push an issue back, so the issue lands before its blocker
+and `sync` names it. When the issues need more iterations than the field has, `sync` adds them, two
+weeks each, keeping the existing ones' ids. It writes an issue's iteration only when it changes.
+
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
-import argparse, json, subprocess, sys
+import argparse, datetime, json, re, subprocess, sys, time
 
 OWNER = "crutcher"
 REPO = "jattle"
 TITLE = "Jattle schedule"
 RANK, ITERATION = "Rank", "Iteration"
 STEP = 10
+PER_ITERATION = 8
+# Seconds to wait after each write, under GitHub's secondary rate limit for mutations.
+PAUSE = 1.0
 
 
 def graphql(query, **variables):
@@ -33,24 +47,42 @@ def graphql(query, **variables):
     out = subprocess.run(args, capture_output=True, text=True)
     if out.returncode:
         sys.exit(f"schedule.py: gh api graphql failed: {out.stderr.strip() or out.stdout.strip()}")
+    if query.lstrip().startswith("mutation"):
+        time.sleep(PAUSE)
     return json.loads(out.stdout)["data"]
 
 
+ITERATIONS = "iterations { id title startDate duration } completedIterations { id title startDate duration }"
+
+
+def iterations_of(config):
+    """The Iteration field's configuration, as {"duration", "active", "completed"}: the iterations
+    that are current or to come, which issues are placed in, and those that are over."""
+    each = lambda its: [{"id": i["id"], "title": i["title"], "start": i["startDate"], "duration": i["duration"]}
+                        for i in sorted(its or [], key=lambda i: i["startDate"])]
+    return {"duration": config.get("duration") or 14, "active": each(config.get("iterations")),
+            "completed": each(config.get("completedIterations"))}
+
+
 def project():
-    """The project's id and the ids of its Rank and Iteration fields."""
+    """The project's id, the ids of its Rank and Iteration fields, and the Iteration field's iterations."""
     data = graphql("""query($owner: String!, $title: String!) {
       user(login: $owner) { projectsV2(first: 20, query: $title) { nodes {
-        id title fields(first: 50) { nodes { ... on ProjectV2FieldCommon { id name } } } } } } }""",
+        id title fields(first: 50) { nodes { ... on ProjectV2FieldCommon { id name }
+          ... on ProjectV2IterationField { configuration { duration %s } } } } } } } }""" % ITERATIONS,
                    owner=OWNER, title=TITLE)
     found = [p for p in data["user"]["projectsV2"]["nodes"] if p["title"] == TITLE]
     if not found:
         sys.exit(f"schedule.py: no project titled {TITLE!r} for {OWNER}")
-    fields = {f["name"]: f["id"] for f in found[0]["fields"]["nodes"] if f}
-    return {"id": found[0]["id"], "rank": fields[RANK], "iteration": fields.get(ITERATION)}
+    fields = {f["name"]: f for f in found[0]["fields"]["nodes"] if f}
+    iteration = fields.get(ITERATION)
+    return {"id": found[0]["id"], "rank": fields[RANK]["id"], "iteration": iteration and iteration["id"],
+            "iterations": iterations_of((iteration or {}).get("configuration") or {})}
 
 
 def items(proj):
-    """Every issue in the project, in its manual (dragged) order."""
+    """Every issue in the project, in its manual (dragged) order, with what `derive` needs: its
+    milestone, whether it is an epic, and the open issues of this repository that it is blocked by."""
     out, after = [], None
     while True:
         data = graphql("""query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
@@ -58,19 +90,29 @@ def items(proj):
             pageInfo { hasNextPage endCursor }
             nodes { id
               rank: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
-              iteration: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldIterationValue { title } }
-              content { ... on Issue { number title state url } } } } } } }""" % (RANK, ITERATION),
-                       id=proj["id"], **({"after": after} if after else {}))
+              iteration: fieldValueByName(name: "%s") {
+                ... on ProjectV2ItemFieldIterationValue { title iterationId startDate } }
+              content { ... on Issue { number title state url milestone { title }
+                labels(first: 50) { nodes { name } }
+                blockedBy(first: 100) { nodes { number state repository { nameWithOwner } } } } } } } } } }"""
+                       % (RANK, ITERATION), id=proj["id"], **({"after": after} if after else {}))
         page = data["node"]["items"]
         for node in page["nodes"]:
             issue = node.get("content") or {}
             if "number" not in issue:
                 continue  # a draft or a pull request
             rank = (node.get("rank") or {}).get("number")
+            iteration = node.get("iteration") or {}
             out.append({"item": node["id"], "number": issue["number"], "title": issue["title"],
                         "state": issue["state"], "url": issue["url"],
                         "rank": None if rank is None else int(rank) if rank == int(rank) else rank,
-                        "iteration": (node.get("iteration") or {}).get("title")})
+                        "iteration": iteration.get("title"), "iteration_id": iteration.get("iterationId"),
+                        "iteration_start": iteration.get("startDate"),
+                        "milestone": (issue.get("milestone") or {}).get("title"),
+                        "epic": any(l["name"] == "epic" for l in (issue.get("labels") or {}).get("nodes", [])),
+                        "blockers": sorted(b["number"] for b in (issue.get("blockedBy") or {}).get("nodes", [])
+                                           if b["state"] == "OPEN"
+                                           and b["repository"]["nameWithOwner"] == f"{OWNER}/{REPO}")})
         if not page["pageInfo"]["hasNextPage"]:
             return out
         after = page["pageInfo"]["endCursor"]
@@ -148,15 +190,157 @@ def place_after(proj, item, after):
             p=proj["id"], i=item, **({"a": after} if after else {}))
 
 
-def sync(proj, unset=()):
+def sync_ranks(proj, rows, unset=()):
     """Makes the open issues' ranks rise along the dragged order; `unset` are issues whose rank to
     disregard (one just moved). Returns the ranks it changed, as {number: rank}."""
-    rows = scheduled(proj)
-    changes = resequence([None if r["number"] in unset else r["rank"] for r in rows])
-    for k, rank in changes.items():
+    changed = {}
+    for k, rank in resequence([None if r["number"] in unset else r["rank"] for r in rows]).items():
         if rows[k]["rank"] != rank:
             set_rank(proj, rows[k]["item"], rank)
-    return {rows[k]["number"]: rank for k, rank in changes.items() if rows[k]["rank"] != rank}
+            rows[k]["rank"] = changed[rows[k]["number"]] = rank
+    return changed
+
+
+def derive(rows, per=PER_ITERATION):
+    """Each open issue's iteration, from the schedule order: {number: index}, 0 for the current
+    iteration. An index can pass the field's last iteration; `sync` adds iterations for it.
+
+    `rows` are the open issues in schedule order, each with its `number`, `milestone`, `epic` and
+    `blockers`. Tasks are walked in order: each takes the earliest iteration with fewer than `per`
+    tasks that is later than those of its blockers placed so far. A blocker outside `rows` is ignored,
+    and so is one not placed yet (later in the order), so an issue can land before its blocker
+    (`conflicts` lists those). An epic takes no room: it goes in the iteration of its milestone's last
+    task, or, with no task there, the first one after its blockers. An epic's tasks are the issues of
+    its milestone that aren't epics, as in `dashboard_data.py`'s progress of an epic.
+    """
+    inside = {r["number"]: r for r in rows}
+    tasks = {}
+    for r in rows:
+        if not r["epic"] and r["milestone"]:
+            tasks.setdefault(r["milestone"], []).append(r["number"])
+    place, load = {}, {}
+
+    def epic_place(r, seen):
+        mine = tasks.get(r["milestone"]) if r["milestone"] else None
+        if mine:
+            placed = [place[t] for t in mine if t in place]
+            return max(placed) if placed else None
+        return after(r, seen)
+
+    def after(r, seen):
+        """The first iteration later than those of `r`'s blockers that are known."""
+        low = 0
+        for b in r["blockers"]:
+            if b not in inside or b in seen:
+                continue
+            at = epic_place(inside[b], seen | {b}) if inside[b]["epic"] else place.get(b)
+            if at is not None:
+                low = max(low, at + 1)
+        return low
+
+    for r in rows:
+        if r["epic"]:
+            continue
+        at = after(r, {r["number"]})
+        while load.get(at, 0) >= per:
+            at += 1
+        place[r["number"]] = at
+        load[at] = load.get(at, 0) + 1
+    for r in rows:
+        if r["epic"]:
+            place[r["number"]] = epic_place(r, {r["number"]}) or 0
+    return place
+
+
+def conflicts(rows, place):
+    """The (issue, blocker) pairs where an issue is placed before its blocker: in an earlier
+    iteration, or for a task, in the same one. (An epic shares its last task's iteration.)"""
+    inside = {r["number"]: r for r in rows}
+    return [(r["number"], b) for r in rows for b in r["blockers"] if b in inside
+            and (place[r["number"]] < place[b] or (place[r["number"]] == place[b] and not r["epic"]))]
+
+
+def next_iterations(its, count):
+    """`count` iterations after those in `its` (the field's iterations, all of them, by start),
+    continuing their titles' numbering and dates."""
+    last = its[-1]
+    start = datetime.date.fromisoformat(last["start"])
+    duration = last["duration"]
+    m = re.fullmatch(r"(.*?)(\d+)", last["title"])
+    prefix, number = (m.group(1), int(m.group(2))) if m else ("Iteration ", len(its))
+    out = []
+    for k in range(1, count + 1):
+        start += datetime.timedelta(days=duration)
+        out.append({"title": f"{prefix}{number + k}", "start": start.isoformat(), "duration": duration})
+    return out
+
+
+def add_iterations(proj, count):
+    """Adds `count` iterations to the end of the Iteration field. The update replaces the field's
+    whole configuration, so it sends every existing iteration with its id, which keeps the issues
+    placed in it. Returns False, and changes nothing, if GitHub refuses."""
+    its = proj["iterations"]
+    every = sorted(its["completed"] + its["active"], key=lambda i: i["start"])
+    new = next_iterations(every, count)
+    literal = lambda i: "{%s}" % ", ".join(
+        ([f"id: {json.dumps(i['id'])}"] if "id" in i else [])
+        + [f"title: {json.dumps(i['title'])}", f"startDate: {json.dumps(i['start'])}", f"duration: {i['duration']}"])
+    try:
+        data = graphql("""mutation($f: ID!) { updateProjectV2Field(input: {fieldId: $f, iterationConfiguration: {
+          startDate: %s, duration: %d, iterations: [%s]}}) { projectV2Field {
+            ... on ProjectV2IterationField { configuration { duration %s } } } } }""" % (
+            json.dumps(every[0]["start"]), its["duration"], ", ".join(literal(i) for i in every + new), ITERATIONS),
+                       f=proj["iteration"])
+    except SystemExit as e:
+        print(f"schedule.py: couldn't add iterations: {e}", file=sys.stderr)
+        return False
+    proj["iterations"] = iterations_of(data["updateProjectV2Field"]["projectV2Field"]["configuration"])
+    kept = {i["id"] for i in proj["iterations"]["active"] + proj["iterations"]["completed"]}
+    lost = [i["title"] for i in every if i["id"] not in kept]
+    if lost:
+        print(f"schedule.py: GitHub gave new ids to {', '.join(lost)}; their issues lost them", file=sys.stderr)
+    return True
+
+
+def set_iteration(proj, item, iteration):
+    graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $v: String!) { updateProjectV2ItemFieldValue(input:
+      {projectId: $p, itemId: $i, fieldId: $f, value: {iterationId: $v}}) { clientMutationId } }""",
+            p=proj["id"], i=item, f=proj["iteration"], v=iteration)
+
+
+def sync_iterations(proj, rows, per=PER_ITERATION):
+    """Sets each open issue's Iteration to the one `derive` gives, adding iterations to the field if
+    it needs more, or putting the overflow in the last one if GitHub won't add them. Writes only the
+    issues whose iteration changes. Returns ({number: title} changed, the conflicts, the overflow)."""
+    if not proj["iteration"]:
+        sys.exit(f"schedule.py: the project has no {ITERATION!r} field")
+    place = derive(rows, per)
+    needed = max(place.values(), default=-1) + 1
+    overflow = []
+    if needed > len(proj["iterations"]["active"]):
+        if not proj["iterations"]["active"] or not add_iterations(proj, needed - len(proj["iterations"]["active"])):
+            last = len(proj["iterations"]["active"]) - 1
+            if last < 0:
+                sys.exit(f"schedule.py: the {ITERATION!r} field has no current or future iteration")
+            overflow = sorted(n for n, at in place.items() if at > last)
+            place = {n: min(at, last) for n, at in place.items()}
+    active = proj["iterations"]["active"]
+    changed = {}
+    for r in rows:
+        it = active[place[r["number"]]]
+        if r["iteration_id"] != it["id"]:
+            set_iteration(proj, r["item"], it["id"])
+            r.update(iteration=it["title"], iteration_id=it["id"], iteration_start=it["start"])
+            changed[r["number"]] = it["title"]
+    return changed, conflicts(rows, place), overflow
+
+
+def sync(proj, unset=(), per=PER_ITERATION):
+    """Brings Rank into step with the dragged order (`sync_ranks`), then derives the iterations from
+    it (`sync_iterations`). Returns the ranks changed, as {number: rank}, then what
+    `sync_iterations` returns."""
+    rows = scheduled(proj)
+    return (sync_ranks(proj, rows, unset), *sync_iterations(proj, rows, per))
 
 
 def find(rows, number):
@@ -166,25 +350,25 @@ def find(rows, number):
     sys.exit(f"schedule.py: #{number} isn't in the project (schedule.py add {number})")
 
 
-def add(proj, number):
+def add(proj, number, per=PER_ITERATION):
     rows = items(proj)
     if any(r["number"] == number for r in rows):
         print(f"#{number} is already in the project")
-        return
+        return None
     issue = graphql("""query($o: String!, $r: String!, $n: Int!) { repository(owner: $o, name: $r) {
       issue(number: $n) { id } } }""", o=OWNER, r=REPO, n=number)["repository"]["issue"]
     item = graphql("""mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c})
       { item { id } } }""", p=proj["id"], c=issue["id"])["addProjectV2ItemById"]["item"]["id"]
     if rows:
         place_after(proj, item, rows[-1]["item"])
-    sync(proj, unset={number})
+    return sync(proj, unset={number}, per=per)
 
 
-def move(proj, number, after):
+def move(proj, number, after, per=PER_ITERATION):
     rows = items(proj)
     row = find(rows, number)
     place_after(proj, row["item"], find(rows, after)["item"] if after else None)
-    sync(proj, unset={number})
+    return sync(proj, unset={number}, per=per)
 
 
 def show(rows):
@@ -193,12 +377,34 @@ def show(rows):
         print(f"{rank:>6}  #{r['number']:<5} {r['title']}" + (f"  [{r['iteration']}]" if r["iteration"] else ""))
 
 
+def report(proj, result, verbose):
+    """Prints the issues placed before a blocker and the overflow; if `verbose`, also what a sync
+    changed and how many open issues each iteration holds."""
+    ranks, iterations, clashes, overflow = result
+    if verbose:
+        for number, rank in ranks.items():
+            print(f"#{number}: rank {rank}")
+        for number, title in iterations.items():
+            print(f"#{number}: {title}")
+    for number, blocker in clashes:
+        print(f"#{number} is placed before its blocker #{blocker}, which is later in the order")
+    if overflow:
+        print(f"no room in the field for {' '.join(f'#{n}' for n in overflow)}: put in the last iteration")
+    if not verbose:
+        return
+    counts = {}
+    for r in scheduled(proj):
+        counts[r["iteration"]] = counts.get(r["iteration"], 0) + 1
+    for it in proj["iterations"]["active"]:
+        print(f"{it['title']} ({it['start']}): {counts.get(it['title'], 0)} open issues")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
     sub.add_parser("json")
-    sub.add_parser("sync")
+    s = sub.add_parser("sync")
     a = sub.add_parser("add")
     a.add_argument("number", type=int)
     m = sub.add_parser("move")
@@ -206,22 +412,28 @@ def main(argv=None):
     where = m.add_mutually_exclusive_group(required=True)
     where.add_argument("--after", type=int)
     where.add_argument("--first", action="store_true")
+    for p in (s, a, m):
+        p.add_argument("--per-iteration", type=int, default=PER_ITERATION, metavar="N",
+                       help=f"open tasks per iteration (default {PER_ITERATION})")
     args = parser.parse_args(argv)
+    if getattr(args, "per_iteration", 1) < 1:
+        parser.error("--per-iteration must be at least 1")
     proj = project()
     if args.command == "list":
         show(scheduled(proj))
     elif args.command == "json":
-        json.dump([{k: r[k] for k in ("place", "rank", "number", "title", "iteration", "url")}
+        json.dump([{k: r[k] for k in ("place", "rank", "number", "title", "iteration", "iteration_start", "url")}
                    for r in scheduled(proj)], sys.stdout, indent=1)
         print()
     elif args.command == "sync":
-        for number, rank in sync(proj).items():
-            print(f"#{number}: rank {rank}")
+        report(proj, sync(proj, per=args.per_iteration), True)
     elif args.command == "add":
-        add(proj, args.number)
+        result = add(proj, args.number, args.per_iteration)
+        if result:
+            report(proj, result, False)
         show([r for r in scheduled(proj) if r["number"] == args.number])
     elif args.command == "move":
-        move(proj, args.number, None if args.first else args.after)
+        report(proj, move(proj, args.number, None if args.first else args.after, args.per_iteration), False)
         show([r for r in scheduled(proj) if r["number"] == args.number])
 
 
