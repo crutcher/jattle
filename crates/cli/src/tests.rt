@@ -1,13 +1,14 @@
 //! The line of the statement that stopped a run (#360), as `julia FILE` reports it.
 
-use super::{exit_code, interpret_line, render_uncaught, report, stderr_report, Ending, ScopeError};
+use super::{exit_code, interpret_line, render_logs, render_uncaught, report, stderr_report, Ending, ScopeError};
 use base::values::Exception;
 use expect::{eq, expect_that, Recorder};
 
 fn line_of_run(src: &[u8]) -> Option<usize> {
     let mut out: Vec<u8> = Vec::new();
     let mut line: Option<usize> = None;
-    let _ = interpret_line(src, &mut out, &mut line);
+    let mut logs = Vec::new();
+    let _ = interpret_line(src, &mut out, &mut line, &mut logs);
     line
 }
 
@@ -137,5 +138,31 @@ fn the_default_binding() -> u8
     expect_that!(&mut r, exit_code(&Ending::Ran(base::values::Outcome::Ok(base::values::Value::Nothing))), eq(0));
     expect_that!(&mut r, exit_code(&Ending::SyntaxError), eq(1));
     expect_that!(&mut r, exit_code(&Ending::TooLarge), eq(1));
+    r.finish()
+}
+
+/// What a run logs, rendered as Julia 1.14's console logger renders it for `julia FILE` (#367): a
+/// program whose loop makes a new local `x` beside a global `x`, warned at its first assignment in
+/// the loop's body. Byte for byte what `julia a.jl` prints, but for its absolute path (#487).
+#[test]
+#[partial]
+fn a_scope_warning_renders_as_julias() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let src: &[u8] = b"x = 0\nfor i in 1:2\n  if true\n    x = 2\n  end\n  x = 3\nend\n";
+    let mut out: Vec<u8> = Vec::new();
+    let mut line: Option<usize> = None;
+    let mut logs = Vec::new();
+    let _ = interpret_line(src, &mut out, &mut line, &mut logs);
+    let mut err: Vec<u8> = Vec::new();
+    render_logs(b"a.jl", src, &logs, &mut err);
+    let mut want: Vec<u8> = Vec::new();
+    want.extend_from_slice(&[226, 148, 140]);
+    want.extend_from_slice(b" Warning: Assignment to `x` in soft scope is ambiguous because a global variable by the same name exists: `x` will be treated as a new local. Disambiguate by using `local x` to suppress this warning or `global x` to assign to the existing global variable.\n");
+    want.extend_from_slice(&[226, 148, 148]);
+    want.extend_from_slice(b" @ a.jl:4\n");
+    expect_that!(&mut r, err, eq(want));
     r.finish()
 }
