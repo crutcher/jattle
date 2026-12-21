@@ -4,8 +4,8 @@ M4's interpreter (#286, under #23): its builtins, called by name, and `eval` ove
 `Expr`. Each is written as a spec in `specs/` and proved equal to it. The command line (#291) and
 the conformance run (#292) will use it.
 
-**Use it when** you need to run an M4 program (`eval::run`), or call one of Julia's builtins as M4
-has them, by name, on [`base`](../base)'s values.
+**Use it when** you need to run an M4 program (`eval::run`), run lowered code (`eval_ir::run_ir`,
+#336), or call one of Julia's builtins as M4 has them, by name, on [`base`](../base)'s values.
 
 **Not for** the builtins' arithmetic itself, which is `base`'s (`int64`, `float64`, `print`).
 
@@ -14,6 +14,8 @@ has them, by name, on [`base`](../base)'s values.
 | Module | What it holds |
 |---|---|
 | `eval` | `run(fuel, expr, out)`: a program's outcome, from no globals, with what it prints appended to `out`. `eval(fuel, expr, state)` evaluates in a `State` (the globals, as `Binding`s in the order they were first set, and the output). A node is an application spine, and its arguments are read by walking down to its head and back up: `seq` (statements), `values` (a call's arguments), and `chain` with `first` and `link` (comparisons). `assign`, `short` (`&&` and `\|\|`) and `node` (dispatch on the head) complete it. They call each other, measured by the expression's `size`; `fuel` bounds the nesting, and running out of it is a `StackOverflowError`. |
+| `process` | A Julia process (#367): `Process` holds Main's globals (`Global`, a name and its `BindingKind`: `Assigned`, `Constant`, `Declared` or `Imported`, #336) and its `trace` of `Event`s (`Write(stream, bytes)`, `Uncaught(exception)`). `find`, `held`, `assignable`, `assign`, `emit` and `printed` (a builtin's output as a write; nothing printed is no event). |
+| `eval_ir` | `run_ir(fuel, ci)` runs lowered code ([`ir`](../ir)'s `CodeInfo`) as a program in a new process, and gives how it ended (`Run`: `Finished(outcome)` or `OutOfFuel`) and the process, whose trace ends with `Uncaught` if an exception ended it. `eval_ir(fuel, ci, p)` runs it in a given process. A `Machine` is a `Frame` (each slot's value and each statement's) and the process; `step` runs one statement, and `run_from` steps from a statement with fuel. A call's callee is a builtin's name, as a global of Base; its arguments are read left to right. |
 | `builtins` | `op_of(name)`: a builtin's operation by its name, 0 for any other name. Aliases share one: `÷` and `div`, `%` and `rem`, `⊻` and `xor`, `!=` and `≠`, `<=` and `≤`, `>=` and `≥`, `===` and `≡`, `!==` and `≢`. `call(name, values, out)` runs it, and appends what `print` and `println` write to `out`. The other functions are `apply` (an operation on the values), `binary` (on two of them) and `equal` (`==`). |
 
 **What a call gives**, as Julia does:
@@ -52,7 +54,9 @@ has them, by name, on [`base`](../base)'s values.
 |---|---|
 | [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var` (a global, or Base's `nothing`, `Inf` and `NaN`), `lit_value` (with `float_lit`: a float literal's exact value `m × base^±e` rounded once by RattleIeee's `round`, through `nat`'s `ratio_to_f64_bits`; a zero first; `Float32`, and a net exponent past 5000, unsupported), the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
 | [`Builtins.antt`](specs/Builtins.antt) | `op_of`, `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `print_value`, `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
-| [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `M A`, a step over the `State` that gives an `A` or fails (`StateT State (Either Exception)`), with `pure`, `bind`, `throw`, `lift` and `traverse`; the monad laws and `traverse-snoc` (one more at the end is one more step after the rest) proved; and `values-is-traverse`, which proves the hand-threaded `values` a traverse. #336's `eval_ir` is written with it. |
+| [`Process.antt`](specs/Process.antt) | The process model (#367): `Stream`, `Event`, `BindingKind`, `Global`, `Process`, `start`, `find`, `held`, `assignable`, `assign`, `emit`, `printed`. |
+| [`EvalIr.antt`](specs/EvalIr.antt) | `eval_ir` (#336): `Frame`, `Machine`, `entry`, `read` (a slot, an `SSAValue`, a global of Main with Base's names behind it, a literal), `callee_m`, `invoke`, `call_m`, `Control`, `decide`, `store`, `step`, `Result`, `run_from`, `eval_ir`, `ending` and `run_ir`, written with `Monad.antt`'s `MS`. |
+| [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `MS S A`, a step over a state `S` that gives an `A` or fails (`StateT S (Either Exception)`); `M` is it over the tree evaluator's `State`, with `pure`, `bind`, `throw`, `lift` and `traverse`; the monad laws and `traverse-snoc` (one more at the end is one more step after the rest) proved; and `values-is-traverse`, which proves the hand-threaded `values` a traverse. #336's `eval_ir` is written with it. |
 | [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
 
 ## How it is checked
@@ -60,6 +64,18 @@ has them, by name, on [`base`](../base)'s values.
 - **Proofs:** every function is proved equal to its spec.
   - `builtins`: `apply`'s fold is proved in `proofs/Builtins.antt`, and the rest by the tactic.
   - `eval`: the mutual recursion's sizes are in `proofs/Invariants.antt`. `bind`'s loop and `eval`'s fuel step are proved in `proofs/Eval.antt`, and the rest by the tactic.
+  - `process`: `assign`'s loop is proved in `proofs/Process.antt`.
+  - `eval_ir`: `proofs/EvalIr.antt` proves that reading the arguments leaves the machine as it was
+    (`reads-keep`), a run with fuel left is a step (`run_from-suc`), and a statement past the code
+    is none (`stmt_at-past`); the loops' invariants are in `proofs/Invariants.antt`. Seven planted
+    bugs were refused (a branch's sense, a statement's value one place off, a call's print dropped,
+    a step skipping a statement, Base's names read as Main's, assignment to any global, and a
+    one-byte print dropped).
+- **Tests of `eval_ir`:** `src/eval_ir_tests.rt` runs hand-built `CodeInfo` shaped as Julia lowers
+  M5's forms: a global set and printed, a loop over slots, an undefined slot and an unbound global
+  (`UndefVarError`), a non-`Bool` condition (`TypeError`), a print before an exception (both
+  events, in order), and an endless loop (out of fuel). `eval_ir ∘ lower` against the tree
+  evaluator waits for lowering (#335).
 - **Planted bugs in `eval`:** eight were refused:
   - a chain's operands in order (no hoisting);
   - `||` evaluating its right side after `true`;

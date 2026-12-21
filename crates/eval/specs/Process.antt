@@ -1,0 +1,86 @@
+-- A Julia process, as #367 decided: it runs against an environment, and what it does there is a trace
+-- of events. The interpreter never reaches past the environment; a binding (the default one, which
+-- writes to the OS, or a test's, which records) handles the events.
+--
+-- The globals carry Julia's binding kinds (#336, decided 2026-12-20): an assigned global, a constant,
+-- a name declared `global` with no value yet, and an implicit import. M5 makes only assigned ones; the
+-- others are here so that M6's `const`, M7's functions and M11's imports add their meaning to this
+-- field, and scope resolution's "a global exists" reads it.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.base.specs use Value, Exception
+from Rattle.lexer.specs.Lex use same
+
+-- ---- Events
+
+pub data Stream : Type 0 where
+  stdout : Stream
+  stderr : Stream
+
+-- What a process does in its environment:
+-- - `write`: bytes to a stream, from `print`, `println` and every other write;
+-- - `uncaught`: an exception that reached the top of the stack. How it is reported is the binding's
+--   (`julia FILE` wraps it in `LoadError`; the REPL doesn't), so it is an event and not text.
+-- Reading stdin, log records (lowering's warnings) and `exit` join when something makes them.
+pub data Event : Type 0 where
+  write : Stream → List ℕ → Event
+  uncaught : Exception → Event
+
+-- ---- Globals
+
+pub data BindingKind : Type 0 where
+  assigned : Value → BindingKind
+  constant : Value → BindingKind
+  declared : BindingKind
+  imported : BindingKind
+
+pub record Global : Type 0 where
+  pub name : List ℕ
+  pub kind : BindingKind
+
+-- A process: Main's globals, in the order they were first bound, and the events so far.
+pub record Process : Type 0 where
+  pub globals : List Global
+  pub trace : List Event
+
+abbrev pub start : Process
+start = record { globals = []; trace = [] }
+
+abbrev pub find : List ℕ → List Global → Option BindingKind
+find n [] = none
+find n (g ∷ rest) = cond (same (Global.name g) n) (some (Global.kind g)) (find n rest)
+
+-- The value a binding holds, if it holds one.
+abbrev pub held : BindingKind → Option Value
+held (assigned v) = some v
+held (constant v) = some v
+held declared = none
+held imported = none
+
+-- Whether a global may be assigned: one that isn't bound, or is assigned or only declared. A
+-- constant's and an import's assignment are M6's and M11's errors; until then they aren't supported.
+abbrev pub assignable : Option BindingKind → Bool
+assignable none = true
+assignable (some (assigned v)) = true
+assignable (some declared) = true
+assignable (some (constant v)) = false
+assignable (some imported) = false
+
+-- `n = v` at the top: its binding becomes assigned `v`, in place, or a new one at the end.
+abbrev pub assign : List ℕ → Value → List Global → List Global
+assign n v [] = record { name = n; kind = assigned v } ∷ []
+assign n v (g ∷ rest) =
+  cond (same (Global.name g) n) (record { name = Global.name g; kind = assigned v } ∷ rest) (g ∷ assign n v rest)
+
+abbrev pub set_globals : List Global → Process → Process
+set_globals gs p = record { globals = gs; trace = Process.trace p }
+
+abbrev pub emit : Event → Process → Process
+emit e p = record { globals = Process.globals p; trace = Process.trace p ++ (e ∷ []) }
+
+-- What a builtin printed, as a write to stdout; nothing printed is no event.
+abbrev pub printed : List ℕ → Process → Process
+printed [] p = p
+printed (b ∷ bs) p = emit (write stdout (b ∷ bs)) p

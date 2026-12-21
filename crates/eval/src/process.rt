@@ -1,0 +1,160 @@
+//! A Julia process (`specs/Process.antt`, #367): Main's globals with their binding kinds (#336), and
+//! the trace of events the process makes in its environment.
+
+use base::print;
+use base::values::{Exception, Value};
+use core::marker::Model;
+use lexer::scan::same;
+
+ghost { use Rattle.eval.specs.Process as pr };
+
+/// A stream of the process (`pr.Stream`).
+#[derive(Clone, Copy)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+impl Model for Stream {
+    ghost Value = { pr.Stream };
+    ghost Stdout = { pr.stdout };
+    ghost Stderr = { pr.stderr };
+}
+
+/// What a process does in its environment (`pr.Event`): bytes written to a stream, or an exception
+/// that reached the top of the stack.
+#[derive(Drop)]
+pub enum Event {
+    Write(Stream, Vec<u8>),
+    Uncaught(Exception),
+}
+
+impl Model for Event {
+    ghost Value = { pr.Event };
+    ghost Write = { pr.write };
+    ghost Uncaught = { pr.uncaught };
+}
+
+/// A global's binding kind (`pr.BindingKind`).
+#[derive(Clone, Copy)]
+pub enum BindingKind {
+    Assigned(Value),
+    Constant(Value),
+    Declared,
+    Imported,
+}
+
+impl Model for BindingKind {
+    ghost Value = { pr.BindingKind };
+    ghost Assigned = { pr.assigned };
+    ghost Constant = { pr.constant };
+    ghost Declared = { pr.declared };
+    ghost Imported = { pr.imported };
+}
+
+/// A global of Main: its name and its binding.
+#[derive(Drop)]
+pub struct Global {
+    pub name: Vec<u8>,
+    pub kind: BindingKind,
+}
+
+impl Model for Global {
+    ghost Value = { pr.Global };
+    ghost Global = { λ name kind. record { name = name; kind = kind } };
+}
+
+/// Main's globals, in the order they were first bound, and the events so far (`pr.Process`).
+#[derive(Drop)]
+pub struct Process {
+    pub globals: Vec<Global>,
+    pub trace: Vec<Event>,
+}
+
+impl Model for Process {
+    ghost Value = { pr.Process };
+    ghost Process = { λ globals trace. record { globals = globals; trace = trace } };
+}
+
+/// A new process: no globals, and no events (`pr.start`).
+pub fn start() -> Process
+    ensures { result ≡ pr.start }
+{
+    Process { globals: Vec::new(), trace: Vec::new() }
+}
+
+/// A global's binding (`pr.find`).
+pub fn find(globals: &[Global], n: &[u8]) -> Option<BindingKind>
+    ensures { result ≡ pr.find n.now globals.now }
+{
+    for g in globals {
+        if same(&g.name, n) {
+            return Some(g.kind);
+        }
+    }
+    None
+}
+
+/// The value a binding holds (`pr.held`).
+pub fn held(k: BindingKind) -> Option<Value>
+    ensures { result ≡ pr.held k }
+{
+    match k {
+        BindingKind::Assigned(v) => Some(v),
+        BindingKind::Constant(v) => Some(v),
+        BindingKind::Declared => None,
+        BindingKind::Imported => None,
+    }
+}
+
+/// Whether a global may be assigned (`pr.assignable`).
+pub fn assignable(k: Option<BindingKind>) -> bool
+    ensures { result ≡ pr.assignable k }
+{
+    match k {
+        None => true,
+        Some(BindingKind::Assigned(_)) => true,
+        Some(BindingKind::Declared) => true,
+        Some(BindingKind::Constant(_)) => false,
+        Some(BindingKind::Imported) => false,
+    }
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    print::append(&mut out, bytes);
+    out
+}
+
+/// `n = v` at the top (`pr.assign`).
+pub fn assign(globals: &mut Vec<Global>, n: &[u8], v: Value)
+    ensures { globals.new ≡ pr.assign n.now v globals.old }
+{
+    let mut k: usize = 0;
+    while k < globals.len() {
+        if same(&globals[k].name, n) {
+            globals[k].kind = BindingKind::Assigned(v);
+            return;
+        }
+        k += 1;
+    }
+    globals.push(Global { name: copy(n), kind: BindingKind::Assigned(v) });
+}
+
+/// One more event (`pr.emit`).
+pub fn emit(p: &mut Process, e: Event)
+    ensures { p.new ≡ pr.emit e p.old }
+{
+    p.trace.push(e);
+}
+
+/// What a builtin printed, as a write to stdout; nothing printed is no event (`pr.printed`).
+pub fn printed(p: &mut Process, bytes: Vec<u8>)
+    ensures { p.new ≡ pr.printed bytes p.old }
+{
+    if bytes.len() > 0 {
+        emit(p, Event::Write(Stream::Stdout, bytes));
+    }
+}

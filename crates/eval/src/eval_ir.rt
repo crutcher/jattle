@@ -1,0 +1,438 @@
+//! `eval_ir` over `ir`'s `CodeInfo` (`specs/EvalIr.antt`, #336): a frame of slots and statement values,
+//! a step for each statement, and fuel for the steps. Each function is proved equal to its spec, whose
+//! effects are #347's monad over a machine (the frame and the process).
+
+use base::print;
+use base::values::{Exception, Outcome, Value};
+use core::marker::Model;
+use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+
+use crate::builtins;
+use crate::eval::base_name;
+use crate::process::{assign, assignable, find, held, printed, start, Event, Process};
+
+ghost { use Rattle.eval.specs.EvalIr as spec };
+ghost { use Rattle.eval.specs.Monad as mo };
+ghost { use Rattle.base.specs as bs };
+ghost { from std.List use List, [] };
+ghost { from std.Option use none };
+ghost { from native.List use get_or, replicate };
+ghost { from Prim.Native.Nat use ℕ };
+
+/// A frame (`spec.Frame`): each slot's value, and each statement's once it has run.
+#[derive(Drop)]
+pub struct Frame {
+    pub slots: Vec<Option<Value>>,
+    pub values: Vec<Option<Value>>,
+}
+
+impl Model for Frame {
+    ghost Value = { spec.Frame };
+    ghost Frame = { λ slots values. record { slots = slots; values = values } };
+}
+
+/// The frame and the process (`spec.Machine`).
+#[derive(Drop)]
+pub struct Machine {
+    pub frame: Frame,
+    pub process: Process,
+}
+
+impl Model for Machine {
+    ghost Value = { spec.Machine };
+    ghost Machine = { λ frame process. record { frame = frame; process = process } };
+}
+
+/// Where control goes after a statement (`spec.Control`).
+#[derive(Clone, Copy)]
+pub enum Control {
+    Next,
+    Jump(usize),
+    Returned(Value),
+}
+
+impl Model for Control {
+    ghost Value = { spec.Control };
+    ghost Next = { spec.next };
+    ghost Jump = { spec.jump };
+    ghost Returned = { spec.returned };
+}
+
+/// A step's result (`mo.Step` of a `Control`).
+#[derive(Drop)]
+pub enum Stepped {
+    Done(Control),
+    Fail(Exception),
+}
+
+impl Model for Stepped {
+    ghost Value = { mo.Step spec.Control };
+    ghost Done = { mo.done };
+    ghost Fail = { mo.fail };
+}
+
+/// A value's step (`mo.Step` of a `Value`).
+#[derive(Drop)]
+pub enum Valued {
+    Done(Value),
+    Fail(Exception),
+}
+
+impl Model for Valued {
+    ghost Value = { mo.Step bs.Value };
+    ghost Done = { mo.done };
+    ghost Fail = { mo.fail };
+}
+
+/// Values' step (`mo.Step` of a list of `Value`s).
+#[derive(Drop)]
+pub enum Values {
+    Done(Vec<Value>),
+    Fail(Exception),
+}
+
+impl Model for Values {
+    ghost Value = { mo.Step (List bs.Value) };
+    ghost Done = { mo.done };
+    ghost Fail = { mo.fail };
+}
+
+/// A callee's step: a builtin's name (`mo.Step` of a name).
+#[derive(Drop)]
+pub enum Named {
+    Done(Vec<u8>),
+    Fail(Exception),
+}
+
+impl Model for Named {
+    ghost Value = { mo.Step (List ℕ) };
+    ghost Done = { mo.done };
+    ghost Fail = { mo.fail };
+}
+
+/// How a run ends (`spec.Result`).
+#[derive(Drop)]
+pub enum Run {
+    Finished(Outcome),
+    OutOfFuel,
+}
+
+impl Model for Run {
+    ghost Value = { spec.Result };
+    ghost Finished = { spec.finished };
+    ghost OutOfFuel = { spec.out_of_fuel };
+}
+
+/// `n` undefined values.
+fn undefined(n: usize) -> Vec<Option<Value>>
+    ensures { result ≡ replicate n none }
+{
+    let mut out: Vec<Option<Value>> = Vec::new();
+    while out.len() < n {
+        out.push(None);
+    }
+    out
+}
+
+/// A new run's machine (`spec.entry`).
+pub fn entry(ci: &CodeInfo, p: Process) -> Machine
+    ensures { result ≡ spec.entry ci.now p }
+{
+    Machine { frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()) }, process: p }
+}
+
+/// A list's element `i`, none past its end (`get_or l i none`).
+fn at(l: &[Option<Value>], i: usize) -> Option<Value>
+    ensures { result ≡ get_or l.now i none }
+{
+    if i < l.len() { l[i] } else { None }
+}
+
+/// A slot's name (`get_or slotnames i []`).
+fn slot_name(names: &[Vec<u8>], i: usize) -> Vec<u8>
+    ensures { result ≡ get_or names.now i [] }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if i < names.len() {
+        print::append(&mut out, &names[i]);
+    }
+    out
+}
+
+/// A global of Main's value (`spec.read_global`).
+pub fn read_global(n: &[u8], p: &Process) -> Outcome
+    ensures { result ≡ spec.read_global n.now p.now }
+{
+    match find(&p.globals, n) {
+        Some(k) => match held(k) {
+            Some(v) => Outcome::Ok(v),
+            None => Outcome::Thrown(Exception::UndefVarError(copy_bytes(n))),
+        },
+        None => base_name(n),
+    }
+}
+
+/// An operand's value (`spec.read`).
+pub fn read(ci: &CodeInfo, x: &Operand, m: &Machine) -> Outcome
+    ensures { result ≡ spec.read ci.now x.now m.now }
+{
+    match x {
+        Operand::Slot(s) => match at(&m.frame.slots, s.saturating_sub(1)) {
+            Some(v) => Outcome::Ok(v),
+            None => Outcome::Thrown(Exception::UndefVarError(slot_name(&ci.slotnames, s.saturating_sub(1)))),
+        },
+        Operand::Ssa(j) => match at(&m.frame.values, j.saturating_sub(1)) {
+            Some(v) => Outcome::Ok(v),
+            None => Outcome::Thrown(Exception::Unsupported),
+        },
+        Operand::Global(Module::Main, n) => read_global(n, &m.process),
+        Operand::Global(Module::Base, n) => base_name(n),
+        Operand::Global(Module::Core, _) => Outcome::Thrown(Exception::Unsupported),
+        Operand::Literal(v) => Outcome::Ok(*v),
+    }
+}
+
+/// The values of a call's arguments, in order, or the first exception (`traverse (read_m ci)`).
+fn reads(ci: &CodeInfo, xs: &[Operand], m: &Machine) -> Values
+    ensures { result ≡ (mo.traverse (spec.read_m ci.now) xs.now m.now).0 }
+{
+    let mut vals: Vec<Value> = Vec::new();
+    for x in xs {
+        match read(ci, x, m) {
+            Outcome::Ok(v) => vals.push(v),
+            Outcome::Thrown(e) => return Values::Fail(e),
+        }
+    }
+    Values::Done(vals)
+}
+
+/// A callee: a builtin's name, as a global of Base (`spec.callee_m`).
+fn callee(ci: &CodeInfo, f: &Operand, m: &Machine) -> Named
+    ensures { result ≡ (spec.callee_m ci.now f.now m.now).0 }
+{
+    if let Operand::Global(Module::Base, n) = f {
+        return Named::Done(copy_bytes(n));
+    }
+    match read(ci, f, m) {
+        Outcome::Ok(_) => Named::Fail(Exception::Unsupported),
+        Outcome::Thrown(e) => Named::Fail(e),
+    }
+}
+
+/// A call: its callee, then its arguments in order, then the builtin, with what it prints as a write
+/// (`spec.call_m`).
+pub fn call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.call_m ci.now xs.now m.old).0 }
+    ensures { m.new ≡ (spec.call_m ci.now xs.now m.old).1 }
+{
+    if xs.len() == 0 {
+        return Valued::Fail(Exception::Unsupported);
+    }
+    let (f, args) = xs.split_at(1);
+    let n = match callee(ci, &f[0], m) {
+        Named::Done(n) => n,
+        Named::Fail(e) => return Valued::Fail(e),
+    };
+    let vs = match reads(ci, args, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return Valued::Fail(e),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let o = builtins::call(&n, &vs, &mut out);
+    printed(&mut m.process, out);
+    match o {
+        Outcome::Ok(v) => Valued::Done(v),
+        Outcome::Thrown(e) => Valued::Fail(e),
+    }
+}
+
+/// Slot `s` (from 1) set (`spec.put_slot`).
+fn put_slot(s: usize, x: Option<Value>, m: &mut Machine)
+    ensures { m.new ≡ spec.put_slot s x m.old }
+{
+    let i = s.saturating_sub(1);
+    if i < m.frame.slots.len() {
+        m.frame.slots[i] = x;
+    }
+}
+
+/// Statement `i`'s value (`spec.put_value`).
+fn put_value(i: usize, v: Value, m: &mut Machine)
+    ensures { m.new ≡ spec.put_value i v m.old }
+{
+    let k = i.saturating_sub(1);
+    if k < m.frame.values.len() {
+        m.frame.values[k] = Some(v);
+    }
+}
+
+/// An assignment's value (`spec.rhs_m`).
+fn rhs(ci: &CodeInfo, r: &Rhs, m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.rhs_m ci.now r.now m.old).0 }
+    ensures { m.new ≡ (spec.rhs_m ci.now r.now m.old).1 }
+{
+    match r {
+        Rhs::Call(xs) => call(ci, xs, m),
+        Rhs::Atom(x) => match read(ci, x, m) {
+            Outcome::Ok(v) => Valued::Done(v),
+            Outcome::Thrown(e) => Valued::Fail(e),
+        },
+    }
+}
+
+/// An assignment's target takes the value (`spec.store`).
+fn store(t: &Target, v: Value, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.store t.now v m.old).0 }
+    ensures { m.new ≡ (spec.store t.now v m.old).1 }
+{
+    match t {
+        Target::ToSlot(s) => {
+            put_slot(*s, Some(v), m);
+            Stepped::Done(Control::Next)
+        }
+        Target::ToGlobal(Module::Main, n) => {
+            if assignable(find(&m.process.globals, n)) {
+                assign(&mut m.process.globals, n, v);
+                Stepped::Done(Control::Next)
+            } else {
+                Stepped::Fail(Exception::Unsupported)
+            }
+        }
+        Target::ToGlobal(_, _) => Stepped::Fail(Exception::Unsupported),
+    }
+}
+
+/// `GotoIfNot` (`spec.decide`).
+fn branch(v: Value, l: usize) -> Stepped
+    ensures { result ≡ spec.decide v l }
+{
+    match v {
+        Value::Bool(c) => Stepped::Done(if c { Control::Next } else { Control::Jump(l) }),
+        _ => Stepped::Fail(Exception::TypeError),
+    }
+}
+
+/// Whether slot `s` holds a value (`spec.defined`).
+fn defined(s: usize, m: &Machine) -> bool
+    ensures { result ≡ spec.defined s m.now }
+{
+    match at(&m.frame.slots, s.saturating_sub(1)) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Statement `i`, run (`spec.step`).
+pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.step ci.now i st.now m.old).0 }
+    ensures { m.new ≡ (spec.step ci.now i st.now m.old).1 }
+{
+    match st {
+        Stmt::Call(xs) => match call(ci, xs, m) {
+            Valued::Done(v) => {
+                put_value(i, v, m);
+                Stepped::Done(Control::Next)
+            }
+            Valued::Fail(e) => Stepped::Fail(e),
+        },
+        Stmt::Atom(x) => match read(ci, x, m) {
+            Outcome::Ok(v) => {
+                put_value(i, v, m);
+                Stepped::Done(Control::Next)
+            }
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
+        Stmt::Assign(t, r) => match rhs(ci, r, m) {
+            Valued::Done(v) => store(t, v, m),
+            Valued::Fail(e) => Stepped::Fail(e),
+        },
+        Stmt::Goto(l) => Stepped::Done(Control::Jump(*l)),
+        Stmt::GotoIfNot(c, l) => match read(ci, c, m) {
+            Outcome::Ok(v) => branch(v, *l),
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
+        Stmt::Ret(x) => match read(ci, x, m) {
+            Outcome::Ok(v) => Stepped::Done(Control::Returned(v)),
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
+        Stmt::Unreachable => Stepped::Fail(Exception::Unsupported),
+        Stmt::Newvar(s) => {
+            put_slot(*s, None, m);
+            Stepped::Done(Control::Next)
+        }
+        Stmt::Isdefined(s) => {
+            let d = defined(*s, m);
+            put_value(i, Value::Bool(d), m);
+            Stepped::Done(Control::Next)
+        }
+    }
+}
+
+/// From statement `start`, with `fuel` steps (`spec.run_from`).
+pub fn run_from(ci: &CodeInfo, fuel: u64, start_at: usize, m: &mut Machine) -> Run
+    ensures { result ≡ (spec.run_from ci.now fuel start_at m.old).0 }
+    ensures { m.new ≡ (spec.run_from ci.now fuel start_at m.old).1 }
+{
+    let mut f = fuel;
+    let mut i = start_at;
+    while f > 0 {
+        if (i == 0) | (i > ci.code.len()) {
+            return Run::Finished(Outcome::Thrown(Exception::Unsupported));
+        }
+        match step(ci, i, &ci.code[i - 1], m) {
+            Stepped::Done(Control::Next) => i += 1,
+            Stepped::Done(Control::Jump(l)) => i = l,
+            Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
+            Stepped::Fail(e) => return Run::Finished(Outcome::Thrown(e)),
+        }
+        f -= 1;
+    }
+    Run::OutOfFuel
+}
+
+/// `CodeInfo` run in a process (`spec.eval_ir`).
+pub fn eval_ir(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
+    ensures { result ≡ spec.eval_ir fuel ci.now p }
+{
+    let mut m = entry(ci, p);
+    let r = run_from(ci, fuel, 1, &mut m);
+    (r, m.process)
+}
+
+/// A program: a top-level thunk run in a new process, an uncaught exception its trace's last event
+/// (`spec.run_ir`).
+pub fn run_ir(fuel: u64, ci: &CodeInfo) -> (Run, Process)
+    ensures { result ≡ spec.run_ir fuel ci.now }
+{
+    let (r, mut p) = eval_ir(fuel, ci, start());
+    match r {
+        Run::Finished(Outcome::Thrown(e)) => {
+            p.trace.push(Event::Uncaught(copy_exception(&e)));
+            (Run::Finished(Outcome::Thrown(e)), p)
+        }
+        other => (other, p),
+    }
+}
+
+fn copy_bytes(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    print::append(&mut out, bytes);
+    out
+}
+
+/// An exception, copied.
+fn copy_exception(e: &Exception) -> Exception
+    ensures { result ≡ e.now }
+{
+    match e {
+        Exception::DivideError => Exception::DivideError,
+        Exception::InexactError => Exception::InexactError,
+        Exception::MethodError(n) => Exception::MethodError(copy_bytes(n)),
+        Exception::UndefVarError(n) => Exception::UndefVarError(copy_bytes(n)),
+        Exception::TypeError => Exception::TypeError,
+        Exception::StackOverflowError => Exception::StackOverflowError,
+        Exception::Unsupported => Exception::Unsupported,
+    }
+}

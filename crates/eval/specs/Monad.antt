@@ -1,5 +1,5 @@
--- Spike #347: the evaluator's effects as a monad. `M A` is a step that reads and writes the `State`, and
--- either gives an `A` or fails with an exception: Haskell's `StateT State (Either Exception)`. The
+-- Spike #347: the evaluator's effects as a monad. `MS S A` is a step that reads and writes a state `S`,
+-- and either gives an `A` or fails with an exception: Haskell's `StateT S (Either Exception)`. The
 -- laws are proved below the definitions; `seq_m` and `values_m` restate `seq` and `values` with it.
 from Prim.Native.Nat use ℕ
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
@@ -13,24 +13,29 @@ pub data Step (A : Type 0) : Type 0 where
   done : A → Step A
   fail : Exception → Step A
 
-abbrev pub M : Type 0 → Type 0
-M A = State → Step A × State
+-- A step over any state `S`: `StateT S (Either Exception)`. `M` is the tree evaluator's, over `State`;
+-- `eval_ir` (EvalIr.antt) uses its own machine.
+abbrev pub MS : Type 0 → Type 0 → Type 0
+MS S A = S → Step A × S
 
-abbrev pub pure : {A : Type 0} → A → M A
+abbrev pub M : Type 0 → Type 0
+M A = MS State A
+
+abbrev pub pure : {S A : Type 0} → A → MS S A
 pure a s = (done a, s)
 
-abbrev pub bind : {A B : Type 0} → M A → (A → M B) → M B
+abbrev pub bind : {S A B : Type 0} → MS S A → (A → MS S B) → MS S B
 bind m k s = let r = m s in elim r.0 [ | done a ↦ k a r.1 | fail e ↦ (fail e, r.1) ]
 
-abbrev pub throw : {A : Type 0} → Exception → M A
+abbrev pub throw : {S A : Type 0} → Exception → MS S A
 throw e s = (fail e, s)
 
 -- An evaluation as a step: its outcome's value, or its exception.
-abbrev pub lift : (State → Outcome × State) → M Value
+abbrev pub lift : {S : Type 0} → (S → Outcome × S) → MS S Value
 lift m s = let r = m s in elim r.0 [ | ok v ↦ (done v, r.1) | thrown e ↦ (fail e, r.1) ]
 
 -- Each in order, the values collected; the first failure stops it.
-abbrev pub traverse : {X A : Type 0} → (X → M A) → List X → M (List A)
+abbrev pub traverse : {S X A : Type 0} → (X → MS S A) → List X → MS S (List A)
 traverse k [] = pure []
 traverse k (x ∷ xs) = bind (k x) (λ a. bind (traverse k xs) (λ rest. pure (a ∷ rest)))
 
@@ -40,18 +45,18 @@ pub step-cases : {A : Type 0} (x : Step A) → ((a : A) × (x ≡ done a)) ⊎ (
 step-cases (done a) = inl (a, refl)
 step-cases (fail e) = inr (e, refl)
 
-pub bind-pure : {A B : Type 0} (a : A) (k : A → M B) (s : State) → bind (pure a) k s ≡ k a s
+pub bind-pure : {S A B : Type 0} (a : A) (k : A → MS S B) (s : S) → bind (pure a) k s ≡ k a s
 bind-pure a k s = refl
 
-pub pure-bind : {A : Type 0} (m : M A) (s : State) → bind m pure s ≡ m s
+pub pure-bind : {S A : Type 0} (m : MS S A) (s : S) → bind m pure s ≡ m s
 pure-bind m s = elim (step-cases (m s).0) [ | inl d ↦ grind (d.1) | inr f ↦ grind (f.1) ]
 
-pub bind-assoc : {A B C : Type 0} (m : M A) (k : A → M B) (j : B → M C) (s : State)
+pub bind-assoc : {S A B C : Type 0} (m : MS S A) (k : A → MS S B) (j : B → MS S C) (s : S)
   → bind (bind m k) j s ≡ bind m (λ a. bind (k a) j) s
 bind-assoc m k j s = elim (step-cases (m s).0) [ | inl d ↦ grind (d.1) | inr f ↦ grind (f.1) ]
 
 -- The in-order law: one more at the end is one more step after the rest.
-pub traverse-snoc : {X A : Type 0} (k : X → M A) (xs : List X) (x : X) (s : State)
+pub traverse-snoc : {S X A : Type 0} (k : X → MS S A) (xs : List X) (x : X) (s : S)
   → traverse k (xs ++ (x ∷ [])) s ≡ bind (traverse k xs) (λ vs. bind (k x) (λ v. pure (vs ++ (v ∷ [])))) s
 traverse-snoc k [] x s = grind
 traverse-snoc k (y ∷ ys) x s = grind (traverse-snoc k ys x)
