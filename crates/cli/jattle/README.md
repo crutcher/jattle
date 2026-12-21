@@ -28,8 +28,9 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
 
 - **Proved never to panic,** and memory safe: every function is `#[never_panics]`, and the build
   checks them. What it writes to standard output is `interpret`'s output, which is proved to be
-  `run`'s; that this file writes those bytes and no others is by reading its 80 lines, not yet a
-  proof: `main` is `#[unconfined]`, because `std::fs::read` is. #313 tracks the proof of its
+  `run`'s; what it writes to standard error, and its exit status, are `cli::stderr_report`'s and
+  `cli::exit_code`'s, proved to the default binding's specs (#367). That this file writes those
+  bytes and no others is by reading it, not yet a proof: `main` is `#[unconfined]`, because `std::fs::read` is. #313 tracks the proof of its
   writes.
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is
   one node, so `main` runs `interpret` on a thread with a 1 GiB stack (`thread::join_with_stack`),
