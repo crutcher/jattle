@@ -33,6 +33,8 @@ function error_code(msg)
     startswith(msg, "syntax: more variables on left hand side than right hand") && return "short"
     # A call's keyword name repeated (#397).
     startswith(msg, "syntax: repeated keyword argument name") && return "repeated"
+    # `&x`, address-of outside `ccall` (#405), which JuliaLowering finds before the statement's others.
+    startswith(msg, "syntax: invalid syntax: unknown form `&`") && return "invalid"
     # `for outer x` with no local `x` outside (#338).
     startswith(msg, "syntax: `outer` annotations must match with a local variable") && return "outer"
     "other"

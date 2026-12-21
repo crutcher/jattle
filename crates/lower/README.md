@@ -144,6 +144,10 @@ only; M6's `const` and later kinds meet this rule.
   and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
   reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
   `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every other
+  syntax error of its statement, as JuliaLowering does; a call whose keyword names repeat is marked
+  but kept, so an `&` in it is still found. Four planted bugs were refused. 15 hand-picked programs
+  agree with Julia 1.14 as runs and as scope errors, and `m5run` makes `print(&x)` now and then.
 - **Repeated keyword names** (#397): `entry_name`, `entries_from`, `kw_name_of`, `arg_names`,
   `names_from`, `mem`, `has_dup`, `by_head` and `first_err` are proved equal to the spec
   (`proofs/Names.antt`); seven planted bugs were refused (the first name's check dropped, `same`

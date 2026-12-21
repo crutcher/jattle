@@ -749,7 +749,8 @@ def gen_m5_run_program(c):
         if k == 2:
             return [b"print(", b"println("][c.draw(1)] + call_args() + b")"
         if k == 3:
-            return expr(c.draw(3))
+            # Now and then an `&` (#405): Julia's invalid syntax, ahead of the statement's other errors.
+            return expr(c.draw(3)) if c.draw(31) else b"print(&" + name() + b")"
         if k == 4:
             s = b"if " + test(c.draw(2)) + b"\n" + block(depth - 1, loop)
             for _ in range(c.draw(2) if c.draw(1) else 0):

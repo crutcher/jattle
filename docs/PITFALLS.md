@@ -184,4 +184,7 @@ belongs to.
   through flisp. Their messages differ ("repeated keyword argument name" against "keyword argument
   "x" repeated in call to …"), and so can their order (flisp reports a repeated keyword name before a
   short tuple that comes first; JuliaLowering reports the first in the source). The scopes oracle
-  (`tools/difftest/lower.jl`) uses JuliaLowering, which the project follows. Probe with a file name.
+  (`tools/difftest/lower.jl`) uses JuliaLowering, which the project follows. Probe with a file name,
+  and with a logger installed, as the oracle runs it: without one, a statement JuliaLowering can't
+  lower (an `&x`, #405) falls back to flisp, with flisp's message and order. Probe through the
+  oracle's own `scopes` function to be sure.
