@@ -9,7 +9,7 @@ use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
-use crate::linearize::{any_kw, classify, has_assign, pos_of, rspine_go, CallArg};
+use crate::linearize::{any_kw, classify, has_assign, is_simple, pos_of, rspine_go, CallArg};
 use crate::scopes::Res;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
@@ -213,7 +213,7 @@ fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
             let mut items: Vec<CallArg> = Vec::new();
             classify(rest, &mut items);
             if any_kw(&items) {
-                return Flow::Threw(Exception::Unsupported);
+                return kw_r(f, c, &g, items, s);
             }
             let mut ps: Vec<Res> = Vec::new();
             pos_of(items, &mut ps);
@@ -221,6 +221,188 @@ fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
             call_vals(&g, vals, s)
         }
         _ => Flow::Threw(Exception::Unsupported),
+    }
+}
+
+/// An argument after Julia's first pass (`rv.RArg`): its value, or a simple one to read later.
+#[derive(Drop)]
+enum RArg {
+    Now(Value),
+    Later(Res),
+}
+
+impl Model for RArg {
+    ghost Value = { rv.RArg };
+    ghost Now = { rv.rnow };
+    ghost Later = { rv.rlater };
+}
+
+/// The first pass's result (`rv.Prep`): the keyword values' and the positional arguments', each the
+/// latest first; or how a part ended.
+#[derive(Drop)]
+enum Prep {
+    Prepped(Vec<RArg>, Vec<RArg>),
+    Halted(Flow),
+}
+
+impl Model for Prep {
+    ghost Value = { rv.Prep };
+    ghost Prepped = { λ ks ps. rv.prepped (reverse ks) (reverse ps) };
+    ghost Halted = { rv.halted };
+}
+
+/// A keyword value's argument, before the rest (`rv.add_kw_r`).
+fn add_kw(x: RArg, p: Prep) -> Prep
+    ensures { (t : rv.RState) → rv.add_kw_r x (p, t) ≡ (result, t) }
+{
+    match p {
+        Prep::Prepped(ks, ps) => {
+            let mut all = ks;
+            all.push(x);
+            Prep::Prepped(all, ps)
+        }
+        Prep::Halted(fl) => Prep::Halted(fl),
+    }
+}
+
+/// A positional argument, before the rest (`rv.add_pos_r`).
+fn add_pos(x: RArg, p: Prep) -> Prep
+    ensures { (t : rv.RState) → rv.add_pos_r x (p, t) ≡ (result, t) }
+{
+    match p {
+        Prep::Prepped(ks, ps) => {
+            let mut all = ps;
+            all.push(x);
+            Prep::Prepped(ks, all)
+        }
+        Prep::Halted(fl) => Prep::Halted(fl),
+    }
+}
+
+/// The blocks' values (`lw.blocks_of`), appended the latest first.
+fn blocks(rev: Vec<CallArg>, out: &mut Vec<Res>)
+    ensures { out.new ≡ out.old ++ reverse (lw.blocks_of (reverse rev)) }
+{
+    let mut rest = rev;
+    if let Some(x) = rest.pop() {
+        match x {
+            CallArg::Blk(es) => {
+                blocks(rest, out);
+                let mut more = es;
+                out.append(&mut more);
+            }
+            _ => blocks(rest, out),
+        }
+    }
+}
+
+/// Julia's first pass (`rv.prep_r`), in order; the blocks' values collected the latest first.
+fn prep_r(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState, blks: &mut Vec<Res>) -> Prep
+    ensures { result ≡ (rv.prep_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.prep_r (rv.reval f) c.now (reverse rev) s.old).1 }
+    ensures blocks { blks.new ≡ blks.old ++ reverse (lw.blocks_of (reverse rev)) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Prep::Prepped(Vec::new(), Vec::new()),
+        Some(CallArg::Kw(v)) => {
+            if is_simple(&v) {
+                let p = prep_r(f, c, rest, s, blks);
+                add_kw(RArg::Later(v), p)
+            } else {
+                match reval(f, c, v, s) {
+                    Flow::Val(w) => {
+                        let p = prep_r(f, c, rest, s, blks);
+                        add_kw(RArg::Now(w), p)
+                    }
+                    other => {
+                        blocks(rest, blks);
+                        Prep::Halted(other)
+                    }
+                }
+            }
+        }
+        Some(CallArg::Pos(a)) => {
+            if is_simple(&a) {
+                let p = prep_r(f, c, rest, s, blks);
+                add_pos(RArg::Later(a), p)
+            } else {
+                match reval(f, c, a, s) {
+                    Flow::Val(w) => {
+                        let p = prep_r(f, c, rest, s, blks);
+                        add_pos(RArg::Now(w), p)
+                    }
+                    other => {
+                        blocks(rest, blks);
+                        Prep::Halted(other)
+                    }
+                }
+            }
+        }
+        Some(CallArg::Blk(es)) => {
+            let p = prep_r(f, c, rest, s, blks);
+            let mut more = es;
+            blks.append(&mut more);
+            p
+        }
+    }
+}
+
+/// The arguments' values, those left for later read now, in order (`rv.args_r`).
+fn args_r(f: u64, c: &RCtx, rev: Vec<RArg>, s: &mut RState) -> Vals
+    ensures { result ≡ (rv.args_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.args_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Vals::Got(Vec::new()),
+        Some(RArg::Now(v)) => {
+            let more = args_r(f, c, rest, s);
+            cons_vals(v, more)
+        }
+        Some(RArg::Later(a)) => match reval(f, c, a, s) {
+            Flow::Val(v) => {
+                let more = args_r(f, c, rest, s);
+                cons_vals(v, more)
+            }
+            other => Vals::Stopped(other),
+        },
+    }
+}
+
+/// Two lists of values, one after the other.
+fn append_vals(a: Vec<Value>, b: Vec<Value>) -> Vec<Value>
+    ensures { result ≡ a ++ b }
+{
+    let mut out = a;
+    for y in b {
+        out.push(y);
+    }
+    out
+}
+
+/// A call with keyword values (`rv.kw_r`): the first pass, the keyword values and their tuple, the
+/// positional arguments, then `Core.kwcall`'s error.
+fn kw_r(f: u64, c: &RCtx, g: &[u8], rev: Vec<CallArg>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) s.old).1 }
+{
+    let mut blks: Vec<Res> = Vec::new();
+    match prep_r(f, c, rev, s, &mut blks) {
+        Prep::Halted(fl) => fl,
+        Prep::Prepped(ks, ps) => match args_r(f, c, ks, s) {
+            Vals::Stopped(fl) => fl,
+            Vals::Got(kv) => match values_r(f, c, blks, s) {
+                Vals::Stopped(fl) => fl,
+                Vals::Got(bv) => match invoke_r(b"tuple", append_vals(kv, bv), s) {
+                    Flow::Val(_) => match args_r(f, c, ps, s) {
+                        Vals::Stopped(fl) => fl,
+                        Vals::Got(_) => Flow::Threw(eval::eval_ir::kw_error(g)),
+                    },
+                    other => other,
+                },
+            },
+        },
     }
 }
 
