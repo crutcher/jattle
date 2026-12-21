@@ -71,7 +71,14 @@ their own past the bindings' (Julia's `@_n`); `while` jumps back to its conditio
 M5 doesn't lower (`for`, #338; keyword arguments; wide literals, #293; other heads) is
 `unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378); a tuple with an assignment among its elements would be a
-named tuple, which M5 doesn't have, so it is `unreachable` too. Differences from Julia 1.14's statements,
+named tuple, which M5 doesn't have, so it is `unreachable` too. A destructuring (#378) is lowered as
+Julia 1.14 lowers it: from a tuple literal of as many elements (and no assignment among them), each
+element is evaluated, then each pattern assigned, and the value is `Core.tuple` of them, which is why
+`(a, b) = (b, a)` swaps; otherwise the value is evaluated once, and each pattern takes
+`Core.getfield(Base.indexed_iterate(x, i[, s]), 1)` in turn, the state `getfield(…, 2)` taken only
+when another follows, and the value is its own. Julia's lowered code reads a global right side again
+for each element; that is the same as reading it once, since only builtins run between, and when a
+pattern assigns the right side's own name Julia copies it first (`t, b = t`). Differences from Julia 1.14's statements,
 kept until the values exist (#368): the callee is `Base`'s name where Julia reads `Main.:+` and calls
 it (M7), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
 
@@ -103,6 +110,14 @@ assignment in one statement makes a global the next ones see.
   missed in a tuple, `getfield` for `getindex`, `Core` callees not resolved, and a false `cmp-head`).
   `src/lower_tests.rt`'s `lowers_tuples_and_indexing` runs tuples, nesting, printing, `BoundsError`,
   `==` and a named tuple.
+- **Lowering destructuring** (#378): `unpack`, `unpack_args` (with `iterate_op` and `field_op`),
+  `assign_each`, `refold` and `destructure_node` are proved equal to the spec (`proofs/Tuples.antt`:
+  `refold-rspine`, a spine put back together is its tree; `destructure-fast` and
+  `destructure-whole`, the two paths). Five planted bugs were refused (the element's `getfield` at
+  2, the position not advanced, the values assigned from the second, a global target in `Base`,
+  and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
+  reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
+  `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
 - **Running programs:** `run::run_program` and its parts are proved equal to `specs/Run.antt`
   (`proofs/Run.antt`), with lemmas that name `lower_stmt`'s and `run_one`'s results so that `grind`
   doesn't unfold them. Twelve planted bugs were refused, among them running out of fuel reported as
@@ -145,11 +160,13 @@ assignment in one statement makes a global the next ones see.
   one line with `;`, of assignments, `+=`, `local` and `global`, `let`, `if`/`elseif`, `while` with a
   counter and `break`/`continue`, `&&`, `||`, comparisons, and calls of `println` and arithmetic.
   It avoids what M5 doesn't lower yet: keyword arguments (an assignment as an argument is put in
-  `begin … end`) and destructuring (`local a, b = v`, #378). Tuples (#378) are held only in `tt`,
+  `begin … end`). It destructures (#378: distinct names, nested, after `local` or `global`, from a
+  tuple literal of at least as many elements, from `tt` or from a scalar; 1,572 of 5,000 programs do).
+  Tuples (#378) are held only in `tt`,
   with scalar elements, and meet indexing (`Int64` and `Bool` positions, in and out of range),
   `length`, `==`, `!=`, `===` and printing (nested there): Julia orders tuples with `<`, which M5
-  doesn't. 60,000 cases over three seeds agree; it found that a line's `;` statements are top-level
-  statements each.
+  doesn't. 60,000 cases over three seeds agree, with destructuring too; it found that a line's `;`
+  statements are top-level statements each.
 
 ## Pitfalls
 
@@ -163,4 +180,4 @@ assignment in one statement makes a global the next ones see.
   statement gave `y = 2; local y = y` the wrong scopes; the difftest found it.
 
 - **`local a, b = 1` is a tuple's destructuring,** `local (a, b) = 1`, not two declarations. A test
-  assumed otherwise. Lowering doesn't run it yet (#378's L3c): it is `unreachable`.
+  assumed otherwise.

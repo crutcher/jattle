@@ -600,7 +600,9 @@ def gen_m5_run_program(c):
     only), `print` and `println`. Each `while` counts on a counter of its own (`k1`, `k2`, `k3` by depth, set
     to 0 just before it), so that it runs at most three times. Tuples (#378) are held only in `tt`, which
     no other expression names, with scalar elements, and meet only indexing, `length`, `==`, `===` and
-    printing (nested there): Julia orders tuples with `<`, which M5 doesn't. Not yet: `for` (#373),
+    printing (nested there): Julia orders tuples with `<`, which M5 doesn't. Destructuring (#378): a
+    pattern of distinct names (nested, or after `local` or `global`) from a tuple literal of at least as
+    many elements (fewer is Julia's syntax error), from `tt`, or from a scalar. Not yet: `for` (#338),
     keyword arguments (#379), `^`, and literals no `Int64` holds."""
     name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
     ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
@@ -653,6 +655,24 @@ def gen_m5_run_program(c):
             return b"(" + items[0] + b",)"
         return b"(" + b", ".join(items) + b")"
 
+    def destructure(depth):
+        # Distinct names; a tuple literal on the right has at least as many elements as the pattern.
+        names = [b"x", b"y", b"i", b"zz"]
+        rng_names = []
+        for _ in range(2 + c.draw(1)):
+            rng_names.append(names.pop(c.draw(len(names) - 1)))
+        if c.draw(2) == 0:
+            pattern = rng_names[0] + b", (" + b", ".join(rng_names[1:]) + b",)" if len(rng_names) == 2 else rng_names[0] + b", (" + rng_names[1] + b", " + rng_names[2] + b")"
+            inner = b"(" + b", ".join(argument(0) for _ in range(len(rng_names) - 1)) + (b",)" if len(rng_names) == 2 else b")")
+            rhs = [b"(" + argument(depth) + b", " + inner + b")", b"tt", expr(depth)][c.draw(2)]
+        else:
+            pattern = b", ".join(rng_names)
+            extra = c.draw(1)
+            rhs = [b"(" + b", ".join(argument(depth) for _ in range(len(rng_names) + extra)) + b")", b"tt", expr(depth),
+                   b"(" + b", ".join(reversed(rng_names)) + b")"][c.draw(3)]
+        word = [b"", b"", b"local ", b"global "][c.draw(3)]
+        return word + pattern + b" = " + rhs
+
     def tuple_expr(depth):
         k = c.draw(4)
         if k == 0:
@@ -671,7 +691,9 @@ def gen_m5_run_program(c):
 
     def stmt(depth, loop):
         if c.draw(5) == 0:
-            # Tuples: `tt` set, printed (nested too), or read.
+            # Tuples: `tt` set, printed (nested too), or read; or a destructuring.
+            if c.draw(2) == 0:
+                return destructure(1)
             k = c.draw(2)
             if k == 0:
                 return b"tt = " + tuple_lit(1)
