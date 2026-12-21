@@ -19,10 +19,11 @@ gives.
 | `interpret(src, out)` | `specs.interpret src`: `TooLarge` for a source of 2^60 bytes or more (the parser's bound); if a diagnostic is an error, the top-level statements before the first that holds an error node run, as Julia's `include` runs them (#315), and then `SyntaxError`, unless one of them ends otherwise (`before_error`, `partial`, `settle`); with no `Expr`, `SyntaxError`; else how `run_program` with fuel `FUEL` ends it (`lowered`). The output, what the run writes to stdout, is appended to `out`. |
 | `interpret_line(src, out, line)` | `interpret`, and `line` the line of the top-level statement that stopped the run, if one did (`specs.run_line`, #360): what `julia FILE` prints after an uncaught error, a syntax error or a lowering error, `in expression starting at FILE:LINE`. `interpret` calls it. `lines` reads the line off the parse: the top-level statements (`top_stmts`), a node's first byte (`first_byte`), and a byte's line (`line_at`), each equal to `specs/Lines.antt`. |
 | `render_logs(path, src, logs, out)`, `render_log` | What the run logged (#367): lowering's soft-scope warnings, which `interpret_line` returns in order (`specs.run_logs`), rendered as Julia 1.14's console logger renders them for `julia FILE` (`specs.render_log`: `┌ Warning: Assignment to ...`, then `└ @ FILE:LINE`, the line of the name's first assignment in its block). `jattle` writes them to stderr before `stderr_report`'s bytes. Julia names the file by its absolute path; jattle by the path given (#487). |
-| `stderr_report(path, ending, line, out)`, `exit_code(ending)` | The default binding (#367): every byte `jattle FILE` writes to stderr after the program's output (`specs.stderr_report`: nothing when the run finishes; `ERROR: LoadError: `, `report`'s text, then `in expression starting at FILE:LINE` when it stops), and its exit status (`specs.exit_code`: 0 only when it finishes). `jattle`'s main writes them and nothing else. |
+| `stderr_report(path, src, ending, line, out)`, `exit_code(ending)` | The default binding (#367): every byte `jattle FILE` writes to stderr after the program's output (`specs.stderr_report`: nothing when the run finishes; `ERROR: LoadError: `, `report`'s text, then `in expression starting at FILE:LINE` when it stops; for a syntax error, `syntax_report`), and its exit status (`specs.exit_code`: 0 only when it finishes). `jattle`'s main writes them and nothing else. |
 | `report(ending, out)` | What follows `ERROR: LoadError: ` on the first line of `julia FILE`'s report of a run that stops (`specs.report`, #367): the exception's text (`render_uncaught`), `ParseError:`, or `syntax: ` and a lowering error's (`lowering_text`: Julia 1.14's text for each kind of scope error, a conflict naming its variable, #418). `jattle` prints it, and the run conformance test compares it with Julia's line. |
 | `render_uncaught(e, out)` | What follows `ERROR: LoadError: ` in `julia FILE`'s report of an uncaught exception (`specs.render_uncaught`, #367): Julia 1.14's text for `UndefVarError`, `DivideError`, `StackOverflowError`, `TypeError` (its value's type, base's `type_of`), `InexactError` (the conversion, and the value as `print` writes it) `BoundsError` (the collection, a range by its length, and the indices, each as `print` writes it, so a range of positions is `0:2`: `described`, `indices`) and `MethodError` (the function, `:` as `(::Colon)`, and the arguments' types: `function_name`, `arg_types`). `jattle` prints it. |
 | `parse_error_text(src, file, found, out)` | A `ParseError`'s text, as JuliaSyntax's `showerror` writes it (`specs.parse_error_text`, #533): `ParseError:`, then the diagnostics up to the first error, each as `report::show_diagnostic` renders it. Layer 3 of #533 makes `jattle` print it. |
+| `syntax_report(path, src, out)`, `err_byte(nodes)` | A syntax error's report after `ERROR: LoadError: ` (`specs.syntax_report`, #533): `parse_error_text` of the parse, the file named by its path, then the stack frame `Stacktrace:` / ` [1] top-level scope` / `   @ FILE:LINE:COLUMN` (`frame`). Both the frame and `in expression starting at` are at the error node Julia's hook lifts in place of its statement: the first in pre-order, so the earliest in the source (`err_byte`, the least first byte of an error node); the frame's column counts bytes. `err_line` is that node's line. |
 | `report` (module) | The rendering (`specs/Report.antt`): `show_diagnostic` (`# Error @ FILE:LINE:COLUMN`, then `highlight`), `highlight` (the source with one line of context before, and a marker line: `marker_under` for a range on one line, `marker_open` and `marker_close` for one over several, `⋮` for more than two lines between), the line and column (`line_start`, `line_end`, `column`), the marker's indent (`indent`, `push_hash_indent`), its width (`marker_width`: `textwidth`, a tab 4 more), `stretch` (a range ending inside a character takes all of it), `piece`, `shown_count` and `show_joined`. |
 | `Ending` | `Ran(Outcome)`, `SyntaxError`, `TooLarge`, `LoweringError` (Julia's `syntax:` error, from lowering), `RanOut` (a statement out of fuel) (`specs.Ending`). |
 | `DEPTH`, `FUEL` | The parser's nesting bound, 2000 (#108), and the evaluator's fuel, 1,000,000 steps a statement. |
@@ -61,10 +62,25 @@ gives.
   [`driver`](driver)): 20,000 cases of text dense in what the report draws (tabs, wide and combining
   characters, ranges over several lines, errors at the end) and 5,000 of Julia-shaped text all agree.
   Dropping the context line in both spec and code fails 99 of 300.
+- **A syntax error's whole stderr** (#533): `syntax_report`, `err_byte` and `frame` are proved
+  (`proofs/Syntax.antt`); planted bugs refused: the greatest byte for the least, the column one short.
+  `tests/conformance/syntax_errors` holds nine programs with all that `julia FILE` writes to stderr
+  (`.err`), which `jattle`'s `render_logs` and `stderr_report` match byte for byte; changing the
+  frame's text in spec, code and proof together, which the proofs allow, fails all nine. `tools/difftest.py
+  cli --only stderr`: 15,000 programs (seeds 1 to 5) agree, those jattle refuses before the error aside.
+  `src/tests.rt`'s `a_syntax_error_reports_as_julias` checks one report.
 - **Tests:** through [`jattle`](jattle) and the conformance programs (#292). Its parts are each
   difftested against Julia (`syntax`, `ast`, `eval`, `lower`).
 
 ## Pitfalls
+
+- **The error node isn't the first error diagnostic.** Julia's frame and `in expression starting at`
+  are at the error node it lifts, which can start before the diagnostic (an unterminated string's node
+  starts at the quote) or after it (the whitespace before a token). And the node is the first in the
+  `Expr`-shaped tree, where a call's `parameters` go first: until `ast` reorders them (#296), a later
+  error inside `parameters` is a known difference.
+- **Julia 1.14.0-rc1 fails an assertion on a file whose first byte is `)` or `]`** (#537), where jattle
+  reports the `ParseError`.
 
 - **Julia's `source[p:q]` takes whole characters.** A diagnostic can end inside one (an invalid
   escape `\😀`), and `prevind`/`nextind` round to its end. The spec's `stretch` does the same; the

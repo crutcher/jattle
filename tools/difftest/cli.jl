@@ -16,7 +16,28 @@ function showerror_of(t)
     end
 end
 
+# What `julia FILE` writes to stderr for t, as hex bytes, when it ends in a ParseError: the error's
+# text, the stack frame at the error node, and `in expression starting at`; `other` for any other ending.
+function stderr_of(t)
+    s = text_of(t)
+    msg = try
+        redirect_stdout(devnull) do
+            include_string(Module(), s, "FILE")
+        end
+        return "other"
+    catch err
+        (err isa LoadError && err.error isa Meta.ParseError) || return "other"
+        frame = match(r"@ FILE:(\d+):(\d+)", sprint(io -> Base.show_backtrace(io, catch_backtrace())))
+        string("ERROR: LoadError: ", sprint(showerror, err.error), "\n",
+            frame === nothing ? "" : "Stacktrace:\n [1] top-level scope\n   @ FILE:$(frame[1]):$(frame[2])\n",
+            "in expression starting at FILE:", err.line, "\n")
+    end
+    bytes2hex(codeunits(msg))
+end
+
 const OPS = Dict(
+    # The whole stderr of a run that ends in a syntax error (#533).
+    "stderr" => stderr_of,
     # On text dense in what the report draws (tabs, wide characters, ranges over several lines).
     "showerror" => showerror_of,
     # On Julia-shaped text dense in diagnostics.

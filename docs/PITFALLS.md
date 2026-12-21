@@ -27,6 +27,12 @@ belongs to.
   (`compare-Side`).
 - **A trait's ghost member shadows a namespace:** a member named `specs` hides `specs.*` in clauses.
 
+## Comparing with Julia
+
+- **Julia writes a file's path two ways in one report.** `julia FILE` names it in full in `# Error @`
+  and `in expression starting at`, but with `~` for the home directory in a stack frame's `@`. Replace
+  both when a test names it `FILE` (`tests/conformance/regenerate.sh`, #533).
+
 ## Proofs and tactics
 
 - **`extend_from_slice` gives `Appends`, not `++`.** In a hand proof, turn it into an equation with

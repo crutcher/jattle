@@ -15,6 +15,9 @@ printf 'showerror %s\n' $(printf 'x = (1 +' | xxd -p) | bazel-bin/crates/cli/dri
   - `showerror t` and `showerrorany t`: `t` lexed, parsed and validated
     (`syntax::validate::parse_validated`), then `cli::parse_error_text` of its diagnostics, the file
     named `FILE`. The two take their texts from different generators.
+  - `stderr t`: all that `jattle FILE` writes to stderr for `t` when it ends in a syntax error
+    (`cli::stderr_report`); `other` for another ending, and `refused` when jattle refuses a statement
+    before the error, which agrees with any answer (#5).
 - **Output:** the text in hex, or `ok` when no diagnostic is an error.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 
@@ -22,6 +25,7 @@ printf 'showerror %s\n' $(printf 'x = (1 +' | xxd -p) | bazel-bin/crates/cli/dri
 
 - **Unproved,** and tested only through the differential test.
 - **The oracle,** [`tools/difftest/cli.jl`](../../../tools/difftest/cli.jl), gives `sprint(showerror,
-  err)` of JuliaSyntax's `ParseError` from `parseall`, warnings alone ignored, as `include` does.
+  err)` of JuliaSyntax's `ParseError` from `parseall`, warnings alone ignored, as `include` does; and
+  for `stderr`, `include_string`'s `LoadError`, its frame and its line.
 - **The operation tables:** `tools/difftest_test.py` checks that this driver's operations are those
   of `difftest.py` and of `cli.jl`.
