@@ -10,6 +10,7 @@ pub mod scopes;
 
 use ast::{spine, Expr, Lit};
 use core::marker::Model;
+use lexer::scan::same;
 use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
@@ -54,6 +55,8 @@ pub enum Core {
     NextOuter(Vec<u8>),
     /// The iteration's element, as a value (#390).
     TheElem,
+    /// A call whose keyword names repeat (#397).
+    KwRepeat,
     Seq(Box<(Core, Core)>),
     /// `a, (b, c) = v`: the pattern, then the value (#378).
     Destructure(Box<(Core, Core)>),
@@ -78,6 +81,7 @@ impl Model for Core {
     ghost NextElem = { ds.next_elem };
     ghost NextOuter = { ds.next_outer };
     ghost TheElem = { ds.the_elem };
+    ghost KwRepeat = { ds.kw_repeat };
     ghost Seq = { λ pair. ds.seq pair.0 pair.1 };
     ghost Destructure = { λ pair. ds.destructure pair.0 pair.1 };
     ghost Bad = { ds.bad };
@@ -706,11 +710,117 @@ fn by_head(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     if same_head(hd, Head::Token(TokenKind::KwLet)) {
         return let_of(n, rev);
     }
+    // A call whose keyword names repeat is Julia's syntax error (#397).
+    if same_head(hd, Head::Call) {
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        names_from(&rev, rev.len(), &mut names);
+        if has_dup(&names) {
+            return Core::KwRepeat;
+        }
+    }
     // `2c` is Julia's `*(2, c)` (#395).
     if same_head(hd, Head::Juxtapose) {
         return generic_from(n, app(Core::Head(Head::Call), Core::Ref(b"*".to_vec())), rev);
     }
     generic_from(n, Core::Head(hd), rev)
+}
+
+/// A `parameters` entry's keyword name, appended (`ds.entry_name`).
+fn entry_name(e: &Expr, out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ ds.entry_name e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if let Expr::App(q) = &p.0 {
+                if let Expr::Kw = &q.0 {
+                    if let Expr::Sym(k) = &q.1 {
+                        out.push(k.clone());
+                    }
+                }
+            }
+        }
+        Expr::Sym(x) => out.push(x.clone()),
+        _ => {}
+    }
+}
+
+/// The entries' names, the entries given the latest first: `rev[k - 1]` down to `rev[0]`
+/// (`ds.entry_names` of them in order).
+fn entries_from(rev: &[Expr], k: usize, out: &mut Vec<Vec<u8>>)
+    requires { k ≤ length rev.now }
+    ensures { out.new ≡ out.old ++ ds.entry_names (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        entry_name(&rev[k - 1], out);
+        entries_from(rev, k - 1, out);
+    }
+}
+
+/// An inline keyword argument's name (`ds.kw_name_of`).
+fn kw_name_of(a: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.kw_name_of a.now }
+{
+    if let Expr::App(p) = a {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Kw = &q.0 {
+                if let Expr::Sym(k) = &q.1 {
+                    return Some(k.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A call's argument's keyword names, appended (`ds.arg_names`).
+fn arg_names(a: &Expr, out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ ds.arg_names a.now }
+{
+    if let Some(k) = kw_name_of(a) {
+        out.push(k);
+        return;
+    }
+    let (h, es) = ast::spine(ast::copy_expr(a));
+    if let Expr::Head(hd) = h {
+        if same_head(hd, Head::Parameters) {
+            entries_from(&es, es.len(), out);
+        }
+    }
+}
+
+/// The arguments' keyword names, the arguments given the latest first: `rev[k - 1]` down to
+/// `rev[0]` (`ds.names_of` of them in order).
+fn names_from(rev: &[Expr], k: usize, out: &mut Vec<Vec<u8>>)
+    requires { k ≤ length rev.now }
+    ensures { out.new ≡ out.old ++ ds.names_of (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        arg_names(&rev[k - 1], out);
+        names_from(rev, k - 1, out);
+    }
+}
+
+/// Whether a name is in a list (`ds.mem`).
+fn mem(x: &[u8], ys: &[Vec<u8>]) -> bool
+    ensures { result ≡ ds.mem x.now ys.now }
+{
+    for y in ys {
+        if same(x, y) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a list has a name twice (`ds.has_dup`).
+fn has_dup(xs: &[Vec<u8>]) -> bool
+    ensures { result ≡ ds.has_dup xs.now }
+{
+    if xs.len() == 0 {
+        return false;
+    }
+    let (h, t) = xs.split_at(1);
+    mem(&h[0], t) | has_dup(t)
 }
 
 /// The first statement of a program, desugared: for tests and the drivers. `bad` if the source

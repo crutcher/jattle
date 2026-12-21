@@ -662,12 +662,14 @@ def gen_m5_run_program(c):
 
     def call_args():
         # Positional arguments; now and then keyword ones too (#379), inline (bare or in parentheses) or
-        # after a `;` (a bare name there is `name = name`), their names distinct, as Julia requires.
+        # after a `;` (a bare name there is `name = name`), their names distinct but now and then
+        # (Julia's syntax error, #397).
         args = [argument(c.draw(2)) for _ in range(c.draw(2))]
         if c.draw(3) != 0:
             return b", ".join(args)
         kw_names = [b"x", b"y", b"i", b"zz"]
-        take = lambda: kw_names.pop(c.draw(len(kw_names) - 1))
+        repeat = c.draw(7) == 0
+        take = lambda: kw_names[c.draw(len(kw_names) - 1)] if repeat else kw_names.pop(c.draw(len(kw_names) - 1))
         for _ in range(c.draw(2)):
             kw = take() + b" = " + expr(c.draw(2))
             args.insert(c.draw(len(args)), b"(" + kw + b")" if c.draw(2) == 0 else kw)
