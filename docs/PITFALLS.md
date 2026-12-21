@@ -29,6 +29,11 @@ belongs to.
 
 ## Proofs and tactics
 
+- **`extend_from_slice` gives `Appends`, not `++`.** In a hand proof, turn it into an equation with
+  `equal_appends` (`Rattle.core.specs.Lemmas.Traits.Clone`) in a typed `let`: `let e : new ≡ old ++
+  bytes "x" = equal_appends known.extend_from_slice.ensures.value in`. A byte string (`b"x"`) unifies
+  with `bytes "x"`; an array literal (`&[226, 139, 174]`) doesn't, so push its bytes one at a time
+  where a proof has to name them (#533).
 - **A proof checks the code against the spec, not the spec against Julia.** BigFloat's parser was
   proved equal to a spec that stripped U+2028 and U+2029, which Julia's `isspace` keeps (they are
   Zl and Zp, not Zs); only the comparison with Julia found it. Write a spec's edge cases into

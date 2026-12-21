@@ -21,7 +21,7 @@ no value, only a span (reading literals is #69, #70).
 |---|---|
 | `bytes` | Classes of ASCII bytes: digits, identifier bytes, space, line breaks. |
 | `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Jattle's kinds keep their names, and `syntax_matchers::julia` projects them. |
-| `utf8` | Characters decoded from UTF-8 as Julia decodes them: `Decoded`, `decode`, `valid_text`; `char_width` and `text_width`, Julia's `textwidth` (#533). |
+| `utf8` | Characters decoded from UTF-8 as Julia decodes them: `Decoded`, `decode`, `valid_text`; `char_width` and `text_width`, Julia's `textwidth`; `char_count`, Julia's `length`; `is_space_char`, Base's `isspace` (#533). |
 | `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
 | `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words. |
 | `numbers` | Numeric literals, and the errors around them. |
@@ -38,7 +38,7 @@ Each function's contract is that it returns what its namesake in the spec return
 | File | What it defines |
 |---|---|
 | [`Bytes.antt`](specs/Bytes.antt) | The ASCII byte classes. |
-| [`Utf8.antt`](specs/Utf8.antt) | `decode` and `valid_text`: Julia's `read(::IO, Char)`. An overlong form or a surrogate is one invalid character of all its bytes. `all_from`, a property of every character. `char_width` and `text_width`: Julia's `textwidth`, from the generated `zero_width` and `wide` classes; an encoded surrogate takes no column, another invalid character one. |
+| [`Utf8.antt`](specs/Utf8.antt) | `decode` and `valid_text`: Julia's `read(::IO, Char)`. An overlong form or a surrogate is one invalid character of all its bytes. `all_from`, a property of every character; `sum_chars` and `concat_chars`, a sum and a concatenation over the characters, with their step lemmas (`sum_chars-step`, `concat_chars-step`). `char_width` and `text_width`: Julia's `textwidth`, from the generated `zero_width` and `wide` classes; an encoded surrogate takes no column, another invalid character one. |
 | [`Unicode.antt`](specs/Unicode.antt) | The classes outside ASCII, as range tables. **Generated.** |
 | [`Kinds.antt`](specs/Kinds.antt) | `code`: each kind's place in `enum Kind`. **Generated.** |
 | [`Lex.antt`](specs/Lex.antt) | `lex`: the tokens of a source text. The spec of the crate. |

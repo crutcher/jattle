@@ -47,6 +47,7 @@ tables = [
     ("print", "Printable characters, as Julia's `isprint`, which `repr` uses", isprint),
     ("zero_width", "Characters of no width, as Julia's `textwidth` (a syntax error's marker line, #533)", c -> textwidth(c) == 0),
     ("wide", "Characters two columns wide, as Julia's `textwidth` (#533)", c -> textwidth(c) == 2),
+    ("isspace", "Whitespace, as Base's `isspace` (#533)", isspace),
 ]
 
 const_name(name) = uppercase(name)

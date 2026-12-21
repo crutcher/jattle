@@ -1018,11 +1018,23 @@ def gen_name_text(c):
     return int.from_bytes("".join(map(chr, out)).encode("utf-8"), "big")
 
 
+def gen_report_text(c):
+    """Text for a syntax error's report (#533): lines with errors, tabs and wide or combining characters
+    before them, brackets left open over several lines, and errors at the end of the text."""
+    pieces = [b"\n", b"\t", b" ", b"x", b"y = ", b"1 2", b"(", b")", b"[", b"]", b"f(a,", b"\n  b c)", b"begin\n", b"end",
+              "一二 = ".encode(), "é".encode(), "é".encode(), "β = ".encode(), b"@@", b"\"s", b"'", b"1 +", b"=", b";;", b"\\",
+              b"\xff", b"\r\n", b"#c\n", b"if x", b"a.b.", b"::", "😀".encode(), b"\x01", b"  ", b"(1,\n2,\n3,\n4,\n5 6)"]
+    out = bytearray()
+    for _ in range(1 + c.draw(11)):
+        out += pieces[c.draw(len(pieces) - 1)]
+    return int.from_bytes(bytes(out), "big")
+
+
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1077,6 +1089,14 @@ CRATES = {
         "ops": {
             "expr": ["m5prog"],
             "symbol": ["nametext"],
+        },
+    },
+    "cli": {
+        "driver": "//crates/cli/driver:cli_driver_unproved",
+        "binary": "bazel-bin/crates/cli/driver/cli_driver_unproved",
+        "ops": {
+            "showerror": ["reporttext"],
+            "showerrorany": ["source"],
         },
     },
     "lower": {
