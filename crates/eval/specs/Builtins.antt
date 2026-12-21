@@ -11,7 +11,7 @@ from native.List use length, get_elem?
 from Prim.Native.Nat use ◌-◌, ◌+◌
 from text.TextBytes use bytes
 from Rattle.base.specs use
-    Value, Values, tuple, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical
+    Value, Values, tuple, range, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
@@ -69,12 +69,17 @@ op_of n =
   cond (same n (bytes "getindex")) 33 (
   cond (same n (bytes "getfield")) 34 (
   cond (same n (bytes "indexed_iterate")) 35 (
-  0)))))))))))))))))))))))))))))))))))))))))))
+  cond (same n (bytes ":")) 36 (
+  cond (same n (bytes "first")) 37 (
+  cond (same n (bytes "last")) 38 (
+  cond (same n (bytes "iterate")) 39 (
+  0)))))))))))))))))))))))))))))))))))))))))))))))
 
 -- Operations 1 to 14 compute (`+ - * ÷ % mod fld cld & | ⊻ << >> >>>`), 15 to 22 compare
 -- (`== != < <= > >= === !==`), 23 is `!`, 24 `~`, 25 `println`, 26 `print`, 27 `/`, and 28 to 30 convert
 -- (`Float64`, `Int64`, `Bool`); 31 is `tuple` (as `Core.tuple`), 32 `length`, 33 `getindex`, 34 `getfield`
--- (as `Core.getfield`) and 35 `indexed_iterate`, which destructuring calls (#378).
+-- (as `Core.getfield`) and 35 `indexed_iterate`, which destructuring calls (#378); 36 is `:`, 37 `first`,
+-- 38 `last` and 39 `iterate` (#338).
 
 -- A number as an Int64 word: a `Bool` is 0 or 1, as Julia promotes it.
 abbrev pub as_int : Value → Option ℕ
@@ -104,10 +109,12 @@ number_equal a b = cond (is_float a || is_float b)
     | none ↦ identical a b
   ])
 
--- `==`: tuples of as many elements, each `==`; anything else as `number_equal`.
+-- `==`: tuples of as many elements, each `==`; ranges both empty, or of the same ends; anything else
+-- as `number_equal`.
 abbrev mutual
   pub equal : Value → Value → Bool
   equal (tuple xs) (tuple ys) = equal_all xs ys
+  equal (range a b) (range c d) = (i.less b a && i.less d c) || (eqb a c && eqb b d)
   equal a b = number_equal a b
   pub equal_all : Values → Values → Bool
   equal_all vnil vnil = true
@@ -284,6 +291,7 @@ abbrev mutual
   print_value nothing = p.print_nothing
   print_value (float x) = p.print_float (to_bits x)
   print_value (tuple xs) = 40 ∷ elems xs ++ close xs
+  print_value (range a z) = p.print_int a ++ (58 ∷ p.print_int z)
   pub elems : Values → List ℕ
   elems vnil = []
   elems (vcons x xs) = print_value x ++ more xs
@@ -295,10 +303,16 @@ abbrev pub print_all : List Value → List ℕ
 print_all [] = []
 print_all (v ∷ vs) = print_value v ++ print_all vs
 
--- `length`: a tuple's elements; a number is one; anything else, or another arity, a `MethodError`.
+-- A range's length, as a word: `last - first + 1`, which wraps for the whole of `Int64`, as Julia's does.
+abbrev pub range_length : ℕ → ℕ → ℕ
+range_length a z = i.add (i.sub z a) 1
+
+-- `length`: a tuple's elements; a range's; a number is one; anything else, or another arity, a
+-- `MethodError`.
 abbrev pub length_of : List ℕ → List Value → Outcome
 length_of name (v ∷ []) = elim v [
   | tuple xs ↦ ok (int (length (to_list xs)))
+  | range a z ↦ ok (int (range_length a z))
   | nothing ↦ thrown (method_error name)
   | other ↦ ok (int 1)
 ]
@@ -312,8 +326,8 @@ element xs k = cond (eqb k 0) (thrown bounds_error)
 -- `getindex(v, i)`: `i` an `Int64` or a `Bool` (as 1 or 0) is a position from 1; a negative `Int64`
 -- is a word past any tuple. A tuple's element there; a number is its own one element; `nothing`, or
 -- another index, a `MethodError`. A float index isn't supported yet.
-abbrev pub index_of : List ℕ → List Value → Outcome
-index_of name (v ∷ i ∷ []) = elim (as_int i) [
+abbrev pub index_plain : List ℕ → Value → Value → Outcome
+index_plain name v i = elim (as_int i) [
   | some k ↦ elim v [
       | tuple xs ↦ element (to_list xs) k
       | nothing ↦ thrown (method_error name)
@@ -321,7 +335,53 @@ index_of name (v ∷ i ∷ []) = elim (as_int i) [
     ]
   | none ↦ cond (is_float i) (thrown unsupported) (thrown (method_error name))
 ]
+
+-- A range's element at position `k`, from 1 (#338).
+abbrev pub range_at : ℕ → ℕ → ℕ → Outcome
+range_at a z k = cond (i.less k 1 || i.less (range_length a z) k) (thrown bounds_error) (ok (int (i.add a (i.sub k 1))))
+
+-- A range takes only an `Int64` position here: Julia's `Bool` or float position into a range is an
+-- `ArgumentError` (unsupported), and a range of positions a slice, which M5 doesn't have.
+abbrev pub range_index : ℕ → ℕ → Value → Outcome
+range_index a z i = elim i [ | int k ↦ range_at a z k | other ↦ thrown unsupported ]
+
+abbrev pub index_of : List ℕ → List Value → Outcome
+index_of name (v ∷ i ∷ []) = elim v [ | range a z ↦ range_index a z i | other ↦ index_plain name other i ]
 index_of name other = thrown (method_error name)
+
+abbrev pub is_bool : Value → Bool
+is_bool (bool b) = true
+is_bool other = false
+
+-- `a:b` of `Int64`s (or a `Bool` with an `Int64`): the last made `a - 1` when it is below `a`, as
+-- Julia's `UnitRange` does. A float end makes a `StepRangeLen`, two `Bool`s a `UnitRange{Bool}`, and
+-- `a:s:b` a `StepRange`: none is supported yet.
+abbrev pub colon : List ℕ → List Value → Outcome
+colon name (a ∷ b ∷ []) = cond (is_float a || is_float b || (is_bool a && is_bool b)) (thrown unsupported) (
+  elim (as_int a) [
+    | some s ↦ elim (as_int b) [
+        | some e ↦ ok (range s (cond (i.less e s) (i.sub s 1) e))
+        | none ↦ thrown (method_error name)
+      ]
+    | none ↦ thrown (method_error name)
+  ])
+colon name (a ∷ b ∷ c ∷ []) = thrown unsupported
+colon name other = thrown (method_error name)
+
+-- `first` and `last`: a range's ends (also when empty, as Julia's are); a number is its own; a tuple's
+-- first or last element: of an empty one, `first` is an `ArgumentError` (unsupported) and `last` a
+-- `BoundsError`, as Julia 1.14 has them.
+abbrev pub end_of : Bool → List ℕ → List Value → Outcome
+end_of at_last name (v ∷ []) = elim v [
+  | range a z ↦ ok (int (cond at_last z a))
+  | tuple xs ↦ elim (get_elem? (to_list xs) (cond at_last (length (to_list xs) - 1) 0)) [
+      | some x ↦ ok x
+      | none ↦ cond at_last (thrown bounds_error) (thrown unsupported)
+    ]
+  | nothing ↦ thrown (method_error name)
+  | other ↦ ok other
+]
+end_of at_last name other = thrown (method_error name)
 
 -- `getfield(t, i)`: a tuple's element at an `Int64` position; another position is a `TypeError`.
 -- Lowering calls it only on tuples: on anything else it isn't supported yet.
@@ -336,22 +396,60 @@ field_of name other = thrown unsupported
 abbrev pub pair : Value → Value → Value
 pair a b = tuple (vcons a (vcons b vnil))
 
--- `indexed_iterate(v, i)` (`first`) or `indexed_iterate(v, i, state)`: of a tuple, its element at `i`
--- and the next position; a number iterates once, `(v, nothing)`, and has no more after; `nothing`
--- doesn't iterate. Lowering gives an `Int64` position: another isn't supported yet.
-abbrev pub iterate_at : List ℕ → Value → Value → Bool → Outcome
-iterate_at name v i first = elim v [
+-- `iterate(r)` (no state) or `iterate(r, s)` of a range: its first, and then each next, as value and
+-- state; `nothing` past the end. As Julia's, the state ends the range only at its last (#338).
+abbrev pub range_iter : ℕ → ℕ → Option Value → Outcome
+range_iter a z none = cond (i.less z a) (ok nothing) (ok (pair (int a) (int a)))
+range_iter a z (some s) = elim s [
+  | int k ↦ cond (eqb k z) (ok nothing) (ok (pair (int (i.add k 1)) (int (i.add k 1))))
+  | other ↦ thrown unsupported
+]
+
+-- `iterate(t[, k])` of a tuple: the element at `k` (1 at first) and the next position; `nothing` out of
+-- range. A position that isn't an `Int64` isn't supported yet.
+abbrev pub tuple_iter : List Value → Option Value → Outcome
+tuple_iter xs none = elim (get_elem? xs 0) [ | some x ↦ ok (pair x (int 2)) | none ↦ ok nothing ]
+tuple_iter xs (some s) = elim s [
+  | int k ↦ cond (i.less k 1) (ok nothing)
+      (elim (get_elem? xs (k - 1)) [ | some x ↦ ok (pair x (int (k + 1))) | none ↦ ok nothing ])
+  | other ↦ thrown unsupported
+]
+
+-- `iterate(v[, s])`: a range's or a tuple's; a number once, `(v, nothing)`, and no more; `nothing`
+-- doesn't iterate.
+abbrev pub iterate_v : List ℕ → Value → Option Value → Outcome
+iterate_v name v s = elim v [
+  | range a z ↦ range_iter a z s
+  | tuple xs ↦ tuple_iter (to_list xs) s
+  | nothing ↦ thrown (method_error name)
+  | other ↦ elim s [ | none ↦ ok (pair other nothing) | some x ↦ ok nothing ]
+]
+
+abbrev pub iterate_call : List ℕ → List Value → Outcome
+iterate_call name (v ∷ []) = iterate_v name v none
+iterate_call name (v ∷ s ∷ []) = iterate_v name v (some s)
+iterate_call name other = thrown (method_error name)
+
+-- `nothing` from `iterate` is the end: `indexed_iterate`'s `BoundsError`.
+abbrev pub or_bounds : Outcome → Outcome
+or_bounds (ok nothing) = thrown bounds_error
+or_bounds o = o
+
+-- `indexed_iterate(v, i[, state])`: of a tuple, its element at `i` and the next position; of anything
+-- else, `iterate(v[, state])`, its end a `BoundsError`. Lowering gives an `Int64` position: another
+-- isn't supported yet.
+abbrev pub iterate_at : List ℕ → Value → Value → Option Value → Outcome
+iterate_at name v i s = elim v [
   | tuple xs ↦ elim i [
       | int k ↦ elim (element (to_list xs) k) [ | ok x ↦ ok (pair x (int (k + 1))) | thrown y ↦ thrown y ]
       | other ↦ thrown unsupported
     ]
-  | nothing ↦ thrown (method_error name)
-  | other ↦ cond first (ok (pair other nothing)) (thrown bounds_error)
+  | other ↦ or_bounds (iterate_v name other s)
 ]
 
 abbrev pub iterate_of : List ℕ → List Value → Outcome
-iterate_of name (v ∷ i ∷ []) = iterate_at name v i true
-iterate_of name (v ∷ i ∷ s ∷ []) = iterate_at name v i false
+iterate_of name (v ∷ i ∷ []) = iterate_at name v i none
+iterate_of name (v ∷ i ∷ s ∷ []) = iterate_at name v i (some s)
 iterate_of name other = thrown (method_error name)
 
 -- A call of a builtin: its outcome.
@@ -363,7 +461,11 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 33) (index_of name vs)
   (cond (eqb (op_of name) 34) (field_of name vs)
   (cond (eqb (op_of name) 35) (iterate_of name vs)
-  (apply (op_of name) name vs)))))))
+  (cond (eqb (op_of name) 36) (colon name vs)
+  (cond (eqb (op_of name) 37) (end_of false name vs)
+  (cond (eqb (op_of name) 38) (end_of true name vs)
+  (cond (eqb (op_of name) 39) (iterate_call name vs)
+  (apply (op_of name) name vs)))))))))))
 
 -- And the bytes it prints.
 unfoldable pub printed : List ℕ → List Value → List ℕ

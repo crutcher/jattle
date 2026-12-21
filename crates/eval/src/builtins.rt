@@ -144,6 +144,18 @@ pub fn op_of(n: &[u8]) -> u64
     if same(n, b"indexed_iterate") {
         return 35;
     }
+    if same(n, b":") {
+        return 36;
+    }
+    if same(n, b"first") {
+        return 37;
+    }
+    if same(n, b"last") {
+        return 38;
+    }
+    if same(n, b"iterate") {
+        return 39;
+    }
     0
 }
 
@@ -319,6 +331,9 @@ pub fn equal(a: &Value, c: &Value) -> bool
             i += 1;
         }
         return true;
+    }
+    if let (Value::Range(x0, x1), Value::Range(y0, y1)) = (a, c) {
+        return (int64::less(*x1, *x0) & int64::less(*y1, *y0)) | ((*x0 == *y0) & (*x1 == *y1));
     }
     number_equal(a, c)
 }
@@ -596,6 +611,11 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::Bool(x) => print::print_bool(out, *x),
         Value::Nothing => print::print_nothing(out),
         Value::Float(x) => print::print_float(out, *x),
+        Value::Range(a, z) => {
+            print::print_int(out, *a);
+            out.push(58);
+            print::print_int(out, *z);
+        }
         Value::Tuple(xs) => {
             out.push(40);
             let mut i = 0;
@@ -632,6 +652,7 @@ fn length_of(name: &[u8], vs: &[Value]) -> Outcome
     }
     match &vs[0] {
         Value::Tuple(xs) => Outcome::Ok(Value::Int(xs.len() as u64)),
+        Value::Range(a, z) => Outcome::Ok(Value::Int(range_length(*a, *z))),
         Value::Nothing => method_error(name),
         _ => Outcome::Ok(Value::Int(1)),
     }
@@ -655,13 +676,51 @@ fn index_of(name: &[u8], vs: &[Value]) -> Outcome
     if vs.len() != 2 {
         return method_error(name);
     }
-    let k = match as_int(&vs[1]) {
+    match &vs[0] {
+        Value::Range(a, z) => range_index(*a, *z, &vs[1]),
+        v => index_plain(name, v, &vs[1]),
+    }
+}
+
+/// A range's length, as a word (`b.range_length`).
+fn range_length(a: u64, z: u64) -> u64
+    ensures { result ≡ b.range_length a z }
+{
+    int64::add(int64::sub(z, a), 1)
+}
+
+/// A range's element at position `k` (`b.range_at`).
+fn range_at(a: u64, z: u64, k: u64) -> Outcome
+    ensures { result ≡ b.range_at a z k }
+{
+    if int64::less(k, 1) | int64::less(range_length(a, z), k) {
+        Outcome::Thrown(Exception::BoundsError)
+    } else {
+        Outcome::Ok(Value::Int(int64::add(a, int64::sub(k, 1))))
+    }
+}
+
+/// A range indexed (`b.range_index`).
+fn range_index(a: u64, z: u64, i: &Value) -> Outcome
+    ensures { result ≡ b.range_index a z i.now }
+{
+    match i {
+        Value::Int(k) => range_at(a, z, *k),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `getindex` of anything but a range (`b.index_plain`).
+fn index_plain(name: &[u8], v: &Value, i: &Value) -> Outcome
+    ensures { result ≡ b.index_plain name.now v.now i.now }
+{
+    let k = match as_int(i) {
         Some(k) => k,
         None => {
-            return if is_float(&vs[1]) { Outcome::Thrown(Exception::Unsupported) } else { method_error(name) };
+            return if is_float(i) { Outcome::Thrown(Exception::Unsupported) } else { method_error(name) };
         }
     };
-    match &vs[0] {
+    match v {
         Value::Tuple(xs) => element(xs, k),
         Value::Nothing => method_error(name),
         v => {
@@ -671,6 +730,61 @@ fn index_of(name: &[u8], vs: &[Value]) -> Outcome
                 Outcome::Thrown(Exception::BoundsError)
             }
         }
+    }
+}
+
+/// Whether a value is a `Bool` (`b.is_bool`).
+fn is_bool(a: &Value) -> bool
+    ensures { result ≡ b.is_bool a.now }
+{
+    match a {
+        Value::Bool(_) => true,
+        _ => false,
+    }
+}
+
+/// `a:b` (`b.colon`).
+fn colon(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.colon name.now vs.now }
+{
+    if vs.len() == 3 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    if vs.len() != 2 {
+        return method_error(name);
+    }
+    let a = &vs[0];
+    let c = &vs[1];
+    if is_float(a) | is_float(c) | (is_bool(a) & is_bool(c)) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match as_int(a) {
+        Some(s) => match as_int(c) {
+            Some(e) => Outcome::Ok(Value::Range(s, if int64::less(e, s) { int64::sub(s, 1) } else { e })),
+            None => method_error(name),
+        },
+        None => method_error(name),
+    }
+}
+
+/// `first` or (`at_last`) `last` (`b.end_of`).
+fn end_of(at_last: bool, name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.end_of at_last name.now vs.now }
+{
+    if vs.len() != 1 {
+        return method_error(name);
+    }
+    match &vs[0] {
+        Value::Range(a, z) => Outcome::Ok(Value::Int(if at_last { *z } else { *a })),
+        Value::Tuple(xs) => {
+            let n = xs.len();
+            if n == 0 {
+                return if at_last { Outcome::Thrown(Exception::BoundsError) } else { Outcome::Thrown(Exception::Unsupported) };
+            }
+            Outcome::Ok(xs[if at_last { n - 1 } else { 0 }].clone())
+        }
+        Value::Nothing => method_error(name),
+        other => Outcome::Ok(other.clone()),
     }
 }
 
@@ -701,8 +815,8 @@ fn pair(a: Value, c: Value) -> Value
 }
 
 /// `indexed_iterate` with or without a state (`b.iterate_at`).
-fn iterate_at(name: &[u8], v: &Value, i: &Value, first: bool) -> Outcome
-    ensures { result ≡ b.iterate_at name.now v.now i.now first }
+fn iterate_at(name: &[u8], v: &Value, i: &Value, s: Option<Value>) -> Outcome
+    ensures { result ≡ b.iterate_at name.now v.now i.now s }
 {
     match v {
         Value::Tuple(xs) => match i {
@@ -712,15 +826,93 @@ fn iterate_at(name: &[u8], v: &Value, i: &Value, first: bool) -> Outcome
             },
             _ => Outcome::Thrown(Exception::Unsupported),
         },
-        Value::Nothing => method_error(name),
-        other => {
-            if first {
-                Outcome::Ok(pair(other.clone(), Value::Nothing))
+        other => or_bounds(iterate_v(name, other, s)),
+    }
+}
+
+/// `nothing` from `iterate` as `BoundsError` (`b.or_bounds`).
+fn or_bounds(o: Outcome) -> Outcome
+    ensures { result ≡ b.or_bounds o }
+{
+    match o {
+        Outcome::Ok(Value::Nothing) => Outcome::Thrown(Exception::BoundsError),
+        other => other,
+    }
+}
+
+/// A range's `iterate` (`b.range_iter`).
+fn range_iter(a: u64, z: u64, s: Option<Value>) -> Outcome
+    ensures { result ≡ b.range_iter a z s }
+{
+    match s {
+        None => {
+            if int64::less(z, a) {
+                Outcome::Ok(Value::Nothing)
             } else {
-                Outcome::Thrown(Exception::BoundsError)
+                Outcome::Ok(pair(Value::Int(a), Value::Int(a)))
             }
         }
+        Some(Value::Int(k)) => {
+            if k == z {
+                Outcome::Ok(Value::Nothing)
+            } else {
+                let next = int64::add(k, 1);
+                Outcome::Ok(pair(Value::Int(next), Value::Int(next)))
+            }
+        }
+        Some(_) => Outcome::Thrown(Exception::Unsupported),
     }
+}
+
+/// A tuple's `iterate` (`b.tuple_iter`).
+fn tuple_iter(xs: &[Value], s: Option<Value>) -> Outcome
+    ensures { result ≡ b.tuple_iter xs.now s }
+{
+    match s {
+        None => {
+            if xs.len() == 0 {
+                Outcome::Ok(Value::Nothing)
+            } else {
+                Outcome::Ok(pair(xs[0].clone(), Value::Int(2)))
+            }
+        }
+        Some(Value::Int(k)) => {
+            if int64::less(k, 1) | (k > xs.len() as u64) {
+                Outcome::Ok(Value::Nothing)
+            } else {
+                Outcome::Ok(pair(xs[(k - 1) as usize].clone(), Value::Int(k + 1)))
+            }
+        }
+        Some(_) => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `iterate(v[, s])` (`b.iterate_v`).
+fn iterate_v(name: &[u8], v: &Value, s: Option<Value>) -> Outcome
+    ensures { result ≡ b.iterate_v name.now v.now s }
+{
+    match v {
+        Value::Range(a, z) => range_iter(*a, *z, s),
+        Value::Tuple(xs) => tuple_iter(xs, s),
+        Value::Nothing => method_error(name),
+        other => match s {
+            None => Outcome::Ok(pair(other.clone(), Value::Nothing)),
+            Some(_) => Outcome::Ok(Value::Nothing),
+        },
+    }
+}
+
+/// `iterate` (`b.iterate_call`).
+fn iterate_call(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.iterate_call name.now vs.now }
+{
+    if vs.len() == 1 {
+        return iterate_v(name, &vs[0], None);
+    }
+    if vs.len() == 2 {
+        return iterate_v(name, &vs[0], Some(vs[1].clone()));
+    }
+    method_error(name)
 }
 
 /// `indexed_iterate` (`b.iterate_of`).
@@ -728,10 +920,10 @@ fn iterate_of(name: &[u8], vs: &[Value]) -> Outcome
     ensures { result ≡ b.iterate_of name.now vs.now }
 {
     if vs.len() == 2 {
-        return iterate_at(name, &vs[0], &vs[1], true);
+        return iterate_at(name, &vs[0], &vs[1], None);
     }
     if vs.len() == 3 {
-        return iterate_at(name, &vs[0], &vs[1], false);
+        return iterate_at(name, &vs[0], &vs[1], Some(vs[2].clone()));
     }
     method_error(name)
 }
@@ -766,6 +958,18 @@ pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     }
     if o == 35 {
         return iterate_of(name, vs);
+    }
+    if o == 36 {
+        return colon(name, vs);
+    }
+    if o == 37 {
+        return end_of(false, name, vs);
+    }
+    if o == 38 {
+        return end_of(true, name, vs);
+    }
+    if o == 39 {
+        return iterate_call(name, vs);
     }
     apply(o, name, vs)
 }
