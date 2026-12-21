@@ -144,6 +144,7 @@ expect_that!(&mut recorder, tokens, each(field(TokenKind, ne(Kind::Error))));
 | `showing` | `shown` and `quoted`. |
 | `list` | Internal: the list of matchers that `all_of!` and the container matchers hold. |
 | `seq` | Internal mechanics, but public: `Seq`, the elements of a container as a slice. |
+| `testing` | For testing a matcher's text: `describes`, `explains`, `failure_at` (#178). |
 | (re-exported) | `Show` and `push_quoted` come from the [`show`](../show) crate, so a type's own crate can implement `Show` (Rattle enforces the orphan rule). `Text` comes from there too, through `testkit`. |
 | `run` | Internal: what the three checks and `note!` call, and the one function that writes a failure. |
 
@@ -185,7 +186,7 @@ impl Matcher<u64> for Even {
 - **The first argument of `verify_that!` and `expect_that!` is a `&mut`.** Write `expect_that!(&mut recorder, ..)` for a recorder of the test's own, and `verify_that!(why, ..)` where `why` is already a `&mut Text`.
 - **A test that prints needs `requires io { [] ≡ io.old }` and `always io { ⊤ }`,** and in a `#![total]` crate, `#[partial]`. A helper that prints needs only `always io { ⊤ }`, so that it can be called after other IO.
 - **`assert!` in a test of a confined crate prints nothing** when it fails. Prefer `expect_that!`, which shows both sides.
-- **A matcher's text has no contract.** Test it, as `src/tests.rt` does.
+- **A matcher's text has no contract.** Test it, as `src/tests.rt` does, with `testing`'s helpers: `describes(m, positive)` and `explains(m, actual)` give its text, and `failure_at(file, line)` the start of a failure's, for a line taken by `let line = line!();` on the check's line (#178).
 - **A failure's text has the check's line.** A test of that text takes the line with `let line = line!();` on the same line as the check.
 - **`eq(x)` needs `PartialEq` and `Show` on the value's type.** Implement both in the type's own crate, as `Nat` and `BigInt` do; `Show` is in the `show` crate so that any crate can. For a type with only an equality method of its own, write a small matcher.
 - **`check`'s generators aren't total,** so in a `#![total]` crate a property's `holds` is `#[partial]`.
