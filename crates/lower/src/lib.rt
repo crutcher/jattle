@@ -9,7 +9,7 @@ pub mod reval;
 pub mod run;
 pub mod scopes;
 
-use ast::{spine, Expr, Lit};
+use ast::{spine, Expr, Lit, Span};
 use core::marker::Model;
 use lexer::scan::same;
 use lexer::token::Kind as TokenKind;
@@ -45,7 +45,7 @@ pub enum Core {
     Named(Vec<u8>),
     Kw,
     App(Box<(Core, Core)>),
-    Assign(Vec<u8>, Box<Core>),
+    Assign(Vec<u8>, Span, Box<Core>),
     DeclLocal(Vec<u8>),
     DeclGlobal(Vec<u8>),
     Scope(Kind, Box<Core>),
@@ -62,7 +62,7 @@ pub enum Core {
     Invalid,
     Seq(Box<(Core, Core)>),
     /// `a, (b, c) = v`: the pattern, then the value (#378).
-    Destructure(Box<(Core, Core)>),
+    Destructure(Box<(Core, Core)>, Span),
     Bad,
 }
 
@@ -87,7 +87,7 @@ impl Model for Core {
     ghost KwRepeat = { ds.kw_repeat };
     ghost Invalid = { ds.invalid };
     ghost Seq = { λ pair. ds.seq pair.0 pair.1 };
-    ghost Destructure = { λ pair. ds.destructure pair.0 pair.1 };
+    ghost Destructure = { λ pair sp. ds.destructure pair.0 sp pair.1 };
     ghost Bad = { ds.bad };
 }
 
@@ -144,9 +144,9 @@ fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
         Expr::Sym(t) => {
             if rev.len() == 0 { Core::Ref(t) } else { Core::Bad }
         }
-        Expr::Head(hd, _) => by_head(n, hd, rev),
+        Expr::Head(hd, sp) => by_head(n, hd, sp, rev),
         Expr::Kw => kw_of(n, rev),
-        Expr::Named(t) => named_of(n, t, rev),
+        Expr::Named(t, sp) => named_of(n, t, sp, rev),
         Expr::App(_) => Core::Bad,
     }
 }
@@ -164,8 +164,8 @@ fn kw_of(n: u64, rev: Vec<Expr>) -> Core
 }
 
 /// `x op= r` as `x = x op r`.
-fn named_of(n: u64, t: Vec<u8>, rev: Vec<Expr>) -> Core
-    ensures { result ≡ ds.shape (ds.dsg n) (a.named t) (reverse rev) }
+fn named_of(n: u64, t: Vec<u8>, sp: Span, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.shape (ds.dsg n) (a.named t sp) (reverse rev) }
 {
     let mut rest = rev;
     if rest.len() != 2 {
@@ -177,7 +177,7 @@ fn named_of(n: u64, t: Vec<u8>, rev: Vec<Expr>) -> Core
                 let mut op = t;
                 op.pop();
                 let call = app(app(app(Core::Head(Head::Call), Core::Ref(op)), Core::Ref(x.clone())), dsg(n, r));
-                Core::Assign(x, Box::new(call))
+                Core::Assign(x, sp, Box::new(call))
             }
             None => Core::Bad,
         },
@@ -187,15 +187,15 @@ fn named_of(n: u64, t: Vec<u8>, rev: Vec<Expr>) -> Core
 }
 
 /// `x = v`, or a destructuring (`ds.eq_of`).
-fn eq_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
-    ensures { result ≡ ds.eq_of (ds.dsg n) hd (reverse rev) }
+fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.eq_of (ds.dsg n) hd sp (reverse rev) }
 {
     let mut rest = rev;
     if rest.len() == 2 {
         if is_sym(&rest[1]) {
             match rest.pop() {
                 Some(Expr::Sym(x)) => match rest.pop() {
-                    Some(v) => return Core::Assign(x, Box::new(dsg(n, v))),
+                    Some(v) => return Core::Assign(x, sp, Box::new(dsg(n, v))),
                     None => return Core::Bad,
                 },
                 Some(_) => return Core::Bad,
@@ -208,7 +208,7 @@ fn eq_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
                     let p = dsg(n, l);
                     let value = dsg(n, v);
                     if pat(&p) {
-                        return Core::Destructure(Box::new((p, value)));
+                        return Core::Destructure(Box::new((p, value)), sp);
                     }
                     return app(app(Core::Head(hd), p), value);
                 }
@@ -306,11 +306,11 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                 Expr::App(q) => {
                     let (h, lhs) = *q;
                     match h {
-                        Expr::Head(hd, _) => match lhs {
+                        Expr::Head(hd, sp) => match lhs {
                             Expr::Sym(x) => {
                                 if same_head(hd, Head::Token(TokenKind::Eq)) {
                                     let value = dsg(n, v);
-                                    Core::Seq(Box::new((decl(global, x.clone()), Core::Assign(x, Box::new(value)))))
+                                    Core::Seq(Box::new((decl(global, x.clone()), Core::Assign(x, sp, Box::new(value)))))
                                 } else {
                                     Core::Bad
                                 }
@@ -321,19 +321,19 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                                 if same_head(hd, Head::Token(TokenKind::Eq)) & pat(&p) {
                                     let names = pnames(&p);
                                     let value = dsg(n, v);
-                                    Core::Seq(Box::new((decl_all(global, names), Core::Destructure(Box::new((p, value))))))
+                                    Core::Seq(Box::new((decl_all(global, names), Core::Destructure(Box::new((p, value)), sp))))
                                 } else {
                                     Core::Bad
                                 }
                             }
                         },
                         // `global x += v`: the declaration, then the compound assignment.
-                        Expr::Named(t) => match lhs {
+                        Expr::Named(t, sp) => match lhs {
                             Expr::Sym(x) => {
                                 let mut rev: Vec<Expr> = Vec::new();
                                 rev.push(v);
                                 rev.push(Expr::Sym(x.clone()));
-                                Core::Seq(Box::new((decl(global, x), named_of(n, t, rev))))
+                                Core::Seq(Box::new((decl(global, x), named_of(n, t, sp, rev))))
                             }
                             _ => Core::Bad,
                         },
@@ -545,6 +545,22 @@ fn spec_names(n: u64, sp: &Expr) -> Vec<Vec<u8>>
     }
 }
 
+/// A spec's span: its `=` node's (`ds.spec_span`).
+fn spec_span(sp: &Expr) -> Span
+    ensures { result ≡ ds.spec_span sp.now }
+{
+    match sp {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_, s) => *s,
+                _ => Span { start: 0, stop: 0 },
+            },
+            _ => Span { start: 0, stop: 0 },
+        },
+        _ => Span { start: 0, stop: 0 },
+    }
+}
+
 /// A spec's variable taking the element (`ds.takes_of`).
 fn takes_of(n: u64, sp: &Expr, rest: Core) -> Core
     ensures { result ≡ ds.takes_of (ds.dsg n) sp.now rest }
@@ -556,7 +572,7 @@ fn takes_of(n: u64, sp: &Expr, rest: Core) -> Core
     match spec_pat(n, sp) {
         Some(p) => {
             let names = pnames(&p);
-            let destructure = Core::Destructure(Box::new((p, Core::TheElem)));
+            let destructure = Core::Destructure(Box::new((p, Core::TheElem)), spec_span(sp));
             Core::Seq(Box::new((decl_all(false, names), Core::Seq(Box::new((destructure, rest))))))
         }
         None => takes(x, rest),
@@ -693,11 +709,11 @@ fn let_of(n: u64, rev: Vec<Expr>) -> Core
 }
 
 /// A head over its arguments (`ds.by_head`).
-fn by_head(n: u64, hd: Head, rev: Vec<Expr>) -> Core
-    ensures { result ≡ ds.by_head (ds.dsg n) hd (reverse rev) }
+fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.by_head (ds.dsg n) hd sp (reverse rev) }
 {
     if same_head(hd, Head::Token(TokenKind::Eq)) {
-        return eq_of(n, hd, rev);
+        return eq_of(n, hd, sp, rev);
     }
     if same_head(hd, Head::Token(TokenKind::KwLocal)) {
         return decls(n, false, rev);
@@ -809,7 +825,7 @@ fn names_from(rev: &[Expr], k: usize, out: &mut Vec<Vec<u8>>)
 }
 
 /// Whether a name is in a list (`ds.mem`).
-fn mem(x: &[u8], ys: &[Vec<u8>]) -> bool
+pub(crate) fn mem(x: &[u8], ys: &[Vec<u8>]) -> bool
     ensures { result ≡ ds.mem x.now ys.now }
 {
     for y in ys {

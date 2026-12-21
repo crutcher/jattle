@@ -20,12 +20,12 @@ from Rattle.lexer.specs.Lex use same
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from Rattle.ast.specs use Lit
+from Rattle.ast.specs use Lit, Span
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
-    destructure, pnames, next_outer, the_elem, kw_repeat, invalid
+    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem
 
 -- ---- Names (compared by `lexer`'s `same`)
 
@@ -50,12 +50,12 @@ join a b = record { assigned = a.assigned ++ b.assigned; decls = a.decls ++ b.de
 
 abbrev pub direct : Core → Direct
 direct (c_app f a) = join (direct f) (direct a)
-direct (assign x v) = join (record { assigned = x ∷ []; decls = [] }) (direct v)
+direct (assign x sp v) = join (record { assigned = x ∷ []; decls = [] }) (direct v)
 direct (decl_local x) = record { assigned = []; decls = (x, false) ∷ [] }
 direct (decl_global x) = record { assigned = []; decls = (x, true) ∷ [] }
 direct (next_elem x) = record { assigned = x ∷ []; decls = [] }
 direct (c_seq a b) = join (direct a) (direct b)
-direct (destructure p v) = join (record { assigned = pnames p; decls = [] }) (direct v)
+direct (destructure p sp v) = join (record { assigned = pnames p; decls = [] }) (direct v)
 direct (let_in k x v body) = direct v
 direct (loop_for l it body) = join (direct it) (direct body)
 direct other = none_direct
@@ -154,7 +154,7 @@ pub data Error : Type 0 where
 -- name each), and the first error.
 pub record State : Type 0 where
   pub names : List (List ℕ)
-  pub warns : List (List ℕ)
+  pub warns : List (List ℕ × Option Span)
   pub err : Option Error
 
 abbrev pub fail : State → Error → State
@@ -166,8 +166,8 @@ fail st e = elim st.err [
 abbrev pub fresh : State → List ℕ → State
 fresh st x = record { names = st.names ++ (x ∷ []); warns = st.warns; err = st.err }
 
-abbrev pub warn : State → List ℕ → State
-warn st x = record { names = st.names; warns = st.warns ++ (x ∷ []); err = st.err }
+abbrev pub warn : State → List ℕ → Option Span → State
+warn st x at = record { names = st.names; warns = st.warns ++ ((x, at) ∷ []); err = st.err }
 
 -- A block being opened: its frame's bindings so far, its new locals' ids, and the state.
 pub record Opening : Type 0 where
@@ -189,26 +189,42 @@ open_decls ((x, g) ∷ rest) o = open_decls rest (elim (in_frame o.binds x) [
       (record { binds = o.binds ++ ((x, local (length o.st.names)) ∷ []); ids = o.ids ++ (length o.st.names ∷ []); st = fresh o.st x })
 ])
 
+-- Where a name is first assigned in a block, in source order and in its nested blocks too, as Julia's
+-- warning reports (#360): the span of the `=` (or a destructuring's).
+abbrev pub first_of : Option Span → Option Span → Option Span
+first_of (some a) b = some a
+first_of none b = b
+
+abbrev pub first_assign : List ℕ → Core → Option Span
+first_assign x (c_app f a) = first_of (first_assign x f) (first_assign x a)
+first_assign x (assign y sp v) = cond (same x y) (some sp) (first_assign x v)
+first_assign x (destructure p sp v) = cond (mem x (pnames p)) (some sp) (first_assign x v)
+first_assign x (c_seq a b) = first_of (first_assign x a) (first_assign x b)
+first_assign x (scope k c) = first_assign x c
+first_assign x (let_in k y v body) = first_of (first_assign x v) (first_assign x body)
+first_assign x (loop_for l it body) = first_of (first_assign x it) (first_assign x body)
+first_assign x other = none
+
 -- A new local for an assigned name, which warns when `ambiguous`.
-abbrev pub new_local : Bool → List ℕ → Opening → Opening
-new_local ambiguous a o =
-  let st = cond ambiguous (warn o.st a) o.st in
+abbrev pub new_local : Bool → List ℕ → Option Span → Opening → Opening
+new_local ambiguous a at o =
+  let st = cond ambiguous (warn o.st a at) o.st in
   record { binds = o.binds ++ ((a, local (length o.st.names)) ∷ []); ids = o.ids ++ (length o.st.names ∷ []); st = fresh st a }
 
 -- Each name the block only assigns: at the top a global; below, an existing local stays, a global
 -- declared below the top scope stays, and otherwise a new local, ambiguous in a permeable block when a
 -- global of that name exists (one of `known`, or one of the top scope).
-abbrev pub open_assigned : List (List ℕ) → List Frame → Bool → Bool → List (List ℕ) → Opening → Opening
-open_assigned known env top permeable [] o = o
-open_assigned known env top permeable (a ∷ rest) o = open_assigned known env top permeable rest (elim (in_frame o.binds a) [
+abbrev pub open_assigned : List (List ℕ) → List Frame → Bool → Bool → Core → List (List ℕ) → Opening → Opening
+open_assigned known env top permeable body [] o = o
+open_assigned known env top permeable body (a ∷ rest) o = open_assigned known env top permeable body rest (elim (in_frame o.binds a) [
   | some b ↦ o
   | none ↦ cond top (record { binds = o.binds ++ ((a, implicit) ∷ []); ids = o.ids; st = o.st })
       (elim (lookup env a) [
-        | none ↦ new_local (permeable && has known a) a o
+        | none ↦ new_local (permeable && has known a) a (first_assign a body) o
         | some b ↦ elim b [
             | local k ↦ o
-            | declared ↦ cond (top_global env a) (new_local permeable a o) o
-            | implicit ↦ cond (top_global env a) (new_local permeable a o) o
+            | declared ↦ cond (top_global env a) (new_local permeable a (first_assign a body) o) o
+            | implicit ↦ cond (top_global env a) (new_local permeable a (first_assign a body) o) o
           ]
       ])
 ])
@@ -220,10 +236,10 @@ abbrev pub def_decl : Option (List ℕ) → List (List ℕ × Bool)
 def_decl (some x) = (x, false) ∷ []
 def_decl none = []
 
-abbrev pub open_block : List (List ℕ) → List Frame → Bool → Bool → Option (List ℕ) → Direct → State → Frame × List ℕ × State
-open_block known env top permeable def d st =
+abbrev pub open_block : List (List ℕ) → List Frame → Bool → Bool → Option (List ℕ) → Direct → Core → State → Frame × List ℕ × State
+open_block known env top permeable def d body st =
   let o1 = open_decls d.decls (open_decls (def_decl def) (record { binds = []; ids = []; st = st })) in
-  let o2 = open_assigned known env top permeable d.assigned o1 in
+  let o2 = open_assigned known env top permeable body d.assigned o1 in
   (record { top = top; binds = o2.binds }, o2.ids, o2.st)
 
 -- ---- Resolving
@@ -256,7 +272,7 @@ short p v = elim (tuple_count v) [
 -- The `for outer` names directly in a block (not in a block within it), in order.
 abbrev pub outers : Core → List (List ℕ)
 outers (c_app f a) = outers f ++ outers a
-outers (assign x v) = outers v
+outers (assign x sp v) = outers v
 outers (c_seq a b) = outers a ++ outers b
 outers (let_in k x v body) = outers v
 outers (loop_for l it body) = outers it ++ outers body
@@ -288,24 +304,24 @@ or_else none b = b
 
 abbrev pub jl_first : Core → Option Error
 jl_first (c_app f a) = or_else (jl_first f) (jl_first a)
-jl_first (assign x v) = jl_first v
+jl_first (assign x sp v) = jl_first v
 jl_first (scope k b) = jl_first b
 jl_first (let_in k x v b) = or_else (jl_first v) (jl_first b)
 jl_first (loop_for l it b) = or_else (jl_first it) (jl_first b)
 jl_first (c_seq a b) = or_else (jl_first a) (jl_first b)
-jl_first (destructure p v) = cond (short p v) (some short_tuple) (jl_first v)
+jl_first (destructure p sp v) = cond (short p v) (some short_tuple) (jl_first v)
 jl_first kw_repeat = some repeated_kw
 jl_first other = none
 
 -- Whether a statement has an `&`.
 abbrev pub has_invalid : Core → Bool
 has_invalid (c_app f a) = has_invalid f || has_invalid a
-has_invalid (assign x v) = has_invalid v
+has_invalid (assign x sp v) = has_invalid v
 has_invalid (scope k b) = has_invalid b
 has_invalid (let_in k x v b) = has_invalid v || has_invalid b
 has_invalid (loop_for l it b) = has_invalid it || has_invalid b
 has_invalid (c_seq a b) = has_invalid a || has_invalid b
-has_invalid (destructure p v) = has_invalid p || has_invalid v
+has_invalid (destructure p sp v) = has_invalid p || has_invalid v
 has_invalid invalid = true
 has_invalid other = false
 
@@ -326,7 +342,7 @@ res known env h (c_app f a) st =
   let rf = res known env h f st in
   let ra = res known env h a rf.1 in
   (r_app rf.0 ra.0, ra.1)
-res known env h (assign x v) st = let rv = res known env h v st in (write env x rv.0, rv.1)
+res known env h (assign x sp v) st = let rv = res known env h v st in (write env x rv.0, rv.1)
 res known env h (decl_local x) st = (void, st)
 res known env h (decl_global x) st = (void, st)
 res known env h (c_seq a b) st =
@@ -334,12 +350,12 @@ res known env h (c_seq a b) st =
   let rb = res known env h b ra.1 in
   (r_seq ra.0 rb.0, rb.1)
 res known env h (scope k body) st =
-  let o = open_block known env false (not (is_hard k) && not h) none (direct body) (check_outers env (outers body) st) in
+  let o = open_block known env false (not (is_hard k) && not h) none (direct body) body (check_outers env (outers body) st) in
   let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
   (block o.1 rb.0, rb.1)
 res known env h (let_in k x v body) st =
   let rv = res known env h v st in
-  let o = open_block known env false (not (is_hard k) && not h) (some x) (direct body) (check_outers env (outers body) rv.1) in
+  let o = open_block known env false (not (is_hard k) && not h) (some x) (direct body) body (check_outers env (outers body) rv.1) in
   let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
   (init (length rv.1.names) rv.0 (block o.1 rb.0), rb.1)
 res known env h (loop_for l it body) st =
@@ -348,7 +364,7 @@ res known env h (loop_for l it body) st =
   (loop l ri.0 rb.0, rb.1)
 res known env h (next_elem x) st =
   (elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ take_slot k | declared ↦ take_global x | implicit ↦ take_global x ] | none ↦ take_global x ], st)
-res known env h (destructure p v) st =
+res known env h (destructure p sp v) st =
   let rv = res known env h v st in
   let rp = res known env h p rv.1 in
   (r_destructure rp.0 rv.0, rp.1)
@@ -367,6 +383,6 @@ start = record { names = []; warns = []; err = none }
 -- A TLE resolved, given the globals that exist when it is lowered: its top scope, then the rest.
 abbrev pub resolve : List (List ℕ) → Core → Res × State
 resolve known c =
-  let o = open_block known [] true false none (direct c) (elim (first_err c) [ | some e ↦ fail start e | none ↦ start ]) in
+  let o = open_block known [] true false none (direct c) c (elim (first_err c) [ | some e ↦ fail start e | none ↦ start ]) in
   let r = res known (o.0 ∷ []) false c o.2 in
   (block o.1 r.0, r.1)
