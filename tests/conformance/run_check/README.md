@@ -7,9 +7,9 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
 
 - **Which crate:** [`cli`](../../../crates/cli), and through it the lexer, parser, `ast`, `lower` (each
   statement lowered, #335) and `eval`.
-- **Which claims:** a program's printed output, byte for byte, and how it ends: `ok`, or the exception
-  Julia names on its `ERROR:` line (`DivideError`, `MethodError`, `UndefVarError`, `TypeError`,
-  `ParseError`, `BoundsError`, and `syntax` for a lowering error, ...).
+- **Which claims:** a program's printed output, byte for byte, and how it ends: `ok`, or Julia's whole
+  first `ERROR:` line after `ERROR: LoadError: ` (#367), such as `MethodError: no method matching
+  +(::Nothing, ::Int64)`, against `cli::report`'s text, which `jattle` prints.
 - **On what data:** hand-written programs over M4's and M5's subsets. They cover:
   - wrapping arithmetic and its errors (`÷ 0`, typemin `÷ -1`);
   - bit operations and shifts;
@@ -28,7 +28,8 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
   Each `.out` file is the status line, then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
-  programs that must still differ; none do now. One that starts to agree fails the test until it
+  programs that must still differ: the two lowering errors, whose texts are one for all in `jattle`
+  (#418). One that starts to agree fails the test until it
   leaves the list.
 
 ## Running it

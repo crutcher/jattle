@@ -14,13 +14,14 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
 ```
 
 - **Input:** the path of a Julia source file, the one argument.
-- **Output:** on standard output, what the program prints. When it ends in an exception, then on standard error a line, as Julia's
-  `ERROR: ` and the exception: `DivideError: integer division error`, `MethodError`,
-  `UndefVarError`, `TypeError: ...`, `StackOverflowError`, or `not supported by jattle yet` for
-  what M4 doesn't have (strings, other functions). At a syntax error, the statements before it
-  run first, as in Julia.
-- **Exit code:** 0 when the program finishes; 1 on an exception, a syntax error (`ERROR: syntax
-  error`), a file too large, a failed read or write, or no file named (`ERROR: usage: jattle FILE`).
+- **Output:** on standard output, what the program prints. When it stops at an exception, a syntax
+  error or a lowering error, then on standard error Julia's first line, `ERROR: LoadError: ` and
+  `cli::report`'s text, such as `BoundsError: attempt to access Tuple{Int64} at index [2]`,
+  `ParseError:`, or `not supported by jattle yet` for what jattle doesn't have yet. Then a line
+  `in expression starting at FILE:LINE`. A lowering error has one text for all (#418). At a syntax
+  error, the statements before it run first, as in Julia.
+- **Exit code:** 0 when the program finishes; 1 on an exception, a syntax or lowering error, a file
+  too large, a failed read or write, or no file named (`ERROR: usage: jattle FILE`).
   Julia exits 1 on an error too.
 
 ## How it is checked
