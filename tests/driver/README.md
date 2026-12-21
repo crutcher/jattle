@@ -27,7 +27,7 @@ writes Julia's, for the `eval` and `lower` drivers:
 
 | Function | Does |
 |---|---|
-| `outcome::put_outcome(out, o)` | `i` and a word in hex, `f` and a float's bits, `true`, `false`, `nothing`, `t` and what `print` writes of a tuple in hex, or the exception's name |
+| `outcome::put_outcome(out, o)` | `i` and a word in hex, `f` and a float's bits, `true`, `false`, `nothing`, `t` and what `print` writes of a tuple, or `r` and of a range, in hex, or the exception's name |
 | `outcome::put_printed(out, bytes)` | a space, then the bytes in hex, or `-` for none |
 | `outcome::put_word(out, w)` | a word in hex, `0` for zero |
 

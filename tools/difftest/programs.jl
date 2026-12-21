@@ -6,6 +6,7 @@ show_value(x::Bool) = string(x)
 show_value(::Nothing) = "nothing"
 show_value(x::Float64) = "f" * string(reinterpret(UInt64, x), base = 16)
 show_value(x::Tuple) = "t" * bytes2hex(codeunits(sprint(print, x)))
+show_value(x::UnitRange{Int64}) = "r" * bytes2hex(codeunits(sprint(print, x)))
 show_value(x) = "Unsupported"
 
 text_of(t) = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
