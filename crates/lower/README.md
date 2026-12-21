@@ -143,7 +143,7 @@ and `iterate` of the iterable and the state; a later spec's `break` ends the out
 
 **The induction, `pass-refines`.**
 - **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
-- **What `Supp` leaves out:** destructuring, which `reval` doesn't run yet, and the `for` loop itself, whose node lemma is next (its element's forms are covered; #436); and a chain ending in a lone operator. Shapes that both sides take for `Unsupported` are covered.
+- **What `Supp` leaves out:** destructuring, which `reval` doesn't run yet (#436); and a chain ending in a lone operator. Shapes that both sides take for `Unsupported` are covered.
 - **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
 
 **What a node's lemma says.** `Simulates c rc code run` says, for every build `b` (`SimAt`), three things:
@@ -188,6 +188,7 @@ and `iterate` of the iterable and the state; a later spec's `break` ends the out
 | `&&`, `||`, `if` | `diamond-sim` | One shape for all three: condition, branch, two arms into a merge slot, the slot's read (`merge-read`, `agree-past`). |
 | comparison chain | `chain-sim`, `links-sim` | Each link branches to the chain's `false` label (`LSim`). |
 | `while` | `while-sim`, `while-run` | By induction on the iterations; the body in `loop_ctx`. |
+| `for` | `for-sim`, `for-run`, `for-break` | The iterable, `iterate` of it into a state slot past the locals; then by induction on the iterations: the slot's read (`merge-read`), `===` and `!`, the branch to the exit, the element and state (`getfield`), the body in `for_ctx`, `iterate` again into the slot (`agree-past`), and the jump to the top. A later spec's `break` reaches the outer loop's exit (`for-break`). Each step is a `Sim` bound to the rest (`bind-sim`). |
 | a `for`'s element | `elem-node`, `take-slot-node`, `take-global-node` | The context's element operand (`CtxAgree`), read or stored (`assign-walks`, `assign-global-walks`). |
 | `break`, `continue`, `return` | `jump-sim`, `return-sim`, `return-bare-sim` | A jump to the loop's label (`InLoop`), or the run's end (`ret-walks`). |
 | indexing | `ref-sim`, `indices-sim` | `x`'s code, the indices in `at_index` (whose target is `x`'s operand), then `getindex`. |
