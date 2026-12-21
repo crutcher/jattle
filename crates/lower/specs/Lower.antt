@@ -31,6 +31,7 @@ from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Compariso
 from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn
 from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use main, base, core
 from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
@@ -83,6 +84,11 @@ pub record Ctx : Type 0 where
   pub loops : List (ℕ × ℕ)
   -- The innermost `for`'s element, which its variable takes (`nothing` outside one).
   pub elem : LOperand
+  -- Inside an index of `x[i, ...]` (#417): `x`'s value, which `end` and `begin` there are the
+  -- `lastindex` and `firstindex` of, the index's position from 1, and how many indices there are.
+  pub target : Option LOperand
+  pub pos : ℕ
+  pub count : ℕ
 
 -- A slot where branches meet, past the bindings' slots.
 abbrev pub merge_slot : Ctx → Build → ℕ × Build
@@ -264,9 +270,38 @@ abbrev pub tuple_node : (Ctx → Res → Build → LOperand × Build) → Ctx �
 tuple_node go c args b = cond (has_assign args) (unsupported b)
   (let r = values go c args b in emit (l_call (l_global core (bytes "tuple") ∷ r.0)) r.1)
 
--- `t[i]`: `Base.getindex` of the values.
+-- The context of index `k` of `m` into the value `t` (#417).
+abbrev pub at_index : Ctx → LOperand → ℕ → ℕ → Ctx
+at_index c t k m = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = some t; pos = k; count = m }
+
+-- The indices' values, index `k` on of `m`, into the value `t`.
+abbrev pub indices : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → ℕ → ℕ → List Res → Build → List LOperand × Build
+indices go c t k m [] b = ([], b)
+indices go c t k m (i ∷ is) b =
+  let r = go (at_index c t k m) i b in let rs = indices go c t (sat_add k 1) m is r.1 in (r.0 ∷ rs.0, rs.1)
+
+-- `x[i, ...]`: `Base.getindex` of `x`'s value, then the indices', where `end` and `begin` are that
+-- value's `lastindex` and `firstindex` (#417), as Julia's lowering gives them: `x` is evaluated once.
 abbrev pub ref_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
-ref_node go c args b = let r = values go c args b in emit (l_call (l_global base (bytes "getindex") ∷ r.0)) r.1
+ref_node go c [] b = emit (l_call (l_global base (bytes "getindex") ∷ [])) b
+ref_node go c (x ∷ is) b =
+  let r = go c x b in
+  let rs = indices go c r.0 1 (length is) is r.1 in
+  emit (l_call (l_global base (bytes "getindex") ∷ r.0 ∷ rs.0)) rs.1
+
+-- `end` (`lastindex`) or `begin` (`firstindex`) in an index into `t`: of `t` for one index, and in
+-- the index's dimension for several, as Julia's lowering gives them (#417).
+abbrev pub index_end : List ℕ → LOperand → Ctx → Build → LOperand × Build
+index_end f t c b = cond (eqb (Ctx.count c) 1) (emit (l_call (l_global base f ∷ t ∷ [])) b)
+  (emit (l_call (l_global base f ∷ t ∷ l_literal (int (Ctx.pos c)) ∷ [])) b)
+
+-- A global read: `end` and `begin` inside an index are its value's end (#417).
+abbrev pub read_global : List ℕ → Ctx → Build → LOperand × Build
+read_global x c b = elim (Ctx.target c) [
+  | some t ↦ cond (same x (bytes "end")) (index_end (bytes "lastindex") t c b)
+      (cond (same x (bytes "begin")) (index_end (bytes "firstindex") t c b) (emit (l_atom (l_global main x)) b))
+  | none ↦ emit (l_atom (l_global main x)) b
+]
 
 -- `x op y`, where `op` is a builtin's name.
 abbrev pub call_op : Res → LOperand → LOperand → Build → LOperand × Build
@@ -349,7 +384,8 @@ while_node go c (k ∷ body ∷ []) b =
   let top = new_label b in
   let ex = new_label top.1 in
   let rk = go c k (place top.0 ex.1) in
-  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c; elem = Ctx.elem c } in
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
+    pos = Ctx.pos c; count = Ctx.count c } in
   let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) rk.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) rb.1))
 while_node go c other b = unsupported b
@@ -486,7 +522,8 @@ for_node go c later it body b =
   let going = call_of (l_global base (bytes "!")) (done.0 ∷ []) done.1 in
   let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) going.1) in
   let st = field_op n.0 2 e.1 in
-  let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0) ∷ Ctx.loops c; elem = e.0 } in
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0) ∷ Ctx.loops c; elem = e.0;
+    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c } in
   let rb = go inner body st.1 in
   let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1)))
@@ -497,7 +534,7 @@ abbrev pub cmp : ℕ → Ctx → Res → Build → LOperand × Build
 cmp zero c x b = unsupported b
 cmp (suc n) c (r_lit l) b = literal l b
 cmp (suc n) c (slot k) b = emit (l_atom (l_slot (sat_add k 1))) b
-cmp (suc n) c (global x) b = emit (l_atom (l_global main x)) b
+cmp (suc n) c (global x) b = read_global x c b
 cmp (suc n) c (set_slot k v) b = assigned (l_to_slot (sat_add k 1)) (cmp n c v b)
 cmp (suc n) c (set_global x v) b = assigned (l_to_global main x) (cmp n c v b)
 cmp (suc n) c (block ids body) b = cmp n c body (newvars ids b)
@@ -523,7 +560,7 @@ fuel = 1152921504606846976
 -- its value returned at the end.
 abbrev pub lower : List (List ℕ) → Res → Linear
 lower names r =
-  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op } in
+  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0 } in
   let res = cmp fuel c0 r empty in
   let b = emit_ (l_ret res.0) res.1 in
   record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;

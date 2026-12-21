@@ -22,7 +22,7 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
   - M5 (#340): `if`, `elseif`, `?:` and `while` with `break` and `continue` (`control_flow`); `for` over
     ranges, tuples and a number, nested and with two specs (`loops`); tuples, their comparisons,
     destructuring and the swap (`tuples`); ranges (`ranges`); `let`, `local` and `global`
-    (`scopes_let`); and the errors `BoundsError` (`bounds_error`, `destructure_error`) and a lowering
+    (`scopes_let`); `end` and `begin` in an index (`index_end`, #417); and the errors `BoundsError` (`bounds_error`, `destructure_error`) and a lowering
     error after what runs before it (`lowering_error`). None uses a string literal: strings are M10's.
 
   Each `.out` file is the status line, then what the program printed. `tests/conformance/regenerate.sh` writes it by running
