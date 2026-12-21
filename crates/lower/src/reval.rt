@@ -9,11 +9,13 @@ use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
-use crate::linearize::{any_kw, classify, has_assign, is_simple, pos_of, rspine_go, CallArg};
+use crate::linearize::{any_kw, classify, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
+use ir::linear::LTarget;
 use crate::scopes::Res;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
 ghost { use Rattle.lower.specs.Reval as rv };
+ghost { from Rattle.base.specs use int };
 ghost { from text.TextBytes use bytes };
 ghost { use Rattle.lower.specs.Lower as lw };
 
@@ -709,6 +711,148 @@ fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> 
     }
 }
 
+/// A value assigned to a pattern's target (`rv.assign_target_r`).
+fn assign_target_r(t: LTarget, v: Value, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.assign_target_r t v s.old).0 }
+    ensures state { s.new ≡ (rv.assign_target_r t v s.old).1 }
+{
+    match t {
+        LTarget::ToSlot(j) => {
+            if j == 0 {
+                set_local(0, v, s);
+            } else {
+                set_local(j - 1, v, s);
+            }
+            Flow::Val(Value::Nothing)
+        }
+        LTarget::ToGlobal(_, x) => match store_global(&x, v, s) {
+            Flow::Val(_) => Flow::Val(Value::Nothing),
+            other => other,
+        },
+    }
+}
+
+/// `indexed_iterate`'s arguments: the value, the position, and the state after the first.
+fn iterate_args(x: &Value, i: u64, st: Option<Value>) -> Vec<Value>
+    ensures { result ≡ x.now ∷ int i ∷ rv.state_vals st }
+{
+    let mut a: Vec<Value> = Vec::new();
+    a.push(x.clone());
+    a.push(Value::Int(i));
+    match st {
+        Some(sv) => a.push(sv),
+        None => {}
+    }
+    a
+}
+
+/// The patterns, the latest first, take `x`'s elements from position `i` on (`rv.unpack_args_r`).
+fn unpack_args_r(n: u64, rev: Vec<Res>, x: &Value, i: u64, st: Option<Value>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.unpack_args_r (rv.unpack_r n) (reverse rev) x.now i st s.old).0 }
+    ensures state { s.new ≡ (rv.unpack_args_r (rv.unpack_r n) (reverse rev) x.now i st s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Flow::Val(Value::Nothing),
+        Some(q) => match invoke_r(b"indexed_iterate", iterate_args(x, i, st), s) {
+            Flow::Val(p) => {
+                let mut e1: Vec<Value> = Vec::new();
+                e1.push(p.clone());
+                e1.push(Value::Int(1));
+                match invoke_r(b"getfield", e1, s) {
+                    Flow::Val(e) => match unpack_r(n, q, e, s) {
+                        Flow::Val(_) => {
+                            if rest.len() > 0 {
+                                let mut e2: Vec<Value> = Vec::new();
+                                e2.push(p);
+                                e2.push(Value::Int(2));
+                                match invoke_r(b"getfield", e2, s) {
+                                    Flow::Val(sv) => unpack_args_r(n, rest, x, i.saturating_add(1), Some(sv), s),
+                                    other => other,
+                                }
+                            } else {
+                                Flow::Val(Value::Nothing)
+                            }
+                        }
+                        other => other,
+                    },
+                    other => other,
+                }
+            }
+            other => other,
+        },
+    }
+}
+
+/// A pattern takes a value (`rv.unpack_r`), with fuel for its depth.
+fn unpack_r(n: u64, p: Res, v: Value, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.unpack_r n p v s.old).0 }
+    ensures state { s.new ≡ (rv.unpack_r n p v s.old).1 }
+{
+    if n == 0 {
+        return Flow::Starved;
+    }
+    match target_of(&p) {
+        Some(t) => assign_target_r(t, v, s),
+        None => {
+            let (_, rev) = rspine_go(p, Vec::new());
+            unpack_args_r(n - 1, rev, &v, 1, None, s)
+        }
+    }
+}
+
+/// Each pattern, the latest first, takes its value from `ws` at `j` on (`rv.assign_each_r`).
+fn assign_each_r(n: u64, rev: Vec<Res>, ws: &[Value], j: usize, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.assign_each_r (rv.unpack_r n) (reverse rev) (drop j ws.now) s.old).0 }
+    ensures state { s.new ≡ (rv.assign_each_r (rv.unpack_r n) (reverse rev) (drop j ws.now) s.old).1 }
+{
+    let mut rest = rev;
+    if let Some(q) = rest.pop() {
+        if j < ws.len() {
+            return match unpack_r(n, q, ws[j].clone(), s) {
+                Flow::Val(_) => assign_each_r(n, rest, ws, j + 1, s),
+                other => other,
+            };
+        }
+    }
+    Flow::Val(Value::Nothing)
+}
+
+/// The value evaluated once, and the patterns, the latest first, taking its elements (`rv.whole_r`).
+fn whole_r(f: u64, c: &RCtx, prev: Vec<Res>, v: Res, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.whole_r (rv.reval f) (rv.unpack_r f) c.now (reverse prev) v s.old).0 }
+    ensures state { s.new ≡ (rv.whole_r (rv.reval f) (rv.unpack_r f) c.now (reverse prev) v s.old).1 }
+{
+    match reval(f, c, v, s) {
+        Flow::Val(x) => match unpack_args_r(f, prev, &x, 1, None, s) {
+            Flow::Val(_) => Flow::Val(x),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+/// `p = v` (`rv.destructure_r`).
+fn destructure_r(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.destructure_r (rv.reval f) (rv.unpack_r f) c.now p v s.old).0 }
+    ensures state { s.new ≡ (rv.destructure_r (rv.reval f) (rv.unpack_r f) c.now p v s.old).1 }
+{
+    let (_, prev) = rspine_go(p, Vec::new());
+    let (bottom, vrev) = rspine_go(dup_res(&v), Vec::new());
+    if let Res::Head(h) = &bottom {
+        if same_head(*h, Head::Tuple) & (vrev.len() == prev.len()) & !has_assign(&vrev) {
+            return match values_r(f, c, vrev, s) {
+                Vals::Got(ws) => match assign_each_r(f, prev, &ws, 0, s) {
+                    Flow::Val(_) => invoke_r(b"tuple", ws, s),
+                    other => other,
+                },
+                Vals::Stopped(x) => x,
+            };
+        }
+    }
+    whole_r(f, c, prev, v, s)
+}
+
 /// `iterate` of the iterable and the state, then the iterations left (`rv.iter_r`'s next step).
 fn next_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, sv: Value, s: &mut RState) -> Flow
     ensures { result ≡ (rv.then_r (rv.invoke_r (bytes "iterate") (iv.now ∷ sv ∷ []) s.old) (λ n2 s6. rv.iter_r fuel (rv.reval f) c.now later iv.now body.now n2 s6)).0 }
@@ -919,6 +1063,10 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow
             other => other,
         },
         Res::Elem => Flow::Val(c.elem.clone()),
+        Res::Destructure(p) => {
+            let (pp, vv) = *p;
+            destructure_r(g, c, pp, vv, s)
+        }
         _ => Flow::Threw(Exception::Unsupported),
     }
 }
