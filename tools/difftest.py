@@ -602,8 +602,10 @@ def gen_m5_run_program(c):
     no other expression names, with scalar elements, and meet only indexing, `length`, `==`, `===` and
     printing (nested there): Julia orders tuples with `<`, which M5 doesn't. Destructuring (#378): a
     pattern of distinct names (nested, or after `local` or `global`) from a tuple literal of at least as
-    many elements (fewer is Julia's syntax error), from `tt`, or from a scalar. Not yet: `for` (#338),
-    keyword arguments (#379), `^`, and literals no `Int64` holds."""
+    many elements (fewer is Julia's syntax error), from `tt`, or from a scalar. `for` (#338) over a short
+    range (of small literals, empty too), a tuple literal, `tt`, or a scalar (a number iterates once,
+    `nothing` not at all), with one or two specs, `break` and `continue`. Not yet: a destructuring loop
+    variable, keyword arguments (#379), `^`, strings, and literals no `Int64` holds."""
     name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
     ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
 
@@ -718,6 +720,14 @@ def gen_m5_run_program(c):
             if c.draw(1):
                 s += b"\nelse\n" + block(depth - 1, loop)
             return s + b"\nend"
+        if k == 5 and c.draw(1) == 0:
+            # `for` over something short.
+            def iterand():
+                return [str(c.draw(3)).encode() + b":" + str(c.draw(3)).encode(), tuple_lit(1), b"tt", expr(1)][c.draw(3)]
+            specs = name() + [b" in ", b" = "][c.draw(1)] + iterand()
+            if c.draw(3) == 0:
+                specs += b", " + name() + b" in " + iterand()
+            return b"for " + specs + b"\n" + block(depth - 1, True) + b"\nend"
         if k == 5 or k == 6:
             counter = b"k" + str(4 - depth).encode()
             cond = b"(" + counter + b" = " + counter + b" + 1) <= 3"
