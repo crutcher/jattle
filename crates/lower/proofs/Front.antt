@@ -14,7 +14,7 @@ from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, bool, type_error
 from Rattle.base.specs use tuple, of_list, method_error
 from text.TextBytes use bytes
-from Rattle.ast.specs.Lemmas.Spine use spine-apply
+from Rattle.ast.specs.Lemmas.Spine use spine-apply, spine-of-apply
 from Rattle.lower.crate.proofs.Refine use Supp, SuppNode, SuppCall, Each, Links, EachArg
 from Rattle.lower.crate.proofs.Refine use lower-refines, Refines, rctx0, state0, ctx0
 from Rattle.ir.specs.Linear use Linear, renumber
@@ -24,6 +24,9 @@ from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
 from Rattle.lower.specs.Desugar use desugar
 from Rattle.lower.specs.Run use lower_stmt, stmt_warns, run_one, run_stmts, logs_of, names, Ended, ran, ran_out, Step, go_on, stop
 from Rattle.eval.specs.Process use emit_all, uncaught
+from Rattle.lower.crate.proofs.EvalFuel use isov, eval-mono, Mono
+from Rattle.lower.specs.Run use flat, top_head, run_program
+use Rattle.eval.specs.Process as pr
 from RattleGenerated.Prelude use Ok, Err, Result, ◌<◌, ◌⊎◌
 from native.List use length
 from Rattle.lower.specs.Reval use RCtx
@@ -2034,3 +2037,136 @@ prog-runs (x ∷ xs) v p s e0 m =
   let o = e.eval inner_fuel x s in
   let st = prog-step x xs v p (λ w q s1 m1. prog-runs xs w q s1 e0.1 m1) o.0 o.1 (stmt-runs x p s e0.0 m) in
   subst (λ z. ProgRuns (x ∷ xs) v p z.0 z.1) (stepS-eq xs o.0 o.1) st
+
+-- ---- A whole program (layer 7c): `eval`'s run of the file against `run_program`
+
+-- Statements in order, from the left: the last one's value (`v` for none), or the first exception.
+abbrev pub seqL : (Expr → State → Outcome × State) → Value → List Expr → State → Outcome × State
+seqL ev v [] s = (ok v, s)
+seqL ev v (x ∷ xs) s = let r = ev x s in elim r.0 [ | ok w ↦ seqL ev w xs r.1 | thrown y ↦ (thrown y, r.1) ]
+
+pub seqL-snoc : (ev : Expr → State → Outcome × State) (v : Value) (L : List Expr) (y : Expr) (s : State)
+    → seqL ev v (L ++ (y ∷ [])) s ≡ (let r = seqL ev v L s in elim r.0 [ | ok w ↦ ev y r.1 | thrown z ↦ (thrown z, r.1) ])
+seqL-snoc ev v [] y s =
+  let q = ev y s in
+  elim q.0 as (λ z. q.0 ≡ z → seqL ev v (y ∷ []) s ≡ ev y s) [
+    | ok w ↦ λ eq. grind (eq)
+    | thrown x ↦ λ eq. grind (eq)
+  ] refl
+seqL-snoc ev v (x ∷ L) y s =
+  let q = ev x s in
+  grind (seqL-snoc ev v L y q.1)
+
+-- `eval`'s `seq` over a node's spine is the fold over its arguments.
+pub seq-apply-rev : (ev : Expr → State → Outcome × State) (h : Head) (sp : a.Span) (ys : List Expr) (s : State)
+    → e.seq ev (a.apply (a.head h sp) (reverse ys)) s ≡ seqL ev nothing (reverse ys) s
+seq-apply-rev ev h sp [] s = refl
+seq-apply-rev ev h sp (y ∷ ys) s =
+  let ae : a.apply (a.head h sp) (reverse (y ∷ ys)) ≡ a.app (a.apply (a.head h sp) (reverse ys)) y =
+    ap (λ l. a.apply (a.head h sp) l) (reverse-cons y ys) ∙ apply-snoc (a.head h sp) (reverse ys) y in
+  grind (ae, seq-apply-rev ev h sp ys s, reverse-cons y ys, seqL-snoc ev nothing (reverse ys) y s)
+
+pub seq-apply : (ev : Expr → State → Outcome × State) (h : Head) (sp : a.Span) (L : List Expr) (s : State)
+    → e.seq ev (a.apply (a.head h sp) L) s ≡ seqL ev nothing L s
+seq-apply ev h sp L s =
+  subst (λ l. e.seq ev (a.apply (a.head h sp) l) s ≡ seqL ev nothing l s) (reverse-reverse L) (seq-apply-rev ev h sp (reverse L) s)
+
+-- The fold with more fuel, wherever it didn't run out; and `evalS` is the fold at `inner_fuel`.
+pub seqL-mono : (ev ev2 : Expr → State → Outcome × State) → Mono ev ev2 → (v : Value) (L : List Expr) (s : State)
+    → isov (seqL ev v L s).0 ≡ false → seqL ev2 v L s ≡ seqL ev v L s
+seqL-mono ev ev2 mo v [] s h = refl
+seqL-mono ev ev2 mo v (x ∷ L) s h =
+  let r = ev x s in
+  let m1 = mo x s (grind (h)) in
+  elim r.0 as (λ z. r.0 ≡ z → seqL ev2 v (x ∷ L) s ≡ seqL ev v (x ∷ L) s) [
+    | ok w ↦ λ eq. grind (eq, m1, seqL-mono ev ev2 mo w L r.1 (grind (h, eq)))
+    | thrown y ↦ λ eq. grind (eq, m1)
+  ] refl
+
+pub evalS-seqL : (v : Value) (L : List Expr) (s : State) → evalS v L s ≡ seqL (e.eval inner_fuel) v L s
+evalS-seqL v [] s = refl
+evalS-seqL v (x ∷ L) s = let r = e.eval inner_fuel x s in grind (evalS-seqL v L r.1)
+
+pub evalS-append : (v : Value) (L M : List Expr) (s : State)
+    → evalS v (L ++ M) s ≡ (let r = evalS v L s in elim r.0 [ | ok w ↦ evalS w M r.1 | thrown y ↦ (thrown y, r.1) ])
+evalS-append v [] M s = refl
+evalS-append v (x ∷ L) M s =
+  let r = e.eval inner_fuel x s in
+  elim r.0 as (λ z. r.0 ≡ z → evalS v ((x ∷ L) ++ M) s
+      ≡ (let r2 = evalS v (x ∷ L) s in elim r2.0 [ | ok w ↦ evalS w M r2.1 | thrown y ↦ (thrown y, r2.1) ])) [
+    | ok w ↦ λ eq. grind (eq, evalS-append w L M r.1)
+    | thrown y ↦ λ eq. grind (eq)
+  ] refl
+
+-- A `toplevel` inside the file's (`a; b` on a line) holds a statement: an empty one would end the
+-- file's value as `nothing`, which `flat` doesn't.
+abbrev pub NonNil : List Expr → Type 0
+NonNil [] = ⊥
+NonNil (y ∷ ys) = Unit {0}
+
+abbrev pub NestOk : Expr → Type 0
+NestOk x = cond (top_head (a.spine x).0) (NonNil (a.spine x).1) (Unit {0})
+
+pub evalS-start : (v w : Value) (ys : List Expr) (s : State) → NonNil ys → evalS v ys s ≡ evalS w ys s
+evalS-start v w [] s ne = absurd ne
+evalS-start v w (y ∷ ys) s ne = refl
+
+-- A `toplevel` node: its statements in order, with one less fuel.
+pub top-eval : (f : ℕ) (hx : Expr) (ys : List Expr) (s : State) → top_head hx ≡ true
+    → e.eval (suc f) (a.apply hx ys) s ≡ seqL (e.eval f) nothing ys s
+top-eval f (a.head h sp) ys s t = eval-node f h sp ys s ∙ grind (t, seq-apply (e.eval f) h sp ys s)
+top-eval f other ys s t = absurd (grind (t))
+
+-- The file's statements at the fuel its node leaves, against each run at `inner_fuel`, one level of
+-- `toplevel` taken apart as `flat` does.
+pub flat-eval : (f : ℕ) → f ≤ inner_fuel → (v : Value) (L : List Expr) (s : State) → EachE NestOk L
+    → isov (seqL (e.eval f) v L s).0 ≡ false → seqL (e.eval f) v L s ≡ evalS v (flat L) s
+flat-eval f le v [] s en h = refl
+flat-eval zero le v (x ∷ L) s en h = absurd (grind (h))
+flat-eval (suc f) le v (x ∷ L) s en h =
+  elim (top_head (a.spine x).0) as (λ z. top_head (a.spine x).0 ≡ z → seqL (e.eval (suc f)) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
+    | false ↦ λ et.
+        let r = e.eval (suc f) x s in
+        let m1 = eval-mono (suc f) inner_fuel le x s (grind (h)) in
+        let fl : flat (x ∷ L) ≡ x ∷ flat L = grind (et) in
+        elim r.0 as (λ z. r.0 ≡ z → seqL (e.eval (suc f)) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
+          | ok w ↦ λ eq. grind (fl, eq, m1, flat-eval (suc f) le w L r.1 en.1 (grind (h, eq)))
+          | thrown y ↦ λ eq. grind (fl, eq, m1)
+        ] refl
+    | true ↦ λ et.
+        let ys = (a.spine x).1 in
+        let te : e.eval (suc f) x s ≡ seqL (e.eval f) nothing ys s =
+          ap (λ z. e.eval (suc f) z s) (sym (spine-apply x)) ∙ top-eval f (a.spine x).0 ys s et in
+        let ne : NonNil ys = subst (λ b. cond b (NonNil ys) (Unit {0})) et en.0 in
+        let lift : seqL (e.eval inner_fuel) nothing ys s ≡ seqL (e.eval f) nothing ys s =
+          seqL-mono (e.eval f) (e.eval inner_fuel) (eval-mono f inner_fuel (grind (le))) nothing ys s (grind (h, te)) in
+        let ev : e.eval (suc f) x s ≡ evalS v ys s = te ∙ sym lift ∙ sym (evalS-seqL nothing ys s) ∙ evalS-start nothing v ys s ne in
+        let fl : flat (x ∷ L) ≡ ys ++ flat L = grind (et) in
+        let R = evalS v ys s in
+        elim R.0 as (λ z. R.0 ≡ z → seqL (e.eval (suc f)) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
+          | ok w ↦ λ eq. grind (ev, eq, fl, evalS-append v ys (flat L) s, flat-eval (suc f) le w L R.1 en.1 (grind (h, ev, eq)))
+          | thrown y ↦ λ eq. grind (ev, eq, fl, evalS-append v ys (flat L) s)
+        ] refl
+  ] refl
+
+-- `eval`'s start: no globals, nothing printed.
+abbrev pub s0 : State
+s0 = record { globals = []; out = [] }
+
+-- #336: an M4 program, as `julia FILE` runs it, lowered: `run_program`, with enough fuel for each
+-- statement, ends with the outcome of the tree evaluator's run of the file (`e.run`), in a process
+-- whose globals and output match `eval`'s; but for `eval` running out of nesting fuel. Each top-level
+-- statement must be M4 within `lower-refines`' bounds, and an inner `toplevel` not empty.
+pub program-lowers : (F : ℕ) (sp : a.Span) (args : List Expr) → F ≤ lw.fuel → EachE NestOk args → EachE StmtOk (flat args)
+    → isov (e.eval F (a.apply (a.head Toplevel sp) args) s0).0 ≡ false
+    → ProgRuns (flat (a.spine (a.apply (a.head Toplevel sp) args)).1) nothing pr.start
+        (e.eval F (a.apply (a.head Toplevel sp) args) s0).0 (e.eval F (a.apply (a.head Toplevel sp) args) s0).1
+program-lowers zero sp args le en es h = absurd (grind (h))
+program-lowers (suc f) sp args le en es h =
+  let top = a.apply (a.head Toplevel sp) args in
+  let ee : e.eval (suc f) top s0 ≡ seqL (e.eval f) nothing args s0 = top-eval f (a.head Toplevel sp) args s0 refl in
+  let fe : seqL (e.eval f) nothing args s0 ≡ evalS nothing (flat args) s0 = flat-eval f (grind (le)) nothing args s0 en (grind (h, ee)) in
+  let pr0 = prog-runs (flat args) nothing pr.start s0 es (refl, refl) in
+  let sa : flat (a.spine top).1 ≡ flat args = ap (λ q. flat q.1) (spine-of-apply (a.head Toplevel sp) args refl) in
+  subst (λ l. ProgRuns l nothing pr.start (e.eval (suc f) top s0).0 (e.eval (suc f) top s0).1) (sym sa)
+    (subst (λ z. ProgRuns (flat args) nothing pr.start z.0 z.1) (sym (ee ∙ fe)) pr0)
