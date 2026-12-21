@@ -12,6 +12,7 @@ use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
 use eval::process::{Event, Stream};
 use lower::run::{run_program_at, Ended};
+pub use lower::scopes::Error as ScopeError;
 use syntax::classes::is_error;
 use syntax::parser::same_head;
 use syntax::stream::Diagnostic;
@@ -36,8 +37,8 @@ pub enum Ending {
     SyntaxError,
     /// The source has 2^60 bytes or more.
     TooLarge,
-    /// A statement doesn't lower: Julia's `syntax:` error.
-    LoweringError,
+    /// A statement doesn't lower: Julia's `syntax:` error, and which (#418).
+    LoweringError(ScopeError),
     /// A statement ran out of fuel.
     RanOut,
 }
@@ -84,7 +85,7 @@ fn lowered(x: ast::Expr, out: &mut Vec<u8>, at: &mut u64) -> Ending
     stdout_of(&p.trace, out);
     match ended {
         Ended::Ran(o) => Ending::Ran(o),
-        Ended::LoweringError => Ending::LoweringError,
+        Ended::LoweringError(x) => Ending::LoweringError(x),
         Ended::RanOut => Ending::RanOut,
     }
 }
@@ -178,16 +179,44 @@ pub fn before_error(nodes: &[Node]) -> Option<Vec<Node>>
     Some(kept)
 }
 
+/// A lowering error's text, as Julia 1.14's, after `syntax: ` (`specs.lowering_text`, #418).
+fn lowering_text(x: &ScopeError, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.lowering_text x.now }
+{
+    match x {
+        ScopeError::Conflict(later_global, n) => {
+            if *later_global {
+                out.extend_from_slice(b"global variable name `");
+                out.extend_from_slice(n);
+                out.extend_from_slice(b"` conflicts with an existing local variable from the same scope");
+            } else {
+                out.extend_from_slice(b"local variable name `");
+                out.extend_from_slice(n);
+                out.extend_from_slice(b"` conflicts with an existing global variable from the same scope");
+            }
+        }
+        ScopeError::ShortTuple => out.extend_from_slice(b"more variables on left hand side than right hand in tuple assignment"),
+        ScopeError::RepeatedKw => out.extend_from_slice(b"repeated keyword argument name"),
+        ScopeError::InvalidSyntax => out.extend_from_slice(b"invalid syntax: unknown form `&` or number of arguments 1"),
+        ScopeError::OuterMissing => out.extend_from_slice(
+            b"`outer` annotations must match with a local variable in an outer scope but no such variable was found",
+        ),
+    }
+}
+
 /// What follows `ERROR: LoadError: ` on the first line of `julia FILE`'s report of a run that stops
-/// (`specs.report`): the exception's text, `ParseError:`, or a lowering error's (one text for all,
-/// #418); nothing otherwise. `jattle` prints it, and the conformance test compares it with Julia's.
+/// (`specs.report`): the exception's text, `ParseError:`, or `syntax: ` and the lowering error's;
+/// nothing otherwise. `jattle` prints it, and the conformance test compares it with Julia's.
 pub fn report(ending: &Ending, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.report ending.now }
 {
     match ending {
         Ending::Ran(Outcome::Thrown(e)) => render_uncaught(e, out),
         Ending::SyntaxError => out.extend_from_slice(b"ParseError:"),
-        Ending::LoweringError => out.extend_from_slice(b"syntax: a variable declared both local and global"),
+        Ending::LoweringError(x) => {
+            out.extend_from_slice(b"syntax: ");
+            lowering_text(x, out);
+        }
         _ => {}
     }
 }

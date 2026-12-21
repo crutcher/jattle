@@ -20,8 +20,9 @@ ghost { from Rattle.base.specs use nothing };
 pub enum Ended {
     /// The last statement's value, or the exception that stopped the run.
     Ran(Outcome),
-    /// A statement that doesn't lower: Julia's syntax error, after the statements before it ran.
-    LoweringError,
+    /// A statement that doesn't lower: Julia's syntax error, after the statements before it ran; which
+    /// error, for its text (#418).
+    LoweringError(crate::scopes::Error),
     /// A statement ran out of fuel.
     RanOut,
 }
@@ -48,17 +49,18 @@ pub fn names(globals: &[Global]) -> Vec<Vec<u8>>
     out
 }
 
-/// A statement lowered and numbered, with `known` the globals that exist; none on a lowering error
+/// A statement lowered and numbered, with `known` the globals that exist; or the lowering error
 /// (`rn.lower_stmt`).
-pub fn lower_stmt(known: &[Vec<u8>], e: Expr) -> Option<CodeInfo>
+pub fn lower_stmt(known: &[Vec<u8>], e: Expr) -> Result<CodeInfo, crate::scopes::Error>
     ensures { result ≡ rn.lower_stmt known.now e }
 {
     let (r, st) = crate::scopes::resolve(known, crate::desugar(e));
-    if st.err.is_some() {
-        return None;
+    let crate::scopes::State { names, warns: _, err } = st;
+    if let Some(x) = err {
+        return Err(x);
     }
-    let lin = crate::linearize::lower(&st.names, r);
-    Some(ir::linear::renumber(&lin))
+    let lin = crate::linearize::lower(&names, r);
+    Ok(ir::linear::renumber(&lin))
 }
 
 /// One statement's run (`rn.Step`).
@@ -81,8 +83,9 @@ pub fn run_one(fuel: u64, e: Expr, p: Process) -> Step
     ensures { result ≡ rn.run_one fuel e p }
 {
     let known = names(&p.globals);
-    let Some(ci) = lower_stmt(&known, e) else {
-        return Step::Stop(Ended::LoweringError, p)
+    let ci = match lower_stmt(&known, e) {
+        Ok(ci) => ci,
+        Err(x) => return Step::Stop(Ended::LoweringError(x), p),
     };
     let (r, after) = eval_ir(fuel, &ci, p);
     match r {

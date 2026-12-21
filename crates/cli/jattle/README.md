@@ -18,7 +18,7 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
   error or a lowering error, then on standard error Julia's first line, `ERROR: LoadError: ` and
   `cli::report`'s text, such as `BoundsError: attempt to access Tuple{Int64} at index [2]`,
   `ParseError:`, or `not supported by jattle yet` for what jattle doesn't have yet. Then a line
-  `in expression starting at FILE:LINE`. A lowering error has one text for all (#418). At a syntax
+  `in expression starting at FILE:LINE`. A lowering error's text is Julia's for its kind (#418). At a syntax
   error, the statements before it run first, as in Julia.
 - **Exit code:** 0 when the program finishes; 1 on an exception, a syntax or lowering error, a file
   too large, a failed read or write, or no file named (`ERROR: usage: jattle FILE`).
