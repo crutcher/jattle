@@ -14,6 +14,9 @@ from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, bool, type_error
 from Rattle.base.specs use tuple, of_list, method_error
 from text.TextBytes use bytes
+from Rattle.ast.specs.Lemmas.Spine use spine-apply
+from Rattle.lower.specs.Reval use RCtx
+from Rattle.base.specs use unsupported
 from Rattle.lexer.specs.Lex use same
 use Rattle.eval.specs.Eval as e
 from Rattle.eval.specs.Eval use Binding, State, lookup, bind, read_var, set_global
@@ -26,6 +29,7 @@ use Rattle.ast.specs as a
 use Rattle.eval.specs.Builtins as b
 from Rattle.ast.specs use Expr
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Toplevel, Block, Call, Comparison
+from Rattle.syntax.types use Parameters
 from Rattle.lexer.types use Eq, AmpAmp, BarBar
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lower.specs.Desugar use has_dup, names_of, capply, dsg, shape, by_head
@@ -1334,3 +1338,164 @@ call-kw-corr ev go c h sp fsp f L rs ka kn nz = λ s rs1 m.
   let kh = kwargs-has ev (go c) L (lw.classify rs) ka in
   let ka2 = kwcall-apply ev f h sp (a.sym f fsp) L s in
   grind (k, ce, hk, kh, kn, ka2)
+
+-- ---- The induction's pieces (layer 5a)
+
+-- A literal's value: `lit_value` throws only `Unsupported`, which `reval` gives for any that throws.
+pub lit-throws : (l : a.Lit) (x : _) → e.lit_value l ≡ thrown x → x ≡ unsupported
+lit-throws (a.int neg il) x eq = grind (eq)
+lit-throws (a.float single neg sc) x eq = grind (eq)
+lit-throws (a.bool b0) x eq = absurd (grind (eq))
+
+pub lit-out : (o : Outcome) → ((x : _) → o ≡ thrown x → x ≡ unsupported)
+    → OutRel o (elim o [ | ok v ↦ rv.value v | thrown y ↦ rv.threw unsupported ])
+lit-out (ok v) h = refl
+lit-out (thrown x) h = h x refl
+
+pub lit-corr : (f : ℕ) (c : RCtx) (l : a.Lit) (sp : a.Span)
+    → StepRel (e.eval (suc f) (a.lit l sp)) (rv.reval (suc f) c (r_lit l))
+lit-corr f c l sp = λ s rs m. (lit-out (e.lit_value l) (lit-throws l), m)
+
+-- A name, outside an index: a read of the global, alike.
+pub sym-corr : (f : ℕ) (c : RCtx) (n : List ℕ) (sp : a.Span) → RCtx.target c ≡ none
+    → StepRel (e.eval (suc f) (a.sym n sp)) (rv.reval (suc f) c (global n))
+sym-corr f c n sp tc = λ s rs m.
+  let et : (rv.global_r n c rs).1 ≡ rs = grind (tc) in
+  (grind (tc, read-agrees n s rs m, flow-out (read_var n s)), subst (λ z. Matches s z) (sym et) m)
+
+-- Out of fuel: `StackOverflowError`, and starved.
+pub zero-corr : (c : RCtx) (x : Expr) (r : Res) → StepRel (e.eval zero x) (rv.reval zero c r)
+zero-corr c x r = λ s rs m. (refl, m)
+
+-- ---- Atoms: Julia reads a name or a literal where it is used
+
+abbrev pub atomic : Core → Bool
+atomic (c_lit l) = true
+atomic (ref x) = true
+atomic other = false
+
+-- A translation is simple exactly when it comes from a literal or a name.
+pub simple-glob : (c : Core) → lw.is_simple (glob c) ≡ atomic c
+simple-glob (c_lit l) = refl
+simple-glob (ref x) = refl
+simple-glob other = refl
+
+pub atomic-capply : (f : Core) (cs : List Core) → atomic f ≡ false → atomic (capply f cs) ≡ false
+atomic-capply f [] af = af
+atomic-capply f (c ∷ cs) af = atomic-capply (c_app f c) cs refl
+
+pub atom-app-apply : (p q : Expr) (L : List Expr) → e.is_atom (a.apply (a.app p q) L) ≡ false
+atom-app-apply p q [] = refl
+atom-app-apply p q (y ∷ L) = atom-app-apply (a.app p q) y L
+
+pub atom-head-apply : (h : Head) (sp : a.Span) (L : List Expr) → e.is_atom (a.apply (a.head h sp) L) ≡ false
+atom-head-apply h sp [] = refl
+atom-head-apply h sp (y ∷ L) = atom-app-apply (a.head h sp) y L
+
+-- An M4 node's desugaring is a head over its parts, or an assignment: never a literal or a name.
+pub atom-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → M4Node (M4 n) h args
+    → atomic (by_head (dsg m) h sp args) ≡ false
+atom-node n m Toplevel sp args e0 = atomic-capply (c_head Toplevel) (map (dsg m) args) refl
+atom-node n m Block sp args e0 = atomic-capply (c_head Block) (map (dsg m) args) refl
+atom-node n m Call sp (a.sym f fsp ∷ rest) e0 = grind (e0.1, atomic-capply (c_head Call) (map (dsg m) (a.sym f fsp ∷ rest)) refl)
+atom-node n m Call sp other e0 = absurd e0
+atom-node n m Comparison sp args e0 = atomic-capply (c_head Comparison) (map (dsg m) args) refl
+atom-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) e0 = refl
+atom-node n m (HeadToken Eq) sp other e0 = absurd e0
+atom-node n m (HeadToken AmpAmp) sp args e0 = atomic-capply (c_head (HeadToken AmpAmp)) (map (dsg m) args) refl
+atom-node n m (HeadToken BarBar) sp args e0 = atomic-capply (c_head (HeadToken BarBar)) (map (dsg m) args) refl
+atom-node n m other sp args e0 = absurd e0
+
+pub atom-shape : (n m : ℕ) (h : Expr) (args : List Expr) → M4Spine (M4 n) h args
+    → atomic (shape (dsg m) h args) ≡ e.is_atom (a.apply h args)
+atom-shape n m (a.lit l sp) [] e0 = refl
+atom-shape n m (a.sym x sp) [] e0 = refl
+atom-shape n m (a.head h sp) args e0 = atom-node n m h sp args e0 ∙ sym (atom-head-apply h sp args)
+atom-shape n m other args e0 = absurd e0
+
+-- So an M4 expression's translation is simple exactly when the expression is an atom.
+pub simple-atom : (n m : ℕ) (x : Expr) → M4 (suc n) x → lw.is_simple (glob (dsg (suc m) x)) ≡ e.is_atom x
+simple-atom n m x e0 =
+  simple-glob (dsg (suc m) x) ∙ atom-shape n m (a.spine x).0 (a.spine x).1 e0 ∙ ap e.is_atom (spine-apply x)
+
+-- ---- How a translated argument classifies
+
+-- No M4 expression is a keyword argument.
+pub m4-not-kw : (n : ℕ) (y : Expr) → M4 (suc n) y → e.is_kw y ≡ false
+m4-not-kw n (a.app (a.app a.kw k) v) e0 = absurd e0
+m4-not-kw n other e0 = refl
+
+-- A head over its parts, translated, is a positional argument (its head isn't `parameters`).
+pub sort-generic : (h : Head) (cs : List Core) → same_head h Parameters ≡ false
+    → lw.sort_arg (glob (capply (c_head h) cs)) ≡ lw.i_pos (glob (capply (c_head h) cs))
+sort-generic h cs ph = grind (glob-capply (c_head h) cs, rspine-node h (map glob cs), ph)
+
+pub sort-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → M4Node (M4 n) h args
+    → lw.sort_arg (glob (by_head (dsg m) h sp args)) ≡ lw.i_pos (glob (by_head (dsg m) h sp args))
+sort-node n m Toplevel sp args e0 = sort-generic Toplevel (map (dsg m) args) refl
+sort-node n m Block sp args e0 = sort-generic Block (map (dsg m) args) refl
+sort-node n m Call sp (a.sym f fsp ∷ rest) e0 = grind (e0.1, sort-generic Call (map (dsg m) (a.sym f fsp ∷ rest)) refl)
+sort-node n m Call sp other e0 = absurd e0
+sort-node n m Comparison sp args e0 = sort-generic Comparison (map (dsg m) args) refl
+sort-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) e0 = refl
+sort-node n m (HeadToken Eq) sp other e0 = absurd e0
+sort-node n m (HeadToken AmpAmp) sp args e0 = sort-generic (HeadToken AmpAmp) (map (dsg m) args) refl
+sort-node n m (HeadToken BarBar) sp args e0 = sort-generic (HeadToken BarBar) (map (dsg m) args) refl
+sort-node n m other sp args e0 = absurd e0
+
+pub sort-shape : (n m : ℕ) (h : Expr) (args : List Expr) → M4Spine (M4 n) h args
+    → lw.sort_arg (glob (shape (dsg m) h args)) ≡ lw.i_pos (glob (shape (dsg m) h args))
+sort-shape n m (a.lit l sp) [] e0 = refl
+sort-shape n m (a.sym x sp) [] e0 = refl
+sort-shape n m (a.head h sp) args e0 = sort-node n m h sp args e0
+sort-shape n m other args e0 = absurd e0
+
+pub sort-pos : (n m : ℕ) (y : Expr) → M4 (suc n) y → lw.sort_arg (glob (dsg (suc m) y)) ≡ lw.i_pos (glob (dsg (suc m) y))
+sort-pos n m y e0 = sort-shape n m (a.spine y).0 (a.spine y).1 e0
+
+-- A keyword argument's translation sorts to its value's.
+pub sort-kw : (m : ℕ) (k : List ℕ) (ksp : a.Span) (v : Expr)
+    → lw.sort_arg (glob (dsg (suc m) (a.app (a.app a.kw (a.sym k ksp)) v))) ≡ lw.i_kw (glob (dsg m v))
+sort-kw m k ksp v = refl
+
+-- ---- The parts' correspondences, gathered
+
+-- A call's arguments, against their classified translations.
+pub kwargs-of : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState) (n0 m0 : ℕ)
+    → ((y : Expr) → M4 (suc n0) y → StepRel (ev y) (go (glob (dsg (suc (suc m0)) y))))
+    → ((y : Expr) → M4 (suc n0) y → StepRel (ev y) (go (glob (dsg (suc m0) y))))
+    → (L : List Expr) → EachE (CallArg (M4 (suc n0))) L
+    → KwArgs ev go L (lw.classify (map glob (map (dsg (suc (suc m0))) L)))
+kwargs-of ev go n0 m0 ihp ihk [] e0 = tt
+kwargs-of ev go n0 m0 ihp ihk (a.app (a.app a.kw (a.sym k ksp)) v ∷ L) e0 =
+  (subst (λ z. KwArg ev go (a.app (a.app a.kw (a.sym k ksp)) v) z) (sym (sort-kw (suc m0) k ksp v))
+     (ihk v e0.0, simple-atom n0 m0 v e0.0),
+   kwargs-of ev go n0 m0 ihp ihk L e0.1)
+kwargs-of ev go n0 m0 ihp ihk (y ∷ L) e0 =
+  (subst (λ z. KwArg ev go y z) (sym (sort-pos n0 (suc m0) y e0.0))
+     (m4-not-kw n0 y e0.0, ihp y e0.0, simple-atom n0 (suc m0) y e0.0),
+   kwargs-of ev go n0 m0 ihp ihk L e0.1)
+
+-- Parts and their translations, each corresponding.
+pub pairs-of : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState) (P : Expr → Type 0) (g : Expr → Res)
+    → ((y : Expr) → P y → StepRel (ev y) (go (g y))) → (L : List Expr) → EachE P L → PairRel ev go L (map g L)
+pairs-of ev go P g ih [] e0 = tt
+pairs-of ev go P g ih (y ∷ L) e0 = (ih y e0.0, pairs-of ev go P g ih L e0.1)
+
+pub pairs-snoc : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+    (L : List Expr) (R : List Res) (y : Expr) (r : Res) → PairRel ev go L R → StepRel (ev y) (go r)
+    → PairRel ev go (L ++ (y ∷ [])) (R ++ (r ∷ []))
+pairs-snoc ev go [] [] y r pr st = (st, tt)
+pairs-snoc ev go (x ∷ L) (q ∷ R) y r pr st = (pr.0, pairs-snoc ev go L R y r pr.1 st)
+pairs-snoc ev go [] (q ∷ R) y r pr st = absurd pr
+pairs-snoc ev go (x ∷ L) [] y r pr st = absurd pr
+
+pub pairs-rev : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+    (L : List Expr) (R : List Res) → PairRel ev go L R → PairRel ev go (reverse L) (reverse R)
+pairs-rev ev go [] [] pr = tt
+pairs-rev ev go (x ∷ L) (q ∷ R) pr =
+  subst (λ z. PairRel ev go z (reverse (q ∷ R))) (sym (reverse-cons x L))
+    (subst (λ z. PairRel ev go (reverse L ++ (x ∷ [])) z) (sym (reverse-cons q R))
+      (pairs-snoc ev go (reverse L) (reverse R) x q (pairs-rev ev go L R pr.1) pr.0))
+pairs-rev ev go [] (q ∷ R) pr = absurd pr
+pairs-rev ev go (x ∷ L) [] pr = absurd pr
