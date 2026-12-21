@@ -53,7 +53,7 @@ the conformance run (#292) will use it.
 | File | What it defines |
 |---|---|
 | [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var` (a global, or Base's `nothing`, `Inf` and `NaN`), `lit_value` (with `float_lit`: a float literal's exact value `m × base^±e` rounded once by RattleIeee's `round`, through `nat`'s `ratio_to_f64_bits`; a zero first; `Float32`, and a net exponent past 5000, unsupported), the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call`, `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
-| [`Builtins.antt`](specs/Builtins.antt) | `op_of`, `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `print_value`, `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
+| [`Builtins.antt`](specs/Builtins.antt) | `op_of`, `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `close`, `print_value` with `elems` and `more` (a tuple's elements, a `mutual` block), `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
 | [`Process.antt`](specs/Process.antt) | The process model (#367): `Stream`, `Event`, `BindingKind`, `Global`, `Process`, `start`, `find`, `held`, `assignable`, `assign`, `emit`, `printed`. |
 | [`EvalIr.antt`](specs/EvalIr.antt) | `eval_ir` (#336): `Frame`, `Machine`, `entry`, `read` (a slot, an `SSAValue`, a global of Main with Base's names behind it, a literal), `callee_m`, `invoke`, `call_m`, `Control`, `decide`, `store`, `step`, `Result`, `run_from`, `eval_ir`, `ending` and `run_ir`, written with `Monad.antt`'s `MS`. |
 | [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `MS S A`, a step over a state `S` that gives an `A` or fails (`StateT S (Either Exception)`); `M` is it over the tree evaluator's `State`, with `pure`, `bind`, `throw`, `lift` and `traverse`; the monad laws and `traverse-snoc` (one more at the end is one more step after the rest) proved; and `values-is-traverse`, which proves the hand-threaded `values` a traverse. #336's `eval_ir` is written with it. |
@@ -92,6 +92,11 @@ the conformance run (#292) will use it.
   - `<=` as `<`;
   - three arguments allowed to `==`;
   - `≤` named as `<`.
+- **Printing tuples** (#378): `print_value` writes a tuple as Julia does, `()`, `(1,)` or
+  `(1, 2.0)`, recursing on its elements by `base`'s `size` (`proofs/Tuples.antt`: `elems-next`, one
+  more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two
+  elements, `,` without its space, and `close` without the comma in the spec). `src/builtins_tests.rt`
+  checks `print` and `println` of tuples, nested and empty, against what Julia 1.14 prints.
 - **The differential test:** [`tools/difftest.py`](../../tools/difftest.py) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type, Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/difftest/eval.jl`](../../tools/difftest/eval.jl)), including what they print. 65,000 cases on four seeds agree, with the regressions in [`tests/difftest/eval`](../../tests/difftest/eval).
 - **Float literals:** `tools/difftest.py eval`'s `floatlit` runs `floatlit`'s literals against Julia's
   own values, bit for bit. These are decimal and hex literals at the edges of the range, ties below the least

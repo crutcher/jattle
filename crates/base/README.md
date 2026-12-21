@@ -2,7 +2,7 @@
 
 The values the interpreter holds and the builtin functions over them (#23): the values and outcomes
 (#285), and the builtins with contracts (#287). M4's values are `Int64`, `Float64`, `Bool` and
-`Nothing`; a builtin gives a value or throws an exception. The interpreter (`crates/eval`, #286)
+`Nothing`, and M5 adds `Tuple` (#378); a builtin gives a value or throws an exception. The interpreter (`crates/eval`, #286)
 depends on this crate.
 
 **Use it when** you need a Julia value as the interpreter holds it, or the outcome of evaluating.
@@ -18,7 +18,7 @@ beyond M4's (M6 extends these).
 | `int64` | `Int64` builtins on two's complement words (`specs/Int64.antt`): `add`, `sub`, `mul`, `neg` wrap; `div`, `fld`, `cld`, `remainder`, `modulo` give an `Outcome`, `DivideError` on a zero divisor and on `typemin ÷ -1` for `div`, `fld` and `cld` (whose `rem` and `mod` are 0); `less`; `band`, `bor`, `bxor`, `bnot`; `shl`, `sshr` (`>>`), `ushr` (`>>>`) by any `Int64` count, a negative one shifting the other way. |
 | `print` | Julia's `print` of an `Int64` (`print_int`: a `-`, then the decimal magnitude, `push_decimal`), a `Bool` (`print_bool`) and `nothing` (`print_nothing`), as bytes after what an output `Vec` holds (`specs/Print.antt`). A `Float64` (`print_float`): `NaN` whatever its sign, then the sign, then `Inf`, `0.0`, or its shortest digits (`shortest`) laid out as Julia's `writeshortest` does (`layout`): plain while the decimal point is from 3 places left of the first digit to 6 right (`0.0001`, `123456.789`, `100000.0`), and otherwise `d.ddde±x` (`1.0e6`, `1.5e-7`). |
 | `shortest` | `shortest(bits)`: a positive finite `Float64`'s shortest decimal, as Julia's Ryu (`Base.Ryu.reduce_shortest`) gives it: the digits (a `Nat`) and the decimal exponent plus 400 (`specs/Shortest.antt`). An exact search over `Nat`, everything scaled by 2^1077 · 10^400: from 10^309 down, the first power of ten at which the float's floor or ceiling lies in its rounding interval (ends included when the significand is even; lopsided at a binade's first float), the nearer of the two, ties to even. Powers of ten above the interval's top are passed by comparison alone. Printing's digits (#289). |
-| `values` | `Value` (`Int(u64)`, an `Int64` as its two's complement word; `Float(f64)`; `Bool`; `Nothing`), `Exception` (M4's: `DivideError`, `InexactError`, `MethodError(name)`, `UndefVarError(name)`, `TypeError`, `StackOverflowError`, and `Unsupported` for what M4 doesn't support yet), `Outcome` (`Ok(value)` or `Thrown(exception)`), each with a `Model` to its spec type; `same`, Julia's `===` (`specs.identical`: a float by its bits); and `Show` for each, for tests. |
+| `values` | `Value` (`Int(u64)`, an `Int64` as its two's complement word; `Float(f64)`; `Bool`; `Nothing`; `Tuple(Vec<Value>)`, modelled as `specs.tuple (specs.of_list xs)`), with a written `Clone` (proved equal to the original) and `PartialEq` (`==` is `same`, so tests compare floats by their bits), `Exception` (M4's: `DivideError`, `InexactError`, `MethodError(name)`, `UndefVarError(name)`, `TypeError`, `StackOverflowError`, and `Unsupported` for what M4 doesn't support yet), `Outcome` (`Ok(value)` or `Thrown(exception)`), each with a `Model` to its spec type; `same`, Julia's `===` (`specs.identical`: a float by its bits); and `Show` for each, for tests. |
 
 ## Specs
 
@@ -28,12 +28,22 @@ beyond M4's (M6 extends these).
 | [`Int64.antt`](specs/Int64.antt) | The `Int64` builtins over words: `is_neg`, `mag`, `of_signed`, the quotient and remainder toward zero, and each builtin. |
 | [`Print.antt`](specs/Print.antt) | `decimal` (with `decimal_go`, the digits by fuel), `print_int`, `print_bool`, `print_nothing`, and for floats `zeros`, `layout` and `print_float`. |
 | [`Shortest.antt`](specs/Shortest.antt) | `field`, `binade`, `significand`, `unit`, `value`, `low_end`, `high_end`, `inside`, `ten`, `at` (the candidate at a power of ten), `search`, `shortest`. |
-| [`Lib.antt`](specs/Lib.antt) | `Value` (a float is Rattle's IEEE `Float`, which `f64` is), `signed` (the `Int64` a word stands for), `identical`, `Exception`, `Outcome`. |
+| [`Lib.antt`](specs/Lib.antt) | `Value` and `Values` (a `mutual` pair, since AnTT's data types can't hold a `List Value`: `tuple : Values → Value`, with `of_list` and `to_list`; a float is Rattle's IEEE `Float`, which `f64` is), `size` and `sizes` (a measure for recursion over values), `signed` (the `Int64` a word stands for), `identical` and `identical_all` (`===`, elementwise on tuples), `Exception`, `Outcome`. |
+
+## Lemmas
+
+[`lemmas/Elements.antt`](lemmas/Elements.antt), exported as `Rattle.base.specs.Lemmas.Elements` for
+the crates built on base: `element_is_smaller` (an element of a tuple is smaller than the tuple, by
+`size`), which ends recursion over a tuple's elements (eval's `print_value`).
 
 ## How it is checked
 
 - **Proofs:** `same` returns exactly `specs.identical`. Two planted bugs were refused when it was
-  written (floats compared with `==`, which gets NaN and `-0.0` wrong; `nothing` not itself).
+  written (floats compared with `==`, which gets NaN and `-0.0` wrong; `nothing` not itself), and
+  four for tuples (#378: the first element skipped, a shorter second tuple not checked, a clone
+  dropping an element, and a false lemma on lengths). Recursion over a tuple's elements (`same`,
+  `clone`, `drop`, `show_value`) ends by `size` (`proofs/Values.antt`). `==`'s laws (symmetric and
+  transitive) are proved by mutual induction in `proofs/Impls.antt`.
 - **The differential test:** [`tools/difftest.py`](../../tools/difftest.py) `base` runs each `Int64`
   builtin through [`driver`](driver) on edge words and shift counts (small, around 64, negative),
   against Julia's `Int64` ([`tools/difftest/base.jl`](../../tools/difftest/base.jl)), with
@@ -52,8 +62,9 @@ beyond M4's (M6 extends these).
 - **Shortest digits:** `fshort` against Julia's `Base.Ryu.reduce_shortest` agrees on 60,000 floats over three seeds (zeros, subnormals, extremes, NaN payloads skipped) and 20 regressions (2^53 and its neighbours, 1e21 to 1e23, a binade's first float). Seven planted bugs in `shortest` were refused (ties, the lopsided interval, the even ends, the search's start, the skip's guard and its bound).
 - **Remainders:** `frem` and `fround` against Julia's `rem` and `round` agree on 40,000 cases and 18 regressions (signed zeros, subnormals, 1e308 rem 1e-308, ties); three planted bugs in `frem` and `fmod` were refused.
 - **Printing floats:** `printf` against Julia's `string(x)` agrees on 60,000 floats over three seeds (any pattern, and values from 10^-6 to 10^8 where the layout changes) and 18 regressions. Five planted bugs in the layout were refused.
-- **Tests:** `src/values/tests.rt`: `same` on NaN, `±0.0`, mixed types; `Show` of each value and
-  outcome.
+- **Tests:** `src/values/tests.rt`: `same` on NaN, `±0.0`, mixed types, and tuples (element by
+  element, lengths, floats at any depth, a tuple against other values); a clone is the same value;
+  `Show` of each value and outcome.
 
 ## Pitfalls
 
@@ -63,3 +74,7 @@ beyond M4's (M6 extends these).
 
 - **`===` is by bits for floats.** `==` is IEEE equality, under which a NaN isn't itself and
   `0.0 == -0.0`; Julia's `===` (and so `same`) is the reverse on both.
+- **A type that recurs under a model gets no derived `Clone` or `PartialEq`** (Rattle's rule), so
+  `Value`'s are written; `Drop` still derives, and needs `values-Value-impl-Drop-drop-size`. A
+  trait method's measure can't be stated over the spec's type, so `Show` calls `show_value`, a free
+  function whose measure is `size`.
