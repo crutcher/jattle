@@ -19,6 +19,7 @@ use syntax::tree::{Head, Node};
 use syntax::validate::parse_validated;
 
 ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.syntax.specs.Validate as v };
 
 /// The parser's nesting bound (`specs.depth`).
 pub const DEPTH: usize = 2000;
@@ -177,6 +178,22 @@ pub fn before_error(nodes: &[Node]) -> Option<Vec<Node>>
     Some(kept)
 }
 
+/// A syntax error's line: that of the top-level statement holding the first error node
+/// (`specs.err_line`).
+fn err_line(src: &[u8], nodes: &[Node]) -> Option<usize>
+    requires { v.leaf_span nodes.now < 2 ^ 60 }
+    ensures { result ≡ specs.err_line src.now nodes.now }
+{
+    if nodes.len() < 2 {
+        return None;
+    }
+    let Some(err) = first_error(nodes) else {
+        return None
+    };
+    let s = child_with(nodes, nodes.len() - 2, err);
+    Some(lines::line_at(src, lines::bytes_before(nodes, s)))
+}
+
 /// A source's ending, with what the program prints appended to `out` (`specs.interpret`).
 pub fn interpret(src: &[u8], out: &mut Vec<u8>) -> Ending
     ensures { result ≡ (specs.interpret src.now).0 }
@@ -201,20 +218,27 @@ pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>) -
     let mut at: u64 = 0;
     if has_error(&found) {
         // The statements before the first error run, as Julia's `include` runs them (#315).
-        return match before_error(&nodes) {
+        let mut salvaged: Option<usize> = None;
+        let e = match before_error(&nodes) {
             None => Ending::SyntaxError,
             Some(kept) => match to_expr(src, &kept) {
                 None => {
-                    *line = lines::stmt_line(src, &kept, 0);
+                    salvaged = lines::stmt_line(src, &kept, 0);
                     Ending::SyntaxError
                 }
                 Some(x) => {
                     let e = settle(lowered(x, out, &mut at));
-                    *line = lines::stmt_line(src, &kept, at);
+                    salvaged = lines::stmt_line(src, &kept, at);
                     e
                 }
             },
         };
+        // The statement that stopped the run, or else the error's.
+        *line = match salvaged {
+            Some(l) => Some(l),
+            None => err_line(src, &nodes),
+        };
+        return e;
     }
     match to_expr(src, &nodes) {
         None => {

@@ -17,7 +17,7 @@ gives.
 | Item | Contract |
 |---|---|
 | `interpret(src, out)` | `specs.interpret src`: `TooLarge` for a source of 2^60 bytes or more (the parser's bound); if a diagnostic is an error, the top-level statements before the first that holds an error node run, as Julia's `include` runs them (#315), and then `SyntaxError`, unless one of them ends otherwise (`before_error`, `partial`, `settle`); with no `Expr`, `SyntaxError`; else how `run_program` with fuel `FUEL` ends it (`lowered`). The output, what the run writes to stdout, is appended to `out`. |
-| `interpret_line(src, out, line)` | `interpret`, and `line` the line of the top-level statement that stopped the run, if one did (`specs.run_line`, #360): what `julia FILE` prints after an uncaught error, `in expression starting at FILE:LINE`. `interpret` calls it. `lines` reads the line off the parse: the top-level statements (`top_stmts`), a node's first byte (`first_byte`), and a byte's line (`line_at`), each equal to `specs/Lines.antt`. |
+| `interpret_line(src, out, line)` | `interpret`, and `line` the line of the top-level statement that stopped the run, if one did (`specs.run_line`, #360): what `julia FILE` prints after an uncaught error, a syntax error or a lowering error, `in expression starting at FILE:LINE`. `interpret` calls it. `lines` reads the line off the parse: the top-level statements (`top_stmts`), a node's first byte (`first_byte`), and a byte's line (`line_at`), each equal to `specs/Lines.antt`. |
 | `Ending` | `Ran(Outcome)`, `SyntaxError`, `TooLarge`, `LoweringError` (Julia's `syntax:` error, from lowering), `RanOut` (a statement out of fuel) (`specs.Ending`). |
 | `DEPTH`, `FUEL` | The parser's nesting bound, 2000 (#108), and the evaluator's fuel, 1,000,000 steps a statement. |
 
@@ -43,7 +43,10 @@ gives.
   (`proofs/Lines.antt`, `proofs/Run.antt`), the latter with lower's exported `run_program_at-run`.
   Five planted bugs were refused (a newline counted twice, an inner node's bytes counted, the
   statements off by one twice, the stopping statement off by one). `src/tests.rt` checks five
-  programs' lines, which `jattle` prints as Julia 1.14 does.
+  programs' lines, which `jattle` prints as Julia 1.14 does. A syntax error's line (`err_line`): the
+  statement holding the first error node, unless a statement before it stopped the run; three more
+  planted bugs were refused (the search from the root, the error's line preferred, a byte too many),
+  and seven programs' lines (syntax and lowering errors among them) agree with Julia 1.14.
 - **Tests:** through [`jattle`](jattle) and the conformance programs (#292). Its parts are each
   difftested against Julia (`syntax`, `ast`, `eval`, `lower`).
 
