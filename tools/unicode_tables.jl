@@ -45,6 +45,8 @@ tables = [
     ("operator", "Operators of one character", isop),
     ("operator_without_suffix", "Operators that take no suffix", c -> isop(c) && !T.optakessuffix(kindof(c))),
     ("print", "Printable characters, as Julia's `isprint`, which `repr` uses", isprint),
+    ("zero_width", "Characters of no width, as Julia's `textwidth` (a syntax error's marker line, #533)", c -> textwidth(c) == 0),
+    ("wide", "Characters two columns wide, as Julia's `textwidth` (#533)", c -> textwidth(c) == 2),
 ]
 
 const_name(name) = uppercase(name)
