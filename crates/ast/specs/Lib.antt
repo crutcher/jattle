@@ -25,10 +25,16 @@ pub data Lit : Type 0 where
   float : Bool → Bool → Scaled → Lit
   bool : Bool → Lit
 
+-- Where a node is in the source (#360): its first byte, and the byte after its last.
+pub record Span : Type 0 where
+  pub start : ℕ
+  pub stop : ℕ
+
 pub data Expr : Type 0 where
   lit : Lit → Expr
   sym : List ℕ → Expr
-  head : Head → Expr
+  -- A node's head, with the node's span.
+  head : Head → Span → Expr
   -- `kw`, the head of a keyword argument (`(kw x 1)`), which no green node has.
   kw : Expr
   app : Expr → Expr → Expr
@@ -40,7 +46,7 @@ pub data Expr : Type 0 where
 abbrev pub size : Expr → ℕ
 size (lit _) = 1
 size (sym _) = 1
-size (head _) = 1
+size (head _ _) = 1
 size kw = 1
 size (named _) = 1
 size (app f a) = size f + size a + 1
@@ -67,8 +73,8 @@ is_app (app f a) = true
 is_app other = false
 
 -- A node: its head applied to its arguments.
-abbrev pub node : Head → List Expr → Expr
-node h args = apply (head h) args
+abbrev pub node : Head → Span → List Expr → Expr
+node h sp args = apply (head h sp) args
 
 -- A leaf, from its text: a literal, or a symbol (an identifier, or an operator in call position,
 -- which the parser gives the identifier's kind). A number's leaf may start with its sign (`-1`).
@@ -100,13 +106,13 @@ only other = none
 -- An `=` argument is a keyword argument, `(kw x v)`, in a prefix call (JuliaSyntax's
 -- `_fixup_Expr_children!`, after it has stripped the argument's parentheses).
 abbrev pub to_kw : Expr → Expr
-to_kw (app (app (head h) a) b) = cond (same_head h (HeadToken Eq)) (app (app kw a) b) (app (app (head h) a) b)
+to_kw (app (app (head h sp) a) b) = cond (same_head h (HeadToken Eq)) (app (app kw a) b) (app (app (head h sp) a) b)
 to_kw e = e
 
 -- Whether an expression is a `parameters` node (`f(a; x = 1)`'s part after the `;`).
 abbrev pub is_params : Expr → Bool
 is_params (app f a) = is_params f
-is_params (head h) = same_head h Parameters
+is_params (head h sp) = same_head h Parameters
 is_params other = false
 
 -- A `parameters` node's `=` children as `kw`.
@@ -142,29 +148,29 @@ first_arg g [] = []
 first_arg g (a ∷ rest) = g a ∷ rest
 
 -- An `elseif`'s condition, in a block (where Julia keeps its line number).
-abbrev pub in_block : Expr → Expr
-in_block c = app (head Block) c
+abbrev pub in_block : Span → Expr → Expr
+in_block sp c = app (head Block sp) c
 
 -- Whether an expression is a node with head `h`.
 abbrev pub has_head : Head → Expr → Bool
 has_head h (app f a) = has_head h f
-has_head h (head g) = same_head g h
+has_head h (head g sp) = same_head g h
 has_head h other = false
 
 -- An iteration spec, `x in xs` (also written `=` and `∈`), as `x = xs`.
 abbrev pub to_eq : Expr → Expr
-to_eq (app (app (head h) a) b) = cond (same_head h (HeadToken KwIn)) (app (app (head (HeadToken Eq)) a) b) (app (app (head h) a) b)
+to_eq (app (app (head h sp) a) b) = cond (same_head h (HeadToken KwIn)) (app (app (head (HeadToken Eq) sp) a) b) (app (app (head h sp) a) b)
 to_eq e = e
 
 -- An `iteration` node's specs, each `=`, under a `block`.
 abbrev pub retag : Expr → Expr
 retag (app f a) = app (retag f) (to_eq a)
-retag (head h) = cond (same_head h Iteration) (head Block) (head h)
+retag (head h sp) = cond (same_head h Iteration) (head Block sp) (head h sp)
 retag e = e
 
 -- A `for`'s iteration (`_append_iterspec!`): one spec alone, several in a block.
 abbrev pub iterspec : Expr → Expr
-iterspec (app (head h) a) = cond (same_head h Iteration) (to_eq a) (app (head h) a)
+iterspec (app (head h sp) a) = cond (same_head h Iteration) (to_eq a) (app (head h sp) a)
 iterspec e = cond (has_head Iteration e) (retag e) e
 
 -- A `let`'s bindings: one name, `=` or `::` alone leaves its block.
@@ -173,15 +179,15 @@ lone (sym t) = true
 lone e = has_head (HeadToken Eq) e || has_head (HeadToken ColonColon) e
 
 abbrev pub let_binds : Expr → Expr
-let_binds (app (head h) a) = cond (same_head h Block && lone a) a (app (head h) a)
+let_binds (app (head h sp) a) = cond (same_head h Block && lone a) a (app (head h sp) a)
 let_binds e = e
 
 -- `x += y`: the green tree's `op=` over `x`, `+` and `y` is `+=` over `x` and `y`; an `op=` over its
 -- operator alone (`:+=`, 1.14) is the symbol `+=`.
-abbrev pub op_eq : List Expr → Expr
-op_eq (l ∷ sym t ∷ r ∷ []) = app (app (named (t ++ (61 ∷ []))) l) r
-op_eq (sym t ∷ []) = sym (t ++ (61 ∷ []))
-op_eq args = node OpEq args
+abbrev pub op_eq : Span → List Expr → Expr
+op_eq sp (l ∷ sym t ∷ r ∷ []) = app (app (named (t ++ (61 ∷ []))) l) r
+op_eq sp (sym t ∷ []) = sym (t ++ (61 ∷ []))
+op_eq sp args = node OpEq sp args
 
 -- Whether a head is one of these.
 abbrev pub is_m5 : Head → Bool
@@ -189,30 +195,30 @@ is_m5 h = same_head h (HeadToken Question) || same_head h OpEq || same_head h (H
   || same_head h (HeadToken KwFor) || same_head h (HeadToken KwLet)
 
 -- `?:` is `if`; `op=` its operator's head; and the first argument of `elseif`, `for` and `let` as above.
-abbrev pub m5_node : Head → List Expr → Expr
-m5_node h args =
-    cond (same_head h (HeadToken Question)) (node (HeadToken KwIf) args)
-      (cond (same_head h OpEq) (op_eq args)
-        (cond (same_head h (HeadToken KwElseif)) (node h (first_arg in_block args))
-          (cond (same_head h (HeadToken KwFor)) (node h (first_arg iterspec args))
-            (node h (first_arg let_binds args)))))
+abbrev pub m5_node : Head → Span → List Expr → Expr
+m5_node h sp args =
+    cond (same_head h (HeadToken Question)) (node (HeadToken KwIf) sp args)
+      (cond (same_head h OpEq) (op_eq sp args)
+        (cond (same_head h (HeadToken KwElseif)) (node h sp (first_arg (in_block sp) args))
+          (cond (same_head h (HeadToken KwFor)) (node h sp (first_arg iterspec args))
+            (node h sp (first_arg let_binds args)))))
 
 -- ---- Calls, parentheses, and every other head
 
-abbrev pub call_expr : Node → List Expr → Expr
-call_expr n args =
-    cond (same_head n.head Parens) (elim (only args) [ | some a ↦ a | none ↦ node n.head args ])
-      (cond (same_head n.head Call && is_infix n) (node n.head (swap args)) (node n.head (keywords (prefix_call n) false (cond (prefix_call n) (move_params args) args))))
+abbrev pub call_expr : Node → Span → List Expr → Expr
+call_expr n sp args =
+    cond (same_head n.head Parens) (elim (only args) [ | some a ↦ a | none ↦ node n.head sp args ])
+      (cond (same_head n.head Call && is_infix n) (node n.head sp (swap args)) (node n.head sp (keywords (prefix_call n) false (cond (prefix_call n) (move_params args) args))))
 
 -- An inner node, from its arguments in source order.
 -- `..` or `...` as a name (1.14): its numeric flags count the dots.
 abbrev pub dots_name : ℕ → List ℕ
 dots_name flags = cond (eqb (flags / 256 % 256) 2) (46 ∷ 46 ∷ []) (46 ∷ 46 ∷ 46 ∷ [])
 
-abbrev pub inner_expr : Node → List Expr → Expr
-inner_expr n args =
+abbrev pub inner_expr : Node → Span → List Expr → Expr
+inner_expr n sp args =
     cond (same_head n.head DotsIdentifier) (sym (dots_name n.flags))
-      (cond (is_m5 n.head) (m5_node n.head args) (call_expr n args))
+      (cond (is_m5 n.head) (m5_node n.head sp args) (call_expr n sp args))
 
 -- A subtree read so far: how many green nodes it has, and its `Expr`, or none for trivia.
 pub record Entry : Type 0 where
@@ -232,14 +238,19 @@ take_args (suc f) count (e ∷ rest) acc =
     cond (eqb count 0) (some (acc, e ∷ rest))
       (cond (leb e.size count) (take_args f (count - e.size) rest (keep e.expr acc)) none)
 
--- One green node, read with the entries before it; `at` is where its bytes start, if a leaf.
+-- An inner node's span, `at` being where the bytes after its subtree start.
+abbrev pub inner_span : Node → ℕ → Span
+inner_span n at = record { start = at - n.span; stop = at }
+
+-- One green node, read with the entries before it; `at` is where its bytes start, if a leaf, and where
+-- the bytes after its subtree start, if not.
 abbrev pub step : List ℕ → Node → ℕ → List Entry → Option (List Entry)
 step src n at stack =
     cond n.leaf
       (some (record { size = 1; expr = cond (is_trivia n) none (some (leaf_expr (take n.span (drop at src)) n.head)) } ∷ stack))
       (cond (same_head n.head Tombstone) (some (record { size = 1; expr = none } ∷ stack)) (elim (take_args n.descendants n.descendants stack []) [
         | none ↦ none
-        | some r ↦ some (record { size = suc n.descendants; expr = cond (is_trivia n) none (some (inner_expr n r.0)) } ∷ r.1)
+        | some r ↦ some (record { size = suc n.descendants; expr = cond (is_trivia n) none (some (inner_expr n (inner_span n at) r.0)) } ∷ r.1)
       ]))
 
 -- The entries of the nodes left, from byte `at`.
