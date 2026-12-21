@@ -71,11 +71,12 @@ the conformance run (#292) will use it.
     bugs were refused (a branch's sense, a statement's value one place off, a call's print dropped,
     a step skipping a statement, Base's names read as Main's, assignment to any global, and a
     one-byte print dropped).
-- **Tests of `eval_ir`:** `src/eval_ir_tests.rt` runs hand-built `CodeInfo` shaped as Julia lowers
+- **Tests of `eval_ir`** (with `expect`: `Run`, `Event`, `Stream` and `BindingKind` have `PartialEq` and
+  `Show`): `src/eval_ir_tests.rt` runs hand-built `CodeInfo` shaped as Julia lowers
   M5's forms: a global set and printed, a loop over slots, an undefined slot and an unbound global
   (`UndefVarError`), a non-`Bool` condition (`TypeError`), a print before an exception (both
   events, in order), and an endless loop (out of fuel). `eval_ir ∘ lower` against the tree
-  evaluator waits for lowering (#335).
+  evaluator is `lower`'s property `lowers_as_evaluated` (#335).
 - **Planted bugs in `eval`:** eight were refused:
   - a chain's operands in order (no hoisting);
   - `||` evaluating its right side after `true`;

@@ -1,0 +1,285 @@
+-- Lowering (#335, layer 2): a resolved top-level expression (`Scopes.antt`'s `Res`) to the labelled
+-- linear form (`ir`'s `Linear.antt`), as JuliaLowering's `compile` linearizes. Each form gives an
+-- operand that holds its value, and emits the statements that compute it:
+-- - a slot or a Main global is read by a statement of its own, where it stands, so a call's
+--   arguments are read left to right as the tree evaluator reads them;
+-- - a call's callee is Base's name (`global base f`), where Julia 1.14 reads `Main.:f` and calls the
+--   value: function values are M7's (#368 lists the difference);
+-- - `&&`, `||`, a comparison chain and `if` branch to labels, and their values meet in a slot of their
+--   own, past the bindings' slots (Julia's `@_n`);
+-- - `while` jumps back to its condition; `break` and `continue` jump to the innermost loop's labels;
+-- - a block's locals are made undefined as it is entered (`NewvarNode`), so each iteration of a loop
+--   starts them afresh; a `let`'s block, after its variable's value is computed outside it and before
+--   the variable takes it;
+-- - what M5 doesn't lower (`for`, #373; keyword arguments; a literal no `Int64` holds, #293; other heads)
+--   is `unreachable`, which `eval_ir` reports as unsupported.
+-- Fuel bounds the recursion, as `desugar`'s does: each level gives the next `cmp n` to its helpers.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.List use length, replicate
+from std.Bool use Bool, cond, true, false, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from RattleGenerated.Prelude use min
+from Rattle.base.specs use Value, bool, nothing, ok, thrown
+from Rattle.ast.specs use Lit
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.ir.specs use main, base
+from Rattle.ir.specs.Linear use
+    LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
+    l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear
+from Rattle.lower.specs.Scopes use
+    Res, r_lit, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void
+use Rattle.eval.specs.Eval as e
+
+-- ---- The builder
+
+-- Counters stop at 2^64 - 1, as a machine word's saturating addition does; no program reaches it (it
+-- would need that many statements).
+abbrev pub top : ℕ
+top = 18446744073709551615
+
+abbrev pub sat_add : ℕ → ℕ → ℕ
+sat_add a b = min (a + b) top
+
+-- What has been emitted, and the counters of temporaries, labels and merge slots.
+pub record Build : Type 0 where
+  pub items : List Item
+  pub temps : ℕ
+  pub labels : ℕ
+  pub extra : ℕ
+
+abbrev pub empty : Build
+empty = record { items = []; temps = 0; labels = 0; extra = 0 }
+
+-- A statement, named by the next temporary.
+abbrev pub emit : LStmt → Build → LOperand × Build
+emit s b = (l_temp (Build.temps b),
+  record { items = Build.items b ++ (item (Build.temps b) s ∷ []); temps = sat_add (Build.temps b) 1;
+           labels = Build.labels b; extra = Build.extra b })
+
+-- A statement whose value isn't used.
+abbrev pub emit_ : LStmt → Build → Build
+emit_ s b = (emit s b).1
+
+abbrev pub new_label : Build → ℕ × Build
+new_label b = (Build.labels b,
+  record { items = Build.items b; temps = Build.temps b; labels = sat_add (Build.labels b) 1; extra = Build.extra b })
+
+abbrev pub place : ℕ → Build → Build
+place l b = record { items = Build.items b ++ (label l ∷ []); temps = Build.temps b; labels = Build.labels b; extra = Build.extra b }
+
+-- The bindings' slots, and the labels that continue and break each enclosing loop, the innermost first.
+pub record Ctx : Type 0 where
+  pub slots : ℕ
+  pub loops : List (ℕ × ℕ)
+
+-- A slot where branches meet, past the bindings' slots.
+abbrev pub merge_slot : Ctx → Build → ℕ × Build
+merge_slot c b = (sat_add (sat_add (Ctx.slots c) (Build.extra b)) 1,
+  record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = sat_add (Build.extra b) 1 })
+
+abbrev pub nothing_op : LOperand
+nothing_op = l_literal nothing
+
+-- What isn't lowered: `unreachable`, which throws when it runs.
+abbrev pub unsupported : Build → LOperand × Build
+unsupported b = (nothing_op, emit_ l_unreachable b)
+
+-- `s = v`.
+abbrev pub set_to : ℕ → LOperand → Build → Build
+set_to s v b = emit_ (l_assign (l_to_slot s) (l_rhs_atom v)) b
+
+-- An assignment's target takes a value, which is the assignment's.
+abbrev pub assigned : LTarget → LOperand × Build → LOperand × Build
+assigned t r = (r.0, emit_ (l_assign t (l_rhs_atom r.0)) r.1)
+
+-- A block's locals, undefined.
+abbrev pub newvars : List ℕ → Build → Build
+newvars [] b = b
+newvars (k ∷ ks) b = newvars ks (emit_ (l_newvar (sat_add k 1)) b)
+
+-- A literal: its value, or unsupported (a wide integer, #293).
+abbrev pub literal : Lit → Build → LOperand × Build
+literal l b = elim (e.lit_value l) [ | ok v ↦ (l_literal v, b) | thrown x ↦ unsupported b ]
+
+-- ---- Spines
+
+-- An application's bottom and its arguments, in order: below an application whose later arguments
+-- are `acc`.
+abbrev pub rspine_go : Res → List Res → Res × List Res
+rspine_go (r_app f a) acc = rspine_go f (a ∷ acc)
+rspine_go x acc = (x, acc)
+
+abbrev pub rspine : Res → Res × List Res
+rspine x = rspine_go x []
+
+-- ---- The forms, given `go`, which lowers a part
+
+-- Each in order: their operands.
+abbrev pub values : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → List LOperand × Build
+values go c [] b = ([], b)
+values go c (x ∷ xs) b = let r = go c x b in let rs = values go c xs r.1 in (r.0 ∷ rs.0, rs.1)
+
+-- Statements in order: the last one's value, `nothing` for none.
+abbrev pub seq_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+seq_node go c [] b = (nothing_op, b)
+seq_node go c (x ∷ []) b = go c x b
+seq_node go c (x ∷ y ∷ zs) b = seq_node go c (y ∷ zs) (go c x b).1
+
+-- `f(args...)` of a builtin by its name. A keyword argument (`(kw k v)`, whose spine's bottom isn't a
+-- head) is unsupported where it stands.
+abbrev pub call_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+call_node go c (global f ∷ args) b = let r = values go c args b in emit (l_call (l_global base f ∷ r.0)) r.1
+call_node go c other b = unsupported b
+
+-- `x op y`, where `op` is a builtin's name.
+abbrev pub call_op : Res → LOperand → LOperand → Build → LOperand × Build
+call_op (global f) x y b = emit (l_call (l_global base f ∷ x ∷ y ∷ [])) b
+call_op other x y b = unsupported b
+
+-- Where branches meet: the slot read.
+abbrev pub meet : ℕ → ℕ → Build → LOperand × Build
+meet s l b = emit (l_atom (l_slot s)) (place l b)
+
+-- `x && y`: `y`'s value if `x` holds, else `false`; a non-`Bool` `x` is a `TypeError` at the branch.
+abbrev pub and_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+and_node go c (x ∷ y ∷ []) b =
+  let rx = go c x b in
+  let lf = new_label rx.1 in
+  let le = new_label lf.1 in
+  let s = merge_slot c le.1 in
+  let ry = go c y (emit_ (l_gotoifnot rx.0 lf.0) s.1) in
+  let b1 = emit_ (l_goto le.0) (set_to s.0 ry.0 ry.1) in
+  meet s.0 le.0 (set_to s.0 (l_literal (bool false)) (place lf.0 b1))
+and_node go c other b = unsupported b
+
+-- `x || y`: `true` if `x` holds, else `y`'s value.
+abbrev pub or_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+or_node go c (x ∷ y ∷ []) b =
+  let rx = go c x b in
+  let lr = new_label rx.1 in
+  let le = new_label lr.1 in
+  let s = merge_slot c le.1 in
+  let b1 = emit_ (l_goto le.0) (set_to s.0 (l_literal (bool true)) (emit_ (l_gotoifnot rx.0 lr.0) s.1)) in
+  let ry = go c y (place lr.0 b1) in
+  meet s.0 le.0 (set_to s.0 ry.0 ry.1)
+or_node go c other b = unsupported b
+
+-- A chain's later links: each comparison holds, or the chain is false; the right operand of one is
+-- the left of the next.
+abbrev pub links : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → LOperand → List Res → ℕ → Build → LOperand × Build
+links go c prev t [] lf b = (t, b)
+links go c prev t (op ∷ z ∷ rest) lf b =
+  let rz = go c z (emit_ (l_gotoifnot t lf) b) in
+  let t2 = call_op op prev rz.0 rz.1 in
+  links go c rz.0 t2.0 rest lf t2.1
+links go c prev t other lf b = unsupported b
+
+-- `a < b <= c`: the operands left to right, each comparison after its right operand.
+abbrev pub chain_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+chain_node go c (a ∷ op ∷ y ∷ rest) b =
+  let ra = go c a b in
+  let ry = go c y ra.1 in
+  let t1 = call_op op ra.0 ry.0 ry.1 in
+  let lf = new_label t1.1 in
+  let le = new_label lf.1 in
+  let s = merge_slot c le.1 in
+  let r = links go c ry.0 t1.0 rest lf.0 s.1 in
+  let b1 = emit_ (l_goto le.0) (set_to s.0 r.0 r.1) in
+  meet s.0 le.0 (set_to s.0 (l_literal (bool false)) (place lf.0 b1))
+chain_node go c other b = unsupported b
+
+-- An `if`'s `else` (or `elseif`), or `nothing`.
+abbrev pub else_part : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+else_part go c [] b = (nothing_op, b)
+else_part go c (x ∷ xs) b = go c x b
+
+-- `if` (and `elseif`): the branch's value, or `nothing` with no `else`.
+abbrev pub if_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+if_node go c (k ∷ t ∷ rest) b =
+  let rk = go c k b in
+  let lx = new_label rk.1 in
+  let le = new_label lx.1 in
+  let s = merge_slot c le.1 in
+  let rt = go c t (emit_ (l_gotoifnot rk.0 lx.0) s.1) in
+  let b1 = place lx.0 (emit_ (l_goto le.0) (set_to s.0 rt.0 rt.1)) in
+  let rx = else_part go c rest b1 in
+  meet s.0 le.0 (set_to s.0 rx.0 rx.1)
+if_node go c other b = unsupported b
+
+-- `while`: the condition at the top; `continue` goes there, and `break` past the loop.
+abbrev pub while_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+while_node go c (k ∷ body ∷ []) b =
+  let top = new_label b in
+  let ex = new_label top.1 in
+  let rk = go c k (place top.0 ex.1) in
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c } in
+  let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) rk.1) in
+  (nothing_op, place ex.0 (emit_ (l_goto top.0) rb.1))
+while_node go c other b = unsupported b
+
+-- `break` and `continue` (`true`), outside a loop unsupported.
+abbrev pub jump_node : Bool → Ctx → Build → LOperand × Build
+jump_node is_continue c b = elim (Ctx.loops c) [
+  | [] ↦ unsupported b
+  | l ∷ ls ↦ (nothing_op, emit_ (l_goto (cond is_continue l.0 l.1)) b)
+]
+
+-- `return x`: the thunk's value.
+abbrev pub return_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+return_node go c [] b = (nothing_op, emit_ (l_ret nothing_op) b)
+return_node go c (x ∷ xs) b = let r = go c x b in (nothing_op, emit_ (l_ret r.0) r.1)
+
+-- An inner node, by its head.
+abbrev pub node : (Ctx → Res → Build → LOperand × Build) → Ctx → Head → List Res → Build → LOperand × Build
+node go c h args b =
+  cond (same_head h Call) (call_node go c args b) (
+  cond (same_head h Block || same_head h Toplevel) (seq_node go c args b) (
+  cond (same_head h (HeadToken AmpAmp)) (and_node go c args b) (
+  cond (same_head h (HeadToken BarBar)) (or_node go c args b) (
+  cond (same_head h Comparison) (chain_node go c args b) (
+  cond (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) (if_node go c args b) (
+  cond (same_head h (HeadToken KwWhile)) (while_node go c args b) (
+  cond (same_head h (HeadToken KwBreak)) (jump_node false c b) (
+  cond (same_head h (HeadToken KwContinue)) (jump_node true c b) (
+  cond (same_head h (HeadToken KwReturn)) (return_node go c args b) (unsupported b))))))))))
+
+-- An application by its spine: a node if its bottom is a head.
+abbrev pub app_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Res × List Res → Build → LOperand × Build
+app_node go c (r_head h, args) b = node go c h args b
+app_node go c other b = unsupported b
+
+-- ---- Lowering
+
+abbrev pub cmp : ℕ → Ctx → Res → Build → LOperand × Build
+cmp zero c x b = unsupported b
+cmp (suc n) c (r_lit l) b = literal l b
+cmp (suc n) c (slot k) b = emit (l_atom (l_slot (sat_add k 1))) b
+cmp (suc n) c (global x) b = emit (l_atom (l_global main x)) b
+cmp (suc n) c (set_slot k v) b = assigned (l_to_slot (sat_add k 1)) (cmp n c v b)
+cmp (suc n) c (set_global x v) b = assigned (l_to_global main x) (cmp n c v b)
+cmp (suc n) c (block ids body) b = cmp n c body (newvars ids b)
+cmp (suc n) c (init k v (block ids body)) b =
+  let r = cmp n c v b in cmp n c body (assigned (l_to_slot (sat_add k 1)) (r.0, newvars ids r.1)).1
+cmp (suc n) c (init k v body) b = cmp n c body (assigned (l_to_slot (sat_add k 1)) (cmp n c v b)).1
+cmp (suc n) c (r_seq x y) b = cmp n c y (cmp n c x b).1
+cmp (suc n) c void b = (nothing_op, b)
+cmp (suc n) c (r_head h) b = node (cmp n) c h [] b
+cmp (suc n) c (r_app f a) b = app_node (cmp n) c (rspine (r_app f a)) b
+cmp (suc n) c other b = unsupported b
+
+-- Enough fuel for any tree that fits in memory.
+abbrev pub fuel : ℕ
+fuel = 1152921504606846976
+
+-- A resolved top-level expression, with its bindings' names (slot `k + 1` is binding `k`), lowered:
+-- its value returned at the end.
+abbrev pub lower : List (List ℕ) → Res → Linear
+lower names r =
+  let c0 : Ctx = record { slots = length names; loops = [] } in
+  let res = cmp fuel c0 r empty in
+  let b = emit_ (l_ret res.0) res.1 in
+  record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;
+           slotnames = names ++ replicate (Build.extra b) []; nargs = 0 }

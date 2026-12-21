@@ -1,0 +1,294 @@
+//! Lowering end to end, checked with `expect`: a program's first statement desugared, resolved,
+//! lowered and numbered, its code well formed, and run by `eval_ir`. And a property of `check`: on
+//! generated M4 programs, `eval_ir ∘ lower` gives what the tree evaluator gives (#336), the outcome
+//! and every byte printed, and the lowered code is well formed.
+
+use base::values::{Exception, Outcome, Value};
+use check::{boolean, check_kept, word, Choices, Config, Property};
+use eval::eval_ir::{run_ir, Run};
+use eval::process::{start, Event, Process, Stream};
+use expect::{eq, expect_that, note, push_quoted, verify_that, Recorder, Show, Text};
+use ir::well_formed;
+
+use crate::{lower_first, tree_run};
+
+/// A program's first statement lowered and run: its ending, its process, and whether its code was
+/// well formed (none if it didn't lower).
+#[partial]
+fn run(src: &[u8]) -> Option<(Run, Process, bool)> {
+    if src.len() >= 0x1000000000000000 {
+        return None;
+    }
+    match lower_first(src) {
+        Some(ci) => {
+            let ok = well_formed(&ci);
+            let (r, p) = run_ir(1000000, &ci);
+            Some((r, p, ok))
+        }
+        None => None,
+    }
+}
+
+fn bytes(text: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(text);
+    v
+}
+
+/// What a run printed to stdout.
+fn stdout(p: &Process) -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in p.trace.iter() {
+        if let Event::Write(Stream::Stdout, b) = e {
+            out.extend_from_slice(b);
+        }
+    }
+    out
+}
+
+fn returned(v: Value) -> Run {
+    Run::Finished(Outcome::Ok(v))
+}
+
+fn threw(e: Exception) -> Run {
+    Run::Finished(Outcome::Thrown(e))
+}
+
+/// Checks that `src` lowers to well-formed code whose run ends as `want` and prints `printed`.
+#[partial]
+fn runs_as(r: &mut Recorder, src: &[u8], want: Run, printed: &[u8])
+    always io { ⊤ }
+{
+    let got = run(src);
+    let program = Program { text: bytes(src) };
+    match got {
+        Some((run, p, ok)) => {
+            if !(expect_that!(r, ok, eq(true)) & expect_that!(r, run, eq(want)) & expect_that!(r, stdout(&p), eq(bytes(printed)))) {
+                expect_that!(r, program, eq(Program { text: Vec::new() }));
+            }
+        }
+        None => {
+            expect_that!(r, program, eq(Program { text: Vec::new() }));
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn lowers_calls_and_globals() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    runs_as(&mut r, b"1 + 2 * 3", returned(Value::Int(7)), b"");
+    runs_as(&mut r, b"begin x = 2; y = x * 3; x + y end", returned(Value::Int(8)), b"");
+    runs_as(&mut r, b"begin print(1); println(2, 3); 4 end", returned(Value::Int(4)), b"123\n");
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn lowers_short_circuits_and_chains() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    runs_as(&mut r, b"true && false", returned(Value::Bool(false)), b"");
+    runs_as(&mut r, b"false || 1 < 2", returned(Value::Bool(true)), b"");
+    runs_as(&mut r, b"1 < 2 <= 2 < 3", returned(Value::Bool(true)), b"");
+    runs_as(&mut r, b"3 < 2 < 1", returned(Value::Bool(false)), b"");
+    // Only what runs prints: the chain stops at its first false comparison.
+    runs_as(&mut r, b"begin 2 < 1 < (print(9); 3) end", returned(Value::Bool(false)), b"");
+    runs_as(&mut r, b"1 && true", threw(Exception::TypeError), b"");
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn lowers_branches_and_lets() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    runs_as(&mut r, b"if 1 < 2\n 10\nelse\n 20\nend", returned(Value::Int(10)), b"");
+    runs_as(&mut r, b"if 2 < 1\n 10\nelseif 1 < 2\n 30\nend", returned(Value::Int(30)), b"");
+    runs_as(&mut r, b"if false\n 1\nend", returned(Value::Nothing), b"");
+    runs_as(&mut r, b"let a = 1, b = a + 1\n a * 10 + b\nend", returned(Value::Int(12)), b"");
+    runs_as(&mut r, b"1 < 2 ? 5 : 6", returned(Value::Int(5)), b"");
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn lowers_loops() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    runs_as(&mut r, b"begin i = 0; s = 0; while i < 4; global i += 1; global s += i; end; s end", returned(Value::Int(10)), b"");
+    // In a file, `i += 1` in a top-level loop is a new local (Julia's soft scope), read before it is
+    // assigned.
+    runs_as(&mut r, b"begin i = 0; while i < 4; i += 1; end end", threw(Exception::UndefVarError(bytes(b"i"))), b"");
+    // continue skips 2, break stops at 4, and the loop's locals are the let's.
+    runs_as(&mut r, b"let s = 0, i = 0\n while true\n i += 1\n i == 2 && continue\n i == 4 && break\n s += i\n end\n s\nend",
+        returned(Value::Int(4)), b"");
+    runs_as(&mut r, b"while false\nend", returned(Value::Nothing), b"");
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn reports_what_isnt_there() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    runs_as(&mut r, b"begin print(1); y + 1 end", threw(Exception::UndefVarError(bytes(b"y"))), b"1");
+    // A local read before it is assigned.
+    runs_as(&mut r, b"let\n local z\n z\nend", threw(Exception::UndefVarError(bytes(b"z"))), b"");
+    r.finish()
+}
+
+// ---- The property: lowering then `eval_ir` agrees with the tree evaluator
+
+/// A program's text, shown quoted.
+#[derive(PartialEq, Drop)]
+struct Program {
+    text: Vec<u8>,
+}
+
+impl Show for Program {
+    fn show(&self, out: &mut Text) {
+        push_quoted(out, &self.text, true);
+    }
+}
+
+const NAMES: [&[u8]; 3] = [b"x", b"y", b"z"];
+const BINARY: [&[u8]; 8] = [b"+", b"-", b"*", b"<", b"<=", b"==", b"!=", b"&"];
+const CALLED: [&[u8]; 4] = [b"div", b"rem", b"+", b"max"];
+
+/// An expression of M4's subset, `depth` levels deep at most.
+#[partial]
+fn expr(c: &mut Choices, depth: u64, out: &mut Vec<u8>) {
+    if depth == 0 || word(c, 0, 2) == 0 {
+        match word(c, 0, 3) {
+            0 => {
+                let n = word(c, 0, 9);
+                out.push(b'0' + n as u8);
+            }
+            1 => out.extend_from_slice(NAMES[word(c, 0, 2) as usize]),
+            2 => out.extend_from_slice(if boolean(c) { b"true" } else { b"false" }),
+            _ => out.extend_from_slice(b"nothing"),
+        }
+        return;
+    }
+    match word(c, 0, 7) {
+        0 => {
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.push(b' ');
+            out.extend_from_slice(BINARY[word(c, 0, 7) as usize]);
+            out.push(b' ');
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        1 => {
+            out.extend_from_slice(CALLED[word(c, 0, 3) as usize]);
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b", ");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        2 => {
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" && ");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        3 => {
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" || ");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        4 => {
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" < ");
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" <= ");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        5 => {
+            // In a block: `x = e` as a call's argument would be a keyword argument, even in parentheses.
+            out.extend_from_slice(b"begin ");
+            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+            out.extend_from_slice(b" = ");
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" end");
+        }
+        6 => {
+            out.extend_from_slice(if boolean(c) { b"print(" } else { b"println(" });
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        _ => {
+            out.extend_from_slice(b"(-");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+    }
+}
+
+/// A program: some statements in a `begin` block, so that every name is a global.
+#[partial]
+fn program(c: &mut Choices) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"begin\n");
+    let n = word(c, 1, 4);
+    let mut k = 0;
+    while k < n {
+        expr(c, 3, &mut out);
+        out.push(b'\n');
+        k += 1;
+    }
+    out.extend_from_slice(b"end\n");
+    out
+}
+
+/// `eval_ir ∘ lower` gives the tree evaluator's outcome and output, on well-formed code.
+struct LowersAsEvaluated;
+
+impl Property for LowersAsEvaluated {
+    #[partial]
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let src = program(c);
+        let shown = Program { text: bytes(&src) };
+        note!(why, shown);
+        let Some((want, printed)) = tree_run(&src) else { return true };
+        match run(&src) {
+            None => verify_that!(why, shown, eq(Program { text: Vec::new() })),
+            Some((got, p, ok)) => {
+                verify_that!(why, ok, eq(true))
+                    && verify_that!(why, got, eq(Run::Finished(want)))
+                    && verify_that!(why, stdout(&p), eq(printed))
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn lowering_agrees_with_the_tree_evaluator() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    check_kept(b"lowers_as_evaluated", &LowersAsEvaluated, &[], &mut r);
+    check::check(b"lowers_as_evaluated", &LowersAsEvaluated, Config { cases: 2000, seed: 1 }, &mut r);
+    r.finish()
+}
