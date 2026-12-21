@@ -11,7 +11,10 @@ from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from std.List use append_assoc, append-nil
 from Rattle.ir.specs.Linear use LOperand, LStmt
 from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
-from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base
+from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base, slot
+from Rattle.ir.specs.Linear use l_slot
+from Rattle.ir.specs.Linear use l_temp
+from Rattle.base.specs use undef_var_error
 from Rattle.ir.specs.Linear use l_call
 from Rattle.eval.specs.EvalIr use with_process
 from Rattle.eval.specs.Process use printed
@@ -70,6 +73,12 @@ temp-reads lin xs ys t s m v is h room =
 abbrev pub Keeps : ℕ → Machine → Machine → Type 0
 Keeps i m m' = (t : ℕ) → t < i → get_or (Frame.values (Machine.frame m')) t none ≡ get_or (Frame.values (Machine.frame m)) t none
 
+-- The machine agrees with `reval`'s state: the same process, and each local's slot holding what the
+-- local does.
+abbrev pub Agree : Machine → rv.RState → Type 0
+Agree m s = (Machine.process m ≡ rv.RState.process s)
+  × ((k : ℕ) → k < length (rv.RState.locals s) → get_or (Frame.slots (Machine.frame m)) k none ≡ get_or (rv.RState.locals s) k none)
+
 -- A statement's value, read in a machine that keeps it, reads alike.
 pub ssa-kept : (ci : CodeInfo) (j : ℕ) (m m' : Machine)
     → get_or (Frame.values (Machine.frame m')) (j - 1) none ≡ get_or (Frame.values (Machine.frame m)) (j - 1) none
@@ -101,7 +110,7 @@ keeps-trans i i' m m' m'' le k1 k2 = λ t lt. k2 t (grind (lt, le)) ∙ k1 t lt
 abbrev pub Sim : Linear → ℕ → ℕ → LOperand → Machine → rv.Flow → rv.RState → Type 0
 Sim lin j j' op m (rv.value v) s' =
   (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ at j' m') × Stable lin op (j' - 1) m' v
-  × (Machine.process m' ≡ rv.RState.process s') × Keeps (j - 1) m m'
+  × Agree m' s' × Keeps (j - 1) m m'
   × (length (Frame.values (Machine.frame m')) ≡ length (Frame.values (Machine.frame m)))
 Sim lin j j' op m (rv.threw y) s' =
   (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ ended (finished (thrown y)) m') × (Machine.process m' ≡ rv.RState.process s')
@@ -124,7 +133,7 @@ pub global-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) (b : lw
     (m : Machine) (s : rv.RState)
     → lw.Ctx.target c ≡ none → rv.RCtx.target rc ≡ none
     → Linear.items lin ≡ lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1 ++ post → numbered lin ≡ true
-    → Machine.process m ≡ rv.RState.process s
+    → Agree m s
     → count (lw.Build.items b) < length (Frame.values (Machine.frame m))
     → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1) + 1)
         (lw.cmp (suc n) c (sc.global x) b).0 m (rv.reval (suc f) rc (sc.global x) s).0 (rv.reval (suc f) rc (sc.global x) s).1
@@ -137,7 +146,7 @@ global-node n f c rc x b post lin m s tc trc is h same room =
   let j' : count (lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1) + 1 ≡ count xs + 2 = grind (tc, count-append xs (item1 ∷ [])) in
   let op : (lw.cmp (suc n) c (sc.global x) b).0 ≡ l_temp t = grind (tc) in
   let st : (rv.reval (suc f) rc (sc.global x) s).1 ≡ s = grind (trc) in
-  let ev : (rv.reval (suc f) rc (sc.global x) s).0 ≡ rv.flow_of (read_global x (Machine.process m)) = grind (trc, same) in
+  let ev : (rv.reval (suc f) rc (sc.global x) s).0 ≡ rv.flow_of (read_global x (Machine.process m)) = grind (trc, same.0) in
   let core : Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of (read_global x (Machine.process m))) s =
     elim (read_global x (Machine.process m)) as (λ o. read_global x (Machine.process m) ≡ o → Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) s) [
       | ok v ↦ λ e.
@@ -149,8 +158,8 @@ global-node n f c rc x b post lin m s tc trc is h same room =
                 ≡ get_or (Frame.values (Machine.frame (put_value (count xs + 1) v m))) (count xs + 1 - 1) none =
               grind (kept (count xs) (grind)) in
             grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) (put_value (count xs + 1) v m) m2 same-entry) in
-          (1, put_value (count xs + 1) v m, grind (walks, e), stable, grind (same), grind (keeps), grind (lengths))
-      | thrown y ↦ λ e. (1, m, grind (walks, e), same)
+          (1, put_value (count xs + 1) v m, grind (walks, e), stable, (same.0, same.1), grind (keeps), grind (lengths))
+      | thrown y ↦ λ e. (1, m, grind (walks, e), same.0)
     ] refl in
   grind (core, j', op, st, ev)
 
@@ -162,7 +171,7 @@ global-node n f c rc x b post lin m s tc trc is h same room =
 pub literal-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (l : Lit) (b : lw.Build) (post : List Item) (lin : Linear)
     (m : Machine) (s : rv.RState)
     → Linear.items lin ≡ lw.Build.items (lw.cmp (suc n) c (sc.r_lit l) b).1 ++ post
-    → Machine.process m ≡ rv.RState.process s
+    → Agree m s
     → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp (suc n) c (sc.r_lit l) b).1) + 1)
         (lw.cmp (suc n) c (sc.r_lit l) b).0 m (rv.reval (suc f) rc (sc.r_lit l) s).0 (rv.reval (suc f) rc (sc.r_lit l) s).1
 literal-node n f c rc l b post lin m s is same =
@@ -177,7 +186,7 @@ literal-node n f c rc l b post lin m s is same =
         let shape : Linear.items lin ≡ lw.Build.items b ++ (item (lw.Build.temps b) l_unreachable ∷ post) = grind (is, ev, append_assoc) in
         let j = count (lw.Build.items b) + 1 in
         let ends : Sim lin j (count (lw.Build.items b ++ (item (lw.Build.temps b) l_unreachable ∷ [])) + 1) (l_literal nothing)
-            m (rv.threw unsupported) s = (1, m, unreachable-walks lin (lw.Build.items b) post (lw.Build.temps b) m shape, same) in
+            m (rv.threw unsupported) s = (1, m, unreachable-walks lin (lw.Build.items b) post (lw.Build.temps b) m shape, same.0) in
         grind (ev, ends)
   ] refl
 
@@ -195,7 +204,7 @@ NodeSim n f c rc r =
   (b : lw.Build) → Extends b (lw.cmp n c r b).1
   × ((post : List Item) (lin : Linear) (m : Machine) (s : rv.RState)
      → Linear.items lin ≡ lw.Build.items (lw.cmp n c r b).1 ++ post → numbered lin ≡ true
-     → Machine.process m ≡ rv.RState.process s
+     → Agree m s
      → count (lw.Build.items (lw.cmp n c r b).1) ≤ length (Frame.values (Machine.frame m))
      → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp n c r b).1) + 1) (lw.cmp n c r b).0 m
          (rv.reval f rc r s).0 (rv.reval f rc r s).1)
@@ -211,7 +220,7 @@ AllStable lin ops vs i m = ⊥
 abbrev pub VSim : Linear → ℕ → ℕ → List LOperand → Machine → rv.Vals → rv.RState → Type 0
 VSim lin j j' ops m (rv.got vs) s' =
   (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ at j' m') × AllStable lin ops vs (j' - 1) m'
-  × (Machine.process m' ≡ rv.RState.process s') × Keeps (j - 1) m m'
+  × Agree m' s' × Keeps (j - 1) m m'
   × (length (Frame.values (Machine.frame m')) ≡ length (Frame.values (Machine.frame m)))
 VSim lin j j' ops m (rv.stopped (rv.threw y)) s' =
   (k : ℕ) × (m' : Machine) × (walk (renumber lin) k j m ≡ ended (finished (thrown y)) m') × (Machine.process m' ≡ rv.RState.process s')
@@ -227,7 +236,7 @@ pub values-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → (args : List Res) �
     → Extends b (lw.values (lw.cmp n) c args b).1
       × ((post : List Item) (lin : Linear) (m : Machine) (s : rv.RState)
          → Linear.items lin ≡ lw.Build.items (lw.values (lw.cmp n) c args b).1 ++ post → numbered lin ≡ true
-         → Machine.process m ≡ rv.RState.process s
+         → Agree m s
          → count (lw.Build.items (lw.values (lw.cmp n) c args b).1) ≤ length (Frame.values (Machine.frame m))
          → VSim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.values (lw.cmp n) c args b).1) + 1)
              (lw.values (lw.cmp n) c args b).0 m (rv.values_r (rv.reval f) rc args s).0 (rv.values_r (rv.reval f) rc args s).1)
@@ -330,7 +339,7 @@ pub call-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (fname : List ℕ) (args 
     → Extends b (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1
       × ((post : List Item) (lin : Linear) (m : Machine) (s : rv.RState)
          → Linear.items lin ≡ lw.Build.items (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1 ++ post → numbered lin ≡ true
-         → Machine.process m ≡ rv.RState.process s
+         → Agree m s
          → count (lw.Build.items (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1) ≤ length (Frame.values (Machine.frame m))
          → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).1) + 1)
              (lw.call_node (lw.cmp n) c (sc.global fname ∷ args) b).0 m
@@ -404,3 +413,72 @@ call-node n f c rc g a h fname args sp hc nokw each = λ b.
     let er : rv.reval (suc f) rc (sc.r_app g a) s ≡ rv.call_r (rv.reval f) rc (sc.global fname ∷ args) s = grind (sp, hc) in
     let inner = cs.1 post lin m s (grind (is, ec)) h2 same (grind (room, ec)) in
     grind (inner, ec, er))
+
+-- ---- Locals
+
+-- A local's slot read, walked: its value stored for the node's operand, or `UndefVarError` naming it.
+pub slot-walks : (lin : Linear) (xs ys : List Item) (t k : ℕ) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_atom (l_slot (k + 1))) ∷ ys)
+    → walk (renumber lin) 1 (count xs + 1) m
+      ≡ elim (get_or (Frame.slots (Machine.frame m)) k none) [
+          | some v ↦ at (count xs + 2) (put_value (count xs + 1) v m)
+          | none ↦ ended (finished (thrown (undef_var_error (get_or (Linear.slotnames lin) k [])))) m
+        ]
+slot-walks lin xs ys t k m is =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (atom (slot (k + 1))) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_atom (l_slot (k + 1)))) in
+  elim (get_or (Frame.slots (Machine.frame m)) k none) as (λ o. get_or (Frame.slots (Machine.frame m)) k none ≡ o
+      → walk (renumber lin) 1 (count xs + 1) m ≡ elim o [
+          | some v ↦ at (count xs + 2) (put_value (count xs + 1) v m)
+          | none ↦ ended (finished (thrown (undef_var_error (get_or (Linear.slotnames lin) k [])))) m
+        ]) [
+    | some v ↦ λ e. grind (found, e)
+    | none ↦ λ e. grind (found, e)
+  ] refl
+
+-- A local's read, as `cmp` lowers it: the slot holds what `reval`'s local does (`Agree`), so the walk
+-- reads the same value, or the same `UndefVarError`, the slot's name being the binding's.
+pub slot-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (k : ℕ) (b : lw.Build) (post : List Item) (lin : Linear)
+    (m : Machine) (s : rv.RState)
+    → k < length (rv.RState.locals s) → k < lw.top
+    → get_or (Linear.slotnames lin) k [] ≡ get_or (rv.RCtx.names rc) k []
+    → Linear.items lin ≡ lw.Build.items (lw.cmp (suc n) c (sc.slot k) b).1 ++ post → numbered lin ≡ true
+    → Agree m s
+    → count (lw.Build.items (lw.cmp (suc n) c (sc.slot k) b).1) ≤ length (Frame.values (Machine.frame m))
+    → Sim lin (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp (suc n) c (sc.slot k) b).1) + 1)
+        (lw.cmp (suc n) c (sc.slot k) b).0 m (rv.reval (suc f) rc (sc.slot k) s).0 (rv.reval (suc f) rc (sc.slot k) s).1
+slot-node n f c rc k b post lin m s inside small named is h agree room =
+  let xs = lw.Build.items b in
+  let t = lw.Build.temps b in
+  let item1 = item t (l_atom (l_slot (k + 1))) in
+  let sat : lw.sat_add k 1 ≡ k + 1 = grind (small) in
+  let shape : Linear.items lin ≡ xs ++ (item1 ∷ post) = grind (is, sat, append_assoc) in
+  let walks = slot-walks lin xs post t k m shape in
+  let j' : count (lw.Build.items (lw.cmp (suc n) c (sc.slot k) b).1) + 1 ≡ count xs + 2 = grind (sat, count-append xs (item1 ∷ [])) in
+  let op : (lw.cmp (suc n) c (sc.slot k) b).0 ≡ l_temp t = grind (sat) in
+  let held : get_or (Frame.slots (Machine.frame m)) k none ≡ get_or (rv.RState.locals s) k none = agree.1 k inside in
+  let room0 : count xs < length (Frame.values (Machine.frame m)) = grind (room, sat, count-append xs (item1 ∷ [])) in
+  let core : Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.reval (suc f) rc (sc.slot k) s).0 (rv.reval (suc f) rc (sc.slot k) s).1 =
+    elim (get_or (rv.RState.locals s) k none) as (λ o. get_or (rv.RState.locals s) k none ≡ o
+        → Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.reval (suc f) rc (sc.slot k) s).0 (rv.reval (suc f) rc (sc.slot k) s).1) [
+      | some v ↦ λ e.
+          let opis = temp-operand lin xs post t (l_atom (l_slot (k + 1))) shape h in
+          let reads = temp-reads lin xs post t (l_atom (l_slot (k + 1))) m v shape h room0 in
+          let stable : Stable lin (l_temp t) (count xs + 2 - 1) (put_value (count xs + 1) v m) v = λ m2 kept.
+            let same-entry : get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none
+                ≡ get_or (Frame.values (Machine.frame (put_value (count xs + 1) v m))) (count xs + 1 - 1) none =
+              grind (kept (count xs) (grind)) in
+            grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) (put_value (count xs + 1) v m) m2 same-entry) in
+          let keeps : Keeps (count xs) m (put_value (count xs + 1) v m) = λ i lt. grind (lt, elements, lengths) in
+          let fl : (rv.reval (suc f) rc (sc.slot k) s).0 ≡ rv.value v = grind (e) in
+          let st : (rv.reval (suc f) rc (sc.slot k) s).1 ≡ s = refl in
+          let here : Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.value v) s =
+            (1, put_value (count xs + 1) v m, grind (walks, held, e), stable, (agree.0, agree.1), grind (keeps), grind (lengths)) in
+          grind (here, fl, st)
+      | none ↦ λ e.
+          let y = undef_var_error (get_or (rv.RCtx.names rc) k []) in
+          let fl : (rv.reval (suc f) rc (sc.slot k) s).0 ≡ rv.threw y = grind (e) in
+          let here : Sim lin (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw y) s = (1, m, grind (walks, held, e, named), agree.0) in
+          grind (here, fl)
+    ] refl in
+  grind (core, j', op)
