@@ -26,6 +26,10 @@ the conformance run (#292) will use it.
   - `+(true)` and `-(true)` are `Int64`s.
   - `!` and `~` negate a `Bool`; `~` also inverts an `Int64`'s bits.
 - **Equality:** `==` compares numbers by value, and anything else as `===`.
+- **Comparison chains:** `a < b < c` is Julia's `a < b && b < c`: each comparison before the last must
+  give a `Bool` (else `TypeError`), and the last one's value is the chain's, as it is (`1 < 2 < missing`
+  is `missing` in Julia 1.14). With M4's builtins every comparison gives a `Bool`, so this shows only in
+  the proof that the lowering agrees with `eval` (#336).
 - **Several arguments:** `+`, `*`, `&`, `|` and `⊻` fold any number from two, from the left.
 - **Floats:**
   - A `Float64` meets an `Int64` or a `Bool` as Julia promotes them, for `+ - * /`.

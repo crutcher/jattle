@@ -203,18 +203,19 @@ call ev e s = elim (callee e) [
     ])
 ]
 
--- Where a chain `a < b <= c` has got to after its first comparison: a value waiting for its
--- operator, a value and an operator waiting for the right side, or decided (false, or an exception).
+-- Where a chain `a < b <= c` has got to after its first comparison: the last right operand and the
+-- last comparison's value, waiting for the next operator; a value and an operator waiting for the right
+-- side; or decided (false, or an exception). The last comparison's value is the chain's, as it is, as
+-- Julia's `a < b && b < c` gives it (`1 < 2 < missing` is `missing`, #336); before another link, it
+-- must be a `Bool`.
 pub data Chain : Type 0 where
-  left : Value → Chain
+  left : Value → Value → Chain
   pending : Value → List ℕ → Chain
   stopped : Outcome → Chain
 
--- A comparison's result: true goes on, false stops, any other value is a `TypeError`.
+-- A comparison's result: its value waits with its right operand; an exception stops.
 abbrev pub compared : Value → Outcome → Chain
-compared w (ok (bool true)) = left w
-compared w (ok (bool false)) = stopped (ok (bool false))
-compared w (ok other) = stopped (thrown (type_error other))
+compared w (ok t) = left w t
 compared w (thrown e) = stopped (thrown e)
 
 -- One comparison, `v op w`, with what it prints.
@@ -238,8 +239,11 @@ first ev other y s = (stopped (thrown unsupported), s)
 
 -- One more argument of a chain, after its first comparison.
 abbrev pub link : (Expr → State → Outcome × State) → Chain → Expr → State → Chain × State
-link ev (left v) (sym op _) s = (pending v op, s)
-link ev (left v) other s = (stopped (thrown unsupported), s)
+link ev (left v t) (sym op _) s = (elim t [
+    | bool c ↦ cond c (pending v op) (stopped (ok (bool false)))
+    | other ↦ stopped (thrown (type_error other))
+  ], s)
+link ev (left v t) other s = (stopped (thrown unsupported), s)
 link ev (pending v op) a s =
   let r = ev a s in elim r.0 [ | ok w ↦ test v op w r.1 | thrown e ↦ (stopped (thrown e), r.1) ]
 link ev (stopped o) a s = (stopped o, s)
@@ -248,9 +252,9 @@ abbrev pub chain : (Expr → State → Outcome × State) → Expr → State → 
 chain ev (app g y) s = cond (opens g) (first ev g y s) (let r = chain ev g s in link ev r.0 y r.1)
 chain ev other s = (stopped (thrown unsupported), s)
 
--- A chain's outcome: true when every comparison held.
+-- A chain's outcome: the last comparison's value, when every one before it held.
 abbrev pub finish : Chain → Outcome
-finish (left v) = ok (bool true)
+finish (left v t) = ok t
 finish (stopped o) = o
 finish other = thrown unsupported
 
