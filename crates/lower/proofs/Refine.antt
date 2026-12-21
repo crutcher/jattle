@@ -26,7 +26,7 @@ from Rattle.ir.specs use assign, to_slot, rhs_atom, to_global
 from Rattle.ir.specs.Linear use l_to_global
 from Rattle.eval.specs.Process use Process, find, assignable, set_globals
 use Rattle.eval.specs.Process as pr
-from std.Bool use Bool, cond
+from std.Bool use Bool, cond, not, ◌&&◌
 from Rattle.eval.specs.EvalIr use put_slot
 from Rattle.base.specs use undef_var_error
 from Rattle.ir.specs.Linear use l_call
@@ -46,7 +46,7 @@ from Rattle.ir.specs.Lemmas.Renumber use stmts-length
 use Rattle.lower.specs.Lower as lw
 use Rattle.lower.specs.Reval as rv
 from Rattle.lower.crate.proofs.Reval use init-other
-from Rattle.lower.crate.proofs.RevalLen use reval-len, set_local-len, undefine-len, links-len, prep-len, args-len, values-len
+from Rattle.lower.crate.proofs.RevalLen use reval-len, set_local-len, undefine-len, links-len, prep-len, args-len, values-len, unpack-len
 use Rattle.lower.specs.Scopes as sc
 from Rattle.lower.specs.Scopes use Res
 from Rattle.lower.specs.Lower use rspine
@@ -4062,6 +4062,373 @@ kw-sim n f c rc fname items eA eB = λ b.
           ] refl ka
     ] refl sp)
 
+-- ---- Destructuring (#436)
+
+-- Code that takes operands reading values stably (a pattern's code, the value it takes), and the run:
+-- for every build, the code only appends, and walked, does what the run does, its operand `nothing`'s.
+abbrev pub OpSim : lw.Ctx → (lw.Build → lw.Build) → (rv.RState → rv.Flow × rv.RState) → List LOperand → List Value → Type 0
+OpSim c code run ops vs = (b : lw.Build) → Extends b (code b)
+  × ((post : List Item) (lin : Linear) (m : Machine) (s : rv.RState)
+     → Linear.items lin ≡ lw.Build.items (code b) ++ post → ordered lin ≡ true
+     → Agree m s
+     → count (lw.Build.items (code b)) ≤ length (Frame.values (Machine.frame m))
+     → Room c (code b) m s
+     → InRange (code b) lin
+     → AllStable lin ops vs (count (lw.Build.items b) + 1 - 1) m
+     → Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items (code b)) + 1) lw.nothing_op m (run s).0 (run s).1)
+
+-- The patterns covered: a local's index below `top`; a tuple's parts, each covered.
+abbrev pub SuppPat : ℕ → Res → Type 0
+SuppPat zero p = Unit {0}
+SuppPat (suc n) (sc.slot k) = k < lw.top
+SuppPat (suc n) (sc.global x) = Unit {0}
+SuppPat (suc n) p = Each (SuppPat n) (lw.rspine p).1
+
+-- A local's pattern: the value assigned to its slot, as `reval` sets the local.
+pub pat-slot-sim : (n : ℕ) (c : lw.Ctx) (k : ℕ) (x : LOperand) (v : Value) → k < lw.top
+    → OpSim c (lw.unpack (suc n) (sc.slot k) x) (rv.unpack_r (suc n) (sc.slot k) v) (x ∷ []) (v ∷ [])
+pat-slot-sim n c k x v small = λ b.
+  let asg = l_assign (l_to_slot (k + 1)) (l_rhs_atom x) in
+  let sat : lw.sat_add k 1 ≡ k + 1 = grind (small) in
+  let ec : lw.unpack (suc n) (sc.slot k) x b ≡ lw.emit_ asg b = grind (sat) in
+  (grind (ext-emit asg b, ec), λ post lin m s is h agree room rm lab st.
+    let xs = lw.Build.items b in
+    let t = lw.Build.temps b in
+    let shape : Linear.items lin ≡ xs ++ (item t asg ∷ post) = grind (is, ec, append_assoc) in
+    let reads : read (renumber lin) (operand (tables lin).0 x) m ≡ ok v = st.0 m (λ i lt. refl) in
+    let m2 = put_slot (k + 1) (some v) m in
+    let wk = assign-walks lin xs post t k x v m shape reads in
+    let agree2 : Agree m2 (rv.set_local k v s) =
+      (grind (agree.0), λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths)) in
+    let j2 : count (lw.Build.items (lw.unpack (suc n) (sc.slot k) x b)) + 1 ≡ count xs + 2 = grind (ec, count-append xs (item t asg ∷ [])) in
+    let er : rv.unpack_r (suc n) (sc.slot k) v s ≡ (rv.value nothing, rv.set_local k v s) = grind (sat) in
+    let core : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.set_local k v s) =
+      (1, m2, wk, λ m3 kept. refl, agree2, λ i lt. grind, grind, grind (lengths)) in
+    grind (core, j2, er))
+
+-- A global's pattern: the value stored, or `Unsupported` in both.
+pub pat-global-sim : (n : ℕ) (c : lw.Ctx) (y : List ℕ) (x : LOperand) (v : Value)
+    → OpSim c (lw.unpack (suc n) (sc.global y) x) (rv.unpack_r (suc n) (sc.global y) v) (x ∷ []) (v ∷ [])
+pat-global-sim n c y x v = λ b.
+  let asg = l_assign (l_to_global main y) (l_rhs_atom x) in
+  (ext-emit asg b, λ post lin m s is h agree room rm lab st.
+    let xs = lw.Build.items b in
+    let t = lw.Build.temps b in
+    let shape : Linear.items lin ≡ xs ++ (item t asg ∷ post) = grind (is, append_assoc) in
+    let reads : read (renumber lin) (operand (tables lin).0 x) m ≡ ok v = st.0 m (λ i lt. refl) in
+    let gw = assign-global-walks lin xs post t y x v m shape reads in
+    let pe : Machine.process m ≡ rv.RState.process s = agree.0 in
+    let j2 : count (lw.Build.items (lw.emit_ asg b)) + 1 ≡ count xs + 2 = grind (count-append xs (item t asg ∷ [])) in
+    let RUN = rv.then_r (rv.store_global y v s) (λ w1 s1. (rv.value nothing, s1)) in
+    let core : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m RUN.0 RUN.1 =
+      elim (assignable (find y (Process.globals (rv.RState.process s)))) as (λ q. assignable (find y (Process.globals (rv.RState.process s))) ≡ q
+          → Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m RUN.0 RUN.1) [
+        | true ↦ λ q.
+            let p2 = set_globals (pr.assign y v (Process.globals (Machine.process m))) (Machine.process m) in
+            let m2 = with_process p2 m in
+            let wk : walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) m2 = grind (gw, q, pe) in
+            let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing)
+                (rv.with_process (set_globals (pr.assign y v (Process.globals (rv.RState.process s))) (rv.RState.process s)) s) =
+              (1, m2, wk, λ m3 kept. refl, (grind (pe), agree.1, agree.2), λ i lt. grind, grind, grind) in
+            grind (here, q)
+        | false ↦ λ q.
+            let wk : walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown unsupported)) m = grind (gw, q, pe) in
+            let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.threw unsupported) s = (1, m, wk, pe) in
+            grind (here, q)
+      ] refl in
+    grind (core, j2))
+
+-- The patterns `qs` take the elements of `x` (reading `v`) from position `i` on, with the state
+-- operand reading `sv` after the first: `indexed_iterate`, its pair's `getfield` 1 taken into the
+-- pattern (`ih`), and, when another pattern follows, its `getfield` 2 as the next state.
+pub unpack-args-sim : (n : ℕ) (c : lw.Ctx)
+    → (ih : (q : Res) → SuppPat n q → (y : LOperand) (w : Value) → OpSim c (lw.unpack n q y) (rv.unpack_r n q w) (y ∷ []) (w ∷ []))
+    → (qs : List Res) → Each (SuppPat n) qs → (x : LOperand) (v : Value) (i : ℕ) (so : Option LOperand) (sv : Option Value)
+    → OpSim c (lw.unpack_args (lw.unpack n) qs x i so) (rv.unpack_args_r (rv.unpack_r n) qs v i sv) (x ∷ lw.state_args so) (v ∷ rv.state_vals sv)
+unpack-args-sim n c ih [] sup x v i so sv = λ b.
+  (([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt), λ post lin m s is h agree room rm lab st.
+    (0, m, refl, λ m' kept. refl, agree, λ t lt. refl, refl, refl))
+unpack-args-sim n c ih (q ∷ []) sup x v i so sv =
+  λ b.
+  let ii = l_call (l_global base (bytes "indexed_iterate") ∷ x ∷ l_literal (int i) ∷ lw.state_args so) in
+  let rp = lw.emit ii b in
+  let g1 = l_call (l_global core (bytes "getfield") ∷ rp.0 ∷ l_literal (int 1) ∷ []) in
+  let re = lw.emit g1 rp.1 in
+  let b2 = lw.unpack n q re.0 re.1 in
+  let cqx = ih q sup.0 re.0 nothing re.1 in
+  let iI = item (lw.Build.temps b) ii in
+  let iG = item (lw.Build.temps rp.1) g1 in
+  let c-rp : count (lw.Build.items rp.1) ≡ count (lw.Build.items b) + 1 = grind (count-append (lw.Build.items b) (iI ∷ [])) in
+  let c-re : count (lw.Build.items re.1) ≡ count (lw.Build.items b) + 2 = grind (c-rp, count-append (lw.Build.items rp.1) (iG ∷ [])) in
+  let c-b2 : count (lw.Build.items re.1) ≤ count (lw.Build.items b2) = grind (cqx.0.1, count-append (lw.Build.items re.1) cqx.0.0) in
+  let ext : Extends b b2 = ext-trans b rp.1 b2 (ext-emit ii b) (ext-trans rp.1 re.1 b2 (ext-emit g1 rp.1) cqx.0) in
+  (ext, λ post lin m s is h agree room rm lab st.
+    let Je = count (lw.Build.items b2) + 1 in
+    let KR : Value → Value → rv.RState → rv.Flow × rv.RState = λ pv u s3. cond (lw.is_empty []) (rv.value nothing, s3)
+      (rv.then_r (rv.invoke_r (bytes "getfield") (pv ∷ int 2 ∷ []) s3) (λ sv4 s4. rv.unpack_args_r (rv.unpack_r n) [] v (lw.sat_add i 1) (some sv4) s4)) in
+    let lp = lw.Ctx.loops c in
+    let J = count (lw.Build.items b) + 1 in
+    let INV = rv.invoke_r (bytes "indexed_iterate") (v ∷ int i ∷ rv.state_vals sv) s in
+    let sI = call-step lin lp base (lw.Build.items b) (iG ∷ (cqx.0.0 ++ post)) (lw.Build.temps b) (bytes "indexed_iterate")
+      (x ∷ l_literal (int i) ∷ lw.state_args so) (v ∷ int i ∷ rv.state_vals sv) m s tt (grind (is, cqx.0.1, append_assoc)) h
+      (st.0, (λ m' kept. refl, st.1)) agree (grind (room, c-rp, c-re, c-b2)) in
+    bind-sim lin lp J J (count (lw.Build.items b) + 2) Je (l_temp (lw.Build.temps b)) lw.nothing_op m m 0 INV.0 INV.1 (λ pv s1. rv.then_r (rv.invoke_r (bytes "getfield") (pv ∷ int 1 ∷ []) s1) (λ e s2. rv.then_r (rv.unpack_r n q e s2) (λ u s3. KR pv u s3))) (grind) refl (λ t lt. refl) refl refl sI (λ pv sm1.
+      let m1 = sm1.1 in
+      let s1 = INV.1 in
+      let INV2 = rv.invoke_r (bytes "getfield") (pv ∷ int 1 ∷ []) s1 in
+      let sG = call-step lin lp core (lw.Build.items rp.1) (cqx.0.0 ++ post) (lw.Build.temps rp.1) (bytes "getfield") (rp.0 ∷ l_literal (int 1) ∷ []) (pv ∷ int 1 ∷ [])
+        m1 s1 refl (grind (is, cqx.0.1, append_assoc)) h
+        (stable-later lin rp.0 (count (lw.Build.items b) + 2 - 1) (count (lw.Build.items rp.1) + 1 - 1) m1 m1 pv sm1.3 (grind (c-rp)) (λ t lt. refl), (λ m' kept. refl, tt))
+        sm1.4 (grind (room, c-rp, c-re, c-b2, sm1.6)) in
+      bind-sim lin lp J (count (lw.Build.items rp.1) + 1) (count (lw.Build.items rp.1) + 2) Je (l_temp (lw.Build.temps rp.1)) lw.nothing_op m m1 sm1.0 INV2.0 INV2.1 (λ e s2. rv.then_r (rv.unpack_r n q e s2) (λ u s3. KR pv u s3))
+        (grind (c-rp)) (grind (sm1.2, c-rp)) sm1.5 sm1.6 sm1.7 sG (λ ev sm2.
+        let m2 = sm2.1 in
+        let s2 = INV2.1 in
+        let w2 : walk (renumber lin) (sm1.0 + sm2.0) J m ≡ at (count (lw.Build.items re.1) + 1) m2 =
+          grind (walk-then (renumber lin) sm1.0 sm2.0 J (count (lw.Build.items rp.1) + 1) m m1 (at (count (lw.Build.items rp.1) + 2) m2) (grind (sm1.2, c-rp)) sm2.2, c-re, c-rp) in
+        let kp2 : Keeps (J - 1) m m2 = keeps-trans (J - 1) (count (lw.Build.items rp.1) + 1 - 1) m m1 m2 (grind (c-rp)) sm1.5 sm2.5 in
+        let lv2 = sm2.6 ∙ sm1.6 in
+        let ls2 = sm2.7 ∙ sm1.7 in
+        let cq = ih q sup.0 re.0 ev re.1 in
+        let U = rv.unpack_r n q ev s2 in
+        let su = cq.1 post lin m2 s2 (grind (is, append_assoc)) h sm2.4 (grind (room, c-b2, lv2))
+          (room-at c b2 b2 m m2 s s2 rm (λ lt. grind) ls2 refl) (in-range-at b2 b2 lin lab (λ lt. grind))
+          (stable-later lin re.0 (count (lw.Build.items rp.1) + 2 - 1) (count (lw.Build.items re.1) + 1 - 1) m2 m2 ev sm2.3 (grind (c-rp, c-re)) (λ t lt. refl), tt) in
+        bind-sim lin lp J (count (lw.Build.items re.1) + 1) (count (lw.Build.items b2) + 1) Je lw.nothing_op lw.nothing_op m m2 (sm1.0 + sm2.0) U.0 U.1 (λ u s3. KR pv u s3)
+          (grind (c-re)) w2 kp2 lv2 ls2 su (λ u smu.
+            (sm1.0 + sm2.0 + smu.0, smu.1, walk-then (renumber lin) (sm1.0 + sm2.0) smu.0 J (count (lw.Build.items re.1) + 1) m m2 (at Je smu.1) w2 smu.2,
+             λ m' kept. refl, smu.4, keeps-trans (J - 1) (count (lw.Build.items re.1) + 1 - 1) m m2 smu.1 (grind (c-re)) kp2 smu.5, smu.6 ∙ lv2, smu.7 ∙ ls2)))))
+unpack-args-sim n c ih (q ∷ q2 ∷ qs) sup x v i so sv =
+  λ b.
+  let ii = l_call (l_global base (bytes "indexed_iterate") ∷ x ∷ l_literal (int i) ∷ lw.state_args so) in
+  let rp = lw.emit ii b in
+  let g1 = l_call (l_global core (bytes "getfield") ∷ rp.0 ∷ l_literal (int 1) ∷ []) in
+  let re = lw.emit g1 rp.1 in
+  let b2 = lw.unpack n q re.0 re.1 in
+  let cqx = ih q sup.0 re.0 nothing re.1 in
+  let iI = item (lw.Build.temps b) ii in
+  let iG = item (lw.Build.temps rp.1) g1 in
+  let c-rp : count (lw.Build.items rp.1) ≡ count (lw.Build.items b) + 1 = grind (count-append (lw.Build.items b) (iI ∷ [])) in
+  let c-re : count (lw.Build.items re.1) ≡ count (lw.Build.items b) + 2 = grind (c-rp, count-append (lw.Build.items rp.1) (iG ∷ [])) in
+  let c-b2 : count (lw.Build.items re.1) ≤ count (lw.Build.items b2) = grind (cqx.0.1, count-append (lw.Build.items re.1) cqx.0.0) in
+  let g2 = l_call (l_global core (bytes "getfield") ∷ rp.0 ∷ l_literal (int 2) ∷ []) in
+  let sbs = lw.emit g2 b2 in
+  let iS = item (lw.Build.temps b2) g2 in
+  let FN = lw.unpack_args (lw.unpack n) (q2 ∷ qs) x (lw.sat_add i 1) (some sbs.0) sbs.1 in
+  let rcx = unpack-args-sim n c ih (q2 ∷ qs) sup.1 x v (lw.sat_add i 1) (some sbs.0) (some nothing) sbs.1 in
+  let c-st : count (lw.Build.items sbs.1) ≡ count (lw.Build.items b2) + 1 = grind (count-append (lw.Build.items b2) (iS ∷ [])) in
+  let c-fin : count (lw.Build.items sbs.1) ≤ count (lw.Build.items FN) = grind (rcx.0.1, count-append (lw.Build.items sbs.1) rcx.0.0) in
+  let ext : Extends b FN = ext-trans b rp.1 FN (ext-emit ii b) (ext-trans rp.1 re.1 FN (ext-emit g1 rp.1)
+    (ext-trans re.1 b2 FN cqx.0 (ext-trans b2 sbs.1 FN (ext-emit g2 b2) rcx.0))) in
+  (ext, λ post lin m s is h agree room rm lab st.
+    let Je = count (lw.Build.items FN) + 1 in
+    let KR : Value → Value → rv.RState → rv.Flow × rv.RState = λ pv u s3. cond (lw.is_empty (q2 ∷ qs)) (rv.value nothing, s3)
+      (rv.then_r (rv.invoke_r (bytes "getfield") (pv ∷ int 2 ∷ []) s3) (λ sv4 s4. rv.unpack_args_r (rv.unpack_r n) (q2 ∷ qs) v (lw.sat_add i 1) (some sv4) s4)) in
+    let lp = lw.Ctx.loops c in
+    let J = count (lw.Build.items b) + 1 in
+    let INV = rv.invoke_r (bytes "indexed_iterate") (v ∷ int i ∷ rv.state_vals sv) s in
+    let sI = call-step lin lp base (lw.Build.items b) (iG ∷ (cqx.0.0 ++ (iS ∷ (rcx.0.0 ++ post)))) (lw.Build.temps b) (bytes "indexed_iterate")
+      (x ∷ l_literal (int i) ∷ lw.state_args so) (v ∷ int i ∷ rv.state_vals sv) m s tt (grind (is, rcx.0.1, cqx.0.1, append_assoc)) h
+      (st.0, (λ m' kept. refl, st.1)) agree (grind (room, c-st, c-fin, c-rp, c-re, c-b2)) in
+    bind-sim lin lp J J (count (lw.Build.items b) + 2) Je (l_temp (lw.Build.temps b)) lw.nothing_op m m 0 INV.0 INV.1 (λ pv s1. rv.then_r (rv.invoke_r (bytes "getfield") (pv ∷ int 1 ∷ []) s1) (λ e s2. rv.then_r (rv.unpack_r n q e s2) (λ u s3. KR pv u s3))) (grind) refl (λ t lt. refl) refl refl sI (λ pv sm1.
+      let m1 = sm1.1 in
+      let s1 = INV.1 in
+      let INV2 = rv.invoke_r (bytes "getfield") (pv ∷ int 1 ∷ []) s1 in
+      let sG = call-step lin lp core (lw.Build.items rp.1) (cqx.0.0 ++ (iS ∷ (rcx.0.0 ++ post))) (lw.Build.temps rp.1) (bytes "getfield") (rp.0 ∷ l_literal (int 1) ∷ []) (pv ∷ int 1 ∷ [])
+        m1 s1 refl (grind (is, rcx.0.1, cqx.0.1, append_assoc)) h
+        (stable-later lin rp.0 (count (lw.Build.items b) + 2 - 1) (count (lw.Build.items rp.1) + 1 - 1) m1 m1 pv sm1.3 (grind (c-rp)) (λ t lt. refl), (λ m' kept. refl, tt))
+        sm1.4 (grind (room, c-st, c-fin, c-rp, c-re, c-b2, sm1.6)) in
+      bind-sim lin lp J (count (lw.Build.items rp.1) + 1) (count (lw.Build.items rp.1) + 2) Je (l_temp (lw.Build.temps rp.1)) lw.nothing_op m m1 sm1.0 INV2.0 INV2.1 (λ e s2. rv.then_r (rv.unpack_r n q e s2) (λ u s3. KR pv u s3))
+        (grind (c-rp)) (grind (sm1.2, c-rp)) sm1.5 sm1.6 sm1.7 sG (λ ev sm2.
+        let m2 = sm2.1 in
+        let s2 = INV2.1 in
+        let w2 : walk (renumber lin) (sm1.0 + sm2.0) J m ≡ at (count (lw.Build.items re.1) + 1) m2 =
+          grind (walk-then (renumber lin) sm1.0 sm2.0 J (count (lw.Build.items rp.1) + 1) m m1 (at (count (lw.Build.items rp.1) + 2) m2) (grind (sm1.2, c-rp)) sm2.2, c-re, c-rp) in
+        let kp2 : Keeps (J - 1) m m2 = keeps-trans (J - 1) (count (lw.Build.items rp.1) + 1 - 1) m m1 m2 (grind (c-rp)) sm1.5 sm2.5 in
+        let lv2 = sm2.6 ∙ sm1.6 in
+        let ls2 = sm2.7 ∙ sm1.7 in
+        let cq = ih q sup.0 re.0 ev re.1 in
+        let U = rv.unpack_r n q ev s2 in
+        let su = cq.1 (iS ∷ (rcx.0.0 ++ post)) lin m2 s2 (grind (is, rcx.0.1, append_assoc)) h sm2.4 (grind (room, c-st, c-fin, c-b2, lv2))
+          (room-at c b2 FN m m2 s s2 rm (λ lt. grind (rcx.0.3 lt)) ls2 refl) (in-range-at b2 FN lin lab (λ lt. grind (rcx.0.2 lt)))
+          (stable-later lin re.0 (count (lw.Build.items rp.1) + 2 - 1) (count (lw.Build.items re.1) + 1 - 1) m2 m2 ev sm2.3 (grind (c-rp, c-re)) (λ t lt. refl), tt) in
+        bind-sim lin lp J (count (lw.Build.items re.1) + 1) (count (lw.Build.items b2) + 1) Je lw.nothing_op lw.nothing_op m m2 (sm1.0 + sm2.0) U.0 U.1 (λ u s3. KR pv u s3)
+          (grind (c-re)) w2 kp2 lv2 ls2 su (λ u smu.
+            let m3 = smu.1 in
+            let s3 = U.1 in
+            let w3 : walk (renumber lin) (sm1.0 + sm2.0 + smu.0) J m ≡ at (count (lw.Build.items b2) + 1) m3 =
+              walk-then (renumber lin) (sm1.0 + sm2.0) smu.0 J (count (lw.Build.items re.1) + 1) m m2 (at (count (lw.Build.items b2) + 1) m3) w2 smu.2 in
+            let kp3 : Keeps (J - 1) m m3 = keeps-trans (J - 1) (count (lw.Build.items re.1) + 1 - 1) m m2 m3 (grind (c-re)) kp2 smu.5 in
+            let lv3 = smu.6 ∙ lv2 in
+            let ls3 = smu.7 ∙ ls2 in
+            let kpP : Keeps (count (lw.Build.items b) + 2 - 1) m1 m3 = λ t lt. smu.5 t (grind (lt, c-re, c-rp)) ∙ sm2.5 t (grind (lt, c-rp)) in
+            let INV3 = rv.invoke_r (bytes "getfield") (pv ∷ int 2 ∷ []) s3 in
+            let sS = call-step lin lp core (lw.Build.items b2) (rcx.0.0 ++ post) (lw.Build.temps b2) (bytes "getfield") (rp.0 ∷ l_literal (int 2) ∷ []) (pv ∷ int 2 ∷ []) m3 s3
+              refl (grind (is, rcx.0.1, append_assoc)) h
+              (stable-later lin rp.0 (count (lw.Build.items b) + 2 - 1) (count (lw.Build.items b2) + 1 - 1) m1 m3 pv sm1.3 (grind (c-rp, c-re, c-b2)) kpP, (λ m' kept. refl, tt))
+              smu.4 (grind (room, c-st, c-fin, lv3)) in
+            bind-sim lin lp J (count (lw.Build.items b2) + 1) (count (lw.Build.items b2) + 2) Je (l_temp (lw.Build.temps b2)) lw.nothing_op m m3 (sm1.0 + sm2.0 + smu.0)
+              INV3.0 INV3.1 (λ sv4 s4. rv.unpack_args_r (rv.unpack_r n) (q2 ∷ qs) v (lw.sat_add i 1) (some sv4) s4) (grind (c-re, c-b2)) w3 kp3 lv3 ls3 sS (λ sv4 sms.
+              let m4 = sms.1 in
+              let s4 = INV3.1 in
+              let w4 : walk (renumber lin) (sm1.0 + sm2.0 + smu.0 + sms.0) J m ≡ at (count (lw.Build.items sbs.1) + 1) m4 =
+                grind (walk-then (renumber lin) (sm1.0 + sm2.0 + smu.0) sms.0 J (count (lw.Build.items b2) + 1) m m3 (at (count (lw.Build.items b2) + 2) m4) w3 sms.2, c-st) in
+              let kp4 : Keeps (J - 1) m m4 = keeps-trans (J - 1) (count (lw.Build.items b2) + 1 - 1) m m3 m4 (grind (c-re, c-b2)) kp3 sms.5 in
+              let lv4 = sms.6 ∙ lv3 in
+              let ls4 = sms.7 ∙ ls3 in
+              let rc = unpack-args-sim n c ih (q2 ∷ qs) sup.1 x v (lw.sat_add i 1) (some sbs.0) (some sv4) sbs.1 in
+              let rr = rc.1 post lin m4 s4 is h sms.4 (grind (room, lv4))
+                (room-at c FN FN m m4 s s4 rm (λ lt. grind) ls4 (grind (unpack-len n q ev s2))) lab
+                (stable-later lin x (J - 1) (count (lw.Build.items sbs.1) + 1 - 1) m m4 v st.0 (grind (c-re, c-b2, c-st)) kp4,
+                 (stable-later lin sbs.0 (count (lw.Build.items b2) + 2 - 1) (count (lw.Build.items sbs.1) + 1 - 1) m4 m4 sv4 sms.3 (grind (c-st)) (λ t lt. refl), tt)) in
+              sim-then lin lp J (count (lw.Build.items sbs.1) + 1) Je lw.nothing_op m m4 (sm1.0 + sm2.0 + smu.0 + sms.0)
+                (rv.unpack_args_r (rv.unpack_r n) (q2 ∷ qs) v (lw.sat_add i 1) (some sv4) s4).0 (rv.unpack_args_r (rv.unpack_r n) (q2 ∷ qs) v (lw.sat_add i 1) (some sv4) s4).1
+                (grind (c-re, c-b2, c-st)) w4 kp4 lv4 ls4 rr)))))
+
+
+-- A pattern takes a value, by induction on the fuel: a target assigned (`pat-slot-sim`,
+-- `pat-global-sim`), or the pattern's parts taking its elements (`unpack-args-sim`).
+pub unpack-sim : (n : ℕ) (c : lw.Ctx) (p : Res) → SuppPat n p → (x : LOperand) (v : Value)
+    → OpSim c (lw.unpack n p x) (rv.unpack_r n p v) (x ∷ []) (v ∷ [])
+unpack-sim zero c p sup x v = λ b.
+  ((item (lw.Build.temps b) l_unreachable ∷ [], refl, λ lt. grind, λ lt. grind, λ lt tok. emit-ok l_unreachable b lt tok, λ lt. tt),
+   λ post lin m s is h agree room rm lab st. tt)
+unpack-sim (suc n) c (sc.slot k) sup x v = pat-slot-sim n c k x v sup
+unpack-sim (suc n) c (sc.global y) sup x v = pat-global-sim n c y x v
+unpack-sim (suc n) c other sup x v = unpack-args-sim n c (unpack-sim n c) (lw.rspine other).1 sup x v 1 none none
+
+-- Each pattern's code only appends.
+pub assign-each-ext : (n : ℕ) (c : lw.Ctx) (ps : List Res) → Each (SuppPat n) ps → (xs : List LOperand) (b : lw.Build)
+    → Extends b (lw.assign_each (lw.unpack n) ps xs b)
+assign-each-ext n c (q ∷ qs) sup (x ∷ xs) b =
+  ext-trans b (lw.unpack n q x b) (lw.assign_each (lw.unpack n) qs xs (lw.unpack n q x b)) (unpack-sim n c q sup.0 x nothing b).0
+    (assign-each-ext n c qs sup.1 xs (lw.unpack n q x b))
+assign-each-ext n c [] sup xs b = ([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt)
+assign-each-ext n c (q ∷ qs) sup [] b = ([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt)
+
+-- Each pattern takes its value, in order, the values' operands reading them.
+pub assign-each-sim : (n : ℕ) (c : lw.Ctx) (ps : List Res) → Each (SuppPat n) ps → (xs : List LOperand) (ws : List Value)
+    → OpSim c (lw.assign_each (lw.unpack n) ps xs) (rv.assign_each_r (rv.unpack_r n) ps ws) xs ws
+assign-each-sim n c (q ∷ qs) sup (x ∷ xs) (w ∷ ws) = λ b.
+  let b1 = lw.unpack n q x b in
+  let cq = unpack-sim n c q sup.0 x w b in
+  let rest = assign-each-sim n c qs sup.1 xs ws b1 in
+  let FN = lw.assign_each (lw.unpack n) qs xs b1 in
+  (ext-trans b b1 FN cq.0 rest.0, λ post lin m s is h agree room rm lab st.
+    let lp = lw.Ctx.loops c in
+    let J = count (lw.Build.items b) + 1 in
+    let c1 : count (lw.Build.items b) ≤ count (lw.Build.items b1) = grind (cq.0.1, count-append (lw.Build.items b) cq.0.0) in
+    let cF : count (lw.Build.items b1) ≤ count (lw.Build.items FN) = grind (rest.0.1, count-append (lw.Build.items b1) rest.0.0) in
+    let U = rv.unpack_r n q w s in
+    let sq = cq.1 (rest.0.0 ++ post) lin m s (grind (is, rest.0.1, append_assoc)) h agree (grind (room, cF))
+      (room-at c b1 FN m m s s rm (λ lt. grind (rest.0.3 lt)) refl refl) (in-range-at b1 FN lin lab (λ lt. grind (rest.0.2 lt))) (st.0, tt) in
+    bind-sim lin lp J J (count (lw.Build.items b1) + 1) (count (lw.Build.items FN) + 1) lw.nothing_op lw.nothing_op m m 0 U.0 U.1
+      (λ u s1. rv.assign_each_r (rv.unpack_r n) qs ws s1) (grind) refl (λ t lt. refl) refl refl sq (λ u smq.
+      let rr = rest.1 post lin smq.1 U.1 is h smq.4 (grind (room, smq.6))
+        (room-at c FN FN m smq.1 s U.1 rm (λ lt. grind) smq.7 (grind (unpack-len n q w s))) lab
+        (allstable-later lin xs ws (J - 1) (count (lw.Build.items b1) + 1 - 1) m smq.1 st.1 (grind (c1)) smq.5) in
+      sim-then lin lp J (count (lw.Build.items b1) + 1) (count (lw.Build.items FN) + 1) lw.nothing_op m smq.1 smq.0
+        (rv.assign_each_r (rv.unpack_r n) qs ws U.1).0 (rv.assign_each_r (rv.unpack_r n) qs ws U.1).1 (grind (c1)) smq.2 smq.5 smq.6 smq.7 rr))
+assign-each-sim n c [] sup xs ws = λ b.
+  (([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt), λ post lin m s is h agree room rm lab st.
+    (0, m, refl, λ m' kept. refl, agree, λ t lt. refl, refl, refl))
+assign-each-sim n c (q ∷ qs) sup [] [] = λ b.
+  (([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt), λ post lin m s is h agree room rm lab st.
+    (0, m, refl, λ m' kept. refl, agree, λ t lt. refl, refl, refl))
+assign-each-sim n c (q ∷ qs) sup [] (w ∷ ws) = λ b.
+  (([], grind (append-nil), λ lt. grind, λ lt. grind, λ lt tok. tok, λ lt. tt), λ post lin m s is h agree room rm lab st. absurd st)
+assign-each-sim n c (q ∷ qs) sup (x ∷ xs) [] = λ b.
+  (assign-each-ext n c (q ∷ qs) sup (x ∷ xs) b, λ post lin m s is h agree room rm lab st. absurd st)
+
+-- `p = v` otherwise: the value once (its node lemma), then the patterns taking its elements; the
+-- value its own.
+pub whole-sim : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (ps : List Res) (v : Res) → Each (SuppPat n) ps → NodeSim n n c rc v
+    → Simulates c rc (lw.whole_node (lw.cmp n) (lw.unpack n) c ps v) (rv.whole_r (rv.reval n) (rv.unpack_r n) rc ps v)
+whole-sim n c rc ps v sup ihv = λ b.
+  let rx = lw.cmp n c v b in
+  let FN = lw.unpack_args (lw.unpack n) ps rx.0 1 none rx.1 in
+  let cx = ihv b in
+  let uax = unpack-args-sim n c (unpack-sim n c) ps sup rx.0 nothing 1 none none rx.1 in
+  (ext-trans b rx.1 FN cx.0 uax.0, λ post lin m s is h agree room rm lab tg.
+    let lp = lw.Ctx.loops c in
+    let J = count (lw.Build.items b) + 1 in
+    let cX = count (lw.Build.items rx.1) in
+    let Je = count (lw.Build.items FN) + 1 in
+    let c0 : count (lw.Build.items b) ≤ cX = grind (cx.0.1, count-append (lw.Build.items b) cx.0.0) in
+    let cF : cX ≤ count (lw.Build.items FN) = grind (uax.0.1, count-append (lw.Build.items rx.1) uax.0.0) in
+    let RX = rv.reval n rc v s in
+    let sx = cx.1 (uax.0.0 ++ post) lin m s (grind (is, uax.0.1, append_assoc)) h agree (grind (room, cF))
+      (room-at c rx.1 FN m m s s rm (λ lt. grind (uax.0.3 lt)) refl refl) (in-range-at rx.1 FN lin lab (λ lt. grind (uax.0.2 lt))) tg in
+    bind-sim lin lp J J (cX + 1) Je rx.0 rx.0 m m 0 RX.0 RX.1
+      (λ x s1. rv.then_r (rv.unpack_args_r (rv.unpack_r n) ps x 1 none s1) (λ u s2. (rv.value x, s2))) (grind) refl (λ t lt. refl) refl refl sx (λ x smx.
+      let UA = rv.unpack_args_r (rv.unpack_r n) ps x 1 none RX.1 in
+      let ua = (unpack-args-sim n c (unpack-sim n c) ps sup rx.0 x 1 none none rx.1).1 post lin smx.1 RX.1 is h smx.4 (grind (room, smx.6))
+        (room-at c FN FN m smx.1 s RX.1 rm (λ lt. grind) smx.7 (reval-len n rc v s)) lab
+        (stable-later lin rx.0 (cX + 1 - 1) (cX + 1 - 1) smx.1 smx.1 x smx.3 (grind) (λ t lt. refl), tt) in
+      bind-sim lin lp J (cX + 1) Je Je lw.nothing_op rx.0 m smx.1 smx.0 UA.0 UA.1 (λ u s2. (rv.value x, s2)) (grind (c0)) smx.2 smx.5 smx.6 smx.7 ua (λ u smu.
+        (smx.0 + smu.0, smu.1, walk-then (renumber lin) smx.0 smu.0 J (cX + 1) m smx.1 (at Je smu.1) smx.2 smu.2,
+         stable-later lin rx.0 (cX + 1 - 1) (Je - 1) smx.1 smu.1 x smx.3 (grind (cF)) smu.5, smu.4,
+         keeps-trans (J - 1) (cX + 1 - 1) m smx.1 smu.1 (grind (c0)) smx.5 smu.5, smu.6 ∙ smx.6, smu.7 ∙ smx.7))))
+
+-- `p = v` from a tuple literal of as many elements: their values (`values-sim`), each pattern assigned
+-- its value's operand (`assign-each-sim`), then `Core.tuple` of them; or the flow that stopped the
+-- values.
+pub fast-sim : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (ps vs : List Res) → Each (SuppPat n) ps → Each (NodeSim n n c rc) vs
+    → Simulates c rc (λ b. let r = lw.values (lw.cmp n) c vs b in lw.call_of (l_global core (bytes "tuple")) r.0 (lw.assign_each (lw.unpack n) ps r.0 r.1))
+        (λ s. let r = rv.values_r (rv.reval n) rc vs s in elim r.0 [
+          | rv.got ws ↦ rv.then_r (rv.assign_each_r (rv.unpack_r n) ps ws r.1) (λ u s2. rv.invoke_r (bytes "tuple") ws s2)
+          | rv.stopped x ↦ (x, r.1)
+        ])
+fast-sim n c rc ps vs sup each b =
+  let vr = lw.values (lw.cmp n) c vs b in
+  let ba = lw.assign_each (lw.unpack n) ps vr.0 vr.1 in
+  let callst = l_call (l_global core (bytes "tuple") ∷ vr.0) in
+  let em = lw.emit callst ba in
+  let vsim = values-sim n n c rc vs each b in
+  let caex = assign-each-sim n c ps sup vr.0 [] vr.1 in
+  let ext : Extends b em.1 = ext-trans b vr.1 em.1 vsim.0 (ext-trans vr.1 ba em.1 caex.0 (ext-emit callst ba)) in
+  (ext, λ post lin m s is h same room rm lab tg.
+    let lp = lw.Ctx.loops c in
+    let t = lw.Build.temps ba in
+    let J = count (lw.Build.items b) + 1 in
+    let cV = count (lw.Build.items vr.1) in
+    let cA = count (lw.Build.items ba) in
+    let VV = rv.values_r (rv.reval n) rc vs s in
+    let c0 : count (lw.Build.items b) ≤ cV = grind (vsim.0.1, count-append (lw.Build.items b) vsim.0.0) in
+    let cVA : cV ≤ cA = grind (caex.0.1, count-append (lw.Build.items vr.1) caex.0.0) in
+    let c-em : count (lw.Build.items em.1) ≡ cA + 1 = grind (count-append (lw.Build.items ba) (item t callst ∷ [])) in
+    let shape : Linear.items lin ≡ lw.Build.items ba ++ (item t callst ∷ post) = grind (is, append_assoc) in
+    let v1 = vsim.1 (caex.0.0 ++ (item t callst ∷ post)) lin m s (grind (is, caex.0.1, append_assoc)) h same (grind (room, c-em, cVA))
+      (room-at c vr.1 em.1 m m s s rm (λ lt. grind (caex.0.3 (grind (lt)))) refl refl) (in-range-at vr.1 em.1 lin lab (λ lt. grind (caex.0.2 (grind (lt))))) tg in
+    let TL : rv.Vals × rv.RState → rv.Flow × rv.RState = λ r. elim r.0 [
+        | rv.got ws ↦ rv.then_r (rv.assign_each_r (rv.unpack_r n) ps ws r.1) (λ u s2. rv.invoke_r (bytes "tuple") ws s2)
+        | rv.stopped x ↦ (x, r.1)
+      ] in
+    let core : Sim lin lp J (cA + 2) (l_temp t) m (TL VV).0 (TL VV).1 =
+      elim VV.0 as (λ vv. VV.0 ≡ vv → VSim lin lp J (cV + 1) vr.0 m vv VV.1 → Sim lin lp J (cA + 2) (l_temp t) m (TL (vv, VV.1)).0 (TL (vv, VV.1)).1) [
+        | rv.got ws ↦ λ e w1.
+            let AE = rv.assign_each_r (rv.unpack_r n) ps ws VV.1 in
+            let ae = (assign-each-sim n c ps sup vr.0 ws vr.1).1 (item t callst ∷ post) lin w1.1 VV.1 shape h w1.4 (grind (room, c-em, w1.6))
+              (room-at c ba em.1 m w1.1 s VV.1 rm (λ lt. grind) w1.7 (values-len (rv.reval n) (reval-len n) rc vs s)) (in-range-at ba em.1 lin lab (λ lt. grind)) w1.3 in
+            bind-sim lin lp J (cV + 1) (cA + 1) (cA + 2) lw.nothing_op (l_temp t) m w1.1 w1.0 AE.0 AE.1 (λ u s2. rv.invoke_r (bytes "tuple") ws s2)
+              (grind (c0)) w1.2 w1.5 w1.6 w1.7 ae (λ u sma.
+              let cs = call-step lin lp core (lw.Build.items ba) post t (bytes "tuple") vr.0 ws sma.1 AE.1 refl shape h
+                (allstable-later lin vr.0 ws (cV + 1 - 1) (cA + 1 - 1) w1.1 sma.1 w1.3 (grind (cVA)) sma.5) sma.4 (grind (room, c-em, w1.6, sma.6)) in
+              sim-then lin lp J (cA + 1) (cA + 2) (l_temp t) m sma.1 (w1.0 + sma.0) _ _ (grind (c0, cVA))
+                (walk-then (renumber lin) w1.0 sma.0 J (cV + 1) m w1.1 (at (cA + 1) sma.1) w1.2 sma.2)
+                (keeps-trans (J - 1) (cV + 1 - 1) m w1.1 sma.1 (grind (c0)) w1.5 sma.5) (sma.6 ∙ w1.6) (sma.7 ∙ w1.7) cs)
+        | rv.stopped fl ↦ λ e w1. elim fl as (λ g. fl ≡ g → VSim lin lp J (cV + 1) vr.0 m (rv.stopped g) VV.1
+              → Sim lin lp J (cA + 2) (l_temp t) m (TL (rv.stopped g, VV.1)).0 (TL (rv.stopped g, VV.1)).1) [
+            | rv.threw y ↦ λ eg w2. w2
+            | rv.value x ↦ λ eg w2. absurd (values-stops (rv.reval n) rc vs s x (e ∙ ap rv.stopped eg))
+            | rv.broke ↦ λ eg w2. w2
+            | rv.continued ↦ λ eg w2. w2
+            | rv.returned x ↦ λ eg w2. w2
+            | rv.starved ↦ λ eg w2. tt
+          ] refl w1
+      ] refl v1 in
+    grind (core, c-em))
+
 -- ---- The whole pass
 
 -- Code and runs equal to a lemma's carry it.
@@ -4172,7 +4539,10 @@ Supp (suc n) c (sc.r_app g a) = elim (rspine (sc.r_app g a)).0 [
     | sc.r_head h ↦ SuppNode (Supp n) c h (rspine (sc.r_app g a)).1
     | other ↦ Unit {0}
   ]
-Supp (suc n) c (sc.r_destructure p v) = ⊥
+Supp (suc n) c (sc.r_destructure p v) = Each (SuppPat n) (lw.rspine p).1 × elim (lw.tuple_lit v) [
+    | some vs ↦ cond (eqb (length vs) (length (lw.rspine p).1) && not (lw.has_assign vs)) (Each (Supp n c) vs) (Supp n c v)
+    | none ↦ Supp n c v
+  ]
 Supp (suc n) c (sc.loop l it body) = Supp n c it × ((t e : ℕ) (op : LOperand) → Supp n (for_ctx c t e op) body)
 Supp (suc n) c (sc.take_slot k) = k < lw.top
 Supp (suc n) c sc.r_elem = Unit {0}
@@ -4301,6 +4671,37 @@ tuple-any n c rc args il ih sup =
             (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args (cond-false (lw.has_assign args) e sup)))
   ] refl
 
+-- `p = v`, as `destructure_node` lowers it: from a tuple literal of as many elements (and no assignment
+-- among them), the fast path (`fast-sim`); otherwise the value once (`whole-sim`).
+pub destructure-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (p v : Res) → InLoop c rc → IH n → Supp (suc n) c (sc.r_destructure p v)
+    → NodeSim (suc n) (suc n) c rc (sc.r_destructure p v)
+destructure-any n c rc p v il ih sup =
+  let ps = (lw.rspine p).1 in
+  let CODE = lw.destructure_node (lw.cmp n) (lw.unpack n) c p v in
+  let RUN = rv.destructure_r (rv.reval n) (rv.unpack_r n) rc p v in
+  let SD : Option (List Res) → Type 0 = λ o. elim o [
+      | some vs ↦ cond (eqb (length vs) (length ps) && not (lw.has_assign vs)) (Each (Supp n c) vs) (Supp n c v)
+      | none ↦ Supp n c v
+    ] in
+  let WH : Supp n c v → Simulates c rc (lw.whole_node (lw.cmp n) (lw.unpack n) c ps v) (rv.whole_r (rv.reval n) (rv.unpack_r n) rc ps v) =
+    λ sv. whole-sim n c rc ps v sup.0 (ih c rc v il sv) in
+  let sims : Simulates c rc CODE RUN =
+    elim (lw.tuple_lit v) as (λ o. lw.tuple_lit v ≡ o → SD o → Simulates c rc CODE RUN) [
+      | some vs ↦ λ e sp.
+          elim (eqb (length vs) (length ps) && not (lw.has_assign vs)) as (λ q. eqb (length vs) (length ps) && not (lw.has_assign vs) ≡ q
+              → cond q (Each (Supp n c) vs) (Supp n c v) → Simulates c rc CODE RUN) [
+            | true ↦ λ e2 sp2. sim-eq c rc CODE (λ b. let r = lw.values (lw.cmp n) c vs b in lw.call_of (l_global core (bytes "tuple")) r.0 (lw.assign_each (lw.unpack n) ps r.0 r.1)) RUN
+                  (λ s. let r = rv.values_r (rv.reval n) rc vs s in elim r.0 [
+                    | rv.got ws ↦ rv.then_r (rv.assign_each_r (rv.unpack_r n) ps ws r.1) (λ u s2. rv.invoke_r (bytes "tuple") ws s2)
+                    | rv.stopped x ↦ (x, r.1)
+                  ]) (λ b. grind (e, e2)) (λ s. grind (e, e2))
+                (fast-sim n c rc ps vs sup.0 (each-map (Supp n c) (NodeSim n n c rc) (λ r q. ih c rc r il q) vs sp2))
+            | false ↦ λ e2 sp2. sim-eq c rc CODE (lw.whole_node (lw.cmp n) (lw.unpack n) c ps v) RUN (rv.whole_r (rv.reval n) (rv.unpack_r n) rc ps v) (λ b. grind (e, e2)) (λ s. grind (e, e2)) (WH sp2)
+          ] refl sp
+      | none ↦ λ e sp. sim-eq c rc CODE (lw.whole_node (lw.cmp n) (lw.unpack n) c ps v) RUN (rv.whole_r (rv.reval n) (rv.unpack_r n) rc ps v) (λ b. grind (e)) (λ s. grind (e)) (WH sp)
+    ] refl sup.1 in
+  node-via n n c rc (sc.r_destructure p v) CODE RUN (λ b. refl) (λ s. refl) sims
+
 pub ref-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppRef (Supp n) c args
     → Simulates c rc (lw.ref_node (lw.cmp n) c args) (rv.ref_r (rv.reval n) rc args)
 ref-any n c rc [] il ih sup =
@@ -4409,7 +4810,7 @@ pass-refines (suc n) c rc (sc.r_app g a) il sup =
           (λ b. grind (e)) (λ s. grind (e)) (main-node n c rc h (rspine (sc.r_app g a)).1 il (pass-refines n) sup2)
     | other ↦ λ e. unsup-node n n c rc (sc.r_app g a) (λ b. grind (e)) (λ s. grind (e))
   ] refl
-pass-refines (suc n) c rc (sc.r_destructure p v) il sup = absurd sup
+pass-refines (suc n) c rc (sc.r_destructure p v) il sup = destructure-any n c rc p v il (pass-refines n) sup
 pass-refines (suc n) c rc (sc.loop l it body) il sup =
   for-node n n c rc l it body (pass-refines n c rc it il sup.0) (λ t e op ev. pass-refines n (for_ctx c t e op) (rv.for_ctx_r rc ev) body refl (sup.1 t e op))
 pass-refines (suc n) c rc (sc.take_slot k) il sup = take-slot-node n n c rc k sup
