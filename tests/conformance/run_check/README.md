@@ -7,7 +7,9 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
 
 - **Which crate:** [`cli`](../../../crates/cli), and through it the lexer, parser, `ast`, `lower` (each
   statement lowered, #335) and `eval`.
-- **Which claims:** a program's printed output, byte for byte, and how it ends: `ok`, or Julia's whole
+- **Which claims:** a program's printed output, byte for byte, lowering's warnings as Julia's console
+  logger renders them (`cli::render_logs`, the file named `FILE`: Julia names it by its absolute path,
+  #487), and how it ends: `ok`, or Julia's whole
   first `ERROR:` line after `ERROR: LoadError: ` (#367), such as `MethodError: no method matching
   +(::Nothing, ::Int64)`, against `cli::report`'s text, which `jattle` prints.
 - **On what data:** hand-written programs over M4's and M5's subsets. They cover:
@@ -22,10 +24,10 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
   - M5 (#340): `if`, `elseif`, `?:` and `while` with `break` and `continue` (`control_flow`); `for` over
     ranges, tuples and a number, nested and with two specs (`loops`); tuples, their comparisons,
     destructuring and the swap (`tuples`); ranges (`ranges`); `let`, `local` and `global`
-    (`scopes_let`); `end` and `begin` in an index (`index_end`, #417); tuples and ranges ordered (`tuple_order`, #419); and the errors `BoundsError` (`bounds_error`, `destructure_error`) and a lowering
+    (`scopes_let`); `end` and `begin` in an index (`index_end`, #417); tuples and ranges ordered (`tuple_order`, #419); soft-scope warnings at their first assignment (`soft_scope`, #367); and the errors `BoundsError` (`bounds_error`, `destructure_error`) and a lowering
     error after what runs before it (`lowering_error`). None uses a string literal: strings are M10's.
 
-  Each `.out` file is the status line, then what the program printed. `tests/conformance/regenerate.sh` writes it by running
+  Each `.out` file is the status line, then the warnings (none for most), then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it

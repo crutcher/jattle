@@ -27,7 +27,7 @@ find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
 done
 
 # Each program's run: its status (`ok`, or Julia's whole `ERROR:` line after `ERROR: LoadError: `, #367)
-# on the first line, then what it printed, as `julia FILE` gives them.
+# on the first line, then its warnings, then what it printed, as `julia FILE` gives them.
 for source in run/*.jl; do
   out=$(mktemp)
   err=$(mktemp)
@@ -36,6 +36,9 @@ for source in run/*.jl; do
   else
     status=$(sed -n 's/^ERROR: \(LoadError: \)\{0,1\}//p' "$err" | head -1)
   fi
-  { echo "$status"; cat "$out"; } > "${source%.jl}.out"
+  # Lowering's warnings, as Julia's console logger renders them (#367), the file's path as FILE (jattle
+  # names it by the path given, Julia by its absolute one, #487): between the status and the output.
+  warnings=$(sed -n -e '/^┌ Warning: /p' -e 's/^└ @ .*:\([0-9]*\)$/└ @ FILE:\1/p' "$err")
+  { echo "$status"; [ -z "$warnings" ] || echo "$warnings"; cat "$out"; } > "${source%.jl}.out"
   rm -f "$out" "$err"
 done
