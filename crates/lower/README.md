@@ -35,7 +35,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `decl_local x`, `decl_global x` | `local x` and `global x`; `local x = v` is a declaration then an assignment (`seq`) |
 | `scope kind body` | a scope block: `while`'s body (neutral), an empty `let` (hard) |
 | `let_in kind x v body` | `let x = v`: a hard block whose own local `x` (a `local-def`) starts as `v`, evaluated outside it; one block per binding, the first outermost. `let x` is a hard block declaring `local x`, as flisp makes it |
-| `loop_for it each`, `next_elem x` | `for`: the iterator, and what each iteration runs. As flisp's `expand-for` nests it, each outer iteration is a neutral block that declares its variable, takes the element (`next_elem`), and holds the next loop; the innermost copies each outer variable first (a neutral `let_in` each), the last of them holding the loop's variable and the body |
+| `loop_for later it each`, `next_elem x` | `for`: whether it is a later spec of the same `for` (whose `break` leaves the whole of it), the iterator, and what each iteration runs. As flisp's `expand-for` nests it, each outer iteration is a neutral block that declares its variable, takes the element (`next_elem`), and holds the next loop; the innermost copies each outer variable first (a neutral `let_in` each), the last of them holding the loop's variable and the body |
 | `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
 | `bad` | what no parse gives |
 
@@ -68,7 +68,7 @@ name; `&&`, `||`, comparison chains and `if` branch to labels, their values meet
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. What
-M5 doesn't lower (`for`, #338; keyword arguments; wide literals, #293; other heads) is
+M5 doesn't lower (a destructuring loop variable, `for (a, b) in …`; keyword arguments; wide literals, #293; other heads) is
 `unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378); a tuple with an assignment among its elements would be a
 named tuple, which M5 doesn't have, so it is `unreachable` too. A destructuring (#378) is lowered as
@@ -78,7 +78,13 @@ element is evaluated, then each pattern assigned, and the value is `Core.tuple` 
 `Core.getfield(Base.indexed_iterate(x, i[, s]), 1)` in turn, the state `getfield(…, 2)` taken only
 when another follows, and the value is its own. Julia's lowered code reads a global right side again
 for each element; that is the same as reading it once, since only builtins run between, and when a
-pattern assigns the right side's own name Julia copies it first (`t, b = t`). Differences from Julia 1.14's statements,
+pattern assigns the right side's own name Julia copies it first (`t, b = t`). A `for` (#338) is lowered
+as Julia 1.14 lowers it: the iterator evaluated once, `next = Base.iterate(it)` kept in a merge slot,
+at the top `!(next === nothing)` or past the loop, the element and the state `Core.getfield(next, 1)`
+and `getfield(next, 2)`, the variable taking the element (`take_slot`, `take_global`, from `Ctx`'s
+`elem`), then the body, `continue`'s label, `next = iterate(it, state)`, and back to the top. In a
+`for` of several specs, `break` leaves the whole of it and `continue` goes on with the latest spec,
+as Julia's (`loop_for`'s `later`). Differences from Julia 1.14's statements,
 kept until the values exist (#368): the callee is `Base`'s name where Julia reads `Main.:+` and calls
 it (M7), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
 
@@ -118,6 +124,13 @@ assignment in one statement makes a global the next ones see.
   and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
   reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
   `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **Lowering `for`** (#338): `for_node`, `take_slot` and `take_global` are proved equal to the spec,
+  and `later` through desugaring and scopes. Six planted bugs were refused (several specs' `break`
+  leaving only the inner one, the element as the state, `continue` with no label, the variable's
+  slot off by one, every spec but the first not `later`, the next state in another slot).
+  `lowers_for` runs ranges, tuples, a number, `nothing`, `break` and `continue` with one and with
+  two specs, and the variable reassigned. The difftest found that several specs' `break` leaves
+  the whole `for`.
 - **Running programs:** `run::run_program` and its parts are proved equal to `specs/Run.antt`
   (`proofs/Run.antt`), with lemmas that name `lower_stmt`'s and `run_one`'s results so that `grind`
   doesn't unfold them. Twelve planted bugs were refused, among them running out of fuel reported as
@@ -162,6 +175,7 @@ assignment in one statement makes a global the next ones see.
   It avoids what M5 doesn't lower yet: keyword arguments (an assignment as an argument is put in
   `begin … end`). It destructures (#378: distinct names, nested, after `local` or `global`, from a
   tuple literal of at least as many elements, from `tt` or from a scalar; 1,572 of 5,000 programs do).
+  It runs `for` (#338) over short ranges, tuple literals, `tt` and scalars, with one or two specs.
   Tuples (#378) are held only in `tt`,
   with scalar elements, and meet indexing (`Int64` and `Bool` positions, in and out of range),
   `length`, `==`, `!=`, `===` and printing (nested there): Julia orders tuples with `<`, which M5

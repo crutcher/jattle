@@ -36,7 +36,8 @@ from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
     l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear
 from Rattle.lower.specs.Scopes use
-    Res, r_lit, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure
+    Res, r_lit, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
+    take_slot, take_global
 use Rattle.eval.specs.Eval as e
 
 -- ---- The builder
@@ -80,6 +81,8 @@ place l b = record { items = Build.items b ++ (label l ∷ []); temps = Build.te
 pub record Ctx : Type 0 where
   pub slots : ℕ
   pub loops : List (ℕ × ℕ)
+  -- The innermost `for`'s element, which its variable takes (`nothing` outside one).
+  pub elem : LOperand
 
 -- A slot where branches meet, past the bindings' slots.
 abbrev pub merge_slot : Ctx → Build → ℕ × Build
@@ -241,7 +244,7 @@ while_node go c (k ∷ body ∷ []) b =
   let top = new_label b in
   let ex = new_label top.1 in
   let rk = go c k (place top.0 ex.1) in
-  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c } in
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c; elem = Ctx.elem c } in
   let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) rk.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) rb.1))
 while_node go c other b = unsupported b
@@ -360,6 +363,33 @@ destructure_node go unp c p v b =
     | none ↦ whole_node go unp c ps v b
   ]
 
+-- `for` (#338), as Julia 1.14 lowers it: the iterator evaluated once, and `next = iterate(it)` kept in a
+-- slot of its own; at the top, `!(next === nothing)` or past the loop; the element and the state are
+-- `getfield(next, 1)` and `getfield(next, 2)`, and the variable takes the element in the body
+-- (`take_slot`, `take_global`); `continue` goes on to `next = iterate(it, state)`, then the top, and
+-- `break` past the loop, or for a later spec of the same `for` (`later`), past the whole of it (the
+-- enclosing loop's). Its value is `nothing`.
+abbrev pub break_of : Bool → Ctx → ℕ → ℕ
+break_of later c ex = cond later (elim (Ctx.loops c) [ | [] ↦ ex | l ∷ ls ↦ l.1 ]) ex
+
+abbrev pub for_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Bool → Res → Res → Build → LOperand × Build
+for_node go c later it body b =
+  let ri = go c it b in
+  let m = merge_slot c ri.1 in
+  let s0 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ []) m.1 in
+  let top = new_label (set_to m.0 s0.0 s0.1) in
+  let cont = new_label top.1 in
+  let ex = new_label cont.1 in
+  let n = emit (l_atom (l_slot m.0)) (place top.0 ex.1) in
+  let done = call_of (l_global base (bytes "===")) (n.0 ∷ nothing_op ∷ []) n.1 in
+  let going = call_of (l_global base (bytes "!")) (done.0 ∷ []) done.1 in
+  let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) going.1) in
+  let st = field_op n.0 2 e.1 in
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0) ∷ Ctx.loops c; elem = e.0 } in
+  let rb = go inner body st.1 in
+  let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
+  (nothing_op, place ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1)))
+
 -- ---- Lowering
 
 abbrev pub cmp : ℕ → Ctx → Res → Build → LOperand × Build
@@ -378,6 +408,9 @@ cmp (suc n) c void b = (nothing_op, b)
 cmp (suc n) c (r_head h) b = node (cmp n) c h [] b
 cmp (suc n) c (r_app f a) b = app_node (cmp n) c (rspine (r_app f a)) b
 cmp (suc n) c (r_destructure p v) b = destructure_node (cmp n) (unpack n) c p v b
+cmp (suc n) c (loop l it body) b = for_node (cmp n) c l it body b
+cmp (suc n) c (take_slot k) b = (nothing_op, emit_ (l_assign (l_to_slot (sat_add k 1)) (l_rhs_atom (Ctx.elem c))) b)
+cmp (suc n) c (take_global x) b = (nothing_op, emit_ (l_assign (l_to_global main x) (l_rhs_atom (Ctx.elem c))) b)
 cmp (suc n) c other b = unsupported b
 
 -- Enough fuel for any tree that fits in memory.
@@ -388,7 +421,7 @@ fuel = 1152921504606846976
 -- its value returned at the end.
 abbrev pub lower : List (List ℕ) → Res → Linear
 lower names r =
-  let c0 : Ctx = record { slots = length names; loops = [] } in
+  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op } in
   let res = cmp fuel c0 r empty in
   let b = emit_ (l_ret res.0) res.1 in
   record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;

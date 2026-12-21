@@ -3,6 +3,7 @@
 
 use driver_unproved::outcome::{put_outcome, put_printed};
 use driver_unproved::{hex_text, hex_word, lines, read_all, words, write_all};
+use base::values::Outcome;
 use eval::process::{Event, Stream};
 use lower::run::{run_program, Ended};
 use syntax::validate::parse_validated;
@@ -69,20 +70,29 @@ fn main() -> u8 {
         let op = &line[w[0].0..w[0].1];
         if op == b"run" {
             // `run t`: the program `t` (in hex), each top-level statement lowered and run by `eval_ir`
-            // in turn; its outcome (`error` for a lowering error), then what it printed.
+            // in turn; its outcome (`error` for a lowering error), then what it printed. With a syntax
+            // error, the statements before it run first, as Julia's `include` runs them: an exception
+            // there is the outcome, and otherwise `error`.
             let text = hex_text(&line[w[1].0..w[1].1]);
-            let (nodes, found) = parse_validated(2000, &text);
+            let (all, found) = parse_validated(2000, &text);
             let mut errors = false;
             for d in &found {
                 errors = errors || !d.warning;
             }
-            if errors {
-                out.extend_from_slice(b"error -");
-            } else {
-                match ast::to_expr(&text, &nodes) {
+            let nodes = if errors { cli::before_error(&all) } else { Some(all) };
+            match nodes {
+                None => out.extend_from_slice(b"error -"),
+                Some(nodes) => match ast::to_expr(&text, &nodes) {
                     Some(x) => {
                         let (ended, p) = run_program(100000, x);
                         match ended {
+                            Ended::Ran(Outcome::Ok(v)) => {
+                                if errors {
+                                    out.extend_from_slice(b"error");
+                                } else {
+                                    put_outcome(&mut out, Outcome::Ok(v));
+                                }
+                            }
                             Ended::Ran(o) => put_outcome(&mut out, o),
                             Ended::LoweringError => out.extend_from_slice(b"error"),
                             Ended::RanOut => out.extend_from_slice(b"outoffuel"),
@@ -97,7 +107,7 @@ fn main() -> u8 {
                         put_printed(&mut out, &printed);
                     }
                     None => out.extend_from_slice(b"none -"),
-                }
+                },
             }
         } else if (op == b"scopes") & (w.len() >= 3) {
             // `scopes known t`: the TLE `t` (in hex) resolved with the globals in the bitmask `known`:

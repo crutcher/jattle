@@ -33,16 +33,18 @@ impl Model for Build {
     ghost Build = { λ items temps labels extra. record { items = items; temps = temps; labels = labels; extra = extra } };
 }
 
-/// The bindings' slots, and each enclosing loop's labels, the innermost first (`lw.Ctx`).
+/// The bindings' slots, each enclosing loop's labels, the innermost first, and the innermost `for`'s
+/// element (`lw.Ctx`).
 #[derive(Drop)]
 pub struct Ctx {
     pub slots: usize,
     pub loops: Vec<(usize, usize)>,
+    pub elem: LOperand,
 }
 
 impl Model for Ctx {
     ghost Value = { lw.Ctx };
-    ghost Ctx = { λ slots loops. record { slots = slots; loops = loops } };
+    ghost Ctx = { λ slots loops elem. record { slots = slots; loops = loops; elem = elem } };
 }
 
 fn copy(bytes: &[u8]) -> Vec<u8>
@@ -257,6 +259,53 @@ fn ref_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     xs.push(LOperand::Global(Module::Base, b"getindex".to_vec()));
     values(n, c, rev, b, &mut xs);
     emit(LStmt::Call(xs), b)
+}
+
+/// `for` (`lw.for_node`).
+fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.for_node (lw.cmp n) c.now later it body b.old).0 }
+    ensures { b.new ≡ (lw.for_node (lw.cmp n) c.now later it body b.old).1 }
+{
+    let x = cmp(n, c, it, b);
+    let m = merge_slot(c, b);
+    let mut first: Vec<LOperand> = Vec::new();
+    first.push(dup(&x));
+    let s0 = call_of(LOperand::Global(Module::Base, b"iterate".to_vec()), first, b);
+    set_to(m, s0, b);
+    let top = new_label(b);
+    let cont = new_label(b);
+    let ex = new_label(b);
+    place(top, b);
+    let nx = emit(LStmt::Atom(LOperand::Slot(m)), b);
+    let mut test: Vec<LOperand> = Vec::new();
+    test.push(dup(&nx));
+    test.push(LOperand::Literal(Value::Nothing));
+    let done = call_of(LOperand::Global(Module::Base, b"===".to_vec()), test, b);
+    let mut neg: Vec<LOperand> = Vec::new();
+    neg.push(done);
+    let going = call_of(LOperand::Global(Module::Base, b"!".to_vec()), neg, b);
+    emit_(LStmt::GotoIfNot(going, ex), b);
+    let e = field_op(&nx, 1, b);
+    let st = field_op(&nx, 2, b);
+    let brk = if later {
+        match c.loops.first() {
+            Some(l) => l.1,
+            None => ex,
+        }
+    } else {
+        ex
+    };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e };
+    let _ = cmp(n, &inner, body, b);
+    place(cont, b);
+    let mut next: Vec<LOperand> = Vec::new();
+    next.push(x);
+    next.push(st);
+    let s1 = call_of(LOperand::Global(Module::Base, b"iterate".to_vec()), next, b);
+    set_to(m, s1, b);
+    emit_(LStmt::Goto(top), b);
+    place(ex, b);
+    LOperand::Literal(Value::Nothing)
 }
 
 /// A pattern's leaf as an assignment's target (`lw.target_of`).
@@ -560,7 +609,7 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     let ex = new_label(b);
     place(top, b);
     let vk = cmp(n, c, k, b);
-    let inner = Ctx { slots: c.slots, loops: inside((top, ex), &c.loops) };
+    let inner = Ctx { slots: c.slots, loops: inside((top, ex), &c.loops), elem: dup(&c.elem) };
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
     emit_(LStmt::Goto(top), b);
@@ -696,6 +745,18 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             let (pt, v) = *p;
             destructure_node(n - 1, c, pt, v, b)
         }
+        Res::Loop(later, p) => {
+            let (it, body) = *p;
+            for_node(n - 1, c, later, it, body, b)
+        }
+        Res::TakeSlot(k) => {
+            emit_(LStmt::Assign(LTarget::ToSlot(k.saturating_add(1)), LRhs::Atom(dup(&c.elem))), b);
+            LOperand::Literal(Value::Nothing)
+        }
+        Res::TakeGlobal(x) => {
+            emit_(LStmt::Assign(LTarget::ToGlobal(Module::Main, x), LRhs::Atom(dup(&c.elem))), b);
+            LOperand::Literal(Value::Nothing)
+        }
         _ => unsupported(b),
     }
 }
@@ -724,7 +785,7 @@ fn slot_names(names: &[Vec<u8>], extra: usize) -> Vec<Vec<u8>>
 pub fn lower(names: &[Vec<u8>], r: Res) -> Linear
     ensures { result ≡ lw.lower names.now r }
 {
-    let c = Ctx { slots: names.len(), loops: Vec::new() };
+    let c = Ctx { slots: names.len(), loops: Vec::new(), elem: LOperand::Literal(Value::Nothing) };
     let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0 };
     let v = cmp(FUEL, &c, r, &mut b);
     emit_(LStmt::Ret(v), &mut b);

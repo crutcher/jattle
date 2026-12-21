@@ -15,8 +15,10 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
 - `run T`: the program `T` (in hex) run through lowering from a new process (`lower::run::
   run_program`, 100,000 steps a statement). It prints its outcome as
   [`driver_unproved::outcome`](../../../tests/driver) writes one (`error` for a lowering error,
-  `outoffuel`, and `error -` for a source that doesn't parse; a tuple is `t` and its printed text in
-  hex), then what it printed to standard output in hex (`-` for nothing).
+  `outoffuel`; a tuple is `t` and a range `r` and its printed text in hex), then what it printed to
+  standard output in hex (`-` for nothing). With a syntax error, the statements before it run first,
+  as Julia's `include` runs them (`cli::before_error`): an exception there is the outcome, and
+  otherwise `error`.
 
 The oracle is [`tools/difftest/lower.jl`](../../../tools/difftest/lower.jl).
 
