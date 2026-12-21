@@ -110,8 +110,12 @@ it (M7), and a global is assigned directly where Julia has `declare_global` and 
 with a `toplevel` among them flattened (`flat`): JuliaSyntax gives `a; b` on one line of a file as a
 `toplevel` inside the file's, and `include` runs each of its arguments as a statement of its own, so
 `y = 2; local y = y` lowers its second statement knowing `y` is a global. Each statement has `fuel`
-steps of its own. The globals a statement's scopes know are the process's (`names`), so an
-assignment in one statement makes a global the next ones see.
+steps of its own. The globals a statement's scopes know are the process's assigned ones (`names`), so an
+assignment in one statement makes a global the next ones see. Only assigned globals count, as Julia
+1.14 tests `binding_kind(m, x) === PARTITION_KIND_GLOBAL` (JuliaLowering's
+`is_defined_and_owned_global`, rechecked for #336): a declared-only global, a constant and an import
+don't, so assigning one in a soft scope makes a local, with no warning. M5 makes assigned globals
+only; M6's `const` and later kinds meet this rule.
 
 ## How it is checked
 
