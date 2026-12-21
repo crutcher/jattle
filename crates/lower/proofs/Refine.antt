@@ -1,6 +1,6 @@
 -- The refinement theorem (#336), layers 2 to 7: a node's segment of lowered code, walked, does what
 -- `reval` does with the node. Atoms first.
-from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false, eqb
+from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false, eqb, ◌||◌
 mod Refine ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
@@ -2510,3 +2510,333 @@ seq-head-node n f c rc g a h args sp hd each =
   node-via n f c rc (sc.r_app g a) (lw.seq_node (lw.cmp n) c args) (rv.seq_r (rv.reval f) rc args)
     (λ b. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ]) (λ s. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ])
     (seq-list-sim n f c rc args each)
+
+-- ---- The whole pass
+
+-- Code and runs equal to a lemma's carry it.
+pub sim-eq : (c : lw.Ctx) (rc : rv.RCtx) (code code' : lw.Build → LOperand × lw.Build) (run run' : rv.RState → rv.Flow × rv.RState)
+    → ((b : lw.Build) → code b ≡ code' b) → ((s : rv.RState) → run s ≡ run' s) → Simulates c rc code' run' → Simulates c rc code run
+sim-eq c rc code code' run run' ec er sm = λ b. let d = sm b in
+  (grind (d.0, ec b), λ post lin m s is h agree room rm lab tg.
+    let inner = d.1 post lin m s (grind (is, ec b)) h agree (grind (room, ec b)) (grind (rm, ec b)) (grind (lab, ec b)) tg in
+    grind (inner, ec b, er s))
+
+-- Code that is `Unsupported`, as the run says.
+pub unsup-eq : (c : lw.Ctx) (rc : rv.RCtx) (code : lw.Build → LOperand × lw.Build) (run : rv.RState → rv.Flow × rv.RState)
+    → ((b : lw.Build) → code b ≡ lw.unsupported b) → ((s : rv.RState) → run s ≡ (rv.threw unsupported, s)) → Simulates c rc code run
+unsup-eq c rc code run ec er = sim-eq c rc code lw.unsupported run (λ s. (rv.threw unsupported, s)) ec er (unsup-sim c rc)
+
+-- A literal, as a node.
+pub literal-any-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (l : Lit) → NodeSim (suc n) (suc f) c rc (sc.r_lit l)
+literal-any-node n f c rc l = λ b.
+  elim (e.lit_value l) as (λ o. e.lit_value l ≡ o → SimAt c rc (lw.cmp (suc n) c (sc.r_lit l)) (rv.reval (suc f) rc (sc.r_lit l)) b) [
+    | ok v ↦ λ e. (([], grind (e, append-nil), λ lt. grind (e), λ lt. grind (e)), λ post lin m s is h agree room rm lab tg.
+        literal-node n f c rc l b post lin m s is agree)
+    | thrown y ↦ λ e. ((item (lw.Build.temps b) l_unreachable ∷ [], grind (e), λ lt. grind (e), λ lt. grind (e)), λ post lin m s is h agree room rm lab tg.
+        literal-node n f c rc l b post lin m s is agree)
+  ] refl
+
+-- Each element's property, from each's.
+pub each-map : (P Q : Res → Type 0) → ((r : Res) → P r → Q r) → (xs : List Res) → Each P xs → Each Q xs
+each-map P Q g [] e = tt
+each-map P Q g (x ∷ xs) e = (g x e.0, each-map P Q g xs e.1)
+
+-- The same for a chain's links.
+pub links-map : (P Q : Res → Type 0) → ((r : Res) → P r → Q r) → (xs : List Res) → Links P xs → Links Q xs
+links-map P Q g [] e = tt
+links-map P Q g (op ∷ []) e = e
+links-map P Q g (op ∷ z ∷ rest) e = (g z e.0, links-map P Q g rest e.1)
+
+-- What the theorem covers, by fuel as `cmp` goes: every node one that `cmp` and `reval` agree on. Not yet:
+-- destructuring and `for` (with its element's forms), and keyword arguments, which `reval` doesn't run
+-- (#436). Shapes that both take for `Unsupported` are covered.
+abbrev pub SuppCall : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppCall P c (sc.global fname ∷ args) = (lw.has_kw (lw.classify args) ≡ false) × Each (P c) (lw.pos_of (lw.classify args))
+SuppCall P c other = Unit {0}
+
+abbrev pub SuppTwo : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppTwo P c (x ∷ y ∷ []) = P c x × P c y
+SuppTwo P c other = Unit {0}
+
+abbrev pub SuppChain : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppChain P c (a ∷ op ∷ y ∷ rest) = P c a × P c y × Links (P c) rest
+SuppChain P c other = Unit {0}
+
+abbrev pub SuppIf : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppIf P c (k ∷ t ∷ []) = P c k × P c t
+SuppIf P c (k ∷ t ∷ x ∷ rest) = P c k × P c t × P c x
+SuppIf P c other = Unit {0}
+
+abbrev pub SuppWhile : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppWhile P c (k ∷ body ∷ []) = P c k × ((t e : ℕ) → P (loop_ctx c t e) body)
+SuppWhile P c other = Unit {0}
+
+abbrev pub SuppRet : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppRet P c [] = Unit {0}
+SuppRet P c (x ∷ rest) = P c x
+
+abbrev pub SuppRef : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppRef P c [] = Unit {0}
+SuppRef P c (x ∷ is) = P c x × Each (λ i. (t : LOperand) (k mm : ℕ) → P (lw.at_index c t k mm) i) is
+
+abbrev pub SuppNode : (lw.Ctx → Res → Type 0) → lw.Ctx → Head → List Res → Type 0
+SuppNode P c h args =
+  cond (same_head h Call) (SuppCall P c args) (
+  cond (same_head h Block || same_head h Toplevel) (Each (P c) args) (
+  cond (same_head h (HeadToken AmpAmp)) (SuppTwo P c args) (
+  cond (same_head h (HeadToken BarBar)) (SuppTwo P c args) (
+  cond (same_head h Comparison) (SuppChain P c args) (
+  cond (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) (SuppIf P c args) (
+  cond (same_head h (HeadToken KwWhile)) (SuppWhile P c args) (
+  cond (same_head h (HeadToken KwBreak)) (Unit {0}) (
+  cond (same_head h (HeadToken KwContinue)) (Unit {0}) (
+  cond (same_head h (HeadToken KwReturn)) (SuppRet P c args) (
+  cond (same_head h Tuple) (cond (lw.has_assign args) (Unit {0}) (Each (P c) args)) (
+  cond (same_head h Ref) (SuppRef P c args) (Unit {0}))))))))))))
+
+abbrev pub Supp : ℕ → lw.Ctx → Res → Type 0
+Supp zero c r = Unit {0}
+Supp (suc n) c (sc.r_lit l) = Unit {0}
+Supp (suc n) c (sc.slot k) = (k < lw.Ctx.slots c) × (k < lw.top)
+Supp (suc n) c (sc.global x) = Unit {0}
+Supp (suc n) c (sc.set_slot k v) = (k < lw.top) × Supp n c v
+Supp (suc n) c (sc.set_global x v) = Supp n c v
+Supp (suc n) c (sc.block ids body) = AllSmall ids × Supp n c body
+Supp (suc n) c (sc.init k v (sc.block ids body)) = (k < lw.top) × AllSmall ids × Supp n c v × Supp n c body
+Supp (suc n) c (sc.init k v body) = (k < lw.top) × Supp n c v × Supp n c body
+Supp (suc n) c (sc.r_seq x y) = Supp n c x × Supp n c y
+Supp (suc n) c sc.void = Unit {0}
+Supp (suc n) c (sc.r_head h) = SuppNode (Supp n) c h []
+Supp (suc n) c (sc.r_app g a) = elim (rspine (sc.r_app g a)).0 [
+    | sc.r_head h ↦ SuppNode (Supp n) c h (rspine (sc.r_app g a)).1
+    | other ↦ Unit {0}
+  ]
+Supp (suc n) c (sc.r_destructure p v) = ⊥
+Supp (suc n) c (sc.loop l it body) = ⊥
+Supp (suc n) c (sc.take_slot k) = ⊥
+Supp (suc n) c sc.r_elem = ⊥
+Supp (suc n) c (sc.take_global x) = ⊥
+Supp (suc n) c other = Unit {0}
+
+-- A `cond` of types, at a known test.
+pub cond-true : {A B : Type 0} (q : Bool) → q ≡ true → cond q A B → A
+cond-true {A} {B} q e x = subst (λ (p : Bool). cond p A B) e x
+
+pub cond-false : {A B : Type 0} (q : Bool) → q ≡ false → cond q A B → B
+cond-false {A} {B} q e x = subst (λ (p : Bool). cond p A B) e x
+
+-- The induction's hypothesis: each part, in any context that agrees on the loop, is covered.
+abbrev pub IH : ℕ → Type 0
+IH n = (c : lw.Ctx) (rc : rv.RCtx) (r : Res) → InLoop c rc → Supp n c r → NodeSim n n c rc r
+
+-- Each node kind, at every shape of its arguments: the shape it lowers, or `Unsupported` on both sides.
+pub call-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppCall (Supp n) c args
+    → Simulates c rc (lw.call_node (lw.cmp n) c args) (rv.call_r (rv.reval n) rc args)
+call-any n c rc [] il ih sup = unsup-eq c rc (lw.call_node (lw.cmp n) c []) (rv.call_r (rv.reval n) rc []) (λ b. refl) (λ s. refl)
+call-any n c rc (sc.global fname ∷ args) il ih sup =
+  sim-eq c rc (lw.call_node (lw.cmp n) c (sc.global fname ∷ args)) (vcall (lw.cmp n) c base fname (lw.pos_of (lw.classify args)))
+    (rv.call_r (rv.reval n) rc (sc.global fname ∷ args)) (λ s. rv.call_vals fname (rv.values_r (rv.reval n) rc (lw.pos_of (lw.classify args)) s))
+    (λ b. grind (sup.0)) (λ s. grind (sup.0))
+    (vcall-sim n n c rc base fname (lw.pos_of (lw.classify args)) tt (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) (lw.pos_of (lw.classify args)) sup.1))
+call-any n c rc (other ∷ args) il ih sup = unsup-eq c rc (lw.call_node (lw.cmp n) c (other ∷ args)) (rv.call_r (rv.reval n) rc (other ∷ args)) (λ b. refl) (λ s. refl)
+
+pub and-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppTwo (Supp n) c args
+    → Simulates c rc (lw.and_node (lw.cmp n) c args) (rv.and_r (rv.reval n) rc args)
+and-any n c rc (x ∷ y ∷ []) il ih sup =
+  sim-eq c rc (lw.and_node (lw.cmp n) c (x ∷ y ∷ [])) (diamond c (lw.cmp n c x) (lw.cmp n c y) (λ b. (l_literal (bool false), b)))
+    (rv.and_r (rv.reval n) rc (x ∷ y ∷ [])) (λ s. rv.then_r (rv.reval n rc x s) (λ v. rv.decide_r v (rv.reval n rc y) (λ s2. (rv.value (bool false), s2))))
+    (λ b. refl) (λ s. refl)
+    (diamond-sim c rc (lw.cmp n c x) (lw.cmp n c y) (λ b. (l_literal (bool false), b)) (rv.reval n rc x) (rv.reval n rc y) (λ s. (rv.value (bool false), s))
+      (ih c rc x il sup.0) (ih c rc y il sup.1) (literal-sim c rc (bool false)) (reval-len n rc x) (reval-len n rc y) (λ s. refl))
+and-any n c rc [] il ih sup = unsup-eq c rc (lw.and_node (lw.cmp n) c []) (rv.and_r (rv.reval n) rc []) (λ b. refl) (λ s. refl)
+and-any n c rc (x ∷ []) il ih sup = unsup-eq c rc (lw.and_node (lw.cmp n) c (x ∷ [])) (rv.and_r (rv.reval n) rc (x ∷ [])) (λ b. refl) (λ s. refl)
+and-any n c rc (x ∷ y ∷ z ∷ zs) il ih sup =
+  unsup-eq c rc (lw.and_node (lw.cmp n) c (x ∷ y ∷ z ∷ zs)) (rv.and_r (rv.reval n) rc (x ∷ y ∷ z ∷ zs)) (λ b. refl) (λ s. refl)
+
+pub or-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppTwo (Supp n) c args
+    → Simulates c rc (lw.or_node (lw.cmp n) c args) (rv.or_r (rv.reval n) rc args)
+or-any n c rc (x ∷ y ∷ []) il ih sup =
+  sim-eq c rc (lw.or_node (lw.cmp n) c (x ∷ y ∷ [])) (diamond c (lw.cmp n c x) (λ b. (l_literal (bool true), b)) (lw.cmp n c y))
+    (rv.or_r (rv.reval n) rc (x ∷ y ∷ [])) (λ s. rv.then_r (rv.reval n rc x s) (λ v. rv.decide_r v (λ s2. (rv.value (bool true), s2)) (rv.reval n rc y)))
+    (λ b. refl) (λ s. refl)
+    (diamond-sim c rc (lw.cmp n c x) (λ b. (l_literal (bool true), b)) (lw.cmp n c y) (rv.reval n rc x) (λ s. (rv.value (bool true), s)) (rv.reval n rc y)
+      (ih c rc x il sup.0) (literal-sim c rc (bool true)) (ih c rc y il sup.1) (reval-len n rc x) (λ s. refl) (reval-len n rc y))
+or-any n c rc [] il ih sup = unsup-eq c rc (lw.or_node (lw.cmp n) c []) (rv.or_r (rv.reval n) rc []) (λ b. refl) (λ s. refl)
+or-any n c rc (x ∷ []) il ih sup = unsup-eq c rc (lw.or_node (lw.cmp n) c (x ∷ [])) (rv.or_r (rv.reval n) rc (x ∷ [])) (λ b. refl) (λ s. refl)
+or-any n c rc (x ∷ y ∷ z ∷ zs) il ih sup =
+  unsup-eq c rc (lw.or_node (lw.cmp n) c (x ∷ y ∷ z ∷ zs)) (rv.or_r (rv.reval n) rc (x ∷ y ∷ z ∷ zs)) (λ b. refl) (λ s. refl)
+
+pub chain-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppChain (Supp n) c args
+    → Simulates c rc (lw.chain_node (lw.cmp n) c args) (rv.chain_r (rv.reval n) rc args)
+chain-any n c rc (a ∷ op ∷ y ∷ rest) il ih sup =
+  chain-sim n n c rc a op y rest (ih c rc a il sup.0) (ih c rc y il sup.1) (links-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) rest sup.2)
+chain-any n c rc [] il ih sup = unsup-eq c rc (lw.chain_node (lw.cmp n) c []) (rv.chain_r (rv.reval n) rc []) (λ b. refl) (λ s. refl)
+chain-any n c rc (a ∷ []) il ih sup = unsup-eq c rc (lw.chain_node (lw.cmp n) c (a ∷ [])) (rv.chain_r (rv.reval n) rc (a ∷ [])) (λ b. refl) (λ s. refl)
+chain-any n c rc (a ∷ op ∷ []) il ih sup = unsup-eq c rc (lw.chain_node (lw.cmp n) c (a ∷ op ∷ [])) (rv.chain_r (rv.reval n) rc (a ∷ op ∷ [])) (λ b. refl) (λ s. refl)
+
+pub if-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppIf (Supp n) c args
+    → Simulates c rc (lw.if_node (lw.cmp n) c args) (rv.if_r (rv.reval n) rc args)
+if-any n c rc (k ∷ t ∷ []) il ih sup =
+  sim-eq c rc (lw.if_node (lw.cmp n) c (k ∷ t ∷ [])) (diamond c (lw.cmp n c k) (lw.cmp n c t) (λ b. (l_literal nothing, b)))
+    (rv.if_r (rv.reval n) rc (k ∷ t ∷ [])) (λ s. rv.then_r (rv.reval n rc k s) (λ v. rv.decide_r v (rv.reval n rc t) (λ s2. (rv.value nothing, s2))))
+    (λ b. refl) (λ s. refl)
+    (diamond-sim c rc (lw.cmp n c k) (lw.cmp n c t) (λ b. (l_literal nothing, b)) (rv.reval n rc k) (rv.reval n rc t) (λ s. (rv.value nothing, s))
+      (ih c rc k il sup.0) (ih c rc t il sup.1) (literal-sim c rc nothing) (reval-len n rc k) (reval-len n rc t) (λ s. refl))
+if-any n c rc (k ∷ t ∷ x ∷ rest) il ih sup =
+  sim-eq c rc (lw.if_node (lw.cmp n) c (k ∷ t ∷ x ∷ rest)) (diamond c (lw.cmp n c k) (lw.cmp n c t) (lw.cmp n c x))
+    (rv.if_r (rv.reval n) rc (k ∷ t ∷ x ∷ rest)) (λ s. rv.then_r (rv.reval n rc k s) (λ v. rv.decide_r v (rv.reval n rc t) (rv.reval n rc x)))
+    (λ b. refl) (λ s. refl)
+    (diamond-sim c rc (lw.cmp n c k) (lw.cmp n c t) (lw.cmp n c x) (rv.reval n rc k) (rv.reval n rc t) (rv.reval n rc x)
+      (ih c rc k il sup.0) (ih c rc t il sup.1) (ih c rc x il sup.2) (reval-len n rc k) (reval-len n rc t) (reval-len n rc x))
+if-any n c rc [] il ih sup = unsup-eq c rc (lw.if_node (lw.cmp n) c []) (rv.if_r (rv.reval n) rc []) (λ b. refl) (λ s. refl)
+if-any n c rc (k ∷ []) il ih sup = unsup-eq c rc (lw.if_node (lw.cmp n) c (k ∷ [])) (rv.if_r (rv.reval n) rc (k ∷ [])) (λ b. refl) (λ s. refl)
+
+-- `node_r`'s `while`, at its arguments.
+abbrev pub while_args_r : ℕ → rv.RCtx → List Res → rv.RState → rv.Flow × rv.RState
+while_args_r f c args s = elim args [
+    | [] ↦ (rv.threw unsupported, s)
+    | k ∷ rest ↦ elim rest [ | [] ↦ (rv.threw unsupported, s) | body ∷ more ↦ elim more [
+        | [] ↦ rv.while_r f (rv.reval f) c k body s
+        | _ ∷ _ ↦ (rv.threw unsupported, s) ] ] ]
+
+pub while-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppWhile (Supp n) c args
+    → Simulates c rc (lw.while_node (lw.cmp n) c args) (while_args_r n rc args)
+while-any n c rc (k ∷ body ∷ []) il ih sup =
+  while-sim n n c rc k body (ih c rc k il sup.0) (λ t e. ih (loop_ctx c t e) (rv.in_loop_r rc) body refl (sup.1 t e))
+while-any n c rc [] il ih sup = unsup-eq c rc (lw.while_node (lw.cmp n) c []) (while_args_r n rc []) (λ b. refl) (λ s. refl)
+while-any n c rc (k ∷ []) il ih sup = unsup-eq c rc (lw.while_node (lw.cmp n) c (k ∷ [])) (while_args_r n rc (k ∷ [])) (λ b. refl) (λ s. refl)
+while-any n c rc (k ∷ body ∷ x ∷ xs) il ih sup =
+  unsup-eq c rc (lw.while_node (lw.cmp n) c (k ∷ body ∷ x ∷ xs)) (while_args_r n rc (k ∷ body ∷ x ∷ xs)) (λ b. refl) (λ s. refl)
+
+pub return-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppRet (Supp n) c args
+    → Simulates c rc (lw.return_node (lw.cmp n) c args) (rv.return_r (rv.reval n) rc args)
+return-any n c rc [] il ih sup = return-bare-sim n n c rc
+return-any n c rc (x ∷ rest) il ih sup = return-sim n n c rc x rest (ih c rc x il sup)
+
+pub tuple-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n
+    → cond (lw.has_assign args) (Unit {0}) (Each (Supp n c) args)
+    → Simulates c rc (lw.tuple_node (lw.cmp n) c args) (rv.tuple_r (rv.reval n) rc args)
+tuple-any n c rc args il ih sup =
+  elim (lw.has_assign args) as (λ q. lw.has_assign args ≡ q → Simulates c rc (lw.tuple_node (lw.cmp n) c args) (rv.tuple_r (rv.reval n) rc args)) [
+    | true ↦ λ e. unsup-eq c rc (lw.tuple_node (lw.cmp n) c args) (rv.tuple_r (rv.reval n) rc args) (λ b. grind (e)) (λ s. grind (e))
+    | false ↦ λ e.
+        sim-eq c rc (lw.tuple_node (lw.cmp n) c args) (vcall (lw.cmp n) c core (bytes "tuple") args)
+          (rv.tuple_r (rv.reval n) rc args) (λ s. rv.call_vals (bytes "tuple") (rv.values_r (rv.reval n) rc args s)) (λ b. grind (e)) (λ s. grind (e))
+          (vcall-sim n n c rc core (bytes "tuple") args refl
+            (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args (cond-false (lw.has_assign args) e sup)))
+  ] refl
+
+pub ref-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppRef (Supp n) c args
+    → Simulates c rc (lw.ref_node (lw.cmp n) c args) (rv.ref_r (rv.reval n) rc args)
+ref-any n c rc [] il ih sup =
+  sim-eq c rc (lw.ref_node (lw.cmp n) c []) (vcall (lw.cmp n) c base (bytes "getindex") [])
+    (rv.ref_r (rv.reval n) rc []) (λ s. rv.call_vals (bytes "getindex") (rv.values_r (rv.reval n) rc [] s)) (λ b. refl) (λ s. refl)
+    (vcall-sim n n c rc base (bytes "getindex") [] tt tt)
+ref-any n c rc (x ∷ is) il ih sup =
+  ref-sim n n c rc x is (ih c rc x il sup.0)
+    (each-map (λ i. (t : LOperand) (k mm : ℕ) → Supp n (lw.at_index c t k mm) i)
+      (λ i. (t : LOperand) (tv : Value) (k mm : ℕ) → NodeSim n n (lw.at_index c t k mm) (rv.at_index_r rc tv k mm) i)
+      (λ r p t tv k mm. ih (lw.at_index c t k mm) (rv.at_index_r rc tv k mm) r il (p t k mm)) is sup.1)
+
+-- A node, by `node`'s tests on its head: each kind's lemma at the arguments' shape, its coverage from
+-- `SuppNode` at the same tests.
+pub main-node : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (h : Head) (args : List Res) → InLoop c rc → IH n
+    → SuppNode (Supp n) c h args → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)
+main-node n c rc h args il ih sup =
+  elim (same_head h Call) as (λ q. (same_head h Call) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+    | true ↦ λ e1. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.call_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.call_r (rv.reval n) rc args) (λ b. grind (e1)) (λ s. grind (e1))
+        (call-any n c rc args il ih (cond-true (same_head h Call) e1 sup))
+    | false ↦ λ e1. let s1 = (cond-false (same_head h Call) e1 sup) in
+        elim (same_head h Block || same_head h Toplevel) as (λ q. (same_head h Block || same_head h Toplevel) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+        | true ↦ λ e2. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.seq_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.seq_r (rv.reval n) rc args) (λ b. grind (e1, e2)) (λ s. grind (e1, e2))
+            (seq-list-sim n n c rc args (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args (cond-true (same_head h Block || same_head h Toplevel) e2 s1)))
+        | false ↦ λ e2. let s2 = (cond-false (same_head h Block || same_head h Toplevel) e2 s1) in
+            elim (same_head h (HeadToken AmpAmp)) as (λ q. (same_head h (HeadToken AmpAmp)) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+            | true ↦ λ e3. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.and_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.and_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3)) (λ s. grind (e1, e2, e3))
+                (and-any n c rc args il ih (cond-true (same_head h (HeadToken AmpAmp)) e3 s2))
+            | false ↦ λ e3. let s3 = (cond-false (same_head h (HeadToken AmpAmp)) e3 s2) in
+                elim (same_head h (HeadToken BarBar)) as (λ q. (same_head h (HeadToken BarBar)) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                | true ↦ λ e4. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.or_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.or_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3, e4)) (λ s. grind (e1, e2, e3, e4))
+                    (or-any n c rc args il ih (cond-true (same_head h (HeadToken BarBar)) e4 s3))
+                | false ↦ λ e4. let s4 = (cond-false (same_head h (HeadToken BarBar)) e4 s3) in
+                    elim (same_head h Comparison) as (λ q. (same_head h Comparison) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                    | true ↦ λ e5. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.chain_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.chain_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3, e4, e5)) (λ s. grind (e1, e2, e3, e4, e5))
+                        (chain-any n c rc args il ih (cond-true (same_head h Comparison) e5 s4))
+                    | false ↦ λ e5. let s5 = (cond-false (same_head h Comparison) e5 s4) in
+                        elim (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) as (λ q. (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                        | true ↦ λ e6. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.if_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.if_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3, e4, e5, e6)) (λ s. grind (e1, e2, e3, e4, e5, e6))
+                            (if-any n c rc args il ih (cond-true (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) e6 s5))
+                        | false ↦ λ e6. let s6 = (cond-false (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) e6 s5) in
+                            elim (same_head h (HeadToken KwWhile)) as (λ q. (same_head h (HeadToken KwWhile)) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                            | true ↦ λ e7. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.while_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (while_args_r n rc args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7))
+                                (while-any n c rc args il ih (cond-true (same_head h (HeadToken KwWhile)) e7 s6))
+                            | false ↦ λ e7. let s7 = (cond-false (same_head h (HeadToken KwWhile)) e7 s6) in
+                                elim (same_head h (HeadToken KwBreak)) as (λ q. (same_head h (HeadToken KwBreak)) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                                | true ↦ λ e8. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.jump_node false c) (rv.node_r n (rv.reval n) rc h args) (rv.jump_r (cond false rv.continued rv.broke) rc) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8))
+                                    (jump-sim c rc false il)
+                                | false ↦ λ e8. let s8 = (cond-false (same_head h (HeadToken KwBreak)) e8 s7) in
+                                    elim (same_head h (HeadToken KwContinue)) as (λ q. (same_head h (HeadToken KwContinue)) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                                    | true ↦ λ e9. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.jump_node true c) (rv.node_r n (rv.reval n) rc h args) (rv.jump_r (cond true rv.continued rv.broke) rc) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9))
+                                        (jump-sim c rc true il)
+                                    | false ↦ λ e9. let s9 = (cond-false (same_head h (HeadToken KwContinue)) e9 s8) in
+                                        elim (same_head h (HeadToken KwReturn)) as (λ q. (same_head h (HeadToken KwReturn)) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                                        | true ↦ λ e10. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.return_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.return_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10))
+                                            (return-any n c rc args il ih (cond-true (same_head h (HeadToken KwReturn)) e10 s9))
+                                        | false ↦ λ e10. let s10 = (cond-false (same_head h (HeadToken KwReturn)) e10 s9) in
+                                            elim (same_head h Tuple) as (λ q. (same_head h Tuple) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                                            | true ↦ λ e11. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.tuple_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.tuple_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11))
+                                                (tuple-any n c rc args il ih (cond-true (same_head h Tuple) e11 s10))
+                                            | false ↦ λ e11. let s11 = (cond-false (same_head h Tuple) e11 s10) in
+                                                elim (same_head h Ref) as (λ q. (same_head h Ref) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                                                | true ↦ λ e12. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.ref_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.ref_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12))
+                                                    (ref-any n c rc args il ih (cond-true (same_head h Ref) e12 s11))
+                                                | false ↦ λ e12. let s12 = (cond-false (same_head h Ref) e12 s11) in
+                                                    unsup-eq c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12))
+                                              ] refl
+                                          ] refl
+                                      ] refl
+                                  ] refl
+                              ] refl
+                          ] refl
+                      ] refl
+                  ] refl
+              ] refl
+          ] refl
+      ] refl
+  ] refl
+
+-- The pass refines `reval`: for every covered tree, in contexts that agree on the loop, `cmp`'s code does
+-- what `reval` does, at the same fuel; by induction on it.
+pub pass-refines : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (r : Res) → InLoop c rc → Supp n c r → NodeSim n n c rc r
+pass-refines zero c rc r il sup = λ b.
+  ((item (lw.Build.temps b) l_unreachable ∷ [], refl, λ lt. grind, λ lt. grind), λ post lin m s is h agree room rm lab tg. tt)
+pass-refines (suc n) c rc (sc.r_lit l) il sup = literal-any-node n n c rc l
+pass-refines (suc n) c rc (sc.slot k) il sup = slot-any-node n n c rc k sup.0 sup.1
+pass-refines (suc n) c rc (sc.global x) il sup = global-any-node n n c rc x
+pass-refines (suc n) c rc (sc.set_slot k v) il sup = set-slot-node n n c rc k v sup.0 (pass-refines n c rc v il sup.1)
+pass-refines (suc n) c rc (sc.set_global x v) il sup = set-global-node n n c rc x v (pass-refines n c rc v il sup)
+pass-refines (suc n) c rc (sc.block ids body) il sup = block-node n n c rc ids body sup.0 (pass-refines n c rc body il sup.1)
+pass-refines (suc n) c rc (sc.init k v (sc.block ids body)) il sup =
+  init-block-node n n c rc k v ids body sup.0 sup.1 (pass-refines n c rc v il sup.2) (pass-refines n c rc body il sup.3)
+pass-refines (suc n) c rc (sc.init k v body) il sup =
+  init-plain-node n n c rc k v body sup.0 (λ ids inner e. grind (e)) (pass-refines n c rc v il sup.1) (pass-refines n c rc body il sup.2)
+pass-refines (suc n) c rc (sc.r_seq x y) il sup = seq-node n n c rc x y (pass-refines n c rc x il sup.0) (pass-refines n c rc y il sup.1)
+pass-refines (suc n) c rc sc.void il sup = void-node n n c rc
+pass-refines (suc n) c rc (sc.r_head h) il sup =
+  node-via n n c rc (sc.r_head h) (lw.node (lw.cmp n) c h []) (rv.node_r n (rv.reval n) rc h []) (λ b. refl) (λ s. refl)
+    (main-node n c rc h [] il (pass-refines n) sup)
+pass-refines (suc n) c rc (sc.r_app g a) il sup =
+  elim (rspine (sc.r_app g a)).0 as (λ q. (rspine (sc.r_app g a)).0 ≡ q → NodeSim (suc n) (suc n) c rc (sc.r_app g a)) [
+    | sc.r_head h ↦ λ e.
+        let sup2 : SuppNode (Supp n) c h (rspine (sc.r_app g a)).1 =
+          subst (λ (q : Res). elim q [ | sc.r_head h2 ↦ SuppNode (Supp n) c h2 (rspine (sc.r_app g a)).1 | other ↦ Unit {0} ]) e sup in
+        node-via n n c rc (sc.r_app g a) (lw.node (lw.cmp n) c h (rspine (sc.r_app g a)).1) (rv.node_r n (rv.reval n) rc h (rspine (sc.r_app g a)).1)
+          (λ b. grind (e)) (λ s. grind (e)) (main-node n c rc h (rspine (sc.r_app g a)).1 il (pass-refines n) sup2)
+    | other ↦ λ e. unsup-node n n c rc (sc.r_app g a) (λ b. grind (e)) (λ s. grind (e))
+  ] refl
+pass-refines (suc n) c rc (sc.r_destructure p v) il sup = absurd sup
+pass-refines (suc n) c rc (sc.loop l it body) il sup = absurd sup
+pass-refines (suc n) c rc (sc.take_slot k) il sup = absurd sup
+pass-refines (suc n) c rc sc.r_elem il sup = absurd sup
+pass-refines (suc n) c rc (sc.take_global x) il sup = absurd sup
+pass-refines (suc n) c rc other il sup = unsup-node n n c rc other (λ b. refl) (λ s. refl)
