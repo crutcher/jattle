@@ -144,6 +144,11 @@ only; M6's `const` and later kinds meet this rule.
   and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
   reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
   `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **Which statement stopped a run** (#360): `run::run_program_at` runs a program as `run_program`
+  does and also gives the number of the top-level child whose statement stopped it (`a; b` on one
+  line is one child), for `julia FILE`'s `in expression starting at FILE:LINE`; `proofs/Lines.antt`
+  proves its ending and process `run_program`'s (`run_program_at-run`). Three planted bugs were
+  refused (a stop numbered 0, the count from 0, a false `flat-parts`); a test checks four programs.
 - **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every other
   syntax error of its statement, as JuliaLowering does; a call whose keyword names repeat is marked
   but kept, so an `&` in it is still found. Four planted bugs were refused. 15 hand-picked programs
