@@ -24,6 +24,10 @@ fn head_text(h: Head, out: &mut Text) {
         out.push(b"toplevel");
     } else if same_head(h, Head::Comparison) {
         out.push(b"comparison");
+    } else if same_head(h, Head::Tuple) {
+        out.push(b"tuple");
+    } else if same_head(h, Head::Ref) {
+        out.push(b"ref");
     } else if let Head::Token(k) = h {
         k.show(out);
     } else {
@@ -72,6 +76,13 @@ fn sexp(c: &Core, out: &mut Text) {
                 out.push_byte(b' ');
                 sexp(a, out);
             }
+            out.push_byte(b')');
+        }
+        Core::Destructure(p) => {
+            out.push(b"(destructure ");
+            sexp(&p.0, out);
+            out.push_byte(b' ');
+            sexp(&p.1, out);
             out.push_byte(b')');
         }
         Core::Assign(x, v) => {
@@ -199,11 +210,11 @@ fn declarations_and_while() -> u8
     always io { ⊤ }
 {
     let mut r = Recorder::new();
-    // `local a = 1` declares `a`, then assigns it; `local a, b = 1` is a tuple's destructuring in
-    // Julia, which M5 doesn't have.
+    // `local a = 1` declares `a`, then assigns it; `local a, b = 1` declares each name, then
+    // destructures (#378).
     expect_that!(&mut r, core_of(b"local a, b"), eq(text("(seq (local a) (local b))")));
     expect_that!(&mut r, core_of(b"local a = 1"), eq(text("(seq (local a) (= a 1))")));
-    expect_that!(&mut r, core_of(b"local a, b = 1"), eq(text("bad")));
+    expect_that!(&mut r, core_of(b"local a, b = 1"), eq(text("(seq (seq (local a) (local b)) (destructure (tuple a b) 1))")));
     expect_that!(&mut r, core_of(b"global g"), eq(text("(global g)")));
     // `while`'s body is a neutral block; its condition is outside it.
     expect_that!(&mut r, core_of(b"while c\nend"), eq(text("(KwWhile c (scope neutral (block)))")));
@@ -219,5 +230,23 @@ fn a_keyword_argument_name_is_quoted() -> u8
     let mut r = Recorder::new();
     // `f(k = 1)`: the call's argument is `kw` over the quoted `k`.
     expect_that!(&mut r, core_of(b"f(k = 1)"), eq(text("(call f (kw :k 1))")));
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn destructuring_takes_a_pattern_of_names() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    // A tuple of names, nested or not, is a pattern (#378).
+    expect_that!(&mut r, core_of(b"a, b = t"), eq(text("(destructure (tuple a b) t)")));
+    expect_that!(&mut r, core_of(b"(a, (b, c)) = t"), eq(text("(destructure (tuple a (tuple b c)) t)")));
+    expect_that!(&mut r, core_of(b"a, = t"), eq(text("(destructure (tuple a) t)")));
+    expect_that!(&mut r, core_of(b"global a, b = 1, 2"), eq(text("(seq (seq (global a) (global b)) (destructure (tuple a b) (tuple 1 2)))")));
+    // Anything else on the left stays a head over its arguments, as before.
+    expect_that!(&mut r, core_of(b"t[1], b = v"), eq(text("(Eq (tuple (ref t 1) b) v)")));
+    expect_that!(&mut r, core_of(b"t[1] = v"), eq(text("(Eq (ref t 1) v)")));
     r.finish()
 }

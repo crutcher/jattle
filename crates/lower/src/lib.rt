@@ -51,6 +51,8 @@ pub enum Core {
     LoopFor(Box<(Core, Core)>),
     NextElem(Vec<u8>),
     Seq(Box<(Core, Core)>),
+    /// `a, (b, c) = v`: the pattern, then the value (#378).
+    Destructure(Box<(Core, Core)>),
     Bad,
 }
 
@@ -71,6 +73,7 @@ impl Model for Core {
     ghost LoopFor = { λ pair. ds.loop_for pair.0 pair.1 };
     ghost NextElem = { ds.next_elem };
     ghost Seq = { λ pair. ds.seq pair.0 pair.1 };
+    ghost Destructure = { λ pair. ds.destructure pair.0 pair.1 };
     ghost Bad = { ds.bad };
 }
 
@@ -169,7 +172,7 @@ fn named_of(n: u64, t: Vec<u8>, rev: Vec<Expr>) -> Core
     }
 }
 
-/// `x = v` (`ds.eq_of`).
+/// `x = v`, or a destructuring (`ds.eq_of`).
 fn eq_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.eq_of (ds.dsg n) hd (reverse rev) }
 {
@@ -185,8 +188,80 @@ fn eq_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
                 None => return Core::Bad,
             }
         }
+        match rest.pop() {
+            Some(l) => match rest.pop() {
+                Some(v) => {
+                    let p = dsg(n, l);
+                    let value = dsg(n, v);
+                    if pat(&p) {
+                        return Core::Destructure(Box::new((p, value)));
+                    }
+                    return app(app(Core::Head(hd), p), value);
+                }
+                None => return Core::Bad,
+            },
+            None => return Core::Bad,
+        }
     }
     generic_from(n, Core::Head(hd), rest)
+}
+
+/// Whether a desugared tree is a destructuring's pattern: a name, or a `tuple` head over patterns
+/// (`ds.pat`).
+pub fn pat(c: &Core) -> bool
+    ensures { result ≡ ds.pat c.now }
+{
+    match c {
+        Core::Ref(_) => true,
+        Core::App(p) => tup(&p.0) & pat(&p.1),
+        _ => false,
+    }
+}
+
+/// A `tuple` head over patterns (`ds.tup`).
+fn tup(c: &Core) -> bool
+    ensures { result ≡ ds.tup c.now }
+{
+    match c {
+        Core::Head(h) => same_head(*h, Head::Tuple),
+        Core::App(p) => tup(&p.0) & pat(&p.1),
+        _ => false,
+    }
+}
+
+/// A pattern's names, in order (`ds.pnames`).
+pub fn pnames(c: &Core) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.pnames c.now }
+{
+    match c {
+        Core::Ref(x) => {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            out.push(x.clone());
+            out
+        }
+        Core::App(p) => {
+            let mut out = pnames(&p.0);
+            let mut more = pnames(&p.1);
+            out.append(&mut more);
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Each name declared, in order (`ds.decl_all`).
+fn decl_all(global: bool, names: Vec<Vec<u8>>) -> Core
+    ensures { result ≡ ds.decl_all (ds.mk global) names }
+{
+    let mut rest = names;
+    if rest.len() == 0 {
+        return Core::Bad;
+    }
+    let x = rest.remove(0);
+    if rest.len() == 0 {
+        return decl(global, x);
+    }
+    Core::Seq(Box::new((decl(global, x), decl_all(global, rest))))
 }
 
 fn is_sym(e: &Expr) -> bool
@@ -226,7 +301,17 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                                     Core::Bad
                                 }
                             }
-                            _ => Core::Bad,
+                            // `local a, b = v`: each name declared, then the destructuring.
+                            other => {
+                                let p = dsg(n, other);
+                                if same_head(hd, Head::Token(TokenKind::Eq)) & pat(&p) {
+                                    let names = pnames(&p);
+                                    let value = dsg(n, v);
+                                    Core::Seq(Box::new((decl_all(global, names), Core::Destructure(Box::new((p, value))))))
+                                } else {
+                                    Core::Bad
+                                }
+                            }
                         },
                         // `global x += v`: the declaration, then the compound assignment.
                         Expr::Named(t) => match lhs {

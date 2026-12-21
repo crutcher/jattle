@@ -7,7 +7,7 @@ from std.Bool use Bool, cond, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from Rattle.ast.specs use Expr, Lit, spine
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, app as e_app
-from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet
 from Rattle.syntax.specs.Classes use same_head
 
@@ -42,6 +42,9 @@ pub data Core : Type 0 where
   next_elem : List ℕ → Core
   -- Two in order, the value the second's: `local x = 1` is a declaration then an assignment.
   seq : Core → Core → Core
+  -- `a, (b, c) = v`: the pattern (a `tuple` head over names and patterns, `pat`), then the value
+  -- (#378).
+  destructure : Core → Core → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -53,6 +56,7 @@ csize (scope k b) = csize b + 1
 csize (let_in k x v b) = csize v + csize b + 1
 csize (loop_for it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
+csize (destructure p v) = csize p + csize v + 1
 csize other = 1
 
 -- `f` applied to the arguments, the first first.
@@ -87,12 +91,37 @@ parts e = let (h, args) = spine e in cond (is_block h) args (e ∷ [])
 
 -- Each helper below takes `d`, which is `dsg` one level down, so that only `dsg` recurses.
 
+-- A destructuring's pattern, desugared: a name, or a `tuple` head over one pattern or more (`tup`).
+abbrev mutual
+  pub pat : Core → Bool
+  pat (ref x) = true
+  pat (app f a) = tup f && pat a
+  pat other = false
+  pub tup : Core → Bool
+  tup (head h) = same_head h Tuple
+  tup (app f a) = tup f && pat a
+  tup other = false
+
+-- A pattern's names, in order.
+abbrev pub pnames : Core → List (List ℕ)
+pnames (ref x) = x ∷ []
+pnames (app f a) = pnames f ++ pnames a
+pnames other = []
+
+-- Each name declared (`local a, b = v`).
+abbrev pub decl_all : (List ℕ → Core) → List (List ℕ) → Core
+decl_all mk [] = bad
+decl_all mk (x ∷ []) = mk x
+decl_all mk (x ∷ xs) = seq (mk x) (decl_all mk xs)
+
 -- One declaration of `local` or `global` (`mk`): a name, or a name and its value.
 abbrev pub decl1 : (Expr → Core) → (List ℕ → Core) → Expr → Core
 decl1 d mk (e_sym x) = mk x
 decl1 d mk (e_app (e_app (e_head h) (e_sym x)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x (d v))) bad
 decl1 d mk (e_app (e_app (e_named t) (e_sym x)) v) =
   seq (mk x) (assign x (capply (head Call) (ref (op_of t) ∷ ref x ∷ d v ∷ [])))
+decl1 d mk (e_app (e_app (e_head h) l) v) =
+  cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all mk (pnames (d l))) (destructure (d l) (d v))) bad
 decl1 d mk other = bad
 
 abbrev pub decls : (Expr → Core) → (List ℕ → Core) → List Expr → Core
@@ -149,9 +178,11 @@ abbrev pub let_of : (Expr → Core) → List Expr → Core
 let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
 let_of d args = bad
 
--- `x = v`; with any other left side, `=` stays a head over its arguments (M5 assigns names only).
+-- `x = v`; a pattern of names is destructured; with any other left side, `=` stays a head over its
+-- arguments.
 abbrev pub eq_of : (Expr → Core) → Head → List Expr → Core
 eq_of d h (e_sym x ∷ v ∷ []) = assign x (d v)
+eq_of d h (l ∷ v ∷ []) = cond (pat (d l)) (destructure (d l) (d v)) (generic d h (l ∷ v ∷ []))
 eq_of d h args = generic d h args
 
 -- `x = v`, a declaration, a loop, a `let`, or any other head over its arguments.
