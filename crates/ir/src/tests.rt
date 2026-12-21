@@ -1,5 +1,83 @@
 use super::{well_formed, CodeInfo, Module, Operand, Rhs, Stmt, Target};
 use base::values::Value;
+use expect::{eq, expect_that, Recorder, Show, Text};
+
+/// Code and whether `well_formed` accepts it, so that a failure shows the code.
+#[derive(PartialEq, Drop)]
+struct Judged {
+    code: Vec<Stmt>,
+    accepted: bool,
+}
+
+impl Show for Judged {
+    fn show(&self, out: &mut Text) {
+        out.push(if self.accepted { b"accepted " } else { b"refused " });
+        self.code.show(out);
+    }
+}
+
+/// Checks `well_formed`'s verdict on code with `n` slots.
+#[partial]
+fn judged(r: &mut Recorder, stmts: Vec<Stmt>, n: usize, accepted: bool)
+    always io { ⊤ }
+{
+    let ci = code(stmts, n);
+    let got = well_formed(&ci);
+    let want = Judged { code: copy_code(&ci.code), accepted };
+    expect_that!(r, Judged { code: ci.code, accepted: got }, eq(want));
+}
+
+/// Statements, copied (each through its parts).
+#[partial]
+fn copy_code(code: &[Stmt]) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    for st in code {
+        out.push(copy_stmt(st));
+    }
+    out
+}
+
+fn copy_op(x: &Operand) -> Operand {
+    match x {
+        Operand::Slot(s) => Operand::Slot(*s),
+        Operand::Ssa(i) => Operand::Ssa(*i),
+        Operand::Global(m, n) => Operand::Global(*m, n.clone()),
+        Operand::Literal(v) => Operand::Literal(*v),
+    }
+}
+
+#[partial]
+fn copy_ops(xs: &[Operand]) -> Vec<Operand> {
+    let mut out = Vec::new();
+    for x in xs {
+        out.push(copy_op(x));
+    }
+    out
+}
+
+#[partial]
+fn copy_stmt(st: &Stmt) -> Stmt {
+    match st {
+        Stmt::Call(xs) => Stmt::Call(copy_ops(xs)),
+        Stmt::Atom(x) => Stmt::Atom(copy_op(x)),
+        Stmt::Assign(t, r) => Stmt::Assign(
+            match t {
+                Target::ToSlot(s) => Target::ToSlot(*s),
+                Target::ToGlobal(m, n) => Target::ToGlobal(*m, n.clone()),
+            },
+            match r {
+                Rhs::Call(xs) => Rhs::Call(copy_ops(xs)),
+                Rhs::Atom(x) => Rhs::Atom(copy_op(x)),
+            },
+        ),
+        Stmt::Goto(l) => Stmt::Goto(*l),
+        Stmt::GotoIfNot(c, l) => Stmt::GotoIfNot(copy_op(c), *l),
+        Stmt::Ret(x) => Stmt::Ret(copy_op(x)),
+        Stmt::Unreachable => Stmt::Unreachable,
+        Stmt::Newvar(v) => Stmt::Newvar(*v),
+        Stmt::Isdefined(v) => Stmt::Isdefined(*v),
+    }
+}
 
 fn name(b: u8) -> Vec<u8> {
     let mut v = Vec::new();
@@ -47,53 +125,63 @@ fn branchy() -> Vec<Stmt> {
 
 #[test]
 #[partial]
-fn accepts_lowered_code() {
-    assert!(well_formed(&code(branchy(), 1)));
+fn accepts_lowered_code() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    judged(&mut r, branchy(), 1, true);
     let mut one = Vec::new();
     one.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
-    assert!(well_formed(&code(one, 0)));
+    judged(&mut r, one, 0, true);
     let mut loop_ = Vec::new();
     loop_.push(Stmt::Newvar(1));
     loop_.push(Stmt::Isdefined(1));
     loop_.push(Stmt::GotoIfNot(Operand::Ssa(2), 1));
     loop_.push(Stmt::Unreachable);
-    assert!(well_formed(&code(loop_, 1)));
+    judged(&mut r, loop_, 1, true);
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn refuses_what_is_out_of_range() {
+fn refuses_what_is_out_of_range() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     // A slot past the slots.
-    assert!(!well_formed(&code(branchy(), 0)));
+    judged(&mut r, branchy(), 0, false);
     // No statements.
-    assert!(!well_formed(&code(Vec::new(), 0)));
+    judged(&mut r, Vec::new(), 0, false);
     // More arguments than slots.
     let mut one = Vec::new();
     one.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
-    assert!(!well_formed(&CodeInfo { code: one, slotnames: Vec::new(), nargs: 1 }));
+    expect_that!(&mut r, well_formed(&CodeInfo { code: one, slotnames: Vec::new(), nargs: 1 }), eq(false));
     // An SSA value of itself, of a later statement, and of one with no value.
     let mut own = Vec::new();
     own.push(Stmt::Ret(Operand::Ssa(1)));
-    assert!(!well_formed(&code(own, 0)));
+    judged(&mut r, own, 0, false);
     let mut assigned = Vec::new();
     assigned.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Literal(Value::Int(1)))));
     assigned.push(Stmt::Ret(Operand::Ssa(1)));
-    assert!(!well_formed(&code(assigned, 1)));
+    judged(&mut r, assigned, 1, false);
     // A jump past the end, and to statement 0.
     let mut far = Vec::new();
     far.push(Stmt::Goto(2));
-    assert!(!well_formed(&code(far, 0)));
+    judged(&mut r, far, 0, false);
     let mut zero = Vec::new();
     zero.push(Stmt::Goto(0));
-    assert!(!well_formed(&code(zero, 0)));
+    judged(&mut r, zero, 0, false);
     // Code that runs off its end, and a call with no callee.
     let mut open = Vec::new();
     open.push(Stmt::Atom(Operand::Literal(Value::Int(1))));
-    assert!(!well_formed(&code(open, 0)));
+    judged(&mut r, open, 0, false);
     let mut empty = Vec::new();
     empty.push(Stmt::Call(Vec::new()));
     empty.push(Stmt::Unreachable);
-    assert!(!well_formed(&code(empty, 0)));
+    judged(&mut r, empty, 0, false);
+    r.finish()
 }
 
 fn yes() -> Operand {
@@ -102,14 +190,18 @@ fn yes() -> Operand {
 
 #[test]
 #[partial]
-fn each_use_is_dominated() {
+fn each_use_is_dominated() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     // `%3` is defined on one branch only, and used where the branches join.
     let mut join = Vec::new();
     join.push(Stmt::Atom(yes()));
     join.push(Stmt::GotoIfNot(Operand::Ssa(1), 4));
     join.push(Stmt::Atom(Operand::Literal(Value::Int(1))));
     join.push(Stmt::Ret(Operand::Ssa(3)));
-    assert!(!well_formed(&code(join, 0)));
+    judged(&mut r, join, 0, false);
     // The same, used on its own branch.
     let mut own = Vec::new();
     own.push(Stmt::Atom(yes()));
@@ -117,7 +209,7 @@ fn each_use_is_dominated() {
     own.push(Stmt::Atom(Operand::Literal(Value::Int(1))));
     own.push(Stmt::Ret(Operand::Ssa(3)));
     own.push(Stmt::Ret(Operand::Ssa(1)));
-    assert!(well_formed(&code(own, 0)));
+    judged(&mut r, own, 0, true);
     // A loop: its body's value isn't there on the way out, but the value before it is.
     let mut out = Vec::new();
     out.push(Stmt::Atom(yes()));
@@ -125,54 +217,60 @@ fn each_use_is_dominated() {
     out.push(Stmt::Atom(Operand::Literal(Value::Int(2))));
     out.push(Stmt::Goto(2));
     out.push(Stmt::Ret(Operand::Ssa(3)));
-    assert!(!well_formed(&code(out, 0)));
+    judged(&mut r, out, 0, false);
     let mut before = Vec::new();
     before.push(Stmt::Atom(yes()));
     before.push(Stmt::GotoIfNot(Operand::Ssa(1), 5));
     before.push(Stmt::Atom(Operand::Literal(Value::Int(2))));
     before.push(Stmt::Goto(2));
     before.push(Stmt::Ret(Operand::Ssa(1)));
-    assert!(well_formed(&code(before, 0)));
+    judged(&mut r, before, 0, true);
     // A use in code that can't be reached is dominated by anything.
     let mut dead = Vec::new();
     dead.push(Stmt::Atom(yes()));
     dead.push(Stmt::Ret(Operand::Ssa(1)));
     dead.push(Stmt::Ret(Operand::Ssa(1)));
-    assert!(well_formed(&code(dead, 0)));
+    judged(&mut r, dead, 0, true);
+    r.finish()
 }
 
 #[test]
 #[partial]
-fn a_main_global_is_read_by_its_own_statement() {
+fn a_main_global_is_read_by_its_own_statement() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
     // `f(x)` with `x` a global: `%1 = Main.x; %2 = Base.f(%1)`, as Julia lowers it.
     let mut read = Vec::new();
     read.push(Stmt::Atom(Operand::Global(Module::Main, name(b'x'))));
     read.push(plus(Operand::Ssa(1), Operand::Literal(Value::Int(1))));
     read.push(Stmt::Ret(Operand::Ssa(2)));
-    assert!(well_formed(&code(read, 0)));
+    judged(&mut r, read, 0, true);
     // The global as an argument, a return value, a condition or an assigned value: refused.
     let mut arg = Vec::new();
     arg.push(plus(Operand::Global(Module::Main, name(b'x')), Operand::Literal(Value::Int(1))));
     arg.push(Stmt::Ret(Operand::Ssa(1)));
-    assert!(!well_formed(&code(arg, 0)));
+    judged(&mut r, arg, 0, false);
     let mut ret = Vec::new();
     ret.push(Stmt::Ret(Operand::Global(Module::Main, name(b'x'))));
-    assert!(!well_formed(&code(ret, 0)));
+    judged(&mut r, ret, 0, false);
     let mut cond = Vec::new();
     cond.push(Stmt::GotoIfNot(Operand::Global(Module::Main, name(b'x')), 2));
     cond.push(Stmt::Unreachable);
-    assert!(!well_formed(&code(cond, 0)));
+    judged(&mut r, cond, 0, false);
     let mut set = Vec::new();
     set.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Global(Module::Main, name(b'x')))));
     set.push(Stmt::Unreachable);
-    assert!(!well_formed(&code(set, 1)));
+    judged(&mut r, set, 1, false);
     // `Base`'s globals are arguments (the `top` references), and so are slots.
     let mut top = Vec::new();
     top.push(Stmt::Ret(Operand::Global(Module::Base, name(b'p'))));
-    assert!(well_formed(&code(top, 0)));
+    judged(&mut r, top, 0, true);
     let mut slot = Vec::new();
     slot.push(Stmt::Ret(Operand::Slot(1)));
-    assert!(well_formed(&code(slot, 1)));
+    judged(&mut r, slot, 1, true);
+    r.finish()
 }
 
 /// `branchy` in the labelled form, its temporaries numbered out of order (as a lowering that emits

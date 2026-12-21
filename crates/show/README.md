@@ -47,7 +47,7 @@ them directly.
 ## How it is checked
 
 - **Proofs:** totality, for all but the two printing functions, and the digit alphabet's contracts and round trip.
-- **Tests:** `crates/show/src/tests.rt` prints through `report`, and checks the exact bytes that every `Show` implementation, `push_decimal`, `push_hex` and `push_quoted` write, each kind of escape included, and the whole digit alphabet in bases 36 and 62. A mutation run over the crate runs only these tests, so they have to cover it on their own. (`expect` can't be a test dependency here, since it depends on `show`, so these use `assert!` on bytes.)
+- **Tests:** `crates/show/src/tests.rt` prints through `report`. [`tests`](tests/README.md), a package of its own so that it can use `expect` (which depends on `show`), checks with `expect_that!` the exact text that every `Show` implementation, `push_decimal`, `push_hex` and `push_quoted` write, each kind of escape included, and the whole digit alphabet in bases 36 and 62. A mutation run over the crate runs both packages' tests (`tools/mutants.py` takes every test target under `crates/show`), so together they have to cover it.
 
 ## Pitfalls
 

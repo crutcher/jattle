@@ -84,7 +84,8 @@ it (M7), and a global is assigned directly where Julia has `declare_global` and 
   evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
 - **Tests:** `src/tests.rt` parses programs (through `desugar_first`, outside `#[cfg(test)]` so that
-  its proof can be answered) and checks their cores: compound assignment, `let`'s
+  its proof can be answered) and checks their cores, written as S-expressions and compared with
+  `expect`: compound assignment (and `global x += 1`), `let`'s
   blocks (with and without values, and with none), `for`'s copies, declarations, `while`, and a
   keyword argument.
 - **Scope resolution, planted bugs:** seventeen were refused, among them E1 and E2 swapped, the
