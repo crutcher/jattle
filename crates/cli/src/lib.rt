@@ -2,12 +2,14 @@
 #![total]
 
 //! The command line's core (#291): `interpret` takes a source file to its ending and output, proved
-//! equal to `specs.interpret`. The `jattle` binary reads the file and writes what this gives.
+//! equal to `specs.interpret`, running it through lowering (#335). The `jattle` binary reads the file
+//! and writes what this gives.
 
 use ast::to_expr;
 use base::values::Outcome;
 use core::marker::Model;
-use eval::eval::run;
+use eval::process::{Event, Stream};
+use lower::run::{run_program, Ended};
 use syntax::classes::is_error;
 use syntax::parser::same_head;
 use syntax::stream::Diagnostic;
@@ -29,6 +31,10 @@ pub enum Ending {
     SyntaxError,
     /// The source has 2^60 bytes or more.
     TooLarge,
+    /// A statement doesn't lower: Julia's `syntax:` error.
+    LoweringError,
+    /// A statement ran out of fuel.
+    RanOut,
 }
 
 impl Model for Ending {
@@ -36,6 +42,44 @@ impl Model for Ending {
     ghost Ran = { specs.ran };
     ghost SyntaxError = { specs.syntax_error };
     ghost TooLarge = { specs.too_large };
+    ghost LoweringError = { specs.lowering_error };
+    ghost RanOut = { specs.ran_out };
+}
+
+/// What a run wrote to stdout, appended to `out` (`specs.stdout_of`).
+fn stdout_of(trace: &[Event], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.stdout_of trace.now }
+{
+    for e in trace {
+        if let Event::Write(Stream::Stdout, bytes) = e {
+            base::print::append(out, bytes);
+        }
+    }
+}
+
+/// Statements before a syntax error that end normally end at it (`specs.settle`).
+fn settle(e: Ending) -> Ending
+    ensures { result ≡ specs.settle e }
+{
+    match e {
+        Ending::Ran(Outcome::Ok(_)) => Ending::SyntaxError,
+        other => other,
+    }
+}
+
+/// An `Expr` run through lowering from no globals (`specs.lowered`), appending what it writes to
+/// stdout to `out`.
+fn lowered(x: ast::Expr, out: &mut Vec<u8>) -> Ending
+    ensures { result ≡ (specs.lowered specs.fuel x).0 }
+    ensures printed { out.new ≡ out.old ++ (specs.lowered specs.fuel x).1 }
+{
+    let (ended, p) = run_program(FUEL, x);
+    stdout_of(&p.trace, out);
+    match ended {
+        Ended::Ran(o) => Ending::Ran(o),
+        Ended::LoweringError => Ending::LoweringError,
+        Ended::RanOut => Ending::RanOut,
+    }
 }
 
 /// Whether a diagnostic is an error (`specs.has_error`).
@@ -142,15 +186,12 @@ pub fn interpret(src: &[u8], out: &mut Vec<u8>) -> Ending
             None => Ending::SyntaxError,
             Some(kept) => match to_expr(src, &kept) {
                 None => Ending::SyntaxError,
-                Some(x) => match run(FUEL, &x, out) {
-                    Outcome::Ok(_) => Ending::SyntaxError,
-                    Outcome::Thrown(e) => Ending::Ran(Outcome::Thrown(e)),
-                },
+                Some(x) => settle(lowered(x, out)),
             },
         };
     }
     match to_expr(src, &nodes) {
         None => Ending::SyntaxError,
-        Some(x) => Ending::Ran(run(FUEL, &x, out)),
+        Some(x) => lowered(x, out),
     }
 }

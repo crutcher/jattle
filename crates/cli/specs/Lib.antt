@@ -1,5 +1,7 @@
 -- What the command line does with a source file (#291): parse it as JuliaSyntax's `parse!` does,
--- build its `Expr`, and run it from no globals. Its output is `run`'s, and so is its outcome.
+-- build its `Expr`, and run it from no globals through lowering, as Julia's `include` runs a file
+-- (#335): each top-level statement lowered and run by `eval_ir` in turn. Its output is what the run
+-- writes to stdout.
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌
 from native.Bool use leb, ltb, eqb
 from native.List use length, take, get_elem?
@@ -16,7 +18,8 @@ use Rattle.syntax.specs.Validate as v
 use Rattle.syntax.specs.Parse as p
 use Rattle.lexer.specs.Lex as lx
 use Rattle.ast.specs as a
-use Rattle.eval.specs.Eval as e
+use Rattle.lower.specs.Run as rn
+from Rattle.eval.specs.Process use Process, Event, write, stdout
 
 -- How a run ends: with the program's outcome, at a syntax error (or a parse with no `Expr`), or
 -- refused, for a source of 2^60 bytes or more.
@@ -24,8 +27,27 @@ pub data Ending : Type 0 where
   ran : Outcome → Ending
   syntax_error : Ending
   too_large : Ending
+  -- A statement that doesn't lower: Julia's `syntax:` error (#335).
+  lowering_error : Ending
+  -- A statement out of fuel.
+  ran_out : Ending
 
--- The parser's nesting bound (#108), and the evaluator's.
+-- What a run wrote to stdout, in order.
+abbrev pub stdout_of : List Event → List ℕ
+stdout_of [] = []
+stdout_of (write stdout bs ∷ es) = bs ++ stdout_of es
+stdout_of (other ∷ es) = stdout_of es
+
+abbrev pub ending_of : rn.Ended → Ending
+ending_of (rn.ran o) = ran o
+ending_of rn.lowering_error = lowering_error
+ending_of rn.ran_out = ran_out
+
+-- An `Expr` run through lowering from no globals: its ending, and what it wrote to stdout.
+abbrev pub lowered : ℕ → a.Expr → Ending × List ℕ
+lowered f x = let q = rn.run_program f x in (ending_of q.0, stdout_of (Process.trace q.1))
+
+-- The parser's nesting bound (#108), and the evaluator's (steps a statement).
 abbrev pub depth : ℕ
 depth = 2000
 
@@ -47,7 +69,7 @@ validated src = v.validate (p.parse_all depth src (lx.lex src))
 -- An `Expr`, run; none is a parse with no `Expr`.
 unfoldable pub finish : Option a.Expr → Ending × List ℕ
 finish none = (syntax_error, [])
-finish (some x) = (ran (e.run fuel x).0, (e.run fuel x).1)
+finish (some x) = lowered fuel x
 
 -- After the parse: a syntax error, or its `Expr` run.
 -- ---- A syntax error after statements that run (#315)
@@ -91,11 +113,17 @@ before_error ns = cond (ltb (length ns) 2) none
       ]
   ])
 
--- The statements before the error, run: an exception they throw, or else the syntax error, after what
+-- How statements before a syntax error end: the syntax error, if they end normally.
+abbrev pub settle : Ending → Ending
+settle (ran (ok v)) = syntax_error
+settle other = other
+
+-- The statements before the error, run: how they end if not normally (an exception, a lowering error,
+-- fuel), or else the syntax error, after what
 -- they print.
 unfoldable pub partial : Option a.Expr → Ending × List ℕ
 partial none = (syntax_error, [])
-partial (some x) = let q = e.run fuel x in (elim q.0 [ | ok v ↦ syntax_error | thrown z ↦ ran (thrown z) ], q.1)
+partial (some x) = let q = lowered fuel x in (settle q.0, q.1)
 
 -- What a parse with an error gives: the statements before it run, if there is a tree of them.
 unfoldable pub salvage : List ℕ → Option (List Node) → Ending × List ℕ
