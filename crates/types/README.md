@@ -1,0 +1,42 @@
+# types: Julia's types, Stage A
+
+Julia's types for M6 (#25; the survey and design are `docs/design/types.md`). A type is a handle
+into a store of nodes. Each node names its parts by their handles, and `intern` gives a node the
+handle that an equal node already has (#354). So a store never holds two equal nodes, and once its
+nodes are normal, type identity (`===`) is handle equality.
+- **Done:** the store and `intern` (#354, layer 1).
+- **Next:** the builtin declarations, normalization, the subtype relation (its meaning is decision
+  #541), and the memoized flags.
+
+**Use it when** a type has to be named, compared for identity, or stored.
+**Not for** values: those are `base`'s.
+
+## What it offers
+
+| Item | What it gives |
+|---|---|
+| `Node` | A type node: `Any`, `Bottom` (`Union{}`), `Nominal(decl)`, `Union(parts)`, `Tuple(elements)`, `Vararg(elements, rest)` (`Tuple{…, Vararg{rest}}`), `TypeOf(t)` (`Type{t}`), parts by handle. |
+| `same_list(a, b)`, `same_node(a, b)` | Whether two lists of handles, or two nodes, are the same (`specs.same_list`, `specs.same_node`); `same_node a b ≡ true` exactly when `a ≡ b` (`same_node-eq`, `same_node-refl`). |
+| `find(store, node)` | The handle of the first node of the store that is the same as `node` (`specs.find`). |
+| `intern(store, node)` | `node`'s handle, new if the store doesn't hold it (`specs.intern`), and a distinct store stays distinct (`specs.distinct`: no two nodes the same). |
+
+## Specs
+
+| File | What it defines |
+|---|---|
+| [`Lib.antt`](specs/Lib.antt) | `same_list`, `same_node`, `find_from`, `find`, `intern`, `distinct`. |
+| [`Lemmas/Store`](lemmas/Store.antt) | The steps of `same_list` and `find_from`; `same_list-eq`, `same_node-eq` and their `refl`s; `find_from-none`; `at-snoc` and `distinct-snoc`. Other crates import them as `Rattle.types.specs.Lemmas.Store`. |
+
+## How it is checked
+
+- **Proofs:** each function is proved equal to its spec, and `intern` to keep a store distinct
+  (`proofs/Store.antt`, with `distinct-snoc`). The crate is `#![total]`.
+- **Planted bugs,** each refused: `Vararg` nodes compared without their rest; handle lists compared
+  with `>` for `!=`; the handle of a found node off by one; a second push after a new node; a false
+  `same_list-refl`.
+- **Tests:** `interns_once`: equal nodes get one handle, new ones the next.
+
+## Pitfalls
+
+- **A store is only as canonical as its nodes.** `intern` dedups nodes exactly, but `Union{A,B}` and
+  `Union{B,A}` are different nodes until normalization (the next layers) puts each type in one form.
