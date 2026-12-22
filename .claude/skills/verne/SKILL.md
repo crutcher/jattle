@@ -24,6 +24,15 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 - **Another crate can't import a crate's `proofs/`.** Shared lemmas go in `lemmas/` (exported as
   `Rattle.CRATE.specs.Lemmas.*`, listed in `specs/Lemmas.antt`, with `pub mod Lemmas` in the header
   of `specs/Lib.antt`).
+- **`×` is flat** (spill 030, 29 build cycles): `(a, b, c)` is one triple, projected `.0 .1 .2`,
+  never nested pairs. A record of facts is the same.
+- **Look a library name up before importing it** (spill 003): `tools/python/lemmas.py --name NAME`.
+  `native.Nat` mixes `mul_assoc` with `mul-pos`; constructors are `Some`/`None` in code and
+  `some`/`none` in specs; `◌×◌` and `tt` are built in, so importing them is an error.
+- **Generated names** (spill 027): a struct `Token` in module `token` is `token-Token` in
+  `Rattle.CRATE.types`; a function `f` of module `m` is `m-f` in goal names (`m-f-returns-goal`), and
+  its loop invariants are `m-f` in `proofs/Invariants.antt`; a spec helper that isn't `pub` can't be
+  named from `crate.needs`. A wrong name in `record { zzz = ⊤; }` lists the real ones.
 
 ## Before you write anything
 
@@ -78,6 +87,10 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
   each case it covers. So a law over a pair or triple of an enum needs only its diagonal clauses, and
   then `f x y = refl` or `f x y z h k = absurd cc` (`crates/base/proofs/Impls.antt`, #681). A spec
   that is `false` or `none` for all but one constructor ends in `f other = false`.
+- **`equal_clones` fits a byte slice's `to_vec`/`clone`** (spill 039). A `Vec<Vec<u8>>`'s `to_vec`
+  deep-clones, which is `AreClones`, not `Equal`: return a borrow instead of a copy.
+- **A `split_first`/`split_at` result in a `match`** (spill 040): give `grind` the call's `ensures`
+  fact and the arm's `in-Some.is`. Transporting `Gets` by `subst` needs its element type by hand.
 - **Zero products:** split on the factor and use `mul-pos`; `grind` won't.
 - **Bit patterns with large constants:** spell out the fields and `rw (sign, field, digits) refl`.
 - **Write decisions without short circuits** (`|`, `&` on `bool`) when the contract states a formula.
@@ -102,6 +115,11 @@ The whole cycle, with every per-event and periodic duty, is [docs/META_CYCLE.md]
 - More than one step: a stack (`gh stack init`, `submit --auto --open`, `merge TOP --squash --yes`).
   Smoke-check the layers below (`tools/shell/presubmit.sh --smoke origin/main`) and run full
   `tools/shell/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
+- **When a feature lands**, grep `tests/conformance/unsupported/` for programs that use it (spill
+  022): one that Verne now runs fails the check until it moves to `run/` with Julia's output.
+- **What Verne can't run yet** (spill 026): string literals (M10), closures, and keyword methods. Probe
+  with numbers, tuples, ranges and `print`/`println` of those, or a probe stops at "not supported by
+  verne yet".
 - To stop a runaway process, `tools/shell/stop.sh NAME` (or `-f PATTERN`), never `pkill -f`, which
   kills the shell that runs it.
 - Before committing, `tools/shell/presubmit.sh --static` (about ten seconds): the READMEs' baseline, ledgers,

@@ -7,6 +7,14 @@ belongs to.
 
 ## AnTT: names, imports and syntax
 
+- **A local binder silently hides a module alias of the same name** (spill 004). A parameter `b`
+  hid `use Rattle.eval.specs.Builtins as b`, and `let ast` was hidden by a later binding. The error
+  never says so: it reads "record `lw.Build` has no field `printed`", or a type mismatch. Give
+  module aliases names no binder uses (two letters or more: `bt`, `dl`), and suspect shadowing when
+  a projection lands on the wrong type.
+- **`std.List` and `native.List` count in different `ℕ`s** (spill 003): `std.List.replicate` takes
+  `std`'s unary `ℕ`, `native.List`'s the native one. Import list functions from `native.List`
+  unless a lemma you need is stated over `std`'s.
 - **`from` lines go in the file's header,** above every declaration. In a `proofs/Lib.antt`, the
   header is `from RattleGenerated.Prelude use ThisTarget`, then `mod proofs ⦃this_target : ThisTarget⦄
   where`, then the `from` lines. An import appended at the end of a file is refused.
@@ -121,6 +129,9 @@ belongs to.
 
 ## Macros and tests
 
+- **A test function's goals can't be answered in `proofs/`** (spill 028): `crate.needs` doesn't
+  list test-only functions. A test helper whose goals need a hand proof (`desugar_first`,
+  `tree_run`) goes in the library, outside `#[cfg(test)]`.
 - **Line numbers in expected text break when lines move.** Use `let line = line!();` on the line of
   the check.
 - **A macro variable inside ghost text** may be only a number, `true`/`false` or a path. This is why
@@ -141,6 +152,10 @@ belongs to.
 
 ## Crates and the build
 
+- **A spec that imports a new crate needs that crate in `tools/shell/spec_check.sh`'s project**
+  (spill 021): its standalone AnTT project lists `lexer` and `syntax` (and what they import), and
+  leaves out lemma files that use `RattleGenerated`. `tools/shell/presubmit.sh --static` runs it in
+  seconds, so the miss now shows before committing.
 - **`--only` with a prefix that names no function checks nothing.** The output, "no function's name
   starts with 'zzz'", reads like a pass, but nothing was compiled: a spec with a missing import
   (`Option`, `||`) passes it and fails on the next full run. It cost about 25 false checks over 22
