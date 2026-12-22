@@ -18,7 +18,7 @@ from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo
 from Rattle.ir.specs.Linear use renumber
 from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported, Event, emit_all, log, soft_scope, with_bodies
-from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, finished, out_of_fuel, Result as RunResult
+from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, finished, out_of_fuel, Result as RunResult, prog_bodies
 from Rattle.lower.specs.Desugar use desugar, has_def
 from Rattle.lower.specs.Scopes use resolve, State, Error
 from RattleGenerated.Prelude use Result, Ok, Err
@@ -84,11 +84,19 @@ pub data Step : Type 0 where
   go_on : Value → Process → Step
   stop : Ended → Process → Step
 
--- A statement's code run with the program's bodies `bs` (#656): with none, by `eval_ir`, as before; else
--- by `eval_ir_in`. The process after holds `bs`.
-abbrev pub run_code : ℕ → CodeInfo → List CodeInfo → Process → RunResult × Process
-run_code fuel ci [] p = let r = eval_ir fuel ci p in (r.0, with_bodies [] r.1)
-run_code fuel ci (b ∷ bs) p = eval_ir_in fuel ci (with_bodies (b ∷ bs) p)
+-- A statement's code run with the program's bodies `bs` (#656): before the program defines anything,
+-- by `eval_ir`, as before; after, by `eval_ir_in`, which dispatches calls even with no bodies. The
+-- process after holds `bs`.
+abbrev pub run_code : ℕ → CodeInfo → Option (List CodeInfo) → Process → RunResult × Process
+run_code fuel ci none p = let r = eval_ir fuel ci p in (r.0, with_bodies none r.1)
+run_code fuel ci (some bs) p = eval_ir_in fuel ci (with_bodies (some bs) p)
+
+-- The program's bodies after a statement: none until its first definition (`d`), then each statement's
+-- after the ones before.
+abbrev pub next_bodies : Option (List CodeInfo) → Bool → List CodeInfo → Option (List CodeInfo)
+next_bodies none false xs = none
+next_bodies none true xs = some xs
+next_bodies (some bs) d xs = some (bs ++ xs)
 
 -- How a statement's run ends: out of fuel, an exception (recorded as uncaught), or a value.
 abbrev pub ended_of : RunResult × Process → Step
@@ -101,12 +109,13 @@ ended_of r = elim r.0 [
 abbrev pub after_lower : ℕ → a.Expr → Process → Result CodeInfo Error → Step
 after_lower fuel e p lo = elim lo [
   | Err x ↦ stop (lowering_error x) p
-  | Ok ci ↦ ended_of (run_code fuel ci (Process.bodies p ++ stmt_bodies (names (Process.globals p)) (length (Process.bodies p)) e)
+  | Ok ci ↦ ended_of (run_code fuel ci
+      (next_bodies (Process.bodies p) (has_def (desugar e)) (stmt_bodies (names (Process.globals p)) (length (prog_bodies (Process.bodies p))) e))
       (emit_all (logs_of (stmt_warns (names (Process.globals p)) e)) p))
 ]
 
 abbrev pub run_one : ℕ → a.Expr → Process → Step
-run_one fuel e p = after_lower fuel e p (lower_stmt (names (Process.globals p)) (length (Process.bodies p)) e)
+run_one fuel e p = after_lower fuel e p (lower_stmt (names (Process.globals p)) (length (prog_bodies (Process.bodies p))) e)
 
 -- The statements run in turn from process `p`, each with `fuel` steps; `v` is the value of the last
 -- one run so far.

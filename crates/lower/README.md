@@ -278,10 +278,11 @@ the statements before) and the statement's `defs` so far. Each `Def` (the body's
 first; its argument count; its tree) is lowered on its own (`body_of`). `lower_stmt` numbers from
 the process's bodies only if the statement defines a method (`base_of`, `has_def`), and
 `stmt_bodies` gives the statement's bodies. `run_one` runs a statement with the program's bodies so far
-(`run_code`): with none, by `eval_ir`, as before; else by `eval` `eval_ir_in`, with the process's
-`bodies`. The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
+(`run_code`): before the program defines anything (`bodies` none), by `eval_ir`, as before; from its
+first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`'s `eval_ir_in`, which
+dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
 keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
-the process holds no bodies. The test `runs_definitions` runs nine programs.
+the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
 ## How it is checked
 
 - **Proofs:** `desugar` and `scopes::resolve` are proved equal to their specs. Its functions recurse mutually, measured

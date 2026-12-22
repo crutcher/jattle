@@ -13,6 +13,7 @@ use syntax::tree::Head;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
 ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.base.specs use nothing };
 
@@ -55,17 +56,18 @@ pub fn names(globals: &[Global]) -> Vec<Vec<u8>>
 pub fn lower_stmt(known: &[Vec<u8>], k: usize, e: Expr) -> Result<CodeInfo, crate::scopes::Error>
     ensures { result ≡ rn.lower_stmt known.now k e }
 {
-    let (r, _, _) = lower_stmt_warns(known, k, e);
+    let (r, _, _, _) = lower_stmt_warns(known, k, e);
     r
 }
 
 /// A statement lowered, with its method bodies (#656) and its warnings (`rn.lower_stmt`,
 /// `rn.stmt_bodies`, `rn.stmt_warns`): one resolution for all three.
 pub fn lower_stmt_warns(known: &[Vec<u8>], k: usize, e: Expr)
-    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>)
+    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool)
     ensures { result.0 ≡ rn.lower_stmt known.now k e }
     ensures bodies { result.1 ≡ rn.stmt_bodies known.now k e }
     ensures warns { result.2 ≡ rn.stmt_warns known.now e }
+    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
 {
     let c = crate::desugar(e);
     let defines = crate::has_def(&c);
@@ -75,8 +77,8 @@ pub fn lower_stmt_warns(known: &[Vec<u8>], k: usize, e: Expr)
     let (lin, defs) = crate::linearize::lower_at(&names, base, r);
     let bodies = if defines { bodies_code(defs) } else { Vec::new() };
     match err {
-        Some(x) => (Err(x), bodies, warns),
-        None => (Ok(ir::linear::renumber(&lin)), bodies, warns),
+        Some(x) => (Err(x), bodies, warns, defines),
+        None => (Ok(ir::linear::renumber(&lin)), bodies, warns, defines),
     }
 }
 
@@ -93,17 +95,37 @@ fn bodies_code(defs: Vec<crate::linearize::Def>) -> Vec<CodeInfo>
 
 /// A statement's code run with the program's bodies (`rn.run_code`, #656): with none, by `eval_ir`;
 /// else by `eval_ir_in`. The process after holds them.
-fn run_code(fuel: u64, ci: &CodeInfo, bs: Vec<CodeInfo>, p: Process) -> (Run, Process)
+fn run_code(fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process) -> (Run, Process)
     ensures { result ≡ rn.run_code fuel ci.now bs p }
 {
-    if bs.len() == 0 {
-        let (r, mut q) = eval_ir(fuel, ci, p);
-        q.bodies = Vec::new();
-        (r, q)
-    } else {
-        let mut p1 = p;
-        p1.bodies = bs;
-        eval_ir_in(fuel, ci, p1)
+    match bs {
+        None => {
+            let (r, mut q) = eval_ir(fuel, ci, p);
+            q.bodies = None;
+            (r, q)
+        }
+        Some(b) => {
+            let mut p1 = p;
+            p1.bodies = Some(b);
+            eval_ir_in(fuel, ci, p1)
+        }
+    }
+}
+
+/// The program's bodies after a statement (`rn.next_bodies`): none until its first definition, then each
+/// statement's after the ones before.
+fn next_bodies(old: Option<Vec<CodeInfo>>, defines: bool, fresh: Vec<CodeInfo>) -> Option<Vec<CodeInfo>>
+    ensures { result ≡ rn.next_bodies old defines fresh }
+{
+    match old {
+        None => {
+            if defines { Some(fresh) } else { None }
+        }
+        Some(mut b) => {
+            let mut rest = fresh;
+            b.append(&mut rest);
+            Some(b)
+        }
     }
 }
 
@@ -141,17 +163,20 @@ pub fn run_one(fuel: u64, e: Expr, p: Process) -> Step
     ensures { result ≡ rn.run_one fuel e p }
 {
     let known = names(&p.globals);
-    let k = p.bodies.len();
-    let (res, mut fresh, warns) = lower_stmt_warns(&known, k, e);
+    let k = match &p.bodies {
+        Some(b) => b.len(),
+        None => 0,
+    };
+    let (res, fresh, warns, defines) = lower_stmt_warns(&known, k, e);
     let ci = match res {
         Ok(ci) => ci,
         Err(x) => return Step::Stop(Ended::LoweringError(x), p),
     };
     let mut p1 = p;
     emit_logs(warns, &mut p1);
-    let mut bs: Vec<CodeInfo> = Vec::new();
-    core::mem::swap(&mut bs, &mut p1.bodies);
-    bs.append(&mut fresh);
+    let mut old: Option<Vec<CodeInfo>> = None;
+    core::mem::swap(&mut old, &mut p1.bodies);
+    let bs = next_bodies(old, defines, fresh);
     let (r, after) = run_code(fuel, &ci, bs, p1);
     match r {
         Run::OutOfFuel => Step::Stop(Ended::RanOut, after),
