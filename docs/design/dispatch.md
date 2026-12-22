@@ -1,0 +1,294 @@
+# Dispatch: a survey of Julia 1.14, and M7's model
+
+The issue is #637, under M7 (#26). This page records how Julia 1.14.0-rc1 orders methods by
+specificity, picks the method a call runs, and reports a call it can't resolve. It covers the
+Stage A types of `crates/types`, which have no type variables. [`world-age.md`](world-age.md)
+covers which methods a call can see, and this page starts from those candidates.
+
+The page draws on the 1.14.0-rc1 source (`src/subtype.c`, `src/gf.c`, `base/errorshow.jl`),
+with approximate line numbers. Every rule below was probed under 1.14.0-rc1, and `ms(a, b)`
+stands for `Base.morespecific(a, b)`.
+
+## Facts about 1.14's types that matter here
+
+- **`Type{T}` is a datatype of its own** (`Core.TypeEq`), under `Core.AnyType` with every kind.
+  So `Type{Int} <: DataType` is false. `Type{Int}` beats `DataType` in specificity only through a
+  rule of its own (rule 5 below).
+- **Method signatures are tuples:** `Tuple{typeof(f), A, B}`. `Union{}` never appears in one, but
+  `Type{Union{}}` can.
+
+## Specificity
+
+### The entry point (`jl_type_morespecific`, subtype.c:7820)
+
+```
+ms(a, b) = ¬OD(a, b) ∧ ¬(b <: a) ∧ (a <: b ∨ ms_(a, b))
+```
+
+- **`OD` ("obviously disjoint")** is a loose test. It holds for two distinct concrete types, for
+  nominal types with unrelated names, and for `Union{}` against anything but `Any`. It doesn't hold
+  for tuples of different lengths.
+- **Recursion** goes to `ms_` (`type_morespecific_`), never back through the two `<:` tests.
+- **Strict subtyping is enough** for signatures: `a <: b` and not `b <: a` give `ms(a, b)`. The
+  one exception is `Union{}` (`ms(Union{}, Int)` is 0), which no signature contains.
+- **It isn't necessary.** Many pairs that `<:` leaves unordered are ordered, and some of them are
+  disjoint.
+
+### `ms_(a, b)`, restricted to Stage A (subtype.c:7587–7818)
+
+The rules apply in order:
+
+1. If `a === b`, the answer is 0.
+2. **Two tuples.** The bottom-first rule comes first. At the leftmost position where exactly one
+   side is `Type{Union{}}` (or a union of such), that side wins. The positions are the declared
+   ones, with a `Vararg` counted once and not expanded. Otherwise the answer is `tuple_ms(a, b)`,
+   below.
+3. If `a` is `Any`, 0. If `b` is `Any`, 1.
+4. **`a` a union:**
+   - if `b <: a`, the answer is 0;
+   - otherwise, if some member of `a` beats `b`, the answer is 1, unless `b` is a union with a
+     member that beats `a`;
+   - otherwise 0.
+5. **`a = Type{T}`:**
+   - against `TypeofBottom`, 0;
+   - `Type{Union{}}` beats anything `<: Type`;
+   - any other `Type{T}` beats every kind, even one `T` isn't of: `Type{Int}` beats `Union`.
+6. **`b` a union:** if `a` beats some member of `b`, the answer is `¬ms_(b, a)`. Otherwise 0.
+7. **Two `Type{}`s:** 0. Only the entry's `<:` tests, or rule 2, order them.
+8. **Two nominal types:** 1 exactly when `b` is a proper ancestor of `a`.
+   - `TypeofBottom` beats every kind.
+
+### `tuple_ms(c, p)` (subtype.c:7375–7446)
+
+The elements are compared position by position. A `Vararg` element stands at every position from
+its own on.
+
+```
+tuple_ms(c, p):
+  if |p| = 0: 0
+  if |c| = 0: 1
+  some := false
+  for i = 0, 1, …:
+    if both end in Vararg and i is past both declared lengths: stop
+    ce, pe := the elements at i (none past a fixed end)
+    if ce is none: if pe is none, stop; else return 1     -- c ended first: c wins
+    if pe is none: if c is fixed and ¬some, return 0; else stop
+    if ms_(pe, ce): return 0                              -- p is ahead somewhere
+    if both are in their Vararg tails and some: return 1  -- tails may then be disjoint
+    if ms_(ce, pe): some := true
+    else if ¬(ce <: pe): return 0                         -- every position: ahead, or under
+  if both end in Vararg and |c| > |p|: return 1           -- more declared elements wins
+  if c ends in Vararg, p doesn't, and ¬some: return 0
+  return some
+```
+
+Some consequences, all probed:
+- **Same fixed length:** `c` wins when no position has `p` ahead, each position has `c` ahead or
+  under, and some position has `c` ahead. For example, `Tuple{Union{Int,String}}` beats
+  `Tuple{Integer}`, by rule 4. `Tuple{Int,Any}` and `Tuple{Any,Int}` are unordered.
+- **A `Vararg` against a fixed tuple:** `Tuple{Vararg{Int}}` beats `Tuple{Any,Any}`, though
+  neither is `<:` the other.
+- **The shorter fixed tuple wins** when it reaches its end unbeaten: `Tuple{Int}` beats
+  `Tuple{Any,Int}`. These pairs are disjoint, so dispatch never meets them, but they are in the
+  relation.
+- **Two `Vararg`s:** once `c` is ahead, the tails may be disjoint. `Tuple{Int,Vararg{String}}`
+  beats `Tuple{Any,Vararg{Int}}`.
+
+### Properties
+
+- **Irreflexive:** no exceptions over 388, 953 and 2,115 Stage A types.
+- **Asymmetric:** no exceptions in the same universes. The C asserts it (subtype.c:7406).
+- **Not transitive, even in Stage A.** In the 388-type universe, 2,036 triples with a common
+  point break it. Two examples:
+  - `Tuple{Vararg{Integer}}` ≻ `Tuple{Any}` ≻ `Tuple{Any,Vararg{Int}}`, with the ends unordered.
+  - `String` ≻ `Union{Int,String}` ≻ `Integer`, with `String` and `Integer` unordered.
+
+  Every violation left the ends unordered, and no probe found a cycle. The known cycle
+  (test/specificity.jl:211) needs a type variable. gf.c:5794 says it outright: "ambiguity is not
+  transitive, since morespecific is not transitive".
+
+## Dispatch
+
+### What a call runs
+
+`jl_apply_generic` → `jl_lookup_generic_` → `_gf_invoke_lookup` (gf.c:5546) calls `ml_matches`
+with `lim = 1` and `include_ambiguous = 0`. If the result isn't exactly one method, it throws
+`MethodError`. Specificity between methods is computed when each method is inserted, as
+"interference" sets (gf.c:3816), and the matches are sorted with a Tarjan SCC pass. The header
+comment of `sort_method_matches` (gf.c:6047) gives the rule:
+
+> Dispatch selects a match only when it is morespecific than every other applicable match, so a
+> call is ambiguous whenever no match beats all the others.
+
+The working spec, for a concrete call type `CT` in world `w`:
+- **The applicable methods** are those with `CT <: sig` that are live in `w`.
+- **No method:** none is applicable.
+- **The call runs `m`:** `m` is applicable, and `m` beats every other applicable method.
+- **Ambiguous:** some are applicable, and none of them beats all the others.
+
+We fuzzed this spec against Julia: random generic functions of 2 to 6 methods over Stage A
+signatures, with random calls. Over 36,000 calls (about 7,050 resolved, 380 ambiguous and the
+rest with no method), it disagreed with Julia **0 times**.
+
+Non-transitivity reaches calls. Take these three methods:
+
+```julia
+p(xs::Integer...) = :a
+p(x) = :b
+p(x, ys::Int...) = :c
+```
+
+Here `a ≻ b ≻ c`, but `a` and `c` are unordered. So `p(1)` is ambiguous, while `p("s")` runs `b`
+and `p()` runs `a`.
+
+### Runtime ambiguity is a `MethodError`
+
+The runtime doesn't distinguish "no method" from "ambiguous": both throw the same `MethodError`.
+The difference is made when the error is printed. `showerror` queries again with
+`include_ambiguous = true`, and if more than one method comes back, prints the ambiguity.
+
+### The messages, exactly (`julia file.jl`, without color)
+
+**Ambiguous** (`f(::Int,::Any) = 1; f(::Any,::Int) = 2; f(1, 1)`):
+
+```
+ERROR: LoadError: MethodError: f(::Int64, ::Int64) is ambiguous.
+
+Candidates:
+  f(::Any, ::Int64)
+    @ Main /…/amb.jl:2
+  f(::Int64, ::Any)
+    @ Main /…/amb.jl:1
+
+Possible fix, define
+  f(::Int64, ::Int64)
+```
+
+- **The candidates** are the applicable methods, in match order. In this probe that is the reverse
+  of definition order.
+- **The location lines** are indented 4 spaces.
+- **"Possible fix, define"** prints the intersection of the candidates' signatures when that
+  intersection is a tuple more specific than every candidate. Otherwise the message says: "To
+  resolve the ambiguity, try making one of the methods more specific, or adding a new method more
+  specific than any of the existing applicable methods."
+
+**No method**, with candidates (`g(::Int,::Int)`, `g(::String)`, `g(::Integer,::AbstractString,z)`,
+`g(::Any,::Float64)`; called as `g(1, "a")`):
+
+```
+ERROR: LoadError: MethodError: no method matching g(::Int64, ::String)
+The function `g` exists, but no method is defined for this combination of argument types.
+
+Closest candidates are:
+  g(::Integer, ::AbstractString, !Matched::Any)
+   @ Main /…/noms.jl:3
+  g(::Int64, !Matched::Int64)
+   @ Main /…/noms.jl:1
+  g(::Any, !Matched::Float64)
+   @ Main /…/noms.jl:4
+  ...
+```
+
+- **The candidates come from** `show_method_candidates` (errorshow.jl:669–880).
+- **Each method is scored** position by position, up to the shorter of the call's and the
+  method's arity:
+  - if the prefixes up to that position are disjoint, the position prints as `!Matched::T`, and the
+    method's own type stands in for the argument's from then on;
+  - otherwise it prints as `::T` and counts as a match;
+  - a `Vararg` takes the rest and prints as `::T...`;
+  - parameters past the call's arity print as `!Matched::T`.
+- **The score** is `-(2 × matches + (nargs < 2 ? 1 : 0))`. A stable sort by score is applied to
+  `methods(f)`'s order, which isn't definition order.
+- **The first 3 are printed,** then `  ...` if any remain. Methods with no match count too.
+- **The location lines** are indented 3 spaces.
+- **A function with no methods** gets the two header lines and no candidate block.
+
+## Redefining a method
+
+Take a method whose signature is type-equal to an existing one's, such as `r(::Int)` twice, or
+`s(::Union{Int,String})` then `s(::Union{String,Int})`.
+- **Both entries stay live** (`max_world = ∞`), and the new one's `min_world` is the new world.
+- **The new one wins** through the tie-break in `jl_method_morespecific`: between type-equal
+  signatures, the later `primary_world` wins.
+- **In the old world**, only the old one is live (`invoke_in_world`).
+- **`methods(r)` shows 1**, because the beaten method is sorted out.
+- **The overwrite warning** prints only under `--warn-overwrite=yes`. During precompilation,
+  overwriting is an error.
+- **Deleting a method** (`Base.delete_method`) is different: it sets the entry's `max_world`.
+
+## M7's model
+
+### Specificity, in `crates/types`
+
+- **The spec.** `more_specific store ds a b` in `specs/Specific.antt` transcribes the rules above
+  over the store's handles: the entry point, `ms_` and `tuple_ms`. Its fuel is `deep store`, as
+  for `is_sub`.
+  - Its `<:` is `is_sub`, so it differs from Julia only where `is_sub` does (ADR 0001).
+  - It isn't a cleaner order. The relation isn't transitive, and dispatch's answers depend on
+    exactly where it isn't (`p(1)` above), so the model has to be Julia's rule, case for case.
+- **The checks.** A transcription can only be checked against what it transcribes, so the
+  evidence is the difftest:
+  - a driver prints `more_specific` for pairs of type expressions;
+  - `tools/difftest.py` compares them with `Base.morespecific`, over a generator of Stage A
+    types (tuples, `Vararg`s, unions, `Type{}` and kinds) and the survey's hand-picked cases.
+- **The theorems**, for what dispatch relies on:
+  - irreflexive;
+  - asymmetric;
+  - for tuples, `is_sub a b` and not `is_sub b a` give `more_specific a b`.
+
+  Transitivity isn't claimed: it's false.
+- **The code.** `specific.rt`, proved equal to the spec, as `subtype.rt` is to `is_sub`.
+
+### The method table and dispatch
+
+- **A table entry** is `{sig, method, min, max}`, as `world-age.md` describes.
+- **Between entries,** `beats e f` is `more_specific e.sig f.sig`, or type-equal signatures where
+  `e.min > f.min` (the redefinition tie-break).
+- **`dispatch table w ct`** filters the entries live in `w` with `is_sub ct e.sig`. It returns the
+  one that beats every other, `Ambiguous` (with the applicable entries) if there are some but none
+  does, and `NoMethod` if there are none.
+- **The claims,** replacing SPEC.md's, which assumed a transitive order:
+  - **runs `e`:** `e` is applicable in `w`, and beats every other applicable entry;
+  - **`NoMethod`:** no entry is applicable;
+  - **`Ambiguous`:** some entry is applicable, and none beats every other.
+
+  SPEC.md's old ambiguity claim was "at least two applicable methods are each not less specific
+  than every other". It is false for `p(1)` above: of `a`, `b` and `c`, only `a` is beaten by
+  nothing.
+- **A cache** (#352) must return what the search returns, keyed as `world-age.md` says.
+
+### Calls
+
+- **A value's type:** each value gets its type's handle in the store (`typeof`). The builtin
+  declarations (`crates/types/src/builtins.rt`) already hold `Int64`, `Float64`, `Bool` and
+  `Nothing`. A tuple's type is the tuple of its elements' types, and a range's is
+  `UnitRange{Int64}`, a nominal type for now.
+- **A call** builds `Tuple{typeof(f), typeof(x)…}`, dispatches, and runs the method's `CodeInfo` in
+  a frame of its own, as `eval_ir` runs top-level code. The builtins become methods of their
+  functions, so one path serves both.
+- **Method definitions** come from lowering, as JuliaLowering emits them (`method` statements), and
+  M7's lowering emits `latestworld` where JuliaLowering does (`world-age.md`).
+- **`MethodError` messages** follow the formats above, with Jattle's locations. Ambiguity is
+  decided when the error is printed, as in 1.14. The candidate list, with its scores and
+  `!Matched`, is a layer of its own.
+
+### Out of scope for M7
+
+- type variables and `where` (M9);
+- `invoke`;
+- deleting methods;
+- the overwrite warning;
+- `Vararg{T, N}`;
+- the interference sets, which are an optimization of the rule above, and the cache's job.
+
+## The layers
+
+1. **Specificity, spec and difftest** (`crates/types`): `specs/Specific.antt`, a driver, and the
+   difftest against `Base.morespecific`.
+2. **Specificity, code and theorems:** `specific.rt` proved equal to the spec; irreflexive,
+   asymmetric, and strict subtyping on tuples.
+3. **The table and `dispatch`:** spec, code, the three claims, and SPEC.md's claims replaced;
+   a difftest of dispatch against Julia over random method tables, as the survey's fuzz did.
+4. **Values' types and calls:** `typeof`, frames, builtins as methods, and method definitions from
+   lowering.
+5. **`MethodError` messages:** no method and ambiguous, then the closest candidates.
