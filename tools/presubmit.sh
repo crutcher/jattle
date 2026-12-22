@@ -173,6 +173,9 @@ python3 -c 'import sys; open(sys.argv[1], "w").write("x = 1\n" * 300000 + "print
 [ "$(bazel-bin/crates/cli/jattle/jattle "$long")" = "2" ] || fail "jattle doesn't run 300,000 statements"
 rm -f "$long"
 
+step "The binary writes what Julia does, on the conformance programs (#313)"
+python3 tools/binary_check.py || fail "jattle's binary differs from Julia on a conformance program"
+
 step "The tools' own tests pass"
 python3 -m unittest discover -s tools -p '*_test.py' 2>&1 | tail -3
 python3 -m unittest discover -s tools -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"

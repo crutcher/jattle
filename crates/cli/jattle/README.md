@@ -27,13 +27,15 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
 ## How it is checked
 
 - **Proved never to panic,** and memory safe: every function is `#[never_panics]`, and the build
-  checks them. What it writes to standard output is `interpret`'s output, which is proved to be
-  `run`'s; what it writes to standard error, and its exit status, are `cli::stderr_report`'s and
-  `cli::exit_code`'s, proved to the default binding's specs (#367). That this file writes those
-  bytes and no others is by reading it, not yet a proof: `main` is `#[unconfined]`, because `std::fs::read` is. #313 tracks the proof of its
-  writes.
+  checks them.
+- **What it does is `cli::session`'s** (#313): a pseudo-main with no IO, proved to give every effect
+  of a run (the bytes for stdout and stderr, then the exit status) from the arguments and the file
+  read. `main` only reads the arguments and the file `cli::session::wanted_file` names, and performs
+  the effects in order. That `main` does so is by reading it and by `tools/binary_check.py`, which runs
+  this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
+  `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is
-  one node, so `main` runs `interpret` on a thread with a 1 GiB stack (`thread::join_with_stack`),
+  one node, so `main` runs `session` on a thread with a 1 GiB stack (`thread::join_with_stack`),
   reserved, not used until needed (#310). 2,000,000 statements run (in 31 s, with 2 GiB of memory);
   presubmit runs 300,000. The stack is outside every theorem (SPEC.md).
 - **Tested:** by the conformance programs (#292), against `julia`'s output and exit code.

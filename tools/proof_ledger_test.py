@@ -43,6 +43,7 @@ class LedgerTest(unittest.TestCase):
             "| `a.thm` | a theorem | proved: `f-thm` | `a.f` |",
             "| `a.julia` | the spec is Julia's | checked: `checks_f` on 3 cases | |",
             "| `a.diff` | add is Julia's | checked: `difftest a add` | |",
+            "| `a.script` | a script checks it | checked: `tools/difftest.py` | |",
             "| `a.later` | later | open: #12 | |",
         ])
         claims, errors = self.load()
