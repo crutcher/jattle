@@ -17,7 +17,7 @@ from Rattle.types.specs.Order use all_by
 from Rattle.types.specs.Sets use all_below, parts_below, WellFormed
 from Rattle.types.specs.Atoms use Atom, Atoms, anom, aany, atup, avar, atyp, anil, acons, bound, deep, atoms, atoms_node, cover, covers_node,
     cov_any, cov_each, cov_all, cov_each_then, all_covered, concat_atoms, product, flat_choose, var_atoms, long_with, to_atoms, is_sub
-from Rattle.types.specs.Fast use empty, empty_node, all2, all_then, tup_node, fast_node, fast_sub
+from Rattle.types.specs.Fast use empty, empty_node, all2, all_then, tup_node, var_node, fast_node, fast_sub
 from Rattle.types.specs.Lemmas.Atoms use and-l, and-r, dec, dec_opt, below-l, below-r, below-mono, EQ, pbelow, pbelow-mono, covered-at, covered-intro, In
 from Rattle.types.specs.Lemmas.Fuel use atoms-stab, is_sub-at, all_covered-cong, cover-stab, eq-stab, ladder, ladder-sq, atoms-below
 from Rattle.types.specs.Lemmas.Stable use lt-some
@@ -281,6 +281,120 @@ empty-null (suc f) L store wf h =
           ∙ sym (ap (λ l. null l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. member_kinds store u) L x | none ↦ [] ]) nn))
     ]
 
+-- ---- Covering a `Vararg`'s split, length by length (#621)
+
+pub covered-true : (l : List Atom) → all_covered (λ p. true) l ≡ true
+covered-true [] = refl
+covered-true (p ∷ l) = covered-true l
+
+pub covered-ext : (c d : Atom → Bool) (l : List Atom) → ((p : Atom) → c p ≡ d p) → all_covered c l ≡ all_covered d l
+covered-ext c d [] k = refl
+covered-ext c d (p ∷ l) k = grind (k p, covered-ext c d l k)
+
+pub covered-avar : (C : Atom → Bool) (Q : Atoms) (r : List Atoms) → all_covered C (map (λ ps. avar ps Q) r) ≡ all_ps (λ ps. C (avar ps Q)) r
+covered-avar C Q [] = refl
+covered-avar C Q (ps ∷ r) = grind (covered-avar C Q r)
+
+pub cov_all-to : (c : Atom → ℕ → Bool) (l : List Atom) (u : ℕ) → cov_all c (to_atoms l) u ≡ all_covered (λ p. c p u) l
+cov_all-to c [] u = refl
+cov_all-to c (q ∷ l) u = grind (cov_all-to c l u)
+
+pub all_by-snoc : (p : ℕ → Bool) (xs : List ℕ) (r : ℕ) → all_by p (xs ++ (r ∷ [])) ≡ (all_by p xs && p r)
+all_by-snoc p [] r = grind
+all_by-snoc p (x ∷ xs) r = grind (all_by-snoc p xs r)
+
+-- Elements already under a `Vararg`'s elements and tail: one more is under it when it is under the tail.
+pub all_then-snoc : (R : ℕ → ℕ → Bool) (hs ys : List ℕ) (u t : ℕ) → all_then R hs ys u ≡ true → all_then R (hs ++ (t ∷ [])) ys u ≡ R t u
+all_then-snoc R [] [] u t h = grind
+all_then-snoc R [] (y ∷ ys) u t h = absurd (grind (h))
+all_then-snoc R (x ∷ xs) [] u t h = grind (h, all_by-snoc (λ z. R z u) xs t)
+all_then-snoc R (x ∷ xs) (y ∷ ys) u t h = grind (h, all_then-snoc R xs ys u t (grind (h)))
+
+-- The split's first length.
+pub var-suc : (C : Atom → Bool) (A : ℕ → List Atom) (hs : List ℕ) (t k : ℕ)
+    → all_covered C (var_atoms A hs t (suc k)) ≡ (all_ps (λ ps. C (atup ps)) (product (map A hs)) && all_covered C (var_atoms A (hs ++ (t ∷ [])) t k))
+var-suc C A hs t k =
+    covered-app C (map atup (product (map A hs))) (var_atoms A (hs ++ (t ∷ [])) t k)
+      ∙ ap (λ x. x && all_covered C (var_atoms A (hs ++ (t ∷ [])) t k)) (covered-atup C (product (map A hs)))
+
+-- Against a node that holds no tuple.
+pub long-false : (C : Atom → Bool) → ((ps : Atoms) → C (atup ps) ≡ false) → ((ps qs : Atoms) → C (avar ps qs) ≡ false)
+    → (l : List Atom) (P : List Atoms) → all_covered C (long_with l P) ≡ nulls P
+long-false C fa fv [] P = covered-atup C P ∙ all_ps-ext (λ ps. C (atup ps)) (λ ps. false) P fa ∙ all-false P
+long-false C fa fv (q ∷ qs) P =
+    covered-avar C (to_atoms (q ∷ qs)) P ∙ all_ps-ext (λ ps. C (avar ps (to_atoms (q ∷ qs)))) (λ ps. false) P (λ ps. fv ps (to_atoms (q ∷ qs)))
+      ∙ all-false P
+
+pub var-false : (C : Atom → Bool) → ((ps : Atoms) → C (atup ps) ≡ false) → ((ps qs : Atoms) → C (avar ps qs) ≡ false)
+    → (A : ℕ → List Atom) (hs : List ℕ) (t k : ℕ) → all_covered C (var_atoms A hs t k) ≡ any_by (λ x. null (A x)) hs
+var-false C fa fv A hs t zero = long-false C fa fv (A t) (product (map A hs)) ∙ nulls-product A hs
+var-false C fa fv A hs t (suc k) =
+    var-suc C A hs t k
+      ∙ grind (all_ps-ext (λ ps. C (atup ps)) (λ ps. false) (product (map A hs)) fa, prod-false A hs,
+          var-false C fa fv A (hs ++ (t ∷ [])) t k, any-snoc (λ x. null (A x)) hs t)
+
+-- Against a tuple: the tail must be empty.
+pub long-tuple : (C : Atom → Bool) (c : Atom → ℕ → Bool) (ys : List ℕ) → ((ps : Atoms) → C (atup ps) ≡ cov_each c ps ys)
+    → ((ps qs : Atoms) → C (avar ps qs) ≡ false) → (A : ℕ → List Atom) (hs : List ℕ) (l : List Atom)
+    → all_covered C (long_with l (product (map A hs)))
+      ≡ (any_by (λ x. null (A x)) hs || (null l && all2 (λ x y. all_covered (λ p. c p y) (A x)) hs ys))
+long-tuple C c ys fa fv A hs [] =
+    covered-atup C (product (map A hs)) ∙ all_ps-ext (λ ps. C (atup ps)) (λ ps. cov_each c ps ys) (product (map A hs)) fa
+      ∙ prod-each c A hs ys
+long-tuple C c ys fa fv A hs (q ∷ qs) =
+    let P = product (map A hs) in
+    let s : all_covered C (long_with (q ∷ qs) P) ≡ any_by (λ x. null (A x)) hs =
+      covered-avar C (to_atoms (q ∷ qs)) P ∙ all_ps-ext (λ ps. C (avar ps (to_atoms (q ∷ qs)))) (λ ps. false) P (λ ps. fv ps (to_atoms (q ∷ qs)))
+        ∙ all-false P ∙ nulls-product A hs in
+    grind (s)
+
+pub var-tuple : (C : Atom → Bool) (c : Atom → ℕ → Bool) (ys : List ℕ) → ((ps : Atoms) → C (atup ps) ≡ cov_each c ps ys)
+    → ((ps qs : Atoms) → C (avar ps qs) ≡ false) → (A : ℕ → List Atom) (hs : List ℕ) (t k : ℕ)
+    → all_covered C (var_atoms A hs t k)
+      ≡ (any_by (λ x. null (A x)) hs || (null (A t) && all2 (λ x y. all_covered (λ p. c p y) (A x)) hs ys))
+var-tuple C c ys fa fv A hs t zero = long-tuple C c ys fa fv A hs (A t)
+var-tuple C c ys fa fv A hs t (suc k) =
+    var-suc C A hs t k
+      ∙ grind (all_ps-ext (λ ps. C (atup ps)) (λ ps. cov_each c ps ys) (product (map A hs)) fa, prod-each c A hs ys,
+          var-tuple C c ys fa fv A (hs ++ (t ∷ [])) t k, any-snoc (λ x. null (A x)) hs t)
+
+-- Against a `Vararg`: the elements under its elements then its tail, and the tail empty or under its tail.
+pub long-vararg : (C : Atom → Bool) (c : Atom → ℕ → Bool) (ys : List ℕ) (u : ℕ) → ((ps : Atoms) → C (atup ps) ≡ cov_each_then c ps ys u)
+    → ((ps qs : Atoms) → C (avar ps qs) ≡ (cov_each_then c ps ys u && cov_all c qs u)) → (A : ℕ → List Atom) (hs : List ℕ) (l : List Atom)
+    → all_covered C (long_with l (product (map A hs)))
+      ≡ (any_by (λ x. null (A x)) hs || (all_then (λ x y. all_covered (λ p. c p y) (A x)) hs ys u && (null l || all_covered (λ p. c p u) l)))
+long-vararg C c ys u fa fv A hs [] =
+    let s : all_covered C (long_with [] (product (map A hs))) ≡ (any_by (λ x. null (A x)) hs || all_then (λ x y. all_covered (λ p. c p y) (A x)) hs ys u) =
+      covered-atup C (product (map A hs)) ∙ all_ps-ext (λ ps. C (atup ps)) (λ ps. cov_each_then c ps ys u) (product (map A hs)) fa
+        ∙ prod-then c A hs ys u in
+    grind (s)
+long-vararg C c ys u fa fv A hs (q ∷ qs) =
+    let P = product (map A hs) in
+    let Q = to_atoms (q ∷ qs) in
+    let b = cov_all c Q u in
+    let s : all_covered C (long_with (q ∷ qs) P) ≡ (nulls P || (b && all_ps (λ ps. cov_each_then c ps ys u) P)) =
+      covered-avar C Q P
+        ∙ all_ps-ext (λ ps. C (avar ps Q)) (λ ps. b && cov_each_then c ps ys u) P (λ ps. fv ps Q ∙ grind)
+        ∙ all-ps-const (λ ps. cov_each_then c ps ys u) b P in
+    grind (s, prod-then c A hs ys u, nulls-product A hs, cov_all-to c (q ∷ qs) u)
+
+pub var-vararg : (C : Atom → Bool) (c : Atom → ℕ → Bool) (ys : List ℕ) (u : ℕ) → ((ps : Atoms) → C (atup ps) ≡ cov_each_then c ps ys u)
+    → ((ps qs : Atoms) → C (avar ps qs) ≡ (cov_each_then c ps ys u && cov_all c qs u)) → (A : ℕ → List Atom) (hs : List ℕ) (t k : ℕ)
+    → all_covered C (var_atoms A hs t k)
+      ≡ (any_by (λ x. null (A x)) hs || (all_then (λ x y. all_covered (λ p. c p y) (A x)) hs ys u && (null (A t) || all_covered (λ p. c p u) (A t))))
+var-vararg C c ys u fa fv A hs t zero = long-vararg C c ys u fa fv A hs (A t)
+var-vararg C c ys u fa fv A hs t (suc k) =
+    let R : ℕ → ℕ → Bool = λ x y. all_covered (λ p. c p y) (A x) in
+    let first : all_ps (λ ps. C (atup ps)) (product (map A hs)) ≡ (any_by (λ x. null (A x)) hs || all_then R hs ys u) =
+      all_ps-ext (λ ps. C (atup ps)) (λ ps. cov_each_then c ps ys u) (product (map A hs)) fa ∙ prod-then c A hs ys u in
+    let rest = var-vararg C c ys u fa fv A (hs ++ (t ∷ [])) t k in
+    let more = any-snoc (λ x. null (A x)) hs t in
+    var-suc C A hs t k
+      ∙ elim (dec (all_then R hs ys u)) [
+          inl at ↦ grind (first, rest, more, at, all_then-snoc R hs ys u t at)
+        | inr nt ↦ grind (first, rest, more, nt)
+        ]
+
 -- ---- The parts' answers
 
 pub atoms-none : (f L : ℕ) (store : List Node) (h : ℕ) → get_elem? store h ≡ none → atoms f L store h ≡ []
@@ -431,6 +545,61 @@ tup-is_sub f store ds wf ih a xs at b m bt =
       λ x y xl yl. ih x y ∙ sym (part-sub-G store ds wf x y (grind (xl, al)) (grind (yl, bl))) in
     tup-node-case f store ds wf ih a xs at al xb b m bt bl es rs ∙ sym (tup-base store ds a xs at b m bt)
 
+-- A `Vararg`'s `is_sub`, through its split and the right side's node (#621).
+pub var-base : (store : List Node) (ds : List Decl) → (a : ℕ) (xs : List ℕ) (t : ℕ) → get_elem? store a ≡ some (Vararg xs t) → (b : ℕ) (m : Node)
+    → get_elem? store b ≡ some m
+    → is_sub store ds a b ≡ all_covered (λ p. covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p m) (var_atoms (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs))
+var-base store ds a xs t at b m bt =
+    ap (λ l. all_covered (λ p. cover (deep store) store ds p b) l) (atoms-at store a (Vararg xs t) at)
+      ∙ covered-ext (λ p. cover (deep store) store ds p b) (λ p. covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p m) (var_atoms (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs))
+          (λ p. ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p x | none ↦ false ]) bt)
+
+pub var-node-case : (f : ℕ) (store : List Node) (ds : List Decl) → WellFormed store → ((x y : ℕ) → fast_sub f store ds x y ≡ is_sub store ds x y)
+    → (a : ℕ) (xs : List ℕ) (t : ℕ) → get_elem? store a ≡ some (Vararg xs t) → a < length store → all_below xs a ≡ true → t < a
+    → (b : ℕ) (m : Node) → get_elem? store b ≡ some m → b < length store
+    → any_by (λ k. empty (length store) store k) xs ≡ any_by (λ x. null (atoms (length store - 1) (bound store) store x)) xs → empty (length store) store t ≡ null (atoms (length store - 1) (bound store) store t)
+    → ((x y : ℕ) → x < a → y < b → fast_sub f store ds x y ≡ all_covered (λ p. cover (length store * suc (length store)) store ds p y) (atoms (length store - 1) (bound store) store x))
+    → var_node (λ x y. fast_sub f store ds x y) (λ k. empty (length store) store k) store ds a xs t b m ≡ all_covered (λ p. covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p m) (var_atoms (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs))
+var-node-case f store ds wf ih a xs t at al xb ta b Any bt bl es et rs = sym (covered-true (var_atoms (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs)))
+var-node-case f store ds wf ih a xs t at al xb ta b (Tuple ys) bt bl es et rs =
+    let vt = var-tuple (λ p. covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p (Tuple ys)) (λ q k. cover (length store * suc (length store)) store ds q k) ys (λ ps. refl) (λ ps qs. refl) (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs) in
+    grind (es, et, vt, all2-ext (λ x y. fast_sub f store ds x y) (λ x y. all_covered (λ p. cover (length store * suc (length store)) store ds p y) (atoms (length store - 1) (bound store) store x)) a b xs ys xb (wf b (Tuple ys) bt) rs)
+var-node-case f store ds wf ih a xs t at al xb ta b (Vararg ys u) bt bl es et rs =
+    let pb = wf b (Vararg ys u) bt in
+    let ul : u < b = grind (and-r (all_below ys b) (ltb u b) pb) in
+    let vv = var-vararg (λ p. covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p (Vararg ys u)) (λ q k. cover (length store * suc (length store)) store ds q k) ys u (λ ps. refl) (λ ps qs. refl) (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs) in
+    grind (es, et, vv, rs t u ta ul, all_then-ext (λ x y. fast_sub f store ds x y) (λ x y. all_covered (λ p. cover (length store * suc (length store)) store ds p y) (atoms (length store - 1) (bound store) store x)) a b xs ys u xb (and-l (all_below ys b) (ltb u b) pb) ul rs)
+var-node-case f store ds wf ih a xs t at al xb ta b (Union ys) bt bl es et rs =
+    let any : any_by (λ y. fast_sub f store ds a y) ys ≡ any_by (λ y. is_sub store ds a y) ys =
+      any_by-ext (λ y. fast_sub f store ds a y) (λ y. is_sub store ds a y) b ys (wf b (Union ys) bt) (λ y yl. ih a y) in
+    let base = var-base store ds a xs t at b (Union ys) bt in
+    elim (dec (any_by (λ y. is_sub store ds a y) ys)) [
+      inl some' ↦ grind (any, some', union-member store ds wf a b ys al bt some', base)
+    | inr none' ↦ grind (any, none', base)
+    ]
+var-node-case f store ds wf ih a xs t at al xb ta b Bottom bt bl es et rs =
+    es ∙ sym (var-false (λ p. covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p Bottom) (λ ps. refl) (λ ps qs. refl) (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs))
+var-node-case f store ds wf ih a xs t at al xb ta b (Nominal d) bt bl es et rs =
+    es ∙ sym (var-false (λ p. covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p (Nominal d)) (λ ps. refl) (λ ps qs. refl) (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs))
+var-node-case f store ds wf ih a xs t at al xb ta b (TypeOf w) bt bl es et rs =
+    es ∙ sym (var-false (λ p. covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds p (TypeOf w)) (λ ps. refl) (λ ps qs. refl) (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs))
+
+pub var-is_sub : (f : ℕ) (store : List Node) (ds : List Decl) → WellFormed store → ((x y : ℕ) → fast_sub f store ds x y ≡ is_sub store ds x y)
+    → (a : ℕ) (xs : List ℕ) (t : ℕ) → get_elem? store a ≡ some (Vararg xs t) → (b : ℕ) (m : Node) → get_elem? store b ≡ some m
+    → var_node (λ x y. fast_sub f store ds x y) (λ k. empty (length store) store k) store ds a xs t b m ≡ is_sub store ds a b
+var-is_sub f store ds wf ih a xs t at b m bt =
+    let al : a < length store = some-lt store a (Vararg xs t) at in
+    let bl : b < length store = some-lt store b m bt in
+    let pa = wf a (Vararg xs t) at in
+    let xb : all_below xs a ≡ true = and-l (all_below xs a) (ltb t a) pa in
+    let ta : t < a = grind (and-r (all_below xs a) (ltb t a) pa) in
+    let es : any_by (λ k. empty (length store) store k) xs ≡ any_by (λ x. null (atoms (length store - 1) (bound store) store x)) xs =
+      any_by-ext (λ k. empty (length store) store k) (λ x. null (atoms (length store - 1) (bound store) store x)) a xs xb (λ x xl. empty-part store wf x (grind (xl, al))) in
+    let et : empty (length store) store t ≡ null (atoms (length store - 1) (bound store) store t) = empty-part store wf t (grind (ta, al)) in
+    let rs : (x y : ℕ) → x < a → y < b → fast_sub f store ds x y ≡ all_covered (λ p. cover (length store * suc (length store)) store ds p y) (atoms (length store - 1) (bound store) store x) =
+      λ x y xl yl. ih x y ∙ sym (part-sub-G store ds wf x y (grind (xl, al)) (grind (yl, bl))) in
+    var-node-case f store ds wf ih a xs t at al xb ta b m bt bl es et rs ∙ sym (var-base store ds a xs t at b m bt)
+
 -- One node of `a`.
 pub fast-node-is_sub : (f : ℕ) (store : List Node) (ds : List Decl) → WellFormed store → ((x y : ℕ) → fast_sub f store ds x y ≡ is_sub store ds x y)
     → (a : ℕ) (n : Node) → get_elem? store a ≡ some n → (b : ℕ)
@@ -464,7 +633,20 @@ fast-node-is_sub f store ds wf ih a (Tuple xs) at b =
 fast-node-is_sub f store ds wf ih a Any at b = refl
 fast-node-is_sub f store ds wf ih a Bottom at b = refl
 fast-node-is_sub f store ds wf ih a (Nominal d) at b = refl
-fast-node-is_sub f store ds wf ih a (Vararg xs t) at b = refl
+fast-node-is_sub f store ds wf ih a (Vararg xs t) at b =
+    elim (dec_opt (get_elem? store b)) [
+      inl s ↦
+        ap (λ o. elim o [ | some m ↦ var_node (λ x y. fast_sub f store ds x y) (λ k. empty (length store) store k) store ds a xs t b m | none ↦ any_by (λ k. empty (length store) store k) xs ]) s.1
+          ∙ var-is_sub f store ds wf ih a xs t at b s.0 s.1
+    | inr nn ↦
+        let al : a < length store = some-lt store a (Vararg xs t) at in
+        let pa = wf a (Vararg xs t) at in
+        ap (λ o. elim o [ | some m ↦ var_node (λ x y. fast_sub f store ds x y) (λ k. empty (length store) store k) store ds a xs t b m | none ↦ any_by (λ k. empty (length store) store k) xs ]) nn
+          ∙ any_by-ext (λ k. empty (length store) store k) (λ x. null (atoms (length store - 1) (bound store) store x)) a xs (and-l (all_below xs a) (ltb t a) pa) (λ x xl. empty-part store wf x (grind (xl, al)))
+          ∙ sym (var-false (λ p. cover (deep store) store ds p b) (λ ps. cover-none (deep store) store ds (atup ps) b nn)
+              (λ ps qs. cover-none (deep store) store ds (avar ps qs) b nn) (λ j. atoms (length store - 1) (bound store) store j) xs t (bound store - length xs))
+          ∙ sym (ap (λ l. all_covered (λ p. cover (deep store) store ds p b) l) (atoms-at store a (Vararg xs t) at))
+    ]
 fast-node-is_sub f store ds wf ih a (TypeOf u) at b = refl
 
 -- The faster decision is the decision, at every fuel, in a well-formed store.
