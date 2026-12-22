@@ -33,6 +33,7 @@ nodes are normal, type identity (`===`) is handle equality.
 | `Decl`, `builtin(i)`, `builtins()` | A nominal type's declaration (name, supertype, flags: abstract 1, primitive 2, mutable 4, isbits 8, and size), builtin `i`'s, and all of them in order (`specs.builtin`, `specs.builtins`). A program's own declarations will follow them. |
 | `nominal_le(decls, a, b)` | Whether `b` is `a` or one of its supertypes (`specs.nominal_le`: `reaches`, at most as many steps as declarations). |
 | `subtype::Atom`, `subtype::cover(f, store, decls, p, h)` | The decision's atoms in code (#560): `Nom`, `Any`, `Tup`, `Var` (a `Vararg`'s long piece), modelled as `specs/Atoms.antt`'s through `to_atoms`, with a proved `Clone`; and `cover`, whether type `h` covers atom `p` in at most `f` steps (`sa.cover`), with `cov_any`, `cov_each`, `cov_all` and `cov_each_then` (`proofs/Subtype.antt`). |
+| `subtype::atoms(f, bound, store, h)`, `subtype::product(lists)` | A type's atoms in code (`sa.atoms`; #560): unions concatenated, tuples' choices (`product`, `sa.cproduct`, which `lemmas/Atoms.antt`'s `product-c` ties to `sa.product`), and a `Vararg`'s split (`split`, `sa.var_atoms`). |
 | `intern(store, node)` | `node`'s handle, new if the store doesn't hold it (`specs.intern`), and a distinct store stays distinct (`specs.distinct`: no two nodes the same). |
 
 ## Specs
