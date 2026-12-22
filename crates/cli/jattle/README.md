@@ -33,7 +33,7 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
   read. `main` only reads the arguments, the working directory, and the file
   `cli::session::wanted_file` names (by its absolute path, as Julia opens it, #487), and which of
   that path's prefixes is `HOME` (`home_tags`, for the `~` form), and performs
-  the effects in order. That `main` does so is by reading it and by `tools/binary_check.py`, which runs
+  the effects in order. That `main` does so is by reading it and by `tools/python/binary_check.py`, which runs
   this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
   `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is

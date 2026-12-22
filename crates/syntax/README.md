@@ -73,20 +73,20 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `m.model src tokens result ≡ spec.parse_all depth src tokens`, given
   `m.total tokens ≤ length src`; each stream and parse function is proved equal to its namesake.
   `bazel build //crates/syntax` is the verdict.
-- **The spec against Julia:** [`tools/spec_parse.py`](../../tools/spec_parse.py) evaluates the spec
-  with AnTT (after [`tools/spec_check.sh`](../../tools/spec_check.sh)), on tokens from the proved
+- **The spec against Julia:** [`tools/python/spec_parse.py`](../../tools/python/spec_parse.py) evaluates the spec
+  with AnTT (after [`tools/shell/spec_check.sh`](../../tools/shell/spec_check.sh)), on tokens from the proved
   lexer, and compares trees and diagnostics (through `validate`) with Julia: on the parse corpus
   (`--corpus`), on texts, and on random texts (`--fuzz`).
-  [`tools/spec_tree.py`](../../tools/spec_tree.py) checks that Julia's own trees in the corpus are
+  [`tools/python/spec_tree.py`](../../tools/python/spec_tree.py) checks that Julia's own trees in the corpus are
   `well_formed` (312 of 312 at the split, #143). Both are run by hand, not by presubmit.
-- **Float literals and escapes against Julia:** [`tools/difftest.py`](../../tools/difftest.py) `syntax`
+- **Float literals and escapes against Julia:** [`tools/python/difftest.py`](../../tools/python/difftest.py) `syntax`
   runs `validate::float_check` through [`driver`](driver) on literals biased to the edges of
   Float64's and Float32's ranges, `escapes::unescape` on texts dense with escapes, and
   `messages::repr_char` and `repr_invalid` on good and bad characters, literal values
   (`literal::int_literal` and `scaled`, #273), and the whole pass
   (`validate`: lexed, parsed and validated) on texts dense with what it checks, and compares
   each answer with JuliaSyntax's
-  ([`tools/difftest/syntax.jl`](../../tools/difftest/syntax.jl)). Its regressions
+  ([`tools/julia/difftest/syntax.jl`](../../tools/julia/difftest/syntax.jl)). Its regressions
   (`tests/difftest/syntax/regressions.txt`) hold the ties and the two spec bugs it and a planted bug
   found (#272). Presubmit runs it when this crate or the difftest tools change.
 - **Conformance:** [`tests/conformance/parser/check`](../../tests/conformance/parser/check) matches
@@ -118,12 +118,12 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `Parse.antt` does (`Arrow as PArrow`, `Colon as PColon`, `Plus as PPlus`, `Comparison as
   PComparison`). In Rattle, qualify them (`Kind::Plus`, `Prec::Plus`).
 - **Compare kinds with `stream::same`,** by number: `Kind` has no `PartialEq`.
-- **Generated files are not edited by hand.** [`tools/classes.py`](../../tools/classes.py), under
+- **Generated files are not edited by hand.** [`tools/python/classes.py`](../../tools/python/classes.py), under
   the reference Julia, writes `specs/Classes.antt`, `src/classes.rt` and `lemmas/Classes.antt` from
   JuliaSyntax and from `Kind`, `Prec` and `Head`; rerun it when any of them changes. When `Kind` or
   `Head` changes, also rerun `matchers/names.py`; a new head may need a name in `spec_parse.py`'s
   `HEAD_NAMES`.
 - **The crate is over the size budget:** 13,400 lines against
-  [`tools/crate_size.py`](../../tools/crate_size.py)'s 10,000 (#143), and an edit reproves all of it,
+  [`tools/python/crate_size.py`](../../tools/python/crate_size.py)'s 10,000 (#143), and an edit reproves all of it,
   in about 39 s. While working, check one module with
   `bazel run //crates/syntax:syntax.dev -- --only PREFIX`.

@@ -10,7 +10,7 @@ generators can make. Its design is in [docs/design/testing.md](../../docs/design
 [`expect`](../expect)'s `verify_that!` and `note!`, so a failure says what was drawn, what was
 expected and what was found.
 
-**Not for** comparing with Julia: that is `tools/difftest.py`, which uses the same model in Python.
+**Not for** comparing with Julia: that is `tools/python/difftest.py`, which uses the same model in Python.
 
 ## Writing a property
 
@@ -111,7 +111,7 @@ nothing more is known.
   tests use `check`) checks with `assert_that!` that shrinking reaches the least failing case through
   each combinator: a list shrinks to its one least failing item, `edgy` finds its top edge and its least
   power of two, `pick`, `one_of` and pairs shrink to their least.
-- **Mutation testing:** `tools/mutants.py check`.
+- **Mutation testing:** `tools/python/mutants.py check`.
 
 ## Pitfalls
 

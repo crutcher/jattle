@@ -22,7 +22,7 @@ belongs to.
   - `||` and `&&` need `◌||◌` and `◌&&◌` imported. `×`, `→`, `⊥`, `¬` are built in, and importing
     `◌×◌` is an error.
   - `native.Nat` mixes styles: `mul_assoc`, but `mul-pos`, `pow-add`, `mul-div-mul_right`.
-  - Before proving a general lemma, search: `tools/lemmas.py`.
+  - Before proving a general lemma, search: `tools/python/lemmas.py`.
 - **Enum variants are bare in clauses:** `types.Below`, even when the type has a module prefix
   (`compare-Side`).
 - **A trait's ghost member shadows a namespace:** a member named `specs` hides `specs.*` in clauses.
@@ -175,7 +175,7 @@ belongs to.
 - **A planting script that backs files up by base name clobbers one with another**: `specs/Atoms.antt`
   and `lemmas/Atoms.antt` shared `Atoms.antt.pb`, and the spec was "restored" with the lemmas' text.
   Name each backup by its whole path, and compare each restored file with a copy taken first.
-- **Plant with `tools/plant.py` (#650)**, which guards against the four entries below. Its own
+- **Plant with `tools/python/plant.py` (#650)**, which guards against the four entries below. Its own
   pitfall: a check counts as catching the plant when it fails, so a check that greps for the failure
   (`… | grep -q "did NOT complete"`) inverts it; give the command whose failure is the catch.
 - **Never run two planting scripts at once, or plant while anything builds or commits.** Two runs
@@ -204,7 +204,7 @@ belongs to.
   size and its modification time to the second. Restoring a planted `tools/*.py` from a copy of the same
   size within the same second keeps the planted bytecode, and the tests fail on correct code (#515).
   After restoring, delete `tools/__pycache__`, or plant with a change of size.
-- **A background presubmit's "exit code 0" is its wrapper's.** Run as `tools/presubmit.sh > out;
+- **A background presubmit's "exit code 0" is its wrapper's.** Run as `tools/shell/presubmit.sh > out;
   echo "presubmit-exit $?" >> out`, the task reports the `echo`'s status. Read the `presubmit-exit`
   line, and gate the push on it (`grep -q 'presubmit-exit 0' out && git push …`): #680 was pushed
   and opened on a failed run.
@@ -245,7 +245,7 @@ belongs to.
 - **In Julia 1.14 a precedence lives on the token, not on the kind.** Most operators are one kind,
   `Operator`, and `is_prec_*` reads the token's numeric flags; a few kinds of their own are tested by
   kind, and `is_prec_colon(:)` is false. Ask 1.14 about a token of the operator's text
-  (`tools/classes.py`), not about a kind by name (#366).
+  (`tools/python/classes.py`), not about a kind by name (#366).
 - **Julia has no fuel, so a generated program that never ends hangs the oracle.** A loop's bound
   joined to a test by `&&` lost it to the test's `||` (`k1 <= 3 && a || true`), and a 20,000-case
   run spun for two and a half hours before anyone looked (#335). Parenthesize what a generator
@@ -256,7 +256,7 @@ belongs to.
   through flisp. Their messages differ ("repeated keyword argument name" against "keyword argument
   "x" repeated in call to …"), and so can their order (flisp reports a repeated keyword name before a
   short tuple that comes first; JuliaLowering reports the first in the source). The scopes oracle
-  (`tools/difftest/lower.jl`) uses JuliaLowering, which the project follows. Probe with a file name,
+  (`tools/julia/difftest/lower.jl`) uses JuliaLowering, which the project follows. Probe with a file name,
   and with a logger installed, as the oracle runs it: without one, a statement JuliaLowering can't
   lower (an `&x`, #405) falls back to flisp, with flisp's message and order. Probe through the
   oracle's own `scopes` function to be sure.
@@ -270,7 +270,7 @@ belongs to.
   and can be as deep as the store, so equality was cut short and answered wrongly on a raw store
   (#562). The difftest couldn't reach it: normalizing flattens the right side's path. Give such a
   restart enough fuel for the whole store (`deep store`), and test a store built to starve it.
-- **A tool that nothing runs decays.** `tools/spec_check.sh` broke twice over without a sign: a
+- **A tool that nothing runs decays.** `tools/shell/spec_check.sh` broke twice over without a sign: a
   struct with a model (which Rattle passes to an enum as a type parameter) made its type ordering
   fail, and lemmas that came to lean on Rattle's own library couldn't be checked by AnTT alone. The
   spec tools that need its project then failed with an unrelated message (#610). Give every tool a
@@ -285,12 +285,12 @@ belongs to.
   repository's override makes it 1.14.0-rc1 only inside it. Probes run from the scratch directory
   gave 1.13's messages (`function argument name not unique: "x" around FILE:1`, where 1.14 says
   `function argument name not unique`), and a layer was nearly built on them (#656). Run probes with
-  `tools/julia_probe.sh`, which runs the reference wherever it is called from and checks its version.
-- **One query word can bury a lemma.** `tools/lemmas.py replicate` lists many lemmas, and
+  `tools/shell/julia_probe.sh`, which runs the reference wherever it is called from and checks its version.
+- **One query word can bury a lemma.** `tools/python/lemmas.py replicate` lists many lemmas, and
   `head` cut `facts`' `replicate-snoc` off the list; a crate proved its eighth copy (#361). Query
   with the lemma's two words (`replicate snoc`), and read the whole list.
 - **A new constructor breaks every answer by branch over a default arm.** A `match` with `_ =>`
   gives a fact `in_default-X.is` whose alternatives are the constructors it covers; one more
   constructor adds an alternative, and each `elim` over it must split its last one (#653, #656).
-  `tools/split_default.py --name in_default-X --times N FILE` does it; run `.dev` first to see which
+  `tools/python/split_default.py --name in_default-X --times N FILE` does it; run `.dev` first to see which
   lists fail.

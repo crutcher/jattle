@@ -1,7 +1,7 @@
 # syntax_driver_unproved: syntax's checks, a line at a time
 
 Runs [`syntax`](..)'s checks on lines of standard input, for the differential test against
-JuliaSyntax ([`tools/difftest.py`](../../../tools/difftest.py) `syntax`). The checks are proved; this
+JuliaSyntax ([`tools/python/difftest.py`](../../../tools/python/difftest.py) `syntax`). The checks are proved; this
 driver is unproved because it only reads and writes, through
 [`driver_unproved`](../../../tests/driver)'s IO helpers.
 
@@ -46,15 +46,15 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
 ## How it is checked
 
 - **Unproved,** and not tested on its own: only through the differential test.
-- **The differential test:** `tools/difftest.py syntax` builds the driver, runs its regressions
+- **The differential test:** `tools/python/difftest.py syntax` builds the driver, runs its regressions
   ([`tests/difftest/syntax/regressions.txt`](../../../tests/difftest/syntax/regressions.txt)) and
   generated literals through it and through Julia's oracle
-  ([`tools/difftest/oracle.jl`](../../../tools/difftest/oracle.jl), with
-  [`tools/difftest/syntax.jl`](../../../tools/difftest/syntax.jl)), and reports each difference,
+  ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl), with
+  [`tools/julia/difftest/syntax.jl`](../../../tools/julia/difftest/syntax.jl)), and reports each difference,
   shrunk. The oracle reads a literal's kind from JuliaSyntax's raw lexer (`JuliaSyntax.Tokenize`):
   `JuliaSyntax.tokenize` validates too, and an overflowing literal then has an error kind.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
   `crates/syntax/` or `tools/difftest*` changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
-- **The operation tables:** `tools/difftest_test.py` checks that the operations this driver names
+- **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
   are those of `difftest.py` and of `syntax.jl`.

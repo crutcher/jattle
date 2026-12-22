@@ -109,14 +109,14 @@ Every function is total and proved. A `requires` is the only way an operation ca
 | `Ieee.antt` | IEEE's rounding in `nat`'s terms: `round-int` (IEEE's `round` of an integer is `rounded NearestEven`'s quotient), `round-int-small`, and the four cases of an integer's float pattern (`float-zero`, `float-small`, `float-large`, `float-over`); a ratio's: `ratio_cut` and `ratio_rounded` (what `round` computes for `num / den`), `round-ratio`, the bounds `ratio-top`, `ratio-low` and `ratio-over`, and its pattern (`float-ratio`, `float-ratio-over`) |
 
 General facts about `ℕ`, bits, lists and binary64 go to [`facts`](../facts), not here. Search before proving
-one: `tools/lemmas.py`.
+one: `tools/python/lemmas.py`.
 
 ## How it is checked
 
 - **Proofs:** every contract is proved, and the build checks each one.
-- **Mutation testing:** `tools/mutants.py nat --all`; the survivors that mean the same as the original
+- **Mutation testing:** `tools/python/mutants.py nat --all`; the survivors that mean the same as the original
   are listed, with why, in `tests/mutants/nat.txt`.
-- **Julia:** `tools/difftest.py nat` compares each operation with Julia's `BigInt` on naturals biased
+- **Julia:** `tools/python/difftest.py nat` compares each operation with Julia's `BigInt` on naturals biased
   to limb edges.
 - **Laws:** `crates/nat/laws` states them as `check` properties: subtraction undoes addition,
   multiplication distributes, division and remainder rebuild the number, roots, gcds, digits,

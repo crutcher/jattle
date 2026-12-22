@@ -1,7 +1,7 @@
 # types_driver_unproved: types built and printed, a line at a time
 
 Builds types from small programs with [`types`](..)' normal forms, and prints them, for the
-differential test against Julia ([`tools/difftest.py`](../../../tools/difftest.py) `types`, #561).
+differential test against Julia ([`tools/python/difftest.py`](../../../tools/python/difftest.py) `types`, #561).
 The normal forms (`normal::union_of`, `normal::tuple_of`) and the printing (`show::show_type`) are
 proved; this driver is unproved because it only reads and writes.
 
@@ -31,5 +31,5 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unprove
 
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
   `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, each proved to its spec.
-- **Against Julia:** `tools/difftest.py types` compares every answer with Julia's. A driver that
+- **Against Julia:** `tools/python/difftest.py types` compares every answer with Julia's. A driver that
   mapped `Real` to `Integer` made 181 of 1,000 cases differ.

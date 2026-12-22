@@ -5,7 +5,7 @@
 
 Run it when `Kind` (crates/lexer/src/token.rt) or `Head` (crates/syntax/src/tree.rt) changes. The
 `match`es are exhaustive, so a kind or head that is added or renamed fails the build until this runs
-again. Julia's names come from tests/conformance/lexer/julia_names.py and tools/spec_parse.py
+again. Julia's names come from tests/conformance/lexer/julia_names.py and tools/python/spec_parse.py
 (`HEAD_NAMES`), as the conformance tests and the spec checks read them.
 """
 import pathlib
@@ -14,7 +14,7 @@ import sys
 
 root = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / "tests/conformance/lexer"))
-sys.path.insert(0, str(root / "tools"))
+sys.path.insert(0, str(root / "tools" / "python"))
 from julia_names import julia_name, julia_precedence  # noqa: E402
 from spec_parse import HEAD_NAMES  # noqa: E402
 

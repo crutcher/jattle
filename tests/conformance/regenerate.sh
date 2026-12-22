@@ -44,7 +44,7 @@ for source in run/*.jl; do
 done
 
 # Programs that end in a syntax error (#533): all that `julia FILE` writes to stderr, its absolute path
-# written FILE (`tools/binary_check.py` puts the absolute path back, #487).
+# written FILE (`tools/python/binary_check.py` puts the absolute path back, #487).
 for source in syntax_errors/*.jl; do
   # Julia writes the path in full, and in a stack frame with `~` for the home directory.
   julia --startup-file=no "$source" 2>&1 > /dev/null | sed -e "s#$PWD/$source#FILE#g" -e "s#${PWD/#$HOME/\~}/$source#FILE#g" \

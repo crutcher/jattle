@@ -1,6 +1,6 @@
 # The proof stack
 
-SPEC.md's claims, layer by layer, each resting on its crates' ledgers (#369). `tools/proof_ledger.py`
+SPEC.md's claims, layer by layer, each resting on its crates' ledgers (#369). `tools/python/proof_ledger.py`
 prints each one's transitive status: the weakest of everything under it.
 
 | Id | Claim | Status | Rests on |

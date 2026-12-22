@@ -1,0 +1,53 @@
+"""Tests of tools/python/toolkit.py."""
+import pathlib
+import tempfile
+import unittest
+
+import toolkit
+
+
+class ToolkitTest(unittest.TestCase):
+    def test_root_holds_the_tools(self):
+        self.assertTrue((toolkit.ROOT / "tools" / "python" / "toolkit.py").is_file())
+
+    def test_reference_julia_is_a_version(self):
+        self.assertRegex(toolkit.reference_julia(), r"^\d+\.\d+\.\d+")
+
+    def test_rattle_enum(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "x.rt"
+            p.write_text("/// doc\npub enum Kind {\n    /// a\n    Alpha,\n    Beta(u32),\n    Gamma,\n}\n\npub enum Other {\n    X,\n}\n")
+            self.assertEqual(toolkit.rattle_enum(p, "Kind"), [("Alpha", ""), ("Beta", "(u32)"), ("Gamma", "")])
+            self.assertEqual(toolkit.rattle_variants(p, "Other"), ["X"])
+            with self.assertRaises(ValueError):
+                toolkit.rattle_enum(p, "Missing")
+
+    def test_spec_project_follows_the_environment(self):
+        import os
+        old = os.environ.get("SPEC_PROJECT")
+        os.environ["SPEC_PROJECT"] = "/tmp/somewhere"
+        try:
+            self.assertEqual(str(toolkit.spec_project()), "/tmp/somewhere")
+        finally:
+            if old is None:
+                del os.environ["SPEC_PROJECT"]
+            else:
+                os.environ["SPEC_PROJECT"] = old
+
+    def test_require_stops_without_the_reference(self):
+        with self.assertRaises(SystemExit):
+            toolkit.require_reference_julia("/nonexistent/julia")
+
+    def test_no_julia_is_none(self):
+        self.assertIsNone(toolkit.julia_version("/nonexistent/julia"))
+        self.assertFalse(toolkit.have_reference_julia("/nonexistent/julia"))
+
+    def test_first_difference(self):
+        self.assertIsNone(toolkit.first_difference([1, 2], [1, 2]))
+        self.assertEqual(toolkit.first_difference([1, 2, 3], [1, 5, 3]), (1, 2, 5))
+        self.assertEqual(toolkit.first_difference([1], [1, 4]), (1, None, 4))
+        self.assertEqual(toolkit.first_difference("ab", "a"), (1, "b", None))
+
+
+if __name__ == "__main__":
+    unittest.main()

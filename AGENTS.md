@@ -29,7 +29,7 @@ cycle here, grouped by where they bite. Add one when it costs you a cycle.
 
 ## Before writing a utility
 
-Look in [the index of foundation libraries](docs/LIBRARIES.md) first. Before proving a general lemma, search for it with `tools/lemmas.py` (by the symbols it states, such as `tools/lemmas.py take ++ get_or`). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet the standard on that page: docs written for agents, grouped by meaning, and tested beyond their proofs.
+Look in [the index of foundation libraries](docs/LIBRARIES.md) first. Before proving a general lemma, search for it with `tools/python/lemmas.py` (by the symbols it states, such as `tools/python/lemmas.py take ++ get_or`). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet the standard on that page: docs written for agents, grouped by meaning, and tested beyond their proofs.
 
 ## Layout
 
@@ -48,18 +48,18 @@ checks; a foundation library meets [docs/LIBRARIES.md](docs/LIBRARIES.md)'s stan
 
 An edit reruns its crate's whole theorem check, so keep each crate small enough that an edit's proof
 comes back while you wait: split a crate when an edit's reproof passes about 30 seconds
-(`tools/crate_size.py --time CRATE`). Time follows the proofs' difficulty more than their length, but
+(`tools/python/crate_size.py --time CRATE`). Time follows the proofs' difficulty more than their length, but
 lines are the cheap proxy: presubmit warns past 10,000 lines of code, specs and proofs (#143).
 
 ## The loop
 
 1. Write the spec function in `specs/`, then the code and its contract.
 2. Run and test before proving, with a `proved = False` target beside the proved one. Its name must
-   end in `_unproved`: `tools/presubmit.sh` refuses any other target that skips proofs.
+   end in `_unproved`: `tools/shell/presubmit.sh` refuses any other target that skips proofs.
 3. `bazel run //crates/NAME:NAME.dev` rechecks what changed and prints open goals. Give each loop
    its invariant first.
 4. `bazel build //crates/NAME` is the verdict. `bazel test //...` runs the tests.
-5. Plant a bug for each claim and see the build refuse it (`tools/plant.py`).
+5. Plant a bug for each claim and see the build refuse it (`tools/python/plant.py`).
 
 ## Rules
 
@@ -87,17 +87,17 @@ GitHub issues are the plan. Each milestone has an epic issue with a task list, a
 issue.
 
 - The schedule order is the GitHub project "Jattle schedule", apart from the "blocked by" links:
-  take the next item from `tools/schedule.py list`, and add each new issue with `tools/schedule.py add N`.
+  take the next item from `tools/python/schedule.py list`, and add each new issue with `tools/python/schedule.py add N`.
 - Pick up an issue by labelling it `status:in-progress`. Use `status:blocked` with a comment that
   names what it waits for.
 - Work that turns up along the way becomes a new issue under the right milestone, linked from its
   epic. Don't keep plans in files.
 - A milestone is delivered as one stack of small pull requests (`gh stack`), each of which builds
   and proves on its own and closes its issue.
-- `tools/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
-  (#6). `tools/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.
+- `tools/shell/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
+  (#6). `tools/shell/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.
 - In a stack, the full check runs on the top layer only, since it is slow. Between layers,
-  `tools/presubmit.sh --smoke BASE` (BASE being the layer below) builds and tests what depends on
+  `tools/shell/presubmit.sh --smoke BASE` (BASE being the layer below) builds and tests what depends on
   the change, and runs the quick checks. The stack merges once its top layer has passed, and the hook
   lets through any commit that the passed one stands on.
 - A later milestone's epic is split into task issues when its turn comes.

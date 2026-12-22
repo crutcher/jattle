@@ -68,9 +68,9 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
 - **Proofs:** the crate is `#![total]`, and every function is proved to return what the spec
   returns; `tokenize` is proved equal to `lex`. Losslessness is proved of the spec (`lex-total`),
   so it holds of `tokenize`. `bazel build //crates/lexer` is the verdict; an edit reproves in about
-  8 s (`tools/crate_size.py --time lexer`).
-- **The spec against Julia:** [`tools/spec_lex.py`](../../tools/spec_lex.py) evaluates `lex` with
-  AnTT (after [`tools/spec_check.sh`](../../tools/spec_check.sh)) and compares it with Julia's
+  8 s (`tools/python/crate_size.py --time lexer`).
+- **The spec against Julia:** [`tools/python/spec_lex.py`](../../tools/python/spec_lex.py) evaluates `lex` with
+  AnTT (after [`tools/shell/spec_check.sh`](../../tools/shell/spec_check.sh)) and compares it with Julia's
   lexer, on files or on random texts (`--fuzz`), and `--utf8` compares decoding. `--binary` runs the
   compiled lexer instead, which is faster for long fuzzing runs. These are run by hand, not by
   presubmit.
@@ -85,13 +85,13 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
 ## Pitfalls
 
 - **Generated files are not edited by hand.** Rerun the generator instead:
-  - [`tools/kinds.py`](../../tools/kinds.py), after changing `enum Kind` in `src/token.rt` or a
+  - [`tools/python/kinds.py`](../../tools/python/kinds.py), after changing `enum Kind` in `src/token.rt` or a
     test on kinds in `specs/Lex.antt` (it reads their clauses, such as `after_value`'s): writes
     `src/kinds.rt`, `specs/Kinds.antt`, `lemmas/Kinds.antt` and `proofs/Kinds.antt`. Then rerun
-    `crates/syntax/matchers/names.py`, and `tools/classes.py` for the parser.
-  - [`tools/unicode_tables.jl`](../../tools/unicode_tables.jl), under the reference Julia only: writes
+    `crates/syntax/matchers/names.py`, and `tools/python/classes.py` for the parser.
+  - [`tools/julia/unicode_tables.jl`](../../tools/julia/unicode_tables.jl), under the reference Julia only: writes
     `src/unicode.rt`, `specs/Unicode.antt` and `proofs/UnicodeTables.antt`.
-  - [`tools/answer_unfolded.py`](../../tools/answer_unfolded.py) `MODULE FILE`, after a module's
+  - [`tools/python/answer_unfolded.py`](../../tools/python/answer_unfolded.py) `MODULE FILE`, after a module's
     code changes: writes `proofs/LexerUnfolded.antt`, `LiteralsUnfolded.antt` and
     `OpsUnfolded.antt`.
 - **`Kind` has no `PartialEq`.** Compare kinds by `kinds::code` and `kinds::point`, as

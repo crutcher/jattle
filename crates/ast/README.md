@@ -66,7 +66,7 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   came from. A short-form definition `f(x) = body` (#656, `is_short_fn`: `function` with the short-form
   flag) is `=`, its body in a block unless it is one, as `node_to_expr` makes it. `lower`'s test
   `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
-- **The differential test:** [`tools/difftest.py`](../../tools/difftest.py) `ast` runs
+- **The differential test:** [`tools/python/difftest.py`](../../tools/python/difftest.py) `ast` runs
   [`driver`](driver) on programs (`astprog`): a quarter function definitions (`defprog`, #656: long and
   short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`), and the rest
   `m5prog`: half M4's (`m4expr`: numbers with and without signs,

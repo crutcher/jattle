@@ -1,0 +1,276 @@
+"""Tests of tools/python/schedule.py against a project kept in memory, without the network.
+
+    python3 -m unittest discover -s tools/python -p '*_test.py'
+"""
+
+import contextlib
+import io
+import re
+import unittest
+
+import schedule
+
+
+class FakeProject:
+    """Answers schedule.py's GraphQL calls from a list of items in their manual order."""
+
+    def __init__(self, rows, iterations=3, refuse_new_iterations=False):
+        # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration})
+        self.items = []
+        for n, r, s, *more in rows:
+            more = more[0] if more else {}
+            self.items.append({"id": f"I{n}", "number": n, "rank": r, "state": s,
+                               "milestone": more.get("milestone"), "epic": more.get("epic", False),
+                               "blockers": more.get("blockers", []), "iteration": more.get("iteration")})
+        self.iterations = [{"id": f"it{k}", "title": f"Iteration {k}", "startDate": f"2027-01-{7 * k:02d}",
+                            "duration": 14} for k in range(1, iterations + 1)]
+        self.refuse = refuse_new_iterations
+        self.writes = 0
+
+    def config(self):
+        return {"duration": 14, "iterations": self.iterations, "completedIterations": []}
+
+    def __call__(self, query, **v):
+        if "projectsV2" in query:
+            return {"user": {"projectsV2": {"nodes": [
+                {"id": "P", "title": "Another project", "fields": {"nodes": []}},
+                {"id": "P1", "title": schedule.TITLE, "fields": {"nodes": [
+                    {"id": "F1", "name": schedule.RANK},
+                    {"id": "F2", "name": schedule.ITERATION, "configuration": self.config()}, {}]}}]}}}
+        if "items(first" in query:
+            by_number = {i["number"]: i for i in self.items}
+            by_id = {it["id"]: it for it in self.iterations}
+
+            def iteration(i):
+                it = by_id.get(i["iteration"])
+                return {"title": it["title"], "iterationId": it["id"], "startDate": it["startDate"]} if it else {}
+
+            return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+                {"id": i["id"], "rank": None if i["rank"] is None else {"number": float(i["rank"])},
+                 "iteration": iteration(i),
+                 "content": {"number": i["number"], "title": f"Issue {i['number']}", "state": i["state"],
+                             "url": f"u/{i['number']}",
+                             "milestone": {"title": i["milestone"]} if i["milestone"] else None,
+                             "labels": {"nodes": [{"name": "epic"}] if i["epic"] else [{"name": "bug"}]},
+                             "blockedBy": {"nodes": [
+                                 {"number": b, "state": by_number[b]["state"] if b in by_number else "OPEN",
+                                  "repository": {"nameWithOwner": f"{schedule.OWNER}/{schedule.REPO}"}}
+                                 for b in i["blockers"]]}}} for i in self.items]}}}
+        if "repository(" in query:
+            return {"repository": {"issue": {"id": f"C{v['n']}"}}}
+        self.writes += 1
+        if "addProjectV2ItemById" in query:
+            n = int(v["c"][1:])
+            self.items.append({"id": f"I{n}", "number": n, "rank": None, "state": "OPEN", "milestone": None,
+                               "epic": False, "blockers": [], "iteration": None})
+            return {"addProjectV2ItemById": {"item": {"id": f"I{n}"}}}
+        if "updateProjectV2ItemPosition" in query:
+            item = next(i for i in self.items if i["id"] == v["i"])
+            self.items.remove(item)
+            at = 0 if "a" not in v else self.items.index(next(i for i in self.items if i["id"] == v["a"])) + 1
+            self.items.insert(at, item)
+            return {}
+        if "updateProjectV2ItemFieldValue" in query:
+            item = next(i for i in self.items if i["id"] == v["i"])
+            if v["f"] == "F1":
+                item["rank"] = v["v"]
+            else:
+                assert v["f"] == "F2" and any(it["id"] == v["v"] for it in self.iterations), v
+                item["iteration"] = v["v"]
+            return {}
+        if "updateProjectV2Field(" in query:
+            assert v["f"] == "F2"
+            if self.refuse:
+                raise SystemExit("refused")
+            # GitHub replaces the whole configuration: an iteration sent without its id gets a new one.
+            given = re.findall(r'\{(?:id: "([^"]*)", )?title: "([^"]*)", startDate: "([^"]*)", duration: (\d+)\}', query)
+            fresh = iter(range(100, 200))
+            self.iterations = [{"id": i or f"it{next(fresh)}", "title": t, "startDate": d, "duration": int(n)}
+                               for i, t, d, n in given]
+            return {"updateProjectV2Field": {"projectV2Field": {"configuration": self.config()}}}
+        raise AssertionError(query)
+
+    def order(self):
+        return [(i["number"], i["rank"]) for i in self.items if i["state"] == "OPEN"]
+
+    def placed(self):
+        """Each open issue's iteration, by title."""
+        titles = {it["id"]: it["title"] for it in self.iterations}
+        return {i["number"]: titles.get(i["iteration"]) for i in self.items if i["state"] == "OPEN"}
+
+
+class ScheduleTest(unittest.TestCase):
+    def setUp(self):
+        self.saved = schedule.graphql
+
+    def tearDown(self):
+        schedule.graphql = self.saved
+
+    def use(self, rows, **options):
+        schedule.graphql = fake = FakeProject(rows, **options)
+        return fake, schedule.project()
+
+    def test_resequence_keeps_a_rising_run_and_fills_between(self):
+        self.assertEqual(schedule.resequence([10, 20, 30]), {})
+        self.assertEqual(schedule.resequence([10, None, 20]), {1: 15})
+        self.assertEqual(schedule.resequence([10, 20, None, None]), {2: 30, 3: 40})
+        # One item dragged up: only it changes.
+        self.assertEqual(schedule.resequence([10, 40, 20, 30]), {1: 15})
+        self.assertEqual(schedule.resequence([40, 10, 20, 30]), {0: 5})
+        # Equal ranks aren't an order: one of them moves.
+        ranks = [10, 10, 20]
+        for k, r in schedule.resequence(ranks).items():
+            ranks[k] = r
+        self.assertEqual(ranks, sorted(set(ranks)))
+        # No room between 10 and 11: everything is renumbered.
+        self.assertEqual(schedule.resequence([10, None, 11]), {1: 20, 2: 30})
+
+    def test_list_reads_the_dragged_order_and_skips_closed_issues(self):
+        fake, proj = self.use([(5, 10, "OPEN"), (9, 20, "CLOSED"), (7, 30, "OPEN", {"iteration": "it1"}),
+                               (3, None, "OPEN")])
+        rows = schedule.scheduled(proj)
+        self.assertEqual([(r["place"], r["number"], r["rank"]) for r in rows], [(1, 5, 10), (2, 7, 30), (3, 3, None)])
+        self.assertEqual(rows[1]["iteration"], "Iteration 1")
+
+    def test_move_after_takes_the_gap_and_changes_nothing_else(self):
+        fake, proj = self.use([(5, 10, "OPEN"), (6, 20, "OPEN"), (7, 30, "OPEN"), (8, 40, "OPEN")])
+        schedule.move(proj, 8, 5)
+        self.assertEqual(fake.order(), [(5, 10), (8, 15), (6, 20), (7, 30)])
+        schedule.move(proj, 7, None)
+        self.assertEqual(fake.order()[0], (7, 5))
+
+    def test_a_moved_issue_takes_the_new_rank_not_its_neighbour(self):
+        fake, proj = self.use([(5, 10, "OPEN"), (6, 20, "OPEN"), (7, 30, "OPEN")])
+        schedule.move(proj, 5, 6)
+        self.assertEqual(fake.order(), [(6, 20), (5, 25), (7, 30)])
+
+    def test_add_puts_a_new_issue_last(self):
+        fake, proj = self.use([(5, 10, "OPEN"), (6, 20, "OPEN")])
+        schedule.add(proj, 12)
+        self.assertEqual(fake.order(), [(5, 10), (6, 20), (12, 30)])
+        writes, said = fake.writes, io.StringIO()
+        with contextlib.redirect_stdout(said):
+            schedule.add(proj, 12)
+        self.assertEqual(fake.writes, writes)
+        self.assertIn("already", said.getvalue())
+
+    def test_sync_follows_a_drag_in_the_project(self):
+        fake, proj = self.use([(5, 10, "OPEN"), (7, 30, "OPEN"), (6, 20, "OPEN"), (8, 40, "OPEN")])
+        self.assertEqual(schedule.sync(proj)[0], {7: 15})
+        self.assertEqual(schedule.sync(proj)[0], {})
+
+    # ---- Iterations, derived from the order
+
+    def sync(self, rows, per, **options):
+        """Syncs a project of `rows` with `per` tasks an iteration; returns the fake, its iterations
+        by issue, the conflicts and the overflow."""
+        fake, proj = self.use(rows, **options)
+        _, _, clashes, overflow = schedule.sync(proj, per=per)
+        return fake, fake.placed(), clashes, overflow
+
+    def test_tasks_fill_each_iteration_up_to_its_capacity_in_order(self):
+        rows = [(n, 10 * n, "OPEN") for n in range(1, 8)]
+        fake, placed, clashes, _ = self.sync(rows, per=3)
+        self.assertEqual(placed, {1: "Iteration 1", 2: "Iteration 1", 3: "Iteration 1", 4: "Iteration 2",
+                                  5: "Iteration 2", 6: "Iteration 2", 7: "Iteration 3"})
+        self.assertEqual(clashes, [])
+        # A closed issue takes no room.
+        _, placed, _, _ = self.sync([(1, 10, "OPEN"), (2, 20, "CLOSED"), (3, 30, "OPEN")], per=2)
+        self.assertEqual(placed, {1: "Iteration 1", 3: "Iteration 1"})
+
+    def test_a_blocker_pushes_an_issue_past_its_iteration(self):
+        rows = [(1, 10, "OPEN"), (2, 20, "OPEN", {"blockers": [1]}), (3, 30, "OPEN", {"blockers": [2]}),
+                (4, 40, "OPEN")]
+        _, placed, clashes, _ = self.sync(rows, per=8)
+        self.assertEqual(placed, {1: "Iteration 1", 2: "Iteration 2", 3: "Iteration 3", 4: "Iteration 1"})
+        self.assertEqual(clashes, [])
+        # A full iteration pushes it further.
+        rows = [(1, 10, "OPEN"), (5, 15, "OPEN"), (6, 16, "OPEN"), (2, 20, "OPEN", {"blockers": [1]})]
+        _, placed, _, _ = self.sync(rows, per=2)
+        self.assertEqual(placed[2], "Iteration 2")
+        self.assertEqual(placed[6], "Iteration 2")
+
+    def test_a_blocker_that_is_closed_or_outside_the_project_is_ignored(self):
+        rows = [(1, 10, "CLOSED"), (2, 20, "OPEN", {"blockers": [1, 99]})]
+        _, placed, clashes, _ = self.sync(rows, per=8)
+        self.assertEqual(placed, {2: "Iteration 1"})
+        self.assertEqual(clashes, [])
+
+    def test_an_issue_ranked_above_its_blocker_is_placed_before_it_and_named(self):
+        rows = [(2, 10, "OPEN", {"blockers": [1]}), (3, 20, "OPEN"), (1, 30, "OPEN")]
+        _, placed, clashes, _ = self.sync(rows, per=2)
+        self.assertEqual(placed, {2: "Iteration 1", 3: "Iteration 1", 1: "Iteration 2"})
+        self.assertEqual(clashes, [(2, 1)])
+
+    def test_an_epic_follows_its_milestones_last_task_and_takes_no_room(self):
+        m, n = {"milestone": "M1"}, {"milestone": "M2"}
+        rows = [(10, 10, "OPEN", {"milestone": "M1", "epic": True, "blockers": [1, 2, 3]}),
+                (1, 20, "OPEN", m), (2, 30, "OPEN", m), (4, 40, "OPEN", n), (3, 50, "OPEN", m),
+                # M2's epic goes with its task, #4, into its blocker's iteration.
+                (20, 60, "OPEN", {"milestone": "M2", "epic": True, "blockers": [10]}),
+                # An epic with no open task in its milestone (or with no milestone): the iteration
+                # after its blockers, epics among them.
+                (30, 70, "OPEN", {"milestone": "M3", "epic": True, "blockers": [3]}),
+                (40, 80, "OPEN", {"epic": True, "blockers": [30]}),
+                (50, 90, "OPEN", {"milestone": "M5", "epic": True})]
+        _, placed, clashes, _ = self.sync(rows, per=2)
+        self.assertEqual(placed, {10: "Iteration 2", 1: "Iteration 1", 2: "Iteration 1", 4: "Iteration 2",
+                                  3: "Iteration 2", 20: "Iteration 2", 30: "Iteration 3", 40: "Iteration 4",
+                                  50: "Iteration 1"})
+        # An epic sharing its blocker's iteration isn't before it; a task sharing one is.
+        self.assertEqual(clashes, [])
+        self.assertEqual(schedule.conflicts(
+            [{"number": 1, "epic": False, "blockers": []}, {"number": 2, "epic": False, "blockers": [1]}],
+            {1: 0, 2: 0}), [(2, 1)])
+
+    def test_an_epic_blocking_a_task_holds_it_after_its_milestones_tasks(self):
+        rows = [(1, 10, "OPEN", {"milestone": "M1"}), (10, 20, "OPEN", {"milestone": "M1", "epic": True}),
+                (2, 30, "OPEN", {"milestone": "M2", "blockers": [10]})]
+        _, placed, _, _ = self.sync(rows, per=8)
+        self.assertEqual(placed, {1: "Iteration 1", 10: "Iteration 1", 2: "Iteration 2"})
+
+    def test_more_iterations_are_added_keeping_the_old_ones(self):
+        fake, proj = self.use([(n, 10 * n, "OPEN", {"iteration": "it2"}) for n in range(1, 6)], iterations=2)
+        _, _, _, overflow = schedule.sync(proj, per=1)
+        self.assertEqual(overflow, [])
+        self.assertEqual([(it["title"], it["startDate"]) for it in fake.iterations],
+                         [("Iteration 1", "2027-01-07"), ("Iteration 2", "2027-01-14"), ("Iteration 3", "2027-01-28"),
+                          ("Iteration 4", "2027-02-11"), ("Iteration 5", "2027-02-25")])
+        # The old iterations keep their ids, so the issues in them keep their places.
+        self.assertEqual([it["id"] for it in fake.iterations[:2]], ["it1", "it2"])
+        self.assertEqual(fake.placed(), {n: f"Iteration {n}" for n in range(1, 6)})
+        # #2 was already in Iteration 2: only the other four are written, besides the field.
+        self.assertEqual(fake.writes, 1 + 4)
+
+    def test_when_github_refuses_more_iterations_the_overflow_goes_in_the_last(self):
+        rows = [(n, 10 * n, "OPEN") for n in range(1, 6)]
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            fake, placed, _, overflow = self.sync(rows, per=2, iterations=2, refuse_new_iterations=True)
+        self.assertIn("couldn't add iterations", said.getvalue())
+        self.assertEqual(len(fake.iterations), 2)
+        self.assertEqual(overflow, [5])
+        self.assertEqual(placed, {1: "Iteration 1", 2: "Iteration 1", 3: "Iteration 2", 4: "Iteration 2",
+                                  5: "Iteration 2"})
+
+    def test_sync_writes_an_iteration_only_when_it_changes(self):
+        rows = [(n, 10 * n, "OPEN") for n in range(1, 6)]
+        fake, proj = self.use(rows)
+        _, changed, _, _ = schedule.sync(proj, per=2)
+        self.assertEqual(len(changed), 5)
+        writes = fake.writes
+        self.assertEqual(schedule.sync(proj, per=2)[1], {})
+        self.assertEqual(fake.writes, writes)
+        # A drag moves only the issues whose iteration it changes.
+        schedule.move(proj, 5, None, per=2)
+        self.assertEqual(fake.placed(), {5: "Iteration 1", 1: "Iteration 1", 2: "Iteration 2", 3: "Iteration 2",
+                                         4: "Iteration 3"})
+
+    def test_next_iterations_continue_the_titles_and_dates(self):
+        its = [{"title": "Sprint 9", "start": "2026-12-28", "duration": 7}]
+        self.assertEqual(schedule.next_iterations(its, 2),
+                         [{"title": "Sprint 10", "start": "2027-01-04", "duration": 7},
+                          {"title": "Sprint 11", "start": "2027-01-11", "duration": 7}])
+
+
+if __name__ == "__main__":
+    unittest.main()

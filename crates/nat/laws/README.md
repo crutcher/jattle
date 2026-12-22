@@ -10,7 +10,7 @@ as a test dependency of `nat` it would be a build cycle ([PITFALLS](../../../doc
 ## What it checks
 
 `Nat`'s operations, on numbers that `nat_testing::nats()` draws: a few limbs, now and then many,
-each limb an edge value about half the time (the same mix as `tools/difftest.py`'s `gen_nat`).
+each limb an edge value about half the time (the same mix as `tools/python/difftest.py`'s `gen_nat`).
 Shifts and bit indices come from `shifts()` (at most 400).
 
 - **Arithmetic:** `(a + b) - b == a`; `*` distributes over `+` and commutes; `mul_small_add` is
@@ -42,7 +42,7 @@ failed with both sides.
 ## How it is checked
 
 - **Tests only.** The properties are `#[cfg(test)]` code; the crate has no specs of its own.
-- **Mutation testing:** `tools/mutants.py nat` runs every test under `crates/nat`, these laws
+- **Mutation testing:** `tools/python/mutants.py nat` runs every test under `crates/nat`, these laws
   included, against each mutant of `nat`.
-- **Julia:** `tools/difftest.py nat` compares the same operations with Julia's `BigInt`, on the same
+- **Julia:** `tools/python/difftest.py nat` compares the same operations with Julia's `BigInt`, on the same
   distribution of numbers.

@@ -29,7 +29,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 
 | Need | Look in |
 |---|---|
-| A lemma about ℕ, bits, lists, ratios or binary64 | `tools/lemmas.py WORDS` (or `--name`), then `crates/facts` |
+| A lemma about ℕ, bits, lists, ratios or binary64 | `tools/python/lemmas.py WORDS` (or `--name`), then `crates/facts` |
 | Widths, IEEE rounding of integers | `crates/nat/lemmas` (`Widths`, `Ieee`) |
 | Numbers of any size | `crates/nat`, `crates/bigint` (READMEs list each contract) |
 | Showing a value in a failure | `crates/show` (`Show`, `Text`) |
@@ -39,9 +39,9 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/testfiles` (`lines`, `words`, `blocks`, `find`) |
 | A corpus checked against Julia | `crates/corpus` (`run`, a `Checker`, known differences) |
 | Every library | `docs/LIBRARIES.md`; every tool, `tools/README.md` |
-| Julia's behaviour, for a probe | `tools/julia_probe.sh` (the reference Julia, from anywhere) |
-| A type gained a constructor, and answers by branch broke | `tools/split_default.py` |
-| What a new crate needs (README sections, checks) | `docs/CRATES.md`, checked by `tools/crate_docs.py` |
+| Julia's behaviour, for a probe | `tools/shell/julia_probe.sh` (the reference Julia, from anywhere) |
+| A type gained a constructor, and answers by branch broke | `tools/python/split_default.py` |
+| What a new crate needs (README sections, checks) | `docs/CRATES.md`, checked by `tools/python/crate_docs.py` |
 
 A utility that existed but wasn't found is a defect: file it with the `findability` label.
 
@@ -49,22 +49,22 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 
 1. Spec in `specs/`, then code and contract. `bazel run //crates/NAME:NAME.dev` (add `-- --only
    PREFIX`) after each edit, filtered: `| sed 's/\x1b\[[0-9;]*m//g' | grep -E '^error|^    goal'`.
-2. When the output asks for imports ("add `from M use x`"), run `tools/fix_imports.py //crates/NAME:NAME`
+2. When the output asks for imports ("add `from M use x`"), run `tools/python/fix_imports.py //crates/NAME:NAME`
    (`--only PREFIX` too): it adds every one the errors name, and reruns until none is left.
 3. To learn a record's fields or a loop's name, give `record { zzz = ⊤; }`: the error lists them.
 4. `bazel build //crates/NAME` is the verdict. Grep its output for `did NOT complete`.
 5. **Plant bugs:** for each claim, change the code (an off-by-one, a flipped sign, a dropped check)
-   and see the build refuse it, with `tools/plant.py` (inline: `--file F --old A --new B -- bazel build
+   and see the build refuse it, with `tools/python/plant.py` (inline: `--file F --old A --new B -- bazel build
    //crates/NAME`; several, from a JSON file). It locks out a second run, restores each file from a
    copy and checks it, on a signal too. **Never** `git checkout FILE` to undo a plant: it throws away
    uncommitted work.
 6. **When a proof passes on the first try, plant a false conclusion** in it. A file left out of the
    build passes silently.
-7. Compare with Julia where there is a driver: `tools/difftest.py CRATE --fuzz 20000 --seed N
+7. Compare with Julia where there is a driver: `tools/python/difftest.py CRATE --fuzz 20000 --seed N
    --no-build`, and hand-picked edges through the driver and `julia -e`.
 8. A law in the crate's `laws` package: `check` and `expect`, with `note!` and `verify_that!`. Break
    it once to see it fail readably.
-9. Mutation runs: `tools/mutants.py CRATE --all`; list equivalent survivors, with why, in
+9. Mutation runs: `tools/python/mutants.py CRATE --all`; list equivalent survivors, with why, in
    `tests/mutants/CRATE.txt`.
 
 ## Proof patterns that work here
@@ -99,9 +99,9 @@ The whole cycle, with every per-event and periodic duty, is [docs/META_CYCLE.md]
   with the `decision` label. Before each new cycle, check those issues for the maintainer's answers
   (`gh issue list --label decision --json number,comments`), and act on any answer at once.
 - More than one step: a stack (`gh stack init`, `submit --auto --open`, `merge TOP --squash --yes`).
-  Smoke-check the layers below (`tools/presubmit.sh --smoke origin/main`) and run full
-  `tools/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
-- Before committing, `tools/presubmit.sh --static` (about ten seconds): the READMEs' baseline, ledgers,
+  Smoke-check the layers below (`tools/shell/presubmit.sh --smoke origin/main`) and run full
+  `tools/shell/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
+- Before committing, `tools/shell/presubmit.sh --static` (about ten seconds): the READMEs' baseline, ledgers,
   tools' tests, spec tools, ADR cases and generated files. Twelve full presubmits failed late on
   rules like these.
 - Commit messages and PR bodies say what changed and how it was checked.

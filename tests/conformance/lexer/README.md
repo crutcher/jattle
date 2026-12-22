@@ -2,14 +2,14 @@
 
 Runs the proved lexer ([`lexer::lexer::tokenize`](../../../crates/lexer)) on standard input and writes
 its tokens. The spec tools use it in place of evaluating the lexer's spec with `antt`:
-[`tools/spec_lex.py --binary`](../../../tools/spec_lex.py) for large fuzzing runs against Julia's
-lexer, and [`tools/spec_parse.py`](../../../tools/spec_parse.py) for the tokens it parses. The
+[`tools/python/spec_lex.py --binary`](../../../tools/python/spec_lex.py) for large fuzzing runs against Julia's
+lexer, and [`tools/python/spec_parse.py`](../../../tools/python/spec_parse.py) for the tokens it parses. The
 lexer is proved to give what its spec gives; this driver is unproved because it only reads and
 writes, with its own copy of the drivers' IO loop and decimal writer. #140 would have it use
 [`driver_unproved`](../../driver) and then one proved `write_all`.
 
 The package also holds [`julia_names.py`](julia_names.py), Julia's name for each of Jattle's token
-kinds, which `spec_lex.py`, `spec_parse.py`, `tools/classes.py` and
+kinds, which `spec_lex.py`, `spec_parse.py`, `tools/python/classes.py` and
 `crates/syntax/matchers/names.py` import. [`check/`](check) is the lexer's conformance test on the
 corpus, a crate of its own.
 
