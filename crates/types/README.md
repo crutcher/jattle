@@ -48,6 +48,10 @@ nodes are normal, type identity (`===`) is handle equality.
   not concrete; unions sort it with `Type{…}`, by its parameter. Membership compares with `teq`
   (Julia's `==`), not `===`; the two differ only for a type stored twice unnormalized.
   `type_of::egal_of` makes it, `TypeofBottom` for `Union{}` as Julia does.
+- **What a value's type means** (#658, `lemmas/Typeof.antt`'s `typeof-member`): a value of `base`,
+  read as a value of `specs/Sets.antt` (`Typeof.as_set`), is a member of the type `typeof_v` gives it,
+  in the store that gives, which grows the old one and stays well formed. Its type values' handles
+  are in the store, and the equality of types reflexive on them (`handles_ok`, `ok_in`).
 - **Specificity** (#638, M7; `specs/Specific.antt`, `src/specific.rt`): `more_specific`, Julia
   1.14's `jl_type_morespecific` rule by rule, on terms (Julia's unions nest to the right, and the
   rules recurse through the nesting). It isn't transitive, as Julia's isn't. The code is proved equal
