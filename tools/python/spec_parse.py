@@ -238,7 +238,7 @@ def fuzz_text(rng):
 CLOSERS = {"Quote", "TripleQuote", "Backtick", "TripleBacktick"}
 
 def prime_after_closer(source):
-    """Whether a `'` comes right after a closing quote or backtick, where Jattle reads the adjoint and
+    """Whether a `'` comes right after a closing quote or backtick, where Verne reads the adjoint and
     Julia 1.13.5's lexer a character (#47, ADR 0001 case 0002). Such texts are set aside."""
     out = subprocess.run([LEXER], input=source, capture_output=True, check=True).stdout.decode()
     kinds = [KINDS[int(line.split("\t")[0])] for line in out.split("\n") if line]

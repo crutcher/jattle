@@ -75,7 +75,7 @@ and a failure shows the subtree of the first line that differs, on each side:
 | `tree::green_text(text)` | Reads green text, as green.jl writes it, into `Line`s. |
 | `tree::tree_is(lines)` | Matches a tree, as lines in preorder, line by line (`list_eq` of their `PartialEq`). A failure shows the smallest subtree that differs. |
 | `tree::untokenize(head, flags)` | A head's name with its flags' suffixes, as JuliaSyntax writes it (`call-i`, `(-t`). |
-| `names::names(k)` | A kind's name in Jattle and in Julia, or `None` for an operator outside ASCII. |
+| `names::names(k)` | A kind's name in Verne and in Julia, or `None` for an operator outside ASCII. |
 
 ## Modules
 

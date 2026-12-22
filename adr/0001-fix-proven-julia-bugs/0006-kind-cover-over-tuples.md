@@ -28,7 +28,7 @@ no single member covers it. `<:` is then not transitive: `A <: B` and `B <: C`, 
 3. **Obvious fix:** the answer set inclusion gives, which the maintainer chose for the relation
    (#541), and which keeps `<:` transitive.
 
-## What Jattle does
+## What Verne does
 
 `Type{t}` splits into one atom per kind of `t` (`atyp k t`), and tuples distribute over atoms as
 they do over unions, so `A <: C` is true. `crates/types/src/subtype/tests.rt` holds the case

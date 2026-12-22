@@ -14,9 +14,9 @@ class LemmasTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         root = pathlib.Path(self.dir.name)
-        self.saved = (lemmas.RATTLE, lemmas.ROOT, lemmas.JATTLE_CRATES)
+        self.saved = (lemmas.RATTLE, lemmas.ROOT, lemmas.VERNE_CRATES)
         lemmas.RATTLE = root / "rattle"
-        lemmas.ROOT = root / "jattle"
+        lemmas.ROOT = root / "verne"
         (lemmas.RATTLE / "antt/lib/native/src").mkdir(parents=True)
         (lemmas.RATTLE / "antt/lib/native/src/List.antt").write_text(
             "pub take-suc : (l : List A) (j : ℕ) → j < length l\n"
@@ -26,10 +26,10 @@ class LemmasTest(unittest.TestCase):
         (lemmas.ROOT / "crates/nat/proofs").mkdir(parents=True)
         (lemmas.ROOT / "crates/nat/proofs/Limbs.antt").write_text(
             "pub take-snoc : (xs : List ℕ) (i : ℕ) → take (i + 1) xs ≡ take i xs ++ [ get_or xs i 0 ]\n")
-        lemmas.JATTLE_CRATES = {"nat"}
+        lemmas.VERNE_CRATES = {"nat"}
 
     def tearDown(self):
-        lemmas.RATTLE, lemmas.ROOT, lemmas.JATTLE_CRATES = self.saved
+        lemmas.RATTLE, lemmas.ROOT, lemmas.VERNE_CRATES = self.saved
         self.dir.cleanup()
 
     def found(self):

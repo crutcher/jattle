@@ -1,9 +1,9 @@
 ---
-name: jattle
-description: Supplements the rattle and antt skills for work in this repository (Jattle, Julia's core in Rattle). Use with them for any .rt, .antt, proof, test or tooling work here - where the shared libraries and tools are, the patterns that work, and the corrections that cost a build cycle.
+name: verne
+description: Supplements the rattle and antt skills for work in this repository (Verne, Julia's core in Rattle). Use with them for any .rt, .antt, proof, test or tooling work here - where the shared libraries and tools are, the patterns that work, and the corrections that cost a build cycle.
 ---
 
-# Working in Jattle
+# Working in Verne
 
 Read the `rattle` and `antt` skills first; this adds what is particular to this repository. Then
 [AGENTS.md](../../../AGENTS.md) for the rules, and [docs/PITFALLS.md](../../../docs/PITFALLS.md) for

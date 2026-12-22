@@ -1,9 +1,9 @@
-# Fixed: where Jattle's lexer deliberately differs from Julia
+# Fixed: where Verne's lexer deliberately differs from Julia
 
-Each `.jl` file here holds inputs on which Julia (1.14, the reference) has a bug that Jattle fixes, under
+Each `.jl` file here holds inputs on which Julia (1.14, the reference) has a bug that Verne fixes, under
 [ADR 0001](../../../adr/0001-fix-proven-julia-bugs/README.md). Its `.tokens` file is written by
 hand, in the same format as `lex/` (a name, a length, and the precedence an operator carries), and
-says what Jattle gives instead. `regenerate.sh` doesn't
+says what Verne gives instead. `regenerate.sh` doesn't
 rewrite these files. It says when Julia starts to agree with one, so that its case can be closed.
 
 | File | Case | Issue |

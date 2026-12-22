@@ -1,4 +1,4 @@
-"""Writes crates/lexer/src/names.rt (each token kind's name in Jattle and in Julia) and src/names.rt
+"""Writes crates/lexer/src/names.rt (each token kind's name in Verne and in Julia) and src/names.rt
 (each tree head's name in Julia), as `match`es over `Kind` and `Head`.
 
   python3 crates/syntax/matchers/names.py
@@ -42,14 +42,14 @@ for name, payload in heads:
         continue
     head_arms.append(f"        Head::{name} => {quoted(HEAD_NAMES.get(name, name.lower()))},")
 
-kinds_out = f"""//! Each token kind's name, in Jattle (its variant) and in Julia (as JuliaSyntax prints it, and as
+kinds_out = f"""//! Each token kind's name, in Verne (its variant) and in Julia (as JuliaSyntax prints it, and as
 //! the conformance corpus writes it). Written by crates/syntax/matchers/names.py from token.rt; don't
 //! edit it by hand. The `match` is exhaustive, so a kind that is added or renamed fails the build
 //! until names.py runs again.
 
 use crate::token::Kind;
 
-/// The names of `kind` in Jattle and in Julia, or `None` for an operator outside ASCII, which
+/// The names of `kind` in Verne and in Julia, or `None` for an operator outside ASCII, which
 /// Julia names by its character.
 pub fn names(kind: Kind) -> Option<(&'static str, &'static str)> {{
     Some(match kind {{

@@ -3,7 +3,7 @@
 - **Issue:** #45 (`upstream-julia`)
 - **Julia:** 1.13.5, `Base.JuliaSyntax.Tokenize.lex_identifier`
 - **Applies to:** the lexer's spec, `crates/lexer/specs/Lex.antt` (#40)
-- **Status:** closed. Julia 1.14, the reference since #366, gives `ErrorInvalidUTF8` here, as Jattle does,
+- **Status:** closed. Julia 1.14, the reference since #366, gives `ErrorInvalidUTF8` here, as Verne does,
   so there is no difference left to keep.
 
 ## The bug
@@ -34,7 +34,7 @@ bytes, truncated sequences, `F8`, encoded surrogates and code points past U+10FF
    (lossless, no empty token) say so for every input. Copying the bug would mean a result of "no
    tokens: Julia threw" for these inputs alone.
 
-## What Jattle does
+## What Verne does
 
 The word ends where Julia's would, and the overlong character is a token `ErrorInvalidUTF8` of its
 whole width. `tools/python/spec_lex.py` sets aside any random text on which Julia's lexer throws, and

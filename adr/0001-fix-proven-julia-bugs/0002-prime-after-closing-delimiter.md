@@ -36,7 +36,7 @@ The same happens after `"""…"""`, a raw string such as `r"a"`, and a command (
    are read today. A string is a value like any other literal, and nothing else in Julia makes code
    silently disappear into an identifier.
 
-## What Jattle does
+## What Verne does
 
 The spec's `after_value` counts `"`, `"""`, `` ` `` and ```` ``` ```` as ending a value, so a `'`
 after them is the adjoint operator. In code, such a delimiter is always a closing one: an opening
@@ -46,4 +46,4 @@ delimiter is followed by the literal's text, which the lexer reads in the litera
   `regenerate.sh` says when Julia starts to agree with them.
 - `tools/python/spec_lex.py` sets aside any random text where Julia's tokens have a `'` right after a
   closing delimiter, reports how many, and checks that the tokens agree up to that `'` and that
-  Jattle reads it as the adjoint operator.
+  Verne reads it as the adjoint operator.

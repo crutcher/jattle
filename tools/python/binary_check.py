@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Runs the built `jattle` binary on the conformance programs, as `jattle FILE`, and checks what it
+"""Runs the built `verne` binary on the conformance programs, as `verne FILE`, and checks what it
 writes against Julia's (#313).
 
-    tools/python/binary_check.py        after `bazel build //crates/cli/jattle`
+    tools/python/binary_check.py        after `bazel build //crates/cli/verne`
 
 `cli::session` is proved to give the effects of a run; the binary's `main` only performs them. This
 checks that the binary, through the OS, writes what Julia does:
@@ -22,14 +22,14 @@ import sys
 import tempfile
 
 from toolkit import ROOT
-BINARY = ROOT / "bazel-bin" / "crates" / "cli" / "jattle" / "jattle"
+BINARY = ROOT / "bazel-bin" / "crates" / "cli" / "verne" / "verne"
 RUN = ROOT / "tests" / "conformance" / "run"
 SYNTAX = ROOT / "tests" / "conformance" / "syntax_errors"
 REPORTS = ROOT / "tests" / "conformance" / "reports"
 
 
 def run(source, work, given="FILE", home=""):
-    """`jattle FILE` on a copy of `source` named FILE, with the path given as `given` and `HOME` as
+    """`verne FILE` on a copy of `source` named FILE, with the path given as `given` and `HOME` as
     `home`: its stdout, stderr and status. An empty `HOME` is no home directory, for Julia too."""
     (work / "FILE").write_bytes(source.read_bytes())
     env = dict(os.environ, HOME=home)
@@ -42,7 +42,7 @@ SHOWN = (b"   @ ", "└ @ ".encode())
 
 
 def named(expected, work, at_home=False):
-    """An expectation, which writes the file as FILE, with the path jattle must name it by: its
+    """An expectation, which writes the file as FILE, with the path verne must name it by: its
     absolute path, as Julia's `abspath` gives it (#487); and when `HOME` is the work directory, `~/FILE`
     on the stack frame's and the warning's location lines."""
     full = str(work.resolve() / "FILE").encode()
@@ -67,7 +67,7 @@ def known_differences(folder=RUN):
 
 def main():
     if not BINARY.exists():
-        sys.exit(f"error: no {BINARY.relative_to(ROOT)}: build //crates/cli/jattle first")
+        sys.exit(f"error: no {BINARY.relative_to(ROOT)}: build //crates/cli/verne first")
     known = known_differences()
     bad, checked = [], 0
     with tempfile.TemporaryDirectory() as tmp:

@@ -1,4 +1,4 @@
-# jattle
+# verne
 
 Julia in [Rattle](https://github.com/anthropics/rattle): a new implementation of the core of the
 [Julia](https://julialang.org) language, written in Rattle and verified as it is built.

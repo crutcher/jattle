@@ -1,8 +1,8 @@
 # The meta-cycle
 
-This page maps how work on Jattle moves. It lists what is done every time something happens, what is
+This page maps how work on Verne moves. It lists what is done every time something happens, what is
 done every so often, and what each activity leads to. It is the one place for those rules; before
-this page they were spread over the entry issue (#246), `AGENTS.md`, the `jattle` skill, and the
+this page they were spread over the entry issue (#246), `AGENTS.md`, the `verne` skill, and the
 maintainer's instructions to agents.
 
 The page describes; it doesn't run anything. A cycle planner is meant to read it with the recent
@@ -74,7 +74,7 @@ old, or there is none, run a pass (below) before picking feature work.
 
 - Take the current iteration's highest-ranked open item whose blockers are closed, under the work in
   progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
-  with its iteration. The order is the "Jattle schedule" project
+  with its iteration. The order is the "Verne schedule" project
   (https://github.com/users/crutcher/projects/4), which the maintainer reshuffles by dragging; it is
   separate from the "blocked by" links, which still say what can start (the tracker's Dependencies
   view, leftmost column, "Can start now"). If nothing in the current iteration can start, take the
@@ -111,7 +111,7 @@ old, or there is none, run a pass (below) before picking feature work.
 
 ### Build: a layer
 
-The loop is in `AGENTS.md` and the `jattle` skill: spec, code and contract, `.dev` until no goal is
+The loop is in `AGENTS.md` and the `verne` skill: spec, code and contract, `.dev` until no goal is
 open, then `bazel build` for the verdict. A layer is small, builds and proves on its own, and closes
 an issue or one step of it. Its exits:
 
@@ -196,7 +196,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 |---|---|---|
 | A mistake costs a cycle | Add it to `docs/PITFALLS.md`, under where it bites | `git log docs/PITFALLS.md` |
 | A spill: time lost repairing something, or reaching a build or edit late, because information wasn't at hand though it could have been indexed (the maintainer, 2026-12-22) | Write a candidate at once in the git-ignored `scratch/spill/`, as `NNN-slug.md`. Its front matter has `status: candidate`, `kind` (missing-index, missing-doc, wrong-assumption, name-collision, tool-surprise, tooling-repair), `cost` and `when`. Its body has Doing, Missed, Found by and Index fix. Past spills can be mined from the session log | `scratch/spill/`; the parsimony pass's count |
-| A bug in Julia itself | An issue labelled `upstream-julia`: version, minimal reproduction, cause, what Jattle does. Nothing goes upstream without the maintainer | the label |
+| A bug in Julia itself | An issue labelled `upstream-julia`: version, minimal reproduction, cause, what Verne does. Nothing goes upstream without the maintainer | the label |
 | A utility existed but wasn't found, or was misused | An issue labelled `findability`; fix the docs, the index (`docs/LIBRARIES.md`) or the grouping | the label |
 | A constraint from another component | Ask whether that component is drawn too narrowly; generalise it when the result is a natural object | the design issue |
 | Work turns up along the way | A new issue under the epic it serves, with blocked-by links. Plans aren't kept in files | the tracker |
@@ -220,7 +220,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | Introspection:meta:feature audit: classify the work since the last audit as introspection (spill capture and review, audits, cost-point analysis, payoff checks), meta (tools, harnesses, libraries, parsimony, process) or feature, by time (the gap between merges charged to the PR that ends it, plus meta work that ends in no PR: scans, audits, filing, tracker refreshes), with count and lines as proxies, against the 10:50:40 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
 | Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
 | Presubmit | before each merge | a background job; the tree stays untouched until it ends | the push hook's record; the PR body |
-| The Rattle stream: candidates and refinement, as notes | a candidate when a Rattle gap or bug costs a cycle; refinement between main-line layers | file a jattle issue labelled `upstream-rattle` (a minimal reproduction, the workaround, the Rattle pin), and refine it read-only (Rattle's source, scratch copies of jattle's `.dev` scripts) until the issue says what a PR would change. For now (decided 2026-12-21) nothing edits, forks, builds or bootstraps Rattle: `~/git/rattle` is the pinned toolchain, and the bootstrap is expensive. jattle works around a gap on its own side meanwhile | `upstream-rattle` issues |
+| The Rattle stream: candidates and refinement, as notes | a candidate when a Rattle gap or bug costs a cycle; refinement between main-line layers | file a verne issue labelled `upstream-rattle` (a minimal reproduction, the workaround, the Rattle pin), and refine it read-only (Rattle's source, scratch copies of verne's `.dev` scripts) until the issue says what a PR would change. For now (decided 2026-12-21) nothing edits, forks, builds or bootstraps Rattle: `~/git/rattle` is the pinned toolchain, and the bootstrap is expensive. verne works around a gap on its own side meanwhile | `upstream-rattle` issues |
 | Side requests (the tracker, tools) | when asked | a background agent in its own worktree, opening a PR for the coordinator to merge | the PR |
 | Reference Julia bump | when Julia 1.14.0 is released | inline: `tools/reference_julia`, then the regenerated outputs | `git log tools/reference_julia` |
 

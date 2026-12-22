@@ -6,7 +6,7 @@ A conformance corpus is a set of source files, each beside what it should give: 
 summary. The files come from [`rattle_files`](../testfiles/README.md), so a test is an ordinary
 `rattle_test`, and changing a corpus file reruns it.
 
-**Use it when** a part of Jattle is checked against Julia on files: the lexer and parser today, and
+**Use it when** a part of Verne is checked against Julia on files: the lexer and parser today, and
 the conformance harness (#5) and compliance tests (#120) next.
 
 **Not for** generated cases (that is `check`, or `tools/python/difftest.py` against Julia itself).

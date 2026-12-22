@@ -14,7 +14,7 @@ be the lines of the `.tokens` file (a third column, if there is one, isn't compa
 
 - **`lex/`:** 8 files (comments, identifiers, invalid input, numbers, operators, strings, Unicode,
   whitespace), whose `.tokens` Julia writes (`tests/conformance/regenerate.sh`).
-- **`fixed/`:** where Jattle fixes a bug in Julia (ADR 0001). Their `.tokens` are written by hand;
+- **`fixed/`:** where Verne fixes a bug in Julia (ADR 0001). Their `.tokens` are written by hand;
   see [`fixed/README.md`](../../fixed/README.md).
 
 There are no known differences: every file must agree.

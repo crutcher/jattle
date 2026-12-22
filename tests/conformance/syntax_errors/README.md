@@ -7,7 +7,7 @@ with its absolute path written `FILE`, as `regenerate.sh` writes it:
 - the stack frame at the error node Julia lifts;
 - `in expression starting at` that node's line.
 
-`run_check`'s `reports_syntax_errors_as_julia` checks that `jattle` writes the same: `cli::render_logs`
+`run_check`'s `reports_syntax_errors_as_julia` checks that `verne` writes the same: `cli::render_logs`
 then `cli::stderr_report`, the file named `FILE`.
 
 Not here: a file whose first byte is `)` or `]`, on which Julia 1.14.0-rc1 fails an assertion (#537).

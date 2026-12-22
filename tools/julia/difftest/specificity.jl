@@ -2,7 +2,7 @@
 # with `<:` as a parameter (#638; docs/design/dispatch.md). With Julia's `<:` it agreed with
 # `Base.morespecific` on 300,000 fuzzed pairs. The `types` oracle's `ms` uses it only where Julia's
 # `<:` departs from set inclusion (ADR 0001, case 0005: a `Vararg` on the left isn't split by length):
-# there Jattle answers by Julia's rules with the fixed `<:`, `issub_split`.
+# there Verne answers by Julia's rules with the fixed `<:`, `issub_split`.
 
 const KINDS = Any[DataType, Union, UnionAll, Core.TypeEq, Core.TypeofBottom]
 const TB = Core.TypeofBottom
@@ -144,7 +144,7 @@ ms_model(a, b, sub) = !od(a, b) && !sub(b, a) && (sub(a, b) || ms_(a, b, false, 
 # ---- `<:` as set inclusion, for the types the generator makes
 
 # Whether `x` has a piece to split: a union, a `Vararg` tuple with at most `k` fixed elements (a longer
-# one is the long piece, which Jattle's `var_atoms` keeps whole too), or a tuple with such an element.
+# one is the long piece, which Verne's `var_atoms` keeps whole too), or a tuple with such an element.
 splittable(x, k) = x isa Union || (istuple(x) && ((isva(x) && length(fixed(x)) <= k) || any(e -> splittable(e, k), fixed(x))))
 
 # One level of pieces of a splittable `x`, which partition it: a union's members; a tuple's pieces at

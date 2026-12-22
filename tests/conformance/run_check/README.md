@@ -1,7 +1,7 @@
 # run_conformance: M4's and M5's programs against Julia
 
 Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`, the core of
-`jattle FILE` (#291). It must give the status and output that the reference Julia (1.14, `tools/reference_julia`) gives (#292).
+`verne FILE` (#291). It must give the status and output that the reference Julia (1.14, `tools/reference_julia`) gives (#292).
 
 ## What it checks
 
@@ -11,7 +11,7 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
   logger renders them (`cli::render_logs`, the file named `FILE`; the binary names it by its absolute path, as Julia
   does, #487, and `tools/python/binary_check.py` checks that), and how it ends: `ok`, or Julia's whole
   first `ERROR:` line after `ERROR: LoadError: ` (#367), such as `MethodError: no method matching
-  +(::Nothing, ::Int64)`, against `cli::report`'s text, which `jattle` prints.
+  +(::Nothing, ::Int64)`, against `cli::report`'s text, which `verne` prints.
 - **On what data:** hand-written programs over M4's and M5's subsets. They cover:
   - wrapping arithmetic and its errors (`÷ 0`, typemin `÷ -1`);
   - bit operations and shifts;
@@ -40,7 +40,7 @@ bazel test //tests/conformance/run_check:run_test --test_output=errors
 ```
 
 - **On success:** the log says `run: N agree, and M differ as known`.
-- **On a failure:** the log names the program, then what `jattle` gives and what Julia gives.
+- **On a failure:** the log names the program, then what `verne` gives and what Julia gives.
 - **To add a program:** add `run/NAME.jl` and run `tests/conformance/regenerate.sh`, with the reference
   Julia on the path.
 

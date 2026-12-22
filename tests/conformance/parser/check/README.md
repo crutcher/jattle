@@ -18,7 +18,7 @@ the `.tree` files' diagnostics or values.
 
 The files listed in [`known_differences.txt`](../known_differences.txt), with a reason after a `#`,
 must still differ: today 8, each a string or character literal whose escapes or length Julia marks
-as an error and Jattle doesn't check yet (#70). Every other file must agree.
+as an error and Verne doesn't check yet (#70). Every other file must agree.
 
 ## Running it
 

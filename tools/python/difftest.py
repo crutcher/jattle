@@ -1364,9 +1364,9 @@ def gen_path_text(c):
 
 def gen_program_text(c):
     """A program for a syntax error's whole report (#533): as gen_report_text's pieces, but never a
-    closing bracket first (Julia 1.14.0-rc1 crashes on one, #537) and no bare `\\`, a Base name that jattle
+    closing bracket first (Julia 1.14.0-rc1 crashes on one, #537) and no bare `\\`, a Base name that verne
     refuses before it reaches the error. One known difference is left out: a closed string that a `'`
-    could follow (ADR 0001 case 0002, #47: Julia's lexer swallows what follows `"…"'`, which jattle
+    could follow (ADR 0001 case 0002, #47: Julia's lexer swallows what follows `"…"'`, which verne
     fixes). `;;` and `; k = ` make `parameters`, which Julia's tree moves, so they decide which error node
     it lifts (#569)."""
     pieces = [b"\n", b"\t", b" ", b"x = 1\n", b"y = ", b"1 2", b"(", b")", b"[", b"]", b"g(1,", b"\n  2 3)", b"begin\n", b"end",
@@ -1720,7 +1720,7 @@ def run_julia(crate, lines):
 
 def compare(crate, cases):
     """For each case, None if the driver and Julia agree, or else both answers. A driver's `refused` agrees
-    with any answer: jattle refusing what it doesn't support is never a wrong answer (#5)."""
+    with any answer: verne refusing what it doesn't support is never a wrong answer (#5)."""
     lines = [line(op, args) for op, args in cases]
     if not lines:
         return []

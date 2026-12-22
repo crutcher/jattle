@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The schedule order of Jattle's open issues, kept in the GitHub project "Jattle schedule".
+"""The schedule order of Verne's open issues, kept in the GitHub project "Verne schedule".
 
   schedule.py list               the open issues in schedule order: rank, number, title, iteration
   schedule.py json               the same, as JSON
@@ -30,8 +30,8 @@ The project, its fields and its items are looked up at run time by the project's
 import argparse, datetime, json, re, subprocess, sys, time
 
 OWNER = "crutcher"
-REPO = "jattle"
-TITLE = "Jattle schedule"
+REPO = "verne"
+TITLE = "Verne schedule"
 RANK, ITERATION = "Rank", "Iteration"
 STEP = 10
 PER_ITERATION = 8

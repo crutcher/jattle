@@ -336,7 +336,7 @@ M7's model:
   world; the depth is 100,000, which the binary's 1 GiB session stack allows with margin (#663; Julia 1.14's
   compiled code goes past 500,000); and each call runs with
   the fuel its caller has left (#664).
-- **`MethodError` messages** follow the formats above, with Jattle's locations. Ambiguity is
+- **`MethodError` messages** follow the formats above, with Verne's locations. Ambiguity is
   decided when the error is printed, as in 1.14. The candidate list, with its scores and
   `!Matched`, is a layer of its own (#642), and it prints a type-valued argument as
   `::Core.TypeEgal{X}`.

@@ -16,7 +16,7 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `testfiles` and `rattle_files` | Reading files in tests: `rattle_files` (`bazel/files.bzl`) embeds files as a crate of byte constants (Rattle has no `include_bytes!`), and `testfiles` splits them into lines, words and blocks, as spans proved to lie in the text, and finds files by path. | `crates/testfiles`, `bazel/files.bzl` | its README |
 | `corpus` | One runner for conformance corpora: pairs of a source and what it should give, checked by a `Checker`, with known differences that must still differ, and a summary. | `crates/corpus` | its README |
 | `expect` | Matchers for tests, googletest-style: `verify_that!` (for `check` properties), `expect_that!` and `assert_that!`, over comparisons, combinators, containers, text, `Option`/`Result`, tuples and fields. Each matcher's result is proved to be its spec, and a failure says what was expected and found. | `crates/expect` | its README |
-| `syntax_matchers` | `expect` for `syntax`: `lex` gives tokens with their text, matched by `tok`/`kind_is`/`text_is` and `tokens_are!`; `green_of` gives the parser's tree as Julia's green text, matched by `tree_is`, whose failure shows the smallest subtree that differs; kind and head names in Jattle and Julia. The lexer's and parser's unit tests live there. | `crates/syntax/matchers` | its README |
+| `syntax_matchers` | `expect` for `syntax`: `lex` gives tokens with their text, matched by `tok`/`kind_is`/`text_is` and `tokens_are!`; `green_of` gives the parser's tree as Julia's green text, matched by `tree_is`, whose failure shows the smallest subtree that differs; kind and head names in Verne and Julia. The lexer's and parser's unit tests live there. | `crates/syntax/matchers` | its README |
 | `nat` | Naturals of any size, proved: arithmetic, bits, division, powers, roots, gcd, and text in a base. The magnitude under `BigInt` and `BigFloat`. | `crates/nat` | its README |
 | `bigint` | Integers of any size: a sign and a `Nat`, with `ℤ` contracts that compose with Rattle's fixed-width integers. Arithmetic and comparison so far. | `crates/bigint` | its README |
 | `bigfloat` | Julia's `BigFloat` with MPFR's semantics: a precision per value, Julia's five rounding modes, signed zeros, infinities and NaN, MPFR's exponent range; every result the exact value rounded (`specs.round_exact`). | `crates/bigfloat` | its README |
@@ -30,13 +30,13 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `fuzz` | Long, time-budgeted runs with a corpus, using `check`'s stream and shrinker. | `crates/fuzz` (planned, #124) | — |
 | `bench` | Timing Rattle code with a robust estimate and a baseline. | `crates/bench` (planned, #125) | — |
 | `tools/python/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | `tools/README.md`, and its docstring |
-| `tools/python/lemmas.py` | Finds lemmas by name or by the shape of what they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. | `tools/` | `tools/README.md`, and its docstring |
+| `tools/python/lemmas.py` | Finds lemmas by name or by the shape of what they state, across AnTT's, Rattle's and Verne's libraries, the widest-reaching first. | `tools/` | `tools/README.md`, and its docstring |
 | `tools/python/mutants.py` | Mutation testing for proofs: which small changes to the code still prove. | `tools/` | `tools/README.md`, and its docstring |
 | `tools/python/difftest.py` | Differential testing against Julia, with generated and shrunk cases. | `tools/` | `tools/README.md`, and its docstring |
 
 Mistakes that libraries' users have made, and how to avoid them, are on [the pitfalls page](PITFALLS.md).
 
-Before proving a general lemma, search for it: `tools/python/lemmas.py drop ∷ get_elem?` finds statements by the symbols they mention, across AnTT's libraries (`native.*`, `std.*`), Rattle's (`Rattle.core.specs.Lemmas.*` and the rest) and Jattle's crates, and lists the shared ones first.
+Before proving a general lemma, search for it: `tools/python/lemmas.py drop ∷ get_elem?` finds statements by the symbols they mention, across AnTT's libraries (`native.*`, `std.*`), Rattle's (`Rattle.core.specs.Lemmas.*` and the rest) and Verne's crates, and lists the shared ones first.
 
 ## The standard
 

@@ -112,7 +112,7 @@ partitions need the ranges, and the messages print world numbers.
   - no candidate, or no unique best, raises `MethodError` with `w`.
 - **A global read in `w`** uses the partition that covers `w`. A guard raises `UndefVarError` with
   `w`.
-- **A backdated const read from an older world:** jattle refuses it (#5), not warns. It is the
+- **A backdated const read from an older world:** verne refuses it (#5), not warns. It is the
   case upstream says will become an error, and a refusal is never a wrong answer.
 - **A dispatch cache** (#352) is keyed by world, or by a validity range, as `_gf_invoke_lookup`'s
   is.

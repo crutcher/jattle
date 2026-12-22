@@ -15,7 +15,7 @@ JULIA = os.environ.get("JULIA", "julia")
 
 
 def reference_julia():
-    """The Julia version Jattle follows (`tools/reference_julia`)."""
+    """The Julia version Verne follows (`tools/reference_julia`)."""
     return (ROOT / "tools" / "reference_julia").read_text().strip()
 
 

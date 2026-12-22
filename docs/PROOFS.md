@@ -10,4 +10,4 @@ prints each one's transitive status: the weakest of everything under it.
 | `stack.expr` | `Expr` is Julia's `Expr` for M5's heads | composed | `ast.to_expr`, `ast.julia` |
 | `stack.lowering` | lowering follows Julia's scope rules, and lowered code runs as the reference interpreter | composed | `lower.lower`, `lower.program-lowers`, `lower.julia` |
 | `stack.interpreter` | the IR interpreter is its spec | composed | `eval.eval_ir`, `eval.julia` |
-| `stack.command_line` | `jattle FILE` does what `julia FILE` does, for the supported language | composed | `cli.interpret`, `cli.stderr_report`, `cli.julia`, `cli.binary` |
+| `stack.command_line` | `verne FILE` does what `julia FILE` does, for the supported language | composed | `cli.interpret`, `cli.stderr_report`, `cli.julia`, `cli.binary` |

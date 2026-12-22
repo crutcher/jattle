@@ -1,15 +1,15 @@
-# jattle: run a Julia file
+# verne: run a Julia file
 
-`jattle FILE` runs a Julia file of M4's subset (#291): `Int64`, `Bool` and `nothing`, the builtins,
+`verne FILE` runs a Julia file of M4's subset (#291): `Int64`, `Bool` and `nothing`, the builtins,
 globals, comparison chains, `&&` and `||`, blocks, `print` and `println`. It prints what the program
 prints, as `julia FILE` does, using [`cli`](..)'s `interpret`.
 
 ## Running it
 
 ```sh
-bazel build //crates/cli/jattle:jattle
+bazel build //crates/cli/verne:verne
 printf 'x = 6\ny = 7\nprintln(x * y, x < y <= 8)\n' > /tmp/a.jl
-bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
+bazel-bin/crates/cli/verne/verne /tmp/a.jl
 # 42true
 ```
 
@@ -17,11 +17,11 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
 - **Output:** on standard output, what the program prints. When it stops at an exception, a syntax
   error or a lowering error, then on standard error Julia's first line, `ERROR: LoadError: ` and
   `cli::report`'s text, such as `BoundsError: attempt to access Tuple{Int64} at index [2]`,
-  `ParseError:`, or `not supported by jattle yet` for what jattle doesn't have yet. Then a line
+  `ParseError:`, or `not supported by verne yet` for what verne doesn't have yet. Then a line
   `in expression starting at FILE:LINE`. A lowering error's text is Julia's for its kind (#418). At a syntax
   error, the statements before it run first, as in Julia.
 - **Exit code:** 0 when the program finishes; 1 on an exception, a syntax or lowering error, a file
-  too large, a failed read or write, or no file named (`ERROR: usage: jattle FILE`).
+  too large, a failed read or write, or no file named (`ERROR: usage: verne FILE`).
   Julia exits 1 on an error too.
 
 ## How it is checked

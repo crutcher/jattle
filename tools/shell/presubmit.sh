@@ -202,16 +202,16 @@ if [ $build = yes ]; then
   bazel test //...
 fi
 
-step "jattle runs a long file (#310)"
+step "verne runs a long file (#310)"
 # A file's top level is one node, and the interpreter recurses along its arguments: 300,000 statements
-# need jattle's own deep stack.
+# need verne's own deep stack.
 long=$(mktemp --suffix=.jl)
 python3 -c 'import sys; open(sys.argv[1], "w").write("x = 1\n" * 300000 + "println(x + 1)\n")' "$long"
-[ "$(bazel-bin/crates/cli/jattle/jattle "$long")" = "2" ] || fail "jattle doesn't run 300,000 statements"
+[ "$(bazel-bin/crates/cli/verne/verne "$long")" = "2" ] || fail "verne doesn't run 300,000 statements"
 rm -f "$long"
 
 step "The binary writes what Julia does, on the conformance programs (#313)"
-python3 tools/python/binary_check.py || fail "jattle's binary differs from Julia on a conformance program"
+python3 tools/python/binary_check.py || fail "verne's binary differs from Julia on a conformance program"
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then

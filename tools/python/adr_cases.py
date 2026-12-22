@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ADR 0001's fixed cases (#142): where Jattle deliberately differs from Julia, in one list.
+"""ADR 0001's fixed cases (#142): where Verne deliberately differs from Julia, in one list.
 
     tools/python/adr_cases.py           print the cases, and where each is encoded
     tools/python/adr_cases.py --check   check that each case's write-up exists, that the ADR's table is this

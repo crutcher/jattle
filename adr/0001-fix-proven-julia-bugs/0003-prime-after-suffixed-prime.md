@@ -27,7 +27,7 @@ value.
 3. **Obvious fix:** `x'ᵀ'` is the adjoint of `x'ᵀ`, as `x''` is the adjoint of `x'`; nothing else in
    Julia makes code silently disappear into a character.
 
-## What Jattle does
+## What Verne does
 
 The lexer's `after_value` counts an adjoint, suffixed or not, as ending a value (as it did under
 1.13.5), so the `'` after it is the adjoint operator.

@@ -1,6 +1,6 @@
 # Toolchain
 
-Jattle is built by the Rattle compiler, which has no binary release and has to be bootstrapped from
+Verne is built by the Rattle compiler, which has no binary release and has to be bootstrapped from
 source. Rattle supports x86-64 Linux only.
 
 ## The pinned Rattle
@@ -31,7 +31,7 @@ Rattle's README gives four to six hours on 12 cores, and asks for 32 GiB of memo
 SHA-256 is `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`: the bootstrap is
 reproducible, so a compiler built anywhere at the pin should have this hash (#6).
 
-## Pointing Jattle at it
+## Pointing Verne at it
 
 `MODULE.bazel` expects the checkout beside this one, at `../rattle`. For a checkout elsewhere, such
 as from a git worktree, put the path in `user.bazelrc`, which git ignores:
