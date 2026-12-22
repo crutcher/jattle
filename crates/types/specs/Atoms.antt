@@ -4,9 +4,11 @@
 -- value of the type; and `covers` decides that structurally. So `a <: b` holds exactly when every
 -- atom of `a` is covered by `b`.
 --
--- This layer covers types whose left side holds no `Vararg`: a `Vararg` on the left is a union over
--- lengths, which the next layer splits (#560). `Type{T}` has no values yet (#562), so no atoms.
-from Prim.Native.Nat use ℕ, suc, zero
+-- A `Vararg` on the left is a union over lengths: it splits into a fixed tuple for each length below a
+-- bound `L`, longer than any tuple or prefix in the store, and one long piece, `avar`, whose prefix is
+-- at least `L` long, so that no fixed tuple on the right holds its witness. `Type{T}` has no values yet
+-- (#562), so no atoms.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
 from native.Bool use eqb, ltb
 from native.List use length, get_elem?
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -23,11 +25,19 @@ mutual
     anom : ℕ → Atom
     aany : Atom
     atup : Atoms → Atom
+    -- A `Vararg`'s long piece: the prefix's atoms, then any number of values, each of one of the
+    -- tail's atoms.
+    avar : Atoms → Atoms → Atom
   pub data Atoms : Type 0 where
     anil : Atoms
     acons : Atom → Atoms → Atoms
 
 -- ---- An atom's values, and its witness
+
+-- Every value passes `t`.
+abbrev pub all_vals : (Value → Bool) → Values → Bool
+all_vals t vnil = true
+all_vals t (vcons v vs) = t v && all_vals t vs
 
 abbrev mutual
   pub in_atom : List Decl → Value → Atom → Bool
@@ -38,19 +48,36 @@ abbrev mutual
   in_atom ds (inst d) (atup ps) = false
   in_atom ds (tuple vs) (atup ps) = in_atoms ds vs ps
   in_atom ds foreign (atup ps) = false
+  in_atom ds (inst d) (avar ps qs) = false
+  in_atom ds (tuple vs) (avar ps qs) = in_pre ds vs ps (λ w. in_any ds w qs)
+  in_atom ds foreign (avar ps qs) = false
   pub in_atoms : List Decl → Values → Atoms → Bool
   in_atoms ds vnil anil = true
   in_atoms ds vnil (acons p ps) = false
   in_atoms ds (vcons v vs) anil = false
   in_atoms ds (vcons v vs) (acons p ps) = in_atom ds v p && in_atoms ds vs ps
+  -- The prefix's atoms, then each value passing the tail's test `t`.
+  pub in_pre : List Decl → Values → Atoms → (Value → Bool) → Bool
+  in_pre ds vs anil t = all_vals t vs
+  in_pre ds vnil (acons p ps) t = false
+  in_pre ds (vcons v vs) (acons p ps) t = in_atom ds v p && in_pre ds vs ps t
+  pub in_any : List Decl → Value → Atoms → Bool
+  in_any ds v anil = false
+  in_any ds v (acons q qs) = in_atom ds v q || in_any ds v qs
+
+abbrev pub vapp : Values → Values → Values
+vapp vnil ws = ws
+vapp (vcons v vs) ws = vcons v (vapp vs ws)
 
 -- The value that stands for an atom: the declaration's own instance (an abstract one's generic
--- witness), `foreign` for `Any`, and the tuple of its elements' witnesses.
+-- witness), `foreign` for `Any`, and the tuple of its elements' witnesses; for a long piece, the
+-- prefix's witnesses, then one of each tail atom's.
 abbrev mutual
   pub witness : Atom → Value
   witness (anom d) = inst d
   witness aany = foreign
   witness (atup ps) = tuple (witnesses ps)
+  witness (avar ps qs) = tuple (vapp (witnesses ps) (witnesses qs))
   pub witnesses : Atoms → Values
   witnesses anil = vnil
   witnesses (acons p ps) = vcons (witness p) (witnesses ps)
@@ -82,13 +109,16 @@ covers_node c ds p Bottom = false
 covers_node c ds (anom d) (Nominal e) = nominal_le ds d e
 covers_node c ds aany (Nominal e) = false
 covers_node c ds (atup ps) (Nominal e) = false
+covers_node c ds (avar ps qs) (Nominal e) = false
 covers_node c ds p (Union xs) = cov_any c p xs
 covers_node c ds (atup ps) (Tuple xs) = cov_each c ps xs
 covers_node c ds (anom d) (Tuple xs) = false
 covers_node c ds aany (Tuple xs) = false
+covers_node c ds (avar ps qs) (Tuple xs) = false
 covers_node c ds (atup ps) (Vararg xs r) = cov_each_then c ps xs r
 covers_node c ds (anom d) (Vararg xs r) = false
 covers_node c ds aany (Vararg xs r) = false
+covers_node c ds (avar ps qs) (Vararg xs r) = cov_each_then c ps xs r && cov_all c qs r
 covers_node c ds p (TypeOf t) = false
 
 -- Whether type `h` covers atom `p`, in at most `f` steps down the store.
@@ -115,44 +145,57 @@ abbrev pub concat_atoms : (ℕ → List Atom) → List ℕ → List Atom
 concat_atoms a [] = []
 concat_atoms a (t ∷ ts) = a t ++ concat_atoms a ts
 
-abbrev pub atoms_node : (ℕ → List Atom) → Node → List Atom
-atoms_node a Any = aany ∷ []
-atoms_node a Bottom = []
-atoms_node a (Nominal d) = anom d ∷ []
-atoms_node a (Union xs) = concat_atoms a xs
-atoms_node a (Tuple xs) = map atup (product (map a xs))
-atoms_node a (Vararg xs r) = []
-atoms_node a (TypeOf t) = []
+abbrev pub to_atoms : List Atom → Atoms
+to_atoms [] = anil
+to_atoms (q ∷ qs) = acons q (to_atoms qs)
 
-abbrev pub atoms : ℕ → List Node → ℕ → List Atom
-atoms zero store h = []
-atoms (suc f) store h = elim (get_elem? store h) [
-  | some n ↦ atoms_node (λ k. atoms f store k) n
+-- A `Vararg`'s long piece, for the prefix choices `pss` and the tail's atoms: with no tail atoms, the
+-- prefix alone.
+abbrev pub long_with : List Atom → List Atoms → List Atom
+long_with [] pss = map atup pss
+long_with (q ∷ qs) pss = map (λ ps. avar ps (to_atoms (q ∷ qs))) pss
+
+-- `Vararg{hs…, r}` split `k` more times: the fixed tuples of `hs`, then of `hs` and one more `r`, and so
+-- on; then the long piece.
+abbrev pub var_atoms : (ℕ → List Atom) → List ℕ → ℕ → ℕ → List Atom
+var_atoms a hs r zero = long_with (a r) (product (map a hs))
+var_atoms a hs r (suc k) = map atup (product (map a hs)) ++ var_atoms a (hs ++ (r ∷ [])) r k
+
+abbrev pub atoms_node : (ℕ → List Atom) → ℕ → Node → List Atom
+atoms_node a L Any = aany ∷ []
+atoms_node a L Bottom = []
+atoms_node a L (Nominal d) = anom d ∷ []
+atoms_node a L (Union xs) = concat_atoms a xs
+atoms_node a L (Tuple xs) = map atup (product (map a xs))
+atoms_node a L (Vararg xs r) = var_atoms a xs r (L - length xs)
+atoms_node a L (TypeOf t) = []
+
+-- Type `h`'s atoms, in at most `f` steps, splitting each `Vararg` up to `L`.
+abbrev pub atoms : ℕ → ℕ → List Node → ℕ → List Atom
+atoms zero L store h = []
+atoms (suc f) L store h = elim (get_elem? store h) [
+  | some n ↦ atoms_node (λ k. atoms f L store k) L n
   | none ↦ []
 ]
 
+-- The split's bound: longer than any tuple's or `Vararg`'s list in the store.
+abbrev pub width : Node → ℕ
+width Any = 0
+width Bottom = 0
+width (Nominal d) = 0
+width (Union xs) = 0
+width (Tuple xs) = length xs
+width (Vararg xs r) = length xs
+width (TypeOf t) = 0
+
+abbrev pub widest : List Node → ℕ
+widest [] = 0
+widest (n ∷ ns) = cond (ltb (width n) (widest ns)) (widest ns) (width n)
+
+abbrev pub bound : List Node → ℕ
+bound store = suc (widest store)
+
 -- ---- What the theorems assume
-
--- No `Vararg` within `f` steps of `h` (this layer's left sides).
-abbrev pub flat_all : (ℕ → Bool) → List ℕ → Bool
-flat_all fl [] = true
-flat_all fl (t ∷ ts) = fl t && flat_all fl ts
-
-abbrev pub flat_node : (ℕ → Bool) → Node → Bool
-flat_node fl Any = true
-flat_node fl Bottom = true
-flat_node fl (Nominal d) = true
-flat_node fl (Union xs) = flat_all fl xs
-flat_node fl (Tuple xs) = flat_all fl xs
-flat_node fl (Vararg xs r) = false
-flat_node fl (TypeOf t) = true
-
-abbrev pub flat : ℕ → List Node → ℕ → Bool
-flat zero store h = true
-flat (suc f) store h = elim (get_elem? store h) [
-  | some n ↦ flat_node (λ k. flat f store k) n
-  | none ↦ true
-]
 
 -- A nominal node names a declaration.
 abbrev pub declared_node : List Decl → Node → Bool
@@ -175,4 +218,4 @@ all_covered c (p ∷ ps) = c p && all_covered c ps
 
 -- `a <: b`: every atom of `a` is covered by `b`.
 abbrev pub is_sub : List Node → List Decl → ℕ → ℕ → Bool
-is_sub store ds a b = all_covered (λ p. cover (length store) store ds p b) (atoms (length store) store a)
+is_sub store ds a b = all_covered (λ p. cover (length store) store ds p b) (atoms (length store) (bound store) store a)
