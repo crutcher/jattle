@@ -4,7 +4,7 @@
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use core::marker::Model;
-use eval::process::{self, Process};
+use eval::process::{self, BindingKind, Process};
 use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
@@ -206,7 +206,40 @@ fn call_vals(n: &[u8], vals: Vals, s: &mut RState) -> Flow
     }
 }
 
-/// A builtin's call by name (`rv.call_r`).
+/// A call of a global of Main on the values (`rv.main_call_r`): Base's builtin if Main doesn't bind the
+/// name or imports it; else the binding read, and no call of it.
+fn main_call_r(n: &[u8], vs: Vec<Value>, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.main_call_r n.now vs s.old).0 }
+    ensures state { s.new ≡ (rv.main_call_r n.now vs s.old).1 }
+{
+    let base = match process::find(&s.process.globals, n) {
+        None => true,
+        Some(BindingKind::Imported) => true,
+        Some(BindingKind::Declared) => false,
+        Some(BindingKind::Assigned(_)) => false,
+        Some(BindingKind::Constant(_)) => false,
+    };
+    if base {
+        return invoke_r(n, vs, s);
+    }
+    match eval::eval_ir::read_global(n, &s.process) {
+        Outcome::Ok(_) => Flow::Threw(Exception::Unsupported),
+        Outcome::Thrown(y) => Flow::Threw(y),
+    }
+}
+
+/// `rv.main_vals`.
+fn main_vals(n: &[u8], vals: Vals, s: &mut RState) -> Flow
+    ensures { result ≡ (rv.main_vals n.now (vals, s.old)).0 }
+    ensures state { s.new ≡ (rv.main_vals n.now (vals, s.old)).1 }
+{
+    match vals {
+        Vals::Got(vs) => main_call_r(n, vs, s),
+        Vals::Stopped(x) => x,
+    }
+}
+
+/// A call of a global of Main by name (`rv.call_r`).
 fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
     ensures { result ≡ (rv.call_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.call_r (rv.reval f) c.now (reverse rev) s.old).1 }
@@ -222,7 +255,7 @@ fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
             let mut ps: Vec<Res> = Vec::new();
             pos_of(items, &mut ps);
             let vals = values_r(f, c, ps, s);
-            call_vals(&g, vals, s)
+            main_vals(&g, vals, s)
         }
         _ => Flow::Threw(Exception::Unsupported),
     }

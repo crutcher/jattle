@@ -80,8 +80,8 @@ one.
 
 `specs/Lower.antt` (#335), as JuliaLowering's `compile`: each form gives an operand that holds its
 value and emits the statements that compute it. A slot or a Main global is read by a statement of
-its own where it stands, so a call's arguments are read left to right; a call's callee is Base's
-name; `&&`, `||`, comparison chains and `if` branch to labels, their values meeting in a slot of
+its own where it stands, so a call's arguments are read left to right; a call's callee is a global
+of Main (#656), with Base's builtin behind a name Main doesn't bind; `&&`, `||`, comparison chains and `if` branch to labels, their values meeting in a slot of
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
@@ -111,10 +111,16 @@ and `getfield(next, 2)`, the variable taking the element (`take_slot`, `take_glo
 `elem`), then the body, `continue`'s label, `next = iterate(it, state)`, and back to the top. In a
 `for` of several specs, `break` leaves the whole of it and `continue` goes on with the latest spec,
 as Julia's (`loop_for`'s `later`). Differences from Julia 1.14's statements,
-kept until the values exist (#368): the callee is `Base`'s name where Julia reads `Main.:+` and calls
-it (M7), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
+kept until the values exist (#368): the callee is `Main.f` in the call, read when the call runs, where
+Julia reads `Main.:+` into a statement of its own first and calls it (the builtins aren't values yet,
+#667), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
 
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
+
+A call of a global of Main (`main_vals`, `main_call_r`, #656) is `eval_ir`'s with no method bodies:
+Base's builtin if Main doesn't bind the name or imports it; else the binding read, and no call of it
+(`not_called`: the read's exception, or `unsupported`). The refinement proves it by `mcall-sim` and
+`main-step` (`call-walks-main`, `call-walks-other`).
 
 `reval` runs resolved code (`Res`) as a tree: the semantics that `lower`'s code refines, against which #336's
 refinement theorem is proved one pass at a time. Linearizing is proved against `reval`, and the front
