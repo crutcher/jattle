@@ -1,0 +1,140 @@
+//! The subtype relation's decision (#560, `specs/Atoms.antt`): each function is its spec's, so
+//! `is_subtype` is `is_sub`, which `lemmas/Atoms.antt` proves sound and complete for `<:` as set
+//! inclusion (`specs/Sets.antt`).
+
+use core::marker::Model;
+use crate::{nominal_le, Decl, Node};
+
+ghost { use Rattle.types.specs.Atoms as sa };
+ghost { from native.List use length, drop };
+
+/// An atom, a prime piece of a type (`sa.Atom`): a declared type, `Any`, a tuple of atoms, or a
+/// `Vararg`'s long piece (its prefix, then any number of values of its tail's atoms).
+#[derive(Drop)]
+#[total]
+pub enum Atom {
+    Nom(u32),
+    Any,
+    Tup(Vec<Atom>),
+    Var(Vec<Atom>, Vec<Atom>),
+}
+
+impl Model for Atom {
+    ghost Value = { sa.Atom };
+    ghost Nom = { sa.anom };
+    ghost Any = { sa.aany };
+    ghost Tup = { λ ps. sa.atup (sa.to_atoms ps) };
+    ghost Var = { λ ps qs. sa.avar (sa.to_atoms ps) (sa.to_atoms qs) };
+}
+
+/// A copy (proved equal to the original).
+impl Clone for Atom {
+    ghost is_clone = { λ original copy. copy ≡ original };
+
+    #[total]
+    fn clone(&self) -> Atom {
+        match self {
+            Atom::Nom(d) => Atom::Nom(*d),
+            Atom::Any => Atom::Any,
+            Atom::Tup(ps) => Atom::Tup(ps.clone()),
+            Atom::Var(ps, qs) => Atom::Var(ps.clone(), qs.clone()),
+        }
+    }
+}
+
+/// Whether some part of `xs` covers `p` (`sa.cov_any`).
+fn cov_any(g: usize, store: &[Node], ds: &[Decl], p: &Atom, xs: &[u32]) -> bool
+    ensures { result ≡ sa.cov_any (λ q k. sa.cover g store.now ds.now q k) p.now xs.now }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if cover(g, store, ds, p, xs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether each atom is covered by its element type (`sa.cov_each`).
+fn cov_each(g: usize, store: &[Node], ds: &[Decl], ps: &[Atom], xs: &[u32]) -> bool
+    ensures { result ≡ sa.cov_each (λ q k. sa.cover g store.now ds.now q k) (sa.to_atoms ps.now) xs.now }
+{
+    if ps.len() != xs.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < ps.len() {
+        if !cover(g, store, ds, &ps[i], xs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `r` covers every atom (`sa.cov_all`).
+fn cov_all(g: usize, store: &[Node], ds: &[Decl], ps: &[Atom], r: u32) -> bool
+    ensures { result ≡ sa.cov_all (λ q k. sa.cover g store.now ds.now q k) (sa.to_atoms ps.now) r }
+{
+    let mut i: usize = 0;
+    while i < ps.len() {
+        if !cover(g, store, ds, &ps[i], r) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether the atoms are covered by the fixed element types, then the rest by `r`
+/// (`sa.cov_each_then`).
+fn cov_each_then(g: usize, store: &[Node], ds: &[Decl], ps: &[Atom], xs: &[u32], r: u32) -> bool
+    ensures { result ≡ sa.cov_each_then (λ q k. sa.cover g store.now ds.now q k) (sa.to_atoms ps.now) xs.now r }
+{
+    if ps.len() < xs.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < ps.len() {
+        let t = if i < xs.len() { xs[i] } else { r };
+        if !cover(g, store, ds, &ps[i], t) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether type `h` covers atom `p`, in at most `f` steps down the store (`sa.cover`).
+pub fn cover(f: usize, store: &[Node], ds: &[Decl], p: &Atom, h: u32) -> bool
+    ensures { result ≡ sa.cover f store.now ds.now p.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    let g = f - 1;
+    match &store[i] {
+        Node::Any => true,
+        Node::Bottom => false,
+        Node::Nominal(e) => match p {
+            Atom::Nom(d) => nominal_le(ds, *d, *e),
+            _ => false,
+        },
+        Node::Union(xs) => cov_any(g, store, ds, p, xs),
+        Node::Tuple(xs) => match p {
+            Atom::Tup(ps) => cov_each(g, store, ds, ps, xs),
+            _ => false,
+        },
+        Node::Vararg(xs, r) => match p {
+            Atom::Tup(ps) => cov_each_then(g, store, ds, ps, xs, *r),
+            Atom::Var(ps, qs) => cov_each_then(g, store, ds, ps, xs, *r) & cov_all(g, store, ds, qs, *r),
+            _ => false,
+        },
+        Node::TypeOf(_) => false,
+    }
+}
