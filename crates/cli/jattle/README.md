@@ -31,7 +31,8 @@ bazel-bin/crates/cli/jattle/jattle /tmp/a.jl
 - **What it does is `cli::session`'s** (#313): a pseudo-main with no IO, proved to give every effect
   of a run (the bytes for stdout and stderr, then the exit status) from the arguments and the file
   read. `main` only reads the arguments, the working directory, and the file
-  `cli::session::wanted_file` names (by its absolute path, as Julia opens it, #487), and performs
+  `cli::session::wanted_file` names (by its absolute path, as Julia opens it, #487), and which of
+  that path's prefixes is `HOME` (`home_tags`, for the `~` form), and performs
   the effects in order. That `main` does so is by reading it and by `tools/binary_check.py`, which runs
   this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
   `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
