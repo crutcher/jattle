@@ -157,33 +157,32 @@ args_r go c (rlater a ∷ xs) s = let r = go c a s in elim r.0 [
   | other ↦ (stopped other, r.1)
 ]
 
--- `f(args...; kws...)`: the first pass; the keyword values (the inline keywords', then the blocks')
--- and their tuple; the positional arguments; then `Core.kwcall`, which throws `kw_error`: no builtin
--- takes keywords.
+-- `f(args...; kws...)`, in stages that each take the last one's result (#707): the first pass
+-- (`kw_prep`); the keyword values, the inline keywords' (`kw_key`) then the blocks' (`kw_blk`), and
+-- their tuple; the positional arguments (`kw_tup`); then `Core.kwcall`, which reads the callee last and
+-- throws (`kw_fin`): no builtin takes keywords. A stage given a flow that isn't a value passes it on.
+abbrev pub kw_fin : List ℕ → Vals → RState → Flow × RState
+kw_fin f (stopped fl) s = (fl, s)
+kw_fin f (got pv) s = (threw (kw_read_error (read_global f (RState.process s))), s)
+
+abbrev pub kw_tup : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List RArg → Flow → RState → Flow × RState
+kw_tup go c f ps (value t) s = let rp = args_r go c ps s in kw_fin f rp.0 rp.1
+kw_tup go c f ps other s = (other, s)
+
+abbrev pub kw_blk : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List RArg → List Value → Vals → RState → Flow × RState
+kw_blk go c f ps kv (stopped fl) s = (fl, s)
+kw_blk go c f ps kv (got bv) s = let nt = invoke_r (bytes "tuple") (kv ++ bv) s in kw_tup go c f ps nt.0 nt.1
+
+abbrev pub kw_key : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List CallArg → List RArg → Vals → RState → Flow × RState
+kw_key go c f items ps (stopped fl) s = (fl, s)
+kw_key go c f items ps (got kv) s = let kb = values_r go c (blocks_of items) s in kw_blk go c f ps kv kb.0 kb.1
+
+abbrev pub kw_prep : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List CallArg → Prep → RState → Flow × RState
+kw_prep go c f items (halted fl) s = (fl, s)
+kw_prep go c f items (prepped ks ps) s = let ki = args_r go c ks s in kw_key go c f items ps ki.0 ki.1
+
 abbrev pub kw_r : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List CallArg → RState → Flow × RState
-kw_r go c f items s =
-  let p = prep_r go c items s in
-  elim p.0 [
-    | halted fl ↦ (fl, p.1)
-    | prepped ks ps ↦
-        let ki = args_r go c ks p.1 in
-        elim ki.0 [
-          | stopped fl ↦ (fl, ki.1)
-          | got kv ↦
-              let kb = values_r go c (blocks_of items) ki.1 in
-              elim kb.0 [
-                | stopped fl ↦ (fl, kb.1)
-                | got bv ↦
-                    let nt = invoke_r (bytes "tuple") (kv ++ bv) kb.1 in
-                    elim nt.0 [
-                      | value t ↦
-                          let rp = args_r go c ps nt.1 in
-                          elim rp.0 [ | stopped fl ↦ (fl, rp.1) | got pv ↦ (threw (kw_read_error (read_global f (RState.process rp.1))), rp.1) ]
-                      | other ↦ (other, nt.1)
-                    ]
-              ]
-        ]
-  ]
+kw_r go c f items s = let p = prep_r go c items s in kw_prep go c f items p.0 p.1
 
 -- `f(args...)` of a global of Main (`main_vals`); with keyword values, `kw_r`.
 abbrev pub call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
