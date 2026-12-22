@@ -46,8 +46,15 @@ trees (#21): reading in two parts (`trees-app`), on a deeper stack that is left 
 reads' sizes and spans adding up to the nodes' count and leaf bytes (`trees-sums`), and a forest taken
 off exactly by its size and span (`take-exact`). `Marks` holds `good` marks, the ones `emit` may close: a
 leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the marks at or below it
-(`good-emit`, through `forest-close`). The stream's functions say so in their clauses (`ensures keeps`,
-and `position`'s `good`); `keeps` is `unfoldable`, its steps rules of the default tactic.
+(`good-emit`, through `forest-close`). Every function that takes the parser's state says so in its clauses (#21):
+- **Requires:** its marks good (`requires good_X`, for each `Mark`, `CallState.mark`, `StrState.mark`, and
+  `BracketsState.start` when `has_start`).
+- **Ensures:** `keeps` up to the lowest of them, or the node count.
+- **`emit`:** requires its mark good and the leaves to cover the bytes read.
+- **`steal`:** moves bytes between two leaves, so it keeps every mark but one between them
+  (`keeps_but`, `good-steal`), given a good mark just after them. `dedent` keeps the string's mark,
+  given that every indentation has one (`indents_ok`), which `chunk_step` establishes and the string
+  loop carries.
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
 `validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`).
 
