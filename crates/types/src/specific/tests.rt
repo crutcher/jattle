@@ -2,7 +2,8 @@
 //! 1.14.0-rc1's `Base.morespecific` answers it, both ways.
 
 use super::more_specific;
-use crate::builtins::{DATATYPE, FLOAT64, INT64, INTEGER, REAL};
+use crate::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPEOFBOTTOM, UNION, UNIONALL};
+use crate::fast::is_subtype_fast;
 use crate::normal::{tuple_of, union_of};
 use crate::{builtins, intern, well_formed, Decl, Node};
 
@@ -97,4 +98,95 @@ fn orders_as_julia()
     assert!(both(&s, &ds, bottom, any) == (true, false));
     // Two distinct concrete types are unordered.
     assert!(both(&s, &ds, t_empty, t_int) == (false, false));
+}
+
+/// Whether `h` is a tuple type.
+#[partial]
+fn is_tuple(s: &[Node], h: u32) -> bool {
+    let i = h as usize;
+    if i >= s.len() {
+        return false;
+    }
+    match &s[i] {
+        Node::Tuple(_) => true,
+        Node::Vararg(_, _) => true,
+        _ => false,
+    }
+}
+
+/// The laws #639 asks for, on every pair of a universe of Stage A types: irreflexive, asymmetric,
+/// and, for tuples, `a <: b` and not `b <: a` give `a` more specific. (Proved: irreflexive,
+/// `more_specific-irrefl`.) Transitivity is false, and `orders_as_julia` pins two triples.
+#[test]
+#[partial]
+fn laws_hold_on_a_universe()
+    always io { ⊤ }
+{
+    let ds = builtins();
+    let mut s: Vec<Node> = Vec::new();
+    let mut all: Vec<u32> = Vec::new();
+    all.push(put(&mut s, Node::Any));
+    all.push(put(&mut s, Node::Bottom));
+    let decls = [INT64, INT8, FLOAT64, BOOL, NOTHING, REAL, INTEGER, SIGNED, NUMBER, DATATYPE, UNION, UNIONALL, TYPEEQ, TYPEOFBOTTOM];
+    for &d in decls.iter() {
+        all.push(put(&mut s, Node::Nominal(d)));
+    }
+    // The working set: the numeric tower's ends, `Any`, a kind, `TypeofBottom`, `Type{Int64}`, a union.
+    let any = put(&mut s, Node::Any);
+    let int = put(&mut s, Node::Nominal(INT64));
+    let integer = put(&mut s, Node::Nominal(INTEGER));
+    let real = put(&mut s, Node::Nominal(REAL));
+    let datatype = put(&mut s, Node::Nominal(DATATYPE));
+    let tb = put(&mut s, Node::Nominal(TYPEOFBOTTOM));
+    let type_int = put(&mut s, Node::TypeOf(int));
+    let float = put(&mut s, Node::Nominal(FLOAT64));
+    let float_int = uni(&mut s, &ds, &[float, int]);
+    let w = [any, int, integer, real, datatype, tb, type_int, float_int];
+    for &x in w.iter() {
+        all.push(put(&mut s, Node::TypeOf(x)));
+        all.push(tup(&mut s, &[x], None));
+        all.push(tup(&mut s, &[], Some(x)));
+        for &y in w.iter() {
+            all.push(uni(&mut s, &ds, &[x, y]));
+            all.push(tup(&mut s, &[x, y], None));
+            all.push(tup(&mut s, &[x], Some(y)));
+            // Unions of tuples of different lengths, which the shorter-tuple rule orders against
+            // `Tuple{}` and each other.
+            let t_x = tup(&mut s, &[x], None);
+            let t_xy = tup(&mut s, &[x, y], None);
+            all.push(uni(&mut s, &ds, &[t_x, t_xy]));
+            all.push(uni(&mut s, &ds, &[t_xy, y]));
+        }
+    }
+    all.push(tup(&mut s, &[], None));
+    assert!(s.len() <= 4294967296);
+    assert!(well_formed(&s));
+    let mut ordered: usize = 0;
+    let mut strict: usize = 0;
+    let mut i: usize = 0;
+    while i < all.len() {
+        let a = all[i];
+        assert!(!more_specific(&s, &ds, a, a));
+        let mut j: usize = 0;
+        while j < all.len() {
+            let b = all[j];
+            let ab = more_specific(&s, &ds, a, b);
+            if ab {
+                assert!(!more_specific(&s, &ds, b, a));
+                assert!(ordered < 4294967296);
+                ordered += 1;
+            }
+            if is_tuple(&s, a) && is_subtype_fast(&s, &ds, a, b) && !is_subtype_fast(&s, &ds, b, a) {
+                assert!(ab);
+                assert!(strict < 4294967296);
+                strict += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    // Not vacuous: more than 32,000 of the pairs are ordered (fewer than 48,000), and the subtype law
+    // applies to more than 5,000 (fewer than 7,000).
+    assert!(ordered > 32000);
+    assert!(strict > 5000);
 }
