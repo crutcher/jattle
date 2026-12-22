@@ -49,20 +49,22 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 
 1. Spec in `specs/`, then code and contract. `bazel run //crates/NAME:NAME.dev` (add `-- --only
    PREFIX`) after each edit, filtered: `| sed 's/\x1b\[[0-9;]*m//g' | grep -E '^error|^    goal'`.
-2. To learn a record's fields or a loop's name, give `record { zzz = ⊤; }`: the error lists them.
-3. `bazel build //crates/NAME` is the verdict. Grep its output for `did NOT complete`.
-4. **Plant bugs:** for each claim, change the code (an off-by-one, a flipped sign, a dropped check)
+2. When the output asks for imports ("add `from M use x`"), run `tools/fix_imports.py //crates/NAME:NAME`
+   (`--only PREFIX` too): it adds every one the errors name, and reruns until none is left.
+3. To learn a record's fields or a loop's name, give `record { zzz = ⊤; }`: the error lists them.
+4. `bazel build //crates/NAME` is the verdict. Grep its output for `did NOT complete`.
+5. **Plant bugs:** for each claim, change the code (an off-by-one, a flipped sign, a dropped check)
    and see the build refuse it, with `tools/plant.py` (inline: `--file F --old A --new B -- bazel build
    //crates/NAME`; several, from a JSON file). It locks out a second run, restores each file from a
    copy and checks it, on a signal too. **Never** `git checkout FILE` to undo a plant: it throws away
    uncommitted work.
-5. **When a proof passes on the first try, plant a false conclusion** in it. A file left out of the
+6. **When a proof passes on the first try, plant a false conclusion** in it. A file left out of the
    build passes silently.
-6. Compare with Julia where there is a driver: `tools/difftest.py CRATE --fuzz 20000 --seed N
+7. Compare with Julia where there is a driver: `tools/difftest.py CRATE --fuzz 20000 --seed N
    --no-build`, and hand-picked edges through the driver and `julia -e`.
-7. A law in the crate's `laws` package: `check` and `expect`, with `note!` and `verify_that!`. Break
+8. A law in the crate's `laws` package: `check` and `expect`, with `note!` and `verify_that!`. Break
    it once to see it fail readably.
-8. Mutation runs: `tools/mutants.py CRATE --all`; list equivalent survivors, with why, in
+9. Mutation runs: `tools/mutants.py CRATE --all`; list equivalent survivors, with why, in
    `tests/mutants/CRATE.txt`.
 
 ## Proof patterns that work here
