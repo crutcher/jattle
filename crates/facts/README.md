@@ -31,6 +31,7 @@ statement does.
 | `Arith` | Powers, the greatest common divisor, and division with remainders. |
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
+| `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -92,3 +93,12 @@ Before a lemma lands here, its first user has to use it.
   `Prim.Native.Nat`'s. Write facts against `native.List`, as the crates do.
 - **The 64 is a parameter.** `mod-low` and `count_ones-split` take the word width as an argument
   (`mod-low x r b 64 …`), so they serve any width, not only limbs of 64 bits.
+
+### `Fuel`
+- `fuel-stable F F' R R' N s s' ag f g a h`: `F f a h ≡ F' g a h` for `h < N` and fuels `f`, `g` above `h`,
+  when `F (suc f) a h ≡ R (F f) a h` and `F'`'s likewise below `N` (`Steps`), and `R` and `R'` agree at
+  `h` whenever what they read agrees below `h` (`StepsAgree`). `a` is an argument that may change from
+  call to call (a value); use `Unit {0}` for none. Two recursions over a store and a store that extends
+  it fit, as one recursion with itself does. Users: `types`' `atoms-stab`, `by_store-ext`, `member-ext`
+  (#604). A covering whose step also reads an equality of other handles (`types`' `cover-stab`) needs a
+  two-level argument and doesn't fit; nor does monotonicity in fuel (`lower`'s `EvalFuel`).

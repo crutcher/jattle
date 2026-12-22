@@ -12,6 +12,7 @@ from Rattle.types.specs use intern, find
 from std.Logic use inl, inr, ◌⊎◌
 from Rattle.types.specs.Sets use Value, Values, inst, tuple, foreign, tval, vnil, vcons, has, member, member_node, any_part, each, each_then, all_of,
     mem, WellFormed, parts_below, all_below
+from Rattle.facts.specs.Lemmas.Fuel use fuel-stable
 from Rattle.types.specs.Lemmas.Atoms use and-l, and-r, below-l, below-r, dec_opt
 from Rattle.types.specs.Kinds use kinds, kinds_node, by_store, splittable, bottomable, stable, tuplish, splittable_node, bottomable_node,
     stable_node, tuplish_node, any_by
@@ -108,25 +109,23 @@ all_by-cong p p' h ag (x ∷ xs) b = grind (ag x (below-l x h xs b), all_by-cong
 abbrev pub RuleCong : (List Node → (ℕ → Bool) → Node → Bool) → Type 0
 RuleCong rule = (s s' : List Node) (p p' : ℕ → Bool) (h : ℕ) (n : Node) → parts_below n h ≡ true → NAgree p p' h → rule s p n ≡ rule s' p' n
 
-pub by_store-ext-at : (rule : List Node → (ℕ → Bool) → Node → Bool) → RuleCong rule → (f g : ℕ) (store store' : List Node) → WellFormed store
-    → Prefix store store' → (h : ℕ) → h < length store → (o : Option Node) → get_elem? store h ≡ o
-    → NAgree (λ k. by_store rule f store' k) (λ k. by_store rule g store k) h
-    → by_store rule (suc f) store' h ≡ by_store rule (suc g) store h
-by_store-ext-at rule rc f g store store' wf pre h lt (some n) at ih =
-    let at' : get_elem? store' h ≡ some n = pre h lt ∙ at in
-    ap (λ o. elim o [ | some x ↦ rule store' (λ k. by_store rule f store' k) x | none ↦ false ]) at'
-      ∙ rc store' store (λ k. by_store rule f store' k) (λ k. by_store rule g store k) h n (wf h n at) ih
-      ∙ sym (ap (λ o. elim o [ | some x ↦ rule store (λ k. by_store rule g store k) x | none ↦ false ]) at)
-by_store-ext-at rule rc f g store store' wf pre h lt none at ih = absurd (lt-some store h lt at)
-
--- With fuel above `h`, a node fact is the same in `store` and in a store that agrees with it.
+-- With fuel above `h`, a node fact is the same in `store` and in a store that agrees with it (`fuel-stable`).
 pub by_store-ext : (rule : List Node → (ℕ → Bool) → Node → Bool) → RuleCong rule → (f g : ℕ) (store store' : List Node) → WellFormed store
     → Prefix store store' → (h : ℕ) → h < length store → suc h ≤ f → suc h ≤ g → by_store rule f store' h ≡ by_store rule g store h
-by_store-ext rule rc zero g store store' wf pre h lt lf lg = absurd (grind (lf))
-by_store-ext rule rc (suc f) zero store store' wf pre h lt lf lg = absurd (grind (lg))
-by_store-ext rule rc (suc f) (suc g) store store' wf pre h lt lf lg =
-    by_store-ext-at rule rc f g store store' wf pre h lt (get_elem? store h) refl
-      (λ k kl. by_store-ext rule rc f g store store' wf pre k (grind (kl, lt)) (grind (kl, lf)) (grind (kl, lg)))
+by_store-ext rule rc f g store store' wf pre h lt lf lg =
+    let R : List Node → (Unit {0} → ℕ → Bool) → Unit {0} → ℕ → Bool =
+      λ st q u k. elim (get_elem? st k) [ | some n ↦ rule st (λ j. q tt j) n | none ↦ false ] in
+    fuel-stable {A = Unit {0}} {X = Bool} (λ f' u k. by_store rule f' store' k) (λ f' u k. by_store rule f' store k) (R store') (R store) (length store)
+      (λ f' u k kl. refl) (λ f' u k kl. refl)
+      (λ q q' u k kl ag.
+        elim (dec_opt (get_elem? store k)) [
+          inl s ↦
+            ap (λ o. elim o [ | some n ↦ rule store' (λ j. q tt j) n | none ↦ false ]) (pre k kl ∙ s.1)
+              ∙ rc store' store (λ j. q tt j) (λ j. q' tt j) k s.0 (wf k s.0 s.1) (λ j jl. ag tt j jl)
+              ∙ sym (ap (λ o. elim o [ | some n ↦ rule store (λ j. q' tt j) n | none ↦ false ]) s.1)
+        | inr nn ↦ absurd (lt-some store k kl nn)
+        ])
+      f g tt h lt lf lg
 
 pub splittable-cong : RuleCong (λ s p n. splittable_node p n)
 splittable-cong s s' p p' h (Union xs) b ag = refl
@@ -200,28 +199,24 @@ kinds-ext store store' wf pre u lt =
     | inr nn ↦ absurd (lt-some store u lt nn)
     ]
 
-pub member-ext-at : (eqt : ℕ → ℕ → Bool) → (f g : ℕ) (store store' : List Node) (ds : List Decl) → WellFormed store → Prefix store store' → (h : ℕ) → h < length store
-    → (o : Option Node) → get_elem? store h ≡ o
-    → ((k : ℕ) → k < h → (w : Value) → member eqt f store' ds w k ≡ member eqt g store ds w k)
-    → (v : Value) → member eqt (suc f) store' ds v h ≡ member eqt (suc g) store ds v h
-member-ext-at eqt f g store store' ds wf pre h lt (some n) at ih v =
-    let at' : get_elem? store' h ≡ some n = pre h lt ∙ at in
-    let l : member eqt (suc f) store' ds v h ≡ member_node (λ w k. member eqt f store' ds w k) eqt (λ u. kinds store' u) ds v n =
-      ap (λ o. elim o [ | some x ↦ member_node (λ w k. member eqt f store' ds w k) eqt (λ u. kinds store' u) ds v x | none ↦ false ]) at' in
-    let r : member eqt (suc g) store ds v h ≡ member_node (λ w k. member eqt g store ds w k) eqt (λ u. kinds store u) ds v n =
-      ap (λ o. elim o [ | some x ↦ member_node (λ w k. member eqt g store ds w k) eqt (λ u. kinds store u) ds v x | none ↦ false ]) at in
-    l ∙ node-cong eqt (λ w k. member eqt f store' ds w k) (λ w k. member eqt g store ds w k) (λ u. kinds store' u) (λ u. kinds store u) h
-          (λ w k kl. ih k kl w) (λ u ul. kinds-ext store store' wf pre u (grind (ul, lt))) ds v n (wf h n at) ∙ sym r
-member-ext-at eqt f g store store' ds wf pre h lt none at ih v = absurd (lt-some store h lt at)
-
--- With fuel above `h`, the same values in `store` and in a store that agrees with it.
+-- With fuel above `h`, the same values in `store` and in a store that agrees with it (`fuel-stable`).
 pub member-ext : (eqt : ℕ → ℕ → Bool) → (f g : ℕ) (store store' : List Node) (ds : List Decl) → WellFormed store → Prefix store store' → (h : ℕ) → h < length store
     → suc h ≤ f → suc h ≤ g → (v : Value) → member eqt f store' ds v h ≡ member eqt g store ds v h
-member-ext eqt zero g store store' ds wf pre h lt lf lg v = absurd (grind (lf))
-member-ext eqt (suc f) zero store store' ds wf pre h lt lf lg v = absurd (grind (lg))
-member-ext eqt (suc f) (suc g) store store' ds wf pre h lt lf lg v =
-    member-ext-at eqt f g store store' ds wf pre h lt (get_elem? store h) refl
-      (λ k kl w. member-ext eqt f g store store' ds wf pre k (grind (kl, lt)) (grind (kl, lf)) (grind (kl, lg)) w) v
+member-ext eqt f g store store' ds wf pre h lt lf lg v =
+    let R : List Node → (Value → ℕ → Bool) → Value → ℕ → Bool =
+      λ st q w k. elim (get_elem? st k) [ | some n ↦ member_node q eqt (λ u. kinds st u) ds w n | none ↦ false ] in
+    fuel-stable {A = Value} {X = Bool} (λ f' w k. member eqt f' store' ds w k) (λ f' w k. member eqt f' store ds w k) (R store') (R store) (length store)
+      (λ f' w k kl. refl) (λ f' w k kl. refl)
+      (λ q q' w k kl ag.
+        elim (dec_opt (get_elem? store k)) [
+          inl s ↦
+            ap (λ o. elim o [ | some n ↦ member_node q eqt (λ u. kinds store' u) ds w n | none ↦ false ]) (pre k kl ∙ s.1)
+              ∙ node-cong eqt q q' (λ u. kinds store' u) (λ u. kinds store u) k (λ x j jl. ag x j jl)
+                  (λ u ul. kinds-ext store store' wf pre u (grind (ul, kl))) ds w s.0 (wf k s.0 s.1)
+              ∙ sym (ap (λ o. elim o [ | some n ↦ member_node q' eqt (λ u. kinds store u) ds w n | none ↦ false ]) s.1)
+        | inr nn ↦ absurd (lt-some store k kl nn)
+        ])
+      f g v h lt lf lg
 
 -- `mem` in a grown store.
 pub mem-ext : (eqt : ℕ → ℕ → Bool) → (store store' : List Node) (ds : List Decl) → WellFormed store → Prefix store store' → length store ≤ length store'
