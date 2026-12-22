@@ -59,7 +59,7 @@ lines are the cheap proxy: presubmit warns past 10,000 lines of code, specs and 
 3. `bazel run //crates/NAME:NAME.dev` rechecks what changed and prints open goals. Give each loop
    its invariant first.
 4. `bazel build //crates/NAME` is the verdict. `bazel test //...` runs the tests.
-5. Plant a bug for each claim and see the build refuse it.
+5. Plant a bug for each claim and see the build refuse it (`tools/plant.py`).
 
 ## Rules
 

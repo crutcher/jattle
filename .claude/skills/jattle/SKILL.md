@@ -50,8 +50,10 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 2. To learn a record's fields or a loop's name, give `record { zzz = ⊤; }`: the error lists them.
 3. `bazel build //crates/NAME` is the verdict. Grep its output for `did NOT complete`.
 4. **Plant bugs:** for each claim, change the code (an off-by-one, a flipped sign, a dropped check)
-   and see the build refuse it. Do it in a script that restores the file in a `finally`, from a copy.
-   **Never** `git checkout FILE` to undo a plant: it throws away uncommitted work.
+   and see the build refuse it, with `tools/plant.py` (inline: `--file F --old A --new B -- bazel build
+   //crates/NAME`; several, from a JSON file). It locks out a second run, restores each file from a
+   copy and checks it, on a signal too. **Never** `git checkout FILE` to undo a plant: it throws away
+   uncommitted work.
 5. **When a proof passes on the first try, plant a false conclusion** in it. A file left out of the
    build passes silently.
 6. Compare with Julia where there is a driver: `tools/difftest.py CRATE --fuzz 20000 --seed N

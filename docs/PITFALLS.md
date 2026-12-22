@@ -159,6 +159,9 @@ belongs to.
 - **A planting script that backs files up by base name clobbers one with another**: `specs/Atoms.antt`
   and `lemmas/Atoms.antt` shared `Atoms.antt.pb`, and the spec was "restored" with the lemmas' text.
   Name each backup by its whole path, and compare each restored file with a copy taken first.
+- **Plant with `tools/plant.py` (#650)**, which guards against the four entries below. Its own
+  pitfall: a check counts as catching the plant when it fails, so a check that greps for the failure
+  (`… | grep -q "did NOT complete"`) inverts it; give the command whose failure is the catch.
 - **Never run two planting scripts at once, or plant while anything builds or commits.** Two runs
   of one script shared its backup path: the second backed up a file the first had planted, and
   "restored" the plant. A commit and its presubmit then caught two other planted bugs in
