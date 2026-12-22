@@ -39,6 +39,7 @@ RATTLE = pathlib.Path(os.environ.get("RATTLE", ROOT.parent / "rattle"))
 
 DECL = re.compile(r"^\s*(?:abbrev |unfoldable )?pub ([^\s:]+) :(.*)$")
 RULESET = re.compile(r"^\s*pub ruleset ([^\s=]+)\s*=\s*\((.*)$")
+RECORD = re.compile(r"^\s*(?:pub )?record \S+ .*\bwhere\s*$")
 TOKEN = re.compile(r"[\w?'-]+|[^\s\w()]+")
 
 
@@ -85,8 +86,21 @@ def declarations():
             module = module_of(prefix, root, path)
             lines = path.read_text(errors="replace").splitlines()
             i = 0
+            record_indent = None
             while i < len(lines):
                 line = lines[i]
+                indent = len(line) - len(line.lstrip())
+                # A record's `pub` fields aren't lemmas to import: skip the record's indented body.
+                if record_indent is not None:
+                    if line.strip() and indent <= record_indent:
+                        record_indent = None
+                    else:
+                        i += 1
+                        continue
+                if RECORD.match(line):
+                    record_indent = indent
+                    i += 1
+                    continue
                 m = DECL.match(line)
                 r = RULESET.match(line)
                 if m or r:
@@ -95,7 +109,8 @@ def declarations():
                     start = i
                     # The statement goes on over indented lines, until the definition or a blank line.
                     while i + 1 < len(lines) and lines[i + 1].startswith((" ", "\t")) and lines[i + 1].strip() \
-                            and not lines[i + 1].lstrip().startswith(("--", "unfolding")):
+                            and not lines[i + 1].lstrip().startswith(("--", "unfolding")) \
+                            and not DECL.match(lines[i + 1]) and not RULESET.match(lines[i + 1]):
                         if m and re.match(rf"\s*{re.escape(name)}\b", lines[i + 1]):
                             break
                         i += 1
@@ -128,9 +143,12 @@ def score(query, name, statement, by_name):
     if by_name:
         return 1.0 if all(q in name for q in query) else None
     counts = collections.Counter(TOKEN.findall(statement) + [name])
+    # A name's pieces count too, but not on top of the statement's: `div mul le` finds `div-mul-le_self`,
+    # whose statement has `/` and `*`, while `drop drop` still asks the statement for two.
+    pieces = collections.Counter(w for w in re.split(r"[-_]", name) if w and w != name)
     wanted = collections.Counter(query)
     for q, n in wanted.items():
-        if (counts[q] or statement.count(q)) < n:
+        if max(counts[q] or statement.count(q), pieces[q]) < n:
             return None
     exact = sum(min(counts[q], n) for q, n in wanted.items())
     return exact + len(query) / (1 + len(statement) / 40)
