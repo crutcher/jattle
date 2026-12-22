@@ -263,7 +263,7 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                 Some(v) => {
                     if is_call(&l) {
                         let value = dsg(n, v);
-                        return def_of(sp.start, l, value);
+                        return def_of(n, sp.start, l, value);
                     }
                     let p = dsg(n, l);
                     let value = dsg(n, v);
@@ -748,11 +748,18 @@ fn for_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
-/// A parameter (`ds.param_of`): `x`, or `x::T` with `T` a name; else unsupported.
+/// A parameter (`ds.param_of`): `x`, or `x::T` with `T` a name or a curly of names; else unsupported.
 fn param_of(e: Expr) -> Core
     ensures { result ≡ ds.param_of e }
 {
     let (h, rev) = spine(e);
+    param_shape(h, rev)
+}
+
+/// A parameter by its spine, the arguments given the latest first (`ds.param_shape`).
+fn param_shape(h: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.param_shape h (reverse rev) }
+{
     match h {
         Expr::Sym(x, _) => {
             if rev.len() == 0 { Core::Param(x, None) } else { Core::Bad }
@@ -858,29 +865,183 @@ fn params_from(ps: Core, rev: Vec<Expr>) -> Core
     g
 }
 
-/// A definition starting at byte `at`, its signature `f(params…)` and its body: the method
-/// (`ds.def_of`); else unsupported.
-fn def_of(at: usize, sig: Expr, body: Core) -> Core
-    ensures { result ≡ ds.def_of at sig body }
+/// A definition starting at byte `at`, its signature `f(params…)` and its body: the method, or with
+/// defaults its methods (`ds.def_of`); else unsupported.
+fn def_of(n: u64, at: usize, sig: Expr, body: Core) -> Core
+    ensures { result ≡ ds.def_of (ds.dsg n) at sig body }
 {
     let (h, rev) = spine(sig);
     match h {
         Expr::Head(hd, _) => {
-            if same_head(hd, Head::Call) { def_args(at, rev, body) } else { Core::Bad }
+            if same_head(hd, Head::Call) { def_args(n, at, rev, body) } else { Core::Bad }
         }
         _ => Core::Bad,
     }
 }
 
-/// The method of a call's parts, given the latest first (`ds.def_args`).
-fn def_args(at: usize, rev: Vec<Expr>, body: Core) -> Core
-    ensures { result ≡ ds.def_args at (reverse rev) body }
+/// The method of a call's parts, given the latest first (`ds.def_args`), or with defaults its methods
+/// (#739).
+fn def_args(n: u64, at: usize, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.def_args (ds.dsg n) at (reverse rev) body }
 {
     let mut rest = rev;
     match rest.pop() {
-        Some(Expr::Sym(f, _)) => Core::Method(f, at, Box::new((params_from(Core::Head(Head::Tuple), rest), body))),
+        Some(Expr::Sym(f, _)) => {
+            if has_default(&rest) {
+                defaults_def(n, f, at, rest, body)
+            } else {
+                Core::Method(f, at, Box::new((params_from(Core::Head(Head::Tuple), rest), body)))
+            }
+        }
         _ => Core::Bad,
     }
+}
+
+// ---- Defaults (#739)
+
+/// Whether an expression's spine starts at a keyword's shape (`ds.kw_shaped`).
+fn kw_shaped(e: &Expr) -> bool
+    ensures { result ≡ ds.kw_shaped e.now }
+{
+    match e {
+        Expr::App(p) => kw_shaped(&p.0),
+        Expr::Kw => true,
+        _ => false,
+    }
+}
+
+/// Whether a parameter, given the latest first, is written with a default (`ds.has_default`).
+fn has_default(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.has_default (reverse rev.now) }
+{
+    match rev.split_last() {
+        None => false,
+        Some((p, init)) => kw_shaped(p) | has_default(init),
+    }
+}
+
+/// One more parameter, by its spine (`ds.step_shape`): with a default, or required.
+fn step(req: &mut Vec<(Vec<u8>, Option<PType>)>, opt: &mut Vec<(Vec<u8>, Option<PType>, Expr)>, ok: &mut bool, h: Expr, rev: Vec<Expr>)
+    ensures { (req.new, opt.new, ok.new) ≡ ds.step_shape (req.old, opt.old, ok.old) h (reverse rev) }
+{
+    let kw = match &h {
+        Expr::Kw => true,
+        _ => false,
+    };
+    if kw & (rev.len() == 2) {
+        let mut rest = rev;
+        match rest.pop() {
+            Some(p) => match rest.pop() {
+                Some(v) => match param_of(p) {
+                    Core::Param(x, t) => opt.push((x, t, v)),
+                    _ => *ok = false,
+                },
+                None => *ok = false,
+            },
+            None => *ok = false,
+        }
+        return;
+    }
+    match param_shape(h, rev) {
+        Core::Param(x, t) => {
+            *ok = *ok & (opt.len() == 0);
+            req.push((x, t));
+        }
+        _ => *ok = false,
+    }
+}
+
+/// A method's parameters (`ds.signature`): those required, then those with defaults that it takes.
+fn signature(req: &[(Vec<u8>, Option<PType>)], pre: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.signature req.now pre.now }
+{
+    let mut g = Core::Head(Head::Tuple);
+    for r in req {
+        g = app(g, Core::Param(r.0.clone(), copy_ptype(&r.1)));
+    }
+    for o in pre {
+        g = app(g, Core::Param(o.0.clone(), copy_ptype(&o.1)));
+    }
+    g
+}
+
+/// The function called with every parameter (`ds.self_call`).
+fn self_call(f: &[u8], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.self_call f.now req.now opt.now }
+{
+    let mut g = app(Core::Head(Head::Call), Core::Ref(name_of(f)));
+    for r in req {
+        g = app(g, Core::Ref(r.0.clone()));
+    }
+    for o in opt {
+        g = app(g, Core::Ref(o.0.clone()));
+    }
+    g
+}
+
+/// A name, copied.
+fn name_of(f: &[u8]) -> Vec<u8>
+    ensures { result ≡ f.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    base::print::append(&mut v, f);
+    v
+}
+
+/// The defaults a method doesn't take, each assigned in order, then `c` (`ds.fill`).
+fn fill(n: u64, at: usize, post: &[(Vec<u8>, Option<PType>, Expr)], c: Core) -> Core
+    ensures { result ≡ ds.fill (ds.dsg n) at post.now c }
+{
+    match post.split_first() {
+        None => c,
+        Some((x, rest)) => {
+            let v = dsg(n, ast::copy_expr(&x.2));
+            let tail = fill(n, at, rest, c);
+            Core::Seq(Box::new((Core::Assign(x.0.clone(), Span { start: at, stop: at }, Box::new(v)), tail)))
+        }
+    }
+}
+
+/// The methods that take the first `k` defaults, each with one more, then the one that takes them all
+/// (`ds.methods_split`).
+fn methods_split(n: u64, f: &[u8], at: usize, req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)], k: usize, body: Core) -> Core
+    ensures { result ≡ ds.methods_split (ds.dsg n) f.now at req.now opt.now (take k opt.now) (drop k opt.now) body }
+{
+    if k >= opt.len() {
+        return Core::Method(name_of(f), at, Box::new((signature(req, opt), body)));
+    }
+    // The method that takes the first `k`: `opt[k]` is the first default it fills.
+    let first = &opt[k];
+    let _ = first.0.len();
+    let (pre, post) = opt.split_at(k);
+    let call = self_call(f, req, opt);
+    let short = Core::Method(name_of(f), at, Box::new((signature(req, pre), fill(n, at, post, call))));
+    let rest = methods_split(n, f, at, req, opt, k + 1, body);
+    Core::Seq(Box::new((short, rest)))
+}
+
+/// A definition with defaults, its parameters given the latest first (`ds.defaults_def`): its methods,
+/// or unsupported.
+fn defaults_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.defaults_def (ds.dsg n) f at (reverse rev) body }
+{
+    let mut req: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+    let mut opt: Vec<(Vec<u8>, Option<PType>, Expr)> = Vec::new();
+    let mut ok = true;
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(p) => {
+                let (h, args) = spine(p);
+                step(&mut req, &mut opt, &mut ok, h, args);
+            }
+            None => {}
+        }
+    }
+    if !ok {
+        return Core::Bad;
+    }
+    methods_split(n, &f, at, &req, &opt, 0, body)
 }
 
 /// Whether a tree defines a function or a method (`ds.has_def`, #656).
@@ -930,7 +1091,7 @@ fn function_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
         Some(sig) => match rest.pop() {
             Some(body) => {
                 let b = dsg(n, body);
-                def_of(at, sig, b)
+                def_of(n, at, sig, b)
             }
             None => Core::Bad,
         },

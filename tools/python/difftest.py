@@ -602,7 +602,8 @@ def gen_def_run_program(c):
     two methods of one name can be ambiguous (both `MethodError`). Type values (`Int`, `Bool`) are
     atoms too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
     `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples `(1, true)` and
-    `()` as atoms (#739). Ends
+    `()` as atoms (#739). Now and then a default for the last parameter, and calls that leave it out
+    (#739). Ends
     with `nothing`, so that no function is the outcome."""
     names = [b"f", b"g", b"h"]
     params = [b"a", b"b"]
@@ -631,8 +632,13 @@ def gen_def_run_program(c):
         me = names[c.draw(2)]
         arity = c.draw(2)
         ps = params[:arity]
-        sig = me + b"(" + b", ".join(p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type", b"::Union{Int, Bool}",
-                                                b"::Tuple{Int, Bool}", b"::Union{Bool, DataType}"][c.draw(9)] for p in ps) + b")"
+        typed = [p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type", b"::Union{Int, Bool}",
+                      b"::Tuple{Int, Bool}", b"::Union{Bool, DataType}"][c.draw(9)] for p in ps]
+        # Now and then the last parameter has a default, which may read the ones before it (#739).
+        default = arity > 0 and c.draw(2) == 0
+        if default:
+            typed[-1] += b" = " + expr(1, ps[:-1], me)
+        sig = me + b"(" + b", ".join(typed) + b")"
         body = expr(2, ps, me)
         k = c.draw(2)
         if k == 0:
@@ -643,6 +649,8 @@ def gen_def_run_program(c):
             cond = expr(1, ps, me) + b" < " + expr(1, ps, me)
             text = b"function " + sig + b"\n    if " + cond + b"\n        return " + expr(1, ps, me) + b"\n    end\n    " + body + b"\nend"
         defined.append((me, arity))
+        if default:
+            defined.append((me, arity - 1))
         return text
 
     stmts = [definition() for _ in range(1 + c.draw(2))]
