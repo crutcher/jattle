@@ -365,5 +365,5 @@ M7's model:
      theorem holds; some after, when a call dispatches even with no methods); and Julia's errors for a
      definition over a value, an assignment to a function's name and a repeated parameter. The
      ambiguity's message is #642's;
-   - **4e:** `TypeEgal` (#680), type values and calls with them (4e-2), `Type{T}` in signatures (4e-3).
+   - **4e:** `TypeEgal` (#680), type values and calls with them (#682), types read as values by `define_method` (#683), and `Type{T}` and `Type` in signatures: lowering emits `Core.apply_type(Main.Type, Main.T)` as 1.14 does, and eval interns `Type{T}` (4e-3b). `Type` alone is `Core.AnyType`'s handle, and a call with it as a value isn't supported (`UnionAll` isn't modelled).
 5. **`MethodError` messages:** no method and ambiguous, then the closest candidates.

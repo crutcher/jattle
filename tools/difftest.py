@@ -600,7 +600,8 @@ def gen_def_run_program(c):
     them, printed. A body calls only functions defined before it, by other names, so no call recurses
     and every program ends. The arguments are `Int64`s and `Bool`s, so some calls have no method, and
     two methods of one name can be ambiguous (both `MethodError`). Type values (`Int`, `Bool`) are
-    atoms too, and `::DataType` an annotation, so that calls dispatch on `Core.TypeEgal{T}` (#655). Ends
+    atoms too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
+    `Core.TypeEgal{T}` (#655). Ends
     with `nothing`, so that no function is the outcome."""
     names = [b"f", b"g", b"h"]
     params = [b"a", b"b"]
@@ -629,7 +630,7 @@ def gen_def_run_program(c):
         me = names[c.draw(2)]
         arity = c.draw(2)
         ps = params[:arity]
-        sig = me + b"(" + b", ".join(p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType"][c.draw(4)] for p in ps) + b")"
+        sig = me + b"(" + b", ".join(p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type"][c.draw(6)] for p in ps) + b")"
         body = expr(2, ps, me)
         k = c.draw(2)
         if k == 0:

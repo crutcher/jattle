@@ -27,6 +27,7 @@ from Rattle.base.specs use Value, bool, int, nothing, ok, thrown
 from native.Bool use eqb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit
+from Rattle.lower.specs.Desugar use PType, tname, ttype
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters
 from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn
@@ -551,11 +552,16 @@ for_node go c later it body b =
 
 -- ---- Definitions (#656)
 
--- A method's types, as `define_method` takes them: a name, Main's; untyped, `Core.Any`.
-abbrev pub type_ops : List (Option (List ℕ)) → List LOperand
-type_ops [] = []
-type_ops (some t ∷ ts) = l_global main t ∷ type_ops ts
-type_ops (none ∷ ts) = l_global core (bytes "Any") ∷ type_ops ts
+-- A method's type, as `define_method` takes it: a name, Main's; `Type{T}`, the value of
+-- `Core.apply_type(Main.Type, Main.T)`, as 1.14 computes it (#655); untyped, `Core.Any`.
+abbrev pub type_op : Option PType → Build → LOperand × Build
+type_op (some (tname t)) b = (l_global main t, b)
+type_op (some (ttype t)) b = emit (l_call (l_global core (bytes "apply_type") ∷ l_global main (bytes "Type") ∷ l_global main t ∷ [])) b
+type_op none b = (l_global core (bytes "Any"), b)
+
+abbrev pub type_ops : List (Option PType) → Build → List LOperand × Build
+type_ops [] b = ([], b)
+type_ops (t ∷ ts) b = ((type_op t b).0 ∷ (type_ops ts (type_op t b).1).0, (type_ops ts (type_op t b).1).1)
 
 -- A body kept for the statement's bodies.
 abbrev pub add_def : Def → Build → Build
@@ -572,10 +578,12 @@ fn_decl_node f b = emit (l_atom (l_global main f)) (declared f b)
 
 -- A method: declared; its `define_method` (its types; its body the next of the program's), the world
 -- advanced again; and the function the value, as 1.14 lowers one.
-abbrev pub method_node : List ℕ → List (List ℕ) → List (Option (List ℕ)) → Res → Build → LOperand × Build
+abbrev pub method_node : List ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
 method_node f ns ts body b =
-  let b1 = declared f b in
-  let b2 = emit_ (l_define_method f (type_ops ts) (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
+  let b0 = declared f b in
+  let to = type_ops ts b0 in
+  let b1 = to.1 in
+  let b2 = emit_ (l_define_method f to.0 (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
   let b3 = add_def (record { names = ns; nargs = sat_add (length ts) 1; body = body }) b2 in
   emit (l_atom (l_global main f)) (emit_ l_latestworld b3)
 

@@ -15,7 +15,8 @@ use crate::define;
 use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Defs, Event, Process};
 use dispatch::{dispatch, Dispatched};
 use types::type_of::{type_value, typeof_value};
-use types::{well_formed, Node};
+use types::builtins::ANYTYPE;
+use types::{intern, well_formed, Node};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
 ghost { use Rattle.eval.specs.Monad as mo };
@@ -334,6 +335,45 @@ fn empty_process() -> Process {
 }
 
 /// A builtin's call (`spec.builtin_call`): its name, then its arguments in order.
+/// Whether a callee is `Core.apply_type` (`spec.is_apply_type`, #655).
+fn is_apply_type(f: &Operand) -> bool
+    ensures { result ≡ spec.is_apply_type f.now }
+{
+    match f {
+        Operand::Global(Module::Core, n) => same(n, b"apply_type"),
+        _ => false,
+    }
+}
+
+/// `Core.apply_type(Type, T)` (`spec.apply_type_m`, #655): `Type{T}`, interned, printed `Type{…}`; any
+/// other application isn't supported yet.
+fn apply_type(vs: &[Value], m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.apply_type_m vs.now m.old).0 }
+    ensures { m.new ≡ (spec.apply_type_m vs.now m.old).1 }
+{
+    if vs.len() != 2 {
+        return Valued::Fail(Exception::Unsupported);
+    }
+    let (t, s) = match (&vs[0], &vs[1]) {
+        (Value::Type(t, _), Value::Type(h, s)) => {
+            if *t != ANYTYPE {
+                return Valued::Fail(Exception::Unsupported);
+            }
+            (*h, s)
+        }
+        _ => return Valued::Fail(Exception::Unsupported),
+    };
+    let k = intern(&mut m.process.defs.store, Node::TypeOf(t));
+    if k >= 4294967296 {
+        return Valued::Fail(Exception::Unsupported);
+    }
+    let mut shown: Vec<u8> = Vec::new();
+    shown.extend_from_slice(b"Type{");
+    shown.extend_from_slice(s);
+    shown.push(b'}');
+    Valued::Done(Value::Type(k as u32, shown))
+}
+
 fn builtin_call(ci: &CodeInfo, f: &Operand, args: &[Operand], m: &mut Machine) -> Valued
     ensures { result ≡ (spec.builtin_call ci.now f.now args.now m.old).0 }
     ensures { m.new ≡ (spec.builtin_call ci.now f.now args.now m.old).1 }
@@ -346,6 +386,9 @@ fn builtin_call(ci: &CodeInfo, f: &Operand, args: &[Operand], m: &mut Machine) -
         Values::Done(vs) => vs,
         Values::Fail(e) => return Valued::Fail(e),
     };
+    if is_apply_type(f) {
+        return apply_type(&vs, m);
+    }
     let mut out: Vec<u8> = Vec::new();
     let o = builtins::call(&n, &vs, &mut out);
     printed(&mut m.process, out);

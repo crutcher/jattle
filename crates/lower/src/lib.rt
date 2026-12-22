@@ -34,6 +34,39 @@ impl Model for Kind {
     ghost Neutral = { ds.neutral };
 }
 
+/// A parameter's type (`ds.PType`, #655): a name, or `Type{T}` of a name.
+#[derive(Drop)]
+pub enum PType {
+    Name(Vec<u8>),
+    TypeOf(Vec<u8>),
+}
+
+impl Model for PType {
+    ghost Value = { ds.PType };
+    ghost Name = { ds.tname };
+    ghost TypeOf = { ds.ttype };
+}
+
+/// A parameter's type, copied.
+pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
+    ensures { result ≡ t.now }
+{
+    match t {
+        Some(PType::Name(x)) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, x);
+            Some(PType::Name(out))
+        }
+        Some(PType::TypeOf(x)) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, x);
+            Some(PType::TypeOf(out))
+        }
+        None => None,
+    }
+}
+
+
 /// The core tree (`ds.Core`): what scope resolution sees. See `specs/Desugar.antt` for each form.
 #[derive(Drop)]
 #[total]
@@ -68,7 +101,7 @@ pub enum Core {
     /// A method's definition: its function's name, then its parameters and its body (#656).
     Method(Vec<u8>, Box<(Core, Core)>),
     /// A parameter: its name, and its type's name (none: untyped).
-    Param(Vec<u8>, Option<Vec<u8>>),
+    Param(Vec<u8>, Option<PType>),
     Bad,
 }
 
@@ -717,6 +750,43 @@ fn param_of(e: Expr) -> Core
     }
 }
 
+/// `Type{T}`'s parameters, given the latest first (`ds.ptype_curly`): `Type` and a name (#655).
+fn ptype_curly(rev: Vec<Expr>) -> Option<PType>
+    ensures { result ≡ ds.ptype_curly (reverse rev) }
+{
+    if rev.len() != 2 {
+        return None;
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(c, _)) => match rest.pop() {
+            Some(Expr::Sym(t, _)) => {
+                if same(&c, b"Type") { Some(PType::TypeOf(t)) } else { None }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A parameter's type (`ds.ptype_of`): a name, or `Type{T}` with `T` a name.
+fn ptype_of(e: Expr) -> Option<PType>
+    ensures { result ≡ ds.ptype_of e }
+{
+    match e {
+        Expr::Sym(t, _) => Some(PType::Name(t)),
+        other => {
+            let (h, rev) = spine(other);
+            match h {
+                Expr::Head(hd, _) => {
+                    if same_head(hd, Head::Curly) { ptype_curly(rev) } else { None }
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
 /// `x::T`'s parts, given the latest first (`ds.param_typed`).
 fn param_typed(rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.param_typed (reverse rev) }
@@ -727,8 +797,11 @@ fn param_typed(rev: Vec<Expr>) -> Core
     let mut rest = rev;
     match rest.pop() {
         Some(Expr::Sym(x, _)) => match rest.pop() {
-            Some(Expr::Sym(t, _)) => Core::Param(x, Some(t)),
-            _ => Core::Bad,
+            Some(t) => match ptype_of(t) {
+                Some(p) => Core::Param(x, Some(p)),
+                None => Core::Bad,
+            },
+            None => Core::Bad,
         },
         _ => Core::Bad,
     }
