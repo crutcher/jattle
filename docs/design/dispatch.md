@@ -309,8 +309,11 @@ M7's model:
   - `Int64`, `Float64`, `Bool`, `Nothing`, a tuple of its elements' types, and `UnitRange{Int64}`
     (a nominal type for now).
   - Each function gets a declaration of its own, under a new `Function`.
-  - A type value gives `TypeEgal{T}`. That node is a layer of its own, and until it exists, a call
-    with a type-valued argument is `Unsupported`.
+  - A type value gives `TypeEgal{T}` (#655: the node in #680; the values in 4e-2).
+- **Type values** (4e-2): `Value::Type(handle, shown)`, the handle in the process's store, which
+  starts `seeded` (each builtin at its own index, then `Any`) so that reading a name needs no
+  interning; `===` compares handles. A name Main can see gives one: `Int`, `UInt`, `Any`, and the
+  builtins Julia prints without `Core.`. A `MethodError` names it `::Core.TypeEgal{T}`, as 1.14 does.
 - **The builtins become functions, each with one `Tuple{typeof(f), Vararg{Any}}` entry,** as Core
   registers its builtins. Their bodies are the host operations, which keep deciding their own
   `MethodError`s. This stays faithful because a program can't extend Base's functions implicitly
@@ -362,5 +365,5 @@ M7's model:
      theorem holds; some after, when a call dispatches even with no methods); and Julia's errors for a
      definition over a value, an assignment to a function's name and a repeated parameter. The
      ambiguity's message is #642's;
-   - **4e:** `TypeEgal`, and type-valued arguments.
+   - **4e:** `TypeEgal` (#680), type values and calls with them (4e-2), `Type{T}` in signatures (4e-3).
 5. **`MethodError` messages:** no method and ambiguous, then the closest candidates.

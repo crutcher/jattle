@@ -1,13 +1,16 @@
 //! A value's type, as a handle in the store (#652, M7; `specs/Typeof.antt`): Julia's `typeof` for the
 //! values `base` has. A tuple's type is the tuple of its elements' types, interned bottom-up; a range's
-//! is `UnitRange{Int64}`. And `declare_function`, a function's own declaration, `typeof(f)`.
+//! is `UnitRange{Int64}`; a type's, `Core.TypeEgal{T}` (`egal_of`). And `declare_function`, a function's
+//! own declaration, `typeof(f)`; `seeded`, the store a process starts from, and `type_value`, the type a
+//! name gives (#655).
 
 use base::values::Value;
 use crate::builtins::{
     BOOL, BUILTIN, DATATYPE, FLOAT64, FUNCTION, INT64, NOTHING, TYPEEGAL, TYPEEQ, TYPEOFBOTTOM, UNION, UNITRANGE_INT64,
 };
 use crate::normal::tuple_of;
-use crate::{intern, Decl, Node};
+use crate::builtins::{COUNT, UINT64};
+use crate::{builtin, intern, Decl, Node};
 
 ghost { use Rattle.types.specs.Typeof as sty };
 ghost { from Rattle.base.specs use tuple, of_list };
@@ -26,6 +29,7 @@ pub fn typeof_value(store: &mut Vec<Node>, v: &Value) -> Option<usize>
         Value::Nothing => Some(intern(store, Node::Nominal(NOTHING))),
         Value::Range(_, _) => Some(intern(store, Node::Nominal(UNITRANGE_INT64))),
         Value::Function(d, _) => Some(intern(store, Node::Nominal(*d))),
+        Value::Type(h, _) => egal_of(store, *h),
         Value::Tuple(xs) => {
             let mut hs: Vec<u32> = Vec::new();
             let mut i: usize = 0;
@@ -92,3 +96,73 @@ pub fn declare_function(ds: &mut Vec<Decl>, name: &[u8], builtin: bool) -> usize
 
 #[cfg(test)]
 mod tests;
+
+// ---- Type values (#655)
+
+/// The store a process starts from (`sty.seeded`): each builtin's nominal node at its own index, then
+/// `Any`, so that a type's name gives its handle with no interning.
+pub fn seeded() -> Vec<Node>
+    ensures { result ≡ sty.seeded }
+{
+    let mut out: Vec<Node> = Vec::new();
+    let mut i: usize = 0;
+    while i < COUNT {
+        out.push(Node::Nominal(i as u32));
+        i += 1;
+    }
+    out.push(Node::Any);
+    out
+}
+
+/// Whether two names are the same bytes (`specs.same_list`).
+fn same_name(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same_list a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The first visible builtin named `name` (`sty.named_from name 0 COUNT`): one Julia prints without
+/// `Core.`.
+fn named(name: &[u8]) -> Option<u32>
+    ensures { result ≡ sty.named_from name.now 0 types.builtins-COUNT }
+{
+    let mut i: usize = 0;
+    while i < COUNT {
+        let d = builtin(i);
+        if same_name(&d.name, name) & ((d.flags / 16) % 2 == 0) {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The type value a name gives, as its handle in `seeded` and how Julia prints it (`sty.type_value`):
+/// `Int` and `UInt` (`Int64` and `UInt64`), `Any`, or a visible builtin's own name.
+pub fn type_value(name: &[u8]) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ sty.type_value name.now }
+{
+    if same_name(name, b"Int") {
+        return Some((INT64, b"Int64".to_vec()));
+    }
+    if same_name(name, b"UInt") {
+        return Some((UINT64, b"UInt64".to_vec()));
+    }
+    if same_name(name, b"Any") {
+        return Some((COUNT as u32, name.to_vec()));
+    }
+    match named(name) {
+        Some(d) => Some((d, name.to_vec())),
+        None => None,
+    }
+}

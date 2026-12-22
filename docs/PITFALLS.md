@@ -188,6 +188,14 @@ belongs to.
   size and its modification time to the second. Restoring a planted `tools/*.py` from a copy of the same
   size within the same second keeps the planted bytecode, and the tests fail on correct code (#515).
   After restoring, delete `tools/__pycache__`, or plant with a change of size.
+- **A background presubmit's "exit code 0" is its wrapper's.** Run as `tools/presubmit.sh > out;
+  echo "presubmit-exit $?" >> out`, the task reports the `echo`'s status. Read the `presubmit-exit`
+  line, and gate the push on it (`grep -q 'presubmit-exit 0' out && git push …`): #680 was pushed
+  and opened on a failed run.
+- **Changing a difftest generator reshuffles the presubmit's seed-1 cases.** A rare known-slow
+  case (#644) then fails the gate on a layer that didn't cause it. Find which part is slow
+  (`time` the driver on the case, and on it with the new construct swapped out) before deciding
+  whose fix it is.
 
 ## Shell
 
