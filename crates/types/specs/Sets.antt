@@ -2,7 +2,9 @@
 -- the set of its values, and `a <: b` holds when every value of `a` is a value of `b`. Abstract types
 -- are open: each has a value of its own, a generic witness that stands for an instance of a concrete
 -- subtype no declaration names yet, so an abstract type is never just the union of its known
--- subtypes. `Type{T}`'s values are types, which come with #562; until then it has none here.
+-- subtypes. `Type{T}`'s values are types (#562): `tval k t`, a type object of kind `k` equal to `t`.
+-- Equality of types is a parameter, `eqt`, of membership: the decision's own (`specs/Atoms.antt`'s
+-- `teq`) is proved an equivalence, and to be the equality of the members this gives.
 from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
 from native.Bool use eqb, ltb
 from native.List use length, get_elem?
@@ -12,6 +14,7 @@ from std.Option use Option, some, none
 from std.Path use ◌≡◌
 from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
 from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Kinds use kinds
 
 mutual
   -- A value: an instance of declaration `d` (for an abstract `d`, its generic witness), a tuple, or
@@ -21,6 +24,8 @@ mutual
     inst : ℕ → Value
     tuple : Values → Value
     foreign : Value
+    -- A type object of kind `k` (a kind declaration), equal to the type at handle `t`.
+    tval : ℕ → ℕ → Value
   pub data Values : Type 0 where
     vnil : Values
     vcons : Value → Values → Values
@@ -50,32 +55,44 @@ each_then m vs [] r = all_of m vs r
 each_then m vnil (t ∷ ts) r = false
 each_then m (vcons v vs) (t ∷ ts) r = m v t && each_then m vs ts r
 
-abbrev pub member_node : (Value → ℕ → Bool) → List Decl → Value → Node → Bool
-member_node m ds v Any = true
-member_node m ds v Bottom = false
-member_node m ds (inst d) (Nominal e) = nominal_le ds d e
-member_node m ds (tuple vs) (Nominal e) = false
-member_node m ds foreign (Nominal e) = false
-member_node m ds v (Union xs) = any_part m v xs
-member_node m ds (tuple vs) (Tuple xs) = each m vs xs
-member_node m ds (inst d) (Tuple xs) = false
-member_node m ds foreign (Tuple xs) = false
-member_node m ds (tuple vs) (Vararg xs r) = each_then m vs xs r
-member_node m ds (inst d) (Vararg xs r) = false
-member_node m ds foreign (Vararg xs r) = false
-member_node m ds v (TypeOf t) = false
+-- Whether `k` is in the list.
+abbrev pub has : ℕ → List ℕ → Bool
+has k [] = false
+has k (x ∷ xs) = eqb k x || has k xs
 
--- Whether `v` is a value of type `h`, in at most `f` steps down the store.
-abbrev pub member : ℕ → List Node → List Decl → Value → ℕ → Bool
-member zero store ds v h = false
-member (suc f) store ds v h = elim (get_elem? store h) [
-  | some n ↦ member_node (λ w k. member f store ds w k) ds v n
+-- `Type{u}` holds the type objects equal to `u` (`eqt`), of `u`'s kinds (`ks`); a kind holds its objects.
+abbrev pub member_node : (Value → ℕ → Bool) → (ℕ → ℕ → Bool) → (ℕ → List ℕ) → List Decl → Value → Node → Bool
+member_node m eqt ks ds v Any = true
+member_node m eqt ks ds v Bottom = false
+member_node m eqt ks ds (inst d) (Nominal e) = nominal_le ds d e
+member_node m eqt ks ds (tuple vs) (Nominal e) = false
+member_node m eqt ks ds foreign (Nominal e) = false
+member_node m eqt ks ds (tval k t) (Nominal e) = nominal_le ds k e
+member_node m eqt ks ds v (Union xs) = any_part m v xs
+member_node m eqt ks ds (tuple vs) (Tuple xs) = each m vs xs
+member_node m eqt ks ds (inst d) (Tuple xs) = false
+member_node m eqt ks ds foreign (Tuple xs) = false
+member_node m eqt ks ds (tval k t) (Tuple xs) = false
+member_node m eqt ks ds (tuple vs) (Vararg xs r) = each_then m vs xs r
+member_node m eqt ks ds (inst d) (Vararg xs r) = false
+member_node m eqt ks ds foreign (Vararg xs r) = false
+member_node m eqt ks ds (tval k t) (Vararg xs r) = false
+member_node m eqt ks ds (tval k t) (TypeOf u) = has k (ks u) && eqt t u
+member_node m eqt ks ds (inst d) (TypeOf u) = false
+member_node m eqt ks ds (tuple vs) (TypeOf u) = false
+member_node m eqt ks ds foreign (TypeOf u) = false
+
+-- Whether `v` is a value of type `h`, in at most `f` steps down the store, types equal by `eqt`.
+abbrev pub member : (ℕ → ℕ → Bool) → ℕ → List Node → List Decl → Value → ℕ → Bool
+member eqt zero store ds v h = false
+member eqt (suc f) store ds v h = elim (get_elem? store h) [
+  | some n ↦ member_node (λ w k. member eqt f store ds w k) eqt (λ u. kinds store u) ds v n
   | none ↦ false
 ]
 
 -- In a well-formed store a node's parts come before it, so as many steps as nodes are enough.
-abbrev pub mem : List Node → List Decl → Value → ℕ → Bool
-mem store ds v h = member (length store) store ds v h
+abbrev pub mem : (ℕ → ℕ → Bool) → List Node → List Decl → Value → ℕ → Bool
+mem eqt store ds v h = member eqt (length store) store ds v h
 
 -- ---- Well-formed stores and values
 
@@ -102,6 +119,7 @@ abbrev mutual
   valid ds (inst d) = ltb d (length ds)
   valid ds (tuple vs) = valid_all ds vs
   valid ds foreign = true
+  valid ds (tval k t) = ltb k (length ds)
   pub valid_all : List Decl → Values → Bool
   valid_all ds vnil = true
   valid_all ds (vcons v vs) = valid ds v && valid_all ds vs
@@ -109,5 +127,5 @@ abbrev mutual
 -- ---- The relation
 
 -- `a <: b`: every value of `a` is a value of `b`.
-abbrev pub subtype : List Node → List Decl → ℕ → ℕ → Type 0
-subtype store ds a b = (v : Value) → valid ds v ≡ true → mem store ds v a ≡ true → mem store ds v b ≡ true
+abbrev pub subtype : (ℕ → ℕ → Bool) → List Node → List Decl → ℕ → ℕ → Type 0
+subtype eqt store ds a b = (v : Value) → valid ds v ≡ true → mem eqt store ds v a ≡ true → mem eqt store ds v b ≡ true
