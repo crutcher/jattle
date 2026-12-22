@@ -212,7 +212,7 @@ The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-
 The refinement theorem relates the code to `reval`. These proofs relate `reval` and the lowered code to `eval`'s tree evaluator, an independent semantics of M4's subset. So lowering is proved correct against it.
 
 **The theorems, from the program down.**
-- **`program-lowers`:** an M4 file, run by `run_program` with enough fuel for each statement, ends with the outcome of `e.run` over the whole file. Its process's globals and output match `eval`'s state.
+- **`program-lowers`:** an M4 file, run by `run_program` with enough fuel for each statement, ends with the outcome of `e.run` over the whole file. Its process's globals match `eval`'s state, and its trace is `eval`'s trace: the same events, the uncaught exception included (#367).
   - Nothing is claimed when `eval` runs out of nesting fuel.
   - Premises: each statement is M4 (`StmtOk`, within `lower-refines`' size bounds), and an inner `toplevel` is not empty (`NestOk`).
 - **`prog-runs`:** the statements run in turn, against `evalS`, `eval` per statement, as Julia's `include` runs them.
