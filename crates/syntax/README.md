@@ -41,7 +41,10 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | [`Validate.antt`](specs/Validate.antt) | `validate`: JuliaSyntax's `validate_tokens` (error messages, escapes, float ranges, sorted diagnostics). All of it has Rattle code: `validate`, `escapes` and `messages`. |
 | [`Literal.antt`](specs/Literal.antt) | Integer literals' values (`int_literal`) and `values`, a value per node. |
 
-[`lemmas/`](lemmas) (`Classes`, generated, and `Model`) is what other crates may import.
+[`lemmas/`](lemmas) (`Classes`, generated, `Model`, and `Tree`) is what other crates may import. `Tree` holds how nodes read into
+trees (#21): reading in two parts (`trees-app`), on a deeper stack that is left alone (`trees-base`), the
+reads' sizes and spans adding up to the nodes' count and leaf bytes (`trees-sums`), and a forest taken
+off exactly by its size and span (`take-exact`).
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
 `validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`).
 
