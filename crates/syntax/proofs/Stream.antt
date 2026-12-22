@@ -5,12 +5,18 @@ mod Stream ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.syntax.crate.needs use stream-put-returns-clause-keeps-goal, stream-take-returns-clause-keeps-goal,
     stream-emit-returns-clause-keeps-goal, stream-glue_two-returns-clause-keeps-goal, stream-reset_node-returns-clause-keeps-goal,
+    parser-parse_if_elseif-returns-goal, parser-parse_resword-returns-goal, parser-steal-returns-clause-keeps_but-goal,
+    parser-chunk_step-returns-clause-indents_ok-goal,
     stream-last_start-returns-else-b-goal, stream-last_start-loop-f-preserved-goal, stream-suffixed-returns-goal,
     stream-take-overflow_add-next-goal, stream-peek_token-returns-then-k-le1-goal, stream-peek_token-loop-i-preserved-goal,
     stream-reset_node-returns-goal
 from Rattle.syntax.specs.Stream use or_else, ahead, back_over, is_whitespace, last_start, peek_in, skipped, suffixed
-from Rattle.syntax.specs.Lemmas.Model use modify-past, modify-set, total-step
-from Rattle.syntax.specs.Lemmas.Marks use keeps-push, keeps-unchanged, keeps-emit-push, keeps-shapes, shapes-set
+from Rattle.syntax.specs.Lemmas.Model use modify-past, modify-set, total-step, runs-step
+from Rattle.syntax.specs.Parse use Resword, IfElseif, steal
+from Rattle.syntax.specs.Stream use bump_until
+from std.Option use none
+use Rattle.syntax.specs.Model as mdl
+from Rattle.syntax.specs.Lemmas.Marks use keeps-push, keeps-unchanged, keeps-emit-push, keeps-shapes, shapes-set, steal-keeps, chunk-indent, indents-keeps
 from std.Path use subst
 from Rattle.syntax.specs.Model use keeps
 from Rattle.lexer.specs.Lex use total
@@ -25,7 +31,7 @@ from native.List use drop
 from native.List use get_elem?-eq-get_or, get_or, length, set
 from std.Logic use inl, inr
 from std.Path use ap, sym, refl, ◌∙◌, ◌≡◌
-from std.List use List
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Bool use cond, ◌&&◌
 from native.Bool use leb, ltb
 
@@ -168,9 +174,9 @@ stream-glue_two-returns-clause-keeps known =
   ]
 
 pub stream-emit-returns-clause-keeps {𝓁} : stream-emit-returns-clause-keeps-goal {𝓁}
-stream-emit-returns-clause-keeps known = λ gm lb.
+stream-emit-returns-clause-keeps known =
   keeps-emit-push known.args.s.old.out known.args.s.new.out known.args.mark _ known.args.s.old.byte
-    (ap (λ x. x.out) known.end-s ∙ known.push.ensures.value) gm lb refl
+    (ap (λ x. x.out) known.end-s ∙ known.push.ensures.value) known.requires.closes known.requires.covered refl
     (known.saturating_sub-2.ensures.value ∙ ap (λ l. l - known.args.mark.count) known.len.ensures.value)
     known.saturating_sub.ensures.value
 
@@ -189,3 +195,56 @@ stream-reset_node-returns-clause-keeps known =
   | inr way ↦ keeps-unchanged b old known.args.s.new.out (ap (λ x. x.out) known.end-s ∙ way.s-out-is)
   ]
 
+-- Two dispatchers' results, which the default tactic proved before #21's clauses added their facts to
+-- the calls: the same search, given the one step of `runs` it needs.
+pub parser-parse_resword-returns {𝓁} : parser-parse_resword-returns-goal {𝓁}
+parser-parse_resword-returns known =
+  grind (runs-step known.args.tokens.now known.args.d Resword known.args.ctx (mdl.model known.args.src.now known.args.tokens.now known.args.s.old)
+    (grind (known.if-d-eq0.is)))
+
+pub parser-parse_if_elseif-returns {𝓁} : parser-parse_if_elseif-returns-goal {𝓁}
+parser-parse_if_elseif-returns known =
+  grind (runs-step known.args.tokens.now known.args.d (IfElseif known.args.a0 known.args.a1) known.args.ctx
+    (mdl.model known.args.src.now known.args.tokens.now known.args.s.old) (grind (known.if-d-eq0.is)))
+
+-- `steal` keeps every good mark but one between its leaves (`steal-keeps`).
+pub parser-steal-returns-clause-keeps_but {𝓁} : parser-steal-returns-clause-keeps_but-goal {𝓁}
+parser-steal-returns-clause-keeps_but known =
+  let M = mdl.model known.args.src.now known.args.tokens.now known.args.s.old in
+  let e : known.args.s.new.out ≡ (steal known.args.at known.args.n M).out =
+    elim known.match-node_at_after.branch [
+      inl way ↦ grind (known.give-2.ensures.value, known.narrow.ensures.value, known.widen.ensures.value, known.stealable.ensures.value,
+        known.if-not-stealable.is, way.in-None.is, way.empty-is, known.node_at_after.ensures.value)
+    | inr way ↦ grind (known.give-2.ensures.value, known.narrow.ensures.value, known.widen.ensures.value, known.stealable.ensures.value,
+        known.if-not-stealable.is, way.in-Some.is, way.empty-is, way.empty.is, known.node_at_after.ensures.value)
+    ] in
+  subst (λ o. mdl.keeps_but known.args.at known.args.s.old.out o) (sym e)
+    (steal-keeps known.args.at known.args.n M
+      (λ h. let e1 : known.args.at + 1 ≡ suc known.args.at = omega in
+        subst (λ c. mdl.boundary known.args.s.old.out c) e1
+          (known.requires.after_pair (subst (λ c. c ≤ length known.args.s.old.out) (sym e1) h))))
+
+-- `chunk_step`'s indentations: a new one is right (`chunk-indent`), and the others stay right.
+pub parser-chunk_step-returns-clause-indents_ok {𝓁} : parser-chunk_step-returns-clause-indents_ok-goal {𝓁}
+parser-chunk_step-returns-clause-indents_ok known =
+  let floor = known.args.st.mark.count in
+  let s0 = known.args.s.old in
+  let ok = known.requires.indents_ok in
+  elim known.if-dedents.branch [
+    inl way ↦
+      let s1 = way.borrow-put_tombstone.new in
+      let M0 = mdl.model known.args.src.now known.args.tokens.now s0 in
+      let M1 = mdl.model known.args.src.now known.args.tokens.now s1 in
+      let e1 = ap (λ q. q.out) way.put_tombstone.ensures.value in
+      let nl = known.args.ctx.whitespace_newline in
+      let ci = chunk-indent floor s0.out _ M1 known.if-raw.value nl known.args.indents.old known.args.src.now s0.after_space s0.byte
+        ok (known.requires.good_st_mark.0) refl refl e1
+        (λ e. known.requires.real (grind (known.requires.peeked, way.put_tombstone.ensures.same_input, e))) in
+      let es : known.args.s.new.out ≡ (bump_until true nl known.if-raw.value none M1).out =
+        grind (known.bump_c.ensures.value, way.s-is) in
+      let ei : known.args.indents.new ≡ known.args.indents.old ++ (length s1.out ∷ []) = grind (way.push.ensures.value, way.len.ensures.value) in
+      subst (λ l. mdl.indents_ok floor known.args.s.new.out l) (sym ei) (subst (λ o. mdl.indents_ok floor o (known.args.indents.old ++ (length s1.out ∷ []))) (sym es) ci)
+  | inr way ↦
+      let ks = subst (λ q. mdl.keeps (length q.out) q.out known.args.s.new.out) way.s-is known.bump_c.ensures.keeps in
+      subst (λ l. mdl.indents_ok floor known.args.s.new.out l) (sym way.end-indents) (indents-keeps floor s0.out known.args.s.new.out _ ks ok)
+  ]

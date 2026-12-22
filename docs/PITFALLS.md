@@ -78,12 +78,17 @@ belongs to.
   `lemmas/` (#203).
 - **Proofs through `&mut [bool]`** are easier than through a `Vec`'s deref, since writes are plain
   `set` facts.
-- **A quantified clause, open to the tactic, can swamp it.** `keeps` (#21) is `(k : Mark) → … → good
-  out k → good out' k`. As an `abbrev`, a fact of it at each of a function's calls left the tactic
-  unable to prove `parse_resword`'s result, which it had proved before. Even full `grind` failed.
-  Make such a predicate `unfoldable`, so each fact is one atom. Then give the tactic its steps
-  (`keeps-same`, `keeps-trans`, `keeps-mono`, `keeps-apply`) as rules, and write `unfolding keeps`
-  only in the lemmas that look inside.
+- **A quantified clause on every function weighs on the tactic.** `keeps` (#21) is `(k : Mark) → … →
+  good out k → good out' k`, ensured by all 239 functions that take the parser's state.
+  - **Opaque is worse.** Made `unfoldable`, with its steps as rules, it left 249 goals: the tactic
+    doesn't discharge a rule's side conditions (the bounds).
+  - **Transparent, with no rules for it:** the tactic chains it through calls. A big dispatcher whose
+    result it then can't find (`parse_resword`, `parse_if_elseif`) gets the one step of `runs` it
+    needs, by hand.
+  - **Rules whose conclusion is common hurt unrelated goals.** The `keeps` rules made `glue_two`'s
+    result unprovable. Rules on rare predicates (`indents_ok`, `keeps_but`) were harmless.
+  - **A long chain of calls with an `if` in it** may need a `prove!` partway, to split it. Inside a
+    body, `s.old` is what a `&mut s` points to now.
 
 ## Rattle code and contracts
 
