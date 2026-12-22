@@ -51,6 +51,14 @@ for source in syntax_errors/*.jl; do
     > "${source%.jl}.err" || true
 done
 
+# Programs that end in an error at run time (#642): all that `julia FILE` writes to stderr, its paths
+# written FILE, and its stack trace cut (from `Stacktrace:` to the line before `in expression starting
+# at`), which Jattle doesn't write.
+for source in reports/*.jl; do
+  julia --startup-file=no "$source" 2>&1 > /dev/null | sed -e "s#$PWD/$source#FILE#g" -e "s#${PWD/#$HOME/\~}/$source#FILE#g" \
+    | sed -e '/^Stacktrace:$/,/^in expression starting at /{/^in expression starting at /!d}' > "${source%.jl}.err" || true
+done
+
 # Programs Jattle must refuse (unsupported/README.md): each must be valid Julia, run without error.
 for source in unsupported/*.jl; do
   julia --startup-file=no "$source" > /dev/null 2>&1 || { echo "error: Julia doesn't run $source" >&2; exit 1; }

@@ -7,10 +7,13 @@ writes against Julia's (#313).
 `cli::session` is proved to give the effects of a run; the binary's `main` only performs them. This
 checks that the binary, through the OS, writes what Julia does:
 - `tests/conformance/syntax_errors`: its whole stderr is the `.err` file, and it exits 1;
+- `tests/conformance/reports` (#642): likewise, the `.err` file being Julia's stderr less its stack
+  trace;
 - `tests/conformance/run`: its stdout is the `.out` file's output, its stderr starts with the `.out`
   file's warnings, then `ERROR: LoadError: ` and the status line when that isn't `ok`, and it exits
   0 only for `ok`.
-Programs in `run/known_differences.txt` are skipped, as the conformance test expects them to differ.
+Programs in `run/known_differences.txt` and `reports/known_differences.txt` are skipped, as the
+conformance test expects them to differ.
 """
 import os
 import pathlib
@@ -22,6 +25,7 @@ from toolkit import ROOT
 BINARY = ROOT / "bazel-bin" / "crates" / "cli" / "jattle" / "jattle"
 RUN = ROOT / "tests" / "conformance" / "run"
 SYNTAX = ROOT / "tests" / "conformance" / "syntax_errors"
+REPORTS = ROOT / "tests" / "conformance" / "reports"
 
 
 def run(source, work, given="FILE", home=""):
@@ -56,8 +60,8 @@ def expected_run(out_file):
     return status, warnings, b"\n".join(rest)
 
 
-def known_differences():
-    text = (RUN / "known_differences.txt").read_text()
+def known_differences(folder=RUN):
+    text = (folder / "known_differences.txt").read_text()
     return {l.split("#", 1)[0].strip() for l in text.splitlines() if l.split("#", 1)[0].strip()}
 
 
@@ -79,6 +83,15 @@ def main():
                 if err != named(source.with_suffix(".err").read_bytes(), work, at_home) or code != 1:
                     how = f"as {given}" + (", at home" if at_home else "")
                     bad.append(f"{source.relative_to(ROOT)} ({how}): stderr or status differs (status {code})")
+        known_reports = known_differences(REPORTS)
+        for source in sorted(REPORTS.glob("*.jl")):
+            rel = str(source.relative_to(ROOT))
+            if rel in known_reports:
+                continue
+            out, err, code = run(source, work)
+            checked += 1
+            if err != named(source.with_suffix(".err").read_bytes(), work) or code != 1:
+                bad.append(f"{rel}: stderr or status differs (status {code})")
         for source in sorted(RUN.glob("*.jl")):
             rel = str(source.relative_to(ROOT))
             if rel in known or source.name in known:
