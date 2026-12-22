@@ -36,6 +36,18 @@ count (one past it, `renumber` would send to statement 0); and each label is pla
 tests check it on every generated program; it is the premise of #336's bridge from `renumber`'s code
 to the labelled code.
 
+### What dominance means (`lemmas/Dominance.antt`, #364)
+
+`specs.dominates code j i` is defined by the passes that `avoiding` runs, an algorithm. #364 proves it
+means what SPEC.md says, against `specs.Reach code j q`: statement `q` is reached from the entry
+(statement 1) along `specs.follows`' edges without passing `j`.
+
+| Lemma | Says |
+|---|---|
+| `avoiding-sound` | Every mark of `avoiding code j` is reached so (`Sound`: `mark`, `spread`, `pass` and `passes` keep the marks so). |
+
+Completeness, that every statement so reached is marked, is the next layer.
+
 ### Exported lemmas (`lemmas/Renumber.antt`, #336)
 
 For lowering's proofs, which read a node's meaning off the numbered code that `eval_ir` runs:
