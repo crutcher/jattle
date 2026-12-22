@@ -1,10 +1,10 @@
-"""Tests for fix_imports.py: reading the errors, and adding imports to a header."""
+"""Tests for fix_dev.py: reading the errors, and adding imports to a header."""
 
 import os
 import tempfile
 import unittest
 
-import fix_imports as fi
+import fix_dev as fi
 
 OUTPUT = """\x1b[31merror\x1b[0m: `false` is not in scope: add `from std.Bool use false`, or add `false` to a list of names from `std.Bool` that is there
   --> crates/x/proofs/A.antt:12:5
@@ -72,6 +72,36 @@ class Apply(unittest.TestCase):
             fi.apply([(path, "std.Bool", "false")], dry_run=True)
             with open(path, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "x = 1\n")
+
+
+ORDER = """error: `helper` is not in scope: the file declares it further down, at line 7, and a declaration sees only what stands above it or in its `mutual` block
+  --> crates/x/specs/A.antt:3:10
+"""
+
+
+class Order(unittest.TestCase):
+    def test_reads_the_name_and_both_lines(self):
+        self.assertEqual(fi.misordered(ORDER), [("crates/x/specs/A.antt", "helper", 7, 3)])
+
+    def test_moves_the_definition_with_its_comment_above_its_user(self):
+        lines = ["from M use x", "", "abbrev pub user : ℕ", "user = helper", "", "-- A helper.",
+                 "abbrev pub helper : ℕ", "helper = 1", "", "tail = 2"]
+        self.assertEqual(fi.move_up(lines, 7, 4),
+                         ["from M use x", "", "-- A helper.", "abbrev pub helper : ℕ", "helper = 1", "",
+                          "abbrev pub user : ℕ", "user = helper", "", "tail = 2"])
+
+    def test_leaves_an_indented_definition(self):
+        lines = ["user = h", "", "abbrev mutual", "  h : ℕ", "  h = 1"]
+        self.assertEqual(fi.move_up(lines, 4, 1), lines)
+
+    def test_leaves_one_already_above(self):
+        lines = ["helper = 1", "", "user = helper"]
+        self.assertEqual(fi.move_up(lines, 1, 3), lines)
+
+    def test_the_user_inside_a_block_finds_its_top_line(self):
+        lines = ["abbrev pub user : ℕ → ℕ", "user zero = helper", "user (suc n) = helper", "", "helper : ℕ", "helper = 1"]
+        self.assertEqual(fi.move_up(lines, 5, 3),
+                         ["helper : ℕ", "helper = 1", "", "abbrev pub user : ℕ → ℕ", "user zero = helper", "user (suc n) = helper", ""])
 
 
 if __name__ == "__main__":
