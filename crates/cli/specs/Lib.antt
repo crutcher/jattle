@@ -360,7 +360,7 @@ render_uncaught exhausted = bytes "jattle ran out of fuel"
 render_uncaught (error_exception m) = m
 render_uncaught (type_error v) = bytes "TypeError: non-boolean (" ++ type_of v ++ bytes ") used in boolean context"
 render_uncaught (method_error n vs) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
-render_uncaught (method_ambiguity n vs) = bytes "MethodError: " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ") is ambiguous."
+render_uncaught (method_ambiguity n vs cs t) = bytes "MethodError: " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ") is ambiguous."
 render_uncaught (bounds_error c ks) = bytes "BoundsError: attempt to access " ++ described c ++ bytes " at index [" ++ indices ks ++ bytes "]"
 render_uncaught (inexact_error n v) = bytes "InexactError: " ++ n ++ bytes "(" ++ Builtins.print_value v ++ bytes ")"
 
@@ -385,17 +385,27 @@ report other = []
 
 -- What Julia writes after an uncaught exception's first line, before the stack trace (#642): its
 -- suggestion, or that the function exists. The closest candidates and an ambiguity's come later.
-abbrev pub uncaught_body : Exception → List ℕ
-uncaught_body (undef_var_error n main_scope) = bytes "Suggestion: check for spelling errors or missing imports." ++ (10 ∷ [])
-uncaught_body (undef_var_error n local_scope) =
-  bytes "Suggestion: check for an assignment to a local variable that shadows a global of the same name." ++ (10 ∷ [])
-uncaught_body (method_error n vs) =
-  bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
-uncaught_body other = []
+-- An ambiguity's candidates (#642): each one's signature, then where it is defined, the file named
+-- `path`, as Julia's `show_method` writes them.
+abbrev pub candidate_lines : List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
+candidate_lines path src [] = []
+candidate_lines path src (c ∷ cs) =
+  bytes "  " ++ c.0 ++ (10 ∷ []) ++ bytes "    @ Main " ++ path ++ (58 ∷ []) ++ pr.decimal (Lines.line_at src c.1) ++ (10 ∷ [])
+    ++ candidate_lines path src cs
 
-abbrev pub report_body : Ending → List ℕ
-report_body (ran (thrown e)) = uncaught_body e
-report_body other = []
+abbrev pub uncaught_body : List ℕ → List ℕ → Exception → List ℕ
+uncaught_body path src (method_ambiguity n vs cs t) =
+  (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines path src cs ++ t ++ (10 ∷ [])
+uncaught_body path src (undef_var_error n main_scope) = bytes "Suggestion: check for spelling errors or missing imports." ++ (10 ∷ [])
+uncaught_body path src (undef_var_error n local_scope) =
+  bytes "Suggestion: check for an assignment to a local variable that shadows a global of the same name." ++ (10 ∷ [])
+uncaught_body path src (method_error n vs) =
+  bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
+uncaught_body path src other = []
+
+abbrev pub report_body : List ℕ → List ℕ → Ending → List ℕ
+report_body path src (ran (thrown e)) = uncaught_body path src e
+report_body path src other = []
 
 -- ---- The default binding (#367): what `jattle FILE` writes to stderr, and its exit status
 
@@ -426,15 +436,15 @@ syntax_report full shown src = cond (leb 1152921504606846976 (length src)) (byte
 -- The file is `full` in `in expression starting at` and the `ParseError`'s text, and `shown` in the
 -- stack frame, as Julia writes them (#487).
 -- A stopped run's report: its first line, its body (#642), and where its statement starts.
-abbrev pub stopped_report : List ℕ → Ending → Option ℕ → List ℕ
-stopped_report full e line = bytes "ERROR: LoadError: " ++ report e ++ (10 ∷ []) ++ report_body e ++ starting_at full line
+abbrev pub stopped_report : List ℕ → List ℕ → List ℕ → Ending → Option ℕ → List ℕ
+stopped_report full shown src e line = bytes "ERROR: LoadError: " ++ report e ++ (10 ∷ []) ++ report_body shown src e ++ starting_at full line
 
 abbrev pub stderr_report : List ℕ → List ℕ → List ℕ → Ending → Option ℕ → List ℕ
 stderr_report full shown src (ran (ok v)) line = []
 stderr_report full shown src too_large line = bytes "ERROR: the file is too large" ++ (10 ∷ [])
 stderr_report full shown src ran_out line = bytes "ERROR: jattle ran out of fuel" ++ (10 ∷ [])
 stderr_report full shown src syntax_error line = bytes "ERROR: LoadError: " ++ syntax_report full shown src ++ starting_at full line
-stderr_report full shown src other line = stopped_report full other line
+stderr_report full shown src other line = stopped_report full shown src other line
 
 -- Its exit status: 0 for a run that finishes, 1 otherwise, as `julia FILE`'s.
 abbrev pub exit_code : Ending → ℕ

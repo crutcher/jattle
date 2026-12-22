@@ -147,6 +147,11 @@ belongs to.
 - **A second checkout or worktree** needs `../rattle` beside it (a link will do) and a copy of
   `user.bazelrc`, which git doesn't track. Worktrees under `.claude/` are in `.bazelignore`, so that
   `bazel //...` doesn't build them.
+- **A larger `Exception` or `Value` variant overflows deep recursion's stack.** Every `Outcome` and
+  `Valued` on the stack is as large as the largest variant: `MethodAmbiguity` with two more `Vec`s
+  made lowering's `reval_agrees_with_lowered_code` fail as "ran out of room" (exit 133, a stack
+  overflow; #642). Box a new variant's large payload (a `Box`'s model is its content, so the spec
+  doesn't change; the derived equality's `NAME-fields` then has one field for it).
 
 ## Workflow
 

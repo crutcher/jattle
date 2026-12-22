@@ -1,0 +1,139 @@
+-- An ambiguous call's report (#642), as Julia 1.14's `showerror_ambiguous` (base/errorshow.jl) prints
+-- it: the candidates, the applicable methods no other applicable one beats, the latest defined first,
+-- each as its signature with its parameters' names (`f(a, b::Int64)`) and where it is defined; then,
+-- when the intersection of their signatures is a tuple more specific than each, the method that would
+-- resolve it, else Julia's advice.
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, take, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.ir.specs use CodeInfo
+from Rattle.dispatch.types use Entry
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl
+from Rattle.types.specs.Kinds use any_by
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Show use show_type
+from Rattle.types.specs.Specific use more_specific
+from Rattle.types.specs.Meet use intersect
+from Rattle.types.specs.Sets use wf_from
+use Rattle.dispatch.specs as dp
+
+-- Entry `i` is beaten by another of the applicable ones.
+abbrev pub beaten : List Node → List Decl → List Entry → List ℕ → ℕ → Bool
+beaten store ds table app i = any_by (λ j. not (eqb i j) && dp.beats_at store ds table j i) app
+
+-- The candidates among `is`: those none of `app` beats, the latest first.
+abbrev pub unbeaten : List Node → List Decl → List Entry → List ℕ → List ℕ → List ℕ
+unbeaten store ds table app [] = []
+unbeaten store ds table app (i ∷ is) = unbeaten store ds table app is ++ cond (beaten store ds table app i) [] (i ∷ [])
+
+-- A signature's argument types: its `Tuple`'s elements after the function's type.
+abbrev pub tuple_args : Option Node → List ℕ
+tuple_args (some (Tuple (f ∷ ts))) = ts
+tuple_args (some (Tuple [])) = []
+tuple_args (some Any) = []
+tuple_args (some Bottom) = []
+tuple_args (some (Nominal d)) = []
+tuple_args (some (Union xs)) = []
+tuple_args (some (Vararg xs r)) = []
+tuple_args (some (TypeOf t)) = []
+tuple_args (some (TypeEgal k t)) = []
+tuple_args none = []
+
+-- Whether the type at `t` is `Any`, which a signature leaves unwritten.
+abbrev pub is_any : Option Node → Bool
+is_any (some Any) = true
+is_any (some Bottom) = false
+is_any (some (Nominal d)) = false
+is_any (some (Union xs)) = false
+is_any (some (Tuple xs)) = false
+is_any (some (Vararg xs r)) = false
+is_any (some (TypeOf t)) = false
+is_any (some (TypeEgal k t)) = false
+is_any none = false
+
+-- A parameter: its name, and `::T` unless `T` is `Any`.
+abbrev pub param_text : List Node → List Decl → List ℕ → ℕ → List ℕ
+param_text store ds x t = x ++ cond (is_any (get_elem? store t)) [] (bytes "::" ++ show_type store ds t)
+
+-- The parameters, `, ` between them: each name with its type, as far as both go.
+abbrev pub params_text : List Node → List Decl → List (List ℕ) → List ℕ → List ℕ
+params_text store ds [] ts = []
+params_text store ds (x ∷ xs) [] = []
+params_text store ds (x ∷ []) (t ∷ ts) = param_text store ds x t
+params_text store ds (x ∷ y ∷ xs) (t ∷ ts) = param_text store ds x t ++ bytes ", " ++ params_text store ds (y ∷ xs) ts
+
+-- A call's argument types, each `::T`, `, ` between them.
+abbrev pub call_text : List Node → List Decl → List ℕ → List ℕ
+call_text store ds [] = []
+call_text store ds (t ∷ []) = bytes "::" ++ show_type store ds t
+call_text store ds (t ∷ u ∷ ts) = bytes "::" ++ show_type store ds t ++ bytes ", " ++ call_text store ds (u ∷ ts)
+
+-- A body's parameters' names: its slots after `#self#`, as many as its arguments.
+abbrev pub param_names : CodeInfo → List (List ℕ)
+param_names ci = drop 1 (take (CodeInfo.nargs ci) (CodeInfo.slotnames ci))
+
+-- Where a body is defined (0 when unknown).
+abbrev pub site_of : Option ℕ → ℕ
+site_of (some s) = s
+site_of none = 0
+
+-- A candidate's text and where it is defined, for entry `i` of function `f`.
+abbrev pub candidate : List Node → List Decl → List Entry → List CodeInfo → List ℕ → ℕ → List ℕ × ℕ
+candidate store ds table bodies f i = elim (get_elem? table i) [
+  | some e ↦ elim (get_elem? bodies (Entry.method e)) [
+      | some ci ↦ (f ++ bytes "(" ++ params_text store ds (param_names ci) (tuple_args (get_elem? store (Entry.sig e))) ++ bytes ")",
+          site_of (CodeInfo.site ci))
+      | none ↦ (f ++ bytes "()", 0)
+    ]
+  | none ↦ (f ++ bytes "()", 0)
+]
+
+abbrev pub candidates : List Node → List Decl → List Entry → List CodeInfo → List ℕ → List ℕ → List (List ℕ × ℕ)
+candidates store ds table bodies f [] = []
+candidates store ds table bodies f (i ∷ is) = candidate store ds table bodies f i ∷ candidates store ds table bodies f is
+
+-- The candidates' signatures.
+abbrev pub sigs_of : List Entry → List ℕ → List ℕ
+sigs_of table [] = []
+sigs_of table (i ∷ is) = elim (get_elem? table i) [ | some e ↦ Entry.sig e ∷ sigs_of table is | none ↦ sigs_of table is ]
+
+-- The intersection of `acc` and the signatures, interned in turn; `none` past 32-bit handles.
+abbrev pub meet_all : List Node → List Decl → ℕ → List ℕ → List Node × Option ℕ
+meet_all s ds acc [] = (s, some acc)
+meet_all s ds acc (h ∷ hs) = elim (intersect s ds acc h).1 [
+  | some k ↦ cond (ltb k (2 ^ 32)) (meet_all (intersect s ds acc h).0 ds k hs) ((intersect s ds acc h).0, none)
+  | none ↦ ((intersect s ds acc h).0, none)
+]
+
+-- What follows the candidates, for the intersection at `k`, in a store `more_specific` can decide in:
+-- the fix, Julia's advice, or nothing.
+abbrev pub fix_text : List Node → List Decl → List ℕ → List ℕ → ℕ → List ℕ
+fix_text store ds f sigs k = elim (get_elem? store k) [
+  | some (Tuple xs) ↦ cond (all_by (λ s. more_specific store ds k s) sigs)
+      ((10 ∷ []) ++ bytes "Possible fix, define" ++ (10 ∷ []) ++ bytes "  " ++ f ++ bytes "(" ++ call_text store ds (tuple_args (some (Tuple xs))) ++ bytes ")" ++ (10 ∷ []))
+      (bytes "To resolve the ambiguity, try making one of the methods more specific, or adding a new method more specific than any of the existing applicable methods." ++ (10 ∷ []))
+  | some other ↦ []
+  | none ↦ []
+]
+
+-- The same, when the store is one `more_specific` can decide in (else nothing).
+abbrev pub fix_tail : List Node → List Decl → List ℕ → List ℕ → ℕ → List ℕ
+fix_tail store ds f sigs k = cond (leb (length store) (2 ^ 32) && wf_from store 0) (fix_text store ds f sigs k) []
+
+-- The report's parts for function `f`'s ambiguous call over the applicable entries `app`: the store
+-- the intersection was interned into, the candidates, and what follows them.
+abbrev pub ambiguity : List Node → List Decl → List Entry → List CodeInfo → List ℕ → List ℕ → List Node × List (List ℕ × ℕ) × List ℕ
+ambiguity store ds table bodies f app =
+  let cs = unbeaten store ds table app app in
+  let sigs = sigs_of table cs in
+  elim sigs [
+    | [] ↦ (store, candidates store ds table bodies f cs, [])
+    | h ∷ hs ↦ elim (meet_all store ds h hs).1 [
+        | some k ↦ ((meet_all store ds h hs).0, candidates store ds table bodies f cs, fix_tail (meet_all store ds h hs).0 ds f (h ∷ hs) k)
+        | none ↦ ((meet_all store ds h hs).0, candidates store ds table bodies f cs, [])
+      ]
+  ]
