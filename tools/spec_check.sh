@@ -18,7 +18,7 @@ mkdir -p "$project/src/lexer" "$project/src/syntax"
 cat > "$project/antt-project.json" <<JSON
 {"name": "Rattle", "mounts": {"std": "$rattle/antt/lib", "native": "$rattle/antt/lib/native", "text": "$rattle/antt/lib/native-text"}, "native-extensions": ["nat", "char", "string"]}
 JSON
-printf 'pub mod lexer\npub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
+printf 'pub mod facts\npub mod lexer\npub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
 [ -f "$project/Try.antt" ] && cp "$project/Try.antt" "$project/src/Try.antt" || echo '-- Texts to evaluate go here.' > "$project/src/Try.antt"
 # Each crate's types, the lexer's first: the parser's may name them.
 python3 - "$root" "$project/src" <<'PY'
@@ -118,6 +118,21 @@ for crate in lexer syntax; do
     [ -z "$left" ] && break
     pattern="^from Rattle\.core\.|Lemmas\.(${left#|})( |$)"
   done
+done
+
+# The facts crate's lemmas, which the others import (`Rattle.facts.specs.Lemmas`): only the ones that
+# AnTT alone can check, as for the crates above.
+mkdir -p "$project/src/facts/specs"
+printf 'pub mod specs\n' > "$project/src/facts.antt"
+printf 'pub mod Lemmas\n' > "$project/src/facts/specs.antt"
+cp -r "$root/crates/facts/lemmas" "$project/src/facts/specs/Lemmas"
+cp "$root/crates/facts/specs/Lemmas.antt" "$project/src/facts/specs/Lemmas.antt"
+for lemma in "$project/src/facts/specs/Lemmas"/*.antt; do
+  if grep -qE '^from (Rattle\.core\.|RattleGenerated)' "$lemma"; then
+    name=$(basename "$lemma" .antt)
+    rm "$lemma"
+    sed -i "/^pub mod $name\$/d" "$project/src/facts/specs/Lemmas.antt"
+  fi
 done
 
 cd "$project"
