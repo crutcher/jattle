@@ -224,6 +224,11 @@ belongs to.
   The presubmit's guard reports it ("there are changes that aren't committed"), and the presubmit
   then passed on the working tree, not on the commit. Run `git add -A` between the reset and the
   commit, and check `git status --short` is empty before pushing (#437).
+- **Fuel that drops by one is wrong for a recursion that starts again on another handle.** `cover`'s
+  `Type{t}` case asks whether `t` equals `u` with one step less, but `t` comes from the other side
+  and can be as deep as the store, so equality was cut short and answered wrongly on a raw store
+  (#562). The difftest couldn't reach it: normalizing flattens the right side's path. Give such a
+  restart enough fuel for the whole store (`deep store`), and test a store built to starve it.
 - **A probe written down is not a probe run.** #360's decision recorded that Julia's scope warning
   points at the first assignment anywhere in the scope; #484 built on it, with a test fixing that
   place. Probing Julia 1.14 again for the rendering (#367) showed the opposite: the first assignment
