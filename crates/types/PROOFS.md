@@ -19,4 +19,5 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.nominal-subtype` | with declarations after their supertypes, a declared type that reaches another is a subtype of it (so, with `types.subtype-nominal`, nominal subtyping is set inclusion) | proved: `nominal-subtype` | `types.nominal_le` |
 | `types.is_sub-sound` | the decision `is_sub` (every atom of `a` is covered by `b`) is sound for `subtype` | proved: `is_sub-sound` | `types.nominal-subtype` |
 | `types.is_sub-complete` | `is_sub` is complete for `subtype`, when every nominal node names a declaration | proved: `is_sub-complete` | |
-| `types.is_subtype` | the Rattle `is_subtype` is `is_sub` | open: #560 | `types.is_sub-sound`, `types.is_sub-complete` |
+| `types.cover` | `subtype::cover` is `specs/Atoms.antt`'s `cover` | proved: `cover` | |
+| `types.is_subtype` | the Rattle `is_subtype` is `is_sub` | open: #560 | `types.is_sub-sound`, `types.is_sub-complete`, `types.cover` |
