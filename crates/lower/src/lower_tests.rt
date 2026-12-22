@@ -1003,3 +1003,59 @@ fn reval_agrees_with_lowered_code() -> u8
     check::check(b"reval_agrees", &RevalAgrees, Config { cases: 3000, seed: 3 }, &mut r);
     r.finish()
 }
+
+/// A definition's resolution (#656): the body in an id space of its own, its parameters first; an
+/// assignment in it makes a local, even of a top-scope global, with no warning; a repeated parameter
+/// is Julia's error; and a definition inside `let` (a closure) isn't supported.
+#[test]
+#[partial]
+fn resolves_definitions() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let mut known: Vec<Vec<u8>> = Vec::new();
+    known.push(b"z".to_vec());
+    let (res, st) = crate::scopes::resolve(&known, crate::desugar_first(b"function f(x::Int, y) z = x + y; z end"));
+    expect_that!(&mut r, st.warns.len(), eq(0));
+    expect_that!(&mut r, st.names.len(), eq(0));
+    let mut found = false;
+    if let crate::scopes::Res::Block(_, b) = &res {
+        if let crate::scopes::Res::Method(f, names, types, _) = &**b {
+            found = true;
+            expect_that!(&mut r, f.clone(), eq(b"f".to_vec()));
+            let mut want: Vec<Vec<u8>> = Vec::new();
+            want.push(b"x".to_vec());
+            want.push(b"y".to_vec());
+            want.push(b"z".to_vec());
+            expect_that!(&mut r, names.clone(), eq(want));
+            let mut want_types: Vec<Option<Vec<u8>>> = Vec::new();
+            want_types.push(Some(b"Int".to_vec()));
+            want_types.push(None);
+            expect_that!(&mut r, types.clone(), eq(want_types));
+        }
+    }
+    expect_that!(&mut r, found, eq(true));
+    let (_, st2) = crate::scopes::resolve(&known, crate::desugar_first(b"function f(x, x) x end"));
+    let dup = match st2.err {
+        Some(crate::scopes::Error::DupParam(x)) => x,
+        _ => Vec::new(),
+    };
+    expect_that!(&mut r, dup, eq(b"x".to_vec()));
+    let (res3, _) = crate::scopes::resolve(&known, crate::desugar_first(b"let\n  function h() 1 end\nend"));
+    expect_that!(&mut r, (has_form(&res3, true), has_form(&res3, false)), eq((true, false)));
+    r.finish()
+}
+
+/// Whether a resolved tree has a `Bad` (`bad`), or a `Method`.
+#[partial]
+fn has_form(r: &crate::scopes::Res, bad: bool) -> bool {
+    use crate::scopes::Res;
+    match r {
+        Res::Bad => bad,
+        Res::Method(_, _, _, _) => !bad,
+        Res::App(p) | Res::Init(_, p) | Res::Loop(_, p) | Res::Seq(p) | Res::Destructure(p) => has_form(&p.0, bad) | has_form(&p.1, bad),
+        Res::SetSlot(_, v) | Res::SetGlobal(_, v) | Res::Block(_, v) => has_form(v, bad),
+        _ => false,
+    }
+}
