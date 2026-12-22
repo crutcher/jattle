@@ -65,3 +65,6 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.specific-julia` | `more_specific` is Julia 1.14's `Base.morespecific` on Stage A's types, except where ADR 0001's case 0005 changes `<:` | checked: `orders_as_julia`, and `difftest types` op `ms` | `types.specific` |
 | `types.specific-term` | `specific::term` is `specs/Specific.antt`'s `term`: a union's components, or the type itself | proved: `term` | |
 | `types.cov_any` | `subtype::cov_any` is `specs/Atoms.antt`'s `cov_any`: some type of the list covers the atom | proved: `cov_any` | |
+| `types.specific-irrefl` | `more_specific a a` is false, for `a` in a well-formed, declared store | proved: `more_specific-irrefl` | `types.teq-equiv` |
+| `types.specific-asym` | `more_specific a b` gives not `more_specific b a` | open: #646 | |
+| `types.specific-strict` | for a tuple `a` with values, `is_sub a b` and not `is_sub b a` give `more_specific a b` | open: #646 | |
