@@ -17,8 +17,8 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.subtype-nominal` | a declared type that is a subtype of another reaches it through its supertypes | proved: `subtype-nominal` | `types.nominal_le` |
 | `types.intern-wf` | interning a node whose parts are stored keeps the store well formed | proved: `intern-wf` | `types.intern` |
 | `types.nominal-subtype` | with declarations after their supertypes, a declared type that reaches another is a subtype of it (so, with `types.subtype-nominal`, nominal subtyping is set inclusion) | proved: `nominal-subtype` | `types.nominal_le` |
-| `types.is_sub-sound` | the decision `is_sub` (every atom of `a` is covered by `b`) is sound for `subtype` | proved: `is_sub-sound` | `types.nominal-subtype` |
-| `types.is_sub-complete` | `is_sub` is complete for `subtype`, when every nominal node names a declaration and `a` has no `Type{…}` within reach | proved: `is_sub-complete` | `types.atoms-plain` |
+| `types.is_sub-sound` | the decision `is_sub` (every atom of `a` is covered by `b`, in `deep store` steps) is sound for `subtype`, in a well-formed store | proved: `is_sub-sound` | `types.nominal-subtype`, `types.member-ext` |
+| `types.is_sub-complete` | `is_sub` is complete for `subtype`, in a well-formed store, when every nominal node names a declaration and `a` has no `Type{…}` within reach | proved: `is_sub-complete` | `types.atoms-plain`, `types.member-ext` |
 | `types.atoms-plain` | the atoms of a type with no `Type{…}` within reach have no `atyp`, so their witnesses are their values | proved: `atoms-plain` | |
 | `types.cover` | `subtype::cover` is `specs/Atoms.antt`'s `cover` | proved: `cover` | |
 | `types.atoms` | `subtype::atoms` is `specs/Atoms.antt`'s `atoms` | proved: `atoms` | |
