@@ -35,7 +35,17 @@ function stderr_of(t)
     bytes2hex(codeunits(msg))
 end
 
+# The path `julia FILE` opens and names for p (#487), Julia's `abspath`, with the working directory
+# `/` then c's text, as hex bytes.
+function abspath_of(c, p)
+    cwd = "/" * text_of(c)
+    q = text_of(p)
+    bytes2hex(codeunits(isabspath(q) ? normpath(q) : normpath(joinpath(cwd, q))))
+end
+
 const OPS = Dict(
+    # A file's path, as Julia resolves it against the working directory.
+    "abspath" => abspath_of,
     # The whole stderr of a run that ends in a syntax error (#533).
     "stderr" => stderr_of,
     # On text dense in what the report draws (tabs, wide characters, ranges over several lines).

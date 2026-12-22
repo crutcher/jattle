@@ -1,6 +1,7 @@
 //! The pseudo-main (#313, `specs/Session.antt`): everything `jattle FILE` does, as effects for the
 //! binary's `main` to perform. `session` does no IO, so what it returns is all that it does.
 
+use crate::paths::resolve;
 use crate::{exit_code, interpret_line, render_logs, stderr_report};
 use lexer::utf8::valid_text;
 
@@ -53,24 +54,35 @@ fn ran(path: &[u8], src: &[u8], out: &mut Vec<Effect>)
     out.push(Effect::Exit(code));
 }
 
-/// The file the arguments name: the first after the program's, if it is UTF-8 (`ss.wanted_file`).
-pub fn wanted_file(args: &[Vec<u8>]) -> Option<Vec<u8>>
-    ensures { result ≡ ss.wanted_file args.now }
+/// The file the arguments name, as Julia opens it (`ss.wanted_file`): the first after the program's,
+/// if it is UTF-8, resolved against the working directory `cwd` (#487).
+pub fn wanted_file(args: &[Vec<u8>], cwd: &Option<Vec<u8>>) -> Option<Vec<u8>>
+    ensures { result ≡ ss.wanted_file args.now cwd.now }
 {
     if args.len() < 2 {
         return None;
     }
     if valid_text(&args[1]) {
-        Some(copied(&args[1]))
+        resolve(cwd, &args[1])
     } else {
         None
     }
 }
 
-/// Everything `jattle FILE` does, from its arguments and what reading the file gave
-/// (`ss.session`). The program's name is `args[0]`.
-pub fn session(args: &[Vec<u8>], read: &Option<Vec<u8>>) -> Vec<Effect>
-    ensures { result ≡ ss.session args.now read.now }
+/// A run of the resolved file (`ss.ran_read`).
+fn ran_read(full: &[u8], read: &Option<Vec<u8>>, out: &mut Vec<Effect>)
+    ensures { out.new ≡ out.old ++ ss.ran_read full.now read.now }
+{
+    match read {
+        None => fail(b"can't read the file", out),
+        Some(src) => ran(full, src, out),
+    }
+}
+
+/// Everything `jattle FILE` does, from its arguments, the working directory, and what reading the
+/// file gave (`ss.session`). The program's name is `args[0]`.
+pub fn session(args: &[Vec<u8>], cwd: &Option<Vec<u8>>, read: &Option<Vec<u8>>) -> Vec<Effect>
+    ensures { result ≡ ss.session args.now cwd.now read.now }
 {
     let mut out: Vec<Effect> = Vec::new();
     if args.len() < 1 {
@@ -86,9 +98,9 @@ pub fn session(args: &[Vec<u8>], read: &Option<Vec<u8>>) -> Vec<Effect>
         fail(b"the path isn't UTF-8", &mut out);
         return out;
     }
-    match read {
-        None => fail(b"can't read the file", &mut out),
-        Some(src) => ran(path, src, &mut out),
+    match resolve(cwd, path) {
+        None => fail(b"can't find the working directory", &mut out),
+        Some(full) => ran_read(&full, read, &mut out),
     }
     out
 }
