@@ -2,21 +2,27 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, ltb
 from native.List use length, get_elem?
-from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.types use builtins-TYPEOFBOTTOM
 from Rattle.types.specs use nominal_le, reaches
 from Rattle.types.types use builtins-NO_SUPER
 from std.Logic use ◌⊎◌
 from Rattle.types.specs.Kinds use kinds
-from Rattle.types.specs.Sets use Value, inst, tuple, foreign, tval, member, member_node, mem, subtype, valid, WellFormed, parts_below
+from Rattle.types.specs.Sets use Value, inst, tuple, foreign, tval, vbot, member, member_node, mem, subtype, valid, WellFormed, parts_below
 from Rattle.types.specs use intern, find
 from Rattle.types.specs.Lemmas.Store use at-snoc
 from std.Logic use inl, inr
 from std.List use ◌++◌
+
+pub dec : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+dec true = inl refl
+dec false = inr refl
 
 pub subtype-refl : (eqt : ℕ → ℕ → Bool) → (store : List Node) (ds : List Decl) (a : ℕ) → subtype eqt store ds a a
 subtype-refl eqt store ds a = λ v ok m. m
@@ -26,10 +32,10 @@ subtype-trans eqt store ds a b c ab bc = λ v ok m. bc v ok (ab v ok m)
 
 -- Membership at a stored node is that node's rule.
 pub mem-at : (eqt : ℕ → ℕ → Bool) → (store : List Node) (ds : List Decl) (v : Value) (h : ℕ) (n : Node) → get_elem? store h ≡ some n
-    → mem eqt store ds v h ≡ member_node (λ w k. member eqt (length store - 1) store ds w k) eqt (λ u. kinds store u) ds v n
+    → mem eqt store ds v h ≡ member_node (λ w k. member eqt (length store - 1) store ds w k) eqt (λ u. member_kinds store u) ds v n
 mem-at eqt store ds v h n at =
     let fuel : length store ≡ suc (length store - 1) = omega (at_bound store h at) in
-    ap (λ f. member eqt f store ds v h) fuel ∙ ap (λ o. elim o [ | some x ↦ member_node (λ w k. member eqt (length store - 1) store ds w k) eqt (λ u. kinds store u) ds v x | none ↦ false ]) at
+    ap (λ f. member eqt f store ds v h) fuel ∙ ap (λ o. elim o [ | some x ↦ member_node (λ w k. member eqt (length store - 1) store ds w k) eqt (λ u. member_kinds store u) ds v x | none ↦ false ]) at
 
 pub bottom-sub : (eqt : ℕ → ℕ → Bool) → (store : List Node) (ds : List Decl) (a b : ℕ) → get_elem? store a ≡ some Bottom → subtype eqt store ds a b
 bottom-sub eqt store ds a b at = λ v ok m. absurd (grind (mem-at eqt store ds v a Bottom at, m))
@@ -45,11 +51,19 @@ reaches-self (suc f) ds d = grind (refl)
 -- Nominal subtyping is at least as strong as the declarations' chain: a declared type under another
 -- reaches it, since its own value (an instance, or an abstract type's generic witness) must be there.
 pub subtype-nominal : (eqt : ℕ → ℕ → Bool) → (store : List Node) (ds : List Decl) (a b ha hb : ℕ) → get_elem? store ha ≡ some (Nominal a)
-    → get_elem? store hb ≡ some (Nominal b) → a < length ds → subtype eqt store ds ha hb → nominal_le ds a b ≡ true
-subtype-nominal eqt store ds a b ha hb at_a at_b declared sub =
-    let own : mem eqt store ds (inst a) ha ≡ true = mem-at eqt store ds (inst a) ha (Nominal a) at_a ∙ reaches-self (length ds) ds a in
-    let ok : valid ds (inst a) ≡ true = grind (declared) in
-    sym (mem-at eqt store ds (inst a) hb (Nominal b) at_b) ∙ sub (inst a) ok own
+    → get_elem? store hb ≡ some (Nominal b) → a < length ds
+    → (eqb a builtins-TYPEOFBOTTOM || not (nominal_le ds a builtins-TYPEOFBOTTOM)) ≡ true → subtype eqt store ds ha hb → nominal_le ds a b ≡ true
+subtype-nominal eqt store ds a b ha hb at_a at_b declared dn sub =
+    elim (dec (eqb a builtins-TYPEOFBOTTOM)) [
+      inl t ↦
+        let own : mem eqt store ds vbot ha ≡ true = mem-at eqt store ds vbot ha (Nominal a) at_a ∙ grind (t, reaches-self (length ds) ds a) in
+        let ok : valid ds vbot ≡ true = grind (declared, t) in
+        grind (t, sym (mem-at eqt store ds vbot hb (Nominal b) at_b) ∙ sub vbot ok own)
+    | inr f ↦
+        let own : mem eqt store ds (inst a) ha ≡ true = mem-at eqt store ds (inst a) ha (Nominal a) at_a ∙ reaches-self (length ds) ds a in
+        let ok : valid ds (inst a) ≡ true = grind (declared, dn, f) in
+        sym (mem-at eqt store ds (inst a) hb (Nominal b) at_b) ∙ sub (inst a) ok own
+    ]
 
 -- Interning a node whose parts are already stored keeps a store well formed.
 pub intern-wf-by : (store : List Node) (n : Node) (o : Option ℕ) → find store n ≡ o → WellFormed store
@@ -76,9 +90,6 @@ intern-wf store n wf below = intern-wf-by store n (find store n) refl wf below
 abbrev pub DeclsOk : List Decl → Type 0
 DeclsOk ds = (i : ℕ) (d : Decl) → get_elem? ds i ≡ some d → (Decl.sup d ≡ builtins-NO_SUPER) ⊎ (Decl.sup d < i)
 
-pub dec : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
-dec true = inl refl
-dec false = inr refl
 
 pub reaches-same : (g : ℕ) (ds : List Decl) (a b : ℕ) → a ≡ b → reaches g ds a b ≡ true
 reaches-same zero ds a b e = grind (e)
@@ -166,6 +177,9 @@ nominal-subtype eqt store ds a b ha hb ok at_a at_b ab (tuple vs) valid_v m =
     absurd (grind (sym (mem-at eqt store ds (tuple vs) ha (Nominal a) at_a) ∙ m))
 nominal-subtype eqt store ds a b ha hb ok at_a at_b ab foreign valid_v m =
     absurd (grind (sym (mem-at eqt store ds foreign ha (Nominal a) at_a) ∙ m))
+nominal-subtype eqt store ds a b ha hb ok at_a at_b ab vbot valid_v m =
+    let ka : nominal_le ds builtins-TYPEOFBOTTOM a ≡ true = sym (mem-at eqt store ds vbot ha (Nominal a) at_a) ∙ m in
+    mem-at eqt store ds vbot hb (Nominal b) at_b ∙ nominal-trans ds builtins-TYPEOFBOTTOM a b ok (grind (valid_v)) ka ab
 nominal-subtype eqt store ds a b ha hb ok at_a at_b ab (tval k t) valid_v m =
     let ka : nominal_le ds k a ≡ true = sym (mem-at eqt store ds (tval k t) ha (Nominal a) at_a) ∙ m in
     let declared : k < length ds = grind (valid_v) in

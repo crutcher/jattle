@@ -1032,12 +1032,12 @@ def gen_report_text(c):
 
 def gen_type_program(c):
     """A program of type constructions for the `types` driver (#561): leaves (builtins, `Any`,
-    `Union{}`), unions of up to 4, tuples of up to 4, and `Vararg` tuples; mostly leaves early on."""
+    `Union{}`, the kinds), unions of up to 4, tuples of up to 4, and `Vararg` tuples; mostly leaves early on."""
     out = bytearray()
     for i in range(1 + c.draw(9)):
         k = c.draw(10)
         if k < 5 or i < 2:
-            out.append(c.draw(14))
+            out.append(c.draw(15))
         elif k == 10:
             out.append(64)
         elif k < 7:

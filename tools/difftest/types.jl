@@ -1,6 +1,6 @@
 # Operations of types' driver, for oracle.jl: types built by small programs, printed (#561).
 
-const LEAVES = Any[Int64, Int8, Float64, Bool, Nothing, Real, Integer, Signed, Any, Union{}, Number, DataType, Union, UnionAll, Core.TypeEq]
+const LEAVES = Any[Int64, Int8, Float64, Bool, Nothing, Real, Integer, Signed, Any, Union{}, Number, DataType, Union, UnionAll, Core.TypeEq, Core.TypeofBottom]
 
 bytes_of(t) = iszero(t) ? UInt8[] : UInt8.(reverse(digits(t, base = 256)))
 
@@ -9,7 +9,7 @@ function stack_of(t)
     st = Any[]
     for b in bytes_of(t)
         kind, n = b ÷ 16, Int(b % 16)
-        if b < 15
+        if b < 16
             push!(st, LEAVES[b + 1])
         elseif b == 64
             isempty(st) && continue

@@ -3,11 +3,15 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, ltb
 from native.List use length, get_elem?, get_elem?-eq-none
-from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.types use builtins-TYPEOFBOTTOM
+from Rattle.types.specs.Sets use vbot
+from Rattle.types.specs.Kinds use keep, member_kinds, bottomable, bottomable_node
+from Rattle.types.specs.Kinds use member_kinds
 from Rattle.types.specs use intern, find
 from std.Logic use inl, inr, ◌⊎◌
 from Rattle.types.specs.Sets use Value, Values, inst, tuple, foreign, tval, vnil, vcons, has, member, member_node, any_part, each, each_then, all_of,
@@ -67,6 +71,10 @@ node-cong eqt m m' ks ks' h ag kag ds (tval k x) (Tuple xs) b = refl
 node-cong eqt m m' ks ks' h ag kag ds (tval k x) (Vararg xs r) b = refl
 node-cong eqt m m' ks ks' h ag kag ds (tval k x) (TypeOf t) b = ap (λ l. has k l && eqt x t) (kag t (grind (b)))
 node-cong eqt m m' ks ks' h ag kag ds (inst d) (TypeOf t) b = refl
+node-cong eqt m m' ks ks' h ag kag ds vbot (Nominal e) b = refl
+node-cong eqt m m' ks ks' h ag kag ds vbot (Tuple xs) b = refl
+node-cong eqt m m' ks ks' h ag kag ds vbot (Vararg xs r) b = refl
+node-cong eqt m m' ks ks' h ag kag ds vbot (TypeOf t) b = ap (λ l. has builtins-TYPEOFBOTTOM l) (kag t (grind (b)))
 node-cong eqt m m' ks ks' h ag kag ds (tuple vs) (TypeOf t) b = refl
 node-cong eqt m m' ks ks' h ag kag ds foreign (TypeOf t) b = refl
 
@@ -199,21 +207,32 @@ kinds-ext store store' wf pre u lt =
     | inr nn ↦ absurd (lt-some store u lt nn)
     ]
 
+-- So are its members' kinds (#597).
+pub member_kinds-ext : (store store' : List Node) → WellFormed store → Prefix store store' → (u : ℕ) → u < length store
+    → member_kinds store' u ≡ member_kinds store u
+member_kinds-ext store store' wf pre u lt =
+    let le : length store ≤ length store' = prefix-len store store' pre in
+    let b : bottomable (length store') store' u ≡ bottomable (length store) store u =
+      by_store-ext (λ s p n. bottomable_node p n) bottomable-cong (length store') (length store) store store' wf pre u lt (grind (lt, le)) (grind (lt)) in
+    let one : member_kinds store' u ≡ keep (λ k. not (eqb k builtins-TYPEOFBOTTOM) || bottomable (length store) store u) (kinds store' u) =
+      ap (λ x. keep (λ k. not (eqb k builtins-TYPEOFBOTTOM) || x) (kinds store' u)) b in
+    one ∙ ap (λ l. keep (λ k. not (eqb k builtins-TYPEOFBOTTOM) || bottomable (length store) store u) l) (kinds-ext store store' wf pre u lt)
+
 -- With fuel above `h`, the same values in `store` and in a store that agrees with it (`fuel-stable`).
 pub member-ext : (eqt : ℕ → ℕ → Bool) → (f g : ℕ) (store store' : List Node) (ds : List Decl) → WellFormed store → Prefix store store' → (h : ℕ) → h < length store
     → suc h ≤ f → suc h ≤ g → (v : Value) → member eqt f store' ds v h ≡ member eqt g store ds v h
 member-ext eqt f g store store' ds wf pre h lt lf lg v =
     let R : List Node → (Value → ℕ → Bool) → Value → ℕ → Bool =
-      λ st q w k. elim (get_elem? st k) [ | some n ↦ member_node q eqt (λ u. kinds st u) ds w n | none ↦ false ] in
+      λ st q w k. elim (get_elem? st k) [ | some n ↦ member_node q eqt (λ u. member_kinds st u) ds w n | none ↦ false ] in
     fuel-stable {A = Value} {X = Bool} (λ f' w k. member eqt f' store' ds w k) (λ f' w k. member eqt f' store ds w k) (R store') (R store) (length store)
       (λ f' w k kl. refl) (λ f' w k kl. refl)
       (λ q q' w k kl ag.
         elim (dec_opt (get_elem? store k)) [
           inl s ↦
-            ap (λ o. elim o [ | some n ↦ member_node q eqt (λ u. kinds store' u) ds w n | none ↦ false ]) (pre k kl ∙ s.1)
-              ∙ node-cong eqt q q' (λ u. kinds store' u) (λ u. kinds store u) k (λ x j jl. ag x j jl)
-                  (λ u ul. kinds-ext store store' wf pre u (grind (ul, kl))) ds w s.0 (wf k s.0 s.1)
-              ∙ sym (ap (λ o. elim o [ | some n ↦ member_node q' eqt (λ u. kinds store u) ds w n | none ↦ false ]) s.1)
+            ap (λ o. elim o [ | some n ↦ member_node q eqt (λ u. member_kinds store' u) ds w n | none ↦ false ]) (pre k kl ∙ s.1)
+              ∙ node-cong eqt q q' (λ u. member_kinds store' u) (λ u. member_kinds store u) k (λ x j jl. ag x j jl)
+                  (λ u ul. member_kinds-ext store store' wf pre u (grind (ul, kl))) ds w s.0 (wf k s.0 s.1)
+              ∙ sym (ap (λ o. elim o [ | some n ↦ member_node q' eqt (λ u. member_kinds store u) ds w n | none ↦ false ]) s.1)
         | inr nn ↦ absurd (lt-some store k kl nn)
         ])
       f g v h lt lf lg

@@ -19,19 +19,23 @@ nodes are normal, type identity (`===`) is handle equality.
 - **The decision, in code** (#560, layer 3; `src/subtype.rt`): `is_subtype(store, decls, a, b)`,
   proved to be `is_sub`, so sound and complete. It mirrors the spec (all of `a`'s atoms, each checked
   with `cover`), so it is exponential in the worst case; a faster procedure can be proved equal to it
-  later. Where it differs from Julia 1.14 is ADR 0001's cases 0004, 0005 and 0006, and `TypeofBottom <: Type{Union{}}` (#597).
+  later. Where it differs from Julia 1.14 is ADR 0001's cases 0004, 0005 and 0006.
 - **`Type{T}`** (#562): types are values, `tval k t`, a type object of kind `k` equal to `t`.
   - **Membership:** `Type{u}` holds the objects of `u`'s kinds equal to `u`; a kind holds its objects.
+    `Union{}` is its own value, `vbot`, the one instance of `TypeofBottom` (#597): no other value of a
+    declaration under `TypeofBottom` is valid, and `Type{u}` holds `vbot` when `u` is `Union{}`
+    (`member_kinds`, Julia's kinds with `TypeofBottom` kept only then).
     Equality is a parameter of membership (`eqt`), and the decision's own, `teq` (each type's atoms
     covered by the other), is the one the theorems use.
-  - **The decision:** `Type{t}` splits into one atom per kind of `t`, whose witness is `tval k t`. `N`
-    covers it when the kind is `<: N`, and `Type{u}` when the kind is one of `u`'s and `t` and `u` are
-    equal.
+  - **The decision:** `Type{t}` splits into one atom per kind of `t`, whose witness is `tval k t`
+    (`vbot` for `TypeofBottom`). `N` covers it when the kind is `<: N`, and `Type{u}` when the kind is
+    one of `u`'s and `t` and `u` are equal, or the kind is `TypeofBottom`. `Type{u}` covers the
+    nominal `TypeofBottom` when it holds `vbot`.
   - **Proofs:** sound and complete in a well-formed, declared store. `teq` is an equivalence, and is
     the equality of members (`teq-members`): `Type{u}` holds the objects of the types with `u`'s
     values. Covering is stable in its fuel (`lemmas/Fuel.antt`), so `deep store` steps
     decide as covering with `teq` given does.
-- **Next:** `TypeofBottom <: Type{Union{}}` (#597); idempotence proved (#588).
+- **Next:** idempotence proved (#588).
 
 **Use it when** a type has to be named, compared for identity, or stored.
 **Not for** values: those are `base`'s.
