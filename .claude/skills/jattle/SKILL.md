@@ -101,5 +101,8 @@ The whole cycle, with every per-event and periodic duty, is [docs/META_CYCLE.md]
 - More than one step: a stack (`gh stack init`, `submit --auto --open`, `merge TOP --squash --yes`).
   Smoke-check the layers below (`tools/presubmit.sh --smoke origin/main`) and run full
   `tools/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
+- Before committing, `tools/presubmit.sh --static` (about ten seconds): the READMEs' baseline, ledgers,
+  tools' tests, spec tools, ADR cases and generated files. Twelve full presubmits failed late on
+  rules like these.
 - Commit messages and PR bodies say what changed and how it was checked.
 - When a mistake costs you a cycle, add it to `docs/PITFALLS.md`.
