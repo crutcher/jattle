@@ -124,8 +124,8 @@ and `getfield(next, 2)`, the variable taking the element (`take_slot`, `take_glo
 as Julia's (`loop_for`'s `later`). Differences from Julia 1.14's statements,
 kept until the values exist (#368): a global is assigned directly where Julia has `declare_global` and
 `convert` (M6). A call of a global of Main is 1.14's: the callee read into a statement of its own first
-(`%1 = Main.f`), then the arguments, then the call of the value read (#667); a keyword call still names
-`Base.f` in `Core.kwcall`, where 1.14 reads `Main.f`.
+(`%1 = Main.f`), then the arguments, then the call of the value read (#667); a keyword call reads
+`Main.f` last, just before `Core.kwcall`, as 1.14 does (#700).
 
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 
