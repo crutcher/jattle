@@ -1,8 +1,21 @@
 # tools
 
-The scripts that build, check and track Jattle. Each one's docstring says how to run it; this page
-says what each is for and when an agent reaches for it. Their own tests run with
-`python3 -m unittest discover -s tools/python -p '*_test.py'`, which `tools/shell/presubmit.sh` runs too.
+The programs that build, check and track Jattle, one directory per language, so that each language's
+tools share their libraries and build setup. Each tool's docstring or header says how to run it; this
+page says what each is for and when an agent reaches for it.
+
+| Directory | What is there | Shared code | How it is checked |
+|---|---|---|---|
+| [`python/`](python) | most tools: the checks, generators, trackers and the difftest harness | `toolkit` (root, Julia, Rattle tables), `devout` (`.dev` output), `spec_lex`/`spec_parse`/`spec_tree`, `kinds`, `classes`; listed in `python/pyproject.toml` | `python3 -m unittest discover -s tools/python -p '*_test.py'` |
+| [`julia/`](julia) | the generators that read Julia itself, and the difftest oracles (`julia/difftest/`) | `julia/difftest/oracle.jl` | `tools/python/generated.py --check` reruns the generators; the difftests run the oracles |
+| [`shell/`](shell) | `presubmit.sh`, `julia_probe.sh`, `spec_check.sh` | | the presubmit runs them |
+| [`typescript/`](typescript) | none yet: [its README](typescript/README.md) is the convention the first follows | `typescript/lib/` | `npm --prefix tools/typescript test` |
+
+`tools/reference_julia` names the one Julia version every tool uses. Every tool runs from the
+repository's root. **A new tool** goes in its language's directory, with a test beside it, and a row
+on this page under what it is for. In Python, a module that two tools import goes in `pyproject.toml`'s
+`libraries`, and so does one that a third would. `tools/shell/presubmit.sh` runs every directory's
+tests among its static checks (`--static`, about ten seconds).
 
 ## Checking a change
 

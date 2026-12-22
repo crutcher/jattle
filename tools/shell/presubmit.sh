@@ -127,6 +127,12 @@ for known in tests/mutants/*.txt; do
   tools/python/mutants.py "$name" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
 done
 
+if [ -f tools/typescript/package.json ]; then
+  step "The TypeScript tools type-check and their tests pass (tools/typescript/README.md)"
+  npm --prefix tools/typescript test > /tmp/ts_tools.$$ 2>&1 || { tail -20 /tmp/ts_tools.$$; rm -f /tmp/ts_tools.$$; fail "the TypeScript tools fail"; }
+  rm -f /tmp/ts_tools.$$
+fi
+
 step "The lexer's and parser's specs check with AnTT alone (#610)"
 tools/shell/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; rm -f /tmp/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
 tail -1 /tmp/spec_check.$$
