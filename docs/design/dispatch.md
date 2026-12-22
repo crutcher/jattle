@@ -315,7 +315,9 @@ M7's model:
   interning; `===` compares handles. A name Main can see gives one: `Int`, `UInt`, `Any`, and the
   builtins Julia prints without `Core.`. A `MethodError` names it `::Core.TypeEgal{T}`, as 1.14 does.
 - **The builtins become functions, each with one `Tuple{typeof(f), Vararg{Any}}` entry,** as Core
-  registers its builtins. Their bodies are the host operations, which keep deciding their own
+  registers its builtins. As built (#667): each operation's function is a value, `function d NAME`,
+  with aliases sharing one (`÷ === div`); its declaration `typeof(NAME)` is seeded after types'
+  builtins, under `Core.Builtin` for `===`, `tuple` and `getfield` and `Function` for the rest. Their bodies are the host operations, which keep deciding their own
   `MethodError`s. This stays faithful because a program can't extend Base's functions implicitly
   (above).
 - **The IR gets statements for `define_method` and `latestworld`,** one for one with 1.14's
