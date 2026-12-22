@@ -41,6 +41,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.deep-adequate` | covering a handle of the store at any fuel from `ladder L + h + 1` answers as at `deep store` | proved: `deep-adequate` | `types.eq-stable` |
 | `types.atoms-stable` | in a well-formed store, a type's atoms are the same at any fuel above its handle, so `is_sub` can be read at other fuels (`is_sub-at`) | proved: `atoms-stab` | `types.deep-adequate`, `facts.fuel-stable` |
 | `types.fast-sub` | `fast_sub`, the decision by the left side's structure, is `is_sub`, at every fuel, in a well-formed store | proved: `fast-is_sub` | `types.atoms-stable`, `types.eq-stable` |
+| `types.fast-code` | `fast::is_subtype_fast` is `specs/Fast.antt`'s `fast_sub` in as many steps as the store has nodes, so `is_sub` in a well-formed store | proved: `is_subtype_fast` | `types.fast-sub` |
 | `types.cover-teq` | from `ladder L + h + 1` steps, the decision covers as covering with `teq` given does (`cover_by`) | proved: `cover-teq` | `types.eq-stable` |
 | `types.kinds-ext` | `Type{u}`'s kinds are the same in a store that agrees with a well-formed one below its length | proved: `kinds-ext` | |
 | `types.union_of-sorted` | flattening, dropping subsumed components and sorting keep the arguments' values | proved: `sorted-mem` | `types.member-ext`, `types.is_sub-sound` |
