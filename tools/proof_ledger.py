@@ -3,6 +3,12 @@
 
     tools/proof_ledger.py              check every ledger, and print the stack's status
     tools/proof_ledger.py --claim ID   one claim, and everything it rests on
+    tools/proof_ledger.py --missing    the contracts no ledger row cites: each crate's public Rattle
+                                       functions with an `ensures` (not tests, not drivers)
+    tools/proof_ledger.py --missing --since REF
+                                       only those added since the git revision REF (presubmit warns of
+                                       these for `origin/main`: a new public contract wants a row, or a
+                                       reason it needs none)
 
 A ledger is `crates/NAME/PROOFS.md`, or `docs/PROOFS.md` for the stack. Its claims are the rows of
 a table with the columns `Id | Claim | Status | Rests on`:
@@ -27,6 +33,7 @@ proved only when everything under it is.
 import argparse
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -222,10 +229,72 @@ def explain(claims, levels, cid, depth=0, seen=None):
     return out
 
 
+CONTRACT = re.compile(r"\bpub fn ([A-Za-z_][A-Za-z0-9_]*)\b(.*?)\n[ \t]*\{[ \t]*\n", re.S)
+
+
+def contract_names(text):
+    """The public functions with an `ensures` clause in one file's text."""
+    out = []
+    for m in CONTRACT.finditer(text):
+        signature = re.split(r"\bfn ", m.group(2), maxsplit=1)[0]
+        if re.search(r"\bensures\b", signature):
+            out.append(m.group(1))
+    return out
+
+
+def counted(rel):
+    """Whether a file under a crate holds contracts a ledger tracks: not tests, not a driver."""
+    return not ("tests" in rel.parts or rel.name.endswith("_tests.rt") or rel.parts[0] == "driver")
+
+
+def contracts(crate):
+    """The crate's public functions with an `ensures` clause, outside tests: (name, file)."""
+    out = []
+    for path in sorted(crate_files(crate, {".rt"})):
+        if counted(path.relative_to(ROOT / "crates" / crate)):
+            out += [(n, path.relative_to(ROOT)) for n in contract_names(path.read_text(errors="replace"))]
+    return out
+
+
+def contracts_at(rev, crate):
+    """The names of the crate's contracts at the git revision `rev`."""
+    git = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True).stdout
+    names = set()
+    for f in git("ls-tree", "-r", "--name-only", rev, f"crates/{crate}").split():
+        rel = pathlib.PurePosixPath(f).relative_to(f"crates/{crate}")
+        if f.endswith(".rt") and counted(rel):
+            names |= set(contract_names(git("show", f"{rev}:{f}")))
+    return names
+
+
+def missing(since=None):
+    """For each crate with a ledger, the contracts that no row of it names; with `since`, only those
+    the crate didn't have at that revision."""
+    out = []
+    for path, crate in ledgers():
+        if crate is None:
+            continue
+        cited = set(ticked(path.read_text()))
+        cited |= {c.split("::")[-1] for c in cited}
+        old = contracts_at(since, crate) if since else set()
+        for name, where in contracts(crate):
+            if name not in cited and name not in old:
+                out.append((crate, name, where))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--claim", help="print one claim and what it rests on")
+    ap.add_argument("--missing", action="store_true", help="list the contracts no ledger row cites")
+    ap.add_argument("--since", help="with --missing, only the contracts added since this git revision")
     args = ap.parse_args()
+    if args.missing:
+        found = missing(args.since)
+        for crate, name, where in found:
+            print(f"{crate}: `{name}` ({where}) has a contract and no ledger row")
+        print(f"{len(found)} contracts without a ledger row")
+        return 0
     claims, errors = load()
     for e in errors:
         print(f"error: {e}", file=sys.stderr)

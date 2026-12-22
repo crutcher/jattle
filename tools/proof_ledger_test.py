@@ -37,6 +37,16 @@ class LedgerTest(unittest.TestCase):
     def load(self):
         return pl.load()
 
+    def test_missing_lists_uncited_contracts(self):
+        (self.root / "crates/a/src/more.rt").write_text(
+            "pub fn h(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n"
+            "fn private(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n")
+        (self.root / "crates/a/src/tests").mkdir()
+        (self.root / "crates/a/src/tests/t.rt").write_text("pub fn in_test(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n")
+        self.ledger(["| `a.f` | f is its spec | proved: `f` | |"])
+        found = [(c, n) for c, n, _ in pl.missing()]
+        self.assertEqual(found, [("a", "h")])
+
     def test_a_good_ledger(self):
         self.ledger([
             "| `a.f` | f is its spec | proved: `f` | |",
