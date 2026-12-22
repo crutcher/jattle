@@ -204,6 +204,7 @@ Post a summary on #39. Run a parsimony scan with it (below).
 | Foundation rescan | when a foundation lands, and at milestone boundaries | a background agent | `backport` issues |
 | Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
 | Presubmit | before each merge | a background job; the tree stays untouched until it ends | the push hook's record; the PR body |
+| The Rattle stream: candidates, refinement, fixes | a candidate when a Rattle gap or bug costs a cycle; the rest between main-line layers | file a jattle issue labelled `upstream-rattle` (a minimal reproduction, the workaround, the Rattle pin); then a refinement spike (the cause, a sketched fix) or a build of the fix in a fork of Rattle, with a PR against the fork. A candidate that refinement would help isn't pushed yet; nothing goes to the upstream repository (decided 2026-12-21) | `upstream-rattle` issues; the fork's PRs |
 | Side requests (the tracker, tools) | when asked | a background agent in its own worktree, opening a PR for the coordinator to merge | the PR |
 | Reference Julia bump | when Julia 1.14.0 is released | inline: `tools/reference_julia`, then the regenerated outputs | `git log tools/reference_julia` |
 

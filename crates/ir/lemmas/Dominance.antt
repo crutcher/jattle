@@ -1,16 +1,18 @@
 -- Dominance means what SPEC.md says (#364): `avoiding code j` marks exactly the statements that a path
--- from the entry reaches without passing `j`. This file has soundness: every mark is such a statement.
+-- from the entry reaches without passing `j`. Soundness: every mark is such a statement. Completeness:
+-- every such statement is marked, since the passes reach a fixed point, which is closed under edges.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, ltb
 from native.List use length, get_elem?, get_or, set, replicate, drop, length-set, length-replicate, get_or-set_same, get_or-set-ne,
     get_or-replicate, get_or-eq_default, set_of_length-le
-from std.Bool use Bool, cond, true, false, ◌||◌
+from std.Bool use Bool, cond, true, false, not, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use some, none
 from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from std.Logic use inl, inr, ◌⊎◌
-from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at, at_drop
-from Rattle.ir.specs use mark, spread, pass, passes, avoiding, follows, Reach, entry, step, Stmt, goto, gotoifnot, ret, unreachable,
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at, at_drop, at_bound
+from native.List use length-drop
+from Rattle.ir.specs use mark, spread, pass, passes, avoiding, dominates, follows, Reach, entry, step, Stmt, goto, gotoifnot, ret, unreachable,
     call, atom, assign, newvar, isdefined
 
 -- A Boolean is one or the other.
@@ -108,3 +110,270 @@ sound-start code j =
 pub avoiding-sound : (code : List Stmt) (j i : ℕ) → get_or (avoiding code j) i false ≡ true → Reach code j (suc i)
 avoiding-sound code j i marked =
     (sound-passes code j (length code) (mark j 1 (replicate (length code) false)) (sound-start code j)).1 i marked
+
+-- ---- Completeness
+
+-- The marks of `a` are among those of `b`, which is as long.
+abbrev pub Sub : List Bool → List Bool → Type 0
+Sub a b = (length a ≡ length b) × ((i : ℕ) → get_or a i false ≡ true → get_or b i false ≡ true)
+
+pub sub-refl : (a : List Bool) → Sub a a
+sub-refl a = (refl, λ i m. m)
+
+pub sub-trans : (a b c : List Bool) → Sub a b → Sub b c → Sub a c
+sub-trans a b c x y = (x.0 ∙ y.0, λ i m. y.1 i (x.1 i m))
+
+pub sub-mark : (j s : ℕ) (ms : List Bool) → Sub ms (mark j s ms)
+sub-mark j s ms =
+    elim (dec (eqb s j || eqb s 0)) [
+      inl skip ↦
+        let same : mark j s ms ≡ ms = grind (skip) in
+        subst (λ m. Sub ms m) (sym same) (sub-refl ms)
+    | inr go ↦
+        let set_it : mark j s ms ≡ set ms (s - 1) true = grind (go) in
+        let kept : Sub ms (set ms (s - 1) true) =
+          (sym (length-set ms (s - 1) true),
+           λ i m. elim (dec (eqb i (s - 1))) [
+             | inl e ↦
+                 let at : i ≡ s - 1 = grind (e) in
+                 elim (dec (ltb (s - 1) (length ms))) [
+                   | inl lt ↦ subst (λ k. get_or (set ms (s - 1) true) k false ≡ true) (sym at) (get_or-set_same ms (s - 1) true false (grind (lt)))
+                   | inr ge ↦ ap (λ l. get_or l i false) (set_of_length-le ms (s - 1) true (grind (ge))) ∙ m
+                 ]
+             | inr e ↦ get_or-set-ne ms (s - 1) i true false (λ q. absurd (grind (e, q))) ∙ m
+           ]) in
+        subst (λ m. Sub ms m) (sym set_it) kept
+    ]
+
+-- Two numbers that differ aren't `eqb`.
+pub eqb-ne : (a b : ℕ) → (a ≡ b → ⊥) → eqb a b ≡ false
+eqb-ne a b ne = elim (dec (eqb a b)) [ | inl e ↦ absurd (ne (grind (e))) | inr e ↦ e ]
+
+-- Marking `q`, a statement other than `j`, sets its mark.
+pub mark-sets : (j q : ℕ) (ms : List Bool) → (q ≡ j → ⊥) → 1 ≤ q → q ≤ length ms → get_or (mark j q ms) (q - 1) false ≡ true
+mark-sets j q ms ne pos le =
+    let go : (eqb q j || eqb q 0) ≡ false = grind (pos, eqb-ne q j ne) in
+    let set_it : mark j q ms ≡ set ms (q - 1) true = grind (go) in
+    ap (λ l. get_or l (q - 1) false) set_it ∙ get_or-set_same ms (q - 1) true false (omega (pos, le))
+
+pub sub-spread : (j p : ℕ) (st : Stmt) (ms : List Bool) → Sub ms (spread j p st ms)
+sub-spread j p (goto l) ms = sub-mark j l ms
+sub-spread j p (gotoifnot c l) ms = sub-trans ms (mark j (p + 1) ms) (mark j l (mark j (p + 1) ms)) (sub-mark j (p + 1) ms) (sub-mark j l (mark j (p + 1) ms))
+sub-spread j p (ret x) ms = sub-refl ms
+sub-spread j p unreachable ms = sub-refl ms
+sub-spread j p (call os) ms = sub-mark j (p + 1) ms
+sub-spread j p (atom o) ms = sub-mark j (p + 1) ms
+sub-spread j p (assign t x) ms = sub-mark j (p + 1) ms
+sub-spread j p (newvar n) ms = sub-mark j (p + 1) ms
+sub-spread j p (isdefined n) ms = sub-mark j (p + 1) ms
+
+-- A reached statement's spread marks each of its successors (other than `j`).
+pub spread-sets : (j p q : ℕ) (st : Stmt) (ms : List Bool) → follows p st q ≡ true → (q ≡ j → ⊥) → 1 ≤ q → q ≤ length ms
+    → get_or (spread j p st ms) (q - 1) false ≡ true
+spread-sets j p q (goto l) ms f ne pos le =
+    let at : q ≡ l = grind (f) in
+    subst (λ k. get_or (mark j k ms) (q - 1) false ≡ true) at (mark-sets j q ms ne pos le)
+spread-sets j p q (gotoifnot c l) ms f ne pos le =
+    elim (dec (eqb q (p + 1))) [
+      inl e ↦
+        let at : q ≡ p + 1 = grind (e) in
+        let inner : get_or (mark j (p + 1) ms) (q - 1) false ≡ true =
+          subst (λ k. get_or (mark j k ms) (q - 1) false ≡ true) at (mark-sets j q ms ne pos le) in
+        (sub-mark j l (mark j (p + 1) ms)).1 (q - 1) inner
+    | inr e ↦
+        let at : q ≡ l = grind (f, e) in
+        let len : q ≤ length (mark j (p + 1) ms) = grind (le, (sub-mark j (p + 1) ms).0) in
+        subst (λ k. get_or (mark j k (mark j (p + 1) ms)) (q - 1) false ≡ true) at (mark-sets j q (mark j (p + 1) ms) ne pos len)
+    ]
+spread-sets j p q (ret x) ms f ne pos le = absurd (grind (f))
+spread-sets j p q unreachable ms f ne pos le = absurd (grind (f))
+spread-sets j p q (call os) ms f ne pos le =
+    subst (λ k. get_or (mark j k ms) (q - 1) false ≡ true) (grind (f)) (mark-sets j q ms ne pos le)
+spread-sets j p q (atom o) ms f ne pos le =
+    subst (λ k. get_or (mark j k ms) (q - 1) false ≡ true) (grind (f)) (mark-sets j q ms ne pos le)
+spread-sets j p q (assign t x) ms f ne pos le =
+    subst (λ k. get_or (mark j k ms) (q - 1) false ≡ true) (grind (f)) (mark-sets j q ms ne pos le)
+spread-sets j p q (newvar n) ms f ne pos le =
+    subst (λ k. get_or (mark j k ms) (q - 1) false ≡ true) (grind (f)) (mark-sets j q ms ne pos le)
+spread-sets j p q (isdefined n) ms f ne pos le =
+    subst (λ k. get_or (mark j k ms) (q - 1) false ≡ true) (grind (f)) (mark-sets j q ms ne pos le)
+
+-- The step a pass takes at statement `p`.
+abbrev pub visit : ℕ → ℕ → Stmt → List Bool → List Bool
+visit j p st ms = cond (get_or ms (p - 1) false) (spread j p st ms) ms
+
+pub sub-visit : (j p : ℕ) (st : Stmt) (ms : List Bool) → Sub ms (visit j p st ms)
+sub-visit j p st ms =
+    elim (dec (get_or ms (p - 1) false)) [
+      inl m ↦ subst (λ x. Sub ms (cond x (spread j p st ms) ms)) (sym m) (sub-spread j p st ms)
+    | inr m ↦ subst (λ x. Sub ms (cond x (spread j p st ms) ms)) (sym m) (sub-refl ms)
+    ]
+
+pub sub-pass : (j p : ℕ) (rest : List Stmt) (ms : List Bool) → Sub ms (pass j p rest ms)
+sub-pass j p [] ms = sub-refl ms
+sub-pass j p (st ∷ rest) ms = sub-trans ms (visit j p st ms) (pass j (p + 1) rest (visit j p st ms)) (sub-visit j p st ms) (sub-pass j (p + 1) rest (visit j p st ms))
+
+pub sub-passes : (j k : ℕ) (code : List Stmt) (ms : List Bool) → Sub ms (passes j k code ms)
+sub-passes j zero code ms = sub-refl ms
+sub-passes j (suc k) code ms = sub-trans ms (pass j 1 code ms) (passes j k code (pass j 1 code ms)) (sub-pass j 1 code ms) (sub-passes j k code (pass j 1 code ms))
+
+-- ---- Counting marks: a pass that changes something adds one
+
+abbrev pub trues : List Bool → ℕ
+trues [] = 0
+trues (b ∷ bs) = cond b 1 0 + trues bs
+
+pub trues-le : (ms : List Bool) → trues ms ≤ length ms
+trues-le [] = omega
+trues-le (b ∷ bs) = elim (dec b) [ | inl e ↦ grind (e, trues-le bs) | inr e ↦ grind (e, trues-le bs) ]
+
+pub sub-tail : (x y : Bool) (a b : List Bool) → Sub (x ∷ a) (y ∷ b) → Sub a b
+sub-tail x y a b h = (grind (h.0), λ i m. h.1 (suc i) m)
+
+pub sub-trues : (a b : List Bool) → Sub a b → trues a ≤ trues b
+sub-trues [] [] h = omega
+sub-trues [] (y ∷ b) h = absurd (grind (h.0))
+sub-trues (x ∷ a) [] h = absurd (grind (h.0))
+sub-trues (x ∷ a) (y ∷ b) h =
+    let rest = sub-trues a b (sub-tail x y a b h) in
+    elim (dec x) [
+      inl t ↦ let yt : y ≡ true = h.1 0 t in grind (t, yt, rest)
+    | inr f ↦ elim (dec y) [ | inl yt ↦ grind (f, yt, rest) | inr yf ↦ grind (f, yf, rest) ]
+    ]
+
+-- Marks that only grow, and don't grow in number, haven't changed.
+pub sub-eq : (a b : List Bool) → Sub a b → trues b ≤ trues a → a ≡ b
+sub-eq [] [] h le = refl
+sub-eq [] (y ∷ b) h le = absurd (grind (h.0))
+sub-eq (x ∷ a) [] h le = absurd (grind (h.0))
+sub-eq (x ∷ a) (y ∷ b) h le =
+    let tails = sub-tail x y a b h in
+    let up = sub-trues a b tails in
+    elim (dec x) [
+      inl t ↦
+        let yt : y ≡ true = h.1 0 t in
+        let same = sub-eq a b tails (grind (t, yt, le, up)) in
+        grind (t, yt, same)
+    | inr f ↦
+        elim (dec y) [
+          inl yt ↦ absurd (grind (f, yt, le, up))
+        | inr yf ↦ let same = sub-eq a b tails (grind (f, yf, le, up)) in grind (f, yf, same)
+        ]
+    ]
+
+-- ---- The passes reach a fixed point, closed under the edges
+
+-- A pass from statement `p` marks every successor of a statement from `p` on that was marked.
+pub pass-covers : (code : List Stmt) (j : ℕ) (rest : List Stmt) (p : ℕ) (ms : List Bool) → 1 ≤ p → drop (p - 1) code ≡ rest
+    → (p0 q : ℕ) (st : Stmt) → p ≤ p0 → get_elem? code (p0 - 1) ≡ some st → get_or ms (p0 - 1) false ≡ true
+    → follows p0 st q ≡ true → (q ≡ j → ⊥) → 1 ≤ q → q ≤ length ms → get_or (pass j p rest ms) (q - 1) false ≡ true
+pass-covers code j [] p ms pos here p0 q st le at m f ne qpos qle =
+    let inside : p0 - 1 < length code = at_bound code (p0 - 1) at in
+    let none_left : length (drop (p - 1) code) ≡ 0 = ap length here in
+    let gone : length code ≤ p - 1 = omega (none_left, length-drop (p - 1) code) in
+    absurd (omega (inside, gone, le))
+pass-covers code j (st' ∷ rest) p ms pos here p0 q st le at m f ne qpos qle =
+    let at' : get_elem? code (p - 1) ≡ some st' = sym (at_drop code (p - 1)) ∙ ap (λ l. get_elem? l 0) here in
+    let tail : drop (suc (p - 1)) code ≡ rest = ap (drop 1) (sym (drop_at code (p - 1) at') ∙ here) in
+    let next : drop ((p + 1) - 1) code ≡ rest = ap (λ n. drop n code) (let e : (p + 1) - 1 ≡ suc (p - 1) = omega (pos) in e) ∙ tail in
+    let ms' = visit j p st' ms in
+    let grow = sub-visit j p st' ms in
+    elim (dec (eqb p0 p)) [
+      inl e ↦
+        let here_p : p0 ≡ p = grind (e) in
+        let same : st' ≡ st = grind (sym at' ∙ ap (λ k. get_elem? code (k - 1)) (sym here_p) ∙ at) in
+        let mp : get_or ms (p - 1) false ≡ true = subst (λ k. get_or ms (k - 1) false ≡ true) here_p m in
+        let visited : ms' ≡ spread j p st' ms = grind (mp) in
+        let f' : follows p st' q ≡ true = grind (f, here_p, same) in
+        let set_now : get_or ms' (q - 1) false ≡ true = ap (λ l. get_or l (q - 1) false) visited ∙ spread-sets j p q st' ms f' ne qpos qle in
+        (sub-pass j (p + 1) rest ms').1 (q - 1) set_now
+    | inr e ↦
+        let later : p + 1 ≤ p0 = grind (e, le) in
+        pass-covers code j rest (p + 1) ms' omega next p0 q st later at (grow.1 (p0 - 1) m) f ne qpos (grind (qle, grow.0))
+    ]
+
+-- A pass that changes nothing is a fixed point of every number of passes.
+pub fixed-passes : (j : ℕ) (code : List Stmt) (ms : List Bool) → pass j 1 code ms ≡ ms → (k : ℕ) → passes j k code ms ≡ ms
+fixed-passes j code ms h zero = refl
+fixed-passes j code ms h (suc k) = ap (λ m. passes j k code m) h ∙ fixed-passes j code ms h k
+
+-- After `k` passes, either a pass changes nothing, or there are `k` marks more.
+pub passes-grow : (j : ℕ) (code : List Stmt) (k : ℕ) (ms : List Bool)
+    → (pass j 1 code (passes j k code ms) ≡ passes j k code ms) ⊎ (k + trues ms ≤ trues (passes j k code ms))
+passes-grow j code zero ms = inr (let e : 0 + trues ms ≤ trues ms = omega in e)
+passes-grow j code (suc k) ms =
+    let grow = sub-pass j 1 code ms in
+    elim (dec (ltb (trues ms) (trues (pass j 1 code ms)))) [
+      inl more ↦
+        elim (passes-grow j code k (pass j 1 code ms)) [
+          inl fix ↦ inl fix
+        | inr big ↦
+            let up : trues ms < trues (pass j 1 code ms) = grind (more) in
+            let total : suc k + trues ms ≤ trues (passes j k code (pass j 1 code ms)) = omega (big, up) in
+            inr total
+        ]
+    | inr same ↦
+        let still : ms ≡ pass j 1 code ms = sub-eq ms (pass j 1 code ms) grow (grind (same)) in
+        let fix : pass j 1 code ms ≡ ms = sym still in
+        let all : passes j (suc k) code ms ≡ ms = ap (λ m. passes j k code m) fix ∙ fixed-passes j code ms fix k in
+        inl (ap (λ m. pass j 1 code m) all ∙ fix ∙ sym all)
+    ]
+
+-- As many passes as statements reach the fixed point.
+pub passes-fixed : (j : ℕ) (code : List Stmt) (ms : List Bool) → length ms ≡ length code
+    → pass j 1 code (passes j (length code) code ms) ≡ passes j (length code) code ms
+passes-fixed j code ms len =
+    let x = passes j (length code) code ms in
+    elim (passes-grow j code (length code) ms) [
+      inl fix ↦ fix
+    | inr big ↦
+        let xlen : length x ≡ length code = sym (sub-passes j (length code) code ms).0 ∙ len in
+        let full : trues x ≡ length x = omega (big, trues-le x, xlen) in
+        let next = sub-pass j 1 code x in
+        let cap : trues (pass j 1 code x) ≤ trues x = omega (trues-le (pass j 1 code x), next.0, full) in
+        sym (sub-eq x (pass j 1 code x) next cap)
+    ]
+
+-- A fixed point is closed under the edges: a marked statement's successors are marked.
+pub fixed-closed : (code : List Stmt) (j : ℕ) (ms : List Bool) → pass j 1 code ms ≡ ms
+    → (p q : ℕ) (st : Stmt) → 1 ≤ p → get_elem? code (p - 1) ≡ some st → get_or ms (p - 1) false ≡ true
+    → follows p st q ≡ true → (q ≡ j → ⊥) → 1 ≤ q → q ≤ length ms → get_or ms (q - 1) false ≡ true
+fixed-closed code j ms fix p q st pos at m f ne qpos qle =
+    subst (λ l. get_or l (q - 1) false ≡ true) fix (pass-covers code j code 1 ms omega refl p q st pos at m f ne qpos qle)
+
+-- A reached statement is a statement.
+pub reach-pos : (code : List Stmt) (j q : ℕ) → Reach code j q → 1 ≤ q
+reach-pos code j q (entry e le ne) = grind (e)
+reach-pos code j q (step p s r at f pos le ne) = pos
+
+-- In a fixed point that marks the entry, every reached statement is marked.
+pub reach-marked : (code : List Stmt) (j : ℕ) (ms : List Bool) → pass j 1 code ms ≡ ms → length ms ≡ length code
+    → ((1 ≡ j → ⊥) → 1 ≤ length code → get_or ms 0 false ≡ true) → (q : ℕ) → Reach code j q → get_or ms (q - 1) false ≡ true
+reach-marked code j ms fix len start q (entry e le ne) =
+    let one : 1 ≡ j → ⊥ = λ k. ne (e ∙ k) in
+    subst (λ k. get_or ms (k - 1) false ≡ true) (sym e) (start one le)
+reach-marked code j ms fix len start q (step p s r at f pos le ne) =
+    fixed-closed code j ms fix p q s (reach-pos code j p r) at (reach-marked code j ms fix len start p r) f ne pos (grind (le, len))
+
+-- Every statement that a path reaches without passing `j` is marked by `avoiding`.
+pub avoiding-complete : (code : List Stmt) (j q : ℕ) → Reach code j q → get_or (avoiding code j) (q - 1) false ≡ true
+avoiding-complete code j q r =
+    let ms0 = mark j 1 (replicate (length code) false) in
+    let len0 : length ms0 ≡ length code = (sound-start code j).0 in
+    let fix = passes-fixed j code ms0 len0 in
+    let grown = sub-passes j (length code) code ms0 in
+    let start : (1 ≡ j → ⊥) → 1 ≤ length code → get_or (avoiding code j) 0 false ≡ true = λ ne le.
+      grown.1 0 (mark-sets j 1 (replicate (length code) false) ne omega (grind (le, length-replicate (length code) false))) in
+    reach-marked code j (avoiding code j) fix (sym grown.0 ∙ len0) start q r
+
+-- What `dominates` means (#364): statement `j` dominates statement `i` exactly when no path from the
+-- entry reaches `i` without passing `j`.
+pub dominates-no-path : (code : List Stmt) (j i : ℕ) → dominates code j i ≡ true → Reach code j i → ⊥
+dominates-no-path code j i d r = absurd (grind (d, avoiding-complete code j i r))
+
+pub no-path-dominates : (code : List Stmt) (j i : ℕ) → 1 ≤ i → (Reach code j i → ⊥) → dominates code j i ≡ true
+no-path-dominates code j i pos unreached =
+    elim (dec (get_or (avoiding code j) (i - 1) false)) [
+      inl m ↦ absurd (unreached (subst (λ k. Reach code j k) (let e : suc (i - 1) ≡ i = omega (pos) in e) (avoiding-sound code j (i - 1) m)))
+    | inr m ↦ grind (m)
+    ]

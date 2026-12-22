@@ -45,8 +45,8 @@ means what SPEC.md says, against `specs.Reach code j q`: statement `q` is reache
 | Lemma | Says |
 |---|---|
 | `avoiding-sound` | Every mark of `avoiding code j` is reached so (`Sound`: `mark`, `spread`, `pass` and `passes` keep the marks so). |
-
-Completeness, that every statement so reached is marked, is the next layer.
+| `avoiding-complete` | Every statement so reached is marked. The marks only grow (`Sub`); a pass that changes them adds one (`trues`, `sub-eq`), so as many passes as statements reach a fixed point (`passes-fixed`); a fixed point is closed under the edges (`pass-covers`, `fixed-closed`); so every reached statement is marked, by induction on the path (`reach-marked`). |
+| `dominates-no-path`, `no-path-dominates` | Together: for a statement `i` (`1 ≤ i`), `dominates code j i ≡ true` exactly when no path reaches `i` without passing `j`. |
 
 ### Exported lemmas (`lemmas/Renumber.antt`, #336)
 
