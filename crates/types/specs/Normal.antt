@@ -1,0 +1,183 @@
+-- A union's normal form (#561), as Julia 1.14's `jl_type_union` builds it (`src/jltypes.c`):
+--   1. no argument is `Union{}`, and one is itself;
+--   2. flatten nested unions;
+--   3. drop each component that is `<:` another still there (the earlier of two equal ones goes);
+--   4. sort them (`Order.union_cmp`; a stable insertion sort that scans from the right);
+--   5. merge `Tuple{}, Tuple{T}, …, Tuple{T,…,T,Vararg{T}}` into `Tuple{T,…,Vararg{T}}`
+--      (`merge_vararg_unions`: from the right, each such tuple takes the tuples of one fewer `T` just
+--      before it, stopping at anything else);
+--   6. what is left: none is `Union{}`, one is itself, more are a `Union` node.
+-- `<:` is jattle's (`Atoms.is_sub`), so the forms differ from Julia's only where ADR 0001's cases do.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, get_or, take, drop, set, replicate
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs use intern
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.Order use union_cmp, nparams
+
+-- ---- 2. Flattening
+
+abbrev pub flat_with : (ℕ → List ℕ) → List ℕ → List ℕ
+flat_with c [] = []
+flat_with c (x ∷ xs) = c x ++ flat_with c xs
+
+abbrev pub flat_node : (ℕ → List ℕ) → ℕ → Node → List ℕ
+flat_node c h (Union xs) = flat_with c xs
+flat_node c h Any = h ∷ []
+flat_node c h Bottom = h ∷ []
+flat_node c h (Nominal d) = h ∷ []
+flat_node c h (Tuple xs) = h ∷ []
+flat_node c h (Vararg xs r) = h ∷ []
+flat_node c h (TypeOf t) = h ∷ []
+
+-- Type `h`'s components, in at most `f` steps.
+abbrev pub flat : ℕ → List Node → ℕ → List ℕ
+flat zero store h = h ∷ []
+flat (suc f) store h = elim (get_elem? store h) [ | some n ↦ flat_node (λ k. flat f store k) h n | none ↦ h ∷ [] ]
+
+abbrev pub flatten : List Node → List ℕ → List ℕ
+flatten store hs = flat_with (λ k. flat (length store) store k) hs
+
+-- ---- 3. Dropping subsumed components
+
+abbrev pub any_of : (ℕ → Bool) → List ℕ → Bool
+any_of p [] = false
+any_of p (x ∷ xs) = p x || any_of p xs
+
+-- The survivors so far (`kept`), then the rest, each dropped if under a survivor or a later one.
+abbrev pub subsume_from : (ℕ → ℕ → Bool) → List ℕ → List ℕ → List ℕ
+subsume_from sub kept [] = kept
+subsume_from sub kept (t ∷ rest) =
+    cond (any_of (λ u. sub t u) kept || any_of (λ u. sub t u) rest) (subsume_from sub kept rest) (subsume_from sub (kept ++ (t ∷ [])) rest)
+
+abbrev pub subsume : List Node → List Decl → List ℕ → List ℕ
+subsume store ds ts = subsume_from (λ a b. is_sub store ds a b) [] ts
+
+-- ---- 4. Sorting
+
+-- Where `x` goes among the sorted `ys`, scanning left from `j` past each it is less than.
+abbrev pub scan : (ℕ → ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ
+scan cmp x ys zero = zero
+scan cmp x ys (suc j) = cond (eqb (cmp x (get_or ys j 0)) 0) (scan cmp x ys j) (suc j)
+
+abbrev pub ins : (ℕ → ℕ → ℕ) → ℕ → List ℕ → List ℕ
+ins cmp x ys = take (scan cmp x ys (length ys)) ys ++ (x ∷ drop (scan cmp x ys (length ys)) ys)
+
+abbrev pub isort_from : (ℕ → ℕ → ℕ) → List ℕ → List ℕ → List ℕ
+isort_from cmp acc [] = acc
+isort_from cmp acc (x ∷ xs) = isort_from cmp (ins cmp x acc) xs
+
+abbrev pub isort : (ℕ → ℕ → ℕ) → List ℕ → List ℕ
+isort cmp xs = isort_from cmp [] xs
+
+-- ---- 5. Merging `Vararg`s
+
+abbrev pub is_tuple : Node → Bool
+is_tuple (Tuple xs) = true
+is_tuple (Vararg xs r) = true
+is_tuple Any = false
+is_tuple Bottom = false
+is_tuple (Nominal d) = false
+is_tuple (Union xs) = false
+is_tuple (TypeOf t) = false
+
+abbrev pub all_eq : List ℕ → ℕ → Bool
+all_eq [] r = true
+all_eq (x ∷ xs) r = eqb x r && all_eq xs r
+
+-- Whether every parameter is `r`: a `Vararg`'s last parameter never is.
+abbrev pub all_r : Node → ℕ → Bool
+all_r (Tuple xs) r = all_eq xs r
+all_r (Vararg xs t) r = false
+all_r Any r = true
+all_r Bottom r = true
+all_r (Nominal d) r = true
+all_r (Union xs) r = true
+all_r (TypeOf t) r = true
+
+-- An entry of the list, if it is there and holds a handle.
+abbrev pub opt : Option (Option ℕ) → Option ℕ
+opt (some x) = x
+opt none = none
+
+-- Left of index `j`, the tuples of `m - 1` elements, all `r`, are taken (each lowering `m`): a tuple
+-- of `m` or more elements is passed over, anything else stops the scan.
+abbrev pub merge_scan : List Node → ℕ → List (Option ℕ) → ℕ → ℕ → List (Option ℕ) × ℕ
+merge_scan store r temp zero m = (temp, m)
+merge_scan store r temp (suc j) m = elim (opt (get_elem? temp j)) [
+  | none ↦ (temp, m)
+  | some h ↦ elim (get_elem? store h) [
+      | none ↦ (temp, m)
+      | some n ↦ cond (not (is_tuple n)) (temp, m)
+          (cond (leb m (nparams n)) (merge_scan store r temp j m)
+            (cond (not (eqb (suc (nparams n)) m)) (temp, m)
+              (cond (all_r n r) (merge_scan store r (set temp j none) j (m - 1)) (merge_scan store r temp j m))))
+    ]
+]
+
+-- What the scan left: unchanged if it took nothing (`m` still `n`), else index `i` becomes
+-- `Tuple{r,…,Vararg{r}}` with `m` elements before the `Vararg`.
+abbrev pub merged : List Node → ℕ → ℕ → ℕ → List (Option ℕ) × ℕ → List Node × List (Option ℕ)
+merged store i r n tm =
+    cond (eqb tm.1 n) (store, tm.0)
+      ((intern store (Vararg (replicate tm.1 r) r)).0, set tm.0 i (some (intern store (Vararg (replicate tm.1 r) r)).1))
+
+-- Index `i`: a `Tuple{r,…,r,Vararg{r}}` of at least one `r` takes what `merge_scan` finds, and
+-- becomes `Tuple{r,…,Vararg{r}}` with as many `r` as are left.
+abbrev pub merge_node : List Node → List (Option ℕ) → ℕ → Node → List Node × List (Option ℕ)
+merge_node store temp i (Vararg xs r) =
+    cond (ltb 0 (length xs) && all_eq xs r)
+      (merged store i r (length xs) (merge_scan store r temp i (length xs)))
+      (store, temp)
+merge_node store temp i Any = (store, temp)
+merge_node store temp i Bottom = (store, temp)
+merge_node store temp i (Nominal d) = (store, temp)
+merge_node store temp i (Union xs) = (store, temp)
+merge_node store temp i (Tuple xs) = (store, temp)
+merge_node store temp i (TypeOf t) = (store, temp)
+
+abbrev pub merge_at : List Node → List (Option ℕ) → ℕ → List Node × List (Option ℕ)
+merge_at store temp i = elim (opt (get_elem? temp i)) [
+  | none ↦ (store, temp)
+  | some h ↦ elim (get_elem? store h) [ | some n ↦ merge_node store temp i n | none ↦ (store, temp) ]
+]
+
+-- Indices `k`, `k - 1`, …, 1.
+abbrev pub merge_down : List Node → List (Option ℕ) → ℕ → List Node × List (Option ℕ)
+merge_down store temp zero = (store, temp)
+merge_down store temp (suc k) = merge_down (merge_at store temp (suc k)).0 (merge_at store temp (suc k)).1 k
+
+abbrev pub merge : List Node → List ℕ → List Node × List (Option ℕ)
+merge store ts = merge_down store (map some ts) (length ts - 1)
+
+-- ---- 6. The union
+
+abbrev pub somes : List (Option ℕ) → List ℕ
+somes [] = []
+somes (none ∷ xs) = somes xs
+somes (some x ∷ xs) = x ∷ somes xs
+
+-- A node holds its parts as 32-bit handles, so a union whose component's handle is past that can't
+-- be stored: `none` (a store of 2^32 nodes is full).
+abbrev pub all_small : List ℕ → Bool
+all_small [] = true
+all_small (x ∷ xs) = ltb x 4294967296 && all_small xs
+
+abbrev pub assemble : List Node → List ℕ → List Node × Option ℕ
+assemble store [] = ((intern store Bottom).0, some (intern store Bottom).1)
+assemble store (x ∷ []) = (store, some x)
+assemble store (x ∷ y ∷ zs) =
+    cond (all_small (x ∷ y ∷ zs)) ((intern store (Union (x ∷ y ∷ zs))).0, some (intern store (Union (x ∷ y ∷ zs))).1) (store, none)
+
+abbrev pub finish : List Node × List (Option ℕ) → List Node × Option ℕ
+finish st = assemble st.0 (somes st.1)
+
+-- `Union{hs…}`: the store with what it interned, and the union's handle.
+abbrev pub union_of : List Node → List Decl → List ℕ → List Node × Option ℕ
+union_of store ds [] = ((intern store Bottom).0, some (intern store Bottom).1)
+union_of store ds (h ∷ []) = (store, some h)
+union_of store ds (h ∷ k ∷ hs) = finish (merge store (isort (union_cmp store ds) (subsume store ds (flatten store (h ∷ k ∷ hs)))))
