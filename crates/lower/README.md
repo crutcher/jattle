@@ -41,6 +41,8 @@ that scopes don't care about. It adds forms for what they do care about:
 | `the_elem` | `for (a, b) in xs` (#390): the iteration's element, as a value; the iteration declares the pattern's names as its own locals and destructures this into them |
 | `next_outer x` | `for outer x` (#338): an enclosing scope's local `x` takes the iteration's element, so the iteration declares no `local x`, and a `for` of several specs doesn't copy it |
 | `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
+| `fn_decl f` | `function f end` (#656) |
+| `method f params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, a `tuple` head over `param x T`s (`T` a name, or none for `Any`), the body. Not yet: defaults, keywords, varargs, computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what no parse gives |
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
@@ -75,6 +77,16 @@ statement (the difftest found the order). `for outer x` needs a local
 `outer` names as it enters the block, before its declarations (`check_outers`), which the difftest
 found too, and looks past the iteration's own block, so a body that assigns `x` doesn't make it
 one.
+
+A definition (#656) stands only in the top scope (`at_top`); anywhere else it would be a closure,
+`r_bad` for now. `function f end` is `r_fn_decl f`. A method is `r_method f names types body`: its
+body is resolved in an id space of its own (`method_open`), its parameters the first locals
+(`param_binds`), in a frame inside the top scope's, opened as a hard block's (`open_method`). So an
+assignment in it makes a local, even of a top-scope global, with no warning, as JuliaLowering's
+lambda scope does. A parameter named twice is Julia's `function argument name not unique: "x"`
+(`dup_param`; Julia also gives the line, ` around FILE:LINE`, which the CLI doesn't yet). The test
+`resolves_definitions` checks these; lowering a definition is #656's next layer, so for now it's
+unsupported.
 
 ## Linearizing
 

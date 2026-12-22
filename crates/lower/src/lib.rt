@@ -63,6 +63,12 @@ pub enum Core {
     Seq(Box<(Core, Core)>),
     /// `a, (b, c) = v`: the pattern, then the value (#378).
     Destructure(Box<(Core, Core)>, Span),
+    /// `function f end` (#656).
+    FnDecl(Vec<u8>),
+    /// A method's definition: its function's name, then its parameters and its body (#656).
+    Method(Vec<u8>, Box<(Core, Core)>),
+    /// A parameter: its name, and its type's name (none: untyped).
+    Param(Vec<u8>, Option<Vec<u8>>),
     Bad,
 }
 
@@ -88,6 +94,9 @@ impl Model for Core {
     ghost Invalid = { ds.invalid };
     ghost Seq = { λ pair. ds.seq pair.0 pair.1 };
     ghost Destructure = { λ pair sp. ds.destructure pair.0 sp pair.1 };
+    ghost FnDecl = { ds.fn_decl };
+    ghost Method = { λ f pair. ds.method f pair.0 pair.1 };
+    ghost Param = { ds.param };
     ghost Bad = { ds.bad };
 }
 
@@ -205,6 +214,10 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
         match rest.pop() {
             Some(l) => match rest.pop() {
                 Some(v) => {
+                    if is_call(&l) {
+                        let value = dsg(n, v);
+                        return def_of(l, value);
+                    }
                     let p = dsg(n, l);
                     let value = dsg(n, v);
                     if pat(&p) {
@@ -688,6 +701,117 @@ fn for_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
+/// A parameter (`ds.param_of`): `x`, or `x::T` with `T` a name; else unsupported.
+fn param_of(e: Expr) -> Core
+    ensures { result ≡ ds.param_of e }
+{
+    let (h, rev) = spine(e);
+    match h {
+        Expr::Sym(x, _) => {
+            if rev.len() == 0 { Core::Param(x, None) } else { Core::Bad }
+        }
+        Expr::Head(hd, _) => {
+            if same_head(hd, Head::Token(TokenKind::ColonColon)) { param_typed(rev) } else { Core::Bad }
+        }
+        _ => Core::Bad,
+    }
+}
+
+/// `x::T`'s parts, given the latest first (`ds.param_typed`).
+fn param_typed(rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.param_typed (reverse rev) }
+{
+    if rev.len() != 2 {
+        return Core::Bad;
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(x, _)) => match rest.pop() {
+            Some(Expr::Sym(t, _)) => Core::Param(x, Some(t)),
+            _ => Core::Bad,
+        },
+        _ => Core::Bad,
+    }
+}
+
+/// The parameters after `ps`, given the latest first (`ds.capply` of `ds.param_of`'s `map`).
+fn params_from(ps: Core, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.capply ps (map ds.param_of (reverse rev)) }
+{
+    let mut g = ps;
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => {
+                g = app(g, param_of(a));
+            }
+            None => {}
+        }
+    }
+    g
+}
+
+/// A signature `f(params…)` and the body: the method (`ds.def_of`); else unsupported.
+fn def_of(sig: Expr, body: Core) -> Core
+    ensures { result ≡ ds.def_of sig body }
+{
+    let (h, rev) = spine(sig);
+    match h {
+        Expr::Head(hd, _) => {
+            if same_head(hd, Head::Call) { def_args(rev, body) } else { Core::Bad }
+        }
+        _ => Core::Bad,
+    }
+}
+
+/// The method of a call's parts, given the latest first (`ds.def_args`).
+fn def_args(rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.def_args (reverse rev) body }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(f, _)) => Core::Method(f, Box::new((params_from(Core::Head(Head::Tuple), rest), body))),
+        _ => Core::Bad,
+    }
+}
+
+/// Whether a left side is a call (`ds.is_call`).
+fn is_call(e: &Expr) -> bool
+    ensures { result ≡ ds.is_call e.now }
+{
+    match e {
+        Expr::App(p) => is_call(&p.0),
+        Expr::Head(g, _) => same_head(*g, Head::Call),
+        _ => false,
+    }
+}
+
+/// `function f end`, or `function f(x) … end` (`ds.function_of`).
+fn function_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.function_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() == 1 {
+        return match rest.pop() {
+            Some(Expr::Sym(f, _)) => Core::FnDecl(f),
+            _ => Core::Bad,
+        };
+    }
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    match rest.pop() {
+        Some(sig) => match rest.pop() {
+            Some(body) => {
+                let b = dsg(n, body);
+                def_of(sig, b)
+            }
+            None => Core::Bad,
+        },
+        None => Core::Bad,
+    }
+}
+
 /// `let` (`ds.let_of`).
 fn let_of(n: u64, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.let_of (ds.dsg n) (reverse rev) }
@@ -745,6 +869,10 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     // `2c` is Julia's `*(2, c)` (#395).
     if same_head(hd, Head::Juxtapose) {
         return generic_from(n, app(Core::Head(Head::Call), Core::Ref(b"*".to_vec())), rev);
+    }
+    // `function f end` and `function f(x) … end` (#656).
+    if same_head(hd, Head::Token(TokenKind::KwFunction)) {
+        return function_of(n, rev);
     }
     generic_from(n, Core::Head(hd), rev)
 }

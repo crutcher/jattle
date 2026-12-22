@@ -52,6 +52,8 @@ pub enum Error {
     InvalidSyntax,
     /// `for outer x` with no local `x` in an enclosing scope (`sc.outer_missing`).
     OuterMissing,
+    /// A method's parameter named twice (#656, `sc.dup_param`).
+    DupParam(Vec<u8>),
 }
 
 impl Model for Error {
@@ -61,6 +63,7 @@ impl Model for Error {
     ghost RepeatedKw = { sc.repeated_kw };
     ghost InvalidSyntax = { sc.invalid_syntax };
     ghost OuterMissing = { sc.outer_missing };
+    ghost DupParam = { sc.dup_param };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -114,6 +117,11 @@ pub enum Res {
     /// The iteration's element, as a value (#390).
     Elem,
     Void,
+    /// `function f end` (#656).
+    FnDecl(Vec<u8>),
+    /// A method's definition (#656): its function's name; its body's binding names by id (its parameters
+    /// first); its parameters' type names (none: `Any`); and its body, in an id space of its own.
+    Method(Vec<u8>, Vec<Vec<u8>>, Vec<Option<Vec<u8>>>, Box<Res>),
     Bad,
 }
 
@@ -138,6 +146,8 @@ impl Model for Res {
     ghost Destructure = { λ pair. sc.r_destructure pair.0 pair.1 };
     ghost Elem = { sc.r_elem };
     ghost Void = { sc.void };
+    ghost FnDecl = { sc.r_fn_decl };
+    ghost Method = { sc.r_method };
     ghost Bad = { sc.r_bad };
 }
 
@@ -429,6 +439,73 @@ fn open_block(
     (Frame { top, binds }, ids, st)
 }
 
+// ---- Definitions (#656)
+
+/// Whether every enclosing scope is the top one (`sc.at_top`).
+fn at_top(env: &[Frame]) -> bool
+    ensures { result ≡ sc.at_top env.now }
+{
+    for f in env {
+        if !f.top {
+            return false;
+        }
+    }
+    true
+}
+
+/// A method's parameters, from their `Tuple` spine (`sc.params`): names and type names, in order.
+fn params(ps: &Core) -> Option<(Vec<Vec<u8>>, Vec<Option<Vec<u8>>>)>
+    ensures { result ≡ sc.params ps.now }
+{
+    match ps {
+        Core::Head(g) => {
+            if same_head(*g, Head::Tuple) { Some((Vec::new(), Vec::new())) } else { None }
+        }
+        Core::App(p) => match &p.1 {
+            Core::Param(x, t) => match params(&p.0) {
+                Some((mut ns, mut ts)) => {
+                    ns.push(x.clone());
+                    ts.push(t.clone());
+                    Some((ns, ts))
+                }
+                None => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The first name a list has twice (`sc.first_dup`).
+fn first_dup(xs: &[Vec<u8>]) -> Option<Vec<u8>>
+    ensures { result ≡ sc.first_dup xs.now }
+{
+    match xs.split_first() {
+        Some((x, rest)) => {
+            if has(rest, x) { Some(x.clone()) } else { first_dup(rest) }
+        }
+        None => None,
+    }
+}
+
+/// A method body's scope (`sc.open_method`): its parameters' locals, then its own declarations and
+/// what it assigns, as a hard block's.
+fn open_method(known: &[Vec<u8>], env: &[Frame], ns: &[Vec<u8>], d: &Direct, body: &Core, st: State) -> (Frame, Vec<usize>, State)
+    ensures { result ≡ sc.open_method known.now env.now ns.now d.now body.now st }
+{
+    let mut binds: Vec<(Vec<u8>, Bound)> = Vec::new();
+    let mut i = 0;
+    for x in ns {
+        binds.push((x.clone(), Bound::Local(i)));
+        i += 1;
+    }
+    let mut o = Opening { binds, ids: Vec::new(), st };
+    open_decls(&d.decls, &mut o);
+    open_assigned(known, env, false, false, body, &d.assigned, &mut o);
+    let Opening { binds, ids, st } = o;
+    (Frame { top: false, binds }, ids, st)
+}
+
 // ---- Resolving
 
 fn is_hard(k: Kind) -> bool
@@ -553,6 +630,7 @@ fn jl_first(c: &Core) -> Option<Error>
             }
         }
         Core::KwRepeat => Some(Error::RepeatedKw),
+        Core::Method(_, p) => jl_first(&p.1),
         _ => None,
     }
 }
@@ -579,6 +657,7 @@ fn has_invalid(c: &Core) -> bool
         Core::LoopFor(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Seq(p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Destructure(p, _) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::Method(_, p) => has_invalid(&p.1),
         Core::Invalid => true,
         _ => false,
     }
@@ -681,6 +760,50 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::KwRepeat => (Res::Bad, st),
         Core::Invalid => (Res::Bad, st),
         Core::Bad => (Res::Bad, st),
+        Core::FnDecl(f) => {
+            if at_top(env) { (Res::FnDecl(f), st) } else { (Res::Bad, st) }
+        }
+        Core::Param(_, _) => (Res::Bad, st),
+        Core::Method(f, p) => {
+            if !at_top(env) {
+                return (Res::Bad, st);
+            }
+            let (ps, body) = *p;
+            if let None = params(&ps) {
+                return (Res::Bad, st);
+            }
+            let outer = crate::reval::copy_names(&st.names);
+            match method_open(known, env, &ps, &body, st) {
+                None => (Res::Bad, State { names: outer, warns: Vec::new(), err: None }),
+                Some((fr, ids, st1, ts)) => {
+                    env.insert(0, fr);
+                    let (rb, st2) = res(known, env, true, body, st1);
+                    env.remove(0);
+                    let State { names, warns, err } = st2;
+                    (Res::Method(f, names, ts, Box::new(Res::Block(ids, Box::new(rb)))), State { names: outer, warns, err })
+                }
+            }
+        }
+    }
+}
+
+/// A method's scope opened (`sc.method_open`): its frame, its new locals' ids, the state with the body's
+/// own names, and its parameters' types; none if a parameter isn't supported.
+fn method_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: State) -> Option<(Frame, Vec<usize>, State, Vec<Option<Vec<u8>>>)>
+    ensures { result ≡ sc.method_open known.now env.now ps.now body.now st }
+{
+    match params(ps) {
+        None => None,
+        Some((ns, ts)) => {
+            let State { names: _, warns, err } = st;
+            let mut st0 = State { names: crate::reval::copy_names(&ns), warns, err };
+            if let Some(x) = first_dup(&ns) {
+                fail(&mut st0, Error::DupParam(x));
+            }
+            let d = direct(body);
+            let (fr, ids, st1) = open_method(known, env, &ns, &d, body, st0);
+            Some((fr, ids, st1, ts))
+        }
     }
 }
 

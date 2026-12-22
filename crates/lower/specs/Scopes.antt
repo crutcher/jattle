@@ -25,7 +25,7 @@ from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
-    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem
+    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param
 
 -- ---- Names (compared by `lexer`'s `same`)
 
@@ -122,6 +122,11 @@ pub data Res : Type 0 where
   r_elem : Res
   -- A declaration's value: `nothing`.
   void : Res
+  -- `function f end` (#656).
+  r_fn_decl : List ℕ → Res
+  -- A method's definition (#656): its function's name; its body's binding names by id (its parameters
+  -- first); its parameters' type names (none: `Any`); and its body, resolved in an id space of its own.
+  r_method : List ℕ → List (List ℕ) → List (Option (List ℕ)) → Res → Res
   r_bad : Res
 
 -- How many nodes a resolved tree has: a measure for recursion over it.
@@ -134,6 +139,7 @@ rsize (init k v b) = rsize v + rsize b + 1
 rsize (loop l it b) = rsize it + rsize b + 1
 rsize (r_seq a b) = rsize a + rsize b + 1
 rsize (r_destructure p v) = rsize p + rsize v + 1
+rsize (r_method f ns ts b) = rsize b + 1
 rsize other = 1
 
 -- The lowering error (`syntax: ...`): a `local` and a `global` of one name in one block, by the kind
@@ -149,6 +155,8 @@ pub data Error : Type 0 where
   invalid_syntax : Error
   -- `for outer x` with no local `x` in an enclosing scope (#338).
   outer_missing : Error
+  -- A method's parameter named twice (#656): `function argument name not unique: "x"`.
+  dup_param : List ℕ → Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -311,6 +319,7 @@ jl_first (let_in k x v b) = or_else (jl_first v) (jl_first b)
 jl_first (loop_for l it b) = or_else (jl_first it) (jl_first b)
 jl_first (c_seq a b) = or_else (jl_first a) (jl_first b)
 jl_first (destructure p sp v) = cond (short p v) (some short_tuple) (jl_first v)
+jl_first (method f ps b) = jl_first b
 jl_first kw_repeat = some repeated_kw
 jl_first other = none
 
@@ -323,6 +332,7 @@ has_invalid (let_in k x v b) = has_invalid v || has_invalid b
 has_invalid (loop_for l it b) = has_invalid it || has_invalid b
 has_invalid (c_seq a b) = has_invalid a || has_invalid b
 has_invalid (destructure p sp v) = has_invalid p || has_invalid v
+has_invalid (method f ps b) = has_invalid b
 has_invalid invalid = true
 has_invalid other = false
 
@@ -332,6 +342,52 @@ abbrev pub first_err : Core → Option Error
 first_err c = cond (has_invalid c) (some invalid_syntax) (jl_first c)
 
 -- `res known env in_hard c st`: `c` resolved in the frames `env`, `in_hard` if a hard block encloses it.
+-- ---- Definitions (#656)
+
+-- Whether every enclosing scope is the top one: a definition anywhere else is a closure (unsupported).
+abbrev pub at_top : List Frame → Bool
+at_top [] = true
+at_top (f ∷ fs) = f.top && at_top fs
+
+-- A method's parameters, from its `Tuple` spine: their names and type names, in order; `none` for a
+-- parameter that isn't supported.
+abbrev pub params : Core → Option (List (List ℕ) × List (Option (List ℕ)))
+params (c_head g) = cond (same_head g Tuple) (some ([], [])) none
+params (c_app ps (param x t)) = elim (params ps) [ | some r ↦ some (r.0 ++ (x ∷ []), r.1 ++ (t ∷ [])) | none ↦ none ]
+params other = none
+
+-- The first name a list has twice.
+abbrev pub first_dup : List (List ℕ) → Option (List ℕ)
+first_dup [] = none
+first_dup (x ∷ xs) = cond (has xs x) (some x) (first_dup xs)
+
+-- The parameters as locals `i`, `i + 1`, ….
+abbrev pub param_binds : ℕ → List (List ℕ) → List (List ℕ × Bound)
+param_binds i [] = []
+param_binds i (x ∷ xs) = (x, local i) ∷ param_binds (suc i) xs
+
+-- A method body's scope, opened inside the top scope: its parameters' locals, then its own
+-- declarations and what it assigns, as a hard block's (an assignment makes a local, even of a top-scope
+-- global, with no warning: JuliaLowering's lambda scope). The state's names are the body's.
+abbrev pub open_method : List (List ℕ) → List Frame → List (List ℕ) → Direct → Core → State → Frame × List ℕ × State
+open_method known env ns d body st =
+  let o1 = open_decls d.decls (record { binds = param_binds 0 ns; ids = []; st = st }) in
+  let o2 = open_assigned known env false false body d.assigned o1 in
+  (record { top = false; binds = o2.binds }, o2.ids, o2.st)
+
+-- A method's scope opened (none: a parameter isn't supported): its frame inside the top scope, its
+-- new locals' ids, the state with the body's own names (its parameters first; a repeated one the
+-- error), and its parameters' types.
+abbrev pub method_open : List (List ℕ) → List Frame → Core → Core → State → Option (Frame × List ℕ × State × List (Option (List ℕ)))
+method_open known env ps body st = elim (params ps) [
+  | some pt ↦
+      let st0 : State = record { names = pt.0; warns = State.warns st; err = State.err st } in
+      let st1 : State = elim (first_dup pt.0) [ | some x ↦ fail st0 (dup_param x) | none ↦ st0 ] in
+      let o = open_method known env pt.0 (direct body) body st1 in
+      some (o.0, o.1, o.2, pt.1)
+  | none ↦ none
+]
+
 abbrev pub res : List (List ℕ) → List Frame → Bool → Core → State → Res × State
 res known env h (c_lit l) st = (r_lit l, st)
 res known env h (ref x) st = (read env x, st)
@@ -377,6 +433,15 @@ res known env h the_elem st = (r_elem, st)
 res known env h kw_repeat st = (r_bad, st)
 res known env h invalid st = (r_bad, st)
 res known env h c_bad st = (r_bad, st)
+res known env h (fn_decl f) st = cond (at_top env) (r_fn_decl f, st) (r_bad, st)
+res known env h (param x t) st = (r_bad, st)
+res known env h (method f ps body) st = cond (at_top env) (elim (method_open known env ps body st) [
+  | some mo ↦
+      let rb = res known (mo.0 ∷ env) true body mo.2 in
+      let back : State = record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 } in
+      (r_method f (State.names rb.1) mo.3 (block mo.1 rb.0), back)
+  | none ↦ (r_bad, st)
+]) (r_bad, st)
 
 abbrev pub start : State
 start = record { names = []; warns = []; err = none }

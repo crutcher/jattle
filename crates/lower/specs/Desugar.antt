@@ -12,7 +12,7 @@ from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
-from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp
+from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon
 from Rattle.syntax.specs.Classes use same_head
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
@@ -59,6 +59,13 @@ pub data Core : Type 0 where
   -- `a, (b, c) = v`: the pattern (a `tuple` head over names and patterns, `pat`), then the value
   -- (#378).
   destructure : Core → Span → Core → Core
+  -- `function f end` (#656): the function, with no method.
+  fn_decl : List ℕ → Core
+  -- A method's definition (#656): its function's name, its parameters (a `Tuple` head over `param`s),
+  -- and its body.
+  method : List ℕ → Core → Core → Core
+  -- A parameter: its name, and its type's name (none: untyped, so `Any`).
+  param : List ℕ → Option (List ℕ) → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -71,6 +78,7 @@ csize (let_in k x v b) = csize v + csize b + 1
 csize (loop_for l it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
 csize (destructure p sp v) = csize p + csize v + 1
+csize (method f ps b) = csize ps + csize b + 1
 csize other = 1
 
 -- `f` applied to the arguments, the first first.
@@ -231,11 +239,53 @@ abbrev pub let_of : (Expr → Core) → List Expr → Core
 let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
 let_of d args = bad
 
--- `x = v`; a pattern of names is destructured; with any other left side, `=` stays a head over its
--- arguments.
+-- ---- Definitions (#656)
+
+-- A parameter: `x`, or `x::T` with `T` a name. Anything else (a default, a keyword, varargs, a
+-- computed type) isn't supported yet.
+abbrev pub param_typed : List Expr → Core
+param_typed (e_sym x _ ∷ e_sym t _ ∷ []) = param x (some t)
+param_typed other = bad
+
+abbrev pub param_shape : Expr → List Expr → Core
+param_shape (e_sym x _) [] = param x none
+param_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (param_typed args) bad
+param_shape other args = bad
+
+abbrev pub param_of : Expr → Core
+param_of e = let (h, args) = spine e in param_shape h args
+
+-- A signature `f(params…)`, with `f` a name, and the body: the method. Any other signature (`where`, a
+-- return type, a qualified name) isn't supported yet.
+abbrev pub def_args : List Expr → Core → Core
+def_args (e_sym f _ ∷ ps) body = method f (capply (head Tuple) (map param_of ps)) body
+def_args other body = bad
+
+abbrev pub def_shape : Expr → List Expr → Core → Core
+def_shape (e_head g sp) args body = cond (same_head g Call) (def_args args body) bad
+def_shape other args body = bad
+
+abbrev pub def_of : Expr → Core → Core
+def_of sig body = let (h, args) = spine sig in def_shape h args body
+
+-- Whether a left side is a call (its spine's head `Call`), `f(x) = …` being a definition.
+abbrev pub is_call : Expr → Bool
+is_call (e_app f a) = is_call f
+is_call (e_head g sp) = same_head g Call
+is_call other = false
+
+-- `function f end`; `function f(x) … end`.
+abbrev pub function_of : (Expr → Core) → List Expr → Core
+function_of d (e_sym f _ ∷ []) = fn_decl f
+function_of d (sig ∷ body ∷ []) = def_of sig (d body)
+function_of d args = bad
+
+-- `x = v`; `f(x) = v`, a definition; a pattern of names is destructured; with any other left side,
+-- `=` stays a head over its arguments.
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x _ ∷ v ∷ []) = assign x sp (d v)
-eq_of d h sp (l ∷ v ∷ []) = cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))
+eq_of d h sp (l ∷ v ∷ []) = cond (is_call l) (def_of l (d v))
+  (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))
 eq_of d h sp args = generic d h args
 
 -- ---- Keyword names (#397)
@@ -277,7 +327,7 @@ abbrev pub has_dup : List (List ℕ) → Bool
 has_dup [] = false
 has_dup (x ∷ xs) = mem x xs || has_dup xs
 
--- `x = v`, a declaration, a loop, a `let`, implicit multiplication (`2c`, Julia's `*(2, c)`, #395), or any
+-- `x = v`, a declaration, a loop, a `let`, a definition, implicit multiplication (`2c`, Julia's `*(2, c)`, #395), or any
 -- other head over its arguments.
 abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
 by_head d h sp args =
@@ -289,7 +339,8 @@ by_head d h sp args =
             (cond (same_head h (HeadToken KwLet)) (let_of d args)
               (cond (same_head h Juxtapose) (capply (app (head Call) (ref (bytes "*"))) (map d args))
                 (cond (same_head h Call && has_dup (names_of args)) (app kw_repeat (generic d h args))
-                  (cond (same_head h (HeadToken Amp)) invalid (generic d h args)))))))))
+                  (cond (same_head h (HeadToken Amp)) invalid
+                    (cond (same_head h (HeadToken KwFunction)) (function_of d args) (generic d h args))))))))))
 
 -- A node from its spine: a literal, a name, a head over its arguments, a keyword argument (its name
 -- quoted), or `x op= v`.
