@@ -547,6 +547,52 @@ def gen_m5_program(c):
     return int.from_bytes(sep.join(stmt(1 + c.draw(2)) for _ in range(1 + c.draw(2))), "big")
 
 
+def gen_def_program(c):
+    """Function definitions (#656), for ast's conversion: `function f(args) body end`, the short form
+    `f(args) = body` (whose body JuliaSyntax wraps in a block unless it is one), `function f end`, with
+    arguments plain or annotated (`x::Int`), a return type, `return`, and calls; the bodies M4's
+    expressions or M5's statements."""
+    fname = lambda: [b"f", b"g", b"+", b"h2"][c.draw(3)]
+    arg = lambda: [b"x", b"y", b"x::Int", b"y::Any", b"z::T"][c.draw(4)]
+    expr = lambda: m4_expr(c, c.draw(2))
+
+    def sig():
+        name = fname()
+        head = (b"(" + name + b")") if name == b"+" and c.draw(1) else name
+        s = head + b"(" + b", ".join(arg() for _ in range(c.draw(3))) + b")"
+        return s + b"::Int" if c.draw(3) == 0 else s
+
+    def body():
+        k = c.draw(3)
+        if k == 0:
+            return b"return " + expr()
+        if k == 1:
+            return b"begin " + expr() + b"; " + expr() + b" end"
+        if k == 2:
+            return b"(" + expr() + b"; " + expr() + b")"
+        return expr()
+
+    def stmt():
+        k = c.draw(4)
+        if k == 0:
+            return b"function " + sig() + b"\n" + body() + b"\nend"
+        if k == 1:
+            return b"function " + sig() + b" " + body() + b" end"
+        if k == 2:
+            return sig() + b" = " + body()
+        if k == 3:
+            return b"function " + fname() + b" end"
+        return fname() + b"(" + b", ".join(expr() for _ in range(c.draw(2))) + b")"
+
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(stmt() for _ in range(1 + c.draw(2))), "big")
+
+
+def gen_ast_program(c):
+    """For ast's conversion: a quarter function definitions (`gen_def_program`), the rest M5's programs."""
+    return gen_def_program(c) if c.draw(3) == 0 else gen_m5_program(c)
+
+
 def gen_scope_known(c):
     """Which of x, y, z and i are globals before the TLE, as a bitmask (#334)."""
     return c.draw(15)
@@ -1253,7 +1299,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1306,7 +1352,7 @@ CRATES = {
         "driver": "//crates/ast/driver:ast_driver_unproved",
         "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
         "ops": {
-            "expr": ["m5prog"],
+            "expr": ["astprog"],
             "symbol": ["nametext"],
         },
     },
