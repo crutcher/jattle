@@ -35,7 +35,12 @@ nodes are normal, type identity (`===`) is handle equality.
     the equality of members (`teq-members`): `Type{u}` holds the objects of the types with `u`'s
     values. Covering is stable in its fuel (`lemmas/Fuel.antt`), so `deep store` steps
     decide as covering with `teq` given does.
-- **Next:** idempotence proved (#588).
+- **Specificity** (#638, M7; `specs/Specific.antt`, `src/specific.rt`): `more_specific`, Julia
+  1.14's `jl_type_morespecific` rule by rule, on terms (Julia's unions nest to the right, and the
+  rules recurse through the nesting). It isn't transitive, as Julia's isn't. The code is proved equal
+  to the spec; the spec is checked against `Base.morespecific` by the difftest (op `ms`).
+- **Next:** idempotence proved (#588); specificity's theorems (#639); `<:` on nested `Vararg`s against
+  a union is slow (#644).
 
 **Use it when** a type has to be named, compared for identity, or stored.
 **Not for** values: those are `base`'s.
@@ -62,6 +67,8 @@ nodes are normal, type identity (`===`) is handle equality.
 | `subtype::is_subtype(store, decls, a, b)`, `subtype::bound(store)` | Whether `a <: b` (`sa.is_sub`, #560): every atom of `a` (split up to `bound`, one more than the widest list) is covered by `b`. In a well-formed store, sound for `<:` as set inclusion and complete when every nominal names a declaration, with types as values equal by `teq` (`lemmas/Decision.antt`). Covering runs on `deep store` steps. `Type{T}` (#562): by its kinds, and by type equality (`eq`, `covered_all`). Tests: `subtype/tests.rt`, against Julia 1.14's answers and ADR 0001 cases 0004 and 0005; `type_of_as_julia`. |
 | `fast::is_subtype_fast(store, decls, a, b)` | Whether `a <: b`, by the left side's structure (#581, `specs/Fast.antt`'s `fast_sub`): a union splits by member, and a tuple or a `Vararg` tuple against `Any`, a tuple or a `Vararg` element by element (#621), so the left side's atoms are never built, except against a union no member of which has it all. In a well-formed store it is `is_subtype`'s answer (`fast-is_sub`). `Tuple{T4,T4,T4} <: Any`, 16.7M atoms, takes 13 ms where `is_subtype` took 103 s. Tests: `subtype/tests.rt` (`fast_agrees`, every pair of three stores); the driver's `sub` and `union_of`'s subsumption use it. |
 | `subtype::atoms(f, bound, store, h)`, `subtype::product(lists)` | A type's atoms in code (`sa.atoms`; #560): unions concatenated, tuples' choices (`product`, `sa.cproduct`, which `lemmas/Atoms.antt`'s `product-c` ties to `sa.product`), and a `Vararg`'s split (`split`, `sa.var_atoms`). |
+| `specific::more_specific(store, decls, a, b)` | Whether `a` is more specific than `b`, as Julia 1.14's `Base.morespecific` decides it (#638, `specs/Specific.antt`): not obviously disjoint (`od`), `b` not under `a`, and `a` under `b` or ahead by `type_morespecific_`'s rules (`ms`: tuples, with the bottom-first rule and the loop; `Any`; unions on either side; `Type{…}` against kinds; declarations). Requires a well-formed store (`well_formed`) of at most 2^32 nodes. Not transitive. Tests: `specific/tests.rt`; the driver's `ms`. |
+| `well_formed(store)` | Whether each node's parts are lesser handles (`ss.wf_from`), and then the store is `WellFormed` (`wf_from-wf`), as `more_specific` and the theorems need. |
 | `intern(store, node)` | `node`'s handle, new if the store doesn't hold it (`specs.intern`), and a distinct store stays distinct (`specs.distinct`: no two nodes the same). |
 
 ## Specs
@@ -70,10 +77,12 @@ nodes are normal, type identity (`===`) is handle equality.
 |---|---|
 | [`Lib.antt`](specs/Lib.antt) | `same_list`, `same_node`, `find_from`, `find`, `intern`, `distinct`. |
 | [`Lib.antt`](specs/Lib.antt), declarations | `builtin`, `builtins_from`, `builtins`, `reaches`, `nominal_le`. |
-| [`Sets.antt`](specs/Sets.antt) | `Value`, `Values` (`inst d`, `tuple`, `foreign`, `tval k t`, a type object); membership by node, types equal by a given `eqt` (`member_node`: `has`, `any_part`, `each`, `each_then`, `all_of`) and by handle (`member`, `mem`); `WellFormed` (a node's parts come before it); `valid`; `subtype`, set inclusion. |
+| [`Sets.antt`](specs/Sets.antt) | `Value`, `Values` (`inst d`, `tuple`, `foreign`, `tval k t`, a type object); membership by node, types equal by a given `eqt` (`member_node`: `has`, `any_part`, `each`, `each_then`, `all_of`) and by handle (`member`, `mem`); `WellFormed` (a node's parts come before it), and `wf_from`, deciding it; `valid`; `subtype`, set inclusion. |
 | [`Lemmas/Sets`](lemmas/Sets.antt) | `subtype-refl`, `subtype-trans`, `mem-at`, `bottom-sub`, `sub-any`, `subtype-nominal` (a declared type under another reaches it), `intern-wf`; with `DeclsOk` (declarations after their supertypes, as the generated table has them): `reaches-le`, `reaches-trans`, `reaches-bound` (a path from `a` needs at most `a + 1` steps), `nominal-trans`, and `nominal-subtype` (what reaches `b` is a subtype of it). So nominal subtyping is exactly set inclusion. |
 | [`Atoms.antt`](specs/Atoms.antt) | The decision (#560): `Atom`, `Atoms` (`anom`, `aany`, `atup`, and `avar ps qs`, a `Vararg`'s long piece: the prefix, then any number of values of the tail's atoms; `atyp k t`, `Type{t}`'s members of kind `k`); `in_atom` (`in_pre`, `in_any`, `all_vals`), an atom's values; `witness` (a long piece's: the prefix's, then one of each tail atom's); `covers_node` and `cover`, an atom under a type; `atoms`, a type's atoms (`product`, `flat_choose`, `concat_atoms`; `var_atoms`, a `Vararg`'s split, and `long_with`); `bound` (`widest`, `width`); `is_sub`; `teq`, the decision's equality of types; `cover_by`, covering with an equality given; the hypothesis `Declared` (nominals name declarations, and `Type{…}`'s kinds are declared). |
 | [`Fast.antt`](specs/Fast.antt) | A faster decision (#581): `fast_sub`, `is_sub` by the left side's structure without building its atoms. A union splits by member; a tuple against `Any`, a tuple or a `Vararg` factorizes element by element (`all2`, `all_then`), unless an element is `empty`; a `Vararg` on the left (`var_node`, #621) does the same, needing its tail empty against a tuple, and empty or under the right side's tail against a `Vararg`; against a union, either tries each member, then the atoms. |
+| [`Specific.antt`](specs/Specific.antt) | Specificity (#638): terms (`term`, `single`, `is_union`, `arm_a`, `arm_b`); `sub_one`, `sub_terms` (`<:` on terms, by atoms); `under_type` (`b <: Type`); the bottom-first rule (`botparam`, `botparams`, `bot_cmp`); tuples (`plen`, `nth_elt`, `tloop`, `tend`, `tuple_ms`, `tuples`); the rules after them (`type_a`, `union_a`, `union_b`, `both_types`, `datatypes`); `ms_step`, `ms`; `obviously_disjoint` (`od`, `od_pair`, `od_nodes`, `od_dts`, `od_elems`); `fuel`, `more_specific`. |
+| [`Lemmas/Specific`](lemmas/Specific.antt) | `cov_any-at`; `sub_one-member` (a member that has `a` under it covers all of `a`); `wf_from-at`, `wf_from-wf` (#638). |
 | [`Layout.antt`](specs/Layout.antt) | Layouts (#601): `Lay` (size, align, ptrs, offs), `align_up`, `field` (inline or `ptr_field`), `place` (the fields in order, with the `cap`), `layout_node`, `layout`, `layout_of`. |
 | [`Lemmas/Atoms`](lemmas/Atoms.antt) | `pbelow`, `vbelow` (type handles below a bound), `TransB` and `ReflB` (equality transitive and reflexive below it); `witness-in` (given `ReflB`); `cover-sound` (D: a covered atom's values are the type's) and `cover-complete` (E: a long atom whose witness is the type's is covered, `long`, `Bounded`); `atoms-sound` (A: an atom's values are its type's; `var-sound`) and `atoms-has` (B: a type's values lie in its atoms; `var-has`, which picks the fixed piece of a value's length or the long piece); `atoms-ok`, `witness-valid`, `atoms-long`, `bounded`; `is_sub-sound`, `is_sub-complete`. |
 | [`Lemmas/Decision`](lemmas/Decision.antt) | `is_sub-sound-if` and `is_sub-complete-if`, given `teq` transitive and reflexive, in a well-formed store, with types as values: `cover-teq` (the decision covers as `cover_by teq`), `clip` (out-of-store type objects), and covering runs on `deep store` steps (`L·(L+1)+1`, enough for every `Type{…}` nesting), and `mem-deep` brings membership back to `length store` steps (`member-ext`). |
@@ -99,6 +108,11 @@ nodes are normal, type identity (`===`) is handle equality.
   with `>` for `!=`; the handle of a found node off by one; a second push after a new node; a false
   `same_list-refl`; a declaration with no supertype taken as reaching everything; the walk stopped a
   step early; a name's bytes taken mod 128; another default supertype.
+- **Specificity:** the spec is Julia's rules transcribed; a Julia model of the same rules agreed with
+  `Base.morespecific` on 300,000 fuzzed pairs, and the difftest's `ms` (its own generator, a type and
+  a mutation of it) on 20,000 cases, the oracle taking ADR 0001's case 0005 into account
+  (`tools/difftest/specificity.jl`). Planted bugs, each refused by the build: a declaration beating
+  itself, a tuple that ends first losing, equal types disjoint, a union's arms not checked back.
 - **Tests:** `interns_once`: equal nodes get one handle, new ones the next. `builtin_declarations`:
   names, sizes and flags, and nominal subtyping as Julia 1.14 has it (`Bool <: Integer`, not `Signed`;
   `DataType <: AnyType`).
