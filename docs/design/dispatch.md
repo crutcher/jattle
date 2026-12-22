@@ -364,8 +364,8 @@ M7's model:
    - **4c:** `define_method` and `latestworld` in the IR and eval, with frames, fuel and the depth
      limit;
    - **4d:** lowering function definitions, with conformance programs. As built (#656): calls of
-     Main's names with Base's builtins behind them; lowering names Main for a call's callee, read
-     when the call runs (1.14 reads it first, which needs the builtins as values, #667); `function`
+     Main's names with Base's builtins behind them; lowering reads a call's callee of Main into a
+     statement of its own first, as 1.14 does, once the builtins were values (#667); `function`
      forms through desugaring, scopes (a body is a hard scope in an id space of its own, `#self#`
      first) and linearizing to 1.14's statements, each body its own `CodeInfo`, numbered across the
      program; a program's bodies an `Option` (none before its first definition, when lowering's
