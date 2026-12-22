@@ -1,0 +1,97 @@
+-- Marks that `emit` may close (#21, layer 2): `specs/Model.antt`'s `good`. A leaf keeps every good mark
+-- good (`good-leaf`); `emit` at a good mark, over the bytes the leaves cover, makes a node that keeps
+-- every good mark at or below it good (`good-emit`), since what follows such a mark stays whole trees
+-- (`forest-close`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use eqb
+from native.List use length, take, drop, take-append-drop, drop-append_of_le, take-append_of_le, drop-drop, length-drop, length-append
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.syntax.types use tree-Node as Node, stream-Mark as Mark
+from Rattle.syntax.specs.Tree use Read, read, take_trees, on_top, push, trees, forest
+from Rattle.syntax.specs.Validate use leaf_span, leaf_bytes
+from Rattle.syntax.specs.Model use good
+from Rattle.syntax.specs.Lemmas.Tree use trees-app, trees-base, trees-sums, trees-pos, pos-length, take-exact, sizes, spans, all_pos
+
+pub leaf_span-app : (xs ys : List Node) → leaf_span (xs ++ ys) ≡ leaf_span xs + leaf_span ys
+leaf_span-app [] ys = grind
+leaf_span-app (x ∷ xs) ys = grind (leaf_span-app xs ys)
+
+-- ---- Forests
+
+pub forest-read : (F : List Node) (o : Option (List Read)) → trees F (some []) ≡ o → forest F ≡ true → (Y : List Read) × (trees F (some []) ≡ some Y)
+forest-read F none e h = absurd (grind (e, h))
+forest-read F (some Y) e h = (Y, e)
+
+-- Before a forest, there are whole trees too.
+pub forest-front : (P F : List Node) (o : Option (List Read)) → trees P (some []) ≡ o → forest (P ++ F) ≡ true
+    → (G : List Read) × (trees P (some []) ≡ some G)
+forest-front P F none e h = absurd (grind (trees-app P F (some []), e, h))
+forest-front P F (some G) e h = (G, e)
+
+-- A leaf after whole trees is one more.
+pub forest-leaf : (F : List Node) (l : Node) → forest F ≡ true → Node.leaf l ≡ true → Node.descendants l ≡ 0 → forest (F ++ (l ∷ [])) ≡ true
+forest-leaf F l h lf d =
+    let y = forest-read F (trees F (some [])) refl h in
+    grind (trees-app F (l ∷ []) (some []), y.1, lf, d)
+
+-- An inner node over a forest `F`, as many nodes and leaf bytes as it, closes it: after `P`, whole trees.
+pub forest-close : (P F : List Node) (n : Node) → forest (P ++ F) ≡ true → forest F ≡ true → Node.leaf n ≡ false
+    → Node.descendants n ≡ length F → Node.span n ≡ leaf_span F → forest ((P ++ F) ++ (n ∷ [])) ≡ true
+forest-close P F n hp hf nl d sp =
+    let g = forest-front P F (trees P (some [])) refl hp in
+    let y = forest-read F (trees F (some [])) refl hf in
+    let base : trees F (some ([] ++ g.0)) ≡ some (y.0 ++ g.0) = trees-base F [] g.0 y.0 y.1 in
+    let all : trees (P ++ F) (some []) ≡ some (y.0 ++ g.0) = trees-app P F (some []) ∙ ap (λ o. trees F o) g.1 ∙ base in
+    let sums = trees-sums F [] y.0 y.1 in
+    let pos : all_pos y.0 ≡ true = trees-pos F [] y.0 y.1 refl in
+    let ex : take_trees (sizes y.0) (sizes y.0) (spans y.0) (y.0 ++ g.0) ≡ some g.0 = take-exact y.0 g.0 (sizes y.0) pos (pos-length y.0 pos) in
+    let e1 : sizes y.0 ≡ Node.descendants n = grind (sums.0, d) in
+    let e2 : spans y.0 ≡ Node.span n = grind (sums.1, sp) in
+    let ex' : take_trees (Node.descendants n) (Node.descendants n) (Node.span n) (y.0 ++ g.0) ≡ some g.0 = grind (ex, e1, e2) in
+    let r = read (Node.span n) (suc (Node.descendants n)) in
+    let pushed : push n (y.0 ++ g.0) ≡ some (r ∷ g.0) =
+      ap (λ b. cond b (cond (eqb (Node.descendants n) 0) (some (read (Node.span n) 1 ∷ (y.0 ++ g.0))) none)
+          (on_top r (take_trees (Node.descendants n) (Node.descendants n) (Node.span n) (y.0 ++ g.0)))) nl
+        ∙ ap (λ o. on_top r o) ex' in
+    let tr : trees ((P ++ F) ++ (n ∷ [])) (some []) ≡ some (r ∷ g.0) =
+      trees-app (P ++ F) (n ∷ []) (some []) ∙ ap (λ o. trees (n ∷ []) o) all ∙ ap (λ o. trees [] o) pushed in
+    ap (λ o. elim o [ | some st ↦ true | none ↦ false ]) tr
+
+-- ---- Good marks
+
+-- A leaf put keeps every good mark good.
+pub good-leaf : (out : List Node) (l : Node) (k : Mark) → Node.leaf l ≡ true → Node.descendants l ≡ 0 → good out k
+    → good (out ++ (l ∷ [])) k
+good-leaf out l k lf d g =
+    let c = Mark.count k in
+    let dr : drop c (out ++ (l ∷ [])) ≡ drop c out ++ (l ∷ []) = drop-append_of_le c out (l ∷ []) g.0 in
+    let tk : take c (out ++ (l ∷ [])) ≡ take c out = take-append_of_le c out (l ∷ []) g.0 in
+    (grind (g.0, length-append out (l ∷ [])), ap forest dr ∙ forest-leaf (drop c out) l g.1 lf d, grind (tk, g.2))
+
+-- `emit` at a good mark `m`, the leaves covering `byte` bytes: its node keeps every good mark at or
+-- below `m` good.
+pub good-emit : (out : List Node) (m k : Mark) (n : Node) (byte : ℕ) → good out m → leaf_span out ≡ byte
+    → Mark.count k ≤ Mark.count m → good out k → Node.leaf n ≡ false → Node.descendants n ≡ length out - Mark.count m
+    → Node.span n ≡ byte - Mark.byte m → good (out ++ (n ∷ [])) k
+good-emit out m k n byte gm lb km gk nl d sp =
+    let c = Mark.count k in
+    let cm = Mark.count m in
+    let D = drop c out in
+    let P = take (cm - c) D in
+    let F = drop (cm - c) D in
+    let ce : c + (cm - c) ≡ cm = omega in
+    let fd : F ≡ drop cm out = drop-drop (cm - c) c out ∙ ap (λ i. drop i out) ce in
+    let pf : P ++ F ≡ D = take-append-drop (cm - c) D in
+    let hp : forest (P ++ F) ≡ true = ap forest pf ∙ gk.1 in
+    let hf : forest F ≡ true = ap forest fd ∙ gm.1 in
+    let lenF : Node.descendants n ≡ length F = d ∙ sym (ap length fd ∙ length-drop cm out) in
+    let split : leaf_span out ≡ leaf_span (take cm out) + leaf_span (drop cm out) = ap leaf_span (sym (take-append-drop cm out)) ∙ leaf_span-app (take cm out) (drop cm out) in
+    let spF : Node.span n ≡ leaf_span F = grind (sp, lb, gm.2, split, fd) in
+    let closed : forest ((P ++ F) ++ (n ∷ [])) ≡ true = forest-close P F n hp hf nl lenF spF in
+    let cl : c ≤ length out = gk.0 in
+    let dr : drop c (out ++ (n ∷ [])) ≡ D ++ (n ∷ []) = drop-append_of_le c out (n ∷ []) cl in
+    let tk : take c (out ++ (n ∷ [])) ≡ take c out = take-append_of_le c out (n ∷ []) cl in
+    (grind (cl, length-append out (n ∷ [])), ap forest dr ∙ ap (λ x. forest (x ++ (n ∷ []))) (sym pf) ∙ closed, grind (tk, gk.2))
