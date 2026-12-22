@@ -83,8 +83,10 @@ old, or there is none, run a pass (below) before picking feature work.
   waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's
   Schedule view draws its arrow in red. Its blocker still goes first.
 - Label it `status:in-progress`.
-- Keep the budget about 40:60 between tooling and features: harnesses, fuzzers, matchers, lemma
-  libraries and proof tools on one side, Julia's surface on the other.
+- Keep the budget at **60:40 between meta and feature work** (the maintainer, 2026-12-22; it was
+  40:60). Meta is harnesses, fuzzers, matchers, lemma libraries, proof tools, parsimony, proof debt
+  and process; feature is Julia's surface. While the last audit is under it, by count or by lines,
+  take a meta item first, and prefer a larger one: small meta PRs move the count but not the lines.
 
 **Evidence:** the `status:in-progress` label; the issue's timeline; the schedule project's order.
 
@@ -205,7 +207,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made |
 | Foundation rescan | when a foundation lands, and at milestone boundaries | a background agent | `backport` issues |
-| Meta:feature audit: classify the merges since the last audit as meta (tools, harnesses, libraries, parsimony, process) or feature, by count and by lines, against the 40:60 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
+| Meta:feature audit: classify the merges since the last audit as meta (tools, harnesses, libraries, parsimony, process) or feature, by count and by lines, against the 60:40 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
 | Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
 | Presubmit | before each merge | a background job; the tree stays untouched until it ends | the push hook's record; the PR body |
 | The Rattle stream: candidates and refinement, as notes | a candidate when a Rattle gap or bug costs a cycle; refinement between main-line layers | file a jattle issue labelled `upstream-rattle` (a minimal reproduction, the workaround, the Rattle pin), and refine it read-only (Rattle's source, scratch copies of jattle's `.dev` scripts) until the issue says what a PR would change. For now (decided 2026-12-21) nothing edits, forks, builds or bootstraps Rattle: `~/git/rattle` is the pinned toolchain, and the bootstrap is expensive. jattle works around a gap on its own side meanwhile | `upstream-rattle` issues |
