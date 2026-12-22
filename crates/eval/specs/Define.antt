@@ -1,8 +1,7 @@
 -- Defining functions (#654; docs/design/dispatch.md, Calls): what `declare_function`, `define_method`
 -- and `latestworld` do to the definitions. Each definition advances the world counter by one, and a
--- method's entry is live from the world it makes. A method's argument types are named types for
--- now: `Any`, `Int` (`Int64`), or a declaration's name; a computed type (`Union{…}`) waits for type
--- values (#655).
+-- method's entry is live from the world it makes. A method's argument types are type values
+-- (#655), read from its operands as the code reads any value: their handles go into the signature.
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
 from native.Bool use ltb
 from native.List use length
@@ -19,42 +18,28 @@ from Rattle.types.specs.Normal use tuple_of
 from Rattle.types.specs.Typeof use function_decl
 from Rattle.eval.specs.Process use Defs, BindingKind, assigned, constant, declared, imported
 
--- ---- Types by name
+-- ---- The argument types
 
--- The index of the declaration named `n`, from `i`.
-abbrev pub decl_named : List Decl → List ℕ → ℕ → Option ℕ
-decl_named [] n i = none
-decl_named (d ∷ ds) n i = cond (same (Decl.name d) n) (some i) (decl_named ds n (suc i))
-
--- The type a name gives: `Any`, `Int` (Julia's alias of `Int64`), or a declaration's.
-abbrev pub type_named : List Decl → List ℕ → Option Node
-type_named ds n = cond (same n (65 ∷ 110 ∷ 121 ∷ [])) (some Any)
-  (cond (same n (73 ∷ 110 ∷ 116 ∷ [])) (some (Nominal builtins-INT64))
-    (elim (decl_named ds n 0) [ | some d ↦ cond (ltb d (2 ^ 32)) (some (Nominal d)) none | none ↦ none ]))
-
--- The argument types' nodes after `acc`: each operand a global naming a type.
-abbrev pub arg_types : List Decl → List Operand → List Node → Option (List Node)
-arg_types ds [] acc = some acc
-arg_types ds (global md n ∷ os) acc = elim (type_named ds n) [ | some t ↦ arg_types ds os (acc ++ (t ∷ [])) | none ↦ none ]
-arg_types ds (slot s ∷ os) acc = none
-arg_types ds (ssa s ∷ os) acc = none
-arg_types ds (literal v ∷ os) acc = none
+-- The handles of the argument types, after `acc`: each value a type (#655).
+abbrev pub type_handles : List Value → List ℕ → Option (List ℕ)
+type_handles [] acc = some acc
+type_handles (typ h n ∷ vs) acc = type_handles vs (acc ++ (h ∷ []))
+type_handles (int w ∷ vs) acc = none
+type_handles (float x ∷ vs) acc = none
+type_handles (bool x ∷ vs) acc = none
+type_handles (nothing ∷ vs) acc = none
+type_handles (tuple xs ∷ vs) acc = none
+type_handles (range a z ∷ vs) acc = none
+type_handles (function d n ∷ vs) acc = none
 
 -- ---- The signature
 
--- The nodes interned in turn, their handles after `acc`; `none` past 32-bit handles.
-abbrev pub interns : List Node → List Node → List ℕ → List Node × Option (List ℕ)
-interns store [] acc = (store, some acc)
-interns store (n ∷ ns) acc = cond (ltb (intern store n).1 (2 ^ 32))
-  (interns (intern store n).0 ns (acc ++ ((intern store n).1 ∷ [])))
-  ((intern store n).0, none)
-
--- `Tuple{typeof(f), ts…}`, for the function whose type is declaration `d`.
-abbrev pub sig_of : List Node → ℕ → List Node → List Node × Option ℕ
-sig_of store d ts = elim (interns store (Nominal d ∷ ts) []).1 [
-  | some hs ↦ tuple_of (interns store (Nominal d ∷ ts) []).0 hs none
-  | none ↦ ((interns store (Nominal d ∷ ts) []).0, none)
-]
+-- `Tuple{typeof(f), ts…}`, for the function whose type is declaration `d`, its arguments' types the
+-- handles `hs`; `none` past 32-bit handles.
+abbrev pub sig_of : List Node → ℕ → List ℕ → List Node × Option ℕ
+sig_of store d hs = cond (ltb (intern store (Nominal d)).1 (2 ^ 32))
+  (tuple_of (intern store (Nominal d)).0 ((intern store (Nominal d)).1 ∷ hs) none)
+  ((intern store (Nominal d)).0, none)
 
 -- ---- Definitions
 
@@ -72,7 +57,7 @@ with_store st defs = record { store = st; decls = Defs.decls defs; table = Defs.
 -- A method of the function whose type is `d`: an entry live from the next world, running body `b`; and
 -- whether it was defined (not, past 32-bit handles or the last world). The signature's nodes stay
 -- interned either way.
-abbrev pub define_defs : Defs → ℕ → List Node → ℕ → Defs × Bool
+abbrev pub define_defs : Defs → ℕ → List ℕ → ℕ → Defs × Bool
 define_defs defs d ts b = elim (sig_of (Defs.store defs) d ts).1 [
   | some h ↦ cond (ltb h (2 ^ 32) && ltb b (2 ^ 32) && ltb (suc (Defs.world defs)) (2 ^ 64)) (record {
       store = (sig_of (Defs.store defs) d ts).0; decls = Defs.decls defs;

@@ -20,6 +20,7 @@ from Rattle.ir.specs use
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, latestworld, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Process use Process, find, held, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
+from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Monad use Step, done, fail, MS, pure, bind, throw, traverse
 use Rattle.ir.specs as ir
 use Rattle.eval.specs.Process as pr
@@ -84,6 +85,10 @@ read_global n p = elim (find n (Process.globals p)) [
 
 -- An operand's value. An undefined slot is `UndefVarError` with its name; an `SSAValue` of a statement
 -- that hasn't run can't be in well-formed code, and isn't supported.
+-- A global of Core: a type it names (lowering's `Core.Any`, #655); its other names aren't supported.
+abbrev pub core_name : List ℕ → Outcome
+core_name n = elim (type_value n) [ | some t ↦ ok (typ t.0 t.1) | none ↦ thrown unsupported ]
+
 abbrev pub read : CodeInfo → Operand → Machine → Outcome
 read ci (slot s) m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) [
   | some v ↦ ok v
@@ -92,7 +97,7 @@ read ci (slot s) m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) 
 read ci (ssa j) m = elim (get_or (Frame.values (Machine.frame m)) (j - 1) none) [ | some v ↦ ok v | none ↦ thrown unsupported ]
 read ci (global main n) m = read_global n (Machine.process m)
 read ci (global base n) m = e.base_name n
-read ci (global core n) m = thrown unsupported
+read ci (global core n) m = core_name n
 read ci (literal v) m = ok v
 
 abbrev pub read_m : CodeInfo → Operand → MS Machine Value
@@ -311,16 +316,21 @@ declare_m f m =
     ])
     (fail unsupported, m)
 
--- `define_method f ts b`: a method of the function `f`, whose arguments are the named types `ts`.
-abbrev pub define_m : List ℕ → List Operand → ℕ → MS Machine Control
-define_m f ts b m =
+-- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655).
+abbrev pub define_vals : ℕ → List Value → ℕ → MS Machine Control
+define_vals dl vs b m =
   let p = Machine.process m in
-  elim (d.fn_decl (find f (Process.globals p))) [
-    | some dl ↦ elim (d.arg_types (pr.Defs.decls (Process.defs p)) ts []) [
-        | some nodes ↦ (cond (d.define_defs (Process.defs p) dl nodes b).1 (done next) (fail unsupported),
-            with_process (pr.set_defs (d.define_defs (Process.defs p) dl nodes b).0 p) m)
-        | none ↦ (fail unsupported, m)
-      ]
+  elim (d.type_handles vs []) [
+    | some hs ↦ (cond (d.define_defs (Process.defs p) dl hs b).1 (done next) (fail unsupported),
+        with_process (pr.set_defs (d.define_defs (Process.defs p) dl hs b).0 p) m)
+    | none ↦ (fail unsupported, m)
+  ]
+
+-- `define_method f ts b`: a method of the function `f`, its arguments' types read from `ts`.
+abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → MS Machine Control
+define_m ci f ts b m =
+  elim (d.fn_decl (find f (Process.globals (Machine.process m)))) [
+    | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals dl vs b) m
     | none ↦ (fail unsupported, m)
   ]
 
@@ -336,7 +346,7 @@ step_with r bs ci i unreachable = throw unsupported
 step_with r bs ci i (newvar s) = λ m. (done next, put_slot s none m)
 step_with r bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
 step_with r bs ci i (declare_function f) = declare_m f
-step_with r bs ci i (define_method f ts b) = define_m f ts b
+step_with r bs ci i (define_method f ts b) = define_m ci f ts b
 step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
 
 -- ---- Running
