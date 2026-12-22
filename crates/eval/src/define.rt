@@ -1,0 +1,157 @@
+//! Defining functions (#654, `specs/Define.antt`): what `declare_function` and `define_method` do to the
+//! definitions. Each function is its spec's.
+
+use base::values::Value;
+use ir::Operand;
+use lexer::scan::same;
+use types::builtins::INT64;
+use types::normal::tuple_of;
+use types::type_of::declare_function;
+use types::{intern, Decl, Node};
+use dispatch::Entry;
+use crate::process::{BindingKind, Defs};
+
+ghost { use Rattle.eval.specs.Define as d };
+ghost { use Rattle.eval.specs.Process as pr };
+ghost { from native.List use length, drop };
+ghost { from std.List use ◌++◌ };
+ghost { from Prim.Native.Nat use ◌^◌ };
+ghost { from std.Option use some, none };
+
+/// The index of the declaration named `n` (`d.decl_named ds n 0`).
+fn decl_named(ds: &[Decl], n: &[u8]) -> Option<usize>
+    ensures { result ≡ d.decl_named ds.now n.now 0 }
+{
+    let mut i: usize = 0;
+    while i < ds.len() {
+        if same(&ds[i].name, n) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The type a name gives (`d.type_named`): `Any`, `Int` (`Int64`), or a declaration's.
+pub fn type_named(ds: &[Decl], n: &[u8]) -> Option<Node>
+    ensures { result ≡ d.type_named ds.now n.now }
+{
+    if same(n, b"Any") {
+        return Some(Node::Any);
+    }
+    if same(n, b"Int") {
+        return Some(Node::Nominal(INT64));
+    }
+    match decl_named(ds, n) {
+        Some(i) => {
+            if i >= 4294967296 {
+                return None;
+            }
+            Some(Node::Nominal(i as u32))
+        }
+        None => None,
+    }
+}
+
+/// The argument types' nodes (`d.arg_types ds ts []`): each operand a global naming a type.
+pub fn arg_types(ds: &[Decl], ts: &[Operand]) -> Option<Vec<Node>>
+    ensures { result ≡ d.arg_types ds.now ts.now [] }
+{
+    let mut acc: Vec<Node> = Vec::new();
+    let mut i: usize = 0;
+    while i < ts.len() {
+        match &ts[i] {
+            Operand::Global(_, n) => match type_named(ds, n) {
+                Some(t) => acc.push(t),
+                None => return None,
+            },
+            Operand::Slot(_) => return None,
+            Operand::Ssa(_) => return None,
+            Operand::Literal(_) => return None,
+        }
+        i += 1;
+    }
+    Some(acc)
+}
+
+/// The nodes interned in turn, and their handles (`d.interns store ns []`); `None` past 32 bits.
+fn interns(store: &mut Vec<Node>, ns: Vec<Node>) -> Option<Vec<u32>>
+    ensures { (store.new, result) ≡ d.interns store.old ns []}
+{
+    let mut hs: Vec<u32> = Vec::new();
+    for n in ns {
+        let h = intern(store, n);
+        if h >= 4294967296 {
+            return None;
+        }
+        hs.push(h as u32);
+    }
+    Some(hs)
+}
+
+/// `Tuple{typeof(f), ts…}`'s handle, for the function whose type is declaration `dl` (`d.sig_of`).
+fn sig_of(store: &mut Vec<Node>, dl: u32, ts: Vec<Node>) -> Option<usize>
+    ensures { (store.new, result) ≡ d.sig_of store.old dl ts }
+{
+    let mut all: Vec<Node> = Vec::new();
+    all.push(Node::Nominal(dl));
+    for t in ts {
+        all.push(t);
+    }
+    match interns(store, all) {
+        Some(hs) => tuple_of(store, &hs, None),
+        None => None,
+    }
+}
+
+/// A new function's declaration, and a world (`d.declare_defs`).
+pub fn declare(defs: &mut Defs, f: &[u8])
+    requires { pr.Defs.world defs.old + 1 < 2 ^ 64 }
+    ensures { defs.new ≡ d.declare_defs defs.old f.now }
+{
+    declare_function(&mut defs.decls, f, false);
+    defs.world = defs.world + 1;
+}
+
+/// A method of the function whose type is `dl`, live from the next world, running body `b`
+/// (`d.define_defs`): whether it was defined. The signature's nodes stay interned either way.
+pub fn define(defs: &mut Defs, dl: u32, ts: Vec<Node>, b: usize) -> bool
+    ensures { (defs.new, result) ≡ d.define_defs defs.old dl ts b }
+{
+    match sig_of(&mut defs.store, dl, ts) {
+        Some(h) => {
+            if (h >= 4294967296) | (b >= 4294967296) | (defs.world >= 18446744073709551615) {
+                return false;
+            }
+            defs.table.push(Entry { sig: h as u32, method: b as u32, min: defs.world + 1, max: None });
+            defs.world = defs.world + 1;
+            true
+        }
+        None => false,
+    }
+}
+
+/// What a binding allows `declare_function` (`d.binding_case`): 0, a new function; 1, the function it
+/// already is; 2, nothing.
+pub fn binding_case(k: &Option<BindingKind>) -> u8
+    ensures { result ≡ d.binding_case k.now }
+{
+    match k {
+        None => 0,
+        Some(BindingKind::Declared) => 0,
+        Some(BindingKind::Constant(Value::Function(_, _))) => 1,
+        Some(BindingKind::Constant(_)) => 2,
+        Some(BindingKind::Assigned(_)) => 2,
+        Some(BindingKind::Imported) => 2,
+    }
+}
+
+/// The declaration of the function a binding holds (`d.fn_decl`).
+pub fn fn_decl(k: &Option<BindingKind>) -> Option<u32>
+    ensures { result ≡ d.fn_decl k.now }
+{
+    match k {
+        Some(BindingKind::Constant(Value::Function(dl, _))) => Some(*dl),
+        _ => None,
+    }
+}

@@ -11,7 +11,8 @@ use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 use crate::builtins;
 use crate::eval::base_name;
 use lexer::scan::same;
-use crate::process::{assign, assignable, find, held, printed, start, Event, Process};
+use crate::define;
+use crate::process::{assign, assignable, define_const, find, held, printed, start, Event, Process};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
 ghost { use Rattle.eval.specs.Monad as mo };
@@ -38,11 +39,13 @@ impl Model for Frame {
 pub struct Machine {
     pub frame: Frame,
     pub process: Process,
+    /// The world the frame runs in (#654).
+    pub world: u64,
 }
 
 impl Model for Machine {
     ghost Value = { spec.Machine };
-    ghost Machine = { λ frame process. record { frame = frame; process = process } };
+    ghost Machine = { λ frame process world. record { frame = frame; process = process; world = world } };
 }
 
 /// Where control goes after a statement (`spec.Control`).
@@ -140,7 +143,8 @@ fn undefined(n: usize) -> Vec<Option<Value>>
 pub fn entry(ci: &CodeInfo, p: Process) -> Machine
     ensures { result ≡ spec.entry ci.now p }
 {
-    Machine { frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()) }, process: p }
+    let w = p.defs.world;
+    Machine { frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()) }, process: p, world: w }
 }
 
 /// A list's element `i`, none past its end (`get_or l i none`).
@@ -375,6 +379,48 @@ fn defined(s: usize, m: &Machine) -> bool
     }
 }
 
+/// `declare_function f` (`spec.declare_m`): a new function bound as a constant to `f`, in a new world;
+/// nothing if `f` is one already; refused if `f` holds another value or is imported.
+fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.declare_m f.now m.old).0 }
+    ensures { m.new ≡ (spec.declare_m f.now m.old).1 }
+{
+    let n = m.process.defs.decls.len();
+    if (n >= 4294967296) | (m.process.defs.world >= 18446744073709551615) {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    let k = find(&m.process.globals, f);
+    match define::binding_case(&k) {
+        0 => {
+            define::declare(&mut m.process.defs, f);
+            define_const(&mut m.process.globals, f, Value::Function(n as u32, f.to_vec()));
+            Stepped::Done(Control::Next)
+        }
+        1 => Stepped::Done(Control::Next),
+        _ => Stepped::Fail(Exception::Unsupported),
+    }
+}
+
+/// `define_method f ts b` (`spec.define_m`): a method of the function `f`, whose arguments are the
+/// named types `ts`.
+fn define_stmt(f: &[u8], ts: &[Operand], b: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_m f.now ts.now b m.old).0 }
+    ensures { m.new ≡ (spec.define_m f.now ts.now b m.old).1 }
+{
+    let k = find(&m.process.globals, f);
+    let Some(dl) = define::fn_decl(&k) else {
+        return Stepped::Fail(Exception::Unsupported)
+    };
+    let Some(nodes) = define::arg_types(&m.process.defs.decls, ts) else {
+        return Stepped::Fail(Exception::Unsupported)
+    };
+    if define::define(&mut m.process.defs, dl, nodes, b) {
+        Stepped::Done(Control::Next)
+    } else {
+        Stepped::Fail(Exception::Unsupported)
+    }
+}
+
 /// Statement `i`, run (`spec.step`).
 pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.step ci.now i st.now m.old).0 }
@@ -418,10 +464,12 @@ pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine) -> Stepped
             put_value(i, Value::Bool(d), m);
             Stepped::Done(Control::Next)
         }
-        // Defining functions comes with #654's next layer.
-        Stmt::DeclareFunction(_) => Stepped::Fail(Exception::Unsupported),
-        Stmt::DefineMethod(_, _, _) => Stepped::Fail(Exception::Unsupported),
-        Stmt::LatestWorld => Stepped::Fail(Exception::Unsupported),
+        Stmt::DeclareFunction(f) => declare_stmt(f, m),
+        Stmt::DefineMethod(f, ts, b) => define_stmt(f, ts, *b, m),
+        Stmt::LatestWorld => {
+            m.world = m.process.defs.world;
+            Stepped::Done(Control::Next)
+        }
     }
 }
 

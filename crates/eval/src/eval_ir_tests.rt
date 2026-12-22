@@ -208,3 +208,80 @@ fn an_endless_loop_runs_out_of_fuel() -> u8
     expect_that!(&mut r, p.trace, is_empty());
     r.finish()
 }
+
+/// `function f(x::Int) x end; f` as 1.14 lowers its definitions (#654): `f` is a function, with its own
+/// declaration after the builtins'; one method; and the world advanced once for each definition.
+fn defines_f() -> Vec<Stmt> {
+    let mut s = Vec::new();
+    s.push(Stmt::DeclareFunction(bytes(b"f")));
+    s.push(Stmt::LatestWorld);
+    let mut ts = Vec::new();
+    ts.push(Operand::Global(Module::Main, bytes(b"Int")));
+    s.push(Stmt::DefineMethod(bytes(b"f"), ts, 0));
+    s.push(Stmt::LatestWorld);
+    s
+}
+
+#[test]
+#[partial]
+fn defines_a_function() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let mut s = defines_f();
+    s.push(Stmt::Atom(Operand::Global(Module::Main, bytes(b"f"))));
+    s.push(Stmt::Ret(Operand::Ssa(5)));
+    let (run, p) = run_ir(1000, &code(s, &[]));
+    expect_that!(&mut r, run, eq(returned(Value::Function(34, bytes(b"f")))));
+    expect_that!(&mut r, p.defs.decls.len(), eq(35));
+    expect_that!(&mut r, p.defs.table.len(), eq(1));
+    expect_that!(&mut r, p.defs.world, eq(3));
+    // Declaring it again changes nothing.
+    let mut again = defines_f();
+    again.push(Stmt::DeclareFunction(bytes(b"f")));
+    again.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    let (run2, p2) = run_ir(1000, &code(again, &[]));
+    expect_that!(&mut r, run2, eq(returned(Value::Nothing)));
+    expect_that!(&mut r, p2.defs.decls.len(), eq(35));
+    expect_that!(&mut r, p2.defs.world, eq(3));
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn refuses_what_it_cant_define() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    // `f = 1; function f end`: `f` holds another value.
+    let mut held = Vec::new();
+    held.push(Stmt::Assign(Target::ToGlobal(Module::Main, bytes(b"f")), Rhs::Atom(int(1))));
+    held.push(Stmt::DeclareFunction(bytes(b"f")));
+    held.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    let (run, _) = run_ir(1000, &code(held, &[]));
+    expect_that!(&mut r, run, eq(threw(Exception::Unsupported)));
+    // A method of a name that isn't a function, and one with an unknown type and with a computed one.
+    let mut cases: Vec<Vec<Operand>> = Vec::new();
+    let mut unknown = Vec::new();
+    unknown.push(Operand::Global(Module::Main, bytes(b"Nope")));
+    cases.push(unknown);
+    let mut computed = Vec::new();
+    computed.push(int(1));
+    cases.push(computed);
+    for ts in cases {
+        let mut s = defines_f();
+        s.push(Stmt::DefineMethod(bytes(b"f"), ts, 0));
+        s.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+        let (run, p) = run_ir(1000, &code(s, &[]));
+        expect_that!(&mut r, run, eq(threw(Exception::Unsupported)));
+        expect_that!(&mut r, p.defs.table.len(), eq(1));
+    }
+    let mut stranger = Vec::new();
+    stranger.push(Stmt::DefineMethod(bytes(b"g"), Vec::new(), 0));
+    stranger.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    let (run3, _) = run_ir(1000, &code(stranger, &[]));
+    expect_that!(&mut r, run3, eq(threw(Exception::Unsupported)));
+    r.finish()
+}

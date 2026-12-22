@@ -5,6 +5,8 @@ use base::print;
 use base::values::{Exception, Value};
 use core::marker::Model;
 use lexer::scan::same;
+use types::{builtins, Decl, Node};
+use dispatch::Entry;
 use show::{push_quoted, Show, Text};
 
 ghost { use Rattle.eval.specs.Process as pr };
@@ -79,23 +81,40 @@ impl Model for Global {
     ghost Global = { λ name kind. record { name = name; kind = kind } };
 }
 
-/// Main's globals, in the order they were first bound, and the events so far (`pr.Process`).
+/// What the program has defined (#654, `pr.Defs`): the type store, the declarations (the builtins,
+/// then each function's own), the method table, and the world counter.
+#[derive(Drop)]
+pub struct Defs {
+    pub store: Vec<Node>,
+    pub decls: Vec<Decl>,
+    pub table: Vec<Entry>,
+    pub world: u64,
+}
+
+impl Model for Defs {
+    ghost Value = { pr.Defs };
+    ghost Defs = { λ store decls table world. record { store = store; decls = decls; table = table; world = world } };
+}
+
+/// Main's globals, in the order they were first bound, the events so far, and the definitions
+/// (`pr.Process`).
 #[derive(Drop)]
 pub struct Process {
     pub globals: Vec<Global>,
     pub trace: Vec<Event>,
+    pub defs: Defs,
 }
 
 impl Model for Process {
     ghost Value = { pr.Process };
-    ghost Process = { λ globals trace. record { globals = globals; trace = trace } };
+    ghost Process = { λ globals trace defs. record { globals = globals; trace = trace; defs = defs } };
 }
 
-/// A new process: no globals, and no events (`pr.start`).
+/// A new process: no globals, no events, and only the builtin declarations (`pr.start`).
 pub fn start() -> Process
     ensures { result ≡ pr.start }
 {
-    Process { globals: Vec::new(), trace: Vec::new() }
+    Process { globals: Vec::new(), trace: Vec::new(), defs: Defs { store: Vec::new(), decls: builtins(), table: Vec::new(), world: 1 } }
 }
 
 /// A global's binding (`pr.find`).
@@ -156,6 +175,21 @@ pub fn assign(globals: &mut Vec<Global>, n: &[u8], v: Value)
         k += 1;
     }
     globals.push(Global { name: copy(n), kind: BindingKind::Assigned(v) });
+}
+
+/// `n` bound as a constant to `v`, a function (`pr.define_const`, #654).
+pub fn define_const(globals: &mut Vec<Global>, n: &[u8], v: Value)
+    ensures { globals.new ≡ pr.define_const n.now v globals.old }
+{
+    let mut k: usize = 0;
+    while k < globals.len() {
+        if same(&globals[k].name, n) {
+            globals[k].kind = BindingKind::Constant(v);
+            return;
+        }
+        k += 1;
+    }
+    globals.push(Global { name: copy(n), kind: BindingKind::Constant(v) });
 }
 
 /// One more event (`pr.emit`).
