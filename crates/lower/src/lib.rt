@@ -99,7 +99,7 @@ pub enum Core {
     /// `function f end` (#656).
     FnDecl(Vec<u8>),
     /// A method's definition: its function's name, then its parameters and its body (#656).
-    Method(Vec<u8>, Box<(Core, Core)>),
+    Method(Vec<u8>, usize, Box<(Core, Core)>),
     /// A parameter: its name, and its type's name (none: untyped).
     Param(Vec<u8>, Option<PType>),
     Bad,
@@ -128,7 +128,7 @@ impl Model for Core {
     ghost Seq = { λ pair. ds.seq pair.0 pair.1 };
     ghost Destructure = { λ pair sp. ds.destructure pair.0 sp pair.1 };
     ghost FnDecl = { ds.fn_decl };
-    ghost Method = { λ f pair. ds.method f pair.0 pair.1 };
+    ghost Method = { λ f at pair. ds.method f at pair.0 pair.1 };
     ghost Param = { ds.param };
     ghost Bad = { ds.bad };
 }
@@ -249,7 +249,7 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                 Some(v) => {
                     if is_call(&l) {
                         let value = dsg(n, v);
-                        return def_of(l, value);
+                        return def_of(sp.start, l, value);
                     }
                     let p = dsg(n, l);
                     let value = dsg(n, v);
@@ -824,26 +824,27 @@ fn params_from(ps: Core, rev: Vec<Expr>) -> Core
     g
 }
 
-/// A signature `f(params…)` and the body: the method (`ds.def_of`); else unsupported.
-fn def_of(sig: Expr, body: Core) -> Core
-    ensures { result ≡ ds.def_of sig body }
+/// A definition starting at byte `at`, its signature `f(params…)` and its body: the method
+/// (`ds.def_of`); else unsupported.
+fn def_of(at: usize, sig: Expr, body: Core) -> Core
+    ensures { result ≡ ds.def_of at sig body }
 {
     let (h, rev) = spine(sig);
     match h {
         Expr::Head(hd, _) => {
-            if same_head(hd, Head::Call) { def_args(rev, body) } else { Core::Bad }
+            if same_head(hd, Head::Call) { def_args(at, rev, body) } else { Core::Bad }
         }
         _ => Core::Bad,
     }
 }
 
 /// The method of a call's parts, given the latest first (`ds.def_args`).
-fn def_args(rev: Vec<Expr>, body: Core) -> Core
-    ensures { result ≡ ds.def_args (reverse rev) body }
+fn def_args(at: usize, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.def_args at (reverse rev) body }
 {
     let mut rest = rev;
     match rest.pop() {
-        Some(Expr::Sym(f, _)) => Core::Method(f, Box::new((params_from(Core::Head(Head::Tuple), rest), body))),
+        Some(Expr::Sym(f, _)) => Core::Method(f, at, Box::new((params_from(Core::Head(Head::Tuple), rest), body))),
         _ => Core::Bad,
     }
 }
@@ -853,7 +854,7 @@ pub fn has_def(c: &Core) -> bool
     ensures { result ≡ ds.has_def c.now }
 {
     match c {
-        Core::Method(_, _) => true,
+        Core::Method(_, _, _) => true,
         Core::FnDecl(_) => true,
         Core::App(p) => has_def(&p.0) | has_def(&p.1),
         Core::Assign(_, _, v) => has_def(v),
@@ -877,9 +878,9 @@ fn is_call(e: &Expr) -> bool
     }
 }
 
-/// `function f end`, or `function f(x) … end` (`ds.function_of`).
-fn function_of(n: u64, rev: Vec<Expr>) -> Core
-    ensures { result ≡ ds.function_of (ds.dsg n) (reverse rev) }
+/// `function f end`, or `function f(x) … end` starting at byte `at` (`ds.function_of`).
+fn function_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.function_of (ds.dsg n) at (reverse rev) }
 {
     let mut rest = rev;
     if rest.len() == 1 {
@@ -895,7 +896,7 @@ fn function_of(n: u64, rev: Vec<Expr>) -> Core
         Some(sig) => match rest.pop() {
             Some(body) => {
                 let b = dsg(n, body);
-                def_of(sig, b)
+                def_of(at, sig, b)
             }
             None => Core::Bad,
         },
@@ -963,7 +964,7 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     }
     // `function f end` and `function f(x) … end` (#656).
     if same_head(hd, Head::Token(TokenKind::KwFunction)) {
-        return function_of(n, rev);
+        return function_of(n, sp.start, rev);
     }
     generic_from(n, Core::Head(hd), rev)
 }
