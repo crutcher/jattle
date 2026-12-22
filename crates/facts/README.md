@@ -32,6 +32,7 @@ statement does.
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
 | `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
+| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -102,3 +103,8 @@ Before a lemma lands here, its first user has to use it.
   it fit, as one recursion with itself does. Users: `types`' `atoms-stab`, `by_store-ext`, `member-ext`
   (#604). A covering whose step also reads an equality of other handles (`types`' `cover-stab`) needs a
   two-level argument and doesn't fit; nor does monotonicity in fuel (`lower`'s `EvalFuel`).
+
+### `Cases`
+- `dec b : (b ≡ true) ⊎ (b ≡ false)` and `dec_opt o : ((x : A) × (o ≡ some x)) ⊎ (o ≡ none)`, for
+  `elim (dec …) [ | inl yes ↦ … | inr no ↦ … ]` with the case's equation in hand (#628). The `types`,
+  `ir` and `syntax` crates had written them again, `dec_opt` once for each type it split.
