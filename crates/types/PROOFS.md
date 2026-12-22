@@ -17,8 +17,10 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.subtype-nominal` | a declared type that is a subtype of another reaches it through its supertypes | proved: `subtype-nominal` | `types.nominal_le` |
 | `types.intern-wf` | interning a node whose parts are stored keeps the store well formed | proved: `intern-wf` | `types.intern` |
 | `types.nominal-subtype` | with declarations after their supertypes, a declared type that reaches another is a subtype of it (so, with `types.subtype-nominal`, nominal subtyping is set inclusion) | proved: `nominal-subtype` | `types.nominal_le` |
-| `types.is_sub-sound` | the decision `is_sub` (every atom of `a` is covered by `b`, in `deep store` steps) is sound for `subtype`, in a well-formed store, with types as values equal by `teq` (#562) | proved: `is_sub-sound`, assuming: `teq` is transitive (#562, layer B2b) | `types.nominal-subtype`, `types.member-ext`, `types.cover-teq` |
-| `types.is_sub-complete` | `is_sub` is complete for `subtype`, in a well-formed store, when every nominal node names a declaration, with types as values equal by `teq` | proved: `is_sub-complete`, assuming: `teq` is reflexive (#562, layer B2b) | `types.member-ext`, `types.cover-teq` |
+| `types.is_sub-sound` | the decision `is_sub` (every atom of `a` is covered by `b`, in `deep store` steps) is sound for `subtype`, in a well-formed, declared store, with types as values equal by `teq` (#562) | proved: `is_sub-sound` | `types.nominal-subtype`, `types.member-ext`, `types.cover-teq`, `types.teq-equiv` |
+| `types.is_sub-complete` | `is_sub` is complete for `subtype`, in a well-formed store, when every nominal node names a declaration, with types as values equal by `teq` | proved: `is_sub-complete` | `types.member-ext`, `types.cover-teq`, `types.teq-equiv` |
+| `types.teq-equiv` | in a well-formed, declared store, `teq` is reflexive on the store and transitive | proved: `trans-below` | `types.cover-teq` |
+| `types.teq-members` | `teq` is the equality of members: two stored types are equal exactly when each is `<:` the other, so `Type{u}` holds the type objects, of `u`'s kinds, of the types with `u`'s values | proved: `teq-members` | `types.is_sub-sound`, `types.is_sub-complete` |
 | `types.cover` | `subtype::cover` is `specs/Atoms.antt`'s `cover` | proved: `cover` | |
 | `types.atoms` | `subtype::atoms` is `specs/Atoms.antt`'s `atoms` | proved: `atoms` | |
 | `types.is_subtype` | the Rattle `is_subtype` is `is_sub` (so sound for `<:` as set inclusion, and complete for a declared store) | proved: `is_subtype` | `types.is_sub-sound`, `types.is_sub-complete`, `types.cover`, `types.atoms` |
@@ -39,8 +41,8 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.deep-adequate` | covering a handle of the store at any fuel from `ladder L + h + 1` answers as at `deep store` | proved: `deep-adequate` | `types.eq-stable` |
 | `types.cover-teq` | from `ladder L + h + 1` steps, the decision covers as covering with `teq` given does (`cover_by`) | proved: `cover-teq` | `types.eq-stable` |
 | `types.kinds-ext` | `Type{u}`'s kinds are the same in a store that agrees with a well-formed one below its length | proved: `kinds-ext` | |
-| `types.union_of-sorted` | flattening, dropping subsumed components and sorting keep the arguments' values | proved: `sorted-mem`, assuming: `teq` is transitive (#562, layer B2b) | `types.member-ext`, `types.is_sub-sound` |
-| `types.union_of-members` | `union_of` keeps exactly the arguments' values: a valid value is in the union it gives if and only if it is in one of the arguments (a well-formed store, the arguments in it, declarations after their supertypes) | proved: `union_of-members`, assuming: `teq` is transitive (#562, layer B2b) | `types.union_of-sorted`, `types.member-ext` |
+| `types.union_of-sorted` | flattening, dropping subsumed components and sorting keep the arguments' values | proved: `sorted-mem` | `types.member-ext`, `types.is_sub-sound` |
+| `types.union_of-members` | `union_of` keeps exactly the arguments' values: a valid value is in the union it gives if and only if it is in one of the arguments (a well-formed store, the arguments in it, declarations after their supertypes) | proved: `union_of-members` | `types.union_of-sorted`, `types.member-ext` |
 | `types.union_of-idem` | normalizing a normal union's components again gives it back | checked: `difftest types idem` (30,000 generated unions; its proof is #588) | `types.union_of` |
 | `types.kinds` | `kinds::kinds` is `specs/Kinds.antt`'s `kinds` | proved: `kinds` | |
 | `types.kinds-julia` | `kinds` is Julia 1.14's `typeeq_kind_mask` on Stage A's types | checked: `kinds_as_julia` | `types.kinds` |
