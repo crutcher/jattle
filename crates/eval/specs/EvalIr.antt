@@ -19,7 +19,7 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, latestworld, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
-from Rattle.eval.specs.Process use Process, find, held, assignable, set_globals, emit, printed, start, uncaught
+from Rattle.eval.specs.Process use Process, find, held, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
 from Rattle.eval.specs.Monad use Step, done, fail, MS, pure, bind, throw, traverse
 use Rattle.ir.specs as ir
 use Rattle.eval.specs.Process as pr
@@ -108,6 +108,7 @@ pub data Result : Type 0 where
 -- A callee: a builtin's name, as a global of Base. Any other is read (which may throw) and then isn't
 -- supported, as no other value is a function yet.
 abbrev pub callee_m : CodeInfo → Operand → MS Machine (List ℕ)
+callee_m ci (global main n) = pure n
 callee_m ci (global base n) = pure n
 callee_m ci (global core n) = pure n
 callee_m ci f = bind (read_m ci f) (λ v. throw unsupported)
@@ -176,15 +177,15 @@ returned_from r m = elim r.0 [
   | out_of_fuel ↦ (fail exhausted, with_process (Machine.process r.1) m)
 ]
 
--- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body
--- run by `r`; `MethodError` if no method applies or the call is ambiguous (#642 tells the two apart).
--- The store must be well formed and addressable, as `dispatch` needs; a method whose arguments aren't
--- the call's count (a `Vararg` one) isn't supported yet.
 -- The type a call is dispatched on, `Tuple{typeof(f), typeof(x)…}`, interned into the store: opaque to the
 -- tactic, which would otherwise take it apart.
 unfoldable pub call_type : List Node → Value → List Value → List Node × Option ℕ
 call_type store fv vs = t.typeof_v store (tuple (of_list (fv ∷ vs)))
 
+-- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body
+-- run by `r`; `MethodError` if no method applies or the call is ambiguous (#642 tells the two apart).
+-- The store must be well formed and addressable, as `dispatch` needs; a method whose arguments aren't
+-- the call's count (a `Vararg` one) isn't supported yet.
 abbrev pub apply : (CodeInfo → Machine → Result × Machine) → List CodeInfo → ℕ → Value → List Value → MS Machine Value
 apply r bs dl fv vs m =
   let p = Machine.process m in
@@ -209,21 +210,39 @@ apply r bs dl fv vs m =
         (fail unsupported, m2)
   ]
 
--- A call of a global of Main: a function's method, by dispatch; another value isn't callable (Julia's
--- `MethodError: objects of type … are not callable`, not supported yet).
+-- A builtin's call: its name, then its arguments in order.
+abbrev pub builtin_call : CodeInfo → Operand → List Operand → MS Machine Value
+builtin_call ci f args = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoke n vs))
+
+-- What Main binds a callee's name to (`none` for a callee that isn't a global of Main).
+abbrev pub main_binding : Operand → Process → Option BindingKind
+main_binding (global main n) p = find n (Process.globals p)
+main_binding other p = none
+
+-- Whether a callee of Main is Base's builtin: a name Main doesn't bind, or imports (#656).
+abbrev pub base_callee : Option BindingKind → Bool
+base_callee none = true
+base_callee (some imported) = true
+base_callee (some declared) = false
+base_callee (some (assigned v)) = false
+base_callee (some (constant v)) = false
+
+-- A call of a global of Main: Base's builtin behind a name Main doesn't bind (#656); else the binding's
+-- value, a function's method by dispatch, `UndefVarError` for a name only declared, and another value
+-- not callable (Julia's `MethodError: objects of type … are not callable`, not supported yet).
 abbrev pub user_call : (CodeInfo → Machine → Result × Machine) → List CodeInfo → CodeInfo → Operand → List Operand → MS Machine Value
-user_call r bs ci g args = bind (read_m ci g) (λ fv. elim (fn_of fv) [
-  | some dl ↦ bind (traverse (read_m ci) args) (λ vs. apply r bs dl fv vs)
-  | none ↦ throw unsupported
-])
+user_call r bs ci g args m = cond (base_callee (main_binding g (Machine.process m))) (builtin_call ci g args m)
+  (bind (read_m ci g) (λ fv. elim (fn_of fv) [
+    | some dl ↦ bind (traverse (read_m ci) args) (λ vs. apply r bs dl fv vs)
+    | none ↦ throw unsupported
+  ]) m)
 
 -- A call, with `r` running a method's body: its callee, then its arguments in order, then the builtin or
 -- the method; or `Core.kwcall`.
 abbrev pub call_with : (CodeInfo → Machine → Result × Machine) → List CodeInfo → CodeInfo → List Operand → MS Machine Value
 call_with r bs ci [] = throw unsupported
 call_with r bs ci (f ∷ args) = cond (is_kwcall f) (kwcall_m ci args)
-  (cond (is_main f) (user_call r bs ci f args)
-    (bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoke n vs))))
+  (cond (is_main f) (user_call r bs ci f args) (builtin_call ci f args))
 
 -- ---- Statements
 

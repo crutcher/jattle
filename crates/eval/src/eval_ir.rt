@@ -12,7 +12,7 @@ use crate::builtins;
 use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
-use crate::process::{assign, assignable, define_const, find, held, printed, start, Defs, Event, Process};
+use crate::process::{assign, assignable, define_const, find, held, printed, start, BindingKind, Defs, Event, Process};
 use dispatch::{dispatch, Dispatched};
 use types::type_of::typeof_value;
 use types::{well_formed, Node};
@@ -220,6 +220,9 @@ fn reads(ci: &CodeInfo, xs: &[Operand], m: &Machine) -> Values
 fn callee(ci: &CodeInfo, f: &Operand, m: &Machine) -> Named
     ensures { result ≡ (spec.callee_m ci.now f.now m.now).0 }
 {
+    if let Operand::Global(Module::Main, n) = f {
+        return Named::Done(copy_bytes(n));
+    }
     if let Operand::Global(Module::Base, n) = f {
         return Named::Done(copy_bytes(n));
     }
@@ -292,21 +295,7 @@ pub fn call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, depth: u32, bodies: 
     if is_main(&f[0]) {
         return user_call(ci, &f[0], args, m, depth, bodies);
     }
-    let n = match callee(ci, &f[0], m) {
-        Named::Done(n) => n,
-        Named::Fail(e) => return Valued::Fail(e),
-    };
-    let vs = match reads(ci, args, m) {
-        Values::Done(vs) => vs,
-        Values::Fail(e) => return Valued::Fail(e),
-    };
-    let mut out: Vec<u8> = Vec::new();
-    let o = builtins::call(&n, &vs, &mut out);
-    printed(&mut m.process, out);
-    match o {
-        Outcome::Ok(v) => Valued::Done(v),
-        Outcome::Thrown(e) => Valued::Fail(e),
-    }
+    builtin_call(ci, &f[0], args, m)
 }
 
 /// How deep calls may nest before `StackOverflowError` (`spec.depth`; the native stack allows about 3000
@@ -333,12 +322,55 @@ fn empty_process() -> Process {
     }
 }
 
-/// A call of a global of Main (`spec.user_call`): a function's method, by dispatch; another value isn't
+/// A builtin's call (`spec.builtin_call`): its name, then its arguments in order.
+fn builtin_call(ci: &CodeInfo, f: &Operand, args: &[Operand], m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.builtin_call ci.now f.now args.now m.old).0 }
+    ensures { m.new ≡ (spec.builtin_call ci.now f.now args.now m.old).1 }
+{
+    let n = match callee(ci, f, m) {
+        Named::Done(n) => n,
+        Named::Fail(e) => return Valued::Fail(e),
+    };
+    let vs = match reads(ci, args, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return Valued::Fail(e),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let o = builtins::call(&n, &vs, &mut out);
+    printed(&mut m.process, out);
+    match o {
+        Outcome::Ok(v) => Valued::Done(v),
+        Outcome::Thrown(e) => Valued::Fail(e),
+    }
+}
+
+/// Whether a callee is Base's builtin (`spec.base_callee` of `spec.main_binding`): a name Main doesn't
+/// bind, or imports (and any callee that isn't a global of Main, which `user_call` never sees).
+fn base_callee(g: &Operand, p: &Process) -> bool
+    ensures { result ≡ spec.base_callee (spec.main_binding g.now p.now) }
+{
+    if let Operand::Global(Module::Main, n) = g {
+        return match find(&p.globals, n) {
+            None => true,
+            Some(BindingKind::Imported) => true,
+            Some(BindingKind::Declared) => false,
+            Some(BindingKind::Assigned(_)) => false,
+            Some(BindingKind::Constant(_)) => false,
+        };
+    }
+    true
+}
+
+/// A call of a global of Main (`spec.user_call`): Base's builtin behind a name Main doesn't bind (#656);
+/// else a function's method, by dispatch; `UndefVarError` for a name only declared; another value isn't
 /// callable yet.
 fn user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, depth: u32, bodies: &[CodeInfo]) -> Valued
     ensures { result ≡ (spec.user_call (spec.runner bodies.now depth) bodies.now ci.now g.now args.now m.old).0 }
     ensures { m.new ≡ (spec.user_call (spec.runner bodies.now depth) bodies.now ci.now g.now args.now m.old).1 }
 {
+    if base_callee(g, &m.process) {
+        return builtin_call(ci, g, args, m);
+    }
     let fv = match read(ci, g, m) {
         Outcome::Ok(v) => v,
         Outcome::Thrown(e) => return Valued::Fail(e),
