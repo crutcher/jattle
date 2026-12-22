@@ -36,6 +36,16 @@ function build(t)
     isempty(st) ? nothing : st[end]
 end
 
+# The top type's layout, as the driver prints it.
+function layout_of(t)
+    st = try stack_of(t) catch; return "error" end
+    isempty(st) && return "empty"
+    x = st[end]
+    (isconcretetype(x) && x isa DataType && !(x in (DataType, Union, UnionAll, Core.TypeEq))) || return "none"
+    offs = join([string(Int(fieldoffset(x, i))) for i in 1:fieldcount(x)], ",")
+    string(sizeof(x), " ", Base.datatype_alignment(x), " ", Base.datatype_npointers(x), " ", offs)
+end
+
 # The top type's flags, as three digits.
 function flags_of(t)
     st = try stack_of(t) catch; return "error" end
@@ -75,4 +85,6 @@ const OPS = Dict(
     "sub" => sub_of,
     # The memoized flags: isconcretetype, isdispatchtuple, isbitstype.
     "flags" => flags_of,
+    # The top type's layout: size, alignment, pointers, offsets; `none` for none (a kind's isn't modelled).
+    "layout" => layout_of,
 )

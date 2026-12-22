@@ -1,0 +1,133 @@
+//! Layouts (#601, `specs/Layout.antt`): each concrete type's size, alignment, pointer count and field
+//! offsets, as Julia 1.14's `jl_compute_field_offsets` gives them for Stage A's types.
+
+use core::marker::Model;
+use crate::flags::is_concrete;
+use crate::order::decl_isbits;
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.Layout as sl };
+ghost { from native.List use length, drop, get_elem? };
+ghost { from std.Option use some, none };
+ghost { from Prim.Native.Nat use ◌^◌ };
+
+/// A type's layout: size, alignment, pointers (its own and those inside inline fields), and its fields'
+/// offsets (`sl.Lay`).
+#[derive(Drop)]
+pub struct Layout {
+    pub size: u64,
+    pub align: u64,
+    pub npointers: u64,
+    pub offsets: Vec<u64>,
+}
+
+impl Model for Layout {
+    ghost Value = { sl.Lay };
+    ghost Layout = { λ size align npointers offsets. record { size = size; align = align; ptrs = npointers; offs = offsets } };
+}
+
+/// The largest layout modelled (`sl.cap`, 2^60).
+const CAP: u128 = 1152921504606846976;
+
+/// `x` rounded up to a multiple of `a` (`sl.align_up`).
+fn align_up(x: u128, a: u128) -> u128
+    requires { x < 2 ^ 64 }
+    requires { a < 2 ^ 64 }
+    ensures { result ≡ sl.align_up x a }
+    ensures small { result < 2 ^ 66 }
+{
+    if a == 0 {
+        return 0;
+    }
+    (x + a - 1) / a * a
+}
+
+/// A pointer field.
+fn ptr_field() -> Layout
+    ensures { result ≡ sl.ptr_field }
+{
+    Layout { size: 8, align: 8, npointers: 1, offsets: Vec::new() }
+}
+
+/// The field for element `x`: inline with its layout, or a pointer (`sl.field`).
+fn field(f: usize, store: &[Node], ds: &[Decl], x: u32) -> Option<Layout>
+    ensures { result ≡ sl.field (λ k. sl.layout f store.now ds.now k) store.now ds.now x }
+{
+    if !is_concrete(store, ds, x) {
+        return None;
+    }
+    match layout(f, store, ds, x) {
+        Some(y) => Some(y),
+        None => Some(ptr_field()),
+    }
+}
+
+/// A tuple's fields in order (`sl.place … 0 1 0 []`).
+fn place(f: usize, store: &[Node], ds: &[Decl], xs: &[u32]) -> Option<Layout>
+    ensures { result ≡ sl.place (λ k. sl.layout f store.now ds.now k) store.now ds.now 0 1 0 [] xs.now }
+{
+    let mut off: u128 = 0;
+    let mut al: u128 = 1;
+    let mut np: u128 = 0;
+    let mut offs: Vec<u64> = Vec::new();
+    for &x in xs {
+        let Some(fl) = field(f, store, ds, x) else {
+            return None
+        };
+        let o = align_up(off, (fl.align as u128));
+        if !((o + (fl.size as u128) < CAP) & (np + (fl.npointers as u128) < CAP)) {
+            return None;
+        }
+        off = o + (fl.size as u128);
+        if al < (fl.align as u128) {
+            al = (fl.align as u128);
+        }
+        np = np + (fl.npointers as u128);
+        offs.push(o as u64);
+    }
+    let s = align_up(off, al);
+    if s < CAP {
+        Some(Layout { size: s as u64, align: al as u64, npointers: np as u64, offsets: offs })
+    } else {
+        None
+    }
+}
+
+/// Type `h`'s layout, in at most `f` steps (`sl.layout`).
+fn layout(f: usize, store: &[Node], ds: &[Decl], h: u32) -> Option<Layout>
+    ensures { result ≡ sl.layout f store.now ds.now h }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Nominal(d) => {
+            if !decl_isbits(ds, *d) {
+                return None;
+            }
+            let k = *d as usize;
+            if k >= ds.len() {
+                return None;
+            }
+            let sz = ds[k].size as u64;
+            Some(Layout { size: sz, align: if sz == 0 { 1 } else { sz }, npointers: 0, offsets: Vec::new() })
+        }
+        Node::Tuple(xs) => place(f - 1, store, ds, xs),
+        _ => None,
+    }
+}
+
+/// Type `h`'s layout (`sl.layout_of`): none for a type that has none (one not concrete, or a kind) or
+/// one past 2^60 bytes or pointers.
+pub fn layout_of(store: &[Node], ds: &[Decl], h: u32) -> Option<Layout>
+    ensures { result ≡ sl.layout_of store.now ds.now h }
+{
+    layout(store.len(), store, ds, h)
+}
+
+#[cfg(test)]
+mod tests;
