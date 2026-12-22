@@ -1030,6 +1030,26 @@ def gen_report_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_type_program(c):
+    """A program of type constructions for the `types` driver (#561): leaves (builtins, `Any`,
+    `Union{}`), unions of up to 4, tuples of up to 4, and `Vararg` tuples; mostly leaves early on."""
+    out = bytearray()
+    for i in range(1 + c.draw(9)):
+        k = c.draw(9)
+        if k < 5 or i < 2:
+            out.append(c.draw(10))
+        elif k < 7:
+            out.append(16 + 1 + c.draw(3))
+        elif k < 9:
+            out.append(32 + c.draw(4))
+        else:
+            out.append(48 + c.draw(3))
+    # End on a construction or two, so that the result is mostly a union or a tuple.
+    for _ in range(1 + c.draw(1)):
+        out.append([16 + 2, 16 + 3, 32 + 2, 48 + 1][c.draw(3)])
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_path_text(c):
     """A path's text for Julia's `abspath` (#487): up to 12 bytes, dense in what `normpath` treats
     specially (`/`, `.`, `..`, empty segments), with short names."""
@@ -1062,7 +1082,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1127,6 +1147,13 @@ CRATES = {
             "showerrorany": ["source"],
             "stderr": ["programtext"],
             "abspath": ["pathtext", "pathtext"],
+        },
+    },
+    "types": {
+        "driver": "//crates/types/driver:types_driver_unproved",
+        "binary": "bazel-bin/crates/types/driver/types_driver_unproved",
+        "ops": {
+            "normal": ["typeprog"],
         },
     },
     "lower": {
