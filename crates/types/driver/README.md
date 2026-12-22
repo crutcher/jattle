@@ -12,7 +12,7 @@ bazel build //crates/types/driver:types_driver_unproved
 printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unproved
 ```
 
-- **Input:** `normal p`, a program as its bytes in hex. Each byte is:
+- **Input:** `normal p` or `idem p`, a program as its bytes in hex. Each byte is:
   - a leaf, 0 to 10: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
     `Any`, `Union{}`, `Number`;
   - `16 + n` (n from 1 to 4): the union of the top `n`;
@@ -20,7 +20,7 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unprove
   - `48 + n` (n up to 3): the tuple of the top `n` and a `Vararg` of the one above them.
 
   An operation without enough operands is skipped.
-- **Output:** the top type as Julia prints it, in hex; `error` where Julia throws ("Tuple field type
+- **Output:** for `idem`, `same` if normalizing the top union's components again gives it back, else `differs`. For `normal`, the top type as Julia prints it, in hex; `error` where Julia throws ("Tuple field type
   cannot be Union{}"); `empty` for no type.
 
 ## How it is checked

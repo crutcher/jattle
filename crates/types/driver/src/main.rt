@@ -25,10 +25,9 @@ fn leaf(b: u8) -> Node {
 
 /// Runs a program: each byte a leaf (0–10), a union of the top `n` (16 + n, n from 1 to 4), a tuple
 /// of the top `n` (32 + n, n up to 4), or a tuple of the top `n` and a `Vararg` of the one above
-/// them (48 + n, n up to 3). An operation without enough operands is skipped. The result is the top
-/// type printed, `error` where Julia throws, or `empty`.
-fn run(prog: &[u8], out: &mut Vec<u8>) {
-    let ds = builtins();
+/// them (48 + n, n up to 3). An operation without enough operands is skipped. Gives the store and the
+/// top handle, `None` for an empty stack; `Err` where Julia throws.
+fn build(prog: &[u8], ds: &[types::Decl]) -> Result<(Vec<Node>, Option<u32>), ()> {
     let mut store: Vec<Node> = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
     for &b in prog {
@@ -40,12 +39,9 @@ fn run(prog: &[u8], out: &mut Vec<u8>) {
                 continue;
             }
             let xs = stack.split_off(stack.len() - n);
-            match union_of(&mut store, &ds, &xs) {
+            match union_of(&mut store, ds, &xs) {
                 Some(h) => stack.push(h as u32),
-                None => {
-                    out.extend_from_slice(b"error");
-                    return;
-                }
+                None => return Err(()),
             }
         } else if (kind == 2) & (n <= 4) {
             if stack.len() < n {
@@ -54,10 +50,7 @@ fn run(prog: &[u8], out: &mut Vec<u8>) {
             let xs = stack.split_off(stack.len() - n);
             match tuple_of(&mut store, &xs, None) {
                 Some(h) => stack.push(h as u32),
-                None => {
-                    out.extend_from_slice(b"error");
-                    return;
-                }
+                None => return Err(()),
             }
         } else if (kind == 3) & (n <= 3) {
             if stack.len() < n + 1 {
@@ -65,24 +58,52 @@ fn run(prog: &[u8], out: &mut Vec<u8>) {
             }
             let mut xs = stack.split_off(stack.len() - n - 1);
             let Some(r) = xs.pop() else {
-                return
+                return Err(())
             };
             match tuple_of(&mut store, &xs, Some(r)) {
                 Some(h) => stack.push(h as u32),
-                None => {
-                    out.extend_from_slice(b"error");
-                    return;
-                }
+                None => return Err(()),
             }
         }
     }
-    match stack.last() {
-        Some(&h) => {
+    let top = stack.last().copied();
+    Ok((store, top))
+}
+
+/// `normal p`: the top type printed, in hex; `error`; or `empty`.
+fn normal(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    match build(prog, &ds) {
+        Err(()) => out.extend_from_slice(b"error"),
+        Ok((_, None)) => out.extend_from_slice(b"empty"),
+        Ok((store, Some(h))) => {
             let mut shown: Vec<u8> = Vec::new();
             show_type(&store, &ds, h, &mut shown);
             put_hex_bytes(out, &shown);
         }
-        None => out.extend_from_slice(b"empty"),
+    }
+}
+
+/// `idem p`: whether normalizing the top union's components again gives it back (`same`), or not
+/// (`differs`); `same` for a type that isn't a union.
+fn idem(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    match build(prog, &ds) {
+        Err(()) => out.extend_from_slice(b"error"),
+        Ok((_, None)) => out.extend_from_slice(b"empty"),
+        Ok((mut store, Some(h))) => {
+            let parts = match &store[h as usize] {
+                Node::Union(xs) => xs.clone(),
+                _ => {
+                    out.extend_from_slice(b"same");
+                    return;
+                }
+            };
+            match union_of(&mut store, &ds, &parts) {
+                Some(k) if k == h as usize => out.extend_from_slice(b"same"),
+                _ => out.extend_from_slice(b"differs"),
+            }
+        }
     }
 }
 
@@ -99,7 +120,9 @@ fn main() -> u8 {
         }
         let op = &line[w[0].0..w[0].1];
         if op == b"normal" {
-            run(&hex_text(&line[w[1].0..w[1].1]), &mut out);
+            normal(&hex_text(&line[w[1].0..w[1].1]), &mut out);
+        } else if op == b"idem" {
+            idem(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else {
             out.extend_from_slice(b"unknown");
         }

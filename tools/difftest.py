@@ -1154,6 +1154,7 @@ CRATES = {
         "binary": "bazel-bin/crates/types/driver/types_driver_unproved",
         "ops": {
             "normal": ["typeprog"],
+            "idem": ["typeprog"],
         },
     },
     "lower": {
