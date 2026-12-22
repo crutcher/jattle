@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from toolkit import ROOT
 BINARY = ROOT / "bazel-bin" / "crates" / "cli" / "jattle" / "jattle"
 RUN = ROOT / "tests" / "conformance" / "run"
 SYNTAX = ROOT / "tests" / "conformance" / "syntax_errors"

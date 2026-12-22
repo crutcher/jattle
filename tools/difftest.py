@@ -29,8 +29,8 @@ import sys
 import threading
 import time
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-JULIA = os.environ.get("JULIA", "julia")
+from toolkit import ROOT
+from toolkit import JULIA
 # How long one case may take in Julia, in seconds, before the run stops as hung (the first case includes
 # Julia's start and compiling).
 JULIA_PATIENCE = int(os.environ.get("DIFFTEST_PATIENCE", "300"))

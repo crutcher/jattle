@@ -36,7 +36,7 @@ import re
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from toolkit import ROOT
 
 # The order of strength, strongest first.
 LEVELS = ["proved", "assuming", "checked", "open"]

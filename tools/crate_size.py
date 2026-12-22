@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from toolkit import ROOT
 
 # Lines of code, specs and proofs past which presubmit warns. Measured when this was set
 # (2026-12-20), an edit reproved in 49 s for syntax (21,000 lines), 5 s for nat (3,600) and 9 s for

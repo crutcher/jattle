@@ -1,0 +1,49 @@
+"""Shared plumbing for the Python tools (#138): the repository's root, the reference Julia, and Rattle
+enums read from source. Each tool imports what it needs (`from toolkit import ROOT`), so a fix here
+reaches every copy at once.
+"""
+import os
+import pathlib
+import re
+import subprocess
+
+# The repository's root.
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# The Julia binary to run: `JULIA` in the environment, or `julia` on the path.
+JULIA = os.environ.get("JULIA", "julia")
+
+
+def reference_julia():
+    """The Julia version Jattle follows (`tools/reference_julia`)."""
+    return (ROOT / "tools" / "reference_julia").read_text().strip()
+
+
+def julia_version(julia=None):
+    """The version of the Julia that would run, or None if there is none."""
+    try:
+        out = subprocess.run([julia or JULIA, "--startup-file=no", "-e", "print(VERSION)"],
+                             capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def have_reference_julia(julia=None):
+    """Whether the Julia that would run is the reference one."""
+    return julia_version(julia) == reference_julia()
+
+
+def rattle_enum(path, name):
+    """The variants of `pub enum NAME { … }` in a Rattle source file, in order, each with its payload's
+    parenthesized type (`"(u32)"`) or `""`."""
+    text = pathlib.Path(path).read_text()
+    m = re.search(r"pub enum " + re.escape(name) + r" \{(.*?)^\}", text, re.S | re.M)
+    if not m:
+        raise ValueError(f"no `pub enum {name}` in {path}")
+    return re.findall(r"^\s*(\w+)(\(\w+\))?,", m.group(1), re.M)
+
+
+def rattle_variants(path, name):
+    """The names of `pub enum NAME`'s variants, in order."""
+    return [v for v, _ in rattle_enum(path, name)]

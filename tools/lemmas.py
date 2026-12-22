@@ -34,7 +34,7 @@ import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from toolkit import ROOT
 RATTLE = pathlib.Path(os.environ.get("RATTLE", ROOT.parent / "rattle"))
 
 DECL = re.compile(r"^\s*(?:abbrev |unfoldable )?pub ([^\s:]+) :(.*)$")

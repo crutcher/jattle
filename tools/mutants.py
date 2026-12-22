@@ -33,7 +33,7 @@ import signal
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from toolkit import ROOT
 
 # (name, pattern, replacement). A pattern matches within one line of code. Each match is one mutant.
 OPERATORS = [

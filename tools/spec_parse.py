@@ -15,6 +15,8 @@ The trees are compared as tools/green.jl writes them, and the diagnostics by kin
 """
 import glob, os, random, re, subprocess, sys, tempfile
 
+from toolkit import rattle_variants
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = os.environ.get("SPEC_PROJECT", ROOT + "/build/specdev")   # where tools/spec_check.sh set up the project
 ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
@@ -25,8 +27,7 @@ sys.path.insert(0, ROOT + "/tests/conformance/lexer")
 from julia_names import julia_name, julia_token_name
 
 def variants(path, enum):
-    body = re.search(rf"pub enum {enum} \{{(.*?)^\}}", open(ROOT + path).read(), re.S | re.M).group(1)
-    return re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M)
+    return rattle_variants(ROOT + path, enum)
 
 KINDS = variants("/crates/lexer/src/token.rt", "Kind")
 HEAD_NAMES = {

@@ -14,6 +14,8 @@ suits large fuzzing runs.
 """
 import random, re, subprocess, sys, os, tempfile
 
+from toolkit import rattle_variants
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = ROOT + "/build/specdev"
 ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
@@ -46,8 +48,7 @@ def spec_tokens(texts):
 
 def binary_tokens(texts):
     lexer = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
-    body = re.search(r"pub enum Kind \{(.*?)^\}", open(ROOT + "/crates/lexer/src/token.rt").read(), re.S | re.M).group(1)
-    kinds = re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M)
+    kinds = rattle_variants(ROOT + "/crates/lexer/src/token.rt", "Kind")
     results = []
     for text in texts:
         out = subprocess.run([lexer], input=bytes(text), capture_output=True, check=True).stdout.decode()
