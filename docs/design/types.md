@@ -140,6 +140,14 @@ From `jl_precompute_memoized_dt`:
   Soundness and completeness follow from a primality lemma: an atom inside a finite union lies
   inside one member, given open-world witnesses for abstract types. Transitivity follows from the
   set model.
+
+  **Layer 1 (#560), as proved** (`crates/types/specs/Atoms.antt`): an atom is a nominal type, `Any`,
+  or a tuple of atoms. Its witness is `inst d`, `foreign` (a value of no declared type, so that `Any`
+  is more than the union of the declared types), or the tuple of its elements' witnesses. `covers`
+  checks an atom against the right side structurally, taking some member at each union, so a union
+  inside a right-hand tuple needs no distribution. The primality lemma is `cover-complete`: if the
+  witness is a value of `b`, `b` covers the atom. `is_sub` is proved sound when no `Vararg` is
+  reachable from `a`, and complete when every nominal names a declaration.
 - **The memoized flags,** each with a contract in terms of the relation. For example, `isconcretetype
   t` means `t` has values and no proper non-empty subtype.
 - **Then** declarations (`abstract type`, `struct`), `typeof`, `isa`, `<:`, `supertype`, and the

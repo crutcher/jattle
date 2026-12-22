@@ -17,4 +17,6 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.subtype-nominal` | a declared type that is a subtype of another reaches it through its supertypes | proved: `subtype-nominal` | `types.nominal_le` |
 | `types.intern-wf` | interning a node whose parts are stored keeps the store well formed | proved: `intern-wf` | `types.intern` |
 | `types.nominal-subtype` | with declarations after their supertypes, a declared type that reaches another is a subtype of it (so, with `types.subtype-nominal`, nominal subtyping is set inclusion) | proved: `nominal-subtype` | `types.nominal_le` |
-| `types.is_subtype` | `is_subtype` is sound and complete for `subtype` | open: #560 | `types.subtype-preorder` |
+| `types.is_sub-sound` | the decision `is_sub` (every atom of `a` is covered by `b`) is sound for `subtype`, when no `Vararg` is reachable from `a` | proved: `is_sub-sound` | `types.nominal-subtype` |
+| `types.is_sub-complete` | `is_sub` is complete for `subtype`, when every nominal node names a declaration | proved: `is_sub-complete` | |
+| `types.is_subtype` | the Rattle `is_subtype` is `is_sub`, and a `Vararg` on the left is split by length | open: #560 | `types.is_sub-sound`, `types.is_sub-complete` |

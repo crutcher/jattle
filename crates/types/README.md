@@ -8,10 +8,15 @@ nodes are normal, type identity (`===`) is handle equality.
   and nominal subtyping (layer 2).
 - **The relation's meaning** (#559, decided on #541): set inclusion, in `specs/Sets.antt`. Values
   are instances of declarations (an abstract type's own value is a generic witness, so abstract types
-  are open) and tuples of values; `subtype store ds a b` holds when every valid value of `a` is a
-  value of `b`.
-- **Next:** `is_subtype`, proved sound and complete for it (#560); normalization (#561); `Type{T}`
-  (#562); the flags (#563).
+  are open), tuples of values, and `foreign`, a value no declared type has (so `Any` is open too);
+  `subtype store ds a b` holds when every valid value of `a` is a value of `b`.
+- **The decision, in AnTT** (#560, layer 1; `specs/Atoms.antt`): `is_sub` splits `a` into atoms (a
+  nominal type, `Any`, or a tuple of atoms, unions distributed through tuples) and asks that `b`
+  cover each, structurally. It is proved sound (no `Vararg` reachable from `a`) and complete (every
+  nominal declared): each atom has a witness, a single value that is in a type exactly when the atom
+  is covered by it.
+- **Next:** a `Vararg` on the left, split by length, and the Rattle `is_subtype` (#560); normalization
+  (#561); `Type{T}` (#562); the flags (#563).
 
 **Use it when** a type has to be named, compared for identity, or stored.
 **Not for** values: those are `base`'s.
@@ -34,8 +39,10 @@ nodes are normal, type identity (`===`) is handle equality.
 |---|---|
 | [`Lib.antt`](specs/Lib.antt) | `same_list`, `same_node`, `find_from`, `find`, `intern`, `distinct`. |
 | [`Lib.antt`](specs/Lib.antt), declarations | `builtin`, `builtins_from`, `builtins`, `reaches`, `nominal_le`. |
-| [`Sets.antt`](specs/Sets.antt) | `Value`, `Values` (`inst d`, `tuple`); membership by node (`member_node`: `any_part`, `each`, `each_then`, `all_of`) and by handle (`member`, `mem`); `WellFormed` (a node's parts come before it); `valid`; `subtype`, set inclusion. |
+| [`Sets.antt`](specs/Sets.antt) | `Value`, `Values` (`inst d`, `tuple`, `foreign`); membership by node (`member_node`: `any_part`, `each`, `each_then`, `all_of`) and by handle (`member`, `mem`); `WellFormed` (a node's parts come before it); `valid`; `subtype`, set inclusion. |
 | [`Lemmas/Sets`](lemmas/Sets.antt) | `subtype-refl`, `subtype-trans`, `mem-at`, `bottom-sub`, `sub-any`, `subtype-nominal` (a declared type under another reaches it), `intern-wf`; with `DeclsOk` (declarations after their supertypes, as the generated table has them): `reaches-le`, `reaches-trans`, `reaches-bound` (a path from `a` needs at most `a + 1` steps), `nominal-trans`, and `nominal-subtype` (what reaches `b` is a subtype of it). So nominal subtyping is exactly set inclusion. |
+| [`Atoms.antt`](specs/Atoms.antt) | The decision (#560): `Atom`, `Atoms` (`anom`, `aany`, `atup`); `in_atom`, an atom's values; `witness`; `covers_node` and `cover`, an atom under a type; `atoms`, a type's atoms (`product`, `flat_choose`, `concat_atoms`); `is_sub`; the hypotheses `flat` (no `Vararg` reachable) and `Declared` (nominals name declarations). |
+| [`Lemmas/Atoms`](lemmas/Atoms.antt) | `witness-in`; `cover-sound` (D: a covered atom's values are the type's) and `cover-complete` (E: an atom whose witness is the type's is covered); `atoms-sound` (A: an atom's values are its type's) and `atoms-has` (B: a flat type's values lie in its atoms); `atoms-ok`, `witness-valid`; `is_sub-sound`, `is_sub-complete`. |
 | [`Lemmas/Store`](lemmas/Store.antt) | The steps of `same_list` and `find_from`; `same_list-eq`, `same_node-eq` and their `refl`s; `find_from-none`; `at-snoc` and `distinct-snoc`. Other crates import them as `Rattle.types.specs.Lemmas.Store`. |
 
 ## How it is checked
