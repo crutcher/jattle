@@ -47,6 +47,23 @@ Julia 1.14 has no interchange format for its AST or IR:
 2. **A source printer (#748),** with JuliaSyntax's precedences, and a **round-trip difftest**: a
    generated tree is printed with drawn layout, JuliaSyntax parses it (a `tree` operation in the
    syntax oracle), and its S-expression must equal the tree's.
+   What the round trip found, each now a rule in `jtree.source` and a unit test:
+   - **The tree records some layout:** `;` between statements (`toplevel-;`), a tuple's brackets
+     (`tuple-p`, and `tuple-p-,` for `(a,)`), and a function's short form (`function-=`). The
+     generator chooses those as part of the tree. Spacing and needless brackets are free to draw.
+   - **`-1` is a literal, but `-(1)` and `- 1` are calls.** A prefix call on a number is printed
+     `-(1)`.
+   - **A prefix call on a tuple has no source:** `-(a, b)` is a call and `- (a, b)` an error. The
+     printer refuses that tree, and generators must not make it.
+   - **Precedence:**
+     - Julia's order is plus, times, rational, bit shift, power. `8 % 4 >> y` is `8 % (4 >> y)`.
+     - A prefix call and juxtaposition bind looser than `^` (`-x ^ 2`, `4y ^ 2`).
+     - `+`, `*` and `:` chain (`(call-i a + b c)`), so a chain's own left operand is bracketed.
+     - A comparison's operand that is a comparison is bracketed, or it would chain.
+   - **Hazards in the text:** a range in a `?` branch must be bracketed (`a ? (x : y) : b`).
+     Unspaced operators can lex as one (`a--b`). An operand that starts with `(` after a prefix
+     operator reads as a call (`!(2,) ^ y`).
+
 3. **Templates (#749):** S-expression text with holes (`(call-i ?a + ?b)`), filled by draws. Typed
    holes let a generator track what it builds, such as a call graph or argument types.
 4. **The generators move,** largest first: #750 (`gen_m5_run_program`), #751 (`gen_m4_program`) and

@@ -58,5 +58,43 @@ class FormTest(unittest.TestCase):
             read("(a\n  b\n  c)\n", kinds=True)  # a leaf without its kind
 
 
+class SourceTest(unittest.TestCase):
+    """The printer's choices that the round trip against Julia (jtree_check.py) found, one each."""
+
+    @staticmethod
+    def L(t, k="Identifier"):
+        return Leaf(t, k)
+
+    def src(self, t):
+        from jtree import source
+        return source(t)
+
+    def test_precedence_and_chains(self):
+        L, I = self.L, (lambda t: Leaf(t, "Integer"))
+        self.assertEqual(self.src(Node("call-i", (L("a"), L("+"), Node("call-i", (L("b"), L("*"), L("c")))))), "a + b * c")
+        # A chain's own left operand would join it.
+        self.assertEqual(self.src(Node("call-i", (Node("call-i", (L("a"), L("+"), L("b"))), L("+"), L("c")))), "(a + b) + c")
+        self.assertEqual(self.src(Node("call-i", (L("a"), L("-"), Node("call-i", (L("b"), L("-"), L("c")))))), "a - (b - c)")
+        # Bit shifts bind tighter than `*`.
+        self.assertEqual(self.src(Node("call-i", (Node("call-i", (I("8"), L("%"), I("4"))), L(">>"), L("y")))), "(8 % 4) >> y")
+        self.assertEqual(self.src(Node("call-i", (I("8"), L("%"), Node("call-i", (I("4"), L(">>"), L("y")))))), "8 % 4 >> y")
+
+    def test_unary_and_juxtaposition_against_power(self):
+        L, I = self.L, (lambda t: Leaf(t, "Integer"))
+        self.assertEqual(self.src(Node("call-i", (I("-1"), L("^"), I("2")))), "(-1) ^ 2")
+        self.assertEqual(self.src(Node("call-i", (Node("juxtapose", (I("4"), L("y"))), L("^"), I("2")))), "(4y) ^ 2")
+        self.assertEqual(self.src(Node("call-pre", (L("-"), I("1")))), "-(1)")
+
+    def test_ranges_in_a_conditional(self):
+        L = self.L
+        rng = Node("call-i", (L("x"), L(":"), L("y")))
+        self.assertEqual(self.src(Node("?", (L("a"), rng, L("b")))), "a ? (x : y) : b")
+
+    def test_no_source_for_a_prefix_call_on_a_tuple(self):
+        from jtree import PrintError
+        with self.assertRaises(PrintError):
+            self.src(Node("call-pre", (self.L("-"), Node("tuple-p", (self.L("a"), self.L("b"))))))
+
+
 if __name__ == "__main__":
     unittest.main()
