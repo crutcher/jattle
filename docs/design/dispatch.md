@@ -318,7 +318,9 @@ M7's model:
   registers its builtins. As built (#667): each operation's function is a value, `function d NAME`,
   with aliases sharing one (`÷ === div`); its declaration `typeof(NAME)` is seeded after types'
   builtins, under `Core.Builtin` for `===`, `tuple` and `getfield` and `Function` for the rest.
-  A call of one runs its operation by name, without dispatch: its only method would be
+  `:` is the value `Colon()`, of type `Colon`. A call of a global of Main reads its value and calls
+  it; a type that converts (`Float64`, `Int64`, `Bool`) runs its conversion. A call of a builtin's
+  value runs its operation by name, without dispatch: its only method would be
   `Tuple{typeof(f), Vararg{Any}}`, which every call matches, and Main can't add methods to Base's
   functions implicitly, so this is observably the same. Their bodies are the host operations, which keep deciding their own
   `MethodError`s. This stays faithful because a program can't extend Base's functions implicitly
