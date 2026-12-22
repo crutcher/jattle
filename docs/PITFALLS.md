@@ -219,9 +219,11 @@ belongs to.
   backticked word as a command and drops it: a README edit in Python lost every `` `name` `` it
   wrote (#328). Use an unquoted heredoc only to substitute a shell variable, and then keep backticks
   out of it.
-- **`pkill -f PATTERN` matches the shell that runs it** when the pattern is in its own command
-  line, and kills it with everything after it in the call (exit 144). Find the process with
-  `pgrep -af` first and kill it by its number.
+- **`pkill -f PATTERN` matches the shell that runs it**, whose command line holds the pattern: the
+  call dies with exit 144, and nothing after it runs. It happened nine times, five of them after this
+  entry was written (spill 013). Don't use `pkill`: `tools/shell/stop.sh NAME` stops processes by
+  exact name, and `tools/shell/stop.sh -f PATTERN` by command line, skipping its own shell and its
+  parents.
 
 ## Julia oracles
 

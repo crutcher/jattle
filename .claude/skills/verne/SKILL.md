@@ -101,6 +101,8 @@ The whole cycle, with every per-event and periodic duty, is [docs/META_CYCLE.md]
 - More than one step: a stack (`gh stack init`, `submit --auto --open`, `merge TOP --squash --yes`).
   Smoke-check the layers below (`tools/shell/presubmit.sh --smoke origin/main`) and run full
   `tools/shell/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
+- To stop a runaway process, `tools/shell/stop.sh NAME` (or `-f PATTERN`), never `pkill -f`, which
+  kills the shell that runs it.
 - Before committing, `tools/shell/presubmit.sh --static` (about ten seconds): the READMEs' baseline, ledgers,
   tools' tests, spec tools, ADR cases and generated files. Twelve full presubmits failed late on
   rules like these.
