@@ -8,11 +8,12 @@ from native.List use length, take, drop, take-append-drop, drop-append_of_le, ta
 from std.Bool use Bool, cond, true, false
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
 from std.Option use Option, some, none
-from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from Rattle.syntax.types use tree-Node as Node, stream-Mark as Mark
 from Rattle.syntax.specs.Tree use Read, read, take_trees, on_top, push, trees, forest
 from Rattle.syntax.specs.Validate use leaf_span, leaf_bytes
-from Rattle.syntax.specs.Model use good
+from Rattle.syntax.specs.Model use good, keeps
+from native.List use drop-length, take_of_length-le, set, get_elem?
 from Rattle.syntax.specs.Lemmas.Tree use trees-app, trees-base, trees-sums, trees-pos, pos-length, take-exact, sizes, spans, all_pos
 
 pub leaf_span-app : (xs ys : List Node) → leaf_span (xs ++ ys) ≡ leaf_span xs + leaf_span ys
@@ -95,3 +96,117 @@ good-emit out m k n byte gm lb km gk nl d sp =
     let dr : drop c (out ++ (n ∷ [])) ≡ D ++ (n ∷ []) = drop-append_of_le c out (n ∷ []) cl in
     let tk : take c (out ++ (n ∷ [])) ≡ take c out = take-append_of_le c out (n ∷ []) cl in
     (grind (cl, length-append out (n ∷ [])), ap forest dr ∙ ap (λ x. forest (x ++ (n ∷ []))) (sym pf) ∙ closed, grind (tk, gk.2))
+
+-- ---- Keeping marks good: the steps the stream's clauses take
+
+pub keeps-same : (b : ℕ) (out : List Node) → keeps b out out
+unfolding keeps
+keeps-same b out = λ k kb g. g
+
+pub keeps-trans : (b b' : ℕ) (o1 o2 o3 : List Node) → b ≤ b' → keeps b o1 o2 → keeps b' o2 o3 → keeps b o1 o3
+unfolding keeps
+keeps-trans b b' o1 o2 o3 le k12 k23 = λ k kb g. k23 k (grind (kb, le)) (k12 k kb g)
+
+pub keeps-mono : (b b' : ℕ) (o o' : List Node) → b ≤ b' → keeps b' o o' → keeps b o o'
+unfolding keeps
+keeps-mono b b' o o' le k = λ j jb g. k j (grind (jb, le)) g
+
+pub keeps-leaf : (b : ℕ) (out : List Node) (l : Node) → Node.leaf l ≡ true → Node.descendants l ≡ 0 → keeps b out (out ++ (l ∷ []))
+unfolding keeps
+keeps-leaf b out l lf d = λ k kb g. good-leaf out l k lf d g
+
+pub keeps-emit : (out : List Node) (m : Mark) (n : Node) (byte : ℕ) → good out m → leaf_span out ≡ byte → Node.leaf n ≡ false
+    → Node.descendants n ≡ length out - Mark.count m → Node.span n ≡ byte - Mark.byte m → keeps (Mark.count m) out (out ++ (n ∷ []))
+unfolding keeps
+keeps-emit out m n byte gm lb nl d sp = λ k kb gk. good-emit out m k n byte gm lb kb gk nl d sp
+
+-- The mark at the end, the leaves covering `byte` bytes, is good: nothing follows it.
+pub good-end : (out : List Node) (k : Mark) → Mark.count k ≡ length out → Mark.byte k ≡ leaf_span out → good out k
+good-end out k c b =
+    (grind (c), grind (c, drop-length out), grind (c, b, take_of_length-le out {i = Mark.count k} (grind (c))))
+
+-- The same, through an equation for the new nodes, as the code's `push` gives them.
+pub keeps-push : (b : ℕ) (old new' : List Node) (l : Node) → new' ≡ old ++ (l ∷ []) → Node.leaf l ≡ true → Node.descendants l ≡ 0
+    → keeps b old new'
+keeps-push b old new' l e lf d = subst (λ o. keeps b old o) (sym e) (keeps-leaf b old l lf d)
+
+pub keeps-unchanged : (b : ℕ) (old new' : List Node) → new' ≡ old → keeps b old new'
+keeps-unchanged b old new' e = subst (λ o. keeps b old o) (sym e) (keeps-same b old)
+
+pub keeps-emit-push : (old new' : List Node) (m : Mark) (n : Node) (byte : ℕ) → new' ≡ old ++ (n ∷ []) → good old m
+    → leaf_span old ≡ byte → Node.leaf n ≡ false → Node.descendants n ≡ length old - Mark.count m → Node.span n ≡ byte - Mark.byte m
+    → keeps (Mark.count m) old new'
+keeps-emit-push old new' m n byte e gm lb nl d sp = subst (λ o. keeps (Mark.count m) old o) (sym e) (keeps-emit old m n byte gm lb nl d sp)
+
+-- ---- The same shape: what reading trees looks at (`reset_node` changes only heads and flags)
+
+abbrev pub Shapes : List Node → List Node → Type 0
+Shapes [] [] = Unit {0}
+Shapes [] (y ∷ ys) = ⊥
+Shapes (x ∷ xs) [] = ⊥
+Shapes (x ∷ xs) (y ∷ ys) = (Node.leaf x ≡ Node.leaf y) × (Node.descendants x ≡ Node.descendants y) × (Node.span x ≡ Node.span y) × Shapes xs ys
+
+pub shapes-refl : (xs : List Node) → Shapes xs xs
+shapes-refl [] = tt
+shapes-refl (x ∷ xs) = (refl, refl, refl, shapes-refl xs)
+
+pub shapes-len : (xs ys : List Node) → Shapes xs ys → length xs ≡ length ys
+shapes-len [] [] h = refl
+shapes-len [] (y ∷ ys) h = absurd h
+shapes-len (x ∷ xs) [] h = absurd h
+shapes-len (x ∷ xs) (y ∷ ys) h = grind (shapes-len xs ys h.3)
+
+pub shapes-drop : (c : ℕ) (xs ys : List Node) → Shapes xs ys → Shapes (drop c xs) (drop c ys)
+shapes-drop zero xs ys h = h
+shapes-drop (suc c) [] [] h = tt
+shapes-drop (suc c) [] (y ∷ ys) h = absurd h
+shapes-drop (suc c) (x ∷ xs) [] h = absurd h
+shapes-drop (suc c) (x ∷ xs) (y ∷ ys) h = shapes-drop c xs ys h.3
+
+pub shapes-take : (c : ℕ) (xs ys : List Node) → Shapes xs ys → Shapes (take c xs) (take c ys)
+shapes-take zero xs ys h = tt
+shapes-take (suc c) [] [] h = tt
+shapes-take (suc c) [] (y ∷ ys) h = absurd h
+shapes-take (suc c) (x ∷ xs) [] h = absurd h
+shapes-take (suc c) (x ∷ xs) (y ∷ ys) h = (h.0, h.1, h.2, shapes-take c xs ys h.3)
+
+pub shapes-push : (x y : Node) (st : List Read) → Node.leaf x ≡ Node.leaf y → Node.descendants x ≡ Node.descendants y
+    → Node.span x ≡ Node.span y → push x st ≡ push y st
+shapes-push x y st l d sp = grind (l, d, sp)
+
+pub shapes-trees : (xs ys : List Node) → Shapes xs ys → (st : Option (List Read)) → trees xs st ≡ trees ys st
+shapes-trees xs ys h none = refl
+shapes-trees [] [] h (some st) = refl
+shapes-trees [] (y ∷ ys) h (some st) = absurd h
+shapes-trees (x ∷ xs) [] h (some st) = absurd h
+shapes-trees (x ∷ xs) (y ∷ ys) h (some st) =
+    ap (λ o. trees xs o) (shapes-push x y st h.0 h.1 h.2) ∙ shapes-trees xs ys h.3 (push y st)
+
+pub shapes-leaf_span : (xs ys : List Node) → Shapes xs ys → leaf_span xs ≡ leaf_span ys
+shapes-leaf_span [] [] h = refl
+shapes-leaf_span [] (y ∷ ys) h = absurd h
+shapes-leaf_span (x ∷ xs) [] h = absurd h
+shapes-leaf_span (x ∷ xs) (y ∷ ys) h = grind (h.0, h.2, shapes-leaf_span xs ys h.3)
+
+pub good-shapes : (xs ys : List Node) (k : Mark) → Shapes xs ys → good xs k → good ys k
+good-shapes xs ys k h g =
+    let c = Mark.count k in
+    (grind (g.0, shapes-len xs ys h),
+     ap (λ o. elim o [ | some st ↦ true | none ↦ false ]) (sym (shapes-trees (drop c xs) (drop c ys) (shapes-drop c xs ys h) (some []))) ∙ g.1,
+     g.2 ∙ shapes-leaf_span (take c xs) (take c ys) (shapes-take c xs ys h))
+
+pub keeps-shapes : (b : ℕ) (xs ys : List Node) → Shapes xs ys → keeps b xs ys
+unfolding keeps
+keeps-shapes b xs ys h = λ k kb g. good-shapes xs ys k h g
+
+-- One node set to another of its shape.
+pub shapes-set : (xs : List Node) (i : ℕ) (n : Node) → ((x : Node) → get_elem? xs i ≡ some x
+    → (Node.leaf x ≡ Node.leaf n) × (Node.descendants x ≡ Node.descendants n) × (Node.span x ≡ Node.span n)) → Shapes xs (set xs i n)
+shapes-set [] i n h = tt
+shapes-set (x ∷ xs) zero n h = let e = h x refl in (e.0, e.1, e.2, shapes-refl xs)
+shapes-set (x ∷ xs) (suc i) n h = (refl, refl, refl, shapes-set xs i n (λ y e. h y e))
+
+-- A good mark at or below a kept bound is still good.
+pub keeps-apply : (b : ℕ) (o o' : List Node) (k : Mark) → keeps b o o' → Mark.count k ≤ b → good o k → good o' k
+unfolding keeps
+keeps-apply b o o' k h kb g = h k kb g
