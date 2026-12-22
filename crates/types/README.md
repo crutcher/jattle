@@ -35,7 +35,7 @@ nodes are normal, type identity (`===`) is handle equality.
 | [`Lib.antt`](specs/Lib.antt) | `same_list`, `same_node`, `find_from`, `find`, `intern`, `distinct`. |
 | [`Lib.antt`](specs/Lib.antt), declarations | `builtin`, `builtins_from`, `builtins`, `reaches`, `nominal_le`. |
 | [`Sets.antt`](specs/Sets.antt) | `Value`, `Values` (`inst d`, `tuple`); membership by node (`member_node`: `any_part`, `each`, `each_then`, `all_of`) and by handle (`member`, `mem`); `WellFormed` (a node's parts come before it); `valid`; `subtype`, set inclusion. |
-| [`Lemmas/Sets`](lemmas/Sets.antt) | `subtype-refl`, `subtype-trans`, `mem-at`, `bottom-sub`, `sub-any`, `subtype-nominal` (a declared type under another reaches it), `intern-wf`. |
+| [`Lemmas/Sets`](lemmas/Sets.antt) | `subtype-refl`, `subtype-trans`, `mem-at`, `bottom-sub`, `sub-any`, `subtype-nominal` (a declared type under another reaches it), `intern-wf`; with `DeclsOk` (declarations after their supertypes, as the generated table has them): `reaches-le`, `reaches-trans`, `reaches-bound` (a path from `a` needs at most `a + 1` steps), `nominal-trans`, and `nominal-subtype` (what reaches `b` is a subtype of it). So nominal subtyping is exactly set inclusion. |
 | [`Lemmas/Store`](lemmas/Store.antt) | The steps of `same_list` and `find_from`; `same_list-eq`, `same_node-eq` and their `refl`s; `find_from-none`; `at-snoc` and `distinct-snoc`. Other crates import them as `Rattle.types.specs.Lemmas.Store`. |
 
 ## How it is checked

@@ -16,4 +16,5 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.subtype-preorder` | `subtype`, set inclusion, is reflexive and transitive | proved: `subtype-trans` | |
 | `types.subtype-nominal` | a declared type that is a subtype of another reaches it through its supertypes | proved: `subtype-nominal` | `types.nominal_le` |
 | `types.intern-wf` | interning a node whose parts are stored keeps the store well formed | proved: `intern-wf` | `types.intern` |
+| `types.nominal-subtype` | with declarations after their supertypes, a declared type that reaches another is a subtype of it (so, with `types.subtype-nominal`, nominal subtyping is set inclusion) | proved: `nominal-subtype` | `types.nominal_le` |
 | `types.is_subtype` | `is_subtype` is sound and complete for `subtype` | open: #560 | `types.subtype-preorder` |
