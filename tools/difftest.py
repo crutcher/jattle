@@ -1248,20 +1248,34 @@ def gen_ms_program(c):
 
 
 # Concrete argument types for a call: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`. What each leaf
-# admits of them (the kinds and `Type{…}` none: a call with a type value dispatches by a rule of its
-# own in 1.14, `Type{Int} <: DataType` being false).
+# admits of them.
 CALL_LEAVES = [0, 1, 2, 3, 4]
 ADMITS = {0: [0], 1: [1], 2: [2], 3: [3], 4: [4], 5: [0, 1, 2, 3], 6: [0, 1, 3], 7: [0, 1], 8: [0, 1, 2, 3, 4], 10: [0, 1, 2, 3]}
+# Types passed as values (#655): the argument's type is `Core.TypeEgal{T}` (the driver's op 65), which
+# `Type{T}`, `DataType` (for these, all datatypes), `Any` and `Type` admit.
+TYPE_ARGS = [0, 1, 2, 3, 4, 6, 8, 11]
+
+
+def type_arg(c):
+    """A type value's argument type: a leaf, then `Core.TypeEgal{…}` of it."""
+    return [TYPE_ARGS[c.draw(len(TYPE_ARGS) - 1)], 65]
 
 
 def call_elem(c, t):
-    """A concrete argument type that `t` admits, when one can be read off it; else any."""
+    """An argument type, as bytes, that `t` admits when one can be read off it (a concrete type, or a
+    type value for `Type{T}`, `DataType` and now and then `Any`); else any."""
+    if t[0] == "leaf" and t[1] == 11:
+        return type_arg(c)
     if t[0] == "leaf" and t[1] in ADMITS:
+        if t[1] == 8 and c.draw(3) == 0:
+            return type_arg(c)
         xs = ADMITS[t[1]]
-        return xs[c.draw(len(xs) - 1)]
+        return [xs[c.draw(len(xs) - 1)]]
+    if t[0] == "type" and t[1][0] == "leaf" and t[1][1] in TYPE_ARGS:
+        return [t[1][1], 65]
     if t[0] == "union":
         return call_elem(c, t[1][c.draw(len(t[1]) - 1)])
-    return CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)]
+    return type_arg(c) if c.draw(4) == 0 else [CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)]]
 
 
 def no_bottom(t):
@@ -1290,7 +1304,8 @@ def sig_tree(c):
 def gen_dispatch_program(c):
     """A table of 1 to 4 signatures, later ones often a mutation of an earlier one (or the same, a
     redefinition), and a call (#640). The call's arguments are, most often, read off a signature, so
-    that it applies: an element's admitted concrete type, and up to 2 more for a `Vararg`."""
+    that it applies: an element's admitted concrete type, or a type value (`Core.TypeEgal{T}`, #655)
+    for `Type{T}`, `DataType` and now and then `Any`, and up to 2 more for a `Vararg`."""
     n = 1 + c.draw(3)
     sigs = []
     if c.draw(3) == 0:
@@ -1310,20 +1325,20 @@ def gen_dispatch_program(c):
             s = sig_tree(c)
         sigs.append(s)
     if len(sigs) >= 2 and sigs[0][0] == "tuple" and len(sigs[0][1]) == 2 and sigs[1] == ("tuple", list(reversed(sigs[0][1]))) and c.draw(1) == 0:
-        elems = [[0, 1][c.draw(1)], [0, 1][c.draw(1)]]
+        elems = [[[0, 1][c.draw(1)]], [[0, 1][c.draw(1)]]]
     elif c.draw(4) > 0:
         s = sigs[c.draw(len(sigs) - 1)]
         elems = [call_elem(c, e) for e in s[1]]
         if s[0] == "va":
             elems += [call_elem(c, s[2]) for _ in range(c.draw(2))]
     else:
-        elems = [CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)] for _ in range(c.draw(3))]
+        elems = [[CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)]] for _ in range(c.draw(3))]
     elems = elems[:4]  # the tuple op takes at most 4
     out = bytearray([n])
     for s in sigs:
         ms_emit(s, out)
     for e in elems:
-        out.append(e)
+        out += bytes(e)
     out.append(32 + len(elems))
     return int.from_bytes(bytes(out), "big")
 
