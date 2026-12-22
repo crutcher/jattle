@@ -4,7 +4,7 @@ Verne is Julia's core, written in Rattle and verified as it is built. Read [the 
 first: it says what each part claims, and what counts as done.
 
 The plan and the process live in GitHub issues. Start at the pinned entry issue,
-[#246](https://github.com/crutcher/jattle/issues/246): the epics that order all open work, how work
+[#246](https://github.com/crutcher/verne/issues/246): the epics that order all open work, how work
 lands, and how to pick up where the last session stopped (#39 holds the current state).
 [The meta-cycle](docs/META_CYCLE.md) maps what is done every time something happens, and what is done
 every so often (rechecks, tracker refreshes, parsimony scans, back-ports), with the evidence of each.

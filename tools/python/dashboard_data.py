@@ -5,7 +5,7 @@
 """
 import json, os, re, subprocess, sys
 
-REPO = "crutcher/jattle"
+REPO = "crutcher/verne"
 RATTLE = os.path.expanduser("~/git/rattle")
 out = sys.argv[1]
 
