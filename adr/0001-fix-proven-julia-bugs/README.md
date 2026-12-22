@@ -51,3 +51,4 @@ A case qualifies only when all of these hold:
 | [0003](0003-prime-after-suffixed-prime.md) | A `'` after a suffixed adjoint opens a character, swallowing the code after it (new in 1.14) | #370 |
 | [0004](0004-unsound-tuples-of-unions.md) | `<:` is unsound on tuples of unions | #540 |
 | [0005](0005-no-vararg-length-split.md) | `<:` doesn't split a `Vararg` on the left by length | #579 |
+| [0006](0006-kind-cover-over-tuples.md) | `<:` isn't transitive through `Type{T}`'s kind cover over tuples | #598 |
