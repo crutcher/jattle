@@ -724,13 +724,39 @@ callable-callee ci main f cl = absurd cl
 callable-callee ci base f cl = (refl, refl, refl)
 callable-callee ci core f cl = (refl, grind (cl), grind (cl))
 
+-- Where a call of the builtin named `n` on `vs` leaves the walk, at statement `count xs + 1`.
+abbrev pub called : List Item → Machine → List ℕ → List Value → Walked
+called xs m n vs = elim (bt.call_full n vs) [
+  | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (printed (bt.printed n vs) (Machine.process m)) m))
+  | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed n vs) (Machine.process m)) m)
+]
+
+-- A builtin's call by its name `n`, walked to `called`: `invoke_r`'s flow and state.
+pub invoke-sim : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (n : List ℕ) (vs : List Value)
+    (m : Machine) (s : rv.RState)
+    → Linear.items lin ≡ xs ++ (item t cs ∷ ys) → ordered lin ≡ true
+    → Agree m s → count xs < length (Frame.values (Machine.frame m))
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m n vs
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r n vs s).0 (rv.invoke_r n vs s).1
+invoke-sim lin lp xs ys t cs n vs m s is h agree room cw =
+  let mp = with_process (printed (bt.printed n vs) (Machine.process m)) m in
+  elim (bt.call_full n vs) as (λ o. bt.call_full n vs ≡ o
+      → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process (printed (bt.printed n vs) (rv.RState.process s)) s)) [
+    | ok v ↦ λ e2.
+        let m2 = put_value (count xs + 1) v mp in
+        let opis = temp-operand lin xs ys t cs is h in
+        let reads = temp-reads lin xs ys t cs mp v is h room in
+        let stable : Stable lin (l_temp t) (count xs + 2 - 1) m2 v = λ m3 kept.
+          let same-entry : get_or (Frame.values (Machine.frame m3)) (count xs + 1 - 1) none
+              ≡ get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none = grind (kept (count xs) (grind)) in
+          grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) m2 m3 same-entry) in
+        (1, m2, grind (cw, e2), stable, grind (agree), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
+    | thrown y ↦ λ e2. (1, mp, grind (cw, e2), grind (agree.0))
+  ] refl
+
 pub call-walks : (lin : Linear) (md : Module) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
     → Callable md f → Linear.items lin ≡ xs ++ (item t (l_call (l_global md f ∷ ops)) ∷ ys) → AllStable lin ops vs i m
-    → walk (renumber lin) 1 (count xs + 1) m
-      ≡ elim (bt.call_full f vs) [
-          | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (printed (bt.printed f vs) (Machine.process m)) m))
-          | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed f vs) (Machine.process m)) m)
-        ]
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m f vs
 call-walks lin md xs ys t f ops vs i m cl is st =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (global md f ∷ operands (tables lin).0 ops)) =
     grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global md f ∷ ops))) in
@@ -755,22 +781,8 @@ pub call-step : (lin : Linear) (lp : List (ℕ × ℕ)) (md : Module) (xs ys : L
     → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (Machine.frame m))
     → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r fname vs s).0 (rv.invoke_r fname vs s).1
 call-step lin lp md xs ys t fname ops vs m s cl is h st agree room =
-  let callst = l_call (l_global md fname ∷ ops) in
-  let mp = with_process (printed (bt.printed fname vs) (Machine.process m)) m in
-  let cw = call-walks lin md xs ys t fname ops vs (count xs + 1 - 1) m cl is st in
-  elim (bt.call_full fname vs) as (λ o. bt.call_full fname vs ≡ o
-      → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process (printed (bt.printed fname vs) (rv.RState.process s)) s)) [
-    | ok v ↦ λ e2.
-        let m2 = put_value (count xs + 1) v mp in
-        let opis = temp-operand lin xs ys t callst is h in
-        let reads = temp-reads lin xs ys t callst mp v is h room in
-        let stable : Stable lin (l_temp t) (count xs + 2 - 1) m2 v = λ m3 kept.
-          let same-entry : get_or (Frame.values (Machine.frame m3)) (count xs + 1 - 1) none
-              ≡ get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none = grind (kept (count xs) (grind)) in
-          grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) m2 m3 same-entry) in
-        (1, m2, grind (cw, e2), stable, grind (agree), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
-    | thrown y ↦ λ e2. (1, mp, grind (cw, e2), grind (agree.0))
-  ] refl
+  invoke-sim lin lp xs ys t (l_call (l_global md fname ∷ ops)) fname vs m s is h agree room
+    (call-walks lin md xs ys t fname ops vs (count xs + 1 - 1) m cl is st)
 
 -- A builtin's call without keywords: its arguments' code (`values-sim`), then the call statement
 -- (`call-walks`), does what `call_r` does: the builtin's value, or the first exception, with what it
@@ -823,13 +835,6 @@ vcall-sim n f c rc md fname args cl each b =
 
 -- ---- Calls of Main's globals (#656)
 
--- Where a call of the builtin named `n` on `vs` leaves the walk, at statement `count xs + 1`.
-abbrev pub called : List Item → Machine → List ℕ → List Value → Walked
-called xs m n vs = elim (bt.call_full n vs) [
-  | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (printed (bt.printed n vs) (Machine.process m)) m))
-  | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed n vs) (Machine.process m)) m)
-]
-
 -- A call whose callee is a statement's value `v` (1.14's `(%1)(args…)`, #667): when a builtin runs `v`,
 -- that builtin's call, by its name.
 pub call-walks-value : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine) (v : Value)
@@ -861,29 +866,6 @@ call-walks-other lin xs ys t op0 j0 ops m v oj rv0 z is =
   elim (fn_of v) as (λ q. fn_of v ≡ q → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown unsupported)) m) [
     | some d ↦ λ fv. grind (found, rv0, fv, z)
     | none ↦ λ fv. grind (found, rv0, fv, z)
-  ] refl
-
--- A builtin's call by its name `n`, walked to `called`: `invoke_r`'s flow and state.
-pub invoke-sim : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (n : List ℕ) (vs : List Value)
-    (m : Machine) (s : rv.RState)
-    → Linear.items lin ≡ xs ++ (item t cs ∷ ys) → ordered lin ≡ true
-    → Agree m s → count xs < length (Frame.values (Machine.frame m))
-    → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m n vs
-    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r n vs s).0 (rv.invoke_r n vs s).1
-invoke-sim lin lp xs ys t cs n vs m s is h agree room cw =
-  let mp = with_process (printed (bt.printed n vs) (Machine.process m)) m in
-  elim (bt.call_full n vs) as (λ o. bt.call_full n vs ≡ o
-      → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process (printed (bt.printed n vs) (rv.RState.process s)) s)) [
-    | ok v ↦ λ e2.
-        let m2 = put_value (count xs + 1) v mp in
-        let opis = temp-operand lin xs ys t cs is h in
-        let reads = temp-reads lin xs ys t cs mp v is h room in
-        let stable : Stable lin (l_temp t) (count xs + 2 - 1) m2 v = λ m3 kept.
-          let same-entry : get_or (Frame.values (Machine.frame m3)) (count xs + 1 - 1) none
-              ≡ get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none = grind (kept (count xs) (grind)) in
-          grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) m2 m3 same-entry) in
-        (1, m2, grind (cw, e2), stable, grind (agree), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
-    | thrown y ↦ λ e2. (1, mp, grind (cw, e2), grind (agree.0))
   ] refl
 
 -- The call statement of a value the callee's statement read, on operands that read their values:
