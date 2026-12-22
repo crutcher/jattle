@@ -1,0 +1,164 @@
+//! How Julia 1.14 prints a type (#561, `specs/Show.antt`): `show_type`, as `repr` writes it.
+
+use crate::{Decl, Node};
+use base::print::push_decimal;
+
+ghost { use Rattle.types.specs.Show as ss };
+ghost { from native.List use length, drop, take, get_or };
+
+/// A declaration's name as Julia prints it, `Core.` first for one not visible from Main
+/// (`ss.decl_shown`).
+fn decl_shown(ds: &[Decl], d: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.decl_shown ds.now d }
+{
+    let k = d as usize;
+    if k >= ds.len() {
+        return;
+    }
+    if (ds[k].flags / 16) % 2 == 1 {
+        out.extend_from_slice(b"Core.");
+    }
+    out.extend_from_slice(&ds[k].name);
+}
+
+/// Each shown in `g` steps, with `, ` between (`ss.join_from … 0`).
+fn join(g: usize, store: &[Node], ds: &[Decl], xs: &[u32], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.join_from (λ k. ss.show g store.now ds.now k) xs.now 0 }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if i > 0 {
+            out.extend_from_slice(b", ");
+        }
+        show(g, store, ds, xs[i], out);
+        i += 1;
+    }
+}
+
+/// How many of the last elements are `p` in a row (`ss.tail_from`).
+fn tail_len(xs: &[u32], p: u32) -> usize
+    ensures { result ≡ ss.tail_from xs.now p (length xs.now) }
+    ensures within { result ≤ length xs.now }
+{
+    let mut t: usize = 0;
+    let mut i = xs.len();
+    loop {
+        if i == 0 {
+            return t;
+        }
+        if xs[i - 1] != p {
+            return t;
+        }
+        t += 1;
+        i -= 1;
+    }
+}
+
+/// A tuple of fixed elements, its elements shown in `g` steps (`ss.show_node` of a `Tuple`).
+fn show_tuple(g: usize, store: &[Node], ds: &[Decl], xs: &[u32], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.show_node (λ k. ss.show g store.now ds.now k) (ss.is_any store.now) ds.now (types.Tuple xs.now) }
+{
+    let n = xs.len();
+    if n == 0 {
+        out.extend_from_slice(b"Tuple{}");
+        return;
+    }
+    let p = xs[n - 1];
+    let t = tail_len(xs, p);
+    if (3 < t) & (t == n) {
+        out.extend_from_slice(b"NTuple{");
+        push_decimal(out, n as u64);
+        out.extend_from_slice(b", ");
+        show(g, store, ds, p, out);
+        out.extend_from_slice(b"}");
+    } else if 3 < t {
+        out.extend_from_slice(b"Tuple{");
+        join(g, store, ds, xs.split_at(n - t).0, out);
+        out.extend_from_slice(b", Vararg{");
+        show(g, store, ds, p, out);
+        out.extend_from_slice(b", ");
+        push_decimal(out, t as u64);
+        out.extend_from_slice(b"}}");
+    } else {
+        out.extend_from_slice(b"Tuple{");
+        join(g, store, ds, xs, out);
+        out.extend_from_slice(b"}");
+    }
+}
+
+/// `Tuple{xs…, Vararg{r}}` (`ss.show_node` of a `Vararg`).
+fn show_vararg(g: usize, store: &[Node], ds: &[Decl], xs: &[u32], r: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.show_node (λ k. ss.show g store.now ds.now k) (ss.is_any store.now) ds.now (types.Vararg xs.now r) }
+{
+    let k = r as usize;
+    let any = if k < store.len() { is_any(&store[k]) } else { false };
+    if any {
+        if xs.len() == 0 {
+            out.extend_from_slice(b"Tuple");
+        } else {
+            out.extend_from_slice(b"Tuple{");
+            join(g, store, ds, xs, out);
+            out.extend_from_slice(b", Vararg}");
+        }
+    } else {
+        out.extend_from_slice(b"Tuple{");
+        join(g, store, ds, xs, out);
+        if xs.len() > 0 {
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(b"Vararg{");
+        show(g, store, ds, r, out);
+        out.extend_from_slice(b"}}");
+    }
+}
+
+/// Type `h` printed, in at most `f` steps down the store (`ss.show`).
+pub fn show(f: usize, store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.show f store.now ds.now h }
+{
+    if f == 0 {
+        return;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return;
+    }
+    let g = f - 1;
+    match &store[i] {
+        Node::Any => out.extend_from_slice(b"Any"),
+        Node::Bottom => out.extend_from_slice(b"Union{}"),
+        Node::Nominal(d) => decl_shown(ds, *d, out),
+        Node::Union(xs) => {
+            out.extend_from_slice(b"Union{");
+            join(g, store, ds, xs, out);
+            out.extend_from_slice(b"}");
+        }
+        Node::Tuple(xs) => show_tuple(g, store, ds, xs, out),
+        Node::Vararg(xs, r) => show_vararg(g, store, ds, xs, *r, out),
+        Node::TypeOf(t) => {
+            out.extend_from_slice(b"Type{");
+            show(g, store, ds, *t, out);
+            out.extend_from_slice(b"}");
+        }
+    }
+}
+
+/// `ss.is_any_node`.
+fn is_any(n: &Node) -> bool
+    ensures { result ≡ ss.is_any_node n.now }
+{
+    match n {
+        Node::Any => true,
+        _ => false,
+    }
+}
+
+/// Type `h` as Julia prints it (`ss.show_type`).
+pub fn show_type(store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.show_type store.now ds.now h }
+{
+    show(store.len(), store, ds, h, out);
+}
+
+#[cfg(test)]
+mod tests;

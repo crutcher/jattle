@@ -18,8 +18,10 @@ const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
 name(T) = string(nameof(T))
 sup(T) = supertype(T) === Any ? NO_SUPER : index(supertype(T))
-# Bit 0: abstract. Bit 1: primitive. Bit 2: mutable. Bit 3: isbits.
-flags(T) = Int(isabstracttype(T)) | Int(isprimitivetype(T)) << 1 | Int(ismutabletype(T)) << 2 | Int(isbitstype(T)) << 3
+# Bit 0: abstract. Bit 1: primitive. Bit 2: mutable. Bit 3: isbits. Bit 4: Julia prints it with
+# `Core.` first (it isn't visible from Main, as `Core.AnyType` isn't).
+flags(T) = Int(isabstracttype(T)) | Int(isprimitivetype(T)) << 1 | Int(ismutabletype(T)) << 2 | Int(isbitstype(T)) << 3 |
+    Int(startswith(repr(T), "Core.")) << 4
 size(T) = isprimitivetype(T) || T === Nothing ? sizeof(T) : 0
 
 for (i, T) in enumerate(TYPES)
