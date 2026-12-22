@@ -1,0 +1,110 @@
+-- Dominance means what SPEC.md says (#364): `avoiding code j` marks exactly the statements that a path
+-- from the entry reaches without passing `j`. This file has soundness: every mark is such a statement.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?, get_or, set, replicate, drop, length-set, length-replicate, get_or-set_same, get_or-set-ne,
+    get_or-replicate, get_or-eq_default, set_of_length-le
+from std.Bool use Bool, cond, true, false, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at, at_drop
+from Rattle.ir.specs use mark, spread, pass, passes, avoiding, follows, Reach, entry, step, Stmt, goto, gotoifnot, ret, unreachable,
+    call, atom, assign, newvar, isdefined
+
+-- A Boolean is one or the other.
+pub dec : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+dec true = inl refl
+dec false = inr refl
+
+-- The marks so far: one per statement, and each one's statement reached.
+abbrev pub Sound : List Stmt → ℕ → List Bool → Type 0
+Sound code j ms = (length ms ≡ length code) × ((i : ℕ) → get_or ms i false ≡ true → Reach code j (suc i))
+
+-- Marking a statement that is reached, or that isn't one, keeps the marks sound.
+pub sound-mark : (code : List Stmt) (j s : ℕ) (ms : List Bool) → Sound code j ms
+    → (1 ≤ s → s ≤ length code → (s ≡ j → ⊥) → Reach code j s) → Sound code j (mark j s ms)
+sound-mark code j s ms h reached =
+    elim (dec (eqb s j || eqb s 0)) [
+      inl skip ↦
+        let same : mark j s ms ≡ ms = grind (skip) in
+        subst (λ m. Sound code j m) (sym same) h
+    | inr go ↦
+        let set_it : mark j s ms ≡ set ms (s - 1) true = grind (go) in
+        let ne_j : s ≡ j → ⊥ = λ e. absurd (grind (go, e)) in
+        let pos : 1 ≤ s = grind (go) in
+        let len : length (set ms (s - 1) true) ≡ length code = length-set ms (s - 1) true ∙ h.0 in
+        let marks : (i : ℕ) → get_or (set ms (s - 1) true) i false ≡ true → Reach code j (suc i) = λ i m.
+          let which : (i ≡ s - 1) ⊎ (i ≡ s - 1 → ⊥) = elim (dec (eqb i (s - 1))) [ | inl e ↦ inl (grind (e)) | inr e ↦ inr (λ q. absurd (grind (e, q))) ] in
+          elim which [
+            inl at ↦
+              let inside : (s - 1 < length ms) ⊎ (length ms ≤ s - 1) = omega in
+              elim inside [
+                inl lt ↦
+                  let to : s ≡ suc i = omega (at, pos) in
+                  subst (λ q. Reach code j q) to (reached pos (omega (lt, h.0)) ne_j)
+              | inr ge ↦ h.1 i (sym (ap (λ l. get_or l i false) (set_of_length-le ms (s - 1) true ge)) ∙ m)
+              ]
+          | inr off ↦ h.1 i (sym (get_or-set-ne ms (s - 1) i true false (λ e. off (sym e))) ∙ m)
+          ] in
+        subst (λ m. Sound code j m) (sym set_it) (len, marks)
+    ]
+
+-- A reached statement's successors, marked, keep the marks sound.
+pub sound-spread : (code : List Stmt) (j p : ℕ) (st : Stmt) (ms : List Bool) → Sound code j ms
+    → Reach code j p → get_elem? code (p - 1) ≡ some st → Sound code j (spread j p st ms)
+sound-spread code j p (goto l) ms h r at =
+    sound-mark code j l ms h (λ pos le ne. step {q = l} p (goto l) r at (grind (refl)) pos le ne)
+sound-spread code j p (gotoifnot c l) ms h r at =
+    let first = sound-mark code j (p + 1) ms h (λ pos le ne. step {q = p + 1} p (gotoifnot c l) r at (grind (refl)) pos le ne) in
+    sound-mark code j l (mark j (p + 1) ms) first (λ pos le ne. step {q = l} p (gotoifnot c l) r at (grind (refl)) pos le ne)
+sound-spread code j p (ret x) ms h r at = h
+sound-spread code j p unreachable ms h r at = h
+sound-spread code j p (call os) ms h r at =
+    sound-mark code j (p + 1) ms h (λ pos le ne. step {q = p + 1} p (call os) r at (grind (refl)) pos le ne)
+sound-spread code j p (atom o) ms h r at =
+    sound-mark code j (p + 1) ms h (λ pos le ne. step {q = p + 1} p (atom o) r at (grind (refl)) pos le ne)
+sound-spread code j p (assign t x) ms h r at =
+    sound-mark code j (p + 1) ms h (λ pos le ne. step {q = p + 1} p (assign t x) r at (grind (refl)) pos le ne)
+sound-spread code j p (newvar n) ms h r at =
+    sound-mark code j (p + 1) ms h (λ pos le ne. step {q = p + 1} p (newvar n) r at (grind (refl)) pos le ne)
+sound-spread code j p (isdefined n) ms h r at =
+    sound-mark code j (p + 1) ms h (λ pos le ne. step {q = p + 1} p (isdefined n) r at (grind (refl)) pos le ne)
+
+-- A pass over the statements from `p` on keeps the marks sound.
+pub sound-pass : (code : List Stmt) (j : ℕ) (rest : List Stmt) (p : ℕ) (ms : List Bool) → 1 ≤ p
+    → drop (p - 1) code ≡ rest → Sound code j ms → Sound code j (pass j p rest ms)
+sound-pass code j [] p ms pos here h = h
+sound-pass code j (st ∷ rest) p ms pos here h =
+    let at : get_elem? code (p - 1) ≡ some st = sym (at_drop code (p - 1)) ∙ ap (λ l. get_elem? l 0) here in
+    let tail : drop (suc (p - 1)) code ≡ rest = ap (drop 1) (sym (drop_at code (p - 1) at) ∙ here) in
+    let next : drop ((p + 1) - 1) code ≡ rest = ap (λ n. drop n code) (let e : (p + 1) - 1 ≡ suc (p - 1) = omega (pos) in e) ∙ tail in
+    let kept : Sound code j (cond (get_or ms (p - 1) false) (spread j p st ms) ms) =
+      elim (dec (get_or ms (p - 1) false)) [
+        inl m ↦
+          let r : Reach code j p = subst (λ q. Reach code j q) (let e : suc (p - 1) ≡ p = omega (pos) in e) (h.1 (p - 1) m) in
+          subst (λ x. Sound code j (cond x (spread j p st ms) ms)) (sym m) (sound-spread code j p st ms h r at)
+      | inr m ↦ subst (λ x. Sound code j (cond x (spread j p st ms) ms)) (sym m) h
+      ] in
+    sound-pass code j rest (p + 1) (cond (get_or ms (p - 1) false) (spread j p st ms) ms) omega next kept
+
+pub sound-passes : (code : List Stmt) (j k : ℕ) (ms : List Bool) → Sound code j ms → Sound code j (passes j k code ms)
+sound-passes code j zero ms h = h
+sound-passes code j (suc k) ms h = sound-passes code j k (pass j 1 code ms) (sound-pass code j code 1 ms omega refl h)
+
+pub sound-start : (code : List Stmt) (j : ℕ) → Sound code j (mark j 1 (replicate (length code) false))
+sound-start code j =
+    let n = length code in
+    let empty : Sound code j (replicate n false) =
+      (length-replicate n false,
+       λ i m. absurd (elim (dec (ltb i n)) [
+         | inl lt ↦ grind (m, get_or-replicate false false {i = i} n (grind (lt)))
+         | inr ge ↦ grind (m, get_or-eq_default (replicate n false) false {n = i} (grind (ge, length-replicate n false)))
+       ])) in
+    sound-mark code j 1 (replicate n false) empty (λ pos le ne. entry {q = 1} refl le ne)
+
+-- Every mark of `avoiding` is a statement that a path reaches without passing `j`.
+pub avoiding-sound : (code : List Stmt) (j i : ℕ) → get_or (avoiding code j) i false ≡ true → Reach code j (suc i)
+avoiding-sound code j i marked =
+    (sound-passes code j (length code) (mark j 1 (replicate (length code) false)) (sound-start code j)).1 i marked
