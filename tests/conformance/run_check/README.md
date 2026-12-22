@@ -8,8 +8,8 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
 - **Which crate:** [`cli`](../../../crates/cli), and through it the lexer, parser, `ast`, `lower` (each
   statement lowered, #335) and `eval`.
 - **Which claims:** a program's printed output, byte for byte, lowering's warnings as Julia's console
-  logger renders them (`cli::render_logs`, the file named `FILE`: Julia names it by its absolute path,
-  #487), and how it ends: `ok`, or Julia's whole
+  logger renders them (`cli::render_logs`, the file named `FILE`; the binary names it by its absolute path, as Julia
+  does, #487, and `tools/binary_check.py` checks that), and how it ends: `ok`, or Julia's whole
   first `ERROR:` line after `ERROR: LoadError: ` (#367), such as `MethodError: no method matching
   +(::Nothing, ::Int64)`, against `cli::report`'s text, which `jattle` prints.
 - **On what data:** hand-written programs over M4's and M5's subsets. They cover:

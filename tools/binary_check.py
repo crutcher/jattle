@@ -23,11 +23,18 @@ RUN = ROOT / "tests" / "conformance" / "run"
 SYNTAX = ROOT / "tests" / "conformance" / "syntax_errors"
 
 
-def run(source, work):
-    """`jattle FILE` on a copy of `source` named FILE: its stdout, stderr and status."""
+def run(source, work, given="FILE"):
+    """`jattle FILE` on a copy of `source` named FILE, with the path given as `given`: its stdout,
+    stderr and status."""
     (work / "FILE").write_bytes(source.read_bytes())
-    done = subprocess.run([str(BINARY), "FILE"], cwd=work, capture_output=True)
+    done = subprocess.run([str(BINARY), given], cwd=work, capture_output=True)
     return done.stdout, done.stderr, done.returncode
+
+
+def named(expected, work):
+    """An expectation, which writes the file as FILE, with the path jattle must name it by: its
+    absolute path, as Julia's `abspath` gives it (#487)."""
+    return expected.replace(b"FILE", str(work.resolve() / "FILE").encode())
 
 
 def expected_run(out_file):
@@ -52,11 +59,14 @@ def main():
     bad, checked = [], 0
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
-        for source in sorted(SYNTAX.glob("*.jl")):
-            out, err, code = run(source, work)
-            checked += 1
-            if err != source.with_suffix(".err").read_bytes() or code != 1:
-                bad.append(f"{source.relative_to(ROOT)}: stderr or status differs (status {code})")
+        (work / "sub").mkdir()
+        for n, source in enumerate(sorted(SYNTAX.glob("*.jl"))):
+            # The first program also through a path that normalizes to FILE's (#487).
+            for given in ["FILE"] + (["./sub/..//FILE"] if n == 0 else []):
+                out, err, code = run(source, work, given)
+                checked += 1
+                if err != named(source.with_suffix(".err").read_bytes(), work) or code != 1:
+                    bad.append(f"{source.relative_to(ROOT)} (as {given}): stderr or status differs (status {code})")
         for source in sorted(RUN.glob("*.jl")):
             rel = str(source.relative_to(ROOT))
             if rel in known or source.name in known:
@@ -64,7 +74,7 @@ def main():
             status, warnings, output = expected_run(source.with_suffix(".out"))
             out, err, code = run(source, work)
             checked += 1
-            want_err_start = b"".join(w + b"\n" for w in warnings)
+            want_err_start = b"".join(named(w, work) + b"\n" for w in warnings)
             if status != b"ok":
                 want_err_start += b"ERROR: LoadError: " + status + b"\n"
             problems = []

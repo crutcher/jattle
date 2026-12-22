@@ -1,12 +1,14 @@
 //! `jattle FILE`: runs a Julia file (#291), as `julia FILE` does. Everything it does is
 //! `cli::session::session`'s, a proved pseudo-main with no IO (#313): its effects are the bytes for
-//! stdout and stderr and the exit status. This wrapper only reads the arguments and the one file that
-//! `cli::session::wanted_file` names, and performs the effects in order. It is proved never to panic.
+//! stdout and stderr and the exit status. This wrapper only reads the arguments, the working directory, and
+//! the one file that `cli::session::wanted_file` names, and performs the effects in order. It is proved never to panic.
 
 use cli::session::{session, wanted_file, Effect};
 use std::env;
+use std::ffi::RefOsStr;
 use std::fs;
 use std::io;
+use std::path::RefPath;
 use std::thread;
 
 /// Writes all of `bytes` to `file`. False if a write fails, or takes nothing.
@@ -34,20 +36,22 @@ fn main() -> u8 {
     while let Some(argument) = arguments.next_bytes() {
         args.push(argument.to_vec());
     }
-    // The one file the session asks for, if it can be read.
-    let read: Option<Vec<u8>> = match wanted_file(&args) {
+    // The working directory, which Julia resolves the file's path against (#487).
+    let cwd: Option<Vec<u8>> = match env::current_dir() {
+        Ok(dir) => Some(dir.as_path().as_os_str().as_bytes().to_vec()),
+        Err(_) => None,
+    };
+    // The one file the session asks for, by its resolved path, if it can be read.
+    let read: Option<Vec<u8>> = match wanted_file(&args, &cwd) {
         None => None,
-        Some(path) => match String::from_utf8(path) {
-            Ok(path) => match fs::read(path) {
-                Ok(src) => Some(src),
-                Err(_) => None,
-            },
+        Some(path) => match fs::read(RefPath::new(RefOsStr::from_bytes(&path))) {
+            Ok(src) => Some(src),
             Err(_) => None,
         },
     };
     // The interpreter recurses along a node's arguments, and a file's top level is one node: its own
     // thread's stack of 1 GiB (reserved, not used until needed) runs millions of statements (#310).
-    let (effects, _) = thread::join_with_stack(1 << 30, || session(&args, &read), || ());
+    let (effects, _) = thread::join_with_stack(1 << 30, || session(&args, &cwd, &read), || ());
     for effect in effects {
         match effect {
             Effect::Write(file, bytes) => {

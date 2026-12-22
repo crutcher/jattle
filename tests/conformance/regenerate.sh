@@ -37,14 +37,14 @@ for source in run/*.jl; do
     status=$(sed -n 's/^ERROR: \(LoadError: \)\{0,1\}//p' "$err" | head -1)
   fi
   # Lowering's warnings, as Julia's console logger renders them (#367), the file's path as FILE (jattle
-  # names it by the path given, Julia by its absolute one, #487): between the status and the output.
+  # and Julia name it by its absolute path, #487): between the status and the output.
   warnings=$(sed -n -e '/^┌ Warning: /p' -e 's/^└ @ .*:\([0-9]*\)$/└ @ FILE:\1/p' "$err")
   { echo "$status"; [ -z "$warnings" ] || echo "$warnings"; cat "$out"; } > "${source%.jl}.out"
   rm -f "$out" "$err"
 done
 
 # Programs that end in a syntax error (#533): all that `julia FILE` writes to stderr, its absolute path
-# written FILE (jattle names the file by the path given, #487).
+# written FILE (`tools/binary_check.py` puts the absolute path back, #487).
 for source in syntax_errors/*.jl; do
   # Julia writes the path in full, and in a stack frame with `~` for the home directory.
   julia --startup-file=no "$source" 2>&1 > /dev/null | sed -e "s#$PWD/$source#FILE#g" -e "s#${PWD/#$HOME/\~}/$source#FILE#g" \
