@@ -55,3 +55,4 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.flags-julia` | `isconcretetype`, `isdispatchtuple` and `isbits` are Julia 1.14's on Stage A's types | checked: `flags_as_julia`, and `difftest types` op `flags` | `types.flags` |
 | `types.layout` | `layout::layout_of` is `specs/Layout.antt`'s `layout_of` | proved: `layout_of` | `types.flags` |
 | `types.layout-julia` | `layout_of` gives Julia 1.14's size, alignment, pointers and field offsets on Stage A's concrete types | checked: `layouts_as_julia`, and `difftest types` op `layout` | `types.layout` |
+| `types.layout-laws` | a tuple's layout lays its fields out in order from 0, each at a multiple of its alignment, none overlapping the next, the last within the size; the size is a multiple of the alignment, which is at least 1 | proved: `layout_of-laws` | `types.layout` |

@@ -1,0 +1,198 @@
+-- Layouts' laws (#601): a tuple's fields are laid out in order, each at a multiple of its alignment and
+-- no sooner than the one before it ends, so none overlap; the last ends within the size; and the size
+-- is a multiple of the alignment, which is at least 1.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, take, drop, lengths
+from native.Nat use lt-div-mul-add, mul-mod_left
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs.Flags use isconcretetype
+from Rattle.types.specs.Order use decl_isbits
+from Rattle.types.specs.Lemmas.Decision use some-lt
+from Rattle.types.specs.Layout use Lay, align_up, bigger, ptr_field, field, place, layout_node, layout, layout_of, cap
+from Rattle.types.specs.Lemmas.Atoms use dec, and-l, and-r
+
+-- ---- Rounding up
+
+pub align_up-ge : (x a : ℕ) → 1 ≤ a → x ≤ align_up x a
+align_up-ge x a pos = grind (lt-div-mul-add {a = x + a - 1} {b = a} (grind (pos)), pos)
+
+pub align_up-mod : (x a : ℕ) → align_up x a % a ≡ 0
+align_up-mod x a = mul-mod_left ((x + a - 1) / a) a
+
+-- From `e` on, each field at its offset: no sooner than `e` and the previous field's end, and at a
+-- multiple of its alignment.
+abbrev pub lays : ℕ → List ℕ → List Lay → Bool
+lays e [] [] = true
+lays e [] (f ∷ fs) = false
+lays e (o ∷ os) [] = false
+lays e (o ∷ os) (f ∷ fs) = leb e o && eqb (o % Lay.align f) 0 && lays (o + Lay.size f) os fs
+
+-- Where the last field ends.
+abbrev pub lay_end : ℕ → List ℕ → List Lay → ℕ
+lay_end e [] fs = e
+lay_end e (o ∷ os) [] = e
+lay_end e (o ∷ os) (f ∷ fs) = lay_end (o + Lay.size f) os fs
+
+-- The fields of the elements, by `field`.
+abbrev pub Fields : (ℕ → Option Lay) → List Node → List Decl → List ℕ → List Lay → Type 0
+Fields l store ds [] [] = Unit {0}
+Fields l store ds [] (f ∷ fs) = ⊥
+Fields l store ds (x ∷ xs) [] = ⊥
+Fields l store ds (x ∷ xs) (f ∷ fs) = (field l store ds x ≡ some f) × Fields l store ds xs fs
+
+-- ---- Fields laid out in order
+
+-- The layouts `l` gives are aligned to at least 1.
+abbrev pub Aligned : (ℕ → Option Lay) → Type 0
+Aligned l = (k : ℕ) (y : Lay) → l k ≡ some y → 1 ≤ Lay.align y
+
+-- What a placed layout keeps.
+abbrev pub Laid : ℕ → List ℕ → List Lay → Lay → Type 0
+Laid off os fs r = (take (length os) (Lay.offs r) ≡ os) × (lays off (drop (length os) (Lay.offs r)) fs ≡ true)
+    × (lay_end off (drop (length os) (Lay.offs r)) fs ≤ Lay.size r) × (Lay.size r % Lay.align r ≡ 0) × (1 ≤ Lay.align r)
+
+pub dec_opt_lay : (o : Option Lay) → ((y : Lay) × (o ≡ some y)) ⊎ (o ≡ none)
+dec_opt_lay (some y) = inl (y, refl)
+dec_opt_lay none = inr refl
+
+pub some-inj : (y z : Lay) → some y ≡ some z → y ≡ z
+some-inj y z e = ap (λ o. elim o [ | some w ↦ w | none ↦ y ]) e
+
+-- A field is aligned to at least 1, when the layouts it may take are.
+pub field-aligned : (l : ℕ → Option Lay) (store : List Node) (ds : List Decl) → Aligned l → (x : ℕ) (f : Lay)
+    → field l store ds x ≡ some f → 1 ≤ Lay.align f
+field-aligned l store ds al x f h =
+    elim (dec (isconcretetype store ds x)) [
+      inl c ↦
+        elim (dec_opt_lay (l x)) [
+          inl s ↦
+            let e : some s.0 ≡ some f = sym (grind (c, s.1)) ∙ h in
+            subst (λ y. 1 ≤ Lay.align y) (some-inj s.0 f e) (al x s.0 s.1)
+        | inr nn ↦
+            let e : some ptr_field ≡ some f = sym (grind (c, nn)) ∙ h in
+            subst (λ y. 1 ≤ Lay.align y) (some-inj ptr_field f e) (grind)
+        ]
+    | inr nc ↦ absurd (grind (h, nc))
+    ]
+
+-- A take of `os ++ [a]` from a list splits it at `os`.
+pub split-snoc : (os : List ℕ) (a : ℕ) (l : List ℕ) → take (suc (length os)) l ≡ os ++ (a ∷ [])
+    → (take (length os) l ≡ os) × (drop (length os) l ≡ a ∷ drop (suc (length os)) l)
+split-snoc [] a [] e = absurd (grind (e))
+split-snoc [] a (y ∷ l) e = (refl, grind (e))
+split-snoc (o ∷ os) a [] e = absurd (grind (e))
+split-snoc (o ∷ os) a (y ∷ l) e =
+    let r = split-snoc os a l (grind (e)) in
+    (grind (e, r.0), grind (r.1))
+
+pub take-all : (os : List ℕ) → take (length os) os ≡ os
+take-all [] = refl
+take-all (o ∷ os) = grind (take-all os)
+
+pub drop-all : (os : List ℕ) → drop (length os) os ≡ []
+drop-all [] = refl
+drop-all (o ∷ os) = grind (drop-all os)
+
+-- What `place` gives, it lays out in order.
+pub place-laid : (l : ℕ → Option Lay) (store : List Node) (ds : List Decl) → Aligned l → (off al np : ℕ) (os xs : List ℕ) (r : Lay)
+    → 1 ≤ al → place l store ds off al np os xs ≡ some r → (fs : List Lay) × Fields l store ds xs fs × Laid off os fs r
+place-laid l store ds ok off al np os [] r pos h =
+    elim (dec (ltb (align_up off al) cap)) [
+      inl c ↦
+        let e : record { size = align_up off al; align = al; ptrs = np; offs = os } ≡ r = some-inj (record { size = align_up off al; align = al; ptrs = np; offs = os }) r (sym (grind (c)) ∙ h) in
+        ([], tt, subst (λ q. Laid off os [] q) e
+          (grind (take-all os), grind (drop-all os), grind (align_up-ge off al pos, drop-all os), align_up-mod off al, pos))
+    | inr nc ↦ absurd (grind (h, nc))
+    ]
+place-laid l store ds ok off al np os (x ∷ xs) r pos h =
+    elim (dec_opt_lay (field l store ds x)) [
+      inl s ↦
+        let f = s.0 in
+        let A = align_up off (Lay.align f) in
+        let fa : 1 ≤ Lay.align f = field-aligned l store ds ok x f s.1 in
+        elim (dec (ltb (A + Lay.size f) cap && ltb (np + Lay.ptrs f) cap)) [
+          inl c ↦
+            let P = place l store ds (A + Lay.size f) (bigger al (Lay.align f)) (np + Lay.ptrs f) (os ++ (A ∷ [])) xs in
+            let h1 : cond (ltb (A + Lay.size f) cap && ltb (np + Lay.ptrs f) cap) P none ≡ some r =
+              sym (ap (λ o. elim o [ | some g ↦ cond (ltb (align_up off (Lay.align g) + Lay.size g) cap && ltb (np + Lay.ptrs g) cap)
+                  (place l store ds (align_up off (Lay.align g) + Lay.size g) (bigger al (Lay.align g)) (np + Lay.ptrs g) (os ++ (align_up off (Lay.align g) ∷ [])) xs) none
+                | none ↦ none ]) s.1) ∙ h in
+            let h' : P ≡ some r = sym (ap (λ b. cond b P none) c) ∙ h1 in
+            let ih = place-laid l store ds ok (A + Lay.size f) (bigger al (Lay.align f)) (np + Lay.ptrs f) (os ++ (A ∷ [])) xs r (grind (pos)) h' in
+            let len : length (os ++ (A ∷ [])) ≡ suc (length os) = grind (lengths) in
+            let sp = split-snoc os A (Lay.offs r) (ap (λ n. take n (Lay.offs r)) (sym len) ∙ ih.2.0) in
+            let rest : drop (length (os ++ (A ∷ []))) (Lay.offs r) ≡ drop (suc (length os)) (Lay.offs r) = ap (λ n. drop n (Lay.offs r)) len in
+            (f ∷ ih.0, (s.1, ih.1),
+              (sp.0,
+               grind (sp.1, rest, ih.2.1, align_up-ge off (Lay.align f) fa, align_up-mod off (Lay.align f)),
+               grind (sp.1, rest, ih.2.2),
+               ih.2.3, ih.2.4))
+        | inr nc ↦ absurd (grind (h, s.1, nc))
+        ]
+    | inr nn ↦ absurd (grind (h, nn))
+    ]
+
+pub dec_opt_node : (o : Option Node) → ((n : Node) × (o ≡ some n)) ⊎ (o ≡ none)
+dec_opt_node (some n) = inl (n, refl)
+dec_opt_node none = inr refl
+
+pub dec_opt_decl : (o : Option Decl) → ((d : Decl) × (o ≡ some d)) ⊎ (o ≡ none)
+dec_opt_decl (some d) = inl (d, refl)
+dec_opt_decl none = inr refl
+
+pub node-aligned : (f : ℕ) (store : List Node) (ds : List Decl) (n : Node) (y : Lay)
+    → layout_node (λ j. layout f store ds j) store ds n ≡ some y → Aligned (λ j. layout f store ds j) → 1 ≤ Lay.align y
+node-aligned f store ds (Tuple xs) y h ok = (place-laid (λ j. layout f store ds j) store ds ok 0 1 0 [] xs y (grind) h).2.4
+node-aligned f store ds (Nominal d) y h ok =
+    elim (dec (decl_isbits ds d)) [
+      inl b ↦
+        elim (dec_opt_decl (get_elem? ds d)) [
+          inl s ↦
+            let Y : Lay = record { size = Decl.size s.0; align = cond (eqb (Decl.size s.0) 0) 1 (Decl.size s.0); ptrs = 0; offs = [] } in
+            let e = some-inj Y y (sym (grind (b, s.1)) ∙ h) in
+            subst (λ q. 1 ≤ Lay.align q) e (grind)
+        | inr nn ↦ absurd (grind (h, b, nn))
+        ]
+    | inr nb ↦ absurd (grind (h, nb))
+    ]
+node-aligned f store ds Any y h ok = absurd (grind (h))
+node-aligned f store ds Bottom y h ok = absurd (grind (h))
+node-aligned f store ds (Union xs) y h ok = absurd (grind (h))
+node-aligned f store ds (Vararg xs r) y h ok = absurd (grind (h))
+node-aligned f store ds (TypeOf t) y h ok = absurd (grind (h))
+
+-- Every layout is aligned to at least 1.
+pub layout-aligned : (f : ℕ) (store : List Node) (ds : List Decl) → Aligned (λ k. layout f store ds k)
+layout-aligned zero store ds k y h = absurd (grind (h))
+layout-aligned (suc f) store ds k y h =
+    elim (dec_opt_node (get_elem? store k)) [
+      inl s ↦
+        let h' : layout_node (λ j. layout f store ds j) store ds s.0 ≡ some y =
+          sym (ap (λ o. elim o [ | some n ↦ layout_node (λ j. layout f store ds j) store ds n | none ↦ none ]) s.1) ∙ h in
+        node-aligned f store ds s.0 y h' (layout-aligned f store ds)
+    | inr nn ↦ absurd (grind (h, nn))
+    ]
+
+-- ---- The laws
+
+-- A tuple's layout lays its fields out in order from 0, each at a multiple of its alignment and none
+-- overlapping the next; the last ends within the size; the size is a multiple of the alignment, which is
+-- at least 1.
+pub layout_of-laws : (store : List Node) (ds : List Decl) (h : ℕ) (xs : List ℕ) → get_elem? store h ≡ some (Tuple xs)
+    → (r : Lay) → layout_of store ds h ≡ some r
+    → (fs : List Lay) × Fields (λ k. layout (length store - 1) store ds k) store ds xs fs × (lays 0 (Lay.offs r) fs ≡ true)
+      × (lay_end 0 (Lay.offs r) fs ≤ Lay.size r) × (Lay.size r % Lay.align r ≡ 0) × (1 ≤ Lay.align r)
+layout_of-laws store ds h xs at r e =
+    let fl : length store ≡ suc (length store - 1) = omega (some-lt store h (Tuple xs) at) in
+    let l : ℕ → Option Lay = λ k. layout (length store - 1) store ds k in
+    let h' : place l store ds 0 1 0 [] xs ≡ some r =
+      sym (ap (λ o. elim o [ | some n ↦ layout_node l store ds n | none ↦ none ]) at)
+        ∙ sym (ap (λ g. layout g store ds h) fl) ∙ e in
+    let p = place-laid l store ds (layout-aligned (length store - 1) store ds) 0 1 0 [] xs r (grind) h' in
+    (p.0, p.1, p.2.1, p.2.2, p.2.3, p.2.4)
