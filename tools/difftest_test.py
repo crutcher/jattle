@@ -3,8 +3,12 @@
     python3 -m unittest discover -s tools -p '*_test.py'
 """
 
+import os
 import random
 import re
+import stat
+import tempfile
+import time
 import unittest
 
 import difftest
@@ -121,6 +125,34 @@ class TablesTest(unittest.TestCase):
         body = gen[gen.index("def gen_nat"):gen.index("def gen_word")]
         self.assertIn(f"average = {const('LONG_AVERAGE_LIMBS')} if c.draw({const('LONG_ONE_IN') - 1}) == {const('LONG_ONE_IN') - 1} else {const('AVERAGE_LIMBS')}", body)
         self.assertIn(f"while k < {const('MAX_LIMBS')} and more(c, average)", body)
+
+
+
+class TimeLimitTest(unittest.TestCase):
+    """A slow case is answered as too slow, and the rest of its chunk still answered (#622)."""
+
+    def test_a_slow_case_is_set_apart(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "driver")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nwhile read -r op x; do\n"
+                        "  if [ \"$op\" = slow ]; then sleep 30; fi\n  echo \"$op $x\"\ndone\n")
+            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+            difftest.CRATES["fake"] = {"binary": fake}
+            saved = difftest.CHUNK_PATIENCE[0], difftest.CASE_PATIENCE[0], difftest.CHUNK
+            difftest.CHUNK_PATIENCE[0], difftest.CASE_PATIENCE[0], difftest.CHUNK = 2.0, 1.0, 3
+            try:
+                lines = ["a 1", "b 2", "slow 3", "c 4", "d 5"]
+                start = time.monotonic()
+                got = difftest.run_driver("fake", lines)
+                self.assertEqual(got, ["a 1", "b 2", difftest.TOO_SLOW, "c 4", "d 5"])
+                self.assertLess(time.monotonic() - start, 20)
+                self.assertTrue(difftest.slow((difftest.TOO_SLOW, "x")))
+                self.assertFalse(difftest.slow(("1", "2")))
+                self.assertFalse(difftest.slow(None))
+            finally:
+                difftest.CHUNK_PATIENCE[0], difftest.CASE_PATIENCE[0], difftest.CHUNK = saved
+                del difftest.CRATES["fake"]
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ and through Julia, and the results must agree.
     tools/difftest.py nat --only mul            only some operations
     tools/difftest.py nat --replay '3 1 0 2'    one case, from its stream of choices
     tools/difftest.py nat --save                keep each shrunk failure as a regression
+    tools/difftest.py types --case-timeout 5    report a case the driver takes over 5 s on as too slow
 
 Each crate has a driver (a Rattle binary that reads `op a b ...` lines with operands in hex), and an
 operation table for Julia, `tools/difftest/CRATE.jl`. The regressions in tests/difftest/CRATE/regressions.txt
@@ -1325,11 +1326,40 @@ def show_stream(stream):
 # ---- Running
 
 def run_driver(crate, lines):
+    """The driver's answers, CHUNK cases to a process. A chunk that takes longer than CHUNK_PATIENCE is
+    rerun case by case, each given CASE_PATIENCE, and a case that still doesn't finish is answered
+    TOO_SLOW (#622): one slow case costs a minute or so, and can't stall the run."""
     binary = ROOT / CRATES[crate]["binary"]
-    done = subprocess.run([str(binary)], input="\n".join(lines) + "\n", capture_output=True, text=True)
-    if done.returncode != 0:
-        sys.exit(f"error: the driver exited with {done.returncode}: {done.stderr[-2000:]}")
-    return done.stdout.splitlines()
+
+    def run(chunk, limit):
+        try:
+            done = subprocess.run([str(binary)], input="\n".join(chunk) + "\n", capture_output=True, text=True,
+                                  timeout=limit)
+        except subprocess.TimeoutExpired:
+            return None
+        if done.returncode != 0:
+            sys.exit(f"error: the driver exited with {done.returncode}: {done.stderr[-2000:]}")
+        return done.stdout.splitlines()
+
+    out = []
+    for at in range(0, len(lines), CHUNK):
+        chunk = lines[at:at + CHUNK]
+        got = run(chunk, CHUNK_PATIENCE[0])
+        if got is None:
+            got = []
+            for text in chunk:
+                one = run([text], CASE_PATIENCE[0])
+                got += [TOO_SLOW] if one is None else one
+        out += got
+    return out
+
+
+# The answer for a case the driver didn't finish in time, and the limits in seconds (lists, so that
+# --timeout and --case-timeout can set them).
+TOO_SLOW = "(too slow)"
+CHUNK = 200
+CHUNK_PATIENCE = [60.0]
+CASE_PATIENCE = [10.0]
 
 
 ORACLES = {}
@@ -1401,6 +1431,11 @@ def compare(crate, cases):
     return [None if g == w or g == "refused" else (g, w) for g, w in zip(got, want)]
 
 
+def slow(verdict):
+    """Whether a verdict is the driver's running out of time, not a different answer."""
+    return verdict is not None and verdict[0] == TOO_SLOW
+
+
 # How many answers were `refused`, for the summary.
 REFUSED = [0]
 
@@ -1454,7 +1489,12 @@ def main():
     ap.add_argument("--replay", help="run one case from its stream of choices, in hex")
     ap.add_argument("--save", action="store_true", help="keep shrunk failures as regressions")
     ap.add_argument("--no-build", action="store_true", help="use the driver as it was last built")
+    ap.add_argument("--timeout", type=float, default=CHUNK_PATIENCE[0],
+                    help=f"seconds for the driver on {CHUNK} cases, before they are rerun one by one")
+    ap.add_argument("--case-timeout", type=float, default=CASE_PATIENCE[0],
+                    help="seconds for the driver on one case, past which it is reported too slow")
     args = ap.parse_args()
+    CHUNK_PATIENCE[0], CASE_PATIENCE[0] = args.timeout, args.case_timeout
     spec = CRATES[args.crate]
     ops = args.only or sorted(spec["ops"])
 
@@ -1469,7 +1509,8 @@ def main():
         return case, c.made
 
     def fails(cases):
-        return [v is not None for v in compare(args.crate, cases)]
+        # Shrinking a difference keeps to differences: a candidate that is merely slow isn't one.
+        return [v is not None and not slow(v) for v in compare(args.crate, cases)]
 
     if args.replay is not None:
         case, used = make([int(w, 16) for w in args.replay.split()])
@@ -1496,12 +1537,22 @@ def main():
         new.append((make_case(spec, ops, c), c.made))
 
     verdicts = compare(args.crate, old + [case for case, _ in new])
-    bad_old = [(case, v) for case, v in zip(old, verdicts[:len(old)]) if v]
-    bad_new = [(stream, v) for (_, stream), v in zip(new, verdicts[len(old):]) if v]
+    slow_cases = [(case, None) for case, v in zip(old, verdicts[:len(old)]) if slow(v)]
+    slow_cases += [(case, stream) for (case, stream), v in zip(new, verdicts[len(old):]) if slow(v)]
+    bad_old = [(case, v) for case, v in zip(old, verdicts[:len(old)]) if v and not slow(v)]
+    bad_new = [(stream, v) for (_, stream), v in zip(new, verdicts[len(old):]) if v and not slow(v)]
     total = len(old) + len(new)
     print(f"{args.crate}: {len(old)} regressions and {len(new)} generated cases (seed {args.seed}): "
-          f"{total - len(bad_old) - len(bad_new)} agree, {len(bad_old) + len(bad_new)} differ"
+          f"{total - len(bad_old) - len(bad_new) - len(slow_cases)} agree, {len(bad_old) + len(bad_new)} differ"
+          + (f", {len(slow_cases)} too slow (over {args.case_timeout:g} s)" if slow_cases else "")
           + (f" ({REFUSED[0]} of those agreeing refused)" if REFUSED[0] else ""))
+    # A slow case is reported as it is: shrinking it would run many more slow candidates (#622).
+    for case, stream in slow_cases[:5]:
+        print(f"  too slow: {line(*case)}" + (f"\n    stream: {show_stream(stream)}" if stream else ""))
+        if args.save and stream:
+            regressions.parent.mkdir(parents=True, exist_ok=True)
+            with regressions.open("a") as f:
+                f.write(f"{line(*case)}  # seed {args.seed}, too slow\n")
     for case, (g, w) in bad_old[:5]:
         print(f"  regression {line(*case)}\n    driver: {g}\n    julia:  {w}")
     seen = set()
@@ -1518,7 +1569,7 @@ def main():
             regressions.parent.mkdir(parents=True, exist_ok=True)
             with regressions.open("a") as f:
                 f.write(f"{text}  # seed {args.seed}\n")
-    return 1 if bad_old or bad_new else 0
+    return 1 if bad_old or bad_new or slow_cases else 0
 
 
 if __name__ == "__main__":
