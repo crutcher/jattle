@@ -43,6 +43,8 @@ belongs to.
 - **A plant that takes a fact out of `grind`'s list plants nothing:** `grind` also reads the local
   context, so a hypothesis still in scope still proves the goal. Plant by changing the statement: drop
   the hypothesis from the signature, or change the conclusion (#559's `intern-wf`).
+- **`&&` is `infixl` too**: `a && b && c` is `(a && b) && c`, so `and-l a (b && c)` doesn't fit it;
+  bracket a definition's conjunction the way its proofs take it apart.
 - **`++` is `infixl`.** `old ++ a ++ b` is `(old ++ a) ++ b`, equal to `old ++ (a ++ b)` only by
   `append_assoc`, not by conversion: bracket a typed `let`'s right side as the fact has it. The error
   prints the left-nested term without its brackets. (#553 took this for an opaque array literal.)
@@ -143,6 +145,9 @@ belongs to.
 - **Presubmit skips its Julia stages, with a warning, when `julia` isn't on the PATH** (it is in
   `~/.juliaup/bin`, which a non-interactive shell may not have). It still says "Presubmit passed":
   look for `skipped`.
+- **A planting script that backs files up by base name clobbers one with another**: `specs/Atoms.antt`
+  and `lemmas/Atoms.antt` shared `Atoms.antt.pb`, and the spec was "restored" with the lemmas' text.
+  Name each backup by its whole path, and compare each restored file with a copy taken first.
 - **Never `git checkout FILE` to undo a planted bug:** it discards every uncommitted change in the
   file. Restore from a copy, and write planting scripts to restore in a `finally`.
 - **A planted "false" conclusion can be true.** `cmp-head`'s `node (cmp (n - 1)) … []` planted as
