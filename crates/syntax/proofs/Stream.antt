@@ -9,7 +9,8 @@ from Rattle.syntax.crate.needs use stream-put-returns-clause-keeps-goal, stream-
     parser-chunk_step-returns-clause-indents_ok-goal, parser-parse_all-returns-clause-one-goal,
     stream-last_start-returns-else-b-goal, stream-last_start-loop-f-preserved-goal, stream-suffixed-returns-goal,
     stream-take-overflow_add-next-goal, stream-peek_token-returns-then-k-le1-goal, stream-peek_token-loop-i-preserved-goal,
-    stream-reset_node-returns-goal
+    stream-reset_node-returns-goal, parser-parse_toplevel_from-returns-then-same-clause-covers_from-goal,
+    parser-parse_toplevel_from-returns-then-same-clause-at_end-goal
 from Rattle.syntax.specs.Stream use or_else, ahead, back_over, is_whitespace, last_start, peek_in, skipped, suffixed
 from Rattle.syntax.specs.Lemmas.Model use modify-past, modify-set, total-step, runs-step
 from Rattle.syntax.specs.Parse use Resword, IfElseif, steal
@@ -28,6 +29,15 @@ from std.Option use some
 from std.Bool use Bool, true, ◌||◌
 from Rattle.lexer.specs.Utf8 use decode
 from native.List use drop
+use Rattle.syntax.specs.Stream as st
+from Rattle.lexer.types use token-Kind as Kind, EndMarker
+from std.List use List, [], ◌∷◌
+from std.Bool use false, false≢true
+from std.Option use Option
+from native.List use lengths, elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back
+from std.Path use ap
+from Rattle.syntax.types use stream-Mark as Mark, tree-Head as Head, tree-Node as Node, Toplevel
 
 from native.List use get_elem?-eq-get_or, get_or, length, set
 from std.Logic use inl, inr
@@ -255,3 +265,55 @@ pub parser-parse_all-returns-clause-one {𝓁} : parser-parse_all-returns-clause
 parser-parse_all-returns-clause-one known = λ lc.
   let out = known.borrow-bump_rest.new.out in
   subst (λ b. well_formed out b ≡ true) known.prove-2 (one-tree out known.prove lc)
+
+-- With no end marker among the tokens left, a peek of `EndMarker` sees only skipped tokens before the end
+-- of the input: `bump_trivia` reads them all (#633).
+pub trivia-ends : (src : List ℕ) (nl : Bool) (flags : ℕ) (remap : Option Kind) (space : Bool) (byte : ℕ) (rest : List Token) (s : st.Stream)
+    → s.rest ≡ rest → st.no_end rest ≡ true → st.same (peek_in src 1 nl space byte rest).kind EndMarker ≡ true
+    → (st.bump_go false nl flags remap rest s).rest ≡ []
+trivia-ends src nl flags remap space byte [] s r ne pk = r
+trivia-ends src nl flags remap space byte (t ∷ more) s r ne pk =
+  elim (skipped nl t.kind) as (λ q. skipped nl t.kind ≡ q → (st.bump_go false nl flags remap (t ∷ more) s).rest ≡ []) [
+    | true ↦ λ e.
+        let r2 : (st.take flags remap t s).rest ≡ more = grind (r) in
+        let ih = trivia-ends src nl flags remap true (byte + t.length) more (st.take flags remap t s) r2 (grind (ne)) (grind (pk, e)) in
+        grind (e, ih)
+    | false ↦ λ e. absurd (false≢true (grind (ne, pk, e)))
+  ] refl
+
+-- No end marker among the tokens, so none among those left.
+pub no_end-drop : (k : ℕ) (ts : List Token) → st.no_end ts ≡ true → st.no_end (drop k ts) ≡ true
+no_end-drop zero ts h = h
+no_end-drop (suc k) [] h = refl
+no_end-drop (suc k) (t ∷ ts) h = grind (h, no_end-drop k ts (grind (h)))
+
+-- An emitted node is last, and over every node after its mark, where the count is the nodes' (#633).
+pub emit-last : (mark : Mark) (h : Head) (fl : ℕ) (S : st.Stream) → S.count ≡ length S.out
+    → mdl.last_from mark.count (st.emit mark h fl S).out ≡ true
+emit-last mark h fl S c =
+  let n : Node = record { head = h; flags = fl; span = S.byte - mark.byte; descendants = S.count - mark.count; leaf = false; orig = EndMarker } in
+  let out-is : (st.emit mark h fl S).out ≡ S.out ++ (n ∷ []) = refl in
+  let len : length (S.out ++ (n ∷ [])) ≡ suc (length S.out) = grind (lengths) in
+  let at : get_elem? (S.out ++ (n ∷ [])) (length (S.out ++ (n ∷ [])) - 1) ≡ some n =
+    at_back S.out (n ∷ []) (length (S.out ++ (n ∷ [])) - 1) 0 (grind (len)) in
+  grind (out-is, at, len, c)
+
+-- `parse_toplevel_from`'s `EndMarker` path (#633): `Toplevel` is last, over everything after its mark.
+pub parser-parse_toplevel_from-returns-then-same-clause-covers_from {𝓁} : parser-parse_toplevel_from-returns-then-same-clause-covers_from-goal {𝓁}
+parser-parse_toplevel_from-returns-then-same-clause-covers_from known = λ _.
+  let S = mdl.model known.args.src.now known.args.tokens.now known.borrow-bump_trivia.new in
+  let out-is = ap (λ (z : st.Stream). z.out) known.emit.ensures.value in
+  let el = emit-last known.args.a0 Toplevel 0 S refl in
+  grind (out-is, known.again.invariant.8, el)
+
+-- And with no end marker among the tokens, every token has been read.
+pub parser-parse_toplevel_from-returns-then-same-clause-at_end {𝓁} : parser-parse_toplevel_from-returns-then-same-clause-at_end-goal {𝓁}
+parser-parse_toplevel_from-returns-then-same-clause-at_end known = λ _ ne.
+  let s0 = known.again.s in
+  let X = mdl.model known.args.src.now known.args.tokens.now s0 in
+  let pk : st.same (peek_in X.src 1 true X.after_space X.byte X.rest).kind EndMarker ≡ true =
+    grind (known.peek_token.ensures.value, known.same.ensures.value, known.if-same.is) in
+  let te = trivia-ends X.src true 0 none X.after_space X.byte X.rest X refl (no_end-drop s0.next known.args.tokens.now ne) pk in
+  let r1 : drop known.borrow-bump_trivia.new.next known.args.tokens.now ≡ [] =
+    grind (te, ap (λ (z : st.Stream). z.rest) known.bump_trivia.ensures.value) in
+  grind (r1, known.emit.ensures.same_input)

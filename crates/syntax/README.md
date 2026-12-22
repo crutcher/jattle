@@ -57,8 +57,13 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   loop carries.
 - **`parse_all`:** its nodes are whole trees (`whole`). When the last node is over all the others
   (`last_covers`), as when the parse reached its end, they are one tree over the tokens' bytes
-  (`one`, through `one-tree`). A parse that ran out of depth or steps ends in error leaves after its
-  trees (#108), so the condition is the honest one.
+  (`one`, through `one-tree`). A parse that reaches its end (`spec.parse_ends`: `parse_toplevel_from`'s
+  loop takes its `EndMarker` path within its depth and steps), over tokens none of which is the end
+  marker (`no_end`, as the lexer's), has that last node (`ends`, #633): `parse_toplevel_from` returns
+  whether it ended (`ended`), and then its `Toplevel` is last over everything after its mark
+  (`covers_from`, `emit-last`) and every token has been read (`at_end`, `trivia-ends`), so
+  `bump_rest` adds nothing. A parse that ran out of depth or steps ends in error leaves after its
+  trees (#108).
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
 `validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`).
 
