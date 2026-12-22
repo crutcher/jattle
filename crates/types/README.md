@@ -6,8 +6,12 @@ handle that an equal node already has (#354). So a store never holds two equal n
 nodes are normal, type identity (`===`) is handle equality.
 - **Done:** the store and `intern` (#354, layer 1); the builtin declarations, generated from Julia,
   and nominal subtyping (layer 2).
-- **Next:** normalization, the subtype relation (its meaning is decision #541), and the memoized
-  flags.
+- **The relation's meaning** (#559, decided on #541): set inclusion, in `specs/Sets.antt`. Values
+  are instances of declarations (an abstract type's own value is a generic witness, so abstract types
+  are open) and tuples of values; `subtype store ds a b` holds when every valid value of `a` is a
+  value of `b`.
+- **Next:** `is_subtype`, proved sound and complete for it (#560); normalization (#561); `Type{T}`
+  (#562); the flags (#563).
 
 **Use it when** a type has to be named, compared for identity, or stored.
 **Not for** values: those are `base`'s.
@@ -30,6 +34,8 @@ nodes are normal, type identity (`===`) is handle equality.
 |---|---|
 | [`Lib.antt`](specs/Lib.antt) | `same_list`, `same_node`, `find_from`, `find`, `intern`, `distinct`. |
 | [`Lib.antt`](specs/Lib.antt), declarations | `builtin`, `builtins_from`, `builtins`, `reaches`, `nominal_le`. |
+| [`Sets.antt`](specs/Sets.antt) | `Value`, `Values` (`inst d`, `tuple`); membership by node (`member_node`: `any_part`, `each`, `each_then`, `all_of`) and by handle (`member`, `mem`); `WellFormed` (a node's parts come before it); `valid`; `subtype`, set inclusion. |
+| [`Lemmas/Sets`](lemmas/Sets.antt) | `subtype-refl`, `subtype-trans`, `mem-at`, `bottom-sub`, `sub-any`, `subtype-nominal` (a declared type under another reaches it), `intern-wf`. |
 | [`Lemmas/Store`](lemmas/Store.antt) | The steps of `same_list` and `find_from`; `same_list-eq`, `same_node-eq` and their `refl`s; `find_from-none`; `at-snoc` and `distinct-snoc`. Other crates import them as `Rattle.types.specs.Lemmas.Store`. |
 
 ## How it is checked
