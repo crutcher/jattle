@@ -15,10 +15,9 @@ The trees are compared as tools/green.jl writes them, and the diagnostics by kin
 """
 import glob, os, random, re, subprocess, sys, tempfile
 
-from toolkit import AnttError, antt_nf, rattle_variants
+from toolkit import JULIA, AnttError, antt_nf, rattle_variants, require_reference_julia
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-JULIA = os.path.expanduser("~/.juliaup/bin/julia")
 LEXER = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
 DEPTH = 2000   # the nesting limit that the spec is evaluated with
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
@@ -190,6 +189,7 @@ end
 
 def julia_parse(sources):
     """Julia's (green text, diagnostics) for each source, from one Julia process."""
+    require_reference_julia()
     with tempfile.TemporaryDirectory() as d:
         paths = []
         for i, source in enumerate(sources):

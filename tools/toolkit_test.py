@@ -34,6 +34,10 @@ class ToolkitTest(unittest.TestCase):
             else:
                 os.environ["SPEC_PROJECT"] = old
 
+    def test_require_stops_without_the_reference(self):
+        with self.assertRaises(SystemExit):
+            toolkit.require_reference_julia("/nonexistent/julia")
+
     def test_no_julia_is_none(self):
         self.assertIsNone(toolkit.julia_version("/nonexistent/julia"))
         self.assertFalse(toolkit.have_reference_julia("/nonexistent/julia"))

@@ -14,10 +14,9 @@ suits large fuzzing runs.
 """
 import random, re, subprocess, sys, os, tempfile
 
-from toolkit import AnttError, antt_nf, rattle_variants
+from toolkit import JULIA, AnttError, antt_nf, rattle_variants, require_reference_julia
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-JULIA = os.path.expanduser("~/.juliaup/bin/julia")
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
 from julia_names import julia_token_name
 
@@ -73,6 +72,7 @@ end
 '''
 
 def julia_tokens(texts):
+    require_reference_julia()
     with tempfile.TemporaryDirectory() as d:
         paths = []
         for i, text in enumerate(texts):
@@ -134,6 +134,7 @@ end
 '''
 
 def compare_utf8(texts):
+    require_reference_julia()
     lines = ["from Rattle.lexer.specs.Utf8 use decode", "from Rattle.lexer.types use utf8-Decoded as Decoded", "from Prim.Native.Nat use suc, zero, ℕ, ◌-◌",
              "from native.List use drop, length", "from std.List use List, [], ◌∷◌", "",
              "chars : ℕ → List ℕ → List Decoded", "chars zero text = []", "chars (suc fuel) [] = []",
