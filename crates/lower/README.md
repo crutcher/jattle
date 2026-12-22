@@ -122,18 +122,20 @@ and `getfield(next, 2)`, the variable taking the element (`take_slot`, `take_glo
 `elem`), then the body, `continue`'s label, `next = iterate(it, state)`, and back to the top. In a
 `for` of several specs, `break` leaves the whole of it and `continue` goes on with the latest spec,
 as Julia's (`loop_for`'s `later`). Differences from Julia 1.14's statements,
-kept until the values exist (#368): the callee is `Main.f` in the call, read when the call runs, where
-Julia reads `Main.:+` into a statement of its own first and calls it (the builtins aren't values yet,
-#667), and a global is assigned directly where Julia has `declare_global` and `convert` (M6).
+kept until the values exist (#368): a global is assigned directly where Julia has `declare_global` and
+`convert` (M6). A call of a global of Main is 1.14's: the callee read into a statement of its own first
+(`%1 = Main.f`), then the arguments, then the call of the value read (#667); a keyword call still names
+`Base.f` in `Core.kwcall`, where 1.14 reads `Main.f`.
 
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 
-A call of a global of Main (`main_vals`, `main_call_r`, #656) is `eval_ir`'s with no method bodies:
-the name's value (`read_global`: Base's if Main doesn't bind the name or imports it), called
-(`value_call_r`, #667): a builtin's function, or a type that converts, is that builtin called by its
-name, and any other value isn't called (the read's exception, or `unsupported`). The refinement proves
-it by `mcall-sim` and `main-step` (`call-walks-value`, `call-walks-other`, and `invoke-sim` for a call
-by name).
+A call of a global of Main (`call_r`, #656) is `eval_ir`'s with no method bodies: the name's value first
+(`read_global`: Base's if Main doesn't bind the name or imports it; its exception, before any argument),
+then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667): a builtin's
+function, or a type that converts, is that builtin called by its name, and any other value isn't
+called (`unsupported`). The refinement proves it by `mcall-sim`: the callee's statement
+(`global-read-sim`) and the arguments are one `cons_r` (`mrun-cons`, `cons-sim`), then `main-step`
+calls the value (`call-walks-value`, `call-walks-other`, and `invoke-sim` for a call by name).
 
 `reval` runs resolved code (`Res`) as a tree: the semantics that `lower`'s code refines, against which #336's
 refinement theorem is proved one pass at a time. Linearizing is proved against `reval`, and the front
