@@ -29,10 +29,10 @@ import argparse
 import pathlib
 import random
 import re
-import signal
 import subprocess
 import sys
 
+from plant import Planting, PlantError
 from toolkit import ROOT
 
 # (name, pattern, replacement). A pattern matches within one line of code. Each match is one mutant.
@@ -223,18 +223,16 @@ def main():
     if build(target, args.timeout, tests) != "survived":
         sys.exit(f"error: {target} doesn't build, or its tests don't pass, as it is")
 
-    def restore_all():
-        for p, text in originals.items():
-            p.write_text(text)
-
-    def on_signal(*_):
-        restore_all()
-        sys.exit(130)
-
-    signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGTERM, on_signal)
     survivors, stale = [], []
     counts = {"killed": 0, "survived": 0, "equivalent": 0, "timeout": 0}
+    # plant.py's lock and backups (#713): one run at a time, the files backed up by full path and
+    # compared with their backups byte for byte after each mutant, and restored on a signal, or by
+    # `tools/python/plant.py --restore` after `kill -9`.
+    try:
+        planting = Planting(ROOT, [str(p) for p in paths])
+        planting.__enter__()
+    except PlantError as e:
+        sys.exit(f"error: {e}")
     try:
         for n, (p, i, op, new) in enumerate(mutants, 1):
             lines = lines_of[p]
@@ -242,7 +240,7 @@ def main():
             try:
                 verdict = build(target, args.timeout, tests)
             finally:
-                p.write_text(originals[p])
+                planting.restore()
             listed = (op, new.strip()) in known
             if verdict == "survived" and listed:
                 verdict = "equivalent"
@@ -252,8 +250,11 @@ def main():
             print(f"[{n}/{len(mutants)}] {verdict:8} {rel[p]}:{i + 1}: {op}: {new.strip()}", flush=True)
             if verdict == "survived":
                 survivors.append((p, i, op, new))
+    except KeyboardInterrupt:
+        print("interrupted: the files are restored", file=sys.stderr)
+        return 130
     finally:
-        restore_all()
+        planting.__exit__(None, None, None)
     print(f"\n{counts['killed']} killed, {counts['survived']} survived, {counts['equivalent']} known to be equivalent, "
           f"{counts['timeout']} timed out")
     for p, i, op, new in survivors:
