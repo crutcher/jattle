@@ -601,7 +601,8 @@ def gen_def_run_program(c):
     and every program ends. The arguments are `Int64`s and `Bool`s, so some calls have no method, and
     two methods of one name can be ambiguous (both `MethodError`). Type values (`Int`, `Bool`) are
     atoms too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
-    `Core.TypeEgal{T}` (#655). Ends
+    `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples `(1, true)` and
+    `()` as atoms (#739). Ends
     with `nothing`, so that no function is the outcome."""
     names = [b"f", b"g", b"h"]
     params = [b"a", b"b"]
@@ -612,7 +613,7 @@ def gen_def_run_program(c):
         k = c.draw(3)
         if k == 0 and scope:
             return scope[c.draw(len(scope) - 1)]
-        return [str(c.draw(9)).encode(), b"true", b"false", b"-2", b"Int", b"Bool"][c.draw(5)]
+        return [str(c.draw(9)).encode(), b"true", b"false", b"-2", b"Int", b"Bool", b"(1, true)", b"()"][c.draw(7)]
 
     def expr(depth, scope, me):
         k = c.draw(3) if depth > 0 else 0
@@ -630,7 +631,8 @@ def gen_def_run_program(c):
         me = names[c.draw(2)]
         arity = c.draw(2)
         ps = params[:arity]
-        sig = me + b"(" + b", ".join(p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type"][c.draw(6)] for p in ps) + b")"
+        sig = me + b"(" + b", ".join(p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type", b"::Union{Int, Bool}",
+                                                b"::Tuple{Int, Bool}", b"::Union{Bool, DataType}"][c.draw(9)] for p in ps) + b")"
         body = expr(2, ps, me)
         k = c.draw(2)
         if k == 0:

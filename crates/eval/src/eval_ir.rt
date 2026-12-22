@@ -17,7 +17,9 @@ use crate::define;
 use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Defs, Event, Process};
 use dispatch::{dispatch, Dispatched};
 use types::type_of::{type_value, typeof_value};
-use types::builtins::ANYTYPE;
+use types::builtins::{ANYTYPE, COUNT, UNION};
+use types::normal::{tuple_of, union_of};
+use types::show::show_type;
 use types::{intern, well_formed, Node};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
@@ -363,22 +365,63 @@ fn is_apply_type(f: &Operand) -> bool
     }
 }
 
-/// `Core.apply_type(Type, T)` (`spec.apply_type_m`, #655): `Type{T}`, interned, printed `Type{…}`; any
-/// other application isn't supported yet.
+/// `Core.apply_type(H, T…)` (`spec.apply_type_m`): `Type{T}` (#655); `Union{T…}`, in normal form, and
+/// `Tuple{T…}` (#739); any other application isn't supported yet.
 fn apply_type(vs: &[Value], m: &mut Machine) -> Valued
     ensures { result ≡ (spec.apply_type_m vs.now m.old).0 }
     ensures { m.new ≡ (spec.apply_type_m vs.now m.old).1 }
 {
-    if vs.len() != 2 {
-        return Valued::Fail(Exception::Unsupported);
+    let (t, args) = match vs.split_first() {
+        Some((Value::Type(t, _), args)) => (*t, args),
+        _ => return Valued::Fail(Exception::Unsupported),
+    };
+    if t == ANYTYPE {
+        return apply_type_type(args, m);
     }
-    let (t, s) = match (&vs[0], &vs[1]) {
-        (Value::Type(t, _), Value::Type(h, s)) => {
-            if *t != ANYTYPE {
+    let hs = match define::type_handles(args) {
+        Some(hs) => hs,
+        None => return Valued::Fail(Exception::Unsupported),
+    };
+    if t == UNION {
+        let k = union_of(&mut m.process.defs.store, &m.process.defs.decls, &hs);
+        made(k, m)
+    } else if t == COUNT as u32 + 1 {
+        let k = tuple_of(&mut m.process.defs.store, &hs, None);
+        made(k, m)
+    } else {
+        Valued::Fail(Exception::Unsupported)
+    }
+}
+
+/// A type the store gave, interned already (`spec.made`): the type value, printed as Julia shows it;
+/// none, or a handle past 32 bits, isn't supported.
+fn made(k: Option<usize>, m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.made (m.old.process.defs.store, k) m.old).0 }
+    ensures { m.new ≡ (spec.made (m.old.process.defs.store, k) m.old).1 }
+{
+    match k {
+        Some(k) => {
+            if k >= 4294967296 {
                 return Valued::Fail(Exception::Unsupported);
             }
-            (*h, s)
+            let mut shown: Vec<u8> = Vec::new();
+            show_type(&m.process.defs.store, &m.process.defs.decls, k as u32, &mut shown);
+            Valued::Done(Value::Type(k as u32, shown))
         }
+        None => Valued::Fail(Exception::Unsupported),
+    }
+}
+
+/// `Core.apply_type(Type, T)` (`spec.apply_type_type`, #655): `Type{T}`, interned, printed `Type{…}`.
+fn apply_type_type(vs: &[Value], m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.apply_type_type vs.now m.old).0 }
+    ensures { m.new ≡ (spec.apply_type_type vs.now m.old).1 }
+{
+    if vs.len() != 1 {
+        return Valued::Fail(Exception::Unsupported);
+    }
+    let (t, s) = match &vs[0] {
+        Value::Type(h, s) => (*h, s),
         _ => return Valued::Fail(Exception::Unsupported),
     };
     let k = intern(&mut m.process.defs.store, Node::TypeOf(t));

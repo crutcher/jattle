@@ -34,7 +34,8 @@ use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous
-from Rattle.types.types use Node, TypeOf, builtins-ANYTYPE
+from Rattle.types.types use Node, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
+from Rattle.types.specs.Show use show_type
 from Rattle.types.specs use intern
 
 -- ---- The machine
@@ -223,15 +224,37 @@ is_apply_type (global core n) = same n (bytes "apply_type")
 is_apply_type other = false
 
 -- `Core.apply_type(Type, T)`: `Type{T}`, interned (and kept interned past a 32-bit handle), printed
--- `Type{…}` (#655). Any other application isn't supported yet.
-abbrev pub apply_type_m : List Value → MS Machine Value
-apply_type_m (typ t tn ∷ typ h s ∷ []) m =
+-- `Type{…}` (#655).
+abbrev pub apply_type_type : List Value → MS Machine Value
+apply_type_type (typ h s ∷ []) m =
   let p = Machine.process m in
   let st = intern (pr.Defs.store (Process.defs p)) (TypeOf h) in
-  cond (eqb t builtins-ANYTYPE)
-    (cond (ltb st.1 (2 ^ 32)) (done (typ st.1 (bytes "Type{" ++ s ++ bytes "}"))) (fail unsupported),
-      with_process (pr.set_defs (d.with_store st.0 (Process.defs p)) p) m)
-    (fail unsupported, m)
+  (cond (ltb st.1 (2 ^ 32)) (done (typ st.1 (bytes "Type{" ++ s ++ bytes "}"))) (fail unsupported),
+    with_process (pr.set_defs (d.with_store st.0 (Process.defs p)) p) m)
+apply_type_type other m = (fail unsupported, m)
+
+-- A type the store gave, with what it interned: the type value, printed as Julia shows it; none (a
+-- handle past 32 bits, or `Tuple{…}` with a `Union{}` element, Julia's error) isn't supported.
+abbrev pub made : List Node × Option ℕ → MS Machine Value
+made st m =
+  let p = Machine.process m in
+  (elim st.1 [
+     | some k ↦ cond (ltb k (2 ^ 32)) (done (typ k (show_type st.0 (pr.Defs.decls (Process.defs p)) k))) (fail unsupported)
+     | none ↦ fail unsupported
+   ], with_process (pr.set_defs (d.with_store st.0 (Process.defs p)) p) m)
+
+-- `Core.apply_type(H, T…)` with each `T` a type value: `Type{T}` (#655); `Union{T…}`, in normal form,
+-- and `Tuple{T…}` (#739). Any other application isn't supported yet.
+abbrev pub apply_type_m : List Value → MS Machine Value
+apply_type_m (typ t tn ∷ args) m =
+  cond (eqb t builtins-ANYTYPE) (apply_type_type args m)
+    (elim (d.type_handles args []) [
+      | some hs ↦
+          let defs = Process.defs (Machine.process m) in
+          cond (eqb t builtins-UNION) (made (n.union_of (pr.Defs.store defs) (pr.Defs.decls defs) hs) m)
+            (cond (eqb t (suc builtins-COUNT)) (made (n.tuple_of (pr.Defs.store defs) hs none) m) (fail unsupported, m))
+      | none ↦ (fail unsupported, m)
+    ])
 apply_type_m other m = (fail unsupported, m)
 
 -- A builtin's call: its name, then its arguments in order; `Core.apply_type` makes a type.
