@@ -1,0 +1,178 @@
+-- The decision procedure for `<:` (#560; docs/design/types.md). The left side splits into atoms, the
+-- prime pieces of a type: a nominal type, `Any`, or a tuple of atoms, unions distributed through the
+-- tuples. An atom is under a type exactly when its witness, one value that stands for all of it, is a
+-- value of the type; and `covers` decides that structurally. So `a <: b` holds exactly when every
+-- atom of `a` is covered by `b`.
+--
+-- This layer covers types whose left side holds no `Vararg`: a `Vararg` on the left is a union over
+-- lengths, which the next layer splits (#560). `Type{T}` has no values yet (#562), so no atoms.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Sets use Value, Values, inst, tuple, foreign, vnil, vcons
+
+mutual
+  -- An atom: a nominal type, `Any`, or a tuple of atoms.
+  pub data Atom : Type 0 where
+    anom : ℕ → Atom
+    aany : Atom
+    atup : Atoms → Atom
+  pub data Atoms : Type 0 where
+    anil : Atoms
+    acons : Atom → Atoms → Atoms
+
+-- ---- An atom's values, and its witness
+
+abbrev mutual
+  pub in_atom : List Decl → Value → Atom → Bool
+  in_atom ds (inst d) (anom e) = nominal_le ds d e
+  in_atom ds (tuple vs) (anom e) = false
+  in_atom ds foreign (anom e) = false
+  in_atom ds v aany = true
+  in_atom ds (inst d) (atup ps) = false
+  in_atom ds (tuple vs) (atup ps) = in_atoms ds vs ps
+  in_atom ds foreign (atup ps) = false
+  pub in_atoms : List Decl → Values → Atoms → Bool
+  in_atoms ds vnil anil = true
+  in_atoms ds vnil (acons p ps) = false
+  in_atoms ds (vcons v vs) anil = false
+  in_atoms ds (vcons v vs) (acons p ps) = in_atom ds v p && in_atoms ds vs ps
+
+-- The value that stands for an atom: the declaration's own instance (an abstract one's generic
+-- witness), `foreign` for `Any`, and the tuple of its elements' witnesses.
+abbrev mutual
+  pub witness : Atom → Value
+  witness (anom d) = inst d
+  witness aany = foreign
+  witness (atup ps) = tuple (witnesses ps)
+  pub witnesses : Atoms → Values
+  witnesses anil = vnil
+  witnesses (acons p ps) = vcons (witness p) (witnesses ps)
+
+-- ---- Covering: an atom under a node, given covering by its parts (`c`)
+
+abbrev pub cov_any : (Atom → ℕ → Bool) → Atom → List ℕ → Bool
+cov_any c p [] = false
+cov_any c p (t ∷ ts) = c p t || cov_any c p ts
+
+abbrev pub cov_each : (Atom → ℕ → Bool) → Atoms → List ℕ → Bool
+cov_each c anil [] = true
+cov_each c anil (t ∷ ts) = false
+cov_each c (acons p ps) [] = false
+cov_each c (acons p ps) (t ∷ ts) = c p t && cov_each c ps ts
+
+abbrev pub cov_all : (Atom → ℕ → Bool) → Atoms → ℕ → Bool
+cov_all c anil r = true
+cov_all c (acons p ps) r = c p r && cov_all c ps r
+
+abbrev pub cov_each_then : (Atom → ℕ → Bool) → Atoms → List ℕ → ℕ → Bool
+cov_each_then c ps [] r = cov_all c ps r
+cov_each_then c anil (t ∷ ts) r = false
+cov_each_then c (acons p ps) (t ∷ ts) r = c p t && cov_each_then c ps ts r
+
+abbrev pub covers_node : (Atom → ℕ → Bool) → List Decl → Atom → Node → Bool
+covers_node c ds p Any = true
+covers_node c ds p Bottom = false
+covers_node c ds (anom d) (Nominal e) = nominal_le ds d e
+covers_node c ds aany (Nominal e) = false
+covers_node c ds (atup ps) (Nominal e) = false
+covers_node c ds p (Union xs) = cov_any c p xs
+covers_node c ds (atup ps) (Tuple xs) = cov_each c ps xs
+covers_node c ds (anom d) (Tuple xs) = false
+covers_node c ds aany (Tuple xs) = false
+covers_node c ds (atup ps) (Vararg xs r) = cov_each_then c ps xs r
+covers_node c ds (anom d) (Vararg xs r) = false
+covers_node c ds aany (Vararg xs r) = false
+covers_node c ds p (TypeOf t) = false
+
+-- Whether type `h` covers atom `p`, in at most `f` steps down the store.
+abbrev pub cover : ℕ → List Node → List Decl → Atom → ℕ → Bool
+cover zero store ds p h = false
+cover (suc f) store ds p h = elim (get_elem? store h) [
+  | some n ↦ covers_node (λ q k. cover f store ds q k) ds p n
+  | none ↦ false
+]
+
+-- ---- A type's atoms
+
+-- Each atom of the first position before each choice for the rest.
+abbrev pub flat_choose : List Atom → List Atoms → List Atoms
+flat_choose [] rest = []
+flat_choose (a ∷ xs) rest = map (acons a) rest ++ flat_choose xs rest
+
+-- Every way of choosing one atom for each position.
+abbrev pub product : List (List Atom) → List Atoms
+product [] = anil ∷ []
+product (xs ∷ xss) = flat_choose xs (product xss)
+
+abbrev pub concat_atoms : (ℕ → List Atom) → List ℕ → List Atom
+concat_atoms a [] = []
+concat_atoms a (t ∷ ts) = a t ++ concat_atoms a ts
+
+abbrev pub atoms_node : (ℕ → List Atom) → Node → List Atom
+atoms_node a Any = aany ∷ []
+atoms_node a Bottom = []
+atoms_node a (Nominal d) = anom d ∷ []
+atoms_node a (Union xs) = concat_atoms a xs
+atoms_node a (Tuple xs) = map atup (product (map a xs))
+atoms_node a (Vararg xs r) = []
+atoms_node a (TypeOf t) = []
+
+abbrev pub atoms : ℕ → List Node → ℕ → List Atom
+atoms zero store h = []
+atoms (suc f) store h = elim (get_elem? store h) [
+  | some n ↦ atoms_node (λ k. atoms f store k) n
+  | none ↦ []
+]
+
+-- ---- What the theorems assume
+
+-- No `Vararg` within `f` steps of `h` (this layer's left sides).
+abbrev pub flat_all : (ℕ → Bool) → List ℕ → Bool
+flat_all fl [] = true
+flat_all fl (t ∷ ts) = fl t && flat_all fl ts
+
+abbrev pub flat_node : (ℕ → Bool) → Node → Bool
+flat_node fl Any = true
+flat_node fl Bottom = true
+flat_node fl (Nominal d) = true
+flat_node fl (Union xs) = flat_all fl xs
+flat_node fl (Tuple xs) = flat_all fl xs
+flat_node fl (Vararg xs r) = false
+flat_node fl (TypeOf t) = true
+
+abbrev pub flat : ℕ → List Node → ℕ → Bool
+flat zero store h = true
+flat (suc f) store h = elim (get_elem? store h) [
+  | some n ↦ flat_node (λ k. flat f store k) n
+  | none ↦ true
+]
+
+-- A nominal node names a declaration.
+abbrev pub declared_node : List Decl → Node → Bool
+declared_node ds (Nominal e) = ltb e (length ds)
+declared_node ds Any = true
+declared_node ds Bottom = true
+declared_node ds (Union xs) = true
+declared_node ds (Tuple xs) = true
+declared_node ds (Vararg xs r) = true
+declared_node ds (TypeOf t) = true
+
+abbrev pub Declared : List Node → List Decl → Type 0
+Declared store ds = (h : ℕ) (n : Node) → get_elem? store h ≡ some n → declared_node ds n ≡ true
+
+-- ---- The decision
+
+abbrev pub all_covered : (Atom → Bool) → List Atom → Bool
+all_covered c [] = true
+all_covered c (p ∷ ps) = c p && all_covered c ps
+
+-- `a <: b`: every atom of `a` is covered by `b`.
+abbrev pub is_sub : List Node → List Decl → ℕ → ℕ → Bool
+is_sub store ds a b = all_covered (λ p. cover (length store) store ds p b) (atoms (length store) store a)

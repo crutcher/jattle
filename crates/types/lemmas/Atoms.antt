@@ -1,0 +1,512 @@
+-- The decision procedure's atoms (#560): witnesses, and covering is sound.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Sets use Value, Values, inst, tuple, foreign, vnil, vcons, member, member_node, any_part, each, all_of, each_then,
+    valid, valid_all, mem, subtype
+from Rattle.types.specs.Atoms use Atom, Atoms, anom, aany, atup, anil, acons, in_atom, in_atoms, witness, witnesses,
+    cov_any, cov_each, cov_all, cov_each_then, covers_node, cover, atoms_node, atoms, concat_atoms, product, flat_choose, flat, flat_node, flat_all, declared_node, Declared,
+    all_covered, is_sub
+from Rattle.types.specs.Lemmas.Sets use DeclsOk, reaches-self, nominal-trans
+
+pub dec : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+dec true = inl refl
+dec false = inr refl
+
+pub and-l : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-l true b h = refl
+and-l false b h = absurd (grind (h))
+
+pub and-r : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-r true b h = h
+and-r false b h = absurd (grind (h))
+
+-- ---- (C) An atom's witness is in it
+
+mutual
+  pub witness-in : (ds : List Decl) (p : Atom) → in_atom ds (witness p) p ≡ true
+  witness-in ds (anom d) = reaches-self (length ds) ds d
+  witness-in ds aany = refl
+  witness-in ds (atup ps) = witnesses-in ds ps
+  pub witnesses-in : (ds : List Decl) (ps : Atoms) → in_atoms ds (witnesses ps) ps ≡ true
+  witnesses-in ds anil = refl
+  witnesses-in ds (acons p ps) = grind (witness-in ds p, witnesses-in ds ps)
+
+-- ---- (D) Covering is sound: a value of a covered atom is a value of the type
+
+-- What covering at lower fuel gives membership at it.
+abbrev pub SoundBy : List Decl → (Atom → ℕ → Bool) → (Value → ℕ → Bool) → Type 0
+SoundBy ds c m = (q : Atom) (k : ℕ) (w : Value) → valid ds w ≡ true → c q k ≡ true → in_atom ds w q ≡ true → m w k ≡ true
+
+pub any-sound : (ds : List Decl) (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → SoundBy ds c m → (p : Atom) (v : Value) (xs : List ℕ)
+    → valid ds v ≡ true → cov_any c p xs ≡ true → in_atom ds v p ≡ true → any_part m v xs ≡ true
+any-sound ds c m ih p v [] ok h inp = absurd (grind (h))
+any-sound ds c m ih p v (x ∷ xs) ok h inp =
+    elim (dec (c p x)) [
+      inl here ↦ grind (ih p x v ok here inp)
+    | inr there ↦ grind (any-sound ds c m ih p v xs ok (grind (h, there)) inp)
+    ]
+
+pub all-sound : (ds : List Decl) (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → SoundBy ds c m → (ps : Atoms) (vs : Values) (r : ℕ)
+    → valid_all ds vs ≡ true → cov_all c ps r ≡ true → in_atoms ds vs ps ≡ true → all_of m vs r ≡ true
+all-sound ds c m ih anil vnil r ok h inp = refl
+all-sound ds c m ih anil (vcons v vs) r ok h inp = absurd (grind (inp))
+all-sound ds c m ih (acons p ps) vnil r ok h inp = absurd (grind (inp))
+all-sound ds c m ih (acons p ps) (vcons v vs) r ok h inp =
+    let okv = and-l (valid ds v) (valid_all ds vs) ok in
+    let oks = and-r (valid ds v) (valid_all ds vs) ok in
+    let hp = and-l (c p r) (cov_all c ps r) h in
+    let hs = and-r (c p r) (cov_all c ps r) h in
+    let ip = and-l (in_atom ds v p) (in_atoms ds vs ps) inp in
+    let is = and-r (in_atom ds v p) (in_atoms ds vs ps) inp in
+    grind (ih p r v okv hp ip, all-sound ds c m ih ps vs r oks hs is)
+
+pub each-sound : (ds : List Decl) (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → SoundBy ds c m → (ps : Atoms) (vs : Values) (xs : List ℕ)
+    → valid_all ds vs ≡ true → cov_each c ps xs ≡ true → in_atoms ds vs ps ≡ true → each m vs xs ≡ true
+each-sound ds c m ih anil vnil [] ok h inp = refl
+each-sound ds c m ih anil vnil (x ∷ xs) ok h inp = absurd (grind (h))
+each-sound ds c m ih anil (vcons v vs) xs ok h inp = absurd (grind (inp))
+each-sound ds c m ih (acons p ps) vnil xs ok h inp = absurd (grind (inp))
+each-sound ds c m ih (acons p ps) (vcons v vs) [] ok h inp = absurd (grind (h))
+each-sound ds c m ih (acons p ps) (vcons v vs) (x ∷ xs) ok h inp =
+    let okv = and-l (valid ds v) (valid_all ds vs) ok in
+    let oks = and-r (valid ds v) (valid_all ds vs) ok in
+    let hp = and-l (c p x) (cov_each c ps xs) h in
+    let hs = and-r (c p x) (cov_each c ps xs) h in
+    let ip = and-l (in_atom ds v p) (in_atoms ds vs ps) inp in
+    let is = and-r (in_atom ds v p) (in_atoms ds vs ps) inp in
+    grind (ih p x v okv hp ip, each-sound ds c m ih ps vs xs oks hs is)
+
+pub each_then-sound : (ds : List Decl) (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → SoundBy ds c m → (ps : Atoms) (vs : Values) (xs : List ℕ) (r : ℕ)
+    → valid_all ds vs ≡ true → cov_each_then c ps xs r ≡ true → in_atoms ds vs ps ≡ true → each_then m vs xs r ≡ true
+each_then-sound ds c m ih ps vs [] r ok h inp = all-sound ds c m ih ps vs r ok h inp
+each_then-sound ds c m ih anil vnil (x ∷ xs) r ok h inp = absurd (grind (h))
+each_then-sound ds c m ih anil (vcons v vs) (x ∷ xs) r ok h inp = absurd (grind (inp))
+each_then-sound ds c m ih (acons p ps) vnil (x ∷ xs) r ok h inp = absurd (grind (inp))
+each_then-sound ds c m ih (acons p ps) (vcons v vs) (x ∷ xs) r ok h inp =
+    let okv = and-l (valid ds v) (valid_all ds vs) ok in
+    let oks = and-r (valid ds v) (valid_all ds vs) ok in
+    let hp = and-l (c p x) (cov_each_then c ps xs r) h in
+    let hs = and-r (c p x) (cov_each_then c ps xs r) h in
+    let ip = and-l (in_atom ds v p) (in_atoms ds vs ps) inp in
+    let is = and-r (in_atom ds v p) (in_atoms ds vs ps) inp in
+    grind (ih p x v okv hp ip, each_then-sound ds c m ih ps vs xs r oks hs is)
+
+-- One node's rule.
+pub node-sound : (ds : List Decl) (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → DeclsOk ds → SoundBy ds c m
+    → (p : Atom) (v : Value) (n : Node) → valid ds v ≡ true → covers_node c ds p n ≡ true → in_atom ds v p ≡ true
+    → member_node m ds v n ≡ true
+node-sound ds c m ok ih p v Any okv h inp = refl
+node-sound ds c m ok ih p v Bottom okv h inp = absurd (grind (h))
+node-sound ds c m ok ih (anom d) (inst d') (Nominal e) okv h inp = nominal-trans ds d' d e ok (grind (okv)) inp h
+node-sound ds c m ok ih (anom d) (tuple vs) (Nominal e) okv h inp = absurd (grind (inp))
+node-sound ds c m ok ih (anom d) foreign (Nominal e) okv h inp = absurd (grind (inp))
+node-sound ds c m ok ih aany v (Nominal e) okv h inp = absurd (grind (h))
+node-sound ds c m ok ih (atup ps) v (Nominal e) okv h inp = absurd (grind (h))
+node-sound ds c m ok ih p v (Union xs) okv h inp = any-sound ds c m ih p v xs okv h inp
+node-sound ds c m ok ih (atup ps) (tuple vs) (Tuple xs) okv h inp = each-sound ds c m ih ps vs xs okv h inp
+node-sound ds c m ok ih (atup ps) (inst d) (Tuple xs) okv h inp = absurd (grind (inp))
+node-sound ds c m ok ih (atup ps) foreign (Tuple xs) okv h inp = absurd (grind (inp))
+node-sound ds c m ok ih (anom d) v (Tuple xs) okv h inp = absurd (grind (h))
+node-sound ds c m ok ih aany v (Tuple xs) okv h inp = absurd (grind (h))
+node-sound ds c m ok ih (atup ps) (tuple vs) (Vararg xs r) okv h inp = each_then-sound ds c m ih ps vs xs r okv h inp
+node-sound ds c m ok ih (atup ps) (inst d) (Vararg xs r) okv h inp = absurd (grind (inp))
+node-sound ds c m ok ih (atup ps) foreign (Vararg xs r) okv h inp = absurd (grind (inp))
+node-sound ds c m ok ih (anom d) v (Vararg xs r) okv h inp = absurd (grind (h))
+node-sound ds c m ok ih aany v (Vararg xs r) okv h inp = absurd (grind (h))
+node-sound ds c m ok ih p v (TypeOf t) okv h inp = absurd (grind (h))
+
+pub cover-sound-at : (f : ℕ) (store : List Node) (ds : List Decl) → DeclsOk ds → (p : Atom) (h : ℕ) (v : Value)
+    → (o : Option Node) → get_elem? store h ≡ o → valid ds v ≡ true → cover (suc f) store ds p h ≡ true → in_atom ds v p ≡ true
+    → SoundBy ds (λ q k. cover f store ds q k) (λ w k. member f store ds w k) → member (suc f) store ds v h ≡ true
+cover-sound-at f store ds ok p h v (some n) at okv cv inp ih =
+    let c' : covers_node (λ q k. cover f store ds q k) ds p n ≡ true = sym (ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover f store ds q k) ds p x | none ↦ false ]) at) ∙ cv in
+    ap (λ o. elim o [ | some x ↦ member_node (λ w k. member f store ds w k) ds v x | none ↦ false ]) at
+      ∙ node-sound ds (λ q k. cover f store ds q k) (λ w k. member f store ds w k) ok ih p v n okv c' inp
+cover-sound-at f store ds ok p h v none at okv cv inp ih = absurd (grind (cv, at))
+
+-- (D) A value of an atom that type `h` covers is a value of `h`.
+pub cover-sound : (f : ℕ) (store : List Node) (ds : List Decl) → DeclsOk ds → SoundBy ds (λ q k. cover f store ds q k) (λ w k. member f store ds w k)
+cover-sound zero store ds ok q k w okw cv inq = absurd (grind (cv))
+cover-sound (suc f) store ds ok q k w okw cv inq =
+    cover-sound-at f store ds ok q k w (get_elem? store k) refl okw cv inq (cover-sound f store ds ok)
+
+-- ---- (E) Covering is complete: an atom whose witness is a value of `h` is covered by it
+
+abbrev pub CompleteBy : (Atom → ℕ → Bool) → (Value → ℕ → Bool) → Type 0
+CompleteBy c m = (q : Atom) (k : ℕ) → m (witness q) k ≡ true → c q k ≡ true
+
+pub any-complete : (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → CompleteBy c m → (p : Atom) (xs : List ℕ)
+    → any_part m (witness p) xs ≡ true → cov_any c p xs ≡ true
+any-complete c m ih p [] h = absurd (grind (h))
+any-complete c m ih p (x ∷ xs) h =
+    elim (dec (m (witness p) x)) [
+      inl here ↦ grind (ih p x here)
+    | inr there ↦ grind (any-complete c m ih p xs (grind (h, there)))
+    ]
+
+pub all-complete : (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → CompleteBy c m → (ps : Atoms) (r : ℕ)
+    → all_of m (witnesses ps) r ≡ true → cov_all c ps r ≡ true
+all-complete c m ih anil r h = refl
+all-complete c m ih (acons p ps) r h =
+    let hp = and-l (m (witness p) r) (all_of m (witnesses ps) r) h in
+    let hs = and-r (m (witness p) r) (all_of m (witnesses ps) r) h in
+    grind (ih p r hp, all-complete c m ih ps r hs)
+
+pub each-complete : (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → CompleteBy c m → (ps : Atoms) (xs : List ℕ)
+    → each m (witnesses ps) xs ≡ true → cov_each c ps xs ≡ true
+each-complete c m ih anil [] h = refl
+each-complete c m ih anil (x ∷ xs) h = absurd (grind (h))
+each-complete c m ih (acons p ps) [] h = absurd (grind (h))
+each-complete c m ih (acons p ps) (x ∷ xs) h =
+    let hp = and-l (m (witness p) x) (each m (witnesses ps) xs) h in
+    let hs = and-r (m (witness p) x) (each m (witnesses ps) xs) h in
+    grind (ih p x hp, each-complete c m ih ps xs hs)
+
+pub each_then-complete : (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → CompleteBy c m → (ps : Atoms) (xs : List ℕ) (r : ℕ)
+    → each_then m (witnesses ps) xs r ≡ true → cov_each_then c ps xs r ≡ true
+each_then-complete c m ih ps [] r h = all-complete c m ih ps r h
+each_then-complete c m ih anil (x ∷ xs) r h = absurd (grind (h))
+each_then-complete c m ih (acons p ps) (x ∷ xs) r h =
+    let hp = and-l (m (witness p) x) (each_then m (witnesses ps) xs r) h in
+    let hs = and-r (m (witness p) x) (each_then m (witnesses ps) xs r) h in
+    grind (ih p x hp, each_then-complete c m ih ps xs r hs)
+
+pub node-complete : (ds : List Decl) (c : Atom → ℕ → Bool) (m : Value → ℕ → Bool) → CompleteBy c m
+    → (p : Atom) (n : Node) → member_node m ds (witness p) n ≡ true → covers_node c ds p n ≡ true
+node-complete ds c m ih p Any h = refl
+node-complete ds c m ih p Bottom h = absurd (grind (h))
+node-complete ds c m ih (anom d) (Nominal e) h = h
+node-complete ds c m ih aany (Nominal e) h = absurd (grind (h))
+node-complete ds c m ih (atup ps) (Nominal e) h = absurd (grind (h))
+node-complete ds c m ih p (Union xs) h = any-complete c m ih p xs h
+node-complete ds c m ih (atup ps) (Tuple xs) h = each-complete c m ih ps xs h
+node-complete ds c m ih (anom d) (Tuple xs) h = absurd (grind (h))
+node-complete ds c m ih aany (Tuple xs) h = absurd (grind (h))
+node-complete ds c m ih (atup ps) (Vararg xs r) h = each_then-complete c m ih ps xs r h
+node-complete ds c m ih (anom d) (Vararg xs r) h = absurd (grind (h))
+node-complete ds c m ih aany (Vararg xs r) h = absurd (grind (h))
+node-complete ds c m ih p (TypeOf t) h = absurd (grind (h))
+
+pub cover-complete-at : (f : ℕ) (store : List Node) (ds : List Decl) (p : Atom) (h : ℕ) (o : Option Node) → get_elem? store h ≡ o
+    → member (suc f) store ds (witness p) h ≡ true → CompleteBy (λ q k. cover f store ds q k) (λ w k. member f store ds w k)
+    → cover (suc f) store ds p h ≡ true
+cover-complete-at f store ds p h (some n) at mw ih =
+    let m' : member_node (λ w k. member f store ds w k) ds (witness p) n ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ member_node (λ w k. member f store ds w k) ds (witness p) x | none ↦ false ]) at) ∙ mw in
+    ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover f store ds q k) ds p x | none ↦ false ]) at
+      ∙ node-complete ds (λ q k. cover f store ds q k) (λ w k. member f store ds w k) ih p n m'
+cover-complete-at f store ds p h none at mw ih = absurd (grind (mw, at))
+
+-- (E) An atom whose witness is a value of `h` is covered by `h`.
+pub cover-complete : (f : ℕ) (store : List Node) (ds : List Decl) → CompleteBy (λ q k. cover f store ds q k) (λ w k. member f store ds w k)
+cover-complete zero store ds q k mw = absurd (grind (mw))
+cover-complete (suc f) store ds q k mw = cover-complete-at f store ds q k (get_elem? store k) refl mw (cover-complete f store ds)
+
+-- ---- (A) An atom's values are values of the type it came from
+
+-- Membership in a list of atoms, and of a list of tuples of atoms.
+abbrev pub In : Atom → List Atom → Type 0
+In p [] = ⊥
+In p (q ∷ qs) = (p ≡ q) ⊎ In p qs
+
+abbrev pub InS : Atoms → List Atoms → Type 0
+InS ps [] = ⊥
+InS ps (qs ∷ qss) = (ps ≡ qs) ⊎ InS ps qss
+
+pub in-append : (p : Atom) (xs ys : List Atom) → In p (xs ++ ys) → In p xs ⊎ In p ys
+in-append p [] ys h = inr h
+in-append p (x ∷ xs) ys (inl e) = inl (inl e)
+in-append p (x ∷ xs) ys (inr h) = elim (in-append p xs ys h) [ | inl a ↦ inl (inr a) | inr b ↦ inr b ]
+
+pub ins-append : (ps : Atoms) (xs ys : List Atoms) → InS ps (xs ++ ys) → InS ps xs ⊎ InS ps ys
+ins-append ps [] ys h = inr h
+ins-append ps (x ∷ xs) ys (inl e) = inl (inl e)
+ins-append ps (x ∷ xs) ys (inr h) = elim (ins-append ps xs ys h) [ | inl a ↦ inl (inr a) | inr b ↦ inr b ]
+
+-- A tuple atom of `map atup`'s list is a tuple of one of its elements.
+pub in-map-atup : (p : Atom) (l : List Atoms) → In p (map atup l) → (ps : Atoms) × (p ≡ atup ps) × InS ps l
+in-map-atup p [] h = absurd h
+in-map-atup p (q ∷ qs) (inl e) = (q, e, inl refl)
+in-map-atup p (q ∷ qs) (inr h) = let r = in-map-atup p qs h in (r.0, r.1, inr r.2)
+
+pub ins-map-acons : (ps : Atoms) (a : Atom) (l : List Atoms) → InS ps (map (acons a) l) → (rest : Atoms) × (ps ≡ acons a rest) × InS rest l
+ins-map-acons ps a [] h = absurd h
+ins-map-acons ps a (q ∷ qs) (inl e) = (q, e, inl refl)
+ins-map-acons ps a (q ∷ qs) (inr h) = let r = ins-map-acons ps a qs h in (r.0, r.1, inr r.2)
+
+-- A choice of `flat_choose`: an atom of the first list before a choice of the rest.
+pub ins-flat : (ps : Atoms) (l : List Atom) (rest : List Atoms) → InS ps (flat_choose l rest)
+    → (p : Atom) × (r : Atoms) × (ps ≡ acons p r) × In p l × InS r rest
+ins-flat ps [] rest h = absurd h
+ins-flat ps (a ∷ l) rest h =
+    elim (ins-append ps (map (acons a) rest) (flat_choose l rest) h) [
+      inl here ↦ let r = ins-map-acons ps a rest here in (a, r.0, r.1, inl refl, r.2)
+    | inr there ↦ let r = ins-flat ps l rest there in (r.0, r.1, r.2, inr r.3, r.4)
+    ]
+
+abbrev pub AtomsSoundBy : List Decl → (ℕ → List Atom) → (Value → ℕ → Bool) → Type 0
+AtomsSoundBy ds a m = (k : ℕ) (p : Atom) (v : Value) → In p (a k) → valid ds v ≡ true → in_atom ds v p ≡ true → m v k ≡ true
+
+pub concat-sound : (ds : List Decl) (a : ℕ → List Atom) (m : Value → ℕ → Bool) → AtomsSoundBy ds a m → (xs : List ℕ) (p : Atom) (v : Value)
+    → In p (concat_atoms a xs) → valid ds v ≡ true → in_atom ds v p ≡ true → any_part m v xs ≡ true
+concat-sound ds a m ih [] p v h okv inp = absurd h
+concat-sound ds a m ih (x ∷ xs) p v h okv inp =
+    elim (in-append p (a x) (concat_atoms a xs) h) [
+      inl here ↦ grind (ih x p v here okv inp)
+    | inr there ↦ grind (concat-sound ds a m ih xs p v there okv inp)
+    ]
+
+pub product-sound : (ds : List Decl) (a : ℕ → List Atom) (m : Value → ℕ → Bool) → AtomsSoundBy ds a m → (xs : List ℕ) (ps : Atoms) (vs : Values)
+    → InS ps (product (map a xs)) → valid_all ds vs ≡ true → in_atoms ds vs ps ≡ true → each m vs xs ≡ true
+product-sound ds a m ih [] ps vnil h okv inp = refl
+product-sound ds a m ih [] ps (vcons w ws) h okv inp =
+    let e : ps ≡ anil = elim h [ | inl x ↦ x | inr y ↦ absurd y ] in
+    absurd (grind (subst (λ q. in_atoms ds (vcons w ws) q ≡ true) e inp))
+product-sound ds a m ih (x ∷ xs) ps vnil h okv inp =
+    let r = ins-flat ps (a x) (product (map a xs)) h in
+    absurd (grind (subst (λ q. in_atoms ds vnil q ≡ true) r.2 inp))
+product-sound ds a m ih (x ∷ xs) ps (vcons w ws) h okv inp =
+    let r = ins-flat ps (a x) (product (map a xs)) h in
+    let both : in_atoms ds (vcons w ws) (acons r.0 r.1) ≡ true = subst (λ q. in_atoms ds (vcons w ws) q ≡ true) r.2 inp in
+    let iw = and-l (in_atom ds w r.0) (in_atoms ds ws r.1) both in
+    let iws = and-r (in_atom ds w r.0) (in_atoms ds ws r.1) both in
+    let okw = and-l (valid ds w) (valid_all ds ws) okv in
+    let okws = and-r (valid ds w) (valid_all ds ws) okv in
+    grind (ih x r.0 w r.3 okw iw, product-sound ds a m ih xs r.1 ws r.4 okws iws)
+
+pub node-atoms-sound : (ds : List Decl) (a : ℕ → List Atom) (m : Value → ℕ → Bool) → AtomsSoundBy ds a m → (n : Node) (p : Atom) (v : Value)
+    → In p (atoms_node a n) → valid ds v ≡ true → in_atom ds v p ≡ true → member_node m ds v n ≡ true
+node-atoms-sound ds a m ih Any p v h okv inp = refl
+node-atoms-sound ds a m ih Bottom p v h okv inp = absurd h
+node-atoms-sound ds a m ih (Nominal e) p (inst d) h okv inp =
+    let q : p ≡ anom e = elim h [ | inl x ↦ x | inr y ↦ absurd y ] in
+    subst (λ r. in_atom ds (inst d) r ≡ true) q inp
+node-atoms-sound ds a m ih (Nominal e) p (tuple vs) h okv inp =
+    let q : p ≡ anom e = elim h [ | inl x ↦ x | inr y ↦ absurd y ] in
+    absurd (grind (subst (λ r. in_atom ds (tuple vs) r ≡ true) q inp))
+node-atoms-sound ds a m ih (Nominal e) p foreign h okv inp =
+    let q : p ≡ anom e = elim h [ | inl x ↦ x | inr y ↦ absurd y ] in
+    absurd (grind (subst (λ r. in_atom ds foreign r ≡ true) q inp))
+node-atoms-sound ds a m ih (Union xs) p v h okv inp = concat-sound ds a m ih xs p v h okv inp
+node-atoms-sound ds a m ih (Tuple xs) p (tuple vs) h okv inp =
+    let r = in-map-atup p (product (map a xs)) h in
+    let ins : in_atom ds (tuple vs) (atup r.0) ≡ true = subst (λ q. in_atom ds (tuple vs) q ≡ true) r.1 inp in
+    product-sound ds a m ih xs r.0 vs r.2 okv ins
+node-atoms-sound ds a m ih (Tuple xs) p (inst d) h okv inp =
+    let r = in-map-atup p (product (map a xs)) h in
+    absurd (grind (subst (λ q. in_atom ds (inst d) q ≡ true) r.1 inp))
+node-atoms-sound ds a m ih (Tuple xs) p foreign h okv inp =
+    let r = in-map-atup p (product (map a xs)) h in
+    absurd (grind (subst (λ q. in_atom ds foreign q ≡ true) r.1 inp))
+node-atoms-sound ds a m ih (Vararg xs t) p v h okv inp = absurd h
+node-atoms-sound ds a m ih (TypeOf t) p v h okv inp = absurd h
+
+pub atoms-sound-at : (f : ℕ) (store : List Node) (ds : List Decl) (k : ℕ) (p : Atom) (v : Value) (o : Option Node) → get_elem? store k ≡ o
+    → In p (atoms (suc f) store k) → valid ds v ≡ true → in_atom ds v p ≡ true
+    → AtomsSoundBy ds (λ j. atoms f store j) (λ w j. member f store ds w j) → member (suc f) store ds v k ≡ true
+atoms-sound-at f store ds k p v (some n) at h okv inp ih =
+    let h' : In p (atoms_node (λ j. atoms f store j) n) =
+      subst (λ l. In p l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f store j) x | none ↦ [] ]) at) h in
+    ap (λ o. elim o [ | some x ↦ member_node (λ w j. member f store ds w j) ds v x | none ↦ false ]) at
+      ∙ node-atoms-sound ds (λ j. atoms f store j) (λ w j. member f store ds w j) ih n p v h' okv inp
+atoms-sound-at f store ds k p v none at h okv inp ih =
+    absurd (subst (λ l. In p l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f store j) x | none ↦ [] ]) at) h)
+
+-- (A) A value of one of `h`'s atoms is a value of `h`.
+pub atoms-sound : (f : ℕ) (store : List Node) (ds : List Decl) → AtomsSoundBy ds (λ j. atoms f store j) (λ w j. member f store ds w j)
+atoms-sound zero store ds k p v h okv inp = absurd h
+atoms-sound (suc f) store ds k p v h okv inp = atoms-sound-at f store ds k p v (get_elem? store k) refl h okv inp (atoms-sound f store ds)
+
+-- ---- (B) Every value of a flat type is a value of one of its atoms
+
+pub in-app-l : (p : Atom) (xs ys : List Atom) → In p xs → In p (xs ++ ys)
+in-app-l p [] ys h = absurd h
+in-app-l p (x ∷ xs) ys (inl e) = inl e
+in-app-l p (x ∷ xs) ys (inr h) = inr (in-app-l p xs ys h)
+
+pub in-app-r : (p : Atom) (xs ys : List Atom) → In p ys → In p (xs ++ ys)
+in-app-r p [] ys h = h
+in-app-r p (x ∷ xs) ys h = inr (in-app-r p xs ys h)
+
+pub ins-app-l : (ps : Atoms) (xs ys : List Atoms) → InS ps xs → InS ps (xs ++ ys)
+ins-app-l ps [] ys h = absurd h
+ins-app-l ps (x ∷ xs) ys (inl e) = inl e
+ins-app-l ps (x ∷ xs) ys (inr h) = inr (ins-app-l ps xs ys h)
+
+pub ins-app-r : (ps : Atoms) (xs ys : List Atoms) → InS ps ys → InS ps (xs ++ ys)
+ins-app-r ps [] ys h = h
+ins-app-r ps (x ∷ xs) ys h = inr (ins-app-r ps xs ys h)
+
+pub in-map-atup-intro : (ps : Atoms) (l : List Atoms) → InS ps l → In (atup ps) (map atup l)
+in-map-atup-intro ps [] h = absurd h
+in-map-atup-intro ps (q ∷ qs) (inl e) = inl (ap atup e)
+in-map-atup-intro ps (q ∷ qs) (inr h) = inr (in-map-atup-intro ps qs h)
+
+pub ins-map-acons-intro : (a : Atom) (r : Atoms) (l : List Atoms) → InS r l → InS (acons a r) (map (acons a) l)
+ins-map-acons-intro a r [] h = absurd h
+ins-map-acons-intro a r (q ∷ qs) (inl e) = inl (ap (acons a) e)
+ins-map-acons-intro a r (q ∷ qs) (inr h) = inr (ins-map-acons-intro a r qs h)
+
+pub ins-flat-intro : (p : Atom) (r : Atoms) (l : List Atom) (rest : List Atoms) → In p l → InS r rest → InS (acons p r) (flat_choose l rest)
+ins-flat-intro p r [] rest h k = absurd h
+ins-flat-intro p r (q ∷ l) rest (inl e) k =
+    subst (λ x. InS (acons x r) (flat_choose (q ∷ l) rest)) (sym e)
+      (ins-app-l (acons q r) (map (acons q) rest) (flat_choose l rest) (ins-map-acons-intro q r rest k))
+ins-flat-intro p r (q ∷ l) rest (inr h) k =
+    ins-app-r (acons p r) (map (acons q) rest) (flat_choose l rest) (ins-flat-intro p r l rest h k)
+
+abbrev pub HasAtomBy : List Decl → (ℕ → List Atom) → (Value → ℕ → Bool) → (ℕ → Bool) → Type 0
+HasAtomBy ds a m fl = (k : ℕ) (v : Value) → fl k ≡ true → m v k ≡ true → (p : Atom) × In p (a k) × (in_atom ds v p ≡ true)
+
+pub concat-has : (ds : List Decl) (a : ℕ → List Atom) (m : Value → ℕ → Bool) (fl : ℕ → Bool) → HasAtomBy ds a m fl → (xs : List ℕ) (v : Value)
+    → flat_all fl xs ≡ true → any_part m v xs ≡ true → (p : Atom) × In p (concat_atoms a xs) × (in_atom ds v p ≡ true)
+concat-has ds a m fl ih [] v fh h = absurd (grind (h))
+concat-has ds a m fl ih (x ∷ xs) v fh h =
+    let fx = and-l (fl x) (flat_all fl xs) fh in
+    let fs = and-r (fl x) (flat_all fl xs) fh in
+    elim (dec (m v x)) [
+      inl here ↦ let r = ih x v fx here in (r.0, in-app-l r.0 (a x) (concat_atoms a xs) r.1, r.2)
+    | inr there ↦
+        let r = concat-has ds a m fl ih xs v fs (grind (h, there)) in (r.0, in-app-r r.0 (a x) (concat_atoms a xs) r.1, r.2)
+    ]
+
+pub product-has : (ds : List Decl) (a : ℕ → List Atom) (m : Value → ℕ → Bool) (fl : ℕ → Bool) → HasAtomBy ds a m fl → (xs : List ℕ) (vs : Values)
+    → flat_all fl xs ≡ true → each m vs xs ≡ true → (ps : Atoms) × InS ps (product (map a xs)) × (in_atoms ds vs ps ≡ true)
+product-has ds a m fl ih [] vnil fh h = (anil, inl refl, refl)
+product-has ds a m fl ih [] (vcons w ws) fh h = absurd (grind (h))
+product-has ds a m fl ih (x ∷ xs) vnil fh h = absurd (grind (h))
+product-has ds a m fl ih (x ∷ xs) (vcons w ws) fh h =
+    let fx = and-l (fl x) (flat_all fl xs) fh in
+    let fs = and-r (fl x) (flat_all fl xs) fh in
+    let hw = and-l (m w x) (each m ws xs) h in
+    let hs = and-r (m w x) (each m ws xs) h in
+    let r = ih x w fx hw in
+    let t = product-has ds a m fl ih xs ws fs hs in
+    (acons r.0 t.0, ins-flat-intro r.0 t.0 (a x) (product (map a xs)) r.1 t.1, grind (r.2, t.2))
+
+pub node-has : (ds : List Decl) (a : ℕ → List Atom) (m : Value → ℕ → Bool) (fl : ℕ → Bool) → HasAtomBy ds a m fl → (n : Node) (v : Value)
+    → flat_node fl n ≡ true → member_node m ds v n ≡ true → (p : Atom) × In p (atoms_node a n) × (in_atom ds v p ≡ true)
+node-has ds a m fl ih Any v fh h = (aany, inl refl, refl)
+node-has ds a m fl ih Bottom v fh h = absurd (grind (h))
+node-has ds a m fl ih (Nominal e) (inst d) fh h = (anom e, inl refl, h)
+node-has ds a m fl ih (Nominal e) (tuple vs) fh h = absurd (grind (h))
+node-has ds a m fl ih (Nominal e) foreign fh h = absurd (grind (h))
+node-has ds a m fl ih (Union xs) v fh h = concat-has ds a m fl ih xs v fh h
+node-has ds a m fl ih (Tuple xs) (tuple vs) fh h =
+    let r = product-has ds a m fl ih xs vs fh h in (atup r.0, in-map-atup-intro r.0 (product (map a xs)) r.1, r.2)
+node-has ds a m fl ih (Tuple xs) (inst d) fh h = absurd (grind (h))
+node-has ds a m fl ih (Tuple xs) foreign fh h = absurd (grind (h))
+node-has ds a m fl ih (Vararg xs t) v fh h = absurd (grind (fh))
+node-has ds a m fl ih (TypeOf t) v fh h = absurd (grind (h))
+
+pub atoms-has-at : (f : ℕ) (store : List Node) (ds : List Decl) (k : ℕ) (v : Value) (o : Option Node) → get_elem? store k ≡ o
+    → flat (suc f) store k ≡ true → member (suc f) store ds v k ≡ true
+    → HasAtomBy ds (λ j. atoms f store j) (λ w j. member f store ds w j) (λ j. flat f store j)
+    → (p : Atom) × In p (atoms (suc f) store k) × (in_atom ds v p ≡ true)
+atoms-has-at f store ds k v (some n) at fh h ih =
+    let fh' : flat_node (λ j. flat f store j) n ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ flat_node (λ j. flat f store j) x | none ↦ true ]) at) ∙ fh in
+    let h' : member_node (λ w j. member f store ds w j) ds v n ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ member_node (λ w j. member f store ds w j) ds v x | none ↦ false ]) at) ∙ h in
+    let r = node-has ds (λ j. atoms f store j) (λ w j. member f store ds w j) (λ j. flat f store j) ih n v fh' h' in
+    (r.0, subst (λ l. In r.0 l) (sym (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f store j) x | none ↦ [] ]) at)) r.1, r.2)
+atoms-has-at f store ds k v none at fh h ih = absurd (grind (h, at))
+
+-- (B) A value of `h`, when no `Vararg` is reachable from it, is a value of one of its atoms.
+pub atoms-has : (f : ℕ) (store : List Node) (ds : List Decl) → HasAtomBy ds (λ j. atoms f store j) (λ w j. member f store ds w j) (λ j. flat f store j)
+atoms-has zero store ds k v fh h = absurd (grind (h))
+atoms-has (suc f) store ds k v fh h = atoms-has-at f store ds k v (get_elem? store k) refl fh h (atoms-has f store ds)
+
+-- ---- An atom of a declared store names declarations, so its witness is valid
+
+abbrev mutual
+  pub atom_ok : List Decl → Atom → Bool
+  atom_ok ds (anom d) = ltb d (length ds)
+  atom_ok ds aany = true
+  atom_ok ds (atup ps) = atoms_ok ds ps
+  pub atoms_ok : List Decl → Atoms → Bool
+  atoms_ok ds anil = true
+  atoms_ok ds (acons p ps) = atom_ok ds p && atoms_ok ds ps
+
+mutual
+  pub witness-valid : (ds : List Decl) (p : Atom) → atom_ok ds p ≡ true → valid ds (witness p) ≡ true
+  witness-valid ds (anom d) h = h
+  witness-valid ds aany h = refl
+  witness-valid ds (atup ps) h = witnesses-valid ds ps h
+  pub witnesses-valid : (ds : List Decl) (ps : Atoms) → atoms_ok ds ps ≡ true → valid_all ds (witnesses ps) ≡ true
+  witnesses-valid ds anil h = refl
+  witnesses-valid ds (acons p ps) h =
+    grind (witness-valid ds p (and-l (atom_ok ds p) (atoms_ok ds ps) h), witnesses-valid ds ps (and-r (atom_ok ds p) (atoms_ok ds ps) h))
+
+abbrev pub OkBy : List Decl → (ℕ → List Atom) → Type 0
+OkBy ds a = (k : ℕ) (p : Atom) → In p (a k) → atom_ok ds p ≡ true
+
+pub concat-ok : (ds : List Decl) (a : ℕ → List Atom) → OkBy ds a → (xs : List ℕ) (p : Atom) → In p (concat_atoms a xs) → atom_ok ds p ≡ true
+concat-ok ds a ih [] p h = absurd h
+concat-ok ds a ih (x ∷ xs) p h =
+    elim (in-append p (a x) (concat_atoms a xs) h) [ | inl here ↦ ih x p here | inr there ↦ concat-ok ds a ih xs p there ]
+
+pub product-ok : (ds : List Decl) (a : ℕ → List Atom) → OkBy ds a → (xs : List ℕ) (ps : Atoms) → InS ps (product (map a xs)) → atoms_ok ds ps ≡ true
+product-ok ds a ih [] ps h =
+    let e : ps ≡ anil = elim h [ | inl x ↦ x | inr y ↦ absurd y ] in subst (λ q. atoms_ok ds q ≡ true) (sym e) refl
+product-ok ds a ih (x ∷ xs) ps h =
+    let r = ins-flat ps (a x) (product (map a xs)) h in
+    subst (λ q. atoms_ok ds q ≡ true) (sym r.2) (grind (ih x r.0 r.3, product-ok ds a ih xs r.1 r.4))
+
+pub node-ok : (ds : List Decl) (a : ℕ → List Atom) → OkBy ds a → (n : Node) → declared_node ds n ≡ true → (p : Atom)
+    → In p (atoms_node a n) → atom_ok ds p ≡ true
+node-ok ds a ih Any dn p h = let e : p ≡ aany = elim h [ | inl x ↦ x | inr y ↦ absurd y ] in subst (λ q. atom_ok ds q ≡ true) (sym e) refl
+node-ok ds a ih Bottom dn p h = absurd h
+node-ok ds a ih (Nominal e) dn p h = let q : p ≡ anom e = elim h [ | inl x ↦ x | inr y ↦ absurd y ] in subst (λ r. atom_ok ds r ≡ true) (sym q) dn
+node-ok ds a ih (Union xs) dn p h = concat-ok ds a ih xs p h
+node-ok ds a ih (Tuple xs) dn p h =
+    let r = in-map-atup p (product (map a xs)) h in subst (λ q. atom_ok ds q ≡ true) (sym r.1) (product-ok ds a ih xs r.0 r.2)
+node-ok ds a ih (Vararg xs t) dn p h = absurd h
+node-ok ds a ih (TypeOf t) dn p h = absurd h
+
+pub atoms-ok-at : (f : ℕ) (store : List Node) (ds : List Decl) → Declared store ds → (k : ℕ) (p : Atom) (o : Option Node) → get_elem? store k ≡ o
+    → In p (atoms (suc f) store k) → OkBy ds (λ j. atoms f store j) → atom_ok ds p ≡ true
+atoms-ok-at f store ds dec_ok k p (some n) at h ih =
+    node-ok ds (λ j. atoms f store j) ih n (dec_ok k n at) p
+      (subst (λ l. In p l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f store j) x | none ↦ [] ]) at) h)
+atoms-ok-at f store ds dec_ok k p none at h ih =
+    absurd (subst (λ l. In p l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f store j) x | none ↦ [] ]) at) h)
+
+pub atoms-ok : (f : ℕ) (store : List Node) (ds : List Decl) → Declared store ds → OkBy ds (λ j. atoms f store j)
+atoms-ok zero store ds dec_ok k p h = absurd h
+atoms-ok (suc f) store ds dec_ok k p h = atoms-ok-at f store ds dec_ok k p (get_elem? store k) refl h (atoms-ok f store ds dec_ok)
+
+-- ---- The decision
+
+pub covered-at : (c : Atom → Bool) (l : List Atom) (p : Atom) → all_covered c l ≡ true → In p l → c p ≡ true
+covered-at c [] p h i = absurd i
+covered-at c (q ∷ l) p h (inl e) = subst (λ r. c r ≡ true) (sym e) (and-l (c q) (all_covered c l) h)
+covered-at c (q ∷ l) p h (inr i) = covered-at c l p (and-r (c q) (all_covered c l) h) i
+
+pub covered-intro : (c : Atom → Bool) (l : List Atom) → ((p : Atom) → In p l → c p ≡ true) → all_covered c l ≡ true
+covered-intro c [] k = refl
+covered-intro c (q ∷ l) k = grind (k q (inl refl), covered-intro c l (λ p i. k p (inr i)))
+
+-- `is_sub` is sound: when it holds, `a <: b`. No `Vararg` is reachable from `a` (this layer, #560).
+pub is_sub-sound : (store : List Node) (ds : List Decl) (a b : ℕ) → DeclsOk ds → flat (length store) store a ≡ true
+    → is_sub store ds a b ≡ true → subtype store ds a b
+is_sub-sound store ds a b ok fl h v okv ma =
+    let r = atoms-has (length store) store ds a v fl ma in
+    let cv = covered-at (λ p. cover (length store) store ds p b) (atoms (length store) store a) r.0 h r.1 in
+    cover-sound (length store) store ds ok r.0 b v okv cv r.2
+
+-- `is_sub` is complete: when `a <: b`, it holds. Every nominal node names a declaration.
+pub is_sub-complete : (store : List Node) (ds : List Decl) (a b : ℕ) → Declared store ds → subtype store ds a b → is_sub store ds a b ≡ true
+is_sub-complete store ds a b decl sub =
+    covered-intro (λ p. cover (length store) store ds p b) (atoms (length store) store a) (λ p i.
+      let wv = witness-valid ds p (atoms-ok (length store) store ds decl a p i) in
+      let wa = atoms-sound (length store) store ds a p (witness p) i wv (witness-in ds p) in
+      cover-complete (length store) store ds p b (sub (witness p) wv wa))
