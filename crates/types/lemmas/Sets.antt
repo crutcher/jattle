@@ -9,6 +9,8 @@ from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
 from Rattle.types.specs use nominal_le, reaches
+from Rattle.types.types use builtins-NO_SUPER
+from std.Logic use ◌⊎◌
 from Rattle.types.specs.Sets use Value, inst, tuple, member, member_node, mem, subtype, valid, WellFormed, parts_below
 from Rattle.types.specs use intern, find
 from Rattle.types.specs.Lemmas.Store use at-snoc
@@ -66,3 +68,98 @@ intern-wf-by store n none found wf below =
 pub intern-wf : (store : List Node) (n : Node) → WellFormed store → parts_below n (length store) ≡ true
     → WellFormed (intern store n).0
 intern-wf store n wf below = intern-wf-by store n (find store n) refl wf below
+
+-- ---- Nominal subtyping is transitive, and is set inclusion
+
+-- Declarations come after their supertypes.
+abbrev pub DeclsOk : List Decl → Type 0
+DeclsOk ds = (i : ℕ) (d : Decl) → get_elem? ds i ≡ some d → (Decl.sup d ≡ builtins-NO_SUPER) ⊎ (Decl.sup d < i)
+
+pub dec : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+dec true = inl refl
+dec false = inr refl
+
+pub reaches-same : (g : ℕ) (ds : List Decl) (a b : ℕ) → a ≡ b → reaches g ds a b ≡ true
+reaches-same zero ds a b e = grind (e)
+reaches-same (suc g) ds a b e = grind (e)
+
+-- A path that isn't empty takes a step to the supertype.
+pub reaches-step : (f : ℕ) (ds : List Decl) (a b : ℕ) → reaches (suc f) ds a b ≡ true → (eqb a b ≡ false)
+    → (d : Decl) → get_elem? ds a ≡ some d → (eqb (Decl.sup d) builtins-NO_SUPER ≡ false) × (reaches f ds (Decl.sup d) b ≡ true)
+reaches-step f ds a b r ne d at =
+    elim (dec (eqb (Decl.sup d) builtins-NO_SUPER)) [
+      inl top ↦ absurd (grind (r, ne, at, top))
+    | inr up ↦ (up, grind (r, ne, at, up))
+    ]
+
+-- A declaration with a path to somewhere is declared, or is already there.
+pub reaches-at : (f : ℕ) (ds : List Decl) (a b : ℕ) → reaches (suc f) ds a b ≡ true → (eqb a b ≡ false)
+    → (o : Option Decl) → get_elem? ds a ≡ o → (d : Decl) × (get_elem? ds a ≡ some d)
+reaches-at f ds a b r ne (some d) at = (d, at)
+reaches-at f ds a b r ne none at = absurd (grind (r, ne, at))
+
+-- More fuel finds every path that less does.
+pub reaches-le : (f g : ℕ) (ds : List Decl) (a b : ℕ) → f ≤ g → reaches f ds a b ≡ true → reaches g ds a b ≡ true
+reaches-le zero g ds a b le r = reaches-same g ds a b (grind (r))
+reaches-le (suc f) zero ds a b le r = absurd (omega (le))
+reaches-le (suc f) (suc g) ds a b le r =
+    elim (dec (eqb a b)) [
+      inl e ↦ reaches-same (suc g) ds a b (grind (e))
+    | inr ne ↦
+        let found = reaches-at f ds a b r ne (get_elem? ds a) refl in
+        let st = reaches-step f ds a b r ne found.0 found.1 in
+        let more = reaches-le f g ds (Decl.sup found.0) b (omega (le)) st.1 in
+        grind (ne, found.1, st.0, more)
+    ]
+
+-- Paths compose.
+pub reaches-trans : (f g : ℕ) (ds : List Decl) (a b c : ℕ) → reaches f ds a b ≡ true → reaches g ds b c ≡ true → reaches (f + g) ds a c ≡ true
+reaches-trans zero g ds a b c ab bc =
+    let e : a ≡ b = grind (ab) in
+    subst (λ x. reaches (0 + g) ds x c ≡ true) (sym e) (reaches-le g (0 + g) ds b c (omega) bc)
+reaches-trans (suc f) g ds a b c ab bc =
+    elim (dec (eqb a b)) [
+      inl e ↦
+        let same : a ≡ b = grind (e) in
+        subst (λ x. reaches (suc f + g) ds x c ≡ true) (sym same) (reaches-le g (suc f + g) ds b c (omega) bc)
+    | inr ne ↦
+        let found = reaches-at f ds a b ab ne (get_elem? ds a) refl in
+        let st = reaches-step f ds a b ab ne found.0 found.1 in
+        let rest = reaches-trans f g ds (Decl.sup found.0) b c st.1 bc in
+        let fuel : suc f + g ≡ suc (f + g) = omega in
+        let stepped : reaches (suc (f + g)) ds a c ≡ true =
+          elim (dec (eqb a c)) [ | inl ac ↦ grind (ac) | inr ac ↦ grind (ac, found.1, st.0, rest) ] in
+        subst (λ k. reaches k ds a c ≡ true) (sym fuel) stepped
+    ]
+
+-- With declarations after their supertypes, a path from `a` needs at most `a + 1` steps.
+pub reaches-bound : (f : ℕ) (ds : List Decl) (a b : ℕ) → DeclsOk ds → reaches f ds a b ≡ true → reaches (suc a) ds a b ≡ true
+reaches-bound zero ds a b ok r = reaches-same (suc a) ds a b (grind (r))
+reaches-bound (suc f) ds a b ok r =
+    elim (dec (eqb a b)) [
+      inl e ↦ reaches-same (suc a) ds a b (grind (e))
+    | inr ne ↦
+        let found = reaches-at f ds a b r ne (get_elem? ds a) refl in
+        let st = reaches-step f ds a b r ne found.0 found.1 in
+        let s = Decl.sup found.0 in
+        let below : s < a = elim (ok a found.0 found.1) [ | inl top ↦ absurd (grind (top, st.0)) | inr lt ↦ lt ] in
+        let near = reaches-bound f ds s b ok st.1 in
+        let fits = reaches-le (suc s) a ds s b (omega (below)) near in
+        grind (ne, found.1, st.0, fits)
+    ]
+
+pub nominal-trans : (ds : List Decl) (d a b : ℕ) → DeclsOk ds → d < length ds → nominal_le ds d a ≡ true → nominal_le ds a b ≡ true
+    → nominal_le ds d b ≡ true
+nominal-trans ds d a b ok declared da ab =
+    let both = reaches-trans (length ds) (length ds) ds d a b da ab in
+    reaches-le (suc d) (length ds) ds d b (omega (declared)) (reaches-bound (length ds + length ds) ds d b ok both)
+
+-- Nominal subtyping is set inclusion: what reaches `b` is a subtype of it.
+pub nominal-subtype : (store : List Node) (ds : List Decl) (a b ha hb : ℕ) → DeclsOk ds → get_elem? store ha ≡ some (Nominal a)
+    → get_elem? store hb ≡ some (Nominal b) → nominal_le ds a b ≡ true → subtype store ds ha hb
+nominal-subtype store ds a b ha hb ok at_a at_b ab (inst d) valid_v m =
+    let da : nominal_le ds d a ≡ true = sym (mem-at store ds (inst d) ha (Nominal a) at_a) ∙ m in
+    let declared : d < length ds = grind (valid_v) in
+    mem-at store ds (inst d) hb (Nominal b) at_b ∙ nominal-trans ds d a b ok declared da ab
+nominal-subtype store ds a b ha hb ok at_a at_b ab (tuple vs) valid_v m =
+    absurd (grind (sym (mem-at store ds (tuple vs) ha (Nominal a) at_a) ∙ m))
