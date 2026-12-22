@@ -6,6 +6,11 @@
 # A crate's file defines `OPS`, a Dict from each operation's name to a function of its operands, as
 # `BigInt`s. A function may return `:error` where the driver reports an error.
 
+# A case's text, or its bytes, from the integer difftest.py encodes them in (big-endian, as each table
+# reads its operands). Every table may use these: they come before its `include`.
+bytes_of(t) = iszero(t) ? UInt8[] : UInt8.(reverse(digits(t, base = 256)))
+text_of(t) = String(bytes_of(t))
+
 include(ARGS[1])
 
 show_result(x::Bool) = x ? "1" : "0"

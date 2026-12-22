@@ -2,7 +2,6 @@
 
 const JS = Base.JuliaSyntax
 
-text_of(t) = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
 
 sx(x::Symbol) = ":" * string(x)
 sx(x::Bool) = string(x)

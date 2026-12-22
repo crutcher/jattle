@@ -1140,6 +1140,14 @@ def gen_report_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
+# The `types` oracle's leaves (tools/julia/difftest/types.jl's `LEAVES`), by their bytes, and its
+# constructions: a union, tuple or `Vararg` tuple of the last n types (the base plus n), `Type{t}` and
+# `Core.TypeEgal{t}` of the last one.
+(INT64, INT8, FLOAT64, BOOL, NOTHING, REAL, INTEGER, SIGNED, ANY, BOTTOM, NUMBER, DATATYPE, UNION_T, UNIONALL,
+ TYPEEQ, TYPEOFBOTTOM) = range(16)
+UNION_OF, TUPLE_OF, VARARG_OF, TYPE_OF, EGAL_OF = 16, 32, 48, 64, 65
+
+
 def gen_type_program(c):
     """A program of type constructions for the `types` driver (#561): leaves (builtins, `Any`,
     `Union{}`, the kinds), `Type{t}`, `Core.TypeEgal{t}` (#655), unions of up to 4, tuples of up to 4,
@@ -1148,25 +1156,26 @@ def gen_type_program(c):
     for i in range(1 + c.draw(9)):
         k = c.draw(11)
         if k < 5 or i < 2:
-            out.append(c.draw(15))
+            out.append(c.draw(TYPEOFBOTTOM))
         elif k == 10:
-            out.append(64)
+            out.append(TYPE_OF)
         elif k == 11:
-            out.append(65)
+            out.append(EGAL_OF)
         elif k < 7:
-            out.append(16 + 1 + c.draw(3))
+            out.append(UNION_OF + 1 + c.draw(3))
         elif k < 9:
-            out.append(32 + c.draw(4))
+            out.append(TUPLE_OF + c.draw(4))
         else:
-            out.append(48 + c.draw(3))
+            out.append(VARARG_OF + c.draw(3))
     # End on a construction or two, so that the result is mostly a union or a tuple.
     for _ in range(1 + c.draw(1)):
-        out.append([16 + 2, 16 + 3, 32 + 2, 48 + 1][c.draw(3)])
+        out.append([UNION_OF + 2, UNION_OF + 3, TUPLE_OF + 2, VARARG_OF + 1][c.draw(3)])
     return int.from_bytes(bytes(out), "big")
 
 
 # Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
-MS_LEAVES = [0, 6, 5, 8, 7, 2, 1, 11, 12, 15, 14, 13, 3, 4, 10, 9]
+MS_LEAVES = [INT64, INTEGER, REAL, ANY, SIGNED, FLOAT64, INT8, DATATYPE, UNION_T, TYPEOFBOTTOM, TYPEEQ, UNIONALL,
+             BOOL, NOTHING, NUMBER, BOTTOM]
 
 
 def ms_tree(c, d, egal=False):
@@ -1217,23 +1226,23 @@ def ms_emit(t, out):
         out.append(t[1])
     elif kind == "type":
         ms_emit(t[1], out)
-        out.append(64)
+        out.append(TYPE_OF)
     elif kind == "egal":
         ms_emit(t[1], out)
-        out.append(65)
+        out.append(EGAL_OF)
     elif kind == "union":
         for x in t[1]:
             ms_emit(x, out)
-        out.append(16 + len(t[1]))
+        out.append(UNION_OF + len(t[1]))
     elif kind == "tuple":
         for x in t[1]:
             ms_emit(x, out)
-        out.append(32 + len(t[1]))
+        out.append(TUPLE_OF + len(t[1]))
     else:
         for x in t[1]:
             ms_emit(x, out)
         ms_emit(t[2], out)
-        out.append(48 + len(t[1]))
+        out.append(VARARG_OF + len(t[1]))
 
 
 def gen_ms_program(c):
@@ -1241,7 +1250,7 @@ def gen_ms_program(c):
     often ordered: `Any` first (a program can't start with byte 0, `Int64`), then the two."""
     a = ms_tree(c, 3, egal=True)
     b = ms_mutate(c, a) if c.draw(2) > 0 else ms_tree(c, 3, egal=True)
-    out = bytearray([8])
+    out = bytearray([ANY])
     ms_emit(a, out)
     ms_emit(b, out)
     return int.from_bytes(bytes(out), "big")
@@ -1249,30 +1258,32 @@ def gen_ms_program(c):
 
 # Concrete argument types for a call: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`. What each leaf
 # admits of them.
-CALL_LEAVES = [0, 1, 2, 3, 4]
-ADMITS = {0: [0], 1: [1], 2: [2], 3: [3], 4: [4], 5: [0, 1, 2, 3], 6: [0, 1, 3], 7: [0, 1], 8: [0, 1, 2, 3, 4], 10: [0, 1, 2, 3]}
+CALL_LEAVES = [INT64, INT8, FLOAT64, BOOL, NOTHING]
+ADMITS = {INT64: [INT64], INT8: [INT8], FLOAT64: [FLOAT64], BOOL: [BOOL], NOTHING: [NOTHING],
+          REAL: [INT64, INT8, FLOAT64, BOOL], INTEGER: [INT64, INT8, BOOL], SIGNED: [INT64, INT8],
+          ANY: [INT64, INT8, FLOAT64, BOOL, NOTHING], NUMBER: [INT64, INT8, FLOAT64, BOOL]}
 # Types passed as values (#655): the argument's type is `Core.TypeEgal{T}` (the driver's op 65), which
 # `Type{T}`, `DataType` (for these, all datatypes), `Any` and `Type` admit.
-TYPE_ARGS = [0, 1, 2, 3, 4, 6, 8, 11]
+TYPE_ARGS = [INT64, INT8, FLOAT64, BOOL, NOTHING, INTEGER, ANY, DATATYPE]
 
 
 def type_arg(c):
     """A type value's argument type: a leaf, then `Core.TypeEgal{…}` of it."""
-    return [TYPE_ARGS[c.draw(len(TYPE_ARGS) - 1)], 65]
+    return [TYPE_ARGS[c.draw(len(TYPE_ARGS) - 1)], EGAL_OF]
 
 
 def call_elem(c, t):
     """An argument type, as bytes, that `t` admits when one can be read off it (a concrete type, or a
     type value for `Type{T}`, `DataType` and now and then `Any`); else any."""
-    if t[0] == "leaf" and t[1] == 11:
+    if t[0] == "leaf" and t[1] == DATATYPE:
         return type_arg(c)
     if t[0] == "leaf" and t[1] in ADMITS:
-        if t[1] == 8 and c.draw(3) == 0:
+        if t[1] == ANY and c.draw(3) == 0:
             return type_arg(c)
         xs = ADMITS[t[1]]
         return [xs[c.draw(len(xs) - 1)]]
     if t[0] == "type" and t[1][0] == "leaf" and t[1][1] in TYPE_ARGS:
-        return [t[1][1], 65]
+        return [t[1][1], EGAL_OF]
     if t[0] == "union":
         return call_elem(c, t[1][c.draw(len(t[1]) - 1)])
     return type_arg(c) if c.draw(4) == 0 else [CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)]]
@@ -1281,7 +1292,7 @@ def call_elem(c, t):
 def no_bottom(t):
     """`t` with each `Union{}` leaf made `Any`, so that no tuple in it holds `Union{}`."""
     if t[0] == "leaf":
-        return ("leaf", 8) if t[1] == 9 else t
+        return ("leaf", ANY) if t[1] == BOTTOM else t
     if t[0] in ("type", "egal"):
         return t
     if t[0] == "va":

@@ -2,7 +2,6 @@
 
 const JS = Base.JuliaSyntax
 
-text_of(t) = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
 
 # The text of t's ParseError, as `showerror` writes it, the file named FILE, as hex bytes; `ok` if t
 # parses with no error. Warnings alone raise nothing, as in `include`.
