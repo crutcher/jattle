@@ -32,3 +32,6 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.show_type` | `show::show_type` is `specs/Show.antt`'s `show_type` | proved: `show_type` | |
 | `types.show_type-julia` | `show_type` prints as Julia 1.14's `repr` | checked: `prints_as_julia` | `types.show_type` |
 | `types.normal-julia` | Unions and tuples of builtins, nested, normalize and print as Julia 1.14 does | checked: `difftest types normal` | `types.union_of`, `types.tuple_of`, `types.show_type` |
+| `types.member-ext` | in a well-formed store, a handle's values don't change with more fuel or a grown store | proved: `member-ext` | |
+| `types.union_of-sorted` | flattening, dropping subsumed components and sorting keep the arguments' values | proved: `sorted-mem` | `types.member-ext`, `types.is_sub-sound` |
+| `types.union_of-members` | `union_of` keeps the arguments' values (the merge and the union node too) | open: #561 | `types.union_of-sorted` |

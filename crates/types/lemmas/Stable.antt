@@ -1,0 +1,110 @@
+-- Membership in a well-formed store is stable (#561): with more fuel than a handle, and in a store
+-- that agrees with it below its length (one that interning grew), a handle's values are the same.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs use intern, find
+from Rattle.types.specs.Sets use Value, Values, inst, tuple, foreign, vnil, vcons, member, member_node, any_part, each, each_then, all_of,
+    mem, WellFormed, parts_below, all_below
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+
+-- Two membership rules that agree on every handle below `h`.
+abbrev pub Agree : (Value → ℕ → Bool) → (Value → ℕ → Bool) → ℕ → Type 0
+Agree m m' h = (w : Value) (k : ℕ) → k < h → m w k ≡ m' w k
+
+pub below-l : (x h : ℕ) (xs : List ℕ) → all_below (x ∷ xs) h ≡ true → x < h
+below-l x h xs b = grind (and-l (ltb x h) (all_below xs h) b)
+
+pub below-r : (x h : ℕ) (xs : List ℕ) → all_below (x ∷ xs) h ≡ true → all_below xs h ≡ true
+below-r x h xs b = and-r (ltb x h) (all_below xs h) b
+
+pub any-cong : (m m' : Value → ℕ → Bool) (h : ℕ) → Agree m m' h → (v : Value) (xs : List ℕ) → all_below xs h ≡ true
+    → any_part m v xs ≡ any_part m' v xs
+any-cong m m' h ag v [] b = refl
+any-cong m m' h ag v (x ∷ xs) b = grind (ag v x (below-l x h xs b), any-cong m m' h ag v xs (below-r x h xs b))
+
+pub all_of-cong : (m m' : Value → ℕ → Bool) (h : ℕ) → Agree m m' h → (vs : Values) (r : ℕ) → r < h → all_of m vs r ≡ all_of m' vs r
+all_of-cong m m' h ag vnil r lt = refl
+all_of-cong m m' h ag (vcons v vs) r lt = grind (ag v r lt, all_of-cong m m' h ag vs r lt)
+
+pub each-cong : (m m' : Value → ℕ → Bool) (h : ℕ) → Agree m m' h → (vs : Values) (xs : List ℕ) → all_below xs h ≡ true
+    → each m vs xs ≡ each m' vs xs
+each-cong m m' h ag vnil [] b = refl
+each-cong m m' h ag vnil (x ∷ xs) b = refl
+each-cong m m' h ag (vcons v vs) [] b = refl
+each-cong m m' h ag (vcons v vs) (x ∷ xs) b = grind (ag v x (below-l x h xs b), each-cong m m' h ag vs xs (below-r x h xs b))
+
+pub each_then-cong : (m m' : Value → ℕ → Bool) (h : ℕ) → Agree m m' h → (vs : Values) (xs : List ℕ) (r : ℕ) → all_below xs h ≡ true → r < h
+    → each_then m vs xs r ≡ each_then m' vs xs r
+each_then-cong m m' h ag vs [] r b lt = all_of-cong m m' h ag vs r lt
+each_then-cong m m' h ag vnil (x ∷ xs) r b lt = refl
+each_then-cong m m' h ag (vcons v vs) (x ∷ xs) r b lt =
+    grind (ag v x (below-l x h xs b), each_then-cong m m' h ag vs xs r (below-r x h xs b) lt)
+
+-- A node's rule reads its parts' membership only.
+pub node-cong : (m m' : Value → ℕ → Bool) (h : ℕ) → Agree m m' h → (ds : List Decl) (v : Value) (n : Node) → parts_below n h ≡ true
+    → member_node m ds v n ≡ member_node m' ds v n
+node-cong m m' h ag ds v Any b = refl
+node-cong m m' h ag ds v Bottom b = refl
+node-cong m m' h ag ds (inst d) (Nominal e) b = refl
+node-cong m m' h ag ds (tuple vs) (Nominal e) b = refl
+node-cong m m' h ag ds foreign (Nominal e) b = refl
+node-cong m m' h ag ds v (Union xs) b = any-cong m m' h ag v xs b
+node-cong m m' h ag ds (tuple vs) (Tuple xs) b = each-cong m m' h ag vs xs b
+node-cong m m' h ag ds (inst d) (Tuple xs) b = refl
+node-cong m m' h ag ds foreign (Tuple xs) b = refl
+node-cong m m' h ag ds (tuple vs) (Vararg xs r) b =
+    each_then-cong m m' h ag vs xs r (and-l (all_below xs h) (ltb r h) b) (grind (and-r (all_below xs h) (ltb r h) b))
+node-cong m m' h ag ds (inst d) (Vararg xs r) b = refl
+node-cong m m' h ag ds foreign (Vararg xs r) b = refl
+node-cong m m' h ag ds v (TypeOf t) b = refl
+
+-- A store that agrees with `store` below its length.
+abbrev pub Prefix : List Node → List Node → Type 0
+Prefix store store' = (k : ℕ) → k < length store → get_elem? store' k ≡ get_elem? store k
+
+pub lt-some : (l : List Node) (h : ℕ) → h < length l → get_elem? l h ≡ none → ⊥
+lt-some [] h lt e = grind (lt)
+lt-some (x ∷ xs) zero lt e = grind (e)
+lt-some (x ∷ xs) (suc h) lt e = lt-some xs h (grind (lt)) e
+
+pub member-ext-at : (f g : ℕ) (store store' : List Node) (ds : List Decl) → WellFormed store → Prefix store store' → (h : ℕ) → h < length store
+    → (o : Option Node) → get_elem? store h ≡ o
+    → ((k : ℕ) → k < h → (w : Value) → member f store' ds w k ≡ member g store ds w k)
+    → (v : Value) → member (suc f) store' ds v h ≡ member (suc g) store ds v h
+member-ext-at f g store store' ds wf pre h lt (some n) at ih v =
+    let at' : get_elem? store' h ≡ some n = pre h lt ∙ at in
+    let l : member (suc f) store' ds v h ≡ member_node (λ w k. member f store' ds w k) ds v n =
+      ap (λ o. elim o [ | some x ↦ member_node (λ w k. member f store' ds w k) ds v x | none ↦ false ]) at' in
+    let r : member (suc g) store ds v h ≡ member_node (λ w k. member g store ds w k) ds v n =
+      ap (λ o. elim o [ | some x ↦ member_node (λ w k. member g store ds w k) ds v x | none ↦ false ]) at in
+    l ∙ node-cong (λ w k. member f store' ds w k) (λ w k. member g store ds w k) h (λ w k kl. ih k kl w) ds v n (wf h n at) ∙ sym r
+member-ext-at f g store store' ds wf pre h lt none at ih v = absurd (lt-some store h lt at)
+
+-- With fuel above `h`, the same values in `store` and in a store that agrees with it.
+pub member-ext : (f g : ℕ) (store store' : List Node) (ds : List Decl) → WellFormed store → Prefix store store' → (h : ℕ) → h < length store
+    → suc h ≤ f → suc h ≤ g → (v : Value) → member f store' ds v h ≡ member g store ds v h
+member-ext zero g store store' ds wf pre h lt lf lg v = absurd (grind (lf))
+member-ext (suc f) zero store store' ds wf pre h lt lf lg v = absurd (grind (lg))
+member-ext (suc f) (suc g) store store' ds wf pre h lt lf lg v =
+    member-ext-at f g store store' ds wf pre h lt (get_elem? store h) refl
+      (λ k kl w. member-ext f g store store' ds wf pre k (grind (kl, lt)) (grind (kl, lf)) (grind (kl, lg)) w) v
+
+-- `mem` in a grown store.
+pub mem-ext : (store store' : List Node) (ds : List Decl) → WellFormed store → Prefix store store' → length store ≤ length store'
+    → (h : ℕ) → h < length store → (v : Value) → mem store' ds v h ≡ mem store ds v h
+mem-ext store store' ds wf pre le h lt v = member-ext (length store') (length store) store store' ds wf pre h lt (grind (lt, le)) (grind (lt)) v
+
+-- Appending, and interning, agree below the length.
+pub prefix-append : (store e : List Node) → Prefix store (store ++ e)
+prefix-append [] e k lt = absurd (grind (lt))
+prefix-append (x ∷ xs) e zero lt = refl
+prefix-append (x ∷ xs) e (suc k) lt = prefix-append xs e k (grind (lt))
+
+pub prefix-refl : (store : List Node) → Prefix store store
+prefix-refl store k lt = refl
