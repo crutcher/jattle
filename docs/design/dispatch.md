@@ -353,6 +353,14 @@ M7's model:
      changing;
    - **4c:** `define_method` and `latestworld` in the IR and eval, with frames, fuel and the depth
      limit;
-   - **4d:** lowering function definitions, with conformance programs;
+   - **4d:** lowering function definitions, with conformance programs. As built (#656): calls of
+     Main's names with Base's builtins behind them; lowering names Main for a call's callee, read
+     when the call runs (1.14 reads it first, which needs the builtins as values, #667); `function`
+     forms through desugaring, scopes (a body is a hard scope in an id space of its own, `#self#`
+     first) and linearizing to 1.14's statements, each body its own `CodeInfo`, numbered across the
+     program; a program's bodies an `Option` (none before its first definition, when lowering's
+     theorem holds; some after, when a call dispatches even with no methods); and Julia's errors for a
+     definition over a value, an assignment to a function's name and a repeated parameter. The
+     ambiguity's message is #642's;
    - **4e:** `TypeEgal`, and type-valued arguments.
 5. **`MethodError` messages:** no method and ambiguous, then the closest candidates.
