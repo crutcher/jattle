@@ -36,6 +36,14 @@ function build(t)
     isempty(st) ? nothing : st[end]
 end
 
+# The top type's flags, as three digits.
+function flags_of(t)
+    st = try stack_of(t) catch; return "error" end
+    isempty(st) && return "empty"
+    x = st[end]
+    string(Int(isconcretetype(x)), Int(Base.isdispatchtuple(x)), Int(isbitstype(x)))
+end
+
 # Whether the type below the top is `<:` the top.
 function sub_of(t)
     st = try stack_of(t) catch; return "error" end
@@ -65,4 +73,6 @@ const OPS = Dict(
     "idem" => idem_of,
     # `<:` on the two types on top.
     "sub" => sub_of,
+    # The memoized flags: isconcretetype, isdispatchtuple, isbitstype.
+    "flags" => flags_of,
 )

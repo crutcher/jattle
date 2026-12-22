@@ -46,3 +46,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.union_of-idem` | normalizing a normal union's components again gives it back | checked: `difftest types idem` (30,000 generated unions; its proof is #588) | `types.union_of` |
 | `types.kinds` | `kinds::kinds` is `specs/Kinds.antt`'s `kinds` | proved: `kinds` | |
 | `types.kinds-julia` | `kinds` is Julia 1.14's `typeeq_kind_mask` on Stage A's types | checked: `kinds_as_julia` | `types.kinds` |
+| `types.flags` | `flags::is_concrete` and `flags::is_dispatch_tuple` are `specs/Flags.antt`'s `isconcretetype` and `isdispatchtuple` | proved: `is_concrete` | |
+| `types.isconcretetype-sound` | a concrete type has a valid value, and any two of its values share a tag, when declared supertypes are abstract | proved: `isconcretetype-sound` | |
+| `types.isdispatchtuple-sound` | a dispatch tuple has a valid value, and any two of its values share a tag, when also `TypeofBottom` is concrete and the equality reflexive | proved: `isdispatchtuple-sound` | `types.member-ext`, `types.isconcretetype-sound` |
+| `types.flags-julia` | `isconcretetype`, `isdispatchtuple` and `isbits` are Julia 1.14's on Stage A's types | checked: `flags_as_julia`, and `difftest types` op `flags` | `types.flags` |

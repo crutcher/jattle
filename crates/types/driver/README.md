@@ -12,7 +12,7 @@ bazel build //crates/types/driver:types_driver_unproved
 printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unproved
 ```
 
-- **Input:** `normal p`, `idem p` or `sub p`, a program as its bytes in hex. Each byte is:
+- **Input:** `normal p`, `idem p`, `sub p` or `flags p`, a program as its bytes in hex. Each byte is:
   - a leaf, 0 to 14: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
     `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`;
   - 64: `Type{t}` of the top `t` (#562). As in Julia, `Type{Type{Union{}}}` is built as
@@ -22,13 +22,14 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unprove
   - `48 + n` (n up to 3): the tuple of the top `n` and a `Vararg` of the one above them.
 
   An operation without enough operands is skipped.
-- **Output:** for `sub`, `true` or `false` for whether the type below the top is `<:` the top
+- **Output:** for `flags`, the top type's `isconcretetype`, `isdispatchtuple` and `isbitstype` as three
+  digits (`1` for true). For `sub`, `true` or `false` for whether the type below the top is `<:` the top
   (`is_subtype`), `short` for fewer than two types. For `idem`, `same` if normalizing the top union's components again gives it back, else `differs`. For `normal`, the top type as Julia prints it, in hex; `error` where Julia throws ("Tuple field type
   cannot be Union{}"); `empty` for no type.
 
 ## How it is checked
 
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
-  `union_of`, `tuple_of`, `show_type` and `is_subtype`, each proved to its spec.
+  `union_of`, `tuple_of`, `show_type`, `is_subtype`, the flags and `isbits`, each proved to its spec.
 - **Against Julia:** `tools/difftest.py types` compares every answer with Julia's. A driver that
   mapped `Real` to `Integer` made 181 of 1,000 cases differ.

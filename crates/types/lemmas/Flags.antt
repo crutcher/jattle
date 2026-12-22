@@ -1,0 +1,347 @@
+-- The flags' contracts in terms of the relation (#563): a concrete type, and a dispatch tuple, has
+-- values, and any two of them share one tag. A value's tag is its declaration (`inst d`), its kind (a
+-- type object `tval k t`), or its elements' tags (a tuple); `foreign` has none. This rests on the
+-- declarations' supertypes being abstract (`SupAbstract`, true of Julia's), so a concrete declaration
+-- has no other declaration under it.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?, get_elem?-eq-none
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl, builtins-NO_SUPER, builtins-TYPEOFBOTTOM
+from Rattle.types.specs use nominal_le, reaches
+from Rattle.types.specs.Kinds use kinds
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Sets use Value, Values, inst, tuple, foreign, tval, vnil, vcons, member, member_node, mem, each, valid, valid_all, all_below,
+    WellFormed, has
+from Rattle.types.specs.Flags use decl_abstract, concrete, concrete_node, isconcretetype, dispatch_elem, dispatch_node, isdispatchtuple,
+    kind_node, tob_node, type_bottom_node, is_bottom_node
+from Rattle.types.specs.Lemmas.Sets use reaches-self
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r, dec, dec_opt, below-l, below-r, ReflB
+from Rattle.types.specs.Lemmas.Stable use member-ext, prefix-refl
+from Rattle.types.specs.Lemmas.Decision use some-lt
+
+-- ---- Tags
+
+abbrev mutual
+  pub sametag : Value → Value → Bool
+  sametag (inst d) (inst e) = eqb d e
+  sametag (inst d) (tval k t) = eqb d k
+  sametag (tval k t) (inst d) = eqb k d
+  sametag (tval j x) (tval k y) = eqb j k
+  sametag (tuple vs) (tuple ws) = sametags vs ws
+  sametag (inst d) (tuple ws) = false
+  sametag (inst d) foreign = false
+  sametag (tval k t) (tuple ws) = false
+  sametag (tval k t) foreign = false
+  sametag (tuple vs) (inst d) = false
+  sametag (tuple vs) foreign = false
+  sametag (tuple vs) (tval k t) = false
+  sametag foreign w = false
+  pub sametags : Values → Values → Bool
+  sametags vnil vnil = true
+  sametags vnil (vcons w ws) = false
+  sametags (vcons v vs) vnil = false
+  sametags (vcons v vs) (vcons w ws) = sametag v w && sametags vs ws
+
+-- At fuel `f`, `h` has a valid value, and any two of its values share a tag.
+abbrev pub Tagged : (ℕ → ℕ → Bool) → ℕ → List Node → List Decl → ℕ → Type 0
+Tagged eqt f store ds h = ((v : Value) × (valid ds v ≡ true) × (member eqt f store ds v h ≡ true))
+    × ((v w : Value) → member eqt f store ds v h ≡ true → member eqt f store ds w h ≡ true → sametag v w ≡ true)
+
+-- ---- A concrete declaration is a leaf
+
+-- Every declared supertype is abstract.
+abbrev pub SupAbstract : List Decl → Type 0
+SupAbstract ds = (i : ℕ) (d : Decl) → get_elem? ds i ≡ some d → (Decl.sup d ≡ builtins-NO_SUPER → ⊥) → decl_abstract ds (Decl.sup d) ≡ true
+
+pub dec_opt' : (o : Option Decl) → ((d : Decl) × (o ≡ some d)) ⊎ (o ≡ none)
+dec_opt' (some d) = inl (d, refl)
+dec_opt' none = inr refl
+
+pub reaches-leaf : (f : ℕ) (ds : List Decl) → SupAbstract ds → (a b : ℕ) → reaches f ds a b ≡ true → (a ≡ b) ⊎ (decl_abstract ds b ≡ true)
+reaches-leaf zero ds sa a b h = inl (grind (h))
+reaches-leaf (suc f) ds sa a b h =
+    elim (dec (eqb a b)) [
+      inl same ↦ inl (grind (same))
+    | inr other ↦
+        elim (dec_opt' (get_elem? ds a)) [
+          inl s ↦
+            elim (dec (eqb (Decl.sup s.0) builtins-NO_SUPER)) [
+              inl top ↦ absurd (grind (h, other, s.1, top))
+            | inr up ↦
+                let r : reaches f ds (Decl.sup s.0) b ≡ true = grind (h, other, s.1, up) in
+                elim (reaches-leaf f ds sa (Decl.sup s.0) b r) [
+                  inl e ↦ inr (subst (λ x. decl_abstract ds x ≡ true) e (sa a s.0 s.1 (λ q. grind (q, up))))
+                | inr ab ↦ inr ab
+                ]
+            ]
+        | inr nn ↦ absurd (grind (h, other, nn))
+        ]
+    ]
+
+-- What is under a concrete declaration is that declaration.
+pub nominal-leaf : (ds : List Decl) → SupAbstract ds → (a b : ℕ) → nominal_le ds a b ≡ true → decl_abstract ds b ≡ false → a ≡ b
+nominal-leaf ds sa a b h c = elim (reaches-leaf (length ds) ds sa a b h) [ | inl e ↦ e | inr ab ↦ absurd (grind (ab, c)) ]
+
+pub decl-lt : (ds : List Decl) (d : ℕ) → decl_abstract ds d ≡ false → d < length ds
+decl-lt ds d c =
+    let cases : (d < length ds) ⊎ (length ds ≤ d) = omega in
+    elim cases [ | inl lt ↦ lt | inr ge ↦ absurd (grind (c, get_elem?-eq-none ds ge)) ]
+
+-- ---- A concrete type is tagged
+
+-- A concrete declaration's values all have its tag.
+pub nominal-tag : (eqt : ℕ → ℕ → Bool) (ks : ℕ → List ℕ) (m : Value → ℕ → Bool) (ds : List Decl) → SupAbstract ds → (d : ℕ)
+    → decl_abstract ds d ≡ false → (v : Value) → member_node m eqt ks ds v (Nominal d) ≡ true → sametag v (inst d) ≡ true
+nominal-tag eqt ks m ds sa d c (inst e) h = grind (nominal-leaf ds sa e d h c)
+nominal-tag eqt ks m ds sa d c (tval k t) h = grind (nominal-leaf ds sa k d h c)
+nominal-tag eqt ks m ds sa d c (tuple vs) h = absurd (grind (h))
+nominal-tag eqt ks m ds sa d c foreign h = absurd (grind (h))
+
+pub tag-via : (v w : Value) (d : ℕ) → sametag v (inst d) ≡ true → sametag w (inst d) ≡ true → sametag v w ≡ true
+tag-via (inst a) (inst b) d hv hw = grind (hv, hw)
+tag-via (inst a) (tval k t) d hv hw = grind (hv, hw)
+tag-via (tval k t) (inst b) d hv hw = grind (hv, hw)
+tag-via (tval j x) (tval k y) d hv hw = grind (hv, hw)
+tag-via (tuple vs) w d hv hw = absurd (grind (hv))
+tag-via foreign w d hv hw = absurd (grind (hv))
+tag-via (inst a) (tuple ws) d hv hw = absurd (grind (hw))
+tag-via (inst a) foreign d hv hw = absurd (grind (hw))
+tag-via (tval k t) (tuple ws) d hv hw = absurd (grind (hw))
+tag-via (tval k t) foreign d hv hw = absurd (grind (hw))
+
+-- Tuples of tagged parts: values element by element, and tags element by element.
+pub each-has : (m : Value → ℕ → Bool) (ds : List Decl) (p : ℕ → Bool) (xs : List ℕ) → all_by p xs ≡ true
+    → ((x : ℕ) → p x ≡ true → (v : Value) × (valid ds v ≡ true) × (m v x ≡ true))
+    → (vs : Values) × (valid_all ds vs ≡ true) × (each m vs xs ≡ true)
+each-has m ds p [] a ih = (vnil, refl, refl)
+each-has m ds p (x ∷ xs) a ih =
+    let one = ih x (and-l (p x) (all_by p xs) a) in
+    let rest = each-has m ds p xs (and-r (p x) (all_by p xs) a) ih in
+    (vcons one.0 rest.0, grind (one.1, rest.1), grind (one.2, rest.2))
+
+pub each-tags : (m : Value → ℕ → Bool) (p : ℕ → Bool) (xs : List ℕ) → all_by p xs ≡ true
+    → ((x : ℕ) → p x ≡ true → (v w : Value) → m v x ≡ true → m w x ≡ true → sametag v w ≡ true)
+    → (vs ws : Values) → each m vs xs ≡ true → each m ws xs ≡ true → sametags vs ws ≡ true
+each-tags m p [] a ih vnil vnil hv hw = refl
+each-tags m p [] a ih vnil (vcons w ws) hv hw = absurd (grind (hw))
+each-tags m p [] a ih (vcons v vs) ws hv hw = absurd (grind (hv))
+each-tags m p (x ∷ xs) a ih vnil ws hv hw = absurd (grind (hv))
+each-tags m p (x ∷ xs) a ih (vcons v vs) vnil hv hw = absurd (grind (hw))
+each-tags m p (x ∷ xs) a ih (vcons v vs) (vcons w ws) hv hw =
+    grind (ih x (and-l (p x) (all_by p xs) a) v w (and-l (m v x) (each m vs xs) hv) (and-l (m w x) (each m ws xs) hw),
+      each-tags m p xs (and-r (p x) (all_by p xs) a) ih vs ws (and-r (m v x) (each m vs xs) hv) (and-r (m w x) (each m ws xs) hw))
+
+-- A tuple's values are tuples of its elements' values.
+pub tuple-values : (eqt : ℕ → ℕ → Bool) (ks : ℕ → List ℕ) (m : Value → ℕ → Bool) (ds : List Decl) (xs : List ℕ) (v : Value)
+    → member_node m eqt ks ds v (Tuple xs) ≡ true → (vs : Values) × (v ≡ tuple vs) × (each m vs xs ≡ true)
+tuple-values eqt ks m ds xs (tuple vs) h = (vs, refl, h)
+tuple-values eqt ks m ds xs (inst d) h = absurd (grind (h))
+tuple-values eqt ks m ds xs foreign h = absurd (grind (h))
+tuple-values eqt ks m ds xs (tval k t) h = absurd (grind (h))
+
+-- A tuple of tagged elements is tagged.
+pub tuple-tagged : (eqt : ℕ → ℕ → Bool) (ks : ℕ → List ℕ) (m : Value → ℕ → Bool) (ds : List Decl) (p : ℕ → Bool) (xs : List ℕ)
+    → all_by p xs ≡ true → ((x : ℕ) → p x ≡ true → (v : Value) × (valid ds v ≡ true) × (m v x ≡ true))
+    → ((x : ℕ) → p x ≡ true → (v w : Value) → m v x ≡ true → m w x ≡ true → sametag v w ≡ true)
+    → ((v : Value) × (valid ds v ≡ true) × (member_node m eqt ks ds v (Tuple xs) ≡ true))
+      × ((v w : Value) → member_node m eqt ks ds v (Tuple xs) ≡ true → member_node m eqt ks ds w (Tuple xs) ≡ true → sametag v w ≡ true)
+tuple-tagged eqt ks m ds p xs a has tags =
+    let e = each-has m ds p xs a has in
+    ( (tuple e.0, e.1, e.2)
+    , λ v w hv hw.
+        let a1 = tuple-values eqt ks m ds xs v hv in
+        let a2 = tuple-values eqt ks m ds xs w hw in
+        subst (λ x. sametag x w ≡ true) (sym a1.1) (subst (λ y. sametag (tuple a1.0) y ≡ true) (sym a2.1) (each-tags m p xs a tags a1.0 a2.0 a1.2 a2.2)) )
+
+-- The node, at fuel `suc f`.
+pub tagged-at : (eqt : ℕ → ℕ → Bool) (f : ℕ) (store : List Node) (ds : List Decl) (h : ℕ) (n : Node) → get_elem? store h ≡ some n
+    → ((v : Value) × (valid ds v ≡ true) × (member_node (λ w k. member eqt f store ds w k) eqt (λ u. kinds store u) ds v n ≡ true))
+    → ((v w : Value) → member_node (λ x k. member eqt f store ds x k) eqt (λ u. kinds store u) ds v n ≡ true
+         → member_node (λ x k. member eqt f store ds x k) eqt (λ u. kinds store u) ds w n ≡ true → sametag v w ≡ true)
+    → Tagged eqt (suc f) store ds h
+tagged-at eqt f store ds h n at has tags =
+    let mm : (v : Value) → member eqt (suc f) store ds v h ≡ member_node (λ w k. member eqt f store ds w k) eqt (λ u. kinds store u) ds v n =
+      λ v. ap (λ o. elim o [ | some x ↦ member_node (λ w k. member eqt f store ds w k) eqt (λ u. kinds store u) ds v x | none ↦ false ]) at in
+    ((has.0, has.1, mm has.0 ∙ has.2), λ v w hv hw. tags v w (sym (mm v) ∙ hv) (sym (mm w) ∙ hw))
+
+pub concrete-node-tagged : (eqt : ℕ → ℕ → Bool) (f : ℕ) (store : List Node) (ds : List Decl) → SupAbstract ds → (h : ℕ) (n : Node)
+    → get_elem? store h ≡ some n → concrete_node (λ k. concrete f store ds k) ds n ≡ true
+    → ((x : ℕ) → concrete f store ds x ≡ true → Tagged eqt f store ds x) → Tagged eqt (suc f) store ds h
+concrete-node-tagged eqt f store ds sa h (Nominal d) at cn ih =
+    let c : decl_abstract ds d ≡ false = grind (cn) in
+    tagged-at eqt f store ds h (Nominal d) at (inst d, grind (decl-lt ds d c), reaches-self (length ds) ds d)
+      (λ v w hv hw. tag-via v w d (nominal-tag eqt (λ u. kinds store u) (λ x k. member eqt f store ds x k) ds sa d c v hv)
+        (nominal-tag eqt (λ u. kinds store u) (λ x k. member eqt f store ds x k) ds sa d c w hw))
+concrete-node-tagged eqt f store ds sa h (Tuple xs) at cn ih =
+    let tt = tuple-tagged eqt (λ u. kinds store u) (λ x k. member eqt f store ds x k) ds (λ k. concrete f store ds k) xs cn
+      (λ x cx. (ih x cx).0) (λ x cx. (ih x cx).1) in
+    tagged-at eqt f store ds h (Tuple xs) at tt.0 tt.1
+concrete-node-tagged eqt f store ds sa h Any at cn ih = absurd (grind (cn))
+concrete-node-tagged eqt f store ds sa h Bottom at cn ih = absurd (grind (cn))
+concrete-node-tagged eqt f store ds sa h (Union xs) at cn ih = absurd (grind (cn))
+concrete-node-tagged eqt f store ds sa h (Vararg xs r) at cn ih = absurd (grind (cn))
+concrete-node-tagged eqt f store ds sa h (TypeOf t) at cn ih = absurd (grind (cn))
+
+-- A concrete type is tagged, at the same fuel.
+pub concrete-tagged : (eqt : ℕ → ℕ → Bool) (f : ℕ) (store : List Node) (ds : List Decl) → SupAbstract ds → (h : ℕ)
+    → concrete f store ds h ≡ true → Tagged eqt f store ds h
+concrete-tagged eqt zero store ds sa h c = absurd (grind (c))
+concrete-tagged eqt (suc f) store ds sa h c =
+    elim (dec_opt (get_elem? store h)) [
+      inl s ↦
+        let n = s.0 in
+        let at = s.1 in
+        let cn : concrete_node (λ k. concrete f store ds k) ds n ≡ true =
+          sym (ap (λ o. elim o [ | some x ↦ concrete_node (λ k. concrete f store ds k) ds x | none ↦ false ]) at) ∙ c in
+        concrete-node-tagged eqt f store ds sa h n at cn (λ x cx. concrete-tagged eqt f store ds sa x cx)
+    | inr nn ↦ absurd (grind (c, nn))
+    ]
+
+-- `isconcretetype` is sound: a concrete type has a valid value, and any two of its values share a tag.
+pub isconcretetype-sound : (eqt : ℕ → ℕ → Bool) (store : List Node) (ds : List Decl) → SupAbstract ds → (h : ℕ)
+    → isconcretetype store ds h ≡ true → Tagged eqt (length store) store ds h
+isconcretetype-sound eqt store ds sa h c = concrete-tagged eqt (length store) store ds sa h c
+
+-- ---- A dispatch tuple is tagged
+
+-- Tagged at another fuel above the handle, in a well-formed store.
+pub tagged-ext : (eqt : ℕ → ℕ → Bool) (f g : ℕ) (store : List Node) (ds : List Decl) → WellFormed store → (h : ℕ) → h < length store
+    → suc h ≤ f → suc h ≤ g → Tagged eqt f store ds h → Tagged eqt g store ds h
+tagged-ext eqt f g store ds wf h hl lf lg t =
+    let mm : (v : Value) → member eqt g store ds v h ≡ member eqt f store ds v h =
+      λ v. member-ext eqt g f store store ds wf (prefix-refl store) h hl lg lf v in
+    ((t.0.0, t.0.1, mm t.0.0 ∙ t.0.2), λ v w hv hw. t.1 v w (sym (mm v) ∙ hv) (sym (mm w) ∙ hw))
+
+pub tob-node-is : (n : Node) → tob_node n ≡ true → n ≡ Nominal builtins-TYPEOFBOTTOM
+tob-node-is (Nominal d) h = grind (h)
+tob-node-is Any h = absurd (grind (h))
+tob-node-is Bottom h = absurd (grind (h))
+tob-node-is (Union xs) h = absurd (grind (h))
+tob-node-is (Tuple xs) h = absurd (grind (h))
+tob-node-is (Vararg xs r) h = absurd (grind (h))
+tob-node-is (TypeOf t) h = absurd (grind (h))
+
+pub bottom-is : (m : Node) → is_bottom_node m ≡ true → m ≡ Bottom
+bottom-is Bottom h = refl
+bottom-is Any h = absurd (grind (h))
+bottom-is (Nominal d) h = absurd (grind (h))
+bottom-is (Union xs) h = absurd (grind (h))
+bottom-is (Tuple xs) h = absurd (grind (h))
+bottom-is (Vararg xs r) h = absurd (grind (h))
+bottom-is (TypeOf t) h = absurd (grind (h))
+
+pub type-bottom-is : (store : List Node) (n : Node) → type_bottom_node store n ≡ true → (u : ℕ) × (n ≡ TypeOf u) × (get_elem? store u ≡ some Bottom)
+type-bottom-is store (TypeOf u) h =
+    elim (dec_opt (get_elem? store u)) [
+      inl s ↦ (u, refl, s.1 ∙ ap some (bottom-is s.0 (grind (h, s.1))))
+    | inr nn ↦ absurd (grind (h, nn))
+    ]
+type-bottom-is store Any h = absurd (grind (h))
+type-bottom-is store Bottom h = absurd (grind (h))
+type-bottom-is store (Nominal d) h = absurd (grind (h))
+type-bottom-is store (Union xs) h = absurd (grind (h))
+type-bottom-is store (Tuple xs) h = absurd (grind (h))
+type-bottom-is store (Vararg xs r) h = absurd (grind (h))
+
+pub type-bottom-tags : (eqt : ℕ → ℕ → Bool) (m : Value → ℕ → Bool) (ks : ℕ → List ℕ) (ds : List Decl) (u : ℕ) → ks u ≡ builtins-TYPEOFBOTTOM ∷ []
+    → (v w : Value) → member_node m eqt ks ds v (TypeOf u) ≡ true → member_node m eqt ks ds w (TypeOf u) ≡ true → sametag v w ≡ true
+type-bottom-tags eqt m ks ds u ku (tval j x) (tval k y) hv hw = grind (ku, hv, hw)
+type-bottom-tags eqt m ks ds u ku (inst d) w hv hw = absurd (grind (hv))
+type-bottom-tags eqt m ks ds u ku (tuple vs) w hv hw = absurd (grind (hv))
+type-bottom-tags eqt m ks ds u ku foreign w hv hw = absurd (grind (hv))
+type-bottom-tags eqt m ks ds u ku (tval j x) (inst d) hv hw = absurd (grind (hw))
+type-bottom-tags eqt m ks ds u ku (tval j x) (tuple ws) hv hw = absurd (grind (hw))
+type-bottom-tags eqt m ks ds u ku (tval j x) foreign hv hw = absurd (grind (hw))
+
+-- `Type{Union{}}` holds the type objects of kind `TypeofBottom` equal to `Union{}`.
+pub type-bottom-tagged : (eqt : ℕ → ℕ → Bool) (g : ℕ) (store : List Node) (ds : List Decl) → decl_abstract ds builtins-TYPEOFBOTTOM ≡ false
+    → ReflB eqt (length store) → (e u : ℕ) → get_elem? store e ≡ some (TypeOf u) → get_elem? store u ≡ some Bottom
+    → Tagged eqt (suc g) store ds e
+type-bottom-tagged eqt g store ds tobc rf e u at bu =
+    let ku : kinds store u ≡ builtins-TYPEOFBOTTOM ∷ [] = grind (bu) in
+    let ul : u < length store = some-lt store u Bottom bu in
+    tagged-at eqt g store ds e (TypeOf u) at
+      (tval builtins-TYPEOFBOTTOM u, grind (decl-lt ds builtins-TYPEOFBOTTOM tobc), grind (ku, rf u ul))
+      (λ v w hv hw. type-bottom-tags eqt (λ x k. member eqt g store ds x k) (λ z. kinds store z) ds u ku v w hv hw)
+
+pub g-suc : (g e : ℕ) → suc e ≤ g → (g' : ℕ) × (g ≡ suc g')
+g-suc zero e l = absurd (grind (l))
+g-suc (suc g) e l = (g, refl)
+
+-- A dispatch tuple's element is tagged, at any fuel above it.
+pub elem-tagged : (eqt : ℕ → ℕ → Bool) (store : List Node) (ds : List Decl) → WellFormed store → SupAbstract ds
+    → decl_abstract ds builtins-TYPEOFBOTTOM ≡ false → ReflB eqt (length store) → (g e : ℕ) → suc e ≤ g → e < length store
+    → dispatch_elem store ds e ≡ true → Tagged eqt g store ds e
+elem-tagged eqt store ds wf sa tobc rf g e lg el d =
+    elim (dec_opt (get_elem? store e)) [
+      inl s ↦
+        let n = s.0 in
+        let at = s.1 in
+        let de : ((isconcretetype store ds e && not (kind_node n)) || tob_node n || type_bottom_node store n) ≡ true =
+          sym (ap (λ o. elim o [ | some x ↦ (isconcretetype store ds e && not (kind_node x)) || tob_node x || type_bottom_node store x | none ↦ false ]) at) ∙ d in
+        elim (dec (isconcretetype store ds e)) [
+          inl c ↦ tagged-ext eqt (length store) g store ds wf e el (grind (el)) lg (isconcretetype-sound eqt store ds sa e c)
+        | inr nc ↦
+            elim (dec (tob_node n)) [
+              inl tb ↦
+                let ne : n ≡ Nominal builtins-TYPEOFBOTTOM = tob-node-is n tb in
+                let c : isconcretetype store ds e ≡ true =
+                  grind (ap (λ o. elim o [ | some x ↦ concrete_node (λ k. concrete (length store - 1) store ds k) ds x | none ↦ false ]) (at ∙ ap some ne), tobc, el) in
+                absurd (grind (c, nc))
+            | inr ntb ↦
+                let r = type-bottom-is store n (grind (de, nc, ntb)) in
+                let p = g-suc g e lg in
+                subst (λ x. Tagged eqt x store ds e) (sym p.1) (type-bottom-tagged eqt p.0 store ds tobc rf e r.0 (at ∙ ap some r.1) r.2)
+            ]
+        ]
+    | inr nn ↦ absurd (grind (d, nn))
+    ]
+
+pub both-all : (store : List Node) (ds : List Decl) (h : ℕ) (xs : List ℕ) → all_by (λ e. dispatch_elem store ds e) xs ≡ true
+    → all_below xs h ≡ true → all_by (λ e. dispatch_elem store ds e && ltb e h) xs ≡ true
+both-all store ds h [] a b = refl
+both-all store ds h (x ∷ xs) a b =
+    grind (and-l (dispatch_elem store ds x) (all_by (λ e. dispatch_elem store ds e) xs) a, below-l x h xs b,
+      both-all store ds h xs (and-r (dispatch_elem store ds x) (all_by (λ e. dispatch_elem store ds e) xs) a) (below-r x h xs b))
+
+pub dispatch-node-tagged : (eqt : ℕ → ℕ → Bool) (store : List Node) (ds : List Decl) → WellFormed store → SupAbstract ds
+    → decl_abstract ds builtins-TYPEOFBOTTOM ≡ false → ReflB eqt (length store) → (g h : ℕ) (n : Node) → get_elem? store h ≡ some n
+    → h ≤ g → g < length store → dispatch_node store ds n ≡ true → Tagged eqt (suc g) store ds h
+dispatch-node-tagged eqt store ds wf sa tobc rf g h (Tuple xs) at hg gl dn =
+    let pb : all_below xs h ≡ true = wf h (Tuple xs) at in
+    let ok : (x : ℕ) → dispatch_elem store ds x ≡ true → x < h → Tagged eqt g store ds x =
+      λ x dx xl. elem-tagged eqt store ds wf sa tobc rf g x (grind (xl, hg)) (grind (xl, hg, gl)) dx in
+    let tt = tuple-tagged eqt (λ u. kinds store u) (λ v k. member eqt g store ds v k) ds (λ e. dispatch_elem store ds e && ltb e h) xs
+      (both-all store ds h xs dn pb)
+      (λ x dx. (ok x (and-l (dispatch_elem store ds x) (ltb x h) dx) (grind (and-r (dispatch_elem store ds x) (ltb x h) dx))).0)
+      (λ x dx. (ok x (and-l (dispatch_elem store ds x) (ltb x h) dx) (grind (and-r (dispatch_elem store ds x) (ltb x h) dx))).1) in
+    tagged-at eqt g store ds h (Tuple xs) at tt.0 tt.1
+dispatch-node-tagged eqt store ds wf sa tobc rf g h Any at hg gl dn = absurd (grind (dn))
+dispatch-node-tagged eqt store ds wf sa tobc rf g h Bottom at hg gl dn = absurd (grind (dn))
+dispatch-node-tagged eqt store ds wf sa tobc rf g h (Nominal d) at hg gl dn = absurd (grind (dn))
+dispatch-node-tagged eqt store ds wf sa tobc rf g h (Union xs) at hg gl dn = absurd (grind (dn))
+dispatch-node-tagged eqt store ds wf sa tobc rf g h (Vararg xs r) at hg gl dn = absurd (grind (dn))
+dispatch-node-tagged eqt store ds wf sa tobc rf g h (TypeOf t) at hg gl dn = absurd (grind (dn))
+
+-- `isdispatchtuple` is sound: a dispatch tuple has a valid value, and any two of its values share a
+-- tag. `TypeofBottom` is concrete, and the equality of types reflexive on the store.
+pub isdispatchtuple-sound : (eqt : ℕ → ℕ → Bool) (store : List Node) (ds : List Decl) → WellFormed store → SupAbstract ds
+    → decl_abstract ds builtins-TYPEOFBOTTOM ≡ false → ReflB eqt (length store) → (h : ℕ)
+    → isdispatchtuple store ds h ≡ true → Tagged eqt (length store) store ds h
+isdispatchtuple-sound eqt store ds wf sa tobc rf h d =
+    elim (dec_opt (get_elem? store h)) [
+      inl s ↦
+        let n = s.0 in
+        let at = s.1 in
+        let hl : h < length store = some-lt store h n at in
+        let dn : dispatch_node store ds n ≡ true = sym (ap (λ o. elim o [ | some x ↦ dispatch_node store ds x | none ↦ false ]) at) ∙ d in
+        let L1 = length store - 1 in
+        let fuel : length store ≡ suc L1 = omega (hl) in
+        subst (λ x. Tagged eqt x store ds h) (sym fuel) (dispatch-node-tagged eqt store ds wf sa tobc rf L1 h n at (grind (hl, fuel)) (grind (hl, fuel)) dn)
+    | inr nn ↦ absurd (grind (d, nn))
+    ]

@@ -1,0 +1,109 @@
+//! The memoized flags (#563, `specs/Flags.antt`): `isconcretetype` and `isdispatchtuple`, as Julia
+//! 1.14's `jl_precompute_memoized_dt` computes them; `isbitstype` is `order::isbits`.
+//! `lemmas/Flags.antt` proves each sound for the relation: a concrete type, and a dispatch tuple,
+//! has values, all of one tag.
+
+use crate::builtins::{DATATYPE, TYPEEQ, TYPEOFBOTTOM, UNION, UNIONALL};
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.Flags as sf };
+ghost { use Rattle.types.specs.Order as so };
+ghost { from native.List use length, drop, get_elem? };
+
+/// A declaration's abstract flag (`sf.decl_abstract`).
+fn decl_abstract(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ sf.decl_abstract ds.now d }
+{
+    let k = d as usize;
+    if k >= ds.len() {
+        return true;
+    }
+    ds[k].flags % 2 == 1
+}
+
+/// Whether declaration `d` is a kind (`sf.is_kind`).
+pub fn is_kind(d: u32) -> bool
+    ensures { result ≡ sf.is_kind d }
+{
+    (d == TYPEOFBOTTOM) | (d == DATATYPE) | (d == UNION) | (d == UNIONALL) | (d == TYPEEQ)
+}
+
+/// Whether type `h` is concrete, in at most `f` steps (`sf.concrete`).
+fn concrete(f: usize, store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ sf.concrete f store.now ds.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(d) => !decl_abstract(ds, *d),
+        Node::Tuple(xs) => {
+            let mut j: usize = 0;
+            while j < xs.len() {
+                if !concrete(f - 1, store, ds, xs[j]) {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `isconcretetype` (`sf.isconcretetype`).
+pub fn is_concrete(store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ sf.isconcretetype store.now ds.now h }
+{
+    concrete(store.len(), store, ds, h)
+}
+
+/// A dispatch tuple's element (`sf.dispatch_elem`): concrete and not a kind, `TypeofBottom`, or
+/// `Type{Union{}}`.
+fn dispatch_elem(store: &[Node], ds: &[Decl], e: u32) -> bool
+    ensures { result ≡ sf.dispatch_elem store.now ds.now e }
+{
+    let i = e as usize;
+    if i >= store.len() {
+        return false;
+    }
+    let c = is_concrete(store, ds, e);
+    match &store[i] {
+        Node::Nominal(d) => (c & !is_kind(*d)) | (*d == TYPEOFBOTTOM),
+        Node::TypeOf(u) => {
+            let k = *u as usize;
+            c | ((k < store.len()) && matches!(store[k], Node::Bottom))
+        }
+        _ => c,
+    }
+}
+
+/// `isdispatchtuple` (`sf.isdispatchtuple`): a tuple of dispatch elements.
+pub fn is_dispatch_tuple(store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ sf.isdispatchtuple store.now ds.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Tuple(xs) => {
+            let mut j: usize = 0;
+            while j < xs.len() {
+                if !dispatch_elem(store, ds, xs[j]) {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
