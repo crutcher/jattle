@@ -197,6 +197,9 @@ else
   echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
 fi
 
+step "Each generated file matches its generator (#141)"
+python3 tools/generated.py --check || fail "a generated file differs from what its generator writes: rerun it (tools/generated.py lists them)"
+
 step "The conformance expectations are what Julia $reference_julia gives"
 if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
   tests/conformance/regenerate.sh
