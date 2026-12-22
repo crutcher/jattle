@@ -14,7 +14,7 @@ use lexer::scan::same;
 use crate::define;
 use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Defs, Event, Process};
 use dispatch::{dispatch, Dispatched};
-use types::type_of::typeof_value;
+use types::type_of::{type_value, typeof_value};
 use types::{well_formed, Node};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
@@ -181,6 +181,17 @@ pub fn read_global(n: &[u8], p: &Process) -> Outcome
     }
 }
 
+/// A global of Core (`spec.core_name`): a type it names (lowering's `Core.Any`, #655); its other names
+/// aren't supported.
+fn core_name(n: &[u8]) -> Outcome
+    ensures { result ≡ spec.core_name n.now }
+{
+    match type_value(n) {
+        Some((h, shown)) => Outcome::Ok(Value::Type(h, shown)),
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
 /// An operand's value (`spec.read`).
 pub fn read(ci: &CodeInfo, x: &Operand, m: &Machine) -> Outcome
     ensures { result ≡ spec.read ci.now x.now m.now }
@@ -196,7 +207,7 @@ pub fn read(ci: &CodeInfo, x: &Operand, m: &Machine) -> Outcome
         },
         Operand::Global(Module::Main, n) => read_global(n, &m.process),
         Operand::Global(Module::Base, n) => base_name(n),
-        Operand::Global(Module::Core, _) => Outcome::Thrown(Exception::Unsupported),
+        Operand::Global(Module::Core, n) => core_name(n),
         Operand::Literal(v) => Outcome::Ok(v.clone()),
     }
 }
@@ -585,20 +596,24 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
     }
 }
 
-/// `define_method f ts b` (`spec.define_m`): a method of the function `f`, whose arguments are the
-/// named types `ts`.
-fn define_stmt(f: &[u8], ts: &[Operand], b: usize, m: &mut Machine) -> Stepped
-    ensures { result ≡ (spec.define_m f.now ts.now b m.old).0 }
-    ensures { m.new ≡ (spec.define_m f.now ts.now b m.old).1 }
+/// `define_method f ts b` (`spec.define_m`): a method of the function `f`, its arguments' types read
+/// from `ts` as values (#655).
+fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_m ci.now f.now ts.now b m.old).0 }
+    ensures { m.new ≡ (spec.define_m ci.now f.now ts.now b m.old).1 }
 {
     let k = find(&m.process.globals, f);
     let Some(dl) = define::fn_decl(&k) else {
         return Stepped::Fail(Exception::Unsupported)
     };
-    let Some(nodes) = define::arg_types(&m.process.defs.decls, ts) else {
+    let vs = match reads(ci, ts, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return Stepped::Fail(e),
+    };
+    let Some(hs) = define::type_handles(&vs) else {
         return Stepped::Fail(Exception::Unsupported)
     };
-    if define::define(&mut m.process.defs, dl, nodes, b) {
+    if define::define(&mut m.process.defs, dl, hs, b) {
         Stepped::Done(Control::Next)
     } else {
         Stepped::Fail(Exception::Unsupported)
@@ -649,7 +664,7 @@ pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bod
             Stepped::Done(Control::Next)
         }
         Stmt::DeclareFunction(f) => declare_stmt(f, m),
-        Stmt::DefineMethod(f, ts, b) => define_stmt(f, ts, *b, m),
+        Stmt::DefineMethod(f, ts, b) => define_stmt(ci, f, ts, *b, m),
         Stmt::LatestWorld => {
             m.world = m.process.defs.world;
             Stepped::Done(Control::Next)
