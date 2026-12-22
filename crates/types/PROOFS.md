@@ -13,3 +13,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.builtins` | `builtins` is `specs.builtins`, the generated declarations | proved: `builtins` | |
 | `types.builtins-julia` | the builtin declarations are Julia 1.14's (names, supertypes, flags, sizes) | checked: `builtin_declarations`, and by `tools/builtin_types.jl`, which reads them from Julia | |
 | `types.nominal_le` | `nominal_le` is `specs.nominal_le`: `b` is `a` or among its supertypes | proved: `nominal_le` | |
+| `types.subtype-preorder` | `subtype`, set inclusion, is reflexive and transitive | proved: `subtype-trans` | |
+| `types.subtype-nominal` | a declared type that is a subtype of another reaches it through its supertypes | proved: `subtype-nominal` | `types.nominal_le` |
+| `types.intern-wf` | interning a node whose parts are stored keeps the store well formed | proved: `intern-wf` | `types.intern` |
+| `types.is_subtype` | `is_subtype` is sound and complete for `subtype` | open: #560 | `types.subtype-preorder` |

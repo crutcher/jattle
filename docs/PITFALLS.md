@@ -40,6 +40,9 @@ belongs to.
   bytes "x" = equal_appends known.extend_from_slice.ensures.value in`. An array literal
   (`&[226, 139, 174]`) unifies with its list written out (`226 ∷ 139 ∷ 174 ∷ []`; goals print it as
   `cons … empty_list`, abbrevs of `∷` and `[]`).
+- **A plant that takes a fact out of `grind`'s list plants nothing:** `grind` also reads the local
+  context, so a hypothesis still in scope still proves the goal. Plant by changing the statement: drop
+  the hypothesis from the signature, or change the conclusion (#559's `intern-wf`).
 - **`++` is `infixl`.** `old ++ a ++ b` is `(old ++ a) ++ b`, equal to `old ++ (a ++ b)` only by
   `append_assoc`, not by conversion: bracket a typed `let`'s right side as the fact has it. The error
   prints the left-nested term without its brackets. (#553 took this for an opaque array literal.)

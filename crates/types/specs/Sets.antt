@@ -1,0 +1,106 @@
+-- Stage A's values, and `<:` as set inclusion (#559; decided on #541; docs/design/types.md). A type is
+-- the set of its values, and `a <: b` holds when every value of `a` is a value of `b`. Abstract types
+-- are open: each has a value of its own, a generic witness that stands for an instance of a concrete
+-- subtype no declaration names yet, so an abstract type is never just the union of its known
+-- subtypes. `Type{T}`'s values are types, which come with #562; until then it has none here.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs use nominal_le
+
+mutual
+  -- A value: an instance of declaration `d` (for an abstract `d`, its generic witness), or a tuple.
+  pub data Value : Type 0 where
+    inst : ℕ → Value
+    tuple : Values → Value
+  pub data Values : Type 0 where
+    vnil : Values
+    vcons : Value → Values → Values
+
+-- ---- Membership, each node's rule given membership in its parts (`m`)
+
+-- Some part has the value.
+abbrev pub any_part : (Value → ℕ → Bool) → Value → List ℕ → Bool
+any_part m v [] = false
+any_part m v (t ∷ ts) = m v t || any_part m v ts
+
+-- The values, one for each element type, in order.
+abbrev pub each : (Value → ℕ → Bool) → Values → List ℕ → Bool
+each m vnil [] = true
+each m vnil (t ∷ ts) = false
+each m (vcons v vs) [] = false
+each m (vcons v vs) (t ∷ ts) = m v t && each m vs ts
+
+-- Every value of the rest has type `r`.
+abbrev pub all_of : (Value → ℕ → Bool) → Values → ℕ → Bool
+all_of m vnil r = true
+all_of m (vcons v vs) r = m v r && all_of m vs r
+
+-- The fixed elements, then any number of values of `r`.
+abbrev pub each_then : (Value → ℕ → Bool) → Values → List ℕ → ℕ → Bool
+each_then m vs [] r = all_of m vs r
+each_then m vnil (t ∷ ts) r = false
+each_then m (vcons v vs) (t ∷ ts) r = m v t && each_then m vs ts r
+
+abbrev pub member_node : (Value → ℕ → Bool) → List Decl → Value → Node → Bool
+member_node m ds v Any = true
+member_node m ds v Bottom = false
+member_node m ds (inst d) (Nominal e) = nominal_le ds d e
+member_node m ds (tuple vs) (Nominal e) = false
+member_node m ds v (Union xs) = any_part m v xs
+member_node m ds (tuple vs) (Tuple xs) = each m vs xs
+member_node m ds (inst d) (Tuple xs) = false
+member_node m ds (tuple vs) (Vararg xs r) = each_then m vs xs r
+member_node m ds (inst d) (Vararg xs r) = false
+member_node m ds v (TypeOf t) = false
+
+-- Whether `v` is a value of type `h`, in at most `f` steps down the store.
+abbrev pub member : ℕ → List Node → List Decl → Value → ℕ → Bool
+member zero store ds v h = false
+member (suc f) store ds v h = elim (get_elem? store h) [
+  | some n ↦ member_node (λ w k. member f store ds w k) ds v n
+  | none ↦ false
+]
+
+-- In a well-formed store a node's parts come before it, so as many steps as nodes are enough.
+abbrev pub mem : List Node → List Decl → Value → ℕ → Bool
+mem store ds v h = member (length store) store ds v h
+
+-- ---- Well-formed stores and values
+
+abbrev pub all_below : List ℕ → ℕ → Bool
+all_below [] h = true
+all_below (t ∷ ts) h = ltb t h && all_below ts h
+
+-- A node's parts are lesser handles than its own.
+abbrev pub parts_below : Node → ℕ → Bool
+parts_below Any h = true
+parts_below Bottom h = true
+parts_below (Nominal e) h = true
+parts_below (Union xs) h = all_below xs h
+parts_below (Tuple xs) h = all_below xs h
+parts_below (Vararg xs r) h = all_below xs h && ltb r h
+parts_below (TypeOf t) h = ltb t h
+
+abbrev pub WellFormed : List Node → Type 0
+WellFormed store = (h : ℕ) (n : Node) → get_elem? store h ≡ some n → parts_below n h ≡ true
+
+abbrev mutual
+  -- A value's declarations are declared.
+  pub valid : List Decl → Value → Bool
+  valid ds (inst d) = ltb d (length ds)
+  valid ds (tuple vs) = valid_all ds vs
+  pub valid_all : List Decl → Values → Bool
+  valid_all ds vnil = true
+  valid_all ds (vcons v vs) = valid ds v && valid_all ds vs
+
+-- ---- The relation
+
+-- `a <: b`: every value of `a` is a value of `b`.
+abbrev pub subtype : List Node → List Decl → ℕ → ℕ → Type 0
+subtype store ds a b = (v : Value) → valid ds v ≡ true → mem store ds v a ≡ true → mem store ds v b ≡ true
