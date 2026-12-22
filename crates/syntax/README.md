@@ -44,7 +44,9 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 [`lemmas/`](lemmas) (`Classes`, generated, `Model`, and `Tree`) is what other crates may import. `Tree` holds how nodes read into
 trees (#21): reading in two parts (`trees-app`), on a deeper stack that is left alone (`trees-base`), the
 reads' sizes and spans adding up to the nodes' count and leaf bytes (`trees-sums`), and a forest taken
-off exactly by its size and span (`take-exact`).
+off exactly by its size and span (`take-exact`). `Marks` holds `good` marks, the ones `emit` may close: a
+leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the marks at or below it
+(`good-emit`, through `forest-close`).
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
 `validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`).
 
