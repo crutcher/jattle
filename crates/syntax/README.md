@@ -55,6 +55,10 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   (`keeps_but`, `good-steal`), given a good mark just after them. `dedent` keeps the string's mark,
   given that every indentation has one (`indents_ok`), which `chunk_step` establishes and the string
   loop carries.
+- **`parse_all`:** its nodes are whole trees (`whole`). When the last node is over all the others
+  (`last_covers`), as when the parse reached its end, they are one tree over the tokens' bytes
+  (`one`, through `one-tree`). A parse that ran out of depth or steps ends in error leaves after its
+  trees (#108), so the condition is the honest one.
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
 `validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`).
 
