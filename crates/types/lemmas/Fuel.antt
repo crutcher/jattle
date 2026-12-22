@@ -239,3 +239,63 @@ deep-adequate store ds wf p h g pb hl lg =
     let L = length store in
     cover-stab (ladder L) L L store ds wf (eq-stab L store ds wf) g (deep store) h (grind (hl)) p pb lg
       (grind (ladder-sq L, hl))
+
+-- ---- A type's atoms at any fuel above its handle (#581)
+
+-- Two atom maps that agree below `h`.
+abbrev pub AAg : (ℕ → List Atom) → (ℕ → List Atom) → ℕ → Type 0
+AAg a a' h = (k : ℕ) → k < h → a k ≡ a' k
+
+pub map-cong : (a a' : ℕ → List Atom) (h : ℕ) → AAg a a' h → (xs : List ℕ) → all_below xs h ≡ true → map a xs ≡ map a' xs
+map-cong a a' h ag [] b = refl
+map-cong a a' h ag (x ∷ xs) b = grind (ag x (below-l x h xs b), map-cong a a' h ag xs (below-r x h xs b))
+
+pub concat-cong : (a a' : ℕ → List Atom) (h : ℕ) → AAg a a' h → (xs : List ℕ) → all_below xs h ≡ true → concat_atoms a xs ≡ concat_atoms a' xs
+concat-cong a a' h ag [] b = refl
+concat-cong a a' h ag (x ∷ xs) b = grind (ag x (below-l x h xs b), concat-cong a a' h ag xs (below-r x h xs b))
+
+pub var-cong : (a a' : ℕ → List Atom) (h : ℕ) → AAg a a' h → (r : ℕ) → r < h → (k : ℕ) (hs : List ℕ) → all_below hs h ≡ true
+    → var_atoms a hs r k ≡ var_atoms a' hs r k
+var-cong a a' h ag r rl zero hs b = grind (ag r rl, map-cong a a' h ag hs b)
+var-cong a a' h ag r rl (suc k) hs b = grind (map-cong a a' h ag hs b, var-cong a a' h ag r rl k (hs ++ (r ∷ [])) (snoc-below hs r h b rl))
+
+-- A node's atoms read its parts' atoms only.
+pub node-atoms-cong : (a a' : ℕ → List Atom) (ks : ℕ → List ℕ) (L h : ℕ) → AAg a a' h → (n : Node) → parts_below n h ≡ true
+    → atoms_node a ks L n ≡ atoms_node a' ks L n
+node-atoms-cong a a' ks L h ag Any b = refl
+node-atoms-cong a a' ks L h ag Bottom b = refl
+node-atoms-cong a a' ks L h ag (Nominal d) b = refl
+node-atoms-cong a a' ks L h ag (Union xs) b = concat-cong a a' h ag xs b
+node-atoms-cong a a' ks L h ag (Tuple xs) b = ap (λ l. map atup (product l)) (map-cong a a' h ag xs b)
+node-atoms-cong a a' ks L h ag (Vararg xs r) b =
+    var-cong a a' h ag r (grind (and-r (all_below xs h) (ltb r h) b)) (L - length xs) xs (and-l (all_below xs h) (ltb r h) b)
+node-atoms-cong a a' ks L h ag (TypeOf t) b = refl
+
+pub atoms-stab-at : (f g L : ℕ) (store : List Node) → WellFormed store → (h : ℕ) (o : Option Node) → get_elem? store h ≡ o
+    → AAg (λ j. atoms f L store j) (λ j. atoms g L store j) h → atoms (suc f) L store h ≡ atoms (suc g) L store h
+atoms-stab-at f g L store wf h (some n) at ag =
+    ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L x | none ↦ [] ]) at
+      ∙ node-atoms-cong (λ j. atoms f L store j) (λ j. atoms g L store j) (λ u. kinds store u) L h ag n (wf h n at)
+      ∙ sym (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms g L store j) (λ u. kinds store u) L x | none ↦ [] ]) at)
+atoms-stab-at f g L store wf h none at ag =
+    ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L x | none ↦ [] ]) at
+      ∙ sym (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms g L store j) (λ u. kinds store u) L x | none ↦ [] ]) at)
+
+-- A type's atoms are the same at any fuel above its handle, in a well-formed store.
+pub atoms-stab : (f g L : ℕ) (store : List Node) → WellFormed store → (h : ℕ) → suc h ≤ f → suc h ≤ g
+    → atoms f L store h ≡ atoms g L store h
+atoms-stab zero g L store wf h lf lg = absurd (grind (lf))
+atoms-stab (suc f) zero L store wf h lf lg = absurd (grind (lg))
+atoms-stab (suc f) (suc g) L store wf h lf lg =
+    atoms-stab-at f g L store wf h (get_elem? store h) refl
+      (λ k kl. atoms-stab f g L store wf k (grind (kl, lf)) (grind (kl, lg)))
+
+-- `is_sub` at other fuels: atoms from above `a`, covering from `ladder L + b + 1`.
+pub is_sub-at : (store : List Node) (ds : List Decl) → WellFormed store → (a b f g : ℕ) → a < length store → b < length store
+    → suc a ≤ f → ladder (length store) + b + 1 ≤ g
+    → is_sub store ds a b ≡ all_covered (λ p. cover g store ds p b) (atoms f (bound store) store a)
+is_sub-at store ds wf a b f g al bl lf lg =
+    let L = length store in
+    ap (λ l. all_covered (λ p. cover (deep store) store ds p b) l) (atoms-stab L f (bound store) store wf a (grind (al)) lf)
+      ∙ all_covered-cong (λ p. cover (deep store) store ds p b) (λ p. cover g store ds p b) (atoms f (bound store) store a)
+          (λ p i. sym (deep-adequate store ds wf p b g (pbelow-mono a L (grind (al)) p (atoms-below f (bound store) store wf a p i)) bl lg))
