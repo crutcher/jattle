@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Runs the built `jattle` binary on the conformance programs, as `jattle FILE`, and checks what it
+writes against Julia's (#313).
+
+    tools/binary_check.py        after `bazel build //crates/cli/jattle`
+
+`cli::session` is proved to give the effects of a run; the binary's `main` only performs them. This
+checks that the binary, through the OS, writes what Julia does:
+- `tests/conformance/syntax_errors`: its whole stderr is the `.err` file, and it exits 1;
+- `tests/conformance/run`: its stdout is the `.out` file's output, its stderr starts with the `.out`
+  file's warnings, then `ERROR: LoadError: ` and the status line when that isn't `ok`, and it exits
+  0 only for `ok`.
+Programs in `run/known_differences.txt` are skipped, as the conformance test expects them to differ.
+"""
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BINARY = ROOT / "bazel-bin" / "crates" / "cli" / "jattle" / "jattle"
+RUN = ROOT / "tests" / "conformance" / "run"
+SYNTAX = ROOT / "tests" / "conformance" / "syntax_errors"
+
+
+def run(source, work):
+    """`jattle FILE` on a copy of `source` named FILE: its stdout, stderr and status."""
+    (work / "FILE").write_bytes(source.read_bytes())
+    done = subprocess.run([str(BINARY), "FILE"], cwd=work, capture_output=True)
+    return done.stdout, done.stderr, done.returncode
+
+
+def expected_run(out_file):
+    """A `.out` file's status line, warning lines and output."""
+    lines = out_file.read_bytes().split(b"\n")
+    status, rest = lines[0], lines[1:]
+    warnings = []
+    while rest and (rest[0].startswith("┌ Warning".encode()) or rest[0].startswith("└ @ ".encode())):
+        warnings.append(rest.pop(0))
+    return status, warnings, b"\n".join(rest)
+
+
+def known_differences():
+    text = (RUN / "known_differences.txt").read_text()
+    return {l.split("#", 1)[0].strip() for l in text.splitlines() if l.split("#", 1)[0].strip()}
+
+
+def main():
+    if not BINARY.exists():
+        sys.exit(f"error: no {BINARY.relative_to(ROOT)}: build //crates/cli/jattle first")
+    known = known_differences()
+    bad, checked = [], 0
+    with tempfile.TemporaryDirectory() as tmp:
+        work = pathlib.Path(tmp)
+        for source in sorted(SYNTAX.glob("*.jl")):
+            out, err, code = run(source, work)
+            checked += 1
+            if err != source.with_suffix(".err").read_bytes() or code != 1:
+                bad.append(f"{source.relative_to(ROOT)}: stderr or status differs (status {code})")
+        for source in sorted(RUN.glob("*.jl")):
+            rel = str(source.relative_to(ROOT))
+            if rel in known or source.name in known:
+                continue
+            status, warnings, output = expected_run(source.with_suffix(".out"))
+            out, err, code = run(source, work)
+            checked += 1
+            want_err_start = b"".join(w + b"\n" for w in warnings)
+            if status != b"ok":
+                want_err_start += b"ERROR: LoadError: " + status + b"\n"
+            problems = []
+            if out != output:
+                problems.append("stdout")
+            if not err.startswith(want_err_start) or (status == b"ok" and err != want_err_start):
+                problems.append("stderr")
+            if (code == 0) != (status == b"ok"):
+                problems.append(f"status {code}")
+            if problems:
+                bad.append(f"{rel}: {', '.join(problems)} differ")
+    for b in bad:
+        print(f"error: {b}", file=sys.stderr)
+    print(f"{checked} programs through the binary, {len(bad)} differ")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

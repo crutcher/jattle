@@ -15,8 +15,8 @@ The status is one of:
 - `proved: `NAME``: a Rattle function with an `ensures` clause in the crate's `src/`, or a public
   theorem in its `.antt` files;
 - `proved: `NAME`, assuming: TEXT`: the same, under assumptions given in words;
-- `checked: `NAME` …`: a test function (`fn NAME`) in the crate or `tests/`, or `difftest CRATE OP`,
-  an operation of `tools/difftest.py`;
+- `checked: `NAME` …`: a test function (`fn NAME`) in the crate or `tests/`, `difftest CRATE OP`, an
+  operation of `tools/difftest.py`, or a script under `tools/` that presubmit runs;
 - `composed`: only in `docs/PROOFS.md`, a claim that is its parts;
 - `open: #N`: not yet shown, with its issue.
 
@@ -126,6 +126,8 @@ def theorem_exists(crate, name):
 def check_exists(crate, name):
     """Whether a check named in a `checked` row exists: a test function in the crate or `tests/`, or
     a difftest operation."""
+    if name.startswith("tools/"):
+        return (ROOT / name).is_file()
     m = re.match(r"^difftest (\S+) (\S+)$", name)
     if m:
         text = (ROOT / "tools" / "difftest.py").read_text()

@@ -1,10 +1,9 @@
-//! `jattle FILE`: runs a Julia file (#291). It prints what the program prints, and on an exception or
-//! a syntax error, Julia's report on standard error and exit code 1, as `julia FILE` does. Every byte
-//! it writes is proved: the output is `cli::interpret_line`'s, and the report and status are the
-//! default binding's (`cli::stderr_report`, `cli::exit_code`, #367). This file only reads and
-//! writes, and is proved never to panic.
+//! `jattle FILE`: runs a Julia file (#291), as `julia FILE` does. Everything it does is
+//! `cli::session::session`'s, a proved pseudo-main with no IO (#313): its effects are the bytes for
+//! stdout and stderr and the exit status. This wrapper only reads the arguments and the one file that
+//! `cli::session::wanted_file` names, and performs the effects in order. It is proved never to panic.
 
-use cli::{exit_code, interpret_line, render_logs, stderr_report};
+use cli::session::{session, wanted_file, Effect};
 use std::env;
 use std::fs;
 use std::io;
@@ -27,59 +26,37 @@ fn write_all(file: u32, bytes: &[u8]) -> bool {
     true
 }
 
-/// The error line on standard error, and exit code 1.
-#[never_panics]
-#[unconfined]
-fn fail(message: &[u8]) -> u8 {
-    let mut line: Vec<u8> = Vec::new();
-    line.extend_from_slice(b"ERROR: ");
-    line.extend_from_slice(message);
-    line.push(10);
-    write_all(2, &line);
-    1
-}
-
 #[never_panics]
 #[unconfined]
 fn main() -> u8 {
+    let mut args: Vec<Vec<u8>> = Vec::new();
     let mut arguments = env::args();
-    let Some(_program) = arguments.next_bytes() else {
-        return 2
-    };
-    let Some(path) = arguments.next_bytes() else {
-        return fail(b"usage: jattle FILE");
-    };
-    let Ok(path) = String::from_utf8(path.to_vec()) else {
-        return fail(b"the path isn't UTF-8");
-    };
-    let shown: Vec<u8> = path.as_bytes().to_vec();
-    let Ok(src) = fs::read(path) else {
-        return fail(b"can't read the file");
+    while let Some(argument) = arguments.next_bytes() {
+        args.push(argument.to_vec());
+    }
+    // The one file the session asks for, if it can be read.
+    let read: Option<Vec<u8>> = match wanted_file(&args) {
+        None => None,
+        Some(path) => match String::from_utf8(path) {
+            Ok(path) => match fs::read(path) {
+                Ok(src) => Some(src),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        },
     };
     // The interpreter recurses along a node's arguments, and a file's top level is one node: its own
     // thread's stack of 1 GiB (reserved, not used until needed) runs millions of statements (#310).
-    let (ran, _) = thread::join_with_stack(
-        1 << 30,
-        || {
-            let mut printed: Vec<u8> = Vec::new();
-            let mut line: Option<usize> = None;
-            let mut logs = Vec::new();
-            let ending = interpret_line(&src, &mut printed, &mut line, &mut logs);
-            (ending, printed, line, logs)
-        },
-        || (),
-    );
-    let (ending, out, line, logs) = ran;
-    if !write_all(1, &out) {
-        return 1;
+    let (effects, _) = thread::join_with_stack(1 << 30, || session(&args, &read), || ());
+    for effect in effects {
+        match effect {
+            Effect::Write(file, bytes) => {
+                if !write_all(file, &bytes) {
+                    return 1;
+                }
+            }
+            Effect::Exit(code) => return code,
+        }
     }
-    // What the run logged, then how it ended, as the default binding renders them (#367):
-    // `cli::render_logs`'s and `cli::stderr_report`'s bytes, and `cli::exit_code`, proved to their specs.
-    let mut err: Vec<u8> = Vec::new();
-    render_logs(&shown, &src, &logs, &mut err);
-    stderr_report(&shown, &src, &ending, &line, &mut err);
-    if !write_all(2, &err) {
-        return 1;
-    }
-    exit_code(&ending)
+    0
 }
