@@ -1,0 +1,249 @@
+-- Reading nodes into trees (specs/Tree.antt), for the parser's losslessness (#21, layer 1): reading in
+-- two parts (`trees-app`); a read that succeeds on a stack succeeds the same on a deeper one, which it
+-- leaves alone (`trees-base`); the reads' sizes and spans add up to the nodes' count and leaf bytes
+-- (`trees-sums`); and a forest is taken off exactly by its size and span (`take-exact`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+from Rattle.syntax.types use tree-Node as Node
+from Rattle.syntax.specs.Tree use Read, read, take_trees, on_top, push, trees
+from Rattle.syntax.specs.Validate use leaf_span, leaf_bytes
+
+pub dec : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+dec true = inl refl
+dec false = inr refl
+
+-- ---- Reading in two parts
+
+pub trees-app : (xs ys : List Node) (s : Option (List Read)) → trees (xs ++ ys) s ≡ trees ys (trees xs s)
+trees-app xs ys none = refl
+trees-app [] ys (some st) = refl
+trees-app (x ∷ xs) ys (some st) = trees-app xs ys (push x st)
+
+-- ---- A deeper stack
+
+-- Trees taken off `T` are taken the same off `T ++ S`, which is left under them.
+pub take-base : (f c r : ℕ) (T S R : List Read) → take_trees f c r T ≡ some R → take_trees f c r (T ++ S) ≡ some (R ++ S)
+take-base zero c r T S R h =
+    elim (dec (eqb c 0 && eqb r 0)) [
+      inl y ↦ grind (y, h)
+    | inr n ↦ absurd (grind (n, h))
+    ]
+take-base (suc f) c r [] [] R h = grind (h, append-nil R)
+take-base (suc f) c r [] (s ∷ ss) R h =
+    elim (dec (eqb c 0 && eqb r 0)) [
+      inl y ↦ grind (y, h)
+    | inr n ↦ absurd (grind (n, h))
+    ]
+take-base (suc f) c r (t ∷ rest) S R h =
+    elim (dec (eqb c 0)) [
+      inl z ↦
+        elim (dec (eqb r 0)) [
+          inl z2 ↦ grind (z, z2, h)
+        | inr n2 ↦ absurd (grind (z, n2, h))
+        ]
+    | inr nz ↦
+        elim (dec (leb (Read.size t) c && leb (Read.span t) r)) [
+          inl ok ↦
+            let inner : take_trees f (c - Read.size t) (r - Read.span t) rest ≡ some R = grind (nz, ok, h) in
+            grind (nz, ok, take-base f (c - Read.size t) (r - Read.span t) rest S R inner)
+        | inr bad ↦ absurd (grind (nz, bad, h))
+        ]
+    ]
+
+pub push-inner : (n : Node) (T S T' : List Read) (o : Option (List Read))
+    → take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T ≡ o
+    → on_top (read (Node.span n) (suc (Node.descendants n))) o ≡ some T'
+    → on_top (read (Node.span n) (suc (Node.descendants n))) (take_trees (Node.descendants n) (Node.descendants n) (Node.span n) (T ++ S))
+      ≡ some (T' ++ S)
+push-inner n T S T' none e h = absurd (grind (h))
+push-inner n T S T' (some R) e h = grind (h, take-base (Node.descendants n) (Node.descendants n) (Node.span n) T S R e)
+
+pub push-base : (n : Node) (T S T' : List Read) → push n T ≡ some T' → push n (T ++ S) ≡ some (T' ++ S)
+push-base n T S T' h =
+    elim (dec (Node.leaf n)) [
+      inl l ↦
+        elim (dec (eqb (Node.descendants n) 0)) [
+          inl d ↦ grind (l, d, h)
+        | inr nd ↦ absurd (grind (l, nd, h))
+        ]
+    | inr nl ↦
+        let h' : on_top (read (Node.span n) (suc (Node.descendants n))) (take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T)
+            ≡ some T' = grind (nl, h) in
+        grind (nl, push-inner n T S T' (take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T) refl h')
+    ]
+
+pub trees-base-at : (y : Node) (ys : List Node) (T S T' : List Read) (o : Option (List Read)) → push y T ≡ o → trees ys o ≡ some T'
+    → ((U S' T'' : List Read) → trees ys (some U) ≡ some T'' → trees ys (some (U ++ S')) ≡ some (T'' ++ S'))
+    → trees ys (push y (T ++ S)) ≡ some (T' ++ S)
+trees-base-at y ys T S T' none e h ih = absurd (grind (h))
+trees-base-at y ys T S T' (some U) e h ih = ap (λ q. trees ys q) (push-base y T S U e) ∙ ih U S T' h
+
+pub trees-base : (ys : List Node) (T S T' : List Read) → trees ys (some T) ≡ some T' → trees ys (some (T ++ S)) ≡ some (T' ++ S)
+trees-base [] T S T' h = grind (h)
+trees-base (y ∷ ys) T S T' h = trees-base-at y ys T S T' (push y T) refl h (λ U S' T'' h'. trees-base ys U S' T'' h')
+
+-- ---- Sizes and spans
+
+abbrev pub sizes : List Read → ℕ
+sizes [] = 0
+sizes (t ∷ ts) = Read.size t + sizes ts
+
+abbrev pub spans : List Read → ℕ
+spans [] = 0
+spans (t ∷ ts) = Read.span t + spans ts
+
+-- Trees taken off a stack take its count and room.
+pub take-sums : (f c r : ℕ) (T R : List Read) → take_trees f c r T ≡ some R → (sizes T ≡ c + sizes R) × (spans T ≡ r + spans R)
+take-sums zero c r T R h =
+    elim (dec (eqb c 0 && eqb r 0)) [
+      inl y ↦ (grind (y, h), grind (y, h))
+    | inr n ↦ absurd (grind (n, h))
+    ]
+take-sums (suc f) c r [] R h =
+    elim (dec (eqb c 0 && eqb r 0)) [
+      inl y ↦ (grind (y, h), grind (y, h))
+    | inr n ↦ absurd (grind (n, h))
+    ]
+take-sums (suc f) c r (t ∷ rest) R h =
+    elim (dec (eqb c 0)) [
+      inl z ↦
+        elim (dec (eqb r 0)) [
+          inl z2 ↦ (grind (z, z2, h), grind (z, z2, h))
+        | inr n2 ↦ absurd (grind (z, n2, h))
+        ]
+    | inr nz ↦
+        elim (dec (leb (Read.size t) c && leb (Read.span t) r)) [
+          inl ok ↦
+            let inner : take_trees f (c - Read.size t) (r - Read.span t) rest ≡ some R = grind (nz, ok, h) in
+            let ih = take-sums f (c - Read.size t) (r - Read.span t) rest R inner in
+            (grind (ok, ih.0), grind (ok, ih.1))
+        | inr bad ↦ absurd (grind (nz, bad, h))
+        ]
+    ]
+
+pub push-sums-inner : (n : Node) (T T' : List Read) (o : Option (List Read))
+    → take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T ≡ o
+    → on_top (read (Node.span n) (suc (Node.descendants n))) o ≡ some T'
+    → (sizes T' ≡ sizes T + 1) × (spans T' ≡ spans T)
+push-sums-inner n T T' none e h = absurd (grind (h))
+push-sums-inner n T T' (some R) e h =
+    let s = take-sums (Node.descendants n) (Node.descendants n) (Node.span n) T R e in
+    (grind (h, s.0), grind (h, s.1))
+
+-- A node read adds one to the sizes, and its leaf bytes to the spans.
+pub push-sums : (n : Node) (T T' : List Read) → push n T ≡ some T' → (sizes T' ≡ sizes T + 1) × (spans T' ≡ spans T + leaf_bytes n)
+push-sums n T T' h =
+    elim (dec (Node.leaf n)) [
+      inl l ↦
+        elim (dec (eqb (Node.descendants n) 0)) [
+          inl d ↦ (grind (l, d, h), grind (l, d, h))
+        | inr nd ↦ absurd (grind (l, nd, h))
+        ]
+    | inr nl ↦
+        let h' : on_top (read (Node.span n) (suc (Node.descendants n))) (take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T)
+            ≡ some T' = grind (nl, h) in
+        let s = push-sums-inner n T T' (take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T) refl h' in
+        (s.0, grind (nl, s.1))
+    ]
+
+pub trees-sums-at : (y : Node) (ys : List Node) (T T' : List Read) (o : Option (List Read)) → push y T ≡ o → trees ys o ≡ some T'
+    → ((U T'' : List Read) → trees ys (some U) ≡ some T'' → (sizes T'' ≡ sizes U + length ys) × (spans T'' ≡ spans U + leaf_span ys))
+    → (sizes T' ≡ sizes T + length (y ∷ ys)) × (spans T' ≡ spans T + leaf_span (y ∷ ys))
+trees-sums-at y ys T T' none e h ih = absurd (grind (h))
+trees-sums-at y ys T T' (some U) e h ih =
+    let p = push-sums y T U e in
+    let r = ih U T' h in
+    (grind (p.0, r.0), grind (p.1, r.1))
+
+-- The reads' sizes and spans grow by the nodes' count and leaf bytes.
+pub trees-sums : (ns : List Node) (T T' : List Read) → trees ns (some T) ≡ some T'
+    → (sizes T' ≡ sizes T + length ns) × (spans T' ≡ spans T + leaf_span ns)
+trees-sums [] T T' h = (grind (h), grind (h))
+trees-sums (y ∷ ys) T T' h = trees-sums-at y ys T T' (push y T) refl h (λ U T'' h'. trees-sums ys U T'' h')
+
+-- ---- Taking a forest off
+
+-- Every tree read has at least one node.
+abbrev pub all_pos : List Read → Bool
+all_pos [] = true
+all_pos (t ∷ ts) = leb 1 (Read.size t) && all_pos ts
+
+pub take-pos : (f c r : ℕ) (T R : List Read) → take_trees f c r T ≡ some R → all_pos T ≡ true → all_pos R ≡ true
+take-pos zero c r T R h p =
+    elim (dec (eqb c 0 && eqb r 0)) [
+      inl y ↦ grind (y, h, p)
+    | inr n ↦ absurd (grind (n, h))
+    ]
+take-pos (suc f) c r [] R h p =
+    elim (dec (eqb c 0 && eqb r 0)) [
+      inl y ↦ grind (y, h)
+    | inr n ↦ absurd (grind (n, h))
+    ]
+take-pos (suc f) c r (t ∷ rest) R h p =
+    elim (dec (eqb c 0)) [
+      inl z ↦
+        elim (dec (eqb r 0)) [
+          inl z2 ↦ grind (z, z2, h, p)
+        | inr n2 ↦ absurd (grind (z, n2, h))
+        ]
+    | inr nz ↦
+        elim (dec (leb (Read.size t) c && leb (Read.span t) r)) [
+          inl ok ↦
+            let inner : take_trees f (c - Read.size t) (r - Read.span t) rest ≡ some R = grind (nz, ok, h) in
+            take-pos f (c - Read.size t) (r - Read.span t) rest R inner (grind (p))
+        | inr bad ↦ absurd (grind (nz, bad, h))
+        ]
+    ]
+
+pub push-pos-inner : (n : Node) (T T' : List Read) (o : Option (List Read))
+    → take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T ≡ o
+    → on_top (read (Node.span n) (suc (Node.descendants n))) o ≡ some T' → all_pos T ≡ true → all_pos T' ≡ true
+push-pos-inner n T T' none e h p = absurd (grind (h))
+push-pos-inner n T T' (some R) e h p = grind (h, take-pos (Node.descendants n) (Node.descendants n) (Node.span n) T R e p)
+
+pub push-pos : (n : Node) (T T' : List Read) → push n T ≡ some T' → all_pos T ≡ true → all_pos T' ≡ true
+push-pos n T T' h p =
+    elim (dec (Node.leaf n)) [
+      inl l ↦
+        elim (dec (eqb (Node.descendants n) 0)) [
+          inl d ↦ grind (l, d, h, p)
+        | inr nd ↦ absurd (grind (l, nd, h))
+        ]
+    | inr nl ↦
+        let h' : on_top (read (Node.span n) (suc (Node.descendants n))) (take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T)
+            ≡ some T' = grind (nl, h) in
+        push-pos-inner n T T' (take_trees (Node.descendants n) (Node.descendants n) (Node.span n) T) refl h' p
+    ]
+
+pub trees-pos-at : (y : Node) (ys : List Node) (T T' : List Read) (o : Option (List Read)) → push y T ≡ o → trees ys o ≡ some T'
+    → all_pos T ≡ true → ((U T'' : List Read) → trees ys (some U) ≡ some T'' → all_pos U ≡ true → all_pos T'' ≡ true) → all_pos T' ≡ true
+trees-pos-at y ys T T' none e h p ih = absurd (grind (h))
+trees-pos-at y ys T T' (some U) e h p ih = ih U T' h (push-pos y T U e p)
+
+pub trees-pos : (ns : List Node) (T T' : List Read) → trees ns (some T) ≡ some T' → all_pos T ≡ true → all_pos T' ≡ true
+trees-pos [] T T' h p = grind (h, p)
+trees-pos (y ∷ ys) T T' h p = trees-pos-at y ys T T' (push y T) refl h p (λ U T'' h' p'. trees-pos ys U T'' h' p')
+
+pub pos-length : (F : List Read) → all_pos F ≡ true → length F ≤ sizes F
+pos-length [] p = grind
+pos-length (t ∷ F) p = grind (p, pos-length F (grind (p)))
+
+-- A forest is taken off exactly by its size and span, leaving what is under it.
+pub take-exact : (F S : List Read) (f : ℕ) → all_pos F ≡ true → length F ≤ f → take_trees f (sizes F) (spans F) (F ++ S) ≡ some S
+take-exact [] [] zero p l = refl
+take-exact [] (s ∷ ss) zero p l = refl
+take-exact [] [] (suc f) p l = refl
+take-exact [] (s ∷ ss) (suc f) p l = refl
+take-exact (t ∷ F) S zero p l = absurd (grind (l))
+take-exact (t ∷ F) S (suc f) p l =
+    let pt : 1 ≤ Read.size t = grind (p) in
+    let ih = take-exact F S f (grind (p)) (grind (l)) in
+    let e1 : Read.size t + sizes F - Read.size t ≡ sizes F = omega in
+    let e2 : Read.span t + spans F - Read.span t ≡ spans F = omega in
+    grind (pt, ih, e1, e2)
