@@ -1025,6 +1025,7 @@ fn resolves_definitions() -> u8
             found = true;
             expect_that!(&mut r, f.clone(), eq(b"f".to_vec()));
             let mut want: Vec<Vec<u8>> = Vec::new();
+            want.push(b"#self#".to_vec());
             want.push(b"x".to_vec());
             want.push(b"y".to_vec());
             want.push(b"z".to_vec());
@@ -1058,4 +1059,53 @@ fn has_form(r: &crate::scopes::Res, bad: bool) -> bool {
         Res::SetSlot(_, v) | Res::SetGlobal(_, v) | Res::Block(_, v) => has_form(v, bad),
         _ => false,
     }
+}
+
+/// A program run through lowering: how it ended and what it printed (none if it doesn't parse or
+/// lower).
+#[partial]
+fn run_defs(src: &[u8]) -> Option<(Run, Vec<u8>)> {
+    if src.len() >= 0x1000000000000000 {
+        return None;
+    }
+    match parse_top(src) {
+        Some(top) => {
+            let (ended, p) = crate::run::run_program(1000000, top);
+            match ended {
+                crate::run::Ended::Ran(o) => Some((Run::Finished(o), stdout(&p))),
+                crate::run::Ended::RanOut => Some((Run::OutOfFuel, stdout(&p))),
+                crate::run::Ended::LoweringError(_) => None,
+            }
+        }
+        None => None,
+    }
+}
+
+/// Definitions run (#656): a method called, a short form, recursion, `return`, a function's own
+/// locals, a definition after a call in an older world, a redefinition, and no method.
+#[test]
+#[partial]
+fn runs_definitions() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let ran = |v: u64| Some((returned(Value::Int(v)), Vec::new()));
+    expect_that!(&mut r, run_defs(b"function f(x::Int)\n  x + 1\nend\nf(3)\n"), eq(ran(4)));
+    expect_that!(&mut r, run_defs(b"g(x) = 2x\ng(21)\n"), eq(ran(42)));
+    expect_that!(&mut r, run_defs(b"fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)\nfact(10)\n"), eq(ran(3628800)));
+    expect_that!(&mut r, run_defs(b"function h(x)\n  if x > 0\n    return 1\n  end\n  -1\nend\nh(5) * 10 + h(-5)\n"), eq(ran(9)));
+    // A body's assignment makes a local: the global `z` stays.
+    expect_that!(&mut r, run_defs(b"z = 7\nfunction k(y)\n  z = y\n  z\nend\nk(1) + z\n"), eq(ran(8)));
+    // Redefined: the later method runs, in the next statement's world.
+    expect_that!(&mut r, run_defs(b"m(x) = 1\nm(x) = 2\nm(0)\n"), eq(ran(2)));
+    // Two methods, by the argument's type.
+    expect_that!(&mut r, run_defs(b"d(x::Int) = 1\nd(x::Bool) = 2\nd(true) * 10 + d(5)\n"), eq(ran(21)));
+    // Printing from a body.
+    expect_that!(&mut r, run_defs(b"function p(x)\n  println(x)\n  x\nend\np(5)\n"), eq(Some((returned(Value::Int(5)), b"5\n".to_vec()))));
+    // No method for a `Float64`.
+    let mut args = Vec::new();
+    args.push(Value::Float(1.5));
+    expect_that!(&mut r, run_defs(b"q(x::Int) = x\nq(1.5)\n"), eq(Some((threw(Exception::MethodError(bytes(b"q"), args)), Vec::new()))));
+    r.finish()
 }

@@ -1,6 +1,7 @@
 -- A program run through lowering (#335, layer 3), as Julia's `include` runs a file: each top-level
 -- statement in turn is desugared, resolved with the globals that exist when it is reached, lowered,
--- numbered, and run by `eval_ir` in the process the statements before it left. A run stops at:
+-- numbered, and run by `eval_ir` in the process the statements before it left, with the method bodies
+-- the statements so far defined (#656). A run stops at:
 -- - an exception, recorded as the process's `uncaught` event;
 -- - a lowering error (a `local` and a `global` of one name in one scope), which Julia reports as a
 --   syntax error once the statements before it have run;
@@ -16,12 +17,13 @@ from std.Option use Option, some, none
 from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo
 from Rattle.ir.specs.Linear use renumber
-from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported, Event, emit_all, log, soft_scope
-from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
-from Rattle.lower.specs.Desugar use desugar
+from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported, Event, emit_all, log, soft_scope, with_bodies
+from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, finished, out_of_fuel, Result as RunResult
+from Rattle.lower.specs.Desugar use desugar, has_def
 from Rattle.lower.specs.Scopes use resolve, State, Error
 from RattleGenerated.Prelude use Result, Ok, Err
-from Rattle.lower.specs.Lower use lower
+from Rattle.lower.specs.Lower use lower, lower_at, defs_at, body_of, Def
+from native.List use length
 use Rattle.ast.specs as a
 
 -- How a lowered run ends.
@@ -41,11 +43,29 @@ abbrev pub names : List Global → List (List ℕ)
 names [] = []
 names (g ∷ gs) = elim (Global.kind g) [ | assigned v ↦ Global.name g ∷ names gs | constant v ↦ names gs | declared ↦ names gs | imported ↦ names gs ]
 
--- A statement lowered and numbered, with `known` the globals that exist; or the lowering error.
-abbrev pub lower_stmt : List (List ℕ) → a.Expr → Result CodeInfo Error
-lower_stmt known e =
+-- The base a statement's methods are numbered from: the program's bodies so far, `k`, if it defines
+-- any (#656); else 0, which it doesn't use.
+abbrev pub base_of : ℕ → a.Expr → ℕ
+base_of k e = cond (has_def (desugar e)) k 0
+
+-- A statement lowered and numbered after `k` method bodies, with `known` the globals that exist; or the
+-- lowering error.
+abbrev pub lower_stmt : List (List ℕ) → ℕ → a.Expr → Result CodeInfo Error
+lower_stmt known k e =
   let q = resolve known (desugar e) in
-  elim (State.err q.1) [ | none ↦ Ok (renumber (lower (State.names q.1) q.0)) | some x ↦ Err x ]
+  elim (State.err q.1) [ | none ↦ Ok (renumber (lower_at (State.names q.1) (base_of k e) q.0)) | some x ↦ Err x ]
+
+-- Method bodies lowered and numbered.
+abbrev pub bodies_code : List Def → List CodeInfo
+bodies_code [] = []
+bodies_code (d ∷ ds) = renumber (body_of d) ∷ bodies_code ds
+
+-- A statement's method bodies (#656), in the order its `define_method`s number them; none if it defines
+-- no method.
+abbrev pub stmt_bodies : List (List ℕ) → ℕ → a.Expr → List CodeInfo
+stmt_bodies known k e =
+  let q = resolve known (desugar e) in
+  cond (has_def (desugar e)) (bodies_code (defs_at (State.names q.1) (base_of k e) q.0)) []
 
 -- A statement's warnings, with `known` the globals that exist: each name, and where it is first
 -- assigned in its block (#360).
@@ -64,16 +84,29 @@ pub data Step : Type 0 where
   go_on : Value → Process → Step
   stop : Ended → Process → Step
 
-abbrev pub run_one : ℕ → a.Expr → Process → Step
-run_one fuel e p = elim (lower_stmt (names (Process.globals p)) e) [
-  | Err x ↦ stop (lowering_error x) p
-  | Ok ci ↦
-      let r = eval_ir fuel ci (emit_all (logs_of (stmt_warns (names (Process.globals p)) e)) p) in
-      elim r.0 [
-        | out_of_fuel ↦ stop ran_out r.1
-        | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
-      ]
+-- A statement's code run with the program's bodies `bs` (#656): with none, by `eval_ir`, as before; else
+-- by `eval_ir_in`. The process after holds `bs`.
+abbrev pub run_code : ℕ → CodeInfo → List CodeInfo → Process → RunResult × Process
+run_code fuel ci [] p = let r = eval_ir fuel ci p in (r.0, with_bodies [] r.1)
+run_code fuel ci (b ∷ bs) p = eval_ir_in fuel ci (with_bodies (b ∷ bs) p)
+
+-- How a statement's run ends: out of fuel, an exception (recorded as uncaught), or a value.
+abbrev pub ended_of : RunResult × Process → Step
+ended_of r = elim r.0 [
+  | out_of_fuel ↦ stop ran_out r.1
+  | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
 ]
+
+-- A statement run once it has lowered (or not).
+abbrev pub after_lower : ℕ → a.Expr → Process → Result CodeInfo Error → Step
+after_lower fuel e p lo = elim lo [
+  | Err x ↦ stop (lowering_error x) p
+  | Ok ci ↦ ended_of (run_code fuel ci (Process.bodies p ++ stmt_bodies (names (Process.globals p)) (length (Process.bodies p)) e)
+      (emit_all (logs_of (stmt_warns (names (Process.globals p)) e)) p))
+]
+
+abbrev pub run_one : ℕ → a.Expr → Process → Step
+run_one fuel e p = after_lower fuel e p (lower_stmt (names (Process.globals p)) (length (Process.bodies p)) e)
 
 -- The statements run in turn from process `p`, each with `fuel` steps; `v` is the value of the last
 -- one run so far.
