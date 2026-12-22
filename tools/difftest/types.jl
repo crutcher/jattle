@@ -5,9 +5,11 @@ const LEAVES = Any[Int64, Int8, Float64, Bool, Nothing, Real, Integer, Signed, A
 bytes_of(t) = iszero(t) ? UInt8[] : UInt8.(reverse(digits(t, base = 256)))
 
 # The program's stack of types; throws where building it throws.
-function stack_of(t)
+stack_of(t) = stack_from(bytes_of(t))
+
+function stack_from(bs)
     st = Any[]
-    for b in bytes_of(t)
+    for b in bs
         kind, n = b ÷ 16, Int(b % 16)
         if b < 16
             push!(st, LEAVES[b + 1])
@@ -77,6 +79,38 @@ function ms_of(t)
     string(Int(ans[1]), Int(ans[2]))
 end
 
+# What a call runs (#640): the first byte is `n`; the rest is a program whose top type is the call's,
+# and the `n` below it the signatures. Each is defined, in order, as a method of a fresh function, and
+# `which` finds the call's method in the newest world: `runs k` for the `k`th definition (from 0),
+# else `ambiguous` if some method applies (as `showerror` tells), else `none`.
+function dispatch_of(t)
+    bs = bytes_of(t)
+    isempty(bs) && return "short"
+    n = Int(bs[1])
+    st = try stack_from(bs[2:end]) catch; return "error" end
+    length(st) < n + 1 && return "short"
+    sigs, ct = st[end-n:end-1], st[end]
+    name = gensym("dispatch")
+    f = Core.eval(Main, :(function $name end))
+    index = Dict{Method,Int}()
+    for (k, s) in enumerate(sigs)
+        istuple(s) || return "bad"
+        ps = collect(s.parameters)
+        args = [Symbol("a", i) for i in eachindex(ps)]
+        decl = [p isa Core.TypeofVararg ? :($(args[i])::$(p.T)...) : :($(args[i])::$p) for (i, p) in enumerate(ps)]
+        before = Set(methods(f))
+        Core.eval(Main, :($name($(decl...)) = $k))
+        new = [m for m in methods(f) if !(m in before)]
+        length(new) == 1 || return "bad"
+        index[new[1]] = k - 1
+    end
+    istuple(ct) || return "bad"
+    T = Tuple{ct.parameters...}
+    m = try which(f, T) catch; nothing end
+    m === nothing && return isempty(Base.methods_including_ambiguous(f, T)) ? "none" : "ambiguous"
+    string("runs ", index[m])
+end
+
 # The program's top type as `repr` prints it, as hex bytes; `error` if building it throws; `empty`.
 function normal_of(t)
     u = try build(t) catch; return "error" end
@@ -101,6 +135,8 @@ const OPS = Dict(
     "sub" => sub_of,
     # `Base.morespecific` on the two types on top, both ways.
     "ms" => ms_of,
+    # What a call runs, over a table of signatures defined in order (#640).
+    "dispatch" => dispatch_of,
     # The memoized flags: isconcretetype, isdispatchtuple, isbitstype.
     "flags" => flags_of,
     # The top type's layout: size, alignment, pointers, offsets; `none` for none (a kind's isn't modelled).

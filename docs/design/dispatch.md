@@ -267,6 +267,9 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
   equal to them, and the claims proved (`dispatch-runs`, `dispatch-none`, `dispatch-ambiguous`).
   `Ambiguous` carries every applicable entry. The message's candidate list, which Julia trims to
   the undominated ones, is #642's.
+- **Done (#640, layer 3b):** the difftest's op `dispatch`, against tables defined in Julia, in the
+  newest world. A call with a type value is left out: in 1.14, `f(Int)` reaches `f(::DataType)`,
+  though `Type{Int} <: DataType` is false. That is for the calls layer (#641).
 
 ### Calls
 

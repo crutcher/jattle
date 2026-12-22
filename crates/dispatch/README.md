@@ -11,9 +11,9 @@ type, in a given world, runs:
 Specificity isn't transitive, so the claims don't assume an order: they say exactly what each answer
 means (`lemmas/Dispatch.antt`).
 
-- **Done:** the spec, the code proved equal to it, and the three claims (#640, layer 3a).
-- **Next:** a driver and a difftest against Julia's method tables (layer 3b); then calls through
-  dispatch in `eval` (#641) and `MethodError`'s messages (#642).
+- **Done:** the spec, the code proved equal to it, and the three claims (#640, layer 3a); the
+  difftest against Julia's method tables (layer 3b).
+- **Next:** calls through dispatch in `eval` (#641), and `MethodError`'s messages (#642).
 
 **Use it when** a call has to pick a method from a table of signatures.
 **Not for** a method's own code, or running it: `eval` does that (#641).
@@ -49,7 +49,20 @@ means (`lemmas/Dispatch.antt`).
   `p(nothing, nothing)`, and that nothing is live before the methods' world.
   `redefinition_wins_by_world`: the newer of two type-equal entries wins, and the older still runs
   in the world before. Each case is as Julia 1.14.0-rc1 answers it.
-- **Not yet:** a difftest against Julia's method tables (layer 3b).
+- **Against Julia** (layer 3b): `tools/difftest.py types`, op `dispatch`, through `types`' driver.
+  - **Each case:** a table of 1 to 4 signatures and a call.
+  - **The oracle** defines each signature, in order, as a method of a fresh function. It finds the
+    call's method with `which`, and tells ambiguity from no method as `showerror` does.
+  - **The generator** makes later signatures mutations, repeats (redefinitions) or reversals of
+    earlier ones, and numeric-tower pairs `(x, y)`, `(y, x)`. It reads calls off a signature most
+    often.
+  - **The spread:** of 3,000 cases, about 1,000 run a method, 350 are ambiguous, and 1,600 find
+    none. 5,000 cases agree.
+  - **Plants it catches,** in spec and code together: the older of two type-equal entries winning
+    (329 of 3,000 differ), and an ambiguity running the first applicable entry (386).
+  - **Not covered:** calls with type values (`f(Int)`). In 1.14 `Type{Int} <: DataType` is false,
+    yet such a call reaches `f(::DataType)`: that is for the calls layer (#641). Older worlds are
+    covered only by the tests.
 
 ## Pitfalls
 
