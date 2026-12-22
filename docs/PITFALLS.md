@@ -37,9 +37,12 @@ belongs to.
 
 - **`extend_from_slice` gives `Appends`, not `++`.** In a hand proof, turn it into an equation with
   `equal_appends` (`Rattle.core.specs.Lemmas.Traits.Clone`) in a typed `let`: `let e : new ≡ old ++
-  bytes "x" = equal_appends known.extend_from_slice.ensures.value in`. A byte string (`b"x"`) unifies
-  with `bytes "x"`; an array literal (`&[226, 139, 174]`) doesn't, so push its bytes one at a time
-  where a proof has to name them (#533).
+  bytes "x" = equal_appends known.extend_from_slice.ensures.value in`. An array literal
+  (`&[226, 139, 174]`) unifies with its list written out (`226 ∷ 139 ∷ 174 ∷ []`; goals print it as
+  `cons … empty_list`, abbrevs of `∷` and `[]`).
+- **`++` is `infixl`.** `old ++ a ++ b` is `(old ++ a) ++ b`, equal to `old ++ (a ++ b)` only by
+  `append_assoc`, not by conversion: bracket a typed `let`'s right side as the fact has it. The error
+  prints the left-nested term without its brackets. (#553 took this for an opaque array literal.)
 - **A proof checks the code against the spec, not the spec against Julia.** BigFloat's parser was
   proved equal to a spec that stripped U+2028 and U+2029, which Julia's `isspace` keeps (they are
   Zl and Zp, not Zs); only the comparison with Julia found it. Write a spec's edge cases into
