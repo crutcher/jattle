@@ -90,7 +90,7 @@ expected behaviour:
   the kind cover.
 
 So jattle's relation is proved sound and complete for set inclusion, and each difference from Julia
-is an ADR 0001 case, written when the relation lands.
+is an ADR 0001 case: (1) is case 0004, (2) case 0005, and (3) is written with `Type{T}` (#562).
 
 ## Equality and identity
 
