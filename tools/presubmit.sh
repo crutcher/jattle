@@ -197,6 +197,11 @@ else
   echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
 fi
 
+step "The lexer's and parser's specs check with AnTT alone (#610)"
+tools/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; rm -f /tmp/spec_check.$$; fail "tools/spec_check.sh fails: the spec tools' standalone project can't be built"; }
+tail -1 /tmp/spec_check.$$
+rm -f /tmp/spec_check.$$
+
 step "Each generated file matches its generator (#141)"
 python3 tools/generated.py --check || fail "a generated file differs from what its generator writes: rerun it (tools/generated.py lists them)"
 

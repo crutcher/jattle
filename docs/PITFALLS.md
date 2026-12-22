@@ -229,6 +229,11 @@ belongs to.
   and can be as deep as the store, so equality was cut short and answered wrongly on a raw store
   (#562). The difftest couldn't reach it: normalizing flattens the right side's path. Give such a
   restart enough fuel for the whole store (`deep store`), and test a store built to starve it.
+- **A tool that nothing runs decays.** `tools/spec_check.sh` broke twice over without a sign: a
+  struct with a model (which Rattle passes to an enum as a type parameter) made its type ordering
+  fail, and lemmas that came to lean on Rattle's own library couldn't be checked by AnTT alone. The
+  spec tools that need its project then failed with an unrelated message (#610). Give every tool a
+  presubmit step, or retire it.
 - **A probe written down is not a probe run.** #360's decision recorded that Julia's scope warning
   points at the first assignment anywhere in the scope; #484 built on it, with a test fixing that
   place. Probing Julia 1.14 again for the rendering (#367) showed the opposite: the first assignment

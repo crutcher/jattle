@@ -39,13 +39,20 @@ for crate in ("lexer", "syntax"):
         print("from Rattle.lexer.types use " + ", ".join(sorted(set(outside.values()))))
         types.update(outside)
     items = []
+    # A struct with a model is its model to the specs, and an enum that holds one takes it as a type
+    # parameter, in the order the enum first names them (`Value IntLiteral Scaled`). So the struct
+    # itself gets no record here.
+    modelled = set()
+    for file in sorted(src.glob("*.rt")):
+        modelled |= set(re.findall(r"^impl Model for (\w+) \{", file.read_text(), re.M))
     for file in sorted(src.glob("*.rt")):
         text = file.read_text()
         for name, variants in re.findall(r"^pub enum (\w+) \{(.*?)^\}", text, re.S | re.M):
             cases = [(c, p) for c, p in re.findall(r"^\s*(\w+)(?:\(([\w, ]+)\))?,", variants, re.M)]
             items.append(("data", f"{file.stem}-{name}", name, cases))
         for name, fields in re.findall(r"^pub struct (\w+) \{(.*?)^\}", text, re.S | re.M):
-            items.append(("record", f"{file.stem}-{name}", name, re.findall(r"^\s*pub (\w+): ([\w<>]+),", fields, re.M)))
+            if name not in modelled:
+                items.append(("record", f"{file.stem}-{name}", name, re.findall(r"^\s*pub (\w+): ([\w<>]+),", fields, re.M)))
     local = {**outside, **{short: full for _, full, short, _ in items}}
     if crate == "lexer":
         outside = {short: full for _, full, short, _ in items}
@@ -53,13 +60,20 @@ for crate in ("lexer", "syntax"):
     while items:
         for item in items:
             kind, full, short, parts = item
-            needs = {re.sub(r"^Vec<(.*)>$", r"\1", x.strip()) for _, t in parts if t for x in t.split(",")}
+            needs = {re.sub(r"^Vec<(.*)>$", r"\1", x.strip()) for _, t in parts if t for x in t.split(",")} - modelled
             if needs <= done | {""}:
                 if kind == "data":
-                    print(f"pub data {full} : Type 0 where")
+                    params = []
+                    for _, payload in parts:
+                        for x in (payload.split(",") if payload else []):
+                            if x.strip() in modelled and x.strip() not in params:
+                                params.append(x.strip())
+                    head = full + "".join(" " + q for q in params)
+                    print(f"pub data {full}" + (" (" + " ".join(params) + " : Type 0)" if params else "") + " : Type 0 where")
                     for case, payload in parts:
-                        args = "".join((types.get(x.strip()) or local[x.strip()]) + " → " for x in payload.split(",")) if payload else ""
-                        print(f"  {case} : {args}{full}")
+                        args = "".join((x.strip() if x.strip() in modelled else (types.get(x.strip()) or local[x.strip()])) + " → "
+                                       for x in payload.split(",")) if payload else ""
+                        print(f"  {case} : {args}{head}")
                 else:
                     print(f"pub record {full} : Type 0 where")
                     for field, ty in parts:
@@ -82,7 +96,28 @@ for crate in lexer syntax; do
   printf 'pub mod types\npub mod specs\n' > "$project/src/$crate.antt"
   cp -r "$root/crates/$crate/specs" "$project/src/$crate/specs"
   mv "$project/src/$crate/specs/Lib.antt" "$project/src/$crate/specs.antt"
+  # `Impls.antt` holds a crate's trait impls' specs, which Rattle loads beside the module tree, not in it.
+  rm -f "$project/src/$crate/specs/Impls.antt"
   cp -r "$root/crates/$crate/lemmas" "$project/src/$crate/specs/Lemmas"
+  # A lemma that leans on Rattle's own library (`Rattle.core`) can't be checked by AnTT alone: leave it
+  # out, and say so. The specs, which the spec tools evaluate, don't need the lemmas; Bazel checks them.
+  # So is a lemma that uses one left out, until none is left to leave out.
+  pattern='^from Rattle\.core\.'
+  while true; do
+    left=""
+    for lemma in "$project/src/$crate/specs/Lemmas"/*.antt; do
+      [ -e "$lemma" ] || continue
+      if grep -qE "$pattern" "$lemma"; then
+        name=$(basename "$lemma" .antt)
+        rm "$lemma"
+        sed -i "/^pub mod $name\$/d" "$project/src/$crate/specs/Lemmas.antt"
+        echo "note: $crate's lemmas/$name.antt is left out: it uses Rattle's core library, or a lemma that does (Bazel checks it)"
+        left="$left|$name"
+      fi
+    done
+    [ -z "$left" ] && break
+    pattern="^from Rattle\.core\.|Lemmas\.(${left#|})( |$)"
+  done
 done
 
 cd "$project"
