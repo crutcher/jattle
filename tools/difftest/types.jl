@@ -66,6 +66,13 @@ function sub_of(t)
     st[end-1] <: st[end] ? "true" : "false"
 end
 
+# The intersection of the type below the top and the top, printed, in hex (#691).
+function meet_of(t)
+    st = try stack_of(t) catch; return "error" end
+    length(st) < 2 && return "short"
+    bytes2hex(codeunits(repr(typeintersect(st[end-1], st[end]))))
+end
+
 include(joinpath(@__DIR__, "specificity.jl"))
 
 # Whether the type below the top is more specific than the top, then the reverse (#638):
@@ -153,6 +160,8 @@ const OPS = Dict(
     "idem" => idem_of,
     # `<:` on the two types on top.
     "sub" => sub_of,
+    # `typeintersect` of the two types on top (#691).
+    "meet" => meet_of,
     # `Base.morespecific` on the two types on top, both ways.
     "ms" => ms_of,
     # What a call runs, over a table of signatures defined in order (#640).

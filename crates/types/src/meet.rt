@@ -1,0 +1,264 @@
+//! Julia 1.14's `typeintersect` for Stage A's types (#691, `specs/Meet.antt`): `intersect`, the
+//! intersection of two types as a handle, each function its spec's.
+
+use crate::kinds::member_kinds;
+use crate::normal::{tuple_of, union_of};
+use crate::fast::is_subtype_fast;
+use crate::{intern, nominal_le, Decl, Node};
+
+ghost { use Rattle.types.specs.Meet as sm };
+ghost { from std.List use map };
+ghost { from native.List use get_elem? };
+ghost { from Prim.Native.Nat use ◌^◌ };
+
+/// `Union{}`, interned (`sm.bottom`).
+fn bottom(store: &mut Vec<Node>) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.bottom store.old }
+{
+    Some(intern(store, Node::Bottom))
+}
+
+/// Each of `xs` with `b` (`map (λ x. (x, b)) xs`).
+fn pairs_left(xs: &[u32], b: u32) -> Vec<(u32, u32)>
+    ensures { result ≡ map (λ x. (x, b)) xs.now }
+{
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &x in xs {
+        out.push((x, b));
+    }
+    out
+}
+
+/// `a` with each of `ys` (`map (λ y. (a, y)) ys`).
+fn pairs_right(a: u32, ys: &[u32]) -> Vec<(u32, u32)>
+    ensures { result ≡ map (λ y. (a, y)) ys.now }
+{
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &y in ys {
+        out.push((a, y));
+    }
+    out
+}
+
+/// Two lists, element by element, to the shorter's length (`sm.zip`).
+fn zip_pairs(xs: &[u32], ys: &[u32]) -> Vec<(u32, u32)>
+    ensures { result ≡ sm.zip xs.now ys.now }
+{
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while (i < xs.len()) & (i < ys.len()) {
+        out.push((xs[i], ys[i]));
+        i += 1;
+    }
+    out
+}
+
+/// A `Vararg`'s elements to length `n`: its fixed ones, then its rest (`sm.pad`).
+fn pad(xs: &[u32], r: u32, n: usize) -> Vec<u32>
+    ensures { result ≡ sm.pad xs.now r n }
+{
+    let mut out: Vec<u32> = Vec::new();
+    out.extend_from_slice(xs);
+    while out.len() < n {
+        out.push(r);
+    }
+    out
+}
+
+/// The meets of the pairs, in order, interned in turn (`sm.meets` of `meet f`): `None` past 32-bit
+/// handles or out of steps.
+fn meets(f: usize, store: &mut Vec<Node>, ds: &[Decl], ps: &[(u32, u32)]) -> Option<Vec<u32>>
+    ensures { (store.new, result) ≡ sm.meets (λ s x y. sm.meet f s ds.now x y) store.old ps.now [] }
+{
+    let mut hs: Vec<u32> = Vec::new();
+    for &(x, y) in ps {
+        match meet(f, store, ds, x, y) {
+            Some(h) => {
+                if h >= 4294967296 {
+                    return None;
+                }
+                hs.push(h as u32);
+            }
+            None => return None,
+        }
+    }
+    Some(hs)
+}
+
+/// Each pair met, then their union (`sm.union_meet`).
+fn union_meet(f: usize, store: &mut Vec<Node>, ds: &[Decl], ps: &[(u32, u32)]) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.union_meet (λ s x y. sm.meet f s ds.now x y) store.old ds.now ps.now }
+{
+    match meets(f, store, ds, ps) {
+        Some(hs) => union_of(store, ds, &hs),
+        None => None,
+    }
+}
+
+/// Elements met pairwise, then the tuple, with the rest `r` (`sm.tuple_meet`).
+fn tuple_meet(f: usize, store: &mut Vec<Node>, ds: &[Decl], ps: &[(u32, u32)], r: Option<u32>) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.tuple_meet (λ s x y. sm.meet f s ds.now x y) store.old ps.now r }
+{
+    match meets(f, store, ds, ps) {
+        Some(hs) => match tuple_of(store, &hs, r) {
+            Some(h) => Some(h),
+            None => bottom(store),
+        },
+        None => None,
+    }
+}
+
+/// Two `Vararg`s (`sm.vararg_meet`): their elements to the longer's length, their rests met.
+fn vararg_meet(f: usize, store: &mut Vec<Node>, ds: &[Decl], xs: &[u32], r: u32, ys: &[u32], u: u32) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.vararg_meet (λ s x y. sm.meet f s ds.now x y) store.old xs.now r ys.now u }
+{
+    let n = if xs.len() <= ys.len() { ys.len() } else { xs.len() };
+    match meet(f, store, ds, r, u) {
+        Some(k) => {
+            if k >= 4294967296 {
+                return None;
+            }
+            let ps = zip_pairs(&pad(xs, r, n), &pad(ys, u, n));
+            tuple_meet(f, store, ds, &ps, Some(k as u32))
+        }
+        None => None,
+    }
+}
+
+/// `Type{t}` (at `h`) and a nominal `d` (`sm.type_kind_meet`): `Type{t}` when one of `t`'s kinds is
+/// under `d`, else `Union{}`.
+fn type_kind_meet(store: &mut Vec<Node>, ds: &[Decl], h: u32, t: u32, d: u32) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.type_kind_meet store.old ds.now h t d }
+{
+    let ks = member_kinds(store, t);
+    for &k in &ks {
+        if nominal_le(ds, k, d) {
+            return Some(h as usize);
+        }
+    }
+    bottom(store)
+}
+
+/// A node, copied.
+fn copy_node(n: &Node) -> Node
+    ensures { result ≡ n.now }
+{
+    match n {
+        Node::Any => Node::Any,
+        Node::Bottom => Node::Bottom,
+        Node::Nominal(d) => Node::Nominal(*d),
+        Node::Union(xs) => Node::Union(xs.clone()),
+        Node::Tuple(xs) => Node::Tuple(xs.clone()),
+        Node::Vararg(xs, r) => Node::Vararg(xs.clone(), *r),
+        Node::TypeOf(t) => Node::TypeOf(*t),
+        Node::TypeEgal(k, t) => Node::TypeEgal(*k, *t),
+    }
+}
+
+/// A union's components (`sm.as_union`).
+fn as_union(n: &Node) -> Option<Vec<u32>>
+    ensures { result ≡ sm.as_union n.now }
+{
+    match n {
+        Node::Union(xs) => Some(xs.clone()),
+        _ => None,
+    }
+}
+
+/// Neither a union (`sm.meet_struct`): tuples element by element, `Type{t}` and a kind; else `Union{}`.
+fn meet_struct(f: usize, store: &mut Vec<Node>, ds: &[Decl], a: u32, b: u32, x: &Node, y: &Node) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.meet_struct (λ s x y. sm.meet f s ds.now x y) store.old ds.now a b x.now y.now }
+{
+    match (x, y) {
+        (Node::Tuple(xs), Node::Tuple(ys)) => {
+            if xs.len() == ys.len() {
+                let ps = zip_pairs(xs, ys);
+                tuple_meet(f, store, ds, &ps, None)
+            } else {
+                bottom(store)
+            }
+        }
+        (Node::Tuple(xs), Node::Vararg(ys, u)) => {
+            if ys.len() <= xs.len() {
+                let ps = zip_pairs(xs, &pad(ys, *u, xs.len()));
+                tuple_meet(f, store, ds, &ps, None)
+            } else {
+                bottom(store)
+            }
+        }
+        (Node::Vararg(xs, r), Node::Tuple(ys)) => {
+            if xs.len() <= ys.len() {
+                let ps = zip_pairs(&pad(xs, *r, ys.len()), ys);
+                tuple_meet(f, store, ds, &ps, None)
+            } else {
+                bottom(store)
+            }
+        }
+        (Node::Vararg(xs, r), Node::Vararg(ys, u)) => vararg_meet(f, store, ds, xs, *r, ys, *u),
+        (Node::TypeOf(t), Node::Nominal(d)) => type_kind_meet(store, ds, a, *t, *d),
+        (Node::Nominal(d), Node::TypeOf(t)) => type_kind_meet(store, ds, b, *t, *d),
+        _ => bottom(store),
+    }
+}
+
+/// Neither under the other (`sm.meet_xy`): a union distributes, `a`'s first; else by their nodes.
+fn meet_xy(f: usize, store: &mut Vec<Node>, ds: &[Decl], a: u32, b: u32, x: &Node, y: &Node) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.meet_xy (λ s x y. sm.meet f s ds.now x y) store.old ds.now a b x.now y.now }
+{
+    match as_union(x) {
+        Some(xs) => {
+            let ps = pairs_left(&xs, b);
+            union_meet(f, store, ds, &ps)
+        }
+        None => match as_union(y) {
+            Some(ys) => {
+                let ps = pairs_right(a, &ys);
+                union_meet(f, store, ds, &ps)
+            }
+            None => meet_struct(f, store, ds, a, b, x, y),
+        },
+    }
+}
+
+/// Neither under the other, by their nodes (`sm.meet_nodes`): a handle outside the store is `Union{}`.
+fn meet_nodes(f: usize, store: &mut Vec<Node>, ds: &[Decl], a: u32, b: u32) -> Option<usize>
+    ensures {
+        (store.new, result) ≡ sm.meet_nodes (λ s x y. sm.meet f s ds.now x y) store.old ds.now a b
+          (get_elem? store.old a) (get_elem? store.old b)
+    }
+{
+    let (i, j) = (a as usize, b as usize);
+    if (i >= store.len()) | (j >= store.len()) {
+        return bottom(store);
+    }
+    let x = copy_node(&store[i]);
+    let y = copy_node(&store[j]);
+    meet_xy(f, store, ds, a, b, &x, &y)
+}
+
+/// `a ∩ b` in `f` steps (`sm.meet`): the lower when one is under the other, else by their nodes.
+pub fn meet(f: usize, store: &mut Vec<Node>, ds: &[Decl], a: u32, b: u32) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.meet f store.old ds.now a b }
+{
+    if f == 0 {
+        return None;
+    }
+    if is_subtype_fast(store, ds, a, b) {
+        return Some(a as usize);
+    }
+    if is_subtype_fast(store, ds, b, a) {
+        return Some(b as usize);
+    }
+    meet_nodes(f - 1, store, ds, a, b)
+}
+
+/// Julia's `typeintersect(a, b)` (`sm.intersect`): as many steps as the store has nodes, and one more.
+pub fn intersect(store: &mut Vec<Node>, ds: &[Decl], a: u32, b: u32) -> Option<usize>
+    ensures { (store.new, result) ≡ sm.intersect store.old ds.now a b }
+{
+    let f = store.len() + 1;
+    meet(f, store, ds, a, b)
+}
+
+#[cfg(test)]
+mod tests;
