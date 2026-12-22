@@ -265,3 +265,6 @@ belongs to.
   gave 1.13's messages (`function argument name not unique: "x" around FILE:1`, where 1.14 says
   `function argument name not unique`), and a layer was nearly built on them (#656). Run probes from
   the repository's root, or as `julia +1.14…`, and check `julia --version` in the same command.
+- **One query word can bury a lemma.** `tools/lemmas.py replicate` lists many lemmas, and
+  `head` cut `facts`' `replicate-snoc` off the list; a crate proved its eighth copy (#361). Query
+  with the lemma's two words (`replicate snoc`), and read the whole list.
