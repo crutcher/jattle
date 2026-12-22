@@ -1,0 +1,292 @@
+//! A union's normal form (#561, `specs/Normal.antt`): `union_of`, as Julia 1.14's `jl_type_union`
+//! builds it: flattened, the subsumed components dropped, sorted, `Vararg` tuples merged.
+
+use crate::order::union_cmp;
+use crate::subtype::is_subtype;
+use crate::{intern, Decl, Node};
+
+ghost { use Rattle.types.specs.Normal as sn };
+ghost { use Rattle.types.specs.Order as so };
+ghost { use Rattle.types.specs.Atoms as sa };
+ghost { from native.List use length, drop, take, set, replicate, get_or };
+ghost { from std.List use map };
+
+// ---- Flattening
+
+/// Type `h`'s components, in at most `f` steps, appended to `out` (`sn.flat`).
+fn flat(f: usize, store: &[Node], h: u32, out: &mut Vec<u32>)
+    ensures { out.new ≡ out.old ++ sn.flat f store.now h }
+{
+    if f == 0 {
+        out.push(h);
+        return;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        out.push(h);
+        return;
+    }
+    match &store[i] {
+        Node::Union(xs) => {
+            for &x in xs {
+                flat(f - 1, store, x, out);
+            }
+        }
+        _ => out.push(h),
+    }
+}
+
+/// The arguments' components (`sn.flatten`).
+fn flatten(store: &[Node], hs: &[u32]) -> Vec<u32>
+    ensures { result ≡ sn.flatten store.now hs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &h in hs {
+        flat(store.len(), store, h, &mut out);
+    }
+    out
+}
+
+// ---- Dropping subsumed components
+
+/// Whether `t <: u` for some `u` of `us` (`sn.any_of`).
+fn any_sub(store: &[Node], ds: &[Decl], t: u32, us: &[u32]) -> bool
+    ensures { result ≡ sn.any_of (λ u. sa.is_sub store.now ds.now t u) us.now }
+{
+    for &u in us {
+        if is_subtype(store, ds, t, u) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The components not under another still there (`sn.subsume`).
+fn subsume(store: &[Node], ds: &[Decl], ts: &[u32]) -> Vec<u32>
+    ensures { result ≡ sn.subsume store.now ds.now ts.now }
+{
+    let mut kept: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < ts.len() {
+        let t = ts[i];
+        let later = ts.split_at(i + 1).1;
+        if !(any_sub(store, ds, t, &kept) | any_sub(store, ds, t, later)) {
+            kept.push(t);
+        }
+        i += 1;
+    }
+    kept
+}
+
+// ---- Sorting
+
+/// `x` put among the sorted `acc` (`sn.ins`): after each element it isn't less than, scanning
+/// from the right.
+fn ins(store: &[Node], ds: &[Decl], x: u32, acc: &mut Vec<u32>)
+    ensures { acc.new ≡ sn.ins (λ a b. so.union_cmp store.now ds.now a b) x acc.old }
+{
+    let mut j = acc.len();
+    loop {
+        if j == 0 {
+            break;
+        }
+        if union_cmp(store, ds, x, acc[j - 1]) != 0 {
+            break;
+        }
+        j -= 1;
+    }
+    acc.insert(j, x);
+}
+
+/// A stable insertion sort by `union_cmp` (`sn.isort`).
+fn isort(store: &[Node], ds: &[Decl], xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ sn.isort (λ a b. so.union_cmp store.now ds.now a b) xs.now }
+{
+    let mut acc: Vec<u32> = Vec::new();
+    for &x in xs {
+        ins(store, ds, x, &mut acc);
+    }
+    acc
+}
+
+// ---- Merging `Vararg`s
+
+/// `sn.is_tuple`.
+fn is_tuple(n: &Node) -> bool
+    ensures { result ≡ sn.is_tuple n.now }
+{
+    match n {
+        Node::Tuple(_) => true,
+        Node::Vararg(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether every handle is `r` (`sn.all_eq`).
+fn all_eq(xs: &[u32], r: u32) -> bool
+    ensures { result ≡ sn.all_eq xs.now r }
+{
+    for &x in xs {
+        if x != r {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every parameter is `r` (`sn.all_r`): a `Vararg`'s last never is.
+fn all_r(n: &Node, r: u32) -> bool
+    ensures { result ≡ sn.all_r n.now r }
+{
+    match n {
+        Node::Tuple(xs) => all_eq(xs, r),
+        Node::Vararg(_, _) => false,
+        _ => true,
+    }
+}
+
+/// Left of index `j0`, takes the tuples of one fewer `r` than `m0`, each lowering it (`sn.merge_scan`).
+fn merge_scan(store: &[Node], r: u32, temp: &mut Vec<Option<usize>>, j0: usize, m0: usize) -> usize
+    ensures { (temp.new, result) ≡ sn.merge_scan store.now r temp.old j0 m0 }
+    ensures len { length temp.new ≡ length temp.old }
+{
+    let mut j = j0;
+    let mut m = m0;
+    loop {
+        if j == 0 {
+            return m;
+        }
+        let k = j - 1;
+        let t = if k < temp.len() { temp[k] } else { None };
+        let h = match t {
+            None => return m,
+            Some(h) => h,
+        };
+        if h >= store.len() {
+            return m;
+        }
+        let n = &store[h];
+        if !is_tuple(n) {
+            return m;
+        }
+        let np = crate::order::nparams(n);
+        if m <= np {
+            j = k;
+            continue;
+        }
+        if np + 1 != m {
+            return m;
+        }
+        if all_r(n, r) {
+            temp[k] = None;
+            m -= 1;
+        }
+        j = k;
+    }
+}
+
+/// `m` copies of `r`.
+fn rep(r: u32, m: usize) -> Vec<u32>
+    ensures { result ≡ replicate m r }
+{
+    let mut ps: Vec<u32> = Vec::new();
+    let mut c: usize = 0;
+    while c < m {
+        ps.push(r);
+        c += 1;
+    }
+    ps
+}
+
+/// Index `i`: a `Tuple{r,…,r,Vararg{r}}` takes what `merge_scan` finds (`sn.merge_at`).
+fn merge_at(store: &mut Vec<Node>, temp: &mut Vec<Option<usize>>, i: usize)
+    ensures { (store.new, temp.new) ≡ sn.merge_at store.old temp.old i }
+{
+    let t = if i < temp.len() { temp[i] } else { None };
+    let h = match t {
+        None => return,
+        Some(h) => h,
+    };
+    if h >= store.len() {
+        return;
+    }
+    let (n, r, ok) = match &store[h] {
+        Node::Vararg(xs, r) => (xs.len(), *r, (xs.len() > 0) & all_eq(xs, *r)),
+        _ => (0, 0, false),
+    };
+    if !ok {
+        return;
+    }
+    let m = merge_scan(store, r, temp, i, n);
+    if m == n {
+        return;
+    }
+    let h2 = intern(store, Node::Vararg(rep(r, m), r));
+    temp[i] = Some(h2);
+}
+
+/// Each index from the last down to 1 (`sn.merge`).
+fn merge(store: &mut Vec<Node>, ts: &[u32]) -> Vec<Option<usize>>
+    ensures { (store.new, result) ≡ sn.merge store.old ts.now }
+{
+    let mut temp: Vec<Option<usize>> = Vec::new();
+    for &t in ts {
+        temp.push(Some(t as usize));
+    }
+    let mut k = if ts.len() > 0 { ts.len() - 1 } else { 0 };
+    while k > 0 {
+        merge_at(store, &mut temp, k);
+        k -= 1;
+    }
+    temp
+}
+
+// ---- The union
+
+/// What is left (`sn.assemble`): `Union{}`, the one component, or a `Union` node; `None` if a
+/// component's handle doesn't fit a node's 32 bits.
+fn assemble(store: &mut Vec<Node>, xs: &[usize]) -> Option<usize>
+    ensures { (store.new, result) ≡ sn.assemble store.old xs.now }
+{
+    if xs.len() == 0 {
+        return Some(intern(store, Node::Bottom));
+    }
+    if xs.len() == 1 {
+        return Some(xs[0]);
+    }
+    let mut ps: Vec<u32> = Vec::new();
+    for &x in xs {
+        if x >= 4294967296 {
+            return None;
+        }
+        ps.push(x as u32);
+    }
+    Some(intern(store, Node::Union(ps)))
+}
+
+/// `Union{hs…}` in normal form, as Julia 1.14's `jl_type_union` (`sn.union_of`): its handle, with
+/// what it needed interned; `None` only if a component's handle doesn't fit 32 bits.
+pub fn union_of(store: &mut Vec<Node>, ds: &[Decl], hs: &[u32]) -> Option<usize>
+    ensures { (store.new, result) ≡ sn.union_of store.old ds.now hs.now }
+{
+    if hs.len() == 0 {
+        return Some(intern(store, Node::Bottom));
+    }
+    if hs.len() == 1 {
+        return Some(hs[0] as usize);
+    }
+    let ts = flatten(store, hs);
+    let ss = subsume(store, ds, &ts);
+    let os = isort(store, ds, &ss);
+    let temp = merge(store, &os);
+    let mut xs: Vec<usize> = Vec::new();
+    for t in &temp {
+        if let Some(h) = t {
+            xs.push(*h);
+        }
+    }
+    assemble(store, &xs)
+}
+
+#[cfg(test)]
+mod tests;
