@@ -1,16 +1,19 @@
 # Operations of types' driver, for oracle.jl: types built by small programs, printed (#561).
 
-const LEAVES = Any[Int64, Int8, Float64, Bool, Nothing, Real, Integer, Signed, Any, Union{}, Number]
+const LEAVES = Any[Int64, Int8, Float64, Bool, Nothing, Real, Integer, Signed, Any, Union{}, Number, DataType, Union, UnionAll, Core.TypeEq]
 
 bytes_of(t) = iszero(t) ? UInt8[] : UInt8.(reverse(digits(t, base = 256)))
 
-# The program's top type, `nothing` for none; throws where building it throws.
-function build(t)
+# The program's stack of types; throws where building it throws.
+function stack_of(t)
     st = Any[]
     for b in bytes_of(t)
         kind, n = b ÷ 16, Int(b % 16)
-        if b < 11
+        if b < 15
             push!(st, LEAVES[b + 1])
+        elseif b == 64
+            isempty(st) && continue
+            push!(st, Type{pop!(st)})
         elseif kind == 1 && 1 <= n <= 4
             length(st) >= n || continue
             xs = st[end-n+1:end]; resize!(st, length(st) - n)
@@ -25,7 +28,19 @@ function build(t)
             push!(st, Tuple{xs[1:n]..., Vararg{xs[end]}})
         end
     end
+    st
+end
+
+function build(t)
+    st = stack_of(t)
     isempty(st) ? nothing : st[end]
+end
+
+# Whether the type below the top is `<:` the top.
+function sub_of(t)
+    st = try stack_of(t) catch; return "error" end
+    length(st) < 2 && return "short"
+    st[end-1] <: st[end] ? "true" : "false"
 end
 
 # The program's top type as `repr` prints it, as hex bytes; `error` if building it throws; `empty`.
@@ -48,4 +63,6 @@ const OPS = Dict(
     "normal" => normal_of,
     # Normalizing a normal union's components again gives it back.
     "idem" => idem_of,
+    # `<:` on the two types on top.
+    "sub" => sub_of,
 )
