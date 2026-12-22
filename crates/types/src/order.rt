@@ -1,0 +1,313 @@
+//! The order Julia keeps a union's components in (#561, `specs/Order.antt`): `union_cmp`, Julia
+//! 1.14's `union_sort_cmp`. A comparison is 0 (less), 1 (equal) or 2 (greater).
+
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.Order as so };
+ghost { from native.List use length, drop, get_elem? };
+
+/// `strcmp` on bytes (`so.str_cmp`).
+pub fn str_cmp(a: &[u8], b: &[u8]) -> u8
+    ensures { result ≡ so.str_cmp a.now b.now }
+{
+    let mut i: usize = 0;
+    loop {
+        if i == a.len() {
+            return if i == b.len() { 1 } else { 0 };
+        }
+        if i == b.len() {
+            return 2;
+        }
+        if a[i] < b[i] {
+            return 0;
+        }
+        if b[i] < a[i] {
+            return 2;
+        }
+        i += 1;
+    }
+}
+
+/// `so.num_cmp`.
+fn num_cmp(a: usize, b: usize) -> u8
+    ensures { result ≡ so.num_cmp a b }
+{
+    if a < b {
+        0
+    } else if b < a {
+        2
+    } else {
+        1
+    }
+}
+
+/// `jl_is_datatype` (`so.is_dt`).
+fn is_dt(n: &Node) -> bool
+    ensures { result ≡ so.is_dt n.now }
+{
+    match n {
+        Node::Bottom => false,
+        Node::Union(_) => false,
+        Node::TypeOf(_) => false,
+        _ => true,
+    }
+}
+
+/// `so.is_typeof`.
+fn is_typeof(n: &Node) -> bool
+    ensures { result ≡ so.is_typeof n.now }
+{
+    match n {
+        Node::TypeOf(_) => true,
+        _ => false,
+    }
+}
+
+/// A declaration's isbits flag (`so.decl_isbits`).
+fn decl_isbits(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ so.decl_isbits ds.now d }
+{
+    let k = d as usize;
+    if k >= ds.len() {
+        return false;
+    }
+    (ds[k].flags / 8) % 2 == 1
+}
+
+/// A singleton declaration: isbits, with size 0 (`so.decl_singleton`).
+fn decl_singleton(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ so.decl_singleton ds.now d }
+{
+    let k = d as usize;
+    if k >= ds.len() {
+        return false;
+    }
+    ((ds[k].flags / 8) % 2 == 1) & (ds[k].size == 0)
+}
+
+/// Whether type `h` is isbits, in at most `f` steps (`so.isbits`).
+pub fn isbits(f: usize, store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ so.isbits f store.now ds.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(d) => decl_isbits(ds, *d),
+        Node::Tuple(xs) => {
+            let mut j: usize = 0;
+            while j < xs.len() {
+                if !isbits(f - 1, store, ds, xs[j]) {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether type `h` is a singleton, in at most `f` steps (`so.singleton`).
+pub fn singleton(f: usize, store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ so.singleton f store.now ds.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(d) => decl_singleton(ds, *d),
+        Node::Tuple(xs) => {
+            let mut j: usize = 0;
+            while j < xs.len() {
+                if !singleton(f - 1, store, ds, xs[j]) {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A datatype's name (`so.dt_name`).
+fn dt_name(ds: &[Decl], n: &Node) -> Vec<u8>
+    ensures { result ≡ so.dt_name ds.now n.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    match n {
+        Node::Nominal(d) => {
+            let k = *d as usize;
+            if k < ds.len() {
+                out.extend_from_slice(&ds[k].name);
+            }
+        }
+        Node::Any => out.extend_from_slice(b"Any"),
+        Node::Tuple(_) => out.extend_from_slice(b"Tuple"),
+        Node::Vararg(_, _) => out.extend_from_slice(b"Tuple"),
+        _ => {}
+    }
+    out
+}
+
+/// How many parameters a node has (`so.nparams`).
+fn nparams(n: &Node) -> usize
+    ensures { result ≡ so.nparams n.now }
+{
+    match n {
+        Node::Tuple(xs) => xs.len(),
+        Node::Vararg(xs, _) => xs.len() + 1,
+        _ => 0,
+    }
+}
+
+/// Parameter `i`: an element's handle, or `None` for a trailing `Vararg`.
+fn param(n: &Node, i: usize) -> Option<u32>
+    ensures { result ≡ so.param n.now i }
+{
+    match n {
+        Node::Tuple(xs) => if i < xs.len() { Some(xs[i]) } else { None },
+        Node::Vararg(xs, _) => if i < xs.len() { Some(xs[i]) } else { None },
+        _ => None,
+    }
+}
+
+/// Two element handles: `datatype_name_cmp` when both are datatypes, else equal (`so.elem_cmp`).
+fn elem_cmp(f: usize, store: &[Node], ds: &[Decl], x: u32, y: u32) -> u8
+    ensures { result ≡ so.elem_cmp f store.now ds.now x y }
+{
+    if f == 0 {
+        return 1;
+    }
+    let i = x as usize;
+    let j = y as usize;
+    if i >= store.len() {
+        return 1;
+    }
+    if j >= store.len() {
+        return 1;
+    }
+    if is_dt(&store[i]) & is_dt(&store[j]) {
+        name_cmp(f - 1, store, ds, &store[i], &store[j])
+    } else {
+        1
+    }
+}
+
+/// `datatype_name_cmp` on two nodes (`so.name_cmp_node`), comparing elements in `g` steps.
+fn name_cmp(g: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
+    ensures { result ≡ so.name_cmp_node (λ p q. so.elem_cmp g store.now ds.now p q) ds.now a.now b.now }
+{
+    if !is_dt(a) {
+        return if is_dt(b) { 2 } else { 1 };
+    }
+    if !is_dt(b) {
+        return 0;
+    }
+    let c = str_cmp(&dt_name(ds, a), &dt_name(ds, b));
+    if c != 1 {
+        return c;
+    }
+    let na = nparams(a);
+    let c = num_cmp(na, nparams(b));
+    if c != 1 {
+        return c;
+    }
+    let mut i: usize = 0;
+    while (i < 3) & (i < na) {
+        let c = match (param(a, i), param(b, i)) {
+            (Some(x), Some(y)) => if x == y { 1 } else { elem_cmp(g, store, ds, x, y) },
+            _ => 1,
+        };
+        if c != 1 {
+            return c;
+        }
+        i += 1;
+    }
+    1
+}
+
+/// `so.sort_cmp_node`.
+fn sort_cmp_node(a: &Node, b: &Node, sa: bool, sb: bool, ba: bool, bb: bool, name: u8) -> u8
+    ensures { result ≡ so.sort_cmp_node a.now b.now sa sb ba bb name }
+{
+    if is_dt(a) {
+        if !is_dt(b) {
+            0
+        } else if sa {
+            if sb { name } else { 0 }
+        } else if sb {
+            2
+        } else if ba {
+            if bb { name } else { 0 }
+        } else if bb {
+            2
+        } else {
+            name
+        }
+    } else if is_dt(b) {
+        2
+    } else if is_typeof(a) {
+        if is_typeof(b) { name } else { 0 }
+    } else if is_typeof(b) {
+        2
+    } else {
+        1
+    }
+}
+
+/// `datatype_name_cmp` of the two nodes' sort keys: `T` for `Type{T}`, else the node (`so.key_cmp`).
+fn key_cmp(f: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
+    ensures { result ≡ so.key_cmp f store.now ds.now a.now b.now }
+{
+    let ka = match a {
+        Node::TypeOf(t) => {
+            let k = *t as usize;
+            if k >= store.len() {
+                return 1;
+            }
+            &store[k]
+        }
+        _ => a,
+    };
+    let kb = match b {
+        Node::TypeOf(t) => {
+            let k = *t as usize;
+            if k >= store.len() {
+                return 1;
+            }
+            &store[k]
+        }
+        _ => b,
+    };
+    name_cmp(f, store, ds, ka, kb)
+}
+
+/// Julia's order of two of a union's components, by handle (`so.union_cmp`).
+pub fn union_cmp(store: &[Node], ds: &[Decl], x: u32, y: u32) -> u8
+    ensures { result ≡ so.union_cmp store.now ds.now x y }
+{
+    let i = x as usize;
+    let j = y as usize;
+    if i >= store.len() {
+        return 1;
+    }
+    if j >= store.len() {
+        return 1;
+    }
+    let f = store.len();
+    let name = key_cmp(f, store, ds, &store[i], &store[j]);
+    sort_cmp_node(&store[i], &store[j], singleton(f, store, ds, x), singleton(f, store, ds, y), isbits(f, store, ds, x), isbits(f, store, ds, y), name)
+}
+
+#[cfg(test)]
+mod tests;
