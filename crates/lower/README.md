@@ -42,7 +42,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `next_outer x` | `for outer x` (#338): an enclosing scope's local `x` takes the iteration's element, so the iteration declares no `local x`, and a `for` of several specs doesn't copy it |
 | `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
 | `fn_decl f` | `function f end` (#656) |
-| `method f params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, a `tuple` head over `param x T`s (`T` a name, or none for `Any`), the body. Not yet: defaults, keywords, varargs, computed types (`bad` parameters), a return type, `where` (`bad`) |
+| `method f params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`, or `Type{name}`, `ttype`, #655; none for `Any`), the body. Not yet: defaults, keywords, varargs, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what no parse gives |
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
@@ -274,8 +274,9 @@ only; M6's `const` and later kinds meet this rule.
 
 **Definitions (#656).** `cmp` lowers `function f end` to `declare_function f`, `latestworld`, and `f`'s
 value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
-again, as 1.14 does (`method_node`): its types are `Main`'s names, and `Core.Any` for an untyped
-parameter (`type_ops`). `k` is the body's number in the program: the builder's `base` (the bodies of
+again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
+`Core.apply_type(Main.Type, Main.T)` for `Type{T}` (a statement before `define_method`, #655), and
+`Core.Any` for an untyped parameter (`type_op`, `type_ops`). `k` is the body's number in the program: the builder's `base` (the bodies of
 the statements before) and the statement's `defs` so far. Each `Def` (the body's names, `#self#`
 first; its argument count; its tree) is lowered on its own (`body_of`). `lower_stmt` numbers from
 the process's bodies only if the statement defines a method (`base_of`, `has_def`), and

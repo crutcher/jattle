@@ -13,6 +13,7 @@ use syntax::parser::same_head;
 use syntax::tree::Head;
 
 use crate::scopes::Res;
+use crate::PType;
 
 ghost { from std.List use reverse };
 ghost { from native.List use length, replicate, drop };
@@ -1126,31 +1127,53 @@ fn declared(f: &[u8], b: &mut Build)
     emit_(LStmt::LatestWorld, b);
 }
 
-/// A method's types, appended (`lw.type_ops`): a name, Main's; untyped, `Core.Any`.
-fn type_ops(ts: &[Option<Vec<u8>>], out: &mut Vec<LOperand>)
-    ensures { out.new ≡ out.old ++ lw.type_ops ts.now }
+/// A method's type, as `define_method` takes it (`lw.type_op`): a name, Main's; `Type{T}`, the value of
+/// `Core.apply_type(Main.Type, Main.T)` (#655); untyped, `Core.Any`.
+fn type_op(t: &Option<PType>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.type_op t.now b.old).0 }
+    ensures { b.new ≡ (lw.type_op t.now b.old).1 }
 {
-    match ts.split_first() {
-        Some((t, rest)) => {
-            match t {
-                Some(x) => out.push(LOperand::Global(Module::Main, copy(x))),
-                None => out.push(LOperand::Global(Module::Core, b"Any".to_vec())),
-            }
-            type_ops(rest, out);
+    match t {
+        Some(PType::Name(x)) => LOperand::Global(Module::Main, copy(x)),
+        Some(PType::TypeOf(x)) => {
+            let mut args: Vec<LOperand> = Vec::new();
+            args.push(LOperand::Global(Module::Core, b"apply_type".to_vec()));
+            args.push(LOperand::Global(Module::Main, b"Type".to_vec()));
+            args.push(LOperand::Global(Module::Main, copy(x)));
+            emit(LStmt::Call(args), b)
         }
-        None => {}
+        None => LOperand::Global(Module::Core, b"Any".to_vec()),
     }
 }
 
-/// A method (`lw.method_node`): declared, its `define_method` with its body the next of the program's,
-/// the world advanced again, and the function the value.
-fn method_node(f: Vec<u8>, ns: Vec<Vec<u8>>, ts: Vec<Option<Vec<u8>>>, body: Res, b: &mut Build) -> LOperand
+/// A method's types, in order (`lw.type_ops`).
+fn type_ops(ts: &[Option<PType>], b: &mut Build) -> Vec<LOperand>
+    ensures { result ≡ (lw.type_ops ts.now b.old).0 }
+    ensures { b.new ≡ (lw.type_ops ts.now b.old).1 }
+{
+    match ts.split_first() {
+        Some((t, rest)) => {
+            let op = type_op(t, b);
+            let more = type_ops(rest, b);
+            let mut out: Vec<LOperand> = Vec::new();
+            out.push(op);
+            for o in more {
+                out.push(o);
+            }
+            out
+        }
+        None => Vec::new(),
+    }
+}
+
+/// A method (`lw.method_node`): declared, its types, its `define_method` with its body the next of the
+/// program's, the world advanced again, and the function the value.
+fn method_node(f: Vec<u8>, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, body: Res, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.method_node f ns ts body b.old).0 }
     ensures { b.new ≡ (lw.method_node f ns ts body b.old).1 }
 {
     declared(&f, b);
-    let mut ops: Vec<LOperand> = Vec::new();
-    type_ops(&ts, &mut ops);
+    let ops = type_ops(&ts, b);
     let k = b.base.saturating_add(b.defs.len());
     emit_(LStmt::DefineMethod(copy(&f), ops, k), b);
     b.defs.push(Def { names: ns, nargs: ts.len().saturating_add(1), body });
