@@ -97,6 +97,10 @@ step "The proof ledgers check (#369)"
 python3 tools/proof_ledger.py > /tmp/proof_ledger.$$ 2>&1 || { cat /tmp/proof_ledger.$$; rm -f /tmp/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }
 head -1 /tmp/proof_ledger.$$
 rm -f /tmp/proof_ledger.$$
+# A warning, not a failure: a new public contract wants a ledger row, or a reason it needs none.
+if git rev-parse --verify -q origin/main >/dev/null; then
+  python3 tools/proof_ledger.py --missing --since origin/main | grep ' has a contract' | sed 's/^/warning: /' || true
+fi
 
 step "No crate is past the line budget"
 # A warning, not a failure: AGENTS.md's rule is to split a crate before it gets there (#143).
