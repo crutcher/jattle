@@ -1,4 +1,4 @@
-"""Julia's name for each of Jattle's token kinds, as JuliaSyntax prints them. Used by
+"""Julia's name for each of Verne's token kinds, as JuliaSyntax prints them. Used by
 tools/python/spec_lex.py, tools/python/classes.py, tools/python/spec_parse.py and
 crates/syntax/matchers/names.py."""
 
@@ -18,7 +18,7 @@ NAMES = {
 }
 
 # Julia 1.14 (#366): most operators are one kind, `Operator`, told apart by a precedence that the
-# token carries; a few keep their own kind and carry one too. Jattle's kinds keep their names and
+# token carries; a few keep their own kind and carry one too. Verne's kinds keep their names and
 # project to these. A suffixed operator is an `Operator` with its base precedence (the projection's
 # business, as it needs the text).
 OPERATOR = {
@@ -65,7 +65,7 @@ OWN_POINTS = {0x2208, 0x22c6, 0x00b1, 0x2213, 0x00ac, 0x221a, 0x221b, 0x221c, 0x
 
 
 def julia_token_name(kind, point, text):
-    """A token's name in Julia 1.14, from its Jattle kind (and code point) and its text (bytes): an
+    """A token's name in Julia 1.14, from its Verne kind (and code point) and its text (bytes): an
     operator outside ASCII without a kind of its own, a compound assignment's operator (but `+%`,
     `-%` and `*%`), and any operator with a suffix are `Operator`s."""
     if kind == "UnicodeOperator":

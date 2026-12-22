@@ -36,7 +36,7 @@ for source in run/*.jl; do
   else
     status=$(sed -n 's/^ERROR: \(LoadError: \)\{0,1\}//p' "$err" | head -1)
   fi
-  # Lowering's warnings, as Julia's console logger renders them (#367), the file's path as FILE (jattle
+  # Lowering's warnings, as Julia's console logger renders them (#367), the file's path as FILE (verne
   # and Julia name it by its absolute path, #487): between the status and the output.
   warnings=$(sed -n -e '/^┌ Warning: /p' -e 's/^└ @ .*:\([0-9]*\)$/└ @ FILE:\1/p' "$err")
   { echo "$status"; [ -z "$warnings" ] || echo "$warnings"; cat "$out"; } > "${source%.jl}.out"
@@ -53,13 +53,13 @@ done
 
 # Programs that end in an error at run time (#642): all that `julia FILE` writes to stderr, its paths
 # written FILE, and its stack trace cut (from `Stacktrace:` to the line before `in expression starting
-# at`), which Jattle doesn't write.
+# at`), which Verne doesn't write.
 for source in reports/*.jl; do
   julia --startup-file=no "$source" 2>&1 > /dev/null | sed -e "s#$PWD/$source#FILE#g" -e "s#${PWD/#$HOME/\~}/$source#FILE#g" \
     | sed -e '/^Stacktrace:$/,/^in expression starting at /{/^in expression starting at /!d}' > "${source%.jl}.err" || true
 done
 
-# Programs Jattle must refuse (unsupported/README.md): each must be valid Julia, run without error.
+# Programs Verne must refuse (unsupported/README.md): each must be valid Julia, run without error.
 for source in unsupported/*.jl; do
   julia --startup-file=no "$source" > /dev/null 2>&1 || { echo "error: Julia doesn't run $source" >&2; exit 1; }
 done

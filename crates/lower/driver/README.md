@@ -23,7 +23,7 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
 The oracle is [`tools/julia/difftest/lower.jl`](../../../tools/julia/difftest/lower.jl).
 
 It is `_unproved` because it only reads and writes: the resolution it calls is proved. Proving its
-input and output would follow #313 (`jattle`'s I/O).
+input and output would follow #313 (`verne`'s I/O).
 
 ## How it is checked
 

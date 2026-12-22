@@ -15,8 +15,8 @@ printf 'showerror %s\n' $(printf 'x = (1 +' | xxd -p) | bazel-bin/crates/cli/dri
   - `showerror t` and `showerrorany t`: `t` lexed, parsed and validated
     (`syntax::validate::parse_validated`), then `cli::parse_error_text` of its diagnostics, the file
     named `FILE`. The two take their texts from different generators.
-  - `stderr t`: all that `jattle FILE` writes to stderr for `t` when it ends in a syntax error
-    (`cli::stderr_report`); `other` for another ending, and `refused` when jattle refuses a statement
+  - `stderr t`: all that `verne FILE` writes to stderr for `t` when it ends in a syntax error
+    (`cli::stderr_report`); `other` for another ending, and `refused` when verne refuses a statement
     before the error, which agrees with any answer (#5).
 - **Output:** the text in hex, or `ok` when no diagnostic is an error.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.

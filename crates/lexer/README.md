@@ -20,7 +20,7 @@ no value, only a span (reading literals is #69, #70).
 | Module | What it has |
 |---|---|
 | `bytes` | Classes of ASCII bytes: digits, identifier bytes, space, line breaks. |
-| `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Jattle's kinds keep their names, and `syntax_matchers::julia` projects them. |
+| `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Verne's kinds keep their names, and `syntax_matchers::julia` projects them. |
 | `utf8` | Characters decoded from UTF-8 as Julia decodes them: `Decoded`, `decode`, `valid_text`; `char_width` and `text_width`, Julia's `textwidth`; `char_count`, Julia's `length`; `is_space_char`, Base's `isspace` (#533). |
 | `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
 | `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words. |
@@ -28,7 +28,7 @@ no value, only a span (reading literals is #69, #70).
 | `kinds` | `code(kind)` and `point(kind)`, a kind as numbers, and the tests on the token before (`after_value`, `after_name`, ...). **Generated.** |
 | `ops` | Operators and delimiters, and characters outside ASCII in code. |
 | `literals` | String, character and command literals, and the code they interpolate. |
-| `names` | Each kind's name in Jattle and in Julia, for `Kind`'s `Show` and the conformance checks. **Generated** by `crates/syntax/matchers/names.py`. |
+| `names` | Each kind's name in Verne and in Julia, for `Kind`'s `Show` and the conformance checks. **Generated** by `crates/syntax/matchers/names.py`. |
 | `lexer` | `tokenize`, and the stack of open literals it keeps (`Change`, `apply`, `top`). |
 
 Each function's contract is that it returns what its namesake in the spec returns.

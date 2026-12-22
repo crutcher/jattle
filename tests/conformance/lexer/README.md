@@ -8,7 +8,7 @@ lexer is proved to give what its spec gives; this driver is unproved because it 
 writes, with its own copy of the drivers' IO loop and decimal writer. #140 would have it use
 [`driver_unproved`](../../driver) and then one proved `write_all`.
 
-The package also holds [`julia_names.py`](julia_names.py), Julia's name for each of Jattle's token
+The package also holds [`julia_names.py`](julia_names.py), Julia's name for each of Verne's token
 kinds, which `spec_lex.py`, `spec_parse.py`, `tools/python/classes.py` and
 `crates/syntax/matchers/names.py` import. [`check/`](check) is the lexer's conformance test on the
 corpus, a crate of its own.

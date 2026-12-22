@@ -26,7 +26,7 @@ no single member covers it.
 3. **Obvious fix:** the answer set inclusion gives, which the maintainer chose for the relation
    (#541). Upstream calls it a missing feature, not intended behaviour.
 
-## What Jattle does
+## What Verne does
 
 A left `Vararg` splits into a fixed tuple for each length below a bound beyond every list in the
 store, and one long piece (`var_atoms`), so the answer is true. `crates/types/src/subtype/tests.rt`
@@ -35,11 +35,11 @@ holds the case.
 ## Specificity inherits it
 
 `Base.morespecific` asks `<:` (`jl_subtype`) at its entry and inside its rules, so where Julia's `<:`
-misses a split `Vararg`, its specificity answers differently from Jattle's:
+misses a split `Vararg`, its specificity answers differently from Verne's:
 
 ```julia
 julia> Base.morespecific(Union{Tuple{Vararg{Number}}, Union}, Union{Tuple{}, Int, Tuple{Number,Vararg{Number}}, Union})
-false   # Jattle: `a <: b`, so `b` isn't more specific; Julia, not seeing `a <: b`, says `b` is
+false   # Verne: `a <: b`, so `b` isn't more specific; Julia, not seeing `a <: b`, says `b` is
 ```
 
 The difftest's oracle (`tools/julia/difftest/specificity.jl`) answers such cases by Julia's specificity

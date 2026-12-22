@@ -89,7 +89,7 @@ expected behaviour:
 - (3) is unreported, a consequence of where [#62263](https://github.com/JuliaLang/julia/pull/62263) put
   the kind cover.
 
-So jattle's relation is proved sound and complete for set inclusion, and each difference from Julia
+So verne's relation is proved sound and complete for set inclusion, and each difference from Julia
 is an ADR 0001 case: (1) is case 0004, (2) case 0005, and (3) is written with `Type{T}` (#562).
 
 ## Equality and identity
@@ -98,7 +98,7 @@ is an ADR 0001 case: (1) is case 0004, (2) case 0005, and (3) is written with `T
 - `===` compares the normalized forms structurally: a `DataType`'s name and parameters, and a
   `Union`'s or `TypeEq`'s fields.
 - Julia hash-conses a tuple type only when all its elements are concrete. So pointer identity
-  doesn't decide `===` for abstract tuples. jattle's type store hash-conses every type (#354).
+  doesn't decide `===` for abstract tuples. verne's type store hash-conses every type (#354).
 - Equal but not identical: `Tuple{Union{A,B}}` and `Union{Tuple{A},Tuple{B}}`; `Type{X}` and
   `Type{Y}` when `X == Y`; `Type{Union{}}` and `TypeofBottom`; `Type` and `AnyType`.
 

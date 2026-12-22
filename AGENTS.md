@@ -1,6 +1,6 @@
 # Working in this repository
 
-Jattle is Julia's core, written in Rattle and verified as it is built. Read [the spec](docs/SPEC.md)
+Verne is Julia's core, written in Rattle and verified as it is built. Read [the spec](docs/SPEC.md)
 first: it says what each part claims, and what counts as done.
 
 The plan and the process live in GitHub issues. Start at the pinned entry issue,
@@ -22,7 +22,7 @@ wrong text. In the Rattle checkout (see [the toolchain page](docs/TOOLCHAIN.md))
 
 Check that `rattle/build/rattle` exists in the Rattle checkout. Building it takes hours.
 
-The `jattle` skill (`.claude/skills/jattle/SKILL.md`) supplements those two for this repository:
+The `verne` skill (`.claude/skills/verne/SKILL.md`) supplements those two for this repository:
 where the shared libraries and tools are, the loop and the patterns that work here, and corrections
 to the general skills. Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
 cycle here, grouped by where they bite. Add one when it costs you a cycle.
@@ -78,7 +78,7 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 - Decisions that shape the design are recorded in [`adr/`](adr/README.md). Read them before
   changing what they cover.
 - A bug found in Julia itself gets an issue labelled `upstream-julia`, with a minimal reproduction,
-  to report upstream later. Jattle copies Julia's behaviour by default. It may fix a proven bug
+  to report upstream later. Verne copies Julia's behaviour by default. It may fix a proven bug
   instead, under [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md), which then gets a case file.
 
 ## Tracking work
@@ -86,7 +86,7 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 GitHub issues are the plan. Each milestone has an epic issue with a task list, and each task is an
 issue.
 
-- The schedule order is the GitHub project "Jattle schedule", apart from the "blocked by" links:
+- The schedule order is the GitHub project "Verne schedule", apart from the "blocked by" links:
   take the next item from `tools/python/schedule.py list`, and add each new issue with `tools/python/schedule.py add N`.
 - Pick up an issue by labelling it `status:in-progress`. Use `status:blocked` with a comment that
   names what it waits for.

@@ -44,7 +44,7 @@ def category(row, labels):
         return "Syntax"
     return "Semantics"
 
-# The schedule order (tools/python/schedule.py): each open issue's Rank in the "Jattle schedule" project, lower
+# The schedule order (tools/python/schedule.py): each open issue's Rank in the "Verne schedule" project, lower
 # first, and its Iteration (which `schedule.py sync` derives from the order), or None if it isn't in the
 # project. Closed issues have none.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

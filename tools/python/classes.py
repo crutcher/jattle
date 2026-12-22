@@ -3,8 +3,8 @@
 taken from JuliaSyntax itself under the reference Julia (tools/reference_julia).
 
 JuliaSyntax has one kind for each operator outside ASCII, and tests a kind's class by where it falls
-in its list of kinds. Jattle has one kind, `UnicodeOperator`, with the character as payload, so a
-class is a list of Jattle's kinds and a list of ranges of code points.
+in its list of kinds. Verne has one kind, `UnicodeOperator`, with the character as payload, so a
+class is a list of Verne's kinds and a list of ranges of code points.
 
   tools/python/classes.py      (with the reference Julia on the path)
 """
@@ -21,9 +21,9 @@ CLASSES = ["keyword", "contextual_keyword", "block_continuation_keyword", "liter
            "takes_suffix_flag"]
 
 # Julia 1.14 keeps a precedence on each operator token, not on its kind: most operators are the one kind
-# `Operator`, and `is_prec_*` reads the token's numeric flags. So each of Jattle's operator kinds is asked
+# `Operator`, and `is_prec_*` reads the token's numeric flags. So each of Verne's operator kinds is asked
 # about as a token of its own text, after `x `, as the parse stream holds it; and its suffixed form too,
-# whose precedence has to be the same (Jattle's parser gives a suffixed operator its kind's precedence).
+# whose precedence has to be the same (Verne's parser gives a suffixed operator its kind's precedence).
 # Other kinds are asked about by name. Then each operator outside ASCII that 1.14 knows, as `U+n`.
 DUMP = r"""
 const JS = Base.JuliaSyntax

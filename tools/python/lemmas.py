@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Finds lemmas by name or by the shape of what they state, across AnTT's libraries, Rattle's libraries
-and Jattle's crates. Run it before proving a general lemma: the one you need may exist already.
+and Verne's crates. Run it before proving a general lemma: the one you need may exist already.
 
     tools/python/lemmas.py drop ∷                     statements that mention both `drop` and `∷`
     tools/python/lemmas.py drop drop                  `drop` at least twice, as `drop m (drop n l)` has it
@@ -13,7 +13,7 @@ Each hit prints the module to import from (`from MODULE use NAME`) and the full 
 the query matches a whole symbol of the statement (`drop` doesn't match `drop_next`'s name unless
 `--name`); hits that mention every word come first, ranked by how much of the statement the query
 covers, so a short, exact statement beats a long one that happens to mention the words. Lemmas from
-AnTT's and Rattle's libraries rank first, then a Jattle crate's exported ones, then a crate's own
+AnTT's and Rattle's libraries rank first, then a Verne crate's exported ones, then a crate's own
 proofs: the widest is the one to import, and a narrower copy is a sign of a lemma proved twice.
 
 Where it looks:
@@ -21,7 +21,7 @@ Where it looks:
 - Rattle's libraries' specs (`Rattle.<crate>.specs.*`), lemmas under `specs/Lemmas` included;
 - Rattle's logic libraries (`RattleIntegers`, `RattleIeee`, `RattleSep`, ...), each named by its
   `antt-project.json`;
-- Jattle's crates: `specs/` and `lemmas/` (importable from other crates) and `proofs/` (only from the
+- Verne's crates: `specs/` and `lemmas/` (importable from other crates) and `proofs/` (only from the
   crate itself), marked as such.
 Rattle's own `proofs/` directories aren't listed, since no other crate can import them.
 """
@@ -122,17 +122,17 @@ def declarations():
                 i += 1
 
 
-JATTLE_CRATES = {c.name for c in (ROOT / "crates").iterdir() if c.is_dir()} if (ROOT / "crates").is_dir() else set()
+VERNE_CRATES = {c.name for c in (ROOT / "crates").iterdir() if c.is_dir()} if (ROOT / "crates").is_dir() else set()
 
 
 def reach(module, note):
-    """How widely a lemma can be used: 2 for AnTT's and Rattle's libraries, 1 for a Jattle crate's
+    """How widely a lemma can be used: 2 for AnTT's and Rattle's libraries, 1 for a Verne crate's
     exported specs and lemmas, 0 for a crate's own proofs. A search prefers the widest, which is the one
     to import rather than copy."""
     if note:
         return 0
     parts = module.split(".")
-    if parts[0] == "Rattle" and len(parts) > 1 and parts[1] in JATTLE_CRATES:
+    if parts[0] == "Rattle" and len(parts) > 1 and parts[1] in VERNE_CRATES:
         return 1
     return 2
 

@@ -1,4 +1,4 @@
-# facts: general AnTT facts that Jattle's crates share
+# facts: general AnTT facts that Verne's crates share
 
 Lemmas about ℕ, its bits, lists, and binary64 floats, proved once and imported by any crate that needs them. The crate has
 no code: its lemmas are in `lemmas/`, which Rattle serves as `Rattle.facts.specs.Lemmas.*`.

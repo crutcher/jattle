@@ -1,19 +1,19 @@
-# Jattle: specification
+# Verne: specification
 
-Jattle is a new implementation of the core of the Julia language, written in
+Verne is a new implementation of the core of the Julia language, written in
 [Rattle](https://github.com/anthropics/rattle) and verified as it is built. This page says what
-Jattle is, how it is put together, and what is proved about each part.
+Verne is, how it is put together, and what is proved about each part.
 
 ## Goals
 
-- **A core Julia interpreter.** Jattle reads Julia source and runs it: a parser, lowering to an
+- **A core Julia interpreter.** Verne reads Julia source and runs it: a parser, lowering to an
   intermediate representation (IR), a type system with subtyping, multiple dispatch, an interpreter
   with a garbage-collected heap, and a core slice of `Base`.
 - **Verified as it is built.** Each layer lands with a specification and proofs. A layer is not done
   while any of its proofs is skipped.
-- **Observably the same as Julia.** For programs in the supported subset, Jattle prints what the
+- **Observably the same as Julia.** For programs in the supported subset, Verne prints what the
   reference implementation prints. The reference is Julia 1.14 (`tools/reference_julia`: 1.14.0-rc1 until 1.14.0 is out, #366).
-- **Portable.** Jattle runs wherever Rattle can compile to. So it has no foreign library that can't
+- **Portable.** Verne runs wherever Rattle can compile to. So it has no foreign library that can't
   be replaced: `BigInt` and `BigFloat` are Rattle crates, not GMP and MPFR. A foreign library is
   allowed only behind an interface that a Rattle version also fills.
 
@@ -22,8 +22,8 @@ Jattle is, how it is put together, and what is proved about each part.
 These shape the design now, though no milestone delivers them yet.
 
 - **Julia's own libraries.** Load or port the upstream `Base` and core library sources, and test
-  compliance over that surface. Until then, Jattle has its own smaller prelude.
-- **Room for a JIT.** Jattle interprets. Its syntax tree and IR follow Julia's (the green tree, then
+  compliance over that surface. Until then, Verne has its own smaller prelude.
+- **Room for a JIT.** Verne interprets. Its syntax tree and IR follow Julia's (the green tree, then
   lowered and SSA code, as Julia's `CodeInfo` and `IRCode` are), so that a compiler can later start
   from the same forms that Julia's own does.
 - **Proofs about Julia programs (stretch).** Carry proofs through the tree and the IR to claims
@@ -33,7 +33,7 @@ These shape the design now, though no milestone delivers them yet.
 
 ## Not goals, for now
 
-- Native code generation. Jattle interprets (but see Horizon goals).
+- Native code generation. Verne interprets (but see Horizon goals).
 - `ccall` and other foreign calls, tasks and threads, precompilation, and the package manager.
 - Speed that competes with Julia's compiled code.
 
@@ -41,8 +41,8 @@ Each of these can become a later milestone. None is assumed by the design below.
 
 ## What "verified" means here
 
-Julia has no formal semantics, so nothing can prove that Jattle "is Julia". The claims are of two
-kinds, and every part of Jattle says which it has.
+Julia has no formal semantics, so nothing can prove that Verne "is Julia". The claims are of two
+kinds, and every part of Verne says which it has.
 
 - **Proved.** A property stated in AnTT in a crate's `specs/` folder and proved in its `proofs/`
   folder. The build fails unless the proof checks. To trust it, a reader reads the contract and the
@@ -51,10 +51,10 @@ kinds, and every part of Jattle says which it has.
   comparing output (see [Conformance](#conformance)). This is how the specs themselves are held to
   Julia's behaviour.
 
-So the specs are Jattle's definition of Julia's semantics, the proofs tie the code to the specs, and
+So the specs are Verne's definition of Julia's semantics, the proofs tie the code to the specs, and
 the conformance tests tie the specs to Julia. A wrong spec is a bug that the proofs cannot find.
 
-Where Julia itself is proven wrong, Jattle may do the correct thing instead, as
+Where Julia itself is proven wrong, Verne may do the correct thing instead, as
 [ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md) allows. Each such difference is listed there.
 
 Every Rattle proof also rests on Rattle's own trusted base, which its
@@ -108,7 +108,7 @@ values, output, errors
 | `crates/dispatch` | Method tables, and the entry a call runs (#640) |
 | `crates/eval` | The interpreter; calls through `dispatch` (#641) |
 | `crates/base` | Builtin functions, and the prelude written in Julia |
-| `crates/cli` | The `jattle` executable: run a file, or a REPL |
+| `crates/cli` | The `verne` executable: run a file, or a REPL |
 | `tests/conformance` | Julia programs with the output that reference Julia gives |
 
 A crate keeps code in `src/`, specifications in `specs/`, proofs in `proofs/`, and lemmas for other
@@ -152,7 +152,7 @@ Julia on the parse corpus and on random texts.
 
 ### Lowering
 
-Julia defines much of its semantics by lowering, and Jattle does the same: the meaning of a program
+Julia defines much of its semantics by lowering, and Verne does the same: the meaning of a program
 is the meaning of its IR. So lowering is part of the definition and has no semantic theorem. Its
 claims are structural.
 
@@ -227,7 +227,7 @@ functional claim is that it prints the output trace that `run` gives.
 - **No unwinding.** A Rattle panic aborts the process, so Julia exceptions are ordinary values: each
   evaluation step returns either a value or a thrown exception, and `try` inspects it.
 - **Ownership, not a collector.** Rattle has no garbage collector and values have one owner. Julia's
-  object graph is therefore a store indexed by handles, with a collector written in Jattle.
+  object graph is therefore a store indexed by handles, with a collector written in Verne.
 - **Raw pointers are costly to prove.** The store uses indices and the library's slot types before
   any raw pointer. A faster layout can come later behind the same model.
 - **Stack overflow is outside every theorem.** Recursion over input (the parser, the evaluator)
@@ -260,7 +260,7 @@ Each milestone is one stack of pull requests. Its issues say what is proved and 
 ## Conformance
 
 `tests/conformance` holds small Julia programs, each with the standard output and exit status that
-the reference Julia gives. A test passes when Jattle gives the same. The expected output is checked in, so
+the reference Julia gives. A test passes when Verne gives the same. The expected output is checked in, so
 the tests need no Julia. A script regenerates it from a Julia install.
 
 Programs outside the supported subset must fail with a clear "not supported" error, and never with
@@ -268,5 +268,5 @@ different behaviour.
 
 ## Toolchain
 
-Jattle builds with Bazel against a Rattle checkout at a pinned commit. See
+Verne builds with Bazel against a Rattle checkout at a pinned commit. See
 [TOOLCHAIN.md](TOOLCHAIN.md).

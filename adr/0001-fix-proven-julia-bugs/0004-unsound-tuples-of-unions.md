@@ -27,7 +27,7 @@ enumeration of the left's union choices stops early once a variable is seen more
 3. **Obvious fix:** a type is the set of its values, as Julia's documentation describes `<:`; the
    full enumeration gives false.
 
-## What Jattle does
+## What Verne does
 
 `is_sub` distributes the unions through the tuple into atoms and asks that each be covered, so it
 answers false. It is proved sound and complete for set inclusion (`lemmas/Atoms.antt`).
