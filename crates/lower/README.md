@@ -220,6 +220,9 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | a `for`'s element | `elem-node`, `take-slot-node`, `take-global-node` | The context's element operand (`CtxAgree`), read or stored (`assign-walks`, `assign-global-walks`). |
 | `break`, `continue`, `return` | `jump-sim`, `return-sim`, `return-bare-sim` | A jump to the loop's label (`InLoop`), or the run's end (`ret-walks`). |
 | indexing | `ref-sim`, `indices-sim` | `x`'s code, the indices in `at_index` (whose target is `x`'s operand), then `getindex`. |
+
+`values-sim` and `indices-sim` are folds of one step, `cons-sim` (#463): an element's flow, then the
+rest's values, as `reval`'s `cons_r` combines them; `cons-stops` is their `-stops`.
 | `Unsupported` shapes | `unsup-sim`, `unsup-node` | Both sides take them for `Unsupported`. |
 
 The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
