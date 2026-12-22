@@ -31,3 +31,4 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.tuple_of-julia` | `tuple_of` refuses a `Union{}` element and drops a `Vararg{Union{}}`, as Julia 1.14 | checked: `tuples_as_julia` | `types.tuple_of` |
 | `types.show_type` | `show::show_type` is `specs/Show.antt`'s `show_type` | proved: `show_type` | |
 | `types.show_type-julia` | `show_type` prints as Julia 1.14's `repr` | checked: `prints_as_julia` | `types.show_type` |
+| `types.normal-julia` | Unions and tuples of builtins, nested, normalize and print as Julia 1.14 does | checked: `difftest types normal` | `types.union_of`, `types.tuple_of`, `types.show_type` |

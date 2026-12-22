@@ -1,0 +1,113 @@
+//! Builds types from small programs and prints them, for tools/difftest.py `types`. See README.md.
+
+use driver_unproved::{hex_text, lines, put_hex_bytes, read_all, words, write_all};
+use types::builtins::{BOOL, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED};
+use types::normal::{tuple_of, union_of};
+use types::show::show_type;
+use types::{builtins, intern, Node};
+
+/// Leaf `b` (0 to 10): a builtin, `Any`, or `Union{}`.
+fn leaf(b: u8) -> Node {
+    match b {
+        0 => Node::Nominal(INT64),
+        1 => Node::Nominal(INT8),
+        2 => Node::Nominal(FLOAT64),
+        3 => Node::Nominal(BOOL),
+        4 => Node::Nominal(NOTHING),
+        5 => Node::Nominal(REAL),
+        6 => Node::Nominal(INTEGER),
+        7 => Node::Nominal(SIGNED),
+        8 => Node::Any,
+        9 => Node::Bottom,
+        _ => Node::Nominal(NUMBER),
+    }
+}
+
+/// Runs a program: each byte a leaf (0–10), a union of the top `n` (16 + n, n from 1 to 4), a tuple
+/// of the top `n` (32 + n, n up to 4), or a tuple of the top `n` and a `Vararg` of the one above
+/// them (48 + n, n up to 3). An operation without enough operands is skipped. The result is the top
+/// type printed, `error` where Julia throws, or `empty`.
+fn run(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    let mut store: Vec<Node> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    for &b in prog {
+        let (kind, n) = (b / 16, (b % 16) as usize);
+        if b < 11 {
+            stack.push(intern(&mut store, leaf(b)) as u32);
+        } else if (kind == 1) & (n >= 1) & (n <= 4) {
+            if stack.len() < n {
+                continue;
+            }
+            let xs = stack.split_off(stack.len() - n);
+            match union_of(&mut store, &ds, &xs) {
+                Some(h) => stack.push(h as u32),
+                None => {
+                    out.extend_from_slice(b"error");
+                    return;
+                }
+            }
+        } else if (kind == 2) & (n <= 4) {
+            if stack.len() < n {
+                continue;
+            }
+            let xs = stack.split_off(stack.len() - n);
+            match tuple_of(&mut store, &xs, None) {
+                Some(h) => stack.push(h as u32),
+                None => {
+                    out.extend_from_slice(b"error");
+                    return;
+                }
+            }
+        } else if (kind == 3) & (n <= 3) {
+            if stack.len() < n + 1 {
+                continue;
+            }
+            let mut xs = stack.split_off(stack.len() - n - 1);
+            let Some(r) = xs.pop() else {
+                return
+            };
+            match tuple_of(&mut store, &xs, Some(r)) {
+                Some(h) => stack.push(h as u32),
+                None => {
+                    out.extend_from_slice(b"error");
+                    return;
+                }
+            }
+        }
+    }
+    match stack.last() {
+        Some(&h) => {
+            let mut shown: Vec<u8> = Vec::new();
+            show_type(&store, &ds, h, &mut shown);
+            put_hex_bytes(out, &shown);
+        }
+        None => out.extend_from_slice(b"empty"),
+    }
+}
+
+fn main() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    let mut out: Vec<u8> = Vec::new();
+    for (start, end) in lines(&src) {
+        let line = &src[start..end];
+        let w = words(line);
+        if w.len() < 2 {
+            continue;
+        }
+        let op = &line[w[0].0..w[0].1];
+        if op == b"normal" {
+            run(&hex_text(&line[w[1].0..w[1].1]), &mut out);
+        } else {
+            out.extend_from_slice(b"unknown");
+        }
+        out.push(10);
+    }
+    if write_all(&out) {
+        0
+    } else {
+        1
+    }
+}
