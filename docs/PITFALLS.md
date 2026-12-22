@@ -78,6 +78,12 @@ belongs to.
   `lemmas/` (#203).
 - **Proofs through `&mut [bool]`** are easier than through a `Vec`'s deref, since writes are plain
   `set` facts.
+- **A quantified clause, open to the tactic, can swamp it.** `keeps` (#21) is `(k : Mark) → … → good
+  out k → good out' k`. As an `abbrev`, a fact of it at each of a function's calls left the tactic
+  unable to prove `parse_resword`'s result, which it had proved before. Even full `grind` failed.
+  Make such a predicate `unfoldable`, so each fact is one atom. Then give the tactic its steps
+  (`keeps-same`, `keeps-trans`, `keeps-mono`, `keeps-apply`) as rules, and write `unfolding keeps`
+  only in the lemmas that look inside.
 
 ## Rattle code and contracts
 
