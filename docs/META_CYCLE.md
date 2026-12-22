@@ -113,8 +113,8 @@ an issue or one step of it. Its exits:
 
 - Plant a bug for each claim, and see the build refuse it.
 - When a proof passes on the first try, plant a false conclusion in it too.
-- Back the file up to the scratchpad and restore it from the copy. Never `git checkout FILE`: it
-  throws away uncommitted work.
+- Use `tools/plant.py` (#650): it backs each file up, restores and checks it, and refuses a second
+  run at once. Never `git checkout FILE`: it throws away uncommitted work.
 
 **Evidence:** the commit message's "Checked:" lines name the plants.
 
