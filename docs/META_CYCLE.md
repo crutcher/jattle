@@ -67,6 +67,9 @@ to take it in, and the two-week iteration that order puts each issue in.
 
 **Evidence:** the `decision` label's open issues, and their last comments.
 
+Then check the parsimony pass's clock: if #39's latest "Parsimony pass" comment is more than 12 hours
+old, or there is none, run a pass (below) before picking feature work.
+
 ### Pick: choose the next item
 
 - Take the current iteration's highest-ranked open item whose blockers are closed, under the work in
@@ -161,7 +164,7 @@ Walk all the open issues, not only those in hand:
 - fix missing or wrong blocked-by links (an issue with no link is a defect of the plan);
 - note what is ready next.
 
-Post a summary on #39. Run a parsimony scan with it (below).
+Post a summary on #39. Run a parsimony pass with it if the last one is more than 12 hours old (below).
 
 **Evidence:** #39's comments that begin "Recheck".
 
@@ -200,7 +203,7 @@ Post a summary on #39. Run a parsimony scan with it (below).
 | Tracker refresh | every merge, at least every few | inline: `tools/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
-| Parsimony scan: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) | every few merges, and at layer and milestone boundaries | a read-only background agent, which reports only its conclusions | `parsimony` issues; #39 |
+| Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made |
 | Foundation rescan | when a foundation lands, and at milestone boundaries | a background agent | `backport` issues |
 | Meta:feature audit: classify the merges since the last audit as meta (tools, harnesses, libraries, parsimony, process) or feature, by count and by lines, against the 40:60 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
 | Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
