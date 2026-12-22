@@ -55,6 +55,22 @@ class LemmasTest(unittest.TestCase):
         hits.sort(reverse=True)
         self.assertEqual([n for _, n in hits], ["take-suc", "take-snoc"])
 
+    def test_a_name_s_pieces_match_words(self):
+        self.assertIsNotNone(lemmas.score(["div", "mul", "le"], "div-mul-le_self", "(n m : ℕ) → n / m * m ≤ n", False))
+
+    def test_a_record_s_fields_are_not_lemmas(self):
+        import pathlib, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / "M.antt").write_text("pub record R : Type 0 where\n  pub f : ⊤\n  pub g : ⊤\n\npub h : ⊤\n")
+            old = lemmas.sources
+            lemmas.sources = lambda: [("X", root, "")]
+            try:
+                names = [n for _, n, *_ in lemmas.declarations()]
+            finally:
+                lemmas.sources = old
+            self.assertEqual(names, ["h"])
+
     def test_a_repeated_word_asks_for_repeats(self):
         # #515: `drop drop` found `drop`'s 208 statements, not `drop-drop` among the first.
         twice = "(m n : ℕ) (l : List A) → drop m (drop n l) ≡ drop (n + m) l"
