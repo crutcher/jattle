@@ -317,7 +317,10 @@ M7's model:
 - **The builtins become functions, each with one `Tuple{typeof(f), Vararg{Any}}` entry,** as Core
   registers its builtins. As built (#667): each operation's function is a value, `function d NAME`,
   with aliases sharing one (`÷ === div`); its declaration `typeof(NAME)` is seeded after types'
-  builtins, under `Core.Builtin` for `===`, `tuple` and `getfield` and `Function` for the rest. Their bodies are the host operations, which keep deciding their own
+  builtins, under `Core.Builtin` for `===`, `tuple` and `getfield` and `Function` for the rest.
+  A call of one runs its operation by name, without dispatch: its only method would be
+  `Tuple{typeof(f), Vararg{Any}}`, which every call matches, and Main can't add methods to Base's
+  functions implicitly, so this is observably the same. Their bodies are the host operations, which keep deciding their own
   `MethodError`s. This stays faithful because a program can't extend Base's functions implicitly
   (above).
 - **The IR gets statements for `define_method` and `latestworld`,** one for one with 1.14's
