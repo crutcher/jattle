@@ -34,6 +34,15 @@ def have_reference_julia(julia=None):
     return julia_version(julia) == reference_julia()
 
 
+def require_reference_julia(julia=None):
+    """Stop with a clear message unless the Julia that would run is the reference one: a tool that
+    compares with Julia means the reference Julia's answers."""
+    have = julia_version(julia)
+    if have != reference_julia():
+        raise SystemExit(f"error: this needs Julia {reference_julia()} (tools/reference_julia), and `{julia or JULIA}` "
+                         + (f"is {have}" if have else "doesn't run") + ": put it on the path, or set JULIA")
+
+
 def rattle_enum(path, name):
     """The variants of `pub enum NAME { … }` in a Rattle source file, in order, each with its payload's
     parenthesized type (`"(u32)"`) or `""`."""
