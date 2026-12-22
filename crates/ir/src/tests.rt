@@ -1,7 +1,7 @@
 use super::blocks::{block_ranges, preds, succs};
 use super::{well_formed, CodeInfo, Module, Operand, Rhs, Stmt, Target};
 use base::values::Value;
-use expect::{eq, expect_that, Recorder, Show, Text};
+use expect::{eq, expect_that, quoted, Recorder, Show, Text};
 
 /// Code and whether `well_formed` accepts it, so that a failure shows the code.
 #[derive(PartialEq, Drop)]
@@ -77,6 +77,9 @@ fn copy_stmt(st: &Stmt) -> Stmt {
         Stmt::Unreachable => Stmt::Unreachable,
         Stmt::Newvar(v) => Stmt::Newvar(*v),
         Stmt::Isdefined(v) => Stmt::Isdefined(*v),
+        Stmt::DeclareFunction(f) => Stmt::DeclareFunction(f.clone()),
+        Stmt::DefineMethod(f, ts, b) => Stmt::DefineMethod(f.clone(), copy_ops(ts), *b),
+        Stmt::LatestWorld => Stmt::LatestWorld,
     }
 }
 
@@ -427,5 +430,45 @@ fn numbered_code_is_what_lowering_makes() -> u8
     twice.push(Item::Label(1));
     twice.push(ret(1, 0));
     expect_that!(&mut r, numbered(&linear_of(twice, 2)), eq(false));
+    r.finish()
+}
+
+/// `function f(x::Int) x end`'s definitions, as 1.14 lowers them (#654): declare, `latestworld`, the
+/// argument type read, the method, `latestworld`.
+fn defines() -> Vec<Stmt> {
+    let mut s = Vec::new();
+    s.push(Stmt::DeclareFunction(name(b'f')));
+    s.push(Stmt::LatestWorld);
+    s.push(Stmt::Atom(Operand::Global(Module::Base, b"Int64".to_vec())));
+    let mut ts = Vec::new();
+    ts.push(Operand::Ssa(3));
+    s.push(Stmt::DefineMethod(name(b'f'), ts, 0));
+    s.push(Stmt::LatestWorld);
+    s.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    s
+}
+
+#[test]
+#[partial]
+fn judges_definitions() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    judged(&mut r, defines(), 0, true);
+    // A method whose argument type is an SSA value of a later statement.
+    let mut late = Vec::new();
+    let mut ts = Vec::new();
+    ts.push(Operand::Ssa(2));
+    late.push(Stmt::DefineMethod(name(b'f'), ts, 0));
+    late.push(Stmt::Atom(Operand::Global(Module::Base, b"Int64".to_vec())));
+    late.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    judged(&mut r, late, 0, false);
+    // As `show` writes them.
+    let mut out = Text::new();
+    let d = defines();
+    assert!(d.len() > 3);
+    d[3].show(&mut out);
+    expect_that!(&mut r, quoted(out.bytes()), eq(quoted(b"define_method f(%3) body #0")));
     r.finish()
 }
