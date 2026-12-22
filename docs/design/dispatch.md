@@ -396,8 +396,10 @@ M7's model:
    - **6b:** defaults. `f(a, b = 1, c = b + 1)` is `f(a)`, `f(a, b)` and `f(a, b, c)`, as 1.14 lowers
      it. A shorter method assigns the missing defaults in order (a later one sees an earlier one), then
      calls the function with every parameter. 1.14 calls `#self#`; verne calls the method's global
-     name, which behaves the same, until a local callee lowers (#745). `#self#` calls are kept as
-     Julia's because an optimizer checks self-calls through them (tail recursion). A required
-     parameter after a default is refused;
+     name, which behaves the same, until a local callee lowers (#745). `#self#` is kept as Julia's
+     because it is a written contract that the method is recursive (JuliaLowering marks the slot
+     `called`). Without it, an analysis has to prove that fact (dispatch, the binding's stability),
+     possibly only at run time. With it, an optimizer can consider recursion's rewrites, such as tail
+     calls into loops. A required parameter after a default is refused;
    - **next:** `Vararg` parameters, then a curly inside a curly. Curly types as values
      (`println(Union{Int, Bool})`) come after #740, since they reach lowering's refinement theorem.

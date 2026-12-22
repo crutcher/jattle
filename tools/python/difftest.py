@@ -595,20 +595,34 @@ def gen_ast_program(c):
 
 def gen_def_run_program(c):
     """Programs with function definitions to run (#656): one to three definitions, long and short forms,
-    with no parameters to two, plain or typed (`Int`, `Bool`, `Any`), a name now and then defined again
-    (a redefinition, or a second method), `return` from an `if`, and a body's own local; then calls of
-    them, printed. A body calls only functions defined before it, by other names, so no call recurses
-    and every program ends. The arguments are `Int64`s and `Bool`s, so some calls have no method, and
-    two methods of one name can be ambiguous (both `MethodError`). Type values (`Int`, `Bool`) are
-    atoms too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
-    `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples `(1, true)` and
-    `()` as atoms (#739). Now and then a default for the last parameter, and calls that leave it out
-    (#739). Ends
-    with `nothing`, so that no function is the outcome."""
+    with no parameters to two, plain or typed (`Int`, `Bool`, `Any`), a name now and then defined
+    again (a redefinition, or a second method), `return` from an `if`, and a body's own local; then
+    calls of them, printed. A body calls only functions defined before it, by other names, and none
+    whose bodies can call back to it, so no call recurses, even through a redefinition, and every
+    program ends. The arguments are `Int64`s and `Bool`s, so some calls have no method, and two
+    methods of one name can be ambiguous (both `MethodError`). Type values (`Int`, `Bool`) are atoms
+    too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
+    `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples `(1, true)`
+    and `()` as atoms (#739). Now and then a default for the last parameter, and calls that leave it
+    out (#739). Ends with `nothing`, so that no function is the outcome."""
     names = [b"f", b"g", b"h"]
     params = [b"a", b"b"]
     ops = [b"+", b"-", b"*", b"==", b"<", b"&", b"|"]
     defined = []  # (name, arity)
+    calls = {}  # name -> the names its methods' bodies call
+    current = [set()]  # what the definition being made calls
+
+    def reaches(n, target):
+        """Whether calling `n` can reach `target`, through the bodies defined so far."""
+        seen, todo = set(), [n]
+        while todo:
+            x = todo.pop()
+            if x == target:
+                return True
+            if x not in seen:
+                seen.add(x)
+                todo.extend(calls.get(x, ()))
+        return False
 
     def atom(scope):
         k = c.draw(3)
@@ -622,14 +636,17 @@ def gen_def_run_program(c):
             return atom(scope)
         if k == 1:
             return expr(depth - 1, scope, me) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1, scope, me)
-        callable_ = [(n, a) for (n, a) in defined if n != me]
+        # A redefinition must not close a cycle: no callee whose bodies can call back to `me`.
+        callable_ = [(n, a) for (n, a) in defined if n != me and not reaches(n, me)]
         if k == 2 and callable_:
             n, a = callable_[c.draw(len(callable_) - 1)]
+            current[0].add(n)
             return n + b"(" + b", ".join(expr(depth - 1, scope, me) for _ in range(a)) + b")"
         return b"(" + expr(depth - 1, scope, me) + b" < " + expr(depth - 1, scope, me) + b" ? " + expr(depth - 1, scope, me) + b" : " + expr(depth - 1, scope, me) + b")"
 
     def definition():
         me = names[c.draw(2)]
+        current[0] = set()
         arity = c.draw(2)
         ps = params[:arity]
         typed = [p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type", b"::Union{Int, Bool}",
@@ -648,6 +665,7 @@ def gen_def_run_program(c):
         else:
             cond = expr(1, ps, me) + b" < " + expr(1, ps, me)
             text = b"function " + sig + b"\n    if " + cond + b"\n        return " + expr(1, ps, me) + b"\n    end\n    " + body + b"\nend"
+        calls.setdefault(me, set()).update(current[0])
         defined.append((me, arity))
         if default:
             defined.append((me, arity - 1))
