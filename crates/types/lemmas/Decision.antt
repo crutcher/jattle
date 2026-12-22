@@ -1,25 +1,38 @@
--- The decision is sound and complete (#560, #562): `is_sub` holds exactly when `a <: b`. Covering runs
--- on `deep store` steps, enough for every `Type{…}` nesting, and membership in a well-formed store is
--- the same at any fuel above the handle (`member-ext`).
+-- The decision is sound and complete (#560, #562): `is_sub` holds exactly when `a <: b`, with types as
+-- values and equal by `teq`, the decision's own equality. Covering runs on `deep store` steps, where
+-- it is covering with `teq` given (`cover-teq`, from `Fuel`); membership in a well-formed store is the
+-- same at any fuel above the handle (`member-ext`); and a value's out-of-store type objects can be
+-- clipped to one (`clip`), since `teq` holds of none of them. The theorems take `teq`'s transitivity
+-- and reflexivity, which `lemmas/Equal.antt` proves.
 from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌+◌, ◌*◌, ◌≤◌
+from native.Bool use ltb
 from native.List use length, get_elem?, get_elem?-eq-none
-from std.Bool use Bool, true, false
-from std.List use List
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from std.Logic use inl, inr, ◌⊎◌
-from Rattle.types.types use Node, Decl
-from Rattle.types.specs.Sets use Value, member, member_node, mem, valid, subtype, WellFormed
-from Rattle.types.specs.Atoms use Atom, bound, deep, typefree, atoms, cover, is_sub, Declared, witness
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs.Kinds use kinds
+from Rattle.types.specs.Sets use Value, Values, inst, tuple, foreign, tval, vnil, vcons, member, member_node, mem, valid, valid_all,
+    subtype, WellFormed, any_part, each, each_then, all_of, has
+from Rattle.types.specs.Atoms use Atom, bound, deep, teq, atoms, atoms_node, cover, cover_by, covers_node, is_sub, Declared, witness,
+    all_covered
 from Rattle.types.specs.Lemmas.Sets use DeclsOk
-from Rattle.types.specs.Lemmas.Atoms use atoms-has, atoms-sound, atoms-ok, atoms-long, atoms-plain, witness-in, witness-valid,
-    cover-sound, cover-complete, covered-at, covered-intro, bounded
+from Rattle.types.specs.Lemmas.Atoms use atoms-has, atoms-sound, atoms-ok, atoms-long, witness-in, witness-valid,
+    cover-sound, cover-complete, covered-at, covered-intro, bounded, and-l, and-r, dec, dec_opt, In, EQ, pbelow, pbelow-mono,
+    vbelow, vbelows, TransB, ReflB
 from Rattle.types.specs.Lemmas.Stable use member-ext, prefix-refl
+from Rattle.types.specs.Lemmas.Fuel use CAg, node-cov-cong, eq-stab, ladder, ladder-sq, atoms-below
+
+-- ---- Out of the store
 
 -- A handle past the store has no values.
-pub member-none : (f : ℕ) (store : List Node) (ds : List Decl) (v : Value) (h : ℕ) → get_elem? store h ≡ none → member f store ds v h ≡ false
-member-none zero store ds v h e = refl
-member-none (suc f) store ds v h e = ap (λ o. elim o [ | some n ↦ member_node (λ w k. member f store ds w k) ds v n | none ↦ false ]) e
+pub member-none : (eqt : ℕ → ℕ → Bool) (f : ℕ) (store : List Node) (ds : List Decl) (v : Value) (h : ℕ) → get_elem? store h ≡ none
+    → member eqt f store ds v h ≡ false
+member-none eqt zero store ds v h e = refl
+member-none eqt (suc f) store ds v h e =
+    ap (λ o. elim o [ | some n ↦ member_node (λ w k. member eqt f store ds w k) eqt (λ u. kinds store u) ds v n | none ↦ false ]) e
 
 pub deep-above : (store : List Node) (h : ℕ) → h < length store → suc h ≤ deep store
 deep-above store h lt = grind (lt)
@@ -29,28 +42,208 @@ some-lt store h n e =
     let cases : (h < length store) ⊎ (length store ≤ h) = omega in
     elim cases [ | inl lt ↦ lt | inr ge ↦ absurd (grind (e, get_elem?-eq-none store ge)) ]
 
+-- A type with atoms is in the store.
+pub atoms-range : (f L : ℕ) (store : List Node) (h : ℕ) (p : Atom) → In p (atoms f L store h) → h < length store
+atoms-range zero L store h p i = absurd i
+atoms-range (suc f) L store h p i =
+    elim (dec_opt (get_elem? store h)) [
+      inl s ↦ some-lt store h s.0 s.1
+    | inr nn ↦ absurd (subst (λ l. In p l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L x | none ↦ [] ]) nn) i)
+    ]
+
 -- `deep store` steps find the same values as `length store`, in a well-formed store.
-pub mem-deep : (store : List Node) (ds : List Decl) → WellFormed store → (v : Value) (h : ℕ) (o : Option Node) → get_elem? store h ≡ o
-    → member (deep store) store ds v h ≡ mem store ds v h
-mem-deep store ds wf v h (some n) e =
+pub mem-deep : (eqt : ℕ → ℕ → Bool) (store : List Node) (ds : List Decl) → WellFormed store → (v : Value) (h : ℕ) (o : Option Node)
+    → get_elem? store h ≡ o → member eqt (deep store) store ds v h ≡ mem eqt store ds v h
+mem-deep eqt store ds wf v h (some n) e =
     let lt : h < length store = some-lt store h n e in
-    sym (member-ext (length store) (deep store) store store ds wf (prefix-refl store) h lt lt (deep-above store h lt) v)
-mem-deep store ds wf v h none e = member-none (deep store) store ds v h e ∙ sym (member-none (length store) store ds v h e)
+    sym (member-ext eqt (length store) (deep store) store store ds wf (prefix-refl store) h lt lt (deep-above store h lt) v)
+mem-deep eqt store ds wf v h none e = member-none eqt (deep store) store ds v h e ∙ sym (member-none eqt (length store) store ds v h e)
 
--- `is_sub` is sound: when it holds, `a <: b`.
-pub is_sub-sound : (store : List Node) (ds : List Decl) (a b : ℕ) → WellFormed store → DeclsOk ds → is_sub store ds a b ≡ true
-    → subtype store ds a b
-is_sub-sound store ds a b wf ok h v okv ma =
-    let r = atoms-has (length store) (bound store) store ds a v ma in
-    let cv = covered-at (λ p. cover (deep store) store ds p b) (atoms (length store) (bound store) store a) r.0 h r.1 in
-    sym (mem-deep store ds wf v b (get_elem? store b) refl) ∙ cover-sound (deep store) store ds ok r.0 b v okv cv r.2
+-- ---- The decision's covering is covering with `teq`
 
--- `is_sub` is complete: when `a <: b`, it holds. Every nominal node names a declaration.
+pub cover-teq-at : (store : List Node) (ds : List Decl) → WellFormed store → (g h : ℕ) → h < length store → (p : Atom)
+    → pbelow (length store) p ≡ true → ladder (length store) + h + 1 ≤ suc g
+    → CAg (λ q k. cover g store ds q k) (λ q k. cover_by (teq store ds) g store ds q k) (length store) h
+    → (o : Option Node) → get_elem? store h ≡ o → cover (suc g) store ds p h ≡ cover_by (teq store ds) (suc g) store ds p h
+cover-teq-at store ds wf g h hl p pb lg ag (some n) at =
+    let L = length store in
+    ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover g store ds q k) (EQ g store ds) (λ u. kinds store u) ds p x | none ↦ false ]) at
+      ∙ node-cov-cong (λ q k. cover g store ds q k) (λ q k. cover_by (teq store ds) g store ds q k) (EQ g store ds) (teq store ds)
+          (λ u. kinds store u) L h ag
+          (λ t s tl sl.
+            let st : EQ g store ds t s ≡ EQ (deep store) store ds t s =
+              eq-stab L store ds wf g (deep store) t s (grind (lg)) (grind (ladder-sq L, hl)) tl (grind (sl, hl)) in
+            grind (st, tl, sl, hl))
+          ds p pb n (wf h n at)
+      ∙ sym (ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover_by (teq store ds) g store ds q k) (teq store ds) (λ u. kinds store u) ds p x | none ↦ false ]) at)
+cover-teq-at store ds wf g h hl p pb lg ag none at =
+    ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover g store ds q k) (EQ g store ds) (λ u. kinds store u) ds p x | none ↦ false ]) at
+      ∙ sym (ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover_by (teq store ds) g store ds q k) (teq store ds) (λ u. kinds store u) ds p x | none ↦ false ]) at)
+
+-- From `ladder L + h + 1` steps, the decision covers as covering with `teq` does.
+pub cover-teq : (store : List Node) (ds : List Decl) → WellFormed store → (g h : ℕ) → h < length store → (p : Atom)
+    → pbelow (length store) p ≡ true → ladder (length store) + h + 1 ≤ g → cover g store ds p h ≡ cover_by (teq store ds) g store ds p h
+cover-teq store ds wf zero h hl p pb lg = absurd (grind (lg))
+cover-teq store ds wf (suc g) h hl p pb lg =
+    cover-teq-at store ds wf g h hl p pb lg
+      (λ q k qb kl. cover-teq store ds wf g k (grind (kl, hl)) q qb (grind (kl, lg)))
+      (get_elem? store h) refl
+
+pub cover-deep-teq : (store : List Node) (ds : List Decl) → WellFormed store → (h : ℕ) → h < length store → (p : Atom)
+    → pbelow (length store) p ≡ true → cover (deep store) store ds p h ≡ cover_by (teq store ds) (deep store) store ds p h
+cover-deep-teq store ds wf h hl p pb = cover-teq store ds wf (deep store) h hl p pb (grind (ladder-sq (length store), hl))
+
+-- ---- Clipping a value's type objects into the store
+
+abbrev mutual
+  pub clip : ℕ → Value → Value
+  clip L (inst d) = inst d
+  clip L (tuple vs) = tuple (clips L vs)
+  clip L foreign = foreign
+  clip L (tval k t) = tval k (cond (ltb t L) t L)
+  pub clips : ℕ → Values → Values
+  clips L vnil = vnil
+  clips L (vcons v vs) = vcons (clip L v) (clips L vs)
+
+mutual
+  pub clip-valid : (ds : List Decl) (L : ℕ) (v : Value) → valid ds (clip L v) ≡ valid ds v
+  clip-valid ds L (inst d) = refl
+  clip-valid ds L (tuple vs) = clips-valid ds L vs
+  clip-valid ds L foreign = refl
+  clip-valid ds L (tval k t) = refl
+  pub clips-valid : (ds : List Decl) (L : ℕ) (vs : Values) → valid_all ds (clips L vs) ≡ valid_all ds vs
+  clips-valid ds L vnil = refl
+  clips-valid ds L (vcons v vs) = grind (clip-valid ds L v, clips-valid ds L vs)
+
+mutual
+  pub clip-below : (L : ℕ) (v : Value) → vbelow (suc L) (clip L v) ≡ true
+  clip-below L (inst d) = refl
+  clip-below L (tuple vs) = clips-below L vs
+  clip-below L foreign = refl
+  clip-below L (tval k t) = elim (dec (ltb t L)) [ | inl lt ↦ grind (lt) | inr ge ↦ grind (ge) ]
+  pub clips-below : (L : ℕ) (vs : Values) → vbelows (suc L) (clips L vs) ≡ true
+  clips-below L vnil = refl
+  clips-below L (vcons v vs) = grind (clip-below L v, clips-below L vs)
+
+-- No type past `L` equals anything.
+abbrev pub Out : (ℕ → ℕ → Bool) → ℕ → Type 0
+Out eqt L = (x u : ℕ) → L ≤ x → eqt x u ≡ false
+
+pub teq-out : (store : List Node) (ds : List Decl) → Out (teq store ds) (length store)
+teq-out store ds x u le = grind (le)
+
+-- Clipped values, given membership agreeing on them in the parts.
+abbrev pub ClipAg : (Value → ℕ → Bool) → ℕ → Type 0
+ClipAg m L = (w : Value) (k : ℕ) → m (clip L w) k ≡ m w k
+
+pub any-clip : (m : Value → ℕ → Bool) (L : ℕ) → ClipAg m L → (v : Value) (xs : List ℕ) → any_part m (clip L v) xs ≡ any_part m v xs
+any-clip m L ag v [] = refl
+any-clip m L ag v (x ∷ xs) = grind (ag v x, any-clip m L ag v xs)
+
+pub each-clip : (m : Value → ℕ → Bool) (L : ℕ) → ClipAg m L → (vs : Values) (xs : List ℕ) → each m (clips L vs) xs ≡ each m vs xs
+each-clip m L ag vnil [] = refl
+each-clip m L ag vnil (x ∷ xs) = refl
+each-clip m L ag (vcons v vs) [] = refl
+each-clip m L ag (vcons v vs) (x ∷ xs) = grind (ag v x, each-clip m L ag vs xs)
+
+pub all_of-clip : (m : Value → ℕ → Bool) (L : ℕ) → ClipAg m L → (vs : Values) (r : ℕ) → all_of m (clips L vs) r ≡ all_of m vs r
+all_of-clip m L ag vnil r = refl
+all_of-clip m L ag (vcons v vs) r = grind (ag v r, all_of-clip m L ag vs r)
+
+pub each_then-clip : (m : Value → ℕ → Bool) (L : ℕ) → ClipAg m L → (vs : Values) (xs : List ℕ) (r : ℕ)
+    → each_then m (clips L vs) xs r ≡ each_then m vs xs r
+each_then-clip m L ag vs [] r = all_of-clip m L ag vs r
+each_then-clip m L ag vnil (x ∷ xs) r = refl
+each_then-clip m L ag (vcons v vs) (x ∷ xs) r = grind (ag v x, each_then-clip m L ag vs xs r)
+
+pub node-clip : (m : Value → ℕ → Bool) (eqt : ℕ → ℕ → Bool) (ks : ℕ → List ℕ) (ds : List Decl) (L : ℕ) → Out eqt L → ClipAg m L
+    → (v : Value) (n : Node) → member_node m eqt ks ds (clip L v) n ≡ member_node m eqt ks ds v n
+node-clip m eqt ks ds L out ag v Any = refl
+node-clip m eqt ks ds L out ag v Bottom = refl
+node-clip m eqt ks ds L out ag v (Union xs) = any-clip m L ag v xs
+node-clip m eqt ks ds L out ag (inst d) (Nominal e) = refl
+node-clip m eqt ks ds L out ag (tuple vs) (Nominal e) = refl
+node-clip m eqt ks ds L out ag foreign (Nominal e) = refl
+node-clip m eqt ks ds L out ag (tval k t) (Nominal e) = refl
+node-clip m eqt ks ds L out ag (inst d) (Tuple xs) = refl
+node-clip m eqt ks ds L out ag (tuple vs) (Tuple xs) = each-clip m L ag vs xs
+node-clip m eqt ks ds L out ag foreign (Tuple xs) = refl
+node-clip m eqt ks ds L out ag (tval k t) (Tuple xs) = refl
+node-clip m eqt ks ds L out ag (inst d) (Vararg xs r) = refl
+node-clip m eqt ks ds L out ag (tuple vs) (Vararg xs r) = each_then-clip m L ag vs xs r
+node-clip m eqt ks ds L out ag foreign (Vararg xs r) = refl
+node-clip m eqt ks ds L out ag (tval k t) (Vararg xs r) = refl
+node-clip m eqt ks ds L out ag (inst d) (TypeOf u) = refl
+node-clip m eqt ks ds L out ag (tuple vs) (TypeOf u) = refl
+node-clip m eqt ks ds L out ag foreign (TypeOf u) = refl
+node-clip m eqt ks ds L out ag (tval k t) (TypeOf u) =
+    elim (dec (ltb t L)) [
+      inl lt ↦ grind (lt)
+    | inr ge ↦ grind (ge, out L u (grind), out t u (grind (ge)))
+    ]
+
+-- A clipped value is in the same types, when no type past `L` equals anything.
+pub member-clip : (eqt : ℕ → ℕ → Bool) (f : ℕ) (store : List Node) (ds : List Decl) (L : ℕ) → Out eqt L → ClipAg (λ w k. member eqt f store ds w k) L
+member-clip eqt zero store ds L out w k = refl
+member-clip eqt (suc f) store ds L out w k =
+    elim (dec_opt (get_elem? store k)) [
+      inl s ↦
+        let n = s.0 in
+        let at = s.1 in
+        ap (λ o. elim o [ | some x ↦ member_node (λ v j. member eqt f store ds v j) eqt (λ u. kinds store u) ds (clip L w) x | none ↦ false ]) at
+          ∙ node-clip (λ v j. member eqt f store ds v j) eqt (λ u. kinds store u) ds L out (member-clip eqt f store ds L out) w n
+          ∙ sym (ap (λ o. elim o [ | some x ↦ member_node (λ v j. member eqt f store ds v j) eqt (λ u. kinds store u) ds w x | none ↦ false ]) at)
+    | inr nn ↦ member-none eqt (suc f) store ds (clip L w) k nn ∙ sym (member-none eqt (suc f) store ds w k nn)
+    ]
+
+-- ---- The theorems
+
+-- `is_sub` is sound: when it holds, `a <: b`, with type objects equal by `teq`.
+pub is_sub-sound : (store : List Node) (ds : List Decl) (a b : ℕ) → WellFormed store → DeclsOk ds
+    → TransB (teq store ds) (teq store ds) (suc (length store)) → is_sub store ds a b ≡ true → subtype (teq store ds) store ds a b
+is_sub-sound store ds a b wf ok tr h v okv ma =
+    let L = length store in
+    let e = teq store ds in
+    let v' = clip L v in
+    let cl : (k : ℕ) → mem e store ds v' k ≡ mem e store ds v k = λ k. member-clip e L store ds L (teq-out store ds) v k in
+    let ma' : mem e store ds v' a ≡ true = cl a ∙ ma in
+    let okv' : valid ds v' ≡ true = clip-valid ds L v ∙ okv in
+    let r = atoms-has e L (bound store) store ds a v' ma' in
+    let al : a < L = atoms-range L (bound store) store a r.0 r.1 in
+    let pb : pbelow L r.0 ≡ true = pbelow-mono a L (grind (al)) r.0 (atoms-below L (bound store) store wf a r.0 r.1) in
+    let cv = covered-at (λ p. cover (deep store) store ds p b) (atoms L (bound store) store a) r.0 h r.1 in
+    elim (dec_opt (get_elem? store b)) [
+      inl s ↦
+        let bl : b < L = some-lt store b s.0 s.1 in
+        let cv' : cover_by e (deep store) store ds r.0 b ≡ true = sym (cover-deep-teq store ds wf b bl r.0 pb) ∙ cv in
+        let mb : member e (deep store) store ds v' b ≡ true =
+          cover-sound e (deep store) store ds (suc L) wf ok tr r.0 b v' (clip-below L v) (pbelow-mono L (suc L) (grind) r.0 pb) (grind (bl))
+            okv' cv' r.2 in
+        sym (cl b) ∙ sym (mem-deep e store ds wf v' b (get_elem? store b) refl) ∙ mb
+    | inr nn ↦
+        let c0 : cover (deep store) store ds r.0 b ≡ false =
+          ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. kinds store u) ds r.0 x | none ↦ false ]) nn in
+        absurd (grind (cv, c0))
+    ]
+
+-- `is_sub` is complete: when `a <: b`, it holds. Every nominal node names a declaration, and `teq` is
+-- reflexive.
 pub is_sub-complete : (store : List Node) (ds : List Decl) (a b : ℕ) → WellFormed store → Declared store ds
-    → typefree (length store) store a ≡ true → subtype store ds a b → is_sub store ds a b ≡ true
-is_sub-complete store ds a b wf decl tfa sub =
-    covered-intro (λ p. cover (deep store) store ds p b) (atoms (length store) (bound store) store a) (λ p i.
-      let wv = witness-valid ds p (atoms-ok (length store) (bound store) store ds decl a p i) in
-      let wa = atoms-sound (length store) (bound store) store ds a p (witness p) i wv (witness-in ds p (atoms-plain (length store) (bound store) store a p tfa i)) in
-      cover-complete (deep store) store ds (bound store) (bounded store) p b (atoms-long (length store) (bound store) store a p i)
-        (mem-deep store ds wf (witness p) b (get_elem? store b) refl ∙ sub (witness p) wv wa))
+    → ReflB (teq store ds) (length store) → subtype (teq store ds) store ds a b → is_sub store ds a b ≡ true
+is_sub-complete store ds a b wf decl rf sub =
+    let L = length store in
+    let e = teq store ds in
+    covered-intro (λ p. cover (deep store) store ds p b) (atoms L (bound store) store a) (λ p i.
+      let al : a < L = atoms-range L (bound store) store a p i in
+      let pb : pbelow L p ≡ true = pbelow-mono a L (grind (al)) p (atoms-below L (bound store) store wf a p i) in
+      let wv = witness-valid ds p (atoms-ok L (bound store) store ds decl a p i) in
+      let wa = atoms-sound e L (bound store) store ds a p (witness p) i wv (witness-in e ds L rf p pb) in
+      let wb : mem e store ds (witness p) b ≡ true = sub (witness p) wv wa in
+      elim (dec_opt (get_elem? store b)) [
+        inl s ↦
+          let bl : b < L = some-lt store b s.0 s.1 in
+          cover-deep-teq store ds wf b bl p pb
+            ∙ cover-complete e (deep store) store ds (bound store) (bounded store) p b (atoms-long L (bound store) store a p i)
+                (mem-deep e store ds wf (witness p) b (get_elem? store b) refl ∙ wb)
+      | inr nn ↦ absurd (grind (wb, member-none e L store ds (witness p) b nn))
+      ])
