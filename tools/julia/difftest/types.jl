@@ -2,7 +2,6 @@
 
 const LEAVES = Any[Int64, Int8, Float64, Bool, Nothing, Real, Integer, Signed, Any, Union{}, Number, DataType, Union, UnionAll, Core.TypeEq, Core.TypeofBottom]
 
-bytes_of(t) = iszero(t) ? UInt8[] : UInt8.(reverse(digits(t, base = 256)))
 
 # The program's stack of types; throws where building it throws.
 stack_of(t) = stack_from(bytes_of(t))

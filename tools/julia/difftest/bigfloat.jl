@@ -47,7 +47,7 @@ OPS = Dict(
     # The text is the number's bytes, the most significant first. `nothing` is `invalid`, a 0 byte
     # included (Julia 1.14; 1.13 threw).
     "parse" => (t, p, m) -> p < 1 ? :error : begin
-        text = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
+        text = text_of(t)
         r = tryparse(BigFloat, text; precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))
         r === nothing ? :invalid : show_float(r)
     end,

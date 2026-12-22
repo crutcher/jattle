@@ -2,7 +2,6 @@
 
 const JS = Base.JuliaSyntax
 
-text_of(t) = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
 
 const OPS = Dict(
     # If t's bytes are one float literal, the diagnostics of parsing it, as `level message`, or `none`.

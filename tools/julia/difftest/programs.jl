@@ -11,7 +11,6 @@ show_value(x::UnitRange{Int64}) = "r" * bytes2hex(codeunits(sprint(print, x)))
 show_value(x::Type) = "T" * bytes2hex(codeunits(sprint(show, x)))
 show_value(x) = "Unsupported"
 
-text_of(t) = iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256))))
 
 # A program run in a fresh module, its `print` and `println` writing to a buffer: its outcome, then
 # what it printed. An exception's name stands for it; Julia's own errors that M4 reports as

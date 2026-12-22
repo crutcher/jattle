@@ -40,7 +40,7 @@ OPS = Dict(
     "tof64" => a -> reinterpret(UInt64, Float64(a)),
     "todigits" => (a, b) -> 2 <= b <= 62 ? string(a, base = Int(b)) : :error,
     "fromtext" => (t, b) -> !(2 <= b <= 62) ? :error :
-        something(tryparse(BigInt, iszero(t) ? "" : String(UInt8.(reverse(digits(t, base = 256)))), base = Int(b)), :none),
+        something(tryparse(BigInt, text_of(t), base = Int(b)), :none),
     "fromdigits" => (d, b) -> foldl((acc, x) -> acc * b + x, reverse(digits(d, base = 256)); init = big(0)),
     "round" => round_to,
     "pow" => (a, e) -> a^Int(e),
