@@ -1,0 +1,144 @@
+-- A call with no method: its function's closest candidates (#642), as Julia 1.14's
+-- `show_method_candidates` (base/errorshow.jl) prints them without color, in verne's own order (#690).
+-- That order is by how many arguments each candidate matches, most first, then by definition. Julia
+-- breaks ties by its method table's walk, which verne doesn't model (`docs/design/dispatch.md`).
+--
+-- Each of a signature's parameters is compared with the argument's type at its position. Julia
+-- intersects the prefixes up to that position. verne's signatures have no type variables and an
+-- argument's type is concrete, so that intersection is empty exactly when the argument's type isn't
+-- under the parameter. verne can't define a method with keywords or a `Vararg` yet, so no candidate
+-- shows either.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.ir.specs use CodeInfo
+from Rattle.dispatch.types use Entry
+from Rattle.types.types use Node, Tuple, TypeOf, TypeEgal, Decl
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.Show use show_type
+from Rattle.eval.specs.Ambiguity use site_of
+
+-- A tuple's elements, for a node that is one.
+abbrev pub tuple_of : Option Node → Option (List ℕ)
+tuple_of (some (Tuple xs)) = some xs
+tuple_of other = none
+
+-- The type that `Type{T}`, or a type's lookup type, has as its parameter.
+abbrev pub type_param : Option Node → Option ℕ
+type_param (some (TypeOf u)) = some u
+type_param (some (TypeEgal k u)) = some u
+type_param other = none
+
+-- Where a parameter's type and an argument's are compared parameter by parameter, as Julia's
+-- `descend_params`: two tuples of the same length, not empty; or `Type{T}` and a type's lookup type
+-- (or another `Type{U}`). The name Julia prints, then the two lists of parameters.
+abbrev pub descend : Option Node → Option Node → Option (List ℕ × List ℕ × List ℕ)
+descend (some (Tuple xs)) c = elim (tuple_of c) [
+  | some ys ↦ cond (eqb (length xs) (length ys) && ltb 0 (length xs)) (some (bytes "Tuple", xs, ys)) none
+  | none ↦ none
+]
+descend (some (TypeOf t)) c = elim (type_param c) [
+  | some u ↦ some (bytes "Type", t ∷ [], u ∷ [])
+  | none ↦ none
+]
+descend other c = none
+
+-- A parameter's type that doesn't match, as Julia's `show_type_mismatch`: `!Matched::T` at the top,
+-- `!Matched{T}` inside another type.
+abbrev pub mismatch : List Node → List Decl → Bool → ℕ → List ℕ
+mismatch store ds top s = cond top (bytes "!Matched::" ++ show_type store ds s) (bytes "!Matched{" ++ show_type store ds s ++ bytes "}")
+
+-- Each pair's text by `g`, with `, ` before all but the first.
+abbrev pub pairs_text : (ℕ → ℕ → List ℕ) → Bool → List ℕ → List ℕ → List ℕ
+pairs_text g first [] cs = []
+pairs_text g first (s ∷ ss) [] = []
+pairs_text g first (s ∷ ss) (c ∷ cs) = cond first [] (bytes ", ") ++ g s c ++ pairs_text g false ss cs
+
+-- The difference of a parameter's type `s` and an argument's `c`, as Julia's `show_type_diff`. Where
+-- the two descend: `::` at the top, the name, then each parameter in braces, as it is where it is the
+-- argument's, else its difference. Otherwise the mismatch. `n` bounds the depth (the store's size
+-- will do).
+abbrev pub diff : ℕ → List Node → List Decl → Bool → ℕ → ℕ → List ℕ
+diff zero store ds top s c = mismatch store ds top s
+diff (suc n) store ds top s c = elim (descend (get_elem? store s) (get_elem? store c)) [
+  | some d ↦ cond top (bytes "::") [] ++ d.0 ++ bytes "{"
+      ++ pairs_text (λ x y. cond (eqb x y) (show_type store ds x) (diff n store ds false x y)) true d.1 d.2 ++ bytes "}"
+  | none ↦ mismatch store ds top s
+]
+
+-- A parameter's text, given the argument's type at its position if the call has one there: `::T` if
+-- the argument's type is under it, else the difference; `!Matched::T` past the call's arguments.
+abbrev pub item : ℕ → List Node → List Decl → ℕ → Option ℕ → List ℕ
+item n store ds p (some t) = cond (is_sub store ds t p) (bytes "::" ++ show_type store ds p) (diff n store ds true p t)
+item n store ds p none = bytes "!Matched::" ++ show_type store ds p
+
+-- The parameters' texts against the arguments' types, `, ` before all but the first. Arguments past
+-- the parameters show nothing.
+abbrev pub items : ℕ → List Node → List Decl → Bool → List ℕ → List ℕ → List ℕ
+items n store ds first [] ts = []
+items n store ds first (p ∷ ps) [] = cond first [] (bytes ", ") ++ item n store ds p none ++ items n store ds false ps []
+items n store ds first (p ∷ ps) (t ∷ ts) = cond first [] (bytes ", ") ++ item n store ds p (some t) ++ items n store ds false ps ts
+
+-- How many arguments' types are under their parameters.
+abbrev pub matches : List Node → List Decl → List ℕ → List ℕ → ℕ
+matches store ds [] ts = 0
+matches store ds (p ∷ ps) [] = 0
+matches store ds (p ∷ ps) (t ∷ ts) = cond (is_sub store ds t p) 1 0 + matches store ds ps ts
+
+-- A tuple's first element and the rest: a signature's function type and its parameters', or a call
+-- type's function type and its arguments'.
+abbrev pub split_tuple : Option Node → Option (ℕ × List ℕ)
+split_tuple (some (Tuple (x ∷ xs))) = some (x, xs)
+split_tuple other = none
+
+-- What Julia adds to a candidate the call's world doesn't see yet.
+abbrev pub too_new : ℕ → Entry → List ℕ
+too_new w e = cond (ltb w (Entry.min e)) (bytes " (method too new to be called from this world context.)") []
+
+-- Where entry `e`'s method is defined (0 if unknown).
+abbrev pub site_at : List CodeInfo → Entry → ℕ
+site_at bodies e = elim (get_elem? bodies (Entry.method e)) [ | some ci ↦ site_of (CodeInfo.site ci) | none ↦ 0 ]
+
+-- Entry `e`, if it is a method in the latest world of function `f`, whose type is `c0`, called in
+-- world `w` with arguments of types `ts`: its text, where it is defined, and how many it matches.
+abbrev pub scored_entry : List Node → List Decl → List CodeInfo → List ℕ → ℕ → ℕ → List ℕ → Entry → Option (List ℕ × ℕ × ℕ)
+scored_entry store ds bodies f w c0 ts e = elim (Entry.max e) [
+  | some m ↦ none
+  | none ↦ elim (split_tuple (get_elem? store (Entry.sig e))) [
+      | some sp ↦ cond (is_sub store ds c0 sp.0)
+          (some (f ++ bytes "(" ++ items (length store) store ds true sp.1 ts ++ bytes ")" ++ too_new w e,
+            site_at bodies e, matches store ds sp.1 ts))
+          none
+      | none ↦ none
+    ]
+]
+
+-- The table's methods of the function, scored, in definition order.
+abbrev pub scored : List Node → List Decl → List CodeInfo → List ℕ → ℕ → ℕ → List ℕ → List Entry → List (List ℕ × ℕ × ℕ)
+scored store ds bodies f w c0 ts [] = []
+scored store ds bodies f w c0 ts (e ∷ es) = elim (scored_entry store ds bodies f w c0 ts e) [
+  | some c ↦ c ∷ scored store ds bodies f w c0 ts es
+  | none ↦ scored store ds bodies f w c0 ts es
+]
+
+-- Those that match `k` arguments, in order: their texts and sites.
+abbrev pub with_score : ℕ → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ)
+with_score k [] = []
+with_score k (c ∷ cs) = cond (eqb c.2 k) ((c.0, c.1) ∷ with_score k cs) (with_score k cs)
+
+-- Those that match `k` arguments or fewer, most first, ties in order.
+abbrev pub ranked : ℕ → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ)
+ranked zero cs = with_score 0 cs
+ranked (suc k) cs = with_score (suc k) cs ++ ranked k cs
+
+-- The closest candidates of function `f`'s call of type `ct` in world `w`, in the order they print.
+-- None matches more arguments than the call has.
+abbrev pub closest : List Node → List Decl → List Entry → List CodeInfo → List ℕ → ℕ → ℕ → List (List ℕ × ℕ)
+closest store ds table bodies f w ct = elim (split_tuple (get_elem? store ct)) [
+  | some cp ↦ ranked (length cp.1) (scored store ds bodies f w cp.0 cp.1 table)
+  | none ↦ []
+]
