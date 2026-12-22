@@ -14,11 +14,9 @@ suits large fuzzing runs.
 """
 import random, re, subprocess, sys, os, tempfile
 
-from toolkit import rattle_variants
+from toolkit import AnttError, antt_nf, rattle_variants
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-S = ROOT + "/build/specdev"
-ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
 JULIA = os.path.expanduser("~/.juliaup/bin/julia")
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
 from julia_names import julia_token_name
@@ -36,14 +34,11 @@ def spec_tokens(texts):
     for i, text in enumerate(texts):
         items = ", ".join(str(b) for b in text)
         lines += [f"t{i} : List Token", f"t{i} = lex " + (f"[ {items} ]" if text else "[]"), ""]
-    open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
-    env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
-    results = []
-    for i in range(len(texts)):
-        out = subprocess.run([ANTT, "nf", "src/Try.antt", f"t{i}"], cwd=S, env=env, capture_output=True, text=True)
-        if out.returncode != 0:
-            sys.exit(out.stdout + out.stderr)
-        results.append(re.findall(r"kind = Rattle\.lexer\.types\.(\w+)(?: (\d+))?; length = (\d+)", out.stdout))
+    try:
+        outs = antt_nf(lines, [f"t{i}" for i in range(len(texts))])
+    except AnttError as e:
+        sys.exit(str(e))
+    results = [re.findall(r"kind = Rattle\.lexer\.types\.(\w+)(?: (\d+))?; length = (\d+)", out) for out in outs]
     return [named(text, [(k, int(p or 0), int(n)) for k, p, n in r]) for text, r in zip(texts, results)]
 
 def binary_tokens(texts):
@@ -146,8 +141,10 @@ def compare_utf8(texts):
     for i, text in enumerate(texts):
         items = ", ".join(str(b) for b in text)
         lines += [f"t{i} : List Decoded", f"t{i} = chars {len(text)} " + (f"[ {items} ]" if text else "[]"), ""]
-    open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
-    env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
+    try:
+        spec_outs = antt_nf(lines, [f"t{i}" for i in range(len(texts))])
+    except AnttError as e:
+        sys.exit(str(e))
     with tempfile.TemporaryDirectory() as d:
         paths = []
         for i, text in enumerate(texts):
@@ -157,11 +154,8 @@ def compare_utf8(texts):
     theirs = [[tuple(int(x) for x in a.split()) for a in line.split("\x1e") if a.strip()] for line in out.stdout.split("\n")[:len(texts)]]
     bad = 0
     for i, text in enumerate(texts):
-        got = subprocess.run([ANTT, "nf", "src/Try.antt", f"t{i}"], cwd=S, env=env, capture_output=True, text=True)
-        if got.returncode != 0:
-            sys.exit(got.stdout + got.stderr)
         mine = [(int(w), 1 if v == "true" else 0, int(p) if v == "true" else 0) for w, v, p in
-                re.findall(r"width = (\d+); valid = std\.Bool\.(\w+); point = (\d+)", got.stdout)]
+                re.findall(r"width = (\d+); valid = std\.Bool\.(\w+); point = (\d+)", spec_outs[i])]
         if mine != theirs[i]:
             bad += 1
             print("DIFFERS:", bytes(text).hex(" "), "\n  spec :", mine, "\n  julia:", theirs[i])

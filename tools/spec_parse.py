@@ -15,11 +15,9 @@ The trees are compared as tools/green.jl writes them, and the diagnostics by kin
 """
 import glob, os, random, re, subprocess, sys, tempfile
 
-from toolkit import rattle_variants
+from toolkit import AnttError, antt_nf, rattle_variants
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-S = os.environ.get("SPEC_PROJECT", ROOT + "/build/specdev")   # where tools/spec_check.sh set up the project
-ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
 JULIA = os.path.expanduser("~/.juliaup/bin/julia")
 LEXER = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
 DEPTH = 2000   # the nesting limit that the spec is evaluated with
@@ -147,14 +145,13 @@ def spec_parse(sources):
         lines += [f"p{i} : List Node × List Diagnostic",
                   f"p{i} = let s = parse_all {DEPTH} " + (f"[ {src} ]" if source else "[]") + " "
                   + (f"[ {items} ]" if toks else "[]") + " in validate s", ""]
-    open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
-    env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
+    try:
+        outs = antt_nf(lines, [f"p{i}" for i in range(len(sources))])
+    except AnttError as e:
+        sys.exit(str(e))
     results = []
     for i in range(len(sources)):
-        out = subprocess.run([ANTT, "nf", "src/Try.antt", f"p{i}"], cwd=S, env=env, capture_output=True, text=True)
-        if out.returncode != 0:
-            sys.exit(out.stdout + out.stderr)
-        text = out.stdout.replace("\n", " ")
+        text = outs[i].replace("\n", " ")
         text = re.sub(r"\s+", " ", text)
         split = text.find("first = ")
         node_part = text if split < 0 else text[:split]

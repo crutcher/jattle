@@ -22,6 +22,18 @@ class ToolkitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 toolkit.rattle_enum(p, "Missing")
 
+    def test_spec_project_follows_the_environment(self):
+        import os
+        old = os.environ.get("SPEC_PROJECT")
+        os.environ["SPEC_PROJECT"] = "/tmp/somewhere"
+        try:
+            self.assertEqual(str(toolkit.spec_project()), "/tmp/somewhere")
+        finally:
+            if old is None:
+                del os.environ["SPEC_PROJECT"]
+            else:
+                os.environ["SPEC_PROJECT"] = old
+
     def test_no_julia_is_none(self):
         self.assertIsNone(toolkit.julia_version("/nonexistent/julia"))
         self.assertFalse(toolkit.have_reference_julia("/nonexistent/julia"))
