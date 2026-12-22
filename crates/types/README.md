@@ -20,6 +20,11 @@ nodes are normal, type identity (`===`) is handle equality.
   proved to be `is_sub`, so sound and complete. It mirrors the spec (all of `a`'s atoms, each checked
   with `cover`), so it is exponential in the worst case; a faster procedure can be proved equal to it
   later. Where it differs from Julia 1.14 is ADR 0001's cases 0004, 0005 and 0006.
+  **The probe** (#644): before building the list, the decision takes one atom (`first`: of a
+  `Vararg`, its shortest fixed tuple) and answers no when the right side doesn't cover it
+  (`lemmas/Probe.antt`'s `refuted-is_sub`, and `first-refutes` for specificity's `sub_one`). A
+  `Vararg` nested in a `Vararg` has more atoms than can be listed, so most no answers come from it.
+  A yes still lists them all.
 - **`Type{T}`** (#562): types are values, `tval k t`, a type object of kind `k` equal to `t`.
   - **Membership:** `Type{u}` holds the objects of `u`'s kinds equal to `u`; a kind holds its objects.
     `Union{}` is its own value, `vbot`, the one instance of `TypeofBottom` (#597): no other value of a
