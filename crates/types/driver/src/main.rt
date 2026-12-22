@@ -1,12 +1,13 @@
 //! Builds types from small programs and prints them, for tools/difftest.py `types`. See README.md.
 
 use driver_unproved::{hex_text, lines, put_hex_bytes, read_all, words, write_all};
-use types::builtins::{BOOL, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED};
+use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPEOFBOTTOM, UNION, UNIONALL};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
+use types::subtype::is_subtype;
 use types::{builtins, intern, Node};
 
-/// Leaf `b` (0 to 10): a builtin, `Any`, or `Union{}`.
+/// Leaf `b` (0 to 14): a builtin, `Any`, `Union{}`, or a kind.
 fn leaf(b: u8) -> Node {
     match b {
         0 => Node::Nominal(INT64),
@@ -19,21 +20,38 @@ fn leaf(b: u8) -> Node {
         7 => Node::Nominal(SIGNED),
         8 => Node::Any,
         9 => Node::Bottom,
-        _ => Node::Nominal(NUMBER),
+        10 => Node::Nominal(NUMBER),
+        11 => Node::Nominal(DATATYPE),
+        12 => Node::Nominal(UNION),
+        13 => Node::Nominal(UNIONALL),
+        _ => Node::Nominal(TYPEEQ),
     }
 }
 
-/// Runs a program: each byte a leaf (0–10), a union of the top `n` (16 + n, n from 1 to 4), a tuple
+/// Runs a program: each byte a leaf (0–14), `Type{top}` (64), a union of the top `n` (16 + n, n from 1 to 4), a tuple
 /// of the top `n` (32 + n, n up to 4), or a tuple of the top `n` and a `Vararg` of the one above
 /// them (48 + n, n up to 3). An operation without enough operands is skipped. Gives the store and the
-/// top handle, `None` for an empty stack; `Err` where Julia throws.
-fn build(prog: &[u8], ds: &[types::Decl]) -> Result<(Vec<Node>, Option<u32>), ()> {
+/// stack of handles; `Err` where Julia throws.
+fn build(prog: &[u8], ds: &[types::Decl]) -> Result<(Vec<Node>, Vec<u32>), ()> {
     let mut store: Vec<Node> = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
     for &b in prog {
         let (kind, n) = (b / 16, (b % 16) as usize);
-        if b < 11 {
+        if b < 15 {
             stack.push(intern(&mut store, leaf(b)) as u32);
+        } else if b == 64 {
+            let Some(t) = stack.pop() else {
+                continue
+            };
+            // Julia's `Type{Type{Union{}}}` is `Type{Core.TypeofBottom}`: the two parameters are equal
+            // types, and its type cache gives back the one it has. Built the same way here, until types
+            // are values (#562, layer B).
+            let t = if is_type_of_bottom(&store, t) {
+                intern(&mut store, Node::Nominal(TYPEOFBOTTOM)) as u32
+            } else {
+                t
+            };
+            stack.push(intern(&mut store, Node::TypeOf(t)) as u32);
         } else if (kind == 1) & (n >= 1) & (n <= 4) {
             if stack.len() < n {
                 continue;
@@ -66,8 +84,7 @@ fn build(prog: &[u8], ds: &[types::Decl]) -> Result<(Vec<Node>, Option<u32>), ()
             }
         }
     }
-    let top = stack.last().copied();
-    Ok((store, top))
+    Ok((store, stack))
 }
 
 /// `normal p`: the top type printed, in hex; `error`; or `empty`.
@@ -75,11 +92,41 @@ fn normal(prog: &[u8], out: &mut Vec<u8>) {
     let ds = builtins();
     match build(prog, &ds) {
         Err(()) => out.extend_from_slice(b"error"),
-        Ok((_, None)) => out.extend_from_slice(b"empty"),
-        Ok((store, Some(h))) => {
+        Ok((store, stack)) => {
+            let Some(&h) = stack.last() else {
+                out.extend_from_slice(b"empty");
+                return
+            };
             let mut shown: Vec<u8> = Vec::new();
             show_type(&store, &ds, h, &mut shown);
             put_hex_bytes(out, &shown);
+        }
+    }
+}
+
+/// Whether `t` is `Type{Union{}}`.
+fn is_type_of_bottom(store: &[Node], t: u32) -> bool {
+    match store.get(t as usize) {
+        Some(Node::TypeOf(u)) => matches!(store.get(*u as usize), Some(Node::Bottom)),
+        _ => false,
+    }
+}
+
+/// `sub p`: whether the type below the top is `<:` the top (`true` or `false`); `short` for fewer
+/// than two types.
+fn sub(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    match build(prog, &ds) {
+        Err(()) => out.extend_from_slice(b"error"),
+        Ok((store, stack)) => {
+            let n = stack.len();
+            if n < 2 {
+                out.extend_from_slice(b"short");
+            } else if is_subtype(&store, &ds, stack[n - 2], stack[n - 1]) {
+                out.extend_from_slice(b"true");
+            } else {
+                out.extend_from_slice(b"false");
+            }
         }
     }
 }
@@ -90,8 +137,11 @@ fn idem(prog: &[u8], out: &mut Vec<u8>) {
     let ds = builtins();
     match build(prog, &ds) {
         Err(()) => out.extend_from_slice(b"error"),
-        Ok((_, None)) => out.extend_from_slice(b"empty"),
-        Ok((mut store, Some(h))) => {
+        Ok((mut store, stack)) => {
+            let Some(&h) = stack.last() else {
+                out.extend_from_slice(b"empty");
+                return
+            };
             let parts = match &store[h as usize] {
                 Node::Union(xs) => xs.clone(),
                 _ => {
@@ -121,6 +171,8 @@ fn main() -> u8 {
         let op = &line[w[0].0..w[0].1];
         if op == b"normal" {
             normal(&hex_text(&line[w[1].0..w[1].1]), &mut out);
+        } else if op == b"sub" {
+            sub(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"idem" {
             idem(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else {

@@ -18,11 +18,13 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.intern-wf` | interning a node whose parts are stored keeps the store well formed | proved: `intern-wf` | `types.intern` |
 | `types.nominal-subtype` | with declarations after their supertypes, a declared type that reaches another is a subtype of it (so, with `types.subtype-nominal`, nominal subtyping is set inclusion) | proved: `nominal-subtype` | `types.nominal_le` |
 | `types.is_sub-sound` | the decision `is_sub` (every atom of `a` is covered by `b`) is sound for `subtype` | proved: `is_sub-sound` | `types.nominal-subtype` |
-| `types.is_sub-complete` | `is_sub` is complete for `subtype`, when every nominal node names a declaration | proved: `is_sub-complete` | |
+| `types.is_sub-complete` | `is_sub` is complete for `subtype`, when every nominal node names a declaration and `a` has no `Type{…}` within reach | proved: `is_sub-complete` | `types.atoms-plain` |
+| `types.atoms-plain` | the atoms of a type with no `Type{…}` within reach have no `atyp`, so their witnesses are their values | proved: `atoms-plain` | |
 | `types.cover` | `subtype::cover` is `specs/Atoms.antt`'s `cover` | proved: `cover` | |
 | `types.atoms` | `subtype::atoms` is `specs/Atoms.antt`'s `atoms` | proved: `atoms` | |
 | `types.is_subtype` | the Rattle `is_subtype` is `is_sub` (so sound for `<:` as set inclusion, and complete for a declared store) | proved: `is_subtype` | `types.is_sub-sound`, `types.is_sub-complete`, `types.cover`, `types.atoms` |
 | `types.is_subtype-julia` | `is_subtype` answers as Julia 1.14 does on nominal types, unions, tuples and `Vararg`s, except ADR 0001 cases 0004 and 0005 | checked: `decides_as_julia`, and `tuples_of_unions_are_sound` | `types.is_subtype` |
+| `types.is_subtype-typeof-julia` | with `Type{T}`, `is_subtype` answers as Julia 1.14 does, except `Tuple{Type{T}}` under a union of tuples of kinds (true here, false in Julia) and `TypeofBottom <: Type{Union{}}` (layer B) | checked: `type_of_as_julia`, and `difftest types` op `sub` (30,000 cases) | `types.is_subtype` |
 | `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp` | proved: `union_cmp` | |
 | `types.union_cmp-julia` | `union_cmp` orders as Julia 1.14's `union_sort_cmp` | checked: `orders_as_julia` | `types.union_cmp` |
 | `types.union_of` | `normal::union_of` is `specs/Normal.antt`'s `union_of` | proved: `union_of` | `types.is_subtype`, `types.union_cmp` |

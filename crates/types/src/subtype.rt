@@ -3,6 +3,7 @@
 //! inclusion (`specs/Sets.antt`).
 
 use core::marker::Model;
+use crate::kinds::kinds;
 use crate::{nominal_le, Decl, Node};
 
 ghost { use Rattle.types.specs.Atoms as sa };
@@ -19,6 +20,8 @@ pub enum Atom {
     Any,
     Tup(Vec<Atom>),
     Var(Vec<Atom>, Vec<Atom>),
+    /// `Type{t}`'s members of kind `k` (#562).
+    Typ(u32, u32),
 }
 
 impl Model for Atom {
@@ -27,6 +30,7 @@ impl Model for Atom {
     ghost Any = { sa.aany };
     ghost Tup = { λ ps. sa.atup (sa.to_atoms ps) };
     ghost Var = { λ ps qs. sa.avar (sa.to_atoms ps) (sa.to_atoms qs) };
+    ghost Typ = { sa.atyp };
 }
 
 /// A copy (proved equal to the original).
@@ -40,6 +44,7 @@ impl Clone for Atom {
             Atom::Any => Atom::Any,
             Atom::Tup(ps) => Atom::Tup(ps.clone()),
             Atom::Var(ps, qs) => Atom::Var(ps.clone(), qs.clone()),
+            Atom::Typ(k, t) => Atom::Typ(*k, *t),
         }
     }
 }
@@ -125,6 +130,7 @@ pub fn cover(f: usize, store: &[Node], ds: &[Decl], p: &Atom, h: u32) -> bool
         Node::Bottom => false,
         Node::Nominal(e) => match p {
             Atom::Nom(d) => nominal_le(ds, *d, *e),
+            Atom::Typ(k, _) => nominal_le(ds, *k, *e),
             _ => false,
         },
         Node::Union(xs) => cov_any(g, store, ds, p, xs),
@@ -137,8 +143,37 @@ pub fn cover(f: usize, store: &[Node], ds: &[Decl], p: &Atom, h: u32) -> bool
             Atom::Var(ps, qs) => cov_each_then(g, store, ds, ps, xs, *r) & cov_all(g, store, ds, qs, *r),
             _ => false,
         },
-        Node::TypeOf(_) => false,
+        Node::TypeOf(u) => match p {
+            Atom::Typ(_, t) => eq(g, store, ds, *t, *u),
+            _ => false,
+        },
     }
+}
+
+/// Whether types `t` and `u` are equal, in `g` steps: each one's atoms are covered by the other
+/// (`Type{t} <: Type{u}`, #562).
+fn eq(g: usize, store: &[Node], ds: &[Decl], t: u32, u: u32) -> bool
+    ensures {
+        result ≡ (sa.all_covered (λ q. sa.cover g store.now ds.now q u) (sa.atoms g (sa.bound store.now) store.now t)
+          && sa.all_covered (λ q. sa.cover g store.now ds.now q t) (sa.atoms g (sa.bound store.now) store.now u))
+    }
+{
+    let b = bound(store);
+    let tp = atoms(g, b, store, t);
+    let up = atoms(g, b, store, u);
+    covered_all(g, store, ds, &tp, u) & covered_all(g, store, ds, &up, t)
+}
+
+/// Whether `h` covers every atom (`sa.all_covered`).
+fn covered_all(g: usize, store: &[Node], ds: &[Decl], ps: &[Atom], h: u32) -> bool
+    ensures { result ≡ sa.all_covered (λ q. sa.cover g store.now ds.now q h) ps.now }
+{
+    for p in ps {
+        if !cover(g, store, ds, p, h) {
+            return false;
+        }
+    }
+    true
 }
 
 // ---- A type's atoms (`sa.atoms`)
@@ -267,7 +302,11 @@ pub fn atoms(f: usize, bound: usize, store: &[Node], h: u32) -> Vec<Atom>
             push_tups(&cs, &mut out);
         }
         Node::Vararg(xs, r) => out = split(g, bound, store, xs, *r),
-        Node::TypeOf(_) => {}
+        Node::TypeOf(t) => {
+            for k in kinds(store, *t) {
+                out.push(Atom::Typ(k, *t));
+            }
+        }
     }
     out
 }
