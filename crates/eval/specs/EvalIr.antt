@@ -19,7 +19,7 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, latestworld, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
-from Rattle.eval.specs.Process use Process, find, held, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
+from Rattle.eval.specs.Process use Process, find, held, is_imported, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Monad use Step, done, fail, MS, pure, bind, throw, traverse
 use Rattle.ir.specs as ir
@@ -81,7 +81,7 @@ with_world w m = record { frame = Machine.frame m; process = Machine.process m; 
 -- them where it has no binding (`e.base_name`).
 abbrev pub read_global : List ℕ → Process → Outcome
 read_global n p = elim (find n (Process.globals p)) [
-  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ thrown (undef_var_error n main_scope) ]
+  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (e.base_name n) (thrown (undef_var_error n main_scope)) ]
   | none ↦ e.base_name n
 ]
 
@@ -240,36 +240,22 @@ apply_type_m other m = (fail unsupported, m)
 abbrev pub builtin_call : CodeInfo → Operand → List Operand → MS Machine Value
 builtin_call ci f args = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. cond (is_apply_type f) (apply_type_m vs) (invoke n vs)))
 
--- What Main binds a callee's name to (`none` for a callee that isn't a global of Main).
-abbrev pub main_binding : Operand → Process → Option BindingKind
-main_binding (global main n) p = find n (Process.globals p)
-main_binding other p = none
-
--- Whether a callee of Main is Base's builtin: a name Main doesn't bind, or imports (#656).
-abbrev pub base_callee : Option BindingKind → Bool
-base_callee none = true
-base_callee (some imported) = true
-base_callee (some declared) = false
-base_callee (some (assigned v)) = false
-base_callee (some (constant v)) = false
-
 -- Whether a run has the program's definitions (#656, `some`, even with no bodies): else (`eval_ir`, as
 -- lowering's theorem has it) no call of a function is supported.
 abbrev pub has_bodies : Option (List CodeInfo) → Bool
 has_bodies none = false
 has_bodies (some bs) = true
 
--- A call of a global of Main: Base's builtin behind a name Main doesn't bind (#656); else the binding's
--- value, a function's method by dispatch, `UndefVarError` for a name only declared, and another value
--- not callable (Julia's `MethodError: objects of type … are not callable`, not supported yet). A value
--- that is a builtin's function is that builtin, by its name (#667). A run with no method bodies
--- (`eval_ir`, as lowering's theorem has it) supports no call of a program's function.
+-- A call of a global of Main: its value (`read_global`: Base's behind a name Main doesn't bind or imports,
+-- #656), then its arguments, then the call of the value (667c-1). A value that a builtin runs is that
+-- builtin, by its name (#667); a function of the program, its method by dispatch; any other value isn't
+-- callable (Julia's `MethodError: objects of type … are not callable`, not supported yet). A run with no
+-- method bodies (`eval_ir`, as lowering's theorem has it) supports no call of a program's function.
 abbrev pub user_call : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Value
-user_call r bs ci g args m = cond (base_callee (main_binding g (Machine.process m))) (builtin_call ci g args m)
-  (bind (read_m ci g) (λ fv. cond (eqb (b.value_op fv) 0) (elim (fn_of fv) [
+user_call r bs ci g args = bind (read_m ci g) (λ fv. cond (eqb (b.value_op fv) 0) (elim (fn_of fv) [
     | some dl ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. apply r bs dl fv vs)) (throw unsupported)
     | none ↦ throw unsupported
-  ]) (bind (traverse (read_m ci) args) (λ vs. invoke (b.canon (b.value_op fv)) vs))) m)
+  ]) (bind (traverse (read_m ci) args) (λ vs. invoke (b.canon (b.value_op fv)) vs)))
 
 -- A call, with `r` running a method's body: its callee, then its arguments in order, then the builtin or
 -- the method; or `Core.kwcall`.
