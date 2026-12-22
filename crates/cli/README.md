@@ -26,7 +26,7 @@ gives.
 | `paths::resolve(cwd, p)`, `paths::normal(p)` | The path `julia FILE` opens and names a file by (#487, `specs/Paths.antt`): Julia's `abspath`, `p` joined to the working directory and normalized as `normpath` does (empty and `.` segments dropped, `..` popping the segment before it, a trailing `/` kept for a path in directory form). `none` when `p` is relative and the working directory is unknown. Checked against Julia by `difftest cli abspath`. |
 | `session::session(args, cwd, tags, read)`, `session::wanted_file(args, cwd)`, `session::Effect` | The pseudo-main (#313, `specs/Session.antt`): every effect of `jattle FILE` (`Write(fd, bytes)`, `Exit(status)`), from its arguments, the working directory, and what reading the file gave: the usage error, a path that isn't UTF-8, a relative path with no known working directory, a read that failed, or the run (`ran`: `interpret_line`'s output to fd 1, `render_logs` and `stderr_report` to fd 2, `exit_code`). It does no IO. `wanted_file` is the one file it reads, by its resolved path, which every report names. The binary's `main` only reads the arguments and that file, and performs the effects in order; `tools/binary_check.py` checks the binary against the conformance programs. |
 | `parse_error_text(src, file, found, out)` | A `ParseError`'s text, as JuliaSyntax's `showerror` writes it (`specs.parse_error_text`, #533): `ParseError:`, then the diagnostics up to the first error, each as `report::show_diagnostic` renders it. Layer 3 of #533 makes `jattle` print it. |
-| `syntax_report(path, src, out)`, `err_byte(nodes)` | A syntax error's report after `ERROR: LoadError: ` (`specs.syntax_report`, #533): `parse_error_text` of the parse, the file named by its path, then the stack frame `Stacktrace:` / ` [1] top-level scope` / `   @ FILE:LINE:COLUMN` (`frame`). Both the frame and `in expression starting at` are at the error node Julia's hook lifts in place of its statement: the first in pre-order, so the earliest in the source (`err_byte`, the least first byte of an error node); the frame's column counts bytes. `err_line` is that node's line. |
+| `syntax_report(path, src, out)`, `err_byte(nodes)` | A syntax error's report after `ERROR: LoadError: ` (`specs.syntax_report`, #533): `parse_error_text` of the parse, the file named by its path, then the stack frame `Stacktrace:` / ` [1] top-level scope` / `   @ FILE:LINE:COLUMN` (`frame`). Both the frame and `in expression starting at` are at the error node Julia's hook lifts in place of its statement: the first in the pre-order of 1.14's `Syntax` tree (`err_byte`, #569), which drops trivia and moves trailing `parameters` (`_reorder_parameters!`): to second place in a `call`, `dotcall`, `macrocall`, `ref` or `curly`, a call's final `do` set aside, and to the front of a `tuple`, `vect` or `braces`, several of them latest first. An infix call's operator also changes places with its left side in that tree; that matters only when the operator is an error, and isn't modeled. The frame's column counts bytes. `err_line` is that node's line. |
 | `report` (module) | The rendering (`specs/Report.antt`): `show_diagnostic` (`# Error @ FILE:LINE:COLUMN`, then `highlight`), `highlight` (the source with one line of context before, and a marker line: `marker_under` for a range on one line, `marker_open` and `marker_close` for one over several, `⋮` for more than two lines between), the line and column (`line_start`, `line_end`, `column`), the marker's indent (`indent`, `push_hash_indent`), its width (`marker_width`: `textwidth`, a tab 4 more), `stretch` (a range ending inside a character takes all of it), `piece`, `shown_count` and `show_joined`. |
 | `Ending` | `Ran(Outcome)`, `SyntaxError`, `TooLarge`, `LoweringError` (Julia's `syntax:` error, from lowering), `RanOut` (a statement out of fuel) (`specs.Ending`). |
 | `DEPTH`, `FUEL` | The parser's nesting bound, 2000 (#108), and the evaluator's fuel, 1,000,000 steps a statement. |
@@ -67,11 +67,19 @@ gives.
   Dropping the context line in both spec and code fails 99 of 300.
 - **A syntax error's whole stderr** (#533): `syntax_report`, `err_byte` and `frame` are proved
   (`proofs/Syntax.antt`); planted bugs refused: the greatest byte for the least, the column one short.
-  `tests/conformance/syntax_errors` holds nine programs with all that `julia FILE` writes to stderr
+  `tests/conformance/syntax_errors` holds ten programs with all that `julia FILE` writes to stderr
   (`.err`), which `jattle`'s `render_logs` and `stderr_report` match byte for byte; changing the
-  frame's text in spec, code and proof together, which the proofs allow, fails all nine. `tools/difftest.py
+  frame's text in spec, code and proof together, which the proofs allow, failed all nine there then
+  (the tenth, `parameters_first`, came with #569). `tools/difftest.py
   cli --only stderr`: 15,000 programs (seeds 1 to 5) agree, those jattle refuses before the error aside.
   `src/tests.rt`'s `a_syntax_error_reports_as_julias` checks one report.
+- **The lifted error, in Julia's tree** (#569): `first_err` walks a node's kept children (`kids`) in
+  `order`, as `_reorder_parameters!` leaves them; `proofs/Lift.antt` answers the steps. Planted bugs
+  refused: the callee after the parameters, and false conclusions in three of its lemmas. Calls that
+  keep their parameters, in spec and code together, fail `a_lifted_error_follows_julias_tree`, which
+  is `syntax_errors/parameters_first.jl` (the first diagnostic on line 2, the lifted error on line 4).
+  `difftest cli --only stderr` generates `;;` and `; k = ` again: 9,000 programs (seeds 1, 569 and
+  5690) agree.
 - **Tests:** through [`jattle`](jattle) and the conformance programs (#292). Its parts are each
   difftested against Julia (`syntax`, `ast`, `eval`, `lower`).
 

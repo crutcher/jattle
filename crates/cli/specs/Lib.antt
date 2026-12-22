@@ -12,7 +12,7 @@ pub mod Session
 use Rattle.cli.specs.Report as rp
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌
 from native.Bool use leb, ltb, eqb
-from native.List use length, take, get_elem?
+from native.List use length, take, drop, get_elem?
 from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
@@ -21,8 +21,10 @@ from Rattle.base.specs use Outcome, ok, thrown, Exception, undef_var_error, main
 use Rattle.base.specs.Print as pr
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Error, ErrorInvalidEscapeSequence, ErrorNumericOverflow,
-    ErrorOverLongCharacter
+    Call, Dotcall, Macrocall, Ref, Curly, Tuple, Vect, Braces, Parameters, ErrorOverLongCharacter
+from Rattle.lexer.types use KwDo
 from Rattle.syntax.specs.Classes use same_head
+from Rattle.syntax.specs.Stream use is_trivia
 use Rattle.syntax.specs.Classes as cl
 from Rattle.syntax.types use stream-Diagnostic as Diagnostic, tree-Node as Node
 use Rattle.syntax.specs.Validate as v
@@ -173,21 +175,91 @@ stop_at (some x) = (rn.run_program_at fuel x).2
 abbrev pub line_in : List ℕ → List Node → Option ℕ
 line_in src ns = Lines.stmt_line src ns (stop_at (a.to_expr src ns))
 
--- Where a syntax error is (#533): the first byte of the error node Julia's hook lifts in place of its
--- top-level statement (`_nested_error`, the first in pre-order, so the earliest in the source). It is
--- the least first byte of an error node, from index `i` on, `acc` the least so far; `f` bounds the
--- steps.
-abbrev pub least_error_from : ℕ → List Node → ℕ → Option ℕ → Option ℕ
-least_error_from zero ns i acc = acc
-least_error_from (suc f) ns i acc = least_error_from f ns (suc i) (elim (get_elem? ns i) [
-  | some n ↦ cond (error_head (Node.head n))
-      (some (elim acc [ | none ↦ Lines.first_byte ns i | some b ↦ cond (leb b (Lines.first_byte ns i)) b (Lines.first_byte ns i) ]))
-      acc
-  | none ↦ acc
+-- ---- Where a syntax error is (#533, #569)
+
+-- Julia's hook lifts, in place of its top-level statement, the first error node in the pre-order of
+-- 1.14's `Syntax` tree (`_nested_error`). That tree drops trivia, and `_reorder_parameters!` moves a
+-- node's trailing `parameters` children: to second place in a `call`, `dotcall`, `macrocall`, `ref` or
+-- `curly` (a call's final `do` set aside first, and visited last), and to the front of a `tuple`,
+-- `vect` or `braces`. Several of them nest, the last outermost, so they are visited latest first. (An
+-- infix call's operator also changes places with its left side; that matters only when the operator
+-- is itself an error, and isn't modeled.)
+
+-- A child the `Syntax` tree keeps: not trivia, unless it is an error.
+abbrev pub kept : Node → Bool
+kept n = not (is_trivia n) || error_head (Node.head n)
+
+-- The kept trees just before `j`, down to `lo`, the latest first: a node's children, for `j` the node
+-- and `lo` its first descendant. `f` bounds the steps.
+abbrev pub kids : ℕ → List Node → ℕ → ℕ → List ℕ
+kids zero ns lo j = []
+kids (suc f) ns lo j = cond (leb j lo) [] (elim (get_elem? ns (j - 1)) [
+  | some n ↦ cond (kept n) ((j - 1) ∷ kids f ns lo (j - 1 - Node.descendants n)) (kids f ns lo (j - 1 - Node.descendants n))
+  | none ↦ []
 ])
 
+-- Whether node `k` has head `h`.
+abbrev pub head_at : List Node → ℕ → Head → Bool
+head_at ns k h = elim (get_elem? ns k) [ | some n ↦ same_head (Node.head n) h | none ↦ false ]
+
+-- Where trailing `parameters` go: 2 (after the first child), 1 (the front), or 0 (they stay).
+abbrev pub params_pos : Head → ℕ
+params_pos h = cond (same_head h Call || same_head h Dotcall || same_head h Macrocall || same_head h Ref || same_head h Curly) 2
+  (cond (same_head h Tuple || same_head h Vect || same_head h Braces) 1 0)
+
+-- A call's final `do`, set aside: 1 if the latest kept child is one.
+abbrev pub do_skip : List Node → Head → List ℕ → ℕ
+do_skip ns h [] = 0
+do_skip ns h (k ∷ ks) = cond ((same_head h Call || same_head h Dotcall || same_head h Macrocall) && head_at ns k (HeadToken KwDo)) 1 0
+
+-- How many of the children, the latest first, are `parameters` before one that isn't.
+abbrev pub trailing : List Node → List ℕ → ℕ
+trailing ns [] = 0
+trailing ns (k ∷ ks) = cond (head_at ns k Parameters) (suc (trailing ns ks)) 0
+
+-- `k` of `rs`'s elements from `a` up, and from `b - 1` down.
+abbrev pub one_of : List ℕ → ℕ → List ℕ
+one_of rs i = elim (get_elem? rs i) [ | some x ↦ x ∷ [] | none ↦ [] ]
+
+abbrev pub up : List ℕ → ℕ → ℕ → List ℕ
+up rs a zero = []
+up rs a (suc k) = up rs a k ++ one_of rs (a + k)
+
+abbrev pub down : List ℕ → ℕ → ℕ → List ℕ
+down rs b zero = []
+down rs b (suc k) = down rs b k ++ one_of rs (b - suc k)
+
+-- The order in which the `Syntax` tree has a node's kept children `rs` (given the latest first), as
+-- `_reorder_parameters!` leaves them: it moves them only when there are more than `params_pos`.
+abbrev pub order : List Node → Head → List ℕ → List ℕ
+order ns h rs =
+  let n = length rs in
+  let s = do_skip ns h rs in
+  let t = trailing ns (drop s rs) in
+  let pos = params_pos h in
+  cond (ltb 0 t && ltb pos (n - s) && eqb pos 2)
+    (down rs n 1 ++ up rs s (cond (ltb t (n - s)) t (n - s - 1)) ++ down rs (n - 1) (n - 1 - s - cond (ltb t (n - s)) t (n - s - 1)) ++ down rs s s)
+    (cond (ltb 0 t && ltb pos (n - s) && eqb pos 1)
+      (up rs s t ++ down rs n (n - s - t) ++ down rs s s)
+      (down rs n n))
+
+-- The first of `ks` that `g` gives a byte for.
+abbrev pub first_of : (ℕ → Option ℕ) → List ℕ → Option ℕ
+first_of g [] = none
+first_of g (k ∷ ks) = elim (g k) [ | some b ↦ some b | none ↦ first_of g ks ]
+
+-- The first byte of the first error node in pre-order, in the subtree at `i`; `f` bounds the depth.
+abbrev pub first_err : ℕ → List Node → ℕ → Option ℕ
+first_err zero ns i = none
+first_err (suc f) ns i = elim (get_elem? ns i) [
+  | some n ↦ cond (error_head (Node.head n)) (some (Lines.first_byte ns i))
+      (first_of (λ k. first_err f ns k) (order ns (Node.head n) (kids (suc (Node.descendants n)) ns (i - Node.descendants n) i)))
+  | none ↦ none
+]
+
+-- The lifted error's first byte: the file node is the last.
 abbrev pub err_byte : List Node → Option ℕ
-err_byte ns = least_error_from (length ns) ns 0 none
+err_byte ns = first_err (length ns) ns (length ns - 1)
 
 -- A syntax error's line, as `julia FILE` reports a `ParseError` (`in expression starting at`): the
 -- lifted error node's.
