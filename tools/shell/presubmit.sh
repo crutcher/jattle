@@ -133,6 +133,15 @@ if [ -f tools/typescript/package.json ]; then
   rm -f /tmp/ts_tools.$$
 fi
 
+step "The names the tools look up on GitHub resolve (spill 041)"
+# A repository, project or field renamed on one side only breaks the tracker's sync after merging.
+python3 tools/python/schedule.py check; code=$?
+case $code in
+  0) echo "resolved" ;;
+  2) echo "warning: skipped, since GitHub can't be asked" >&2 ;;
+  *) fail "tools/python/schedule.py names something GitHub doesn't have: rename it on both sides" ;;
+esac
+
 step "The lexer's and parser's specs check with AnTT alone (#610)"
 tools/shell/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; rm -f /tmp/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
 tail -1 /tmp/spec_check.$$

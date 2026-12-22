@@ -274,3 +274,44 @@ class ScheduleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CheckTest(unittest.TestCase):
+    """`check` resolves the names schedule.py looks up (spill 041)."""
+
+    def setUp(self):
+        self.saved = (schedule.graphql, schedule.subprocess.run)
+        schedule.subprocess.run = lambda *a, **k: subprocess_result(0, "", "")
+
+    def tearDown(self):
+        schedule.graphql, schedule.subprocess.run = self.saved
+
+    def projects(self, nodes):
+        schedule.graphql = lambda query, **v: {"user": {"projectsV2": {"nodes": nodes}}}
+
+    def test_all_resolve(self):
+        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}]}}])
+        self.assertEqual(schedule.check(), [])
+
+    def test_a_renamed_project_is_missing(self):
+        self.projects([{"id": "P", "title": "Old schedule", "fields": {"nodes": []}}])
+        self.assertEqual(schedule.check(), [f"project {schedule.TITLE!r} of {schedule.OWNER}"])
+
+    def test_a_missing_field(self):
+        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}]}}])
+        self.assertEqual(schedule.check(), [f"field 'Iteration' of project {schedule.TITLE!r}"])
+
+    def test_a_missing_repository(self):
+        schedule.subprocess.run = lambda *a, **k: subprocess_result(1, "", "GraphQL: Could not resolve to a Repository")
+        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}]}}])
+        self.assertEqual(schedule.check(), [f"repository {schedule.OWNER}/{schedule.REPO}"])
+
+    def test_no_network_is_an_error_not_a_missing_name(self):
+        schedule.subprocess.run = lambda *a, **k: subprocess_result(1, "", "error connecting to api.github.com")
+        with self.assertRaises(OSError):
+            schedule.check()
+
+
+def subprocess_result(code, out, err):
+    import types
+    return types.SimpleNamespace(returncode=code, stdout=out, stderr=err)

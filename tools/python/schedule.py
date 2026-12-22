@@ -64,8 +64,8 @@ def iterations_of(config):
             "completed": each(config.get("completedIterations"))}
 
 
-def project():
-    """The project's id, the ids of its Rank and Iteration fields, and the Iteration field's iterations."""
+def find_project():
+    """The project titled `TITLE`, with its fields by name, or None."""
     data = graphql("""query($owner: String!, $title: String!) {
       user(login: $owner) { projectsV2(first: 20, query: $title) { nodes {
         id title fields(first: 50) { nodes { ... on ProjectV2FieldCommon { id name }
@@ -73,11 +73,36 @@ def project():
                    owner=OWNER, title=TITLE)
     found = [p for p in data["user"]["projectsV2"]["nodes"] if p["title"] == TITLE]
     if not found:
+        return None
+    return {"id": found[0]["id"], "fields": {f["name"]: f for f in found[0]["fields"]["nodes"] if f}}
+
+
+def project():
+    """The project's id, the ids of its Rank and Iteration fields, and the Iteration field's iterations."""
+    found = find_project()
+    if not found:
         sys.exit(f"schedule.py: no project titled {TITLE!r} for {OWNER}")
-    fields = {f["name"]: f for f in found[0]["fields"]["nodes"] if f}
+    fields = found["fields"]
     iteration = fields.get(ITERATION)
-    return {"id": found[0]["id"], "rank": fields[RANK]["id"], "iteration": iteration and iteration["id"],
+    return {"id": found["id"], "rank": fields[RANK]["id"], "iteration": iteration and iteration["id"],
             "iterations": iterations_of((iteration or {}).get("configuration") or {})}
+
+
+def check():
+    """The external names this tool looks up, resolved (spill 041: a rename changed `TITLE` while the
+    project kept its old one): the repository, the project by its title, and its Rank and Iteration
+    fields. Gives the names that don't resolve; raises `OSError` if GitHub can't be asked."""
+    repo = subprocess.run(["gh", "repo", "view", f"{OWNER}/{REPO}", "--json", "name"], capture_output=True, text=True)
+    if repo.returncode and ("Could not resolve" in repo.stderr or "not found" in repo.stderr.lower()):
+        missing = [f"repository {OWNER}/{REPO}"]
+    elif repo.returncode:
+        raise OSError(repo.stderr.strip() or "gh repo view failed")
+    else:
+        missing = []
+    found = find_project()
+    if not found:
+        return missing + [f"project {TITLE!r} of {OWNER}"]
+    return missing + [f"field {name!r} of project {TITLE!r}" for name in (RANK, ITERATION) if name not in found["fields"]]
 
 
 def items(proj):
@@ -404,6 +429,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
     sub.add_parser("json")
+    sub.add_parser("check", help="resolve the repository, project and fields this tool names: exit 1 if one "
+                                 "is missing, 2 if GitHub can't be asked")
     s = sub.add_parser("sync")
     a = sub.add_parser("add")
     a.add_argument("number", type=int)
@@ -418,6 +445,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if getattr(args, "per_iteration", 1) < 1:
         parser.error("--per-iteration must be at least 1")
+    if args.command == "check":
+        try:
+            missing = check()
+        except (OSError, SystemExit) as e:
+            print(f"schedule.py check: GitHub can't be asked: {e}", file=sys.stderr)
+            return 2
+        for name in missing:
+            print(f"schedule.py check: no {name}", file=sys.stderr)
+        return 1 if missing else 0
     proj = project()
     if args.command == "list":
         show(scheduled(proj))
@@ -438,4 +474,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
