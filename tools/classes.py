@@ -10,8 +10,8 @@ class is a list of Jattle's kinds and a list of ranges of code points.
 """
 import pathlib, re, subprocess, sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-REFERENCE = (ROOT / "tools" / "reference_julia").read_text().strip()
+from toolkit import ROOT, rattle_enum, rattle_variants, reference_julia
+REFERENCE = reference_julia()
 sys.path.insert(0, str(ROOT / "tests" / "conformance" / "lexer"))
 from julia_names import julia_name, julia_text
 
@@ -79,8 +79,7 @@ end
 """
 
 def variants_of(path, enum):
-    body = re.search(rf"pub enum {enum} \{{(.*?)^\}}", path.read_text(), re.S | re.M).group(1)
-    return re.findall(r"^\s*(\w+)(?:\(\w+\))?,", body, re.M)
+    return rattle_variants(path, enum)
 
 def antt_string(text):
     """A text as an AnTT quoted text, whose escapes are Rust's."""
@@ -92,8 +91,7 @@ def julia_string(lit):
     return ast.literal_eval(lit.replace("\\$", "$"))
 
 def main():
-    body = re.search(r"pub enum Kind \{(.*?)^\}", (ROOT / "crates/lexer/src/token.rt").read_text(), re.S | re.M).group(1)
-    found = re.findall(r"^\s*(\w+)(\(\w+\))?,", body, re.M)
+    found = rattle_enum(ROOT / "crates/lexer/src/token.rt", "Kind")
     all_kinds = [k for k, _ in found]
     all_kinds_ctors = all_kinds
     kind_patterns = [f"({k} p)" if payload else k for k, payload in found]

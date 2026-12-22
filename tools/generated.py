@@ -15,7 +15,7 @@ import pathlib
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from toolkit import ROOT, have_reference_julia, reference_julia
 
 # (generator, how to run it, outputs, needs): needs is None, "julia" (the reference Julia), or a reason
 # it can't be rerun as a check.
@@ -38,18 +38,6 @@ GENERATORS = [
      ["crates/lexer/proofs/LexerUnfolded.antt", "crates/lexer/proofs/LiteralsUnfolded.antt", "crates/lexer/proofs/OpsUnfolded.antt"],
      "answers the goals `lexer.dev` reports open, so a rerun needs the three files emptied and a Bazel run"),
 ]
-
-
-def reference_julia():
-    return (ROOT / "tools" / "reference_julia").read_text().strip()
-
-
-def julia_version():
-    try:
-        out = subprocess.run(["julia", "--startup-file=no", "-e", "print(VERSION)"], capture_output=True, text=True, timeout=120)
-        return out.stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        return None
 
 
 def check_one(command, outputs):
@@ -76,7 +64,7 @@ def main():
         for gen, _, outputs, needs in GENERATORS:
             print(f"{gen}: {', '.join(outputs)}" + (f" (needs {needs})" if needs else ""))
         return 0
-    have_julia = julia_version() == reference_julia()
+    have_julia = have_reference_julia()
     bad = 0
     for gen, command, outputs, needs in GENERATORS:
         if needs not in (None, "julia"):
