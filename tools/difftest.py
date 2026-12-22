@@ -593,6 +593,67 @@ def gen_ast_program(c):
     return gen_def_program(c) if c.draw(3) == 0 else gen_m5_program(c)
 
 
+def gen_def_run_program(c):
+    """Programs with function definitions to run (#656): one to three definitions, long and short forms,
+    with no parameters to two, plain or typed (`Int`, `Bool`, `Any`), a name now and then defined again
+    (a redefinition, or a second method), `return` from an `if`, and a body's own local; then calls of
+    them, printed. A body calls only functions defined before it, by other names, so no call recurses
+    and every program ends. The arguments are `Int64`s and `Bool`s, so some calls have no method, and
+    two methods of one name can be ambiguous (both `MethodError`). Ends with `nothing`, so that no
+    function is the outcome."""
+    names = [b"f", b"g", b"h"]
+    params = [b"a", b"b"]
+    ops = [b"+", b"-", b"*", b"==", b"<", b"&", b"|"]
+    defined = []  # (name, arity)
+
+    def atom(scope):
+        k = c.draw(3)
+        if k == 0 and scope:
+            return scope[c.draw(len(scope) - 1)]
+        return [str(c.draw(9)).encode(), b"true", b"false", b"-2"][c.draw(3)]
+
+    def expr(depth, scope, me):
+        k = c.draw(3) if depth > 0 else 0
+        if k == 0:
+            return atom(scope)
+        if k == 1:
+            return expr(depth - 1, scope, me) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1, scope, me)
+        callable_ = [(n, a) for (n, a) in defined if n != me]
+        if k == 2 and callable_:
+            n, a = callable_[c.draw(len(callable_) - 1)]
+            return n + b"(" + b", ".join(expr(depth - 1, scope, me) for _ in range(a)) + b")"
+        return b"(" + expr(depth - 1, scope, me) + b" < " + expr(depth - 1, scope, me) + b" ? " + expr(depth - 1, scope, me) + b" : " + expr(depth - 1, scope, me) + b")"
+
+    def definition():
+        me = names[c.draw(2)]
+        arity = c.draw(2)
+        ps = params[:arity]
+        sig = me + b"(" + b", ".join(p + [b"", b"::Int", b"::Bool", b"::Any"][c.draw(3)] for p in ps) + b")"
+        body = expr(2, ps, me)
+        k = c.draw(2)
+        if k == 0:
+            text = sig + b" = " + body
+        elif k == 1:
+            text = b"function " + sig + b"\n    local t = " + body + b"\n    t\nend"
+        else:
+            cond = expr(1, ps, me) + b" < " + expr(1, ps, me)
+            text = b"function " + sig + b"\n    if " + cond + b"\n        return " + expr(1, ps, me) + b"\n    end\n    " + body + b"\nend"
+        defined.append((me, arity))
+        return text
+
+    stmts = [definition() for _ in range(1 + c.draw(2))]
+    for _ in range(1 + c.draw(2)):
+        n, a = defined[c.draw(len(defined) - 1)]
+        stmts.append(b"println(" + n + b"(" + b", ".join(atom([]) for _ in range(a)) + b"))")
+    stmts.append(b"nothing")
+    return int.from_bytes(b"\n".join(stmts), "big")
+
+
+def gen_lower_run_program(c):
+    """For lowering's runs: a quarter programs with definitions (`gen_def_run_program`), the rest M5's."""
+    return gen_def_run_program(c) if c.draw(3) == 0 else gen_m5_run_program(c)
+
+
 def gen_scope_known(c):
     """Which of x, y, z and i are globals before the TLE, as a bitmask (#334)."""
     return c.draw(15)
@@ -1300,7 +1361,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
               "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
-              "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
+              "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
 def size(n):
@@ -1385,7 +1446,7 @@ CRATES = {
         "binary": "bazel-bin/crates/lower/driver/lower_driver_unproved",
         "ops": {
             "scopes": ["scopeknown", "scopetle"],
-            "run": ["m5run"],
+            "run": ["lowerrun"],
         },
     },
     "eval": {
