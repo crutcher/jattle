@@ -35,6 +35,9 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.show_type-julia` | `show_type` prints as Julia 1.14's `repr` | checked: `prints_as_julia` | `types.show_type` |
 | `types.normal-julia` | Unions and tuples of builtins, nested, normalize and print as Julia 1.14 does | checked: `difftest types normal` | `types.union_of`, `types.tuple_of`, `types.show_type` |
 | `types.member-ext` | in a well-formed store, a handle's values don't change with more fuel or a grown store | proved: `member-ext` | |
+| `types.atoms-below` | in a well-formed store, every `Type{…}` parameter in an atom of `h` is below `h` | proved: `atoms-below` | |
+| `types.eq-stable` | in a well-formed store, the decision's equality of types below `m` is the same at every fuel from `ladder m` | proved: `eq-stab` | `types.atoms-below` |
+| `types.deep-adequate` | covering a handle of the store at any fuel from `ladder L + h + 1` answers as at `deep store` | proved: `deep-adequate` | `types.eq-stable` |
 | `types.union_of-sorted` | flattening, dropping subsumed components and sorting keep the arguments' values | proved: `sorted-mem` | `types.member-ext`, `types.is_sub-sound` |
 | `types.union_of-members` | `union_of` keeps exactly the arguments' values: a valid value is in the union it gives if and only if it is in one of the arguments (a well-formed store, the arguments in it, declarations after their supertypes) | proved: `union_of-members` | `types.union_of-sorted`, `types.member-ext` |
 | `types.union_of-idem` | normalizing a normal union's components again gives it back | checked: `difftest types idem` (30,000 generated unions; its proof is #588) | `types.union_of` |

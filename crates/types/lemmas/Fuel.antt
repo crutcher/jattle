@@ -1,0 +1,268 @@
+-- Covering is stable in its fuel (#562, layer B1). In a well-formed store, `cover` gives the same answer
+-- at every fuel above a threshold, and so does the decision's equality of types, `EQ`. Equality nests
+-- strictly: inside `EQ t s`, each nested `EQ t' s'` has `t' < t` and `s' < s`, so stability is an
+-- induction on the larger of the two (`eq-stab`), with threshold `ladder m`; `deep store` is above
+-- `ladder (length store)` and a handle (`deep-adequate`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+from native.Bool use ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs.Kinds use kinds
+from Rattle.types.specs.Sets use all_below, parts_below, WellFormed
+from Rattle.types.specs.Atoms use Atom, Atoms, anom, aany, atup, avar, atyp, anil, acons, bound, deep, atoms, atoms_node, cover,
+    covers_node, cov_any, cov_each, cov_all, cov_each_then, all_covered, concat_atoms, product, var_atoms, long_with, to_atoms, is_sub
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r, In, InS, in-append, in-map, ins-flat, EQ
+from Rattle.types.specs.Lemmas.Stable use below-l, below-r
+
+-- ---- Every `Type{…}` parameter in an atom is below `P`
+
+abbrev mutual
+  pub pbelow : ℕ → Atom → Bool
+  pbelow P (anom d) = true
+  pbelow P aany = true
+  pbelow P (atup ps) = pbelows P ps
+  pbelow P (avar ps qs) = pbelows P ps && pbelows P qs
+  pbelow P (atyp k t) = ltb t P
+  pub pbelows : ℕ → Atoms → Bool
+  pbelows P anil = true
+  pbelows P (acons p ps) = pbelow P p && pbelows P ps
+
+mutual
+  pub pbelow-mono : (P Q : ℕ) → P ≤ Q → (p : Atom) → pbelow P p ≡ true → pbelow Q p ≡ true
+  pbelow-mono P Q le (anom d) h = refl
+  pbelow-mono P Q le aany h = refl
+  pbelow-mono P Q le (atup ps) h = pbelows-mono P Q le ps h
+  pbelow-mono P Q le (avar ps qs) h =
+    grind (pbelows-mono P Q le ps (and-l (pbelows P ps) (pbelows P qs) h), pbelows-mono P Q le qs (and-r (pbelows P ps) (pbelows P qs) h))
+  pbelow-mono P Q le (atyp k t) h = grind (h, le)
+  pub pbelows-mono : (P Q : ℕ) → P ≤ Q → (ps : Atoms) → pbelows P ps ≡ true → pbelows Q ps ≡ true
+  pbelows-mono P Q le anil h = refl
+  pbelows-mono P Q le (acons p ps) h =
+    grind (pbelow-mono P Q le p (and-l (pbelow P p) (pbelows P ps) h), pbelows-mono P Q le ps (and-r (pbelow P p) (pbelows P ps) h))
+
+-- ---- A type's atoms have their parameters below its handle, in a well-formed store
+
+-- Each atom of a part `k` has its parameters below `k`.
+abbrev pub BelowBy : (ℕ → List Atom) → Type 0
+BelowBy a = (k : ℕ) (p : Atom) → In p (a k) → pbelow k p ≡ true
+
+pub concat-below : (a : ℕ → List Atom) → BelowBy a → (h : ℕ) (xs : List ℕ) → all_below xs h ≡ true → (p : Atom)
+    → In p (concat_atoms a xs) → pbelow h p ≡ true
+concat-below a ih h [] b p i = absurd i
+concat-below a ih h (x ∷ xs) b p i =
+    elim (in-append p (a x) (concat_atoms a xs) i) [
+      inl here ↦ pbelow-mono x h (grind (below-l x h xs b)) p (ih x p here)
+    | inr there ↦ concat-below a ih h xs (below-r x h xs b) p there
+    ]
+
+pub product-below : (a : ℕ → List Atom) → BelowBy a → (h : ℕ) (xs : List ℕ) → all_below xs h ≡ true → (ps : Atoms)
+    → InS ps (product (map a xs)) → pbelows h ps ≡ true
+product-below a ih h [] b ps i =
+    let e : ps ≡ anil = elim i [ | inl x ↦ x | inr y ↦ absurd y ] in subst (λ q. pbelows h q ≡ true) (sym e) refl
+product-below a ih h (x ∷ xs) b ps i =
+    let r = ins-flat ps (a x) (product (map a xs)) i in
+    subst (λ q. pbelows h q ≡ true) (sym r.2)
+      (grind (pbelow-mono x h (grind (below-l x h xs b)) r.0 (ih x r.0 r.3), product-below a ih h xs (below-r x h xs b) r.1 r.4))
+
+pub to_atoms-below : (h : ℕ) (l : List Atom) → ((q : Atom) → In q l → pbelow h q ≡ true) → pbelows h (to_atoms l) ≡ true
+to_atoms-below h [] k = refl
+to_atoms-below h (q ∷ l) k = grind (k q (inl refl), to_atoms-below h l (λ q' i. k q' (inr i)))
+
+pub snoc-below : (xs : List ℕ) (r h : ℕ) → all_below xs h ≡ true → r < h → all_below (xs ++ (r ∷ [])) h ≡ true
+snoc-below [] r h b lt = grind (lt)
+snoc-below (x ∷ xs) r h b lt = grind (below-l x h xs b, snoc-below xs r h (below-r x h xs b) lt)
+
+pub long-below : (a : ℕ → List Atom) → BelowBy a → (h : ℕ) (l : List Atom) → ((q : Atom) → In q l → pbelow h q ≡ true)
+    → (hs : List ℕ) → all_below hs h ≡ true → (p : Atom) → In p (long_with l (product (map a hs))) → pbelow h p ≡ true
+long-below a ih h [] lk hs b p i =
+    let s = in-map atup p (product (map a hs)) i in subst (λ q. pbelow h q ≡ true) (sym s.1) (product-below a ih h hs b s.0 s.2)
+long-below a ih h (q ∷ qs) lk hs b p i =
+    let s = in-map (λ ps. avar ps (to_atoms (q ∷ qs))) p (product (map a hs)) i in
+    subst (λ x. pbelow h x ≡ true) (sym s.1) (grind (product-below a ih h hs b s.0 s.2, to_atoms-below h (q ∷ qs) lk))
+
+pub var-below : (a : ℕ → List Atom) → BelowBy a → (h r : ℕ) → r < h → (k : ℕ) (hs : List ℕ) → all_below hs h ≡ true
+    → (p : Atom) → In p (var_atoms a hs r k) → pbelow h p ≡ true
+var-below a ih h r lt zero hs b p i =
+    long-below a ih h (a r) (λ q j. pbelow-mono r h (grind (lt)) q (ih r q j)) hs b p i
+var-below a ih h r lt (suc k) hs b p i =
+    elim (in-append p (map atup (product (map a hs))) (var_atoms a (hs ++ (r ∷ [])) r k) i) [
+      inl here ↦ let s = in-map atup p (product (map a hs)) here in subst (λ q. pbelow h q ≡ true) (sym s.1) (product-below a ih h hs b s.0 s.2)
+    | inr there ↦ var-below a ih h r lt k (hs ++ (r ∷ [])) (snoc-below hs r h b lt) p there
+    ]
+
+pub in-typ-below : (p : Atom) (t h : ℕ) → t < h → (l : List ℕ) → In p (map (λ k. atyp k t) l) → pbelow h p ≡ true
+in-typ-below p t h lt [] i = absurd i
+in-typ-below p t h lt (k ∷ l) (inl e) = subst (λ q. pbelow h q ≡ true) (sym e) (grind (lt))
+in-typ-below p t h lt (k ∷ l) (inr i) = in-typ-below p t h lt l i
+
+pub node-below : (a : ℕ → List Atom) (ks : ℕ → List ℕ) (L : ℕ) → BelowBy a → (h : ℕ) (n : Node) → parts_below n h ≡ true
+    → (p : Atom) → In p (atoms_node a ks L n) → pbelow h p ≡ true
+node-below a ks L ih h Any b p i = let e : p ≡ aany = elim i [ | inl x ↦ x | inr y ↦ absurd y ] in subst (λ q. pbelow h q ≡ true) (sym e) refl
+node-below a ks L ih h Bottom b p i = absurd i
+node-below a ks L ih h (Nominal d) b p i = let e : p ≡ anom d = elim i [ | inl x ↦ x | inr y ↦ absurd y ] in subst (λ q. pbelow h q ≡ true) (sym e) refl
+node-below a ks L ih h (Union xs) b p i = concat-below a ih h xs b p i
+node-below a ks L ih h (Tuple xs) b p i =
+    let r = in-map atup p (product (map a xs)) i in subst (λ q. pbelow h q ≡ true) (sym r.1) (product-below a ih h xs b r.0 r.2)
+node-below a ks L ih h (Vararg xs r) b p i =
+    var-below a ih h r (grind (and-r (all_below xs h) (ltb r h) b)) (L - length xs) xs (and-l (all_below xs h) (ltb r h) b) p i
+node-below a ks L ih h (TypeOf t) b p i = in-typ-below p t h (grind (b)) (ks t) i
+
+pub atoms-below-at : (f L : ℕ) (store : List Node) → WellFormed store → (h : ℕ) (p : Atom) (o : Option Node) → get_elem? store h ≡ o
+    → In p (atoms (suc f) L store h) → BelowBy (λ j. atoms f L store j) → pbelow h p ≡ true
+atoms-below-at f L store wf h p (some n) at i ih =
+    node-below (λ j. atoms f L store j) (λ u. kinds store u) L ih h n (wf h n at) p
+      (subst (λ l. In p l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L x | none ↦ [] ]) at) i)
+atoms-below-at f L store wf h p none at i ih =
+    absurd (subst (λ l. In p l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L x | none ↦ [] ]) at) i)
+
+-- Each atom of `h` has its `Type{…}` parameters below `h`.
+pub atoms-below : (f L : ℕ) (store : List Node) → WellFormed store → BelowBy (λ j. atoms f L store j)
+atoms-below zero L store wf k p i = absurd i
+atoms-below (suc f) L store wf k p i = atoms-below-at f L store wf k p (get_elem? store k) refl i (atoms-below f L store wf)
+
+-- ---- Covering reads its parts below `h`, and equality on parameters below `P` and parts below `h`
+
+abbrev pub CAg : (Atom → ℕ → Bool) → (Atom → ℕ → Bool) → ℕ → ℕ → Type 0
+CAg c c' P h = (q : Atom) (k : ℕ) → pbelow P q ≡ true → k < h → c q k ≡ c' q k
+
+abbrev pub EAg : (ℕ → ℕ → Bool) → (ℕ → ℕ → Bool) → ℕ → ℕ → Type 0
+EAg e e' P h = (t s : ℕ) → t < P → s < h → e t s ≡ e' t s
+
+pub cov_any-cong : (c c' : Atom → ℕ → Bool) (P h : ℕ) → CAg c c' P h → (p : Atom) → pbelow P p ≡ true → (xs : List ℕ)
+    → all_below xs h ≡ true → cov_any c p xs ≡ cov_any c' p xs
+cov_any-cong c c' P h ag p pb [] b = refl
+cov_any-cong c c' P h ag p pb (x ∷ xs) b =
+    grind (ag p x pb (below-l x h xs b), cov_any-cong c c' P h ag p pb xs (below-r x h xs b))
+
+pub cov_each-cong : (c c' : Atom → ℕ → Bool) (P h : ℕ) → CAg c c' P h → (ps : Atoms) → pbelows P ps ≡ true → (xs : List ℕ)
+    → all_below xs h ≡ true → cov_each c ps xs ≡ cov_each c' ps xs
+cov_each-cong c c' P h ag anil pb [] b = refl
+cov_each-cong c c' P h ag anil pb (x ∷ xs) b = refl
+cov_each-cong c c' P h ag (acons p ps) pb [] b = refl
+cov_each-cong c c' P h ag (acons p ps) pb (x ∷ xs) b =
+    grind (ag p x (and-l (pbelow P p) (pbelows P ps) pb) (below-l x h xs b),
+      cov_each-cong c c' P h ag ps (and-r (pbelow P p) (pbelows P ps) pb) xs (below-r x h xs b))
+
+pub cov_all-cong : (c c' : Atom → ℕ → Bool) (P h : ℕ) → CAg c c' P h → (ps : Atoms) → pbelows P ps ≡ true → (r : ℕ)
+    → r < h → cov_all c ps r ≡ cov_all c' ps r
+cov_all-cong c c' P h ag anil pb r lt = refl
+cov_all-cong c c' P h ag (acons p ps) pb r lt =
+    grind (ag p r (and-l (pbelow P p) (pbelows P ps) pb) lt, cov_all-cong c c' P h ag ps (and-r (pbelow P p) (pbelows P ps) pb) r lt)
+
+pub cov_each_then-cong : (c c' : Atom → ℕ → Bool) (P h : ℕ) → CAg c c' P h → (ps : Atoms) → pbelows P ps ≡ true → (xs : List ℕ) (r : ℕ)
+    → all_below xs h ≡ true → r < h → cov_each_then c ps xs r ≡ cov_each_then c' ps xs r
+cov_each_then-cong c c' P h ag ps pb [] r b lt = cov_all-cong c c' P h ag ps pb r lt
+cov_each_then-cong c c' P h ag anil pb (x ∷ xs) r b lt = refl
+cov_each_then-cong c c' P h ag (acons p ps) pb (x ∷ xs) r b lt =
+    grind (ag p x (and-l (pbelow P p) (pbelows P ps) pb) (below-l x h xs b),
+      cov_each_then-cong c c' P h ag ps (and-r (pbelow P p) (pbelows P ps) pb) xs r (below-r x h xs b) lt)
+
+pub node-cov-cong : (c c' : Atom → ℕ → Bool) (e e' : ℕ → ℕ → Bool) (P h : ℕ) → CAg c c' P h → EAg e e' P h → (ds : List Decl)
+    → (p : Atom) → pbelow P p ≡ true → (n : Node) → parts_below n h ≡ true → covers_node c e ds p n ≡ covers_node c' e' ds p n
+node-cov-cong c c' e e' P h ag eg ds p pb Any b = refl
+node-cov-cong c c' e e' P h ag eg ds p pb Bottom b = refl
+node-cov-cong c c' e e' P h ag eg ds (anom d) pb (Nominal x) b = refl
+node-cov-cong c c' e e' P h ag eg ds aany pb (Nominal x) b = refl
+node-cov-cong c c' e e' P h ag eg ds (atup ps) pb (Nominal x) b = refl
+node-cov-cong c c' e e' P h ag eg ds (avar ps qs) pb (Nominal x) b = refl
+node-cov-cong c c' e e' P h ag eg ds (atyp k t) pb (Nominal x) b = refl
+node-cov-cong c c' e e' P h ag eg ds p pb (Union xs) b = cov_any-cong c c' P h ag p pb xs b
+node-cov-cong c c' e e' P h ag eg ds (atup ps) pb (Tuple xs) b = cov_each-cong c c' P h ag ps pb xs b
+node-cov-cong c c' e e' P h ag eg ds (anom d) pb (Tuple xs) b = refl
+node-cov-cong c c' e e' P h ag eg ds aany pb (Tuple xs) b = refl
+node-cov-cong c c' e e' P h ag eg ds (avar ps qs) pb (Tuple xs) b = refl
+node-cov-cong c c' e e' P h ag eg ds (atyp k t) pb (Tuple xs) b = refl
+node-cov-cong c c' e e' P h ag eg ds (atup ps) pb (Vararg xs r) b =
+    cov_each_then-cong c c' P h ag ps pb xs r (and-l (all_below xs h) (ltb r h) b) (grind (and-r (all_below xs h) (ltb r h) b))
+node-cov-cong c c' e e' P h ag eg ds (avar ps qs) pb (Vararg xs r) b =
+    let xb = and-l (all_below xs h) (ltb r h) b in
+    let rb : r < h = grind (and-r (all_below xs h) (ltb r h) b) in
+    grind (cov_each_then-cong c c' P h ag ps (and-l (pbelows P ps) (pbelows P qs) pb) xs r xb rb,
+      cov_all-cong c c' P h ag qs (and-r (pbelows P ps) (pbelows P qs) pb) r rb)
+node-cov-cong c c' e e' P h ag eg ds (anom d) pb (Vararg xs r) b = refl
+node-cov-cong c c' e e' P h ag eg ds aany pb (Vararg xs r) b = refl
+node-cov-cong c c' e e' P h ag eg ds (atyp k t) pb (Vararg xs r) b = refl
+node-cov-cong c c' e e' P h ag eg ds (atyp k t) pb (TypeOf s) b = eg t s (grind (pb)) (grind (b))
+node-cov-cong c c' e e' P h ag eg ds (anom d) pb (TypeOf s) b = refl
+node-cov-cong c c' e e' P h ag eg ds aany pb (TypeOf s) b = refl
+node-cov-cong c c' e e' P h ag eg ds (atup ps) pb (TypeOf s) b = refl
+node-cov-cong c c' e e' P h ag eg ds (avar ps qs) pb (TypeOf s) b = refl
+
+-- ---- Covering at any fuel above the threshold
+
+-- Equality is stable from fuel `E`, on parameters below `P` and parts below `H`.
+abbrev pub EqStable : ℕ → List Node → List Decl → ℕ → ℕ → Type 0
+EqStable E store ds P H = (f f' t s : ℕ) → E ≤ f → E ≤ f' → t < P → s < H → EQ f store ds t s ≡ EQ f' store ds t s
+
+pub cover-stab-at : (E P H : ℕ) (store : List Node) (ds : List Decl) → WellFormed store → EqStable E store ds P H
+    → (g g' h : ℕ) → h ≤ H → (p : Atom) → pbelow P p ≡ true → E + h + 1 ≤ suc g → E + h + 1 ≤ suc g'
+    → CAg (λ q k. cover g store ds q k) (λ q k. cover g' store ds q k) P h
+    → (o : Option Node) → get_elem? store h ≡ o → cover (suc g) store ds p h ≡ cover (suc g') store ds p h
+cover-stab-at E P H store ds wf eqs g g' h hH p pb lg lg' ag (some n) at =
+    ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover g store ds q k) (EQ g store ds) ds p x | none ↦ false ]) at
+      ∙ node-cov-cong (λ q k. cover g store ds q k) (λ q k. cover g' store ds q k) (EQ g store ds) (EQ g' store ds) P h ag
+          (λ t s tl sl. eqs g g' t s (grind (lg)) (grind (lg')) tl (grind (sl, hH)))
+          ds p pb n (wf h n at)
+      ∙ sym (ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover g' store ds q k) (EQ g' store ds) ds p x | none ↦ false ]) at)
+cover-stab-at E P H store ds wf eqs g g' h hH p pb lg lg' ag none at =
+    ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover g store ds q k) (EQ g store ds) ds p x | none ↦ false ]) at
+      ∙ sym (ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover g' store ds q k) (EQ g' store ds) ds p x | none ↦ false ]) at)
+
+-- Covering a part `h ≤ H` is the same at any fuel from `E + h + 1`, when equality is stable from `E`.
+pub cover-stab : (E P H : ℕ) (store : List Node) (ds : List Decl) → WellFormed store → EqStable E store ds P H
+    → (g g' h : ℕ) → h ≤ H → (p : Atom) → pbelow P p ≡ true → E + h + 1 ≤ g → E + h + 1 ≤ g'
+    → cover g store ds p h ≡ cover g' store ds p h
+cover-stab E P H store ds wf eqs zero g' h hH p pb lg lg' = absurd (grind (lg))
+cover-stab E P H store ds wf eqs (suc g) zero h hH p pb lg lg' = absurd (grind (lg'))
+cover-stab E P H store ds wf eqs (suc g) (suc g') h hH p pb lg lg' =
+    cover-stab-at E P H store ds wf eqs g g' h hH p pb lg lg'
+      (λ q k qb kl. cover-stab E P H store ds wf eqs g g' k (grind (kl, hH)) q qb (grind (kl, lg)) (grind (kl, lg')))
+      (get_elem? store h) refl
+
+-- ---- Equality at any fuel above the threshold
+
+-- The thresholds: one more nesting costs up to `m + 1` more steps.
+abbrev pub ladder : ℕ → ℕ
+ladder zero = 0
+ladder (suc m) = ladder m + m + 1
+
+pub all_covered-cong : (c c' : Atom → Bool) (l : List Atom) → ((q : Atom) → In q l → c q ≡ c' q) → all_covered c l ≡ all_covered c' l
+all_covered-cong c c' [] k = refl
+all_covered-cong c c' (q ∷ l) k = grind (k q (inl refl), all_covered-cong c c' l (λ q' i. k q' (inr i)))
+
+-- Equality of types below `m` is the same at every fuel from `ladder m`.
+pub eq-stab : (m : ℕ) (store : List Node) (ds : List Decl) → WellFormed store → EqStable (ladder m) store ds m m
+eq-stab zero store ds wf f f' t s lf lf' tl sl = absurd (grind (tl))
+eq-stab (suc m) store ds wf f f' t s lf lf' tl sl =
+    let ih : (P H : ℕ) → P ≤ m → H ≤ m → EqStable (ladder m) store ds P H =
+      λ P H pm hm g g' t' s' lg lg' tl' sl'. eq-stab m store ds wf g g' t' s' lg lg' (grind (tl', pm)) (grind (sl', hm)) in
+    let L = length store in
+    let one : all_covered (λ q. cover f store ds q s) (atoms L (bound store) store t) ≡ all_covered (λ q. cover f' store ds q s) (atoms L (bound store) store t) =
+      all_covered-cong (λ q. cover f store ds q s) (λ q. cover f' store ds q s) (atoms L (bound store) store t)
+        (λ q i. cover-stab (ladder m) t s store ds wf (ih t s (grind (tl)) (grind (sl))) f f' s (grind) q
+          (atoms-below L (bound store) store wf t q i) (grind (lf, sl)) (grind (lf', sl))) in
+    let two : all_covered (λ q. cover f store ds q t) (atoms L (bound store) store s) ≡ all_covered (λ q. cover f' store ds q t) (atoms L (bound store) store s) =
+      all_covered-cong (λ q. cover f store ds q t) (λ q. cover f' store ds q t) (atoms L (bound store) store s)
+        (λ q i. cover-stab (ladder m) s t store ds wf (ih s t (grind (sl)) (grind (tl))) f f' t (grind) q
+          (atoms-below L (bound store) store wf s q i) (grind (lf, tl)) (grind (lf', tl))) in
+    grind (one, two)
+
+-- ---- `deep store` is enough
+
+pub ladder-sq : (m : ℕ) → ladder m ≤ m * m
+ladder-sq zero = grind
+ladder-sq (suc m) = grind (ladder-sq m)
+
+-- Covering a handle of the store, an atom of the store, at any fuel from `ladder L + h + 1` answers as at
+-- `deep store`.
+pub deep-adequate : (store : List Node) (ds : List Decl) → WellFormed store → (p : Atom) (h g : ℕ) → pbelow (length store) p ≡ true
+    → h < length store → ladder (length store) + h + 1 ≤ g → cover g store ds p h ≡ cover (deep store) store ds p h
+deep-adequate store ds wf p h g pb hl lg =
+    let L = length store in
+    cover-stab (ladder L) L L store ds wf (eq-stab L store ds wf) g (deep store) h (grind (hl)) p pb lg
+      (grind (ladder-sq L, hl))
