@@ -273,18 +273,57 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 
 ### Calls
 
-- **A value's type:** each value gets its type's handle in the store (`typeof`). The builtin
-  declarations (`crates/types/src/builtins.rt`) already hold `Int64`, `Float64`, `Bool` and
-  `Nothing`. A tuple's type is the tuple of its elements' types, and a range's is
-  `UnitRange{Int64}`, a nominal type for now.
-- **A call** builds `Tuple{typeof(f), typeof(x)…}`, dispatches, and runs the method's `CodeInfo` in
-  a frame of its own, as `eval_ir` runs top-level code. The builtins become methods of their
-  functions, so one path serves both.
-- **Method definitions** come from lowering, as JuliaLowering emits them (`method` statements), and
-  M7's lowering emits `latestworld` where JuliaLowering does (`world-age.md`).
+Surveyed for #641 (Julia 1.14.0-rc1 source, every claim probed):
+
+- **The lookup type** of a call (`jl_inst_arg_tuple_type`, jltypes.c) is `Tuple{typeof(f),
+  typeof(x)…}`, except for type values:
+  - a type value `T` gives `Core.TypeEgal{T}`, a third type object beside `TypeEq` under
+    `Core.AnyType`, whose only instance is `T` itself (by `===`);
+  - `Union{}` gives `TypeofBottom`;
+  - a type with free type variables gives `Type{T}`.
+- **How `TypeEgal{A}` subtypes** (subtype.c): it is under `TypeEgal{B}` when `A === B`, and under
+  `Type{B}` when `A == B`. Anything else holds when `typeof(A)` does. So `f(Int)` reaches
+  `f(::DataType)`, though `Type{Int} <: DataType` is false.
+- **Lowering:**
+  - In 1.14 `Meta.lower` uses JuliaLowering. Neither lowerer emits `method` statements any more:
+    both call the builtin `Core.define_method`.
+  - `define_method(Main, :f)` declares the function.
+  - `define_method(Main, f, svec(svec(TypeEqOf(f), T…), svec(), line), body)` adds a method. The
+    body's `CodeInfo` has slot 1 `#self#`, then the arguments.
+  - A `latestworld` follows each.
+- **Each definition advances the world counter by one:** a new function binding, each method, and
+  each new global.
+- **The interpreter** gives a method call a fresh frame: slot 1 is the function, then the
+  arguments, with a `Vararg`'s packed into a tuple. The callee runs in the caller's world, and
+  `latestworld` acts only at top level.
+- **Builtins:**
+  - **Core builtins** (`tuple`, `===`, …) have one method each, `Tuple{typeof(f), Vararg}`, so
+    dispatch never fails on them. Their errors come from their own checks: the wrong number of
+    arguments is an `ArgumentError`.
+  - **`+`, `length` and `println`** are generic functions whose methods call intrinsics.
+- **Main doesn't extend Base implicitly.** `+(x::Int, y::String) = 1` in Main makes a new
+  `Main.:+`, after which `1 + 2` throws `MethodError`. Extending needs `Base.:+` or `import`.
+
+M7's model:
+- **A value's type:** `typeof_value`, a handle in the store.
+  - `Int64`, `Float64`, `Bool`, `Nothing`, a tuple of its elements' types, and `UnitRange{Int64}`
+    (a nominal type for now).
+  - Each function gets a declaration of its own, under a new `Function`.
+  - A type value gives `TypeEgal{T}`. That node is a layer of its own, and until it exists, a call
+    with a type-valued argument is `Unsupported`.
+- **The builtins become functions, each with one `Tuple{typeof(f), Vararg{Any}}` entry,** as Core
+  registers its builtins. Their bodies are the host operations, which keep deciding their own
+  `MethodError`s. This stays faithful because a program can't extend Base's functions implicitly
+  (above).
+- **The IR gets statements for `define_method` and `latestworld`,** one for one with 1.14's
+  output, not a model of `svec` and `CodeInfo` values.
+- **A call** reads its callee as a value, builds the lookup type and dispatches in its world. It
+  runs a host operation, or the method's `CodeInfo` in a new frame, with fuel and a depth limit that
+  gives `StackOverflowError`.
 - **`MethodError` messages** follow the formats above, with Jattle's locations. Ambiguity is
   decided when the error is printed, as in 1.14. The candidate list, with its scores and
-  `!Matched`, is a layer of its own.
+  `!Matched`, is a layer of its own (#642), and it prints a type-valued argument as
+  `::Core.TypeEgal{X}`.
 
 ### Out of scope for M7
 
@@ -303,6 +342,12 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
    asymmetric, and strict subtyping on tuples.
 3. **The table and `dispatch`:** spec, code, the three claims, and SPEC.md's claims replaced;
    a difftest of dispatch against Julia over random method tables, as the survey's fuzz did.
-4. **Values' types and calls:** `typeof`, frames, builtins as methods, and method definitions from
-   lowering.
+4. **Values' types and calls** (#641), as a stack:
+   - **4a:** `typeof_value`, `Function`, and the functions' declarations;
+   - **4b:** functions as values, and the builtins through dispatch, with nothing observable
+     changing;
+   - **4c:** `define_method` and `latestworld` in the IR and eval, with frames, fuel and the depth
+     limit;
+   - **4d:** lowering function definitions, with conformance programs;
+   - **4e:** `TypeEgal`, and type-valued arguments.
 5. **`MethodError` messages:** no method and ambiguous, then the closest candidates.
