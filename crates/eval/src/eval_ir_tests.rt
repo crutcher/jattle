@@ -6,7 +6,7 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use expect::{elements_are, eq, expect_that, is_empty, some, Recorder};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
-use crate::eval_ir::{run_ir, Run};
+use crate::eval_ir::{run_ir, run_program, Run};
 use crate::process::{find, BindingKind, Event, Stream};
 
 fn bytes(text: &[u8]) -> Vec<u8> {
@@ -285,3 +285,182 @@ fn refuses_what_it_cant_define() -> u8
     expect_that!(&mut r, run3, eq(threw(Exception::Unsupported)));
     r.finish()
 }
+
+/// A method's body as 1.14 lowers it: slot 1 `#self#`, then its arguments.
+#[partial]
+fn body(stmts: Vec<Stmt>, args: &[&[u8]]) -> CodeInfo {
+    let mut slotnames = Vec::new();
+    slotnames.push(bytes(b"#self#"));
+    for a in args {
+        slotnames.push(bytes(a));
+    }
+    let nargs = slotnames.len();
+    CodeInfo { code: stmts, slotnames, nargs }
+}
+
+fn main_fn(name: &[u8]) -> Operand {
+    Operand::Global(Module::Main, bytes(name))
+}
+
+/// `name(a)`, a call of a function of Main.
+fn call_main(name: &[u8], a: Operand) -> Stmt {
+    let mut xs = Vec::new();
+    xs.push(main_fn(name));
+    xs.push(a);
+    Stmt::Call(xs)
+}
+
+/// `function name(x::Int) … end`, running body `b`: 4 statements.
+fn defines(s: &mut Vec<Stmt>, name: &[u8], b: usize) {
+    s.push(Stmt::DeclareFunction(bytes(name)));
+    s.push(Stmt::LatestWorld);
+    let mut ts = Vec::new();
+    ts.push(Operand::Global(Module::Main, bytes(b"Int")));
+    s.push(Stmt::DefineMethod(bytes(name), ts, b));
+    s.push(Stmt::LatestWorld);
+}
+
+/// `x + 1`.
+#[partial]
+fn plus_one() -> CodeInfo {
+    let mut s = Vec::new();
+    s.push(call3(b"+", Operand::Slot(2), int(1)));
+    s.push(Stmt::Ret(Operand::Ssa(1)));
+    body(s, &[b"x"])
+}
+
+#[test]
+#[partial]
+fn calls_a_method() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let mut bodies = Vec::new();
+    bodies.push(plus_one());
+    // `f(x::Int) = x + 1; f(3)`
+    let mut s = Vec::new();
+    defines(&mut s, b"f", 0);
+    s.push(call_main(b"f", int(3)));
+    s.push(Stmt::Ret(Operand::Ssa(5)));
+    let (run, p) = run_program(1000, &code(s, &[]), &bodies);
+    expect_that!(&mut r, run, eq(returned(Value::Int(4))));
+    expect_that!(&mut r, p.trace, is_empty());
+    // `f(true)`: no method applies; the arguments are the error's.
+    let mut s2 = Vec::new();
+    defines(&mut s2, b"f", 0);
+    s2.push(call_main(b"f", Operand::Literal(Value::Bool(true))));
+    s2.push(Stmt::Ret(Operand::Ssa(5)));
+    let (run2, _) = run_program(1000, &code(s2, &[]), &bodies);
+    let mut args = Vec::new();
+    args.push(Value::Bool(true));
+    expect_that!(&mut r, run2, eq(threw(Exception::MethodError(bytes(b"f"), args))));
+    // A method whose body isn't the program's.
+    let mut s3 = Vec::new();
+    defines(&mut s3, b"f", 7);
+    s3.push(call_main(b"f", int(3)));
+    s3.push(Stmt::Ret(Operand::Ssa(5)));
+    let (run3, _) = run_program(1000, &code(s3, &[]), &bodies);
+    expect_that!(&mut r, run3, eq(threw(Exception::Unsupported)));
+    // Without bodies, as `run_ir` runs lowered code.
+    let mut s4 = Vec::new();
+    defines(&mut s4, b"f", 0);
+    s4.push(call_main(b"f", int(3)));
+    s4.push(Stmt::Ret(Operand::Ssa(5)));
+    let (run4, _) = run_ir(1000, &code(s4, &[]));
+    expect_that!(&mut r, run4, eq(threw(Exception::Unsupported)));
+    r.finish()
+}
+
+/// `fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)`.
+#[partial]
+fn fact() -> CodeInfo {
+    let mut s = Vec::new();
+    s.push(call3(b"<=", Operand::Slot(2), int(1)));
+    s.push(Stmt::GotoIfNot(Operand::Ssa(1), 4));
+    s.push(Stmt::Ret(int(1)));
+    s.push(call3(b"-", Operand::Slot(2), int(1)));
+    s.push(call_main(b"fact", Operand::Ssa(4)));
+    s.push(call3(b"*", Operand::Slot(2), Operand::Ssa(5)));
+    s.push(Stmt::Ret(Operand::Ssa(6)));
+    body(s, &[b"n"])
+}
+
+#[test]
+#[partial]
+fn recurs() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let mut bodies = Vec::new();
+    bodies.push(fact());
+    let mut s = Vec::new();
+    defines(&mut s, b"fact", 0);
+    s.push(call_main(b"fact", int(20)));
+    s.push(Stmt::Ret(Operand::Ssa(5)));
+    let (run, _) = run_program(1000, &code(s, &[]), &bodies);
+    expect_that!(&mut r, run, eq(returned(Value::Int(2432902008176640000))));
+    r.finish()
+}
+
+#[test]
+#[partial]
+fn overflows_the_stack() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    // `g(x::Int) = g(x); g(1)`
+    let mut g = Vec::new();
+    g.push(call_main(b"g", Operand::Slot(2)));
+    g.push(Stmt::Ret(Operand::Ssa(1)));
+    let mut bodies = Vec::new();
+    bodies.push(body(g, &[b"x"]));
+    let mut s = Vec::new();
+    defines(&mut s, b"g", 0);
+    s.push(call_main(b"g", int(1)));
+    s.push(Stmt::Ret(Operand::Ssa(5)));
+    let (run, p) = run_program(1000, &code(s, &[]), &bodies);
+    expect_that!(&mut r, run, eq(threw(Exception::StackOverflowError)));
+    expect_that!(&mut r, p.trace, elements_are![eq(Event::Uncaught(Exception::StackOverflowError))]);
+    r.finish()
+}
+
+/// `name(x::Int) = k`.
+#[partial]
+fn constant(k: u64) -> CodeInfo {
+    let mut s = Vec::new();
+    s.push(Stmt::Ret(int(k)));
+    body(s, &[b"x"])
+}
+
+#[test]
+#[partial]
+fn calls_in_its_world() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let mut bodies = Vec::new();
+    bodies.push(constant(1));
+    bodies.push(constant(2));
+    // `f(x::Int) = 1`, then `f(x::Int) = 2` defined without the world advancing: a call still runs
+    // the first; after `latestworld`, the second (the later of two equal signatures).
+    let mut s = Vec::new();
+    defines(&mut s, b"f", 0);
+    let mut ts = Vec::new();
+    ts.push(Operand::Global(Module::Main, bytes(b"Int")));
+    s.push(Stmt::DefineMethod(bytes(b"f"), ts, 1));
+    s.push(call_main(b"f", int(0)));
+    s.push(Stmt::LatestWorld);
+    s.push(call_main(b"f", int(0)));
+    s.push(call3(b"*", Operand::Ssa(6), int(10)));
+    s.push(call3(b"+", Operand::Ssa(9), Operand::Ssa(8)));
+    s.push(Stmt::Ret(Operand::Ssa(10)));
+    let (run, p) = run_program(1000, &code(s, &[]), &bodies);
+    expect_that!(&mut r, run, eq(returned(Value::Int(12))));
+    expect_that!(&mut r, p.defs.table.len(), eq(2));
+    r.finish()
+}
+

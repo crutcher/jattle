@@ -321,7 +321,10 @@ M7's model:
   index, so `Stmt` and `CodeInfo` aren't mutually recursive (#654).
 - **A call** reads its callee as a value, builds the lookup type and dispatches in its world. It
   runs a host operation, or the method's `CodeInfo` in a new frame, with fuel and a depth limit that
-  gives `StackOverflowError`.
+  gives `StackOverflowError`. As built (#654): the bodies are the program's (`run_program`), not the
+  process's, so a method's entry names one by index; the callee shares the caller's process and
+  world; the depth is 1000, what the native stack allows with margin (#663); and each call has fuel
+  of its own until #664 makes one budget for the run.
 - **`MethodError` messages** follow the formats above, with Jattle's locations. Ambiguity is
   decided when the error is printed, as in 1.14. The candidate list, with its scores and
   `!Matched`, is a layer of its own (#642), and it prints a type-valued argument as
