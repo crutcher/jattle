@@ -36,6 +36,12 @@ statement does.
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
+- **A `Vec` used as a stack** (its end the head of a spec's reversed list, #361):
+  - `snoc-rev xs x`: `reverse (xs ++ [ x ]) ≡ x ∷ reverse xs`. A push.
+  - `pop-rev xs pos last`: with `xs` not empty and `x` its last, `reverse xs ≡ x ∷ reverse (take (length xs - 1) xs)`. A pop.
+
+  A loop that pushes `none`s onto a `Vec` (a frame's undefined slots) uses `replicate-snoc`; one that
+  pops a stack uses `pop-rev`. Seven crates had proved their own copies before these were shared.
 
 ### `Arith`
 - **Powers**
