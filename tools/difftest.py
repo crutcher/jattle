@@ -1159,6 +1159,7 @@ CRATES = {
             "idem": ["typeprog"],
             "sub": ["typeprog"],
             "flags": ["typeprog"],
+            "layout": ["typeprog"],
         },
     },
     "lower": {

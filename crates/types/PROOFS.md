@@ -53,3 +53,5 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.isconcretetype-sound` | a concrete type has a valid value, and any two of its values share a tag, when declared supertypes are abstract | proved: `isconcretetype-sound` | |
 | `types.isdispatchtuple-sound` | a dispatch tuple has a valid value, and any two of its values share a tag, when also `TypeofBottom` is concrete and the equality reflexive | proved: `isdispatchtuple-sound` | `types.member-ext`, `types.isconcretetype-sound` |
 | `types.flags-julia` | `isconcretetype`, `isdispatchtuple` and `isbits` are Julia 1.14's on Stage A's types | checked: `flags_as_julia`, and `difftest types` op `flags` | `types.flags` |
+| `types.layout` | `layout::layout_of` is `specs/Layout.antt`'s `layout_of` | proved: `layout_of` | `types.flags` |
+| `types.layout-julia` | `layout_of` gives Julia 1.14's size, alignment, pointers and field offsets on Stage A's concrete types | checked: `layouts_as_julia`, and `difftest types` op `layout` | `types.layout` |

@@ -12,7 +12,7 @@ bazel build //crates/types/driver:types_driver_unproved
 printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unproved
 ```
 
-- **Input:** `normal p`, `idem p`, `sub p` or `flags p`, a program as its bytes in hex. Each byte is:
+- **Input:** `normal p`, `idem p`, `sub p`, `flags p` or `layout p`, a program as its bytes in hex. Each byte is:
   - a leaf, 0 to 14: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
     `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`;
   - 64: `Type{t}` of the top `t` (#562). As in Julia, `Type{Type{Union{}}}` is built as
@@ -22,7 +22,7 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unprove
   - `48 + n` (n up to 3): the tuple of the top `n` and a `Vararg` of the one above them.
 
   An operation without enough operands is skipped.
-- **Output:** for `flags`, the top type's `isconcretetype`, `isdispatchtuple` and `isbitstype` as three
+- **Output:** for `layout`, the top type's `SIZE ALIGN POINTERS OFFSET,…`, or `none`. For `flags`, the top type's `isconcretetype`, `isdispatchtuple` and `isbitstype` as three
   digits (`1` for true). For `sub`, `true` or `false` for whether the type below the top is `<:` the top
   (`is_subtype`), `short` for fewer than two types. For `idem`, `same` if normalizing the top union's components again gives it back, else `differs`. For `normal`, the top type as Julia prints it, in hex; `error` where Julia throws ("Tuple field type
   cannot be Union{}"); `empty` for no type.

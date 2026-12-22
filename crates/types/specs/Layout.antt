@@ -1,0 +1,72 @@
+-- Layouts (#601): what Julia 1.14's `jl_compute_field_offsets` gives Stage A's concrete types, which
+-- M8's collector will need. A bits declaration is its own size, aligned to it (1 for size 0). A
+-- tuple's fields go in order, each at the running end rounded up to its alignment: an element that
+-- is a bits declaration or a tuple inline, with its own layout; any other concrete element (a kind) a
+-- pointer, 8 bytes aligned to 8. The tuple is aligned to its widest field, and its size rounded up to
+-- that; its pointers are its pointer fields and theirs inside its inline ones. A layout past `cap`
+-- bytes, or with `cap` pointers or more, is none, as is a type with none (one not concrete, or a kind).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs.Order use decl_isbits
+from Rattle.types.specs.Flags use isconcretetype
+
+pub record Lay : Type 0 where
+  pub size : ℕ
+  pub align : ℕ
+  pub ptrs : ℕ
+  pub offs : List ℕ
+
+-- The largest layout this models.
+abbrev pub cap : ℕ
+cap = 2 ^ 60
+
+abbrev pub align_up : ℕ → ℕ → ℕ
+align_up x a = (x + a - 1) / a * a
+
+abbrev pub bigger : ℕ → ℕ → ℕ
+bigger a b = cond (ltb a b) b a
+
+-- A pointer field.
+abbrev pub ptr_field : Lay
+ptr_field = record { size = 8; align = 8; ptrs = 1; offs = [] }
+
+-- A field for element `x`: inline when it has a layout, a pointer when it is concrete without one.
+abbrev pub field : (ℕ → Option Lay) → List Node → List Decl → ℕ → Option Lay
+field l store ds x = cond (isconcretetype store ds x) (elim (l x) [ | some y ↦ some y | none ↦ some ptr_field ]) none
+
+-- The fields from `off`, with the alignment, pointers and offsets so far.
+abbrev pub place : (ℕ → Option Lay) → List Node → List Decl → ℕ → ℕ → ℕ → List ℕ → List ℕ → Option Lay
+place l store ds off al np os [] =
+    cond (ltb (align_up off al) cap) (some (record { size = align_up off al; align = al; ptrs = np; offs = os })) none
+place l store ds off al np os (x ∷ xs) = elim (field l store ds x) [
+  | some f ↦ cond (ltb (align_up off (Lay.align f) + Lay.size f) cap && ltb (np + Lay.ptrs f) cap)
+      (place l store ds (align_up off (Lay.align f) + Lay.size f) (bigger al (Lay.align f)) (np + Lay.ptrs f) (os ++ (align_up off (Lay.align f) ∷ [])) xs)
+      none
+  | none ↦ none
+]
+
+-- A node's layout, given its parts' (`l`).
+abbrev pub layout_node : (ℕ → Option Lay) → List Node → List Decl → Node → Option Lay
+layout_node l store ds (Nominal d) = cond (decl_isbits ds d) (elim (get_elem? ds d) [
+  | some x ↦ some (record { size = Decl.size x; align = cond (eqb (Decl.size x) 0) 1 (Decl.size x); ptrs = 0; offs = [] })
+  | none ↦ none
+]) none
+layout_node l store ds (Tuple xs) = place l store ds 0 1 0 [] xs
+layout_node l store ds Any = none
+layout_node l store ds Bottom = none
+layout_node l store ds (Union xs) = none
+layout_node l store ds (Vararg xs r) = none
+layout_node l store ds (TypeOf t) = none
+
+abbrev pub layout : ℕ → List Node → List Decl → ℕ → Option Lay
+layout zero store ds h = none
+layout (suc f) store ds h = elim (get_elem? store h) [ | some n ↦ layout_node (λ k. layout f store ds k) store ds n | none ↦ none ]
+
+-- Type `h`'s layout, in as many steps as the store has nodes.
+abbrev pub layout_of : List Node → List Decl → ℕ → Option Lay
+layout_of store ds h = layout (length store) store ds h
