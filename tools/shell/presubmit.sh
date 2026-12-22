@@ -231,6 +231,13 @@ else
   echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
 fi
 
+step "jtree's printer: what it prints, JuliaSyntax reads back as the tree printed (#748)"
+if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+  python3 tools/python/jtree_check.py --count 5000 --seed 1 || fail "jtree's printer writes source Julia reads as another tree"
+else
+  echo "warning: skipped, since julia $reference_julia isn't on the path" >&2
+fi
+
 step "The conformance expectations are what Julia $reference_julia gives"
 if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
   tests/conformance/regenerate.sh
