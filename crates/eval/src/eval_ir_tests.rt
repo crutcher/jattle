@@ -151,14 +151,17 @@ fn reads_globals_and_base_names() -> u8
     let (run_ty, _) = run_ir(1000, &code(ty, &[]));
     expect_that!(&mut r, run_ty, eq(returned(Value::Type(types::builtins::INT64, bytes(b"Int64")))));
     // A name Base or Core exports that Jattle doesn't model is refused, not undefined (#513): `pi`, `π`;
-    // the first and last in the table's byte order too.
-    for name in [b"pi".as_slice(), "π".as_bytes(), b"!", "⊽".as_bytes()] {
+    // the last in the table's byte order too.
+    for name in [b"pi".as_slice(), "π".as_bytes(), "⊽".as_bytes()] {
         let mut u = Vec::new();
         u.push(Stmt::Atom(Operand::Global(Module::Main, bytes(name))));
         u.push(Stmt::Ret(Operand::Ssa(1)));
         let (run3, _) = run_ir(1000, &code(u, &[]));
         expect_that!(&mut r, run3, eq(threw(Exception::Unsupported)));
     }
+    // The first, `!`, is an operation's function (#667).
+    let at = types::builtins::COUNT as u32;
+    expect_that!(&mut r, reads_operand(Operand::Global(Module::Main, bytes(b"!"))), eq(returned(Value::Function(at + 22, bytes(b"!")))));
     r.finish()
 }
 
@@ -239,10 +242,10 @@ fn defines_a_function() -> u8
     s.push(Stmt::Atom(Operand::Global(Module::Main, bytes(b"f"))));
     s.push(Stmt::Ret(Operand::Ssa(5)));
     let (run, p) = run_ir(1000, &code(s, &[]));
-    // `typeof(f)` is the first declaration after the builtins.
-    let first = types::builtins::COUNT as u32;
+    // `typeof(f)` is the first declaration after the builtins and the operations' functions (#667).
+    let first = (types::builtins::COUNT as u64 + crate::builtins::OPS) as u32;
     expect_that!(&mut r, run, eq(returned(Value::Function(first, bytes(b"f")))));
-    expect_that!(&mut r, p.defs.decls.len(), eq(types::builtins::COUNT + 1));
+    expect_that!(&mut r, p.defs.decls.len(), eq(first as usize + 1));
     expect_that!(&mut r, p.defs.table.len(), eq(1));
     expect_that!(&mut r, p.defs.world, eq(3));
     // Declaring it again changes nothing.
@@ -251,7 +254,7 @@ fn defines_a_function() -> u8
     again.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
     let (run2, p2) = run_ir(1000, &code(again, &[]));
     expect_that!(&mut r, run2, eq(returned(Value::Nothing)));
-    expect_that!(&mut r, p2.defs.decls.len(), eq(types::builtins::COUNT + 1));
+    expect_that!(&mut r, p2.defs.decls.len(), eq(first as usize + 1));
     expect_that!(&mut r, p2.defs.world, eq(3));
     r.finish()
 }
@@ -570,5 +573,42 @@ fn applies_type() -> u8
     t.push(Stmt::Ret(Operand::Ssa(1)));
     let (run4, _) = run_ir(1000, &code(t, &[]));
     expect_that!(&mut r, run4, eq(returned(Value::Type(types::builtins::ANYTYPE, bytes(b"Type")))));
+    r.finish()
+}
+
+/// A run that returns what `x` reads.
+#[partial]
+fn reads_operand(x: Operand) -> Run {
+    let mut s = Vec::new();
+    s.push(Stmt::Ret(x));
+    let (run, _) = run_ir(1000, &code(s, &[]));
+    run
+}
+
+#[test]
+#[partial]
+fn builtins_are_function_values() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    // Each operation's function, by any of its names, prints as Julia's (#667): `÷` is `div`.
+    let at = types::builtins::COUNT as u32;
+    expect_that!(&mut r, reads_operand(base(b"+")), eq(returned(Value::Function(at, bytes(b"+")))));
+    expect_that!(&mut r, reads_operand(Operand::Global(Module::Main, bytes(b"+"))), eq(returned(Value::Function(at, bytes(b"+")))));
+    expect_that!(&mut r, reads_operand(base(b"\xc3\xb7")), eq(returned(Value::Function(at + 3, bytes(b"div")))));
+    expect_that!(&mut r, reads_operand(base(b"div")), eq(returned(Value::Function(at + 3, bytes(b"div")))));
+    expect_that!(&mut r, reads_operand(base(b"firstindex")), eq(returned(Value::Function(at + 40, bytes(b"firstindex")))));
+    // The conversions are types; `:` and `indexed_iterate` aren't function values here.
+    expect_that!(&mut r, reads_operand(base(b":")), eq(threw(Exception::Unsupported)));
+    expect_that!(&mut r, reads_operand(base(b"indexed_iterate")), eq(threw(Exception::Unsupported)));
+    // Their declarations: `typeof(+)` under `Function`, `typeof(===)` under `Core.Builtin`.
+    let p = crate::process::start();
+    let plus = &p.defs.decls[types::builtins::COUNT];
+    expect_that!(&mut r, plus.name.clone(), eq(bytes(b"typeof(+)")));
+    expect_that!(&mut r, plus.sup, eq(types::builtins::FUNCTION));
+    let egal = &p.defs.decls[types::builtins::COUNT + 20];
+    expect_that!(&mut r, egal.name.clone(), eq(bytes(b"typeof(===)")));
+    expect_that!(&mut r, egal.sup, eq(types::builtins::BUILTIN));
     r.finish()
 }
