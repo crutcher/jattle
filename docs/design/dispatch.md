@@ -333,7 +333,8 @@ M7's model:
   runs a host operation, or the method's `CodeInfo` in a new frame, with fuel and a depth limit that
   gives `StackOverflowError`. As built (#654): the bodies are the program's (`run_program`), not the
   process's, so a method's entry names one by index; the callee shares the caller's process and
-  world; the depth is 1000, what the native stack allows with margin (#663); and each call runs with
+  world; the depth is 100,000, which the binary's 1 GiB session stack allows with margin (#663; Julia 1.14's
+  compiled code goes past 500,000); and each call runs with
   the fuel its caller has left (#664).
 - **`MethodError` messages** follow the formats above, with Jattle's locations. Ambiguity is
   decided when the error is printed, as in 1.14. The candidate list, with its scores and
