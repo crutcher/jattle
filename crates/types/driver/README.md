@@ -30,6 +30,6 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unprove
 ## How it is checked
 
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
-  `union_of`, `tuple_of`, `show_type`, `is_subtype`, the flags and `isbits`, each proved to its spec.
+  `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), the flags and `isbits`, each proved to its spec.
 - **Against Julia:** `tools/difftest.py types` compares every answer with Julia's. A driver that
   mapped `Real` to `Integer` made 181 of 1,000 cases differ.
