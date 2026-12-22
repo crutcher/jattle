@@ -36,3 +36,5 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.union_of-sorted` | flattening, dropping subsumed components and sorting keep the arguments' values | proved: `sorted-mem` | `types.member-ext`, `types.is_sub-sound` |
 | `types.union_of-members` | `union_of` keeps exactly the arguments' values: a valid value is in the union it gives if and only if it is in one of the arguments (a well-formed store, the arguments in it, declarations after their supertypes) | proved: `union_of-members` | `types.union_of-sorted`, `types.member-ext` |
 | `types.union_of-idem` | normalizing a normal union's components again gives it back | checked: `difftest types idem` (30,000 generated unions; its proof is #588) | `types.union_of` |
+| `types.kinds` | `kinds::kinds` is `specs/Kinds.antt`'s `kinds` | proved: `kinds` | |
+| `types.kinds-julia` | `kinds` is Julia 1.14's `typeeq_kind_mask` on Stage A's types | checked: `kinds_as_julia` | `types.kinds` |
