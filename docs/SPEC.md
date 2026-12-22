@@ -182,13 +182,16 @@ Rational Reconstruction* (OOPSLA 2018).
 [`design/world-age.md`](design/world-age.md) records how Julia 1.14 decides which methods and bindings a
 call can see (world age), and M7's model of it (#351).
 
-The spec says which method a call selects: the applicable method that is more specific than every
-other applicable one.
+[`design/dispatch.md`](design/dispatch.md) records how it orders methods by specificity and picks
+one, and M7's model of it (#637).
 
-- If `dispatch` returns a method, that method is applicable to the argument types, and no other
-  applicable method is strictly more specific.
-- If it reports no method, none is applicable. If it reports an ambiguity, at least two applicable
-  methods are each not less specific than every other.
+The spec says which method a call selects: the applicable method that is more specific than every
+other applicable one. Julia's specificity isn't transitive, so the claims don't assume that it is.
+
+- If `dispatch` returns a method, that method is applicable to the argument types, and is more
+  specific than every other applicable method.
+- If it reports no method, none is applicable. If it reports an ambiguity, some method is
+  applicable, and none of them is more specific than every other.
 - A method cache, when added, returns what the uncached search returns.
 
 ### Heap and garbage collection
