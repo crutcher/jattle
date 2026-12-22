@@ -18,7 +18,8 @@ use lower::run::{run_program_at, Ended};
 pub use lower::scopes::Error as ScopeError;
 use syntax::classes::is_error;
 use syntax::parser::same_head;
-use syntax::stream::Diagnostic;
+use syntax::stream::{is_trivia, Diagnostic};
+use lexer::token::Kind;
 use syntax::tree::{Head, Node};
 use syntax::validate::parse_validated;
 
@@ -503,26 +504,184 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
     }
 }
 
-/// Where a syntax error is (`specs.err_byte`, #533): the least first byte of an error node, the one
-/// Julia's hook lifts.
+/// Whether the `Syntax` tree keeps a child (`specs.kept`): not trivia, unless it is an error.
+fn kept(n: Node) -> bool
+    ensures { result ≡ specs.kept n }
+{
+    !is_trivia(n) | error_head(n.head)
+}
+
+/// The kept trees just before `j0`, down to `lo`, the latest first (`specs.kids`, #569), in at most
+/// `fuel + 1` steps.
+fn kids(nodes: &[Node], lo: usize, j0: usize, fuel: usize) -> Vec<usize>
+    ensures { result ≡ specs.kids (fuel + 1) nodes.now lo j0 }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut j = j0;
+    let mut c = fuel;
+    'walk: loop {
+        if j <= lo {
+            break 'walk;
+        }
+        let k = j - 1;
+        if k >= nodes.len() {
+            break 'walk;
+        }
+        let n = nodes[k];
+        if kept(n) {
+            out.push(k);
+        }
+        j = k.saturating_sub(n.descendants);
+        if c == 0 {
+            break 'walk;
+        }
+        c -= 1;
+    }
+    out
+}
+
+/// Whether node `k` has head `h` (`specs.head_at`).
+fn head_at(nodes: &[Node], k: usize, h: Head) -> bool
+    ensures { result ≡ specs.head_at nodes.now k h }
+{
+    if k < nodes.len() {
+        same_head(nodes[k].head, h)
+    } else {
+        false
+    }
+}
+
+/// Where trailing `parameters` go (`specs.params_pos`): 2, 1, or 0 for nowhere.
+fn params_pos(h: Head) -> usize
+    ensures { result ≡ specs.params_pos h }
+{
+    if same_head(h, Head::Call) | same_head(h, Head::Dotcall) | same_head(h, Head::Macrocall) | same_head(h, Head::Ref)
+        | same_head(h, Head::Curly)
+    {
+        2
+    } else if same_head(h, Head::Tuple) | same_head(h, Head::Vect) | same_head(h, Head::Braces) {
+        1
+    } else {
+        0
+    }
+}
+
+/// 1 if a call's latest kept child is a `do`, set aside (`specs.do_skip`).
+fn do_skip(nodes: &[Node], h: Head, rs: &Vec<usize>) -> usize
+    ensures { result ≡ specs.do_skip nodes.now h rs.now }
+    ensures fits { result ≤ length rs.now }
+{
+    if rs.len() == 0 {
+        return 0;
+    }
+    if (same_head(h, Head::Call) | same_head(h, Head::Dotcall) | same_head(h, Head::Macrocall))
+        & head_at(nodes, rs[0], Head::Token(Kind::KwDo))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// How many children from `s` on, the latest first, are `parameters` (`specs.trailing`).
+fn trailing(nodes: &[Node], rs: &Vec<usize>, s: usize) -> usize
+    requires { s ≤ length rs.now }
+    ensures { result ≡ specs.trailing nodes.now (drop s rs.now) }
+    ensures fits { s + result ≤ length rs.now }
+{
+    let mut t: usize = 0;
+    while s + t < rs.len() && head_at(nodes, rs[s + t], Head::Parameters) {
+        t += 1;
+    }
+    t
+}
+
+/// `k` of `rs`'s elements from `a` up (`specs.up`), onto `out`.
+fn push_up(out: &mut Vec<usize>, rs: &Vec<usize>, a: usize, k: usize)
+    requires { a + k ≤ length rs.now }
+    ensures { out.new ≡ out.old ++ specs.up rs.now a k }
+{
+    let mut j: usize = 0;
+    while j < k {
+        out.push(rs[a + j]);
+        j += 1;
+    }
+}
+
+/// `k` of `rs`'s elements from `b - 1` down (`specs.down`), onto `out`.
+fn push_down(out: &mut Vec<usize>, rs: &Vec<usize>, b: usize, k: usize)
+    requires { k ≤ b }
+    requires { b ≤ length rs.now }
+    ensures { out.new ≡ out.old ++ specs.down rs.now b k }
+{
+    let mut j: usize = 0;
+    while j < k {
+        out.push(rs[b - (j + 1)]);
+        j += 1;
+    }
+}
+
+/// The order in which the `Syntax` tree has a node's kept children (`specs.order`): a call's trailing
+/// `parameters` moved to second place, a tuple's to the front, as `_reorder_parameters!` moves them.
+fn order(nodes: &[Node], h: Head, rs: &Vec<usize>) -> Vec<usize>
+    ensures { result ≡ specs.order nodes.now h rs.now }
+{
+    let n = rs.len();
+    let s = do_skip(nodes, h, rs);
+    let t = trailing(nodes, rs, s);
+    let pos = params_pos(h);
+    let mut out: Vec<usize> = Vec::new();
+    if 0 < t && pos < n - s && pos == 2 {
+        let t2 = if t < n - s { t } else { n - s - 1 };
+        push_down(&mut out, rs, n, 1);
+        push_up(&mut out, rs, s, t2);
+        push_down(&mut out, rs, n - 1, n - 1 - s - t2);
+        push_down(&mut out, rs, s, s);
+    } else if 0 < t && pos < n - s && pos == 1 {
+        push_up(&mut out, rs, s, t);
+        push_down(&mut out, rs, n, n - s - t);
+        push_down(&mut out, rs, s, s);
+    } else {
+        push_down(&mut out, rs, n, n);
+    }
+    out
+}
+
+/// The first byte of the first error node in the `Syntax` tree's pre-order, in the subtree at `i`
+/// (`specs.first_err`, #569), `f` levels deep at most.
+fn first_err(f: usize, nodes: &[Node], i: usize) -> Option<usize>
+    requires { v.leaf_span nodes.now < 2 ^ 60 }
+    ensures { result ≡ specs.first_err f nodes.now i }
+    ensures bound { elim result [ | None ↦ ⊤ | Some b ↦ b ≤ v.leaf_span nodes.now ] }
+{
+    if f == 0 || i >= nodes.len() {
+        return None;
+    }
+    let n = nodes[i];
+    if error_head(n.head) {
+        return Some(lines::first_byte(nodes, i));
+    }
+    let rs = kids(nodes, i.saturating_sub(n.descendants), i, n.descendants);
+    let ks = order(nodes, n.head, &rs);
+    let mut j: usize = 0;
+    while j < ks.len() {
+        let r = first_err(f - 1, nodes, ks[j]);
+        if r.is_some() {
+            return r;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Where a syntax error is (`specs.err_byte`, #533, #569): the first byte of the error node Julia's
+/// hook lifts, the first in the `Syntax` tree's pre-order, from the file node down.
 pub fn err_byte(nodes: &[Node]) -> Option<usize>
     requires { v.leaf_span nodes.now < 2 ^ 60 }
     ensures { result ≡ specs.err_byte nodes.now }
     ensures bound { elim result [ | None ↦ ⊤ | Some b ↦ b ≤ v.leaf_span nodes.now ] }
 {
-    let mut acc: Option<usize> = None;
-    let mut i: usize = 0;
-    while i < nodes.len() {
-        if error_head(nodes[i].head) {
-            let b = lines::first_byte(nodes, i);
-            acc = match acc {
-                None => Some(b),
-                Some(a) => Some(if a <= b { a } else { b }),
-            };
-        }
-        i += 1;
-    }
-    acc
+    first_err(nodes.len(), nodes, nodes.len().saturating_sub(1))
 }
 
 /// A syntax error's line, as `julia FILE` reports a `ParseError` (`specs.err_line`): the lifted error
