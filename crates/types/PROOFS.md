@@ -68,7 +68,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.specific-irrefl` | `more_specific a a` is false, for `a` in a well-formed, declared store | proved: `more_specific-irrefl` | `types.teq-equiv` |
 | `types.specific-asym` | `more_specific a b` gives not `more_specific b a` | open: #646 | |
 | `types.specific-strict` | for a tuple `a` with values, `is_sub a b` and not `is_sub b a` give `more_specific a b` | open: #646 | |
-| `types.typeof` | `type_of::typeof_value` is `specs/Typeof.antt`'s `typeof_v`: `Int64`, `Float64`, `Bool`, `Nothing`, `UnitRange{Int64}`, and a tuple of its elements' types, interned bottom-up | proved: `typeof_value` | `types.intern` |
+| `types.typeof` | `type_of::typeof_value` is `specs/Typeof.antt`'s `typeof_v`: `Int64`, `Float64`, `Bool`, `Nothing`, `UnitRange{Int64}`, a function's own declaration (#653), and a tuple of its elements' types, interned bottom-up | proved: `typeof_value` | `types.intern` |
 | `types.typeof-julia` | `typeof_value`'s type prints as Julia 1.14's `typeof` | checked: `types_of_values`, and `difftest types` op `typeof` | `types.typeof`, `types.show_type` |
 | `types.typeof-member` | a value is a member of its `typeof_value` (`specs/Sets.antt`) | open: #658 | |
 | `types.declare_function` | `type_of::declare_function` adds `specs/Typeof.antt`'s `function_decl`: `typeof(f)`, a singleton under `Function`, or `Core.Builtin` | proved: `declare_function` | |
