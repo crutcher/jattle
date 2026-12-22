@@ -106,10 +106,11 @@ def theorem_exists(crate, name):
     """Whether `name` is a function with an `ensures` in the crate's code, or a public theorem in its
     AnTT files."""
     last = name.split("::")[-1]
-    # A function with clauses has its body's `{` on a line of its own, and its clauses hold braces of
-    # their own; the signature is what comes before, cut at the next `fn`, so that a function with no
+    # A function with clauses has its body's `{` on a line of its own (indented, for a method), and its
+    # clauses hold braces of
+    # their own. The signature is what comes before, cut at the next `fn`, so that a function with no
     # clauses can't borrow the next one's.
-    fn = re.compile(r"\bfn " + re.escape(last) + r"\b(.*?)\n\{", re.S)
+    fn = re.compile(r"\bfn " + re.escape(last) + r"\b(.*?)\n[ \t]*\{[ \t]*\n", re.S)
     for p in crate_files(crate, {".rt"}):
         for m in fn.finditer(p.read_text(errors="replace")):
             signature = re.split(r"\bfn ", m.group(1), maxsplit=1)[0]

@@ -4,7 +4,8 @@
     tools/crate_docs.py           each crate, its kind, and what its README lacks; exits 1 if any lacks one
 
 What is checked is what can be read off the README: that it exists, its title names the crate, and
-it has the sections that the crate's kind requires. Whether they say anything true is review's job.
+it has the sections that the crate's kind requires; and that a top-level library crate has a proof
+ledger, `PROOFS.md` (#369), which `tools/proof_ledger.py` checks. Whether they say anything true is review's job.
 """
 
 import re
@@ -48,6 +49,8 @@ def problems(package, target):
     for pattern in REQUIRED[kind_of(package, target)]:
         if not re.search(pattern, text, re.M):
             found.append(f"no {LABELS[pattern]}")
+    if kind_of(package, target) == "library" and len(package.parts) == 2 and not (ROOT / package / "PROOFS.md").exists():
+        found.append("no PROOFS.md (the crate's proof ledger, #369)")
     if target.endswith("_unproved") and "unproved" not in text.split("\n## ", 1)[0].lower():
         found.append("an _unproved crate's summary doesn't say why it is unproved")
     return found

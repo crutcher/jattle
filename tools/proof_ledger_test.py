@@ -20,7 +20,7 @@ class LedgerTest(unittest.TestCase):
         (self.root / "tests").mkdir()
         (self.root / "docs").mkdir()
         (self.root / "crates/a/src/lib.rt").write_text(
-            "pub fn f(x: u32) -> u32\n    ensures { result ≡ specs.f x }\n{ x }\n"
+            "pub fn f(x: u32) -> u32\n    ensures { result ≡ specs.f x }\n{\n    x\n}\n"
             "fn g(x: u32) -> u32 { x }\n#[test]\nfn checks_f() {}\n")
         (self.root / "crates/a/specs/Lib.antt").write_text("pub f-thm : ⊤\nabbrev pub other : ⊤\n")
         (self.root / "tools/difftest.py").write_text('CRATES = {\n    "a": {\n        "ops": {\n            "add": ["int"],\n        },\n    },\n}\n')
@@ -103,10 +103,12 @@ class LedgerTest(unittest.TestCase):
         (self.root / "crates/a/src/more.rt").write_text(
             "pub fn h(x: u32) -> u32\n    requires { x < 2 ^ 8 }\n    ensures {\n        result ≡ x\n    }\n{\n    x\n}\n"
             "fn bare(x: u32) -> u32 { x }\n"
-            "fn next(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n")
+            "fn next(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n"
+            "impl A {\n    pub fn method(&self) -> u32\n        ensures { result ≡ 1 }\n    {\n        1\n    }\n}\n")
         self.ledger([
             "| `a.h` | a requires before the ensures | proved: `h` | |",
             "| `a.bare` | no clauses, before one that has them | proved: `bare` | |",
+            "| `a.method` | an indented method | proved: `method` | |",
         ])
         _, errors = self.load()
         self.assertEqual(len(errors), 1, errors)
