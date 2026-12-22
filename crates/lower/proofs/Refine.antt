@@ -10,7 +10,7 @@ from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from std.List use append_assoc, append-nil
 from Rattle.ir.specs.Linear use LOperand, LStmt
-from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
+from Rattle.base.specs use Value, Outcome, ok, thrown, nothing, Exception, unsupported
 from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base, slot, core, Module
 from Rattle.eval.specs.EvalIr use callee_m, is_kwcall, is_apply_type, base_callee, read_global, fn_of
 from Rattle.eval.specs.Monad use pure
@@ -813,15 +813,18 @@ vcall-sim n f c rc md fname args cl each b =
 
 -- ---- Calls of Main's globals (#656)
 
+-- Where a call of the builtin named `n` on `vs` leaves the walk, at statement `count xs + 1`.
+abbrev pub called : List Item → Machine → List ℕ → List Value → Walked
+called xs m n vs = elim (bt.call_full n vs) [
+  | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (printed (bt.printed n vs) (Machine.process m)) m))
+  | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed n vs) (Machine.process m)) m)
+]
+
 -- Such a callee, when Main doesn't bind its name or imports it, is the builtin's call.
 pub call-walks-main : (lin : Linear) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
     → base_callee (find f (Process.globals (Machine.process m))) ≡ true
     → Linear.items lin ≡ xs ++ (item t (l_call (l_global main f ∷ ops)) ∷ ys) → AllStable lin ops vs i m
-    → walk (renumber lin) 1 (count xs + 1) m
-      ≡ elim (bt.call_full f vs) [
-          | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (printed (bt.printed f vs) (Machine.process m)) m))
-          | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed f vs) (Machine.process m)) m)
-        ]
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m f vs
 call-walks-main lin xs ys t f ops vs i m bc is st =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (global main f ∷ operands (tables lin).0 ops)) =
     grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global main f ∷ ops))) in
@@ -835,21 +838,74 @@ call-walks-main lin xs ys t f ops vs i m bc is st =
     | thrown y ↦ λ e. grind (found, args, e, bc)
   ] refl
 
--- Else, with no method bodies, the binding is read and not called: the read's exception, or `unsupported`.
+-- Else, a binding that holds a builtin's function is that builtin's call, by its name (#667).
+pub call-walks-value : (lin : Linear) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine) (v : Value)
+    → base_callee (find f (Process.globals (Machine.process m))) ≡ false
+    → read_global f (Machine.process m) ≡ ok v → eqb (bt.value_op v) 0 ≡ false
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global main f ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m (bt.canon (bt.value_op v)) vs
+call-walks-value lin xs ys t f ops vs i m v bc rg z is st =
+  let n = bt.canon (bt.value_op v) in
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (global main f ∷ operands (tables lin).0 ops)) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global main f ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  elim (bt.call_full n vs) as (λ o. bt.call_full n vs ≡ o → walk (renumber lin) 1 (count xs + 1) m
+      ≡ elim o [
+          | ok w ↦ at (count xs + 2) (put_value (count xs + 1) w (with_process (printed (bt.printed n vs) (Machine.process m)) m))
+          | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed n vs) (Machine.process m)) m)
+        ]) [
+    | ok w ↦ λ e. grind (found, args, e, bc, rg, z)
+    | thrown y ↦ λ e. grind (found, args, e, bc, rg, z)
+  ] refl
+
+-- What a binding's read throws when it isn't called: its own exception, or `unsupported` for a value.
+abbrev pub not_called : Outcome → Exception
+not_called (ok v) = unsupported
+not_called (thrown y) = y
+
+-- Else, with no method bodies, a binding that holds no builtin's function is read and not called: the
+-- read's exception, or `unsupported`.
 pub call-walks-other : (lin : Linear) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (m : Machine)
     → base_callee (find f (Process.globals (Machine.process m))) ≡ false
+    → ((v : Value) → read_global f (Machine.process m) ≡ ok v → eqb (bt.value_op v) 0 ≡ true)
     → Linear.items lin ≡ xs ++ (item t (l_call (l_global main f ∷ ops)) ∷ ys)
-    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (rv.not_called (read_global f (Machine.process m))))) m
-call-walks-other lin xs ys t f ops m bc is =
+    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (not_called (read_global f (Machine.process m))))) m
+call-walks-other lin xs ys t f ops m bc nv is =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (global main f ∷ operands (tables lin).0 ops)) =
     grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global main f ∷ ops))) in
   elim (read_global f (Machine.process m)) as (λ o. read_global f (Machine.process m) ≡ o
-      → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (rv.not_called o))) m) [
-    | ok v ↦ λ e. elim (fn_of v) as (λ q. fn_of v ≡ q → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (rv.not_called (ok v)))) m) [
-        | some d ↦ λ fv. grind (found, e, bc, fv)
-        | none ↦ λ fv. grind (found, e, bc, fv)
-      ] refl
+      → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (not_called o))) m) [
+    | ok v ↦ λ e.
+        let z = nv v e in
+        elim (fn_of v) as (λ q. fn_of v ≡ q → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (not_called (ok v)))) m) [
+          | some d ↦ λ fv. grind (found, e, bc, fv, z)
+          | none ↦ λ fv. grind (found, e, bc, fv, z)
+        ] refl
     | thrown y ↦ λ e. grind (found, e, bc)
+  ] refl
+
+-- A builtin's call by its name `n`, walked to `called`: `invoke_r`'s flow and state.
+pub invoke-sim : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (fname n : List ℕ) (ops : List LOperand) (vs : List Value)
+    (m : Machine) (s : rv.RState)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global main fname ∷ ops)) ∷ ys) → ordered lin ≡ true
+    → Agree m s → count xs < length (Frame.values (Machine.frame m))
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m n vs
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r n vs s).0 (rv.invoke_r n vs s).1
+invoke-sim lin lp xs ys t fname n ops vs m s is h agree room cw =
+  let callst = l_call (l_global main fname ∷ ops) in
+  let mp = with_process (printed (bt.printed n vs) (Machine.process m)) m in
+  elim (bt.call_full n vs) as (λ o. bt.call_full n vs ≡ o
+      → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process (printed (bt.printed n vs) (rv.RState.process s)) s)) [
+    | ok v ↦ λ e2.
+        let m2 = put_value (count xs + 1) v mp in
+        let opis = temp-operand lin xs ys t callst is h in
+        let reads = temp-reads lin xs ys t callst mp v is h room in
+        let stable : Stable lin (l_temp t) (count xs + 2 - 1) m2 v = λ m3 kept.
+          let same-entry : get_or (Frame.values (Machine.frame m3)) (count xs + 1 - 1) none
+              ≡ get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none = grind (kept (count xs) (grind)) in
+          grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) m2 m3 same-entry) in
+        (1, m2, grind (cw, e2), stable, grind (agree), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
+    | thrown y ↦ λ e2. (1, mp, grind (cw, e2), grind (agree.0))
   ] refl
 
 -- The call statement of a global of Main on operands that read their values: `main_call_r`'s flow and
@@ -865,31 +921,38 @@ main-step lin lp xs ys t fname ops vs m s is h st agree room =
     | true ↦ λ e.
         let bc : base_callee (find fname (Process.globals (Machine.process m))) ≡ true = grind (e, agree.0) in
         let same-call : rv.main_call_r fname vs s ≡ rv.invoke_r fname vs s = grind (e) in
-        let callst = l_call (l_global main fname ∷ ops) in
-        let mp = with_process (printed (bt.printed fname vs) (Machine.process m)) m in
         let cw = call-walks-main lin xs ys t fname ops vs (count xs + 1 - 1) m bc is st in
         subst (λ r. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m r.0 r.1) (sym same-call)
-          (elim (bt.call_full fname vs) as (λ o. bt.call_full fname vs ≡ o
-              → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process (printed (bt.printed fname vs) (rv.RState.process s)) s)) [
-            | ok v ↦ λ e2.
-                let m2 = put_value (count xs + 1) v mp in
-                let opis = temp-operand lin xs ys t callst is h in
-                let reads = temp-reads lin xs ys t callst mp v is h room in
-                let stable : Stable lin (l_temp t) (count xs + 2 - 1) m2 v = λ m3 kept.
-                  let same-entry : get_or (Frame.values (Machine.frame m3)) (count xs + 1 - 1) none
-                      ≡ get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none = grind (kept (count xs) (grind)) in
-                  grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) m2 m3 same-entry) in
-                (1, m2, grind (cw, e2), stable, grind (agree), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
-            | thrown y ↦ λ e2. (1, mp, grind (cw, e2), grind (agree.0))
-          ] refl)
+          (invoke-sim lin lp xs ys t fname fname ops vs m s is h agree room cw)
     | false ↦ λ e.
         let bc : base_callee (find fname (Process.globals (Machine.process m))) ≡ false = grind (e, agree.0) in
-        let cw = call-walks-other lin xs ys t fname ops m bc is in
-        let err = rv.not_called (read_global fname (rv.RState.process s)) in
-        let same-call : rv.main_call_r fname vs s ≡ (rv.threw err, s) = grind (e) in
-        let out : Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw err) s =
-          (1, m, grind (cw, agree.0), agree.0) in
-        subst (λ r. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m r.0 r.1) (sym same-call) out
+        let same-read : read_global fname (rv.RState.process s) ≡ read_global fname (Machine.process m) = grind (agree.0) in
+        let same-call : rv.main_call_r fname vs s ≡ rv.value_call_r (read_global fname (Machine.process m)) vs s = grind (e, same-read) in
+        let goal : rv.Flow × rv.RState → Type 0 = λ r. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m r.0 r.1 in
+        subst goal (sym same-call)
+          (elim (read_global fname (Machine.process m)) as (λ o. read_global fname (Machine.process m) ≡ o
+              → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.value_call_r o vs s).0 (rv.value_call_r o vs s).1) [
+            | ok v ↦ λ rg. elim (eqb (bt.value_op v) 0) as (λ q. eqb (bt.value_op v) 0 ≡ q
+                  → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.value_call_r (ok v) vs s).0 (rv.value_call_r (ok v) vs s).1) [
+                | true ↦ λ z.
+                    let nv : (w : Value) → read_global fname (Machine.process m) ≡ ok w → eqb (bt.value_op w) 0 ≡ true =
+                      λ w rw. grind (rg, rw, z) in
+                    let cw = call-walks-other lin xs ys t fname ops m bc nv is in
+                    let same-u : rv.value_call_r (ok v) vs s ≡ (rv.threw unsupported, s) = grind (z) in
+                    let out : Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw unsupported) s =
+                      (1, m, grind (cw, rg), agree.0) in
+                    subst goal (sym same-u) out
+                | false ↦ λ z.
+                    let cw = call-walks-value lin xs ys t fname ops vs (count xs + 1 - 1) m v bc rg z is st in
+                    let same-v : rv.value_call_r (ok v) vs s ≡ rv.invoke_r (bt.canon (bt.value_op v)) vs s = grind (z) in
+                    subst goal (sym same-v) (invoke-sim lin lp xs ys t fname (bt.canon (bt.value_op v)) ops vs m s is h agree room cw)
+              ] refl
+            | thrown y ↦ λ rg.
+                let nv : (w : Value) → read_global fname (Machine.process m) ≡ ok w → eqb (bt.value_op w) 0 ≡ true =
+                  λ w rw. absurd (cc) in
+                let cw = call-walks-other lin xs ys t fname ops m bc nv is in
+                (1, m, grind (cw, rg, agree.0), agree.0)
+          ] refl)
   ] refl
 
 -- A call of a global of Main (#656): each argument's flow, then `main_call_r`'s.

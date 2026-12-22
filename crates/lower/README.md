@@ -129,9 +129,10 @@ Julia reads `Main.:+` into a statement of its own first and calls it (the builti
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 
 A call of a global of Main (`main_vals`, `main_call_r`, #656) is `eval_ir`'s with no method bodies:
-Base's builtin if Main doesn't bind the name or imports it; else the binding read, and no call of it
-(`not_called`: the read's exception, or `unsupported`). The refinement proves it by `mcall-sim` and
-`main-step` (`call-walks-main`, `call-walks-other`).
+Base's builtin if Main doesn't bind the name or imports it; else the binding read (`value_call_r`):
+a builtin's function is that builtin, called by its name (#667), and any other value isn't called (the
+read's exception, or `unsupported`). The refinement proves it by `mcall-sim` and `main-step`
+(`call-walks-main`, `call-walks-value`, `call-walks-other`, and `invoke-sim` for a call by name).
 
 `reval` runs resolved code (`Res`) as a tree: the semantics that `lower`'s code refines, against which #336's
 refinement theorem is proved one pass at a time. Linearizing is proved against `reval`, and the front
