@@ -7,13 +7,13 @@
 -- What it covers is what M5's lowering makes: calls of Base's builtins by name (`Builtins.antt`, as
 -- the tree evaluator calls them), Main's globals, slots, branches, and `print`'s writes as events.
 -- A function as a value, and a callee other than a builtin's name, aren't supported yet.
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
-from native.Bool use eqb
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb
 from native.List use length, get_elem?, get_or, set, replicate
-from std.Bool use Bool, cond, true, false
+from std.Bool use Bool, cond, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, bool, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error
+from Rattle.base.specs use Value, bool, function, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use
@@ -25,6 +25,7 @@ use Rattle.ir.specs as ir
 use Rattle.eval.specs.Process as pr
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Define as d
 
 -- ---- The machine
 
@@ -36,28 +37,34 @@ pub record Frame : Type 0 where
 pub record Machine : Type 0 where
   pub frame : Frame
   pub process : Process
+  -- The world the frame runs in (#654): the newest when it starts, and again after each `latestworld`.
+  pub world : ℕ
 
 -- The frame of a new run: every slot undefined, and no statement run.
 abbrev pub entry : CodeInfo → Process → Machine
 entry ci p =
   record { frame = record { slots = replicate (length (CodeInfo.slotnames ci)) none;
                             values = replicate (length (CodeInfo.code ci)) none };
-           process = p }
+           process = p; world = pr.Defs.world (Process.defs p) }
 
 -- Slot `s` (from 1) set to `x` (none makes it undefined).
 abbrev pub put_slot : ℕ → Option Value → Machine → Machine
 put_slot s x m =
   record { frame = record { slots = set (Frame.slots (Machine.frame m)) (s - 1) x; values = Frame.values (Machine.frame m) };
-           process = Machine.process m }
+           process = Machine.process m; world = Machine.world m }
 
 -- Statement `i`'s value (from 1).
 abbrev pub put_value : ℕ → Value → Machine → Machine
 put_value i v m =
   record { frame = record { slots = Frame.slots (Machine.frame m); values = set (Frame.values (Machine.frame m)) (i - 1) (some v) };
-           process = Machine.process m }
+           process = Machine.process m; world = Machine.world m }
 
 abbrev pub with_process : Process → Machine → Machine
-with_process p m = record { frame = Machine.frame m; process = p }
+with_process p m = record { frame = Machine.frame m; process = p; world = Machine.world m }
+
+-- The frame moved to world `w` (`latestworld`, #654).
+abbrev pub with_world : ℕ → Machine → Machine
+with_world w m = record { frame = Machine.frame m; process = Machine.process m; world = w }
 
 -- ---- Operands
 
@@ -167,6 +174,35 @@ rhs_m ci (rhs_atom x) = read_m ci x
 abbrev pub defined : ℕ → Machine → Bool
 defined s m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) [ | some v ↦ true | none ↦ false ]
 
+-- ---- Definitions (#654)
+
+-- `declare_function f`: a new function, bound as a constant to `f`, in a new world; nothing if `f` is
+-- one already; refused if `f` holds another value (Julia: "cannot define function f; it already has a
+-- value") or is imported.
+abbrev pub declare_m : List ℕ → MS Machine Control
+declare_m f m =
+  let p = Machine.process m in
+  cond (ltb (length (pr.Defs.decls (Process.defs p))) (2 ^ 32) && ltb (suc (pr.Defs.world (Process.defs p))) (2 ^ 64))
+    (elim (d.binding_case (find f (Process.globals p))) [
+      | zero ↦ (done next, with_process (pr.set_defs (d.declare_defs (Process.defs p) f)
+          (set_globals (pr.define_const f (function (length (pr.Defs.decls (Process.defs p))) f) (Process.globals p)) p)) m)
+      | suc k ↦ cond (eqb k 0) (done next, m) (fail unsupported, m)
+    ])
+    (fail unsupported, m)
+
+-- `define_method f ts b`: a method of the function `f`, whose arguments are the named types `ts`.
+abbrev pub define_m : List ℕ → List Operand → ℕ → MS Machine Control
+define_m f ts b m =
+  let p = Machine.process m in
+  elim (d.fn_decl (find f (Process.globals p))) [
+    | some dl ↦ elim (d.arg_types (pr.Defs.decls (Process.defs p)) ts []) [
+        | some nodes ↦ (cond (d.define_defs (Process.defs p) dl nodes b).1 (done next) (fail unsupported),
+            with_process (pr.set_defs (d.define_defs (Process.defs p) dl nodes b).0 p) m)
+        | none ↦ (fail unsupported, m)
+      ]
+    | none ↦ (fail unsupported, m)
+  ]
+
 -- Statement `i`, run.
 abbrev pub step : CodeInfo → ℕ → Stmt → MS Machine Control
 step ci i (call xs) = bind (call_m ci xs) (λ v. stored i v)
@@ -178,10 +214,9 @@ step ci i (ret x) = bind (read_m ci x) (λ v. pure (returned v))
 step ci i unreachable = throw unsupported
 step ci i (newvar s) = λ m. (done next, put_slot s none m)
 step ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
--- Defining functions comes with #654's next layer.
-step ci i (declare_function f) = throw unsupported
-step ci i (define_method f ts b) = throw unsupported
-step ci i latestworld = throw unsupported
+step ci i (declare_function f) = declare_m f
+step ci i (define_method f ts b) = define_m f ts b
+step ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
 
 -- ---- Running
 
