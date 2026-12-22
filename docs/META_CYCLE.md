@@ -83,11 +83,18 @@ old, or there is none, run a pass (below) before picking feature work.
   waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's
   Schedule view draws its arrow in red. Its blocker still goes first.
 - Label it `status:in-progress`.
-- Keep the budget at **60:40 between meta and feature work** (the maintainer, 2026-12-22; it was
-  40:60). Meta is harnesses, fuzzers, matchers, lemma libraries, proof tools, parsimony, proof debt
-  and process; feature is Julia's surface. The ratio is of **time invested**; PR count, lines and
-  issues are proxies for it. While the last audit's time measure is under the target, take a meta item
-  first, and prefer a larger one.
+- Keep the budget at **10:50:40, introspection:meta:feature** (the maintainer, 2026-12-22; it was
+  60:40 and before that 40:60 meta:feature).
+  - **Introspection** is the analysis of the process: what work costs, where time is lost (the spill
+    log), which meta work would pay off, and whether past meta work did pay off.
+  - **Meta** is harnesses, fuzzers, matchers, lemma libraries, proof tools, parsimony, proof debt and
+    process.
+  - **Feature** is Julia's surface.
+
+  The aim is to lower the cost of both meta and feature work, step by step, by addressing the largest
+  cost points. The ratio is of **time invested**; PR count, lines and issues are proxies for it. While
+  the last audit is under target for a class, take that class's item first. Among meta items, prefer
+  the ones introspection ranked highest by cost saved.
 
 **Evidence:** the `status:in-progress` label; the issue's timeline; the schedule project's order.
 
@@ -208,8 +215,9 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; and review `scratch/spill/`: act on each candidate's index fix (PITFALLS, a skill note, `docs/LIBRARIES.md`, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |
+| Cost-point review (introspection): rank the open spill candidates and other measured costs (failed presubmits, slow loops, repeated searches) by the time they cost; propose the meta work that removes the largest; check that past fixes paid off: does a fixed spill's kind recur after its fix's merge (e.g. missing-import errors after #724)? | with each parsimony pass, and when the maintainer asks | inline, or a read-only agent over the session log | #39's "Parsimony pass" comments: the ranked cost points, and the payoff checks |
 | Foundation rescan | when a foundation lands, and at milestone boundaries | a background agent | `backport` issues |
-| Meta:feature audit: classify the merges since the last audit as meta (tools, harnesses, libraries, parsimony, process) or feature, by time (the gap between merges charged to the PR that ends it, plus meta work that ends in no PR: scans, audits, filing, tracker refreshes), with count and lines as proxies, against the 60:40 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
+| Introspection:meta:feature audit: classify the work since the last audit as introspection (spill capture and review, audits, cost-point analysis, payoff checks), meta (tools, harnesses, libraries, parsimony, process) or feature, by time (the gap between merges charged to the PR that ends it, plus meta work that ends in no PR: scans, audits, filing, tracker refreshes), with count and lines as proxies, against the 10:50:40 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
 | Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
 | Presubmit | before each merge | a background job; the tree stays untouched until it ends | the push hook's record; the PR body |
 | The Rattle stream: candidates and refinement, as notes | a candidate when a Rattle gap or bug costs a cycle; refinement between main-line layers | file a jattle issue labelled `upstream-rattle` (a minimal reproduction, the workaround, the Rattle pin), and refine it read-only (Rattle's source, scratch copies of jattle's `.dev` scripts) until the issue says what a PR would change. For now (decided 2026-12-21) nothing edits, forks, builds or bootstraps Rattle: `~/git/rattle` is the pinned toolchain, and the bootstrap is expensive. jattle works around a gap on its own side meanwhile | `upstream-rattle` issues |
