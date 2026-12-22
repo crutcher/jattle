@@ -392,8 +392,12 @@ the program has defined nothing (`bodies` none). The test `runs_definitions` run
   both ops, once it destructured); about 2% warn,
   2% are E1 and 0.6% E2. Warnings are compared sorted: their order is #340's.
 
-  `lower`'s `run` (`m5run`) runs whole programs through `run::run_program` and through Julia's
-  `include_string`, and compares the outcome and every byte printed: several statements, some on
+  `lower`'s `run` (`lowerrun`) runs whole programs through `run::run_program` and through Julia's
+  `include_string`, and compares the outcome and every byte printed. A quarter are programs with
+  definitions (`defrun`, #656): one to three methods, long and short forms, typed and untyped
+  parameters, redefinitions and second methods, `return`, a body's local, each body calling only
+  functions defined before it; then calls of them, printed, some with no method or an ambiguous one.
+  The rest (`m5run`) are several statements, some on
   one line with `;`, of assignments, `+=`, `local` and `global`, `let`, `if`/`elseif`, `while` with a
   counter and `break`/`continue`, `&&`, `||`, comparisons, and calls of `println` and arithmetic.
   Its `print` and `println` take keyword arguments now and then (#379: inline, in parentheses or

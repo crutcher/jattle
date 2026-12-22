@@ -28,7 +28,7 @@ function run(t)
         e isa UndefVarError ? :UndefVarError : e isa TypeError ? :TypeError :
         e isa StackOverflowError ? :StackOverflowError : e isa InexactError ? :InexactError :
         e isa BoundsError ? :BoundsError :
-        e isa ArgumentError ? :Unsupported : rethrow()
+        e isa ArgumentError ? :Unsupported : e isa ErrorException ? :ErrorException : rethrow()
     end
     printed = take!(io)
     shown = result isa Symbol ? string(result) : show_value(result)
