@@ -263,8 +263,13 @@ belongs to.
 - **`julia` outside the repository isn't the reference.** juliaup's default is Julia 1.13.5; the
   repository's override makes it 1.14.0-rc1 only inside it. Probes run from the scratch directory
   gave 1.13's messages (`function argument name not unique: "x" around FILE:1`, where 1.14 says
-  `function argument name not unique`), and a layer was nearly built on them (#656). Run probes from
-  the repository's root, or as `julia +1.14…`, and check `julia --version` in the same command.
+  `function argument name not unique`), and a layer was nearly built on them (#656). Run probes with
+  `tools/julia_probe.sh`, which runs the reference wherever it is called from and checks its version.
 - **One query word can bury a lemma.** `tools/lemmas.py replicate` lists many lemmas, and
   `head` cut `facts`' `replicate-snoc` off the list; a crate proved its eighth copy (#361). Query
   with the lemma's two words (`replicate snoc`), and read the whole list.
+- **A new constructor breaks every answer by branch over a default arm.** A `match` with `_ =>`
+  gives a fact `in_default-X.is` whose alternatives are the constructors it covers; one more
+  constructor adds an alternative, and each `elim` over it must split its last one (#653, #656).
+  `tools/split_default.py --name in_default-X --times N FILE` does it; run `.dev` first to see which
+  lists fail.
