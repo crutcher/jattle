@@ -15,7 +15,7 @@ The trees are compared as tools/green.jl writes them, and the diagnostics by kin
 """
 import glob, os, random, re, subprocess, sys, tempfile
 
-from toolkit import JULIA, AnttError, antt_nf, rattle_variants, require_reference_julia
+from toolkit import JULIA, AnttError, antt_nf, first_difference, rattle_variants, require_reference_julia
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEXER = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
@@ -235,13 +235,6 @@ PIECES = ["a", "b", "x", "f", "A", "1", "2.0", "0x1", "1e5", "+", "-", "*", "/",
 def fuzz_text(rng):
     return "".join(rng.choice(PIECES) for _ in range(rng.randint(1, 14))).encode() + b"\n"
 
-def first_difference(a, b):
-    al, bl = a.split("\n"), b.split("\n")
-    for i, (x, y) in enumerate(zip(al, bl)):
-        if x != y:
-            return i, x, y
-    return min(len(al), len(bl)), "", ""
-
 CLOSERS = {"Quote", "TripleQuote", "Backtick", "TripleBacktick"}
 
 def prime_after_closer(source):
@@ -262,7 +255,7 @@ def compare(names, sources, expected, verbose):
         bad += 1
         if verbose:
             if mine != theirs:
-                i, x, y = first_difference(mine, theirs)
+                i, x, y = first_difference(mine.split("\n"), theirs.split("\n"))
                 print(f"DIFFERS {name}: tree line {i + 1}\n  spec : {x!r}\n  julia: {y!r}")
             else:
                 print(f"DIFFERS {name}: diagnostics\n  spec : {mine_d}\n  julia: {theirs_d}")
