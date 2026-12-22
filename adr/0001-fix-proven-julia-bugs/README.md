@@ -49,3 +49,5 @@ A case qualifies only when all of these hold:
 | [0001](0001-overlong-utf8-after-word.md) | The lexer throws on a word followed by an overlong UTF-8 encoding (closed: fixed in Julia 1.14) | #45 |
 | [0002](0002-prime-after-closing-delimiter.md) | A `'` after a closing quote opens a character, swallowing the code after it | #47 |
 | [0003](0003-prime-after-suffixed-prime.md) | A `'` after a suffixed adjoint opens a character, swallowing the code after it (new in 1.14) | #370 |
+| [0004](0004-unsound-tuples-of-unions.md) | `<:` is unsound on tuples of unions | #540 |
+| [0005](0005-no-vararg-length-split.md) | `<:` doesn't split a `Vararg` on the left by length | #579 |

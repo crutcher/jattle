@@ -1,0 +1,106 @@
+//! `is_subtype` on the cases Julia 1.14 answers, and on ADR 0001's departure (#541).
+
+use super::is_subtype;
+use crate::builtins::{BOOL, FLOAT64, INT16, INT32, INT64, INT8, INTEGER, REAL, SIGNED};
+use crate::{builtins, intern, Node};
+
+/// A node's handle in the store.
+#[partial]
+fn put(store: &mut Vec<Node>, n: Node) -> u32 {
+    let h = intern(store, n);
+    assert!(h < 4294967296);
+    h as u32
+}
+
+/// The cases agree with `a <: b` in Julia 1.14.0-rc1, except where marked.
+#[test]
+#[partial]
+fn decides_as_julia()
+    always io { ⊤ }
+{
+    let ds = builtins();
+    let mut s: Vec<Node> = Vec::new();
+    let any = put(&mut s, Node::Any);
+    let bottom = put(&mut s, Node::Bottom);
+    let int = put(&mut s, Node::Nominal(INT64));
+    let float = put(&mut s, Node::Nominal(FLOAT64));
+    let boolean = put(&mut s, Node::Nominal(BOOL));
+    let integer = put(&mut s, Node::Nominal(INTEGER));
+    let signed = put(&mut s, Node::Nominal(SIGNED));
+    let real = put(&mut s, Node::Nominal(REAL));
+    let int_float = put(&mut s, Node::Union(vec![int, float]));
+    let int_bool = put(&mut s, Node::Union(vec![int, boolean]));
+    let t_empty = put(&mut s, Node::Tuple(vec![]));
+    let t_int = put(&mut s, Node::Tuple(vec![int]));
+    let t_bool = put(&mut s, Node::Tuple(vec![boolean]));
+    let t_int_int = put(&mut s, Node::Tuple(vec![int, int]));
+    let t_int_bool = put(&mut s, Node::Tuple(vec![int, boolean]));
+    let t_integer2 = put(&mut s, Node::Tuple(vec![integer, integer]));
+    let t_of_int_bool = put(&mut s, Node::Tuple(vec![int_bool]));
+    let u_t_int_t_bool = put(&mut s, Node::Union(vec![t_int, t_bool]));
+    let v_int = put(&mut s, Node::Vararg(vec![], int));
+    let v_bool = put(&mut s, Node::Vararg(vec![], boolean));
+    let v_integer = put(&mut s, Node::Vararg(vec![], integer));
+    let v_int_int = put(&mut s, Node::Vararg(vec![int], int));
+    let v_int_integer = put(&mut s, Node::Vararg(vec![int], integer));
+    let v_int_bottom = put(&mut s, Node::Vararg(vec![int], bottom));
+    let v_int_bool = put(&mut s, Node::Vararg(vec![], int_bool));
+    let u_empty_or_int_v = put(&mut s, Node::Union(vec![t_empty, v_int_integer]));
+    let u_v_int_v_bool = put(&mut s, Node::Union(vec![v_int, v_bool]));
+    // Nominal, and the ends.
+    assert!(is_subtype(&s, &ds, int, signed));
+    assert!(!is_subtype(&s, &ds, signed, int));
+    assert!(!is_subtype(&s, &ds, boolean, signed));
+    assert!(!is_subtype(&s, &ds, any, int));
+    assert!(is_subtype(&s, &ds, int, any));
+    assert!(is_subtype(&s, &ds, bottom, int));
+    assert!(!is_subtype(&s, &ds, int, bottom));
+    // Unions on either side.
+    assert!(is_subtype(&s, &ds, int_float, real));
+    assert!(!is_subtype(&s, &ds, int_float, integer));
+    // Tuples: covariant, equal lengths, and distributing a union.
+    assert!(is_subtype(&s, &ds, t_int_bool, t_integer2));
+    assert!(!is_subtype(&s, &ds, t_int, t_int_int));
+    assert!(is_subtype(&s, &ds, t_of_int_bool, u_t_int_t_bool));
+    // `Vararg` on either side.
+    assert!(is_subtype(&s, &ds, t_empty, v_int));
+    assert!(is_subtype(&s, &ds, t_int_int, v_integer));
+    assert!(is_subtype(&s, &ds, v_int, v_integer));
+    assert!(!is_subtype(&s, &ds, v_integer, v_int));
+    assert!(!is_subtype(&s, &ds, v_int, v_int_int));
+    assert!(is_subtype(&s, &ds, v_int_int, v_int));
+    assert!(is_subtype(&s, &ds, v_int_bottom, t_int));
+    assert!(!is_subtype(&s, &ds, v_int_bool, u_v_int_v_bool));
+    // ADR 0001 case 0005 (#579): a `Vararg` on the left is split by length, so this is true. Julia
+    // 1.14 says false.
+    assert!(is_subtype(&s, &ds, v_int, u_empty_or_int_v));
+}
+
+/// ADR 0001 case 0004 (#540): `Tuple{U3,U3,U3}` isn't under the union of the tuples of its
+/// two-element sub-unions, since `(Int8(1), Int16(1), Int32(1))` is in the left only. Julia 1.14
+/// says true.
+#[test]
+#[partial]
+fn tuples_of_unions_are_sound()
+    always io { ⊤ }
+{
+    let ds = builtins();
+    let mut s: Vec<Node> = Vec::new();
+    let i8 = put(&mut s, Node::Nominal(INT8));
+    let i16 = put(&mut s, Node::Nominal(INT16));
+    let i32 = put(&mut s, Node::Nominal(INT32));
+    let u3 = put(&mut s, Node::Union(vec![i8, i16, i32]));
+    let a = put(&mut s, Node::Union(vec![i8, i16]));
+    let b = put(&mut s, Node::Union(vec![i8, i32]));
+    let c = put(&mut s, Node::Union(vec![i16, i32]));
+    let left = put(&mut s, Node::Tuple(vec![u3, u3, u3]));
+    let ta = put(&mut s, Node::Tuple(vec![a, a, a]));
+    let tb = put(&mut s, Node::Tuple(vec![b, b, b]));
+    let tc = put(&mut s, Node::Tuple(vec![c, c, c]));
+    let right = put(&mut s, Node::Union(vec![ta, tb, tc]));
+    let mixed = put(&mut s, Node::Tuple(vec![i8, i16, i32]));
+    assert!(!is_subtype(&s, &ds, left, right));
+    assert!(is_subtype(&s, &ds, mixed, left));
+    assert!(!is_subtype(&s, &ds, mixed, right));
+    assert!(is_subtype(&s, &ds, ta, left));
+}

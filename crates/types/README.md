@@ -16,8 +16,11 @@ nodes are normal, type identity (`===`) is handle equality.
   store) and asks that `b` cover each, structurally. It is proved sound, and complete when every
   nominal is declared: each atom has a witness, a single value that is in a type exactly when the
   atom is covered by it.
-- **Next:** the Rattle `is_subtype` (#560); normalization (#561); `Type{T}` (#562); the flags
-  (#563).
+- **The decision, in code** (#560, layer 3; `src/subtype.rt`): `is_subtype(store, decls, a, b)`,
+  proved to be `is_sub`, so sound and complete. It mirrors the spec (all of `a`'s atoms, each checked
+  with `cover`), so it is exponential in the worst case; a faster procedure can be proved equal to it
+  later. Where it differs from Julia 1.14 is ADR 0001's cases 0004 and 0005.
+- **Next:** normalization (#561); `Type{T}` (#562); the flags (#563).
 
 **Use it when** a type has to be named, compared for identity, or stored.
 **Not for** values: those are `base`'s.
@@ -33,6 +36,7 @@ nodes are normal, type identity (`===`) is handle equality.
 | `Decl`, `builtin(i)`, `builtins()` | A nominal type's declaration (name, supertype, flags: abstract 1, primitive 2, mutable 4, isbits 8, and size), builtin `i`'s, and all of them in order (`specs.builtin`, `specs.builtins`). A program's own declarations will follow them. |
 | `nominal_le(decls, a, b)` | Whether `b` is `a` or one of its supertypes (`specs.nominal_le`: `reaches`, at most as many steps as declarations). |
 | `subtype::Atom`, `subtype::cover(f, store, decls, p, h)` | The decision's atoms in code (#560): `Nom`, `Any`, `Tup`, `Var` (a `Vararg`'s long piece), modelled as `specs/Atoms.antt`'s through `to_atoms`, with a proved `Clone`; and `cover`, whether type `h` covers atom `p` in at most `f` steps (`sa.cover`), with `cov_any`, `cov_each`, `cov_all` and `cov_each_then` (`proofs/Subtype.antt`). |
+| `subtype::is_subtype(store, decls, a, b)`, `subtype::bound(store)` | Whether `a <: b` (`sa.is_sub`, #560): every atom of `a` (split up to `bound`, one more than the widest list) is covered by `b`. Sound for `<:` as set inclusion, and complete when every nominal names a declaration (`lemmas/Atoms.antt`). Tests: `subtype/tests.rt`, against Julia 1.14's answers and ADR 0001 cases 0004 and 0005. |
 | `subtype::atoms(f, bound, store, h)`, `subtype::product(lists)` | A type's atoms in code (`sa.atoms`; #560): unions concatenated, tuples' choices (`product`, `sa.cproduct`, which `lemmas/Atoms.antt`'s `product-c` ties to `sa.product`), and a `Vararg`'s split (`split`, `sa.var_atoms`). |
 | `intern(store, node)` | `node`'s handle, new if the store doesn't hold it (`specs.intern`), and a distinct store stays distinct (`specs.distinct`: no two nodes the same). |
 

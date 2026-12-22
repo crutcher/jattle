@@ -21,4 +21,5 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.is_sub-complete` | `is_sub` is complete for `subtype`, when every nominal node names a declaration | proved: `is_sub-complete` | |
 | `types.cover` | `subtype::cover` is `specs/Atoms.antt`'s `cover` | proved: `cover` | |
 | `types.atoms` | `subtype::atoms` is `specs/Atoms.antt`'s `atoms` | proved: `atoms` | |
-| `types.is_subtype` | the Rattle `is_subtype` is `is_sub` | open: #560 | `types.is_sub-sound`, `types.is_sub-complete`, `types.cover`, `types.atoms` |
+| `types.is_subtype` | the Rattle `is_subtype` is `is_sub` (so sound for `<:` as set inclusion, and complete for a declared store) | proved: `is_subtype` | `types.is_sub-sound`, `types.is_sub-complete`, `types.cover`, `types.atoms` |
+| `types.is_subtype-julia` | `is_subtype` answers as Julia 1.14 does on nominal types, unions, tuples and `Vararg`s, except ADR 0001 cases 0004 and 0005 | checked: `decides_as_julia`, and `tuples_of_unions_are_sound` | `types.is_subtype` |
