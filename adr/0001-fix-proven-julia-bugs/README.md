@@ -44,6 +44,9 @@ A case qualifies only when all of these hold:
 
 ## Cases
 
+The list is `tools/adr_cases.py`'s, which also names where each case is encoded; presubmit checks that this
+table, the write-ups and those places agree with it. Add a case there first.
+
 | Case | Bug | Issue |
 |---|---|---|
 | [0001](0001-overlong-utf8-after-word.md) | The lexer throws on a word followed by an overlong UTF-8 encoding (closed: fixed in Julia 1.14) | #45 |

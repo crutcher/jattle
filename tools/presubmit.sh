@@ -202,6 +202,9 @@ tools/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; 
 tail -1 /tmp/spec_check.$$
 rm -f /tmp/spec_check.$$
 
+step "ADR 0001's fixed cases are written up, tabled and cited (#142)"
+python3 tools/adr_cases.py --check || fail "tools/adr_cases.py --check found a case out of step"
+
 step "Each generated file matches its generator (#141)"
 python3 tools/generated.py --check || fail "a generated file differs from what its generator writes: rerun it (tools/generated.py lists them)"
 
