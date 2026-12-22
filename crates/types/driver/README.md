@@ -12,7 +12,7 @@ bazel build //crates/types/driver:types_driver_unproved
 printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unproved
 ```
 
-- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `flags p` or `layout p`, a program as its bytes in hex. Each byte is:
+- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `flags p` or `layout p`, a program as its bytes in hex. Each byte is:
   - a leaf, 0 to 15: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
     `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`, `Core.TypeofBottom`;
   - 64: `Type{t}` of the top `t` (#562). As in Julia, `Type{Type{Union{}}}` is built as
@@ -23,7 +23,7 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unprove
 
   An operation without enough operands is skipped.
 - **Output:** for `layout`, the top type's `SIZE ALIGN POINTERS OFFSET,…`, or `none`. For `flags`, the top type's `isconcretetype`, `isdispatchtuple` and `isbitstype` as three
-  digits (`1` for true). For `dispatch` (#640), `p`'s first byte is `n` and the rest a program: its top type is a call's, and the `n` below it the signatures of a table, defined in order (entry `k` live from world `k + 1`, the call in world `n + 1`); `runs k`, `none` or `ambiguous` (`dispatch::dispatch`), `bad` where a signature or the call isn't a tuple. For `ms`, two digits: whether the type below the top is more specific than the top, then the reverse (`more_specific`, #638), `short` for fewer than two types. For `sub`, `true` or `false` for whether the type below the top is `<:` the top
+  digits (`1` for true). For `dispatch` (#640), `p`'s first byte is `n` and the rest a program: its top type is a call's, and the `n` below it the signatures of a table, defined in order (entry `k` live from world `k + 1`, the call in world `n + 1`); `runs k`, `none` or `ambiguous` (`dispatch::dispatch`), `bad` where a signature or the call isn't a tuple. For `typeof` (#652), `p` builds a value instead: bytes 0 to 4 push `1`, `1.0`, `true`, `nothing` and `1:3`, and `32 + n` makes a tuple of the top `n`; its type as `show_type` prints it, in hex (`typeof_value`). For `ms`, two digits: whether the type below the top is more specific than the top, then the reverse (`more_specific`, #638), `short` for fewer than two types. For `sub`, `true` or `false` for whether the type below the top is `<:` the top
   (`is_subtype`), `short` for fewer than two types. For `idem`, `same` if normalizing the top union's components again gives it back, else `differs`. For `normal`, the top type as Julia prints it, in hex; `error` where Julia throws ("Tuple field type
   cannot be Union{}"); `empty` for no type.
 
