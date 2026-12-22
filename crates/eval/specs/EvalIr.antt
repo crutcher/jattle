@@ -344,13 +344,13 @@ step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (P
 abbrev pub stmt_at : CodeInfo → ℕ → Option Stmt
 stmt_at ci i = cond (eqb i 0) none (get_elem? (CodeInfo.code ci) (i - 1))
 
--- From statement `i`, with `f` steps left. Past the code (which well-formed code never reaches) isn't
--- supported.
-abbrev pub run_from_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine → Result × Machine
+-- From statement `i`, with `f` steps left; a step's calls run their methods with the steps left after
+-- it (`r f`, #664). Past the code (which well-formed code never reaches) isn't supported.
+abbrev pub run_from_with : (ℕ → CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine → Result × Machine
 run_from_with r bs ci zero i m = (out_of_fuel, m)
 run_from_with r bs ci (suc f) i m = elim (stmt_at ci i) [
   | none ↦ (finished (thrown unsupported), m)
-  | some st ↦ let s = step_with r bs ci i st m in elim s.0 [
+  | some st ↦ let s = step_with (r f) bs ci i st m in elim s.0 [
       | done c ↦ elim c [
           | next ↦ run_from_with r bs ci f (suc i) s.1
           | jump l ↦ run_from_with r bs ci f l s.1
@@ -362,30 +362,27 @@ run_from_with r bs ci (suc f) i m = elim (stmt_at ci i) [
 
 -- ---- Calls into code (#654)
 
--- How deep calls may nest before `StackOverflowError` (1000: the native stack allows about 3000, #663),
--- and each call's fuel (#664 makes one budget of it).
+-- How deep calls may nest before `StackOverflowError` (1000: the native stack allows about 3000, #663).
 abbrev pub depth : ℕ
 depth = 1000
 
-abbrev pub call_fuel : ℕ
-call_fuel = 2 ^ 32
+-- A method's body (one of the program's, `bs`) run in the callee's machine, `k` calls deep at most, with
+-- `f` steps: the caller's left (#664), so a method that doesn't end ends the run out of fuel; at no
+-- depth left, `StackOverflowError`. Opaque to the tactic, which would otherwise unfold every level.
+unfoldable pub runner : Option (List CodeInfo) → ℕ → ℕ → CodeInfo → Machine → Result × Machine
+runner bs zero f body m = (finished (thrown stack_overflow), m)
+runner bs (suc k) f body m = run_from_with (runner bs k) bs body f 1 m
 
--- A method's body (one of the program's, `bs`) run in the callee's machine, `k` calls deep at most: from its first statement, with
--- the call's fuel; at no depth left, `StackOverflowError`. Opaque to the tactic, which would otherwise
--- unfold every level.
-unfoldable pub runner : Option (List CodeInfo) → ℕ → CodeInfo → Machine → Result × Machine
-runner bs zero body m = (finished (thrown stack_overflow), m)
-runner bs (suc k) body m = run_from_with (runner bs k) bs body call_fuel 1 m
-
--- The evaluator of a program that has defined nothing (#656): no call of a function.
+-- The evaluator of a program that has defined nothing (#656): no call of a function, so a step's runner
+-- (here with no fuel) is never run.
 abbrev pub call_m : CodeInfo → List Operand → MS Machine Value
-call_m ci xs = call_with (runner none depth) none ci xs
+call_m ci xs = call_with (runner none depth 0) none ci xs
 
 abbrev pub rhs_m : CodeInfo → Rhs → MS Machine Value
-rhs_m ci x = rhs_with (runner none depth) none ci x
+rhs_m ci x = rhs_with (runner none depth 0) none ci x
 
 abbrev pub step : CodeInfo → ℕ → Stmt → MS Machine Control
-step ci i st = step_with (runner none depth) none ci i st
+step ci i st = step_with (runner none depth 0) none ci i st
 
 abbrev pub run_from : CodeInfo → ℕ → ℕ → Machine → Result × Machine
 run_from ci f i m = run_from_with (runner none depth) none ci f i m
