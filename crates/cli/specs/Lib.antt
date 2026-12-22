@@ -17,7 +17,7 @@ from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.base.specs use Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, divide_error, stack_overflow, exhausted, unsupported, type_name, error_exception,
-    type_error, type_of, inexact_error, bounds_error, Value, range, method_error, method_ambiguity
+    type_error, type_of, inexact_error, bounds_error, Value, range, method_error, method_ambiguity, method_candidates
 use Rattle.base.specs.Print as pr
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Error, ErrorInvalidEscapeSequence, ErrorNumericOverflow,
@@ -360,6 +360,7 @@ render_uncaught exhausted = bytes "verne ran out of fuel"
 render_uncaught (error_exception m) = m
 render_uncaught (type_error v) = bytes "TypeError: non-boolean (" ++ type_of v ++ bytes ") used in boolean context"
 render_uncaught (method_error n vs) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
+render_uncaught (method_candidates n vs cs) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
 render_uncaught (method_ambiguity n vs cs t) = bytes "MethodError: " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ") is ambiguous."
 render_uncaught (bounds_error c ks) = bytes "BoundsError: attempt to access " ++ described c ++ bytes " at index [" ++ indices ks ++ bytes "]"
 render_uncaught (inexact_error n v) = bytes "InexactError: " ++ n ++ bytes "(" ++ Builtins.print_value v ++ bytes ")"
@@ -385,22 +386,34 @@ report other = []
 
 -- What Julia writes after an uncaught exception's first line, before the stack trace (#642): its
 -- suggestion, or that the function exists. The closest candidates and an ambiguity's come later.
--- An ambiguity's candidates (#642): each one's signature, then where it is defined, the file named
--- `path`, as Julia's `show_method` writes them.
-abbrev pub candidate_lines : List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
-candidate_lines path src [] = []
-candidate_lines path src (c ∷ cs) =
-  bytes "  " ++ c.0 ++ (10 ∷ []) ++ bytes "    @ Main " ++ path ++ (58 ∷ []) ++ pr.decimal (Lines.line_at src c.1) ++ (10 ∷ [])
-    ++ candidate_lines path src cs
+-- Candidates (#642): each one's signature, then where it is defined, the file named `path`, after
+-- `at`: `    @ Main ` for an ambiguity's, as Julia's `show_method` writes them, and `   @ Main ` for the
+-- closest candidates.
+abbrev pub candidate_lines : List ℕ → List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
+candidate_lines at path src [] = []
+candidate_lines at path src (c ∷ cs) =
+  bytes "  " ++ c.0 ++ (10 ∷ []) ++ at ++ path ++ (58 ∷ []) ++ pr.decimal (Lines.line_at src c.1) ++ (10 ∷ [])
+    ++ candidate_lines at path src cs
+
+-- A call with no method's closest candidates (#642), when it has any: the first 3, then `  ...` if more
+-- remain, and a blank line.
+abbrev pub closest_block : List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
+closest_block path src [] = []
+closest_block path src (c ∷ cs) =
+  (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ candidate_lines (bytes "   @ Main ") path src (take 3 (c ∷ cs))
+    ++ cond (ltb 3 (length (c ∷ cs))) (bytes "  ..." ++ (10 ∷ [])) [] ++ (10 ∷ [])
 
 abbrev pub uncaught_body : List ℕ → List ℕ → Exception → List ℕ
 uncaught_body path src (method_ambiguity n vs cs t) =
-  (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines path src cs ++ t ++ (10 ∷ [])
+  (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines (bytes "    @ Main ") path src cs ++ t ++ (10 ∷ [])
 uncaught_body path src (undef_var_error n main_scope) = bytes "Suggestion: check for spelling errors or missing imports." ++ (10 ∷ [])
 uncaught_body path src (undef_var_error n local_scope) =
   bytes "Suggestion: check for an assignment to a local variable that shadows a global of the same name." ++ (10 ∷ [])
 uncaught_body path src (method_error n vs) =
   bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
+uncaught_body path src (method_candidates n vs cs) =
+  bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
+    ++ closest_block path src cs
 uncaught_body path src other = []
 
 abbrev pub report_body : List ℕ → List ℕ → Ending → List ℕ

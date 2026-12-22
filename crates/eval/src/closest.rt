@@ -1,0 +1,320 @@
+//! A call with no method: its function's closest candidates (#642, `specs/Closest.antt`), each one's
+//! text and where it is defined, in the order Julia's report prints them (#690's order). Each function
+//! is its spec's.
+
+use base::print::append;
+use dispatch::Entry;
+use ir::CodeInfo;
+use types::fast::is_subtype_fast;
+use types::show::show_type;
+use types::{Decl, Node};
+
+ghost { use Rattle.eval.specs.Closest as cl };
+ghost { use Rattle.types.specs.Atoms as sa };
+ghost { from Rattle.types.specs.Sets use WellFormed };
+ghost { from native.List use length, get_elem?, drop };
+
+/// `a <: b`, by the faster decision, which is `is_sub` in a well-formed store.
+fn sub(store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sa.is_sub store.now ds.now a b }
+{
+    is_subtype_fast(store, ds, a, b)
+}
+
+/// A tuple's elements, for a node that is one (`cl.tuple_of`).
+fn tuple_of(store: &[Node], h: u32) -> Option<Vec<u32>>
+    ensures { result ≡ cl.tuple_of (get_elem? store.now h) }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Tuple(xs) => Some(xs.to_vec()),
+        _ => None,
+    }
+}
+
+/// The type that `Type{T}`, or a type's lookup type, has as its parameter (`cl.type_param`).
+fn type_param(store: &[Node], h: u32) -> Option<u32>
+    ensures { result ≡ cl.type_param (get_elem? store.now h) }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::TypeOf(u) => Some(*u),
+        Node::TypeEgal(_, u) => Some(*u),
+        _ => None,
+    }
+}
+
+/// A list of one handle.
+fn one(h: u32) -> Vec<u32>
+    ensures { result ≡ h ∷ [] }
+{
+    let mut v: Vec<u32> = Vec::new();
+    v.push(h);
+    v
+}
+
+/// Where the two types are compared parameter by parameter (`cl.descend`, Julia's `descend_params`):
+/// the name Julia prints, and the two lists of parameters.
+fn descend(store: &[Node], s: u32, c: u32) -> Option<(Vec<u8>, Vec<u32>, Vec<u32>)>
+    ensures { result ≡ cl.descend (get_elem? store.now s) (get_elem? store.now c) }
+{
+    let i = s as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Tuple(xs) => match tuple_of(store, c) {
+            Some(ys) => {
+                if (xs.len() == ys.len()) & (0 < xs.len()) {
+                    Some((b"Tuple".to_vec(), xs.to_vec(), ys))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+        Node::TypeOf(t) => match type_param(store, c) {
+            Some(u) => Some((b"Type".to_vec(), one(*t), one(u))),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// A parameter's type that doesn't match, appended (`cl.mismatch`).
+fn mismatch(store: &[Node], ds: &[Decl], top: bool, s: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ cl.mismatch store.now ds.now top s }
+{
+    if top {
+        append(out, b"!Matched::");
+        show_type(store, ds, s, out);
+    } else {
+        append(out, b"!Matched{");
+        show_type(store, ds, s, out);
+        out.push(b'}');
+    }
+}
+
+/// The difference of a parameter's type and an argument's, appended (`cl.diff`, Julia's
+/// `show_type_diff`); `n` bounds the depth.
+fn diff(n: usize, store: &[Node], ds: &[Decl], top: bool, s: u32, c: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ cl.diff n store.now ds.now top s c }
+{
+    if n == 0 {
+        mismatch(store, ds, top, s, out);
+        return;
+    }
+    match descend(store, s, c) {
+        None => mismatch(store, ds, top, s, out),
+        Some((name, ss, cs)) => {
+            if top {
+                append(out, b"::");
+            }
+            append(out, &name);
+            out.push(b'{');
+            let mut k: usize = 0;
+            while (k < ss.len()) & (k < cs.len()) {
+                if k > 0 {
+                    append(out, b", ");
+                }
+                if ss[k] == cs[k] {
+                    show_type(store, ds, ss[k], out);
+                } else {
+                    diff(n - 1, store, ds, false, ss[k], cs[k], out);
+                }
+                k += 1;
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// A parameter's text, given the argument's type at its position if there is one (`cl.item`).
+fn item(n: usize, store: &[Node], ds: &[Decl], p: u32, t: Option<u32>, out: &mut Vec<u8>)
+    requires wf { WellFormed store.now }
+    ensures { out.new ≡ out.old ++ cl.item n store.now ds.now p t }
+{
+    match t {
+        Some(t) => {
+            if sub(store, ds, t, p) {
+                append(out, b"::");
+                show_type(store, ds, p, out);
+            } else {
+                diff(n, store, ds, true, p, t, out);
+            }
+        }
+        None => {
+            append(out, b"!Matched::");
+            show_type(store, ds, p, out);
+        }
+    }
+}
+
+/// The parameters' texts against the arguments' types, appended (`cl.items`).
+fn items(n: usize, store: &[Node], ds: &[Decl], first: bool, ps: &[u32], ts: &[u32], out: &mut Vec<u8>)
+    requires wf { WellFormed store.now }
+    ensures { out.new ≡ out.old ++ cl.items n store.now ds.now first ps.now ts.now }
+{
+    match ps.split_first() {
+        None => {}
+        Some((p, pr)) => {
+            if !first {
+                append(out, b", ");
+            }
+            match ts.split_first() {
+                None => {
+                    item(n, store, ds, *p, None, out);
+                    items(n, store, ds, false, pr, ts, out);
+                }
+                Some((t, tr)) => {
+                    item(n, store, ds, *p, Some(*t), out);
+                    items(n, store, ds, false, pr, tr, out);
+                }
+            }
+        }
+    }
+}
+
+/// How many arguments' types are under their parameters (`cl.matches`).
+fn matches(store: &[Node], ds: &[Decl], ps: &[u32], ts: &[u32]) -> usize
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.matches store.now ds.now ps.now ts.now }
+{
+    let _ = ps.len();
+    match ps.split_first() {
+        None => 0,
+        Some((p, pr)) => match ts.split_first() {
+            None => 0,
+            Some((t, tr)) => {
+                let rest = matches(store, ds, pr, tr);
+                if sub(store, ds, *t, *p) {
+                    rest + 1
+                } else {
+                    rest
+                }
+            }
+        },
+    }
+}
+
+/// A tuple's first element and the rest (`cl.split_tuple`).
+fn split_tuple(store: &[Node], h: u32) -> Option<(u32, Vec<u32>)>
+    ensures { result ≡ cl.split_tuple (get_elem? store.now h) }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Tuple(xs) => match xs.split_first() {
+            Some((x, rest)) => Some((*x, rest.to_vec())),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// Where entry `e`'s method is defined, 0 if unknown (`cl.site_at`).
+fn site_at(bodies: &[CodeInfo], e: &Entry) -> usize
+    ensures { result ≡ cl.site_at bodies.now e.now }
+{
+    let b = e.method as usize;
+    if b < bodies.len() {
+        match bodies[b].site {
+            Some(s) => s,
+            None => 0,
+        }
+    } else {
+        0
+    }
+}
+
+/// Entry `e`, if it is a method of the function in the latest world: its text, where it is defined,
+/// and how many arguments it matches (`cl.scored_entry`).
+fn scored_entry(store: &[Node], ds: &[Decl], bodies: &[CodeInfo], f: &[u8], w: u64, c0: u32, ts: &[u32], e: &Entry) -> Option<(Vec<u8>, usize, usize)>
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.scored_entry store.now ds.now bodies.now f.now w c0 ts.now e.now }
+{
+    if let Some(_) = e.max {
+        return None;
+    }
+    match split_tuple(store, e.sig) {
+        None => None,
+        Some((s0, ps)) => {
+            if !sub(store, ds, c0, s0) {
+                return None;
+            }
+            let mut text: Vec<u8> = Vec::new();
+            append(&mut text, f);
+            text.push(b'(');
+            items(store.len(), store, ds, true, &ps, ts, &mut text);
+            text.push(b')');
+            if w < e.min {
+                append(&mut text, b" (method too new to be called from this world context.)");
+            }
+            Some((text, site_at(bodies, e), matches(store, ds, &ps, ts)))
+        }
+    }
+}
+
+/// The table's methods of the function, scored, in definition order (`cl.scored`).
+fn scored(store: &[Node], ds: &[Decl], bodies: &[CodeInfo], f: &[u8], w: u64, c0: u32, ts: &[u32], table: &[Entry]) -> Vec<(Vec<u8>, usize, usize)>
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.scored store.now ds.now bodies.now f.now w c0 ts.now table.now }
+{
+    let mut out: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+    for e in table {
+        if let Some(c) = scored_entry(store, ds, bodies, f, w, c0, ts, e) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Those that match `k` arguments, appended in order (`cl.with_score`).
+fn pick(k: usize, cs: &[(Vec<u8>, usize, usize)], out: &mut Vec<(Vec<u8>, usize)>)
+    ensures { out.new ≡ out.old ++ cl.with_score k cs.now }
+{
+    for c in cs {
+        if c.2 == k {
+            out.push((c.0.clone(), c.1));
+        }
+    }
+}
+
+/// Those that match `top` arguments or fewer, most first, ties in order (`cl.ranked`).
+fn ranked(top: usize, cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, usize)>
+    ensures { result ≡ cl.ranked top cs.now }
+{
+    let mut out: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut k = top;
+    'rank: loop {
+        pick(k, cs, &mut out);
+        if k == 0 {
+            return out;
+        }
+        k -= 1;
+    }
+}
+
+/// The closest candidates of function `f`'s call of type `ct` in world `w`, in the order they print
+/// (`cl.closest`).
+pub fn closest(store: &[Node], ds: &[Decl], table: &[Entry], bodies: &[CodeInfo], f: &[u8], w: u64, ct: u32) -> Vec<(Vec<u8>, usize)>
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.closest store.now ds.now table.now bodies.now f.now w ct }
+{
+    match split_tuple(store, ct) {
+        None => Vec::new(),
+        Some((c0, ts)) => {
+            let cs = scored(store, ds, bodies, f, w, c0, &ts, table);
+            ranked(ts.len(), &cs)
+        }
+    }
+}

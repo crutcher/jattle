@@ -199,6 +199,18 @@ Closest candidates are:
   - parameters past the call's arity print as `!Matched::T`.
 - **The score** is `-(2 × matches + (nargs < 2 ? 1 : 0))`. A stable sort by score is applied to
   `methods(f)`'s order, which isn't definition order.
+- **verne's order (#690):** by score, then definition order (`eval/specs/Closest.antt`). Julia breaks
+  ties by its method table's typemap walk, which hashes each method's first argument type; modelling
+  that would serve only this message. Reports where the tie order differs are known differences
+  (`tests/conformance/reports/function_closest_tie.jl`).
+- **What verne leaves out, for now:** keywords (`; k`) and `Vararg` parameters, which verne can't
+  define yet; `convert`, `getindex` and `setindex!`'s special case, and the constructor hint, for
+  functions verne's programs can't add methods to; and a builtin's candidates, since Base's method
+  tables aren't modelled (a builtin's `MethodError` prints no block).
+- **Scoring per position:** Julia intersects the prefixes of the signature and the call's types up to
+  each position. verne's signatures have no type variables and an argument's type is concrete, so
+  that intersection is empty exactly when the argument's type isn't under the parameter, which is
+  what verne tests.
 - **The first 3 are printed,** then `  ...` if any remain. Methods with no match count too.
 - **The location lines** are indented 3 spaces.
 - **A function with no methods** gets the two header lines and no candidate block.
