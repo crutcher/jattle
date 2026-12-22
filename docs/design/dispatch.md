@@ -263,6 +263,10 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
   than every other". It is false for `p(1)` above: of `a`, `b` and `c`, only `a` is beaten by
   nothing.
 - **A cache** (#352) must return what the search returns, keyed as `world-age.md` says.
+- **Done (#640, layer 3a):** `crates/dispatch`, with `beats` and `dispatch` as above, the code proved
+  equal to them, and the claims proved (`dispatch-runs`, `dispatch-none`, `dispatch-ambiguous`).
+  `Ambiguous` carries every applicable entry. The message's candidate list, which Julia trims to
+  the undominated ones, is #642's.
 
 ### Calls
 

@@ -105,7 +105,8 @@ values, output, errors
 | `crates/heap` | The object store, value layout and the garbage collector |
 | `crates/ir` | The IR, Julia's untyped lowered `CodeInfo`, and its well-formedness |
 | `crates/lower` | Scope resolution and lowering from the AST to IR |
-| `crates/eval` | The interpreter, method tables and dispatch |
+| `crates/dispatch` | Method tables, and the entry a call runs (#640) |
+| `crates/eval` | The interpreter; calls through `dispatch` (#641) |
 | `crates/base` | Builtin functions, and the prelude written in Julia |
 | `crates/cli` | The `jattle` executable: run a file, or a REPL |
 | `tests/conformance` | Julia programs with the output that reference Julia gives |

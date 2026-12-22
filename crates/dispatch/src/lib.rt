@@ -1,0 +1,158 @@
+//! Method tables and dispatch (#640, M7; `docs/design/dispatch.md`). A method table is a list of
+//! entries, each a signature's handle in `types`' store and the worlds it is live in; `dispatch`
+//! gives the entry a call runs, as Julia 1.14 picks it, or says that none applies, or that the call
+//! is ambiguous. Each function is its spec's (`specs/Lib.antt`); `lemmas/Dispatch.antt` proves the
+//! three claims of `docs/SPEC.md`'s Dispatch section of the spec. See README.md.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use types::fast::is_subtype_fast;
+use types::specific::more_specific;
+use types::{Decl, Node};
+
+ghost { from native.List use length, get_elem?, drop };
+ghost { from Prim.Native.Nat use ◌^◌ };
+ghost { from Rattle.types.specs.Sets use WellFormed };
+ghost { use Rattle.types.specs.Atoms as sa };
+ghost { use Rattle.types.specs.Order as so };
+
+/// A method table's entry: its signature's handle in the type store, its method (an index the
+/// caller keeps), and the worlds it is live in, from `min` to `max` (`None`: every later one).
+#[derive(Drop)]
+pub struct Entry {
+    pub sig: u32,
+    pub method: u32,
+    pub min: u64,
+    pub max: Option<u64>,
+}
+
+/// What a call runs: the entry at an index of the table; no applicable entry; or the applicable
+/// entries, in order, when none of them beats every other.
+#[derive(Drop)]
+pub enum Dispatched {
+    Runs(usize),
+    NoMethod,
+    Ambiguous(Vec<usize>),
+}
+
+/// `a <: b`, by the faster decision, which is `is_sub` in a well-formed store (`fast-is_sub`).
+fn sub(store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sa.is_sub store.now ds.now a b }
+{
+    is_subtype_fast(store, ds, a, b)
+}
+
+/// Whether entry `e` is live in world `w` (`specs.live`).
+pub fn live(w: u64, e: &Entry) -> bool
+    ensures { result ≡ specs.live w e.now }
+{
+    let after = e.min <= w;
+    let before = match e.max {
+        Some(m) => w <= m,
+        None => true,
+    };
+    after & before
+}
+
+/// Whether a call of type `ct` in world `w` can run entry `e` (`specs.applicable`).
+pub fn applicable(store: &[Node], ds: &[Decl], w: u64, ct: u32, e: &Entry) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.applicable store.now ds.now w ct e.now }
+{
+    if !live(w, e) {
+        return false;
+    }
+    sub(store, ds, ct, e.sig)
+}
+
+/// Whether entry `e` beats entry `f` (`specs.beats`, Julia's `jl_method_morespecific`): more
+/// specific, or, between type-equal signatures, the later.
+pub fn beats(store: &[Node], ds: &[Decl], e: &Entry, f: &Entry) -> bool
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.beats store.now ds.now e.now f.now }
+{
+    if sub(store, ds, e.sig, f.sig) & sub(store, ds, f.sig, e.sig) {
+        return f.min < e.min;
+    }
+    more_specific(store, ds, e.sig, f.sig)
+}
+
+/// The indices of the entries a call of type `ct` in world `w` can run, in order
+/// (`specs.applicables … 0`).
+fn applicables(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -> Vec<usize>
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.applicables store.now ds.now w ct table.now 0 }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < table.len() {
+        if applicable(store, ds, w, ct, &table[i]) {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether entry `i` beats every other of `app` (`specs.wins`).
+fn wins(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize) -> bool
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.wins store.now ds.now table.now app.now i }
+{
+    let mut j: usize = 0;
+    while j < app.len() {
+        let k = app[j];
+        if k != i {
+            if (i >= table.len()) | (k >= table.len()) {
+                return false;
+            }
+            if !beats(store, ds, &table[i], &table[k]) {
+                return false;
+            }
+        }
+        j += 1;
+    }
+    true
+}
+
+/// The first of `app` that beats every other of it (`specs.first_winner`).
+fn first_winner(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize]) -> Option<usize>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.first_winner store.now ds.now table.now app.now app.now }
+{
+    let mut j: usize = 0;
+    while j < app.len() {
+        if wins(store, ds, table, app, app[j]) {
+            return Some(app[j]);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// What a call of type `ct` in world `w` runs (`specs.dispatch`): the applicable entry that beats
+/// every other applicable one; `NoMethod` if none applies; `Ambiguous`, with the applicable ones,
+/// if none beats all the others. Specificity isn't transitive, so an ambiguity needn't be between
+/// two entries that each beat the rest: `lemmas/Dispatch.antt` states each case exactly.
+pub fn dispatch(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -> Dispatched
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.dispatch store.now ds.now table.now w ct }
+{
+    let app = applicables(store, ds, table, w, ct);
+    if app.len() == 0 {
+        return Dispatched::NoMethod;
+    }
+    match first_winner(store, ds, table, &app) {
+        Some(k) => Dispatched::Runs(k),
+        None => Dispatched::Ambiguous(app),
+    }
+}
+
+#[cfg(test)]
+mod tests;
