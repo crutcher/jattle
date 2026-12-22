@@ -71,6 +71,10 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
   facts as `way.STEP.FIELD`.
 - **Typed steps:** `let s : a ≡ b = grind (facts) in ..`. When `grind` can't see through a power or
   `limb_weight`, give the value as a typed fact.
+- **One catch-all for the cases that are all alike:** AnTT checks a catch-all clause's body once for
+  each case it covers. So a law over a pair or triple of an enum needs only its diagonal clauses, and
+  then `f x y = refl` or `f x y z h k = absurd cc` (`crates/base/proofs/Impls.antt`, #681). A spec
+  that is `false` or `none` for all but one constructor ends in `f other = false`.
 - **Zero products:** split on the factor and use `mul-pos`; `grind` won't.
 - **Bit patterns with large constants:** spell out the fields and `rw (sign, field, digits) refl`.
 - **Write decisions without short circuits** (`|`, `&` on `bool`) when the contract states a formula.
