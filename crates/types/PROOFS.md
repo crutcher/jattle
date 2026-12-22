@@ -25,7 +25,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.atoms` | `subtype::atoms` is `specs/Atoms.antt`'s `atoms` | proved: `atoms` | |
 | `types.is_subtype` | the Rattle `is_subtype` is `is_sub` (so sound for `<:` as set inclusion, and complete for a declared store) | proved: `is_subtype` | `types.is_sub-sound`, `types.is_sub-complete`, `types.cover`, `types.atoms` |
 | `types.is_subtype-julia` | `is_subtype` answers as Julia 1.14 does on nominal types, unions, tuples and `Vararg`s, except ADR 0001 cases 0004 and 0005 | checked: `decides_as_julia`, and `tuples_of_unions_are_sound` | `types.is_subtype` |
-| `types.is_subtype-typeof-julia` | with `Type{T}`, `is_subtype` answers as Julia 1.14 does, except ADR 0001 case 0006 (the kind cover distributed over tuples: true here, false in Julia) and `TypeofBottom <: Type{Union{}}` (#597) | checked: `type_of_as_julia`, and `difftest types` op `sub` | `types.is_subtype` |
+| `types.is_subtype-typeof-julia` | with `Type{T}`, `is_subtype` answers as Julia 1.14 does, except ADR 0001 case 0006 (the kind cover distributed over tuples: true here, false in Julia); `TypeofBottom` and `Type{Union{}}` are equal, as there (#597) | checked: `type_of_as_julia`, and `difftest types` op `sub` | `types.is_subtype` |
 | `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp` | proved: `union_cmp` | |
 | `types.union_cmp-julia` | `union_cmp` orders as Julia 1.14's `union_sort_cmp` | checked: `orders_as_julia` | `types.union_cmp` |
 | `types.union_of` | `normal::union_of` is `specs/Normal.antt`'s `union_of` | proved: `union_of` | `types.is_subtype`, `types.union_cmp` |
@@ -44,13 +44,15 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.fast-code` | `fast::is_subtype_fast` is `specs/Fast.antt`'s `fast_sub` in as many steps as the store has nodes, so `is_sub` in a well-formed store | proved: `is_subtype_fast` | `types.fast-sub` |
 | `types.cover-teq` | from `ladder L + h + 1` steps, the decision covers as covering with `teq` given does (`cover_by`) | proved: `cover-teq` | `types.eq-stable` |
 | `types.kinds-ext` | `Type{u}`'s kinds are the same in a store that agrees with a well-formed one below its length | proved: `kinds-ext` | |
+| `types.member_kinds-ext` | so are its members' kinds (`kinds` with `TypeofBottom` kept only for `Union{}`, #597) | proved: `member_kinds-ext` | `types.kinds-ext` |
 | `types.union_of-sorted` | flattening, dropping subsumed components and sorting keep the arguments' values | proved: `sorted-mem` | `types.member-ext`, `types.is_sub-sound`, `types.fast-sub` |
 | `types.union_of-members` | `union_of` keeps exactly the arguments' values: a valid value is in the union it gives if and only if it is in one of the arguments (a well-formed store, the arguments in it, declarations after their supertypes) | proved: `union_of-members` | `types.union_of-sorted`, `types.member-ext`, `types.fast-sub` |
 | `types.union_of-idem` | normalizing a normal union's components again gives it back | checked: `difftest types idem` (30,000 generated unions; its proof is #588) | `types.union_of` |
 | `types.kinds` | `kinds::kinds` is `specs/Kinds.antt`'s `kinds` | proved: `kinds` | |
 | `types.kinds-julia` | `kinds` is Julia 1.14's `typeeq_kind_mask` on Stage A's types | checked: `kinds_as_julia` | `types.kinds` |
+| `types.member_kinds` | `kinds::member_kinds` is `specs/Kinds.antt`'s `member_kinds` | proved: `member_kinds` | `types.kinds` |
 | `types.flags` | `flags::is_concrete` and `flags::is_dispatch_tuple` are `specs/Flags.antt`'s `isconcretetype` and `isdispatchtuple` | proved: `is_concrete` | |
-| `types.isconcretetype-sound` | a concrete type has a valid value, and any two of its values share a tag, when declared supertypes are abstract | proved: `isconcretetype-sound` | |
+| `types.isconcretetype-sound` | a concrete type has a valid value, and any two of its values share a tag, when declared supertypes are abstract and `TypeofBottom` is concrete | proved: `isconcretetype-sound` | |
 | `types.isdispatchtuple-sound` | a dispatch tuple has a valid value, and any two of its values share a tag, when also `TypeofBottom` is concrete and the equality reflexive | proved: `isdispatchtuple-sound` | `types.member-ext`, `types.isconcretetype-sound` |
 | `types.flags-julia` | `isconcretetype`, `isdispatchtuple` and `isbits` are Julia 1.14's on Stage A's types | checked: `flags_as_julia`, and `difftest types` op `flags` | `types.flags` |
 | `types.layout` | `layout::layout_of` is `specs/Layout.antt`'s `layout_of` | proved: `layout_of` | `types.flags` |

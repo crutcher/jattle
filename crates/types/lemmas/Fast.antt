@@ -10,6 +10,8 @@ from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from std.Logic use inl, inr, ◌⊎◌
 from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+from Rattle.types.specs.Kinds use member_kinds, keep, bottomable
+from Rattle.types.types use builtins-TYPEOFBOTTOM
 from Rattle.types.specs.Kinds use kinds, kinds_of, kinds_node, any_by
 from Rattle.types.specs.Order use all_by
 from Rattle.types.specs.Sets use all_below, parts_below, WellFormed
@@ -224,9 +226,25 @@ kinds_node-some f store (Union xs) = grind
 pub some-in : (store : List Node) (h : ℕ) (n : Node) → get_elem? store h ≡ some n → h < length store
 some-in store h n at = some-lt store h n at
 
+-- `Type{…}`'s members have a kind (#597): `UnionAll` for any but `Union{}`, whose `TypeofBottom` is kept.
+pub keep_node-some : (f : ℕ) (store : List Node) (b : Bool) (n : Node) → (n ≡ Bottom → b ≡ true)
+    → null_n (keep (λ k. not (eqb k builtins-TYPEOFBOTTOM) || b) (kinds_node f store n)) ≡ false
+keep_node-some f store b Bottom h = grind (h refl)
+keep_node-some f store b Any h = grind
+keep_node-some f store b (Nominal d) h = grind
+keep_node-some f store b (Tuple xs) h = grind
+keep_node-some f store b (Vararg xs r) h = grind
+keep_node-some f store b (TypeOf t) h = grind
+keep_node-some f store b (Union xs) h = grind
+
+pub bottomable-bottom : (store : List Node) (t : ℕ) → get_elem? store t ≡ some Bottom → bottomable (length store) store t ≡ true
+bottomable-bottom store t at =
+    let ls : length store ≡ suc (length store - 1) = grind (some-in store t Bottom at) in
+    ap (λ f. bottomable f store t) ls ∙ grind (at)
+
 pub empty-node-null : (f L : ℕ) (store : List Node) → WellFormed store → (h : ℕ) (n : Node) → parts_below n h ≡ true → h < length store
     → ((k : ℕ) → empty f store k ≡ null (atoms f L store k))
-    → empty_node (λ k. empty f store k) n ≡ null (atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L n)
+    → empty_node (λ k. empty f store k) n ≡ null (atoms_node (λ j. atoms f L store j) (λ u. member_kinds store u) L n)
 empty-node-null f L store wf h Any b hl ih = refl
 empty-node-null f L store wf h Bottom b hl ih = refl
 empty-node-null f L store wf h (Nominal d) b hl ih = refl
@@ -241,8 +259,9 @@ empty-node-null f L store wf h (Vararg xs r) b hl ih =
 empty-node-null f L store wf h (TypeOf t) b hl ih =
     let tl : t < length store = grind (b, hl) in
     elim (dec_opt (get_elem? store t)) [
-      inl s ↦ sym (null-typ t (kinds store t) ∙ ap (λ o. null_n (elim o [ | some x ↦ kinds_node (length store) store x | none ↦ [] ])) s.1
-          ∙ kinds_node-some (length store) store s.0)
+      inl s ↦ sym (null-typ t (member_kinds store t)
+          ∙ ap (λ o. null_n (keep (λ k. not (eqb k builtins-TYPEOFBOTTOM) || bottomable (length store) store t) (elim o [ | some x ↦ kinds_node (length store) store x | none ↦ [] ]))) s.1
+          ∙ keep_node-some (length store) store (bottomable (length store) store t) s.0 (λ e. bottomable-bottom store t (s.1 ∙ ap some e)))
     | inr nn ↦ absurd (lt-some store t tl nn)
     ]
 
@@ -256,30 +275,30 @@ empty-null (suc f) L store wf h =
         let at = s.1 in
         ap (λ o. elim o [ | some x ↦ empty_node (λ k. empty f store k) x | none ↦ true ]) at
           ∙ empty-node-null f L store wf h n (wf h n at) (some-in store h n at) (λ k. empty-null f L store wf k)
-          ∙ sym (ap (λ l. null l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L x | none ↦ [] ]) at))
+          ∙ sym (ap (λ l. null l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. member_kinds store u) L x | none ↦ [] ]) at))
     | inr nn ↦
         ap (λ o. elim o [ | some x ↦ empty_node (λ k. empty f store k) x | none ↦ true ]) nn
-          ∙ sym (ap (λ l. null l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L x | none ↦ [] ]) nn))
+          ∙ sym (ap (λ l. null l) (ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. member_kinds store u) L x | none ↦ [] ]) nn))
     ]
 
 -- ---- The parts' answers
 
 pub atoms-none : (f L : ℕ) (store : List Node) (h : ℕ) → get_elem? store h ≡ none → atoms f L store h ≡ []
 atoms-none zero L store h nn = refl
-atoms-none (suc f) L store h nn = ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. kinds store u) L x | none ↦ [] ]) nn
+atoms-none (suc f) L store h nn = ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms f L store j) (λ u. member_kinds store u) L x | none ↦ [] ]) nn
 
 -- A stored type's atoms, through its node.
 pub atoms-at : (store : List Node) (h : ℕ) (n : Node) → get_elem? store h ≡ some n
-    → atoms (length store) (bound store) store h ≡ atoms_node (λ j. atoms (length store - 1) (bound store) store j) (λ u. kinds store u) (bound store) n
+    → atoms (length store) (bound store) store h ≡ atoms_node (λ j. atoms (length store - 1) (bound store) store j) (λ u. member_kinds store u) (bound store) n
 atoms-at store h n at =
     let fl : length store ≡ suc (length store - 1) = omega (some-lt store h n at) in
     ap (λ f. atoms f (bound store) store h) fl
-      ∙ ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms (length store - 1) (bound store) store j) (λ u. kinds store u) (bound store) x | none ↦ [] ]) at
+      ∙ ap (λ o. elim o [ | some x ↦ atoms_node (λ j. atoms (length store - 1) (bound store) store j) (λ u. member_kinds store u) (bound store) x | none ↦ [] ]) at
 
 pub cover-none : (g : ℕ) (store : List Node) (ds : List Decl) (p : Atom) (b : ℕ) → get_elem? store b ≡ none → cover g store ds p b ≡ false
 cover-none zero store ds p b nn = refl
 cover-none (suc g) store ds p b nn =
-    ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover g store ds q k) (EQ g store ds) (λ u. kinds store u) ds p x | none ↦ false ]) nn
+    ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover g store ds q k) (EQ g store ds) (λ u. member_kinds store u) ds p x | none ↦ false ]) nn
 
 -- A part's atoms, covered at `deep store`, are `is_sub`.
 pub part-sub : (store : List Node) (ds : List Decl) → WellFormed store → (x b : ℕ) → suc x ≤ length store - 1
@@ -332,7 +351,7 @@ union-member store ds wf a b ys al at h =
     let L = length store in
     let yb : all_below ys L ≡ true = below-mono ys b L (grind (some-lt store b (Union ys) at)) (wf b (Union ys) at) in
     covered-intro (λ p. cover (deep store) store ds p b) (atoms L (bound store) store a) (λ p i.
-      ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover (L * suc L) store ds q k) (EQ (L * suc L) store ds) (λ u. kinds store u) ds p x | none ↦ false ]) at
+      ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover (L * suc L) store ds q k) (EQ (L * suc L) store ds) (λ u. member_kinds store u) ds p x | none ↦ false ]) at
         ∙ any-cover store ds wf a al p i ys yb h)
 
 -- ---- The theorem
@@ -341,7 +360,7 @@ union-member store ds wf a b ys al at h =
 pub tup-base : (store : List Node) (ds : List Decl) → (a : ℕ) (xs : List ℕ) → get_elem? store a ≡ some (Tuple xs) → (b : ℕ) (m : Node)
     → get_elem? store b ≡ some m
     → is_sub store ds a b ≡ all_ps (λ ps. covers_node (λ q k. cover (length store * suc (length store)) store ds q k)
-        (EQ (length store * suc (length store)) store ds) (λ u. kinds store u) ds (atup ps) m)
+        (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds (atup ps) m)
         (product (map (λ j. atoms (length store - 1) (bound store) store j) xs))
 tup-base store ds a xs at b m bt =
     let L = length store in
@@ -349,8 +368,8 @@ tup-base store ds a xs at b m bt =
     ap (λ l. all_covered (λ p. cover (deep store) store ds p b) l) (atoms-at store a (Tuple xs) at)
       ∙ covered-atup (λ p. cover (deep store) store ds p b) P
       ∙ all_ps-ext (λ ps. cover (deep store) store ds (atup ps) b)
-          (λ ps. covers_node (λ q k. cover (L * suc L) store ds q k) (EQ (L * suc L) store ds) (λ u. kinds store u) ds (atup ps) m) P
-          (λ ps. ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover (L * suc L) store ds q k) (EQ (L * suc L) store ds) (λ u. kinds store u) ds (atup ps) x | none ↦ false ]) bt)
+          (λ ps. covers_node (λ q k. cover (L * suc L) store ds q k) (EQ (L * suc L) store ds) (λ u. member_kinds store u) ds (atup ps) m) P
+          (λ ps. ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover (L * suc L) store ds q k) (EQ (L * suc L) store ds) (λ u. member_kinds store u) ds (atup ps) x | none ↦ false ]) bt)
 
 -- An element's emptiness is its atoms' at the part's fuel.
 pub empty-part : (store : List Node) → WellFormed store → (x : ℕ) → suc x ≤ length store - 1
@@ -366,7 +385,7 @@ pub tup-node-case : (f : ℕ) (store : List Node) (ds : List Decl) → WellForme
         ≡ all_covered (λ p. cover (length store * suc (length store)) store ds p y) (atoms (length store - 1) (bound store) store x))
     → tup_node (λ x y. fast_sub f store ds x y) (λ k. empty (length store) store k) store ds a xs b m
       ≡ all_ps (λ ps. covers_node (λ q k. cover (length store * suc (length store)) store ds q k)
-          (EQ (length store * suc (length store)) store ds) (λ u. kinds store u) ds (atup ps) m)
+          (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds (atup ps) m)
           (product (map (λ j. atoms (length store - 1) (bound store) store j) xs))
 tup-node-case f store ds wf ih a xs at al xb b Any bt bl es rs =
     sym (all_ps-true (product (map (λ j. atoms (length store - 1) (bound store) store j) xs)))

@@ -13,8 +13,8 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/types/driver/types_driver_unprove
 ```
 
 - **Input:** `normal p`, `idem p`, `sub p`, `flags p` or `layout p`, a program as its bytes in hex. Each byte is:
-  - a leaf, 0 to 14: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
-    `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`;
+  - a leaf, 0 to 15: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
+    `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`, `Core.TypeofBottom`;
   - 64: `Type{t}` of the top `t` (#562). As in Julia, `Type{Type{Union{}}}` is built as
     `Type{Core.TypeofBottom}`, the equal type its cache gives back;
   - `16 + n` (n from 1 to 4): the union of the top `n`;
