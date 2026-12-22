@@ -6,7 +6,7 @@ this page they were spread over the entry issue (#246), `AGENTS.md`, the `jattle
 maintainer's instructions to agents.
 
 The page describes; it doesn't run anything. A cycle planner is meant to read it with the recent
-history (the merges, the issues, #39) and the schedule order (`tools/schedule.py list`), and schedule the near future for task workers. So each activity
+history (the merges, the issues, #39) and the schedule order (`tools/python/schedule.py list`), and schedule the near future for task workers. So each activity
 gives:
 - its **trigger**: an event, or a cadence;
 - what it **does**;
@@ -53,7 +53,7 @@ decision that is the maintainer's.
 
 The tracker (https://claude.ai/artifact/533mgg18Kk1yuMFNYikVYM) shows the open work by iteration
 (its Schedule view) or by dependency (its Dependencies view). The schedule project
-(https://github.com/users/crutcher/projects/4, read with `tools/schedule.py list`) holds the order
+(https://github.com/users/crutcher/projects/4, read with `tools/python/schedule.py list`) holds the order
 to take it in, and the two-week iteration that order puts each issue in.
 
 ### Decisions: before every cycle
@@ -73,7 +73,7 @@ old, or there is none, run a pass (below) before picking feature work.
 ### Pick: choose the next item
 
 - Take the current iteration's highest-ranked open item whose blockers are closed, under the work in
-  progress: `tools/schedule.py list` prints the open issues in schedule order, first to last, each
+  progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
   with its iteration. The order is the "Jattle schedule" project
   (https://github.com/users/crutcher/projects/4), which the maintainer reshuffles by dragging; it is
   separate from the "blocked by" links, which still say what can start (the tracker's Dependencies
@@ -126,7 +126,7 @@ an issue or one step of it. Its exits:
 
 - Plant a bug for each claim, and see the build refuse it.
 - When a proof passes on the first try, plant a false conclusion in it too.
-- Use `tools/plant.py` (#650): it backs each file up, restores and checks it, and refuses a second
+- Use `tools/python/plant.py` (#650): it backs each file up, restores and checks it, and refuses a second
   run at once. Never `git checkout FILE`: it throws away uncommitted work.
 
 **Evidence:** the commit message's "Checked:" lines name the plants.
@@ -134,20 +134,20 @@ an issue or one step of it. Its exits:
 ### Check: the tests that apply
 
 - `bazel test //...`.
-- Against Julia, where there is a driver: `tools/difftest.py`, hand-picked edges, and conformance
+- Against Julia, where there is a driver: `tools/python/difftest.py`, hand-picked edges, and conformance
   outputs regenerated with `tests/conformance/regenerate.sh`.
-- For a foundation library: its laws (`check`, `expect`) and a mutation run (`tools/mutants.py`),
+- For a foundation library: its laws (`check`, `expect`) and a mutation run (`tools/python/mutants.py`),
   with each survivor explained.
 
 ### Land: one layer becomes a merge
 
 1. Commit. The message says what changed and how it was checked, and ends with the session's
    trailer lines. A new public contract or theorem gets a row in its crate's `PROOFS.md`, and a
-   status that changed is changed there (#369; `tools/proof_ledger.py` checks the ledgers in
+   status that changed is changed there (#369; `tools/python/proof_ledger.py` checks the ledgers in
    presubmit).
 2. Run the presubmit, which is the only gate, since there is no CI:
-   - the full `tools/presubmit.sh` on a single PR, or on the top layer of a stack;
-   - `tools/presubmit.sh --smoke BASE` between the layers of a stack.
+   - the full `tools/shell/presubmit.sh` on a single PR, or on the top layer of a stack;
+   - `tools/shell/presubmit.sh --smoke BASE` between the layers of a stack.
    It runs long, so run it in the background, and don't edit that tree while it runs.
 3. Push, and open the PR. The body says what changed and how it was checked.
 4. Wait until GitHub's mergeable state is known, then squash-merge, with `(#PR)` in the subject: `gh pr merge N --squash
@@ -200,7 +200,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | A utility existed but wasn't found, or was misused | An issue labelled `findability`; fix the docs, the index (`docs/LIBRARIES.md`) or the grouping | the label |
 | A constraint from another component | Ask whether that component is drawn too narrowly; generalise it when the result is a natural object | the design issue |
 | Work turns up along the way | A new issue under the epic it serves, with blocked-by links. Plans aren't kept in files | the tracker |
-| An issue is filed | Add it to the schedule project, last in the order: `tools/schedule.py add N` | `tools/schedule.py list`; the tracker's `rank` |
+| An issue is filed | Add it to the schedule project, last in the order: `tools/python/schedule.py add N` | `tools/python/schedule.py list`; the tracker's `rank` |
 | A choice that is the maintainer's | A `decision` question on the issue, and continue on the stated assumption | the label |
 | The maintainer answers a `decision` | Act at once (see `Decisions`) | the issue |
 | A message from the maintainer that is ambiguous, or that conflicts with the code | Ask before acting; don't silently swap in a corrected reading | the conversation |
@@ -211,7 +211,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
-| Tracker refresh | every merge, at least every few | inline: `tools/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
+| Tracker refresh | every merge, at least every few | inline: `tools/python/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/python/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; and review `scratch/spill/`: act on each candidate's index fix (PITFALLS, a skill note, `docs/LIBRARIES.md`, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |

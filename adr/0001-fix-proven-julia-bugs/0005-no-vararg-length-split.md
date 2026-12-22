@@ -42,5 +42,5 @@ julia> Base.morespecific(Union{Tuple{Vararg{Number}}, Union}, Union{Tuple{}, Int
 false   # Jattle: `a <: b`, so `b` isn't more specific; Julia, not seeing `a <: b`, says `b` is
 ```
 
-The difftest's oracle (`tools/difftest/specificity.jl`) answers such cases by Julia's specificity
+The difftest's oracle (`tools/julia/difftest/specificity.jl`) answers such cases by Julia's specificity
 rules with the fixed `<:`, and `Base.morespecific` everywhere else.

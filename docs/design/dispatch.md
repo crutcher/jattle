@@ -229,7 +229,7 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 - **The checks.** A transcription can only be checked against what it transcribes, so the
   evidence is the difftest:
   - a driver prints `more_specific` for pairs of type expressions;
-  - `tools/difftest.py` compares them with `Base.morespecific`, over a generator of Stage A
+  - `tools/python/difftest.py` compares them with `Base.morespecific`, over a generator of Stage A
     types (tuples, `Vararg`s, unions, `Type{}` and kinds) and the survey's hand-picked cases.
 - **The theorems**, for what dispatch relies on:
   - irreflexive;
@@ -240,7 +240,7 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 - **The code.** `specific.rt`, proved equal to the spec, as `subtype.rt` is to `is_sub`.
 - **Done (#638):** the spec, the code, and the difftest's op `ms`.
   - **Julia's `<:` departures carry through.** Where ADR 0001's case 0005 changes the answer, the
-    oracle answers by Julia's rules with the fixed `<:` (`tools/difftest/specificity.jl`). That
+    oracle answers by Julia's rules with the fixed `<:` (`tools/julia/difftest/specificity.jl`). That
     model agreed with `Base.morespecific` on 300,000 pairs when given Julia's `<:`.
   - **`<:` is the faster decision.** It is `is_sub` in a well-formed store, so `more_specific`
     requires one (`well_formed`).

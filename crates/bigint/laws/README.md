@@ -40,6 +40,6 @@ failed with both sides.
 ## How it is checked
 
 - **Tests only.** The properties are `#[cfg(test)]` code; the crate has no specs of its own.
-- **Mutation testing:** `tools/mutants.py bigint` runs every test under `crates/bigint`, these laws
+- **Mutation testing:** `tools/python/mutants.py bigint` runs every test under `crates/bigint`, these laws
   included, against each mutant of `bigint`.
-- **Julia:** `tools/difftest.py bigint` compares the same operations with Julia's `BigInt`.
+- **Julia:** `tools/python/difftest.py bigint` compares the same operations with Julia's `BigInt`.

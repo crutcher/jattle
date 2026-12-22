@@ -1,7 +1,7 @@
 # eval_driver_unproved: M4 programs and builtins, a line at a time
 
 Runs M4 programs, and calls [`eval`](..)'s builtins, on lines of standard input, for the differential test against Julia
-([`tools/difftest.py`](../../../tools/difftest.py) `eval`). The interpreter is proved; this driver is
+([`tools/python/difftest.py`](../../../tools/python/difftest.py) `eval`). The interpreter is proved; this driver is
 unproved because it only reads and writes.
 
 ## Running it
@@ -19,7 +19,7 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
   - `floatlit t`: the literal `t` (its bytes in hex) run as a program: `f` and its float's bits
     in hex, or how it ends (`error` if it doesn't parse).
   - `call k n t1 v1 t2 v2 t3 v3`, each word in hex:
-    - `k` is the builtin's index in [`tools/difftest/eval.jl`](../../../tools/difftest/eval.jl)'s
+    - `k` is the builtin's index in [`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl)'s
       `NAMES`, which the driver's `name` lists in the same order.
     - The call takes the first `n` values (at most three).
     - Each value is a tag and a word: `0` an `Int64` (the word), `1` a `Bool` (the word's low bit),
@@ -37,8 +37,8 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
 ## How it is checked
 
 - **Unproved,** and tested only through the differential test.
-- **The oracle,** [`tools/difftest/eval.jl`](../../../tools/difftest/eval.jl), looks each name up in
+- **The oracle,** [`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl), looks each name up in
   Julia's `Base`. It calls the function on the values as a tuple, and captures what it prints.
-- **The operation tables:** `tools/difftest_test.py` checks that this driver's operations are those
+- **The operation tables:** `tools/python/difftest_test.py` checks that this driver's operations are those
   of `difftest.py` and of `eval.jl`. The names are listed twice, in `eval.jl`'s `NAMES` and the
   driver's `name`; a mismatch shows up as differences in the test.

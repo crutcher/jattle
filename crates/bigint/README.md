@@ -49,8 +49,8 @@ or `neg_ℤ (pos magnitude)`.
 ## How it is checked
 
 - **Proofs:** every contract is proved, and the build checks each one.
-- **Mutation testing:** `tools/mutants.py bigint --all` kills every mutant.
-- **Julia:** `tools/difftest.py bigint`, with signed operands biased to limb edges, compares each operation with Julia's `BigInt`.
+- **Mutation testing:** `tools/python/mutants.py bigint --all` kills every mutant.
+- **Julia:** `tools/python/difftest.py bigint`, with signed operands biased to limb edges, compares each operation with Julia's `BigInt`.
 - **Laws:** `crates/bigint/laws` states them as `check` properties with `expect` matchers on the integers themselves. `BigInt` has `PartialEq` and `Show`, in decimal, so a failure shows both values.
 
 ## Pitfalls

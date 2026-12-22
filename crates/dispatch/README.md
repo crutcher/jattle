@@ -49,7 +49,7 @@ means (`lemmas/Dispatch.antt`).
   `p(nothing, nothing)`, and that nothing is live before the methods' world.
   `redefinition_wins_by_world`: the newer of two type-equal entries wins, and the older still runs
   in the world before. Each case is as Julia 1.14.0-rc1 answers it.
-- **Against Julia** (layer 3b): `tools/difftest.py types`, op `dispatch`, through `types`' driver.
+- **Against Julia** (layer 3b): `tools/python/difftest.py types`, op `dispatch`, through `types`' driver.
   - **Each case:** a table of 1 to 4 signatures and a call.
   - **The oracle** defines each signature, in order, as a method of a fresh function. It finds the
     call's method with `which`, and tells ambiguity from no method as `showerror` does.

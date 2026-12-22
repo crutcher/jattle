@@ -1,7 +1,7 @@
 # base_driver_unproved: base's builtins, a line at a time
 
 Runs [`base`](..)'s builtins on lines of standard input, for the differential test against Julia
-([`tools/difftest.py`](../../../tools/difftest.py) `base`). The builtins are proved; this driver is
+([`tools/python/difftest.py`](../../../tools/python/difftest.py) `base`). The builtins are proved; this driver is
 unproved because it only reads and writes.
 
 ## Running it
@@ -34,7 +34,7 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
 ## How it is checked
 
 - **Unproved,** and tested only through the differential test.
-- **The oracle,** [`tools/difftest/base.jl`](../../../tools/difftest/base.jl), reinterprets the words
+- **The oracle,** [`tools/julia/difftest/base.jl`](../../../tools/julia/difftest/base.jl), reinterprets the words
   as `Int64` and applies Julia's own operators.
-- **The operation tables:** `tools/difftest_test.py` checks that this driver's operations are those
+- **The operation tables:** `tools/python/difftest_test.py` checks that this driver's operations are those
   of `difftest.py` and of `base.jl`.

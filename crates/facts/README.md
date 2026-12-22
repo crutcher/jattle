@@ -4,7 +4,7 @@ Lemmas about ℕ, its bits, lists, and binary64 floats, proved once and imported
 no code: its lemmas are in `lemmas/`, which Rattle serves as `Rattle.facts.specs.Lemmas.*`.
 
 **Use it when** a proof needs a fact about numbers, bits or lists that says nothing about your crate's
-own types. Search first: `tools/lemmas.py` searches this library together with AnTT's and Rattle's, so a
+own types. Search first: `tools/python/lemmas.py` searches this library together with AnTT's and Rattle's, so a
 fact that AnTT already has isn't added here again.
 
 **Not for** facts about one crate's specs (limbs, tokens, trees): those stay in that crate, or in a domain

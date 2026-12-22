@@ -1,7 +1,7 @@
 # ast_driver_unproved: ast's conversion, a line at a time
 
 Runs [`ast`](..)'s conversion on lines of standard input, for the differential test against
-JuliaSyntax ([`tools/difftest.py`](../../../tools/difftest.py) `ast`). The conversion is proved; this
+JuliaSyntax ([`tools/python/difftest.py`](../../../tools/python/difftest.py) `ast`). The conversion is proved; this
 driver is unproved because it only reads and writes.
 
 ## Running it
@@ -24,8 +24,8 @@ printf 'expr %s\n' $(printf '1 + x * 2' | xxd -p) | bazel-bin/crates/ast/driver/
 ## How it is checked
 
 - **Unproved,** and tested only through the differential test.
-- **The oracle,** [`tools/difftest/ast.jl`](../../../tools/difftest/ast.jl), prints JuliaSyntax's
+- **The oracle,** [`tools/julia/difftest/ast.jl`](../../../tools/julia/difftest/ast.jl), prints JuliaSyntax's
   `parseall(Expr, ...)` the same way, line numbers left out, and `error` on a `ParseError`; and
   `normalize_identifier` for `symbol`.
-- **The operation tables:** `tools/difftest_test.py` checks that this driver's operations are those
+- **The operation tables:** `tools/python/difftest_test.py` checks that this driver's operations are those
   of `difftest.py` and of `ast.jl`.

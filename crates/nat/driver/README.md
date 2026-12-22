@@ -1,7 +1,7 @@
 # nat_driver_unproved: Nat's operations, a line at a time
 
 Runs [`Nat`](..)'s operations on lines of standard input, for the differential test against Julia
-([`tools/difftest.py`](../../../tools/difftest.py) `nat`). `Nat` is proved; this driver is unproved
+([`tools/python/difftest.py`](../../../tools/python/difftest.py) `nat`). `Nat` is proved; this driver is unproved
 because it only reads and writes, through [`driver_unproved`](../../../tests/driver)'s IO and its own
 hex and byte helpers (`bytes_of`, `put_wide`). #140 would move its number text onto `Nat`'s proved
 `from_digits` and `to_digits(16)`, and its IO onto one proved `write_all`; #130 would test its round
@@ -19,7 +19,7 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/crates/nat/driver/nat_dri
 
 - **Input:** one operation a line, `op a b ...`, each operand in hex. Blank lines are skipped. The
   operations are those of `CRATES["nat"]` in `difftest.py` and of
-  [`tools/difftest/nat.jl`](../../../tools/difftest/nat.jl).
+  [`tools/julia/difftest/nat.jl`](../../../tools/julia/difftest/nat.jl).
 - **Output:** one line for each operation: a number in lowercase hex with no leading 0, `1` or `0` for
   a test (`lt`, `eq`, `testbit`), `none` where `Nat` gives `None` (`tz` of 0, `fromtext` of bad text),
   or `unknown` for an operation it doesn't know.
@@ -34,13 +34,13 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/crates/nat/driver/nat_dri
 ## How it is checked
 
 - **Unproved,** and not tested on its own: only through the differential test (#130).
-- **The differential test:** `tools/difftest.py nat` builds the driver, runs the regressions in
+- **The differential test:** `tools/python/difftest.py nat` builds the driver, runs the regressions in
   [`tests/difftest/nat/regressions.txt`](../../../tests/difftest/nat/regressions.txt) and 1000
   generated cases through it and through Julia's oracle
-  ([`tools/difftest/oracle.jl`](../../../tools/difftest/oracle.jl)), and reports each difference,
+  ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl)), and reports each difference,
   shrunk. A line that differs is a bug in the driver, in `Nat`, or in `nat.jl`.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
   `crates/nat/` or `tools/difftest*` changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`) isn't
   on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
-- **The operation tables:** `tools/difftest_test.py` checks that the operations this driver names
+- **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
   (`op == b"..."`) are those of `difftest.py` and of `nat.jl`.

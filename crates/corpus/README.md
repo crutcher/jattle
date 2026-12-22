@@ -9,7 +9,7 @@ summary. The files come from [`rattle_files`](../testfiles/README.md), so a test
 **Use it when** a part of Jattle is checked against Julia on files: the lexer and parser today, and
 the conformance harness (#5) and compliance tests (#120) next.
 
-**Not for** generated cases (that is `check`, or `tools/difftest.py` against Julia itself).
+**Not for** generated cases (that is `check`, or `tools/python/difftest.py` against Julia itself).
 
 ## Using it
 

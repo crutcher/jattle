@@ -2,7 +2,7 @@
 
 The baseline that every crate meets: libraries, binaries, drivers, test packages and conformance
 checks (#234). A foundation library meets the stricter standard of [LIBRARIES.md](LIBRARIES.md) on
-top of this. `tools/crate_docs.py` checks the parts that can be checked, and presubmit runs it.
+top of this. `tools/python/crate_docs.py` checks the parts that can be checked, and presubmit runs it.
 
 A crate is a package with a `rattle_library` or `rattle_binary` and a `src/`. Its **kind** decides
 what its README holds:
@@ -53,9 +53,9 @@ between the summary and **How it is checked**.
 - **A proved library** has tests or laws beyond its proofs, and each claim was checked by planting a
   bug and seeing the build refuse it.
 - **A proof ledger:** a top-level library crate has `PROOFS.md`, one row per claim it makes, with
-  its status and what it rests on (#369). `tools/proof_ledger.py` checks it, and `tools/crate_docs.py`
+  its status and what it rests on (#369). `tools/python/proof_ledger.py` checks it, and `tools/python/crate_docs.py`
   checks that it exists. The README's **How it is checked** tells the story, and the ledger lists the
   claims.
-- **Size:** under `tools/crate_size.py`'s budget, or with an issue to split it (#143).
+- **Size:** under `tools/python/crate_size.py`'s budget, or with an issue to split it (#143).
 - **Listed:** a library or lemma library has a row in [LIBRARIES.md](LIBRARIES.md); a tool, in
   [tools/README.md](../tools/README.md).

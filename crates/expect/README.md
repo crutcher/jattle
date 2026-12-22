@@ -7,7 +7,7 @@
 **Not for**:
 - Checks in shipped code. A test's failure prints and aborts; library code returns errors as values.
 - Generating values or shrinking them. That is [`check`](../check/src/lib.rt).
-- Comparing with Julia. That is `tools/difftest.py`.
+- Comparing with Julia. That is `tools/python/difftest.py`.
 
 ## A test
 

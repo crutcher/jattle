@@ -1,6 +1,6 @@
 # nat: proof ledger
 
-What `nat` claims, and how each claim stands (#369; the format is `tools/proof_ledger.py`'s).
+What `nat` claims, and how each claim stands (#369; the format is `tools/python/proof_ledger.py`'s).
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|

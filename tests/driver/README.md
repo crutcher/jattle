@@ -22,7 +22,7 @@ its round trips, such as hex to limbs and back, as `check` properties.
 | `put_hex_limbs(out, limbs)` | appends lowercase hex with no leading zeros, and `0` for zero |
 | `put_number(out, n)` | appends `n` in decimal |
 
-`outcome` writes an evaluator's results as [`tools/difftest/programs.jl`](../../tools/difftest/programs.jl)
+`outcome` writes an evaluator's results as [`tools/julia/difftest/programs.jl`](../../tools/julia/difftest/programs.jl)
 writes Julia's, for the `eval` and `lower` drivers:
 
 | Function | Does |
@@ -35,12 +35,12 @@ writes Julia's, for the `eval` and `lower` drivers:
 
 It is a library, not run on its own: a driver names `//tests/driver:driver_unproved` in its `deps`
 and does `use driver_unproved::{read_all, lines, words, ...}`. To see it work, run a driver (each
-one's README says how), or `tools/difftest.py CRATE`.
+one's README says how), or `tools/python/difftest.py CRATE`.
 
 ## How it is checked
 
 - **Unproved,** with no tests of its own (#130).
-- **Through the drivers:** every differential test (`tools/difftest.py nat`, `bigint`, `bigfloat`)
+- **Through the drivers:** every differential test (`tools/python/difftest.py nat`, `bigint`, `bigfloat`)
   sends its operands through `hex_limbs` and its answers through `put_hex_limbs`, and compares them
   with Julia's. A bug here shows as a difference in every crate at once.
 

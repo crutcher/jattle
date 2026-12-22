@@ -1,0 +1,1880 @@
+#!/usr/bin/env python3
+"""Differential testing of a crate against Julia: generated operations go through the crate's driver
+and through Julia, and the results must agree.
+
+    tools/python/difftest.py nat                       the regressions, then 1000 generated cases, seed 1
+    tools/python/difftest.py nat --fuzz 20000 --seed 7
+    tools/python/difftest.py nat --only mul            only some operations
+    tools/python/difftest.py nat --replay '3 1 0 2'    one case, from its stream of choices
+    tools/python/difftest.py nat --save                keep each shrunk failure as a regression
+    tools/python/difftest.py types --case-timeout 5    report a case the driver takes over 5 s on as too slow
+
+Each crate has a driver (a Rattle binary that reads `op a b ...` lines with operands in hex), and an
+operation table for Julia, `tools/julia/difftest/CRATE.jl`. The regressions in tests/difftest/CRATE/regressions.txt
+run every time.
+
+Cases are made as `crates/check` makes them (docs/design/testing.md): generators draw from a stream of
+choices, and the stream is the case. A failure is shrunk by shrinking its stream, so no kind of operand
+needs a shrinker of its own, and a shrunk case is always one the generators can make. A failure is
+printed as its operation line and its stream, which `--replay` runs again. Regressions are kept as
+operation lines, which stay the same when a generator changes and a stream would mean something else.
+"""
+
+import argparse
+import os
+import pathlib
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from toolkit import ROOT
+from toolkit import JULIA
+# How long one case may take in Julia, in seconds, before the run stops as hung (the first case includes
+# Julia's start and compiling).
+JULIA_PATIENCE = int(os.environ.get("DIFFTEST_PATIENCE", "300"))
+
+W = 1 << 64
+
+
+# ---- Choices
+
+class Choices:
+    """The stream of choices of one case: drawn at random, or replayed from a stream given. A replayed
+    draw takes the next choice, made no larger than its bound, and past the end it gives 0."""
+
+    LIMIT = 8192
+
+    def __init__(self, given=None, rng=None):
+        self.given = given
+        self.rng = rng
+        self.made = []
+
+    def draw(self, top):
+        """A number from 0 to `top`."""
+        i = len(self.made)
+        if i >= self.LIMIT:
+            value = 0
+        elif self.given is not None:
+            value = min(self.given[i], top) if i < len(self.given) else 0
+        else:
+            value = self.rng.randint(0, top)
+        self.made.append(value)
+        return value
+
+
+def more(c, average):
+    """Whether a sequence goes on. A 0 ends it, so a sequence shrinks by deleting elements."""
+    return c.draw(average) != 0
+
+
+# Edge values of a word, the simplest first. The same as crates/check's.
+EDGES = [0, 1, 2, W - 1, 1 << 63, (1 << 63) - 1, 1 << 32, (1 << 32) - 1, W - 2, 10]
+
+
+def edgy_word(c):
+    """Any word, an edge value about half the time."""
+    pick = c.draw(19)
+    if pick < len(EDGES):
+        return EDGES[pick]
+    return c.draw(W - 1)
+
+
+# ---- Operands
+
+def gen_nat(c):
+    """A natural of a few limbs, or now and then of many, each limb an edge value about half the time."""
+    average = 20 if c.draw(7) == 7 else 3
+    n, k = 0, 0
+    while k < 64 and more(c, average):
+        n += edgy_word(c) << (64 * k)
+        k += 1
+    return n
+
+
+def gen_ratio_num(c):
+    """A numerator for a ratio's float: any natural, or a small one shifted (ties, exact values)."""
+    if c.draw(2) == 0:
+        return (2 * c.draw(1 << 20) + 1) << c.draw(60)
+    return gen_nat(c)
+
+
+def gen_ratio_den(c):
+    """A denominator for a ratio's float, never 0: a power of ten (a decimal literal), a power of two
+    deep enough for subnormals and below, or any natural."""
+    k = c.draw(3)
+    if k == 0:
+        return 10 ** c.draw(400)
+    if k == 1:
+        return 2 ** c.draw(1200)
+    return gen_nat(c) or 1
+
+
+def gen_f64_print(c):
+    """A float's bits for printing: any pattern, or a value where Julia's layout changes (10^-6 to
+    10^8, so plain and exponent forms both), short decimals among them, and whole numbers."""
+    import struct
+    k = c.draw(3)
+    if k == 0:
+        return gen_f64_bits(c)
+    if k == 1:
+        x = float(c.draw(10 ** 6)) * 10.0 ** (c.draw(14) - 9)
+    elif k == 2:
+        x = float(c.draw(1 << 53)) / float(1 << c.draw(60))
+    else:
+        x = float(c.draw(10 ** 7))
+    if c.draw(1):
+        x = -x
+    return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+
+def gen_word(c):
+    return edgy_word(c)
+
+
+def gen_shift(c):
+    """A shift or a bit index: small, or near the edge of a limb."""
+    if c.draw(1) == 0:
+        return c.draw(400)
+    return max(0, 64 * c.draw(5) + c.draw(2) - 1)
+
+
+def gen_exponent(c):
+    """A small exponent, so that powers stay a few hundred limbs."""
+    return c.draw(20)
+
+
+# Julia's digits, and characters that aren't digits in any base. No space, sign or `_`, which Julia's
+# `parse` reads and `Nat::from_text` doesn't.
+TEXT_CHARS = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+NOT_DIGITS = b"!/:@[`{~"
+
+
+def gen_text(c):
+    """Text of up to 8 characters, mostly digits, as a number whose bytes are the text."""
+    out = bytearray()
+    for _ in range(c.draw(8)):
+        if c.draw(9) == 0:
+            out.append(NOT_DIGITS[c.draw(len(NOT_DIGITS) - 1)])
+        else:
+            out.append(TEXT_CHARS[c.draw(len(TEXT_CHARS) - 1)])
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_signed_text(c):
+    """Text as gen_text makes it, after a `-`, a `+` or neither."""
+    sign = [b"", b"-", b"+"][c.draw(2)]
+    digits = gen_text(c)
+    return int.from_bytes(sign + digits.to_bytes((digits.bit_length() + 7) // 8, "big"), "big")
+
+
+def gen_base(c):
+    """A base for digits: a common one, or any from 2 to 62."""
+    if c.draw(1) == 0:
+        return [2, 10, 16, 8, 36, 62][c.draw(5)]
+    return 2 + c.draw(60)
+
+
+def gen_precision(c):
+    """A precision in bits: a common one, or any from 1 to 300."""
+    if c.draw(1) == 0:
+        return [1, 2, 24, 53, 64, 113, 128, 63, 65][c.draw(8)]
+    return 1 + c.draw(299)
+
+
+def gen_mode(c):
+    return c.draw(3)
+
+
+def gen_bfmode(c):
+    """One of Julia's five rounding modes for BigFloat."""
+    return c.draw(4)
+
+
+def gen_f64(c):
+    """A Float64's bit pattern, by its fields: a sign, an exponent field at its edges (subnormals and
+    zero, the smallest normals, around 1, where integers stop being exact, the largest, and the
+    infinities and NaNs) or anywhere, and digits that are edgy or anywhere."""
+    sign = c.draw(1)
+    if c.draw(1) == 0:
+        field = [0, 1, 2, 1022, 1023, 1024, 1075, 1076, 2045, 2046, 2047][c.draw(10)]
+    else:
+        field = c.draw(2047)
+    digits = edgy_word(c) % (1 << 52) if c.draw(1) == 0 else [0, 1, (1 << 52) - 1, 1 << 51][c.draw(3)]
+    return (sign << 63) | (field << 52) | digits
+
+
+def gen_decexp(c):
+    """A decimal exponent within BigFloat's DECIMAL_LIMIT (30000): small, a few hundred, or near it."""
+    negative = c.draw(1) == 1
+    k = c.draw(2)
+    n = c.draw(30) if k == 0 else c.draw(400) if k == 1 else 30000 - c.draw(20)
+    return -n if negative else n
+
+
+def gen_float_text(c):
+    """Text for parse(BigFloat, ...), as a number whose bytes are the text: spaces, a sign, then a word
+    (inf, infinity, nan with a tail, @inf@, @nan@) in any case or a number (an optional 0x or 0b
+    prefix, digits, a point, and an exponent with e, p or @), then trailing spaces, Unicode ones too.
+    Sometimes a byte is replaced with any byte but a digit, 0 included. Exponents stay below 10000, so
+    that no text is past BigFloat's DECIMAL_LIMIT."""
+    out = bytearray()
+    for _ in range(c.draw(3) if c.draw(2) == 0 else 0):
+        out += [b" ", b"\t", b"\n", b"\x0b", b"\x0c", b"\r"][c.draw(5)]
+    out += [b"", b"", b"-", b"+"][c.draw(3)]
+    if c.draw(4) == 0:
+        word = [b"inf", b"infinity", b"nan", b"@inf@", b"@nan@", b"nan()", b"nan(x_1)", b"nan(", b"infin"][c.draw(8)]
+        out += bytes(ch ^ 32 if 97 <= ch <= 122 and c.draw(1) else ch for ch in word)
+    else:
+        prefix, digits = [(b"", b"0123456789"), (b"0x", b"0123456789abcdefABCDEF"), (b"0X", b"0123456789aF"),
+                          (b"0b", b"01"), (b"0B", b"01")][c.draw(4) if c.draw(1) else 0]
+        out += prefix
+        for _ in range(c.draw(6)):
+            out.append(digits[c.draw(len(digits) - 1)])
+        if c.draw(1):
+            out += b"."
+            for _ in range(c.draw(5)):
+                out.append(digits[c.draw(len(digits) - 1)])
+        if c.draw(1):
+            out += [b"e", b"E", b"p", b"P", b"@"][c.draw(4)]
+            out += [b"", b"-", b"+"][c.draw(2)]
+            for _ in range(c.draw(4)):
+                out.append(48 + c.draw(9))
+    for _ in range(c.draw(2) if c.draw(2) == 0 else 0):
+        out += [b" ", b"\t", "\u00a0".encode(), "\u2000".encode(), "\u3000".encode(), "\u0085".encode(), "\u202f".encode(), "\u2028".encode()][c.draw(7)]
+    if out and c.draw(7) == 0:
+        # Any byte but a digit, which could lengthen an exponent past the limit.
+        b = c.draw(255)
+        out[c.draw(len(out) - 1)] = 58 if 48 <= b <= 57 else b
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_float_literal(c):
+    """A float literal as Julia writes one, biased to the edges of Float64's and Float32's ranges:
+    decimal (exponent letter e or E, or f for a Float32) or hexadecimal (p), with `_` between some
+    digits, a point, and an exponent near where values overflow or round to zero. Some mantissas are
+    the edges themselves (the largest Float64, half the least subnormal, ...), at their full length."""
+
+    def digits(alphabet, n):
+        out = bytearray()
+        for i in range(n):
+            if i and c.draw(9) == 0:
+                out += b"_"
+            out.append(alphabet[c.draw(len(alphabet) - 1)])
+        return bytes(out)
+
+    def mantissa(alphabet, edges):
+        if c.draw(2) == 0:
+            return edges[c.draw(len(edges) - 1)]
+        out = b"0." + b"0" * c.draw(30) if c.draw(4) == 0 else b""
+        out += digits(alphabet, 1 + c.draw(19))
+        if not out.startswith(b"0.") and c.draw(1):
+            out += b"." + digits(alphabet, c.draw(12))
+        return out
+
+    def exponent(edges, top):
+        sign = [b"", b"-", b"+"][c.draw(2)]
+        n = edges[c.draw(len(edges) - 1)] + c.draw(4) - 2 if c.draw(3) else c.draw(top)
+        return sign + str(max(n, 0)).encode()
+
+    if c.draw(2) == 0:
+        edges = [b"1", b"1.8", b"1.fffffffffffff8", b"1.fffffffffffff", b"1.fffffffffffff7", b"1.0000000000001",
+                 b"1.fffffe", b"1.ffffff", b"1.fffffefffffff", b"0.8", b"2"]
+        return int.from_bytes(b"0x" + mantissa(b"0123456789abcdef", edges) + b"p"
+                              + exponent([0, 126, 128, 149, 150, 151, 1022, 1024, 1074, 1075, 1076, 1077], 3000), "big")
+    edges = [b"1.7976931348623157", b"1.7976931348623158", b"1.797693134862315807937", b"1.7976931348623159",
+             b"2.4703282292062327", b"2.4703282292062328", b"2.470328229206232720882", b"4.9406564584124654",
+             b"3.4028235", b"3.40282357", b"1.4012984643", b"7.006492321624085", b"7.0064923216240862", b"1"]
+    out = mantissa(b"0123456789", edges)
+    if c.draw(4):
+        out += [b"e", b"E", b"f"][c.draw(2)] + exponent([38, 39, 45, 46, 50, 307, 308, 309, 310, 323, 324, 325, 330, 400], 1000)
+    return int.from_bytes(out, "big")
+
+
+def gen_escape_text(c):
+    """The inside of a string literal, biased to escapes: plain bytes, `\\r\\n` and `\\r`, one-letter
+    escapes good and bad, `\\x`, `\\u` and `\\U` with too few, enough or too many hex digits (some out
+    of Unicode's range), octal escapes up to and past 255, multi-byte UTF-8, and a `\\` at the end."""
+    pieces = [b"a", b"Z", b" ", b"\r\n", b"\r", b"\n", "\u00e9".encode(), "\u2200".encode(), b"\\", b"\\n", b"\\t",
+              b"\\e", b"\\q", b"\\$", b"\\\"", b"\\x", b"\\u", b"\\U", b"\\0", b"\\3", b"\\7", b"\\8", b"{"]
+    hexes = b"0123456789abcdefABCDEFg"
+    out = bytearray()
+    for _ in range(c.draw(8)):
+        out += pieces[c.draw(len(pieces) - 1)]
+        for _ in range(c.draw(9) if c.draw(1) else 0):
+            out.append(hexes[c.draw(len(hexes) - 1)])
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_char_text(c):
+    """A character's bytes, as an error token starts with one, then maybe a byte more: control
+    characters and the ones `repr` names (`\\e`, `'`, `\\`; not NUL, which a text can't start with here),
+    printable ASCII, code points across
+    Unicode (unassigned, private use, format characters, the last one), and bad UTF-8: overlong forms,
+    surrogates, past U+10FFFF, a lone continuation, and a lead cut short."""
+    points = [7, 8, 9, 10, 11, 12, 13, 27, 31, 32, 39, 65, 92, 126, 127, 0x80, 0x85, 0xa0, 0xad, 0xe9, 0x378, 0x200b,
+              0x2028, 0x2200, 0xe000, 0xfeff, 0xfffd, 0xffff, 0x10000, 0x1f600, 0xe0001, 0x10ffff]
+    bad = [b"\xc0\x80", b"\xc1\xbf", b"\xe0\x80\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xf8\x88\x80\x80\x80",
+           b"\x80", b"\xbf", b"\xc3", b"\xe2\x88", b"\xf0\x9f\x98", b"\xff"]
+    k = c.draw(3)
+    if k == 0:
+        out = bad[c.draw(len(bad) - 1)]
+    else:
+        p = points[c.draw(len(points) - 1)] if k == 1 else c.draw(0x10ffff)
+        if 0xd800 <= p <= 0xdfff or p == 0:
+            p = 0xfffd
+        out = chr(p).encode("utf-8", "surrogatepass")
+    if c.draw(2) == 0:
+        out += [b"a", b"\x80", b"\xc3", b"'"][c.draw(3)]
+    return int.from_bytes(out, "big")
+
+
+def gen_invalid_text(c):
+    """An ErrorInvalidUTF8 token's text: one invalid character, or, as a string's text can be, several
+    characters with at least one invalid among them, and the ones `escape_string` treats apart (quotes,
+    `$`, `\\`, control characters, NUL before an octal digit, a hex digit after an unprintable
+    character, printable and unprintable Unicode)."""
+    out = bytearray(gen_one_invalid(c))
+    for _ in range(c.draw(5) if c.draw(1) else 0):
+        k = c.draw(2)
+        if k == 0:
+            piece = gen_one_invalid(c)
+        elif k == 1:
+            piece = [b'"', b"$", b"\\", b"\x00", b"0", b"7", b"a", b"F", b"g", b" ", b"\t", b"\n", b"\x1b", b"\x7f", b"\x01"][c.draw(14)]
+        else:
+            piece = ["\u00e9", "\u0085", "\u200b", "\U000e0001", "\u2200", "\U0001f600", "\u00a0"][c.draw(6)].encode()
+        # Before or after; never a NUL first, which the number that carries the text would lose.
+        out = bytearray(piece) + out if c.draw(1) and piece[0] != 0 else out + piece
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_one_invalid(c):
+    """One invalid character's bytes: a continuation byte without a lead, `F8` to `FF`, a lead cut
+    short, an overlong form, a surrogate, or a code point past U+10FFFF, continuation bytes at random."""
+
+    def cont(lo=0x80, hi=0xbf):
+        return bytes([lo + c.draw(hi - lo)])
+
+    k = c.draw(6)
+    if k == 0:
+        return cont()
+    if k == 1:
+        return bytes([0xf8 + c.draw(7)])
+    if k == 2:
+        lead = [0xc2 + c.draw(0xdf - 0xc2), 0xe1 + c.draw(0xec - 0xe1), 0xf1 + c.draw(2)][c.draw(2)]
+        need = 1 if lead < 0xe0 else 2 if lead < 0xf0 else 3
+        return bytes([lead]) + b"".join(cont() for _ in range(c.draw(need - 1)))
+    if k == 3:
+        form = [b"\xc0" + cont(), b"\xc1" + cont(), b"\xe0" + cont(0x80, 0x9f) + cont(), b"\xf0" + cont(0x80, 0x8f) + cont() + cont()]
+        return form[c.draw(3)]
+    if k == 4:
+        return b"\xed" + cont(0xa0, 0xbf) + cont()
+    lead = [0xf4, 0xf5, 0xf6, 0xf7][c.draw(3)]
+    return bytes([lead]) + (cont(0x90, 0xbf) if lead == 0xf4 else cont()) + cont() + cont()
+
+
+def gen_source_text(c):
+    """A few lines of Julia dense with what validate_tokens checks: strings and characters with
+    escapes (good and bad, and characters of several), float literals at the range edges, and error
+    tokens (invisible and unknown characters, invalid UTF-8, `**`, `1.+2`, a hex float without `p`, an
+    unterminated comment), among names, calls and assignments."""
+
+    def text(n):
+        return n.to_bytes((n.bit_length() + 7) // 8, "big")
+
+    def item():
+        k = c.draw(9)
+        if k == 0:
+            return b'"' + text(gen_escape_text(c)) + b'"'
+        if k == 1:
+            body = [b"a", b"\\n", b"\\x41", b"\\u2200", b"\\q", b"ab", b"\\777", "\u00e9".encode(), b"\\U110000", b""][c.draw(9)]
+            return b"'" + body + b"'"
+        if k == 2:
+            # A sign before a number is glued onto it, and its value reads past the sign.
+            sign = [b"", b"", b"-", b"+", "\u2212".encode()][c.draw(4)]
+            return sign + (text(gen_float_literal(c)) if c.draw(1) else str(c.draw(99)).encode())
+        if k == 3:
+            return ["\u200b".encode(), "\u00a0".encode(), b"\xff", b"\xed\xa0\x80", b"\xf5\x80\x80\x80", "\u2603".encode(), b"\x80"][c.draw(6)]
+        if k == 4:
+            return [b"x**y", b"1.+2", b"0x1.8", b"2.x", b"#= open", b"x = 1", b"f(x, 2)", b"[1, 2]"][c.draw(7)]
+        return [b"x", b"y", b"f(", b")", b"+", b"=", b"1", b"begin", b"end"][c.draw(8)]
+
+    out = bytearray()
+    for i in range(1 + c.draw(5)):
+        if i:
+            out += [b" ", b"\n", b"; ", b", "][c.draw(3)]
+        out += item()
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_int_literal(c):
+    """An integer literal: decimal, or `0x`, `0b` or `0o` and digits, with `_` between some and leading
+    zeros, short or past 128 bits."""
+    prefix, digits = [(b"", b"0123456789"), (b"0x", b"0123456789abcdefABCDEF"), (b"0b", b"01"), (b"0o", b"01234567")][c.draw(3)]
+    out = bytearray(prefix)
+    n = 1 + (c.draw(5) if c.draw(1) else c.draw(45))
+    for i in range(n):
+        if i and c.draw(7) == 0:
+            out += b"_"
+        out.append(digits[c.draw(len(digits) - 1)])
+    if out[0] == 48 and not prefix and len(out) > 1 and c.draw(1):
+        out[0] = 49
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_any_text(c):
+    """Julia-shaped text for the tree's shape: brackets, blocks and keywords (balanced or not),
+    operators, calls, macros, comments, strings and characters, interpolation, and indented
+    triple-quoted strings, whose indentation the parser steals from their chunks."""
+    pieces = [b"(", b")", b"[", b"]", b"{", b"}", b",", b";", b"\n", b" ", b"x", b"1", b"2.5", b"begin", b"end", b"if",
+              b"elseif", b"else", b"function", b"f(x)", b"=", b"+", b"-", b"*", b"->", b".", b"..", b"...", b"'", b'"s"',
+              b'"""\n  a\n  b\n  """', b'"""\n\ta $x\n\t"""', b'```\n  c\n ```', b"@m", b"::", b"<:", b"where", b"for i in 1:2",
+              b"let", b"try", b"catch", b"do", b"import A.B", b"using", b"export", b"#c", b"#= c =#", b"$", b":", b"?", b"&&", b"||",
+              b"'a'", b"return", b"struct S", b"module M", b"quote", b"\\", b"x...", b".+", b"[1 2; 3 4]", b"(;)", b"a.b", b"`cmd`"]
+    out = bytearray()
+    for _ in range(1 + c.draw(15)):
+        out += pieces[c.draw(len(pieces) - 1)]
+        if c.draw(2) == 0:
+            out += b" "
+    return int.from_bytes(bytes(out), "big")
+
+
+def m4_expr(c, depth):
+    """One of M4's expressions, nested `depth` deep."""
+    expr = lambda d: m4_expr(c, d)
+    k = c.draw(9) if depth > 0 else c.draw(3)
+    if k == 0:
+        # Decimal most often; hex, octal and binary (#308) now and then.
+        n = c.draw(1000)
+        # Within 64 bits: Julia makes a wider one a `@uint128_str` macro call, which ast doesn't (#293).
+        return [str(n), str(n), str(n), hex(n), oct(n), bin(n), hex(n * 2**50)][c.draw(6)].encode()
+    if k == 1:
+        return [b"x", b"y", b"zz", b"f"][c.draw(3)]
+    if k == 2:
+        return [b"true", b"false", b"nothing"][c.draw(2)]
+    if k == 3 or k == 4:
+        op = [b"+", b"-", b"*", b"/", b"%", b"^", b"==", b"!=", b"<", b"<=", b">", b">=", b"&&", b"||", b"\xc3\xb7"][c.draw(14)]
+        sp = b" " if c.draw(1) else b""
+        return expr(depth - 1) + sp + op + sp + expr(depth - 1)
+    if k == 5:
+        # In parentheses: `+` then `+(x;)` would lex as the `++` operator's call.
+        return b"(" + [b"-", b"!", b"+"][c.draw(2)] + expr(depth - 1) + b")"
+    if k == 6:
+        # Parentheses, and now and then a block in them, `(a; b)`, whose parse holds a TOMBSTONE (#308).
+        inner = [expr(depth - 1) for _ in range([1, 1, 1, 2, 3][c.draw(4)])]
+        return b"(" + b"; ".join(inner) + (b";" if c.draw(7) == 0 else b"") + b")"
+    if k == 7:
+        # Arguments, now and then a keyword one, bare or in parentheses (`kw` in Julia's Expr, #307).
+        def argument():
+            if c.draw(4) == 0:
+                kw = [b"x", b"y"][c.draw(1)] + b" = " + expr(depth - 1)
+                return b"(" + kw + b")" if c.draw(1) else kw
+            return expr(depth - 1)
+        positional = b", ".join(argument() for _ in range(c.draw(3)))
+        if c.draw(4) == 0:
+            # Parameters after a `;` (#327): Julia's Expr has them second, `kw` inside.
+            params = b", ".join([b"x = " + expr(depth - 1), expr(depth - 1), b"y = " + expr(depth - 1)][:1 + c.draw(2)])
+            return b"f(" + positional + b"; " + params + b")"
+        return b"f(" + positional + b")"
+    return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
+
+
+def gen_m4_expr(c):
+    """M4's expressions (#23, #284): integers (decimal, hex, octal, binary), names, `true`, `false`, `nothing`, arithmetic,
+    comparisons and their chains, `!`, unary minus, `&&`, `||`, parentheses and blocks in them, calls and assignment, as
+    statements separated by `;` or a line break. Floats wait for the evaluator's rounding (#289)."""
+    out = bytearray()
+    for i in range(1 + c.draw(2)):
+        if i:
+            out += [b"; ", b"\n"][c.draw(1)]
+        if c.draw(3) == 0:
+            out += [b"x", b"y"][c.draw(1)] + b" = "
+        out += m4_expr(c, c.draw(4))
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_m5_program(c):
+    """M5's statements (#332) around M4's expressions: `if`/`elseif`/`else`, `?:`, `while`, `for` (with `=`,
+    `in` or `∈`, and several iterations), `let`, `begin`, compound assignment, `local`, `global`, `break` and
+    `continue`, nested, separated by `;` or line breaks. Half are M4's programs, as before."""
+    if c.draw(1):
+        return gen_m4_expr(c)
+    name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
+    expr = lambda: m4_expr(c, c.draw(2))
+
+    def block(depth):
+        sep = [b"; ", b"\n"][c.draw(1)]
+        return sep.join(stmt(depth) for _ in range(c.draw(2))) if c.draw(5) else b""
+
+    def stmt(depth):
+        k = c.draw(12) if depth > 0 else 0
+        if k <= 1:
+            return expr()
+        if k == 2:
+            s = b"if " + expr() + b"\n" + block(depth - 1)
+            for _ in range(c.draw(2) if c.draw(1) else 0):
+                s += b"\nelseif " + expr() + b"\n" + block(depth - 1)
+            if c.draw(1):
+                s += b"\nelse\n" + block(depth - 1)
+            return s + b"\nend"
+        if k == 3:
+            return b"(" + expr() + b" ? " + expr() + b" : " + expr() + b")"
+        if k == 4:
+            return b"while " + expr() + b"\n" + block(depth - 1) + b"\nend"
+        if k == 5:
+            def spec():
+                return name() + [b" = ", b" in ", b" \xe2\x88\x88 "][c.draw(2)] + expr()
+            specs = b", ".join(spec() for _ in range(1 + (c.draw(3) == 0)))
+            return b"for " + specs + b"\n" + block(depth - 1) + b"\nend"
+        if k == 6:
+            binds = b", ".join([name(), name() + b" = " + expr()][c.draw(1)] for _ in range(c.draw(2)))
+            return b"let " + binds + b"\n" + block(depth - 1) + b"\nend"
+        if k == 7:
+            return b"begin\n" + block(depth - 1) + b"\nend"
+        if k == 8:
+            op = [b"+=", b"-=", b"*=", b"/=", b"%=", b"^=", b"&=", b"|=", b"\xc3\xb7="][c.draw(8)]
+            return name() + b" " + op + b" " + expr()
+        if k == 9:
+            word = [b"local ", b"global "][c.draw(1)]
+            return word + b", ".join([name(), name() + b" = " + expr()][c.draw(1)] for _ in range(1 + c.draw(1)))
+        if k == 10:
+            return [b"break", b"continue"][c.draw(1)]
+        return name() + b" = " + expr()
+
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(stmt(1 + c.draw(2)) for _ in range(1 + c.draw(2))), "big")
+
+
+def gen_def_program(c):
+    """Function definitions (#656), for ast's conversion: `function f(args) body end`, the short form
+    `f(args) = body` (whose body JuliaSyntax wraps in a block unless it is one), `function f end`, with
+    arguments plain or annotated (`x::Int`), a return type, `return`, and calls; the bodies M4's
+    expressions or M5's statements."""
+    fname = lambda: [b"f", b"g", b"+", b"h2"][c.draw(3)]
+    arg = lambda: [b"x", b"y", b"x::Int", b"y::Any", b"z::T"][c.draw(4)]
+    expr = lambda: m4_expr(c, c.draw(2))
+
+    def sig():
+        name = fname()
+        head = (b"(" + name + b")") if name == b"+" and c.draw(1) else name
+        s = head + b"(" + b", ".join(arg() for _ in range(c.draw(3))) + b")"
+        return s + b"::Int" if c.draw(3) == 0 else s
+
+    def body():
+        k = c.draw(3)
+        if k == 0:
+            return b"return " + expr()
+        if k == 1:
+            return b"begin " + expr() + b"; " + expr() + b" end"
+        if k == 2:
+            return b"(" + expr() + b"; " + expr() + b")"
+        return expr()
+
+    def stmt():
+        k = c.draw(4)
+        if k == 0:
+            return b"function " + sig() + b"\n" + body() + b"\nend"
+        if k == 1:
+            return b"function " + sig() + b" " + body() + b" end"
+        if k == 2:
+            return sig() + b" = " + body()
+        if k == 3:
+            return b"function " + fname() + b" end"
+        return fname() + b"(" + b", ".join(expr() for _ in range(c.draw(2))) + b")"
+
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(stmt() for _ in range(1 + c.draw(2))), "big")
+
+
+def gen_ast_program(c):
+    """For ast's conversion: a quarter function definitions (`gen_def_program`), the rest M5's programs."""
+    return gen_def_program(c) if c.draw(3) == 0 else gen_m5_program(c)
+
+
+def gen_def_run_program(c):
+    """Programs with function definitions to run (#656): one to three definitions, long and short forms,
+    with no parameters to two, plain or typed (`Int`, `Bool`, `Any`), a name now and then defined again
+    (a redefinition, or a second method), `return` from an `if`, and a body's own local; then calls of
+    them, printed. A body calls only functions defined before it, by other names, so no call recurses
+    and every program ends. The arguments are `Int64`s and `Bool`s, so some calls have no method, and
+    two methods of one name can be ambiguous (both `MethodError`). Type values (`Int`, `Bool`) are
+    atoms too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
+    `Core.TypeEgal{T}` (#655). Ends
+    with `nothing`, so that no function is the outcome."""
+    names = [b"f", b"g", b"h"]
+    params = [b"a", b"b"]
+    ops = [b"+", b"-", b"*", b"==", b"<", b"&", b"|"]
+    defined = []  # (name, arity)
+
+    def atom(scope):
+        k = c.draw(3)
+        if k == 0 and scope:
+            return scope[c.draw(len(scope) - 1)]
+        return [str(c.draw(9)).encode(), b"true", b"false", b"-2", b"Int", b"Bool"][c.draw(5)]
+
+    def expr(depth, scope, me):
+        k = c.draw(3) if depth > 0 else 0
+        if k == 0:
+            return atom(scope)
+        if k == 1:
+            return expr(depth - 1, scope, me) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1, scope, me)
+        callable_ = [(n, a) for (n, a) in defined if n != me]
+        if k == 2 and callable_:
+            n, a = callable_[c.draw(len(callable_) - 1)]
+            return n + b"(" + b", ".join(expr(depth - 1, scope, me) for _ in range(a)) + b")"
+        return b"(" + expr(depth - 1, scope, me) + b" < " + expr(depth - 1, scope, me) + b" ? " + expr(depth - 1, scope, me) + b" : " + expr(depth - 1, scope, me) + b")"
+
+    def definition():
+        me = names[c.draw(2)]
+        arity = c.draw(2)
+        ps = params[:arity]
+        sig = me + b"(" + b", ".join(p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type"][c.draw(6)] for p in ps) + b")"
+        body = expr(2, ps, me)
+        k = c.draw(2)
+        if k == 0:
+            text = sig + b" = " + body
+        elif k == 1:
+            text = b"function " + sig + b"\n    local t = " + body + b"\n    t\nend"
+        else:
+            cond = expr(1, ps, me) + b" < " + expr(1, ps, me)
+            text = b"function " + sig + b"\n    if " + cond + b"\n        return " + expr(1, ps, me) + b"\n    end\n    " + body + b"\nend"
+        defined.append((me, arity))
+        return text
+
+    stmts = [definition() for _ in range(1 + c.draw(2))]
+    for _ in range(1 + c.draw(2)):
+        n, a = defined[c.draw(len(defined) - 1)]
+        stmts.append(b"println(" + n + b"(" + b", ".join(atom([]) for _ in range(a)) + b"))")
+    stmts.append(b"nothing")
+    return int.from_bytes(b"\n".join(stmts), "big")
+
+
+def gen_lower_run_program(c):
+    """For lowering's runs: a quarter programs with definitions (`gen_def_run_program`), the rest M5's."""
+    return gen_def_run_program(c) if c.draw(3) == 0 else gen_m5_run_program(c)
+
+
+def gen_scope_known(c):
+    """Which of x, y, z and i are globals before the TLE, as a bitmask (#334)."""
+    return c.draw(15)
+
+
+def gen_scope_tle(c):
+    """One top-level expression over M5's scope constructs (#334): assignments, compound ones, reads,
+    `local` and `global` (with and without values), destructuring (`a, b = v`, nested, and after
+    `local` or `global`, #378), `let` (no, one or two bindings), `for` (one or two specs, over `1:2`, some
+    `outer`, #338),
+    `while false`, `if` and `begin`, nested. Loops end, so that Julia's include does."""
+    name = lambda: [b"x", b"y", b"z", b"i"][c.draw(3)]
+    expr = lambda: [name(), b"1", name() + b" + 1"][c.draw(2)]
+
+    def block(depth):
+        return b"\n".join(stmt(depth) for _ in range(c.draw(2)))
+
+    def pattern():
+        return [name() + b", " + name(), b"(" + name() + b", (" + name() + b", " + name() + b"))", name() + b","][c.draw(2)]
+
+    def stmt(depth):
+        k = c.draw(10) if depth > 0 else c.draw(4)
+        if k == 0:
+            if c.draw(3) == 0:
+                # Now and then from a tuple literal, short of the pattern too (Julia's syntax error).
+                rhs = [expr(), b"(" + expr() + b",)", b"(1, 2)"][c.draw(2)]
+                return pattern() + b" = " + rhs
+            return name() + b" = " + expr()
+        if k == 1:
+            return name() + b" += 1"
+        if k == 2:
+            return name()
+        if k == 3:
+            return b"local " + [name(), name() + b" = " + expr(), name() + b", " + name(), pattern() + b" = " + expr()][c.draw(3)]
+        if k == 4:
+            return b"global " + [name(), name() + b" = " + expr(), pattern() + b" = " + expr()][c.draw(2)]
+        if k == 5:
+            binds = [b"", b" " + name(), b" " + name() + b" = " + expr(), b" " + name() + b" = " + expr() + b", " + name()][c.draw(3)]
+            return b"let" + binds + b"\n" + block(depth - 1) + b"\nend"
+        if k == 6:
+            spec_var = [b"", b"outer "][c.draw(1) if c.draw(2) == 0 else 0] + name()
+            if c.draw(3) == 0:
+                spec_var = b"(" + name() + b", " + name() + b")"
+            specs = spec_var + b" = 1:2" + ([b"", b", " + name() + b" = 1:2"][c.draw(1)])
+            return b"for " + specs + b"\n" + block(depth - 1) + b"\nend"
+        if k == 7:
+            return b"while false\n" + block(depth - 1) + b"\nend"
+        if k == 8:
+            return b"if true\n" + block(depth - 1) + b"\nelse\n" + block(depth - 1) + b"\nend"
+        return b"begin\n" + block(depth - 1) + b"\nend"
+
+    return int.from_bytes(stmt(1 + c.draw(2)), "big")
+
+
+def gen_m5_run_program(c):
+    """M5 programs that end, to run (#335): M5's statements over Int64, Bool and `nothing`. `if`/`elseif`/`else`,
+    `?:`, `while`, `let`, `begin`, `local`, `global`, compound assignment, `break` and `continue` (in loops
+    only), `print` and `println`. Each `while` counts on a counter of its own (`k1`, `k2`, `k3` by depth, set
+    to 0 just before it), so that it runs at most three times. Tuples (#378) are held only in `tt`, which
+    no other expression names, with scalar elements, and meet only indexing, `length`, `==`, `===` and
+    printing (nested there): Julia orders tuples with `<`, which M5 doesn't. Destructuring (#378): a
+    pattern of distinct names (nested, or after `local` or `global`) from a tuple literal (fewer elements
+    than names is Julia's syntax error), from `tt`, or from a scalar. `for` (#338) over a short
+    range (of small literals, empty too), a tuple literal, `tt`, or a scalar (a number iterates once,
+    `nothing` not at all), with one or two specs, `break` and `continue`, some `outer`, and some a
+    pattern of names (#390). `print` and `println` take keyword arguments now and then (#379), inline
+    or after a `;`. Implicit multiplication (`2x`, `3(…)`, #395). Not yet: `^`, strings, and literals no
+    `Int64` holds."""
+    name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
+    ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
+
+    def expr(depth):
+        k = c.draw(7) if depth > 0 else c.draw(2)
+        if k == 0:
+            return [str(c.draw(20)).encode(), b"true", b"false", b"nothing", b"-3"][c.draw(4)]
+        if k == 1 or k == 2:
+            return name()
+        if k == 3:
+            return expr(depth - 1) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1)
+        if k == 4:
+            if c.draw(3) == 0:
+                # Implicit multiplication (#395): a number before a name or a parenthesized expression.
+                return str(c.draw(9)).encode() + [name(), b"(" + expr(depth - 1) + b")"][c.draw(1)]
+            return [b"-", b"!"][c.draw(1)] + b"(" + expr(depth - 1) + b")"
+        if k == 5:
+            return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
+        if k == 6:
+            return b"(" + test(depth - 1) + b" ? " + expr(depth - 1) + b" : " + expr(depth - 1) + b")"
+        if k == 7 and c.draw(3) == 0:
+            return tuple_expr(depth - 1)
+        return b"(" + name() + b" = " + expr(depth - 1) + b")"
+
+    def test(depth):
+        # A condition: a comparison most often, so that more programs take their branches than stop at
+        # a TypeError.
+        if c.draw(3) == 0:
+            return expr(depth)
+        cmp = [b"<", b"<=", b"==", b"!=", b">", b">="][c.draw(5)]
+        return expr(depth) + b" " + cmp + b" " + expr(depth)
+
+    def argument(depth):
+        # `(x = v)` in a call is a keyword argument, which lowering doesn't take yet: in a block, it is
+        # an assignment.
+        a = expr(depth)
+        if not re.match(rb"\((x|y|i|zz) = ", a):
+            return a
+        depth_at = 0
+        for at, ch in enumerate(a):
+            depth_at += (ch == ord("(")) - (ch == ord(")"))
+            if depth_at == 0:
+                # The assignment's parentheses close at `at`: the whole argument only if that's the end.
+                return b"begin " + a[1:-1] + b" end" if at == len(a) - 1 else a
+        return a
+
+    def call_args():
+        # Positional arguments; now and then keyword ones too (#379), inline (bare or in parentheses) or
+        # after a `;` (a bare name there is `name = name`), their names distinct but now and then
+        # (Julia's syntax error, #397).
+        args = [argument(c.draw(2)) for _ in range(c.draw(2))]
+        if c.draw(3) != 0:
+            return b", ".join(args)
+        kw_names = [b"x", b"y", b"i", b"zz"]
+        repeat = c.draw(7) == 0
+        take = lambda: kw_names[c.draw(len(kw_names) - 1)] if repeat else kw_names.pop(c.draw(len(kw_names) - 1))
+        for _ in range(c.draw(2)):
+            kw = take() + b" = " + expr(c.draw(2))
+            args.insert(c.draw(len(args)), b"(" + kw + b")" if c.draw(2) == 0 else kw)
+        params = []
+        for _ in range(c.draw(2)):
+            params.append(take() if c.draw(2) == 0 else take() + b" = " + expr(c.draw(2)))
+        return b", ".join(args) + ((b"; " + b", ".join(params)) if params or c.draw(3) == 0 else b"")
+
+    def tuple_lit(depth):
+        # `(a,)` for one element; an element that is an assignment is in `begin … end`, since in a
+        # tuple's parentheses it would be a named tuple's.
+        items = [argument(c.draw(max(depth, 0))) for _ in range(c.draw(3))]
+        if len(items) == 1:
+            return b"(" + items[0] + b",)"
+        return b"(" + b", ".join(items) + b")"
+
+    def destructure(depth):
+        # Distinct names; a tuple literal on the right has at least as many elements as the pattern.
+        names = [b"x", b"y", b"i", b"zz"]
+        rng_names = []
+        for _ in range(2 + c.draw(1)):
+            rng_names.append(names.pop(c.draw(len(names) - 1)))
+        if c.draw(2) == 0:
+            pattern = rng_names[0] + b", (" + b", ".join(rng_names[1:]) + b",)" if len(rng_names) == 2 else rng_names[0] + b", (" + rng_names[1] + b", " + rng_names[2] + b")"
+            inner = b"(" + b", ".join(argument(0) for _ in range(len(rng_names) - 1)) + (b",)" if len(rng_names) == 2 else b")")
+            rhs = [b"(" + argument(depth) + b", " + inner + b")", b"tt", expr(depth)][c.draw(2)]
+        else:
+            pattern = b", ".join(rng_names)
+            extra = c.draw(1)
+            rhs = [b"(" + b", ".join(argument(depth) for _ in range(len(rng_names) + extra)) + b")", b"tt", expr(depth),
+                   b"(" + b", ".join(reversed(rng_names)) + b")", b"(" + argument(depth) + b",)"][c.draw(4)]
+        word = [b"", b"", b"local ", b"global "][c.draw(3)]
+        return word + pattern + b" = " + rhs
+
+    def tuple_expr(depth):
+        if c.draw(3) == 0:
+            # #405: `first`/`last` of a range and a count, and several indices (trailing `1`s).
+            small = lambda: [b"0", b"1", b"2", b"3", b"-1"][c.draw(4)]
+            rng = b"(" + small() + b":" + small() + b")"
+            idx = lambda: [b"1", b"2", b"0", b"true", b"i"][c.draw(4)]
+            return [b"length(" + [b"first", b"last"][c.draw(1)] + b"(" + rng + b", " + [b"0", b"2", b"9", b"-1", b"true", b"i"][c.draw(5)] + b"))",
+                    rng + b"[" + idx() + b", " + idx() + b"]",
+                    name() + b"[" + idx() + b", " + idx() + b"]"][c.draw(2)]
+        k = c.draw(4)
+        if k == 0:
+            return b"tt[" + [b"0", b"1", b"2", b"3", b"-1", b"true", b"false", b"i"][c.draw(7)] + b"]"
+        if k == 1:
+            return b"length(" + [b"tt", tuple_lit(depth)][c.draw(1)] + b")"
+        if k == 2:
+            return b"(tt " + [b"==", b"!=", b"==="][c.draw(2)] + b" " + tuple_lit(depth) + b")"
+        if k == 3:
+            return tuple_lit(depth) + b"[" + [b"1", b"2", b"true"][c.draw(2)] + b"]"
+        return b"length(" + argument(depth) + b")"
+
+    def block(depth, loop):
+        sep = [b"; ", b"\n"][c.draw(1)]
+        return sep.join(stmt(depth, loop) for _ in range(c.draw(3)))
+
+    def stmt(depth, loop):
+        if c.draw(5) == 0:
+            # Tuples: `tt` set, printed (nested too), or read; or a destructuring.
+            if c.draw(2) == 0:
+                return destructure(1)
+            k = c.draw(2)
+            if k == 0:
+                return b"tt = " + tuple_lit(1)
+            if k == 1:
+                inner = [b"tt", tuple_lit(1), b"(" + tuple_lit(0) + b", tt)"][c.draw(2)]
+                return [b"print(", b"println("][c.draw(1)] + inner + b")"
+            return tuple_expr(1)
+        k = c.draw(11) if depth > 0 else c.draw(3)
+        if k == 0:
+            return name() + b" = " + expr(c.draw(2))
+        if k == 1:
+            op = [b"+=", b"-=", b"*=", b"\xc3\xb7=", b"%=", b"&=", b"|="][c.draw(6)]
+            return name() + b" " + op + b" " + expr(c.draw(1))
+        if k == 2:
+            return [b"print(", b"println("][c.draw(1)] + call_args() + b")"
+        if k == 3:
+            # Now and then an `&` (#405): Julia's invalid syntax, ahead of the statement's other errors.
+            return expr(c.draw(3)) if c.draw(31) else b"print(&" + name() + b")"
+        if k == 4:
+            s = b"if " + test(c.draw(2)) + b"\n" + block(depth - 1, loop)
+            for _ in range(c.draw(2) if c.draw(1) else 0):
+                s += b"\nelseif " + test(c.draw(2)) + b"\n" + block(depth - 1, loop)
+            if c.draw(1):
+                s += b"\nelse\n" + block(depth - 1, loop)
+            return s + b"\nend"
+        if k == 5 and c.draw(1) == 0:
+            # `for` over something short.
+            def iterand():
+                return [str(c.draw(3)).encode() + b":" + str(c.draw(3)).encode(), tuple_lit(1), b"tt", expr(1)][c.draw(3)]
+            if c.draw(3) == 0:
+                # A pattern of distinct names takes each element apart (#390).
+                a_name, b_name = [(b"x", b"y"), (b"i", b"zz"), (b"y", b"i")][c.draw(2)]
+                pair = lambda: b"(" + argument(1) + b", " + argument(1) + b")"
+                specs = b"(" + a_name + b", " + b_name + b") in " + [b"(" + pair() + b", " + pair() + b")", b"tt", b"(" + pair() + b",)"][c.draw(2)]
+            else:
+                specs = [b"", b"outer "][c.draw(1) if c.draw(3) == 0 else 0] + name() + [b" in ", b" = "][c.draw(1)] + iterand()
+            if c.draw(3) == 0:
+                specs += b", " + name() + b" in " + iterand()
+            return b"for " + specs + b"\n" + block(depth - 1, True) + b"\nend"
+        if k == 5 or k == 6:
+            counter = b"k" + str(4 - depth).encode()
+            cond = b"(" + counter + b" = " + counter + b" + 1) <= 3"
+            if c.draw(1):
+                # In parentheses: a test with `||` in it would otherwise take the counter's bound with
+                # it, as in `(k1 <= 3 && a) || true`, and the loop wouldn't end.
+                cond += b" && (" + test(c.draw(1)) + b")"
+            return counter + b" = 0\nwhile " + cond + b"\n" + block(depth - 1, True) + b"\nend"
+        if k == 7:
+            binds = b", ".join([name(), name() + b" = " + expr(c.draw(1))][c.draw(1)] for _ in range(c.draw(2)))
+            return b"let " + binds + b"\n" + block(depth - 1, loop) + b"\nend"
+        if k == 8:
+            return b"begin\n" + block(depth - 1, loop) + b"\nend"
+        if k == 9:
+            # Two names bare: `local a, b = v` is a destructuring assignment.
+            word = [b"local ", b"global "][c.draw(1)]
+            return word + [name(), name() + b" = " + expr(c.draw(1)), name() + b", " + name()][c.draw(2)]
+        if loop:
+            return [b"break", b"continue"][c.draw(1)]
+        return name() + b" = " + expr(c.draw(2))
+
+    # Most programs set the names first, so that fewer stop at an UndefVarError.
+    first = [] if c.draw(3) == 0 else [b"x = 1; y = 2; i = 0; zz = true; tt = (1, 2.5, nothing)"]
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(first + [stmt(3, False) for _ in range(1 + c.draw(3))]), "big")
+
+
+def gen_m4_program(c):
+    """Programs for M4's evaluator (#286): statements, as `;` or line breaks, of Int64, Bool and
+    `nothing` expressions over the builtins `eval` has, globals `x` and `y` (and `z`, never set),
+    comparison chains, `&&`, `||`, `begin` blocks, and `print` and `println`; half of them with
+    floats, `/` and the conversions. No wide literals or other functions: those are Unsupported, by
+    design (#293)."""
+    ops = ["+", "-", "*", "\u00f7", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "\u22bb", "<<", ">>", ">>>",
+           "===", "!==", "&&", "||", "\u2264", "\u2260"]
+    # Not `&(..)`: Julia reads it as the old `ccall` address syntax, an error.
+    calls = ["div", "rem", "mod", "fld", "cld", "xor", "println", "print", "+", "*", "|"]
+
+    # Half the programs have floats, `/` and the conversions.
+    with_floats = c.draw(1) == 1
+    if with_floats:
+        ops = ops + ["/"]
+        calls = calls + ["Float64", "Int64", "Bool"]
+
+    def literal():
+        k = c.draw(11 if with_floats else 8)
+        if k >= 9:
+            return ["1.5", "0.1", "2.0e-3", "1e300", "-0.0", "3.0"][c.draw(5)]
+        if k < 7:
+            return str(c.draw(20))
+        return ["9223372036854775807", "-9223372036854775808", "4611686018427387904"][k - 7]
+
+    def expr(depth):
+        k = c.draw(10) if depth > 0 else c.draw(2)
+        if k == 0:
+            return literal()
+        if k == 1:
+            return ["x", "y", "x", "y", "x", "y", "true", "z"][c.draw(7)]
+        if k == 2:
+            return ["true", "false", "nothing"][c.draw(2)]
+        if k in (3, 4, 5):
+            # Spaced: unspaced, `<` then `|(...)` would lex as `<|`.
+            return expr(depth - 1) + " " + ops[c.draw(len(ops) - 1)] + " " + expr(depth - 1)
+        if k == 6:
+            return ["-", "!", "~", "+"][c.draw(3)] + "(" + expr(depth - 1) + ")"
+        if k == 7:
+            return "(" + "; ".join(expr(depth - 1) for _ in range([1, 1, 2][c.draw(2)])) + ")"
+        if k == 8:
+            f = calls[c.draw(len(calls) - 1)]
+            names = ["x", "y"]
+            return f + "(" + ", ".join(argument(depth - 1, names) for _ in range(c.draw(3))) + ")"
+        if k == 9:
+            return expr(depth - 1) + " < " + expr(depth - 1) + " <= " + expr(depth - 1)
+        return "(" + ["x", "y"][c.draw(1)] + " = " + expr(depth - 1) + ")"
+
+    def argument(depth, names):
+        # A call's argument: an assignment there, in parentheses or not, is a keyword argument in
+        # Julia (#307), which no builtin takes. Each name once in a call: a repeated one is an error
+        # in Julia's lowering.
+        a = expr(depth)
+        inner = a.lstrip("(")
+        for n in ("x", "y"):
+            if inner.startswith(n + " = "):
+                # Already a keyword argument, in parentheses: once per name, or in an infix call.
+                if n in names:
+                    names.remove(n)
+                    return a
+                return "1 * " + a
+        if names and c.draw(9) == 0:
+            return names.pop() + " = " + a
+        return a
+
+    def statement():
+        k = c.draw(5)
+        if k < 2:
+            return ["x", "y"][c.draw(1)] + " = " + expr(c.draw(3))
+        if k == 2:
+            names = ["x", "y"]
+            return "println(" + ", ".join(argument(c.draw(2), names) for _ in range(c.draw(3))) + ")"
+        if k == 3:
+            return "begin " + "; ".join(statement() for _ in range(1 + c.draw(1))) + " end"
+        return expr(c.draw(3))
+
+    # Most programs set `x` and `y` first, so that fewer stop at an UndefVarError.
+    out = [] if c.draw(3) == 0 else ["x = " + literal() + "; y = " + ["true", "false", literal()][c.draw(2)], "\n"]
+    for i in range(1 + c.draw(4)):
+        out.append(statement())
+        out.append(["; ", "\n"][c.draw(1)])
+    return int.from_bytes("".join(out[:-1]).encode(), "big")
+
+
+def gen_shift_count(c):
+    """An Int64 shift count as a word: small, around 64, negative (shifting the other way), or any."""
+    k = c.draw(3)
+    if k == 0:
+        return c.draw(70)
+    if k == 1:
+        return W - 1 - c.draw(70)
+    if k == 2:
+        return [63, 64, 65, 127, 128][c.draw(4)]
+    return edgy_word(c)
+
+
+F64_EDGES = [0, 1 << 63, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000000,
+             0x7ff8000000000001, 0xfff8000000000002, 0x7ff0000000000001, 0xfff0000000000003, 0x7ff7ffffffffffff,
+             0x0000000000000001, 0x8000000000000001, 0x000fffffffffffff, 0x0010000000000000, 0x7fefffffffffffff,
+             0xffefffffffffffff, 0x3ff0000000000000, 0xbff0000000000000, 0x4000000000000000, 0x3fe0000000000000]
+
+
+def gen_f64_bits(c):
+    """A Float64's bits: zeros, infinities, quiet and signalling NaNs with payloads and either sign,
+    subnormals, the extremes, ±1, or any bits."""
+    if c.draw(1):
+        return F64_EDGES[c.draw(len(F64_EDGES) - 1)]
+    return c.draw(W - 1)
+
+
+def gen_f64_whole(c):
+    """A Float64's bits, often a whole number: small ones, ones near ±2^63 (where Int64(x) stops), and
+    halves; otherwise any of gen_f64_bits'."""
+    import struct
+    k = c.draw(3)
+    if k == 0:
+        v = float(c.draw(2000) - 1000)
+    elif k == 1:
+        v = float([2**63, -2**63, 2**63 - 1024, -2**63 + 1024, 2**62, 2**53, 2**53 + 2][c.draw(6)])
+    elif k == 2:
+        v = (c.draw(2000) - 1000) + 0.5
+    else:
+        return gen_f64_bits(c)
+    return struct.unpack("<Q", struct.pack("<d", v))[0]
+
+
+def gen_int_near(c):
+    """An Int64 word where floats stop being exact or Int64 ends: small, 2^53 and its neighbours, ±2^62,
+    ±2^63 and their neighbours; otherwise any edgy word."""
+    k = c.draw(2)
+    if k == 0:
+        v = c.draw(2000) - 1000
+    elif k == 1:
+        v = [2**53, 2**53 + 1, 2**53 - 1, -(2**53) - 1, 2**62, -(2**62), 2**63 - 1, -(2**63), -(2**63) + 1][c.draw(8)]
+    else:
+        return edgy_word(c)
+    return v % W
+
+
+def gen_bfexp(c):
+    """A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's
+    exact and far paths meet), or near MPFR's exponent range of ±(2^62 - 1)."""
+    negative = c.draw(1) == 1
+    k = c.draw(3)
+    if k == 0:
+        n = c.draw(8)
+    elif k == 1:
+        n = c.draw(700)
+    elif k == 2:
+        n = (1 << 62) - 400 + c.draw(800)
+    else:
+        n = c.draw(1 << 63 - 1)
+    return -n if negative else n
+
+
+def gen_int(c):
+    """A signed integer: a sign, then a natural biased to limb edges."""
+    negative = c.draw(1) == 1
+    n = gen_nat(c)
+    return -n if negative else n
+
+
+EVAL_NAMES = 38
+
+
+def gen_builtin(c):
+    """A builtin of eval's driver, by its index in tools/julia/difftest/eval.jl's NAMES."""
+    return c.draw(EVAL_NAMES - 1)
+
+
+def gen_arity(c):
+    """How many arguments a call has: two most often."""
+    return [0, 1, 1, 2, 2, 2, 3, 3][c.draw(7)]
+
+
+def gen_vtag(c):
+    """A value's type: an Int64 most often, then a Float64, a Bool, and nothing."""
+    return [0, 0, 0, 3, 3, 1, 1, 2][c.draw(7)]
+
+
+def gen_vword(c):
+    """A value's word: small (divisors, shift counts, -1), near an edge, any, or a float's bits (read as
+    the float when the tag says so)."""
+    if c.draw(4) == 0:
+        return gen_f64_print(c)
+    k = c.draw(2)
+    if k == 0:
+        return (c.draw(140) - 70) % W
+    if k == 1:
+        return gen_int_near(c)
+    return edgy_word(c)
+
+
+def gen_name_text(c):
+    """A name's text for Julia's normalization (#527): up to 6 code points, from a pool of what NFC and
+    Julia's fold touch (the folded characters, marks of several classes, composites and their parts,
+    singletons, exclusions, Hangul), from ranges dense with them, or any scalar value."""
+    pool = [0x61, 0x65, 0x75, 0x41, 0x5f, 0x31, 0x25b, 0xb5, 0xb7, 0x387, 0x2212, 0x210f, 0x3b5, 0x3bc, 0x22c5,
+            0x301, 0x300, 0x308, 0x304, 0x327, 0x323, 0x31b, 0x345, 0x342, 0x344, 0x340, 0x5b0, 0x5bc, 0x5c1, 0x93c,
+            0xe9, 0xc5, 0x212b, 0x2126, 0xf900, 0x1e69, 0x1f00, 0x1fb3, 0x958, 0xf73, 0x1100, 0x1161, 0x11a8,
+            0xac00, 0xac01, 0xb3e, 0xb47, 0xb57, 0x3099, 0x304b, 0x1d15e, 0x1d160, 0x2adc, 0x16d67, 0x16d63]
+    ranges = [(0x300, 0x36f), (0x1100, 0x11ff), (0xac00, 0xd7a3), (0x1e00, 0x1fff), (0x80, 0x24f), (0x370, 0x3ff),
+              (0x590, 0x5ff), (0x900, 0xdff), (0x3040, 0x30ff), (0xf900, 0xfaff), (0x1d100, 0x1d1ff)]
+    out = []
+    for _ in range(1 + c.draw(5)):
+        how = c.draw(3)
+        if how <= 1:
+            p = pool[c.draw(len(pool) - 1)]
+        elif how == 2:
+            lo, hi = ranges[c.draw(len(ranges) - 1)]
+            p = lo + c.draw(hi - lo)
+        else:
+            p = c.draw(0x10ffff)
+            if 0xd800 <= p <= 0xdfff:
+                p = 0x61
+        out.append(p)
+    return int.from_bytes("".join(map(chr, out)).encode("utf-8"), "big")
+
+
+def gen_report_text(c):
+    """Text for a syntax error's report (#533): lines with errors, tabs and wide or combining characters
+    before them, brackets left open over several lines, and errors at the end of the text."""
+    pieces = [b"\n", b"\t", b" ", b"x", b"y = ", b"1 2", b"(", b")", b"[", b"]", b"f(a,", b"\n  b c)", b"begin\n", b"end",
+              "一二 = ".encode(), "é".encode(), "é".encode(), "β = ".encode(), b"@@", b"\"s", b"'", b"1 +", b"=", b";;", b"\\",
+              b"\xff", b"\r\n", b"#c\n", b"if x", b"a.b.", b"::", "😀".encode(), b"\x01", b"  ", b"(1,\n2,\n3,\n4,\n5 6)"]
+    out = bytearray()
+    for _ in range(1 + c.draw(11)):
+        out += pieces[c.draw(len(pieces) - 1)]
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_type_program(c):
+    """A program of type constructions for the `types` driver (#561): leaves (builtins, `Any`,
+    `Union{}`, the kinds), `Type{t}`, `Core.TypeEgal{t}` (#655), unions of up to 4, tuples of up to 4,
+    and `Vararg` tuples; mostly leaves early on."""
+    out = bytearray()
+    for i in range(1 + c.draw(9)):
+        k = c.draw(11)
+        if k < 5 or i < 2:
+            out.append(c.draw(15))
+        elif k == 10:
+            out.append(64)
+        elif k == 11:
+            out.append(65)
+        elif k < 7:
+            out.append(16 + 1 + c.draw(3))
+        elif k < 9:
+            out.append(32 + c.draw(4))
+        else:
+            out.append(48 + c.draw(3))
+    # End on a construction or two, so that the result is mostly a union or a tuple.
+    for _ in range(1 + c.draw(1)):
+        out.append([16 + 2, 16 + 3, 32 + 2, 48 + 1][c.draw(3)])
+    return int.from_bytes(bytes(out), "big")
+
+
+# Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
+MS_LEAVES = [0, 6, 5, 8, 7, 2, 1, 11, 12, 15, 14, 13, 3, 4, 10, 9]
+
+
+def ms_tree(c, d, egal=False):
+    """A type for `ms` as a tree: a leaf, `Type{t}`, a union of 2 to 4 (the most the drivers' union op
+    takes), a tuple of up to 3, a `Vararg` tuple of up to 2 fixed elements and its rest, or, with
+    `egal`, `Core.TypeEgal{t}` (#655)."""
+    k = c.draw(8 if egal else 7) if d > 0 else 0
+    if k <= 2:
+        return ("leaf", MS_LEAVES[c.draw(len(MS_LEAVES) - 1)])
+    if k == 3:
+        return ("type", ms_tree(c, d - 1, egal))
+    if k == 4:
+        return ("union", [ms_tree(c, d - 1, egal) for _ in range(2 + c.draw(2))])
+    if k == 5:
+        return ("tuple", [ms_tree(c, d - 1, egal) for _ in range(c.draw(3))])
+    if k == 8:
+        return ("egal", ms_tree(c, d - 1, egal))
+    return ("va", [ms_tree(c, d - 1, egal) for _ in range(c.draw(2))], ms_tree(c, d - 1, egal))
+
+
+def ms_mutate(c, t):
+    """A type near `t`: a leaf swapped, a union or tuple member added or dropped, a `Vararg` added or
+    dropped, or the same done one level down."""
+    kind = t[0]
+    if kind == "leaf":
+        return ("leaf", MS_LEAVES[c.draw(len(MS_LEAVES) - 1)])
+    if kind in ("type", "egal"):
+        return (kind, ms_mutate(c, t[1])) if c.draw(1) == 0 else ms_tree(c, 1)
+    xs = list(t[1])
+    k = c.draw(3)
+    if k == 0 and xs:
+        i = c.draw(len(xs) - 1)
+        xs[i] = ms_mutate(c, xs[i])
+    elif k == 1:
+        xs.append(ms_tree(c, 1))
+    elif k == 2 and len(xs) > (2 if kind == "union" else 0):
+        xs.pop(c.draw(len(xs) - 1))
+    if kind == "union":
+        return ("union", xs)
+    if kind == "tuple":
+        return ("va", xs, ms_tree(c, 1)) if k == 3 else ("tuple", xs)
+    return ("tuple", xs) if k == 3 else ("va", xs, ms_mutate(c, t[2]) if k == 0 and not t[1] else t[2])
+
+
+def ms_emit(t, out):
+    kind = t[0]
+    if kind == "leaf":
+        out.append(t[1])
+    elif kind == "type":
+        ms_emit(t[1], out)
+        out.append(64)
+    elif kind == "egal":
+        ms_emit(t[1], out)
+        out.append(65)
+    elif kind == "union":
+        for x in t[1]:
+            ms_emit(x, out)
+        out.append(16 + len(t[1]))
+    elif kind == "tuple":
+        for x in t[1]:
+            ms_emit(x, out)
+        out.append(32 + len(t[1]))
+    else:
+        for x in t[1]:
+            ms_emit(x, out)
+        ms_emit(t[2], out)
+        out.append(48 + len(t[1]))
+
+
+def gen_ms_program(c):
+    """Two types for `ms` (#638), the second most often a mutation of the first, so that both are
+    often ordered: `Any` first (a program can't start with byte 0, `Int64`), then the two."""
+    a = ms_tree(c, 3, egal=True)
+    b = ms_mutate(c, a) if c.draw(2) > 0 else ms_tree(c, 3, egal=True)
+    out = bytearray([8])
+    ms_emit(a, out)
+    ms_emit(b, out)
+    return int.from_bytes(bytes(out), "big")
+
+
+# Concrete argument types for a call: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`. What each leaf
+# admits of them.
+CALL_LEAVES = [0, 1, 2, 3, 4]
+ADMITS = {0: [0], 1: [1], 2: [2], 3: [3], 4: [4], 5: [0, 1, 2, 3], 6: [0, 1, 3], 7: [0, 1], 8: [0, 1, 2, 3, 4], 10: [0, 1, 2, 3]}
+# Types passed as values (#655): the argument's type is `Core.TypeEgal{T}` (the driver's op 65), which
+# `Type{T}`, `DataType` (for these, all datatypes), `Any` and `Type` admit.
+TYPE_ARGS = [0, 1, 2, 3, 4, 6, 8, 11]
+
+
+def type_arg(c):
+    """A type value's argument type: a leaf, then `Core.TypeEgal{…}` of it."""
+    return [TYPE_ARGS[c.draw(len(TYPE_ARGS) - 1)], 65]
+
+
+def call_elem(c, t):
+    """An argument type, as bytes, that `t` admits when one can be read off it (a concrete type, or a
+    type value for `Type{T}`, `DataType` and now and then `Any`); else any."""
+    if t[0] == "leaf" and t[1] == 11:
+        return type_arg(c)
+    if t[0] == "leaf" and t[1] in ADMITS:
+        if t[1] == 8 and c.draw(3) == 0:
+            return type_arg(c)
+        xs = ADMITS[t[1]]
+        return [xs[c.draw(len(xs) - 1)]]
+    if t[0] == "type" and t[1][0] == "leaf" and t[1][1] in TYPE_ARGS:
+        return [t[1][1], 65]
+    if t[0] == "union":
+        return call_elem(c, t[1][c.draw(len(t[1]) - 1)])
+    return type_arg(c) if c.draw(4) == 0 else [CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)]]
+
+
+def no_bottom(t):
+    """`t` with each `Union{}` leaf made `Any`, so that no tuple in it holds `Union{}`."""
+    if t[0] == "leaf":
+        return ("leaf", 8) if t[1] == 9 else t
+    if t[0] in ("type", "egal"):
+        return t
+    if t[0] == "va":
+        return ("va", [no_bottom(x) for x in t[1]], no_bottom(t[2]))
+    return (t[0], [no_bottom(x) for x in t[1]])
+
+
+def sig_elem(c, d):
+    """A signature's element: as `ms_tree`, but never holding `Union{}` where a tuple can't."""
+    return no_bottom(ms_tree(c, d))
+
+
+def sig_tree(c):
+    """A method's signature: a tuple of up to 3 elements, or up to 2 and a `Vararg`."""
+    if c.draw(2) < 2:
+        return ("tuple", [sig_elem(c, 1) for _ in range(c.draw(3))])
+    return ("va", [sig_elem(c, 1) for _ in range(c.draw(2))], sig_elem(c, 1))
+
+
+def gen_dispatch_program(c):
+    """A table of 1 to 4 signatures, later ones often a mutation of an earlier one (or the same, a
+    redefinition), and a call (#640). The call's arguments are, most often, read off a signature, so
+    that it applies: an element's admitted concrete type, or a type value (`Core.TypeEgal{T}`, #655)
+    for `Type{T}`, `DataType` and now and then `Any`, and up to 2 more for a `Vararg`."""
+    n = 1 + c.draw(3)
+    sigs = []
+    if c.draw(3) == 0:
+        # `(x, y)` and `(y, x)` from the numeric tower, called with `Int64`s and `Int8`s, which both
+        # admit: ambiguous, unless one pair is more specific.
+        tower = [0, 7, 6, 5, 10, 8]
+        x, y = tower[c.draw(5)], tower[c.draw(5)]
+        sigs = [("tuple", [("leaf", x), ("leaf", y)]), ("tuple", [("leaf", y), ("leaf", x)])]
+        n = max(n, 2)
+    for _ in range(n - len(sigs)):
+        k = c.draw(4)
+        if sigs and k == 0:
+            s = ms_mutate(c, sigs[c.draw(len(sigs) - 1)]) if c.draw(2) > 0 else sigs[c.draw(len(sigs) - 1)]
+        elif sigs and k == 1 and sigs[-1][0] == "tuple":
+            s = ("tuple", list(reversed(sigs[-1][1])))  # `(x, y)` then `(y, x)`: ambiguous between them
+        else:
+            s = sig_tree(c)
+        sigs.append(s)
+    if len(sigs) >= 2 and sigs[0][0] == "tuple" and len(sigs[0][1]) == 2 and sigs[1] == ("tuple", list(reversed(sigs[0][1]))) and c.draw(1) == 0:
+        elems = [[[0, 1][c.draw(1)]], [[0, 1][c.draw(1)]]]
+    elif c.draw(4) > 0:
+        s = sigs[c.draw(len(sigs) - 1)]
+        elems = [call_elem(c, e) for e in s[1]]
+        if s[0] == "va":
+            elems += [call_elem(c, s[2]) for _ in range(c.draw(2))]
+    else:
+        elems = [[CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)]] for _ in range(c.draw(3))]
+    elems = elems[:4]  # the tuple op takes at most 4
+    out = bytearray([n])
+    for s in sigs:
+        ms_emit(s, out)
+    for e in elems:
+        out += bytes(e)
+    out.append(32 + len(elems))
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_value_program(c):
+    """A value for `typeof` (#652): leaves (`1`, `1.0`, `true`, `nothing`, `1:3`) and tuples of up to 4,
+    nested; a non-zero first byte (`1.0`), as a program can't start with byte 0."""
+    out = bytearray([1])
+    for _ in range(c.draw(10)):
+        out.append(c.draw(4) if c.draw(2) > 0 else 32 + c.draw(4))
+    return int.from_bytes(bytes(out), "big")
+
+
+def gen_path_text(c):
+    """A path's text for Julia's `abspath` (#487): up to 12 bytes, dense in what `normpath` treats
+    specially (`/`, `.`, `..`, empty segments), with short names."""
+    pieces = [b"/", b"/", b".", b"..", b"a", b"b", b"ab", b"/./", b"/../", b"//", b".a", b"a.", b"..."]
+    out = bytearray()
+    for _ in range(c.draw(6)):
+        out += pieces[c.draw(len(pieces) - 1)]
+    return int.from_bytes(bytes(out[:12]), "big")
+
+
+def gen_program_text(c):
+    """A program for a syntax error's whole report (#533): as gen_report_text's pieces, but never a
+    closing bracket first (Julia 1.14.0-rc1 crashes on one, #537) and no bare `\\`, a Base name that jattle
+    refuses before it reaches the error. One known difference is left out: a closed string that a `'`
+    could follow (ADR 0001 case 0002, #47: Julia's lexer swallows what follows `"…"'`, which jattle
+    fixes). `;;` and `; k = ` make `parameters`, which Julia's tree moves, so they decide which error node
+    it lifts (#569)."""
+    pieces = [b"\n", b"\t", b" ", b"x = 1\n", b"y = ", b"1 2", b"(", b")", b"[", b"]", b"g(1,", b"\n  2 3)", b"begin\n", b"end",
+              "一二 = ".encode(), "é = 2\n".encode(), "β = ".encode(), b"@@", b"\"s", b"'", b"1 +", b"=",
+              b"\r\n", b"#c\n", b"if true", b"::", "😀".encode(), b"  ", b"(1,\n2,\n3 4)", b"function f(\n", b"z = [1 2;\n3 4 5\n", b"let\n",
+              b";;", b"; k = "]
+    out = bytearray()
+    for _ in range(1 + c.draw(11)):
+        out += pieces[c.draw(len(pieces) - 1)]
+    if out[:1] in (b")", b"]"):
+        out = b"\n" + out
+    return int.from_bytes(bytes(out), "big")
+
+
+GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
+              "floatlit": gen_float_literal, "esctext": gen_escape_text,
+              "chartext": gen_char_text, "invalidtext": gen_invalid_text,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
+
+
+def size(n):
+    return n.bit_length()
+
+
+# ---- Crates
+
+CRATES = {
+    "bigfloat": {
+        "driver": "//crates/bigfloat/driver:bigfloat_driver_unproved",
+        "binary": "bazel-bin/crates/bigfloat/driver/bigfloat_driver_unproved",
+        "ops": {
+            "frombig": ["int", "precision", "bfmode"],
+            "mul": ["int", "precision", "int", "precision", "precision", "bfmode"],
+            "ldexp": ["int", "precision", "bfexp", "precision", "bfmode"],
+            "add": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+            "sub": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+            "div": ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+            "sqrt": ["int", "precision", "bfexp", "precision", "bfmode"],
+            "fromf64": ["f64", "precision", "bfmode"],
+            "dec": ["int", "decexp", "precision", "bfmode"],
+            "parse": ["floattext", "precision", "bfmode"],
+            "sci": ["int", "precision", "bfexp", "precision"],
+            "str": ["int", "precision", "bfexp"],
+            "toint": ["int", "precision", "bfexp", "bfmode"],
+            "tointf": ["f64", "precision", "bfmode"],
+            "cmp": ["int", "precision", "bfexp", "int", "precision", "bfexp"],
+            "cmpf": ["f64", "precision", "f64", "precision"],
+            "tof64": ["int", "precision", "bfexp", "bfmode"],
+            "fma": ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+        },
+    },
+    "syntax": {
+        "driver": "//crates/syntax/driver:syntax_driver_unproved",
+        "binary": "bazel-bin/crates/syntax/driver/syntax_driver_unproved",
+        "ops": {
+            "float": ["floatlit"],
+            "unescape": ["esctext"],
+            "reprchar": ["chartext"],
+            "reprinvalid": ["invalidtext"],
+            "validate": ["source"],
+            "int": ["intlit"],
+            "scaled": ["floatlit"],
+            "wellformed": ["anytext"],
+        },
+    },
+    "ast": {
+        "driver": "//crates/ast/driver:ast_driver_unproved",
+        "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
+        "ops": {
+            "expr": ["astprog"],
+            "symbol": ["nametext"],
+        },
+    },
+    "cli": {
+        "driver": "//crates/cli/driver:cli_driver_unproved",
+        "binary": "bazel-bin/crates/cli/driver/cli_driver_unproved",
+        "ops": {
+            "showerror": ["reporttext"],
+            "showerrorany": ["source"],
+            "stderr": ["programtext"],
+            "abspath": ["pathtext", "pathtext"],
+        },
+    },
+    "types": {
+        "driver": "//crates/types/driver:types_driver_unproved",
+        "binary": "bazel-bin/crates/types/driver/types_driver_unproved",
+        "ops": {
+            "normal": ["typeprog"],
+            "idem": ["typeprog"],
+            "sub": ["typeprog"],
+            "meet": ["msprog"],
+            "ms": ["msprog"],
+            "dispatch": ["dispatchprog"],
+            "typeof": ["valueprog"],
+            "flags": ["typeprog"],
+            "layout": ["typeprog"],
+        },
+    },
+    "lower": {
+        "driver": "//crates/lower/driver:lower_driver_unproved",
+        "binary": "bazel-bin/crates/lower/driver/lower_driver_unproved",
+        "ops": {
+            "scopes": ["scopeknown", "scopetle"],
+            "run": ["lowerrun"],
+        },
+    },
+    "eval": {
+        "driver": "//crates/eval/driver:eval_driver_unproved",
+        "binary": "bazel-bin/crates/eval/driver/eval_driver_unproved",
+        "ops": {
+            "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
+            "run": ["m4prog"],
+            "floatlit": ["floatlit"],
+        },
+    },
+    "base": {
+        "driver": "//crates/base/driver:base_driver_unproved",
+        "binary": "bazel-bin/crates/base/driver/base_driver_unproved",
+        "ops": {
+            "fshort": ["f64bits", "word"],
+            "printi": ["intnear", "word"],
+            "printf": ["f64print", "word"],
+            "printb": ["word", "word"],
+            "printn": ["word", "word"],
+            "frem": ["f64print", "f64print"],
+            "fround": ["f64print", "word"],
+            "iltf": ["intnear", "f64whole"],
+            "flti": ["f64whole", "intnear"],
+            "ieqf": ["intnear", "f64whole"],
+            "feq": ["f64bits", "f64bits"],
+            "flt": ["f64bits", "f64bits"],
+            "fle": ["f64bits", "f64bits"],
+            "itof": ["word", "word"],
+            "ftoi": ["f64whole", "word"],
+            "fadd": ["f64bits", "f64bits"],
+            "fsub": ["f64bits", "f64bits"],
+            "fmul": ["f64bits", "f64bits"],
+            "fdiv": ["f64bits", "f64bits"],
+            "fneg": ["f64bits", "f64bits"],
+            "iadd": ["word", "word"],
+            "isub": ["word", "word"],
+            "imul": ["word", "word"],
+            "ineg": ["word", "word"],
+            "inot": ["word", "word"],
+            "iand": ["word", "word"],
+            "ior": ["word", "word"],
+            "ixor": ["word", "word"],
+            "idiv": ["word", "word"],
+            "irem": ["word", "word"],
+            "imod": ["word", "word"],
+            "ifld": ["word", "word"],
+            "icld": ["word", "word"],
+            "ilt": ["word", "word"],
+            "ishl": ["word", "shiftcount"],
+            "isshr": ["word", "shiftcount"],
+            "iushr": ["word", "shiftcount"],
+        },
+    },
+    "bigint": {
+        "driver": "//crates/bigint/driver:bigint_driver_unproved",
+        "binary": "bazel-bin/crates/bigint/driver/bigint_driver_unproved",
+        "ops": {
+            "add": ["int", "int"],
+            "sub": ["int", "int"],
+            "mul": ["int", "int"],
+            "neg": ["int"],
+            "div": ["int", "int"],
+            "rem": ["int", "int"],
+            "fld": ["int", "int"],
+            "mod": ["int", "int"],
+            "cld": ["int", "int"],
+            "pow": ["int", "exponent"],
+            "gcd": ["int", "int"],
+            "and": ["int", "int"],
+            "or": ["int", "int"],
+            "xor": ["int", "int"],
+            "not": ["int"],
+            "totext": ["int", "base"],
+            "tof64": ["int"],
+            "truncf64": ["word"],
+            "floorf64": ["word"],
+            "ceilf64": ["word"],
+            "exactf64": ["word"],
+            "roundf64": ["word"],
+            "fromtext": ["signedtext", "base"],
+            "toi64": ["int"],
+            "tou64": ["int"],
+            "toi128": ["int"],
+            "tou128": ["int"],
+            "shl": ["int", "shift"],
+            "shr": ["int", "shift"],
+            "lt": ["int", "int"],
+            "eq": ["int", "int"],
+        },
+        "same": {"sub", "lt", "eq", "add", "div", "rem", "fld", "mod", "cld", "gcd", "and", "or", "xor"},
+    },
+    "nat": {
+        "driver": "//crates/nat/driver:nat_driver_unproved",
+        "binary": "bazel-bin/crates/nat/driver/nat_driver_unproved",
+        "ops": {
+            "add": ["nat", "nat"],
+            "sub": ["nat", "nat"],
+            "mul": ["nat", "nat"],
+            "mulsmall": ["nat", "word", "word"],
+            "lt": ["nat", "nat"],
+            "eq": ["nat", "nat"],
+            "and": ["nat", "nat"],
+            "or": ["nat", "nat"],
+            "xor": ["nat", "nat"],
+            "andnot": ["nat", "nat"],
+            "bitlen": ["nat"],
+            "tz": ["nat"],
+            "popcount": ["nat"],
+            "isqrt": ["nat"],
+            "testbit": ["nat", "shift"],
+            "shl": ["nat", "shift"],
+            "lowbits": ["nat", "shift"],
+            "setbit": ["nat", "shift"],
+            "shr": ["nat", "shift"],
+            "round": ["nat", "precision", "mode"],
+            "todigits": ["nat", "base"],
+            "fromdigits": ["nat", "word"],
+            "fromtext": ["text", "base"],
+            "tof64": ["nat"],
+            "ratiof64": ["rationum", "ratioden"],
+            "pow": ["nat", "exponent"],
+            "gcd": ["nat", "nat"],
+            "div": ["nat", "nat"],
+            "rem": ["nat", "nat"],
+            "divsmall": ["nat", "word"],
+            "remsmall": ["nat", "word"],
+        },
+        # Operations whose second operand is worth making equal to the first now and then.
+        "same": {"sub", "lt", "eq", "and", "or", "xor", "andnot", "div", "rem", "gcd"},
+    },
+}
+
+
+def make_case(spec, ops, c):
+    """The case that choices `c` make: an operation and its operands."""
+    op = ops[c.draw(len(ops) - 1)]
+    kinds = spec["ops"][op]
+    args = [GENERATORS[kinds[0]](c)]
+    if len(kinds) == 2 and op in spec.get("same", ()) and c.draw(4) == 4:
+        args.append(args[0])
+    else:
+        args += [GENERATORS[kind](c) for kind in kinds[1:]]
+    return (op, args)
+
+
+def line(op, args):
+    return " ".join([op] + [format(a, "x") for a in args])
+
+
+def show_stream(stream):
+    return " ".join(format(v, "x") for v in stream)
+
+
+# ---- Running
+
+def run_driver(crate, lines):
+    """The driver's answers, CHUNK cases to a process. A chunk that takes longer than CHUNK_PATIENCE is
+    rerun case by case, each given CASE_PATIENCE, and a case that still doesn't finish is answered
+    TOO_SLOW (#622): one slow case costs a minute or so, and can't stall the run."""
+    binary = ROOT / CRATES[crate]["binary"]
+
+    def run(chunk, limit):
+        try:
+            done = subprocess.run([str(binary)], input="\n".join(chunk) + "\n", capture_output=True, text=True,
+                                  timeout=limit)
+        except subprocess.TimeoutExpired:
+            return None
+        if done.returncode != 0:
+            sys.exit(f"error: the driver exited with {done.returncode}: {done.stderr[-2000:]}")
+        return done.stdout.splitlines()
+
+    out = []
+    for at in range(0, len(lines), CHUNK):
+        chunk = lines[at:at + CHUNK]
+        got = run(chunk, CHUNK_PATIENCE[0])
+        if got is None:
+            got = []
+            for text in chunk:
+                one = run([text], CASE_PATIENCE[0])
+                got += [TOO_SLOW] if one is None else one
+        out += got
+    return out
+
+
+# The answer for a case the driver didn't finish in time, and the limits in seconds (lists, so that
+# --timeout and --case-timeout can set them).
+TOO_SLOW = "(too slow)"
+CHUNK = 200
+CHUNK_PATIENCE = [60.0]
+CASE_PATIENCE = [10.0]
+
+
+ORACLES = {}
+
+
+def run_julia(crate, lines):
+    """Julia's answers, from one process per crate that serves the whole run."""
+    if crate not in ORACLES:
+        oracle = ROOT / "tools/julia/difftest/oracle.jl"
+        table = ROOT / f"tools/julia/difftest/{crate}.jl"
+        ORACLES[crate] = subprocess.Popen([JULIA, "--startup-file=no", str(oracle), str(table)],
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    julia = ORACLES[crate]
+
+    def feed():
+        julia.stdin.write("\n".join(lines + ["end"]) + "\n")
+        julia.stdin.flush()
+
+    # Written from another thread, so that a large batch can't fill both pipes at once.
+    writer = threading.Thread(target=feed)
+    writer.start()
+    out = []
+    # Julia has no fuel: a case that never ends (a generator's bug, as a loop whose bound an `||` takes
+    # away) would hang the run. A watchdog stops Julia when one case takes longer than JULIA_PATIENCE.
+    progress = [time.monotonic()]
+    hung = []
+
+    done = []
+
+    def watch():
+        while julia.poll() is None and not hung and not done:
+            if time.monotonic() - progress[0] > JULIA_PATIENCE:
+                hung.append(len(out))
+                julia.kill()
+                return
+            time.sleep(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+    while True:
+        answer = julia.stdout.readline()
+        progress[0] = time.monotonic()
+        if not answer:
+            if hung:
+                sys.exit(f"error: julia took over {JULIA_PATIENCE} s on case {hung[0]}, which may never end:\n"
+                         f"  {lines[hung[0]]}")
+            sys.exit("error: julia stopped before it answered")
+        answer = answer.rstrip("\n")
+        if answer == "end":
+            done.append(True)
+            writer.join()
+            return out
+        out.append(answer)
+
+
+def compare(crate, cases):
+    """For each case, None if the driver and Julia agree, or else both answers. A driver's `refused` agrees
+    with any answer: jattle refusing what it doesn't support is never a wrong answer (#5)."""
+    lines = [line(op, args) for op, args in cases]
+    if not lines:
+        return []
+    got, want = run_driver(crate, lines), run_julia(crate, lines)
+    if len(got) != len(lines) or len(want) != len(lines):
+        sys.exit(f"error: {len(lines)} cases gave {len(got)} answers from the driver and {len(want)} from Julia")
+    for text, g, w in zip(lines, got, want):
+        if g == "unknown" or w == "unknown":
+            side = "the driver" if g == "unknown" else "Julia"
+            sys.exit(f"error: {side} doesn't know the operation in `{text}`: the operation tables are out of step")
+    REFUSED[0] += sum(1 for g in got if g == "refused")
+    return [None if g == w or g == "refused" else (g, w) for g, w in zip(got, want)]
+
+
+def slow(verdict):
+    """Whether a verdict is the driver's running out of time, not a different answer."""
+    return verdict is not None and verdict[0] == TOO_SLOW
+
+
+# How many answers were `refused`, for the summary.
+REFUSED = [0]
+
+
+# ---- Shrinking on the stream
+
+def simpler(a, b):
+    """Whether stream `a` is simpler than `b`: shorter, or as long and smaller where they first differ."""
+    return (len(a), a) < (len(b), b)
+
+
+def candidates(stream):
+    """Streams a little simpler than `stream`: runs of choices deleted, and single choices made smaller,
+    with or without the choices after them."""
+    out = []
+    for run in (8, 4, 2, 1):
+        for at in range(len(stream) - run + 1):
+            out.append(stream[:at] + stream[at + run:])
+    for at, v in enumerate(stream):
+        for smaller in (0, 1, v >> 32, v >> 8, v >> 1, v - 1, v & (v - 1)):
+            if 0 <= smaller < v:
+                # A smaller choice often makes the next ones mean something else (an edge value in place
+                # of a word drawn at random), so also try it with them deleted.
+                for drop in (0, 1, 2):
+                    out.append(stream[:at] + [smaller] + stream[at + 1 + drop:])
+    return list(dict.fromkeys(tuple(s) for s in out))
+
+
+def shrink(make, fails, stream, rounds=200):
+    """The simplest failing stream that greedy steps reach from `stream`. `make` turns a stream into a
+    case and the stream it really used, and `fails` says which of a list of cases fail. Each round
+    tries every candidate in one batch, so a round is one run of the driver and one of the oracle."""
+    for _ in range(rounds):
+        tried = [make(list(s)) for s in candidates(stream)]
+        verdicts = fails([case for case, _ in tried])
+        better = [used for (_, used), bad in zip(tried, verdicts) if bad and simpler(used, stream)]
+        if not better:
+            break
+        stream = min(better, key=lambda s: (len(s), s))
+    return stream
+
+
+# ---- The command
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("crate", choices=sorted(CRATES))
+    ap.add_argument("--fuzz", type=int, default=1000, help="how many cases to generate")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--only", nargs="*", help="only these operations")
+    ap.add_argument("--replay", help="run one case from its stream of choices, in hex")
+    ap.add_argument("--save", action="store_true", help="keep shrunk failures as regressions")
+    ap.add_argument("--no-build", action="store_true", help="use the driver as it was last built")
+    ap.add_argument("--timeout", type=float, default=CHUNK_PATIENCE[0],
+                    help=f"seconds for the driver on {CHUNK} cases, before they are rerun one by one")
+    ap.add_argument("--case-timeout", type=float, default=CASE_PATIENCE[0],
+                    help="seconds for the driver on one case, past which it is reported too slow")
+    args = ap.parse_args()
+    CHUNK_PATIENCE[0], CASE_PATIENCE[0] = args.timeout, args.case_timeout
+    spec = CRATES[args.crate]
+    ops = args.only or sorted(spec["ops"])
+
+    if not args.no_build:
+        built = subprocess.run(["bazel", "build", spec["driver"]], cwd=ROOT, capture_output=True, text=True)
+        if built.returncode != 0:
+            sys.exit(f"error: building {spec['driver']} failed:\n{built.stderr[-3000:]}")
+
+    def make(stream):
+        c = Choices(given=stream)
+        case = make_case(spec, ops, c)
+        return case, c.made
+
+    def fails(cases):
+        # Shrinking a difference keeps to differences: a candidate that is merely slow isn't one.
+        return [v is not None and not slow(v) for v in compare(args.crate, cases)]
+
+    if args.replay is not None:
+        case, used = make([int(w, 16) for w in args.replay.split()])
+        verdict = compare(args.crate, [case])[0]
+        print(f"  {line(*case)}\n    stream: {show_stream(used)}")
+        if verdict:
+            print(f"    driver: {verdict[0]}\n    julia:  {verdict[1]}")
+            return 1
+        print("    agree")
+        return 0
+
+    regressions = ROOT / f"tests/difftest/{args.crate}/regressions.txt"
+    old = []
+    if regressions.exists():
+        for text in regressions.read_text().splitlines():
+            words = text.split("#", 1)[0].split()
+            if words:
+                old.append((words[0], [int(w, 16) for w in words[1:]]))
+
+    rng = random.Random(args.seed)
+    new = []
+    for _ in range(args.fuzz):
+        c = Choices(rng=rng)
+        new.append((make_case(spec, ops, c), c.made))
+
+    verdicts = compare(args.crate, old + [case for case, _ in new])
+    slow_cases = [(case, None) for case, v in zip(old, verdicts[:len(old)]) if slow(v)]
+    slow_cases += [(case, stream) for (case, stream), v in zip(new, verdicts[len(old):]) if slow(v)]
+    bad_old = [(case, v) for case, v in zip(old, verdicts[:len(old)]) if v and not slow(v)]
+    bad_new = [(stream, v) for (_, stream), v in zip(new, verdicts[len(old):]) if v and not slow(v)]
+    total = len(old) + len(new)
+    print(f"{args.crate}: {len(old)} regressions and {len(new)} generated cases (seed {args.seed}): "
+          f"{total - len(bad_old) - len(bad_new) - len(slow_cases)} agree, {len(bad_old) + len(bad_new)} differ"
+          + (f", {len(slow_cases)} too slow (over {args.case_timeout:g} s)" if slow_cases else "")
+          + (f" ({REFUSED[0]} of those agreeing refused)" if REFUSED[0] else ""))
+    # A slow case is reported as it is: shrinking it would run many more slow candidates (#622).
+    for case, stream in slow_cases[:5]:
+        print(f"  too slow: {line(*case)}" + (f"\n    stream: {show_stream(stream)}" if stream else ""))
+        if args.save and stream:
+            regressions.parent.mkdir(parents=True, exist_ok=True)
+            with regressions.open("a") as f:
+                f.write(f"{line(*case)}  # seed {args.seed}, too slow\n")
+    for case, (g, w) in bad_old[:5]:
+        print(f"  regression {line(*case)}\n    driver: {g}\n    julia:  {w}")
+    seen = set()
+    for stream, _ in bad_new[:5]:
+        small = shrink(make, fails, stream)
+        case, used = make(small)
+        text = line(*case)
+        if text in seen:
+            continue
+        seen.add(text)
+        g, w = compare(args.crate, [case])[0]
+        print(f"  {text}\n    stream: {show_stream(used)}\n    driver: {g}\n    julia:  {w}")
+        if args.save:
+            regressions.parent.mkdir(parents=True, exist_ok=True)
+            with regressions.open("a") as f:
+                f.write(f"{text}  # seed {args.seed}\n")
+    return 1 if bad_old or bad_new or slow_cases else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

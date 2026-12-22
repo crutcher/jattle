@@ -23,20 +23,20 @@ The libraries and tools that other work stands on. Start here to find a utility 
 | `facts` | General AnTT facts that crates share: lists, ℕ (powers, gcd, division, ratios) and bits (counting ones, logic), and binary64 floats (`Floats`: what `odd` builds, a pattern's fields). Imported as `Rattle.facts.specs.Lemmas.*`. | `crates/facts` | its README |
 | `nat` proof libraries | Lemmas about limb lists (`Limbs`), limbs as bits (`Bits`), digits (`Digits`) and rounding (`Round`). They stay here until a second crate works on limbs (#118). | `crates/nat/proofs` | file headers |
 | `nat` lemmas | What other crates import from `nat`: widths (`Widths`) and IEEE's rounding of an integer and its float patterns (`Ieee`). Exported as `Rattle.nat.specs.Lemmas.*`. | `crates/nat/lemmas` | its README's Proofs section |
-| `driver_unproved` | What the drivers that `tools/difftest.py` runs share: reading standard input, splitting lines and words, writing output, and hex numbers. Unproved, for development only. To move onto `Nat`'s proved text (#140). | `tests/driver` | its `src/lib.rt` |
+| `driver_unproved` | What the drivers that `tools/python/difftest.py` runs share: reading standard input, splitting lines and words, writing output, and hex numbers. Unproved, for development only. To move onto `Nat`'s proved text (#140). | `tests/driver` | its `src/lib.rt` |
 | `lexer` lemmas | Lemmas about scanning, UTF-8, the token stack, and literal classes. Exported as `Rattle.lexer.specs.Lemmas.*`. | `crates/lexer/lemmas` | file headers |
 | `syntax` lemmas | Lemmas about the parser's token classes and its model of the stream. Exported as `Rattle.syntax.specs.Lemmas.*`. | `crates/syntax/lemmas` | file headers |
 | `ast` lemmas | Spines (`Spine`): `spine` takes an `Expr` apart into its head and arguments, `apply` puts it back, and each argument is smaller, so a pass recurses over arguments as a list (#348). Exported as `Rattle.ast.specs.Lemmas.*`. | `crates/ast/lemmas` | file headers |
 | `fuzz` | Long, time-budgeted runs with a corpus, using `check`'s stream and shrinker. | `crates/fuzz` (planned, #124) | — |
 | `bench` | Timing Rattle code with a robust estimate and a baseline. | `crates/bench` (planned, #125) | — |
-| `tools/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | `tools/README.md`, and its docstring |
-| `tools/lemmas.py` | Finds lemmas by name or by the shape of what they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. | `tools/` | `tools/README.md`, and its docstring |
-| `tools/mutants.py` | Mutation testing for proofs: which small changes to the code still prove. | `tools/` | `tools/README.md`, and its docstring |
-| `tools/difftest.py` | Differential testing against Julia, with generated and shrunk cases. | `tools/` | `tools/README.md`, and its docstring |
+| `tools/python/goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. | `tools/` | `tools/README.md`, and its docstring |
+| `tools/python/lemmas.py` | Finds lemmas by name or by the shape of what they state, across AnTT's, Rattle's and Jattle's libraries, the widest-reaching first. | `tools/` | `tools/README.md`, and its docstring |
+| `tools/python/mutants.py` | Mutation testing for proofs: which small changes to the code still prove. | `tools/` | `tools/README.md`, and its docstring |
+| `tools/python/difftest.py` | Differential testing against Julia, with generated and shrunk cases. | `tools/` | `tools/README.md`, and its docstring |
 
 Mistakes that libraries' users have made, and how to avoid them, are on [the pitfalls page](PITFALLS.md).
 
-Before proving a general lemma, search for it: `tools/lemmas.py drop ∷ get_elem?` finds statements by the symbols they mention, across AnTT's libraries (`native.*`, `std.*`), Rattle's (`Rattle.core.specs.Lemmas.*` and the rest) and Jattle's crates, and lists the shared ones first.
+Before proving a general lemma, search for it: `tools/python/lemmas.py drop ∷ get_elem?` finds statements by the symbols they mention, across AnTT's libraries (`native.*`, `std.*`), Rattle's (`Rattle.core.specs.Lemmas.*` and the rest) and Jattle's crates, and lists the shared ones first.
 
 ## The standard
 

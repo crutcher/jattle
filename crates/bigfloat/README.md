@@ -81,7 +81,7 @@ range. The model is `mp precision (specs.as_big class negative mantissa exponent
   sticky bit, the exponent off by one, `√-0`'s sign, a negative's root, `√-∞`), and seven in `fma` (`∞ · 0` as an infinity, `∞ - ∞` kept, the zero-product's exponent off
   by one, the order test moved, the product's precision short, a zero sum's sign, `z`'s infinity
   taking the product's sign); a false `sum-swap` was refused too.
-- **Julia:** `tools/difftest.py bigfloat` compares with MPFR: `from_bigint` through Julia's
+- **Julia:** `tools/python/difftest.py bigfloat` compares with MPFR: `from_bigint` through Julia's
   `BigFloat(a, mode; precision = p)` (20,000 cases, and every tie of small integers at precisions 1
   and 2 in each mode), and `mul` through `*` under `setprecision` and `setrounding` (20,000 cases); `ldexp`, `+` and `-` on operands
   `a × 2^k`, with `k` small, about a precision's width, near the range's edge or anywhere (43,000

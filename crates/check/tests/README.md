@@ -34,5 +34,5 @@ it expects (exactly one, for kept cases) isn't recorded.
 ## How it is checked
 
 - **Tests only.** The tests are `#[cfg(test)]` code; the crate has no specs of its own.
-- **Mutation testing:** `tools/mutants.py check` runs every test under `crates/check`, these
+- **Mutation testing:** `tools/python/mutants.py check` runs every test under `crates/check`, these
   included, against each mutant of `check`.

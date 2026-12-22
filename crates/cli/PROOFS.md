@@ -1,6 +1,6 @@
 # cli: proof ledger
 
-What `cli` claims, and how each claim stands (#369; the format is `tools/proof_ledger.py`'s).
+What `cli` claims, and how each claim stands (#369; the format is `tools/python/proof_ledger.py`'s).
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
@@ -12,7 +12,7 @@ What `cli` claims, and how each claim stands (#369; the format is `tools/proof_l
 | `cli.wanted_file` | `wanted_file` is the one file the session reads, by its resolved path | proved: `wanted_file` | `cli.resolve` |
 | `cli.resolve` | `paths::resolve` is `specs/Paths.antt`'s `resolve`: the path joined to the working directory and normalized (a stack of segments; `..` pops) | proved: `resolve` | |
 | `cli.shown` | `paths::shown` is `specs/Paths.antt`'s `shown`: the first prefix the tags write otherwise (`~`), then the rest verbatim | proved: `shown` | |
-| `cli.shown-julia` | the frame and warning lines name the file as Julia's `contractuser` does, for `HOME` | checked: `tools/binary_check.py`, with the work directory as `HOME`; Julia's `~user` form and its `/etc/passwd` fallback are #572 | `cli.shown` |
+| `cli.shown-julia` | the frame and warning lines name the file as Julia's `contractuser` does, for `HOME` | checked: `tools/python/binary_check.py`, with the work directory as `HOME`; Julia's `~user` form and its `/etc/passwd` fallback are #572 | `cli.shown` |
 | `cli.resolve-julia` | `specs.Paths.resolve` is Julia's `abspath` (`normpath(joinpath(pwd(), p))`) | checked: `difftest cli abspath` | `cli.resolve` |
-| `cli.binary` | the binary performs exactly `session`'s effects, given the working directory, and reads only `wanted_file`'s file | checked: `tools/binary_check.py`, on the conformance programs through the binary, byte for byte, the file named by its absolute path | `cli.session`, `cli.wanted_file` |
+| `cli.binary` | the binary performs exactly `session`'s effects, given the working directory, and reads only `wanted_file`'s file | checked: `tools/python/binary_check.py`, on the conformance programs through the binary, byte for byte, the file named by its absolute path | `cli.session`, `cli.wanted_file` |
 | `cli.binary-claimed` | the binary's IO is claimed by Rattle (`Kept`, `OpensOnly`) | open: #313 | `cli.binary` |

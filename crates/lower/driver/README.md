@@ -1,7 +1,7 @@
 # lower_driver_unproved: lower's scope resolution, for the differential test
 
 Reads lines of standard input and resolves each case's scopes with [`lower`](..), for
-[`tools/difftest.py`](../../../tools/difftest.py) `lower` (#334).
+[`tools/python/difftest.py`](../../../tools/python/difftest.py) `lower` (#334).
 
 ## Running it
 
@@ -20,7 +20,7 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   as Julia's `include` runs them (`cli::before_error`): an exception there is the outcome, and
   otherwise `error`.
 
-The oracle is [`tools/difftest/lower.jl`](../../../tools/difftest/lower.jl).
+The oracle is [`tools/julia/difftest/lower.jl`](../../../tools/julia/difftest/lower.jl).
 
 It is `_unproved` because it only reads and writes: the resolution it calls is proved. Proving its
 input and output would follow #313 (`jattle`'s I/O).

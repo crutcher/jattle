@@ -390,11 +390,11 @@ the program has defined nothing (`bodies` none). The test `runs_definitions` run
   warning without its lookup, the top scope's assignments as declared globals, a neutral block's
   hardness forgotten, the top scope's globals counted, the environment not restored, `local-def`s
   found before `local`s, and globals checked from the first.
-- **The differential test:** [`tools/difftest.py`](../../tools/difftest.py) `lower` runs
+- **The differential test:** [`tools/python/difftest.py`](../../tools/python/difftest.py) `lower` runs
   [`driver`](driver) on one top-level expression with some of `x`, `y`, `z`, `i` already globals
   (`scopetle`: assignments, `+=`, reads, `local` and `global` with and without values, `let`, `for`
   with one or two specs, `while false`, `if`, `begin`, nested), and compares its locals, warnings and
-  error with Julia's ([`tools/difftest/lower.jl`](../../tools/difftest/lower.jl)): the locals from
+  error with Julia's ([`tools/julia/difftest/lower.jl`](../../tools/julia/difftest/lower.jl)): the locals from
   `Meta.lower`'s slots (a `#k#x` rename counts as `x`), the warnings and the error from
   `include_string` in a module with those globals. 12,000 cases over three seeds agree (and 45,000 more,
   both ops, once it destructured); about 2% warn,

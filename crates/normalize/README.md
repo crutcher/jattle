@@ -31,7 +31,7 @@ characters need their canonical class, decomposition or composition.
 | `all_ascii(text)` | Whether every byte is ASCII (`specs.all_ascii`). |
 | `symbol_of(text)` | The name Julia makes of an identifier's or an operator's text (`specs.symbol_of`): JuliaSyntax's `normalize_identifier`, the fold then NFC, in UTF-8. ASCII text, and text that isn't UTF-8 (which the lexer rejects first), is kept as it is. |
 
-`tools/nfc_tables.jl` writes `src/tables.rt` under the reference Julia. It checks every code point
+`tools/julia/nfc_tables.jl` writes `src/tables.rt` under the reference Julia. It checks every code point
 against Julia's `Base.Unicode.normalize`:
 - its NFD is the table's (or, for a Hangul syllable, the arithmetic's);
 - each composite's pair composes back to it under NFC.
@@ -56,12 +56,12 @@ constants, and the table exists once.
   `nfd_values` checks NFD on values Julia's `normalize(s, :NFD)` gives: precomposed letters, Hangul
   syllables of two and three jamo, marks reordered by class but not past a starter, and a full
   decomposition (`ǖ`). `nfc_samples` runs NFC over 1567 samples with Julia's own NFC (`src/samples.rt`,
-  written by `tools/nfc_tables.jl`): every primary composite from its NFD, Hangul syllables from their
+  written by `tools/julia/nfc_tables.jl`): every primary composite from its NFD, Hangul syllables from their
   jamo, and 600 short strings that mix letters, marks of several classes, composites, jamo, and
   starters that compose. It checks the spec too: composing through a mark of the same class, planted
   in both spec and code (so the proofs pass), fails it. `symbols` checks `symbol_of` on the folds,
   composition and ASCII.
-- **Difftest:** `tools/difftest.py ast --only symbol` runs `symbol_of` against JuliaSyntax's
+- **Difftest:** `tools/python/difftest.py ast --only symbol` runs `symbol_of` against JuliaSyntax's
   `normalize_identifier` on generated names (the folded characters, marks, composites and their
   parts, singletons, exclusions, Hangul, and any scalar value): 20000 agree (seed 527). Dropping
   `ℏ`'s fold in both spec and code fails it.
@@ -72,4 +72,4 @@ constants, and the table exists once.
 ## Pitfalls
 
 - The tables are Julia's utf8proc's, version 2.12.0 with Julia 1.14.0-rc1. When `tools/reference_julia`
-  moves, rerun `tools/nfc_tables.jl`.
+  moves, rerun `tools/julia/nfc_tables.jl`.

@@ -44,7 +44,7 @@ A case qualifies only when all of these hold:
 
 ## Cases
 
-The list is `tools/adr_cases.py`'s, which also names where each case is encoded; presubmit checks that this
+The list is `tools/python/adr_cases.py`'s, which also names where each case is encoded; presubmit checks that this
 table, the write-ups and those places agree with it. Add a case there first.
 
 | Case | Bug | Issue |
