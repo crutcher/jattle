@@ -14,7 +14,7 @@ suits large fuzzing runs.
 """
 import random, re, subprocess, sys, os, tempfile
 
-from toolkit import JULIA, AnttError, antt_nf, rattle_variants, require_reference_julia
+from toolkit import JULIA, AnttError, antt_nf, first_difference, rattle_variants, require_reference_julia
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
@@ -115,7 +115,7 @@ def compare(texts):
             continue
         if mine != theirs:
             bad += 1
-            at = next((i for i, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
+            at = first_difference(mine, theirs)[0]
             offset = sum(n for _, n in theirs[:at])
             print(f"DIFFERS at token {at}, byte {offset}: {bytes(text)[max(0, offset - 10):offset + 12]!r}")
             print("  spec :", mine[at:at + 3]); print("  julia:", theirs[at:at + 3])

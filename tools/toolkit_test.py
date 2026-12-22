@@ -42,6 +42,12 @@ class ToolkitTest(unittest.TestCase):
         self.assertIsNone(toolkit.julia_version("/nonexistent/julia"))
         self.assertFalse(toolkit.have_reference_julia("/nonexistent/julia"))
 
+    def test_first_difference(self):
+        self.assertIsNone(toolkit.first_difference([1, 2], [1, 2]))
+        self.assertEqual(toolkit.first_difference([1, 2, 3], [1, 5, 3]), (1, 2, 5))
+        self.assertEqual(toolkit.first_difference([1], [1, 4]), (1, None, 4))
+        self.assertEqual(toolkit.first_difference("ab", "a"), (1, "b", None))
+
 
 if __name__ == "__main__":
     unittest.main()

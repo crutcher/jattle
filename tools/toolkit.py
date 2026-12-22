@@ -93,3 +93,15 @@ def antt_nf(lines, names):
                 raise AnttError(out.stdout + out.stderr)
             outs.append(out.stdout)
         return outs
+
+
+def first_difference(a, b):
+    """Where two sequences first differ (#138): `(i, a[i], b[i])`, with None for a side that has
+    ended, or None if they are equal."""
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i, x, y
+    if len(a) == len(b):
+        return None
+    i = min(len(a), len(b))
+    return i, a[i] if i < len(a) else None, b[i] if i < len(b) else None
