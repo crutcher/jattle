@@ -48,6 +48,13 @@ nodes are normal, type identity (`===`) is handle equality.
   not concrete; unions sort it with `Type{…}`, by its parameter. Membership compares with `teq`
   (Julia's `==`), not `===`; the two differ only for a type stored twice unnormalized.
   `type_of::egal_of` makes it, `TypeofBottom` for `Union{}` as Julia does.
+- **The intersection** (#691, `specs/Meet.antt`, `src/meet.rt`): `meet::intersect`, Julia 1.14's
+  `typeintersect` for Stage A's types. When one type is under the other (`fast_sub`) it is the lower.
+  Otherwise a union distributes, its left side's first; tuples meet element by element, a `Vararg`'s
+  rest standing in past its fixed elements; `Type{T}` against a kind is `Type{T}` when one of `T`'s
+  kinds is under it, as Julia keeps it whole; anything else is `Union{}`. The code is proved equal to
+  the spec. That its members are exactly both types' is checked by the difftest's `meet` op, not yet
+  proved.
 - **What a value's type means** (#658, `lemmas/Typeof.antt`'s `typeof-member`): a value of `base`,
   read as a value of `specs/Sets.antt` (`Typeof.as_set`), is a member of the type `typeof_v` gives it,
   in the store that gives, which grows the old one and stays well formed. Its type values' handles

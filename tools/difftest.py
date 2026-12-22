@@ -1459,6 +1459,7 @@ CRATES = {
             "normal": ["typeprog"],
             "idem": ["typeprog"],
             "sub": ["typeprog"],
+            "meet": ["msprog"],
             "ms": ["msprog"],
             "dispatch": ["dispatchprog"],
             "typeof": ["valueprog"],

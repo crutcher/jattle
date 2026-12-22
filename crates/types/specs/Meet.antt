@@ -1,0 +1,120 @@
+-- Julia 1.14's `typeintersect` for Stage A's types (#691): the intersection of two types, as a type.
+-- When one is under the other it is the lower. Otherwise a union distributes; tuples meet element
+-- by element, a `Vararg`'s rest standing in for the elements past its fixed ones; `Type{T}` meets a
+-- kind when one of `T`'s kinds is under it (Julia keeps `Type{T}` whole there); and anything else,
+-- two nominal types in different branches among them, is `Union{}`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, replicate
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl
+from Rattle.types.specs use intern, nominal_le
+from Rattle.types.specs.Fast use fast_sub
+from Rattle.types.specs.Kinds use member_kinds, any_by
+from Rattle.types.specs.Normal use union_of, tuple_of
+
+-- `Union{}`, interned.
+abbrev pub bottom : List Node → List Node × Option ℕ
+bottom s = ((intern s Bottom).0, some (intern s Bottom).1)
+
+-- A tuple's result: `none` (a fixed element was `Union{}`) is `Union{}`.
+abbrev pub or_bottom : List Node × Option ℕ → List Node × Option ℕ
+or_bottom (s, some h) = (s, some h)
+or_bottom (s, none) = bottom s
+
+-- The meets of the pairs, in order, interned in turn, after `acc`, by `m`; `none` past 32-bit handles.
+abbrev pub meets : (List Node → ℕ → ℕ → List Node × Option ℕ) → List Node → List (ℕ × ℕ) → List ℕ → List Node × Option (List ℕ)
+meets m s [] acc = (s, some acc)
+meets m s (p ∷ ps) acc = elim (m s p.0 p.1).1 [
+  | some h ↦ cond (ltb h (2 ^ 32)) (meets m (m s p.0 p.1).0 ps (acc ++ (h ∷ []))) ((m s p.0 p.1).0, none)
+  | none ↦ ((m s p.0 p.1).0, none)
+]
+
+abbrev pub zip : List ℕ → List ℕ → List (ℕ × ℕ)
+zip [] ys = []
+zip (x ∷ xs) [] = []
+zip (x ∷ xs) (y ∷ ys) = (x, y) ∷ zip xs ys
+
+-- A `Vararg`'s elements to length `n`: its fixed ones, then its rest.
+abbrev pub pad : List ℕ → ℕ → ℕ → List ℕ
+pad xs r n = xs ++ replicate (n - length xs) r
+
+-- Each of `a`'s parts met with `b`, then their union.
+abbrev pub union_meet : (List Node → ℕ → ℕ → List Node × Option ℕ) → List Node → List Decl → List (ℕ × ℕ) → List Node × Option ℕ
+union_meet m s ds ps = elim (meets m s ps []).1 [
+  | some hs ↦ union_of (meets m s ps []).0 ds hs
+  | none ↦ ((meets m s ps []).0, none)
+]
+
+-- Tuples' elements met pairwise, then the tuple, with the rest `r` (`none`: fixed).
+abbrev pub tuple_meet : (List Node → ℕ → ℕ → List Node × Option ℕ) → List Node → List (ℕ × ℕ) → Option ℕ → List Node × Option ℕ
+tuple_meet m s ps r = elim (meets m s ps []).1 [
+  | some hs ↦ or_bottom (tuple_of (meets m s ps []).0 hs r)
+  | none ↦ ((meets m s ps []).0, none)
+]
+
+-- Two `Vararg`s: their elements to the longer's length, then their rests met.
+abbrev pub vararg_meet : (List Node → ℕ → ℕ → List Node × Option ℕ) → List Node → List ℕ → ℕ → List ℕ → ℕ → List Node × Option ℕ
+vararg_meet m s xs r ys u =
+  let n = cond (leb (length xs) (length ys)) (length ys) (length xs) in
+  elim (m s r u).1 [
+    | some k ↦ cond (ltb k (2 ^ 32)) (tuple_meet m (m s r u).0 (zip (pad xs r n) (pad ys u n)) (some k)) ((m s r u).0, none)
+    | none ↦ ((m s r u).0, none)
+  ]
+
+-- `Type{t}` and a nominal `d`: `Type{t}` when one of `t`'s kinds is under `d`, else `Union{}`.
+abbrev pub type_kind_meet : List Node → List Decl → ℕ → ℕ → ℕ → List Node × Option ℕ
+type_kind_meet s ds h t d = cond (any_by (λ k. nominal_le ds k d) (member_kinds s t)) (s, some h) (bottom s)
+
+-- A union's components.
+abbrev pub as_union : Node → Option (List ℕ)
+as_union (Union xs) = some xs
+as_union Any = none
+as_union Bottom = none
+as_union (Nominal d) = none
+as_union (Tuple xs) = none
+as_union (Vararg xs r) = none
+as_union (TypeOf t) = none
+as_union (TypeEgal k t) = none
+
+-- Neither a union: tuples element by element, `Type{t}` and a kind; else `Union{}`.
+abbrev pub meet_struct : (List Node → ℕ → ℕ → List Node × Option ℕ) → List Node → List Decl → ℕ → ℕ → Node → Node → List Node × Option ℕ
+meet_struct m s ds a b (Tuple xs) (Tuple ys) = cond (eqb (length xs) (length ys)) (tuple_meet m s (zip xs ys) none) (bottom s)
+meet_struct m s ds a b (Tuple xs) (Vararg ys u) =
+  cond (leb (length ys) (length xs)) (tuple_meet m s (zip xs (pad ys u (length xs))) none) (bottom s)
+meet_struct m s ds a b (Vararg xs r) (Tuple ys) =
+  cond (leb (length xs) (length ys)) (tuple_meet m s (zip (pad xs r (length ys)) ys) none) (bottom s)
+meet_struct m s ds a b (Vararg xs r) (Vararg ys u) = vararg_meet m s xs r ys u
+meet_struct m s ds a b (TypeOf t) (Nominal d) = type_kind_meet s ds a t d
+meet_struct m s ds a b (Nominal d) (TypeOf t) = type_kind_meet s ds b t d
+meet_struct m s ds a b x y = bottom s
+
+-- Neither is under the other: a union distributes, first `a`'s, then `b`'s; else by their nodes, with
+-- `m` meeting their parts. A handle outside the store is `Union{}`.
+abbrev pub meet_xy : (List Node → ℕ → ℕ → List Node × Option ℕ) → List Node → List Decl → ℕ → ℕ → Node → Node → List Node × Option ℕ
+meet_xy m s ds a b x y = elim (as_union x) [
+  | some xs ↦ union_meet m s ds (map (λ x'. (x', b)) xs)
+  | none ↦ elim (as_union y) [
+      | some ys ↦ union_meet m s ds (map (λ y'. (a, y')) ys)
+      | none ↦ meet_struct m s ds a b x y
+    ]
+]
+
+abbrev pub meet_nodes : (List Node → ℕ → ℕ → List Node × Option ℕ) → List Node → List Decl → ℕ → ℕ → Option Node → Option Node → List Node × Option ℕ
+meet_nodes m s ds a b (some x) (some y) = meet_xy m s ds a b x y
+meet_nodes m s ds a b none nb = bottom s
+meet_nodes m s ds a b (some x) none = bottom s
+
+-- `a ∩ b` in `f` steps: the lower when one is under the other (by `fast_sub`, which is `is_sub` in a
+-- well-formed store, `lemmas/Fast.antt`'s `fast-is_sub`), else by their nodes; `none` out of steps or
+-- past 32-bit handles.
+abbrev pub meet : ℕ → List Node → List Decl → ℕ → ℕ → List Node × Option ℕ
+meet zero s ds a b = (s, none)
+meet (suc f) s ds a b = cond (fast_sub (length s) s ds a b) (s, some a) (cond (fast_sub (length s) s ds b a) (s, some b)
+  (meet_nodes (λ s' x y. meet f s' ds x y) s ds a b (get_elem? s a) (get_elem? s b)))
+
+-- `typeintersect(a, b)`: as many steps as the store has nodes, and one more.
+abbrev pub intersect : List Node → List Decl → ℕ → ℕ → List Node × Option ℕ
+intersect s ds a b = meet (suc (length s)) s ds a b
