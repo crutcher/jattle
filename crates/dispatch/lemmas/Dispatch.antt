@@ -1,0 +1,163 @@
+-- Dispatch's claims (#640; docs/SPEC.md, Dispatch): what `dispatch` returns, case by case, with no
+-- assumption that specificity is an order (it isn't transitive).
+--   - `dispatch-runs`: the entry it runs is applicable, and beats every other applicable entry.
+--   - `dispatch-none`: no entry is applicable.
+--   - `dispatch-ambiguous`: the entries it gives are the applicable ones, there is one at least, and
+--     none of them beats every other.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌-◌
+from native.Bool use eqb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.types.types use Node, Decl
+from Rattle.types.specs.Sets use has
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous
+from Rattle.dispatch.specs use applicable, applicable_at, applicables, beats_at, wins, first_winner, decide, dispatch
+
+-- ---- The applicable entries
+
+-- Below the first index, none.
+pub app-below : (store : List Node) (ds : List Decl) (w ct : ℕ) (es : List Entry) (i j : ℕ) → j < i
+    → has j (applicables store ds w ct es i) ≡ false
+app-below store ds w ct [] i j lt = refl
+app-below store ds w ct (e ∷ es) i j lt =
+    let lt' : j < suc i = omega in
+    let r = app-below store ds w ct es (suc i) j lt' in
+    elim (dec (applicable store ds w ct e)) [
+      | inl t ↦ grind (t, r, lt)
+      | inr f ↦ grind (f, r)
+    ]
+
+-- An index is among them exactly when its entry is applicable.
+pub app-at : (store : List Node) (ds : List Decl) (w ct : ℕ) (es : List Entry) (i j : ℕ) → i ≤ j
+    → has j (applicables store ds w ct es i) ≡ applicable_at store ds w ct es (j - i)
+app-at store ds w ct [] i j le = refl
+app-at store ds w ct (e ∷ es) i j le =
+    let cases : (j ≤ i) ⊎ (suc i ≤ j) = omega in
+    elim cases [
+      | inl same ↦
+          let z : j - i ≡ zero = omega in
+          let ji : eqb j i ≡ true = grind (same, le) in
+          let b : j < suc i = omega in
+          let r = app-below store ds w ct es (suc i) j b in
+          elim (dec (applicable store ds w ct e)) [
+            | inl t ↦ grind (t, z, ji)
+            | inr f ↦ grind (f, z, r)
+          ]
+      | inr more ↦
+          let s : j - i ≡ suc (j - suc i) = omega in
+          let ne : eqb j i ≡ false = grind (more) in
+          let r = app-at store ds w ct es (suc i) j more in
+          elim (dec (applicable store ds w ct e)) [
+            | inl t ↦ grind (t, s, ne, r)
+            | inr f ↦ grind (f, s, r)
+          ]
+    ]
+
+-- ---- The winner
+
+pub fw-some : (store : List Node) (ds : List Decl) (table : List Entry) (app is : List ℕ) (k : ℕ)
+    → first_winner store ds table app is ≡ some k → (has k is ≡ true) × (wins store ds table app k ≡ true)
+fw-some store ds table app [] k e = absurd (grind (e))
+fw-some store ds table app (i ∷ is) k e =
+    elim (dec (wins store ds table app i)) [
+      | inl t ↦
+          let ik : i ≡ k = grind (t, e) in
+          (grind (ik), subst (λ x. wins store ds table app x ≡ true) ik t)
+      | inr f ↦
+          let r = fw-some store ds table app is k (grind (f, e)) in
+          (grind (r.0), r.1)
+    ]
+
+pub fw-none : (store : List Node) (ds : List Decl) (table : List Entry) (app is : List ℕ)
+    → first_winner store ds table app is ≡ none → (k : ℕ) → has k is ≡ true → wins store ds table app k ≡ false
+fw-none store ds table app [] e k h = absurd (grind (h))
+fw-none store ds table app (i ∷ is) e k h =
+    elim (dec (wins store ds table app i)) [
+      | inl t ↦ absurd (grind (t, e))
+      | inr f ↦
+          elim (dec (eqb k i)) [
+            | inl q ↦ let ki : k ≡ i = grind (q) in subst (λ x. wins store ds table app x ≡ false) (sym ki) f
+            | inr q ↦ fw-none store ds table app is (grind (f, e)) k (grind (h, q))
+          ]
+    ]
+
+-- A winner over `app` beats each other member of it.
+pub wins-at : (store : List Node) (ds : List Decl) (table : List Entry) (app : List ℕ) (i j : ℕ)
+    → wins store ds table app i ≡ true → has j app ≡ true → eqb i j ≡ false → beats_at store ds table i j ≡ true
+wins-at store ds table [] i j w h n = absurd (grind (h))
+wins-at store ds table (x ∷ xs) i j w h n =
+    elim (dec (eqb j x)) [
+      | inl q ↦ let jx : j ≡ x = grind (q) in grind (w, jx, n)
+      | inr q ↦ wins-at store ds table xs i j (grind (w)) (grind (h, q)) n
+    ]
+
+-- ---- What `decide` gives
+
+pub decide-runs : (store : List Node) (ds : List Decl) (table : List Entry) (app : List ℕ) (k : ℕ)
+    → decide store ds table app ≡ Runs k → (has k app ≡ true) × (wins store ds table app k ≡ true)
+decide-runs store ds table [] k e = absurd (grind (e))
+decide-runs store ds table (i ∷ is) k e =
+    elim (dec_opt (first_winner store ds table (i ∷ is) (i ∷ is))) [
+      | inl p ↦
+          let kk : p.0 ≡ k = grind (p.1, e) in
+          let r = fw-some store ds table (i ∷ is) (i ∷ is) p.0 p.1 in
+          (subst (λ x. has x (i ∷ is) ≡ true) kk r.0, subst (λ x. wins store ds table (i ∷ is) x ≡ true) kk r.1)
+      | inr q ↦ absurd (grind (q, e))
+    ]
+
+pub decide-none : (store : List Node) (ds : List Decl) (table : List Entry) (app : List ℕ)
+    → decide store ds table app ≡ NoMethod → app ≡ []
+decide-none store ds table [] e = refl
+decide-none store ds table (i ∷ is) e =
+    elim (dec_opt (first_winner store ds table (i ∷ is) (i ∷ is))) [
+      | inl p ↦ absurd (grind (p.1, e))
+      | inr q ↦ absurd (grind (q, e))
+    ]
+
+pub decide-amb : (store : List Node) (ds : List Decl) (table : List Entry) (app a : List ℕ)
+    → decide store ds table app ≡ Ambiguous a
+    → (a ≡ app) × (app ≡ [] → ⊥) × ((k : ℕ) → has k app ≡ true → wins store ds table app k ≡ false)
+decide-amb store ds table [] a e = absurd (grind (e))
+decide-amb store ds table (i ∷ is) a e =
+    elim (dec_opt (first_winner store ds table (i ∷ is) (i ∷ is))) [
+      | inl p ↦ absurd (grind (p.1, e))
+      | inr q ↦ (grind (q, e), λ z. absurd (grind (z)), fw-none store ds table (i ∷ is) (i ∷ is) q)
+    ]
+
+-- ---- The claims
+
+-- The entry a call runs is applicable, and beats every other applicable entry.
+pub dispatch-runs : (store : List Node) (ds : List Decl) (table : List Entry) (w ct k : ℕ)
+    → dispatch store ds table w ct ≡ Runs k
+    → (applicable_at store ds w ct table k ≡ true)
+      × ((j : ℕ) → applicable_at store ds w ct table j ≡ true → eqb k j ≡ false → beats_at store ds table k j ≡ true)
+dispatch-runs store ds table w ct k e =
+    let r = decide-runs store ds table (applicables store ds w ct table zero) k e in
+    let a = app-at store ds w ct table zero k (omega) in
+    (grind (r.0, a), λ j aj n.
+      let b = app-at store ds w ct table zero j (omega) in
+      wins-at store ds table (applicables store ds w ct table zero) k j r.1 (grind (aj, b)) n)
+
+-- No entry is applicable.
+pub dispatch-none : (store : List Node) (ds : List Decl) (table : List Entry) (w ct : ℕ)
+    → dispatch store ds table w ct ≡ NoMethod → (j : ℕ) → applicable_at store ds w ct table j ≡ false
+dispatch-none store ds table w ct e j =
+    let z = decide-none store ds table (applicables store ds w ct table zero) e in
+    let a = app-at store ds w ct table zero j (omega) in
+    grind (z, a)
+
+-- The entries given are the applicable ones; there is one at least; none of them beats every other.
+pub dispatch-ambiguous : (store : List Node) (ds : List Decl) (table : List Entry) (w ct : ℕ) (app : List ℕ)
+    → dispatch store ds table w ct ≡ Ambiguous app
+    → (app ≡ applicables store ds w ct table zero) × (app ≡ [] → ⊥)
+      × ((k : ℕ) → applicable_at store ds w ct table k ≡ true → wins store ds table app k ≡ false)
+dispatch-ambiguous store ds table w ct app e =
+    let r = decide-amb store ds table (applicables store ds w ct table zero) app e in
+    (r.0, λ z. r.1 (sym r.0 ∙ z), λ k ak.
+      let a = app-at store ds w ct table zero k (omega) in
+      subst (λ x. wins store ds table x k ≡ false) (sym r.0) (r.2 k (grind (ak, a))))

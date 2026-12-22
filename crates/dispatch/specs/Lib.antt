@@ -1,0 +1,66 @@
+-- Dispatch (#640; docs/design/dispatch.md): which entry of a method table a call runs, by Julia 1.14's
+-- rule (`sort_method_matches`, gf.c): of the entries live in the call's world whose signature the
+-- call's type is under, the one that beats every other; none such, but some applicable, is an
+-- ambiguity. Specificity isn't transitive, so the claims (`lemmas/Dispatch.antt`) say exactly that,
+-- and don't assume an order.
+pub mod Lemmas
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Decl
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.Specific use more_specific
+from Rattle.types.specs.Order use all_by
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous
+
+-- Live in world `w`: from its first world, to its last if it has one.
+abbrev pub live : ℕ → Entry → Bool
+live w e = leb (Entry.min e) w && elim (Entry.max e) [ | some m ↦ leb w m | none ↦ true ]
+
+-- A call of type `ct` in world `w` can run it.
+abbrev pub applicable : List Node → List Decl → ℕ → ℕ → Entry → Bool
+applicable store ds w ct e = live w e && is_sub store ds ct (Entry.sig e)
+
+-- `e` beats `f` (`jl_method_morespecific`): more specific; between type-equal signatures, the later.
+abbrev pub beats : List Node → List Decl → Entry → Entry → Bool
+beats store ds e f = cond (is_sub store ds (Entry.sig e) (Entry.sig f) && is_sub store ds (Entry.sig f) (Entry.sig e))
+  (ltb (Entry.min f) (Entry.min e)) (more_specific store ds (Entry.sig e) (Entry.sig f))
+
+-- The same, by index into the table; an index past it is neither.
+abbrev pub applicable_at : List Node → List Decl → ℕ → ℕ → List Entry → ℕ → Bool
+applicable_at store ds w ct table i = elim (get_elem? table i) [ | some e ↦ applicable store ds w ct e | none ↦ false ]
+
+abbrev pub beats_at : List Node → List Decl → List Entry → ℕ → ℕ → Bool
+beats_at store ds table i j = elim (get_elem? table i) [
+  | some e ↦ elim (get_elem? table j) [ | some f ↦ beats store ds e f | none ↦ false ]
+  | none ↦ false
+]
+
+-- The indices of the applicable entries, in order; `i` is the first entry's.
+abbrev pub applicables : List Node → List Decl → ℕ → ℕ → List Entry → ℕ → List ℕ
+applicables store ds w ct [] i = []
+applicables store ds w ct (e ∷ es) i =
+  cond (applicable store ds w ct e) (i ∷ applicables store ds w ct es (suc i)) (applicables store ds w ct es (suc i))
+
+-- Entry `i` beats every other of `app`.
+abbrev pub wins : List Node → List Decl → List Entry → List ℕ → ℕ → Bool
+wins store ds table app i = all_by (λ j. eqb i j || beats_at store ds table i j) app
+
+-- The first of `is` that wins over `app`.
+abbrev pub first_winner : List Node → List Decl → List Entry → List ℕ → List ℕ → Option ℕ
+first_winner store ds table app [] = none
+first_winner store ds table app (i ∷ is) = cond (wins store ds table app i) (some i) (first_winner store ds table app is)
+
+abbrev pub decide : List Node → List Decl → List Entry → List ℕ → Dispatched
+decide store ds table [] = NoMethod
+decide store ds table (i ∷ is) = elim (first_winner store ds table (i ∷ is) (i ∷ is)) [
+  | some k ↦ Runs k
+  | none ↦ Ambiguous (i ∷ is)
+]
+
+-- What a call of type `ct` in world `w` runs.
+abbrev pub dispatch : List Node → List Decl → List Entry → ℕ → ℕ → Dispatched
+dispatch store ds table w ct = decide store ds table (applicables store ds w ct table 0)

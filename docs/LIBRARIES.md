@@ -8,6 +8,7 @@ The libraries and tools that other work stands on. Start here to find a utility 
 |---|---|---|---|
 | `normalize` | Identifiers' Unicode normalization, as Julia's (#73): `symbol_of`, the name Julia makes of a text (NFC with Julia's fold), with `nfd`, `nfc` and the NFC data generated from Julia's utf8proc, all proved against their specs. | `crates/normalize` | its README |
 | `types` | Julia's types, Stage A (#25): a store that interns type nodes to handles, so that a store never holds two equal nodes (#354). Later: normalization, the subtype relation, the flags. | `crates/types` | its README |
+| `dispatch` | Method tables and dispatch (#640, M7): the entry a call runs, by Julia 1.14's rule; `NoMethod`; `Ambiguous`. | `crates/dispatch` | its README |
 | `show` | How values read in diagnostics: `Text` (a message built in pieces), `report` (to standard error), and `Show`, which any crate implements for its own types. | `crates/show` | its README |
 | `testkit` | What a proved test needs: a linear failure recorder (`Recorder`) and a seeded generator (`Rng`). It re-exports `show`'s `Text` and `report`. | `crates/testkit` | its README |
 | `check` | Property-based testing: a test case is a stream of choices that generators draw from, and failures shrink by shrinking the stream. Generators are values (`Gen`, with `words`, `edgy`, `pick`, `one_of`, `vec_of` and tuples), and promise what they give. | `crates/check` | its README |
