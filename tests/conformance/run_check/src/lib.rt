@@ -8,18 +8,31 @@
 
 use base::values::Outcome;
 use cli::{interpret_line, render_logs, report, stderr_report, Ending};
+use eval::process::Log;
 use corpus::Checker;
 use expect::Text;
+
+/// `interpret_line` on a stack of 1 GiB, as the binary's session (reserved, not used until needed): a
+/// program's calls nest up to 100,000 deep (#663).
+#[partial]
+fn interpret_deep(source: &[u8]) -> (Ending, Vec<u8>, Option<usize>, Vec<Log>) {
+    let src = source.to_vec();
+    let (r, _) = std::thread::join_with_stack(1 << 30, move || {
+        let mut out: Vec<u8> = Vec::new();
+        let mut line: Option<usize> = None;
+        let mut logs: Vec<Log> = Vec::new();
+        let ending = interpret_line(&src, &mut out, &mut line, &mut logs);
+        (ending, out, line, logs)
+    }, || ());
+    r
+}
 
 /// `jattle`'s run: its status line and output, against Julia's `.out`.
 pub struct Runs;
 
 impl Checker for Runs {
     fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool {
-        let mut out: Vec<u8> = Vec::new();
-        let mut line: Option<usize> = None;
-        let mut logs = Vec::new();
-        let ending = interpret_line(source, &mut out, &mut line, &mut logs);
+        let (ending, out, line, logs) = interpret_deep(source);
         let mut ours: Vec<u8> = Vec::new();
         // The status: `ok`, or the error line's text as `jattle` prints it (`cli::report`).
         match ending {
@@ -48,10 +61,7 @@ pub struct Reports;
 
 impl Checker for Reports {
     fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool {
-        let mut out: Vec<u8> = Vec::new();
-        let mut line: Option<usize> = None;
-        let mut logs = Vec::new();
-        let ending = interpret_line(source, &mut out, &mut line, &mut logs);
+        let (ending, out, line, logs) = interpret_deep(source);
         let mut err: Vec<u8> = Vec::new();
         render_logs(b"FILE", source, &logs, &mut err);
         stderr_report(b"FILE", b"FILE", source, &ending, &line, &mut err);

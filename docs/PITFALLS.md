@@ -147,6 +147,11 @@ belongs to.
 - **A second checkout or worktree** needs `../rattle` beside it (a link will do) and a copy of
   `user.bazelrc`, which git doesn't track. Worktrees under `.claude/` are in `.bazelignore`, so that
   `bazel //...` doesn't build them.
+- **A test that runs a program with deep calls needs the binary's 1 GiB stack.** Calls nest up to
+  100,000 deep (#663, about 3 KB of native stack a level), and a test thread has 8 MB: it fails as "ran
+  out of room". Run the evaluation in `std::thread::join_with_stack(1 << 30, …)`, in a function without
+  `io` clauses: a closure can't call one that has them (`corpus::run` does; a `Checker`'s `agrees`
+  doesn't, so `tests/conformance/run_check` runs each program there).
 - **A larger `Exception` or `Value` variant overflows deep recursion's stack.** Every `Outcome` and
   `Valued` on the stack is as large as the largest variant: `MethodAmbiguity` with two more `Vec`s
   made lowering's `reval_agrees_with_lowered_code` fail as "ran out of room" (exit 133, a stack
