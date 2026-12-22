@@ -47,3 +47,40 @@ def rattle_enum(path, name):
 def rattle_variants(path, name):
     """The names of `pub enum NAME`'s variants, in order."""
     return [v for v, _ in rattle_enum(path, name)]
+
+
+# ---- AnTT, standalone (tools/spec_check.sh's project)
+
+def spec_project():
+    """The standalone AnTT project that tools/spec_check.sh sets up: `SPEC_PROJECT`, or build/specdev."""
+    return pathlib.Path(os.environ.get("SPEC_PROJECT", str(ROOT / "build" / "specdev")))
+
+
+def antt_binary():
+    """The `antt` that Rattle's build made (`RATTLE`, or ../rattle beside this repository)."""
+    rattle = pathlib.Path(os.environ.get("RATTLE", str(ROOT.parent / "rattle")))
+    return rattle / "rattle" / "build" / "cargo" / "x86_64-unknown-linux-musl" / "release" / "antt"
+
+
+class AnttError(Exception):
+    pass
+
+
+def antt_nf(lines, names):
+    """Each name's normal form, in the module `lines` make: written as the project's `src/Try.antt`
+    and evaluated with `antt nf`. The project is locked meanwhile, so two tools running at once
+    queue instead of overwriting each other's `Try.antt`."""
+    import fcntl
+    project = spec_project()
+    env = dict(os.environ, ANTT_CACHE_DIR=str(project / "cache"))
+    with open(project / "Try.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        (project / "src" / "Try.antt").write_text("\n".join(lines))
+        outs = []
+        for name in names:
+            out = subprocess.run([str(antt_binary()), "nf", "src/Try.antt", name], cwd=project, env=env,
+                                 capture_output=True, text=True)
+            if out.returncode != 0:
+                raise AnttError(out.stdout + out.stderr)
+            outs.append(out.stdout)
+        return outs

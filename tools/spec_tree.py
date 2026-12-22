@@ -9,9 +9,9 @@ by antt, with the length of its source. A node's head doesn't take part, so each
 """
 import glob, os, re, subprocess, sys
 
+from toolkit import AnttError, antt_nf
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-S = ROOT + "/build/specdev"
-ANTT = os.environ.get("RATTLE", ROOT + "/../rattle") + "/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt"
 
 def postorder(path):
     """The nodes of a .green file in postorder, as (leaf, span, descendants)."""
@@ -44,16 +44,15 @@ def main(paths):
     for k, path in enumerate(paths):
         size = os.path.getsize(path[:-len(".green")] + ".jl")
         lines += [f"t{k} : Bool", f"t{k} = well_formed {term(postorder(path))} {size}", ""]
-    open(f"{S}/src/Try.antt", "w").write("\n".join(lines))
-    env = dict(os.environ, ANTT_CACHE_DIR=f"{S}/cache")
+    try:
+        outs = antt_nf(lines, [f"t{k}" for k in range(len(paths))])
+    except AnttError as e:
+        sys.exit(str(e))
     bad = 0
     for k, path in enumerate(paths):
-        out = subprocess.run([ANTT, "nf", "src/Try.antt", f"t{k}"], cwd=S, env=env, capture_output=True, text=True)
-        if out.returncode != 0:
-            sys.exit(out.stdout + out.stderr)
-        if not re.search(r"\btrue\b", out.stdout):
+        if not re.search(r"\btrue\b", outs[k]):
             bad += 1
-            print("NOT WELL FORMED:", path, out.stdout.strip()[-200:])
+            print("NOT WELL FORMED:", path, outs[k].strip()[-200:])
     print(f"{len(paths) - bad} of {len(paths)} trees are well formed")
     return bad
 
