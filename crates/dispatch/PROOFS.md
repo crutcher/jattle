@@ -8,4 +8,4 @@ What `dispatch` claims, and how each claim stands (#369; the format is `tools/pr
 | `dispatch.runs` | the entry `dispatch` runs is applicable, and beats every other applicable entry | proved: `dispatch-runs` | `dispatch.code` |
 | `dispatch.none` | when `dispatch` finds no method, no entry is applicable | proved: `dispatch-none` | `dispatch.code` |
 | `dispatch.ambiguous` | when `dispatch` reports an ambiguity, the entries it gives are the applicable ones, there is one at least, and none of them beats every other | proved: `dispatch-ambiguous` | `dispatch.code` |
-| `dispatch.julia` | `dispatch` picks as Julia 1.14 does | checked: `dispatches_as_julia`, `redefinition_wins_by_world` | `dispatch.code`, `types.specific-julia` |
+| `dispatch.julia` | `dispatch` picks as Julia 1.14 does | checked: `dispatches_as_julia`, `redefinition_wins_by_world`, and `difftest types` op `dispatch` | `dispatch.code`, `types.specific-julia` |

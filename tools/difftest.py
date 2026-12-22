@@ -1058,7 +1058,8 @@ MS_LEAVES = [0, 6, 5, 8, 7, 2, 1, 11, 12, 15, 14, 13, 3, 4, 10, 9]
 
 
 def ms_tree(c, d):
-    """A type for `ms` as a tree: a leaf, `Type{t}`, a union of 2 to 5, a tuple of up to 3, or a
+    """A type for `ms` as a tree: a leaf, `Type{t}`, a union of 2 to 4 (the most the drivers' union op
+    takes), a tuple of up to 3, or a
     `Vararg` tuple of up to 2 fixed elements and its rest."""
     k = c.draw(7) if d > 0 else 0
     if k <= 2:
@@ -1066,7 +1067,7 @@ def ms_tree(c, d):
     if k == 3:
         return ("type", ms_tree(c, d - 1))
     if k == 4:
-        return ("union", [ms_tree(c, d - 1) for _ in range(2 + c.draw(3))])
+        return ("union", [ms_tree(c, d - 1) for _ in range(2 + c.draw(2))])
     if k == 5:
         return ("tuple", [ms_tree(c, d - 1) for _ in range(c.draw(3))])
     return ("va", [ms_tree(c, d - 1) for _ in range(c.draw(2))], ms_tree(c, d - 1))
@@ -1129,6 +1130,87 @@ def gen_ms_program(c):
     return int.from_bytes(bytes(out), "big")
 
 
+# Concrete argument types for a call: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`. What each leaf
+# admits of them (the kinds and `Type{…}` none: a call with a type value dispatches by a rule of its
+# own in 1.14, `Type{Int} <: DataType` being false).
+CALL_LEAVES = [0, 1, 2, 3, 4]
+ADMITS = {0: [0], 1: [1], 2: [2], 3: [3], 4: [4], 5: [0, 1, 2, 3], 6: [0, 1, 3], 7: [0, 1], 8: [0, 1, 2, 3, 4], 10: [0, 1, 2, 3]}
+
+
+def call_elem(c, t):
+    """A concrete argument type that `t` admits, when one can be read off it; else any."""
+    if t[0] == "leaf" and t[1] in ADMITS:
+        xs = ADMITS[t[1]]
+        return xs[c.draw(len(xs) - 1)]
+    if t[0] == "union":
+        return call_elem(c, t[1][c.draw(len(t[1]) - 1)])
+    return CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)]
+
+
+def no_bottom(t):
+    """`t` with each `Union{}` leaf made `Any`, so that no tuple in it holds `Union{}`."""
+    if t[0] == "leaf":
+        return ("leaf", 8) if t[1] == 9 else t
+    if t[0] == "type":
+        return t
+    if t[0] == "va":
+        return ("va", [no_bottom(x) for x in t[1]], no_bottom(t[2]))
+    return (t[0], [no_bottom(x) for x in t[1]])
+
+
+def sig_elem(c, d):
+    """A signature's element: as `ms_tree`, but never holding `Union{}` where a tuple can't."""
+    return no_bottom(ms_tree(c, d))
+
+
+def sig_tree(c):
+    """A method's signature: a tuple of up to 3 elements, or up to 2 and a `Vararg`."""
+    if c.draw(2) < 2:
+        return ("tuple", [sig_elem(c, 1) for _ in range(c.draw(3))])
+    return ("va", [sig_elem(c, 1) for _ in range(c.draw(2))], sig_elem(c, 1))
+
+
+def gen_dispatch_program(c):
+    """A table of 1 to 4 signatures, later ones often a mutation of an earlier one (or the same, a
+    redefinition), and a call (#640). The call's arguments are, most often, read off a signature, so
+    that it applies: an element's admitted concrete type, and up to 2 more for a `Vararg`."""
+    n = 1 + c.draw(3)
+    sigs = []
+    if c.draw(3) == 0:
+        # `(x, y)` and `(y, x)` from the numeric tower, called with `Int64`s and `Int8`s, which both
+        # admit: ambiguous, unless one pair is more specific.
+        tower = [0, 7, 6, 5, 10, 8]
+        x, y = tower[c.draw(5)], tower[c.draw(5)]
+        sigs = [("tuple", [("leaf", x), ("leaf", y)]), ("tuple", [("leaf", y), ("leaf", x)])]
+        n = max(n, 2)
+    for _ in range(n - len(sigs)):
+        k = c.draw(4)
+        if sigs and k == 0:
+            s = ms_mutate(c, sigs[c.draw(len(sigs) - 1)]) if c.draw(2) > 0 else sigs[c.draw(len(sigs) - 1)]
+        elif sigs and k == 1 and sigs[-1][0] == "tuple":
+            s = ("tuple", list(reversed(sigs[-1][1])))  # `(x, y)` then `(y, x)`: ambiguous between them
+        else:
+            s = sig_tree(c)
+        sigs.append(s)
+    if len(sigs) >= 2 and sigs[0][0] == "tuple" and len(sigs[0][1]) == 2 and sigs[1] == ("tuple", list(reversed(sigs[0][1]))) and c.draw(1) == 0:
+        elems = [[0, 1][c.draw(1)], [0, 1][c.draw(1)]]
+    elif c.draw(4) > 0:
+        s = sigs[c.draw(len(sigs) - 1)]
+        elems = [call_elem(c, e) for e in s[1]]
+        if s[0] == "va":
+            elems += [call_elem(c, s[2]) for _ in range(c.draw(2))]
+    else:
+        elems = [CALL_LEAVES[c.draw(len(CALL_LEAVES) - 1)] for _ in range(c.draw(3))]
+    elems = elems[:4]  # the tuple op takes at most 4
+    out = bytearray([n])
+    for s in sigs:
+        ms_emit(s, out)
+    for e in elems:
+        out.append(e)
+    out.append(32 + len(elems))
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_path_text(c):
     """A path's text for Julia's `abspath` (#487): up to 12 bytes, dense in what `normpath` treats
     specially (`/`, `.`, `..`, empty segments), with short names."""
@@ -1162,7 +1244,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1237,6 +1319,7 @@ CRATES = {
             "idem": ["typeprog"],
             "sub": ["typeprog"],
             "ms": ["msprog"],
+            "dispatch": ["dispatchprog"],
             "flags": ["typeprog"],
             "layout": ["typeprog"],
         },
