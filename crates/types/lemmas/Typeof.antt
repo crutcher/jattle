@@ -1,0 +1,260 @@
+-- A value is a member of its `typeof_value` (#658): `typeof_v` grows the store, and the value, read
+-- as a value of `specs/Sets.antt` (`as_set`), is a member of the type it gives, which is never
+-- `Union{}`. Its type values' handles are in the store, and the equality of types reflexive on them.
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌+◌, ◌-◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl,
+    builtins-TYPEOFBOTTOM, builtins-ANYTYPE, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-NOTHING,
+    builtins-UNITRANGE_INT64
+from Rattle.types.specs use intern, find, reaches
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.Sets use WellFormed, parts_below, all_below, member, member_node, mem, each
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Normal use tuple_of, is_bottom, is_bottom_node, any_of
+from Rattle.types.specs.Typeof use typeof_v, typeof_vs, nominal, egal_of, egal_node_of, type_kind, type_obj, as_set, as_sets,
+    handles_ok, handles_all
+from Rattle.types.specs.Lemmas.Merge use intern-at, intern-prefix, intern-len, intern-lt, prefix-trans
+from Rattle.types.specs.Lemmas.Sets use intern-wf, reaches-self
+from Rattle.types.specs.Lemmas.Stable use Prefix, Agree, mem-ext, member-ext, prefix-refl, each-cong
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r, below-l, below-r
+use Rattle.types.specs.Sets as st
+use Rattle.base.specs as bs
+
+-- ---- The store grows
+
+abbrev pub Grows : List Node → List Node → Type 0
+Grows s s' = WellFormed s' × Prefix s s' × (length s ≤ length s')
+
+pub grows-trans : (a b c : List Node) → Grows a b → Grows b c → Grows a c
+grows-trans a b c ab bc = (bc.0, prefix-trans a b c ab.1 ab.2 bc.1, grind (ab.2, bc.2))
+
+pub intern-grows : (s : List Node) (n : Node) → WellFormed s → parts_below n (length s) ≡ true → Grows s (intern s n).0
+intern-grows s n wf b = (intern-wf s n wf b, intern-prefix s n, intern-len s n)
+
+-- An interned node's handle is an old one, or the next.
+pub intern-le : (s : List Node) (n : Node) → (intern s n).1 ≤ length s
+intern-le s n =
+    elim (dec_opt (find s n)) [
+      inl f ↦
+        let st0 : intern s n ≡ (s, f.0) = ap (λ o. elim o [ | some h ↦ (s, h) | none ↦ (s ++ (n ∷ []), length s) ]) f.1 in
+        let at : get_elem? s f.0 ≡ some n = subst (λ p. get_elem? p.0 p.1 ≡ some n) st0 (intern-at s n) in
+        grind (st0, at_bound s f.0 at)
+    | inr nf ↦
+        let st0 : intern s n ≡ (s ++ (n ∷ []), length s) = ap (λ o. elim o [ | some h ↦ (s, h) | none ↦ (s ++ (n ∷ []), length s) ]) nf in
+        grind (st0)
+    ]
+
+-- `mem` at a handle that holds `n`: `n`'s rule, its parts one step down.
+pub mem-at : (eqt : ℕ → ℕ → Bool) (s : List Node) (ds : List Decl) (v : st.Value) (k : ℕ) (n : Node) → get_elem? s k ≡ some n
+    → mem eqt s ds v k ≡ member_node (λ w j. member eqt (length s - 1) s ds w j) eqt (λ u. member_kinds s u) ds v n
+mem-at eqt s ds v k n at =
+    let kl : k < length s = at_bound s k at in
+    let e : length s ≡ suc (length s - 1) = grind (kl) in
+    ap (λ f. member eqt f s ds v k) e
+      ∙ ap (λ o. elim o [ | some m ↦ member_node (λ w j. member eqt (length s - 1) s ds w j) eqt (λ u. member_kinds s u) ds v m | none ↦ false ]) at
+
+-- ---- What a value's type gives
+
+-- `s'` holds `x`'s type at `h`, not `Union{}`.
+abbrev pub Typed : (ℕ → ℕ → Bool) → List Decl → List Node → st.Value → List Node → ℕ → Type 0
+Typed eqt ds s x s' h = Grows s s' × (h < length s') × (is_bottom s' h ≡ false) × (mem eqt s' ds x h ≡ true)
+
+-- A node interned for a value, its rule holding it.
+pub interned-typed : (eqt : ℕ → ℕ → Bool) (ds : List Decl) (s : List Node) (n : Node) (x : st.Value) → WellFormed s
+    → parts_below n (length s) ≡ true → is_bottom_node n ≡ false
+    → member_node (λ w j. member eqt (length (intern s n).0 - 1) (intern s n).0 ds w j) eqt (λ u. member_kinds (intern s n).0 u) ds x n ≡ true
+    → Typed eqt ds s x (intern s n).0 (intern s n).1
+interned-typed eqt ds s n x wf b nb m =
+    let at = intern-at s n in
+    (intern-grows s n wf b, intern-lt s n, grind (at, nb), mem-at eqt (intern s n).0 ds x (intern s n).1 n at ∙ m)
+
+-- An instance of `d` in `Nominal d`.
+pub nominal-typed : (eqt : ℕ → ℕ → Bool) (ds : List Decl) (s : List Node) (d : ℕ) → WellFormed s
+    → Typed eqt ds s (st.inst d) (intern s (Nominal d)).0 (intern s (Nominal d)).1
+nominal-typed eqt ds s d wf = interned-typed eqt ds s (Nominal d) (st.inst d) wf refl refl (reaches-self (length ds) ds d)
+
+-- A type object of kind `k` in `TypeEgal{h}` of that kind.
+pub egal-k-typed : (eqt : ℕ → ℕ → Bool) (ds : List Decl) (s : List Node) (k h : ℕ) → WellFormed s → h < length s → eqt h h ≡ true
+    → Typed eqt ds s (st.tval k h) (intern s (TypeEgal k h)).0 (intern s (TypeEgal k h)).1
+egal-k-typed eqt ds s k h wf hl r = interned-typed eqt ds s (TypeEgal k h) (st.tval k h) wf (grind (hl)) refl (grind (r))
+
+-- A type value in its `egal_of`: `Union{}` (`vbot`) in `TypeofBottom`, any other in its `TypeEgal`.
+pub egal-typed : (eqt : ℕ → ℕ → Bool) (ds : List Decl) (s : List Node) (h : ℕ) (m : Node) → WellFormed s → get_elem? s h ≡ some m
+    → eqt h h ≡ true → Typed eqt ds s (type_obj (some m) h) (intern s (egal_node_of h m)).0 (intern s (egal_node_of h m)).1
+egal-typed eqt ds s h Bottom wf at r =
+    interned-typed eqt ds s (Nominal builtins-TYPEOFBOTTOM) st.vbot wf refl refl (reaches-self (length ds) ds builtins-TYPEOFBOTTOM)
+egal-typed eqt ds s h Any wf at r = egal-k-typed eqt ds s (type_kind Any) h wf (at_bound s h at) r
+egal-typed eqt ds s h (Nominal d) wf at r = egal-k-typed eqt ds s (type_kind (Nominal d)) h wf (at_bound s h at) r
+egal-typed eqt ds s h (Union xs) wf at r = egal-k-typed eqt ds s (type_kind (Union xs)) h wf (at_bound s h at) r
+egal-typed eqt ds s h (Tuple xs) wf at r = egal-k-typed eqt ds s (type_kind (Tuple xs)) h wf (at_bound s h at) r
+egal-typed eqt ds s h (Vararg xs t) wf at r = egal-k-typed eqt ds s (type_kind (Vararg xs t)) h wf (at_bound s h at) r
+egal-typed eqt ds s h (TypeOf t) wf at r = egal-k-typed eqt ds s (type_kind (TypeOf t)) h wf (at_bound s h at) r
+egal-typed eqt ds s h (TypeEgal k t) wf at r = egal-k-typed eqt ds s (type_kind (TypeEgal k t)) h wf (at_bound s h at) r
+
+-- ---- Values whose handles are in the store
+
+abbrev mutual
+  -- A test a value's handles pass passes a weaker one.
+  pub handles-mono : (p q : ℕ → Bool) → ((t : ℕ) → p t ≡ true → q t ≡ true) → (v : bs.Value) → handles_ok p v ≡ true → handles_ok q v ≡ true
+  handles-mono p q pq (bs.typ h n) ok = pq h ok
+  handles-mono p q pq (bs.tuple xs) ok = handles-all-mono p q pq xs ok
+  handles-mono p q pq (bs.int n) ok = refl
+  handles-mono p q pq (bs.float x) ok = refl
+  handles-mono p q pq (bs.bool b) ok = refl
+  handles-mono p q pq bs.nothing ok = refl
+  handles-mono p q pq (bs.range a b) ok = refl
+  handles-mono p q pq (bs.function d n) ok = refl
+  pub handles-all-mono : (p q : ℕ → Bool) → ((t : ℕ) → p t ≡ true → q t ≡ true) → (xs : bs.Values) → handles_all p xs ≡ true → handles_all q xs ≡ true
+  handles-all-mono p q pq bs.vnil ok = refl
+  handles-all-mono p q pq (bs.vcons x xs) ok =
+    grind (handles-mono p q pq x (and-l (handles_ok p x) (handles_all p xs) ok), handles-all-mono p q pq xs (and-r (handles_ok p x) (handles_all p xs) ok))
+
+abbrev mutual
+  -- A value reads the same in a grown store, when its handles are in the old one.
+  pub as_set-grow : (s s' : List Node) → Prefix s s' → (p : ℕ → Bool) → ((t : ℕ) → p t ≡ true → t < length s) → (v : bs.Value)
+      → handles_ok p v ≡ true → as_set s' v ≡ as_set s v
+  as_set-grow s s' pre p pl (bs.typ h n) ok = ap (λ o. type_obj o h) (pre h (pl h ok))
+  as_set-grow s s' pre p pl (bs.tuple xs) ok = ap st.tuple (as_sets-grow s s' pre p pl xs ok)
+  as_set-grow s s' pre p pl (bs.int n) ok = refl
+  as_set-grow s s' pre p pl (bs.float x) ok = refl
+  as_set-grow s s' pre p pl (bs.bool b) ok = refl
+  as_set-grow s s' pre p pl bs.nothing ok = refl
+  as_set-grow s s' pre p pl (bs.range a b) ok = refl
+  as_set-grow s s' pre p pl (bs.function d n) ok = refl
+  pub as_sets-grow : (s s' : List Node) → Prefix s s' → (p : ℕ → Bool) → ((t : ℕ) → p t ≡ true → t < length s) → (xs : bs.Values)
+      → handles_all p xs ≡ true → as_sets s' xs ≡ as_sets s xs
+  as_sets-grow s s' pre p pl bs.vnil ok = refl
+  as_sets-grow s s' pre p pl (bs.vcons x xs) ok =
+    grind (as_set-grow s s' pre p pl x (and-l (handles_ok p x) (handles_all p xs) ok), as_sets-grow s s' pre p pl xs (and-r (handles_ok p x) (handles_all p xs) ok))
+
+-- ---- The theorem
+
+-- The test on a value's handles: in the store, and the equality of types reflexive there.
+abbrev pub ok_in : (ℕ → ℕ → Bool) → List Node → ℕ → Bool
+ok_in eqt s t = ltb t (length s) && eqt t t
+
+pub ok_in-lt : (eqt : ℕ → ℕ → Bool) (s : List Node) (t : ℕ) → ok_in eqt s t ≡ true → t < length s
+ok_in-lt eqt s t ok = grind (and-l (ltb t (length s)) (eqt t t) ok)
+
+pub ok_in-grow : (eqt : ℕ → ℕ → Bool) (s s' : List Node) → length s ≤ length s' → (t : ℕ) → ok_in eqt s t ≡ true → ok_in eqt s' t ≡ true
+ok_in-grow eqt s s' le t ok = grind (and-l (ltb t (length s)) (eqt t t) ok, and-r (ltb t (length s)) (eqt t t) ok, le)
+
+-- A tuple of handles of elements' types, interned: the values of its elements' types, its value.
+pub tuple-typed : (eqt : ℕ → ℕ → Bool) (ds : List Decl) (s : List Node) (hs : List ℕ) (vs : st.Values) → WellFormed s
+    → all_below hs (length s) ≡ true → each (λ w k. mem eqt s ds w k) vs hs ≡ true
+    → Typed eqt ds s (st.tuple vs) (intern s (Tuple hs)).0 (intern s (Tuple hs)).1
+tuple-typed eqt ds s hs vs wf b ev =
+    let S = (intern s (Tuple hs)).0 in
+    let k = (intern s (Tuple hs)).1 in
+    let at : get_elem? S k ≡ some (Tuple hs) = intern-at s (Tuple hs) in
+    let g = intern-grows s (Tuple hs) wf b in
+    let kl : k < length S = intern-lt s (Tuple hs) in
+    let kle : k ≤ length s = intern-le s (Tuple hs) in
+    let hk : all_below hs k ≡ true = g.0 k (Tuple hs) at in
+    let ag : Agree (λ w j. member eqt (length S - 1) S ds w j) (λ w j. mem eqt s ds w j) k =
+      λ w j jk. member-ext eqt (length S - 1) (length s) s S ds wf g.1 j (grind (jk, kle)) (grind (jk, kl)) (grind (jk, kle)) w in
+    let m : mem eqt S ds (st.tuple vs) k ≡ true =
+      mem-at eqt S ds (st.tuple vs) k (Tuple hs) at ∙ each-cong (λ w j. member eqt (length S - 1) S ds w j) (λ w j. mem eqt s ds w j) k ag vs hs hk ∙ ev in
+    (g, kl, grind (at), m)
+
+abbrev mutual
+  -- `typeof_v`'s type holds the value.
+  pub typeof-typed : (eqt : ℕ → ℕ → Bool) (ds : List Decl) (s : List Node) (v : bs.Value) (h : ℕ) → WellFormed s
+      → handles_ok (ok_in eqt s) v ≡ true → (typeof_v s v).1 ≡ some h → Typed eqt ds s (as_set s v) (typeof_v s v).0 h
+  typeof-typed eqt ds s (bs.int n) h wf ok e =
+    subst (λ j. Typed eqt ds s (st.inst builtins-INT64) (intern s (Nominal builtins-INT64)).0 j) (grind (e)) (nominal-typed eqt ds s builtins-INT64 wf)
+  typeof-typed eqt ds s (bs.float x) h wf ok e =
+    subst (λ j. Typed eqt ds s (st.inst builtins-FLOAT64) (intern s (Nominal builtins-FLOAT64)).0 j) (grind (e)) (nominal-typed eqt ds s builtins-FLOAT64 wf)
+  typeof-typed eqt ds s (bs.bool b) h wf ok e =
+    subst (λ j. Typed eqt ds s (st.inst builtins-BOOL) (intern s (Nominal builtins-BOOL)).0 j) (grind (e)) (nominal-typed eqt ds s builtins-BOOL wf)
+  typeof-typed eqt ds s bs.nothing h wf ok e =
+    subst (λ j. Typed eqt ds s (st.inst builtins-NOTHING) (intern s (Nominal builtins-NOTHING)).0 j) (grind (e)) (nominal-typed eqt ds s builtins-NOTHING wf)
+  typeof-typed eqt ds s (bs.range a b) h wf ok e =
+    subst (λ j. Typed eqt ds s (st.inst builtins-UNITRANGE_INT64) (intern s (Nominal builtins-UNITRANGE_INT64)).0 j) (grind (e))
+      (nominal-typed eqt ds s builtins-UNITRANGE_INT64 wf)
+  typeof-typed eqt ds s (bs.function d n) h wf ok e =
+    subst (λ j. Typed eqt ds s (st.inst d) (intern s (Nominal d)).0 j) (grind (e)) (nominal-typed eqt ds s d wf)
+  typeof-typed eqt ds s (bs.typ t n) h wf ok e =
+    let tl : t < length s = ok_in-lt eqt s t ok in
+    let r : eqt t t ≡ true = grind (and-r (ltb t (length s)) (eqt t t) ok) in
+    elim (dec (eqb t builtins-ANYTYPE)) [
+      inl any ↦ absurd (grind (e, any))
+    | inr na ↦
+        elim (dec_opt (get_elem? s t)) [
+          inl g ↦
+            let eg : typeof_v s (bs.typ t n) ≡ ((intern s (egal_node_of t g.0)).0, some (intern s (egal_node_of t g.0)).1) =
+              grind (na, g.1) in
+            let hv : (intern s (egal_node_of t g.0)).1 ≡ h = grind (e, eg) in
+            let ty : Typed eqt ds s (type_obj (some g.0) t) (intern s (egal_node_of t g.0)).0 h =
+              subst (λ j. Typed eqt ds s (type_obj (some g.0) t) (intern s (egal_node_of t g.0)).0 j) hv (egal-typed eqt ds s t g.0 wf g.1 r) in
+            let ax : as_set s (bs.typ t n) ≡ type_obj (some g.0) t = ap (λ o. type_obj o t) g.1 in
+            subst (λ p. Typed eqt ds s (as_set s (bs.typ t n)) p.0 h) (sym eg)
+              (subst (λ x. Typed eqt ds s x (intern s (egal_node_of t g.0)).0 h) (sym ax) ty)
+        | inr nn ↦ absurd (grind (tl, nn, at_bound))
+        ]
+    ]
+  typeof-typed eqt ds s (bs.tuple xs) h wf ok e =
+    elim (dec_opt (typeof_vs s xs []).1) [
+      inl g ↦
+        let S = (typeof_vs s xs []).0 in
+        let R = typeofs-typed eqt ds s xs [] g.0 wf ok g.1 in
+        let nb : any_of (is_bottom S) g.0 ≡ false = elim (dec (any_of (is_bottom S) g.0)) [ | inl y ↦ absurd (grind (e, g.1, y)) | inr x ↦ x ] in
+        let et : typeof_v s (bs.tuple xs) ≡ ((intern S (Tuple g.0)).0, some (intern S (Tuple g.0)).1) = grind (g.1, nb) in
+        let hv : (intern S (Tuple g.0)).1 ≡ h = grind (e, et) in
+        let hs : g.0 ≡ R.0 = grind (R.1) in
+        let ev : each (λ w k. mem eqt S ds w k) (as_sets s xs) g.0 ≡ true = subst (λ l. each (λ w k. mem eqt S ds w k) (as_sets s xs) l ≡ true) (sym hs) R.4 in
+        let bl : all_below g.0 (length S) ≡ true = subst (λ l. all_below l (length S) ≡ true) (sym hs) R.3 in
+        let ty = tuple-typed eqt ds S g.0 (as_sets s xs) R.2.0 bl ev in
+        let T : Typed eqt ds s (st.tuple (as_sets s xs)) (intern S (Tuple g.0)).0 h =
+          (grows-trans s S (intern S (Tuple g.0)).0 R.2 ty.0, subst (λ j. j < length (intern S (Tuple g.0)).0) hv ty.1,
+           subst (λ j. is_bottom (intern S (Tuple g.0)).0 j ≡ false) hv ty.2, subst (λ j. mem eqt (intern S (Tuple g.0)).0 ds (st.tuple (as_sets s xs)) j ≡ true) hv ty.3) in
+        subst (λ p. Typed eqt ds s (st.tuple (as_sets s xs)) p.0 h) (sym et) T
+    | inr nn ↦ absurd (grind (e, nn))
+    ]
+  -- `typeof_vs`'s handles after `acc` are the elements' types, each holding its element, in the store it gives.
+  pub typeofs-typed : (eqt : ℕ → ℕ → Bool) (ds : List Decl) (s : List Node) (xs : bs.Values) (acc hs : List ℕ) → WellFormed s
+      → handles_all (ok_in eqt s) xs ≡ true → (typeof_vs s xs acc).1 ≡ some hs
+      → (rest : List ℕ) × (hs ≡ acc ++ rest) × Grows s (typeof_vs s xs acc).0 × (all_below rest (length (typeof_vs s xs acc).0) ≡ true)
+        × (each (λ w k. mem eqt (typeof_vs s xs acc).0 ds w k) (as_sets s xs) rest ≡ true)
+  typeofs-typed eqt ds s bs.vnil acc hs wf ok e = ([], grind (e, append-nil), (wf, prefix-refl s, grind), refl, refl)
+  typeofs-typed eqt ds s (bs.vcons x xs) acc hs wf ok e =
+    let okx : handles_ok (ok_in eqt s) x ≡ true = and-l (handles_ok (ok_in eqt s) x) (handles_all (ok_in eqt s) xs) ok in
+    let okxs : handles_all (ok_in eqt s) xs ≡ true = and-r (handles_ok (ok_in eqt s) x) (handles_all (ok_in eqt s) xs) ok in
+    elim (dec_opt (typeof_v s x).1) [
+      inl g ↦
+        let s1 = (typeof_v s x).0 in
+        let h1 = g.0 in
+        elim (dec (ltb h1 (2 ^ 32))) [
+          inl fits ↦
+            let eq1 : typeof_vs s (bs.vcons x xs) acc ≡ typeof_vs s1 xs (acc ++ (h1 ∷ [])) = grind (g.1, fits) in
+            let T1 = typeof-typed eqt ds s x h1 wf okx g.1 in
+            let ok1 : handles_all (ok_in eqt s1) xs ≡ true = handles-all-mono (ok_in eqt s) (ok_in eqt s1) (ok_in-grow eqt s s1 T1.0.2) xs okxs in
+            let R = typeofs-typed eqt ds s1 xs (acc ++ (h1 ∷ [])) hs T1.0.0 ok1 (sym (ap (λ p. p.1) eq1) ∙ e) in
+            let S = (typeof_vs s1 xs (acc ++ (h1 ∷ []))).0 in
+            let same : as_sets s1 xs ≡ as_sets s xs = as_sets-grow s s1 T1.0.1 (ok_in eqt s) (ok_in-lt eqt s) xs okxs in
+            let m1 : mem eqt S ds (as_set s x) h1 ≡ true = mem-ext eqt s1 S ds T1.0.0 R.2.1 R.2.2 h1 T1.1 (as_set s x) ∙ T1.3 in
+            let ev : each (λ w k. mem eqt S ds w k) (st.vcons (as_set s x) (as_sets s xs)) (h1 ∷ R.0) ≡ true =
+              grind (m1, subst (λ l. each (λ w k. mem eqt S ds w k) l R.0 ≡ true) same R.4) in
+            let res : (rest : List ℕ) × (hs ≡ acc ++ rest) × Grows s S × (all_below rest (length S) ≡ true)
+                × (each (λ w k. mem eqt S ds w k) (as_sets s (bs.vcons x xs)) rest ≡ true) =
+              (h1 ∷ R.0, grind (R.1, append_assoc), grows-trans s s1 S T1.0 R.2, grind (T1.1, R.2.2, R.3), ev) in
+            subst (λ p. (rest : List ℕ) × (hs ≡ acc ++ rest) × Grows s p.0 × (all_below rest (length p.0) ≡ true)
+                × (each (λ w k. mem eqt p.0 ds w k) (as_sets s (bs.vcons x xs)) rest ≡ true)) (sym eq1) res
+        | inr big ↦ absurd (grind (e, g.1, big))
+        ]
+    | inr nn ↦ absurd (grind (e, nn))
+    ]
+
+-- A value is a member of its `typeof_value` (#658), in the store `typeof_v` gives, when its type
+-- values' handles are in the store it starts from and the equality of types is reflexive on them.
+pub typeof-member : (eqt : ℕ → ℕ → Bool) (ds : List Decl) (s : List Node) (v : bs.Value) (h : ℕ) → WellFormed s
+    → handles_ok (ok_in eqt s) v ≡ true → (typeof_v s v).1 ≡ some h → mem eqt (typeof_v s v).0 ds (as_set s v) h ≡ true
+typeof-member eqt ds s v h wf ok e = (typeof-typed eqt ds s v h wf ok e).3
