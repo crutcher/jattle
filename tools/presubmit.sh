@@ -4,6 +4,9 @@
 #   tools/presubmit.sh                 check the commit that is checked out
 #   tools/presubmit.sh --smoke [BASE]  a quick check of what changed since BASE (default origin/main)
 #   tools/presubmit.sh --no-build      skip Bazel, to try the other steps. This is never a pass.
+#   tools/presubmit.sh --static        only the static checks, in about a minute and with no Bazel,
+#                                      before committing as well: READMEs, ledgers, tools' tests,
+#                                      the spec tools, ADR cases and generated files. Never a pass.
 #   tools/presubmit.sh --install-hook  make `git push` refuse a commit that hasn't passed
 #
 # A pass writes the commit's hash to build/presubmit.ok, which the hook reads. The hook also lets
@@ -46,6 +49,11 @@ fi
 
 build=yes
 [ "${1:-}" = --no-build ] && build=no
+static=no
+if [ "${1:-}" = --static ]; then
+  static=yes
+  build=no
+fi
 smoke=no
 if [ "${1:-}" = --smoke ]; then
   smoke=yes
@@ -57,8 +65,10 @@ fi
 step() { echo; echo "== $1"; }
 fail() { echo "error: $1" >&2; exit 1; }
 
-step "The working tree is clean"
-[ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed, so what passes isn't what is pushed"
+if [ $static = no ]; then
+  step "The working tree is clean"
+  [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed, so what passes isn't what is pushed"
+fi
 
 step "Rattle is at its pin"
 pin=$(grep -oE '\b[0-9a-f]{40}\b' docs/TOOLCHAIN.md | head -1)
@@ -107,6 +117,33 @@ step "No crate is past the line budget"
 python3 tools/crate_size.py > /dev/null
 echo "measured (tools/crate_size.py lists every crate)"
 
+# The static checks, before Bazel, so that what fails in seconds doesn't fail after the build's
+# minutes (the spill log: twelve presubmits failed late on rules like these, about 15 minutes each).
+step "The tools' own tests pass"
+python3 -m unittest discover -s tools -p '*_test.py' 2>&1 | tail -3
+python3 -m unittest discover -s tools -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"
+for known in tests/mutants/*.txt; do
+  name=$(basename "$known" .txt)
+  tools/mutants.py "$name" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
+done
+
+step "The lexer's and parser's specs check with AnTT alone (#610)"
+tools/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; rm -f /tmp/spec_check.$$; fail "tools/spec_check.sh fails: the spec tools' standalone project can't be built"; }
+tail -1 /tmp/spec_check.$$
+rm -f /tmp/spec_check.$$
+
+step "ADR 0001's fixed cases are written up, tabled and cited (#142)"
+python3 tools/adr_cases.py --check || fail "tools/adr_cases.py --check found a case out of step"
+
+step "Each generated file matches its generator (#141)"
+python3 tools/generated.py --check || fail "a generated file differs from what its generator writes: rerun it (tools/generated.py lists them)"
+
+if [ $static = yes ]; then
+  echo
+  echo "The static checks passed. They are not a presubmit pass: run the full check before pushing."
+  exit 0
+fi
+
 if [ $smoke = yes ]; then
   step "What changed since $base"
   changed=$(git diff --name-only "$(git merge-base "$base" HEAD)" HEAD)
@@ -136,16 +173,6 @@ PY
   else
     echo "no Bazel package changed"
   fi
-
-  if echo "$changed" | grep -q '^tools/'; then
-    step "The tools' own tests pass"
-    python3 -m unittest discover -s tools -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"
-    echo "passed"
-  fi
-  for known in tests/mutants/*.txt; do
-    name=$(basename "$known" .txt)
-    tools/mutants.py "$name" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
-  done
 
   if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
     for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
@@ -180,14 +207,6 @@ rm -f "$long"
 step "The binary writes what Julia does, on the conformance programs (#313)"
 python3 tools/binary_check.py || fail "jattle's binary differs from Julia on a conformance program"
 
-step "The tools' own tests pass"
-python3 -m unittest discover -s tools -p '*_test.py' 2>&1 | tail -3
-python3 -m unittest discover -s tools -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"
-for known in tests/mutants/*.txt; do
-  name=$(basename "$known" .txt)
-  tools/mutants.py "$name" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
-done
-
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
   for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
@@ -196,17 +215,6 @@ if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/
 else
   echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
 fi
-
-step "The lexer's and parser's specs check with AnTT alone (#610)"
-tools/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; rm -f /tmp/spec_check.$$; fail "tools/spec_check.sh fails: the spec tools' standalone project can't be built"; }
-tail -1 /tmp/spec_check.$$
-rm -f /tmp/spec_check.$$
-
-step "ADR 0001's fixed cases are written up, tabled and cited (#142)"
-python3 tools/adr_cases.py --check || fail "tools/adr_cases.py --check found a case out of step"
-
-step "Each generated file matches its generator (#141)"
-python3 tools/generated.py --check || fail "a generated file differs from what its generator writes: rerun it (tools/generated.py lists them)"
 
 step "The conformance expectations are what Julia $reference_julia gives"
 if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
