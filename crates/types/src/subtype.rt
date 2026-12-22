@@ -7,6 +7,7 @@ use crate::{nominal_le, Decl, Node};
 
 ghost { use Rattle.types.specs.Atoms as sa };
 ghost { from native.List use length, drop };
+ghost { from std.List use map };
 
 /// An atom, a prime piece of a type (`sa.Atom`): a declared type, `Any`, a tuple of atoms, or a
 /// `Vararg`'s long piece (its prefix, then any number of values of its tail's atoms).
@@ -137,4 +138,135 @@ pub fn cover(f: usize, store: &[Node], ds: &[Decl], p: &Atom, h: u32) -> bool
         },
         Node::TypeOf(_) => false,
     }
+}
+
+// ---- A type's atoms (`sa.atoms`)
+
+/// `x` before each of `rest`, appended to `out`.
+fn prefix_each(x: &Atom, rest: &[Vec<Atom>], out: &mut Vec<Vec<Atom>>)
+    ensures { out.new ≡ out.old ++ map (λ r. x.now ∷ r) rest.now }
+{
+    for r in rest {
+        let mut v: Vec<Atom> = Vec::new();
+        v.push(x.clone());
+        v.extend_from_slice(r);
+        out.push(v);
+    }
+}
+
+/// Each of `xs` before each of `rest` (`sa.cflat`).
+fn flat_choose(xs: &[Atom], rest: &[Vec<Atom>]) -> Vec<Vec<Atom>>
+    ensures { result ≡ sa.cflat xs.now rest.now }
+{
+    let mut out: Vec<Vec<Atom>> = Vec::new();
+    for x in xs {
+        prefix_each(x, rest, &mut out);
+    }
+    out
+}
+
+/// Every way of choosing one atom of each list (`sa.cproduct`).
+pub fn product(lists: &[Vec<Atom>]) -> Vec<Vec<Atom>>
+    ensures { result ≡ sa.cproduct lists.now }
+{
+    let mut acc: Vec<Vec<Atom>> = Vec::new();
+    acc.push(Vec::new());
+    let mut i = lists.len();
+    while i > 0 {
+        i -= 1;
+        acc = flat_choose(&lists[i], &acc);
+    }
+    acc
+}
+
+/// Each handle's atoms, in `g` steps.
+fn lists_of(g: usize, bound: usize, store: &[Node], hs: &[u32]) -> Vec<Vec<Atom>>
+    ensures { result ≡ map (λ k. sa.atoms g bound store.now k) hs.now }
+{
+    let mut out: Vec<Vec<Atom>> = Vec::new();
+    for &k in hs {
+        out.push(atoms(g, bound, store, k));
+    }
+    out
+}
+
+/// A tuple atom of each choice, appended to `out`.
+fn push_tups(cs: &[Vec<Atom>], out: &mut Vec<Atom>)
+    ensures { out.new ≡ out.old ++ map (λ c. sa.atup (sa.to_atoms c)) cs.now }
+{
+    for c in cs {
+        out.push(Atom::Tup(c.clone()));
+    }
+}
+
+/// A long piece of each choice, with the tail's atoms, appended to `out`.
+fn push_vars(cs: &[Vec<Atom>], tail: &[Atom], out: &mut Vec<Atom>)
+    ensures { out.new ≡ out.old ++ map (λ c. sa.avar (sa.to_atoms c) (sa.to_atoms tail.now)) cs.now }
+{
+    for c in cs {
+        let mut t: Vec<Atom> = Vec::new();
+        t.extend_from_slice(tail);
+        out.push(Atom::Var(c.clone(), t));
+    }
+}
+
+/// `Vararg{xs…, r}`'s atoms (`sa.var_atoms`): the fixed tuples of each length from `|xs|` below
+/// `bound`, then the long piece (the prefix alone when `r` has no atoms).
+fn split(g: usize, bound: usize, store: &[Node], xs: &[u32], r: u32) -> Vec<Atom>
+    ensures { result ≡ sa.var_atoms (λ j. sa.atoms g bound store.now j) xs.now r (bound - length xs.now) }
+{
+    let mut out: Vec<Atom> = Vec::new();
+    let tail = atoms(g, bound, store, r);
+    let mut hs: Vec<u32> = Vec::new();
+    hs.extend_from_slice(xs);
+    let mut k: usize = if bound > xs.len() { bound - xs.len() } else { 0 };
+    while k > 0 {
+        let lists = lists_of(g, bound, store, &hs);
+        let cs = product(&lists);
+        push_tups(&cs, &mut out);
+        hs.push(r);
+        k -= 1;
+    }
+    let lists = lists_of(g, bound, store, &hs);
+    let cs = product(&lists);
+    if tail.len() == 0 {
+        push_tups(&cs, &mut out);
+    } else {
+        push_vars(&cs, &tail, &mut out);
+    }
+    out
+}
+
+/// Type `h`'s atoms, in at most `f` steps, splitting each `Vararg` up to `bound` (`sa.atoms`).
+pub fn atoms(f: usize, bound: usize, store: &[Node], h: u32) -> Vec<Atom>
+    ensures { result ≡ sa.atoms f bound store.now h }
+{
+    let mut out: Vec<Atom> = Vec::new();
+    if f == 0 {
+        return out;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return out;
+    }
+    let g = f - 1;
+    match &store[i] {
+        Node::Any => out.push(Atom::Any),
+        Node::Bottom => {}
+        Node::Nominal(d) => out.push(Atom::Nom(*d)),
+        Node::Union(xs) => {
+            for &x in xs {
+                let a = atoms(g, bound, store, x);
+                out.extend_from_slice(&a);
+            }
+        }
+        Node::Tuple(xs) => {
+            let lists = lists_of(g, bound, store, xs);
+            let cs = product(&lists);
+            push_tups(&cs, &mut out);
+        }
+        Node::Vararg(xs, r) => out = split(g, bound, store, xs, *r),
+        Node::TypeOf(_) => {}
+    }
+    out
 }
