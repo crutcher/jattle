@@ -1,0 +1,62 @@
+//! A value's type, as a handle in the store (#652, M7; `specs/Typeof.antt`): Julia's `typeof` for the
+//! values `base` has. A tuple's type is the tuple of its elements' types, interned bottom-up; a range's
+//! is `UnitRange{Int64}`. And `declare_function`, a function's own declaration, `typeof(f)`.
+
+use base::values::Value;
+use crate::builtins::{BOOL, BUILTIN, FLOAT64, FUNCTION, INT64, NOTHING, UNITRANGE_INT64};
+use crate::normal::tuple_of;
+use crate::{intern, Decl, Node};
+
+ghost { use Rattle.types.specs.Typeof as sty };
+ghost { from Rattle.base.specs use tuple, of_list };
+ghost { from native.List use length, drop };
+ghost { from std.List use ◌++◌ };
+
+/// `typeof(v)`'s handle, interning the nodes it needs (`sty.typeof_v`): `None` only if a handle doesn't
+/// fit 32 bits.
+pub fn typeof_value(store: &mut Vec<Node>, v: &Value) -> Option<usize>
+    ensures { (store.new, result) ≡ sty.typeof_v store.old v.now }
+{
+    match v {
+        Value::Int(_) => Some(intern(store, Node::Nominal(INT64))),
+        Value::Float(_) => Some(intern(store, Node::Nominal(FLOAT64))),
+        Value::Bool(_) => Some(intern(store, Node::Nominal(BOOL))),
+        Value::Nothing => Some(intern(store, Node::Nominal(NOTHING))),
+        Value::Range(_, _) => Some(intern(store, Node::Nominal(UNITRANGE_INT64))),
+        Value::Tuple(xs) => {
+            let mut hs: Vec<u32> = Vec::new();
+            let mut i: usize = 0;
+            while i < xs.len() {
+                match typeof_value(store, &xs[i]) {
+                    Some(h) => {
+                        if h >= 4294967296 {
+                            return None;
+                        }
+                        hs.push(h as u32);
+                    }
+                    None => return None,
+                }
+                i += 1;
+            }
+            tuple_of(store, &hs, None)
+        }
+    }
+}
+
+/// Adds a function's declaration (`sty.function_decl`): `typeof(name)`, a singleton under `Function`, or
+/// under `Core.Builtin` for a builtin; gives its index.
+pub fn declare_function(ds: &mut Vec<Decl>, name: &[u8], builtin: bool) -> usize
+    ensures { ds.new ≡ ds.old ++ (sty.function_decl name.now builtin ∷ []) }
+    ensures { result ≡ length ds.old }
+{
+    let mut full: Vec<u8> = Vec::new();
+    full.extend_from_slice(b"typeof(");
+    full.extend_from_slice(name);
+    full.push(b')');
+    let at = ds.len();
+    ds.push(Decl { name: full, sup: if builtin { BUILTIN } else { FUNCTION }, flags: 8, size: 0 });
+    at
+}
+
+#[cfg(test)]
+mod tests;

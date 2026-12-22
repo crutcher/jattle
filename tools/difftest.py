@@ -1211,6 +1211,15 @@ def gen_dispatch_program(c):
     return int.from_bytes(bytes(out), "big")
 
 
+def gen_value_program(c):
+    """A value for `typeof` (#652): leaves (`1`, `1.0`, `true`, `nothing`, `1:3`) and tuples of up to 4,
+    nested; a non-zero first byte (`1.0`), as a program can't start with byte 0."""
+    out = bytearray([1])
+    for _ in range(c.draw(10)):
+        out.append(c.draw(4) if c.draw(2) > 0 else 32 + c.draw(4))
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_path_text(c):
     """A path's text for Julia's `abspath` (#487): up to 12 bytes, dense in what `normpath` treats
     specially (`/`, `.`, `..`, empty segments), with short names."""
@@ -1244,7 +1253,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1320,6 +1329,7 @@ CRATES = {
             "sub": ["typeprog"],
             "ms": ["msprog"],
             "dispatch": ["dispatchprog"],
+            "typeof": ["valueprog"],
             "flags": ["typeprog"],
             "layout": ["typeprog"],
         },

@@ -9,6 +9,8 @@ use types::order::isbits;
 use types::fast::is_subtype_fast;
 use types::specific::more_specific;
 use types::well_formed;
+use types::type_of::typeof_value;
+use base::values::Value;
 use dispatch::{dispatch, Dispatched, Entry};
 use types::layout::layout_of;
 use base::print::push_decimal;
@@ -258,6 +260,45 @@ fn dispatch_op(prog: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// `typeof p`: a value built by `p`, and its type as `show_type` prints it, in hex (#652). Each byte is
+/// a leaf (0 an `Int64`, 1 a `Float64`, 2 a `Bool`, 3 `nothing`, 4 the range `1:3`), or `32 + n` (n up to
+/// 4), the tuple of the top `n`; `empty` for no value.
+fn typeof_op(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    let mut stack: Vec<Value> = Vec::new();
+    for &b in prog {
+        match b {
+            0 => stack.push(Value::Int(1)),
+            1 => stack.push(Value::Float(1.0)),
+            2 => stack.push(Value::Bool(true)),
+            3 => stack.push(Value::Nothing),
+            4 => stack.push(Value::Range(1, 3)),
+            _ if (b >= 32) & (b <= 36) => {
+                let n = (b - 32) as usize;
+                if stack.len() < n {
+                    continue;
+                }
+                let xs = stack.split_off(stack.len() - n);
+                stack.push(Value::Tuple(xs));
+            }
+            _ => {}
+        }
+    }
+    let Some(v) = stack.last() else {
+        out.extend_from_slice(b"empty");
+        return
+    };
+    let mut store: Vec<Node> = Vec::new();
+    match typeof_value(&mut store, v) {
+        Some(h) => {
+            let mut shown: Vec<u8> = Vec::new();
+            show_type(&store, &ds, h as u32, &mut shown);
+            put_hex_bytes(out, &shown);
+        }
+        None => out.extend_from_slice(b"none"),
+    }
+}
+
 /// `idem p`: whether normalizing the top union's components again gives it back (`same`), or not
 /// (`differs`); `same` for a type that isn't a union.
 fn idem(prog: &[u8], out: &mut Vec<u8>) {
@@ -306,6 +347,8 @@ fn main() -> u8 {
             sub(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"ms" {
             ms(&hex_text(&line[w[1].0..w[1].1]), &mut out);
+        } else if op == b"typeof" {
+            typeof_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"dispatch" {
             dispatch_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"idem" {

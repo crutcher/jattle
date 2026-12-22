@@ -111,6 +111,23 @@ function dispatch_of(t)
     string("runs ", index[m])
 end
 
+# A value built by the program, and `repr(typeof(v))` in hex (#652): bytes 0 to 4 push `1`, `1.0`,
+# `true`, `nothing`, `1:3`; `32 + n` makes a tuple of the top `n`.
+function typeof_of(t)
+    st = Any[]
+    for b in bytes_of(t)
+        if b <= 4
+            push!(st, Any[1, 1.0, true, nothing, 1:3][b + 1])
+        elseif 32 <= b <= 36
+            n = Int(b - 32)
+            length(st) >= n || continue
+            xs = st[end-n+1:end]; resize!(st, length(st) - n)
+            push!(st, Tuple(xs))
+        end
+    end
+    isempty(st) ? "empty" : bytes2hex(codeunits(repr(typeof(st[end]))))
+end
+
 # The program's top type as `repr` prints it, as hex bytes; `error` if building it throws; `empty`.
 function normal_of(t)
     u = try build(t) catch; return "error" end
@@ -137,6 +154,8 @@ const OPS = Dict(
     "ms" => ms_of,
     # What a call runs, over a table of signatures defined in order (#640).
     "dispatch" => dispatch_of,
+    # A value's type (#652).
+    "typeof" => typeof_of,
     # The memoized flags: isconcretetype, isdispatchtuple, isbitstype.
     "flags" => flags_of,
     # The top type's layout: size, alignment, pointers, offsets; `none` for none (a kind's isn't modelled).

@@ -12,17 +12,26 @@ VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $V
 # a node of its own, not one of these.
 const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128,
-    Float16, Float32, Float64, Nothing, Core.AnyType, DataType, Union, UnionAll, Core.TypeofBottom, Core.TypeEq]
+    Float16, Float32, Float64, Nothing, Core.AnyType, DataType, Union, UnionAll, Core.TypeofBottom, Core.TypeEq,
+    # M7 (#652): functions' supertypes, and `UnitRange{Int64}` with its supertypes, each instantiation
+    # a declaration of its own (Stage A has no type parameters).
+    Function, Core.Builtin, AbstractVector{Int64}, AbstractRange{Int64}, OrdinalRange{Int64, Int64},
+    AbstractUnitRange{Int64}, UnitRange{Int64}]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
-name(T) = string(nameof(T))
+# A parametric instantiation is named as Julia prints it (`AbstractVector{Int64}`), any other type by its
+# name, without `Core.` (flag 16 says to print it).
+name(T) = isempty(T.parameters) ? string(nameof(T)) : repr(T)
 sup(T) = supertype(T) === Any ? NO_SUPER : index(supertype(T))
 # Bit 0: abstract. Bit 1: primitive. Bit 2: mutable. Bit 3: isbits. Bit 4: Julia prints it with
 # `Core.` first (it isn't visible from Main, as `Core.AnyType` isn't).
 flags(T) = Int(isabstracttype(T)) | Int(isprimitivetype(T)) << 1 | Int(ismutabletype(T)) << 2 | Int(isbitstype(T)) << 3 |
     Int(startswith(repr(T), "Core.")) << 4
-size(T) = isprimitivetype(T) || T === Nothing ? sizeof(T) : 0
+# A constant's name: the type's name in capitals, its parameters joined by `_` (`ABSTRACTVECTOR_INT64`).
+constname(T) = uppercase(join([string(nameof(T)); [string(p) for p in T.parameters]], "_"))
+# A concrete bits type's size (a primitive's, `Nothing`'s 0, `UnitRange{Int64}`'s 16); 0 for the rest.
+size(T) = isconcretetype(T) && isbitstype(T) ? sizeof(T) : 0
 
 for (i, T) in enumerate(TYPES)
     s = sup(T)
@@ -47,7 +56,7 @@ println(io, "/// How many builtin declarations there are.\npub const COUNT: usiz
 table("NAMES", bytes); table("NAME_STARTS", starts); table("NAME_LENS", length.(codeunits.(names)))
 table("SUPERS", sup.(TYPES)); table("FLAGS", flags.(TYPES)); table("SIZES", size.(TYPES))
 for (i, T) in enumerate(TYPES)
-    println(io, "/// `$(name(T))`'s declaration.\npub const $(uppercase(name(T))): u32 = $(i - 1);\n")
+    println(io, "/// `$(name(T))`'s declaration.\npub const $(constname(T)): u32 = $(i - 1);\n")
 end
 write(joinpath(dirname(@__DIR__), "crates", "types", "src", "builtins.rt"), take!(io))
 println("$(length(TYPES)) builtin types")
