@@ -387,3 +387,11 @@ M7's model:
      ambiguity's message is #642's;
    - **4e:** `TypeEgal` (#680), type values and calls with them (#682), types read as values by `define_method` (#683), and `Type{T}` and `Type` in signatures: lowering emits `Core.apply_type(Main.Type, Main.T)` as 1.14 does, and eval interns `Type{T}` (4e-3b). `Type` alone is `Core.AnyType`'s handle, and a call with it as a value isn't supported (`UnionAll` isn't modelled).
 5. **`MethodError` messages:** no method and ambiguous, then the closest candidates.
+6. **Signature reach** (#739), as layers:
+   - **6a:** `Union{…}` and `Tuple{…}` of names as parameter types. Desugaring's `PType` is a name or
+     `H{T…}` (`tcurly`), with `H` one of `Type` (one parameter), `Union` and `Tuple`. Lowering emits
+     `Core.apply_type(Main.H, Main.T…)`, as 1.14 does. Eval's `apply_type` builds `Union` through
+     `union_of` (normal form) and `Tuple` through `tuple_of`. `Tuple` is a value: the seeded store
+     has `Tuple{Vararg{Any}}` after `Any`;
+   - **next:** a curly inside a curly, curly types as values (`println(Union{Int, Bool})`), `Vararg`
+     parameters and defaults.
