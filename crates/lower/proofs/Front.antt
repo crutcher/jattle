@@ -21,9 +21,10 @@ from Rattle.ir.specs.Linear use Linear, renumber
 from Rattle.ir.specs.Lemmas.Renumber use count
 from Rattle.ir.specs use CodeInfo
 from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
-from Rattle.lower.specs.Desugar use desugar
-from Rattle.lower.specs.Run use lower_stmt, stmt_warns, run_one, run_stmts, logs_of, names, Ended, ran, ran_out, Step, go_on, stop
-from Rattle.eval.specs.Process use emit_all, uncaught
+from Rattle.lower.specs.Desugar use desugar, has_def
+from Rattle.lower.specs.Run use lower_stmt, stmt_warns, run_one, run_stmts, logs_of, names, Ended, ran, ran_out, Step, go_on, stop,
+    stmt_bodies, base_of, bodies_code, run_code, ended_of, after_lower
+from Rattle.eval.specs.Process use emit_all, uncaught, with_bodies
 from Rattle.lower.crate.proofs.EvalFuel use isov, eval-mono, Mono
 from Rattle.lower.specs.Run use flat, top_head, run_program
 use Rattle.eval.specs.Process as pr
@@ -1863,27 +1864,52 @@ supp-m4 (suc N) c (suc n) (suc m) y e0 l1 l2 =
 
 -- ---- The composition (layer 6b): an M4 statement lowered runs as `eval` runs it
 
--- `lower_stmt`'s body, of the resolver's result.
-abbrev pub lowered : Res × sc.State → Result CodeInfo sc.Error
-lowered q = elim (sc.State.err q.1) [ | none ↦ Ok (renumber (lw.lower (sc.State.names q.1) q.0)) | some x ↦ Err x ]
+-- A flat tree defines no method (#656).
+pub flat-no-def : (c : Core) → Flat c ≡ true → has_def c ≡ false
+flat-no-def (c_lit l) fl = refl
+flat-no-def (ref x) fl = refl
+flat-no-def (c_quoted k) fl = refl
+flat-no-def (c_head g) fl = refl
+flat-no-def (c_named t) fl = refl
+flat-no-def c_kw fl = refl
+flat-no-def (c_app f a) fl = grind (fl, flat-no-def f (grind (fl)), flat-no-def a (grind (fl)))
+flat-no-def (c_assign x sp v) fl = flat-no-def v fl
+flat-no-def other fl = absurd (grind (fl))
 
--- An M4 statement lowers, with no error and no warning, to its translation in a block.
-pub lower_stmt-m4 : (known : List (List ℕ)) (e0 : Expr) → Flat (desugar e0) ≡ true
-    → (lower_stmt known e0 ≡ Ok (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) × (stmt_warns known e0 ≡ [])
-lower_stmt-m4 known e0 fl =
+-- `lower_stmt`'s body, of the resolver's result, at base 0 (a statement that defines nothing).
+abbrev pub lowered : Res × sc.State → Result CodeInfo sc.Error
+lowered q = elim (sc.State.err q.1) [ | none ↦ Ok (renumber (lw.lower_at (sc.State.names q.1) 0 q.0)) | some x ↦ Err x ]
+
+-- An M4 statement lowers, with no error, no warning and no method body, to its translation in a block.
+pub lower_stmt-m4 : (known : List (List ℕ)) (k : ℕ) (e0 : Expr) → Flat (desugar e0) ≡ true
+    → (lower_stmt known k e0 ≡ Ok (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) × (stmt_warns known e0 ≡ [])
+      × (stmt_bodies known k e0 ≡ [])
+lower_stmt-m4 known k e0 fl =
   let rf = resolve-flat known (desugar e0) fl in
-  (ap lowered rf, ap (λ q. sc.State.warns q.1) rf)
+  let nd : has_def (desugar e0) ≡ false = flat-no-def (desugar e0) fl in
+  let b0 : base_of k e0 ≡ 0 = ap (λ q. cond q k 0) nd in
+  let lo : lower_stmt known k e0 ≡ lowered (resolve known (desugar e0)) =
+    ap (λ b. elim (sc.State.err (resolve known (desugar e0)).1) [
+      | none ↦ Ok (renumber (lw.lower_at (sc.State.names (resolve known (desugar e0)).1) b (resolve known (desugar e0)).0))
+      | some x ↦ Err x ]) b0 in
+  let bo : stmt_bodies known k e0 ≡ [] =
+    ap (λ q. cond q (bodies_code (lw.defs_at (sc.State.names (resolve known (desugar e0)).1) (base_of k e0) (resolve known (desugar e0)).0)) []) nd in
+  (lo ∙ ap lowered rf, ap (λ q. sc.State.warns q.1) rf, bo)
 
 -- A `State` against a process: its globals and trace.
+abbrev pub MatchesGT : State → Process → Type 0
+MatchesGT s q = (Process.globals q ≡ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
+
+-- The same, in a run of statements: the process holds no method bodies, as M4's statements define none.
 abbrev pub MatchesP : State → Process → Type 0
-MatchesP s q = (Process.globals q ≡ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
+MatchesP s q = MatchesGT s q × (Process.bodies q ≡ [])
 
 -- Code runs as `eval` ran: with enough fuel it finishes with `eval`'s outcome, in a process that
 -- matches `eval`'s state; but for `eval`'s own running out of nesting fuel, which claims nothing.
 abbrev pub RunsAs : CodeInfo → Process → Outcome → State → Type 0
-RunsAs ci p (ok v) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (ok v), q)) × MatchesP s1 q
+RunsAs ci p (ok v) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (ok v), q)) × MatchesGT s1 q
 RunsAs ci p (thrown x) s1 = (x ≡ stack_overflow)
-  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (thrown x), q)) × MatchesP s1 q)
+  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (thrown x), q)) × MatchesGT s1 q)
 
 pub runs-of : (ci : CodeInfo) (p : Process) (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState)
     → OutRel o fl → Matches s1 rs1 → Refines ci p fl rs1 → RunsAs ci p o s1
@@ -1957,30 +1983,33 @@ OneRuns x p (thrown y) s1 = (y ≡ stack_overflow)
 
 -- Matched states, after an uncaught exception, recorded by both.
 pub matches-uncaught : (s : State) (q : Process) (y : _) → MatchesP s q → MatchesP (e.raised y s) (emit (uncaught y) q)
-matches-uncaught s q y m = (m.0, ap (λ t. t ++ (uncaught y ∷ [])) m.1)
+matches-uncaught s q y m = ((m.0.0, ap (λ t. t ++ (uncaught y ∷ [])) m.0.1), m.1)
 
 pub one-of : (x : Expr) (p : Process) (ci : CodeInfo) (o : Outcome) (s1 : State)
-    → ((F : ℕ) → run_one F x p ≡ elim (eval_ir F ci (emit_all [] p)).0 [
-        | out_of_fuel ↦ stop ran_out (eval_ir F ci (emit_all [] p)).1
-        | finished o2 ↦ elim o2 [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) (eval_ir F ci (emit_all [] p)).1)
-                                 | ok w ↦ go_on w (eval_ir F ci (emit_all [] p)).1 ]
-      ])
+    → ((F : ℕ) → run_one F x p ≡ ended_of (run_code F ci [] (emit_all [] p)))
     → RunsAs ci (emit_all [] p) o s1 → OneRuns x p o s1
-one-of x p ci (ok w) s1 ro ra = (ra.0, ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), ra.3)
+one-of x p ci (ok w) s1 ro ra = (ra.0, with_bodies [] ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), (ra.3, refl))
 one-of x p ci (thrown y) s1 ro (inl ov) = inl ov
 one-of x p ci (thrown y) s1 ro (inr ra) =
-  inr (ra.0, emit (uncaught y) ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), matches-uncaught s1 ra.1 y ra.3)
+  inr (ra.0, emit (uncaught y) (with_bodies [] ra.1), λ f. grind (ro (ra.0 + f), ra.2 f), matches-uncaught s1 (with_bodies [] ra.1) y (ra.3, refl))
 
 -- One M4 statement, through `run_one`: as `eval` runs it.
 pub stmt-runs : (x : Expr) (p : Process) (s : State) → StmtOk x → MatchesP s p
     → OneRuns x p (e.eval inner_fuel x s).0 (e.eval inner_fuel x s).1
 stmt-runs x p s ok0 m =
   let fl = dsg-flat ok0.0 lw.fuel x ok0.2 ok0.1 in
-  let ls = lower_stmt-m4 (names (Process.globals p)) x fl in
+  let ls = lower_stmt-m4 (names (Process.globals p)) (length (Process.bodies p)) x fl in
   let ci = renumber (lw.lower [] (r_block [] (glob (desugar x)))) in
-  let m2 : Matches s (state0 [] (emit_all [] p)) = (m.0, grind (m.1, append-nil)) in
+  let m2 : Matches s (state0 [] (emit_all [] p)) = (m.0.0, grind (m.0.1, append-nil)) in
   let ra = m4-lowers ok0.0 x s (emit_all [] p) ok0.1 ok0.2 m2 ok0.3 ok0.4 ok0.5 in
-  one-of x p ci (e.eval inner_fuel x s).0 (e.eval inner_fuel x s).1 (λ F. grind (ls.0, ls.1)) ra
+  let bs : Process.bodies p ++ stmt_bodies (names (Process.globals p)) (length (Process.bodies p)) x ≡ [] =
+    ap (λ l. l ++ stmt_bodies (names (Process.globals p)) (length (Process.bodies p)) x) m.1 ∙ ls.2 in
+  let ro : (F : ℕ) → run_one F x p ≡ ended_of (run_code F ci [] (emit_all [] p)) = λ F.
+    let l1 : run_one F x p ≡ after_lower F x p (Ok ci) = ap (after_lower F x p) ls.0 in
+    let w0 : emit_all (logs_of (stmt_warns (names (Process.globals p)) x)) p ≡ emit_all [] p = ap (λ w. emit_all (logs_of w) p) ls.1 in
+    l1 ∙ ap (λ b. ended_of (run_code F ci b (emit_all (logs_of (stmt_warns (names (Process.globals p)) x)) p))) bs
+      ∙ ap (λ q. ended_of (run_code F ci [] q)) w0 in
+  one-of x p ci (e.eval inner_fuel x s).0 (e.eval inner_fuel x s).1 ro ra
 
 -- Statements run in turn: with enough fuel each, they end with `evalS`'s outcome, in a matched process;
 -- but for `eval` running out of nesting fuel.
@@ -2162,7 +2191,7 @@ program-lowers (suc f) sp args le en es h =
   let top = a.apply (a.head Toplevel sp) args in
   let ee : e.eval (suc f) top s0 ≡ seqL (e.eval f) nothing args s0 = top-eval f (a.head Toplevel sp) args s0 refl in
   let fe : seqL (e.eval f) nothing args s0 ≡ evalS nothing (flat args) s0 = flat-eval f (grind (le)) nothing args s0 en (grind (h, ee)) in
-  let pr0 = prog-runs (flat args) nothing pr.start s0 es (refl, refl) in
+  let pr0 = prog-runs (flat args) nothing pr.start s0 es ((refl, refl), refl) in
   let sa : flat (a.spine top).1 ≡ flat args = ap (λ q. flat q.1) (spine-of-apply (a.head Toplevel sp) args refl) in
   subst (λ l. ProgRuns l nothing pr.start (e.eval (suc f) top s0).0 (e.eval (suc f) top s0).1) (sym sa)
     (subst (λ z. ProgRuns (flat args) nothing pr.start z.0 z.1) (sym (ee ∙ fe)) pr0)

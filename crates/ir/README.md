@@ -34,7 +34,7 @@ length. `numbered(l)` (`specs.numbered`, #336) says when `renumber` maps the cod
 (from 0) is temporary `i`, so it becomes `SSAValue(i + 1)`; every temporary an operand uses is below the
 count (one past it, `renumber` would send to statement 0); and each label is placed once. `lower`'s
 tests check it on every generated program; it is the premise of #336's bridge from `renumber`'s code
-to the labelled code.
+to the labelled code. A definition's statements (#656) are `LStmt`'s too: `DeclareFunction`, `DefineMethod` (its types' operands numbered like any) and `LatestWorld`.
 
 ### What dominance means (`lemmas/Dominance.antt`, #364)
 

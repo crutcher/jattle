@@ -269,6 +269,19 @@ assignment in one statement makes a global the next ones see. Only assigned glob
 don't, so assigning one in a soft scope makes a local, with no warning. M5 makes assigned globals
 only; M6's `const` and later kinds meet this rule.
 
+
+**Definitions (#656).** `cmp` lowers `function f end` to `declare_function f`, `latestworld`, and `f`'s
+value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
+again, as 1.14 does (`method_node`): its types are `Main`'s names, and `Core.Any` for an untyped
+parameter (`type_ops`). `k` is the body's number in the program: the builder's `base` (the bodies of
+the statements before) and the statement's `defs` so far. Each `Def` (the body's names, `#self#`
+first; its argument count; its tree) is lowered on its own (`body_of`). `lower_stmt` numbers from
+the process's bodies only if the statement defines a method (`base_of`, `has_def`), and
+`stmt_bodies` gives the statement's bodies. `run_one` runs a statement with the program's bodies so far
+(`run_code`): with none, by `eval_ir`, as before; else by `eval` `eval_ir_in`, with the process's
+`bodies`. The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
+keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
+the process holds no bodies. The test `runs_definitions` runs nine programs.
 ## How it is checked
 
 - **Proofs:** `desugar` and `scopes::resolve` are proved equal to their specs. Its functions recurse mutually, measured
