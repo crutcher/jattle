@@ -31,7 +31,7 @@ nodes are normal, type identity (`===`) is handle equality.
     the equality of members (`teq-members`): `Type{u}` holds the objects of the types with `u`'s
     values. Covering is stable in its fuel (`lemmas/Fuel.antt`), so `deep store` steps
     decide as covering with `teq` given does.
-- **Next:** `TypeofBottom <: Type{Union{}}` (#597); the layouts' laws (#601).
+- **Next:** `TypeofBottom <: Type{Union{}}` (#597); idempotence proved (#588).
 
 **Use it when** a type has to be named, compared for identity, or stored.
 **Not for** values: those are `base`'s.
@@ -80,6 +80,7 @@ nodes are normal, type identity (`===`) is handle equality.
 | [`Lemmas/Normal`](lemmas/Normal.antt) | A union's normal form keeps its members (#561): `flatten-mem`, `subsume-mem` (for any relation sound for membership, as `is_sub` is: `is_sub-for`), `isort-mem`, and `sorted-mem`, the three together. |
 | [`Lemmas/Merge`](lemmas/Merge.antt) | The `Vararg` merge and the union node keep the members (#561): `intern-at`, `intern-prefix`; `somes-set`, `somes-at`; `tuple-rep-mem`, `vararg-rep-mem` (a tuple of `k` `r`s, and of at least `a`); `scan-facts` (what the merge scan takes: tuples of `r`s of a length from the final `m` up to the first); `merged-facts`, `merge-facts`; `assemble-facts`; and **`union_of-members`**: a valid value is in `union_of`'s union if and only if it is in one of the arguments. |
 | [`Lemmas/Flags`](lemmas/Flags.antt) | The flags' contracts (#563): `sametag`, `Tagged` (a valid value, and any two values of one tag); `SupAbstract` (declared supertypes are abstract) and `nominal-leaf`; `isconcretetype-sound`, `isdispatchtuple-sound` (given `TypeofBottom` concrete and the equality reflexive). |
+| [`Lemmas/Layout`](lemmas/Layout.antt) | Layouts' laws (#601): `layout_of-laws`, a tuple's fields laid out in order from 0 (`lays`: each at a multiple of its alignment and no sooner than the previous one ends, so none overlap), the last ending within the size (`lay_end`), the size a multiple of the alignment, which is at least 1; `place-laid`, `layout-aligned`, `align_up-ge`, `align_up-mod`. |
 | [`Lemmas/Store`](lemmas/Store.antt) | The steps of `same_list` and `find_from`; `same_list-eq`, `same_node-eq` and their `refl`s; `find_from-none`; `at-snoc` and `distinct-snoc`. Other crates import them as `Rattle.types.specs.Lemmas.Store`. |
 
 ## How it is checked
