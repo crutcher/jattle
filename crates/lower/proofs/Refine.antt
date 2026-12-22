@@ -41,7 +41,8 @@ from Rattle.eval.specs.EvalIr use Machine, Frame, read, read_m, read_global, put
 from Rattle.eval.specs.Monad use traverse, done, fail
 from Rattle.ir.specs.Linear use operands
 from Rattle.eval.specs.Lemmas.Walk use Walked, walk, at, ended, walk-append, then_walk, run_from-walk
-from Rattle.eval.specs.EvalIr use eval_ir, entry, kw_error
+from Rattle.eval.specs.EvalIr use eval_ir, entry
+from Rattle.eval.specs.Eval use kw_error, kw_read_error
 from Rattle.ir.specs.Lemmas.Renumber use stmts-length
 use Rattle.lower.specs.Lower as lw
 use Rattle.lower.specs.Reval as rv
@@ -4032,18 +4033,19 @@ allstable-later lin (x ∷ xs) (v ∷ vs) i i' m m1 a le kp = (stable-later lin 
 allstable-later lin [] (v ∷ vs) i i' m m1 a le kp = absurd a
 allstable-later lin (x ∷ xs) [] i i' m m1 a le kp = absurd a
 
--- `Core.kwcall(nt, f, args...)` of a builtin, walked, its operands reading their values: Julia's
--- `MethodError` (`kw_error`), the machine unchanged.
-pub kwcall-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (nt : LOperand) (fname : List ℕ) (ops : List LOperand) (tv : Value) (vs : List Value) (i : ℕ) (m : Machine)
-    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "kwcall") ∷ nt ∷ l_global base fname ∷ ops)) ∷ ys)
-    → read (renumber lin) (operand (tables lin).0 nt) m ≡ ok tv → AllStable lin ops vs i m
-    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (kw_error fname))) m
-kwcall-walks lin xs ys t nt fname ops tv vs i m is rd st =
+-- `Core.kwcall(nt, f, args...)`, walked, its operands reading their values, the callee `fv`: the error
+-- for the callee's value (`kw_error`, #700), the machine unchanged.
+pub kwcall-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (nt op0 : LOperand) (ops : List LOperand) (tv fv : Value) (vs : List Value) (i : ℕ) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "kwcall") ∷ nt ∷ op0 ∷ ops)) ∷ ys)
+    → read (renumber lin) (operand (tables lin).0 nt) m ≡ ok tv → read (renumber lin) (operand (tables lin).0 op0) m ≡ ok fv
+    → AllStable lin ops vs i m
+    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (kw_error fv))) m
+kwcall-walks lin xs ys t nt op0 ops tv fv vs i m is rd rf st =
   let found : stmt_at (renumber lin) (count xs + 1)
-      ≡ some (call (global core (bytes "kwcall") ∷ operand (tables lin).0 nt ∷ global base fname ∷ operands (tables lin).0 ops)) =
-    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global core (bytes "kwcall") ∷ nt ∷ l_global base fname ∷ ops))) in
+      ≡ some (call (global core (bytes "kwcall") ∷ operand (tables lin).0 nt ∷ operand (tables lin).0 op0 ∷ operands (tables lin).0 ops)) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global core (bytes "kwcall") ∷ nt ∷ op0 ∷ ops))) in
   let args = reads-all lin ops vs i m st in
-  grind (found, rd, args)
+  grind (found, rd, rf, args)
 
 -- A flow that isn't a value: `Sim` of it doesn't depend on where the code ends, or its operand.
 pub stop-sim : (lin : Linear) (lp : List (ℕ × ℕ)) (j j1 j2 : ℕ) (op1 op2 : LOperand) (m : Machine) (fl : rv.Flow) (s' : rv.RState)
@@ -4074,14 +4076,17 @@ kw-sim n f c rc fname items eA eB = λ b.
   let bt = nt.1 in
   let rp = lw.arg_ops (lw.cmp n) c p.0.1 bt in
   let br = rp.1 in
-  let kst = l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ l_global base fname ∷ rp.0) in
-  let res = lw.emit kst br in
+  let atm = l_atom (l_global main fname) in
+  let g = lw.emit atm br in
+  let bg = g.1 in
+  let kst = l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ g.0 ∷ rp.0) in
+  let res = lw.emit kst bg in
   let pl = prep-later n (NodeSim n f c rc) c items b eA in
   let cp = prep-sim n f c rc items eA b in
   let ca = args-sim n f c rc p.0.0 pl.0 bp in
   let cb = values-sim n f c rc (lw.blocks_of items) eB bi in
   let cr = args-sim n f c rc p.0.1 pl.1 bt in
-  let e-r = ext-emit kst br in
+  let e-r = ext-trans br bg res.1 (ext-emit atm br) (ext-emit kst bg) in
   let e-t = ext-trans bt br res.1 cr.0 e-r in
   let e-b = ext-trans bb bt res.1 (ext-emit tst bb) e-t in
   let e-i = ext-trans bi bb res.1 cb.0 e-b in
@@ -4097,16 +4102,19 @@ kw-sim n f c rc fname items eA eB = λ b.
     let Jr = count (lw.Build.items br) + 1 in
     let Je = count (lw.Build.items res.1) + 1 in
     let iT = item (lw.Build.temps bb) tst in
-    let iK = item (lw.Build.temps br) kst in
+    let iA = item (lw.Build.temps br) atm in
+    let iK = item (lw.Build.temps bg) kst in
     let c-t : count (lw.Build.items bt) ≡ count (lw.Build.items bb) + 1 = grind (count-append (lw.Build.items bb) (iT ∷ [])) in
-    let c-e : count (lw.Build.items res.1) ≡ count (lw.Build.items br) + 1 = grind (count-append (lw.Build.items br) (iK ∷ [])) in
+    let c-g : count (lw.Build.items bg) ≡ count (lw.Build.items br) + 1 = grind (count-append (lw.Build.items br) (iA ∷ [])) in
+    let c-e : count (lw.Build.items res.1) ≡ count (lw.Build.items bg) + 1 = grind (count-append (lw.Build.items bg) (iK ∷ [])) in
     let is-p : Linear.items lin ≡ lw.Build.items bp ++ (e-p.0 ++ post) = grind (is, e-p.1, append_assoc) in
     let is-i : Linear.items lin ≡ lw.Build.items bi ++ (e-i.0 ++ post) = grind (is, e-i.1, append_assoc) in
     let is-b : Linear.items lin ≡ lw.Build.items bb ++ (e-b.0 ++ post) = grind (is, e-b.1, append_assoc) in
     let is-r : Linear.items lin ≡ lw.Build.items br ++ (e-r.0 ++ post) = grind (is, e-r.1, append_assoc) in
     let is-t : Linear.items lin ≡ lw.Build.items bt ++ (e-t.0 ++ post) = grind (is, e-t.1, append_assoc) in
     let shape-t : Linear.items lin ≡ lw.Build.items bb ++ (iT ∷ (e-t.0 ++ post)) = grind (is-t, append_assoc) in
-    let shape-k : Linear.items lin ≡ lw.Build.items br ++ (iK ∷ post) = grind (is, append_assoc) in
+    let shape-a : Linear.items lin ≡ lw.Build.items br ++ (iA ∷ (iK ∷ post)) = grind (is, append_assoc) in
+    let shape-k : Linear.items lin ≡ lw.Build.items bg ++ (iK ∷ post) = grind (is, append_assoc) in
     let N = length (Frame.values (Machine.frame m)) in
     let le-p : J - 1 ≤ Jp - 1 = grind (cp.0.1, count-append (lw.Build.items b) cp.0.0) in
     let le-i : Jp - 1 ≤ Ji - 1 = grind (ca.0.1, count-append (lw.Build.items bp) ca.0.0) in
@@ -4132,7 +4140,7 @@ kw-sim n f c rc fname items eA eB = λ b.
                       elim ntq.0 [
                         | rv.value t ↦
                             let rpq = rv.args_r (rv.reval f) rc ps ntq.1 in
-                            elim rpq.0 [ | rv.stopped fl ↦ (fl, rpq.1) | rv.got pv ↦ (rv.threw (kw_error fname), rpq.1) ]
+                            elim rpq.0 [ | rv.stopped fl ↦ (fl, rpq.1) | rv.got pv ↦ (rv.threw (kw_read_error (read_global fname (rv.RState.process rpq.1))), rpq.1) ]
                         | other ↦ (other, ntq.1)
                       ]
                 ]
@@ -4159,7 +4167,7 @@ kw-sim n f c rc fname items eA eB = λ b.
                       elim ntq.0 [
                         | rv.value t ↦
                             let rpq = rv.args_r (rv.reval f) rc ps ntq.1 in
-                            elim rpq.0 [ | rv.stopped fl ↦ (fl, rpq.1) | rv.got pv ↦ (rv.threw (kw_error fname), rpq.1) ]
+                            elim rpq.0 [ | rv.stopped fl ↦ (fl, rpq.1) | rv.got pv ↦ (rv.threw (kw_read_error (read_global fname (rv.RState.process rpq.1))), rpq.1) ]
                         | other ↦ (other, ntq.1)
                       ]
                 ]
@@ -4184,7 +4192,7 @@ kw-sim n f c rc fname items eA eB = λ b.
                       elim ntq.0 [
                         | rv.value t ↦
                             let rpq = rv.args_r (rv.reval f) rc ps ntq.1 in
-                            elim rpq.0 [ | rv.stopped fl ↦ (fl, rpq.1) | rv.got pv ↦ (rv.threw (kw_error fname), rpq.1) ]
+                            elim rpq.0 [ | rv.stopped fl ↦ (fl, rpq.1) | rv.got pv ↦ (rv.threw (kw_read_error (read_global fname (rv.RState.process rpq.1))), rpq.1) ]
                         | other ↦ (other, ntq.1)
                       ]
                 ] in
@@ -4207,7 +4215,7 @@ kw-sim n f c rc fname items eA eB = λ b.
                       let KWT : rv.Flow → rv.Flow × rv.RState = λ fl0. elim fl0 [
                         | rv.value t ↦
                             let rpq = rv.args_r (rv.reval f) rc ps NTR.1 in
-                            elim rpq.0 [ | rv.stopped fl ↦ (fl, rpq.1) | rv.got pv ↦ (rv.threw (kw_error fname), rpq.1) ]
+                            elim rpq.0 [ | rv.stopped fl ↦ (fl, rpq.1) | rv.got pv ↦ (rv.threw (kw_read_error (read_global fname (rv.RState.process rpq.1))), rpq.1) ]
                         | other ↦ (other, NTR.1)
                       ] in
                       let cs = call-step lin lp core (lw.Build.items bb) (e-t.0 ++ post) (lw.Build.temps bb) (bytes "tuple") (ki.0 ++ kb.0) (kv ++ bv) m3 s3 refl shape-t h ast w3.4
@@ -4222,7 +4230,7 @@ kw-sim n f c rc fname items eA eB = λ b.
                             let kp-r : Keeps (Jp - 1) m1 m4 = keeps-trans (Jp - 1) (Ji - 1) m1 m2 m4 le-i w2.5
                               (keeps-trans (Ji - 1) (Jb - 1) m2 m3 m4 le-b w3.5 w4.5) in
                             let RPV = rv.args_r (rv.reval f) rc ps s4 in
-                            let KWR : rv.Vals → rv.Flow × rv.RState = λ vv. elim vv [ | rv.stopped fl ↦ (fl, RPV.1) | rv.got pv ↦ (rv.threw (kw_error fname), RPV.1) ] in
+                            let KWR : rv.Vals → rv.Flow × rv.RState = λ vv. elim vv [ | rv.stopped fl ↦ (fl, RPV.1) | rv.got pv ↦ (rv.threw (kw_read_error (read_global fname (rv.RState.process RPV.1))), RPV.1) ] in
                             let vr = cr.1 (e-r.0 ++ post) lin m4 s4 ps is-r h w4.4 (grind (room-r, w4.6, w3.6, w2.6, sm.7))
                               (room-at c br res.1 m m4 s s4 rm e-r.3 (w4.7 ∙ w3.7 ∙ w2.7 ∙ sm.8) l3) (in-range-at br res.1 lin lab e-r.2)
                               (ctx-later lin c rc (J - 1) (Jt - 1) m m4 tg (grind (le-p, le-i, le-b, c-t)) kp14)
@@ -4234,13 +4242,34 @@ kw-sim n f c rc fname items eA eB = λ b.
                                     (stop-sim lin lp Jt Jr Je (l_literal nothing) res.0 m4 fl RPV.1 (λ x ex. args-stops (rv.reval f) rc ps s4 x (e5 ∙ ap rv.stopped ex)) w5)
                               | rv.got pv ↦ λ e5 w5.
                                   let m5 = w5.1 in
-                                  let rd : read (renumber lin) (operand (tables lin).0 nt.0) m5 ≡ ok tv =
-                                    w4.3 m5 (λ i lt. w5.5 i (grind (lt, c-t))) in
-                                  let kwk = kwcall-walks lin (lw.Build.items br) post (lw.Build.temps br) nt.0 fname rp.0 tv pv (Jr - 1) m5 shape-k rd w5.3 in
                                   let w15 = walk-then (renumber lin) (sm.0 + w2.0 + w3.0 + w4.0) w5.0 J Jt m m4 (at Jr m5) w14 w5.2 in
-                                  (sm.0 + w2.0 + w3.0 + w4.0 + w5.0 + 1, m5,
-                                   walk-then (renumber lin) (sm.0 + w2.0 + w3.0 + w4.0 + w5.0) 1 J Jr m m5 (ended (finished (thrown (kw_error fname))) m5) w15 kwk,
-                                   w5.4.0)
+                                  let K5 = sm.0 + w2.0 + w3.0 + w4.0 + w5.0 in
+                                  let ga = global-walks lin (lw.Build.items br) (iK ∷ post) (lw.Build.temps br) fname m5 shape-a in
+                                  let same-p : Machine.process m5 ≡ rv.RState.process RPV.1 = w5.4.0 in
+                                  let room5 : count (lw.Build.items br) < length (Frame.values (Machine.frame m5)) =
+                                    grind (room, c-e, c-g, w5.6, w4.6, w3.6, w2.6, sm.7) in
+                                  elim (read_global fname (rv.RState.process RPV.1)) as (λ o. read_global fname (rv.RState.process RPV.1) ≡ o
+                                      → Sim lin lp J Je res.0 m (rv.threw (kw_read_error o)) RPV.1) [
+                                    | ok fv ↦ λ ro0.
+                                        let ro : read_global fname (Machine.process m5) ≡ ok fv = ap (λ q. read_global fname q) same-p ∙ ro0 in
+                                        let m6 = put_value (count (lw.Build.items br) + 1) fv m5 in
+                                        let kp56 : Keeps (count (lw.Build.items br)) m5 m6 = λ i lt. grind (lt, elements, lengths) in
+                                        let rd : read (renumber lin) (operand (tables lin).0 nt.0) m6 ≡ ok tv =
+                                          w4.3 m6 (λ i lt. kp56 i (grind (lt, c-t, le-r)) ∙ w5.5 i (grind (lt, c-t))) in
+                                        let opg = temp-operand lin (lw.Build.items br) (iK ∷ post) (lw.Build.temps br) atm shape-a h in
+                                        let rf : read (renumber lin) (operand (tables lin).0 g.0) m6 ≡ ok fv =
+                                          temp-reads lin (lw.Build.items br) (iK ∷ post) (lw.Build.temps br) atm m5 fv shape-a h room5 in
+                                        let st6 = allstable-later lin rp.0 pv (Jr - 1) (Jr - 1) m5 m6 w5.3 (grind) (λ i lt. kp56 i (grind (lt))) in
+                                        let kwk = kwcall-walks lin (lw.Build.items bg) post (lw.Build.temps bg) nt.0 g.0 rp.0 tv fv pv (Jr - 1) m6 shape-k rd rf st6 in
+                                        let j6 : count (lw.Build.items bg) + 1 ≡ count (lw.Build.items br) + 2 = grind (c-g) in
+                                        let w16 : walk (renumber lin) (K5 + 1) J m ≡ at (count (lw.Build.items bg) + 1) m6 =
+                                          walk-then (renumber lin) K5 1 J Jr m m5 (at (count (lw.Build.items bg) + 1) m6) w15 (grind (ga, ro, j6)) in
+                                        (K5 + 1 + 1, m6, walk-then (renumber lin) (K5 + 1) 1 J (count (lw.Build.items bg) + 1) m m6 (ended (finished (thrown (kw_error fv))) m6) w16 kwk,
+                                         grind (same-p))
+                                    | thrown y ↦ λ ro0.
+                                        let ro : read_global fname (Machine.process m5) ≡ thrown y = ap (λ q. read_global fname q) same-p ∙ ro0 in
+                                        (K5 + 1, m5, walk-then (renumber lin) K5 1 J Jr m m5 (ended (finished (thrown y)) m5) w15 (grind (ga, ro)), same-p)
+                                  ] refl
                             ] refl vr
                         | rv.threw y ↦ λ e4 w4.
                             sim-then lin lp J Jb Je res.0 m m3 (sm.0 + w2.0 + w3.0) (rv.threw y) NTR.1 (grind (le-p, le-i, le-b)) w13 kp13 (w3.6 ∙ w2.6 ∙ sm.7) (w3.7 ∙ w2.7 ∙ sm.8) w4
