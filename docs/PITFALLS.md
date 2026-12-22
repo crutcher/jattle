@@ -260,3 +260,8 @@ belongs to.
   in the block's own body, not in nested scopes (#486). Before building on a recorded Julia behaviour,
   rerun the probe against the reference Julia, and keep each probe's program in the test that relies
   on it.
+- **`julia` outside the repository isn't the reference.** juliaup's default is Julia 1.13.5; the
+  repository's override makes it 1.14.0-rc1 only inside it. Probes run from the scratch directory
+  gave 1.13's messages (`function argument name not unique: "x" around FILE:1`, where 1.14 says
+  `function argument name not unique`), and a layer was nearly built on them (#656). Run probes from
+  the repository's root, or as `julia +1.14…`, and check `julia --version` in the same command.
