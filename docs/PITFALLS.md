@@ -141,6 +141,12 @@ belongs to.
 
 ## Crates and the build
 
+- **`--only` with a prefix that names no function checks nothing.** The output, "no function's name
+  starts with 'zzz'", reads like a pass, but nothing was compiled: a spec with a missing import
+  (`Option`, `||`) passes it and fails on the next full run. It cost about 25 false checks over 22
+  hours (spill 001). To check a new spec alone, give `--only` a real function's name, one whose
+  contract uses the spec: the crate's specs are checked with it. Rattle has no specs-only target;
+  #552 asks for the message to say that nothing was checked.
 - **A crate takes its package's `src/`, `proofs/` and `specs/`.** Generated sources must be a crate's
   root (the compiler finds modules relative to the root, and a generated file is under `bazel-out`),
   so `rattle_files` makes a crate of its own, in a package of its own.
@@ -245,9 +251,6 @@ belongs to.
   run spun for two and a half hours before anyone looked (#335). Parenthesize what a generator
   splices into a condition. The watchdog in `run_julia` now stops a case that takes more than
   `JULIA_PATIENCE` seconds and names it. The driver's `outoffuel` points to the same case.
-- **`--only zzz` doesn't check a crate's specs.** It compiles the clauses it selects, none, so a
-  spec with a missing import (`Option`, `||`) passes it and fails on the next full `.dev` run. To
-  check a new spec alone, run `.dev` with `--only` naming a function whose contract uses it.
 - **Julia 1.14 has two lowering paths, and they can disagree.** `include_string` with a file name
   (`include_string(m, src, "case.jl")`) lowers through JuliaLowering; without one, and `Meta.lower`,
   through flisp. Their messages differ ("repeated keyword argument name" against "keyword argument
