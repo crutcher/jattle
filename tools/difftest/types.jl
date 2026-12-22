@@ -16,6 +16,9 @@ function stack_from(bs)
         elseif b == 64
             isempty(st) && continue
             push!(st, Type{pop!(st)})
+        elseif b == 65
+            isempty(st) && continue
+            push!(st, Core.TypeEgal{pop!(st)})
         elseif kind == 1 && 1 <= n <= 4
             length(st) >= n || continue
             xs = st[end-n+1:end]; resize!(st, length(st) - n)

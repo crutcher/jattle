@@ -1140,14 +1140,17 @@ def gen_report_text(c):
 
 def gen_type_program(c):
     """A program of type constructions for the `types` driver (#561): leaves (builtins, `Any`,
-    `Union{}`, the kinds), unions of up to 4, tuples of up to 4, and `Vararg` tuples; mostly leaves early on."""
+    `Union{}`, the kinds), `Type{t}`, `Core.TypeEgal{t}` (#655), unions of up to 4, tuples of up to 4,
+    and `Vararg` tuples; mostly leaves early on."""
     out = bytearray()
     for i in range(1 + c.draw(9)):
-        k = c.draw(10)
+        k = c.draw(11)
         if k < 5 or i < 2:
             out.append(c.draw(15))
         elif k == 10:
             out.append(64)
+        elif k == 11:
+            out.append(65)
         elif k < 7:
             out.append(16 + 1 + c.draw(3))
         elif k < 9:
@@ -1164,20 +1167,22 @@ def gen_type_program(c):
 MS_LEAVES = [0, 6, 5, 8, 7, 2, 1, 11, 12, 15, 14, 13, 3, 4, 10, 9]
 
 
-def ms_tree(c, d):
+def ms_tree(c, d, egal=False):
     """A type for `ms` as a tree: a leaf, `Type{t}`, a union of 2 to 4 (the most the drivers' union op
-    takes), a tuple of up to 3, or a
-    `Vararg` tuple of up to 2 fixed elements and its rest."""
-    k = c.draw(7) if d > 0 else 0
+    takes), a tuple of up to 3, a `Vararg` tuple of up to 2 fixed elements and its rest, or, with
+    `egal`, `Core.TypeEgal{t}` (#655)."""
+    k = c.draw(8 if egal else 7) if d > 0 else 0
     if k <= 2:
         return ("leaf", MS_LEAVES[c.draw(len(MS_LEAVES) - 1)])
     if k == 3:
-        return ("type", ms_tree(c, d - 1))
+        return ("type", ms_tree(c, d - 1, egal))
     if k == 4:
-        return ("union", [ms_tree(c, d - 1) for _ in range(2 + c.draw(2))])
+        return ("union", [ms_tree(c, d - 1, egal) for _ in range(2 + c.draw(2))])
     if k == 5:
-        return ("tuple", [ms_tree(c, d - 1) for _ in range(c.draw(3))])
-    return ("va", [ms_tree(c, d - 1) for _ in range(c.draw(2))], ms_tree(c, d - 1))
+        return ("tuple", [ms_tree(c, d - 1, egal) for _ in range(c.draw(3))])
+    if k == 8:
+        return ("egal", ms_tree(c, d - 1, egal))
+    return ("va", [ms_tree(c, d - 1, egal) for _ in range(c.draw(2))], ms_tree(c, d - 1, egal))
 
 
 def ms_mutate(c, t):
@@ -1186,8 +1191,8 @@ def ms_mutate(c, t):
     kind = t[0]
     if kind == "leaf":
         return ("leaf", MS_LEAVES[c.draw(len(MS_LEAVES) - 1)])
-    if kind == "type":
-        return ("type", ms_mutate(c, t[1])) if c.draw(1) == 0 else ms_tree(c, 1)
+    if kind in ("type", "egal"):
+        return (kind, ms_mutate(c, t[1])) if c.draw(1) == 0 else ms_tree(c, 1)
     xs = list(t[1])
     k = c.draw(3)
     if k == 0 and xs:
@@ -1211,6 +1216,9 @@ def ms_emit(t, out):
     elif kind == "type":
         ms_emit(t[1], out)
         out.append(64)
+    elif kind == "egal":
+        ms_emit(t[1], out)
+        out.append(65)
     elif kind == "union":
         for x in t[1]:
             ms_emit(x, out)
@@ -1229,8 +1237,8 @@ def ms_emit(t, out):
 def gen_ms_program(c):
     """Two types for `ms` (#638), the second most often a mutation of the first, so that both are
     often ordered: `Any` first (a program can't start with byte 0, `Int64`), then the two."""
-    a = ms_tree(c, 3)
-    b = ms_mutate(c, a) if c.draw(2) > 0 else ms_tree(c, 3)
+    a = ms_tree(c, 3, egal=True)
+    b = ms_mutate(c, a) if c.draw(2) > 0 else ms_tree(c, 3, egal=True)
     out = bytearray([8])
     ms_emit(a, out)
     ms_emit(b, out)
@@ -1258,7 +1266,7 @@ def no_bottom(t):
     """`t` with each `Union{}` leaf made `Any`, so that no tuple in it holds `Union{}`."""
     if t[0] == "leaf":
         return ("leaf", 8) if t[1] == 9 else t
-    if t[0] == "type":
+    if t[0] in ("type", "egal"):
         return t
     if t[0] == "va":
         return ("va", [no_bottom(x) for x in t[1]], no_bottom(t[2]))

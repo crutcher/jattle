@@ -20,6 +20,11 @@ nodes are normal, type identity (`===`) is handle equality.
   proved to be `is_sub`, so sound and complete. It mirrors the spec (all of `a`'s atoms, each checked
   with `cover`), so it is exponential in the worst case; a faster procedure can be proved equal to it
   later. Where it differs from Julia 1.14 is ADR 0001's cases 0004, 0005 and 0006.
+  **The probe** (#644): before building the list, the decision takes one atom (`first`: of a
+  `Vararg`, its shortest fixed tuple) and answers no when the right side doesn't cover it
+  (`lemmas/Probe.antt`'s `refuted-is_sub`, and `first-refutes` for specificity's `sub_one`). A
+  `Vararg` nested in a `Vararg` has more atoms than can be listed, so most no answers come from it.
+  A yes still lists them all.
 - **`Type{T}`** (#562): types are values, `tval k t`, a type object of kind `k` equal to `t`.
   - **Membership:** `Type{u}` holds the objects of `u`'s kinds equal to `u`; a kind holds its objects.
     `Union{}` is its own value, `vbot`, the one instance of `TypeofBottom` (#597): no other value of a
@@ -35,6 +40,14 @@ nodes are normal, type identity (`===`) is handle equality.
     the equality of members (`teq-members`): `Type{u}` holds the objects of the types with `u`'s
     values. Covering is stable in its fuel (`lemmas/Fuel.antt`), so `deep store` steps
     decide as covering with `teq` given does.
+- **`Core.TypeEgal{T}`** (#655, M7): a type value's lookup type, `TypeEgal(k, t)`, whose one member is
+  the type object `t` of its own kind `k` (`typeof(t)`), or `vbot` when `k` is `TypeofBottom`. So it is
+  under `Type{t}` and under its kind (`TypeEgal{Int} <: DataType`, though `Type{Int} <: DataType` is
+  false), but neither is under it. Its one atom is `tval k t`'s, so the decision and its proofs gain a
+  case each, not a rule. `Core.TypeEgal` is a kind; `Tuple{TypeEgal{T}}` is a dispatch tuple though
+  not concrete; unions sort it with `Type{…}`, by its parameter. Membership compares with `teq`
+  (Julia's `==`), not `===`; the two differ only for a type stored twice unnormalized.
+  `type_of::egal_of` makes it, `TypeofBottom` for `Union{}` as Julia does.
 - **Specificity** (#638, M7; `specs/Specific.antt`, `src/specific.rt`): `more_specific`, Julia
   1.14's `jl_type_morespecific` rule by rule, on terms (Julia's unions nest to the right, and the
   rules recurse through the nesting). It isn't transitive, as Julia's isn't. The code is proved equal
@@ -55,7 +68,7 @@ nodes are normal, type identity (`===`) is handle equality.
 
 | Item | What it gives |
 |---|---|
-| `Node` | A type node: `Any`, `Bottom` (`Union{}`), `Nominal(decl)`, `Union(parts)`, `Tuple(elements)`, `Vararg(elements, rest)` (`Tuple{…, Vararg{rest}}`), `TypeOf(t)` (`Type{t}`), parts by handle. |
+| `Node` | A type node: `Any`, `Bottom` (`Union{}`), `Nominal(decl)`, `Union(parts)`, `Tuple(elements)`, `Vararg(elements, rest)` (`Tuple{…, Vararg{rest}}`), `TypeOf(t)` (`Type{t}`), `TypeEgal(k, t)` (`Core.TypeEgal{t}`, of kind `k`), parts by handle. |
 | `same_list(a, b)`, `same_node(a, b)` | Whether two lists of handles, or two nodes, are the same (`specs.same_list`, `specs.same_node`); `same_node a b ≡ true` exactly when `a ≡ b` (`same_node-eq`, `same_node-refl`). |
 | `find(store, node)` | The handle of the first node of the store that is the same as `node` (`specs.find`). |
 | `builtins` (generated module) | Julia 1.14's builtin nominal types, written by `tools/builtin_types.jl`: the numeric tower (`Number` to `Float64`, with `Bool` under `Integer`), `Nothing`, and the kinds under `AnyType` (`DataType`, `Union`, `UnionAll`, `TypeofBottom`, `TypeEq`). Each declaration's name, supertype (a lesser index, or `NO_SUPER` for `Any`), flags and size, and a constant per type (`INT64`, …). |
@@ -63,9 +76,9 @@ nodes are normal, type identity (`===`) is handle equality.
 | `nominal_le(decls, a, b)` | Whether `b` is `a` or one of its supertypes (`specs.nominal_le`: `reaches`, at most as many steps as declarations). |
 | `subtype::Atom`, `subtype::cover(f, store, decls, p, h)` | The decision's atoms in code (#560): `Nom`, `Any`, `Tup`, `Var` (a `Vararg`'s long piece), modelled as `specs/Atoms.antt`'s through `to_atoms`, with a proved `Clone`; and `cover`, whether type `h` covers atom `p` in at most `f` steps (`sa.cover`), with `cov_any`, `cov_each`, `cov_all` and `cov_each_then` (`proofs/Subtype.antt`). |
 | `normal::union_of(store, decls, hs)` | `Union{hs…}` in normal form (#561, `specs/Normal.antt`; Julia 1.14's `jl_type_union`): flattened, each component `<:` another still there dropped (by `is_subtype`), sorted (`union_cmp`, a stable insertion sort scanning from the right), `Tuple{}, Tuple{T}, …, Tuple{T,…,Vararg{T}}` merged (`merge_vararg_unions`, stopping at anything else), then `Union{}`, the one component, or an interned `Union` node. `None` only if a component's handle doesn't fit 32 bits. |
-| `kinds::kinds(store, h)` | The kinds of `Type{T}`'s members (#562, `specs/Kinds.antt`; Julia 1.14's `typeeq_kind_mask`): `[TypeofBottom]` for `Union{}`, else `UnionAll` with `DataType`, `Union`, `TypeEq` and `TypeofBottom` as the type's shape gives them (`splittable`, `bottomable`, `stable`, `tuplish`), in Julia's order. |
+| `kinds::kinds(store, h)` | The kinds of `Type{T}`'s members (#562, `specs/Kinds.antt`; Julia 1.14's `typeeq_kind_mask`): `[TypeofBottom]` for `Union{}`, else `UnionAll` with `DataType`, `Union`, `TypeEq` and `TypeofBottom` as the type's shape gives them (`splittable`, `bottomable`, `stable`, `tuplish`), in Julia's order; `[UnionAll, Core.TypeEgal]` for a `Core.TypeEgal{X}` (#655). |
 | `layout::layout_of(store, decls, h)` | A concrete type's layout (#601, `specs/Layout.antt`; Julia 1.14's `jl_compute_field_offsets`): `size`, `align`, `npointers` and the fields' `offsets`. A primitive declaration is its own size, and a singleton is size 0; a bits struct's fields (`UnitRange{Int64}`'s) aren't modelled, so it has none here; a tuple places each field at the running end rounded up to its alignment, inline (a bits type or tuple) or a pointer (8 bytes); none for a type that isn't concrete, a kind, or one past 2^60. Tests: `layout/tests.rt`; the driver's `layout`. |
-| `flags::is_concrete(store, decls, h)`, `flags::is_dispatch_tuple(store, decls, h)`, `flags::is_kind(d)` | Julia 1.14's `isconcretetype` and `isdispatchtuple` (#563, `specs/Flags.antt`): a declaration that isn't abstract (the kinds included), or a tuple of concrete types; a tuple whose elements are each concrete and not a kind, `TypeofBottom`, or `Type{Union{}}`. `isbitstype` is `order::isbits`. Sound for the relation (`lemmas/Flags.antt`): such a type has values, all of one tag. Tests: `flags/tests.rt`. |
+| `flags::is_concrete(store, decls, h)`, `flags::is_dispatch_tuple(store, decls, h)`, `flags::is_kind(d)` | Julia 1.14's `isconcretetype` and `isdispatchtuple` (#563, `specs/Flags.antt`): a declaration that isn't abstract (the kinds included), or a tuple of concrete types; a tuple whose elements are each concrete and not a kind, `TypeofBottom`, `Type{Union{}}`, or a `Core.TypeEgal{T}`. `isbitstype` is `order::isbits`. Sound for the relation (`lemmas/Flags.antt`): such a type has values, all of one tag. Tests: `flags/tests.rt`. |
 | `normal::tuple_of(store, xs, va)` | `Tuple{xs…}`, or with a trailing `Vararg{r}` (#561, Julia's `jl_apply_tuple_type`): `None` where Julia errors ("Tuple field type cannot be Union{}"); a `Vararg{Union{}}` is dropped. |
 | `driver/` | `types_driver_unproved`, for `tools/difftest.py types` (#561): small programs of unions, tuples and `Vararg`s over builtins, built with `union_of` and `tuple_of`, printed with `show_type`, against Julia's `Union{…}`, `Tuple{…}` and `repr`. |
 | `show::show_type(store, decls, h, out)` | A type as Julia 1.14 prints it (`repr`, #561, `specs/Show.antt`): `Union{…}`, `Tuple{…}`, `NTuple{n, T}` for more than three equal elements, `Tuple{…, Vararg{T, k}}` for a long equal tail, `Vararg` for `Vararg{Any}`, `Tuple` for `Tuple{Vararg{Any}}`, `Type{T}`, and `Core.`-qualified names (flag 16). |
@@ -74,7 +87,7 @@ nodes are normal, type identity (`===`) is handle equality.
 | `fast::is_subtype_fast(store, decls, a, b)` | Whether `a <: b`, by the left side's structure (#581, `specs/Fast.antt`'s `fast_sub`): a union splits by member, and a tuple or a `Vararg` tuple against `Any`, a tuple or a `Vararg` element by element (#621), so the left side's atoms are never built, except against a union no member of which has it all. In a well-formed store it is `is_subtype`'s answer (`fast-is_sub`). `Tuple{T4,T4,T4} <: Any`, 16.7M atoms, takes 13 ms where `is_subtype` took 103 s. Tests: `subtype/tests.rt` (`fast_agrees`, every pair of three stores); the driver's `sub` and `union_of`'s subsumption use it. |
 | `subtype::atoms(f, bound, store, h)`, `subtype::product(lists)` | A type's atoms in code (`sa.atoms`; #560): unions concatenated, tuples' choices (`product`, `sa.cproduct`, which `lemmas/Atoms.antt`'s `product-c` ties to `sa.product`), and a `Vararg`'s split (`split`, `sa.var_atoms`). |
 | `specific::more_specific(store, decls, a, b)` | Whether `a` is more specific than `b`, as Julia 1.14's `Base.morespecific` decides it (#638, `specs/Specific.antt`): not obviously disjoint (`od`), `b` not under `a`, and `a` under `b` or ahead by `type_morespecific_`'s rules (`ms`: tuples, with the bottom-first rule and the loop; `Any`; unions on either side; `Type{…}` against kinds; declarations). Requires a well-formed store (`well_formed`) of at most 2^32 nodes. Irreflexive (proved), asymmetric (checked), not transitive. Tests: `specific/tests.rt` (`orders_as_julia`, `laws_hold_on_a_universe`); the driver's `ms`. |
-| `type_of::typeof_value(store, v)`, `type_of::declare_function(decls, name, builtin)` | A value's type (#652, `specs/Typeof.antt`): `Int64`, `Float64`, `Bool`, `Nothing`, `UnitRange{Int64}`, and a tuple of its elements' types, interned bottom-up (`None` only past 32-bit handles). A function's declaration: `typeof(name)`, a size-0 bits type under `Function`, or `Core.Builtin` for a builtin. Tests: `type_of/tests.rt`; the driver's `typeof`. |
+| `type_of::typeof_value(store, v)`, `type_of::declare_function(decls, name, builtin)`, `type_of::egal_of(store, t)`, `type_of::type_kind(n)` | A value's type (#652, `specs/Typeof.antt`): `Int64`, `Float64`, `Bool`, `Nothing`, `UnitRange{Int64}`, and a tuple of its elements' types, interned bottom-up (`None` only past 32-bit handles). A function's declaration: `typeof(name)`, a size-0 bits type under `Function`, or `Core.Builtin` for a builtin. `egal_of`: the type value `t`'s lookup type, `Core.TypeEgal{t}` of `t`'s kind (`type_kind`), or `TypeofBottom` for `Union{}` (#655). Tests: `type_of/tests.rt`, `subtype/tests.rt`; the driver's `typeof` and its `65` op. |
 | `well_formed(store)` | Whether each node's parts are lesser handles (`ss.wf_from`), and then the store is `WellFormed` (`wf_from-wf`), as `more_specific` and the theorems need. |
 | `intern(store, node)` | `node`'s handle, new if the store doesn't hold it (`specs.intern`), and a distinct store stays distinct (`specs.distinct`: no two nodes the same). |
 

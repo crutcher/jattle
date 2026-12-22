@@ -16,7 +16,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # M7 (#652): functions' supertypes, and `UnitRange{Int64}` with its supertypes, each instantiation
     # a declaration of its own (Stage A has no type parameters).
     Function, Core.Builtin, AbstractVector{Int64}, AbstractRange{Int64}, OrdinalRange{Int64, Int64},
-    AbstractUnitRange{Int64}, UnitRange{Int64}]
+    AbstractUnitRange{Int64}, UnitRange{Int64},
+    # M7 (#655): the kind of a type value's lookup type, `Core.TypeEgal{T}`.
+    Core.TypeEgal]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
