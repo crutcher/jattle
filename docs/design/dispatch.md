@@ -238,6 +238,13 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 
   Transitivity isn't claimed: it's false.
 - **The code.** `specific.rt`, proved equal to the spec, as `subtype.rt` is to `is_sub`.
+- **Done (#638):** the spec, the code, and the difftest's op `ms`.
+  - **Julia's `<:` departures carry through.** Where ADR 0001's case 0005 changes the answer, the
+    oracle answers by Julia's rules with the fixed `<:` (`tools/difftest/specificity.jl`). That
+    model agreed with `Base.morespecific` on 300,000 pairs when given Julia's `<:`.
+  - **`<:` is the faster decision.** It is `is_sub` in a well-formed store, so `more_specific`
+    requires one (`well_formed`).
+  - **Nested `Vararg`s against a union are slow in `<:` itself** (#644).
 
 ### The method table and dispatch
 

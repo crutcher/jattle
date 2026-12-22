@@ -1,0 +1,362 @@
+-- Specificity (#638; docs/design/dispatch.md): Julia 1.14's `jl_type_morespecific` (src/subtype.c)
+-- for Stage A's types, rule by rule. It isn't a cleaner order: the relation isn't transitive, and
+-- dispatch's answers depend on exactly where it isn't, so this is Julia's rule, case for case. The
+-- evidence that it is Julia's is the difftest (`tools/difftest.py types`, op `ms`).
+--
+-- Julia's unions are binary and nest to the right (`Union{a, b, c}` is `Union(a, Union(b, c))`), and
+-- the rules recurse through that nesting. The inner unions have no handle in the store, so the rules
+-- work on terms: lists of handles, where two or more are the union of them, in order, and one is
+-- that type. `<:` on terms is `is_sub`'s, by atoms.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl,
+    builtins-TYPEOFBOTTOM, builtins-ANYTYPE
+from Rattle.types.specs use nominal_le, same_list
+from Rattle.types.specs.Order use all_by, is_dt
+from Rattle.types.specs.Flags use is_kind, isconcretetype, kind_node, tob_node, is_bottom_node
+from Rattle.types.specs.Atoms use is_sub, atoms, bound, cover, cov_any, all_covered, deep
+
+-- ---- Terms
+
+abbrev pub term_node : ℕ → Node → List ℕ
+term_node h (Union xs) = xs
+term_node h Any = h ∷ []
+term_node h Bottom = h ∷ []
+term_node h (Nominal d) = h ∷ []
+term_node h (Tuple xs) = h ∷ []
+term_node h (Vararg xs r) = h ∷ []
+term_node h (TypeOf t) = h ∷ []
+
+-- A type as a term: a union's components, or the type itself.
+abbrev pub term : List Node → ℕ → List ℕ
+term store h = elim (get_elem? store h) [ | some n ↦ term_node h n | none ↦ h ∷ [] ]
+
+-- The node of a term that is one type.
+abbrev pub single : List Node → List ℕ → Option Node
+single store [] = none
+single store (h ∷ []) = get_elem? store h
+single store (h ∷ k ∷ hs) = none
+
+abbrev pub is_union : List ℕ → Bool
+is_union [] = false
+is_union (h ∷ []) = false
+is_union (h ∷ k ∷ hs) = true
+
+-- A union's arms, as Julia nests them: its first component, and the union of the rest.
+abbrev pub arm_a : List Node → List ℕ → List ℕ
+arm_a store [] = []
+arm_a store (h ∷ hs) = term store h
+
+abbrev pub arm_b : List ℕ → List ℕ
+arm_b [] = []
+arm_b (h ∷ hs) = hs
+
+-- Whether a term is one type whose node passes `p`.
+abbrev pub on_single : (Node → Bool) → List Node → List ℕ → Bool
+on_single p store t = elim (single store t) [ | some n ↦ p n | none ↦ false ]
+
+abbrev pub is_any_node : Node → Bool
+is_any_node Any = true
+is_any_node Bottom = false
+is_any_node (Nominal d) = false
+is_any_node (Union xs) = false
+is_any_node (Tuple xs) = false
+is_any_node (Vararg xs r) = false
+is_any_node (TypeOf t) = false
+
+abbrev pub is_tuple_node : Node → Bool
+is_tuple_node (Tuple xs) = true
+is_tuple_node (Vararg xs r) = true
+is_tuple_node Any = false
+is_tuple_node Bottom = false
+is_tuple_node (Nominal d) = false
+is_tuple_node (Union xs) = false
+is_tuple_node (TypeOf t) = false
+
+abbrev pub nominal_of : Node → Option ℕ
+nominal_of (Nominal d) = some d
+nominal_of Any = none
+nominal_of Bottom = none
+nominal_of (Union xs) = none
+nominal_of (Tuple xs) = none
+nominal_of (Vararg xs r) = none
+nominal_of (TypeOf t) = none
+
+abbrev pub typeof_of : Node → Option ℕ
+typeof_of (TypeOf t) = some t
+typeof_of Any = none
+typeof_of Bottom = none
+typeof_of (Nominal d) = none
+typeof_of (Union xs) = none
+typeof_of (Tuple xs) = none
+typeof_of (Vararg xs r) = none
+
+-- A tuple's fixed elements, and its `Vararg`'s element type.
+abbrev pub fixed_of : Node → List ℕ
+fixed_of (Tuple xs) = xs
+fixed_of (Vararg xs r) = xs
+fixed_of Any = []
+fixed_of Bottom = []
+fixed_of (Nominal d) = []
+fixed_of (Union xs) = []
+fixed_of (TypeOf t) = []
+
+abbrev pub rest_of : Node → Option ℕ
+rest_of (Vararg xs r) = some r
+rest_of (Tuple xs) = none
+rest_of Any = none
+rest_of Bottom = none
+rest_of (Nominal d) = none
+rest_of (Union xs) = none
+rest_of (TypeOf t) = none
+
+-- The same, of a term.
+abbrev pub nominal_t : List Node → List ℕ → Option ℕ
+nominal_t store t = elim (single store t) [ | some n ↦ nominal_of n | none ↦ none ]
+
+abbrev pub typeof_t : List Node → List ℕ → Option ℕ
+typeof_t store t = elim (single store t) [ | some n ↦ typeof_of n | none ↦ none ]
+
+abbrev pub fixed_t : List Node → List ℕ → List ℕ
+fixed_t store t = elim (single store t) [ | some n ↦ fixed_of n | none ↦ [] ]
+
+abbrev pub rest_t : List Node → List ℕ → Option ℕ
+rest_t store t = elim (single store t) [ | some n ↦ rest_of n | none ↦ none ]
+
+abbrev pub is_some : Option ℕ → Bool
+is_some (some x) = true
+is_some none = false
+
+-- A handle whose node is `Union{}`.
+abbrev pub bottom_h : List Node → ℕ → Bool
+bottom_h store h = elim (get_elem? store h) [ | some n ↦ is_bottom_node n | none ↦ false ]
+
+-- ---- `<:` on terms
+
+-- `a <: Union{us…}`: every atom of `a` is covered by one of `us`.
+abbrev pub sub_one : List Node → List Decl → ℕ → List ℕ → Bool
+sub_one store ds a us = all_covered (λ p. cov_any (λ q k. cover (deep store) store ds q k) p us)
+  (atoms (length store) (bound store) store a)
+
+-- `ts <: us`, for terms: each of `ts`'s types is.
+abbrev pub sub_terms : List Node → List Decl → List ℕ → List ℕ → Bool
+sub_terms store ds ts us = all_by (λ a. sub_one store ds a us) ts
+
+-- `b <: Type`, given it for the parts (`p`): `Union{}`, a `Type{…}`, a declaration under
+-- `Core.AnyType` (the kinds), or a union of those.
+abbrev pub under_type_node : (ℕ → Bool) → List Decl → Node → Bool
+under_type_node p ds Bottom = true
+under_type_node p ds (TypeOf t) = true
+under_type_node p ds (Nominal d) = nominal_le ds d builtins-ANYTYPE
+under_type_node p ds (Union xs) = all_by p xs
+under_type_node p ds Any = false
+under_type_node p ds (Tuple xs) = false
+under_type_node p ds (Vararg xs r) = false
+
+abbrev pub under_type : ℕ → List Node → List Decl → ℕ → Bool
+under_type zero store ds h = false
+under_type (suc f) store ds h = elim (get_elem? store h) [
+  | some n ↦ under_type_node (λ k. under_type f store ds k) ds n
+  | none ↦ false
+]
+
+-- ---- The bottom-first rule (`tuple_cmp_typeofbottom`)
+
+-- A parameter that admits only `Union{}` (`jl_is_typeofbottom_param`): `TypeofBottom`, `Type{Union{}}`,
+-- or a union of those.
+abbrev pub botparam_node : (ℕ → Bool) → List Node → Node → Bool
+botparam_node p store (Nominal d) = eqb d builtins-TYPEOFBOTTOM
+botparam_node p store (TypeOf u) = bottom_h store u
+botparam_node p store (Union xs) = all_by p xs
+botparam_node p store Any = false
+botparam_node p store Bottom = false
+botparam_node p store (Tuple xs) = false
+botparam_node p store (Vararg xs r) = false
+
+abbrev pub botparam : ℕ → List Node → ℕ → Bool
+botparam zero store h = false
+botparam (suc f) store h = elim (get_elem? store h) [
+  | some n ↦ botparam_node (λ k. botparam f store k) store n
+  | none ↦ false
+]
+
+-- Each declared parameter's flag; a `Vararg` is one parameter, and never such.
+abbrev pub botparams_node : List Node → Node → List Bool
+botparams_node store (Tuple xs) = map (botparam (length store) store) xs
+botparams_node store (Vararg xs r) = map (botparam (length store) store) xs ++ (false ∷ [])
+botparams_node store Any = []
+botparams_node store Bottom = []
+botparams_node store (Nominal d) = []
+botparams_node store (Union xs) = []
+botparams_node store (TypeOf t) = []
+
+abbrev pub botparams : List Node → List ℕ → List Bool
+botparams store t = elim (single store t) [ | some n ↦ botparams_node store n | none ↦ [] ]
+
+-- At the first position where exactly one side's parameter is such, that side wins (`some true`
+-- for the first); `none` if there is none.
+abbrev pub bot_cmp : List Bool → List Bool → Option Bool
+bot_cmp [] [] = none
+bot_cmp (x ∷ xs) [] = cond x (some true) (bot_cmp xs [])
+bot_cmp [] (y ∷ ys) = cond y (some false) (bot_cmp [] ys)
+bot_cmp (x ∷ xs) (y ∷ ys) = cond x (cond y (bot_cmp xs ys) (some true)) (cond y (some false) (bot_cmp xs ys))
+
+-- ---- Tuples (`tuple_morespecific`)
+
+-- A tuple's length as Julia counts its parameters: a `Vararg` is one.
+abbrev pub plen : List ℕ → Option ℕ → ℕ
+plen xs r = length xs + cond (is_some r) 1 0
+
+-- Element `i`, from 0 (`nth_tuple_elt`): a fixed one, then the `Vararg`'s, then none.
+abbrev pub nth_elt : List ℕ → Option ℕ → ℕ → Option ℕ
+nth_elt xs r i = elim (get_elem? xs i) [ | some x ↦ some x | none ↦ r ]
+
+-- After the loop: with two `Vararg`s, more declared parameters wins; a `Vararg` tuple against a fixed
+-- one needs to have been ahead somewhere.
+abbrev pub tend : List ℕ → Option ℕ → List ℕ → Option ℕ → Bool → Bool
+tend cf cr pf pr ahead = cond (is_some cr && is_some pr && ltb (plen pf pr) (plen cf cr)) true
+  (cond (is_some cr && not (is_some pr) && not ahead) false ahead)
+
+-- The loop, at element `i`, `some` whether `c` has been ahead; `r` is specificity one step down, and
+-- `g` bounds the steps (`plen` of both, and one more, is enough).
+abbrev pub tloop : (Bool → List ℕ → List ℕ → Bool) → List Node → List Decl → Bool → List ℕ → Option ℕ → List ℕ → Option ℕ → ℕ → ℕ → Bool → Bool
+tloop r store ds inv cf cr pf pr zero i ahead = tend cf cr pf pr ahead
+tloop r store ds inv cf cr pf pr (suc g) i ahead =
+  cond (is_some cr && is_some pr && leb (plen cf cr) i && leb (plen pf pr) i) (tend cf cr pf pr ahead) (
+  elim (nth_elt cf cr i) [
+    | none ↦ elim (nth_elt pf pr i) [ | none ↦ tend cf cr pf pr ahead | some pe ↦ true ]
+    | some ce ↦ elim (nth_elt pf pr i) [
+        | none ↦ cond (not (is_some cr) && not ahead) false (tend cf cr pf pr ahead)
+        | some pe ↦ cond (r inv (term store pe) (term store ce)) false (
+            cond (is_some cr && is_some pr && leb (plen cf cr) (suc i) && leb (plen pf pr) (suc i) && ahead) true (
+            cond (r inv (term store ce) (term store pe)) (tloop r store ds inv cf cr pf pr g (suc i) true) (
+            cond (is_sub store ds ce pe) (tloop r store ds inv cf cr pf pr g (suc i) ahead) false)))
+      ]
+  ])
+
+abbrev pub tuple_ms : (Bool → List ℕ → List ℕ → Bool) → List Node → List Decl → Bool → List ℕ → Option ℕ → List ℕ → Option ℕ → Bool
+tuple_ms r store ds inv cf cr pf pr = cond (eqb (plen pf pr) 0) false (cond (eqb (plen cf cr) 0) true
+  (tloop r store ds inv cf cr pf pr (suc (plen cf cr + plen pf pr)) 0 false))
+
+-- Two tuples: the bottom-first rule, then the loop.
+abbrev pub tuples : (Bool → List ℕ → List ℕ → Bool) → List Node → List Decl → Bool → List ℕ → List ℕ → Bool
+tuples r store ds inv ts us = elim (bot_cmp (botparams store ts) (botparams store us)) [
+  | some w ↦ w
+  | none ↦ tuple_ms r store ds inv (fixed_t store ts) (rest_t store ts) (fixed_t store us) (rest_t store us)
+]
+
+-- ---- `type_morespecific_`, after the tuples, `Any` and the unions on the left
+
+-- Two declarations: `TypeofBottom` beats the kinds and `Core.AnyType`; otherwise a proper ancestor
+-- loses. Any other pair of datatypes is unordered here.
+abbrev pub datatypes : List Node → List Decl → List ℕ → List ℕ → Bool
+datatypes store ds ts us = elim (nominal_t store ts) [
+  | some d ↦ elim (nominal_t store us) [
+      | some e ↦ (eqb d builtins-TYPEOFBOTTOM && (is_kind e || eqb e builtins-ANYTYPE)) || (nominal_le ds d e && not (eqb d e))
+      | none ↦ false
+    ]
+  | none ↦ false
+]
+
+-- Two `Type{…}`s: their parameters must be equal, and then are compared invariantly.
+abbrev pub both_types : (Bool → List ℕ → List ℕ → Bool) → List Node → List Decl → List ℕ → List ℕ → Bool
+both_types r store ds ts us = elim (typeof_t store ts) [
+  | some x ↦ elim (typeof_t store us) [
+      | some y ↦ is_sub store ds x y && is_sub store ds y x && r true (term store x) (term store y)
+      | none ↦ datatypes store ds ts us
+    ]
+  | none ↦ datatypes store ds ts us
+]
+
+-- A union on the right: `a` beats an arm, and the union doesn't beat `a`.
+abbrev pub union_b : (Bool → List ℕ → List ℕ → Bool) → List Node → List Decl → Bool → List ℕ → List ℕ → Bool
+union_b r store ds inv ts us = cond (is_union us)
+  (cond (r inv ts (arm_a store us) || r inv ts (arm_b us)) (not (r inv us ts)) false)
+  (both_types r store ds ts us)
+
+-- `Type{x}` on the left, covariantly: it loses to `TypeofBottom`; `Type{Union{}}` beats what is
+-- under `Type`, and any other `Type{x}` every kind; otherwise the rules go on.
+abbrev pub type_a : (Bool → List ℕ → List ℕ → Bool) → List Node → List Decl → Bool → List ℕ → List ℕ → Bool
+type_a r store ds inv ts us = elim (typeof_t store ts) [
+  | some x ↦ cond inv (union_b r store ds inv ts us) (
+      cond (on_single tob_node store us) false (
+      cond (bottom_h store x)
+        (cond (all_by (under_type (length store) store ds) us) true (union_b r store ds inv ts us))
+        (cond (on_single kind_node store us) true (union_b r store ds inv ts us))))
+  | none ↦ union_b r store ds inv ts us
+]
+
+-- A union on the left: not if `b` is under it; else if an arm beats `b`, unless `b` is a union with
+-- an arm that beats it.
+abbrev pub union_a : (Bool → List ℕ → List ℕ → Bool) → List Node → List Decl → Bool → List ℕ → List ℕ → Bool
+union_a r store ds inv ts us = cond (sub_terms store ds us ts) false (
+  cond (r inv (arm_a store ts) us || r inv (arm_b ts) us)
+    (not (is_union us && (r inv (arm_a store us) ts || r inv (arm_b us) ts)))
+    false)
+
+-- One step of `type_morespecific_`, with `r` the step below; `inv` for parameters of `Type{…}`.
+abbrev pub ms_step : (Bool → List ℕ → List ℕ → Bool) → List Node → List Decl → Bool → List ℕ → List ℕ → Bool
+ms_step r store ds inv ts us =
+  cond (same_list ts us) false (
+  cond (on_single is_tuple_node store ts && on_single is_tuple_node store us) (tuples r store ds inv ts us) (
+  cond (not inv && on_single is_any_node store ts) false (
+  cond (not inv && on_single is_any_node store us) true (
+  cond (is_union ts) (union_a r store ds inv ts us) (type_a r store ds inv ts us)))))
+
+abbrev pub ms : ℕ → List Node → List Decl → Bool → List ℕ → List ℕ → Bool
+ms zero store ds inv ts us = false
+ms (suc f) store ds inv ts us = ms_step (λ i x y. ms f store ds i x y) store ds inv ts us
+
+-- ---- `obviously_disjoint`, as specificity asks it
+
+-- A common prefix's pair of elements that is (neither being `Union{}`).
+abbrev pub od_elems : (List ℕ → List ℕ → Bool) → List Node → List ℕ → List ℕ → Bool
+od_elems r store [] ys = false
+od_elems r store (x ∷ xs) [] = false
+od_elems r store (x ∷ xs) (y ∷ ys) =
+  (not (bottom_h store x) && not (bottom_h store y) && r (term store x) (term store y)) || od_elems r store xs ys
+
+-- Two datatypes: nominal ones with neither declared under the other, a tuple and a nominal type, or
+-- tuples with such elements.
+abbrev pub od_dts : (List ℕ → List ℕ → Bool) → List Node → List Decl → Node → Node → Bool
+od_dts r store ds m n = elim (nominal_of m) [
+  | some d ↦ elim (nominal_of n) [
+      | some e ↦ not (eqb d e) && not (nominal_le ds d e) && not (nominal_le ds e d)
+      | none ↦ true
+    ]
+  | none ↦ elim (nominal_of n) [ | some e ↦ true | none ↦ od_elems r store (fixed_of m) (fixed_of n) ]
+]
+
+abbrev pub od_nodes : (List ℕ → List ℕ → Bool) → List Node → List Decl → ℕ → ℕ → Node → Node → Bool
+od_nodes r store ds a b m n =
+  cond (is_any_node m || is_any_node n) false (
+  cond (tob_node m) false (
+  cond (isconcretetype store ds a && isconcretetype store ds b) true (
+  cond (is_dt m && is_dt n) (od_dts r store ds m n) (is_bottom_node m || is_bottom_node n))))
+
+abbrev pub od_pair : (List ℕ → List ℕ → Bool) → List Node → List Decl → ℕ → ℕ → Bool
+od_pair r store ds a b = cond (eqb a b) false (elim (get_elem? store a) [
+  | some m ↦ elim (get_elem? store b) [ | some n ↦ od_nodes r store ds a b m n | none ↦ false ]
+  | none ↦ false
+])
+
+-- Disjoint by a quick look: every pair of the two unions' components is.
+abbrev pub od : ℕ → List Node → List Decl → List ℕ → List ℕ → Bool
+od zero store ds ts us = false
+od (suc f) store ds ts us = all_by (λ a. all_by (λ b. od_pair (λ x y. od f store ds x y) store ds a b) us) ts
+
+-- ---- `jl_type_morespecific`
+
+-- Steps enough for both recursions: each goes down a handle, an arm or a tuple element, and the
+-- handles' depth is at most the store's length.
+abbrev pub fuel : List Node → ℕ
+fuel store = 4 * deep store
+
+abbrev pub more_specific : List Node → List Decl → ℕ → ℕ → Bool
+more_specific store ds a b =
+  not (od (fuel store) store ds (term store a) (term store b)) && not (is_sub store ds b a)
+  && (is_sub store ds a b || ms (fuel store) store ds false (term store a) (term store b))

@@ -159,6 +159,12 @@ belongs to.
 - **A planting script that backs files up by base name clobbers one with another**: `specs/Atoms.antt`
   and `lemmas/Atoms.antt` shared `Atoms.antt.pb`, and the spec was "restored" with the lemmas' text.
   Name each backup by its whole path, and compare each restored file with a copy taken first.
+- **Never run two planting scripts at once, or plant while anything builds or commits.** Two runs
+  of one script shared its backup path: the second backed up a file the first had planted, and
+  "restored" the plant. A commit and its presubmit then caught two other planted bugs in
+  `specific.rt` (#638); killing the first run mid-plant left two more. Before planting, check with
+  `pgrep -af` that no other planting run is alive. Give each run a backup of its own
+  (`tempfile.mkdtemp`). After every run, `diff` the file with the copy taken first.
 - **Never `git checkout FILE` to undo a planted bug:** it discards every uncommitted change in the
   file. Restore from a copy, and write planting scripts to restore in a `finally`.
 - **A planted "false" conclusion can be true.** `cmp-head`'s `node (cmp (n - 1)) … []` planted as

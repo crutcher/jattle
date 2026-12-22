@@ -1053,6 +1053,82 @@ def gen_type_program(c):
     return int.from_bytes(bytes(out), "big")
 
 
+# Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
+MS_LEAVES = [0, 6, 5, 8, 7, 2, 1, 11, 12, 15, 14, 13, 3, 4, 10, 9]
+
+
+def ms_tree(c, d):
+    """A type for `ms` as a tree: a leaf, `Type{t}`, a union of 2 to 5, a tuple of up to 3, or a
+    `Vararg` tuple of up to 2 fixed elements and its rest."""
+    k = c.draw(7) if d > 0 else 0
+    if k <= 2:
+        return ("leaf", MS_LEAVES[c.draw(len(MS_LEAVES) - 1)])
+    if k == 3:
+        return ("type", ms_tree(c, d - 1))
+    if k == 4:
+        return ("union", [ms_tree(c, d - 1) for _ in range(2 + c.draw(3))])
+    if k == 5:
+        return ("tuple", [ms_tree(c, d - 1) for _ in range(c.draw(3))])
+    return ("va", [ms_tree(c, d - 1) for _ in range(c.draw(2))], ms_tree(c, d - 1))
+
+
+def ms_mutate(c, t):
+    """A type near `t`: a leaf swapped, a union or tuple member added or dropped, a `Vararg` added or
+    dropped, or the same done one level down."""
+    kind = t[0]
+    if kind == "leaf":
+        return ("leaf", MS_LEAVES[c.draw(len(MS_LEAVES) - 1)])
+    if kind == "type":
+        return ("type", ms_mutate(c, t[1])) if c.draw(1) == 0 else ms_tree(c, 1)
+    xs = list(t[1])
+    k = c.draw(3)
+    if k == 0 and xs:
+        i = c.draw(len(xs) - 1)
+        xs[i] = ms_mutate(c, xs[i])
+    elif k == 1:
+        xs.append(ms_tree(c, 1))
+    elif k == 2 and len(xs) > (2 if kind == "union" else 0):
+        xs.pop(c.draw(len(xs) - 1))
+    if kind == "union":
+        return ("union", xs)
+    if kind == "tuple":
+        return ("va", xs, ms_tree(c, 1)) if k == 3 else ("tuple", xs)
+    return ("tuple", xs) if k == 3 else ("va", xs, ms_mutate(c, t[2]) if k == 0 and not t[1] else t[2])
+
+
+def ms_emit(t, out):
+    kind = t[0]
+    if kind == "leaf":
+        out.append(t[1])
+    elif kind == "type":
+        ms_emit(t[1], out)
+        out.append(64)
+    elif kind == "union":
+        for x in t[1]:
+            ms_emit(x, out)
+        out.append(16 + len(t[1]))
+    elif kind == "tuple":
+        for x in t[1]:
+            ms_emit(x, out)
+        out.append(32 + len(t[1]))
+    else:
+        for x in t[1]:
+            ms_emit(x, out)
+        ms_emit(t[2], out)
+        out.append(48 + len(t[1]))
+
+
+def gen_ms_program(c):
+    """Two types for `ms` (#638), the second most often a mutation of the first, so that both are
+    often ordered: `Any` first (a program can't start with byte 0, `Int64`), then the two."""
+    a = ms_tree(c, 3)
+    b = ms_mutate(c, a) if c.draw(2) > 0 else ms_tree(c, 3)
+    out = bytearray([8])
+    ms_emit(a, out)
+    ms_emit(b, out)
+    return int.from_bytes(bytes(out), "big")
+
+
 def gen_path_text(c):
     """A path's text for Julia's `abspath` (#487): up to 12 bytes, dense in what `normpath` treats
     specially (`/`, `.`, `..`, empty segments), with short names."""
@@ -1086,7 +1162,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1160,6 +1236,7 @@ CRATES = {
             "normal": ["typeprog"],
             "idem": ["typeprog"],
             "sub": ["typeprog"],
+            "ms": ["msprog"],
             "flags": ["typeprog"],
             "layout": ["typeprog"],
         },

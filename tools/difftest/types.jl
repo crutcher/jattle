@@ -61,6 +61,22 @@ function sub_of(t)
     st[end-1] <: st[end] ? "true" : "false"
 end
 
+include(joinpath(@__DIR__, "specificity.jl"))
+
+# Whether the type below the top is more specific than the top, then the reverse (#638):
+# `Base.morespecific`, except where Julia's `<:` departs from set inclusion in a way that changes
+# the answer (ADR 0001, case 0005); there, Julia's rules with the fixed `<:` (`specificity.jl`).
+function ms_of(t)
+    st = try stack_of(t) catch; return "error" end
+    length(st) < 2 && return "short"
+    a, b = st[end-1], st[end]
+    jl = (Base.morespecific(a, b), Base.morespecific(b, a))
+    with_julias = (ms_model(a, b, <:), ms_model(b, a, <:))
+    with_fixed = (ms_model(a, b, issub_split), ms_model(b, a, issub_split))
+    ans = with_fixed == with_julias ? jl : with_fixed
+    string(Int(ans[1]), Int(ans[2]))
+end
+
 # The program's top type as `repr` prints it, as hex bytes; `error` if building it throws; `empty`.
 function normal_of(t)
     u = try build(t) catch; return "error" end
@@ -83,6 +99,8 @@ const OPS = Dict(
     "idem" => idem_of,
     # `<:` on the two types on top.
     "sub" => sub_of,
+    # `Base.morespecific` on the two types on top, both ways.
+    "ms" => ms_of,
     # The memoized flags: isconcretetype, isdispatchtuple, isbitstype.
     "flags" => flags_of,
     # The top type's layout: size, alignment, pointers, offsets; `none` for none (a kind's isn't modelled).

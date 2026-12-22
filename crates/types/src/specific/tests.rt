@@ -1,0 +1,100 @@
+//! `more_specific` on the cases the survey picked out (docs/design/dispatch.md), each as Julia
+//! 1.14.0-rc1's `Base.morespecific` answers it, both ways.
+
+use super::more_specific;
+use crate::builtins::{DATATYPE, FLOAT64, INT64, INTEGER, REAL};
+use crate::normal::{tuple_of, union_of};
+use crate::{builtins, intern, well_formed, Decl, Node};
+
+/// A node's handle in the store.
+#[partial]
+fn put(store: &mut Vec<Node>, n: Node) -> u32 {
+    let h = intern(store, n);
+    assert!(h < 4294967296);
+    h as u32
+}
+
+/// A tuple in normal form; `va` its `Vararg`'s element type.
+#[partial]
+fn tup(store: &mut Vec<Node>, xs: &[u32], va: Option<u32>) -> u32 {
+    match tuple_of(store, xs, va) {
+        Some(h) => {
+            assert!(h < 4294967296);
+            h as u32
+        }
+        None => panic!(),
+    }
+}
+
+/// A union in normal form.
+#[partial]
+fn uni(store: &mut Vec<Node>, ds: &[Decl], xs: &[u32]) -> u32 {
+    match union_of(store, ds, xs) {
+        Some(h) => {
+            assert!(h < 4294967296);
+            h as u32
+        }
+        None => panic!(),
+    }
+}
+
+/// `a` more specific than `b`, and `b` than `a`.
+#[partial]
+fn both(s: &[Node], ds: &[Decl], a: u32, b: u32) -> (bool, bool) {
+    assert!(s.len() <= 4294967296);
+    assert!(well_formed(s));
+    (more_specific(s, ds, a, b), more_specific(s, ds, b, a))
+}
+
+#[test]
+#[partial]
+fn orders_as_julia()
+    always io { ⊤ }
+{
+    let ds = builtins();
+    let mut s: Vec<Node> = Vec::new();
+    let any = put(&mut s, Node::Any);
+    let bottom = put(&mut s, Node::Bottom);
+    let int = put(&mut s, Node::Nominal(INT64));
+    let float = put(&mut s, Node::Nominal(FLOAT64));
+    let integer = put(&mut s, Node::Nominal(INTEGER));
+    let real = put(&mut s, Node::Nominal(REAL));
+    let datatype = put(&mut s, Node::Nominal(DATATYPE));
+    let type_int = put(&mut s, Node::TypeOf(int));
+    let type_bottom = put(&mut s, Node::TypeOf(bottom));
+    let t_int = tup(&mut s, &[int], None);
+    let t_any = tup(&mut s, &[any], None);
+    let t_empty = tup(&mut s, &[], None);
+    let t_any_int = tup(&mut s, &[any, int], None);
+    let t_any_any = tup(&mut s, &[any, any], None);
+    let t_tb_any = tup(&mut s, &[type_bottom, any], None);
+    let v_integer = tup(&mut s, &[], Some(integer));
+    let v_int = tup(&mut s, &[], Some(int));
+    let v_any_int = tup(&mut s, &[any], Some(int));
+    let float_int = uni(&mut s, &ds, &[float, int]);
+
+    // A declaration and its supertype.
+    assert!(both(&s, &ds, int, real) == (true, false));
+    // `Type{Int}` beats a kind it isn't under (`Type{Int} <: DataType` is false in 1.14).
+    assert!(both(&s, &ds, type_int, datatype) == (true, false));
+    // The shorter tuple wins when it ends unbeaten, though the two are disjoint.
+    assert!(both(&s, &ds, t_int, t_any_int) == (true, false));
+    // The bottom-first rule.
+    assert!(both(&s, &ds, t_tb_any, t_any_int) == (true, false));
+    // A `Vararg` beats a fixed tuple it isn't under.
+    assert!(both(&s, &ds, v_int, t_any_any) == (true, false));
+    // Not transitive: each step is ordered, the ends aren't.
+    assert!(both(&s, &ds, v_integer, t_any) == (true, false));
+    assert!(both(&s, &ds, t_any, v_any_int) == (true, false));
+    assert!(both(&s, &ds, v_integer, v_any_int) == (false, false));
+    // Again through a union: `Float64` ≻ `Union{Float64, Int64}` ≻ `Integer`, and `Float64`, `Integer`
+    // are unordered.
+    assert!(both(&s, &ds, float, float_int) == (true, false));
+    assert!(both(&s, &ds, float_int, integer) == (true, false));
+    assert!(both(&s, &ds, float, integer) == (false, false));
+    // `Union{}` beats only `Any`.
+    assert!(both(&s, &ds, bottom, int) == (false, false));
+    assert!(both(&s, &ds, bottom, any) == (true, false));
+    // Two distinct concrete types are unordered.
+    assert!(both(&s, &ds, t_empty, t_int) == (false, false));
+}

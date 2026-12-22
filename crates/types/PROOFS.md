@@ -58,3 +58,10 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.layout` | `layout::layout_of` is `specs/Layout.antt`'s `layout_of` | proved: `layout_of` | `types.flags` |
 | `types.layout-julia` | `layout_of` gives Julia 1.14's size, alignment, pointers and field offsets on Stage A's concrete types | checked: `layouts_as_julia`, and `difftest types` op `layout` | `types.layout` |
 | `types.layout-laws` | a tuple's layout lays its fields out in order from 0, each at a multiple of its alignment, none overlapping the next, the last within the size; the size is a multiple of the alignment, which is at least 1 | proved: `layout_of-laws` | `types.layout` |
+| `types.well_formed` | `well_formed` is `specs/Sets.antt`'s `wf_from store 0`, and when it is true the store is `WellFormed` | proved: `well_formed` | `types.wf_from-wf` |
+| `types.wf_from-wf` | `wf_from store 0 ≡ true` gives `WellFormed store` | proved: `wf_from-wf` | |
+| `types.sub_one-member` | a member of `us` that has `a` under it (`is_sub`) covers every atom of `a`, so `a <: Union{us…}` on terms | proved: `sub_one-member` | |
+| `types.specific` | `specific::more_specific` is `specs/Specific.antt`'s `more_specific` (#638), in a well-formed store of at most `2^32` nodes | proved: `more_specific` | `types.fast-sub`, `types.sub_one-member` |
+| `types.specific-julia` | `more_specific` is Julia 1.14's `Base.morespecific` on Stage A's types, except where ADR 0001's case 0005 changes `<:` | checked: `orders_as_julia`, and `difftest types` op `ms` | `types.specific` |
+| `types.specific-term` | `specific::term` is `specs/Specific.antt`'s `term`: a union's components, or the type itself | proved: `term` | |
+| `types.cov_any` | `subtype::cov_any` is `specs/Atoms.antt`'s `cov_any`: some type of the list covers the atom | proved: `cov_any` | |

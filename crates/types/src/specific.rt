@@ -1,0 +1,876 @@
+//! Specificity (#638, `specs/Specific.antt`): Julia 1.14's `jl_type_morespecific` for Stage A's
+//! types, rule by rule. Each function is its spec's, so `more_specific` is `sp.more_specific`. The
+//! evidence that the spec is Julia's is the difftest (`tools/difftest.py types`, op `ms`).
+
+use crate::builtins::{ANYTYPE, TYPEOFBOTTOM};
+use crate::flags::{is_concrete, is_kind};
+use crate::fast::is_subtype_fast;
+use crate::subtype::{atoms, bound, cov_any};
+use crate::{nominal_le, same_list, Decl, Node};
+
+ghost { use Rattle.types.specs.Specific as sp };
+ghost { use Rattle.types.specs.Atoms as sa };
+ghost { use Rattle.types.specs.Order as so };
+ghost { use Rattle.types.specs.Flags as sf };
+ghost { from Rattle.types.specs.Sets use WellFormed };
+ghost { from native.List use length, get_elem?, drop, take };
+ghost { from std.Option use some, none };
+ghost { from std.List use map };
+ghost { from Prim.Native.Nat use suc, ◌^◌ };
+
+// ---- Nodes
+
+fn is_any_node(n: &Node) -> bool
+    ensures { result ≡ sp.is_any_node n.now }
+{
+    match n {
+        Node::Any => true,
+        Node::Bottom => false,
+        Node::Nominal(_) => false,
+        Node::Union(_) => false,
+        Node::Tuple(_) => false,
+        Node::Vararg(_, _) => false,
+        Node::TypeOf(_) => false,
+    }
+}
+
+fn is_tuple_node(n: &Node) -> bool
+    ensures { result ≡ sp.is_tuple_node n.now }
+{
+    match n {
+        Node::Tuple(_) => true,
+        Node::Vararg(_, _) => true,
+        Node::Any => false,
+        Node::Bottom => false,
+        Node::Nominal(_) => false,
+        Node::Union(_) => false,
+        Node::TypeOf(_) => false,
+    }
+}
+
+fn is_dt_node(n: &Node) -> bool
+    ensures { result ≡ so.is_dt n.now }
+{
+    match n {
+        Node::Any => true,
+        Node::Nominal(_) => true,
+        Node::Tuple(_) => true,
+        Node::Vararg(_, _) => true,
+        Node::Bottom => false,
+        Node::Union(_) => false,
+        Node::TypeOf(_) => false,
+    }
+}
+
+fn is_bottom_node(n: &Node) -> bool
+    ensures { result ≡ sf.is_bottom_node n.now }
+{
+    match n {
+        Node::Bottom => true,
+        Node::Any => false,
+        Node::Nominal(_) => false,
+        Node::Union(_) => false,
+        Node::Tuple(_) => false,
+        Node::Vararg(_, _) => false,
+        Node::TypeOf(_) => false,
+    }
+}
+
+fn tob_node(n: &Node) -> bool
+    ensures { result ≡ sf.tob_node n.now }
+{
+    match n {
+        Node::Nominal(d) => *d == TYPEOFBOTTOM,
+        Node::Any => false,
+        Node::Bottom => false,
+        Node::Union(_) => false,
+        Node::Tuple(_) => false,
+        Node::Vararg(_, _) => false,
+        Node::TypeOf(_) => false,
+    }
+}
+
+fn kind_node(n: &Node) -> bool
+    ensures { result ≡ sf.kind_node n.now }
+{
+    match n {
+        Node::Nominal(d) => is_kind(*d),
+        Node::Any => false,
+        Node::Bottom => false,
+        Node::Union(_) => false,
+        Node::Tuple(_) => false,
+        Node::Vararg(_, _) => false,
+        Node::TypeOf(_) => false,
+    }
+}
+
+fn nominal_of(n: &Node) -> Option<u32>
+    ensures { result ≡ sp.nominal_of n.now }
+{
+    match n {
+        Node::Nominal(d) => Some(*d),
+        Node::Any => None,
+        Node::Bottom => None,
+        Node::Union(_) => None,
+        Node::Tuple(_) => None,
+        Node::Vararg(_, _) => None,
+        Node::TypeOf(_) => None,
+    }
+}
+
+fn typeof_of(n: &Node) -> Option<u32>
+    ensures { result ≡ sp.typeof_of n.now }
+{
+    match n {
+        Node::TypeOf(t) => Some(*t),
+        Node::Any => None,
+        Node::Bottom => None,
+        Node::Nominal(_) => None,
+        Node::Union(_) => None,
+        Node::Tuple(_) => None,
+        Node::Vararg(_, _) => None,
+    }
+}
+
+/// A copy of a list of handles.
+fn copy(xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ xs.now }
+{
+    let mut out = Vec::new();
+    let mut j: usize = 0;
+    while j < xs.len() {
+        out.push(xs[j]);
+        j += 1;
+    }
+    out
+}
+
+fn fixed_of(n: &Node) -> Vec<u32>
+    ensures { result ≡ sp.fixed_of n.now }
+{
+    match n {
+        Node::Tuple(xs) => copy(xs),
+        Node::Vararg(xs, _) => copy(xs),
+        Node::Any => Vec::new(),
+        Node::Bottom => Vec::new(),
+        Node::Nominal(_) => Vec::new(),
+        Node::Union(_) => Vec::new(),
+        Node::TypeOf(_) => Vec::new(),
+    }
+}
+
+fn rest_of(n: &Node) -> Option<u32>
+    ensures { result ≡ sp.rest_of n.now }
+{
+    match n {
+        Node::Vararg(_, r) => Some(*r),
+        Node::Tuple(_) => None,
+        Node::Any => None,
+        Node::Bottom => None,
+        Node::Nominal(_) => None,
+        Node::Union(_) => None,
+        Node::TypeOf(_) => None,
+    }
+}
+
+// ---- Terms
+
+/// A type as a term (`sp.term`): a union's components, or the type itself.
+pub fn term(store: &[Node], h: u32) -> Vec<u32>
+    ensures { result ≡ sp.term store.now h }
+{
+    let i = h as usize;
+    if i < store.len() {
+        match &store[i] {
+            Node::Union(xs) => return copy(xs),
+            Node::Any => {}
+            Node::Bottom => {}
+            Node::Nominal(_) => {}
+            Node::Tuple(_) => {}
+            Node::Vararg(_, _) => {}
+            Node::TypeOf(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    out.push(h);
+    out
+}
+
+/// The index of a term that is one type, or the store's length (`sp.single`).
+fn single(store: &[Node], t: &[u32]) -> usize
+    ensures one { result < length store.now → sp.single store.now t.now ≡ get_elem? store.now result }
+    ensures not_one { (result < length store.now → ⊥) → sp.single store.now t.now ≡ none }
+{
+    if t.len() == 1 {
+        let i = t[0] as usize;
+        if i < store.len() {
+            return i;
+        }
+    }
+    store.len()
+}
+
+fn is_union(t: &[u32]) -> bool
+    ensures { result ≡ sp.is_union t.now }
+{
+    t.len() >= 2
+}
+
+fn arm_a(store: &[Node], t: &[u32]) -> Vec<u32>
+    ensures { result ≡ sp.arm_a store.now t.now }
+{
+    if t.len() == 0 {
+        return Vec::new();
+    }
+    term(store, t[0])
+}
+
+fn arm_b(t: &[u32]) -> Vec<u32>
+    ensures { result ≡ sp.arm_b t.now }
+{
+    if t.len() == 0 {
+        return Vec::new();
+    }
+    let (_, rest) = t.split_at(1);
+    copy(rest)
+}
+
+fn tuple_term(store: &[Node], t: &[u32]) -> bool
+    ensures { result ≡ sp.on_single sp.is_tuple_node store.now t.now }
+{
+    let i = single(store, t);
+    if i < store.len() { is_tuple_node(&store[i]) } else { false }
+}
+
+fn any_term(store: &[Node], t: &[u32]) -> bool
+    ensures { result ≡ sp.on_single sp.is_any_node store.now t.now }
+{
+    let i = single(store, t);
+    if i < store.len() { is_any_node(&store[i]) } else { false }
+}
+
+fn tob_term(store: &[Node], t: &[u32]) -> bool
+    ensures { result ≡ sp.on_single sf.tob_node store.now t.now }
+{
+    let i = single(store, t);
+    if i < store.len() { tob_node(&store[i]) } else { false }
+}
+
+fn kind_term(store: &[Node], t: &[u32]) -> bool
+    ensures { result ≡ sp.on_single sf.kind_node store.now t.now }
+{
+    let i = single(store, t);
+    if i < store.len() { kind_node(&store[i]) } else { false }
+}
+
+fn nominal_t(store: &[Node], t: &[u32]) -> Option<u32>
+    ensures { result ≡ sp.nominal_t store.now t.now }
+{
+    let i = single(store, t);
+    if i < store.len() { nominal_of(&store[i]) } else { None }
+}
+
+fn typeof_t(store: &[Node], t: &[u32]) -> Option<u32>
+    ensures { result ≡ sp.typeof_t store.now t.now }
+{
+    let i = single(store, t);
+    if i < store.len() { typeof_of(&store[i]) } else { None }
+}
+
+fn fixed_t(store: &[Node], t: &[u32]) -> Vec<u32>
+    ensures { result ≡ sp.fixed_t store.now t.now }
+{
+    let i = single(store, t);
+    if i < store.len() { fixed_of(&store[i]) } else { Vec::new() }
+}
+
+fn rest_t(store: &[Node], t: &[u32]) -> Option<u32>
+    ensures { result ≡ sp.rest_t store.now t.now }
+{
+    let i = single(store, t);
+    if i < store.len() { rest_of(&store[i]) } else { None }
+}
+
+fn is_some(r: Option<u32>) -> bool
+    ensures { result ≡ sp.is_some r }
+{
+    match r {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn bottom_h(store: &[Node], h: u32) -> bool
+    ensures { result ≡ sp.bottom_h store.now h }
+{
+    let i = h as usize;
+    if i < store.len() { is_bottom_node(&store[i]) } else { false }
+}
+
+// ---- `<:` on terms
+
+/// `a <: b` by the faster decision, which is `is_sub` in a well-formed store (`fast-is_sub`).
+fn sub(store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sa.is_sub store.now ds.now a b }
+{
+    is_subtype_fast(store, ds, a, b)
+}
+
+/// Some member of `us` has `a` under it, by the faster decision: then every atom of `a` is covered.
+fn under_member(store: &[Node], ds: &[Decl], a: u32, us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ true → sp.sub_one store.now ds.now a us.now ≡ true }
+{
+    let mut j: usize = 0;
+    while j < us.len() {
+        if sub(store, ds, a, us[j]) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Every atom of `a` is covered by one of `us` (`sp.sub_one`): a member first, then atom by atom.
+fn sub_one(store: &[Node], ds: &[Decl], a: u32, us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.sub_one store.now ds.now a us.now }
+{
+    if under_member(store, ds, a, us) {
+        return true;
+    }
+    let n = store.len();
+    let m = n as u128;
+    let deep = m * (m + 1) + 1;
+    let ps = atoms(n, bound(store), store, a);
+    let mut k: usize = 0;
+    while k < ps.len() {
+        if !cov_any(deep, store, ds, &ps[k], us) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Each of `ts`'s types is under the union of `us` (`sp.sub_terms`).
+fn sub_terms(store: &[Node], ds: &[Decl], ts: &[u32], us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.sub_terms store.now ds.now ts.now us.now }
+{
+    let mut j: usize = 0;
+    while j < ts.len() {
+        if !sub_one(store, ds, ts[j], us) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// `h <: Type` (`sp.under_type`).
+fn under_type(f: usize, store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ sp.under_type f store.now ds.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Bottom => true,
+        Node::TypeOf(_) => true,
+        Node::Nominal(d) => nominal_le(ds, *d, ANYTYPE),
+        Node::Union(xs) => {
+            let mut j: usize = 0;
+            while j < xs.len() {
+                if !under_type(f - 1, store, ds, xs[j]) {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        Node::Any => false,
+        Node::Tuple(_) => false,
+        Node::Vararg(_, _) => false,
+    }
+}
+
+fn all_under_type(store: &[Node], ds: &[Decl], us: &[u32]) -> bool
+    ensures { result ≡ so.all_by (sp.under_type (length store.now) store.now ds.now) us.now }
+{
+    let n = store.len();
+    let mut j: usize = 0;
+    while j < us.len() {
+        if !under_type(n, store, ds, us[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+// ---- The bottom-first rule
+
+/// A parameter that admits only `Union{}` (`sp.botparam`).
+fn botparam(f: usize, store: &[Node], h: u32) -> bool
+    ensures { result ≡ sp.botparam f store.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(d) => *d == TYPEOFBOTTOM,
+        Node::TypeOf(u) => bottom_h(store, *u),
+        Node::Union(xs) => {
+            let mut j: usize = 0;
+            while j < xs.len() {
+                if !botparam(f - 1, store, xs[j]) {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        Node::Any => false,
+        Node::Bottom => false,
+        Node::Tuple(_) => false,
+        Node::Vararg(_, _) => false,
+    }
+}
+
+fn botparams_of(store: &[Node], xs: &[u32]) -> Vec<bool>
+    ensures { result ≡ map (sp.botparam (length store.now) store.now) xs.now }
+{
+    let n = store.len();
+    let mut out = Vec::new();
+    let mut j: usize = 0;
+    while j < xs.len() {
+        out.push(botparam(n, store, xs[j]));
+        j += 1;
+    }
+    out
+}
+
+/// Each declared parameter's flag (`sp.botparams`).
+fn botparams(store: &[Node], t: &[u32]) -> Vec<bool>
+    ensures { result ≡ sp.botparams store.now t.now }
+{
+    let i = single(store, t);
+    if i >= store.len() {
+        return Vec::new();
+    }
+    match &store[i] {
+        Node::Tuple(xs) => botparams_of(store, xs),
+        Node::Vararg(xs, _) => {
+            let mut out = botparams_of(store, xs);
+            out.push(false);
+            out
+        }
+        Node::Any => Vec::new(),
+        Node::Bottom => Vec::new(),
+        Node::Nominal(_) => Vec::new(),
+        Node::Union(_) => Vec::new(),
+        Node::TypeOf(_) => Vec::new(),
+    }
+}
+
+/// The first position where exactly one side is such (`sp.bot_cmp`).
+fn bot_cmp(xs: &[bool], ys: &[bool]) -> Option<bool>
+    ensures { result ≡ sp.bot_cmp xs.now ys.now }
+{
+    let mut j: usize = 0;
+    while j < xs.len() || j < ys.len() {
+        let x = if j < xs.len() { xs[j] } else { false };
+        let y = if j < ys.len() { ys[j] } else { false };
+        if x && !y {
+            return Some(true);
+        }
+        if y && !x {
+            return Some(false);
+        }
+        j += 1;
+    }
+    None
+}
+
+// ---- Tuples
+
+fn plen(xs: &[u32], r: Option<u32>) -> u128
+    ensures { result ≡ sp.plen xs.now r }
+{
+    let n = xs.len() as u128;
+    if is_some(r) { n + 1 } else { n }
+}
+
+fn nth_elt(xs: &[u32], r: Option<u32>, i: u128) -> Option<u32>
+    ensures { result ≡ sp.nth_elt xs.now r i }
+{
+    if i < xs.len() as u128 {
+        return Some(xs[i as usize]);
+    }
+    r
+}
+
+fn tend(cf: &[u32], cr: Option<u32>, pf: &[u32], pr: Option<u32>, ahead: bool) -> bool
+    ensures { result ≡ sp.tend cf.now cr pf.now pr ahead }
+{
+    if is_some(cr) & is_some(pr) & (plen(pf, pr) < plen(cf, cr)) {
+        return true;
+    }
+    if is_some(cr) & !is_some(pr) & !ahead {
+        return false;
+    }
+    ahead
+}
+
+/// `tuple_morespecific`'s loop (`sp.tloop`), with specificity at `g` steps.
+fn tloop(g: u128, store: &[Node], ds: &[Decl], inv: bool, cf: &[u32], cr: Option<u32>, pf: &[u32], pr: Option<u32>) -> bool
+    requires wf { WellFormed store.now }
+    ensures {
+        result ≡ sp.tloop (λ i x y. sp.ms g store.now ds.now i x y) store.now ds.now inv cf.now cr pf.now pr
+          (suc (sp.plen cf.now cr + sp.plen pf.now pr)) 0 false
+    }
+{
+    let cl = plen(cf, cr);
+    let pl = plen(pf, pr);
+    let both = is_some(cr) & is_some(pr);
+    let mut k: u128 = cl + pl + 1;
+    let mut i: u128 = 0;
+    let mut ahead = false;
+    while k > 0 {
+        if both & (cl <= i) & (pl <= i) {
+            return tend(cf, cr, pf, pr, ahead);
+        }
+        match nth_elt(cf, cr, i) {
+            None => match nth_elt(pf, pr, i) {
+                None => return tend(cf, cr, pf, pr, ahead),
+                Some(_) => return true,
+            },
+            Some(ce) => match nth_elt(pf, pr, i) {
+                None => {
+                    if !is_some(cr) & !ahead {
+                        return false;
+                    }
+                    return tend(cf, cr, pf, pr, ahead);
+                }
+                Some(pe) => {
+                    let tc = term(store, ce);
+                    let tp = term(store, pe);
+                    if ms(g, store, ds, inv, &tp, &tc) {
+                        return false;
+                    }
+                    if both & (cl <= i + 1) & (pl <= i + 1) & ahead {
+                        return true;
+                    }
+                    if ms(g, store, ds, inv, &tc, &tp) {
+                        ahead = true;
+                    } else if !sub(store, ds, ce, pe) {
+                        return false;
+                    }
+                }
+            },
+        }
+        k -= 1;
+        i += 1;
+    }
+    tend(cf, cr, pf, pr, ahead)
+}
+
+fn tuple_ms(g: u128, store: &[Node], ds: &[Decl], inv: bool, cf: &[u32], cr: Option<u32>, pf: &[u32], pr: Option<u32>) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.tuple_ms (λ i x y. sp.ms g store.now ds.now i x y) store.now ds.now inv cf.now cr pf.now pr }
+{
+    if plen(pf, pr) == 0 {
+        return false;
+    }
+    if plen(cf, cr) == 0 {
+        return true;
+    }
+    tloop(g, store, ds, inv, cf, cr, pf, pr)
+}
+
+fn tuples(g: u128, store: &[Node], ds: &[Decl], inv: bool, ts: &[u32], us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.tuples (λ i x y. sp.ms g store.now ds.now i x y) store.now ds.now inv ts.now us.now }
+{
+    let bt = botparams(store, ts);
+    let bu = botparams(store, us);
+    match bot_cmp(&bt, &bu) {
+        Some(w) => w,
+        None => {
+            let cf = fixed_t(store, ts);
+            let pf = fixed_t(store, us);
+            tuple_ms(g, store, ds, inv, &cf, rest_t(store, ts), &pf, rest_t(store, us))
+        }
+    }
+}
+
+// ---- The rules after the tuples, `Any` and a union on the left
+
+fn datatypes(store: &[Node], ds: &[Decl], ts: &[u32], us: &[u32]) -> bool
+    ensures { result ≡ sp.datatypes store.now ds.now ts.now us.now }
+{
+    match nominal_t(store, ts) {
+        Some(d) => match nominal_t(store, us) {
+            Some(e) => ((d == TYPEOFBOTTOM) & (is_kind(e) | (e == ANYTYPE))) | (nominal_le(ds, d, e) & (d != e)),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn both_types(g: u128, store: &[Node], ds: &[Decl], ts: &[u32], us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.both_types (λ i x y. sp.ms g store.now ds.now i x y) store.now ds.now ts.now us.now }
+{
+    match typeof_t(store, ts) {
+        Some(x) => match typeof_t(store, us) {
+            Some(y) => {
+                if !sub(store, ds, x, y) {
+                    return false;
+                }
+                if !sub(store, ds, y, x) {
+                    return false;
+                }
+                let tx = term(store, x);
+                let ty = term(store, y);
+                ms(g, store, ds, true, &tx, &ty)
+            }
+            None => datatypes(store, ds, ts, us),
+        },
+        None => datatypes(store, ds, ts, us),
+    }
+}
+
+fn union_b(g: u128, store: &[Node], ds: &[Decl], inv: bool, ts: &[u32], us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.union_b (λ i x y. sp.ms g store.now ds.now i x y) store.now ds.now inv ts.now us.now }
+{
+    if !is_union(us) {
+        return both_types(g, store, ds, ts, us);
+    }
+    let ua = arm_a(store, us);
+    let ub = arm_b(us);
+    let hit = if ms(g, store, ds, inv, ts, &ua) { true } else { ms(g, store, ds, inv, ts, &ub) };
+    if !hit {
+        return false;
+    }
+    !ms(g, store, ds, inv, us, ts)
+}
+
+fn type_a(g: u128, store: &[Node], ds: &[Decl], inv: bool, ts: &[u32], us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.type_a (λ i x y. sp.ms g store.now ds.now i x y) store.now ds.now inv ts.now us.now }
+{
+    match typeof_t(store, ts) {
+        Some(x) => {
+            if inv {
+                return union_b(g, store, ds, inv, ts, us);
+            }
+            if tob_term(store, us) {
+                return false;
+            }
+            if bottom_h(store, x) {
+                if all_under_type(store, ds, us) {
+                    return true;
+                }
+                return union_b(g, store, ds, inv, ts, us);
+            }
+            if kind_term(store, us) {
+                return true;
+            }
+            union_b(g, store, ds, inv, ts, us)
+        }
+        None => union_b(g, store, ds, inv, ts, us),
+    }
+}
+
+fn union_a(g: u128, store: &[Node], ds: &[Decl], inv: bool, ts: &[u32], us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.union_a (λ i x y. sp.ms g store.now ds.now i x y) store.now ds.now inv ts.now us.now }
+{
+    if sub_terms(store, ds, us, ts) {
+        return false;
+    }
+    let ta = arm_a(store, ts);
+    let tb = arm_b(ts);
+    let hit = if ms(g, store, ds, inv, &ta, us) { true } else { ms(g, store, ds, inv, &tb, us) };
+    if !hit {
+        return false;
+    }
+    if !is_union(us) {
+        return true;
+    }
+    let ua = arm_a(store, us);
+    let ub = arm_b(us);
+    let back = if ms(g, store, ds, inv, &ua, ts) { true } else { ms(g, store, ds, inv, &ub, ts) };
+    !back
+}
+
+/// `type_morespecific_` in `f` steps (`sp.ms`).
+pub fn ms(f: u128, store: &[Node], ds: &[Decl], inv: bool, ts: &[u32], us: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.ms f store.now ds.now inv ts.now us.now }
+{
+    if f == 0 {
+        return false;
+    }
+    let g = f - 1;
+    if same_list(ts, us) {
+        return false;
+    }
+    if tuple_term(store, ts) & tuple_term(store, us) {
+        return tuples(g, store, ds, inv, ts, us);
+    }
+    if !inv & any_term(store, ts) {
+        return false;
+    }
+    if !inv & any_term(store, us) {
+        return true;
+    }
+    if is_union(ts) {
+        return union_a(g, store, ds, inv, ts, us);
+    }
+    type_a(g, store, ds, inv, ts, us)
+}
+
+// ---- `obviously_disjoint`
+
+fn od_elems(g: u128, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32]) -> bool
+    ensures { result ≡ sp.od_elems (λ x y. sp.od g store.now ds.now x y) store.now xs.now ys.now }
+{
+    let mut j: usize = 0;
+    while (j < xs.len()) & (j < ys.len()) {
+        if !bottom_h(store, xs[j]) & !bottom_h(store, ys[j]) {
+            let tx = term(store, xs[j]);
+            let ty = term(store, ys[j]);
+            if od(g, store, ds, &tx, &ty) {
+                return true;
+            }
+        }
+        j += 1;
+    }
+    false
+}
+
+fn od_dts(g: u128, store: &[Node], ds: &[Decl], m: &Node, n: &Node) -> bool
+    ensures { result ≡ sp.od_dts (λ x y. sp.od g store.now ds.now x y) store.now ds.now m.now n.now }
+{
+    match nominal_of(m) {
+        Some(d) => match nominal_of(n) {
+            Some(e) => (d != e) & !nominal_le(ds, d, e) & !nominal_le(ds, e, d),
+            None => true,
+        },
+        None => match nominal_of(n) {
+            Some(_) => true,
+            None => {
+                let xs = fixed_of(m);
+                let ys = fixed_of(n);
+                od_elems(g, store, ds, &xs, &ys)
+            }
+        },
+    }
+}
+
+fn od_nodes(g: u128, store: &[Node], ds: &[Decl], a: u32, b: u32, m: &Node, n: &Node) -> bool
+    ensures { result ≡ sp.od_nodes (λ x y. sp.od g store.now ds.now x y) store.now ds.now a b m.now n.now }
+{
+    if is_any_node(m) | is_any_node(n) {
+        return false;
+    }
+    if tob_node(m) {
+        return false;
+    }
+    if is_concrete(store, ds, a) & is_concrete(store, ds, b) {
+        return true;
+    }
+    if is_dt_node(m) & is_dt_node(n) {
+        return od_dts(g, store, ds, m, n);
+    }
+    is_bottom_node(m) | is_bottom_node(n)
+}
+
+fn od_pair(g: u128, store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
+    ensures { result ≡ sp.od_pair (λ x y. sp.od g store.now ds.now x y) store.now ds.now a b }
+{
+    if a == b {
+        return false;
+    }
+    let i = a as usize;
+    let j = b as usize;
+    if i >= store.len() {
+        return false;
+    }
+    if j >= store.len() {
+        return false;
+    }
+    od_nodes(g, store, ds, a, b, &store[i], &store[j])
+}
+
+fn od_row(g: u128, store: &[Node], ds: &[Decl], a: u32, us: &[u32]) -> bool
+    ensures { result ≡ so.all_by (λ b. sp.od_pair (λ x y. sp.od g store.now ds.now x y) store.now ds.now a b) us.now }
+{
+    let mut j: usize = 0;
+    while j < us.len() {
+        if !od_pair(g, store, ds, a, us[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Disjoint by a quick look, in `f` steps (`sp.od`).
+fn od(f: u128, store: &[Node], ds: &[Decl], ts: &[u32], us: &[u32]) -> bool
+    ensures { result ≡ sp.od f store.now ds.now ts.now us.now }
+{
+    if f == 0 {
+        return false;
+    }
+    let g = f - 1;
+    let mut j: usize = 0;
+    while j < ts.len() {
+        if !od_row(g, store, ds, ts[j], us) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+// ---- `jl_type_morespecific`
+
+/// Whether `a` is more specific than `b`, as Julia 1.14's `Base.morespecific` decides it
+/// (`sp.more_specific`).
+pub fn more_specific(store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ sp.more_specific store.now ds.now a b }
+{
+    let n = store.len() as u128;
+    let fuel = 4 * (n * (n + 1) + 1);
+    let ta = term(store, a);
+    let tb = term(store, b);
+    if od(fuel, store, ds, &ta, &tb) {
+        return false;
+    }
+    if sub(store, ds, b, a) {
+        return false;
+    }
+    if sub(store, ds, a, b) {
+        return true;
+    }
+    ms(fuel, store, ds, false, &ta, &tb)
+}
+
+#[cfg(test)]
+mod tests;
