@@ -16,6 +16,7 @@ use syntax::parser::same_head;
 use syntax::tree::Head;
 
 use crate::builtins;
+use crate::process::{self, Event, Stream};
 
 ghost { use Rattle.eval.specs.Eval as e };
 
@@ -31,16 +32,25 @@ impl Model for Binding {
     ghost Binding = { λ name value. record { name = name; value = value } };
 }
 
-/// The globals, in the order they were first set, and what the program has printed.
+/// The globals, in the order they were first set, and the events so far: writes to stdout (#367).
 #[derive(Drop)]
 pub struct State {
     pub globals: Vec<Binding>,
-    pub out: Vec<u8>,
+    pub trace: Vec<Event>,
 }
 
 impl Model for State {
     ghost Value = { e.State };
-    ghost State = { λ globals out. record { globals = globals; out = out } };
+    ghost State = { λ globals trace. record { globals = globals; trace = trace } };
+}
+
+/// What a builtin printed, as a write to stdout; nothing printed is no event (`e.emit`).
+fn emit(st: &mut State, bytes: Vec<u8>)
+    ensures { st.new ≡ e.emit st.old bytes }
+{
+    if bytes.len() > 0 {
+        st.trace.push(Event::Write(Stream::Stdout, bytes));
+    }
 }
 
 /// A call's argument values, or the first exception (`e.Got`).
@@ -305,7 +315,12 @@ fn call(f: u64, x: &Expr, st: &mut State) -> Outcome
                 return kwcall(f, n, x, st);
             }
             match values(f, x, st) {
-                Got::Values(vs) => builtins::call(&n, &vs, &mut st.out),
+                Got::Values(vs) => {
+                    let mut out: Vec<u8> = Vec::new();
+                    let o = builtins::call(&n, &vs, &mut out);
+                    emit(st, out);
+                    o
+                }
                 Got::Threw(err) => Outcome::Thrown(err),
             }
         }
@@ -413,7 +428,10 @@ fn test(v: Value, op: &[u8], w: Value, st: &mut State) -> Chain
     let mut vs: Vec<Value> = Vec::new();
     vs.push(v);
     vs.push(w.clone());
-    compared(w, builtins::call(op, &vs, &mut st.out))
+    let mut out: Vec<u8> = Vec::new();
+    let o = builtins::call(op, &vs, &mut out);
+    emit(st, out);
+    compared(w, o)
 }
 
 /// Whether an expression is a literal or a name (`e.is_atom`).
@@ -624,8 +642,8 @@ pub fn run(fuel: u64, x: &Expr, out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ (e.run fuel x.now).0 }
     ensures printed { out.new ≡ out.old ++ (e.run fuel x.now).1 }
 {
-    let mut st = State { globals: Vec::new(), out: Vec::new() };
+    let mut st = State { globals: Vec::new(), trace: Vec::new() };
     let o = eval(fuel, x, &mut st);
-    print::append(out, &st.out);
+    process::stdout_of(&st.trace, out);
     o
 }

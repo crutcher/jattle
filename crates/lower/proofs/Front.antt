@@ -35,7 +35,7 @@ from Rattle.lexer.specs.Lex use same
 use Rattle.eval.specs.Eval as e
 from Rattle.eval.specs.Eval use Binding, State, lookup, bind, read_var, set_global
 from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, held, assigned, assignable, assign, set_globals,
-    printed, emit
+    printed, emit, wrote
 from Rattle.eval.specs.EvalIr use read_global, kw_error
 use Rattle.lower.specs.Reval as rv
 use Rattle.lower.specs.Scopes as sc
@@ -66,16 +66,10 @@ abbrev pub globals_of : List Binding → List Global
 globals_of [] = []
 globals_of (g ∷ gs) = record { name = Binding.name g; kind = assigned (Binding.value g) } ∷ globals_of gs
 
--- What a trace wrote to stdout, in order.
-abbrev pub out_of : List Event → List ℕ
-out_of [] = []
-out_of (write stdout bs ∷ es) = bs ++ out_of es
-out_of (other ∷ es) = out_of es
-
--- `eval`'s state and `reval`'s agree: the same globals, each assigned, and the same output.
+-- `eval`'s state and `reval`'s agree: the same globals, each assigned, and the same trace (#367, option B).
 abbrev pub Matches : State → rv.RState → Type 0
 Matches s rs = (Process.globals (rv.RState.process rs) ≡ globals_of (State.globals s))
-  × (out_of (Process.trace (rv.RState.process rs)) ≡ State.out s)
+  × (Process.trace (rv.RState.process rs) ≡ State.trace s)
 
 -- ---- Reading and writing globals
 
@@ -118,16 +112,10 @@ store-agrees n v s rs m =
 
 -- ---- Output
 
--- Output appended to a trace adds to what it wrote.
-pub out_of-append : (es fs : List Event) → out_of (es ++ fs) ≡ out_of es ++ out_of fs
-out_of-append [] fs = refl
-out_of-append (write stdout bs ∷ es) fs = grind (out_of-append es fs, append_assoc)
-out_of-append (other ∷ es) fs = grind (out_of-append es fs)
-
--- What a builtin prints, as the process records it, is what `eval` adds to its output.
-pub printed-agrees : (bs : List ℕ) (p : Process) → out_of (Process.trace (printed bs p)) ≡ out_of (Process.trace p) ++ bs
-printed-agrees [] p = grind (append-nil)
-printed-agrees (b ∷ bs) p = grind (out_of-append (Process.trace p) (write stdout (b ∷ bs) ∷ []), append-nil)
+-- What a builtin prints, as the process records it, is what `eval` adds to its trace.
+pub printed-agrees : (bs : List ℕ) (p : Process) → Process.trace (printed bs p) ≡ Process.trace p ++ wrote bs
+printed-agrees [] p = sym (append-nil (Process.trace p))
+printed-agrees (b ∷ bs) p = refl
 
 -- ---- Resolving M4's statements (layer 2)
 --
@@ -1879,9 +1867,9 @@ lower_stmt-m4 known e0 fl =
   let rf = resolve-flat known (desugar e0) fl in
   (ap lowered rf, ap (λ q. sc.State.warns q.1) rf)
 
--- A `State` against a process: its globals and output.
+-- A `State` against a process: its globals and trace.
 abbrev pub MatchesP : State → Process → Type 0
-MatchesP s q = (Process.globals q ≡ globals_of (State.globals s)) × (out_of (Process.trace q) ≡ State.out s)
+MatchesP s q = (Process.globals q ≡ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
 
 -- Code runs as `eval` ran: with enough fuel it finishes with `eval`'s outcome, in a process that
 -- matches `eval`'s state; but for `eval`'s own running out of nesting fuel, which claims nothing.
@@ -1914,7 +1902,7 @@ abbrev pub inner_fuel : ℕ
 inner_fuel = 1152921504606846975
 
 -- #336: an M4 statement, lowered and run by `eval_ir`, runs as the tree evaluator `eval` runs it,
--- from matched states: the same value or exception, and the same globals and output after. (The code's
+-- from matched states: the same value or exception, and the same globals and trace after. (The code's
 -- size bounds are `lower-refines`' premises.)
 pub m4-lowers : (n : ℕ) (e0 : Expr) (s : State) (p : Process) → M4 n e0 → 2 * n ≤ lw.fuel
     → Matches s (state0 [] p)
@@ -1958,11 +1946,11 @@ stepS-eq xs (thrown y) s1 = refl
 abbrev pub OneRuns : Expr → Process → Outcome → State → Type 0
 OneRuns x p (ok w) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ go_on w q) × MatchesP s1 q
 OneRuns x p (thrown y) s1 = (y ≡ stack_overflow)
-  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ stop (ran (thrown y)) q) × MatchesP s1 q)
+  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ stop (ran (thrown y)) q) × MatchesP (e.raised y s1) q)
 
--- Matched states, after a recorded uncaught exception.
-pub matches-uncaught : (s : State) (q : Process) (y : _) → MatchesP s q → MatchesP s (emit (uncaught y) q)
-matches-uncaught s q y m = (m.0, grind (m.1, out_of-append (Process.trace q) (uncaught y ∷ []), append-nil))
+-- Matched states, after an uncaught exception, recorded by both.
+pub matches-uncaught : (s : State) (q : Process) (y : _) → MatchesP s q → MatchesP (e.raised y s) (emit (uncaught y) q)
+matches-uncaught s q y m = (m.0, ap (λ t. t ++ (uncaught y ∷ [])) m.1)
 
 pub one-of : (x : Expr) (p : Process) (ci : CodeInfo) (o : Outcome) (s1 : State)
     → ((F : ℕ) → run_one F x p ≡ elim (eval_ir F ci (emit_all [] p)).0 [
@@ -1992,7 +1980,7 @@ stmt-runs x p s ok0 m =
 abbrev pub ProgRuns : List Expr → Value → Process → Outcome → State → Type 0
 ProgRuns xs v p (ok w) s1 = (K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (ok w), q)) × MatchesP s1 q
 ProgRuns xs v p (thrown y) s1 = (y ≡ stack_overflow)
-  ⊎ ((K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (thrown y), q)) × MatchesP s1 q)
+  ⊎ ((K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (thrown y), q)) × MatchesP (e.raised y s1) q)
 
 -- `run_stmts` after its first statement's step.
 abbrev pub afterOne : ℕ → List Expr → Step → Ended × Process
@@ -2151,11 +2139,12 @@ flat-eval (suc f) le v (x ∷ L) s en h =
 
 -- `eval`'s start: no globals, nothing printed.
 abbrev pub s0 : State
-s0 = record { globals = []; out = [] }
+s0 = record { globals = []; trace = [] }
 
 -- #336: an M4 program, as `julia FILE` runs it, lowered: `run_program`, with enough fuel for each
 -- statement, ends with the outcome of the tree evaluator's run of the file (`e.run`), in a process
--- whose globals and output match `eval`'s; but for `eval` running out of nesting fuel. Each top-level
+-- whose globals match `eval`'s and whose trace is `eval`'s, with the uncaught exception recorded at the
+-- end if there is one (`e.raised`); but for `eval` running out of nesting fuel. Each top-level
 -- statement must be M4 within `lower-refines`' bounds, and an inner `toplevel` not empty.
 pub program-lowers : (F : ℕ) (sp : a.Span) (args : List Expr) → F ≤ lw.fuel → EachE NestOk args → EachE StmtOk (flat args)
     → isov (e.eval F (a.apply (a.head Toplevel sp) args) s0).0 ≡ false
