@@ -12,6 +12,7 @@ checks that the binary, through the OS, writes what Julia does:
   0 only for `ok`.
 Programs in `run/known_differences.txt` are skipped, as the conformance test expects them to differ.
 """
+import os
 import pathlib
 import subprocess
 import sys
@@ -23,18 +24,26 @@ RUN = ROOT / "tests" / "conformance" / "run"
 SYNTAX = ROOT / "tests" / "conformance" / "syntax_errors"
 
 
-def run(source, work, given="FILE"):
-    """`jattle FILE` on a copy of `source` named FILE, with the path given as `given`: its stdout,
-    stderr and status."""
+def run(source, work, given="FILE", home=""):
+    """`jattle FILE` on a copy of `source` named FILE, with the path given as `given` and `HOME` as
+    `home`: its stdout, stderr and status. An empty `HOME` is no home directory, for Julia too."""
     (work / "FILE").write_bytes(source.read_bytes())
-    done = subprocess.run([str(BINARY), given], cwd=work, capture_output=True)
+    env = dict(os.environ, HOME=home)
+    done = subprocess.run([str(BINARY), given], cwd=work, capture_output=True, env=env)
     return done.stdout, done.stderr, done.returncode
 
 
-def named(expected, work):
+# The lines that name the file with the home directory as `~` (Julia's `contractuser`, #487).
+SHOWN = (b"   @ ", "└ @ ".encode())
+
+
+def named(expected, work, at_home=False):
     """An expectation, which writes the file as FILE, with the path jattle must name it by: its
-    absolute path, as Julia's `abspath` gives it (#487)."""
-    return expected.replace(b"FILE", str(work.resolve() / "FILE").encode())
+    absolute path, as Julia's `abspath` gives it (#487); and when `HOME` is the work directory, `~/FILE`
+    on the stack frame's and the warning's location lines."""
+    full = str(work.resolve() / "FILE").encode()
+    lines = expected.split(b"\n")
+    return b"\n".join(l.replace(b"FILE", b"~/FILE" if at_home and l.startswith(SHOWN) else full) for l in lines)
 
 
 def expected_run(out_file):
@@ -61,31 +70,36 @@ def main():
         work = pathlib.Path(tmp)
         (work / "sub").mkdir()
         for n, source in enumerate(sorted(SYNTAX.glob("*.jl"))):
-            # The first program also through a path that normalizes to FILE's (#487).
-            for given in ["FILE"] + (["./sub/..//FILE"] if n == 0 else []):
-                out, err, code = run(source, work, given)
+            # The first program also through a path that normalizes to FILE's, and with the work
+            # directory as `HOME` (#487).
+            ways = [("FILE", False)] + ([("./sub/..//FILE", False), ("FILE", True)] if n == 0 else [])
+            for given, at_home in ways:
+                out, err, code = run(source, work, given, str(work) if at_home else "")
                 checked += 1
-                if err != named(source.with_suffix(".err").read_bytes(), work) or code != 1:
-                    bad.append(f"{source.relative_to(ROOT)} (as {given}): stderr or status differs (status {code})")
+                if err != named(source.with_suffix(".err").read_bytes(), work, at_home) or code != 1:
+                    how = f"as {given}" + (", at home" if at_home else "")
+                    bad.append(f"{source.relative_to(ROOT)} ({how}): stderr or status differs (status {code})")
         for source in sorted(RUN.glob("*.jl")):
             rel = str(source.relative_to(ROOT))
             if rel in known or source.name in known:
                 continue
             status, warnings, output = expected_run(source.with_suffix(".out"))
-            out, err, code = run(source, work)
-            checked += 1
-            want_err_start = b"".join(named(w, work) + b"\n" for w in warnings)
-            if status != b"ok":
-                want_err_start += b"ERROR: LoadError: " + status + b"\n"
-            problems = []
-            if out != output:
-                problems.append("stdout")
-            if not err.startswith(want_err_start) or (status == b"ok" and err != want_err_start):
-                problems.append("stderr")
-            if (code == 0) != (status == b"ok"):
-                problems.append(f"status {code}")
-            if problems:
-                bad.append(f"{rel}: {', '.join(problems)} differ")
+            # A program with warnings also with the work directory as `HOME` (#487).
+            for at_home in [False] + ([True] if warnings else []):
+                out, err, code = run(source, work, "FILE", str(work) if at_home else "")
+                checked += 1
+                want_err_start = b"".join(named(w, work, at_home) + b"\n" for w in warnings)
+                if status != b"ok":
+                    want_err_start += b"ERROR: LoadError: " + status + b"\n"
+                problems = []
+                if out != output:
+                    problems.append("stdout")
+                if not err.startswith(want_err_start) or (status == b"ok" and err != want_err_start):
+                    problems.append("stderr")
+                if (code == 0) != (status == b"ok"):
+                    problems.append(f"status {code}")
+                if problems:
+                    bad.append(f"{rel}{' (at home)' if at_home else ''}: {', '.join(problems)} differ")
     for b in bad:
         print(f"error: {b}", file=sys.stderr)
     print(f"{checked} programs through the binary, {len(bad)} differ")
