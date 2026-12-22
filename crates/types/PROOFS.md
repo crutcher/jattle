@@ -23,3 +23,5 @@ What `types` claims, and how each claim stands (#369; the format is `tools/proof
 | `types.atoms` | `subtype::atoms` is `specs/Atoms.antt`'s `atoms` | proved: `atoms` | |
 | `types.is_subtype` | the Rattle `is_subtype` is `is_sub` (so sound for `<:` as set inclusion, and complete for a declared store) | proved: `is_subtype` | `types.is_sub-sound`, `types.is_sub-complete`, `types.cover`, `types.atoms` |
 | `types.is_subtype-julia` | `is_subtype` answers as Julia 1.14 does on nominal types, unions, tuples and `Vararg`s, except ADR 0001 cases 0004 and 0005 | checked: `decides_as_julia`, and `tuples_of_unions_are_sound` | `types.is_subtype` |
+| `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp` | proved: `union_cmp` | |
+| `types.union_cmp-julia` | `union_cmp` orders as Julia 1.14's `union_sort_cmp` | checked: `orders_as_julia` | `types.union_cmp` |

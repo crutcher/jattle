@@ -1,0 +1,189 @@
+-- The order Julia keeps a union's components in (#561; Julia 1.14's `src/jltypes.c`,
+-- `union_sort_cmp` and `datatype_name_cmp`). A comparison is 0 (less), 1 (equal) or 2 (greater).
+--
+-- Singletons come first, then other isbits datatypes, then the other datatypes, then `Type{…}`, then
+-- the rest. Datatypes tie-break by module, then name, then the number of parameters, then up to three
+-- parameters: equal handles go on, two datatypes compare recursively, and anything else gives up
+-- (equal). Every declaration is `Core`'s for now (the builtins are); modules come with declarations
+-- (#25).
+from Prim.Native.Nat use ℕ, suc, zero, ◌/◌, ◌%◌, ◌+◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Decl
+
+-- `strcmp` on bytes.
+abbrev pub str_cmp : List ℕ → List ℕ → ℕ
+str_cmp [] [] = 1
+str_cmp [] (b ∷ bs) = 0
+str_cmp (a ∷ as') [] = 2
+str_cmp (a ∷ as') (b ∷ bs) = cond (ltb a b) 0 (cond (ltb b a) 2 (str_cmp as' bs))
+
+abbrev pub num_cmp : ℕ → ℕ → ℕ
+num_cmp a b = cond (ltb a b) 0 (cond (ltb b a) 2 1)
+
+-- The first comparison that isn't equal.
+abbrev pub lex : ℕ → ℕ → ℕ
+lex x y = cond (eqb x 1) y x
+
+-- ---- What a node is
+
+-- `jl_is_datatype`: `Union{}`, a union and `Type{…}` aren't datatypes.
+abbrev pub is_dt : Node → Bool
+is_dt Any = true
+is_dt Bottom = false
+is_dt (Nominal d) = true
+is_dt (Union xs) = false
+is_dt (Tuple xs) = true
+is_dt (Vararg xs r) = true
+is_dt (TypeOf t) = false
+
+abbrev pub is_typeof : Node → Bool
+is_typeof (TypeOf t) = true
+is_typeof Any = false
+is_typeof Bottom = false
+is_typeof (Nominal d) = false
+is_typeof (Union xs) = false
+is_typeof (Tuple xs) = false
+is_typeof (Vararg xs r) = false
+
+-- A declaration's isbits flag (8), and a singleton: isbits with size 0.
+abbrev pub decl_isbits : List Decl → ℕ → Bool
+decl_isbits ds d = elim (get_elem? ds d) [ | some x ↦ eqb ((Decl.flags x / 8) % 2) 1 | none ↦ false ]
+
+abbrev pub decl_singleton : List Decl → ℕ → Bool
+decl_singleton ds d = elim (get_elem? ds d) [ | some x ↦ eqb ((Decl.flags x / 8) % 2) 1 && eqb (Decl.size x) 0 | none ↦ false ]
+
+abbrev pub all_by : (ℕ → Bool) → List ℕ → Bool
+all_by p [] = true
+all_by p (x ∷ xs) = p x && all_by p xs
+
+-- isbits and singleton, given them for the parts (`p`): a tuple is when all its elements are.
+abbrev pub isbits_node : (ℕ → Bool) → List Decl → Node → Bool
+isbits_node p ds (Nominal d) = decl_isbits ds d
+isbits_node p ds (Tuple xs) = all_by p xs
+isbits_node p ds Any = false
+isbits_node p ds Bottom = false
+isbits_node p ds (Union xs) = false
+isbits_node p ds (Vararg xs r) = false
+isbits_node p ds (TypeOf t) = false
+
+abbrev pub singleton_node : (ℕ → Bool) → List Decl → Node → Bool
+singleton_node p ds (Nominal d) = decl_singleton ds d
+singleton_node p ds (Tuple xs) = all_by p xs
+singleton_node p ds Any = false
+singleton_node p ds Bottom = false
+singleton_node p ds (Union xs) = false
+singleton_node p ds (Vararg xs r) = false
+singleton_node p ds (TypeOf t) = false
+
+abbrev pub isbits : ℕ → List Node → List Decl → ℕ → Bool
+isbits zero store ds h = false
+isbits (suc f) store ds h = elim (get_elem? store h) [ | some n ↦ isbits_node (λ k. isbits f store ds k) ds n | none ↦ false ]
+
+abbrev pub singleton : ℕ → List Node → List Decl → ℕ → Bool
+singleton zero store ds h = false
+singleton (suc f) store ds h = elim (get_elem? store h) [ | some n ↦ singleton_node (λ k. singleton f store ds k) ds n | none ↦ false ]
+
+-- ---- `datatype_name_cmp`
+
+-- A datatype's name: its declaration's, `Any`, or `Tuple`.
+abbrev pub dt_name : List Decl → Node → List ℕ
+dt_name ds (Nominal d) = elim (get_elem? ds d) [ | some x ↦ Decl.name x | none ↦ [] ]
+dt_name ds Any = 65 ∷ 110 ∷ 121 ∷ []
+dt_name ds (Tuple xs) = 84 ∷ 117 ∷ 112 ∷ 108 ∷ 101 ∷ []
+dt_name ds (Vararg xs r) = 84 ∷ 117 ∷ 112 ∷ 108 ∷ 101 ∷ []
+dt_name ds Bottom = []
+dt_name ds (Union xs) = []
+dt_name ds (TypeOf t) = []
+
+-- How many parameters a node has: a tuple's elements, and one more for a trailing `Vararg`.
+abbrev pub nparams : Node → ℕ
+nparams (Tuple xs) = length xs
+nparams (Vararg xs r) = suc (length xs)
+nparams Any = 0
+nparams Bottom = 0
+nparams (Nominal d) = 0
+nparams (Union xs) = 0
+nparams (TypeOf t) = 0
+
+-- Parameter `i`: an element's handle, or `none` (a trailing `Vararg`, or none at all).
+abbrev pub param : Node → ℕ → Option ℕ
+param (Tuple xs) i = get_elem? xs i
+param (Vararg xs r) i = get_elem? xs i
+param Any i = none
+param Bottom i = none
+param (Nominal d) i = none
+param (Union xs) i = none
+param (TypeOf t) i = none
+
+-- Two parameters, given the comparison of two datatypes' handles (`c`): equal handles go on, and
+-- anything but two element types gives up.
+abbrev pub param_cmp : (ℕ → ℕ → ℕ) → Option ℕ → Option ℕ → ℕ
+param_cmp c (some x) (some y) = cond (eqb x y) 1 (c x y)
+param_cmp c (some x) none = 1
+param_cmp c none (some y) = 1
+param_cmp c none none = 1
+
+-- Parameters `i` on, at most `k` of them, while `a` has them.
+abbrev pub params_cmp : (ℕ → ℕ → ℕ) → ℕ → ℕ → Node → Node → ℕ
+params_cmp c zero i a b = 1
+params_cmp c (suc k) i a b = cond (ltb i (nparams a)) (lex (param_cmp c (param a i) (param b i)) (params_cmp c k (suc i) a b)) 1
+
+-- `datatype_name_cmp` on two nodes: a non-datatype after a datatype; then module (all `Core`),
+-- name, the number of parameters, and the first three parameters.
+abbrev pub name_cmp_node : (ℕ → ℕ → ℕ) → List Decl → Node → Node → ℕ
+name_cmp_node c ds a b =
+    cond (not (is_dt a)) (cond (is_dt b) 2 1)
+      (cond (not (is_dt b)) 0
+        (lex (str_cmp (dt_name ds a) (dt_name ds b)) (lex (num_cmp (nparams a) (nparams b)) (params_cmp c 3 0 a b))))
+
+-- Two element handles: `datatype_name_cmp` when both are datatypes, else equal (Julia gives up).
+abbrev pub elem_cmp : ℕ → List Node → List Decl → ℕ → ℕ → ℕ
+elem_cmp zero store ds x y = 1
+elem_cmp (suc f) store ds x y = elim (get_elem? store x) [
+  | some a ↦ elim (get_elem? store y) [
+      | some b ↦ cond (is_dt a && is_dt b) (name_cmp_node (λ p q. elem_cmp f store ds p q) ds a b) 1
+      | none ↦ 1 ]
+  | none ↦ 1
+]
+
+-- ---- `union_sort_cmp`
+
+-- On two nodes, given whether each is a singleton (`sa`, `sb`) and isbits (`ba`, `bb`), and the
+-- names' comparison `name`.
+abbrev pub sort_cmp_node : Node → Node → Bool → Bool → Bool → Bool → ℕ → ℕ
+sort_cmp_node a b sa sb ba bb name =
+    cond (is_dt a)
+      (cond (not (is_dt b)) 0
+        (cond sa (cond sb name 0) (cond sb 2 (cond ba (cond bb name 0) (cond bb 2 name)))))
+      (cond (is_dt b) 2 (cond (is_typeof a) (cond (is_typeof b) name 0) (cond (is_typeof b) 2 1)))
+
+-- What `Type{T}` compares by: `T`.
+abbrev pub sort_key : List Node → Node → Option Node
+sort_key store (TypeOf t) = get_elem? store t
+sort_key store Any = some Any
+sort_key store Bottom = some Bottom
+sort_key store (Nominal d) = some (Nominal d)
+sort_key store (Union xs) = some (Union xs)
+sort_key store (Tuple xs) = some (Tuple xs)
+sort_key store (Vararg xs r) = some (Vararg xs r)
+
+-- `datatype_name_cmp` of the two nodes' keys.
+abbrev pub key_cmp : ℕ → List Node → List Decl → Node → Node → ℕ
+key_cmp f store ds a b = elim (sort_key store a) [
+  | some ka ↦ elim (sort_key store b) [ | some kb ↦ name_cmp_node (λ p q. elem_cmp f store ds p q) ds ka kb | none ↦ 1 ]
+  | none ↦ 1
+]
+
+-- Julia's order of two of a union's components, by handle.
+abbrev pub union_cmp : List Node → List Decl → ℕ → ℕ → ℕ
+union_cmp store ds x y = elim (get_elem? store x) [
+  | some a ↦ elim (get_elem? store y) [
+      | some b ↦ sort_cmp_node a b (singleton (length store) store ds x) (singleton (length store) store ds y)
+          (isbits (length store) store ds x) (isbits (length store) store ds y) (key_cmp (length store) store ds a b)
+      | none ↦ 1 ]
+  | none ↦ 1
+]
