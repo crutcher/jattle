@@ -11,4 +11,5 @@ What `ir` claims, and how each claim stands (#369; the format is `tools/proof_le
 | `ir.avoiding` | `avoiding` is `specs.avoiding`: the statements reachable from the entry without passing `j` | proved: `avoiding` | |
 | `ir.ssa_ok` | `ssa_ok` is `specs.ssa_ok`: an SSA use of an earlier statement that has a value and dominates the use | proved: `ssa_ok` | `ir.avoiding` |
 | `ir.avoiding-sound` | every mark of `specs.avoiding code j` is a statement that a path from the entry reaches without passing `j` (`Reach`) | proved: `avoiding-sound` | |
-| `ir.dominates-paths` | `specs.dominates` is dominance over paths: every path from the entry to `i` passes `j` | open: #364 | `ir.avoiding-sound` |
+| `ir.avoiding-complete` | every statement that a path reaches without passing `j` is marked by `specs.avoiding code j` | proved: `avoiding-complete` | |
+| `ir.dominates-paths` | `specs.dominates` is dominance over paths: for `1 ≤ i`, `dominates code j i` holds exactly when no path from the entry reaches `i` without passing `j` | proved: `no-path-dominates` | `ir.avoiding-sound`, `ir.avoiding-complete` |
