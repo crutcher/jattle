@@ -348,30 +348,56 @@ pub fn stderr_report(full: &[u8], shown: &[u8], src: &[u8], ending: &Ending, lin
             out.extend_from_slice(b"ERROR: jattle ran out of fuel");
             out.push(10);
         }
-        Ending::Ran(Outcome::Thrown(_)) => stopped_report(full, ending, line, out),
-        Ending::LoweringError(_) => stopped_report(full, ending, line, out),
+        Ending::Ran(Outcome::Thrown(_)) => stopped_report(full, shown, src, ending, line, out),
+        Ending::LoweringError(_) => stopped_report(full, shown, src, ending, line, out),
     }
 }
 
 /// A stopped run's report (`specs.stopped_report`): its first line, its body (#642), and where its
 /// statement starts.
-fn stopped_report(full: &[u8], e: &Ending, line: &Option<usize>, out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.stopped_report full.now e.now line.now }
+fn stopped_report(full: &[u8], shown: &[u8], src: &[u8], e: &Ending, line: &Option<usize>, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.stopped_report full.now shown.now src.now e.now line.now }
 {
     out.extend_from_slice(b"ERROR: LoadError: ");
     report(e, out);
     out.push(10);
-    report_body(e, out);
+    report_body(shown, src, e, out);
     starting_at(full, line, out);
 }
 
+/// An ambiguity's candidates (`specs.candidate_lines`, #642): each one's signature, then where it is
+/// defined.
+fn candidate_lines(path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.candidate_lines path.now src.now cs.now }
+{
+    for c in cs {
+        base::print::append(out, b"  ");
+        base::print::append(out, &c.0);
+        out.push(10);
+        base::print::append(out, b"    @ Main ");
+        base::print::append(out, path);
+        out.push(58);
+        base::print::push_decimal(out, lines::line_at(src, c.1) as u64);
+        out.push(10);
+    }
+}
+
 /// What Julia writes after an uncaught exception's first line, before the stack trace
-/// (`specs.report_body`, #642): its suggestion, or that the function exists.
-fn report_body(ending: &Ending, out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.report_body ending.now }
+/// (`specs.report_body`, #642): an ambiguity's candidates and fix, a suggestion, or that the function
+/// exists.
+fn report_body(path: &[u8], src: &[u8], ending: &Ending, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.report_body path.now src.now ending.now }
 {
     if let Ending::Ran(Outcome::Thrown(e)) = ending {
         match e {
+            Exception::MethodAmbiguity(_, _, p) => {
+                out.push(10);
+                base::print::append(out, b"Candidates:");
+                out.push(10);
+                candidate_lines(path, src, &p.0, out);
+                base::print::append(out, &p.1);
+                out.push(10);
+            }
             Exception::UndefVarError(_, VarScope::Main) => {
                 out.extend_from_slice(b"Suggestion: check for spelling errors or missing imports.");
                 out.push(10);
@@ -524,7 +550,7 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
             out.push(b')');
         }
         // An ambiguity's first line (#642): its candidates and the fix follow it in Julia's report.
-        Exception::MethodAmbiguity(n, vs) => {
+        Exception::MethodAmbiguity(n, vs, _) => {
             out.extend_from_slice(b"MethodError: ");
             function_name(n, out);
             out.push(b'(');

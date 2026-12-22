@@ -1,0 +1,272 @@
+//! An ambiguous call's report (#642, `specs/Ambiguity.antt`): the candidates, each its signature with
+//! its parameters' names and where it is defined, and the fix Julia suggests. Each function is its
+//! spec's.
+
+use base::print::append;
+use dispatch::{beats, Entry};
+use ir::CodeInfo;
+use types::meet::intersect;
+use types::show::show_type;
+use types::specific::more_specific;
+use types::{well_formed, Decl, Node};
+
+ghost { use Rattle.eval.specs.Ambiguity as am };
+ghost { from Rattle.types.specs.Sets use WellFormed };
+ghost { from native.List use length, get_elem?, take, drop };
+ghost { from Prim.Native.Nat use ◌^◌ };
+
+/// Entry `i` is beaten by another of the applicable ones (`am.beaten`).
+fn beaten(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize) -> bool
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ am.beaten store.now ds.now table.now app.now i }
+{
+    for &j in app {
+        if (j != i) & (j < table.len()) & (i < table.len()) {
+            if beats(store, ds, &table[j], &table[i]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The candidates among `is`, the latest first (`am.unbeaten`).
+fn unbeaten(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], is: &[usize]) -> Vec<usize>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ am.unbeaten store.now ds.now table.now app.now is.now }
+{
+    match is.split_first() {
+        None => Vec::new(),
+        Some((i, rest)) => {
+            let mut out = unbeaten(store, ds, table, app, rest);
+            if !beaten(store, ds, table, app, *i) {
+                out.push(*i);
+            }
+            out
+        }
+    }
+}
+
+/// A signature's argument types (`am.tuple_args`).
+fn tuple_args(store: &[Node], s: u32) -> Vec<u32>
+    ensures { result ≡ am.tuple_args (get_elem? store.now s) }
+{
+    let i = s as usize;
+    if i >= store.len() {
+        return Vec::new();
+    }
+    match &store[i] {
+        Node::Tuple(xs) => match xs.split_first() {
+            Some((_, ts)) => ts.to_vec(),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the type at `t` is `Any` (`am.is_any`).
+fn is_any(store: &[Node], t: u32) -> bool
+    ensures { result ≡ am.is_any (get_elem? store.now t) }
+{
+    let i = t as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Any => true,
+        _ => false,
+    }
+}
+
+/// A parameter, appended (`am.param_text`): its name, and `::T` unless `T` is `Any`.
+fn param_text(store: &[Node], ds: &[Decl], x: &[u8], t: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ am.param_text store.now ds.now x.now t }
+{
+    out.extend_from_slice(x);
+    if !is_any(store, t) {
+        out.extend_from_slice(b"::");
+        show_type(store, ds, t, out);
+    }
+}
+
+/// The parameters, appended (`am.params_text`).
+fn params_text(store: &[Node], ds: &[Decl], xs: &[Vec<u8>], ts: &[u32], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ am.params_text store.now ds.now xs.now ts.now }
+{
+    match xs.split_first() {
+        None => {}
+        Some((x, xr)) => match ts.split_first() {
+            None => {}
+            Some((t, tr)) => {
+                param_text(store, ds, x, *t, out);
+                if xr.len() > 0 {
+                    out.extend_from_slice(b", ");
+                    params_text(store, ds, xr, tr, out);
+                }
+            }
+        },
+    }
+}
+
+/// A call's argument types, appended (`am.call_text`).
+fn call_text(store: &[Node], ds: &[Decl], ts: &[u32], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ am.call_text store.now ds.now ts.now }
+{
+    match ts.split_first() {
+        None => {}
+        Some((t, tr)) => {
+            out.extend_from_slice(b"::");
+            show_type(store, ds, *t, out);
+            if tr.len() > 0 {
+                out.extend_from_slice(b", ");
+                call_text(store, ds, tr, out);
+            }
+        }
+    }
+}
+
+/// A body's parameters' names (`am.param_names`): its slots after `#self#`, as many as its arguments.
+fn param_names(ci: &CodeInfo) -> &[Vec<u8>]
+    ensures { result.now ≡ am.param_names ci.now }
+{
+    let n = if ci.nargs < ci.slotnames.len() { ci.nargs } else { ci.slotnames.len() };
+    let (front, _) = ci.slotnames.split_at(n);
+    match front.split_first() {
+        Some((_, rest)) => rest,
+        None => front,
+    }
+}
+
+/// A candidate's text and where it is defined (`am.candidate`).
+fn candidate(store: &[Node], ds: &[Decl], table: &[Entry], bodies: &[CodeInfo], f: &[u8], i: usize) -> (Vec<u8>, usize)
+    ensures { result ≡ am.candidate store.now ds.now table.now bodies.now f.now i }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(f);
+    out.push(b'(');
+    if i < table.len() {
+        let e = &table[i];
+        let b = e.method as usize;
+        if b < bodies.len() {
+            let ci = &bodies[b];
+            let names = param_names(ci);
+            let ts = tuple_args(store, e.sig);
+            params_text(store, ds, names, &ts, &mut out);
+            out.push(b')');
+            let site = match ci.site {
+                Some(s) => s,
+                None => 0,
+            };
+            return (out, site);
+        }
+    }
+    out.push(b')');
+    (out, 0)
+}
+
+/// The candidates' texts and sites, in order (`am.candidates`).
+fn candidates(store: &[Node], ds: &[Decl], table: &[Entry], bodies: &[CodeInfo], f: &[u8], cs: &[usize]) -> Vec<(Vec<u8>, usize)>
+    ensures { result ≡ am.candidates store.now ds.now table.now bodies.now f.now cs.now }
+{
+    let mut out: Vec<(Vec<u8>, usize)> = Vec::new();
+    for &i in cs {
+        out.push(candidate(store, ds, table, bodies, f, i));
+    }
+    out
+}
+
+/// The candidates' signatures (`am.sigs_of`).
+fn sigs_of(table: &[Entry], cs: &[usize]) -> Vec<u32>
+    ensures { result ≡ am.sigs_of table.now cs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &i in cs {
+        if i < table.len() {
+            out.push(table[i].sig);
+        }
+    }
+    out
+}
+
+/// The intersection of `acc` and the signatures, interned in turn (`am.meet_all`).
+fn meet_all(store: &mut Vec<Node>, ds: &[Decl], acc: u32, hs: &[u32]) -> Option<u32>
+    ensures { (store.new, result) ≡ am.meet_all store.old ds.now acc hs.now }
+{
+    let mut k = acc;
+    for &h in hs {
+        match intersect(store, ds, k, h) {
+            Some(j) => {
+                if j >= 4294967296 {
+                    return None;
+                }
+                k = j as u32;
+            }
+            None => return None,
+        }
+    }
+    Some(k)
+}
+
+/// What follows the candidates (`am.fix_tail`): the fix, Julia's advice, or nothing.
+fn fix_tail(store: &[Node], ds: &[Decl], f: &[u8], sigs: &[u32], k: u32) -> Vec<u8>
+    ensures { result ≡ am.fix_tail store.now ds.now f.now sigs.now k }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if (store.len() > 4294967296) | !well_formed(store) {
+        return out;
+    }
+    let i = k as usize;
+    if i >= store.len() {
+        return out;
+    }
+    if let Node::Tuple(_) = &store[i] {
+        let mut all = true;
+        for &s in sigs {
+            if !more_specific(store, ds, k, s) {
+                all = false;
+            }
+        }
+        if all {
+            out.push(10);
+            append(&mut out, b"Possible fix, define");
+            out.push(10);
+            append(&mut out, b"  ");
+            append(&mut out, f);
+            out.push(b'(');
+            let ts = tuple_args(store, k);
+            call_text(store, ds, &ts, &mut out);
+            out.push(b')');
+            out.push(10);
+        } else {
+            append(&mut out, b"To resolve the ambiguity, try making one of the methods more specific, or adding a new method more specific than any of the existing applicable methods.");
+            out.push(10);
+        }
+    }
+    out
+}
+
+/// An ambiguous call's report (`am.ambiguity`): the candidates, and what follows them; the store keeps
+/// the intersection interned.
+pub fn ambiguity(store: &mut Vec<Node>, ds: &[Decl], table: &[Entry], bodies: &[CodeInfo], f: &[u8], app: &[usize]) -> (Vec<(Vec<u8>, usize)>, Vec<u8>)
+    requires addressable { length store.old ≤ 2 ^ 32 }
+    requires wf { WellFormed store.old }
+    ensures {
+        (store.new, result.0, result.1) ≡ am.ambiguity store.old ds.now table.now bodies.now f.now app.now
+    }
+{
+    let cs = unbeaten(store, ds, table, app, app);
+    let sigs = sigs_of(table, &cs);
+    let found = candidates(store, ds, table, bodies, f, &cs);
+    match sigs.split_first() {
+        None => (found, Vec::new()),
+        Some((h, hs)) => match meet_all(store, ds, *h, hs) {
+            Some(k) => {
+                let tail = fix_tail(store, ds, f, &sigs, k);
+                (found, tail)
+            }
+            None => (found, Vec::new()),
+        },
+    }
+}
