@@ -31,7 +31,7 @@ nodes are normal, type identity (`===`) is handle equality.
     the equality of members (`teq-members`): `Type{u}` holds the objects of the types with `u`'s
     values. Covering is stable in its fuel (`lemmas/Fuel.antt`), so `deep store` steps
     decide as covering with `teq` given does.
-- **Next:** `TypeofBottom <: Type{Union{}}` (#597); the flags (#563).
+- **Next:** `TypeofBottom <: Type{Union{}}` (#597); the layout facts (#563).
 
 **Use it when** a type has to be named, compared for identity, or stored.
 **Not for** values: those are `base`'s.
@@ -49,6 +49,7 @@ nodes are normal, type identity (`===`) is handle equality.
 | `subtype::Atom`, `subtype::cover(f, store, decls, p, h)` | The decision's atoms in code (#560): `Nom`, `Any`, `Tup`, `Var` (a `Vararg`'s long piece), modelled as `specs/Atoms.antt`'s through `to_atoms`, with a proved `Clone`; and `cover`, whether type `h` covers atom `p` in at most `f` steps (`sa.cover`), with `cov_any`, `cov_each`, `cov_all` and `cov_each_then` (`proofs/Subtype.antt`). |
 | `normal::union_of(store, decls, hs)` | `Union{hs…}` in normal form (#561, `specs/Normal.antt`; Julia 1.14's `jl_type_union`): flattened, each component `<:` another still there dropped (by `is_subtype`), sorted (`union_cmp`, a stable insertion sort scanning from the right), `Tuple{}, Tuple{T}, …, Tuple{T,…,Vararg{T}}` merged (`merge_vararg_unions`, stopping at anything else), then `Union{}`, the one component, or an interned `Union` node. `None` only if a component's handle doesn't fit 32 bits. |
 | `kinds::kinds(store, h)` | The kinds of `Type{T}`'s members (#562, `specs/Kinds.antt`; Julia 1.14's `typeeq_kind_mask`): `[TypeofBottom]` for `Union{}`, else `UnionAll` with `DataType`, `Union`, `TypeEq` and `TypeofBottom` as the type's shape gives them (`splittable`, `bottomable`, `stable`, `tuplish`), in Julia's order. |
+| `flags::is_concrete(store, decls, h)`, `flags::is_dispatch_tuple(store, decls, h)`, `flags::is_kind(d)` | Julia 1.14's `isconcretetype` and `isdispatchtuple` (#563, `specs/Flags.antt`): a declaration that isn't abstract (the kinds included), or a tuple of concrete types; a tuple whose elements are each concrete and not a kind, `TypeofBottom`, or `Type{Union{}}`. `isbitstype` is `order::isbits`. Sound for the relation (`lemmas/Flags.antt`): such a type has values, all of one tag. Tests: `flags/tests.rt`. |
 | `normal::tuple_of(store, xs, va)` | `Tuple{xs…}`, or with a trailing `Vararg{r}` (#561, Julia's `jl_apply_tuple_type`): `None` where Julia errors ("Tuple field type cannot be Union{}"); a `Vararg{Union{}}` is dropped. |
 | `driver/` | `types_driver_unproved`, for `tools/difftest.py types` (#561): small programs of unions, tuples and `Vararg`s over builtins, built with `union_of` and `tuple_of`, printed with `show_type`, against Julia's `Union{…}`, `Tuple{…}` and `repr`. |
 | `show::show_type(store, decls, h, out)` | A type as Julia 1.14 prints it (`repr`, #561, `specs/Show.antt`): `Union{…}`, `Tuple{…}`, `NTuple{n, T}` for more than three equal elements, `Tuple{…, Vararg{T, k}}` for a long equal tail, `Vararg` for `Vararg{Any}`, `Tuple` for `Tuple{Vararg{Any}}`, `Type{T}`, and `Core.`-qualified names (flag 16). |
@@ -73,6 +74,7 @@ nodes are normal, type identity (`===`) is handle equality.
 | [`Lemmas/Stable`](lemmas/Stable.antt) | Membership in a well-formed store is stable (#561): `member-ext` (with more fuel than the handle, and in a store that agrees with it below its length, as interning grows it), `mem-ext`, `node-cong` (a node's rule reads its parts' membership only), `Prefix`, `prefix-append`. |
 | [`Lemmas/Normal`](lemmas/Normal.antt) | A union's normal form keeps its members (#561): `flatten-mem`, `subsume-mem` (for any relation sound for membership, as `is_sub` is: `is_sub-for`), `isort-mem`, and `sorted-mem`, the three together. |
 | [`Lemmas/Merge`](lemmas/Merge.antt) | The `Vararg` merge and the union node keep the members (#561): `intern-at`, `intern-prefix`; `somes-set`, `somes-at`; `tuple-rep-mem`, `vararg-rep-mem` (a tuple of `k` `r`s, and of at least `a`); `scan-facts` (what the merge scan takes: tuples of `r`s of a length from the final `m` up to the first); `merged-facts`, `merge-facts`; `assemble-facts`; and **`union_of-members`**: a valid value is in `union_of`'s union if and only if it is in one of the arguments. |
+| [`Lemmas/Flags`](lemmas/Flags.antt) | The flags' contracts (#563): `sametag`, `Tagged` (a valid value, and any two values of one tag); `SupAbstract` (declared supertypes are abstract) and `nominal-leaf`; `isconcretetype-sound`, `isdispatchtuple-sound` (given `TypeofBottom` concrete and the equality reflexive). |
 | [`Lemmas/Store`](lemmas/Store.antt) | The steps of `same_list` and `find_from`; `same_list-eq`, `same_node-eq` and their `refl`s; `find_from-none`; `at-snoc` and `distinct-snoc`. Other crates import them as `Rattle.types.specs.Lemmas.Store`. |
 
 ## How it is checked
