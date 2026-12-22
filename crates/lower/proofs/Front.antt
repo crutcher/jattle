@@ -23,8 +23,9 @@ from Rattle.ir.specs use CodeInfo
 from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
 from Rattle.lower.specs.Desugar use desugar, has_def
 from Rattle.lower.specs.Run use lower_stmt, stmt_warns, run_one, run_stmts, logs_of, names, Ended, ran, ran_out, Step, go_on, stop,
-    stmt_bodies, base_of, bodies_code, run_code, ended_of, after_lower
+    stmt_bodies, base_of, bodies_code, run_code, ended_of, after_lower, next_bodies
 from Rattle.eval.specs.Process use emit_all, uncaught, with_bodies
+from Rattle.eval.specs.EvalIr use prog_bodies
 from Rattle.lower.crate.proofs.EvalFuel use isov, eval-mono, Mono
 from Rattle.lower.specs.Run use flat, top_head, run_program
 use Rattle.eval.specs.Process as pr
@@ -1900,9 +1901,10 @@ lower_stmt-m4 known k e0 fl =
 abbrev pub MatchesGT : State → Process → Type 0
 MatchesGT s q = (Process.globals q ≡ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
 
--- The same, in a run of statements: the process holds no method bodies, as M4's statements define none.
+-- The same, in a run of statements: the program has defined nothing (no bodies), as M4's statements
+-- define nothing.
 abbrev pub MatchesP : State → Process → Type 0
-MatchesP s q = MatchesGT s q × (Process.bodies q ≡ [])
+MatchesP s q = MatchesGT s q × (Process.bodies q ≡ none)
 
 -- Code runs as `eval` ran: with enough fuel it finishes with `eval`'s outcome, in a process that
 -- matches `eval`'s state; but for `eval`'s own running out of nesting fuel, which claims nothing.
@@ -1986,29 +1988,32 @@ pub matches-uncaught : (s : State) (q : Process) (y : _) → MatchesP s q → Ma
 matches-uncaught s q y m = ((m.0.0, ap (λ t. t ++ (uncaught y ∷ [])) m.0.1), m.1)
 
 pub one-of : (x : Expr) (p : Process) (ci : CodeInfo) (o : Outcome) (s1 : State)
-    → ((F : ℕ) → run_one F x p ≡ ended_of (run_code F ci [] (emit_all [] p)))
+    → ((F : ℕ) → run_one F x p ≡ ended_of (run_code F ci none (emit_all [] p)))
     → RunsAs ci (emit_all [] p) o s1 → OneRuns x p o s1
-one-of x p ci (ok w) s1 ro ra = (ra.0, with_bodies [] ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), (ra.3, refl))
+one-of x p ci (ok w) s1 ro ra = (ra.0, with_bodies none ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), (ra.3, refl))
 one-of x p ci (thrown y) s1 ro (inl ov) = inl ov
 one-of x p ci (thrown y) s1 ro (inr ra) =
-  inr (ra.0, emit (uncaught y) (with_bodies [] ra.1), λ f. grind (ro (ra.0 + f), ra.2 f), matches-uncaught s1 (with_bodies [] ra.1) y (ra.3, refl))
+  inr (ra.0, emit (uncaught y) (with_bodies none ra.1), λ f. grind (ro (ra.0 + f), ra.2 f), matches-uncaught s1 (with_bodies none ra.1) y (ra.3, refl))
 
 -- One M4 statement, through `run_one`: as `eval` runs it.
 pub stmt-runs : (x : Expr) (p : Process) (s : State) → StmtOk x → MatchesP s p
     → OneRuns x p (e.eval inner_fuel x s).0 (e.eval inner_fuel x s).1
 stmt-runs x p s ok0 m =
   let fl = dsg-flat ok0.0 lw.fuel x ok0.2 ok0.1 in
-  let ls = lower_stmt-m4 (names (Process.globals p)) (length (Process.bodies p)) x fl in
+  let K = length (prog_bodies (Process.bodies p)) in
+  let ls = lower_stmt-m4 (names (Process.globals p)) K x fl in
+  let nd : has_def (desugar x) ≡ false = flat-no-def (desugar x) fl in
   let ci = renumber (lw.lower [] (r_block [] (glob (desugar x)))) in
   let m2 : Matches s (state0 [] (emit_all [] p)) = (m.0.0, grind (m.0.1, append-nil)) in
   let ra = m4-lowers ok0.0 x s (emit_all [] p) ok0.1 ok0.2 m2 ok0.3 ok0.4 ok0.5 in
-  let bs : Process.bodies p ++ stmt_bodies (names (Process.globals p)) (length (Process.bodies p)) x ≡ [] =
-    ap (λ l. l ++ stmt_bodies (names (Process.globals p)) (length (Process.bodies p)) x) m.1 ∙ ls.2 in
-  let ro : (F : ℕ) → run_one F x p ≡ ended_of (run_code F ci [] (emit_all [] p)) = λ F.
+  let bs : next_bodies (Process.bodies p) (has_def (desugar x)) (stmt_bodies (names (Process.globals p)) K x) ≡ none =
+    ap (λ b. next_bodies b (has_def (desugar x)) (stmt_bodies (names (Process.globals p)) K x)) m.1
+      ∙ ap (λ d. next_bodies none d (stmt_bodies (names (Process.globals p)) K x)) nd in
+  let ro : (F : ℕ) → run_one F x p ≡ ended_of (run_code F ci none (emit_all [] p)) = λ F.
     let l1 : run_one F x p ≡ after_lower F x p (Ok ci) = ap (after_lower F x p) ls.0 in
     let w0 : emit_all (logs_of (stmt_warns (names (Process.globals p)) x)) p ≡ emit_all [] p = ap (λ w. emit_all (logs_of w) p) ls.1 in
     l1 ∙ ap (λ b. ended_of (run_code F ci b (emit_all (logs_of (stmt_warns (names (Process.globals p)) x)) p))) bs
-      ∙ ap (λ q. ended_of (run_code F ci [] q)) w0 in
+      ∙ ap (λ q. ended_of (run_code F ci none q)) w0 in
   one-of x p ci (e.eval inner_fuel x s).0 (e.eval inner_fuel x s).1 ro ra
 
 -- Statements run in turn: with enough fuel each, they end with `evalS`'s outcome, in a matched process;
