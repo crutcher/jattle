@@ -81,8 +81,16 @@ for a choice on the right side, so a right choice may depend on all the left one
 
 Reflexivity holds. Abstract types are open: `Union{Integer,AbstractFloat}` isn't `Real`.
 
-Whether jattle's relation is set inclusion (sound and complete, and each of these an ADR case) or
-copies (2) and (3) is the decision on #541.
+**Decided on #541 (2026-12-21): set inclusion.** None of the three is documented upstream as
+expected behaviour:
+- (1) is an open bug, [JuliaLang/julia#63478](https://github.com/JuliaLang/julia/issues/63478);
+- (2) is a `feature` request ([#54746](https://github.com/JuliaLang/julia/issues/54746),
+  [#64640](https://github.com/JuliaLang/julia/issues/64640));
+- (3) is unreported, a consequence of where [#62263](https://github.com/JuliaLang/julia/pull/62263) put
+  the kind cover.
+
+So jattle's relation is proved sound and complete for set inclusion, and each difference from Julia
+is an ADR 0001 case, written when the relation lands.
 
 ## Equality and identity
 
@@ -123,8 +131,7 @@ From `jl_precompute_memoized_dt`:
   from the start.
 - **Normalization,** as `jl_type_union` does it. Dropping subsumed components needs `is_subtype`,
   so the store's union constructor comes after the relation.
-- **The relation,** declarative in AnTT. Under option A of #541 it is set inclusion, and the decision
-  procedure is:
+- **The relation,** declarative in AnTT: set inclusion (#541). The decision procedure is:
   - normalize;
   - split the left side into prime atoms: unions distributed through tuples, `Type{T}` by kind, a
     trailing `Vararg` by length up to the right side's longest fixed prefix;
