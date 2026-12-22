@@ -317,6 +317,8 @@ M7's model:
   (above).
 - **The IR gets statements for `define_method` and `latestworld`,** one for one with 1.14's
   output, not a model of `svec` and `CodeInfo` values.
+  A method's body sits in a table of bodies beside the code, and `DefineMethod` names it by
+  index, so `Stmt` and `CodeInfo` aren't mutually recursive (#654).
 - **A call** reads its callee as a value, builds the lookup type and dispatches in its world. It
   runs a host operation, or the method's `CodeInfo` in a new frame, with fuel and a depth limit that
   gives `StackOverflowError`.
