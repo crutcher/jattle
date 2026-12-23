@@ -168,6 +168,28 @@ in SPEC says which of these Verne claims. Three decisions are about to be taken 
     binary, not of 1.14.
   - `Symbol`s, `String`s, numbers and tuples of them hash by content: the same across processes, command
     lines, and rc1 against the nightly; different on 1.12.6.
+  - **The recipe reproduces every hash** (*follow-up*, `reviews/08/typehash_model.py`). A Python model
+    of the C recipe, given only each module's `build_id.lo`, computes rc1's `objectid` and `hash` of 29
+    types (Core, Base, a Base submodule, `Main` and a `module`), 10 instances and 4 modules, and the order
+    of 4 type- and struct-keyed `Dict`s: 89 of 89 values, in each of three processes. It calls no Julia
+    hash. Two facts the review hadn't read:
+    - every type name `jl_init_types` makes (`Int64`, `Bool`, `String`, `Symbol`, `Nothing`, `Any`,
+      `Array`, `Tuple`, `GenericMemory` and 58 more) is hashed with build id 0, because `core` is
+      `NULL` there (`src/jltypes.c:3440`; it is set only at `:3909-3918`, where no type is made). Their
+      hashes are the same in every 1.14 build. Core's types declared in `boot.jl` (`Float64`, `Char`,
+      `Int8`, `Int128`; `base/boot.jl:265-284`) use Core's id;
+    - each module has its own id, submodules included: `Base.Order`'s isn't `Base`'s. rc1's image and
+      the packages it loads at startup hold 80 modules that declare a type, with 80 distinct ids
+      (`reviews/08/typehash_modules.jl`).
+
+    The same model, given another build's ids, reproduces RFC 09's runs on a second 1.14 build (16 of 16
+    values, `review/rfc-09` `f6b81e5`, `probes/typehash.out`).
+  - **The nightly changed the recipe.** Commit `8dda794eec` (#65077, "types: Seed TypeName hashes from
+    the module's hash") seeds a type name with `module->hash`, which is made from the module's name and
+    its parent's hash (`src/module.c:618-619`), not from its random id. With that one change the model
+    gives the nightly's 89 of 89 values in three processes, and RFC 09's nightly run (16 of 16). On the
+    nightly, a type declared in a `module` hashes the same in every process. The change isn't on
+    `backports-release-1.14` in the local Julia clone (29 commits past rc1).
 
 **#793 is about to prove the wrong thing.** Its text says Julia's `^(::Float64, ::Integer)` is
 `power_by_squaring` and "rounds after every product", and `^(::Float64, ::Float64)` is "libm's `pow`",
@@ -237,7 +259,14 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
 
 - **The reference is a binary on a machine, not a version.** The official 1.14.0 build for Linux
   x86-64; 64-bit; a CPU with FMA (the reference machine: Zen 3); one thread; `--startup-file=no`.
-  `Main`'s type hashes and `objectid`s of bits values belong to that build.
+  The build ids of its system image's modules are constants of the reference, so the type hashes they
+  fix belong to that build (the rule below). *Settled by the follow-up* (Open questions): the official
+  binary, not "1.14 from any build". With its ids pinned, every type hash recomputes exactly; under
+  "any build", every type not made by `jl_init_types`, Base's own included, would fall to **Any**, and
+  so would printing a `Dict{DataType}`. A patched 1.14 (the `verne/1.14-patches` build) is another
+  binary: as reference it would bring its own image ids, and RFC 09's run on it moves 6 of 15 type
+  hashes (`Float64`, `Char`, `Dict{Int64,Int64}`, `RefValue{Int64}`, `IOBuffer`, `Main.S`). Switching
+  is a ledger row of class "build", and a new table of ids.
 - **What the reference computes:**
   - Base's compiled math as the reference binary runs it: each `muladd` site fused or not as that build
     compiled it (§2). No command-line flag fixes this, and none changes it short of `-C x86-64`.
@@ -259,11 +288,20 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
 
   | Class | Meaning | Examples |
   |---|---|---|
-  | **Exact** | byte for byte, for the pinned version | integer arithmetic, `show` of values, `hash` of numbers, strings, symbols and their tuples (so `Dict` order with such keys), seeded `Xoshiro`, closure names |
-  | **Profile** | exact given the reference binary, machine and oracle flags | math functions, `x^n`, `muladd`, `sum`, `prod`, `mapreduce` over floats; `hash` and `Dict` order of types declared in `Main` |
+  | **Exact** | byte for byte, for the pinned version | integer arithmetic, `show` of values, `hash` of numbers, strings, symbols and their tuples (so `Dict` order with such keys), seeded `Xoshiro`, closure names, element types (RFC 06) |
+  | **Profile** | exact given the reference binary, machine and oracle flags | math functions, `x^n`, `muladd`, `sum`, `prod`, `mapreduce` over floats; type hashes (the rule below) |
   | **Relation** | equal up to a named normalisation | world numbers, `gensym` numbers, addresses, file paths, user stack frames |
-  | **Any** | Julia may print many things; Verne prints one of them; nothing is compared | unseeded `rand`, `objectid` of mutables, `Dict` order with mutable keys or with types declared in a `module`, NaN payloads out of a several-NaN `fma` |
+  | **Any** | Julia may print many things; Verne prints one of them; nothing is compared | unseeded `rand`, `objectid` of mutables, `Dict` order with mutable keys or with types declared in a module made at run time, NaN payloads out of a several-NaN `fma` |
   | **Refused** | SPEC's "not supported" | `versioninfo`, `@time`, pointers, `Sys.CPU_THREADS` |
+
+  **Type hashes, the rule RFC 09 cites** (*follow-up*, `reviews/08/typehash_model.py`):
+
+  | Observable | Class | Rule |
+  |---|---|---|
+  | `objectid` and `hash` of a type, of an immutable instance (`hash(x) = hash(objectid(x))`, `base/hashing.jl:46`), and the order of a `Dict` keyed by either | **Profile** | Computed by the recipe of `src/datatype.c:85`, `src/jltypes.c:2062-2085` and `src/builtins.c:493-588` from the type's name, its parameters, and its module's `build_id.lo`, which is a constant of the reference image for each of the image's 80 type-declaring modules, and 0 for a type name made by `jl_init_types`. A type declared in a module made at run time is **Any**: its module's id is a parameter that proofs quantify over, as `objectid` of mutables is. From 1.15 (#65077) the seed is the module's hash, and the whole row becomes **Exact**. |
+
+  So the type store keeps, per declaration, the name, the declaring module, and whether
+  `jl_init_types` made it; the reference's table of image build ids is data, regenerated at each bump.
 
   **Any** is what the refinement claim allows and the harness can't check: Verne's output is one Julia
   could give. **Refused** is SPEC's mechanism (`tests/conformance/unsupported/`), whose status line says
@@ -330,8 +368,9 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
 - **`hash` spans the numeric tower:** `hash(1) == hash(1.0)` (rechecked) through integer-valued floats
   hashing as integers and `decompose` for the rest (`base/hashing.jl:165-230`). `Int`, `Float64`,
   `BigInt`, `BigFloat` and `Rational` must agree. For user types, the type store keeps per declaration
-  what Julia's type hash is made of: the name's symbol hash and the module's identity, plus, for `Main`,
-  the reference binary's `build_id` as a constant (piece 4 below).
+  what Julia's type hash is made of: the name, the declaring module, and whether `jl_init_types` made
+  it; the reference image's module build ids are constants, and a module made at run time has its id as
+  a parameter (§1's type-hash rule; piece 4 below).
 
 ### 3. Version as data
 
@@ -435,6 +474,15 @@ The draft's four pieces, each run by the review. Measured results first, then wh
    store must keep, per declaration, the name and the declaring module. `Main`'s `build_id` is a
    constant of the reference binary, and every other module's is a parameter, as `objectid` of mutables
    is.
+   - *Follow-up:* recomputed. `reviews/08/typehash_model.py` is the recipe in Python: MurmurHash3 for
+     symbol hashes, `bitmix`, `typekey_hash`, `immut_id_`, `hash_finalizer`, and `Dict`'s slot rule.
+     Given each module's `build_id.lo`, read with `Base.module_build_id`, it reproduces rc1's 89 values
+     in each of three processes (`typehash_probe.jl`, `out/typehash/`), RFC 09's 16 on a second 1.14
+     build, and, with the nightly's one-line change, the nightly's. *Supports* **Profile**, with a
+     correction: the constants are the build ids of all 80 image modules that declare a type, not
+     three, and types `jl_init_types` makes use 0. So `Dict` order with types or immutable structs
+     declared in the image as keys is **Profile**; with ones declared in a module made at run time,
+     **Any** until 1.15.
 
 ## Decide by
 
@@ -460,8 +508,10 @@ The draft's four pieces, each run by the review. Measured results first, then wh
 - Should Verne copy rc1's unfused final `muladd` in `x^n`, which makes about a quarter of results not
   correctly rounded, or follow the algorithm as written and declare a difference? Either way, should
   the finding go upstream (#245)?
-- Is the reference the official binary, `Main`'s `build_id` included, or 1.14 from any build? The second
-  moves `Main`'s type hashes from Profile to Any.
+- ~~Is the reference the official binary, `Main`'s `build_id` included, or 1.14 from any build?~~
+  *Settled by the follow-up* (§1): the official binary, with its image's 80 module build ids as data.
+  The recipe reproduces every type hash from them; "any build" would move every type not made by
+  `jl_init_types` to **Any**. From 1.15 (#65077) the question goes away: the seed is the module's hash.
 - Is ARM Julia ever a reference? (Nothing here was run on ARM, on Intel, or on AVX-512.)
 - When 1.14.0 final ships, is rc1 → final a drift run expected to show zero differences?
 - The per-version upstream bugs (#540, #579, #598) belong in the ledger, as rows of class "upstream bug";
@@ -488,13 +538,16 @@ their files.
 
 - **RFC 03, a heap that never collects, behind state interfaces:** the spec heap never frees, and object
   identity (`objectid` of mutables) is a parameter that program proofs quantify over. The review adds a
-  second parameter: the `build_id` of each module made at run time, which fixes the hashes of its types.
+  second parameter: the `build_id` of each module made at run time, which fixes the hashes of its types
+  (on 1.14 only: from 1.15, #65077, it no longer reaches them).
 - **RFC 05, Stage B types:** the spec of `<:` is an algorithm; it makes upstream changes to subtyping part
   of each version bump.
 - **RFC 09, the foreign surface:** a ledger of Julia's C runtime, Julia's `Char` layout, one Unicode
   crate and a regex subset; it forbids Rattle's own elementary functions for Julia semantics, and depends
   on this RFC's hashing and numerics rules. The type-hash recipe (piece 4) is part of Julia's C runtime
-  that RFC 09's ledger should list.
+  that RFC 09's ledger should list. RFC 09 should cite §1's type-hash rule: **Profile**, from the
+  reference image's 80 module build ids (0 for `jl_init_types`' type names), **Any** for modules made at
+  run time, and **Exact** from 1.15. `reviews/08/typehash_model.py` is the recipe it would transcribe.
 - **RFC 10, the performance runway:** its 2–3 million IR statements a second is an estimate; this RFC's
   difftests of interpreted math (minutes for 10^6 inputs) rest on it.
 - **RFC 11, proofs about Julia programs:** a published semantics would be tagged per Julia minor version,

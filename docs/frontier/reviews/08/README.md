@@ -17,6 +17,8 @@ scratchpad; each script regenerates them.
 | `probes/typehash.jl` | Piece 4: `hash` and `objectid` of symbols, types and structs, in `Main` and in two modules, across sessions | `out/typehash/` |
 | `pow_model.py`, `pow_julia.jl` | Piece 2: an exact model of `^(::Float64, ::Integer)` from the intrinsic set, difftested on 10^6 inputs | `out/pow_check.txt`, `out/pow_default_vs_x86-64.txt` |
 | `run_misc.sh`, `probes/{pow_literal,muladd_modes,nan_fma,pow_copies,pow_sites,pow_accuracy,rounding}.jl` | The smaller checks: `muladd` per command line, NaN payloads through `fma`, which `muladd` sites rc1 fuses, accuracy against MPFR | `out/misc.txt` |
+| `modes06.jl` | Follow-up item 1: RFC 06's 152 cases and 200 held-out ones (`corpus.txt`, `random_corpus.txt` on `review/rfc-06`) under the default, `-O1`, `-O0` and `--compile=min` | `out/modes06.txt` |
+| `typehash_probe.jl`, `typehash_model.py`, `typehash_modules.jl` | Follow-up item 2: rc1's `objectid` and `hash` of types, instances and modules, and type-keyed `Dict` order, recomputed in Python from the C recipe and each module's build id; the count of image modules that declare a type | `out/typehash/probe-*.txt`, `out/typehash/model.txt` |
 
 To rerun everything (about 15 minutes on a loaded machine, apart from the SSE2 run of `p4.jl`):
 
@@ -30,4 +32,17 @@ python3 -I $R/pow_model.py gen 1000000 793 > $S/in.txt
 python3 -I $R/pow_model.py check $S/out.txt --sites LE --jobs 8    # 0 mismatches
 python3 -I $R/pow_model.py check $S/out.txt --sites LEF --jobs 8   # the RFC's muladd = fma: 128,078
 $R/run_misc.sh $S/misc
+```
+
+The follow-up's runs (2026-12-23, same machine and builds; `JULIA` is the juliaup launcher):
+
+```bash
+S=$(mktemp -d); R=docs/frontier/reviews/08
+git show review/rfc-06:docs/frontier/reviews/06/corpus.txt > $S/corpus.txt
+git show review/rfc-06:docs/frontier/reviews/06/random_corpus.txt > $S/random_corpus.txt
+julia +1.14.0-rc1 --startup-file=no $R/modes06.jl $S/corpus.txt $S/random_corpus.txt
+for i in 1 2 3; do julia +1.14.0-rc1 --startup-file=no $R/typehash_probe.jl > $S/th$i.txt; done
+python3 -I $R/typehash_model.py $S/th1.txt $S/th2.txt $S/th3.txt                 # 89 of 89, each
+git show review/rfc-09:docs/frontier/reviews/09/probes/typehash.out > $S/rfc09.out
+python3 -I $R/typehash_model.py --rfc09 $S/rfc09.out                              # 16 of 16, each build
 ```
