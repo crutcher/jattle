@@ -488,6 +488,21 @@ The draft's four pieces, each run by the review. Measured results first, then wh
    the rc1 → nightly ones (seven kinds). Each row was classified from the drift output and one diff, with
    no expectation rewritten. *Supports* it. Upstream PR numbers were not looked up: that is the triage
    step.
+   - *Follow-up, the triage:* every row now names its upstream change, or says how far the search went
+     (`git log v1.12.6..v1.14.0-rc1`, and `v1.14.0-rc1..14085d322fc` for the nightly rows). The seed
+     named none on 16 rows. Running the lowering rows' programs under rc1 with
+     `JULIA_USE_FLISP_LOWERING=true` split them (`reviews/08/out/flisp_lowering.txt`): six rows
+     (`chain_order`, `destructure_error`, `lowering_error`, `soft_scope` and the two constructor lines)
+     print 1.12.6's text under flisp, so they are JuliaLowering's, the default from `e209ca9569`
+     (#63890). A syntax error's shorter trace is `8a715128c5` (#62391, the driver's frames cut) under
+     either lowering, and only its new column is JuliaLowering's. `long_open`'s position moves under
+     flisp too, so it is JuliaSyntax's; the commit between 1.12.6's JuliaSyntax (`29ec5226`) and rc1's
+     vendored copy was not bisected. Two rows name two candidates each and were not bisected: the parse
+     trees beyond #62000 and #60706, and the nightly's `IdDict` order (#65132 or #65119).
+   - *Follow-up, the upstream bugs:* the ledger's third table now lists the eleven issues that have a
+     reproducer, ten of them with a fix on the Julia clone's branch `verne/1.14-patches`
+     (1.14.0-rc1.10). Each reproducer, rerun under rc1 and that build, shows the bug on rc1, and every
+     one with a fix passes on the patched build; #776's field case has no patch (settled upstream).
 4. **What Julia's type hashes are made of:** a type's `objectid` is `~name->hash` mixed with its
    parameters' (`src/builtins.c:563-564`), and `name->hash` is `bitmix(bitmix(module->build_id.lo,
    name_symbol_hash), 0xa1ada1da)` (`src/datatype.c:85`). A module made at run time draws its `build_id`
@@ -535,8 +550,11 @@ The draft's four pieces, each run by the review. Measured results first, then wh
   `jl_init_types` to **Any**. From 1.15 (#65077) the question goes away: the seed is the module's hash.
 - Is ARM Julia ever a reference? (Nothing here was run on ARM, on Intel, or on AVX-512.)
 - When 1.14.0 final ships, is rc1 → final a drift run expected to show zero differences?
-- The per-version upstream bugs (#540, #579, #598) belong in the ledger, as rows of class "upstream bug";
-  the seed has them.
+- ~~The per-version upstream bugs (#540, #579, #598) belong in the ledger, as rows of class "upstream
+  bug"; the seed has them.~~ *Settled by the follow-up* (piece 3): the ledger lists all eleven, each
+  with its reproducer and, for ten, a fix on `verne/1.14-patches`, rerun on rc1 and on the patched
+  build. Still the user's: when they go upstream as one batch (#245), and whether Verne's reference
+  becomes the patched build, which §1's "A patched 1.14 as reference" prices for type hashes.
 
 ## Quick fixes that can land at once
 
