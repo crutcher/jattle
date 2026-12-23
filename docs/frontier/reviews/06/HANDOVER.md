@@ -64,6 +64,7 @@ needed to check it, push it and go on.
 | Stage 0's refusal at each M8 collection site, and the one-sided check against Verne | in the RFC | #27's comprehension item |
 | ADR 0001 cases for #918, #930 and #944 | three write-ups, each with the change that first reaches it | M9, and whether the reference still has the bugs |
 | The next held-out generator passes types as arguments and builds structs | in the RFC, Proposal 4 | stage 1, or the check against Verne |
+| RFC 07's note (hub log, 07 → 06), not read into the RFC yet: `World` can be the latest only until M10, not M12, since a `catch` runs in an older world; `infer` needs each global's kind, constant value and declared type; boxing shows in element types (#936) | an edit to the text | whoever takes RFC 06 next |
 
 ## Decisions
 
