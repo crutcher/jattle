@@ -1,0 +1,169 @@
+-- Finite maps, specified by their laws (#838): the classical algebraic specification, in which a map is
+-- what its lookups see. Each key names a part (`get` reads it, `put` replaces it, `none` meaning
+-- absent), and the parts are independent. These three laws are all a map promises; what follows
+-- (`put-get`, `put-put`, `put-commute`) holds up to lookups (`Agree`), since a representation such as a
+-- list of slots may differ in layout and still be the same map. A map whose layout is canonical is
+-- `Strict`: then each key is a lens (`at`), and the lens library's frame rule says a change at one key
+-- keeps every other (`keeps-other-key`).
+from RattleGenerated.Prelude use ◌⊎◌, inl, inr, Bool, true, false, cond
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Path use refl, sym, ap, subst, fun_ext, ◌≡◌, ◌∙◌
+from std.Option use Option, none, some
+from std.List use List, [], ◌∷◌
+from Rattle.facts.specs.Lemmas.Lens use Lens, zoom, keeps-zoom
+
+pub record Map (K : Type 0) (V : Type 0) (M : Type 0) : Type 0 where
+  pub get : K → M → Option V
+  pub put : K → Option V → M → M
+  pub empty : M
+  -- You get what you put; a put at one key leaves every other; the empty map has nothing.
+  pub get-put : (k : K) (v : Option V) (m : M) → get k (put k v m) ≡ v
+  pub get-put-other : (j k : K) (v : Option V) (m : M) → ¬ (j ≡ k) → get k (put j v m) ≡ get k m
+  pub get-empty : (k : K) → get k empty ≡ none
+
+abbrev pub insert : {K V M : Type 0} → Map K V M → K → V → M → M
+insert mp k v m = Map.put mp k (some v) m
+
+abbrev pub delete : {K V M : Type 0} → Map K V M → K → M → M
+delete mp k m = Map.put mp k none m
+
+-- Two maps that every lookup sees alike.
+abbrev pub Agree : {K V M : Type 0} → Map K V M → M → M → Type 0
+Agree {K = K} mp m n = (k : K) → Map.get mp k m ≡ Map.get mp k n
+
+-- Keys whose equality can be decided.
+abbrev pub Dec : Type 0 → Type 0
+Dec K = (j k : K) → (j ≡ k) ⊎ ¬ (j ≡ k)
+
+-- ---- What follows, up to lookups
+
+-- Putting back what is there.
+pub put-get : {K V M : Type 0} (mp : Map K V M) → Dec K → (k : K) (m : M) → Agree mp (Map.put mp k (Map.get mp k m) m) m
+put-get mp dec k m j = elim (dec k j) [
+  | inl e ↦ subst (λ x. Map.get mp x (Map.put mp k (Map.get mp k m) m) ≡ Map.get mp x m) e (Map.get-put mp k (Map.get mp k m) m)
+  | inr ne ↦ Map.get-put-other mp k j (Map.get mp k m) m ne
+]
+
+-- The last put wins.
+pub put-put : {K V M : Type 0} (mp : Map K V M) → Dec K → (k : K) (a b : Option V) (m : M)
+    → Agree mp (Map.put mp k b (Map.put mp k a m)) (Map.put mp k b m)
+put-put mp dec k a b m j = elim (dec k j) [
+  | inl e ↦ subst (λ x. Map.get mp x (Map.put mp k b (Map.put mp k a m)) ≡ Map.get mp x (Map.put mp k b m)) e
+      (Map.get-put mp k b (Map.put mp k a m) ∙ sym (Map.get-put mp k b m))
+  | inr ne ↦ Map.get-put-other mp k j b (Map.put mp k a m) ne ∙ Map.get-put-other mp k j a m ne ∙ sym (Map.get-put-other mp k j b m ne)
+]
+
+-- Puts at different keys commute.
+pub put-commute : {K V M : Type 0} (mp : Map K V M) → Dec K → (k k' : K) → ¬ (k ≡ k') → (a b : Option V) (m : M)
+    → Agree mp (Map.put mp k a (Map.put mp k' b m)) (Map.put mp k' b (Map.put mp k a m))
+put-commute mp dec k k' ne a b m j = elim (dec k j) [
+  | inl e ↦ subst (λ x. Map.get mp x (Map.put mp k a (Map.put mp k' b m)) ≡ Map.get mp x (Map.put mp k' b (Map.put mp k a m))) e
+      (Map.get-put mp k a (Map.put mp k' b m) ∙ sym (Map.get-put-other mp k' k b (Map.put mp k a m) (λ p. ne (sym p)) ∙ Map.get-put mp k a m))
+  | inr nj ↦ elim (dec k' j) [
+      | inl e' ↦ subst (λ x. Map.get mp x (Map.put mp k a (Map.put mp k' b m)) ≡ Map.get mp x (Map.put mp k' b (Map.put mp k a m))) e'
+          (Map.get-put-other mp k k' a (Map.put mp k' b m) ne ∙ Map.get-put mp k' b m ∙ sym (Map.get-put mp k' b (Map.put mp k a m)))
+      | inr nj' ↦ Map.get-put-other mp k j a (Map.put mp k' b m) nj ∙ Map.get-put-other mp k' j b m nj'
+          ∙ sym (Map.get-put-other mp k' j b (Map.put mp k a m) nj' ∙ Map.get-put-other mp k j a m nj)
+    ]
+]
+
+-- ---- Strict maps: each key a lens
+
+-- A map whose layout is canonical: the laws that held up to lookups hold on the nose.
+pub record Strict (K : Type 0) (V : Type 0) (M : Type 0) (mp : Map K V M) : Type 0 where
+  pub put-get-eq : (k : K) (m : M) → Map.put mp k (Map.get mp k m) m ≡ m
+  pub put-put-eq : (k : K) (a b : Option V) (m : M) → Map.put mp k b (Map.put mp k a m) ≡ Map.put mp k b m
+
+-- The part at a key (Haskell's `at`).
+abbrev pub at : {K V M : Type 0} (mp : Map K V M) → Strict K V M mp → K → Lens M (Option V)
+at mp st k = record {
+  get = λ m. Map.get mp k m;
+  set = λ v m. Map.put mp k v m;
+  get-set = λ v m. Map.get-put mp k v m;
+  set-get = λ m. Strict.put-get-eq st k m;
+  set-set = λ a b m. Strict.put-put-eq st k a b m;
+}
+
+-- The frame rule, per key: an action zoomed into one key keeps what every other key holds.
+pub keeps-other-key : {K V M R : Type 0} (mp : Map K V M) (st : Strict K V M mp) (j k : K) → ¬ (j ≡ k)
+    → (act : Option V → R × Option V) (m : M) → Map.get mp k (zoom (at mp st j) act m).1 ≡ Map.get mp k m
+keeps-other-key mp st j k ne act m = keeps-zoom (at mp st j) (λ n. Map.get mp k n) (λ v n. Map.get-put-other mp j k v n ne) act m
+
+-- ---- Instances
+
+-- Keys compared by a Boolean test that is sound and reflexive.
+pub record EqB (K : Type 0) : Type 0 where
+  pub eq : K → K → Bool
+  pub eq-sound : (j k : K) → eq j k ≡ true → j ≡ k
+  pub eq-refl : (k : K) → eq k k ≡ true
+
+-- A function from keys: strict, since two functions that agree everywhere are equal.
+pub fn-map : {K V : Type 0} → EqB K → Map K V (K → Option V)
+fn-map eb = record {
+  get = λ k m. m k;
+  put = λ k v m. λ x. cond (EqB.eq eb x k) v (m x);
+  empty = λ k. none;
+  get-put = λ k v m. ap (λ c. cond c v (m k)) (EqB.eq-refl eb k);
+  get-put-other = λ j k v m ne. elim (EqB.eq eb k j) as (λ c. EqB.eq eb k j ≡ c → cond c v (m k) ≡ m k) [
+      | true ↦ λ h. absurd (ne (sym (EqB.eq-sound eb k j h)))
+      | false ↦ λ h. refl
+    ] refl;
+  get-empty = λ k. refl;
+}
+
+pub fn-strict : {K V : Type 0} (eb : EqB K) → Strict K V (K → Option V) (fn-map eb)
+unfolding fn-map
+fn-strict eb = record {
+  put-get-eq = λ k m. fun_ext (λ x. elim (EqB.eq eb x k) as (λ c. EqB.eq eb x k ≡ c → cond c (m k) (m x) ≡ m x) [
+      | true ↦ λ h. ap m (sym (EqB.eq-sound eb x k h))
+      | false ↦ λ h. refl
+    ] refl);
+  put-put-eq = λ k a b m. fun_ext (λ x. elim (EqB.eq eb x k) as (λ c. cond c b (cond c a (m x)) ≡ cond c b (m x)) [
+      | true ↦ refl
+      | false ↦ refl
+    ]);
+}
+
+-- Slots by number, growing as needed (a list with `none` where unset): lawful, but not strict.
+-- Putting `none` past the end pads the list, so `put-get` holds up to lookups only.
+abbrev pub slot_get : {V : Type 0} → ℕ → List (Option V) → Option V
+slot_get zero [] = none
+slot_get (suc k) [] = none
+slot_get zero (x ∷ xs) = x
+slot_get (suc k) (x ∷ xs) = slot_get k xs
+
+abbrev pub slot_put : {V : Type 0} → ℕ → Option V → List (Option V) → List (Option V)
+slot_put zero v [] = v ∷ []
+slot_put zero v (x ∷ xs) = v ∷ xs
+slot_put (suc k) v [] = none ∷ slot_put k v []
+slot_put (suc k) v (x ∷ xs) = x ∷ slot_put k v xs
+
+pub slot-get-empty : {V : Type 0} (k : ℕ) → slot_get {V = V} k [] ≡ none
+slot-get-empty zero = refl
+slot-get-empty (suc k) = refl
+
+pub slot-get-put : {V : Type 0} (k : ℕ) (v : Option V) (m : List (Option V)) → slot_get k (slot_put k v m) ≡ v
+slot-get-put zero v [] = refl
+slot-get-put zero v (x ∷ xs) = refl
+slot-get-put (suc k) v [] = slot-get-put k v []
+slot-get-put (suc k) v (x ∷ xs) = slot-get-put k v xs
+
+pub slot-get-put-other : {V : Type 0} (j k : ℕ) (v : Option V) (m : List (Option V)) → ¬ (j ≡ k)
+    → slot_get k (slot_put j v m) ≡ slot_get k m
+slot-get-put-other zero zero v m ne = absurd (ne refl)
+slot-get-put-other zero (suc k) v [] ne = slot-get-empty k
+slot-get-put-other zero (suc k) v (x ∷ xs) ne = refl
+slot-get-put-other (suc j) zero v [] ne = refl
+slot-get-put-other (suc j) zero v (x ∷ xs) ne = refl
+slot-get-put-other (suc j) (suc k) v [] ne = slot-get-put-other j k v [] (λ p. ne (ap suc p)) ∙ slot-get-empty k
+slot-get-put-other (suc j) (suc k) v (x ∷ xs) ne = slot-get-put-other j k v xs (λ p. ne (ap suc p))
+
+pub slot-map : {V : Type 0} → Map ℕ V (List (Option V))
+slot-map = record {
+  get = λ k m. slot_get k m;
+  put = λ k v m. slot_put k v m;
+  empty = [];
+  get-put = λ k v m. slot-get-put k v m;
+  get-put-other = λ j k v m ne. slot-get-put-other j k v m ne;
+  get-empty = λ k. slot-get-empty k;
+}

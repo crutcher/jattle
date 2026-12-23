@@ -37,7 +37,9 @@ statement does.
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
 | `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Foldable` and `Traversable` over `Id` and `Const`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
-| `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, and the frame rule `keeps-zoom` (#838). |
+| `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, the frame rule `keeps-zoom`, and optional parts (`Affine`) (#838). |
+| `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map` (#838). |
+| `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -167,7 +169,31 @@ Before a lemma lands here, its first user has to use it.
   measure of the state that setting the part doesn't change. `lower`'s reval runs builtins and global
   stores as zooms through its process (`process_lens`), so their "the locals keep their length" lemmas
   are one line each.
+- **Optional parts:** `Affine S A` is at most one `A` in an `S` (an index that may be out of range):
+  `preview`, and `set`, which changes nothing where nothing is, with a lens's laws weakened by that
+  "if". Every lens is one (`lens-affine`).
 - **Making one:** a lens that a spec computes through is an `abbrev`.
+
+### `Map`
+
+- **What it is:** the algebraic specification of a finite map: `get k`, `put k` (of an `Option`: `none`
+  removes) and `empty`, with three laws: you get what you put, a put leaves every other key, and the
+  empty map has nothing. `insert` and `delete` are `put`s.
+- **Up to lookups:** `put-get`, `put-put` and `put-commute` follow for keys with decidable equality
+  (`Dec`), as `Agree` (every lookup alike): two layouts may be the same map.
+- **Strict maps:** a canonical layout makes those equalities. Then each key is a lens (`at`), and
+  `keeps-other-key` is the frame rule per key.
+- **Instances:** `fn-map`, a function from keys with a Boolean equality (`EqB`), is strict. `slot-map`,
+  numbered slots that grow on a write, is lawful but not strict: a `none` past the end pads.
+
+### `Sequence`
+
+- **What it is:** a functor `T` with `toList` and `fromList` inverse each way, and `toList` taking `fmap`
+  to `map`. The rest is derived from those laws alone: `seq-traversable`, `seq-foldable`, `seq_length`,
+  `seq_ix` (an index as an optional part), and `seq_cons`/`seq_uncons` with `uncons-cons` and
+  `cons-uncons`.
+- **Instances:** `list-sequence`, `rev-sequence` (a list kept reversed: a `Vec` used as a stack), and
+  `clist-sequence` (a cons list of its own).
 
 ### `Bytes` and `BytesLaws`
 - `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`
