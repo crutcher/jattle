@@ -6,8 +6,8 @@ This page is what someone needs to check it and go on.
 
 ## State
 
-- **Branch:** `rfc/11`, cut from `rfc/base`. Its text is complete at `ce0500c`; this page is the commit after
-  it. Not pushed.
+- **Branch:** `rfc/11`, cut from `rfc/base`. Its text is complete at `ce0500c`; later commits add this page and
+  say what has been posted. Not pushed.
 - **Verdict:** revise. Code read at `1bde1a2`. Up to `9af4afb`, `main` has changed no `.antt` file since.
 - **What changed:** only files under `docs/frontier/`: the RFC and `reviews/11/`. Nothing under `crates/`,
   `docs/SPEC.md` or `tools/`.
@@ -83,9 +83,9 @@ For the two researchers, with what the RFC suggests:
    specs so far.
 3. Is publication a goal? **One page on `<:`, for Julia 1.14, then decide.**
 
-Waiting for a yes to post:
+Posted on #962, 2026-12-23: `break` in a loop's condition or iterator leaves the wrong loop in Verne. Waiting
+for a yes to post:
 
-- a comment on #962: `break` in a loop's condition or iterator leaves the wrong loop in Verne;
 - an `upstream-julia` issue: `continue` there is a syntax error in Julia 1.14;
 - the refreshed text of #949, from the hub's `meta.py --issue 11`;
 - the name of facts' monad, `ExceptT E (State S)`, in four files ([haskell.md](haskell.md)). A documentation fix

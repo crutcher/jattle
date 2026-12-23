@@ -119,7 +119,7 @@ says that one was looked for. **Nothing has been sent upstream yet** (#245).
 - **It is still finding things.** Working out a proof rule for `while` for this RFC raised the question of what
   `break` in a loop's condition means. The answer showed a second case where Verne is wrong, and a new
   regression in Julia 1.14: a `continue` in an inner loop's iterator is a syntax error
-  ([loop-conditions.md](loop-conditions.md)). Neither is filed or counted above.
+  ([loop-conditions.md](loop-conditions.md)). Neither is counted above.
 - **Verne covers only part of the list.** The oracle stops at Stage A: #915, #926 and #944 are about `where`,
   which Verne's types don't have yet. #936, #937 and #951 are about closures, which Verne doesn't have either.
   Its specs found none of those but #915, and say nothing about them today. What they show is the need for a

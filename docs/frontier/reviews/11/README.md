@@ -17,7 +17,7 @@ against `7f00e9a`. The pages below them are from the research phase of that even
 | [haskell.md](haskell.md) | `Step`'s monad and `teq` in Haskell, by hand, and what a translation of all the specs would need. |
 | [program-logic.md](program-logic.md) | The program logic recommended, the others considered, and what it needs from RFCs 01, 02 and 04. |
 | [Logic.antt](Logic.antt) | Its triple and its rules for `x; y` and `while`, proved for a toy interpreter of `reval`'s shape. It stands alone, and `antt check` accepts it without a build. |
-| [loop-conditions.md](loop-conditions.md) | Two bugs found on the way, one in Verne and one in Julia 1.14. Not filed. |
+| [loop-conditions.md](loop-conditions.md) | Two bugs found on the way, one in Verne (on #962) and one in Julia 1.14 (not filed). |
 
 ## What Demo.antt shows (measured)
 

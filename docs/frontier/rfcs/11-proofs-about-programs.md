@@ -20,8 +20,8 @@
 > - **The review's findings stand.** The demonstrator closes from source bytes, for loops. Exporting
 >   `lower-refines` is a move of about 5,300 lines, which is RFC 04's Proposal 6. Contract arithmetic must run
 >   in `BigInt` under Julia. The frame lemmas are proved, with `SameBelow` as their open premise.
-> - **Two more bugs turned up, neither filed.** In Verne, a `break` in a loop's condition or iterator leaves the
->   wrong loop. In Julia 1.14, a `continue` in an inner loop's iterator is a syntax error.
+> - **Two more bugs turned up.** In Verne, a `break` in a loop's condition or iterator leaves the wrong loop
+>   (now on #962). In Julia 1.14, a `continue` in an inner loop's iterator is a syntax error (not filed).
 
 *Scratch draft, 2026-12-23. Not a decision. Paths without a prefix are under `crates/verne/`; line numbers are
 at `1bde1a2`, except in the claims table's rows 1–53, which were checked at `7f00e9a`. Tracked in #949. Horizon
@@ -500,7 +500,7 @@ hand-written models of Base grow without a language semantics under them.
 - The page on `<:`, as `docs/semantics/subtyping.md` or on a site, when *(b)* is chosen.
 - An issue under #101 for the program logic, with its first two rules as the first task.
 - A PR putting the frame lemmas in `dispatch/lemmas/`, and an issue for `SameBelow` in `types`.
-- The loop-head fault added to #962, whose fix changes the same clauses.
+- The loop-head fault, posted on #962, whose fix changes the same clauses.
 - #356 narrowed to the semantic type-stability statement.
 - A later issue for the generated reference, once RFC 08's version data exists.
 
