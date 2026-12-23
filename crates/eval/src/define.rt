@@ -3,9 +3,9 @@
 
 use base::values::{Exception, Value};
 use lexer::scan::same;
-use types::builtins::NO_SUPER;
+use types::builtins::{ANYTYPE, NO_SUPER, TYPEOFBOTTOM};
 use types::normal::tuple_of;
-use types::type_of::declare_function;
+use types::type_of::{declare_function, type_kind};
 use types::{intern, Decl, Node};
 use dispatch::Entry;
 use crate::process::{BindingKind, Defs};
@@ -34,10 +34,10 @@ pub fn type_handles(vs: &[Value]) -> Option<Vec<u32>>
 
 /// `Tuple{typeof(f), ts…}`'s handle, for the function whose type is declaration `dl`, its arguments'
 /// types the handles `hs`; with `va` (#739), the last of them the rest's, `Vararg{t}` (`d.sig_of`).
-fn sig_of(store: &mut Vec<Node>, dl: u32, hs: Vec<u32>, va: bool) -> Option<usize>
-    ensures { (store.new, result) ≡ d.sig_of store.old dl hs va }
+fn sig_of(store: &mut Vec<Node>, c: Node, hs: Vec<u32>, va: bool) -> Option<usize>
+    ensures { (store.new, result) ≡ d.sig_of store.old c hs va }
 {
-    let f = intern(store, Node::Nominal(dl));
+    let f = intern(store, c);
     if f >= 4294967296 {
         return None;
     }
@@ -69,10 +69,10 @@ pub fn declare(defs: &mut Defs, f: &[u8])
 
 /// A method of the function whose type is `dl`, live from the next world, running body `b`
 /// (`d.define_defs`): whether it was defined. The signature's nodes stay interned either way.
-pub fn define(defs: &mut Defs, dl: u32, ts: Vec<u32>, b: usize, va: bool) -> bool
-    ensures { (defs.new, result) ≡ d.define_defs defs.old dl ts b va }
+pub fn define(defs: &mut Defs, c: Node, ts: Vec<u32>, b: usize, va: bool) -> bool
+    ensures { (defs.new, result) ≡ d.define_defs defs.old c ts b va }
 {
-    match sig_of(&mut defs.store, dl, ts, va) {
+    match sig_of(&mut defs.store, c, ts, va) {
         Some(h) => {
             if (h >= 4294967296) | (b >= 4294967296) | (defs.world >= 18446744073709551615) {
                 return false;
@@ -109,6 +109,29 @@ pub fn cannot_define(f: &[u8]) -> Exception
     base::print::append(&mut msg, f);
     base::print::append(&mut msg, b"; it already has a value");
     Exception::ErrorException(msg)
+}
+
+/// The type a binding's callee has, for its methods' signatures (`d.callee_node`, #740).
+pub fn callee_node(store: &[Node], k: &Option<BindingKind>) -> Option<Node>
+    ensures { result ≡ d.callee_node store.now k.now }
+{
+    match k {
+        Some(BindingKind::Constant(Value::Function(dl, _))) => Some(Node::Nominal(*dl)),
+        Some(BindingKind::Constant(Value::Type(h, _))) => {
+            if *h == ANYTYPE {
+                return None;
+            }
+            let i = *h as usize;
+            if i >= store.len() {
+                return None;
+            }
+            match &store[i] {
+                Node::Bottom => Some(Node::Nominal(TYPEOFBOTTOM)),
+                n => Some(Node::TypeEgal(type_kind(n), *h)),
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The declaration of the function a binding holds (`d.fn_decl`).
@@ -253,4 +276,39 @@ pub fn bad_super(t: &[u8]) -> Exception
     base::print::append(&mut msg, t);
     base::print::append(&mut msg, b": can only subtype abstract types.");
     Exception::ErrorException(msg)
+}
+
+// ---- Instances (#740)
+
+/// `new(T, args…)`'s instance (`d.new_of`): `T` a struct with as many fields as arguments.
+pub fn new_of(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Value>
+    ensures { result ≡ d.new_of store.now ds.now vs.now }
+{
+    if vs.len() == 0 {
+        return None;
+    }
+    let (first, rest) = vs.split_at(1);
+    match &first[0] {
+        Value::Type(h, n) => {
+            let i = *h as usize;
+            if i >= store.len() {
+                return None;
+            }
+            match &store[i] {
+                Node::Nominal(dl) => {
+                    let j = *dl as usize;
+                    if j >= ds.len() {
+                        return None;
+                    }
+                    if (ds[j].flags % 8 == 0) & (ds[j].fields.len() == rest.len()) {
+                        Some(Value::Instance(*dl, Box::new(n.clone()), Box::new(Value::Tuple(rest.to_vec()))))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }

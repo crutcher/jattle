@@ -18,7 +18,7 @@ from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
-    unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
+    unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, new_struct, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Process use Process, find, held, is_imported, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Monad use Step, done, fail, MS, pure, bind, throw, traverse
@@ -149,11 +149,19 @@ kwcall_m ci other = throw unsupported
 -- The declaration of a function value's type, and its name.
 abbrev pub fn_of : Value → Option ℕ
 fn_of (function d n) = some d
+-- A type, called (#740): its handle; `apply` dispatches on `Tuple{Type{T}, …}` as on any callee's type.
+fn_of (typ h n) = some h
 fn_of other = none
 
 abbrev pub fn_name : Value → List ℕ
 fn_name (function d n) = n
+fn_name (typ h n) = n
 fn_name other = []
+
+-- Whether a callee is a type, constructed (#740): a `MethodError` then names it as one.
+abbrev pub is_typ : Value → Bool
+is_typ (typ h n) = true
+is_typ other = false
 
 -- The callee's frame: slot 1 the function, then the arguments, the rest undefined; in the caller's world.
 abbrev pub call_entry : CodeInfo → List Value → Machine → Machine
@@ -214,7 +222,7 @@ apply r bs dl fv vs m =
               | none ↦ (fail unsupported, m2)
             ]
           | NoMethod ↦ (fail (method_candidates (fn_name fv) vs
-              (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct)), m2)
+              (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct) (is_typ fv)), m2)
           | Ambiguous a ↦
               let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
               (fail (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
@@ -354,7 +362,7 @@ declare_m f m =
     (fail unsupported, m)
 
 -- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655).
-abbrev pub define_vals : ℕ → List Value → ℕ → Bool → MS Machine Control
+abbrev pub define_vals : Node → List Value → ℕ → Bool → MS Machine Control
 define_vals dl vs b va m =
   let p = Machine.process m in
   elim (d.type_handles vs []) [
@@ -371,8 +379,8 @@ isva_at bs b = elim (get_elem? (prog_bodies bs) b) [ | some ci ↦ CodeInfo.isva
 -- the rest's if the body is `isva`, `va`.
 abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
 define_m ci f ts b va m =
-  elim (d.fn_decl (find f (Process.globals (Machine.process m)))) [
-    | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals dl vs b va) m
+  elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (find f (Process.globals (Machine.process m)))) [
+    | some c ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals c vs b va) m
     | none ↦ (fail unsupported, m)
   ]
 
@@ -426,6 +434,12 @@ declare_struct_v t mu fs v vs m =
     | none ↦ (fail (d.bad_super t), m)
   ]
 
+-- `new(T, args…)`'s value (#740), kept as statement `i`'s.
+abbrev pub new_m : ℕ → List Value → MS Machine Control
+new_m i vs m =
+  let defs = Process.defs (Machine.process m) in
+  elim (d.new_of (pr.Defs.store defs) (pr.Defs.decls defs) vs) [ | some v ↦ stored i v m | none ↦ (fail unsupported, m) ]
+
 -- Statement `i`, run.
 abbrev pub step_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine Control
 step_with r bs ci i (call xs) = bind (call_with r bs ci xs) (λ v. stored i v)
@@ -440,6 +454,7 @@ step_with r bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined
 step_with r bs ci i (declare_function f) = declare_m f
 step_with r bs ci i (define_method f ts b) = define_m ci f ts b (isva_at bs b)
 step_with r bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
+step_with r bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
 step_with r bs ci i (declare_struct t s mu fs ts) =
   bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. declare_struct_v t mu fs v vs))
 step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)

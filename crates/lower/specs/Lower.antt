@@ -37,10 +37,10 @@ from Rattle.ir.specs use main, base, core
 from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
     l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear, l_declare_function,
-    l_define_method, l_latestworld, l_declare_type, l_declare_struct
+    l_define_method, l_latestworld, l_declare_type, l_declare_struct, l_new_struct
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
-    take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl
+    take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new
 use Rattle.eval.specs.Eval as e
 
 -- ---- The builder
@@ -614,22 +614,32 @@ sup_operand none = l_global core (bytes "Any")
 abbrev pub type_decl_node : List ℕ → Option (List ℕ) → Build → LOperand × Build
 type_decl_node t s b = (nothing_op, emit_ (l_declare_type t (sup_operand s)) b)
 
--- `struct t <: s … end` (#740): its fields' types as a method's parameters' (`type_ops`), then the
--- struct declared, as `resolve_typegroup` and `declare_const` do; the value `nothing`. Its default
--- constructors come with instances.
-abbrev pub struct_decl_node : List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Build → LOperand × Build
-struct_decl_node t s m ns ts b =
-  let to = type_ops ts b in (nothing_op, emit_ (l_declare_struct t (sup_operand s) m ns to.0) to.1)
-
--- A method, its parameters' kinds allowed (`va_ok`).
-abbrev pub method_built : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
-method_built f at ns ts body b =
-  let b0 = declared f b in
+-- A method's `define_method` (its types; its body the next of the program's), and the world advanced.
+abbrev pub method_def : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → Build
+method_def f at ns ts body b0 =
   let to = type_ops ts b0 in
   let b1 = to.1 in
   let b2 = emit_ (l_define_method f to.0 (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
-  let b3 = add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = body; site = at }) b2 in
-  emit (l_atom (l_global main f)) (emit_ l_latestworld b3)
+  emit_ l_latestworld (add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = body; site = at }) b2)
+
+-- `new(t, x…)`'s arguments in a constructor's body (#740): its parameters' slots, from `k`.
+abbrev pub field_slots : ℕ → List (List ℕ) → List LOperand
+field_slots k [] = []
+field_slots k (x ∷ xs) = l_slot k ∷ field_slots (sat_add k 1) xs
+
+-- `struct t <: s … end` (#740): its fields' types as a method's parameters' (`type_ops`), then the
+-- struct declared, as `resolve_typegroup` and `declare_const` do, the world advanced; then its default
+-- constructor, `t(x::T…) = new(t, x…)`, as `_defaultctors` defines it; the value `nothing`. The
+-- converting constructor, `t(x…)` for typed fields, comes with `convert` (#768).
+abbrev pub struct_decl_node : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Build → LOperand × Build
+struct_decl_node at t s m ns ts b =
+  let to = type_ops ts b in
+  let b1 = emit_ l_latestworld (emit_ (l_declare_struct t (sup_operand s) m ns to.0) to.1) in
+  (nothing_op, method_def t at (bytes "#self#" ∷ ns) ts (r_new t ns) b1)
+
+-- A method, its parameters' kinds allowed (`va_ok`).
+abbrev pub method_built : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
+method_built f at ns ts body b = emit (l_atom (l_global main f)) (method_def f at ns ts body (declared f b))
 
 -- A method: declared; its `define_method` (its types; its body the next of the program's), the world
 -- advanced again; and the function the value, as 1.14 lowers one.
@@ -658,7 +668,8 @@ cmp (suc n) c r_elem b = (Ctx.elem c, b)
 cmp (suc n) c (take_global x) b = (nothing_op, emit_ (l_assign (l_to_global main x) (l_rhs_atom (Ctx.elem c))) b)
 cmp (suc n) c (r_fn_decl f) b = fn_decl_node f b
 cmp (suc n) c (r_type_decl t s) b = type_decl_node t s b
-cmp (suc n) c (r_struct_decl t s m ns ts) b = struct_decl_node t s m ns ts b
+cmp (suc n) c (r_struct_decl at t s m ns ts) b = struct_decl_node at t s m ns ts b
+cmp (suc n) c (r_new t ns) b = emit (l_new_struct (l_global main t ∷ field_slots 2 ns)) b
 cmp (suc n) c (r_method f at ns ts body) b = method_node f at ns ts body b
 cmp (suc n) c other b = unsupported b
 

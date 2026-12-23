@@ -20,6 +20,9 @@ ghost { from native.List use length, replicate, drop };
 ghost { from std.List use [], ◌∷◌, ◌++◌, map };
 ghost { from std.Option use some, none };
 ghost { use Rattle.lower.specs.Lower as lw };
+ghost { from text.TextBytes use bytes };
+ghost { from Rattle.ir.specs use main };
+ghost { from Rattle.ir.specs.Linear use l_global };
 
 /// A method's body to lower (`lw.Def`, #656): its bindings' names (`#self#` first), its argument count,
 /// and its resolved tree.
@@ -1127,11 +1130,16 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             emit_(LStmt::DeclareType(t, sup_operand(s)), b);
             LOperand::Literal(Value::Nothing)
         }
-        Res::StructDecl(t, s, m, ns, ts) => {
+        Res::StructDecl(at, t, s, m, ns, ts) => {
             let ops = type_ops(&ts, b);
-            emit_(LStmt::DeclareStruct(t, sup_operand(s), m, ns, ops), b);
+            emit_(LStmt::DeclareStruct(copy(&t), sup_operand(s), m, ir::copy_names(&ns), ops), b);
+            emit_(LStmt::LatestWorld, b);
+            let names = self_and(&ns);
+            let body = Res::New(copy(&t), ir::copy_names(&ns));
+            method_def(t, at, names, ts, body, b);
             LOperand::Literal(Value::Nothing)
         }
+        Res::New(t, ns) => emit(LStmt::NewStruct(new_operands(t, &ns)), b),
         _ => unsupported(b),
     }
 }
@@ -1242,14 +1250,48 @@ fn method_node(f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, 
     if !va_ok(&ts) {
         return unsupported(b);
     }
-    let isva = last_va(&ts);
     declared(&f, b);
+    method_def(copy(&f), at, ns, ts, body, b);
+    emit(LStmt::Atom(LOperand::Global(Module::Main, f)), b)
+}
+
+/// A method's `define_method` and its body kept, the world advanced (`lw.method_def`).
+fn method_def(f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, body: Res, b: &mut Build)
+    ensures { b.new ≡ lw.method_def f at ns ts body b.old }
+{
+    let isva = last_va(&ts);
     let ops = type_ops(&ts, b);
     let k = b.base.saturating_add(b.defs.len());
-    emit_(LStmt::DefineMethod(copy(&f), ops, k), b);
+    emit_(LStmt::DefineMethod(f, ops, k), b);
     b.defs.push(Def { names: ns, nargs: ts.len().saturating_add(1), isva, body, site: at });
     emit_(LStmt::LatestWorld, b);
-    emit(LStmt::Atom(LOperand::Global(Module::Main, f)), b)
+}
+
+/// A constructor's bindings' names (#740): `#self#`, then its fields'.
+fn self_and(ns: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ bytes "#self#" ∷ ns.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    out.push(b"#self#".to_vec());
+    for x in ns {
+        out.push(copy(x));
+    }
+    out
+}
+
+/// `new(t, x…)`'s operands in a constructor's body (#740): `Main.t`, then the argument slots from 2
+/// (`lw.field_slots 2`).
+fn new_operands(t: Vec<u8>, ns: &[Vec<u8>]) -> Vec<LOperand>
+    ensures { result ≡ l_global main t ∷ lw.field_slots 2 ns.now }
+{
+    let mut out: Vec<LOperand> = Vec::new();
+    out.push(LOperand::Global(Module::Main, t));
+    let mut k: usize = 2;
+    for x in ns {
+        out.push(LOperand::Slot(k));
+        k = k.saturating_add(1);
+    }
+    out
 }
 
 /// Enough fuel for any tree that fits in memory (`lw.fuel`).
