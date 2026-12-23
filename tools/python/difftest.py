@@ -705,14 +705,15 @@ def gen_type_run_program(c):
     """Programs that ask about types (#740, layer 3b): up to three abstract types and two structs, each
     under a builtin abstract type or one defined before it; then `typeof(v)`, `isa(v, T)`, `v isa T`,
     `S <: T` and `R <: S <: T` printed, over values (integers, floats, `Bool`s, `nothing`, tuples, the
-    structs' instances, functions) and types (builtin, concrete and abstract, `Function`, curly ones
+    structs' instances, functions, symbols) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
     (`Union{…}`, `Tuple{…}`, `Type{Int}`, nested), and the defined
     ones). Now and then it ends with a `TypeError`: `isa` or `<:` given a value that isn't a type."""
     abstract = [b"Any", b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat"]
     types = abstract + [b"Int", b"Int64", b"Bool", b"Float64", b"Nothing", b"Function", b"Unsigned",
              b"Union{Int, Bool}", b"Union{Nothing, Float64}", b"Tuple{}", b"Tuple{Int, Bool}", b"Tuple{Integer, Any}",
-             b"Type{Int}", b"Union{Int, Tuple{Bool}}"]
-    values = [b"1", b"-7", b"2.5", b"true", b"nothing", b"(1, true)", b"(2.0,)", b"((1, 2), nothing)", b"+", b"isa", b"println"]
+             b"Type{Int}", b"Union{Int, Tuple{Bool}}", b"Symbol", b"Union{Symbol, Nothing}"]
+    values = [b"1", b"-7", b"2.5", b"true", b"nothing", b"(1, true)", b"(2.0,)", b"((1, 2), nothing)", b"+", b"isa", b"println",
+              b":x", b"(:a, 1)"]
     stmts = []
     for k in range(c.draw(3)):
         name = b"A%d" % k
