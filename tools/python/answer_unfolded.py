@@ -3,10 +3,10 @@
 
     tools/python/answer_unfolded.py [--crate CRATE] MODULE PROOF_FILE [SKIP...]
 
-Runs the incremental check of crates/CRATE (`lexer` by default) for one Rattle module, and for each of
+Runs the incremental check of crates/GROUP/CRATE (`lexer` by default) for one Rattle module, and for each of
 its functions whose `returns` goals the default tactic leaves, answers each such goal with `grind`
 under an `unfolding` line for the spec definition of the function's own name, from the spec module
-`Lex`. The result goes to crates/CRATE/proofs/PROOF_FILE.antt, which proofs/Lib.antt has to list. Run
+`Lex`. The result goes to crates/GROUP/CRATE/proofs/PROOF_FILE.antt, which proofs/Lib.antt has to list. Run
 it again after the module's code changes. A goal that this doesn't answer is left for a written proof.
 The `.dev` output is read by `tools/python/devout.py`, as `tools/python/goals.py` reads it (#138).
 """

@@ -29,7 +29,7 @@ Julia itself.
    builtins.
 
 Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`) and testing (`check`,
-`expect`). [docs/LIBRARIES.md](docs/LIBRARIES.md) lists them all.
+`expect`). [crates/README.md](crates/README.md) lists them all, by group.
 
 ### How it's checked
 

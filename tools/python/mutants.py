@@ -8,8 +8,8 @@
     tools/python/mutants.py nat --check-known          check the known-survivors list, and build nothing
 
 It makes small changes to the crate's code, one at a time (a comparison, an operator, a negation, a
-literal, a deleted statement), and checks each: `bazel build //crates/NAME:NAME`, then the crate's tests
-(every test target under crates/NAME, its laws included; `--no-tests` skips them, and `--test TARGET`
+literal, a deleted statement), and checks each: `bazel build //crates/GROUP/NAME:NAME`, then the crate's tests
+(every test target under crates/GROUP/NAME, its laws included; `--no-tests` skips them, and `--test TARGET`
 adds others). A proved crate should refuse every one: a change that still proves and passes
 ("survives") shows a contract that says too little, or code whose result doesn't depend on it. Some
 survivors are equivalent to the original, such as `i < n` for `i != n` in a loop that counts up to n;
@@ -157,7 +157,7 @@ def crate_sources(crate_dir, only_files=()):
 
 
 def crate_tests(name):
-    """Every test target under crates/NAME."""
+    """Every test target under the crate's directory."""
     done = subprocess.run(["bazel", "query", f"tests(//{crate_path(name)}/...)"], cwd=ROOT, capture_output=True, text=True)
     return [t for t in done.stdout.split() if t.startswith("//")]
 
@@ -177,7 +177,7 @@ def build(target, timeout, tests=()):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("crate", help="the crate's name, as in crates/NAME")
+    ap.add_argument("crate", help="the crate's name, as in crates/GROUP/NAME")
     ap.add_argument("--file", action="append", default=[], metavar="FILE",
                     help="only mutate this file of the crate's src/ (repeatable)")
     ap.add_argument("--fn", dest="only_fn", help="only mutate this function")

@@ -47,7 +47,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | Generated `Nat`s | `crates/math/nat/testing` (`nats()`, `shifts()`) |
 | Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/rattle/testfiles` (`lines`, `words`, `blocks`, `find`) |
 | A corpus checked against Julia | `crates/rattle/corpus` (`run`, a `Checker`, known differences) |
-| Every library | `docs/LIBRARIES.md`; every tool, `tools/README.md` |
+| Every library | `crates/README.md` and its groups' READMEs; every tool, `tools/README.md` |
 | Julia's behaviour, for a probe | `tools/shell/julia_probe.sh` (the reference Julia, from anywhere) |
 | A type gained a constructor, and answers by branch broke | `tools/python/split_default.py` |
 | What a new crate needs (README sections, checks) | `docs/CRATES.md`, checked by `tools/python/crate_docs.py` |
@@ -56,16 +56,16 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 
 ## The loop, as it is done here
 
-1. Spec in `specs/`, then code and contract. `bazel run //crates/NAME:NAME.dev` (add `-- --only
+1. Spec in `specs/`, then code and contract. `bazel run //crates/GROUP/NAME:NAME.dev` (add `-- --only
    PREFIX`) after each edit, filtered: `| sed 's/\x1b\[[0-9;]*m//g' | grep -E '^error|^    goal'`.
 2. When the output asks for imports ("add `from M use x`") or says a name is declared "further down",
-   run `tools/python/fix_dev.py //crates/NAME:NAME` (`--only PREFIX` too): it adds the imports, moves
+   run `tools/python/fix_dev.py //crates/GROUP/NAME:NAME` (`--only PREFIX` too): it adds the imports, moves
    each definition above its first use, and reruns until neither is left.
 3. To learn a record's fields or a loop's name, give `record { zzz = ⊤; }`: the error lists them.
-4. `bazel build //crates/NAME` is the verdict. Grep its output for `did NOT complete`.
+4. `bazel build //crates/GROUP/NAME` is the verdict. Grep its output for `did NOT complete`.
 5. **Plant bugs:** for each claim, change the code (an off-by-one, a flipped sign, a dropped check)
    and see the build refuse it, with `tools/python/plant.py` (inline: `--file F --old A --new B -- bazel build
-   //crates/NAME`; several, from a JSON file). It locks out a second run, restores each file from a
+   //crates/GROUP/NAME`; several, from a JSON file). It locks out a second run, restores each file from a
    copy and checks it, on a signal too. **Never** `git checkout FILE` to undo a plant: it throws away
    uncommitted work.
 6. **When a proof passes on the first try, plant a false conclusion** in it. A file left out of the

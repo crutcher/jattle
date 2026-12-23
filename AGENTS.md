@@ -29,7 +29,7 @@ cycle here, grouped by where they bite. Add one when it costs you a cycle.
 
 ## Before writing a utility
 
-Look in [the index of foundation libraries](docs/LIBRARIES.md) first. Before proving a general lemma, search for it with `tools/python/lemmas.py` (by the symbols it states, such as `tools/python/lemmas.py take ++ get_or`). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet the standard on that page: docs written for agents, grouped by meaning, and tested beyond their proofs.
+Look in [the crate index](crates/README.md) first: its groups list every library. Before proving a general lemma, search for it with `tools/python/lemmas.py` (by the symbols it states, such as `tools/python/lemmas.py take ++ get_or`). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet [docs/CRATES.md](docs/CRATES.md)'s foundation standard: docs written for agents, grouped by meaning, and tested beyond their proofs.
 
 ## Layout
 
@@ -44,7 +44,7 @@ Each crate under `crates/` has:
 | `BUILD.bazel` | A `rattle_library` or `rattle_binary`, and a `rattle_test` |
 
 Every crate has a README that meets [docs/CRATES.md](docs/CRATES.md)'s baseline, which presubmit
-checks; a foundation library meets [docs/LIBRARIES.md](docs/LIBRARIES.md)'s standard too.
+checks; a foundation library meets its foundation standard too.
 
 An edit reruns its crate's whole theorem check, so keep each crate small enough that an edit's proof
 comes back while you wait: split a crate when an edit's reproof passes about 30 seconds
@@ -56,9 +56,9 @@ lines are the cheap proxy: presubmit warns past 10,000 lines of code, specs and 
 1. Write the spec function in `specs/`, then the code and its contract.
 2. Run and test before proving, with a `proved = False` target beside the proved one. Its name must
    end in `_unproved`: `tools/shell/presubmit.sh` refuses any other target that skips proofs.
-3. `bazel run //crates/NAME:NAME.dev` rechecks what changed and prints open goals. Give each loop
+3. `bazel run //crates/GROUP/NAME:NAME.dev` rechecks what changed and prints open goals. Give each loop
    its invariant first.
-4. `bazel build //crates/NAME` is the verdict. `bazel test //...` runs the tests.
+4. `bazel build //crates/GROUP/NAME` is the verdict. `bazel test //...` runs the tests.
 5. Plant a bug for each claim and see the build refuse it (`tools/python/plant.py`).
 
 ## Rules

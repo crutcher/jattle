@@ -6,8 +6,9 @@ dependency on a later group (util, verne); `rattle/` it may use. `tools/python/g
 both, and the breaks still listed in `tools/python/group_check_exceptions.txt` name the layer of #778
 that removes each: today, the Julia text rules and division names these crates still carry.
 
-| Crate | What it is |
+| Crate | What it gives |
 |---|---|
-| [nat](nat) | Natural numbers of any size, modelled as ℕ. Its text in a base follows Julia's `parse` and `string`, which are to move to util (#770). |
-| [bigint](bigint) | Integers of any size, modelled as ℤ. Its divisions carry Julia's names (`div`, `fld`, `cld`), and its text Julia's `parse(BigInt, …)` rules, both to move out (#770). |
-| [bigfloat](bigfloat) | MPFR's arbitrary-precision floats. Its `src/text.rt`, Julia's `tryparse(BigFloat, …)`, is to move to util (#770). |
+| [nat](nat) | Naturals of any size, proved: arithmetic, bits, division, powers, roots, gcd, and text in a base. The magnitude under `BigInt` and `BigFloat`. Its proof libraries, `proofs/`: Lemmas about limb lists (`Limbs`), limbs as bits (`Bits`), digits (`Digits`) and rounding (`Round`). They stay here until a second crate works on limbs (#118). Its lemmas, `lemmas/`: What other crates import from `nat`: widths (`Widths`) and IEEE's rounding of an integer and its float patterns (`Ieee`). Exported as `Rattle.nat.specs.Lemmas.*`. |
+| [nat_testing](nat/testing) | Generators for tests of `Nat` and the crates on it: `nats()` (the same mix as difftest's `gen_nat`) and `shifts()` (at most 400), as `check::Gen`s. difftest's tests check that the two mixes match. |
+| [bigint](bigint) | Integers of any size: a sign and a `Nat`, with `ℤ` contracts that compose with Rattle's fixed-width integers. Arithmetic and comparison so far. |
+| [bigfloat](bigfloat) | Julia's `BigFloat` with MPFR's semantics: a precision per value, Julia's five rounding modes, signed zeros, infinities and NaN, MPFR's exponent range; every result the exact value rounded (`specs.round_exact`). |

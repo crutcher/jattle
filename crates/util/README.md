@@ -5,6 +5,6 @@ They stay here until there is more information to organise them by. A util crate
 `rattle/` and `math/`, not on `verne/`; normalize's use of lexer's UTF-8 decoder is the one break
 left, until a generic decoder is extracted (#778, layer 6).
 
-| Crate | What it is |
+| Crate | What it gives |
 |---|---|
-| [normalize](normalize) | Identifier normalization as JuliaSyntax does it: NFC from utf8proc's tables, then Julia's symbol fold. |
+| [normalize](normalize) | Identifiers' Unicode normalization, as Julia's (#73): `symbol_of`, the name Julia makes of a text (NFC with Julia's fold), with `nfd`, `nfc` and the NFC data generated from Julia's utf8proc, all proved against their specs. |

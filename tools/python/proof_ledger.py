@@ -10,7 +10,7 @@
                                        these for `origin/main`: a new public contract wants a row, or a
                                        reason it needs none)
 
-A ledger is `crates/NAME/PROOFS.md`, or `docs/PROOFS.md` for the stack. Its claims are the rows of
+A ledger is `crates/GROUP/NAME/PROOFS.md`, or `docs/PROOFS.md` for the stack. Its claims are the rows of
 a table with the columns `Id | Claim | Status | Rests on`:
 
 | Id | Claim | Status | Rests on |
