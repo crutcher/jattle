@@ -102,6 +102,8 @@ step "Every crate's README meets docs/CRATES.md's baseline"
 python3 tools/python/crate_docs.py > /tmp/crate_docs.$$ || { grep -v " ok$" /tmp/crate_docs.$$; rm -f /tmp/crate_docs.$$; fail "a crate's README is missing or lacks a section that docs/CRATES.md requires"; }
 rm -f /tmp/crate_docs.$$
 echo "all of them"
+step "The crate groups' rules hold (#778)"
+python3 tools/python/group_check.py || fail "a crate breaks its group's rules: see crates/README.md and tools/python/group_check_exceptions.txt"
 
 step "The proof ledgers check (#369)"
 python3 tools/python/proof_ledger.py > /tmp/proof_ledger.$$ 2>&1 || { cat /tmp/proof_ledger.$$; rm -f /tmp/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }
