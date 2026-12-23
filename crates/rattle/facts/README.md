@@ -32,7 +32,7 @@ statement does.
 `each-is-mapM`) and its generalization to an applicative is Zoo's `traverse` (`list_traverse` with instance arguments);
 `mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`), over an applicative `traverse_` (Zoo); `>=>`: `kcomp` (Control),
 `Kleisli` (Zoo); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
-`Reader`, `Writer`: their modules; lens's `Lens`, `Optional`, `Ixed`, `At`: `Lens`, `Affine`, `Indexed`,
+`Reader`, `Writer`, `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`, `At`: `Lens`, `Affine`, `Indexed`,
 `Map`/`at`.
 
 
@@ -55,6 +55,7 @@ statement does.
 | `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws (#864). |
 | `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
 | `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
+| `PlainState` | The State monad without failure (`PSt S A = S → A × S`, Haskell's `State s`): `pst-core` (its laws by computation), `get`, `gets`, `modify`; the shape of a builder threaded through a pass (#864). |
 | `Writer` | The Writer monad over a `Monoid`: `tell`, `listen`, `censor`, `tell-tell`; the shape of output that only grows (eval's trace, the parser's diagnostics) (#864). |
 
 ### `Lists`
