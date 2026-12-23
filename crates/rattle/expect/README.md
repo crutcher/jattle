@@ -74,7 +74,7 @@ The verbs are googletest-rust's. Each name's suffix says its environment, and ea
 | Check | On a failure | Gives |
 |---|---|---|
 | `verify_that_pure!(actual, m)` | returns `Err(Failure)` with it; prints nothing | `Result<(), Failure>`: with `?`, the spec holds after it |
-| `expect_that_pure!(log, actual, m)` | records it in `log`, a `&mut Log`, and prints nothing (the host's `finish` does); or, with a `&mut Recorder`, prints it at once and records it | whether it matched |
+| `expect_that_pure!(log, actual, m)` | records it in `log`, a `&mut Log`, and prints nothing (the host's `finish` does) | whether it matched |
 | `verify_true_pure!(c)`, `expect_true_pure!(log, c)` | as `verify_that_pure!(c, eq(true))` and `expect_that_pure!(log, c, eq(true))`: `verify_true_pure!(c)?` is the runner's `assert!(c)` | as those do |
 | `prove_that!(actual, m)`, `prove_true!(c)` | can't fail: the build proves the match where the check is written, and refuses a claim it can't prove. No qualifier, since nothing happens at run time: it holds in every environment | nothing; after it, the spec holds |
 | `assert_that_panics!(actual, m)` | prints it, and aborts the test (needs `panics_only_if { ⊤ }`) | nothing; after it, the spec holds |
@@ -126,7 +126,7 @@ impl Property for AddsBack {
 
 ```
 a = 0, b = 0
-crates/rattle/expect/src/tests.rt:341: verify_that_pure!((a + b) - b, eq(a))
+crates/rattle/expect/src/tests.rt:341: verify_that_why!((a + b) - b, eq(a))
   Expected: is equal to 0
     Actual: 1,
       which isn't equal to 0
@@ -179,7 +179,7 @@ expect_that_io!(&mut recorder, tokens, each(field(TokenKind, ne(Kind::Error))));
 | `seq` | Internal mechanics, but public: `Seq`, the elements of a container as a slice. |
 | `testing` | For testing a matcher's text: `describes`, `explains`, `failure_at` (#178). |
 | (re-exported) | `Show` and `push_quoted` come from the [`show`](../show) crate, so a type's own crate can implement `Show` (Rattle enforces the orphan rule). `Text` comes from there too, through `testkit`. |
-| `run` | Internal: what the three checks and `note!` call, and the one function that writes a failure. |
+| `run` | Internal: what the checks and `note!` call, and the one function that writes a failure. |
 
 ## Writing a matcher
 
@@ -211,12 +211,12 @@ impl Matcher<u64> for Even {
 ## How it is tested
 
 - **Proofs.** The crate is `#![total]`: matching, describing and showing end and never panic. Each matcher's `matches` is proved to return its spec. Proved helpers in `src/tests.rt` show that a proof sees through each matcher: after `eq(3).matches(&x)` gives true, `x ≡ 3`.
-- **Tests,** written with `expect` itself: each matcher's results, and the exact text of its failures, against texts built with `line!()`. The test `compares` is total, so the build proves its `assert!`s.
+- **Tests,** written with `expect` itself: each matcher's results, and the exact text of its failures, against texts built with `line!()`. The test `compares` is total, so the build proves its claims.
 - **Planted bugs.** For each matcher, a bug in `matches` fails the build, and a bug in its text fails a test. The pull requests list them.
 
 ## Pitfalls
 
-- **The first argument of `expect_that_pure!`, `expect_that_io!` and `verify_that_why!` is a `&mut`.** Write `expect_that_io!(&mut recorder, ..)` for a recorder of the test's own, `expect_that_pure!(log, ..)` in a runner's body, and `verify_that_pure!(why, ..)` where `why` is already a `&mut Text`.
+- **The first argument of `expect_that_pure!`, `expect_that_io!` and `verify_that_why!` is a `&mut`.** Write `expect_that_io!(&mut recorder, ..)` for a recorder of the test's own, `expect_that_pure!(log, ..)` in a runner's body, and `verify_that_why!(why, ..)` where `why` is already a `&mut Text`.
 - **A value captured by a runner's body loses what the proof knew of it:** in `let x = 5; check(|..| { verify_that_pure!(x + 1, ..) })` the sum may overflow. Make such values inside the body.
 - **A test that prints needs `requires io { [] ≡ io.old }` and `always io { ⊤ }`,** and in a `#![total]` crate, `#[partial]`. A helper that prints needs only `always io { ⊤ }`, so that it can be called after other IO.
 - **`assert!` in a test of a confined crate prints nothing** when it fails. Prefer `expect_that_io!` (or, on the runner, `verify_that_pure!`), which shows both sides.
@@ -229,4 +229,4 @@ impl Matcher<u64> for Even {
 - **A text matcher's pattern prints as bytes** (`b"fn"`), even when the value is a `&str`.
 - **There is no `field!` macro.** Rattle takes only numbers, `true`, `false` and paths for a macro's variables in ghost text, so a macro can't write `t.kind` into `ghost get`. Write the `Part` impl, as above.
 - **A `Part`'s field has to be visible to its ghost text,** so a field of another crate's struct must be `pub`.
-- **Import the macros by name in another crate:** `use expect::{expect_that, verify_that, elements_are};`. A macro of another crate isn't in scope otherwise.
+- **Import the macros by name in another crate:** `use expect::{expect_that_pure, verify_that_pure, elements_are};`. A macro of another crate isn't in scope otherwise.

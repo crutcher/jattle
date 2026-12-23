@@ -169,7 +169,7 @@ belongs to.
   there is no `field!` macro.
 - **`&mut` and macros:** `&mut $why` fails when the argument is itself a `&mut` parameter. Take a
   `&mut` expression.
-- **Macros from another crate** are imported by name: `use expect::{expect_that, …}`.
+- **Macros from another crate** are imported by name: `use expect::{expect_that_pure, …}`.
 - **IO in a `#![total]` crate:** a test that prints is `#[partial]`, and so is a `Property::holds`
   that calls `check`'s generators. A test with `assert_that_panics!` declares `always io { ⊤ }` and `panics_only_if { ⊤ }`.
 - **A generator's value is a fact only if the generator says so:** `check`'s `Gen` has `gives`, and

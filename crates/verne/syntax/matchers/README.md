@@ -9,7 +9,7 @@
 ## A test
 
 ```rattle
-use expect::{expect_that, Recorder};
+use expect::{expect_that_io, Recorder};
 use lexer::token::Kind;
 use syntax_matchers::{lex, tok, tokens_are};
 
@@ -98,7 +98,7 @@ The parser's conformance test runs `tests/conformance/parser/check` on each file
 ## Pitfalls
 
 - **`Kind` has no `PartialEq`,** so compare kinds with `kind_is`, not `eq`. Deriving one would cost `syntax` a proof that grows with the square of its 127 kinds.
-- **Import `expect`'s macros by name** (`use expect::{expect_that, verify_that};`). A macro of another crate isn't in scope otherwise.
+- **Import `expect`'s macros by name** (`use expect::{expect_that_io, verify_that_why};`). A macro of another crate isn't in scope otherwise.
 - **The tests print,** so each is `#[partial]` with `requires io { [] ≡ io.old }` and `always io { ⊤ }`.
 - **`tree_is` compares the green tree, not the diagnostics or the values** of the `.tree` files. Those wait on literal reading (#69, #70).
 - **The tree tests take Julia's text as it is,** with real tabs written `\t`. `green_text` drops lines that don't read, so check the count of lines too where it matters.

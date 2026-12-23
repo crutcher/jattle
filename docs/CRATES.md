@@ -22,7 +22,7 @@ function opts out only with a reason that it states:
 - **`#[partial]`:** it prints, through `show::report` (whose `std::io::write` is partial), or it is a
   test.
 - **`panics_only_if { ⊤ }`:** it is a test whose `assert!` can fail (until it moves to the runner,
-  #943), or `expect`'s `assert_that`, which aborts by design.
+  #943), or `expect`'s `assert_that_panics!`, which aborts by design.
 
 `tools/python/crate_docs.py` checks both marks. A library that doesn't have one yet is listed in its
 `PENDING_MARKS`, with the issue that adds it.
