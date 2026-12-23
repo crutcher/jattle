@@ -27,7 +27,7 @@ from Rattle.base.specs use Value, bool, int, nothing, ok, thrown
 from native.Bool use eqb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit
-from Rattle.lower.specs.Desugar use PType, tname, tcurly
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters
 from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn
@@ -59,6 +59,8 @@ sat_add a b = min (a + b) top
 pub record Def : Type 0 where
   pub names : List (List ℕ)
   pub nargs : ℕ
+  -- Whether the last parameter collects the rest of the call's arguments (`ys...`, #739).
+  pub isva : Bool
   pub body : Res
   -- Where the definition starts (#642).
   pub site : ℕ
@@ -562,7 +564,28 @@ for_node go c later it body b =
 abbrev pub type_op : Option PType → Build → LOperand × Build
 type_op (some (tname t)) b = (l_global main t, b)
 type_op (some (tcurly h ns)) b = emit (l_call (l_global core (bytes "apply_type") ∷ l_global main h ∷ map (l_global main) ns)) b
+type_op (some tva_any) b = (l_global core (bytes "Any"), b)
+type_op (some (tva t)) b = (l_global main t, b)
 type_op none b = (l_global core (bytes "Any"), b)
+
+-- Whether a parameter takes the rest of a call's arguments (#739).
+abbrev pub is_va : Option PType → Bool
+is_va (some tva_any) = true
+is_va (some (tva t)) = true
+is_va other = false
+
+-- Whether the last parameter does: the method's body is then `isva`, and its signature ends in
+-- `Vararg` of the last type.
+abbrev pub last_va : List (Option PType) → Bool
+last_va [] = false
+last_va (t ∷ []) = is_va t
+last_va (t ∷ u ∷ ts) = last_va (u ∷ ts)
+
+-- Whether only the last parameter can (Julia's error otherwise; not supported yet).
+abbrev pub va_ok : List (Option PType) → Bool
+va_ok [] = true
+va_ok (t ∷ []) = true
+va_ok (t ∷ u ∷ ts) = not (is_va t) && va_ok (u ∷ ts)
 
 abbrev pub type_ops : List (Option PType) → Build → List LOperand × Build
 type_ops [] b = ([], b)
@@ -581,16 +604,20 @@ declared f b = emit_ l_latestworld (emit_ (l_declare_function f) b)
 abbrev pub fn_decl_node : List ℕ → Build → LOperand × Build
 fn_decl_node f b = emit (l_atom (l_global main f)) (declared f b)
 
--- A method: declared; its `define_method` (its types; its body the next of the program's), the world
--- advanced again; and the function the value, as 1.14 lowers one.
-abbrev pub method_node : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
-method_node f at ns ts body b =
+-- A method, its parameters' kinds allowed (`va_ok`).
+abbrev pub method_built : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
+method_built f at ns ts body b =
   let b0 = declared f b in
   let to = type_ops ts b0 in
   let b1 = to.1 in
   let b2 = emit_ (l_define_method f to.0 (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
-  let b3 = add_def (record { names = ns; nargs = sat_add (length ts) 1; body = body; site = at }) b2 in
+  let b3 = add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = body; site = at }) b2 in
   emit (l_atom (l_global main f)) (emit_ l_latestworld b3)
+
+-- A method: declared; its `define_method` (its types; its body the next of the program's), the world
+-- advanced again; and the function the value, as 1.14 lowers one.
+abbrev pub method_node : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
+method_node f at ns ts body b = cond (va_ok ts) (method_built f at ns ts body b) (unsupported b)
 
 abbrev pub cmp : ℕ → Ctx → Res → Build → LOperand × Build
 cmp zero c x b = unsupported b
@@ -628,19 +655,19 @@ lower_build names k r =
   let res = cmp fuel c0 r (empty_at k) in
   emit_ (l_ret res.0) res.1
 
-abbrev pub linear_of : List (List ℕ) → ℕ → Option ℕ → Build → Linear
-linear_of names nargs site b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;
-  slotnames = names ++ replicate (Build.extra b) []; nargs = nargs; site = site }
+abbrev pub linear_of : List (List ℕ) → ℕ → Bool → Option ℕ → Build → Linear
+linear_of names nargs isva site b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;
+  slotnames = names ++ replicate (Build.extra b) []; nargs = nargs; isva = isva; site = site }
 
 abbrev pub lower_at : List (List ℕ) → ℕ → Res → Linear
-lower_at names k r = linear_of names 0 none (lower_build names k r)
+lower_at names k r = linear_of names 0 false none (lower_build names k r)
 
 abbrev pub defs_at : List (List ℕ) → ℕ → Res → List Def
 defs_at names k r = Build.defs (lower_build names k r)
 
 -- A method's body lowered: its code, `#self#` and its parameters the arguments.
 abbrev pub body_of : Def → Linear
-body_of d = linear_of (Def.names d) (Def.nargs d) (some (Def.site d)) (lower_build (Def.names d) 0 (Def.body d))
+body_of d = linear_of (Def.names d) (Def.nargs d) (Def.isva d) (some (Def.site d)) (lower_build (Def.names d) 0 (Def.body d))
 
 abbrev pub lower : List (List ℕ) → Res → Linear
 lower names r = lower_at names 0 r

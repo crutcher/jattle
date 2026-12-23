@@ -604,7 +604,8 @@ def gen_def_run_program(c):
     too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
     `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples `(1, true)`
     and `()` as atoms (#739). Now and then a default for the last parameter, and calls that leave it
-    out (#739). Ends with `nothing`, so that no function is the outcome."""
+    out (#739); or a Vararg last parameter (`b...`, `b::Int...`), called with one argument fewer or
+    more (#739). Ends with `nothing`, so that no function is the outcome."""
     names = [b"f", b"g", b"h"]
     params = [b"a", b"b"]
     ops = [b"+", b"-", b"*", b"==", b"<", b"&", b"|"]
@@ -651,10 +652,14 @@ def gen_def_run_program(c):
         ps = params[:arity]
         typed = [p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type", b"::Union{Int, Bool}",
                       b"::Tuple{Int, Bool}", b"::Union{Bool, DataType}"][c.draw(9)] for p in ps]
-        # Now and then the last parameter has a default, which may read the ones before it (#739).
-        default = arity > 0 and c.draw(2) == 0
+        # Now and then the last parameter has a default, which may read the ones before it, or takes
+        # the rest of the arguments as a tuple (#739).
+        k_last = c.draw(3) if arity > 0 else 3
+        default, vararg = k_last == 0, k_last == 1
         if default:
             typed[-1] += b" = " + expr(1, ps[:-1], me)
+        elif vararg:
+            typed[-1] = ps[-1] + [b"", b"::Int", b"::Bool"][c.draw(2)] + b"..."
         sig = me + b"(" + b", ".join(typed) + b")"
         body = expr(2, ps, me)
         k = c.draw(2)
@@ -669,6 +674,9 @@ def gen_def_run_program(c):
         defined.append((me, arity))
         if default:
             defined.append((me, arity - 1))
+        if vararg:
+            defined.append((me, arity - 1))
+            defined.append((me, arity + 1))
         return text
 
     stmts = [definition() for _ in range(1 + c.draw(2))]
