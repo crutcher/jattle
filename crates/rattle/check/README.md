@@ -16,7 +16,7 @@ expected and what was found.
 
 ```rust
 use check::{check, edgy, vec_of, words, Choices, Config, Gen, Property};
-use expect::{eq, note, verify_that};
+use expect::{eq, note, verify_that_why};
 
 struct AddsBack;
 

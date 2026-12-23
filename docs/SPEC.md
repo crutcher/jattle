@@ -220,7 +220,9 @@ The spec is a definitional interpreter in AnTT over IR and the heap model, with 
 ### Command line
 
 The driver that reads files and writes output is proved memory safe and free of panics. Its
-functional claim is that it prints the output trace that `run` gives.
+functional claim is that it prints the output trace that `run` gives. That is proved up to a pure
+pseudo-main (`cli::session`, every effect as data), which a thin `main` performs, accepted by
+inspection and checked byte for byte ([ADR 0002](../adr/0002-prove-to-a-proxy-at-the-boundary/README.md)).
 
 ## How Rattle shapes the design
 
