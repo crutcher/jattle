@@ -20,7 +20,7 @@ no value, only a span (reading literals is #69, #70).
 | Module | What it has |
 |---|---|
 | `bytes` | Classes of ASCII bytes: digits, identifier bytes, space, line breaks. |
-| `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Verne's kinds keep their names, and `syntax_matchers::julia` projects them. |
+| `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it (`lex-no_end`). As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Verne's kinds keep their names, and `syntax_matchers::julia` projects them. |
 | `widths` | Over [`utf8`](../../util/utf8)'s decoding (#778): `char_width` and `text_width`, Julia's `textwidth`; `char_count`, Julia's `length`; `is_space_char`, Base's `isspace` (#533). |
 | `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
 | `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words; `is_identifier`, Julia's `Base.isidentifier` (one identifier, valid UTF-8, not `true` or `false`), which `types` uses to show a name. |
@@ -42,12 +42,16 @@ Each function's contract is that it returns what its namesake in the spec return
 | [`Unicode.antt`](specs/Unicode.antt) | The classes outside ASCII, as range tables. **Generated.** |
 | [`Kinds.antt`](specs/Kinds.antt) | `code`: each kind's place in `enum Kind`. **Generated.** |
 | [`Lex.antt`](specs/Lex.antt) | `lex`: the tokens of a source text. The spec of the crate. |
+| [`End.antt`](specs/End.antt) | `no_end`: that no token is `EndMarker`. The parser's contracts use it too. |
 | [`Stack.antt`](specs/Stack.antt) | How a token changes the literals that are open, innermost first. |
 
 [`lemmas/`](lemmas) holds what other crates import, as `Rattle.lexer.specs.Lemmas.*`
 ([`specs/Lemmas.antt`](specs/Lemmas.antt) lists them). `Lex.antt` there has facts that hold of any
 lexer that meets the spec: each token takes its first byte and no more than there is (`*-fits`),
-`lex-total` (the lengths add up to the source's: lossless), and `tokens-nonempty`. The others
+`lex-total` (the lengths add up to the source's: lossless), and `tokens-nonempty`. `End.antt` has
+`lex-no_end`: no token is `EndMarker` (`no_end`), with a lemma `*-real` for each function that makes a
+token. The parser still takes `no_end` as a premise (`parse_all`'s `ends`); using `lex-no_end` there to
+drop it is what #702 has left. The others
 (`Unicode`, `Scan`, `Numbers`, `Literals`, `Stack`, `Kinds`, `Members`) serve the proofs of
 the module of the same name. [`proofs/`](proofs) holds the crate's own answers and loop invariants.
 
@@ -66,8 +70,8 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
 ## How it is checked
 
 - **Proofs:** the crate is `#![total]`, and every function is proved to return what the spec
-  returns; `tokenize` is proved equal to `lex`. Losslessness is proved of the spec (`lex-total`),
-  so it holds of `tokenize`. `bazel build //crates/verne/lexer` is the verdict; an edit reproves in about
+  returns; `tokenize` is proved equal to `lex`. Losslessness (`lex-total`) and that no
+  token is `EndMarker` (`lex-no_end`) are proved of the spec, so they hold of `tokenize`. `bazel build //crates/verne/lexer` is the verdict; an edit reproves in about
   8 s (`tools/python/crate_size.py --time lexer`).
 - **The spec against Julia:** [`tools/python/spec_lex.py`](../../../tools/python/spec_lex.py) evaluates `lex` with
   AnTT (after [`tools/shell/spec_check.sh`](../../../tools/shell/spec_check.sh)) and compares it with Julia's

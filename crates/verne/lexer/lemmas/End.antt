@@ -1,0 +1,265 @@
+-- No token that the lexer's spec makes is the end marker (#702): so a parser that peeks `EndMarker` has
+-- read every token. One lemma for each function of `Lex.antt` that makes a token, named after it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.utf8.specs use decode
+from Rattle.lexer.specs.Bytes use is_digit, is_identifier_start, is_space
+from Rattle.lexer.specs.End use no_end, not_end
+from Rattle.lexer.specs.Lex use
+    ampersand, backslash, backtick, bar, based, block_rest, caret, checked, chunk_kind, closing_kind, code, colon,
+    comment, comment_extent, digit_run, dollar, dot, equals, exclaim, exponent, first, fraction, greater, hex, identifier_rest, inside,
+    less, lex, lookup, minus, next, non_ascii,
+    non_ascii_char, non_ascii_error, non_ascii_symbol, number, number_rest, operator, operator_token, percent, plus,
+    prefixed, prime, quote, Step, slash, star, step, token, tokens, whitespace_rest, with_equals, with_suffix, word, word_kind, words
+from Rattle.lexer.types use
+    BinInt, Float, HexInt, Identifier, Minus, OctInt, Prime, UnicodeOperator, literals-Mode as Mode,
+    token-Kind as Kind, token-Token as Token
+from native.Bool use eqb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- A token that isn't the end marker.
+abbrev pub Real : Token → Type 0
+Real t = not_end t.kind ≡ true
+
+-- What holds of both arms holds of the choice. For the functions that have too many arms for `grind`.
+pub cond-both : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → P x → P y → P (cond b x y)
+cond-both P true x y px py = px
+cond-both P false x y px py = py
+
+-- ---- Whitespace and comments
+
+pub whitespace_rest-real : (seen : Bool) (skip : ℕ) (text : List ℕ) → Real (whitespace_rest seen skip text)
+whitespace_rest-real seen skip [] = grind
+whitespace_rest-real seen (suc skip) (c ∷ rest) = whitespace_rest-real seen skip rest
+whitespace_rest-real seen zero (c ∷ rest) =
+    let w = (decode c rest).width - 1 in
+    grind (whitespace_rest-real true w rest, whitespace_rest-real false w rest)
+
+pub block_rest-real : (paired : Bool) (outer previous : ℕ) (text : List ℕ) → Real (block_rest paired outer previous text)
+block_rest-real paired outer previous [] = refl
+block_rest-real paired zero previous (c ∷ rest) =
+    grind (block_rest-real true 1 c rest, block_rest-real false zero c rest)
+block_rest-real paired (suc outer) previous (c ∷ rest) =
+    grind (block_rest-real true (suc (suc outer)) c rest, block_rest-real true (suc outer - 1) c rest,
+      block_rest-real false (suc outer) c rest)
+
+pub comment-real : (text : List ℕ) → Real (comment text)
+unfolding checked comment_extent
+comment-real [] = grind
+comment-real (c ∷ rest) = grind (block_rest-real true 0 c rest)
+
+-- ---- Words
+
+-- No entry of a table of words gives the end marker.
+abbrev pub all_real : List (List ℕ × Kind) → Bool
+all_real [] = true
+all_real (entry ∷ entries) = not_end entry.1 && all_real entries
+
+pub lookup-real : (text : List ℕ) (table : List (List ℕ × Kind)) (otherwise : Kind) → all_real table ≡ true
+    → not_end otherwise ≡ true → not_end (lookup text table otherwise) ≡ true
+lookup-real text [] otherwise entries other = other
+lookup-real text (entry ∷ table) otherwise entries other = grind (entries, lookup-real text table otherwise, other)
+
+pub word_kind-real : (text : List ℕ) → not_end (word_kind text) ≡ true
+word_kind-real text = lookup-real text words Identifier refl refl
+
+pub word-real : (c : ℕ) (rest : List ℕ) → Real (word c rest)
+word-real c rest =
+    let w = (decode c rest).width in
+    word_kind-real (take (w + identifier_rest (drop (w - 1) rest)) (c ∷ rest))
+
+-- ---- Characters outside ASCII
+
+pub non_ascii_error-real : (width p : ℕ) → Real (non_ascii_error width p)
+unfolding non_ascii_error
+non_ascii_error-real width p = grind
+
+pub non_ascii_symbol-real : (width p : ℕ) → Real (non_ascii_symbol width p)
+unfolding non_ascii_symbol
+non_ascii_symbol-real width p = grind (non_ascii_error-real width p)
+
+pub with_equals-real : (width : ℕ) (k : Kind) (after : List ℕ) → not_end k ≡ true → Real (with_equals width k after)
+unfolding with_equals
+with_equals-real width k after real = grind (real)
+
+pub non_ascii_char-real : (valid : Bool) (width p : ℕ) (after : List ℕ) → Real (non_ascii_char valid width p after)
+unfolding non_ascii_char
+non_ascii_char-real valid width p after =
+    grind (whitespace_rest-real false 0 after, with_equals-real width Minus after refl,
+      with_equals-real width (UnicodeOperator p) after refl, non_ascii_symbol-real width p)
+
+pub non_ascii-real : (c : ℕ) (rest : List ℕ) → Real (non_ascii c rest)
+non_ascii-real c rest = let d = decode c rest in non_ascii_char-real d.valid d.width d.point (drop (d.width - 1) rest)
+
+-- ---- Numbers
+
+pub exponent-real : (text : List ℕ) → Real (exponent text)
+exponent-real text = grind
+
+pub fraction-real : (text : List ℕ) → Real (fraction text)
+fraction-real text = grind (exponent-real (drop (digit_run is_digit text) text))
+
+pub based-real : (kind : Kind) (had_digits : Bool) (after : List ℕ) → not_end kind ≡ true → Real (based kind had_digits after)
+based-real kind had_digits after real = grind (real)
+
+pub hex-real : (text : List ℕ) → Real (hex text)
+hex-real text =
+    grind (λ (had : Bool) (after : List ℕ). based-real Float had after refl,
+      λ (had : Bool) (after : List ℕ). based-real HexInt had after refl)
+
+pub prefixed-real : (text : List ℕ) → Real (prefixed text)
+prefixed-real [] = refl
+prefixed-real (c ∷ rest) =
+    grind (hex-real rest, λ (had : Bool) (after : List ℕ). based-real BinInt had after refl,
+      λ (had : Bool) (after : List ℕ). based-real OctInt had after refl)
+
+pub number_rest-real : (from_dot lone_zero : Bool) (text : List ℕ) → Real (number_rest from_dot lone_zero text)
+number_rest-real from_dot lone_zero text = grind (fraction-real (drop 1 text), exponent-real text, prefixed-real text)
+
+pub number-real : (c : ℕ) (rest : List ℕ) → Real (number c rest)
+number-real c rest =
+    let count = digit_run is_digit rest in
+    number_rest-real (eqb c 46) (eqb c 48 && eqb count 0) (drop count rest)
+
+-- ---- Operators
+
+pub star-real : (rest : List ℕ) → Real (star rest)
+unfolding star
+star-real rest = grind
+
+pub caret-real : (rest : List ℕ) → Real (caret rest)
+unfolding caret
+caret-real rest = grind
+
+pub dollar-real : (rest : List ℕ) → Real (dollar rest)
+unfolding dollar
+dollar-real rest = grind
+
+pub percent-real : (rest : List ℕ) → Real (percent rest)
+unfolding percent
+percent-real rest = grind
+
+pub backslash-real : (rest : List ℕ) → Real (backslash rest)
+unfolding backslash
+backslash-real rest = grind
+
+pub equals-real : (rest : List ℕ) → Real (equals rest)
+unfolding equals
+equals-real rest = grind
+
+pub exclaim-real : (rest : List ℕ) → Real (exclaim rest)
+unfolding exclaim
+exclaim-real rest = grind
+
+pub greater-real : (rest : List ℕ) → Real (greater rest)
+unfolding greater
+greater-real rest = grind
+
+pub less-real : (rest : List ℕ) → Real (less rest)
+unfolding less
+less-real rest = grind
+
+pub colon-real : (rest : List ℕ) → Real (colon rest)
+unfolding colon
+colon-real rest = grind
+
+pub bar-real : (rest : List ℕ) → Real (bar rest)
+unfolding bar
+bar-real rest = grind
+
+pub ampersand-real : (rest : List ℕ) → Real (ampersand rest)
+unfolding ampersand
+ampersand-real rest = grind
+
+pub slash-real : (rest : List ℕ) → Real (slash rest)
+unfolding slash
+slash-real rest = grind
+
+pub plus-real : (rest : List ℕ) → Real (plus rest)
+unfolding plus
+plus-real rest = grind
+
+pub minus-real : (last : Option Kind) (rest : List ℕ) → Real (minus last rest)
+unfolding minus
+minus-real last rest = grind
+
+pub dot-real : (last : Option Kind) (rest : List ℕ) → Real (dot last rest)
+unfolding dot
+dot-real last rest = grind (number-real 46 rest)
+
+pub operator_token-real : (last : Option Kind) (c : ℕ) (rest : List ℕ) → Real (operator_token last c rest)
+unfolding operator_token
+operator_token-real last c rest =
+    grind (star-real rest, caret-real rest, dollar-real rest, percent-real rest, backslash-real rest, equals-real rest,
+      exclaim-real rest, greater-real rest, less-real rest, colon-real rest, bar-real rest, ampersand-real rest,
+      slash-real rest, plus-real rest, minus-real last rest, dot-real last rest, non_ascii-real c rest)
+
+-- A suffix changes no kind.
+pub with_suffix-real : (t : Token) (text : List ℕ) → Real t → Real (with_suffix t text)
+unfolding with_suffix
+with_suffix-real t text real = grind (real)
+
+pub operator-real : (last : Option Kind) (c : ℕ) (rest : List ℕ) → Real (operator last c rest)
+operator-real last c rest = with_suffix-real _ (c ∷ rest) (operator_token-real last c rest)
+
+-- ---- Code and literals
+
+pub first-real : (last : Option Kind) (c : ℕ) (rest : List ℕ) → Real (first last c rest)
+first-real last c rest =
+    let numbers = cond-both Real (is_digit c) _ _ (number-real c rest) (operator-real last c rest) in
+    let words = cond-both Real (is_identifier_start c) _ _ (word-real c rest) numbers in
+    let comments = cond-both Real (eqb c 35) _ _ (comment-real rest) words in
+    cond-both Real (is_space c) _ _ (whitespace_rest-real (eqb c 10) 0 rest) comments
+
+-- A step whose token isn't the end marker.
+abbrev pub RealStep : Step → Type 0
+RealStep s = Real s.token
+
+pub quote-real : (last : Option Kind) (modes : List Mode) (rest : List ℕ) → RealStep (quote last modes rest)
+quote-real last modes rest = grind
+
+pub backtick-real : (modes : List Mode) (rest : List ℕ) → RealStep (backtick modes rest)
+backtick-real modes rest = grind
+
+pub prime-real : (last : Option Kind) (modes : List Mode) (rest : List ℕ) → RealStep (prime last modes rest)
+prime-real last modes rest = grind (with_suffix-real (token Prime 1) (39 ∷ rest) refl)
+
+pub code-real : (last : Option Kind) (modes : List Mode) (c : ℕ) (rest : List ℕ) → RealStep (code last modes c rest)
+unfolding code
+code-real last modes c rest =
+    let plain : RealStep (step (first last c rest) modes) = first-real last c rest in
+    let primes = cond-both RealStep (eqb c 39) _ _ (prime-real last modes rest) plain in
+    let backticks = cond-both RealStep (eqb c 96) _ _ (backtick-real modes rest) primes in
+    cond-both RealStep (eqb c 34) _ _ (quote-real last modes rest) backticks
+
+pub chunk_kind-real : (m : Mode) → not_end (chunk_kind m) ≡ true
+chunk_kind-real m = grind
+
+pub closing_kind-real : (m : Mode) → not_end (closing_kind m) ≡ true
+closing_kind-real m = grind
+
+pub inside-real : (last : Option Kind) (m : Mode) (modes : List Mode) (c : ℕ) (rest : List ℕ)
+    → RealStep (inside last m modes c rest)
+unfolding inside
+inside-real last m modes c rest = grind (word-real c rest, closing_kind-real m, chunk_kind-real m)
+
+-- ---- A text
+
+pub next-real : (last : Option Kind) (modes : List Mode) (c : ℕ) (rest : List ℕ) → RealStep (next last modes c rest)
+next-real last [] c rest = code-real last [] c rest
+next-real last (m ∷ modes) c rest = grind (inside-real last m modes c rest, code-real last (m ∷ modes) c rest)
+
+pub tokens-no_end : (fuel : ℕ) (last : Option Kind) (modes : List Mode) (text : List ℕ)
+    → no_end (tokens fuel last modes text) ≡ true
+tokens-no_end zero last modes text = refl
+tokens-no_end (suc fuel) last modes [] = refl
+tokens-no_end (suc fuel) last modes (c ∷ rest) =
+    let s = next last modes c rest in
+    grind (next-real last modes c rest, tokens-no_end fuel (some s.token.kind) s.modes (drop s.token.length (c ∷ rest)))
+
+-- No token of a text is the end marker.
+pub lex-no_end : (text : List ℕ) → no_end (lex text) ≡ true
+lex-no_end text = tokens-no_end _ none [] text
