@@ -1,14 +1,15 @@
 # `convert`'s MethodError shows `Core.TypeEgal{T}` for a type-valued argument
 
-Found by RFC 06's follow-up, item 2 (what a Julia version changes), on 2026-12-23. Written for the
-Julia 1.14 patches work to adopt as a bug of its own: it is the same family as #776
-(`776-typeegal-signatures` there), in a place that patch doesn't reach.
+Found by RFC 06's follow-up, item 2 (what a Julia version changes), on 2026-12-23. **Adopted by the Julia
+1.14 patches work as #916,** and fixed there in one commit with #776, its family. The catch-up of the same
+evening reran it: `typeegal_repro.jl` exits 0 on the patches build that has the fix (1.14.0-rc1.12), and 1 on rc1.
+The last section sweeps what that fix doesn't reach.
 
 | | |
 |---|---|
-| Verne issue | none yet; the family is [#776](https://github.com/crutcher/verne/issues/776) |
+| Verne issue | [#916](https://github.com/crutcher/verne/issues/916); the family is [#776](https://github.com/crutcher/verne/issues/776) |
 | Kind | Error text |
-| Affects | 1.14.0-rc1, the 2026-12-23 nightly (1.15.0-DEV.1397) and the 1.14 patches build (1.14.0-rc1.10), in the default mode and under `--compile=min`; 1.13.5 and 1.12.6 are right |
+| Affects | 1.14.0-rc1 and the 2026-12-23 nightly (1.15.0-DEV.1397), in the default mode and under `--compile=min`; 1.13.5 and 1.12.6 are right. The 1.14 patches build had it as 1.14.0-rc1.10, and is right since 1.14.0-rc1.11 |
 | Source | `base/errorshow.jl`, `showerror(io, ex::MethodError)`, the `convert` branch (rc1 lines 245-256): it prints `arg_types_param[2]`, the argument's dispatch type |
 | Upstream | None found for the message (searched 2026-12-23, `TypeEgal` in JuliaLang/julia's issues) |
 | Suites | `errorshow` |
@@ -25,7 +26,7 @@ signatures (`show_tuple_as_call`); `convert`'s own sentence prints the type thro
 
 Every place a type value goes into a slot typed for something else, so the message is common:
 
-| Program | 1.13.5 | 1.14.0-rc1, nightly, patches build |
+| Program | 1.13.5 | 1.14.0-rc1, nightly, patches build 1.14.0-rc1.10 |
 |---|---|---|
 | `push!(Int[], Float64)` | `Cannot convert an object of type Type{Float64} to an object of type Int64` | `... of type Core.TypeEgal{Float64} to ...` |
 | `a = [1]; a[1] = Float64` | the same | the same as above |
@@ -37,9 +38,9 @@ Every place a type value goes into a slot typed for something else, so the messa
 
 ## Fix
 
-Print the argument's type as #776's patch prints a signature's: `Type{T}` for `Core.TypeEgal{T}`, in
-`showerror`'s `convert` branch (and in `print_with_compare`'s comparison, so the colouring still
-marks what differs). The test belongs in `test/errorshow.jl`, beside #776's.
+*Done as described, in #776's commit.* Print the argument's type as #776's patch prints a signature's:
+`Type{T}` for `Core.TypeEgal{T}`, in `showerror`'s `convert` branch (and in `print_with_compare`'s comparison,
+so the colouring still marks what differs). The test belongs in `test/errorshow.jl`, beside #776's.
 
 ## What is 1.14's design, not this bug
 
@@ -66,3 +67,27 @@ Verne must model them (RFC 06's compile-mode rule):
 
 Unchanged in every version: `Base.Fix1(convert, Int)` (`Fix1{typeof(convert), Type{Int64}}`),
 `Ref(Int)`, `Some(Int)`, `map(typeof, Int[])` and `[typeof(x) for x in Int[]]` (both `DataType[]`).
+
+## What the fix doesn't reach
+
+*Catch-up, 2026-12-23.* The patches work left three leads: `Core.TypeEgal` inside another type, such as
+`ComposedFunction`'s, and the messages of `@inferred` and `invoke`. `probes/typeegal_sweep.jl` prints 49 texts
+that could name a type's type, on 1.13.5, rc1, the nightly and 1.14.0-rc1.12
+(`probes/expected/typeegal_sweep.txt`). On 1.13.5, 0 show `Core.TypeEgal`; on rc1 and the nightly, 24; on the
+patches build, 11. The fix clears every message about an argument that is a type. The 11 left:
+
+| Where | Text on 1.14.0-rc1.12 | Kind |
+|---|---|---|
+| A type parameter, in `typeof` or in an error's signature: `Int ∘ sin`, `Iterators.map(Int, 1:2)`, `splat(Int)`, `Broadcast.broadcasted(Int, [1])`, a closure over a type (7 texts) | `no method matching f(::ComposedFunction{Core.TypeEgal{Int64}, typeof(sin)}, ::Int64)` | 1.14's design. That is the type's name: `Type{Int64}` there would name another type |
+| The stack frame of a call inside a `ComposedFunction` | `(::ComposedFunction{Core.TypeEgal{Int64}, typeof(sqrt)})(x::Float64; …)` | the same |
+| `@inferred`, when the function returns a type | `return type Core.TypeEgal{Int64} does not match inferred return type Union{Nothing, Core.TypeEgal{Int64}}` | what inference answers. Julia's own tests expect the spelling |
+| `Base.infer_return_type(() -> Int)` | `Core.TypeEgal{Int64}` | the same |
+| `invoke` with a signature written with `Core.Typeof`, and an argument that doesn't fit | `in invoke: argument type error, expected Tuple{Core.TypeEgal{Int64}}, got a value of type Tuple{DataType}` | the program's own type, printed back |
+
+- **`invoke` shows it only if the program's signature has it.** `Tuple{Type{Int}}` prints as written, on every version.
+  Its `MethodError` with a `Core.Typeof` signature showed it on rc1, and the fix clears that one.
+- **Not every wrapper has it.** `Base.Fix1(Int, 1)` and `Returns(Int)` hold `Type{Int64}`, through `_stable_typeof`
+  (`base/operators.jl:989`), and a user's `struct W{F}; f::F; end` holds `DataType`. `repr(Int ∘ sin)` is `Int64 ∘ sin`.
+- **No new bug.** Verne copies these: whatever prints a type parameter must print `Core.TypeEgal{Int64}` where 1.14
+  binds one by design. #944 binds one by mistake: that, #918 and #930 are real faults of behaviour (RFC 06,
+  Evidence).

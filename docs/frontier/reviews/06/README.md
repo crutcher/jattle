@@ -135,10 +135,11 @@ reference in every driver; it defaults to juliaup's `julia +1.14.0-rc1`.
 | `builtin_rows.jl` | Inference's answer for each row of the builtins table, at concrete and `Any` argument types, on the Julia it runs on |
 | `compare_versions.jl` | `versions/comparison.txt`: each version's answers against rc1's |
 | `versions/LABEL/` | `run.jl LABEL` and `random_cases.jl LABEL` (both modes), and the builtins rows, for `1.12.6`, `rc1`, `nightly-20261223` and `patched` (the 1.14 patches build) |
-| `typeegal.md`, `typeegal_repro.jl` | `convert`'s error text shows `Core.TypeEgal{T}`, written for the Julia patches work; and which of 1.14's `TypeEgal` changes are its design |
+| `typeegal.md`, `typeegal_repro.jl` | `convert`'s error text shows `Core.TypeEgal{T}` (#916, fixed on the patches build); the texts that fix doesn't reach (catch-up); and which of 1.14's `TypeEgal` changes are its design |
 | `wide_corpus.txt`, `wide_results.tsv`, `wide_summary.txt` | `random_cases.jl wide`: 1,200 held-out cases, seed 20261224, the generator committed (`0413824`) before the reference ran |
 | `versions.sh` | Reruns item 2: each Julia named by an environment variable (`JULIA_1_12`, `JULIA_RC1`, `JULIA_NIGHTLY`, `JULIA_PATCHED`), one at a time |
-| `probes/` | One-off programs behind single claims, each with rc1's output in `probes/expected/`: `findall.jl` (over a generator it consults inference, over an array it doesn't), `matmul.jl` (LinearAlgebra's `promote_op` sites), `filters.jl` (folding decided by types), `where_inference_runs.jl` (top level against a function, in four modes and 1.12.6), `typeegal_dispatch.jl` (1.13.5 against rc1) and `typeegal_errors.jl` |
+| `probes/` | One-off programs behind single claims, each with rc1's output in `probes/expected/`: `findall.jl` (over a generator it consults inference, over an array it doesn't), `matmul.jl` (LinearAlgebra's `promote_op` sites), `filters.jl` (folding decided by types), `where_inference_runs.jl` (top level against a function, in four modes and 1.12.6), `typeegal_dispatch.jl` (1.13.5 against rc1) and `typeegal_errors.jl`. From the catch-up: `broadcast_types.jl` (#918, with its two changes for a running rc1, `broadcast_types_918.jl` and `broadcast_types_918b.jl`), `sparam.jl` (#930 and #944) and `typeegal_sweep.jl` |
+| `versions/catchup.txt` | Item 2's runs repeated on 1.14.0-rc1.12 and on rc1 with #918's first change: no answer moves, and why these cases can't see #918 |
 
 ## Item 1: how often programs reach inference
 
@@ -245,6 +246,7 @@ The follow-up's five items are done (RFC 06, Follow-up work). What is left, and 
 - **At each Julia version bump.** Run `versions.sh` and `compare_versions.jl`; the builtins rows
   (`versions/*/builtins_*.tsv`) are what stage 1's `tfunc` column would hold. `probes/typeegal_errors.jl`
   shows whether the `TypeEgal` error text is fixed.
-- **The `TypeEgal` error text** is written up for the Julia patches work in `typeegal.md`; nothing was
-  filed upstream.
+- **The `TypeEgal` error text** is #916, fixed on the patches build; nothing was filed upstream.
+- **Held-out cases with types and structs.** None of the 152, 200 or 1,200 cases has a broadcast with a type as an
+  argument, or a struct. The next generator should have both: that is where 1.14 changed answers (#918, #930, #944).
 
