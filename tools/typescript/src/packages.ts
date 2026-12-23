@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Pack, publish, use, start and verify packages: Rattle crates, and AnTT libraries (docs/PACKAGING.md). The registry's server, its website and
- * its searches are in a repository of their own, den.
+ * its searches are in a repository of their own, maston.
  *
  *     bun tools/typescript/src/packages.ts pack [DIR] [-o FILE]                  a package's archive
  *     bun tools/typescript/src/packages.ts pack --workspace FILE --member CRATE
@@ -10,18 +10,18 @@
  *     bun tools/typescript/src/packages.ts add SCOPE/CRATE[@VERSION] [--test]    from the folder that uses it: a
  *                                       Rattle package, a Bazel module that uses Rattle, or an AnTT project
  *     bun tools/typescript/src/packages.ts new SCOPE/CRATE [--theory]            a crate, or an AnTT library
- *     bun tools/typescript/src/packages.ts sync [DIR]                            what den.toml stands for: a crate's
+ *     bun tools/typescript/src/packages.ts sync [DIR]                            what maston.toml stands for: a crate's
  *                                       Bazel files, or AnTT's project file and the libraries that it mounts
- *                                       (--locked fails if den.lock would change)
+ *                                       (--locked fails if maston.lock would change)
  *     bun tools/typescript/src/packages.ts update [SCOPE/CRATE] [--breaking]     newer versions of what is used here
  *     bun tools/typescript/src/packages.ts registry DIR [--url URL]              makes a folder a registry, whose
  *                                       own URL is file://DIR; URL is where it is served, if it is
  *     bun tools/typescript/src/packages.ts verify SCOPE/CRATE[@VERSION] | --all
  *         [--rattle DIR] [--work DIR] [--jobs N] [--parallel N] [--cpus LIST] [--no-upload]
  *
- * `pack` and `publish` with no DIR, in a folder with a `den-workspace.toml` and no `den.toml`, take that workspace.
- * Every command takes `--registry URL` (default $DEN_REGISTRY, or http://127.0.0.1:8737). The token is $DEN_TOKEN
- * or ~/.config/den/token. Rattle's folder is --rattle, $RATTLE, the `--override_module=rattle=` of ./user.bazelrc,
+ * `pack` and `publish` with no DIR, in a folder with a `maston-workspace.toml` and no `maston.toml`, take that workspace.
+ * Every command takes `--registry URL` (default $MASTON_REGISTRY, or http://127.0.0.1:8737). The token is $MASTON_TOKEN
+ * or ~/.config/maston/token. Rattle's folder is --rattle, $RATTLE, the `--override_module=rattle=` of ./user.bazelrc,
  * or ../rattle/rattle. `verify --parallel N` proves N packages at a time, each with --jobs, in WORK/w1 to WORK/wN.
  */
 import { lstatSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
@@ -59,8 +59,8 @@ import { type Run, verify } from "../lib/packages/verify.ts";
 import { Workspace } from "../lib/packages/workspace.ts";
 
 const DEFAULT_REGISTRY = "http://127.0.0.1:8737";
-const TOKEN_FILE = "~/.config/den/token";
-const WORKSPACE_FILE = "den-workspace.toml";
+const TOKEN_FILE = "~/.config/maston/token";
+const WORKSPACE_FILE = "maston-workspace.toml";
 // Python's tar has headers that this tool's doesn't.
 const MOST_TAR_BYTES = 2 * mostTar(LIMITS);
 
@@ -123,7 +123,7 @@ function parseCommand(env: Environment, argv: string[]): Args {
     throw new UsageError(`${command} needs a ${command === "registry" ? "folder" : "package"}`);
   }
   const given = values["registry"];
-  const registry = typeof given === "string" ? given : env.env["DEN_REGISTRY"] || DEFAULT_REGISTRY;
+  const registry = typeof given === "string" ? given : env.env["MASTON_REGISTRY"] || DEFAULT_REGISTRY;
   return { command, registry, positional, values };
 }
 
@@ -141,12 +141,12 @@ function count(args: Args, key: string, otherwise: number): number {
 }
 
 function readToken(env: Environment): string {
-  const set = env.env["DEN_TOKEN"]?.trim();
+  const set = env.env["MASTON_TOKEN"]?.trim();
   if (set) return set;
   const file = expandUser(env, TOKEN_FILE);
   const token = isFile(file) ? readText(file).trim() : "";
   if (!token) {
-    throw new PackagesError(`this needs a token: set DEN_TOKEN, or put one in ${file} (\`den token NAME\` makes one)`);
+    throw new PackagesError(`this needs a token: set MASTON_TOKEN, or put one in ${file} (\`maston token NAME\` makes one)`);
   }
   env.err(`packages: using the token in ${file}`);
   return token;
@@ -160,7 +160,7 @@ function workspaceFile(env: Environment, args: Args): string | undefined {
   const given = text(args, "workspace");
   if (given !== undefined || args.positional !== undefined) return given;
   const here = (name: string) => isFile(join(env.cwd, name));
-  return !here("den.toml") && here(WORKSPACE_FILE) ? WORKSPACE_FILE : undefined;
+  return !here("maston.toml") && here(WORKSPACE_FILE) ? WORKSPACE_FILE : undefined;
 }
 
 interface Packed {
@@ -228,7 +228,7 @@ function chosenMembers(ws: Workspace, only: string): string[] {
 
 /**
  * Whether the published archive holds this one's tar. Bun and Python compress the same tar to different bytes, so
- * a version that den's `publish` sent has another sha256 when it is packed here.
+ * a version that maston's `publish` sent has another sha256 when it is packed here.
  */
 async function sameContents(client: Client, name: string, version: string, old: string, data: Uint8Array): Promise<boolean> {
   const theirs = await client.download(moduleName(name), version);
@@ -347,7 +347,7 @@ async function verifyCommand(env: Environment, args: Args): Promise<number> {
   const wanted = args.positional ? splitSpec(args.positional) : undefined;
   const client = new Client(args.registry, upload ? tokenFor(env, args.registry) : undefined);
   const rattle = rattlePath(env, text(args, "rattle"));
-  const work = resolve(env.cwd, expandUser(env, text(args, "work") || "~/.cache/den/verify"));
+  const work = resolve(env.cwd, expandUser(env, text(args, "work") || "~/.cache/maston/verify"));
 
   let targets: [string, string][];
   if (wanted) {

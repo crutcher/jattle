@@ -13,7 +13,7 @@ import {
   type Table,
   theoriesOf,
   tomlWithDependency,
-  writtenByDen,
+  writtenByMaston,
 } from "./consumer.ts";
 import { compareVersions, isCompatible, moduleName, parse } from "./manifest.ts";
 import { checkPackage, Client, isObject, type Json, type PackageInfo, PackagesError, type Version } from "./registry.ts";
@@ -43,9 +43,9 @@ export function showsTheSame(info: PackageInfo, a: string, b: string): boolean |
 
 export async function update(ctx: Context, registry: string, only: string | undefined, options: { breaking?: boolean; rattle?: string } = {}): Promise<void> {
   if (only !== undefined) checkPackage(only);
-  const [tomlFile, moduleFile] = [join(ctx.cwd, "den.toml"), join(ctx.cwd, "MODULE.bazel")];
+  const [tomlFile, moduleFile] = [join(ctx.cwd, "maston.toml"), join(ctx.cwd, "MODULE.bazel")];
   const inToml = isFile(tomlFile);
-  if (!inToml && !isFile(moduleFile)) throw new PackagesError("there is no den.toml or MODULE.bazel here");
+  if (!inToml && !isFile(moduleFile)) throw new PackagesError("there is no maston.toml or MODULE.bazel here");
   const file = inToml ? tomlFile : moduleFile;
   const old = readText(file);
 
@@ -84,7 +84,7 @@ export async function update(ctx: Context, registry: string, only: string | unde
   }
   writeFileSync(file, text);
   try {
-    if (inToml && (existsSync(join(ctx.cwd, PROJECT)) || writtenByDen(moduleFile))) await syncAny(ctx, client.registry, ".", options.rattle);
+    if (inToml && (existsSync(join(ctx.cwd, PROJECT)) || writtenByMaston(moduleFile))) await syncAny(ctx, client.registry, ".", options.rattle);
   } catch (e) {
     writeFileSync(file, old);
     throw e;

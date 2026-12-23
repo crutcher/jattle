@@ -47,7 +47,7 @@ import {
 } from "./registry.ts";
 
 const BCR = "https://bcr.bazel.build";
-export const GENERATED_HEADER = "# Written by `den sync` from den.toml. Don't edit.\n";
+export const GENERATED_HEADER = "# Written by `maston sync` from maston.toml. Don't edit.\n";
 const OVERRIDE = /local_path_override\(\s*module_name\s*=\s*"rattle",\s*path\s*=\s*("(?:[^"\\\n]|\\.)*")/;
 const BAZEL_DEP = /^bazel_dep\s*\([^()]*\)/gm;
 
@@ -117,15 +117,15 @@ export function rattleCommit(path: string): string {
 
 // Files
 
-/** Adds the registry lines that are missing, den's before any other. */
+/** Adds the registry lines that are missing, maston's before any other. */
 export function bazelrcWithRegistry(text: string, registry: string): string {
   const all = lines(text);
-  const den = `--registry=${registry}/bazel`;
+  const maston = `--registry=${registry}/bazel`;
   const comment = (line: string) => line.trimStart().startsWith("#");
   const uses = (line: string) => line.includes("--registry=") && !comment(line);
   const first = all.findIndex(uses);
-  if (!all.some((line) => uses(line) && line.split(/\s+/).includes(den))) {
-    all.splice(first >= 0 ? first : all.length, 0, `common ${den}`);
+  if (!all.some((line) => uses(line) && line.split(/\s+/).includes(maston))) {
+    all.splice(first >= 0 ? first : all.length, 0, `common ${maston}`);
   }
   const bcr = new RegExp(String.raw`--registry=${escape(BCR)}/?(\s|$)`);
   if (!all.some((line) => !comment(line) && bcr.test(line))) {
@@ -142,21 +142,21 @@ function ensureBazelrc(folder: string, registry: string): void {
 }
 
 export function readManifest(ctx: Context, folder: string): Manifest {
-  const file = join(folder, "den.toml");
+  const file = join(folder, "maston.toml");
   if (!isFile(resolve(ctx.cwd, file))) throw new PackagesError(`there is no ${file}`);
   return parse(readText(resolve(ctx.cwd, file)));
 }
 
-export const writtenByDen = (file: string) => isFile(file) && readText(file).startsWith(GENERATED_HEADER);
+export const writtenByMaston = (file: string) => isFile(file) && readText(file).startsWith(GENERATED_HEADER);
 
-/** Writes MODULE.bazel and BUILD.bazel from den.toml, unless someone else wrote those that are there. */
+/** Writes MODULE.bazel and BUILD.bazel from maston.toml, unless someone else wrote those that are there. */
 export function syncFolder(ctx: Context, folder: string, rattle?: string): Manifest {
   const m = readManifest(ctx, folder);
   if (m.kind !== "library") throw new PackagesError(`a ${m.kind} has no use for Bazel files of its own`);
   const [moduleFile, buildFile] = ["MODULE.bazel", "BUILD.bazel"].map((name) => resolve(ctx.cwd, folder, name)) as [string, string];
   for (const file of [moduleFile, buildFile]) {
-    if (existsSync(file) && !writtenByDen(file)) {
-      throw new PackagesError(`${file} wasn't written by den, so it stays; move it away to let \`packages.ts sync\` write it`);
+    if (existsSync(file) && !writtenByMaston(file)) {
+      throw new PackagesError(`${file} wasn't written by maston, so it stays; move it away to let \`packages.ts sync\` write it`);
     }
   }
   const before = !rattle && isFile(moduleFile) ? OVERRIDE.exec(readText(moduleFile))?.[1] : undefined;
@@ -167,9 +167,9 @@ export function syncFolder(ctx: Context, folder: string, rattle?: string): Manif
   return m;
 }
 
-// AnTT libraries. AnTT reads them from folders, so each project has those that it uses in one, `.den`.
+// AnTT libraries. AnTT reads them from folders, so each project has those that it uses in one, `.maston`.
 
-const FOLDER = ".den";
+const FOLDER = ".maston";
 export const PROJECT = "antt-project.json";
 
 /** Rattle's folder has AnTT's beside it. */
@@ -217,27 +217,27 @@ export async function layOut(
 
 const inProject = { antt: `${FOLDER}/antt`, theory: (name: string) => `${FOLDER}/theories/${name}` };
 
-/** The [theories] of a den.toml with no [package], for a project that uses packages and isn't one. */
+/** The [theories] of a maston.toml with no [package], for a project that uses packages and isn't one. */
 export function theoriesOf(text: string): Map<string, string> {
   let data: unknown;
   try {
     data = Bun.TOML.parse(text);
   } catch (e) {
-    throw new PackagesError(`den.toml doesn't parse: ${e instanceof Error ? e.message : String(e)}`);
+    throw new PackagesError(`maston.toml doesn't parse: ${e instanceof Error ? e.message : String(e)}`);
   }
   const theories = isObject(data) ? (data["theories"] ?? {}) : {};
   if (!isObject(data) || Object.keys(data).some((k) => k !== "theories") || !isObject(theories)) {
-    throw new PackagesError("a den.toml with no [package] can only have [theories]");
+    throw new PackagesError("a maston.toml with no [package] can only have [theories]");
   }
   return new Map(Object.entries(theories).map(([k, v]) => [checkPackage(k), checkVersion(v)]));
 }
 
 export const isPackage = (text: string) => /^\s*\[\s*package\s*\]/m.test(text);
 
-/** Fetches what an AnTT project's den.toml lists, and mounts it in the project's own antt-project.json. */
+/** Fetches what an AnTT project's maston.toml lists, and mounts it in the project's own antt-project.json. */
 async function syncTheory(ctx: Context, registry: string, dir: string, rattle?: string, isLocked = false): Promise<void> {
   const folder = resolve(ctx.cwd, dir);
-  const text = readText(join(folder, "den.toml"));
+  const text = readText(join(folder, "maston.toml"));
   const file = join(folder, PROJECT);
   const old = isFile(file) ? readText(file) : "";
   let project: Json = {};
@@ -258,7 +258,7 @@ async function syncTheory(ctx: Context, registry: string, dir: string, rattle?: 
     next = anttProject(m, inProject);
     const places = Object.values(mounts);
     if (old && old !== next && !(project["name"] === libraryName(m.name) && places.length && places.every(ours))) {
-      throw new PackagesError(`${join(dir, PROJECT)} wasn't written by den, so it stays; move it away to let \`packages.ts sync\` write it`);
+      throw new PackagesError(`${join(dir, PROJECT)} wasn't written by maston, so it stays; move it away to let \`packages.ts sync\` write it`);
     }
   } else {
     if (!old) throw new PackagesError(`there is no ${join(dir, PROJECT)} to mount the theories in`);
@@ -275,17 +275,17 @@ async function syncTheory(ctx: Context, registry: string, dir: string, rattle?: 
   const locked = oldLock ? readLock(oldLock) : new Map();
   const wanted = await client.resolve(roots, (message) => warn(ctx, message));
   const isCurrent = locked.size === wanted.size && [...wanted].every(([name, version]) => locked.get(name)?.version === version);
-  if (isLocked && !isCurrent) throw new PackagesError(`${join(dir, LOCK)} doesn't fit den.toml; run \`packages.ts sync\` without --locked, and commit it`);
+  if (isLocked && !isCurrent) throw new PackagesError(`${join(dir, LOCK)} doesn't fit maston.toml; run \`packages.ts sync\` without --locked, and commit it`);
   const fetched = await layOut(client, wanted, join(folder, FOLDER), anttFolder(rattlePath(ctx, rattle)), locked);
   const lock = lockText(fetched);
   if (lock !== oldLock && !isLocked) writeFileSync(lockFile, lock);
   if (next !== old) writeFileSync(file, next);
 }
 
-/** Writes what den.toml stands for, for whatever it is that stands in the folder. */
+/** Writes what maston.toml stands for, for whatever it is that stands in the folder. */
 export async function syncAny(ctx: Context, registry: string, dir: string, rattle?: string, isLocked = false): Promise<string> {
-  const file = resolve(ctx.cwd, dir, "den.toml");
-  if (!isFile(file)) throw new PackagesError(`there is no ${join(dir, "den.toml")}`);
+  const file = resolve(ctx.cwd, dir, "maston.toml");
+  if (!isFile(file)) throw new PackagesError(`there is no ${join(dir, "maston.toml")}`);
   const text = readText(file);
   if (isPackage(text) && parse(text).kind !== "theory") {
     if (isLocked) throw new PackagesError("--locked is for an AnTT project; for a crate, build with Bazel's --lockfile_mode=error");
@@ -302,7 +302,7 @@ export async function sync(ctx: Context, registry: string, dir = ".", rattle?: s
 
 export type Table = "dependencies" | "test-dependencies" | "theories";
 
-/** den.toml with the dependency set in its table, and the rest of the file as it was. */
+/** maston.toml with the dependency set in its table, and the rest of the file as it was. */
 export function tomlWithDependency(text: string, name: string, version: string, title: Table): string {
   const all = lines(text);
   const key = new RegExp(String.raw`^(\s*(["'])${escape(name)}\2\s*=\s*)(["'])[^"']*\3(.*)$`);
@@ -355,7 +355,7 @@ export function moduleWithDependency(text: string, module: string, version: stri
   return `${text}bazel_dep(name = "${module}", version = "${version}")\n`;
 }
 
-/** The bazel_deps that can be den packages, as name to version. */
+/** The bazel_deps that can be maston packages, as name to version. */
 export function moduleDependencies(text: string): Map<string, string> {
   const found = new Map<string, string>();
   for (const [call] of text.matchAll(BAZEL_DEP)) {
@@ -425,7 +425,7 @@ export async function add(
   const label = `["@${moduleName(name)}//:${crateName(name)}"]`;
 
   const place = (file: string) => join(ctx.cwd, file);
-  const [tomlFile, moduleFile] = [place("den.toml"), place("MODULE.bazel")];
+  const [tomlFile, moduleFile] = [place("maston.toml"), place("MODULE.bazel")];
   const oldToml = isFile(tomlFile) ? readText(tomlFile) : "";
   const isAntt = isPackage(oldToml) ? parse(oldToml).kind === "theory" : isFile(place(PROJECT)) && !isFile(moduleFile);
 
@@ -433,7 +433,7 @@ export async function add(
     if (!isTheory) throw new PackagesError(`${name} is a Rattle crate, and an AnTT library can use only AnTT libraries`);
     const next = tomlWithDependency(oldToml, name, version, "theories");
     const listed = isPackage(next) ? parse(next).theories[name] : theoriesOf(next).get(name);
-    if (listed !== version) throw new PackagesError(`can't edit den.toml safely; add "${name}" = "${version}" by hand`);
+    if (listed !== version) throw new PackagesError(`can't edit maston.toml safely; add "${name}" = "${version}" by hand`);
     writeFileSync(tomlFile, next);
     try {
       await syncTheory(ctx, client.registry, ".", options.rattle);
@@ -459,34 +459,34 @@ export async function add(
     const newText = tomlWithDependency(oldToml, name, version, title);
     const updated = parse(newText);
     const now = { dependencies: updated.dependencies, "test-dependencies": updated.testDependencies, theories: updated.theories }[title];
-    if (now[name] !== version) throw new PackagesError(`can't edit den.toml safely; add "${name}" = "${version}" by hand`);
+    if (now[name] !== version) throw new PackagesError(`can't edit maston.toml safely; add "${name}" = "${version}" by hand`);
     if (entry["rattle"] && entry["rattle"] !== own.rattle) {
       const theirs = clean(entry["rattle"]).slice(0, 12);
       warn(ctx, `${name} ${version} was published for Rattle ${theirs}, not ${own.rattle.slice(0, 12)}`);
     }
     writeFileSync(tomlFile, newText);
     ensureBazelrc(ctx.cwd, client.registry);
-    if (writtenByDen(moduleFile)) syncFolder(ctx, ".");
+    if (writtenByMaston(moduleFile)) syncFolder(ctx, ".");
     else ctx.out("run `packages.ts sync` to write the Bazel files");
     report([isTheory ? `theories = ${label}, and in specs/ and proofs/: ${asImport}` : `deps = ${label}`]);
     return;
   }
 
-  if (!isFile(moduleFile)) throw new PackagesError(`there is no den.toml, MODULE.bazel or ${PROJECT} here`);
-  if (options.test) throw new PackagesError("--test needs a den.toml; MODULE.bazel has one kind of dependency");
+  if (!isFile(moduleFile)) throw new PackagesError(`there is no maston.toml, MODULE.bazel or ${PROJECT} here`);
+  if (options.test) throw new PackagesError("--test needs a maston.toml; MODULE.bazel has one kind of dependency");
   const oldText = readText(moduleFile);
   if (!isTheory) await refuseClash(client, moduleDependencies(oldText), undefined, name, version);
   const rules = typeof entry["rules"] === "string" && entry["rules"] ? entry["rules"] : RULES_VERSION;
-  const oldRules = moduleDependencies(oldText).get("den/rules");
+  const oldRules = moduleDependencies(oldText).get("maston/rules");
   const withRules =
-    oldRules !== undefined && compareVersions(oldRules, rules) >= 0 ? oldText : moduleWithDependency(oldText, "den.rules", rules);
+    oldRules !== undefined && compareVersions(oldRules, rules) >= 0 ? oldText : moduleWithDependency(oldText, "maston.rules", rules);
   writeFileSync(moduleFile, moduleWithDependency(withRules, moduleName(name), version));
   ensureBazelrc(ctx.cwd, client.registry);
   if (!/^bazel_dep\s*\([^()]*"rattle"/m.test(oldText)) {
     warn(ctx, 'MODULE.bazel also needs bazel_dep(name = "rattle") and a local_path_override for it');
   }
   report([
-    `load("@den.rules//:defs.bzl", "rattle_binary")   # in place of @rattle//bazel:rules.bzl; it has rattle_library too`,
+    `load("@maston.rules//:defs.bzl", "rattle_binary")   # in place of @rattle//bazel:rules.bzl; it has rattle_library too`,
     isTheory ? `theories = ${label}, and in specs/ and proofs/: ${asImport}` : `deps = ${label}`,
   ]);
 }
@@ -576,7 +576,7 @@ export async function newPackage(
     warn(ctx, `the scope \`${scope}\` is reserved, so only an administrator can publish this`);
   }
   const files: Record<string, string> = {
-    "den.toml": toToml(m),
+    "maston.toml": toToml(m),
     "README.md": `# ${crate}: what it does\n`,
     ...(options.theory
       ? { "src/Lib.antt": NEW_THEORY, ".gitignore": `/${FOLDER}\n/${PROJECT}\n` }

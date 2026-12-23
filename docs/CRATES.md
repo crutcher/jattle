@@ -128,7 +128,7 @@ between the summary and **How it is checked**.
   by hand only after it (spill 049). The README's **How it is checked** tells the story, and the ledger lists the
   claims.
 - **Size:** under `tools/typescript/src/crate_size.ts`'s budget, or with an issue to split it (#143).
-- **Published:** a library is a member of `den-workspace.toml`, or is under its `[unpublished]` with a reason
+- **Published:** a library is a member of `maston-workspace.toml`, or is under its `[unpublished]` with a reason
   ([PACKAGING.md](PACKAGING.md)). A test checks it.
 - **Listed:** a library has a row in its group's README (`crates/GROUP/README.md`, which
   `crate_docs.ts` checks), and a lemma library one in its crate's row; a tool, in

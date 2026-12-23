@@ -75,17 +75,17 @@ test --test_output=errors
 `;
 
 const moduleFile = (rattle: string, module: string, version: string, rules: string) => `\
-module(name = "den_check")
+module(name = "maston_check")
 
 bazel_dep(name = "rattle")
 local_path_override(module_name = "rattle", path = "${rattle}")
 
-bazel_dep(name = "den.rules", version = "${rules}")
+bazel_dep(name = "maston.rules", version = "${rules}")
 bazel_dep(name = "${module}", version = "${version}")
 `;
 
 const theoryBuildFile = (label: string, axioms: string) => `\
-load("@den.rules//:defs.bzl", "theories_logic")
+load("@maston.rules//:defs.bzl", "theories_logic")
 
 theories_logic(
     name = "logic",
@@ -95,7 +95,7 @@ theories_logic(
 `;
 
 const buildFile = (label: string, axioms: string, tested: boolean) => `\
-load("@den.rules//:defs.bzl", "rattle_binary"${tested ? ', "rattle_test"' : ""})
+load("@maston.rules//:defs.bzl", "rattle_binary"${tested ? ', "rattle_test"' : ""})
 
 rattle_binary(
     name = "probe",
@@ -133,7 +133,7 @@ export function tail(text: string, lines = 40): string {
     .join("\n");
 }
 
-/** The den packages below this one in `bazel mod graph`, each with the version that Bazel picked. */
+/** The maston packages below this one in `bazel mod graph`, each with the version that Bazel picked. */
 export function resolved(graph: unknown, module: string): Record<string, string> {
   const found = new Map<string, string>();
   const visit = (node: unknown): void => {
@@ -145,7 +145,7 @@ export function resolved(graph: unknown, module: string): Record<string, string>
         const at = key.indexOf("@");
         const name = at < 0 ? key : key.slice(0, at);
         const version = at < 0 ? "" : key.slice(at + 1);
-        if (name.includes(".") && name !== "den.rules" && version && version !== "_" && name !== module) found.set(packageName(name), version);
+        if (name.includes(".") && name !== "maston.rules" && version && version !== "_" && name !== module) found.set(packageName(name), version);
         visit(below);
       }
     }

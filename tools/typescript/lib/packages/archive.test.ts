@@ -69,7 +69,7 @@ test("round trip and determinism", () => {
   expect(m).toEqual(MANIFEST);
   expect(files.get("src/lib.rt")).toEqual(bytes("fn f() {}\n"));
   expect(files.has("notes.txt")).toBe(false);
-  for (const name of ["den.toml", "MODULE.bazel", "BUILD.bazel", "LICENSE", "README.md", "proofs/P.antt"]) {
+  for (const name of ["maston.toml", "MODULE.bazel", "BUILD.bazel", "LICENSE", "README.md", "proofs/P.antt"]) {
     expect(files.has(name)).toBe(true);
   }
   expect(write(files)).toEqual(first);
@@ -107,7 +107,7 @@ test.each(["src/BUILD", "src/BUILD.bazel", "src/defs.bzl", "proofs/WORKSPACE", "
 test.each(["BUILD.bazel", "MODULE.bazel"])("refuses a changed %s", (name) => {
   const files = filesOf();
   files.set(name, Buffer.concat([files.get(name)!, Buffer.from("genrule()\n")]));
-  expect(() => read(write(files))).toThrow("den writes");
+  expect(() => read(write(files))).toThrow("maston writes");
 });
 
 test.each(["proofs/run.sh", "specs/x.rt", "lemmas/x"])("only .antt beside the source: %s", (name) => {
@@ -220,7 +220,7 @@ test("a theory: what is packed, and a path beyond ASCII", () => {
   put("antt-project.json", "not the generated one\n");
   const files = theory();
   expect([...files.keys()].sort()).toEqual([
-    "BUILD.bazel", "LICENSE", "MODULE.bazel", "PROOFS.md", "README.md", "antt-project.json", "den.toml",
+    "BUILD.bazel", "LICENSE", "MODULE.bazel", "PROOFS.md", "README.md", "antt-project.json", "maston.toml",
     "src/Lib.antt", "src/S¹.antt",
   ]);
   expect(files.get("src/S¹.antt")).toEqual(bytes("-- circle\n"));
@@ -261,28 +261,28 @@ test.each(["antt-project.json", "defs.bzl"])("a library can't have %s", (name) =
   expect(() => check(plus(name))).toThrow("no place");
 });
 
-const RULES = manifest({ ...COMMON, name: "den/rules", kind: "rules" });
+const RULES = manifest({ ...COMMON, name: "maston/rules", kind: "rules" });
 
 test("the rules: what is packed, and what they can't have", () => {
   put("defs.bzl", "# rules\n");
   const files = read(pack(crate, RULES)).files;
   files.delete("PROOFS.md");
-  expect([...files.keys()].sort()).toEqual(["BUILD.bazel", "LICENSE", "MODULE.bazel", "README.md", "defs.bzl", "den.toml"]);
+  expect([...files.keys()].sort()).toEqual(["BUILD.bazel", "LICENSE", "MODULE.bazel", "README.md", "defs.bzl", "maston.toml"]);
   for (const name of ["src/lib.rt", "src/Lib.antt", "antt-project.json", "other.bzl"]) {
     expect(() => check(withFile(files, name))).toThrow("no place");
   }
-  expect(() => check(withFile(files, "BUILD.bazel", "genrule()\n"))).toThrow("den writes");
+  expect(() => check(withFile(files, "BUILD.bazel", "genrule()\n"))).toThrow("maston writes");
   files.delete("defs.bzl");
   expect(() => check(files)).toThrow("a rules needs a defs.bzl");
 });
 
 test("the rules in ./rules pack as they are", () => {
   const folder = join(import.meta.dir, "rules");
-  const text = readFileSync(join(folder, "den.toml"), "utf8");
+  const text = readFileSync(join(folder, "maston.toml"), "utf8");
   const { manifest: m, files } = read(pack(folder, parse(text)));
-  expect(m.name).toBe("den/rules");
+  expect(m.name).toBe("maston/rules");
   expect(m.version).toBe(RULES_VERSION);
-  expect(new TextDecoder().decode(files.get("den.toml"))).toBe(text);
+  expect(new TextDecoder().decode(files.get("maston.toml"))).toBe(text);
 });
 
 // The format lists no PROOFS.md for the rules, and archive.ts takes one.

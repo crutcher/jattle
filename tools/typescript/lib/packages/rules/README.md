@@ -4,7 +4,7 @@
 package that is an AnTT library.
 
 ```starlark
-load("@den.rules//:defs.bzl", "rattle_binary")
+load("@maston.rules//:defs.bzl", "rattle_binary")
 
 rattle_binary(
     name = "app",

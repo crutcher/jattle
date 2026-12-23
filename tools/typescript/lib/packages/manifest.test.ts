@@ -34,12 +34,12 @@ test("the generated files are the Python's", () => {
   );
   expect(moduleBazel(m)).toBe(
     'module(name = "acme.thing", version = "1.0.0")\n\nbazel_dep(name = "rattle")\n' +
-      'bazel_dep(name = "den.rules", version = "0.1.0")\n' +
+      'bazel_dep(name = "maston.rules", version = "0.1.0")\n' +
       'bazel_dep(name = "a.b", version = "0.1.0")\nbazel_dep(name = "a.c", version = "0.2.0")\n' +
       'bazel_dep(name = "a.z", version = "1.0.0")\n',
   );
   expect(buildBazel(m)).toBe(
-    'load("@den.rules//:defs.bzl", "rattle_library")\n\nrattle_library(\n    name = "thing",\n' +
+    'load("@maston.rules//:defs.bzl", "rattle_library")\n\nrattle_library(\n    name = "thing",\n' +
       '    visibility = ["//visibility:public"],\n    deps = ["@a.b//:b", "@a.z//:z"],\n' +
       '    test_deps = ["@a.c//:c"],\n    axioms = ["a.b", "c*"],\n    large = False,\n    threads = 2,\n)\n',
   );
@@ -175,10 +175,10 @@ test("a theory's files, byte for byte", () => {
   expect([...generated(m).keys()]).toEqual(["MODULE.bazel", "BUILD.bazel", "antt-project.json"]);
   expect(moduleBazel(m)).toBe(
     'module(name = "acme.six", version = "0.1.0")\n\nbazel_dep(name = "rattle")\n' +
-      'bazel_dep(name = "den.rules", version = "0.1.0")\nbazel_dep(name = "acme.numbers", version = "0.1.0")\n' +
+      'bazel_dep(name = "maston.rules", version = "0.1.0")\nbazel_dep(name = "acme.numbers", version = "0.1.0")\n' +
       'bazel_dep(name = "other.numbers", version = "0.2.0")\n',
   );
-  expect(buildBazel(m)).toBe(`load("@den.rules//:defs.bzl", "antt_theory")
+  expect(buildBazel(m)).toBe(`load("@maston.rules//:defs.bzl", "antt_theory")
 
 antt_theory(
     name = "six",
@@ -213,7 +213,7 @@ test("what holds nothing is left out", () => {
   const m = six({ build: { axioms: [] } });
   expect(files(m)["antt-project.json"]).toBe('{\n  "name": "acme_six"\n}\n');
   expect(buildBazel(m)).toBe(
-    'load("@den.rules//:defs.bzl", "antt_theory")\n\nantt_theory(\n    name = "six",\n' +
+    'load("@maston.rules//:defs.bzl", "antt_theory")\n\nantt_theory(\n    name = "six",\n' +
       '    visibility = ["//visibility:public"],\n    library_name = "acme_six",\n    folder = "theories/acme/six",\n)\n',
   );
   expect(toToml(six())).toEndWith('rules = "0.1.0"\nantt = []\n');
@@ -238,7 +238,7 @@ test("AnTT's libraries: their folders, order, extensions and toolchain", () => {
   expect(extensions(all)).toEqual(["nat", "char", "string"]);
   for (const one of ["native", "reals", "reals_classical"]) expect(extensions([one])).toEqual(["nat"]);
   expect(extensions(["std", "collections", "seplogic"])).toBeUndefined();
-  // A manifest may have them in any order; what den writes has this one.
+  // A manifest may have them in any order; what maston writes has this one.
   const read = parse(toToml(six()).replace("antt = []", 'antt = ["native", "std"]'));
   expect(read.antt).toEqual(["std", "native"]);
 });
@@ -274,17 +274,17 @@ test("a crate's theories: in [theories], in MODULE.bazel and in BUILD.bazel", ()
   expect(() => manifest({ ...m, theories: { "z/b": "1.0.0", "z/thing": "1.0.0" } })).not.toThrow();
 });
 
-const RULES = { name: "den/rules", version: "0.1.0", description: "Rules", license: "MIT", rattle: COMMIT, kind: "rules" };
+const RULES = { name: "maston/rules", version: "0.1.0", description: "Rules", license: "MIT", rattle: COMMIT, kind: "rules" };
 
 test("the rules' files, byte for byte", () => {
   const m = manifest(RULES);
   expect(toToml(m)).toBe(
-    `[package]\nname = "den/rules"\nversion = "0.1.0"\ndescription = "Rules"\nlicense = "MIT"\nkind = "rules"\n\n` +
+    `[package]\nname = "maston/rules"\nversion = "0.1.0"\ndescription = "Rules"\nlicense = "MIT"\nkind = "rules"\n\n` +
       `[toolchain]\nrattle = "${COMMIT}"\n`,
   );
   expect(parse(toToml(m))).toEqual(m);
   expect(files(m)).toEqual({
-    "MODULE.bazel": 'module(name = "den.rules", version = "0.1.0")\n\nbazel_dep(name = "rattle")\n',
+    "MODULE.bazel": 'module(name = "maston.rules", version = "0.1.0")\n\nbazel_dep(name = "rattle")\n',
     "BUILD.bazel": 'exports_files(["defs.bzl"])\n',
   });
 });
@@ -310,8 +310,8 @@ test.each([
   ["std in [build]", withLines("[build]\nstd = false\n"), "only for a crate"],
   ["an axiom with no `.`", withLines('[build]\naxioms = ["lem"]\n'), "whole names"],
   ["another kind", theoryText.replace('"theory"', '"proof"'), "library, theory or rules"],
-  ["the rules under another name", toToml(manifest(RULES)).replace("den/rules", "acme/rules"), "only package"],
-  ["den/rules as a theory", theoryText.replace("acme/six", "den/rules"), "only package"],
+  ["the rules under another name", toToml(manifest(RULES)).replace("maston/rules", "acme/rules"), "only package"],
+  ["maston/rules as a theory", theoryText.replace("acme/six", "maston/rules"), "only package"],
   ["rules with rules", toToml(manifest(RULES)) + 'rules = "0.1.0"\n', "for libraries and theories"],
   ["rules with antt", toToml(manifest(RULES)) + 'antt = ["std"]\n', "only for a theory"],
   ["rules with a crate", toToml(manifest(RULES)) + '[dependencies]\n"a/b" = "0.1.0"\n', "can't depend on a crate"],

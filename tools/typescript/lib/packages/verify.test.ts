@@ -11,7 +11,7 @@ const COMMIT = "a".repeat(40);
 function archiveOf(tests: boolean, build: Record<string, string[]> = {}): Uint8Array {
   const m = manifest({ name: "acme/thing", version: "0.1.0", description: "A thing", license: "MIT", rattle: COMMIT, build });
   const files = {
-    "den.toml": toToml(m),
+    "maston.toml": toToml(m),
     "MODULE.bazel": moduleBazel(m),
     "BUILD.bazel": buildBazel(m),
     "src/lib.rt": tests ? "#[test]\nfn t() {}\n" : "fn f() {}\n",
@@ -172,7 +172,7 @@ async function verifySix(runner: Run, axioms: string[] = []) {
     name: "acme/thing", version: "0.1.0", description: "A thing", license: "MIT", rattle: COMMIT,
     kind: "theory", antt: ["std"], build: { axioms },
   });
-  const files = [...generated(m), ["den.toml", toToml(m)], ["src/Lib.antt", "-- l\n"]] as [string, string][];
+  const files = [...generated(m), ["maston.toml", toToml(m)], ["src/Lib.antt", "-- l\n"]] as [string, string][];
   served = write(new Map(files.map(([name, text]) => [name, new TextEncoder().encode(text)])));
   mkdirSync(join(temp, "rattle/antt/lib"), { recursive: true });
   return run(runner);
@@ -198,9 +198,9 @@ test("a proved theory: AnTT in empty caches, then a crate's logic", async () => 
   ]);
   expect(readFileSync(join(tree, "theories/acme/thing/src/Lib.antt"), "utf8")).toBe("-- l\n");
   const build = readFileSync(join(temp, "work/check/BUILD.bazel"), "utf8");
-  expect(build).toContain('load("@den.rules//:defs.bzl", "theories_logic")');
+  expect(build).toContain('load("@maston.rules//:defs.bzl", "theories_logic")');
   expect(build).toContain('axioms = [],\n    theories = ["@acme.thing//:thing"],');
-  expect(readFileSync(join(temp, "work/check/MODULE.bazel"), "utf8")).toContain('bazel_dep(name = "den.rules", version = "0.1.0")');
+  expect(readFileSync(join(temp, "work/check/MODULE.bazel"), "utf8")).toContain('bazel_dep(name = "maston.rules", version = "0.1.0")');
   expect(commands.some((c) => c.includes("//:logic"))).toBe(true);
   expect(commands.at(-1)).toContain("shutdown");
 });
@@ -235,11 +235,11 @@ test("what `antt report` found", () => {
   }
 });
 
-test("a crate's probe is built by den.rules", async () => {
+test("a crate's probe is built by maston.rules", async () => {
   served = archiveOf(true);
   await run(fake([]));
   expect(readFileSync(join(temp, "work/check/BUILD.bazel"), "utf8")).toContain(
-    'load("@den.rules//:defs.bzl", "rattle_binary", "rattle_test")',
+    'load("@maston.rules//:defs.bzl", "rattle_binary", "rattle_test")',
   );
-  expect(readFileSync(join(temp, "work/check/MODULE.bazel"), "utf8")).toContain('bazel_dep(name = "den.rules", version = "0.1.0")');
+  expect(readFileSync(join(temp, "work/check/MODULE.bazel"), "utf8")).toContain('bazel_dep(name = "maston.rules", version = "0.1.0")');
 });

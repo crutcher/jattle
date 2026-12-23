@@ -24,8 +24,8 @@ function crate(name: string, deps = "[]", more = "", build?: string): void {
 
 function workspace(names: string[], extra = ""): Workspace {
   const members = names.map((n) => `${n} = "crates/${n}"\n`).join("");
-  writeFileSync(join(root, "den-workspace.toml"), `${HEAD}[members]\n${members}${extra}`);
-  return new Workspace(join(root, "den-workspace.toml"));
+  writeFileSync(join(root, "maston-workspace.toml"), `${HEAD}[members]\n${members}${extra}`);
+  return new Workspace(join(root, "maston-workspace.toml"));
 }
 
 test("manifests in order", () => {
@@ -113,8 +113,8 @@ function library(name: string, project: object): void {
 
 function mixed(crates: string[], theories: string[]): Workspace {
   const lines = (names: string[], dir: string) => names.map((n) => `${n} = "${dir}/${n}"\n`).join("");
-  writeFileSync(join(root, "den-workspace.toml"), `${HEAD}[members]\n${lines(crates, "crates")}[theories]\n${lines(theories, "theories")}`);
-  return new Workspace(join(root, "den-workspace.toml"));
+  writeFileSync(join(root, "maston-workspace.toml"), `${HEAD}[members]\n${lines(crates, "crates")}[theories]\n${lines(theories, "theories")}`);
+  return new Workspace(join(root, "maston-workspace.toml"));
 }
 
 // AnTT's own, beside the members, as the mounts name them.

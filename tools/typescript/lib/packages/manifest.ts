@@ -1,5 +1,5 @@
 /**
- * The manifest, den.toml: reading it, checking it, and writing the Bazel files that it stands for.
+ * The manifest, maston.toml: reading it, checking it, and writing the Bazel files that it stands for.
  * A registry writes what `toToml`, `moduleBazel` and `buildBazel` give for itself, and refuses an archive whose
  * bytes differ, so a change to one of them is a change to the format (docs/PACKAGING.md).
  */
@@ -13,13 +13,13 @@ const KEYWORD = /^[a-z0-9-]{1,24}$/;
 const SAFE_STRING = /^[A-Za-z0-9_.:*-]+$/;
 
 export const RESERVED_SCOPES: Set<string> = new Set([
-  "rattle", "antt", "den", "std", "core", "bazel", "rules", "boost",
+  "rattle", "antt", "maston", "std", "core", "bazel", "rules", "boost",
   "native", "text", "collections", "seplogic", "reals", "prim",
 ]);
 
-/** The version of `den/rules`, the Bazel rules in ./rules, that a new package is for. */
+/** The version of `maston/rules`, the Bazel rules in ./rules, that a new package is for. */
 export const RULES_VERSION = "0.1.0";
-export const RULES = "den/rules";
+export const RULES = "maston/rules";
 
 /** The libraries that come with AnTT, in this order, each with its folder in AnTT's. */
 export const ANTT_LIBRARIES: ReadonlyMap<string, string> = new Map([
@@ -37,7 +37,7 @@ const EXTRA_LIBRARIES = ["reals", "reals_classical"];
 
 /**
  * The attributes of rattle_library that a package may set, with what each has to be. The rest either name files or
- * labels, which den writes itself, or would weaken a build (`proved`).
+ * labels, which maston writes itself, or would weaken a build (`proved`).
  */
 export const BUILD_KEYS: ReadonlyMap<string, "bool" | "int" | "list"> = new Map([
   ["const_eval", "bool"],
@@ -65,7 +65,7 @@ export interface Manifest {
   keywords: string[];
   /** `library` is a Rattle crate, `theory` an AnTT library, and `rules` the one package of Bazel rules. */
   kind: string;
-  /** The version of `den/rules` that builds it. */
+  /** The version of `maston/rules` that builds it. */
   rules: string;
   /** A theory's libraries of ANTT_LIBRARIES. */
   antt: string[];
@@ -196,10 +196,10 @@ function check(m: Manifest): Manifest {
   need(strip(m.license), "the package needs a license");
   const [isCrate, isTheory, isRules] = ["library", "theory", "rules"].map((k) => m.kind === k);
   need(isCrate || isTheory || isRules, `a package's kind is library, theory or rules, not ${quote(m.kind)}`);
-  need(isRules === (m.name === "den/rules"), "den/rules is the only package of the kind rules");
+  need(isRules === (m.name === "maston/rules"), "maston/rules is the only package of the kind rules");
   if (isRules) need(!m.rules, "toolchain.rules is for libraries and theories");
   else {
-    need(m.rules, "toolchain.rules has to be the version of den/rules that builds the package");
+    need(m.rules, "toolchain.rules has to be the version of maston/rules that builds the package");
     parseVersion(m.rules);
   }
   need(isTheory || m.antt.length === 0, "toolchain.antt is only for a theory");
@@ -296,7 +296,7 @@ function isTable(value: unknown): value is Table {
  * Duplicate keys and tables Bun refuses itself.
  */
 function asToml10(text: string): string {
-  if (text.startsWith("\ufeff")) throw new ManifestError("den.toml doesn't parse: it starts with a byte order mark");
+  if (text.startsWith("\ufeff")) throw new ManifestError("maston.toml doesn't parse: it starts with a byte order mark");
   // Strings and comments first, so that nothing inside one is taken for syntax.
   const token =
     /"""(?:\\[\s\S]|[^\\])*?"""(?!")|'''[\s\S]*?'''(?!')|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|#[^\n]*|[[\]{},=\n]|[^"'#[\]{},=\n]+|[\s\S]/g;
@@ -309,15 +309,15 @@ function asToml10(text: string): string {
     if (t.startsWith('"')) {
       for (const [escape] of t.matchAll(/\\[\s\S]/g)) {
         if (escape === "\\x" || escape === "\\e") {
-          throw new ManifestError(`den.toml doesn't parse: \`${escape}\` is not an escape`);
+          throw new ManifestError(`maston.toml doesn't parse: \`${escape}\` is not an escape`);
         }
       }
     } else if (t === "[" || t === "{") open.push(t);
     else if (t === "]" || t === "}") {
-      if (t === "}" && last === ",") throw new ManifestError("den.toml doesn't parse: a comma before `}`");
+      if (t === "}" && last === ",") throw new ManifestError("maston.toml doesn't parse: a comma before `}`");
       open.pop();
     } else if (t === "\n" || t.startsWith("#")) {
-      if (open.at(-1) === "{") throw new ManifestError("den.toml doesn't parse: an inline table is over one line");
+      if (open.at(-1) === "{") throw new ManifestError("maston.toml doesn't parse: an inline table is over one line");
     } else if (
       (last === "=" || last === "[" || last === ",") &&
       /^[+-]?(?:[0-9][0-9_]*(?:\.[0-9]|[eE])|inf\b|nan\b)/.test(bare)
@@ -338,12 +338,12 @@ export function parse(text: string): Manifest {
     data = Bun.TOML.parse(asToml10(text)) as Table;
   } catch (e) {
     if (e instanceof ManifestError) throw e;
-    throw new ManifestError(`den.toml doesn't parse: ${e instanceof Error ? e.message : String(e)}`);
+    throw new ManifestError(`maston.toml doesn't parse: ${e instanceof Error ? e.message : String(e)}`);
   }
   const known = ["package", "toolchain", "dependencies", "test-dependencies", "theories", "build"];
   const extraTables = Object.keys(data).filter((k) => !known.includes(k));
-  if (extraTables.length) throw new ManifestError(`den.toml has an unknown table: ${list(extraTables)}`);
-  if (!Object.values(data).every(isTable)) throw new ManifestError("den.toml has a value where a table belongs");
+  if (extraTables.length) throw new ManifestError(`maston.toml has an unknown table: ${list(extraTables)}`);
+  if (!Object.values(data).every(isTable)) throw new ManifestError("maston.toml has a value where a table belongs");
   const table = (name: string): Table => (Object.hasOwn(data, name) ? (data[name] as Table) : {});
 
   const toolchain = table("toolchain");
@@ -393,7 +393,7 @@ export function parse(text: string): Manifest {
     Object.hasOwn(toolchain, "rules") ? toolchain["rules"] : "",
   ];
   if (!strings.every((s) => typeof s === "string") || !Array.isArray(keywords) || !Array.isArray(antt) || typeof std !== "boolean") {
-    throw new ManifestError("den.toml has a value of the wrong type");
+    throw new ManifestError("maston.toml has a value of the wrong type");
   }
   return manifest({
     ...(pkg as Pick<Manifest, "name" | "version" | "description" | "license">),
@@ -424,7 +424,7 @@ function toml(value: TomlValue): string {
   return `"${escaped}"`;
 }
 
-/** The canonical den.toml, which is what an archive holds. */
+/** The canonical maston.toml, which is what an archive holds. */
 export function toToml(m: Manifest): string {
   const lines = ["[package]"];
   for (const key of ["name", "version", "description", "license", "repository", "keywords"] as const) {
@@ -447,7 +447,7 @@ export function toToml(m: Manifest): string {
 /** Test dependencies are ordinary ones here, since Rattle proves a crate's tests whenever it builds the crate. */
 export function moduleBazel(m: Manifest): string {
   const lines = [`module(name = "${moduleName(m.name)}", version = "${m.version}")`, "", 'bazel_dep(name = "rattle")'];
-  if (m.rules) lines.push(`bazel_dep(name = "den.rules", version = "${m.rules}")`);
+  if (m.rules) lines.push(`bazel_dep(name = "maston.rules", version = "${m.rules}")`);
   for (const [name, version] of sorted(needs(m))) {
     lines.push(`bazel_dep(name = "${moduleName(name)}", version = "${version}")`);
   }
@@ -485,7 +485,7 @@ export function buildBazel(m: Manifest): string {
   }
   const rule = isTheory ? "antt_theory" : "rattle_library";
   const body = attributes.map(([k, v]) => `    ${k} = ${v},\n`).join("");
-  return `load("@den.rules//:defs.bzl", "${rule}")\n\n${rule}(\n${body})\n`;
+  return `load("@maston.rules//:defs.bzl", "${rule}")\n\n${rule}(\n${body})\n`;
 }
 
 /** AnTT's project file for a theory. `mount` says where AnTT's folder is, and where that of another theory is. */

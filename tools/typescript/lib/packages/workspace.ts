@@ -1,5 +1,5 @@
 /**
- * Packages from a repository of many crates and AnTT libraries, by its den-workspace.toml and what builds them:
+ * Packages from a repository of many crates and AnTT libraries, by its maston-workspace.toml and what builds them:
  * a crate's BUILD.bazel, and an AnTT library's antt-project.json.
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -196,7 +196,7 @@ function strings(value: unknown, what: string): string[] {
   return value;
 }
 
-/** The members of a den-workspace.toml, each read from its BUILD.bazel. */
+/** The members of a maston-workspace.toml, each read from its BUILD.bazel. */
 export class Workspace {
   readonly settings: Table;
   readonly root: string;
@@ -290,7 +290,7 @@ export class Workspace {
       (k) => !BUILD_KEYS.has(k) && !["name", "visibility", "deps", "test_deps", "logic"].includes(k),
     );
     if (extra.length) {
-      throw new ManifestError(`${crate} sets ${extra.sort(byCodePoint).join(", ")}, which den can't package yet`);
+      throw new ManifestError(`${crate} sets ${extra.sort(byCodePoint).join(", ")}, which maston can't package yet`);
     }
     const packages = (labels: string[]): Record<string, string> =>
       versions(labels.filter((label) => label !== this.std).map((label) => this.crateOf(label)));
@@ -404,7 +404,7 @@ function checkProject(file: string, project: Table, m: Manifest): void {
   }
   const extra = Object.keys(project).filter((k) => !["name", "mounts", "native-extensions", "axioms", "edition"].includes(k));
   if (extra.length || (project["edition"] ?? "1") !== "1") {
-    throw new ManifestError(`${file} has ${extra.join(", ") || "another edition"}, which den can't package yet`);
+    throw new ManifestError(`${file} has ${extra.join(", ") || "another edition"}, which maston can't package yet`);
   }
 }
 

@@ -1,14 +1,14 @@
 /**
- * den.lock: the exact version and SHA-256 of every AnTT library that a project mounts, its own and those below them.
+ * maston.lock: the exact version and SHA-256 of every AnTT library that a project mounts, its own and those below them.
  * Bazel keeps the like of it for Rattle crates, in MODULE.bazel.lock.
  *
- * The versions follow from den.toml alone, so what this adds is the hashes: everyone who has the file gets the same
+ * The versions follow from maston.toml alone, so what this adds is the hashes: everyone who has the file gets the same
  * bytes, whatever the registry says later.
  */
 import { byCodePoint } from "./manifest.ts";
 import { checkPackage, checkVersion, isObject, PackagesError } from "./registry.ts";
 
-export const LOCK = "den.lock";
+export const LOCK = "maston.lock";
 
 export interface Locked {
   version: string;
@@ -35,7 +35,7 @@ export function readLock(text: string): Map<string, Locked> {
 }
 
 export function lockText(locked: Map<string, Locked>): string {
-  const lines = ["# Written by packages.ts from den.toml. Commit it, and don't edit it.", "format = 1"];
+  const lines = ["# Written by packages.ts from maston.toml. Commit it, and don't edit it.", "format = 1"];
   for (const [name, it] of [...locked].sort(([a], [b]) => byCodePoint(a, b))) {
     lines.push("", `[packages."${name}"]`, `version = "${it.version}"`, `sha256 = "${it.sha256}"`);
   }

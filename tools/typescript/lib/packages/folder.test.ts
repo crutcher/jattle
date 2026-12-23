@@ -20,7 +20,7 @@ const ROOTS: Record<string, string> = { library: "src/lib.rt", theory: "src/Lib.
 
 function archive(name: string, version = "0.1.0", more: Partial<Manifest> = {}, text = "x\n"): Uint8Array {
   const m = manifest({ name, version, description: `The ${name}`, license: "MIT", rattle: "a".repeat(40), ...more });
-  const files = [...generated(m), ["den.toml", toToml(m)], [ROOTS[m.kind], text]] as [string, string][];
+  const files = [...generated(m), ["maston.toml", toToml(m)], [ROOTS[m.kind], text]] as [string, string][];
   return write(new Map(files.map(([n, t]) => [n, new TextEncoder().encode(t)])));
 }
 
@@ -30,7 +30,7 @@ const json = (path: string) => JSON.parse(readFileSync(join(folder, path), "utf8
 async function filled(): Promise<Client> {
   new FolderRegistry(url).init();
   const client = new Client(url);
-  await client.publish(archive("den/rules", "0.1.0", { kind: "rules" }));
+  await client.publish(archive("maston/rules", "0.1.0", { kind: "rules" }));
   await client.publish(archive("acme/six", "0.1.0", { kind: "theory" }));
   await client.publish(archive("acme/fold", "0.1.0", { theories: { "acme/six": "0.1.0" } }));
   return client;
@@ -41,7 +41,7 @@ test("what is published can be read back, by this tool and in Bazel's format", a
   const [six, info] = [archive("acme/six", "0.1.0", { kind: "theory" }), await client.package("acme/six")];
   expect([info["kind"], info["latest"], info.versions[0]?.["archive_sha256"]]).toEqual(["theory", "0.1.0", sha256(six)]);
   expect(await client.download("acme.six", "0.1.0")).toEqual(six);
-  expect((await client.packages()).map((it) => it["name"])).toEqual(["acme/fold", "acme/six", "den/rules"]);
+  expect((await client.packages()).map((it) => it["name"])).toEqual(["acme/fold", "acme/six", "maston/rules"]);
   expect([...(await client.resolve(new Map([["acme/fold", "0.1.0"]])))]).toEqual([["acme/fold", "0.1.0"], ["acme/six", "0.1.0"]]);
 
   expect(json("bazel/bazel_registry.json")).toEqual({});

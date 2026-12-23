@@ -97,13 +97,13 @@ function rattle(): string {
 
 test("add to a MODULE.bazel", async () => {
   packages = { "acme/nat": [version("0.2.0"), version()], "acme/list": [version("0.1.0", { "acme/nat": "0.1.0" })] };
-  await expect(add(ctx, url, "acme/list")).rejects.toThrow("no den.toml, MODULE.bazel or antt-project.json");
+  await expect(add(ctx, url, "acme/list")).rejects.toThrow("no maston.toml, MODULE.bazel or antt-project.json");
   put("MODULE.bazel", 'module(name = "me")\n');
   put(".bazelrc", "common --registry=https://bcr.bazel.build\nbuild -c opt\n");
   await add(ctx, url, "acme/list");
   expect(out).toContain('deps = ["@acme.list//:list"]');
   expect(err.join()).toContain('also needs bazel_dep(name = "rattle")');
-  await expect(add(ctx, url, "acme/list", { test: true })).rejects.toThrow("--test needs a den.toml");
+  await expect(add(ctx, url, "acme/list", { test: true })).rejects.toThrow("--test needs a maston.toml");
   await add(ctx, url, "acme/nat@0.1.0");
   await add(ctx, url, "acme/nat");
   const module = file("MODULE.bazel");
@@ -126,7 +126,7 @@ test("add refuses a second crate of a name", async () => {
   expect(file("MODULE.bazel")).toBe(before);
 });
 
-const DEN_TOML = `[package]
+const MASTON_TOML = `[package]
 name = "acme/thing"
 version = "0.1.0"
 description = "A thing"
@@ -144,19 +144,19 @@ rules = "0.1.0"
 const_eval = true
 `;
 
-test("add to a den.toml keeps the rest of the file", async () => {
+test("add to a maston.toml keeps the rest of the file", async () => {
   packages = { "acme/nat": [version("0.2.0", {}, { rattle: OTHER }), version()], "acme/expect": [version()] };
-  put("den.toml", DEN_TOML);
+  put("maston.toml", MASTON_TOML);
   await add(ctx, url, "acme/nat");
   expect(err.join()).toContain("warning");
   expect(out).toContain("run `packages.ts sync` to write the Bazel files");
   await add(ctx, url, "acme/expect", { test: true });
-  expect(file("den.toml")).toContain("# keep me");
-  expect(file("den.toml")).toContain('"acme/nat" = "0.2.0"  # old');
-  expect(parse(file("den.toml")).testDependencies).toEqual({ "acme/expect": "0.1.0" });
+  expect(file("maston.toml")).toContain("# keep me");
+  expect(file("maston.toml")).toContain('"acme/nat" = "0.2.0"  # old');
+  expect(parse(file("maston.toml")).testDependencies).toEqual({ "acme/expect": "0.1.0" });
   await add(ctx, url, "acme/expect");
-  expect(parse(file("den.toml")).dependencies["acme/expect"]).toBe("0.1.0");
-  expect(parse(file("den.toml")).testDependencies).toEqual({});
+  expect(parse(file("maston.toml")).dependencies["acme/expect"]).toBe("0.1.0");
+  expect(parse(file("maston.toml")).testDependencies).toEqual({});
   expect(file(".bazelrc")).toContain(`${url}/bazel`);
 });
 
@@ -172,11 +172,11 @@ test("add refuses what there is nothing to add", async () => {
 test("new, then sync", async () => {
   const folder = rattle();
   await newPackage(ctx, url, "acme/digits", { rattle: folder });
-  for (const name of ["den.toml", "README.md", "src/lib.rt", "specs/Lib.antt", ".bazelversion", ".bazelrc", ".gitignore"]) {
+  for (const name of ["maston.toml", "README.md", "src/lib.rt", "specs/Lib.antt", ".bazelversion", ".bazelrc", ".gitignore"]) {
     expect(existsSync(join(here, "digits", name))).toBe(true);
   }
   expect(file("digits/proofs/Lib.antt")).toContain("\npub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n");
-  expect(file("digits/den.toml")).toContain(git(folder, "rev-parse", "HEAD"));
+  expect(file("digits/maston.toml")).toContain(git(folder, "rev-parse", "HEAD"));
   expect(file("digits/MODULE.bazel")).toContain(`local_path_override(module_name = "rattle", path = "${folder}")`);
   const packed = read(pack(join(here, "digits"), readManifest(ctx, "digits")));
   expect(new TextDecoder().decode(packed.files.get("MODULE.bazel"))).not.toContain("local_path_override");
@@ -186,7 +186,7 @@ test("new, then sync", async () => {
   expect(out.at(-1)).toBe("wrote digits/MODULE.bazel and digits/BUILD.bazel");
   put("digits/BUILD.bazel", "# mine\n");
   const module = file("digits/MODULE.bazel");
-  await expect(sync(ctx, url, "digits")).rejects.toThrow("wasn't written by den");
+  await expect(sync(ctx, url, "digits")).rejects.toThrow("wasn't written by maston");
   expect(file("digits/BUILD.bazel")).toBe("# mine\n");
   expect(file("digits/MODULE.bazel")).toBe(module);
   await expect(newPackage(ctx, url, "acme/digits", { rattle: folder })).rejects.toThrow("there already");
@@ -239,7 +239,7 @@ function theory(name: string, theories: Record<string, string> = {}, number = "0
   const m = manifest({
     name, version: number, description: "A library", license: "MIT", rattle: COMMIT, kind: "theory", antt: ["std"], theories,
   });
-  const files = [...generated(m), ["den.toml", toToml(m)], ["src/Lib.antt", `-- ${name}\n`]] as [string, string][];
+  const files = [...generated(m), ["maston.toml", toToml(m)], ["src/Lib.antt", `-- ${name}\n`]] as [string, string][];
   archives[`${moduleName(name)}/${number}.tar.gz`] = write(new Map(files.map(([n, t]) => [n, new TextEncoder().encode(t)])));
   packages[name] = [version(number, {}, { theories, rules: "0.1.0" })];
   kinds[name] = "theory";
@@ -254,23 +254,23 @@ function library(): void {
 }
 
 const mounted = () => JSON.parse(file("antt-project.json")) as { mounts: Record<string, string> };
-const fetched = (name: string) => file(`.den/theories/${name}/src/Lib.antt`);
+const fetched = (name: string) => file(`.maston/theories/${name}/src/Lib.antt`);
 
-test("add a theory to a theory package, and sync puts .den back", async () => {
+test("add a theory to a theory package, and sync puts .maston back", async () => {
   library();
-  put("den.toml", toToml(manifest({
+  put("maston.toml", toToml(manifest({
     name: "acme/thing", version: "0.1.0", description: "A thing", license: "MIT", rattle: COMMIT, kind: "theory", antt: ["std"],
   })));
   await add(ctx, url, "acme/list");
-  expect(parse(file("den.toml")).theories).toEqual({ "acme/list": "0.1.0" });
-  expect(mounted().mounts).toEqual({ std: ".den/antt/lib", acme_list: ".den/theories/acme/list" });
+  expect(parse(file("maston.toml")).theories).toEqual({ "acme/list": "0.1.0" });
+  expect(mounted().mounts).toEqual({ std: ".maston/antt/lib", acme_list: ".maston/theories/acme/list" });
   expect([fetched("acme/list"), fetched("acme/nat")]).toEqual(["-- acme/list\n", "-- acme/nat\n"]);
-  expect(existsSync(join(here, ".den/antt/lib"))).toBe(true);
+  expect(existsSync(join(here, ".maston/antt/lib"))).toBe(true);
   expect(out).toEqual(["added acme/list 0.1.0", "from acme_list use ..."]);
   expect(existsSync(join(here, "MODULE.bazel"))).toBe(false);
 
   const before = file("antt-project.json");
-  rmSync(join(here, ".den"), { recursive: true });
+  rmSync(join(here, ".maston"), { recursive: true });
   rmSync(join(here, "antt-project.json"));
   await sync(ctx, url);
   expect(file("antt-project.json")).toBe(before);
@@ -288,17 +288,17 @@ test.each([
   const toml = toToml(manifest({
     name: "acme/thing", version: "0.1.0", description: "A thing", license: "MIT", rattle: COMMIT, kind: "theory",
   }));
-  put("den.toml", toml);
+  put("maston.toml", toml);
   put("antt-project.json", project);
   await expect(sync(ctx, url)).rejects.toThrow("antt-project.json");
   await expect(add(ctx, url, "acme/list")).rejects.toThrow("antt-project.json");
-  expect([file("antt-project.json"), file("den.toml")]).toEqual([project, toml]);
+  expect([file("antt-project.json"), file("maston.toml")]).toEqual([project, toml]);
 });
 
-// With the package's own name and no mounts, a file that den didn't write passes, and its other keys are lost.
+// With the package's own name and no mounts, a file that maston didn't write passes, and its other keys are lost.
 test("a hand-written antt-project.json with no mounts stays", async () => {
   library();
-  put("den.toml", toToml(manifest({
+  put("maston.toml", toToml(manifest({
     name: "acme/thing", version: "0.1.0", description: "A thing", license: "MIT", rattle: COMMIT, kind: "theory",
   })));
   const project = '{"name": "acme_thing", "edition": "1", "axioms": ["Prim.Axiom.lem"]}\n';
@@ -307,28 +307,28 @@ test("a hand-written antt-project.json with no mounts stays", async () => {
   expect(file("antt-project.json")).toBe(project);
 });
 
-const OWN = '{"name": "mine", "mounts": {"std": ".den/antt/lib", "local": "../local"}, "axioms": ["a.b"]}\n';
+const OWN = '{"name": "mine", "mounts": {"std": ".maston/antt/lib", "local": "../local"}, "axioms": ["a.b"]}\n';
 
 test("add a theory to a plain AnTT project", async () => {
   library();
   put("antt-project.json", OWN);
   await add(ctx, url, "acme/list");
-  expect(file("den.toml")).toBe('[theories]\n"acme/list" = "0.1.0"\n');
+  expect(file("maston.toml")).toBe('[theories]\n"acme/list" = "0.1.0"\n');
   expect(JSON.parse(file("antt-project.json"))).toEqual({
     name: "mine",
-    mounts: { std: ".den/antt/lib", local: "../local", acme_list: ".den/theories/acme/list" },
+    mounts: { std: ".maston/antt/lib", local: "../local", acme_list: ".maston/theories/acme/list" },
     axioms: ["a.b"],
   });
   expect(fetched("acme/nat")).toBe("-- acme/nat\n");
 
-  rmSync(join(here, ".den"), { recursive: true });
+  rmSync(join(here, ".maston"), { recursive: true });
   await sync(ctx, url);
   expect(fetched("acme/list")).toBe("-- acme/list\n");
-  // A theory that den.toml no longer lists is mounted no more.
-  put("den.toml", '[theories]\n"acme/nat" = "0.1.0"\n');
+  // A theory that maston.toml no longer lists is mounted no more.
+  put("maston.toml", '[theories]\n"acme/nat" = "0.1.0"\n');
   await sync(ctx, url);
   expect(Object.keys(mounted().mounts)).toEqual(["std", "local", "acme_nat"]);
-  expect(existsSync(join(here, ".den/theories/acme/list"))).toBe(false);
+  expect(existsSync(join(here, ".maston/theories/acme/list"))).toBe(false);
 });
 
 /** `acme/list` in two more versions, of which 0.2.0 isn't compatible with 0.1.0. */
@@ -342,32 +342,32 @@ function newer(): void {
   packages["acme/list"] = [...all, ...old];
 }
 
-test("den.lock holds what was fetched, and refuses other bytes", async () => {
+test("maston.lock holds what was fetched, and refuses other bytes", async () => {
   library();
   put("antt-project.json", OWN);
   await add(ctx, url, "acme/list");
-  const lock = file("den.lock");
+  const lock = file("maston.lock");
   expect([...readLock(lock)].map(([name, it]) => [name, it.version])).toEqual([["acme/list", "0.1.0"], ["acme/nat", "0.1.0"]]);
   await sync(ctx, url, ".", undefined, true);
 
   const nat = "acme.nat/0.1.0.tar.gz";
   const { files } = read(archives[nat] as Uint8Array);
   archives[nat] = write(new Map([...files, ["src/Lib.antt", new TextEncoder().encode("-- changed\n")]]));
-  await expect(sync(ctx, url)).rejects.toThrow("acme/nat 0.1.0 isn't the one in den.lock");
-  expect([fetched("acme/nat"), file("den.lock")]).toEqual(["-- acme/nat\n", lock]);
+  await expect(sync(ctx, url)).rejects.toThrow("acme/nat 0.1.0 isn't the one in maston.lock");
+  expect([fetched("acme/nat"), file("maston.lock")]).toEqual(["-- acme/nat\n", lock]);
 
-  put("den.lock", "format = 2\n");
+  put("maston.lock", "format = 2\n");
   await expect(sync(ctx, url)).rejects.toThrow("isn't of a format");
 });
 
-test("sync --locked refuses a den.toml that has moved on", async () => {
+test("sync --locked refuses a maston.toml that has moved on", async () => {
   newer();
   put("antt-project.json", OWN);
   await add(ctx, url, "acme/list@0.1.0");
-  put("den.toml", '[theories]\n"acme/list" = "0.1.1"\n');
-  await expect(sync(ctx, url, ".", undefined, true)).rejects.toThrow("den.lock doesn't fit den.toml");
+  put("maston.toml", '[theories]\n"acme/list" = "0.1.1"\n');
+  await expect(sync(ctx, url, ".", undefined, true)).rejects.toThrow("maston.lock doesn't fit maston.toml");
   await sync(ctx, url);
-  expect(readLock(file("den.lock")).get("acme/list")?.version).toBe("0.1.1");
+  expect(readLock(file("maston.lock")).get("acme/list")?.version).toBe("0.1.1");
 });
 
 test("update takes what is compatible, and says what else there is", async () => {
@@ -380,23 +380,23 @@ test("update takes what is compatible, and says what else there is", async () =>
     "acme/list 0.1.0 -> 0.1.1",
     "acme/list has 0.2.0, which may not be compatible with 0.1.1; --breaking takes it",
   ]);
-  expect(readLock(file("den.lock")).get("acme/list")?.version).toBe("0.1.1");
+  expect(readLock(file("maston.lock")).get("acme/list")?.version).toBe("0.1.1");
   await update(ctx, url, "acme/list", { breaking: true });
-  expect(file("den.toml")).toBe('[theories]\n"acme/list" = "0.2.0"\n');
+  expect(file("maston.toml")).toBe('[theories]\n"acme/list" = "0.2.0"\n');
   out = [];
   await update(ctx, url, undefined);
   expect(out).toEqual(["nothing to update"]);
   await expect(update(ctx, url, "acme/nat")).rejects.toThrow("nothing here depends on acme/nat");
 });
 
-test("update puts den.toml back if it can't fetch the new version", async () => {
+test("update puts maston.toml back if it can't fetch the new version", async () => {
   newer();
   put("antt-project.json", OWN);
   await add(ctx, url, "acme/list@0.1.0");
-  const before = file("den.toml");
+  const before = file("maston.toml");
   delete archives["acme.list/0.1.1.tar.gz"];
   await expect(update(ctx, url, undefined)).rejects.toThrow("404");
-  expect(file("den.toml")).toBe(before);
+  expect(file("maston.toml")).toBe(before);
 });
 
 test("update in a MODULE.bazel passes over versions that nobody should start with", async () => {
@@ -419,7 +419,7 @@ test("a version that may not be compatible is used, with a warning", async () =>
   newer();
   theory("other/user", { "acme/list": "0.1.0" });
   put("antt-project.json", OWN);
-  put("den.toml", '[theories]\n"acme/list" = "0.2.0"\n"other/user" = "0.1.0"\n');
+  put("maston.toml", '[theories]\n"acme/list" = "0.2.0"\n"other/user" = "0.1.0"\n');
   await sync(ctx, url);
   expect(err.join()).toContain("other/user asks for acme/list 0.1.0, and gets 0.2.0, which may not be compatible");
 });
@@ -429,12 +429,12 @@ test("a failed add leaves an AnTT project as it was", async () => {
   const project = '{"name": "mine", "mounts": {"acme_nat": "../nat"}}\n';
   put("antt-project.json", project);
   await expect(add(ctx, url, "acme/nat")).rejects.toThrow("already mounts another acme_nat");
-  expect(existsSync(join(here, "den.toml"))).toBe(false);
+  expect(existsSync(join(here, "maston.toml"))).toBe(false);
   delete archives["acme.nat/0.1.0.tar.gz"];
-  put("den.toml", "[theories]\n");
+  put("maston.toml", "[theories]\n");
   await expect(add(ctx, url, "acme/list")).rejects.toThrow("404");
-  expect([file("den.toml"), file("antt-project.json")]).toEqual(["[theories]\n", project]);
-  expect(existsSync(join(here, ".den"))).toBe(false);
+  expect([file("maston.toml"), file("antt-project.json")]).toEqual(["[theories]\n", project]);
+  expect(existsSync(join(here, ".maston"))).toBe(false);
   expect(out).toEqual([]);
 });
 
@@ -442,19 +442,19 @@ test("an AnTT project takes no crate", async () => {
   packages = { "acme/crate": [version()] };
   put("antt-project.json", "{}\n");
   await expect(add(ctx, url, "acme/crate")).rejects.toThrow("is a Rattle crate");
-  expect(existsSync(join(here, "den.toml"))).toBe(false);
+  expect(existsSync(join(here, "maston.toml"))).toBe(false);
 });
 
-test("add a theory to a crate's den.toml", async () => {
+test("add a theory to a crate's maston.toml", async () => {
   theory("acme/nat");
   theory("acme/six");
-  put("den.toml", DEN_TOML);
-  // DEN_TOML has a crate of that name, and a name can't be both.
+  put("maston.toml", MASTON_TOML);
+  // MASTON_TOML has a crate of that name, and a name can't be both.
   await expect(add(ctx, url, "acme/nat")).rejects.toThrow("both a crate and a theory");
-  expect(file("den.toml")).toBe(DEN_TOML);
+  expect(file("maston.toml")).toBe(MASTON_TOML);
   await add(ctx, url, "acme/six");
-  expect(file("den.toml")).toContain('# keep me\n[dependencies]\n"acme/nat" = "0.1.0"  # old\n');
-  expect(parse(file("den.toml")).theories).toEqual({ "acme/six": "0.1.0" });
+  expect(file("maston.toml")).toContain('# keep me\n[dependencies]\n"acme/nat" = "0.1.0"  # old\n');
+  expect(parse(file("maston.toml")).theories).toEqual({ "acme/six": "0.1.0" });
   expect(out).toContain('theories = ["@acme.six//:six"], and in specs/ and proofs/: from acme_six use ...');
   await expect(add(ctx, url, "acme/six", { test: true })).rejects.toThrow("--test is for a crate");
 });
@@ -464,7 +464,7 @@ test("add a theory to a MODULE.bazel", async () => {
   put("MODULE.bazel", 'bazel_dep(name = "rattle")\nbazel_dep(name = "other.nat", version = "0.1.0")\n');
   await add(ctx, url, "acme/nat");
   expect(file("MODULE.bazel")).toEndWith(
-    'bazel_dep(name = "den.rules", version = "0.1.0")\nbazel_dep(name = "acme.nat", version = "0.1.0")\n',
+    'bazel_dep(name = "maston.rules", version = "0.1.0")\nbazel_dep(name = "acme.nat", version = "0.1.0")\n',
   );
   expect(out).toContain('theories = ["@acme.nat//:nat"], and in specs/ and proofs/: from acme_nat use ...');
 });
@@ -473,15 +473,15 @@ test("new --theory", async () => {
   const folder = rattle();
   mkdirSync(join(folder, "antt/lib"), { recursive: true });
   await newPackage(ctx, url, "acme/six", { rattle: folder, theory: true });
-  expect(parse(file("six/den.toml"))).toMatchObject({ kind: "theory", antt: ["std", "native"] });
+  expect(parse(file("six/maston.toml"))).toMatchObject({ kind: "theory", antt: ["std", "native"] });
   expect(file("six/src/Lib.antt")).toContain("double_sum");
-  expect(file("six/.gitignore")).toBe("/.den\n/antt-project.json\n");
+  expect(file("six/.gitignore")).toBe("/.maston\n/antt-project.json\n");
   expect(JSON.parse(file("six/antt-project.json"))).toEqual({
     name: "acme_six",
-    mounts: { std: ".den/antt/lib", native: ".den/antt/lib/native" },
+    mounts: { std: ".maston/antt/lib", native: ".maston/antt/lib/native" },
     "native-extensions": ["nat"],
   });
-  expect(existsSync(join(here, "six/.den/antt/lib"))).toBe(true);
+  expect(existsSync(join(here, "six/.maston/antt/lib"))).toBe(true);
   for (const name of ["MODULE.bazel", "BUILD.bazel", "src/lib.rt", ".bazelrc"]) {
     expect(existsSync(join(here, "six", name))).toBe(false);
   }
@@ -490,8 +490,8 @@ test("new --theory", async () => {
 });
 
 test("the rules are not added", async () => {
-  packages = { "den/rules": [version()] };
-  kinds = { "den/rules": "rules" };
+  packages = { "maston/rules": [version()] };
+  kinds = { "maston/rules": "rules" };
   put("MODULE.bazel", "");
-  await expect(add(ctx, url, "den/rules")).rejects.toThrow("comes with the packages that need it");
+  await expect(add(ctx, url, "maston/rules")).rejects.toThrow("comes with the packages that need it");
 });

@@ -1,4 +1,4 @@
-// den-workspace.toml against the repository: every library is a package or says why not, and the pin is the
+// maston-workspace.toml against the repository: every library is a package or says why not, and the pin is the
 // one that docs/TOOLCHAIN.md gives.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -7,7 +7,7 @@ import { parse, RULES_VERSION } from "./manifest.ts";
 import { Workspace } from "./workspace.ts";
 
 const ROOT = resolve(import.meta.dir, "../../../..");
-const FILE = join(ROOT, "den-workspace.toml");
+const FILE = join(ROOT, "maston-workspace.toml");
 
 interface Listed {
   workspace: { rattle: string };
@@ -39,7 +39,7 @@ test("every member makes a package, after those that it needs", () => {
 test("the pin is docs/TOOLCHAIN.md's", () => {
   const pin = /\b[0-9a-f]{40}\b/.exec(readFileSync(join(ROOT, "docs/TOOLCHAIN.md"), "utf8"));
   expect(listed.workspace.rattle).toBe(pin?.[0] ?? "");
-  const rules = parse(readFileSync(join(import.meta.dir, "rules/den.toml"), "utf8"));
+  const rules = parse(readFileSync(join(import.meta.dir, "rules/maston.toml"), "utf8"));
   expect(rules.rattle).toBe(pin?.[0] ?? "");
   expect(rules.version).toBe(RULES_VERSION);
 });

@@ -52,7 +52,7 @@ function checkPath(name: string, kind: string): void {
   }
   if (/[\x00-\x1f]/.test(name)) throw new ArchiveError(`${JSON.stringify(name)} has a control character`);
   if (
-    ["MODULE.bazel", "BUILD.bazel", "den.toml", "README.md"].includes(name) ||
+    ["MODULE.bazel", "BUILD.bazel", "maston.toml", "README.md"].includes(name) ||
     (kind !== "rules" && name === "PROOFS.md") ||
     (parts.length === 1 && LEGAL.test(name) && !name.endsWith(".bzl")) ||
     (kind === "theory" && name === "antt-project.json") ||
@@ -230,7 +230,7 @@ export function pack(
     if (!isFile(path)) throw new ArchiveError(`${path} isn't a file`);
     add(basename(path), path);
   }
-  files.set("den.toml", new Uint8Array(Buffer.from(toToml(m))));
+  files.set("maston.toml", new Uint8Array(Buffer.from(toToml(m))));
   for (const [name, text] of generated(m)) files.set(name, new Uint8Array(Buffer.from(text)));
   check(files);
   return write(files);
@@ -248,8 +248,8 @@ function decode(bytes: Uint8Array): string {
 
 /** Refuses files that a package may not have, and build files that aren't what its manifest gives. */
 export function check(files: Map<string, Uint8Array>): Manifest {
-  const toml = files.get("den.toml");
-  if (!toml) throw new ArchiveError("the archive has no den.toml");
+  const toml = files.get("maston.toml");
+  if (!toml) throw new ArchiveError("the archive has no maston.toml");
   let m: Manifest;
   try {
     m = parse(decode(toml));
@@ -263,7 +263,7 @@ export function check(files: Map<string, Uint8Array>): Manifest {
   for (const [name, text] of generated(m)) {
     const found = files.get(name);
     if (!found || !Buffer.from(text).equals(found)) {
-      throw new ArchiveError(`${name} isn't the one that den writes for this manifest`);
+      throw new ArchiveError(`${name} isn't the one that maston writes for this manifest`);
     }
   }
   return m;
@@ -305,7 +305,7 @@ function paxPath(data: Buffer): string | undefined {
     if (equals < 0) throw broken("a bad pax header");
     const key = record.toString("latin1", 0, equals);
     if (key === "path") path = decode(record.subarray(equals + 1));
-    else if (!PAX_IGNORED.has(key)) throw new ArchiveError(`the archive has a pax ${JSON.stringify(key)}, which den doesn't read`);
+    else if (!PAX_IGNORED.has(key)) throw new ArchiveError(`the archive has a pax ${JSON.stringify(key)}, which maston doesn't read`);
     at = end;
   }
   return path;

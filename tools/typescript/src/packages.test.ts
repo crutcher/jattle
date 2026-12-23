@@ -75,7 +75,7 @@ beforeEach(() => {
   [packages, archives, kinds, posts, out, err] = [{}, {}, {}, [], [], []];
   env = {
     cwd: here,
-    env: { HOME: join(temp, "home"), DEN_REGISTRY: url },
+    env: { HOME: join(temp, "home"), MASTON_REGISTRY: url },
     out: (l) => out.push(l),
     err: (l) => err.push(l),
   };
@@ -90,7 +90,7 @@ function put(name: string, text: string): void {
 function thing(dir = ".", name = "acme/thing"): void {
   put(join(dir, "src/lib.rt"), "fn f() {}\n");
   put(
-    join(dir, "den.toml"),
+    join(dir, "maston.toml"),
     `[package]\nname = "${name}"\nversion = "0.1.0"\ndescription = "A thing"\nlicense = "MIT"\n\n` +
       `[toolchain]\nrattle = "${COMMIT}"\nrules = "0.1.0"\n`,
   );
@@ -112,7 +112,7 @@ test("publish twice", async () => {
   expect(out.at(-1)).toStartWith("would publish acme/thing 0.1.0  ");
   expect(posts).toEqual([]);
   expect(await fails("publish")).toContain("needs a token");
-  const file = join(temp, "home/.config/den/token");
+  const file = join(temp, "home/.config/maston/token");
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, "secret-token\n");
   expect(await main(["publish"], env)).toBe(0);
@@ -124,14 +124,14 @@ test("publish twice", async () => {
   expect(posts.length).toBe(1);
   put("src/lib.rt", "fn g() {}\n");
   expect(await fails("publish")).toContain("never changes");
-  env.env["DEN_TOKEN"] = "wrong";
+  env.env["MASTON_TOKEN"] = "wrong";
   packages = {};
   expect(await fails("publish")).toContain("acme/thing 0.1.0: the registry answered 401: this needs a token");
 });
 
-test("the same tar, compressed by den's Python, is already published", async () => {
+test("the same tar, compressed by maston's Python, is already published", async () => {
   thing();
-  env.env["DEN_TOKEN"] = "secret-token";
+  env.env["MASTON_TOKEN"] = "secret-token";
   expect(await main(["pack", "-o", "a.tar.gz"], env)).toBe(0);
   const theirs = new Uint8Array(gzipSync(gunzipSync(readFileSync(join(here, "a.tar.gz"))), { level: 1 }));
   packages["acme/thing"] = [version("0.1.0", {}, { archive_sha256: sha256(theirs) })];
@@ -152,7 +152,7 @@ function members(): void {
   put("LICENSE", "MIT\n");
   const listed = Object.keys(all).map((n) => `${n} = "${n}"\n`).join("");
   put(
-    "den-workspace.toml",
+    "maston-workspace.toml",
     `[workspace]\nscope = "acme"\nversion = "0.1.0"\nlicense = "MIT"\nlicense_files = ["LICENSE"]\n` +
       `rattle = "${COMMIT}"\n[members]\n${listed}`,
   );
@@ -162,21 +162,21 @@ const published = () => posts.map((p) => read(p.body).manifest.name);
 
 test("a workspace, given or found, publishes in order", async () => {
   members();
-  env.env["DEN_TOKEN"] = "secret-token";
-  expect(await main(["publish", "--workspace", "den-workspace.toml", "--only", "acme/mid"], env)).toBe(0);
+  env.env["MASTON_TOKEN"] = "secret-token";
+  expect(await main(["publish", "--workspace", "maston-workspace.toml", "--only", "acme/mid"], env)).toBe(0);
   expect(published()).toEqual(["acme/base", "acme/mid"]);
   expect([...read(posts[0]!.body).files.keys()]).toContain("LICENSE");
   expect(await main(["publish"], env)).toBe(0);
   expect(published().slice(2)).toEqual(["acme/top", "acme/lone"]);
   await fails("publish", "--only", "nothing");
   expect(await fails("publish", "--only", ",")).toContain("--only names no member");
-  expect(await fails("publish", ".", "--workspace", "den-workspace.toml")).toContain("not both");
+  expect(await fails("publish", ".", "--workspace", "maston-workspace.toml")).toContain("not both");
   expect(await main(["pack", "--member", "top"], env)).toBe(0);
   expect(existsSync(join(here, "acme.top-0.1.0.tar.gz"))).toBe(true);
   expect(await fails("pack")).toContain("--workspace and --member go together");
 });
 
-test("a folder with a den.toml is a package, not a workspace", async () => {
+test("a folder with a maston.toml is a package, not a workspace", async () => {
   members();
   thing();
   expect(await main(["publish", "--dry-run"], env)).toBe(0);
@@ -190,8 +190,8 @@ test("pack, and what goes wrong", async () => {
   const data = readFileSync(join(here, "out.tar.gz"));
   expect(read(data).manifest.name).toBe("acme/thing");
   expect(out).toEqual([`out.tar.gz  ${data.length} bytes  sha256 ${sha256(data)}`]);
-  expect(await fails("pack", "nowhere")).toContain("there is no nowhere/den.toml");
-  env.env["DEN_TOKEN"] = "secret-token";
+  expect(await fails("pack", "nowhere")).toContain("there is no nowhere/maston.toml");
+  env.env["MASTON_TOKEN"] = "secret-token";
   expect(await fails("publish", "p", "--registry", "ftp://etc")).toContain("registry URL");
 });
 
@@ -200,7 +200,7 @@ test("add, new and sync reach their code", async () => {
   expect(await fails("add", "acme/thing")).toContain("404: There is no such package.");
   expect(await fails("add", "acme/thing", "--registry", "http://127.0.0.1:1")).toContain("can't reach");
   expect(await fails("new", "acme/thing", "--rattle", "nowhere")).toContain("has no MODULE.bazel");
-  expect(await fails("sync")).toContain("there is no den.toml");
+  expect(await fails("sync")).toContain("there is no maston.toml");
 });
 
 test("usage errors exit with 2", async () => {
@@ -222,7 +222,7 @@ function fake(ran: { cwd: string; command: string[] }[]): Run {
 function registered(names: string[], deps: Record<string, Record<string, string>> = {}): void {
   put("rattle/MODULE.bazel", "");
   env.env["RATTLE"] = "rattle";
-  env.env["DEN_TOKEN"] = "secret-token";
+  env.env["MASTON_TOKEN"] = "secret-token";
   for (const name of names) {
     thing(`p/${name}`, name);
     packages[name] = [version("0.1.0", deps[name])];
@@ -296,11 +296,11 @@ test("a workspace with a theory publishes it before the crate that uses it", asy
     'rattle_logic(name = "logic", libraries = {"//six": "acme_six"})\nrattle_library(name = "top", logic = ":logic")\n',
   );
   put(
-    "den-workspace.toml",
+    "maston-workspace.toml",
     `[workspace]\nscope = "acme"\nversion = "0.1.0"\nlicense = "MIT"\nrattle = "${COMMIT}"\n` +
       `[members]\ntop = "top"\n[theories]\nsix = "six"\n`,
   );
-  env.env["DEN_TOKEN"] = "secret-token";
+  env.env["MASTON_TOKEN"] = "secret-token";
   expect(await main(["publish", "--only", "top"], env)).toBe(0);
   expect(published()).toEqual(["acme/six", "acme/top"]);
 });
@@ -315,19 +315,19 @@ test("new --theory, add and sync, from the command line", async () => {
   }
   expect(await main(["new", "acme/six", "--theory", "--rattle", "rattle"], env)).toBe(0);
   expect(existsSync(join(here, "six/antt-project.json"))).toBe(true);
-  rmSync(join(here, "six/.den"), { recursive: true });
+  rmSync(join(here, "six/.maston"), { recursive: true });
   env.env["RATTLE"] = join(here, "rattle");
   expect(await main(["sync", "six"], env)).toBe(0);
-  expect(out.at(-1)).toBe("wrote six/antt-project.json, and what it mounts to six/.den/");
-  expect(existsSync(join(here, "six/.den/antt/lib"))).toBe(true);
+  expect(out.at(-1)).toBe("wrote six/antt-project.json, and what it mounts to six/.maston/");
+  expect(existsSync(join(here, "six/.maston/antt/lib"))).toBe(true);
 });
 
 test("verify --all passes over the rules, and a theory comes before the crate that uses it", async () => {
   registered(["acme/a"]);
   packages["acme/a"] = [version("0.1.0", {}, { theories: { "acme/t": "0.1.0" } })];
   packages["acme/t"] = [version()];
-  packages["den/rules"] = [version()];
-  [kinds["den/rules"], kinds["acme/t"]] = ["rules", "theory"];
+  packages["maston/rules"] = [version()];
+  [kinds["maston/rules"], kinds["acme/t"]] = ["rules", "theory"];
   env.run = fake([]);
   // Neither has an archive here, so each that is tried says so.
   expect(await main(["verify", "--all", "--work", "w"], env)).toBe(1);
