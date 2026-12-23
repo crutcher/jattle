@@ -7,12 +7,15 @@ use crate::process::{self, Defs, Process};
 use types::builtins::{ANYTYPE, COUNT, UNION};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
-use types::{intern, Node};
+use types::{intern, Decl, Node};
+use base::print;
+use lexer::scan::same;
 use crate::define;
 use types::subtype::is_subtype;
 use types::type_of::typeof_value;
 
 ghost { use Rattle.eval.specs.Reflect as rf };
+ghost { from Rattle.base.specs use thrown, field_error };
 
 /// `TypeError: in F, expected Type, got a value of type T` (`rf.not_type`, #768).
 fn not_type(f: &[u8], v: &Value) -> Outcome
@@ -76,6 +79,101 @@ fn sub_of(a: &Value, c: &Value, ds: &Defs) -> Outcome
     }
 }
 
+/// A name's position among `ns` (`rf.find_field`, from 0).
+fn find_field(ns: &[Vec<u8>], x: &[u8]) -> Option<usize>
+    ensures { result ≡ rf.find_field ns.now x.now 0 }
+{
+    let mut i = 0;
+    while i < ns.len() {
+        if same(&ns[i], x) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A tuple's field names, `1` to `n` (`rf.index_names`).
+fn index_names(n: usize) -> Vec<Vec<u8>>
+    ensures { result ≡ rf.index_names n 1 }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let mut name: Vec<u8> = Vec::new();
+        print::print_int(&mut name, (i + 1) as u64);
+        out.push(name);
+        i += 1;
+    }
+    out
+}
+
+/// Declaration `d`'s field names, copied (`rf.fields_of`).
+fn fields_of(ds: &[Decl], d: u32) -> Vec<Vec<u8>>
+    ensures { result ≡ rf.fields_of ds.now d }
+{
+    if (d as usize) < ds.len() {
+        return ir::copy_names(&ds[d as usize].fields);
+    }
+    Vec::new()
+}
+
+/// An instance's field `k`, from its fields as a tuple (`rf.field_at`).
+fn field_at(t: &Value, k: usize) -> Outcome
+    ensures { result ≡ rf.field_at t.now k }
+{
+    match t {
+        Value::Tuple(xs) => {
+            if k < xs.len() {
+                Outcome::Ok(xs[k].clone())
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// Bytes, copied.
+fn copy_bytes(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ t.now }
+{
+    t.to_vec()
+}
+
+/// A `FieldError` for a value with no fields (#740).
+fn no_fields(t: &[u8], x: &[u8]) -> Outcome
+    ensures { result ≡ thrown (field_error t.now x.now []) }
+{
+    Outcome::Thrown(Exception::FieldError(Box::new(t.to_vec()), Box::new(x.to_vec()), Box::new(Vec::new())))
+}
+
+/// `getproperty(v, :x)` (`rf.getproperty_of`, #740): a struct's field by its name.
+fn getproperty_of(v: &Value, w: &Value, ds: &Defs) -> Outcome
+    ensures { result ≡ (rf.getproperty_of v.now w.now ds.now).0 }
+{
+    let x = match w {
+        Value::Symbol(x) => x,
+        _ => return Outcome::Thrown(Exception::Unsupported),
+    };
+    match v {
+        Value::Instance(d, n, t) => {
+            let fs = fields_of(&ds.decls, *d);
+            match find_field(&fs, x) {
+                Some(k) => field_at(t, k),
+                None => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(x)), Box::new(fs))),
+            }
+        }
+        Value::Tuple(xs) => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(b"Tuple")), Box::new(copy_bytes(x)), Box::new(index_names(xs.len())))),
+        Value::Int(_) => no_fields(b"Int64", x),
+        Value::Float(_) => no_fields(b"Float64", x),
+        Value::Bool(_) => no_fields(b"Bool", x),
+        Value::Nothing => no_fields(b"Nothing", x),
+        Value::Symbol(_) => no_fields(b"Symbol", x),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
 /// A process operation on the definitions `ds` (`rf.call_process`): `typeof`, `isa` or `<:`; another
 /// number of arguments isn't supported.
 pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
@@ -98,6 +196,12 @@ pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
     if o == 44 {
         if vs.len() == 2 {
             return sub_of(&vs[0], &vs[1], ds);
+        }
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    if o == 45 {
+        if vs.len() == 2 {
+            return getproperty_of(&vs[0], &vs[1], ds);
         }
         return Outcome::Thrown(Exception::Unsupported);
     }

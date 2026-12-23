@@ -2,13 +2,16 @@
 -- function by which every evaluator runs a builtin, `run_builtin`: `eval_ir`'s `invoke`, `reval`'s
 -- `invoke_r`, and the tree evaluator's `named_call` (on its state's definitions). One function, so that
 -- lowering's refinement theorem and Front each split on it once, not once per path.
-from Prim.Native.Nat use ℕ, suc, ◌^◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
 from native.Bool use eqb, ltb
 from std.Bool use cond
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list
+use Rattle.base.specs.Print as pt
+from Rattle.lexer.specs.Lex use same
+from native.List use get_elem?, length
 from Rattle.eval.specs.Process use Process, Defs, printed, set_defs
 from Rattle.types.specs.Show use show_type
 from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
@@ -57,13 +60,52 @@ abbrev pub on2 : (Value → Value → Defs → Outcome × Defs) → List Value �
 on2 f (v ∷ w ∷ []) ds = f v w ds
 on2 f vs ds = (thrown unsupported, ds)
 
+-- ---- `getproperty` (#740, layer 2c-2): a struct's field by its name
+
+-- A name's position among `ns`, counting from `i`; none if none is `x`.
+abbrev pub find_field : List (List ℕ) → List ℕ → ℕ → Option ℕ
+find_field [] x i = none
+find_field (n ∷ ns) x i = cond (same n x) (some i) (find_field ns x (suc i))
+
+-- `k`, `k + 1`, … as text, `n` of them: a tuple's field names are `1`, `2`, ….
+abbrev pub index_names : ℕ → ℕ → List (List ℕ)
+index_names zero k = []
+index_names (suc n) k = pt.print_int k ∷ index_names n (suc k)
+
+-- Declaration `d`'s field names; none outside the declarations.
+abbrev pub fields_of : List Decl → ℕ → List (List ℕ)
+fields_of ds d = elim (get_elem? ds d) [ | some dc ↦ Decl.fields dc | none ↦ [] ]
+
+-- An instance's field `k`, from its fields held as a tuple.
+abbrev pub field_at : Value → ℕ → Outcome
+field_at (tuple xs) k = elim (get_elem? (to_list xs) k) [ | some v ↦ ok v | none ↦ thrown unsupported ]
+field_at other k = thrown unsupported
+
+-- `getproperty(v, :x)`: a struct's field `x`; Julia's `FieldError` for a name it hasn't, for a tuple
+-- (whose fields are `1`, `2`, …), and for a value with no fields (`Int64`, `Float64`, `Bool`,
+-- `Nothing`, `Symbol`). Anything else (a range's fields, a type's, a field by position) isn't supported.
+abbrev pub getproperty_of : Value → Value → Defs → Outcome × Defs
+getproperty_of (instance d n t) (symbol x) ds =
+  (elim (find_field (fields_of (Defs.decls ds) d) x 0) [
+     | some k ↦ field_at t k
+     | none ↦ thrown (field_error n x (fields_of (Defs.decls ds) d))
+   ], ds)
+getproperty_of (tuple xs) (symbol x) ds = (thrown (field_error (bytes "Tuple") x (index_names (length (to_list xs)) 1)), ds)
+getproperty_of (int w) (symbol x) ds = (thrown (field_error (bytes "Int64") x []), ds)
+getproperty_of (float f) (symbol x) ds = (thrown (field_error (bytes "Float64") x []), ds)
+getproperty_of (bool b) (symbol x) ds = (thrown (field_error (bytes "Bool") x []), ds)
+getproperty_of nothing (symbol x) ds = (thrown (field_error (bytes "Nothing") x []), ds)
+getproperty_of (symbol y) (symbol x) ds = (thrown (field_error (bytes "Symbol") x []), ds)
+getproperty_of v w ds = (thrown unsupported, ds)
+
 -- A process operation `n` on `vs`, with the definitions `ds`: its outcome, and the definitions after (a
 -- type it makes is interned into their store).
 abbrev pub call_process : List ℕ → List Value → Defs → Outcome × Defs
 call_process n vs ds =
   cond (eqb (b.op_of n) 42) (on1 typeof_of vs ds)
     (cond (eqb (b.op_of n) 43) (on2 isa_of vs ds)
-      (cond (eqb (b.op_of n) 44) (on2 sub_of vs ds) (thrown unsupported, ds)))
+      (cond (eqb (b.op_of n) 44) (on2 sub_of vs ds)
+        (cond (eqb (b.op_of n) 45) (on2 getproperty_of vs ds) (thrown unsupported, ds))))
 
 -- The builtin named `n` on `vs`, in process `p`: a process operation on its definitions; any other on its
 -- values alone (`b.call_full`), with what it prints written.
