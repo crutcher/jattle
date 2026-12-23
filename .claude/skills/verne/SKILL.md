@@ -127,3 +127,8 @@ The whole cycle, with every per-event and periodic duty, is [docs/META_CYCLE.md]
   rules like these.
 - Commit messages and PR bodies say what changed and how it was checked.
 - When a mistake costs you a cycle, add it to `docs/PITFALLS.md`.
+
+## Failure words
+
+- **"ran out of room"** (exit 133) is a stack overflow: a larger `Value` or `Exception` variant, or a
+  deep recursion on a test thread's 8 MB. Box the new variant's payload (docs/PITFALLS.md).
