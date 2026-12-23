@@ -116,10 +116,16 @@ record in [adr/0001-fix-proven-julia-bugs](adr/0001-fix-proven-julia-bugs) says 
     an `AssertionError`, not a `ParseError`.
 - **Parsing numbers:** [#189](https://github.com/crutcher/verne/issues/189): `parse(BigInt, …)`
   accepts a second sign and spaces that `parse(Int, …)` rejects.
-- **Error messages:** [#773](https://github.com/crutcher/verne/issues/773): after a struct is
-  redefined, a `MethodError` lists the old type as `@world(Point, 44544:44548)`. Those are internal
-  world-age numbers, which vary with the Julia build, and the hint that explains them appears only
-  sometimes.
+- **Error messages:**
+  - [#773](https://github.com/crutcher/verne/issues/773): after a struct is redefined, a
+    `MethodError` lists the old type as `@world(Point, 44544:44548)`. Those are internal world-age
+    numbers, which vary with the Julia build, and the hint that explains them appears only sometimes;
+  - [#775](https://github.com/crutcher/verne/issues/775): calling a type that has no constructors,
+    such as an abstract type, says both "no constructors have been defined" and "no method is
+    defined for this combination of argument types";
+  - [#776](https://github.com/crutcher/verne/issues/776): a default constructor's failed conversion
+    names neither the struct nor the field, and its stack trace prints `Core.TypeEgal{Int64}` where
+    Julia means `Type{Int64}`.
 
 Reporting them upstream is [#245](https://github.com/crutcher/verne/issues/245).
 
