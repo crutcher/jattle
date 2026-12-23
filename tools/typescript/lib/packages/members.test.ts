@@ -3,6 +3,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { parse, RULES_VERSION } from "./manifest.ts";
 import { Workspace } from "./workspace.ts";
 
 const ROOT = resolve(import.meta.dir, "../../../..");
@@ -38,4 +39,7 @@ test("every member makes a package, after those that it needs", () => {
 test("the pin is docs/TOOLCHAIN.md's", () => {
   const pin = /\b[0-9a-f]{40}\b/.exec(readFileSync(join(ROOT, "docs/TOOLCHAIN.md"), "utf8"));
   expect(listed.workspace.rattle).toBe(pin?.[0] ?? "");
+  const rules = parse(readFileSync(join(import.meta.dir, "rules/den.toml"), "utf8"));
+  expect(rules.rattle).toBe(pin?.[0] ?? "");
+  expect(rules.version).toBe(RULES_VERSION);
 });

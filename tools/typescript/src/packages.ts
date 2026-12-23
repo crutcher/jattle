@@ -1,15 +1,17 @@
 #!/usr/bin/env bun
 /**
- * Pack, publish, use, start and verify Rattle packages (docs/PACKAGING.md). The registry's server, its website and
+ * Pack, publish, use, start and verify packages: Rattle crates, and AnTT libraries (docs/PACKAGING.md). The registry's server, its website and
  * its searches are in a repository of their own, den.
  *
  *     bun tools/typescript/src/packages.ts pack [DIR] [-o FILE]                  a package's archive
  *     bun tools/typescript/src/packages.ts pack --workspace FILE --member CRATE
  *     bun tools/typescript/src/packages.ts publish [DIR] [--dry-run]
  *     bun tools/typescript/src/packages.ts publish --workspace FILE [--only CRATE,...]
- *     bun tools/typescript/src/packages.ts add SCOPE/CRATE[@VERSION] [--test]    from the folder that uses it
- *     bun tools/typescript/src/packages.ts new SCOPE/CRATE [--rattle DIR]
- *     bun tools/typescript/src/packages.ts sync [DIR] [--rattle DIR]             the Bazel files from den.toml
+ *     bun tools/typescript/src/packages.ts add SCOPE/CRATE[@VERSION] [--test]    from the folder that uses it: a
+ *                                       Rattle package, a Bazel module that uses Rattle, or an AnTT project
+ *     bun tools/typescript/src/packages.ts new SCOPE/CRATE [--theory]            a crate, or an AnTT library
+ *     bun tools/typescript/src/packages.ts sync [DIR]                            what den.toml stands for: a crate's
+ *                                       Bazel files, or AnTT's project file and the libraries that it mounts
  *     bun tools/typescript/src/packages.ts verify SCOPE/CRATE[@VERSION] | --all
  *         [--rattle DIR] [--work DIR] [--jobs N] [--parallel N] [--cpus LIST] [--no-upload]
  *
@@ -34,7 +36,7 @@ import {
   readText,
   sync,
 } from "../lib/packages/consumer.ts";
-import { crateName, ManifestError, moduleName, type Manifest } from "../lib/packages/manifest.ts";
+import { crateName, ManifestError, moduleName, needs, type Manifest } from "../lib/packages/manifest.ts";
 import {
   checkPackage,
   clean,
@@ -64,8 +66,8 @@ class UsageError extends Error {}
 const OPTIONS = {
   pack: { workspace: { type: "string" }, member: { type: "string" }, output: { type: "string", short: "o" } },
   publish: { workspace: { type: "string" }, only: { type: "string" }, "dry-run": { type: "boolean" } },
-  add: { test: { type: "boolean" } },
-  new: { rattle: { type: "string" } },
+  add: { test: { type: "boolean" }, rattle: { type: "string" } },
+  new: { theory: { type: "boolean" }, rattle: { type: "string" } },
   sync: { rattle: { type: "string" } },
   verify: {
     all: { type: "boolean" },
@@ -195,7 +197,7 @@ function chosenMembers(ws: Workspace, only: string): string[] {
     if (above.includes(crate)) throw new PackagesError(`these crates depend on each other: ${above.join(", ")}`);
     if (done.has(crate)) return;
     const m = memberManifest(ws, crate);
-    for (const name of Object.keys({ ...m.dependencies, ...m.testDependencies }).sort()) {
+    for (const name of Object.keys(needs(m)).sort()) {
       visit(crateName(name), [...above, crate]);
     }
     done.add(crate);
@@ -289,7 +291,8 @@ async function publishCommand(env: Environment, args: Args): Promise<number> {
 async function pendingVersions(client: Client): Promise<[string, string][]> {
   const pending = new Map<string, { target: [string, string]; needs: Map<string, string> }>();
   for (const found of await client.packages()) {
-    if (found["builtin"]) continue;
+    // The rules prove nothing: they only call Rattle's.
+    if (found["builtin"] || found["kind"] === "rules") continue;
     const name = checkPackage(found["name"]);
     for (const entry of (await client.package(name)).versions) {
       const verdict = "verdict" in entry ? entry["verdict"] : "pending";
@@ -388,13 +391,16 @@ async function dispatch(env: Environment, args: Args): Promise<number> {
     case "publish":
       return publishCommand(env, args);
     case "add":
-      await add(env, args.registry, args.positional ?? "", { test: Boolean(args.values["test"]) });
+      await add(env, args.registry, args.positional ?? "", { test: Boolean(args.values["test"]), rattle: text(args, "rattle") });
       return 0;
     case "new":
-      newPackage(env, args.registry, args.positional ?? "", text(args, "rattle"));
+      await newPackage(env, args.registry, args.positional ?? "", {
+        theory: Boolean(args.values["theory"]),
+        rattle: text(args, "rattle"),
+      });
       return 0;
     case "sync":
-      sync(env, args.positional, text(args, "rattle"));
+      await sync(env, args.registry, args.positional, text(args, "rattle"));
       return 0;
     case "verify":
       return verifyCommand(env, args);

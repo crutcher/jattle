@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pack, read } from "./archive.ts";
+import { pack, read, write } from "./archive.ts";
 import {
   add,
   bazelrcWithRegistry,
@@ -16,7 +16,7 @@ import {
   sync,
   tomlWithDependency,
 } from "./consumer.ts";
-import { parse } from "./manifest.ts";
+import { generated, manifest, moduleName, parse, toToml } from "./manifest.ts";
 
 const COMMIT = "a".repeat(40);
 const OTHER = "b".repeat(40);
@@ -32,6 +32,8 @@ const version = (number = "0.1.0", deps: Record<string, string> = {}, more: Entr
 });
 
 let packages: Record<string, Entry[]> = {};
+let kinds: Record<string, string> = {};
+let archives: Record<string, Uint8Array> = {};
 let server: ReturnType<typeof Bun.serve>;
 let url = "";
 let temp = "";
@@ -56,10 +58,15 @@ beforeAll(() => {
     port: 0,
     hostname: "127.0.0.1",
     fetch(request) {
-      const name = new URL(request.url).pathname.replace("/api/v1/packages/", "");
+      const path = new URL(request.url).pathname;
+      if (path.startsWith("/dl/")) {
+        const found = archives[path.slice("/dl/".length)];
+        return found ? new Response(new Uint8Array(found)) : new Response("", { status: 404 });
+      }
+      const name = path.replace("/api/v1/packages/", "");
       const versions = packages[name];
       if (!versions) return Response.json({ error: "There is no such package." }, { status: 404 });
-      return Response.json({ name, latest: versions[0]?.["version"], versions });
+      return Response.json({ name, kind: kinds[name], latest: versions[0]?.["version"], versions });
     },
   });
   url = `http://127.0.0.1:${server.port}`;
@@ -70,7 +77,7 @@ beforeEach(() => {
   temp = mkdtempSync(join(tmpdir(), "consumer-"));
   here = join(temp, "work");
   mkdirSync(here);
-  packages = {};
+  [packages, kinds, archives] = [{}, {}, {}];
   [out, err] = [[], []];
   ctx = { cwd: here, env: { HOME: join(temp, "home") }, out: (l) => out.push(l), err: (l) => err.push(l) };
 });
@@ -88,7 +95,7 @@ function rattle(): string {
 
 test("add to a MODULE.bazel", async () => {
   packages = { "acme/nat": [version("0.2.0"), version()], "acme/list": [version("0.1.0", { "acme/nat": "0.1.0" })] };
-  await expect(add(ctx, url, "acme/list")).rejects.toThrow("no den.toml or MODULE.bazel");
+  await expect(add(ctx, url, "acme/list")).rejects.toThrow("no den.toml, MODULE.bazel or antt-project.json");
   put("MODULE.bazel", 'module(name = "me")\n');
   put(".bazelrc", "common --registry=https://bcr.bazel.build\nbuild -c opt\n");
   await add(ctx, url, "acme/list");
@@ -125,6 +132,7 @@ license = "MIT"
 
 [toolchain]
 rattle = "${COMMIT}"
+rules = "0.1.0"
 
 # keep me
 [dependencies]
@@ -159,9 +167,9 @@ test("add refuses what there is nothing to add", async () => {
   expect(err.join()).toContain("acme/old 0.1.0 is yanked: broken");
 });
 
-test("new, then sync", () => {
+test("new, then sync", async () => {
   const folder = rattle();
-  newPackage(ctx, url, "acme/digits", folder);
+  await newPackage(ctx, url, "acme/digits", { rattle: folder });
   for (const name of ["den.toml", "README.md", "src/lib.rt", "specs/Lib.antt", ".bazelversion", ".bazelrc", ".gitignore"]) {
     expect(existsSync(join(here, "digits", name))).toBe(true);
   }
@@ -172,14 +180,14 @@ test("new, then sync", () => {
   expect(new TextDecoder().decode(packed.files.get("MODULE.bazel"))).not.toContain("local_path_override");
 
   // The override that is there says where Rattle is, when nothing else does.
-  sync(ctx, "digits");
+  await sync(ctx, url, "digits");
   expect(out.at(-1)).toBe("wrote digits/MODULE.bazel and digits/BUILD.bazel");
   put("digits/BUILD.bazel", "# mine\n");
   const module = file("digits/MODULE.bazel");
-  expect(() => sync(ctx, "digits")).toThrow("wasn't written by den");
+  await expect(sync(ctx, url, "digits")).rejects.toThrow("wasn't written by den");
   expect(file("digits/BUILD.bazel")).toBe("# mine\n");
   expect(file("digits/MODULE.bazel")).toBe(module);
-  expect(() => newPackage(ctx, url, "acme/digits", folder)).toThrow("there already");
+  await expect(newPackage(ctx, url, "acme/digits", { rattle: folder })).rejects.toThrow("there already");
   expect(module.startsWith(GENERATED_HEADER)).toBe(true);
 });
 
@@ -202,12 +210,15 @@ test("where Rattle is", () => {
 });
 
 test("textual edits", () => {
-  expect(tomlWithDependency("[package]\n", "a/b", "1.0.0", false)).toBe('[package]\n\n[dependencies]\n"a/b" = "1.0.0"\n');
-  expect(tomlWithDependency("[dependencies] # d\n# c\n\n[build]\n", "a/b", "1.0.0", false)).toBe(
+  expect(tomlWithDependency("[package]\n", "a/b", "1.0.0", "dependencies")).toBe('[package]\n\n[dependencies]\n"a/b" = "1.0.0"\n');
+  expect(tomlWithDependency("[dependencies] # d\n# c\n\n[build]\n", "a/b", "1.0.0", "dependencies")).toBe(
     '[dependencies] # d\n"a/b" = "1.0.0"\n# c\n\n[build]\n',
   );
-  expect(tomlWithDependency("[dependencies]\n'a/b' = '0.1.0'\n", "a/b", "1.0.0", false)).toBe(
+  expect(tomlWithDependency("[dependencies]\n'a/b' = '0.1.0'\n", "a/b", "1.0.0", "dependencies")).toBe(
     "[dependencies]\n'a/b' = \"1.0.0\"\n",
+  );
+  expect(tomlWithDependency("[dependencies]\n'a/b' = '0.1.0'\n", "c/d", "1.0.0", "theories")).toBe(
+    "[dependencies]\n'a/b' = '0.1.0'\n\n[theories]\n\"c/d\" = \"1.0.0\"\n",
   );
   expect(moduleWithDependency('bazel_dep(name = "a.b",)', "a.b", "1.0.0")).toBe('bazel_dep(name = "a.b", version = "1.0.0")');
   expect(moduleWithDependency("x", "a.b", "1.0.0")).toBe('x\nbazel_dep(name = "a.b", version = "1.0.0")\n');
@@ -217,4 +228,175 @@ test("textual edits", () => {
   expect(bazelrcWithRegistry("", "http://x")).toBe(
     "common --registry=http://x/bazel\ncommon --registry=https://bcr.bazel.build\n",
   );
+});
+
+// AnTT libraries.
+
+/** Puts a theory in the registry, with its archive. */
+function theory(name: string, theories: Record<string, string> = {}, number = "0.1.0"): void {
+  const m = manifest({
+    name, version: number, description: "A library", license: "MIT", rattle: COMMIT, kind: "theory", antt: ["std"], theories,
+  });
+  const files = [...generated(m), ["den.toml", toToml(m)], ["src/Lib.antt", `-- ${name}\n`]] as [string, string][];
+  archives[`${moduleName(name)}/${number}.tar.gz`] = write(new Map(files.map(([n, t]) => [n, new TextEncoder().encode(t)])));
+  packages[name] = [version(number, {}, { theories, rules: "0.1.0" })];
+  kinds[name] = "theory";
+}
+
+/** `acme/list`, which uses `acme/nat`, and Rattle with AnTT beside it. */
+function library(): void {
+  theory("acme/nat");
+  theory("acme/list", { "acme/nat": "0.1.0" });
+  ctx.env["RATTLE"] = rattle();
+  mkdirSync(join(temp, "rattle/antt/lib"), { recursive: true });
+}
+
+const mounted = () => JSON.parse(file("antt-project.json")) as { mounts: Record<string, string> };
+const fetched = (name: string) => file(`.den/theories/${name}/src/Lib.antt`);
+
+test("add a theory to a theory package, and sync puts .den back", async () => {
+  library();
+  put("den.toml", toToml(manifest({
+    name: "acme/thing", version: "0.1.0", description: "A thing", license: "MIT", rattle: COMMIT, kind: "theory", antt: ["std"],
+  })));
+  await add(ctx, url, "acme/list");
+  expect(parse(file("den.toml")).theories).toEqual({ "acme/list": "0.1.0" });
+  expect(mounted().mounts).toEqual({ std: ".den/antt/lib", acme_list: ".den/theories/acme/list" });
+  expect([fetched("acme/list"), fetched("acme/nat")]).toEqual(["-- acme/list\n", "-- acme/nat\n"]);
+  expect(existsSync(join(here, ".den/antt/lib"))).toBe(true);
+  expect(out).toEqual(["added acme/list 0.1.0", "from acme_list use ..."]);
+  expect(existsSync(join(here, "MODULE.bazel"))).toBe(false);
+
+  const before = file("antt-project.json");
+  rmSync(join(here, ".den"), { recursive: true });
+  rmSync(join(here, "antt-project.json"));
+  await sync(ctx, url);
+  expect(file("antt-project.json")).toBe(before);
+  expect(fetched("acme/nat")).toBe("-- acme/nat\n");
+  await expect(add(ctx, url, "acme/nat", { test: true })).rejects.toThrow("--test is for a crate");
+});
+
+test.each([
+  '{"name": "mine", "mounts": {}}\n',
+  '{"name": "acme_thing", "mounts": {"other": "../other"}}\n',
+  "[]\n",
+  "{",
+])("a hand-written antt-project.json stays beside a theory package: %s", async (project) => {
+  library();
+  const toml = toToml(manifest({
+    name: "acme/thing", version: "0.1.0", description: "A thing", license: "MIT", rattle: COMMIT, kind: "theory",
+  }));
+  put("den.toml", toml);
+  put("antt-project.json", project);
+  await expect(sync(ctx, url)).rejects.toThrow("antt-project.json");
+  await expect(add(ctx, url, "acme/list")).rejects.toThrow("antt-project.json");
+  expect([file("antt-project.json"), file("den.toml")]).toEqual([project, toml]);
+});
+
+// With the package's own name and no mounts, a file that den didn't write passes, and its other keys are lost.
+test("a hand-written antt-project.json with no mounts stays", async () => {
+  library();
+  put("den.toml", toToml(manifest({
+    name: "acme/thing", version: "0.1.0", description: "A thing", license: "MIT", rattle: COMMIT, kind: "theory",
+  })));
+  const project = '{"name": "acme_thing", "edition": "1", "axioms": ["Prim.Axiom.lem"]}\n';
+  put("antt-project.json", project);
+  await sync(ctx, url).catch(() => {});
+  expect(file("antt-project.json")).toBe(project);
+});
+
+const OWN = '{"name": "mine", "mounts": {"std": ".den/antt/lib", "local": "../local"}, "axioms": ["a.b"]}\n';
+
+test("add a theory to a plain AnTT project", async () => {
+  library();
+  put("antt-project.json", OWN);
+  await add(ctx, url, "acme/list");
+  expect(file("den.toml")).toBe('[theories]\n"acme/list" = "0.1.0"\n');
+  expect(JSON.parse(file("antt-project.json"))).toEqual({
+    name: "mine",
+    mounts: { std: ".den/antt/lib", local: "../local", acme_list: ".den/theories/acme/list" },
+    axioms: ["a.b"],
+  });
+  expect(fetched("acme/nat")).toBe("-- acme/nat\n");
+
+  rmSync(join(here, ".den"), { recursive: true });
+  await sync(ctx, url);
+  expect(fetched("acme/list")).toBe("-- acme/list\n");
+  // A theory that den.toml no longer lists is mounted no more.
+  put("den.toml", '[theories]\n"acme/nat" = "0.1.0"\n');
+  await sync(ctx, url);
+  expect(Object.keys(mounted().mounts)).toEqual(["std", "local", "acme_nat"]);
+  expect(existsSync(join(here, ".den/theories/acme/list"))).toBe(false);
+});
+
+test("a failed add leaves an AnTT project as it was", async () => {
+  library();
+  const project = '{"name": "mine", "mounts": {"acme_nat": "../nat"}}\n';
+  put("antt-project.json", project);
+  await expect(add(ctx, url, "acme/nat")).rejects.toThrow("already mounts another acme_nat");
+  expect(existsSync(join(here, "den.toml"))).toBe(false);
+  delete archives["acme.nat/0.1.0.tar.gz"];
+  put("den.toml", "[theories]\n");
+  await expect(add(ctx, url, "acme/list")).rejects.toThrow("404");
+  expect([file("den.toml"), file("antt-project.json")]).toEqual(["[theories]\n", project]);
+  expect(existsSync(join(here, ".den"))).toBe(false);
+  expect(out).toEqual([]);
+});
+
+test("an AnTT project takes no crate", async () => {
+  packages = { "acme/crate": [version()] };
+  put("antt-project.json", "{}\n");
+  await expect(add(ctx, url, "acme/crate")).rejects.toThrow("is a Rattle crate");
+  expect(existsSync(join(here, "den.toml"))).toBe(false);
+});
+
+test("add a theory to a crate's den.toml", async () => {
+  theory("acme/nat");
+  theory("acme/six");
+  put("den.toml", DEN_TOML);
+  // DEN_TOML has a crate of that name, and a name can't be both.
+  await expect(add(ctx, url, "acme/nat")).rejects.toThrow("both a crate and a theory");
+  expect(file("den.toml")).toBe(DEN_TOML);
+  await add(ctx, url, "acme/six");
+  expect(file("den.toml")).toContain('# keep me\n[dependencies]\n"acme/nat" = "0.1.0"  # old\n');
+  expect(parse(file("den.toml")).theories).toEqual({ "acme/six": "0.1.0" });
+  expect(out).toContain('theories = ["@acme.six//:six"], and in specs/ and proofs/: from acme_six use ...');
+  await expect(add(ctx, url, "acme/six", { test: true })).rejects.toThrow("--test is for a crate");
+});
+
+test("add a theory to a MODULE.bazel", async () => {
+  theory("acme/nat");
+  put("MODULE.bazel", 'bazel_dep(name = "rattle")\nbazel_dep(name = "other.nat", version = "0.1.0")\n');
+  await add(ctx, url, "acme/nat");
+  expect(file("MODULE.bazel")).toEndWith(
+    'bazel_dep(name = "den.rules", version = "0.1.0")\nbazel_dep(name = "acme.nat", version = "0.1.0")\n',
+  );
+  expect(out).toContain('theories = ["@acme.nat//:nat"], and in specs/ and proofs/: from acme_nat use ...');
+});
+
+test("new --theory", async () => {
+  const folder = rattle();
+  mkdirSync(join(folder, "antt/lib"), { recursive: true });
+  await newPackage(ctx, url, "acme/six", { rattle: folder, theory: true });
+  expect(parse(file("six/den.toml"))).toMatchObject({ kind: "theory", antt: ["std", "native"] });
+  expect(file("six/src/Lib.antt")).toContain("double_sum");
+  expect(file("six/.gitignore")).toBe("/.den\n/antt-project.json\n");
+  expect(JSON.parse(file("six/antt-project.json"))).toEqual({
+    name: "acme_six",
+    mounts: { std: ".den/antt/lib", native: ".den/antt/lib/native" },
+    "native-extensions": ["nat"],
+  });
+  expect(existsSync(join(here, "six/.den/antt/lib"))).toBe(true);
+  for (const name of ["MODULE.bazel", "BUILD.bazel", "src/lib.rt", ".bazelrc"]) {
+    expect(existsSync(join(here, "six", name))).toBe(false);
+  }
+  expect(out.at(-1)).toBe("made six/; check it with `cd six && antt check src`");
+  expect(read(pack(join(here, "six"), readManifest(ctx, "six"))).manifest.kind).toBe("theory");
+});
+
+test("the rules are not added", async () => {
+  packages = { "den/rules": [version()] };
+  kinds = { "den/rules": "rules" };
+  put("MODULE.bazel", "");
+  await expect(add(ctx, url, "den/rules")).rejects.toThrow("comes with the packages that need it");
 });

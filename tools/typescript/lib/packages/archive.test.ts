@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import { ArchiveError, check, integrity, pack, read, sha256, write } from "./archive.ts";
-import { manifest } from "./manifest.ts";
+import { manifest, parse, RULES_VERSION } from "./manifest.ts";
 
 const MANIFEST = manifest({
   name: "acme/thing", version: "1.0.0", description: "A thing", license: "MIT", rattle: "a".repeat(40),
@@ -181,4 +181,93 @@ test("a link inside the root becomes its file", () => {
   symlinkSync(join(tmp, "shared"), join(crate, "src/shared.rt"));
   expect(read(pack(crate, MANIFEST, { root: tmp })).files.get("src/shared.rt")).toEqual(bytes("shared\n"));
   expect(() => pack(crate, MANIFEST)).toThrow("symbolic link");
+});
+
+// AnTT libraries and the rules.
+
+const COMMON = { version: "1.0.0", description: "d", license: "MIT", rattle: "a".repeat(40) };
+const THEORY = manifest({ ...COMMON, name: "acme/six", kind: "theory", antt: ["std"], theories: { "acme/numbers": "0.1.0" } });
+
+function theory(): Map<string, Uint8Array> {
+  rmSync(join(crate, "src/lib.rt"));
+  put("src/Lib.antt", "-- l\n");
+  put("src/S¹.antt", "-- circle\n");
+  return read(pack(crate, THEORY)).files;
+}
+const withFile = (files: Map<string, Uint8Array>, name: string, data = "") => new Map(files).set(name, bytes(data));
+
+test("a theory: what is packed, and a path beyond ASCII", () => {
+  put("PROOFS.md", "# p\n");
+  put("antt-project.json", "not the generated one\n");
+  const files = theory();
+  expect([...files.keys()].sort()).toEqual([
+    "BUILD.bazel", "LICENSE", "MODULE.bazel", "PROOFS.md", "README.md", "antt-project.json", "den.toml",
+    "src/Lib.antt", "src/S¹.antt",
+  ]);
+  expect(files.get("src/S¹.antt")).toEqual(bytes("-- circle\n"));
+  expect(read(write(files)).manifest).toEqual(THEORY);
+  expect(write(files)).toEqual(pack(crate, THEORY));
+});
+
+test.each(["antt-project.json", "MODULE.bazel", "BUILD.bazel"])("refuses a theory's %s tampered with, or missing", (name) => {
+  const files = theory();
+  const changed = withFile(files, name, new TextDecoder().decode(files.get(name)).replace("six", "sex").replace("acme", "evil"));
+  expect(() => read(write(changed))).toThrow(`${name} isn't the one`);
+  files.delete(name);
+  expect(() => read(write(files))).toThrow(`${name} isn't the one`);
+});
+
+test.each([
+  ["specs/Lib.antt", "no place"],
+  ["proofs/Lib.antt", "no place"],
+  ["lemmas/Lib.antt", "no place"],
+  ["defs.bzl", "no place"],
+  ["src/lib.rt", "only .antt"],
+  ["src/.antt", "only .antt"],
+  ["src/antt-project.json", "only .antt"],
+  ["src/BUILD.bazel", "build file"],
+])("a theory can't have %s", (name, message) => {
+  expect(() => check(withFile(theory(), name))).toThrow(message);
+});
+
+test("a theory needs src/Lib.antt, and pack refuses what else is in src/", () => {
+  const files = theory();
+  files.delete("src/Lib.antt");
+  expect(() => check(files)).toThrow("a theory needs a src/Lib.antt");
+  put("src/notes.md", "x");
+  expect(() => pack(crate, THEORY)).toThrow("only .antt");
+});
+
+test.each(["antt-project.json", "defs.bzl"])("a library can't have %s", (name) => {
+  expect(() => check(plus(name))).toThrow("no place");
+});
+
+const RULES = manifest({ ...COMMON, name: "den/rules", kind: "rules" });
+
+test("the rules: what is packed, and what they can't have", () => {
+  put("defs.bzl", "# rules\n");
+  const files = read(pack(crate, RULES)).files;
+  files.delete("PROOFS.md");
+  expect([...files.keys()].sort()).toEqual(["BUILD.bazel", "LICENSE", "MODULE.bazel", "README.md", "defs.bzl", "den.toml"]);
+  for (const name of ["src/lib.rt", "src/Lib.antt", "antt-project.json", "other.bzl"]) {
+    expect(() => check(withFile(files, name))).toThrow("no place");
+  }
+  expect(() => check(withFile(files, "BUILD.bazel", "genrule()\n"))).toThrow("den writes");
+  files.delete("defs.bzl");
+  expect(() => check(files)).toThrow("a rules needs a defs.bzl");
+});
+
+test("the rules in ./rules pack as they are", () => {
+  const folder = join(import.meta.dir, "rules");
+  const text = readFileSync(join(folder, "den.toml"), "utf8");
+  const { manifest: m, files } = read(pack(folder, parse(text)));
+  expect(m.name).toBe("den/rules");
+  expect(m.version).toBe(RULES_VERSION);
+  expect(new TextDecoder().decode(files.get("den.toml"))).toBe(text);
+});
+
+// The format lists no PROOFS.md for the rules, and archive.ts takes one.
+test("the rules can't have a PROOFS.md", () => {
+  put("defs.bzl", "");
+  expect(() => check(withFile(read(pack(crate, RULES)).files, "PROOFS.md"))).toThrow(ArchiveError);
 });

@@ -6,11 +6,11 @@ import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statS
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 
-import { buildBazel, byCodePoint, type Manifest, ManifestError, moduleBazel, parse, toToml } from "./manifest.ts";
+import { byCodePoint, generated, type Manifest, ManifestError, parse, toToml } from "./manifest.ts";
 
-const FOLDERS = ["src", "specs", "lemmas", "proofs"];
+/** The folders that a package of each kind may have. */
+const FOLDERS: Record<string, string[]> = { library: ["src", "specs", "lemmas", "proofs"], theory: ["src"], rules: [] };
 const ANTT_ONLY = new Set(["specs", "lemmas", "proofs"]);
-const GENERATED = ["MODULE.bazel", "BUILD.bazel"];
 const BUILD_FILES = new Set(["BUILD", "BUILD.bazel", "WORKSPACE", "WORKSPACE.bazel", "MODULE.bazel", "REPO.bazel"]);
 const MOST_BYTES = 20 * 1024 * 1024;
 const MOST_FILES = 5000;
@@ -32,7 +32,7 @@ export function integrity(data: Uint8Array): string {
   return "sha256-" + createHash("sha256").update(data).digest("base64");
 }
 
-function checkPath(name: string): void {
+function checkPath(name: string, kind: string): void {
   const parts = name.split("/");
   const plain = name === "." || parts.every((p) => p !== "" && p !== ".");
   if (name.startsWith("/") || parts.includes("..") || name.includes("\\") || !plain) {
@@ -40,17 +40,19 @@ function checkPath(name: string): void {
   }
   if (/[\x00-\x1f]/.test(name)) throw new ArchiveError(`${JSON.stringify(name)} has a control character`);
   if (
-    GENERATED.includes(name) ||
-    ["den.toml", "README.md", "PROOFS.md"].includes(name) ||
-    (parts.length === 1 && name.startsWith("LICENSE"))
+    ["MODULE.bazel", "BUILD.bazel", "den.toml", "README.md"].includes(name) ||
+    (kind !== "rules" && name === "PROOFS.md") ||
+    (parts.length === 1 && name.startsWith("LICENSE")) ||
+    (kind === "theory" && name === "antt-project.json") ||
+    (kind === "rules" && name === "defs.bzl")
   ) {
     return;
   }
   const folder = parts[0]!;
-  if (parts.length < 2 || !FOLDERS.includes(folder)) {
-    throw new ArchiveError(
-      `a package has no place for ${name}: only src/, specs/, lemmas/, proofs/, a README, PROOFS.md and a license`,
-    );
+  const folders = FOLDERS[kind] ?? [];
+  if (parts.length < 2 || !folders.includes(folder)) {
+    const places = [...folders.map((it) => `${it}/`), kind === "rules" ? "defs.bzl" : "PROOFS.md", "a README"].join(", ");
+    throw new ArchiveError(`a ${kind} has no place for ${name}: only ${places} and a license`);
   }
   const last = parts.at(-1)!;
   const dot = last.lastIndexOf(".");
@@ -58,7 +60,7 @@ function checkPath(name: string): void {
   if (BUILD_FILES.has(last) || suffix === ".bzl") {
     throw new ArchiveError(`${name} is a build file, and a package can't have its own`);
   }
-  if (ANTT_ONLY.has(folder) && suffix !== ".antt") {
+  if ((ANTT_ONLY.has(folder) || kind === "theory") && suffix !== ".antt") {
     throw new ArchiveError(`${name}: ${folder}/ may hold only .antt files`);
   }
 }
@@ -160,7 +162,7 @@ function walk(folder: string): string[] {
 }
 
 /**
- * Packs a crate's folder. Files outside the package's own folders are left out.
+ * Packs a package's folder. Files outside the package's own folders are left out.
  *
  * A symbolic link becomes the file that it names, which has to lie in `root`, the repository (by default, the folder).
  */
@@ -190,13 +192,13 @@ export function pack(
     files.set(name, new Uint8Array(readFileSync(path)));
   };
 
-  for (const d of FOLDERS) {
+  for (const d of FOLDERS[m.kind] ?? []) {
     for (const path of [join(folder, d), ...walk(join(folder, d)).sort(byCodePoint)]) {
       refuseLinks(path);
       if (isFile(path)) add(relative(folder, path), path);
     }
   }
-  for (const name of ["README.md", "PROOFS.md"]) {
+  for (const name of ["README.md", m.kind === "rules" ? "defs.bzl" : "PROOFS.md"]) {
     const path = join(folder, name);
     refuseLinks(path);
     if (isFile(path)) add(name, path);
@@ -211,8 +213,7 @@ export function pack(
     add(basename(path), path);
   }
   files.set("den.toml", new Uint8Array(Buffer.from(toToml(m))));
-  files.set("MODULE.bazel", new Uint8Array(Buffer.from(moduleBazel(m))));
-  files.set("BUILD.bazel", new Uint8Array(Buffer.from(buildBazel(m))));
+  for (const [name, text] of generated(m)) files.set(name, new Uint8Array(Buffer.from(text)));
   check(files);
   return write(files);
 }
@@ -229,7 +230,6 @@ function decode(bytes: Uint8Array): string {
 
 /** Refuses files that a package may not have, and build files that aren't what its manifest gives. */
 export function check(files: Map<string, Uint8Array>): Manifest {
-  for (const name of files.keys()) checkPath(name);
   const toml = files.get("den.toml");
   if (!toml) throw new ArchiveError("the archive has no den.toml");
   let m: Manifest;
@@ -239,8 +239,10 @@ export function check(files: Map<string, Uint8Array>): Manifest {
     if (e instanceof ManifestError) throw new ArchiveError(e.message);
     throw e;
   }
-  if (!files.has("src/lib.rt") && !files.has("src/lib.rs")) throw new ArchiveError("a library needs a src/lib.rt");
-  for (const [name, text] of [["MODULE.bazel", moduleBazel(m)], ["BUILD.bazel", buildBazel(m)]] as const) {
+  for (const name of files.keys()) checkPath(name, m.kind);
+  const root = { library: ["src/lib.rt", "src/lib.rs"], theory: ["src/Lib.antt"], rules: ["defs.bzl"] }[m.kind] ?? [];
+  if (!root.some((name) => files.has(name))) throw new ArchiveError(`a ${m.kind} needs a ${root[0]}`);
+  for (const [name, text] of generated(m)) {
     const found = files.get(name);
     if (!found || !Buffer.from(text).equals(found)) {
       throw new ArchiveError(`${name} isn't the one that den writes for this manifest`);

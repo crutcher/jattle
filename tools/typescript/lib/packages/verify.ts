@@ -1,17 +1,21 @@
 /**
  * Proves one published version in a clean workspace, and says what was found.
  *
- * The workspace has nothing but the package, as Bazel fetches it from the registry, and a small program that links
+ * A crate's workspace has nothing but the package, as Bazel fetches it from the registry, and a small program that links
  * it. Only that program's verdict makes a library's contracts reliable (Rattle's docs/THREAT_MODEL.md).
  *
- * This runs the package's tests, so it runs a stranger's code. Bazel's sandbox keeps it from the network and from
+ * An AnTT library needs no program. AnTT checks it and all that it mounts from their sources, in an empty cache, with
+ * the `antt` of the pinned Rattle. Then Rattle takes it into a crate's logic, as a crate that uses it would.
+ *
+ * This runs a crate's tests, so it runs a stranger's code. Bazel's sandbox keeps it from the network and from
  * other folders, which is enough for packages from people you know and not for a public registry.
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { read } from "./archive.ts";
-import { crateName, moduleName, packageName } from "./manifest.ts";
+import { anttFolder, layOut } from "./consumer.ts";
+import { crateName, type Manifest, moduleName, packageName } from "./manifest.ts";
 import { Client, isObject, PackagesError } from "./registry.ts";
 
 export interface Ran {
@@ -48,6 +52,8 @@ export interface VerificationRecord {
   rattle: string;
   steps: Record<string, "pass" | "fail" | "none">;
   axioms: string[];
+  /** AnTT's native extensions, whose answers a check of an AnTT library trusts. */
+  extensions?: string[];
   unproved_modules: unknown;
   resolved: Record<string, string>;
   started: string;
@@ -67,17 +73,28 @@ build --show_result=0 --color=no --curses=no
 test --test_output=errors
 `;
 
-const moduleFile = (rattle: string, module: string, version: string) => `\
+const moduleFile = (rattle: string, module: string, version: string, rules: string) => `\
 module(name = "den_check")
 
 bazel_dep(name = "rattle")
 local_path_override(module_name = "rattle", path = "${rattle}")
 
+bazel_dep(name = "den.rules", version = "${rules}")
 bazel_dep(name = "${module}", version = "${version}")
 `;
 
+const theoryBuildFile = (label: string, axioms: string) => `\
+load("@den.rules//:defs.bzl", "theories_logic")
+
+theories_logic(
+    name = "logic",
+    axioms = ${axioms},
+    theories = ["${label}"],
+)
+`;
+
 const buildFile = (label: string, axioms: string, tested: boolean) => `\
-load("@rattle//bazel:rules.bzl", "rattle_binary"${tested ? ', "rattle_test"' : ""})
+load("@den.rules//:defs.bzl", "rattle_binary"${tested ? ', "rattle_test"' : ""})
 
 rattle_binary(
     name = "probe",
@@ -127,13 +144,45 @@ export function resolved(graph: unknown, module: string): Record<string, string>
         const at = key.indexOf("@");
         const name = at < 0 ? key : key.slice(0, at);
         const version = at < 0 ? "" : key.slice(at + 1);
-        if (name.includes(".") && version && version !== "_" && name !== module) found.set(packageName(name), version);
+        if (name.includes(".") && name !== "den.rules" && version && version !== "_" && name !== module) found.set(packageName(name), version);
         visit(below);
       }
     }
   };
   visit(graph);
   return Object.fromEntries([...found].sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+/** What `antt report` found: its verdict, the axioms that the library rests on, and the native extensions. */
+export function reportOf(text: string): { verdict: string; axioms: string[]; extensions: string[] } {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = undefined;
+  }
+  const report = isObject(data) ? data : {};
+  const trust = isObject(report["trust"]) ? report["trust"] : {};
+  const names = (value: unknown) => (Array.isArray(value) ? value.filter((it) => typeof it === "string") : []);
+  return {
+    verdict: typeof report["verdict"] === "string" ? report["verdict"] : "",
+    axioms: names(trust["assumed"]),
+    extensions: names(trust["native_extensions"]),
+  };
+}
+
+/** The `antt` that Bazel builds from the pinned Rattle. */
+async function anttOf(bazel: (...words: string[]) => Promise<Ran>, jobs: number, folder: string): Promise<string> {
+  const failed = (what: string, ran: Ran) => new PackagesError(`${what}: ${tail(ran.stderr, 5) || "Bazel gave no answer"}`);
+  const query = await bazel("query", 'filter("antt_src//:antt$", deps(@rattle//antt:std))');
+  const target = query.stdout.trim().split("\n")[0];
+  if (query.code !== 0 || !target) throw failed("can't find Rattle's antt", query);
+  const built = await bazel("build", `--jobs=${jobs}`, target);
+  if (built.code !== 0) throw failed("can't build Rattle's antt", built);
+  const files = await bazel("cquery", "--output=files", target);
+  const file = files.stdout.trim().split("\n")[0];
+  if (files.code !== 0 || !file) throw failed("can't find the antt that Bazel built", files);
+  return resolve(folder, file);
 }
 
 export async function verify(
@@ -152,7 +201,8 @@ export async function verify(
   const archive = await new Client(registry).download(module, version);
   const { manifest, files } = read(archive);
   const decoder = new TextDecoder();
-  const tested = [...files].some(([path, data]) => path.startsWith("src/") && TESTED.test(decoder.decode(data)));
+  const isTheory = manifest.kind === "theory";
+  const tested = !isTheory && [...files].some(([path, data]) => path.startsWith("src/") && TESTED.test(decoder.decode(data)));
 
   const declared = manifest.build["axioms"];
   const axioms = `[${(Array.isArray(declared) ? declared : []).map((a) => JSON.stringify(a)).join(", ")}]`;
@@ -160,12 +210,12 @@ export async function verify(
   rmSync(folder, { recursive: true, force: true });
   mkdirSync(join(folder, "src"), { recursive: true });
   const write = (path: string, text: string) => writeFileSync(join(folder, path), text);
-  write("src/main.rt", "fn main() {}\n");
+  if (!isTheory) write("src/main.rt", "fn main() {}\n");
   const pinned = join(rattle, ".bazelversion");
   write(".bazelversion", isFile(pinned) ? readFileSync(pinned, "utf8") : "9.3.1\n");
   write(".bazelrc", bazelrc(registry, join(work, "disk-cache")));
-  write("MODULE.bazel", moduleFile(rattle, module, version));
-  write("BUILD.bazel", buildFile(label, axioms, tested));
+  write("MODULE.bazel", moduleFile(rattle, module, version, manifest.rules));
+  write("BUILD.bazel", isTheory ? theoryBuildFile(label, axioms) : buildFile(label, axioms, tested));
 
   const prefix = ["nice", "-n", "19", ...(cpus ? ["taskset", "-c", cpus] : [])];
   const check = () => {
@@ -193,13 +243,13 @@ export async function verify(
     started: new Date(started).toISOString().replace(/\.\d+Z$/, "Z"),
   };
 
-  // The steps go from the narrowest, so that a failure names what broke. Each reuses what the last one built.
-  const steps: [string, string, string][] = [
-    ["library", "build", label],
-    ["linked", "build", "//:probe"],
-  ];
-  if (tested) steps.push(["tests", "test", "//:tests"]);
-  try {
+  const checkCrate = async (): Promise<void> => {
+    // The steps go from the narrowest, so that a failure names what broke. Each reuses what the last one built.
+    const steps: [string, string, string][] = [
+      ["library", "build", label],
+      ["linked", "build", "//:probe"],
+    ];
+    if (tested) steps.push(["tests", "test", "//:tests"]);
     for (const [step, verb, target] of steps) {
       const result = await bazel(verb, `--jobs=${jobs}`, target);
       record.steps[step] = result.code === 0 ? "pass" : "fail";
@@ -220,7 +270,48 @@ export async function verify(
     const outputs = join(built, "external", `${module}+`);
     record.contracts_sha256 = hashOf(join(outputs, `${crate}.contracts`));
     record.interface_sha256 = hashOf(join(outputs, `${crate}.rti`));
+  };
 
+  const checkTheory = async (): Promise<void> => {
+    const antt = await anttOf(bazel, jobs, folder);
+    const tree = join(work, "tree");
+    const client = new Client(registry);
+    rmSync(tree, { recursive: true, force: true });
+    await layOut(client, await client.resolve(new Map([[name, version]])), tree, anttFolder(rattle));
+
+    // Each run has a cache of its own, so nothing is taken on trust from an earlier one.
+    const withAntt = async (cache: string, ...words: string[]) => {
+      check();
+      const empty = join(tree, cache);
+      mkdirSync(empty);
+      const result = await runner([...prefix, "env", `ANTT_CACHE_DIR=${empty}`, antt, ...words], tree);
+      check();
+      return result;
+    };
+    const project = join("theories", name);
+    const result = await withAntt("cache", "report", "-j", String(jobs), project);
+    const report = reportOf(result.stdout);
+    record.axioms = report.axioms;
+    record.extensions = report.extensions;
+    const accepted = result.code === 0 && ["accepted", "accepted:with-axioms"].includes(report.verdict);
+    record.steps["library"] = accepted ? "pass" : "fail";
+    if (!accepted) {
+      const words = await withAntt("cache-of-errors", "check", "-j", String(jobs), project);
+      const said = (words.stderr + words.stdout).split("\n").filter((line) => !/ 0 rejected, 0 with holes$|declaration\(s\) admitted, 0 not/.test(line));
+      record.log_tail = tail(said.join("\n")) || `AnTT's verdict is ${report.verdict || "missing"}`;
+      return;
+    }
+    const shown = await withAntt("cache-of-interface", "interface", project, "interface");
+    record.interface_sha256 = shown.code === 0 ? hashOf(join(tree, "interface")) : "";
+
+    const crates = await bazel("build", `--jobs=${jobs}`, "//:logic");
+    record.steps["crates"] = crates.code === 0 ? "pass" : "fail";
+    if (crates.code !== 0) record.log_tail = tail(crates.stderr + crates.stdout);
+  };
+
+  try {
+    if (isTheory) await checkTheory();
+    else await checkCrate();
     const graph = await bazel("mod", "graph", "--output=json");
     if (graph.code === 0) record.resolved = resolved(JSON.parse(graph.stdout), module);
   } finally {

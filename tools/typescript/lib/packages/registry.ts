@@ -1,7 +1,7 @@
 /** The registry's HTTP API, and what its answers say. */
 import { compareVersions } from "./manifest.ts";
 
-const NAME = /^[a-z][a-z0-9_]*\/[a-z][a-z0-9_]*$/;
+const NAME = /^[a-z][a-z0-9]*\/[a-z][a-z0-9_]*$/;
 const LOCAL_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
 
 /** An expected failure, shown as one line. */
@@ -177,12 +177,38 @@ export class Client {
     }
     return bytes;
   }
+
+  /** The version of each package that Bazel would pick for these: the greatest that any of them asks for. */
+  async resolve(roots: Map<string, string>): Promise<Map<string, string>> {
+    const picked = new Map<string, string>();
+    const seen = new Set<string>();
+    const queue = [...roots];
+    for (let next = queue.pop(); next; next = queue.pop()) {
+      const [name, version] = next;
+      if (seen.has(`${name}@${version}`)) continue;
+      seen.add(`${name}@${version}`);
+      const old = picked.get(name);
+      if (old === undefined || compareVersions(old, version) < 0) picked.set(name, version);
+      // Bazel counts what a version asks for even if a greater one of the package wins.
+      queue.push(...dependenciesOf(versionEntry(await this.package(name), name, version)));
+    }
+    // What only a version that lost asked for isn't needed.
+    const needed = new Map<string, string>();
+    const visit = async (name: string): Promise<void> => {
+      if (needed.has(name)) return;
+      const version = picked.get(name) as string;
+      needed.set(name, version);
+      for (const below of dependenciesOf(versionEntry(await this.package(name), name, version)).keys()) await visit(below);
+    };
+    for (const name of roots.keys()) await visit(name);
+    return needed;
+  }
 }
 
-/** A version's dependencies and test dependencies, as name to least version. */
+/** All that a version needs, as name to least version. */
 export function dependenciesOf(entry: Json): Map<string, string> {
   const found = new Map<string, string>();
-  for (const key of ["dependencies", "test_dependencies"]) {
+  for (const key of ["dependencies", "test_dependencies", "theories"]) {
     let value: unknown = entry[key] || {};
     if (Array.isArray(value)) {
       value = Object.fromEntries(

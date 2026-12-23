@@ -24,6 +24,7 @@ const version = (number = "0.1.0", deps: Record<string, string> = {}, more: Entr
 /** A registry that holds its packages in a dictionary and remembers what it was sent. */
 let packages: Record<string, Entry[]> = {};
 let archives: Record<string, Uint8Array> = {};
+let kinds: Record<string, string> = {};
 let posts: { path: string; token: string; body: Uint8Array }[] = [];
 let server: ReturnType<typeof Bun.serve>;
 let url = "";
@@ -55,12 +56,12 @@ beforeAll(() => {
         return found ? new Response(new Uint8Array(found)) : new Response("", { status: 404 });
       }
       if (path === "/api/v1/packages") {
-        return Response.json({ packages: Object.keys(packages).map((name) => ({ name })) });
+        return Response.json({ packages: Object.keys(packages).map((name) => ({ name, kind: kinds[name] })) });
       }
       const name = path.replace("/api/v1/packages/", "");
       const versions = packages[name];
       if (!versions) return Response.json({ error: "There is no such package." }, { status: 404 });
-      return Response.json({ name, latest: versions[0]?.["version"], versions });
+      return Response.json({ name, kind: kinds[name], latest: versions[0]?.["version"], versions });
     },
   });
   url = `http://127.0.0.1:${server.port}`;
@@ -71,7 +72,7 @@ beforeEach(() => {
   temp = mkdtempSync(join(tmpdir(), "packages-"));
   here = join(temp, "work");
   mkdirSync(here);
-  [packages, archives, posts, out, err] = [{}, {}, [], [], []];
+  [packages, archives, kinds, posts, out, err] = [{}, {}, {}, [], [], []];
   env = {
     cwd: here,
     env: { HOME: join(temp, "home"), DEN_REGISTRY: url },
@@ -91,7 +92,7 @@ function thing(dir = ".", name = "acme/thing"): void {
   put(
     join(dir, "den.toml"),
     `[package]\nname = "${name}"\nversion = "0.1.0"\ndescription = "A thing"\nlicense = "MIT"\n\n` +
-      `[toolchain]\nrattle = "${COMMIT}"\n`,
+      `[toolchain]\nrattle = "${COMMIT}"\nrules = "0.1.0"\n`,
   );
 }
 
@@ -284,4 +285,51 @@ test("one package's failure doesn't stop the rest", async () => {
   expect(await main(["verify", "--all", "--work", "w"], env)).toBe(1);
   expect(err.find((l) => l.startsWith("packages: acme/a 0.1.0: "))).toContain("404");
   expect(err).toContain("acme/b 0.1.0: proved");
+});
+
+test("a workspace with a theory publishes it before the crate that uses it", async () => {
+  put("six/antt-project.json", '{"name": "acme_six"}');
+  put("six/src/Lib.antt", "-- l\n");
+  put("top/src/lib.rt", "fn f() {}\n");
+  put(
+    "top/BUILD.bazel",
+    'rattle_logic(name = "logic", libraries = {"//six": "acme_six"})\nrattle_library(name = "top", logic = ":logic")\n',
+  );
+  put(
+    "den-workspace.toml",
+    `[workspace]\nscope = "acme"\nversion = "0.1.0"\nlicense = "MIT"\nrattle = "${COMMIT}"\n` +
+      `[members]\ntop = "top"\n[theories]\nsix = "six"\n`,
+  );
+  env.env["DEN_TOKEN"] = "secret-token";
+  expect(await main(["publish", "--only", "top"], env)).toBe(0);
+  expect(published()).toEqual(["acme/six", "acme/top"]);
+});
+
+test("new --theory, add and sync, from the command line", async () => {
+  put("rattle/MODULE.bazel", "");
+  mkdirSync(join(here, "rattle/antt/lib"), { recursive: true });
+  for (const words of [["init", "-q"], ["add", "."], ["commit", "-qm", "m"]]) {
+    Bun.spawnSync(["git", "-C", join(here, "rattle"), "-c", "user.name=t", "-c", "user.email=t@t", ...words], {
+      env: { PATH: process.env["PATH"] ?? "", HOME: here, GIT_CONFIG_NOSYSTEM: "1" },
+    });
+  }
+  expect(await main(["new", "acme/six", "--theory", "--rattle", "rattle"], env)).toBe(0);
+  expect(existsSync(join(here, "six/antt-project.json"))).toBe(true);
+  rmSync(join(here, "six/.den"), { recursive: true });
+  env.env["RATTLE"] = join(here, "rattle");
+  expect(await main(["sync", "six"], env)).toBe(0);
+  expect(out.at(-1)).toBe("wrote six/antt-project.json, and what it mounts to six/.den/");
+  expect(existsSync(join(here, "six/.den/antt/lib"))).toBe(true);
+});
+
+test("verify --all passes over the rules, and a theory comes before the crate that uses it", async () => {
+  registered(["acme/a"]);
+  packages["acme/a"] = [version("0.1.0", {}, { theories: { "acme/t": "0.1.0" } })];
+  packages["acme/t"] = [version()];
+  packages["den/rules"] = [version()];
+  [kinds["den/rules"], kinds["acme/t"]] = ["rules", "theory"];
+  env.run = fake([]);
+  // Neither has an archive here, so each that is tried says so.
+  expect(await main(["verify", "--all", "--work", "w"], env)).toBe(1);
+  expect(err.filter((l) => l.startsWith("verifying "))).toEqual(["verifying acme/t 0.1.0", "verifying acme/a 0.1.0"]);
 });

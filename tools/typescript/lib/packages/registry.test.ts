@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Client, ClientError, defaultVersion, dependenciesOf, splitSpec, type PackageInfo } from "./registry.ts";
 
-let answer: () => Response = () => Response.json({});
+let answer: (path: string) => Response = () => Response.json({});
 const seen: { path: string; method: string; authorization: string | null }[] = [];
 let server: ReturnType<typeof Bun.serve>;
 let url = "";
@@ -13,7 +13,7 @@ beforeAll(() => {
     fetch(request) {
       const { pathname, search } = new URL(request.url);
       seen.push({ path: pathname + search, method: request.method, authorization: request.headers.get("Authorization") });
-      return answer();
+      return answer(pathname);
     },
   });
   url = `http://127.0.0.1:${server.port}`;
@@ -92,4 +92,45 @@ test("the default version, and dependencies in either form", () => {
   const listed = { dependencies: [{ name: "a/b", version: "0.1.0" }], test_dependencies: { "a/c": "0.2.0" } };
   expect([...dependenciesOf(listed)]).toEqual([["a/b", "0.1.0"], ["a/c", "0.2.0"]]);
   expect(() => dependenciesOf({ dependencies: 3 })).toThrow("aren't a table");
+});
+
+/** Serves versions, as "a/b@1.0.0" to what that one needs. */
+function serve(versions: Record<string, Record<string, unknown>>): void {
+  answer = (path) => {
+    const name = path.replace("/api/v1/packages/", "");
+    const found = Object.entries(versions).filter(([key]) => key.startsWith(`${name}@`));
+    return Response.json({ versions: found.map(([key, more]) => ({ version: key.split("@")[1], ...more })) });
+  };
+}
+const resolved = async (roots: [string, string][]) => Object.fromEntries(await new Client(url).resolve(new Map(roots)));
+
+test("resolve: the greatest version wins, and what only a loser needed is left out", async () => {
+  serve({
+    "a/x@1.0.0": { dependencies: { "a/only": "1.0.0" } },
+    "a/x@1.2.0": { theories: { "a/t": "1.0.0" } },
+    "a/y@1.0.0": { dependencies: { "a/x": "1.2.0" }, test_dependencies: { "a/z": "1.0.0" } },
+    "a/only@1.0.0": {},
+    "a/t@1.0.0": {},
+    "a/z@1.0.0": {},
+  });
+  const expected = { "a/x": "1.2.0", "a/y": "1.0.0", "a/t": "1.0.0", "a/z": "1.0.0" };
+  expect(await resolved([["a/x", "1.0.0"], ["a/y", "1.0.0"]])).toEqual(expected);
+  expect(await resolved([["a/y", "1.0.0"], ["a/x", "1.0.0"]])).toEqual(expected);
+});
+
+// Bazel takes the greatest version that any version asks for, one that lost too (only unreachable modules are
+// dropped afterwards). `resolve` skips what a version asks for if a greater one of it was seen first, so what it
+// gives depends on the order of the roots.
+test("resolve: the order of the roots changes nothing", async () => {
+  serve({
+    "a/b@1.0.0": { theories: { "a/x": "1.0.0" } },
+    "a/d@1.0.0": { theories: { "a/x": "1.1.0" } },
+    "a/x@1.0.0": { theories: { "a/c": "2.0.0" } },
+    "a/x@1.1.0": { theories: { "a/c": "1.0.0" } },
+    "a/c@1.0.0": {},
+    "a/c@2.0.0": {},
+  });
+  const one = await resolved([["a/b", "1.0.0"], ["a/d", "1.0.0"]]);
+  expect(await resolved([["a/d", "1.0.0"], ["a/b", "1.0.0"]])).toEqual(one);
+  expect(one["a/c"]).toBe("2.0.0");
 });

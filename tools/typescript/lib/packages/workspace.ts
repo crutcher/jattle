@@ -1,11 +1,24 @@
 /**
- * Packages from a repository of many crates, by its den-workspace.toml and its Bazel files.
+ * Packages from a repository of many crates and AnTT libraries, by its den-workspace.toml and what builds them:
+ * a crate's BUILD.bazel, and an AnTT library's antt-project.json.
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
-import { BUILD_KEYS, byCodePoint, crateName, type Manifest, manifest, ManifestError, strip } from "./manifest.ts";
+import {
+  ANTT_LIBRARIES,
+  anttProject,
+  BUILD_KEYS,
+  byCodePoint,
+  crateName,
+  libraryName,
+  type Manifest,
+  manifest,
+  ManifestError,
+  needs,
+  strip,
+} from "./manifest.ts";
 
 /** A literal of Starlark. */
 type Value = string | number | boolean | null | Value[] | Map<string | number, Value>;
@@ -65,10 +78,11 @@ class Call {
     private readonly all: Token[],
     private at: number,
     private readonly file: string,
+    private readonly kind: string,
   ) {}
 
   private refuse(): never {
-    throw new ManifestError(`${this.file} has a rattle_library that isn't written out in literals`);
+    throw new ManifestError(`${this.file} has a ${this.kind} that isn't written out in literals`);
   }
 
   private next(): Token {
@@ -146,17 +160,17 @@ class Call {
   }
 }
 
-/** The arguments of the file's `rattle_library` named `crate`. They have to be literals. */
-function rule(file: string, crate: string): Map<string, Value> {
+/** The arguments of the file's `kind`, such as a `rattle_library`, named `target`. They have to be literals. */
+function rule(file: string, kind: string, target: string): Map<string, Value> {
   const all = tokens(readFileSync(file, "utf8"), file);
   for (const [i, token] of all.entries()) {
-    if (token.kind !== "name" || token.text !== "rattle_library" || all[i + 1]?.text !== "(") continue;
+    if (token.kind !== "name" || token.text !== kind || all[i + 1]?.text !== "(") continue;
     const before = all[i - 1]?.text;
     if (before === "def" || before === ".") continue;
-    const found = new Call(all, i + 2, file).arguments();
-    if (found.get("name") === crate) return found;
+    const found = new Call(all, i + 2, file, kind).arguments();
+    if (found.get("name") === target) return found;
   }
-  throw new ManifestError(`${file} has no rattle_library named ${crate}`);
+  throw new ManifestError(`${file} has no ${kind} named ${target}`);
 }
 
 type Table = Record<string, unknown>;
@@ -188,6 +202,8 @@ export class Workspace {
   readonly root: string;
   /** Each member's folder. */
   readonly members: Map<string, string>;
+  /** The members that are AnTT libraries. */
+  readonly theories: Set<string>;
   readonly licenses: string[];
   private readonly details: Table;
   private readonly std: string;
@@ -204,17 +220,24 @@ export class Workspace {
     this.settings = table(own(data, "workspace") ?? {}, `${file}: [workspace]`);
     const missing = ["license", "rattle", "scope", "version"].filter((k) => !Object.hasOwn(this.settings, k));
     if (missing.length) throw new ManifestError(`${file}: [workspace] needs ${missing.join(", ")}`);
-    if (!Object.hasOwn(data, "members")) throw new ManifestError(`${file} has no [members]`);
+    if (!["members", "theories"].some((it) => Object.hasOwn(data, it))) {
+      throw new ManifestError(`${file} has no [members] or [theories]`);
+    }
     let root = text(own(this.settings, "root") ?? ".", `${file}: root`);
     if (root === "~" || root.startsWith("~/")) root = homedir() + root.slice(1);
     const joined = isAbsolute(root) ? root : resolve(dirname(file), root);
     this.root = existsSync(joined) ? realpathSync(joined) : joined;
     this.members = new Map();
-    for (const [name, value] of Object.entries(table(data["members"], `${file}: [members]`))) {
-      const path = text(value, `${file}: members.${name}`);
-      this.members.set(name, resolve(this.root, path));
-      this.crates.set(`//${path}`, name);
+    const theories = table(own(data, "theories") ?? {}, `${file}: [theories]`);
+    for (const [title, members] of [["members", table(own(data, "members") ?? {}, `${file}: [members]`)], ["theories", theories]] as const) {
+      for (const [name, value] of Object.entries(members)) {
+        const path = text(value, `${file}: ${title}.${name}`);
+        if (this.members.has(name)) throw new ManifestError(`${file}: ${name} is both a member and a theory`);
+        this.members.set(name, resolve(this.root, path));
+        this.crates.set(`//${path}`, name);
+      }
     }
+    this.theories = new Set(Object.keys(theories));
     this.details = table(own(data, "details") ?? {}, `${file}: [details]`);
     this.std = text(own(this.settings, "bazel_std") ?? "@rattle//library/std", `${file}: bazel_std`);
     this.licenses = strings(own(this.settings, "license_files") ?? [], `${file}: license_files`).map((p) =>
@@ -240,44 +263,102 @@ export class Workspace {
   manifest(crate: string): Manifest {
     const folder = this.members.get(crate);
     if (folder === undefined) throw new ManifestError(`${crate} isn't a member of the workspace`);
-    const args = rule(join(folder, "BUILD.bazel"), crate);
     const scope = text(this.settings["scope"], "workspace.scope");
     const version = text(this.settings["version"], "workspace.version");
-    const extra = [...args.keys()].filter(
-      (k) => !BUILD_KEYS.has(k) && !["name", "visibility", "deps", "test_deps"].includes(k),
-    );
-    if (extra.length) {
-      throw new ManifestError(`${crate} sets ${extra.sort(byCodePoint).join(", ")}, which den can't package yet`);
-    }
     const details = this.detail(crate);
     const versionOf = (c: string): string => text(own(this.detail(c), "version") ?? version, `details.${c}.version`);
-    const packages = (labels: string[]): Record<string, string> =>
-      Object.fromEntries(
-        labels
-          .filter((label) => label !== this.std)
-          .map((label) => this.crateOf(label))
-          .map((c) => [`${scope}/${c}`, versionOf(c)]),
-      );
-
-    const deps = strings(args.get("deps") ?? [], `${crate}: deps`);
-    const dependencies = packages(deps);
-    const tests = packages(strings(args.get("test_deps") ?? [], `${crate}: test_deps`));
-    return manifest({
+    const common = {
       name: `${scope}/${crate}`,
       version: versionOf(crate),
       description: text(
-        own(details, "description") || readmeTitle(folder) || `The ${crate} crate of ${scope}`,
+        own(details, "description") ||
+          readmeTitle(folder) ||
+          `The ${crate} ${this.theories.has(crate) ? "library" : "crate"} of ${scope}`,
         `details.${crate}.description`,
       ),
       license: text(this.settings["license"], "workspace.license"),
       repository: text(own(this.settings, "repository") ?? "", "workspace.repository"),
       keywords: strings(own(details, "keywords") ?? [], `details.${crate}.keywords`),
       rattle: text(this.settings["rattle"], "workspace.rattle"),
+    };
+    const versions = (names: string[]) => Object.fromEntries(names.map((c) => [`${scope}/${c}`, versionOf(c)]));
+    if (this.theories.has(crate)) return this.theory(crate, folder, common, versions);
+
+    const file = join(folder, "BUILD.bazel");
+    const args = rule(file, "rattle_library", crate);
+    const extra = [...args.keys()].filter(
+      (k) => !BUILD_KEYS.has(k) && !["name", "visibility", "deps", "test_deps", "logic"].includes(k),
+    );
+    if (extra.length) {
+      throw new ManifestError(`${crate} sets ${extra.sort(byCodePoint).join(", ")}, which den can't package yet`);
+    }
+    const packages = (labels: string[]): Record<string, string> =>
+      versions(labels.filter((label) => label !== this.std).map((label) => this.crateOf(label)));
+    const logic = args.get("logic");
+    const theories = logic === undefined ? [] : this.libraries(file, text(logic, `${crate}: logic`));
+
+    const deps = strings(args.get("deps") ?? [], `${crate}: deps`);
+    const dependencies = packages(deps);
+    const tests = packages(strings(args.get("test_deps") ?? [], `${crate}: test_deps`));
+    return manifest({
+      ...common,
       std: deps.includes(this.std),
       dependencies,
       testDependencies: Object.fromEntries(Object.entries(tests).filter(([k]) => !Object.hasOwn(dependencies, k))),
+      theories: versions(theories),
       build: Object.fromEntries([...args].filter(([k]) => BUILD_KEYS.has(k))) as Manifest["build"],
     });
+  }
+
+  /** The members among the libraries of a crate's `logic`, which has to be a rattle_logic of the same file. */
+  private libraries(file: string, label: string): string[] {
+    if (!label.startsWith(":")) throw new ManifestError(`${file}: a logic of another package, ${label}, can't be packaged`);
+    const args = rule(file, "rattle_logic", label.slice(1));
+    const found = args.get("libraries");
+    if (args.has("base") || !(found instanceof Map)) {
+      throw new ManifestError(`${file}: ${label} has to list its libraries, and no base`);
+    }
+    return [...found].map(([target, name]) => {
+      const theory = this.crateOf(String(target));
+      if (!this.theories.has(theory)) throw new ManifestError(`${file}: ${theory} isn't under [theories], so ${label} can't have it`);
+      const wanted = libraryName(`${text(this.settings["scope"], "workspace.scope")}/${theory}`);
+      if (name !== wanted) throw new ManifestError(`${file}: ${String(target)} has to be named ${wanted}, as its package will be`);
+      return theory;
+    });
+  }
+
+  /** The manifest of an AnTT library, by its project file. */
+  private theory(
+    crate: string,
+    folder: string,
+    common: Pick<Manifest, "name" | "version" | "description" | "license" | "rattle">,
+    versions: (names: string[]) => Record<string, string>,
+  ): Manifest {
+    const file = join(folder, "antt-project.json");
+    const project = readProject(file);
+    const antt: string[] = [];
+    const theories: string[] = [];
+    for (const [path, value] of Object.entries(table(own(project, "mounts") ?? {}, `${file}: mounts`))) {
+      const place = resolve(folder, text(value, `${file}: mounts.${path}`));
+      const to = existsSync(place) ? realpathSync(place) : place;
+      const member = [...this.theories].find((it) => {
+        const at = this.members.get(it) as string;
+        return existsSync(at) && realpathSync(at) === to;
+      });
+      if (member !== undefined && path === libraryName(`${text(this.settings["scope"], "workspace.scope")}/${member}`)) {
+        theories.push(member);
+      } else if (member === undefined && to.endsWith(`/${ANTT_LIBRARIES.get(path)}`)) antt.push(path);
+      else throw new ManifestError(`${file} mounts ${path}, which is neither AnTT's nor a member under its package's name`);
+    }
+    const m = manifest({
+      ...common,
+      kind: "theory",
+      antt,
+      theories: versions(theories),
+      build: Object.hasOwn(project, "axioms") ? { axioms: strings(project["axioms"], `${file}: axioms`) } : {},
+    });
+    checkProject(file, project, m);
+    return m;
   }
 
   /** The members, each after those that it depends on. */
@@ -288,7 +369,7 @@ export class Workspace {
       if (above.includes(crate)) throw new ManifestError(`these crates depend on each other: ${above.join(", ")}`);
       if (done.has(crate)) return;
       const m = this.manifest(crate);
-      for (const name of Object.keys({ ...m.dependencies, ...m.testDependencies }).sort(byCodePoint)) {
+      for (const name of Object.keys(needs(m)).sort(byCodePoint)) {
         visit(crateName(name), [...above, crate]);
       }
       done.add(crate);
@@ -296,6 +377,31 @@ export class Workspace {
     };
     for (const crate of this.members.keys()) visit(crate, []);
     return order;
+  }
+}
+
+function readProject(file: string): Table {
+  try {
+    return table(JSON.parse(readFileSync(file, "utf8")), file);
+  } catch (e) {
+    if (e instanceof SyntaxError) throw new ManifestError(`${file} doesn't parse: ${e.message}`);
+    throw e;
+  }
+}
+
+/** Refuses a project file that says something which the package's own, made from its manifest, wouldn't. */
+function checkProject(file: string, project: Table, m: Manifest): void {
+  const made = JSON.parse(anttProject(m, { antt: "", theory: () => "" })) as Table;
+  if (project["name"] !== made["name"]) {
+    throw new ManifestError(`${file}: the library of ${m.name} has to be named ${String(made["name"])}, also in its texts`);
+  }
+  const listed = (it: Table): string => strings(own(it, "native-extensions") ?? [], `${file}: native-extensions`).sort().join(", ");
+  if (listed(project) && listed(project) !== listed(made)) {
+    throw new ManifestError(`${file} has the native extensions ${listed(project)}, and what it mounts gives ${listed(made) || "none"}`);
+  }
+  const extra = Object.keys(project).filter((k) => !["name", "mounts", "native-extensions", "axioms", "edition"].includes(k));
+  if (extra.length || (project["edition"] ?? "1") !== "1") {
+    throw new ManifestError(`${file} has ${extra.join(", ") || "another edition"}, which den can't package yet`);
   }
 }
 
