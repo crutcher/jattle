@@ -5,6 +5,7 @@ against `7f00e9a`. The pages below them are from the research phase of that even
 
 | File | What it is |
 |---|---|
+| [HANDOVER.md](HANDOVER.md) | Start here to go on: what was checked and how, what wasn't, what is left, and what waits for a decision. |
 | [Demo.antt](Demo.antt) | The demonstrator: the sum loop from source bytes to a theorem about `eval_ir`, for every `n < 2^59`. It checks as a module of `crates/verne/lower/proofs/` (it imports `lower-refines`, which other crates can't). |
 | [check_demo.sh](check_demo.sh) | Checks `Demo.antt` with lower's theorem step as `lower.dev` runs it, reusing an output base that has `lower`'s dependencies built, so no Bazel build is needed. |
 | [WorldFrame.antt](WorldFrame.antt) | The world-frame lemma over `dispatch/specs`: entries born after world `w` don't change dispatch at `w`. It checks as a module of `crates/verne/dispatch/proofs/`. |
