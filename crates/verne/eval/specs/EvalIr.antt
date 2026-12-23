@@ -21,8 +21,11 @@ from Rattle.ir.specs use
     unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, new_struct, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Process use Process, find, held, is_imported, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
 from Rattle.types.specs.Typeof use type_value
-from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
-from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse, of_outcome
+from Rattle.facts.specs.Lemmas.State use done, stop, map_step, bind_split
+from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl
 use Rattle.ir.specs as ir
 use Rattle.eval.specs.Process as pr
 use Rattle.eval.specs.Eval as e
@@ -75,6 +78,16 @@ put_value i v m =
 abbrev pub with_process : Process → Machine → Machine
 with_process p m = record { frame = Machine.frame m; process = p; world = Machine.world m }
 
+-- The process, as a part of the machine (#838): builtins and `apply_type` act on it alone (`zoom`).
+abbrev pub machine_process : Lens Machine Process
+machine_process = record {
+  get = λ m. Machine.process m;
+  set = λ p m. with_process p m;
+  get-set = λ p m. refl;
+  set-get = λ m. refl;
+  set-set = λ p q m. refl;
+}
+
 -- The frame moved to world `w` (`latestworld`, #654).
 abbrev pub with_world : ℕ → Machine → Machine
 with_world w m = record { frame = Machine.frame m; process = Machine.process m; world = w }
@@ -107,7 +120,7 @@ read ci (global core n) m = core_name n
 read ci (literal v) m = ok v
 
 abbrev pub read_m : CodeInfo → Operand → MS Machine Value
-read_m ci x m = elim (read ci x m) [ | ok v ↦ (done v, m) | thrown y ↦ (stop y, m) ]
+read_m ci x m = (of_outcome (read ci x m), m)
 
 -- How a run ends: with an outcome, or out of fuel.
 pub data Result : Type 0 where
@@ -127,15 +140,11 @@ callee_m ci f = bind (read_m ci f) (λ v. throw unsupported)
 -- A builtin applied, and what it prints, as a write; a process operation on the definitions
 -- (`Reflect.run_builtin`, #740).
 abbrev pub invoke : List ℕ → List Value → MS Machine Value
-invoke n vs m = elim (rf.run_builtin n vs (Machine.process m)).0 [
-  | ok v ↦ (done v, with_process (rf.run_builtin n vs (Machine.process m)).1 m)
-  | thrown y ↦ (stop y, with_process (rf.run_builtin n vs (Machine.process m)).1 m)
-]
+invoke n vs m = zoom machine_process (λ p. (of_outcome (rf.run_builtin n vs p).0, (rf.run_builtin n vs p).1)) m
 
 -- Values before a traverse's: what a loop over the arguments has read so far.
 abbrev pub prepend : List Value → Step (List Value) → Step (List Value)
-prepend vs (done rest) = done (vs ++ rest)
-prepend vs (stop y) = stop y
+prepend vs x = map_step (λ rest. vs ++ rest) x
 
 -- Whether a callee is `Core.kwcall`, which a call with keyword arguments lowers to (#379).
 abbrev pub is_kwcall : Operand → Bool
@@ -247,10 +256,8 @@ is_apply_type other = false
 
 -- `Core.apply_type(H, T…)` (#655, #739): `Reflect.apply_type_d` on the process's definitions.
 abbrev pub apply_type_m : List Value → MS Machine Value
-apply_type_m vs m = elim (rf.apply_type_d vs (Process.defs (Machine.process m))).0 [
-  | ok v ↦ (done v, with_process (pr.set_defs (rf.apply_type_d vs (Process.defs (Machine.process m))).1 (Machine.process m)) m)
-  | thrown y ↦ (stop y, with_process (pr.set_defs (rf.apply_type_d vs (Process.defs (Machine.process m))).1 (Machine.process m)) m)
-]
+apply_type_m vs m = zoom machine_process
+  (λ p. (of_outcome (rf.apply_type_d vs (Process.defs p)).0, pr.set_defs (rf.apply_type_d vs (Process.defs p)).1 p)) m
 
 -- A builtin's call: its name, then its arguments in order; `Core.apply_type` makes a type.
 abbrev pub builtin_call : CodeInfo → Operand → List Operand → MS Machine Value
@@ -461,20 +468,22 @@ step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (P
 abbrev pub stmt_at : CodeInfo → ℕ → Option Stmt
 stmt_at ci i = cond (eqb i 0) none (get_elem? (CodeInfo.code ci) (i - 1))
 
+-- A step's control goes on; its exception ends the run (a split for `bind_split`, #838).
+abbrev pub step_result : Step Control → Control ⊎ Result
+step_result (done c) = inl c
+step_result (stop y) = inr (finished (thrown y))
+
 -- From statement `i`, with `f` steps left; a step's calls run their methods with the steps left after
 -- it (`r f`, #664). Past the code (which well-formed code never reaches) isn't supported.
 abbrev pub run_from_with : (ℕ → CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine → Result × Machine
 run_from_with r bs ci zero i m = (out_of_fuel, m)
 run_from_with r bs ci (suc f) i m = elim (stmt_at ci i) [
   | none ↦ (finished (thrown unsupported), m)
-  | some st ↦ let s = step_with (r f) bs ci i st m in elim s.0 [
-      | done c ↦ elim c [
-          | next ↦ run_from_with r bs ci f (suc i) s.1
-          | jump l ↦ run_from_with r bs ci f l s.1
-          | returned v ↦ (finished (ok v), s.1)
-        ]
-      | stop y ↦ (finished (thrown y), s.1)
-    ]
+  | some st ↦ bind_split step_result (step_with (r f) bs ci i st m) (λ c m1. elim c [
+      | next ↦ run_from_with r bs ci f (suc i) m1
+      | jump l ↦ run_from_with r bs ci f l m1
+      | returned v ↦ (finished (ok v), m1)
+    ])
 ]
 
 -- ---- Calls into code (#654)
