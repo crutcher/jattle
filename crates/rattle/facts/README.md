@@ -38,7 +38,7 @@ statement does.
 | `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
 | `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Foldable` and `Traversable` over `Id` and `Const`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
 | `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, the frame rule `keeps-zoom`, and optional parts (`Affine`) (#838). |
-| `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map` (#838). |
+| `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map`; `Indexed`, the weaker class (an optional part per key) (#838). |
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
 
 ### `Lists`
@@ -183,6 +183,10 @@ Before a lemma lands here, its first user has to use it.
   (`Dec`), as `Agree` (every lookup alike): two layouts may be the same map.
 - **Strict maps:** a canonical layout makes those equalities. Then each key is a lens (`at`), and
   `keeps-other-key` is the frame rule per key.
+- **`Indexed`, the weaker class:** a part at each key that may be absent (lens's `Ixed`): read or
+  replace, never add or remove a key. Beyond `Affine`'s laws, a set at one key leaves every other.
+  Every strict map is one (`map-indexed`), and so is every sequence (`seq-indexed`) and a list by
+  position over native `get_elem?` and `set` (`list-indexed`): reval's locals (`local_ix`).
 - **Instances:** `fn-map`, a function from keys with a Boolean equality (`EqB`), is strict. `slot-map`,
   numbered slots that grow on a write, is lawful but not strict: a `none` past the end pads.
 
