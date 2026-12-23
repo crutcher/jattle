@@ -11,6 +11,9 @@
 # (the `Claude-Session:` trailer), as AGENTS.md asks. The merge's subject is the title and `(#N)`.
 # One branch, one PR: a stack ships through `gh stack submit` and `gh stack merge`.
 set -euo pipefail
+# One function, read whole before it runs: this script checks out `main` partway, which may rewrite
+# this very file (spill 054).
+main() {
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 merge=yes
@@ -39,3 +42,5 @@ gh pr merge "$n" --squash --subject "$title (#$n)" --delete-branch
 git checkout -q main
 git pull -q
 echo "merged #$n as $(git log -1 --format=%h)"
+}
+main "$@"

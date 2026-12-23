@@ -14,6 +14,10 @@
 # `build/presubmit.ok`, back to the checkout for the pre-push hook. A lock refuses a second run while
 # one is going: they would share the worktree.
 set -euo pipefail
+# The whole script is one function, which bash reads before running any of it: this file sits in the
+# checkout, which may change branch while a run goes on (spill 054: a run read a later version of the
+# file at an old offset, and failed after its presubmit had passed).
+main() {
 root=$(cd "$(dirname "$0")/../.." && pwd)
 rev=HEAD
 if [ $# -gt 0 ] && [ "$1" != "--" ]; then
@@ -28,16 +32,12 @@ mkdir -p "$root/build"
 exec 9>"$root/build/presubmit_snapshot.lock"
 flock -n 9 || { echo "error: another snapshot presubmit is running (build/presubmit_snapshot.lock)" >&2; exit 1; }
 
-if [ ! -e "$wt/.git" ]; then
-  git -C "$root" worktree add -q --detach "$wt" "$sha"
-  if command -v juliaup > /dev/null; then
-    juliaup override set --path "$wt" "$(cat "$root/tools/reference_julia")" > /dev/null 2>&1
-  fi
-else
+if [ -e "$wt/.git" ]; then
   git -C "$wt" checkout -q --detach --force "$sha"
   git -C "$wt" clean -fdq
 fi
-[ -f "$root/user.bazelrc" ] && cp "$root/user.bazelrc" "$wt/user.bazelrc"
+# Made, or its user.bazelrc and juliaup override refreshed, as any worktree is (tools/shell/worktree.sh).
+"$root/tools/shell/worktree.sh" "$wt" "$sha" > /dev/null
 
 echo "presubmit of $(git -C "$root" log -1 --format='%h %s' "$sha") in $wt"
 cd "$wt"
@@ -48,4 +48,7 @@ tools/shell/presubmit.sh "$@" 9>&- || status=$?
 if [ "$status" -eq 0 ] && [ -f build/presubmit.ok ]; then
   cp build/presubmit.ok "$root/build/presubmit.ok"
 fi
-exit "$status"
+return "$status"
+}
+main "$@"
+exit $?
