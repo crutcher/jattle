@@ -342,7 +342,8 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
     `-O1` prints, provided the system image compiles no float `+` or `*` reduction. The harness checks
     that proviso at each bump with a probe like `reviews/08/probes/muladd_modes.jl`.
   - Verne writes stdout and stderr at once, as Julia does on a pipe. File redirection's buffering is a
-    stated difference.
+    stated difference. (*Catch-up:* #957 asks for this rule in SPEC. Today `verne` prints all of stdout
+    first; #957 fixes the order, and writing as the program runs is RFC 02's.)
 - **The oracle:** the harness runs Julia as `julia -O1 --startup-file=no` for every program, for
   reductions and element types alike. Over the 434 programs, `-O1` changes no expectation (*review*),
   nor over the 462 on main now (*catch-up*, `1bde1a2`).
@@ -693,7 +694,9 @@ their files.
 - **SPEC.md: say "64-bit", and name the reference CPU features.** The review adds: name the binary (the
   official build), and the oracle flags.
 - **10: #773, adopt the "up to renaming of world numbers" relation** rather than waiting for upstream. No
-  correction. The same header mechanism carries `# compare: gensyms`.
+  correction. The same header mechanism carries `# compare: gensyms`. *Catch-up:* filed as #956, which renames
+  in every program instead, since the harness has no directives per program. Verne first needs world ranges
+  for type bindings.
 
 ## Related proposals
 
