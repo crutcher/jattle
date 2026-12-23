@@ -1,15 +1,21 @@
 # tools/typescript
 
-No TypeScript tool exists yet. This page is the convention the first one follows, so that the
-presubmit builds and tests it from day one.
+The project's tooling in TypeScript, run by [Bun](https://bun.sh) (#829: the Python tooling moves here,
+one tool per layer, in the order #829 gives). The first port is `split_default`.
 
-- **One package:** `tools/typescript/package.json`, with `"type": "module"`, a `tsconfig.json` set to
-  `"strict": true`, and Node 22, the version installed here.
-- **Shared code:** `tools/typescript/lib/`. The tools live in `tools/typescript/src/NAME.ts`, each with
-  `src/NAME.test.ts` beside it, run by Node's own runner (`node --test`). Avoid dependencies where the
-  standard library does; any that are needed go in `package.json`, with the lockfile committed.
-- **`npm test`** type-checks (`tsc --noEmit`) and runs the tests. `tools/shell/presubmit.sh` runs it
-  among the static checks whenever `package.json` exists. `node_modules/` is git-ignored.
-- **Running a tool:** from the repository's root, as `npx --prefix tools/typescript tsx src/NAME.ts`,
-  or compiled to `dist/` (ignored too). Write its usage at the top of the file, as the Python tools'
-  docstrings do, and add a row for it to `tools/README.md`.
+- **One package:** `tools/typescript/package.json`, with `"type": "module"` and a `tsconfig.json` set to
+  `"strict": true` (and `noUncheckedIndexedAccess`). `typescript` and `bun-types` are the only
+  dependencies, for type-checking; Bun runs TypeScript itself. The lockfile, `bun.lock`, is committed.
+- **Layout:** the tools live in `src/NAME.ts`, each with `src/NAME.test.ts` beside it, run by Bun's own
+  runner (`bun test`). Shared code goes in `lib/` once two tools need it (the Python `toolkit`,
+  `crate_dirs` and `crate_size` come here when their importers do).
+- **A port** keeps its tool's behaviour exactly: its Python tests are carried over as `bun test` cases,
+  the two are compared on real inputs before the Python one is deleted (`split_default`: every `.antt`
+  in the repository, outputs identical by hash), and its callers (presubmit, skills, docs) switch in the
+  same layer. Python's `\w` knows Unicode and JavaScript's doesn't: write `[\p{L}\p{N}_]` with the `u`
+  flag.
+- **`bun run test`** type-checks (`tsc --noEmit`) and runs the tests. `tools/shell/presubmit.sh` runs it,
+  after `bun install --frozen-lockfile`, among the static checks. `node_modules/` is git-ignored.
+- **Running a tool:** from the repository's root, `bun tools/typescript/src/NAME.ts ARGS`. Write its
+  usage at the top of the file, as the Python tools' docstrings do, and add a row for it to
+  `tools/README.md`.

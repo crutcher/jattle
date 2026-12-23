@@ -347,5 +347,5 @@ belongs to.
 - **A new constructor breaks every answer by branch over a default arm.** A `match` with `_ =>`
   gives a fact `in_default-X.is` whose alternatives are the constructors it covers; one more
   constructor adds an alternative, and each `elim` over it must split its last one (#653, #656).
-  `tools/python/split_default.py --name in_default-X --times N FILE` does it; run `.dev` first to see which
+  `bun tools/typescript/src/split_default.ts --name in_default-X --times N FILE` does it; run `.dev` first to see which
   lists fail.
