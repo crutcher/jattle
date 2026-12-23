@@ -1,51 +1,13 @@
--- The Writer monad (#864): a computation that appends output to a monoid as it goes. Specs that only
--- ever append have this shape: eval's trace and printed output, the parser's diagnostics. `tell u` then
--- `tell v` is `tell (u <> v)` (`tell-tell`); the monad laws are the monoid's.
-from std.Path use refl, ap, ◌≡◌, ◌∙◌
-from Rattle.facts.specs.Lemmas.Zoo use MonadCore, Semigroup, Monoid, list-semigroup, list-<>
-from std.List use List, ◌++◌
+-- The Writer monad as a log kept in a state (#864; mtl's `MonadWriter` for a state that carries its log):
+-- `tell_at` appends output to the part of the state a lens sees, `listen_at` gives what an action
+-- appended, `censor_at` changes it. Specs that only ever append have this shape: eval's trace, inside
+-- its `State` and `Process`. `listen_at` and `censor_at` are for list logs, where what an action
+-- appended is the log past its old length; they work for any action `S → X × S` (`St`, `PSt`).
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use drop, length
+from Rattle.facts.specs.Lemmas.Zoo use Semigroup, list-semigroup, list-<>
 from Rattle.facts.specs.Lemmas.Lens use Lens
-
-abbrev pub Writer : Type 0 → Type 0 → Type 0
-Writer W A = A × W
-
-abbrev pub writer-core : {W : Type 0} {sg : Semigroup W} → Monoid W sg → MonadCore (λ A. Writer W A)
-writer-core {sg = sg} mo = record {
-  pure = λ a. (a, Monoid.mempty mo);
-  bind = λ m k. ((k m.0).0, Semigroup.◌<>◌ sg m.1 (k m.0).1);
-  left-id = λ a k. ap (λ w. ((k a).0, w)) (Monoid.idl mo (k a).1);
-  right-id = λ m. ap (λ w. (m.0, w)) (Monoid.idr mo m.1);
-  assoc = λ m k h. ap (λ w. ((h (k m.0).0).0, w)) (Semigroup.sassoc sg m.1 (k m.0).1 (h (k m.0).0).1);
-}
-
--- Output `w`; a computation with its output alongside its value; its output changed.
-abbrev pub tell : {W : Type 0} → W → Writer W Unit
-tell w = (tt, w)
-
-abbrev pub listen : {W A : Type 0} → Writer W A → Writer W (A × W)
-listen m = ((m.0, m.1), m.1)
-
-abbrev pub censor : {W A : Type 0} → (W → W) → Writer W A → Writer W A
-censor f m = (m.0, f m.1)
-
--- ---- Laws
-
-pub tell-tell : {W : Type 0} {sg : Semigroup W} (mo : Monoid W sg) (u v : W)
-    → MonadCore.bind (writer-core mo) (tell u) (λ x. tell v) ≡ tell (Semigroup.◌<>◌ sg u v)
-tell-tell mo u v = refl
-
-pub listen-tell : {W : Type 0} (w : W) → listen (tell w) ≡ ((tt, w), w)
-listen-tell w = refl
-
-pub censor-tell : {W : Type 0} (f : W → W) (w : W) → censor f (tell w) ≡ tell (f w)
-censor-tell f w = refl
-
--- What a bind outputs is the first part's, then the second's.
-pub bind-output : {W A B : Type 0} {sg : Semigroup W} (mo : Monoid W sg) (m : Writer W A) (k : A → Writer W B)
-    → (MonadCore.bind (writer-core mo) m k).1 ≡ Semigroup.◌<>◌ sg m.1 (k m.0).1
-bind-output mo m k = refl
-
--- ---- Output kept in a state (mtl's `MonadWriter` for a state that carries its log)
 
 -- `w` appended to the log that the lens `l` sees in `s`: `tell` where the output is a part of a state
 -- (eval's trace, inside its `State` and `Process`).
@@ -69,3 +31,39 @@ tell_at-tell_at l sg u v s =
 pub tell_at-list : {S A : Type 0} (l : Lens S (List A)) (w : List A) (s : S)
     → tell_at l list-semigroup w s ≡ Lens.set l (Lens.get l s ++ w) s
 tell_at-list l w s = ap (λ t. Lens.set l t s) (list-<> (Lens.get l s) w)
+
+-- ---- What an action appended (list logs)
+
+-- Dropping a prefix's length drops the prefix.
+pub drop-prefix : {A : Type 0} (a b : List A) → drop (length a) (a ++ b) ≡ b
+drop-prefix [] b = refl
+drop-prefix (x ∷ xs) b = drop-prefix xs b
+
+-- What the log grew by from `s` to `t`.
+abbrev pub told : {S A : Type 0} → Lens S (List A) → S → S → List A
+told l s t = drop (length (Lens.get l s)) (Lens.get l t)
+
+-- An action's value with what it appended (`listen`).
+abbrev pub listen_at : {S X A : Type 0} → Lens S (List A) → (S → X × S) → S → (X × List A) × S
+listen_at l m s = (((m s).0, told l s (m s).1), (m s).1)
+
+-- An action with what it appended changed by `f` (`censor`).
+abbrev pub censor_at : {S X A : Type 0} → Lens S (List A) → (List A → List A) → (S → X × S) → S → X × S
+censor_at l f m s = ((m s).0, Lens.set l (Lens.get l s ++ f (told l s (m s).1)) (m s).1)
+
+-- `tell_at` appends exactly its output.
+pub told-tell : {S A : Type 0} (l : Lens S (List A)) (w : List A) (s : S) → told l s (tell_at l list-semigroup w s) ≡ w
+told-tell l w s =
+  ap (λ t. drop (length (Lens.get l s)) t) (tell_at-get l list-semigroup w s ∙ list-<> (Lens.get l s) w)
+  ∙ drop-prefix (Lens.get l s) w
+
+-- mtl's laws: `listen (tell w)` gives `w`; `censor f (tell w)` tells `f w`.
+pub listen_at-tell : {S A : Type 0} (l : Lens S (List A)) (w : List A) (s : S)
+    → listen_at l (λ t. (tt, tell_at l list-semigroup w t)) s ≡ ((tt, w), tell_at l list-semigroup w s)
+listen_at-tell l w s = ap (λ u. ((tt, u), tell_at l list-semigroup w s)) (told-tell l w s)
+
+pub censor_at-tell : {S A : Type 0} (l : Lens S (List A)) (f : List A → List A) (w : List A) (s : S)
+    → censor_at l f (λ t. (tt, tell_at l list-semigroup w t)) s ≡ (tt, tell_at l list-semigroup (f w) s)
+censor_at-tell l f w s =
+  ap (λ u. (tt, Lens.set l (Lens.get l s ++ f u) (tell_at l list-semigroup w s))) (told-tell l w s)
+  ∙ ap (λ t. (tt, t)) (Lens.set-set l _ _ s ∙ sym (tell_at-list l (f w) s))
