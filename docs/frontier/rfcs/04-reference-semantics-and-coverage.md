@@ -34,7 +34,7 @@ P3), programs (§1, R2), heap (P3). The review's experiment, and how the stateme
 
 ## Where this stands
 
-*2026-12-23, with `main` at `1bde1a2` and `rfc/02` at `33601eb`.* The work that needs no build is done and
+*2026-12-23, with `main` at `1bde1a2` and `rfc/02` at `9ad372b`.* The work that needs no build is done and
 is on `rfc/04`: the ADR (Proposed), three `open:` ledger rows, the escape warning, and this text. Nothing in
 it is proved, and none of it is on `main`. What is left is below. Each item's scope and "done when" are in
 [Follow-up work](#follow-up-work).
@@ -47,9 +47,9 @@ it is proved, and none of it is on `main`. What is left is below. Each item's sc
 | Q2 | Keep the tree evaluator, frozen at M4? | yes, and ask again at #795's split | the maintainer | #795's split; whether RFC 01's `try` needs a case in `eval` |
 | Q3 | Where is the proof debt tracked? | one `proof-debt` issue under #26, filed with quick fix 02 | the maintainer | nothing: the rows name #946 until then |
 | Q4 | Is "defines no method" a premise, or proved from `Supp`? | a premise first | item 2's session | how the bridge is stated |
-| Q5 | In `reval`, does a call get a fuel budget of its own, or does the induction get a second index? | none yet | item 8's session, with RFC 02 | item 8 |
+| Q5 | In `reval`, does a call get a fuel budget of its own, or does the induction get a second index? | none yet. RFC 11's logic works with either, if `reval`'s fuel goes on limiting depth, so that a call's parts run at the same fuel | item 8's session, with RFC 02 | item 8 |
 | Q6 | How does `reval` know the world a call dispatches in? `RState` has none, and `Agree` doesn't compare it. | none yet | item 8's session, with RFC 02 | item 8 |
-| Q7 | Does a call's interning stay in the state that `Agree` compares? | none here: it is RFC 03's decision | RFC 03 | item 8 |
+| Q7 | Does a call's interning stay in the state that `Agree` compares? | yes, as RFC 03 recommends (`rfc/03`, `b452826`): `reval`'s calls go through one dispatch function shared with `apply`, so the two sides intern alike by construction | the maintainer, with RFC 03 | item 8 |
 
 Settled: `has_def` stays true for declarations (item 5).
 
@@ -72,7 +72,7 @@ Settled: `has_def` stays true for declarations (item 5).
 | With | Direction | What exactly |
 |---|---|---|
 | RFC 02 | needs | item 3 there redefines `eval_ir_in` over `s_run`: item 2's corollary, item 4 and item 8 are stated over it. It must keep clearing `bodies` on entry and restoring them (`EvalIr.antt:535-538`). |
-| RFC 03 | needs | the interning decision (Q7), before item 8. `reval` must allocate exactly where the IR does. |
+| RFC 03 | needs | Q7 confirmed, before item 8. `reval` must allocate and intern exactly where the IR does. |
 | #795 | needs | the split of `lower`, before item 8 and for Proposal 6 |
 | RFC 11 | is needed by | the export of `lower-refines` (Proposal 6). A claim about two statements needs item 4, and one about a function needs item 8. |
 | RFC 01 | informs | with Q2 as suggested, `eval` gets no `try` |
@@ -87,11 +87,14 @@ the two RFCs' own texts, since that branch was rebased: take each from its own b
 - **01, 04:** item 4's premise "no statement ends as `Unsupported`" is about a *thrown* value today. If RFC 01
   makes it an abort, the premise and the bridge's condition change form **[inferred]**.
 - **02, 04:** who proves the bridge's lemma? It belongs beside `s_step-none` and `s_run-flat`. And Q5, Q6.
-- **03, 04:** Q7, and whether a heap interface still lets `Agree` compare whole processes.
+- **03, 04:** confirm Q7, and that RFC 03's interfaces (lenses and zooms) still let `Agree` compare whole
+  processes.
 - **04, 07:** one text should own what the two theorems cover, with the others linking to it. RFC 07's
   SPEC.md text also says that `lower`'s claims are about *expanded* trees, which ADR 0004 doesn't say.
-- **04, 11:** is a claim over `reval` "about the program"? Under ADR 0004 it is so only through items 2 and 4,
-  and for a program that defines a function, item 8.
+- **04, 11:** is a claim over `reval` "about the program"? Both now say no (`rfc/11`, `ce0500c`): its statement
+  must name `run_program`, which takes items 2 and 4, and item 8 for functions. RFC 11 adds that such a claim
+  must hold at the binary's fuel, where `Refines` says only "for some `k`". That needs #346 for `eval_ir`.
+  Which RFC proves it?
 - **Order before M10:** RFC 02's machine, #795's split, item 8, and RFC 01's handler rule all want to land
   there. Which gives way if M10 comes first? This RFC's answer is that a `throw` caught across a call then
   stays outside the theorem, as an `open:` row.
