@@ -349,3 +349,7 @@ belongs to.
   constructor adds an alternative, and each `elim` over it must split its last one (#653, #656).
   `bun tools/typescript/src/split_default.ts --name in_default-X --times N FILE` does it; run `.dev` first to see which
   lists fail.
+- **An alias in a spec the Rattle tactic unfolds can push a contract past its search.** Writing
+  syntax's `modify` as `ix_modify` (facts' copy, #864) made `stream-glue_two`'s goal fail, though it
+  never calls `modify`: one more unfolding step was enough. Keep such a spec function written out
+  and prove it equal to the library's once (`modify-is-ix`), then state its laws through that.

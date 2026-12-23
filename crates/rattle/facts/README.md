@@ -208,6 +208,8 @@ Before a lemma lands here, its first user has to use it.
 - **Instances:** `list-sequence`, `rev-sequence` (a list kept reversed: a `Vec` used as a stack), and
   `clist-sequence` (a cons list of its own).
 - **Lengths:** `ix-set-length`: a native `set` never changes a list's length.
+- **An element changed:** `ix_modify f i` (the index's `over`; past the end, nothing), with `ix-modify-set`,
+  `-past` and `-other`. syntax's `modify` is it (`modify-is-ix`).
 - **Two lists alike:** `Forall2 R`, a recursive `Forall₂` that computes on the lists, with `forall2-refl`,
   `-len`, `-drop`, `-take` and `-set`. syntax's `Shapes` is `Forall2 SameShape`.
 
