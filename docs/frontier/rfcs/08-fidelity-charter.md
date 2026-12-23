@@ -428,9 +428,11 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
    version *parameter* in proofs: Verne tracks one version at a time, as Wasm and ECMAScript do. Nobody
    maintains two proved specs side by side.
 4. **Version-tagged expectations** only for cases known ahead of time (`X.out@1.15`).
-5. **The playbook:** regenerate tables; run drift; triage into the ledger; rerun the fusion map; change
-   specs one branch per layer, bottom-up, as #366 did; flip `tools/reference_julia`; delete superseded
-   tags. Upstream `<:` changes are part of the bump (see RFC 05 below).
+5. **The playbook:** regenerate tables, RFC 06's version rows among them (`reviews/06/versions/` on
+   `rfc/06`, the builtins table's answers per version); run drift; triage into the ledger; rerun the
+   fusion map and the image's build-id table (§1); change specs one branch per layer, bottom-up, as #366
+   did; flip `tools/reference_julia`; delete superseded tags. Upstream `<:` changes are part of the bump
+   (see RFC 05 below).
 6. **Editions:** Verne implements one syntax edition and refuses another.
 
 ## Alternatives
