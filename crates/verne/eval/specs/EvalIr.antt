@@ -21,7 +21,11 @@ from Rattle.ir.specs use
     unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, new_struct, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Process use Process, find, held, is_imported, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
 from Rattle.types.specs.Typeof use type_value
-from Rattle.eval.specs.Monad use Step, done, fail, MS, pure, bind, throw, traverse
+from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
+from Rattle.facts.specs.Lemmas.State use done, stop, map_step, bind_split
+from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl
 use Rattle.ir.specs as ir
 use Rattle.eval.specs.Process as pr
 use Rattle.eval.specs.Eval as e
@@ -74,6 +78,16 @@ put_value i v m =
 abbrev pub with_process : Process → Machine → Machine
 with_process p m = record { frame = Machine.frame m; process = p; world = Machine.world m }
 
+-- The process, as a part of the machine (#838): builtins and `apply_type` act on it alone (`zoom`).
+abbrev pub machine_process : Lens Machine Process
+machine_process = record {
+  get = λ m. Machine.process m;
+  set = λ p m. with_process p m;
+  get-set = λ p m. refl;
+  set-get = λ m. refl;
+  set-set = λ p q m. refl;
+}
+
 -- The frame moved to world `w` (`latestworld`, #654).
 abbrev pub with_world : ℕ → Machine → Machine
 with_world w m = record { frame = Machine.frame m; process = Machine.process m; world = w }
@@ -106,7 +120,7 @@ read ci (global core n) m = core_name n
 read ci (literal v) m = ok v
 
 abbrev pub read_m : CodeInfo → Operand → MS Machine Value
-read_m ci x m = elim (read ci x m) [ | ok v ↦ (done v, m) | thrown y ↦ (fail y, m) ]
+read_m ci x m = ((read ci x m), m)
 
 -- How a run ends: with an outcome, or out of fuel.
 pub data Result : Type 0 where
@@ -126,15 +140,11 @@ callee_m ci f = bind (read_m ci f) (λ v. throw unsupported)
 -- A builtin applied, and what it prints, as a write; a process operation on the definitions
 -- (`Reflect.run_builtin`, #740).
 abbrev pub invoke : List ℕ → List Value → MS Machine Value
-invoke n vs m = elim (rf.run_builtin n vs (Machine.process m)).0 [
-  | ok v ↦ (done v, with_process (rf.run_builtin n vs (Machine.process m)).1 m)
-  | thrown y ↦ (fail y, with_process (rf.run_builtin n vs (Machine.process m)).1 m)
-]
+invoke n vs m = zoom machine_process (λ p. ((rf.run_builtin n vs p).0, (rf.run_builtin n vs p).1)) m
 
 -- Values before a traverse's: what a loop over the arguments has read so far.
 abbrev pub prepend : List Value → Step (List Value) → Step (List Value)
-prepend vs (done rest) = done (vs ++ rest)
-prepend vs (fail y) = fail y
+prepend vs x = map_step (λ rest. vs ++ rest) x
 
 -- Whether a callee is `Core.kwcall`, which a call with keyword arguments lowers to (#379).
 abbrev pub is_kwcall : Operand → Bool
@@ -177,8 +187,8 @@ call_entry body vals m = record {
 -- inside a call is `exhausted`, which `eval_ir` makes the run's end.
 abbrev pub returned_from : Result × Machine → Machine → Step Value × Machine
 returned_from r m = elim r.0 [
-  | finished o ↦ elim o [ | ok v ↦ (done v, with_process (Machine.process r.1) m) | thrown y ↦ (fail y, with_process (Machine.process r.1) m) ]
-  | out_of_fuel ↦ (fail exhausted, with_process (Machine.process r.1) m)
+  | finished o ↦ (o, with_process (Machine.process r.1) m)
+  | out_of_fuel ↦ (stop exhausted, with_process (Machine.process r.1) m)
 ]
 
 -- A run's method bodies: none before the program defines anything.
@@ -211,26 +221,26 @@ apply r bs dl fv vs m =
   let ty = call_type (pr.Defs.store defs) fv vs in
   let m2 = with_process (pr.set_defs (d.with_store ty.0 defs) p) m in
   elim ty.1 [
-    | none ↦ (fail unsupported, m2)
+    | none ↦ (stop unsupported, m2)
     | some ct ↦ cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
         (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (Machine.world m) ct) [
           | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
               | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
                   | some body ↦ elim (args_for body vs) [
                       | some xs ↦ returned_from (r body (call_entry body (fv ∷ xs) m2)) m2
-                      | none ↦ (fail unsupported, m2)
+                      | none ↦ (stop unsupported, m2)
                     ]
-                  | none ↦ (fail unsupported, m2)
+                  | none ↦ (stop unsupported, m2)
                 ]
-              | none ↦ (fail unsupported, m2)
+              | none ↦ (stop unsupported, m2)
             ]
-          | NoMethod ↦ (fail (method_candidates (fn_name fv) vs
+          | NoMethod ↦ (stop (method_candidates (fn_name fv) vs
               (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct) (is_typ fv)), m2)
           | Ambiguous a ↦
               let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
-              (fail (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
+              (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
         ])
-        (fail unsupported, m2)
+        (stop unsupported, m2)
   ]
 
 -- Whether a callee is Base's or Core's builtin, called by its name; any other callee is read as a value.
@@ -246,10 +256,8 @@ is_apply_type other = false
 
 -- `Core.apply_type(H, T…)` (#655, #739): `Reflect.apply_type_d` on the process's definitions.
 abbrev pub apply_type_m : List Value → MS Machine Value
-apply_type_m vs m = elim (rf.apply_type_d vs (Process.defs (Machine.process m))).0 [
-  | ok v ↦ (done v, with_process (pr.set_defs (rf.apply_type_d vs (Process.defs (Machine.process m))).1 (Machine.process m)) m)
-  | thrown y ↦ (fail y, with_process (pr.set_defs (rf.apply_type_d vs (Process.defs (Machine.process m))).1 (Machine.process m)) m)
-]
+apply_type_m vs m = zoom machine_process
+  (λ p. ((rf.apply_type_d vs (Process.defs p)).0, pr.set_defs (rf.apply_type_d vs (Process.defs p)).1 p)) m
 
 -- A builtin's call: its name, then its arguments in order; `Core.apply_type` makes a type.
 abbrev pub builtin_call : CodeInfo → Operand → List Operand → MS Machine Value
@@ -298,7 +306,7 @@ stored i v m = (done next, put_value i v m)
 -- `GotoIfNot`: a `Bool` decides; any other value is a `TypeError`.
 abbrev pub decide : Value → ℕ → Step Control
 decide (bool c) l = cond c (done next) (done (jump l))
-decide other l = fail (type_error other)
+decide other l = stop (type_error other)
 
 abbrev pub branch : Value → ℕ → MS Machine Control
 branch v l m = (decide v l, m)
@@ -307,11 +315,11 @@ branch v l m = (decide v l, m)
 -- other global isn't supported yet.
 abbrev pub store : Target → Value → MS Machine Control
 store (to_slot s) v m = (done next, put_slot s (some v) m)
-store (to_global main n) v m =
-  cond (assignable (find n (Process.globals (Machine.process m))))
-    (done next, with_process (set_globals (pr.assign n v (Process.globals (Machine.process m))) (Machine.process m)) m)
-    (fail (pr.assign_error n (find n (Process.globals (Machine.process m)))), m)
-store (to_global other n) v m = (fail unsupported, m)
+store (to_global main n) v m = zoom machine_process (λ p.
+  cond (assignable (find n (Process.globals p)))
+    (done next, set_globals (pr.assign n v (Process.globals p)) p)
+    (stop (pr.assign_error n (find n (Process.globals p))), p)) m
+store (to_global other n) v m = (stop unsupported, m)
 
 abbrev pub rhs_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Value
 rhs_with r bs ci (rhs_call xs) = call_with r bs ci xs
@@ -327,25 +335,23 @@ defined s m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) [ | som
 -- one already; refused if `f` holds another value (Julia: "cannot define function f; it already has a
 -- value") or is imported.
 abbrev pub declare_m : List ℕ → MS Machine Control
-declare_m f m =
-  let p = Machine.process m in
+declare_m f m = zoom machine_process (λ p.
   cond (ltb (length (pr.Defs.decls (Process.defs p))) (2 ^ 32) && ltb (suc (pr.Defs.world (Process.defs p))) (2 ^ 64))
     (elim (d.binding_case (find f (Process.globals p))) [
-      | zero ↦ (done next, with_process (pr.set_defs (d.declare_defs (Process.defs p) f)
-          (set_globals (pr.define_const f (function (length (pr.Defs.decls (Process.defs p))) f) (Process.globals p)) p)) m)
-      | suc k ↦ cond (eqb k 0) (done next, m) (cond (eqb k 1) (fail (d.cannot_define f), m) (fail unsupported, m))
+      | zero ↦ (done next, pr.set_defs (d.declare_defs (Process.defs p) f)
+          (set_globals (pr.define_const f (function (length (pr.Defs.decls (Process.defs p))) f) (Process.globals p)) p))
+      | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (stop unsupported, p))
     ])
-    (fail unsupported, m)
+    (stop unsupported, p)) m
 
 -- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655).
 abbrev pub define_vals : Node → List Value → ℕ → Bool → MS Machine Control
-define_vals dl vs b va m =
-  let p = Machine.process m in
+define_vals dl vs b va m = zoom machine_process (λ p.
   elim (d.type_handles vs []) [
-    | some hs ↦ (cond (d.define_defs (Process.defs p) dl hs b va).1 (done next) (fail unsupported),
-        with_process (pr.set_defs (d.define_defs (Process.defs p) dl hs b va).0 p) m)
-    | none ↦ (fail unsupported, m)
-  ]
+    | some hs ↦ (cond (d.define_defs (Process.defs p) dl hs b va).1 (done next) (stop unsupported),
+        pr.set_defs (d.define_defs (Process.defs p) dl hs b va).0 p)
+    | none ↦ (stop unsupported, p)
+  ]) m
 
 -- Whether body `b` of a program's takes the rest of a call's arguments as a tuple (#739).
 abbrev pub isva_at : Option (List CodeInfo) → ℕ → Bool
@@ -357,15 +363,14 @@ abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → Bool �
 define_m ci f ts b va m =
   elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (find f (Process.globals (Machine.process m)))) [
     | some c ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals c vs b va) m
-    | none ↦ (fail unsupported, m)
+    | none ↦ (stop unsupported, m)
   ]
 
 -- A new type `t` (#740), declared by `dc`: its declaration added, its node interned, and the name bound
 -- to it as a constant. Past a 32-bit declaration index nothing changes; past a 32-bit handle the name
 -- isn't bound. Either isn't supported.
 abbrev pub new_type : List ℕ → Decl → MS Machine Control
-new_type t dc m =
-  let p = Machine.process m in
+new_type t dc m = zoom machine_process (λ p.
   let defs = Process.defs p in
   let dn = length (pr.Defs.decls defs) in
   cond (ltb dn (2 ^ 32))
@@ -373,9 +378,9 @@ new_type t dc m =
      let defs2 : pr.Defs = record { store = st.0; decls = pr.Defs.decls defs ++ (dc ∷ []);
        table = pr.Defs.table defs; world = pr.Defs.world defs } in
      cond (ltb st.1 (2 ^ 32))
-       (done next, with_process (set_globals (pr.define_const t (typ st.1 t) (Process.globals p)) (pr.set_defs defs2 p)) m)
-       (fail unsupported, with_process (pr.set_defs defs2 p) m))
-    (fail unsupported, m)
+       (done next, set_globals (pr.define_const t (typ st.1 t) (Process.globals p)) (pr.set_defs defs2 p))
+       (stop unsupported, pr.set_defs defs2 p))
+    (stop unsupported, p)) m
 
 -- A type declared by `dc` (#740): the same declaration again keeps the old type; any other makes a
 -- new one and rebinds `t`, as 1.14 does. A name holding another kind of value isn't supported yet.
@@ -385,7 +390,7 @@ declared_type t dc m =
   let defs = Process.defs p in
   let k = find t (Process.globals p) in
   cond (d.bound_to (pr.Defs.store defs) (pr.Defs.decls defs) dc k) (done next, m)
-    (cond (d.type_bindable k) (new_type t dc m) (fail unsupported, m))
+    (cond (d.type_bindable k) (new_type t dc m) (stop unsupported, m))
 
 -- `declare_type t s` (#740): the abstract type `t` under the value of `s`.
 abbrev pub declare_type_v : List ℕ → Value → MS Machine Control
@@ -393,7 +398,7 @@ declare_type_v t v m =
   let defs = Process.defs (Machine.process m) in
   elim (d.super_of (pr.Defs.store defs) (pr.Defs.decls defs) v) [
     | some sup ↦ declared_type t (d.abstract_decl t sup) m
-    | none ↦ (fail (d.bad_super t), m)
+    | none ↦ (stop (d.bad_super t), m)
   ]
 
 -- `declare_struct t s mu fs ts`, given the values of `s` and `ts` (#740): the struct `t` under `s`,
@@ -405,11 +410,11 @@ declare_struct_v t mu fs v vs m =
     | some sup ↦ elim (d.type_handles vs []) [
         | some hs ↦ declared_type t (d.struct_decl t sup mu fs hs) m
         | none ↦ elim (d.non_type vs) [
-            | some x ↦ (fail (type_error_in t (bytes "type definition") (bytes "Type") x), m)
-            | none ↦ (fail unsupported, m)
+            | some x ↦ (stop (type_error_in t (bytes "type definition") (bytes "Type") x), m)
+            | none ↦ (stop unsupported, m)
           ]
       ]
-    | none ↦ (fail (d.bad_super t), m)
+    | none ↦ (stop (d.bad_super t), m)
   ]
 
 -- A mutable instance (#740): a new cell at the heap's end holding the fields `fs`, its value a `ref` to
@@ -420,7 +425,7 @@ new_cell i dn fs m =
   cond (ltb h (2 ^ 32))
     (stored i (ref dn.0 h dn.1)
       (with_process (pr.alloc (record { decl = dn.0; name = dn.1; fields = fs }) (Machine.process m)) m))
-    (fail unsupported, m)
+    (stop unsupported, m)
 
 -- `new(T, args…)`'s value (#740), kept as statement `i`'s: an immutable struct's instance, or a mutable
 -- one's cell.
@@ -431,7 +436,7 @@ new_m i vs m =
     | some v ↦ stored i v m
     | none ↦ elim (d.new_ref (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
         | some dn ↦ new_cell i dn (drop 1 vs) m
-        | none ↦ (fail unsupported, m)
+        | none ↦ (stop unsupported, m)
       ]
   ]
 
@@ -460,20 +465,22 @@ step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (P
 abbrev pub stmt_at : CodeInfo → ℕ → Option Stmt
 stmt_at ci i = cond (eqb i 0) none (get_elem? (CodeInfo.code ci) (i - 1))
 
+-- A step's control goes on; its exception ends the run (a split for `bind_split`, #838).
+abbrev pub step_result : Step Control → Control ⊎ Result
+step_result (done c) = inl c
+step_result (stop y) = inr (finished (thrown y))
+
 -- From statement `i`, with `f` steps left; a step's calls run their methods with the steps left after
 -- it (`r f`, #664). Past the code (which well-formed code never reaches) isn't supported.
 abbrev pub run_from_with : (ℕ → CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine → Result × Machine
 run_from_with r bs ci zero i m = (out_of_fuel, m)
 run_from_with r bs ci (suc f) i m = elim (stmt_at ci i) [
   | none ↦ (finished (thrown unsupported), m)
-  | some st ↦ let s = step_with (r f) bs ci i st m in elim s.0 [
-      | done c ↦ elim c [
-          | next ↦ run_from_with r bs ci f (suc i) s.1
-          | jump l ↦ run_from_with r bs ci f l s.1
-          | returned v ↦ (finished (ok v), s.1)
-        ]
-      | fail y ↦ (finished (thrown y), s.1)
-    ]
+  | some st ↦ bind_split step_result (step_with (r f) bs ci i st m) (λ c m1. elim c [
+      | next ↦ run_from_with r bs ci f (suc i) m1
+      | jump l ↦ run_from_with r bs ci f l m1
+      | returned v ↦ (finished (ok v), m1)
+    ])
 ]
 
 -- ---- Calls into code (#654)

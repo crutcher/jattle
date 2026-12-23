@@ -44,7 +44,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `fn_decl f` | `function f end` (#656) |
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
 | `struct_decl t s m ns ts` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`). Not yet: inner constructors, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
-| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`, or `Type{name}`, `ttype`, #655; none for `Any`), the body. Not yet: defaults, keywords, varargs, other computed types (`bad` parameters), a return type, `where` (`bad`) |
+| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; `H{T…}` with each `T` a name, `tcurly`, #655, #739; or a vararg, `tva_any` and `tva`, #739; none for `Any`), the body. Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what no parse gives |
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
@@ -205,7 +205,8 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | `then-sim` | Two parts in a row (`then_r`). |
 | `node-via` | A node whose clauses reduce to code with a lemma. |
 | `room-at`, `in-range-at`, `ctx-later`, `stable-later` | The premises, carried to a later part. |
-| `reval-len` (`proofs/RevalLen.antt`) | `reval` keeps the number of locals. |
+| `reval-len` (`proofs/RevalLen.antt`) | `reval` keeps the number of locals. `values-len` by facts' `State` (`keeps-each-view`). |
+| `then-elim` (`proofs/RevalMonad.antt`) | reval's threading is facts' `State` monad (#838): `then_r` is `bind_view` through `flow_value`, `values_r` is `each_view`, a flow giving an `A` is facts' `Step Stop A` (#864: `FlowP A`, with `value`, `threw`, `broke`, `continued`, `returned` and `starved` pattern abbrevs, so a split on how a node stopped is one `stop` arm unless the cases differ), reval's step is facts' `St RState Stop` (`flow-core` is `st-core`), `Vals` is `FlowP (List Value)` and `Prep` is `FlowP (List RArg × List RArg)`, and `values_r` is `Control`'s `mapM`, builtins and global stores are zooms through `process_lens`, and locals are an `Indexed` instance (`local_ix`). They compute as the hand-written splits did (`Refine`'s loop simulations state their steps in this form); `then-elim` states the old split for lemmas written in that shape. An invariant of reval's state follows from the library's rules (`keeps-view-step`, `keeps-split-step`, `keeps-each-view`, `keeps-zoom`), not a lemma per node. |
 
 **The nodes.**
 
@@ -226,10 +227,10 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | a `for`'s element | `elem-node`, `take-slot-node`, `take-global-node` | The context's element operand (`CtxAgree`), read or stored (`assign-walks`, `assign-global-walks`). |
 | `break`, `continue`, `return` | `jump-sim`, `return-sim`, `return-bare-sim` | A jump to the loop's label (`InLoop`), or the run's end (`ret-walks`). |
 | indexing | `ref-sim`, `indices-sim` | `x`'s code, the indices in `at_index` (whose target is `x`'s operand), then `getindex`. |
+| `Unsupported` shapes | `unsup-sim`, `unsup-node` | Both sides take them for `Unsupported`. |
 
 `values-sim` and `indices-sim` are folds of one step, `cons-sim` (#463): an element's flow, then the
 rest's values, as `reval`'s `cons_r` combines them; `cons-stops` is their `-stops`.
-| `Unsupported` shapes | `unsup-sim`, `unsup-node` | Both sides take them for `Unsupported`. |
 
 The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
 

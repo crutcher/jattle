@@ -14,7 +14,9 @@ from Rattle.syntax.types use stream-State as State, stream-Ctx as Ctx, parser-Do
 from Rattle.syntax.types use
     DownCommaList, DownPair, DownEqStar, DownEq, DownPublic, DownDocEq, DownDocStructField, DownStructField, DownRange,
     DownUnarySubtype, DownShift, DownTerm, DownRational, DownCall, DownJuxtapose, DownImportAtsym, DownImport
-from native.List use drop, length, take, get_elem?
+from native.List use drop, length, take, get_elem?, get_or
+from Rattle.syntax.types use Tombstone
+from Rattle.lexer.types use EndMarker
 from native.Bool use eqb
 from std.Bool use not
 from std.Option use some, none
@@ -24,6 +26,7 @@ from std.Bool use Bool
 from std.List use List, [], ◌∷◌
 from std.Bool use true, false
 from std.Path use ◌≡◌
+pub from Rattle.syntax.specs.Align use follows, positive, run_start, indents_align
 
 -- How many bytes the tokens take.
 abbrev pub model : List ℕ → List Token → State → Stream
@@ -35,10 +38,12 @@ model src tokens s =
 -- What every stream function keeps: the bytes read and the tokens left fit in the source, so that
 -- adding up bytes can't overflow; the leaves take exactly the bytes read (#277, #21), so that the ones
 -- `validate` checks fit in the source; and the bytes read are the tokens read, so that a parse that
--- reads every token covers the source.
+-- reads every token covers the source; and, when every token has bytes, the leaves follow the tokens read
+-- (#634).
 abbrev pub fits : List ℕ → List Token → State → Type 0
 fits src tokens s = (s.byte + total (drop s.next tokens) ≤ length src) × (leaf_span s.out ≡ s.byte)
     × (s.byte ≡ total (take s.next tokens))
+    × follows tokens s.out s.next
 
 -- The steps each loop of the parser has: one more than the tokens.
 abbrev pub steps : List Token → ℕ
@@ -75,9 +80,21 @@ which_of (DownImport word prefix) = Import word prefix
 abbrev pub good : List Node → Mark → Type 0
 good out k = (Mark.count k ≤ length out) × (forest (drop (Mark.count k) out) ≡ true) × (Mark.byte k ≡ leaf_span (take (Mark.count k) out))
 
--- The nodes only grow, from `out` to `out'`, and every good mark at or below `b` nodes stays good.
+-- A node to read past the end of the nodes with `get_or`.
+abbrev pub blank : Node
+blank = record { head = Tombstone; flags = 0; span = 0; descendants = 0; leaf = false; orig = EndMarker }
+
+-- Every node below `b` (and in `out`) keeps its leaf flag, span and kind (#634: what the leaves'
+-- alignment with the tokens reads).
+abbrev pub frame : ℕ → List Node → List Node → Type 0
+frame b out out' = (i : ℕ) → i < b → i < length out
+    → (Node.leaf (get_or out' i blank) ≡ Node.leaf (get_or out i blank)) × (Node.span (get_or out' i blank) ≡ Node.span (get_or out i blank))
+      × (Node.orig (get_or out' i blank) ≡ Node.orig (get_or out i blank))
+
+-- The nodes only grow, from `out` to `out'`, every good mark at or below `b` nodes stays good, and the
+-- nodes below `b` keep what alignment reads.
 abbrev pub keeps : ℕ → List Node → List Node → Type 0
-keeps b out out' = (length out ≤ length out') × ((k : Mark) → Mark.count k ≤ b → good out k → good out' k)
+keeps b out out' = (length out ≤ length out') × ((k : Mark) → Mark.count k ≤ b → good out k → good out' k) × frame b out out'
 
 -- The mark at node count `c`, if it is good: whole trees after it.
 abbrev pub boundary : List Node → ℕ → Type 0
@@ -86,6 +103,7 @@ boundary out c = good out (record { byte = leaf_span (take c out); count = c })
 -- The nodes only grow, and every good mark but one at count `i` stays good (`steal`, #21).
 abbrev pub keeps_but : ℕ → List Node → List Node → Type 0
 keeps_but i out out' = (length out ≤ length out') × ((k : Mark) → (Mark.count k ≡ i → ⊥) → good out k → good out' k)
+    × frame (i - 1) out out'
 
 -- Every number in the list is above `p`.
 abbrev pub all_above : ℕ → List ℕ → Bool
@@ -110,3 +128,11 @@ ends_top tokens depth ctx s = ends (steps tokens) depth (steps tokens) ctx s
 
 abbrev pub last_covers : List Node → Bool
 last_covers out = elim (get_elem? out (length out - 1)) [ | none ↦ false | some n ↦ not (Node.leaf n) && eqb (Node.descendants n) (length out - 1) ]
+
+-- What every `again` loop's invariant shares (#864): the depth, the state fits the stream, the fuel
+-- bound, the run from the loop's entry equal to the spec's run from here, and the output grown and kept
+-- below `k`. A loop's invariant is this, then its own facts.
+abbrev pub again_inv : List ℕ → List Token → ℕ → ℕ → Ctx → Which → Which → State → State → ℕ → Type 0
+again_inv src tokens d l ctx w0 w s0 s k = (1 ≤ d) × fits src tokens s × (l ≤ length tokens)
+  × (runs tokens d w0 ctx (model src tokens s0) ≡ run (steps tokens) d (suc l) w ctx (model src tokens s))
+  × (length s0.out ≤ length s.out) × keeps k s0.out s.out

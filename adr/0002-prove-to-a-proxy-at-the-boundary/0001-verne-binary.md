@@ -1,0 +1,15 @@
+# 0002/0001: `verne`'s binary
+
+- **Boundary:** the operating system: the command's arguments, the working directory, the home directory,
+  one file read, writes to fd 1 and fd 2, the exit status.
+- **Proxy:** `cli::session` (`specs/Session.antt`), the pseudo-main: a proved, total function with no
+  I/O whose result is every effect of `verne FILE` (`Write(fd, bytes)`, `Exit(status)`), and
+  `cli::session::wanted_file`, the one file it reads (#567). Ledger rows `cli.session`,
+  `cli.wanted_file`: proved.
+- **Host:** `crates/verne/cli/verne/src/main.rt`'s `main`: it reads its arguments and that file, then
+  performs the effects in order. Accepted by inspection.
+- **Tests:** `tools/python/binary_check.py`, in presubmit: every conformance program through the binary,
+  byte for byte against the proxy's meaning. A planted wrapper bug made 24 of 47 differ. Ledger row
+  `cli.binary`: checked.
+- **Upstream gap:** Rattle's std has no confined stderr, so the host can't also be claimed with `Kept`
+  and `OpensOnly` (#556; ledger row `cli.binary-claimed`, open). An extra, not a blocker (#313).
