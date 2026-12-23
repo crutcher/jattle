@@ -263,10 +263,17 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   fix belong to that build (the rule below). *Settled by the follow-up* (Open questions): the official
   binary, not "1.14 from any build". With its ids pinned, every type hash recomputes exactly; under
   "any build", every type not made by `jl_init_types`, Base's own included, would fall to **Any**, and
-  so would printing a `Dict{DataType}`. A patched 1.14 (the `verne/1.14-patches` build) is another
-  binary: as reference it would bring its own image ids, and RFC 09's run on it moves 6 of 15 type
-  hashes (`Float64`, `Char`, `Dict{Int64,Int64}`, `RefValue{Int64}`, `IOBuffer`, `Main.S`). Switching
-  is a ledger row of class "build", and a new table of ids.
+  so would printing a `Dict{DataType}`.
+- **A patched 1.14 as reference** (the `verne/1.14-patches` build, 1.14.0-rc1.10, with ten fixes for
+  bugs Verne found). The rule holds unchanged; only its data changes. Given that build's own ids, the
+  model reproduces its 89 values in two processes. Against rc1, 22 of the 40 values that involve no
+  module made at run time differ, and so do the two image-keyed `Dict` orders; the 18 that agree are the
+  types `jl_init_types` makes, their compositions, `Symbol`s, `String`s and module hashes
+  (`out/typehash/model.txt`). A module's id is drawn when the image is built (`src/module.c:602`), so
+  *every rebuild* of the patched source gets new ids: a patched reference must be one archived binary
+  with its id table, not a branch. Switching to it is a ledger row of class "build". Backporting
+  #65077 into the patched build would make the ids irrelevant, at the price of differing from the
+  official rc1 on every image type's hash; that is the user's choice, and it isn't made here.
 - **What the reference computes:**
   - Base's compiled math as the reference binary runs it: each `muladd` site fused or not as that build
     compiled it (§2). No command-line flag fixes this, and none changes it short of `-C x86-64`.
