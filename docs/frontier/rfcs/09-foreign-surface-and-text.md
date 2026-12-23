@@ -1,12 +1,48 @@
 # RFC 09: The foreign surface: a ledger, Julia's `Char`, one Unicode crate, and a regex subset
 
-> **Verdict: pending review.** Brief: [../reviews/09-foreign-surface-and-text.md](../reviews/09-foreign-surface-and-text.md).
+> **Verdict: revise.** 2026-12-23, Opus review of `7f00e9a` (`origin/main` at `775fd7e` checked for
+> drift: `Value` has gained `Symbol` and `Ref` since, and still has no string and no `Char`). Brief:
+> [../reviews/09-foreign-surface-and-text.md](../reviews/09-foreign-surface-and-text.md); experiments:
+> [../reviews/09/](../reviews/09/README.md).
+>
+> - **`Char` holds, and is now measured, but it isn't #744's to decide.** Verne's `utf8::decode` finds
+>   the same characters as Julia on all 34,893 byte strings tested, and a `u32` in Julia's layout cut at
+>   those boundaries equals Julia's `Char` every time. `Decoded` alone can't stand in for a `Char`: 144 of
+>   its values each stand for more than one Julia character (`'\xc0\x80'` and `'\xe0\x80'` are both
+>   `Decoded(2, false, 0)`). But #744 adds bytes only, with no `Char` and no accessor. Write the layout
+>   into #744 now as a constraint; it binds when `Value` first gets a `Char` (M8, #27).
+> - **The hashing proposal is wrong where it matters.** Most type hashes don't follow from Julia's
+>   source. They mix in module build ids drawn from the clock and `jl_rand` when the system image is
+>   built (`src/datatype.c:85`, `src/module.c:602`). `hash(Float64)`, `hash(Char)`, and the printed order
+>   of a `Dict` keyed by a `Main` struct all differ between the rc1 binary and a source build of the same
+>   tag; for a type in a user module they differ in every process. "Port `objectid` for types" can't be
+>   done from source. Port the hashes that source decides (integers, floats, `Char`, strings, symbols,
+>   tuples), and keep the rest out of conformance.
+> - **The regex subset is right for Base, with three things added.** All 26 regexes Base writes (25
+>   literals and the run-time `triplet_regex`) fall in it. A Python prototype disagrees with rc1 on none
+>   of 123,000 cases (five seeds), once it had four PCRE2 rules the difftest turned up. The subset must
+>   also name the `a` flag (bytes, not characters: 17 of the 26 use it), Julia's `RegexMatch` wrapper,
+>   and PCRE's capture and empty-iteration rules, which differ from JavaScript's (the cited PikeVM
+>   proof is for JavaScript). Regex reaches printing only through `text/plain` display of arrays, never
+>   `println`, so it waits for Base loading (#101) or a REPL.
+> - **The ledger's four statuses don't fit, and its timing is early.** The 1.14 rescan finds about 780
+>   symbols by #103's method. In a sample of 60, no symbol takes "ported Julia", two statuses are missing
+>   (a constant of the reference platform; not on the reference platform), and 19 need a decision that
+>   depends on which Base files #101 loads verbatim. Generate it when #101 starts, with the scripts in
+>   `reviews/09/ledger/`.
+> - **The Unicode crate is due earlier than M10.** #744's `repr` and `show` need `isprint`, which today
+>   is a table in the lexer (`lexer/specs/Unicode.antt:60`). The category-table spike wasn't run (the
+>   machine was too loaded for a build), so the AnTT cost of a computed sortedness fact is still open.
+> - **What must change before adoption:** the hashing rule (source against image), `Char`'s decide-by,
+>   the regex subset's three additions, the ledger's statuses and timing, and the Unicode decide-by. The
+>   category-table spike must also be run. All of these are edited below.
 
 *Scratch draft, 2026-12-23, against `main` at `7f00e9a`. Not a decision. Paths without a prefix are under
 `crates/verne/`; line numbers at `7f00e9a`. Julia source lines are at tag `v1.14.0-rc1`; Rattle paths are
 in the pinned Rattle checkout (`rattle/` in the Rattle checkout, commit `3237c14`). Research behind
 it: the foreign report (all of it), the fidelity report (hashing and libm) and the heap report (§2.3), in
-`docs/frontier/research/`.*
+`docs/frontier/research/`. Revised by the review the same day: what the review measured is marked
+**measured**, with the file under `docs/frontier/reviews/09/` that holds it.*
 
 ## Context
 
@@ -18,36 +54,52 @@ porting upstream Base is a horizon goal (#101).
 
 Milestones involved (`docs/SPEC.md:244-256`):
 
-- **M8** heap and arrays: `String`, `Symbol`, `Char`, indexing (#27); strings enter `Value` just before
-  it, as immutable bytes (#744, open);
+- **M8** heap and arrays: `String`, `Symbol`, `Char`, indexing (#27). Strings enter `Value` just before
+  it, as immutable bytes (#744, open). #744 adds no `Char`. Since `7f00e9a`, `main` has added
+  `Value::Symbol(Box<Vec<u8>>)` (#813) and mutable instances in a heap (`Value::Ref`, #818, #820);
 - **M9** parametric types, `Dict{K,V}` among them (#28);
-- **M10** exceptions and text: `show`, `print`, string interpolation (#29), with grapheme clusters (#42) and
-  bidi formatting (#43) under it;
+- **M10** exceptions and text: `show`, `print`, string interpolation (#29), with grapheme clusters (#42)
+  and bidi formatting (#43) under it;
+- **M11** modules and the CLI, with a REPL (#30);
 - **T3** conformance and compliance tooling (#242).
 
 Code touched: `crates/util/utf8` (Julia's UTF-8 decoding), `crates/util/normalize` (identifier NFC),
-`lexer/src/unicode.rt` and `lexer/specs/Unicode.antt` (generated range tables), the generators in
-`tools/julia/`, and `Value` in the evaluator once strings arrive.
+`lexer/src/unicode.rt` and `lexer/specs/Unicode.antt` (generated range tables, which already include
+`isprint`, `textwidth` and `isspace` for `repr` and error markers), the generators in `tools/julia/`, and
+`Value` in the evaluator once strings arrive.
 
 ## Problem
 
 The foreign surface that matters isn't the obvious one. It is Julia's C runtime, whose hash functions
-decide printed `Dict` order, plus a regex engine that upstream Base needs just to print an aligned float
+decide printed `Dict` order, plus a regex engine that upstream Base needs to display an aligned float
 array. Four decisions are close:
 
-1. **`Char`, now (#744).** A Julia `Char` is its UTF-8 bytes left-aligned in 32 bits, *including invalid
-   sequences*. A code point, or `utf8::Decoded`, can't round-trip `'\xff'`. If strings enter `Value`
-   with the wrong `Char`, every printer and every proof that matches on `Value` must change later.
-2. **Hashing (M8 `Symbol`, M9 `Dict`).** `Dict` and `Set` print in hash order, and the hashes of symbols,
-   strings and types are computed in C. A prelude `Dict` written for Verne, or an insertion-ordered map,
-   gives a different order on ordinary programs: silent different behaviour, which SPEC forbids.
-3. **Regex is on the printing path.** Upstream Base's `alignment` for `Real`, `Complex` and `Rational`
-   calls `match`. With upstream Base loaded, regex is a prerequisite for ordinary array printing, not a
-   text feature. PCRE2's match limit is observable too.
+1. **`Char` (#744, then M8).** A Julia `Char` is its UTF-8 bytes left-aligned in 32 bits, *including
+   invalid sequences*. A code point, or `utf8::Decoded`, can't round-trip `'\xff'` or tell `'\xc0\x80'`
+   from `'\xe0\x80'`. #744 itself stores bytes, which is right, and adds no `Char`. But its layer 3
+   (`length`, `repr`, `show`) already needs Julia's way of cutting bytes into characters, and the first
+   change that adds `Value::Char` fixes the layout under every printer and proof that matches on `Value`.
+2. **Hashing (M9 `Dict`).** `Dict` and `Set` print in hash order. A prelude `Dict` written for Verne, or
+   an insertion-ordered map, gives a different order on ordinary programs: silent different behaviour,
+   which SPEC forbids. Only part of Julia's hashing is a function of its source. Integers, floats,
+   `Char`, strings and tuples hash in Julia code, and symbols by MurmurHash3 of their name. Types hash by
+   a type-name hash that mixes in the declaring module's build id, a random number fixed when the module
+   was made (**measured**). So does `objectid`, and therefore the default `hash`, of any struct instance.
+   For types declared in Julia code that number belongs to one system image; for a module made at run
+   time it is new in every process.
+3. **Regex is on the display path.** Upstream Base's `alignment` for `Real`, `Complex` and `Rational`
+   calls `match`. It is reached only from `text/plain` display of arrays and matrices: `display(v)`,
+   `show(io, MIME"text/plain"(), v)`, `repr(MIME"text/plain"(), v)`. `println`, `print`, `show(io, v)`,
+   `string`, interpolation and `@show` don't reach it (**measured**, `probes/alignment.out`). So regex
+   is a prerequisite for REPL-style printing with upstream Base, not for scripts that `println`.
+   PCRE2's match limit is observable too.
 4. **Host float functions aren't Julia's.** Rattle's library has its own `exp`, `sin` and `pow`; Julia's
-   are Julia code. Verne prints shortest round-trip digits, so any one-ulp difference shows.
+   are Julia code. Verne prints shortest round-trip digits, so any one-ulp difference shows. Verne calls
+   none of Rattle's elementary functions today (a `git grep` of `crates/` at `7f00e9a` and `775fd7e`), so
+   the rule below is a guard, not a fix.
 
-Nothing records which of Julia's roughly 728 foreign symbols Verne replaces, stubs or refuses, or which host
+Nothing records which of Julia's foreign symbols Verne replaces, stubs or refuses: about 728 on 1.13.5
+(#103), about 780 on 1.14.0-rc1 by the same method (**measured**). Nor does anything record which host
 facilities must never be used for Julia semantics.
 
 ## Evidence
@@ -58,58 +110,116 @@ facilities must never be used for Julia semantics.
   false. *Rechecked.*
 - `reinterpret(UInt32, "a\xff"[2]) == 0xff000000` is `true`. *Rechecked.* So the byte sits left-aligned.
 - Verne's decoder returns `Decoded {width, valid, point}` (`crates/util/utf8/src/lib.rt:12`). *Rechecked.*
-  A `point` can't represent `'\xff'` and `'\xc0\x80'` as distinct invalid characters.
+  For an invalid sequence `point` holds only the bits read so far. `'\xc0\x80'` and `'\xe0\x80'` (a
+  truncated 3-byte lead) both decode as `Decoded(2, false, 0)`, while Julia's are `0xc0800000` and
+  `0xe0800000` (`probes/char.out`).
+- **Measured** (`char/check.out`): 34,893 byte strings were tried: every 1-byte string; every byte
+  followed by each of 21 bytes chosen to cover every byte class; all 3-byte strings from those 21; and
+  20,000 random ones. On all of them a Python port of `utf8::decode` finds the same character
+  boundaries and validity as Julia. In every case, a `u32` built from those bytes, left-aligned,
+  equals `reinterpret(UInt32, c)`. `Decoded` stands for more than one Julia character in 144 cases.
 - `uppercase("straße")` is `"STRAẞE"`: a simple case mapping to U+1E9E, not the full mapping to `SS`.
   *Rechecked.* A Rust-like `to_uppercase` would be wrong.
-- Rattle's own `char` methods carry their own Unicode version, and beyond ASCII "promise only to return"
-  (Rattle std README; foreign report, unchecked).
+- Rattle's own `char` methods use Rattle's Unicode 17.0.0 tables
+  (`library/core/src/third_party/unicode/tables.rt:3`), while Julia's utf8proc has 18.0.0. Beyond ASCII
+  they have no contract (`library/core/src/char/unicode.rt`: `self < 0x80 → …`), and the std README says
+  "Unicode's cases, beyond ASCII, promise only to return" (`library/std/README.md:34`). *Rechecked.*
 
 **Hashing and identity.**
 
 - `Dict(:zeta=>1, :alpha=>2, :beta=>3, :gamma=>4)` prints as `Dict(:alpha => 2, :beta => 3, :zeta => 1,
-  :gamma => 4)`, and the same in every process. *Rechecked.*
-- `hash(x::Symbol) = objectid(x)` (`base/hashing.jl:296`). *Rechecked.* A symbol's id is MurmurHash3 of its
-  name, mixed (`src/symbol.c:23-28`, `hash_symbol`). *Rechecked.*
-- In `src/builtins.c`, `objectid` of a `String` hashes its bytes (`:554`, `memhash_seed`), of a `DataType`
-  uses its type name's stored hash (`:563`, `~dtv->name->hash`), and of any other mutable object its
-  address (`:573`, `inthash`). *Rechecked.* Whether type-name hashes are reproducible across processes and
-  module layouts is **unchecked**; if they aren't, iteration over type-keyed dicts must be unsupported.
-- `Dict` places a key at `(hash(key) % Int) & (sz-1)` (`base/dict.jl:128-133`, `hashindex`). *Rechecked.*
+  :gamma => 4)`, the same in every process and under all three Julia builds tried. *Rechecked.*
+- `hash(x::Symbol) = objectid(x)` (`base/hashing.jl:296`). *Rechecked.* A symbol's id is MurmurHash3 of
+  its name, mixed (`src/symbol.c:23-28`, `hash_symbol`). *Rechecked.* `main`'s `Value::Symbol` keeps the
+  name's bytes, which is all this needs.
+- `hash(T::Type, h)` is `hash(_jl_type_hash(T), h)` (`base/hashing.jl:45`). That calls `jl_type_hash`
+  (`src/jltypes.c:2057`), which starts from `~tn->hash` (`:2084`). A type name's hash is
+  `bitmix(bitmix(module->build_id.lo, name->hash), 0xa1ada1da)` (`src/datatype.c:85`), with the module
+  NULL (so 0) for the types that C builds before `Core` exists. A module's `build_id.lo` is
+  `bitmix(jl_hrtime() + count, jl_rand())` (`src/module.c:602`). `objectid` of a `DataType` uses the same
+  `~dtv->name->hash` (`src/builtins.c:563`). `objectid` of an immutable instance mixes in its type's
+  hash (`immut_id_(dt, v, dt->hash)`, `:575`), and the default `hash` is `hash(objectid(x), h)`
+  (`base/hashing.jl:46`). Strings use pure-Julia `hash_bytes`, while their `objectid` uses `memhash_seed`
+  (`:554`). Other mutable objects use their address (`:573`). *Rechecked.*
+- **Measured** (`probes/hash.*.out`, `typehash.out`, `structhash.out`): under the rc1 binary, a
+  source build of the same tag and a nightly. The source build carries local patches, so the claim that
+  any rebuild differs rests on `src/module.c:602`, not on an unpatched rebuild:
+  - `hash(Int64)`, `hash(Bool)`, `hash(String)`, `hash(Symbol)`, `hash(Any)`, `hash(Vector{Int64})` and
+    `hash(Tuple{Int64,Int64})` are the same in all three (types built in C).
+  - `hash(Float64)`, `hash(Char)`, `hash(Dict{Int,Int})`, `hash(IOBuffer)` and the hash of a struct in
+    `Main` differ between builds (types declared in Julia code). Each is stable across processes of one
+    binary.
+  - `Dict(Int=>1, String=>2, Bool=>3, Float64=>4)` prints in a different order on the source build.
+    Dicts keyed by symbols, strings, floats and `Char`s print in one order under all three.
+  - A `Dict` or `Set` keyed by instances of a `Main` struct (default `hash`) prints in one order per
+    binary; for a struct in a `module`, in a new order in each process.
+- `Dict` places a key at `((hash(key) % Int) & (sz-1)) + 1` (`base/dict.jl:128-134`, `hashindex`).
+  *Rechecked.*
 
 **Regex.**
 
 - `alignment(io, x::Real)`, `::Complex` and `::Rational` call `match` (`base/show.jl:3213-3229`; the
-  `Real` pattern uses the lookbehind `(?<=\d)` and a lazy `.*?`). *Rechecked.*
-- Base compiles every regex with `UTF | MATCH_INVALID_UTF | ALT_BSUX | UCP` (`base/regex.jl:7`).
-  *Rechecked.*
+  `Real` pattern uses the lookbehind `(?<=\d)` and a lazy `.*?`). *Rechecked.* Only `text/plain` display
+  of an array or matrix of non-integer reals, rationals or complex numbers reaches them (**measured**,
+  `probes/alignment.out`, 28 printing calls).
+- Base compiles every regex with `UTF | MATCH_INVALID_UTF | ALT_BSUX | UCP` (`base/regex.jl:7`) and
+  JIT-compiles it (`compile`, same file). The flag `a` drops `UTF`, `UCP` and `MATCH_INVALID_UTF`, so the
+  pattern and the subject are bytes. *Rechecked.*
 - `occursin(Regex("(a+)+\$"), "a"^40*"b")` raises `ErrorException("PCRE.exec error: match limit
-  exceeded")`, where a linear-time engine would answer `false`. *Rechecked.*
-- About 25 literal patterns in Base outside docstrings, using captures, greedy and lazy quantifiers,
-  anchors (`\z`), classes with UCP, fixed-width lookbehind and `s"…"` replacement; no backreferences seen
-  (foreign report §2.3, unchecked).
+  exceeded")`, where a linear-time engine would answer `false`. *Rechecked.* The library is PCRE2 10.50,
+  built with a match limit of 10,000,000, a depth limit of 10,000,000 and a heap limit of 20,000,000 KiB
+  (`pcre2_config`, `probes/pcre.out`).
+- **Measured** (`regex/extract.out`, `regex/report.seed9.txt`): `base/` has 25 regex literals outside
+  docstrings, plus one regex built at run time (`triplet_regex`, `base/binaryplatforms.jl:738`, named
+  groups and alternation). Their constructs:
+  - quantifiers 24, classes 23, the flag `a` 17, the flag `s` 16, `^`/`$` 16;
+  - `\d \w \s` 12, captures 12, `.` 12, non-capturing groups 9, alternation 6, lazy quantifiers 5;
+  - `\A \z \Z` 3, the flag `i` 2, and one each of `\x` escapes, inline options (`(?s)`), fixed-width
+    lookbehind, the flag `x` and named captures.
+
+  There are no backreferences, no lookahead, no variable-width lookbehind, no `\p{…}` and no possessive
+  or atomic groups. The in-tree stdlibs add 94 patterns (50 in InteractiveUtils, 27 in Markdown), with
+  `\b` in 8 and counted repeats in 7. One is outside the subset: LibGit2's URL parser
+  (`stdlib/LibGit2/src/utils.jl:9`) uses a possessive `?+` and a conditional group.
 
 **Unicode tables.**
 
 - Julia 1.14.0-rc1 ships utf8proc 2.12.0 (`deps/utf8proc.version`), reporting Unicode `18.0.0`.
   *Rechecked.* utf8proc 2.12.0 changed grapheme rule GB9c, so a Unicode bump can change an algorithm,
-  not only data (foreign report, unchecked).
+  not only data (foreign report; not rechecked, as utf8proc's source isn't here).
 - The lexer's tables (`lexer/src/unicode.rt`, 766 lines, generated by `tools/julia/unicode_tables.jl`)
-  are scanned linearly by `in_ranges` (`lexer/specs/Unicode.antt:15`). *Rechecked.*
+  are scanned linearly by `in_ranges` (`lexer/specs/Unicode.antt:15`). *Rechecked.* They include Julia's
+  `isprint` ("which `repr` uses", 739 ranges, `:60`), `textwidth` (`:64`, `:68`) and `isspace` (`:72`).
+  `normalize`'s lookups are linear too (`crates/util/normalize/src/lib.rt:16-57`). No sortedness fact
+  is proved anywhere in Verne yet, so there is no measured cost to go by.
 - `crates/util/normalize/src/tables.rt` (1,024 lines) is generated from utf8proc 2.12.0 by
-  `tools/julia/nfc_tables.jl`, which refuses arrays over 10,000 entries "since `types` holds arrays of up
-  to 10000" (`tools/julia/nfc_tables.jl:75`). *Rechecked.*
-- Run counts over all code points: 4,202 category ranges, 958 width ranges, about 1,500 changes each for
-  upper, lower and title case, 2,692 for case folding, 17,154 for NFKD (foreign report, unchecked).
-  NFKD alone won't fit in one array.
+  `tools/julia/nfc_tables.jl`, which refuses arrays over 10,000 entries (`tools/julia/nfc_tables.jl:75`).
+  *Rechecked.* The limit is Rattle's, per array: `MAX_PROVED_ELEMENTS = 10_000`
+  (`compiler/limits/src/lib.rt:200`, "the longest `[a, b, ..]` in a static that proved code uses, since
+  antt type checks it in one task"), applied to each constant
+  (`compiler/proving/prover/src/constants/scalars.rt:381`). `tools/julia/base_names.jl:19` hits the same
+  limit.
+- Over all code points: 4,202 category runs and 958 width runs. Upper, lower and title case change
+  1,526, 1,508 and 1,480 code points, case folding 2,692, and NFKD 17,154 (**measured**,
+  `probes/sz.out`; the case counts are changed code points, not runs). NFKD alone won't fit in one array.
+  A table of runs over every code point needs only each run's start and value, so categories fit in two
+  arrays of 4,202.
 
 **The foreign surface.**
 
 - #103 (closed) counted about 728 distinct foreign symbols in Base on 1.13.5: 332 `jl_*`, 132 MPFR, 72
-  GMP, 65 libuv, 42 libc, 22 `ios_*`, 18 PCRE2, 14 utf8proc. Nothing in Base calls libm (foreign report,
-  unchecked against the issue).
+  GMP, 65 libuv, 42 libc, 30 Windows- or macOS-only, 22 `ios_*`, 18 PCRE2, 14 utf8proc and 1 LLVM.
+  Nothing in Base calls libm. *Rechecked against the issue.*
+- **Measured** on 1.14.0-rc1 (`ledger/scan.out`, `ledger/lowered.out`):
+  - the parsed `base/` gives 595 symbols: 329 `jl_*` (262 of them used at one site; #103 had 261 of 329),
+    71 MPFR, 65 libuv, 50 libc and other, 22 Windows or macOS, 22 `ios_*`, 18 PCRE2, 14 utf8proc, 3 GMP
+    and 1 LLVM. GMP's and MPFR's names are mostly built by `@eval` loops, which a parse can't see.
+  - The lowered code of the system image's methods adds them: 712 symbols outside `Compiler` and
+    JuliaSyntax, 783 counting the parse as well, and 872 with `Compiler` and JuliaSyntax.
 - Rattle's `library/core/src/num/elementary/` has its own `exp.rt`, `log.rt`, `power.rt` and friends, with
   third-party ports (CORE-MATH, LLVM libc, ARM optimized routines) under `library/third_party/`.
-  *Rechecked.* Julia's are its own Julia code (`base/special/*.jl`).
+  *Rechecked.* Julia's are its own Julia code (`base/special/*.jl`). The one exception is `@fastmath`'s
+  `pow_fast`, which calls LLVM's `llvm.powi` (`base/fastmath.jl:304-306`).
 - In Rattle, "each foreign function's contract becomes an axiom, and one false axiom voids every
   guarantee, including memory safety" (`rattle/docs/THREAT_MODEL.md:45`). *Rechecked.*
 
@@ -117,108 +227,335 @@ facilities must never be used for Julia semantics.
 
 ### The ledger and the rules
 
-- **A ledger,** `docs/design/foreign.md`, generated from #103's scan rerun on 1.14. Each symbol is
-  **replaced** (a Rattle crate with a spec), **interface** (an effect request; see RFC 02 below),
-  **ported Julia** (verbatim `.jl`), or **unsupported**.
+- **A ledger,** `docs/design/foreign.md`, generated when #101 starts, from the 1.14 rescan
+  (`reviews/09/ledger/scan.jl` and `lowered.jl`). Its unit is the Base file or subsystem: for each, does
+  Verne load it verbatim, or replace it as a whole? Its foreign symbols are a list derived from that
+  answer. The review's sample shows why: PCRE2's and libuv's symbols are plumbing whose callers
+  (`base/pcre.jl`, `base/libuv.jl`) would be replaced whole. Each symbol of a file loaded verbatim gets
+  one status:
+  - **runtime**: Verne's own evaluator, type store or heap (most `jl_*`);
+  - **crate**: a Rattle library crate with a spec (GMP, MPFR, utf8proc, PCRE2, hashing);
+  - **interface**: an OS effect, through RFC 02's requests;
+  - **constant**: a constant of the reference platform, x86_64-linux (`jl_sizeof_stat`,
+    `jl_get_fenv_consts`);
+  - **off-platform**: not reached on the reference platform (Windows and macOS calls);
+  - **unsupported**.
+
+  "Ported Julia" is a rule for Julia files (below), not a status: no foreign symbol takes it.
 - **One boundary:** lowering a `ccall` yields a foreign-call statement, and an unlisted symbol gives "not
   supported by verne yet: ccall NAME". Presubmit checks that every listed symbol has a test.
-- **Port observable algorithms verbatim:** `base/dict.jl`, `hashing.jl`'s `hash_bytes` and `objectid`
-  for symbols, strings, bits values and types, `base/ryu/`, `base/special/`, Xoshiro256++ and its seeding.
-  Never use host Unicode or elementary float functions for Julia semantics. `sqrt` and `fma` are
-  IEEE-exact and safe.
+- **Port observable algorithms verbatim:** `base/dict.jl`, `base/ryu/`, `base/special/`, Xoshiro256++ and
+  its seeding. Port the hashes that Julia's source decides: integers, floats, `Char`, `hash_bytes` for
+  strings, `objectid` for symbols (MurmurHash3 of the name) and strings, and tuples of these. Never use
+  host Unicode or elementary float functions for Julia semantics. `sqrt` and `fma` are IEEE-exact and
+  safe; `@fastmath` is unsupported.
+- **Hashes the source doesn't decide.** Types declared in Julia code and the default `hash` of struct
+  instances hash through a module's build id. Iterating a `Dict` or `Set` whose keys hash that way gives
+  an order that is a property of one Julia binary, or of one process, not of Julia 1.14. Keep such
+  output out of conformance, and give it any fixed order. The other choice is to carry the reference
+  image's build ids for `Core`, `Base` and `Main` as constants of RFC 08's reference profile. That
+  reproduces rc1, but the constants change with every Julia build, 1.14.0 included, and types in user
+  modules stay random.
 - **Behind an interface with a native binding:** everything OS-level (stdio, files, env, clock, entropy).
   **Out of scope:** processes, sockets, threads, libgit2, BLAS, dynamic loading.
-- **Keep `Dict` and `Set` out of conformance output** until hashing is ported.
+- **Keep `Dict` and `Set` out of conformance output** until the source-decided hashes are ported, and
+  type- or struct-keyed ones for good.
 
 ### Text
 
-- `Char = u32` in Julia's layout, with conversions proved against `utf8`. `String` is bytes, never Rattle's `str`.
+- `Char = u32` in Julia's layout: a string's bytes at a character, left-aligned, cut at the width that
+  `utf8::decode` gives. The one lemma to prove against `utf8` is that cutting at those widths is Julia's
+  `iterate`. The review's check found no counterexample in 34,893 strings. `String` is bytes, never
+  Rattle's `str`.
 - `thisind`, `nextind`, `isvalid` and `iterate` are specified from `base/strings/string.jl`.
 - `Value::Str` sits behind accessors, so M8 can move the bytes to the heap.
-- `crates/util/unicode` owns every table: categories, width, simple case maps, normalization and grapheme
-  properties. The lexer and `normalize` depend on it.
+- `crates/util/unicode` owns every table: categories, width, print, simple case maps, normalization and
+  grapheme properties. The lexer and `normalize` depend on it, and so does `base` from #744's `repr` on.
 - One generator under the pinned reference. Each table's header records the utf8proc (2.12.0) and Unicode
   (18.0.0) versions, and presubmit fails on a mismatch.
-- Representation: sorted, disjoint ranges with a value per range, split below AnTT's 10,000-integer
-  array limit. Lookup is binary search, proved once against linear membership for any sorted table.
+- Representation: sorted runs or disjoint ranges with a value per run, each array under Rattle's
+  10,000-element limit (`MAX_PROVED_ELEMENTS`). Runs over all code points need only starts and values, so
+  categories fit in two arrays of 4,202. Lookup is binary search, proved once against linear membership
+  for any sorted table. If a computed sortedness fact is too slow, state the lookup's contract on the
+  search itself: the table is generated, so it is spec either way, and the exhaustive test is what ties
+  it to Unicode.
 - An exhaustive oracle test per function: all 1,114,112 code points plus invalid characters, against
   Julia. The generated table *is* spec, and only testing ties it to Unicode.
 
 ### Regex
 
-`crates/util/regex`, with a fuelled backtracking, priority-ordered spec covering what Base itself uses:
+`crates/util/regex`, with a fuelled backtracking, priority-ordered spec covering what Base itself uses
+(all 26 of Base's regexes, measured):
 
-- literals, classes with UCP, greedy and lazy quantifiers, anchors (including `\z`);
-- groups and named captures, fixed-width lookbehind;
-- flags `imsxa`, `s"…"` replacement strings.
+- literals, `.`, classes with UCP, `\d \w \s` and their negations (UCP's `\w` is `L`, `N`, `Mn` and `Pc`),
+  `\x` and `\u` escapes as `ALT_BSUX` reads them;
+- greedy and lazy quantifiers, counted repeats (`{n}`, `{n,}`, `{n,m}`, `{,m}`);
+- anchors `^ $ \A \z \Z` and `\b \B`;
+- groups, named captures and fixed-width lookbehind;
+- the flags `imsx`, inline options (`(?s)`, `(?i:…)`), and `s"…"` replacement strings;
+- **the flag `a`**: the pattern and the subject are bytes, and `\d \w \s` and case-folding are ASCII.
+
+These rules must be in the spec. The first was a targeted case; the difftest found the other four
+(`regex/rules.out` pins down the first two of those):
+
+- A capture in a repeated group keeps its last value: `(?:(a)|b)+` on `"ab"` captures `"a"`. JavaScript
+  resets it.
+- A bounded repeat is copies of its item, and only an unbounded loop stops after an iteration that
+  matched nothing.
+- Under `x`, white space may sit between a quantifier and its `?` or `+`.
+- Quantified anchors are errors.
+- A counted quantifier with nothing before it is an error, not a literal `{`.
+
+Julia's `RegexMatch` wrapper is part of `match`'s meaning too. Its `SubString` widens a byte-mode match
+that ends inside a character and throws `StringIndexError` for one that starts inside a character
+(`base/regex.jl:441-449`).
 
 `Regex(p)` gives one of three results: compiled; a PCRE2 compile error with PCRE2's message and offset;
-or an unsupported construct. Running out of budget is "not supported", never an invented `false`. A
-PikeVM-style engine can come later behind the same contract (Barrière, Deng and Pit-Claudel prove one
-for JavaScript regexes, arXiv 2507.13091).
+or an unsupported construct. The review's random patterns reached only two messages ("missing closing
+parenthesis", "quantifier does not follow a repeatable item"). Their offsets weren't checked. Running out
+of budget is "not supported", never an invented `false`.
+
+Base's patterns took at most 1,404 steps on any subject tried (`report.seed9.txt`), so a budget of 10^6
+leaves ample room. A plain backtracker does refuse some patterns that PCRE2's optimizer answers: 10 of
+75,000 random-subset cases.
+
+A PikeVM-style engine can come later behind the same contract. Barrière, Deng and Pit-Claudel prove one
+for JavaScript regexes (arXiv 2507.13091), but PCRE's capture and empty-iteration rules differ from
+JavaScript's, so that proof is a template to redo, not a result to reuse.
 
 ## Alternatives
 
 - **Bind utf8proc or PCRE2 through Rattle FFI.** Every foreign contract becomes an axiom that can void
-  memory safety, and SPEC's wording reads as requiring the Rattle version to exist. An interim PCRE2
-  binding would be exact, match limit included. That is the strongest case for an exception, and it is
-  the maintainer's call.
-- **Rattle's `char` methods.** A different Unicode version, and no contracts beyond ASCII.
+  memory safety. SPEC's second sentence, "allowed only behind an interface that a Rattle version also
+  fills", is in the present tense: read literally, it forbids a binding until the Rattle version exists.
+  An interim PCRE2 binding would be exact, match limit included. That is the strongest case for an
+  exception, and it is the maintainer's call.
+- **Rattle's `char` methods.** A different Unicode version (17.0.0), and no contracts beyond ASCII.
 - **A two-stage trie, as utf8proc uses.** Smaller and faster, but it needs a proof that the trie equals
-  the ranges; binary search needs only a one-time sortedness fact.
+  the ranges; binary search needs only a one-time sortedness fact, or none if its contract is stated on
+  the search.
 - **A linear-time engine (RE2, derivatives).** Wrong on lookbehind, priorities and the match limit.
   RE# is leftmost-longest, which is the wrong semantics for Julia.
-- **Patch upstream Base's `alignment` to avoid regex.** A reasonable stopgap, but it forks Base.
+- **Align without regex in Verne's own prelude.** Until #101, Verne's prelude is its own: its
+  `alignment` can split at the first `.`, `e` or `E`, or at an `f` or `F` after a digit, without a regex
+  and without forking anything. This is cheaper than the next option, and it covers M10's and M11's
+  printing.
+- **Patch upstream Base's `alignment` to avoid regex.** A reasonable stopgap once Base loads, but it
+  forks Base.
 - **Write a `Dict` for Verne, or use an insertion-ordered map.** Simpler, and wrong: it prints a
   different order from Julia on ordinary programs.
+- **Match rc1's type hashes exactly** by carrying its system image's three build ids: possible, but it
+  pins Verne to one binary of Julia (above).
 
 ## Experiment
 
-Three pieces; each fits in one session.
+Run by the review, 2026-12-23 (files in `docs/frontier/reviews/09/`, how to rerun in its README):
 
-1. **The category table** (4,202 ranges): generate it, prove binary search equal to `in_ranges`, and time
-   the build. Measure the AnTT cost of a computed `sorted table = true` fact at 1,000 and 4,000 ranges.
-   *Supports* the representation if the fact checks in seconds and the lemma is generic. *Refutes* it if
-   the computed fact is too slow; then state the lookup contract on the search directly and only test
-   sortedness.
-2. **Regex coverage:** extract every regex literal from `base/` and the target stdlibs, classify the
-   constructs, and difftest a 200-line backtracking prototype against Julia on random patterns from that
-   grammar. Measure coverage, disagreements, and whether any needs more than 10^6 steps. *Supports* the
-   subset if it covers Base's patterns with no disagreement. *Refutes* it if Base needs backreferences or
-   variable-width lookbehind, or patterns hit the match limit in normal printing.
-3. **The ledger:** rerun #103's scan on 1.14 and classify the symbols. About a day of scripting and
-   review. *Supports* the ledger if most symbols fall into the four statuses without debate.
-
-A fourth check, cheap and decisive for `Char`: confirm that #744's planned `Value::Str(Vec<u8>)` and its
-`Char` accessor can represent `'\xff'` and `'\xc0\x80'` as distinct values that print as Julia prints them.
+1. **Regex coverage: run; supports the subset.**
+   - The patterns: every regex in `base/` and the in-tree stdlibs (`extract.jl`, 119 literals) plus
+     `triplet_regex`. Base: 26 of 26 in the subset; stdlibs: 93 of 94.
+   - The prototype, `proto.py`: 592 lines, a parser of about 340 and a matcher of about 130. The forecast
+     was 200 lines.
+   - The difftest, against rc1 on five seeds: 48,000 cases of the library's patterns on realistic and
+     random subjects, 230 targeted cases and 75,000 random-subset cases. Its first run found 163
+     disagreements on one seed. They came from four PCRE2 rules and from Julia's wrapper (all listed
+     above). After fixing those there were none; the 400 cases of LibGit2's pattern fall outside the
+     subset.
+   - Base never needed more than 1,404 steps, and no Base pattern hit the match limit. Nothing needs
+     backreferences or variable-width lookbehind.
+2. **The ledger: rescan run, classification sampled; partly supports the ledger.**
+   - The rescan gives 595 symbols from the parse and about 780 by #103's method.
+   - Of a seeded sample of 60 symbols (`ledger/sample.tsv`), 30 fit the four statuses without debate. 10
+     fit "replaced" only if it includes Verne's own runtime. 5 are plumbing whose caller would be
+     replaced whole. 14 need a decision: MPFR's global flags, backtraces, platform constants,
+     `jl_static_show`'s text.
+   - None takes "ported Julia". Hence the revised statuses above.
+3. **The cheap `Char` check: run; decisive for Julia's layout.** #744 plans no `Char` accessor, so the
+   check ran on the decoder that one would use. It found no difference from Julia in 34,893 strings, and
+   showed that `Decoded` is lossy.
+4. **The category table: not run.** The machine had four Bazel servers and a load average over 60. It
+   needs a scratch crate with one generated run table (4,202 starts and values), a generic lemma
+   (`sorted t → bsearch p t ≡ in_ranges p t`), the instance fact by computation at 1,000 and 4,000
+   runs, and timings of `antt check` and the crate's build. About half a day on a quiet machine, with
+   one or two build cycles.
+   - *Supports* the representation if the fact checks in seconds and the lemma is generic.
+   - *Refutes* it if the computed fact is too slow. Then state the lookup's contract on the search and
+     only test sortedness.
 
 ## Decide by
 
-- **`Char`: now, in #744.** Cost now: near zero. Cost later: a `Value` change under every printer and every
-  proof that matches on it.
-- **Hashing: before M9's `Dict`** (and M8's `Symbol` interning). Cost now: a few pure functions with specs.
-  Cost later: every conformance output involving dicts regenerated, and the store's identity model
-  changed.
-- **The Unicode crate: before M10's text work** (#42, #43). Cost later: three or four table migrations.
-- **The ledger: by M10,** before Base loading starts. **Regex:** on the Base-loading horizon (#101).
+- **`Char`: record it in #744 now; it binds when `Value` first gets a `Char`** (M8, #27, or a #744
+  follow-up for `'a'` literals and `s[i]`). Cost now: a sentence in an issue. Cost later: a `Value` change
+  under every printer and every proof that matches on it. #744's layer 3 needs only `utf8::decode`'s
+  widths, which already agree with Julia.
+- **Hashing: before M9's `Dict`.** Cost now: a few pure functions with specs, and a conformance rule for
+  type- and struct-keyed dicts. Cost later: every conformance output involving dicts regenerated, and the
+  store's identity model changed. M8's `Symbol` needs nothing more: `main` keeps the name's bytes, from
+  which Julia's symbol hash is computed.
+- **The Unicode crate: before #744's layer 3** makes `repr` and `show` depend on the lexer's `isprint`
+  table. Otherwise, agree that the lexer is its home until M10 (#42, #43). Cost later: three or four table
+  migrations.
+- **The ledger: when #101 starts**, not by M10. Its classification depends on which Base files #101
+  loads verbatim, and the scan takes minutes now that the scripts exist.
+- **Regex: on the Base-loading horizon (#101).** Also before M11's REPL, if that REPL prints arrays with
+  upstream Base's `print_matrix`; Verne's own prelude can align without one. The spec's subset is known
+  now and can be written at any time.
 
 ## Open questions
 
-- Is a PCRE2 binding acceptable as a *temporary* fallback?
-- Is user-program regex a goal, or only Base's internal uses?
+- Is a PCRE2 binding acceptable as a *temporary* fallback? Read literally, SPEC forbids one until a Rattle
+  version exists.
+- Is user-program regex a goal, or only Base's internal uses? The stdlibs need one construct more
+  (LibGit2's possessive and conditional), or none if LibGit2 is out of scope.
 - Should the Unicode generator read the UCD files, with Julia only as the test oracle? That is more
   independent, but Julia has its own width overrides.
-- Is a ledger worth maintaining before Base loading starts?
+- For dicts keyed by types or by default-hashed structs: any fixed order outside conformance, or rc1's
+  order through its image's build ids in RFC 08's profile?
+- *Answered by the review:* the ledger isn't worth maintaining before Base loading starts. Generate it
+  then.
 
 ## Related proposals
 
 - **RFC 02, the machine:** frames, roots, handlers and effects as data; its effect requests are this
-  RFC's "interface" status for OS-level symbols.
+  RFC's "interface" status for OS-level symbols. If RFC 02 is dropped, "interface" shrinks to what a batch
+  run can serve. That is inputs given up front (args, env, stdin, a fixed clock) and outputs collected at
+  the end (today's `cli::session`). Reads that depend on earlier writes, a prompt for instance, become
+  unsupported. The statuses survive, but fewer OS symbols can have this one.
 - **RFC 08, the fidelity charter:** a reference profile and four classes of observable; numerics are
   Julia's source over specified intrinsics, which is why Rattle's elementary functions are forbidden here.
+  The image-dependent hashes are properties of one Julia binary, not of Julia 1.14. They fit RFC 08's
+  classes as **Profile** if the profile pins the image's build ids for `Core`, `Base` and `Main`, and as
+  **Refused** otherwise, which is what this RFC proposes. RFC 08 lists "`hash` of floats" as Profile; it
+  should add the `hash` of types and of default-hashed structs to one class or the other.
+- **The index** (`docs/frontier/README.md`) needs three changes, not made here. Its RFC 09 row (`:84`)
+  and its order (`:106`, `:108`, `:109`) say "`Char` **now** (#744)", the Unicode crate before M9/M10
+  and the ledger before M11/M12. These become: `Char` recorded in #744 and binding at M8, the Unicode
+  crate before #744's layer 3, and the ledger when #101 starts. Its finding "Hashes and `objectid` decide
+  printed `Dict` order" (`:68`) should add that type and struct hashes depend on the Julia binary.
 
 ## Would become
 
-A `#744` amendment (`Char` layout) now; an M10 issue for the Unicode crate (with #42 and #43 under it);
-the ledger under T3 (#242); hashing under M9 (#28); a regex issue under the Base-loading horizon (#101);
-and a rule in `base`'s README ("never call Rattle's elementary functions for Julia semantics") under #793.
+- A `#744` amendment now: `Char`'s layout, and the Unicode crate or the lexer as `isprint`'s home.
+- An M10 issue for the Unicode crate, with #42 and #43 under it, or earlier, per the decision above.
+- Hashing under M9 (#28), with a conformance rule for image-dependent hashes.
+- The ledger as the first step of #101, with the review's scripts.
+- A regex issue under the Base-loading horizon (#101), with the subset and the five rules above.
+- A rule in `base`'s README under #793: "never call Rattle's elementary functions for Julia semantics".
+
+## Follow-up work
+
+This RFC is complete when the category-table spike has run and settled the table representation, the
+`Char` lemma is proved against `utf8`, one table migration out of the lexer is measured, and the regex
+subset's matcher is written as a spec and checked on PCRE2's rules.
+
+1. [ ] **Run the category-table spike.** A scratch crate, `docs/frontier/reviews/09/table/`, holds one
+   generated run table of Julia's general categories (4,202 starts and 4,202 values, each array under
+   `MAX_PROVED_ELEMENTS`) and a lookup by binary search. Prove one generic lemma, that binary search over
+   any sorted table equals its linear spec (written above as `sorted t → bsearch p t ≡ in_ranges p t`),
+   and the instance fact `sorted t` by computation, at 1,000 runs and at 4,000. Time `antt check` and the
+   crate's build for each size.
+   - Starts from: nothing on the branch. Scoped in Experiment step 4.
+   - Forecast: "about half a day on a quiet machine, with one or two build cycles" (Experiment step 4).
+   - **Done when:** the crate builds proved, a planted unsorted entry and a planted off-by-one in the
+     search are each refused, and Experiment step 4 states both timings and whether they support the
+     representation (the fact checks in seconds and the lemma is generic) or refute it (then the
+     lookup's contract is stated on the search and sortedness is only tested).
+2. [ ] **Test the table against rc1 on every code point.** Compare item 1's lookup with rc1's
+   `Base.Unicode.category_code` on all 1,114,112 code points, the RFC's exhaustive oracle test.
+   Invalid characters wait for `Char`. **[inferred]** The lookups can come from a small unproved binary
+   in the scratch crate, diffed against a Julia script, since the expected values are too many for a
+   static.
+   - Starts from: item 1.
+   - Forecast: none in the RFC. **[inferred]** One build and under an hour.
+   - **Done when:** every code point agrees with rc1, a planted wrong value in one run is caught, and the
+     script is in `docs/frontier/reviews/09/table/` with how to rerun it.
+3. [ ] **Prove the `Char` lemma.** Transcribe Julia's `iterate(::String)` and `iterate_continued`
+   (`base/strings/string.jl:490-520` at `v1.14.0-rc1`) into AnTT over a list of bytes, giving the next
+   index and the `Char`'s `UInt32`. Prove that its step is `(decode c rest).width`
+   (`crates/util/utf8/specs/Lib.antt`) and that its `UInt32` is the first `width` bytes, left-aligned in
+   32 bits. This is "the one lemma to prove against `utf8`" (Text, above); `utf8`'s README states it with
+   no proof. **[inferred]** It goes in a scratch crate, `docs/frontier/reviews/09/char/`, that depends on
+   `//crates/util/utf8`.
+   - Starts from: nothing on the branch. `reviews/09/char/check.py` is the tested version (34,893
+     strings).
+   - Forecast: none in the RFC. **[inferred]** 100–250 lines of AnTT and two or three check cycles: a case
+     split on the lead byte's five classes and up to three continuation bytes.
+   - **Done when:** the scratch crate builds proved, a planted wrong continuation mask and a planted wrong
+     shift in the transcription are each refused, and the Text section says the lemma is proved and
+     where.
+4. [ ] **Measure one table migration: `isprint` out of the lexer.** **[inferred]** Make
+   `crates/util/unicode` with `is_print` by item 1's binary search, proved against a linear `in_ranges`
+   the crate owns (a util crate can't depend on `lexer`). `syntax` takes `is_print` from it
+   (`syntax/src/messages.rt:75-82`, `syntax/specs/Validate.antt:144-145`), the generator stops writing
+   the `PRINT` table into the lexer, and the lexer keeps its other tables. Run it only if item 1 supports
+   the representation.
+   - Starts from: item 1's crate.
+   - Forecast: the RFC gives the late cost as "three or four table migrations", with no size for one.
+     **[inferred]** Two to four build cycles; the lexer and `syntax` sit under most crates, so each build
+     rechecks their dependants.
+   - **Done when:** `bazel build //crates/util/unicode //crates/verne/lexer //crates/verne/syntax` proves,
+     their tests pass, `tools/python/crate_docs.py` and `tools/python/group_check.py` pass, and Decide by
+     states the lines changed, the proofs edited and the build-time change, with the choice of
+     `isprint`'s home made.
+5. [ ] **Write the regex subset's matcher as a spec.** **[inferred]** A fuelled, priority-ordered
+   backtracking matcher in AnTT over a pattern tree (no parser), for the subset under Regex above,
+   including the flag `a`'s byte mode and the five PCRE2 rules. Check it by `refl` in the kernel on the
+   witnesses in `reviews/09/regex/rules.out` and on a few of Base's patterns from `patterns.tsv`, as RFC
+   11's demonstrator computes by `refl`. It goes in `docs/frontier/reviews/09/regex/spec/`.
+   - Starts from: nothing on the branch. `reviews/09/regex/proto.py` (matcher about 130 lines, parser
+     about 340) is the tested version.
+   - Forecast: none for the spec. The draft forecast 200 lines for the prototype, which took 592.
+     **[inferred]** 200–400 lines of AnTT and two or three check cycles.
+   - **Done when:** it checks, each of the five rules has a witness computed by `refl` that gives rc1's
+     answer, a planted JavaScript-style capture reset is refused by rule 1's witness, and the Regex
+     section states the spec's size against the prototype's.
+
+**Depends on:** nothing. #744 needn't land first: item 4 is meant to come before #744's layer 3.
+
+**Touches:** new scratch crates `docs/frontier/reviews/09/table/` and `docs/frontier/reviews/09/char/`,
+and `docs/frontier/reviews/09/regex/spec/` (items 1–3, 5). Item 4: new crate `crates/util/unicode`
+(`BUILD.bazel`, `README.md`, `src/lib.rt`, `specs/Lib.antt`, `proofs/`), `crates/util/README.md`,
+`crates/README.md`; `lexer/src/unicode.rt`, `lexer/specs/Unicode.antt`, `lexer/proofs/UnicodeTables.antt`;
+`syntax/src/messages.rt`, `syntax/specs/Validate.antt`, `syntax/BUILD.bazel`;
+`tools/julia/unicode_tables.jl`. This RFC.
+
+## Review: claims checked
+
+Against `7f00e9a` and Julia 1.14.0-rc1 (`~/.juliaup/bin/julia +1.14.0-rc1`, source at tag
+`v1.14.0-rc1`), 2026-12-23. "Main" is `origin/main` at `775fd7e`. Files named `probes/…`, `char/…`,
+`ledger/…` and `regex/…` are under `docs/frontier/reviews/09/`.
+
+| # | Claim (draft) | Verdict | Evidence |
+|---|---|---|---|
+| 1 | `"a\xff\xc0\x80b"` is four characters, `ncodeunits` 5, invalid | confirmed | `probes/char.out`. |
+| 2 | `reinterpret(UInt32, "a\xff"[2]) == 0xff000000` | confirmed | `probes/char.out`. |
+| 3 | `Decoded {width, valid, point}` at `crates/util/utf8/src/lib.rt:12` | confirmed | Same line; unchanged on main. |
+| 4 | A `point` can't represent `'\xff'` and `'\xc0\x80'` as distinct invalid characters | partly | Those two differ by width (1 and 2). But `Decoded` as a whole conflates `'\xc0\x80'` with `'\xe0\x80'`, and 144 values each stand for more than one character (`char/check.out`). |
+| 5 | `uppercase("straße") == "STRAẞE"` | confirmed | `probes/char.out`. |
+| 6 | Rattle's `char` methods have their own Unicode version and "promise only to return" beyond ASCII | confirmed | Unicode 17.0.0 (`library/core/src/third_party/unicode/tables.rt:3`); contracts `self < 0x80 → …` (`library/core/src/char/unicode.rt`); `library/std/README.md:34`. |
+| 7 | `Dict(:zeta…)` prints `alpha, beta, zeta, gamma`, the same in every process | confirmed | `probes/hash.{1,2,3}.out`. Also the same under two other builds, as are dicts keyed by strings, floats and `Char`s (`probes/typehash.out`). |
+| 8 | `hash(x::Symbol) = objectid(x)`, `base/hashing.jl:296` | confirmed | Same line. |
+| 9 | A symbol's id is MurmurHash3 of its name, mixed, `src/symbol.c:23-28` | confirmed | `hash_symbol` at `:23-28`, `memhash(str, len) ^ …`, then `inthash`. |
+| 10 | `objectid`: strings `memhash_seed` `:554`, `DataType` `~dtv->name->hash` `:563`, mutable objects their address `:573` (`src/builtins.c`) | confirmed | Same lines. But `Dict` hashes a type by `hash(T::Type, h) = hash(_jl_type_hash(T), h)` (`base/hashing.jl:45`, `src/jltypes.c:2057`, `:2084`), not `objectid`. |
+| 11 | Whether type-name hashes are reproducible across processes and module layouts is unchecked; if not, type-keyed iteration must be unsupported | partly | Now checked. Stable across processes for types in `Core`, `Base` and `Main`. New in each process for types in a user module. Different between the rc1 binary and a (patched) source build of the same tag for any type declared in Julia code (`Float64`, `Char`, `Dict`, a `Main` struct), since the module's build id is random at image build (`src/datatype.c:85`, `src/module.c:602`). Struct instances under the default `hash` inherit this (`base/hashing.jl:46`, `src/builtins.c:575`). `probes/hash.*.out`, `typehash.out`, `structhash.out`. |
+| 12 | `Dict` places a key at `(hash(key) % Int) & (sz-1)`, `base/dict.jl:128-133` | confirmed | `:128-134`, plus one (1-based). |
+| 13 | `alignment` for `Real`, `Complex`, `Rational` calls `match`, `base/show.jl:3213-3229` | confirmed | Same lines. Reached only from `text/plain` display of arrays and matrices (`probes/alignment.out`). |
+| 14 | Base compiles with `UTF \| MATCH_INVALID_UTF \| ALT_BSUX \| UCP`, `base/regex.jl:7` | confirmed | Same line; the flag `a` drops `UTF`, `UCP` and `MATCH_INVALID_UTF` (same file, `Regex(pattern, flags)`). |
+| 15 | The match limit raises `ErrorException("PCRE.exec error: match limit exceeded")` | confirmed | Exact text in `probes/pcre.out`; PCRE2 10.50, match limit 10,000,000; `"a"^20*"b"` gives `false`. |
+| 16 | About 25 literal patterns in Base, no backreferences seen | confirmed | 25 literals plus one built at run time; no backreferences, lookahead or variable-width lookbehind (`regex/extract.out`, `regex/report.seed9.txt`). The subset as drafted missed the flag `a` as a byte mode, `\b`, counted repeats and `\x` escapes. |
+| 17 | Julia 1.14.0-rc1 ships utf8proc 2.12.0, Unicode 18.0.0 | confirmed | `deps/utf8proc.version`; `utf8proc_version()` and `utf8proc_unicode_version()` give `2.12.0` and `18.0.0` (`probes/sz.out`). |
+| 18 | utf8proc 2.12.0 changed grapheme rule GB9c | not checked | utf8proc's `NEWS.md` isn't in this checkout. |
+| 19 | `lexer/src/unicode.rt` is 766 lines from `unicode_tables.jl`, scanned by `in_ranges` (`lexer/specs/Unicode.antt:15`) | confirmed | Same. The tables include `isprint`, "which `repr` uses" (`:60`). |
+| 20 | `normalize/src/tables.rt` is 1,024 lines; `nfc_tables.jl:75` refuses arrays over 10,000 "since `types` holds arrays of up to 10000" | confirmed | The limit is Rattle's `MAX_PROVED_ELEMENTS` (`compiler/limits/src/lib.rt:200`), per array (`compiler/proving/prover/src/constants/scalars.rt:381`): not AnTT's, not the generator's, not per file. |
+| 21 | 4,202 category ranges, 958 width ranges, about 1,500 for each case map, 2,692 for case folding, 17,154 for NFKD | confirmed | `probes/sz.out`: 4,202, 958, 1,526, 1,508, 1,480, 2,692 and 17,154. The case counts are changed code points, not runs. |
+| 22 | #103 counted about 728 symbols: 332 `jl_*`, 132 MPFR, 72 GMP, 65 libuv, 42 libc, 22 `ios_*`, 18 PCRE2, 14 utf8proc; nothing calls libm | partly | The breakdown leaves out 30 Windows- or macOS-only and 1 LLVM, which make up the 728. "Nothing calls libm" is in #103. On 1.14: 595 symbols from the parse, about 780 by #103's method (`ledger/`). |
+| 23 | Rattle's `elementary/` has `exp.rt`, `log.rt`, `power.rt`; ports of CORE-MATH, LLVM libc, ARM optimized routines under `library/third_party/` | confirmed | Listed in both folders. |
+| 24 | Julia's float functions are its own Julia code | confirmed | `base/special/`; #103's scan finds no libm. The exception is `@fastmath`'s `llvm.powi` (`base/fastmath.jl:304-306`). |
+| 25 | `rattle/docs/THREAT_MODEL.md:45` on foreign axioms | confirmed | Verbatim. |
+| 26 | `docs/SPEC.md:14-15` (prints what Julia prints) and `:16-18` (portability) | confirmed | Verbatim. "Also fills" is present tense. |
+| 27 | #744 plans `Value::Str(Vec<u8>)` and is open | confirmed | `gh issue view 744`. Main has no `Str` and no `Char`; no open pull request adds them. |
+| 28 | #744 plans a `Char` accessor (the Experiment's fourth check) | wrong | #744 has bytes, `length`, `ncodeunits`, `repr` and `show`, and no `Char`. `Char` is M8's (#27). |
+| 29 | A wrong `Char` means every printer and proof matching on `Value` must change later | confirmed | `Value`'s `Model`, `Clone`, `same` (Julia's `===`), type name and `Show` each match every constructor (`base/src/values.rt`). Each constructor added since `7f00e9a` (`Symbol`, `Ref`) got an arm in all of them (main, `:72-73`, `:266-267`, `:314-315`, `:376-380`). |
+| 30 | Verne uses no Rattle elementary functions (brief's question) | confirmed | No match for `elementary`, `.powf(`, `.exp(`, `.ln(` or `.sin(` in `crates/`, at `7f00e9a` or on main. |
+| 31 | A computed sortedness fact needs a spike; binary search needs only that fact | not checked | No build was possible. No Verne crate proves a sortedness fact today, so there is no precedent to measure. |
+| 32 | Barrière, Deng and Pit-Claudel prove a PikeVM for JavaScript regexes (arXiv 2507.13091) | not checked | Not reopened. JavaScript's semantics differs from PCRE's here: `(?:(a)|b)+` on `"ab"` captures `"a"` in rc1, where JavaScript gives `undefined`. |
