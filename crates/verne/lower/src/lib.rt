@@ -286,6 +286,10 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                     }
                     let p = dsg(n, l);
                     let value = dsg(n, v);
+                    // `a.x = v` (#740): `setproperty!(a, :x, v)`.
+                    if is_getter(&p) {
+                        return setter(p, value);
+                    }
                     if pat(&p) {
                         return Core::Destructure(Box::new((p, value)), sp);
                     }
@@ -297,6 +301,53 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
         }
     }
     generic_from(n, Core::Head(hd), rest)
+}
+
+/// Whether a desugared tree is `getproperty(a, :x)`, as `a.x` desugars (`ds.is_getter`, #740).
+fn is_getter(c: &Core) -> bool
+    ensures { result ≡ ds.is_getter c.now }
+{
+    if let Core::App(p) = c {
+        if let (Core::App(q), Core::Quoted(_)) = (&p.0, &p.1) {
+            if let Core::App(r) = &q.0 {
+                if let (Core::Head(h), Core::Ref(g)) = (&r.0, &r.1) {
+                    return same_head(*h, Head::Call) & same(g, b"getproperty");
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `getproperty(a, :x)`'s parts and a value, as `setproperty!(a, :x, v)` (`ds.setter`, #740).
+fn setter(c: Core, v: Core) -> Core
+    ensures { result ≡ ds.setter c v }
+{
+    match c {
+        Core::App(p) => {
+            let (f, q) = *p;
+            match (f, q) {
+                (Core::App(p2), Core::Quoted(x)) => {
+                    let (f2, a) = *p2;
+                    match f2 {
+                        Core::App(p3) => {
+                            let (h, g) = *p3;
+                            match (h, g) {
+                                (Core::Head(_), Core::Ref(_)) => {
+                                    let call = app(Core::Head(Head::Call), Core::Ref(b"setproperty!".to_vec()));
+                                    app(app(app(call, a), Core::Quoted(x)), v)
+                                }
+                                _ => Core::Bad,
+                            }
+                        }
+                        _ => Core::Bad,
+                    }
+                }
+                _ => Core::Bad,
+            }
+        }
+        _ => Core::Bad,
+    }
 }
 
 /// Whether a desugared tree is a destructuring's pattern: a name, or a `tuple` head over patterns
