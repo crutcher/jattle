@@ -1,0 +1,147 @@
+-- Vectors (#838): sequences of a fixed size, the size in the type. `Vect n A` holds exactly `n`
+-- elements (`⊤`, then `A × Vect n A`, by recursion on `n`), indexed by `Fin n` (the numbers below
+-- `n`, likewise). Because every index is in range, each one is a lens (`vix`), not just an optional
+-- part: a vector is `Indexed` (`vect-indexed`) with every part always there. Its list (`vto`) has
+-- length `n`, a list of length `n` is a vector again (`vfrom`, `vto-vfrom`), and setting an index is
+-- the list's native `set` at that position (`vto-vset`). A list `Indexed` by position whose length
+-- never changes, as reval's locals are (RevalLen), is a vector in all but its type.
+from RattleGenerated.Prelude use ◌⊎◌, inl, inr, ⊤
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Option use Option, none, some, get_or, none-ne-some
+from std.List use List, [], ◌∷◌, map
+from native.List use length, get_elem?, set
+from Rattle.facts.specs.Lemmas.Lens use Lens, lens-affine
+from Rattle.facts.specs.Lemmas.Map use Indexed
+from Rattle.facts.specs.Lemmas.Zoo use Functor
+
+abbrev pub Fin : ℕ → Type 0
+Fin zero = ⊥
+Fin (suc n) = ⊤ ⊎ Fin n
+
+abbrev pub Vect : ℕ → Type 0 → Type 0
+Vect zero A = ⊤
+Vect (suc n) A = A × Vect n A
+
+-- The number an index stands for.
+abbrev pub fin_to : (n : ℕ) → Fin n → ℕ
+fin_to zero i = absurd i
+fin_to (suc n) (inl u) = zero
+fin_to (suc n) (inr i) = suc (fin_to n i)
+
+-- ---- Each index a lens
+
+abbrev pub vget : {A : Type 0} (n : ℕ) → Fin n → Vect n A → A
+vget zero i v = absurd i
+vget (suc n) (inl u) v = v.0
+vget (suc n) (inr i) v = vget n i v.1
+
+abbrev pub vset : {A : Type 0} (n : ℕ) → Fin n → A → Vect n A → Vect n A
+vset zero i a v = absurd i
+vset (suc n) (inl u) a v = (a, v.1)
+vset (suc n) (inr i) a v = (v.0, vset n i a v.1)
+
+pub vget-vset : {A : Type 0} (n : ℕ) (i : Fin n) (a : A) (v : Vect n A) → vget n i (vset n i a v) ≡ a
+vget-vset zero i a v = absurd i
+vget-vset (suc n) (inl u) a v = refl
+vget-vset (suc n) (inr i) a v = vget-vset n i a v.1
+
+pub vset-vget : {A : Type 0} (n : ℕ) (i : Fin n) (v : Vect n A) → vset n i (vget n i v) v ≡ v
+vset-vget zero i v = absurd i
+vset-vget (suc n) (inl u) v = refl
+vset-vget (suc n) (inr i) v = ap (λ r. (v.0, r)) (vset-vget n i v.1)
+
+pub vset-vset : {A : Type 0} (n : ℕ) (i : Fin n) (a b : A) (v : Vect n A) → vset n i b (vset n i a v) ≡ vset n i b v
+vset-vset zero i a b v = absurd i
+vset-vset (suc n) (inl u) a b v = refl
+vset-vset (suc n) (inr i) a b v = ap (λ r. (v.0, r)) (vset-vset n i a b v.1)
+
+abbrev pub vix : {A : Type 0} (n : ℕ) → Fin n → Lens (Vect n A) A
+vix n i = record {
+  get = λ v. vget n i v;
+  set = λ a v. vset n i a v;
+  get-set = λ a v. vget-vset n i a v;
+  set-get = λ v. vset-vget n i v;
+  set-set = λ a b v. vset-vset n i a b v;
+}
+
+-- Setting one index leaves every other.
+pub vget-other : {A : Type 0} (n : ℕ) (i j : Fin n) (a : A) (v : Vect n A) → ¬ (i ≡ j) → vget n j (vset n i a v) ≡ vget n j v
+vget-other zero i j a v ne = absurd i
+vget-other (suc n) (inl u) (inl w) a v ne = absurd (ne refl)
+vget-other (suc n) (inl u) (inr j) a v ne = refl
+vget-other (suc n) (inr i) (inl w) a v ne = refl
+vget-other (suc n) (inr i) (inr j) a v ne = vget-other n i j a v.1 (λ p. ne (ap (λ x. inr x) p))
+
+-- A vector is `Indexed` by `Fin n`, with every part always there.
+pub vect-indexed : {A : Type 0} (n : ℕ) → Indexed (Fin n) A (Vect n A)
+vect-indexed n = record {
+  ix = λ i. lens-affine (vix n i);
+  ix-other = λ i j a v ne. ap some (vget-other n i j a v ne);
+}
+
+-- ---- Its list
+
+abbrev pub vto : {A : Type 0} (n : ℕ) → Vect n A → List A
+vto zero v = []
+vto (suc n) v = v.0 ∷ vto n v.1
+
+pub vto-length : {A : Type 0} (n : ℕ) (v : Vect n A) → length (vto n v) ≡ n
+vto-length zero v = refl
+vto-length (suc n) v = ap (λ k. suc k) (vto-length n v.1)
+
+abbrev pub opt_cons : {A B : Type 0} → A → Option B → Option (A × B)
+opt_cons x none = none
+opt_cons x (some b) = some (x, b)
+
+-- A list as a vector of size `n`, if it has length `n`.
+abbrev pub vfrom : {A : Type 0} (n : ℕ) → List A → Option (Vect n A)
+vfrom zero [] = some tt
+vfrom zero (x ∷ xs) = none
+vfrom (suc n) [] = none
+vfrom (suc n) (x ∷ xs) = opt_cons x (vfrom n xs)
+
+pub vfrom-vto : {A : Type 0} (n : ℕ) (v : Vect n A) → vfrom n (vto n v) ≡ some v
+vfrom-vto zero v = refl
+vfrom-vto (suc n) v = ap (λ o. opt_cons v.0 o) (vfrom-vto n v.1)
+
+pub vto-vfrom : {A : Type 0} (n : ℕ) (xs : List A) (v : Vect n A) → vfrom n xs ≡ some v → vto n v ≡ xs
+vto-vfrom zero [] v h = refl
+vto-vfrom zero (x ∷ xs) v h = absurd (none-ne-some _ h)
+vto-vfrom (suc n) [] v h = absurd (none-ne-some _ h)
+vto-vfrom (suc n) (x ∷ xs) v h = elim (vfrom n xs) as (λ o. vfrom n xs ≡ o → opt_cons x o ≡ some v → vto (suc n) v ≡ x ∷ xs) [
+  | none ↦ λ e h2. absurd (none-ne-some _ h2)
+  | some w ↦ λ e h2. ap (λ u. vto (suc n) u) (sym (ap (λ o. get_or o (x, w)) h2)) ∙ ap (λ r. x ∷ r) (vto-vfrom n xs w e)
+] refl h
+
+-- A vector's index is the list's, always in range.
+pub vto-vset : {A : Type 0} (n : ℕ) (i : Fin n) (a : A) (v : Vect n A) → vto n (vset n i a v) ≡ set (vto n v) (fin_to n i) a
+vto-vset zero i a v = absurd i
+vto-vset (suc n) (inl u) a v = refl
+vto-vset (suc n) (inr i) a v = ap (λ r. v.0 ∷ r) (vto-vset n i a v.1)
+
+pub vto-vget : {A : Type 0} (n : ℕ) (i : Fin n) (v : Vect n A) → get_elem? (vto n v) (fin_to n i) ≡ some (vget n i v)
+vto-vget zero i v = absurd i
+vto-vget (suc n) (inl u) v = refl
+vto-vget (suc n) (inr i) v = vto-vget n i v.1
+
+-- ---- A functor for each size
+
+abbrev pub vmap : {A B : Type 0} (n : ℕ) → (A → B) → Vect n A → Vect n B
+vmap zero f v = tt
+vmap (suc n) f v = (f v.0, vmap n f v.1)
+
+pub vmap-id : {A : Type 0} (n : ℕ) (v : Vect n A) → vmap n (λ a. a) v ≡ v
+vmap-id zero v = refl
+vmap-id (suc n) v = ap (λ r. (v.0, r)) (vmap-id n v.1)
+
+pub vmap-comp : {A B C : Type 0} (n : ℕ) (f : A → B) (g : B → C) (v : Vect n A) → vmap n (λ a. g (f a)) v ≡ vmap n g (vmap n f v)
+vmap-comp zero f g v = refl
+vmap-comp (suc n) f g v = ap (λ r. (g (f v.0), r)) (vmap-comp n f g v.1)
+
+pub vect-functor : (n : ℕ) → Functor (λ A. Vect n A)
+vect-functor n = record { fmap = λ f v. vmap n f v; fmap-id = λ v. vmap-id n v; fmap-comp = λ f g v. vmap-comp n f g v }
+
+pub vto-vmap : {A B : Type 0} (n : ℕ) (f : A → B) (v : Vect n A) → vto n (vmap n f v) ≡ map f (vto n v)
+vto-vmap zero f v = refl
+vto-vmap (suc n) f v = ap (λ r. f v.0 ∷ r) (vto-vmap n f v.1)
