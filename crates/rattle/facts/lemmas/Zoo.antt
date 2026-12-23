@@ -1,0 +1,220 @@
+-- #838's side-spike: Haskell's functional-programming zoo as AnTT type classes. Lawful records
+-- (operations and laws side by side, as std's `Group`), `instance` definitions found by instance
+-- search (§4.11a), and combinators generic over any instance.
+from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Option use Option, none, some
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, ret, bind_step, right-id-step, assoc-step, each
+from Rattle.facts.specs.Lemmas.State use bind as st_bind
+from Prim.Native.Nat use ℕ
+
+-- ---- Classes
+
+-- A lawful monad: `pure` and `bind`, and the three laws, as paths between computations.
+pub record Monad (M : Type 0 → Type 0) : Type 1 where
+  pub pure : {A : Type 0} → A → M A
+  pub bind : {A B : Type 0} → M A → (A → M B) → M B
+  pub left-id : {A B : Type 0} (a : A) (k : A → M B) → bind (pure a) k ≡ k a
+  pub right-id : {A : Type 0} (m : M A) → bind m (λ a. pure a) ≡ m
+  pub assoc : {A B C : Type 0} (m : M A) (k : A → M B) (h : B → M C) → bind (bind m k) h ≡ bind m (λ a. bind (k a) h)
+
+-- ---- Instances
+
+-- `Option`: `Maybe`, a stop with nothing to say.
+abbrev pub opt_bind : {A B : Type 0} → Option A → (A → Option B) → Option B
+opt_bind none k = none
+opt_bind (some a) k = k a
+
+pub opt-right-id : {A : Type 0} (m : Option A) → opt_bind m (λ a. some a) ≡ m
+opt-right-id none = refl
+opt-right-id (some a) = refl
+
+pub opt-assoc : {A B C : Type 0} (m : Option A) (k : A → Option B) (h : B → Option C)
+    → opt_bind (opt_bind m k) h ≡ opt_bind m (λ a. opt_bind (k a) h)
+opt-assoc none k h = refl
+opt-assoc (some a) k h = refl
+
+instance pub option-monad : Monad Option
+option-monad = record {
+  pure = λ a. some a;
+  bind = λ m k. opt_bind m k;
+  left-id = λ a k. refl;
+  right-id = λ m. opt-right-id m;
+  assoc = λ m k h. opt-assoc m k h;
+}
+
+-- `Except E`: the library's `Step E`, a stop that carries an `E`.
+abbrev pub ex_bind : {E A B : Type 0} → Step E A → (A → Step E B) → Step E B
+ex_bind (done a) k = k a
+ex_bind (stop e) k = stop e
+
+pub ex-right-id : {E A : Type 0} (m : Step E A) → ex_bind m (λ a. done a) ≡ m
+ex-right-id (done a) = refl
+ex-right-id (stop e) = refl
+
+pub ex-assoc : {E A B C : Type 0} (m : Step E A) (k : A → Step E B) (h : B → Step E C)
+    → ex_bind (ex_bind m k) h ≡ ex_bind m (λ a. ex_bind (k a) h)
+ex-assoc (done a) k h = refl
+ex-assoc (stop e) k h = refl
+
+instance pub except-monad : {E : Type 0} → Monad (Step E)
+except-monad = record {
+  pure = λ a. done a;
+  bind = λ m k. ex_bind m k;
+  left-id = λ a k. refl;
+  right-id = λ m. ex-right-id m;
+  assoc = λ m k h. ex-assoc m k h;
+}
+
+-- `StateT S (Except E)`: the library's `St S E`, its laws pointwise there, as paths of functions here.
+instance pub state-monad : {S E : Type 0} → Monad (St S E)
+state-monad = record {
+  pure = λ a. ret a;
+  bind = λ m k. st_bind m k;
+  left-id = λ a k. refl;
+  right-id = λ m. fun_ext (λ s. right-id-step (m s).0 (m s).1);
+  assoc = λ m k h. fun_ext (λ s. assoc-step (m s).0 (m s).1 k h);
+}
+
+-- ---- Combinators over any monad
+
+-- `liftM`: `fmap` from `bind` and `pure`.
+abbrev pub fmapM : {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → {A B : Type 0} → (A → B) → M A → M B
+fmapM ⦃m⦄ f x = m.bind x (λ a. m.pure (f a))
+
+-- `mapM` (`traverse` for lists).
+abbrev pub mapM : {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → {A B : Type 0} → (A → M B) → List A → M (List B)
+mapM ⦃m⦄ f [] = m.pure []
+mapM ⦃m⦄ f (x ∷ xs) = m.bind (f x) (λ b. m.bind (mapM ⦃m = m⦄ f xs) (λ bs. m.pure (b ∷ bs)))
+
+abbrev pub join : {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → {A : Type 0} → M (M A) → M A
+join ⦃m⦄ mm = m.bind mm (λ x. x)
+
+-- Functor laws, for free from the monad's.
+pub fmapM-id : {M : Type 0 → Type 0} ⦃m : Monad M⦄ {A : Type 0} (x : M A) → fmapM ⦃m = m⦄ (λ a. a) x ≡ x
+fmapM-id ⦃m⦄ x = m.right-id x
+
+-- ---- Instance search at work
+
+-- The monad named, its instance found: AnTT doesn't solve `M B ≟ Option ℕ` for `M` (that needs a type
+-- constructor's generativity, which Haskell's unifier assumes), so `M` is given; `⦃m⦄` is then searched.
+pub opt-mapM : mapM {M = Option} (λ (n : ℕ). some n) (1 ∷ 2 ∷ []) ≡ some (1 ∷ 2 ∷ [])
+unfolding option-monad
+opt-mapM = refl
+
+pub ex-mapM : mapM {M = Step ℕ} {B = ℕ} (λ (n : ℕ). stop 7) (1 ∷ []) ≡ stop 7
+unfolding except-monad
+ex-mapM = refl
+
+-- State: the instance with implicit parameters, found at `St S E`.
+pub st-mapM : {S : Type 0} (s : S) → mapM {M = St S ℕ} (λ (n : ℕ). ret n) (1 ∷ 2 ∷ []) s ≡ (done (1 ∷ 2 ∷ []), s)
+unfolding state-monad
+st-mapM s = refl
+
+-- The library's `each` is the generic `mapM` at the State instance.
+pub each-is-mapM : {S E A B : Type 0} (f : A → St S E B) (xs : List A) (s : S) → each f xs s ≡ mapM {M = St S E} f xs s
+unfolding state-monad
+each-is-mapM f [] s = refl
+each-is-mapM {S = S} {E = E} {B = B} f (x ∷ xs) s =
+  ap (λ (g : S → Step E (List B) × S). bind_step (f x s) (λ b. st_bind g (λ bs. ret (b ∷ bs))))
+    (fun_ext (λ u. each-is-mapM f xs u))
+
+-- ---- A hierarchy: every monad is a functor
+
+pub record Functor (F : Type 0 → Type 0) : Type 1 where
+  pub fmap : {A B : Type 0} → (A → B) → F A → F B
+  pub fmap-id : {A : Type 0} (x : F A) → fmap (λ a. a) x ≡ x
+
+-- An instance with an instance premise: a functor from any monad.
+instance pub monad-functor : {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → Functor M
+monad-functor ⦃m⦄ = record {
+  fmap = λ f x. m.bind x (λ a. m.pure (f a));
+  fmap-id = λ x. m.right-id x;
+}
+
+-- The method, with the look-up: Haskell's class methods are these.
+abbrev pub fmap : {F : Type 0 → Type 0} → ⦃f : Functor F⦄ → {A B : Type 0} → (A → B) → F A → F B
+fmap ⦃f⦄ g x = f.fmap g x
+
+-- `fmap` at `Option`, through two look-ups: `Functor Option` from `Monad Option`.
+pub opt-fmap : (x : Option ℕ) → fmap {F = Option} (λ a. a) x ≡ x
+unfolding monad-functor option-monad
+opt-fmap x = opt-right-id x
+
+-- ---- Monoids, and Writer
+
+pub record Monoid (W : Type 0) : Type 0 where
+  pub mempty : W
+  pub mappend : W → W → W
+  pub idl : (w : W) → mappend mempty w ≡ w
+  pub idr : (w : W) → mappend w mempty ≡ w
+  pub massoc : (a b c : W) → mappend (mappend a b) c ≡ mappend a (mappend b c)
+
+-- `Writer W`: a result and what it wrote, the writes appended in order.
+abbrev pub Writer : Type 0 → Type 0 → Type 0
+Writer W A = A × W
+
+instance pub writer-monad : {W : Type 0} → ⦃w : Monoid W⦄ → Monad (Writer W)
+writer-monad ⦃w⦄ = record {
+  pure = λ a. (a, w.mempty);
+  bind = λ m k. ((k m.0).0, w.mappend m.1 (k m.0).1);
+  left-id = λ a k. ap (λ x. ((k a).0, x)) (w.idl (k a).1);
+  right-id = λ m. ap (λ x. (m.0, x)) (w.idr m.1);
+  assoc = λ m k h. ap (λ x. ((h (k m.0).0).0, x)) (w.massoc m.1 (k m.0).1 (h (k m.0).0).1);
+}
+
+-- `tell`: write `x`.
+abbrev pub tell : {W : Type 0} → W → Writer W (Unit {0})
+tell x = (tt, x)
+
+-- ---- Reader
+
+abbrev pub Reader : Type 0 → Type 0 → Type 0
+Reader R A = R → A
+
+instance pub reader-monad : {R : Type 0} → Monad (Reader R)
+reader-monad = record {
+  pure = λ a r. a;
+  bind = λ m k r. k (m r) r;
+  left-id = λ a k. refl;
+  right-id = λ m. refl;
+  assoc = λ m k h. refl;
+}
+
+-- ---- A transformer: `StateT S M`, a monad from any monad `M`
+
+-- A newtype: as an `abbrev` that computes on `M`, instance search couldn't see `StateT S M` in a goal.
+pub record StateT (S : Type 0) (M : Type 0 → Type 0) (A : Type 0) : Type 0 where
+  pub run : S → M (A × S)
+
+instance pub statet-monad : {S : Type 0} {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → Monad (StateT S M)
+statet-monad ⦃m⦄ = record {
+  pure = λ a. record { run = λ s. m.pure (a, s) };
+  bind = λ x k. record { run = λ s. m.bind (StateT.run x s) (λ p. StateT.run (k p.0) p.1) };
+  left-id = λ a k. ap (λ g. record { run = g }) (fun_ext (λ s. m.left-id (a, s) (λ p. StateT.run (k p.0) p.1)));
+  right-id = λ x. ap (λ g. record { run = g }) (fun_ext (λ s. m.right-id (StateT.run x s)));
+  assoc = λ x k h. ap (λ g. record { run = g })
+    (fun_ext (λ s. m.assoc (StateT.run x s) (λ p. StateT.run (k p.0) p.1) (λ p. StateT.run (h p.0) p.1)));
+}
+
+-- ---- Look-ups through premises
+
+-- Lists under `++`.
+instance pub list-monoid : {A : Type 0} → Monoid (List A)
+list-monoid = record {
+  mempty = [];
+  mappend = λ a b. a ++ b;
+  idl = λ w. refl;
+  idr = λ w. append-nil w;
+  massoc = λ a b c. append_assoc a b c;
+}
+
+-- A writer that logs each element: `Monad (Writer (List ℕ))` from `Monoid (List ℕ)`.
+pub writer-mapM : mapM {M = Writer (List ℕ)} (λ (n : ℕ). (n, n ∷ [])) (1 ∷ 2 ∷ []) ≡ (1 ∷ 2 ∷ [], 1 ∷ 2 ∷ [])
+unfolding writer-monad list-monoid
+writer-mapM = refl
+
+-- A transformer stack: `Monad (StateT ℕ Option)` from `Monad Option`.
+pub statet-mapM : StateT.run (mapM {M = StateT ℕ Option} (λ (n : ℕ). record { run = λ s. some (n, s) }) (1 ∷ []) ) 5 ≡ some (1 ∷ [], 5)
+unfolding statet-monad option-monad
+statet-mapM = refl
