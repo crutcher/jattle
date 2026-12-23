@@ -1,4 +1,4 @@
-# RFC 03 review: what Julia lets a program observe of its heap. Run with ~/.juliaup/bin/julia +1.14.0-rc1.
+# RFC 03 review: what Julia lets a program observe of its heap. Run with Julia 1.14.0-rc1 (juliaup: julia +1.14.0-rc1).
 v = Any[]; push!(v, v); println(v)
 mutable struct M; x::Int; end
 a = M(1); b = M(1)
