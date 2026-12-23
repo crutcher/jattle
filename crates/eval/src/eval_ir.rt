@@ -488,6 +488,8 @@ fn user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, dept
     }
     let dl = match &fv {
         Value::Function(d, _) => *d,
+        // A type, called (#740): `apply` dispatches on `Tuple{Type{T}, …}`.
+        Value::Type(h, _) => *h,
         _ => return Valued::Fail(Exception::Unsupported),
     };
     if bodies.is_none() {
@@ -557,7 +559,7 @@ fn apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, depth: u32, bodies:
                 None => &none,
             };
             let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
-            Valued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new(cs)))
+            Valued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
         }
         Dispatched::Ambiguous(app) => {
             let name = fn_name(fv);
@@ -627,12 +629,23 @@ fn run_callee(body: &CodeInfo, fv: &Value, vs: &[Value], m: &mut Machine, depth:
     }
 }
 
+/// Whether a callee is a type, constructed (`spec.is_typ`, #740).
+fn is_typ(fv: &Value) -> bool
+    ensures { result ≡ spec.is_typ fv.now }
+{
+    match fv {
+        Value::Type(_, _) => true,
+        _ => false,
+    }
+}
+
 /// A function value's name (`spec.fn_name`).
 fn fn_name(fv: &Value) -> Vec<u8>
     ensures { result ≡ spec.fn_name fv.now }
 {
     match fv {
         Value::Function(_, n) => n.clone(),
+        Value::Type(_, n) => n.clone(),
         _ => Vec::new(),
     }
 }
@@ -756,7 +769,7 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
     ensures { m.new ≡ (spec.define_m ci.now f.now ts.now b va m.old).1 }
 {
     let k = find(&m.process.globals, f);
-    let Some(dl) = define::fn_decl(&k) else {
+    let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
         return Stepped::Fail(Exception::Unsupported)
     };
     let vs = match reads(ci, ts, m) {
@@ -766,7 +779,7 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
     let Some(hs) = define::type_handles(&vs) else {
         return Stepped::Fail(Exception::Unsupported)
     };
-    if define::define(&mut m.process.defs, dl, hs, b, va) {
+    if define::define(&mut m.process.defs, c, hs, b, va) {
         Stepped::Done(Control::Next)
     } else {
         Stepped::Fail(Exception::Unsupported)
@@ -847,6 +860,16 @@ pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bod
                 Stepped::Done(Control::Next)
             }
             Outcome::Thrown(e) => Stepped::Fail(e),
+        },
+        Stmt::NewStruct(xs) => match reads(ci, xs, m) {
+            Values::Done(vs) => match define::new_of(&m.process.defs.store, &m.process.defs.decls, &vs) {
+                Some(v) => {
+                    put_value(i, v, m);
+                    Stepped::Done(Control::Next)
+                }
+                None => Stepped::Fail(Exception::Unsupported),
+            },
+            Values::Fail(e) => Stepped::Fail(e),
         },
         Stmt::Assign(t, r) => match rhs(ci, r, m, depth, bodies, fuel) {
             Valued::Done(v) => store(t, v, m),
