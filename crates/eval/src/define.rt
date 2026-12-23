@@ -2,9 +2,11 @@
 //! definitions. Each function is its spec's.
 
 use base::values::{Exception, Value};
+use lexer::scan::same;
+use types::builtins::NO_SUPER;
 use types::normal::tuple_of;
 use types::type_of::declare_function;
-use types::{intern, Node};
+use types::{intern, Decl, Node};
 use dispatch::Entry;
 use crate::process::{BindingKind, Defs};
 
@@ -116,4 +118,89 @@ pub fn fn_decl(k: &Option<BindingKind>) -> Option<u32>
         Some(BindingKind::Constant(Value::Function(dl, _))) => Some(*dl),
         _ => None,
     }
+}
+
+// ---- Abstract types (#740)
+
+/// Whether declaration `d` is abstract (`d.abstract_at`).
+pub fn abstract_at(ds: &[Decl], dl: u32) -> bool
+    ensures { result ≡ d.abstract_at ds.now dl }
+{
+    let i = dl as usize;
+    if i < ds.len() { ds[i].flags % 2 == 1 } else { false }
+}
+
+/// The supertype a declaration names (`d.super_of`): `NO_SUPER` for `Any`, or an abstract declaration's
+/// index; none for anything else.
+pub fn super_of(store: &[Node], ds: &[Decl], v: &Value) -> Option<u32>
+    ensures { result ≡ d.super_of store.now ds.now v.now }
+{
+    match v {
+        Value::Type(h, _) => {
+            let i = *h as usize;
+            if i >= store.len() {
+                return None;
+            }
+            match &store[i] {
+                Node::Any => Some(NO_SUPER),
+                Node::Nominal(dl) => {
+                    if abstract_at(ds, *dl) { Some(*dl) } else { None }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// An abstract type's declaration (`d.abstract_decl`).
+pub fn abstract_decl(t: &[u8], sup: u32) -> Decl
+    ensures { result ≡ d.abstract_decl t.now sup }
+{
+    Decl { name: t.to_vec(), sup, flags: 1, size: 0 }
+}
+
+/// Whether the name is bound to this same declaration already (`d.same_type`).
+pub fn same_type(store: &[Node], ds: &[Decl], t: &[u8], sup: u32, k: &Option<BindingKind>) -> bool
+    ensures { result ≡ d.same_type store.now ds.now t.now sup k.now }
+{
+    match k {
+        Some(BindingKind::Constant(Value::Type(h, _))) => {
+            let i = *h as usize;
+            if i >= store.len() {
+                return false;
+            }
+            match &store[i] {
+                Node::Nominal(dl) => {
+                    let j = *dl as usize;
+                    if j < ds.len() { same(&ds[j].name, t) & (ds[j].sup == sup) & (ds[j].flags == 1) } else { false }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether a new type can take the name (`d.type_bindable`).
+pub fn type_bindable(k: &Option<BindingKind>) -> bool
+    ensures { result ≡ d.type_bindable k.now }
+{
+    match k {
+        None => true,
+        Some(BindingKind::Declared) => true,
+        Some(BindingKind::Constant(Value::Type(_, _))) => true,
+        _ => false,
+    }
+}
+
+/// Julia's error for a supertype that isn't abstract (`d.bad_super`).
+pub fn bad_super(t: &[u8]) -> Exception
+    ensures { result ≡ d.bad_super t.now }
+{
+    let mut msg: Vec<u8> = Vec::new();
+    base::print::append(&mut msg, b"invalid subtyping in definition of ");
+    base::print::append(&mut msg, t);
+    base::print::append(&mut msg, b": can only subtype abstract types.");
+    Exception::ErrorException(msg)
 }

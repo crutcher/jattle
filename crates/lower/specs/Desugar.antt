@@ -13,7 +13,7 @@ from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
-from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon
+from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype
 from Rattle.syntax.specs.Classes use same_head
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
@@ -76,6 +76,9 @@ pub data Core : Type 0 where
   method : List ℕ → ℕ → Core → Core → Core
   -- A parameter: its name, and its type (none: untyped, so `Any`).
   param : List ℕ → Option PType → Core
+  -- `abstract type t end` and `abstract type t <: s end` (#740): the type's name, and its supertype's
+  -- (none: `Any`).
+  type_decl : List ℕ → Option (List ℕ) → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -415,6 +418,7 @@ is_call other = false
 abbrev pub has_def : Core → Bool
 has_def (method f at ps b) = true
 has_def (fn_decl f) = true
+has_def (type_decl t s) = true
 has_def (app f a) = has_def f || has_def a
 has_def (assign x sp v) = has_def v
 has_def (seq a b) = has_def a || has_def b
@@ -423,6 +427,17 @@ has_def (let_in k x v b) = has_def v || has_def b
 has_def (loop_for l it b) = has_def it || has_def b
 has_def (destructure p sp v) = has_def p || has_def v
 has_def other = false
+
+-- `abstract type t <: s end`'s declared part (#740): a `<:` head over two names.
+abbrev pub subtype_of : Expr → List Expr → Core
+subtype_of (e_head g sp) (e_sym t _ ∷ e_sym s _ ∷ []) = cond (same_head g (HeadToken Subtype)) (type_decl t (some s)) bad
+subtype_of h args = bad
+
+-- `abstract type t end`; `abstract type t <: s end` (#740). A parametric type isn't supported yet.
+abbrev pub abstract_of : List Expr → Core
+abstract_of (e_sym t _ ∷ []) = type_decl t none
+abstract_of (x ∷ []) = let (h, args) = spine x in subtype_of h args
+abstract_of args = bad
 
 -- `function f end`; `function f(x) … end`.
 abbrev pub function_of : (Expr → Core) → ℕ → List Expr → Core
@@ -490,7 +505,8 @@ by_head d h sp args =
               (cond (same_head h Juxtapose) (capply (app (head Call) (ref (bytes "*"))) (map d args))
                 (cond (same_head h Call && has_dup (names_of args)) (app kw_repeat (generic d h args))
                   (cond (same_head h (HeadToken Amp)) invalid
-                    (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args) (generic d h args))))))))))
+                    (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args)
+                      (cond (same_head h (HeadToken KwAbstract)) (abstract_of args) (generic d h args)))))))))))
 
 -- A node from its spine: a literal, a name, a head over its arguments, a keyword argument (its name
 -- quoted), or `x op= v`.

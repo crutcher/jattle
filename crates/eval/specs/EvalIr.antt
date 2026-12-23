@@ -18,7 +18,7 @@ from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
-    unreachable, newvar, isdefined, declare_function, define_method, latestworld, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
+    unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Process use Process, find, held, is_imported, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Monad use Step, done, fail, MS, pure, bind, throw, traverse
@@ -34,7 +34,7 @@ use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous
-from Rattle.types.types use Node, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
+from Rattle.types.types use Node, TypeOf, Nominal, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
 from Rattle.types.specs.Show use show_type
 from Rattle.types.specs use intern
 
@@ -376,6 +376,36 @@ define_m ci f ts b va m =
     | none ↦ (fail unsupported, m)
   ]
 
+-- A new abstract type `t` under `sup` (#740): its declaration, its node interned, and the name bound to
+-- it as a constant. Past a 32-bit declaration index nothing changes; past a 32-bit handle the name
+-- isn't bound. Either isn't supported.
+abbrev pub new_type : List ℕ → ℕ → MS Machine Control
+new_type t sup m =
+  let p = Machine.process m in
+  let defs = Process.defs p in
+  let dn = length (pr.Defs.decls defs) in
+  cond (ltb dn (2 ^ 32))
+    (let st = intern (pr.Defs.store defs) (Nominal dn) in
+     let defs2 : pr.Defs = record { store = st.0; decls = pr.Defs.decls defs ++ (d.abstract_decl t sup ∷ []);
+       table = pr.Defs.table defs; world = pr.Defs.world defs } in
+     cond (ltb st.1 (2 ^ 32))
+       (done next, with_process (set_globals (pr.define_const t (typ st.1 t) (Process.globals p)) (pr.set_defs defs2 p)) m)
+       (fail unsupported, with_process (pr.set_defs defs2 p) m))
+    (fail unsupported, m)
+
+-- `declare_type t s` (#740): the abstract type `t` under the value of `s`. The same declaration again
+-- keeps the old type; any other makes a new one and rebinds `t`, as 1.14 does.
+abbrev pub declare_type_v : List ℕ → Value → MS Machine Control
+declare_type_v t v m =
+  let p = Machine.process m in
+  let defs = Process.defs p in
+  let k = find t (Process.globals p) in
+  elim (d.super_of (pr.Defs.store defs) (pr.Defs.decls defs) v) [
+    | some sup ↦ cond (d.same_type (pr.Defs.store defs) (pr.Defs.decls defs) t sup k) (done next, m)
+        (cond (d.type_bindable k) (new_type t sup m) (fail unsupported, m))
+    | none ↦ (fail (d.bad_super t), m)
+  ]
+
 -- Statement `i`, run.
 abbrev pub step_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine Control
 step_with r bs ci i (call xs) = bind (call_with r bs ci xs) (λ v. stored i v)
@@ -389,6 +419,7 @@ step_with r bs ci i (newvar s) = λ m. (done next, put_slot s none m)
 step_with r bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
 step_with r bs ci i (declare_function f) = declare_m f
 step_with r bs ci i (define_method f ts b) = define_m ci f ts b (isva_at bs b)
+step_with r bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
 step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
 
 -- ---- Running

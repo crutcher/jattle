@@ -42,6 +42,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `next_outer x` | `for outer x` (#338): an enclosing scope's local `x` takes the iteration's element, so the iteration declares no `local x`, and a `for` of several specs doesn't copy it |
 | `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
 | `fn_decl f` | `function f end` (#656) |
+| `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`). Not yet: parametric types and other supertype expressions (`bad`) |
 | `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`, or `Type{name}`, `ttype`, #655; none for `Any`), the body. Not yet: defaults, keywords, varargs, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what no parse gives |
 
@@ -79,7 +80,7 @@ found too, and looks past the iteration's own block, so a body that assigns `x` 
 one.
 
 A definition (#656) stands only in the top scope (`at_top`); anywhere else it would be a closure,
-`r_bad` for now. `function f end` is `r_fn_decl f`. A method is `r_method f names types body`: its
+`r_bad` for now. `function f end` is `r_fn_decl f`, and `abstract type t <: s end` is `r_type_decl t s` (#740). A method is `r_method f names types body`: its
 body is resolved in an id space of its own (`method_open`), its parameters the first locals
 (`param_binds`), in a frame inside the top scope's, opened as a hard block's (`open_method`). So an
 assignment in it makes a local, even of a top-scope global, with no warning, as JuliaLowering's
@@ -276,8 +277,9 @@ don't, so assigning one in a soft scope makes a local, with no warning. M5 makes
 only; M6's `const` and later kinds meet this rule.
 
 
-**Definitions (#656).** `cmp` lowers `function f end` to `declare_function f`, `latestworld`, and `f`'s
-value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
+**Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
+without `s`), its value `nothing` (`type_decl_node`, #740); `function f end` to `declare_function f`,
+`latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
 again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
 `Core.apply_type(Main.Type, Main.T)` for `Type{T}` (a statement before `define_method`, #655), and
 `Core.Any` for an untyped parameter (`type_op`, `type_ops`). `k` is the body's number in the program: the builder's `base` (the bodies of
