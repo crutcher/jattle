@@ -64,8 +64,27 @@ Julia 1.14 has no interchange format for its AST or IR:
      Unspaced operators can lex as one (`a--b`). An operand that starts with `(` after a prefix
      operator reads as a call (`!(2,) ^ y`).
 
-3. **Templates (#749):** S-expression text with holes (`(call-i ?a + ?b)`), filled by draws. Typed
-   holes let a generator track what it builds, such as a call graph or argument types.
+3. **Templates (#749):** S-expression text with holes (`(call-i ?a + ?b)`), read once and filled by draws.
+   - `?a` is one tree and `?a...` any number of children. `fill(a=…)` fills a hole by its name.
+   - **A typed hole, `?a:Int`,** is filled by the generator's own `make(sort)`. What a sort means is the
+     generator's: a rule of its grammar (`expr`, `test`) or a type it tracks (`Int`, `Bool`). So
+     `(? ?c:Bool ?a:Int ?b:Int)` states the types that a generator of typed programs must meet, and a
+     call's `?args...` is given a list made to the callee's signature, arity and all.
+   - Holes are made from left to right, so a stream of choices reads in the order of the source.
+   - A hole left unfilled, a value for no hole, and a value that isn't a tree are errors: a generator's
+     slip stops the run, and doesn't become a program that fails to parse.
+   - A leaf's kind comes from its spelling, as Julia shows it (`3`, `5.0e-5`, `true`); any other is
+     written out (`'a'::Char`).
+
+   The forms the generators need beyond #748's, and what their round trip found:
+   - **Layout, drawn:** a block's separators (a line or `;`), and `in`, `=` or `∈` in a `for`.
+   - **Part of the tree:** the top level's `;` (`toplevel-;`), and a block in brackets (`block-p`).
+   - **`begin` in an index is the first index,** in brackets too: a block there has no source.
+   - **`+(a)` is a prefix call,** where `*(a)` is a call. The printer refuses `(call + a)`.
+   - **Operators that join:** `-%(x)` (`-%` is an operator since 1.14), and `a<|(b)` in a chain.
+   - **What follows a number:** `0x`, `3e` and `3f0` aren't juxtapositions: `0(x)`.
+   - **An assignment as a condition** is bracketed: `if (x = a)`.
+   - **What a `for` iterates over** binds tighter than a comparison: `for i in (a < b)`.
 4. **The generators move,** largest first: #750 (`gen_m5_run_program`), #751 (`gen_m4_program`) and
    #752 (`gen_def_run_program`). Each changes its seed's cases, which is expected (spill 025).
 
