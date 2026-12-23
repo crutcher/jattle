@@ -54,7 +54,7 @@ statement does.
 | `Vector` | `Vect n A`, a sequence of fixed size indexed by `Fin n`: every index a lens; `Indexed`; to and from lists of length `n`, its index the list's native `set` (#838). |
 | `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws (#864). |
 | `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
-| `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
+| `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; lens's `magnify` (a read of the part a `Lens` sees) and `zoom-read` (a read run through `zoom` leaves the state as it was); the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
 | `PlainState` | The State monad without failure (`PSt S A = S → A × S`, Haskell's `State s`): `pst-core` (its laws by computation), `get`, `gets`, `modify`; the shape of a builder threaded through a pass (#864). |
 | `Writer` | The Writer monad over a `Monoid`: `tell`, `listen`, `censor`, `tell-tell`; the shape of output that only grows (eval's trace, the parser's diagnostics) (#864). |
 
