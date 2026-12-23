@@ -13,6 +13,20 @@ what its README holds:
 | **test package** | a package named `tests` or `laws`, or under `tests/conformance` | `crates/math/nat/laws`, `tests/conformance/parser/check` |
 | **binary** | a `rattle_binary`, or a library whose name ends in `_unproved` | `tests/drivers/nat`, `tests/driver` |
 
+## Marks
+
+A library's root has `#![total]` and `#![never_panics]`: our code carries the strongest marks that
+prove, on the code itself (#950, and the tightening review in [META_CYCLE.md](META_CYCLE.md)). A
+function opts out only with a reason that it states:
+
+- **`#[partial]`:** it prints, through `show::report` (whose `std::io::write` is partial), or it is a
+  test.
+- **`panics_only_if { ⊤ }`:** it is a test whose `assert!` can fail (until it moves to the runner,
+  #943), or `expect`'s `assert_that`, which aborts by design.
+
+`tools/python/crate_docs.py` checks both marks. A library that doesn't have one yet is listed in its
+`PENDING_MARKS`, with the issue that adds it.
+
 ## The README
 
 `README.md` beside the crate's `BUILD.bazel`. Agents are its main readers: it says what the crate is

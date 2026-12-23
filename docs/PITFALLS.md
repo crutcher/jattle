@@ -180,6 +180,12 @@ belongs to.
 - **Reading a file in a test:** there is no `include_bytes!`, and `rattle_test` takes no data. Use
   `rattle_files` and `testfiles` (`crates/rattle/testfiles/README.md`). No spaces in the file's path.
 - **A mutation run of a library runs only its own tests,** not its users': cover it in its own tests.
+- **A planted `assert!` that can't fail plants nothing** (#950): `assert!(1 + 1 == 2)` is proved never
+  to abort, so a `#![never_panics]` crate accepts it. Plant one that can fail, such as
+  `assert!(Vec::<u8>::new().len() == 1)`.
+- **Under `#![never_panics]`, a test's `assert!` is a goal:** give the test `panics_only_if { ⊤ }`, or
+  check with `expect_that!`, which records and doesn't abort. A `Property::holds` can't take the clause
+  (an impl can't add one), so what it calls mustn't panic.
 
 ## Crates and the build
 

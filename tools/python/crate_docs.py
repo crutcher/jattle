@@ -45,6 +45,24 @@ LABELS = {
 }
 
 
+# Marks a library doesn't have yet, each with its issue: totality needs loop measures there (#950).
+PENDING_MARKS = {
+    "check": ("#![total]",),
+    "corpus": ("#![total]",),
+    "nat_testing": ("#![total]",),
+}
+
+MARKS = ("#![total]", "#![never_panics]")
+
+
+def mark_problems(target, root_text):
+    """The marks a library's root lacks (docs/CRATES.md, Marks): `root_text` is its src/lib.rt."""
+    def has(mark):  # `#![total(derives)]` counts as `#![total]`
+        return re.search(re.escape(mark[:-1]) + r"(\(|\])", root_text) is not None
+    return [f"its root has no `{mark}` (docs/CRATES.md, Marks; #950)"
+            for mark in MARKS if not has(mark) and mark not in PENDING_MARKS.get(target, ())]
+
+
 def is_top_level(package):
     """Whether a package is a top-level crate's (`crate_dirs`), wherever its group puts it (#778)."""
     return pathlib.PurePosixPath(package) in set(crate_dirs.crate_dirs().values())
@@ -130,6 +148,11 @@ def main():
         bad += bool(found)
     for package, target in sorted(crates()):
         found = problems(package, target)
+        if kind_of(package, target) == "library":
+            roots = [ROOT / package / "src" / n for n in ("lib.rt", "main.rt")]
+            root = next((r for r in roots if r.exists()), None)
+            if root:
+                found += mark_problems(target, root.read_text())
         status = "ok" if not found else "; ".join(found)
         print(f"{str(package):<34} {kind_of(package, target):<13} {status}")
         bad += bool(found)
