@@ -1,220 +1,124 @@
 -- #838's side-spike: Haskell's functional-programming zoo as AnTT type classes. Lawful records
 -- (operations and laws side by side, as std's `Group`), `instance` definitions found by instance
 -- search (§4.11a), and combinators generic over any instance.
+--
+-- The hierarchy closes the gap Haskell left between `Applicative` and `Monad`. Haskell added
+-- `Applicative` as `Monad`'s superclass only in 2015, so it still has `return` beside `pure`,
+-- `liftM` beside `fmap`, `ap` beside `<*>`, and `mapM` demanding a monad where an applicative would
+-- do; and nothing makes a monad's `bind` agree with its type's `<*>`. Here:
+-- - a subclass is indexed by its superclass's instance: `Applicative F fu` by the `Functor`, and
+--   `Monad M fu af` by the `Applicative`, so a type has one `fmap` and one `pure`/`ap`, which every
+--   subclass instance reuses (no `return`, no bundled copy to drift);
+-- - each class states its coherence with the one above as a law: `fmap f x ≡ ap (pure f) x`, and
+--   `ap mf mx ≡ bind mf (λ f. bind mx (λ x. pure (f x)))`;
+-- - a monad's functor and applicative are built from its `pure` and `bind` once (`core-functor`,
+--   `core-applicative`), every law derived from the monad laws, so its coherence holds by `refl`;
+-- - `traverse` needs only an `Applicative`, and an applicative that is no monad (`Valid`, which
+--   accumulates every error) traverses too.
 from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
 from std.Option use Option, none, some
-from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, ret, bind_step, right-id-step, assoc-step, each
-from Rattle.facts.specs.Lemmas.State use bind as st_bind
 from Prim.Native.Nat use ℕ
 
--- ---- Classes
+-- ---- The hierarchy
 
--- A lawful monad: `pure` and `bind`, and the three laws, as paths between computations.
-pub record Monad (M : Type 0 → Type 0) : Type 1 where
+pub record Functor (F : Type 0 → Type 0) : Type 1 where
+  pub fmap : {A B : Type 0} → (A → B) → F A → F B
+  pub fmap-id : {A : Type 0} (x : F A) → fmap (λ a. a) x ≡ x
+  pub fmap-comp : {A B C : Type 0} (f : A → B) (g : B → C) (x : F A) → fmap (λ a. g (f a)) x ≡ fmap g (fmap f x)
+
+-- Indexed by its functor, whose `fmap` must be `ap (pure f)`.
+pub record Applicative (F : Type 0 → Type 0) (fu : Functor F) : Type 1 where
+  pub pure : {A : Type 0} → A → F A
+  pub ap : {A B : Type 0} → F (A → B) → F A → F B
+  pub identity : {A : Type 0} (v : F A) → ap (pure (λ a. a)) v ≡ v
+  pub homomorphism : {A B : Type 0} (f : A → B) (x : A) → ap (pure f) (pure x) ≡ pure (f x)
+  pub interchange : {A B : Type 0} (u : F (A → B)) (y : A) → ap u (pure y) ≡ ap (pure (λ f. f y)) u
+  pub composition : {A B C : Type 0} (u : F (B → C)) (v : F (A → B)) (w : F A)
+      → ap (ap (ap (pure (λ g f a. g (f a))) u) v) w ≡ ap u (ap v w)
+  pub fmap-ap : {A B : Type 0} (f : A → B) (x : F A) → Functor.fmap fu f x ≡ ap (pure f) x
+
+-- Indexed by its applicative: `pure` is the applicative's, and `bind` must agree with its `ap`.
+pub record Monad (M : Type 0 → Type 0) (fu : Functor M) (af : Applicative M fu) : Type 1 where
+  pub bind : {A B : Type 0} → M A → (A → M B) → M B
+  pub left-id : {A B : Type 0} (a : A) (k : A → M B) → bind (Applicative.pure af a) k ≡ k a
+  pub right-id : {A : Type 0} (m : M A) → bind m (λ a. Applicative.pure af a) ≡ m
+  pub assoc : {A B C : Type 0} (m : M A) (k : A → M B) (h : B → M C) → bind (bind m k) h ≡ bind m (λ a. bind (k a) h)
+  pub ap-bind : {A B : Type 0} (mf : M (A → B)) (mx : M A)
+      → Applicative.ap af mf mx ≡ bind mf (λ f. bind mx (λ x. Applicative.pure af (f x)))
+
+-- ---- A monad from `pure`, `bind` and the monad laws: its functor and applicative, derived once
+
+pub record MonadCore (M : Type 0 → Type 0) : Type 1 where
   pub pure : {A : Type 0} → A → M A
   pub bind : {A B : Type 0} → M A → (A → M B) → M B
   pub left-id : {A B : Type 0} (a : A) (k : A → M B) → bind (pure a) k ≡ k a
   pub right-id : {A : Type 0} (m : M A) → bind m (λ a. pure a) ≡ m
   pub assoc : {A B C : Type 0} (m : M A) (k : A → M B) (h : B → M C) → bind (bind m k) h ≡ bind m (λ a. bind (k a) h)
 
--- ---- Instances
+-- Rewriting under a binder: equal continuations give equal binds.
+pub bind-cong : {M : Type 0 → Type 0} (c : MonadCore M) {A B : Type 0} (m : M A) (k k' : A → M B)
+    → ((a : A) → k a ≡ k' a) → MonadCore.bind c m k ≡ MonadCore.bind c m k'
+bind-cong c m k k' h = ap (λ q. MonadCore.bind c m q) (fun_ext h)
 
--- `Option`: `Maybe`, a stop with nothing to say.
-abbrev pub opt_bind : {A B : Type 0} → Option A → (A → Option B) → Option B
-opt_bind none k = none
-opt_bind (some a) k = k a
+abbrev pub core-fmap : {M : Type 0 → Type 0} → MonadCore M → {A B : Type 0} → (A → B) → M A → M B
+core-fmap c f x = MonadCore.bind c x (λ a. MonadCore.pure c (f a))
 
-pub opt-right-id : {A : Type 0} (m : Option A) → opt_bind m (λ a. some a) ≡ m
-opt-right-id none = refl
-opt-right-id (some a) = refl
+abbrev pub core-ap : {M : Type 0 → Type 0} → MonadCore M → {A B : Type 0} → M (A → B) → M A → M B
+core-ap c mf mx = MonadCore.bind c mf (λ f. MonadCore.bind c mx (λ x. MonadCore.pure c (f x)))
 
-pub opt-assoc : {A B C : Type 0} (m : Option A) (k : A → Option B) (h : B → Option C)
-    → opt_bind (opt_bind m k) h ≡ opt_bind m (λ a. opt_bind (k a) h)
-opt-assoc none k h = refl
-opt-assoc (some a) k h = refl
-
-instance pub option-monad : Monad Option
-option-monad = record {
-  pure = λ a. some a;
-  bind = λ m k. opt_bind m k;
-  left-id = λ a k. refl;
-  right-id = λ m. opt-right-id m;
-  assoc = λ m k h. opt-assoc m k h;
+pub core-functor : {M : Type 0 → Type 0} → MonadCore M → Functor M
+core-functor c = record {
+  fmap = λ f x. core-fmap c f x;
+  fmap-id = λ x. MonadCore.right-id c x;
+  fmap-comp = λ f g x. sym (MonadCore.assoc c x (λ a. MonadCore.pure c (f a)) (λ b. MonadCore.pure c (g b))
+      ∙ bind-cong c x _ _ (λ a. MonadCore.left-id c (f a) (λ b. MonadCore.pure c (g b))));
 }
 
--- `Except E`: the library's `Step E`, a stop that carries an `E`.
-abbrev pub ex_bind : {E A B : Type 0} → Step E A → (A → Step E B) → Step E B
-ex_bind (done a) k = k a
-ex_bind (stop e) k = stop e
+-- The composition law, both sides brought to one normal form by `left-id` and `assoc` under binders.
+pub core-composition : {M : Type 0 → Type 0} (c : MonadCore M) {A B C : Type 0} (u : M (B → C)) (v : M (A → B)) (w : M A)
+    → core-ap c (core-ap c (core-ap c (MonadCore.pure c (λ g f a. g (f a))) u) v) w ≡ core-ap c u (core-ap c v w)
+core-composition {M = M} c {A = A} {B = B} {C = C} u v w =
+  let N : M C = MonadCore.bind c u (λ g. MonadCore.bind c v (λ f. MonadCore.bind c w (λ x. MonadCore.pure c (g (f x))))) in
+  let comp = λ (g : B → C) (f : A → B) (a : A). g (f a) in
+  let s1 : core-ap c (MonadCore.pure c comp) u ≡ MonadCore.bind c u (λ g. MonadCore.pure c (comp g)) =
+    MonadCore.left-id c comp (λ f. MonadCore.bind c u (λ x. MonadCore.pure c (f x))) in
+  let s2 : core-ap c (core-ap c (MonadCore.pure c comp) u) v ≡ MonadCore.bind c u (λ g. MonadCore.bind c v (λ y. MonadCore.pure c (comp g y))) =
+    ap (λ q. MonadCore.bind c q (λ f. MonadCore.bind c v (λ y. MonadCore.pure c (f y)))) s1
+    ∙ MonadCore.assoc c u (λ g. MonadCore.pure c (comp g)) (λ f. MonadCore.bind c v (λ y. MonadCore.pure c (f y)))
+    ∙ bind-cong c u _ _ (λ g. MonadCore.left-id c (comp g) (λ f. MonadCore.bind c v (λ y. MonadCore.pure c (f y)))) in
+  let K = λ (h : A → C). MonadCore.bind c w (λ x. MonadCore.pure c (h x)) in
+  let lhs : core-ap c (core-ap c (core-ap c (MonadCore.pure c comp) u) v) w ≡ N =
+    ap (λ q. MonadCore.bind c q K) s2
+    ∙ MonadCore.assoc c u (λ g. MonadCore.bind c v (λ y. MonadCore.pure c (comp g y))) K
+    ∙ bind-cong c u _ _ (λ g. MonadCore.assoc c v (λ y. MonadCore.pure c (comp g y)) K
+        ∙ bind-cong c v _ _ (λ y. MonadCore.left-id c (comp g y) K)) in
+  let rhs : core-ap c u (core-ap c v w) ≡ N =
+    bind-cong c u _ _ (λ g. MonadCore.assoc c v (λ f. MonadCore.bind c w (λ x. MonadCore.pure c (f x))) (λ z. MonadCore.pure c (g z))
+      ∙ bind-cong c v _ _ (λ f. MonadCore.assoc c w (λ x. MonadCore.pure c (f x)) (λ z. MonadCore.pure c (g z))
+          ∙ bind-cong c w _ _ (λ x. MonadCore.left-id c (f x) (λ z. MonadCore.pure c (g z))))) in
+  lhs ∙ sym rhs
 
-pub ex-right-id : {E A : Type 0} (m : Step E A) → ex_bind m (λ a. done a) ≡ m
-ex-right-id (done a) = refl
-ex-right-id (stop e) = refl
-
-pub ex-assoc : {E A B C : Type 0} (m : Step E A) (k : A → Step E B) (h : B → Step E C)
-    → ex_bind (ex_bind m k) h ≡ ex_bind m (λ a. ex_bind (k a) h)
-ex-assoc (done a) k h = refl
-ex-assoc (stop e) k h = refl
-
-instance pub except-monad : {E : Type 0} → Monad (Step E)
-except-monad = record {
-  pure = λ a. done a;
-  bind = λ m k. ex_bind m k;
-  left-id = λ a k. refl;
-  right-id = λ m. ex-right-id m;
-  assoc = λ m k h. ex-assoc m k h;
+pub core-applicative : {M : Type 0 → Type 0} → (c : MonadCore M) → Applicative M (core-functor c)
+unfolding core-functor
+core-applicative c = record {
+  pure = λ a. MonadCore.pure c a;
+  ap = λ mf mx. core-ap c mf mx;
+  identity = λ v. MonadCore.left-id c (λ a. a) (λ f. MonadCore.bind c v (λ x. MonadCore.pure c (f x))) ∙ MonadCore.right-id c v;
+  homomorphism = λ f x. MonadCore.left-id c f (λ g. MonadCore.bind c (MonadCore.pure c x) (λ y. MonadCore.pure c (g y)))
+      ∙ MonadCore.left-id c x (λ y. MonadCore.pure c (f y));
+  interchange = λ u y. bind-cong c u _ _ (λ f. MonadCore.left-id c y (λ x. MonadCore.pure c (f x)))
+      ∙ sym (MonadCore.left-id c (λ f. f y) (λ g. MonadCore.bind c u (λ x. MonadCore.pure c (g x))));
+  composition = λ u v w. core-composition c u v w;
+  fmap-ap = λ f x. sym (MonadCore.left-id c f (λ g. MonadCore.bind c x (λ y. MonadCore.pure c (g y))));
 }
 
--- `StateT S (Except E)`: the library's `St S E`, its laws pointwise there, as paths of functions here.
-instance pub state-monad : {S E : Type 0} → Monad (St S E)
-state-monad = record {
-  pure = λ a. ret a;
-  bind = λ m k. st_bind m k;
-  left-id = λ a k. refl;
-  right-id = λ m. fun_ext (λ s. right-id-step (m s).0 (m s).1);
-  assoc = λ m k h. fun_ext (λ s. assoc-step (m s).0 (m s).1 k h);
+pub core-monad : {M : Type 0 → Type 0} → (c : MonadCore M) → Monad M (core-functor c) (core-applicative c)
+unfolding core-applicative core-functor
+core-monad c = record {
+  bind = λ m k. MonadCore.bind c m k;
+  left-id = λ a k. MonadCore.left-id c a k;
+  right-id = λ m. MonadCore.right-id c m;
+  assoc = λ m k h. MonadCore.assoc c m k h;
+  ap-bind = λ mf mx. refl;
 }
-
--- ---- Combinators over any monad
-
--- `liftM`: `fmap` from `bind` and `pure`.
-abbrev pub fmapM : {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → {A B : Type 0} → (A → B) → M A → M B
-fmapM ⦃m⦄ f x = m.bind x (λ a. m.pure (f a))
-
--- `mapM` (`traverse` for lists).
-abbrev pub mapM : {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → {A B : Type 0} → (A → M B) → List A → M (List B)
-mapM ⦃m⦄ f [] = m.pure []
-mapM ⦃m⦄ f (x ∷ xs) = m.bind (f x) (λ b. m.bind (mapM ⦃m = m⦄ f xs) (λ bs. m.pure (b ∷ bs)))
-
-abbrev pub join : {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → {A : Type 0} → M (M A) → M A
-join ⦃m⦄ mm = m.bind mm (λ x. x)
-
--- Functor laws, for free from the monad's.
-pub fmapM-id : {M : Type 0 → Type 0} ⦃m : Monad M⦄ {A : Type 0} (x : M A) → fmapM ⦃m = m⦄ (λ a. a) x ≡ x
-fmapM-id ⦃m⦄ x = m.right-id x
-
--- ---- Instance search at work
-
--- The monad named, its instance found: AnTT doesn't solve `M B ≟ Option ℕ` for `M` (that needs a type
--- constructor's generativity, which Haskell's unifier assumes), so `M` is given; `⦃m⦄` is then searched.
-pub opt-mapM : mapM {M = Option} (λ (n : ℕ). some n) (1 ∷ 2 ∷ []) ≡ some (1 ∷ 2 ∷ [])
-unfolding option-monad
-opt-mapM = refl
-
-pub ex-mapM : mapM {M = Step ℕ} {B = ℕ} (λ (n : ℕ). stop 7) (1 ∷ []) ≡ stop 7
-unfolding except-monad
-ex-mapM = refl
-
--- State: the instance with implicit parameters, found at `St S E`.
-pub st-mapM : {S : Type 0} (s : S) → mapM {M = St S ℕ} (λ (n : ℕ). ret n) (1 ∷ 2 ∷ []) s ≡ (done (1 ∷ 2 ∷ []), s)
-unfolding state-monad
-st-mapM s = refl
-
--- The library's `each` is the generic `mapM` at the State instance.
-pub each-is-mapM : {S E A B : Type 0} (f : A → St S E B) (xs : List A) (s : S) → each f xs s ≡ mapM {M = St S E} f xs s
-unfolding state-monad
-each-is-mapM f [] s = refl
-each-is-mapM {S = S} {E = E} {B = B} f (x ∷ xs) s =
-  ap (λ (g : S → Step E (List B) × S). bind_step (f x s) (λ b. st_bind g (λ bs. ret (b ∷ bs))))
-    (fun_ext (λ u. each-is-mapM f xs u))
-
--- ---- A hierarchy: every monad is a functor
-
-pub record Functor (F : Type 0 → Type 0) : Type 1 where
-  pub fmap : {A B : Type 0} → (A → B) → F A → F B
-  pub fmap-id : {A : Type 0} (x : F A) → fmap (λ a. a) x ≡ x
-
--- An instance with an instance premise: a functor from any monad.
-instance pub monad-functor : {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → Functor M
-monad-functor ⦃m⦄ = record {
-  fmap = λ f x. m.bind x (λ a. m.pure (f a));
-  fmap-id = λ x. m.right-id x;
-}
-
--- The method, with the look-up: Haskell's class methods are these.
-abbrev pub fmap : {F : Type 0 → Type 0} → ⦃f : Functor F⦄ → {A B : Type 0} → (A → B) → F A → F B
-fmap ⦃f⦄ g x = f.fmap g x
-
--- `fmap` at `Option`, through two look-ups: `Functor Option` from `Monad Option`.
-pub opt-fmap : (x : Option ℕ) → fmap {F = Option} (λ a. a) x ≡ x
-unfolding monad-functor option-monad
-opt-fmap x = opt-right-id x
-
--- ---- Monoids, and Writer
-
-pub record Monoid (W : Type 0) : Type 0 where
-  pub mempty : W
-  pub mappend : W → W → W
-  pub idl : (w : W) → mappend mempty w ≡ w
-  pub idr : (w : W) → mappend w mempty ≡ w
-  pub massoc : (a b c : W) → mappend (mappend a b) c ≡ mappend a (mappend b c)
-
--- `Writer W`: a result and what it wrote, the writes appended in order.
-abbrev pub Writer : Type 0 → Type 0 → Type 0
-Writer W A = A × W
-
-instance pub writer-monad : {W : Type 0} → ⦃w : Monoid W⦄ → Monad (Writer W)
-writer-monad ⦃w⦄ = record {
-  pure = λ a. (a, w.mempty);
-  bind = λ m k. ((k m.0).0, w.mappend m.1 (k m.0).1);
-  left-id = λ a k. ap (λ x. ((k a).0, x)) (w.idl (k a).1);
-  right-id = λ m. ap (λ x. (m.0, x)) (w.idr m.1);
-  assoc = λ m k h. ap (λ x. ((h (k m.0).0).0, x)) (w.massoc m.1 (k m.0).1 (h (k m.0).0).1);
-}
-
--- `tell`: write `x`.
-abbrev pub tell : {W : Type 0} → W → Writer W (Unit {0})
-tell x = (tt, x)
-
--- ---- Reader
-
-abbrev pub Reader : Type 0 → Type 0 → Type 0
-Reader R A = R → A
-
-instance pub reader-monad : {R : Type 0} → Monad (Reader R)
-reader-monad = record {
-  pure = λ a r. a;
-  bind = λ m k r. k (m r) r;
-  left-id = λ a k. refl;
-  right-id = λ m. refl;
-  assoc = λ m k h. refl;
-}
-
--- ---- A transformer: `StateT S M`, a monad from any monad `M`
-
--- A newtype: as an `abbrev` that computes on `M`, instance search couldn't see `StateT S M` in a goal.
-pub record StateT (S : Type 0) (M : Type 0 → Type 0) (A : Type 0) : Type 0 where
-  pub run : S → M (A × S)
-
-instance pub statet-monad : {S : Type 0} {M : Type 0 → Type 0} → ⦃m : Monad M⦄ → Monad (StateT S M)
-statet-monad ⦃m⦄ = record {
-  pure = λ a. record { run = λ s. m.pure (a, s) };
-  bind = λ x k. record { run = λ s. m.bind (StateT.run x s) (λ p. StateT.run (k p.0) p.1) };
-  left-id = λ a k. ap (λ g. record { run = g }) (fun_ext (λ s. m.left-id (a, s) (λ p. StateT.run (k p.0) p.1)));
-  right-id = λ x. ap (λ g. record { run = g }) (fun_ext (λ s. m.right-id (StateT.run x s)));
-  assoc = λ x k h. ap (λ g. record { run = g })
-    (fun_ext (λ s. m.assoc (StateT.run x s) (λ p. StateT.run (k p.0) p.1) (λ p. StateT.run (h p.0) p.1)));
-}
-
--- ---- Look-ups through premises
-
--- Lists under `++`.
-instance pub list-monoid : {A : Type 0} → Monoid (List A)
-list-monoid = record {
-  mempty = [];
-  mappend = λ a b. a ++ b;
-  idl = λ w. refl;
-  idr = λ w. append-nil w;
-  massoc = λ a b c. append_assoc a b c;
-}
-
--- A writer that logs each element: `Monad (Writer (List ℕ))` from `Monoid (List ℕ)`.
-pub writer-mapM : mapM {M = Writer (List ℕ)} (λ (n : ℕ). (n, n ∷ [])) (1 ∷ 2 ∷ []) ≡ (1 ∷ 2 ∷ [], 1 ∷ 2 ∷ [])
-unfolding writer-monad list-monoid
-writer-mapM = refl
-
--- A transformer stack: `Monad (StateT ℕ Option)` from `Monad Option`.
-pub statet-mapM : StateT.run (mapM {M = StateT ℕ Option} (λ (n : ℕ). record { run = λ s. some (n, s) }) (1 ∷ []) ) 5 ≡ some (1 ∷ [], 5)
-unfolding statet-monad option-monad
-statet-mapM = refl
