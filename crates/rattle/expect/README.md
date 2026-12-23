@@ -69,13 +69,14 @@ src/lexer.rt:120: expect_that_io!(tokens.len(), eq(5))
 
 ## The checks
 
-The verbs are googletest-rust's. Each name's suffix says its environment, and each is typed to it, so a check used in the wrong environment fails the build: `_pure` (total, never panics, no I/O: a runner's body), `_why` (pure, into a `Text`: `check`'s properties), `_io` (prints, through a `Recorder`), `_panics` (aborts).
+The verbs are googletest-rust's. Each name's suffix says its environment, and each is typed to it, so a check used in the wrong environment fails the build: `_pure` (total, never panics, no I/O: a runner's body), `_why` (pure, into a `Text`: `check`'s properties), `_io` (prints, through a `Recorder`), `_panics` (aborts). `prove_that!` and `prove_true!` take no qualifier: proved at build, they do nothing at run time, so one form fits every environment.
 
 | Check | On a failure | Gives |
 |---|---|---|
 | `verify_that_pure!(actual, m)` | returns `Err(Failure)` with it; prints nothing | `Result<(), Failure>`: with `?`, the spec holds after it |
 | `expect_that_pure!(log, actual, m)` | records it in `log`, a `&mut Log`, and prints nothing (the host's `finish` does); or, with a `&mut Recorder`, prints it at once and records it | whether it matched |
 | `verify_true_pure!(c)`, `expect_true_pure!(log, c)` | as `verify_that_pure!(c, eq(true))` and `expect_that_pure!(log, c, eq(true))`: `verify_true_pure!(c)?` is the runner's `assert!(c)` | as those do |
+| `prove_that!(actual, m)`, `prove_true!(c)` | can't fail: the build proves the match where the check is written, and refuses a claim it can't prove. No qualifier, since nothing happens at run time: it holds in every environment | nothing; after it, the spec holds |
 | `assert_that_panics!(actual, m)` | prints it, and aborts the test (needs `panics_only_if { ⊤ }`) | nothing; after it, the spec holds |
 | `verify_that_why!(why, actual, m)` | writes it into `why`, a `&mut Text`, on a line of its own: the form for `check`'s properties | whether it matched |
 
