@@ -137,6 +137,8 @@ reference in every driver; it defaults to juliaup's `julia +1.14.0-rc1`.
 | `versions/LABEL/` | `run.jl LABEL` and `random_cases.jl LABEL` (both modes), and the builtins rows, for `1.12.6`, `rc1`, `nightly-20261223` and `patched` (the 1.14 patches build) |
 | `typeegal.md`, `typeegal_repro.jl` | `convert`'s error text shows `Core.TypeEgal{T}`, written for the Julia patches work; and which of 1.14's `TypeEgal` changes are its design |
 | `wide_corpus.txt`, `wide_results.tsv`, `wide_summary.txt` | `random_cases.jl wide`: 1,200 held-out cases, seed 20261224, the generator committed (`0413824`) before the reference ran |
+| `versions.sh` | Reruns item 2: each Julia named by an environment variable (`JULIA_1_12`, `JULIA_RC1`, `JULIA_NIGHTLY`, `JULIA_PATCHED`), one at a time |
+| `probes/` | One-off programs behind single claims, each with rc1's output in `probes/expected/`: `findall.jl` (over a generator it consults inference, over an array it doesn't), `matmul.jl` (LinearAlgebra's `promote_op` sites), `filters.jl` (folding decided by types), `where_inference_runs.jl` (top level against a function, in four modes and 1.12.6), `typeegal_dispatch.jl` (1.13.5 against rc1) and `typeegal_errors.jl` |
 
 ## Item 1: how often programs reach inference
 
@@ -227,3 +229,22 @@ The fragment's 9 misses (7.5 per 1,000), by what each needs:
   `Int64[]` where Julia prints `Integer[]`. Comparing constants with `===` fixes it.
 
 So 2 distinct new rules in 1,200 cases, after fitting to 152 and 1 miss in the first 200.
+
+## Where to pick up
+
+The follow-up's five items are done (RFC 06, Follow-up work). What is left, and where it starts:
+- **Stage 0 at M8's sites.** When #27's comprehension item starts, each collection site calls
+  `eval/src/infer.rt` and stops with `unsupported` on `None`. The sites are Evidence's list in RFC 06,
+  which `counter.jl` hooks one for one; `count/tests.tsv` names the Base function behind each refused
+  result, a ready list of conformance programs.
+- **The one-sided conformance check against Verne.** `random_cases.jl` already writes each case with
+  Julia's printed type. Against Verne, any answer other than "unsupported" or Julia's type fails.
+- **Stage 1, if the maintainer wants it after M9.** Start from `model_fixed.jl` with its `isequal` slip
+  fixed (compare constants with `===`), add the two rules item 3 found, then run a fresh held-out set
+  from a new seed, with the generator committed first.
+- **At each Julia version bump.** Run `versions.sh` and `compare_versions.jl`; the builtins rows
+  (`versions/*/builtins_*.tsv`) are what stage 1's `tfunc` column would hold. `probes/typeegal_errors.jl`
+  shows whether the `TypeEgal` error text is fixed.
+- **The `TypeEgal` error text** is written up for the Julia patches work in `typeegal.md`; nothing was
+  filed upstream.
+

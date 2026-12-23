@@ -10,7 +10,8 @@
 > - **`Vector{Any}` first is not cheap.** It refuses every test program that reaches an inference site:
 >   154 of the 491 (31.4%), and 27 of the 377 doctests (7.2%). `Vector{T}` for `Int64`, `Float64` and
 >   `Bool` alone brings that down to 99 (20.2%) and 9 (2.4%). **Chosen:** bring concrete `Vector{T}`
->   for M4's types forward from M9, before M8's comprehension item.
+>   for M4's types forward from M9, before M8's comprehension item. It needs RFC 05's closed instances,
+>   which RFC 05's review also puts before M8.
 > - **Stage 1 still meets new rules.** On 1,200 new held-out cases, the corrected fragment, unchanged,
 >   differs from Julia on 9 (7.5 per 1,000) and refuses 201. The 9 need 2 new rules and one fix.
 >   **Chosen:** refuse until stage 2, and revisit after M9 with M8's own refusal counts. The reason is
@@ -29,6 +30,8 @@
 >   patches build. **Chosen:** a bug, for the Julia patches work (`../reviews/06/typeegal.md`). The
 >   element types and type parameters that show it are 1.14's design.
 > - **Proved:** `infer` with stage 0 in `eval` (item 4); a planted `some Any` is refused.
+> - **`none` is `thrown unsupported`,** which RFC 01's revision makes uncatchable, not a run-level abort.
+>   RFC 01's review left this choice to RFC 06.
 > - **Corrected:** over an array, `findall` never consults inference. LinearAlgebra, which the default
 >   image loads, has 54 `promote_op` calls, and stage 0's rule already covers them.
 
@@ -219,7 +222,7 @@ reaches uses that host's compiler and tables.
 1. **One interface, returning Julia's raw answer.**
 
    ```
-   specs.infer : Defs → World → Callee → ArgTypes → Option Type      -- none ⇒ aborted unsupported
+   specs.infer : Defs → World → Callee → ArgTypes → Option Type      -- none ⇒ thrown unsupported
    ```
 
    It returns what `Compiler.return_type` returns, widened to a type, **without**
@@ -230,8 +233,10 @@ reaches uses that host's compiler and tables.
      applies `promote_typejoin_union`;
    - `promote_op` sites take its answer as it is.
 
-   `none` becomes `aborted unsupported`, the abort RFC 01 proposes (until RFC 01 lands, today's
-   `unsupported`, `base/specs/Lib.antt:116` at `4b500b9`). `infer` also returns `none` whenever a
+   `none` becomes `thrown unsupported` (`base/specs/Lib.antt:116` at `4b500b9`), the outcome of every
+   construct Verne doesn't support, which RFC 01's revision makes uncatchable. It isn't a run-level
+   abort: that is for fuel, a resource limit, while `none` is the same for every fuel. So `infer`'s
+   callers need no change when RFC 01 lands. `infer` also returns `none` whenever a
    subtype or intersection query it makes gives RFC 05's "gave up". `World` is the caller's world.
    `Defs` carries any per-module `max_methods` setting.
 
@@ -458,11 +463,16 @@ The follow-up answered four of the review's questions, and the verdict records e
 
 ## Related proposals
 
-- **RFC 01, Honest outcomes:** adds `aborted` (out of fuel, unsupported, a type query that gave up) as a
-  separate outcome no handler can catch. `infer`'s `none` lifts to it.
+- **RFC 01, Honest outcomes:** Verne's limits are never caught. Its review (branch `review/rfc-01`)
+  keeps "not supported" as `thrown unsupported`, with `catchable unsupported = false`, and asks RFC 06 to
+  choose between that and a run-level abort. **Chosen:** `thrown unsupported`, as Proposal 1 says, since
+  `none` is a construct Verne doesn't support and not a resource limit.
 - **RFC 05, Stage B types:** the spec of `<:` with type variables is an algorithm that can give up,
   through a three-valued `Verdict`. `infer` returns `none` whenever a query inside it gives "gave up";
   item 1 of the proposal now says so.
+  - The choice of `Vector{T}` for M4's types before M8's comprehension item needs RFC 05's closed
+    instances (its proposal 8; review branch `review/rfc-05`). That review puts them before #27's
+    `Vector{Any}`, so the two choices agree.
 - **RFC 07, Staged top level:** non-constant globals are untyped to inference
   (`k = 1; [x + k for x in Int[]]` prints `Any[]`), while `const` ones have their value's type. Whatever
   RFC 07 does with globals must keep that distinction visible to `infer`.
@@ -497,8 +507,8 @@ conformance generator. The `convert` error text goes to the Julia patches work
 > Verne takes that answer from one specified partial function, `infer`
 > (`crates/verne/eval/specs/Infer.antt`):
 > - It is a function of the definitions, the caller's world, the callee and the argument types.
-> - Where `infer` gives no answer, the program is refused (`unsupported`, and RFC 01's `aborted` once it
->   exists). Verne never makes an element type up, not even a sound one such as `Any`.
+> - Where `infer` gives no answer, the program is refused with `unsupported`, which no handler catches
+>   (RFC 01). Verne never makes an element type up, not even a sound one such as `Any`.
 > - An answer `infer` gives must be what the reference prints: Julia 1.14.0's `Compiler`, run as the
 >   conformance harness runs it (RFC 08's profile), with each consultation folded into compiled code or
 >   made at run time as the reference does it.
@@ -583,7 +593,7 @@ Julia version moves the answers, how often the corrected fragment meets a new ru
    (`eval/specs/Process.antt:62`), the caller's world, a callee and argument types, returning an optional
    type. Stage 0 answers `none` to every query. Add the Rattle function with that contract. Its doc says
    that each collection site M8 adds calls it, and on `none` stops with today's `unsupported`
-   (`base/specs/Lib.antt:116`) until RFC 01's `aborted` exists. Nothing on `main` calls it yet, so no
+   (`base/specs/Lib.antt:116`), which RFC 01 makes uncatchable. Nothing on `main` calls it yet, so no
    other code changes. **[inferred]** New files `eval/specs/Infer.antt` and `eval/src/infer.rt`.
    - Starts from: nothing on the branch.
    - Forecast: the RFC's "one interface" (Decide by: "Cost now"). **[inferred]** Under 100 lines, one or
@@ -613,8 +623,9 @@ Not part of this follow-up, because they need M8's comprehension item (#27), whi
 0's refusal at each collection site, and the one-sided conformance generator run against Verne. Stage 1
 in Rattle, if chosen, waits until after M9, as Decide by says.
 
-**Depends on:** nothing. Item 4 uses today's `unsupported` in place of RFC 01's `aborted`. It needs no
-`Verdict` from RFC 05, since stage 0 makes no subtype query.
+**Depends on:** nothing. Item 4 uses today's `unsupported`, which is what RFC 06 chose (Proposal 1). It
+needs no `Verdict` from RFC 05, since stage 0 makes no subtype query. The `Vector{T}` choice of item 5
+needs RFC 05's closed instances.
 
 **Touches:** `docs/frontier/reviews/06/` (new scripts and results; `run.jl` and `random_cases.jl` gain a
 version argument); new `eval/specs/Infer.antt` and `eval/src/infer.rt`; `eval/src/lib.rt` and
@@ -667,7 +678,7 @@ Checked against `7f00e9a` (then `main`) and Julia 1.14.0-rc1. "Corpus" means
 | `f isa Type` "is answered" | partly | yes, but through `promote_typejoin_union`: a `UnionAll` gives `Any` |
 | Stage 1 rules (builtins as types, branches joined by `promote_typejoin_union`) | wrong | the experiment: 14 of 107 answers differ, and 11 of 136 held-out answers |
 | Decide by: before M8's first collection layer | confirmed, sharpened | the comprehension item of #27. No earlier output depends on inference: no `map` or `collect` builtin (`Builtins.antt:46-99`; 46-103 at `4b500b9`, *follow-up*); #740 is M6's `typeof`/`isa`/`<:`, not a collection |
-| Related: RFC 01 `aborted`, RFC 05 `Verdict` | confirmed | `rfcs/01-honest-outcomes.md:89-104`; `rfcs/05-stage-b-types.md:126,214` |
+| Related: RFC 01 `aborted`, RFC 05 `Verdict` | confirmed; *follow-up:* RFC 01's review keeps `thrown unsupported`, which RFC 06 now takes | `rfcs/01-honest-outcomes.md:89-104`; `rfcs/05-stage-b-types.md:126,214` |
 | *Follow-up:* "a `findall` with no hits" reaches inference (Problem; Evidence: `array.jl:2814`) | wrong for arrays | The review's `results.tsv` row `C-findall-empty-result` prints `Int64[]`, but the counter records no consultation (`count/cases_check.txt`): line 2819 broadcasts the predicate, and `findall(::AbstractArray{Bool})` at 2866 takes the indices. The generic method at 2812, whose `@default_eltype` is 2814, is reached only by collections that aren't arrays, as in `findall(x -> x > 5, (x for x in [1, 2]))` |
 | *Follow-up:* Base's consultations are all in `base/` | partly | LinearAlgebra, which the default image loads, has 54 `promote_op` calls (`count/stdlib_sites.txt`). `matop_dest` at `matmul.jl:136` gives `Any[1 2; 3 4] * Any[1, 2]` its `Any[5, 11]`. Proposal 2's rule covers them |
 | *Follow-up:* the default mode pins the element types | partly | A top-level `promote_op` runs inference at run time in the default mode, `-O1` and `-O0`: `Core.TypeEgal{Bool}` there, and `DataType` inside a function (`wide_results.tsv`, `W-0195`) |
