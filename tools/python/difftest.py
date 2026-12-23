@@ -707,8 +707,10 @@ def gen_type_run_program(c):
     `S <: T` and `R <: S <: T` printed, over values (integers, floats, `Bool`s, `nothing`, tuples, the
     structs' instances, functions, symbols) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
     (`Union{…}`, `Tuple{…}`, `Type{Int}`, nested), and the defined
-    ones). A struct's field by its name (`S0(3).x`). Now and then it ends with a `TypeError` (`isa` or
-    `<:` given a value that isn't a type) or a `FieldError`."""
+    ones). A struct's field by its name (`S0(3).x`), and its type (`fieldtype(S0, 1)`, `fieldtype(S0, :x)`).
+    `convert(T, v)` among Int64, Float64 and Bool, and to abstract types `v` is already in (an inexact one
+    is an `InexactError`). Now and then it ends with a `TypeError` (`isa` or `<:` given a value that isn't
+    a type) or a `FieldError`."""
     abstract = [b"Any", b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat"]
     types = abstract + [b"Int", b"Int64", b"Bool", b"Float64", b"Nothing", b"Function", b"Unsigned",
              b"Union{Int, Bool}", b"Union{Nothing, Float64}", b"Tuple{}", b"Tuple{Int, Bool}", b"Tuple{Integer, Any}",
@@ -730,8 +732,10 @@ def gen_type_run_program(c):
         structs.append(name)
     ty = lambda: types[c.draw(len(types) - 1)]
     val = lambda: values[c.draw(len(values) - 1)]
+    conv_types = [b"Int", b"Int64", b"Float64", b"Bool", b"Real", b"Number", b"Any"]
+    conv_values = [b"1", b"0", b"-7", b"2.5", b"2.0", b"0.0", b"-0.0", b"1.0", b"true", b"false", b"9007199254740993"]
     for _ in range(1 + c.draw(5)):
-        k = c.draw(4)
+        k = c.draw(6)
         if k == 0:
             stmts.append(b"println(typeof(" + val() + b"))")
         elif k == 1:
@@ -742,6 +746,10 @@ def gen_type_run_program(c):
             stmts.append(b"println(" + ty() + b" <: " + ty() + b")")
         elif k == 4 and structs:
             stmts.append(b"println(" + structs[c.draw(len(structs) - 1)] + b"(%d).x)" % c.draw(9))
+        elif k == 5:
+            stmts.append(b"println(convert(" + conv_types[c.draw(len(conv_types) - 1)] + b", " + conv_values[c.draw(len(conv_values) - 1)] + b"))")
+        elif k == 6 and structs:
+            stmts.append(b"println(fieldtype(" + structs[c.draw(len(structs) - 1)] + [b", 1))", b", :x))"][c.draw(1)])
         else:
             stmts.append(b"println(" + ty() + b" <: " + ty() + b" <: " + ty() + b")")
     if c.draw(7) == 0:

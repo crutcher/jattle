@@ -2,13 +2,18 @@
 -- function by which every evaluator runs a builtin, `run_builtin`: `eval_ir`'s `invoke`, `reval`'s
 -- `invoke_r`, and the tree evaluator's `named_call` (on its state's definitions). One function, so that
 -- lowering's refinement theorem and Front each split on it once, not once per path.
-from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list, inexact_error
+use Rattle.base.specs.Float64 as f64
+from RattleIeee.Float use Float
+from native.Bool use leb
+from std.Bool use true
+from Rattle.types.types use Nominal, builtins-INT64, builtins-FLOAT64, builtins-BOOL
 use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, length
@@ -99,13 +104,77 @@ getproperty_of nothing (symbol x) ds = (thrown (field_error (bytes "Nothing") x 
 getproperty_of (symbol y) (symbol x) ds = (thrown (field_error (bytes "Symbol") x []), ds)
 getproperty_of v w ds = (thrown unsupported, ds)
 
--- The process operations on the definitions alone (`typeof`, `isa`, `<:`): their outcome, and the
+-- ---- `fieldtype` and `convert` (#740, the converting constructor)
+
+-- The declaration a type's handle names, if the type is a nominal one.
+abbrev pub decl_of : List Node → ℕ → Option ℕ
+decl_of st h = elim (get_elem? st h) [
+  | some (Nominal d) ↦ some d
+  | some other ↦ none
+  | none ↦ none
+]
+
+-- Declaration `d`'s field `k`'s type, as a type value (`Any` for an untyped field).
+abbrev pub ftype_at : Defs → ℕ → ℕ → Outcome
+ftype_at ds d k = elim (get_elem? (Defs.decls ds) d) [
+  | some dc ↦ elim (get_elem? (Decl.ftypes dc) k) [
+      | some h ↦ ok (typ h (show_type (Defs.store ds) (Defs.decls ds) h))
+      | none ↦ thrown unsupported
+    ]
+  | none ↦ thrown unsupported
+]
+
+-- `fieldtype(T, i)` and `fieldtype(T, :x)`: a struct's declared field type. Julia's `BoundsError` for a
+-- field it hasn't, and its `TypeError` for a `T` that isn't a type, aren't supported.
+abbrev pub fieldtype_of : Value → Value → Defs → Outcome
+fieldtype_of (typ h n) (int w) ds = elim (decl_of (Defs.store ds) h) [
+    | some d ↦ cond (leb 1 w) (ftype_at ds d (w - 1)) (thrown unsupported)
+    | none ↦ thrown unsupported
+  ]
+fieldtype_of (typ h n) (symbol x) ds = elim (decl_of (Defs.store ds) h) [
+    | some d ↦ elim (find_field (fields_of (Defs.decls ds) d) x 0) [ | some k ↦ ftype_at ds d k | none ↦ thrown unsupported ]
+    | none ↦ thrown unsupported
+  ]
+fieldtype_of v w ds = thrown unsupported
+
+-- `Bool(x)` of a float: `false` for ±0.0, `true` for 1.0, else `InexactError`.
+abbrev pub bool_of_float : Float → Outcome
+bool_of_float x = cond (f64.feq x (f64.to_float 0)) (ok (bool false))
+  (cond (f64.feq x (f64.to_float 1)) (ok (bool true)) (thrown (inexact_error (bytes "Bool") (float x))))
+
+-- `Bool(i)` of an Int64: 0 and 1, else `InexactError`.
+abbrev pub bool_of_int : ℕ → Outcome
+bool_of_int w = cond (eqb w 0) (ok (bool false)) (cond (eqb w 1) (ok (bool true)) (thrown (inexact_error (bytes "Bool") (int w))))
+
+-- The Int64 a Bool converts to.
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- Julia's conversions among Int64, Float64 and Bool (`Int64(2.5)` is an `InexactError`), to the type
+-- whose handle is `h`, of a value that isn't one already. Any other isn't supported: Julia's
+-- `MethodError` (whose candidates name Base's methods), or a conversion to an abstract type.
+abbrev pub convert_num : ℕ → Value → Outcome
+convert_num h (float x) = cond (eqb h builtins-INT64) (f64.to_int x) (cond (eqb h builtins-BOOL) (bool_of_float x) (thrown unsupported))
+convert_num h (int w) = cond (eqb h builtins-FLOAT64) (ok (float (f64.to_float w))) (cond (eqb h builtins-BOOL) (bool_of_int w) (thrown unsupported))
+convert_num h (bool b) = cond (eqb h builtins-INT64) (ok (int (bit b)))
+  (cond (eqb h builtins-FLOAT64) (ok (float (f64.to_float (bit b)))) (thrown unsupported))
+convert_num h v = thrown unsupported
+
+-- `convert(T, x)`: `x` itself if it is a `T` (its type, interned, a subtype of `T`), else `convert_num`.
+abbrev pub convert_of : Value → Value → Defs → Outcome × Defs
+convert_of (typ h n) v ds =
+  with_type (λ st k. cond (sa.is_sub st (Defs.decls ds) k h) (ok v) (convert_num h v)) (t.typeof_v (Defs.store ds) v) ds
+convert_of w v ds = (thrown unsupported, ds)
+
+-- The process operations on the definitions alone (`typeof`, `isa`, `<:`, `fieldtype`, `convert`): their outcome, and the
 -- definitions after (a type it makes is interned into their store).
 abbrev pub call_defs : List ℕ → List Value → Defs → Outcome × Defs
 call_defs n vs ds =
   cond (eqb (b.op_of n) 42) (on1 typeof_of vs ds)
     (cond (eqb (b.op_of n) 43) (on2 isa_of vs ds)
-      (cond (eqb (b.op_of n) 44) (on2 sub_of vs ds) (thrown unsupported, ds)))
+      (cond (eqb (b.op_of n) 44) (on2 sub_of vs ds)
+        (cond (eqb (b.op_of n) 47) (on2 (λ v w e. (fieldtype_of v w e, e)) vs ds)
+          (cond (eqb (b.op_of n) 48) (on2 convert_of vs ds) (thrown unsupported, ds)))))
 
 -- ---- Mutable instances' fields (#740, mutable structs layer 2b)
 
