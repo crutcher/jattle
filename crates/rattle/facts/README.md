@@ -63,10 +63,15 @@ statement does.
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
 - **A `Vec` used as a stack** (its end the head of a spec's reversed list, #361):
   - `snoc-rev xs x`: `reverse (xs ++ [ x ]) ≡ x ∷ reverse xs`. A push.
+  - `split-last xs last`: with `x` its last, `xs ≡ take (length xs - 1) xs ++ [ x ]`. A pop, unreversed.
   - `pop-rev xs pos last`: with `xs` not empty and `x` its last, `reverse xs ≡ x ∷ reverse (take (length xs - 1) xs)`. A pop.
 
   A loop that pushes `none`s onto a `Vec` (a frame's undefined slots) uses `replicate-snoc`; one that
   pops a stack uses `pop-rev`. Seven crates had proved their own copies before these were shared.
+- `drop-set xs i v lt`: `drop i (set xs i v) ≡ v ∷ drop (i + 1) xs`. What is left from a place just written.
+- `get_or-found l i d at`: from `get_elem? l i ≡ some x`, `get_or l i d ≡ x`, whatever the default.
+- **Already in the libraries, so not here:** an element at an index below the length is Rattle core's `has_some`, and
+  an empty list from its length is `native.List`'s `length-eq-zero_iff`.
 
 ### `Arith`
 - **Powers**
