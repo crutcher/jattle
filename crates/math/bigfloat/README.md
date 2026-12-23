@@ -20,8 +20,6 @@ the mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `to_f64(mode)` | `specs.to_f64_bits`, MPFR's `mpfr_get_d`: the binary64 pattern. The last kept bit is at `max(e - 53, -1074)` (53 bits, or the unit 2^-1074 below the normal range), the digits there rounded by `nat`'s `rounded` (`Nat::round_at`), a carry moving up one place, and past the largest finite value an infinity or, toward zero, that value. NaN gives `0x7FF8000000000000`. |
 | `from_binary(negative, digits, e, p, mode)` | `specs.round_exact` of `± digits × 2^e`, rounded once (a hex or binary literal's value, #95); `from_bigint` then `ldexp` would round twice near the bottom of the range. `|e| ≤ 2^64`. |
 | `from_decimal(negative, digits, e, p, mode)` | `specs.decimal_value`: the decimal `± digits × 10^e` rounded to `p` bits, an integer when `e ≥ 0` and otherwise the ratio `digits / 10^-e` (`ratio_value`, through the `ratio` that `div` uses too). What `parse` gives a decimal. `e` is bounded by `DECIMAL_LIMIT` (30,000), past which exact powers of ten are too large (#253). |
-| `text::parse(text, p, mode)` | `specs.Text.parse_result`: trailing whitespace stripped, and the rest read by MPFR's `mpfr_set_str` grammar in base 0 (`specs/Text.antt` says which spaces, and where the rules come from; the module moves to util, #778). `Err(Invalid)` for text the grammar refuses, a 0 byte included; `Err(TooLarge)` past a decimal exponent of 30,000 or a binary one of 2^64 (#253). Decimals round through `from_decimal`, and hex and binary numbers through `round_exact`. |
-| `text::to_text(x)` | `specs.Text.text_of`: MPFR's `%Re` (`sig_digits p = 1 + ceil(p·log₁₀2)` digits, to nearest, ties to even), prettified (trailing zeros stripped; plain for decimal exponents from -4 to 5, `d.ddde±X` otherwise). `NaN`, `Inf`, `-Inf`, `0.0`, `-0.0`. `None` past a precision of 2^16, or a binary exponent or decimal scale of 2^17 (#253). `text::sci` gives the digits and exponent alone. |
 | `mul(other, p, mode)` | `specs.mul_value`, MPFR's `mpfr_mul`: NaN with a NaN or for `0 × ∞`; infinities and zeros take the signs' exclusive or; otherwise the exact product `m1·m2 × 2^(e1 - p1 + e2 - p2)` rounded. The result has the given precision, not the operands'. |
 | `add(other, p, mode)`, `sub(other, p, mode)` | `specs.add_value`, MPFR's `mpfr_add` (`sub` adds `neg_big` of `other`): NaN with a NaN or for `∞ - ∞`; an infinity with an infinity; a zero's partner rounded to `p`; zeros of one sign keep it. Otherwise `specs.sum_value`: both operands at the lower exponent, added or subtracted by sign, and rounded; an exact zero is `-0` under `Down` and `+0` otherwise. |
 | `div(other, p, mode)` | `specs.div_value`, MPFR's `mpfr_div`: NaN with a NaN, for `0/0` and `∞/∞`; an infinity for `∞/x` and `x/0`; a zero for `0/x` and `x/∞`; each signed by the signs' exclusive or. Otherwise `specs.ratio_value`: the quotient `p + 2 + width b` bits further, doubled, with a sticky bit for a remainder, rounded. |
@@ -32,10 +30,11 @@ the mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `eq`, `lt`, `le`, `total_cmp` | IEEE's `==`, `<`, `<=` (`specs.eq_value`, `lt_value`, `le_value`: false with a NaN, `-0 == 0`), and a total order (`specs.total_cmp`: NaN above all and equal to itself, `-0` below `+0`). `specs.real_cmp` orders values exactly; the code compares MPFR exponents first (`mag-above`), and aligns mantissas only at one exponent. |
 | `to_bigint(mode)` | `specs.to_int_value`: the value rounded to an integer by `mode` (truncation is `ToZero`, the floor `Down`, the ceiling `Up`): exact for `k ≥ 0`, otherwise the mantissa rounded at `2^-k` by `Nat::round_at`. `None` for NaN and the infinities, and past a binary exponent of 2^32. |
 | `precision()` | the value's precision |
+| `parts()` | the value's class, sign, mantissa and exponent, proved to be what `specs.as_big` makes its value of, in the canonical form (`specs.Canonical`): how another crate reads a value (#778) |
 | `class()`, `is_negative()`, `mantissa()`, `exponent()` | the representation, for drivers and tests |
 
 
-Every operation in #97's list is done. The stated limits on text (#253) are the open part.
+Every operation in #97's list is done. Text is [`numtext`](../../util/numtext)'s (#778).
 
 ## Semantics (`specs/Lib.antt`)
 
