@@ -85,6 +85,8 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
 | `walk ci k i m` | `k` statements from statement `i`, each going where it sends control: `at j m'`, or `ended r m'`. |
 | `run_from-walk` | A run with `k + f` fuel is `walk` for `k` statements, then the rest with `f` (`resume`). |
 | `walk-append` | Walks compose: `j + k` statements are `j`, then `k` (`then_walk`). |
+| `run_from-mono` | A run with no method bodies that ended (its result isn't `out_of_fuel`) ends the same, in the same machine, with more fuel (#346). |
+| `eval_ir-mono` | So `eval_ir g` is `eval_ir f`, result and process, for any `g ≥ f`, wherever `eval_ir f` didn't run out. |
 
 ## How it is checked
 
