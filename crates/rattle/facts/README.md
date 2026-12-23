@@ -35,7 +35,7 @@ statement does.
 | `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
-| `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, and invariants kept through `bind` and `each` (#838). |
+| `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
 | `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
 
 ### `Lists`
@@ -131,8 +131,12 @@ Before a lemma lands here, its first user has to use it.
   transitive, `keeps-ret`, `keeps-throw`, `keeps-bind` and `keeps-each` prove it from the parts, so a
   spec built from these needs no invariant lemma of its own. `Same N` (a measure unchanged) is the
   commonest `R`, with `same-refl` and `same-trans`.
-- **Not here:** the bridges from a crate's own carriers (`lower`'s reval). Those live in that crate.
-  #838 has the design and why existing specs aren't rewritten.
+- **Through a view:** a spec whose outcome type is its own (reval's `Flow`) binds through a view
+  `A → Option B` instead of converting to `Step`: `bind_view`, `cons_view` and `each_view`, with
+  `keeps-bind-view` and `keeps-each-view`. They compute as the hand-written splits did, so proofs by
+  `refl` keep working. A catch is a bind through another view (reval's `loop_view`).
+- **Not here:** the bridges from a crate's own carriers (`lower`'s `proofs/RevalMonad.antt`). Those
+  live in that crate. #838 has the design.
 
 ### `Zoo`
 

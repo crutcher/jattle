@@ -8,6 +8,7 @@
 from Prim.Native.Nat use ℕ
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Option use Option, some, none
 
 -- ---- The monad
 
@@ -114,3 +115,57 @@ same-refl N s = refl
 
 pub same-trans : {S : Type 0} (N : S → ℕ) (a b c : S) → Same N a b → Same N b c → Same N a c
 same-trans N a b c ab bc = bc ∙ ab
+
+-- ---- Bind through a view (#838's migration spike)
+
+-- A spec's own carrier `R` (reval's `Flow`) read through a view: `some a` is a result, which goes on to
+-- `k`; anything else passes through as it is. Unlike converting `R` to a `Step` and back, this keeps
+-- the spec's computation: with `view (c v) = some v`, `bind_view view (c v, s) k` is `k v s` by
+-- computation, so proofs that relied on it need no rewriting.
+-- On the view's answer: a result goes on to `k`; `none` passes `r` through.
+abbrev pub view_step : {S R A : Type 0} → Option A → R × S → (A → S → R × S) → R × S
+view_step (some a) r k = k a r.1
+view_step none r k = r
+
+abbrev pub bind_view : {S R A : Type 0} → (R → Option A) → R × S → (A → S → R × S) → R × S
+bind_view view r k = view_step (view r.0) r k
+
+pub keeps-view-step : {S R A : Type 0} (Rel : S → S → Type 0) → ((a b c : S) → Rel a b → Rel b c → Rel a c)
+    → (o : Option A) (r : R × S) (t : S) (k : A → S → R × S) → Rel t r.1 → ((a : A) (u : S) → Rel u (k a u).1)
+    → Rel t (view_step o r k).1
+keeps-view-step Rel tr (some a) r t k hr hk = tr t r.1 (k a r.1).1 hr (hk a r.1)
+keeps-view-step Rel tr none r t k hr hk = hr
+
+pub keeps-bind-view : {S R A : Type 0} (Rel : S → S → Type 0) → ((a b c : S) → Rel a b → Rel b c → Rel a c)
+    → (view : R → Option A) (r : R × S) (t : S) (k : A → S → R × S) → Rel t r.1 → ((a : A) (u : S) → Rel u (k a u).1)
+    → Rel t (bind_view view r k).1
+keeps-bind-view Rel tr view r t k hr hk = keeps-view-step Rel tr (view r.0) r t k hr hk
+
+-- `mapM` through a view: each element's action in order, a result consed on with `cons`, anything else
+-- ending the walk as `halt` of it. With the spec's own carriers (reval's `Flow` and `Vals`), it computes
+-- as the spec's hand-written recursion did.
+abbrev pub view_cons : {S R A V : Type 0} → Option A → (A → V → V) → (R → V) → R × S → (S → V × S) → V × S
+view_cons (some a) cons halt r rest = (cons a (rest r.1).0, (rest r.1).1)
+view_cons none cons halt r rest = (halt r.0, r.1)
+
+abbrev pub cons_view : {S R A V : Type 0} → (R → Option A) → (A → V → V) → (R → V) → R × S → (S → V × S) → V × S
+cons_view view cons halt r rest = view_cons (view r.0) cons halt r rest
+
+abbrev pub each_view : {S R A V X : Type 0} → (R → Option A) → (A → V → V) → (R → V) → V → (X → S → R × S) → List X → S → V × S
+each_view view cons halt nil f [] s = (nil, s)
+each_view view cons halt nil f (x ∷ xs) s = cons_view view cons halt (f x s) (each_view view cons halt nil f xs)
+
+-- Its invariant rule: every element's action keeps `Rel`, so the walk does.
+pub keeps-view-cons : {S R A V : Type 0} (Rel : S → S → Type 0) → ((a b c : S) → Rel a b → Rel b c → Rel a c)
+    → (o : Option A) (cons : A → V → V) (halt : R → V) (r : R × S) (rest : S → V × S) (t : S)
+    → Rel t r.1 → ((u : S) → Rel u (rest u).1) → Rel t (view_cons o cons halt r rest).1
+keeps-view-cons Rel tr (some a) cons halt r rest t hr hrest = tr t r.1 (rest r.1).1 hr (hrest r.1)
+keeps-view-cons Rel tr none cons halt r rest t hr hrest = hr
+
+pub keeps-each-view : {S R A V X : Type 0} (Rel : S → S → Type 0) → ((s : S) → Rel s s) → ((a b c : S) → Rel a b → Rel b c → Rel a c)
+    → (view : R → Option A) (cons : A → V → V) (halt : R → V) (nil : V) (f : X → S → R × S)
+    → ((x : X) (u : S) → Rel u (f x u).1) → (xs : List X) (s : S) → Rel s (each_view view cons halt nil f xs s).1
+keeps-each-view Rel rf tr view cons halt nil f hf [] s = rf s
+keeps-each-view Rel rf tr view cons halt nil f hf (x ∷ xs) s =
+  keeps-view-cons Rel tr (view (f x s).0) cons halt (f x s) (each_view view cons halt nil f xs) s (hf x s)
+    (λ u. keeps-each-view Rel rf tr view cons halt nil f hf xs u)
