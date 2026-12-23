@@ -43,7 +43,7 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   difference, shrunk. Exponents are drawn small, near a precision's width, and near MPFR's exponent
   range. There is no regressions file yet; `--save` starts one in `tests/difftest/bigfloat/`.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
-  `crates/math/bigfloat/` or `tools/difftest*` changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
+  `crates/math/bigfloat/`, `tools/python/difftest.py` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
 - **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
   are those of `difftest.py` and of `bigfloat.jl`.
