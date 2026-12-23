@@ -193,7 +193,7 @@ PY
 
   if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
     for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
-      if echo "$changed" | grep -qE "^($(python3 tools/python/crate_dirs.py "$crate")/|tools/difftest)"; then
+      if echo "$changed" | grep -qE "^($(python3 tools/python/crate_dirs.py "$crate")/|tests/drivers/$crate/|tools/difftest)"; then
         step "A short comparison of $crate with Julia $reference_julia"
         tools/python/difftest.py "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
       fi
