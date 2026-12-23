@@ -30,6 +30,24 @@ end
 
 readrows(path) = isfile(path) ? [split(l, '\t') for l in eachline(path)] : Vector{SubString{String}}[]
 
+# Identical rows of one program merged, in order of first appearance, the number of copies as a last
+# field `n=K` when K > 1 (one doctest makes the same result 100,000 times). Rows already merged keep
+# their count.
+function compact(path)
+    counts = Dict{Vector{String},Int}(); order = Vector{String}[]
+    for r in readrows(path)
+        n = startswith(r[end], "n=") ? parse(Int, r[end][3:end]) : 1
+        k = String.(startswith(r[end], "n=") ? r[1:end-1] : r)
+        haskey(counts, k) || push!(order, k)
+        counts[k] = get(counts, k, 0) + n
+    end
+    open(path, "w") do io
+        for k in order
+            println(io, join(counts[k] > 1 ? [k; "n=$(counts[k])"] : k, '\t'))
+        end
+    end
+end
+
 # ---- the review's 152 cases: the counter's check
 
 include(joinpath(HERE, "cases.jl"))
@@ -108,15 +126,23 @@ const TEST_FILES = ["arrayops", "iterators", "functional", "strings/basic", "str
 function run_tests(files = TEST_FILES)
     testdir = joinpath(Sys.BINDIR, "..", "share", "julia", "test")
     dir = mktempdir()
-    out = joinpath(OUTDIR, "tests.tsv"); rm(out; force = true)
-    logs = joinpath(OUTDIR, "tests_logs"); mkpath(logs)
+    out = joinpath(OUTDIR, "tests.tsv")
+    # rerunning some files replaces only their rows
+    keep = [r for r in readrows(out) if !any(n -> startswith(r[2], "T:" * n * " |"), files)]
+    open(out, "w") do io
+        foreach(r -> println(io, join(r, '\t')), keep)
+    end
+    # each file's output, for reading failures; not kept with the counts
+    logs = joinpath(tempdir(), "rfc06_tests_logs"); mkpath(logs)
     asyncmap(files; ntasks = 3) do name
         path = abspath(joinpath(testdir, name * ".jl"))
         runner = joinpath(dir, "run_" * replace(name, '/' => '_') * ".jl")
         write(runner, """
             using Test, Random
             @testset $(repr(name)) begin
-                m = Module(:CountTest)
+                # a module made as rc1's test/testdefs.jl makes it: `Module()` would parse the file
+                # as Julia 1.13, and the tests use 1.14's syntax (`+%`)
+                m = @eval(Main, module CountTest end)
                 Core.eval(m, :(using Test, Random))
                 Base.include(m, $(repr(path)))
             end
@@ -133,6 +159,7 @@ function run_tests(files = TEST_FILES)
             end
         end
     end
+    compact(out)
 end
 
 # ---- the manual's doctests
@@ -207,7 +234,8 @@ function run_manual(pages = MANUAL_PAGES)
                 id = $(repr("M:" * page * ":")) * name
                 RC06.PROGRAM[] = id
                 RC06.emit("program", id)
-                mod = Module(:Doctest)
+                # made as rc1's test/testdefs.jl makes a module: `Module()` parses as Julia 1.13
+                mod = Core.eval(Main, :(module Doctest end))
                 for src in inputs
                     try
                         redirect_stdout(devnull) do
@@ -231,6 +259,7 @@ function run_manual(pages = MANUAL_PAGES)
             end
         end
     end
+    compact(out)
 end
 
 function main(args)
@@ -239,7 +268,8 @@ function main(args)
     what == "cases" ? run_cases() :
     what == "tests" ? run_tests(length(args) > 1 ? args[2:end] : TEST_FILES) :
     what == "manual" ? run_manual(length(args) > 1 ? args[2:end] : MANUAL_PAGES) :
-    error("cases, tests or manual")
+    what == "compact" ? foreach(f -> compact(joinpath(OUTDIR, f * ".tsv")), args[2:end]) :
+    error("cases, tests, manual or compact")
 end
 
 abspath(PROGRAM_FILE) == @__FILE__() && main(ARGS)

@@ -46,6 +46,7 @@ const ORIG = Base.Compiler.return_type
 const HARNESS_FILES = Set{String}(split(get(ENV, "COUNT_HARNESS", ""), ':'; keepempty = false))
 # The testset depth of a file's top level: 1 when the runner wraps the file in a testset.
 const TEST_DEPTH = parse(Int, get(ENV, "COUNT_TEST_DEPTH", "0"))
+const DEBUG = get(ENV, "COUNT_DEBUG", "") == "1"   # print each counted result's frames to stderr
 
 function program_id()
     t = TOP_TESTSET[]
@@ -61,7 +62,10 @@ isbasefile(f::String) = !isabspath(f) || occursin("/share/julia/base/", f) ||
     occursin("/share/julia/stdlib/", f) || occursin("/share/julia/Compiler/", f) ||
     occursin("/share/julia/JuliaLowering/", f)
 iscounter(fr) = String(fr.file) == COUNTER_FILE
-isprogram(fr) = (f = String(fr.file); !isbasefile(f) && f != COUNTER_FILE && !(f in HARNESS_FILES))
+# `@test ex` splices the program's `ex` into a frame filed under Test.jl: that frame is the program's.
+isprogram(fr) = (f = String(fr.file);
+    (!isbasefile(f) && f != COUNTER_FILE && !(f in HARNESS_FILES)) ||
+    (fr.func === Symbol("macro expansion") && (endswith(f, "/Test.jl") || f == "Test.jl")))
 loc(fr) = string(fr.func, " ", basename(String(fr.file)), ":", fr.line)
 
 # A frame's function name without Julia's decorations (`#_accumulate_promote_op#kw_body#1065`).
@@ -70,6 +74,7 @@ fname(fr) = (p = split(string(fr.func), '#'; keepempty = false); isempty(p) ? ""
 # Walk the frames below index `i` (the site's frame). Returns (:program, entry) when program code
 # comes first, (:internal, site) when another hooked site does, (:startup, "") otherwise. Frames of
 # the same site (a keyword method's body and its wrapper) are skipped.
+istest(fr) = (f = String(fr.file); endswith(f, "/Test.jl") || f == "Test.jl")
 function owner(st, i)
     j0 = i + 1
     while j0 <= length(st) && iscounter(st[j0]) && fname(st[j0]) == fname(st[i])
@@ -79,8 +84,16 @@ function owner(st, i)
         fr = st[j]
         iscounter(fr) && return (:internal, loc(fr))
         if isprogram(fr)
-            e = st[j-1]
-            return (:program, j - 1 < j0 ? fname(st[i]) : loc(e))
+            if istest(fr)
+                # `@test`'s own code running while the macro expands, not the program's expression
+                k = j
+                while k <= length(st) && istest(st[k]); k += 1; end
+                k <= length(st) && occursin("macro_expansion.jl", String(st[k].file)) && return (:startup, "")
+            end
+            # the entry: the frame the program called, past Test's wrappers (`eval_test_function`)
+            k = j - 1
+            while k >= j0 && istest(st[k]); k -= 1; end
+            return (:program, k < j0 ? fname(st[i]) : loc(st[k]))
         end
     end
     (:startup, "")
@@ -115,6 +128,10 @@ function rec(site::String, consulted::Bool, empty, @nospecialize(T))
             end
         end
         own === :program || return
+        if DEBUG
+            println(stderr, "---- ", site, "  entry ", entry)
+            foreach(fr -> println(stderr, "    ", loc(fr), "  ", fr.file), st[i:min(end, i + 14)])
+        end
         emit("result", program_id(), site, consulted, empty === missing ? "-" : empty, T, entry)
     finally
         BUSY[] = false
