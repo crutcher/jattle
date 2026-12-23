@@ -206,7 +206,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | `node-via` | A node whose clauses reduce to code with a lemma. |
 | `room-at`, `in-range-at`, `ctx-later`, `stable-later` | The premises, carried to a later part. |
 | `reval-len` (`proofs/RevalLen.antt`) | `reval` keeps the number of locals. `values-len` by facts' `State` (`keeps-each`), through the bridge below. |
-| `then-is-bind`, `values-is-each` (`proofs/RevalMonad.antt`) | reval's threading is facts' `State` monad (#838): `then_r` is `bind`, `values_r` is `each` over the parts' flows (`part_steps`), `Vals` is `Step Flow (List Value)`. A new invariant of reval's state follows from `keeps-bind` and `keeps-each`, not a lemma per node. |
+| `then-elim`, `loop-elim`, `set_local-other` (`proofs/RevalMonad.antt`) | reval's threading is facts' `State` monad (#838): `then_r` is `bind_view` through `flow_value`, `values_r` is `each_view`, the `Vals` steps bind through `bind_split`, builtins and global stores are zooms through `process_lens`, and locals are an `Indexed` instance (`local_ix`). They compute as the hand-written splits did; `then-elim` and `loop-elim` state those splits for lemmas written in that shape. An invariant of reval's state follows from the library's rules (`keeps-view-step`, `keeps-split-step`, `keeps-each-view`, `keeps-zoom`), not a lemma per node. |
 
 **The nodes.**
 
