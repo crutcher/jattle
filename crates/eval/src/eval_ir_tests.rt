@@ -618,6 +618,79 @@ fn declares_abstract_types() -> u8
     r.finish()
 }
 
+/// The last declaration's flags, and how many field names and types it has.
+fn last_decl(ds: &[types::Decl]) -> (u32, usize, usize) {
+    let n = ds.len();
+    if n == 0 {
+        return (99, 0, 0);
+    }
+    (ds[n - 1].flags, ds[n - 1].fields.len(), ds[n - 1].ftypes.len())
+}
+
+/// `declare_struct` (#740): a struct bound as a constant, its declaration holding its fields' names and
+/// types; the same declaration again keeping it, another (a field's type changed) replacing it; the
+/// mutable flag; and Julia's error for a supertype that isn't abstract.
+#[test]
+#[partial]
+fn declares_structs() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let mut r = Recorder::new();
+    let int = || Operand::Global(Module::Main, bytes(b"Int"));
+    let any = || Operand::Global(Module::Core, bytes(b"Any"));
+    let fields = || {
+        let mut fs: Vec<Vec<u8>> = Vec::new();
+        fs.push(bytes(b"x"));
+        fs.push(bytes(b"y"));
+        fs
+    };
+    let types = |t: Operand| {
+        let mut ts = Vec::new();
+        ts.push(t);
+        ts.push(Operand::Global(Module::Core, bytes(b"Any")));
+        ts
+    };
+    let next = (types::builtins::COUNT + 2) as u32;
+    let mut s = Vec::new();
+    s.push(Stmt::DeclareStruct(bytes(b"Point"), any(), false, fields(), types(int())));
+    s.push(Stmt::DeclareStruct(bytes(b"Point"), any(), false, fields(), types(int())));
+    s.push(Stmt::Atom(Operand::Global(Module::Main, bytes(b"Point"))));
+    s.push(Stmt::Ret(Operand::Ssa(3)));
+    let (run, p) = run_ir(1000, &code(s, &[]));
+    expect_that!(&mut r, run, eq(returned(Value::Type(next, bytes(b"Point")))));
+    // Declared once, concrete, its fields' names kept.
+    expect_that!(&mut r, p.defs.store.len(), eq(types::builtins::COUNT + 3));
+    expect_that!(&mut r, last_decl(&p.defs.decls), eq((0, 2, 2)));
+    // A field's type changed: a new type, mutable.
+    let mut t = Vec::new();
+    t.push(Stmt::DeclareStruct(bytes(b"Point"), any(), false, fields(), types(int())));
+    t.push(Stmt::DeclareStruct(bytes(b"Point"), any(), true, fields(), types(any())));
+    t.push(Stmt::Atom(Operand::Global(Module::Main, bytes(b"Point"))));
+    t.push(Stmt::Ret(Operand::Ssa(3)));
+    let (run2, p2) = run_ir(1000, &code(t, &[]));
+    expect_that!(&mut r, run2, eq(returned(Value::Type(next + 1, bytes(b"Point")))));
+    expect_that!(&mut r, last_decl(&p2.defs.decls), eq((4, 2, 2)));
+    // Under a concrete type: Julia's error.
+    let mut u = Vec::new();
+    u.push(Stmt::DeclareStruct(bytes(b"B"), int(), false, fields(), types(int())));
+    u.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    let (run3, _) = run_ir(1000, &code(u, &[]));
+    expect_that!(&mut r, run3, eq(threw(Exception::ErrorException(bytes(
+        b"invalid subtyping in definition of B: can only subtype abstract types.")))));
+    // A field's type that isn't a type isn't supported yet (#768).
+    let mut w = Vec::new();
+    let mut odd = Vec::new();
+    odd.push(Operand::Literal(Value::Int(3)));
+    let mut one: Vec<Vec<u8>> = Vec::new();
+    one.push(bytes(b"a"));
+    w.push(Stmt::DeclareStruct(bytes(b"Q"), any(), false, one, odd));
+    w.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    let (run4, _) = run_ir(1000, &code(w, &[]));
+    expect_that!(&mut r, run4, eq(threw(Exception::Unsupported)));
+    r.finish()
+}
+
 /// A run that returns what `x` reads.
 #[partial]
 fn reads_operand(x: Operand) -> Run {

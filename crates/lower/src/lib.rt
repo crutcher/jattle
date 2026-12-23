@@ -130,6 +130,9 @@ pub enum Core {
     Param(Vec<u8>, Option<PType>),
     /// `abstract type t <: s end` (#740): the type's name, and its supertype's (none: `Any`).
     TypeDecl(Vec<u8>, Option<Vec<u8>>),
+    /// `struct t <: s … end` (#740): the type's name, its supertype's, whether it is mutable, its fields'
+    /// names and types.
+    StructDecl(Vec<u8>, Option<Vec<u8>>, bool, Vec<Vec<u8>>, Vec<Option<PType>>),
     Bad,
 }
 
@@ -159,6 +162,7 @@ impl Model for Core {
     ghost Method = { λ f at pair. ds.method f at pair.0 pair.1 };
     ghost Param = { ds.param };
     ghost TypeDecl = { ds.type_decl };
+    ghost StructDecl = { ds.struct_decl };
     ghost Bad = { ds.bad };
 }
 
@@ -1116,6 +1120,7 @@ pub fn has_def(c: &Core) -> bool
         Core::Method(_, _, _) => true,
         Core::FnDecl(_) => true,
         Core::TypeDecl(_, _) => true,
+        Core::StructDecl(_, _, _, _, _) => true,
         Core::App(p) => has_def(&p.0) | has_def(&p.1),
         Core::Assign(_, _, v) => has_def(v),
         Core::Seq(p) => has_def(&p.0) | has_def(&p.1),
@@ -1164,29 +1169,41 @@ fn function_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
     }
 }
 
-/// `abstract type t <: s end`'s declared part (`ds.subtype_of`, #740), its arguments the latest first.
-fn subtype_of(h: Expr, rev: Vec<Expr>) -> Core
-    ensures { result ≡ ds.subtype_of h (reverse rev) }
+/// A type definition's declared part by its spine (`ds.sig_shape`, #740), its arguments the latest
+/// first: `t`, or `t <: s` of two names.
+fn sig_shape(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<Vec<u8>>)>
+    ensures { result ≡ ds.sig_shape h (reverse rev) }
 {
     match h {
+        Expr::Sym(t, _) => {
+            if rev.len() == 0 { Some((t, None)) } else { None }
+        }
         Expr::Head(g, _) => {
             if !same_head(g, Head::Token(TokenKind::Subtype)) {
-                return Core::Bad;
+                return None;
             }
             let mut rest = rev;
             if rest.len() != 2 {
-                return Core::Bad;
+                return None;
             }
             match rest.pop() {
                 Some(Expr::Sym(t, _)) => match rest.pop() {
-                    Some(Expr::Sym(s, _)) => Core::TypeDecl(t, Some(s)),
-                    _ => Core::Bad,
+                    Some(Expr::Sym(s, _)) => Some((t, Some(s))),
+                    _ => None,
                 },
-                _ => Core::Bad,
+                _ => None,
             }
         }
-        _ => Core::Bad,
+        _ => None,
     }
+}
+
+/// A type definition's declared part (`ds.type_sig`, #740).
+fn type_sig(e: Expr) -> Option<(Vec<u8>, Option<Vec<u8>>)>
+    ensures { result ≡ ds.type_sig e }
+{
+    let (h, rev) = spine(e);
+    sig_shape(h, rev)
 }
 
 /// `abstract type t end`, or `abstract type t <: s end` (`ds.abstract_of`, #740).
@@ -1198,12 +1215,127 @@ fn abstract_of(rev: Vec<Expr>) -> Core
         return Core::Bad;
     }
     match rest.pop() {
-        Some(Expr::Sym(t, _)) => Core::TypeDecl(t, None),
-        Some(x) => {
-            let (h, r) = spine(x);
-            subtype_of(h, r)
-        }
+        Some(x) => match type_sig(x) {
+            Some((t, s)) => Core::TypeDecl(t, s),
+            None => Core::Bad,
+        },
         None => Core::Bad,
+    }
+}
+
+/// A struct's field by its spine (`ds.field_shape`, #740), its arguments the latest first.
+fn field_shape(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.field_shape h (reverse rev) }
+{
+    match h {
+        Expr::Sym(x, _) => {
+            if rev.len() == 0 { Some((x, None)) } else { None }
+        }
+        Expr::Head(g, _) => {
+            if !same_head(g, Head::Token(TokenKind::ColonColon)) {
+                return None;
+            }
+            let mut rest = rev;
+            if rest.len() != 2 {
+                return None;
+            }
+            match rest.pop() {
+                Some(Expr::Sym(x, _)) => match rest.pop() {
+                    Some(t) => match ptype_of(t) {
+                        Some(p) => Some((x, Some(p))),
+                        None => None,
+                    },
+                    None => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A struct's field (`ds.field_of`, #740).
+fn field_of(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.field_of e }
+{
+    let (h, rev) = spine(e);
+    field_shape(h, rev)
+}
+
+/// A struct's fields, given the latest first (`ds.fields_of [] []`, #740).
+fn fields_of(rev: Vec<Expr>) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
+    ensures { result ≡ ds.fields_of [] [] (reverse rev) }
+{
+    let mut ns: Vec<Vec<u8>> = Vec::new();
+    let mut ts: Vec<Option<PType>> = Vec::new();
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(e) => match field_of(e) {
+                Some((x, t)) => {
+                    ns.push(x);
+                    ts.push(t);
+                }
+                None => return None,
+            },
+            None => {}
+        }
+    }
+    Some((ns, ts))
+}
+
+/// A struct's body by its spine (`ds.struct_body`, #740): a block of fields.
+fn struct_body(h: Expr, rev: Vec<Expr>) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
+    ensures { result ≡ ds.struct_body h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, _) => {
+            if same_head(g, Head::Block) { fields_of(rev) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// A struct's body (`ds.struct_fields`, #740).
+fn struct_fields(body: Expr) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
+    ensures { result ≡ ds.struct_fields body }
+{
+    let (h, items) = spine(body);
+    struct_body(h, items)
+}
+
+/// A struct from its parts (`ds.struct_parts`, #740).
+fn struct_parts(m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>) -> Core
+    ensures { result ≡ ds.struct_parts m p f }
+{
+    match p {
+        Some((t, s)) => match f {
+            Some((ns, ts)) => {
+                if has_dup(&ns) { Core::Bad } else { Core::StructDecl(t, s, m, ns, ts) }
+            }
+            None => Core::Bad,
+        },
+        None => Core::Bad,
+    }
+}
+
+/// `struct t <: s … end` and `mutable struct …`, given the latest first (`ds.struct_of`, #740).
+fn struct_of(rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.struct_of (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 3 {
+        return Core::Bad;
+    }
+    match rest.pop() {
+        Some(Expr::Lit(Lit::Bool(m), _)) => match rest.pop() {
+            Some(sig) => match rest.pop() {
+                Some(body) => struct_parts(m, type_sig(sig), struct_fields(body)),
+                None => Core::Bad,
+            },
+            None => Core::Bad,
+        },
+        _ => Core::Bad,
     }
 }
 
@@ -1272,6 +1404,10 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     // `abstract type t <: s end` (#740).
     if same_head(hd, Head::Token(TokenKind::KwAbstract)) {
         return abstract_of(rev);
+    }
+    // `struct t … end` (#740).
+    if same_head(hd, Head::Token(TokenKind::KwStruct)) {
+        return struct_of(rev);
     }
     generic_from(n, Core::Head(hd), rev)
 }
