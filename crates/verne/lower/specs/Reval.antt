@@ -12,7 +12,8 @@ from Rattle.facts.specs.Lemmas.Lens use Lens, zoom, Affine
 from Rattle.facts.specs.Lemmas.Map use Indexed
 from Rattle.facts.specs.Lemmas.Sequence use list-indexed
 from std.Path use refl
-from Rattle.facts.specs.Lemmas.State use Step, done, stop, bind_step, bind_view, each, cons_view, each_view
+from std.Logic use ◌⊎◌, inl, inr
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, bind_step, bind_view, each, cons_view, each_view, bind_split
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
 from native.Bool use eqb
@@ -145,9 +146,17 @@ seq_r go c (x ∷ []) s = go c x s
 seq_r go c (x ∷ y ∷ zs) s = then_r (go c x s) (λ v s1. seq_r go c (y ∷ zs) s1)
 
 -- A builtin of the values, once they all have one.
+-- The values go on, a stop ends the node with its flow: a bind through the library's `bind_split`
+-- (#838), as `then_r` is one through `bind_view`.
+abbrev pub vals_split : Vals → List Value ⊎ Flow
+vals_split (got vs) = inl vs
+vals_split (stopped x) = inr x
+
+abbrev pub then_vals : Vals × RState → (List Value → RState → Flow × RState) → Flow × RState
+then_vals r k = bind_split vals_split r k
+
 abbrev pub call_vals : List ℕ → Vals × RState → Flow × RState
-call_vals n (got vs, s) = invoke_r n vs s
-call_vals n (stopped x, s) = (x, s)
+call_vals n r = then_vals r (λ vs s. invoke_r n vs s)
 
 -- A call of a global of Main on the values (#656), as `eval_ir`'s `user_call` with no method bodies: the
 -- name's value (Base's if Main doesn't bind it or imports it), called (667c-1).
@@ -155,8 +164,7 @@ abbrev pub value_call_r : Value → List Value → RState → Flow × RState
 value_call_r v vs s = elim (b.builtin_of v) [ | some n ↦ invoke_r n vs s | none ↦ (threw unsupported, s) ]
 
 abbrev pub value_vals : Value → Vals × RState → Flow × RState
-value_vals v (got vs, s) = value_call_r v vs s
-value_vals v (stopped x, s) = (x, s)
+value_vals v r = then_vals r (λ vs s. value_call_r v vs s)
 
 -- ---- Keyword arguments (#379, #436), in `lower`'s order (`kw_node`)
 
@@ -245,9 +253,8 @@ tuple_r go c args s = cond (has_assign args) (threw unsupported, s) (call_vals (
 -- A call of `Core.apply_type` on the values (#740), as `eval_ir`'s `apply_type_m`: `Reflect.apply_type_d`
 -- on the process's definitions.
 abbrev pub apply_vals : Vals × RState → Flow × RState
-apply_vals (got vs, s) = (flow_of (rf.apply_type_d vs (Process.defs (RState.process s))).0,
-  with_process (set_defs (rf.apply_type_d vs (Process.defs (RState.process s))).1 (RState.process s)) s)
-apply_vals (stopped x, s) = (x, s)
+apply_vals r = then_vals r (λ vs s. zoom process_lens
+  (λ p. (flow_of (rf.apply_type_d vs (Process.defs p)).0, set_defs (rf.apply_type_d vs (Process.defs p)).1 p)) s)
 
 -- The third value, if there is one.
 abbrev pub third_v : List Value → Value
@@ -261,8 +268,7 @@ with_value v (f, s) = (f, s)
 
 -- `Base.setproperty!` of the values (#826): the call's state, and the third value as its value.
 abbrev pub set_vals : Vals × RState → Flow × RState
-set_vals (got vs, s) = with_value (third_v vs) (invoke_r (bytes "setproperty!") vs s)
-set_vals (stopped x, s) = (x, s)
+set_vals r = then_vals r (λ vs s. with_value (third_v vs) (invoke_r (bytes "setproperty!") vs s))
 
 -- `a.x` (#826): `Base.getproperty(a, :x)` of the values; `a.x = v`, `Base.setproperty!`'s, `v`'s value.
 abbrev pub dot_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
@@ -487,10 +493,7 @@ destructure_r go unp c p v s =
   let ps = (rspine p).1 in
   elim (tuple_lit v) [
     | some vs ↦ cond (eqb (length vs) (length ps) && not (has_assign vs))
-        (let r = values_r go c vs s in elim r.0 [
-          | got ws ↦ then_r (assign_each_r unp ps ws r.1) (λ u s2. invoke_r (bytes "tuple") ws s2)
-          | stopped x ↦ (x, r.1)
-        ])
+        (then_vals (values_r go c vs s) (λ ws s1. then_r (assign_each_r unp ps ws s1) (λ u s2. invoke_r (bytes "tuple") ws s2)))
         (whole_r go unp c ps v s)
     | none ↦ whole_r go unp c ps v s
   ]
