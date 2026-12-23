@@ -1,0 +1,188 @@
+-- #838's spike: reval's state threading as a State monad with a short circuit, and what it buys.
+--
+-- reval threads `RState` by hand, and has two short-circuit carriers: `Flow` (a `value` or a
+-- control flow) for one value, and `Vals` (`got` a list, or `stopped` a flow) for argument lists.
+-- `then_r` is bind for the first; `cons_r` is the step of a `mapM` for the second. Here both are one
+-- monad, `St A = RState → Step A × RState`, with `Step A` a result or the flow that stops it, and
+-- reval's own functions are shown to be its instances. The hand-written invariant lemmas
+-- (`RevalLen`'s `then-len`, `values-len`) then become instances of one rule for bind.
+from RattleGenerated.Prelude use ThisTarget
+mod StateSpike ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from std.List use List
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ap, ◌≡◌, ◌∙◌, sym
+from Rattle.base.specs use Value
+use Rattle.lower.specs.Reval as rv
+from Rattle.lower.specs.Scopes use Res
+use Rattle.lower.crate.proofs.RevalLen as RL
+
+-- ---- The monad
+
+-- A step: a result, or the flow that stops the computation (a control flow, never `value`).
+pub data Step (A : Type 0) : Type 0 where
+  done : A → Step A
+  stop : rv.Flow → Step A
+
+mod _ {A : Type 0} where
+  abbrev pub St : Type 0
+  St = rv.RState → Step A × rv.RState
+
+abbrev pub ret : {A : Type 0} → A → rv.RState → Step A × rv.RState
+ret a s = (done a, s)
+
+-- Bind on a step already taken: a result goes on to `k`, a stop passes through.
+abbrev pub bind_step : {A B : Type 0} → Step A × rv.RState → (A → rv.RState → Step B × rv.RState) → Step B × rv.RState
+bind_step (done a, s) k = k a s
+bind_step (stop f, s) k = (stop f, s)
+
+abbrev pub bind : {A B : Type 0} → (rv.RState → Step A × rv.RState) → (A → rv.RState → Step B × rv.RState) → rv.RState → Step B × rv.RState
+bind m k s = bind_step (m s) k
+
+-- ---- The laws (pointwise, by cases on the step)
+
+pub left-id : {A B : Type 0} (a : A) (k : A → rv.RState → Step B × rv.RState) (s : rv.RState) → bind (ret a) k s ≡ k a s
+left-id a k s = refl
+
+pub right-id-step : {A : Type 0} (x : Step A) (s : rv.RState) → bind_step (x, s) ret ≡ (x, s)
+right-id-step (done a) s = refl
+right-id-step (stop f) s = refl
+
+pub assoc-step : {A B C : Type 0} (x : Step A) (s : rv.RState) (k : A → rv.RState → Step B × rv.RState) (h : B → rv.RState → Step C × rv.RState)
+    → bind_step (bind_step (x, s) k) h ≡ bind_step (x, s) (λ a. bind (k a) h)
+assoc-step (done a) s k h = refl
+assoc-step (stop f) s k h = refl
+
+-- ---- reval's carriers are this monad
+
+-- A `Flow` action as a `Value` step, and back.
+abbrev pub to_step : rv.Flow × rv.RState → Step Value × rv.RState
+to_step (rv.value v, s) = (done v, s)
+to_step (other, s) = (stop other, s)
+
+abbrev pub of_step : Step Value × rv.RState → rv.Flow × rv.RState
+of_step (done v, s) = (rv.value v, s)
+of_step (stop f, s) = (f, s)
+
+-- A flow survives the round trip.
+pub of-to : (f : rv.Flow) (s : rv.RState) → of_step (to_step (f, s)) ≡ (f, s)
+of-to (rv.value v) s = refl
+of-to (rv.threw y) s = refl
+of-to rv.broke s = refl
+of-to rv.continued s = refl
+of-to (rv.returned v) s = refl
+of-to rv.starved s = refl
+
+-- `then_r` is bind: a part's flow, then `k` on its value.
+pub then-is-bind : (f : rv.Flow) (s : rv.RState) (k : Value → rv.RState → rv.Flow × rv.RState)
+    → rv.then_r (f, s) k ≡ of_step (bind_step (to_step (f, s)) (λ v t. to_step (k v t)))
+then-is-bind (rv.value v) s k = sym (of-to (k v s).0 (k v s).1)
+then-is-bind (rv.threw y) s k = refl
+then-is-bind rv.broke s k = refl
+then-is-bind rv.continued s k = refl
+then-is-bind (rv.returned v) s k = refl
+then-is-bind rv.starved s k = refl
+
+-- `mapM`: each element's step, in order, the first stop ending it.
+abbrev pub each : {A B : Type 0} → (A → rv.RState → Step B × rv.RState) → List A → rv.RState → Step (List B) × rv.RState
+each f [] s = (done [], s)
+each f (x ∷ xs) s = bind_step (f x s) (λ b. bind (each f xs) (λ bs. ret (b ∷ bs)))
+
+-- `Vals` is `Step (List Value)`.
+abbrev pub to_vals : Step (List Value) × rv.RState → rv.Vals × rv.RState
+to_vals (done vs, s) = (rv.got vs, s)
+to_vals (stop f, s) = (rv.stopped f, s)
+
+-- Consing a value onto the rest's result, in both carriers.
+pub cons-each : (v : Value) (y : Step (List Value)) (t : rv.RState)
+    → (rv.cons_vals v (to_vals (y, t)).0, (to_vals (y, t)).1) ≡ to_vals (bind_step (y, t) (λ bs. ret (v ∷ bs)))
+cons-each v (done bs) t = refl
+cons-each v (stop f) t = refl
+
+-- One part, then the rest: `cons_r` is `each`'s step, given the rest is.
+pub step-cons : (f : rv.Flow) (t : rv.RState) (rest : rv.RState → rv.Vals × rv.RState)
+    (more : rv.RState → Step (List Value) × rv.RState) → ((u : rv.RState) → rest u ≡ to_vals (more u))
+    → rv.cons_r (f, t) rest ≡ to_vals (bind_step (to_step (f, t)) (λ b. bind more (λ bs. ret (b ∷ bs))))
+step-cons (rv.value v) t rest more h = ap (λ p. (rv.cons_vals v p.0, p.1)) (h t) ∙ cons-each v (more t).0 (more t).1
+step-cons (rv.threw y) t rest more h = refl
+step-cons rv.broke t rest more h = refl
+step-cons rv.continued t rest more h = refl
+step-cons (rv.returned v) t rest more h = refl
+step-cons rv.starved t rest more h = refl
+
+-- `values_r` is `each` over the parts' flows.
+pub values-is-each : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (args : List Res) (s : rv.RState)
+    → rv.values_r go c args s ≡ to_vals (each (λ x t. to_step (go c x t)) args s)
+values-is-each go c [] s = refl
+values-is-each go c (x ∷ xs) s =
+  step-cons (go c x s).0 (go c x s).1 (rv.values_r go c xs) (each (λ y t. to_step (go c y t)) xs) (λ u. values-is-each go c xs u)
+
+-- ---- One rule for invariants
+
+-- A measure of the state that an action keeps.
+abbrev pub Keeps : {A : Type 0} → (rv.RState → ℕ) → (rv.RState → Step A × rv.RState) → Type 0
+Keeps N m = (s : rv.RState) → N (m s).1 ≡ N s
+
+pub keeps-ret : {A : Type 0} (N : rv.RState → ℕ) (a : A) → Keeps N (ret a)
+keeps-ret N a s = refl
+
+pub keeps-bind-step : {A B : Type 0} (N : rv.RState → ℕ) (x : Step A) (s : rv.RState) (k : A → rv.RState → Step B × rv.RState)
+    → ((a : A) → Keeps N (k a)) → N (bind_step (x, s) k).1 ≡ N s
+keeps-bind-step N (done a) s k hk = hk a s
+keeps-bind-step N (stop f) s k hk = refl
+
+pub keeps-bind : {A B : Type 0} (N : rv.RState → ℕ) (m : rv.RState → Step A × rv.RState) (k : A → rv.RState → Step B × rv.RState)
+    → Keeps N m → ((a : A) → Keeps N (k a)) → Keeps N (bind m k)
+keeps-bind N m k hm hk s = keeps-bind-step N (m s).0 (m s).1 k hk ∙ hm s
+
+pub keeps-each : {A B : Type 0} (N : rv.RState → ℕ) (f : A → rv.RState → Step B × rv.RState)
+    → ((x : A) → Keeps N (f x)) → (xs : List A) → Keeps N (each f xs)
+keeps-each N f hf [] s = refl
+keeps-each N f hf (x ∷ xs) s =
+  keeps-bind-step N (f x s).0 (f x s).1 (λ b. bind (each f xs) (λ bs. ret (b ∷ bs)))
+    (λ b. keeps-bind N (each f xs) (λ bs. ret (b ∷ bs)) (keeps-each N f hf xs) (λ bs. keeps-ret N (b ∷ bs)))
+  ∙ hf x s
+
+-- ---- The payoff: `RevalLen`'s `values-len`, from the general rule
+
+-- The carriers' conversions keep the state.
+pub to_vals-state : (x : Step (List Value)) (t : rv.RState) → (to_vals (x, t)).1 ≡ t
+to_vals-state (done vs) t = refl
+to_vals-state (stop f) t = refl
+
+pub to_step-state : (f : rv.Flow) (t : rv.RState) → (to_step (f, t)).1 ≡ t
+to_step-state (rv.value v) t = refl
+to_step-state (rv.threw y) t = refl
+to_step-state rv.broke t = refl
+to_step-state rv.continued t = refl
+to_step-state (rv.returned v) t = refl
+to_step-state rv.starved t = refl
+
+-- `values-len` again: no induction of its own, only the bridge and `keeps-each`.
+pub values-len' : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → RL.Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → RL.N (rv.values_r go c args t).1 ≡ RL.N t
+values-len' go hg c args t =
+  let f = λ (x : Res) (u : rv.RState). to_step (go c x u) in
+  let E = each f args t in
+  ap (λ p. RL.N p.1) (values-is-each go c args t)
+  ∙ ap RL.N (to_vals-state E.0 E.1)
+  ∙ keeps-each RL.N f (λ x u. ap RL.N (to_step-state (go c x u).0 (go c x u).1) ∙ hg c x u) args t
+
+-- ---- Does `grind` see through the monadic form?
+
+-- A builtin called on the values, in the monad.
+abbrev pub call_m : List ℕ → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → List Res → rv.RState → Step Value × rv.RState
+call_m n go c args = bind (each (λ x u. to_step (go c x u)) args) (λ vs t. to_step (rv.invoke_r n vs t))
+
+-- The carriers' call, by cases on the values' step: `grind` given only the bridge.
+pub call_vals-step : (n : List ℕ) (x : Step (List Value)) (t : rv.RState)
+    → rv.call_vals n (to_vals (x, t)) ≡ of_step (bind_step (x, t) (λ vs u. to_step (rv.invoke_r n vs u)))
+call_vals-step n (done vs) t = grind (of-to (rv.invoke_r n vs t).0 (rv.invoke_r n vs t).1)
+call_vals-step n (stop f) t = refl
+
+pub call-is-call_m : (n : List ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (args : List Res) (s : rv.RState)
+    → rv.call_vals n (rv.values_r go c args s) ≡ of_step (call_m n go c args s)
+call-is-call_m n go c args s =
+  let E = each (λ x u. to_step (go c x u)) args s in
+  grind (values-is-each go c args s, call_vals-step n E.0 E.1)
