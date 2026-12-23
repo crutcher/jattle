@@ -1,28 +1,65 @@
 # RFC 08: What "the same as Julia" means: a fidelity contract, numerics as Julia's source, and version as data
 
-> **Verdict: pending review.** Brief: [../reviews/08-fidelity-charter.md](../reviews/08-fidelity-charter.md).
+> **Verdict: revise.** 2026-12-23, Opus review of `7f00e9a` (`origin/main` is at `8bb2449`; its 13 newer
+> commits touch none of the files cited here). Brief: [../reviews/08-fidelity-charter.md](../reviews/08-fidelity-charter.md).
+> Experiments: [../reviews/08/](../reviews/08/README.md).
+>
+> - **The shape holds, and was measured.** Every line that varied falls into a class. That covers 434
+>   conformance programs and five probes, under eight rc1 command lines, the nightly and 1.12.6. Rebuilt
+>   from the intrinsic set alone, `x^n` matched rc1 bit for bit on 10^6 inputs
+>   (`reviews/08/pow_model.py`), so math as Julia source over a few specified operations works.
+>   Version as data is cheap: a drift run over all 434 programs takes 40 seconds, and each row of the
+>   seeded ledger was classified without rewriting an expectation.
+> - **The profile's numeric rule was wrong.** "`muladd` fused" matches no Julia. Julia leaves each
+>   `muladd` to LLVM, call site by call site (`base/math.jl:1266-1284`). In rc1's compiled `pow_body`
+>   the final `muladd(x, y, err)` isn't fused, because the `ifelse` beside it also computes `x*y`. A spec
+>   with `muladd ≡ fma` misses 128,078 of 10^6 results; with that one site unfused it misses none. The
+>   rule becomes "each `muladd` site as the reference build compiles it, measured and recorded" (§2).
+> - **The oracle was the wrong flag.** `--compile=min` gives sequential `@simd` only because rc1's system
+>   image holds no compiled float `+`/`*` reduction. It also changes a corpus expectation
+>   (`run.deep_recursion` overflows the stack) and runs the bare `muladd_float` intrinsic unfused. `-O1`
+>   gives the same reductions with no corpus change. `-C x86-64` alone gives the slow SSE2 run's bits in a
+>   quarter of a second, not six minutes.
+> - **Wrong or missing evidence, now corrected:** under `-e` rc1 prints `#1`, not `#3`. Closure names come
+>   from a per-module counter; `gensym` uses one counter for the whole process. The research drift script
+>   covered 106 of the 434 programs, and the nightly already differs on one of the rest. A struct declared
+>   in a `module` hashes differently in every process, so `Dict` order with such keys is no more stable
+>   than with mutable keys. `hash` of floats is Exact, not Profile. NaN payloads out of `fma` change with
+>   the CPU feature set and with `-O0`.
+> - **Before adopting:** §1's profile names `-O1` as the reduction oracle, plus a check that the system
+>   image compiles no float `+`/`*` reduction. §2 replaces `muladd ≡ fma` with recorded per-site fusion.
+>   The classes gain **Any** (Julia's set is wide, Verne picks one, nothing is compared), so
+>   **Refused** means only SPEC's "not supported". Quick fix 03 gains the final-`muladd` fact. The text
+>   below already makes these changes; once the maintainer agrees to them, adopt. The decide-by dates
+>   stand, plus two: the fusion map before the first math function is transcribed, and hashing of types
+>   before M9's `Dict`.
 
-*Scratch draft, 2026-12-23, against `main` at `7f00e9a`. Not a decision. Paths without a prefix are under
-`crates/verne/`; line numbers at `7f00e9a`. Julia source lines are at tag `v1.14.0-rc1`. Research behind
-it: the fidelity report (all of it), the control report (R5, §2.3), the foreign report (R7, §2.4) and the
-heap report (R8), in `docs/frontier/research/`.*
+*Scratch draft, 2026-12-23, against `main` at `7f00e9a`, revised by its review the same day. Not a
+decision. Paths without a prefix are under `crates/verne/`; line numbers are at `7f00e9a`. Julia source
+lines are at tag `v1.14.0-rc1`. Research behind it: the fidelity report (all of it), the control report
+(R5, §2.3), the foreign report (R7, §2.4) and the heap report (R8), in `docs/frontier/research/`. Claims
+marked "*review*" were measured or read by the review; its scripts and outputs are in
+`docs/frontier/reviews/08/`.*
 
 ## Context
 
 Verne is Julia 1.14's core, written in Rattle (a verified language that looks like Rust), with specs and
 proofs in AnTT (a type theory that looks like Agda). Its first goal is that, for programs in the
 supported subset, "Verne prints what the reference implementation prints", the reference being Julia 1.14,
-pinned in `tools/reference_julia` as `1.14.0-rc1` (`docs/SPEC.md:14-15`). The conformance corpus
-(`tests/conformance/{run,reports,syntax_errors}/`, 106 programs) checks that claim byte for byte against
-expectations that `tests/conformance/regenerate.sh` writes from the reference Julia.
+pinned in `tools/reference_julia` as `1.14.0-rc1` (`docs/SPEC.md:14-15`). The conformance corpus checks
+that claim byte for byte against expectations that `tests/conformance/regenerate.sh` writes from the
+reference Julia: 106 programs that run (`run/`, `reports/`, `syntax_errors/`), and 328 more whose tokens
+and parse trees come from Julia's own parser (`lex/`, `parse/`), 434 in all.
 
 Milestones involved (`docs/SPEC.md:244-256`):
 
-- **M7** functions and dispatch, closures among them (landing now, #740);
+- **M6** types: structs and, on `main` since `7f00e9a`, mutable structs in a heap (#740);
+- **M7** functions and dispatch, closures among them (#26; closures still unticked);
 - **M8** heap and arrays: the collector, `Vector`, `String`, `Symbol`, `Char` (#27), so `sum` over a vector;
 - **M9** parametric types, `Dict{K,V}` among them (#28);
 - **M10** exceptions and text: `try`/`catch`, error texts, `show` and `print` (#29);
 - **M11** modules, the prelude written in Julia, the CLI (#30);
+- **M12** metaprogramming, hygiene among it (`gensym` names);
 - **T3** conformance and compliance tooling (#242).
 
 Code touched: `base/specs/Float64.antt` (float arithmetic), the builtins table (#350), the harness
@@ -33,16 +70,19 @@ Code touched: `base/specs/Float64.antt` (float arithmetic), the builtins table (
 
 SPEC promises byte-for-byte agreement with "the reference implementation". Julia doesn't print one
 thing. The same 1.14.0-rc1 binary, on one machine, prints three different values for one `sum`, orders
-stdout and stderr differently on a file and on a pipe, and prints names that depend on how much of Base
-it loaded first. Nothing in SPEC says which of these Verne claims. Three decisions are about to be taken
-without that answer:
+stdout and stderr differently on a file and on a pipe, fuses some `muladd`s and not others as its
+optimiser sees fit, and prints `gensym` names that depend on everything the process did before. Nothing
+in SPEC says which of these Verne claims. Three decisions are about to be taken without that answer:
 
 1. **Float reductions (M8).** A plain sequential `sum` spec, the natural one, disagrees with default
-   Julia on ordinary inputs. Conformance programs that print `sum`, `prod` or `maximum` over floats would
-   pass or fail by CPU, and regenerating expectations on another machine would change them silently.
+   Julia on ordinary inputs. Conformance programs that print `sum`, `prod` or `mapreduce` over floats
+   would pass or fail by CPU, and regenerating expectations on another machine would change them
+   silently. (`maximum` and `minimum` don't vary: *review*, 48 of 48 cases under eight command lines.)
 2. **Math semantics (now, #793).** #793 is about to specify float `^` as "rounds after every product" and
-   "libm's `pow`". In 1.14 neither is true: both are Julia code with compensated FMA steps. A proved spec
-   of the wrong algorithm would land, and be wrong in the last bit, which Verne's shortest-digit printing
+   "libm's `pow`". In 1.14 neither is true: both are Julia code with compensated FMA steps. And the
+   natural correction, "`muladd` is fused", is wrong too: rc1's compiled `x^n` leaves its final `muladd`
+   unfused, and is correctly rounded on only about three quarters of inputs (*review*). A proved spec of
+   either wrong algorithm would land and be wrong in the last bit, which Verne's shortest-digit printing
    shows.
 3. **Version drift (M10, then every release).** Behaviour specific to 1.14 is spread through specs and
    expectations with no record of which is which. #366 (1.13 → 1.14) rewrote four layers at once and
@@ -51,114 +91,201 @@ without that answer:
 ## Evidence
 
 **Julia disagrees with itself.** `v = [1/i for i in 1:1000]`, all on 1.14.0-rc1 on one x86-64 machine
-(Ryzen 9 5950X: AVX2 and FMA, no AVX-512):
+(Ryzen 9 5950X, Zen 3: AVX2 and FMA, no AVX-512):
 
 | Run | `sum(v)` | Status |
 |---|---|---|
 | native (AVX2) | `7.485470860550344` | rechecked |
-| `--compile=min` | `7.485470860550343`, equal to `foldl(+, v)` | rechecked |
-| `-C x86-64 --sysimage-native-code=no` (SSE2) | `7.485470860550346` | from the fidelity report; raw output kept in `research/probes/fidelity/out/p4.out` |
+| `--compile=min`, `-O0` or `-O1` | `7.485470860550343`, equal to `foldl(+, v)` | rechecked (*review*: all three) |
+| `-C x86-64 --sysimage-native-code=no` (SSE2) | `7.485470860550346` | rechecked (*review*: 346 s) |
+| `-C x86-64` alone | `7.485470860550346` | *review*: 0.26 s; same bits as the line above on all 360,000 math results too |
 
-- `sum` is pairwise above 1,024 elements with a `@simd` loop inside (`base/reduce.jl:252-314`,
-  `mapreduce_impl`), so its result depends on the vector width. *Rechecked (source).*
-- `muladd(0.1, 10.0, -1.0)` is `5.551115123125783e-17` with FMA (rechecked) and `0.0` under
-  `-C x86-64` (fidelity report). `muladd` on IEEE floats is `muladd_float` (`base/float.jl:492`), which
-  LLVM may or may not fuse, and Base's math uses `muladd` throughout.
+- `sum` is pairwise above 1,024 elements with a `@simd` loop inside each leaf (`base/reduce.jl:252-277`,
+  `mapreduce_impl`; blocks of 1,024, `:311`), and a plain loop below 16 elements (`:439-460`), so its
+  result depends on the vector width. *Rechecked (source).* The 4,096 block (`:314`) applies to
+  `mapreduce(abs2, +, …)` only; `sum(abs2, v)` reduces with `add_sum`, so its block is 1,024 (*review*).
+- **The sequential answer is a model, not an accident** (*review*, `reviews/08/reductions.jl`). On 48
+  vectors (lengths 10 to 100,000, `Float64` and `Float32`, two data sets), `sum`, `prod`, `mapreduce`,
+  `sum(abs2, …)` and a user-written `@simd` loop give, under `--compile=min`, `-O0` and `-O1`, exactly
+  what a ten-line Julia model of the pairwise algorithm with in-order leaves gives (48 of 48 each). The
+  default agrees with the model in only 10 to 17 of the 48. On one machine, `sum(v)` and an equivalent
+  user `@simd` loop vectorise differently (`…344` against `…346`).
+- **Why `--compile=min` is sequential:** the interpreter runs `@simd` loops in order, and rc1's system
+  image holds compiled code for no float `+` or `*` reduction (only `mapreduce_impl` with `min` and
+  `max`; *review*, `reviews/08/probes/muladd_modes.jl`). A specialisation compiled into the image would
+  run vectorised under `--compile=min`, `-O0` and `-O1` alike (inferred: under `--compile=min` a call
+  to the generic `muladd` does reach the image's compiled method, and no flag here recompiles the image).
+- `muladd(0.1, 10.0, -1.0)` is `5.551115123125783e-17` with FMA and `0.0` under `-C x86-64`
+  (rechecked). `muladd` on IEEE floats is `muladd_float` (`base/float.jl:492`), which Julia lowers to an
+  LLVM multiply and add marked `contract`, leaving fusion to LLVM. Its docstring says the result "can be
+  different on the same machine due to constant propagation or other optimizations"
+  (`base/math.jl:1266-1284`).
+- **`muladd` is decided per call site** (*review*). In rc1's `pow_body(::Float64, ::Integer)` the final
+  `muladd(x, y, err)` (`base/special/pow.jl:151`) is not fused: the other arm of its `ifelse` computes
+  `x*y`, LLVM merges the two products, and the merged one loses `contract`. That happens at `-O0` too.
+  Exhaustive over the three `muladd` sites on 20,000 inputs: fusing the final one costs 2,491 mismatches,
+  and the other two change nothing. Under `--compile=min`, interpreted user code that calls
+  `Core.Intrinsics.muladd_float` gets the C runtime's unfused `a * b + c`
+  (`src/runtime_intrinsics.c:1601,1607`), while a call to the generic `muladd` reaches the system
+  image's compiled, fused method.
 - **Without FMA, about 0.8% of math results move by one ulp.** `research/probes/fidelity/libm_s.jl`
   evaluates 18 functions on 20,000 seeded inputs each. Run without FMA, 2,793 of the 360,000 results
   differ from the default run, every one by exactly 1 ulp: `sinh` 2,228, `cosh` 251, `asin` 217, `tanh`
   83, `exp` 6, `tan` 3, `expm1` 2, and `atan`, `cos`, `sin` 1 each. `--compile=min` agreed with the
-  default run exactly. *Rechecked from the raw sweep output for this draft. The fidelity report's "7 of the
-  sampled inputs" is wrong: its comparison read 64-bit patterns as floating-point numbers and lost the
-  low bits.*
+  default run exactly, because these functions are compiled into the system image. *Rechecked twice:
+  from the raw sweep output for the draft, and regenerated by the review (`reviews/08/out/sweeps.txt`).
+  The fidelity report's "7 of the sampled inputs" is wrong: its comparison read 64-bit patterns as
+  awk numbers and lost the low bits. The review reproduced it: awk's comparison finds `sinh` 6 and
+  `cosh` 1.*
+- **NaN payloads through `fma` depend on the instruction chosen** (*review*,
+  `reviews/08/probes/nan_fma.jl`). `fma` of three NaNs with payloads 1, 2 and 3 returns payload 2 by
+  default and at `-O1`, and payload 1 at `-O0` or under `-C x86-64`. `base/specs/Float64.antt:40`'s rule
+  ("the first NaN operand, quieted") holds for `+`, `-` and `*`, not for `fma`.
 - **Output order depends on what stdout is.** A script writing `a` to stdout, `E` to stderr, then `b` to
-  stdout prints `E a b` when run `> f 2>&1` and `a E b` when run `2>&1 | cat`. *Rechecked.* Julia's stdout
-  on a file is a buffered `IOStream` (`base/stream.jl:287-310`, `UV_FILE → fdio`; foreign report).
-  A `println` also yields to other tasks on a pipe or pty, but not on a file (control report §2.3,
-  unchecked).
-- **History leaks into output.** The one-line script `f = x->x; println(f)` prints `#1` on 1.14.0-rc1 and
-  `#2` on 1.12.6; under `-e`, rc1 prints `#3`. *Rechecked.* The counters advance with whatever ran before,
-  Base's own loading included. World ages appear raw in `MethodError`s (#773, open).
-- `objectid` of a mutable object is `inthash(address)` (`src/builtins.c:573`), so a `Dict` with mutable
-  keys prints in a different order in each process. *Source rechecked; the three-process run is from the
-  heap report.*
+  stdout prints `E a b` when run `> f 2>&1` and `a E b` when run `2>&1 | cat`. *Rechecked.* On a file,
+  Julia writes all of stdout at exit, after everything sent to stderr, warnings included; a pty behaves
+  as a pipe (*review*, `reviews/08/probes/io.jl`). Julia's stdout on a file is a buffered `IOStream`
+  (`base/stream.jl:287-312`, `UV_FILE → fdio`; foreign report). A `println` also yields to other tasks
+  on a pipe or pty, but not on a file (control report §2.3, unchecked). The harness doesn't observe the
+  interleaving today: `regenerate.sh` captures stdout and stderr apart (`:34`, `:50`, `:58`).
+- **History leaks into some names, not others.** The one-line script `f = x->x; println(f)` prints `#1`
+  on 1.14.0-rc1 and `#2` on 1.12.6, and `#1` under `-e` too (*review*; the draft's `#3` came from a run
+  with an earlier closure). In rc1, a top-level closure is named from its module's own counter,
+  `jl_module_next_counter` (`JuliaLowering/src/closure_conversion.jl:319-328`, `runtime.jl:354-365`),
+  two numbers per closure (`#1` prints, `#1#2` is its type). A closure inside a named function `h` takes
+  the first free binding `h##i` (`runtime.jl:328-349`), so it prints `#h##0`. Base's loading doesn't
+  touch `Main`'s counter. `gensym` uses one counter for the whole process (`src/symbol.c:129`), so the
+  first `gensym()` in a script is `##4241` on rc1 and `##4240` on the nightly. World ages appear raw in
+  `MethodError`s (#773, open).
+- **Identity hashes are not all content hashes** (*review*, `reviews/08/probes/typehash.jl`).
+  - `objectid` of a mutable object is `inthash(address)` (`src/builtins.c:573`), so a `Dict` with mutable
+    keys prints in a different order in each process: ten runs, ten orders.
+  - A type's name hash mixes in its module's `build_id` (`src/datatype.c:85`), which a module made at
+    run time draws at random (`src/module.c:602`). So `hash` and `objectid` of a struct declared in a
+    `module`, and of its instances, change in every process, like mutable keys.
+  - For types declared in `Main` they are stable across rc1 processes, because `Main`'s `build_id` is
+    fixed when the system image is built, but they differ on the nightly. That is a property of one
+    binary, not of 1.14.
+  - `Symbol`s, `String`s, numbers and tuples of them hash by content: the same across processes, command
+    lines, and rc1 against the nightly; different on 1.12.6.
 
 **#793 is about to prove the wrong thing.** Its text says Julia's `^(::Float64, ::Integer)` is
 `power_by_squaring` and "rounds after every product", and `^(::Float64, ::Float64)` is "libm's `pow`",
 "correctly rounded within 1 ulp". *Rechecked (issue text).* In 1.14:
 
-- `^(x::Float64, n::Integer)` (`base/special/pow.jl:58-84`) special-cases 0, 1 and 2, then runs a
-  compensated power-by-squaring with `two_mul` and `fma` for `-2^12 ≤ n ≤ 3·2^13`, and `_log_ext` plus
-  `exp_impl` outside that. *Source rechecked.*
+- `^(x::Float64, n::Integer)` (`base/special/pow.jl:58-70`) special-cases 0, 1 and 2, then runs a
+  compensated power-by-squaring (`pow_body`, `:126-152`, which also special-cases 3 and -2) with
+  `two_mul` and `fma` for `-2^12 ≤ n ≤ 3·2^13`, and `pow_large_int` (`:72-84`), which is `_log_ext` plus
+  `exp_impl`, outside that. *Source rechecked.*
 - `1.1^30` is `17.449402268886452`; thirty rounded multiplications give `17.449402268886445`. *Rechecked.*
 - A literal exponent (`x^2`, `x^-1`) lowers to `Base.literal_pow` (`base/intfuncs.jl:453-479`), which
-  for small literals is plain products. *Source rechecked.*
-- Julia's math functions aren't correctly rounded: only `sqrt` is, with errors up to about 2.4 ulp
-  elsewhere (arXiv 2509.05666, measured on 1.12.7; fidelity report, unchecked). So a correctly rounded
-  `pow` differs in the last bit.
+  for exponents -2 to 3 is plain products or `inv`; any other literal on a float calls `x^p` (`:478`).
+  *Source and lowering rechecked.*
+- **Julia's math functions aren't correctly rounded.** *Review, against MPFR at 512 bits on 20,000
+  inputs each* (`reviews/08/probes/rounding.jl`): `exp` misses on 206, `sin` on 594, `sinh` on 4,004,
+  `cbrt` on 1,608, `v^2.5` on 197, `v^7` on 4,868; only `sqrt` never misses. (The draft cited arXiv
+  2509.05666, measured on 1.12.7, unchecked.) So a correctly rounded `pow` differs in the last bit.
+- **`x^n` is less accurate than its source.** `pow_body` as written, with every `muladd` fused, is
+  correctly rounded on all 20,000 inputs each for `n` = 7, 30 and -5 (at most 0.5 ulp). rc1's compiled
+  `x^n` misses on about 5,000 of each (up to 0.997 ulp), for want of the one fusion LLVM drops
+  (*review*, `reviews/08/probes/pow_accuracy.jl`). That is an upstream accuracy bug candidate, not
+  reported. If upstream fixes it, `x^n` changes in a quarter of its results.
 - Base no longer `ccall`s libm: it defines `libm` (`base/math.jl:313`) but no call goes through it, and
-  1.15 removes openlibm (fidelity report, unchecked).
+  the 1.15 nightly drops openlibm (`libm_name = "libm.so.6"`, no `libopenlibm` in its `lib/julia`).
+  *Rechecked (review).*
 - `docs/design/numbers.md:11` plans `BigFloat`'s `exp`, `log`, `pow` and the rest as "all correctly
   rounded". *Rechecked.* That is right for `BigFloat`, whose reference is MPFR. `numbers.md` has no plan
-  for `Float64` math functions yet (line 14 covers literals and printing only), so the risk is that the
+  for `Float64` math functions yet (line 14 covers literals and printing only). No other doc plans
+  correctly rounded `Float64` math, and of the issues only #793 does (*review*). The risk is that the
   `BigFloat` rule is carried over to `Float64` by default.
 
 **Versions move under the specs.**
 
-- Over the 106 corpus programs, 1.14.0-rc1 and the 1.15 nightly (1.15.0-DEV.1397) match every expectation,
-  and 1.12.6 differs on 22. *Rechecked from the kept drift output (`research/probes/fidelity/out/`:
-  `rc1.diff` and `nightly.diff` empty, `v112.diff` lists 22 programs).*
+- Over all 434 corpus programs (*review*, `reviews/08/drift.sh`): 1.14.0-rc1 reproduces every
+  expectation, twice. The 1.15 nightly (1.15.0-DEV.1397) differs on one parse program,
+  `parse/errors/module_without_name` (a diagnostic now starts a byte earlier). 1.12.6 differs on 121
+  expectations in 89 programs. 22 of them are the run programs the draft counted. 59 are parse programs,
+  and 8 are `lex/` programs, where the harness's own token tool fails on 1.12, because it reads a
+  JuliaSyntax field that 1.12 lacks. The draft's "match all 106" was right for the 106 programs the
+  research script covered, which skips `lex/` and `parse/`.
 - **The nightly already changes `sin`, `cos` and `tan`, on about 3% of inputs.** Of 200,000 seeded inputs
   per function (`research/probes/fidelity/libm.jl`), the nightly differs from rc1 on 6,370 (`sin`), 6,372
   (`cos`) and 7,181 (`tan`), each by exactly 1 ulp, and on no other function. *Rechecked from
-  `research/probes/fidelity/out/libm_rc1_vs_nightly.txt.gz`. The fidelity report's "8 of 200,000" is
-  wrong, for the same reason as above.*
-- `show.jl` differs by 153 lines between rc1 and the nightly, and 103 files of `base/` differ (fidelity
-  report, unchecked).
-- `1.14` appears on 61 lines of AnTT. *Rechecked (`git grep -c '1\.14' 7f00e9a -- '*.antt'`).*
-  `tests/conformance/regenerate.sh` overwrites expectations for exactly one version, so what changed, and
-  why, is lost in a diff.
+  `research/probes/fidelity/out/libm_rc1_vs_nightly.txt.gz`, and regenerated on both sides by the review:
+  the nightly at `~/.local/opt/julia-nightly-20261223` is the same build, and its diff is identical to
+  the kept one. The fidelity report's "8 of 200,000" is wrong, for the same reason as above.*
+- `show.jl` differs by about 145 changed lines between rc1 and the nightly, and about 100 files of
+  `base/` differ (96 changed, 6 only in one). *Review; the report's 153 and 103 counted differently.*
+- `1.14` appears on 61 lines of AnTT, and on 84 lines of Rattle. *Rechecked
+  (`git grep -c '1\.14' 7f00e9a -- '*.antt'`, and `'*.rt'`).* `tests/conformance/regenerate.sh`
+  overwrites expectations for exactly one version (`:8-10`), so what changed, and why, is lost in a diff.
 - #366 (1.13 → 1.14, closed) rewrote the lexer, parser, lowering and runtime text at once; JuliaSyntax
   went from 768 token kinds to 174 (fidelity report, unchecked).
-- 1.14 adds syntax *editions* (`julia.edition`, `compat.julia`; `base/loading.jl:270-274`, `PkgLoadSpec.julia_edition`, rechecked), which loading
-  Base or packages will meet.
+- 1.14 adds syntax *editions* (`julia.edition`, `compat.julia`; `base/loading.jl:270-274`,
+  `PkgLoadSpec.julia_edition`, rechecked), which loading Base or packages will meet.
 
-**What already exists.** RattleIeee, in the pinned Rattle checkout, specifies a fused `mul_add`
-(`rattle/logic/semantics/ieee/src/Arithmetic.antt:86-87`). *Rechecked.* `base/specs/Float64.antt`
-already builds NaN bits itself (x86's default `0xfff8…`) rather than reading them from the host (fidelity
-report). The only mechanism for "differs on purpose" is the `known_differences.txt` files under
-`tests/conformance/{parser,reports,run}/`. *Rechecked.*
+**What already exists.** RattleIeee, in the pinned Rattle checkout (`3237c149`), specifies a fused
+`mul_add`: one rounding of the exact `x*y + z` (`rattle/logic/semantics/ieee/src/Arithmetic.antt:86-96`).
+*Rechecked.* It returns a canonical NaN for NaN operands, where Julia propagates a payload.
+`base/specs/Float64.antt` already builds NaN bits itself (x86's default `0xfff8…`, `:30-40`) rather than
+reading them from the host. *Rechecked.* The only mechanism for "differs on purpose" is the
+`known_differences.txt` files under `tests/conformance/{parser,reports,run}/`. *Rechecked.*
 
 ## Proposal
 
 ### 1. The fidelity contract (`docs/design/fidelity.md`, plus a SPEC.md paragraph)
 
-- **The reference profile:**
-  - the version; 64-bit; x86-64 with FMA (a named `-C` target); one thread; `--startup-file=no`;
-  - `muladd` fused; `@simd` and `@fastmath` evaluated sequentially and strictly (a permitted Julia
-    behaviour, the one `--compile=min` printed);
-  - stdout and stderr written at once, as on a pipe; file redirection's buffering is a stated difference.
-- **Four classes for every observable:**
+- **The reference is a binary on a machine, not a version.** The official 1.14.0 build for Linux
+  x86-64; 64-bit; a CPU with FMA (the reference machine: Zen 3); one thread; `--startup-file=no`.
+  `Main`'s type hashes and `objectid`s of bits values belong to that build.
+- **What the reference computes:**
+  - Base's compiled math as the reference binary runs it: each `muladd` site fused or not as that build
+    compiled it (§2). No command-line flag fixes this, and none changes it short of `-C x86-64`.
+  - `@simd` reductions, and `@fastmath`, in order. This is a permitted Julia behaviour, and it is what
+    `-O1` prints, provided the system image compiles no float `+` or `*` reduction. The harness checks
+    that proviso at each bump with a probe like `reviews/08/probes/muladd_modes.jl`.
+  - Verne writes stdout and stderr at once, as Julia does on a pipe. File redirection's buffering is a
+    stated difference.
+- **The oracle:** the harness runs Julia as `julia -O1 --startup-file=no` for every program. Over the
+  434 programs, `-O1` changes no expectation (*review*). `--compile=min` is not used: it changes
+  `run.deep_recursion` (`StackOverflowError`), and it runs bare intrinsics in C. Portability checks run
+  `-C x86-64`, which takes a fraction of a second (it appears to reuse the system image's generic
+  code). Their difference from the reference is a known list, not a failure.
+- **Five classes for every observable:**
 
   | Class | Meaning | Examples |
   |---|---|---|
-  | **Exact** | byte for byte | integer arithmetic, `show` of values, content hashes, seeded `Xoshiro` |
-  | **Profile** | exact given the profile | `muladd`, math functions, `sum`, `hash` of floats |
-  | **Relation** | equal up to a named normalisation | world numbers, addresses, file paths, user stack frames |
-  | **Refused** | unsupported, never invented | `versioninfo`, pointers, unseeded `rand`, `@time`, `Sys.CPU_THREADS` |
+  | **Exact** | byte for byte, for the pinned version | integer arithmetic, `show` of values, `hash` of numbers, strings, symbols and their tuples (so `Dict` order with such keys), seeded `Xoshiro`, closure names |
+  | **Profile** | exact given the reference binary, machine and oracle flags | math functions, `x^n`, `muladd`, `sum`, `prod`, `mapreduce` over floats; `hash` and `Dict` order of types declared in `Main` |
+  | **Relation** | equal up to a named normalisation | world numbers, `gensym` numbers, addresses, file paths, user stack frames |
+  | **Any** | Julia may print many things; Verne prints one of them; nothing is compared | unseeded `rand`, `objectid` of mutables, `Dict` order with mutable keys or with types declared in a `module`, NaN payloads out of a several-NaN `fma` |
+  | **Refused** | SPEC's "not supported" | `versioninfo`, `@time`, pointers, `Sys.CPU_THREADS` |
 
+  **Any** is what the refinement claim allows and the harness can't check: Verne's output is one Julia
+  could give. **Refused** is SPEC's mechanism (`tests/conformance/unsupported/`), whose status line says
+  `not supported by verne yet`. For things Verne will never print as Julia does, it needs a second
+  wording without "yet".
 - **The spec's claim is refinement.** Where Julia may choose, the spec makes one choice, and Verne's
   behaviour is one of Julia's. That is CompCert's shape (behaviour refinement against a non-deterministic
   source semantics), and SibylFS shows a spec used as an oracle that decides whether an observed trace is
-  allowed. `objectid` of mutables is a parameter that program proofs quantify over (see RFC 03 below).
-- **The harness:** a per-program header (`# compare: exact | worlds | addresses | paths`) replaces the ad
-  hoc `sed` in `regenerate.sh` and `compare_julia.sh`, and the harness runs Julia with the profile's
-  flags. Programs that print orders derived from mutable identity are refused.
+  allowed. `objectid` of mutables, and the `build_id` of each module made at run time, are parameters that
+  program proofs quantify over (see RFC 03 below). Where Julia's choice is made by the optimiser rather
+  than by a flag, as with `muladd`, refinement allows any choice but the harness can only compare with
+  the binary. So the spec copies the binary's choice (§2).
+- **The harness:** a per-program header (`# compare: exact | worlds | gensyms | addresses | paths`)
+  replaces the ad hoc `sed` in `regenerate.sh` and `compare_julia.sh`, and the harness runs Julia with
+  the oracle flags. Programs whose output is in **Any** are not in the corpus. A merged-stream mode
+  (`2>&1 | cat`) would test the stdout/stderr rule, which nothing tests today.
 - **Stack traces are scoped now:** compare the error line, `in expression starting at`, and *user* frames
   (name, signature, `file:line:column`). Base frames, `[inlined]` markers and `repeated N times` counts
   are normalised away. Verne can't match Base frames with its own prelude (control report R5).
-- **History-dependent names:** closure and gensym names are made per module and derived as JuliaLowering
-  derives them, decided in M7 before closures land. A global gensym counter would diverge.
+- **History-dependent names:** closures are named as rc1's JuliaLowering names them:
+  - a per-module counter, two numbers per top-level closure (`#1`, type `#1#2`), shared with
+    keyword-body names (`desugaring.jl:2799`);
+  - the first free `h##i` binding for a closure inside `h` (`#h##0`).
+
+  This is decided in M7, before closures land. A global gensym counter would diverge. `gensym` names
+  (M12 hygiene) are compared up to renaming, since Julia's counter is process-wide.
 - **Portability:** "Verne is 64-bit Julia on every host". Never read NaN bits or `mul_add` results from a
   host float. `base/float64` already builds NaN bits itself, and new code (`Float32`, `fma`,
   `reinterpret`) must too.
@@ -167,117 +294,364 @@ report). The only mechanism for "differs on purpose" is the `known_differences.t
 
 - **A small intrinsic set** with AnTT specs on bits:
   - `add`, `sub`, `mul`, `div`, `sqrt`, `rem`;
-  - `fma` (RattleIeee's `mul_add`), `muladd ≡ fma`, `have_fma ≡ true`;
+  - `fma` (RattleIeee's `mul_add`, with Julia's NaN propagation layered on top) and `have_fma ≡ true`.
+    `two_mul` branches on `have_fma`, and its two branches differ on subnormal results: 99 of 10^6 `x^n`
+    (*review*);
   - `neg`, `abs`, `copysign`, `ceil`, `floor`, `trunc`, `rint`;
-  - conversions (`fptosi`, `fptrunc` among them), `reinterpret`, and the NaN rules.
+  - conversions (`fptosi`, `fptrunc` among them), `reinterpret`, and the NaN rules, with `fma`'s stated
+    separately.
 
   These join the builtins table (#350).
+- **`muladd` is not one intrinsic.** In copied code each `muladd` site is written out, as `fma` or as a
+  rounded `*` then `+`, as the reference binary compiles that site. A per-site **fusion map** records the
+  choice, with the evidence: a difftest of each choice against the reference, as
+  `reviews/08/pow_model.py --sites` does. A site whose choice changes no sampled result is marked
+  "either". The map is regenerated at each bump, since a new LLVM, or a function inlined into another
+  caller, can flip a site.
 - **Math functions are Julia code in the prelude,** copied from the pinned `base/special/*.jl` with
-  provenance and tested by bit sweeps. No correctness proof about `exp` is needed to claim fidelity; only
-  the intrinsics need specs, and a version bump becomes a source diff.
+  provenance and the fusion map, and tested by bit sweeps against the oracle. No correctness proof about
+  `exp` is needed to claim fidelity; only the intrinsics need specs, and a version bump becomes a source
+  diff plus a fusion-map rerun. Interpreted, `x^n` with a four-digit `n` should run about a thousand IR
+  statements (an estimate: `pow_body` lowers to 138, its loop runs about 14 times, and it calls
+  `two_mul`). At RFC 10's estimated 2–3 million statements a second, a 10^6-input difftest takes minutes
+  on one core: practical, with nothing evaluated in the proof checker.
 - **Before the prelude can express them** (parametric `where`, `Val`, `NTuple`, `@evalpoly`, `UInt64`),
   a few may be builtins marked temporary, transcribed from Julia's code, never from Rattle's
   `library/core/src/num/elementary` (see RFC 09 below).
-- **Re-scope #793:** literal powers through `literal_pow`, then `pow_body` transcribed.
+- **Re-scope #793:** literal powers through `literal_pow`, then `pow_body` transcribed with its final
+  `muladd` unfused, checked against `reviews/08/pow_model.py`'s 10^6 inputs.
 - **`BigFloat`:** correctly rounded, as MPFR is. Model 1.14's two layers of precision and rounding state, a
   global `Ref` overridden by a `ScopedValue` (`base/mpfr.jl:113-116`, `248-251`; rechecked). #253's Ziv
   loop needs fuel and a "not supported" exit.
 - **`hash` spans the numeric tower:** `hash(1) == hash(1.0)` (rechecked) through integer-valued floats
   hashing as integers and `decompose` for the rest (`base/hashing.jl:165-230`). `Int`, `Float64`,
-  `BigInt`, `BigFloat` and `Rational` must agree.
+  `BigInt`, `BigFloat` and `Rational` must agree. For user types, the type store keeps per declaration
+  what Julia's type hash is made of: the name's symbol hash and the module's identity, plus, for `Main`,
+  the reference binary's `build_id` as a constant (piece 4 below).
 
 ### 3. Version as data
 
-1. **A drift run,** weekly and before any bump: the corpus and difftests against the pinned release, the
-   next release and the nightly. The output is a list by program, not a rewrite. A 16-line `drift.sh`
-   already does it for the corpus in minutes (`research/probes/fidelity/drift.sh`).
+1. **A drift run,** weekly and before any bump: all 434 corpus programs and the difftests against the
+   pinned release, the next release and the nightly. The output is a list by expectation, not a rewrite.
+   `reviews/08/drift.sh` does it for the whole corpus in about 40 seconds with six jobs (the research
+   script covered 106 programs). The harness's `lex/` and `parse/` tools read JuliaSyntax internals, so a
+   drift run can also break our tools: that is a row of its own (class "harness").
 2. **A ledger,** `docs/julia-versions.md`: one row per difference, giving the program, old and new output,
-   upstream PR, Verne files affected, and class (intended, or an upstream bug).
+   upstream PR, Verne files affected, and class (intended, upstream bug, build, history, harness). A seed
+   from one drift run is `reviews/08/julia-versions.md`.
 3. **A greppable tag** (`julia>=1.14`) on each spec definition whose behaviour is version-specific. No
    version *parameter* in proofs: Verne tracks one version at a time, as Wasm and ECMAScript do. Nobody
    maintains two proved specs side by side.
 4. **Version-tagged expectations** only for cases known ahead of time (`X.out@1.15`).
-5. **The playbook:** regenerate tables; run drift; triage into the ledger; change specs one branch per
-   layer, bottom-up, as #366 did; flip `tools/reference_julia`; delete superseded tags. Upstream `<:`
-   changes are part of the bump (see RFC 05 below).
+5. **The playbook:** regenerate tables; run drift; triage into the ledger; rerun the fusion map; change
+   specs one branch per layer, bottom-up, as #366 did; flip `tools/reference_julia`; delete superseded
+   tags. Upstream `<:` changes are part of the bump (see RFC 05 below).
 6. **Editions:** Verne implements one syntax edition and refuses another.
 
 ## Alternatives
 
 - **Match the native binary whatever it does.** That needs a model of LLVM's vectoriser, which changes
   with every LLVM. Rejected.
-- **Model a fixed vectorisation as the spec** (width 4, interleave 4 for AVX2; unmeasured). Fragile
-  across LLVM versions and CPUs. Rejected for the same reason.
+- **Model a fixed vectorisation as the spec** (width 4, interleave 4 for AVX2; unmeasured). On one
+  machine `sum(v)` and an equivalent user `@simd` loop already vectorise differently (*review*), so there
+  isn't even one vectorisation per machine. Rejected.
+- **`muladd ≡ fma` everywhere,** the draft's rule. A permitted Julia behaviour by `muladd`'s docstring,
+  but no Julia binary prints it: 12.8% of `x^n` differ. Rejected for the harness; possible as a declared
+  "portable mode".
+- **`muladd` never fused.** Matches `pow_body`, where the fused sites change nothing, but not `sinh`,
+  `cosh` or `asin`, whose results move without FMA (2,793 of them). Rejected.
 - **Compare floats within a tolerance.** It hides real bugs. Allowed only as an explicitly named relation.
 - **Keep listing known differences** (`tests/conformance/*/known_differences.txt`). It doesn't scale past M8.
+- **`--compile=min` as the oracle,** the draft's choice: see §1.
+- **`--sysimage-native-code=no -O1`,** which compiles everything afresh without vectorising and so
+  doesn't depend on the system image's contents. Robust, but about six minutes per program. Kept as the
+  fallback if the proviso check ever fails.
 - **Version-parameterised specs.** They double the proof obligations for behaviour nobody needs.
-- **Follow releases only, without the nightly.** Loses the months of warning the nightly gives.
+- **Follow releases only, without the nightly.** Loses the months of warning the nightly gives: today it
+  shows `sin`/`cos`/`tan` and a parser diagnostic.
 - **Call the host libm.** Not portable, and the wrong bits: Julia's math isn't libm.
 - **Correctly rounded math (CORE-MATH, RLIBM)** as a declared "portable mode". Possible later, as a
-  declared difference, never as the default.
+  declared difference, never as the default. Java has this split: `Math` may differ by platform,
+  `StrictMath` is fdlibm's bits everywhere (review, from memory).
 - **Rattle transcriptions of each math function.** Faster to run, but each is a spec that must copy
-  Julia's algorithm bit for bit and be redone when Julia changes it, as 1.15 does for `sin`.
+  Julia's algorithm bit for bit, fusion map included, and be redone when Julia changes it, as 1.15 does
+  for `sin`.
 
 ## Experiment
 
-Four pieces; each fits in one session.
+The draft's four pieces, each run by the review. Measured results first, then what remains.
 
-1. **Measure the ill-defined set.** Run every corpus program, plus float, `Dict` and closure probes, under
-   `{default, --compile=min, -C x86-64 --sysimage-native-code=no, -O0, two runs}`, and report each line
-   that varies. (`--sysimage-native-code=no` takes minutes per program, so run that column on a
-   schedule.) *Supports* the proposal if the varying lines fall into the four classes and the profile
-   fixes every Profile line. *Refutes* it if a line varies within the profile, or if the profile's
-   `--compile=min` choice disagrees with default Julia on many corpus programs.
-2. **Intrinsics are enough.** Transcribe `exp` and `pow_body(::Float64, ::Integer)` over RattleIeee (or a
-   throwaway exact-rational Python model) and difftest 10^6 inputs against rc1. *Supports* it if the
-   transcription is bit-exact with only the listed intrinsics. *Refutes* it if it needs an operation outside
-   the set, or is too slow to evaluate in the checker.
-3. **The drift harness:** land `drift.sh` as `tools/shell/drift.sh`, and seed the ledger with the 22
-   differences on 1.12 and the 1.15 math changes. *Supports* it if the ledger rows can be classified
-   without rewriting expectations.
-4. **What Julia's type hashes are made of:** print `hash` and `objectid` of a `Symbol`, a type and a
-   struct in two sessions and two modules, and read `jl_type_hash` and the `DataType` branch of
-   `src/builtins.c` (around line 563, `~dtv->name->hash`). The result lists what the type store must
-   retain per declaration (a module, a name hash).
+1. **The ill-defined set, measured.** All 434 corpus programs, plus float, `Dict`, closure and
+   stdout/stderr probes, under the default (twice), `--compile=min`, `-O0`, `-O1`, `-C x86-64` and
+   `-C haswell` (and `-t 4` for the probes), on rc1, the nightly and 1.12.6 (`reviews/08/run_probes.sh`,
+   `drift.sh`).
+   Only the probes vary. Every varying line falls into a class:
+   - float reductions vary with the flags: Profile, with `-O1` as the oracle;
+   - `muladd` varies only under `-C x86-64`: Profile;
+   - mutable-key `Dict` order varies on every run: Any;
+   - stdout/stderr order varies with the stream: a stated rule;
+   - types declared in a `module` hash differently in every process: Any;
+   - `Main`'s types hash differently on the nightly: Profile, a property of the build;
+   - `gensym` numbers differ on the nightly: Relation;
+   - `fma`'s NaN payload varies with the flags: Any.
+
+   Closure names, `hash` of numbers and strings, string-keyed `Dict`s and `maximum` never vary within
+   rc1. The corpus changes under `--compile=min` (one program) and under no other rc1 command line.
+   *Supports* the four classes, once **Any** is split off; *refutes* `--compile=min` as the profile's
+   flag.
+2. **Intrinsics are enough, but `muladd` isn't one.** An exact model of `^(::Float64, ::Integer)` over
+   the power-by-squaring range, in Python on integers with one IEEE rounding per operation, uses only
+   `mul`, `add`, `div`, `fma`, `neg` and comparisons (`reviews/08/pow_model.py`). On 10^6 inputs it is
+   bit-exact against rc1, NaNs, signed zeros, subnormals and overflow included, when `pow_body`'s final
+   `muladd` is unfused (0 mismatches); with every `muladd` fused it misses 128,078. The no-FMA variant
+   matches `-C x86-64` on all 10^6. `--compile=min` and the nightly give the default's exact bytes.
+   *Supports* the intrinsic set; *refutes* `muladd ≡ fma`.
+   - Not run: `exp`. Its compiled code fuses at least one site (6 of 20,000 move without FMA, and its
+     native code has 7 `vfmadd`s), so it needs the same per-site search over its `@evalpoly` and
+     `muladd` sites, and its 256-entry table.
+   - Also not run: a RattleIeee transcription. That is AnTT functions over `Float` using
+     `mul`/`add`/`div`/`mul_add`, a `Float64.antt`-style NaN layer, and a loop on `n`'s bits as recursion
+     on a `Nat` bound. Checking 10^6 inputs in the proof checker is out of reach; they belong in a
+     compiled Rattle test against the kept inputs. A session to write it, plus a build.
+3. **The drift harness:** `reviews/08/drift.sh` covers all 434 programs. The ledger seed,
+   `reviews/08/julia-versions.md`, holds the 1.12.6 → rc1 differences (121 expectations, in 10 kinds) and
+   the rc1 → nightly ones (seven kinds). Each row was classified from the drift output and one diff, with
+   no expectation rewritten. *Supports* it. Upstream PR numbers were not looked up: that is the triage
+   step.
+4. **What Julia's type hashes are made of:** a type's `objectid` is `~name->hash` mixed with its
+   parameters' (`src/builtins.c:563-564`), and `name->hash` is `bitmix(bitmix(module->build_id.lo,
+   name_symbol_hash), 0xa1ada1da)` (`src/datatype.c:85`). A module made at run time draws its `build_id`
+   from the clock and a random number (`src/module.c:602`); `Main`'s comes from the system image. The type
+   store must keep, per declaration, the name and the declaring module. `Main`'s `build_id` is a
+   constant of the reference binary, and every other module's is a parameter, as `objectid` of mutables
+   is.
 
 ## Decide by
 
 - **#793's rewrite: now.** Its text is wrong today, and the next step is a proved spec. Cost now: rewrite
-  an issue. Cost later: discard a proved spec.
-- **The profile, before M8's first layer** (before `sum` exists). Cost now: a document and a harness flag.
-  Cost later: re-specifying reductions, and every proof above them.
-- **Closure naming, in M7,** before closures land. Cost later: a change to lowering's proved spec.
-- **The drift harness and ledger, before M9/M10.** Cost now: a script and a table. Cost later: an
-  archaeology project per release, at the largest surface (M10's error texts and `show`).
+  an issue, including the final-`muladd` fact (quick fix 03 lacks it). Cost later: discard a proved spec.
+- **Closure naming, in M7,** before closures land (#26 has them unticked). The rule is now known (§1).
+  Cost later: a change to lowering's proved spec.
+- **The profile and its oracle flag, before M8's first layer** (before `sum` exists). Cost now: a
+  document, a harness flag and a probe. Cost later: re-specifying reductions, and every proof above them.
+- **The fusion map, before the first math function is transcribed** (#793's integer form is the first).
+  Cost now: a difftest per function. Cost later: a proved spec that's wrong in the last bit.
+- **Hashing of user types, before M9's `Dict`,** and module identity in the type store with M11.
+  Symbols became values on `main` after `7f00e9a` (#813), and mutable instances got a heap (#818–#821),
+  so `hash` and `objectid` are close. Cost now: two fields per declaration. Cost later: a change to the
+  value model under every heap proof.
+- **The drift harness and ledger, before M9/M10.** Cost now: a script and a table, both drafted. Cost
+  later: an archaeology project per release, at the largest surface (M10's error texts and `show`).
 
 ## Open questions
 
-- Is it acceptable that Verne's `sum` matches `julia --compile=min`, not default `julia`?
-- Is ARM Julia ever a reference? (Nothing here was run on ARM or AVX-512.)
+- Is it acceptable that Verne's `sum` matches `julia -O1` (the pairwise algorithm with leaves in order),
+  not default `julia`?
+- Should Verne copy rc1's unfused final `muladd` in `x^n`, which makes about a quarter of results not
+  correctly rounded, or follow the algorithm as written and declare a difference? Either way, should
+  the finding go upstream (#245)?
+- Is the reference the official binary, `Main`'s `build_id` included, or 1.14 from any build? The second
+  moves `Main`'s type hashes from Profile to Any.
+- Is ARM Julia ever a reference? (Nothing here was run on ARM, on Intel, or on AVX-512.)
 - When 1.14.0 final ships, is rc1 → final a drift run expected to show zero differences?
-- Do the per-version upstream bugs (#540, #579, #598) belong in the ledger?
+- The per-version upstream bugs (#540, #579, #598) belong in the ledger, as rows of class "upstream bug";
+  the seed has them.
 
 ## Quick fixes that can land at once
 
-Drafts are in `docs/frontier/quick-fixes/`.
+Drafts are in `docs/frontier/quick-fixes/`. The review's corrections to them are recorded here, not in
+their files.
 
-- Correct #793's description (Julia's float `^` is Julia code with compensated FMA steps).
-- SPEC.md: say "64-bit", and name the reference CPU features.
-- #773: adopt the "up to renaming of world numbers" relation rather than waiting for upstream.
+- **03: Correct #793's description.** Julia's float `^` is Julia code with compensated FMA steps. The
+  review adds two facts. (a) rc1's compiled `pow_body` leaves its final `muladd` (`pow.jl:151`) unfused,
+  so "`pow_body` transcribed" must say which `muladd`s are `fma`; with all of them fused, 12.8% of
+  results differ. (b) The check "a bit sweep against rc1" can use `reviews/08/pow_model.py`'s inputs,
+  and "drop 'correctly rounded'" has a number behind it: `v^7` misses correct rounding on 4,868 of
+  20,000 inputs. The draft's line references are right, except that `pow_large_int` starts at `:72`,
+  not `:71`.
+- **SPEC.md: say "64-bit", and name the reference CPU features.** The review adds: name the binary (the
+  official build), and the oracle flags.
+- **10: #773, adopt the "up to renaming of world numbers" relation** rather than waiting for upstream. No
+  correction. The same header mechanism carries `# compare: gensyms`.
 
 ## Related proposals
 
 - **RFC 03, a heap that never collects, behind state interfaces:** the spec heap never frees, and object
-  identity (`objectid` of mutables) is a parameter that program proofs quantify over.
+  identity (`objectid` of mutables) is a parameter that program proofs quantify over. The review adds a
+  second parameter: the `build_id` of each module made at run time, which fixes the hashes of its types.
 - **RFC 05, Stage B types:** the spec of `<:` is an algorithm; it makes upstream changes to subtyping part
   of each version bump.
 - **RFC 09, the foreign surface:** a ledger of Julia's C runtime, Julia's `Char` layout, one Unicode
   crate and a regex subset; it forbids Rattle's own elementary functions for Julia semantics, and depends
-  on this RFC's hashing and numerics rules.
+  on this RFC's hashing and numerics rules. The type-hash recipe (piece 4) is part of Julia's C runtime
+  that RFC 09's ledger should list.
+- **RFC 10, the performance runway:** its 2–3 million IR statements a second is an estimate; this RFC's
+  difftests of interpreted math (minutes for 10^6 inputs) rest on it.
 - **RFC 11, proofs about Julia programs:** a published semantics would be tagged per Julia minor version,
   which needs this RFC's version-as-data.
+- **The frontier index** (`docs/frontier/README.md`) should note the corrected decide-by list (the fusion
+  map; hashing before M9).
 
 ## Would become
 
 A SPEC.md paragraph and `docs/design/fidelity.md` (perhaps an ADR, since it defines the main claim); a T3
-(#242) issue for the harness and drift run; #793 rewritten; and an M7 note on closure naming.
+(#242) issue for the harness (oracle flags, headers, merged-stream mode, the system-image probe) and the
+drift run; #793 rewritten; an M7 note on closure naming; and a numerics note on the fusion map.
+
+## Follow-up work
+
+The RFC is complete when the profile names one compile mode for each observable and one rule for type
+hashes, both measured, and when the two numerics pieces the review left (`exp`'s fusion sites, and `x^n`
+over RattleIeee, proved) and the cost of interpreted math are measured rather than forecast.
+
+1. [ ] **Run RFC 06's corpus under the oracle flag.** RFC 06's review ran its 152 cases under the default
+   mode and `--compile=min` only, and `typeof.(Int[])` differs between them. Run the same corpus
+   (`reviews/06/run.jl` on `review/rfc-06`) under `-O1`, and rerun `reviews/08/probes/muladd_modes.jl`
+   beside it. Then write §1's oracle as one rule: `-O1` for everything, if every case prints as it does by
+   default, or `-O1` for reductions and the default for element types, if not. A Julia run and a document
+   change (§1).
+   - Starts from: nothing on the branch; RFC 06's corpus at `review/rfc-06` `0fa1d6a`.
+   - Forecast: RFC 06 says its corpus reruns in about 15 s. No build.
+   - **Done when:** the RFC states how many of the 152 cases print the same under `-O1` as by default, and
+     §1 names the compile mode for reductions and for element types.
+2. [ ] **Recompute a type's hash from its recipe.** Piece 4 read the recipe (`src/builtins.c:563-564`,
+   `src/datatype.c:85`, `src/module.c:602`) but recomputed no hash from it. Write a model in `reviews/08/`
+   that computes `objectid` and `hash` of a type, and the default `hash` of a struct instance
+   (`base/hashing.jl:46`), from the name's symbol hash, `bitmix` and the module's `build_id`, without
+   calling `objectid`. Difftest it against rc1 for types declared in `Core`, `Base`, `Main` and a user
+   `module`. Then give §1's class table one rule for type hashes and type-keyed `Dict` order: **Profile**
+   with the image's three build ids (`Core`, `Base`, `Main`) pinned as constants, as RFC 09 proposes, or the
+   class they fall to if the ids aren't enough. A script and a document change.
+   - Starts from: `reviews/08/probes/typehash.jl`, and RFC 09's `reviews/09/probes/{hash,typehash,structhash}.jl`
+     (`review/rfc-09` `f6b81e5`).
+   - Forecast: none in the RFC. **[inferred]** A script of 100–200 lines and an hour of runs. No build.
+   - **Done when:** the model gives rc1's exact `objectid` and `hash` for every type and instance tested,
+     or the RFC states which piece of the recipe fails; and §1 has one row for type hashes that RFC 09
+     can cite.
+3. [ ] **Find `exp`'s fusion sites, and record the first fusion map.** Not run in review (Experiment,
+   piece 2). `exp` fuses at least one `muladd` site: 6 of 20,000 results move without FMA, and its native
+   code has 7 `vfmadd`s. Write an exact model of `Base.Math.exp_impl` for `Float64` from the intrinsic
+   set, in `pow_model.py`'s style: each `@evalpoly` and `muladd` site fusable on its own, and the
+   256-entry table read from rc1. Search the site choices against rc1 on 10^6 inputs, as
+   `pow_model.py --sites` does, and check the all-unfused choice against `-C x86-64`. Record the result,
+   with `pow_body`'s three sites, in `reviews/08/fusion-map.md`: one row per site, its choice (`fma`,
+   rounded `*` then `+`, or "either"), and the mismatches each choice gives. Scripts (Python and Julia)
+   and a document.
+   - Starts from: `reviews/08/pow_model.py`, `pow_julia.jl` and `probes/pow_sites.jl`.
+   - Forecast: the RFC says only that it "needs the same per-site search over its `@evalpoly` and `muladd`
+     sites, and its 256-entry table". **[inferred]** Half a session. No build.
+   - **Done when:** one set of site choices makes the model bit-exact against rc1 on 10^6 inputs, NaNs,
+     infinities, subnormals and overflow included, or the RFC states the best mismatch count and what
+     else the compiler changed; and `fusion-map.md` lists every site of `pow_body` and `exp_impl` with its
+     evidence.
+4. [ ] **Write `x^n` over RattleIeee, and prove it.** Not run in review (Experiment, piece 2). An AnTT
+   spec of `^(::Float64, ::Integer)` over RattleIeee's `Float`, using `mul`, `add`, `div` and `mul_add`
+   (`rattle/logic/semantics/ieee/src/Arithmetic.antt` in the Rattle checkout). `fma` gets Julia's NaN
+   layer, written as `base/specs/Float64.antt:30-40` writes the others'. `have_fma ≡ true`. `pow_body`'s
+   three `muladd` sites are as item 3's map records them, the final one unfused. The loop on `n`'s bits is
+   recursion on a `Nat` bound. It covers `^`'s special cases (0, 1, 2), `pow_body`'s (3, -2), and the
+   power-by-squaring range `-2^12 ≤ n ≤ 3·2^13`; outside it, `pow_large_int` is "not supported". Then
+   Rattle code proved against the spec, using `f64::mul_add` (`rattle/library/core/src/num/floats.rt:153-157`,
+   specified as RattleIeee's `mul_add` up to NaN bits). Checking 10^6 inputs in the proof checker is out
+   of reach, so a compiled test checks a kept sample, and a binary runs all 10^6 inputs that
+   `pow_model.py gen 1000000 793` regenerates. Code, in a spike package `reviews/08/pow/`, as RFC 02's
+   review packaged its experiments **[inferred]**. It reads `base/specs/Float64.antt` and doesn't change it.
+   - Starts from: nothing on the branch. `reviews/08/pow_model.py` makes the inputs and is the oracle.
+   - Forecast: the RFC says "a session to write it, plus a build". **[inferred]** Two to four build
+     cycles to close the loop's proof.
+   - **Done when:** `bazel build` of the package proves it, with a planted bug refused for each claim (the
+     `fma` NaN layer, each fused and unfused site, the special cases, the loop's bound); and the binary
+     gives rc1's bits on all 10^6 inputs. The RFC states the count.
+5. [ ] **Measure interpreted math.** §2 forecasts that interpreted `x^n` with a four-digit `n` runs about
+   a thousand IR statements, and that a 10^6-input difftest takes minutes at 2–3 million statements a
+   second. RFC 10's review measured 3.5 million a second on the shipped binary and 28 million after its
+   stage 0. Write `pow_body` in the subset Verne runs today, with `fma` and `two_mul` as plain Julia
+   functions (the same control flow; the last bits differ). Run it under `verne` at the starting commit.
+   Count statements per call from the number of calls at which one top-level statement runs out of fuel
+   (`FUEL = 1000000`, `cli/src/lib.rt:35`), as RFC 10's review counted, and time the calls. A Julia file in
+   `reviews/08/`, and one build of `verne`.
+   - Starts from: nothing.
+   - Forecast: the RFC's own estimate, about 1,000 statements per call and minutes per 10^6 inputs. One
+     build.
+   - **Done when:** the RFC states statements per call and seconds per 10^6 calls, in place of the
+     estimate, or names the constructs Verne doesn't run yet that stop the measurement.
+6. [ ] **Triage the ledger seed.** "Upstream PR numbers were not looked up: that is the triage step"
+   (Experiment, piece 3). For each row of `reviews/08/julia-versions.md` whose upstream is `?`, find the
+   change in the local Julia checkout's history between `v1.12.6` and `v1.14.0-rc1`, or up to the
+   nightly's commit `14085d322fc` for the rc1 → nightly rows. A document.
+   - Starts from: `reviews/08/julia-versions.md`.
+   - Forecast: none in the RFC. **[inferred]** An hour. No build.
+   - **Done when:** every row names its upstream PR or commit, or says it wasn't found and what was
+     searched.
+
+**Depends on:** nothing. Item 4 transcribes the algorithm quick fix 03 describes, so it should agree with
+that draft as corrected on `scratch/frontier`, but doesn't wait for it. Items 1 and 2 read files from
+`review/rfc-06` and `review/rfc-09`, and change neither.
+
+**Touches:** this RFC (`docs/frontier/rfcs/08-fidelity-charter.md`) and `docs/frontier/reviews/08/`
+only: `julia-versions.md` (edited); new `fusion-map.md`, an `exp` model and its Julia driver, a type-hash
+model, a Verne-subset `pow_body`; and a new spike package `reviews/08/pow/` (`BUILD.bazel`, `README.md`,
+`specs/`, `src/`, `proofs/`), which depends on `//crates/verne/base`. No file under `crates/`, `tests/`,
+`tools/` or `docs/SPEC.md` changes: `docs/design/fidelity.md`, the SPEC paragraph and the harness flags are
+what the RFC would become once adopted.
+
+## Review: claims checked
+
+Against `7f00e9a` and Julia 1.14.0-rc1 (`~/.juliaup/bin/julia +1.14.0-rc1`, source at tag
+`v1.14.0-rc1`), 2026-12-23, on the research machine. Nightly: 1.15.0-DEV.1397 (`14085d322fc`), the
+report's own build. Scripts and outputs: `docs/frontier/reviews/08/` (`out/` for each file named below).
+
+| # | Claim (draft) | Verdict | Evidence |
+|---|---|---|---|
+| 1 | Reference pinned as `1.14.0-rc1` (`docs/SPEC.md:14-15`) | confirmed | `git show 7f00e9a:tools/reference_julia` → `1.14.0-rc1`; SPEC lines 14-15 |
+| 2 | The corpus is 106 programs checked byte for byte | partly | 70 + 25 + 11 = 106 run programs; `regenerate.sh` also writes `lex/` (8) and `parse/` (320) from Julia: 434 |
+| 3 | M7 closures "landing now, #740" | wrong | #740 is M6's structs (mutable structs layers landed on `main`: #818, #820, #821); M7 is #26, closures unticked |
+| 4 | Milestone issues #27–#30, T3 #242, builtins table #350 | confirmed | `gh issue view`: open, open, open, open, open, closed |
+| 5 | One binary prints three `sum` values | confirmed | `p4.jl`: `…344` default, `…343` `--compile=min`, `…346` `-C x86-64 --sysimage-native-code=no` (346 s, `out/p4_sse2.txt`) |
+| 6 | `--compile=min`'s value equals `foldl` | confirmed | same run; also `-O0`, `-O1` (`out/reductions_summary.txt`) |
+| 7 | The SSE2 run needs `--sysimage-native-code=no`, minutes per program | wrong (cost) | `-C x86-64` alone: `…346` in 0.26 s; identical to the slow run on all 360,000 `libm_s.jl` results (`out/sweeps.txt`) |
+| 8 | `sum` pairwise above 1,024 with `@simd` inside (`reduce.jl:252-314`) | confirmed | `:252-277`, `:311`; plus `n < 16` plain loop (`:439-460`); 4,096 block only for `mapreduce(abs2, +)` (`pairwise_blocksize(abs2, add_sum) == 1024`) |
+| 9 | Sequential `@simd` is what `--compile=min` printed | confirmed, explained | 48/48 cases equal the sequential model under `--compile=min`, `-O0`, `-O1`; system image compiles no float `+`/`*` reduction (`probes/muladd_modes.jl`) |
+| 10 | `muladd(0.1,10.0,-1.0)`: `5.55e-17` with FMA, `0.0` under `-C x86-64` | confirmed | `probes/floats.jl`, `out/probes/{default,x86-64}/floats.out` |
+| 11 | `muladd` is `muladd_float` (`float.jl:492`), LLVM may fuse | confirmed, stronger | line 492; fusion decided per site: `pow.jl:151` unfused in rc1 (`out/pow_check.txt`, `out/misc.txt`) |
+| 12 | Profile: "`muladd` fused" | wrong | no command line gives it: `muladd ≡ fma` misses 128,078 of 10^6 `x^n` on default, `--compile=min` and the nightly |
+| 13 | 2,793 of 360,000 move without FMA, breakdown as listed | confirmed | regenerated, compared as integers: identical counts, all 1 ulp (`out/sweeps.txt`) |
+| 14 | `--compile=min` agreed with default on the sweep | confirmed | 0 of 360,000 differ; the functions are compiled into the system image |
+| 15 | The report's "7" came from awk's numeric comparison | confirmed | awk on the regenerated files: `sinh` 6, `cosh` 1 (`out/sweeps.txt`) |
+| 16 | `E a b` into a file, `a E b` into a pipe | confirmed | `probes/io.jl`: file `E F … a b cd e`, pipe and pty `a E b cFd … e` (`out/probes/default/io.*`) |
+| 17 | stdout on a file is an `IOStream` (`stream.jl:287-310`) | confirmed | `init_stdio`, `:287-312`, `UV_FILE → fdio` |
+| 18 | `println` yields on a pipe, not a file (control report) | not rechecked | — |
+| 19 | `f = x->x; println(f)`: `#1` on rc1, `#2` on 1.12.6 | confirmed | `out/misc.txt`, `probes/closures.jl` |
+| 20 | Under `-e`, rc1 prints `#3` | wrong | `julia +1.14.0-rc1 --startup-file=no -e 'f = x->x; println(f)'` → `#1`, with and without a startup file; `#3` needs an earlier closure |
+| 21 | Counters advance with what ran before, Base's loading included | partly | closures: per-module `jl_module_next_counter` (`closure_conversion.jl:319-328`), `Main` starts at 1; `gensym`: process-wide (`src/symbol.c:129`), `##4241` |
+| 22 | World ages raw in `MethodError`s, #773 open | confirmed | `gh issue view 773`: open |
+| 23 | Mutable `objectid` is `inthash(address)` (`builtins.c:573`); mutable-key `Dict` order varies by process | confirmed | line 573; ten runs, ten orders (`out/probes/*/dicts.out`) |
+| 24 | #793's text: `power_by_squaring`, "rounds after every product", "libm's `pow`", "correctly rounded within 1 ulp" | confirmed | `gh issue view 793 --json body` |
+| 25 | `pow.jl:58-84`: 0, 1, 2 special; compensated with `two_mul`/`fma` for `-2^12 ≤ n ≤ 3·2^13`; `_log_ext` + `exp_impl` outside | confirmed | `:1-3`, `:58-84`, `:99-111`, `:126-152` (`pow_body` also special-cases 3 and -2) |
+| 26 | `1.1^30` = `…452`; thirty products `…445` | confirmed | `probes/pow_literal.jl` |
+| 27 | Literal exponent → `literal_pow` (`intfuncs.jl:453-479`), small ones plain products | confirmed | `Meta.@lower x^2` → `Base.literal_pow(^, x, Val(2))`; `@which` for `Val{2}` → `:472`, `Val{30}` → `:478` |
+| 28 | Only `sqrt` is correctly rounded; up to 2.4 ulp (arXiv, 1.12.7) | confirmed on rc1 by measurement | MPFR at 512 bits: `sqrt` 0, `exp` 206, `sinh` 4,004, `v^7` 4,868 of 20,000 (`probes/rounding.jl`); the paper itself not reopened |
+| 29 | Base defines `libm` (`math.jl:313`) and calls nothing through it; 1.15 drops openlibm | confirmed | `git grep` finds no `ccall` with `libm`; nightly `build_h.jl:3` `libm_name = "libm.so.6"`, no `libopenlibm` |
+| 30 | `numbers.md:11` "all correctly rounded" for `BigFloat` only; line 14 literals and printing | confirmed | lines 11 and 14; no other doc, and only #793 among issues (`gh search issues "correctly rounded"`) |
+| 31 | rc1 and the nightly match all 106 programs; 1.12.6 differs on 22 | partly | right for those 106 (same 22 names); over 434: nightly differs on 1 (`parse.errors.module_without_name`), 1.12.6 on 89 programs (`out/drift/`) |
+| 32 | Nightly: `sin` 6,370, `cos` 6,372, `tan` 7,181 of 200,000, 1 ulp, nothing else | confirmed | regenerated both sides (same nightly build): identical diff to the kept `.gz` |
+| 33 | `show.jl` differs by 153 lines; 103 files of `base/` | partly | 145 changed lines (`diff`'s `<`/`>`); 96 files differ, 6 only in one |
+| 34 | `1.14` on 61 AnTT lines | confirmed | `git grep -c` sums to 61 in 31 files; also 84 Rattle lines |
+| 35 | `regenerate.sh` overwrites for one version | confirmed | `:8-10` refuses any other `VERSION` |
+| 36 | #366 closed; four layers; 768 → 174 token kinds | partly | closed (confirmed); the token counts not rechecked |
+| 37 | Editions: `loading.jl:270-274`, `PkgLoadSpec.julia_edition` | confirmed | lines 268-276 |
+| 38 | RattleIeee fused `mul_add` (`Arithmetic.antt:86-87`) | confirmed | pinned checkout `3237c149` = `docs/TOOLCHAIN.md`'s pin; body `:94-96` rounds the exact sum once; NaN → canonical |
+| 39 | `Float64.antt` builds NaN bits itself | confirmed | `:2-4`, `:30-40` (`julia a b r`) |
+| 40 | `known_differences.txt` under `parser/`, `reports/`, `run/` is the only "differs on purpose" mechanism | confirmed | `git ls-tree -r 7f00e9a tests/conformance` |
+| 41 | `mpfr.jl:113-116`, `248-251` | confirmed | the two `Ref`s and two `ScopedValue`s; `rounding_raw` with `@something` |
+| 42 | `hash(1) == hash(1.0)`; `hashing.jl:165-230` | confirmed | `true`; also `== hash(big(1)) == hash(1//1)`; lines 165-209 hold the float and `decompose` paths |
+| 43 | `hash` of floats is Profile | wrong | identical under every command line and on the nightly (`out/probes/*/floats.out`, `hash float` line): Exact |
+| 44 | `drift.sh` is 16 lines and does the corpus in minutes | partly | 16 lines; covers 106 of 434; `reviews/08/drift.sh` does 434 in about 40 s |
+| 45 | The type hash read in `builtins.c` around 563 (`~dtv->name->hash`) | confirmed | `:563-564`; recipe at `datatype.c:85`, `module.c:602` |
+| 46 | Prior art: CompCert, SibylFS, Wasm, ECMAScript | not rechecked | from the report ([memory] and search summaries) |
+| 47 | `maximum` over floats passes or fails by CPU | wrong | 48/48 identical under eight command lines (`out/reductions_summary.txt`) |
+
+*Drift since `7f00e9a`:* `origin/main` is at `8bb2449`, 13 commits on. None touches `regenerate.sh`,
+`compare_julia.sh`, `SPEC.md`, `numbers.md`, `Float64.antt`, `known_differences.txt` or
+`reference_julia`. Two bear on this RFC: `Symbol` values (#813) and mutable instances in a heap
+(#818–#821).
