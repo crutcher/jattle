@@ -67,6 +67,15 @@ fi
 step() { echo; echo "== $1"; }
 fail() { echo "error: $1" >&2; exit 1; }
 
+# A full run needs the reference Julia: without it the Julia stages would be skipped, and a pass
+# that skipped them isn't a full check (the maintainer, #980). --no-build and --smoke may skip them.
+if [ $static = no ] && [ $smoke = no ] && [ $build = yes ]; then
+  step "Julia $reference_julia is on the path"
+  [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ] ||
+    fail "a full presubmit needs julia $reference_julia on the PATH, as juliaup installs it: PATH=\$HOME/.julia/juliaup/julia-$reference_julia+0.x64.linux.gnu/bin:\$PATH tools/shell/presubmit_snapshot.sh"
+  echo "julia $reference_julia"
+fi
+
 if [ $static = no ]; then
   step "The working tree is clean"
   [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed, so what passes isn't what is pushed"
