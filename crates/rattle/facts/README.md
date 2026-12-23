@@ -140,6 +140,8 @@ Before a lemma lands here, its first user has to use it.
   `A → Option B` instead of converting to `Step`: `bind_view`, `cons_view` and `each_view`, with
   `keeps-bind-view` and `keeps-each-view`. They compute as the hand-written splits did, so proofs by
   `refl` keep working. A catch is a bind through another view (reval's `loop_view`).
+- **A `Step` carrier:** `step_value` and `step_split` are `Step`'s own view and split, for a spec whose
+  carrier is a `Step` (reval's `Vals`, eval's `Got`).
 - **Through a split:** when a stop has another type than the value goes on with (reval's `Vals`, which
   stops with a `Flow`), `bind_split` binds through `R → A ⊎ Q`, with `keeps-split-step`.
 - **Not here:** the bridges from a crate's own carriers (`lower`'s `proofs/RevalMonad.antt`). Those
