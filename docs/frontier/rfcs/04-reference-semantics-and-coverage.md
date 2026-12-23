@@ -193,9 +193,8 @@ inside a function caught outside it (M10). Proofs about Julia *functions* (RFC 1
 5. **`reval` runs method bodies, once.** It runs them as resolved trees, sharing `run_builtin`,
    `call_process` and dispatch with `eval_ir`. Do it over RFC 02's machine, whose spike already proves one
    lemma this needs: a run above any stack `k` is the same run, with `length k` more room (`move-above`,
-   `s_walk-above`, `eval/lemmas/Machine.antt` on `rfc/02`). Then cover `r_method`,
-   `r_struct_decl` and `r_new` with it. (`r_fn_decl` needs no call and can come with 4a.) Finish before
-   M10.
+   `s_walk-above`, `eval/lemmas/Machine.antt` on `rfc/02`). Then cover `r_method`, `r_struct_decl` and
+   `r_new` with it. (`r_fn_decl` needs no call and can come with 4a.) Finish before M10.
 6. **Export the theorem by moving it.** With #795's proposed split of `lower`, put the refinement in the
    new crate's `lemmas/`, not a re-export (quick fix 13, corrected). This is the export RFC 11 needs.
 
@@ -407,9 +406,9 @@ measured over RFC 02's machine or stated as blocked on it. Items 6 and 7 are don
 7. [x] **Prototype the escape warning (Proposal 3).** `tools/typescript/src/escapes.ts`, with tests, called
    from `tools/shell/presubmit.sh` after the ledgers' check, ending in `|| true`. It reads the issue cited
    on the clause's lines or in the comment directly above, and asks GitHub for its state. A clause with `⊥`
-   in only one branch is listed as leaving out part of its form. Without a
-   network it warns only of a missing citation. If it finds no clause of `Supp` or `has_def` at all, it
-   says so, since #795's split would move them. Its output on `main` at `1bde1a2`:
+   in only one branch is listed as leaving out part of its form. Without a network it warns only of a
+   missing citation. If it finds no clause of `Supp` or `has_def` at all, it says so, since #795's split
+   would move them. Its output on `main` at `1bde1a2`:
    ```
    warning: crates/verne/lower/proofs/Refine.antt:4572: `lower-refines` leaves out `r_fn_decl` (`Supp` is `⊥`): #656 is closed
    warning: crates/verne/lower/proofs/Refine.antt:4573: `lower-refines` leaves out `r_type_decl` (`Supp` is `⊥`): #656 is closed
