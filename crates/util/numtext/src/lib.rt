@@ -1,19 +1,32 @@
-//! Text to BigFloat: Julia's `tryparse(BigFloat, s)` (`specs/Text.antt`). Each helper is one of the
-//! spec's functions, and each loop keeps the rest of the text as the spec reads it.
+//! BigFloats as text, as Julia reads and writes them (#778: out of bigfloat, since the rules are
+//! Julia's): `parse` is Julia's `tryparse(BigFloat, s)`, and `to_text` Julia's `string(x)`
+//! (`specs/Lib.antt`). Each helper is one of the spec's functions, and each loop keeps the rest of
+//! the text as the spec reads it.
+
+#![targets("x86_64-linux")]
+#![total]
 
 use nat::Nat;
-use crate::{BigFloat, Class, Mode, ParseError};
+use bigfloat::{BigFloat, Class, Mode};
 use core::marker::Model;
 
-ghost { use Rattle.bigfloat.specs.Text as t };
+/// Why text isn't a BigFloat (`parse`): `Invalid` for text the grammar refuses, a 0 byte
+/// included, and `TooLarge` past the exponents this crate computes exactly (#253).
+#[derive(Clone, Copy)]
+pub enum ParseError {
+    Invalid,
+    TooLarge,
+}
+
+
 ghost { from native.List use take, drop, length, replicate };
-ghost { use Rattle.bigfloat.specs as specs };
+ghost { use Rattle.bigfloat.specs as bf };
 ghost { from Rattle.nat.specs use width };
 ghost { from RattleIntegers.Integer use pos, neg_ℤ, ltb_ℤ };
 
-/// The byte at `i`, or 256 past the end (`t.at`).
+/// The byte at `i`, or 256 past the end (`specs.at`).
 fn at(s: &[u8], i: usize) -> u64
-    ensures { result ≡ t.at s.now i }
+    ensures { result ≡ specs.at s.now i }
 {
     if i < s.len() {
         return s[i] as u64;
@@ -21,9 +34,9 @@ fn at(s: &[u8], i: usize) -> u64
     256
 }
 
-/// `t.lower`: a letter in lower case.
+/// `specs.lower`: a letter in lower case.
 fn lower(b: u64) -> u64
-    ensures { result ≡ t.lower b }
+    ensures { result ≡ specs.lower b }
 {
     if (65 <= b) & (b <= 90) {
         return b + 32;
@@ -31,16 +44,16 @@ fn lower(b: u64) -> u64
     b
 }
 
-/// `t.c_space`: C's `isspace`.
+/// `specs.c_space`: C's `isspace`.
 fn c_space(b: u64) -> bool
-    ensures { result ≡ t.c_space b }
+    ensures { result ≡ specs.c_space b }
 {
     (b == 32) | ((9 <= b) & (b <= 13))
 }
 
-/// `t.wide_space`: one of Julia's three-byte spaces.
+/// `specs.wide_space`: one of Julia's three-byte spaces.
 fn wide_space(a: u64, b: u64, c: u64) -> bool
-    ensures { result ≡ t.wide_space a b c }
+    ensures { result ≡ specs.wide_space a b c }
 {
     ((a == 225) & (b == 154) & (c == 128))
         | ((a == 226) & (b == 128) & (((128 <= c) & (c <= 138)) | (c == 168) | (c == 169) | (c == 175)))
@@ -48,9 +61,9 @@ fn wide_space(a: u64, b: u64, c: u64) -> bool
         | ((a == 227) & (b == 128) & (c == 128))
 }
 
-/// `t.space_end`: the length of the space that ends the first `e` bytes, or 0.
+/// `specs.space_end`: the length of the space that ends the first `e` bytes, or 0.
 fn space_end(s: &[u8], e: usize) -> usize
-    ensures { result ≡ t.space_end s.now e }
+    ensures { result ≡ specs.space_end s.now e }
 {
     if e >= 1 {
         if c_space(at(s, e - 1)) {
@@ -71,9 +84,9 @@ fn space_end(s: &[u8], e: usize) -> usize
     0
 }
 
-/// Where the text ends once Julia's trailing spaces are stripped (`t.stripped_end`).
+/// Where the text ends once Julia's trailing spaces are stripped (`specs.stripped_end`).
 fn stripped_end(s: &[u8]) -> usize
-    ensures { result ≡ t.stripped_end (length s.now) s.now (length s.now) }
+    ensures { result ≡ specs.stripped_end (length s.now) s.now (length s.now) }
     ensures bound { result ≤ length s.now }
 {
     let mut e = s.len();
@@ -86,9 +99,9 @@ fn stripped_end(s: &[u8]) -> usize
     }
 }
 
-/// Whether the text holds a 0 byte (`t.has_nul`).
+/// Whether the text holds a 0 byte (`specs.has_nul`).
 fn has_nul(s: &[u8]) -> bool
-    ensures { result ≡ t.has_nul s.now }
+    ensures { result ≡ specs.has_nul s.now }
 {
     for &b in s {
         if b == 0 {
@@ -98,9 +111,9 @@ fn has_nul(s: &[u8]) -> bool
     false
 }
 
-/// Where the text resumes after leading C spaces from `i` (`t.skip_spaces`).
+/// Where the text resumes after leading C spaces from `i` (`specs.skip_spaces`).
 fn skip_spaces(s: &[u8], i: usize) -> usize
-    ensures { drop result s.now ≡ t.skip_spaces (drop i s.now) }
+    ensures { drop result s.now ≡ specs.skip_spaces (drop i s.now) }
     ensures bound { (i ≤ result) × ((result ≡ i) ⊎ (result ≤ length s.now)) }
 {
     let mut j = i;
@@ -113,10 +126,10 @@ fn skip_spaces(s: &[u8], i: usize) -> usize
     j
 }
 
-/// Whether the text from `i` begins with `w`, in any case (`t.matches`).
+/// Whether the text from `i` begins with `w`, in any case (`specs.matches`).
 fn matches(s: &[u8], w: &[u8], i: usize) -> bool
     requires { i + length w.now < 2 ^ 62 }
-    ensures { result ≡ t.matches s.now w.now i }
+    ensures { result ≡ specs.matches s.now w.now i }
 {
     let mut j = 0;
     while j < w.len() {
@@ -128,9 +141,9 @@ fn matches(s: &[u8], w: &[u8], i: usize) -> bool
     true
 }
 
-/// Whether the text from `i` is a NaN's optional tail, `(` [0-9A-Za-z_]* `)` (`t.nan_tail`).
+/// Whether the text from `i` is a NaN's optional tail, `(` [0-9A-Za-z_]* `)` (`specs.nan_tail`).
 fn nan_tail(s: &[u8], i: usize) -> bool
-    ensures { result ≡ t.nan_tail (drop i s.now) }
+    ensures { result ≡ specs.nan_tail (drop i s.now) }
 {
     if i >= s.len() {
         return true;
@@ -153,9 +166,9 @@ fn nan_tail(s: &[u8], i: usize) -> bool
     false
 }
 
-/// A digit's value in `base`, or `base` (`t.digit`).
+/// A digit's value in `base`, or `base` (`specs.digit`).
 fn digit(base: u64, b: u64) -> u64
-    ensures { result ≡ t.digit base b }
+    ensures { result ≡ specs.digit base b }
 {
     let l = lower(b);
     let v = if (48 <= b) & (b <= 57) { b - 48 } else if (97 <= l) & (l <= 102) { l - 87 } else { 16 };
@@ -165,9 +178,9 @@ fn digit(base: u64, b: u64) -> u64
     base
 }
 
-/// An exponent marker's scale in `base`, or 0 (`t.marker`).
+/// An exponent marker's scale in `base`, or 0 (`specs.marker`).
 fn marker(base: u64, b: u64) -> u64
-    ensures { result ≡ t.marker base b }
+    ensures { result ≡ specs.marker base b }
 {
     let l = lower(b);
     if base == 10 {
@@ -182,13 +195,13 @@ fn marker(base: u64, b: u64) -> u64
     if b == 64 { 4 } else { 0 }
 }
 
-/// A run of digits from `i`, read into `acc` (`t.run`): the value, the count, and where it stops.
+/// A run of digits from `i`, read into `acc` (`specs.run`): the value, the count, and where it stops.
 fn run(s: &[u8], i: usize, base: u64, acc: Nat) -> (Nat, u64, usize)
     requires { (1 ≤ base) × (base ≤ 16) }
     requires short { length s.now < 2 ^ 60 }
-    ensures value { result.0 ≡ t.Run.acc (t.run base acc 0 (drop i s.now)) }
-    ensures count { result.1 ≡ t.Run.count (t.run base acc 0 (drop i s.now)) }
-    ensures rest { drop result.2 s.now ≡ t.Run.rest (t.run base acc 0 (drop i s.now)) }
+    ensures value { result.0 ≡ specs.Run.acc (specs.run base acc 0 (drop i s.now)) }
+    ensures count { result.1 ≡ specs.Run.count (specs.run base acc 0 (drop i s.now)) }
+    ensures rest { drop result.2 s.now ≡ specs.Run.rest (specs.run base acc 0 (drop i s.now)) }
     ensures bound { result.1 ≤ length s.now }
     ensures stop { (result.2 ≡ i + result.1) × ((result.2 ≡ i) ⊎ (result.2 ≤ length s.now)) }
 {
@@ -208,12 +221,12 @@ fn run(s: &[u8], i: usize, base: u64, acc: Nat) -> (Nat, u64, usize)
 }
 
 /// The reading of a number in `base` from position `i`, with sign `negative`, as a result
-/// (`t.result_of` of `t.number`).
+/// (`specs.result_of` of `specs.number`).
 fn number(s: &[u8], i: usize, negative: bool, base: u64, precision: u64, mode: Mode) -> Result<BigFloat, ParseError>
     requires { (1 ≤ precision) × (precision < 2 ^ 62) }
     requires bases { (base ≡ 2) ⊎ (base ≡ 10) ⊎ (base ≡ 16) }
     requires short { (length s.now < 2 ^ 60) × (i ≤ length s.now + 2) }
-    ensures { result ≡ t.result_of mode precision (t.number negative base s.now i) }
+    ensures { result ≡ specs.result_of mode precision (specs.number negative base s.now i) }
 {
     let (whole, nw, j) = run(s, i, base, Nat::zero());
     let point = at(s, j) == 46;
@@ -252,13 +265,13 @@ fn number(s: &[u8], i: usize, negative: bool, base: u64, precision: u64, mode: M
 }
 
 /// `text` as a BigFloat of `precision` bits, rounded by `mode`, as Julia's
-/// `tryparse(BigFloat, text; precision, rounding)` (`t.parse_result`): `Invalid` where Julia gives
+/// `tryparse(BigFloat, text; precision, rounding)` (`specs.parse_result`): `Invalid` where Julia gives
 /// `nothing` (a 0 byte too, since Julia 1.14), and `TooLarge` past the exponents this crate computes
 /// exactly (#253).
 pub fn parse(text: &[u8], precision: u64, mode: Mode) -> Result<BigFloat, ParseError>
     requires { (1 ≤ precision) × (precision < 2 ^ 62) }
     requires short { length text.now < 2 ^ 60 }
-    ensures { result ≡ t.parse_result mode precision text.now }
+    ensures { result ≡ specs.parse_result mode precision text.now }
 {
     let end = stripped_end(text);
     let s = &text[..end];
@@ -298,10 +311,10 @@ pub fn parse(text: &[u8], precision: u64, mode: Mode) -> Result<BigFloat, ParseE
 
 // ---- BigFloat to text: MPFR's digits
 
-/// How many decimal digits `n` has, 1 for 0 (`t.dlen`): by dividing by 10.
+/// How many decimal digits `n` has, 1 for 0 (`specs.dlen`): by dividing by 10.
 pub fn decimal_length(n: &Nat) -> u64
     requires { width n.now < 2 ^ 62 }
-    ensures { result ≡ t.dlen n.now }
+    ensures { result ≡ specs.dlen n.now }
     ensures bound { (1 ≤ result) × (result ≤ width n.now + 1) }
 {
     let ten = Nat::from_u64(10);
@@ -314,10 +327,10 @@ pub fn decimal_length(n: &Nat) -> u64
     c
 }
 
-/// The decimal exponent `E` of `num / den` (`t.dec_exp`): `10^E ≤ num/den < 10^(E+1)`.
+/// The decimal exponent `E` of `num / den` (`specs.dec_exp`): `10^E ≤ num/den < 10^(E+1)`.
 pub fn decimal_exponent(num: &Nat, den: &Nat) -> i128
     requires { (0 < num.now) × (0 < den.now) × (width num.now < 2 ^ 62) × (width den.now < 2 ^ 62) }
-    ensures { result ≡ t.dec_exp num.now den.now }
+    ensures { result ≡ specs.dec_exp num.now den.now }
     ensures bound { (ltb_ℤ result (neg_ℤ (pos (width den.now + 2))) ≡ false) × (ltb_ℤ (pos (width num.now + 1)) result ≡ false) }
 {
     let d = decimal_length(num) as i128 - decimal_length(den) as i128;
@@ -330,10 +343,10 @@ pub fn decimal_exponent(num: &Nat, den: &Nat) -> i128
     d
 }
 
-/// `num/den × 10^scale` rounded to nearest, ties to even (`t.scale_round`).
+/// `num/den × 10^scale` rounded to nearest, ties to even (`specs.scale_round`).
 pub fn round_scaled(num: &Nat, den: &Nat, scale: i128) -> Nat
     requires { (0 < den.now) × (ltb_ℤ scale (neg_ℤ (pos (2 ^ 17))) ≡ false) × (ltb_ℤ (pos (2 ^ 17)) scale ≡ false) }
-    ensures { result ≡ t.scale_round num.now den.now scale }
+    ensures { result ≡ specs.scale_round num.now den.now scale }
 {
     let ten = Nat::from_u64(10);
     let a = if scale > 0 { num.mul(&ten.pow(scale as u64)) } else { num.clone() };
@@ -349,7 +362,7 @@ pub fn round_scaled(num: &Nat, den: &Nat, scale: i128) -> Nat
 
 // ---- BigFloat to text: Julia's `string`
 
-/// A number's significant digits and its decimal exponent (`t.Decimal`).
+/// A number's significant digits and its decimal exponent (`specs.Decimal`).
 #[derive(Drop)]
 pub struct Scientific {
     pub digits: Nat,
@@ -357,19 +370,19 @@ pub struct Scientific {
 }
 
 impl Model for Scientific {
-    ghost Value = { t.Decimal };
+    ghost Value = { specs.Decimal };
     ghost Scientific = { λ digits exponent. record { digits = digits; exponent = exponent } };
 }
 
-/// MPFR's `m` digits of `num / den` and the exponent (`t.scientific`), or `None` past the scale
+/// MPFR's `m` digits of `num / den` and the exponent (`specs.scientific`), or `None` past the scale
 /// limit.
 pub fn sci(m: u64, num: &Nat, den: &Nat) -> Option<Scientific>
     requires { (1 ≤ m) × (m < 2 ^ 20) }
     requires sizes { (0 < num.now) × (0 < den.now) × (width num.now < 2 ^ 20) × (width den.now < 2 ^ 20) }
-    ensures { result ≡ t.scientific m num.now den.now }
+    ensures { result ≡ specs.scientific m num.now den.now }
     ensures bound {
-        (v : t.Decimal) → result ≡ Some v
-          → (ltb_ℤ (t.Decimal.exponent v) (neg_ℤ (pos (2 ^ 21))) ≡ false) × (ltb_ℤ (pos (2 ^ 21)) (t.Decimal.exponent v) ≡ false)
+        (v : specs.Decimal) → result ≡ Some v
+          → (ltb_ℤ (specs.Decimal.exponent v) (neg_ℤ (pos (2 ^ 21))) ≡ false) × (ltb_ℤ (pos (2 ^ 21)) (specs.Decimal.exponent v) ≡ false)
     }
 {
     let e = decimal_exponent(num, den);
@@ -385,9 +398,9 @@ pub fn sci(m: u64, num: &Nat, den: &Nat) -> Option<Scientific>
     Some(Scientific { digits: d, exponent: e })
 }
 
-/// Appends `n`'s decimal digits, as ASCII (`t.digits_of`): those of `n / 10`, then the last.
+/// Appends `n`'s decimal digits, as ASCII (`specs.digits_of`): those of `n / 10`, then the last.
 fn digits_into(n: &Nat, out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ t.digits_of n.now }
+    ensures { out.new ≡ out.old ++ specs.digits_of n.now }
 {
     let (q, r) = n.divrem_small(10);
     if !q.is_zero() {
@@ -396,9 +409,9 @@ fn digits_into(n: &Nat, out: &mut Vec<u8>)
     out.push(48 + r as u8);
 }
 
-/// How many digits are left once trailing zeros are stripped, keeping the first (`t.kept`).
+/// How many digits are left once trailing zeros are stripped, keeping the first (`specs.kept`).
 fn kept(ds: &[u8]) -> usize
-    ensures { result ≡ t.kept ds.now }
+    ensures { result ≡ specs.kept ds.now }
     ensures bound { result ≤ length ds.now }
     ensures least { 1 ≤ length ds.now → 1 ≤ result }
 {
@@ -424,11 +437,11 @@ fn zeros_into(count: usize, out: &mut Vec<u8>)
 }
 
 /// Appends Julia's `_prettify_bigfloat` of the digits `ds` (at least one) and exponent `e`
-/// (`t.pretty`).
+/// (`specs.pretty`).
 fn pretty_into(ds: &[u8], e: i128, out: &mut Vec<u8>)
     requires { 1 ≤ length ds.now }
     requires small { (ltb_ℤ e (neg_ℤ (pos (2 ^ 21))) ≡ false) × (ltb_ℤ (pos (2 ^ 21)) e ≡ false) }
-    ensures { out.new ≡ out.old ++ t.pretty ds.now e }
+    ensures { out.new ≡ out.old ++ specs.pretty ds.now e }
 {
     let kept = kept(ds);
     let f0 = &ds[1..kept];
@@ -473,39 +486,40 @@ fn pretty_into(ds: &[u8], e: i128, out: &mut Vec<u8>)
     digits_into(&Nat::from_u128(e.unsigned_abs()), out);
 }
 
-/// `x` as Julia's `string(x)` writes it (`t.text_of`): MPFR's digits to nearest, `%Re`, then
+/// `x` as Julia's `string(x)` writes it (`specs.text_of`): MPFR's digits to nearest, `%Re`, then
 /// `_prettify_bigfloat`. `None` past a precision of 2^16 or a binary exponent of 2^17 (#253).
 pub fn to_text(x: &BigFloat) -> Option<Vec<u8>>
-    ensures { result ≡ t.text_of (specs.precision_of x.now) (specs.value_of x.now) }
+    ensures { result ≡ specs.text_of (bf.precision_of x.now) (bf.value_of x.now) }
 {
     let mut out: Vec<u8> = Vec::new();
-    match x.class {
+    let (class, negative, mantissa, exponent) = x.parts();
+    match class {
         Class::Nan => {
             out.extend_from_slice(b"NaN");
             return Some(out);
         }
         Class::Inf => {
-            out.extend_from_slice(if x.negative { b"-Inf" } else { b"Inf" });
+            out.extend_from_slice(if negative { b"-Inf" } else { b"Inf" });
             return Some(out);
         }
         Class::Zero => {
-            out.extend_from_slice(if x.negative { b"-0.0" } else { b"0.0" });
+            out.extend_from_slice(if negative { b"-0.0" } else { b"0.0" });
             return Some(out);
         }
         Class::Finite => {}
     }
-    let p = x.precision;
-    let k = x.exponent as i128 - p as i128;
+    let p = x.precision();
+    let k = exponent as i128 - p as i128;
     if (p > 65536) | (k < -131072) | (k > 131072) {
         return None;
     }
-    let num = if k > 0 { x.mantissa.shl(k as u64) } else { x.mantissa.clone() };
+    let num = if k > 0 { mantissa.shl(k as u64) } else { mantissa.clone() };
     let den = if k < 0 { Nat::from_u64(1).shl((-k) as u64) } else { Nat::from_u64(1) };
     let m = 1 + decimal_length(&Nat::from_u64(1).shl(p));
     match sci(m, &num, &den) {
         None => None,
         Some(d) => {
-            if x.negative {
+            if negative {
                 out.push(45);
             }
             let mut ds: Vec<u8> = Vec::new();
