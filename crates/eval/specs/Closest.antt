@@ -6,18 +6,18 @@
 -- Each of a signature's parameters is compared with the argument's type at its position. Julia
 -- intersects the prefixes up to that position. verne's signatures have no type variables and an
 -- argument's type is concrete, so that intersection is empty exactly when the argument's type isn't
--- under the parameter. verne can't define a method with keywords or a `Vararg` yet, so no candidate
--- shows either.
+-- under the parameter. A `Vararg` signature's rest (#762) is checked against every argument past the
+-- fixed ones. verne can't define a method with keywords yet, so no candidate shows one.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
 from native.Bool use eqb, ltb
-from native.List use length, get_elem?
+from native.List use length, get_elem?, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.ir.specs use CodeInfo
 from Rattle.dispatch.types use Entry
-from Rattle.types.types use Node, Tuple, TypeOf, TypeEgal, Decl
+from Rattle.types.types use Node, Tuple, Vararg, TypeOf, TypeEgal, Decl
 from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Show use show_type
 from Rattle.eval.specs.Ambiguity use site_of
@@ -95,6 +95,43 @@ abbrev pub split_tuple : Option Node → Option (ℕ × List ℕ)
 split_tuple (some (Tuple (x ∷ xs))) = some (x, xs)
 split_tuple other = none
 
+-- A signature's parts (#762): its function's type, its fixed parameters' types, and the type of the rest
+-- if it ends in `Vararg`.
+abbrev pub sig_parts : Option Node → Option (ℕ × List ℕ × Option ℕ)
+sig_parts (some (Tuple (x ∷ xs))) = some (x, xs, none)
+sig_parts (some (Vararg (x ∷ xs) r)) = some (x, xs, some r)
+sig_parts other = none
+
+-- Whether every type is under `r`.
+abbrev pub all_under : List Node → List Decl → ℕ → List ℕ → Bool
+all_under store ds r [] = true
+all_under store ds r (t ∷ ts) = is_sub store ds t r && all_under store ds r ts
+
+-- How many types are under `r`.
+abbrev pub count_under : List Node → List Decl → ℕ → List ℕ → ℕ
+count_under store ds r [] = 0
+count_under store ds r (t ∷ ts) = cond (is_sub store ds t r) 1 0 + count_under store ds r ts
+
+-- A `Vararg`'s text, after `ps`, the fixed parameters (Julia's `show_method_candidates`): with
+-- arguments left for it, `::T...` if each is under `T`, else `!Matched::T...`; with none left, `T...`
+-- when the call has just the fixed ones, else `!Matched::T...`.
+abbrev pub va_item : List Node → List Decl → List ℕ → List ℕ → ℕ → List ℕ
+va_item store ds ps ts r = cond (ltb (length ps) (length ts))
+  (cond (all_under store ds r (drop (length ps) ts)) (bytes "::" ++ show_type store ds r ++ bytes "...")
+    (bytes "!Matched::" ++ show_type store ds r ++ bytes "..."))
+  (cond (eqb (length ps) (length ts)) (show_type store ds r ++ bytes "...")
+    (bytes "!Matched::" ++ show_type store ds r ++ bytes "..."))
+
+-- The parameters' texts, a `Vararg` last if the signature has one.
+abbrev pub params_of : ℕ → List Node → List Decl → List ℕ → Option ℕ → List ℕ → List ℕ
+params_of n store ds ps (some r) ts = items n store ds true ps ts ++ cond (eqb (length ps) 0) [] (bytes ", ") ++ va_item store ds ps ts r
+params_of n store ds ps none ts = items n store ds true ps ts
+
+-- How many arguments match: the fixed parameters', and each argument past them under the rest's type.
+abbrev pub matched : List Node → List Decl → List ℕ → Option ℕ → List ℕ → ℕ
+matched store ds ps (some r) ts = matches store ds ps ts + count_under store ds r (drop (length ps) ts)
+matched store ds ps none ts = matches store ds ps ts
+
 -- What Julia adds to a candidate the call's world doesn't see yet.
 abbrev pub too_new : ℕ → Entry → List ℕ
 too_new w e = cond (ltb w (Entry.min e)) (bytes " (method too new to be called from this world context.)") []
@@ -108,10 +145,10 @@ site_at bodies e = elim (get_elem? bodies (Entry.method e)) [ | some ci ↦ site
 abbrev pub scored_entry : List Node → List Decl → List CodeInfo → List ℕ → ℕ → ℕ → List ℕ → Entry → Option (List ℕ × ℕ × ℕ)
 scored_entry store ds bodies f w c0 ts e = elim (Entry.max e) [
   | some m ↦ none
-  | none ↦ elim (split_tuple (get_elem? store (Entry.sig e))) [
+  | none ↦ elim (sig_parts (get_elem? store (Entry.sig e))) [
       | some sp ↦ cond (is_sub store ds c0 sp.0)
-          (some (f ++ bytes "(" ++ items (length store) store ds true sp.1 ts ++ bytes ")" ++ too_new w e,
-            site_at bodies e, matches store ds sp.1 ts))
+          (some (f ++ bytes "(" ++ params_of (length store) store ds sp.1 sp.2 ts ++ bytes ")" ++ too_new w e,
+            site_at bodies e, matched store ds sp.1 sp.2 ts))
           none
       | none ↦ none
     ]
