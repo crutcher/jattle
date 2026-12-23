@@ -100,6 +100,8 @@ belongs to.
 
 ## Rattle code and contracts
 
+- **"this name is already taken" at a `#[derive]`** means the derive is duplicated: an insertion landed
+  between an item and its attributes (spill 005).
 - **A NaN that `MaybeNan` arithmetic gives has no bits you may rely on.** Rattle's model forgets
   them (`forget_nan_bits`), and `to_bits` of one may give any NaN. Julia's `===` and `reinterpret`
   do see the bits (x86: `0/0` is `0xfff8…`), so `base::float64` checks for a NaN and makes the bits
@@ -152,6 +154,13 @@ belongs to.
 
 ## Crates and the build
 
+- **Find the repository's root by `MODULE.bazel`, never by a path's depth:** a script at
+  `parents[3]` broke when its crate moved a level down (#785, spill 048).
+- **A new crate exists for the tools only once `git add`ed:** `crate_dirs.py` lists crates by
+  `git ls-files`, so crate_docs, group_check, spec_check and lemmas don't see an unstaged one (spill 047).
+- **Moving crates:** `tools/python/move_crates.py` rewrites paths and links, but not the tools' tests'
+  sample layouts (data), and not a path written by depth; tests read real files through `crate_dirs`
+  (#785, spill 046).
 - **A spec that imports a new crate needs that crate in `tools/shell/spec_check.sh`'s project**
   (spill 021): its standalone AnTT project lists `lexer` and `syntax` (and what they import), and
   leaves out lemma files that use `RattleGenerated`. `tools/shell/presubmit.sh --static` runs it in
@@ -181,6 +190,17 @@ belongs to.
 
 ## Workflow
 
+- **Squashing with `git reset --soft` stages only what was committed before.** Edits made after the
+  last work-in-progress commit stay unstaged, so a plain `git commit` after the reset leaves them out.
+  The presubmit's guard reports it ("there are changes that aren't committed"), and the presubmit
+  then passed on the working tree, not on the commit. Run `git add -A` between the reset and the
+  commit, and check `git status --short` is empty before pushing (#437).
+- **A stack's layer gets its own fixes.** A bug found while building a higher layer, in something a
+  lower layer did, is fixed in that lower layer (amend it, `gh stack rebase`); then smoke-check every
+  layer below the top. Fixed above, the lower layer failed its own smoke check (#784, spill 050).
+- **A stack of one PR is no stack to GitHub:** `gh stack merge` refuses it; use `gh pr merge` (spill 051).
+- **Search before filing:** `gh issue list --state all --search "WORDS"`, or a duplicate gets filed
+  (spill 008).
 - **A PR in a GitHub stack merges only through `gh stack merge`.**
 - **`gh stack submit` fails on a stale remote-tracking branch** ("stale info") of the same name as an
   old, deleted one: `git fetch --prune` first.
@@ -230,6 +250,11 @@ belongs to.
 
 ## Shell
 
+- **A shell variable doesn't outlive its call:** each tool call is a new shell. Name scratchpad files
+  by their absolute path in every call, never through a variable set in an earlier one (spill 037).
+- **Rewrite prose by exact replacement.** A regex that replaced a README bullet "up to the next `- **`"
+  ran into the next section and ate its `## Pitfalls` heading (#790, spill 045). Anchor such a regex at
+  the next heading too (`(?=\n- \*\*|\n#)`), and prefer exact replacements that assert they match once.
 - **Quote a heredoc that holds Markdown: `<<'EOF'`, not `<<EOF`.** Unquoted, the shell runs each
   backticked word as a command and drops it: a README edit in Python lost every `` `name` `` it
   wrote (#328). Use an unquoted heredoc only to substitute a shell variable, and then keep backticks
@@ -242,11 +267,14 @@ belongs to.
 
 ## Julia oracles
 
-- **`julia` is 1.14 only inside the repo.** juliaup's directory override makes the repo's `julia` the
-  reference 1.14; anywhere else (`/tmp`, the scratchpad) it is the default, 1.13. A program written
-  in the scratchpad and run there gets 1.13's answers: `a, b = (1,)` was a `BoundsError` there and is
-  a `syntax` error in 1.14, and the presubmit's regeneration caught it (#340). Run probes from the
-  repo, or check `VERSION` first.
+- **`julia` outside the repository isn't the reference.** juliaup's directory override makes the
+  repo's `julia` the reference 1.14.0-rc1; anywhere else (`/tmp`, the scratchpad) it is the default,
+  1.13. Probes run there gave 1.13's answers: `a, b = (1,)` a `BoundsError` where 1.14 has a `syntax`
+  error (#340), and `function argument name not unique: "x" around FILE:1` where 1.14 has no location
+  (#656); both entries were written, and the second miss came anyway (spill 009). Run every probe with
+  `tools/shell/julia_probe.sh`, which runs the reference wherever it is called from and checks its
+  version.
+
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
   the `Bool` to an `Int64`, so `println(args...)` prints `-700`. The difference looked like an
   interpreter bug for a cycle (#286).
@@ -277,11 +305,6 @@ belongs to.
   and with a logger installed, as the oracle runs it: without one, a statement JuliaLowering can't
   lower (an `&x`, #405) falls back to flisp, with flisp's message and order. Probe through the
   oracle's own `scopes` function to be sure.
-- **Squashing with `git reset --soft` stages only what was committed before.** Edits made after the
-  last work-in-progress commit stay unstaged, so a plain `git commit` after the reset leaves them out.
-  The presubmit's guard reports it ("there are changes that aren't committed"), and the presubmit
-  then passed on the working tree, not on the commit. Run `git add -A` between the reset and the
-  commit, and check `git status --short` is empty before pushing (#437).
 - **Fuel that drops by one is wrong for a recursion that starts again on another handle.** `cover`'s
   `Type{t}` case asks whether `t` equals `u` with one step less, but `t` comes from the other side
   and can be as deep as the store, so equality was cut short and answered wrongly on a raw store
@@ -298,11 +321,6 @@ belongs to.
   in the block's own body, not in nested scopes (#486). Before building on a recorded Julia behaviour,
   rerun the probe against the reference Julia, and keep each probe's program in the test that relies
   on it.
-- **`julia` outside the repository isn't the reference.** juliaup's default is Julia 1.13.5; the
-  repository's override makes it 1.14.0-rc1 only inside it. Probes run from the scratch directory
-  gave 1.13's messages (`function argument name not unique: "x" around FILE:1`, where 1.14 says
-  `function argument name not unique`), and a layer was nearly built on them (#656). Run probes with
-  `tools/shell/julia_probe.sh`, which runs the reference wherever it is called from and checks its version.
 - **One query word can bury a lemma.** `tools/python/lemmas.py replicate` lists many lemmas, and
   `head` cut `facts`' `replicate-snoc` off the list; a crate proved its eighth copy (#361). Query
   with the lemma's two words (`replicate snoc`), and read the whole list.

@@ -54,7 +54,8 @@ between the summary and **How it is checked**.
   bug and seeing the build refuse it.
 - **A proof ledger:** a top-level library crate has `PROOFS.md`, one row per claim it makes, with
   its status and what it rests on (#369). `tools/python/proof_ledger.py` checks it, and `tools/python/crate_docs.py`
-  checks that it exists. The README's **How it is checked** tells the story, and the ledger lists the
+  checks that it exists. A `checked:` status names a test function or a difftest operation first, and a check
+  by hand only after it (spill 049). The README's **How it is checked** tells the story, and the ledger lists the
   claims.
 - **Size:** under `tools/python/crate_size.py`'s budget, or with an issue to split it (#143).
 - **Listed:** a library has a row in its group's README (`crates/GROUP/README.md`, which
