@@ -14,7 +14,8 @@ from std.Path use refl, fun_ext, ◌≡◌
 from std.Logic use ◌⊎◌, inl, inr
 from Rattle.facts.specs.Lemmas.Zoo use MonadCore
 from Rattle.facts.specs.Lemmas.Control use mapM
-from Rattle.facts.specs.Lemmas.State use split_step, bind_view, cons_view, bind_split
+from Rattle.facts.specs.Lemmas.State use split_step, bind_view, cons_view, bind_split, Step as SStep, done, stop
+from Rattle.facts.specs.Lemmas.StateControl use st-core
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
 from native.Bool use eqb
@@ -43,13 +44,35 @@ use Rattle.eval.specs.Reflect as rf
 
 -- How a node ends: its value; an exception; a `break`, a `continue` or a `return` on its way out; or
 -- out of fuel.
-pub data FlowP (A : Type 0) : Type 0 where
-  value : A → FlowP A
-  threw : Exception → FlowP A
-  broke : FlowP A
-  continued : FlowP A
-  returned : Value → FlowP A
-  starved : FlowP A
+-- (#864) A flow is facts' `Step`: `done` with the value, or `stop` with how the node ended otherwise
+-- (`Stop`). The six cases keep their names as pattern abbrevs.
+pub data Stop : Type 0 where
+  s_threw : Exception → Stop
+  s_broke : Stop
+  s_continued : Stop
+  s_returned : Value → Stop
+  s_starved : Stop
+
+abbrev pub FlowP : Type 0 → Type 0
+FlowP A = SStep Stop A
+
+pattern abbrev pub value : {A : Type 0} → A → FlowP A
+value a = done a
+
+pattern abbrev pub threw : {A : Type 0} → Exception → FlowP A
+threw y = stop (s_threw y)
+
+pattern abbrev pub broke : {A : Type 0} → FlowP A
+broke = stop s_broke
+
+pattern abbrev pub continued : {A : Type 0} → FlowP A
+continued = stop s_continued
+
+pattern abbrev pub returned : {A : Type 0} → Value → FlowP A
+returned v = stop (s_returned v)
+
+pattern abbrev pub starved : {A : Type 0} → FlowP A
+starved = stop s_starved
 
 -- A node's flow: a step that gives a `Value` (#838 spike: `FlowP A` makes reval's step a monad in `A`).
 abbrev pub Flow : Type 0
@@ -68,66 +91,25 @@ RStep A = RState → FlowP A × RState
 -- A value goes on; anything else ends the step, carried over to the next result type.
 abbrev pub flow_split : {A B : Type 0} → FlowP A → A ⊎ FlowP B
 flow_split (value a) = inl a
-flow_split (threw y) = inr (threw y)
-flow_split broke = inr broke
-flow_split continued = inr continued
-flow_split (returned v) = inr (returned v)
-flow_split starved = inr starved
+flow_split (stop s) = inr (stop s)
 
 abbrev pub flow_map : {A B : Type 0} → (A → B) → FlowP A → FlowP B
 flow_map f (value a) = value (f a)
-flow_map f (threw y) = threw y
-flow_map f broke = broke
-flow_map f continued = continued
-flow_map f (returned v) = returned v
-flow_map f starved = starved
+flow_map f (stop s) = stop s
 
 -- A flow that isn't a value, carried over to a list's result, and back (the value cases never occur
 -- where these are used: the Rattle code's matches have already taken them).
 abbrev pub stop_vals : FlowP Value → FlowP (List Value)
 stop_vals (value v) = value []
-stop_vals (threw y) = threw y
-stop_vals broke = broke
-stop_vals continued = continued
-stop_vals (returned v) = returned v
-stop_vals starved = starved
+stop_vals (stop s) = stop s
 
 abbrev pub vals_flow : FlowP (List Value) → FlowP Value
 vals_flow (value vs) = value nothing
-vals_flow (threw y) = threw y
-vals_flow broke = broke
-vals_flow continued = continued
-vals_flow (returned v) = returned v
-vals_flow starved = starved
+vals_flow (stop s) = stop s
 
-abbrev pub flow_bind : {A B : Type 0} → RStep A → (A → RStep B) → RStep B
-flow_bind m k s = bind_split flow_split (m s) k
-
-pub flow-right-id-step : {A : Type 0} (x : FlowP A) (t : RState) → split_step (flow_split x) t (λ a u. (value a, u)) ≡ (x, t)
-flow-right-id-step (value a) t = refl
-flow-right-id-step (threw y) t = refl
-flow-right-id-step broke t = refl
-flow-right-id-step continued t = refl
-flow-right-id-step (returned v) t = refl
-flow-right-id-step starved t = refl
-
-pub flow-assoc-step : {A B C : Type 0} (x : FlowP A) (t : RState) (k : A → RStep B) (h : B → RStep C)
-    → bind_split flow_split (split_step (flow_split x) t k) h ≡ split_step (flow_split x) t (λ a u. flow_bind (k a) h u)
-flow-assoc-step (value a) t k h = refl
-flow-assoc-step (threw y) t k h = refl
-flow-assoc-step broke t k h = refl
-flow-assoc-step continued t k h = refl
-flow-assoc-step (returned v) t k h = refl
-flow-assoc-step starved t k h = refl
-
+-- reval's step is facts' `State` monad over `Stop` (#864).
 abbrev pub flow-core : MonadCore RStep
-flow-core = record {
-  pure = λ a s. (value a, s);
-  bind = λ m k. flow_bind m k;
-  left-id = λ a k. refl;
-  right-id = λ m. fun_ext (λ s. flow-right-id-step (m s).0 (m s).1);
-  assoc = λ m k h. fun_ext (λ s. flow-assoc-step (m s).0 (m s).1 k h);
-}
+flow-core = st-core
 
 -- The bindings' names (an undefined local's `UndefVarError` names it); whether a loop encloses the
 -- node; and inside an index of `x[i, ...]`, `x`'s value, the index's position from 1 and how many there
@@ -242,19 +224,11 @@ Prep = FlowP (List RArg × List RArg)
 -- these are used: the Rattle code's matches have already taken them).
 abbrev pub stop_prep : Flow → Prep
 stop_prep (value v) = value ([], [])
-stop_prep (threw y) = threw y
-stop_prep broke = broke
-stop_prep continued = continued
-stop_prep (returned v) = returned v
-stop_prep starved = starved
+stop_prep (stop s) = stop s
 
 abbrev pub prep_flow : Prep → Flow
 prep_flow (value kp) = value nothing
-prep_flow (threw y) = threw y
-prep_flow broke = broke
-prep_flow continued = continued
-prep_flow (returned v) = returned v
-prep_flow starved = starved
+prep_flow (stop s) = stop s
 
 -- An argument added to the first pass's result: a keyword value, or a positional argument.
 abbrev pub kw_add : RArg → Prep → Prep

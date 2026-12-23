@@ -146,7 +146,8 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - **A `Step` carrier:** `step_value` and `step_split` are `Step`'s own view and split, for a spec whose
   carrier is a `Step` (an outcome that is `Step Exception Value`, and a list of values gathered so).
 - **Through a split:** a carrier with its own stops binds through `R → A ⊎ Q` (`bind_split`, with
-  `keeps-split-step`): reval's `FlowP` (`flow-core`, a `MonadCore` whose laws hold by cases on the split).
+  `keeps-split-step`). A carrier that is a `Step` with richer stops (`Step Stop A`, its cases named by
+  pattern abbrevs) needs no split: it is `St` itself, and `st-core` its monad.
 - **Not here:** the bridges from a crate's own carriers (`lower`'s `proofs/RevalMonad.antt`). Those
   live in that crate. #838 has the design.
 
@@ -223,7 +224,7 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   `when-false`; `mapM-sequence`; `mapM-snoc`; `mapM_-mapM` (and State's `each_-each`, from it); `foldM-append` (a fold over `xs ++ ys` is the two folds); and, against
   plain reference functions, `filterM-pure` (`filter_b`) and `zipWithM-pure` (`zip_with`).
 - **On `St` (module `StateControl`, so `Control` depends on Zoo alone):** `st-core` makes `St S E` a `MonadCore` (an `abbrev`, so the combinators compute as `St`'s
-  binds), with `keeps-foldM`, `keeps-zipWithM` and `keeps-when`.
+  binds), with `keeps-mapM`, `keeps-foldM`, `keeps-zipWithM` and `keeps-when`.
 
 ### `Vector`
 
