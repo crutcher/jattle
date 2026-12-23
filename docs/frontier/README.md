@@ -78,7 +78,7 @@ Next is a gap that is already open:
 | [03](rfcs/03-heap-and-state-interfaces.md) | A heap that never collects in the spec, behind state interfaces | **before M8** | one spec file, a `Process` field, laws modules | the collector in every evaluator theorem; per-field ripples at 5× the size |
 | [04](rfcs/04-reference-semantics-and-coverage.md) | One reference semantics, and refinement that keeps up | **now** | five `⊥` forms | dozens of forms; a second proof campaign |
 | [05](rfcs/05-stage-b-types.md) | Stage B: the spec of `<:` is an algorithm; applied types before M8 | `Apply` before M8; spec shape before M9 | a SPEC amendment and a store node | a declarative development replaced at the first `sparams` failure |
-| [06](rfcs/06-inference-as-semantics.md) | Inference is part of the semantics: a specified partial function | before M8's `collect` | one interface plus refusal | M8/M9 collection specs with embedded rules, reopened later |
+| [06](rfcs/06-inference-as-semantics.md) | Inference is part of the semantics: a specified partial function | stage 0 before M8's comprehension item; stage 1 is the maintainer's call, not before M9 | one interface (built) and a dynamic refusal: 7.3% of rc1's array and iteration test programs | M8/M9 collection specs with embedded rules, reopened later |
 | [07](rfcs/07-staged-top-level.md) | A staged top level: expansion is evaluation, names carry scope layers | `Name` now; staging before M11 | an abbreviation | a sweep of the largest specs after closures and modules |
 | [08](rfcs/08-fidelity-charter.md) | What "the same as Julia" means: fidelity contract, numerics as Julia source, version as data | before `sum` (M8); #793 now | a document, a harness flag, #793 rewritten | re-specifying reductions and math; an archaeology project per release |
 | [09](rfcs/09-foreign-surface-and-text.md) | The foreign surface: a ledger, Julia's `Char`, one Unicode crate, a regex subset | `Char` **now** (#744); the rest by M10 | near zero | a `Value` change under every printer |
@@ -106,7 +106,7 @@ graph LR
 | **Now** (while #740 and M7 land) | RFC 04's ADR and SPEC.md fix; RFC 09's `Char` layout in #744; RFC 08's #793 rewrite; RFC 07's `Name` abbreviation; RFC 10's stage 0 |
 | **Before M8's first layer** | RFC 01; RFC 02; RFC 03; RFC 05's `Apply`; RFC 06's refusal stage; RFC 08's profile (before `sum` exists) |
 | **Before M9/M10** | RFC 05's algorithmic spec and `Verdict` everywhere; RFC 09's Unicode crate; RFC 08's drift harness |
-| **Before M11/M12** | RFC 07's staged top level; RFC 09's ledger; RFC 06 stage 1 |
+| **Before M11/M12** | RFC 07's staged top level; RFC 09's ledger; RFC 06 stage 1, if the maintainer wants it after M9 (until then stage 0 refuses dynamically) |
 | **Horizon** | RFC 11; RFC 06 stage 2 (`Compiler/` interpreted); RFC 10 stages 3–5; RFC 09's regex |
 
 ## Quick fixes, ready to be issues today

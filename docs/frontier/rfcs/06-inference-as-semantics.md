@@ -1,32 +1,44 @@
 # RFC 06: Inference is part of the semantics: a specified partial function that refuses what it can't answer
 
-> **Verdict: revise.** 2026-12-23, Opus review of `7f00e9a`, against Julia 1.14.0-rc1.
-> - **The core holds, and it's cheap:** one `infer` interface, refusal where it gives up, and one-sided
->   conformance. Every Evidence row reproduces under the default mode and `--compile=min`. A probe now
->   shows that the caller's world changes the answer.
-> - **Stage 1 as first written fails its own experiment.** On a 152-case corpus it answered 107 cases,
->   and 14 of those answers differ from what Julia prints. On 200 random held-out cases it answered 136,
->   and 11 differ. Its rules know only types, but Julia's inference also tracks constants and conditions:
->   `[1 > 0 ? 1 : 2.0 for x in Int[]]` prints `Int64[]`, not `Real[]`. Joining branches with
->   `promote_typejoin_union` is also wrong where Base takes the raw union (`promote_op`).
-> - **The interface was the wrong shape; this edit fixes it.** `@default_eltype` infers through the
->   iterator, not `f` alone: `[typeof(x) for x in Int[]]` prints `DataType[]`. `promote_typejoin_union`
->   belongs to each call site, not to `infer`. The reference must also pin the compile mode:
->   `typeof.(Int[])` prints `DataType[]` by default and `Core.TypeEgal{Int64}[]` under `--compile=min`.
-> - **The table argument was overstated.** A call with concrete argument types matches one method even
->   among `+`'s 157, so a small prelude can be exact there. The rule "a table that differs from Julia's
->   returns `none`" would have refused the RFC's own first row.
-> - **Before adoption, the maintainer must decide on stage 1.** One choice is to build the corrected
->   fragment below, a small abstract interpreter over Julia's lattice that needs work on each Julia
->   version. Fitted to the corpus, it still met one new rule in the 200 held-out cases. The other is to
->   refuse until stage 2. Either way stage 0 now refuses dynamically: when the *result* is empty, and at
->   every `promote_op` site.
+> **Verdict: adopt stage 0 and the interface; no stage 1 before M9; `Vector{T}` for M4's types before
+> M8's comprehension item.** 2026-12-23, follow-up on branch `rfc/06`, started from `730fdc7` (on
+> `main` at `4b500b9`), against Julia 1.14.0-rc1. The review (Opus, of `7f00e9a`) said revise. Its
+> corrections are folded into the text below, and the follow-up measured what it left as forecasts.
+> - **Stage 0 is cheap.** Over rc1's own test files for arrays and iteration (491 programs), it refuses
+>   36 programs (7.3%) and 437 of 6,748 results (6.5%). Over the manual's doctests (377 programs), it
+>   refuses none.
+> - **`Vector{Any}` first is not cheap.** It refuses every test program that reaches an inference site:
+>   154 of the 491 (31.4%), and 27 of the 377 doctests (7.2%). `Vector{T}` for `Int64`, `Float64` and
+>   `Bool` alone brings that down to 99 (20.2%) and 9 (2.4%). **Chosen:** bring concrete `Vector{T}`
+>   for M4's types forward from M9, before M8's comprehension item.
+> - **Stage 1 still meets new rules.** On 1,200 new held-out cases, the corrected fragment, unchanged,
+>   differs from Julia on 9 (7.5 per 1,000) and refuses 201. The 9 need 2 new rules and one fix.
+>   **Chosen:** refuse until stage 2, and revisit after M9 with M8's own refusal counts. The reason is
+>   that every miss prints something different from Julia, without warning. Upkeep isn't the reason:
+>   a version moves little (next point).
+> - **A Julia version changes little.** In the default mode, no answer among the 352 cases differs
+>   between 1.12.6, rc1, the 2026-12-23 nightly and the 1.14 patches build. 6 builtins signatures in 2
+>   rows (`typeof`, `tuple`) differ between 1.12.6 and rc1, and none after rc1.
+> - **The compile mode isn't the whole rule.** Even in the default mode, a `promote_op` called from the
+>   top level runs inference at run time: `Base.promote_op(x -> typeof(true), Int64)` prints
+>   `Core.TypeEgal{Bool}` there, and `DataType` inside a function. **Chosen for RFC 08:** element types
+>   follow the harness's compiled mode (RFC 08's `-O1`, which prints the default's answers), never
+>   `--compile=min`. A later stage of `infer` must also know whether a consultation is folded or made
+>   at run time.
+> - **`TypeEgal`:** `convert`'s error text shows `Core.TypeEgal{Float64}` on rc1, the nightly and the
+>   patches build. **Chosen:** a bug, for the Julia patches work (`../reviews/06/typeegal.md`). The
+>   element types and type parameters that show it are 1.14's design.
+> - **Proved:** `infer` with stage 0 in `eval` (item 4); a planted `some Any` is refused.
+> - **Corrected:** over an array, `findall` never consults inference. LinearAlgebra, which the default
+>   image loads, has 54 `promote_op` calls, and stage 0's rule already covers them.
 
-*Scratch draft, 2026-12-23. Not a decision. Paths without a prefix are under `crates/verne/`; line numbers
-at `7f00e9a` (`main` hasn't moved since). Julia line numbers are at tag `v1.14.0-rc1`. Research behind it:
+*Scratch draft, 2026-12-23. Not a decision. Paths without a prefix are under `crates/verne/`. The
+review's line numbers are at `7f00e9a`, and were rechecked at `4b500b9`: the claims table names those
+that moved. Julia line numbers are at tag `v1.14.0-rc1`. Research behind it:
 the [base](../research/base.md) report §2.1, R1 and P1. #103 first flagged the problem and deferred the
-choice to M7 planning; no issue records a decision. The review's experiment, its corpus and both models
-are in [../reviews/06/](../reviews/06/README.md).*
+choice to M7 planning; no issue records a decision. The review's experiment, its corpus and both models,
+and the follow-up's counter, version runs and held-out cases, are in
+[../reviews/06/](../reviews/06/README.md).*
 
 ## Context
 
@@ -45,23 +57,29 @@ Milestones involved (`docs/SPEC.md:244-256`):
   makes about 1,500 macro calls.
 - The horizon goal of loading upstream Base (#101).
 
-Code touched: none yet. The proposal adds one spec function that every future `return_type` site calls,
-and a column to the builtins table that #350 added (`eval/specs/Builtins.antt:27-99`).
+Code touched: `eval/specs/Infer.antt` and `eval/src/infer.rt`, which the follow-up added (item 4) and
+nothing calls yet. Every future `return_type` site calls it. Only stage 1 would add a column to the
+builtins table that #350 added (`eval/specs/Builtins.antt:33-103` at `4b500b9`).
 
 ## Problem
 
 Julia's type inference decides what some programs print:
 - the element type of an empty `map`, comprehension, `collect`, `Set`, `Dict` or broadcast, and of an
-  empty *result* from a non-empty input: a filter that keeps nothing, a `findall` with no hits;
+  empty *result* from a non-empty input: a filter that keeps nothing, or a `findall` over a collection
+  that isn't an array (`findall(x -> x > 5, (x for x in [1, 2]))` prints `Int64[]`). Over an array,
+  `findall` doesn't consult inference;
 - the element type of some **non-empty** results: `accumulate`, `cumsum`, `cumprod`
   (`accumulate((a, b) -> a + b, Real[1, 2])` prints `Any[1, 3]`, `cumsum(Real[1, 2.0])` prints
-  `Real[1, 3.0]`), the slice type of `eachslice`, and `Base.promote_op` when a program calls it.
+  `Real[1, 3.0]`), the slice type of `eachslice`, `Base.promote_op` when a program calls it, and a
+  matrix product in LinearAlgebra, which the default image loads (`Any[1 2; 3 4] * Any[1, 2]` prints
+  `Any[5, 11]`).
 
 That element type is whatever `Base._return_type` says. The answer depends on inference's heuristics
 (`max_methods`, union splitting, constant propagation, the widening of types inside tuples), on the
-method table wherever an argument type is abstract, on the caller's world, and in one case found here on
-the compile mode. Any element type Verne makes up for itself (`Any[]`, `Union{}[]`, a naive join) will
-print differently from Julia, silently, which SPEC forbids.
+method table wherever an argument type is abstract, on the caller's world, and on whether inference runs
+when the caller is compiled or at run time, which the compile mode changes. Any element type Verne makes
+up for itself (`Any[]`, `Union{}[]`, a naive join) will print differently from Julia, silently, which
+SPEC forbids.
 
 Five constraints shape any fix:
 - **Julia's method tables matter only where an argument type is abstract** (or a union too large to
@@ -75,9 +93,12 @@ Five constraints shape any fix:
   conditions as well as types. `1 > 0 ? 1 : 2.0` prints `Int64[]`, and `x isa Int64 ? 1 : 2.0` over
   `Float64[]` prints `Float64[]`. `g(1)` with `g(a) = a > 0 ? 1 : 2.0` prints `Int64[]`. A rule that
   joins both branches prints `Real[]` for all three.
-- **The reference includes the compile mode.** `typeof.(Int[])` prints `DataType[]` in the default mode,
-  and `Core.TypeEgal{Int64}[]` under `--compile=min` and `--compile=no`. The conformance harness runs
-  the default mode (`tests/conformance/regenerate.sh:34`).
+- **The reference includes the compile mode, and where inference runs.** `typeof.(Int[])` prints
+  `DataType[]` in the default mode, and `Core.TypeEgal{Int64}[]` under `--compile=min` and
+  `--compile=no`. The conformance harness runs the default mode (`tests/conformance/regenerate.sh:34`).
+  Even there, a `promote_op` called from the top level runs at run time:
+  `Base.promote_op(x -> typeof(true), Int64)` prints `Core.TypeEgal{Bool}`, and the same call inside a
+  function prints `DataType`.
 - **Running Julia's `Compiler/` (38k lines) needs M9–M12 first,** but comprehensions arrive in M8.
 - **A "sound upper bound" is easy to prove and wrong to observe:** `Any[]` is sound, and Julia prints
   `Int64[]`.
@@ -120,10 +141,14 @@ Also checked by the review:
   *iterator's* type. Both branches then apply `promote_typejoin_union` (line 829).
   - Comprehensions reach it through `collect(::Generator)` (`array.jl:835`), and `map` and `collect`
     through `_collect` (`array.jl:856,859`).
-  - Also: `findall(f, A)` (`array.jl:2814`), `Set` (`set.jl:62`), `unique` (`set.jl:234`), `allunique`
+  - Also: `findall(f, A)` when `A` isn't an array (the generic method at `array.jl:2812`, whose
+    `@default_eltype` is line 2814), `Set` (`set.jl:62`), `unique` (`set.jl:234`), `allunique`
     (`set.jl:526`), `stack` (`abstractarray.jl:2953`), `Dict` (`abstractdict.jl:644-646`), `join`'s
     fast path (`strings/io.jl:359`), and the state of `Iterators.product` (`iterators.jl:1223`). The
     last three aren't printed.
+  - Not `findall` over an array (*follow-up*): line 2819 broadcasts the predicate, `findall(testf.(A))`,
+    and `findall(::AbstractArray{Bool})` at line 2866 takes the indices from that non-empty `Bool`
+    array. No inference reaches what it prints, so stage 0 needn't refuse it.
 - `broadcast.jl:756-761`, `result_eltype`: broadcast's element type, inferred through
   `_bc_eltype`. `copy` (`948-961`) uses it as it is for an empty result, and for a non-empty one only
   when it is concrete. Line 777 (`combine_eltypes`) is dead code in Base, kept for packages
@@ -138,6 +163,16 @@ Also checked by the review:
   (`lock.jl:743,744,855,856,986,987`) and 1.14's threaded comprehensions
   (`threadingconstructs.jl:300-330`).
 - `base/Base_compiler.jl:411`: `const _return_type = Compiler.return_type`.
+- **Outside `base/`** (*follow-up*). rc1's default image loads ten stdlibs without `using`
+  (`Base.loaded_modules` at start-up: LinearAlgebra, Random, SHA, Sockets, FileWatching, Libdl,
+  Artifacts and three `_jll` packages). Only LinearAlgebra consults inference: 54 `promote_op` calls,
+  and no `_return_type` or `@default_eltype` (`../reviews/06/count/stdlib_sites.txt`). Among them:
+  - `matop_dest` (`LinearAlgebra/src/matmul.jl:135-136`): `Any[1 2; 3 4] * Any[1, 2]` prints
+    `Any[5, 11]`, its element type `promote_op(matprod, Any, Any)`, at line 136;
+  - `Adjoint` and `Transpose` (`adjtrans.jl:64-65`): `Real[1, 2]'` is an `Adjoint{Real, …}`.
+
+  They are `promote_op` sites, so Proposal 2's rule already refuses them. None is in M8's scope: M8
+  brings `Vector`, with no matrix product and no `adjoint`.
 
 **What decides the answer** (Julia source at the tag, and the review's probes):
 - `Compiler/src/Compiler.jl:147`: `global MAX_METHODS::Int = 3`. `Compiler/src/types.jl:305-325`
@@ -161,6 +196,12 @@ Also checked by the review:
   before a fourth method was added, and `Any[]` in the latest world.
 - **The compile mode:** see `typeof.(Int[])` above, the only one of the review's 152 cases where the
   modes differ. On 1.12.6 the two modes give `DataType[]` and `Type{Int64}[]`.
+- **Where inference runs** (*follow-up*). A consultation folded into compiled code and one made at run
+  time can differ even in the default mode. `Base.promote_op(x -> typeof(true), Int64)` prints
+  `Core.TypeEgal{Bool}` from the top level under the default mode, `-O1` and `-O0`, and `DataType`
+  inside a function; 1.12.6's top level prints `Type{Bool}`. `typeof.(Int[])` at the top level is
+  folded inside broadcast's compiled `copy`, and prints `DataType[]`. Four of the 1,200 new held-out
+  cases met this (Experiment).
 
 **Julia disclaims it.** `base/promotion.jl:547-556`, `promote_op`'s docstring: the result "is merely an
 upper bound", and it "depends on various factors including but not limited to the exact Julia version
@@ -190,18 +231,32 @@ reaches uses that host's compiler and tables.
    - `promote_op` sites take its answer as it is.
 
    `none` becomes `aborted unsupported`, the abort RFC 01 proposes (until RFC 01 lands, today's
-   `unsupported`, `base/specs/Lib.antt:107`). `infer` also returns `none` whenever a subtype or
-   intersection query it makes gives RFC 05's "gave up". `World` is the caller's world. `Defs` carries
-   any per-module `max_methods` setting.
+   `unsupported`, `base/specs/Lib.antt:116` at `4b500b9`). `infer` also returns `none` whenever a
+   subtype or intersection query it makes gives RFC 05's "gave up". `World` is the caller's world.
+   `Defs` carries any per-module `max_methods` setting.
+
+   **Built (follow-up item 4).** `eval/specs/Infer.antt` states it as
+   `infer : Defs → ℕ → Value → List ℕ → Option ℕ`: the world is a number, the callee a `Value` (a
+   function value carries its declaration, so no closure type is needed yet), and the argument types
+   and the answer are handles into the store. `eval/src/infer.rt` is proved equal to it. It is a pure
+   function of the definitions; a later stage that must make a type the store doesn't hold yet will
+   take them as `&mut`. A later stage also needs to know whether a consultation is folded into
+   compiled code or made at run time (Evidence: where inference runs). Stage 0 needs neither.
 2. **Stage 0 (the first comprehension layer): refuse, dynamically.** A collection whose *result* is
    empty and whose element type Base takes from inference is unsupported. So is every `promote_op` site,
    empty or not: `accumulate`, `cumsum`, `eachslice`, a direct `promote_op`. Non-empty `map`, `collect`
    and comprehensions take their type from the values and are answered. `f isa Type` is answered without
-   inference, then `promote_typejoin_union` (`map(Complex, Int[])` prints `Any[]`). While only
-   `Vector{Any}` exists (#27), a result whose value-driven type isn't `Any` is refused too.
-3. **Stage 1, a fragment, only if the maintainer wants one** (see Open questions). The rule set this RFC
-   first proposed treated builtins as types, joined branches with `promote_typejoin_union`, and refused
-   any function whose table differs from Julia's. It gave wrong answers in the experiment. A fragment
+   inference, then `promote_typejoin_union` (`map(Complex, Int[])` prints `Any[]`). `findall` over an
+   array needs nothing, since it never consults inference. LinearAlgebra's `promote_op` sites fall
+   under the same rule as Base's. While only `Vector{Any}` exists (#27), a result whose value-driven
+   type isn't `Any` is refused too, which is why `Vector{T}` for M4's types should come first (Decide
+   by).
+
+   *Measured* (follow-up item 1): stage 0 refuses 7.3% of the programs in rc1's tests for arrays and
+   iteration, and none of the manual's doctests (Experiment).
+3. **Stage 1, a fragment: not before M9** (Decide by; the follow-up chose to refuse until stage 2 and
+   revisit after M9). The rule set this RFC first proposed treated builtins as types, joined branches
+   with `promote_typejoin_union`, and refused any function whose table differs from Julia's. It gave wrong answers in the experiment. A fragment
    that matched Julia on the review's corpus needs all of the following:
    - **constants:** literals; builtins folded on constant arguments; `isa` decided on a concrete type; a
      constant condition taking one branch; calls analysed with their constant arguments;
@@ -213,9 +268,19 @@ reaches uses that host's compiler and tables.
    - **`max_methods = 3` over user tables,** which match Julia's by construction;
    - **rows for the prelude's functions, recorded from the reference as data,** abstract argument types
      included (`+(::Any, ::Int64)` gives `Any`), and regenerated for each Julia version. This is what
-     the `tfunc` column holds;
+     the `tfunc` column holds; the follow-up recorded them for four versions
+     (`../reviews/06/versions/*/builtins_*.tsv`);
    - **the generator's tuple:** a `Type{T}` element widens to `typeof(T)`;
-   - **`Union{}`** when no method applies.
+   - **`Union{}`** when no method applies;
+   - **where inference runs** (*follow-up*, item 3): a type constant's type is `DataType` when the
+     consultation is folded into compiled code, and its exact type when it runs at run time, which
+     1.14 spells `Core.TypeEgal{T}` and 1.12 `Type{T}`;
+   - **folding decided by types** (*follow-up*, item 3): an operation whose answer the argument types
+     fix is that constant, even with no constant argument (`nothing == x` over `Float64`, `x < false`
+     over `Bool`: both `false`, so a filter on them keeps nothing).
+
+   Constants must be compared with `===`. The corrected fragment's `isequal` took `0` and `false` for
+   one constant, which caused three of its nine held-out misses.
 
    Anything else returns `none`: recursion, a loop whose carried type changes, closures over reassigned
    variables, Base internals, a union that tmerge would widen. This is a small abstract interpreter
@@ -226,15 +291,25 @@ reaches uses that host's compiler and tables.
 5. **Stage 2, after Base loads:** run `Compiler/` interpreted as a second implementation, and keep the
    fragment, if there is one, as a fast path tested against it.
 6. **Record it in SPEC.md** as a named dependency of the semantics on an inference oracle, with the
-   reference pinned to 1.14.0's `Compiler` **in the default compile mode**.
+   reference pinned to 1.14.0's `Compiler` **in the harness's compiled mode** (RFC 08's `-O1`, which
+   prints the default mode's element types), folding or running each consultation as that mode does.
+   The text is under Would become.
 
 ## Alternatives
 
 - **Run Julia's Compiler only.** Exact by construction, but it needs most of M6–M12, it is pinned per
   release, and it is probably slow interpreted.
-- **Refuse until stage 2.** Stage 0 alone, with no fragment: no per-version upkeep, and every empty
-  result with an inferred element type, and every `accumulate`, stays unsupported until `Compiler/`
-  runs. It is the plan if the maintainer doesn't want stage 1's upkeep.
+- **Refuse until stage 2 (chosen, until after M9).** Stage 0 alone, with no fragment: every empty
+  result with an inferred element type, and every `promote_op` site, stays unsupported until
+  `Compiler/` runs. It costs 7.3% of the programs in rc1's array and iteration tests and none of the
+  manual's doctests, and it never prints anything Julia wouldn't.
+- **Stage 1 after M9 (kept open).** The corrected fragment, with the two rules the held-out cases
+  found. Upkeep per version looks small: in the default mode, no answer among the 352 cases moved
+  between 1.12.6 and the 2026-12-23 nightly. Its cost is the misses: 9 in 1,200 new cases after fitting
+  to 152, each one a different printed type. Revisit with M8's refusal counts.
+- **`Vector{Any}` first, as #27 has it (not chosen).** It refuses every program that reaches an
+  inference site: 31.4% of rc1's array and iteration test programs and 7.2% of the doctests, against
+  20.2% and 2.4% with `Vector{T}` for `Int64`, `Float64` and `Bool`.
 - **Julia's answers as data, for the prelude.** A table of `(function, argument types) → result type`,
   generated from the reference for the prelude's own functions. It is exact and cheap for those rows,
   abstract ones included. It is what the `tfunc` column should hold: most of Verne's builtins (`+`,
@@ -278,49 +353,108 @@ Run by the review; no build was needed. Files, and how to rerun them (about 15 s
   it missed once (`typeof` of a union).
 - **The default mode and `--compile=min` agreed on 151 of 152 cases.**
 
-**Forecast, not measured.**
-- The corpus was designed around the rules, not sampled from programs. So "74% answered" says how far
-  the rules reach on these shapes, not how often real programs need inference.
-- How often programs of the kind M8 targets end with an empty, inference-typed result is unmeasured. No
-  conformance program at `7f00e9a` uses `map`, `collect` or a comprehension. Measuring it would take an
-  instrumented Julia 1.14 that counts the results reaching `_return_type`, run over such programs.
+**Measured by the follow-up** (2026-12-23; scripts and results in `../reviews/06/`, under "The
+follow-up" in its README).
+
+*How often programs reach inference* (item 1). `counter.jl`, loaded before a program, rebinds
+`Base._return_type` and redefines the sites that consult it, recording each result. On the review's 152
+cases every output is the same with it loaded, and its record agrees with this RFC on 151; the other is
+`findall` over an array, corrected above. It ran over two corpora, both rc1's own:
+- **T:** rc1's test files for arrays and iteration, 12 files, one program per top-level testset;
+- **M:** the doctests of 19 manual pages.
+
+| | T: programs | T: results | M: programs |
+|---|---|---|---|
+| Reach a site whose answer is printed | 154 of 491 (31.4%) | 6,748 | 28 of 377 (7.4%) |
+| Refused by stage 0 | **36 (7.3%)** | **437 (6.5%)** | **0** |
+| Refused by the `Vector{Any}`-first plan | 154 (31.4%) | 6,742 (99.9%) | 27 (7.2%) |
+| Refused with `Vector{T}` for `Int64`, `Float64`, `Bool` | 99 (20.2%) | 2,122 (31.4%) | 9 (2.4%) |
+
+- **What stage 0 refuses in T:** 437 results. 130 are empty with an inferred element type, 94 of them
+  broadcasts. The other 307 are `promote_op` sites: `accumulate` and its kin 125, `Slices` 60, a direct
+  call 1, and LinearAlgebra 121.
+- **Base and the stdlib in the image, apart:** Base's sites account for 316 refused results in 31
+  programs, and LinearAlgebra's for 121 in 9 programs, 5 of which are refused for nothing else.
+- **The answered results:** 73% of the results stage 0 answers have element type `Bool`, `Float64` or
+  `Int64`.
+- **Caveats:**
+  - The counter makes every consultation run at run time. The outputs and the tests stayed the same,
+    except one `Iterators.Stateful` test that compares a return type with the inferred one.
+  - Neither corpus is a sample of user programs: T is what Base's tests exercise, and M is what the
+    manual shows.
+
+*What a Julia version changes* (item 2). The 152 and the 200 cases ran in both modes, and so did
+inference's answer for each of the builtins table's 56 rows (199 signatures):
+
+| From → to | Cases, default mode | Cases, `--compile=min` | Builtins signatures (rows) |
+|---|---|---|---|
+| 1.12.6 → 1.14.0-rc1 | 0 of 352 | 1 (`C-bcast-typeof`) | 6 (2: `typeof`, `tuple`) |
+| rc1 → nightly 2026-12-23 | 0 | 0 | 0 |
+| rc1 → the 1.14 patches build | 0 | 0 | 0 |
+
+Every difference touches rule 6 (the `Type{T}` element), and `typeof`'s also touch rule 1: 1.14 spells
+the exact type of a type constant `Core.TypeEgal{T}`, and 1.12 `Type{T}`. The other five rules meet no
+difference. The nightly still prints `Core.TypeEgal{Int64}[]` for `typeof.(Int[])` under
+`--compile=min`.
+
+*A wider held-out test* (item 3). 1,200 new cases, from seed 20261224, with the generator committed
+before the reference ran. They cover comprehensions, `map`, broadcast, filters, `Set`, `unique`, a direct
+`promote_op` and `findmax` over dims, with one or two arguments and union arguments.
+
+| | Matches Julia | Differs from Julia | Refused |
+|---|---|---|---|
+| Stage 1 as written | 547 | **91** | 562 |
+| Corrected fragment, unchanged | 990 | **9** | 201 |
+
+The fragment misses 7.5 cases per 1,000:
+- four need a rule for where inference runs;
+- two need a rule for folding that the types decide;
+- three are the fragment's own slip (`isequal` for constants).
+
+So it met 2 distinct new rules in 1,200 cases, after 1 in the first 200.
 
 ## Decide by
 
 **Before M8's comprehension item** (#27, "Comprehensions and generators"). It is the first layer that
 returns a collection whose element type Julia may take from inference. No earlier output depends on
 inference:
-- Verne's builtins (`eval/specs/Builtins.antt:46-99`) have no `map` or `collect`.
+- Verne's builtins (`eval/specs/Builtins.antt:46-103` at `4b500b9`) have no `map` or `collect`.
 - M6's callable `typeof`, `isa` and `<:` (#740) return types and booleans, not collections.
 
-Because the refusal is dynamic, the interface costs little at that point. While M8 builds only
-`Vector{Any}`, the same layer must also refuse results whose value-driven type isn't `Any`. That
-pressure to bring concrete `Vector{T}` forward from M9 belongs in M8's plan.
+Because the refusal is dynamic, the interface costs little at that point: it is built (item 4), and
+stage 0 refuses 7.3% of the programs in rc1's array and iteration tests. While M8 builds only
+`Vector{Any}`, the same layer must also refuse results whose value-driven type isn't `Any`, and that
+costs much more: 31.4% of those programs, every one that reaches a site. **Chosen:** bring concrete
+`Vector{T}` for `Int64`, `Float64` and `Bool` forward from M9, before M8's comprehension item, which
+brings that share down to 20.2%. The other option, kept: land the comprehension item after M9's
+`Vector{T}`.
 
-Cost now: one interface and a dynamic refusal. Cost later: M8 and M9 collection specs with embedded
+Cost now: one interface (51 lines, built) and a dynamic refusal. Cost later: M8 and M9 collection specs with embedded
 element-type rules, reopened with their conformance expectations each time the rules change.
 
-Stage 1 can wait until after M9, and it needs the maintainer's decision on upkeep. Stage 2 is a horizon
-item, after upstream Base loads.
+**Chosen:** stage 1 waits until after M9, and refusal holds until then. Revisit it with the refusal
+counts from M8's own conformance run, against the fragment's held-out misses (9 in 1,200). Stage 2 is a
+horizon item, after upstream Base loads.
 
 ## Open questions
 
-- **Is refusal acceptable for `[f(x) for x in empty]` with a non-trivial `f`?** It fires only when the
-  result is empty, and at `promote_op` sites. How often that happens in real programs is unmeasured
-  (see Experiment).
-- **Stage 1 or refuse until stage 2?** A fragment that matches Julia is an abstract interpreter copying
-  Julia's heuristics, checked only by conformance and redone per version. Fitted to 152 cases, it still
-  met a new rule in 200 random ones.
+The follow-up answered four of the review's questions, and the verdict records each choice:
+- refusal is acceptable: 7.3% and 0%;
+- stage 1 or refusal: refusal until after M9;
+- the compile mode: RFC 08's `-O1`, never `--compile=min`;
+- whether the leaked type is an upstream bug: the error text is, and the types are 1.14's design.
+
 - Would a documented divergence (`Any[]`) ever be preferred over refusal? SPEC forbids it as written.
-- Is the reference pinned to 1.14.0's `Compiler` in the default compile mode? Does a Julia bump
-  regenerate the recorded rows and rerun the fragment's conformance? (RFC 08.)
 - **When does `World` stop being "the latest"?** `return_type` uses the caller's world. That is
   observable only when a running function defines a method (with `eval`, M12) and then reaches an
   inference site in the same frame. Before M12, every top-level statement runs in the latest world, so
   `World` can be the latest world until then.
-- **Is the leaked type an upstream bug?** Under `--compile=min`, `typeof.(Int[])` prints an array of
-  `Core.TypeEgal{Int64}`, an internal type that isn't `Type{Int64}`. If so, it would get an
-  `upstream-julia` issue. The maintainer decides; nothing was filed.
+- **Should 1.14's change to type parameters be raised upstream?** `Iterators.map(Int, 1:2)` is a
+  `Generator{UnitRange{Int64}, Core.TypeEgal{Int64}}`. So a method on `Generator{I, Type{T}}`, which
+  matched it in 1.13.5, no longer does (`../reviews/06/typeegal.md`). It is the design, but NEWS.md
+  doesn't mention it. The maintainer decides; nothing was filed.
+- **Do the shares hold for user programs?** T and M are rc1's own tests and manual. M8's conformance
+  programs, once they use comprehensions, are the next corpus.
 
 ## Related proposals
 
@@ -332,18 +466,61 @@ item, after upstream Base loads.
 - **RFC 07, Staged top level:** non-constant globals are untyped to inference
   (`k = 1; [x + k for x in Int[]]` prints `Any[]`), while `const` ones have their value's type. Whatever
   RFC 07 does with globals must keep that distinction visible to `infer`.
-- **RFC 08, Fidelity charter:** pins the reference version and treats it as data. Its profile should
-  name the compile mode. It picks the `--compile=min` behaviour for `@simd`, but element types follow
-  the default mode, which the harness runs (`typeof.(Int[])` differs). The recorded rows are version
-  data it would regenerate.
-- **The index** (`../README.md:81,109`) lists stage 1 under "Before M11/M12" as if it were settled. It
-  should say stage 1 is the maintainer's call, and that stage 0 refuses dynamically.
+- **RFC 08, Fidelity charter:** pins the reference version and treats it as data.
+  - Its follow-up (branch `rfc/08`, `fceaac8`) chose `-O1` as the harness's oracle. It measured that
+    `-O1` and `-O0` print the default mode's answers on all 352 of this RFC's cases.
+  - This follow-up agrees, and adds one check: a top-level `promote_op` prints `Core.TypeEgal{Bool}`
+    under the default mode, `-O1` and `-O0` alike, so `-O1` matches the default there too.
+  - The rule for its profile: element types follow the harness's compiled mode, never `--compile=min`.
+    The builtins rows (`../reviews/06/versions/`) are version data it regenerates at each bump, and
+    `typeegal_repro.jl` probes the `TypeEgal` spelling.
+- **The index** (`../README.md:81,109`) listed stage 1 under "Before M11/M12" as if it were settled.
+  The follow-up corrected both lines: stage 1 is the maintainer's call, and stage 0 refuses
+  dynamically.
 
 ## Would become
 
 An issue under M8 (#27), blocking its comprehension item, and an amendment to SPEC.md's interpreter
 section. It may be worth an ADR, since it is a new kind of dependency of the semantics. The review's
-corpus and models (`../reviews/06/`) would seed the one-sided conformance generator.
+corpus and models, and the follow-up's held-out generator (`../reviews/06/`), would seed the one-sided
+conformance generator. The `convert` error text goes to the Julia patches work
+(`../reviews/06/typeegal.md`).
+
+**SPEC.md's amendment** (drafted here; `docs/SPEC.md` is not edited):
+
+> **Inference.** Some of what Julia prints depends on what its type inference answers. That covers the
+> element type of an empty `map`, comprehension, `collect`, broadcast, `Set` or `Dict`, and of an empty
+> result from a non-empty input. It also covers every `promote_op` site: `accumulate`, `cumsum`,
+> `cumprod`, `eachslice`, `findmin` and `findmax` over dims on an empty array, a direct
+> `Base.promote_op`, and LinearAlgebra's matrix products.
+>
+> Verne takes that answer from one specified partial function, `infer`
+> (`crates/verne/eval/specs/Infer.antt`):
+> - It is a function of the definitions, the caller's world, the callee and the argument types.
+> - Where `infer` gives no answer, the program is refused (`unsupported`, and RFC 01's `aborted` once it
+>   exists). Verne never makes an element type up, not even a sound one such as `Any`.
+> - An answer `infer` gives must be what the reference prints: Julia 1.14.0's `Compiler`, run as the
+>   conformance harness runs it (RFC 08's profile), with each consultation folded into compiled code or
+>   made at run time as the reference does it.
+>
+> Julia calls these answers an upper bound that varies with the version and the options (`promote_op`'s
+> docstring); Verne pins them to the reference instead. A conformance generator compares every answer
+> `infer` gives with the reference. It may always answer nothing.
+
+**#27's blocking item** (drafted here; nothing is filed):
+
+> - [ ] **Element types from inference (RFC 06).** Every collection site that Julia's Base types by
+>   inference calls `eval`'s `infer`, and refuses the program on `none`. That covers an empty result from
+>   `collect(::Generator)`, `_collect`, `grow_to!`, broadcast's `copy`, `Set`, `Dict`, `unique`, and
+>   `findall` over a collection that isn't an array. It also covers every `promote_op` site:
+>   `accumulate`, `cumsum`, `cumprod`, `eachslice`, `findmin`/`findmax` over dims on an empty array, a
+>   direct `promote_op`.
+>   - Non-empty `map`, `collect` and comprehensions take their type from the values. `findall` over an
+>     array needs nothing.
+>   - First: concrete `Vector{T}` for `Int64`, `Float64` and `Bool`. Without it the item refuses every
+>     comprehension whose values aren't `Any`: 31.4% of rc1's array and iteration test programs.
+>   - Done when each site's spec calls `infer`, the refusal is proved, and the review's corpus
+>     (`docs/frontier/reviews/06/`) runs as the one-sided conformance check.
 
 ## Follow-up work
 
@@ -351,7 +528,7 @@ This RFC is complete when its forecasts are measured (how often programs reach i
 Julia version moves the answers, how often the corrected fragment meets a new rule), `infer` with stage
 0's refusal is proved in `eval`, and the stage 1 choice is made from those numbers.
 
-1. [ ] **Measure how often programs reach inference.** In Julia 1.14.0-rc1, count the results that consult
+1. [x] **Measure how often programs reach inference.** In Julia 1.14.0-rc1, count the results that consult
    `_return_type` at the sites Evidence lists: `collect(::Generator)` and `_collect` (`array.jl:835,856,859`),
    `grow_to!`, broadcast's `copy` (`broadcast.jl:948-961`), `_accumulate_promote_op`
    (`accumulate.jl:456-491`) and `promote_op` (`promotion.jl:641-645`). For each result, record whether it
@@ -367,7 +544,11 @@ Julia version moves the answers, how often the corrected fragment meets a new ru
    - **Done when:** the RFC's "Forecast, not measured" bullet is replaced by measured shares for the named
      corpus: the programs and results stage 0 refuses, and the results the `Vector{Any}`-first plan
      refuses.
-2. [ ] **Measure what a Julia version changes.** Rerun `run.jl` and `random_cases.jl` under Julia 1.12.6
+   - **Done** (`e3ac709`, `1b55376`): `counter.jl` ran over corpus T (491 programs) and corpus M (377).
+     Stage 0 refuses 7.3% and 0% of their programs, and 6.5% of T's results; the `Vector{Any}`-first
+     plan refuses 31.4% and 7.2% (Experiment). It took the session's runs, with no Verne build. The
+     check on the 152 cases found one correction: `findall` over an array.
+2. [x] **Measure what a Julia version changes.** Rerun `run.jl` and `random_cases.jl` under Julia 1.12.6
    (plain `julia`), 1.14.0-rc1 and the installed nightly (juliaup channel `nightly-20261223`), in the
    default mode and under `--compile=min`. Both drivers name rc1 in their reference command
    (`run.jl:23`, `random_cases.jl:63`), so they need a version argument. Count the answers that differ
@@ -380,7 +561,14 @@ Julia version moves the answers, how often the corrected fragment meets a new ru
    - Forecast: none in the RFC. **[inferred]** About an hour of runs, with no Verne build.
    - **Done when:** the RFC states, from 1.12.6 to rc1 and from rc1 to the nightly, how many corpus
      answers and builtin rows change, and which rules the changes touch.
-3. [ ] **Widen the held-out test.** Run `model_fixed.jl`, unchanged, on at least 1,000 new random cases
+   - **Done** (`0413824`, `4acc16a`):
+     - In the default mode, no answer changes in any version. Under `--compile=min`, 1 changes
+       (1.12.6).
+     - 6 builtins signatures in 2 rows change from 1.12.6 to rc1, and none from rc1 to the nightly or
+       the 1.14 patches build. The changes touch rules 6 and 1.
+     - The nightly still prints `Core.TypeEgal{Int64}[]`.
+     - It also ran the patches build, and wrote `typeegal.md`.
+3. [x] **Widen the held-out test.** Run `model_fixed.jl`, unchanged, on at least 1,000 new random cases
    from seeds not used before. **[inferred]** Extend `random_cases.jl` to the corpus's groups C and D
    (filters, broadcast, `promote_op` sites) and to two union arguments. Commit the generator before the
    reference runs, as the review did with `model.jl` (`f5e776c`). Classify each miss by the rule it
@@ -389,7 +577,9 @@ Julia version moves the answers, how often the corrected fragment meets a new ru
    - Forecast: none in the RFC. **[inferred]** Under an hour of runs, with no Verne build.
    - **Done when:** the RFC states the misses per 1,000 held-out cases and the number of distinct new rules
      they need.
-4. [ ] **Build `infer` with stage 0 in `eval`.** Write `infer` as Proposal 1 states it: a spec over `Defs`
+   - **Done** (the generator in `0413824`, the run in `1b55376`): 9 misses in 1,200 (7.5 per 1,000).
+     They need 2 distinct new rules and one fix to the fragment.
+4. [x] **Build `infer` with stage 0 in `eval`.** Write `infer` as Proposal 1 states it: a spec over `Defs`
    (`eval/specs/Process.antt:62`), the caller's world, a callee and argument types, returning an optional
    type. Stage 0 answers `none` to every query. Add the Rattle function with that contract. Its doc says
    that each collection site M8 adds calls it, and on `none` stops with today's `unsupported`
@@ -400,7 +590,10 @@ Julia version moves the answers, how often the corrected fragment meets a new ru
      two build cycles.
    - **Done when:** `bazel build //crates/verne/eval` proves it, and a planted bug (stage 0 answering
      `some Any`) is refused.
-5. [ ] **Make the choices the numbers support, and write them in.** From items 1-3, choose between stage 1
+   - **Done** (`45fac7b`): 51 lines, 20 of them spec and 24 code, proved by the first build. The planted
+     `Some(ANYTYPE)` was refused, with the goal `result ≡ inf.infer …` left open. Two build cycles in
+     all, within the forecast.
+5. [x] **Make the choices the numbers support, and write them in.** From items 1-3, choose between stage 1
    and refusing until stage 2, and say whether concrete `Vector{T}` should come before M9. Keep the other
    options described. State the rule RFC 08's profile should take: element types follow the default
    compile mode. Write the SPEC.md amendment's text and #27's blocking item into Would become. Make the
@@ -411,6 +604,10 @@ Julia version moves the answers, how often the corrected fragment meets a new ru
    - Forecast: writing only.
    - **Done when:** the verdict block names each choice with the numbers behind it, Open questions keep only
      what is still open, and the index's two lines are corrected.
+   - **Done** (in the commit that adds this verdict): the verdict block, Proposal, Alternatives, Decide
+     by, Open questions and Would become, and the index's lines 81 and 109.
+     - The compile-mode rule names RFC 08's `-O1` rather than "the default mode". `-O1` prints the
+       default's element types, and the default mode alone doesn't fix where inference runs.
 
 Not part of this follow-up, because they need M8's comprehension item (#27), which hasn't started: stage
 0's refusal at each collection site, and the one-sided conformance generator run against Verne. Stage 1
@@ -420,24 +617,25 @@ in Rattle, if chosen, waits until after M9, as Decide by says.
 `Verdict` from RFC 05, since stage 0 makes no subtype query.
 
 **Touches:** `docs/frontier/reviews/06/` (new scripts and results; `run.jl` and `random_cases.jl` gain a
-version argument); new `eval/specs/Infer.antt` and `eval/src/infer.rt` **[inferred names]**;
-`eval/src/lib.rt` (one `pub mod` line); `eval/README.md` and `eval/PROOFS.md`; `docs/frontier/README.md`
-(lines 81 and 109). Not `docs/SPEC.md`: the amendment is drafted in the RFC.
+version argument); new `eval/specs/Infer.antt` and `eval/src/infer.rt`; `eval/src/lib.rt` and
+`eval/specs/Lib.antt` (one `pub mod` line each); `eval/README.md` and `eval/PROOFS.md`;
+`docs/frontier/README.md` (lines 81 and 109). Not `docs/SPEC.md`: the amendment is drafted in the RFC.
 
 ## Review: claims checked
 
-Checked against `7f00e9a` (which is still `main`) and Julia 1.14.0-rc1. "Corpus" means
-`../reviews/06/results.tsv`.
+Checked against `7f00e9a` (then `main`) and Julia 1.14.0-rc1. "Corpus" means
+`../reviews/06/results.tsv`. Rechecked by the follow-up at `4b500b9`. Its additions are marked
+*follow-up*, and its files are under `../reviews/06/`.
 
 | Claim (as first written) | Status | Evidence |
 |---|---|---|
 | SPEC: "never with different behaviour", `docs/SPEC.md:266-267` | confirmed | the lines at `7f00e9a` |
 | Milestones at `docs/SPEC.md:244-256` | confirmed | M0 is at line 244, M12 at line 256 |
 | M8: "`collect`, comprehensions and `map` arrive here" | partly | SPEC's M8 row doesn't name them. #27 lists "Comprehensions and generators" and "`Vector{Any}` first"; `Vector{T}` is M9 (#28) |
-| A row per builtin "in the builtins table #350 plans" | partly | #350 was closed on 2026-12-21. The table exists (`eval/specs/Builtins.antt:27-99`, fields `prints`, `nothrow`, `min`, `max`), so a `tfunc` would be a new column. Its rows include `+`, `iterate` and `getindex`, which in Julia are generic functions, not builtins with tfuncs |
+| A row per builtin "in the builtins table #350 plans" | partly | #350 was closed on 2026-12-21. The table exists (`eval/specs/Builtins.antt:27-99`, fields `prints`, `nothrow`, `min`, `max`), so a `tfunc` would be a new column. *Follow-up:* at `4b500b9`, the record is at line 33 and the table's 56 entries at 48-103. Its rows include `+`, `iterate` and `getindex`, which in Julia are generic functions, not builtins with tfuncs |
 | #103 deferred the choice to M7 planning | confirmed | #103 §5: "This gets its own decision when M7 is planned." Neither `docs/` nor `adr/` records a decision |
 | The empty `map`, comprehension and `collect` element type is `_return_type`'s | confirmed | `array.jl:827,835,856,859`; corpus groups A and C |
-| Non-empty results depend on it too, e.g. `accumulate` | confirmed, and more | `cumsum(Real[1, 2.0])` gives `Real[1, 3.0]` and `accumulate((a,b)->a+b, Real[1,2])` gives `Any[1, 3]` (`accumulate.jl:489-491`). Also `eachslice` (`slicearray.jl:47`), a direct `promote_op`, and empty results from non-empty inputs (filters; `findall`, `array.jl:2814`). `findmin`/`findmax` over dims use it only for an empty array (`reducedim.jl:1142-1148`) |
+| Non-empty results depend on it too, e.g. `accumulate` | confirmed, and more | `cumsum(Real[1, 2.0])` gives `Real[1, 3.0]` and `accumulate((a,b)->a+b, Real[1,2])` gives `Any[1, 3]` (`accumulate.jl:489-491`). Also `eachslice` (`slicearray.jl:47`), a direct `promote_op`, and empty results from non-empty inputs (filters; `findall` over a collection that isn't an array, `array.jl:2812`, *follow-up*). `findmin`/`findmax` over dims use it only for an empty array (`reducedim.jl:1142-1148`) |
 | The answer "depends on heuristics over the whole method table" | partly | Only for abstract or union arguments. `Base._methods_by_ftype(Tuple{typeof(+),Int,Int}, -1, w)` has 1 match; with an `Any` argument, 13 |
 | "Exactness needs Julia's tables … only reachable for user functions and builtins" | partly | Counterexample: `map(x->x+1, Int[])` is exact with any prelude `+` whose `(Int64, Int64)` method returns `Int64`. Tables matter where `max_methods` is reached |
 | Rule: "a method table that differs from Julia's for that function returns `none`" | wrong | Read literally, it refuses `x + 1`, the RFC's first row, since Verne's `+` is not Julia's table. It must be per call: the matching methods for these argument types |
@@ -454,7 +652,7 @@ Checked against `7f00e9a` (which is still `main`) and Julia 1.14.0-rc1. "Corpus"
 | `accumulate.jl:39,118,293` | confirmed | lines |
 | `reducedim.jl:1148,1221`, `slicearray.jl:47` | confirmed | lines; `reducedim` only for an empty array |
 | `errorshow.jl:1584`, `lock.jl:743-987` | confirmed | the `FieldError` hint; `OncePerProcess`, `OncePerThread`, `OncePerTask` at 743-744, 855-856, 986-987 |
-| Base consults inference only at the listed sites | partly | missed: `array.jl:2814` (`findall`), `set.jl:234,526`, `strings/io.jl:359`, `iterators.jl:1590,1602`, `threadingconstructs.jl:308,325`, `promotion.jl:641-645` (`promote_op` itself), `reflection.jl:680` |
+| Base consults inference only at the listed sites | partly | missed: `array.jl:2814` (`findall`, for collections that aren't arrays, *follow-up*), `set.jl:234,526`, `strings/io.jl:359`, `iterators.jl:1590,1602`, `threadingconstructs.jl:308,325`, `promotion.jl:641-645` (`promote_op` itself), `reflection.jl:680`. *Follow-up:* also LinearAlgebra, outside `base/` |
 | `Base_compiler.jl:411` | confirmed | line |
 | `Compiler.jl:147`, `MAX_METHODS = 3` | confirmed | line; corpus `B-3-…` gives `Int64[]`, `B-4-methods-any-same-return` gives `Any[]` |
 | `types.jl:305-325`: `max_methods`, `max_union_splitting = 4`, tuple depth 3 | confirmed, with limits | lines 305, 313, 325. Union splitting with one union argument doesn't stop at 4 (`typeutils.jl:311-336`; corpus `B-union-split-5` gives `Int64[]`); with two it does (`…-cost-6` gives `Any[]`). The tuple depth limit applies to recursion only (`A-nested-tuple-5` is exact) |
@@ -465,8 +663,13 @@ Checked against `7f00e9a` (which is still `main`) and Julia 1.14.0-rc1. "Corpus"
 | Pelenitsyn et al. leave inference abstract | confirmed, second-hand | `../research/programs.md:121`: inference `I` is a parameter with soundness and monotonicity requirements |
 | No formal specification of Julia's inference | unchecked | a negative; not searched again |
 | JuliaInterpreter.jl reaches the host compiler | partly | true by construction (it runs in a Julia process); its source wasn't reread |
-| Today's `unsupported` | confirmed | `base/specs/Lib.antt:107`; type name `Unsupported` at `:156` |
+| Today's `unsupported` | confirmed | `base/specs/Lib.antt:107`; type name `Unsupported` at `:156`. *Follow-up:* at `4b500b9`, lines 116 and 170 |
 | `f isa Type` "is answered" | partly | yes, but through `promote_typejoin_union`: a `UnionAll` gives `Any` |
 | Stage 1 rules (builtins as types, branches joined by `promote_typejoin_union`) | wrong | the experiment: 14 of 107 answers differ, and 11 of 136 held-out answers |
-| Decide by: before M8's first collection layer | confirmed, sharpened | the comprehension item of #27. No earlier output depends on inference: no `map` or `collect` builtin (`Builtins.antt:46-99`); #740 is M6's `typeof`/`isa`/`<:`, not a collection |
+| Decide by: before M8's first collection layer | confirmed, sharpened | the comprehension item of #27. No earlier output depends on inference: no `map` or `collect` builtin (`Builtins.antt:46-99`; 46-103 at `4b500b9`, *follow-up*); #740 is M6's `typeof`/`isa`/`<:`, not a collection |
 | Related: RFC 01 `aborted`, RFC 05 `Verdict` | confirmed | `rfcs/01-honest-outcomes.md:89-104`; `rfcs/05-stage-b-types.md:126,214` |
+| *Follow-up:* "a `findall` with no hits" reaches inference (Problem; Evidence: `array.jl:2814`) | wrong for arrays | The review's `results.tsv` row `C-findall-empty-result` prints `Int64[]`, but the counter records no consultation (`count/cases_check.txt`): line 2819 broadcasts the predicate, and `findall(::AbstractArray{Bool})` at 2866 takes the indices. The generic method at 2812, whose `@default_eltype` is 2814, is reached only by collections that aren't arrays, as in `findall(x -> x > 5, (x for x in [1, 2]))` |
+| *Follow-up:* Base's consultations are all in `base/` | partly | LinearAlgebra, which the default image loads, has 54 `promote_op` calls (`count/stdlib_sites.txt`). `matop_dest` at `matmul.jl:136` gives `Any[1 2; 3 4] * Any[1, 2]` its `Any[5, 11]`. Proposal 2's rule covers them |
+| *Follow-up:* the default mode pins the element types | partly | A top-level `promote_op` runs inference at run time in the default mode, `-O1` and `-O0`: `Core.TypeEgal{Bool}` there, and `DataType` inside a function (`wide_results.tsv`, `W-0195`) |
+| *Follow-up:* how often programs reach inference is unmeasured | measured | `count/summary.txt`: stage 0 refuses 7.3% of T's programs and none of M's |
+| *Follow-up:* "each Julia version may change a heuristic it copies" | holds, but small so far | `versions/comparison.txt`: no default-mode answer moved between 1.12.6 and the 2026-12-23 nightly |
