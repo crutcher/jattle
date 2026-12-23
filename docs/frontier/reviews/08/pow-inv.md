@@ -9,7 +9,7 @@ work has it as a note beside #917, and decides whether it goes anywhere.
 | Affects | 1.10.11, 1.11.9, 1.12.6, 1.13.5, 1.14.0-rc1 and the 2026-12-23 nightly, with the same counts. Not a regression |
 | Source | `base/special/pow.jl:131-137` and `:149-151`, `pow_body(::Float64, ::Integer)`, at `v1.14.0-rc1` |
 | Upstream | No report found (searched 2026-12-23: `literal_pow`, `pow_body`, `inv` and "subnormal") |
-| Second count | The patches work, on its own inputs: 5,039 of 19,960,568 differ, by at most 1 ulp, only where `1/x` is below about 1.5e-303 |
+| Second count | The patches work, on its own inputs: 5,039 of 19,960,568 differ, by at most 1 ulp, only where `1/x` is below about 1.5e-303 (below, Two counts) |
 | Reproducer | [`probes/pow_inv.jl`](probes/pow_inv.jl); output in [`out/pow_inv.txt`](out/pow_inv.txt) |
 
 ```julia
@@ -42,6 +42,18 @@ in a variable, `x^n` calls `pow_body`, which adds a correction to `inv(x)`.
   input on 1.14. Up to 1.13.5, 2 differs too, on 123 of the random bit patterns. `Float16` (all bit patterns)
   and `Float32` (10^6) agree at -1 too: they compute in a wider type.
 
+## Two counts
+
+The patches work drew 19,960,568 random `x` with `x` and `1/x` both normal: 5,039 differ, 252 per 10^6. The first row
+above has 247 of 10^6, where chance alone moves the count by about 16, so the two agree. The larger one is the
+better figure.
+
+- **They look like the same kind of sample.** 99.8% of random bit patterns have both `x` and `1/x` normal, so
+  19,960,568 is what about 20 million patterns leave (**[inferred]** from the count). No other pattern differs.
+- **The range agrees.** Theirs reaches `1/x` = 1.5e-303, about 2^-1006. The third row here reaches 2^-1008.
+- **Which one is wrong agrees.** In a smaller sample of theirs, `inv(x)` was the nearest `Float64` every time and
+  `x^n` was the wrong one, in 75 cases each on 1.11.9, 1.13.5, rc1 and the build with #917's fix.
+
 ## Cause
 
 `pow_body` keeps the error of `inv(x)` in `xnlo = -fma(x, rx, -1.) * rx`, and adds it at the end. The error is at
@@ -55,7 +67,7 @@ the differences.
 ## A fix, if one is wanted
 
 `n == -1 && return rx`, beside the line for `n == -2` that keeps `x^-2` equal to its literal (`:133`). Not
-written or tested.
+written or tested. Whether #917's patch will include it is undecided, so RFC 08 describes Julia without it.
 
 ## What Verne does
 
