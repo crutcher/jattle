@@ -109,6 +109,10 @@ belongs to.
 
 ## Rattle code and contracts
 
+- **A `ghost { from … use }` takes a constructor only under its declared name.** AnTT files accept
+  `pub from M use done as ok` and import `ok` from there; a Rattle ghost import of that `ok` is refused
+  ("a constructor can be imported only under its declared name"). Import `done` itself, or name it
+  qualified (`bs.ok`) (#897, base's `ok`/`thrown`).
 - **"this name is already taken" at a `#[derive]`** means the derive is duplicated: an insertion landed
   between an item and its attributes (spill 005).
 - **A NaN that `MaybeNan` arithmetic gives has no bits you may rely on.** Rattle's model forgets
