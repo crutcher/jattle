@@ -42,3 +42,16 @@ class ProblemsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContainersTest(unittest.TestCase):
+    def test_crates_and_group_directories_are_containers(self):
+        found = crate_docs.containers([pathlib.Path("crates/nat"), pathlib.Path("crates/nat/laws"),
+                                       pathlib.Path("crates/verne/eval"), pathlib.Path("tests/driver")])
+        self.assertEqual(found, {pathlib.PurePath("crates"): {"nat", "verne"},
+                                 pathlib.PurePath("crates/verne"): {"eval"}})
+
+    def test_a_container_readme_links_each_child(self):
+        self.assertEqual(crate_docs.container_problems(None, {"nat"}), ["no README.md"])
+        self.assertEqual(crate_docs.container_problems("[nat](nat) and [verne](verne/)", {"nat", "verne"}), [])
+        self.assertEqual(crate_docs.container_problems("[nat](nat)", {"nat", "eval"}), ["doesn't link eval"])

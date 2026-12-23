@@ -6,8 +6,13 @@
 What is checked is what can be read off the README: that it exists, its title names the crate, and
 it has the sections that the crate's kind requires; and that a top-level library crate has a proof
 ledger, `PROOFS.md` (#369), which `tools/python/proof_ledger.py` checks. Whether they say anything true is review's job.
+
+And every container level of `crates/` (#770): `crates/` itself and any directory between it and a crate
+that isn't a crate, such as a group's, has a README.md that links each crate or container directly
+inside it, as `[name](name)` or `[name](name/)`, so that the index can't fall behind.
 """
 
+import pathlib
 import re
 import sys
 
@@ -56,8 +61,39 @@ def problems(package, target):
     return found
 
 
+def containers(packages):
+    """The container directories of `crates/` (#770), each with the names directly inside it that hold
+    crates: `crates` itself, and each directory between it and a crate that isn't a package itself."""
+    pk = {pathlib.PurePath(p) for p in packages}
+    top = pathlib.PurePath("crates")
+    out = {}
+    for p in pk:
+        if not p.parts or p.parts[0] != "crates" or p == top:
+            continue
+        child, parent = p, p.parent
+        while parent not in pk:
+            out.setdefault(parent, set()).add(child.name)
+            if parent == top or not parent.parts:
+                break
+            child, parent = parent, parent.parent
+    return out
+
+
+def container_problems(text, children):
+    """What a container's README lacks: the file, or a link to each child."""
+    if text is None:
+        return ["no README.md"]
+    return [f"doesn't link {c}" for c in sorted(children) if f"]({c})" not in text and f"]({c}/)" not in text]
+
+
 def main():
     bad = 0
+    for container, children in sorted(containers(p for p, _ in crates()).items()):
+        readme = ROOT / container / "README.md"
+        found = container_problems(readme.read_text() if readme.exists() else None, children)
+        status = "ok" if not found else "; ".join(found)
+        print(f"{str(container) + '/':<34} {'container':<13} {status}")
+        bad += bool(found)
     for package, target in sorted(crates()):
         found = problems(package, target)
         status = "ok" if not found else "; ".join(found)
