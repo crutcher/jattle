@@ -128,7 +128,8 @@ Before a lemma lands here, its first user has to use it.
   for "stopped" (reval's `Flow`, `Vals`), is this monad written out. `St S E A = S → Step E A × S`; a
   `Step` is `done a` or `stop e`, and a stop passes through `bind`.
 - **Combinators:** `ret`, `throw`, `get`, `put`, `modify`, `bind` (through `bind_step`, bind on an
-  outcome already reached), `fmap`, and `each`, which is `mapM`.
+  outcome already reached), `fmap`, `each`, which is `mapM`, and `each_`, which is `mapM_` (no list
+  built; `each_-each` says it is `each` with the results dropped, and `keeps-each_` keeps invariants).
 - **Laws, pointwise:** `left-id` (by `refl`), `right-id` and `assoc` (by cases on the step), with
   `-step` forms for an outcome already reached.
 - **Invariants:** `Keeps R m`: the end state is `R`-related to the start state. For `R` reflexive and
@@ -155,6 +156,9 @@ Before a lemma lands here, its first user has to use it.
   over any monoid); `Traversable T fu`, indexed by its functor, with `t-identity` and `fmap-traverse`
   (`fmap` is `traverse` in `Id`). For lists, `foldMap` is `traverse` in `Const`. Not yet: naturality
   and composition.
+- **Effects only:** `list_traverse_` and `traverse_` (over any `Foldable`) are Haskell's `traverse_`,
+  `mapM_` and `for_`; `traverse_-traverse` proves them `traverse` with the results dropped, through
+  two fusion lemmas from the applicative laws (`pure-after-ap2`, `ap2-pure-before`).
 - **Rewrite rules:** `rr-*` (the applicative laws from the monad laws), `fuse-map3`, `foldr-map`,
   `fuse-fold`, and stream fusion (`Stream`, `mapS-fuse`, `mapS-is-map`): proved lemmas that `simp`
   uses as GHC uses RULES. A rule's head must stay opaque for the rule to match, so `unstream`, `stream`

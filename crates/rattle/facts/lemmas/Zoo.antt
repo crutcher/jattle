@@ -595,3 +595,56 @@ list-foldMap-traverse {sg = sg} mo f [] = refl
 list-foldMap-traverse {W = W} {sg = sg} mo {A = A} f (x ∷ xs) =
   ap (λ r. Semigroup.◌<>◌ sg (f x) r) (list-foldMap-traverse mo f xs)
   ∙ sym (ap (λ y. Semigroup.◌<>◌ sg y (list_traverse {F = Const W} (const-applicative mo) {B = A} f xs)) (Monoid.idl mo (f x)))
+
+-- ---- `traverse_`: effects only (Haskell's `traverse_`, `mapM_`, `for_`)
+
+abbrev pub compose_fn : {A B C : Type 0} → (B → C) → (A → B) → A → C
+compose_fn g f a = g (f a)
+
+-- Two lifted functions in a row are one (from composition and homomorphism).
+pub ap-pure-ap-pure : {F : Type 0 → Type 0} {fa : Functor F} (af : Applicative F fa) {A B C : Type 0} (p : B → C) (q : A → B) (w : F A)
+    → Applicative.ap af (Applicative.pure af p) (Applicative.ap af (Applicative.pure af q) w) ≡ Applicative.ap af (Applicative.pure af (λ a. p (q a))) w
+ap-pure-ap-pure {F = F} af {A = A} {B = B} {C = C} p q w =
+  sym (Applicative.composition af (Applicative.pure af p) (Applicative.pure af q) w)
+  ∙ ap (λ z. Applicative.ap af (Applicative.ap af z (Applicative.pure af q)) w) (Applicative.homomorphism af (compose_fn {A = A}) p)
+  ∙ ap (λ z. Applicative.ap af z w) (Applicative.homomorphism af (compose_fn p) q)
+
+-- A function lifted after a lifted binary one.
+pub pure-after-ap2 : {F : Type 0 → Type 0} {fa : Functor F} (af : Applicative F fa) {A B C D : Type 0} (g : C → D) (h : A → B → C) (u : F A) (v : F B)
+    → Applicative.ap af (Applicative.pure af g) (Applicative.ap af (Applicative.ap af (Applicative.pure af h) u) v)
+      ≡ Applicative.ap af (Applicative.ap af (Applicative.pure af (λ a b. g (h a b))) u) v
+pure-after-ap2 {F = F} af {A = A} {B = B} {C = C} {D = D} g h u v =
+  sym (Applicative.composition af (Applicative.pure af g) (Applicative.ap af (Applicative.pure af h) u) v)
+  ∙ ap (λ z. Applicative.ap af (Applicative.ap af z (Applicative.ap af (Applicative.pure af h) u)) v) (Applicative.homomorphism af (compose_fn {A = B}) g)
+  ∙ ap (λ z. Applicative.ap af z v) (ap-pure-ap-pure af (compose_fn g) h u)
+
+-- A function lifted onto the second argument of a lifted binary one.
+pub ap2-pure-before : {F : Type 0 → Type 0} {fa : Functor F} (af : Applicative F fa) {A B C D : Type 0} (h : A → C → D) (g : B → C) (u : F A) (v : F B)
+    → Applicative.ap af (Applicative.ap af (Applicative.pure af h) u) (Applicative.ap af (Applicative.pure af g) v)
+      ≡ Applicative.ap af (Applicative.ap af (Applicative.pure af (λ a b. h a (g b))) u) v
+ap2-pure-before {F = F} af {A = A} {B = B} {C = C} {D = D} h g u v =
+  sym (Applicative.composition af (Applicative.ap af (Applicative.pure af h) u) (Applicative.pure af g) v)
+  ∙ ap (λ z. Applicative.ap af z v)
+      (Applicative.interchange af (Applicative.ap af (Applicative.pure af (compose_fn {A = B})) (Applicative.ap af (Applicative.pure af h) u)) g
+       ∙ ap (λ z. Applicative.ap af (Applicative.pure af (λ (k : (B → C) → B → D). k g)) z) (ap-pure-ap-pure af (compose_fn {A = B}) h u)
+       ∙ ap-pure-ap-pure af (λ (k : (B → C) → B → D). k g) (λ a. compose_fn (h a)) u)
+
+-- Each element's effect in order, the results dropped; no list is built.
+abbrev pub list_traverse_ : {F : Type 0 → Type 0} {fa : Functor F} → Applicative F fa → {A B : Type 0} → (A → F B) → List A → F Unit
+list_traverse_ af f [] = Applicative.pure af tt
+list_traverse_ af f (x ∷ xs) = Applicative.ap af (Applicative.ap af (Applicative.pure af (λ b u. tt)) (f x)) (list_traverse_ af f xs)
+
+-- `traverse_` is `traverse` with the results dropped.
+pub traverse_-traverse : {F : Type 0 → Type 0} {fa : Functor F} (af : Applicative F fa) {A B : Type 0} (f : A → F B) (xs : List A)
+    → list_traverse_ af f xs ≡ Functor.fmap fa (λ bs. tt) (list_traverse af f xs)
+traverse_-traverse af f [] = sym (Applicative.fmap-ap af (λ bs. tt) (Applicative.pure af []) ∙ Applicative.homomorphism af (λ bs. tt) [])
+traverse_-traverse {fa = fa} af {A = A} {B = B} f (x ∷ xs) =
+  ap (λ z. Applicative.ap af (Applicative.ap af (Applicative.pure af (λ (b : B) (u : Unit). tt)) (f x)) z)
+     (traverse_-traverse af f xs ∙ Applicative.fmap-ap af (λ (bs : List B). tt) (list_traverse af f xs))
+  ∙ ap2-pure-before af (λ (b : B) (u : Unit). tt) (λ (bs : List B). tt) (f x) (list_traverse af f xs)
+  ∙ sym (Applicative.fmap-ap af (λ (bs : List B). tt) (list_traverse af f (x ∷ xs))
+      ∙ pure-after-ap2 af (λ (bs : List B). tt) (λ (b : B) (bs : List B). b ∷ bs) (f x) (list_traverse af f xs))
+
+-- Over any `Foldable`, through its list (`foldMap` into the list monoid).
+abbrev pub traverse_ : {T F : Type 0 → Type 0} {fa : Functor F} → Foldable T → Applicative F fa → {A B : Type 0} → (A → F B) → T A → F Unit
+traverse_ fo af f t = list_traverse_ af f (Foldable.foldMap fo list-monoid (λ a. a ∷ []) t)
