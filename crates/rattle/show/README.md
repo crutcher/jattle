@@ -25,7 +25,7 @@ The testing libraries re-export it, so tests keep writing `testkit::Text` and `e
 ## Semantics
 
 - **Writing is total.** Everything here is proved to end and never to panic, except the two functions that print, `report` and `Text::report`. They are `#[partial]` and say `always io { ⊤ }`.
-- **`report` stops at a failed write,** or at a write of no bytes, and returns `false`. It never retries forever.
+- **`report` stops at a failed write,** or at a write of no bytes, and returns `false`. It is std's `io::write_all`, which tries again only after a signal interrupts a write.
 - **Lists:** `show_list` prints `[a, b, c]` by default. A type may print its lists another way: `u8` prints a list of bytes as `b"text"`, with `\xNN` for the bytes outside ASCII's printable ones.
 - **Text has no contract** beyond totality: what a value looks like is tested, not specified.
 
