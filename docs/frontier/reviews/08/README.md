@@ -22,6 +22,7 @@ scratchpad; each script regenerates them.
 | `exp_julia.jl`, `exp_model.py`, `fusion-map.md` | Follow-up item 3: rc1's `exp` on 10^6 inputs and its 256-entry table; an exact model of `exp_impl` with each of its seven `muladd` sites switchable, searched over all 128 choices; the fusion map for `exp` and `pow_body` | `out/exp_table.txt`, `out/exp_search.txt`, `out/exp_search_x86-64.txt`, `out/pow_sites.txt` |
 | `julia-versions.md` (follow-up) | Follow-up item 6: every row's upstream change; the lowering rows split by rerunning their programs under rc1 with `JULIA_USE_FLISP_LOWERING=true`; the upstream-bug table from the patch set's reproducers, rerun on rc1 and the patched build | `out/flisp_lowering.txt` |
 | `pow_verne.jl`, `pow_verne.py` | Follow-up item 5: `pow_body` in the subset `verne` runs; IR statements per call from the fuel threshold (in one frame, since a callee gets fresh fuel), and CPU time of 10^4 calls | `out/pow_verne.txt` |
+| `pow/`, `plants-pow.json` | Follow-up item 4: the crate `pow08`, Julia's `x^n` for `Float64` proved equal to a transcription of `pow.jl` over RattleIeee ([pow/README.md](pow/README.md)); its driver `pow/run`; the 20 bugs planted to see the build refuse each claim | `out/pow_spike.txt`, `out/plants_pow.txt` |
 
 To rerun everything (about 15 minutes on a loaded machine, apart from the SSE2 run of `p4.jl`):
 
@@ -58,4 +59,7 @@ python3 -I $R/exp_model.py search $S/exp_out.txt $S/table.txt --jobs 8   # every
 python3 -I $R/exp_model.py search $S/exp_x86.txt $S/table.txt --jobs 8   # none fused: 0
 bazel build //crates/verne/cli/verne
 TMPDIR=$S python3 -I $R/pow_verne.py bazel-bin/crates/verne/cli/verne/verne   # 686 and 1,181 statements
+bazel build //$R/pow/... && bazel test //$R/pow:pow08_test
+bazel-bin/$R/pow/run/pow08_run_unproved < $S/in.txt | cmp - $S/out.txt        # identical
+tools/python/plant.py $R/plants-pow.json                                         # 20 caught
 ```

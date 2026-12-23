@@ -372,15 +372,15 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   provenance and the fusion map, and tested by bit sweeps against the oracle. No correctness proof about
   `exp` is needed to claim fidelity; only the intrinsics need specs, and a version bump becomes a source
   diff plus a fusion-map rerun. Interpreted, `x^n` runs 686 IR statements for `n = 1234` and 1,181 for
-  `n = 24575`, about the costliest `n` in the range (14 passes, 13 of them odd; *follow-up*, `reviews/08/pow_verne.jl`: `pow_body` in the
-  subset `verne` runs, its helpers written into one frame, counted from the fuel threshold). On a
-  build of `verne` as shipped (proved, dev level), 10^6 calls take 309 CPU seconds for `n = 1234` and
-  721 for `n = 24575` (`reviews/08/out/pow_verne.txt`). RFC 10's review measured its stage 0 at 8× the
-  shipped statement rate (3.5 to 28 million a second, on loops) and 4.8× on `fib(25)`, which is all
-  calls; scaled by those, 10^6 calls take 39–64 s for `n = 1234` and 90–150 s for `n = 24575` (*RFC 10's
-  factor, applied here, not run*). So a 10^6-input difftest takes 5–12 minutes on one core today and
-  one to three after stage 0: practical, with nothing evaluated in the proof checker. The compiled
-  spike (`reviews/08/pow/`) runs the same 10^6 in 0.22 s.
+  `n = 24575`, about the costliest `n` in the range (14 passes, 13 of them odd; *follow-up*,
+  `reviews/08/pow_verne.jl`: `pow_body` in the subset `verne` runs, its helpers written into one frame,
+  counted from the fuel threshold). On a build of `verne` as shipped (proved, dev level), 10^6 calls
+  take 309 CPU seconds for `n = 1234` and 721 for `n = 24575` (`reviews/08/out/pow_verne.txt`). RFC 10's
+  review measured its stage 0 at 8× the shipped statement rate (3.5 to 28 million a second, on loops)
+  and 4.8× on `fib(25)`, which is all calls; scaled by those, 10^6 calls take 39–64 s for `n = 1234` and
+  90–150 s for `n = 24575` (*RFC 10's factor, applied here, not run*). So a 10^6-input difftest takes
+  5–12 minutes on one core today and one to three after stage 0: practical, with nothing evaluated in
+  the proof checker. The compiled spike (`reviews/08/pow/`) runs the same 10^6 in 0.22 s.
 - **Before the prelude can express them** (parametric `where`, `Val`, `NTuple`, `@evalpoly`, `UInt64`),
   a few may be builtins marked temporary, transcribed from Julia's code, never from Rattle's
   `library/core/src/num/elementary` (see RFC 09 below).
@@ -485,10 +485,16 @@ The draft's four pieces, each run by the review. Measured results first, then wh
      Every site fused: 0 mismatches. Every site unfused: 349, and 0 against `-C x86-64`. Sites `:209`
      and `:216` decide; the other five are "either". *Supports* the fusion map as enough; `exp` needs
      no other compiler behaviour.
-   - Also not run: a RattleIeee transcription. That is AnTT functions over `Float` using
-     `mul`/`add`/`div`/`mul_add`, a `Float64.antt`-style NaN layer, and a loop on `n`'s bits as recursion
-     on a `Nat` bound. Checking 10^6 inputs in the proof checker is out of reach; they belong in a
-     compiled Rattle test against the kept inputs. A session to write it, plus a build.
+   - ~~Also not run: a RattleIeee transcription.~~ *Run by the follow-up:* `reviews/08/pow/`, the crate
+     `pow08`. `specs/Lib.antt` (116 lines) transcribes `^(::Float64, ::Integer)` and `pow_body` over
+     verne's `Float64` layer and RattleIeee's `mul_add`, with the fusion map's sites and a loop that
+     recurses on a fuel bound; `src/lib.rt` (164 lines, `f64::mul_add` for `fma`) is proved equal to it,
+     with one answered goal and six lemmas (`proofs/Lib.antt`). It took two proof checks and one
+     build. The build refuses each of 20 planted bugs (`plants-pow.json`, `out/plants_pow.txt`): the
+     NaN layer, every site and `two_mul`'s `fma`, the special cases, the loop and the range. The
+     compiled driver gives rc1's bits on all 10^6 inputs, NaN payloads included, in 0.22 s
+     (`out/pow_spike.txt`). *Supports* §2: a math function copied with its fusion map can be proved
+     against a transcription of its source, and runs at compiled speed.
 3. **The drift harness:** `reviews/08/drift.sh` covers all 434 programs. The ledger seed,
    `reviews/08/julia-versions.md`, holds the 1.12.6 → rc1 differences (121 expectations, in 10 kinds) and
    the rc1 → nightly ones (seven kinds). Each row was classified from the drift output and one diff, with
