@@ -10,7 +10,7 @@ from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil, rever
 from std.List use reverse-reverse
 from std.Bool use Bool, cond
 from std.Option use Option, some, none
-from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from std.Path use refl, ap, sym, subst, fun_ext, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, bool, type_error
 from Rattle.base.specs use tuple, of_list, method_error
 from text.TextBytes use bytes
@@ -42,7 +42,7 @@ from Rattle.eval.specs.EvalIr use read_global
 from Rattle.eval.specs.Eval use kw_read_error
 use Rattle.lower.crate.proofs.RevalMonad as RM
 use Rattle.lower.specs.Reval as rv
-from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.facts.specs.Lemmas.State use done, stop, bind-view-assoc
 use Rattle.lower.specs.Scopes as sc
 use Rattle.ast.specs as a
 use Rattle.eval.specs.Builtins as b
@@ -506,23 +506,6 @@ pub apply-snoc : (g : Expr) (xs : List Expr) (y : Expr) → a.apply g (xs ++ (y 
 apply-snoc g [] y = refl
 apply-snoc g (x ∷ xs) y = apply-snoc (a.app g x) xs y
 
--- A sequence with one more part: the part after the rest's value.
-pub seq_r-snoc : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (r0 : Res) (rs : List Res) (r : Res) (s : rv.RState)
-    → rv.seq_r go c ((r0 ∷ rs) ++ (r ∷ [])) s
-      ≡ (let q = rv.seq_r go c (r0 ∷ rs) s in elim q.0 [ | rv.value v ↦ go c r q.1 | other ↦ (other, q.1) ])
-seq_r-snoc go c r0 [] r s = RM.then-elim (go c r0 s).0 (go c r0 s).1 (λ v s1. go c r s1)
-seq_r-snoc go c r0 (r1 ∷ rs) r s =
-  let ih = seq_r-snoc go c r1 rs r in
-  let q = go c r0 s in
-  elim q.0 as (λ z. q.0 ≡ z → rv.seq_r go c ((r0 ∷ r1 ∷ rs) ++ (r ∷ [])) s
-      ≡ (let q2 = rv.seq_r go c (r0 ∷ r1 ∷ rs) s in elim q2.0 [ | rv.value v ↦ go c r q2.1 | other ↦ (other, q2.1) ])) [
-    | rv.value v ↦ λ e. grind (e, ih q.1, RM.then-elim q.0 q.1 (λ v' s1. rv.seq_r go c ((r1 ∷ rs) ++ (r ∷ [])) s1),
-        RM.then-elim q.0 q.1 (λ v' s1. rv.seq_r go c (r1 ∷ rs) s1))
-    | other ↦ λ e. grind (e, RM.then-elim q.0 q.1 (λ v' s1. rv.seq_r go c ((r1 ∷ rs) ++ (r ∷ [])) s1),
-        RM.then-elim q.0 q.1 (λ v' s1. rv.seq_r go c (r1 ∷ rs) s1),
-        RM.then-elim (rv.seq_r go c (r0 ∷ r1 ∷ rs) s).0 (rv.seq_r go c (r0 ∷ r1 ∷ rs) s).1 (λ v' s1. go c r s1))
-  ] refl
-
 -- `eval`'s bind, `then_o` (#838): a value goes on, an exception stops.
 abbrev pub then_e : Outcome × State → (Value → State → Outcome × State) → Outcome × State
 then_e r k = e.then_o r k
@@ -543,19 +526,13 @@ pub bind-corr : (A : State → Outcome × State) (B : rv.RState → rv.Flow × r
 bind-corr A B K L ab kl = λ s rs m. let r = ab s rs m in bind-out K L kl (A s).0 (B rs).0 (A s).1 (B rs).1 r.0 r.1
 
 -- `seq_r`'s step, as a bind.
+-- A sequence with one more statement at the end is the sequence, then it (`bind-view-assoc`).
 pub seq_r-then : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (z : Res) (zs : List Res) (r : Res) (s : rv.RState)
     → rv.seq_r go c ((z ∷ zs) ++ (r ∷ [])) s ≡ rv.then_r (rv.seq_r go c (z ∷ zs) s) (λ v rs1. go c r rs1)
-seq_r-then go c z zs r s =
-  let q = rv.seq_r go c (z ∷ zs) s in
-  seq_r-snoc go c z zs r s ∙ (elim q.0 as (λ w. q.0 ≡ w → (elim w [ | rv.value v ↦ go c r q.1 | other ↦ (other, q.1) ])
-      ≡ rv.then_r (w, q.1) (λ v rs1. go c r rs1)) [
-    | rv.value v ↦ λ e. refl
-    | rv.threw y ↦ λ e. refl
-    | rv.broke ↦ λ e. refl
-    | rv.continued ↦ λ e. refl
-    | rv.returned v ↦ λ e. refl
-    | rv.starved ↦ λ e. refl
-  ] refl)
+seq_r-then go c z [] r s = refl
+seq_r-then go c z (z1 ∷ zs) r s =
+  ap (λ q. rv.then_r (go c z s) q) (fun_ext (λ v. fun_ext (λ s1. seq_r-then go c z1 zs r s1)))
+  ∙ sym (bind-view-assoc rv.flow_value (go c z s) (λ v s1. rv.seq_r go c (z1 ∷ zs) s1) (λ v rs1. go c r rs1))
 
 -- A nonempty list reversed is nonempty.
 pub rev-nonempty : {A : Type 0} (x : A) (xs : List A) → (z : A) × (zs : List A) × (reverse (x ∷ xs) ≡ z ∷ zs)
