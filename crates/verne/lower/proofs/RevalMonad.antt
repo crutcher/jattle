@@ -1,0 +1,84 @@
+-- reval's state threading is facts' `State` monad (#838, layer 2): its state `RState`, its stop a
+-- `Flow` other than `value`. `then_r` is `bind`, and `values_r` is `each` over the parts' flows, so an
+-- invariant of reval's state follows from `keeps-bind` and `keeps-each` (`RevalLen`'s `values-len`
+-- does).
+from Rattle.base.specs use Value
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ap, sym, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, ret, bind, bind_step, each
+use Rattle.lower.specs.Reval as rv
+from Rattle.lower.specs.Scopes use Res
+
+-- A `Flow` action's outcome as a `Value` step, and back.
+abbrev pub to_step : rv.Flow × rv.RState → Step rv.Flow Value × rv.RState
+to_step (rv.value v, s) = (done v, s)
+to_step (other, s) = (stop other, s)
+
+abbrev pub of_step : Step rv.Flow Value × rv.RState → rv.Flow × rv.RState
+of_step (done v, s) = (rv.value v, s)
+of_step (stop f, s) = (f, s)
+
+-- A flow survives the round trip.
+pub of-to : (f : rv.Flow) (s : rv.RState) → of_step (to_step (f, s)) ≡ (f, s)
+of-to (rv.value v) s = refl
+of-to (rv.threw y) s = refl
+of-to rv.broke s = refl
+of-to rv.continued s = refl
+of-to (rv.returned v) s = refl
+of-to rv.starved s = refl
+
+-- The state goes through unchanged.
+pub to_step-state : (f : rv.Flow) (s : rv.RState) → (to_step (f, s)).1 ≡ s
+to_step-state (rv.value v) s = refl
+to_step-state (rv.threw y) s = refl
+to_step-state rv.broke s = refl
+to_step-state rv.continued s = refl
+to_step-state (rv.returned v) s = refl
+to_step-state rv.starved s = refl
+
+-- `then_r` is `bind`: a part's flow, then `k` on its value.
+pub then-is-bind : (f : rv.Flow) (s : rv.RState) (k : Value → rv.RState → rv.Flow × rv.RState)
+    → rv.then_r (f, s) k ≡ of_step (bind_step (to_step (f, s)) (λ v t. to_step (k v t)))
+then-is-bind (rv.value v) s k = sym (of-to (k v s).0 (k v s).1)
+then-is-bind (rv.threw y) s k = refl
+then-is-bind rv.broke s k = refl
+then-is-bind rv.continued s k = refl
+then-is-bind (rv.returned v) s k = refl
+then-is-bind rv.starved s k = refl
+
+-- `Vals` is `Step Flow (List Value)`.
+abbrev pub to_vals : Step rv.Flow (List Value) × rv.RState → rv.Vals × rv.RState
+to_vals (done vs, s) = (rv.got vs, s)
+to_vals (stop f, s) = (rv.stopped f, s)
+
+pub to_vals-state : (x : Step rv.Flow (List Value)) (s : rv.RState) → (to_vals (x, s)).1 ≡ s
+to_vals-state (done vs) s = refl
+to_vals-state (stop f) s = refl
+
+-- Consing a value onto the rest's result, in both carriers.
+pub cons-each : (v : Value) (y : Step rv.Flow (List Value)) (t : rv.RState)
+    → (rv.cons_vals v (to_vals (y, t)).0, (to_vals (y, t)).1) ≡ to_vals (bind_step (y, t) (λ bs. ret (v ∷ bs)))
+cons-each v (done bs) t = refl
+cons-each v (stop f) t = refl
+
+-- One part, then the rest: `cons_r` is `each`'s step, given the rest is.
+pub step-cons : (f : rv.Flow) (t : rv.RState) (rest : rv.RState → rv.Vals × rv.RState)
+    (more : rv.RState → Step rv.Flow (List Value) × rv.RState) → ((u : rv.RState) → rest u ≡ to_vals (more u))
+    → rv.cons_r (f, t) rest ≡ to_vals (bind_step (to_step (f, t)) (λ b. bind more (λ bs. ret (b ∷ bs))))
+step-cons (rv.value v) t rest more h = ap (λ p. (rv.cons_vals v p.0, p.1)) (h t) ∙ cons-each v (more t).0 (more t).1
+step-cons (rv.threw y) t rest more h = refl
+step-cons rv.broke t rest more h = refl
+step-cons rv.continued t rest more h = refl
+step-cons (rv.returned v) t rest more h = refl
+step-cons rv.starved t rest more h = refl
+
+-- The parts' flows as steps.
+abbrev pub part_steps : (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → Res → rv.RState → Step rv.Flow Value × rv.RState
+part_steps go c x s = to_step (go c x s)
+
+-- `values_r` is `each` over the parts' flows.
+pub values-is-each : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (args : List Res) (s : rv.RState)
+    → rv.values_r go c args s ≡ to_vals (each (part_steps go c) args s)
+values-is-each go c [] s = refl
+values-is-each go c (x ∷ xs) s =
+  step-cons (go c x s).0 (go c x s).1 (rv.values_r go c xs) (each (part_steps go c) xs) (λ u. values-is-each go c xs u)
