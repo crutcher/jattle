@@ -44,5 +44,5 @@ failed with both sides.
 - **Tests only.** The properties are `#[cfg(test)]` code; the crate has no specs of its own.
 - **Mutation testing:** `tools/python/mutants.py nat` runs every test under `crates/math/nat`, these laws
   included, against each mutant of `nat`.
-- **Julia:** `tools/python/difftest.py nat` compares the same operations with Julia's `BigInt`, on the same
-  distribution of numbers.
+- **Against a reference:** the differential test's driver ([`tests/drivers/nat`](../../../../tests/drivers/nat))
+  compares the same operations with a reference implementation, on the same distribution of numbers.

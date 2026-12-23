@@ -8,9 +8,9 @@ type can only be implemented in the type's crate or in this one.
 **Use it when** a value has to be read by a person in a test's failure, an error message, or a log, and
 your crate defines the value's type.
 
-**Not for** Julia's own printing (`show`, `print` and `string` in M10), whose output is a language feature
-with its own spec, or for parsing. The one exception is Julia's digit alphabet (`digits`), which numbers'
-text in a base shares: `Nat` and `BigInt` write and read their digits through it.
+**Not for** a language's own printing, whose output is a feature with its own spec, or for parsing.
+The one exception is the digit alphabet (`digits`), GMP's for bases 2 to 62, which numbers' text in a
+base shares: `Nat` and `BigInt` write and read their digits through it.
 
 The testing libraries re-export it, so tests keep writing `testkit::Text` and `expect::Show`.
 
@@ -18,7 +18,7 @@ The testing libraries re-export it, so tests keep writing `testkit::Text` and `e
 
 | Module | What it holds |
 |---|---|
-| `digits` | Julia's digit alphabet for bases 2 to 62, proved: `digit_char(d, base)` writes a digit (`specs.digit_char`), and `digit_value(c, base)` reads one, or gives `None` (`specs.digit_value`). Up to base 36 a letter reads in either case. `specs/Lib.antt` proves that reading a written digit gives it back (`digit_value-char`). |
+| `digits` | GMP's digit alphabet for bases 2 to 62 (`mpz_get_str`, `mpz_set_str`), proved: `digit_char(d, base)` writes a digit (`specs.digit_char`), and `digit_value(c, base)` reads one, or gives `None` (`specs.digit_value`). Up to base 36 a letter reads in either case. `specs/Lib.antt` proves that reading a written digit gives it back (`digit_value-char`). |
 | `text` | `Text`: `new`, `bytes`, `push`, `push_text`, `push_byte`, `push_decimal` and `push_hex` (for `u64`), and `report`. The free function `report(bytes)` writes bytes to standard error. |
 | `values` | `Show`, with `show` and `show_list`, and its implementations: integers (in decimal), `bool`, `char`, `&str` and `String` (quoted, with escapes), `Vec` and slices, `Option`, `Result`, and pairs and triples. `push_quoted` writes bytes between quotes, with escapes. |
 
@@ -41,7 +41,7 @@ impl Show for Nat {
 }
 ```
 
-`Nat` and `BigInt` implement it in decimal, as Julia prints them. So `expect`'s `eq(x)` and `note!` work on
+`Nat` and `BigInt` implement it in decimal, with a `-` for a negative integer. So `expect`'s `eq(x)` and `note!` work on
 them directly.
 
 ## How it is checked

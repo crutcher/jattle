@@ -42,4 +42,4 @@ failed with both sides.
 - **Tests only.** The properties are `#[cfg(test)]` code; the crate has no specs of its own.
 - **Mutation testing:** `tools/python/mutants.py bigint` runs every test under `crates/math/bigint`, these laws
   included, against each mutant of `bigint`.
-- **Julia:** `tools/python/difftest.py bigint` compares the same operations with Julia's `BigInt`.
+- **Against a reference:** the differential test's driver ([`tests/drivers/bigint`](../../../../tests/drivers/bigint)) compares the same operations with a reference implementation.

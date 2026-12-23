@@ -44,3 +44,17 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
 - **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
   are those of `difftest.py` and of `bigfloat.jl`.
+
+## What the differential test covers
+
+`tools/python/difftest.py bigfloat` compares with MPFR, through Julia's `BigFloat`: `from_bigint` through Julia's
+`BigFloat(a, mode; precision = p)` (20,000 cases, and every tie of small integers at precisions 1
+and 2 in each mode), and `mul` through `*` under `setprecision` and `setrounding` (20,000 cases); `ldexp`, `+` and `-` on operands
+`a × 2^k`, with `k` small, about a precision's width, near the range's edge or anywhere (43,000
+cases), and 295 chosen edges: far apart in each mode, exact cancellation, cancellation to a power
+of two, sums that overflow, and differences at the bottom of the range; `/` on the same operands (20,000 cases), and every
+ratio of integers from -8 to 8 at precisions 1 to 4 in each mode, with quotients past the range
+(5,830 cases); `sqrt` (20,000 cases, and every integer from -20 to 300 at precisions 1 to 5 in each
+mode, with odd and even exponents and at the range's ends: 24,120 cases); `fma` (20,000 cases,
+and every `a·b + c` for small integers at precisions 1 to 3 in each mode, with `z` far below and far
+above the product, and at the range's ends: 16,225 cases, 890 of them exact zeros).

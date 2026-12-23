@@ -12,7 +12,7 @@ keeps the two tests that print a report.
 - **Text:** `bool`, `char`, `&str` and `String` with their escapes, and `push_quoted` of bytes.
 - **Containers:** lists (a `Vec<u8>` as a byte string), options, results and tuples; `Ordering`.
 - **Joining:** `push_text`.
-- **Julia's digits:** `digit_char` and `digit_value` in bases up to 62, and the bytes that aren't
+- **GMP's digits:** `digit_char` and `digit_value` in bases up to 62, and the bytes that aren't
   digits.
 
 ## Running it
