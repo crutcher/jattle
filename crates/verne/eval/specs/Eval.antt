@@ -35,7 +35,7 @@ use Rattle.base.specs.Int64 as i
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.BaseNames use is_base_export
 from Rattle.types.specs.Typeof use type_value
-from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs
+from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, Cell
 from Rattle.eval.specs.Reflect use call_process
 
 -- ---- State
@@ -52,6 +52,8 @@ pub record State : Type 0 where
   pub globals : List Binding
   pub trace : List Event
   pub defs : Defs
+  -- And the heap (#740): M4's forms make no cell, but a process operation reads and writes it.
+  pub heap : List Cell
 
 abbrev pub lookup : List ℕ → List Binding → Option Value
 lookup n [] = none
@@ -64,19 +66,19 @@ bind n v (g ∷ rest) =
   cond (same (Binding.name g) n) (record { name = Binding.name g; value = v } ∷ rest) (g ∷ bind n v rest)
 
 abbrev pub set_global : List ℕ → Value → State → State
-set_global n v s = record { globals = bind n v (State.globals s); trace = State.trace s; defs = State.defs s }
+set_global n v s = record { globals = bind n v (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s }
 
 -- What a builtin printed: a write to stdout, none for nothing printed (`Process.printed`).
 abbrev pub emit : State → List ℕ → State
-emit s bs = record { globals = State.globals s; trace = State.trace s ++ wrote bs; defs = State.defs s }
+emit s bs = record { globals = State.globals s; trace = State.trace s ++ wrote bs; defs = State.defs s; heap = State.heap s }
 
--- The definitions after a process operation (#740).
-abbrev pub with_defs : Defs → State → State
-with_defs ds s = record { globals = State.globals s; trace = State.trace s; defs = ds }
+-- The definitions and the heap after a process operation (#740).
+abbrev pub with_dh : Defs × List Cell → State → State
+with_dh dh s = record { globals = State.globals s; trace = State.trace s; defs = dh.0; heap = dh.1 }
 
 -- An exception that reached the top, recorded as a process records it.
 abbrev pub raised : Exception → State → State
-raised y s = record { globals = State.globals s; trace = State.trace s ++ (uncaught y ∷ []); defs = State.defs s }
+raised y s = record { globals = State.globals s; trace = State.trace s ++ (uncaught y ∷ []); defs = State.defs s; heap = State.heap s }
 
 -- What the run so far wrote to stdout.
 abbrev pub out_of : State → List ℕ
@@ -237,7 +239,7 @@ kwcall ev n e s =
 -- definitions (#740), as `Reflect.run_builtin` runs it on a process's.
 abbrev pub named_call : List ℕ → List Value → State → Outcome × State
 named_call n vs s = cond (b.proc_op (b.op_of n))
-  ((call_process n vs (State.defs s)).0, with_defs (call_process n vs (State.defs s)).1 s)
+  ((call_process n vs (State.defs s) (State.heap s)).0, with_dh (call_process n vs (State.defs s) (State.heap s)).1 s)
   (b.call_full n vs, emit s (b.printed n vs))
 
 -- A call of a value: the builtin behind it, by its name (#667); no other value is callable here (no
@@ -356,4 +358,4 @@ eval (suc f) (app g a) s = elim (head_of g) [ | none ↦ (thrown unsupported, s)
 
 -- A program: its outcome and its output, from no globals and the builtin definitions.
 abbrev pub run : ℕ → Expr → Outcome × List ℕ
-run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs }) in (r.0, out_of r.1)
+run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = [] }) in (r.0, out_of r.1)

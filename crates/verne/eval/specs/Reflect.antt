@@ -4,16 +4,17 @@
 -- lowering's refinement theorem and Front each split on it once, not once per path.
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
 from native.Bool use eqb, ltb
-from std.Bool use cond
+from std.Bool use Bool, cond, false, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception
 use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, length
-from Rattle.eval.specs.Process use Process, Defs, printed, set_defs
-from Rattle.types.specs.Show use show_type
+from Rattle.eval.specs.Process use Process, Defs, printed, set_defs, set_dh, Cell
+from native.List use set
+from Rattle.types.specs.Show use show_type, is_any
 from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
 from Rattle.types.specs use intern
 from std.List use ◌++◌
@@ -98,20 +99,79 @@ getproperty_of nothing (symbol x) ds = (thrown (field_error (bytes "Nothing") x 
 getproperty_of (symbol y) (symbol x) ds = (thrown (field_error (bytes "Symbol") x []), ds)
 getproperty_of v w ds = (thrown unsupported, ds)
 
--- A process operation `n` on `vs`, with the definitions `ds`: its outcome, and the definitions after (a
--- type it makes is interned into their store).
-abbrev pub call_process : List ℕ → List Value → Defs → Outcome × Defs
-call_process n vs ds =
+-- The process operations on the definitions alone (`typeof`, `isa`, `<:`): their outcome, and the
+-- definitions after (a type it makes is interned into their store).
+abbrev pub call_defs : List ℕ → List Value → Defs → Outcome × Defs
+call_defs n vs ds =
   cond (eqb (b.op_of n) 42) (on1 typeof_of vs ds)
     (cond (eqb (b.op_of n) 43) (on2 isa_of vs ds)
-      (cond (eqb (b.op_of n) 44) (on2 sub_of vs ds)
-        (cond (eqb (b.op_of n) 45) (on2 getproperty_of vs ds) (thrown unsupported, ds))))
+      (cond (eqb (b.op_of n) 44) (on2 sub_of vs ds) (thrown unsupported, ds)))
 
--- The builtin named `n` on `vs`, in process `p`: a process operation on its definitions; any other on its
--- values alone (`b.call_full`), with what it prints written.
+-- ---- Mutable instances' fields (#740, mutable structs layer 2b)
+
+-- Cell `c`'s field `k`, in heap `h`.
+abbrev pub cell_field : List Cell → ℕ → ℕ → Outcome
+cell_field h c k = elim (get_elem? h c) [
+  | some cl ↦ elim (get_elem? (Cell.fields cl) k) [ | some v ↦ ok v | none ↦ thrown unsupported ]
+  | none ↦ thrown unsupported
+]
+
+-- `getproperty(v, :x)` with the heap: a mutable instance's field from its cell; any other value's as
+-- `getproperty_of` gives it.
+abbrev pub getprop : Value → Value → Defs → List Cell → Outcome
+getprop (ref d c n) (symbol x) ds h = elim (find_field (fields_of (Defs.decls ds) d) x 0) [
+  | some k ↦ cell_field h c k
+  | none ↦ thrown (field_error n x (fields_of (Defs.decls ds) d))
+]
+getprop v w ds h = (getproperty_of v w ds).0
+
+-- Whether declaration `d`'s field `k` is untyped (`Any`): it takes any value. A typed field needs
+-- `convert`, which isn't modelled yet.
+abbrev pub untyped_field : Defs → ℕ → ℕ → Bool
+untyped_field ds d k = elim (get_elem? (Defs.decls ds) d) [
+  | some dc ↦ elim (get_elem? (Decl.ftypes dc) k) [ | some f ↦ is_any (Defs.store ds) f | none ↦ false ]
+  | none ↦ false
+]
+
+-- Setting a field that exists on an immutable instance: Julia's error; on any other value, not supported.
+abbrev pub immutable_error : Value → Outcome
+immutable_error (instance d n t) = thrown (error_exception (bytes "setfield!: immutable struct of type " ++ n ++ bytes " cannot be changed"))
+immutable_error other = thrown unsupported
+
+-- `setproperty!(u, :x, v)`: a mutable instance's untyped field set in its cell, the value `v`; a field
+-- that isn't there is `FieldError`, as `getproperty` has it, on any value; one that is, on an immutable
+-- instance, Julia's `setfield!` error.
+abbrev pub setprop : Value → Value → Value → Defs → List Cell → Outcome × List Cell
+setprop (ref d c n) (symbol x) v ds h = elim (find_field (fields_of (Defs.decls ds) d) x 0) [
+  | some k ↦ cond (untyped_field ds d k) (elim (get_elem? h c) [
+      | some cl ↦ (ok v, set h c (record { decl = Cell.decl cl; name = Cell.name cl; fields = set (Cell.fields cl) k v }))
+      | none ↦ (thrown unsupported, h)
+    ]) (thrown unsupported, h)
+  | none ↦ (thrown (field_error n x (fields_of (Defs.decls ds) d)), h)
+]
+setprop u w v ds h = (elim (getproperty_of u w ds).0 [ | ok y ↦ immutable_error u | thrown e ↦ thrown e ], h)
+
+abbrev pub on2h : (Value → Value → Defs → List Cell → Outcome) → List Value → Defs → List Cell → Outcome
+on2h f (v ∷ w ∷ []) ds h = f v w ds h
+on2h f vs ds h = thrown unsupported
+
+abbrev pub on3h : (Value → Value → Value → Defs → List Cell → Outcome × List Cell) → List Value → Defs → List Cell → Outcome × List Cell
+on3h f (u ∷ w ∷ v ∷ []) ds h = f u w v ds h
+on3h f vs ds h = (thrown unsupported, h)
+
+-- A process operation `n` on `vs`, with the definitions `ds` and the heap `h`: its outcome, and the
+-- definitions and the heap after.
+abbrev pub call_process : List ℕ → List Value → Defs → List Cell → Outcome × (Defs × List Cell)
+call_process n vs ds h =
+  cond (eqb (b.op_of n) 45) (on2h getprop vs ds h, (ds, h))
+    (cond (eqb (b.op_of n) 46) ((on3h setprop vs ds h).0, (ds, (on3h setprop vs ds h).1))
+      ((call_defs n vs ds).0, ((call_defs n vs ds).1, h)))
+
+-- The builtin named `n` on `vs`, in process `p`: a process operation on its definitions and heap; any
+-- other on its values alone (`b.call_full`), with what it prints written.
 abbrev pub run_builtin : List ℕ → List Value → Process → Outcome × Process
 run_builtin n vs p = cond (b.proc_op (b.op_of n))
-  ((call_process n vs (Process.defs p)).0, set_defs (call_process n vs (Process.defs p)).1 p)
+  ((call_process n vs (Process.defs p) (Process.heap p)).0, set_dh (call_process n vs (Process.defs p) (Process.heap p)).1 p)
   (b.call_full n vs, printed (b.printed n vs) p)
 
 -- ---- `Core.apply_type` (#655, #739), on the definitions: `eval_ir`'s `apply_type_m`, and a curly
