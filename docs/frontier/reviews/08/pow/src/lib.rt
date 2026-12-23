@@ -1,0 +1,164 @@
+#![targets("x86_64-linux")]
+//! RFC 08's spike (follow-up item 4): Julia 1.14.0-rc1's `x^n` for `Float64` and `Int64`, proved equal
+//! to `specs/Lib.antt`, a transcription of `base/special/pow.jl:58-70` and `:126-152` over RattleIeee.
+//! `fma` is `f64::mul_add`, one rounding; the other operations are verne's `Float64` layer
+//! (`crates/verne/base/src/float64.rt`). `n` is an `Int64` as verne holds it, its word.
+
+use base::float64::{fadd, fdiv, feq, fmul, fneg};
+
+ghost { use Rattle.base.specs.Float64 as f };
+
+#[cfg(test)]
+mod tests;
+
+/// x86's default NaN.
+fn default_nan() -> f64
+    ensures { result ≡ f.default_nan }
+{
+    f64::from_bits(0xfff8000000000000)
+}
+
+/// A NaN with its quiet bit set.
+fn quiet(x: f64) -> f64
+    ensures { result ≡ f.quiet x }
+{
+    f64::from_bits(x.to_bits() | (1 << 51))
+}
+
+fn fzero() -> f64
+    ensures { result ≡ specs.fzero }
+{
+    f64::from_bits(0)
+}
+
+fn fone() -> f64
+    ensures { result ≡ specs.fone }
+{
+    f64::from_bits(0x3ff0000000000000)
+}
+
+fn ftwo() -> f64
+    ensures { result ≡ specs.ftwo }
+{
+    f64::from_bits(0x4000000000000000)
+}
+
+fn fminus_one() -> f64
+    ensures { result ≡ specs.fminus_one }
+{
+    f64::from_bits(0xbff0000000000000)
+}
+
+/// `fma(a, b, c)`, rounded once, with Julia's NaN rule on three operands.
+pub fn ffma(a: f64, b: f64, c: f64) -> f64
+    ensures { result ≡ specs.ffma a b c }
+{
+    let r = a.mul_add(b, c);
+    if a.is_nan() {
+        return quiet(a);
+    }
+    if b.is_nan() {
+        return quiet(b);
+    }
+    if c.is_nan() {
+        return quiet(c);
+    }
+    if r.is_nan() {
+        return default_nan();
+    }
+    r
+}
+
+/// `isfinite(x)`.
+fn is_finite(x: f64) -> bool
+    ensures { result ≡ specs.is_finite x }
+{
+    x.to_bits() % 9223372036854775808 < 9218868437227405312
+}
+
+/// `pow_body`'s loop (`pow.jl:138-148`), from the state `(x, xnlo, y, ynlo)` and `n`.
+fn pow_loop(x0: f64, xnlo0: f64, y0: f64, ynlo0: f64, n0: u64) -> (f64, f64, f64, f64)
+    ensures { result ≡ specs.loop n0 x0 xnlo0 y0 ynlo0 n0 }
+{
+    let mut x = x0;
+    let mut xnlo = xnlo0;
+    let mut y = y0;
+    let mut ynlo = ynlo0;
+    let mut n = n0;
+    while n > 1 {
+        if n % 2 == 1 {
+            let err = ffma(y, xnlo, fmul(x, ynlo));
+            let hi = fmul(x, y);
+            let lo = ffma(x, y, fneg(hi));
+            y = hi;
+            ynlo = fadd(lo, err);
+        }
+        let err = fmul(fmul(x, ftwo()), xnlo);
+        let hi = fmul(x, x);
+        let lo = ffma(x, x, fneg(hi));
+        x = hi;
+        xnlo = fadd(lo, err);
+        n = n / 2;
+    }
+    (x, xnlo, y, ynlo)
+}
+
+/// After the loop (`pow.jl:149-151`): the final `muladd` unfused.
+fn finish(s: (f64, f64, f64, f64)) -> f64
+    ensures { result ≡ specs.finish s }
+{
+    let (x, xnlo, y, ynlo) = s;
+    let err = ffma(y, xnlo, fmul(x, ynlo));
+    if is_finite(x) & is_finite(err) & !feq(err, fzero()) {
+        return fadd(fmul(x, y), err);
+    }
+    fmul(x, y)
+}
+
+/// `pow_body(x, n)` (`pow.jl:126-152`), `n` as its word.
+fn pow_body(x: f64, w: u64) -> f64
+    ensures { result ≡ specs.pow_body x w }
+{
+    if w == 3 {
+        return fmul(fmul(x, x), x);
+    }
+    if w >= 9223372036854775808 {
+        let m = (18446744073709551615 - w) + 1;
+        let rx = fdiv(fone(), x);
+        if m == 2 {
+            return fmul(rx, rx);
+        }
+        let xnlo = if is_finite(x) { fmul(fneg(ffma(x, rx, fminus_one())), rx) } else { fzero() };
+        return finish(pow_loop(rx, xnlo, fone(), fzero(), m));
+    }
+    finish(pow_loop(x, fzero(), fone(), fzero(), w))
+}
+
+/// Whether `n`, as its word, is in `-2^12 <= n <= 3 * 2^13`.
+fn supported(w: u64) -> bool
+    ensures { result ≡ specs.supported w }
+{
+    if w >= 9223372036854775808 {
+        return (18446744073709551615 - w) + 1 <= 4096;
+    }
+    w <= 24576
+}
+
+/// `x^n` (`pow.jl:58-70`) for an `Int64` `n` given as its word; `None` outside power-by-squaring range.
+pub fn pow(x: f64, w: u64) -> Option<f64>
+    ensures { result ≡ specs.pow x w }
+{
+    if !supported(w) {
+        return None;
+    }
+    if w == 0 {
+        return Some(fone());
+    }
+    if w == 1 {
+        return Some(x);
+    }
+    if w == 2 {
+        return Some(fmul(x, x));
+    }
+    Some(pow_body(x, w))
+}
