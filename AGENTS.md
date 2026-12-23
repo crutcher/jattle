@@ -95,7 +95,8 @@ issue.
 - A milestone is delivered as one stack of small pull requests (`gh stack`), each of which builds
   and proves on its own and closes its issue.
 - `tools/shell/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
-  (#6). `tools/shell/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.
+  (#6). Run it as `tools/shell/presubmit_snapshot.sh [REV]`, which checks the commit in a sibling
+  worktree with a warm Bazel cache, so the working tree stays free to edit while it runs (#794). `tools/shell/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.
 - In a stack, the full check runs on the top layer only, since it is slow. Between layers,
   `tools/shell/presubmit.sh --smoke BASE` (BASE being the layer below) builds and tests what depends on
   the change, and runs the quick checks. The stack merges once its top layer has passed, and the hook
