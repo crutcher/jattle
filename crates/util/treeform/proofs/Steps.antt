@@ -1,0 +1,153 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+-- One step of each spec function over a text, taken by index: what the code's loops go by.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.treeform.crate.invariants use offset
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.treeform.specs use
+    Text, add, close, finish, grow, is_tag, kind_at, later, level, on, read, row, row_before, run, view
+from Rattle.treeform.specs.Lemmas.Reading use after, run-break
+from Rattle.treeform.types use Next, On, Open, Tree
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub offset-later : (n : ℕ) (x : Option ℕ) → offset n (later x) ≡ offset (suc n) x
+offset-later n none = refl
+offset-later n (some i) = ap some omega
+
+-- Where a `::Kind` starts leaves room for the `::`.
+pub kind_at-room : (s : Text) (i : ℕ) → kind_at s ≡ some i → i + 2 ≤ length s
+kind_at-room [] i bad = absurd (grind only (bad))
+kind_at-room (c ∷ s) i found = go (λ j e. kind_at-room s j e) (is_tag (c ∷ s)) refl found
+  where
+    two : (s : Text) → is_tag (c ∷ s) ≡ true → 2 ≤ suc (length s)
+    two [] bad = absurd (grind only (bad))
+    two (b ∷ s) _ = omega
+    inner : ((j : ℕ) → kind_at s ≡ some j → j + 2 ≤ length s) → (x : Option ℕ) → kind_at s ≡ x → later x ≡ some i
+        → i + 2 ≤ suc (length s)
+    inner ih none _ bad = absurd (grind only (bad))
+    inner ih (some j) at e = let h = ih j at in let i-is : i ≡ suc j = grind only (e) in omega
+    go : ((j : ℕ) → kind_at s ≡ some j → j + 2 ≤ length s) → (b : Bool) → is_tag (c ∷ s) ≡ b
+        → cond b (some 0) (later (kind_at s)) ≡ some i → i + 2 ≤ suc (length s)
+    go ih true tag e = let i-is : i ≡ 0 = grind only (e) in let h = two s tag in omega
+    go ih false _ e = inner ih (kind_at s) refl e
+
+-- One more byte of the line that started at `start`.
+pub grow-line : (s : Text) (start i c : ℕ) → start < i → get_elem? s i ≡ some c
+    → grow (take (i - start) (drop start s)) c ≡ take (suc i - start) (drop start s)
+grow-line s start i c less e =
+    let next : suc (i - start) ≡ suc i - start = omega in
+    at (drop start s) (i - start) c omega (shift s start i less e) ∙ ap (λ n. take n (drop start s)) next
+  where
+    shift : (s : Text) (start i : ℕ) → start < i → get_elem? s i ≡ some c → get_elem? (drop start s) (i - start) ≡ some c
+    shift s zero i _ e = let all : i - 0 ≡ i = omega in ap (get_elem? s) all ∙ e
+    shift [] (suc start) i _ bad = absurd (grind only (bad))
+    shift (a ∷ s) (suc start) zero less _ = absurd omega
+    shift (a ∷ s) (suc start) (suc i) less e = ap (get_elem? (drop start s)) (let e : suc i - suc start ≡ i - start = omega in e) ∙ shift s start i omega e
+    snoc : (l : Text) (k c : ℕ) → get_elem? l k ≡ some c → take k l ++ (c ∷ []) ≡ take (suc k) l
+    snoc [] k c bad = absurd (grind only (bad))
+    snoc (a ∷ l) zero c e = let same : a ≡ c = grind only (e) in rw same refl
+    snoc (a ∷ l) (suc k) c e = ap (λ x. a ∷ x) (snoc l k c e)
+    at : (l : Text) (k c : ℕ) → 0 < k → get_elem? l k ≡ some c → grow (take k l) c ≡ take (suc k) l
+    at l zero c bad _ = absurd omega
+    at [] (suc k) c _ bad = absurd (grind only (bad))
+    at (a ∷ l) (suc k) c _ e = snoc (a ∷ l) (suc k) c e
+
+-- ---- `read`'s loop, at byte `i` of a line that started at `start`
+
+-- The line so far.
+abbrev pub line : Text → ℕ → ℕ → Text
+line s start i = take (i - start) (drop start s)
+
+pub read-break : (kinds : Bool) (stack : List Open) (s : Text) (start i : ℕ) → get_elem? s i ≡ some 10
+    → run kinds stack (line s start i) (drop i s)
+      ≡ after kinds (drop (i + 1) s) (row_before kinds stack (line s start i) (level (drop (i + 1) s)))
+read-break kinds stack s start i e =
+    ap (run kinds stack (line s start i)) (drop_next s i e) ∙ run-break kinds stack (line s start i) (drop (i + 1) s)
+
+read-byte : (kinds : Bool) (stack : List Open) (s : Text) (start i c : ℕ) → get_elem? s i ≡ some c → eqb c 10 ≡ false
+    → run kinds stack (line s start i) (drop i s) ≡ run kinds stack (grow (line s start i) c) (drop (i + 1) s)
+read-byte kinds stack s start i c e other =
+    ap (run kinds stack (line s start i)) (drop_next s i e) ∙ rw other refl
+
+-- A space of the line's indentation.
+pub read-space : (kinds : Bool) (stack : List Open) (s : Text) (i : ℕ) → get_elem? s i ≡ some 32
+    → run kinds stack (line s i i) (drop i s) ≡ run kinds stack (line s (i + 1) (i + 1)) (drop (i + 1) s)
+read-space kinds stack s i e =
+    let none : i - i ≡ 0 = omega in
+    let none' : (i + 1) - (i + 1) ≡ 0 = omega in
+    read-byte kinds stack s i i 32 e refl ∙ rw (none, none') refl
+
+-- Any other byte.
+pub read-more : (kinds : Bool) (stack : List Open) (s : Text) (start i c : ℕ) → start ≤ i → get_elem? s i ≡ some c
+    → eqb c 10 ≡ false → ((c ≡ 32) × (start ≡ i) → ⊥)
+    → run kinds stack (line s start i) (drop i s) ≡ run kinds stack (line s start (i + 1)) (drop (i + 1) s)
+read-more kinds stack s start i c le e other not-space =
+    read-byte kinds stack s start i c e other ∙ ap (λ l. run kinds stack l (drop (i + 1) s)) (grown (ltb start i) refl)
+  where
+    first : (l : Text) → get_elem? l 0 ≡ some c → take 1 l ≡ c ∷ []
+    first [] bad = absurd (grind only (bad))
+    first (a ∷ l) e = let same : a ≡ c = grind only (e) in rw same refl
+    head-of : (s : Text) (i : ℕ) → get_elem? s i ≡ some c → get_elem? (drop i s) 0 ≡ some c
+    head-of s i e = rw (drop_next s i e) refl
+    grown : (b : Bool) → ltb start i ≡ b → grow (line s start i) c ≡ line s start (i + 1)
+    grown true less = grow-line s start i c (grind only (less)) e ∙ ap (λ n. take (n - start) (drop start s)) (let e : suc i ≡ i + 1 = omega in e)
+    grown false more =
+        let same : start ≡ i = (let ge : i ≤ start = grind only (more) in omega) in
+        let none : i - start ≡ 0 = omega in
+        let one : i + 1 - start ≡ 1 = omega in
+        let c-is : eqb c 32 ≡ false = grind only (not-space, same) in
+        rw (none, one, c-is) (sym (first (drop start s) (ap (λ k. get_elem? (drop k s) 0) same ∙ head-of s i e)))
+
+-- What the line's row leaves, when the code's is `x` and the next line is `next` levels in.
+pub read-line : (kinds : Bool) (stack : List Open) (s body : Text) (start i c next : ℕ) (x : Next)
+    → get_elem? s i ≡ some c → c ≡ 10 → level (drop (i + 1) s) ≡ some next → body ≡ line s start i
+    → view x ≡ row kinds (reverse stack) body next
+    → read kinds s ≡ run kinds (reverse stack) (line s start i) (drop i s)
+    → read kinds s ≡ after kinds (drop (i + 1) s) (view x)
+read-line kinds stack s body start i c next x e c-is lev body-is x-is inv =
+    inv
+      ∙ read-break kinds (reverse stack) s start i (e ∙ ap some c-is)
+      ∙ ap (λ l. after kinds (drop (i + 1) s) (row_before kinds (reverse stack) (line s start i) l)) lev
+      ∙ ap (λ b. after kinds (drop (i + 1) s) (row kinds (reverse stack) b next)) (sym body-is)
+      ∙ ap (after kinds (drop (i + 1) s)) (sym x-is)
+
+-- The invariant's equation after each kind of byte, `start'` and `i'` being the next values.
+pub next-line : (kinds : Bool) (s : Text) (i start' i' : ℕ) (open' stack' : List Open)
+    → read kinds s ≡ after kinds (drop (i + 1) s) (view (On open')) → stack' ≡ open' → start' ≡ i + 1 → i' ≡ i + 1
+    → read kinds s ≡ run kinds (reverse stack') (line s start' i') (drop i' s)
+next-line kinds s i start' i' open' stack' step stack-is start-is i-is =
+    let none : i' - start' ≡ 0 = omega in
+    rw (stack-is, none, i-is) step
+
+pub next-space : (kinds : Bool) (stack stack' : List Open) (s : Text) (start i c start' i' : ℕ)
+    → get_elem? s i ≡ some c → c ≡ 32 → start ≡ i → stack' ≡ stack → start' ≡ i + 1 → i' ≡ i + 1
+    → read kinds s ≡ run kinds (reverse stack) (line s start i) (drop i s)
+    → read kinds s ≡ run kinds (reverse stack') (line s start' i') (drop i' s)
+next-space kinds stack stack' s start i c start' i' e c-is at stack-is start-is i-is inv =
+    let here : read kinds s ≡ run kinds (reverse stack) (line s i i) (drop i s) = inv ∙ ap (λ k. run kinds (reverse stack) (line s k i) (drop i s)) at in
+    rw (stack-is, start-is, i-is) (here ∙ read-space kinds (reverse stack) s i (e ∙ ap some c-is))
+
+pub next-byte : (kinds : Bool) (stack stack' : List Open) (s : Text) (start i c start' i' : ℕ)
+    → get_elem? s i ≡ some c → start ≤ i → (c ≡ 10 → ⊥) → ((c ≡ 32) × (start ≡ i) → ⊥)
+    → stack' ≡ stack → start' ≡ start → i' ≡ i + 1
+    → read kinds s ≡ run kinds (reverse stack) (line s start i) (drop i s)
+    → read kinds s ≡ run kinds (reverse stack') (line s start' i') (drop i' s)
+next-byte kinds stack stack' s start i c start' i' e le other not-space stack-is start-is i-is inv =
+    let c-ok : eqb c 10 ≡ false = grind only (other) in
+    rw (stack-is, start-is, i-is) (inv ∙ read-more kinds (reverse stack) s start i c le e c-ok not-space)
+
+-- ---- `finish`'s loop
+
+pub finish-stays : (left : ℕ) (t : Tree) (stack rest : List Open) (o : Open) → left ≡ 0 → reverse stack ≡ o ∷ reverse rest
+    → finish left t (reverse stack) ≡ on (add o t ∷ reverse rest)
+finish-stays left t stack rest o nought top = rw (nought, top) refl
+
+pub finish-closes : (left left' : ℕ) (t : Tree) (stack rest : List Open) (o : Open) → left ≡ suc left'
+    → reverse stack ≡ o ∷ reverse rest → finish left t (reverse stack) ≡ finish left' (close (add o t)) (reverse rest)
+finish-closes left left' t stack rest o some' top = rw (some', top) refl

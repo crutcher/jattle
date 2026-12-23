@@ -1,0 +1,71 @@
+//! The `.tree` form on the parse corpus: `treeform::read` takes each `.tree` file that
+//! tests/conformance/tools/tree.jl wrote, and `treeform::write` gives its tree's part back byte for
+//! byte. What follows the tree must be `tree.jl`'s diagnostics, or nothing.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests {
+    use corpus::ends_with;
+    use testkit::{Recorder, Text};
+    use tree_files::FILES;
+    use treeform::{read, write};
+
+    fn starts_with(text: &[u8], start: &[u8]) -> bool {
+        text.len() >= start.len() && &text[..start.len()] == start
+    }
+
+    /// What is wrong with a file's reading, if anything is.
+    #[partial]
+    fn problem(text: &[u8], kinds: bool) -> Option<&'static [u8]> {
+        let (tree, end) = match read(text, kinds) {
+            Ok(found) => found,
+            Err(e) => return Some(e.reason.text()),
+        };
+        if end > text.len() {
+            return Some(b"the tree ends past the text");
+        }
+        let Some(back) = write(&tree) else { return Some(b"the tree is too deep to write"); };
+        if back.as_slice() != &text[..end] {
+            return Some(b"the tree writes back other bytes");
+        }
+        let rest = &text[end..];
+        if rest.len() > 0 && !starts_with(rest, b"error\t") && !starts_with(rest, b"warning\t") {
+            return Some(b"what follows the tree isn't a diagnostic");
+        }
+        None
+    }
+
+    #[test]
+    #[partial]
+    fn rewrites_every_tree() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        let mut trees: u64 = 0;
+        for &(path, text) in FILES {
+            if !ends_with(path, b".tree") {
+                continue;
+            }
+            trees = trees.saturating_add(1);
+            for kinds in [false, true] {
+                if let Some(why) = problem(text, kinds) {
+                    let mut message = Text::new();
+                    message.push(path);
+                    message.push(b": ");
+                    message.push(why);
+                    recorder.fail(&message);
+                }
+            }
+        }
+        // The corpus was found: it had 320 trees when this test was written.
+        if trees < 320 {
+            let mut message = Text::new();
+            message.push(b"only this many trees: ");
+            message.push_decimal(trees);
+            recorder.fail(&message);
+        }
+        recorder.finish()
+    }
+}

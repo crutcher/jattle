@@ -40,7 +40,7 @@ Its README lists them.
 ## util
 
 [util/](util/): what isn't clearly Verne's, nor generic: Julia's UTF-8 decoding, identifier
-normalization and Unicode tables. Its README lists them.
+normalization, Unicode tables, and the `.tree` form of syntax trees. Its README lists them.
 
 ## verne
 

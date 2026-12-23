@@ -1,0 +1,165 @@
+//! What the proofs leave out: the lines and reasons of errors, and that the deepest trees don't run out
+//! of stack. The corpus is read and rewritten in tests/conformance/treeform.
+
+use super::{read, write, Reason, ReadError, Tree, MAX_DEPTH};
+
+/// Whether `text` is refused at `line` for `reason`, with kinds and without.
+#[partial]
+fn refused(text: &[u8], line: usize, reason: Reason) -> bool {
+    let expected = ReadError { line, reason };
+    let with = match read(text, true) {
+        Ok(_) => false,
+        Err(e) => e == expected,
+    };
+    let without = match read(text, false) {
+        Ok(_) => false,
+        Err(e) => e == expected,
+    };
+    with && without
+}
+
+/// Whether `text`, read with `kinds`, is `tree` and then `rest`, and `tree` writes back its part.
+#[partial]
+fn reads(text: &[u8], kinds: bool, tree: &Tree, rest: &[u8]) -> bool {
+    match read(text, kinds) {
+        Ok((found, end)) => {
+            let Some(back) = write(&found) else { return false; };
+            end <= text.len() && same(&found, tree) && &text[end..] == rest && back.as_slice() == &text[..end]
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether two trees are equal.
+#[partial]
+fn same(a: &Tree, b: &Tree) -> bool {
+    match (a, b) {
+        (Tree::Leaf { text, kind }, Tree::Leaf { text: other, kind: known }) => text == other && kind == known,
+        (Tree::Node { head, children }, Tree::Node { head: other, children: more }) => {
+            if head != other || children.len() != more.len() {
+                return false;
+            }
+            for i in 0..children.len() {
+                if i >= more.len() || !same(&children[i], &more[i]) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn leaf(text: &[u8], kind: Option<&[u8]>) -> Tree {
+    let kind = match kind {
+        Some(k) => Some(k.to_vec()),
+        None => None,
+    };
+    Tree::Leaf { text: text.to_vec(), kind }
+}
+
+fn node(head: &[u8], children: Vec<Tree>) -> Tree {
+    Tree::Node { head: head.to_vec(), children }
+}
+
+#[test]
+#[partial]
+fn reads_a_call()
+    panics_only_if { ⊤ }
+{
+    let text = b"(call-i\n  x::Identifier\n  +::Identifier\n  1::Integer)\nerror\t1\t2\tnot the tree's\n";
+    let rest = b"error\t1\t2\tnot the tree's\n";
+    let mut kinds = Vec::new();
+    kinds.push(leaf(b"x", Some(b"Identifier")));
+    kinds.push(leaf(b"+", Some(b"Identifier")));
+    kinds.push(leaf(b"1", Some(b"Integer")));
+    assert!(reads(text, true, &node(b"call-i", kinds), rest));
+    // Without kinds a leaf is its whole text.
+    let mut whole = Vec::new();
+    whole.push(leaf(b"x::Identifier", None));
+    whole.push(leaf(b"+::Identifier", None));
+    whole.push(leaf(b"1::Integer", None));
+    assert!(reads(text, false, &node(b"call-i", whole), rest));
+}
+
+/// Closers are counted from the indentation, so a leaf may hold `)`, `(` and spaces.
+#[test]
+#[partial]
+fn reads_ambiguous_leaves()
+    panics_only_if { ⊤ }
+{
+    let mut inner = Vec::new();
+    inner.push(leaf(b"a) (b", None));
+    inner.push(leaf(b")", None));
+    let mut outer = Vec::new();
+    outer.push(node(b"var", inner));
+    outer.push(node(b"error", Vec::new()));
+    outer.push(leaf(b"", None));
+    outer.push(leaf(b"a:", Some(b"K_1")));
+    outer.push(leaf(b"x::1a", None));
+    assert!(reads(b"(::-i\n  (var\n    a) (b\n    ))\n  (error)\n  \n  a:::K_1\n  x::1a)\n", true, &node(b"::-i", outer), b""));
+    // A leaf may be the whole tree.
+    assert!(reads(b"x\n", true, &leaf(b"x", None), b""));
+}
+
+#[test]
+#[partial]
+fn refuses_what_is_no_tree()
+    panics_only_if { ⊤ }
+{
+    assert!(refused(b"", 1, Reason::CutShort));
+    assert!(refused(b"(a)", 1, Reason::CutShort));
+    assert!(refused(b"(a\n  b", 2, Reason::CutShort));
+    assert!(refused(b"  (a)\n", 1, Reason::Indented));
+    assert!(refused(b" (a)\n", 1, Reason::OddIndent));
+    assert!(refused(b"(a\n  b\n   c)\n", 3, Reason::OddIndent));
+    assert!(refused(b"(a\n    b)\n", 1, Reason::SkipsLevel));
+    assert!(refused(b"(a\n  b\n    c)\n", 2, Reason::SkipsLevel));
+    assert!(refused(b"(a\n  b\n", 2, Reason::MissingCloser));
+    assert!(refused(b"(a\n  (b\n    c)\n", 3, Reason::MissingCloser));
+    assert!(refused(b"(a\n", 1, Reason::MissingCloser));
+}
+
+/// `depth` nodes, one in another, as text.
+#[partial]
+fn tower(depth: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for d in 0..depth {
+        for _ in 0..d {
+            out.extend_from_slice(b"  ");
+        }
+        out.extend_from_slice(b"(a");
+        if d + 1 < depth {
+            out.push(b'\n');
+        }
+    }
+    for _ in 0..depth {
+        out.push(b')');
+    }
+    out.push(b'\n');
+    out
+}
+
+/// The deepest tree is read, written and dropped on a test thread's stack, and one more
+/// level is refused by both.
+#[test]
+#[partial]
+fn bounds_the_depth()
+    panics_only_if { ⊤ }
+{
+    let deepest = tower(MAX_DEPTH);
+    match read(&deepest, true) {
+        Ok((tree, end)) => {
+            assert!(end == deepest.len());
+            match write(&tree) {
+                Some(back) => assert!(back.as_slice() == deepest.as_slice()),
+                None => assert!(false),
+            }
+            let mut around = Vec::new();
+            around.push(tree);
+            assert!(write(&node(b"a", around)).is_none());
+        }
+        Err(_) => assert!(false),
+    }
+    assert!(refused(&tower(MAX_DEPTH + 1), MAX_DEPTH + 1, Reason::TooDeep));
+}

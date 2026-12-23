@@ -160,6 +160,13 @@ belongs to.
 - **A constant that names other constants** needs `const_eval = True` on its crate.
 - **Rattle enforces the orphan rule.** `Show` and the comparison traits are implemented in the type's
   crate, or in the trait's (this is why `show` is a crate of its own).
+- **A type that holds a `Vec` of itself needs no model.** Rattle makes `Tree` and a list of its own,
+  `Tree-list` (`-nil`, `-cons`, with `Tree-list-back` from a `List`), in one `mutual` block, so specs and
+  proofs recurse over both in a `mutual` of their own (`crates/util/treeform`, #755). Its derived `Drop`
+  is total given a size: each child is smaller, and `always_ends`
+  (`Rattle.alloc.specs.Lemmas.Global`) answers for the allocator.
+- **Its derived `PartialEq` can't be total:** a `Vec`'s `==` asks that comparing any two items ends, not
+  just its own, so the goal `eq-…-ends` is false (#755). Compare such values another way.
 - **A linear value must be passed on:** a `Recorder` is `finish`ed, not dropped.
 - **`gen` is a keyword** (reserved, as in Rust 2024), so a module can't be named `gen`.
 
@@ -412,6 +419,9 @@ belongs to.
   in the block's own body, not in nested scopes (#486). Before building on a recorded Julia behaviour,
   rerun the probe against the reference Julia, and keep each probe's program in the test that relies
   on it.
+- **In a worktree, `tools/typescript/src/lemmas.ts` needs `RATTLE`** (the Rattle checkout's path) when there is no
+  `../rattle` beside the tree. Without it, it searches only Verne's crates and doesn't say so: `length-append`,
+  `take_left` and three more of `native.List` were proved again before that showed (#755).
 - **One query word can bury a lemma.** `bun tools/typescript/src/lemmas.ts replicate` lists many
   lemmas, and `head` cut `facts`' `replicate-snoc` off the list; a crate proved its eighth copy (#361). Query
   with the lemma's two words (`replicate snoc`), and read the whole list.
