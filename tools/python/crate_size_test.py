@@ -15,7 +15,7 @@ class CrateSizeTest(unittest.TestCase):
     def test_finds_libraries_and_binaries_by_package(self):
         found = {str(package): target for package, target in crate_size.crates()}
         self.assertEqual(found.get(crate_path("nat")), "nat")
-        self.assertEqual(found.get(crate_path("bigfloat") + "/driver"), "bigfloat_driver_unproved")
+        self.assertEqual(found.get("tests/drivers/bigfloat"), "bigfloat_driver_unproved")
         # Two crates are named laws; each is found under its own package.
         self.assertEqual(found.get(crate_path("nat") + "/laws"), "laws")
         self.assertEqual(found.get(crate_path("bigint") + "/laws"), "laws")

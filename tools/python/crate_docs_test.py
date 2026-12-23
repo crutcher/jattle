@@ -18,7 +18,7 @@ class KindTest(unittest.TestCase):
         self.assertEqual(crate_docs.kind_of(nat, "nat"), "library")
         self.assertEqual(crate_docs.kind_of(nat / "laws", "laws"), "test package")
         self.assertEqual(crate_docs.kind_of(pathlib.Path("tests/conformance/parser/check"), "parser_conformance"), "test package")
-        self.assertEqual(crate_docs.kind_of(nat / "driver", "nat_driver_unproved"), "binary")
+        self.assertEqual(crate_docs.kind_of(pathlib.Path("tests/drivers/nat"), "nat_driver_unproved"), "binary")
 
 
 class ProblemsTest(unittest.TestCase):

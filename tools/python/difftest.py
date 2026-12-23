@@ -1458,8 +1458,8 @@ def size(n):
 
 CRATES = {
     "bigfloat": {
-        "driver": f"//{crate_path('bigfloat')}/driver:bigfloat_driver_unproved",
-        "binary": f"bazel-bin/{crate_path('bigfloat')}/driver/bigfloat_driver_unproved",
+        "driver": "//tests/drivers/bigfloat:bigfloat_driver_unproved",
+        "binary": "bazel-bin/tests/drivers/bigfloat/bigfloat_driver_unproved",
         "ops": {
             "frombig": ["int", "precision", "bfmode"],
             "mul": ["int", "precision", "int", "precision", "precision", "bfmode"],
@@ -1589,8 +1589,8 @@ CRATES = {
         },
     },
     "bigint": {
-        "driver": f"//{crate_path('bigint')}/driver:bigint_driver_unproved",
-        "binary": f"bazel-bin/{crate_path('bigint')}/driver/bigint_driver_unproved",
+        "driver": "//tests/drivers/bigint:bigint_driver_unproved",
+        "binary": "bazel-bin/tests/drivers/bigint/bigint_driver_unproved",
         "ops": {
             "add": ["int", "int"],
             "sub": ["int", "int"],
@@ -1627,8 +1627,8 @@ CRATES = {
         "same": {"sub", "lt", "eq", "add", "div", "rem", "fld", "mod", "cld", "gcd", "and", "or", "xor"},
     },
     "nat": {
-        "driver": f"//{crate_path('nat')}/driver:nat_driver_unproved",
-        "binary": f"bazel-bin/{crate_path('nat')}/driver/nat_driver_unproved",
+        "driver": "//tests/drivers/nat:nat_driver_unproved",
+        "binary": "bazel-bin/tests/drivers/nat/nat_driver_unproved",
         "ops": {
             "add": ["nat", "nat"],
             "sub": ["nat", "nat"],
