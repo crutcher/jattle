@@ -221,6 +221,104 @@ fn split_tuple(store: &[Node], h: u32) -> Option<(u32, Vec<u32>)>
     }
 }
 
+/// A signature's parts (`cl.sig_parts`, #762): its function's type, its fixed parameters' types, and the
+/// type of the rest if it ends in `Vararg`.
+fn sig_parts(store: &[Node], h: u32) -> Option<(u32, Vec<u32>, Option<u32>)>
+    ensures { result ≡ cl.sig_parts (get_elem? store.now h) }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Tuple(xs) => match xs.split_first() {
+            Some((x, rest)) => Some((*x, rest.to_vec(), None)),
+            None => None,
+        },
+        Node::Vararg(xs, r) => match xs.split_first() {
+            Some((x, rest)) => Some((*x, rest.to_vec(), Some(*r))),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether every type is under `r` (`cl.all_under`).
+fn all_under(store: &[Node], ds: &[Decl], r: u32, ts: &[u32]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.all_under store.now ds.now r ts.now }
+{
+    match ts.split_first() {
+        None => true,
+        Some((t, rest)) => sub(store, ds, *t, r) & all_under(store, ds, r, rest),
+    }
+}
+
+/// How many types are under `r` (`cl.count_under`).
+fn count_under(store: &[Node], ds: &[Decl], r: u32, ts: &[u32]) -> usize
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.count_under store.now ds.now r ts.now }
+{
+    let _ = ts.len();
+    match ts.split_first() {
+        None => 0,
+        Some((t, rest)) => {
+            let n = count_under(store, ds, r, rest);
+            if sub(store, ds, *t, r) { n + 1 } else { n }
+        }
+    }
+}
+
+/// A `Vararg`'s text after the fixed parameters `ps`, appended (`cl.va_item`).
+fn va_item(store: &[Node], ds: &[Decl], ps: &[u32], ts: &[u32], r: u32, out: &mut Vec<u8>)
+    requires wf { WellFormed store.now }
+    ensures { out.new ≡ out.old ++ cl.va_item store.now ds.now ps.now ts.now r }
+{
+    if ps.len() < ts.len() {
+        let (_, left) = ts.split_at(ps.len());
+        if all_under(store, ds, r, left) {
+            append(out, b"::");
+        } else {
+            append(out, b"!Matched::");
+        }
+    } else if ps.len() != ts.len() {
+        append(out, b"!Matched::");
+    }
+    show_type(store, ds, r, out);
+    append(out, b"...");
+}
+
+/// The parameters' texts, a `Vararg` last if there is one, appended (`cl.params_of`).
+fn params_of(n: usize, store: &[Node], ds: &[Decl], ps: &[u32], rest: Option<u32>, ts: &[u32], out: &mut Vec<u8>)
+    requires wf { WellFormed store.now }
+    ensures { out.new ≡ out.old ++ cl.params_of n store.now ds.now ps.now rest ts.now }
+{
+    items(n, store, ds, true, ps, ts, out);
+    if let Some(r) = rest {
+        if ps.len() > 0 {
+            append(out, b", ");
+        }
+        va_item(store, ds, ps, ts, r, out);
+    }
+}
+
+/// How many arguments match (`cl.matched`): the fixed parameters', and each argument past them under
+/// the rest's type.
+fn matched(store: &[Node], ds: &[Decl], ps: &[u32], rest: Option<u32>, ts: &[u32]) -> usize
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.matched store.now ds.now ps.now rest ts.now }
+{
+    let m = matches(store, ds, ps, ts);
+    match rest {
+        None => m,
+        Some(r) => {
+            let k = if ps.len() < ts.len() { ps.len() } else { ts.len() };
+            let (_, left) = ts.split_at(k);
+            m + count_under(store, ds, r, left)
+        }
+    }
+}
+
 /// Where entry `e`'s method is defined, 0 if unknown (`cl.site_at`).
 fn site_at(bodies: &[CodeInfo], e: &Entry) -> usize
     ensures { result ≡ cl.site_at bodies.now e.now }
@@ -245,21 +343,21 @@ fn scored_entry(store: &[Node], ds: &[Decl], bodies: &[CodeInfo], f: &[u8], w: u
     if let Some(_) = e.max {
         return None;
     }
-    match split_tuple(store, e.sig) {
+    match sig_parts(store, e.sig) {
         None => None,
-        Some((s0, ps)) => {
+        Some((s0, ps, rest)) => {
             if !sub(store, ds, c0, s0) {
                 return None;
             }
             let mut text: Vec<u8> = Vec::new();
             append(&mut text, f);
             text.push(b'(');
-            items(store.len(), store, ds, true, &ps, ts, &mut text);
+            params_of(store.len(), store, ds, &ps, rest, ts, &mut text);
             text.push(b')');
             if w < e.min {
                 append(&mut text, b" (method too new to be called from this world context.)");
             }
-            Some((text, site_at(bodies, e), matches(store, ds, &ps, ts)))
+            Some((text, site_at(bodies, e), matched(store, ds, &ps, rest, ts)))
         }
     }
 }

@@ -203,8 +203,7 @@ Closest candidates are:
   ties by its method table's typemap walk, which hashes each method's first argument type; modelling
   that would serve only this message. Reports where the tie order differs are known differences
   (`tests/conformance/reports/function_closest_tie.jl`).
-- **What verne leaves out, for now:** keywords (`; k`), which verne can't define yet; `Vararg`
-  methods (#762); `convert`, `getindex` and `setindex!`'s special case, and the constructor hint, for
+- **What verne leaves out, for now:** keywords (`; k`), which verne can't define yet; `convert`, `getindex` and `setindex!`'s special case, and the constructor hint, for
   functions verne's programs can't add methods to; and a builtin's candidates, since Base's method
   tables aren't modelled (a builtin's `MethodError` prints no block).
 - **Scoring per position:** Julia intersects the prefixes of the signature and the call's types up to
@@ -405,7 +404,9 @@ M7's model:
      `PType`s `tva_any` and `tva T`. Lowering sets the body's `isva` (Julia's `CodeInfo.isva`).
      `define_method` makes the signature `Tuple{…, Vararg{T}}` from the last type, and `apply` packs
      the arguments past the fixed ones into a tuple for the last slot (`args_for`). A `Vararg` that
-     isn't last is refused, and so is a `Vararg` with defaults. The closest candidates don't list
-     `Vararg` methods yet (#762);
+     isn't last is refused, and so is a `Vararg` with defaults. The closest candidates list `Vararg`
+     methods (#762): the rest prints `::T...` if every argument past the fixed ones is under `T`,
+     `!Matched::T...` if not, and `T...` when the call has just the fixed ones. Each argument past
+     them under `T` counts as a match;
    - **next:** a curly inside a curly. Curly types as values
      (`println(Union{Int, Bool})`) come after #740, since they reach lowering's refinement theorem.
