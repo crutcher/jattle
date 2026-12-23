@@ -296,15 +296,11 @@ fn convert_num(h: u32, v: &Value) -> Outcome
     }
 }
 
-/// `convert(T, x)` (`rf.convert_of`, #740): `x` if it is a `T`, else `convert_num`.
-fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
-    ensures { result ≡ (rf.convert_of t.now v.now ds.old).0 }
-    ensures defs { ds.new ≡ (rf.convert_of t.now v.now ds.old).1 }
+/// `v` converted to the type with handle `h` (`rf.convert_h`, #740): `v` if it is one, else `convert_num`.
+fn convert_h(h: u32, v: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.convert_h h v.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.convert_h h v.now ds.old).1 }
 {
-    let h = match t {
-        Value::Type(h, _) => *h,
-        _ => return Outcome::Thrown(Exception::Unsupported),
-    };
     match typeof_value(&mut ds.store, v) {
         Some(k) => {
             if k >= 4294967296 {
@@ -317,6 +313,17 @@ fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
             }
         }
         None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `convert(T, x)` (`rf.convert_of`, #740): `convert_h` to `T`.
+fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.convert_of t.now v.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.convert_of t.now v.now ds.old).1 }
+{
+    match t {
+        Value::Type(h, _) => convert_h(*h, v, ds),
+        _ => Outcome::Thrown(Exception::Unsupported),
     }
 }
 
@@ -448,38 +455,23 @@ fn ftype_handle(ds: &Defs, d: u32, k: usize) -> Option<u32>
     None
 }
 
-/// Whether `v` is of the type with handle `f`, its type interned (`rf.isa_h`, #740).
-fn isa_h(f: u32, v: &Value, ds: &mut Defs) -> bool
-    ensures { result ≡ (rf.isa_h f v.now ds.old).0 }
-    ensures defs { ds.new ≡ (rf.isa_h f v.now ds.old).1 }
-{
-    match typeof_value(&mut ds.store, v) {
-        Some(k) => {
-            if k >= 4294967296 {
-                return false;
-            }
-            is_subtype(&ds.store, &ds.decls, k as u32, f)
-        }
-        None => false,
-    }
-}
-
-/// Whether field `k` of declaration `d` takes `v` as it is (`rf.field_takes`, #740).
-fn field_takes(ds: &mut Defs, d: u32, k: usize, v: &Value) -> bool
-    ensures { result ≡ (rf.field_takes ds.old d k v.now).0 }
-    ensures defs { ds.new ≡ (rf.field_takes ds.old d k v.now).1 }
+/// What field `k` of declaration `d` stores for `v` (`rf.field_value`, #740): `v` in an untyped field,
+/// `v` converted to a typed one's type.
+fn field_value(ds: &mut Defs, d: u32, k: usize, v: &Value) -> Outcome
+    ensures { result ≡ (rf.field_value ds.old d k v.now).0 }
+    ensures defs { ds.new ≡ (rf.field_value ds.old d k v.now).1 }
 {
     if untyped_field(ds, d, k) {
-        return true;
+        return Outcome::Ok(v.clone());
     }
     match ftype_handle(ds, d, k) {
-        Some(f) => isa_h(f, v, ds),
-        None => false,
+        Some(f) => convert_h(f, v, ds),
+        None => Outcome::Thrown(Exception::Unsupported),
     }
 }
 
-/// `setproperty!(u, :x, v)` (`rf.setprop`, #740): a mutable instance's field set in its cell, if it
-/// takes `v` as it is.
+/// `setproperty!(u, :x, v)` (`rf.setprop`, #740): a mutable instance's field set in its cell to what it
+/// stores for `v` (`field_value`), its value.
 fn setprop(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
     ensures { result ≡ (rf.setprop u.now w.now v.now ds.old h.old).0 }
     ensures defs { ds.new ≡ (rf.setprop u.now w.now v.now ds.old h.old).1.0 }
@@ -489,16 +481,17 @@ fn setprop(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) ->
         let fs = fields_of(&ds.decls, *d);
         return match find_field(&fs, x) {
             Some(k) => {
-                if !field_takes(ds, *d, k, v) {
-                    return Outcome::Thrown(Exception::Unsupported);
-                }
+                let stored = match field_value(ds, *d, k, v) {
+                    Outcome::Ok(y) => y,
+                    Outcome::Thrown(e) => return Outcome::Thrown(e),
+                };
                 let i = *c as usize;
                 if i >= h.len() {
                     return Outcome::Thrown(Exception::Unsupported);
                 }
-                let cell = Cell { decl: h[i].decl, name: copy_bytes(&h[i].name), fields: set_value(&h[i].fields, k, v) };
+                let cell = Cell { decl: h[i].decl, name: copy_bytes(&h[i].name), fields: set_value(&h[i].fields, k, &stored) };
                 h[i] = cell;
-                Outcome::Ok(v.clone())
+                Outcome::Ok(stored)
             }
             None => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(x)), Box::new(fs))),
         };
