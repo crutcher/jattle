@@ -301,6 +301,13 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   (`typeof.(Int[])` prints `Core.TypeEgal{Int64}[]`, not `DataType[]`). Portability checks run
   `-C x86-64`, which takes a fraction of a second (it appears to reuse the system image's generic
   code). Their difference from the reference is a known list, not a failure.
+- **Where inference runs is part of the program, not the profile.** The oracle flag fixes the compile
+  mode, but a `promote_op` called from the top level still runs inference at run time:
+  `Base.promote_op(x -> typeof(true), Int64)` prints `Core.TypeEgal{Bool}` there and `DataType` inside a
+  function, under the default and `-O1` alike (RFC 06's follow-up,
+  `reviews/06/probes/where_inference_runs.jl` on `rfc/06`; rerun on rc1 by this one). So a spec of
+  element types follows where each call stands, as RFC 06's `infer` does, and the profile names no flag
+  for it.
 - **Five classes for every observable:**
 
   | Class | Meaning | Examples |
