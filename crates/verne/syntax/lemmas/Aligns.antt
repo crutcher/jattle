@@ -3,29 +3,40 @@
 -- writer keeps it: an inner node or an empty leaf changes nothing, a token's leaf (`take`) reads one
 -- more token, and two glued tokens (`glue_two`) read two. At the end of the tokens it is the spec's
 -- `aligned`. A token's leaf must have bytes, so the tokens' lengths are positive here.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, length
+from native.List use get_elem?, length, set, take, drop, take-take, take-set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take, at_set_other, at_bound
+from native.List use get_or, get_or-take, get_elem?-eq-get_or, length-take_of_le
+from Rattle.syntax.specs.Model use keeps, frame, blank, indents_ok
+from Rattle.syntax.specs.Lemmas.Marks use bump_go-leaves
+from Rattle.syntax.specs.Stream use bump_go, bump_until, take as take_token, leaf, is_whitespace, remap_or, with_flag, skipped
+from std.List use append_assoc
+from native.List use length-append
+from native.List use take-append_of_le, take-length
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from std.Path use refl, ◌≡◌
-from Rattle.lexer.types use token-Kind as Kind, token-Token as Token
+from std.Path use refl, sym, subst, ap, ◌≡◌, ◌∙◌
+from Rattle.lexer.types use token-Kind as Kind, token-Token as Token, Whitespace
 from Rattle.syntax.types use tree-Node as Node, align-Align as Align
 from Rattle.syntax.specs.Stream use same
-from Rattle.syntax.specs.Align use align_go, step, begin, done, aligned
+from Rattle.facts.specs.Lemmas.Cases use dec
+from std.Logic use ◌⊎◌, inl, inr
+from Rattle.syntax.specs.Stream use Stream, modify, reset_at, node_at, trivia_flag, give
+from Rattle.syntax.specs.Parse use steal, stealable, widen, narrow
+from Rattle.syntax.specs.Model use all_above
+from Rattle.syntax.specs.Lemmas.Model use modify-set
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Tombstone
+from Rattle.syntax.specs.Align use align_go, step, begin, done, aligned, settled, aligns_to, positive, follows, run_start, indents_align
 
--- Between runs, every kind paid, `k` tokens read.
-abbrev pub settled : ℕ → Align → Type 0
-settled k a = (a.next ≡ k) × (a.need ≡ 0) × (a.pending ≡ false)
-
--- The nodes align with the first `k` tokens.
-abbrev pub aligns_to : List Token → List Node → ℕ → Type 0
-aligns_to tokens out k = (a : Align) × (align_go tokens out (some begin) ≡ some a) × settled k a
 
 -- ---- Walking the nodes
 
 -- Two parts in a row are walked one after the other.
+pub align_go-none : (tokens : List Token) (ns : List Node) → align_go tokens ns none ≡ none
+align_go-none tokens ns = refl
+
 pub align_go-app : (tokens : List Token) (xs ys : List Node) (o : Option Align)
     → align_go tokens (xs ++ ys) o ≡ align_go tokens ys (align_go tokens xs o)
 align_go-app tokens [] ys none = refl
@@ -35,6 +46,7 @@ align_go-app tokens (x ∷ xs) ys (some a) = align_go-app tokens xs ys (step tok
 
 -- No nodes align with no tokens.
 pub aligns-start : (tokens : List Token) → aligns_to tokens [] 0
+unfolding aligns_to
 aligns-start tokens = (begin, refl, (refl, refl, refl))
 
 -- One more node, whose step from a settled state settles again.
@@ -42,6 +54,7 @@ pub aligns-snoc : (tokens : List Token) (out : List Node) (n : Node) (k k' : ℕ
     → aligns_to tokens out k
     → ((a : Align) → settled k a → (a' : Align) × (step tokens n a ≡ some a') × settled k' a')
     → aligns_to tokens (out ++ (n ∷ [])) k'
+unfolding aligns_to
 aligns-snoc tokens out n k k' al st =
   let r = st al.0 al.2 in
   (r.0, grind (align_go-app tokens out (n ∷ []) (some begin), al.1, r.1), r.2)
@@ -85,4 +98,493 @@ step-glued tokens n a k t u lf tk uk tp up sp sm st =
 
 -- Aligned with every token, the nodes are the spec's `aligned`.
 pub aligns-aligned : (tokens : List Token) (out : List Node) → aligns_to tokens out (length tokens) → aligned out tokens ≡ true
+unfolding aligns_to
 aligns-aligned tokens out al = grind (al.1, al.2.0, al.2.1, al.2.2)
+
+-- ---- As `fits` carries it: `follows`, under the tokens' positive lengths
+
+pub follows-start : (tokens : List Token) → follows tokens [] 0
+unfolding follows
+follows-start tokens = λ pos. aligns-start tokens
+
+-- The same nodes and tokens read: nothing to show.
+pub follows-same : (tokens : List Token) (out out' : List Node) (k k' : ℕ) → out ≡ out' → k ≡ k'
+    → follows tokens out k → follows tokens out' k'
+follows-same tokens out out' k k' e1 e2 f = grind (e1, e2, f)
+
+-- An inner node, or an empty leaf, appended.
+pub follows-inner : (tokens : List Token) (out : List Node) (n : Node) (k : ℕ) → n.leaf ≡ false
+    → follows tokens out k → follows tokens (out ++ (n ∷ [])) k
+unfolding follows
+follows-inner tokens out n k nl f = λ pos. aligns-snoc tokens out n k k (f pos) (λ a st. step-inner tokens n a k nl st)
+
+pub follows-empty : (tokens : List Token) (out : List Node) (n : Node) (k : ℕ) → n.leaf ≡ true → n.span ≡ 0
+    → follows tokens out k → follows tokens (out ++ (n ∷ [])) k
+unfolding follows
+follows-empty tokens out n k lf sp f = λ pos. aligns-snoc tokens out n k k (f pos) (λ a st. step-empty tokens n a k lf sp st)
+
+-- The next token's leaf appended (`take`, `bump_rest`).
+pub follows-token : (tokens : List Token) (out : List Node) (n : Node) (k : ℕ) (t : Token) → n.leaf ≡ true
+    → get_elem? tokens k ≡ some t → n.span ≡ t.length → same n.orig t.kind ≡ true
+    → follows tokens out k → follows tokens (out ++ (n ∷ [])) (suc k)
+unfolding follows positive
+follows-token tokens out n k t lf tk sp sm f = λ pos.
+  aligns-snoc tokens out n k (suc k) (f pos) (λ a st. step-token tokens n a k t lf tk (pos k t tk) sp sm st)
+
+-- The next two tokens glued into one leaf of the second's kind (`glue_two`).
+pub follows-glued : (tokens : List Token) (out : List Node) (n : Node) (k : ℕ) (t u : Token) → n.leaf ≡ true
+    → get_elem? tokens k ≡ some t → get_elem? tokens (suc k) ≡ some u → n.span ≡ t.length + u.length
+    → same n.orig u.kind ≡ true → follows tokens out k → follows tokens (out ++ (n ∷ [])) (suc (suc k))
+unfolding follows positive
+follows-glued tokens out n k t u lf tk uk sp sm f = λ pos.
+  aligns-snoc tokens out n k (suc (suc k)) (f pos) (λ a st. step-glued tokens n a k t u lf tk uk (pos k t tk) (pos (suc k) u uk) sp sm st)
+
+-- Every token read: the spec's `aligned`, when the tokens are positive.
+pub follows-aligned : (tokens : List Token) (out : List Node) → follows tokens out (length tokens) → positive tokens
+    → aligned out tokens ≡ true
+unfolding follows
+follows-aligned tokens out f pos = aligns-aligned tokens out (f pos)
+
+-- ---- As the code states a push: the new list, the list pushed, and the node (inferred from the push)
+
+pub follows-push-inner : (tokens : List Token) (out mid new : List Node) (n : Node) (k k' : ℕ)
+    → new ≡ mid → mid ≡ out ++ (n ∷ []) → k' ≡ k → n.leaf ≡ false → follows tokens out k → follows tokens new k'
+follows-push-inner tokens out mid new n k k' e1 e2 e3 nl f =
+  follows-same tokens (out ++ (n ∷ [])) new k k' (sym (e1 ∙ e2)) (sym e3) (follows-inner tokens out n k nl f)
+
+pub follows-push-empty : (tokens : List Token) (out mid new : List Node) (n : Node) (k k' : ℕ)
+    → new ≡ mid → mid ≡ out ++ (n ∷ []) → k' ≡ k → n.leaf ≡ true → n.span ≡ 0 → follows tokens out k → follows tokens new k'
+follows-push-empty tokens out mid new n k k' e1 e2 e3 lf sp f =
+  follows-same tokens (out ++ (n ∷ [])) new k k' (sym (e1 ∙ e2)) (sym e3) (follows-empty tokens out n k lf sp f)
+
+pub follows-push-token : (tokens : List Token) (out mid new : List Node) (n : Node) (k k' : ℕ) (t : Token)
+    → new ≡ mid → mid ≡ out ++ (n ∷ []) → k' ≡ suc k → n.leaf ≡ true → get_elem? tokens k ≡ some t → n.span ≡ t.length
+    → same n.orig t.kind ≡ true → follows tokens out k → follows tokens new k'
+follows-push-token tokens out mid new n k k' t e1 e2 e3 lf tk sp sm f =
+  follows-same tokens (out ++ (n ∷ [])) new (suc k) k' (sym (e1 ∙ e2)) (sym e3) (follows-token tokens out n k t lf tk sp sm f)
+
+pub follows-push-glued : (tokens : List Token) (out mid new : List Node) (n : Node) (k k' : ℕ) (t u : Token)
+    → new ≡ mid → mid ≡ out ++ (n ∷ []) → k' ≡ suc (suc k) → n.leaf ≡ true → get_elem? tokens k ≡ some t
+    → get_elem? tokens (suc k) ≡ some u → n.span ≡ t.length + u.length → same n.orig u.kind ≡ true
+    → follows tokens out k → follows tokens new k'
+follows-push-glued tokens out mid new n k k' t u e1 e2 e3 lf tk uk sp sm f =
+  follows-same tokens (out ++ (n ∷ [])) new (suc (suc k)) k' (sym (e1 ∙ e2)) (sym e3) (follows-glued tokens out n k t u lf tk uk sp sm f)
+
+-- ---- A node replaced in place by one with the same leaf flag, span and kind (`reset_node`)
+
+-- A step reads only a node's leaf flag, span and kind.
+pub step-fields : (tokens : List Token) (n n' : Node) (a : Align) → n'.leaf ≡ n.leaf → n'.span ≡ n.span
+    → n'.orig ≡ n.orig → step tokens n' a ≡ step tokens n a
+step-fields tokens n n' a e1 e2 e3 = grind (e1, e2, e3)
+
+pub align_go-set : (tokens : List Token) (out : List Node) (i : ℕ) (n n' : Node) (o : Option Align)
+    → get_elem? out i ≡ some n → n'.leaf ≡ n.leaf → n'.span ≡ n.span → n'.orig ≡ n.orig
+    → align_go tokens (set out i n') o ≡ align_go tokens out o
+align_go-set tokens [] i n n' o g e1 e2 e3 = absurd (grind (g))
+align_go-set tokens (x ∷ xs) zero n n' none g e1 e2 e3 = refl
+align_go-set tokens (x ∷ xs) zero n n' (some a) g e1 e2 e3 =
+  grind (g, step-fields tokens x n' a (grind (g, e1)) (grind (g, e2)) (grind (g, e3)))
+align_go-set tokens (x ∷ xs) (suc i) n n' none g e1 e2 e3 = refl
+align_go-set tokens (x ∷ xs) (suc i) n n' (some a) g e1 e2 e3 =
+  grind (align_go-set tokens xs i n n' (step tokens x a) (grind (g)) e1 e2 e3)
+
+pub follows-set : (tokens : List Token) (out new : List Node) (i k : ℕ) (n n' : Node) → new ≡ set out i n'
+    → get_elem? out i ≡ some n → n'.leaf ≡ n.leaf → n'.span ≡ n.span → n'.orig ≡ n.orig
+    → follows tokens out k → follows tokens new k
+unfolding follows aligns_to
+follows-set tokens out new i k n n' e g e1 e2 e3 f = λ pos.
+  let al = f pos in (al.0, grind (e, align_go-set tokens out i n n' (some begin) g e1 e2 e3, al.1), al.2)
+
+-- ---- Close states: the same, or between runs with no kind owed and differing only in `seen`,
+-- which nothing reads until a run starts and sets it (`steal`'s pair, #634)
+
+abbrev pub close : Align → Align → Type 0
+close a b = (a ≡ b) ⊎ ((b ≡ record a { seen = b.seen }) × (a.need ≡ 0) × (a.pending ≡ false))
+
+-- Two walks' states, both failed or both close.
+abbrev pub oclose : Option Align → Option Align → Type 0
+oclose none none = Unit {0}
+oclose (some a) (some b) = close a b
+oclose x y = ⊥
+
+pub oclose-refl : (x : Option Align) → oclose x x
+oclose-refl none = tt
+oclose-refl (some a) = inl refl
+
+pub oclose-eq : (x y : Option Align) → x ≡ y → oclose x y
+oclose-eq x y e = subst (λ z. oclose x z) e (oclose-refl x)
+
+pub oclose-some : (x y : Option Align) (a b : Align) → x ≡ some a → y ≡ some b → close a b → oclose x y
+oclose-some x y a b ex ey c = subst (λ z. oclose z y) (sym ex) (subst (λ z. oclose (some a) z) (sym ey) c)
+
+pub step-close : (tokens : List Token) (n : Node) (a b : Align) → close a b → oclose (step tokens n a) (step tokens n b)
+step-close tokens n a b (inl e) = oclose-eq (step tokens n a) (step tokens n b) (grind (e))
+step-close tokens n a b (inr c) =
+  elim (dec n.leaf) [
+    | inl lf ↦ elim (dec (eqb n.span 0)) [
+        | inl sp ↦ oclose-some (step tokens n a) (step tokens n b)
+            (record a { pending = a.pending && not (same n.orig a.kind) }) (record b { pending = b.pending && not (same n.orig b.kind) })
+            (grind (lf, sp, c.1)) (grind (lf, sp, c.0, c.1))
+            (inr (grind (c.0), grind (c.1), grind (c.2)))
+        | inr sp ↦ oclose-eq (step tokens n a) (step tokens n b) (grind (c.0, c.1, c.2, lf, sp))
+      ]
+    | inr nl ↦ oclose-some (step tokens n a) (step tokens n b) a b (grind (nl)) (grind (nl)) (inr c)
+  ]
+
+pub walk-close : (tokens : List Token) (ns : List Node) (x y : Option Align) → oclose x y
+    → oclose (align_go tokens ns x) (align_go tokens ns y)
+walk-close tokens ns none none c = grind
+walk-close tokens [] (some a) (some b) c = c
+walk-close tokens (n ∷ ns) (some a) (some b) c = walk-close tokens ns (step tokens n a) (step tokens n b) (step-close tokens n a b c)
+walk-close tokens ns none (some b) c = absurd c
+walk-close tokens ns (some a) none c = absurd c
+
+pub close-settled : (a b : Align) (k : ℕ) → close a b → settled k a → settled k b
+close-settled a b k (inl e) st = grind (e, st.0, st.1, st.2)
+close-settled a b k (inr c) st = (grind (c.0, st.0), grind (c.0, st.1), grind (c.0, st.2))
+
+-- ---- A steal: an empty leaf takes the first `n` bytes of the token's leaf after it
+
+-- The pair's walk, from a settled state, ends close to where it did before the steal: the same, or
+-- (every byte stolen) differing only in `seen`.
+pub pair-steal : (tokens : List Token) (a : Align) (j n : ℕ) (t : Token) (e b e' b' : Node) → settled j a
+    → get_elem? tokens j ≡ some t → 0 < t.length → e.leaf ≡ true → e.span ≡ 0 → b.leaf ≡ true → b.span ≡ t.length
+    → same b.orig t.kind ≡ true → n ≤ t.length
+    → e'.leaf ≡ true → e'.span ≡ n → e'.orig ≡ e.orig → b'.leaf ≡ true → b'.span ≡ t.length - n → b'.orig ≡ b.orig
+    → oclose (align_go tokens (e ∷ b ∷ []) (some a)) (align_go tokens (e' ∷ b' ∷ []) (some a))
+pair-steal tokens a j n t e b e' b' st tk pos el es bl bs bo le el' es' eo' bl' bs' bo' =
+  let R : Align = record { next = suc j; need = 0; kind = t.kind; seen = true; pending = false } in
+  let before : align_go tokens (e ∷ b ∷ []) (some a) ≡ some R =
+    elim (get_elem? tokens (suc j)) as (λ o. get_elem? tokens (suc j) ≡ o → align_go tokens (e ∷ b ∷ []) (some a) ≡ some R) [
+      | none ↦ λ u. grind (st.0, st.1, st.2, tk, pos, el, es, bl, bs, bo, u)
+      | some uu ↦ λ u. grind (st.0, st.1, st.2, tk, pos, el, es, bl, bs, bo, u)
+    ] refl in
+  let cases : (n ≡ 0) ⊎ ((0 < n) × (n < t.length)) ⊎ (n ≡ t.length) = omega (le) in
+  elim cases [
+    | inl z ↦
+        let after : align_go tokens (e' ∷ b' ∷ []) (some a) ≡ some R =
+          elim (get_elem? tokens (suc j)) as (λ o. get_elem? tokens (suc j) ≡ o → align_go tokens (e' ∷ b' ∷ []) (some a) ≡ some R) [
+            | none ↦ λ u. grind (st.0, st.1, st.2, tk, pos, el', es', bl', bs', bo', bo, z, u)
+            | some uu ↦ λ u. grind (st.0, st.1, st.2, tk, pos, el', es', bl', bs', bo', bo, z, u)
+          ] refl in
+        oclose-some _ _ R R before after (inl refl)
+    | inr (inl mid) ↦
+        let Q : Align = record { next = suc j; need = t.length - n; kind = t.kind; seen = same e'.orig t.kind; pending = false } in
+        let s1 : step tokens e' a ≡ some Q =
+          elim (get_elem? tokens (suc j)) as (λ o. get_elem? tokens (suc j) ≡ o → step tokens e' a ≡ some Q) [
+            | none ↦ λ u. grind (st.0, st.1, st.2, tk, el', es', mid.0, mid.1, u)
+            | some uu ↦ λ u. grind (st.0, st.1, st.2, tk, el', es', mid.0, mid.1, u)
+          ] refl in
+        let s2 : step tokens b' Q ≡ some R = grind (bl', bs', bo', bo, mid.0, mid.1) in
+        let after : align_go tokens (e' ∷ b' ∷ []) (some a) ≡ some R = grind (s1, s2) in
+        oclose-some _ _ R R before after (inl refl)
+    | inr (inr all) ↦
+        let R' : Align = record { next = suc j; need = 0; kind = t.kind; seen = same e.orig t.kind; pending = false } in
+        let after : align_go tokens (e' ∷ b' ∷ []) (some a) ≡ some R' =
+          elim (get_elem? tokens (suc j)) as (λ o. get_elem? tokens (suc j) ≡ o → align_go tokens (e' ∷ b' ∷ []) (some a) ≡ some R') [
+            | none ↦ λ u. grind (st.0, st.1, st.2, tk, pos, el', es', eo', bl', bs', bo', bo, all, u)
+            | some uu ↦ λ u. grind (st.0, st.1, st.2, tk, pos, el', es', eo', bl', bs', bo', bo, all, u)
+          ] refl in
+        oclose-some _ _ R R' before after (inr (refl, refl, refl))
+  ]
+
+-- ---- The steal, on the whole list
+
+pub get-mid : (xs zs : List Node) (i : ℕ) → get_elem? (xs ++ zs) (length xs + i) ≡ get_elem? zs i
+get-mid [] zs i = grind
+get-mid (x ∷ xs) zs i = grind (get-mid xs zs i)
+
+pub set-pair : (xs ys : List Node) (e b e' b' : Node)
+    → set (set (xs ++ (e ∷ b ∷ ys)) (length xs) e') (length xs + 1) b' ≡ xs ++ (e' ∷ b' ∷ ys)
+set-pair [] ys e b e' b' = refl
+set-pair (x ∷ xs) ys e b e' b' = grind (set-pair xs ys e b e' b')
+
+pub oclose-inv : (a : Align) (y : Option Align) → oclose (some a) y → (b : Align) × (y ≡ some b) × close a b
+oclose-inv a none c = absurd c
+oclose-inv a (some b) c = (b, refl, c)
+
+-- A list around two consecutive elements.
+pub split-pair : (L : List Node) (i : ℕ) (e b : Node) → get_elem? L i ≡ some e → get_elem? L (suc i) ≡ some b
+    → (L ≡ take i L ++ (e ∷ b ∷ drop (suc (suc i)) L)) × (length (take i L) ≡ i)
+split-pair [] i e b g0 g1 = absurd (grind (g0))
+split-pair (x ∷ []) zero e b g0 g1 = absurd (grind (g1))
+split-pair (x ∷ y ∷ ys) zero e b g0 g1 = (grind (g0, g1), refl)
+split-pair (x ∷ xs) (suc i) e b g0 g1 = let r = split-pair xs i e b (grind (g0)) (grind (g1)) in (grind (r.0), grind (r.1))
+
+pub oclose-transport : (x x' y y' : Option Align) → x ≡ x' → y ≡ y' → oclose x' y' → oclose x y
+oclose-transport x x' y y' ex ey c = subst (λ z. oclose z y) (sym ex) (subst (λ z. oclose x' z) (sym ey) c)
+
+-- A steal at place `q` of any list, where a run starts: its walk ends close to the list's.
+pub walk-steal : (tokens : List Token) (L : List Node) (q j n : ℕ) (t : Token) (a : Align) (e b e' b' : Node)
+    → 1 ≤ q → get_elem? L (q - 1) ≡ some e → get_elem? L q ≡ some b
+    → align_go tokens (take (q - 1) L) (some begin) ≡ some a → settled j a → get_elem? tokens j ≡ some t → 0 < t.length
+    → e.leaf ≡ true → e.span ≡ 0 → b.leaf ≡ true → b.span ≡ t.length → same b.orig t.kind ≡ true → n ≤ t.length
+    → e'.leaf ≡ true → e'.span ≡ n → e'.orig ≡ e.orig → b'.leaf ≡ true → b'.span ≡ t.length - n → b'.orig ≡ b.orig
+    → oclose (align_go tokens L (some begin)) (align_go tokens (set (set L (q - 1) e') q b') (some begin))
+walk-steal tokens L q j n t a e b e' b' q1 g0 g1 w st tk tp el es bl bs bo le el' es' eo' bl' bs' bo' =
+  let i = q - 1 in
+  let qi : q ≡ suc i = omega (q1) in
+  let sp = split-pair L i e b g0 (grind (g1, qi)) in
+  let xs = take i L in
+  let ys = drop (suc (suc i)) L in
+  let pc = pair-steal tokens a j n t e b e' b' st tk tp el es bl bs bo le el' es' eo' bl' bs' bo' in
+  let wc = walk-close tokens ys _ _ pc in
+  let lhs : align_go tokens L (some begin) ≡ align_go tokens ys (align_go tokens (e ∷ b ∷ []) (some a)) =
+    grind (sp.0, w, align_go-app tokens xs (e ∷ b ∷ ys) (some begin), align_go-app tokens (e ∷ b ∷ []) ys (some a)) in
+  let rhs : align_go tokens (set (set L (q - 1) e') q b') (some begin) ≡ align_go tokens ys (align_go tokens (e' ∷ b' ∷ []) (some a)) =
+    grind (sp.0, sp.1, qi, w, set-pair xs ys e b e' b', align_go-app tokens xs (e' ∷ b' ∷ ys) (some begin), align_go-app tokens (e' ∷ b' ∷ []) ys (some a)) in
+  oclose-transport _ _ _ _ lhs rhs wc
+
+-- A steal at a place where a run starts keeps the leaves following the tokens.
+pub follows-steal : (tokens : List Token) (out new : List Node) (k p n : ℕ) (m0 m1 e' b' : Node)
+    → (positive tokens → run_start tokens out p)
+    → get_elem? out (p - 1) ≡ some m0 → get_elem? out p ≡ some m1 → n ≤ m1.span
+    → e'.leaf ≡ m0.leaf → e'.span ≡ n → e'.orig ≡ m0.orig → b'.leaf ≡ m1.leaf → b'.span ≡ m1.span - n → b'.orig ≡ m1.orig
+    → new ≡ set (set out (p - 1) e') p b' → follows tokens out k → follows tokens new k
+unfolding follows aligns_to run_start
+follows-steal tokens out new k p n m0 m1 e' b' rs g0 g1 le el' es' eo' bl' bs' bo' enew f = λ pos.
+  let r = rs pos in
+  let me : m0 ≡ r.0 = grind (g0, r.6) in
+  let mb : m1 ≡ r.1 = grind (g1, r.7) in
+  let wc = walk-steal tokens out p r.2 n r.3 r.4 r.0 r.1 e' b' r.5 r.6 r.7 r.8 r.9 r.10 r.11 r.12 r.13 r.14 r.15 r.16
+    (grind (le, mb, r.15)) (grind (el', me, r.12)) es' (grind (eo', me)) (grind (bl', mb, r.14)) (grind (bs', mb, r.15)) (grind (bo', mb)) in
+  let al = f pos in
+  let inv = oclose-inv al.0 _ (subst (λ z. oclose z (align_go tokens (set (set out (p - 1) e') p b') (some begin))) al.1 wc) in
+  (inv.0, grind (enew, inv.1), close-settled al.0 inv.0 k inv.2 al.2)
+
+-- An indentation's run start survives a steal at a lower one (`dedent` steals in increasing order).
+pub start-steal : (tokens : List Token) (out new : List Node) (p q n : ℕ) (m0 m1 e' b' : Node)
+    → run_start tokens out p → run_start tokens out q → q < p
+    → get_elem? out (q - 1) ≡ some m0 → get_elem? out q ≡ some m1 → n ≤ m1.span
+    → e'.leaf ≡ m0.leaf → e'.span ≡ n → e'.orig ≡ m0.orig → b'.leaf ≡ m1.leaf → b'.span ≡ m1.span - n → b'.orig ≡ m1.orig
+    → new ≡ set (set out (q - 1) e') q b' → run_start tokens new p
+unfolding run_start
+start-steal tokens out new p q n m0 m1 e' b' rp rq lt g0 g1 le el' es' eo' bl' bs' bo' enew =
+  let me : m0 ≡ rq.0 = grind (g0, rq.6) in
+  let mb : m1 ≡ rq.1 = grind (g1, rq.7) in
+  let gap : (p ≡ q + 1) ⊎ (q + 1 < p) = omega (lt) in
+  let far : q + 1 < p = elim gap [
+      | inl e1 ↦ absurd (grind (e1, rp.6, rq.7, rp.13, rq.15, rq.11))
+      | inr f1 ↦ f1
+    ] in
+  let L = take (p - 1) out in
+  let gL0 : get_elem? L (q - 1) ≡ some rq.0 = grind (rq.6, at_take out (p - 1) (q - 1) (omega (far, rq.5))) in
+  let gL1 : get_elem? L q ≡ some rq.1 = grind (rq.7, at_take out (p - 1) q (omega (far))) in
+  let wL : align_go tokens (take (q - 1) L) (some begin) ≡ some rq.4 = grind (rq.8, take-take (q - 1) (p - 1) out, far) in
+  let wc = walk-steal tokens L q rq.2 n rq.3 rq.4 rq.0 rq.1 e' b' rq.5 gL0 gL1 wL rq.9 rq.10 rq.11 rq.12 rq.13 rq.14 rq.15 rq.16
+    (grind (le, mb, rq.15)) (grind (el', me, rq.12)) es' (grind (eo', me)) (grind (bl', mb, rq.14)) (grind (bs', mb, rq.15)) (grind (bo', mb)) in
+  let inv = oclose-inv rp.4 _ (subst (λ z. oclose z (align_go tokens (set (set L (q - 1) e') q b') (some begin))) rp.8 wc) in
+  let tnew : take (p - 1) new ≡ set (set L (q - 1) e') q b' = grind (enew, take-set (p - 1) (set out (q - 1) e') q b', take-set (p - 1) out (q - 1) e') in
+  (rp.0, rp.1, rp.2, rp.3, inv.0, rp.5,
+   grind (enew, rp.6, far, at_set_other (set out (q - 1) e') q (p - 1) b' (λ x. omega (x, far)), at_set_other out (q - 1) (p - 1) e' (λ x. omega (x, far))),
+   grind (enew, rp.7, far, at_set_other (set out (q - 1) e') q p b' (λ x. omega (x, far)), at_set_other out (q - 1) p e' (λ x. omega (x, far))),
+   grind (tnew, inv.1), close-settled rp.4 inv.0 rp.2 inv.2 rp.9,
+   rp.10, rp.11, rp.12, rp.13, rp.14, rp.15, rp.16)
+
+-- ---- The spec's `steal` and `dedent`
+
+-- What a steal does to the nodes, where it steals: the two nodes changed in place.
+pub steal-out : (at n : ℕ) (S : Stream) (m0 m1 : Node) → stealable at n S ≡ true
+    → get_elem? S.out (at - 1) ≡ some m0 → get_elem? S.out at ≡ some m1
+    → (1 ≤ at) × ((steal at n S).out ≡ set (set S.out (at - 1) (record m0 { span = n; head = HeadToken Whitespace; flags = trivia_flag }))
+        at (record m1 { span = m1.span - n; head = cond (eqb m1.span n) Tombstone m1.head }))
+steal-out at n S m0 m1 ys g0 g1 =
+  let a1 : 1 ≤ at = grind (ys) in
+  let ne : (at - 1 ≡ at) → ⊥ = λ x. omega (x, a1) in
+  (a1, grind (ys, g0, g1, a1, modify-set (λ m. record m { span = n; head = HeadToken Whitespace; flags = trivia_flag }) S.out (at - 1) {n = m0} g0,
+     modify-set (λ m. record m { span = m.span - n; head = cond (eqb m1.span n) Tombstone m.head }) (set S.out (at - 1) (record m0 { span = n; head = HeadToken Whitespace; flags = trivia_flag })) at {n = m1}
+       (grind (g1, at_set_other S.out (at - 1) at (record m0 { span = n; head = HeadToken Whitespace; flags = trivia_flag }) (λ x. ne (sym x))))))
+
+-- The spec's steal keeps the leaves following the tokens, where a run starts.
+pub steal-follows : (tokens : List Token) (S : Stream) (k at n : ℕ) → (positive tokens → run_start tokens S.out at)
+    → follows tokens S.out k → follows tokens (steal at n S).out k
+steal-follows tokens S k at n rs f =
+  elim (dec (stealable at n S)) [
+    | inr ns ↦ follows-same tokens S.out (steal at n S).out k k (grind (ns)) refl f
+    | inl ys ↦
+        elim (get_elem? S.out (at - 1)) as (λ o. get_elem? S.out (at - 1) ≡ o → follows tokens (steal at n S).out k) [
+          | none ↦ λ g0. absurd (grind (ys, g0))
+          | some m0 ↦ λ g0. elim (get_elem? S.out at) as (λ o. get_elem? S.out at ≡ o → follows tokens (steal at n S).out k) [
+              | none ↦ λ g1. absurd (grind (ys, g0, g1))
+              | some m1 ↦ λ g1.
+                  let so = steal-out at n S m0 m1 ys g0 g1 in
+                  follows-steal tokens S.out (steal at n S).out k at n m0 m1 _ _ rs g0 g1 (grind (ys, g0, g1)) refl refl refl refl refl refl so.1 f
+            ] refl
+        ] refl
+  ]
+
+-- The spec's steal keeps the run starts above it.
+pub steal-start : (tokens : List Token) (S : Stream) (p at n : ℕ) → run_start tokens S.out p → run_start tokens S.out at → at < p
+    → run_start tokens (steal at n S).out p
+steal-start tokens S p at n rp ra lt =
+  elim (dec (stealable at n S)) [
+    | inr ns ↦ subst (λ o. run_start tokens o p) (grind (ns)) rp
+    | inl ys ↦
+        elim (get_elem? S.out (at - 1)) as (λ o. get_elem? S.out (at - 1) ≡ o → run_start tokens (steal at n S).out p) [
+          | none ↦ λ g0. absurd (grind (ys, g0))
+          | some m0 ↦ λ g0. elim (get_elem? S.out at) as (λ o. get_elem? S.out at ≡ o → run_start tokens (steal at n S).out p) [
+              | none ↦ λ g1. absurd (grind (ys, g0, g1))
+              | some m1 ↦ λ g1.
+                  let so = steal-out at n S m0 m1 ys g0 g1 in
+                  start-steal tokens S.out (steal at n S).out p at n m0 m1 _ _ rp ra lt g0 g1 (grind (ys, g0, g1)) refl refl refl refl refl refl so.1
+            ] refl
+        ] refl
+  ]
+
+-- So it keeps every indentation's run start above it.
+pub steal-indents : (tokens : List Token) (S : Stream) (at n : ℕ) (ps : List ℕ) → (positive tokens → run_start tokens S.out at)
+    → all_above at ps ≡ true → indents_align tokens S.out ps → indents_align tokens (steal at n S).out ps
+unfolding indents_align
+steal-indents tokens S at n [] ra ab ia = tt
+steal-indents tokens S at n (p ∷ ps) ra ab ia =
+  ((λ pos. steal-start tokens S p at n (ia.0 pos) (ra pos) (grind (ab))), steal-indents tokens S at n ps ra (grind (ab)) ia.1)
+
+-- ---- `indents_align`, taken apart and started
+
+pub indents-nil : (tokens : List Token) (out : List Node) → indents_align tokens out []
+unfolding indents_align
+indents-nil tokens out = tt
+
+pub indents-head : (tokens : List Token) (out : List Node) (p : ℕ) (ps : List ℕ) → indents_align tokens out (p ∷ ps)
+    → positive tokens → run_start tokens out p
+unfolding indents_align
+indents-head tokens out p ps ia = ia.0
+
+pub indents-tail : (tokens : List Token) (out : List Node) (p : ℕ) (ps : List ℕ) → indents_align tokens out (p ∷ ps)
+    → indents_align tokens out ps
+unfolding indents_align
+indents-tail tokens out p ps ia = ia.1
+
+-- ---- Run starts survive anything that keeps the frame below them (an interpolation's parse)
+
+-- Two lists of one length, alike in what each step reads, walk alike.
+pub align_go-like : (tokens : List Token) (xs ys : List Node) (o : Option Align) → length xs ≡ length ys
+    → ((i : ℕ) → i < length xs → (Node.leaf (get_or ys i blank) ≡ Node.leaf (get_or xs i blank))
+        × (Node.span (get_or ys i blank) ≡ Node.span (get_or xs i blank)) × (Node.orig (get_or ys i blank) ≡ Node.orig (get_or xs i blank)))
+    → align_go tokens ys o ≡ align_go tokens xs o
+align_go-like tokens [] [] o ln f = refl
+align_go-like tokens [] (y ∷ ys) o ln f = absurd (grind (ln))
+align_go-like tokens (x ∷ xs) [] o ln f = absurd (grind (ln))
+align_go-like tokens (x ∷ xs) (y ∷ ys) none ln f = refl
+align_go-like tokens (x ∷ xs) (y ∷ ys) (some a) ln f =
+  let h = f 0 (grind) in
+  let sf : step tokens y a ≡ step tokens x a = step-fields tokens x y a h.0 h.1 h.2 in
+  let rest = align_go-like tokens xs ys (step tokens x a) (grind (ln)) (λ i il. let r = f (suc i) (grind (il)) in (r.0, r.1, r.2)) in
+  grind (sf, rest)
+
+pub start-frame : (tokens : List Token) (out out' : List Node) (p b : ℕ) → run_start tokens out p → frame b out out'
+    → suc p ≤ b → length out ≤ length out' → run_start tokens out' p
+unfolding run_start
+start-frame tokens out out' p b r fr pb ln =
+  let pl : p < length out = grind (r.7, at_bound out p {x = r.1} r.7) in
+  let ge : get_or out (p - 1) blank ≡ r.0 = grind (r.6, get_elem?-eq-get_or out blank {n = p - 1} (omega (pl, r.5))) in
+  let gb : get_or out p blank ≡ r.1 = grind (r.7, get_elem?-eq-get_or out blank {n = p} pl) in
+  let fe = fr (p - 1) (omega (pb, r.5)) (omega (pl, r.5)) in
+  let fb = fr p (omega (pb)) pl in
+  let e' = get_or out' (p - 1) blank in
+  let b' = get_or out' p blank in
+  let walk : align_go tokens (take (p - 1) out') (some begin) ≡ some r.4 =
+    align_go-like tokens (take (p - 1) out) (take (p - 1) out') (some begin)
+      (grind (length-take_of_le (p - 1) out (omega (pl)), length-take_of_le (p - 1) out' (omega (pl, ln))))
+      (λ i il. let ilp : i < p - 1 = grind (il, length-take_of_le (p - 1) out (omega (pl))) in
+         let fi = fr i (omega (ilp, pb, r.5)) (omega (ilp, pl, r.5)) in
+         (grind (fi.0, get_or-take (p - 1) out i blank ilp, get_or-take (p - 1) out' i blank ilp),
+          grind (fi.1, get_or-take (p - 1) out i blank ilp, get_or-take (p - 1) out' i blank ilp),
+          grind (fi.2, get_or-take (p - 1) out i blank ilp, get_or-take (p - 1) out' i blank ilp)))
+    ∙ r.8 in
+  (e', b', r.2, r.3, r.4, r.5,
+   get_elem?-eq-get_or out' blank {n = p - 1} (omega (pl, ln, r.5)), get_elem?-eq-get_or out' blank {n = p} (omega (pl, ln)),
+   walk, r.9, r.10, r.11, grind (fe.0, ge, r.12), grind (fe.1, ge, r.13), grind (fb.0, gb, r.14), grind (fb.1, gb, r.15),
+   grind (fb.2, gb, r.16))
+
+-- A string's indentations keep their run starts through a parse that keeps the nodes before it.
+pub indents-align-keeps : (tokens : List Token) (floor : ℕ) (out out' : List Node) (ps : List ℕ) → keeps (length out) out out'
+    → indents_ok floor out ps → indents_align tokens out ps → indents_align tokens out' ps
+unfolding indents_align
+indents-align-keeps tokens floor out out' [] k ok ia = tt
+indents-align-keeps tokens floor out out' (q ∷ qs) k ok ia =
+  ((λ pos. start-frame tokens out out' q (length out) (ia.0 pos) k.2 ok.1 k.0), indents-align-keeps tokens floor out out' qs k ok.4 ia.1)
+
+-- ---- A new indentation (`chunk_step`): a tombstone, then the next token's own leaf
+
+-- Reading up to a token, `bump_go` first appends that token's leaf.
+pub bump_go-first : (nl : Bool) (flags : ℕ) (remap : Option Kind) (t : Token) (rest : List Token) (s : Stream)
+    → (n : Node) × (L : List Node) × (s' : Stream) × (Stream.out (bump_go true nl flags remap (t ∷ rest) s) ≡ Stream.out s ++ (n ∷ L))
+      × (Node.leaf n ≡ true) × (Node.span n ≡ Token.length t) × (Node.orig n ≡ Token.kind t)
+bump_go-first nl flags remap t rest s =
+  let n = leaf (HeadToken (cond (is_whitespace (Token.kind t)) (Token.kind t) (remap_or remap (Token.kind t))))
+    (cond (is_whitespace (Token.kind t)) (with_flag flags trivia_flag) flags) (Token.length t) (Token.kind t) in
+  elim (dec (skipped nl (Token.kind t))) [
+    | inl sk ↦
+        let r = bump_go-leaves true nl flags remap rest (take_token flags remap t s) in
+        (n, r.0, s, grind (sk, r.1, append_assoc (Stream.out s) (n ∷ []) r.0), refl, refl, refl)
+    | inr ns ↦ (n, [], s, grind (ns), refl, refl, refl)
+  ]
+
+pub drop-head : (k : ℕ) (l : List Token) (t : Token) (r : List Token) → drop k l ≡ t ∷ r → get_elem? l k ≡ some t
+drop-head k [] t r e = absurd (grind (e))
+drop-head zero (x ∷ l) t r e = grind (e)
+drop-head (suc k) (x ∷ l) t r e = grind (drop-head k l t r (grind (e)))
+
+pub indents-snoc-align : (tokens : List Token) (out : List Node) (ps : List ℕ) (p : ℕ) → indents_align tokens out ps
+    → (positive tokens → run_start tokens out p) → indents_align tokens out (ps ++ (p ∷ []))
+unfolding indents_align
+indents-snoc-align tokens out [] p ia rs = (rs, tt)
+indents-snoc-align tokens out (q ∷ qs) p ia rs = (ia.0, indents-snoc-align tokens out qs p ia.1 rs)
+
+-- `chunk_step`'s indentation: the tombstone `x` at place `p`, then the next token's own leaf, is a run
+-- start; the indentations before stay right.
+pub chunk-align : (tokens : List Token) (floor k : ℕ) (out0 : List Node) (x : Node) (s1 : Stream) (flags : ℕ) (nl : Bool) (ps : List ℕ)
+    (t : Token) (rr : List Token)
+    → indents_ok floor out0 ps → indents_align tokens out0 ps → follows tokens out0 k
+    → Stream.rest s1 ≡ t ∷ rr → drop k tokens ≡ t ∷ rr
+    → Node.leaf x ≡ true → Node.span x ≡ 0 → Stream.out s1 ≡ out0 ++ (x ∷ [])
+    → keeps (length out0) out0 (Stream.out (bump_until true nl flags none s1))
+    → indents_align tokens (Stream.out (bump_until true nl flags none s1)) (ps ++ (length (Stream.out s1) ∷ []))
+unfolding follows aligns_to run_start positive
+chunk-align tokens floor k out0 x s1 flags nl ps t rr ok ia f er ed lx sx e1 ks =
+  let out2 = Stream.out (bump_until true nl flags none s1) in
+  let bf = bump_go-first nl flags none t rr s1 in
+  let e2 : out2 ≡ (out0 ++ (x ∷ [])) ++ (bf.0 ∷ bf.1) = ap (λ q. Stream.out (bump_go true nl flags none q s1)) er ∙ bf.3 ∙ ap (λ o. o ++ (bf.0 ∷ bf.1)) e1 in
+  let e3 : out2 ≡ out0 ++ (x ∷ bf.0 ∷ bf.1) = e2 ∙ append_assoc out0 (x ∷ []) (bf.0 ∷ bf.1) in
+  let p = length (Stream.out s1) in
+  let pl : p ≡ length out0 + 1 = grind (ap length e1, length-append out0 (x ∷ [])) in
+  let tk : get_elem? tokens k ≡ some t = drop-head k tokens t rr ed in
+  let old = indents-align-keeps tokens floor out0 out2 ps ks ok ia in
+  indents-snoc-align tokens out2 ps p old (λ pos.
+    let al = f pos in
+    (x, bf.0, k, t, al.0, grind (pl),
+     grind (e3, pl, get-mid out0 (x ∷ bf.0 ∷ bf.1) 0),
+     grind (e3, pl, get-mid out0 (x ∷ bf.0 ∷ bf.1) 1),
+     grind (e3, pl, al.1, take-append_of_le (length out0) out0 (x ∷ bf.0 ∷ bf.1) (omega), take-length out0),
+     al.2, tk, pos k t tk, lx, sx, bf.4, bf.5, grind (bf.6, same-refl (Token.kind t))))
+
+-- ---- The walk never reads past the tokens, so a parse that read them all is the spec's `aligned`
+
+pub step-le : (tokens : List Token) (n : Node) (a b : Align) → step tokens n a ≡ some b → a.next ≤ length tokens → b.next ≤ length tokens
+step-le tokens n a b e le =
+  elim (get_elem? tokens a.next) as (λ o. get_elem? tokens a.next ≡ o → b.next ≤ length tokens) [
+    | none ↦ λ g0. grind (e, le, g0)
+    | some t ↦ λ g0. elim (get_elem? tokens (suc a.next)) as (λ o. get_elem? tokens (suc a.next) ≡ o → b.next ≤ length tokens) [
+        | none ↦ λ g1. grind (e, le, g0, g1, at_bound tokens a.next {x = t} g0)
+        | some u ↦ λ g1. grind (e, le, g0, g1, at_bound tokens a.next {x = t} g0, at_bound tokens (suc a.next) {x = u} g1)
+      ] refl
+  ] refl
+
+pub walk-le : (tokens : List Token) (ns : List Node) (a b : Align) → align_go tokens ns (some a) ≡ some b
+    → a.next ≤ length tokens → b.next ≤ length tokens
+walk-le tokens [] a b e le = grind (e, le)
+walk-le tokens (n ∷ ns) a b e le =
+  elim (step tokens n a) as (λ o. step tokens n a ≡ o → b.next ≤ length tokens) [
+    | none ↦ λ s1. absurd (grind (e, s1, align_go-none tokens ns))
+    | some a1 ↦ λ s1. walk-le tokens ns a1 b (grind (e, s1)) (step-le tokens n a a1 s1 le)
+  ] refl
+
+-- Every token read: the leaves are the spec's `aligned`.
+pub follows-done : (tokens : List Token) (out : List Node) (k : ℕ) → follows tokens out k → length tokens ≤ k
+    → positive tokens → aligned out tokens ≡ true
+unfolding follows aligns_to
+follows-done tokens out k f le pos =
+  let al = f pos in
+  let kl : k ≤ length tokens = grind (al.2.0, walk-le tokens out begin al.0 al.1 (grind)) in
+  aligns-aligned tokens out (al.0, al.1, (grind (al.2.0, kl, le), al.2.1, al.2.2))

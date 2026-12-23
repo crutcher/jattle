@@ -43,6 +43,18 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A fact every function must carry: an opaque conjunct of `fits`, kept by an implication on the
+  primitives.** syntax's `follows` (the leaves follow the tokens, #634) as a transparent conjunct left 133
+  goals; as an `unfoldable` atom, with `ensures follows { follows old → follows new }` on the 24
+  primitives that state `same_input`, the tactic carried it through ~400 functions untouched.
+- **A relation composed along `keeps` must be pointwise equalities, not a `Σ` or an opaque atom.** The
+  frame added to `keeps` (nodes below the bound keep leaf, span, kind) failed in 100 functions as `(i) →
+  … → (n' : Node) × …` and as an opaque atom; written with `get_or` as three equalities per index, the
+  tactic composed it everywhere, as it does the good-marks conjunct.
+- **`NAME.dev -- --only PREFIX` doesn't check the crate's lemma modules.** A planted false lemma passed
+  an `--only` run; check `lemmas/` with a full `.dev` run.
+- **A new `prove!` renumbers the later ones.** Adding one before `parse_all`'s two turned their facts
+  `known.prove`/`prove-2` into `prove-2`/`prove-3`, breaking an answer that cited them (#914).
 - **A `pattern abbrev` names a pattern, a tuple's too, but a tuple's heads no `elim` case.** lower's run
   `Step` is facts' `Step Ended Value × Process`, with `go_on w q = (done w, q)` and `stop x q` as pattern
   abbrevs: clauses match `(go_on w q)`, but an `elim` over a `Step` matches its `.0` (`done w`, `halt x`)
