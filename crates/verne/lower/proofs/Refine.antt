@@ -815,15 +815,23 @@ vcall go c md fname args b = let vr = lw.values go c args b in lw.emit (l_call (
 -- A call of `md.fname` on the arguments' values, whose last step `reval` runs as `K` (#804): its code does
 -- what `K` of `values_r` does, given that the call statement simulates `K` on values (`step`) and that `K`
 -- passes on how the arguments stopped.
-pub vcall-by : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (md : Module) (fname : List ℕ) (args : List Res)
+-- A call of `md.fname` on the arguments' values whose result is the operand `R ops t` of the values'
+-- operands and the call's temporary (#826): the setter's is its third value's.
+abbrev pub vcall_res : (lw.Ctx → Res → lw.Build → LOperand × lw.Build) → lw.Ctx → Module → List ℕ
+    → (List LOperand → ℕ → LOperand) → List Res → lw.Build → LOperand × lw.Build
+vcall_res go c md fname R args b = let vr = lw.values go c args b in
+  (R vr.0 (lw.Build.temps vr.1), (lw.emit (l_call (l_global md fname ∷ vr.0)) vr.1).1)
+
+pub vcall-res-by : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (md : Module) (fname : List ℕ) (args : List Res)
+    (R : List LOperand → ℕ → LOperand)
     (K : rv.Vals × rv.RState → rv.Flow × rv.RState) → ((x : rv.Flow) (s : rv.RState) → K (rv.stopped x, s) ≡ (x, s))
     → ((lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value) (m : Machine) (s : rv.RState)
         → Linear.items lin ≡ xs ++ (item t (l_call (l_global md fname ∷ ops)) ∷ ys) → ordered lin ≡ true
         → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (Machine.frame m))
-        → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (K (rv.got vs, s)).0 (K (rv.got vs, s)).1)
+        → Sim lin lp (count xs + 1) (count xs + 2) (R ops t) m (K (rv.got vs, s)).0 (K (rv.got vs, s)).1)
     → Each (NodeSim n f c rc) args
-    → Simulates c rc (vcall (lw.cmp n) c md fname args) (λ s. K (rv.values_r (rv.reval f) rc args s))
-vcall-by n f c rc md fname args K kst step each b =
+    → Simulates c rc (vcall_res (lw.cmp n) c md fname R args) (λ s. K (rv.values_r (rv.reval f) rc args s))
+vcall-res-by n f c rc md fname args R K kst step each b =
   let vr = lw.values (lw.cmp n) c args b in
   let callst = l_call (l_global md fname ∷ vr.0) in
   let em = lw.emit callst vr.1 in
@@ -842,24 +850,70 @@ vcall-by n f c rc md fname args K kst step each b =
     let j2 : count (lw.Build.items em.1) + 1 ≡ count xs + 2 = grind (items-em, count-append xs (item t callst ∷ [])) in
     let v1 = vsim.1 (item t callst ∷ post) lin m s shape h same room1 (room-at c vr.1 em.1 m m s s rm (λ lt. grind) refl refl)
       (in-range-at vr.1 em.1 lin lab (λ lt. grind)) tg in
-    let core : Sim lin lp J (count xs + 2) (l_temp t) m (K VV).0 (K VV).1 =
+    let core : Sim lin lp J (count xs + 2) (R vr.0 t) m (K VV).0 (K VV).1 =
       elim VV.0 as (λ vv. VV.0 ≡ vv → VSim lin lp J (count xs + 1) vr.0 m vv VV.1
-          → Sim lin lp J (count xs + 2) (l_temp t) m (K (vv, VV.1)).0 (K (vv, VV.1)).1) [
+          → Sim lin lp J (count xs + 2) (R vr.0 t) m (K (vv, VV.1)).0 (K (vv, VV.1)).1) [
         | rv.got vs ↦ λ e w1.
             let room2 : count xs < length (Frame.values (Machine.frame w1.1)) = grind (room, items-em, count-append xs (item t callst ∷ []), w1.6) in
-            sim-then lin lp J (count xs + 1) (count xs + 2) (l_temp t) m w1.1 w1.0 _ _ le w1.2 w1.5 w1.6 w1.7
+            sim-then lin lp J (count xs + 1) (count xs + 2) (R vr.0 t) m w1.1 w1.0 _ _ le w1.2 w1.5 w1.6 w1.7
               (step lin lp xs post t vr.0 vs w1.1 VV.1 shape h w1.3 w1.4 room2)
         | rv.stopped fl ↦ λ e w1. elim fl as (λ g. fl ≡ g → VSim lin lp J (count xs + 1) vr.0 m (rv.stopped g) VV.1
-              → Sim lin lp J (count xs + 2) (l_temp t) m (K (rv.stopped g, VV.1)).0 (K (rv.stopped g, VV.1)).1) [
-            | rv.threw y ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst (rv.threw y) VV.1)) w2
+              → Sim lin lp J (count xs + 2) (R vr.0 t) m (K (rv.stopped g, VV.1)).0 (K (rv.stopped g, VV.1)).1) [
+            | rv.threw y ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (R vr.0 t) m z.0 z.1) (sym (kst (rv.threw y) VV.1)) w2
             | rv.value x ↦ λ eg w2. absurd (values-stops (rv.reval f) rc args s x (e ∙ ap rv.stopped eg))
-            | rv.broke ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst (rv.broke) VV.1)) w2
-            | rv.continued ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst (rv.continued) VV.1)) w2
-            | rv.returned x ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst (rv.returned x) VV.1)) w2
-            | rv.starved ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst rv.starved VV.1)) tt
+            | rv.broke ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (R vr.0 t) m z.0 z.1) (sym (kst (rv.broke) VV.1)) w2
+            | rv.continued ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (R vr.0 t) m z.0 z.1) (sym (kst (rv.continued) VV.1)) w2
+            | rv.returned x ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (R vr.0 t) m z.0 z.1) (sym (kst (rv.returned x) VV.1)) w2
+            | rv.starved ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (R vr.0 t) m z.0 z.1) (sym (kst rv.starved VV.1)) tt
           ] refl w1
       ] refl v1 in
     grind (core, j2))
+
+pub vcall-by : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (md : Module) (fname : List ℕ) (args : List Res)
+    (K : rv.Vals × rv.RState → rv.Flow × rv.RState) → ((x : rv.Flow) (s : rv.RState) → K (rv.stopped x, s) ≡ (x, s))
+    → ((lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value) (m : Machine) (s : rv.RState)
+        → Linear.items lin ≡ xs ++ (item t (l_call (l_global md fname ∷ ops)) ∷ ys) → ordered lin ≡ true
+        → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (Machine.frame m))
+        → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (K (rv.got vs, s)).0 (K (rv.got vs, s)).1)
+    → Each (NodeSim n f c rc) args
+    → Simulates c rc (vcall (lw.cmp n) c md fname args) (λ s. K (rv.values_r (rv.reval f) rc args s))
+vcall-by n f c rc md fname args K kst step each = vcall-res-by n f c rc md fname args (λ ops t. l_temp t) K kst step each
+
+-- The third operand reads the third value (#826): an operand of its own, or the literal `nothing`.
+pub third-stable : (lin : Linear) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
+    → AllStable lin ops vs i m → Stable lin (lw.third ops) i m (rv.third_v vs)
+third-stable lin [] [] i m st = λ m2 kept. refl
+third-stable lin (a ∷ []) (x ∷ []) i m st = λ m2 kept. refl
+third-stable lin (a ∷ b ∷ []) (x ∷ y ∷ []) i m st = λ m2 kept. refl
+third-stable lin (a ∷ b ∷ d ∷ ops) (x ∷ y ∷ z ∷ vs) i m st = st.1.1.0
+third-stable lin [] (x ∷ vs) i m st = absurd st
+third-stable lin (a ∷ ops) [] i m st = absurd st
+third-stable lin (a ∷ []) (x ∷ y ∷ vs) i m st = absurd st.1
+third-stable lin (a ∷ b ∷ ops) (x ∷ []) i m st = absurd st.1
+third-stable lin (a ∷ b ∷ []) (x ∷ y ∷ z ∷ vs) i m st = absurd st.1.1
+third-stable lin (a ∷ b ∷ d ∷ ops) (x ∷ y ∷ []) i m st = absurd st.1.1
+
+-- `Base.setproperty!`'s call (#826), walked: the call's flow and state, its value the third operand's,
+-- which stays as it was, since the call writes only its own temporary.
+pub set-step : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value)
+    (m : Machine) (s : rv.RState)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global base (bytes "setproperty!") ∷ ops)) ∷ ys) → ordered lin ≡ true
+    → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (Machine.frame m))
+    → Sim lin lp (count xs + 1) (count xs + 2) (lw.third ops) m (rv.set_vals (rv.got vs, s)).0 (rv.set_vals (rv.got vs, s)).1
+set-step lin lp xs ys t ops vs m s is h st agree room =
+  let IV = rv.invoke_r (bytes "setproperty!") vs s in
+  let cs = call-step lin lp base xs ys t (bytes "setproperty!") ops vs m s tt is h st agree room in
+  let ts = third-stable lin ops vs (count xs + 1 - 1) m st in
+  let le : count xs + 1 - 1 ≤ count xs + 2 - 1 = grind in
+  elim IV.0 as (λ fl. IV.0 ≡ fl → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m fl IV.1
+      → Sim lin lp (count xs + 1) (count xs + 2) (lw.third ops) m (rv.with_value (rv.third_v vs) (fl, IV.1)).0 (rv.with_value (rv.third_v vs) (fl, IV.1)).1) [
+    | rv.value w ↦ λ e sm. (sm.0, sm.1, sm.2, λ m2 kept. ts m2 (keeps-trans (count xs + 1 - 1) (count xs + 2 - 1) m sm.1 m2 le sm.5 kept), sm.4, sm.5, sm.6, sm.7)
+    | rv.threw y ↦ λ e sm. sm
+    | rv.broke ↦ λ e sm. sm
+    | rv.continued ↦ λ e sm. sm
+    | rv.returned w ↦ λ e sm. sm
+    | rv.starved ↦ λ e sm. sm
+  ] refl cs
 
 -- Its code does what `call_vals` of `values_r` does: each argument's flow, then the builtin's.
 pub vcall-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (md : Module) (fname : List ℕ) (args : List Res)
@@ -4760,7 +4814,7 @@ SuppNode P c h args =
   cond (same_head h Tuple) (cond (lw.has_assign args) (Unit {0}) (Each (P c) args)) (
   cond (same_head h Ref) (SuppRef P c args) (
   cond (same_head h Curly) (cond (lw.has_assign args) (Unit {0}) (Each (P c) args)) (
-  cond (same_head h (HeadToken Dot)) (cond (lw.has_assign args) (Unit {0}) (Each (P c) args)) (Unit {0}))))))))))))))
+  cond (same_head h (HeadToken Dot)) (Each (P c) args) (Unit {0}))))))))))))))
 
 abbrev pub Supp : ℕ → lw.Ctx → Res → Type 0
 Supp zero c r = Unit {0}
@@ -4918,17 +4972,22 @@ curly-any n c rc args il ih sup =
   ] refl
 
 -- `a.x` (#826): `Base.getproperty` of the values, a qualified call, by `vcall-sim`.
+-- `a.x` (#826): `Base.getproperty` of the values, by `vcall-sim`; `a.x = v`, `Base.setproperty!`'s with the third
+-- value's operand as its result, by `vcall-res-by` and `set-step`.
 pub dot-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n
-    → cond (lw.has_assign args) (Unit {0}) (Each (Supp n c) args)
+    → Each (Supp n c) args
     → Simulates c rc (lw.dot_node (lw.cmp n) c args) (rv.dot_r (rv.reval n) rc args)
 dot-any n c rc args il ih sup =
-  elim (lw.has_assign args) as (λ q. lw.has_assign args ≡ q → Simulates c rc (lw.dot_node (lw.cmp n) c args) (rv.dot_r (rv.reval n) rc args)) [
-    | true ↦ λ e. unsup-eq c rc (lw.dot_node (lw.cmp n) c args) (rv.dot_r (rv.reval n) rc args) (λ b. grind (e)) (λ s. grind (e))
-    | false ↦ λ e.
+  let each = each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup in
+  elim (eqb (length args) 3) as (λ q. eqb (length args) 3 ≡ q → Simulates c rc (lw.dot_node (lw.cmp n) c args) (rv.dot_r (rv.reval n) rc args)) [
+    | true ↦ λ e3.
+        sim-eq c rc (lw.dot_node (lw.cmp n) c args) (vcall_res (lw.cmp n) c base (bytes "setproperty!") (λ ops t. lw.third ops) args)
+          (rv.dot_r (rv.reval n) rc args) (λ s. rv.set_vals (rv.values_r (rv.reval n) rc args s)) (λ b. grind (e3)) (λ s. grind (e3))
+          (vcall-res-by n n c rc base (bytes "setproperty!") args (λ ops t. lw.third ops) rv.set_vals (λ x s. refl) set-step each)
+    | false ↦ λ e3.
         sim-eq c rc (lw.dot_node (lw.cmp n) c args) (vcall (lw.cmp n) c base (bytes "getproperty") args)
-          (rv.dot_r (rv.reval n) rc args) (λ s. rv.call_vals (bytes "getproperty") (rv.values_r (rv.reval n) rc args s)) (λ b. grind (e)) (λ s. grind (e))
-          (vcall-sim n n c rc base (bytes "getproperty") args tt
-            (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args (cond-false (lw.has_assign args) e sup)))
+          (rv.dot_r (rv.reval n) rc args) (λ s. rv.call_vals (bytes "getproperty") (rv.values_r (rv.reval n) rc args s)) (λ b. grind (e3)) (λ s. grind (e3))
+          (vcall-sim n n c rc base (bytes "getproperty") args tt each)
   ] refl
 
 pub tuple-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n
