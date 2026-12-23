@@ -551,7 +551,8 @@ def gen_def_program(c):
     """Function definitions (#656), for ast's conversion: `function f(args) body end`, the short form
     `f(args) = body` (whose body JuliaSyntax wraps in a block unless it is one), `function f end`, with
     arguments plain or annotated (`x::Int`), a return type, `return`, and calls; the bodies M4's
-    expressions or M5's statements."""
+    expressions or M5's statements. And type definitions (#740): `abstract type`, with and without a
+    supertype, and `struct` and `mutable struct`, with fields plain or typed, on one line or several."""
     fname = lambda: [b"f", b"g", b"+", b"h2"][c.draw(3)]
     arg = lambda: [b"x", b"y", b"x::Int", b"y::Any", b"z::T"][c.draw(4)]
     expr = lambda: m4_expr(c, c.draw(2))
@@ -572,8 +573,20 @@ def gen_def_program(c):
             return b"(" + expr() + b"; " + expr() + b")"
         return expr()
 
+    def typedef():
+        t = [b"S", b"P", b"Shape", b"Shape"][c.draw(3)]
+        sup = [b"", b" <: Any", b" <: Integer", b" <: S"][c.draw(3)]
+        if c.draw(1) == 0:
+            return b"abstract type " + t + sup + b" end"
+        word = [b"struct ", b"mutable struct "][c.draw(1)]
+        field = lambda: [b"a", b"b::Int", b"c::T", b"d::Any"][c.draw(3)]
+        fsep = [b"; ", b"\n"][c.draw(1)]
+        return word + t + sup + b"".join(fsep + field() for _ in range(c.draw(2))) + fsep + b"end"
+
     def stmt():
-        k = c.draw(4)
+        k = c.draw(5)
+        if k == 4:
+            return typedef()
         if k == 0:
             return b"function " + sig() + b"\n" + body() + b"\nend"
         if k == 1:

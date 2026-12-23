@@ -61,14 +61,16 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
   heads (`proofs/Heads.antt`), and five for spines (#348).
 - **Spans (#360):** a node's head carries the node's byte range, from the green tree: an inner node's
-  is `inner_span`, from the byte after its subtree back by its width. A head a rewrite makes (`to_eq`,
+  is `inner_span`, from the byte after its subtree back by its width. A `struct` (#740, `struct_expr`) is Julia's
+  `Expr(:struct, mutable, name, body)`: JuliaSyntax's mutable flag a literal first, with the node's span. A head a rewrite makes (`to_eq`,
   `retag`, `in_block`'s `block`, `op_eq`, `short_fn`'s `=` and `block`) keeps the span of the node it
   came from. A short-form definition `f(x) = body` (#656, `is_short_fn`: `function` with the short-form
   flag) is `=`, its body in a block unless it is one, as `node_to_expr` makes it. `lower`'s test
   `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
 - **The differential test:** [`tools/python/difftest.py`](../../tools/python/difftest.py) `ast` runs
   [`driver`](driver) on programs (`astprog`): a quarter function definitions (`defprog`, #656: long and
-  short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`), and the rest
+  short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`; and type
+  definitions, #740: `abstract type`, `struct` and `mutable struct`), and the rest
   `m5prog`: half M4's (`m4expr`: numbers with and without signs,
   names, `true`, `false`, `nothing`, arithmetic, comparisons and their chains, `!`, `&&`, `||`,
   parentheses, calls, assignment, statements), half M5's statements around them (`if`, `elseif`,
