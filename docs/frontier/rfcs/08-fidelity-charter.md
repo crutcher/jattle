@@ -272,7 +272,7 @@ in SPEC says which of these Verne claims. Three decisions are about to be taken 
   per function (`research/probes/fidelity/libm.jl`), the nightly differs from rc1 on 6,370 (`sin`), 6,372
   (`cos`) and 7,181 (`tan`), each by exactly 1 ulp, and on no other function. *Rechecked from
   `research/probes/fidelity/out/libm_rc1_vs_nightly.txt.gz`, and regenerated on both sides by the review:
-  the nightly at `~/.local/opt/julia-nightly-20261223` is the same build, and its diff is identical to
+  the 2026-12-23 nightly here is the same build, and its diff is identical to
   the kept one. The fidelity report's "8 of 200,000" is wrong, for the same reason as above.*
 - `show.jl` differs by about 145 changed lines between rc1 and the nightly, and about 100 files of
   `base/` differ (96 changed, 6 only in one). *Review; the report's 153 and 103 counted differently.*
@@ -856,7 +856,7 @@ what the RFC would become once adopted.
 
 ## Review: claims checked
 
-Against `7f00e9a` and Julia 1.14.0-rc1 (`~/.juliaup/bin/julia +1.14.0-rc1`, source at tag
+Against `7f00e9a` and Julia 1.14.0-rc1 (`julia +1.14.0-rc1`, through juliaup; source at tag
 `v1.14.0-rc1`), 2026-12-23, on the research machine. Nightly: 1.15.0-DEV.1397 (`14085d322fc`), the
 report's own build. Scripts and outputs: `docs/frontier/reviews/08/` (`out/` for each file named below).
 

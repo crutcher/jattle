@@ -3,9 +3,8 @@
 *Review experiment, 2026-12-23, not a decision. It shows what RFC 08's `docs/julia-versions.md` would
 hold, seeded from one drift run. Every row comes from `reviews/08/drift.sh` (all 434 conformance
 programs whose expectations `regenerate.sh` writes) or from `reviews/08/probes/`, run on the research
-machine (Ryzen 9 5950X). Builds: the reference `1.14.0-rc1` (juliaup); `1.12.6`
-(`~/.local/opt/julia-1.12.6`); the nightly `1.15.0-DEV.1397`, commit `14085d322fc`
-(`~/.local/opt/julia-nightly-20261223`, the same build the fidelity report used).*
+machine (Ryzen 9 5950X). Builds: the reference `1.14.0-rc1` (juliaup); `1.12.6`;
+the 2026-12-23 nightly, `1.15.0-DEV.1397`, commit `14085d322fc` (the same build the fidelity report used).*
 
 Columns, as RFC 08 proposes them: what differs, the old and new text, the upstream change where it is
 known, the Verne files it touches, and the class. Classes: **intended** (an upstream change Verne
