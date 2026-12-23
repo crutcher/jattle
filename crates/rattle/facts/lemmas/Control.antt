@@ -8,7 +8,7 @@ from std.Bool use Bool, cond, true, false
 from Prim.Native.Nat use ℕ, suc, zero
 from Rattle.facts.specs.Lemmas.Zoo use MonadCore, bind-cong
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind as st_bind, bind_step, Keeps, keeps-bind-step,
-    right-id as st-right-id, assoc as st-assoc
+    right-id as st-right-id, assoc as st-assoc, each, each_
 
 -- ---- The combinators
 
@@ -46,10 +46,24 @@ mapM c f (x ∷ xs) = MonadCore.bind c (f x) (λ b. MonadCore.bind c (mapM c f x
 abbrev pub forM : {M : Type 0 → Type 0} → MonadCore M → {A B : Type 0} → List A → (A → M B) → M (List B)
 forM c xs f = mapM c f xs
 
+-- The effects only, no list built (`mapM_`), and the others' `_` forms: their results dropped.
+abbrev pub mapM_ : {M : Type 0 → Type 0} → MonadCore M → {A B : Type 0} → (A → M B) → List A → M Unit
+mapM_ c f [] = MonadCore.pure c tt
+mapM_ c f (x ∷ xs) = MonadCore.bind c (f x) (λ b. mapM_ c f xs)
+
+abbrev pub forM_ : {M : Type 0 → Type 0} → MonadCore M → {A B : Type 0} → List A → (A → M B) → M Unit
+forM_ c xs f = mapM_ c f xs
+
+abbrev pub sequence_ : {M : Type 0 → Type 0} → MonadCore M → {A : Type 0} → List (M A) → M Unit
+sequence_ c ms = mapM_ c (λ m. m) ms
+
 -- A left fold whose step is an action: the accumulator threaded through, the first stop ending it.
 abbrev pub foldM : {M : Type 0 → Type 0} → MonadCore M → {A B : Type 0} → (B → A → M B) → B → List A → M B
 foldM c f z [] = MonadCore.pure c z
 foldM c f z (x ∷ xs) = MonadCore.bind c (f z x) (λ z1. foldM c f z1 xs)
+
+abbrev pub foldM_ : {M : Type 0 → Type 0} → MonadCore M → {A B : Type 0} → (B → A → M B) → B → List A → M Unit
+foldM_ c f z xs = void c (foldM c f z xs)
 
 -- Pairs from two lists, up to the shorter one's end.
 abbrev pub zipWithM : {M : Type 0 → Type 0} → MonadCore M → {A B C : Type 0} → (A → B → M C) → List A → List B → M (List C)
@@ -60,6 +74,12 @@ zipWithM c f (x ∷ xs) (y ∷ ys) = MonadCore.bind c (f x y) (λ r. MonadCore.b
 abbrev pub replicateM : {M : Type 0 → Type 0} → MonadCore M → {A : Type 0} → ℕ → M A → M (List A)
 replicateM c zero m = MonadCore.pure c []
 replicateM c (suc n) m = MonadCore.bind c m (λ a. MonadCore.bind c (replicateM c n m) (λ rest. MonadCore.pure c (a ∷ rest)))
+
+abbrev pub zipWithM_ : {M : Type 0 → Type 0} → MonadCore M → {A B C : Type 0} → (A → B → M C) → List A → List B → M Unit
+zipWithM_ c f xs ys = void c (zipWithM c f xs ys)
+
+abbrev pub replicateM_ : {M : Type 0 → Type 0} → MonadCore M → {A : Type 0} → ℕ → M A → M Unit
+replicateM_ c n m = void c (replicateM c n m)
 
 -- The elements whose test, an action, holds.
 abbrev pub filterM : {M : Type 0 → Type 0} → MonadCore M → {A : Type 0} → (A → M Bool) → List A → M (List A)
@@ -100,6 +120,16 @@ pub mapM-sequence : {M : Type 0 → Type 0} (c : MonadCore M) {A B : Type 0} (f 
     → mapM c f xs ≡ sequence c (map f xs)
 mapM-sequence c f [] = refl
 mapM-sequence c f (x ∷ xs) = ap (λ r. MonadCore.bind c (f x) (λ b. MonadCore.bind c r (λ bs. MonadCore.pure c (b ∷ bs)))) (mapM-sequence c f xs)
+
+-- `mapM_` is `mapM` with the results dropped.
+pub mapM_-mapM : {M : Type 0 → Type 0} (c : MonadCore M) {A B : Type 0} (f : A → M B) (xs : List A)
+    → mapM_ c f xs ≡ void c (mapM c f xs)
+mapM_-mapM c f [] = sym (MonadCore.left-id c [] (λ a. MonadCore.pure c tt))
+mapM_-mapM c f (x ∷ xs) =
+  bind-cong c (f x) _ _ (λ b. mapM_-mapM c f xs
+    ∙ bind-cong c (mapM c f xs) _ _ (λ bs. sym (MonadCore.left-id c (b ∷ bs) (λ a. MonadCore.pure c tt)))
+    ∙ sym (MonadCore.assoc c (mapM c f xs) (λ bs. MonadCore.pure c (b ∷ bs)) (λ a. MonadCore.pure c tt)))
+  ∙ sym (MonadCore.assoc c (f x) (λ b. MonadCore.bind c (mapM c f xs) (λ bs. MonadCore.pure c (b ∷ bs))) (λ a. MonadCore.pure c tt))
 
 -- A fold over two lists one after the other is the first fold, then the second from where it ended.
 pub foldM-append : {M : Type 0 → Type 0} (c : MonadCore M) {A B : Type 0} (f : B → A → M B) (z : B) (xs ys : List A)
@@ -173,3 +203,12 @@ keeps-when R rf b m hm = elim b as (λ q. Keeps R (cond q m (ret tt))) [
   | true ↦ hm
   | false ↦ λ s. rf s
 ]
+
+-- State's own `each` and `each_` (which specs compute with) are `mapM` and `mapM_` over `st-core`.
+pub each-is-mapM : {S E A B : Type 0} (f : A → St S E B) (xs : List A) → each f xs ≡ mapM st-core f xs
+each-is-mapM f [] = fun_ext (λ s. refl)
+each-is-mapM f (x ∷ xs) = fun_ext (λ s. ap (λ q. bind_step (f x s) (λ b. st_bind q (λ bs. ret (b ∷ bs)))) (each-is-mapM f xs))
+
+pub each_-is-mapM_ : {S E A B : Type 0} (f : A → St S E B) (xs : List A) → each_ f xs ≡ mapM_ st-core f xs
+each_-is-mapM_ f [] = fun_ext (λ s. refl)
+each_-is-mapM_ f (x ∷ xs) = fun_ext (λ s. ap (λ q. bind_step (f x s) (λ b. q)) (each_-is-mapM_ f xs))

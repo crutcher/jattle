@@ -25,6 +25,15 @@ statement does.
 
 ## Modules
 
+**Haskell's names here.** `return`/`pure`: `ret` (State), `pure` (Zoo, `MonadCore`); `>>=`: `bind`
+(State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (Control,
+`each-is-mapM`) = `traverse`/`list_traverse` (Zoo, over an applicative; `traverse-is-list_traverse`);
+`mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`) = `traverse_` (Zoo); `>=>`: `kcomp` (Control),
+`Kleisli` (Zoo); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
+`Reader`, `Writer`: their modules; lens's `Lens`, `Optional`, `Ixed`, `At`: `Lens`, `Affine`, `Indexed`,
+`Map`/`at`.
+
+
 | Module | What it holds |
 |---|---|
 | `Lists` | Facts about lists. |
