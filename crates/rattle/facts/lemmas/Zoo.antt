@@ -1,4 +1,4 @@
--- #838's side-spike: Haskell's functional-programming zoo as AnTT type classes. Lawful records
+-- Haskell's functional-programming zoo as AnTT type classes (#838, #864). Lawful records
 -- (operations and laws side by side, as std's `Group`), `instance` definitions found by instance
 -- search (§4.11a), and combinators generic over any instance.
 --
@@ -16,8 +16,8 @@
 -- - `traverse` needs only an `Applicative`, and an applicative that is no monad (`Valid`, which
 --   accumulates every error) traverses too.
 from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
-from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, map, map-map, map-id
-from std.Option use Option, none, some
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, map, map-map, map-id, foldr
+from std.Option use Option, none, some, map as opt_map
 from Prim.Native.Nat use ℕ, ◌%◌, suc, zero
 from native.List use length
 from std.Bool use cond
@@ -78,29 +78,19 @@ core-functor c = record {
       ∙ bind-cong c x _ _ (λ a. MonadCore.left-id c (f a) (λ b. MonadCore.pure c (g b))));
 }
 
--- The composition law, both sides brought to one normal form by `left-id` and `assoc` under binders.
-pub core-composition : {M : Type 0 → Type 0} (c : MonadCore M) {A B C : Type 0} (u : M (B → C)) (v : M (A → B)) (w : M A)
+-- The applicative laws from the monad laws, by `simp` rewriting under binders (GHC's `RULES`, proved):
+-- `core-applicative` takes them as its fields.
+pub rr-homomorphism : {M : Type 0 → Type 0} (c : MonadCore M) {A B : Type 0} (f : A → B) (x : A)
+    → core-ap c (MonadCore.pure c f) (MonadCore.pure c x) ≡ MonadCore.pure c (f x)
+rr-homomorphism c f x = simp (MonadCore.left-id c)
+
+pub rr-interchange : {M : Type 0 → Type 0} (c : MonadCore M) {A B : Type 0} (u : M (A → B)) (y : A)
+    → core-ap c u (MonadCore.pure c y) ≡ core-ap c (MonadCore.pure c (λ f. f y)) u
+rr-interchange c u y = simp (MonadCore.left-id c)
+
+pub rr-composition : {M : Type 0 → Type 0} (c : MonadCore M) {A B C : Type 0} (u : M (B → C)) (v : M (A → B)) (w : M A)
     → core-ap c (core-ap c (core-ap c (MonadCore.pure c (λ g f a. g (f a))) u) v) w ≡ core-ap c u (core-ap c v w)
-core-composition {M = M} c {A = A} {B = B} {C = C} u v w =
-  let N : M C = MonadCore.bind c u (λ g. MonadCore.bind c v (λ f. MonadCore.bind c w (λ x. MonadCore.pure c (g (f x))))) in
-  let comp = λ (g : B → C) (f : A → B) (a : A). g (f a) in
-  let s1 : core-ap c (MonadCore.pure c comp) u ≡ MonadCore.bind c u (λ g. MonadCore.pure c (comp g)) =
-    MonadCore.left-id c comp (λ f. MonadCore.bind c u (λ x. MonadCore.pure c (f x))) in
-  let s2 : core-ap c (core-ap c (MonadCore.pure c comp) u) v ≡ MonadCore.bind c u (λ g. MonadCore.bind c v (λ y. MonadCore.pure c (comp g y))) =
-    ap (λ q. MonadCore.bind c q (λ f. MonadCore.bind c v (λ y. MonadCore.pure c (f y)))) s1
-    ∙ MonadCore.assoc c u (λ g. MonadCore.pure c (comp g)) (λ f. MonadCore.bind c v (λ y. MonadCore.pure c (f y)))
-    ∙ bind-cong c u _ _ (λ g. MonadCore.left-id c (comp g) (λ f. MonadCore.bind c v (λ y. MonadCore.pure c (f y)))) in
-  let K = λ (h : A → C). MonadCore.bind c w (λ x. MonadCore.pure c (h x)) in
-  let lhs : core-ap c (core-ap c (core-ap c (MonadCore.pure c comp) u) v) w ≡ N =
-    ap (λ q. MonadCore.bind c q K) s2
-    ∙ MonadCore.assoc c u (λ g. MonadCore.bind c v (λ y. MonadCore.pure c (comp g y))) K
-    ∙ bind-cong c u _ _ (λ g. MonadCore.assoc c v (λ y. MonadCore.pure c (comp g y)) K
-        ∙ bind-cong c v _ _ (λ y. MonadCore.left-id c (comp g y) K)) in
-  let rhs : core-ap c u (core-ap c v w) ≡ N =
-    bind-cong c u _ _ (λ g. MonadCore.assoc c v (λ f. MonadCore.bind c w (λ x. MonadCore.pure c (f x))) (λ z. MonadCore.pure c (g z))
-      ∙ bind-cong c v _ _ (λ f. MonadCore.assoc c w (λ x. MonadCore.pure c (f x)) (λ z. MonadCore.pure c (g z))
-          ∙ bind-cong c w _ _ (λ x. MonadCore.left-id c (f x) (λ z. MonadCore.pure c (g z))))) in
-  lhs ∙ sym rhs
+rr-composition c u v w = simp (MonadCore.left-id c, MonadCore.assoc c)
 
 pub core-applicative : {M : Type 0 → Type 0} → (c : MonadCore M) → Applicative M (core-functor c)
 unfolding core-functor
@@ -108,11 +98,9 @@ core-applicative c = record {
   pure = λ a. MonadCore.pure c a;
   ap = λ mf mx. core-ap c mf mx;
   identity = λ v. MonadCore.left-id c (λ a. a) (λ f. MonadCore.bind c v (λ x. MonadCore.pure c (f x))) ∙ MonadCore.right-id c v;
-  homomorphism = λ f x. MonadCore.left-id c f (λ g. MonadCore.bind c (MonadCore.pure c x) (λ y. MonadCore.pure c (g y)))
-      ∙ MonadCore.left-id c x (λ y. MonadCore.pure c (f y));
-  interchange = λ u y. bind-cong c u _ _ (λ f. MonadCore.left-id c y (λ x. MonadCore.pure c (f x)))
-      ∙ sym (MonadCore.left-id c (λ f. f y) (λ g. MonadCore.bind c u (λ x. MonadCore.pure c (g x))));
-  composition = λ u v w. core-composition c u v w;
+  homomorphism = λ f x. rr-homomorphism c f x;
+  interchange = λ u y. rr-interchange c u y;
+  composition = λ u v w. rr-composition c u v w;
   fmap-ap = λ f x. sym (MonadCore.left-id c f (λ g. MonadCore.bind c x (λ y. MonadCore.pure c (g y))));
 }
 
@@ -379,30 +367,12 @@ kleisli-arrow ⦃fu⦄ ⦃af⦄ ⦃m⦄ = record {
 
 -- ---- Rewrite rules: GHC's `RULES`, proved
 
--- The monad laws as rules for `simp`, which rewrites under binders: the applicative laws, which took
--- hand-built chains of `left-id`/`assoc`/`bind-cong` above, by rewriting alone.
-pub rr-homomorphism : {M : Type 0 → Type 0} (c : MonadCore M) {A B : Type 0} (f : A → B) (x : A)
-    → core-ap c (MonadCore.pure c f) (MonadCore.pure c x) ≡ MonadCore.pure c (f x)
-rr-homomorphism c f x = simp (MonadCore.left-id c)
-
-pub rr-interchange : {M : Type 0 → Type 0} (c : MonadCore M) {A B : Type 0} (u : M (A → B)) (y : A)
-    → core-ap c u (MonadCore.pure c y) ≡ core-ap c (MonadCore.pure c (λ f. f y)) u
-rr-interchange c u y = simp (MonadCore.left-id c)
-
-pub rr-composition : {M : Type 0 → Type 0} (c : MonadCore M) {A B C : Type 0} (u : M (B → C)) (v : M (A → B)) (w : M A)
-    → core-ap c (core-ap c (core-ap c (MonadCore.pure c (λ g f a. g (f a))) u) v) w ≡ core-ap c u (core-ap c v w)
-rr-composition c u v w = simp (MonadCore.left-id c, MonadCore.assoc c)
-
 -- Fusion: map/map (std's `map-map`), three maps into one.
 pub fuse-map3 : {A B C D : Type 0} (f : C → D) (g : B → C) (h : A → B) (xs : List A)
     → map f (map g (map h xs)) ≡ map (λ x. f (g (h x))) xs
 fuse-map3 f g h xs = simp map-map
 
--- foldr/map: a fold after a map is one fold.
-abbrev pub foldr : {A B : Type 0} → (A → B → B) → B → List A → B
-foldr k z [] = z
-foldr k z (x ∷ xs) = k x (foldr k z xs)
-
+-- foldr/map: a fold after a map is one fold (std's `foldr`).
 pub foldr-map : {A B C : Type 0} (k : B → C → C) (z : C) (f : A → B) (xs : List A)
     → foldr k z (map f xs) ≡ foldr (λ x acc. k (f x) acc) z xs
 foldr-map k z f [] = refl
@@ -441,9 +411,6 @@ stream {A = A} xs = record { Q = List A; next = λ q. uncons q; seed = xs; bound
 -- a rule could match, as GHC inlines a function before its rule fires. Only the rules' proofs open them.
 
 -- A stream transformer, element by element.
-abbrev pub opt_map : {A B : Type 0} → (A → B) → Option A → Option B
-opt_map f none = none
-opt_map f (some a) = some (f a)
 
 unfoldable pub smap : {A B : Type 0} → (A → B) → Stream A → Stream B
 smap f s = record { Q = Stream.Q s; next = λ q. opt_map (λ p. (f p.0, p.1)) (Stream.next s q); seed = Stream.seed s; bound = Stream.bound s }
