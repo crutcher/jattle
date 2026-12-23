@@ -2,7 +2,7 @@
 and its other errors. `tools/python/goals.py` summarizes them; `tools/python/answer_unfolded.py` answers some.
 
     from devout import run, parse
-    for item in parse(run("//crates/nat:nat", "add_")):
+    for item in parse(run("//crates/math/nat:nat", "add_")):
         ...   # ("goals", function, location, [(goal, line, claim, facts, block)]) or ("error", text)
 """
 

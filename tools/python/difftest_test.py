@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+from crate_dirs import crate_dir
+
 import difftest
 from difftest import W, Choices, gen_nat, shrink
 
@@ -108,7 +110,7 @@ class TablesTest(unittest.TestCase):
             self.assertEqual(set(spec["ops"]), driver_ops, f"{crate}: difftest.py and the driver")
 
     def test_edges_and_limit_match_check(self):
-        source = (difftest.ROOT / "crates/rattle/check/src/lib.rt").read_text()
+        source = (crate_dir("check") / "src/lib.rt").read_text()
         block = source[source.index("const EDGES"):]
         block = block[block.index("= [") + 3:block.index("];")]
         edges = [int(v.replace("_", ""), 0) for v in re.findall(r"0x[0-9a-f_]+|\d+", block)]
@@ -119,7 +121,7 @@ class TablesTest(unittest.TestCase):
     def test_nat_mix_matches_nat_testing(self):
         """gen_nat draws the same mix as crates/nat/testing's nats(), so laws and difftest test the same
         numbers."""
-        source = (difftest.ROOT / "crates/nat/testing/src/lib.rt").read_text()
+        source = (crate_dir("nat") / "testing/src/lib.rt").read_text()
         const = lambda name: int(re.search(rf"pub const {name}: \w+ = (\d+);", source).group(1))
         gen = (difftest.ROOT / "tools/python/difftest.py").read_text()
         body = gen[gen.index("def gen_nat"):gen.index("def gen_word")]

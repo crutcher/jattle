@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mutation testing for proofs: is each contract strong enough to refuse a wrong body?
 
-    tools/python/mutants.py nat                        30 mutants at random, from every file of crates/nat/src
+    tools/python/mutants.py nat                        30 mutants at random, from every file of crates/math/nat/src
     tools/python/mutants.py nat --fn shr               only in `fn shr`
     tools/python/mutants.py expect --file run.rt       only in crates/rattle/expect/src/run.rt (repeatable)
     tools/python/mutants.py nat --all --list           list them all, and build none

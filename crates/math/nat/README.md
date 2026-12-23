@@ -50,7 +50,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
   | `popcount` | `count_ones self self`, the number of ones |
 
 - **Text:** `to_text(base)` writes the number as Julia's `string(n; base)` does, for bases 2 to 62, in
-  [`show`](../rattle/show)'s digit alphabet: most significant first, no leading 0, and `0` for 0. Its contract
+  [`show`](../../rattle/show)'s digit alphabet: most significant first, no leading 0, and `0` for 0. Its contract
   is that reading it back gives the number (`specs.read base result ≡ Some self`). `from_text(text,
   base)` is `specs.read base text`: what Julia's `parse` reads, or `None` for empty text or a character
   that isn't a digit below the base. Up to base 36, letters read in either case. Under these are
@@ -108,7 +108,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 | `Roots.antt` | `specs.root`, the integer square root (by fuel, two bits a step): `root-bounds`, `root-unique`, `square-le` |
 | `Ieee.antt` | IEEE's rounding in `nat`'s terms: `round-int` (IEEE's `round` of an integer is `rounded NearestEven`'s quotient), `round-int-small`, and the four cases of an integer's float pattern (`float-zero`, `float-small`, `float-large`, `float-over`); a ratio's: `ratio_cut` and `ratio_rounded` (what `round` computes for `num / den`), `round-ratio`, the bounds `ratio-top`, `ratio-low` and `ratio-over`, and its pattern (`float-ratio`, `float-ratio-over`) |
 
-General facts about `ℕ`, bits, lists and binary64 go to [`facts`](../rattle/facts), not here. Search before proving
+General facts about `ℕ`, bits, lists and binary64 go to [`facts`](../../rattle/facts), not here. Search before proving
 one: `tools/python/lemmas.py`.
 
 ## How it is checked
@@ -118,7 +118,7 @@ one: `tools/python/lemmas.py`.
   are listed, with why, in `tests/mutants/nat.txt`.
 - **Julia:** `tools/python/difftest.py nat` compares each operation with Julia's `BigInt` on naturals biased
   to limb edges.
-- **Laws:** `crates/nat/laws` states them as `check` properties: subtraction undoes addition,
+- **Laws:** `crates/math/nat/laws` states them as `check` properties: subtraction undoes addition,
   multiplication distributes, division and remainder rebuild the number, roots, gcds, digits,
   rounding and the rest.
 

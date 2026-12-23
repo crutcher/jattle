@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Summarizes the open goals of a Rattle crate's proofs, with the facts each goal may use.
 
-    tools/python/goals.py //crates/nat:nat                 run the crate's .dev target, and summarize
-    tools/python/goals.py //crates/nat:nat --only add_     only the functions whose names start so
+    tools/python/goals.py //crates/math/nat:nat                 run the crate's .dev target, and summarize
+    tools/python/goals.py //crates/math/nat:nat --only add_     only the functions whose names start so
     tools/python/goals.py --from FILE                      summarize output saved earlier
     tools/python/goals.py ... --skeleton                   also print an answer to fill in for each goal
     tools/python/goals.py ... --full GOAL                  print one goal's whole context, as Rattle gave it

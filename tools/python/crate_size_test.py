@@ -6,20 +6,22 @@
 import pathlib
 import unittest
 
+from crate_dirs import crate_path
+
 import crate_size
 
 
 class CrateSizeTest(unittest.TestCase):
     def test_finds_libraries_and_binaries_by_package(self):
         found = {str(package): target for package, target in crate_size.crates()}
-        self.assertEqual(found.get("crates/nat"), "nat")
-        self.assertEqual(found.get("crates/bigfloat/driver"), "bigfloat_driver_unproved")
+        self.assertEqual(found.get(crate_path("nat")), "nat")
+        self.assertEqual(found.get(crate_path("bigfloat") + "/driver"), "bigfloat_driver_unproved")
         # Two crates are named laws; each is found under its own package.
-        self.assertEqual(found.get("crates/nat/laws"), "laws")
-        self.assertEqual(found.get("crates/bigint/laws"), "laws")
+        self.assertEqual(found.get(crate_path("nat") + "/laws"), "laws")
+        self.assertEqual(found.get(crate_path("bigint") + "/laws"), "laws")
 
     def test_counts_code_specs_proofs_and_lemmas(self):
-        package = pathlib.Path("crates/nat")
+        package = pathlib.Path(crate_path("nat"))
         by_hand = 0
         for part, suffix in crate_size.PARTS.items():
             for path in (crate_size.ROOT / package / part).rglob(f"*{suffix}"):

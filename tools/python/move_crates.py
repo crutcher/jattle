@@ -55,7 +55,8 @@ def relink(text, old_file, moves):
 
 def rename(text, names, group):
     """`text` with each `crates/NAME` path or label of the named crates under `crates/GROUP/`."""
-    pattern = re.compile(r"(?<![\w/.-])(//)?crates/(%s)(?=[/:\"'`\s)\],.;]|$)" % "|".join(sorted(names)))
+    # A path or label at a word's start, or under `bazel-bin/`; not inside another path (`tests/crates/x`).
+    pattern = re.compile(r"(?:(?<=bazel-bin/)|(?<![\w/.-]))(//)?crates/(%s)(?=[/:\"'`\s)\],.;]|$)" % "|".join(sorted(names)))
     return pattern.sub(lambda m: f"{m.group(1) or ''}crates/{group}/{m.group(2)}", text)
 
 
@@ -72,6 +73,9 @@ def main(argv):
     texts = {}
     for f in files:
         p = pathlib.PurePosixPath(f)
+        # The tools' tests hold sample layouts as data: a move mustn't rewrite them.
+        if p.parent == pathlib.PurePosixPath("tools/python") and p.name.endswith("_test.py"):
+            continue
         if p.suffix in TEXT or p.name in ("BUILD.bazel", "MODULE.bazel", ".bazelignore"):
             try:
                 texts[p] = (ROOT / p).read_text()

@@ -5,7 +5,7 @@
     tools/python/crate_dirs.py --all     every top-level crate: its name, then its directory
 
 A top-level crate is a package under `crates/` with a `rattle_library` or `rattle_binary` and a `src/`
-(`crate_size.crates`) that isn't inside another crate's package: `crates/nat`, or after the grouping
+(`crate_size.crates`) that isn't inside another crate's package: `crates/math/nat`, or after the grouping
 of #778 `crates/math/nat`. Its name is its directory's last part, which is also its target's. Tools
 find crates through this module, never by writing `crates/NAME`, so that moving a crate between
 groups needs no tool to change (`crate_dirs_test.py` checks the tools for such paths).
@@ -40,7 +40,7 @@ def crate_dirs():
 
 
 def crate_path(name):
-    """Crate NAME's directory relative to the root, as text: `crates/nat` (or `crates/math/nat`)."""
+    """Crate NAME's directory relative to the root, as text: `crates/math/nat` (or `crates/math/nat`)."""
     dirs = crate_dirs()
     if name not in dirs:
         raise KeyError(f"no crate named {name}")
@@ -53,7 +53,7 @@ def crate_dir(name):
 
 
 def label(name, target=None):
-    """A Bazel label in crate NAME's package: `//crates/nat:nat`, or `//crates/nat:TARGET`."""
+    """A Bazel label in crate NAME's package: `//crates/math/nat:nat`, or `//crates/math/nat:TARGET`."""
     return f"//{crate_path(name)}:{target or name}"
 
 

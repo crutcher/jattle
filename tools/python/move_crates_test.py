@@ -21,6 +21,7 @@ class RenameTest(unittest.TestCase):
         self.assertIn("crates/rattle/check/README.md", out)
         self.assertIn("crates/checker", out)
         self.assertIn("tests/crates/check", out)
+        self.assertEqual(mc.rename("run bazel-bin/crates/check/driver/x", ["check"], "rattle"), "run bazel-bin/crates/rattle/check/driver/x")
 
 
 class RelinkTest(unittest.TestCase):
