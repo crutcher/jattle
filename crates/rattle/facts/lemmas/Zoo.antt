@@ -18,7 +18,8 @@
 from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, map, map-map
 from std.Option use Option, none, some
-from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.Nat use ℕ, ◌%◌, suc, zero
+from native.List use length
 from std.Bool use cond
 from native.Bool use eqb
 
@@ -410,3 +411,73 @@ foldr-map k z f (x ∷ xs) = ap (k (f x)) (foldr-map k z f xs)
 pub fuse-fold : {A B C D : Type 0} (k : C → D → D) (z : D) (f : B → C) (g : A → B) (xs : List A)
     → foldr k z (map f (map g xs)) ≡ foldr (λ x acc. k (f (g x)) acc) z xs
 fuse-fold k z f g xs = simp (map-map, foldr-map)
+
+-- ---- Stream fusion (Coutts, Leshchinskiy and Stewart), its rules proved
+
+-- A stream: a state of its own type, a step that gives an element and the next state or ends, a seed,
+-- and a bound on its length (so that draining it terminates, which GHC's laziness doesn't need).
+pub record Stream (A : Type 0) : Type 1 where
+  pub Q : Type 0
+  pub next : Q → Option (A × Q)
+  pub seed : Q
+  pub bound : ℕ
+
+-- Drain a stepper for at most `n` elements.
+abbrev pub drain : {A Q : Type 0} → (Q → Option (A × Q)) → ℕ → Q → List A
+drain nx zero q = []
+drain nx (suc n) q = elim (nx q) [ | none ↦ [] | some p ↦ p.0 ∷ drain nx n p.1 ]
+
+unfoldable pub unstream : {A : Type 0} → Stream A → List A
+unstream s = drain (Stream.next s) (Stream.bound s) (Stream.seed s)
+
+abbrev pub uncons : {A : Type 0} → List A → Option (A × List A)
+uncons [] = none
+uncons (x ∷ xs) = some (x, xs)
+
+unfoldable pub stream : {A : Type 0} → List A → Stream A
+stream {A = A} xs = record { Q = List A; next = λ q. uncons q; seed = xs; bound = length xs }
+
+-- The rules' heads are opaque (`unfoldable`), GHC's `NOINLINE`: `simp` would otherwise unfold them before
+-- a rule could match, as GHC inlines a function before its rule fires. Only the rules' proofs open them.
+
+-- A stream transformer, element by element.
+abbrev pub opt_map : {A B : Type 0} → (A → B) → Option A → Option B
+opt_map f none = none
+opt_map f (some a) = some (f a)
+
+unfoldable pub smap : {A B : Type 0} → (A → B) → Stream A → Stream B
+smap f s = record { Q = Stream.Q s; next = λ q. opt_map (λ p. (f p.0, p.1)) (Stream.next s q); seed = Stream.seed s; bound = Stream.bound s }
+
+-- Rule: draining a list's stream gives the list (the observational form of `stream (unstream s) = s`).
+pub drain-uncons : {A : Type 0} (xs : List A) → drain (λ q. uncons q) (length xs) xs ≡ xs
+drain-uncons [] = refl
+drain-uncons (x ∷ xs) = ap (λ r. x ∷ r) (drain-uncons xs)
+
+pub unstream-stream : {A : Type 0} (xs : List A) → unstream (stream xs) ≡ xs
+unfolding unstream stream
+unstream-stream xs = drain-uncons xs
+
+-- Rule: `smap` drains as `map`.
+pub drain-smap : {A B Q : Type 0} (f : A → B) (nx : Q → Option (A × Q)) (n : ℕ) (q : Q)
+    → drain (λ q'. opt_map (λ p. (f p.0, p.1)) (nx q')) n q ≡ map f (drain nx n q)
+drain-smap f nx zero q = refl
+drain-smap f nx (suc n) q = elim (nx q) as (λ o. nx q ≡ o
+      → drain (λ q'. opt_map (λ p. (f p.0, p.1)) (nx q')) (suc n) q ≡ map f (drain nx (suc n) q)) [
+    | none ↦ λ e. grind (e)
+    | some p ↦ λ e. grind (e, drain-smap f nx n p.1)
+  ] refl
+
+pub unstream-smap : {A B : Type 0} (f : A → B) (s : Stream A) → unstream (smap f s) ≡ map f (unstream s)
+unfolding unstream smap
+unstream-smap f s = drain-smap f (Stream.next s) (Stream.bound s) (Stream.seed s)
+
+-- A map written on streams, as a fusing library would write it.
+abbrev pub mapS : {A B : Type 0} → (A → B) → List A → List B
+mapS f xs = unstream (smap f (stream xs))
+
+-- Fusion by the rules: two stream maps are one, and a stream map is `map`.
+pub mapS-fuse : {A B C : Type 0} (f : B → C) (g : A → B) (xs : List A) → mapS f (mapS g xs) ≡ mapS (λ x. f (g x)) xs
+mapS-fuse f g xs = simp (unstream-smap, unstream-stream, map-map)
+
+pub mapS-is-map : {A B : Type 0} (f : A → B) (xs : List A) → mapS f xs ≡ map f xs
+mapS-is-map f xs = simp (unstream-smap, unstream-stream)
