@@ -1,10 +1,12 @@
 # facts: general AnTT facts that crates share
 
-Lemmas about ℕ, its bits, lists, and binary64 floats, proved once and imported by any crate that needs them. The crate has
+Lemmas about ℕ, its bits, lists, and binary64 floats, and a library of functional-programming structure (state
+and its invariant rules, lenses, Haskell's class zoo, `Control.Monad`, Reader and Writer, containers defined by their
+laws), proved once and imported by any crate that needs them. The crate has
 no code: its lemmas are in `lemmas/`, which Rattle serves as `Rattle.facts.specs.Lemmas.*`.
 
 **Use it when** a proof needs a fact about numbers, bits or lists that says nothing about your crate's
-own types. Search first: `tools/python/lemmas.py` searches this library together with AnTT's and Rattle's, so a
+own types, or a spec threads state, passes a context or appends output (see `State`, `Lens`, `Control`). Search first: `tools/python/lemmas.py` searches this library together with AnTT's and Rattle's, so a
 fact that AnTT already has isn't added here again.
 
 **Not for** facts about one crate's specs (limbs, tokens, trees): those stay in that crate, or in a domain
@@ -27,8 +29,8 @@ statement does.
 
 **Haskell's names here.** `return`/`pure`: `ret` (State), `pure` (Zoo, `MonadCore`); `>>=`: `bind`
 (State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (Control,
-`each-is-mapM`) = `traverse`/`list_traverse` (Zoo, over an applicative; `traverse-is-list_traverse`);
-`mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`) = `traverse_` (Zoo); `>=>`: `kcomp` (Control),
+`each-is-mapM`) and its generalization to an applicative is Zoo's `traverse`/`list_traverse` (one, by `traverse-is-list_traverse`);
+`mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`), over an applicative `traverse_` (Zoo); `>=>`: `kcomp` (Control),
 `Kleisli` (Zoo); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
 `Reader`, `Writer`: their modules; lens's `Lens`, `Optional`, `Ixed`, `At`: `Lens`, `Affine`, `Indexed`,
 `Map`/`at`.
@@ -107,19 +109,6 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   - `pow-lt-index i j`: `2 ^ i < 2 ^ j` gives `i < j`.
   - `word-fields b`: a word is its sign, field and digits; `float-fields x`: a float that `fits` is what its pattern's fields spell.
 - **`units`** (IEEE's `round`'s last step): `units-in` (in range it is `odd 54`) and `units-over` (past it, `inf`).
-
-## How it is checked
-
-Every lemma is proved, and the build checks each proof (`bazel build //crates/rattle/facts`). A lemma has no code
-for tests or mutation runs to exercise, so a mistake shows as a statement too weak to be useful.
-Before a lemma lands here, its first user has to use it.
-
-## Pitfalls
-
-- **Two `replicate`s, two `ℕ`s.** `std.List`'s `replicate` counts with `std`'s unary `ℕ`, which isn't
-  `Prim.Native.Nat`'s. Write facts against `native.List`, as the crates do.
-- **The 64 is a parameter.** `mod-low` and `count_ones-split` take the word width as an argument
-  (`mod-low x r b 64 …`), so they serve any width, not only limbs of 64 bits.
 
 ### `Fuel`
 - `fuel-stable F F' R R' N s s' ag f g a h`: `F f a h ≡ F' g a h` for `h < N` and fuels `f`, `g` above `h`,
@@ -201,7 +190,7 @@ Before a lemma lands here, its first user has to use it.
   removes) and `empty`, with three laws: you get what you put, a put leaves every other key, and the
   empty map has nothing. `insert` and `delete` are `put`s.
 - **Up to lookups:** `put-get`, `put-put` and `put-commute` follow for keys with decidable equality
-  (`Dec`), as `Agree` (every lookup alike): two layouts may be the same map.
+  (`DecEq`), as `Agree` (every lookup alike): two layouts may be the same map.
 - **Strict maps:** a canonical layout makes those equalities. Then each key is a lens (`at`), and
   `keeps-other-key` is the frame rule per key.
 - **`Indexed`, the weaker class:** a part at each key that may be absent (lens's `Ixed`): read or
@@ -230,7 +219,7 @@ Before a lemma lands here, its first user has to use it.
 - **What it is:** Haskell's `Control.Monad`, generic over Zoo's `MonadCore`. `forever` is left out (not
   total).
 - **Laws:** `join-pure`, `join-fmap-pure`; Kleisli identity and associativity (`kcomp-*`); `when-true`,
-  `when-false`; `mapM-sequence`; `foldM-append` (a fold over `xs ++ ys` is the two folds); and, against
+  `when-false`; `mapM-sequence`; `mapM-snoc`; `mapM_-mapM` (and State's `each_-each`, from it); `foldM-append` (a fold over `xs ++ ys` is the two folds); and, against
   plain reference functions, `filterM-pure` (`filter_b`) and `zipWithM-pure` (`zip_with`).
 - **On `St`:** `st-core` makes `St S E` a `MonadCore` (an `abbrev`, so the combinators compute as `St`'s
   binds), with `keeps-foldM`, `keeps-zipWithM` and `keeps-when`.
@@ -255,3 +244,16 @@ Before a lemma lands here, its first user has to use it.
 - `Bytes` uses no core lemma, so `tools/shell/spec_check.sh` can check lexer's spec, which imports it;
   the laws that use core lemmas are in `BytesLaws`.
 
+## How it is checked
+
+Every lemma is proved, and the build checks each proof (`bazel build //crates/rattle/facts`). A lemma has no code
+for tests or mutation runs to exercise, so a mistake shows as a statement too weak to be useful.
+Before a lemma lands here, its first user has to use it. (The functional-programming modules, #838 and #864, are
+library API with their laws: not every piece has a user yet.)
+
+## Pitfalls
+
+- **Two `replicate`s, two `ℕ`s.** `std.List`'s `replicate` counts with `std`'s unary `ℕ`, which isn't
+  `Prim.Native.Nat`'s. Write facts against `native.List`, as the crates do.
+- **The 64 is a parameter.** `mod-low` and `count_ones-split` take the word width as an argument
+  (`mod-low x r b 64 …`), so they serve any width, not only limbs of 64 bits.
