@@ -36,7 +36,7 @@ statement does.
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
-| `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
+| `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Foldable` and `Traversable` over `Id` and `Const`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
 | `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, and the frame rule `keeps-zoom` (#838). |
 
 ### `Lists`
@@ -148,6 +148,10 @@ Before a lemma lands here, its first user has to use it.
 - **Instances:** `option-*` (through `MonadCore`), `Valid` (errors accumulated by a `Semigroup`: an
   applicative that is no monad), `list-semigroup` and `list-monoid`, `fn-category` and `fn-arrow`, and
   `Kleisli M` for any monad.
+- **Folding and traversing:** `Id` and `Const` (whose `ap` joins by a monoid); `Foldable` (`foldMap`
+  over any monoid); `Traversable T fu`, indexed by its functor, with `t-identity` and `fmap-traverse`
+  (`fmap` is `traverse` in `Id`). For lists, `foldMap` is `traverse` in `Const`. Not yet: naturality
+  and composition.
 - **Rewrite rules:** `rr-*` (the applicative laws from the monad laws), `fuse-map3`, `foldr-map`,
   `fuse-fold`, and stream fusion (`Stream`, `mapS-fuse`, `mapS-is-map`): proved lemmas that `simp`
   uses as GHC uses RULES. A rule's head must stay opaque for the rule to match, so `unstream`, `stream`
