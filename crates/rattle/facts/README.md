@@ -29,7 +29,7 @@ statement does.
 
 **Haskell's names here.** `return`/`pure`: `ret` (State), `pure` (Zoo, `MonadCore`); `>>=`: `bind`
 (State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (StateControl,
-`each-is-mapM`) and its generalization to an applicative is Zoo's `traverse`/`list_traverse` (one, by `traverse-is-list_traverse`);
+`each-is-mapM`) and its generalization to an applicative is Zoo's `traverse` (`list_traverse` with instance arguments);
 `mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`), over an applicative `traverse_` (Zoo); `>=>`: `kcomp` (Control),
 `Kleisli` (Zoo); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
 `Reader`, `Writer`: their modules; lens's `Lens`, `Optional`, `Ixed`, `At`: `Lens`, `Affine`, `Indexed`,
@@ -48,8 +48,8 @@ statement does.
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
 | `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Foldable` and `Traversable` over `Id` and `Const`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
-| `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, the frame rule `keeps-zoom`, and optional parts (`Affine`) (#838). |
-| `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map`; `Indexed`, the weaker class (an optional part per key) (#838). |
+| `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, the frame rule `keeps-zoom`, optional parts (`Affine`), and a part at each key (`Indexed`) (#838). |
+| `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map` (#838). |
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
 | `Vector` | `Vect n A`, a sequence of fixed size indexed by `Fin n`: every index a lens; `Indexed`; to and from lists of length `n`, its index the list's native `set` (#838). |
 | `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws (#864). |
@@ -141,7 +141,8 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - **Through a view:** a spec whose outcome type is its own (reval's `Flow`) binds through a view
   `A → Option B` instead of converting to `Step`: `bind_view`, `cons_view` and `each_view`, with
   `keeps-bind-view` and `keeps-each-view`. They compute as the hand-written splits did, so proofs by
-  `refl` keep working. A catch is a bind through another view (reval's `loop_view`).
+  `refl` keep working. A catch is a bind through another view (reval's `loop_view`). Binds through one view
+  associate (`bind-view-assoc`).
 - **A `Step` carrier:** `step_value` and `step_split` are `Step`'s own view and split, for a spec whose
   carrier is a `Step` (reval's `Vals`, eval's `Got`).
 - **Through a split:** when a stop has another type than the value goes on with (reval's `Vals`, which
@@ -183,8 +184,11 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - **Optional parts:** `Affine S A` is at most one `A` in an `S` (an index that may be out of range):
   `preview`, and `set`, which changes nothing where nothing is, with a lens's laws weakened by that
   "if". Every lens is one (`lens-affine`).
+- **`Indexed`, the weaker class:** a part at each key that may be absent (lens's `Ixed`): read or
+  replace, never add or remove a key. Beyond `Affine`'s laws, a set at one key leaves every other.
+  Every strict map is one (`map-indexed`), and so is every sequence (`seq-indexed`) and a list by
+  position over native `get_elem?` and `set` (`list-indexed`): reval's locals (`local_ix`).
 - **Making one:** a lens that a spec computes through is an `abbrev`.
-
 ### `Map`
 
 - **What it is:** the algebraic specification of a finite map: `get k`, `put k` (of an `Option`: `none`
@@ -194,10 +198,6 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   (`DecEq`), as `Agree` (every lookup alike): two layouts may be the same map.
 - **Strict maps:** a canonical layout makes those equalities. Then each key is a lens (`at`), and
   `keeps-other-key` is the frame rule per key.
-- **`Indexed`, the weaker class (in `Lens`, beside `Affine`):** a part at each key that may be absent (lens's `Ixed`): read or
-  replace, never add or remove a key. Beyond `Affine`'s laws, a set at one key leaves every other.
-  Every strict map is one (`map-indexed`), and so is every sequence (`seq-indexed`) and a list by
-  position over native `get_elem?` and `set` (`list-indexed`): reval's locals (`local_ix`).
 - **Instances:** `fn-map`, a function from keys with a Boolean equality (`EqB`), is strict. `slot-map`,
   numbered slots that grow on a write, is lawful but not strict: a `none` past the end pads.
 
