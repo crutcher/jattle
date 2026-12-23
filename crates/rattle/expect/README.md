@@ -77,6 +77,7 @@ The verbs are googletest-rust's ([ADR 0005](../../../adr/0005-test-environments/
 | `expect_that_pure!(log, actual, m)` | records it in `log`, a `&mut Log`, and prints nothing (the host's `finish` does) | whether it matched |
 | `verify_true_pure!(c)`, `expect_true_pure!(log, c)` | as `verify_that_pure!(c, eq(true))` and `expect_that_pure!(log, c, eq(true))`: `verify_true_pure!(c)?` is the runner's `assert!(c)` | as those do |
 | `prove_that!(actual, m)`, `prove_true!(c)` | can't fail: the build proves the match where the check is written, and refuses a claim it can't prove. No qualifier, since nothing happens at run time: it holds in every environment | nothing; after it, the spec holds |
+| `verify_fails_pure!(r, m)`, `expect_fails_pure!(log, r, m)`, `expect_fails_io!(rec, r, m)`, `assert_fails_panics!(r, m)`, `prove_fails!(r, m)` | that a failure happens: each is its `_that` form on a `Result` with `err(m)`, so it passes only on an `Err` whose error matches. A crate whose failures aren't a `Result` gives matchers of its own, in its testing subcrate | as its `_that` form |
 | `assert_that_panics!(actual, m)` | prints it, and aborts the test (needs `panics_only_if { ⊤ }`) | nothing; after it, the spec holds |
 | `verify_that_why!(why, actual, m)` | writes it into `why`, a `&mut Text`, on a line of its own: the form for `check`'s properties | whether it matched |
 
