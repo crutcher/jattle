@@ -9,7 +9,7 @@ from std.List use List, [], ◌∷◌, ◌++◌
 from text.TextBytes use bytes
 from std.Path use ap
 use Rattle.lower.crate.proofs.RevalMonad as RM
-from Rattle.facts.specs.Lemmas.State use keeps-each-view, Same, same-refl, same-trans
+from Rattle.facts.specs.Lemmas.State use keeps-each-view, keeps-bind-view, bind_view, Same, same-refl, same-trans
 from std.Bool use cond, not, ◌&&◌
 from native.Bool use eqb
 from std.Option use none, some, Option
@@ -248,26 +248,22 @@ pub return-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) �
 return-len go hg c [] t = refl
 return-len go hg c (x ∷ xs) t = then-len2 (go c x t) (λ v s1. (rv.returned v, s1)) t (hg c x t) (λ v s1. refl)
 
--- One iteration's body, as `while_r` runs it.
-abbrev pub after_body : ℕ → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → Res → Res → rv.RState → rv.Flow × rv.RState
-after_body fuel go c k body s1 = elim (go (rv.in_loop_r c) body s1).0 [
-    | rv.value w ↦ rv.while_r fuel go c k body (go (rv.in_loop_r c) body s1).1
-    | rv.continued ↦ rv.while_r fuel go c k body (go (rv.in_loop_r c) body s1).1
-    | rv.broke ↦ (rv.value nothing, (go (rv.in_loop_r c) body s1).1)
-    | other ↦ (other, (go (rv.in_loop_r c) body s1).1)
-  ]
+-- A loop's next step keeps the count when both ways on do (#838: loops through `bind_view`).
+pub loop-next-len : (nx : rv.LoopNext) (a l : rv.RState → rv.Flow × rv.RState)
+    → ((u : rv.RState) → N (a u).1 ≡ N u) → ((u : rv.RState) → N (l u).1 ≡ N u) → (u : rv.RState) → N (rv.loop_next nx a l u).1 ≡ N u
+loop-next-len rv.again a l ha hl u = ha u
+loop-next-len rv.leave a l ha hl u = hl u
 
 pub while-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (k body : Res) (t : rv.RState) → N (rv.while_r fuel go c k body t).1 ≡ N t
 while-len zero go hg c k body t = refl
 while-len (suc fuel) go hg c k body t =
-  let ab : (s1 : rv.RState) → N (after_body fuel go c k body s1).1 ≡ N s1 = λ s1.
-    elim (go (rv.in_loop_r c) body s1).0 as (λ fl. (go (rv.in_loop_r c) body s1).0 ≡ fl → N (after_body fuel go c k body s1).1 ≡ N s1) [
-      | rv.value w ↦ λ e. grind (e, while-len fuel go hg c k body (go (rv.in_loop_r c) body s1).1, hg (rv.in_loop_r c) body s1)
-      | rv.continued ↦ λ e. grind (e, while-len fuel go hg c k body (go (rv.in_loop_r c) body s1).1, hg (rv.in_loop_r c) body s1)
-      | other ↦ λ e. grind (e, hg (rv.in_loop_r c) body s1)
-    ] refl in
-  then-len2 (go c k t) _ t (hg c k t) (λ v s1. decide-len v (after_body fuel go c k body) (λ s2. (rv.value nothing, s2)) s1 ab (λ s2. refl))
+  let K = λ (nx : rv.LoopNext). rv.loop_next nx (rv.while_r fuel go c k body) (λ s2. (rv.value nothing, s2)) in
+  let ab : (s1 : rv.RState) → N (bind_view rv.loop_view (go (rv.in_loop_r c) body s1) K).1 ≡ N s1 = λ s1.
+    keeps-bind-view (Same N) (same-trans N) rv.loop_view (go (rv.in_loop_r c) body s1) s1 K (hg (rv.in_loop_r c) body s1)
+      (λ nx u. loop-next-len nx _ _ (λ u'. while-len fuel go hg c k body u') (λ u'. refl) u) in
+  then-len2 (go c k t) (λ v. rv.decide_r v (λ s1. bind_view rv.loop_view (go (rv.in_loop_r c) body s1) K) (λ s1. (rv.value nothing, s1))) t (hg c k t)
+    (λ v s1. decide-len v (λ s2. bind_view rv.loop_view (go (rv.in_loop_r c) body s2) K) (λ s2. (rv.value nothing, s2)) s1 ab (λ s2. refl))
 
 pub node-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (h : Head) (args : List Res) (t : rv.RState) → N (rv.node_r fuel go c h args t).1 ≡ N t
@@ -368,17 +364,8 @@ iter-len (suc fuel) go hg c later iv body n t =
         let R = go (rv.for_ctx_r c ev) body s5 in
         let nx : (s6 : rv.RState) → N (rv.then_r (rv.invoke_r (bytes "iterate") (iv ∷ sv ∷ []) s6) (λ n2 s7. rv.iter_r fuel go c later iv body n2 s7)).1 ≡ N s6 =
           λ s6. then-len2 (rv.invoke_r (bytes "iterate") (iv ∷ sv ∷ []) s6) _ s6 refl (λ n2 s7. iter-len fuel go hg c later iv body n2 s7) in
-        elim R.0 as (λ fl. R.0 ≡ fl → N (elim fl as (λ _. rv.Flow × rv.RState) [
-            | rv.value w ↦ rv.then_r (rv.invoke_r (bytes "iterate") (iv ∷ sv ∷ []) R.1) (λ n2 s6. rv.iter_r fuel go c later iv body n2 s6)
-            | rv.continued ↦ rv.then_r (rv.invoke_r (bytes "iterate") (iv ∷ sv ∷ []) R.1) (λ n2 s6. rv.iter_r fuel go c later iv body n2 s6)
-            | rv.broke ↦ (cond later rv.broke (rv.value nothing), R.1)
-            | other ↦ (other, R.1)
-          ]).1 ≡ N s5) [
-          | rv.value w ↦ λ e. nx R.1 ∙ hg (rv.for_ctx_r c ev) body s5
-          | rv.continued ↦ λ e. nx R.1 ∙ hg (rv.for_ctx_r c ev) body s5
-          | rv.broke ↦ λ e. hg (rv.for_ctx_r c ev) body s5
-          | other ↦ λ e. hg (rv.for_ctx_r c ev) body s5
-        ] refl)))
+        keeps-bind-view (Same N) (same-trans N) rv.loop_view R s5 _ (hg (rv.for_ctx_r c ev) body s5)
+          (λ w u. loop-next-len w _ _ (λ u'. nx u') (λ u'. refl) u))))
     (λ s3. refl)))
 
 -- So `reval` keeps it, at every fuel.
