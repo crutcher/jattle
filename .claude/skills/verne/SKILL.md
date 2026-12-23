@@ -67,7 +67,7 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
    and see the build refuse it, with `tools/python/plant.py` (inline: `--file F --old A --new B -- bazel build
    //crates/GROUP/NAME`; several, from a JSON file). It locks out a second run, restores each file from a
    copy and checks it, on a signal too. **Never** `git checkout FILE` to undo a plant: it throws away
-   uncommitted work.
+   uncommitted work (a hook, `tools/shell/guard_restore.sh`, refuses it over uncommitted changes).
 6. **When a proof passes on the first try, plant a false conclusion** in it. A file left out of the
    build passes silently.
 7. Compare with Julia where there is a driver: `tools/python/difftest.py CRATE --fuzz 20000 --seed N
