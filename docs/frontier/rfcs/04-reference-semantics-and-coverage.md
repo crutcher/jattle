@@ -32,6 +32,70 @@ at `1bde1a2` unless a commit is named. Research behind it, in `docs/frontier/res
 P3), programs (§1, R2), heap (P3). The review's experiment, and how the statements were counted, are in
 [../reviews/04/README.md](../reviews/04/README.md).*
 
+## Where this stands
+
+*2026-12-23, with `main` at `1bde1a2` and `rfc/02` at `33601eb`.* The work that needs no build is done and
+is on `rfc/04`: the ADR (Proposed), three `open:` ledger rows, the escape warning, and this text. Nothing in
+it is proved, and none of it is on `main`. What is left is below. Each item's scope and "done when" are in
+[Follow-up work](#follow-up-work).
+
+**Open questions**
+
+| # | Question | Suggested | Who decides | What it holds up |
+|---|---|---|---|---|
+| Q1 | Is `specs.run_program` the reference semantics (ADR 0004)? | yes | the maintainer | merging the ADR and its rows; what RFC 11 may call "about the program" |
+| Q2 | Keep the tree evaluator, frozen at M4? | yes, and ask again at #795's split | the maintainer | #795's split; whether RFC 01's `try` needs a case in `eval` |
+| Q3 | Where is the proof debt tracked? | one `proof-debt` issue under #26, filed with quick fix 02 | the maintainer | nothing: the rows name #946 until then |
+| Q4 | Is "defines no method" a premise, or proved from `Supp`? | a premise first | item 2's session | how the bridge is stated |
+| Q5 | In `reval`, does a call get a fuel budget of its own, or does the induction get a second index? | none yet | item 8's session, with RFC 02 | item 8 |
+| Q6 | How does `reval` know the world a call dispatches in? `RState` has none, and `Agree` doesn't compare it. | none yet | item 8's session, with RFC 02 | item 8 |
+| Q7 | Does a call's interning stay in the state that `Agree` compares? | none here: it is RFC 03's decision | RFC 03 | item 8 |
+
+Settled: `has_def` stays true for declarations (item 5).
+
+**Next steps, in order**
+
+1. **Now, without a build:** the maintainer's answers to Q1–Q3, and quick fixes 01 and 02. Half of quick fix
+   01 is on `rfc/07` (`9b82921`: SPEC.md's lowering section). `lower/README.md:179` and
+   `lower/specs/Reval.antt:9-10` are left.
+2. **As soon as builds are allowed, waiting for no other RFC:** merge `main` into `rfc/04`, whose code is
+   still at `4b500b9`. Then a conformance program that calls a declared abstract type (item 5's pin), item 1,
+   and item 3. RFC 02 changes `Refine.antt` in 12 lines, none near `Supp` or the spike's lemmas.
+3. **On top of `rfc/02` as it is, with builds:** the bridge's lemma (item 2). `s_run` is already in
+   `eval/specs/EvalIr.antt` there, and a step uses the bodies in only two places: a user call, and
+   `define_method`'s vararg flag.
+4. **After RFC 02's item 3:** the bridge's corollary for `eval_ir_in`, then item 4. Aim: before M7 closes.
+5. **Before M10:** item 8, after #795's split, RFC 02's item 3 (which is #664's fix), and Q5–Q7.
+
+**Dependencies**
+
+| With | Direction | What exactly |
+|---|---|---|
+| RFC 02 | needs | item 3 there redefines `eval_ir_in` over `s_run`: item 2's corollary, item 4 and item 8 are stated over it. It must keep clearing `bodies` on entry and restoring them (`EvalIr.antt:535-538`). |
+| RFC 03 | needs | the interning decision (Q7), before item 8. `reval` must allocate exactly where the IR does. |
+| #795 | needs | the split of `lower`, before item 8 and for Proposal 6 |
+| RFC 11 | is needed by | the export of `lower-refines` (Proposal 6). A claim about two statements needs item 4, and one about a function needs item 8. |
+| RFC 01 | informs | with Q2 as suggested, `eval` gets no `try` |
+| RFC 07 | shares a text | its SPEC.md section, ADR 0004 and quick fix 01 describe the same two theorems |
+
+**When it merges:** a trial merge is clean against every other `rfc/NN` but `rfc/02`. With `main` and `rfc/02`
+it conflicts in `adr/README.md` (keep the rows of 0002, 0003 and 0004). With `rfc/02` it also conflicts in
+the two RFCs' own texts, since that branch was rebased: take each from its own branch.
+
+**For the cross-RFC review**
+
+- **01, 04:** item 4's premise "no statement ends as `Unsupported`" is about a *thrown* value today. If RFC 01
+  makes it an abort, the premise and the bridge's condition change form **[inferred]**.
+- **02, 04:** who proves the bridge's lemma? It belongs beside `s_step-none` and `s_run-flat`. And Q5, Q6.
+- **03, 04:** Q7, and whether a heap interface still lets `Agree` compare whole processes.
+- **04, 07:** one text should own what the two theorems cover, with the others linking to it. RFC 07's
+  SPEC.md text also says that `lower`'s claims are about *expanded* trees, which ADR 0004 doesn't say.
+- **04, 11:** is a claim over `reval` "about the program"? Under ADR 0004 it is so only through items 2 and 4,
+  and for a program that defines a function, item 8.
+- **Order before M10:** RFC 02's machine, #795's split, item 8, and RFC 01's handler rule all want to land
+  there. Which gives way if M10 comes first? This RFC's answer is that a `throw` caught across a call then
+  stays outside the theorem, as an `open:` row.
+
 ## Context
 
 Verne is Julia 1.14's core, written in Rattle (a verified language) with specs and proofs in AnTT. It has
@@ -271,8 +335,9 @@ should be done once, on the final machine.
 
 - **Now:** the ADR, the ledger rows and the warning, which are drafted here, and quick fixes 01 and 02.
   Today's documents are wrong.
+- **As soon as builds are allowed:** the `r_type_decl` port, and the bridge's lemma over `rfc/02`'s `s_run`.
 - **Once RFC 02's `eval_ir_in` is on `main`, and before M7 closes:** the bridge lemma and the
-  program-level theorem (4a, 4b), with the `r_type_decl` port landed alongside. They turn per-statement
+  program-level theorem (4a, 4b), with the port landed alongside. They turn per-statement
   coverage into coverage of programs.
 - **Before M10:** `reval` runs method bodies (Proposal 5), after RFC 02's machine. M10 is the limit, because a
   `throw` caught across a call is outside the theorem until calls are in.
@@ -347,8 +412,8 @@ measured over RFC 02's machine or stated as blocked on it. Items 6 and 7 are don
 
 | Item | Waits for | Why |
 |---|---|---|
-| 1. `r_type_decl` on `main` | a phase with builds, after RFC 02's items 1–3 | a port by hand since #864, in files that RFC 02 is changing |
-| 2. the bridge | RFC 02's item 3, which redefines `eval_ir_in` | proved over today's `runner`, it would be proved twice |
+| 1. `r_type_decl` on `main` | a phase with builds | a port by hand since #864. RFC 02 changes two of the same files, in other places |
+| 2. the bridge | its lemma: `rfc/02` as it is at `33601eb`. Its corollary: RFC 02's item 3, which redefines `eval_ir_in` | the lemma is about `s_run`, which is already in the specs there. Proved over today's `runner`, it would be proved twice |
 | 3. `r_fn_decl` | item 1 | the same pattern |
 | 4. the program-level theorem | item 2 | without it the theorem stops at the first definition; items 1 and 3 then widen what it covers |
 | 5. `has_def` | nothing | settled by reading; a conformance program should pin it |
@@ -365,8 +430,8 @@ measured over RFC 02's machine or stated as blocked on it. Items 6 and 7 are don
    and `s_run-flat`, which have the same shape: a lemma that the steps are equal, then an induction on the
    fuel. RFC 02's machine returns out of fuel directly, so today's `exhausted` and `out_of_calls`, which
    would complicate the corollary for a thrown exception, should be gone by then **[inferred]**. The lemma
-   goes in `eval/lemmas/`, the corollary (`lower-refines` under `eval_ir_in`) in `lower/proofs/`. The same
-   PR takes `has_def` out of `SOURCES` in `escapes.ts`.
+   goes in `eval/lemmas/`, the corollary (`lower-refines` under `eval_ir_in`) in `lower/proofs/`. Only the
+   corollary waits for RFC 02's item 3. The same PR takes `has_def` out of `SOURCES` in `escapes.ts`.
    - Forecast: 100–150 lines.
    - **Done when:** `eval` and `lower` prove the lemma and the corollary, a planted bug is refused for
      each (the premise dropped, or the claim extended to `Unsupported` runs), the row `eval.modes-agree`
