@@ -227,9 +227,9 @@ belongs to.
   check that the planted statement is false; plant one that fails on a concrete case (#378).
 - **Don't edit the working tree while presubmit runs.** It checks that the tree is clean only at the
   start, and its later stages build from the files as they are then: a difftest's driver can be
-  built from half-written code of the next layer. Work on the next layer in a worktree, or wait; if
-  it happened, rerun the stages that ran after the edit on the commit alone, with the edits stashed
-  (#378).
+  built from half-written code of the next layer. Run it with `tools/shell/presubmit_snapshot.sh`,
+  which checks the commit in a worktree of its own, and keep working (#794); if a run in the tree was
+  edited under, rerun the stages that ran after the edit on the commit alone (#378).
 - **A git worktree outside the checkout's folder finds no Rattle.** `MODULE.bazel` and presubmit look
   for `../rattle` beside the tree, and `user.bazelrc`, which can say where else it is, is ignored by
   git, so a new worktree has none. Presubmit fails at once with "there is no Rattle checkout". In the
@@ -250,6 +250,9 @@ belongs to.
 
 ## Shell
 
+- **A daemon inherits a `flock`'s descriptor and keeps the lock:** Bazel's server, started inside a
+  locked run, held `build/presubmit_snapshot.lock` after it ended. Close the lock's fd for such
+  children (`cmd 9>&-`) (#794).
 - **A shell variable doesn't outlive its call:** each tool call is a new shell. Name scratchpad files
   by their absolute path in every call, never through a variable set in an earlier one (spill 037).
 - **Rewrite prose by exact replacement.** A regex that replaced a README bullet "up to the next `- **`"
