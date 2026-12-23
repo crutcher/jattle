@@ -29,9 +29,9 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
   (`docs/frontier/reviews/09/migration/plants.json`).
 - **Against Julia:** the generated table *is* the spec, so only a test ties it to Unicode.
   The generator reads Julia's own `isprint` on all 1,114,112 code points, so the table is Julia's as
-  written; `unicode_test` checks known values of the lookup. There is no exhaustive test of the built
-  lookup against Julia yet: RFC 09's spike has one for the general categories
-  (`docs/frontier/reviews/09/table/compare.jl`), which a driver here could reuse.
+  written; `unicode_test` checks known values of the lookup. The built lookup is compared with rc1's
+  `isprint` on all 1,114,112 code points by `docs/frontier/reviews/09/migration/compare.jl` and its
+  driver: none differ, and a run boundary moved by one is caught.
 
 ## Pitfalls
 
