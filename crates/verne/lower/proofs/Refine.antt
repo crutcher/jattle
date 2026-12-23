@@ -52,7 +52,7 @@ from Rattle.lower.crate.proofs.RevalLen use reval-len, set_local-len, undefine-l
 use Rattle.lower.specs.Scopes as sc
 from Rattle.lower.specs.Scopes use Res
 from Rattle.lower.specs.Lower use rspine
-from Rattle.syntax.types use tree-Head as Head, Call, Token as HeadToken, Comparison, Tuple, Ref, Block, Toplevel
+from Rattle.syntax.types use tree-Head as Head, Call, Token as HeadToken, Comparison, Tuple, Ref, Block, Toplevel, Curly
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwBreak, KwContinue, KwReturn, KwWhile
 from std.Logic use ◌⊎◌
 from Rattle.syntax.specs.Classes use same_head
@@ -725,25 +725,32 @@ callable-callee ci main f cl = absurd cl
 callable-callee ci base f cl = (refl, refl, refl)
 callable-callee ci core f cl = (refl, grind (cl), grind (cl))
 
--- Where a call of the builtin named `n` on `vs` leaves the walk, at statement `count xs + 1`.
-abbrev pub called : List Item → Machine → List ℕ → List Value → Walked
-called xs m n vs = elim ((rf.run_builtin n vs (Machine.process m)).0) [
-  | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process ((rf.run_builtin n vs (Machine.process m)).1) m))
-  | thrown y ↦ ended (finished (thrown y)) (with_process ((rf.run_builtin n vs (Machine.process m)).1) m)
+-- Where a call that gives `r` (its outcome and the process after) leaves the walk, at statement
+-- `count xs + 1`.
+abbrev pub called_by : List Item → Machine → Outcome × Process → Walked
+called_by xs m r = elim r.0 [
+  | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process r.1 m))
+  | thrown y ↦ ended (finished (thrown y)) (with_process r.1 m)
 ]
 
--- A builtin's call by its name `n`, walked to `called`: `invoke_r`'s flow and state.
-pub invoke-sim : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (n : List ℕ) (vs : List Value)
+-- Where a call of the builtin named `n` on `vs` leaves the walk.
+abbrev pub called : List Item → Machine → List ℕ → List Value → Walked
+called xs m n vs = called_by xs m (rf.run_builtin n vs (Machine.process m))
+
+-- A call that runs `F` on the process, walked to `called_by`: `F`'s flow and process, in `reval` too
+-- (its process is `eval_ir`'s, by `Agree`).
+pub proc-sim : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (F : Process → Outcome × Process)
     (m : Machine) (s : rv.RState)
     → Linear.items lin ≡ xs ++ (item t cs ∷ ys) → ordered lin ≡ true
     → Agree m s → count xs < length (Frame.values (Machine.frame m))
-    → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m n vs
-    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r n vs s).0 (rv.invoke_r n vs s).1
-invoke-sim lin lp xs ys t cs n vs m s is h agree room cw =
-  let R = rf.run_builtin n vs (Machine.process m) in
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called_by xs m (F (Machine.process m))
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of (F (rv.RState.process s)).0) (rv.with_process (F (rv.RState.process s)).1 s)
+proc-sim lin lp xs ys t cs F m s is h agree room cw =
+  let R = F (Machine.process m) in
   let mp = with_process R.1 m in
-  let ir : rv.invoke_r n vs s ≡ (rv.flow_of R.0, rv.with_process R.1 s) =
-    ap (λ q. (rv.flow_of (rf.run_builtin n vs q).0, rv.with_process (rf.run_builtin n vs q).1 s)) (sym agree.0) in
+  let L : rv.Flow × rv.RState = (rv.flow_of (F (rv.RState.process s)).0, rv.with_process (F (rv.RState.process s)).1 s) in
+  let RR : rv.Flow × rv.RState = (rv.flow_of R.0, rv.with_process R.1 s) in
+  let ir : L ≡ RR = ap (λ q. (rv.flow_of (F q).0, rv.with_process (F q).1 s)) (sym agree.0) in
   subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym ir)
   (elim R.0 as (λ o. R.0 ≡ o
       → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process R.1 s)) [
@@ -758,6 +765,15 @@ invoke-sim lin lp xs ys t cs n vs m s is h agree room cw =
         (1, m2, grind (cw, e2), stable, grind (agree), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
     | thrown y ↦ λ e2. (1, mp, grind (cw, e2), grind (agree.0))
   ] refl)
+
+-- A builtin's call by its name `n`, walked to `called`: `invoke_r`'s flow and state.
+pub invoke-sim : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (n : List ℕ) (vs : List Value)
+    (m : Machine) (s : rv.RState)
+    → Linear.items lin ≡ xs ++ (item t cs ∷ ys) → ordered lin ≡ true
+    → Agree m s → count xs < length (Frame.values (Machine.frame m))
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m n vs
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r n vs s).0 (rv.invoke_r n vs s).1
+invoke-sim lin lp xs ys t cs n vs m s is h agree room cw = proc-sim lin lp xs ys t cs (rf.run_builtin n vs) m s is h agree room cw
 
 pub call-walks : (lin : Linear) (md : Module) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
     → Callable md f → Linear.items lin ≡ xs ++ (item t (l_call (l_global md f ∷ ops)) ∷ ys) → AllStable lin ops vs i m
@@ -828,6 +844,81 @@ vcall-sim n f c rc md fname args cl each b =
               (call-step lin lp md xs post t fname vr.0 vs w1.1 VV.1 cl shape h w1.3 w1.4 room2)
         | rv.stopped fl ↦ λ e w1. elim fl as (λ g. fl ≡ g → VSim lin lp J (count xs + 1) vr.0 m (rv.stopped g) VV.1
               → Sim lin lp J (count xs + 2) (l_temp t) m (rv.call_vals fname (rv.stopped g, VV.1)).0 (rv.call_vals fname (rv.stopped g, VV.1)).1) [
+            | rv.threw y ↦ λ eg w2. w2
+            | rv.value x ↦ λ eg w2. absurd (values-stops (rv.reval f) rc args s x (e ∙ ap rv.stopped eg))
+            | rv.broke ↦ λ eg w2. w2
+            | rv.continued ↦ λ eg w2. w2
+            | rv.returned x ↦ λ eg w2. w2
+            | rv.starved ↦ λ eg w2. tt
+          ] refl w1
+      ] refl v1 in
+    grind (core, j2))
+
+-- `Core.apply_type` on `vs`, run on a process (#740): `Reflect.apply_type_d` on its definitions.
+abbrev pub apply_p : List Value → Process → Outcome × Process
+apply_p vs p = ((rf.apply_type_d vs (Process.defs p)).0, pr.set_defs (rf.apply_type_d vs (Process.defs p)).1 p)
+
+-- A call of `Core.apply_type` on operands that read their values, walked to `called_by`.
+pub apply-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "apply_type") ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called_by xs m (apply_p vs (Machine.process m))
+apply-walks lin xs ys t ops vs i m is st =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (global core (bytes "apply_type") ∷ operands (tables lin).0 ops)) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global core (bytes "apply_type") ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let cc : (callee_m (renumber lin) (global core (bytes "apply_type")) ≡ pure (bytes "apply_type"))
+      × (is_kwcall (global core (bytes "apply_type")) ≡ false) × (is_apply_type (global core (bytes "apply_type")) ≡ true) = (refl, refl, refl) in
+  elim (apply_p vs (Machine.process m)).0 as (λ o. (apply_p vs (Machine.process m)).0 ≡ o → walk (renumber lin) 1 (count xs + 1) m
+      ≡ elim o [
+          | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (apply_p vs (Machine.process m)).1 m))
+          | thrown y ↦ ended (finished (thrown y)) (with_process (apply_p vs (Machine.process m)).1 m)
+        ]) [
+    | ok v ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2)
+    | thrown y ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2)
+  ] refl
+
+-- That call, simulated: `apply_vals`' flow and state.
+pub apply-step : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value)
+    (m : Machine) (s : rv.RState)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "apply_type") ∷ ops)) ∷ ys) → ordered lin ≡ true
+    → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (Machine.frame m))
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.apply_vals (rv.got vs, s)).0 (rv.apply_vals (rv.got vs, s)).1
+apply-step lin lp xs ys t ops vs m s is h st agree room =
+  proc-sim lin lp xs ys t (l_call (l_global core (bytes "apply_type") ∷ ops)) (apply_p vs) m s is h agree room
+    (apply-walks lin xs ys t ops vs (count xs + 1 - 1) m is st)
+
+-- A call of `Core.apply_type` on the arguments (#740): its code does what `apply_vals` of `values_r` does.
+pub vapply-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res)
+    → Each (NodeSim n f c rc) args
+    → Simulates c rc (vcall (lw.cmp n) c core (bytes "apply_type") args) (λ s. rv.apply_vals (rv.values_r (rv.reval f) rc args s))
+vapply-sim n f c rc args each b =
+  let vr = lw.values (lw.cmp n) c args b in
+  let callst = l_call (l_global core (bytes "apply_type") ∷ vr.0) in
+  let em = lw.emit callst vr.1 in
+  let vsim = values-sim n f c rc args each b in
+  let items-em : lw.Build.items em.1 ≡ lw.Build.items vr.1 ++ (item (lw.Build.temps vr.1) callst ∷ []) = refl in
+  let ext : Extends b em.1 = ext-trans b vr.1 em.1 vsim.0 (ext-emit callst vr.1) in
+  (ext, λ post lin m s is h same room rm lab tg.
+    let lp = lw.Ctx.loops c in
+    let t = lw.Build.temps vr.1 in
+    let xs = lw.Build.items vr.1 in
+    let J = count (lw.Build.items b) + 1 in
+    let VV = rv.values_r (rv.reval f) rc args s in
+    let shape : Linear.items lin ≡ xs ++ (item t callst ∷ post) = grind (is, items-em, append_assoc) in
+    let room1 : count xs ≤ length (Frame.values (Machine.frame m)) = grind (room, items-em, count-append xs (item t callst ∷ [])) in
+    let le : J - 1 ≤ count xs + 1 - 1 = grind (vsim.0.1, count-append (lw.Build.items b) vsim.0.0) in
+    let j2 : count (lw.Build.items em.1) + 1 ≡ count xs + 2 = grind (items-em, count-append xs (item t callst ∷ [])) in
+    let v1 = vsim.1 (item t callst ∷ post) lin m s shape h same room1 (room-at c vr.1 em.1 m m s s rm (λ lt. grind) refl refl)
+      (in-range-at vr.1 em.1 lin lab (λ lt. grind)) tg in
+    let core : Sim lin lp J (count xs + 2) (l_temp t) m (rv.apply_vals VV).0 (rv.apply_vals VV).1 =
+      elim VV.0 as (λ vv. VV.0 ≡ vv → VSim lin lp J (count xs + 1) vr.0 m vv VV.1
+          → Sim lin lp J (count xs + 2) (l_temp t) m (rv.apply_vals (vv, VV.1)).0 (rv.apply_vals (vv, VV.1)).1) [
+        | rv.got vs ↦ λ e w1.
+            let room2 : count xs < length (Frame.values (Machine.frame w1.1)) = grind (room, items-em, count-append xs (item t callst ∷ []), w1.6) in
+            sim-then lin lp J (count xs + 1) (count xs + 2) (l_temp t) m w1.1 w1.0 _ _ le w1.2 w1.5 w1.6 w1.7
+              (apply-step lin lp xs post t vr.0 vs w1.1 VV.1 shape h w1.3 w1.4 room2)
+        | rv.stopped fl ↦ λ e w1. elim fl as (λ g. fl ≡ g → VSim lin lp J (count xs + 1) vr.0 m (rv.stopped g) VV.1
+              → Sim lin lp J (count xs + 2) (l_temp t) m (rv.apply_vals (rv.stopped g, VV.1)).0 (rv.apply_vals (rv.stopped g, VV.1)).1) [
             | rv.threw y ↦ λ eg w2. w2
             | rv.value x ↦ λ eg w2. absurd (values-stops (rv.reval f) rc args s x (e ∙ ap rv.stopped eg))
             | rv.broke ↦ λ eg w2. w2
@@ -4681,7 +4772,8 @@ SuppNode P c h args =
   cond (same_head h (HeadToken KwContinue)) (Unit {0}) (
   cond (same_head h (HeadToken KwReturn)) (SuppRet P c args) (
   cond (same_head h Tuple) (cond (lw.has_assign args) (Unit {0}) (Each (P c) args)) (
-  cond (same_head h Ref) (SuppRef P c args) (Unit {0}))))))))))))
+  cond (same_head h Ref) (SuppRef P c args) (
+  cond (same_head h Curly) (cond (lw.has_assign args) (Unit {0}) (Each (P c) args)) (Unit {0})))))))))))))
 
 abbrev pub Supp : ℕ → lw.Ctx → Res → Type 0
 Supp zero c r = Unit {0}
@@ -4825,6 +4917,19 @@ pub return-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InL
 return-any n c rc [] il ih sup = return-bare-sim n n c rc
 return-any n c rc (x ∷ rest) il ih sup = return-sim n n c rc x rest (ih c rc x il sup)
 
+pub curly-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n
+    → cond (lw.has_assign args) (Unit {0}) (Each (Supp n c) args)
+    → Simulates c rc (lw.curly_node (lw.cmp n) c args) (rv.curly_r (rv.reval n) rc args)
+curly-any n c rc args il ih sup =
+  elim (lw.has_assign args) as (λ q. lw.has_assign args ≡ q → Simulates c rc (lw.curly_node (lw.cmp n) c args) (rv.curly_r (rv.reval n) rc args)) [
+    | true ↦ λ e. unsup-eq c rc (lw.curly_node (lw.cmp n) c args) (rv.curly_r (rv.reval n) rc args) (λ b. grind (e)) (λ s. grind (e))
+    | false ↦ λ e.
+        sim-eq c rc (lw.curly_node (lw.cmp n) c args) (vcall (lw.cmp n) c core (bytes "apply_type") args)
+          (rv.curly_r (rv.reval n) rc args) (λ s. rv.apply_vals (rv.values_r (rv.reval n) rc args s)) (λ b. grind (e)) (λ s. grind (e))
+          (vapply-sim n n c rc args
+            (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args (cond-false (lw.has_assign args) e sup)))
+  ] refl
+
 pub tuple-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n
     → cond (lw.has_assign args) (Unit {0}) (Each (Supp n c) args)
     → Simulates c rc (lw.tuple_node (lw.cmp n) c args) (rv.tuple_r (rv.reval n) rc args)
@@ -4934,7 +5039,12 @@ main-node n c rc h args il ih sup =
                                                 | true ↦ λ e12. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.ref_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.ref_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12))
                                                     (ref-any n c rc args il ih (cond-true (same_head h Ref) e12 s11))
                                                 | false ↦ λ e12. let s12 = (cond-false (same_head h Ref) e12 s11) in
-                                                    unsup-eq c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12))
+                                                    elim (same_head h Curly) as (λ q. (same_head h Curly) ≡ q → Simulates c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args)) [
+                                                    | true ↦ λ e13. sim-eq c rc (lw.node (lw.cmp n) c h args) (lw.curly_node (lw.cmp n) c args) (rv.node_r n (rv.reval n) rc h args) (rv.curly_r (rv.reval n) rc args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13))
+                                                        (curly-any n c rc args il ih (cond-true (same_head h Curly) e13 s12))
+                                                    | false ↦ λ e13.
+                                                        unsup-eq c rc (lw.node (lw.cmp n) c h args) (rv.node_r n (rv.reval n) rc h args) (λ b. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13)) (λ s. grind (e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13))
+                                                  ] refl
                                               ] refl
                                           ] refl
                                       ] refl
