@@ -12,3 +12,4 @@ added as they come.
 |---|---|---|
 | [0001](0001-fix-proven-julia-bugs/README.md) | Verne may fix a proven bug in Julia instead of copying it | Accepted |
 | [0002](0002-prove-to-a-proxy-at-the-boundary/README.md) | Prove to a proxy at every boundary with the outside world; one thin host per real system | Accepted |
+| [0003](0003-build-our-own-surface/README.md) | Where Rattle's surface is thin, build our own clean library over its machinery | Accepted |

@@ -76,6 +76,9 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
   proxy interface and reach the real system through one thin host, by inspection and aggressive tests
   ([ADR 0002](adr/0002-prove-to-a-proxy-at-the-boundary/README.md)). Don't stop the proof short of the
   edge, and don't wait on the outside fix.
+- Where Rattle's exported surface is too thin (its `#[test]`, its lemma libraries, its std), build our own
+  clean library over its machinery and program against that
+  ([ADR 0003](adr/0003-build-our-own-surface/README.md)), not a workaround at each call site.
 
 ## Decisions and Julia's bugs
 
