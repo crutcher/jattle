@@ -1,0 +1,90 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+//! RFC 03 review, spike 2b. Spike 2's store, whose model now says which objects it still holds as
+//! well as every object it ever held. So `load` is total: it requires its object present. Three
+//! clients show what a caller proves: two allocations and a load, the same across the collection of
+//! the other object, and nothing else.
+
+use core::cell::Seen;
+use core::marker::Model;
+
+ghost { from native.List use get_elem? };
+
+#[derive(Drop)]
+pub struct Store {
+    history: Vec<Seen<u64>>,
+    slots: Vec<Option<u64>>,
+    ghost same_length: { length slots ≡ length history },
+    ghost agrees: { specs.Agrees slots history },
+}
+
+impl Model for Store {
+    ghost Value = { specs.Heap };
+    ghost Store = { λ history slots. record { objects = specs.seen history; held = slots } };
+}
+
+impl Store {
+    pub fn new() -> Store
+        ensures { result.objects ≡ [] }
+        ensures { result.held ≡ [] }
+    {
+        Store { history: Vec::new(), slots: Vec::new() }
+    }
+
+    /// A new object, present, whose handle is the count before it.
+    pub fn alloc(&mut self, v: u64) -> usize
+        ensures { self.new.objects ≡ self.old.objects ++ [ v ] }
+        ensures { self.new.held ≡ self.old.held ++ [ Some v ] }
+        ensures { result ≡ length self.old.objects }
+    {
+        let h = self.history.len();
+        self.history.push(Seen::of(&v));
+        self.slots.push(Some(v));
+        h
+    }
+
+    /// Object `h` dropped from memory, as a collector would: every object stays in the model, and
+    /// only `h` stops being present.
+    pub fn drop_object(&mut self, h: usize)
+        ensures { self.new.objects ≡ self.old.objects }
+        ensures { (k : ℕ) → k ≢ h → get_elem? self.new.held k ≡ get_elem? self.old.held k }
+        ensures { specs.present self.new h ≡ false }
+    {
+        if h < self.slots.len() {
+            self.slots[h] = None;
+        }
+    }
+
+    /// Object `h`, which must be present.
+    pub fn load(&self, h: usize) -> u64
+        requires { specs.present self.now h ≡ true }
+        ensures { get_elem? self.now.objects h ≡ Some result }
+    {
+        match self.slots[h] {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+}
+
+/// Two objects, then the first read back.
+pub fn two_and_load() -> u64
+    ensures { result ≡ 1 }
+{
+    let mut s = Store::new();
+    let a = s.alloc(1);
+    let _b = s.alloc(2);
+    s.load(a)
+}
+
+/// The same after the second object is collected: `load` needs the first still present.
+pub fn load_after_collect() -> u64
+    ensures { result ≡ 1 }
+{
+    let mut s = Store::new();
+    let a = s.alloc(1);
+    let b = s.alloc(2);
+    s.drop_object(b);
+    s.load(a)
+}

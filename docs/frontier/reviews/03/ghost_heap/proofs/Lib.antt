@@ -1,0 +1,83 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.ghost_heap.specs use seen, Agrees
+from Rattle.ghost_heap.crate.needs use impl-Store-alloc-invariant_of-self-goal, impl-Store-drop_object-invariant_of-self-goal
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a history saw, one snapshot longer.
+pub seen-snoc : {A : Type 0} (xs : List (A × ℕ)) (s : A × ℕ) → seen (xs ++ (s ∷ [])) ≡ seen xs ++ (s.1 ∷ [])
+seen-snoc [] s = refl
+seen-snoc (x ∷ xs) s = grind (seen-snoc xs s)
+
+pub seen-length : {A : Type 0} (xs : List (A × ℕ)) → length (seen xs) ≡ length xs
+seen-length [] = refl
+seen-length (x ∷ xs) = grind (seen-length xs)
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, seen-snoc, seen-length)
+
+-- A new object: the old ones still agree, and the new one is what its snapshot saw.
+pub impl-Store-alloc-invariant_of-self {𝓁} : impl-Store-alloc-invariant_of-self-goal {𝓁}
+impl-Store-alloc-invariant_of-self known =
+  let H = known.fields_of-self.history in
+  let S = known.fields_of-self.slots in
+  let x = known.of.result in
+  let hs : known.borrow-push.new ≡ H ++ (x ∷ []) = grind (known.push.ensures.value) in
+  let ss : known.borrow-push-2.new ≡ S ++ (Some known.args.v ∷ []) = grind (known.push-2.ensures.value) in
+  let seen1 : seen known.borrow-push.new ≡ seen H ++ (known.args.v ∷ []) = grind (hs, seen-snoc H x, known.of.ensures.value) in
+  let same : length S ≡ length H = known.invariant_of-self.same_length in
+  let sl : length (seen H) ≡ length H = seen-length H in
+  record {
+    same_length = grind (hs, ss, same, lengths);
+    agrees = λ i w found.
+      let cases : (i < length S) ⊎ (length S ≤ i) = omega in
+      elim cases [
+        | inl lt ↦
+            let old : get_elem? S i ≡ Some (Some w) = grind (found, ss, at_front S (Some known.args.v ∷ []) i lt) in
+            let lt2 : i < length (seen H) = grind (lt, same, sl) in
+            grind (known.invariant_of-self.agrees i w old, seen1, at_front (seen H) (known.args.v ∷ []) i lt2)
+        | inr ge ↦
+            let inside : i < length known.borrow-push-2.new = at_bound known.borrow-push-2.new i found in
+            let at : i ≡ length S + 0 = grind (inside, ss, lengths, ge) in
+            let got : get_elem? known.borrow-push-2.new i ≡ Some (Some known.args.v) = grind (ss, at_back S (Some known.args.v ∷ []) i 0 at) in
+            let wv : Some (Some known.args.v) ≡ Some (Some w) = sym got ∙ found in
+            let at2 : i ≡ length (seen H) + 0 = grind (at, same, sl) in
+            grind (wv, seen1, at_back (seen H) (known.args.v ∷ []) i 0 at2)
+      ];
+  }
+
+-- An object dropped: the slot is empty, so only the others still have to agree.
+pub impl-Store-drop_object-invariant_of-self {𝓁} : impl-Store-drop_object-invariant_of-self-goal {𝓁}
+impl-Store-drop_object-invariant_of-self known =
+  elim known.if-h-len.branch [
+    | inl way ↦
+        let S = known.fields_of-self.slots in
+        let slot_is : known.if-h-len.self-slots ≡ set S known.args.h None =
+          grind (way.self-slots-is, way.end-value, way.deref_mut.ensures.before, way.deref_mut.ensures.after) in
+        record {
+          same_length = grind (slot_is, known.invariant_of-self.same_length, lengths);
+          agrees = λ i w found.
+            let cases : (i ≡ known.args.h) ⊎ (i ≢ known.args.h) = grind_qf in
+            elim cases [
+              | inl same ↦
+                  let empty : get_elem? (set S known.args.h None) i ≡ Some None =
+                    grind (same, at_set_same S known.args.h None (grind (way.if-h-len.is, known.len.ensures.value))) in
+                  absurd (grind (found, slot_is, empty))
+              | inr other ↦
+                  grind (known.invariant_of-self.agrees i w (grind (found, slot_is, at_set_other S known.args.h i None other)))
+            ];
+        }
+    | inr way ↦ grind (way.self-slots-is, known.invariant_of-self)
+  ]

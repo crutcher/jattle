@@ -1,0 +1,63 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+//! RFC 03 review, spike 2. An object store whose model is every object ever allocated, though it
+//! physically drops some. The witness is `history`, a `Vec<Seen<u64>>`: a `Seen` is a snapshot
+//! that takes no space, so the vector holds no bytes per entry at run time. A `ghost` field can't
+//! be the witness: it is a claim about the real fields, and a model sees only those.
+
+use core::cell::Seen;
+use core::marker::Model;
+
+ghost { from native.List use get_elem? };
+
+#[derive(Drop)]
+pub struct Store {
+    history: Vec<Seen<u64>>,
+    slots: Vec<Option<u64>>,
+    ghost same_length: { length slots ≡ length history },
+    ghost agrees: { specs.Agrees slots history },
+}
+
+impl Model for Store {
+    ghost Value = { List ℕ };
+    ghost Store = { λ history slots. specs.seen history };
+}
+
+impl Store {
+    pub fn new() -> Store
+        ensures { result ≡ [] }
+    {
+        Store { history: Vec::new(), slots: Vec::new() }
+    }
+
+    /// A new object, whose handle is the count before it.
+    pub fn alloc(&mut self, v: u64) -> usize
+        ensures { self.new ≡ self.old ++ [ v ] }
+        ensures { result ≡ length self.old }
+    {
+        let h = self.history.len();
+        self.history.push(Seen::of(&v));
+        self.slots.push(Some(v));
+        h
+    }
+
+    /// Object `h` dropped from memory, as a collector would: the model is unchanged.
+    pub fn drop_object(&mut self, h: usize)
+        ensures { self.new ≡ self.old }
+    {
+        if h < self.slots.len() {
+            self.slots[h] = None;
+        }
+    }
+
+    /// Object `h`, if it is still held. The model can't say whether it is, so this can't promise it.
+    pub fn load(&self, h: usize) -> Option<u64>
+        ensures { (v : ℕ) → result ≡ Some v → get_elem? self.now h ≡ Some v }
+    {
+        if h < self.slots.len() {
+            return self.slots[h];
+        }
+        None
+    }
+}
