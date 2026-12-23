@@ -8,7 +8,8 @@
 #![total]
 #![never_panics]
 
-use types::fast::is_subtype_fast;
+use types::fast::is_subtype_fast_bd;
+use types::subtype::bound;
 use types::specific::more_specific;
 use types::{Decl, Node};
 
@@ -37,12 +38,14 @@ pub enum Dispatched {
     Ambiguous(Vec<usize>),
 }
 
-/// `a <: b`, by the faster decision, which is `is_sub` in a well-formed store (`fast-is_sub`).
-fn sub(store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
+/// `a <: b`, by the faster decision, which is `is_sub` in a well-formed store (`fast-is_sub`). `bd` is
+/// the store's bound, which the caller computes once for all of a call's questions.
+fn sub(store: &[Node], ds: &[Decl], a: u32, b: u32, bd: usize) -> bool
     requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ sa.is_sub store.now ds.now a b }
 {
-    is_subtype_fast(store, ds, a, b)
+    is_subtype_fast_bd(store, ds, a, b, bd)
 }
 
 /// Whether entry `e` is live in world `w` (`specs.live`).
@@ -58,24 +61,26 @@ pub fn live(w: u64, e: &Entry) -> bool
 }
 
 /// Whether a call of type `ct` in world `w` can run entry `e` (`specs.applicable`).
-pub fn applicable(store: &[Node], ds: &[Decl], w: u64, ct: u32, e: &Entry) -> bool
+pub fn applicable(store: &[Node], ds: &[Decl], w: u64, ct: u32, e: &Entry, bd: usize) -> bool
     requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ specs.applicable store.now ds.now w ct e.now }
 {
     if !live(w, e) {
         return false;
     }
-    sub(store, ds, ct, e.sig)
+    sub(store, ds, ct, e.sig, bd)
 }
 
 /// Whether entry `e` beats entry `f` (`specs.beats`, Julia's `jl_method_morespecific`): more
 /// specific, or, between type-equal signatures, the later.
-pub fn beats(store: &[Node], ds: &[Decl], e: &Entry, f: &Entry) -> bool
+pub fn beats(store: &[Node], ds: &[Decl], e: &Entry, f: &Entry, bd: usize) -> bool
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ specs.beats store.now ds.now e.now f.now }
 {
-    if sub(store, ds, e.sig, f.sig) & sub(store, ds, f.sig, e.sig) {
+    if sub(store, ds, e.sig, f.sig, bd) & sub(store, ds, f.sig, e.sig, bd) {
         return f.min < e.min;
     }
     more_specific(store, ds, e.sig, f.sig)
@@ -83,14 +88,15 @@ pub fn beats(store: &[Node], ds: &[Decl], e: &Entry, f: &Entry) -> bool
 
 /// The indices of the entries a call of type `ct` in world `w` can run, in order
 /// (`specs.applicables … 0`).
-fn applicables(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -> Vec<usize>
+fn applicables(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32, bd: usize) -> Vec<usize>
     requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ specs.applicables store.now ds.now w ct table.now 0 }
 {
     let mut out: Vec<usize> = Vec::new();
     let mut i: usize = 0;
     while i < table.len() {
-        if applicable(store, ds, w, ct, &table[i]) {
+        if applicable(store, ds, w, ct, &table[i], bd) {
             out.push(i);
         }
         i += 1;
@@ -99,9 +105,10 @@ fn applicables(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) ->
 }
 
 /// Whether entry `i` beats every other of `app` (`specs.wins`).
-fn wins(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize) -> bool
+fn wins(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize, bd: usize) -> bool
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ specs.wins store.now ds.now table.now app.now i }
 {
     let mut j: usize = 0;
@@ -111,7 +118,7 @@ fn wins(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize) -
             if (i >= table.len()) | (k >= table.len()) {
                 return false;
             }
-            if !beats(store, ds, &table[i], &table[k]) {
+            if !beats(store, ds, &table[i], &table[k], bd) {
                 return false;
             }
         }
@@ -121,14 +128,15 @@ fn wins(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize) -
 }
 
 /// The first of `app` that beats every other of it (`specs.first_winner`).
-fn first_winner(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize]) -> Option<usize>
+fn first_winner(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], bd: usize) -> Option<usize>
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ specs.first_winner store.now ds.now table.now app.now app.now }
 {
     let mut j: usize = 0;
     while j < app.len() {
-        if wins(store, ds, table, app, app[j]) {
+        if wins(store, ds, table, app, app[j], bd) {
             return Some(app[j]);
         }
         j += 1;
@@ -145,11 +153,13 @@ pub fn dispatch(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -
     requires wf { WellFormed store.now }
     ensures { result ≡ specs.dispatch store.now ds.now table.now w ct }
 {
-    let app = applicables(store, ds, table, w, ct);
+    // The store's bound once per call, not once for each entry's `<:` (`sa.bound` reads every node).
+    let bd = bound(store);
+    let app = applicables(store, ds, table, w, ct, bd);
     if app.len() == 0 {
         return Dispatched::NoMethod;
     }
-    match first_winner(store, ds, table, &app) {
+    match first_winner(store, ds, table, &app, bd) {
         Some(k) => Dispatched::Runs(k),
         None => Dispatched::Ambiguous(app),
     }
