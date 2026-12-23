@@ -352,4 +352,6 @@ belongs to.
 - **An alias in a spec the Rattle tactic unfolds can push a contract past its search.** Writing
   syntax's `modify` as `ix_modify` (facts' copy, #864) made `stream-glue_two`'s goal fail, though it
   never calls `modify`: one more unfolding step was enough. Keep such a spec function written out
-  and prove it equal to the library's once (`modify-is-ix`), then state its laws through that.
+  and prove it equal to the library's once (`modify-is-ix`), then state its laws through that. The same
+  contract broke again when syntax's `proofs/Lib.antt` dropped its own `leaf_span-append` (in its default
+  ruleset) for `Leaves`' copy of the same statement: leave a ruleset's lemmas where they are.
