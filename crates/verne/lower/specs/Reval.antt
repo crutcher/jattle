@@ -152,32 +152,36 @@ pub data Prep : Type 0 where
   prepped : List RArg → List RArg → Prep
   halted : Flow → Prep
 
+-- An argument added to the first pass's result: a keyword value, or a positional argument.
+abbrev pub kw_add : RArg → Prep → Prep
+kw_add x (prepped ks ps) = prepped (x ∷ ks) ps
+kw_add x (halted f) = halted f
+
+abbrev pub pos_add : RArg → Prep → Prep
+pos_add x (prepped ks ps) = prepped ks (x ∷ ps)
+pos_add x (halted f) = halted f
+
 abbrev pub add_kw_r : RArg → Prep × RState → Prep × RState
-add_kw_r x (prepped ks ps, s) = (prepped (x ∷ ks) ps, s)
-add_kw_r x (halted f, s) = (halted f, s)
+add_kw_r x q = (kw_add x q.0, q.1)
 
 abbrev pub add_pos_r : RArg → Prep × RState → Prep × RState
-add_pos_r x (prepped ks ps, s) = (prepped ks (x ∷ ps), s)
-add_pos_r x (halted f, s) = (halted f, s)
+add_pos_r x q = (pos_add x q.0, q.1)
 
 -- Julia's first pass: each argument that isn't simple, positional or an inline keyword's value,
 -- evaluated in order.
 abbrev pub prep_r : (RCtx → Res → RState → Flow × RState) → RCtx → List CallArg → RState → Prep × RState
 prep_r go c [] s = (prepped [] [], s)
 prep_r go c (i_kw v ∷ xs) s = cond (is_simple v) (add_kw_r (rlater v) (prep_r go c xs s))
-  (let r = go c v s in elim r.0 [ | value w ↦ add_kw_r (rnow w) (prep_r go c xs r.1) | other ↦ (halted other, r.1) ])
+  (cons_view flow_value (λ w p. kw_add (rnow w) p) (λ f. halted f) (go c v s) (prep_r go c xs))
 prep_r go c (i_pos a ∷ xs) s = cond (is_simple a) (add_pos_r (rlater a) (prep_r go c xs s))
-  (let r = go c a s in elim r.0 [ | value w ↦ add_pos_r (rnow w) (prep_r go c xs r.1) | other ↦ (halted other, r.1) ])
+  (cons_view flow_value (λ w p. pos_add (rnow w) p) (λ f. halted f) (go c a s) (prep_r go c xs))
 prep_r go c (i_blk es ∷ xs) s = prep_r go c xs s
 
 -- The arguments' values, those left for later read now, in order.
 abbrev pub args_r : (RCtx → Res → RState → Flow × RState) → RCtx → List RArg → RState → Vals × RState
 args_r go c [] s = (got [], s)
 args_r go c (rnow v ∷ xs) s = let rs = args_r go c xs s in (cons_vals v rs.0, rs.1)
-args_r go c (rlater a ∷ xs) s = let r = go c a s in elim r.0 [
-  | value v ↦ let rs = args_r go c xs r.1 in (cons_vals v rs.0, rs.1)
-  | other ↦ (stopped other, r.1)
-]
+args_r go c (rlater a ∷ xs) s = cons_r (go c a s) (args_r go c xs)
 
 -- `f(args...; kws...)`, in stages that each take the last one's result (#707): the first pass
 -- (`kw_prep`); the keyword values, the inline keywords' (`kw_key`) then the blocks' (`kw_blk`), and
