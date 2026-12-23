@@ -18,7 +18,9 @@
 from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
 from std.Option use Option, none, some
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌%◌
+from std.Bool use cond
+from native.Bool use eqb
 
 -- ---- The hierarchy
 
@@ -122,3 +124,146 @@ core-monad c = record {
   assoc = λ m k h. MonadCore.assoc c m k h;
   ap-bind = λ mf mx. refl;
 }
+
+-- ---- The methods, with their look-ups
+
+abbrev pub fmap : {F : Type 0 → Type 0} → ⦃fu : Functor F⦄ → {A B : Type 0} → (A → B) → F A → F B
+fmap ⦃fu⦄ g x = fu.fmap g x
+
+abbrev pub pure : {F : Type 0 → Type 0} → ⦃fu : Functor F⦄ → ⦃af : Applicative F fu⦄ → {A : Type 0} → A → F A
+pure ⦃fu⦄ ⦃af⦄ a = af.pure a
+
+abbrev pub apply : {F : Type 0 → Type 0} → ⦃fu : Functor F⦄ → ⦃af : Applicative F fu⦄ → {A B : Type 0} → F (A → B) → F A → F B
+apply ⦃fu⦄ ⦃af⦄ mf mx = af.ap mf mx
+
+-- `traverse` needs only an applicative: each element's effect, in order, the results in a list.
+abbrev pub traverse : {F : Type 0 → Type 0} → ⦃fu : Functor F⦄ → ⦃af : Applicative F fu⦄ → {A B : Type 0}
+    → (A → F B) → List A → F (List B)
+traverse ⦃fu⦄ ⦃af⦄ f [] = af.pure []
+traverse ⦃fu⦄ ⦃af⦄ f (x ∷ xs) = af.ap (af.ap (af.pure (λ b bs. b ∷ bs)) (f x)) (traverse ⦃fu = fu⦄ ⦃af = af⦄ f xs)
+
+-- ---- Monads through `MonadCore`: `Option`
+
+abbrev pub opt_bind : {A B : Type 0} → Option A → (A → Option B) → Option B
+opt_bind none k = none
+opt_bind (some a) k = k a
+
+pub opt-right-id : {A : Type 0} (m : Option A) → opt_bind m (λ a. some a) ≡ m
+opt-right-id none = refl
+opt-right-id (some a) = refl
+
+pub opt-assoc : {A B C : Type 0} (m : Option A) (k : A → Option B) (h : B → Option C)
+    → opt_bind (opt_bind m k) h ≡ opt_bind m (λ a. opt_bind (k a) h)
+opt-assoc none k h = refl
+opt-assoc (some a) k h = refl
+
+pub option-core : MonadCore Option
+option-core = record {
+  pure = λ a. some a;
+  bind = λ m k. opt_bind m k;
+  left-id = λ a k. refl;
+  right-id = λ m. opt-right-id m;
+  assoc = λ m k h. opt-assoc m k h;
+}
+
+instance pub option-functor : Functor Option
+option-functor = core-functor option-core
+
+instance pub option-applicative : Applicative Option option-functor
+unfolding option-functor
+option-applicative = core-applicative option-core
+
+instance pub option-monad : Monad Option option-functor option-applicative
+unfolding option-functor option-applicative
+option-monad = core-monad option-core
+
+-- ---- Semigroup ⊂ Monoid, indexed, as modern GHC has them
+
+pub record Semigroup (W : Type 0) : Type 0 where
+  infixr 60 ◌<>◌
+  pub ◌<>◌ : W → W → W
+  pub sassoc : (a b c : W) → (a <> b) <> c ≡ a <> (b <> c)
+
+pub record Monoid (W : Type 0) (sg : Semigroup W) : Type 0 where
+  pub mempty : W
+  pub idl : (w : W) → Semigroup.◌<>◌ sg mempty w ≡ w
+  pub idr : (w : W) → Semigroup.◌<>◌ sg w mempty ≡ w
+
+instance pub list-semigroup : {A : Type 0} → Semigroup (List A)
+list-semigroup = record { ◌<>◌ = λ a b. a ++ b; sassoc = λ a b c. append_assoc a b c }
+
+-- ---- An applicative that is no monad: `Valid`, which keeps every error
+
+-- A result, or the errors met; `ap` of two failures joins their errors (only a `Semigroup` is needed).
+pub data Valid (E : Type 0) (A : Type 0) : Type 0 where
+  ok : A → Valid E A
+  bad : E → Valid E A
+
+abbrev pub valid_map : {E A B : Type 0} → (A → B) → Valid E A → Valid E B
+valid_map f (ok a) = ok (f a)
+valid_map f (bad e) = bad e
+
+abbrev pub valid_ap : {E : Type 0} → (sg : Semigroup E) → {A B : Type 0} → Valid E (A → B) → Valid E A → Valid E B
+valid_ap sg (ok f) (ok a) = ok (f a)
+valid_ap sg (ok f) (bad e) = bad e
+valid_ap sg (bad e) (ok a) = bad e
+valid_ap sg (bad e) (bad e') = bad (Semigroup.◌<>◌ sg e e')
+
+pub valid-map-id : {E A : Type 0} (x : Valid E A) → valid_map (λ a. a) x ≡ x
+valid-map-id (ok a) = refl
+valid-map-id (bad e) = refl
+
+pub valid-map-comp : {E A B C : Type 0} (f : A → B) (g : B → C) (x : Valid E A) → valid_map (λ a. g (f a)) x ≡ valid_map g (valid_map f x)
+valid-map-comp f g (ok a) = refl
+valid-map-comp f g (bad e) = refl
+
+instance pub valid-functor : {E : Type 0} → Functor (Valid E)
+valid-functor = record { fmap = λ f x. valid_map f x; fmap-id = λ x. valid-map-id x; fmap-comp = λ f g x. valid-map-comp f g x }
+
+pub valid-identity : {E A : Type 0} (sg : Semigroup E) (v : Valid E A) → valid_ap sg (ok (λ a. a)) v ≡ v
+valid-identity sg (ok a) = refl
+valid-identity sg (bad e) = refl
+
+pub valid-interchange : {E A B : Type 0} (sg : Semigroup E) (u : Valid E (A → B)) (y : A)
+    → valid_ap sg u (ok y) ≡ valid_ap sg (ok (λ f. f y)) u
+valid-interchange sg (ok f) y = refl
+valid-interchange sg (bad e) y = refl
+
+pub valid-composition : {E A B C : Type 0} (sg : Semigroup E) (u : Valid E (B → C)) (v : Valid E (A → B)) (w : Valid E A)
+    → valid_ap sg (valid_ap sg (valid_ap sg (ok (λ g f a. g (f a))) u) v) w ≡ valid_ap sg u (valid_ap sg v w)
+valid-composition sg (ok g) (ok f) (ok a) = refl
+valid-composition sg (ok g) (ok f) (bad e) = refl
+valid-composition sg (ok g) (bad e) (ok a) = refl
+valid-composition sg (ok g) (bad e) (bad e') = refl
+valid-composition sg (bad e) (ok f) (ok a) = refl
+valid-composition sg (bad e) (ok f) (bad e') = refl
+valid-composition sg (bad e) (bad e') (ok a) = refl
+valid-composition sg (bad e1) (bad e2) (bad e3) = ap bad (Semigroup.sassoc sg e1 e2 e3)
+
+pub valid-fmap-ap : {E A B : Type 0} (sg : Semigroup E) (f : A → B) (x : Valid E A) → valid_map f x ≡ valid_ap sg (ok f) x
+valid-fmap-ap sg f (ok a) = refl
+valid-fmap-ap sg f (bad e) = refl
+
+instance pub valid-applicative : {E : Type 0} → ⦃sg : Semigroup E⦄ → Applicative (Valid E) valid-functor
+unfolding valid-functor
+valid-applicative ⦃sg⦄ = record {
+  pure = λ a. ok a;
+  ap = λ mf mx. valid_ap sg mf mx;
+  identity = λ v. valid-identity sg v;
+  homomorphism = λ f x. refl;
+  interchange = λ u y. valid-interchange sg u y;
+  composition = λ u v w. valid-composition sg u v w;
+  fmap-ap = λ f x. valid-fmap-ap sg f x;
+}
+
+-- `traverse` with `Valid` reports every failure; with `Option`, it stops at the first.
+abbrev pub even_or_bad : ℕ → Valid (List ℕ) ℕ
+even_or_bad n = cond (eqb (n % 2) 0) (ok n) (bad (n ∷ []))
+
+pub valid-traverse : traverse {F = Valid (List ℕ)} even_or_bad (1 ∷ 2 ∷ 3 ∷ []) ≡ bad (1 ∷ 3 ∷ [])
+unfolding valid-functor valid-applicative list-semigroup
+valid-traverse = refl
+
+pub option-traverse : traverse {F = Option} (λ (n : ℕ). some n) (1 ∷ 2 ∷ []) ≡ some (1 ∷ 2 ∷ [])
+unfolding option-functor option-applicative core-applicative option-core
+option-traverse = refl
