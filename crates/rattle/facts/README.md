@@ -32,7 +32,7 @@ statement does.
 `each-is-mapM`) and its generalization to an applicative is Zoo's `traverse` (`list_traverse` with instance arguments);
 `mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`), over an applicative `traverse_` (Zoo); `>=>`: `kcomp` (Control),
 `Kleisli` (Zoo); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
-`Reader`, `Writer`, `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`, `At`: `Lens`, `Affine`, `Indexed`,
+`Reader`, `Writer` (as a log in a state: `MonadWriter`), `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`, `At`: `Lens`, `Affine`, `Indexed`,
 `Map`/`at`.
 
 
@@ -56,7 +56,7 @@ statement does.
 | `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
 | `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; lens's `magnify` (a read of the part a `Lens` sees) and `zoom-read` (a read run through `zoom` leaves the state as it was); the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
 | `PlainState` | The State monad without failure (`PSt S A = S → A × S`, Haskell's `State s`): `pst-core` (its laws by computation), `get`, `gets`, `modify`; the shape of a builder threaded through a pass (#864). |
-| `Writer` | The Writer monad over a `Monoid`: `tell`, `listen`, `censor`, `tell-tell`; the shape of output that only grows (eval's trace, the parser's diagnostics) (#864). |
+| `Writer` | The Writer monad as a log kept in a state (mtl's `MonadWriter`), through a `Lens`: `tell_at` (any `Semigroup`; `tell_at-get`, `tell_at-tell_at`, `tell_at-list`), and for list logs `listen_at`, `censor_at` over any action `S → X × S`, with `told`, `listen_at-tell`, `censor_at-tell`; the shape of output that only grows (eval's trace) (#864). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
