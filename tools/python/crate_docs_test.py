@@ -58,3 +58,12 @@ class ContainersTest(unittest.TestCase):
         self.assertEqual(crate_docs.container_problems(None, {"nat"}), ["no README.md"])
         self.assertEqual(crate_docs.container_problems("[nat](nat) and [verne](verne/)", {"nat", "verne"}), [])
         self.assertEqual(crate_docs.container_problems("[nat](nat)", {"nat", "eval"}), ["doesn't link eval"])
+
+
+class UnlistedTest(unittest.TestCase):
+    def test_each_library_under_a_group_needs_its_row(self):
+        libs = [pathlib.Path("crates/math/nat"), pathlib.Path("crates/math/nat/testing"), pathlib.Path("crates/verne/eval")]
+        texts = {"math": "| [nat](nat) | x |", "verne": "| [eval](eval/) | y |"}
+        self.assertEqual(crate_docs.unlisted(libs, texts), ["crates/math/README.md doesn't list crates/math/nat/testing"])
+        texts["math"] += "\n| [nat_testing](nat/testing) | z |"
+        self.assertEqual(crate_docs.unlisted(libs, texts), [])

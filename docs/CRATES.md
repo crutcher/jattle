@@ -1,8 +1,8 @@
 # What every crate has
 
 The baseline that every crate meets: libraries, binaries, drivers, test packages and conformance
-checks (#234). A foundation library meets the stricter standard of [LIBRARIES.md](LIBRARIES.md) on
-top of this. `tools/python/crate_docs.py` checks the parts that can be checked, and presubmit runs it.
+checks (#234). A foundation library meets the stricter standard below, [the foundation standard](#the-foundation-standard),
+on top of this. `tools/python/crate_docs.py` checks the parts that can be checked, and presubmit runs it.
 
 A crate is a package with a `rattle_library` or `rattle_binary` and a `src/`. Its **kind** decides
 what its README holds:
@@ -57,5 +57,28 @@ between the summary and **How it is checked**.
   checks that it exists. The README's **How it is checked** tells the story, and the ledger lists the
   claims.
 - **Size:** under `tools/python/crate_size.py`'s budget, or with an issue to split it (#143).
-- **Listed:** a library or lemma library has a row in [LIBRARIES.md](LIBRARIES.md); a tool, in
+- **Listed:** a library has a row in its group's README (`crates/GROUP/README.md`, which
+  `crate_docs.py` checks), and a lemma library one in its crate's row; a tool, in
   [tools/README.md](../tools/README.md).
+
+## The foundation standard
+
+A foundation library, one that other crates stand on, meets this on top of the baseline. Agents are the main
+readers, so the docs let them drill down: [crates/README.md](../crates/README.md), then its group's
+README, then the library's README, then a module, then an item.
+
+- **A library's README:**
+  - a summary paragraph, with "use it when" and "not for";
+  - a module map, one line per module;
+  - quick examples;
+  - how the library is tested;
+  - "Pitfalls", which records misuse that has happened.
+- **A module** starts with a header: one summary line, then its semantics.
+- **An item:**
+  - a one-line summary;
+  - its semantics: what it promises, its contract in words, and its edge cases;
+  - an example where use isn't obvious.
+- **AnTT lemma libraries** follow the same shape: one file per concept (lists, arithmetic, bits, digits, limbs), a one-line comment per lemma, and documented rule sets.
+- **Grouping is by meaning,** not by history or by the first user.
+- **Testing:** a foundation library has tests of its own beyond its proofs, and mutation runs with tests (#117) with no unexplained survivors.
+- **Findability and misuse are defects.** A utility that existed but wasn't found when it was needed, or one that was misused and needed several rewrites, gets an issue labelled `findability`. The fix goes into the docs, a group's README or the grouping, so that it doesn't happen again.

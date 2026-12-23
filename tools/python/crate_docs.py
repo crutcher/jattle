@@ -9,7 +9,9 @@ ledger, `PROOFS.md` (#369), which `tools/python/proof_ledger.py` checks. Whether
 
 And every container level of `crates/` (#770): `crates/` itself and any directory between it and a crate
 that isn't a crate, such as a group's, has a README.md that links each crate or container directly
-inside it, as `[name](name)` or `[name](name/)`, so that the index can't fall behind.
+inside it, as `[name](name)` or `[name](name/)`, so that the index can't fall behind; and a group's
+README links every library under it (`[nat_testing](nat/testing)`), the row docs/CRATES.md's
+**Listed** asks for.
 """
 
 import pathlib
@@ -92,8 +94,34 @@ def container_problems(text, children):
     return [f"doesn't link {c}" for c in sorted(children) if f"]({c})" not in text and f"]({c}/)" not in text]
 
 
+def unlisted(libraries, readme_texts):
+    """The libraries a group's README doesn't link (#778): each library package under
+    `crates/GROUP/` needs `](PATH)` or `](PATH/)` in that group's README, PATH relative to the group."""
+    out = []
+    for package in sorted(pathlib.PurePosixPath(p) for p in libraries):
+        parts = package.parts
+        if len(parts) < 3 or parts[0] != "crates":
+            continue
+        group, rel = parts[1], "/".join(parts[2:])
+        text = readme_texts.get(group)
+        if text is not None and f"]({rel})" not in text and f"]({rel}/)" not in text:
+            out.append(f"{pathlib.PurePosixPath(*parts[:2])}/README.md doesn't list {package}")
+    return out
+
+
 def main():
     bad = 0
+    libraries = [p for p, t in crates() if kind_of(p, t) == "library"]
+    texts = {}
+    for package in libraries:
+        parts = pathlib.PurePosixPath(package).parts
+        if len(parts) >= 3:
+            readme = ROOT / pathlib.PurePosixPath(*parts[:2]) / "README.md"
+            if readme.exists():
+                texts[parts[1]] = readme.read_text()
+    for problem in unlisted(libraries, texts):
+        print(f"{problem:<48} index")
+        bad += 1
     for container, children in sorted(containers(p for p, _ in crates()).items()):
         readme = ROOT / container / "README.md"
         found = container_problems(readme.read_text() if readme.exists() else None, children)

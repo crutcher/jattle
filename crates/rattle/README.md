@@ -6,12 +6,15 @@ Verne specifics, and no dependency on a later group (math, util, verne). `tools/
 checks both; the breaks still listed in `tools/python/group_check_exceptions.txt` name the layer of
 #778 that removes each.
 
-| Crate | What it is |
+| Crate | What it gives |
 |---|---|
-| [testkit](testkit) | The bottom of the testing stack: a test's `Recorder` and a seeded `Rng`. |
-| [check](check) | Property tests in Hypothesis's style: generators over a stream of choices, with shrinking. |
-| [expect](expect) | googletest-style matchers for Rattle tests: `expect_that!`, `eq`, `elements_are!`. |
-| [testfiles](testfiles) | Files a test reads, embedded through `bazel/files.bzl`'s `rattle_files`. |
-| [corpus](corpus) | A conformance corpus: source files beside what each should give, run against a checker. |
-| [facts](facts) | Lemmas about ℕ, bits, lists and binary64, proved once for every crate. |
-| [show](show) | `Text` and `Show`, how values write themselves into failure messages. Its base 2–62 digit alphabet is Julia's, and is to move to util (#770). |
+| [testkit](testkit) | What a proved test needs: a linear failure recorder (`Recorder`) and a seeded generator (`Rng`). It re-exports `show`'s `Text` and `report`. |
+| [check](check) | Property-based testing: a test case is a stream of choices that generators draw from, and failures shrink by shrinking the stream. Generators are values (`Gen`, with `words`, `edgy`, `pick`, `one_of`, `vec_of` and tuples), and promise what they give. |
+| [expect](expect) | Matchers for tests, googletest-style: `verify_that!` (for `check` properties), `expect_that!` and `assert_that!`, over comparisons, combinators, containers, text, `Option`/`Result`, tuples and fields. Each matcher's result is proved to be its spec, and a failure says what was expected and found. |
+| [testfiles](testfiles) | Reading files in tests: `rattle_files` (`bazel/files.bzl`) embeds files as a crate of byte constants (Rattle has no `include_bytes!`), and `testfiles` splits them into lines, words and blocks, as spans proved to lie in the text, and finds files by path. `rattle_files` itself is in `bazel/files.bzl`. |
+| [corpus](corpus) | One runner for conformance corpora: pairs of a source and what it should give, checked by a `Checker`, with known differences that must still differ, and a summary. |
+| [facts](facts) | General AnTT facts that crates share: lists, ℕ (powers, gcd, division, ratios) and bits (counting ones, logic), and binary64 floats (`Floats`: what `odd` builds, a pattern's fields). Imported as `Rattle.facts.specs.Lemmas.*`. |
+| [show](show) | How values read in diagnostics: `Text` (a message built in pieces), `report` (to standard error), and `Show`, which any crate implements for its own types. Its base 2–62 digit alphabet is Julia's, and moves to util (#778). |
+
+Planned: `fuzz`, long time-budgeted runs with a corpus on `check`'s stream and shrinker (#124), and
+`bench`, timing Rattle code against a baseline (#125).

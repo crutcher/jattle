@@ -6,6 +6,17 @@ lists its crates, and each crate's README says what it offers and how it is chec
 level of `crates/` has a README that links each crate or group inside it; `tools/python/crate_docs.py`
 checks that, and `tools/python/group_check.py` checks the groups' rules.
 
+**Start here to find a utility** before writing one: rebuilding something that already exists, or
+misusing it, is the failure this index is for (a `findability` issue when it happens). The tree drills
+down: this page, a group's README (every library and lemma library, one row each), a crate's README,
+a module, an item. Before proving a general lemma, search for it: `tools/python/lemmas.py drop ∷ get_elem?`
+finds statements by the symbols they mention, across AnTT's libraries, Rattle's and these crates',
+the shared ones first. Mistakes users of these libraries have made are on
+[the pitfalls page](../docs/PITFALLS.md); the tools are indexed in [tools/README.md](../tools/README.md).
+Outside `crates/`, `tests/driver` (`driver_unproved`) is what the differential test's drivers share: what the drivers that `tools/python/difftest.py` runs share: reading standard input, splitting lines and words, writing output, and hex numbers. Unproved, for development only. To move onto `Nat`'s proved text (#140).
+
+How a library's docs are written is [docs/CRATES.md](../docs/CRATES.md)'s.
+
 The groups and their rules:
 
 - **rattle:** generic Rattle tooling, useful to any Rattle project. No Julia or Verne specifics.
