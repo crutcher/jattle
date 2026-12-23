@@ -13,13 +13,15 @@ show_value(x) = "Unsupported"
 
 
 # A program run in a fresh module, its `print` and `println` writing to a buffer: its outcome, then
-# what it printed. An exception's name stands for it; Julia's own errors that M4 reports as
+# what it printed. The buffer's `:module` is the program's, so that its names print as in Main, as
+# `julia FILE` prints them (`S`, not `Main.anonymous.S`, #740). An exception's name stands for it; Julia's own errors that M4 reports as
 # unsupported (ArgumentError, a value of another type) are `Unsupported`.
 function run(t)
     m = Module()
     io = IOBuffer()
-    Core.eval(m, :(println(xs...) = Base.println($io, xs...)))
-    Core.eval(m, :(print(xs...) = Base.print($io, xs...)))
+    out = IOContext(io, :module => m)
+    Core.eval(m, :(println(xs...) = Base.println($out, xs...)))
+    Core.eval(m, :(print(xs...) = Base.print($out, xs...)))
     result = try
         include_string(m, text_of(t))
     catch e

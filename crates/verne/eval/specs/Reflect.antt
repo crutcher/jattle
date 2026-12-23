@@ -2,17 +2,65 @@
 -- function by which every evaluator runs a builtin, `run_builtin`: `eval_ir`'s `invoke`, `reval`'s
 -- `invoke_r`, and the tree evaluator's `named_call` (on its state's definitions). One function, so that
 -- lowering's refinement theorem and Front each split on it once, not once per path.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌^◌
+from native.Bool use eqb, ltb
 from std.Bool use cond
-from std.List use List
-from Rattle.base.specs use Value, Outcome, thrown, unsupported
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in
 from Rattle.eval.specs.Process use Process, Defs, printed, set_defs
+from Rattle.types.specs.Show use show_type
+from Rattle.types.types use Node
 use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Define as d
+use Rattle.types.specs.Typeof as t
+use Rattle.types.specs.Atoms as sa
+
+-- `TypeError: in F, expected Type, got a value of type T`, for `v`, not a type, given to `F` (#768).
+abbrev pub not_type : List ℕ → Value → Outcome
+not_type f v = thrown (type_error_in f [] (bytes "Type") v)
+
+-- A value's type as the store interned it, `st`, given to `f`, the store kept in the definitions; none,
+-- or a handle past 32 bits, isn't supported.
+abbrev pub with_type : (List Node → ℕ → Outcome) → List Node × Option ℕ → Defs → Outcome × Defs
+with_type f st ds = (elim st.1 [ | some k ↦ cond (ltb k (2 ^ 32)) (f st.0 k) (thrown unsupported) | none ↦ thrown unsupported ],
+  d.with_store st.0 ds)
+
+-- `typeof(v)`: its type, interned, as a type value printed as Julia shows it. A type's own type
+-- (`DataType`, `Union`, …) isn't modelled, and isn't supported; nor is a handle past 32 bits.
+abbrev pub typeof_of : Value → Defs → Outcome × Defs
+typeof_of (typ h n) ds = (thrown unsupported, ds)
+typeof_of v ds = with_type (λ st k. ok (typ k (show_type st (Defs.decls ds) k))) (t.typeof_v (Defs.store ds) v) ds
+
+-- `isa(v, T)`: whether `v`'s type, interned, is a subtype of `T` (a type's type is `Type{T}`, so
+-- `isa(Int, Type)` holds); `TypeError` if `T` isn't a type.
+abbrev pub isa_of : Value → Value → Defs → Outcome × Defs
+isa_of v (typ h n) ds = with_type (λ st k. ok (bool (sa.is_sub st (Defs.decls ds) k h))) (t.typeof_v (Defs.store ds) v) ds
+isa_of v w ds = (not_type (bytes "isa") w, ds)
+
+-- `S <: T`: whether `S` is a subtype of `T`; `TypeError` for the first that isn't a type.
+abbrev pub sub_of : Value → Value → Defs → Outcome × Defs
+sub_of (typ a an) (typ c cn) ds = (ok (bool (sa.is_sub (Defs.store ds) (Defs.decls ds) a c)), ds)
+sub_of (typ a an) w ds = (not_type (bytes "<:") w, ds)
+sub_of v w ds = (not_type (bytes "<:") v, ds)
+
+-- An operation of one argument, or of two; another count isn't supported (Julia's `ArgumentError`).
+abbrev pub on1 : (Value → Defs → Outcome × Defs) → List Value → Defs → Outcome × Defs
+on1 f (v ∷ []) ds = f v ds
+on1 f vs ds = (thrown unsupported, ds)
+
+abbrev pub on2 : (Value → Value → Defs → Outcome × Defs) → List Value → Defs → Outcome × Defs
+on2 f (v ∷ w ∷ []) ds = f v w ds
+on2 f vs ds = (thrown unsupported, ds)
 
 -- A process operation `n` on `vs`, with the definitions `ds`: its outcome, and the definitions after (a
--- type it makes is interned into their store). None is supported yet (#740, layer 3b).
+-- type it makes is interned into their store).
 abbrev pub call_process : List ℕ → List Value → Defs → Outcome × Defs
-call_process n vs ds = (thrown unsupported, ds)
+call_process n vs ds =
+  cond (eqb (b.op_of n) 42) (on1 typeof_of vs ds)
+    (cond (eqb (b.op_of n) 43) (on2 isa_of vs ds)
+      (cond (eqb (b.op_of n) 44) (on2 sub_of vs ds) (thrown unsupported, ds)))
 
 -- The builtin named `n` on `vs`, in process `p`: a process operation on its definitions; any other on its
 -- values alone (`b.call_full`), with what it prints written.

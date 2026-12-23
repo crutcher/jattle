@@ -701,6 +701,45 @@ def gen_def_run_program(c):
     return int.from_bytes(b"\n".join(stmts), "big")
 
 
+def gen_type_run_program(c):
+    """Programs that ask about types (#740, layer 3b): up to three abstract types and two structs, each
+    under a builtin abstract type or one defined before it; then `typeof(v)`, `isa(v, T)`, `v isa T`,
+    `S <: T` and `R <: S <: T` printed, over values (integers, floats, `Bool`s, `nothing`, tuples, the
+    structs' instances, functions) and types (builtin, concrete and abstract, `Function`, and the defined
+    ones). Now and then it ends with a `TypeError`: `isa` or `<:` given a value that isn't a type."""
+    abstract = [b"Any", b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat"]
+    types = abstract + [b"Int", b"Int64", b"Bool", b"Float64", b"Nothing", b"Function", b"Unsigned"]
+    values = [b"1", b"-7", b"2.5", b"true", b"nothing", b"(1, true)", b"(2.0,)", b"((1, 2), nothing)", b"+", b"isa", b"println"]
+    stmts = []
+    for k in range(c.draw(3)):
+        name = b"A%d" % k
+        stmts.append(b"abstract type " + name + b" <: " + abstract[c.draw(len(abstract) - 1)] + b" end")
+        abstract.append(name)
+        types.append(name)
+    for k in range(c.draw(2)):
+        name = b"S%d" % k
+        stmts.append(b"struct " + name + b" <: " + abstract[c.draw(len(abstract) - 1)] + b"\n    x::Int\nend")
+        types.append(name)
+        values.append(name + b"(%d)" % c.draw(9))
+    ty = lambda: types[c.draw(len(types) - 1)]
+    val = lambda: values[c.draw(len(values) - 1)]
+    for _ in range(1 + c.draw(5)):
+        k = c.draw(4)
+        if k == 0:
+            stmts.append(b"println(typeof(" + val() + b"))")
+        elif k == 1:
+            stmts.append(b"println(isa(" + val() + b", " + ty() + b"))")
+        elif k == 2:
+            stmts.append(b"println(" + val() + b" isa " + ty() + b")")
+        elif k == 3:
+            stmts.append(b"println(" + ty() + b" <: " + ty() + b")")
+        else:
+            stmts.append(b"println(" + ty() + b" <: " + ty() + b" <: " + ty() + b")")
+    if c.draw(7) == 0:
+        stmts.append([b"isa(1, 3)", b"Int <: 2", b"2 <: Int", b"isa(nothing, 1.5)"][c.draw(3)])
+    return int.from_bytes(b"\n".join(stmts), "big")
+
+
 def gen_lower_run_program(c):
     """For lowering's runs: a quarter programs with definitions (`gen_def_run_program`), the rest M5's."""
     return gen_def_run_program(c) if c.draw(3) == 0 else gen_m5_run_program(c)
@@ -1447,7 +1486,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
               "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
-              "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
+              "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
 def size(n):
@@ -1534,6 +1573,7 @@ CRATES = {
         "ops": {
             "scopes": ["scopeknown", "scopetle"],
             "run": ["lowerrun"],
+            "types": ["typerun"],
         },
     },
     "eval": {
