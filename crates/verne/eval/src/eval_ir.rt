@@ -14,7 +14,7 @@ use crate::closest::closest;
 use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
-use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Defs, Event, Process};
+use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Process};
 use dispatch::{dispatch, Dispatched};
 use types::type_of::{type_value, typeof_value};
 use types::{intern, well_formed, Decl, Node};
@@ -781,6 +781,23 @@ fn declare_struct_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value],
     }
 }
 
+/// A mutable instance (`spec.new_cell`, #740): a new cell at the heap's end holding the arguments after
+/// the type, and a `Ref` to it as statement `i`'s value.
+fn new_cell(i: usize, d: u32, n: Vec<u8>, vs: &[Value], m: &mut Machine) -> Stepped
+    requires { 0 < length vs.now }
+    ensures { result ≡ (spec.new_cell i (d, n) (drop 1 vs.now) m.old).0 }
+    ensures { m.new ≡ (spec.new_cell i (d, n) (drop 1 vs.now) m.old).1 }
+{
+    let h = m.process.heap.len();
+    if h >= 4294967296 {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    let (_, rest) = vs.split_at(1);
+    m.process.heap.push(Cell { decl: d, name: n.clone(), fields: rest.to_vec() });
+    put_value(i, Value::Ref(d, h as u32, Box::new(n)), m);
+    Stepped::Done(Control::Next)
+}
+
 /// Statement `i`, run (`spec.step`).
 pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Stepped
     ensures { result ≡ (spec.step_with (spec.runner bodies.now depth fuel) bodies.now ci.now i st.now m.old).0 }
@@ -807,7 +824,10 @@ pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bod
                     put_value(i, v, m);
                     Stepped::Done(Control::Next)
                 }
-                None => Stepped::Fail(Exception::Unsupported),
+                None => match define::new_ref(&m.process.defs.store, &m.process.defs.decls, &vs) {
+                    Some((d, n)) => new_cell(i, d, n, &vs, m),
+                    None => Stepped::Fail(Exception::Unsupported),
+                },
             },
             Values::Fail(e) => Stepped::Fail(e),
         },
