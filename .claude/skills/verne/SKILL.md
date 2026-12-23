@@ -106,6 +106,8 @@ an index by signal, one page per strategy. Below are the idioms those moves use.
 - A library's tests that use `expect`, when `expect`'s tests use the library, live in a package of
   their own (`crates/rattle/check/tests`), or the build has a cycle.
 - `Recorder` is linear: `finish` it on every path; read `failures()` first if you need the count.
+- New tests: `testkit::Env::new().check(|log, rng| -> Result<(), Failure> total_if { ⊤ } { … }).finish()`.
+  The body can't print or panic; its checks go into the `Log` (#943). See `crates/rattle/testkit/README.md`.
 - A test with `assert_that!` declares `always io { ⊤ }`.
 
 ## Workflow
