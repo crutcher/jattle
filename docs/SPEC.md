@@ -153,13 +153,33 @@ Julia on the parse corpus and on random texts.
 ### Lowering
 
 Julia defines much of its semantics by lowering, and Verne does the same: the meaning of a program
-is the meaning of its IR. So lowering is part of the definition and has no semantic theorem. Its
-claims are structural.
+is the meaning of its IR. So lowering is part of the definition, and its own claims are structural.
+They are about expanded trees, in which no macro call is left: expanding a macro runs Julia code, so it
+belongs to running the program (M12), not to `lower`.
 
 - `lower(tree)` returns exactly `specs.lower tree`.
 - The IR it returns is well formed (`ir::well_formed`): every jump lands on a statement, every slot
   is in range, and every use of an SSA value is dominated by the statement that defines it (#102).
 - Total.
+
+A program runs one top-level statement at a time. Each is desugared, resolved with the globals that
+exist when it is reached, lowered and run, in the process that the statements before it left
+(`crates/verne/lower/specs/Run.antt`).
+
+- `run_program(fuel, top)` returns exactly `specs.run_program fuel top`: the same ending and the same
+  process, with its trace of output (`crates/verne/lower/src/run.rt:293-294`). `fuel` bounds the steps,
+  so the spec is a total function, and the claim also covers a run that stops for want of fuel.
+
+Two theorems check parts of lowering against a semantics of their own:
+
+- `lower-refines`: lowered code, run by `eval_ir`, does what `reval` does on the resolved tree. It covers
+  the statements that a program runs before its first definition (a method, `function f end`,
+  `abstract type` or `struct`), and not desugaring or scope resolution.
+- `program-lowers`: a program of M4's expressions, run by `run_program`, does what the tree evaluator
+  `eval` does.
+
+Neither covers a statement from a program's first definition on. [The crate's
+README](../crates/verne/lower/README.md) states both in full.
 
 ### Types and subtyping
 
