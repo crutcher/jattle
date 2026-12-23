@@ -172,6 +172,27 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
   - typemin;
   - an empty program.
 
+## Adding a builtin
+
+What else changes when the table gains an operation (#794 item 5, from spill 023 and #740's ops 42 to 44):
+
+- **The spec** (`specs/Builtins.antt`): its `entry` (name, operation, prints, nothrow, the least and most
+  arguments) at the end of `table`, `OPS`, its name in `fn_names`, and `core_op` if it is Core's
+  (`Core.Builtin`); a process operation (it reads the definitions) also in `proc_op`, its semantics in
+  `specs/Reflect.antt`'s `call_process`, never in `call`.
+- **The code** (`src/builtins.rt`): `OPS`, `canon`, `op_of` (and `core_op`, `proc_op`), each a chain of
+  `if`s in the table's order; a process operation's code in `src/reflect.rt`.
+- **The proofs:** `proofs/Table.antt` gains a `sound-N` per entry (copy one of the same arity) and its
+  place in `table-sound`; `proofs/Builtins.antt` answers `add_fn_decls`' loop step
+  (`fn_decls_from-step`), which the tactic stopped finding past 41 operations.
+- **What shifts:** each operation's function has a declaration (`fn_decls`), so a new one moves every
+  program-defined declaration up by one: a test that writes a declaration's number must read it from
+  `types::builtins::COUNT` and `OPS`, never a literal (spill 023).
+- **What it reaches for free:** Base's names (`base_name` reads `op_of`), the function value and how it
+  prints (`fn_of_op`, `shown`), and calls through values (`value_op`).
+- **Checks:** a conformance program for the value and its calls, and the difftest operation that
+  generates its calls (`difftest.py eval call` for a pure builtin, `lower types` for a process one).
+
 ## Pitfalls
 
 - **Julia doesn't evaluate a chain left to right.** In `a < b < c`, a compound `b` runs before
