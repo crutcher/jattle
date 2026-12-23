@@ -1,0 +1,366 @@
+-- Spike for RFC 02's review (docs/frontier/rfcs/02-the-machine.md, scratch, 2026-12-23): `eval_ir` as
+-- a machine with an explicit stack, stated beside today's recursive runner without changing it.
+--
+-- The running activation is today's `Machine` (frame, process, world), unchanged. The callers waiting
+-- for it are a list beside it, in `State`. `s_step` is frame-local by its type: a call into a method's
+-- body returns `s_call` with the callee's entry machine, and only `move` pushes and pops. The depth
+-- limit is the room left above the stack, `lim`.
+--
+-- What it checks:
+-- - `s_step-none`: with no method bodies (every run lowering's theorem covers), the frame-local step
+--   is today's `step`.
+-- - `s_run-flat`: so the machine's run with no bodies is today's `run_from`, and `walk`, `Sim` and the
+--   rest of `Refine.antt` are about the machine as they stand.
+-- - `move-above`, `s_walk-above`: a run above any stack `k` is the same run with `length k` less room,
+--   until it returns from its bottom activation (the stack-generic lemma a proof of calls needs).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, lengths
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, ok, thrown, unsupported, stack_overflow, method_candidates, method_ambiguity
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, call, assign, Target, Rhs, rhs_call, rhs_atom
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, step, step_with, runner, depth,
+    run_from, run_from_with, stmt_at, read_m, invoke, stored, store, call_entry, args_for, call_type, prog_bodies,
+    fn_of, fn_name, is_typ, has_bodies, is_kwcall, kwcall_m, by_name, builtin_call, with_process, call_with,
+    user_call, rhs_with
+from Rattle.eval.specs.Monad use Step, done, fail, MS, pure, bind, throw, traverse
+from Rattle.eval.specs.Process use Process
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.EvalIr as EvalIr
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Define as d
+use Rattle.types.specs.Sets as ss
+use Rattle.dispatch.specs as dp
+use Rattle.eval.specs.Ambiguity as am
+use Rattle.eval.specs.Closest as cl
+from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous
+
+-- ---- The frame-local step
+
+-- What a call gives its statement: a value now, or a method's body to enter, with the callee's machine.
+pub data Called : Type 0 where
+  now : Value → Called
+  enter : CodeInfo → Machine → Called
+
+abbrev pub now_m : MS Machine Value → MS Machine Called
+now_m k m = elim (k m).0 [ | done v ↦ (done (now v), (k m).1) | fail y ↦ (fail y, (k m).1) ]
+
+-- `apply` (EvalIr.antt), the body not run: the dispatch, the store it interns, and the callee's entry.
+abbrev pub s_apply : Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Called
+s_apply bs dl fv vs m =
+  let p = Machine.process m in
+  let defs = Process.defs p in
+  let ty = call_type (pr.Defs.store defs) fv vs in
+  let m2 = with_process (pr.set_defs (d.with_store ty.0 defs) p) m in
+  elim ty.1 [
+    | none ↦ (fail unsupported, m2)
+    | some ct ↦ cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
+        (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (Machine.world m) ct) [
+          | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
+              | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
+                  | some body ↦ elim (args_for body vs) [
+                      | some xs ↦ (done (enter body (call_entry body (fv ∷ xs) m2)), m2)
+                      | none ↦ (fail unsupported, m2)
+                    ]
+                  | none ↦ (fail unsupported, m2)
+                ]
+              | none ↦ (fail unsupported, m2)
+            ]
+          | NoMethod ↦ (fail (method_candidates (fn_name fv) vs
+              (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct) (is_typ fv)), m2)
+          | Ambiguous a ↦
+              let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
+              (fail (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
+        ])
+        (fail unsupported, m2)
+  ]
+
+-- `user_call`, with `s_apply`.
+abbrev pub s_user_call : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
+s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
+    | some n ↦ now_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs))
+    | none ↦ elim (fn_of fv) [
+        | some dl ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_apply bs dl fv vs)) (throw unsupported)
+        | none ↦ throw unsupported
+      ]
+  ])
+
+abbrev pub s_call_with : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
+s_call_with bs ci [] = throw unsupported
+s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (now_m (kwcall_m ci args))
+  (cond (by_name f) (now_m (builtin_call ci f args)) (s_user_call bs ci f args))
+
+abbrev pub s_rhs_with : Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Called
+s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
+s_rhs_with bs ci (rhs_atom x) = now_m (read_m ci x)
+
+-- Where a callee's value goes in its caller: statement `i`'s value (`%i = f(x)`), or an assignment's
+-- target (`x = f(y)`, which 1.14 lowers too).
+pub data Dest : Type 0 where
+  to_ssa : ℕ → Dest
+  to_place : Target → Dest
+
+-- Where control goes after a statement: today's `Control`, or into a method's body.
+pub data SControl : Type 0 where
+  plain : Control → SControl
+  s_call : CodeInfo → Machine → Dest → SControl
+
+abbrev pub plain_m : MS Machine Control → MS Machine SControl
+plain_m k m = elim (k m).0 [ | done c ↦ (done (plain c), (k m).1) | fail y ↦ (fail y, (k m).1) ]
+
+-- A value delivered to where it goes.
+abbrev pub deliver : Dest → Value → MS Machine Control
+deliver (to_ssa i) v = stored i v
+deliver (to_place t) v = store t v
+
+abbrev pub on_called : Dest → Called → MS Machine SControl
+on_called dst (now v) = plain_m (deliver dst v)
+on_called dst (enter body cm) = pure (s_call body cm dst)
+
+-- Statement `i`, run in the running activation only. Statements other than calls are today's.
+abbrev pub s_step : Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine SControl
+s_step bs ci i (call xs) = bind (s_call_with bs ci xs) (on_called (to_ssa i))
+s_step bs ci i (assign t x) = bind (s_rhs_with bs ci x) (on_called (to_place t))
+s_step bs ci i st = plain_m (step_with (runner bs depth 0) bs ci i st)
+
+-- ---- The machine
+
+-- A caller waiting for its callee: its code, where it goes on, its frame and world, and where the
+-- value goes.
+pub record Suspended : Type 0 where
+  pub code : CodeInfo
+  pub pc : ℕ
+  pub frame : Frame
+  pub world : ℕ
+  pub dest : Dest
+
+pub record State : Type 0 where
+  pub code : CodeInfo
+  pub pc : ℕ
+  pub m : Machine
+  pub callers : List Suspended
+
+-- After one move: running on, or stopped with how the run ends.
+pub data Moved : Type 0 where
+  going : State → Moved
+  stopped : Result → Machine → Moved
+
+-- The caller's frame and world again, with the process its callee left.
+abbrev pub resumed : Suspended → Machine → Machine
+resumed c m = record { frame = Suspended.frame c; process = Machine.process m; world = Suspended.world c }
+
+-- A callee returned `v` to caller `c`, with `cs` below it.
+abbrev pub returned_to : Suspended → List Suspended → Value → Machine → Moved
+returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
+  | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs })
+  | fail y ↦ stopped (finished (thrown y)) (deliver (Suspended.dest c) v (resumed c m)).1
+]
+
+-- The caller, suspended at a call: it goes on after the statement.
+abbrev pub suspend : CodeInfo → ℕ → Machine → Dest → Suspended
+suspend ci i m dst = record { code = ci; pc = suc i; frame = Machine.frame m; world = Machine.world m; dest = dst }
+
+-- A step's control, in the machine: a call pushes the running activation (with room for `lim` more
+-- callers), a return pops it.
+abbrev pub moved : ℕ → CodeInfo → ℕ → List Suspended → SControl → Machine → Moved
+moved lim ci i cs (plain next) m = going (record { code = ci; pc = suc i; m = m; callers = cs })
+moved lim ci i cs (plain (jump l)) m = going (record { code = ci; pc = l; m = m; callers = cs })
+moved lim ci i [] (plain (returned v)) m = stopped (finished (ok v)) m
+moved lim ci i (c0 ∷ cs) (plain (returned v)) m = returned_to c0 cs v m
+moved lim ci i cs (s_call body cm dst) m = cond (ltb (length cs) lim)
+  (going (record { code = body; pc = 1; m = cm; callers = suspend ci i m dst ∷ cs }))
+  (stopped (finished (thrown stack_overflow)) m)
+
+-- One move: a step of the running activation; a throw ends the run (no handlers yet).
+abbrev pub move : ℕ → Option (List CodeInfo) → State → Moved
+move lim bs s = elim (stmt_at (State.code s) (State.pc s)) [
+  | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+  | some st ↦ elim (s_step bs (State.code s) (State.pc s) st (State.m s)).0 [
+      | done c ↦ moved lim (State.code s) (State.pc s) (State.callers s) c (s_step bs (State.code s) (State.pc s) st (State.m s)).1
+      | fail y ↦ stopped (finished (thrown y)) (s_step bs (State.code s) (State.pc s) st (State.m s)).1
+    ]
+]
+
+-- `f` moves at most: one budget for the whole run, callees included (#664).
+abbrev pub s_run : ℕ → ℕ → Option (List CodeInfo) → State → Result × Machine
+s_run zero lim bs s = (out_of_fuel, State.m s)
+s_run (suc f) lim bs s = elim (move lim bs s) [ | going s2 ↦ s_run f lim bs s2 | stopped r m ↦ (r, m) ]
+
+abbrev pub start : CodeInfo → ℕ → Machine → State
+start ci i m = record { code = ci; pc = i; m = m; callers = [] }
+
+-- ---- With no bodies, the machine is today's `run_from`
+
+-- `now_m` commutes with `bind`.
+pub now_m-bind : {A : Type 0} (k : MS Machine A) (g : A → MS Machine Value) (m : Machine)
+    → now_m (bind k g) m ≡ bind k (λ a. now_m (g a)) m
+now_m-bind {A} k g m = elim (k m).0 as (λ x. (k m).0 ≡ x → now_m (bind k g) m ≡ bind k (λ a. now_m (g a)) m) [
+    | done a ↦ λ e. grind (e)
+    | fail y ↦ λ e. grind (e)
+  ] refl
+
+-- `bind` at one state, from its first step's value there.
+pub bind-at : {A B : Type 0} (k k2 : MS Machine A) (g : A → MS Machine B) (m : Machine) → k m ≡ k2 m → bind k g m ≡ bind k2 g m
+bind-at {A} {B} k k2 g m e =
+  let after : Step A × Machine → Step B × Machine = λ r. elim r.0 [ | done a ↦ g a r.1 | fail y ↦ (fail y, r.1) ] in
+  ap after e
+
+-- With no bodies, a user call is today's: a builtin's value, or `Unsupported`.
+pub s_user_call-none : (ci : CodeInfo) (g : Operand) (args : List Operand) (m : Machine)
+    → s_user_call none ci g args m ≡ now_m (user_call (runner none depth 0) none ci g args) m
+s_user_call-none ci g args m =
+  elim (read_m ci g m).0 as (λ x. (read_m ci g m).0 ≡ x → s_user_call none ci g args m ≡ now_m (user_call (runner none depth 0) none ci g args) m) [
+    | done fv ↦ λ e.
+        elim (b.builtin_of fv) as (λ o. b.builtin_of fv ≡ o → s_user_call none ci g args m ≡ now_m (user_call (runner none depth 0) none ci g args) m) [
+          | some n ↦ λ h. grind (e, h)
+          | none ↦ λ h. elim (fn_of fv) as (λ o2. fn_of fv ≡ o2 → s_user_call none ci g args m ≡ now_m (user_call (runner none depth 0) none ci g args) m) [
+              | some dl ↦ λ h2. grind (e, h, h2)
+              | none ↦ λ h2. grind (e, h, h2)
+            ] refl
+        ] refl
+    | fail y ↦ λ e. grind (e)
+  ] refl
+
+pub s_call_with-none : (ci : CodeInfo) (xs : List Operand) (m : Machine)
+    → s_call_with none ci xs m ≡ now_m (call_with (runner none depth 0) none ci xs) m
+s_call_with-none ci [] m = refl
+s_call_with-none ci (f ∷ args) m =
+  elim (is_kwcall f) as (λ x. is_kwcall f ≡ x → s_call_with none ci (f ∷ args) m ≡ now_m (call_with (runner none depth 0) none ci (f ∷ args)) m) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e. elim (by_name f) as (λ y. by_name f ≡ y → s_call_with none ci (f ∷ args) m ≡ now_m (call_with (runner none depth 0) none ci (f ∷ args)) m) [
+        | true ↦ λ e2. grind (e, e2)
+        | false ↦ λ e2. grind (e, e2, s_user_call-none ci f args m)
+      ] refl
+  ] refl
+
+pub s_rhs_with-none : (ci : CodeInfo) (x : Rhs) (m : Machine)
+    → s_rhs_with none ci x m ≡ now_m (rhs_with (runner none depth 0) none ci x) m
+s_rhs_with-none ci (rhs_call xs) m = s_call_with-none ci xs m
+s_rhs_with-none ci (rhs_atom x) m = refl
+
+-- A call's value, delivered now, is the statement's store.
+pub on_called-now : (dst : Dest) (k : MS Machine Value) (m : Machine)
+    → bind (now_m k) (on_called dst) m ≡ plain_m (bind k (deliver dst)) m
+on_called-now dst k m = elim (k m).0 as (λ x. (k m).0 ≡ x → bind (now_m k) (on_called dst) m ≡ plain_m (bind k (deliver dst)) m) [
+    | done v ↦ λ e. grind (e)
+    | fail y ↦ λ e. grind (e)
+  ] refl
+
+-- **Frame-local, as before:** with no bodies, the machine's step is today's `step`.
+pub s_step-none : (ci : CodeInfo) (i : ℕ) (st : Stmt) (m : Machine) → s_step none ci i st m ≡ plain_m (step ci i st) m
+s_step-none ci i (call xs) m =
+  bind-at (s_call_with none ci xs) (now_m (call_with (runner none depth 0) none ci xs)) (on_called (to_ssa i)) m (s_call_with-none ci xs m)
+  ∙ on_called-now (to_ssa i) (call_with (runner none depth 0) none ci xs) m
+s_step-none ci i (assign t x) m =
+  bind-at (s_rhs_with none ci x) (now_m (rhs_with (runner none depth 0) none ci x)) (on_called (to_place t)) m (s_rhs_with-none ci x m)
+  ∙ on_called-now (to_place t) (rhs_with (runner none depth 0) none ci x) m
+s_step-none ci i st m = refl
+
+-- **The run is today's:** with no bodies and nothing below it, the machine runs as `run_from`, whatever
+-- its room.
+pub s_run-flat : (f : ℕ) (lim : ℕ) (ci : CodeInfo) (i : ℕ) (m : Machine) → s_run f lim none (start ci i m) ≡ run_from ci f i m
+s_run-flat zero lim ci i m = refl
+s_run-flat (suc f) lim ci i m =
+  elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → s_run (suc f) lim none (start ci i m) ≡ run_from ci (suc f) i m) [
+    | none ↦ λ e. grind (e)
+    | some st ↦ λ e.
+        let sn = s_step-none ci i st m in
+        elim (step ci i st m).0 as (λ x. (step ci i st m).0 ≡ x → s_run (suc f) lim none (start ci i m) ≡ run_from ci (suc f) i m) [
+          | done c ↦ λ dd. elim c as (λ y. c ≡ y → s_run (suc f) lim none (start ci i m) ≡ run_from ci (suc f) i m) [
+              | next ↦ λ q. grind (e, sn, dd, q, s_run-flat f lim ci (suc i) (step ci i st m).1)
+              | jump l ↦ λ q. grind (e, sn, dd, q, s_run-flat f lim ci l (step ci i st m).1)
+              | returned v ↦ λ q. grind (e, sn, dd, q)
+            ] refl
+          | fail y ↦ λ dd. grind (e, sn, dd)
+        ] refl
+  ] refl
+
+-- ---- Above any stack
+
+-- A state with `k` below its callers.
+abbrev pub above : List Suspended → State → State
+above k s = record { code = State.code s; pc = State.pc s; m = State.m s; callers = State.callers s ++ k }
+
+-- What a move becomes above `k`: the same, except that a return from the bottom activation returns to
+-- `k`'s top.
+abbrev pub lifted : List Suspended → Moved → Moved
+lifted k (going s) = going (above k s)
+lifted k (stopped r m) = elim r [
+  | finished o ↦ elim o [
+      | ok v ↦ elim k [ | [] ↦ stopped (finished (ok v)) m | c0 ∷ cs ↦ returned_to c0 cs v m ]
+      | thrown y ↦ stopped (finished (thrown y)) m
+    ]
+  | out_of_fuel ↦ stopped out_of_fuel m
+]
+
+-- A control step above `k`, with `length k` more room.
+pub moved-above : (lim : ℕ) (ci : CodeInfo) (i : ℕ) (cs k : List Suspended) (c : SControl) (m : Machine)
+    → moved (lim + length k) ci i (cs ++ k) c m ≡ lifted k (moved lim ci i cs c m)
+moved-above lim ci i cs k (plain next) m = refl
+moved-above lim ci i cs k (plain (jump l)) m = refl
+moved-above lim ci i [] k (plain (returned v)) m = elim k as (λ k2. moved (lim + length k2) ci i ([] ++ k2) (plain (returned v)) m ≡ lifted k2 (moved lim ci i [] (plain (returned v)) m)) [
+    | [] ↦ refl
+    | c0 ∷ ks ↦ refl
+  ]
+moved-above lim ci i (c0 ∷ cs) k (plain (returned v)) m =
+  elim (deliver (Suspended.dest c0) v (resumed c0 m)).0
+    as (λ x. (deliver (Suspended.dest c0) v (resumed c0 m)).0 ≡ x → moved (lim + length k) ci i ((c0 ∷ cs) ++ k) (plain (returned v)) m ≡ lifted k (moved lim ci i (c0 ∷ cs) (plain (returned v)) m)) [
+    | done k2 ↦ λ e. grind (e)
+    | fail y ↦ λ e. grind (e)
+  ] refl
+moved-above lim ci i cs k (s_call body cm dst) m =
+  let room : ltb (length (cs ++ k)) (lim + length k) ≡ ltb (length cs) lim = grind (lengths) in
+  elim (ltb (length cs) lim) as (λ x. ltb (length cs) lim ≡ x → moved (lim + length k) ci i (cs ++ k) (s_call body cm dst) m ≡ lifted k (moved lim ci i cs (s_call body cm dst) m)) [
+    | true ↦ λ e. grind (e, room)
+    | false ↦ λ e. grind (e, room)
+  ] refl
+
+-- **The stack-generic lemma, one move:** a move above any stack `k` is the same move with `length k`
+-- more room.
+pub move-above : (lim : ℕ) (bs : Option (List CodeInfo)) (k : List Suspended) (s : State)
+    → move (lim + length k) bs (above k s) ≡ lifted k (move lim bs s)
+move-above lim bs k s =
+  elim (stmt_at (State.code s) (State.pc s)) as (λ o. stmt_at (State.code s) (State.pc s) ≡ o → move (lim + length k) bs (above k s) ≡ lifted k (move lim bs s)) [
+    | none ↦ λ e. grind (e)
+    | some st ↦ λ e.
+        elim (s_step bs (State.code s) (State.pc s) st (State.m s)).0
+          as (λ x. (s_step bs (State.code s) (State.pc s) st (State.m s)).0 ≡ x → move (lim + length k) bs (above k s) ≡ lifted k (move lim bs s)) [
+          | done c ↦ λ dd. grind (e, dd, moved-above lim (State.code s) (State.pc s) (State.callers s) k c (s_step bs (State.code s) (State.pc s) st (State.m s)).1)
+          | fail y ↦ λ dd. grind (e, dd)
+        ] refl
+  ] refl
+
+-- `n` moves, stopping where the run stops.
+abbrev pub s_walk : ℕ → ℕ → Option (List CodeInfo) → State → Moved
+s_walk zero lim bs s = going s
+s_walk (suc n) lim bs s = elim (move lim bs s) [ | going s2 ↦ s_walk n lim bs s2 | stopped r m ↦ stopped r m ]
+
+-- **The stack-generic lemma:** a walk that is still running is the same walk above any stack `k`, with
+-- `length k` more room.
+pub s_walk-above : (n lim : ℕ) (bs : Option (List CodeInfo)) (k : List Suspended) (s s2 : State)
+    → s_walk n lim bs s ≡ going s2 → s_walk n (lim + length k) bs (above k s) ≡ going (above k s2)
+s_walk-above zero lim bs k s s2 h =
+  let same : s ≡ s2 = cc (h) in
+  ap (λ x. going (above k x)) same
+s_walk-above (suc n) lim bs k s s2 h =
+  elim (move lim bs s) as (λ x. move lim bs s ≡ x → s_walk (suc n) (lim + length k) bs (above k s) ≡ going (above k s2)) [
+    | going s3 ↦ λ e.
+        let h3 : s_walk n lim bs s3 ≡ going s2 = grind (e, h) in
+        grind (e, move-above lim bs k s, s_walk-above n lim bs k s3 s2 h3)
+    | stopped r m ↦ λ e. absurd (cc (e, h))
+  ] refl
+
+-- ---- `eval_ir` as the machine
+
+-- `CodeInfo` run by the machine from its first statement, with no bodies and the depth's room: how it
+-- ends, and the process after (`eval_ir`'s shape).
+abbrev pub s_eval_ir : ℕ → CodeInfo → Process → Result × Process
+s_eval_ir fuel ci p = let r = s_run fuel depth none (start ci 1 (EvalIr.entry ci p)) in (r.0, Machine.process r.1)
+
+-- It is today's `eval_ir`.
+pub s_eval_ir-flat : (fuel : ℕ) (ci : CodeInfo) (p : Process) → s_eval_ir fuel ci p ≡ EvalIr.eval_ir fuel ci p
+s_eval_ir-flat fuel ci p = ap (λ r. (r.0, Machine.process r.1)) (s_run-flat fuel depth ci 1 (EvalIr.entry ci p))
