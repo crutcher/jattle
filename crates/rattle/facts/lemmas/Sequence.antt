@@ -2,13 +2,14 @@
 -- as `List`: `toList` and `fromList` undo each other, and `toList` takes the functor's `fmap` to
 -- `map`. Everything else is derived and lawful from those laws alone: `traverse` (so it is
 -- `Traversable`), `foldMap` (so it is `Foldable`), its length, and an optional part at each index
--- (`seq_ix`, an `Affine`: an index may be out of range). Instances: `List` itself, and a list kept
+-- (`seq_ix`, an `Affine`: an index may be out of range; together, `Indexed`). Instances: `List` itself, and a list kept
 -- reversed (the shape of a `Vec` used as a stack, see Lists.antt).
 from Prim.Native.Nat use ℕ, suc, zero
 from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
 from std.Option use Option, none, some, get_or, none-ne-some
 from std.List use List, [], ◌∷◌, ◌++◌, map, map-map, map-id, map-append, reverse, reverse-append, reverse-reverse
-from native.List use length
+from native.List use length, get_elem?, set
+from Rattle.facts.specs.Lemmas.Map use Indexed
 from Rattle.facts.specs.Lemmas.Lens use Affine, replace
 from Rattle.facts.specs.Lemmas.Zoo use Functor, Applicative, Traversable, Foldable, Semigroup, Monoid, id-functor, id-applicative,
     list_traverse, list-t-identity, list-fmap-traverse, list_foldMap, list-functor
@@ -44,45 +45,59 @@ seq_length sq s = length (Sequence.toList sq s)
 
 -- ---- An optional part at each index
 
-abbrev pub ix_get : {A : Type 0} → ℕ → List A → Option A
-ix_get zero [] = none
-ix_get (suc i) [] = none
-ix_get zero (x ∷ xs) = some x
-ix_get (suc i) (x ∷ xs) = ix_get i xs
+-- On a list, native `get_elem?` and `set`: `set` past the end changes nothing. (These are what reval's
+-- locals use.)
+pub ix-preview-set : {A : Type 0} (xs : List A) (i : ℕ) (a : A) → get_elem? (set xs i a) i ≡ replace a (get_elem? xs i)
+ix-preview-set [] i a = refl
+ix-preview-set (x ∷ xs) zero a = refl
+ix-preview-set (x ∷ xs) (suc i) a = ix-preview-set xs i a
 
-abbrev pub ix_set : {A : Type 0} → ℕ → A → List A → List A
-ix_set zero a [] = []
-ix_set (suc i) a [] = []
-ix_set zero a (x ∷ xs) = a ∷ xs
-ix_set (suc i) a (x ∷ xs) = x ∷ ix_set i a xs
+pub ix-set-preview : {A : Type 0} (xs : List A) (i : ℕ) (a : A) → get_elem? xs i ≡ some a → set xs i a ≡ xs
+ix-set-preview [] i a h = refl
+ix-set-preview (x ∷ xs) zero a h = ap (λ y. y ∷ xs) (sym (ap (λ o. get_or o x) h))
+ix-set-preview (x ∷ xs) (suc i) a h = ap (λ r. x ∷ r) (ix-set-preview xs i a h)
 
-pub ix-preview-set : {A : Type 0} (i : ℕ) (a : A) (xs : List A) → ix_get i (ix_set i a xs) ≡ replace a (ix_get i xs)
-ix-preview-set zero a [] = refl
-ix-preview-set (suc i) a [] = refl
-ix-preview-set zero a (x ∷ xs) = refl
-ix-preview-set (suc i) a (x ∷ xs) = ix-preview-set i a xs
+pub ix-set-set : {A : Type 0} (xs : List A) (i : ℕ) (a b : A) → set (set xs i a) i b ≡ set xs i b
+ix-set-set [] i a b = refl
+ix-set-set (x ∷ xs) zero a b = refl
+ix-set-set (x ∷ xs) (suc i) a b = ap (λ r. x ∷ r) (ix-set-set xs i a b)
 
-pub ix-set-preview : {A : Type 0} (i : ℕ) (a : A) (xs : List A) → ix_get i xs ≡ some a → ix_set i a xs ≡ xs
-ix-set-preview zero a [] h = refl
-ix-set-preview (suc i) a [] h = refl
-ix-set-preview zero a (x ∷ xs) h = ap (λ y. y ∷ xs) (sym (ap (λ o. get_or o x) h))
-ix-set-preview (suc i) a (x ∷ xs) h = ap (λ r. x ∷ r) (ix-set-preview i a xs h)
+pub ix-other-list : {A : Type 0} (xs : List A) (j k : ℕ) (a : A) → ¬ (j ≡ k) → get_elem? (set xs j a) k ≡ get_elem? xs k
+ix-other-list [] j k a ne = refl
+ix-other-list (x ∷ xs) zero zero a ne = absurd (ne refl)
+ix-other-list (x ∷ xs) zero (suc k) a ne = refl
+ix-other-list (x ∷ xs) (suc j) zero a ne = refl
+ix-other-list (x ∷ xs) (suc j) (suc k) a ne = ix-other-list xs j k a (λ p. ne (ap suc p))
 
-pub ix-set-set : {A : Type 0} (i : ℕ) (a b : A) (xs : List A) → ix_set i b (ix_set i a xs) ≡ ix_set i b xs
-ix-set-set zero a b [] = refl
-ix-set-set (suc i) a b [] = refl
-ix-set-set zero a b (x ∷ xs) = refl
-ix-set-set (suc i) a b (x ∷ xs) = ap (λ r. x ∷ r) (ix-set-set i a b xs)
+-- A list's slots: `Indexed` by position, the parts exactly native `get_elem?` and `set`.
+abbrev pub list-indexed : {A : Type 0} → Indexed ℕ A (List A)
+list-indexed = record {
+  ix = λ i. record {
+    preview = λ xs. get_elem? xs i;
+    set = λ a xs. set xs i a;
+    preview-set = λ a xs. ix-preview-set xs i a;
+    set-preview = λ a xs h. ix-set-preview xs i a h;
+    set-set = λ a b xs. ix-set-set xs i a b;
+  };
+  ix-other = λ j k a xs ne. ix-other-list xs j k a ne;
+}
 
 -- The element at an index, as an optional part, for any sequence (through its list).
 abbrev pub seq_ix : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {A : Type 0} → ℕ → Affine (T A) A
 seq_ix sq i = record {
-  preview = λ s. ix_get i (Sequence.toList sq s);
-  set = λ a s. Sequence.fromList sq (ix_set i a (Sequence.toList sq s));
-  preview-set = λ a s. ap (λ xs. ix_get i xs) (Sequence.to-from sq (ix_set i a (Sequence.toList sq s))) ∙ ix-preview-set i a (Sequence.toList sq s);
-  set-preview = λ a s h. ap (λ xs. Sequence.fromList sq xs) (ix-set-preview i a (Sequence.toList sq s) h) ∙ Sequence.from-to sq s;
-  set-set = λ a b s. ap (λ xs. Sequence.fromList sq (ix_set i b xs)) (Sequence.to-from sq (ix_set i a (Sequence.toList sq s)))
-    ∙ ap (λ xs. Sequence.fromList sq xs) (ix-set-set i a b (Sequence.toList sq s));
+  preview = λ s. get_elem? (Sequence.toList sq s) i;
+  set = λ a s. Sequence.fromList sq (set (Sequence.toList sq s) i a);
+  preview-set = λ a s. ap (λ xs. get_elem? xs i) (Sequence.to-from sq (set (Sequence.toList sq s) i a)) ∙ ix-preview-set (Sequence.toList sq s) i a;
+  set-preview = λ a s h. ap (λ xs. Sequence.fromList sq xs) (ix-set-preview (Sequence.toList sq s) i a h) ∙ Sequence.from-to sq s;
+  set-set = λ a b s. ap (λ xs. Sequence.fromList sq (set xs i b)) (Sequence.to-from sq (set (Sequence.toList sq s) i a))
+    ∙ ap (λ xs. Sequence.fromList sq xs) (ix-set-set (Sequence.toList sq s) i a b);
+}
+
+-- Every sequence is `Indexed` by position.
+pub seq-indexed : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {A : Type 0} → Indexed ℕ A (T A)
+seq-indexed sq = record {
+  ix = λ i. seq_ix sq i;
+  ix-other = λ j k a s ne. ap (λ xs. get_elem? xs k) (Sequence.to-from sq (set (Sequence.toList sq s) j a)) ∙ ix-other-list (Sequence.toList sq s) j k a ne;
 }
 
 -- ---- Cons and uncons, derived
