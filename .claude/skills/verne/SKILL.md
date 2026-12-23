@@ -43,7 +43,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | Numbers of any size | `crates/math/nat`, `crates/math/bigint` (READMEs list each contract) |
 | Showing a value in a failure | `crates/rattle/show` (`Show`, `Text`) |
 | Property tests | `crates/rattle/check` (`Gen`: `words`, `edgy`, `pick`, `one_of`, `vec_of`, tuples; `check_kept`) |
-| Matchers | `crates/rattle/expect` (`verify_that!`, `note!`, `assert_that!`, `eq`, `some`, `elements_are!`) |
+| Matchers | `crates/rattle/expect` (`verify_that_pure!`, `expect_that_pure!`, `verify_that_why!`, `note!`, `eq`, `some`, `elements_are!`; each check's suffix names its environment: `_pure`, `_why`, `_io`, `_panics`) |
 | Generated `Nat`s | `crates/math/nat/testing` (`nats()`, `shifts()`) |
 | Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/rattle/testfiles` (`lines`, `words`, `blocks`, `find`) |
 | A corpus checked against Julia | `crates/rattle/corpus` (`run`, a `Checker`, known differences) |
@@ -72,7 +72,7 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
    build passes silently.
 7. Compare with Julia where there is a driver: `tools/python/difftest.py CRATE --fuzz 20000 --seed N
    --no-build`, and hand-picked edges through the driver and `julia -e`.
-8. A law in the crate's `laws` package: `check` and `expect`, with `note!` and `verify_that!`. Break
+8. A law in the crate's `laws` package: `check` and `expect`, with `note!` and `verify_that_why!`. Break
    it once to see it fail readably.
 9. Mutation runs: `tools/python/mutants.py CRATE --all`; list equivalent survivors, with why, in
    `tests/mutants/CRATE.txt`.
@@ -107,9 +107,9 @@ an index by signal, one page per strategy. Below are the idioms those moves use.
   their own (`crates/rattle/check/tests`), or the build has a cycle.
 - `Recorder` is linear: `finish` it on every path; read `failures()` first if you need the count.
 - New tests: `Env::new().check(|log, rng| -> Result<(), Failure> total_if { ⊤ } { … }).finish()`. The body
-  can't print or panic. Check with `verify_that!(x, m)?` (ends the body; the spec is a fact after it) and
-  `expect_that!(log, x, m)` (goes on), as googletest-rust names them (#943). See `crates/rattle/expect/README.md`.
-- A test with `assert_that!` declares `always io { ⊤ }`.
+  can't print or panic. Check with `verify_that_pure!(x, m)?` (ends the body; the spec is a fact after it) and
+  `expect_that_pure!(log, x, m)` (goes on), as googletest-rust names them (#943). See `crates/rattle/expect/README.md`.
+- A test with `assert_that_panics!` declares `always io { ⊤ }` and `panics_only_if { ⊤ }`.
 
 ## Workflow
 
