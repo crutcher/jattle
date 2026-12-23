@@ -621,7 +621,7 @@ and `docs/frontier/reviews/09/regex/spec/` (items 1–3, 5). Item 4: new crate `
 
 ## Review: claims checked
 
-Against `7f00e9a` and Julia 1.14.0-rc1 (`~/.juliaup/bin/julia +1.14.0-rc1`, source at tag
+Against `7f00e9a` and Julia 1.14.0-rc1 (the juliaup channel `1.14.0-rc1`, source at tag
 `v1.14.0-rc1`), 2026-12-23. "Main" is `origin/main` at `775fd7e`. Files named `probes/…`, `char/…`,
 `ledger/…` and `regex/…` are under `docs/frontier/reviews/09/`.
 

@@ -1,6 +1,6 @@
 # Experiments for the review of RFC 09
 
-Run on 2026-12-23 against Julia 1.14.0-rc1 (`~/.juliaup/bin/julia +1.14.0-rc1`, commit `31c5bbd0476`),
+Run on 2026-12-23 against Julia 1.14.0-rc1 (the juliaup channel `1.14.0-rc1`, commit `31c5bbd0476`),
 with Julia's source read at tag `v1.14.0-rc1` and Verne at `7f00e9a`. Every Julia command ran as
 `nice -n 19 taskset -c 16-31 julia +1.14.0-rc1 --startup-file=no`. No Bazel build was run: the machine
 had four Bazel servers and a load average over 60, so the category-table spike is scoped in the RFC,
