@@ -154,8 +154,8 @@ Julia on the parse corpus and on random texts.
 
 Julia defines much of its semantics by lowering, and Verne does the same: the meaning of a program
 is the meaning of its IR. So lowering is part of the definition, and its own claims are structural.
-They are about expanded trees, in which no macro call is left: expanding a macro runs Julia code, so it
-belongs to running the program (M12), not to `lower`.
+They hold for every tree. Macros (M12) won't change them: expanding a macro runs Julia code, so it will
+belong to running the program, and `lower` will get trees that are already expanded.
 
 - `lower(tree)` returns exactly `specs.lower tree`.
 - The IR it returns is well formed (`ir::well_formed`): every jump lands on a statement, every slot
@@ -167,19 +167,24 @@ exist when it is reached, lowered and run, in the process that the statements be
 (`crates/verne/lower/specs/Run.antt`).
 
 - `run_program(fuel, top)` returns exactly `specs.run_program fuel top`: the same ending and the same
-  process, with its trace of output (`crates/verne/lower/src/run.rt:293-294`). `fuel` bounds the steps,
-  so the spec is a total function, and the claim also covers a run that stops for want of fuel.
+  process, with its trace of output (`crates/verne/lower/src/run.rt:293-294`). `fuel` bounds the
+  steps of a statement's code and of each call in it, and a fixed depth bounds the calls (past it, a call
+  throws `StackOverflowError`). So the spec is a total function, and the claim also covers a run that stops
+  for want of fuel.
 
 Two theorems check parts of lowering against a semantics of their own:
 
 - `lower-refines`: lowered code, run by `eval_ir`, does what `reval` does on the resolved tree. It covers
   the statements that a program runs before its first definition (a method, `function f end`,
-  `abstract type` or `struct`), and not desugaring or scope resolution.
-- `program-lowers`: a program of M4's expressions, run by `run_program`, does what the tree evaluator
-  `eval` does.
+  `abstract type` or `struct`), and not desugaring or scope resolution. It assumes that the code's counts
+  of statements, labels and slots are below a bound.
+- `program-lowers`: a program of M4's expressions, run by `run_program` with enough fuel for each
+  statement, does what the tree evaluator `eval` does, if `eval` doesn't run out of its own fuel and each
+  statement meets `lower-refines`' bounds.
 
-Neither covers a statement from a program's first definition on. [The crate's
-README](../crates/verne/lower/README.md) states both in full.
+Neither covers a statement from a program's first definition on. The premises are in
+[the crate's README](../crates/verne/lower/README.md) and in the theorems (`lower/proofs/Refine.antt`,
+`Front.antt`).
 
 ### Types and subtyping
 
