@@ -2,27 +2,28 @@
 -- function by which every evaluator runs a builtin, `run_builtin`: `eval_ir`'s `invoke`, `reval`'s
 -- `invoke_r`, and the tree evaluator's `named_call` (on its state's definitions). One function, so that
 -- lowering's refinement theorem and Front each split on it once, not once per path.
-from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌, ◌%◌
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list, inexact_error
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list, inexact_error, bounds_error, Exception
 use Rattle.base.specs.Float64 as f64
 from RattleIeee.Float use Float
 from native.Bool use leb
 from std.Bool use true
-from Rattle.types.types use Nominal, Union, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-INTEGER, builtins-SIGNED, builtins-ABSTRACTFLOAT, builtins-NOTHING
+from Rattle.types.types use Nominal, Union, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-INTEGER, builtins-SIGNED, builtins-ABSTRACTFLOAT, builtins-NOTHING,
+    Any, Bottom, Tuple, Vararg, TypeEgal, builtins-DATATYPE, builtins-UNIONALL, builtins-TYPEEQ, builtins-TYPEEGAL, builtins-UNITRANGE_INT64
 use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
-from native.List use get_elem?, length
+from native.List use get_elem?, get_or, length
 from Rattle.eval.specs.Process use Process, Defs, printed, set_defs, set_dh, Cell, process_dh
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 from Rattle.facts.specs.Lemmas.Reader use magnify
 from native.List use set
 from Rattle.types.specs.Show use show_type
-from Rattle.types.specs.Nodes use is_any
+from Rattle.types.specs.Nodes use is_any, is_bottom
 from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
 from Rattle.types.specs use intern
 from std.List use ◌++◌
@@ -113,36 +114,132 @@ getproperty_of v w ds = (thrown unsupported, ds)
 
 -- ---- `fieldtype` and `convert` (#740, the converting constructor)
 
--- The declaration a type's handle names, if the type is a nominal one.
-abbrev pub decl_of : List Node → ℕ → Option ℕ
-decl_of st h = elim (get_elem? st h) [
-  | some (Nominal d) ↦ some d
-  | some other ↦ none
-  | none ↦ none
+-- A type the store gave, `k` (none: a handle past 32 bits, or `Tuple{…}` with a `Union{}` element,
+-- Julia's error), as a type value printed as Julia shows it, in store `st` with declarations `ds`.
+abbrev pub shown_type : List Node → List Decl → Option ℕ → Outcome
+shown_type st ds (some k) = cond (ltb k (2 ^ 32)) (ok (typ k (show_type st ds k))) (thrown unsupported)
+shown_type st ds none = thrown unsupported
+
+-- A type the store made, `st` (the store after, the handle): its value, the store kept.
+abbrev pub made : List Node × Option ℕ → Defs → Outcome × Defs
+made st ds = (shown_type st.0 (Defs.decls ds) st.1, d.with_store st.0 ds)
+
+-- What one type that isn't a union has at a field (#836): `at` its type's handle; `missing`, with Julia's
+-- error for a field it hasn't, which a union gives only if no part has the field; `never`, an error
+-- whatever a union's other parts have.
+pub data Found : Type 0 where
+  at : ℕ → Found
+  missing : Exception → Found
+  never : Exception → Found
+
+-- Builtin types with fields in Julia that the tables don't list (`DataType`'s, a range's), and `Type`.
+abbrev pub unlisted : ℕ → Bool
+unlisted d = eqb d builtins-ANYTYPE || eqb d builtins-DATATYPE || eqb d builtins-UNION || eqb d builtins-UNIONALL || eqb d builtins-TYPEEQ
+  || eqb d builtins-TYPEEGAL || eqb d builtins-UNITRANGE_INT64
+
+-- `TypeError: in fieldtype, expected E, got …`.
+abbrev pub fieldtype_error : List ℕ → Value → Exception
+fieldtype_error e v = type_error_in (bytes "fieldtype") [] e v
+
+-- Type `h` as a value, printed as Julia shows it.
+abbrev pub type_at : List Node → List Decl → ℕ → Value
+type_at st ds h = typ h (show_type st ds h)
+
+-- The type at position `w` from 1 among `fs`; Julia's `BoundsError` past them, or below 1 (a negative
+-- `Int64` is a word past any list).
+abbrev pub at_position : List Node → List Decl → ℕ → List ℕ → ℕ → Found
+at_position st ds h fs w =
+  elim (cond (eqb w 0) none (get_elem? fs (w - 1))) [ | some f ↦ at f | none ↦ missing (bounds_error (type_at st ds h) (int w ∷ [])) ]
+
+-- The field `i` names: an `Int64`, by position; a `Symbol`, by name; any other is a `TypeError`.
+abbrev pub by_index : (ℕ → Found) → (List ℕ → Found) → Value → Found
+by_index f g (int w) = f w
+by_index f g (symbol x) = g x
+by_index f g v = never (fieldtype_error (bytes "Symbol") v)
+
+-- Declaration `dc`'s field named `x`, `dc`'s type being `h`; Julia's `FieldError` for none. An abstract
+-- type's error, which lists no fields, isn't supported.
+abbrev pub named_field : List Node → List Decl → ℕ → Decl → List ℕ → Found
+named_field st ds h dc x = elim (find_field (Decl.fields dc) x 0) [
+  | some k ↦ elim (get_elem? (Decl.ftypes dc) k) [ | some f ↦ at f | none ↦ never unsupported ]
+  | none ↦ missing (cond (eqb (Decl.flags dc % 2) 1) unsupported (field_error (show_type st ds h) x (Decl.fields dc)))
 ]
 
--- Declaration `d`'s field `k`'s type, as a type value (`Any` for an untyped field).
-abbrev pub ftype_at : Defs → ℕ → ℕ → Outcome
-ftype_at ds d k = elim (get_elem? (Defs.decls ds) d) [
-  | some dc ↦ elim (get_elem? (Decl.ftypes dc) k) [
-      | some h ↦ ok (typ h (show_type (Defs.store ds) (Defs.decls ds) h))
-      | none ↦ thrown unsupported
-    ]
-  | none ↦ thrown unsupported
+-- Field `i` of the type `h`, whose node is given. A tuple's fields are its elements, `1`, `2`, … by
+-- name, which no `Symbol` a program writes is; past a `Vararg`'s fixed ones, all are its last. `Type{T}`
+-- and `Union{}` are no `DataType`; in a union, `Type{T}` only has no field, whatever the index.
+abbrev pub field_of_node : List Node → List Decl → ℕ → Node → Value → Found
+field_of_node st ds h Any i = by_index (at_position st ds h []) (λ x. missing unsupported) i
+field_of_node st ds h (Nominal d) i = cond (unlisted d) (never unsupported) (elim (get_elem? ds d) [
+    | some dc ↦ by_index (at_position st ds h (Decl.ftypes dc)) (named_field st ds h dc) i
+    | none ↦ never unsupported
+  ])
+field_of_node st ds h (Tuple xs) i =
+  by_index (at_position st ds h xs) (λ x. missing (field_error (bytes "Tuple") x (index_names (length xs) 1))) i
+field_of_node st ds h (Vararg xs r) i =
+  by_index (λ w. cond (leb 1 w && ltb w (2 ^ 63)) (at (get_or xs (w - 1) r)) (at_position st ds h [] w)) (λ x. missing unsupported) i
+field_of_node st ds h Bottom i = never (fieldtype_error (bytes "DataType") (type_at st ds h))
+field_of_node st ds h (TypeOf t) i = missing (fieldtype_error (bytes "DataType") (type_at st ds h))
+field_of_node st ds h (Union xs) i = never unsupported
+field_of_node st ds h (TypeEgal k t) i = never unsupported
+
+abbrev pub field_in : List Node → List Decl → ℕ → Value → Found
+field_in st ds h i = elim (get_elem? st h) [ | some n ↦ field_of_node st ds h n i | none ↦ never unsupported ]
+
+-- A union's parts; any other type itself.
+abbrev pub parts : List Node → ℕ → List ℕ
+parts st h = elim (get_elem? st h) [ | some (Union xs) ↦ xs | some other ↦ h ∷ [] | none ↦ h ∷ [] ]
+
+-- `h` in a union with a type the store made (its store, its handle).
+abbrev pub union_with : List Decl → ℕ → List Node × Option ℕ → List Node × Option ℕ
+union_with ds h r = elim r.1 [ | some k ↦ cond (ltb k (2 ^ 32)) (nm.union_of r.0 ds (h ∷ k ∷ [])) (r.0, none) | none ↦ (r.0, none) ]
+
+-- The types `hs` in one union, two at a time from the last, as Julia's `get_fieldtype` joins a union's.
+abbrev pub join : List Node → List Decl → List ℕ → List Node × Option ℕ
+join st ds [] = nm.union_of st ds []
+join st ds (h ∷ []) = (st, some h)
+join st ds (h ∷ k ∷ hs) = union_with ds h (join st ds (k ∷ hs))
+
+-- Whether the store made `Union{}`.
+abbrev pub made_bottom : List Node × Option ℕ → Bool
+made_bottom r = elim r.1 [ | some k ↦ is_bottom r.0 k | none ↦ false ]
+
+-- The answer, once each part is asked: the union of the types found, `got`; Julia's error for the first
+-- part without the field, `miss`, if that union is empty.
+abbrev pub settle : Defs → List ℕ → Option Exception → Outcome × Defs
+settle ds got miss = elim miss [
+  | some e ↦ cond (made_bottom (join (Defs.store ds) (Defs.decls ds) got)) (thrown e, d.with_store (join (Defs.store ds) (Defs.decls ds) got).0 ds)
+      (made (join (Defs.store ds) (Defs.decls ds) got) ds)
+  | none ↦ made (join (Defs.store ds) (Defs.decls ds) got) ds
 ]
 
--- `fieldtype(T, i)` and `fieldtype(T, :x)`: a struct's declared field type. Julia's `BoundsError` for a
--- field it hasn't, and its `TypeError` for a `T` that isn't a type, aren't supported.
-abbrev pub fieldtype_of : Value → Value → Defs → Outcome
-fieldtype_of (typ h n) (int w) ds = elim (decl_of (Defs.store ds) h) [
-    | some d ↦ cond (leb 1 w) (ftype_at ds d (w - 1)) (thrown unsupported)
-    | none ↦ thrown unsupported
-  ]
-fieldtype_of (typ h n) (symbol x) ds = elim (decl_of (Defs.store ds) h) [
-    | some d ↦ elim (find_field (fields_of (Defs.decls ds) d) x 0) [ | some k ↦ ftype_at ds d k | none ↦ thrown unsupported ]
-    | none ↦ thrown unsupported
-  ]
-fieldtype_of v w ds = thrown unsupported
+-- The first of two errors, if there is one.
+abbrev pub first_error : Option Exception → Exception → Option Exception
+first_error (some e) f = some e
+first_error none f = some f
+
+-- Field `i` asked of each of `hs`, with the types `got` and the first error `miss` so far.
+abbrev pub ask : Defs → Value → List ℕ → List ℕ → Option Exception → Outcome × Defs
+ask ds i [] got miss = settle ds got miss
+ask ds i (h ∷ hs) got miss = elim (field_in (Defs.store ds) (Defs.decls ds) h i) [
+  | at f ↦ ask ds i hs (got ++ (f ∷ [])) miss
+  | missing e ↦ ask ds i hs got (first_error miss e)
+  | never e ↦ (thrown e, ds)
+]
+
+-- Whether an index is a position whose `Int64`, less 1, doesn't fit 32 bits. Julia cuts it to them in a
+-- union and past a `Vararg`: `fieldtype(Tuple, 2^31 + 1)` is a `BoundsError`, and at `2^32 + 1` it is `Any`.
+abbrev pub far : Value → Bool
+far (int w) = ltb (2 ^ 31) w && leb w (2 ^ 64 - 2 ^ 31)
+far v = false
+
+-- `fieldtype(T, i)` and `fieldtype(T, :x)` (#740, #836), for any type `T`: a struct's declared field type, a
+-- tuple's element, and a union's parts' in a union. `BoundsError` or `FieldError` for a field it hasn't;
+-- `TypeError` for a `T` that is no `DataType`, before one for the index. A position that is `far` isn't
+-- supported.
+abbrev pub fieldtype_of : Value → Value → Defs → Outcome × Defs
+fieldtype_of (typ h n) i ds = cond (far i) (thrown unsupported, ds) (ask ds i (parts (Defs.store ds) h) [] none)
+fieldtype_of v i ds = (thrown (fieldtype_error (bytes "DataType") v), ds)
 
 -- `Bool(x)` of a float: `false` for ±0.0, `true` for 1.0, else `InexactError`.
 abbrev pub bool_of_float : Float → Outcome
@@ -213,7 +310,7 @@ call_defs n vs ds =
   cond (eqb (b.op_of n) 42) (on1 typeof_of vs ds)
     (cond (eqb (b.op_of n) 43) (on2 isa_of vs ds)
       (cond (eqb (b.op_of n) 44) (on2 sub_of vs ds)
-        (cond (eqb (b.op_of n) 47) (on2 (λ v w e. (fieldtype_of v w e, e)) vs ds)
+        (cond (eqb (b.op_of n) 47) (on2 fieldtype_of vs ds)
           (cond (eqb (b.op_of n) 48) (on2 convert_of vs ds) (thrown unsupported, ds)))))
 
 -- ---- Mutable instances' fields (#740, mutable structs layer 2b)
@@ -351,16 +448,6 @@ run_builtin n vs p = run_builtin_at process_dh printed n vs p
 
 -- ---- `Core.apply_type` (#655, #739), on the definitions: `eval_ir`'s `apply_type_m`, and a curly
 -- value's (#740, layer 4)
-
--- A type the store gave, `k` (none: a handle past 32 bits, or `Tuple{…}` with a `Union{}` element,
--- Julia's error), as a type value printed as Julia shows it, in store `st` with declarations `ds`.
-abbrev pub shown_type : List Node → List Decl → Option ℕ → Outcome
-shown_type st ds (some k) = cond (ltb k (2 ^ 32)) (ok (typ k (show_type st ds k))) (thrown unsupported)
-shown_type st ds none = thrown unsupported
-
--- A type the store made, `st` (the store after, the handle): its value, the store kept.
-abbrev pub made : List Node × Option ℕ → Defs → Outcome × Defs
-made st ds = (shown_type st.0 (Defs.decls ds) st.1, d.with_store st.0 ds)
 
 -- `Core.apply_type(Type, T)`: `Type{T}`, interned (and kept interned past a 32-bit handle), printed
 -- `Type{…}`.

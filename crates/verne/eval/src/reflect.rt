@@ -2,9 +2,10 @@
 //! `eval_ir` and `reval` run every builtin (`specs/Reflect.antt`).
 
 use base::values::{Exception, Outcome, Value};
+use core::marker::Model;
 use crate::builtins;
 use crate::process::{self, Cell, Defs, Process};
-use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, FLOAT64, INT64, INTEGER, NOTHING, SIGNED, UNION};
+use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, UNION, UNIONALL, UNITRANGE_INT64};
 use base::float64::{feq, to_float, to_int};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
@@ -185,60 +186,243 @@ fn getproperty_of(v: &Value, w: &Value, ds: &Defs) -> Outcome
     }
 }
 
-/// A process operation on the definitions `ds` (`rf.call_process`): `typeof`, `isa` or `<:`; another
-/// The declaration a type's handle names, if it is a nominal type (`rf.decl_of`, #740).
-fn decl_of(store: &[Node], h: u32) -> Option<u32>
-    ensures { result ≡ rf.decl_of store.now h }
-{
-    if (h as usize) < store.len() {
-        if let Node::Nominal(d) = &store[h as usize] {
-            return Some(*d);
-        }
-    }
-    None
+/// What one type that isn't a union has at a field (`rf.Found`, #836): its type; Julia's error for a field
+/// it hasn't, which a union gives only if no part has it; or an error whatever the other parts have.
+#[derive(Drop)]
+enum Found {
+    At(u32),
+    Missing(Exception),
+    Never(Exception),
 }
 
-/// Declaration `d`'s field `k`'s type, as a type value (`rf.ftype_at`, #740).
-fn ftype_at(ds: &Defs, d: u32, k: usize) -> Outcome
-    ensures { result ≡ rf.ftype_at ds.now d k }
+impl Model for Found {
+    ghost Value = { rf.Found };
+    ghost At = { rf.at };
+    ghost Missing = { rf.missing };
+    ghost Never = { rf.never };
+}
+
+/// Builtin types with fields that the tables don't list (`rf.unlisted`, #836).
+fn unlisted(d: u32) -> bool
+    ensures { result ≡ rf.unlisted d }
 {
-    if (d as usize) < ds.decls.len() {
-        if k < ds.decls[d as usize].ftypes.len() {
-            let h = ds.decls[d as usize].ftypes[k];
+    (d == ANYTYPE) | (d == DATATYPE) | (d == UNION) | (d == UNIONALL) | (d == TYPEEQ) | (d == TYPEEGAL) | (d == UNITRANGE_INT64)
+}
+
+/// `TypeError: in fieldtype, expected E, got …` (`rf.fieldtype_error`).
+fn fieldtype_error(e: &[u8], v: &Value) -> Exception
+    ensures { result ≡ rf.fieldtype_error e.now v.now }
+{
+    Exception::TypeErrorIn(Box::new(copy_bytes(b"fieldtype")), Box::new(Vec::new()), Box::new(copy_bytes(e)), Box::new(v.clone()))
+}
+
+/// Type `h` as a value (`rf.type_at`).
+fn type_at(st: &[Node], ds: &[Decl], h: u32) -> Value
+    ensures { result ≡ rf.type_at st.now ds.now h }
+{
+    let mut shown: Vec<u8> = Vec::new();
+    show_type(st, ds, h, &mut shown);
+    Value::Type(h, shown)
+}
+
+/// The type at position `w` from 1 among `fs` (`rf.at_position`).
+fn at_position(st: &[Node], ds: &[Decl], h: u32, fs: &[u32], w: u64) -> Found
+    ensures { result ≡ rf.at_position st.now ds.now h fs.now w }
+{
+    if w >= 1 {
+        if ((w - 1) as usize) < fs.len() {
+            return Found::At(fs[(w - 1) as usize]);
+        }
+    }
+    let mut at: Vec<Value> = Vec::new();
+    at.push(Value::Int(w));
+    Found::Missing(Exception::BoundsError(type_at(st, ds, h), at))
+}
+
+/// Declaration `dc`'s field named `x` (`rf.named_field`).
+fn named_field(st: &[Node], ds: &[Decl], h: u32, dc: &Decl, x: &[u8]) -> Found
+    ensures { result ≡ rf.named_field st.now ds.now h dc.now x.now }
+{
+    match find_field(&dc.fields, x) {
+        Some(k) => {
+            if k < dc.ftypes.len() {
+                Found::At(dc.ftypes[k])
+            } else {
+                Found::Never(Exception::Unsupported)
+            }
+        }
+        None => {
+            if dc.flags % 2 == 1 {
+                return Found::Missing(Exception::Unsupported);
+            }
             let mut shown: Vec<u8> = Vec::new();
-            show_type(&ds.store, &ds.decls, h, &mut shown);
-            return Outcome::Ok(Value::Type(h, shown));
+            show_type(st, ds, h, &mut shown);
+            Found::Missing(Exception::FieldError(Box::new(shown), Box::new(copy_bytes(x)), Box::new(ir::copy_names(&dc.fields))))
         }
     }
-    Outcome::Thrown(Exception::Unsupported)
 }
 
-/// `fieldtype(T, i)`, `fieldtype(T, :x)` (`rf.fieldtype_of`, #740): a struct's declared field type.
-fn fieldtype_of(t: &Value, i: &Value, ds: &Defs) -> Outcome
-    ensures { result ≡ rf.fieldtype_of t.now i.now ds.now }
+/// Field `i` of the type `h` (`rf.field_in`): a struct's, or a tuple's.
+fn field_in(st: &[Node], ds: &[Decl], h: u32, i: &Value) -> Found
+    ensures { result ≡ rf.field_in st.now ds.now h i.now }
+{
+    if (h as usize) >= st.len() {
+        return Found::Never(Exception::Unsupported);
+    }
+    match &st[h as usize] {
+        Node::Any => match i {
+            Value::Int(w) => at_position(st, ds, h, &[], *w),
+            Value::Symbol(_) => Found::Missing(Exception::Unsupported),
+            v => Found::Never(fieldtype_error(b"Symbol", v)),
+        },
+        Node::Nominal(d) => {
+            if unlisted(*d) | ((*d as usize) >= ds.len()) {
+                return Found::Never(Exception::Unsupported);
+            }
+            let dc = &ds[*d as usize];
+            match i {
+                Value::Int(w) => at_position(st, ds, h, &dc.ftypes, *w),
+                Value::Symbol(x) => named_field(st, ds, h, dc, x),
+                v => Found::Never(fieldtype_error(b"Symbol", v)),
+            }
+        }
+        Node::Tuple(xs) => match i {
+            Value::Int(w) => at_position(st, ds, h, xs, *w),
+            Value::Symbol(x) => Found::Missing(Exception::FieldError(Box::new(copy_bytes(b"Tuple")), Box::new(copy_bytes(x)), Box::new(index_names(xs.len())))),
+            v => Found::Never(fieldtype_error(b"Symbol", v)),
+        },
+        Node::Vararg(xs, r) => match i {
+            Value::Int(w) => {
+                if (*w >= 1) & (*w < 9223372036854775808) {
+                    let k = (*w - 1) as usize;
+                    return Found::At(if k < xs.len() { xs[k] } else { *r });
+                }
+                at_position(st, ds, h, &[], *w)
+            }
+            Value::Symbol(_) => Found::Missing(Exception::Unsupported),
+            v => Found::Never(fieldtype_error(b"Symbol", v)),
+        },
+        Node::Bottom => Found::Never(fieldtype_error(b"DataType", &type_at(st, ds, h))),
+        Node::TypeOf(_) => Found::Missing(fieldtype_error(b"DataType", &type_at(st, ds, h))),
+        Node::Union(_) => Found::Never(Exception::Unsupported),
+        Node::TypeEgal(_, _) => Found::Never(Exception::Unsupported),
+    }
+}
+
+/// A union's parts; any other type itself (`rf.parts`).
+fn parts(st: &[Node], h: u32) -> Vec<u32>
+    ensures { result ≡ rf.parts st.now h }
+{
+    if (h as usize) < st.len() {
+        if let Node::Union(xs) = &st[h as usize] {
+            return xs.to_vec();
+        }
+    }
+    let mut one: Vec<u32> = Vec::new();
+    one.push(h);
+    one
+}
+
+/// `h` in a union with a type the store made (`rf.union_with`).
+fn union_with(st: &mut Vec<Node>, ds: &[Decl], h: u32, r: Option<usize>) -> Option<usize>
+    ensures { (st.new, result) ≡ rf.union_with ds.now h (st.old, r) }
+{
+    match r {
+        Some(k) => {
+            if k >= 4294967296 {
+                return None;
+            }
+            let mut two: Vec<u32> = Vec::new();
+            two.push(h);
+            two.push(k as u32);
+            union_of(st, ds, &two)
+        }
+        None => None,
+    }
+}
+
+/// The types `hs` in one union, from the last (`rf.join`).
+fn join(st: &mut Vec<Node>, ds: &[Decl], hs: &[u32]) -> Option<usize>
+    ensures { (st.new, result) ≡ rf.join st.old ds.now hs.now }
+{
+    if hs.len() == 0 {
+        return union_of(st, ds, hs);
+    }
+    let mut j = hs.len() - 1;
+    let mut r = Some(hs[j] as usize);
+    while j > 0 {
+        j -= 1;
+        r = union_with(st, ds, hs[j], r);
+    }
+    r
+}
+
+/// Whether the store made `Union{}` (`rf.made_bottom`).
+fn made_bottom(st: &[Node], r: Option<usize>) -> bool
+    ensures { result ≡ rf.made_bottom (st.now, r) }
+{
+    if let Some(k) = r {
+        if k < st.len() {
+            if let Node::Bottom = &st[k] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The answer, once each part is asked (`rf.settle`).
+fn settle(ds: &mut Defs, got: &[u32], miss: Option<Exception>) -> Outcome
+    ensures { result ≡ (rf.settle ds.old got.now miss).0 }
+    ensures defs { ds.new ≡ (rf.settle ds.old got.now miss).1 }
+{
+    let r = join(&mut ds.store, &ds.decls, got);
+    if let Some(e) = miss {
+        if made_bottom(&ds.store, r) {
+            return Outcome::Thrown(e);
+        }
+    }
+    shown_type(ds, r)
+}
+
+/// Whether an index is a position that Julia cuts to 32 bits (`rf.far`).
+fn far(i: &Value) -> bool
+    ensures { result ≡ rf.far i.now }
+{
+    match i {
+        Value::Int(w) => (*w > 2147483648) & (*w <= 18446744071562067968),
+        _ => false,
+    }
+}
+
+/// `fieldtype(T, i)`, `fieldtype(T, :x)` (`rf.fieldtype_of`, #740, #836): each part of `T` asked in turn.
+fn fieldtype_of(t: &Value, i: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.fieldtype_of t.now i.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.fieldtype_of t.now i.now ds.old).1 }
 {
     let h = match t {
         Value::Type(h, _) => *h,
-        _ => return Outcome::Thrown(Exception::Unsupported),
+        _ => return Outcome::Thrown(fieldtype_error(b"DataType", t)),
     };
-    let d = match decl_of(&ds.store, h) {
-        Some(d) => d,
-        None => return Outcome::Thrown(Exception::Unsupported),
-    };
-    match i {
-        Value::Int(w) => {
-            if *w >= 1 {
-                ftype_at(ds, d, (*w - 1) as usize)
-            } else {
-                Outcome::Thrown(Exception::Unsupported)
-            }
-        }
-        Value::Symbol(x) => match find_field(&fields_of(&ds.decls, d), x) {
-            Some(k) => ftype_at(ds, d, k),
-            None => Outcome::Thrown(Exception::Unsupported),
-        },
-        _ => Outcome::Thrown(Exception::Unsupported),
+    if far(i) {
+        return Outcome::Thrown(Exception::Unsupported);
     }
+    let hs = parts(&ds.store, h);
+    let mut got: Vec<u32> = Vec::new();
+    let mut miss: Option<Exception> = None;
+    for &p in &hs {
+        match field_in(&ds.store, &ds.decls, p, i) {
+            Found::At(f) => got.push(f),
+            Found::Missing(e) => {
+                miss = match miss {
+                    Some(first) => Some(first),
+                    None => Some(e),
+                };
+            }
+            Found::Never(e) => return Outcome::Thrown(e),
+        }
+    }
+    settle(ds, &got, miss)
 }
 
 /// `Bool(x)` of a float (`rf.bool_of_float`): `false` for ±0.0, `true` for 1.0, else `InexactError`.
@@ -378,7 +562,8 @@ fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
     }
 }
 
-/// number of arguments isn't supported.
+/// A process operation on the definitions `ds` (`rf.call_defs`): `typeof`, `isa`, `<:`, `fieldtype` or
+/// `convert`; another number of arguments isn't supported.
 fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.call_defs n.now vs.now ds.old).0 }
     ensures defs { ds.new ≡ (rf.call_defs n.now vs.now ds.old).1 }
