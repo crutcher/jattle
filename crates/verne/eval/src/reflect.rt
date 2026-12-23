@@ -4,7 +4,11 @@
 use base::values::{Exception, Outcome, Value};
 use crate::builtins;
 use crate::process::{self, Defs, Process};
+use types::builtins::{ANYTYPE, COUNT, UNION};
+use types::normal::{tuple_of, union_of};
 use types::show::show_type;
+use types::{intern, Node};
+use crate::define;
 use types::subtype::is_subtype;
 use types::type_of::typeof_value;
 
@@ -114,3 +118,73 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
     process::printed(p, out);
     o
 }
+
+/// A type the store gave (`rf.shown_type`): the type value, printed as Julia shows it; none, or a
+/// handle past 32 bits, isn't supported.
+fn shown_type(ds: &Defs, k: Option<usize>) -> Outcome
+    ensures { result ≡ rf.shown_type ds.now.store ds.now.decls k }
+{
+    match k {
+        Some(k) => {
+            if k >= 4294967296 {
+                return Outcome::Thrown(Exception::Unsupported);
+            }
+            let mut shown: Vec<u8> = Vec::new();
+            show_type(&ds.store, &ds.decls, k as u32, &mut shown);
+            Outcome::Ok(Value::Type(k as u32, shown))
+        }
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `Core.apply_type(Type, T)` (`rf.apply_type_type`): `Type{T}`, interned, printed `Type{…}`.
+fn apply_type_type(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.apply_type_type vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.apply_type_type vs.now ds.old).1 }
+{
+    if vs.len() != 1 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let (t, s) = match &vs[0] {
+        Value::Type(h, s) => (*h, s),
+        _ => return Outcome::Thrown(Exception::Unsupported),
+    };
+    let k = intern(&mut ds.store, Node::TypeOf(t));
+    if k >= 4294967296 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let mut shown: Vec<u8> = Vec::new();
+    shown.extend_from_slice(b"Type{");
+    shown.extend_from_slice(s);
+    shown.push(b'}');
+    Outcome::Ok(Value::Type(k as u32, shown))
+}
+
+/// `Core.apply_type(H, T…)` (`rf.apply_type_d`, #655, #739): `Type{T}`; `Union{T…}`, in normal form,
+/// and `Tuple{T…}`; any other application isn't supported yet.
+pub fn apply_type_d(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.apply_type_d vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.apply_type_d vs.now ds.old).1 }
+{
+    let (t, args) = match vs.split_first() {
+        Some((Value::Type(t, _), args)) => (*t, args),
+        _ => return Outcome::Thrown(Exception::Unsupported),
+    };
+    if t == ANYTYPE {
+        return apply_type_type(args, ds);
+    }
+    let hs = match define::type_handles(args) {
+        Some(hs) => hs,
+        None => return Outcome::Thrown(Exception::Unsupported),
+    };
+    if t == UNION {
+        let k = union_of(&mut ds.store, &ds.decls, &hs);
+        shown_type(ds, k)
+    } else if t == COUNT as u32 + 1 {
+        let k = tuple_of(&mut ds.store, &hs, None);
+        shown_type(ds, k)
+    } else {
+        Outcome::Thrown(Exception::Unsupported)
+    }
+}
+
