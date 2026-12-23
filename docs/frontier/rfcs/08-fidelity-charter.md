@@ -36,6 +36,13 @@
 >   all 10^6 inputs, and the build refuses 20 planted bugs. Interpreted, `x^n` costs 686 to 1,181 IR
 >   statements a call and 5–12 minutes per 10^6 calls today. Every ledger row names its upstream change.
 >   Left for the maintainer: the two open questions on `x^n`'s final `muladd` and on `sum` at `-O1`.
+> - **Catch-up, 2026-12-23, evening** (from `1d7bdfb`, against the bug tracker #245 and `origin/main` at
+>   `1bde1a2`): the ledger lists all 22 tracked bugs, and three fixes it called done, #540's, #579's and
+>   #598's, are being reworked. **The reference stays rc1** until three things hold (§1): no build yet meets
+>   them. #917's fix is exactly the fusion map's final site fused (0 mismatches of 10^6), so under a patched
+>   reference the spike's planted bug `site-F-fused` becomes the spec. Even with that fix, `x^n` is the
+>   nearest `Float64` only for results from 2^-969 up, and not at `n` = 3 or -2 (Evidence). A literal `x^-1`
+>   differs from `x^n` at `n = -1` on 247 of 10^6 inputs.
 > - **Before adopting:** §1's profile names `-O1` as the reduction oracle, plus a check that the system
 >   image compiles no float `+`/`*` reduction. §2 replaces `muladd ≡ fma` with recorded per-site fusion.
 >   The classes gain **Any** (Julia's set is wide, Verne picks one, nothing is compared), so
@@ -213,6 +220,11 @@ in SPEC says which of these Verne claims. Three decisions are about to be taken 
 - A literal exponent (`x^2`, `x^-1`) lowers to `Base.literal_pow` (`base/intfuncs.jl:453-479`), which
   for exponents -2 to 3 is plain products or `inv`; any other literal on a float calls `x^p` (`:478`).
   *Source and lowering rechecked.*
+- **At -1 the two paths differ** (*catch-up*, `reviews/08/pow-inv.md`). The literal `x^-1` is `inv(x)`; `x^n` with
+  `n = -1` goes through `pow_body`, and gives another last bit on 247 of 10^6 random bit patterns, all with
+  `1/x` normal and below about 2^-1007. `x^n` is the wrong one each time. 1.10.11 to the nightly agree on the
+  counts, and #917's fix leaves them. The exponents -2, 0, 1, 2 and 3 agree on every input on 1.14 (up to 1.13.5, 2
+  differs too, on 123). So #793 needs both paths, and the difference is copied. It is a candidate for #245, not filed.
 - **Julia's math functions aren't correctly rounded.** *Review, against MPFR at 512 bits on 20,000
   inputs each* (`reviews/08/probes/rounding.jl`): `exp` misses on 206, `sin` on 594, `sinh` on 4,004,
   `cbrt` on 1,608, `v^2.5` on 197, `v^7` on 4,868; only `sqrt` never misses. (The draft cited arXiv
@@ -220,8 +232,22 @@ in SPEC says which of these Verne claims. Three decisions are about to be taken 
 - **`x^n` is less accurate than its source.** `pow_body` as written, with every `muladd` fused, is
   correctly rounded on all 20,000 inputs each for `n` = 7, 30 and -5 (at most 0.5 ulp). rc1's compiled
   `x^n` misses on about 5,000 of each (up to 0.997 ulp), for want of the one fusion LLVM drops
-  (*review*, `reviews/08/probes/pow_accuracy.jl`). That is an upstream accuracy bug candidate, not
-  reported. If upstream fixes it, `x^n` changes in a quarter of its results.
+  (*review*, `reviews/08/probes/pow_accuracy.jl`). It is #917 now, with a fix being tested that writes the
+  last step as `fma`. Julia had it right in 1.10 and 1.11 and lost it in 1.12, and upstream closed a report
+  of it (JuliaLang/julia#56312) as not promised. If upstream takes the fix, `x^n` changes in a quarter of
+  its results.
+- **Even fused, "correctly rounded" has limits** (*catch-up*, `reviews/08/probes/pow_ranges.jl`, 60,000 inputs a
+  row, `|n| ≥ 4` and `n` in the squaring range but for the last row; #917 measured the same shape):
+
+  | Result | rc1: not the nearest `Float64` | With the last step fused |
+  |---|---|---|
+  | normal, from 2^-969 to overflow | 25.0%, up to 0.99 ulp | **0**, up to 0.5 ulp |
+  | just above subnormal, 2^-1022 to 2^-969 | 25.3%, up to 1.39 ulp | 1.3%, up to 1.39 ulp |
+  | subnormal | 7.7%, up to 1.47 ulp | 7.7%, up to 1.47 ulp |
+  | `n == 3`, `x` from 1/4 to 4 | 25.6%, up to 1.26 ulp | the same: `x*x*x` by design, to agree with the literal `x^3` |
+  | `n == -2`, `x` from 1/4 to 4 | 50.4%, up to 1.90 ulp | the same: `inv(x)*inv(x)`, to agree with the literal `x^-2` |
+
+  Exponents outside the squaring range go through `pow_large_int`, which #917's fix doesn't touch.
 - Base no longer `ccall`s libm: it defines `libm` (`base/math.jl:313`) but no call goes through it, and
   the 1.15 nightly drops openlibm (`libm_name = "libm.so.6"`, no `libopenlibm` in its `lib/julia`).
   *Rechecked (review).*
@@ -274,16 +300,41 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   binary, not "1.14 from any build". With its ids pinned, every type hash recomputes exactly; under
   "any build", every type not made by `jl_init_types`, Base's own included, would fall to **Any**, and
   so would printing a `Dict{DataType}`.
-- **A patched 1.14 as reference** (the `verne/1.14-patches` build, 1.14.0-rc1.10, with ten fixes for
-  bugs Verne found). The rule holds unchanged; only its data changes. Given that build's own ids, the
+- **The official build stays the reference: rc1 today** (*catch-up*). Moving to a later release candidate or to
+  1.14.0 is an ordinary bump (§3). A *patched* build isn't considered until all three of these hold, and then
+  it is the maintainer's choice (Open questions):
+  1. the reworked fixes for #540, #579 and #598 pass an adversarial review: someone else tries to break
+     them, by nesting, lengthening, reordering and timing;
+  2. #917's and #918's fixes pass Julia's full tests, together with the rest;
+  3. one patched binary is archived, with its version, its commit and its table of module build ids.
+
+  None holds yet. The builds made so far, from 1.14.0-rc1.10 (the one priced below) to 1.14.0-rc1.12, still
+  carry the three withdrawn fixes, which make some small `<:` queries take seconds; #540's also turns a few
+  correct `true`s into `false`. Each was made in place of the one before, which is why the third condition is
+  there. A fourth is worth adding: #915's fix is in those builds without #926's, and alone it gives a wrong
+  `true` on a few queries that rc1 gets right. The two should land together, and #926 has no fix yet.
+- **The option, kept: a patched 1.14 as reference** (branch `verne/1.14-patches`, with fixes for
+  bugs Verne found). The rule holds unchanged; only its data changes:
+  - *Expectations:* on main's 462 programs, 1.14.0-rc1.12 changes 6: five where an error shows
+    `Core.TypeEgal` (#776), and the message for a type with no constructors (#775) (`out/catchup.txt`).
+  - *`x^n`:* #917's fix is in 1.14.0-rc1.12. It moves a quarter of the results in the normal range, and the
+    fusion map's final site (§2).
+  - *The machine without FMA:* the builds made here refuse `-C x86-64` ("Your CPU does not support the CX16
+    instruction"), so the SSE2 checks of this section don't run on them as they do on the official binary.
+  - *Type hashes:* priced on 1.14.0-rc1.10. Given that build's own ids, the
   model reproduces its 89 values in two processes. Against rc1, 22 of the 40 values that involve no
   module made at run time differ, and so do the two image-keyed `Dict` orders; the 18 that agree are the
   types `jl_init_types` makes, their compositions, `Symbol`s, `String`s and module hashes
-  (`out/typehash/model.txt`). A module's id is drawn when the image is built (`src/module.c:602`), so
-  *every rebuild* of the patched source gets new ids: a patched reference must be one archived binary
-  with its id table, not a branch. Switching to it is a ledger row of class "build". Backporting
-  #65077 into the patched build would make the ids irrelevant, at the price of differing from the
-  official rc1 on every image type's hash; that is the user's choice, and it isn't made here.
+  (`out/typehash/model.txt`). A module's id is drawn when its stage of the image is built
+  (`src/module.c:602`), so a clean build draws them all again. An incremental one keeps those of the
+  stages it reuses (*catch-up*: 1.14.0-rc1.11 and 1.14.0-rc1.12 have 1.14.0-rc1.10's ids for `Core`, `Base` and
+  `Main`, which the reused `basecompiler` stage made). So the ids are a property of
+  one binary and its build history: a patched reference must be one archived binary with its id table,
+  not a branch.
+
+  Switching to it is a ledger row of class "build". Backporting #65077 into the patched build would make
+  the ids irrelevant, at the price of differing from the official rc1 on every image type's hash; that is
+  the user's choice, and it isn't made here.
 - **What the reference computes:**
   - Base's compiled math as the reference binary runs it: each `muladd` site fused or not as that build
     compiled it (§2). No command-line flag fixes this, and none changes it short of `-C x86-64`.
@@ -293,7 +344,8 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   - Verne writes stdout and stderr at once, as Julia does on a pipe. File redirection's buffering is a
     stated difference.
 - **The oracle:** the harness runs Julia as `julia -O1 --startup-file=no` for every program, for
-  reductions and element types alike. Over the 434 programs, `-O1` changes no expectation (*review*).
+  reductions and element types alike. Over the 434 programs, `-O1` changes no expectation (*review*),
+  nor over the 462 on main now (*catch-up*, `1bde1a2`).
   Over RFC 06's 152 element-type cases and its 200 held-out random ones, `-O1` prints what the default
   prints on every case, and so does `-O0` (*follow-up*, `reviews/08/modes06.jl`,
   `out/modes06.txt`). `--compile=min` is not used: it changes `run.deep_recursion`
@@ -313,7 +365,7 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   | Class | Meaning | Examples |
   |---|---|---|
   | **Exact** | byte for byte, for the pinned version | integer arithmetic, `show` of values, `hash` of numbers, strings, symbols and their tuples (so `Dict` order with such keys), seeded `Xoshiro`, closure names, element types (RFC 06) |
-  | **Profile** | exact given the reference binary, machine and oracle flags | math functions, `x^n`, `muladd`, `sum`, `prod`, `mapreduce` over floats; type hashes (the rule below) |
+  | **Profile** | exact given the reference binary, machine and oracle flags | math functions, `x^n` (with #917's fix too), `muladd`, `sum`, `prod`, `mapreduce` over floats; type hashes (the rule below) |
   | **Relation** | equal up to a named normalisation | world numbers, `gensym` numbers, addresses, file paths, user stack frames |
   | **Any** | Julia may print many things; Verne prints one of them; nothing is compared | unseeded `rand`, `objectid` of mutables, `Dict` order with mutable keys or with types declared in a module made at run time, NaN payloads out of a several-NaN `fma` |
   | **Refused** | SPEC's "not supported" | `versioninfo`, `@time`, pointers, `Sys.CPU_THREADS` |
@@ -385,6 +437,11 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
     With every site unfused it matches `-C x86-64` on all 10^6. With `pow_body`'s three, `exp` is the
     second function a per-site choice reproduces exactly. So the fusion map is enough for both, and
     the two need different rules: `exp` fuses everything, `x^n` all but its final site.
+  - *Under #917's fix* (*catch-up*): 1.14.0-rc1.12, which has it, gives the model with every site fused, on
+    all 10^6 inputs, and moves the 128,078 results the map predicts (`out/catchup.txt`). So a
+    patched reference flips one row of the map: the planted bug `site-F-fused` (`plants-pow.json`) becomes
+    the spec, and today's spec becomes the plant. `x^n` stays **Profile**. The final step is then fixed by
+    the source, but `two_mul` still asks `have_fma`: without FMA, 100 of the 10^6 results differ.
 - **Math functions are Julia code in the prelude,** copied from the pinned `base/special/*.jl` with
   provenance and the fusion map, and tested by bit sweeps against the oracle. No correctness proof about
   `exp` is needed to claim fidelity; only the intrinsics need specs, and a version bump becomes a source
@@ -403,7 +460,8 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   `library/core/src/num/elementary` (see RFC 09 below).
 - **Re-scope #793:** literal powers through `literal_pow`, then `pow_body` transcribed with its final
   `muladd` unfused, checked against `reviews/08/pow_model.py`'s 10^6 inputs.
-  `reviews/08/pow/` is that transcription, proved, and matches rc1 on the 10^6 (*follow-up*).
+  `reviews/08/pow/` is that transcription, proved, and matches rc1 on the 10^6 (*follow-up*). The literal
+  -1 is `inv(x)`, not `pow_body`'s answer (Evidence; *catch-up*).
 - **`BigFloat`:** correctly rounded, as MPFR is. Model 1.14's two layers of precision and rounding state, a
   global `Ref` overridden by a `ScopedValue` (`base/mpfr.jl:113-116`, `248-251`; rechecked). #253's Ziv
   loop needs fuel and a "not supported" exit.
@@ -416,8 +474,9 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
 
 ### 3. Version as data
 
-1. **A drift run,** weekly and before any bump: all 434 corpus programs and the difftests against the
-   pinned release, the next release and the nightly. The output is a list by expectation, not a rewrite.
+1. **A drift run,** weekly and before any bump: every corpus program (434 at the review, 462 now) and the
+   difftests against the pinned release, the next release and the nightly. The output is a list by
+   expectation, not a rewrite.
    `reviews/08/drift.sh` does it for the whole corpus in about 40 seconds with six jobs (the research
    script covered 106 programs). The harness's `lex/` and `parse/` tools read JuliaSyntax internals, so a
    drift run can also break our tools: that is a row of its own (class "harness").
@@ -531,10 +590,16 @@ The draft's four pieces, each run by the review. Measured results first, then wh
      flisp too, so it is JuliaSyntax's; the commit between 1.12.6's JuliaSyntax (`29ec5226`) and rc1's
      vendored copy was not bisected. Two rows name two candidates each and were not bisected: the parse
      trees beyond #62000 and #60706, and the nightly's `IdDict` order (#65132 or #65119).
-   - *Follow-up, the upstream bugs:* the ledger's third table now lists the eleven issues that have a
+   - *Follow-up, the upstream bugs:* the ledger's third table then listed the eleven bugs that had a
      reproducer, ten of them with a fix on the Julia clone's branch `verne/1.14-patches`
      (1.14.0-rc1.10). Each reproducer, rerun under rc1 and that build, shows the bug on rc1, and every
      one with a fix passes on the patched build; #776's field case has no patch (settled upstream).
+   - *Catch-up, the upstream bugs:* the table now has the 22 bugs #245 tracks. New: #915, #916, #917, #918,
+     #926, #930, #936, #937, #939, #944, #951 and #961. A reproducer passing isn't a fix done: those of
+     #540, #579 and #598 pass on the patched build, and a review then found the fixes slow, and #540's wrong
+     on a few queries. They are shown as being reworked, and #917's, #918's, #937's and #951's as being
+     tested. The table also says what Verne does about each. Two deliberate differences have no ADR 0001
+     case yet, #537 and #189 (#963; Follow-up work, Catch-up).
 4. **What Julia's type hashes are made of:** a type's `objectid` is `~name->hash` mixed with its
    parameters' (`src/builtins.c:563-564`), and `name->hash` is `bitmix(bitmix(module->build_id.lo,
    name_symbol_hash), 0xa1ada1da)` (`src/datatype.c:85`). A module made at run time draws its `build_id`
@@ -585,14 +650,19 @@ The draft's four pieces, each run by the review. Measured results first, then wh
 - Should Verne copy rc1's unfused final `muladd` in `x^n`, which makes about a quarter of results not
   correctly rounded, or follow the algorithm as written and declare a difference? Either way, should
   the finding go upstream (#245)?
-  - *Copy:* `x^n` stays Exact. The spike (`reviews/08/pow/`) shows it costs nothing to write or prove:
-    the site is one line, the spec pins it, the build refuses it flipped (`site-F-fused`), and the
-    binary matches rc1 on all 10^6 inputs. If upstream fixes the accuracy, the fusion-map rerun at that
-    bump shows a quarter of results moving, and the site flips with the version.
-  - *Declare:* Verne would be more accurate than Julia (correctly rounded on the review's 60,000
-    inputs), but differ from it on 128,078 of 10^6 `x^n`: a Relation class, "within 1 ulp", for every
-    program that prints a power, and a known-differences entry that the drift run must keep.
-  - Upstream is the user's call with the batch (#245); nothing is filed.
+  - *Copy:* `x^n` stays Profile, matched bit for bit. The spike (`reviews/08/pow/`) shows it costs nothing to
+    write or prove: the site is one line, the spec pins it, the build refuses it flipped (`site-F-fused`),
+    and the binary matches rc1 on all 10^6 inputs. If upstream fixes the accuracy, or the reference becomes
+    a build with #917's fix, the fusion-map rerun at that bump shows a quarter of results moving, and the
+    site flips with the version: the spec and the plant change places.
+  - *Declare:* Verne would be more accurate than Julia, but not correctly rounded everywhere: the nearest
+    `Float64` for results from 2^-969 up (none missed of 60,000), but 1.3% missed below that and 7.7% in the
+    subnormal range, with `n` = 3, `n` = -2 and exponents outside the squaring range as they are (Evidence).
+    It would differ from Julia on 128,078 of 10^6 `x^n`: a Relation class, "within 1 ulp", for every program
+    that prints a power, and a known-differences entry that the drift run must keep. ADR 0001 would need a
+    case, and its third test is "the fix is the obvious one": upstream calls this accuracy "nice", not
+    promised (JuliaLang/julia#56312).
+  - Upstream is the user's call with the batch (#245), where it is #917; nothing is filed.
 - ~~Is the reference the official binary, `Main`'s `build_id` included, or 1.14 from any build?~~
   *Settled by the follow-up* (§1): the official binary, with its image's 80 module build ids as data.
   The recipe reproduces every type hash from them; "any build" would move every type not made by
@@ -600,10 +670,13 @@ The draft's four pieces, each run by the review. Measured results first, then wh
 - Is ARM Julia ever a reference? (Nothing here was run on ARM, on Intel, or on AVX-512.)
 - When 1.14.0 final ships, is rc1 → final a drift run expected to show zero differences?
 - ~~The per-version upstream bugs (#540, #579, #598) belong in the ledger, as rows of class "upstream
-  bug"; the seed has them.~~ *Settled by the follow-up* (piece 3): the ledger lists all eleven, each
-  with its reproducer and, for ten, a fix on `verne/1.14-patches`, rerun on rc1 and on the patched
-  build. Still the user's: when they go upstream as one batch (#245), and whether Verne's reference
-  becomes the patched build, which §1's "A patched 1.14 as reference" prices for type hashes.
+  bug"; the seed has them.~~ *Settled by the follow-up* (piece 3), and brought level by the catch-up: the
+  ledger lists all 22 of #245's bugs, with the state of each fix. Still the user's: when they go
+  upstream as one batch (#245).
+- Does Verne's reference become the patched build, once §1's three conditions hold? §1 prices it. *For:* Verne
+  then copies fewer bugs, and closes ADR 0001's five open cases (0002 to 0006). *Against:* nobody else runs
+  that binary, so "prints what Julia prints" would be checked against a Julia that no user has. Until then the
+  answer is rc1.
 
 ## Quick fixes that can land at once
 
@@ -639,8 +712,9 @@ their files.
 - **RFC 10, the performance runway:** its review measured 3.5 million IR statements a second shipped and
   28 million after stage 0. This RFC's follow-up measured interpreted `x^n` on the shipped
   configuration (§2: 309 CPU seconds per 10^6 calls for `n = 1234`) and scales it by that factor. Two
-  things for RFC 10: `verne`'s fuel is per frame (a callee starts with its caller's whole fuel,
-  `eval/src/eval_ir.rt:541-558`), so a statement count read from the fuel threshold covers one frame
+  things for RFC 10: `verne`'s fuel is per frame (a callee starts with all the fuel its caller has left, and
+  the caller loses none of it: `eval/src/eval_ir.rt:542-559` at `1bde1a2`), so a
+  statement count read from the fuel threshold covers one frame
   only, and the work of one top-level statement is not bounded by `FUEL`.
 - **RFC 11, proofs about Julia programs:** a published semantics would be tagged per Julia minor version,
   which needs this RFC's version-as-data.
@@ -749,6 +823,21 @@ over RattleIeee, proved) and the cost of interpreted math are measured rather th
      searched.
    - *Done:* `a0656a5`: every row names its change; the upstream-bug table rerun (Experiment, piece 3).
 
+**Catch-up with the bug tracker, 2026-12-23** (no builds; from `1d7bdfb`):
+
+- [x] The ledger's upstream-bug table brought level with #245 (`reviews/08/julia-versions.md`), its reproducers
+  rerun on four Julias.
+- [x] The reference rule: rc1, until three conditions hold (§1).
+- [x] #917's fix checked against the fusion map, and "correctly rounded" qualified by range.
+- [x] `x^-1` against `x^n` at `n = -1` confirmed and written up (`reviews/08/pow-inv.md`).
+- [ ] **Left, #537's missing ADR 0001 case, and #189's.** Verne reports a `ParseError` for a file that starts with
+  `)` or `]`, where rc1 fails an assertion, and `BigInt::from_text`'s spec takes one sign, where Julia's
+  `parse(BigInt, "--5")` is `5`. Both are deliberate differences, and `tools/python/adr_cases.py` has a row for
+  neither. #963 (quick fix 17), not on this branch, has the plan for cases 0007 and 0008. **[inferred]** Under an
+  hour for the documents.
+- [ ] **Left, for a phase with builds, only if the reference changes:** swap the spike's final site with its
+  plant, and rerun `plants-pow.json` and the 10^6 inputs. **[inferred]** One or two build cycles.
+
 **Depends on:** nothing. Item 4 transcribes the algorithm quick fix 03 describes, so it should agree with
 that draft as corrected on `scratch/frontier`, but doesn't wait for it. Items 1 and 2 read files from
 `review/rfc-06` and `review/rfc-09`, and change neither.
@@ -825,3 +914,9 @@ report's own build. Scripts and outputs: `docs/frontier/reviews/08/` (`out/` for
 above, two changed. `cli/src/lib.rt` gained field access (#815), which moves `FUEL` from `:35` to
 `:36`; `reports/known_differences.txt` lost `struct_constructor_typed.jl`, which Verne now prints as
 Julia does (#827). The others are unchanged.
+
+*Rechecked by the catch-up against `origin/main` `1bde1a2` (2026-12-23, evening):* the corpus has 462
+programs, not 434: 28 more under `run/`, already there at `4b500b9`. `run_callee` moved by one line
+(`eval/src/eval_ir.rt:542-559`), and RFC 08's wording of its fuel was loose: a callee starts with what its
+caller has left, not with the whole budget. The other files cited here have the text cited, and
+`tools/reference_julia` still says `1.14.0-rc1`.
