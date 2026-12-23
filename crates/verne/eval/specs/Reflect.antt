@@ -13,7 +13,7 @@ use Rattle.base.specs.Float64 as f64
 from RattleIeee.Float use Float
 from native.Bool use leb
 from std.Bool use true
-from Rattle.types.types use Nominal, builtins-INT64, builtins-FLOAT64, builtins-BOOL
+from Rattle.types.types use Nominal, Union, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-INTEGER, builtins-SIGNED, builtins-ABSTRACTFLOAT, builtins-NOTHING
 use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, length
@@ -157,21 +157,49 @@ bool_of_int w = cond (eqb w 0) (ok (bool false)) (cond (eqb w 1) (ok (bool true)
 abbrev pub bit : Bool → ℕ
 bit b = cond b 1 0
 
+-- Whether converting a number to the type whose handle is `h` makes an Int64: `Int64` itself, or
+-- `Integer` or `Signed`, whose constructors are `Int(x)` (#836; Julia's `convert(T, x) = T(x)::T`).
+abbrev pub makes_int : ℕ → Bool
+makes_int h = eqb h builtins-INT64 || eqb h builtins-INTEGER || eqb h builtins-SIGNED
+
+-- Whether it makes a Float64: `Float64`, or `AbstractFloat`, whose constructor is `Float64(x)` (#836).
+abbrev pub makes_float : ℕ → Bool
+makes_float h = eqb h builtins-FLOAT64 || eqb h builtins-ABSTRACTFLOAT
+
 -- Julia's conversions among Int64, Float64 and Bool (`Int64(2.5)` is an `InexactError`), to the type
 -- whose handle is `h`, of a value that isn't one already. Any other isn't supported: Julia's
--- `MethodError` (whose candidates name Base's methods), or a conversion to an abstract type.
+-- `MethodError` (whose candidates name Base's methods), or one to a type whose values verne hasn't
+-- (`Unsigned`'s is a `UInt64`).
 abbrev pub convert_num : ℕ → Value → Outcome
-convert_num h (float x) = cond (eqb h builtins-INT64) (f64.to_int x) (cond (eqb h builtins-BOOL) (bool_of_float x) (thrown unsupported))
-convert_num h (int w) = cond (eqb h builtins-FLOAT64) (ok (float (f64.to_float w))) (cond (eqb h builtins-BOOL) (bool_of_int w) (thrown unsupported))
-convert_num h (bool b) = cond (eqb h builtins-INT64) (ok (int (bit b)))
-  (cond (eqb h builtins-FLOAT64) (ok (float (f64.to_float (bit b)))) (thrown unsupported))
+convert_num h (float x) = cond (makes_int h) (f64.to_int x) (cond (eqb h builtins-BOOL) (bool_of_float x) (thrown unsupported))
+convert_num h (int w) = cond (makes_float h) (ok (float (f64.to_float w))) (cond (eqb h builtins-BOOL) (bool_of_int w) (thrown unsupported))
+convert_num h (bool b) = cond (makes_int h) (ok (int (bit b))) (cond (makes_float h) (ok (float (f64.to_float (bit b)))) (thrown unsupported))
 convert_num h v = thrown unsupported
 
+-- A union's parts other than `Nothing`.
+abbrev pub others : List ℕ → List ℕ
+others [] = []
+others (x ∷ xs) = cond (eqb x builtins-NOTHING) (others xs) (x ∷ others xs)
+
+abbrev pub only_other : ℕ → List ℕ → ℕ
+only_other h (k ∷ []) = k
+only_other h other = h
+
+-- The type a value that isn't in `h` is converted to instead (#836): `T` for `Union{Nothing, T}`, as
+-- Julia drops `Nothing` and converts again (`convert(nonnothingtype_checked(T), x)`); `h` for any
+-- other. A union with two parts left converts no value it doesn't hold.
+abbrev pub convert_target : List Node → ℕ → ℕ
+convert_target st h = elim (get_elem? st h) [
+  | some (Union xs) ↦ only_other h (others xs)
+  | some other ↦ h
+  | none ↦ h
+]
+
 -- `v` converted to the type whose handle is `h`: `v` itself if it is one (its type, interned, a
--- subtype), else `convert_num`.
+-- subtype), else `convert_num` to `convert_target`.
 abbrev pub convert_h : ℕ → Value → Defs → Outcome × Defs
 convert_h h v ds =
-  with_type (λ st k. cond (sa.is_sub st (Defs.decls ds) k h) (ok v) (convert_num h v)) (t.lookup_v (Defs.store ds) v) ds
+  with_type (λ st k. cond (sa.is_sub st (Defs.decls ds) k h) (ok v) (convert_num (convert_target st h) v)) (t.lookup_v (Defs.store ds) v) ds
 
 -- `convert(T, x)`: `convert_h` to `T`.
 abbrev pub convert_of : Value → Value → Defs → Outcome × Defs

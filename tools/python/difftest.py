@@ -982,7 +982,8 @@ def gen_type_run_program(c):
     types, #1004) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
     (`Union{…}`, `Tuple{…}`, `Type{Int}`, nested), and the defined
     ones). A type's own type (`typeof(Int)`, its kind). A struct's field by its name (`S0(3).x`), and its type (`fieldtype(S0, 1)`, `fieldtype(S0, :x)`).
-    `convert(T, v)` among Int64, Float64 and Bool, and to abstract types `v` is already in (an inexact one
+    `convert(T, v)` among Int64, Float64 and Bool, to abstract types, whether or not `v` is in them, and to
+    `Union{Nothing, T}` (#836; an inexact one
     is an `InexactError`). Now and then it ends with a `TypeError` (`isa` or `<:` given a value that isn't
     a type) or a `FieldError`."""
     abstract = [b"Any", b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat"]
@@ -1007,7 +1008,9 @@ def gen_type_run_program(c):
         structs.append(name)
     ty = lambda: types[c.draw(len(types) - 1)]
     val = lambda: values[c.draw(len(values) - 1)]
-    conv_types = [b"Int", b"Int64", b"Float64", b"Bool", b"Real", b"Number", b"Any"]
+    conv_types = [b"Int", b"Int64", b"Float64", b"Bool", b"Real", b"Number", b"Any", b"Integer", b"Signed",
+                  b"AbstractFloat", b"Union{Nothing, Int}", b"Union{Nothing, Float64}", b"Union{Bool, Nothing}",
+                  b"Union{Nothing, Integer}", b"Union{Signed, Nothing}", b"Union{Nothing, AbstractFloat}"]
     conv_values = [b"1", b"0", b"-7", b"2.5", b"2.0", b"0.0", b"-0.0", b"1.0", b"true", b"false", b"9007199254740993"]
     for _ in range(1 + c.draw(5)):
         k = c.draw(6)

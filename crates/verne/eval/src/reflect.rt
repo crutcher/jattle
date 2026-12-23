@@ -4,7 +4,7 @@
 use base::values::{Exception, Outcome, Value};
 use crate::builtins;
 use crate::process::{self, Cell, Defs, Process};
-use types::builtins::{ANYTYPE, BOOL, COUNT, FLOAT64, INT64, UNION};
+use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, FLOAT64, INT64, INTEGER, NOTHING, SIGNED, UNION};
 use base::float64::{feq, to_float, to_int};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
@@ -267,13 +267,27 @@ fn bool_of_int(w: u64) -> Outcome
     Outcome::Thrown(Exception::InexactError(b"Bool".to_vec(), Value::Int(w)))
 }
 
+/// Whether converting a number to the type with handle `h` makes an Int64 (`rf.makes_int`, #836).
+fn makes_int(h: u32) -> bool
+    ensures { result ≡ rf.makes_int h }
+{
+    (h == INT64) | (h == INTEGER) | (h == SIGNED)
+}
+
+/// Whether it makes a Float64 (`rf.makes_float`, #836).
+fn makes_float(h: u32) -> bool
+    ensures { result ≡ rf.makes_float h }
+{
+    (h == FLOAT64) | (h == ABSTRACTFLOAT)
+}
+
 /// Julia's conversions among Int64, Float64 and Bool (`rf.convert_num`, #740), to the type with handle `h`.
 fn convert_num(h: u32, v: &Value) -> Outcome
     ensures { result ≡ rf.convert_num h v.now }
 {
     match v {
         Value::Float(x) => {
-            if h == INT64 {
+            if makes_int(h) {
                 return to_int(*x);
             }
             if h == BOOL {
@@ -282,7 +296,7 @@ fn convert_num(h: u32, v: &Value) -> Outcome
             Outcome::Thrown(Exception::Unsupported)
         }
         Value::Int(w) => {
-            if h == FLOAT64 {
+            if makes_float(h) {
                 return Outcome::Ok(Value::Float(to_float(*w)));
             }
             if h == BOOL {
@@ -292,16 +306,45 @@ fn convert_num(h: u32, v: &Value) -> Outcome
         }
         Value::Bool(b) => {
             let w: u64 = if *b { 1 } else { 0 };
-            if h == INT64 {
+            if makes_int(h) {
                 return Outcome::Ok(Value::Int(w));
             }
-            if h == FLOAT64 {
+            if makes_float(h) {
                 return Outcome::Ok(Value::Float(to_float(w)));
             }
             Outcome::Thrown(Exception::Unsupported)
         }
         _ => Outcome::Thrown(Exception::Unsupported),
     }
+}
+
+/// A union's parts other than `Nothing` (`rf.others`, #836).
+fn others(parts: &[u32]) -> Vec<u32>
+    ensures { result ≡ rf.others parts.now }
+{
+    let mut kept: Vec<u32> = Vec::new();
+    for &x in parts {
+        if x != NOTHING {
+            kept.push(x);
+        }
+    }
+    kept
+}
+
+/// The type a value that isn't in `h` is converted to instead (`rf.convert_target`, #836): `T` for
+/// `Union{Nothing, T}`.
+fn convert_target(store: &[Node], h: u32) -> u32
+    ensures { result ≡ rf.convert_target store.now h }
+{
+    if (h as usize) < store.len() {
+        if let Node::Union(xs) = &store[h as usize] {
+            let rest = others(xs);
+            if rest.len() == 1 {
+                return rest[0];
+            }
+        }
+    }
+    h
 }
 
 /// `v` converted to the type with handle `h` (`rf.convert_h`, #740): `v` if it is one, else `convert_num`.
@@ -317,7 +360,7 @@ fn convert_h(h: u32, v: &Value, ds: &mut Defs) -> Outcome
             if is_subtype(&ds.store, &ds.decls, k as u32, h) {
                 Outcome::Ok(v.clone())
             } else {
-                convert_num(h, v)
+                convert_num(convert_target(&ds.store, h), v)
             }
         }
         None => Outcome::Thrown(Exception::Unsupported),
