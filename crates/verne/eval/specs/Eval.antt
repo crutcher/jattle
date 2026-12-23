@@ -18,13 +18,15 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Logic use ◌⊎◌, inl, inr
-from Rattle.facts.specs.Lemmas.State use Step, done, stop, step_value, bind_view, bind_split
+from Rattle.facts.specs.Lemmas.State use bind_view, bind_split, split_step
+from Rattle.facts.specs.Lemmas.Zoo use MonadCore
+from std.Path use fun_ext
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
-from std.Path use refl
+from std.Path use refl, ◌≡◌
 from text.TextBytes use bytes
 from Rattle.ast.specs use Expr, lit, sym, head, kw, named, app, Lit, int as lit_int, float as lit_float, bool as lit_bool
 from Rattle.base.specs use typ,
-    Value, int, float, bool, nothing, Outcome, ok, thrown, Exception, undef_var_error, main_scope, type_error, stack_overflow, method_error,
+    Value, int, float, bool, nothing, Outcome, OutcomeP, ok, thrown, Exception, undef_var_error, main_scope, type_error, stack_overflow, method_error,
     unsupported
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.syntax.specs.Validate use Scaled
@@ -159,7 +161,38 @@ callee (app (head h sp) (sym n _)) = some n
 callee (app (app f c) a) = callee (app f c)
 callee other = none
 
--- ---- Binds of facts' `State` (#838): an outcome's value goes on, an exception ends the node. They
+-- ---- eval's step is a monad (#864): `EStep A`, a step giving an `A` or an exception
+
+abbrev pub EStep : Type 0 → Type 0
+EStep A = State → OutcomeP A × State
+
+-- An outcome's value goes on; an exception is carried over to the next result type.
+abbrev pub outcome_split : {A B : Type 0} → OutcomeP A → A ⊎ OutcomeP B
+outcome_split (ok a) = inl a
+outcome_split (thrown e) = inr (thrown e)
+
+abbrev pub outcome_bind : {A B : Type 0} → EStep A → (A → EStep B) → EStep B
+outcome_bind m k s = bind_split outcome_split (m s) k
+
+pub outcome-right-id-step : {A : Type 0} (x : OutcomeP A) (t : State) → split_step (outcome_split x) t (λ a u. (ok a, u)) ≡ (x, t)
+outcome-right-id-step (ok a) t = refl
+outcome-right-id-step (thrown e) t = refl
+
+pub outcome-assoc-step : {A B C : Type 0} (x : OutcomeP A) (t : State) (k : A → EStep B) (h : B → EStep C)
+    → bind_split outcome_split (split_step (outcome_split x) t k) h ≡ split_step (outcome_split x) t (λ a u. outcome_bind (k a) h u)
+outcome-assoc-step (ok a) t k h = refl
+outcome-assoc-step (thrown e) t k h = refl
+
+abbrev pub outcome-core : MonadCore EStep
+outcome-core = record {
+  pure = λ a s. (ok a, s);
+  bind = λ m k. outcome_bind m k;
+  left-id = λ a k. refl;
+  right-id = λ m. fun_ext (λ s. outcome-right-id-step (m s).0 (m s).1);
+  assoc = λ m k h. fun_ext (λ s. outcome-assoc-step (m s).0 (m s).1 k h);
+}
+
+-- ---- Binds through a view (#838): an outcome's value goes on, an exception ends the node. They
 -- compute as the hand-written splits did.
 
 abbrev pub outcome_value : Outcome → Option Value
@@ -174,10 +207,10 @@ abbrev pub seq : (Expr → State → Outcome × State) → Expr → State → Ou
 seq ev (app f a) s = then_o (seq ev f s) (λ v s1. ev a s1)
 seq ev other s = (ok nothing, s)
 
--- A call's argument values, in order, or the first exception: facts' `Step` (#838), `done` with the
--- values or `stop` with the exception.
+-- A call's argument values, in order, or the first exception: a step of eval's monad giving the list
+-- (#864).
 abbrev pub Got : Type 0
-Got = Step Exception (List Value)
+Got = OutcomeP (List Value)
 
 -- A call's argument: a keyword argument `(kw x v)` (#307) gives its value `v`.
 abbrev pub arg_of : Expr → Expr
@@ -199,17 +232,11 @@ is_atom (lit l _) = true
 is_atom (sym n _) = true
 is_atom other = false
 
--- An outcome's value goes on, its exception stops the values (a split for `bind_split`; the values so far
--- go on through facts' `step_value`).
-abbrev pub outcome_got : Outcome → Value ⊎ Got
-outcome_got (ok v) = inl v
-outcome_got (thrown e) = inr (stop e)
-
 abbrev pub values : (Expr → State → Outcome × State) → Expr → State → Got × State
-values ev (app (head h sp) c) s = (done [], s)
+values ev (app (head h sp) c) s = (ok [], s)
 values ev (app (app f c) a) s =
-  bind_view step_value (values ev (app f c) s) (λ vs s1. bind_split outcome_got (ev a s1) (λ v s2. (done (vs ++ (v ∷ [])), s2)))
-values ev other s = (done [], s)
+  bind_split outcome_split (values ev (app f c) s) (λ vs s1. bind_split outcome_split (ev a s1) (λ v s2. (ok (vs ++ (v ∷ [])), s2)))
+values ev other s = (ok [], s)
 
 -- A keyword call's arguments go in three passes, as Julia's lowering orders them (`Core.kwcall`): the
 -- compound ones (positional, or keyword values) in source order (pass 0), then the keyword values that
@@ -256,11 +283,6 @@ named_call n vs s = cond (b.proc_op (b.op_of n))
     | none ↦ (thrown unsupported, s)
   ])
 
--- The values go on; an exception stops the call with it.
-abbrev pub got_outcome : Got → List Value ⊎ Outcome
-got_outcome (done vs) = inl vs
-got_outcome (stop x) = inr (thrown x)
-
 -- A call of a value: the builtin behind it, by its name (#667); no other value is callable here (no
 -- method bodies; #656, as `eval_ir`'s `user_call` without them).
 abbrev pub value_call : Value → List Value → State → Outcome × State
@@ -273,7 +295,7 @@ abbrev pub call : (Expr → State → Outcome × State) → Expr → State → O
 call ev e s = elim (callee e) [
   | none ↦ (thrown unsupported, s)
   | some n ↦ cond (has_kw e) (kwcall ev n e s)
-      (then_o (read_var n s, s) (λ v s1. bind_split got_outcome (values ev e s1) (λ vs s2. value_call v vs s2)))
+      (then_o (read_var n s, s) (λ v s1. bind_split outcome_split (values ev e s1) (λ vs s2. value_call v vs s2)))
 ]
 
 -- Where a chain `a < b <= c` has got to after its first comparison: the last right operand and the
