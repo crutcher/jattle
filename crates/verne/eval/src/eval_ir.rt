@@ -897,6 +897,378 @@ pub fn run_from(ci: &CodeInfo, fuel: u64, start_at: usize, m: &mut Machine, dept
     Run::OutOfFuel
 }
 
+// ---- The machine (RFC 02, `spec`'s "The machine"): the callers as data, one loop, one budget.
+
+/// What a call gives its statement (`spec.Called`): a value now, or a method's body to enter, with its
+/// code (`b + 1` for body `b`) and the callee's first frame.
+#[derive(Drop)]
+pub enum Called {
+    Ready(Value),
+    Enter(usize, Frame),
+}
+
+impl Model for Called {
+    ghost Value = { spec.Called };
+    ghost Ready = { spec.ready };
+    ghost Enter = { spec.enter };
+}
+
+/// A call's step (`mo.Step` of a `Called`).
+#[derive(Drop)]
+pub enum SValued {
+    Done(Called),
+    Fail(Exception),
+}
+
+impl Model for SValued {
+    ghost Value = { mo.Step spec.Called };
+    ghost Done = { mo.done };
+    ghost Fail = { mo.fail };
+}
+
+/// Where a callee's value goes in its caller (`spec.Dest`).
+#[derive(Drop)]
+pub enum Dest {
+    ToSsa(usize),
+    ToPlace(Target),
+}
+
+impl Model for Dest {
+    ghost Value = { spec.Dest };
+    ghost ToSsa = { spec.to_ssa };
+    ghost ToPlace = { spec.to_place };
+}
+
+/// Where control goes after a statement (`spec.SControl`): on, or into a method's body.
+#[derive(Drop)]
+pub enum SControl {
+    Plain(Control),
+    Call(usize, Frame, Dest),
+}
+
+impl Model for SControl {
+    ghost Value = { spec.SControl };
+    ghost Plain = { spec.plain };
+    ghost Call = { spec.s_call };
+}
+
+/// A statement's step in the machine (`mo.Step` of an `SControl`).
+#[derive(Drop)]
+pub enum SStepped {
+    Done(SControl),
+    Fail(Exception),
+}
+
+impl Model for SStepped {
+    ghost Value = { mo.Step spec.SControl };
+    ghost Done = { mo.done };
+    ghost Fail = { mo.fail };
+}
+
+/// A caller waiting for its callee (`spec.Suspended`).
+#[derive(Drop)]
+pub struct Suspended {
+    pub code: usize,
+    pub pc: usize,
+    pub frame: Frame,
+    pub world: u64,
+    pub dest: Dest,
+}
+
+impl Model for Suspended {
+    ghost Value = { spec.Suspended };
+    ghost Suspended = { λ code pc frame world dest. record { code = code; pc = pc; frame = frame; world = world; dest = dest } };
+}
+
+/// The machine's state (`spec.State`): the running activation and the callers, the innermost last.
+#[derive(Drop)]
+pub struct State {
+    pub code: usize,
+    pub pc: usize,
+    pub m: Machine,
+    pub callers: Vec<Suspended>,
+}
+
+impl Model for State {
+    ghost Value = { spec.State };
+    ghost State = { λ code pc m callers. record { code = code; pc = pc; m = m; callers = callers } };
+}
+
+/// A value's step as a call's (`spec.ready_step`).
+fn ready(r: Valued) -> SValued
+    ensures { result ≡ spec.ready_step r }
+{
+    match r {
+        Valued::Done(v) => SValued::Done(Called::Ready(v)),
+        Valued::Fail(e) => SValued::Fail(e),
+    }
+}
+
+/// A step's control in the machine (`spec.plain_step`).
+fn plain(r: Stepped) -> SStepped
+    ensures { result ≡ spec.plain_step r }
+{
+    match r {
+        Stepped::Done(c) => SStepped::Done(SControl::Plain(c)),
+        Stepped::Fail(e) => SStepped::Fail(e),
+    }
+}
+
+/// The callee's first frame (`spec.entry_frame`): slot 1 the function, then the arguments, the rest
+/// undefined.
+fn entry_frame(body: &CodeInfo, fv: &Value, vs: &[Value]) -> Frame
+    ensures { result ≡ spec.entry_frame body.now (fv.now ∷ vs.now) }
+{
+    let mut slots: Vec<Option<Value>> = Vec::new();
+    slots.push(Some(fv.clone()));
+    for v in vs {
+        slots.push(Some(v.clone()));
+    }
+    while slots.len() < body.slotnames.len() {
+        slots.push(None);
+    }
+    Frame { slots, values: undefined(body.code.len()) }
+}
+
+/// `apply`, the body not run (`spec.s_apply`): the method by dispatch, and its body to enter with its
+/// first frame; `MethodError` if none applies, or the call is ambiguous.
+fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_apply bodies.now dl fv.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.s_apply bodies.now dl fv.now vs.now m.old).1 }
+{
+    let Some(ct) = call_type(&mut m.process.defs.store, fv, vs) else {
+        return SValued::Fail(Exception::Unsupported)
+    };
+    if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
+        return SValued::Fail(Exception::Unsupported);
+    }
+    if !well_formed(&m.process.defs.store) {
+        return SValued::Fail(Exception::Unsupported);
+    }
+    match dispatch(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, m.world, ct as u32) {
+        Dispatched::Runs(k) => {
+            if k >= m.process.defs.table.len() {
+                return SValued::Fail(Exception::Unsupported);
+            }
+            let b = m.process.defs.table[k].method as usize;
+            let bs = match bodies {
+                Some(bs) => bs,
+                None => return SValued::Fail(Exception::Unsupported),
+            };
+            if b >= bs.len() {
+                return SValued::Fail(Exception::Unsupported);
+            }
+            let body = &bs[b];
+            match args_for(body, vs) {
+                Some(xs) => SValued::Done(Called::Enter(b + 1, entry_frame(body, fv, &xs))),
+                None => SValued::Fail(Exception::Unsupported),
+            }
+        }
+        Dispatched::NoMethod => {
+            let name = fn_name(fv);
+            let none: Vec<CodeInfo> = Vec::new();
+            let bs: &[CodeInfo] = match bodies {
+                Some(b) => b,
+                None => &none,
+            };
+            let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
+            SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
+        }
+        Dispatched::Ambiguous(app) => {
+            let name = fn_name(fv);
+            let none: Vec<CodeInfo> = Vec::new();
+            let bs: &[CodeInfo] = match bodies {
+                Some(b) => b,
+                None => &none,
+            };
+            let (cs, tail) = ambiguity(&mut m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, &app);
+            SValued::Fail(Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail))))
+        }
+    }
+}
+
+/// `user_call`, a body's run left to the machine (`spec.s_user_call`).
+fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_user_call bodies.now ci.now g.now args.now m.old).0 }
+    ensures { m.new ≡ (spec.s_user_call bodies.now ci.now g.now args.now m.old).1 }
+{
+    let fv = match read(ci, g, m) {
+        Outcome::Ok(v) => v,
+        Outcome::Thrown(e) => return SValued::Fail(e),
+    };
+    if let Some(n) = crate::builtins::builtin_of(&fv) {
+        let vs = match reads(ci, args, m) {
+            Values::Done(vs) => vs,
+            Values::Fail(e) => return SValued::Fail(e),
+        };
+        return ready(invoke(&n, &vs, m));
+    }
+    let dl = match &fv {
+        Value::Function(d, _) => *d,
+        Value::Type(h, _) => *h,
+        _ => return SValued::Fail(Exception::Unsupported),
+    };
+    if bodies.is_none() {
+        return SValued::Fail(Exception::Unsupported);
+    }
+    let vs = match reads(ci, args, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return SValued::Fail(e),
+    };
+    s_apply(dl, &fv, &vs, m, bodies)
+}
+
+/// A call, a body's run left to the machine (`spec.s_call_with`).
+fn s_call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_call_with bodies.now ci.now xs.now m.old).0 }
+    ensures { m.new ≡ (spec.s_call_with bodies.now ci.now xs.now m.old).1 }
+{
+    if xs.len() == 0 {
+        return SValued::Fail(Exception::Unsupported);
+    }
+    let (f, args) = xs.split_at(1);
+    if is_kwcall(&f[0]) {
+        return ready(kwcall(ci, args, m));
+    }
+    if by_name(&f[0]) {
+        return ready(builtin_call(ci, &f[0], args, m));
+    }
+    s_user_call(ci, &f[0], args, m, bodies)
+}
+
+/// An assignment's value, a body's run left to the machine (`spec.s_rhs_with`).
+fn s_rhs(ci: &CodeInfo, r: &Rhs, m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_rhs_with bodies.now ci.now r.now m.old).0 }
+    ensures { m.new ≡ (spec.s_rhs_with bodies.now ci.now r.now m.old).1 }
+{
+    match r {
+        Rhs::Call(xs) => s_call(ci, xs, m, bodies),
+        Rhs::Atom(x) => match read(ci, x, m) {
+            Outcome::Ok(v) => SValued::Done(Called::Ready(v)),
+            Outcome::Thrown(e) => SValued::Fail(e),
+        },
+    }
+}
+
+/// Statement `i`, in the running activation only (`spec.s_step`): a call into a body is `Call`, with
+/// where its value goes; every other statement is `step`'s, which then runs no body.
+pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SStepped
+    ensures { result ≡ (spec.s_step bodies.now ci.now i st.now m.old).0 }
+    ensures { m.new ≡ (spec.s_step bodies.now ci.now i st.now m.old).1 }
+{
+    match st {
+        Stmt::Call(xs) => match s_call(ci, xs, m, bodies) {
+            SValued::Done(Called::Ready(v)) => {
+                put_value(i, v, m);
+                SStepped::Done(SControl::Plain(Control::Next))
+            }
+            SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToSsa(i))),
+            SValued::Fail(e) => SStepped::Fail(e),
+        },
+        Stmt::Assign(t, r) => match s_rhs(ci, r, m, bodies) {
+            SValued::Done(Called::Ready(v)) => plain(store(t, v, m)),
+            SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToPlace(t.clone()))),
+            SValued::Fail(e) => SStepped::Fail(e),
+        },
+        _ => plain(step(ci, i, st, m, DEPTH, bodies, 0)),
+    }
+}
+
+/// A callee's value, delivered to its caller (`spec.deliver`).
+fn deliver(dest: Dest, v: Value, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.deliver dest v m.old).0 }
+    ensures { m.new ≡ (spec.deliver dest v m.old).1 }
+{
+    match dest {
+        Dest::ToSsa(i) => {
+            put_value(i, v, m);
+            Stepped::Done(Control::Next)
+        }
+        Dest::ToPlace(t) => store(&t, v, m),
+    }
+}
+
+/// One move (`spec.move`): a step of the running activation; a call pushes it, with room for `lim`
+/// callers, and a return pops into the caller on top. None while the run goes on; else how it ends,
+/// the machine left in `s`.
+fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Option<Run>
+    ensures { spec.as_moved result s.new ≡ spec.move lim ci.now bodies.now s.old }
+{
+    let c: &CodeInfo = if s.code == 0 {
+        ci
+    } else {
+        match bodies {
+            Some(bs) => {
+                if s.code - 1 >= bs.len() {
+                    return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+                }
+                &bs[s.code - 1]
+            }
+            None => return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported))),
+        }
+    };
+    let i = s.pc;
+    if (i == 0) | (i > c.code.len()) {
+        return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+    }
+    let sc = match s_step(c, i, &c.code[i - 1], &mut s.m, bodies) {
+        SStepped::Done(sc) => sc,
+        SStepped::Fail(e) => return Some(Run::Finished(Outcome::Thrown(e))),
+    };
+    match sc {
+        SControl::Plain(Control::Next) => {
+            s.pc = i + 1;
+            None
+        }
+        SControl::Plain(Control::Jump(l)) => {
+            s.pc = l;
+            None
+        }
+        SControl::Plain(Control::Returned(v)) => match s.callers.pop() {
+            None => Some(Run::Finished(Outcome::Ok(v))),
+            Some(Suspended { code, pc, frame, world, dest }) => {
+                s.m.frame = frame;
+                s.m.world = world;
+                match deliver(dest, v, &mut s.m) {
+                    Stepped::Done(_) => {
+                        s.code = code;
+                        s.pc = pc;
+                        None
+                    }
+                    Stepped::Fail(e) => Some(Run::Finished(Outcome::Thrown(e))),
+                }
+            }
+        },
+        SControl::Call(k, fr, dest) => {
+            if s.callers.len() >= lim {
+                return Some(Run::Finished(Outcome::Thrown(Exception::StackOverflowError)));
+            }
+            let mut fr = fr;
+            core::mem::swap(&mut fr, &mut s.m.frame);
+            s.callers.push(Suspended { code: s.code, pc: i + 1, frame: fr, world: s.m.world, dest: dest });
+            s.code = k;
+            s.pc = 1;
+            None
+        }
+    }
+}
+
+/// The machine's run (`spec.s_run`): `fuel` moves at most, one budget for the whole run, callees
+/// included; how it ends, the machine left in `s`.
+pub fn s_run(fuel: u64, lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Run
+    ensures { result ≡ (spec.s_run fuel lim ci.now bodies.now s.old).0 }
+    ensures { spec.State.m s.new ≡ (spec.s_run fuel lim ci.now bodies.now s.old).1 }
+{
+    let mut f = fuel;
+    while f > 0 {
+        f -= 1;
+        if let Some(r) = move_one(lim, ci, bodies, s) {
+            return r;
+        }
+    }
+    Run::OutOfFuel
+}
+
 /// `CodeInfo` run in a process (`spec.eval_ir`).
 pub fn eval_ir(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
     ensures { result ≡ spec.eval_ir fuel ci.now p }

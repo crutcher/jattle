@@ -542,3 +542,202 @@ abbrev pub run_program : ℕ → CodeInfo → List CodeInfo → Result × Proces
 run_program fuel ci bs =
   let r = run_from_with (runner (some bs) depth) (some bs) ci fuel 1 (entry ci start) in
   (out_of_calls r.0, ending (out_of_calls r.0) (Machine.process r.1))
+
+-- ---- The machine (RFC 02): the callers as data
+
+-- What a call gives its statement: a value now, or a method's body to enter, with its code (`b + 1` for
+-- the program's body `b`, as `code_at` counts) and the callee's first frame.
+pub data Called : Type 0 where
+  ready : Value → Called
+  enter : ℕ → Frame → Called
+
+abbrev pub ready_step : Step Value → Step Called
+ready_step (done v) = done (ready v)
+ready_step (fail y) = fail y
+
+abbrev pub ready_m : MS Machine Value → MS Machine Called
+ready_m k m = (ready_step (k m).0, (k m).1)
+
+-- The callee's first frame: slot 1 the function, then the arguments, the rest undefined; no statement
+-- run.
+abbrev pub entry_frame : CodeInfo → List Value → Frame
+entry_frame body vals = record {
+  slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
+  values = replicate (length (CodeInfo.code body)) none }
+
+-- `apply`, the body not run: the dispatch, the store it interns, and the body to enter with its first
+-- frame.
+abbrev pub s_apply : Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Called
+s_apply bs dl fv vs m =
+  let p = Machine.process m in
+  let defs = Process.defs p in
+  let ty = call_type (pr.Defs.store defs) fv vs in
+  let m2 = with_process (pr.set_defs (d.with_store ty.0 defs) p) m in
+  elim ty.1 [
+    | none ↦ (fail unsupported, m2)
+    | some ct ↦ cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
+        (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (Machine.world m) ct) [
+          | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
+              | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
+                  | some body ↦ elim (args_for body vs) [
+                      | some xs ↦ (done (enter (suc (Entry.method e)) (entry_frame body (fv ∷ xs))), m2)
+                      | none ↦ (fail unsupported, m2)
+                    ]
+                  | none ↦ (fail unsupported, m2)
+                ]
+              | none ↦ (fail unsupported, m2)
+            ]
+          | NoMethod ↦ (fail (method_candidates (fn_name fv) vs
+              (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct) (is_typ fv)), m2)
+          | Ambiguous a ↦
+              let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
+              (fail (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
+        ])
+        (fail unsupported, m2)
+  ]
+
+-- `user_call`, with `s_apply`.
+abbrev pub s_user_call : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
+s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
+    | some n ↦ ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs))
+    | none ↦ elim (fn_of fv) [
+        | some dl ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_apply bs dl fv vs)) (throw unsupported)
+        | none ↦ throw unsupported
+      ]
+  ])
+
+abbrev pub s_call_with : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
+s_call_with bs ci [] = throw unsupported
+s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (ready_m (kwcall_m ci args))
+  (cond (by_name f) (ready_m (builtin_call ci f args)) (s_user_call bs ci f args))
+
+abbrev pub s_rhs_with : Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Called
+s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
+s_rhs_with bs ci (rhs_atom x) = ready_m (read_m ci x)
+
+-- Where a callee's value goes in its caller: statement `i`'s value (`%i = f(x)`), or an assignment's
+-- target (`x = f(y)`, which 1.14 lowers too). A store to a global can still throw, in the caller.
+pub data Dest : Type 0 where
+  to_ssa : ℕ → Dest
+  to_place : Target → Dest
+
+-- Where control goes after a statement: today's `Control`, or into a method's body (its code and first
+-- frame), the value to go to `Dest`.
+pub data SControl : Type 0 where
+  plain : Control → SControl
+  s_call : ℕ → Frame → Dest → SControl
+
+abbrev pub plain_step : Step Control → Step SControl
+plain_step (done c) = done (plain c)
+plain_step (fail y) = fail y
+
+abbrev pub plain_m : MS Machine Control → MS Machine SControl
+plain_m k m = (plain_step (k m).0, (k m).1)
+
+-- A value delivered to where it goes.
+abbrev pub deliver : Dest → Value → MS Machine Control
+deliver (to_ssa i) v = stored i v
+deliver (to_place t) v = store t v
+
+abbrev pub on_called : Dest → Called → MS Machine SControl
+on_called dst (ready v) = plain_m (deliver dst v)
+on_called dst (enter k fr) = pure (s_call k fr dst)
+
+-- Statement `i`, run in the running activation only: a call into a body is `s_call`. Statements other
+-- than calls are `step_with`'s, which then runs no body.
+abbrev pub s_step : Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine SControl
+s_step bs ci i (call xs) = bind (s_call_with bs ci xs) (on_called (to_ssa i))
+s_step bs ci i (assign t x) = bind (s_rhs_with bs ci x) (on_called (to_place t))
+s_step bs ci i st = plain_m (step_with (runner bs depth 0) bs ci i st)
+
+-- A frame's code: 0 the run's own, `b + 1` the program's body `b`.
+abbrev pub code_at : CodeInfo → Option (List CodeInfo) → ℕ → Option CodeInfo
+code_at ci bs zero = some ci
+code_at ci bs (suc b) = get_elem? (prog_bodies bs) b
+
+-- A caller waiting for its callee: its code, the statement it goes on at, its frame and world, and where
+-- the value goes.
+pub record Suspended : Type 0 where
+  pub code : ℕ
+  pub pc : ℕ
+  pub frame : Frame
+  pub world : ℕ
+  pub dest : Dest
+
+-- The running activation (its code, its statement, and the machine), and the callers waiting for it,
+-- the innermost last (the top of the code's stack is its end).
+pub record State : Type 0 where
+  pub code : ℕ
+  pub pc : ℕ
+  pub m : Machine
+  pub callers : List Suspended
+
+-- After one move: running on, or stopped with how the run ends.
+pub data Moved : Type 0 where
+  going : State → Moved
+  stopped : Result → Machine → Moved
+
+-- The machine with frame `fr`: a callee's first, in its caller's world and process.
+abbrev pub with_frame : Frame → Machine → Machine
+with_frame fr m = record { frame = fr; process = Machine.process m; world = Machine.world m }
+
+-- The caller's frame and world again, with the process its callee left.
+abbrev pub resumed : Suspended → Machine → Machine
+resumed c m = record { frame = Suspended.frame c; process = Machine.process m; world = Suspended.world c }
+
+-- A callee returned `v` to caller `c`, with `cs` below it.
+abbrev pub returned_to : Suspended → List Suspended → Value → Machine → Moved
+returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
+  | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs })
+  | fail y ↦ stopped (finished (thrown y)) (deliver (Suspended.dest c) v (resumed c m)).1
+]
+
+-- The caller, suspended at statement `i` of code `k`: it goes on after the statement.
+abbrev pub suspend : ℕ → ℕ → Machine → Dest → Suspended
+suspend k i m dst = record { code = k; pc = suc i; frame = Machine.frame m; world = Machine.world m; dest = dst }
+
+-- A step's control, in the machine: a call pushes the running activation, with room for `lim` callers
+-- (StackOverflowError past it); a return pops it, into the caller on top.
+abbrev pub moved : ℕ → ℕ → ℕ → List Suspended → SControl → Machine → Moved
+moved lim k i cs (plain next) m = going (record { code = k; pc = suc i; m = m; callers = cs })
+moved lim k i cs (plain (jump l)) m = going (record { code = k; pc = l; m = m; callers = cs })
+moved lim k i cs (plain (returned v)) m = elim (get_elem? cs (length cs - 1)) [
+  | none ↦ stopped (finished (ok v)) m
+  | some c ↦ returned_to c (take (length cs - 1) cs) v m
+]
+moved lim k i cs (s_call b fr dst) m = cond (ltb (length cs) lim)
+  (going (record { code = b; pc = 1; m = with_frame fr m; callers = cs ++ (suspend k i m dst ∷ []) }))
+  (stopped (finished (thrown stack_overflow)) m)
+
+-- One move: a step of the running activation; a throw ends the run (no handlers yet). Code that isn't
+-- there, or a statement past it, isn't supported.
+abbrev pub move : ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
+move lim ci bs s = elim (code_at ci bs (State.code s)) [
+  | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+  | some c ↦ elim (stmt_at c (State.pc s)) [
+      | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+      | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
+          | done sc ↦ moved lim (State.code s) (State.pc s) (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1
+          | fail y ↦ stopped (finished (thrown y)) (s_step bs c (State.pc s) st (State.m s)).1
+        ]
+    ]
+]
+
+-- `f` moves at most: one budget for the whole run, callees included (#664).
+abbrev pub s_run : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Result × Machine
+s_run zero lim ci bs s = (out_of_fuel, State.m s)
+s_run (suc f) lim ci bs s = elim (move lim ci bs s) [ | going s2 ↦ s_run f lim ci bs s2 | stopped r m ↦ (r, m) ]
+
+-- A run's first state: its own code from statement `i`, no caller waiting.
+abbrev pub start_at : ℕ → Machine → State
+start_at i m = record { code = 0; pc = i; m = m; callers = [] }
+
+-- A move, as the code returns it: none while running on, the state kept; or how the run ends.
+abbrev pub as_moved : Option Result → State → Moved
+as_moved none s = going s
+as_moved (some r) s = stopped r (State.m s)
+
+-- `CodeInfo` run by the machine from its first statement, with no bodies: how it ends, and the process
+-- after (`eval_ir`'s shape).
+abbrev pub s_eval_ir : ℕ → CodeInfo → Process → Result × Process
+s_eval_ir fuel ci p = let r = s_run fuel depth ci none (start_at 1 (entry ci p)) in (r.0, Machine.process r.1)
