@@ -16,7 +16,8 @@ what its README holds:
 ## Marks
 
 A library's root has `#![total]` and `#![never_panics]`: our code carries the strongest marks that
-prove, on the code itself (#950, and the tightening review in [META_CYCLE.md](META_CYCLE.md)). A
+prove, on the code itself ([ADR 0004](../adr/0004-strongest-marks/README.md); the tightening review in
+[META_CYCLE.md](META_CYCLE.md)). A
 function opts out only with a reason that it states:
 
 - **`#[partial]`:** it prints, through `show::report` (whose `std::io::write` is partial), or it is a

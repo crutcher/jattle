@@ -71,8 +71,8 @@ runs out of stack or heap.
 - A contract is never weakened to make a proof pass. If a claim can't be proved, the issue records
   which goal is open and why.
 - Each claim is checked by planting a bug and seeing the proof fail.
-- Code that handles Julia input never panics: the crates are `#![never_panics]` or `#![total]`.
-  Every Julia error is a value.
+- Code that handles Julia input never panics: every library is `#![total]` and `#![never_panics]`
+  ([ADR 0004](../adr/0004-strongest-marks/README.md)). Every Julia error is a value.
 
 ## Architecture
 

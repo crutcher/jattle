@@ -39,4 +39,4 @@ leaves thin. Verne's code programs and proves against that library, not against 
 
 | Case | Surface | Over | Status |
 |---|---|---|---|
-| [0001](0001-test-environment.md) | A test environment: a test body total, panic-free and free of I/O, its checks as data; one host per runner | Rattle's `#[test]`, `testkit`'s `Recorder` | Planned |
+| [0001](0001-test-environment.md) | A test environment: a body that can't print or panic, its checks as data; one host | Rattle's `#[test]`, `testkit`'s `Recorder` | Landed |

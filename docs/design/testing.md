@@ -19,7 +19,7 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
    - **A report channel.** A failure has to be printed from a test, and in Rattle that means a test with `io` clauses (`println!` needs `#[unconfined]`). The one place that writes is `report`, now in the `show` crate (#168), which `testkit` re-exports.
    - **A recorder of failures,** which is linear, so it can't be dropped with failures unreported.
    - **A deterministic generator of random numbers** (`splitmix64`), seeded.
-   - **The runner** (#943, ADR 0003/0001): `Env::check` runs a test's body where it can't print, and in a `#![never_panics]` crate can't panic; its checks go into a pure `Log`, and `Log::finish` is the one host that prints. A body that says `total_if { ⊤ }` can't loop either.
+   - **The runner** (#943, [ADR 0005](../../adr/0005-test-environments/README.md)): `Env::check` runs a test's body where it can't print, and in a `#![never_panics]` crate can't panic; its checks go into a pure `Log`, and `Log::finish` is the one host that prints. A body that says `total_if { ⊤ }` can't loop either.
 2. **`expect`** (M3): matchers and the checks: `verify_that_pure!`/`expect_that_pure!` on the runner, `verify_that_why!` for properties, `expect_that_io!`/`assert_that_panics!` over the kit's recorder. See [the matchers](#the-matchers-expect).
 3. **`check`** (#105): property tests over the kit.
    - **One stream of choices.** Generators draw bounded words from it, and the stream is the test case.
