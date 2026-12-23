@@ -19,7 +19,7 @@ function inlined into a new caller, can flip a site.
 ## `^(::Float64, ::Integer)`: `pow_body` (`base/special/pow.jl:126-152`)
 
 Model: `pow_model.py` (the review's), inputs `pow_model.py gen 1000000 793`, rc1's results from
-`pow_julia.jl`. `two_mul` takes its `have_fma` branch (`base/floatfuncs.jl:70-74`) and its
+`pow_julia.jl`. `two_mul` takes its `have_fma` branch (`base/floatfuncs.jl:376-380`) and its
 `fma_float` is always fused; the sites below are the three `muladd`s.
 
 | Site | Source | rc1 | Mismatches with the site flipped |
