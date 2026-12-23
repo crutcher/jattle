@@ -33,6 +33,8 @@ statement does.
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
 | `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
 | `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
+| `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
+| `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -114,3 +116,15 @@ Before a lemma lands here, its first user has to use it.
 - `dec b : (b ≡ true) ⊎ (b ≡ false)` and `dec_opt o : ((x : A) × (o ≡ some x)) ⊎ (o ≡ none)`, for
   `elim (dec …) [ | inl yes ↦ … | inr no ↦ … ]` with the case's equation in hand (#628). The `types`,
   `ir` and `syntax` crates had written them again, `dec_opt` once for each type it split.
+
+### `Bytes` and `BytesLaws`
+- `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`
+  (an alias, so the crates that compare names keep their name for it), base's symbols' names, and the
+  contract of eval's `define.same_handles`; before #811 each had its own copy and lemmas.
+- `same_bytes-lengths`: of different lengths, they differ. `same_bytes-step a b i x y`: comparing from
+  `i` is comparing the `i`th bytes, then the rest; `same_bytes-end`: past both ends, they agree. For a
+  loop that compares by index.
+- `same_bytes-symm`, `same_bytes-trans`: what `===` needs of it, for symbols (base's `identical`).
+- `Bytes` uses no core lemma, so `tools/shell/spec_check.sh` can check lexer's spec, which imports it;
+  the laws that use core lemmas are in `BytesLaws`.
+
