@@ -16,12 +16,14 @@ The follow-up's phase without builds is done. What is left needs builds.
 
 ## Final checks for the coordinator
 
-1. `tools/shell/presubmit.sh --static`, from the worktree. Expected: pass. Only documents changed, and no crate.
+1. `tools/shell/presubmit.sh --static`, from the worktree. Expected: pass, as each of its steps did here. Only documents
+   and scripts under `docs/frontier/` changed, and no crate.
 2. The full presubmit before any push, with rc1 first on `PATH`, `RATTLE` set, and `TMPDIR` on disk.
 3. To rerun a probe: `tools/shell/julia_probe.sh docs/frontier/reviews/07/probes/NAME.jl`, and compare with
    `probes/expected/NAME.out`. World numbers and the names in `gensym`s may differ, and nothing else. `JULIA_SRC` must
    name an export of the tag for `base_macro_world.jl` and `base_counts.jl`.
-4. No PR body is drafted: the branch isn't due for one before the `Name` spike.
+4. The draft PR against `rfc/base`: its body is drafted with the other hand-overs (`07-pr-body.md`). AGENTS.md's commit
+   is in it, and also belongs on `main` by itself.
 
 ## Not verified
 
