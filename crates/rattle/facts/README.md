@@ -144,7 +144,7 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   `refl` keep working. A catch is a bind through another view (reval's `loop_view`). Binds through one view
   associate (`bind-view-assoc`).
 - **A `Step` carrier:** `step_value` and `step_split` are `Step`'s own view and split, for a spec whose
-  carrier is a `Step` (both of `verne`'s evaluators: base's `Outcome` is `Step Exception Value`).
+  carrier is a `Step` (an outcome that is `Step Exception Value`, and a list of values gathered so).
 - **Through a split:** a carrier with its own stops binds through `R → A ⊎ Q` (`bind_split`, with
   `keeps-split-step`): reval's `FlowP` (`flow-core`, a `MonadCore` whose laws hold by cases on the split).
 - **Not here:** the bridges from a crate's own carriers (`lower`'s `proofs/RevalMonad.antt`). Those
