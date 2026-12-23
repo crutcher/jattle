@@ -36,6 +36,7 @@ statement does.
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, and invariants kept through `bind` and `each` (#838). |
+| `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -132,6 +133,22 @@ Before a lemma lands here, its first user has to use it.
   commonest `R`, with `same-refl` and `same-trans`.
 - **Not here:** the bridges from a crate's own carriers (`lower`'s reval). Those live in that crate.
   #838 has the design and why existing specs aren't rewritten.
+
+### `Zoo`
+
+- **What it is:** the functional-programming classes as records of operations and laws, for specs that
+  are generic over an effect. Each class is indexed by the one below it (`Applicative F fu`,
+  `Monad M fu af`), with coherence laws (`fmap-ap`, `ap-bind`), so Haskell's gap between `Applicative`
+  and `Monad` can't open. `MonadCore` builds all three from `pure` and `bind`, every law derived.
+- **Instances:** `option-*` (through `MonadCore`), `Valid` (errors accumulated by a `Semigroup`: an
+  applicative that is no monad), `list-semigroup` and `list-monoid`, `fn-category` and `fn-arrow`, and
+  `Kleisli M` for any monad.
+- **Rewrite rules:** `rr-*` (the applicative laws from the monad laws), `fuse-map3`, `foldr-map`,
+  `fuse-fold`, and stream fusion (`Stream`, `mapS-fuse`, `mapS-is-map`): proved lemmas that `simp`
+  uses as GHC uses RULES. A rule's head must stay opaque for the rule to match, so `unstream`, `stream`
+  and `smap` are `unfoldable` (GHC's NOINLINE).
+- **Friction:** a class's carrier is given explicitly; instances are opaque, so proofs about one unfold
+  it where it is declared; implicits are bound by name in clauses (`{W = W}`).
 
 ### `Bytes` and `BytesLaws`
 - `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`
