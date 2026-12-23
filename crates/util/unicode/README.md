@@ -26,8 +26,9 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
   (`proofs/Search.antt`'s `run_value-at`, with the loop's invariant in `proofs/Invariants.antt`), and
   each table's sortedness by computation where its lookup calls `lookup`. Each table's answer is
   generated with it (`proofs/Tables.antt`). A planted unsorted entry in
-  `print::STARTS`, an off-by-one in the search and a wrong comparison in `is_print` were each refused
-  (`docs/frontier/reviews/09/migration/plants.json`).
+  `print::STARTS`, an off-by-one in the search, a wrong comparison in `is_print` and an `assert!` that
+  can fail were each refused (`docs/frontier/reviews/09/migration/plants.json`). The root is `#![total]`
+  and `#![never_panics]`; only the test, whose `assert!`s can fail, opts out with `panics_only_if { ⊤ }`.
 - **Against Julia:** the generated table *is* the spec, so only a test ties it to Unicode.
   The generator reads Julia's own `isprint` on all 1,114,112 code points, so the table is Julia's as
   written; `unicode_test` checks known values of the lookup. The built lookup is compared with rc1's
