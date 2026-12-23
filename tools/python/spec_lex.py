@@ -136,7 +136,7 @@ end
 
 def compare_utf8(texts):
     require_reference_julia()
-    lines = ["from Rattle.lexer.specs.Utf8 use decode", "from Rattle.lexer.types use utf8-Decoded as Decoded", "from Prim.Native.Nat use suc, zero, ℕ, ◌-◌",
+    lines = ["from Rattle.utf8.specs use decode", "from Rattle.utf8.types use Decoded", "from Prim.Native.Nat use suc, zero, ℕ, ◌-◌",
              "from native.List use drop, length", "from std.List use List, [], ◌∷◌", "",
              "chars : ℕ → List ℕ → List Decoded", "chars zero text = []", "chars (suc fuel) [] = []",
              "chars (suc fuel) (c ∷ rest) = let d = decode c rest in d ∷ chars fuel (drop (d.width - 1) rest)", ""]

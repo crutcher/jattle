@@ -26,7 +26,7 @@ characters need their canonical class, decomposition or composition.
 | `compose(xs)` | Canonical composition of code points in canonical order (`specs.compose`): each joins the last starter when they compose and nothing between blocks it (the last kept has a lower class, or is the starter). |
 | `nfc(xs)` | NFC (`specs.nfc`): `compose` of `nfd`. |
 | `fold(p)` | Base's `_julia_charmap` on one code point (`specs.fold`): `ɛ`→`ε`, `µ`→`μ`, `·` `·`→`⋅`, `−`→`-`, `ℏ`→`ħ`. |
-| `code_points(text)` | A text's code points, decoded as `lexer` decodes them (`specs.code_points`). |
+| `code_points(text)` | A text's code points, decoded as [`utf8`](../utf8) decodes them (Julia's decoding) (`specs.code_points`). |
 | `push_utf8(p, out)` | Appends a code point in UTF-8 (`specs.encode_point`). |
 | `all_ascii(text)` | Whether every byte is ASCII (`specs.all_ascii`). |
 | `symbol_of(text)` | The name Julia makes of an identifier's or an operator's text (`specs.symbol_of`): JuliaSyntax's `normalize_identifier`, the fold then NFC, in UTF-8. ASCII text, and text that isn't UTF-8 (which the lexer rejects first), is kept as it is. |
