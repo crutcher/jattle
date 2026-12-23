@@ -14,7 +14,7 @@ use crate::closest::closest;
 use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
-use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Process};
+use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Event, Process};
 use dispatch::{dispatch, Dispatched};
 use types::type_of::{type_value, typeof_value};
 use types::{intern, well_formed, Decl, Node};
@@ -306,30 +306,6 @@ fn kwcall(ci: &CodeInfo, xs: &[Operand], m: &Machine) -> Valued
     }
 }
 
-/// A call: its callee, then its arguments in order, then the builtin, with what it prints as a write
-/// (`spec.call_m`).
-pub fn call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Valued
-    ensures { result ≡ (spec.call_with (spec.runner bodies.now depth fuel) bodies.now ci.now xs.now m.old).0 }
-    ensures { m.new ≡ (spec.call_with (spec.runner bodies.now depth fuel) bodies.now ci.now xs.now m.old).1 }
-{
-    if xs.len() == 0 {
-        return Valued::Fail(Exception::Unsupported);
-    }
-    let (f, args) = xs.split_at(1);
-    if is_kwcall(&f[0]) {
-        return kwcall(ci, args, m);
-    }
-    if by_name(&f[0]) {
-        return builtin_call(ci, &f[0], args, m);
-    }
-    user_call(ci, &f[0], args, m, depth, bodies, fuel)
-}
-
-/// How deep calls may nest before `StackOverflowError` (`spec.depth`, #663): 100,000, which a 1 GiB stack
-/// allows with margin, at about 3 KB a level. A caller that recurses this deep runs on such a stack: the
-/// binary's session thread, or `thread::join_with_stack` in a test.
-pub const DEPTH: u32 = 100000;
-
 /// Whether a callee is Base's or Core's builtin, called by its name (`spec.by_name`); any other callee is
 /// read as a value.
 fn by_name(f: &Operand) -> bool
@@ -339,17 +315,6 @@ fn by_name(f: &Operand) -> bool
         Operand::Global(Module::Base, _) => true,
         Operand::Global(Module::Core, _) => true,
         _ => false,
-    }
-}
-
-/// A process holding nothing: the placeholder a caller's machine keeps while its callee runs.
-fn empty_process() -> Process {
-    Process {
-        globals: Vec::new(),
-        trace: Vec::new(),
-        defs: Defs { store: Vec::new(), decls: Vec::new(), table: Vec::new(), world: 0 },
-        bodies: None,
-        heap: Vec::new(),
     }
 }
 
@@ -404,41 +369,6 @@ fn invoke(n: &[u8], vs: &[Value], m: &mut Machine) -> Valued
     }
 }
 
-/// A call of a global of Main (`spec.user_call`): its value (Base's behind a name Main doesn't bind or
-/// imports), then its arguments, then the value called (667c-1): a builtin's, by its name; a function's
-/// method, by dispatch; another value isn't callable yet.
-fn user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Valued
-    ensures { result ≡ (spec.user_call (spec.runner bodies.now depth fuel) bodies.now ci.now g.now args.now m.old).0 }
-    ensures { m.new ≡ (spec.user_call (spec.runner bodies.now depth fuel) bodies.now ci.now g.now args.now m.old).1 }
-{
-    let fv = match read(ci, g, m) {
-        Outcome::Ok(v) => v,
-        Outcome::Thrown(e) => return Valued::Fail(e),
-    };
-    // A value a builtin runs is that builtin, by its name (#667, #706).
-    if let Some(n) = crate::builtins::builtin_of(&fv) {
-        let vs = match reads(ci, args, m) {
-            Values::Done(vs) => vs,
-            Values::Fail(e) => return Valued::Fail(e),
-        };
-        return invoke(&n, &vs, m);
-    }
-    let dl = match &fv {
-        Value::Function(d, _) => *d,
-        // A type, called (#740): `apply` dispatches on `Tuple{Type{T}, …}`.
-        Value::Type(h, _) => *h,
-        _ => return Valued::Fail(Exception::Unsupported),
-    };
-    if bodies.is_none() {
-        return Valued::Fail(Exception::Unsupported);
-    }
-    let vs = match reads(ci, args, m) {
-        Values::Done(vs) => vs,
-        Values::Fail(e) => return Valued::Fail(e),
-    };
-    apply(dl, &fv, &vs, m, depth, bodies, fuel)
-}
-
 /// The type a call is dispatched on, `Tuple{typeof(f), typeof(x)…}`, interned (`spec.call_type`).
 fn call_type(store: &mut Vec<Node>, fv: &Value, vs: &[Value]) -> Option<usize>
     ensures { (store.new, result) ≡ spec.call_type store.old fv.now vs.now }
@@ -450,65 +380,6 @@ fn call_type(store: &mut Vec<Node>, fv: &Value, vs: &[Value]) -> Option<usize>
     }
     let whole = Value::Tuple(all);
     typeof_value(store, &whole)
-}
-
-/// The method a call runs, and its run (`spec.apply`): dispatch on `Tuple{typeof(f), typeof(x)…}` in the
-/// frame's world; the body run in a frame of its own (slot 1 the function, then the arguments), one
-/// level down; `MethodError` if no method applies, with the closest candidates, or the call is
-/// ambiguous.
-fn apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Valued
-    ensures { result ≡ (spec.apply (spec.runner bodies.now depth fuel) bodies.now dl fv.now vs.now m.old).0 }
-    ensures { m.new ≡ (spec.apply (spec.runner bodies.now depth fuel) bodies.now dl fv.now vs.now m.old).1 }
-{
-    let Some(ct) = call_type(&mut m.process.defs.store, fv, vs) else {
-        return Valued::Fail(Exception::Unsupported)
-    };
-    if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
-        return Valued::Fail(Exception::Unsupported);
-    }
-    if !well_formed(&m.process.defs.store) {
-        return Valued::Fail(Exception::Unsupported);
-    }
-    match dispatch(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, m.world, ct as u32) {
-        Dispatched::Runs(k) => {
-            if k >= m.process.defs.table.len() {
-                return Valued::Fail(Exception::Unsupported);
-            }
-            let b = m.process.defs.table[k].method as usize;
-            let bs = match bodies {
-                Some(bs) => bs,
-                None => return Valued::Fail(Exception::Unsupported),
-            };
-            if b >= bs.len() {
-                return Valued::Fail(Exception::Unsupported);
-            }
-            let body = &bs[b];
-            match args_for(body, vs) {
-                Some(xs) => run_callee(body, fv, &xs, m, depth, bodies, fuel),
-                None => Valued::Fail(Exception::Unsupported),
-            }
-        }
-        Dispatched::NoMethod => {
-            let name = fn_name(fv);
-            let none: Vec<CodeInfo> = Vec::new();
-            let bs: &[CodeInfo] = match bodies {
-                Some(b) => b,
-                None => &none,
-            };
-            let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
-            Valued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
-        }
-        Dispatched::Ambiguous(app) => {
-            let name = fn_name(fv);
-            let none: Vec<CodeInfo> = Vec::new();
-            let bs: &[CodeInfo] = match bodies {
-                Some(b) => b,
-                None => &none,
-            };
-            let (cs, tail) = ambiguity(&mut m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, &app);
-            Valued::Fail(Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail))))
-        }
-    }
 }
 
 /// A call's arguments as `body` takes them (`spec.args_for`, #739): those past its fixed ones packed
@@ -533,36 +404,6 @@ fn args_for(body: &CodeInfo, vs: &[Value]) -> Option<Vec<Value>>
         Some(vs.to_vec())
     } else {
         None
-    }
-}
-
-/// A method's body run for a call (`spec.returned_from (spec.runner bodies depth …)`): in a frame of its
-/// own (slot 1 the function, then the arguments, the rest undefined), in the caller's world, with the
-/// process; one level down, or `StackOverflowError` at none left.
-fn run_callee(body: &CodeInfo, fv: &Value, vs: &[Value], m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Valued
-    ensures { result ≡ (spec.returned_from (spec.runner bodies.now depth fuel body.now (spec.call_entry body.now (fv.now ∷ vs.now) m.old)) m.old).0 }
-    ensures { m.new ≡ (spec.returned_from (spec.runner bodies.now depth fuel body.now (spec.call_entry body.now (fv.now ∷ vs.now) m.old)) m.old).1 }
-{
-    let mut slots: Vec<Option<Value>> = Vec::new();
-    slots.push(Some(fv.clone()));
-    for v in vs {
-        slots.push(Some(v.clone()));
-    }
-    while slots.len() < body.slotnames.len() {
-        slots.push(None);
-    }
-    let mut callee = Machine { frame: Frame { slots, values: undefined(body.code.len()) }, process: empty_process(), world: m.world };
-    core::mem::swap(&mut callee.process, &mut m.process);
-    let r = if depth == 0 {
-        Run::Finished(Outcome::Thrown(Exception::StackOverflowError))
-    } else {
-        run_from(body, fuel, 1, &mut callee, depth - 1, bodies)
-    };
-    core::mem::swap(&mut callee.process, &mut m.process);
-    match r {
-        Run::Finished(Outcome::Ok(v)) => Valued::Done(v),
-        Run::Finished(Outcome::Thrown(e)) => Valued::Fail(e),
-        Run::OutOfFuel => Valued::Fail(Exception::Exhausted),
     }
 }
 
@@ -604,20 +445,6 @@ fn put_value(i: usize, v: Value, m: &mut Machine)
     let k = i.saturating_sub(1);
     if k < m.frame.values.len() {
         m.frame.values[k] = Some(v);
-    }
-}
-
-/// An assignment's value (`spec.rhs_m`).
-fn rhs(ci: &CodeInfo, r: &Rhs, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Valued
-    ensures { result ≡ (spec.rhs_with (spec.runner bodies.now depth fuel) bodies.now ci.now r.now m.old).0 }
-    ensures { m.new ≡ (spec.rhs_with (spec.runner bodies.now depth fuel) bodies.now ci.now r.now m.old).1 }
-{
-    match r {
-        Rhs::Call(xs) => call(ci, xs, m, depth, bodies, fuel),
-        Rhs::Atom(x) => match read(ci, x, m) {
-            Outcome::Ok(v) => Valued::Done(v),
-            Outcome::Thrown(e) => Valued::Fail(e),
-        },
     }
 }
 
@@ -799,105 +626,11 @@ fn new_cell(i: usize, d: u32, n: Vec<u8>, vs: &[Value], m: &mut Machine) -> Step
     Stepped::Done(Control::Next)
 }
 
-/// Statement `i`, run (`spec.step`).
-pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Stepped
-    ensures { result ≡ (spec.step_with (spec.runner bodies.now depth fuel) bodies.now ci.now i st.now m.old).0 }
-    ensures { m.new ≡ (spec.step_with (spec.runner bodies.now depth fuel) bodies.now ci.now i st.now m.old).1 }
-{
-    match st {
-        Stmt::Call(xs) => match call(ci, xs, m, depth, bodies, fuel) {
-            Valued::Done(v) => {
-                put_value(i, v, m);
-                Stepped::Done(Control::Next)
-            }
-            Valued::Fail(e) => Stepped::Fail(e),
-        },
-        Stmt::Atom(x) => match read(ci, x, m) {
-            Outcome::Ok(v) => {
-                put_value(i, v, m);
-                Stepped::Done(Control::Next)
-            }
-            Outcome::Thrown(e) => Stepped::Fail(e),
-        },
-        Stmt::NewStruct(xs) => match reads(ci, xs, m) {
-            Values::Done(vs) => match define::new_of(&m.process.defs.store, &m.process.defs.decls, &vs) {
-                Some(v) => {
-                    put_value(i, v, m);
-                    Stepped::Done(Control::Next)
-                }
-                None => match define::new_ref(&m.process.defs.store, &m.process.defs.decls, &vs) {
-                    Some((d, n)) => new_cell(i, d, n, &vs, m),
-                    None => Stepped::Fail(Exception::Unsupported),
-                },
-            },
-            Values::Fail(e) => Stepped::Fail(e),
-        },
-        Stmt::Assign(t, r) => match rhs(ci, r, m, depth, bodies, fuel) {
-            Valued::Done(v) => store(t, v, m),
-            Valued::Fail(e) => Stepped::Fail(e),
-        },
-        Stmt::Goto(l) => Stepped::Done(Control::Jump(*l)),
-        Stmt::GotoIfNot(c, l) => match read(ci, c, m) {
-            Outcome::Ok(v) => branch(v, *l),
-            Outcome::Thrown(e) => Stepped::Fail(e),
-        },
-        Stmt::Ret(x) => match read(ci, x, m) {
-            Outcome::Ok(v) => Stepped::Done(Control::Returned(v)),
-            Outcome::Thrown(e) => Stepped::Fail(e),
-        },
-        Stmt::Unreachable => Stepped::Fail(Exception::Unsupported),
-        Stmt::Newvar(s) => {
-            put_slot(*s, None, m);
-            Stepped::Done(Control::Next)
-        }
-        Stmt::Isdefined(s) => {
-            let d = defined(*s, m);
-            put_value(i, Value::Bool(d), m);
-            Stepped::Done(Control::Next)
-        }
-        Stmt::DeclareFunction(f) => declare_stmt(f, m),
-        Stmt::DefineMethod(f, ts, b) => define_stmt(ci, f, ts, *b, isva_at(bodies, *b), m),
-        Stmt::DeclareType(t, x) => match read(ci, x, m) {
-            Outcome::Ok(v) => declare_type_v(t, &v, m),
-            Outcome::Thrown(e) => Stepped::Fail(e),
-        },
-        Stmt::DeclareStruct(t, x, mu, fs, ts) => match read(ci, x, m) {
-            Outcome::Ok(v) => match reads(ci, ts, m) {
-                Values::Done(vs) => declare_struct_v(t, *mu, fs, &v, &vs, m),
-                Values::Fail(e) => Stepped::Fail(e),
-            },
-            Outcome::Thrown(e) => Stepped::Fail(e),
-        },
-        Stmt::LatestWorld => {
-            m.world = m.process.defs.world;
-            Stepped::Done(Control::Next)
-        }
-    }
-}
-
-/// From statement `start`, with `fuel` steps (`spec.run_from`).
-pub fn run_from(ci: &CodeInfo, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>) -> Run
-    ensures { result ≡ (spec.run_from_with (spec.runner bodies.now depth) bodies.now ci.now fuel start_at m.old).0 }
-    ensures { m.new ≡ (spec.run_from_with (spec.runner bodies.now depth) bodies.now ci.now fuel start_at m.old).1 }
-{
-    let mut f = fuel;
-    let mut i = start_at;
-    while f > 0 {
-        if (i == 0) | (i > ci.code.len()) {
-            return Run::Finished(Outcome::Thrown(Exception::Unsupported));
-        }
-        match step(ci, i, &ci.code[i - 1], m, depth, bodies, f - 1) {
-            Stepped::Done(Control::Next) => i += 1,
-            Stepped::Done(Control::Jump(l)) => i = l,
-            Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
-            Stepped::Fail(e) => return Run::Finished(Outcome::Thrown(e)),
-        }
-        f -= 1;
-    }
-    Run::OutOfFuel
-}
-
 // ---- The machine (RFC 02, `spec`'s "The machine"): the callers as data, one loop, one budget.
+
+/// How many callers may wait before `StackOverflowError` (`spec.room`, #663): 100,000. They wait in
+/// `State`, on the heap, not on the host's stack.
+pub const ROOM: usize = 100000;
 
 /// What a call gives its statement (`spec.Called`): a value now, or a method's body to enter, with its
 /// code (`b + 1` for body `b`) and the callee's first frame.
@@ -994,9 +727,9 @@ impl Model for State {
     ghost State = { λ code pc m callers. record { code = code; pc = pc; m = m; callers = callers } };
 }
 
-/// A value's step as a call's (`spec.ready_step`).
+/// A value's step as a call's (`map_step spec.ready`).
 fn ready(r: Valued) -> SValued
-    ensures { result ≡ spec.ready_step r }
+    ensures { result ≡ st.map_step spec.ready r }
 {
     match r {
         Valued::Done(v) => SValued::Done(Called::Ready(v)),
@@ -1004,9 +737,9 @@ fn ready(r: Valued) -> SValued
     }
 }
 
-/// A step's control in the machine (`spec.plain_step`).
+/// A step's control in the machine (`map_step spec.plain`).
 fn plain(r: Stepped) -> SStepped
-    ensures { result ≡ spec.plain_step r }
+    ensures { result ≡ st.map_step spec.plain r }
 {
     match r {
         Stepped::Done(c) => SStepped::Done(SControl::Plain(c)),
@@ -1151,7 +884,7 @@ fn s_rhs(ci: &CodeInfo, r: &Rhs, m: &mut Machine, bodies: &Option<Vec<CodeInfo>>
 }
 
 /// Statement `i`, in the running activation only (`spec.s_step`): a call into a body is `Call`, with
-/// where its value goes; every other statement is `step`'s, which then runs no body.
+/// where its value goes; no statement runs a body.
 pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SStepped
     ensures { result ≡ (spec.s_step bodies.now ci.now i st.now m.old).0 }
     ensures { m.new ≡ (spec.s_step bodies.now ci.now i st.now m.old).1 }
@@ -1170,7 +903,62 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
             SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToPlace(t.clone()))),
             SValued::Fail(e) => SStepped::Fail(e),
         },
-        _ => plain(step(ci, i, st, m, DEPTH, bodies, 0)),
+        Stmt::Atom(x) => match read(ci, x, m) {
+            Outcome::Ok(v) => {
+                put_value(i, v, m);
+                SStepped::Done(SControl::Plain(Control::Next))
+            }
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::NewStruct(xs) => match reads(ci, xs, m) {
+            Values::Done(vs) => match define::new_of(&m.process.defs.store, &m.process.defs.decls, &vs) {
+                Some(v) => {
+                    put_value(i, v, m);
+                    SStepped::Done(SControl::Plain(Control::Next))
+                }
+                None => match define::new_ref(&m.process.defs.store, &m.process.defs.decls, &vs) {
+                    Some((d, n)) => plain(new_cell(i, d, n, &vs, m)),
+                    None => SStepped::Fail(Exception::Unsupported),
+                },
+            },
+            Values::Fail(e) => SStepped::Fail(e),
+        },
+        Stmt::Goto(l) => SStepped::Done(SControl::Plain(Control::Jump(*l))),
+        Stmt::GotoIfNot(c, l) => match read(ci, c, m) {
+            Outcome::Ok(v) => plain(branch(v, *l)),
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::Ret(x) => match read(ci, x, m) {
+            Outcome::Ok(v) => SStepped::Done(SControl::Plain(Control::Returned(v))),
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::Unreachable => SStepped::Fail(Exception::Unsupported),
+        Stmt::Newvar(s) => {
+            put_slot(*s, None, m);
+            SStepped::Done(SControl::Plain(Control::Next))
+        }
+        Stmt::Isdefined(s) => {
+            let d = defined(*s, m);
+            put_value(i, Value::Bool(d), m);
+            SStepped::Done(SControl::Plain(Control::Next))
+        }
+        Stmt::DeclareFunction(f) => plain(declare_stmt(f, m)),
+        Stmt::DefineMethod(f, ts, b) => plain(define_stmt(ci, f, ts, *b, isva_at(bodies, *b), m)),
+        Stmt::DeclareType(t, x) => match read(ci, x, m) {
+            Outcome::Ok(v) => plain(declare_type_v(t, &v, m)),
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::DeclareStruct(t, x, mu, fs, ts) => match read(ci, x, m) {
+            Outcome::Ok(v) => match reads(ci, ts, m) {
+                Values::Done(vs) => plain(declare_struct_v(t, *mu, fs, &v, &vs, m)),
+                Values::Fail(e) => SStepped::Fail(e),
+            },
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::LatestWorld => {
+            m.world = m.process.defs.world;
+            SStepped::Done(SControl::Plain(Control::Next))
+        }
     }
 }
 
@@ -1269,30 +1057,26 @@ pub fn s_run(fuel: u64, lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>
     Run::OutOfFuel
 }
 
-/// `CodeInfo` run in a process (`spec.eval_ir`).
+/// `CodeInfo` run in a process (`spec.eval_ir`), by the machine with no bodies (`s_eval_ir-flat`).
 pub fn eval_ir(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
     ensures { result ≡ spec.eval_ir fuel ci.now p }
 {
-    let mut m = entry(ci, p);
-    let r = run_from(ci, fuel, 1, &mut m, DEPTH, &None);
-    (r, m.process)
+    let mut s = State { code: 0, pc: 1, m: entry(ci, p), callers: Vec::new() };
+    let r = s_run(fuel, ROOM, ci, &None, &mut s);
+    (r, s.m.process)
 }
 
-/// A statement's code run in a process with the program's bodies (#656, `spec.eval_ir_in`): the run
-/// sees none in its process, and they come back after.
+/// A statement's code run by the machine in a process with the program's bodies (#656,
+/// `spec.eval_ir_in`): the run sees none in its process, and they come back after.
 pub fn eval_ir_in(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
     ensures { result ≡ spec.eval_ir_in fuel ci.now p }
 {
     let mut p = p;
     let mut bodies: Option<Vec<CodeInfo>> = None;
     core::mem::swap(&mut bodies, &mut p.bodies);
-    let mut m = entry(ci, p);
-    let r = run_from(ci, fuel, 1, &mut m, DEPTH, &bodies);
-    let r = match r {
-        Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
-        other => other,
-    };
-    let mut q = m.process;
+    let mut s = State { code: 0, pc: 1, m: entry(ci, p), callers: Vec::new() };
+    let r = s_run(fuel, ROOM, ci, &bodies, &mut s);
+    let mut q = s.m.process;
     q.bodies = bodies;
     (r, q)
 }
@@ -1302,15 +1086,10 @@ pub fn eval_ir_in(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
 pub fn run_program(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>) -> (Run, Process)
     ensures { result ≡ spec.run_program fuel ci.now bodies }
 {
-    let mut m = entry(ci, start());
     let prog = Some(bodies);
-    let r = run_from(ci, fuel, 1, &mut m, DEPTH, &prog);
-    // Running out of fuel inside a call ends the run as out of fuel (`spec.out_of_calls`).
-    let r = match r {
-        Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
-        other => other,
-    };
-    let mut p = m.process;
+    let mut s = State { code: 0, pc: 1, m: entry(ci, start()), callers: Vec::new() };
+    let r = s_run(fuel, ROOM, ci, &prog, &mut s);
+    let mut p = s.m.process;
     match r {
         Run::Finished(Outcome::Thrown(e)) => {
             p.trace.push(Event::Uncaught(e.clone()));

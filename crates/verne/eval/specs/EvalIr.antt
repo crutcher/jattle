@@ -162,7 +162,7 @@ kwcall_m ci other = throw unsupported
 -- The declaration of a function value's type, and its name.
 abbrev pub fn_of : Value → Option ℕ
 fn_of (function d n) = some d
--- A type, called (#740): its handle; `apply` dispatches on `Tuple{Type{T}, …}` as on any callee's type.
+-- A type, called (#740): its handle; `s_apply` dispatches on `Tuple{Type{T}, …}` as on any callee's type.
 fn_of (typ h n) = some h
 fn_of other = none
 
@@ -175,21 +175,6 @@ fn_name other = []
 abbrev pub is_typ : Value → Bool
 is_typ (typ h n) = true
 is_typ other = false
-
--- The callee's frame: slot 1 the function, then the arguments, the rest undefined; in the caller's world.
-abbrev pub call_entry : CodeInfo → List Value → Machine → Machine
-call_entry body vals m = record {
-  frame = record { slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
-                   values = replicate (length (CodeInfo.code body)) none };
-  process = Machine.process m; world = Machine.world m }
-
--- What the callee's run gives the caller: its value or exception, and its process. Running out of fuel
--- inside a call is `exhausted`, which `eval_ir` makes the run's end.
-abbrev pub returned_from : Result × Machine → Machine → Step Value × Machine
-returned_from r m = elim r.0 [
-  | finished o ↦ (o, with_process (Machine.process r.1) m)
-  | out_of_fuel ↦ (stop exhausted, with_process (Machine.process r.1) m)
-]
 
 -- A run's method bodies: none before the program defines anything.
 abbrev pub prog_bodies : Option (List CodeInfo) → List CodeInfo
@@ -208,40 +193,6 @@ args_for body vs = cond (CodeInfo.isva body)
   (cond (leb 2 (CodeInfo.nargs body) && leb (CodeInfo.nargs body - 2) (length vs))
     (some (take (CodeInfo.nargs body - 2) vs ++ (tuple (of_list (drop (CodeInfo.nargs body - 2) vs)) ∷ []))) none)
   (cond (eqb (CodeInfo.nargs body) (suc (length vs))) (some vs) none)
-
--- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body
--- run by `r`; `MethodError` if no method applies, with the closest candidates, or the call is ambiguous
--- (#642).
--- The store must be well formed and addressable, as `dispatch` needs. A method that is `isva` (#739)
--- takes the arguments past its fixed ones as one tuple (`args_for`).
-abbrev pub apply : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Value
-apply r bs dl fv vs m =
-  let p = Machine.process m in
-  let defs = Process.defs p in
-  let ty = call_type (pr.Defs.store defs) fv vs in
-  let m2 = with_process (pr.set_defs (d.with_store ty.0 defs) p) m in
-  elim ty.1 [
-    | none ↦ (stop unsupported, m2)
-    | some ct ↦ cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
-        (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (Machine.world m) ct) [
-          | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
-              | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
-                  | some body ↦ elim (args_for body vs) [
-                      | some xs ↦ returned_from (r body (call_entry body (fv ∷ xs) m2)) m2
-                      | none ↦ (stop unsupported, m2)
-                    ]
-                  | none ↦ (stop unsupported, m2)
-                ]
-              | none ↦ (stop unsupported, m2)
-            ]
-          | NoMethod ↦ (stop (method_candidates (fn_name fv) vs
-              (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct) (is_typ fv)), m2)
-          | Ambiguous a ↦
-              let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
-              (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
-        ])
-        (stop unsupported, m2)
-  ]
 
 -- Whether a callee is Base's or Core's builtin, called by its name; any other callee is read as a value.
 abbrev pub by_name : Operand → Bool
@@ -271,25 +222,25 @@ has_bodies (some bs) = true
 
 -- A call of a callee read as a value: a global of Main (`read_global`: Base's behind a name Main doesn't bind
 -- or imports, #656), or what an earlier statement read (1.14's `%1 = Main.f`, #667); then its arguments,
--- then the call of the value (667c-1). A value that a builtin runs is that
--- builtin, by its name (#667); a function of the program, its method by dispatch; any other value isn't
--- callable (Julia's `MethodError: objects of type … are not callable`, not supported yet). A run with no
--- method bodies (`eval_ir`, as lowering's theorem has it) supports no call of a program's function.
-abbrev pub user_call : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Value
-user_call r bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
+-- then the call of the value (667c-1). A value that a builtin runs is that builtin, by its name (#667). A
+-- function of the program runs its method in the machine (`s_user_call`); here, with no method bodies
+-- (`eval_ir`, as lowering's theorem has it), it isn't supported, nor is any other value (Julia's
+-- `MethodError: objects of type … are not callable`, not supported yet).
+abbrev pub value_call_m : CodeInfo → Operand → List Operand → MS Machine Value
+value_call_m ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
     | some n ↦ bind (traverse (read_m ci) args) (λ vs. invoke n vs)
     | none ↦ elim (fn_of fv) [
-        | some dl ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. apply r bs dl fv vs)) (throw unsupported)
+        | some dl ↦ throw unsupported
         | none ↦ throw unsupported
       ]
   ])
 
--- A call, with `r` running a method's body: its callee, then its arguments in order, then the builtin or
--- the method; or `Core.kwcall`.
-abbrev pub call_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Value
-call_with r bs ci [] = throw unsupported
-call_with r bs ci (f ∷ args) = cond (is_kwcall f) (kwcall_m ci args)
-  (cond (by_name f) (builtin_call ci f args) (user_call r bs ci f args))
+-- A call with no method bodies: its callee, then its arguments in order, then the builtin; or
+-- `Core.kwcall`.
+abbrev pub call_m : CodeInfo → List Operand → MS Machine Value
+call_m ci [] = throw unsupported
+call_m ci (f ∷ args) = cond (is_kwcall f) (kwcall_m ci args)
+  (cond (by_name f) (builtin_call ci f args) (value_call_m ci f args))
 
 -- ---- Statements
 
@@ -321,9 +272,9 @@ store (to_global main n) v m = zoom machine_process (λ p.
     (stop (pr.assign_error n (find n (Process.globals p))), p)) m
 store (to_global other n) v m = (stop unsupported, m)
 
-abbrev pub rhs_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Value
-rhs_with r bs ci (rhs_call xs) = call_with r bs ci xs
-rhs_with r bs ci (rhs_atom x) = read_m ci x
+abbrev pub rhs_m : CodeInfo → Rhs → MS Machine Value
+rhs_m ci (rhs_call xs) = call_m ci xs
+rhs_m ci (rhs_atom x) = read_m ci x
 
 -- Whether slot `s` holds a value.
 abbrev pub defined : ℕ → Machine → Bool
@@ -440,24 +391,26 @@ new_m i vs m =
       ]
   ]
 
--- Statement `i`, run.
-abbrev pub step_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine Control
-step_with r bs ci i (call xs) = bind (call_with r bs ci xs) (λ v. stored i v)
-step_with r bs ci i (atom x) = bind (read_m ci x) (λ v. stored i v)
-step_with r bs ci i (assign t x) = bind (rhs_with r bs ci x) (λ v. store t v)
-step_with r bs ci i (goto l) = pure (jump l)
-step_with r bs ci i (gotoifnot c l) = bind (read_m ci c) (λ v. branch v l)
-step_with r bs ci i (ret x) = bind (read_m ci x) (λ v. pure (returned v))
-step_with r bs ci i unreachable = throw unsupported
-step_with r bs ci i (newvar s) = λ m. (done next, put_slot s none m)
-step_with r bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
-step_with r bs ci i (declare_function f) = declare_m f
-step_with r bs ci i (define_method f ts b) = define_m ci f ts b (isva_at bs b)
-step_with r bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
-step_with r bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
-step_with r bs ci i (declare_struct t s mu fs ts) =
+-- Statement `i`, run, a call with no method bodies (`step`); the machine's `s_step` runs every statement but
+-- a call this way, as none of the others runs a body. `bs` are the program's bodies, which `define_method`
+-- reads.
+abbrev pub step_with : Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine Control
+step_with bs ci i (call xs) = bind (call_m ci xs) (λ v. stored i v)
+step_with bs ci i (atom x) = bind (read_m ci x) (λ v. stored i v)
+step_with bs ci i (assign t x) = bind (rhs_m ci x) (λ v. store t v)
+step_with bs ci i (goto l) = pure (jump l)
+step_with bs ci i (gotoifnot c l) = bind (read_m ci c) (λ v. branch v l)
+step_with bs ci i (ret x) = bind (read_m ci x) (λ v. pure (returned v))
+step_with bs ci i unreachable = throw unsupported
+step_with bs ci i (newvar s) = λ m. (done next, put_slot s none m)
+step_with bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
+step_with bs ci i (declare_function f) = declare_m f
+step_with bs ci i (define_method f ts b) = define_m ci f ts b (isva_at bs b)
+step_with bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
+step_with bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
+step_with bs ci i (declare_struct t s mu fs ts) =
   bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. declare_struct_v t mu fs v vs))
-step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
+step_with bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
 
 -- ---- Running
 
@@ -470,52 +423,21 @@ abbrev pub step_result : Step Control → Control ⊎ Result
 step_result (done c) = inl c
 step_result (stop y) = inr (finished (thrown y))
 
--- From statement `i`, with `f` steps left; a step's calls run their methods with the steps left after
--- it (`r f`, #664). Past the code (which well-formed code never reaches) isn't supported.
-abbrev pub run_from_with : (ℕ → CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine → Result × Machine
-run_from_with r bs ci zero i m = (out_of_fuel, m)
-run_from_with r bs ci (suc f) i m = elim (stmt_at ci i) [
+abbrev pub step : CodeInfo → ℕ → Stmt → MS Machine Control
+step ci i st = step_with none ci i st
+
+-- From statement `i`, with `f` steps left, and no method bodies. Past the code (which well-formed code
+-- never reaches) isn't supported.
+abbrev pub run_from : CodeInfo → ℕ → ℕ → Machine → Result × Machine
+run_from ci zero i m = (out_of_fuel, m)
+run_from ci (suc f) i m = elim (stmt_at ci i) [
   | none ↦ (finished (thrown unsupported), m)
-  | some st ↦ bind_split step_result (step_with (r f) bs ci i st m) (λ c m1. elim c [
-      | next ↦ run_from_with r bs ci f (suc i) m1
-      | jump l ↦ run_from_with r bs ci f l m1
+  | some st ↦ bind_split step_result (step ci i st m) (λ c m1. elim c [
+      | next ↦ run_from ci f (suc i) m1
+      | jump l ↦ run_from ci f l m1
       | returned v ↦ (finished (ok v), m1)
     ])
 ]
-
--- ---- Calls into code (#654)
-
--- How deep calls may nest before `StackOverflowError` (#663): 100,000, which a 1 GiB stack (the binary's
--- session thread) allows with margin, at about 3 KB a level.
-abbrev pub depth : ℕ
-depth = 100000
-
--- A method's body (one of the program's, `bs`) run in the callee's machine, `k` calls deep at most, with
--- `f` steps: the caller's left (#664), so a method that doesn't end ends the run out of fuel; at no
--- depth left, `StackOverflowError`. Opaque to the tactic, which would otherwise unfold every level.
-unfoldable pub runner : Option (List CodeInfo) → ℕ → ℕ → CodeInfo → Machine → Result × Machine
-runner bs zero f body m = (finished (thrown stack_overflow), m)
-runner bs (suc k) f body m = run_from_with (runner bs k) bs body f 1 m
-
--- The evaluator of a program that has defined nothing (#656): no call of a function, so a step's runner
--- (here with no fuel) is never run.
-abbrev pub call_m : CodeInfo → List Operand → MS Machine Value
-call_m ci xs = call_with (runner none depth 0) none ci xs
-
-abbrev pub rhs_m : CodeInfo → Rhs → MS Machine Value
-rhs_m ci x = rhs_with (runner none depth 0) none ci x
-
-abbrev pub step : CodeInfo → ℕ → Stmt → MS Machine Control
-step ci i st = step_with (runner none depth 0) none ci i st
-
-abbrev pub run_from : CodeInfo → ℕ → ℕ → Machine → Result × Machine
-run_from ci f i m = run_from_with (runner none depth) none ci f i m
-
--- Running out of fuel inside a call ends the run as out of fuel (#654). `eval_ir` has no method bodies, so
--- none of its calls runs one; `run_program` maps it.
-abbrev pub out_of_calls : Result → Result
-out_of_calls (finished (thrown exhausted)) = out_of_fuel
-out_of_calls other = other
 
 -- `CodeInfo` run from its first statement, in a process: how it ends, and the process after.
 abbrev pub eval_ir : ℕ → CodeInfo → Process → Result × Process
@@ -530,19 +452,6 @@ ending other p = p
 abbrev pub run_ir : ℕ → CodeInfo → Result × Process
 run_ir fuel ci = let r = eval_ir fuel ci start in (r.0, ending r.0 r.1)
 
--- A statement's code run in a process with the program's bodies (#656), as lowering's run runs each:
--- the run sees none in its process, and they come back after.
-abbrev pub eval_ir_in : ℕ → CodeInfo → Process → Result × Process
-eval_ir_in fuel ci p =
-  let r = run_from_with (runner (Process.bodies p) depth) (Process.bodies p) ci fuel 1 (entry ci (pr.with_bodies none p)) in
-  (out_of_calls r.0, pr.with_bodies (Process.bodies p) (Machine.process r.1))
-
--- A program with method bodies (#654): its top-level thunk, and the bodies its `define_method`s name.
-abbrev pub run_program : ℕ → CodeInfo → List CodeInfo → Result × Process
-run_program fuel ci bs =
-  let r = run_from_with (runner (some bs) depth) (some bs) ci fuel 1 (entry ci start) in
-  (out_of_calls r.0, ending (out_of_calls r.0) (Machine.process r.1))
-
 -- ---- The machine (RFC 02): the callers as data
 
 -- What a call gives its statement: a value now, or a method's body to enter, with its code (`b + 1` for
@@ -551,12 +460,8 @@ pub data Called : Type 0 where
   ready : Value → Called
   enter : ℕ → Frame → Called
 
-abbrev pub ready_step : Step Value → Step Called
-ready_step (done v) = done (ready v)
-ready_step (stop y) = stop y
-
 abbrev pub ready_m : MS Machine Value → MS Machine Called
-ready_m k m = (ready_step (k m).0, (k m).1)
+ready_m k m = (map_step ready (k m).0, (k m).1)
 
 -- The callee's first frame: slot 1 the function, then the arguments, the rest undefined; no statement
 -- run.
@@ -565,8 +470,10 @@ entry_frame body vals = record {
   slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
   values = replicate (length (CodeInfo.code body)) none }
 
--- `apply`, the body not run: the dispatch, the store it interns, and the body to enter with its first
--- frame.
+-- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body to
+-- enter, with its first frame; `MethodError` if no method applies, with the closest candidates, or the
+-- call is ambiguous (#642). The store must be well formed and addressable, as `dispatch` needs. A method
+-- that is `isva` (#739) takes the arguments past its fixed ones as one tuple (`args_for`).
 abbrev pub s_apply : Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Called
 s_apply bs dl fv vs m =
   let p = Machine.process m in
@@ -596,7 +503,8 @@ s_apply bs dl fv vs m =
         (stop unsupported, m2)
   ]
 
--- `user_call`, with `s_apply`.
+-- A call of a callee read as a value, in the machine: `value_call_m`'s, except that a function of the
+-- program, in a run with method bodies, enters its method (`s_apply`).
 abbrev pub s_user_call : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
 s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
     | some n ↦ ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs))
@@ -606,6 +514,8 @@ s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
       ]
   ])
 
+-- A call in the machine: its callee, then its arguments in order, then the builtin or the method's body to
+-- enter; or `Core.kwcall`.
 abbrev pub s_call_with : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
 s_call_with bs ci [] = throw unsupported
 s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (ready_m (kwcall_m ci args))
@@ -627,12 +537,8 @@ pub data SControl : Type 0 where
   plain : Control → SControl
   s_call : ℕ → Frame → Dest → SControl
 
-abbrev pub plain_step : Step Control → Step SControl
-plain_step (done c) = done (plain c)
-plain_step (stop y) = stop y
-
 abbrev pub plain_m : MS Machine Control → MS Machine SControl
-plain_m k m = (plain_step (k m).0, (k m).1)
+plain_m k m = (map_step plain (k m).0, (k m).1)
 
 -- A value delivered to where it goes.
 abbrev pub deliver : Dest → Value → MS Machine Control
@@ -644,11 +550,11 @@ on_called dst (ready v) = plain_m (deliver dst v)
 on_called dst (enter k fr) = pure (s_call k fr dst)
 
 -- Statement `i`, run in the running activation only: a call into a body is `s_call`. Statements other
--- than calls are `step_with`'s, which then runs no body.
+-- than calls are `step_with`'s, as none of them runs a body.
 abbrev pub s_step : Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine SControl
 s_step bs ci i (call xs) = bind (s_call_with bs ci xs) (on_called (to_ssa i))
 s_step bs ci i (assign t x) = bind (s_rhs_with bs ci x) (on_called (to_place t))
-s_step bs ci i st = plain_m (step_with (runner bs depth 0) bs ci i st)
+s_step bs ci i st = plain_m (step_with bs ci i st)
 
 -- A frame's code: 0 the run's own, `b + 1` the program's body `b`.
 abbrev pub code_at : CodeInfo → Option (List CodeInfo) → ℕ → Option CodeInfo
@@ -723,6 +629,11 @@ move lim ci bs s = elim (code_at ci bs (State.code s)) [
     ]
 ]
 
+-- How many callers may wait before `StackOverflowError` (#663): 100,000. A caller waits on the heap, in
+-- `State`, not on the host's stack (about 0.8 KB each, RFC 02's measurement).
+abbrev pub room : ℕ
+room = 100000
+
 -- `f` moves at most: one budget for the whole run, callees included (#664).
 abbrev pub s_run : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Result × Machine
 s_run zero lim ci bs s = (out_of_fuel, State.m s)
@@ -740,4 +651,18 @@ as_moved (some r) s = stopped r (State.m s)
 -- `CodeInfo` run by the machine from its first statement, with no bodies: how it ends, and the process
 -- after (`eval_ir`'s shape).
 abbrev pub s_eval_ir : ℕ → CodeInfo → Process → Result × Process
-s_eval_ir fuel ci p = let r = s_run fuel depth ci none (start_at 1 (entry ci p)) in (r.0, Machine.process r.1)
+s_eval_ir fuel ci p = let r = s_run fuel room ci none (start_at 1 (entry ci p)) in (r.0, Machine.process r.1)
+
+-- A statement's code run by the machine in a process with the program's bodies (#656), as lowering's run
+-- runs each: the run sees none in its process, and they come back after. One budget covers its calls.
+abbrev pub eval_ir_in : ℕ → CodeInfo → Process → Result × Process
+eval_ir_in fuel ci p =
+  let r = s_run fuel room ci (Process.bodies p) (start_at 1 (entry ci (pr.with_bodies none p))) in
+  (r.0, pr.with_bodies (Process.bodies p) (Machine.process r.1))
+
+-- A program with method bodies (#654): its top-level thunk, and the bodies its `define_method`s name, run
+-- by the machine in a new process.
+abbrev pub run_program : ℕ → CodeInfo → List CodeInfo → Result × Process
+run_program fuel ci bs =
+  let r = s_run fuel room ci (some bs) (start_at 1 (entry ci start)) in
+  (r.0, ending r.0 (Machine.process r.1))
