@@ -235,18 +235,33 @@ pub data RArg : Type 0 where
   rlater : Res → RArg
 
 -- The first pass's result: the keyword values' and the positional arguments', or how a part ended.
-pub data Prep : Type 0 where
-  prepped : List RArg → List RArg → Prep
-  halted : Flow → Prep
+abbrev pub Prep : Type 0
+Prep = FlowP (List RArg × List RArg)
+
+-- A flow that isn't a value, as the first pass's result, and back (the value cases never occur where
+-- these are used: the Rattle code's matches have already taken them).
+abbrev pub stop_prep : Flow → Prep
+stop_prep (value v) = value ([], [])
+stop_prep (threw y) = threw y
+stop_prep broke = broke
+stop_prep continued = continued
+stop_prep (returned v) = returned v
+stop_prep starved = starved
+
+abbrev pub prep_flow : Prep → Flow
+prep_flow (value kp) = value nothing
+prep_flow (threw y) = threw y
+prep_flow broke = broke
+prep_flow continued = continued
+prep_flow (returned v) = returned v
+prep_flow starved = starved
 
 -- An argument added to the first pass's result: a keyword value, or a positional argument.
 abbrev pub kw_add : RArg → Prep → Prep
-kw_add x (prepped ks ps) = prepped (x ∷ ks) ps
-kw_add x (halted f) = halted f
+kw_add x p = flow_map (λ kp. (x ∷ kp.0, kp.1)) p
 
 abbrev pub pos_add : RArg → Prep → Prep
-pos_add x (prepped ks ps) = prepped ks (x ∷ ps)
-pos_add x (halted f) = halted f
+pos_add x p = flow_map (λ kp. (kp.0, x ∷ kp.1)) p
 
 abbrev pub add_kw_r : RArg → Prep × RState → Prep × RState
 add_kw_r x q = (kw_add x q.0, q.1)
@@ -257,11 +272,11 @@ add_pos_r x q = (pos_add x q.0, q.1)
 -- Julia's first pass: each argument that isn't simple, positional or an inline keyword's value,
 -- evaluated in order.
 abbrev pub prep_r : (RCtx → Res → RState → Flow × RState) → RCtx → List CallArg → RState → Prep × RState
-prep_r go c [] s = (prepped [] [], s)
+prep_r go c [] s = (value ([], []), s)
 prep_r go c (i_kw v ∷ xs) s = cond (is_simple v) (add_kw_r (rlater v) (prep_r go c xs s))
-  (cons_view flow_value (λ w p. kw_add (rnow w) p) (λ f. halted f) (go c v s) (prep_r go c xs))
+  (cons_view flow_value (λ w p. kw_add (rnow w) p) (λ f. stop_prep f) (go c v s) (prep_r go c xs))
 prep_r go c (i_pos a ∷ xs) s = cond (is_simple a) (add_pos_r (rlater a) (prep_r go c xs s))
-  (cons_view flow_value (λ w p. pos_add (rnow w) p) (λ f. halted f) (go c a s) (prep_r go c xs))
+  (cons_view flow_value (λ w p. pos_add (rnow w) p) (λ f. stop_prep f) (go c a s) (prep_r go c xs))
 prep_r go c (i_blk es ∷ xs) s = prep_r go c xs s
 
 -- The arguments' values, those left for later read now, in order.
@@ -274,11 +289,6 @@ args_r go c (rlater a ∷ xs) s = cons_r (go c a s) (args_r go c xs)
 -- (`kw_prep`); the keyword values, the inline keywords' (`kw_key`) then the blocks' (`kw_blk`), and
 -- their tuple; the positional arguments (`kw_tup`); then `Core.kwcall`, which reads the callee last and
 -- throws (`kw_fin`): no builtin takes keywords. A stage given a flow that isn't a value passes it on.
--- The first pass's result goes on as its two lists, or stops with its flow.
-abbrev pub prep_split : Prep → (List RArg × List RArg) ⊎ Flow
-prep_split (prepped ks ps) = inl (ks, ps)
-prep_split (halted fl) = inr fl
-
 abbrev pub kw_fin : List ℕ → Vals → RState → Flow × RState
 kw_fin f vv s = then_vals (vv, s) (λ pv s1. (threw (kw_read_error (read_global f (RState.process s1))), s1))
 
@@ -292,7 +302,7 @@ abbrev pub kw_key : (RCtx → Res → RState → Flow × RState) → RCtx → Li
 kw_key go c f items ps vv s = then_vals (vv, s) (λ kv s1. let kb = values_r go c (blocks_of items) s1 in kw_blk go c f ps kv kb.0 kb.1)
 
 abbrev pub kw_prep : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List CallArg → Prep → RState → Flow × RState
-kw_prep go c f items q s = bind_split prep_split (q, s) (λ kp s1. let ki = args_r go c kp.0 s1 in kw_key go c f items kp.1 ki.0 ki.1)
+kw_prep go c f items q s = bind_split flow_split (q, s) (λ kp s1. let ki = args_r go c kp.0 s1 in kw_key go c f items kp.1 ki.0 ki.1)
 
 abbrev pub kw_r : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List CallArg → RState → Flow × RState
 kw_r go c f items s = let p = prep_r go c items s in kw_prep go c f items p.0 p.1

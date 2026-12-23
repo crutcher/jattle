@@ -325,13 +325,49 @@ impl Model for RArg {
 #[derive(Drop)]
 enum Prep {
     Prepped(Vec<RArg>, Vec<RArg>),
-    Halted(Flow),
+    Threw(Exception),
+    Broke,
+    Continued,
+    Returned(Value),
+    Starved,
 }
 
 impl Model for Prep {
     ghost Value = { rv.Prep };
-    ghost Prepped = { λ ks ps. rv.prepped (reverse ks) (reverse ps) };
-    ghost Halted = { rv.halted };
+    ghost Prepped = { λ ks ps. rv.value (reverse ks, reverse ps) };
+    ghost Threw = { rv.threw };
+    ghost Broke = { rv.broke };
+    ghost Continued = { rv.continued };
+    ghost Returned = { rv.returned };
+    ghost Starved = { rv.starved };
+}
+
+/// A flow that isn't a value, as the first pass's result (`rv.stop_prep`).
+fn stop_prep(fl: Flow) -> Prep
+    ensures { result ≡ rv.stop_prep fl }
+{
+    match fl {
+        Flow::Val(_) => Prep::Prepped(Vec::new(), Vec::new()),
+        Flow::Threw(y) => Prep::Threw(y),
+        Flow::Broke => Prep::Broke,
+        Flow::Continued => Prep::Continued,
+        Flow::Returned(v) => Prep::Returned(v),
+        Flow::Starved => Prep::Starved,
+    }
+}
+
+/// The first pass's result that isn't its lists, as a flow (`rv.prep_flow`).
+fn prep_flow(p: Prep) -> Flow
+    ensures { result ≡ rv.prep_flow p }
+{
+    match p {
+        Prep::Prepped(_, _) => Flow::Val(Value::Nothing),
+        Prep::Threw(y) => Flow::Threw(y),
+        Prep::Broke => Flow::Broke,
+        Prep::Continued => Flow::Continued,
+        Prep::Returned(v) => Flow::Returned(v),
+        Prep::Starved => Flow::Starved,
+    }
 }
 
 /// A keyword value's argument, before the rest (`rv.add_kw_r`).
@@ -344,7 +380,7 @@ fn add_kw(x: RArg, p: Prep) -> Prep
             all.push(x);
             Prep::Prepped(all, ps)
         }
-        Prep::Halted(fl) => Prep::Halted(fl),
+        other => other,
     }
 }
 
@@ -358,7 +394,7 @@ fn add_pos(x: RArg, p: Prep) -> Prep
             all.push(x);
             Prep::Prepped(ks, all)
         }
-        Prep::Halted(fl) => Prep::Halted(fl),
+        other => other,
     }
 }
 
@@ -400,7 +436,7 @@ fn prep_r(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState, blks: &mut Vec<Re
                     }
                     other => {
                         blocks(rest, blks);
-                        Prep::Halted(other)
+                        stop_prep(other)
                     }
                 }
             }
@@ -417,7 +453,7 @@ fn prep_r(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState, blks: &mut Vec<Re
                     }
                     other => {
                         blocks(rest, blks);
-                        Prep::Halted(other)
+                        stop_prep(other)
                     }
                 }
             }
@@ -472,7 +508,6 @@ fn kw_r(f: u64, c: &RCtx, g: &[u8], rev: Vec<CallArg>, s: &mut RState) -> Flow
 {
     let mut blks: Vec<Res> = Vec::new();
     match prep_r(f, c, rev, s, &mut blks) {
-        Prep::Halted(fl) => fl,
         Prep::Prepped(ks, ps) => match args_r(f, c, ks, s) {
             Vals::Got(kv) => match values_r(f, c, blks, s) {
                 Vals::Got(bv) => match invoke_r(b"tuple", append_vals(kv, bv), s) {
@@ -486,6 +521,7 @@ fn kw_r(f: u64, c: &RCtx, g: &[u8], rev: Vec<CallArg>, s: &mut RState) -> Flow
             },
             other => vals_flow(other),
         },
+        other => prep_flow(other),
     }
 }
 
