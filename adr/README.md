@@ -11,3 +11,4 @@ added as they come.
 | Number | Decision | Status |
 |---|---|---|
 | [0001](0001-fix-proven-julia-bugs/README.md) | Verne may fix a proven bug in Julia instead of copying it | Accepted |
+| [0004](0004-reference-semantics/README.md) | The reference semantics is `specs.run_program`; `reval` and the tree evaluator are kept to check it | Proposed |
