@@ -243,9 +243,10 @@ belongs to.
 - **A PR in a GitHub stack merges only through `gh stack merge`.**
 - **`gh stack submit` fails on a stale remote-tracking branch** ("stale info") of the same name as an
   old, deleted one: `git fetch --prune` first.
-- **Presubmit skips its Julia stages, with a warning, when `julia` isn't on the PATH** (it is in
-  `~/.juliaup/bin`, which a non-interactive shell may not have). It still says "Presubmit passed":
-  look for `skipped`.
+- **A full presubmit fails at once when `julia` isn't on the PATH** (#980): a non-interactive shell
+  may not have juliaup's directory. Run it as `PATH=$HOME/.julia/juliaup/julia-VERSION+0.x64.linux.gnu/bin:$PATH
+  tools/shell/presubmit_snapshot.sh`, VERSION from `tools/reference_julia`. `--smoke` and `--no-build`
+  still skip the Julia stages, with a warning.
 - **A planting script that backs files up by base name clobbers one with another**: `specs/Atoms.antt`
   and `lemmas/Atoms.antt` shared `Atoms.antt.pb`, and the spec was "restored" with the lemmas' text.
   Name each backup by its whole path, and compare each restored file with a copy taken first.
