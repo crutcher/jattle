@@ -1,0 +1,197 @@
+-- RFC 01 review, experiment step 1: fuel monotonicity (`mono`) for a toy evaluator with a `try`.
+--
+-- The evaluator has the shape of `eval` (`eval/specs/Eval.antt`) and `reval` (`lower/specs/Reval.antt`):
+-- a nesting fuel, a sequence that stops at the first failure, and here a `try`/`catch` whose handler runs
+-- when the body fails. `Mono` is `lower/proofs/EvalFuel.antt`'s: wherever the smaller fuel doesn't run out,
+-- the larger gives the same.
+--
+-- A. Today's shape: running out is an exception (`exhausted`, as `eval_ir`'s `returned_from` makes a
+--    callee's `out_of_fuel`). A catch-all `try` catches it, and `mono` is false: `no-mono-a`.
+-- B. The RFC's proposal: running out is `aborted`, a third outcome the handler never sees. `mono-b`.
+-- C. Today's types, with a `catchable` test in the one handler (the RFC's rejected alternative, and the
+--    shape `eval_ir`'s `enter` would take). `mono-c`. Its proof is B's; A is C with the test left out,
+--    which the proof refuses.
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌
+from std.Bool use Bool, true, false, cond
+from std.Path use refl, ap, ◌≡◌
+
+-- The terms: a literal, `throw(n)`, a builtin Verne doesn't support, `a; b`, and `try a catch; h end`.
+data Tm : Type 0 where
+  lit : ℕ → Tm
+  raise : ℕ → Tm
+  unsup : Tm
+  seq : Tm → Tm → Tm
+  try_catch : Tm → Tm → Tm
+
+-- ---- A. Today: one failure channel
+
+data ExcA : Type 0 where
+  user : ℕ → ExcA
+  unsupported : ExcA
+  exhausted : ExcA
+
+data OutA : Type 0 where
+  okA : ℕ → OutA
+  thrownA : ExcA → OutA
+
+-- `isov`: whether an outcome is running out of fuel.
+isovA : OutA → Bool
+isovA (thrownA exhausted) = true
+isovA other = false
+
+thenA : OutA → OutA → OutA
+thenA (okA v) r = r
+thenA other r = other
+
+-- The handler takes every exception.
+catchA : OutA → OutA → OutA
+catchA (thrownA e) r = r
+catchA other r = other
+
+evalA : ℕ → Tm → OutA
+evalA zero x = thrownA exhausted
+evalA (suc f) (lit n) = okA n
+evalA (suc f) (raise n) = thrownA (user n)
+evalA (suc f) unsup = thrownA unsupported
+evalA (suc f) (seq a b) = thenA (evalA f a) (evalA f b)
+evalA (suc f) (try_catch a h) = catchA (evalA f a) (evalA f h)
+
+abbrev MonoA : (Tm → OutA) → (Tm → OutA) → Type 0
+MonoA ev ev2 = (x : Tm) → isovA (ev x) ≡ false → ev2 x ≡ ev x
+
+-- `try (1; 2) catch; 7 end`. With fuel 2 the body runs out, the handler catches `exhausted`, and the
+-- run finishes with 7; with fuel 3 the body finishes, with 2. Both are finished outcomes.
+counter : Tm
+counter = try_catch (seq (lit 1) (lit 2)) (lit 7)
+
+counter-2 : evalA 2 counter ≡ okA 7
+unfolding evalA catchA thenA counter
+counter-2 = refl
+
+counter-3 : evalA 3 counter ≡ okA 2
+unfolding evalA catchA thenA counter
+counter-3 = refl
+
+valA : OutA → ℕ
+valA (okA n) = n
+valA other = 0
+
+-- So no `mono` holds for A.
+no-mono-a : ((f g : ℕ) → f ≤ g → MonoA (evalA f) (evalA g)) → ⊥
+unfolding evalA catchA thenA counter isovA valA
+no-mono-a m =
+  let p : evalA 3 counter ≡ evalA 2 counter = m 2 3 omega counter refl in
+  let q : 2 ≡ 7 = ap valA p in
+  absurd (omega q)
+
+-- ---- B. The proposal: aborts are not exceptions
+
+data ExcB : Type 0 where
+  userB : ℕ → ExcB
+
+data Abort : Type 0 where
+  out_of_fuel : Abort
+  unsupportedB : Abort
+
+data OutB : Type 0 where
+  okB : ℕ → OutB
+  thrownB : ExcB → OutB
+  aborted : Abort → OutB
+
+isovB : OutB → Bool
+isovB (aborted out_of_fuel) = true
+isovB other = false
+
+thenB : OutB → OutB → OutB
+thenB (okB v) r = r
+thenB other r = other
+
+-- The handler takes exceptions only.
+catchB : OutB → OutB → OutB
+catchB (thrownB e) r = r
+catchB other r = other
+
+evalB : ℕ → Tm → OutB
+evalB zero x = aborted out_of_fuel
+evalB (suc f) (lit n) = okB n
+evalB (suc f) (raise n) = thrownB (userB n)
+evalB (suc f) unsup = aborted unsupportedB
+evalB (suc f) (seq a b) = thenB (evalB f a) (evalB f b)
+evalB (suc f) (try_catch a h) = catchB (evalB f a) (evalB f h)
+
+abbrev MonoB : (Tm → OutB) → (Tm → OutB) → Type 0
+MonoB ev ev2 = (x : Tm) → isovB (ev x) ≡ false → ev2 x ≡ ev x
+
+-- A combinator passes `mono` through, given it for its parts (the parts as functions of the
+-- premise, as `EvalFuel`'s lemmas take them).
+seq-mono-b : (o1 o2 r1 r2 : OutB) → (isovB o1 ≡ false → o2 ≡ o1) → (isovB r1 ≡ false → r2 ≡ r1)
+  → isovB (thenB o1 r1) ≡ false → thenB o2 r2 ≡ thenB o1 r1
+unfolding thenB isovB
+seq-mono-b (okB v) o2 r1 r2 m1 m2 h = rw (m1 refl) (m2 h)
+seq-mono-b (thrownB e) o2 r1 r2 m1 m2 h = rw (m1 refl) refl
+seq-mono-b (aborted ab) o2 r1 r2 m1 m2 h = rw (m1 h) refl
+
+try-mono-b : (o1 o2 r1 r2 : OutB) → (isovB o1 ≡ false → o2 ≡ o1) → (isovB r1 ≡ false → r2 ≡ r1)
+  → isovB (catchB o1 r1) ≡ false → catchB o2 r2 ≡ catchB o1 r1
+unfolding catchB isovB
+try-mono-b (okB v) o2 r1 r2 m1 m2 h = rw (m1 refl) refl
+try-mono-b (thrownB e) o2 r1 r2 m1 m2 h = rw (m1 refl) (m2 h)
+try-mono-b (aborted ab) o2 r1 r2 m1 m2 h = rw (m1 h) refl
+
+mono-b : (f g : ℕ) → f ≤ g → MonoB (evalB f) (evalB g)
+unfolding evalB isovB
+mono-b zero g le x h = absurd (cc h)
+mono-b (suc f) zero le x h = absurd (omega le)
+mono-b (suc f) (suc g) le (lit n) h = refl
+mono-b (suc f) (suc g) le (raise n) h = refl
+mono-b (suc f) (suc g) le unsup h = refl
+mono-b (suc f) (suc g) le (seq a b) h =
+  seq-mono-b (evalB f a) (evalB g a) (evalB f b) (evalB g b) (mono-b f g (omega le) a) (mono-b f g (omega le) b) h
+mono-b (suc f) (suc g) le (try_catch a k) h =
+  try-mono-b (evalB f a) (evalB g a) (evalB f k) (evalB g k) (mono-b f g (omega le) a) (mono-b f g (omega le) k) h
+
+-- ---- C. Today's types, and a `catchable` test in the handler
+
+-- Only running out must be uncatchable for `mono`. Catching `unsupported` breaks no fuel law: it breaks
+-- SPEC's "never with different behaviour" instead, a separate question.
+catchable : ExcA → Bool
+catchable exhausted = false
+catchable other = true
+
+catchC : OutA → OutA → OutA
+catchC (thrownA e) r = cond (catchable e) r (thrownA e)
+catchC other r = other
+
+evalC : ℕ → Tm → OutA
+evalC zero x = thrownA exhausted
+evalC (suc f) (lit n) = okA n
+evalC (suc f) (raise n) = thrownA (user n)
+evalC (suc f) unsup = thrownA unsupported
+evalC (suc f) (seq a b) = thenA (evalC f a) (evalC f b)
+evalC (suc f) (try_catch a h) = catchC (evalC f a) (evalC f h)
+
+seq-mono-c : (o1 o2 r1 r2 : OutA) → (isovA o1 ≡ false → o2 ≡ o1) → (isovA r1 ≡ false → r2 ≡ r1)
+  → isovA (thenA o1 r1) ≡ false → thenA o2 r2 ≡ thenA o1 r1
+unfolding thenA isovA
+seq-mono-c (okA v) o2 r1 r2 m1 m2 h = rw (m1 refl) (m2 h)
+seq-mono-c (thrownA e) o2 r1 r2 m1 m2 h = rw (m1 h) refl
+
+try-mono-c : (o1 o2 r1 r2 : OutA) → (isovA o1 ≡ false → o2 ≡ o1) → (isovA r1 ≡ false → r2 ≡ r1)
+  → isovA (catchC o1 r1) ≡ false → catchC o2 r2 ≡ catchC o1 r1
+unfolding catchC catchable isovA
+try-mono-c (okA v) o2 r1 r2 m1 m2 h = rw (m1 refl) refl
+try-mono-c (thrownA exhausted) o2 r1 r2 m1 m2 h = absurd (cc h)
+try-mono-c (thrownA (user n)) o2 r1 r2 m1 m2 h = rw (m1 refl) (m2 h)
+try-mono-c (thrownA unsupported) o2 r1 r2 m1 m2 h = rw (m1 refl) (m2 h)
+
+mono-c : (f g : ℕ) → f ≤ g → MonoA (evalC f) (evalC g)
+unfolding evalC isovA
+mono-c zero g le x h = absurd (cc h)
+mono-c (suc f) zero le x h = absurd (omega le)
+mono-c (suc f) (suc g) le (lit n) h = refl
+mono-c (suc f) (suc g) le (raise n) h = refl
+mono-c (suc f) (suc g) le unsup h = refl
+mono-c (suc f) (suc g) le (seq a b) h =
+  seq-mono-c (evalC f a) (evalC g a) (evalC f b) (evalC g b) (mono-c f g (omega le) a) (mono-c f g (omega le) b) h
+mono-c (suc f) (suc g) le (try_catch a k) h =
+  try-mono-c (evalC f a) (evalC g a) (evalC f k) (evalC g k) (mono-c f g (omega le) a) (mono-c f g (omega le) k) h
