@@ -31,9 +31,10 @@
 > - **Every item re-forecast at `1bde1a2`** (Follow-up work).
 >   - **Setter rule:** 36 literals of the six state records in the specs and proofs (9 of them `Process`,
 >     up from 6 at `7f00e9a`), 4 of them in proof files, and none written with update syntax. Forecast:
->     at most 7 proof lines change: two start records move, and one proof rebuilds a `Machine` from its
->     fields.
+>     at most 5 proof lines change: `state0` moves, and one proof rebuilds a `Machine` from its fields.
+>     The tree evaluator's `State` is left out, since ADR 0004 (proposed on `rfc/04`) freezes it at M4.
 >   - **Interning:** keep it. When RFC 04 adds user calls to reval, route them through `apply`'s dispatch.
+>     The decision is due before RFC 04's item 8, which waits for RFC 02's machine and #795's split.
 >   - **Collector:** designed over (b), and called between top-level statements. It moves to `s_run`'s
 >     loop head once RFC 02 makes the callers data.
 >   - **What waits for RFC 02:** collection inside calls, the roots as a function of its `State`, and
@@ -543,8 +544,10 @@ The three styles follow, each with what #910, #911 and ADR 0003 do to it.
   with a module key), the review's measured route stands, below.
 
 **The rule** (decision 3) goes into `AGENTS.md`; Would become quotes it. Apply it to `Process`, `Defs`,
-`Machine`, `Frame`, `RState` and the tree evaluator's `State` (Follow-up work, item 1). The setters stay
-`abbrev pub`, so the rule doesn't conflict with the Rattle skill.
+`Machine`, `Frame` and `RState` (Follow-up work, item 1). The tree evaluator's `State` comes under it
+when a change next reaches it. ADR 0004 (proposed, `rfc/04` at `9c2c82f`) freezes the tree evaluator at
+M4's forms, so no new form adds a field to it. The setters stay `abbrev pub`, so the rule doesn't
+conflict with the Rattle skill.
 
 - **Shut a component only to change its spec representation.** When globals become per-module (M11), make
   that component's operations `unfoldable pub` with laws, in the same change.
@@ -730,8 +733,8 @@ cores 16–31. Everything below was measured unless it says *forecast*.
 
 - **Now: the interface style and the setter rule.** `main` is setting the convention as this is written
   (#864, #910, #911 and ADR 0003, all of 2026-12-23). Each state record or lens added before the rule is
-  one more to rewrite. The rule is forecast at no more than 7 proof lines on `main` (item 1), and it
-  doesn't depend on the heap.
+  one more to rewrite. The rule is forecast at no more than 5 proof lines on `main` (item 1; 7 with the
+  tree evaluator's `State`), and it doesn't depend on the heap.
 - **Decision 2, and decision 1's spec half: taken on `main`** by #740's mutable-struct layers, for struct
   instances. `Memory` and `Array` remain M8's.
 - **Collection, when #27's collector is designed, before the first object is freed:** claim 3 as
@@ -744,9 +747,13 @@ cores 16–31. Everything below was measured unless it says *forecast*.
     `run_builtin`).
   - Collection between top-level statements needs nothing from RFC 02. Collection inside calls waits for
     its machine.
-- **Before `reval` covers user calls (RFC 04): `apply`'s interning.** Today it is one function's proof.
-  Once `Agree` relates processes across a call, it is part of `Refine.antt`. This phase recommends
+- **Before `reval` covers user calls (RFC 04's item 8): `apply`'s interning.** Today it is one function's
+  proof. Once `Agree` relates processes across a call, it is part of `Refine.antt`. This phase recommends
   keeping the interning, with reval's calls sharing `apply`'s dispatch.
+  - RFC 04's research phase (`rfc/04` at `9c2c82f`) lists it as its Q7, owned here and due before its
+    item 8. Item 8 is forecast at 950–1,750 lines, and comes after 04's items 1–4, RFC 02's item 3 (the
+    fix for #664) and #795's split, before M10. So the decision isn't urgent, but nothing in it waits:
+    item 4 can settle it now.
 - **Before RFC 10's stage 3:** for engines that skip interning or intern in another order, `agrees` or
   dispatch on a list of argument types.
 
@@ -794,9 +801,11 @@ the proofs.
     - **A `state_machine` lens,** so that "a step leaves the callers as they were" is `keeps-zoom`.
     - **`s_apply`, RFC 02's copy of `apply`** (`rfc/02`'s `eval/specs/EvalIr.antt:570`), follows
       whichever interning side lands. Keeping the interning, as recommended here, needs no change.
-- **RFC 04, reference semantics and coverage:** names `eval_ir` with the heap as *the* semantics, and keeps
-  the tree evaluator a heap-free M4 theorem. On `main` the tree evaluator's `State` already holds the
-  heap (#821), so that part of RFC 04 needs revisiting. Decision 4 is due before its user-call coverage.
+- **RFC 04, reference semantics and coverage:** its draft named `eval_ir` with the heap as *the* semantics,
+  and kept the tree evaluator a heap-free M4 theorem. On `main` the tree evaluator's `State` already holds
+  the heap (#821). RFC 04's research phase (`rfc/04` at `9c2c82f`) takes that as given. Its ADR 0004
+  (proposed) makes `specs.run_program` the reference, and freezes the tree evaluator at M4's forms,
+  "frozen in the forms it runs, not free of a heap". Decision 4 is its Q7, due before its item 8.
   This phase recommends keeping the interning. reval's user calls should then go through a dispatch
   function shared with `apply`, as all three evaluators already share `run_builtin_at` (#906).
 - **RFC 08, fidelity charter:** which outputs must match Julia exactly, and which up to a normalisation
@@ -821,7 +830,8 @@ Amendments to SPEC.md's heap claims, drafted below: claim 3 as equality on the m
 validity, roots, and safe points. Left to #27's design, and not drafted here: `Memory` as a primitive
 (M8), a `Seen` history, `ids` as a parameter, and `reval`'s allocation rule (Observation levels), with
 boxing decided in scope resolution. A small T2 issue for the setter rule (record
-update syntax, and the start records built in `Calls.antt`, `Refine.antt` and `Front.antt`). A decision
+update syntax, the `Machine` rebuilt in `Calls.antt` and `state0` moved out of `Refine.antt`; the tree
+evaluator's `State` and `Front.antt`'s `s0` stay, under ADR 0004). A decision
 on `apply`'s interning, with RFC 04. The validity experiment on `main`'s cell functions before #27's
 collector. No `upstream-rattle` case. The two Rattle asks under Interfaces are written there, not filed.
 
@@ -920,15 +930,19 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
      - **What moves.** `Process`: 8 literals to update syntax, `start` aside, counting `process_trace`'s
        `set`. `Defs`: 4, written in place as `record defs { … }` in `Define.antt:53`, `:60`, `:67` and
        `EvalIr.antt:378`; `start_defs` stays. `Machine`: 5, with `Frame` nested in 2 of them; `entry`
-       stays. `RState`: 2. The tree evaluator's `State`: 5, and `run`'s inline start (`Eval.antt:373`)
-       becomes a named `start`.
-     - **Lenses.** `process_trace`'s and `state_trace`'s `set`s (`Process.antt:170`, `Eval.antt:82`)
-       become `record p { trace = t }`. No new lens is needed for this item.
-     - **Proof lines, forecast at no more than 7.**
+       stays. `RState`: 2.
+     - **The tree evaluator's `State` stays as it is.** ADR 0004 (proposed, `rfc/04` at `9c2c82f`) freezes
+       the tree evaluator at M4's forms, so no form will add a field to it. Its 5 setters, `state_trace`'s
+       `set` (`Eval.antt:82`), `run`'s inline start (`Eval.antt:373`) and `s0` stay unless a change of the
+       process reaches them. That keeps `Front.antt` (2,097 lines at `1bde1a2`, the home of `program-lowers`) out of item 1.
+       Including it would add the 5 rewrites and `s0`'s 2 proof lines.
+     - **Lenses.** `process_trace`'s `set` (`Process.antt:170`) becomes `record p { trace = t }`. No new
+       lens is needed for this item.
+     - **Proof lines, forecast at no more than 5.**
        - `callee-runs` (`eval/proofs/Calls.antt:107`, `:109`) rebuilds a `Machine` from its three fields:
          up to 3 lines.
        - `state0` (`lower/proofs/Refine.antt:4917-4918`) moves to `Reval.antt` as reval's start: 2 lines.
-       - `s0` (`lower/proofs/Front.antt:2077-2078`) becomes the tree evaluator's new `start`: 2 lines.
+       - `s0` (`lower/proofs/Front.antt:2077-2078`) stays, with the tree evaluator's `State`.
      - **No other proof edit is expected.** An update of a variable elaborates to the literal, up to
        unfolding a projection function, and the setters keep their names, so rule heads don't move. Every
        setter updates a variable. An update of a compound term would become a `let`, and the rule doesn't
@@ -1000,6 +1014,11 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
      - **The roots between statements** are Main's globals and `last`, the previous statement's value
        (`run.rt:209`, `:223`, `:232`), which the item's "only Main's globals" missed. The trace holds no
        `uncaught` event between statements, since the run stops at one (`run.rt:183-186`).
+     - **The tree evaluator's heap** stays under ADR 0004: RFC 04 calls the tree evaluator "frozen in the
+       forms it runs, not free of a heap". Nothing runs `collect` on it, so its store needs no roots. Its
+       invariant can be that nothing was ever collected, which gives every load its `present h`. It
+       changes only because it shares `call_process` and `materialize_all` with `eval_ir`, and
+       `Front.antt` should stay unedited, as the done-when asks *(inferred)*.
      - **Forecast unchanged:** 300–800 lines and 5–10 builds **[inferred]**. Collection between statements
        doesn't wait for RFC 02. Collection inside calls does.
    - **Done when:** `eval`, `lower` and `cli` prove with the store in place; `lower/proofs/Refine.antt` and
@@ -1024,6 +1043,8 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
        **[inferred]**.
      - `s_apply`, `rfc/02`'s copy of `apply` (`eval/specs/EvalIr.antt:570`), interns as `apply` does and
        follows whichever side lands.
+     - **Due before RFC 04's item 8** (its Q7, `rfc/04` at `9c2c82f`). Item 8 waits for 04's items 1–4,
+       RFC 02's item 3 and #795's split, so this item has time, and needs nothing from them.
    - **Done when:** `bazel build //crates/verne/eval` proves the variant with a plant refused, `lower` and
      `cli` pass with no edit, and the RFC states its cost beside "keep interning" and records the choice made.
 5. [ ] **Write the amendments.** In the RFC, give the replacement text for `docs/SPEC.md:198-205` word for word
