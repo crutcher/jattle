@@ -24,7 +24,8 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
 
 - **Proofs:** `bazel build //crates/util/unicode` proves `lookup` against `run_value` for any sorted table
   (`proofs/Search.antt`'s `run_value-at`, with the loop's invariant in `proofs/Invariants.antt`), and
-  each table's sortedness by computation where its lookup calls `lookup`. A planted unsorted entry in
+  each table's sortedness by computation where its lookup calls `lookup`. Each table's answer is
+  generated with it (`proofs/Tables.antt`). A planted unsorted entry in
   `print::STARTS`, an off-by-one in the search and a wrong comparison in `is_print` were each refused
   (`docs/frontier/reviews/09/migration/plants.json`).
 - **Against Julia:** the generated table *is* the spec, so only a test ties it to Unicode.
@@ -32,6 +33,10 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
   written; `unicode_test` checks known values of the lookup. The built lookup is compared with rc1's
   `isprint` on all 1,114,112 code points by `docs/frontier/reviews/09/migration/compare.jl` and its
   driver: none differ, and a run boundary moved by one is caught.
+- **Up to date:** presubmit's generated-files check (`tools/python/generated.py`) reruns the generator
+  under the reference Julia and compares `src/print.rt`, `specs/Print.antt` and `proofs/Tables.antt`,
+  headers included, so a table from another utf8proc or Unicode version fails it. Without the reference
+  Julia the check is skipped.
 
 ## Pitfalls
 
