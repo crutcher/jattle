@@ -773,6 +773,41 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
     }
 }
 
+/// A new abstract type `t` under `sup` (`spec.new_type`, #740).
+fn new_type(t: &[u8], sup: u32, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.new_type t.now sup m.old).0 }
+    ensures { m.new ≡ (spec.new_type t.now sup m.old).1 }
+{
+    let dn = m.process.defs.decls.len();
+    if dn >= 4294967296 {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    let k = intern(&mut m.process.defs.store, Node::Nominal(dn as u32));
+    m.process.defs.decls.push(define::abstract_decl(t, sup));
+    if k >= 4294967296 {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    define_const(&mut m.process.globals, t, Value::Type(k as u32, t.to_vec()));
+    Stepped::Done(Control::Next)
+}
+
+/// `declare_type t s`'s work on the value of `s` (`spec.declare_type_v`, #740).
+fn declare_type_v(t: &[u8], v: &Value, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.declare_type_v t.now v.now m.old).0 }
+    ensures { m.new ≡ (spec.declare_type_v t.now v.now m.old).1 }
+{
+    let k = find(&m.process.globals, t);
+    match define::super_of(&m.process.defs.store, &m.process.defs.decls, v) {
+        Some(sup) => {
+            if define::same_type(&m.process.defs.store, &m.process.defs.decls, t, sup, &k) {
+                return Stepped::Done(Control::Next);
+            }
+            if define::type_bindable(&k) { new_type(t, sup, m) } else { Stepped::Fail(Exception::Unsupported) }
+        }
+        None => Stepped::Fail(define::bad_super(t)),
+    }
+}
+
 /// Statement `i`, run (`spec.step`).
 pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Stepped
     ensures { result ≡ (spec.step_with (spec.runner bodies.now depth fuel) bodies.now ci.now i st.now m.old).0 }
@@ -818,6 +853,10 @@ pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bod
         }
         Stmt::DeclareFunction(f) => declare_stmt(f, m),
         Stmt::DefineMethod(f, ts, b) => define_stmt(ci, f, ts, *b, isva_at(bodies, *b), m),
+        Stmt::DeclareType(t, x) => match read(ci, x, m) {
+            Outcome::Ok(v) => declare_type_v(t, &v, m),
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
         Stmt::LatestWorld => {
             m.world = m.process.defs.world;
             Stepped::Done(Control::Next)

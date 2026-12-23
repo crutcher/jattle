@@ -128,6 +128,8 @@ pub enum Core {
     Method(Vec<u8>, usize, Box<(Core, Core)>),
     /// A parameter: its name, and its type's name (none: untyped).
     Param(Vec<u8>, Option<PType>),
+    /// `abstract type t <: s end` (#740): the type's name, and its supertype's (none: `Any`).
+    TypeDecl(Vec<u8>, Option<Vec<u8>>),
     Bad,
 }
 
@@ -156,6 +158,7 @@ impl Model for Core {
     ghost FnDecl = { ds.fn_decl };
     ghost Method = { λ f at pair. ds.method f at pair.0 pair.1 };
     ghost Param = { ds.param };
+    ghost TypeDecl = { ds.type_decl };
     ghost Bad = { ds.bad };
 }
 
@@ -1112,6 +1115,7 @@ pub fn has_def(c: &Core) -> bool
     match c {
         Core::Method(_, _, _) => true,
         Core::FnDecl(_) => true,
+        Core::TypeDecl(_, _) => true,
         Core::App(p) => has_def(&p.0) | has_def(&p.1),
         Core::Assign(_, _, v) => has_def(v),
         Core::Seq(p) => has_def(&p.0) | has_def(&p.1),
@@ -1156,6 +1160,49 @@ fn function_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
             }
             None => Core::Bad,
         },
+        None => Core::Bad,
+    }
+}
+
+/// `abstract type t <: s end`'s declared part (`ds.subtype_of`, #740), its arguments the latest first.
+fn subtype_of(h: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.subtype_of h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, _) => {
+            if !same_head(g, Head::Token(TokenKind::Subtype)) {
+                return Core::Bad;
+            }
+            let mut rest = rev;
+            if rest.len() != 2 {
+                return Core::Bad;
+            }
+            match rest.pop() {
+                Some(Expr::Sym(t, _)) => match rest.pop() {
+                    Some(Expr::Sym(s, _)) => Core::TypeDecl(t, Some(s)),
+                    _ => Core::Bad,
+                },
+                _ => Core::Bad,
+            }
+        }
+        _ => Core::Bad,
+    }
+}
+
+/// `abstract type t end`, or `abstract type t <: s end` (`ds.abstract_of`, #740).
+fn abstract_of(rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.abstract_of (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 1 {
+        return Core::Bad;
+    }
+    match rest.pop() {
+        Some(Expr::Sym(t, _)) => Core::TypeDecl(t, None),
+        Some(x) => {
+            let (h, r) = spine(x);
+            subtype_of(h, r)
+        }
         None => Core::Bad,
     }
 }
@@ -1221,6 +1268,10 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     // `function f end` and `function f(x) … end` (#656).
     if same_head(hd, Head::Token(TokenKind::KwFunction)) {
         return function_of(n, sp.start, rev);
+    }
+    // `abstract type t <: s end` (#740).
+    if same_head(hd, Head::Token(TokenKind::KwAbstract)) {
+        return abstract_of(rev);
     }
     generic_from(n, Core::Head(hd), rev)
 }

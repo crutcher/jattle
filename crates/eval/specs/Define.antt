@@ -2,8 +2,8 @@
 -- and `latestworld` do to the definitions. Each definition advances the world counter by one, and a
 -- method's entry is live from the world it makes. A method's argument types are type values
 -- (#655), read from its operands as the code reads any value: their handles go into the signature.
-from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌
-from native.Bool use ltb
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌, ◌%◌
+from native.Bool use ltb, eqb
 from native.List use length, take, get_elem?
 from std.Bool use Bool, cond, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -12,7 +12,7 @@ from Rattle.base.specs use Value, int, float, bool, nothing, tuple, range, funct
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use Operand, slot, ssa, global, literal
-from Rattle.types.types use Node, Any, Nominal, Decl, builtins-INT64
+from Rattle.types.types use Node, Any, Nominal, Decl, builtins-INT64, builtins-NO_SUPER
 from Rattle.types.specs use intern
 from Rattle.types.specs.Normal use tuple_of
 from Rattle.types.specs.Typeof use function_decl
@@ -91,3 +91,49 @@ binding_case (some imported) = 3
 abbrev pub fn_decl : Option BindingKind → Option ℕ
 fn_decl (some (constant (function d n))) = some d
 fn_decl other = none
+
+-- ---- Abstract types (#740)
+
+-- Whether declaration `d` is abstract (its flags' bit 0), as `Flags.decl_abstract` reads it.
+abbrev pub abstract_at : List Decl → ℕ → Bool
+abstract_at ds d = elim (get_elem? ds d) [ | some x ↦ eqb (Decl.flags x % 2) 1 | none ↦ false ]
+
+-- The supertype a declaration names, as its declaration's index: `NO_SUPER` for `Any`, or an abstract
+-- declaration's; none for anything else, which Julia refuses.
+abbrev pub super_of : List Node → List Decl → Value → Option ℕ
+super_of store ds (typ h n) = elim (get_elem? store h) [
+  | some Any ↦ some builtins-NO_SUPER
+  | some (Nominal d) ↦ cond (abstract_at ds d) (some d) none
+  | some other ↦ none
+  | none ↦ none
+]
+super_of store ds other = none
+
+-- An abstract type's declaration: its name and supertype, abstract (flag 1), no size.
+abbrev pub abstract_decl : List ℕ → ℕ → Decl
+abstract_decl t sup = record { name = t; sup = sup; flags = 1; size = 0 }
+
+-- Whether the name is bound to this same declaration already (Julia's `_equiv_typedef`): then a
+-- redefinition keeps the old type.
+abbrev pub same_type : List Node → List Decl → List ℕ → ℕ → Option BindingKind → Bool
+same_type store ds t sup (some (constant (typ h n))) = elim (get_elem? store h) [
+  | some (Nominal d) ↦ elim (get_elem? ds d) [
+      | some x ↦ same (Decl.name x) t && eqb (Decl.sup x) sup && eqb (Decl.flags x) 1
+      | none ↦ false
+    ]
+  | some other ↦ false
+  | none ↦ false
+]
+same_type store ds t sup other = false
+
+-- Whether a new type can take the name: unbound, declared, or a type already (Julia 1.14 rebinds a
+-- redefined type). A name that holds any other value isn't supported yet.
+abbrev pub type_bindable : Option BindingKind → Bool
+type_bindable none = true
+type_bindable (some declared) = true
+type_bindable (some (constant (typ h n))) = true
+type_bindable other = false
+
+-- Julia's error for a supertype that isn't abstract.
+abbrev pub bad_super : List ℕ → Exception
+bad_super t = error_exception (bytes "invalid subtyping in definition of " ++ t ++ bytes ": can only subtype abstract types.")
