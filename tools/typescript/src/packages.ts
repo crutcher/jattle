@@ -12,6 +12,10 @@
  *     bun tools/typescript/src/packages.ts new SCOPE/CRATE [--theory]            a crate, or an AnTT library
  *     bun tools/typescript/src/packages.ts sync [DIR]                            what den.toml stands for: a crate's
  *                                       Bazel files, or AnTT's project file and the libraries that it mounts
+ *                                       (--locked fails if den.lock would change)
+ *     bun tools/typescript/src/packages.ts update [SCOPE/CRATE] [--breaking]     newer versions of what is used here
+ *     bun tools/typescript/src/packages.ts registry DIR [--url URL]              makes a folder a registry, whose
+ *                                       own URL is file://DIR; URL is where it is served, if it is
  *     bun tools/typescript/src/packages.ts verify SCOPE/CRATE[@VERSION] | --all
  *         [--rattle DIR] [--work DIR] [--jobs N] [--parallel N] [--cpus LIST] [--no-upload]
  *
@@ -22,9 +26,10 @@
  */
 import { lstatSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, normalize, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { gunzipSync } from "node:zlib";
-import { ArchiveError, pack, sha256 } from "../lib/packages/archive.ts";
+import { ArchiveError, LIMITS, mostTar, pack, sha256 } from "../lib/packages/archive.ts";
 import {
   add,
   type Context,
@@ -36,9 +41,11 @@ import {
   readText,
   sync,
 } from "../lib/packages/consumer.ts";
+import { FolderRegistry } from "../lib/packages/folder.ts";
 import { crateName, ManifestError, moduleName, needs, type Manifest } from "../lib/packages/manifest.ts";
 import {
   checkPackage,
+  checkUrl,
   clean,
   Client,
   ClientError,
@@ -47,14 +54,15 @@ import {
   PackagesError,
   splitSpec,
 } from "../lib/packages/registry.ts";
+import { update } from "../lib/packages/update.ts";
 import { type Run, verify } from "../lib/packages/verify.ts";
 import { Workspace } from "../lib/packages/workspace.ts";
 
 const DEFAULT_REGISTRY = "http://127.0.0.1:8737";
 const TOKEN_FILE = "~/.config/den/token";
 const WORKSPACE_FILE = "den-workspace.toml";
-// Above what an archive may unpack to (20 MB of files and their tar headers).
-const MOST_TAR_BYTES = 64 * 1024 * 1024;
+// Python's tar has headers that this tool's doesn't.
+const MOST_TAR_BYTES = 2 * mostTar(LIMITS);
 
 export interface Environment extends Context {
   /** What runs Bazel for `verify`; a test gives its own. */
@@ -68,7 +76,9 @@ const OPTIONS = {
   publish: { workspace: { type: "string" }, only: { type: "string" }, "dry-run": { type: "boolean" } },
   add: { test: { type: "boolean" }, rattle: { type: "string" } },
   new: { theory: { type: "boolean" }, rattle: { type: "string" } },
-  sync: { rattle: { type: "string" } },
+  sync: { rattle: { type: "string" }, locked: { type: "boolean" } },
+  update: { breaking: { type: "boolean" }, rattle: { type: "string" } },
+  registry: { url: { type: "string" } },
   verify: {
     all: { type: "boolean" },
     rattle: { type: "string" },
@@ -109,8 +119,8 @@ function parseCommand(env: Environment, argv: string[]): Args {
   const values = parsed.values as Args["values"];
   const [positional, extra] = parsed.positionals;
   if (extra !== undefined) throw new UsageError(`unrecognized arguments: ${parsed.positionals.slice(1).join(" ")}`);
-  if (positional === undefined && (command === "add" || command === "new")) {
-    throw new UsageError(`${command} needs a package`);
+  if (positional === undefined && ["add", "new", "registry"].includes(command)) {
+    throw new UsageError(`${command} needs a ${command === "registry" ? "folder" : "package"}`);
   }
   const given = values["registry"];
   const registry = typeof given === "string" ? given : env.env["DEN_REGISTRY"] || DEFAULT_REGISTRY;
@@ -141,6 +151,9 @@ function readToken(env: Environment): string {
   env.err(`packages: using the token in ${file}`);
   return token;
 }
+
+/** A registry that is a folder has no accounts. */
+const tokenFor = (env: Environment, registry: string) => (registry.startsWith("file:") ? undefined : readToken(env));
 
 /** The workspace file to use: the one given, or the current folder's when that isn't a package itself. */
 function workspaceFile(env: Environment, args: Args): string | undefined {
@@ -282,7 +295,7 @@ async function publishCommand(env: Environment, args: Args): Promise<number> {
     }
     return 0;
   }
-  const client = new Client(args.registry, readToken(env));
+  const client = new Client(args.registry, tokenFor(env, args.registry));
   for (const one of packed) await publishOne(env, client, one);
   return 0;
 }
@@ -332,7 +345,7 @@ async function verifyCommand(env: Environment, args: Args): Promise<number> {
   const parallel = count(args, "parallel", 1);
   const upload = !args.values["no-upload"];
   const wanted = args.positional ? splitSpec(args.positional) : undefined;
-  const client = new Client(args.registry, upload ? readToken(env) : undefined);
+  const client = new Client(args.registry, upload ? tokenFor(env, args.registry) : undefined);
   const rattle = rattlePath(env, text(args, "rattle"));
   const work = resolve(env.cwd, expandUser(env, text(args, "work") || "~/.cache/den/verify"));
 
@@ -400,8 +413,17 @@ async function dispatch(env: Environment, args: Args): Promise<number> {
       });
       return 0;
     case "sync":
-      await sync(env, args.registry, args.positional, text(args, "rattle"));
+      await sync(env, args.registry, args.positional, text(args, "rattle"), Boolean(args.values["locked"]));
       return 0;
+    case "update":
+      await update(env, args.registry, args.positional, { breaking: Boolean(args.values["breaking"]), rattle: text(args, "rattle") });
+      return 0;
+    case "registry": {
+      const url = pathToFileURL(resolve(env.cwd, args.positional ?? "")).href;
+      new FolderRegistry(checkUrl(url)).init(text(args, "url"));
+      env.out(`the registry is ${url}`);
+      return 0;
+    }
     case "verify":
       return verifyCommand(env, args);
   }

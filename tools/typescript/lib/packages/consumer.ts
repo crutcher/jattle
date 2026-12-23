@@ -12,7 +12,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { ArchiveError, read } from "./archive.ts";
+import { ArchiveError, read, sha256 } from "./archive.ts";
+import { checkLocked, LOCK, type Locked, lockText, readLock } from "./lock.ts";
 import {
   anttProject,
   buildBazel,
@@ -146,13 +147,15 @@ export function readManifest(ctx: Context, folder: string): Manifest {
   return parse(readText(resolve(ctx.cwd, file)));
 }
 
+export const writtenByDen = (file: string) => isFile(file) && readText(file).startsWith(GENERATED_HEADER);
+
 /** Writes MODULE.bazel and BUILD.bazel from den.toml, unless someone else wrote those that are there. */
 export function syncFolder(ctx: Context, folder: string, rattle?: string): Manifest {
   const m = readManifest(ctx, folder);
   if (m.kind !== "library") throw new PackagesError(`a ${m.kind} has no use for Bazel files of its own`);
   const [moduleFile, buildFile] = ["MODULE.bazel", "BUILD.bazel"].map((name) => resolve(ctx.cwd, folder, name)) as [string, string];
   for (const file of [moduleFile, buildFile]) {
-    if (existsSync(file) && !(isFile(file) && readText(file).startsWith(GENERATED_HEADER))) {
+    if (existsSync(file) && !writtenByDen(file)) {
       throw new PackagesError(`${file} wasn't written by den, so it stays; move it away to let \`packages.ts sync\` write it`);
     }
   }
@@ -167,7 +170,7 @@ export function syncFolder(ctx: Context, folder: string, rattle?: string): Manif
 // AnTT libraries. AnTT reads them from folders, so each project has those that it uses in one, `.den`.
 
 const FOLDER = ".den";
-const PROJECT = "antt-project.json";
+export const PROJECT = "antt-project.json";
 
 /** Rattle's folder has AnTT's beside it. */
 export function anttFolder(rattle: string): string {
@@ -176,14 +179,25 @@ export function anttFolder(rattle: string): string {
   return dirname(realpathSync(lib));
 }
 
-/** Writes theories below `folder`, each at theories/SCOPE/CRATE, with AnTT at antt. Their project files name each other so. */
-export async function layOut(client: Client, theories: Map<string, string>, folder: string, antt: string): Promise<void> {
+/** Writes theories below `folder`, each at theories/SCOPE/CRATE, with AnTT at antt. Their project files name each other so. Returns what it fetched, which has to agree with `old`. */
+export async function layOut(
+  client: Client,
+  theories: Map<string, string>,
+  folder: string,
+  antt: string,
+  old: Map<string, Locked> = new Map(),
+): Promise<Map<string, Locked>> {
   // Everything is fetched first, so that a failure leaves what is there.
   const fetched = await Promise.all(
-    [...theories].map(async ([name, version]) => ({ name, ...read(await client.download(moduleName(name), version)) })),
+    [...theories].map(async ([name, version]) => {
+      const archive = await client.download(moduleName(name), version);
+      const locked = { version, sha256: sha256(archive) };
+      checkLocked(old, name, locked);
+      return { name, locked, ...read(archive) };
+    }),
   );
-  const other = fetched.find((it) => it.manifest.kind !== "theory" || it.manifest.name !== it.name);
-  if (other) throw new ArchiveError(`${other.name} isn't an AnTT library`);
+  const other = fetched.find((it) => it.manifest.kind !== "theory" || it.manifest.name !== it.name || it.manifest.version !== it.locked.version);
+  if (other) throw new ArchiveError(`the archive of ${other.name} ${other.locked.version} isn't that AnTT library`);
   mkdirSync(folder, { recursive: true });
   const link = join(folder, "antt");
   const found = lstatSync(link, { throwIfNoEntry: false });
@@ -198,6 +212,7 @@ export async function layOut(client: Client, theories: Map<string, string>, fold
       writeFileSync(to, data);
     }
   }
+  return new Map(fetched.map((it) => [it.name, it.locked]));
 }
 
 const inProject = { antt: `${FOLDER}/antt`, theory: (name: string) => `${FOLDER}/theories/${name}` };
@@ -217,10 +232,10 @@ export function theoriesOf(text: string): Map<string, string> {
   return new Map(Object.entries(theories).map(([k, v]) => [checkPackage(k), checkVersion(v)]));
 }
 
-const isPackage = (text: string) => /^\s*\[\s*package\s*\]/m.test(text);
+export const isPackage = (text: string) => /^\s*\[\s*package\s*\]/m.test(text);
 
 /** Fetches what an AnTT project's den.toml lists, and mounts it in the project's own antt-project.json. */
-async function syncTheory(ctx: Context, registry: string, dir: string, rattle?: string): Promise<void> {
+async function syncTheory(ctx: Context, registry: string, dir: string, rattle?: string, isLocked = false): Promise<void> {
   const folder = resolve(ctx.cwd, dir);
   const text = readText(join(folder, "den.toml"));
   const file = join(folder, PROJECT);
@@ -255,28 +270,37 @@ async function syncTheory(ctx: Context, registry: string, dir: string, rattle?: 
     next = projectText({ ...project, mounts: Object.fromEntries([...kept, ...added]) });
   }
   const client = new Client(registry);
-  await layOut(client, await client.resolve(roots), join(folder, FOLDER), anttFolder(rattlePath(ctx, rattle)));
+  const lockFile = join(folder, LOCK);
+  const oldLock = isFile(lockFile) ? readText(lockFile) : "";
+  const locked = oldLock ? readLock(oldLock) : new Map();
+  const wanted = await client.resolve(roots, (message) => warn(ctx, message));
+  const isCurrent = locked.size === wanted.size && [...wanted].every(([name, version]) => locked.get(name)?.version === version);
+  if (isLocked && !isCurrent) throw new PackagesError(`${join(dir, LOCK)} doesn't fit den.toml; run \`packages.ts sync\` without --locked, and commit it`);
+  const fetched = await layOut(client, wanted, join(folder, FOLDER), anttFolder(rattlePath(ctx, rattle)), locked);
+  const lock = lockText(fetched);
+  if (lock !== oldLock && !isLocked) writeFileSync(lockFile, lock);
   if (next !== old) writeFileSync(file, next);
 }
 
 /** Writes what den.toml stands for, for whatever it is that stands in the folder. */
-export async function syncAny(ctx: Context, registry: string, dir: string, rattle?: string): Promise<string> {
+export async function syncAny(ctx: Context, registry: string, dir: string, rattle?: string, isLocked = false): Promise<string> {
   const file = resolve(ctx.cwd, dir, "den.toml");
   if (!isFile(file)) throw new PackagesError(`there is no ${join(dir, "den.toml")}`);
   const text = readText(file);
   if (isPackage(text) && parse(text).kind !== "theory") {
+    if (isLocked) throw new PackagesError("--locked is for an AnTT project; for a crate, build with Bazel's --lockfile_mode=error");
     syncFolder(ctx, dir, rattle);
     return `wrote ${join(dir, "MODULE.bazel")} and ${join(dir, "BUILD.bazel")}`;
   }
-  await syncTheory(ctx, registry, dir, rattle);
+  await syncTheory(ctx, registry, dir, rattle, isLocked);
   return `wrote ${join(dir, PROJECT)}, and what it mounts to ${join(dir, FOLDER)}/`;
 }
 
-export async function sync(ctx: Context, registry: string, dir = ".", rattle?: string): Promise<void> {
-  ctx.out(await syncAny(ctx, registry, dir, rattle));
+export async function sync(ctx: Context, registry: string, dir = ".", rattle?: string, isLocked = false): Promise<void> {
+  ctx.out(await syncAny(ctx, registry, dir, rattle, isLocked));
 }
 
-type Table = "dependencies" | "test-dependencies" | "theories";
+export type Table = "dependencies" | "test-dependencies" | "theories";
 
 /** den.toml with the dependency set in its table, and the rest of the file as it was. */
 export function tomlWithDependency(text: string, name: string, version: string, title: Table): string {
@@ -442,7 +466,7 @@ export async function add(
     }
     writeFileSync(tomlFile, newText);
     ensureBazelrc(ctx.cwd, client.registry);
-    if (isFile(moduleFile) && readText(moduleFile).startsWith(GENERATED_HEADER)) syncFolder(ctx, ".");
+    if (writtenByDen(moduleFile)) syncFolder(ctx, ".");
     else ctx.out("run `packages.ts sync` to write the Bazel files");
     report([isTheory ? `theories = ${label}, and in specs/ and proofs/: ${asImport}` : `deps = ${label}`]);
     return;
@@ -522,7 +546,7 @@ test --test_output=errors
 try-import %workspace%/user.bazelrc
 `;
 
-const NEW_GITIGNORE = "/bazel-*\n/MODULE.bazel\n/MODULE.bazel.lock\n/BUILD.bazel\n/user.bazelrc\n";
+const NEW_GITIGNORE = "/bazel-*\n/MODULE.bazel\n/BUILD.bazel\n/user.bazelrc\n";
 
 /** `new`: a folder, named for the package, that checks as it is. */
 export async function newPackage(

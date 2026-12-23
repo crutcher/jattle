@@ -12,13 +12,25 @@ import { byCodePoint, generated, type Manifest, ManifestError, parse, toToml } f
 const FOLDERS: Record<string, string[]> = { library: ["src", "specs", "lemmas", "proofs"], theory: ["src"], rules: [] };
 const ANTT_ONLY = new Set(["specs", "lemmas", "proofs"]);
 const BUILD_FILES = new Set(["BUILD", "BUILD.bazel", "WORKSPACE", "WORKSPACE.bazel", "MODULE.bazel", "REPO.bazel"]);
-const MOST_BYTES = 20 * 1024 * 1024;
-const MOST_FILES = 5000;
+/** What a license asks to go along with the text. A folder may have one of its own. */
+const LEGAL = /^(LICENSE|NOTICE|COPYING)[A-Za-z0-9._-]*$/;
 const BLOCK = 512;
-// The most that an archive within the limits can inflate to: the files, and for each a header, padding and a
-// pax header of two blocks; and the end of the archive.
-const MOST_TAR = MOST_BYTES + MOST_FILES * 4 * BLOCK + 20 * BLOCK;
-const OVER = `the package is over ${MOST_BYTES >> 20} MB or ${MOST_FILES} files`;
+
+export interface Limits {
+  bytes: number;
+  files: number;
+}
+
+/** AnTT's translation of Mathlib is 350 MB in 11,000 files. */
+export const LIMITS: Limits = { bytes: 512 * 1024 * 1024, files: 50_000 };
+
+/**
+ * The most that an archive within the limits can inflate to: the files, and for each a header, padding and a pax header
+ * of two blocks; and the end of the archive.
+ */
+export const mostTar = (limits: Limits) => limits.bytes + limits.files * 4 * BLOCK + 20 * BLOCK;
+
+const over = (limits: Limits) => new ArchiveError(`the package is over ${limits.bytes >> 20} MB or ${limits.files} files`);
 
 export class ArchiveError extends Error {
   override name = "ArchiveError";
@@ -42,7 +54,7 @@ function checkPath(name: string, kind: string): void {
   if (
     ["MODULE.bazel", "BUILD.bazel", "den.toml", "README.md"].includes(name) ||
     (kind !== "rules" && name === "PROOFS.md") ||
-    (parts.length === 1 && name.startsWith("LICENSE")) ||
+    (parts.length === 1 && LEGAL.test(name) && !name.endsWith(".bzl")) ||
     (kind === "theory" && name === "antt-project.json") ||
     (kind === "rules" && name === "defs.bzl")
   ) {
@@ -60,8 +72,8 @@ function checkPath(name: string, kind: string): void {
   if (BUILD_FILES.has(last) || suffix === ".bzl") {
     throw new ArchiveError(`${name} is a build file, and a package can't have its own`);
   }
-  if ((ANTT_ONLY.has(folder) || kind === "theory") && suffix !== ".antt") {
-    throw new ArchiveError(`${name}: ${folder}/ may hold only .antt files`);
+  if ((ANTT_ONLY.has(folder) || kind === "theory") && suffix !== ".antt" && !LEGAL.test(last)) {
+    throw new ArchiveError(`${name}: ${folder}/ may hold only .antt files and licenses`);
   }
 }
 
@@ -165,6 +177,7 @@ function walk(folder: string): string[] {
  * Packs a package's folder. Files outside the package's own folders are left out.
  *
  * A symbolic link becomes the file that it names, which has to lie in `root`, the repository (by default, the folder).
+ * Of the links to folders, only `src` and the others at the top may be there.
  */
 export function pack(
   folder: string,
@@ -174,10 +187,11 @@ export function pack(
   const files = new Map<string, Uint8Array>();
   const inside = realpathSync(options.root ?? folder);
 
+  const isWithin = (to: string) => to === inside || to.startsWith(inside.endsWith(sep) ? inside : inside + sep);
   const refuseLinks = (path: string): void => {
     if (!lstat(path)?.isSymbolicLink()) return;
     const to = target(path);
-    const within = to === inside || to.startsWith(inside.endsWith(sep) ? inside : inside + sep);
+    const within = isWithin(to);
     let folderLink = false;
     try {
       folderLink = statSync(path).isDirectory();
@@ -193,9 +207,13 @@ export function pack(
   };
 
   for (const d of FOLDERS[m.kind] ?? []) {
-    for (const path of [join(folder, d), ...walk(join(folder, d)).sort(byCodePoint)]) {
+    // The folder itself may be a link to another of the repository, which is then read in its place.
+    const given = join(folder, d);
+    const to = lstat(given)?.isSymbolicLink() ? target(given) : given;
+    const place = isWithin(to) && lstat(to)?.isDirectory() ? to : given;
+    for (const path of [place, ...walk(place).sort(byCodePoint)]) {
       refuseLinks(path);
-      if (isFile(path)) add(relative(folder, path), path);
+      if (isFile(path)) add(join(d, relative(place, path)), path);
     }
   }
   for (const name of ["README.md", m.kind === "rules" ? "defs.bzl" : "PROOFS.md"]) {
@@ -204,7 +222,7 @@ export function pack(
     if (isFile(path)) add(name, path);
   }
   const own = readdirSync(folder)
-    .filter((name) => name.startsWith("LICENSE"))
+    .filter((name) => LEGAL.test(name))
     .sort(byCodePoint)
     .map((name) => join(folder, name));
   own.forEach(refuseLinks);
@@ -293,17 +311,17 @@ function paxPath(data: Buffer): string | undefined {
   return path;
 }
 
-function inflate(data: Uint8Array): Buffer {
+function inflate(data: Uint8Array, limits: Limits): Buffer {
   try {
-    return gunzipSync(data, { maxOutputLength: MOST_TAR });
+    return gunzipSync(data, { maxOutputLength: mostTar(limits) });
   } catch (e) {
     const code = (e as { code?: string }).code;
-    if (code === "ERR_BUFFER_TOO_LARGE") throw new ArchiveError(OVER);
+    if (code === "ERR_BUFFER_TOO_LARGE") throw over(limits);
     throw broken(e instanceof Error ? e.message : String(e));
   }
 }
 
-function untar(tar: Buffer): Map<string, Uint8Array> {
+function untar(tar: Buffer, limits: Limits): Map<string, Uint8Array> {
   const files = new Map<string, Uint8Array>();
   let total = 0;
   let at = 0;
@@ -339,7 +357,7 @@ function untar(tar: Buffer): Map<string, Uint8Array> {
       if (size > 2 * BLOCK) throw new ArchiveError("the archive has too long a pax header");
     } else {
       total += size;
-      if (total > MOST_BYTES || files.size >= MOST_FILES) throw new ArchiveError(OVER);
+      if (total > limits.bytes || files.size >= limits.files) throw over(limits);
     }
     if (at + padded(size) > tar.length) throw broken("it is cut short");
     const data = tar.subarray(at, at + size);
@@ -357,7 +375,7 @@ function untar(tar: Buffer): Map<string, Uint8Array> {
 }
 
 /** Unpacks an archive in memory, checking everything about it. */
-export function read(data: Uint8Array): { manifest: Manifest; files: Map<string, Uint8Array> } {
-  const files = untar(inflate(data));
+export function read(data: Uint8Array, limits = LIMITS): { manifest: Manifest; files: Map<string, Uint8Array> } {
+  const files = untar(inflate(data, limits), limits);
   return { manifest: check(files), files };
 }

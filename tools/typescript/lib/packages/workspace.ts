@@ -350,6 +350,9 @@ export class Workspace {
       } else if (member === undefined && to.endsWith(`/${ANTT_LIBRARIES.get(path)}`)) antt.push(path);
       else throw new ManifestError(`${file} mounts ${path}, which is neither AnTT's nor a member under its package's name`);
     }
+    // The extension `nat` needs no library, but a manifest has it by way of `native`, whose mount changes nothing else.
+    const extensions = strings(own(project, "native-extensions") ?? [], `${file}: native-extensions`);
+    if (extensions.includes("nat") && !antt.some((it) => it !== "std")) antt.push("native");
     const m = manifest({
       ...common,
       kind: "theory",

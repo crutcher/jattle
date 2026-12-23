@@ -151,7 +151,7 @@ test.each([
   ["AnTT's name on another folder", { mounts: { std: "../../antt/lib/native" } }, "neither AnTT's nor a member"],
   ["a mount that is no string", { mounts: { std: 1 } }, "has to be a string"],
   ["another name", { name: "six" }, "has to be named acme_six"],
-  ["other extensions", { "native-extensions": ["nat"] }, "native extensions"],
+  ["other extensions", { "native-extensions": ["list"] }, "native extensions"],
   ["another key", { flags: [] }, "can't package yet"],
   ["another edition", { edition: "2" }, "can't package yet"],
   ["an axiom with no `.`", { axioms: ["lem"] }, "whole names"],

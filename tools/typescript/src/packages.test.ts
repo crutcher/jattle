@@ -192,7 +192,7 @@ test("pack, and what goes wrong", async () => {
   expect(out).toEqual([`out.tar.gz  ${data.length} bytes  sha256 ${sha256(data)}`]);
   expect(await fails("pack", "nowhere")).toContain("there is no nowhere/den.toml");
   env.env["DEN_TOKEN"] = "secret-token";
-  expect(await fails("publish", "p", "--registry", "file:///etc")).toContain("registry URL");
+  expect(await fails("publish", "p", "--registry", "ftp://etc")).toContain("registry URL");
 });
 
 test("add, new and sync reach their code", async () => {

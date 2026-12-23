@@ -74,7 +74,7 @@ test("a proxy is never used for a registry on this machine", async () => {
 });
 
 test("bad URLs, tokens and names", async () => {
-  expect(() => new Client("file:///etc")).toThrow("registry URL");
+  expect(() => new Client("file://host/etc")).toThrow("registry URL");
   expect(() => new Client(url, "bad token\nsecond")).toThrow("the token has spaces");
   expect(() => splitSpec("../../x")).toThrow("isn't a package name");
   expect(() => splitSpec("acme/thing@one")).toThrow("isn't a version");

@@ -16,6 +16,8 @@ import {
   sync,
   tomlWithDependency,
 } from "./consumer.ts";
+import { readLock } from "./lock.ts";
+import { showsTheSame, update } from "./update.ts";
 import { generated, manifest, moduleName, parse, toToml } from "./manifest.ts";
 
 const COMMIT = "a".repeat(40);
@@ -327,6 +329,99 @@ test("add a theory to a plain AnTT project", async () => {
   await sync(ctx, url);
   expect(Object.keys(mounted().mounts)).toEqual(["std", "local", "acme_nat"]);
   expect(existsSync(join(here, ".den/theories/acme/list"))).toBe(false);
+});
+
+/** `acme/list` in two more versions, of which 0.2.0 isn't compatible with 0.1.0. */
+function newer(): void {
+  library();
+  const old = packages["acme/list"] as Entry[];
+  const all = ["0.2.0", "0.1.1"].flatMap((number) => {
+    theory("acme/list", { "acme/nat": "0.1.0" }, number);
+    return packages["acme/list"] as Entry[];
+  });
+  packages["acme/list"] = [...all, ...old];
+}
+
+test("den.lock holds what was fetched, and refuses other bytes", async () => {
+  library();
+  put("antt-project.json", OWN);
+  await add(ctx, url, "acme/list");
+  const lock = file("den.lock");
+  expect([...readLock(lock)].map(([name, it]) => [name, it.version])).toEqual([["acme/list", "0.1.0"], ["acme/nat", "0.1.0"]]);
+  await sync(ctx, url, ".", undefined, true);
+
+  const nat = "acme.nat/0.1.0.tar.gz";
+  const { files } = read(archives[nat] as Uint8Array);
+  archives[nat] = write(new Map([...files, ["src/Lib.antt", new TextEncoder().encode("-- changed\n")]]));
+  await expect(sync(ctx, url)).rejects.toThrow("acme/nat 0.1.0 isn't the one in den.lock");
+  expect([fetched("acme/nat"), file("den.lock")]).toEqual(["-- acme/nat\n", lock]);
+
+  put("den.lock", "format = 2\n");
+  await expect(sync(ctx, url)).rejects.toThrow("isn't of a format");
+});
+
+test("sync --locked refuses a den.toml that has moved on", async () => {
+  newer();
+  put("antt-project.json", OWN);
+  await add(ctx, url, "acme/list@0.1.0");
+  put("den.toml", '[theories]\n"acme/list" = "0.1.1"\n');
+  await expect(sync(ctx, url, ".", undefined, true)).rejects.toThrow("den.lock doesn't fit den.toml");
+  await sync(ctx, url);
+  expect(readLock(file("den.lock")).get("acme/list")?.version).toBe("0.1.1");
+});
+
+test("update takes what is compatible, and says what else there is", async () => {
+  newer();
+  put("antt-project.json", OWN);
+  await add(ctx, url, "acme/list@0.1.0");
+  out = [];
+  await update(ctx, url, undefined);
+  expect(out).toEqual([
+    "acme/list 0.1.0 -> 0.1.1",
+    "acme/list has 0.2.0, which may not be compatible with 0.1.1; --breaking takes it",
+  ]);
+  expect(readLock(file("den.lock")).get("acme/list")?.version).toBe("0.1.1");
+  await update(ctx, url, "acme/list", { breaking: true });
+  expect(file("den.toml")).toBe('[theories]\n"acme/list" = "0.2.0"\n');
+  out = [];
+  await update(ctx, url, undefined);
+  expect(out).toEqual(["nothing to update"]);
+  await expect(update(ctx, url, "acme/nat")).rejects.toThrow("nothing here depends on acme/nat");
+});
+
+test("update puts den.toml back if it can't fetch the new version", async () => {
+  newer();
+  put("antt-project.json", OWN);
+  await add(ctx, url, "acme/list@0.1.0");
+  const before = file("den.toml");
+  delete archives["acme.list/0.1.1.tar.gz"];
+  await expect(update(ctx, url, undefined)).rejects.toThrow("404");
+  expect(file("den.toml")).toBe(before);
+});
+
+test("update in a MODULE.bazel passes over versions that nobody should start with", async () => {
+  const yanked = version("0.1.4", {}, { yanked: "wrong" });
+  const failed = version("0.1.3", {}, { verdict: "failed" });
+  packages = { "acme/nat": [yanked, failed, version("0.1.2-rc.1"), version("0.1.1"), version()] };
+  put("MODULE.bazel", 'bazel_dep(name = "acme.nat", version = "0.1.0")\nbazel_dep(name = "rattle")\n');
+  await update(ctx, url, undefined);
+  expect(file("MODULE.bazel")).toBe('bazel_dep(name = "acme.nat", version = "0.1.1")\nbazel_dep(name = "rattle")\n');
+});
+
+test("whether an update changes what proofs read", () => {
+  const entry = (number: string, contracts: string, commit = COMMIT) =>
+    version(number, {}, { rattle: commit, record: { rattle: commit, contracts_sha256: contracts, interface_sha256: "i" } }) as never;
+  const info = { versions: [entry("0.1.0", "c"), entry("0.1.1", "c"), entry("0.1.2", "d"), entry("0.1.3", ""), entry("0.1.4", "c", OTHER)] };
+  expect(["0.1.1", "0.1.2", "0.1.3", "0.1.4", "9.9.9"].map((it) => showsTheSame(info, "0.1.0", it))).toEqual([true, false, undefined, undefined, undefined]);
+});
+
+test("a version that may not be compatible is used, with a warning", async () => {
+  newer();
+  theory("other/user", { "acme/list": "0.1.0" });
+  put("antt-project.json", OWN);
+  put("den.toml", '[theories]\n"acme/list" = "0.2.0"\n"other/user" = "0.1.0"\n');
+  await sync(ctx, url);
+  expect(err.join()).toContain("other/user asks for acme/list 0.1.0, and gets 0.2.0, which may not be compatible");
 });
 
 test("a failed add leaves an AnTT project as it was", async () => {

@@ -94,7 +94,7 @@ tests among its static checks (`--static`, about ten seconds).
 
 | Tool | What it is for |
 |---|---|
-| `typescript/src/packages.ts` | Makes packages of the crates in `den-workspace.toml` and of AnTT libraries, publishes them to a registry, proves published versions in clean workspaces, and adds packages to another project ([docs/PACKAGING.md](../docs/PACKAGING.md)). `packages.ts publish --dry-run` checks that every crate still packs. |
+| `typescript/src/packages.ts` | Makes packages of the crates in `den-workspace.toml` and of AnTT libraries, publishes them to a registry, proves published versions in clean workspaces, and adds packages to another project and updates them ([docs/PACKAGING.md](../docs/PACKAGING.md)). `packages.ts publish --dry-run` checks that every crate still packs. |
 
 ## The syntax crate's specs against Julia
 

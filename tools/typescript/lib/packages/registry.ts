@@ -1,7 +1,10 @@
 /** The registry's HTTP API, and what its answers say. */
-import { compareVersions } from "./manifest.ts";
+import { FolderRegistry } from "./folder.ts";
+import { compareVersions, isCompatible } from "./manifest.ts";
 
 const NAME = /^[a-z][a-z0-9]*\/[a-z][a-z0-9_]*$/;
+// A registry indexes a large archive before it answers.
+const TIMEOUT = 15 * 60_000;
 const LOCAL_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
 
 /** An expected failure, shown as one line. */
@@ -32,10 +35,10 @@ export function clean(text: unknown): string {
     .trim();
 }
 
-/** An http(s) URL that is safe to write into a .bazelrc, without its trailing slash. */
+/** An http(s) or file URL that is safe to write into a .bazelrc, without its trailing slash. */
 export function checkUrl(url: string): string {
-  if (!/^https?:\/\/[A-Za-z0-9._~:/[\]%-]+$/.test(url)) {
-    throw new ClientError(`'${clean(url)}' isn't an http or https registry URL`);
+  if (!/^(https?:\/\/|file:\/\/\/)[A-Za-z0-9._~:/[\]%-]+$/.test(url)) {
+    throw new ClientError(`'${clean(url)}' isn't an http, https or file:/// registry URL`);
   }
   return url.replace(/\/+$/, "");
 }
@@ -77,7 +80,7 @@ function spareFromProxy(url: string): void {
 
 async function send(url: string, init: RequestInit): Promise<Response> {
   spareFromProxy(url);
-  return fetch(url, { ...init, signal: AbortSignal.timeout(120_000) });
+  return fetch(url, { ...init, signal: AbortSignal.timeout(TIMEOUT) });
 }
 
 /** The `error` of a JSON answer, on one line. */
@@ -92,16 +95,28 @@ function errorOf(text: string, reason: string): string {
 export class Client {
   readonly registry: string;
   readonly #token: string | undefined;
+  readonly #folder: FolderRegistry | undefined;
 
   constructor(registry: string, token?: string) {
     this.registry = checkUrl(registry);
+    if (this.registry.startsWith("file:")) this.#folder = new FolderRegistry(this.registry);
     if (token !== undefined && !/^[!-~]+$/.test(token)) {
       throw new ClientError("the token has spaces or characters that a token can't have");
     }
     this.#token = token;
   }
 
+  /** The registry as Bazel takes it. `copy` is a folder for one that it can't use as it is. */
+  forBazel(copy: string): string {
+    return this.#folder ? this.#folder.copyIndex(copy) : `${this.registry}/bazel`;
+  }
+
   async #answer(path: string, init: RequestInit): Promise<{ response: Response; bytes: Uint8Array }> {
+    if (this.#folder) {
+      const bytes = this.#folder.get(path);
+      if (!bytes) return { response: new Response(null, { status: 404, statusText: "Not Found" }), bytes: new Uint8Array() };
+      return { response: new Response(), bytes };
+    }
     try {
       // A redirect would send the token on to wherever it points.
       const response = await send(this.registry + path, { ...init, redirect: "manual" });
@@ -133,7 +148,16 @@ export class Client {
 
   async packages(query = ""): Promise<Json[]> {
     const path = `/api/v1/packages?${new URLSearchParams({ q: query })}`;
-    const items = (await this.#request(path))["packages"];
+    let answer: Json;
+    try {
+      answer = await this.#request(path);
+    } catch (e) {
+      // One that is only files has the whole list in one. For the folder, its host may answer with a page or a redirect.
+      answer = await this.#request("/api/v1/packages.json").catch(() => {
+        throw e;
+      });
+    }
+    const items = answer["packages"];
     if (!Array.isArray(items) || !items.every(isObject)) {
       throw new ClientError(`the registry's answer to ${path} has no list of packages`);
     }
@@ -151,18 +175,26 @@ export class Client {
     return { ...data, versions };
   }
 
-  publish(archive: Uint8Array): Promise<Json> {
+  async publish(archive: Uint8Array): Promise<Json> {
+    if (this.#folder) return this.#folder.publish(archive);
     return this.#request("/api/v1/publish", archive, "application/gzip");
   }
 
-  record(name: string, version: string, record: object): Promise<Json> {
+  async record(name: string, version: string, record: object): Promise<Json> {
+    if (this.#folder) return this.#folder.record(checkPackage(name), checkVersion(version), { ...record });
     const path = `/api/v1/packages/${checkPackage(name)}/${checkVersion(version)}/record`;
     return this.#request(path, JSON.stringify(record), "application/json");
   }
 
   /** A version's archive, as Bazel would fetch it. */
   async download(module: string, version: string): Promise<Uint8Array> {
-    const url = `${this.registry}/dl/${module}/${checkVersion(version)}.tar.gz`;
+    const path = `/dl/${module}/${checkVersion(version)}.tar.gz`;
+    if (this.#folder) {
+      const found = this.#folder.get(path);
+      if (!found) throw new ClientError(`the registry has no ${path}`, 404);
+      return found;
+    }
+    const url = this.registry + path;
     let response: Response;
     let bytes: Uint8Array;
     try {
@@ -178,8 +210,12 @@ export class Client {
     return bytes;
   }
 
-  /** The version of each package that Bazel would pick for these: the greatest that any of them asks for. */
-  async resolve(roots: Map<string, string>): Promise<Map<string, string>> {
+  /**
+   * The version of each package that Bazel would pick for these: the greatest that any of them asks for. `warn` hears
+   * of each one that isn't compatible, by its number, with what some package asked for. That is no refusal, since
+   * Bazel would make none, and a proof that no longer holds fails by itself.
+   */
+  async resolve(roots: Map<string, string>, warn: (message: string) => void = () => {}): Promise<Map<string, string>> {
     const picked = new Map<string, string>();
     const seen = new Set<string>();
     const queue = [...roots];
@@ -194,13 +230,17 @@ export class Client {
     }
     // What only a version that lost asked for isn't needed.
     const needed = new Map<string, string>();
-    const visit = async (name: string): Promise<void> => {
+    const visit = async (name: string, least: string, by: string): Promise<void> => {
+      const chosen = picked.get(name) as string;
+      if (!isCompatible(least, chosen)) {
+        warn(`${by} asks for ${name} ${least}, and gets ${chosen}, which may not be compatible`);
+      }
       if (needed.has(name)) return;
       const version = picked.get(name) as string;
       needed.set(name, version);
-      for (const below of dependenciesOf(versionEntry(await this.package(name), name, version)).keys()) await visit(below);
+      for (const below of dependenciesOf(versionEntry(await this.package(name), name, version))) await visit(...below, name);
     };
-    for (const name of roots.keys()) await visit(name);
+    for (const root of roots) await visit(...root, "this project");
     return needed;
   }
 }

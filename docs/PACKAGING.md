@@ -20,9 +20,23 @@ repository. What the two agree on is on this page.
 | `packages.ts verify [PACKAGE \| --all] [--parallel N]` | proves published versions in clean workspaces, and posts what it found |
 | `packages.ts add verne/nat` | in the folder of what uses it: a package, a Bazel module that uses Rattle, or an AnTT project |
 | `packages.ts new acme/heap [--theory]` | starts a crate, or an AnTT library, that checks as it is |
-| `packages.ts sync` | writes what `den.toml` stands for: Bazel files, or the AnTT libraries that a project mounts |
+| `packages.ts update [PACKAGE] [--breaking]` | moves dependencies to newer versions, and says whether what proofs read of them changed |
+| `packages.ts registry DIR [--url URL]` | makes a folder a registry |
+| `packages.ts sync [--locked]` | writes what `den.toml` stands for: Bazel files, or the AnTT libraries that a project mounts |
 
 The registry is `--registry` or `$DEN_REGISTRY`, and the token `$DEN_TOKEN` or `~/.config/den/token`.
+
+## A registry needs no server
+
+`packages.ts registry DIR` makes a folder a registry, and `--registry file:///DIR` publishes to it, verifies in it and builds from it.
+Its files stand at the paths that a server would answer at, so the same folder works from any place that serves files. It can be a
+git repository, as Julia's General is: publishing is then a pull request, and whoever may merge decides who owns a scope.
+`--url` says where it is served, since Bazel wants a whole URL for each archive. `verify` takes them from the folder all the same, so a pull request's
+packages can be proved before it is merged.
+
+    bun tools/typescript/src/packages.ts registry ~/registry
+    bun tools/typescript/src/packages.ts publish tools/typescript/lib/packages/rules --registry file://$HOME/registry
+    bun tools/typescript/src/packages.ts publish --only nat --registry file://$HOME/registry
 
 ## Names
 
@@ -51,7 +65,7 @@ its own path from `file!()`.
 
 `packages.ts new acme/six --theory` makes one, and `antt check src` checks it. In an AnTT project, `add` fetches a library and all
 that it needs into `.den/`, links AnTT's own libraries there, and mounts them in `antt-project.json`. Commit `den.toml` and
-not `.den/`; `sync` makes that again.
+`den.lock`, and not `.den/`; `sync` makes that again.
 
 A Rattle crate lists the AnTT libraries that its specs and proofs import:
 
@@ -71,6 +85,20 @@ the others use, so `den/rules`, a small package of Bazel rules, collects that as
 
 In a workspace, `[theories]` lists the folders of AnTT libraries. The manifest comes from the library's own
 `antt-project.json`, whose mounts have to be AnTT's libraries or other members. A crate's come from its `rattle_logic`.
+
+## Versions and locks
+
+A dependency names the least version that works. Bazel takes the greatest that any package of the build asks for, and this tool does the
+same for AnTT projects. So a new release changes nothing until someone asks for it, and den.toml alone decides every version.
+
+`update` asks for newer ones. It stays among compatible versions, which it reads from the number as Julia does: `0.1.4` can replace
+`0.1.0`, and `0.2.0` can't. `--breaking` takes the newest. If both versions are verified, it also says whether what a
+dependent's proofs read is the same, by the hashes that `verify` recorded, so nobody has to trust the number for that. When a build mixes
+versions that aren't compatible by number, the tool warns and goes on: a proof that no longer holds fails by itself.
+
+What fixes the bytes is a lock. For an AnTT project it is `den.lock`, with the version and SHA-256 of every library that is mounted.
+`sync` refuses an archive that differs, and `sync --locked` also refuses if the file would change, as a CI run should. For a Rattle
+crate it is Bazel's `MODULE.bazel.lock`; build with `--lockfile_mode=error` for the same. Commit either one.
 
 ## The manifest and the archive
 
@@ -109,7 +137,7 @@ An AnTT library has `kind = "theory"`, `antt = ["std", "native"]` under `[toolch
 `unproved`, `unproved_tests`, `axioms` and `std` (`false` leaves out Rattle's standard library).
 
 The archive, `verne.bigint-0.1.0.tar.gz`, holds the manifest, `README.md`, `PROOFS.md`, the license, `src/`, `specs/`,
-`lemmas/` and `proofs/`. It also has the `MODULE.bazel` and `BUILD.bazel` that the tool writes from the manifest, and a registry
+`lemmas/` and `proofs/`, in at most 512 MB and 50,000 files. It also has the `MODULE.bazel` and `BUILD.bazel` that the tool writes from the manifest, and a registry
 refuses an archive whose two files differ from those, or that has any other build file. So no package runs
 build code of its own, which Rattle's threat model doesn't defend against.
 
@@ -135,7 +163,23 @@ a new proof leaves alone and a new statement changes.
 
 ## Not done yet
 
-- **Mathlib's port** is far over the archive's limit of 20 MB, so it would have to be many packages.
-- **A lock file for AnTT projects.** `sync` takes the versions that `den.toml` gives, and trusts the registry not to change one.
 - Binaries, drivers, and test packages such as `nat/laws`.
-- A rule that a patch release keeps its contracts.
+- Several registries at once, such as a private one before a public one. Bazel takes a list, and this tool takes one.
+- A rule that a compatible release keeps its contracts. `update` reports a change, and nothing refuses it.
+
+## Compared with Julia's Pkg
+
+Verne is Julia's core in Rattle, so its users know Pkg. This is about packages of Rattle crates and AnTT libraries, and not about
+loading Julia packages in Verne, which [`SPEC.md`](SPEC.md) leaves out.
+
+| Julia | Here |
+|---|---|
+| `Project.toml` | `den.toml` |
+| `Manifest.toml` | `den.lock` for AnTT, `MODULE.bazel.lock` for Rattle crates |
+| `add`, `up`, `instantiate` | `add`, `update`, `sync` |
+| `[compat]`, with upper bounds, and a resolver that takes the newest | least versions only, and the least that fits; a build can't change by itself |
+| a UUID tells two packages of one name apart | the scope does: `acme/numbers`, `other/numbers` |
+| General, a git repository of metadata | any folder or git repository, or a server |
+| AutoMerge checks names, versions and that the package loads | `verify` proves it, lists its axioms, and hashes what dependents rely on |
+| artifacts and JLLs, binaries for each platform | nothing: a proved package brings no binary, and an AnTT library knows no platform |
+| environments that stack, weak dependencies, extensions | nothing: Bazel builds from what a file lists |

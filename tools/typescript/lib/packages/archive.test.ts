@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -10,7 +10,7 @@ import { manifest, parse, RULES_VERSION } from "./manifest.ts";
 const MANIFEST = manifest({
   name: "acme/thing", version: "1.0.0", description: "A thing", license: "MIT", rattle: "a".repeat(40),
 });
-const MOST_BYTES = 20 * 1024 * 1024;
+const SMALL = { bytes: 1024 * 1024, files: 50 };
 
 let tmp: string;
 let crate: string;
@@ -115,20 +115,39 @@ test.each(["proofs/run.sh", "specs/x.rt", "lemmas/x"])("only .antt beside the so
   expect(() => pack(crate, MANIFEST)).toThrow("antt");
 });
 
+test("a license may stand in any folder, and a NOTICE goes along", () => {
+  put("NOTICE.md", "n");
+  put("specs/LICENSE", "l");
+  const { files } = read(pack(crate, MANIFEST));
+  expect([files.has("NOTICE.md"), files.has("specs/LICENSE")]).toEqual([true, true]);
+  put("specs/NOTICE.bzl", "x");
+  expect(() => pack(crate, MANIFEST)).toThrow("build file");
+});
+
+test("src may be a link to another folder of the repository", () => {
+  const plain = pack(crate, MANIFEST);
+  const other = join(crate, "elsewhere");
+  renameSync(join(crate, "src"), other);
+  symlinkSync(other, join(crate, "src"));
+  expect(pack(crate, MANIFEST)).toEqual(plain);
+  symlinkSync(other, join(crate, "specs", "more"));
+  expect(() => pack(crate, MANIFEST)).toThrow("symbolic link");
+});
+
 test("refuses duplicates", () => {
   expect(() => read(raw(entry("src/lib.rt", "a"), entry("src/lib.rt", "b")))).toThrow("twice");
 });
 
 describe("limits", () => {
   test("a file too large", () => {
-    expect(() => read(raw(entry("src/lib.rt", new Uint8Array(MOST_BYTES + 1))))).toThrow("over");
+    expect(() => read(raw(entry("src/lib.rt", new Uint8Array(SMALL.bytes + 1))), SMALL)).toThrow("over");
   });
   test("an archive that inflates without end", () => {
-    expect(() => read(gzipSync(Buffer.alloc(3 * MOST_BYTES)))).toThrow("over");
+    expect(() => read(gzipSync(Buffer.alloc(3 * SMALL.bytes)), SMALL)).toThrow("over");
   });
   test("too many files", () => {
-    const many = Array.from({ length: 5001 }, (_, i) => entry(`src/${i}`, ""));
-    expect(() => read(raw(...many))).toThrow("over");
+    const many = Array.from({ length: SMALL.files + 1 }, (_, i) => entry(`src/${i}`, ""));
+    expect(() => read(raw(...many), SMALL)).toThrow("over");
   });
 });
 

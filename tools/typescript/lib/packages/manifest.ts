@@ -19,6 +19,7 @@ export const RESERVED_SCOPES: Set<string> = new Set([
 
 /** The version of `den/rules`, the Bazel rules in ./rules, that a new package is for. */
 export const RULES_VERSION = "0.1.0";
+export const RULES = "den/rules";
 
 /** The libraries that come with AnTT, in this order, each with its folder in AnTT's. */
 export const ANTT_LIBRARIES: ReadonlyMap<string, string> = new Map([
@@ -167,6 +168,17 @@ export function compareVersions(a: string, b: string): number {
     if (c !== 0) return c;
   }
   return Math.sign(x.pre.length - y.pre.length);
+}
+
+/**
+ * Whether what works with `least` should work with `version`, as Julia reads version numbers: the first number that
+ * isn't zero stays, so 0.1.2 can stand in for 0.1.0, and 0.2.0 can't.
+ */
+export function isCompatible(least: string, version: string): boolean {
+  if (compareVersions(version, least) < 0) return false;
+  const [a, b] = [least, version].map((it) => (it.split("-")[0] as string).split(".")) as [string[], string[]];
+  const first = a.findIndex((it) => it !== "0");
+  return a.slice(0, first < 0 ? 3 : first + 1).every((it, i) => it === b[i]);
 }
 
 function need(ok: unknown, message: string): asserts ok {

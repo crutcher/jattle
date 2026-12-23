@@ -64,11 +64,12 @@ export interface VerificationRecord {
   seconds?: number;
 }
 
-const bazelrc = (registry: string, cache: string) => `\
-common --registry=${registry}/bazel --registry=https://bcr.bazel.build
+const bazelrc = (index: string, cache: string) => `\
+common --registry=${index} --registry=https://bcr.bazel.build
 build --incompatible_strict_action_env
 build --sandbox_default_allow_network=false
 build --disk_cache=${cache}
+common --remote_download_regex=.*[.](contracts|rti)$
 build --show_result=0 --color=no --curses=no
 test --test_output=errors
 `;
@@ -198,7 +199,8 @@ export async function verify(
   const module = moduleName(name);
   const crate = crateName(name);
   const label = `@${module}//:${crate}`;
-  const archive = await new Client(registry).download(module, version);
+  const client = new Client(registry);
+  const archive = await client.download(module, version);
   const { manifest, files } = read(archive);
   const decoder = new TextDecoder();
   const isTheory = manifest.kind === "theory";
@@ -213,7 +215,7 @@ export async function verify(
   if (!isTheory) write("src/main.rt", "fn main() {}\n");
   const pinned = join(rattle, ".bazelversion");
   write(".bazelversion", isFile(pinned) ? readFileSync(pinned, "utf8") : "9.3.1\n");
-  write(".bazelrc", bazelrc(registry, join(work, "disk-cache")));
+  write(".bazelrc", bazelrc(client.forBazel(join(work, "index")), join(work, "disk-cache")));
   write("MODULE.bazel", moduleFile(rattle, module, version, manifest.rules));
   write("BUILD.bazel", isTheory ? theoryBuildFile(label, axioms) : buildFile(label, axioms, tested));
 
@@ -275,7 +277,6 @@ export async function verify(
   const checkTheory = async (): Promise<void> => {
     const antt = await anttOf(bazel, jobs, folder);
     const tree = join(work, "tree");
-    const client = new Client(registry);
     rmSync(tree, { recursive: true, force: true });
     await layOut(client, await client.resolve(new Map([[name, version]])), tree, anttFolder(rattle));
 

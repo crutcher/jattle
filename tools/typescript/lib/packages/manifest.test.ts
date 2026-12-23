@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
-  buildBazel, compareVersions, crateName, generated, libraryName, manifest, type Manifest, ManifestError, moduleBazel,
+  isCompatible, buildBazel, compareVersions, crateName, generated, libraryName, manifest, type Manifest, ManifestError, moduleBazel,
   moduleName, packageName, parse, scopeOf, toToml,
 } from "./manifest.ts";
 
@@ -325,3 +325,15 @@ test.each([
   expect(() => parse(document)).toThrow(ManifestError);
   expect(() => parse(document)).toThrow(message);
 });
+
+test.each([
+  ["0.1.0", "0.1.0", true],
+  ["0.1.0", "0.1.9", true],
+  ["0.1.0", "0.2.0", false],
+  ["0.1.2", "0.1.1", false],
+  ["1.2.0", "1.9.3", true],
+  ["1.2.0", "2.0.0", false],
+  ["0.0.3", "0.0.4", false],
+  ["0.0.0", "0.0.0", true],
+  ["1.0.0-rc.1", "1.0.0", true],
+])("%s can be replaced by %s: %s", (least, version, answer) => expect(isCompatible(least, version)).toBe(answer));
