@@ -194,7 +194,7 @@ test("a proved theory: AnTT in empty caches, then a crate's logic", async () => 
   const program = join(temp, "work/check/bazel-out/antt");
   expect(ran.map((c) => c.slice(c.indexOf("env") + 1))).toEqual([
     [`ANTT_CACHE_DIR=${tree}/cache`, program, "report", "-j", "6", "theories/acme/thing"],
-    [`ANTT_CACHE_DIR=${tree}/cache-of-interface`, program, "interface", "theories/acme/thing", "interface"],
+    [`ANTT_CACHE_DIR=${tree}/cache`, program, "interface", "-j", "6", "theories/acme/thing", "interface"],
   ]);
   expect(readFileSync(join(tree, "theories/acme/thing/src/Lib.antt"), "utf8")).toBe("-- l\n");
   const build = readFileSync(join(temp, "work/check/BUILD.bazel"), "utf8");

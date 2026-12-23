@@ -280,29 +280,30 @@ export async function verify(
     rmSync(tree, { recursive: true, force: true });
     await layOut(client, await client.resolve(new Map([[name, version]])), tree, anttFolder(rattle));
 
-    // Each run has a cache of its own, so nothing is taken on trust from an earlier one.
-    const withAntt = async (cache: string, ...words: string[]) => {
+    // The cache starts empty, so nothing is taken on trust from an earlier verification. The steps below share it: the
+    // same `antt` filled it from the same files, and checking Mathlib a second time takes as long as the first.
+    const cache = join(tree, "cache");
+    mkdirSync(cache);
+    const withAntt = async (...words: string[]) => {
       check();
-      const empty = join(tree, cache);
-      mkdirSync(empty);
-      const result = await runner([...prefix, "env", `ANTT_CACHE_DIR=${empty}`, antt, ...words], tree);
+      const result = await runner([...prefix, "env", `ANTT_CACHE_DIR=${cache}`, antt, ...words], tree);
       check();
       return result;
     };
     const project = join("theories", name);
-    const result = await withAntt("cache", "report", "-j", String(jobs), project);
+    const result = await withAntt("report", "-j", String(jobs), project);
     const report = reportOf(result.stdout);
     record.axioms = report.axioms;
     record.extensions = report.extensions;
     const accepted = result.code === 0 && ["accepted", "accepted:with-axioms"].includes(report.verdict);
     record.steps["library"] = accepted ? "pass" : "fail";
     if (!accepted) {
-      const words = await withAntt("cache-of-errors", "check", "-j", String(jobs), project);
+      const words = await withAntt("check", "-j", String(jobs), project);
       const said = (words.stderr + words.stdout).split("\n").filter((line) => !/ 0 rejected, 0 with holes$|declaration\(s\) admitted, 0 not/.test(line));
       record.log_tail = tail(said.join("\n")) || `AnTT's verdict is ${report.verdict || "missing"}`;
       return;
     }
-    const shown = await withAntt("cache-of-interface", "interface", project, "interface");
+    const shown = await withAntt("interface", "-j", String(jobs), project, "interface");
     record.interface_sha256 = shown.code === 0 ? hashOf(join(tree, "interface")) : "";
 
     const crates = await bazel("build", `--jobs=${jobs}`, "//:logic");
