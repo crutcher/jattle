@@ -19,6 +19,8 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   standard output in hex (`-` for nothing). With a syntax error, the statements before it run first,
   as Julia's `include` runs them (`cli::before_error`): an exception there is the outcome, and
   otherwise `error`.
+- `types T`: the same, for the programs that ask about types (`typeof`, `isa`, `<:` over defined
+  abstract types and structs, #740), which `difftest.py lower` generates as an operation of their own.
 
 The oracle is [`tools/julia/difftest/lower.jl`](../../../../tools/julia/difftest/lower.jl).
 

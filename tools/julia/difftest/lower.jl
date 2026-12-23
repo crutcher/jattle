@@ -88,4 +88,6 @@ end
 const OPS = Dict(
     "scopes" => scopes,
     "run" => run,
+    # Programs that ask about types (#740): run as any program.
+    "types" => run,
 )

@@ -103,7 +103,7 @@ there its own); Julia's first pass (`prep`) evaluates, in source order, each tha
 literal, positional or keyword; then the keyword values, inline then the blocks', their tuple (Julia's
 `NamedTuple`), and `Core.kwcall(nt, f, positional...)`, the names and literals among the positional
 arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes keywords.
-`f(;)` is an ordinary call. Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
+`f(;)` is an ordinary call. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
 Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378), `t` evaluated first and once. In an index, `end` and `begin`
 are `Base.lastindex` and `Base.firstindex` of `t`'s value, with the index's position for several
