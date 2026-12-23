@@ -357,6 +357,17 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   `reviews/08/pow_model.py --sites` does. A site whose choice changes no sampled result is marked
   "either". The map is regenerated at each bump, since a new LLVM, or a function inlined into another
   caller, can flip a site.
+  - *Settled by the follow-up, its form and home:* `reviews/08/fusion-map.md` is the first map. One
+    table per function, one row per `muladd` or `@evalpoly`/`evalpoly` step, with the columns site,
+    source call (`file:line` at the pinned tag), rc1's choice (`fma`, `*` then `+`, or either), and
+    the mismatches of 10^6 inputs with that site flipped. It lives beside the transcribed code, one
+    file per function, and the model that produced it lives with it.
+  - *Measured:* `exp`'s seven sites (`exp_impl`, `exp.jl:207-231`, with `expm1b_kernel`'s three Horner
+    steps): with every site fused, `reviews/08/exp_model.py` gives rc1's bits on all 10^6 inputs. Two
+    sites decide (unfused, `:209` costs 239 mismatches and `:216` 110); the other five move nothing.
+    With every site unfused it matches `-C x86-64` on all 10^6. With `pow_body`'s three, `exp` is the
+    second function a per-site choice reproduces exactly. So the fusion map is enough for both, and
+    the two need different rules: `exp` fuses everything, `x^n` all but its final site.
 - **Math functions are Julia code in the prelude,** copied from the pinned `base/special/*.jl` with
   provenance and the fusion map, and tested by bit sweeps against the oracle. No correctness proof about
   `exp` is needed to claim fidelity; only the intrinsics need specs, and a version bump becomes a source
@@ -462,9 +473,12 @@ The draft's four pieces, each run by the review. Measured results first, then wh
    `muladd` is unfused (0 mismatches); with every `muladd` fused it misses 128,078. The no-FMA variant
    matches `-C x86-64` on all 10^6. `--compile=min` and the nightly give the default's exact bytes.
    *Supports* the intrinsic set; *refutes* `muladd ≡ fma`.
-   - Not run: `exp`. Its compiled code fuses at least one site (6 of 20,000 move without FMA, and its
-     native code has 7 `vfmadd`s), so it needs the same per-site search over its `@evalpoly` and
-     `muladd` sites, and its 256-entry table.
+   - ~~Not run: `exp`.~~ *Run by the follow-up* (`reviews/08/exp_model.py`, `fusion-map.md`). An exact
+     model of `exp_impl(x::Float64, Val(:ℯ))` from the same intrinsics, with rc1's 256-entry table
+     (`out/exp_table.txt`), searched over all 128 choices of its seven `muladd` sites on 10^6 inputs.
+     Every site fused: 0 mismatches. Every site unfused: 349, and 0 against `-C x86-64`. Sites `:209`
+     and `:216` decide; the other five are "either". *Supports* the fusion map as enough; `exp` needs
+     no other compiler behaviour.
    - Also not run: a RattleIeee transcription. That is AnTT functions over `Float` using
      `mul`/`add`/`div`/`mul_add`, a `Float64.antt`-style NaN layer, and a loop on `n`'s bits as recursion
      on a `Nat` bound. Checking 10^6 inputs in the proof checker is out of reach; they belong in a
