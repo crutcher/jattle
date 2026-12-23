@@ -5,7 +5,7 @@ Julia in [Rattle](https://github.com/anthropics/rattle): a new implementation of
 
 ## Project overview
 
-*Last updated 2026-12-23 00:01 UTC. This section is refreshed at most every 8 hours.*
+*Last updated 2026-12-23 08:01 UTC. This section is refreshed at most every 8 hours.*
 
 ### What Verne is
 
@@ -35,7 +35,7 @@ Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`) and testi
 
 - **Proofs:** every function in the main crates is proved equal to its specification when it is
   built.
-- **Conformance programs:** 77 Julia programs whose output and error messages must match Julia's
+- **Conformance programs:** 98 Julia programs whose output and error messages must match Julia's
   byte for byte. The parser is checked against Julia's trees for 320 source files. The few
   remaining differences are listed, each with its reason.
 - **Differential testing:** for each of ten parts, thousands of generated cases run through Verne
@@ -43,11 +43,13 @@ Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`) and testi
 
 ### What runs today
 
-Integers, floats and booleans with their arithmetic and comparisons; tuples and ranges;
+Integers, floats, booleans and symbols with their arithmetic and comparisons; tuples and ranges;
 variables with Julia's scope rules; `if`, `while` and `for`; functions with typed parameters,
-default arguments and multiple dispatch, including `Union{…}`, `Tuple{…}` and `Type{T}` in
-signatures. Errors print as Julia prints them, down to a `MethodError`'s list of the closest
-candidates. For example, this program prints the same under Verne as under Julia:
+default arguments, `Vararg` parameters (`f(xs...)`) and multiple dispatch, including `Union{…}`,
+`Tuple{…}` and `Type{T}` in signatures. `abstract type`, `struct` and `mutable struct`, with typed
+fields that `convert` what they are given, field access (`p.x`, `m.x = v`, `m.x += 1`), and `typeof`, `isa` and
+`<:` on values and types. Errors print as Julia prints them, down to a `MethodError`'s list of the
+closest candidates. For example, this program prints the same under Verne as under Julia:
 
 ```julia
 function collatz(n)
@@ -62,25 +64,30 @@ end
 area(r::Float64) = 3.14159 * r * r
 area(w::Int, h::Int = w) = w * h
 
+mutable struct Counter
+    n::Int
+end
+tick!(c::Counter) = (c.n = c.n + 1; c)
+
 println(collatz(27))   # 111
 println(area(2.0))     # 12.56636
-println(area(3))       # 9
 println(area(3, 4))    # 12
+println(tick!(Counter(2.0)))   # Counter(3): the 2.0 is converted to an Int
 ```
 
-**Not yet:** strings, arrays, `struct`s, exceptions (`try`/`catch`), keyword arguments in
-definitions, `Vararg` parameters, closures and modules. A program that uses them stops with "not
+**Not yet:** strings, arrays, parametric types (`struct P{T}`), exceptions (`try`/`catch`),
+keyword arguments in definitions, closures and modules. A program that uses them stops with "not
 supported by verne yet", by design, rather than guessing at an answer.
 
 ### What's next
 
 In order:
-1. `Vararg` parameters;
-2. `struct`, `abstract type`, and `typeof`, `isa` and `<:` in programs;
-3. strings;
-4. then `try`/`catch`, with exceptions as values.
+1. parametric types (`struct P{T}`), and printing an instance that holds itself;
+2. strings;
+3. then `try`/`catch`, with exceptions as values.
 
-The test tooling is moving its program generators onto syntax trees, from string building.
+The project's Python tooling is moving to TypeScript (milestone T6), and the test tooling's program
+generators onto syntax trees, from string building.
 
 | Milestone | State |
 |---|---|
