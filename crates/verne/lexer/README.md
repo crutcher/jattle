@@ -8,7 +8,7 @@ The parser ([`syntax`](../syntax)) reads these tokens, and so do
 [`syntax_matchers`](../syntax/matchers), the conformance test and the driver `lex_unproved`
 ([`tests/conformance/lexer`](../../../tests/conformance/lexer)).
 
-**Use it when** you need Julia's tokens, decode UTF-8 as Julia does, or test a character against
+**Use it when** you need Julia's tokens, a text's columns as Julia's `textwidth`, or test a character against
 Julia's classes outside ASCII; or, in a proof, when you need what the lexer's spec promises
 (`Rattle.lexer.specs.Lemmas.*`).
 
@@ -21,7 +21,7 @@ no value, only a span (reading literals is #69, #70).
 |---|---|
 | `bytes` | Classes of ASCII bytes: digits, identifier bytes, space, line breaks. |
 | `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Verne's kinds keep their names, and `syntax_matchers::julia` projects them. |
-| `utf8` | Characters decoded from UTF-8 as Julia decodes them: `Decoded`, `decode`, `valid_text`; `char_width` and `text_width`, Julia's `textwidth`; `char_count`, Julia's `length`; `is_space_char`, Base's `isspace` (#533). |
+| `widths` | Over [`utf8`](../../util/utf8)'s decoding (#778): `char_width` and `text_width`, Julia's `textwidth`; `char_count`, Julia's `length`; `is_space_char`, Base's `isspace` (#533). |
 | `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
 | `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words. |
 | `numbers` | Numeric literals, and the errors around them. |
@@ -38,7 +38,7 @@ Each function's contract is that it returns what its namesake in the spec return
 | File | What it defines |
 |---|---|
 | [`Bytes.antt`](specs/Bytes.antt) | The ASCII byte classes. |
-| [`Utf8.antt`](specs/Utf8.antt) | `decode` and `valid_text`: Julia's `read(::IO, Char)`. An overlong form or a surrogate is one invalid character of all its bytes. `all_from`, a property of every character; `sum_chars` and `concat_chars`, a sum and a concatenation over the characters, with their step lemmas (`sum_chars-step`, `concat_chars-step`). `char_width` and `text_width`: Julia's `textwidth`, from the generated `zero_width` and `wide` classes; an encoded surrogate takes no column, another invalid character one. |
+| [`Widths.antt`](specs/Widths.antt) | `char_width`, `text_width` (Julia's `textwidth`), `char_count` and `is_space_char`, over `utf8`'s `decode` and `sum_chars`. |
 | [`Unicode.antt`](specs/Unicode.antt) | The classes outside ASCII, as range tables. **Generated.** |
 | [`Kinds.antt`](specs/Kinds.antt) | `code`: each kind's place in `enum Kind`. **Generated.** |
 | [`Lex.antt`](specs/Lex.antt) | `lex`: the tokens of a source text. The spec of the crate. |
@@ -48,7 +48,7 @@ Each function's contract is that it returns what its namesake in the spec return
 ([`specs/Lemmas.antt`](specs/Lemmas.antt) lists them). `Lex.antt` there has facts that hold of any
 lexer that meets the spec: each token takes its first byte and no more than there is (`*-fits`),
 `lex-total` (the lengths add up to the source's: lossless), and `tokens-nonempty`. The others
-(`Utf8`, `Unicode`, `Scan`, `Numbers`, `Literals`, `Stack`, `Kinds`, `Members`) serve the proofs of
+(`Unicode`, `Scan`, `Numbers`, `Literals`, `Stack`, `Kinds`, `Members`) serve the proofs of
 the module of the same name. [`proofs/`](proofs) holds the crate's own answers and loop invariants.
 
 ## Where it differs from Julia

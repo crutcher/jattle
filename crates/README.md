@@ -25,8 +25,7 @@ The groups and their rules:
   is more information to organise them by.
 - **verne:** Julia's pipeline, the project's layers. Anything goes.
 
-A group may depend on the groups listed before it, never on one after it. One edge breaks this
-today: `normalize` uses `lexer`'s UTF-8 decoder. A generic UTF-8 crate will remove it (#778).
+A group may depend on the groups listed before it, never on one after it.
 
 ## rattle
 
@@ -39,8 +38,8 @@ Its README lists them.
 
 ## util
 
-[util/](util/): what isn't clearly Verne's, nor generic: today, identifier normalization. Its README
-lists it.
+[util/](util/): what isn't clearly Verne's, nor generic: Julia's UTF-8 decoding and identifier
+normalization. Its README lists them.
 
 ## verne
 

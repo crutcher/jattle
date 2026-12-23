@@ -1,0 +1,9 @@
+# utf8: proof ledger
+
+What `utf8` claims, and how each claim stands (#369; the format is `tools/python/proof_ledger.py`'s).
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `utf8.decode` | `decode` is the spec's `decode`: Julia's grouping of a lead byte and its continuation bytes | proved: `decode` | |
+| `utf8.valid_text` | `valid_text` is the spec's: every character valid | proved: `valid_text` | `utf8.decode` |
+| `utf8.julia` | the spec's `decode` is Julia 1.14's `read(::IO, Char)` | checked: `lexes_as_julia` on the conformance corpus (every file decoded), and by `tools/python/spec_lex.py --utf8` on random bytes, by hand | `utf8.decode` |
