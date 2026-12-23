@@ -14,7 +14,9 @@ flat; `tools/python/group_check.py` checks only that no other group depends on i
 | [lower](lower) | `Expr` to lowered code, in JuliaLowering's order: desugaring, scopes, linearizing. |
 | [ir](ir) | Lowered code: Julia's untyped `CodeInfo`, and the linear form lowering builds. |
 | [base](base) | The values the interpreter holds, its exceptions and its outcomes. |
+| [base_testing](base/testing) | `base`'s testing subcrate: matchers on an `Outcome` (`throws(kind)`, `throws_that`, `thrown`, `returns`), for every check form, `prove_that!` included. |
 | [types](types) | Julia's types, Stage A (#25): a store that interns type nodes to handles, so that a store never holds two equal nodes (#354). Later: normalization, the subtype relation, the flags. |
+| [types_testing](types/testing) | `types`' testing subcrate: the store's helpers (`put`, `tuple`, `tup`, `union`, `handle`), each returning `Err` in place of asserting, and `TypesEnv::check_types`, a runner whose body is handed a store and the builtins. |
 | [dispatch](dispatch) | Method tables and dispatch (#640, M7): the entry a call runs, by Julia 1.14's rule; `NoMethod`; `Ambiguous`. |
 | [eval](eval) | The interpreter: builtins, and running lowered code. |
 | [cli](cli) | `verne FILE`: parse, lower and run a file, and report as `julia FILE` does. |

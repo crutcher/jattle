@@ -28,6 +28,24 @@ function opts out only with a reason that it states:
 `tools/python/crate_docs.py` checks both marks. A library that doesn't have one yet is listed in its
 `PENDING_MARKS`, with the issue that adds it.
 
+## A testing subcrate
+
+A crate may have a `testing/` subcrate, `NAME_testing` in `crates/GROUP/NAME/testing`: matchers,
+helpers and environment wrappers for the crate's own API ([ADR 0005](../adr/0005-test-environments/README.md)).
+It is public, so a crate that uses the API tests it with the same matchers. Examples: `nat_testing`
+(generators of `Nat`s), `base_testing` (matchers on an `Outcome`), `types_testing` (the store's helpers
+and a runner that hands a body a store), and `syntax_matchers`, the first of them, under its older name.
+
+- **What goes in it:** a matcher on the crate's values (with a spec, so `prove_that!` sees through it);
+  a helper that builds the crate's values without a panic (`Result<_, Failure>`); an `Env` extension
+  that hands a runner's body what the crate's tests set up again and again.
+- **Its rule:** a library with the marks above, and the README of a library.
+- **The crate's own tests can't use it** (a crate's tests can't depend on a crate built on it): they
+  keep a private copy, or move to a `tests` package that depends on both.
+- **Parsimony:** the parsimony pass looks for duplication that recurs across `testing/` subcrates, and
+  lifts it into a core: a shared Verne testing crate for what is Verne's, or `expect` and `testkit` for
+  what is generic.
+
 ## The README
 
 `README.md` beside the crate's `BUILD.bazel`. Agents are its main readers: it says what the crate is
