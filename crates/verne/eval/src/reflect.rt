@@ -341,11 +341,102 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
     if builtins::proc_op(builtins::op_of(n)) {
         return call_process(n, vs, &mut p.defs, &mut p.heap);
     }
+    // `print`'s arguments, holding a mutable instance, read from the heap (`rf.heap_args`, #740).
+    let o = builtins::op_of(n);
+    if ((o == 25) | (o == 26)) & builtins::refs_in(vs) {
+        return match materialize_all(PRINT_FUEL, &p.heap, &[], vs) {
+            Some(ws) => {
+                let mut out: Vec<u8> = Vec::new();
+                let r = builtins::call(n, &ws, &mut out);
+                process::printed(p, out);
+                r
+            }
+            None => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
     let mut out: Vec<u8> = Vec::new();
-    let o = builtins::call(n, vs, &mut out);
+    let r = builtins::call(n, vs, &mut out);
     process::printed(p, out);
-    o
+    r
 }
+
+/// The fuel `rf.print_fuel`.
+pub const PRINT_FUEL: u64 = 1152921504606846976;
+
+/// Whether `c` is among the cells `cs` (`rf.member`).
+fn member(c: u32, cs: &[u32]) -> bool
+    ensures { result ≡ rf.member c cs.now }
+{
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] == c {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A value with its mutable instances read from the heap as immutable ones (`rf.materialize`, #740).
+fn materialize(f: u64, h: &[Cell], vis: &[u32], v: &Value) -> Option<Value>
+    ensures { result ≡ rf.materialize f h.now vis.now v.now }
+{
+    if f == 0 {
+        return None;
+    }
+    match v {
+        Value::Ref(d, c, n) => {
+            if member(*c, vis) {
+                return None;
+            }
+            if (*c as usize) >= h.len() {
+                return None;
+            }
+            let mut inner: Vec<u32> = Vec::new();
+            inner.push(*c);
+            inner.extend_from_slice(vis);
+            match materialize_all(f - 1, h, &inner, &h[*c as usize].fields) {
+                Some(ws) => Some(Value::Instance(*d, Box::new(copy_bytes(n)), Box::new(Value::Tuple(ws)))),
+                None => None,
+            }
+        }
+        Value::Tuple(xs) => match materialize_all(f - 1, h, vis, xs) {
+            Some(ws) => Some(Value::Tuple(ws)),
+            None => None,
+        },
+        Value::Instance(d, n, t) => match materialize(f - 1, h, vis, t) {
+            Some(u) => Some(Value::Instance(*d, Box::new(copy_bytes(n)), Box::new(u))),
+            None => None,
+        },
+        _ => Some(v.clone()),
+    }
+}
+
+/// Each value materialized (`rf.materialize_all`).
+pub fn materialize_all(f: u64, h: &[Cell], vis: &[u32], vs: &[Value]) -> Option<Vec<Value>>
+    ensures { result ≡ rf.materialize_all f h.now vis.now vs.now }
+{
+    if vs.len() == 0 {
+        return Some(Vec::new());
+    }
+    if f == 0 {
+        return None;
+    }
+    let (first, rest) = vs.split_at(1);
+    match materialize(f - 1, h, vis, &first[0]) {
+        Some(w) => match materialize_all(f - 1, h, vis, rest) {
+            Some(ws) => {
+                let mut out: Vec<Value> = Vec::new();
+                out.push(w);
+                out.extend_from_slice(&ws);
+                Some(out)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
 
 /// A type the store gave (`rf.shown_type`): the type value, printed as Julia shows it; none, or a
 /// handle past 32 bits, isn't supported.
