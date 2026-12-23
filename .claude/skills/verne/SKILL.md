@@ -49,7 +49,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | A corpus checked against Julia | `crates/rattle/corpus` (`run`, a `Checker`, known differences) |
 | Every library | `crates/README.md` and its groups' READMEs; every tool, `tools/README.md` |
 | Julia's behaviour, for a probe | `tools/shell/julia_probe.sh` (the reference Julia, from anywhere) |
-| A type gained a constructor, and answers by branch broke | `tools/python/split_default.py` |
+| A type gained a constructor, and answers by branch broke | `bun tools/typescript/src/split_default.ts` |
 | What a new crate needs (README sections, checks) | `docs/CRATES.md`, checked by `tools/python/crate_docs.py` |
 
 A utility that existed but wasn't found is a defect: file it with the `findability` label.

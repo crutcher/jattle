@@ -133,7 +133,7 @@ done
 
 if [ -f tools/typescript/package.json ]; then
   step "The TypeScript tools type-check and their tests pass (tools/typescript/README.md)"
-  npm --prefix tools/typescript test > /tmp/ts_tools.$$ 2>&1 || { tail -20 /tmp/ts_tools.$$; rm -f /tmp/ts_tools.$$; fail "the TypeScript tools fail"; }
+  (cd tools/typescript && bun install --frozen-lockfile > /dev/null && bun run test) > /tmp/ts_tools.$$ 2>&1 || { tail -20 /tmp/ts_tools.$$; rm -f /tmp/ts_tools.$$; fail "the TypeScript tools fail"; }
   rm -f /tmp/ts_tools.$$
 fi
 
