@@ -190,29 +190,6 @@ global-read-sim lin lp xs post t x m s shape h same room =
     | thrown y ↦ λ e. (1, m, grind (walks, e), same.0)
   ] refl
 
--- `reval`'s value or exception for a global, and the code `cmp` emits for it, walked: one statement,
--- which stores the value for the node's operand to read, or ends the run with the exception.
-pub global-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) (b : lw.Build) (post : List Item) (lin : Linear)
-    (m : Machine) (s : rv.RState)
-    → lw.Ctx.target c ≡ none → rv.RCtx.target rc ≡ none
-    → Linear.items lin ≡ lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1 ++ post → ordered lin ≡ true
-    → Agree m s
-    → count (lw.Build.items b) < length (Frame.values (Machine.frame m))
-    → Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1) + 1)
-        (lw.cmp (suc n) c (sc.global x) b).0 m (rv.reval (suc f) rc (sc.global x) s).0 (rv.reval (suc f) rc (sc.global x) s).1
-global-node n f c rc x b post lin m s tc trc is h same room =
-  let xs = lw.Build.items b in
-  let t = lw.Build.temps b in
-  let item1 = item t (l_atom (l_global main x)) in
-  let shape : Linear.items lin ≡ xs ++ (item1 ∷ post) = grind (is, tc, append_assoc) in
-  let walks = global-walks lin xs post t x m shape in
-  let j' : count (lw.Build.items (lw.cmp (suc n) c (sc.global x) b).1) + 1 ≡ count xs + 2 = grind (tc, count-append xs (item1 ∷ [])) in
-  let op : (lw.cmp (suc n) c (sc.global x) b).0 ≡ l_temp t = grind (tc) in
-  let st : (rv.reval (suc f) rc (sc.global x) s).1 ≡ s = grind (trc) in
-  let ev : (rv.reval (suc f) rc (sc.global x) s).0 ≡ rv.flow_of (read_global x (Machine.process m)) = grind (trc, same.0) in
-  let core = global-read-sim lin (lw.Ctx.loops c) xs post t x m s shape h same room in
-  grind (core, j', op, st, ev)
-
 -- ---- Layer 2: a literal
 
 -- A literal `lit_value` gives emits nothing: no step reaches its end, and its operand is the value.
@@ -709,8 +686,7 @@ reads-all lin [] [] i m st = refl
 reads-all lin (op ∷ ops) (v ∷ vs) i m st =
   let here : read (renumber lin) (operand (tables lin).0 op) m ≡ ok v = st.0 m (λ t lt. refl) in
   grind (here, reads-all lin ops vs i m st.1)
-reads-all lin [] (v ∷ vs) i m st = absurd st
-reads-all lin (op ∷ ops) [] i m st = absurd st
+reads-all lin ca1 ca2 i m st = absurd st
 
 -- A builtin's call statement, its arguments reading their values: `invoke`'s outcome, the value
 -- stored and the run going on, or ended by the exception; what the builtin prints written either way.
@@ -1140,25 +1116,6 @@ node-via n f c rc r code run ec er sm = λ b. let d = sm b in
   (grind (d.0, ec b), λ post lin m s is h agree room rm lab tg.
     let inner = d.1 post lin m s (grind (is, ec b)) h agree (grind (room, ec b)) (grind (rm, ec b)) (grind (lab, ec b)) tg in
     grind (inner, ec b, er s))
-
--- `f(args...)` of a builtin with no keyword arguments: its positional arguments' values, then the call.
-pub call-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a : Res) (h : Head) (fname : List ℕ) (args : List Res)
-    → rspine (sc.r_app g a) ≡ (sc.r_head h, sc.global fname ∷ args) → same_head h Call ≡ true
-    → lw.has_kw (lw.classify args) ≡ false → Each (NodeSim n f c rc) (lw.pos_of (lw.classify args))
-    → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-call-node n f c rc g a h fname args sp hc nokw each =
-  node-via n f c rc (sc.r_app g a) (mcall (lw.cmp n) c fname (lw.pos_of (lw.classify args)))
-    (mrun (rv.reval f) rc fname (lw.pos_of (lw.classify args)))
-    (λ b. grind (sp, hc, nokw)) (λ s. grind (sp, hc, nokw)) (mcall-sim n f c rc fname (lw.pos_of (lw.classify args)) each)
-
--- `(args...)`, a tuple: its elements' values, then `Core.tuple`.
-pub tuple-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a : Res) (args : List Res)
-    → rspine (sc.r_app g a) ≡ (sc.r_head Tuple, args) → lw.has_assign args ≡ false → Each (NodeSim n f c rc) args
-    → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-tuple-node n f c rc g a args sp na each =
-  node-via n f c rc (sc.r_app g a) (vcall (lw.cmp n) c core (bytes "tuple") args)
-    (λ s. rv.call_vals (bytes "tuple") (rv.values_r (rv.reval f) rc args s))
-    (λ b. grind (sp, na)) (λ s. grind (sp, na)) (vcall-sim n f c rc core (bytes "tuple") args refl each)
 
 -- Code that is `Unsupported` at once, as `reval` says.
 pub unsup-sim : (c : lw.Ctx) (rc : rv.RCtx) → Simulates c rc lw.unsupported (λ s. (rv.threw unsupported, s))
@@ -1983,54 +1940,6 @@ diamond-sim c rc cnd ca cb rk ra rb sk sa sb kk ka kb = λ b.
       | rv.starved ↦ λ e sm. tt
     ] refl sx)
 
--- A node that `cmp` lowers as a `diamond` and `reval` runs as a two-armed branch.
-pub diamond-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (r : Res) (cnd ca cb : lw.Build → LOperand × lw.Build)
-    (rk ra rb : rv.RState → rv.Flow × rv.RState)
-    → ((b : lw.Build) → lw.cmp (suc n) c r b ≡ diamond c cnd ca cb b)
-    → ((s : rv.RState) → rv.reval (suc f) rc r s ≡ rv.then_r (rk s) (λ v. rv.decide_r v ra rb))
-    → Simulates c rc cnd rk → Simulates c rc ca ra → Simulates c rc cb rb → Kept rk → Kept ra → Kept rb
-    → NodeSim (suc n) (suc f) c rc r
-diamond-node n f c rc r cnd ca cb rk ra rb ec er sk sa sb kk ka kb =
-  node-via n f c rc r (diamond c cnd ca cb) (λ s. rv.then_r (rk s) (λ v. rv.decide_r v ra rb)) ec er (diamond-sim c rc cnd ca cb rk ra rb sk sa sb kk ka kb)
-
--- `x && y`: `y`'s value if `x` holds, else `false`.
-pub and-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a x y : Res)
-    → rspine (sc.r_app g a) ≡ (sc.r_head (HeadToken AmpAmp), x ∷ y ∷ [])
-    → NodeSim n f c rc x → NodeSim n f c rc y → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-and-node n f c rc g a x y sp ihx ihy =
-  diamond-node n f c rc (sc.r_app g a) (lw.cmp n c x) (lw.cmp n c y) (λ b. (l_literal (bool false), b))
-    (rv.reval f rc x) (rv.reval f rc y) (λ s. (rv.value (bool false), s)) (λ b. grind (sp)) (λ s. grind (sp))
-    ihx ihy (literal-sim c rc (bool false)) (reval-len f rc x) (reval-len f rc y) (λ s. refl)
-
--- `x || y`: `true` if `x` holds, else `y`'s value.
-pub or-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a x y : Res)
-    → rspine (sc.r_app g a) ≡ (sc.r_head (HeadToken BarBar), x ∷ y ∷ [])
-    → NodeSim n f c rc x → NodeSim n f c rc y → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-or-node n f c rc g a x y sp ihx ihy =
-  diamond-node n f c rc (sc.r_app g a) (lw.cmp n c x) (λ b. (l_literal (bool true), b)) (lw.cmp n c y)
-    (rv.reval f rc x) (λ s. (rv.value (bool true), s)) (rv.reval f rc y) (λ b. grind (sp)) (λ s. grind (sp))
-    ihx (literal-sim c rc (bool true)) ihy (reval-len f rc x) (λ s. refl) (reval-len f rc y)
-
--- `if k t` (or `elseif`): `t`'s value if `k` holds, else `nothing`.
-pub if-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a k t : Res) (h : Head)
-    → rspine (sc.r_app g a) ≡ (sc.r_head h, k ∷ t ∷ []) → (h ≡ HeadToken KwIf) ⊎ (h ≡ HeadToken KwElseif)
-    → NodeSim n f c rc k → NodeSim n f c rc t → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-if-node n f c rc g a k t h sp hd ihk iht =
-  diamond-node n f c rc (sc.r_app g a) (lw.cmp n c k) (lw.cmp n c t) (λ b. (l_literal nothing, b))
-    (rv.reval f rc k) (rv.reval f rc t) (λ s. (rv.value nothing, s))
-    (λ b. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ]) (λ s. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ])
-    ihk iht (literal-sim c rc nothing) (reval-len f rc k) (reval-len f rc t) (λ s. refl)
-
--- `if k t else x` (or `elseif`, whose `else` is `x`): `t`'s value if `k` holds, else `x`'s.
-pub if-else-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a k t x : Res) (rest : List Res) (h : Head)
-    → rspine (sc.r_app g a) ≡ (sc.r_head h, k ∷ t ∷ x ∷ rest) → (h ≡ HeadToken KwIf) ⊎ (h ≡ HeadToken KwElseif)
-    → NodeSim n f c rc k → NodeSim n f c rc t → NodeSim n f c rc x → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-if-else-node n f c rc g a k t x rest h sp hd ihk iht ihx =
-  diamond-node n f c rc (sc.r_app g a) (lw.cmp n c k) (lw.cmp n c t) (lw.cmp n c x)
-    (rv.reval f rc k) (rv.reval f rc t) (rv.reval f rc x)
-    (λ b. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ]) (λ s. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ])
-    ihk iht ihx (reval-len f rc k) (reval-len f rc t) (reval-len f rc x)
-
 -- ---- Comparison chains
 
 -- A comparison's call (`call_op`) only appends.
@@ -2470,14 +2379,6 @@ chain-sim n f c rc a op y rest iha ihy ihl = λ b.
       ] refl sa in
     grind (core, ec))
 
-pub chain-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g ap a op y : Res) (rest : List Res)
-    → rspine (sc.r_app g ap) ≡ (sc.r_head Comparison, a ∷ op ∷ y ∷ rest)
-    → NodeSim n f c rc a → NodeSim n f c rc y → Links (NodeSim n f c rc) rest
-    → NodeSim (suc n) (suc f) c rc (sc.r_app g ap)
-chain-node n f c rc g ap a op y rest sp iha ihy ihl =
-  node-via n f c rc (sc.r_app g ap) (lw.chain_node (lw.cmp n) c (a ∷ op ∷ y ∷ rest)) (rv.chain_r (rv.reval f) rc (a ∷ op ∷ y ∷ rest))
-    (λ b. grind (sp)) (λ s. grind (sp)) (chain-sim n f c rc a op y rest iha ihy ihl)
-
 -- ---- Jumps and returns
 
 -- A jump, walked: its label's statement.
@@ -2540,12 +2441,6 @@ jump-sim c rc q il = λ b.
           ] refl)
   ] refl
 
-pub jump-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (h : Head) (q : Bool) → InLoop c rc
-    → ((b : lw.Build) → lw.cmp (suc n) c (sc.r_head h) b ≡ lw.jump_node q c b)
-    → ((s : rv.RState) → rv.reval (suc f) rc (sc.r_head h) s ≡ rv.jump_r (cond q rv.continued rv.broke) rc s)
-    → NodeSim (suc n) (suc f) c rc (sc.r_head h)
-jump-node n f c rc h q il ec er = node-via n f c rc (sc.r_head h) (lw.jump_node q c) (rv.jump_r (cond q rv.continued rv.broke) rc) ec er (jump-sim c rc q il)
-
 -- `return x`, as `return_node` lowers it: `x`'s code and the return of its value, which ends the run
 -- as `return_r`'s flow says.
 pub return-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (x : Res) (rest : List Res)
@@ -2581,13 +2476,6 @@ return-sim n f c rc x rest ih = λ b.
     let er : rv.return_r (rv.reval f) rc (x ∷ rest) s ≡ rv.then_r RX (λ v s1. (rv.returned v, s1)) = refl in
     grind (core, ec, er))
 
-pub return-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a x : Res) (rest : List Res)
-    → rspine (sc.r_app g a) ≡ (sc.r_head (HeadToken KwReturn), x ∷ rest)
-    → NodeSim n f c rc x → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-return-node n f c rc g a x rest sp ih =
-  node-via n f c rc (sc.r_app g a) (lw.return_node (lw.cmp n) c (x ∷ rest)) (rv.return_r (rv.reval f) rc (x ∷ rest))
-    (λ b. grind (sp)) (λ s. grind (sp)) (return-sim n f c rc x rest ih)
-
 -- A bare `return`: the run ends with `nothing`.
 pub return-bare-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx)
     → Simulates c rc (lw.return_node (lw.cmp n) c []) (rv.return_r (rv.reval f) rc [])
@@ -2596,11 +2484,6 @@ return-bare-sim n f c rc = λ b.
   ((item (lw.Build.temps b) st ∷ [], refl, λ lt. grind, λ lt. grind, λ lt tok. emit-ok st b lt tok, λ lt. tt), λ post lin m s is h agree room rm lab tg.
     let rw = ret-walks lin (lw.Build.items b) post (lw.Build.temps b) (l_literal nothing) nothing m (grind (is, append_assoc)) refl in
     (1, m, rw, agree.0))
-
-pub return-bare-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → NodeSim (suc n) (suc f) c rc (sc.r_head (HeadToken KwReturn))
-return-bare-node n f c rc =
-  node-via n f c rc (sc.r_head (HeadToken KwReturn)) (lw.return_node (lw.cmp n) c []) (rv.return_r (rv.reval f) rc [])
-    (λ b. refl) (λ s. refl) (return-bare-sim n f c rc)
 
 -- ---- Loops
 
@@ -2796,14 +2679,6 @@ while-sim n f c rc k body ihk ihb = λ b.
     let er : rv.while_r f (rv.reval f) rc k body s ≡ rv.while_r f (rv.reval f) rc k body s = refl in
     let r = while-run n f c rc k body b ihk ihb post lin (grind (is, ec)) h (grind (lab, ec)) f m s agree (grind (room, ec)) (grind (rm, ec)) tg in
     grind (r, ec, er))
-
-pub while-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a k body : Res)
-    → rspine (sc.r_app g a) ≡ (sc.r_head (HeadToken KwWhile), k ∷ body ∷ [])
-    → NodeSim n f c rc k → ((t e : ℕ) → NodeSim n f (loop_ctx c t e) (rv.in_loop_r rc) body)
-    → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-while-node n f c rc g a k body sp ihk ihb =
-  node-via n f c rc (sc.r_app g a) (lw.while_node (lw.cmp n) c (k ∷ body ∷ [])) (rv.while_r f (rv.reval f) rc k body)
-    (λ b. grind (sp)) (λ s. grind (sp)) (while-sim n f c rc k body ihk ihb)
 
 -- ---- `for` (#436)
 
@@ -3524,20 +3399,6 @@ ref-sim n f c rc x is ihx ihi = λ b.
     let er : rv.ref_r (rv.reval f) rc (x ∷ is) s ≡ REF RX.0 = RM.then-elim RX.0 RX.1 _ in
     grind (core, ec, er, c-em))
 
-pub ref-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a x : Res) (is : List Res)
-    → rspine (sc.r_app g a) ≡ (sc.r_head Ref, x ∷ is) → NodeSim n f c rc x
-    → Each (λ i. (t : LOperand) (tv : Value) (k mm : ℕ) → NodeSim n f (lw.at_index c t k mm) (rv.at_index_r rc tv k mm) i) is
-    → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-ref-node n f c rc g a x is sp ihx ihi =
-  node-via n f c rc (sc.r_app g a) (lw.ref_node (lw.cmp n) c (x ∷ is)) (rv.ref_r (rv.reval f) rc (x ∷ is))
-    (λ b. grind (sp)) (λ s. grind (sp)) (ref-sim n f c rc x is ihx ihi)
-
--- A bare `Ref` head: `Base.getindex` of nothing.
-pub ref-empty-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) → NodeSim (suc n) (suc f) c rc (sc.r_head Ref)
-ref-empty-node n f c rc =
-  node-via n f c rc (sc.r_head Ref) (vcall (lw.cmp n) c base (bytes "getindex") []) (λ s. rv.call_vals (bytes "getindex") (rv.values_r (rv.reval f) rc [] s))
-    (λ b. refl) (λ s. refl) (vcall-sim n f c rc base (bytes "getindex") [] tt tt)
-
 -- ---- The remaining leaves and sequences
 
 -- A local's read, as a node: its binding's slot holds what `reval`'s local does (`slot-node`), the
@@ -3634,15 +3495,6 @@ seq-list-sim n f c rc (x ∷ y ∷ zs) each =
     each.0 (seq-list-sim n f c rc (y ∷ zs) each.1) (reval-len f rc x) in
   λ b. let d = ts b in (d.0, λ post lin m s is h agree room rm lab tg.
     grind (d.1 post lin m s is h agree room rm lab tg, seq-then (rv.reval f) rc x y zs s))
-
--- A `Block` or `Toplevel` node: its statements in order (`seq-list-sim`).
-pub seq-head-node : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g a : Res) (h : Head) (args : List Res)
-    → rspine (sc.r_app g a) ≡ (sc.r_head h, args) → (h ≡ Block) ⊎ (h ≡ Toplevel) → Each (NodeSim n f c rc) args
-    → NodeSim (suc n) (suc f) c rc (sc.r_app g a)
-seq-head-node n f c rc g a h args sp hd each =
-  node-via n f c rc (sc.r_app g a) (lw.seq_node (lw.cmp n) c args) (rv.seq_r (rv.reval f) rc args)
-    (λ b. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ]) (λ s. elim hd [ | inl e ↦ grind (sp, e) | inr e ↦ grind (sp, e) ])
-    (seq-list-sim n f c rc args each)
 
 -- ---- Keyword calls (#436)
 
@@ -4126,15 +3978,13 @@ pub allstable-app : (lin : Linear) (i : ℕ) (m : Machine) (xs ys : List LOperan
     → AllStable lin xs vs i m → AllStable lin ys ws i m → AllStable lin (xs ++ ys) (vs ++ ws) i m
 allstable-app lin i m [] ys [] ws a b = b
 allstable-app lin i m (x ∷ xs) ys (v ∷ vs) ws a b = (a.0, allstable-app lin i m xs ys vs ws a.1 b)
-allstable-app lin i m [] ys (v ∷ vs) ws a b = absurd a
-allstable-app lin i m (x ∷ xs) ys [] ws a b = absurd a
+allstable-app lin i m ca3 ys ca5 ws a b = absurd a
 
 pub allstable-later : (lin : Linear) (ops : List LOperand) (vs : List Value) (i i' : ℕ) (m m1 : Machine)
     → AllStable lin ops vs i m → i ≤ i' → Keeps i m m1 → AllStable lin ops vs i' m1
 allstable-later lin [] [] i i' m m1 a le kp = tt
 allstable-later lin (x ∷ xs) (v ∷ vs) i i' m m1 a le kp = (stable-later lin x i i' m m1 v a.0 le kp, allstable-later lin xs vs i i' m m1 a.1 le kp)
-allstable-later lin [] (v ∷ vs) i i' m m1 a le kp = absurd a
-allstable-later lin (x ∷ xs) [] i i' m m1 a le kp = absurd a
+allstable-later lin ca1 ca2 i i' m m1 a le kp = absurd a
 
 -- `Core.kwcall(nt, f, args...)`, walked, its operands reading their values, the callee `fv`: the error
 -- for the callee's value (`kw_error`, #700), the machine unchanged.
