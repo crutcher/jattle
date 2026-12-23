@@ -1,9 +1,11 @@
 # RFC 09: The foreign surface: a ledger, Julia's `Char`, one Unicode crate, and a regex subset
 
 > **Verdict: adopt.** 2026-12-23 (evening), follow-up work on branch `rfc/09`, from `730fdc7` on
-> `origin/main` at `4b500b9`. By the end `origin/main` was at `926b9fc`, 66 commits on. None of them
-> touches a file the follow-up changed or a line it cites, and `rfc/09` merges with it cleanly. This
-> verdict replaces the review's "revise" of `7f00e9a` the same day, whose findings are kept below. Brief:
+> `origin/main` at `4b500b9`. By the end `origin/main` was at `926b9fc`, 66 commits on (#864's monad
+> layers, #634's alignment). None of them touches a file the follow-up changed or a line it cites, and
+> `git merge-tree` of `rfc/09` with it is clean. There is no rebase, because `rfc/base` is shared with
+> PRs #925 and #929. This verdict replaces the review's "revise" of `7f00e9a` the same day, whose
+> findings are kept below. Brief:
 > [../reviews/09-foreign-surface-and-text.md](../reviews/09-foreign-surface-and-text.md); experiments:
 > [../reviews/09/](../reviews/09/README.md).
 >
@@ -14,13 +16,15 @@
 > - **`Char` is proved, and the sentence for #744 is written.** Julia's `iterate(::String)` steps by
 >   `utf8::decode`'s width, and its `Char` is those bytes left-aligned (`reviews/09/char`, Text below).
 > - **`isprint` lives in `crates/util/unicode`.** The migration out of the lexer was done and measured:
->   3 lines of `syntax`, no proof edited beyond imports, two `.dev` cycles and one build (Decide by).
+>   3 lines of `syntax`, no proof edited beyond imports, two `.dev` cycles and one build (Decide by). The
+>   moved table agrees with rc1's `isprint` on all 1,114,112 code points.
 > - **The regex matcher is written as an AnTT spec** (234 lines, its matcher 91 lines of code). Its 32
 >   witnesses give rc1's answers by `refl`, and a JavaScript-style capture reset is refused (Regex).
 > - **Hashing follows RFC 08's rule**, which this RFC now cites instead of keeping type- and
 >   struct-keyed dicts out of conformance.
 > - **No temporary PCRE2 binding** (Open questions): nothing needs regex before #101, and the spec now
 >   exists for a Rattle matcher.
+> - **Julia's bugs:** no case met #45, #47, #370 or #537, and every expected value is rc1's.
 > - **Still forecasts:** the ledger (generated when #101 starts), the Rattle matcher, and the other
 >   tables' migrations, each expected to cost about what `isprint`'s did.
 >
@@ -86,9 +90,9 @@ array. Four decisions are close:
    which SPEC forbids. Only part of Julia's hashing is a function of its source. Integers, floats,
    `Char`, strings and tuples hash in Julia code, and symbols by MurmurHash3 of their name. Types hash by
    a type-name hash that mixes in the declaring module's build id, a random number fixed when the module
-   was made (**measured**). So does `objectid`, and therefore the default `hash`, of any struct instance.
-   For types declared in Julia code that number belongs to one system image; for a module made at run
-   time it is new in every process.
+   was made (**measured**). So does `objectid`, and therefore the default `hash`, of any immutable struct
+   instance; a mutable one hashes by its address. For types declared in Julia code that number belongs to
+   one system image; for a module made at run time it is new in every process.
 3. **Regex is on the display path.** Upstream Base's `alignment` for `Real`, `Complex` and `Rational`
    calls `match`. It is reached only from `text/plain` display of arrays and matrices: `display(v)`,
    `show(io, MIME"text/plain"(), v)`, `repr(MIME"text/plain"(), v)`. `println`, `print`, `show(io, v)`,
@@ -243,7 +247,17 @@ facilities must never be used for Julia semantics.
   - **off-platform**: not reached on the reference platform (Windows and macOS calls);
   - **unsupported**.
 
-  "Ported Julia" is a rule for Julia files (below), not a status: no foreign symbol takes it.
+  "Ported Julia" is a rule for Julia files (below), not a status: no foreign symbol takes it. Some
+  rows point elsewhere instead of restating:
+  - `jl_type_hash` and `jl_object_id` cite RFC 08's type-hash rule (below) and
+    `reviews/08/typehash_model.py`, as RFC 08 asks (`rfcs/08-fidelity-charter.md:635` on `rfc/08`).
+  - `__gmpz_set_str` points to #189: GMP reads a second sign and spaces after one, so
+    `parse(BigInt, "--5")` is 5 and `"- 5"` is −5, where `parse(Int, …)` refuses both. Verne's bigint
+    reads one sign and no spaces, on purpose (`crates/math/bigint/README.md:57-58`). `__mpfr_set_str`,
+    behind `parse(BigFloat, …)`, has no such flaw: on rc1 it refuses `"--5"`, `"+-5"` and `"- 5"`, as
+    `Float64` does (probed by the follow-up).
+  - Julia's other upstream bugs are in RFC 08's ledger (`reviews/08/julia-versions.md`, "Upstream bugs
+    the pin carries", on `rfc/08`), not copied here.
 - **One boundary:** lowering a `ccall` yields a foreign-call statement, and an unlisted symbol gives "not
   supported by verne yet: ccall NAME". Presubmit checks that every listed symbol has a test.
 - **Port observable algorithms verbatim:** `base/dict.jl`, `base/ryu/`, `base/special/`, Xoshiro256++ and
@@ -251,12 +265,18 @@ facilities must never be used for Julia semantics.
   strings, `objectid` for symbols (MurmurHash3 of the name) and strings, and tuples of these. Never use
   host Unicode or elementary float functions for Julia semantics. `sqrt` and `fma` are IEEE-exact and
   safe; `@fastmath` is unsupported.
-- **Hashes the source doesn't decide follow RFC 08's rule.** Types declared in Julia code and the default
-  `hash` of struct instances hash through a module's build id. RFC 08 classes them: see its "Type
-  hashes, the rule RFC 09 cites" (`rfcs/08-fidelity-charter.md:321-328` on branch `rfc/08` at
-  `f62aa09`, draft PR #929). In short, they are **Profile**, computed from the reference image's build
-  ids, and a type in a module made at run time is **Any**. This replaces the draft's "keep them out of
-  conformance", which treated them as **Refused**. This RFC doesn't restate the rule.
+- **Hashes the source doesn't decide follow RFC 08's rule.** Types declared in Julia code, and the
+  default `hash` of immutable struct instances, hash through a module's build id. A mutable instance
+  hashes by its `objectid`, an address, which RFC 08 classes as **Any**. RFC 08 classes the rest in its
+  "Type hashes, the rule RFC 09 cites" (`rfcs/08-fidelity-charter.md:321-328` on branch `rfc/08` at
+  `f62aa09`, draft PR #929). In short:
+  - **Profile** on 1.14, computed from the reference image's 80 module build ids, and 0 for the type
+    names that `jl_init_types` makes;
+  - **Any** for a type declared in a module made at run time;
+  - **Exact** from 1.15, where JuliaLang/julia#65077 seeds the hash from the module's own hash.
+
+  This replaces the draft's "keep them out of conformance", which treated them as **Refused**.
+  `reviews/08/typehash_model.py` is the recipe to transcribe.
 - **Behind an interface with a native binding:** everything OS-level (stdio, files, env, clock, entropy).
   **Out of scope:** processes, sockets, threads, libgit2, BLAS, dynamic loading.
 - **Keep `Dict` and `Set` out of conformance output** until the source-decided hashes are ported. Type-
@@ -277,7 +297,8 @@ facilities must never be used for Julia semantics.
 - `crates/util/unicode` owns every table: categories, width, print, simple case maps, normalization and
   grapheme properties. The lexer and `normalize` depend on it, and so does `base` from #744's `repr` on.
 - One generator under the pinned reference. Each table's header records the utf8proc (2.12.0) and Unicode
-  (18.0.0) versions, and presubmit fails on a mismatch.
+  (18.0.0) versions (done for `isprint`'s). *Forecast:* presubmit fails on a mismatch; no such check
+  exists yet.
 - Representation: runs over every code point from 0, as two arrays, the starts (rising) and a value for
   each, each array under Rattle's 10,000-element limit (`MAX_PROVED_ELEMENTS`). Categories fit in two
   arrays of 4,202. Lookup is binary search, proved once for any sorted table against the linear spec
@@ -286,7 +307,10 @@ facilities must never be used for Julia semantics.
   under a second of checking, so the fallback (the lookup's contract stated on the search, with
   sortedness only tested) isn't needed. It stays described under Alternatives.
 - An exhaustive oracle test per function: all 1,114,112 code points plus invalid characters, against
-  Julia. The generated table *is* spec, and only testing ties it to Unicode.
+  Julia. The generated table *is* spec, and only testing ties it to Unicode. Two exist, each a driver
+  that dumps the lookup and a Julia script that compares it with rc1: categories (`reviews/09/table/`)
+  and `isprint` (`reviews/09/migration/`). None of 1,114,112 differs in either, and a planted wrong
+  value is caught in each. Invalid characters wait for `Char`.
 
 ### Regex
 
@@ -482,12 +506,13 @@ Run by the review, 2026-12-23 (files in `docs/frontier/reviews/09/`, how to reru
   run can serve. That is inputs given up front (args, env, stdin, a fixed clock) and outputs collected at
   the end (today's `cli::session`). Reads that depend on earlier writes, a prompt for instance, become
   unsupported. The statuses survive, but fewer OS symbols can have this one.
-- **RFC 08, the fidelity charter:** a reference profile and four classes of observable; numerics are
+- **RFC 08, the fidelity charter:** a reference profile and five classes of observable (Exact,
+  Profile, Relation, Any, Refused; `rfcs/08-fidelity-charter.md:311-319` on `rfc/08`); numerics are
   Julia's source over specified intrinsics, which is why Rattle's elementary functions are forbidden here.
   The image-dependent hashes are settled there: RFC 08's "Type hashes, the rule RFC 09 cites"
   (`rfcs/08-fidelity-charter.md:321-328` on `rfc/08` at `f62aa09`) makes them **Profile**, from the
-  reference image's build ids, and **Any** for a type in a module made at run time. This RFC cites that
-  rule and drops its own "keep them out of conformance".
+  reference image's build ids, **Any** for a type in a module made at run time and **Exact** from 1.15.
+  This RFC cites that rule (Proposal) and drops its own "keep them out of conformance".
 - **The index** (`docs/frontier/README.md`) needs three changes, not made here. Its RFC 09 row (`:84`)
   and its order (`:106`, `:108`, `:109`) say "`Char` **now** (#744)", the Unicode crate before M9/M10
   and the ledger before M11/M12. These become: `Char` recorded in #744 and binding at M8, the Unicode
@@ -511,12 +536,13 @@ This RFC is complete when the category-table spike has run and settled the table
 subset's matcher is written as a spec and checked on PCRE2's rules.
 
 1. [x] **Run the category-table spike.** *Done, `06a1add`: it supports the representation (Experiment
-   step 4).* A scratch crate, `docs/frontier/reviews/09/table/`, holds one
-   generated run table of Julia's general categories (4,202 starts and 4,202 values, each array under
-   `MAX_PROVED_ELEMENTS`) and a lookup by binary search. Prove one generic lemma, that binary search over
-   any sorted table equals its linear spec (written above as `sorted t → bsearch p t ≡ in_ranges p t`),
-   and the instance fact `sorted t` by computation, at 1,000 runs and at 4,000. Time `antt check` and the
-   crate's build for each size.
+   step 4). The linear spec is `run_value` over runs, not `in_ranges` over ranges: a run table has a
+   value for every code point, so membership becomes the run's value.* A scratch crate,
+   `docs/frontier/reviews/09/table/`, holds one generated run table of Julia's general categories (4,202
+   starts and 4,202 values, each array under `MAX_PROVED_ELEMENTS`) and a lookup by binary search. Prove
+   one generic lemma, that binary search over any sorted table equals its linear spec (written above as
+   `sorted t → bsearch p t ≡ in_ranges p t`), and the instance fact `sorted t` by computation, at 1,000
+   runs and at 4,000. Time `antt check` and the crate's build for each size.
    - Starts from: nothing on the branch. Scoped in Experiment step 4.
    - Forecast: "about half a day on a quiet machine, with one or two build cycles" (Experiment step 4).
    - **Done when:** the crate builds proved, a planted unsorted entry and a planted off-by-one in the
@@ -550,9 +576,10 @@ subset's matcher is written as a spec and checked on PCRE2's rules.
      where.
 4. [x] **Measure one table migration: `isprint` out of the lexer.** *Done, `446144d`: 3 lines of `syntax`,
    no proof edited beyond imports, two `.dev` cycles and one build; tests and static checks pass (Decide
-   by). Build times weren't recorded: the machine was under heavy contention.* **[inferred]** Make
-   `crates/util/unicode` with `is_print` by item 1's binary search, proved against a linear `in_ranges`
-   the crate owns (a util crate can't depend on `lexer`). `syntax` takes `is_print` from it
+   by). Build times weren't recorded: the machine was under heavy contention. The spec the crate owns is
+   item 1's `run_value`, not an `in_ranges`. Its exhaustive check against rc1 came after.* **[inferred]**
+   Make `crates/util/unicode` with `is_print` by item 1's binary search, proved against a linear
+   `in_ranges` the crate owns (a util crate can't depend on `lexer`). `syntax` takes `is_print` from it
    (`syntax/src/messages.rt:75-82`, `syntax/specs/Validate.antt:144-145`), the generator stops writing
    the `PRINT` table into the lexer, and the lexer keeps its other tables. Run it only if item 1 supports
    the representation.
