@@ -8,6 +8,7 @@
 -- - what `lower` leaves `unreachable` throws `Unsupported` when it is reached.
 -- Not yet (they throw `Unsupported`, so the theorem's first fragment leaves them out): keyword calls,
 -- `for`, and destructuring.
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, bind_step, bind_view, each, cons_view, each_view
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
 from native.Bool use eqb
@@ -83,6 +84,25 @@ pub data Vals : Type 0 where
   got : List Value → Vals
   stopped : Flow → Vals
 
+-- A flow's value, if it is one: the view through which ``then_r` and `values_r` are the library's `bind_view` and `each_view`.
+abbrev pub flow_value : Flow → Option Value
+flow_value (value v) = some v
+flow_value other = none
+
+-- ---- reval as facts' `State` monad (#838's migration spike): `Flow` and `Vals` as `Step`s
+
+abbrev pub to_step : Flow × RState → Step Flow Value × RState
+to_step (value v, s) = (done v, s)
+to_step (other, s) = (stop other, s)
+
+abbrev pub of_step : Step Flow Value × RState → Flow × RState
+of_step (done v, s) = (value v, s)
+of_step (stop f, s) = (f, s)
+
+abbrev pub to_vals : Step Flow (List Value) × RState → Vals × RState
+to_vals (done vs, s) = (got vs, s)
+to_vals (stop f, s) = (stopped f, s)
+
 abbrev pub cons_vals : Value → Vals → Vals
 cons_vals v (got vs) = got (v ∷ vs)
 cons_vals v (stopped x) = stopped x
@@ -90,14 +110,10 @@ cons_vals v (stopped x) = stopped x
 -- An element's flow, then the rest's values (#463): the element's value before them, or the flow that
 -- stopped it. `values_r` and `indices_r` are each a fold of it.
 abbrev pub cons_r : Flow × RState → (RState → Vals × RState) → Vals × RState
-cons_r r rest = elim r.0 [
-  | value v ↦ (cons_vals v (rest r.1).0, (rest r.1).1)
-  | other ↦ (stopped other, r.1)
-]
+cons_r r rest = cons_view flow_value cons_vals (λ f. stopped f) r rest
 
 abbrev pub values_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Vals × RState
-values_r go c [] s = (got [], s)
-values_r go c (x ∷ xs) s = cons_r (go c x s) (values_r go c xs)
+values_r go c args s = each_view flow_value cons_vals (λ f. stopped f) (got []) (go c) args s
 
 -- Statements in order: the last one's value, `nothing` for none.
 abbrev pub seq_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
@@ -264,8 +280,7 @@ decide_r other on_true on_false s = (threw (type_error other), s)
 
 -- After a part: its value goes on to `k`; anything else ends the node.
 abbrev pub then_r : Flow × RState → (Value → RState → Flow × RState) → Flow × RState
-then_r (value v, s) k = k v s
-then_r (other, s) k = (other, s)
+then_r r k = bind_view flow_value r k
 
 -- `x && y`, and `x || y`.
 abbrev pub and_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
