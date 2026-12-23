@@ -43,6 +43,10 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A `pattern abbrev` names a pattern, a tuple's too, but a tuple's heads no `elim` case.** lower's run
+  `Step` is facts' `Step Ended Value × Process`, with `go_on w q = (done w, q)` and `stop x q` as pattern
+  abbrevs: clauses match `(go_on w q)`, but an `elim` over a `Step` matches its `.0` (`done w`, `halt x`)
+  and uses `.1`. A synonym that computes to a constructor (`two+ n = suc (suc n)`) heads cases freely (#864).
 - **A large fuel constant must be opaque to `grind`** (spill 055). A spec that recurs on a fuel
   given as a big numeral (`print_fuel = 2^60`) gets evaluated, clause by clause, by any `grind` that
   unfolds its caller. That runs out even under `grind only`. Make the constant `unfoldable`, with a
