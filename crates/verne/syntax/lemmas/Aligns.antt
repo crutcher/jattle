@@ -1,0 +1,88 @@
+-- The leaves follow the tokens, as an invariant (#634): `aligns_to tokens out k` says the nodes `out`
+-- align (specs/Align.antt) with the first `k` tokens, every run closed and every kind paid. Each leaf
+-- writer keeps it: an inner node or an empty leaf changes nothing, a token's leaf (`take`) reads one
+-- more token, and two glued tokens (`glue_two`) read two. At the end of the tokens it is the spec's
+-- `aligned`. A token's leaf must have bytes, so the tokens' lengths are positive here.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from Rattle.lexer.types use token-Kind as Kind, token-Token as Token
+from Rattle.syntax.types use tree-Node as Node, align-Align as Align
+from Rattle.syntax.specs.Stream use same
+from Rattle.syntax.specs.Align use align_go, step, begin, done, aligned
+
+-- Between runs, every kind paid, `k` tokens read.
+abbrev pub settled : ℕ → Align → Type 0
+settled k a = (a.next ≡ k) × (a.need ≡ 0) × (a.pending ≡ false)
+
+-- The nodes align with the first `k` tokens.
+abbrev pub aligns_to : List Token → List Node → ℕ → Type 0
+aligns_to tokens out k = (a : Align) × (align_go tokens out (some begin) ≡ some a) × settled k a
+
+-- ---- Walking the nodes
+
+-- Two parts in a row are walked one after the other.
+pub align_go-app : (tokens : List Token) (xs ys : List Node) (o : Option Align)
+    → align_go tokens (xs ++ ys) o ≡ align_go tokens ys (align_go tokens xs o)
+align_go-app tokens [] ys none = refl
+align_go-app tokens [] ys (some a) = refl
+align_go-app tokens (x ∷ xs) ys none = refl
+align_go-app tokens (x ∷ xs) ys (some a) = align_go-app tokens xs ys (step tokens x a)
+
+-- No nodes align with no tokens.
+pub aligns-start : (tokens : List Token) → aligns_to tokens [] 0
+aligns-start tokens = (begin, refl, (refl, refl, refl))
+
+-- One more node, whose step from a settled state settles again.
+pub aligns-snoc : (tokens : List Token) (out : List Node) (n : Node) (k k' : ℕ)
+    → aligns_to tokens out k
+    → ((a : Align) → settled k a → (a' : Align) × (step tokens n a ≡ some a') × settled k' a')
+    → aligns_to tokens (out ++ (n ∷ [])) k'
+aligns-snoc tokens out n k k' al st =
+  let r = st al.0 al.2 in
+  (r.0, grind (align_go-app tokens out (n ∷ []) (some begin), al.1, r.1), r.2)
+
+-- ---- Each kind of node, from a settled state
+
+pub same-refl : (k : Kind) → same k k ≡ true
+same-refl k = grind
+
+-- An inner node is skipped.
+pub step-inner : (tokens : List Token) (n : Node) (a : Align) (k : ℕ) → n.leaf ≡ false → settled k a
+    → (a' : Align) × (step tokens n a ≡ some a') × settled k a'
+step-inner tokens n a k nl st = (a, grind (nl), st)
+
+-- An empty leaf changes nothing that matters.
+pub step-empty : (tokens : List Token) (n : Node) (a : Align) (k : ℕ) → n.leaf ≡ true → n.span ≡ 0 → settled k a
+    → (a' : Align) × (step tokens n a ≡ some a') × settled k a'
+step-empty tokens n a k lf sp st =
+  (record a { pending = a.pending && not (same n.orig a.kind) }, grind (lf, sp, st.1), (st.0, st.1, grind (st.2)))
+
+-- A token's leaf: its bytes, of its kind. It reads the token.
+pub step-token : (tokens : List Token) (n : Node) (a : Align) (k : ℕ) (t : Token) → n.leaf ≡ true
+    → get_elem? tokens k ≡ some t → 0 < t.length → n.span ≡ t.length → same n.orig t.kind ≡ true → settled k a
+    → (a' : Align) × (step tokens n a ≡ some a') × settled (suc k) a'
+step-token tokens n a k t lf tk pos sp sm st =
+  elim (get_elem? tokens (suc k)) as (λ o. get_elem? tokens (suc k) ≡ o
+      → (a' : Align) × (step tokens n a ≡ some a') × settled (suc k) a') [
+    | none ↦ λ e. (record { next = suc k; need = 0; kind = t.kind; seen = true; pending = false }, grind (lf, tk, pos, sp, sm, st.0, st.1, st.2, e), (refl, refl, refl))
+    | some u ↦ λ e. (record { next = suc k; need = 0; kind = t.kind; seen = true; pending = false }, grind (lf, tk, pos, sp, sm, st.0, st.1, st.2, e), (refl, refl, refl))
+  ] refl
+
+-- Two tokens glued into one leaf of the second's kind. It reads both.
+pub step-glued : (tokens : List Token) (n : Node) (a : Align) (k : ℕ) (t u : Token) → n.leaf ≡ true
+    → get_elem? tokens k ≡ some t → get_elem? tokens (suc k) ≡ some u → 0 < t.length → 0 < u.length
+    → n.span ≡ t.length + u.length → same n.orig u.kind ≡ true → settled k a
+    → (a' : Align) × (step tokens n a ≡ some a') × settled (suc (suc k)) a'
+step-glued tokens n a k t u lf tk uk tp up sp sm st =
+  (record { next = suc (suc k); need = 0; kind = u.kind; seen = true; pending = false }, grind (lf, tk, uk, tp, up, sp, sm, st.0, st.1, st.2), (refl, refl, refl))
+
+-- ---- At the end
+
+-- Aligned with every token, the nodes are the spec's `aligned`.
+pub aligns-aligned : (tokens : List Token) (out : List Node) → aligns_to tokens out (length tokens) → aligned out tokens ≡ true
+aligns-aligned tokens out al = grind (al.1, al.2.0, al.2.1, al.2.2)
