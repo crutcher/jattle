@@ -62,6 +62,7 @@ evidence in [README.md](README.md). This page is what is needed to check it, pus
 | ADR 0001 cases for #537 and #189 | in #963 | #963, not this branch |
 | Swap the spike's last site with its planted bug `site-F-fused`, and rerun the plants and the 10^6 inputs | one or two build cycles | the reference changing |
 | RFC 11's ask: version data for published pages, and a fidelity gate (each form the parser accepts is modelled, refused or listed as a fault) | none made | whoever takes RFC 08 next |
+| RFC 07's note (hub log, 07 → 08), not read into the RFC yet: every `show` of an old type prints world numbers, so #773's Relation row covers `println(p)` too, and it holds only if Verne's counter moves by Julia's amounts; `gensym` numbers in `macroexpand`'s output are Relation | an edit to the text | whoever takes RFC 08 next |
 
 ## Decisions
 
