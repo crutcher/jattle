@@ -24,6 +24,7 @@ Where a page needs an idiom or a pitfall, it links to it rather than repeating i
 | The goal needs a fact about a recursive spec function, for all inputs | [Induction goes in lemmas](induction-goes-in-lemmas.md) |
 | Several goals with the same shape (one per clause, per branch, per function) | [Generate similar answers](generate-similar-answers.md) |
 | A proof, or a whole trial, passes on the first try | [Distrust a pass](distrust-a-pass.md) |
+| A new form looks like an existing one (a head, a builtin, a `-any` lemma) | [Copy a sibling, then audit it](copy-a-sibling.md) |
 | The claim is right, but proving it would take far longer than it is worth now | [Check before proving](check-before-proving.md) |
 
 ## The loop these strategies serve

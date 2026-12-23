@@ -43,6 +43,15 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A large fuel constant must be opaque to `grind`** (spill 055). A spec that recurs on a fuel
+  given as a big numeral (`print_fuel = 2^60`) gets evaluated, clause by clause, by any `grind` that
+  unfolds its caller. That runs out even under `grind only`. Make the constant `unfoldable`, with a
+  `…-is` lemma (`print_fuel-is : print_fuel ≡ 1152921504606846976`, proved with
+  `unfolding print_fuel`) that links it to the code's literal. Keep the function that uses it
+  transparent, since downstream proofs compute with it, and compose equalities through the fuel by
+  hand (`ap`, `∙`). Making the function opaque instead broke lowering's proofs (#822).
+  [strategies/choose-what-unfolds.md](../strategies/choose-what-unfolds.md) has the reasoning.
+
 - **`extend_from_slice` gives `Appends`, not `++`.** In a hand proof, turn it into an equation with
   `equal_appends` (`Rattle.core.specs.Lemmas.Traits.Clone`) in a typed `let`: `let e : new ≡ old ++
   bytes "x" = equal_appends known.extend_from_slice.ensures.value in`. An array literal
