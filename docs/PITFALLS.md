@@ -190,6 +190,9 @@ belongs to.
 
 ## Workflow
 
+- **Only a full presubmit run clears its stamp** (`build/presubmit.ok`, which `ship.sh` and the pre-push
+  hook read). Before #794's fix a `--static` run deleted it too, so a lint after a snapshot pass made
+  `ship.sh` refuse the commit that had passed; the snapshot worktree keeps its own copy.
 - **Squashing with `git reset --soft` stages only what was committed before.** Edits made after the
   last work-in-progress commit stay unstaged, so a plain `git commit` after the reset leaves them out.
   The presubmit's guard reports it ("there are changes that aren't committed"), and the presubmit

@@ -58,9 +58,11 @@ smoke=no
 if [ "${1:-}" = --smoke ]; then
   smoke=yes
   base=${2:-origin/main}
-else
-  rm -f "$stamp"
 fi
+# A full run clears the last pass's stamp first, so that a failed run leaves none. A static or smoke
+# check passes nothing, and leaves it be: a static check before committing deleted the stamp that
+# presubmit_snapshot.sh had copied back, and ship.sh then refused the commit that had passed (#794).
+[ $static = no ] && [ $smoke = no ] && rm -f "$stamp"
 
 step() { echo; echo "== $1"; }
 fail() { echo "error: $1" >&2; exit 1; }
