@@ -8,12 +8,13 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from Rattle.ast.specs use Expr, Lit, spine
+from Rattle.ast.specs use bool as lit_bool
 from Rattle.ast.specs use Span
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
-from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype
+from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct
 from Rattle.syntax.specs.Classes use same_head
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
@@ -79,6 +80,9 @@ pub data Core : Type 0 where
   -- `abstract type t end` and `abstract type t <: s end` (#740): the type's name, and its supertype's
   -- (none: `Any`).
   type_decl : List ℕ → Option (List ℕ) → Core
+  -- `struct t <: s … end` (#740): the type's name, its supertype's (none: `Any`), whether it is mutable,
+  -- and its fields' names and types (none: `Any`).
+  struct_decl : List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -419,6 +423,7 @@ abbrev pub has_def : Core → Bool
 has_def (method f at ps b) = true
 has_def (fn_decl f) = true
 has_def (type_decl t s) = true
+has_def (struct_decl t s m ns ts) = true
 has_def (app f a) = has_def f || has_def a
 has_def (assign x sp v) = has_def v
 has_def (seq a b) = has_def a || has_def b
@@ -427,17 +432,6 @@ has_def (let_in k x v b) = has_def v || has_def b
 has_def (loop_for l it b) = has_def it || has_def b
 has_def (destructure p sp v) = has_def p || has_def v
 has_def other = false
-
--- `abstract type t <: s end`'s declared part (#740): a `<:` head over two names.
-abbrev pub subtype_of : Expr → List Expr → Core
-subtype_of (e_head g sp) (e_sym t _ ∷ e_sym s _ ∷ []) = cond (same_head g (HeadToken Subtype)) (type_decl t (some s)) bad
-subtype_of h args = bad
-
--- `abstract type t end`; `abstract type t <: s end` (#740). A parametric type isn't supported yet.
-abbrev pub abstract_of : List Expr → Core
-abstract_of (e_sym t _ ∷ []) = type_decl t none
-abstract_of (x ∷ []) = let (h, args) = spine x in subtype_of h args
-abstract_of args = bad
 
 -- `function f end`; `function f(x) … end`.
 abbrev pub function_of : (Expr → Core) → ℕ → List Expr → Core
@@ -492,6 +486,57 @@ abbrev pub has_dup : List (List ℕ) → Bool
 has_dup [] = false
 has_dup (x ∷ xs) = mem x xs || has_dup xs
 
+-- A type definition's declared part (#740), by its spine: `t`, or `t <: s` of two names, as the type's
+-- name and its supertype's. A parametric type isn't supported yet.
+abbrev pub sig_shape : Expr → List Expr → Option (List ℕ × Option (List ℕ))
+sig_shape (e_sym t _) [] = some (t, none)
+sig_shape (e_head g sp) (e_sym t _ ∷ e_sym s _ ∷ []) = cond (same_head g (HeadToken Subtype)) (some (t, some s)) none
+sig_shape other args = none
+
+abbrev pub type_sig : Expr → Option (List ℕ × Option (List ℕ))
+type_sig e = let (h, args) = spine e in sig_shape h args
+
+-- `abstract type t end`; `abstract type t <: s end` (#740).
+abbrev pub abstract_of : List Expr → Core
+abstract_of (x ∷ []) = elim (type_sig x) [ | some p ↦ type_decl p.0 p.1 | none ↦ bad ]
+abstract_of args = bad
+
+-- A struct's field (#740), by its spine: `a`, or `a::T` with `T` a parameter's type (`ptype_of`).
+abbrev pub field_shape : Expr → List Expr → Option (List ℕ × Option PType)
+field_shape (e_sym x _) [] = some (x, none)
+field_shape (e_head h sp) (e_sym x _ ∷ t ∷ []) =
+  cond (same_head h (HeadToken ColonColon)) (elim (ptype_of t) [ | some p ↦ some (x, some p) | none ↦ none ]) none
+field_shape other args = none
+
+abbrev pub field_of : Expr → Option (List ℕ × Option PType)
+field_of e = let (h, args) = spine e in field_shape h args
+
+-- The fields' names and types, after `ns` and `ts`, if every item is a field.
+abbrev pub fields_of : List (List ℕ) → List (Option PType) → List Expr → Option (List (List ℕ) × List (Option PType))
+fields_of ns ts [] = some (ns, ts)
+fields_of ns ts (e ∷ es) = elim (field_of e) [
+  | some f ↦ fields_of (ns ++ (f.0 ∷ [])) (ts ++ (f.1 ∷ [])) es
+  | none ↦ none
+]
+
+-- A struct's body, by its spine: a block of fields. Inner constructors aren't supported yet.
+abbrev pub struct_body : Expr → List Expr → Option (List (List ℕ) × List (Option PType))
+struct_body (e_head h sp) items = cond (same_head h Block) (fields_of [] [] items) none
+struct_body other items = none
+
+-- A struct from its parts: a field named twice is Julia's syntax error, not supported yet.
+abbrev pub struct_parts : Bool → Option (List ℕ × Option (List ℕ)) → Option (List (List ℕ) × List (Option PType)) → Core
+struct_parts m (some p) (some f) = cond (has_dup f.0) bad (struct_decl p.0 p.1 m f.0 f.1)
+struct_parts m p f = bad
+
+abbrev pub struct_fields : Expr → Option (List (List ℕ) × List (Option PType))
+struct_fields body = let (h, items) = spine body in struct_body h items
+
+-- `struct t <: s … end` and `mutable struct …` (#740): the mutable flag, the declared part, the body.
+abbrev pub struct_of : List Expr → Core
+struct_of (e_lit (lit_bool m) _ ∷ sig ∷ body ∷ []) = struct_parts m (type_sig sig) (struct_fields body)
+struct_of args = bad
+
 -- `x = v`, a declaration, a loop, a `let`, a definition, implicit multiplication (`2c`, Julia's `*(2, c)`, #395), or any
 -- other head over its arguments.
 abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
@@ -506,7 +551,8 @@ by_head d h sp args =
                 (cond (same_head h Call && has_dup (names_of args)) (app kw_repeat (generic d h args))
                   (cond (same_head h (HeadToken Amp)) invalid
                     (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args)
-                      (cond (same_head h (HeadToken KwAbstract)) (abstract_of args) (generic d h args)))))))))))
+                      (cond (same_head h (HeadToken KwAbstract)) (abstract_of args)
+                        (cond (same_head h (HeadToken KwStruct)) (struct_of args) (generic d h args))))))))))))
 
 -- A node from its spine: a literal, a name, a head over its arguments, a keyword argument (its name
 -- quoted), or `x op= v`.

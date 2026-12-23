@@ -20,7 +20,7 @@ use types::type_of::{type_value, typeof_value};
 use types::builtins::{ANYTYPE, COUNT, UNION};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
-use types::{intern, well_formed, Node};
+use types::{intern, well_formed, Decl, Node};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
 ghost { use Rattle.eval.specs.Eval as e };
@@ -773,17 +773,17 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
     }
 }
 
-/// A new abstract type `t` under `sup` (`spec.new_type`, #740).
-fn new_type(t: &[u8], sup: u32, m: &mut Machine) -> Stepped
-    ensures { result ≡ (spec.new_type t.now sup m.old).0 }
-    ensures { m.new ≡ (spec.new_type t.now sup m.old).1 }
+/// A new type `t` declared by `dc` (`spec.new_type`, #740).
+fn new_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.new_type t.now dc m.old).0 }
+    ensures { m.new ≡ (spec.new_type t.now dc m.old).1 }
 {
     let dn = m.process.defs.decls.len();
     if dn >= 4294967296 {
         return Stepped::Fail(Exception::Unsupported);
     }
     let k = intern(&mut m.process.defs.store, Node::Nominal(dn as u32));
-    m.process.defs.decls.push(define::abstract_decl(t, sup));
+    m.process.defs.decls.push(dc);
     if k >= 4294967296 {
         return Stepped::Fail(Exception::Unsupported);
     }
@@ -791,19 +791,39 @@ fn new_type(t: &[u8], sup: u32, m: &mut Machine) -> Stepped
     Stepped::Done(Control::Next)
 }
 
+/// A type declared by `dc` (`spec.declared_type`, #740).
+fn declared_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.declared_type t.now dc m.old).0 }
+    ensures { m.new ≡ (spec.declared_type t.now dc m.old).1 }
+{
+    let k = find(&m.process.globals, t);
+    if define::bound_to(&m.process.defs.store, &m.process.defs.decls, &dc, &k) {
+        return Stepped::Done(Control::Next);
+    }
+    if define::type_bindable(&k) { new_type(t, dc, m) } else { Stepped::Fail(Exception::Unsupported) }
+}
+
 /// `declare_type t s`'s work on the value of `s` (`spec.declare_type_v`, #740).
 fn declare_type_v(t: &[u8], v: &Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_type_v t.now v.now m.old).0 }
     ensures { m.new ≡ (spec.declare_type_v t.now v.now m.old).1 }
 {
-    let k = find(&m.process.globals, t);
     match define::super_of(&m.process.defs.store, &m.process.defs.decls, v) {
-        Some(sup) => {
-            if define::same_type(&m.process.defs.store, &m.process.defs.decls, t, sup, &k) {
-                return Stepped::Done(Control::Next);
-            }
-            if define::type_bindable(&k) { new_type(t, sup, m) } else { Stepped::Fail(Exception::Unsupported) }
-        }
+        Some(sup) => declared_type(t, define::abstract_decl(t, sup), m),
+        None => Stepped::Fail(define::bad_super(t)),
+    }
+}
+
+/// `declare_struct`'s work on the values of its operands (`spec.declare_struct_v`, #740).
+fn declare_struct_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value], m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.declare_struct_v t.now mu fs.now v.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.declare_struct_v t.now mu fs.now v.now vs.now m.old).1 }
+{
+    match define::super_of(&m.process.defs.store, &m.process.defs.decls, v) {
+        Some(sup) => match define::type_handles(vs) {
+            Some(hs) => declared_type(t, define::struct_decl(t, sup, mu, ir::copy_names(fs), hs), m),
+            None => Stepped::Fail(Exception::Unsupported),
+        },
         None => Stepped::Fail(define::bad_super(t)),
     }
 }
@@ -855,6 +875,13 @@ pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bod
         Stmt::DefineMethod(f, ts, b) => define_stmt(ci, f, ts, *b, isva_at(bodies, *b), m),
         Stmt::DeclareType(t, x) => match read(ci, x, m) {
             Outcome::Ok(v) => declare_type_v(t, &v, m),
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
+        Stmt::DeclareStruct(t, x, mu, fs, ts) => match read(ci, x, m) {
+            Outcome::Ok(v) => match reads(ci, ts, m) {
+                Values::Done(vs) => declare_struct_v(t, *mu, fs, &v, &vs, m),
+                Values::Fail(e) => Stepped::Fail(e),
+            },
             Outcome::Thrown(e) => Stepped::Fail(e),
         },
         Stmt::LatestWorld => {
