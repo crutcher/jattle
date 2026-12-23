@@ -37,6 +37,7 @@ statement does.
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
 | `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
+| `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, and the frame rule `keeps-zoom` (#838). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -153,6 +154,16 @@ Before a lemma lands here, its first user has to use it.
   and `smap` are `unfoldable` (GHC's NOINLINE).
 - **Friction:** a class's carrier is given explicitly; instances are opaque, so proofs about one unfold
   it where it is declared; implicits are bound by name in clauses (`{W = W}`).
+
+### `Lens`
+
+- **What it is:** a `Lens S A` names a part `A` of a state `S`: `get` and `set`, with get-set, set-get
+  and set-set. `compose` gives a part of a part, `over` the part changed by a function.
+- **The frame rule:** `zoom l m` runs an action on the part alone, and `keeps-zoom` says it keeps any
+  measure of the state that setting the part doesn't change. `lower`'s reval runs builtins and global
+  stores as zooms through its process (`process_lens`), so their "the locals keep their length" lemmas
+  are one line each.
+- **Making one:** a lens that a spec computes through is an `abbrev`.
 
 ### `Bytes` and `BytesLaws`
 - `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`
