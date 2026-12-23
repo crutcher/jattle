@@ -2,8 +2,8 @@
 
 Every crate of Verne, sorted into the groups decided in
 [#770](https://github.com/crutcher/verne/issues/770), and moving into a directory per group (#778):
-`rattle/` has moved; the crates of the other groups are still directly under `crates/`, listed below
-under their group until they move. Each crate's own README says what it offers
+`rattle/` and `math/` have moved; the crates of the other groups are still directly under `crates/`,
+listed below under their group until they move. Each crate's own README says what it offers
 and how it is checked. Every container level of `crates/` has a README that links each crate inside
 it; `tools/python/crate_docs.py` checks that.
 
@@ -25,11 +25,7 @@ Its README lists them.
 
 ## math
 
-| Crate | What it is |
-|---|---|
-| [nat](nat) | Natural numbers of any size, modelled as ℕ. Its text in a base follows Julia's `parse` and `string`, which are to move to util (#770). |
-| [bigint](bigint) | Integers of any size, modelled as ℤ. Its divisions carry Julia's names (`div`, `fld`, `cld`), and its text Julia's `parse(BigInt, …)` rules, both to move out (#770). |
-| [bigfloat](bigfloat) | MPFR's arbitrary-precision floats. Its `src/text.rt`, Julia's `tryparse(BigFloat, …)`, is to move to util (#770). |
+[math/](math/): exact arithmetic, naturals, integers and floats of any size. Its README lists them.
 
 ## util
 

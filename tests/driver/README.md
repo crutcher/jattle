@@ -1,8 +1,8 @@
 # driver_unproved: what the test drivers share
 
 The IO and number text that the differential test's drivers share:
-[`nat_driver_unproved`](../../crates/nat/driver), [`bigint_driver_unproved`](../../crates/bigint/driver)
-and [`bigfloat_driver_unproved`](../../crates/bigfloat/driver). It reads all of standard input, writes
+[`nat_driver_unproved`](../../crates/math/nat/driver), [`bigint_driver_unproved`](../../crates/math/bigint/driver)
+and [`bigfloat_driver_unproved`](../../crates/math/bigfloat/driver). It reads all of standard input, writes
 standard output, splits lines into words, and reads and writes numbers in hex as limbs of 64 bits,
 the lowest first. It is unproved because drivers only read and write, and its hex code is unchecked
 except through the drivers. #140 would put the drivers' IO in one proved place (and have the lexer's

@@ -5,6 +5,8 @@
 
 import pathlib
 import unittest
+
+from crate_dirs import crate_path
 from unittest import mock
 
 import crate_docs
@@ -12,10 +14,11 @@ import crate_docs
 
 class KindTest(unittest.TestCase):
     def test_kinds(self):
-        self.assertEqual(crate_docs.kind_of(pathlib.Path("crates/nat"), "nat"), "library")
-        self.assertEqual(crate_docs.kind_of(pathlib.Path("crates/nat/laws"), "laws"), "test package")
+        nat = pathlib.Path(crate_path("nat"))
+        self.assertEqual(crate_docs.kind_of(nat, "nat"), "library")
+        self.assertEqual(crate_docs.kind_of(nat / "laws", "laws"), "test package")
         self.assertEqual(crate_docs.kind_of(pathlib.Path("tests/conformance/parser/check"), "parser_conformance"), "test package")
-        self.assertEqual(crate_docs.kind_of(pathlib.Path("crates/nat/driver"), "nat_driver_unproved"), "binary")
+        self.assertEqual(crate_docs.kind_of(nat / "driver", "nat_driver_unproved"), "binary")
 
 
 class ProblemsTest(unittest.TestCase):

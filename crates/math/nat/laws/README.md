@@ -1,10 +1,10 @@
 # laws: the laws of nat's `Nat`, as property tests
 
-This package states the laws of [`nat`](../README.md)'s operations as [`check`](../../rattle/check/README.md)
-properties, written with [`expect`](../../rattle/expect/README.md)'s `note!` and `verify_that!`. It is a
+This package states the laws of [`nat`](../README.md)'s operations as [`check`](../../../rattle/check/README.md)
+properties, written with [`expect`](../../../rattle/expect/README.md)'s `note!` and `verify_that!`. It is a
 crate of tests only, apart from `nat`, so that `nat` itself stays `#![total]` (the crate's own
 comment). Its numbers come from [`nat_testing`](../testing/src/lib.rt), which is built on `nat`, so
-as a test dependency of `nat` it would be a build cycle ([PITFALLS](../../../docs/PITFALLS.md)).
+as a test dependency of `nat` it would be a build cycle ([PITFALLS](../../../../docs/PITFALLS.md)).
 `nat` has no tests of its own beside these.
 
 ## What it checks
@@ -31,7 +31,7 @@ of at most 7 choices.
 ## Running it
 
 ```
-bazel test //crates/nat/laws:laws_test
+bazel test //crates/math/nat/laws:laws_test
 ```
 
 `laws` runs every property with `check_all!` at 500 cases, seed 1, so a run is reproducible. A
@@ -42,7 +42,7 @@ failed with both sides.
 ## How it is checked
 
 - **Tests only.** The properties are `#[cfg(test)]` code; the crate has no specs of its own.
-- **Mutation testing:** `tools/python/mutants.py nat` runs every test under `crates/nat`, these laws
+- **Mutation testing:** `tools/python/mutants.py nat` runs every test under `crates/math/nat`, these laws
   included, against each mutant of `nat`.
 - **Julia:** `tools/python/difftest.py nat` compares the same operations with Julia's `BigInt`, on the same
   distribution of numbers.

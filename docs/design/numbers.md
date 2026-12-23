@@ -19,7 +19,7 @@ The epic is #99. This page lists every expected user of big numbers before the c
 
 Each user sees only the outermost layer it needs. The shared parts underneath are internal.
 
-1. **`Nat`** (`crates/nat`, #94): naturals as trimmed `u64` limbs, with the model `ℕ`. It is the magnitude of all the others. Its surface is the union of the needs above, on magnitudes:
+1. **`Nat`** (`crates/math/nat`, #94): naturals as trimmed `u64` limbs, with the model `ℕ`. It is the magnitude of all the others. Its surface is the union of the needs above, on magnitudes:
    - **Arithmetic:** `add`, `sub`, `mul`, `mul_small_add`, `divrem`, `divrem_small`, `pow`, `isqrt` and `gcd`.
    - **Bits:** `bit_length`, `shl`, `shr`, `test_bit`, `set_bit`, `popcount`, `trailing_zeros`, `low_bits` (mod `2^k`), and `and`, `or`, `xor` and `and_not`.
      - Counts of bits (`bit_length`, `trailing_zeros`, `popcount`) are `u128`. A `Vec` has no proved bound on its length, so 64 bits for each limb can overflow a `u64`. Shift amounts and bit indices are `u64`.
@@ -39,8 +39,8 @@ Each user sees only the outermost layer it needs. The shared parts underneath ar
    - **Carry chains.** One proved pattern serves `add`, `sub`, `mul_small_add` and the shifts. Each walks limbs with a word of carry, and they share one set of lemmas on `value_below` (the limb lemmas in `proofs/Limbs.antt`, which would move into a limb library only once a second crate works on limbs (#118).
    - **`divrem_small`.** Text in a base and decimal conversion both use it.
    - **`round_to`.** It serves `BigFloat`, conversion to `Float64` and `Float32`, the values of float literals, and `validate_tokens`.
-3. **`BigInt`** (`crates/bigint`, #96): a sign and a `Nat`, with the model `ℤ` of Rattle's own integer contracts (`RattleIntegers`), so its contracts compose with `i64`'s. It is built on `Nat`'s contracts, not on limbs, so it needs facts about `ℤ` (in `std.Int` and `RattleIntegers`), not a limb library (#118). Its first layer is arithmetic and comparison, proved by the default tactic case by case on the signs. The three division roundings come from `Nat.divrem` and an adjustment. Two's complement bit operations come from the magnitude operations, through the identity `-x = !(x - 1)`.
-4. **`BigFloat`** (`crates/bigfloat`, #97): a sign, a `Nat` mantissa, an exponent, a precision and the special values. Every operation is the exact result passed through `round_to`.
+3. **`BigInt`** (`crates/math/bigint`, #96): a sign and a `Nat`, with the model `ℤ` of Rattle's own integer contracts (`RattleIntegers`), so its contracts compose with `i64`'s. It is built on `Nat`'s contracts, not on limbs, so it needs facts about `ℤ` (in `std.Int` and `RattleIntegers`), not a limb library (#118). Its first layer is arithmetic and comparison, proved by the default tactic case by case on the signs. The three division roundings come from `Nat.divrem` and an adjustment. Two's complement bit operations come from the magnitude operations, through the identity `-x = !(x - 1)`.
+4. **`BigFloat`** (`crates/math/bigfloat`, #97): a sign, a `Nat` mantissa, an exponent, a precision and the special values. Every operation is the exact result passed through `round_to`.
 
 ## Tooling, from the start
 

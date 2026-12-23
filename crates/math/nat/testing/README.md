@@ -1,14 +1,14 @@
 # nat_testing: generators of Nats for tests
 
-Generators of [`Nat`](..)s and the shifts their operations take, as [`check`](../../rattle/check)`::Gen`s,
-for the laws of `nat` and of the crates built on it ([`crates/nat/laws`](../laws),
-[`crates/bigint/laws`](../../bigint/laws)). [`tools/python/difftest.py`](../../../tools/python/difftest.py) draws
+Generators of [`Nat`](..)s and the shifts their operations take, as [`check`](../../../rattle/check)`::Gen`s,
+for the laws of `nat` and of the crates built on it ([`crates/math/nat/laws`](../laws),
+[`crates/math/bigint/laws`](../../bigint/laws)). [`tools/python/difftest.py`](../../../../tools/python/difftest.py) draws
 the same distributions (`gen_nat`, `gen_shift`) from its own stream, so a law and the comparison with
 Julia test the same kinds of numbers.
 
 **Use it when** a law or test needs `Nat`s, or bit indices and shifts, biased to the edges of limbs.
 
-**Not for** signed integers on their own: `crates/bigint/laws` draws a sign, then a magnitude from
+**Not for** signed integers on their own: `crates/math/bigint/laws` draws a sign, then a magnitude from
 `nats()`.
 
 ## What it offers
