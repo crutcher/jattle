@@ -18,8 +18,8 @@ conversation that produced the drafts.
 | 10 Performance runway | [10-performance-runway.md](10-performance-runway.md) | stage 0 now | reviewed: **revise** (`review/rfc-10`, `3c1027f`) |
 | 11 Proofs about programs | [11-proofs-about-programs.md](11-proofs-about-programs.md) | after 04 | reviewed: **revise** (`review/rfc-11`, `d5d11d1`) |
 
-What each finished review leaves for the maintainer, and the work it didn't run, is collected in
-[NEXT-STEPS.md](NEXT-STEPS.md).
+What each review leaves open, and the work that would complete its RFC, is in the RFC's own **Follow-up
+work** section.
 
 ## The layout every RFC follows
 
