@@ -36,7 +36,7 @@ function run(t)
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError :
         e isa UndefVarError ? :UndefVarError : e isa TypeError ? :TypeError :
         e isa StackOverflowError ? :StackOverflowError : e isa InexactError ? :InexactError :
-        e isa BoundsError ? :BoundsError :
+        e isa BoundsError ? :BoundsError : e isa FieldError ? :FieldError :
         e isa ArgumentError ? :Unsupported : e isa ErrorException ? :ErrorException : rethrow()
     end
     printed = take!(io)
