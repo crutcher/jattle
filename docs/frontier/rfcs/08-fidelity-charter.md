@@ -42,7 +42,7 @@
 >   them. #917's fix is exactly the fusion map's final site fused (0 mismatches of 10^6), so under a patched
 >   reference the spike's planted bug `site-F-fused` becomes the spec. Even with that fix, `x^n` is the
 >   nearest `Float64` only for results from 2^-969 up, and not at `n` = 3 or -2 (Evidence). A literal `x^-1`
->   differs from `x^n` at `n = -1` on 247 of 10^6 inputs.
+>   differs from `x^n` at `n = -1` on about 250 of 10^6 random inputs, by at most 1 ulp.
 > - **Before adopting:** §1's profile names `-O1` as the reduction oracle, plus a check that the system
 >   image compiles no float `+`/`*` reduction. §2 replaces `muladd ≡ fma` with recorded per-site fusion.
 >   The classes gain **Any** (Julia's set is wide, Verne picks one, nothing is compared), so
@@ -221,10 +221,12 @@ in SPEC says which of these Verne claims. Three decisions are about to be taken 
   for exponents -2 to 3 is plain products or `inv`; any other literal on a float calls `x^p` (`:478`).
   *Source and lowering rechecked.*
 - **At -1 the two paths differ** (*catch-up*, `reviews/08/pow-inv.md`). The literal `x^-1` is `inv(x)`; `x^n` with
-  `n = -1` goes through `pow_body`, and gives another last bit on 247 of 10^6 random bit patterns, all with
-  `1/x` normal and below about 2^-1007. `x^n` is the wrong one each time. 1.10.11 to the nightly agree on the
-  counts, and #917's fix leaves them. The exponents -2, 0, 1, 2 and 3 agree on every input on 1.14 (up to 1.13.5, 2
-  differs too, on 123). So #793 needs both paths, and the difference is copied. It is a candidate for #245, not filed.
+  `n = -1` goes through `pow_body`, and gives another last bit on 247 of 10^6 random bit patterns. The Julia
+  patches work counts 5,039 of 19,960,568, the same rate. All have `1/x` normal and below about 2^-1006, none
+  differs by more than 1 ulp, and `x^n` is the wrong one each time. 1.10.11 to the nightly agree on the counts,
+  and #917's fix leaves them. The exponents -2, 0, 1, 2 and 3 agree on every input on 1.14 (up to 1.13.5, 2
+  differs too, on 123). So #793 needs both paths, and the difference is copied. It is a candidate for #245, not
+  filed.
 - **Julia's math functions aren't correctly rounded.** *Review, against MPFR at 512 bits on 20,000
   inputs each* (`reviews/08/probes/rounding.jl`): `exp` misses on 206, `sin` on 594, `sinh` on 4,004,
   `cbrt` on 1,608, `v^2.5` on 197, `v^7` on 4,868; only `sqrt` never misses. (The draft cited arXiv
