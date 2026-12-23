@@ -116,6 +116,11 @@ if git rev-parse --verify -q origin/main >/dev/null; then
   python3 tools/python/proof_ledger.py --missing --since origin/main | grep ' has a contract' | sed 's/^/warning: /' || true
 fi
 
+step "What lowering's theorem leaves out has an open issue (RFC 04)"
+# A warning, not a failure: a milestone may close with a form that `lower-refines` leaves out, if an open
+# issue is cited beside the clause that leaves it out.
+bun tools/typescript/src/escapes.ts || true
+
 step "No crate is past the line budget"
 # A warning, not a failure: AGENTS.md's rule is to split a crate before it gets there (#143).
 python3 tools/python/crate_size.py > /dev/null
