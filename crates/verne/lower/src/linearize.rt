@@ -1147,16 +1147,13 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             emit_(LStmt::DeclareType(t, sup_operand(s)), b);
             LOperand::Literal(Value::Nothing)
         }
-        Res::StructDecl(at, t, s, m, ns, ts) => {
-            let ops = type_ops(&ts, b);
-            emit_(LStmt::DeclareStruct(copy(&t), sup_operand(s), m, ir::copy_names(&ns), ops), b);
-            emit_(LStmt::LatestWorld, b);
-            let names = self_and(&ns);
-            let body = Res::New(copy(&t), ir::copy_names(&ns));
-            method_def(t, at, names, ts, body, b);
-            LOperand::Literal(Value::Nothing)
+        Res::StructDecl(at, t, s, m, ns, ts) => struct_decl_node(at, t, s, m, ns, ts, b),
+        Res::New(t, ns, cs) => {
+            let mut xs: Vec<LOperand> = Vec::new();
+            xs.push(LOperand::Global(Module::Main, copy(&t)));
+            new_fields(&t, 1, 2, &ns, &cs, b, &mut xs);
+            emit(LStmt::NewStruct(xs), b)
         }
-        Res::New(t, ns) => emit(LStmt::NewStruct(new_operands(t, &ns)), b),
         _ => unsupported(b),
     }
 }
@@ -1296,19 +1293,116 @@ fn self_and(ns: &[Vec<u8>]) -> Vec<Vec<u8>>
     out
 }
 
-/// `new(t, x…)`'s operands in a constructor's body (#740): `Main.t`, then the argument slots from 2
-/// (`lw.field_slots 2`).
-fn new_operands(t: Vec<u8>, ns: &[Vec<u8>]) -> Vec<LOperand>
-    ensures { result ≡ l_global main t ∷ lw.field_slots 2 ns.now }
+/// `struct t <: s … end` (`lw.struct_decl_node`, #740): declared, then its default constructors, the
+/// converting one when a field's type isn't `Any`.
+fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.struct_decl_node at t s m ns ts b.old).0 }
+    ensures { b.new ≡ (lw.struct_decl_node at t s m ns ts b.old).1 }
 {
-    let mut out: Vec<LOperand> = Vec::new();
-    out.push(LOperand::Global(Module::Main, t));
-    let mut k: usize = 2;
-    for x in ns {
-        out.push(LOperand::Slot(k));
-        k = k.saturating_add(1);
+    let ops = type_ops(&ts, b);
+    emit_(LStmt::DeclareStruct(copy(&t), sup_operand(s), m, ir::copy_names(&ns), ops), b);
+    emit_(LStmt::LatestWorld, b);
+    let cs = conv_flags(&ts);
+    let anys = any_types(ts.len());
+    let body = Res::New(copy(&t), ir::copy_names(&ns), Vec::new());
+    method_def(copy(&t), at, self_and(&ns), ts, body, b);
+    if any_flag(&cs) {
+        let body2 = Res::New(copy(&t), ir::copy_names(&ns), cs);
+        method_def(t, at, self_and(&ns), anys, body2, b);
+    }
+    LOperand::Literal(Value::Nothing)
+}
+
+/// `n` parameters of type `Any`.
+fn any_types(n: usize) -> Vec<Option<PType>>
+    ensures { result ≡ replicate n none }
+{
+    let mut out: Vec<Option<PType>> = Vec::new();
+    let mut j: usize = 0;
+    while j < n {
+        out.push(None);
+        j += 1;
     }
     out
+}
+
+/// A copy of the flags.
+pub(crate) fn copy_flags(cs: &[bool]) -> Vec<bool>
+    ensures { result ≡ cs.now }
+{
+    let mut out: Vec<bool> = Vec::new();
+    for c in cs {
+        out.push(*c);
+    }
+    out
+}
+
+/// Whether a field's type makes the converting constructor convert it (`lw.converts`, #740).
+fn converts(t: &Option<PType>) -> bool
+    ensures { result ≡ lw.converts t.now }
+{
+    match t {
+        None => false,
+        Some(PType::Name(n)) => !lexer::scan::same(n, b"Any"),
+        Some(_) => true,
+    }
+}
+
+/// Each field's flag (`lw.conv_flags`).
+fn conv_flags(ts: &[Option<PType>]) -> Vec<bool>
+    ensures { result ≡ lw.conv_flags ts.now }
+{
+    let mut out: Vec<bool> = Vec::new();
+    for t in ts {
+        out.push(converts(t));
+    }
+    out
+}
+
+/// Whether any flag is set (`lw.any_flag`).
+fn any_flag(cs: &[bool]) -> bool
+    ensures { result ≡ lw.any_flag cs.now }
+{
+    for c in cs {
+        if *c {
+            return true;
+        }
+    }
+    false
+}
+
+/// `new`'s field operands, field `i` in slot `k` (`lw.new_fields`, #740): a flagged field converted,
+/// `Base.convert(Core.fieldtype(Main.t, i), x)`.
+fn new_fields(t: &[u8], i: u64, k: usize, ns: &[Vec<u8>], cs: &[bool], b: &mut Build, out: &mut Vec<LOperand>)
+    ensures { out.new ≡ out.old ++ (lw.new_fields t.now i k ns.now cs.now b.old).0 }
+    ensures { b.new ≡ (lw.new_fields t.now i k ns.now cs.now b.old).1 }
+{
+    if let Some((_, xs)) = ns.split_first() {
+        match cs.split_first() {
+            Some((c, rest)) => {
+                if *c {
+                    let mut fx: Vec<LOperand> = Vec::new();
+                    fx.push(LOperand::Global(Module::Core, b"fieldtype".to_vec()));
+                    fx.push(LOperand::Global(Module::Main, copy(t)));
+                    fx.push(LOperand::Literal(Value::Int(i)));
+                    let f = emit(LStmt::Call(fx), b);
+                    let mut vx: Vec<LOperand> = Vec::new();
+                    vx.push(LOperand::Global(Module::Base, b"convert".to_vec()));
+                    vx.push(f);
+                    vx.push(LOperand::Slot(k));
+                    let v = emit(LStmt::Call(vx), b);
+                    out.push(v);
+                } else {
+                    out.push(LOperand::Slot(k));
+                }
+                new_fields(t, i.saturating_add(1), k.saturating_add(1), xs, rest, b, out);
+            }
+            None => {
+                out.push(LOperand::Slot(k));
+                new_fields(t, i.saturating_add(1), k.saturating_add(1), xs, &[], b, out);
+            }
+        }
+    }
 }
 
 /// Enough fuel for any tree that fits in memory (`lw.fuel`).
