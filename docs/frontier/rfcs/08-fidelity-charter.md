@@ -246,9 +246,13 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
     that proviso at each bump with a probe like `reviews/08/probes/muladd_modes.jl`.
   - Verne writes stdout and stderr at once, as Julia does on a pipe. File redirection's buffering is a
     stated difference.
-- **The oracle:** the harness runs Julia as `julia -O1 --startup-file=no` for every program. Over the
-  434 programs, `-O1` changes no expectation (*review*). `--compile=min` is not used: it changes
-  `run.deep_recursion` (`StackOverflowError`), and it runs bare intrinsics in C. Portability checks run
+- **The oracle:** the harness runs Julia as `julia -O1 --startup-file=no` for every program, for
+  reductions and element types alike. Over the 434 programs, `-O1` changes no expectation (*review*).
+  Over RFC 06's 152 element-type cases and its 200 held-out random ones, `-O1` prints what the default
+  prints on every case, and so does `-O0` (*follow-up*, `reviews/08/modes06.jl`,
+  `out/modes06.txt`). `--compile=min` is not used: it changes `run.deep_recursion`
+  (`StackOverflowError`), it runs bare intrinsics in C, and it changes one element type
+  (`typeof.(Int[])` prints `Core.TypeEgal{Int64}[]`, not `DataType[]`). Portability checks run
   `-C x86-64`, which takes a fraction of a second (it appears to reuse the system image's generic
   code). Their difference from the reference is a known list, not a failure.
 - **Five classes for every observable:**
@@ -399,6 +403,12 @@ The draft's four pieces, each run by the review. Measured results first, then wh
    rc1. The corpus changes under `--compile=min` (one program) and under no other rc1 command line.
    *Supports* the four classes, once **Any** is split off; *refutes* `--compile=min` as the profile's
    flag.
+   - *Follow-up, element types:* RFC 06's corpus (152 cases, `review/rfc-06` `0fa1d6a`) and its 200
+     held-out cases, each in a fresh process under four modes (`reviews/08/modes06.jl`, 1,408 runs
+     at four at a time). `-O1` and `-O0` print the default's output on all 352; `--compile=min` on 351,
+     the exception being `C-bcast-typeof`. `probes/muladd_modes.jl` prints the same under `-O1` as by
+     default, and as the review's `-O1` run. So one flag serves both: `-O1` for reductions and for
+     element types.
 2. **Intrinsics are enough, but `muladd` isn't one.** An exact model of `^(::Float64, ::Integer)` over
    the power-by-squaring range, in Python on integers with one IEEE rounding per operation, uses only
    `mul`, `add`, `div`, `fma`, `neg` and comparisons (`reviews/08/pow_model.py`). On 10^6 inputs it is
