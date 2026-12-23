@@ -1,0 +1,109 @@
+//! `verne FILE`: runs a Julia file (#291), as `julia FILE` does. Everything it does is
+//! `cli::session::session`'s, a proved pseudo-main with no IO (#313): its effects are the bytes for
+//! stdout and stderr and the exit status. This wrapper only reads the arguments, the working directory, the
+//! one file that `cli::session::wanted_file` names, and which of that path's prefixes is the home
+//! directory (`home_tags`), and performs the effects in order. It is proved never to panic.
+
+use cli::session::{session, wanted_file, Effect};
+use std::env;
+use std::ffi::RefOsStr;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::RefPath;
+use std::thread;
+
+/// Writes all of `bytes` to `file`. False if a write fails, or takes nothing.
+#[never_panics]
+#[unconfined]
+fn write_all(file: u32, bytes: &[u8]) -> bool {
+    let mut waiting: &[u8] = bytes;
+    while waiting.len() > 0 {
+        let Ok(count) = io::write(file, waiting) else {
+            return false
+        };
+        if count == 0 {
+            return false;
+        }
+        waiting = waiting.split_at(count).1;
+    }
+    true
+}
+
+/// What Julia's `contractuser` finds walking `path`'s prefixes (#487, `cli::paths::shown`): one tag for
+/// each `/` after the first byte, for the prefix before it, `~` when the prefix is the home directory
+/// (the same device and inode as `HOME`) and empty when it isn't. The walk stops at the first prefix
+/// that doesn't exist, and at the home directory; there are no tags when `HOME` is unset, empty, or
+/// doesn't exist. (Julia then asks `/etc/passwd`, and also writes another user's home as `~name`:
+/// #572.)
+#[never_panics]
+#[unconfined]
+fn home_tags(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut tags: Vec<Vec<u8>> = Vec::new();
+    let Some(home) = env::var_os("HOME") else {
+        return tags
+    };
+    if home.is_empty() {
+        return tags;
+    }
+    let Ok(home_status) = fs::metadata(RefPath::new(home.as_os_str())) else {
+        return tags
+    };
+    let mut i: usize = 1;
+    while i < path.len() {
+        if path[i] == 47 {
+            let prefix = path.split_at(i).0;
+            let Ok(status) = fs::metadata(RefPath::new(RefOsStr::from_bytes(prefix))) else {
+                return tags
+            };
+            if status.dev() == home_status.dev() && status.ino() == home_status.ino() {
+                tags.push(b"~".to_vec());
+                return tags;
+            }
+            tags.push(Vec::new());
+        }
+        i += 1;
+    }
+    tags
+}
+
+#[never_panics]
+#[unconfined]
+fn main() -> u8 {
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    let mut arguments = env::args();
+    while let Some(argument) = arguments.next_bytes() {
+        args.push(argument.to_vec());
+    }
+    // The working directory, which Julia resolves the file's path against (#487).
+    let cwd: Option<Vec<u8>> = match env::current_dir() {
+        Ok(dir) => Some(dir.as_path().as_os_str().as_bytes().to_vec()),
+        Err(_) => None,
+    };
+    // The one file the session asks for, by its resolved path, if it can be read, and which of its
+    // prefixes is the home directory.
+    let (read, tags): (Option<Vec<u8>>, Vec<Vec<u8>>) = match wanted_file(&args, &cwd) {
+        None => (None, Vec::new()),
+        Some(path) => {
+            let tags = home_tags(&path);
+            match fs::read(RefPath::new(RefOsStr::from_bytes(&path))) {
+                Ok(src) => (Some(src), tags),
+                Err(_) => (None, tags),
+            }
+        }
+    };
+    // The interpreter recurses along a node's arguments, and a file's top level is one node: its own
+    // thread's stack of 1 GiB (reserved, not used until needed) runs millions of statements (#310).
+    let (effects, _) = thread::join_with_stack(1 << 30, || session(&args, &cwd, &tags, &read), || ());
+    for effect in effects {
+        match effect {
+            Effect::Write(file, bytes) => {
+                if !write_all(file, &bytes) {
+                    return 1;
+                }
+            }
+            Effect::Exit(code) => return code,
+        }
+    }
+    0
+}

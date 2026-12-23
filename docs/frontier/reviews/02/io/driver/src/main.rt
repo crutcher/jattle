@@ -1,0 +1,105 @@
+//! RFC 02 review, the IO half's driver: a partial loop over the toy machine's total `run`. After each chunk
+//! of moves it writes the trace's new part (`go-grows`: the trace only grows); a read stops the machine,
+//! and a line of standard input resumes it. Stopping after any number of moves is sound by `go-split`.
+
+use iotoy::{resume, run, Instr, Moved, State};
+use std::io;
+
+/// Moves per chunk: small, so that output streams.
+const CHUNK: u64 = 3;
+
+/// Writes all of `bytes` to standard output. False if a write fails, or takes nothing.
+#[never_panics]
+#[unconfined]
+fn write_all(bytes: &[u8]) -> bool {
+    let mut waiting: &[u8] = bytes;
+    while waiting.len() > 0 {
+        let Ok(count) = io::write(1, waiting) else {
+            return false
+        };
+        if count == 0 {
+            return false;
+        }
+        waiting = waiting.split_at(count).1;
+    }
+    true
+}
+
+/// `n` in decimal, and a newline.
+fn decimal(n: u64) -> Vec<u8> {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut k = n;
+    digits.push(48 + (k % 10) as u8);
+    k = k / 10;
+    while k > 0 {
+        digits.push(48 + (k % 10) as u8);
+        k = k / 10;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i]);
+    }
+    out.push(10);
+    out
+}
+
+/// A line of standard input, as a number: none at the input's end, or at a byte that isn't a digit.
+#[never_panics]
+#[unconfined]
+fn read_number() -> Option<u64> {
+    let mut buffer = [0u8; 1];
+    let mut n: u64 = 0;
+    let mut any = false;
+    loop {
+        let Ok(count) = io::read(0, &mut buffer) else {
+            return None
+        };
+        if (count == 0) | (buffer[0] == 10) {
+            if any {
+                return Some(n);
+            }
+            return None;
+        }
+        if (buffer[0] < 48) | (buffer[0] > 57) {
+            return None;
+        }
+        n = n * 10 + (buffer[0] - 48) as u64;
+        any = true;
+    }
+}
+
+#[never_panics]
+#[unconfined]
+fn main() -> u8 {
+    // A prompt (0), then a read of n, then n, n - 1, …, 1.
+    let prog = [Instr::Out, Instr::Inp, Instr::Out, Instr::Dec, Instr::Jnz(2), Instr::Halt];
+    let mut m = Moved::Going(State { pc: 0, acc: 0, trace: Vec::new() });
+    let mut written: usize = 0;
+    loop {
+        m = run(&prog, CHUNK, m);
+        let (s, kind) = match m {
+            Moved::Going(s) => (s, 0u8),
+            Moved::Blocked(s) => (s, 1u8),
+            Moved::Halted(s) => (s, 2u8),
+        };
+        while written < s.trace.len() {
+            if !write_all(&decimal(s.trace[written])) {
+                return 1;
+            }
+            written += 1;
+        }
+        if kind == 2 {
+            return 0;
+        }
+        if kind == 1 {
+            match read_number() {
+                Some(r) => m = Moved::Going(resume(s, r)),
+                None => return 1,
+            }
+        } else {
+            m = Moved::Going(s);
+        }
+    }
+}

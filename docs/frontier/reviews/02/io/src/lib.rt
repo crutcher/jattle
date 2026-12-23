@@ -1,0 +1,117 @@
+//! RFC 02 review, the IO half: a toy machine, total and proved, that a partial driver runs. A write is an
+//! event in the machine's trace; a read stops the machine, and the driver resumes it with the reply.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+
+/// An instruction (`specs.Instr`).
+#[derive(Clone, Copy, Drop)]
+pub enum Instr {
+    Out,
+    Inp,
+    Dec,
+    Jnz(usize),
+    Halt,
+}
+
+impl Model for Instr {
+    ghost Value = { specs.Instr };
+    ghost Out = { specs.out };
+    ghost Inp = { specs.inp };
+    ghost Dec = { specs.dec };
+    ghost Jnz = { specs.jnz };
+    ghost Halt = { specs.halt };
+}
+
+/// The machine (`specs.State`): where it is, its accumulator, and what it has written.
+#[derive(Drop)]
+pub struct State {
+    pub pc: usize,
+    pub acc: u64,
+    pub trace: Vec<u64>,
+}
+
+impl Model for State {
+    ghost Value = { specs.State };
+    ghost State = { λ pc acc trace. record { pc = pc; acc = acc; trace = trace } };
+}
+
+/// Where a move leaves the machine (`specs.Moved`).
+#[derive(Drop)]
+pub enum Moved {
+    Going(State),
+    Blocked(State),
+    Halted(State),
+}
+
+impl Model for Moved {
+    ghost Value = { specs.Moved };
+    ghost Going = { specs.going };
+    ghost Blocked = { specs.blocked };
+    ghost Halted = { specs.halted };
+}
+
+/// One move (`specs.move`).
+pub fn step(p: &[Instr], s: State) -> Moved
+    ensures { result ≡ specs.move p.now s }
+{
+    if s.pc >= p.len() {
+        return Moved::Halted(s);
+    }
+    let mut s = s;
+    match p[s.pc] {
+        Instr::Out => {
+            let a = s.acc;
+            s.trace.push(a);
+            s.pc = s.pc + 1;
+            Moved::Going(s)
+        }
+        Instr::Inp => {
+            s.pc = s.pc + 1;
+            Moved::Blocked(s)
+        }
+        Instr::Dec => {
+            if s.acc > 0 {
+                s.acc = s.acc - 1;
+            }
+            s.pc = s.pc + 1;
+            Moved::Going(s)
+        }
+        Instr::Jnz(l) => {
+            if s.acc == 0 {
+                s.pc = s.pc + 1;
+            } else {
+                s.pc = l;
+            }
+            Moved::Going(s)
+        }
+        Instr::Halt => Moved::Halted(s),
+    }
+}
+
+/// Up to `fuel` moves (`specs.go`).
+pub fn run(p: &[Instr], fuel: u64, start: Moved) -> Moved
+    ensures { result ≡ specs.go fuel p.now start }
+{
+    let mut m = start;
+    let mut f = fuel;
+    while f > 0 {
+        m = match m {
+            Moved::Going(s) => step(p, s),
+            other => return other,
+        };
+        f -= 1;
+    }
+    m
+}
+
+/// A read's reply (`specs.resume`).
+pub fn resume(s: State, r: u64) -> State
+    ensures { result ≡ specs.resume s r }
+{
+    let mut s = s;
+    s.acc = r;
+    s
+}
