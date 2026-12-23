@@ -297,8 +297,9 @@ facilities must never be used for Julia semantics.
 - `crates/util/unicode` owns every table: categories, width, print, simple case maps, normalization and
   grapheme properties. The lexer and `normalize` depend on it, and so does `base` from #744's `repr` on.
 - One generator under the pinned reference. Each table's header records the utf8proc (2.12.0) and Unicode
-  (18.0.0) versions (done for `isprint`'s). *Forecast:* presubmit fails on a mismatch; no such check
-  exists yet.
+  (18.0.0) versions, and presubmit's generated-files check (`tools/python/generated.py`) fails on a
+  mismatch: it reruns the generator under the reference Julia and compares each output, headers
+  included. Done for `isprint`'s table and its generated answer; a planted stale header fails it.
 - Representation: runs over every code point from 0, as two arrays, the starts (rising) and a value for
   each, each array under Rattle's 10,000-element limit (`MAX_PROVED_ELEMENTS`). Categories fit in two
   arrays of 4,202. Lookup is binary search, proved once for any sorted table against the linear spec
@@ -513,11 +514,12 @@ Run by the review, 2026-12-23 (files in `docs/frontier/reviews/09/`, how to reru
   (`rfcs/08-fidelity-charter.md:321-328` on `rfc/08` at `f62aa09`) makes them **Profile**, from the
   reference image's build ids, **Any** for a type in a module made at run time and **Exact** from 1.15.
   This RFC cites that rule (Proposal) and drops its own "keep them out of conformance".
-- **The index** (`docs/frontier/README.md`) needs three changes, not made here. Its RFC 09 row (`:84`)
-  and its order (`:106`, `:108`, `:109`) say "`Char` **now** (#744)", the Unicode crate before M9/M10
-  and the ledger before M11/M12. These become: `Char` recorded in #744 and binding at M8, the Unicode
-  crate before #744's layer 3, and the ledger when #101 starts. Its finding "Hashes and `objectid` decide
-  printed `Dict` order" (`:68`) should add that type and struct hashes depend on the Julia binary.
+- **The index** (`docs/frontier/README.md`) needed three changes, made on `rfc/09` by the follow-up. Its
+  RFC 09 row (`:84`) and its order (`:106`, `:108`, `:109`) said "`Char` **now** (#744)", the Unicode
+  crate before M9/M10 and the ledger before M11/M12. These become: `Char` recorded in #744 and binding at
+  M8, the Unicode crate before #744's layer 3, and the ledger when #101 starts. Its finding "Hashes and
+  `objectid` decide printed `Dict` order" (`:68`) should add that type and struct hashes depend on the
+  Julia binary.
 
 ## Would become
 
@@ -613,8 +615,9 @@ and `docs/frontier/reviews/09/regex/spec/` (items 1–3, 5). Item 4: new crate `
 (`BUILD.bazel`, `README.md`, `src/lib.rt`, `specs/Lib.antt`, `proofs/`), `crates/util/README.md`,
 `crates/README.md`; `lexer/src/unicode.rt`, `lexer/specs/Unicode.antt`, `lexer/proofs/UnicodeTables.antt`;
 `syntax/src/messages.rt`, `syntax/specs/Validate.antt`, `syntax/BUILD.bazel`;
-`tools/julia/unicode_tables.jl`, and `tools/shell/spec_check.sh` (it checks unicode's specs with
-`syntax`'s). This RFC.
+`tools/julia/unicode_tables.jl`, `tools/shell/spec_check.sh` (it checks unicode's specs with
+`syntax`'s) and `tools/python/generated.py` (it checks unicode's generated files). The index,
+`docs/frontier/README.md`. This RFC.
 
 ## Review: claims checked
 
