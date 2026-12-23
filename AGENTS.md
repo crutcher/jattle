@@ -72,6 +72,10 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 - Recursion over input has an explicit depth bound.
 - A spec is written to be read. The plain implementation follows it function by function, and a
   faster one takes the same contract text.
+- At a boundary with the outside world (the OS, a gap in Rattle's std, a host runtime), prove to a
+  proxy interface and reach the real system through one thin host, by inspection and aggressive tests
+  ([ADR 0002](adr/0002-prove-to-a-proxy-at-the-boundary/README.md)). Don't stop the proof short of the
+  edge, and don't wait on the outside fix.
 
 ## Decisions and Julia's bugs
 
