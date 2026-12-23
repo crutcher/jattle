@@ -1,0 +1,41 @@
+#!/bin/bash
+# Ships the current branch's commit as one pull request (#794, item 2): push, open the PR with the
+# commit's message as its body, and squash-merge it, only if presubmit passed on that commit.
+#
+#   tools/shell/ship.sh [--no-merge]
+#
+# The gate is the stamp a passing presubmit writes, `build/presubmit.ok` (tools/shell/presubmit.sh or
+# presubmit_snapshot.sh), which must hold HEAD's hash: so a failing or stale run can't be shipped, as a
+# background run's wrapper exit code once let one be (#680). The PR's title is the commit's subject;
+# its body is the commit's body without its trailers, then the Claude Code line and the session's URL
+# (the `Claude-Session:` trailer), as AGENTS.md asks. The merge's subject is the title and `(#N)`.
+# One branch, one PR: a stack ships through `gh stack submit` and `gh stack merge`.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+merge=yes
+[ "${1:-}" = "--no-merge" ] && merge=no
+branch=$(git branch --show-current)
+[ -n "$branch" ] && [ "$branch" != main ] || { echo "error: ship a branch, not main or a detached HEAD" >&2; exit 2; }
+[ -z "$(git status --porcelain)" ] || { echo "error: the working tree has changes that aren't committed" >&2; exit 2; }
+sha=$(git rev-parse HEAD)
+[ "$(cat build/presubmit.ok 2>/dev/null)" = "$sha" ] || {
+  echo "error: presubmit hasn't passed on $(git log -1 --format=%h): run tools/shell/presubmit_snapshot.sh" >&2; exit 1; }
+title=$(git log -1 --format=%s)
+session=$(git log -1 --format=%B | sed -n 's/^Claude-Session: //p' | tail -1)
+body=$(git log -1 --format=%b | grep -v -e '^Co-Authored-By:' -e '^Claude-Session:')
+footer="🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+[ -n "$session" ] && footer="$footer"$'\n\n'"$session"
+git push -q -u origin "$branch"
+if gh pr view "$branch" --json number > /dev/null 2>&1; then
+  gh pr edit "$branch" --title "$title" --body "$body"$'\n\n'"$footer" > /dev/null
+else
+  gh pr create --base main --head "$branch" --title "$title" --body "$body"$'\n\n'"$footer"
+fi
+n=$(gh pr view "$branch" --json number --jq .number)
+echo "PR #$n: $title"
+[ "$merge" = yes ] || exit 0
+gh pr merge "$n" --squash --subject "$title (#$n)" --delete-branch
+git checkout -q main
+git pull -q
+echo "merged #$n as $(git log -1 --format=%h)"
