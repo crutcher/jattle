@@ -13,8 +13,8 @@
 --   `ap mf mx ≡ bind mf (λ f. bind mx (λ x. pure (f x)))`;
 -- - a monad's functor and applicative are built from its `pure` and `bind` once (`core-functor`,
 --   `core-applicative`), every law derived from the monad laws, so its coherence holds by `refl`;
--- - `traverse` needs only an `Applicative`, and an applicative that is no monad (`Valid`, which
---   accumulates every error) traverses too.
+-- - `traverse` needs only an `Applicative`.
+-- Trimmed to what its users need (#864); the classes nothing used are in git history.
 from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, map, map-map, map-id, foldr
 from std.Option use Option, none, some, map as opt_map
@@ -24,7 +24,6 @@ from std.Bool use cond
 from native.Bool use eqb
 
 -- ---- The hierarchy
-
 pub record Functor (F : Type 0 → Type 0) : Type 1 where
   pub fmap : {A B : Type 0} → (A → B) → F A → F B
   pub fmap-id : {A : Type 0} (x : F A) → fmap (λ a. a) x ≡ x
@@ -51,7 +50,6 @@ pub record Monad (M : Type 0 → Type 0) (fu : Functor M) (af : Applicative M fu
       → Applicative.ap af mf mx ≡ bind mf (λ f. bind mx (λ x. Applicative.pure af (f x)))
 
 -- ---- A monad from `pure`, `bind` and the monad laws: its functor and applicative, derived once
-
 pub record MonadCore (M : Type 0 → Type 0) : Type 1 where
   pub pure : {A : Type 0} → A → M A
   pub bind : {A B : Type 0} → M A → (A → M B) → M B
@@ -114,15 +112,11 @@ core-monad c = record {
 }
 
 -- ---- The methods, with their look-ups
-
 abbrev pub fmap : {F : Type 0 → Type 0} → ⦃fu : Functor F⦄ → {A B : Type 0} → (A → B) → F A → F B
 fmap ⦃fu⦄ g x = fu.fmap g x
 
 abbrev pub pure : {F : Type 0 → Type 0} → ⦃fu : Functor F⦄ → ⦃af : Applicative F fu⦄ → {A : Type 0} → A → F A
 pure ⦃fu⦄ ⦃af⦄ a = af.pure a
-
-abbrev pub apply : {F : Type 0 → Type 0} → ⦃fu : Functor F⦄ → ⦃af : Applicative F fu⦄ → {A B : Type 0} → F (A → B) → F A → F B
-apply ⦃fu⦄ ⦃af⦄ mf mx = af.ap mf mx
 
 -- `traverse` needs only an applicative: each element's effect, in order, the results in a list.
 abbrev pub list_traverse : {F : Type 0 → Type 0} {fa : Functor F} → Applicative F fa → {A B : Type 0} → (A → F B) → List A → F (List B)
@@ -133,43 +127,7 @@ abbrev pub traverse : {F : Type 0 → Type 0} → ⦃fu : Functor F⦄ → ⦃af
     → (A → F B) → List A → F (List B)
 traverse ⦃fu⦄ ⦃af⦄ f xs = list_traverse af f xs
 
--- ---- Monads through `MonadCore`: `Option`
-
-abbrev pub opt_bind : {A B : Type 0} → Option A → (A → Option B) → Option B
-opt_bind none k = none
-opt_bind (some a) k = k a
-
-pub opt-right-id : {A : Type 0} (m : Option A) → opt_bind m (λ a. some a) ≡ m
-opt-right-id none = refl
-opt-right-id (some a) = refl
-
-pub opt-assoc : {A B C : Type 0} (m : Option A) (k : A → Option B) (h : B → Option C)
-    → opt_bind (opt_bind m k) h ≡ opt_bind m (λ a. opt_bind (k a) h)
-opt-assoc none k h = refl
-opt-assoc (some a) k h = refl
-
-pub option-core : MonadCore Option
-option-core = record {
-  pure = λ a. some a;
-  bind = λ m k. opt_bind m k;
-  left-id = λ a k. refl;
-  right-id = λ m. opt-right-id m;
-  assoc = λ m k h. opt-assoc m k h;
-}
-
-instance pub option-functor : Functor Option
-option-functor = core-functor option-core
-
-instance pub option-applicative : Applicative Option option-functor
-unfolding option-functor
-option-applicative = core-applicative option-core
-
-instance pub option-monad : Monad Option option-functor option-applicative
-unfolding option-functor option-applicative
-option-monad = core-monad option-core
-
 -- ---- Semigroup ⊂ Monoid, indexed, as modern GHC has them
-
 pub record Semigroup (W : Type 0) : Type 0 where
   infixr 60 ◌<>◌
   pub ◌<>◌ : W → W → W
@@ -188,260 +146,7 @@ pub list-<> : {A : Type 0} (a b : List A) → Semigroup.◌<>◌ list-semigroup 
 unfolding list-semigroup
 list-<> a b = refl
 
--- ---- An applicative that is no monad: `Valid`, which keeps every error
-
--- A result, or the errors met; `ap` of two failures joins their errors (only a `Semigroup` is needed).
-pub data Valid (E : Type 0) (A : Type 0) : Type 0 where
-  ok : A → Valid E A
-  bad : E → Valid E A
-
-abbrev pub valid_map : {E A B : Type 0} → (A → B) → Valid E A → Valid E B
-valid_map f (ok a) = ok (f a)
-valid_map f (bad e) = bad e
-
-abbrev pub valid_ap : {E : Type 0} → (sg : Semigroup E) → {A B : Type 0} → Valid E (A → B) → Valid E A → Valid E B
-valid_ap sg (ok f) (ok a) = ok (f a)
-valid_ap sg (ok f) (bad e) = bad e
-valid_ap sg (bad e) (ok a) = bad e
-valid_ap sg (bad e) (bad e') = bad (Semigroup.◌<>◌ sg e e')
-
-pub valid-map-id : {E A : Type 0} (x : Valid E A) → valid_map (λ a. a) x ≡ x
-valid-map-id (ok a) = refl
-valid-map-id (bad e) = refl
-
-pub valid-map-comp : {E A B C : Type 0} (f : A → B) (g : B → C) (x : Valid E A) → valid_map (λ a. g (f a)) x ≡ valid_map g (valid_map f x)
-valid-map-comp f g (ok a) = refl
-valid-map-comp f g (bad e) = refl
-
-instance pub valid-functor : {E : Type 0} → Functor (Valid E)
-valid-functor = record { fmap = λ f x. valid_map f x; fmap-id = λ x. valid-map-id x; fmap-comp = λ f g x. valid-map-comp f g x }
-
-pub valid-identity : {E A : Type 0} (sg : Semigroup E) (v : Valid E A) → valid_ap sg (ok (λ a. a)) v ≡ v
-valid-identity sg (ok a) = refl
-valid-identity sg (bad e) = refl
-
-pub valid-interchange : {E A B : Type 0} (sg : Semigroup E) (u : Valid E (A → B)) (y : A)
-    → valid_ap sg u (ok y) ≡ valid_ap sg (ok (λ f. f y)) u
-valid-interchange sg (ok f) y = refl
-valid-interchange sg (bad e) y = refl
-
-pub valid-composition : {E A B C : Type 0} (sg : Semigroup E) (u : Valid E (B → C)) (v : Valid E (A → B)) (w : Valid E A)
-    → valid_ap sg (valid_ap sg (valid_ap sg (ok (λ g f a. g (f a))) u) v) w ≡ valid_ap sg u (valid_ap sg v w)
-valid-composition sg (ok g) (ok f) (ok a) = refl
-valid-composition sg (ok g) (ok f) (bad e) = refl
-valid-composition sg (ok g) (bad e) (ok a) = refl
-valid-composition sg (ok g) (bad e) (bad e') = refl
-valid-composition sg (bad e) (ok f) (ok a) = refl
-valid-composition sg (bad e) (ok f) (bad e') = refl
-valid-composition sg (bad e) (bad e') (ok a) = refl
-valid-composition sg (bad e1) (bad e2) (bad e3) = ap bad (Semigroup.sassoc sg e1 e2 e3)
-
-pub valid-fmap-ap : {E A B : Type 0} (sg : Semigroup E) (f : A → B) (x : Valid E A) → valid_map f x ≡ valid_ap sg (ok f) x
-valid-fmap-ap sg f (ok a) = refl
-valid-fmap-ap sg f (bad e) = refl
-
-instance pub valid-applicative : {E : Type 0} → ⦃sg : Semigroup E⦄ → Applicative (Valid E) valid-functor
-unfolding valid-functor
-valid-applicative ⦃sg⦄ = record {
-  pure = λ a. ok a;
-  ap = λ mf mx. valid_ap sg mf mx;
-  identity = λ v. valid-identity sg v;
-  homomorphism = λ f x. refl;
-  interchange = λ u y. valid-interchange sg u y;
-  composition = λ u v w. valid-composition sg u v w;
-  fmap-ap = λ f x. valid-fmap-ap sg f x;
-}
-
--- `traverse` with `Valid` reports every failure; with `Option`, it stops at the first.
-abbrev pub even_or_bad : ℕ → Valid (List ℕ) ℕ
-even_or_bad n = cond (eqb (n % 2) 0) (ok n) (bad (n ∷ []))
-
-pub valid-traverse : traverse {F = Valid (List ℕ)} even_or_bad (1 ∷ 2 ∷ 3 ∷ []) ≡ bad (1 ∷ 3 ∷ [])
-unfolding valid-functor valid-applicative list-semigroup
-valid-traverse = refl
-
-pub option-traverse : traverse {F = Option} (λ (n : ℕ). some n) (1 ∷ 2 ∷ []) ≡ some (1 ∷ 2 ∷ [])
-unfolding option-functor option-applicative core-applicative option-core
-option-traverse = refl
-
--- ---- Category ⊂ Arrow, indexed
-
-pub record Category (C : Type 0 → Type 0 → Type 0) : Type 1 where
-  pub id : {A : Type 0} → C A A
-  pub comp : {A B D : Type 0} → C B D → C A B → C A D
-  pub cidl : {A B : Type 0} (f : C A B) → comp id f ≡ f
-  pub cidr : {A B : Type 0} (f : C A B) → comp f id ≡ f
-  pub cassoc : {A B D E : Type 0} (h : C D E) (g : C B D) (f : C A B) → comp (comp h g) f ≡ comp h (comp g f)
-
--- The Typeclassopedia's seven laws, with `comp h g` for `g >>> h`.
-pub record Arrow (C : Type 0 → Type 0 → Type 0) (cat : Category C) : Type 1 where
-  pub arr : {A B : Type 0} → (A → B) → C A B
-  pub first : {A B D : Type 0} → C A B → C (A × D) (B × D)
-  pub arr-id : {A : Type 0} → arr (λ (a : A). a) ≡ Category.id cat
-  pub arr-comp : {A B D : Type 0} (g : A → B) (h : B → D) → arr (λ a. h (g a)) ≡ Category.comp cat (arr h) (arr g)
-  pub first-arr : {A B D : Type 0} (g : A → B) → first {D = D} (arr g) ≡ arr (λ p. (g p.0, p.1))
-  pub first-comp : {A B D E : Type 0} (g : C A B) (h : C B D) → first {D = E} (Category.comp cat h g) ≡ Category.comp cat (first h) (first g)
-  pub first-swap : {A B D E : Type 0} (g : C A B) (h : D → E)
-      → Category.comp cat (arr (λ (p : B × D). (p.0, h p.1))) (first {D = D} g) ≡ Category.comp cat (first {D = E} g) (arr (λ (p : A × D). (p.0, h p.1)))
-  pub first-fst : {A B D : Type 0} (g : C A B) → Category.comp cat (arr (λ (p : B × D). p.0)) (first {D = D} g) ≡ Category.comp cat g (arr (λ (p : A × D). p.0))
-  pub first-assoc : {A B D E : Type 0} (g : C A B)
-      → Category.comp cat (arr (λ (p : (B × D) × E). (p.0.0, (p.0.1, p.1)))) (first {D = E} (first {D = D} g))
-        ≡ Category.comp cat (first {D = D × E} g) (arr (λ (p : (A × D) × E). (p.0.0, (p.0.1, p.1))))
-
--- Functions.
-abbrev pub Fn : Type 0 → Type 0 → Type 0
-Fn A B = A → B
-
-instance pub fn-category : Category Fn
-fn-category = record {
-  id = λ a. a;
-  comp = λ h g a. h (g a);
-  cidl = λ f. refl;
-  cidr = λ f. refl;
-  cassoc = λ h g f. refl;
-}
-
-instance pub fn-arrow : Arrow Fn fn-category
-unfolding fn-category
-fn-arrow = record {
-  arr = λ f. f;
-  first = λ f p. (f p.0, p.1);
-  arr-id = refl;
-  arr-comp = λ g h. refl;
-  first-arr = λ g. refl;
-  first-comp = λ g h. refl;
-  first-swap = λ g h. refl;
-  first-fst = λ g. refl;
-  first-assoc = λ g. refl;
-}
-
--- ---- Kleisli: the arrow of any lawful monad, every law from the monad's
-
-pub record Kleisli (M : Type 0 → Type 0) (A : Type 0) (B : Type 0) : Type 0 where
-  pub run : A → M B
-
-abbrev pub kl : {M : Type 0 → Type 0} → {A B : Type 0} → (A → M B) → Kleisli M A B
-kl f = record { run = f }
-
--- Arrows that agree on every input are equal.
-pub kl-ext : {M : Type 0 → Type 0} {A B : Type 0} (f g : A → M B) → ((a : A) → f a ≡ g a) → kl {M = M} f ≡ kl g
-kl-ext f g h = ap (λ q. kl q) (fun_ext h)
-
--- Rewriting a monad's bind under its binder.
-pub mbind-cong : {M : Type 0 → Type 0} {fu : Functor M} {af : Applicative M fu} (m : Monad M fu af) {A B : Type 0}
-    (x : M A) (k k' : A → M B) → ((a : A) → k a ≡ k' a) → Monad.bind m x k ≡ Monad.bind m x k'
-mbind-cong m x k k' h = ap (λ q. Monad.bind m x q) (fun_ext h)
-
-instance pub kleisli-category : {M : Type 0 → Type 0} → ⦃fu : Functor M⦄ → ⦃af : Applicative M fu⦄ → ⦃m : Monad M fu af⦄ → Category (Kleisli M)
-kleisli-category ⦃fu⦄ ⦃af⦄ ⦃m⦄ = record {
-  id = kl (λ a. af.pure a);
-  comp = λ h g. kl (λ a. m.bind (Kleisli.run g a) (Kleisli.run h));
-  cidl = λ f. kl-ext _ _ (λ a. m.right-id (Kleisli.run f a));
-  cidr = λ f. kl-ext _ _ (λ a. m.left-id a (Kleisli.run f));
-  cassoc = λ h g f. kl-ext _ _ (λ a. sym (m.assoc (Kleisli.run f a) (Kleisli.run g) (Kleisli.run h)));
-}
-
-instance pub kleisli-arrow : {M : Type 0 → Type 0} → ⦃fu : Functor M⦄ → ⦃af : Applicative M fu⦄ → ⦃m : Monad M fu af⦄
-    → Arrow (Kleisli M) (kleisli-category ⦃fu = fu⦄ ⦃af = af⦄ ⦃m = m⦄)
-unfolding kleisli-category
-kleisli-arrow ⦃fu⦄ ⦃af⦄ ⦃m⦄ = record {
-  arr = λ f. kl (λ a. af.pure (f a));
-  first = λ f. kl (λ p. m.bind (Kleisli.run f p.0) (λ b. af.pure (b, p.1)));
-  arr-id = refl;
-  arr-comp = λ g h. kl-ext _ _ (λ a. sym (m.left-id (g a) (λ b. af.pure (h b))));
-  first-arr = λ g. kl-ext _ _ (λ p. m.left-id (g p.0) (λ b. af.pure (b, p.1)));
-  first-comp = λ g h. kl-ext _ _ (λ p. simp (m.left-id, m.assoc));
-  first-swap = λ g h. kl-ext _ _ (λ p. simp (m.left-id, m.assoc));
-  first-fst = λ g. kl-ext _ _ (λ p. simp (m.left-id, m.assoc, m.right-id));
-  first-assoc = λ g. kl-ext _ _ (λ p. simp (m.left-id, m.assoc));
-}
-
--- ---- Rewrite rules: GHC's `RULES`, proved
-
--- Fusion: map/map (std's `map-map`), three maps into one.
-pub fuse-map3 : {A B C D : Type 0} (f : C → D) (g : B → C) (h : A → B) (xs : List A)
-    → map f (map g (map h xs)) ≡ map (λ x. f (g (h x))) xs
-fuse-map3 f g h xs = simp map-map
-
--- foldr/map: a fold after a map is one fold (std's `foldr`).
-pub foldr-map : {A B C : Type 0} (k : B → C → C) (z : C) (f : A → B) (xs : List A)
-    → foldr k z (map f xs) ≡ foldr (λ x acc. k (f x) acc) z xs
-foldr-map k z f [] = refl
-foldr-map k z f (x ∷ xs) = ap (k (f x)) (foldr-map k z f xs)
-
-pub fuse-fold : {A B C D : Type 0} (k : C → D → D) (z : D) (f : B → C) (g : A → B) (xs : List A)
-    → foldr k z (map f (map g xs)) ≡ foldr (λ x acc. k (f (g x)) acc) z xs
-fuse-fold k z f g xs = simp (map-map, foldr-map)
-
--- ---- Stream fusion (Coutts, Leshchinskiy and Stewart), its rules proved
-
--- A stream: a state of its own type, a step that gives an element and the next state or ends, a seed,
--- and a bound on its length (so that draining it terminates, which GHC's laziness doesn't need).
-pub record Stream (A : Type 0) : Type 1 where
-  pub Q : Type 0
-  pub next : Q → Option (A × Q)
-  pub seed : Q
-  pub bound : ℕ
-
--- Drain a stepper for at most `n` elements.
-abbrev pub drain : {A Q : Type 0} → (Q → Option (A × Q)) → ℕ → Q → List A
-drain nx zero q = []
-drain nx (suc n) q = elim (nx q) [ | none ↦ [] | some p ↦ p.0 ∷ drain nx n p.1 ]
-
-unfoldable pub unstream : {A : Type 0} → Stream A → List A
-unstream s = drain (Stream.next s) (Stream.bound s) (Stream.seed s)
-
-abbrev pub uncons : {A : Type 0} → List A → Option (A × List A)
-uncons [] = none
-uncons (x ∷ xs) = some (x, xs)
-
-unfoldable pub stream : {A : Type 0} → List A → Stream A
-stream {A = A} xs = record { Q = List A; next = λ q. uncons q; seed = xs; bound = length xs }
-
--- The rules' heads are opaque (`unfoldable`), GHC's `NOINLINE`: `simp` would otherwise unfold them before
--- a rule could match, as GHC inlines a function before its rule fires. Only the rules' proofs open them.
-
--- A stream transformer, element by element.
-
-unfoldable pub smap : {A B : Type 0} → (A → B) → Stream A → Stream B
-smap f s = record { Q = Stream.Q s; next = λ q. opt_map (λ p. (f p.0, p.1)) (Stream.next s q); seed = Stream.seed s; bound = Stream.bound s }
-
--- Rule: draining a list's stream gives the list (the observational form of `stream (unstream s) = s`).
-pub drain-uncons : {A : Type 0} (xs : List A) → drain (λ q. uncons q) (length xs) xs ≡ xs
-drain-uncons [] = refl
-drain-uncons (x ∷ xs) = ap (λ r. x ∷ r) (drain-uncons xs)
-
-pub unstream-stream : {A : Type 0} (xs : List A) → unstream (stream xs) ≡ xs
-unfolding unstream stream
-unstream-stream xs = drain-uncons xs
-
--- Rule: `smap` drains as `map`.
-pub drain-smap : {A B Q : Type 0} (f : A → B) (nx : Q → Option (A × Q)) (n : ℕ) (q : Q)
-    → drain (λ q'. opt_map (λ p. (f p.0, p.1)) (nx q')) n q ≡ map f (drain nx n q)
-drain-smap f nx zero q = refl
-drain-smap f nx (suc n) q = elim (nx q) as (λ o. nx q ≡ o
-      → drain (λ q'. opt_map (λ p. (f p.0, p.1)) (nx q')) (suc n) q ≡ map f (drain nx (suc n) q)) [
-    | none ↦ λ e. grind (e)
-    | some p ↦ λ e. grind (e, drain-smap f nx n p.1)
-  ] refl
-
-pub unstream-smap : {A B : Type 0} (f : A → B) (s : Stream A) → unstream (smap f s) ≡ map f (unstream s)
-unfolding unstream smap
-unstream-smap f s = drain-smap f (Stream.next s) (Stream.bound s) (Stream.seed s)
-
--- A map written on streams, as a fusing library would write it.
-abbrev pub mapS : {A B : Type 0} → (A → B) → List A → List B
-mapS f xs = unstream (smap f (stream xs))
-
--- Fusion by the rules: two stream maps are one, and a stream map is `map`.
-pub mapS-fuse : {A B C : Type 0} (f : B → C) (g : A → B) (xs : List A) → mapS f (mapS g xs) ≡ mapS (λ x. f (g x)) xs
-mapS-fuse f g xs = simp (unstream-smap, unstream-stream, map-map)
-
-pub mapS-is-map : {A B : Type 0} (f : A → B) (xs : List A) → mapS f xs ≡ map f xs
-mapS-is-map f xs = simp (unstream-smap, unstream-stream)
-
 -- ---- Identity and Const: the applicatives that make traversals into maps and folds
-
 abbrev pub Id : Type 0 → Type 0
 Id A = A
 
@@ -465,27 +170,7 @@ id-applicative = record {
   fmap-ap = λ f x. refl;
 }
 
--- `Const W A` holds a `W` and no `A`: `ap` joins what both hold, by the monoid.
-abbrev pub Const : Type 0 → Type 0 → Type 0
-Const W A = W
-
-pub const-functor : {W : Type 0} → Functor (Const W)
-const-functor = record { fmap = λ f x. x; fmap-id = λ x. refl; fmap-comp = λ f g x. refl }
-
-pub const-applicative : {W : Type 0} {sg : Semigroup W} → Monoid W sg → Applicative (Const W) const-functor
-unfolding const-functor
-const-applicative {sg = sg} mo = record {
-  pure = λ a. Monoid.mempty mo;
-  ap = λ u v. Semigroup.◌<>◌ sg u v;
-  identity = λ v. Monoid.idl mo v;
-  homomorphism = λ f x. Monoid.idl mo (Monoid.mempty mo);
-  interchange = λ u y. Monoid.idr mo u ∙ sym (Monoid.idl mo u);
-  composition = λ u v w. ap (λ x. Semigroup.◌<>◌ sg (Semigroup.◌<>◌ sg x v) w) (Monoid.idl mo u) ∙ Semigroup.sassoc sg u v w;
-  fmap-ap = λ f x. sym (Monoid.idl mo x);
-}
-
 -- ---- Foldable
-
 pub record Foldable (T : Type 0 → Type 0) : Type 1 where
   pub foldMap : {W : Type 0} {sg : Semigroup W} → Monoid W sg → {A : Type 0} → (A → W) → T A → W
 
@@ -497,17 +182,7 @@ abbrev pub list_foldMap : {W : Type 0} {sg : Semigroup W} → Monoid W sg → {A
 list_foldMap mo f [] = Monoid.mempty mo
 list_foldMap {sg = sg} mo f (x ∷ xs) = Semigroup.◌<>◌ sg (f x) (list_foldMap mo f xs)
 
-instance pub list-foldable : Foldable List
-list-foldable = record { foldMap = λ mo f xs. list_foldMap mo f xs }
-
--- `toList`, a fold into the list monoid; for a list, the list itself.
-pub list-toList : {A : Type 0} (xs : List A) → list_foldMap list-monoid (λ a. a ∷ []) xs ≡ xs
-unfolding list-monoid list-semigroup
-list-toList [] = refl
-list-toList (x ∷ xs) = ap (λ r. x ∷ r) (list-toList xs)
-
 -- ---- Traversable, indexed by its functor
-
 -- `traverse` over any applicative. Its laws here: traversing in `Id` changes nothing, and the functor's
 -- `fmap` IS `traverse` in `Id` (one `fmap`, as Applicative's `fmap-ap` makes one `fmap` there).
 pub record Traversable (T : Type 0 → Type 0) (fu : Functor T) : Type 1 where
@@ -532,73 +207,3 @@ pub list-fmap-traverse : {A B : Type 0} (f : A → B) (xs : List A) → map f xs
 unfolding id-applicative
 list-fmap-traverse f [] = refl
 list-fmap-traverse f (x ∷ xs) = ap (λ r. f x ∷ r) (list-fmap-traverse f xs)
-
-pub list-traversable : Traversable List list-functor
-unfolding list-functor
-list-traversable = record {
-  traverse = λ af f xs. list_traverse af f xs;
-  t-identity = λ xs. list-t-identity xs;
-  fmap-traverse = λ f xs. list-fmap-traverse f xs;
-}
-
--- Coherence with `Foldable`: `foldMap` is `traverse` in `Const` (Haskell's `foldMapDefault`), proved.
-pub list-foldMap-traverse : {W : Type 0} {sg : Semigroup W} (mo : Monoid W sg) {A : Type 0} (f : A → W) (xs : List A)
-    → list_foldMap mo f xs ≡ list_traverse {F = Const W} (const-applicative mo) {B = A} f xs
-unfolding const-applicative
-list-foldMap-traverse {sg = sg} mo f [] = refl
-list-foldMap-traverse {W = W} {sg = sg} mo {A = A} f (x ∷ xs) =
-  ap (λ r. Semigroup.◌<>◌ sg (f x) r) (list-foldMap-traverse mo f xs)
-  ∙ sym (ap (λ y. Semigroup.◌<>◌ sg y (list_traverse {F = Const W} (const-applicative mo) {B = A} f xs)) (Monoid.idl mo (f x)))
-
--- ---- `traverse_`: effects only (Haskell's `traverse_`, `mapM_`, `for_`)
-
-abbrev pub compose_fn : {A B C : Type 0} → (B → C) → (A → B) → A → C
-compose_fn g f a = g (f a)
-
--- Two lifted functions in a row are one (from composition and homomorphism).
-pub ap-pure-ap-pure : {F : Type 0 → Type 0} {fa : Functor F} (af : Applicative F fa) {A B C : Type 0} (p : B → C) (q : A → B) (w : F A)
-    → Applicative.ap af (Applicative.pure af p) (Applicative.ap af (Applicative.pure af q) w) ≡ Applicative.ap af (Applicative.pure af (λ a. p (q a))) w
-ap-pure-ap-pure {F = F} af {A = A} {B = B} {C = C} p q w =
-  sym (Applicative.composition af (Applicative.pure af p) (Applicative.pure af q) w)
-  ∙ ap (λ z. Applicative.ap af (Applicative.ap af z (Applicative.pure af q)) w) (Applicative.homomorphism af (compose_fn {A = A}) p)
-  ∙ ap (λ z. Applicative.ap af z w) (Applicative.homomorphism af (compose_fn p) q)
-
--- A function lifted after a lifted binary one.
-pub pure-after-ap2 : {F : Type 0 → Type 0} {fa : Functor F} (af : Applicative F fa) {A B C D : Type 0} (g : C → D) (h : A → B → C) (u : F A) (v : F B)
-    → Applicative.ap af (Applicative.pure af g) (Applicative.ap af (Applicative.ap af (Applicative.pure af h) u) v)
-      ≡ Applicative.ap af (Applicative.ap af (Applicative.pure af (λ a b. g (h a b))) u) v
-pure-after-ap2 {F = F} af {A = A} {B = B} {C = C} {D = D} g h u v =
-  sym (Applicative.composition af (Applicative.pure af g) (Applicative.ap af (Applicative.pure af h) u) v)
-  ∙ ap (λ z. Applicative.ap af (Applicative.ap af z (Applicative.ap af (Applicative.pure af h) u)) v) (Applicative.homomorphism af (compose_fn {A = B}) g)
-  ∙ ap (λ z. Applicative.ap af z v) (ap-pure-ap-pure af (compose_fn g) h u)
-
--- A function lifted onto the second argument of a lifted binary one.
-pub ap2-pure-before : {F : Type 0 → Type 0} {fa : Functor F} (af : Applicative F fa) {A B C D : Type 0} (h : A → C → D) (g : B → C) (u : F A) (v : F B)
-    → Applicative.ap af (Applicative.ap af (Applicative.pure af h) u) (Applicative.ap af (Applicative.pure af g) v)
-      ≡ Applicative.ap af (Applicative.ap af (Applicative.pure af (λ a b. h a (g b))) u) v
-ap2-pure-before {F = F} af {A = A} {B = B} {C = C} {D = D} h g u v =
-  sym (Applicative.composition af (Applicative.ap af (Applicative.pure af h) u) (Applicative.pure af g) v)
-  ∙ ap (λ z. Applicative.ap af z v)
-      (Applicative.interchange af (Applicative.ap af (Applicative.pure af (compose_fn {A = B})) (Applicative.ap af (Applicative.pure af h) u)) g
-       ∙ ap (λ z. Applicative.ap af (Applicative.pure af (λ (k : (B → C) → B → D). k g)) z) (ap-pure-ap-pure af (compose_fn {A = B}) h u)
-       ∙ ap-pure-ap-pure af (λ (k : (B → C) → B → D). k g) (λ a. compose_fn (h a)) u)
-
--- Each element's effect in order, the results dropped; no list is built.
-abbrev pub list_traverse_ : {F : Type 0 → Type 0} {fa : Functor F} → Applicative F fa → {A B : Type 0} → (A → F B) → List A → F Unit
-list_traverse_ af f [] = Applicative.pure af tt
-list_traverse_ af f (x ∷ xs) = Applicative.ap af (Applicative.ap af (Applicative.pure af (λ b u. tt)) (f x)) (list_traverse_ af f xs)
-
--- `traverse_` is `traverse` with the results dropped.
-pub traverse_-traverse : {F : Type 0 → Type 0} {fa : Functor F} (af : Applicative F fa) {A B : Type 0} (f : A → F B) (xs : List A)
-    → list_traverse_ af f xs ≡ Functor.fmap fa (λ bs. tt) (list_traverse af f xs)
-traverse_-traverse af f [] = sym (Applicative.fmap-ap af (λ bs. tt) (Applicative.pure af []) ∙ Applicative.homomorphism af (λ bs. tt) [])
-traverse_-traverse {fa = fa} af {A = A} {B = B} f (x ∷ xs) =
-  ap (λ z. Applicative.ap af (Applicative.ap af (Applicative.pure af (λ (b : B) (u : Unit). tt)) (f x)) z)
-     (traverse_-traverse af f xs ∙ Applicative.fmap-ap af (λ (bs : List B). tt) (list_traverse af f xs))
-  ∙ ap2-pure-before af (λ (b : B) (u : Unit). tt) (λ (bs : List B). tt) (f x) (list_traverse af f xs)
-  ∙ sym (Applicative.fmap-ap af (λ (bs : List B). tt) (list_traverse af f (x ∷ xs))
-      ∙ pure-after-ap2 af (λ (bs : List B). tt) (λ (b : B) (bs : List B). b ∷ bs) (f x) (list_traverse af f xs))
-
--- Over any `Foldable`, through its list (`foldMap` into the list monoid).
-abbrev pub traverse_ : {T F : Type 0 → Type 0} {fa : Functor F} → Foldable T → Applicative F fa → {A B : Type 0} → (A → F B) → T A → F Unit
-traverse_ fo af f t = list_traverse_ af f (Foldable.foldMap fo list-monoid (λ a. a ∷ []) t)

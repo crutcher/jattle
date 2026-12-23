@@ -30,10 +30,8 @@ statement does.
 **Haskell's names here.** `return`/`pure`: `ret` (State), `pure` (Zoo, `MonadCore`); `>>=`: `bind`
 (State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (StateControl,
 `each-is-mapM`) and its generalization to an applicative is Zoo's `traverse` (`list_traverse` with instance arguments);
-`mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`), over an applicative `traverse_` (Zoo); `>=>`: `kcomp` (Control),
-`Kleisli` (Zoo); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
-`Reader`, `Writer` (as a log in a state: `MonadWriter`), `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`, `At`: `Lens`, `Affine`, `Indexed`,
-`Map`/`at`.
+`mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`); `>=>`: `kcomp` (Control); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
+`Reader`, `Writer` (as a log in a state: `MonadWriter`), `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`: `Lens`, `Affine`, `Indexed`.
 
 
 | Module | What it holds |
@@ -47,11 +45,9 @@ statement does.
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
-| `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad` (a monad's applicative derived), `Semigroup` ⊂ `Monoid`, `Category` ⊂ `Arrow` with `Kleisli`; `Foldable` and `Traversable` over `Id` and `Const`; `Valid`; proved rewrite rules for `simp`, stream fusion included (#838). |
+| `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad`, each `MonadCore` all three (`core-functor`, `core-applicative`, `core-monad`); `Semigroup` ⊂ `Monoid` with the list instances; `Foldable` and `Traversable` with `Id` (#838, #864). |
 | `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, the frame rule `keeps-zoom`, optional parts (`Affine`), and a part at each key (`Indexed`) (#838). |
-| `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map` (#838). |
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
-| `Vector` | `Vect n A`, a sequence of fixed size indexed by `Fin n`: every index a lens; `Indexed`; to and from lists of length `n`, its index the list's native `set` (#838). |
 | `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws (#864). |
 | `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
 | `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; lens's `magnify` (a read of the part a `Lens` sees) and `zoom-read` (a read run through `zoom` leaves the state as it was); the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
@@ -154,26 +150,22 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 
 ### `Zoo`
 
-- **What it is:** the functional-programming classes as records of operations and laws, for specs that
-  are generic over an effect. Each class is indexed by the one below it (`Applicative F fu`,
-  `Monad M fu af`), with coherence laws (`fmap-ap`, `ap-bind`), so Haskell's gap between `Applicative`
-  and `Monad` can't open. `MonadCore` builds all three from `pure` and `bind`, every law derived.
-- **Instances:** `option-*` (through `MonadCore`), `Valid` (errors accumulated by a `Semigroup`: an
-  applicative that is no monad), `list-semigroup` and `list-monoid`, `fn-category` and `fn-arrow`, and
-  `Kleisli M` for any monad.
-- **Folding and traversing:** `Id` and `Const` (whose `ap` joins by a monoid); `Foldable` (`foldMap`
-  over any monoid); `Traversable T fu`, indexed by its functor, with `t-identity` and `fmap-traverse`
-  (`fmap` is `traverse` in `Id`). For lists, `foldMap` is `traverse` in `Const`. Not yet: naturality
-  and composition.
-- **Effects only:** `list_traverse_` and `traverse_` (over any `Foldable`) are Haskell's `traverse_`,
-  `mapM_` and `for_`; `traverse_-traverse` proves them `traverse` with the results dropped, through
-  two fusion lemmas from the applicative laws (`pure-after-ap2`, `ap2-pure-before`).
-- **Rewrite rules:** `rr-*` (the applicative laws from the monad laws), `fuse-map3`, `foldr-map`,
-  `fuse-fold`, and stream fusion (`Stream`, `mapS-fuse`, `mapS-is-map`): proved lemmas that `simp`
-  uses as GHC uses RULES. A rule's head must stay opaque for the rule to match, so `unstream`, `stream`
-  and `smap` are `unfoldable` (GHC's NOINLINE).
+- **What it is:** the functional-programming classes as records of operations and laws. Each class is
+  indexed by the one below it (`Applicative F fu`, `Monad M fu af`), with coherence laws (`fmap-ap`,
+  `ap-bind`), so Haskell's gap between `Applicative` and `Monad` can't open. `MonadCore` builds all
+  three from `pure` and `bind`, every law derived (`core-functor`, `core-applicative` through the
+  `rr-*` laws, `core-monad`): `st-core`, `pst-core` and `reader-core` are each a lawful functor,
+  applicative and monad by these.
+- **Instances:** `list-semigroup` (its `<>` is `++`, `list-<>`) and `list-monoid`; `Id` and `id-functor`,
+  `id-applicative`.
+- **Traversing:** `Foldable`; `Traversable T fu`, indexed by its functor, with `t-identity` and
+  `fmap-traverse`; for lists, `list_traverse` (`traverse`), with `list-t-identity` and
+  `list-fmap-traverse` (`fmap` is `traverse` in `Id`). `Sequence` builds its instances from these.
+- **Trimmed (#864):** the classes and instances nothing used (`Category`/`Arrow`/`Kleisli`, `Valid`,
+  `Option`'s instances, `Const`, `traverse_`, the rewrite rules and stream fusion) were removed; git
+  history has them.
 - **Friction:** a class's carrier is given explicitly; instances are opaque, so a module that needs one's
-  insides cites a lemma proved beside it (`id-fmap`, `list-fmap`, `lens-affine-preview`); implicits are bound by name in clauses (`{W = W}`).
+  insides cites a lemma proved beside it (`id-fmap`, `list-fmap`, `list-<>`); implicits are bound by name in clauses (`{W = W}`).
 
 ### `Lens`
 
@@ -188,21 +180,9 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   "if". Every lens is one (`lens-affine`).
 - **`Indexed`, the weaker class:** a part at each key that may be absent (lens's `Ixed`): read or
   replace, never add or remove a key. Beyond `Affine`'s laws, a set at one key leaves every other.
-  Every strict map is one (`map-indexed`), and so is every sequence (`seq-indexed`) and a list by
+  Every sequence is one (`seq-indexed`), and so is a list by
   position over native `get_elem?` and `set` (`list-indexed`): reval's locals (`local_ix`).
 - **Making one:** a lens that a spec computes through is an `abbrev`.
-### `Map`
-
-- **What it is:** the algebraic specification of a finite map: `get k`, `put k` (of an `Option`: `none`
-  removes) and `empty`, with three laws: you get what you put, a put leaves every other key, and the
-  empty map has nothing. `insert` and `delete` are `put`s.
-- **Up to lookups:** `put-get`, `put-put` and `put-commute` follow for keys with decidable equality
-  (`DecEq`), as `Agree` (every lookup alike): two layouts may be the same map.
-- **Strict maps:** a canonical layout makes those equalities. Then each key is a lens (`at`), and
-  `keeps-other-key` is the frame rule per key.
-- **Instances:** `fn-map`, a function from keys with a Boolean equality (`EqB`), is strict. `slot-map`,
-  numbered slots that grow on a write, is lawful but not strict: a `none` past the end pads.
-
 ### `Sequence`
 
 - **What it is:** a functor `T` with `toList` and `fromList` inverse each way, and `toList` taking `fmap`
@@ -226,15 +206,6 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   plain reference functions, `filterM-pure` (`filter_b`) and `zipWithM-pure` (`zip_with`).
 - **On `St` (module `StateControl`, so `Control` depends on Zoo alone):** `st-core` makes `St S E` a `MonadCore` (an `abbrev`, so the combinators compute as `St`'s
   binds), with `keeps-mapM`, `keeps-foldM`, `keeps-zipWithM` and `keeps-when`.
-
-### `Vector`
-
-- **What it is:** `Vect n A` (`Unit`, then `A × Vect n A`) and `Fin n` (`⊥`, then `Unit ⊎ Fin n`), by
-  recursion on `n`. Every index is in range, so each is a lens (`vix`), and `vect-indexed` is
-  `Indexed` with every part present.
-- **Its list:** `vto` has length `n` (`vto-length`), `vfrom n` takes a list of length `n` back
-  (`vfrom-vto`, `vto-vfrom`), and `vto-vset` and `vto-vget` say a vector's index is the list's native
-  `set` and `get_elem?` at `fin_to i`. `vmap`, and a `Functor` for each size.
 
 ### `Bytes` and `BytesLaws`
 - `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`
