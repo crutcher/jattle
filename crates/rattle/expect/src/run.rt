@@ -1,18 +1,24 @@
-//! Internal: what `verify_that!`, `expect_that!` and `assert_that!` call.
+//! Internal: what the check macros call. Each macro's name says its environment (#943):
 //!
-//! The three share `failure`, the one place that writes a failure: the file and line, the check
-//! as written, what the matcher wants, the value, and the matcher's explanation. Each returns or
-//! ensures the matcher's spec of the value. Only `expect_that` and `assert_that` print, so only
-//! they are partial and have io clauses; `verify_that`, `verify_result` and `expected` are total,
-//! never panic and do no I/O, for a body run by `testkit::Env::check` (#943). `expect_that!` prints
-//! only through a `Recorder`'s `fail`; through a `Log`'s it prints nothing.
+//! - `_pure`: total, never panics, no I/O, for a body run by `testkit::Env::check`
+//!   (`verify_that_pure`, `expect_that_pure`, and the `_true` forms);
+//! - `_why`: pure too, writing why into a `Text`, for `check`'s properties (`verify_that_why`);
+//! - `_io`: prints the failure at once through a `Recorder` (`expect_that_io`);
+//! - `_panics`: prints the failure and aborts (`assert_that_panics`).
+//!
+//! All share `failure`, the one place that writes a failure: the file and line, the check as
+//! written, what the matcher wants, the value, and the matcher's explanation. Each returns or ensures
+//! the matcher's spec of the value. Each function is typed to its environment (a `Log` or a
+//! `Recorder`), so a macro used in the wrong one fails the build.
 
 use crate::{Matcher, Show};
-use testkit::{Failure, Recorder, Text};
+use testkit::{Failure, Log, Recorder, Text};
 
-/// Where a check is written, and its text, which its macro fills in.
+/// Where a check is written, and its text, which its macro fills in. `check` is the macro's name;
+/// `matcher` is empty for a `_true` form, which takes a condition only.
 #[derive(Clone, Copy)]
 pub struct Site {
+    pub check: &'static str,
     pub file: &'static str,
     pub line: u32,
     pub actual: &'static str,
@@ -21,16 +27,18 @@ pub struct Site {
 
 /// Writes what failed: the place and text of the check, what the matcher wants, the value, and why
 /// it doesn't match.
-fn failure<T: Show, M: Matcher<T>>(check: &[u8], site: Site, actual: &T, matcher: &M, out: &mut Text) {
+fn failure<T: Show, M: Matcher<T>>(site: Site, actual: &T, matcher: &M, out: &mut Text) {
     out.push(site.file.as_bytes());
     out.push_byte(b':');
     out.push_decimal(site.line as u64);
     out.push(b": ");
-    out.push(check);
+    out.push(site.check.as_bytes());
     out.push(b"!(");
     out.push(site.actual.as_bytes());
-    out.push(b", ");
-    out.push(site.matcher.as_bytes());
+    if site.matcher.len() > 0 {
+        out.push(b", ");
+        out.push(site.matcher.as_bytes());
+    }
     out.push(b")\n  Expected: ");
     matcher.describe(true, out);
     out.push(b"\n    Actual: ");
@@ -39,8 +47,8 @@ fn failure<T: Show, M: Matcher<T>>(check: &[u8], site: Site, actual: &T, matcher
     matcher.explain(actual, out);
 }
 
-/// Whether `actual` matches. If it doesn't, writes why to `why`, on a line of its own if `why`
-/// already has something.
+/// `verify_that_why!`: whether `actual` matches. If it doesn't, writes why to `why`, on a line of its
+/// own if `why` already has something.
 pub fn verify_that<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site, why: &mut Text) -> bool
     ensures { result ≡ M-Matcher.spec matcher.now actual.now }
 {
@@ -50,13 +58,13 @@ pub fn verify_that<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site, 
     if why.bytes().len() > 0 {
         why.push_byte(b'\n');
     }
-    failure(b"verify_that", site, actual, matcher, why);
+    failure(site, actual, matcher, why);
     false
 }
 
-/// `verify_that!(actual, matcher)`, as googletest-rust has it: `Ok` if `actual` matches; if it
-/// doesn't, `Err` with why, as a value: nothing is printed. With `?` in a runner's body it ends the
-/// body, and on `Ok` the matcher's spec of the value is a fact.
+/// `verify_that_pure!`, googletest-rust's `verify_that!`: `Ok` if `actual` matches; if it doesn't,
+/// `Err` with why, as a value: nothing is printed. With `?` in a runner's body it ends the body, and
+/// on `Ok` the matcher's spec of the value is a fact.
 pub fn verify_result<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site) -> Result<(), Failure>
     ensures { elim result [ Ok _ ↦ M-Matcher.spec matcher.now actual.now ≡ true | Err _ ↦ M-Matcher.spec matcher.now actual.now ≡ false ] }
 {
@@ -64,19 +72,37 @@ pub fn verify_result<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site
         return Ok(());
     }
     let mut why = Text::new();
-    failure(b"verify_that", site, actual, matcher, &mut why);
+    failure(site, actual, matcher, &mut why);
     Err(Failure::new(why))
 }
 
-/// What `expect_that!` checks: whether `actual` matches, and if it doesn't, why, written to a fresh
-/// `why`. The macro then gives `why` to its log's or recorder's `fail`. Prints nothing.
-pub fn expected<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site, why: &mut Text) -> bool
+/// `expect_that_pure!`: whether `actual` matches. If it doesn't, records why in `log`, and prints
+/// nothing: the host's `finish` does.
+pub fn expect_pure<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site, log: &mut Log) -> bool
     ensures { result ≡ M-Matcher.spec matcher.now actual.now }
 {
     if matcher.matches(actual) {
         return true;
     }
-    failure(b"expect_that", site, actual, matcher, why);
+    let mut why = Text::new();
+    failure(site, actual, matcher, &mut why);
+    log.fail(&why);
+    false
+}
+
+/// `expect_that_io!`: whether `actual` matches. If it doesn't, prints why at once, and records the
+/// failure in `recorder`.
+#[partial]
+pub fn expect_io<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site, recorder: &mut Recorder) -> bool
+    ensures { result ≡ M-Matcher.spec matcher.now actual.now }
+    always io { ⊤ }
+{
+    if matcher.matches(actual) {
+        return true;
+    }
+    let mut why = Text::new();
+    failure(site, actual, matcher, &mut why);
+    recorder.fail(&why);
     false
 }
 
@@ -90,10 +116,10 @@ pub fn note<T: Show>(why: &mut Text, name: &str, value: &T) {
     value.show(why);
 }
 
-/// Returns if `actual` matches. If it doesn't, reports why, and aborts the test: the one function
-/// here that panics, by design (a result-oriented form for a panic-free test is #943's `require_that!`).
+/// `assert_that_panics!`: returns if `actual` matches. If it doesn't, reports why, and aborts the
+/// test: the one function here that panics, by design.
 #[partial]
-pub fn assert_that<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site)
+pub fn assert_panics<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site)
     ensures { M-Matcher.spec matcher.now actual.now ≡ true }
     panics_only_if { ⊤ }
     always io { ⊤ }
@@ -102,7 +128,7 @@ pub fn assert_that<T: Show, M: Matcher<T>>(actual: &T, matcher: &M, site: Site)
         return;
     }
     let mut why = Text::new();
-    failure(b"assert_that", site, actual, matcher, &mut why);
+    failure(site, actual, matcher, &mut why);
     why.push_byte(b'\n');
     why.report();
     panic!()

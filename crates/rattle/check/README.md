@@ -7,7 +7,7 @@ generators can make. Its design is in [docs/design/testing.md](../../../docs/des
 
 **Use it when** a property should hold for many values: a law (`(a + b) - b == a`), a round trip
 (`from_text(to_text(x)) == x`), or agreement between two ways of computing a thing. Pair it with
-[`expect`](../expect)'s `verify_that!` and `note!`, so a failure says what was drawn, what was
+[`expect`](../expect)'s `verify_that_why!` and `note!`, so a failure says what was drawn, what was
 expected and what was found.
 
 **Not for** comparing with a reference implementation: that is a differential test, which can use the same model of choices in another language.
@@ -25,7 +25,7 @@ impl Property for AddsBack {
         let a = edgy(0, 1000).draw(c);
         let b = words(0, 1000).draw(c);
         note!(why, a, b);
-        verify_that!(why, (a + b) - b, eq(a))
+        verify_that_why!(why, (a + b) - b, eq(a))
     }
 }
 
@@ -108,7 +108,7 @@ nothing more is known.
 - **Proofs:** the generators' contracts (`gives`, the ranges of `word` and `draw`), with
   `proofs/Invariants.antt`'s loop invariants.
 - **Tests:** `crates/rattle/check/tests` (a package of its own, since its tests use `expect`, whose own
-  tests use `check`) checks with `assert_that!` that shrinking reaches the least failing case through
+  tests use `check`) checks with `assert_that_panics!` that shrinking reaches the least failing case through
   each combinator: a list shrinks to its one least failing item, `edgy` finds its top edge and its least
   power of two, `pick`, `one_of` and pairs shrink to their least.
 - **Mutation testing:** `tools/python/mutants.py check`.
