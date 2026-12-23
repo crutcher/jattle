@@ -2,7 +2,7 @@
 
 For [RFC 11](../../rfcs/11-proofs-about-programs.md). 2026-12-23. Found while working out the rule for `while`
 in [program-logic.md](program-logic.md). **Neither is filed.** The first is a candidate for a quick fix, beside
-quick fix 15. The second is for the Julia patches work to judge.
+quick fix 15 (#962), whose fix changes the same clauses. The second is for the Julia patches work to judge.
 
 A `while` loop's condition can hold a `break` or a `continue`: `while (x = next(); x == 0 && break; x < 9)`. So
 can what a `for` loop goes over. Which loop do they belong to? Julia's lowering answers. A `while` becomes

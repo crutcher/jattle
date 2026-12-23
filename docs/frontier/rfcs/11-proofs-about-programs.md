@@ -120,8 +120,8 @@ missed. The credit there goes to the questions asked more than to the proof.
 - **A diff shows that two answers differ, not which one is wrong.** For that, someone had to say what `<:` means
   (#541, ADR 0001).
 - **It works in both directions.** Writing one page of documentation found that Verne drops the label and value
-  of 1.14's labelled jumps (quick fix 15). Writing one proof rule found that a `break` in a loop's condition or
-  iterator leaves the wrong loop, and, beside it, a regression in Julia 1.14
+  of 1.14's labelled jumps (quick fix 15, now #962). Writing one proof rule found that a `break` in a loop's
+  condition or iterator leaves the wrong loop, and, beside it, a regression in Julia 1.14
   ([loop-conditions.md](../reviews/11/loop-conditions.md)). In both of Verne's cases the two semantics agree
   with each other, so `lower-refines` holds and can't see them.
 
@@ -427,8 +427,8 @@ won't change until M9 brings `where`.
 `lower/proofs/`. Claims about programs need RFC 04's items 2 and 4 and #346, claims about functions its item 8,
 and use outside the crate its Proposal 6. The frame lemmas can go into `dispatch/lemmas/` now.
 
-**The two faults: now,** whatever the verdict. Verne runs labelled jumps (quick fix 15) and a `break` in a
-loop's head wrong without a word. Model them, or refuse them as `unsupported`.
+**The two faults: now,** whatever the verdict. Verne runs labelled jumps (#962) and a `break` in a loop's head
+wrong without a word. Model them, or refuse them as `unsupported`.
 
 *Forecast*, the cost of deciding late: the gap between `eval_ir` and `reval` widens with each milestone, and
 hand-written models of Base grow without a language semantics under them.
@@ -490,7 +490,7 @@ hand-written models of Base grow without a language semantics under them.
   is its kind of check.
 - **RFC 10, a performance runway:** its stage 4 needs the same small IR type checker that semantic type
   stability needs.
-- **Quick fix 15:** `reval` and `lower` drop a jump's label and value. The `break` in a loop's head
+- **Quick fix 15 (#962):** `reval` and `lower` drop a jump's label and value. The `break` in a loop's head
   ([loop-conditions.md](../reviews/11/loop-conditions.md)) is in the same clauses, so fix the two together.
 - **#864:** the name of its monad in four files should be `ExceptT E (State S)`
   ([haskell.md](../reviews/11/haskell.md)).
@@ -500,7 +500,7 @@ hand-written models of Base grow without a language semantics under them.
 - The page on `<:`, as `docs/semantics/subtyping.md` or on a site, when *(b)* is chosen.
 - An issue under #101 for the program logic, with its first two rules as the first task.
 - A PR putting the frame lemmas in `dispatch/lemmas/`, and an issue for `SameBelow` in `types`.
-- An issue for the loop-head fault, with quick fix 15.
+- The loop-head fault added to #962, whose fix changes the same clauses.
 - #356 narrowed to the semantic type-stability statement.
 - A later issue for the generated reference, once RFC 08's version data exists.
 
