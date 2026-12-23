@@ -8,7 +8,7 @@ page says what each is for and when an agent reaches for it.
 |---|---|---|---|
 | [`python/`](python) | most tools: the checks, generators, trackers and the difftest harness | `toolkit` (root, Julia, Rattle tables), `devout` (`.dev` output), `spec_lex`/`spec_parse`/`spec_tree`, `kinds`, `classes`; listed in `python/pyproject.toml` | `python3 -m unittest discover -s tools/python -p '*_test.py'` |
 | [`julia/`](julia) | the generators that read Julia itself, and the difftest oracles (`julia/difftest/`) | `julia/difftest/oracle.jl` | `tools/python/generated.py --check` reruns the generators; the difftests run the oracles |
-| [`shell/`](shell) | `presubmit.sh` (and `presubmit_snapshot.sh`, the same on a commit in a sibling worktree, #794), `julia_probe.sh`, `compare_julia.sh` (a program through Julia and verne, outputs compared as the conformance reports compare them, #794), `spec_check.sh` | | the presubmit runs them |
+| [`shell/`](shell) | `presubmit.sh` (and `presubmit_snapshot.sh`, the same on a commit in a sibling worktree, #794), `julia_probe.sh`, `compare_julia.sh` (a program through Julia and verne, outputs compared as the conformance reports compare them, #794), `ship.sh` (push, PR and squash-merge of a branch whose HEAD passed presubmit, #794), `spec_check.sh` | | the presubmit runs them |
 | [`typescript/`](typescript) | none yet: [its README](typescript/README.md) is the convention the first follows | `typescript/lib/` | `npm --prefix tools/typescript test` |
 
 `tools/reference_julia` names the one Julia version every tool uses. Every tool runs from the
