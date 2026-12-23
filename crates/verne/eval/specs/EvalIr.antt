@@ -315,10 +315,10 @@ branch v l m = (decide v l, m)
 -- other global isn't supported yet.
 abbrev pub store : Target → Value → MS Machine Control
 store (to_slot s) v m = (done next, put_slot s (some v) m)
-store (to_global main n) v m =
-  cond (assignable (find n (Process.globals (Machine.process m))))
-    (done next, with_process (set_globals (pr.assign n v (Process.globals (Machine.process m))) (Machine.process m)) m)
-    (stop (pr.assign_error n (find n (Process.globals (Machine.process m)))), m)
+store (to_global main n) v m = zoom machine_process (λ p.
+  cond (assignable (find n (Process.globals p)))
+    (done next, set_globals (pr.assign n v (Process.globals p)) p)
+    (stop (pr.assign_error n (find n (Process.globals p))), p)) m
 store (to_global other n) v m = (stop unsupported, m)
 
 abbrev pub rhs_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Value
@@ -335,25 +335,23 @@ defined s m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) [ | som
 -- one already; refused if `f` holds another value (Julia: "cannot define function f; it already has a
 -- value") or is imported.
 abbrev pub declare_m : List ℕ → MS Machine Control
-declare_m f m =
-  let p = Machine.process m in
+declare_m f m = zoom machine_process (λ p.
   cond (ltb (length (pr.Defs.decls (Process.defs p))) (2 ^ 32) && ltb (suc (pr.Defs.world (Process.defs p))) (2 ^ 64))
     (elim (d.binding_case (find f (Process.globals p))) [
-      | zero ↦ (done next, with_process (pr.set_defs (d.declare_defs (Process.defs p) f)
-          (set_globals (pr.define_const f (function (length (pr.Defs.decls (Process.defs p))) f) (Process.globals p)) p)) m)
-      | suc k ↦ cond (eqb k 0) (done next, m) (cond (eqb k 1) (stop (d.cannot_define f), m) (stop unsupported, m))
+      | zero ↦ (done next, pr.set_defs (d.declare_defs (Process.defs p) f)
+          (set_globals (pr.define_const f (function (length (pr.Defs.decls (Process.defs p))) f) (Process.globals p)) p))
+      | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (stop unsupported, p))
     ])
-    (stop unsupported, m)
+    (stop unsupported, p)) m
 
 -- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655).
 abbrev pub define_vals : Node → List Value → ℕ → Bool → MS Machine Control
-define_vals dl vs b va m =
-  let p = Machine.process m in
+define_vals dl vs b va m = zoom machine_process (λ p.
   elim (d.type_handles vs []) [
     | some hs ↦ (cond (d.define_defs (Process.defs p) dl hs b va).1 (done next) (stop unsupported),
-        with_process (pr.set_defs (d.define_defs (Process.defs p) dl hs b va).0 p) m)
-    | none ↦ (stop unsupported, m)
-  ]
+        pr.set_defs (d.define_defs (Process.defs p) dl hs b va).0 p)
+    | none ↦ (stop unsupported, p)
+  ]) m
 
 -- Whether body `b` of a program's takes the rest of a call's arguments as a tuple (#739).
 abbrev pub isva_at : Option (List CodeInfo) → ℕ → Bool
@@ -372,8 +370,7 @@ define_m ci f ts b va m =
 -- to it as a constant. Past a 32-bit declaration index nothing changes; past a 32-bit handle the name
 -- isn't bound. Either isn't supported.
 abbrev pub new_type : List ℕ → Decl → MS Machine Control
-new_type t dc m =
-  let p = Machine.process m in
+new_type t dc m = zoom machine_process (λ p.
   let defs = Process.defs p in
   let dn = length (pr.Defs.decls defs) in
   cond (ltb dn (2 ^ 32))
@@ -381,9 +378,9 @@ new_type t dc m =
      let defs2 : pr.Defs = record { store = st.0; decls = pr.Defs.decls defs ++ (dc ∷ []);
        table = pr.Defs.table defs; world = pr.Defs.world defs } in
      cond (ltb st.1 (2 ^ 32))
-       (done next, with_process (set_globals (pr.define_const t (typ st.1 t) (Process.globals p)) (pr.set_defs defs2 p)) m)
-       (stop unsupported, with_process (pr.set_defs defs2 p) m))
-    (stop unsupported, m)
+       (done next, set_globals (pr.define_const t (typ st.1 t) (Process.globals p)) (pr.set_defs defs2 p))
+       (stop unsupported, pr.set_defs defs2 p))
+    (stop unsupported, p)) m
 
 -- A type declared by `dc` (#740): the same declaration again keeps the old type; any other makes a
 -- new one and rebinds `t`, as 1.14 does. A name holding another kind of value isn't supported yet.
