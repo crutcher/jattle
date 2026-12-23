@@ -76,13 +76,49 @@ impl Model for RCtx {
 #[derive(Drop)]
 pub enum Vals {
     Got(Vec<Value>),
-    Stopped(Flow),
+    Threw(Exception),
+    Broke,
+    Continued,
+    Returned(Value),
+    Starved,
 }
 
 impl Model for Vals {
     ghost Value = { rv.Vals };
-    ghost Got = { st.done };
-    ghost Stopped = { st.stop };
+    ghost Got = { rv.value };
+    ghost Threw = { rv.threw };
+    ghost Broke = { rv.broke };
+    ghost Continued = { rv.continued };
+    ghost Returned = { rv.returned };
+    ghost Starved = { rv.starved };
+}
+
+/// A flow that isn't a value, as a list's result (`rv.stop_vals`).
+fn stop_vals(fl: Flow) -> Vals
+    ensures { result ≡ rv.stop_vals fl }
+{
+    match fl {
+        Flow::Val(_) => Vals::Got(Vec::new()),
+        Flow::Threw(y) => Vals::Threw(y),
+        Flow::Broke => Vals::Broke,
+        Flow::Continued => Vals::Continued,
+        Flow::Returned(v) => Vals::Returned(v),
+        Flow::Starved => Vals::Starved,
+    }
+}
+
+/// A list's result that isn't values, as a flow (`rv.vals_flow`).
+fn vals_flow(vs: Vals) -> Flow
+    ensures { result ≡ rv.vals_flow vs }
+{
+    match vs {
+        Vals::Got(_) => Flow::Val(Value::Nothing),
+        Vals::Threw(y) => Flow::Threw(y),
+        Vals::Broke => Flow::Broke,
+        Vals::Continued => Flow::Continued,
+        Vals::Returned(v) => Flow::Returned(v),
+        Vals::Starved => Flow::Starved,
+    }
 }
 
 fn copy(bytes: &[u8]) -> Vec<u8>
@@ -168,7 +204,7 @@ fn cons_vals(v: Value, rest: Vals) -> Vals
             }
             Vals::Got(all)
         }
-        Vals::Stopped(x) => Vals::Stopped(x),
+        other => other,
     }
 }
 
@@ -185,7 +221,7 @@ fn values_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Vals
                 let more = values_r(f, c, rest, s);
                 cons_vals(v, more)
             }
-            other => Vals::Stopped(other),
+            other => stop_vals(other),
         },
     }
 }
@@ -217,7 +253,7 @@ fn call_vals(n: &[u8], vals: Vals, s: &mut RState) -> Flow
 {
     match vals {
         Vals::Got(vs) => invoke_r(n, vs, s),
-        Vals::Stopped(x) => x,
+        other => vals_flow(other),
     }
 }
 
@@ -240,7 +276,7 @@ fn value_vals(v: Value, vals: Vals, s: &mut RState) -> Flow
 {
     match vals {
         Vals::Got(vs) => value_call_r(v, vs, s),
-        Vals::Stopped(x) => x,
+        other => vals_flow(other),
     }
 }
 
@@ -412,7 +448,7 @@ fn args_r(f: u64, c: &RCtx, rev: Vec<RArg>, s: &mut RState) -> Vals
                 let more = args_r(f, c, rest, s);
                 cons_vals(v, more)
             }
-            other => Vals::Stopped(other),
+            other => stop_vals(other),
         },
     }
 }
@@ -438,17 +474,17 @@ fn kw_r(f: u64, c: &RCtx, g: &[u8], rev: Vec<CallArg>, s: &mut RState) -> Flow
     match prep_r(f, c, rev, s, &mut blks) {
         Prep::Halted(fl) => fl,
         Prep::Prepped(ks, ps) => match args_r(f, c, ks, s) {
-            Vals::Stopped(fl) => fl,
             Vals::Got(kv) => match values_r(f, c, blks, s) {
-                Vals::Stopped(fl) => fl,
                 Vals::Got(bv) => match invoke_r(b"tuple", append_vals(kv, bv), s) {
                     Flow::Val(_) => match args_r(f, c, ps, s) {
-                        Vals::Stopped(fl) => fl,
                         Vals::Got(_) => Flow::Threw(eval::eval_ir::kw_read_error(&eval::eval_ir::read_global(g, &s.process))),
+                        other => vals_flow(other),
                     },
                     other => other,
                 },
+                other => vals_flow(other),
             },
+            other => vals_flow(other),
         },
     }
 }
@@ -472,7 +508,7 @@ fn apply_vals(vals: Vals, s: &mut RState) -> Flow
 {
     match vals {
         Vals::Got(vs) => flow_of(eval::reflect::apply_type_d(&vs, &mut s.process.defs)),
-        Vals::Stopped(x) => x,
+        other => vals_flow(other),
     }
 }
 
@@ -499,7 +535,7 @@ fn set_vals(vals: Vals, s: &mut RState) -> Flow
                 other => other,
             }
         }
-        Vals::Stopped(x) => x,
+        other => vals_flow(other),
     }
 }
 
@@ -544,7 +580,7 @@ fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut
                     let more = indices_r(f, c, t, k.saturating_add(1), m, rest, s);
                     cons_vals(v, more)
                 }
-                other => Vals::Stopped(other),
+                other => stop_vals(other),
             }
         }
     }
@@ -954,7 +990,7 @@ fn destructure_r(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState) -> Flow
                     Flow::Val(_) => invoke_r(b"tuple", ws, s),
                     other => other,
                 },
-                Vals::Stopped(x) => x,
+                other => vals_flow(other),
             };
         }
     }
