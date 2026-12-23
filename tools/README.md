@@ -41,7 +41,8 @@ tests among its static checks (`--static`, about ten seconds).
 
 | Tool | What it is for |
 |---|---|
-| `crate_docs.py` | Checks each crate's README against `docs/CRATES.md`'s baseline for its kind (library, test package, binary): the title, and the sections it requires. Presubmit runs it. |
+| `crate_docs.py` | Checks each crate's README against `docs/CRATES.md`'s baseline for its kind (library, test package, binary): the title, and the sections it requires; and that every container level of `crates/` has a README linking what it holds (#770). Presubmit runs it. |
+| `crate_dirs.py` | Where each crate is (#778): `crate_dirs()`, `crate_path(NAME)`, `crate_dir(NAME)` and `label(NAME)` in Python, `crate_dirs.py NAME` in shell and Julia. Every tool finds crates through it, so that moving a crate between groups (`rattle/`, `math/`, `util/`, `verne/`) needs no tool to change; `crate_dirs_test.py` fails if a tool writes a `crates/NAME` path itself. |
 | `crate_size.py` | Lines of code, specs and proofs per crate, largest first, with a warning past the budget (presubmit runs it); `--time CRATE` times an edit's reproof. AGENTS.md's rule on splitting crates rests on it (#143). |
 | `lemmas.py` | Finds lemmas by name or by the symbols they state, across AnTT's, Rattle's and Verne's libraries, the widest-reaching first. Run it before proving a general lemma. |
 | `goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. |

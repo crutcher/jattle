@@ -24,10 +24,13 @@ printf 'pub mod facts\npub mod lexer\npub mod syntax\npub mod Try\n' > "$project
 python3 - "$root" "$project/src" <<'PY'
 import contextlib, pathlib, re, sys
 root, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root / "tools" / "python"))
+from crate_dirs import crate_dirs
+dirs = crate_dirs()
 outside = {}
 for crate in ("lexer", "syntax"):
   with open(out / crate / "types.antt", "w") as f, contextlib.redirect_stdout(f):
-    src = root / "crates" / crate / "src"
+    src = root / dirs[crate] / "src"
     print("-- Made by tools/shell/spec_check.sh from the crate's source, as Rattle would make it.")
     print("from Prim.Native.Nat use ℕ")
     print("from std.Bool use Bool")
@@ -94,11 +97,11 @@ for crate in ("lexer", "syntax"):
 PY
 for crate in lexer syntax; do
   printf 'pub mod types\npub mod specs\n' > "$project/src/$crate.antt"
-  cp -r "$root/crates/$crate/specs" "$project/src/$crate/specs"
+  cp -r "$root/$(python3 "$root/tools/python/crate_dirs.py" "$crate")/specs" "$project/src/$crate/specs"
   mv "$project/src/$crate/specs/Lib.antt" "$project/src/$crate/specs.antt"
   # `Impls.antt` holds a crate's trait impls' specs, which Rattle loads beside the module tree, not in it.
   rm -f "$project/src/$crate/specs/Impls.antt"
-  cp -r "$root/crates/$crate/lemmas" "$project/src/$crate/specs/Lemmas"
+  cp -r "$root/$(python3 "$root/tools/python/crate_dirs.py" "$crate")/lemmas" "$project/src/$crate/specs/Lemmas"
   # A lemma that leans on Rattle's own library (`Rattle.core`) can't be checked by AnTT alone: leave it
   # out, and say so. The specs, which the spec tools evaluate, don't need the lemmas; Bazel checks them.
   # So is a lemma that uses one left out, until none is left to leave out.
@@ -125,8 +128,9 @@ done
 mkdir -p "$project/src/facts/specs"
 printf 'pub mod specs\n' > "$project/src/facts.antt"
 printf 'pub mod Lemmas\n' > "$project/src/facts/specs.antt"
-cp -r "$root/crates/facts/lemmas" "$project/src/facts/specs/Lemmas"
-cp "$root/crates/facts/specs/Lemmas.antt" "$project/src/facts/specs/Lemmas.antt"
+facts="$root/$(python3 "$root/tools/python/crate_dirs.py" facts)"
+cp -r "$facts/lemmas" "$project/src/facts/specs/Lemmas"
+cp "$facts/specs/Lemmas.antt" "$project/src/facts/specs/Lemmas.antt"
 for lemma in "$project/src/facts/specs/Lemmas"/*.antt; do
   if grep -qE '^from (Rattle\.core\.|RattleGenerated)' "$lemma"; then
     name=$(basename "$lemma" .antt)

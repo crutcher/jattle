@@ -32,6 +32,7 @@ import time
 
 from toolkit import ROOT
 from toolkit import JULIA
+from crate_dirs import crate_path
 # How long one case may take in Julia, in seconds, before the run stops as hung (the first case includes
 # Julia's start and compiling).
 JULIA_PATIENCE = int(os.environ.get("DIFFTEST_PATIENCE", "300"))
@@ -1457,8 +1458,8 @@ def size(n):
 
 CRATES = {
     "bigfloat": {
-        "driver": "//crates/bigfloat/driver:bigfloat_driver_unproved",
-        "binary": "bazel-bin/crates/bigfloat/driver/bigfloat_driver_unproved",
+        "driver": f"//{crate_path('bigfloat')}/driver:bigfloat_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('bigfloat')}/driver/bigfloat_driver_unproved",
         "ops": {
             "frombig": ["int", "precision", "bfmode"],
             "mul": ["int", "precision", "int", "precision", "precision", "bfmode"],
@@ -1481,8 +1482,8 @@ CRATES = {
         },
     },
     "syntax": {
-        "driver": "//crates/syntax/driver:syntax_driver_unproved",
-        "binary": "bazel-bin/crates/syntax/driver/syntax_driver_unproved",
+        "driver": f"//{crate_path('syntax')}/driver:syntax_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('syntax')}/driver/syntax_driver_unproved",
         "ops": {
             "float": ["floatlit"],
             "unescape": ["esctext"],
@@ -1495,16 +1496,16 @@ CRATES = {
         },
     },
     "ast": {
-        "driver": "//crates/ast/driver:ast_driver_unproved",
-        "binary": "bazel-bin/crates/ast/driver/ast_driver_unproved",
+        "driver": f"//{crate_path('ast')}/driver:ast_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('ast')}/driver/ast_driver_unproved",
         "ops": {
             "expr": ["astprog"],
             "symbol": ["nametext"],
         },
     },
     "cli": {
-        "driver": "//crates/cli/driver:cli_driver_unproved",
-        "binary": "bazel-bin/crates/cli/driver/cli_driver_unproved",
+        "driver": f"//{crate_path('cli')}/driver:cli_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('cli')}/driver/cli_driver_unproved",
         "ops": {
             "showerror": ["reporttext"],
             "showerrorany": ["source"],
@@ -1513,8 +1514,8 @@ CRATES = {
         },
     },
     "types": {
-        "driver": "//crates/types/driver:types_driver_unproved",
-        "binary": "bazel-bin/crates/types/driver/types_driver_unproved",
+        "driver": f"//{crate_path('types')}/driver:types_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('types')}/driver/types_driver_unproved",
         "ops": {
             "normal": ["typeprog"],
             "idem": ["typeprog"],
@@ -1528,16 +1529,16 @@ CRATES = {
         },
     },
     "lower": {
-        "driver": "//crates/lower/driver:lower_driver_unproved",
-        "binary": "bazel-bin/crates/lower/driver/lower_driver_unproved",
+        "driver": f"//{crate_path('lower')}/driver:lower_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('lower')}/driver/lower_driver_unproved",
         "ops": {
             "scopes": ["scopeknown", "scopetle"],
             "run": ["lowerrun"],
         },
     },
     "eval": {
-        "driver": "//crates/eval/driver:eval_driver_unproved",
-        "binary": "bazel-bin/crates/eval/driver/eval_driver_unproved",
+        "driver": f"//{crate_path('eval')}/driver:eval_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('eval')}/driver/eval_driver_unproved",
         "ops": {
             "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
             "run": ["m4prog"],
@@ -1545,8 +1546,8 @@ CRATES = {
         },
     },
     "base": {
-        "driver": "//crates/base/driver:base_driver_unproved",
-        "binary": "bazel-bin/crates/base/driver/base_driver_unproved",
+        "driver": f"//{crate_path('base')}/driver:base_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('base')}/driver/base_driver_unproved",
         "ops": {
             "fshort": ["f64bits", "word"],
             "printi": ["intnear", "word"],
@@ -1588,8 +1589,8 @@ CRATES = {
         },
     },
     "bigint": {
-        "driver": "//crates/bigint/driver:bigint_driver_unproved",
-        "binary": "bazel-bin/crates/bigint/driver/bigint_driver_unproved",
+        "driver": f"//{crate_path('bigint')}/driver:bigint_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('bigint')}/driver/bigint_driver_unproved",
         "ops": {
             "add": ["int", "int"],
             "sub": ["int", "int"],
@@ -1626,8 +1627,8 @@ CRATES = {
         "same": {"sub", "lt", "eq", "add", "div", "rem", "fld", "mod", "cld", "gcd", "and", "or", "xor"},
     },
     "nat": {
-        "driver": "//crates/nat/driver:nat_driver_unproved",
-        "binary": "bazel-bin/crates/nat/driver/nat_driver_unproved",
+        "driver": f"//{crate_path('nat')}/driver:nat_driver_unproved",
+        "binary": f"bazel-bin/{crate_path('nat')}/driver/nat_driver_unproved",
         "ops": {
             "add": ["nat", "nat"],
             "sub": ["nat", "nat"],

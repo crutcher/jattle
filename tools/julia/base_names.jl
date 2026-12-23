@@ -92,6 +92,8 @@ unfoldable pub is_base_export : List ℕ → Bool
 is_base_export n = in_flat n base_names-LENS base_names-BYTES
 """
 
-write(joinpath(ROOT, "crates/eval/src/base_names.rt"), take!(code))
-write(joinpath(ROOT, "crates/eval/specs/BaseNames.antt"), spec)
+# A crate's directory, wherever its group puts it (#778).
+crate_path(name) = readchomp(`python3 $(joinpath(dirname(dirname(@__DIR__)), "tools", "python", "crate_dirs.py")) $name`)
+write(joinpath(ROOT, crate_path("eval"), "src", "base_names.rt"), take!(code))
+write(joinpath(ROOT, crate_path("eval"), "specs", "BaseNames.antt"), spec)
 println("$(length(exported)) names, $(length(BYTES)) bytes")

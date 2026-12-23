@@ -101,7 +101,7 @@ def main():
     for name in args.time:
         matches = by_name.get(name.rstrip("/"), [])
         if len(matches) != 1:
-            sys.exit(f"error: {name} names {len(matches)} crates: give its package, as crates/nat/laws")
+            sys.exit(f"error: {name} names {len(matches)} crates: give its package's path")
         package, target = matches[0]
         seconds = reproof_seconds(package, target)
         print(f"{package}: an edit reproves in {seconds:.0f} s")

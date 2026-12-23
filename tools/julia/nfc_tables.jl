@@ -103,7 +103,9 @@ table("DECOMP_DATA", "Their NFDs, one after another.", data)
 table("COMP_FIRST", "The primary composites' first code points: $(length(comps)).", [c[1] for c in comps])
 table("COMP_SECOND", "Their second code points.", [c[2] for c in comps])
 table("COMP_RESULT", "The composites.", [c[3] for c in comps])
-write(joinpath(dirname(dirname(@__DIR__)), "crates", "normalize", "src", "tables.rt"), take!(io))
+# A crate's directory, wherever its group puts it (#778).
+crate_path(name) = readchomp(`python3 $(joinpath(dirname(dirname(@__DIR__)), "tools", "python", "crate_dirs.py")) $name`)
+write(joinpath(dirname(dirname(@__DIR__)), crate_path("normalize"), "src", "tables.rt"), take!(io))
 println("$(length(ranges)) class ranges, $(length(keys)) decompositions ($(length(data)) code points), $(length(comps)) compositions")
 
 # Samples for the tests (#526): inputs and their NFC, as Julia gives it. Every primary composite from its
@@ -144,5 +146,5 @@ function stable(name, xs)
     println(sio, "\n];\n")
 end
 stable("SAMPLE_IN_LENS", inlens); stable("SAMPLE_IN", ins); stable("SAMPLE_OUT_LENS", outlens); stable("SAMPLE_OUT", outs)
-write(joinpath(dirname(dirname(@__DIR__)), "crates", "normalize", "src", "samples.rt"), take!(sio))
+write(joinpath(dirname(dirname(@__DIR__)), crate_path("normalize"), "src", "samples.rt"), take!(sio))
 println("$(length(samples)) samples")

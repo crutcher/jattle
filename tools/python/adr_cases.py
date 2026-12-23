@@ -16,6 +16,7 @@ import re
 import sys
 
 from toolkit import ROOT
+from crate_dirs import crate_dir, crate_dirs, crate_path, label
 
 ADR = ROOT / "adr" / "0001-fix-proven-julia-bugs"
 
@@ -23,22 +24,22 @@ ADR = ROOT / "adr" / "0001-fix-proven-julia-bugs"
 CASES = [
     ("0001", "0001-overlong-utf8-after-word.md", 45,
      "The lexer throws on a word followed by an overlong UTF-8 encoding (closed: fixed in Julia 1.14)",
-     ["crates/lexer/README.md"]),
+     [f"{crate_path('lexer')}/README.md"]),
     ("0002", "0002-prime-after-closing-delimiter.md", 47,
      "A `'` after a closing quote opens a character, swallowing the code after it",
-     ["tools/python/spec_lex.py", "tools/python/spec_parse.py", "tools/python/difftest.py", "tests/conformance/fixed/README.md", "crates/lexer/README.md"]),
+     ["tools/python/spec_lex.py", "tools/python/spec_parse.py", "tools/python/difftest.py", "tests/conformance/fixed/README.md", f"{crate_path('lexer')}/README.md"]),
     ("0003", "0003-prime-after-suffixed-prime.md", 370,
      "A `'` after a suffixed adjoint opens a character, swallowing the code after it (new in 1.14)",
      ["tools/python/spec_lex.py", "tests/conformance/fixed/README.md"]),
     ("0004", "0004-unsound-tuples-of-unions.md", 540,
      "`<:` is unsound on tuples of unions",
-     ["crates/types/src/subtype/tests.rt", "crates/types/PROOFS.md"]),
+     [f"{crate_path('types')}/src/subtype/tests.rt", f"{crate_path('types')}/PROOFS.md"]),
     ("0005", "0005-no-vararg-length-split.md", 579,
      "`<:` doesn't split a `Vararg` on the left by length",
-     ["crates/types/src/subtype/tests.rt", "crates/types/PROOFS.md"]),
+     [f"{crate_path('types')}/src/subtype/tests.rt", f"{crate_path('types')}/PROOFS.md"]),
     ("0006", "0006-kind-cover-over-tuples.md", 598,
      "`<:` isn't transitive through `Type{T}`'s kind cover over tuples",
-     ["crates/types/src/subtype/tests.rt", "crates/types/PROOFS.md"]),
+     [f"{crate_path('types')}/src/subtype/tests.rt", f"{crate_path('types')}/PROOFS.md"]),
 ]
 
 

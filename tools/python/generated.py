@@ -16,26 +16,27 @@ import subprocess
 import sys
 
 from toolkit import ROOT, have_reference_julia, reference_julia
+from crate_dirs import crate_dir, crate_dirs, crate_path, label
 
 # (generator, how to run it, outputs, needs): needs is None, "julia" (the reference Julia), or a reason
 # it can't be rerun as a check.
 GENERATORS = [
     ("tools/python/kinds.py", ["python3", "tools/python/kinds.py"],
-     ["crates/lexer/src/kinds.rt", "crates/lexer/specs/Kinds.antt", "crates/lexer/lemmas/Kinds.antt", "crates/lexer/proofs/Kinds.antt"], None),
-    ("crates/syntax/matchers/names.py", ["python3", "crates/syntax/matchers/names.py"],
-     ["crates/lexer/src/names.rt", "crates/syntax/matchers/src/names.rt"], None),
+     [f"{crate_path('lexer')}/src/kinds.rt", f"{crate_path('lexer')}/specs/Kinds.antt", f"{crate_path('lexer')}/lemmas/Kinds.antt", f"{crate_path('lexer')}/proofs/Kinds.antt"], None),
+    (f"{crate_path('syntax')}/matchers/names.py", ["python3", f"{crate_path('syntax')}/matchers/names.py"],
+     [f"{crate_path('lexer')}/src/names.rt", f"{crate_path('syntax')}/matchers/src/names.rt"], None),
     ("tools/python/classes.py", ["python3", "tools/python/classes.py"],
-     ["crates/syntax/specs/Classes.antt", "crates/syntax/src/classes.rt", "crates/syntax/lemmas/Classes.antt"], "julia"),
+     [f"{crate_path('syntax')}/specs/Classes.antt", f"{crate_path('syntax')}/src/classes.rt", f"{crate_path('syntax')}/lemmas/Classes.antt"], "julia"),
     ("tools/julia/unicode_tables.jl", ["julia", "--startup-file=no", "tools/julia/unicode_tables.jl"],
-     ["crates/lexer/specs/Unicode.antt", "crates/lexer/src/unicode.rt", "crates/lexer/proofs/UnicodeTables.antt"], "julia"),
+     [f"{crate_path('lexer')}/specs/Unicode.antt", f"{crate_path('lexer')}/src/unicode.rt", f"{crate_path('lexer')}/proofs/UnicodeTables.antt"], "julia"),
     ("tools/julia/base_names.jl", ["julia", "--startup-file=no", "tools/julia/base_names.jl"],
-     ["crates/eval/src/base_names.rt", "crates/eval/specs/BaseNames.antt"], "julia"),
+     [f"{crate_path('eval')}/src/base_names.rt", f"{crate_path('eval')}/specs/BaseNames.antt"], "julia"),
     ("tools/julia/builtin_types.jl", ["julia", "--startup-file=no", "tools/julia/builtin_types.jl"],
-     ["crates/types/src/builtins.rt"], "julia"),
+     [f"{crate_path('types')}/src/builtins.rt"], "julia"),
     ("tools/julia/nfc_tables.jl", ["julia", "--startup-file=no", "tools/julia/nfc_tables.jl"],
-     ["crates/normalize/src/tables.rt", "crates/normalize/src/samples.rt"], "julia"),
+     [f"{crate_path('normalize')}/src/tables.rt", f"{crate_path('normalize')}/src/samples.rt"], "julia"),
     ("tools/python/answer_unfolded.py", None,
-     ["crates/lexer/proofs/LexerUnfolded.antt", "crates/lexer/proofs/LiteralsUnfolded.antt", "crates/lexer/proofs/OpsUnfolded.antt"],
+     [f"{crate_path('lexer')}/proofs/LexerUnfolded.antt", f"{crate_path('lexer')}/proofs/LiteralsUnfolded.antt", f"{crate_path('lexer')}/proofs/OpsUnfolded.antt"],
      "answers the goals `lexer.dev` reports open, so a rerun needs the three files emptied and a Bazel run"),
 ]
 

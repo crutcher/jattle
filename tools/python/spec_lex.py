@@ -19,6 +19,7 @@ from toolkit import JULIA, AnttError, antt_nf, first_difference, rattle_variants
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
 from julia_names import julia_token_name
+from crate_dirs import crate_dir, crate_dirs, crate_path, label
 
 def named(text, tokens):
     """Tokens (kind, code point, length) over a text, as Julia 1.14 names them (julia_token_name)."""
@@ -42,7 +43,7 @@ def spec_tokens(texts):
 
 def binary_tokens(texts):
     lexer = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
-    kinds = rattle_variants(ROOT + "/crates/lexer/src/token.rt", "Kind")
+    kinds = rattle_variants(ROOT + "/" + crate_path("lexer") + "/src/token.rt", "Kind")
     results = []
     for text in texts:
         out = subprocess.run([lexer], input=bytes(text), capture_output=True, check=True).stdout.decode()
