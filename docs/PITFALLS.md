@@ -386,7 +386,7 @@ belongs to.
   (`tools/julia/difftest/lower.jl`) uses JuliaLowering, which the project follows. Probe with a file name,
   and with a logger installed, as the oracle runs it: without one, a statement JuliaLowering can't
   lower (an `&x`, #405) falls back to flisp, with flisp's message and order. Probe through the
-  oracle's own `scopes` function to be sure.
+  oracle's own `scopes` function to be sure: `tools/shell/lower_probe.sh` does (#794).
 - **Fuel that drops by one is wrong for a recursion that starts again on another handle.** `cover`'s
   `Type{t}` case asks whether `t` equals `u` with one step less, but `t` comes from the other side
   and can be as deep as the store, so equality was cut short and answered wrongly on a raw store
