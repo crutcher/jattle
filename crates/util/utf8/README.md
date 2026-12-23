@@ -21,10 +21,12 @@ counting columns.
 | `valid_text(text)` | `specs.valid_text text`: every character valid. |
 
 [`specs/Lib.antt`](specs/Lib.antt) has them and the folds over a text's characters that other crates
-state their specs with: `all_from` (a property of each), `sum_chars` (a sum, as `lexer`'s
-`text_width`) and `concat_chars` (a concatenation, as `normalize`'s). [`lemmas/Utf8.antt`](lemmas/Utf8.antt)
-exports their steps (`decode-width`, `valid_text-step`, `sum_chars-step`, `concat_chars-step` and the
-rest) as `Rattle.utf8.specs.Lemmas.Utf8`.
+state their specs with: `all_from` (a property of each, as `valid_text`), `sum_chars` (a sum, as
+`lexer`'s `text_width`) and `concat_chars` (a concatenation, as `cli`'s `indent`). Each is an instance
+of one walk, `fold_from`. [`lemmas/Utf8.antt`](lemmas/Utf8.antt) exports the walk's step
+(`fold_from-step`, which a new fold's step is an instance of), those of the instances
+(`valid_text-step`, `sum_chars-step`, `concat_chars-step`), `decode-width` and the rest as
+`Rattle.utf8.specs.Lemmas.Utf8`.
 
 ## How it is checked
 

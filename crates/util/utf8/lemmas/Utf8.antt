@@ -1,6 +1,6 @@
 -- Facts about decoding, for the proofs of src/utf8.rt.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.utf8.specs use continuations, decode, is_continuation, valid_from, valid_text, wanted, all_from, sum_from, sum_chars, concat_from, concat_chars
+from Rattle.utf8.specs use continuations, decode, is_continuation, valid_text, wanted, fold_from, sum_chars, concat_chars
 from std.List use ◌++◌
 from native.List use take
 from Rattle.utf8.types use Decoded
@@ -41,98 +41,49 @@ pub decode-width : (c : ℕ) (rest : List ℕ) → (1 ≤ (decode c rest).width)
 decode-width c rest = (grind, grind (continuations-le (wanted c) rest))
 
 -- Fuel beyond the text's length changes nothing.
-pub valid_from-fuel : (f g : ℕ) (t : List ℕ) → length t ≤ f → length t ≤ g → valid_from f t ≡ valid_from g t
-valid_from-fuel zero zero t lf lg = refl
-valid_from-fuel zero (suc g) [] lf lg = refl
-valid_from-fuel (suc f) zero [] lf lg = refl
-valid_from-fuel (suc f) (suc g) [] lf lg = refl
-valid_from-fuel (suc f) (suc g) (c ∷ rest) lf lg =
+pub fold_from-fuel : {A : Type 0} (z : A) (h : List ℕ → Decoded → A → A) (f g : ℕ) (t : List ℕ) → length t ≤ f → length t ≤ g
+    → fold_from z h f t ≡ fold_from z h g t
+fold_from-fuel z h zero zero t lf lg = refl
+fold_from-fuel z h zero (suc g) [] lf lg = refl
+fold_from-fuel z h (suc f) zero [] lf lg = refl
+fold_from-fuel z h (suc f) (suc g) [] lf lg = refl
+fold_from-fuel z h (suc f) (suc g) (c ∷ rest) lf lg =
     let w = (decode c rest).width in
     let shorter : length (drop (w - 1) rest) ≤ f = omega (length-drop (w - 1) rest) in
     let shorter_too : length (drop (w - 1) rest) ≤ g = omega (length-drop (w - 1) rest) in
-    ap (λ v. (decode c rest).valid && v) (valid_from-fuel f g (drop (w - 1) rest) shorter shorter_too)
-valid_from-fuel ca0 ca1 (c ∷ rest) lf lg = absurd omega
+    ap (h (take w (c ∷ rest)) (decode c rest)) (fold_from-fuel z h f g (drop (w - 1) rest) shorter shorter_too)
+fold_from-fuel z h ca0 ca1 (c ∷ rest) lf lg = absurd omega
 
--- Walking the text a character at a time.
-pub valid_text-step : (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c
-    → valid_text (drop i text)
-      ≡ ((decode c (drop (suc i) text)).valid && valid_text (drop (i + (decode c (drop (suc i) text)).width) text))
-valid_text-step text i c found =
+-- Walking the text a character at a time. The steps after it are this one, each at its own fold.
+pub fold_from-step : {A : Type 0} (z : A) (h : List ℕ → Decoded → A → A) (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c
+    → fold_from z h (length (drop i text)) (drop i text)
+      ≡ (let d = decode c (drop (suc i) text) in
+         h (take d.width (drop i text)) d (fold_from z h (length (drop (i + d.width) text)) (drop (i + d.width) text)))
+fold_from-step z h text i c found =
     let rest = drop (suc i) text in
     let w = (decode c rest).width in
     let fits = decode-width c rest in
     let shape : drop i text ≡ c ∷ rest = drop_at text i found in
     let joined : drop (w - 1) rest ≡ drop (i + w) text = drop-drop (w - 1) (suc i) text ∙ ap (λ n. drop n text) omega in
     let lengths : length (drop (i + w) text) ≤ length rest = omega (length-drop (i + w) text, length-drop (suc i) text) in
-    rw (shape, joined) (ap (λ v. (decode c rest).valid && v)
-      (valid_from-fuel (length rest) (length (drop (i + w) text)) (drop (i + w) text) lengths (omega)))
+    rw (shape, joined) (ap (h (take w (c ∷ rest)) (decode c rest))
+      (fold_from-fuel z h (length rest) (length (drop (i + w) text)) (drop (i + w) text) lengths (omega)))
+
+pub valid_text-step : (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c
+    → valid_text (drop i text)
+      ≡ ((decode c (drop (suc i) text)).valid && valid_text (drop (i + (decode c (drop (suc i) text)).width) text))
+valid_text-step = fold_from-step true (λ bytes d after. d.valid && after)
 
 pub valid_text-end : (text : List ℕ) (i : ℕ) → length text ≤ i → valid_text (drop i text) ≡ true
 valid_text-end text i beyond = rw (drop_of_length-le text beyond) refl
 
--- `all_from`, as `valid_from`: fuel beyond the text's length changes nothing, and the text is walked a
--- character at a time.
-pub all_from-fuel : (p : Decoded → Bool) (f g : ℕ) (t : List ℕ) → length t ≤ f → length t ≤ g → all_from p f t ≡ all_from p g t
-all_from-fuel p zero zero t lf lg = refl
-all_from-fuel p zero (suc g) [] lf lg = refl
-all_from-fuel p (suc f) zero [] lf lg = refl
-all_from-fuel p (suc f) (suc g) [] lf lg = refl
-all_from-fuel p (suc f) (suc g) (c ∷ rest) lf lg =
-    let w = (decode c rest).width in
-    let shorter : length (drop (w - 1) rest) ≤ f = omega (length-drop (w - 1) rest) in
-    let shorter_too : length (drop (w - 1) rest) ≤ g = omega (length-drop (w - 1) rest) in
-    ap (λ v. p (decode c rest) && v) (all_from-fuel p f g (drop (w - 1) rest) shorter shorter_too)
-all_from-fuel p ca1 ca2 (c ∷ rest) lf lg = absurd omega
-
--- `sum_from` and `concat_from`, as `all_from`: fuel beyond the text's length changes nothing, and the
--- text is walked a character at a time (#533).
-pub sum_from-fuel : (w : Decoded → ℕ) (f g : ℕ) (t : List ℕ) → length t ≤ f → length t ≤ g → sum_from w f t ≡ sum_from w g t
-sum_from-fuel w zero zero t lf lg = refl
-sum_from-fuel w zero (suc g) [] lf lg = refl
-sum_from-fuel w (suc f) zero [] lf lg = refl
-sum_from-fuel w (suc f) (suc g) [] lf lg = refl
-sum_from-fuel w (suc f) (suc g) (c ∷ rest) lf lg =
-    let k = (decode c rest).width in
-    let shorter : length (drop (k - 1) rest) ≤ f = omega (length-drop (k - 1) rest) in
-    let shorter_too : length (drop (k - 1) rest) ≤ g = omega (length-drop (k - 1) rest) in
-    ap (λ v. w (decode c rest) + v) (sum_from-fuel w f g (drop (k - 1) rest) shorter shorter_too)
-sum_from-fuel w ca1 ca2 (c ∷ rest) lf lg = absurd omega
-
 pub sum_chars-step : (w : Decoded → ℕ) (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c
     → sum_chars w (drop i text)
       ≡ w (decode c (drop (suc i) text)) + sum_chars w (drop (i + (decode c (drop (suc i) text)).width) text)
-sum_chars-step w text i c found =
-    let rest = drop (suc i) text in
-    let k = (decode c rest).width in
-    let fits = decode-width c rest in
-    let shape : drop i text ≡ c ∷ rest = drop_at text i found in
-    let joined : drop (k - 1) rest ≡ drop (i + k) text = drop-drop (k - 1) (suc i) text ∙ ap (λ n. drop n text) omega in
-    let lengths : length (drop (i + k) text) ≤ length rest = omega (length-drop (i + k) text, length-drop (suc i) text) in
-    rw (shape, joined) (ap (λ v. w (decode c rest) + v)
-      (sum_from-fuel w (length rest) (length (drop (i + k) text)) (drop (i + k) text) lengths (omega)))
-
-pub concat_from-fuel : (h : List ℕ → Decoded → List ℕ) (f g : ℕ) (t : List ℕ) → length t ≤ f → length t ≤ g → concat_from h f t ≡ concat_from h g t
-concat_from-fuel h zero zero t lf lg = refl
-concat_from-fuel h zero (suc g) [] lf lg = refl
-concat_from-fuel h (suc f) zero [] lf lg = refl
-concat_from-fuel h (suc f) (suc g) [] lf lg = refl
-concat_from-fuel h (suc f) (suc g) (c ∷ rest) lf lg =
-    let k = (decode c rest).width in
-    let shorter : length (drop (k - 1) rest) ≤ f = omega (length-drop (k - 1) rest) in
-    let shorter_too : length (drop (k - 1) rest) ≤ g = omega (length-drop (k - 1) rest) in
-    ap (λ v. h (take k (c ∷ rest)) (decode c rest) ++ v) (concat_from-fuel h f g (drop (k - 1) rest) shorter shorter_too)
-concat_from-fuel h ca1 ca2 (c ∷ rest) lf lg = absurd omega
+sum_chars-step w = fold_from-step 0 (λ bytes d after. w d + after)
 
 pub concat_chars-step : (h : List ℕ → Decoded → List ℕ) (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c
     → concat_chars h (drop i text)
       ≡ h (take (decode c (drop (suc i) text)).width (drop i text)) (decode c (drop (suc i) text))
         ++ concat_chars h (drop (i + (decode c (drop (suc i) text)).width) text)
-concat_chars-step h text i c found =
-    let rest = drop (suc i) text in
-    let k = (decode c rest).width in
-    let fits = decode-width c rest in
-    let shape : drop i text ≡ c ∷ rest = drop_at text i found in
-    let joined : drop (k - 1) rest ≡ drop (i + k) text = drop-drop (k - 1) (suc i) text ∙ ap (λ n. drop n text) omega in
-    let lengths : length (drop (i + k) text) ≤ length rest = omega (length-drop (i + k) text, length-drop (suc i) text) in
-    rw (shape, joined) (ap (λ v. h (take k (c ∷ rest)) (decode c rest) ++ v)
-      (concat_from-fuel h (length rest) (length (drop (i + k) text)) (drop (i + k) text) lengths (omega)))
+concat_chars-step h = fold_from-step [] (λ bytes d after. h bytes d ++ after)
