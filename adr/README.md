@@ -6,10 +6,14 @@ it. A decision that is applied case by case has a file for each case beside it, 
 number, which says what the case was and how the decision applies.
 
 A decision is changed by a new one that replaces it, and never by editing the old one. Cases are
-added as they come.
+added as they come, and a case file may update its own status; only a decision's text is frozen.
 
 | Number | Decision | Status |
 |---|---|---|
 | [0001](0001-fix-proven-julia-bugs/README.md) | Verne may fix a proven bug in Julia instead of copying it | Accepted |
 | [0002](0002-prove-to-a-proxy-at-the-boundary/README.md) | Prove to a proxy at every boundary with the outside world; one thin host per real system | Accepted |
 | [0003](0003-build-our-own-surface/README.md) | Where Rattle's surface is thin, build our own clean library over its machinery | Accepted |
+| [0004](0004-strongest-marks/README.md) | Our own code carries the strongest marks it can prove | Accepted |
+| [0005](0005-test-environments/README.md) | Tests run in named environments, and climb toward proof | Accepted |
+| [0006](0006-rattle-policy/README.md) | Rattle is read-only for now; its gaps are filed as ready-to-file reports | Accepted |
+| [0007](0007-fp-alignment-scope/README.md) | Specs align with standard functional-programming structures, locally | Accepted |

@@ -69,7 +69,7 @@ src/lexer.rt:120: expect_that_io!(tokens.len(), eq(5))
 
 ## The checks
 
-The verbs are googletest-rust's. Each name's suffix says its environment, and each is typed to it, so a check used in the wrong environment fails the build: `_pure` (total, never panics, no I/O: a runner's body), `_why` (pure, into a `Text`: `check`'s properties), `_io` (prints, through a `Recorder`), `_panics` (aborts). `prove_that!` and `prove_true!` take no qualifier: proved at build, they do nothing at run time, so one form fits every environment.
+The verbs are googletest-rust's ([ADR 0005](../../../adr/0005-test-environments/README.md)). Each name's suffix says its environment, and each is typed to it, so a check used in the wrong environment fails the build: `_pure` (total, never panics, no I/O: a runner's body), `_why` (pure, into a `Text`: `check`'s properties), `_io` (prints, through a `Recorder`), `_panics` (aborts). `prove_that!` and `prove_true!` take no qualifier: proved at build, they do nothing at run time, so one form fits every environment.
 
 | Check | On a failure | Gives |
 |---|---|---|
