@@ -1,0 +1,208 @@
+-- RFC 11, 2026-12-23: the triple that program-logic.md recommends, on a toy with the shape of `reval`
+-- (crates/verne/lower/specs/Reval.antt at 1bde1a2): a total interpreter with fuel, whose steps end in a value
+-- or a stop, over any state `S`. `while` counts its iterations from the same fuel, as `while_r` does.
+--
+-- What to look for: no lemma here says that more fuel gives the same answer. The rules don't need one.
+-- `while` here has the bug that `while_r` has at 1bde1a2: a `break` in the condition leaves the loop as a `break`
+-- (loop-conditions.md). The fix changes `t-while` in that one place.
+--
+-- It stands alone: put it at src/Logic.antt, with `pub mod Logic` in src/Lib.antt and an antt-project.json that
+-- mounts AnTT's `std` and `native` libraries with the extension `nat`. `antt check --no-cache src/Logic.antt`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false
+from std.Path use refl, ◌≡◌
+
+pub data Val : Type 0 where
+  vbool : Bool → Val
+  vnothing : Val
+
+pub data Stop : Type 0 where
+  threw : ℕ → Stop
+  broke : Stop
+  continued : Stop
+  returned : Val → Stop
+  starved : Stop
+
+pub data Flow : Type 0 where
+  value : Val → Flow
+  halt : Stop → Flow
+
+-- Total: the fuel is at least the bound, and running out isn't allowed. Partial: any fuel, and it is.
+pub data Mode : Type 0 where
+  total : Mode
+  partial : Mode
+
+abbrev pub Room : Mode → ℕ → ℕ → Type 0
+Room total K f = K ≤ f
+Room partial K f = Unit
+
+abbrev pub RanOut : Mode → Type 0
+RanOut total = ⊥
+RanOut partial = Unit
+
+-- The next turn of a loop has fewer left, if that is to be shown.
+abbrev pub Fewer : Mode → ℕ → ℕ → Type 0
+Fewer total k n = k < n
+Fewer partial k n = Unit
+
+no-room : (m : Mode) (K : ℕ) → Room m (suc K) zero → RanOut m
+no-room total K r = absurd omega
+no-room partial K r = tt
+
+room-down : (m : Mode) (K f : ℕ) → Room m (suc K) (suc f) → Room m K f
+room-down total K f r = omega
+room-down partial K f r = tt
+
+room-trans : (m : Mode) (n K f : ℕ) → Room m n K → Room m K f → Room m n f
+room-trans total n K f a b = omega
+room-trans partial n K f a b = tt
+
+room-fewer : (m : Mode) (k n j : ℕ) → Fewer m k n → Room m (suc n) (suc j) → Room m (suc k) j
+room-fewer total k n j a b = omega
+room-fewer partial k n j a b = tt
+
+mod _ {S : Type 0} where
+  -- `prim`: any one step on the state, such as an assignment or a builtin's call.
+  pub data Res : Type 0 where
+    prim : (S → Flow × S) → Res
+    seq : Res → Res → Res
+    while : Res → Res → Res
+
+  abbrev pub then_r : Flow × S → (Val → S → Flow × S) → Flow × S
+  then_r (value v, s) k = k v s
+  then_r (halt e, s) k = (halt e, s)
+
+  abbrev pub decide : Val → (S → Flow × S) → (S → Flow × S) → S → Flow × S
+  decide (vbool true) t e s = t s
+  decide (vbool false) t e s = e s
+  decide vnothing t e s = (halt (threw 0), s)
+
+  -- After the body: go round again, leave, or pass the stop on.
+  abbrev pub after : Flow × S → (S → Flow × S) → Flow × S
+  after (value v, s) k = k s
+  after (halt continued, s) k = k s
+  after (halt broke, s) k = (value vnothing, s)
+  after (halt e, s) k = (halt e, s)
+
+  abbrev pub while_r : ℕ → (Res → S → Flow × S) → Res → Res → S → Flow × S
+  while_r zero go c b s = (halt starved, s)
+  while_r (suc n) go c b s = then_r (go c s) (λ v s0. decide v
+    (λ s1. after (go b s1) (while_r n go c b)) (λ s1. (value vnothing, s1)) s0)
+
+  abbrev pub run : ℕ → Res → S → Flow × S
+  run zero r s = (halt starved, s)
+  run (suc f) (prim g) s = g s
+  run (suc f) (seq x y) s = then_r (run f x s) (λ v s1. run f y s1)
+  run (suc f) (while c b) s = while_r f (run f) c b s
+
+  -- What a run may end in: `V` for a value, `H` for a stop. Running out is the mode's to judge.
+  abbrev pub Ok : Mode → (Val → S → Type 0) → (Stop → S → Type 0) → Flow × S → Type 0
+  Ok m V H (value v, s) = V v s
+  Ok m V H (halt starved, s) = RanOut m
+  Ok m V H (halt e, s) = H e s
+
+  -- The triple: from a state with `P`, at every fuel that has room, the run ends as `V` and `H` say. `K` is
+  -- part of it, since a real run has a fixed fuel (`lw.fuel`, 2^60), and is the same for every state.
+  abbrev pub T : Mode → ℕ → (S → Type 0) → Res → (Val → S → Type 0) → (Stop → S → Type 0) → Type 0
+  T m K P r V H = (f : ℕ) → Room m K f → (s : S) → P s → Ok m V H (run f r s)
+
+  then-ok : (m : Mode) (V1 V : Val → S → Type 0) (H : Stop → S → Type 0) (r : Flow × S) (k : Val → S → Flow × S)
+    → Ok m V1 H r → ((v : Val) (s : S) → V1 v s → Ok m V H (k v s)) → Ok m V H (then_r r k)
+  then-ok m V1 V H (value v, s) k h hk = hk v s h
+  then-ok m V1 V H (halt (threw e), s) k h hk = h
+  then-ok m V1 V H (halt broke, s) k h hk = h
+  then-ok m V1 V H (halt continued, s) k h hk = h
+  then-ok m V1 V H (halt (returned v), s) k h hk = h
+  then-ok m V1 V H (halt starved, s) k h hk = h
+
+  -- `x; y`: one more than the parts' bound.
+  pub t-seq : (m : Mode) (K : ℕ) (P : S → Type 0) (x y : Res) (V1 V : Val → S → Type 0) (H : Stop → S → Type 0)
+    → T m K P x V1 H → ((v : Val) → T m K (V1 v) y V H) → T m (suc K) P (seq x y) V H
+  t-seq m K P x y V1 V H hx hy zero r s p = no-room m K r
+  t-seq m K P x y V1 V H hx hy (suc f) r s p = let r1 = room-down m K f r in
+    then-ok m V1 V H (run f x s) (λ v s1. run f y s1) (hx f r1 s p) (λ v s1 q. hy v f r1 s1 q)
+
+  -- What a loop's body may stop with: `continue` goes on (`N`), `break` gives the loop's value.
+  abbrev pub LoopH : (S → Type 0) → (Val → S → Type 0) → (Stop → S → Type 0) → Stop → S → Type 0
+  LoopH N V H continued s = N s
+  LoopH N V H broke s = V vnothing s
+  LoopH N V H e s = H e s
+
+  after-ok : (m : Mode) (N : S → Type 0) (V : Val → S → Type 0) (H : Stop → S → Type 0) (r : Flow × S) (k : S → Flow × S)
+    → Ok m (λ v s. N s) (LoopH N V H) r → ((s : S) → N s → Ok m V H (k s)) → Ok m V H (after r k)
+  after-ok m N V H (value v, s) k h hk = hk s h
+  after-ok m N V H (halt (threw e), s) k h hk = h
+  after-ok m N V H (halt broke, s) k h hk = h
+  after-ok m N V H (halt continued, s) k h hk = hk s h
+  after-ok m N V H (halt (returned v), s) k h hk = h
+  after-ok m N V H (halt starved, s) k h hk = h
+
+  -- `while`. `I n`: the invariant, with at most `n` turns left. `C n`: the condition's answer then. The body
+  -- leads to the invariant with fewer turns left (total), or with any number (partial).
+  mod _ (m : Mode) (K : ℕ) (I : ℕ → S → Type 0) (C : ℕ → Val → S → Type 0) (V : Val → S → Type 0) (H : Stop → S → Type 0)
+      (c b : Res) (leave : (n : ℕ) (s : S) → C n (vbool false) s → V vnothing s)
+      (bad : (n : ℕ) (s : S) → C n vnothing s → H (threw 0) s) where
+    abbrev pub Next : ℕ → S → Type 0
+    Next n s = (k : ℕ) × Fewer m k n × I k s
+
+    -- The bound: one more than the parts' or the turns', whichever is larger. Not their product.
+    pub t-while : ((n : ℕ) → T m K (I n) c (C n) H)
+      → ((n : ℕ) → T m K (C n (vbool true)) b (λ v s. Next n s) (LoopH (Next n) V H))
+      → (n : ℕ) → Room m (suc n) K → T m (suc K) (I n) (while c b) V H
+    t-while hc hb n nK zero r s i = no-room m K r
+    t-while hc hb n nK (suc f) r s i = loop f n s (room-trans m (suc n) K f nK (room-down m K f r)) i
+      where
+        r1 : Room m K f
+        r1 = room-down m K f r
+        loop : (j n : ℕ) (s : S) → Room m (suc n) j → I n s → Ok m V H (while_r j (run f) c b s)
+        loop zero n s jr i = no-room m n jr
+        loop (suc j) n s jr i = then-ok m (C n) V H (run f c s) _ (hc n f r1 s i) (elim [
+          | vbool d ↦ elim d as (λ d. (s1 : S) → C n (vbool d) s1 → Ok m V H (decide (vbool d)
+                (λ s2. after (run f b s2) (while_r j (run f) c b)) (λ s2. (value vnothing, s2)) s1)) [
+              | true ↦ λ s1 t. after-ok m (Next n) V H (run f b s1) (while_r j (run f) c b) (hb n f r1 s1 t)
+                  (λ s2 nx. loop j nx.0 s2 (room-fewer m nx.0 n j nx.1 jr) nx.2)
+              | false ↦ λ s1 t. leave n s1 t ]
+          | vnothing ↦ λ s1 t. bad n s1 t ])
+
+-- ---- Two uses
+
+-- `while 0 < s; s -= 1; end` from `s = n` ends with `s = 0`, total, at every fuel past `n + 1`.
+pub countdown : Res {S = ℕ}
+countdown = while (prim (elim [ | zero ↦ (value (vbool false), zero) | suc s ↦ (value (vbool true), suc s) ]))
+  (prim (elim [ | zero ↦ (value vnothing, zero) | suc s ↦ (value vnothing, s) ]))
+
+left_c : ℕ → Val → ℕ → Type 0
+left_c n (vbool false) s = s ≡ 0
+left_c n (vbool true) s = (s ≡ n) × (1 ≤ s)
+left_c n vnothing s = ⊥
+
+pub countdown-ends : (K n : ℕ) → suc n ≤ K → T total (suc K) (λ s. s ≡ n) countdown (λ v s. s ≡ 0) (λ e s. ⊥)
+unfolding countdown left_c
+countdown-ends K n le = t-while total K (λ n s. s ≡ n) left_c (λ v s. s ≡ 0) (λ e s. ⊥) _ _
+    (λ n s h. h) (λ n s h. absurd h) test step n le
+  where
+    test : (n : ℕ) → T total K (λ s. s ≡ n) (prim (elim [ | zero ↦ (value (vbool false), zero) | suc s ↦ (value (vbool true), suc s) ]))
+      (left_c n) (λ e s. ⊥)
+    test n zero r s p = absurd omega
+    test n (suc f) r zero p = refl
+    test n (suc f) r (suc s) p = (p, omega)
+    step : (n : ℕ) → T total K (left_c n (vbool true)) (prim (elim [ | zero ↦ (value vnothing, zero) | suc s ↦ (value vnothing, s) ]))
+      (λ v s. (k : ℕ) × (k < n) × (s ≡ k)) (LoopH (λ s. (k : ℕ) × (k < n) × (s ≡ k)) (λ v s. s ≡ 0) (λ e s. ⊥))
+    step n zero r s p = absurd omega
+    step n (suc f) r zero p = absurd omega
+    step n (suc f) r (suc s) p = (s, omega, refl)
+
+-- `while true; end` never ends, and a partial triple can claim anything of it, even a false thing.
+pub forever : Res {S = ℕ}
+forever = while (prim (λ s. (value (vbool true), s))) (prim (λ s. (value vnothing, s)))
+
+only_true : Val → Type 0
+only_true (vbool true) = Unit
+only_true v = ⊥
+
+pub forever-anything : T partial 0 (λ s. Unit) forever (λ v s. ⊥) (λ e s. ⊥)
+unfolding forever only_true
+forever-anything f r s p = t-while partial 0 (λ n s. Unit) (λ n v s. only_true v) (λ v s. ⊥) (λ e s. ⊥) _ _
+  (λ n s h. h) (λ n s h. h)
+  (λ n. elim [ | zero ↦ λ r s p. tt | suc f ↦ λ r s p. tt ]) (λ n. elim [ | zero ↦ λ r s p. tt | suc f ↦ λ r s p. (0, tt, tt) ])
+  0 tt f tt s tt

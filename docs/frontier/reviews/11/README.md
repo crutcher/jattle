@@ -1,7 +1,7 @@
 # RFC 11 review: experiment files
 
-Files for the review of [RFC 11](../../rfcs/11-proofs-about-programs.md), 2026-12-23, against `7f00e9a`.
-Nothing here is part of a crate.
+Files for [RFC 11](../../rfcs/11-proofs-about-programs.md), 2026-12-23. The proofs about dispatch and the demonstrator are from the review,
+against `7f00e9a`. The pages below them are from the research phase of that evening, which ran no builds, against `1bde1a2`. Nothing here is part of a crate.
 
 | File | What it is |
 |---|---|
@@ -11,6 +11,12 @@ Nothing here is part of a crate.
 | [StoreFrame.antt](StoreFrame.antt) | The second frame lemma, as far as it goes: `dispatch` is unchanged by a grown store and more declarations that answer `is_sub` and `more_specific` as before on old handles, and appending declarations leaves `nominal_le` alone. Also a module of dispatch's proofs. |
 | [check_worldframe.sh](check_worldframe.sh) | Checks `WorldFrame.antt` and `StoreFrame.antt` with dispatch's theorem step, in the runfiles forest `check_demo.sh` made. |
 | [while-break-continue.md](while-break-continue.md) | The rendered area: `while`, `break` and `continue`, through `reval` and `lower`, with where Verne Core and Julia 1.14 part. |
+| [related-work.md](related-work.md) | What a published semantics has meant for other languages: six questions for each project, with sources, and what that means for Verne. |
+| [julia-bugs.md](julia-bugs.md) | Evidence that the specs already work as a semantics: the oracle for `<:`, measured again, and what found each of the 23 Julia bugs. |
+| [haskell.md](haskell.md) | `Step`'s monad and `teq` in Haskell, by hand, and what a translation of all the specs would need. |
+| [program-logic.md](program-logic.md) | The program logic recommended, the others considered, and what it needs from RFCs 01, 02 and 04. |
+| [Logic.antt](Logic.antt) | Its triple and its rules for `x; y` and `while`, proved for a toy interpreter of `reval`'s shape. It stands alone, and `antt check` accepts it without a build. |
+| [loop-conditions.md](loop-conditions.md) | Two bugs found on the way, one in Verne and one in Julia 1.14. Not filed. |
 
 ## What Demo.antt shows (measured)
 
@@ -97,7 +103,7 @@ shared machine at nice 19, CPUs 16-31, six threads.
     `fuel store = 4 * deep store` and call `is_sub`. Fuel stability, lookups below the prefix, and the
     two parts above. About 300–600 lines.
 
-  In all about 800–1,400 lines. It belongs in `types/lemmas/`, beside `Prefix`, `member-ext` and the
+  In all about 850–1,450 lines. It belongs in `types/lemmas/`, beside `Prefix`, `member-ext` and the
   soundness and completeness theorems it would use.
 
 ## What it cost to get there

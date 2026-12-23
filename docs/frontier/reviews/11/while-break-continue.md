@@ -107,10 +107,11 @@ the clauses above.
 | `while 1; end` | `TypeError` | `type_error` | agrees |
 | `while true; break _ 42; end` | `42` | `nothing` | **differs**: labels and values are dropped |
 | `while true; break blk 42; end` | syntax error: not inside `@label blk` | `nothing` | **differs** |
+| `for i in 1:2; while (break; true) end; println(i); end` | prints `1`, `2` | prints nothing | **differs**: `break` in a loop's condition or iterator leaves the wrong loop ([loop-conditions.md](loop-conditions.md), found later) |
 | `break` at top level | syntax error | `unsupported` | limit |
 | `while true; end` | runs forever | `starved` | limit (fuel) |
 
-The two differences come from one place: the parser reads 1.14's labelled forms (#366), but `jump_r` and
+The first two differences come from one place: the parser reads 1.14's labelled forms (#366), but `jump_r` and
 `jump_node` ignore a jump's arguments, so the label and the value are dropped without an error. Neither is a
 counterexample to `lower-refines`: both semantics agree, and both disagree with Julia. A generated
 "intentional differences" list would not have found it; only a differential test with labelled jumps would.
