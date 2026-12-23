@@ -100,6 +100,9 @@ What fixes the bytes is a lock. For an AnTT project it is `den.lock`, with the v
 `sync` refuses an archive that differs, and `sync --locked` also refuses if the file would change, as a CI run should. For a Rattle
 crate it is Bazel's `MODULE.bazel.lock`; build with `--lockfile_mode=error` for the same. Commit either one.
 
+Bazel's lock covers only a registry that is served over HTTP. From a `file://` one it records nothing, and `--lockfile_mode=error`
+accepts whatever the folder has. If such a folder is a git repository, keep it at a known commit. `den.lock` covers both kinds.
+
 ## The manifest and the archive
 
 A package outside a workspace has a `den.toml`. The tool writes the same file into every archive:
