@@ -22,7 +22,8 @@ import sys
 import tempfile
 
 from toolkit import ROOT
-BINARY = ROOT / "bazel-bin" / "crates" / "cli" / "verne" / "verne"
+from crate_dirs import crate_dir, crate_dirs, crate_path, label
+BINARY = ROOT / "bazel-bin" / crate_path("cli") / "verne" / "verne"
 RUN = ROOT / "tests" / "conformance" / "run"
 SYNTAX = ROOT / "tests" / "conformance" / "syntax_errors"
 REPORTS = ROOT / "tests" / "conformance" / "reports"
@@ -67,7 +68,7 @@ def known_differences(folder=RUN):
 
 def main():
     if not BINARY.exists():
-        sys.exit(f"error: no {BINARY.relative_to(ROOT)}: build //crates/cli/verne first")
+        sys.exit(f"error: no {BINARY.relative_to(ROOT)}: build //{crate_path('cli')}/verne first")
     known = known_differences()
     bad, checked = [], 0
     with tempfile.TemporaryDirectory() as tmp:

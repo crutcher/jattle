@@ -15,6 +15,7 @@ import re
 
 from devout import parse, run
 from toolkit import ROOT
+from crate_dirs import crate_dir, crate_dirs, crate_path, label
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 ap.add_argument("--crate", default="lexer")
@@ -25,7 +26,7 @@ args = ap.parse_args()
 module, proof_file, crate = args.module, args.proof_file, args.crate
 skip = {f"{module}-{name}" for name in args.skip}
 goals = []
-for item in parse(run(f"//crates/{crate}:{crate}", module)):
+for item in parse(run(label(crate), module)):
     if item[0] != "goals" or not re.fullmatch(rf"{module}-\w+", item[1]) or item[1] in skip:
         continue
     for goal, _, claim, _, _ in item[3]:
@@ -44,5 +45,5 @@ for f, g, quantified in goals:
     # A clause that quantifies over something takes it first.
     answer = "λ x. grind" if quantified else "grind"
     lines += [f"pub {name} {{𝓁}} : {name}-goal {{𝓁}}", f"unfolding {f[len(module) + 1:]}", f"{name} known = {answer}", ""]
-(ROOT / f"crates/{crate}/proofs/{proof_file}.antt").write_text("\n".join(lines))
+(crate_dir(crate) / "proofs" / f"{proof_file}.antt").write_text("\n".join(lines))
 print(len(goals), "goals answered in", proof_file)

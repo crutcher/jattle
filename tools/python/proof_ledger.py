@@ -37,6 +37,7 @@ import subprocess
 import sys
 
 from toolkit import ROOT
+from crate_dirs import crate_dirs
 
 # The order of strength, strongest first.
 LEVELS = ["proved", "assuming", "checked", "open"]
@@ -104,8 +105,20 @@ def parse_ledger(path, text):
     return claims, errors
 
 
+# Each crate's directory relative to ROOT, by name (#778): `crate_dirs`', unless a test gives its own.
+CRATES = None
+
+
+def crate_rel(crate):
+    return (CRATES if CRATES is not None else {n: str(p) for n, p in crate_dirs().items()})[crate]
+
+
+def crate_base(crate):
+    return ROOT / crate_rel(crate)
+
+
 def crate_files(crate, suffixes):
-    base = ROOT / "crates" / crate
+    base = crate_base(crate)
     return [p for p in base.rglob("*") if p.suffix in suffixes and p.is_file()]
 
 
@@ -147,7 +160,8 @@ def check_exists(crate, name):
 
 def ledgers():
     """Every ledger's path and the crate it belongs to (None for the stack's)."""
-    out = [(p, p.parent.name) for p in sorted((ROOT / "crates").glob("*/PROOFS.md"))]
+    names = CRATES if CRATES is not None else crate_dirs()
+    out = sorted((crate_base(n) / "PROOFS.md", n) for n in names if (crate_base(n) / "PROOFS.md").exists())
     stack = ROOT / "docs" / "PROOFS.md"
     if stack.exists():
         out.append((stack, None))
@@ -251,7 +265,7 @@ def contracts(crate):
     """The crate's public functions with an `ensures` clause, outside tests: (name, file)."""
     out = []
     for path in sorted(crate_files(crate, {".rt"})):
-        if counted(path.relative_to(ROOT / "crates" / crate)):
+        if counted(path.relative_to(crate_base(crate))):
             out += [(n, path.relative_to(ROOT)) for n in contract_names(path.read_text(errors="replace"))]
     return out
 
@@ -260,8 +274,8 @@ def contracts_at(rev, crate):
     """The names of the crate's contracts at the git revision `rev`."""
     git = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True).stdout
     names = set()
-    for f in git("ls-tree", "-r", "--name-only", rev, f"crates/{crate}").split():
-        rel = pathlib.PurePosixPath(f).relative_to(f"crates/{crate}")
+    for f in git("ls-tree", "-r", "--name-only", rev, crate_rel(crate)).split():
+        rel = pathlib.PurePosixPath(f).relative_to(crate_rel(crate))
         if f.endswith(".rt") and counted(rel):
             names |= set(contract_names(git("show", f"{rev}:{f}")))
     return names

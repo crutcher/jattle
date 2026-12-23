@@ -35,6 +35,7 @@ import re
 import sys
 
 from toolkit import ROOT
+from crate_dirs import crate_dir, crate_dirs, crate_path, label
 RATTLE = pathlib.Path(os.environ.get("RATTLE", ROOT.parent / "rattle"))
 
 DECL = re.compile(r"^\s*(?:abbrev |unfoldable )?pub ([^\s:]+) :(.*)$")
@@ -61,7 +62,7 @@ def sources():
             continue
         if name and (project.parent / "src").is_dir():
             out.append((name, project.parent / "src", ""))
-    for crate in sorted((ROOT / "crates").iterdir()):
+    for crate in (CRATES[n] for n in sorted(CRATES)):
         if (crate / "specs").is_dir():
             out.append((f"Rattle.{crate.name}.specs", crate / "specs", ""))
         if (crate / "lemmas").is_dir():
@@ -122,7 +123,9 @@ def declarations():
                 i += 1
 
 
-VERNE_CRATES = {c.name for c in (ROOT / "crates").iterdir() if c.is_dir()} if (ROOT / "crates").is_dir() else set()
+# Verne's crates, name → directory, wherever their groups put them (#778).
+CRATES = {n: crate_dir(n) for n in crate_dirs()}
+VERNE_CRATES = set(CRATES)
 
 
 def reach(module, note):

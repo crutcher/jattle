@@ -14,6 +14,7 @@ from toolkit import ROOT, rattle_enum, rattle_variants, reference_julia
 REFERENCE = reference_julia()
 sys.path.insert(0, str(ROOT / "tests" / "conformance" / "lexer"))
 from julia_names import julia_name, julia_text
+from crate_dirs import crate_dir, crate_dirs, crate_path, label
 
 GROUPS = ["assignment", "pair", "conditional", "arrow", "lazy_or", "lazy_and", "comparison", "pipe_lt", "pipe_gt",
           "colon", "plus", "bitshift", "times", "rational", "power", "decl", "where", "dot", "quote", "compound_assign"]
@@ -91,7 +92,7 @@ def julia_string(lit):
     return ast.literal_eval(lit.replace("\\$", "$"))
 
 def main():
-    found = rattle_enum(ROOT / "crates/lexer/src/token.rt", "Kind")
+    found = rattle_enum(crate_dir("lexer") / "src/token.rt", "Kind")
     all_kinds = [k for k, _ in found]
     all_kinds_ctors = all_kinds
     kind_patterns = [f"({k} p)" if payload else k for k, payload in found]
@@ -172,7 +173,7 @@ def main():
              "from Rattle.lexer.specs.Kinds use code, point",
              "from Rattle.syntax.types use tree-Head as Head, Token as HeadToken",
              "from Rattle.syntax.types use",
-             "    " + ", ".join(h for h in variants_of(ROOT / "crates/syntax/src/tree.rt", "Head") if h != "Token"),
+             "    " + ", ".join(h for h in variants_of(crate_dir("syntax") / "src/tree.rt", "Head") if h != "Token"),
              "from text.TextBytes use bytes",
              "from native.Bool use eqb, ltb", "from std.Bool use ◌&&◌", "from std.Bool use Bool, false, true", "from std.List use List, [], ◌∷◌", ""]
     lines += ["-- The UTF-8 encoding of a code point. Past U+1FFFFF, which no character is, the first byte keeps",
@@ -225,7 +226,7 @@ def main():
     lines += [f"prec_code {q} = {i}" for i, q in enumerate(precs)]
     lines += ["", "abbrev pub same_prec : Prec → Prec → Bool", "same_prec a b = eqb (prec_code a) (prec_code b)", ""]
     # Heads: a number for each, to compare them.
-    heads = variants_of(ROOT / "crates/syntax/src/tree.rt", "Head")
+    heads = variants_of(crate_dir("syntax") / "src/tree.rt", "Head")
     lines += ["-- A number for each head, to compare them: a token's kind has its code, and the others count",
               "-- from 1000.", "abbrev pub head_code : Head → ℕ", "head_code (HeadToken k) = code k"]
     for i, h in enumerate(heads):
@@ -235,7 +236,7 @@ def main():
               "same_head (HeadToken a) (HeadToken b) = eqb (code a) (code b) && eqb (point a) (point b)",
               "same_head a b = eqb (head_code a) (head_code b)", ""]
     text = "\n".join(lines).replace("from std.Bool use Bool, false, true", "from std.Bool use Bool, cond, false, true")
-    (ROOT / "crates/syntax/specs/Classes.antt").write_text(text)
+    (crate_dir("syntax") / "specs/Classes.antt").write_text(text)
 
     code_of = {k: i for i, k in enumerate(all_kinds)}
     uop = code_of["UnicodeOperator"]
@@ -330,8 +331,8 @@ def main():
         else:
             rt.append(f"        Kind::{k} => Vec::new(),")
     rt += ["    }", "}", ""]
-    (ROOT / "crates/syntax/src/classes.rt").write_text("\n".join(rt))
-    (ROOT / "crates/syntax/lemmas/Classes.antt").write_text("\n".join(lem))
+    (crate_dir("syntax") / "src/classes.rt").write_text("\n".join(rt))
+    (crate_dir("syntax") / "lemmas/Classes.antt").write_text("\n".join(lem))
     print({g: len(prec_points[g]) for g in GROUPS}, {c: (len(members[c]), len(points[c])) for c in CLASSES})
 
 main()

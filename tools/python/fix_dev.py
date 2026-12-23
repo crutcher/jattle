@@ -168,7 +168,7 @@ def apply(items, dry_run=False, root=ROOT):
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("target", nargs="?", help="a Bazel target, as //crates/eval:eval")
+    ap.add_argument("target", nargs="?", help="a Bazel target, as //PACKAGE:NAME")
     ap.add_argument("--only", default="", help="the .dev run's --only prefix")
     ap.add_argument("--from", dest="source", help="a saved .dev output to apply, once")
     ap.add_argument("--dry-run", action="store_true", help="print what would be added")

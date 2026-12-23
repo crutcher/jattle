@@ -60,5 +60,7 @@ table("SUPERS", sup.(TYPES)); table("FLAGS", flags.(TYPES)); table("SIZES", size
 for (i, T) in enumerate(TYPES)
     println(io, "/// `$(name(T))`'s declaration.\npub const $(constname(T)): u32 = $(i - 1);\n")
 end
-write(joinpath(dirname(dirname(@__DIR__)), "crates", "types", "src", "builtins.rt"), take!(io))
+# A crate's directory, wherever its group puts it (#778).
+crate_path(name) = readchomp(`python3 $(joinpath(dirname(dirname(@__DIR__)), "tools", "python", "crate_dirs.py")) $name`)
+write(joinpath(dirname(dirname(@__DIR__)), crate_path("types"), "src", "builtins.rt"), take!(io))
 println("$(length(TYPES)) builtin types")

@@ -14,6 +14,8 @@ class LedgerTest(unittest.TestCase):
         self.root = pathlib.Path(self.dir.name)
         self.old_root = pl.ROOT
         pl.ROOT = self.root
+        self.old_crates = pl.CRATES
+        pl.CRATES = {"a": "crates/a"}
         (self.root / "crates/a/src").mkdir(parents=True)
         (self.root / "crates/a/specs").mkdir(parents=True)
         (self.root / "tools/python").mkdir(parents=True)
@@ -27,6 +29,7 @@ class LedgerTest(unittest.TestCase):
 
     def tearDown(self):
         pl.ROOT = self.old_root
+        pl.CRATES = self.old_crates
         self.dir.cleanup()
 
     def ledger(self, rows, where="crates/a/PROOFS.md"):

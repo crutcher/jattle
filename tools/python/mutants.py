@@ -34,6 +34,7 @@ import sys
 
 from plant import Planting, PlantError
 from toolkit import ROOT
+from crate_dirs import crate_path, label
 
 # (name, pattern, replacement). A pattern matches within one line of code. Each match is one mutant.
 OPERATORS = [
@@ -157,7 +158,7 @@ def crate_sources(crate_dir, only_files=()):
 
 def crate_tests(name):
     """Every test target under crates/NAME."""
-    done = subprocess.run(["bazel", "query", f"tests(//crates/{name}/...)"], cwd=ROOT, capture_output=True, text=True)
+    done = subprocess.run(["bazel", "query", f"tests(//{crate_path(name)}/...)"], cwd=ROOT, capture_output=True, text=True)
     return [t for t in done.stdout.split() if t.startswith("//")]
 
 
@@ -193,10 +194,10 @@ def main():
                     help="check that each listed survivor is still a mutant of the crate, and build nothing")
     args = ap.parse_args()
     name = args.crate.rstrip("/").rsplit("/", 1)[-1]
-    crate_dir = ROOT / "crates" / name
+    crate_dir = ROOT / crate_path(name)
     if not (crate_dir / "src").is_dir():
-        sys.exit(f"error: crates/{name}/src isn't a directory")
-    target = f"//crates/{name}:{name}"
+        sys.exit(f"error: {crate_path(name)}/src isn't a directory")
+    target = label(name)
     known_path = pathlib.Path(args.known) if args.known else ROOT / "tests/mutants" / f"{name}.txt"
     known = read_known(known_path)
 
@@ -210,7 +211,7 @@ def main():
     if args.check_known:
         stale = stale_known(known, [lines_of[p] for p in crate_sources(crate_dir)] if args.file else list(lines_of.values()))
         for op, new in stale:
-            print(f"  {known_path}: no longer a mutant of crates/{name}: {op} | {new}")
+            print(f"  {known_path}: no longer a mutant of {crate_path(name)}: {op} | {new}")
         print(f"{len(known)} listed, {len(stale)} stale")
         return 1 if stale else 0
     if args.list:
