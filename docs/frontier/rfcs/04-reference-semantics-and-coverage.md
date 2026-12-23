@@ -45,7 +45,7 @@ it is proved, and none of it is on `main`. What is left is below. Each item's sc
 |---|---|---|---|---|
 | Q1 | Is `specs.run_program` the reference semantics (ADR 0004)? | yes | the maintainer | merging the ADR and its rows; what RFC 11 may call "about the program" |
 | Q2 | Keep the tree evaluator, frozen at M4? | yes, and ask again at #795's split | the maintainer | #795's split; whether RFC 01's `try` needs a case in `eval` |
-| Q3 | Where is the proof debt tracked? | one `proof-debt` issue under #26, filed with quick fix 02 | the maintainer | nothing: the rows name #946 until then |
+| Q3 | Where is the proof debt tracked? | #975, a `proof-debt` checklist under #26 (filed 2026-12-23 with quick fix 02's issue, #976) | the maintainer | settled: the three rows name #975 |
 | Q4 | Is "defines no method" a premise, or proved from `Supp`? | a premise first | item 2's session | how the bridge is stated |
 | Q5 | In `reval`, does a call get a fuel budget of its own, or does the induction get a second index? | none yet. RFC 11's logic works with either, if `reval`'s fuel goes on limiting depth, so that a call's parts run at the same fuel | item 8's session, with RFC 02 | item 8 |
 | Q6 | How does `reval` know the world a call dispatches in? `RState` has none, and `Agree` doesn't compare it. | none yet | item 8's session, with RFC 02 | item 8 |
@@ -529,7 +529,7 @@ reading, with GitHub read-only. Line numbers are at `1bde1a2`. The last row abou
 | 13 | `stack.lowering` reads as covering the language. | confirmed | `docs/PROOFS.md:12`. It rests on `program-lowers`, not on `lower-refines`, and calls the tree evaluator "the reference interpreter". |
 | 14 | SPEC.md says lowering "has no semantic theorem". | confirmed | `docs/SPEC.md:156`. |
 | 15 | Nothing shows the gap. | partly | `lower/README.md:301` says that the theorem leaves definitions out, and `:179` says the opposite. |
-| 16 | No open issue tracks the gap. | confirmed until 2026-12-23, evening | #656 closed on 2026-12-22. This RFC's own issue, #946, was filed during this follow-up. No open `proof-debt` issue is about it. |
+| 16 | No open issue tracks the gap. | confirmed until 2026-12-23, evening | #656 closed on 2026-12-22. This RFC's own issue, #946, was filed during this follow-up. No open `proof-debt` issue was about it until #975, filed later that evening. |
 | 17 | Only `lemmas/` are importable, and `lower/lemmas/` has only `RunAt.antt`. | confirmed | `AGENTS.md:43`; `rattle/bazel/proofs.bzl:186-190`, `rules.bzl:396`. |
 | 18 | Re-export from `lemmas/`, keeping the proof in `proofs/` (quick fix 13, first text). | wrong, and corrected there | No `lemmas/` file imports a `crate.proofs` module. The proof must move. |
 | 19 | "Every M8–M12 form will land in `eval_ir` first and join the `⊥` list." | wrong as a pattern | Forms reachable without definitions joined `reval` in the same PR: #802, #808, #813, #815. Only definition forms joined `⊥`: #671, #766, #769, #779. |

@@ -9,7 +9,7 @@ is needed to check, push and continue.
 
 - **Branch:** `rfc/04`, from `rfc/base` (`730fdc7`, so its code is `main` at `4b500b9`). Not pushed. Its head is
   the commit that adds this page, or a later one.
-- **On it:** ADR 0004 (Proposed), three `open: #946` ledger rows, `tools/typescript/src/escapes.ts` with its
+- **On it:** ADR 0004 (Proposed), three ledger rows, `open: #975` since #975 was filed (they named #946 before), `tools/typescript/src/escapes.ts` with its
   tests and one warning step in `presubmit.sh`, the RFC, and this folder.
 - **Proved:** nothing new. No file under `crates/` changes but two `PROOFS.md`.
 
@@ -86,3 +86,8 @@ Scope and "done when" for each are in the RFC's Follow-up work.
   and drafts. Everything needed from it is committed.
 - **Refs:** `review/rfc-04` holds the spike `a174896`. Keep it until item 1 lands. `refs/backup/rfc-04` is at
   `9c2c82f`, behind this branch.
+
+**Added by the coordinator (2026-12-23, late):** #975, the `proof-debt` checklist under #26, is filed, and
+the three rows cite it. `escapes.ts` still warns of the 9 clauses until each cites #975 in a comment
+beside or above it in `lower`'s `.antt` files. That edit makes `lower` prove again, so do it just before
+this branch's full presubmit.
