@@ -205,8 +205,8 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | `then-sim` | Two parts in a row (`then_r`). |
 | `node-via` | A node whose clauses reduce to code with a lemma. |
 | `room-at`, `in-range-at`, `ctx-later`, `stable-later` | The premises, carried to a later part. |
-| `reval-len` (`proofs/RevalLen.antt`) | `reval` keeps the number of locals. `values-len` by facts' `State` (`keeps-each`), through the bridge below. |
-| `then-elim`, `set_local-other` (`proofs/RevalMonad.antt`) | reval's threading is facts' `State` monad (#838): `then_r` is `bind_view` through `flow_value`, `values_r` is `each_view`, `Vals` is facts' `Step Flow (List Value)` (constructors `done` and `stop`, `cons_vals` its `map_step`) and binds through `bind_split`, builtins and global stores are zooms through `process_lens`, and locals are an `Indexed` instance (`local_ix`). They compute as the hand-written splits did (`Refine`'s loop simulations state their steps in this form); `then-elim` states the old split for lemmas written in that shape. An invariant of reval's state follows from the library's rules (`keeps-view-step`, `keeps-split-step`, `keeps-each-view`, `keeps-zoom`), not a lemma per node. |
+| `reval-len` (`proofs/RevalLen.antt`) | `reval` keeps the number of locals. `values-len` by facts' `State` (`keeps-each-view`). |
+| `then-elim` (`proofs/RevalMonad.antt`) | reval's threading is facts' `State` monad (#838): `then_r` is `bind_view` through `flow_value`, `values_r` is `each_view`, `Vals` is facts' `Step Flow (List Value)` (constructors `done` and `stop`, `cons_vals` its `map_step`) and binds through `bind_split`, builtins and global stores are zooms through `process_lens`, and locals are an `Indexed` instance (`local_ix`). They compute as the hand-written splits did (`Refine`'s loop simulations state their steps in this form); `then-elim` states the old split for lemmas written in that shape. An invariant of reval's state follows from the library's rules (`keeps-view-step`, `keeps-split-step`, `keeps-each-view`, `keeps-zoom`), not a lemma per node. |
 
 **The nodes.**
 
