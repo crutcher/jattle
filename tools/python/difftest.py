@@ -13,7 +13,7 @@ Each crate has a driver (a Rattle binary that reads `op a b ...` lines with oper
 operation table for Julia, `tools/julia/difftest/CRATE.jl`. The regressions in tests/difftest/CRATE/regressions.txt
 run every time.
 
-Cases are made as `crates/check` makes them (docs/design/testing.md): generators draw from a stream of
+Cases are made as `crates/rattle/check` makes them (docs/design/testing.md): generators draw from a stream of
 choices, and the stream is the case. A failure is shrunk by shrinking its stream, so no kind of operand
 needs a shrinker of its own, and a shrunk case is always one the generators can make. A failure is
 printed as its operation line and its stream, which `--replay` runs again. Regressions are kept as
@@ -71,7 +71,7 @@ def more(c, average):
     return c.draw(average) != 0
 
 
-# Edge values of a word, the simplest first. The same as crates/check's.
+# Edge values of a word, the simplest first. The same as crates/rattle/check's.
 EDGES = [0, 1, 2, W - 1, 1 << 63, (1 << 63) - 1, 1 << 32, (1 << 32) - 1, W - 2, 10]
 
 

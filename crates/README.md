@@ -1,8 +1,9 @@
 # crates: Verne's Rattle crates, by group
 
 Every crate of Verne, sorted into the groups decided in
-[#770](https://github.com/crutcher/verne/issues/770). The directories are still flat: this README is
-the index of the groups until the layout follows them. Each crate's own README says what it offers
+[#770](https://github.com/crutcher/verne/issues/770), and moving into a directory per group (#778):
+`rattle/` has moved; the crates of the other groups are still directly under `crates/`, listed below
+under their group until they move. Each crate's own README says what it offers
 and how it is checked. Every container level of `crates/` has a README that links each crate inside
 it; `tools/python/crate_docs.py` checks that.
 
@@ -19,15 +20,8 @@ today: `normalize` uses `lexer`'s UTF-8 decoder. A generic UTF-8 crate would rem
 
 ## rattle
 
-| Crate | What it is |
-|---|---|
-| [testkit](testkit) | The bottom of the testing stack: a test's `Recorder` and a seeded `Rng`. |
-| [check](check) | Property tests in Hypothesis's style: generators over a stream of choices, with shrinking. |
-| [expect](expect) | googletest-style matchers for Rattle tests: `expect_that!`, `eq`, `elements_are!`. |
-| [testfiles](testfiles) | Files a test reads, embedded through `bazel/files.bzl`'s `rattle_files`. |
-| [corpus](corpus) | A conformance corpus: source files beside what each should give, run against a checker. |
-| [facts](facts) | Lemmas about ℕ, bits, lists and binary64, proved once for every crate. |
-| [show](show) | `Text` and `Show`, how values write themselves into failure messages. Its base 2–62 digit alphabet is Julia's, and is to move to util (#770). |
+[rattle/](rattle/): generic Rattle tooling, the bottom of every crate's testing and its shared lemmas.
+Its README lists them.
 
 ## math
 

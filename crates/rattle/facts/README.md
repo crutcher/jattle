@@ -1,0 +1,116 @@
+# facts: general AnTT facts that crates share
+
+Lemmas about ℕ, its bits, lists, and binary64 floats, proved once and imported by any crate that needs them. The crate has
+no code: its lemmas are in `lemmas/`, which Rattle serves as `Rattle.facts.specs.Lemmas.*`.
+
+**Use it when** a proof needs a fact about numbers, bits or lists that says nothing about your crate's
+own types. Search first: `tools/python/lemmas.py` searches this library together with AnTT's and Rattle's, so a
+fact that AnTT already has isn't added here again.
+
+**Not for** facts about one crate's specs (limbs, tokens, trees): those stay in that crate, or in a domain
+library built on this one (the limb library, #118). A fact that AnTT's `native` library should have can
+start here, and be proposed upstream later.
+
+## Using it
+
+Depend on it in `BUILD.bazel` (`deps = ["//crates/rattle/facts", ...]`), and import by module:
+
+```antt
+from Rattle.facts.specs.Lemmas.Arith use divides-as, gcd-mod
+from Rattle.facts.specs.Lemmas.Bits use count_ones-split
+```
+
+Editing a lemma's proof doesn't make the crates that import it prove theirs again: only a changed
+statement does.
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `Lists` | Facts about lists. |
+| `Arith` | Powers, the greatest common divisor, and division with remainders. |
+| `Bits` | Single bits, counting ones, and logic on bits. |
+| `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
+| `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
+| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
+
+### `Lists`
+- `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
+- **A `Vec` used as a stack** (its end the head of a spec's reversed list, #361):
+  - `snoc-rev xs x`: `reverse (xs ++ [ x ]) ≡ x ∷ reverse xs`. A push.
+  - `pop-rev xs pos last`: with `xs` not empty and `x` its last, `reverse xs ≡ x ∷ reverse (take (length xs - 1) xs)`. A pop.
+
+  A loop that pushes `none`s onto a `Vec` (a frame's undefined slots) uses `replicate-snoc`; one that
+  pops a stack uses `pop-rev`. Seven crates had proved their own copies before these were shared.
+
+### `Arith`
+- **Powers**
+  - `square-pow b m`: `(b * b) ^ m ≡ b ^ (2 * m)`.
+  - `pow-halve r b k`: `r * b ^ k ≡ (r * b ^ (k % 2)) * (b * b) ^ (k / 2)`. One step of powering by squaring: the low bit of `k` goes into `r`.
+- **The greatest common divisor** (`native.Gcd`'s `gcd`)
+  - `gcd-zero a`: `gcd a 0 ≡ a`.
+  - `gcd-mod a b`: `gcd a b ≡ gcd b (a % b)`. Euclid's step.
+- **Division and remainders**
+  - `divides-as n q r d`: from `q * d + r ≡ n` and `r < d`, get `(q ≡ n / d) × (r ≡ n % d)`. A quotient and a remainder below the divisor are the division's.
+  - `mod-mixed l w d p`: from `l < w` and `0 < p`, get `(l + w * d) % (w * p) ≡ l + w * (d % p)`. Cutting a number at a weight `w * p` keeps what is below `w`.
+  - `mod-low x r b u`: from `b ≤ u`, get `(x + 2 ^ u * r) % 2 ^ b ≡ x % 2 ^ b`. The low bits of a number come from its part below `2 ^ u`.
+- **Ratios and scaling:** two fractions `a / b` and `c / d` with `a * d ≡ c * b`, and `0 < b`, `0 < d`
+  - `ratio-div`: `a / b ≡ c / d`. Equal ratios have equal quotients.
+  - `ratio-rem`: `(a % b) * d ≡ (c % d) * b`. Their remainders are in the same ratio.
+  - `ratio-mod-zero`: `eqb (a % b) 0 ≡ eqb (c % d) 0`. One divides evenly just when the other does.
+  - `compare-ratio x y b d`: from `x * d ≡ y * b`, `x` compares with `b` as `y` with `d` (`ltb` and `eqb`).
+  - `mod-scaled n k c`: `(n * c) % (k * c) ≡ (n % k) * c`, and `compare-scaled a b c`: `compare (a * c) (b * c) ≡ compare a b`, for `0 < c`.
+
+### `Bits`
+- **One bit** (`native.Bits`' `test_bit`)
+  - `bit-value n i`: `n / 2 ^ i % 2 ≡ cond (test_bit n i) 1 0`. A bit as a number.
+- **Counting ones** (Rattle core's `count_ones width n`, the ones below bit `width`)
+  - `count_ones-same w m n`: if `m` and `n` agree on every bit below `w`, `count_ones w m ≡ count_ones w n`.
+  - `count_ones-wide w j n`: from `n < 2 ^ w`, get `count_ones (w + j) n ≡ count_ones w n`. There are no ones past a number's width.
+  - `count_ones-split u w x r`: from `x < 2 ^ u`, get `count_ones (u + w) (x + 2 ^ u * r) ≡ count_ones u x + count_ones w r`. Ones split at bit `u`.
+  - `count_ones-le w n`: `count_ones w n ≤ w`.
+- **Logic**
+  - `test_bit-and_not m n k`: `test_bit (m - bit_and m n) k ≡ (test_bit m k && not (test_bit n k))`. `m - bit_and m n` keeps the bits of `m` that `n` lacks.
+
+### `Floats`
+For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSep's lemmas).
+- **What `odd` builds** (a float from `q * 2 ^ k / 2 ^ l`, in lowest terms)
+  - `odd-part-unique a b x y`: odd `a` and `b` with `a * 2 ^ x ≡ b * 2 ^ y` are equal, and so are `x` and `y`.
+  - `odd-pos`: `odd` of a nonzero number, unfolded.
+  - `odd-same d e s a i b j l`: the float depends only on the value `a * 2 ^ i`, whatever digits `d` and `e` allow.
+- **Patterns and fields**
+  - `of_bits-fields s x t`: a normal pattern, `sign + (x * 2 ^ 52 + t)` for a field `x` from 1 to 2046 and digits `t < 2 ^ 52`, reads as `odd 53 s (2 ^ 52 + t) (x - 1) 1074`.
+  - `of_bits-normal s k m`: the same, for a 53-digit significand `m`: `sign + (k * 2 ^ 52 + m)` reads as `odd 53 s m k 1074`.
+  - `of_bits-subnormal s t`: the field 0 with digits `t < 2 ^ 52`, `sign + t`, reads as `odd 53 s t 0 1074` (zero too).
+  - `of_bits-units s q k`: a rounded significand `q ≤ 2 ^ 53` at `k` (its top bit set when `k > 0`), below `2 ^ 2098`, has the pattern `sign + (k * 2 ^ 52 + q)`: one formula for a subnormal, a normal value and a carry to `2 ^ 53`.
+  - `of_bits-inf s`: the field all ones with no digits is `inf s`.
+  - `pow-lt-index i j`: `2 ^ i < 2 ^ j` gives `i < j`.
+  - `word-fields b`: a word is its sign, field and digits; `float-fields x`: a float that `fits` is what its pattern's fields spell.
+- **`units`** (IEEE's `round`'s last step): `units-in` (in range it is `odd 54`) and `units-over` (past it, `inf`).
+
+## How it is checked
+
+Every lemma is proved, and the build checks each proof (`bazel build //crates/rattle/facts`). A lemma has no code
+for tests or mutation runs to exercise, so a mistake shows as a statement too weak to be useful.
+Before a lemma lands here, its first user has to use it.
+
+## Pitfalls
+
+- **Two `replicate`s, two `ℕ`s.** `std.List`'s `replicate` counts with `std`'s unary `ℕ`, which isn't
+  `Prim.Native.Nat`'s. Write facts against `native.List`, as the crates do.
+- **The 64 is a parameter.** `mod-low` and `count_ones-split` take the word width as an argument
+  (`mod-low x r b 64 …`), so they serve any width, not only limbs of 64 bits.
+
+### `Fuel`
+- `fuel-stable F F' R R' N s s' ag f g a h`: `F f a h ≡ F' g a h` for `h < N` and fuels `f`, `g` above `h`,
+  when `F (suc f) a h ≡ R (F f) a h` and `F'`'s likewise below `N` (`Steps`), and `R` and `R'` agree at
+  `h` whenever what they read agrees below `h` (`StepsAgree`). `a` is an argument that may change from
+  call to call (a value); use `Unit {0}` for none. Two recursions over a store and a store that extends
+  it fit, as one recursion with itself does. Users: `types`' `atoms-stab`, `by_store-ext`, `member-ext`
+  (#604). A covering whose step also reads an equality of other handles (`types`' `cover-stab`) needs a
+  two-level argument and doesn't fit; nor does monotonicity in fuel (`lower`'s `EvalFuel`).
+
+### `Cases`
+- `dec b : (b ≡ true) ⊎ (b ≡ false)` and `dec_opt o : ((x : A) × (o ≡ some x)) ⊎ (o ≡ none)`, for
+  `elim (dec …) [ | inl yes ↦ … | inr no ↦ … ]` with the case's equation in hand (#628). The `types`,
+  `ir` and `syntax` crates had written them again, `dec_opt` once for each type it split.

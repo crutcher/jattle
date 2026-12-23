@@ -1,6 +1,6 @@
 # Testing libraries: a survey of uses, and the design
 
-The plans are M3 (`crates/expect`, #37, #49–#54) and T1 (`crates/check` #105, `tools/python/difftest.py` #100). This page lists their users before they are built, and the parts they share.
+The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle/check` #105, `tools/python/difftest.py` #100). This page lists their users before they are built, and the parts they share.
 
 ## Users
 
@@ -93,7 +93,7 @@ Describing values (`Show`) and writing a failure (`run::failure`) each have one 
 
 1. Find where a test can print, which is #49's first question, since it decides `testkit`'s report channel. (Done.)
 2. `testkit` and the first `expect` layer (#49). (Done.)
-3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user. (Done, and its combinators: `Gen`, in `crates/check/src/gens.rt`. Regressions are still to come, #105.)
+3. `check`'s engine (stream, runner and shrinking), with `Nat`'s laws as its first user. (Done, and its combinators: `Gen`, in `crates/rattle/check/src/gens.rt`. Regressions are still to come, #105.)
 4. difftest moves to the choice stream. (Done.)
 5. The rest of `expect`: combinators (#50), containers and text (#51), `Option`, `Result` and fields (#52). Then the lexer's and parser's tests move to it (#53, #54). (Done.)
 6. `Text`, `report` and `Show` move into the `show` crate, so any crate can implement `Show` (#168). (Done.)
@@ -106,7 +106,7 @@ Work built before a testing mechanic existed moves onto it once it is there. Eac
 |---|---|---|
 | The lexer's and parser's tests | `expect` matchers | #53, #54 |
 | `Nat`'s laws | `expect` matchers (done) | #127 |
-| `testkit`'s and `check`'s own tests | `expect` matchers, in packages of their own (`crates/testkit/tests`, `crates/check/tests`) to break the cycle with `expect` (done) | #128 |
+| `testkit`'s and `check`'s own tests | `expect` matchers, in packages of their own (`crates/rattle/testkit/tests`, `crates/rattle/check/tests`) to break the cycle with `expect` (done) | #128 |
 | The lexer's and parser's fuzzing | `check` and `crates/fuzz` | #119 |
 | `Nat`'s laws | long runs in `crates/fuzz` | #129 |
 | The drivers' round trips | `check` properties | #130 |

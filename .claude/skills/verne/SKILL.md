@@ -38,15 +38,15 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 
 | Need | Look in |
 |---|---|
-| A lemma about ℕ, bits, lists, ratios or binary64 | `tools/python/lemmas.py WORDS` (or `--name`), then `crates/facts` |
+| A lemma about ℕ, bits, lists, ratios or binary64 | `tools/python/lemmas.py WORDS` (or `--name`), then `crates/rattle/facts` |
 | Widths, IEEE rounding of integers | `crates/nat/lemmas` (`Widths`, `Ieee`) |
 | Numbers of any size | `crates/nat`, `crates/bigint` (READMEs list each contract) |
-| Showing a value in a failure | `crates/show` (`Show`, `Text`) |
-| Property tests | `crates/check` (`Gen`: `words`, `edgy`, `pick`, `one_of`, `vec_of`, tuples; `check_kept`) |
-| Matchers | `crates/expect` (`verify_that!`, `note!`, `assert_that!`, `eq`, `some`, `elements_are!`) |
+| Showing a value in a failure | `crates/rattle/show` (`Show`, `Text`) |
+| Property tests | `crates/rattle/check` (`Gen`: `words`, `edgy`, `pick`, `one_of`, `vec_of`, tuples; `check_kept`) |
+| Matchers | `crates/rattle/expect` (`verify_that!`, `note!`, `assert_that!`, `eq`, `some`, `elements_are!`) |
 | Generated `Nat`s | `crates/nat/testing` (`nats()`, `shifts()`) |
-| Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/testfiles` (`lines`, `words`, `blocks`, `find`) |
-| A corpus checked against Julia | `crates/corpus` (`run`, a `Checker`, known differences) |
+| Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/rattle/testfiles` (`lines`, `words`, `blocks`, `find`) |
+| A corpus checked against Julia | `crates/rattle/corpus` (`run`, a `Checker`, known differences) |
 | Every library | `docs/LIBRARIES.md`; every tool, `tools/README.md` |
 | Julia's behaviour, for a probe | `tools/shell/julia_probe.sh` (the reference Julia, from anywhere) |
 | A type gained a constructor, and answers by branch broke | `tools/python/split_default.py` |
@@ -100,7 +100,7 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 ## Tests
 
 - A library's tests that use `expect`, when `expect`'s tests use the library, live in a package of
-  their own (`crates/check/tests`), or the build has a cycle.
+  their own (`crates/rattle/check/tests`), or the build has a cycle.
 - `Recorder` is linear: `finish` it on every path; read `failures()` first if you need the count.
 - A test with `assert_that!` declares `always io { ⊤ }`.
 

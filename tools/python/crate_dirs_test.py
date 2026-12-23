@@ -67,7 +67,8 @@ class NoWrittenPathsTest(unittest.TestCase):
         names = set(crate_dirs.crate_dirs())
         bad = []
         for path in sorted((ROOT / "tools").rglob("*")):
-            if path.suffix not in (".py", ".sh", ".jl") or path.name == "crate_dirs.py" or path.name.endswith("_test.py"):
+            # crate_dirs.py says where crates are, and move_crates.py moves them: writing their paths is their job.
+            if path.suffix not in (".py", ".sh", ".jl") or path.name in ("crate_dirs.py", "move_crates.py") or path.name.endswith("_test.py"):
                 continue
             kind = "py" if path.suffix == ".py" else "other"
             for line, what in written_paths(path.read_text(), names, kind):
