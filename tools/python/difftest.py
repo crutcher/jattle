@@ -705,7 +705,7 @@ def gen_type_run_program(c):
     """Programs that ask about types (#740, layer 3b): up to three abstract types and two structs, each
     under a builtin abstract type or one defined before it; then `typeof(v)`, `isa(v, T)`, `v isa T`,
     `S <: T` and `R <: S <: T` printed, over values (integers, floats, `Bool`s, `nothing`, tuples, the
-    structs' instances, functions, symbols) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
+    structs' instances, built with an integer or a float the converting constructor converts, functions, symbols) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
     (`Union{…}`, `Tuple{…}`, `Type{Int}`, nested), and the defined
     ones). A struct's field by its name (`S0(3).x`), and its type (`fieldtype(S0, 1)`, `fieldtype(S0, :x)`).
     `convert(T, v)` among Int64, Float64 and Bool, and to abstract types `v` is already in (an inexact one
@@ -728,7 +728,7 @@ def gen_type_run_program(c):
         name = b"S%d" % k
         stmts.append(b"struct " + name + b" <: " + abstract[c.draw(len(abstract) - 1)] + b"\n    x::Int\nend")
         types.append(name)
-        values.append(name + b"(%d)" % c.draw(9))
+        values.append(name + [b"(%d)", b"(%d.0)", b"(%d.5)"][c.draw(2)] % c.draw(9))
         structs.append(name)
     ty = lambda: types[c.draw(len(types) - 1)]
     val = lambda: values[c.draw(len(values) - 1)]

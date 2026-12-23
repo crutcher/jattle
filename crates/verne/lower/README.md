@@ -281,8 +281,12 @@ only; M6's `const` and later kinds meet this rule.
 **Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
 without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
 as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then its default constructor,
-`T(x::FT…) = new(T, x…)` (`method_def` without `declared`, its body `r_new`, `new_operands`), as
-`_defaultctors` defines it (`struct_decl_node`); the converting `T(x…)` waits for `convert` (#768); `function f end` to `declare_function f`,
+`T(x::FT…) = new(T, x…)` (`method_def` without `declared`, its body `r_new` with no flags), and when a
+field's type isn't `Any` (`conv_flags`, `any_flag`) the converting `T(x…)`, its parameters `Any`
+(`any_types`): each typed field is `Base.convert(Core.fieldtype(Main.T, i), x)` before `new`
+(`new_fields`; Julia tests `isa` first, but `convert` gives a value of its type unchanged), both as
+`_defaultctors` defines them (`struct_decl_node`, #740). The callees are qualified, so a program's own
+`convert` can't capture them; `function f end` to `declare_function f`,
 `latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
 again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
 `Core.apply_type(Main.Type, Main.T)` for `Type{T}` (a statement before `define_method`, #655), and
