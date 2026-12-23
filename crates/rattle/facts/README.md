@@ -40,6 +40,7 @@ statement does.
 | `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, the frame rule `keeps-zoom`, and optional parts (`Affine`) (#838). |
 | `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map`; `Indexed`, the weaker class (an optional part per key) (#838). |
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
+| `Vector` | `Vect n A`, a sequence of fixed size indexed by `Fin n`: every index a lens; `Indexed`; to and from lists of length `n`, its index the list's native `set` (#838). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -198,6 +199,16 @@ Before a lemma lands here, its first user has to use it.
   `cons-uncons`.
 - **Instances:** `list-sequence`, `rev-sequence` (a list kept reversed: a `Vec` used as a stack), and
   `clist-sequence` (a cons list of its own).
+- **Lengths:** `ix-set-length`: a native `set` never changes a list's length.
+
+### `Vector`
+
+- **What it is:** `Vect n A` (`Unit`, then `A × Vect n A`) and `Fin n` (`⊥`, then `Unit ⊎ Fin n`), by
+  recursion on `n`. Every index is in range, so each is a lens (`vix`), and `vect-indexed` is
+  `Indexed` with every part present.
+- **Its list:** `vto` has length `n` (`vto-length`), `vfrom n` takes a list of length `n` back
+  (`vfrom-vto`, `vto-vfrom`), and `vto-vset` and `vto-vget` say a vector's index is the list's native
+  `set` and `get_elem?` at `fin_to i`. `vmap`, and a `Functor` for each size.
 
 ### `Bytes` and `BytesLaws`
 - `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`
