@@ -10,7 +10,7 @@ trips with `check` in the meantime.
 
 ```sh
 bazel build //crates/math/bigint/driver:bigint_driver_unproved
-printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/crates/bigint/driver/bigint_driver_unproved
+printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/crates/math/bigint/driver/bigint_driver_unproved
 # -fe
 # error
 ```

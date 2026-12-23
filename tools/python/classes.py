@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes crates/syntax/specs/Classes.antt: the classes of token kinds that Julia's parser tests,
+"""Writes crates/verne/syntax/specs/Classes.antt: the classes of token kinds that Julia's parser tests,
 taken from JuliaSyntax itself under the reference Julia (tools/reference_julia).
 
 JuliaSyntax has one kind for each operator outside ASCII, and tests a kind's class by where it falls

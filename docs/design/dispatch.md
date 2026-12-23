@@ -2,7 +2,7 @@
 
 The issue is #637, under M7 (#26). This page records how Julia 1.14.0-rc1 orders methods by
 specificity, picks the method a call runs, and reports a call it can't resolve. It covers the
-Stage A types of `crates/types`, which have no type variables. [`world-age.md`](world-age.md)
+Stage A types of `crates/verne/types`, which have no type variables. [`world-age.md`](world-age.md)
 covers which methods a call can see, and this page starts from those candidates.
 
 The page draws on the 1.14.0-rc1 source (`src/subtype.c`, `src/gf.c`, `base/errorshow.jl`),
@@ -229,7 +229,7 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 
 ## M7's model
 
-### Specificity, in `crates/types`
+### Specificity, in `crates/verne/types`
 
 - **The spec.** `more_specific store ds a b` in `specs/Specific.antt` transcribes the rules above
   over the store's handles: the entry point, `ms_` and `tuple_ms`. Its fuel is `deep store`, as
@@ -274,7 +274,7 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
   than every other". It is false for `p(1)` above: of `a`, `b` and `c`, only `a` is beaten by
   nothing.
 - **A cache** (#352) must return what the search returns, keyed as `world-age.md` says.
-- **Done (#640, layer 3a):** `crates/dispatch`, with `beats` and `dispatch` as above, the code proved
+- **Done (#640, layer 3a):** `crates/verne/dispatch`, with `beats` and `dispatch` as above, the code proved
   equal to them, and the claims proved (`dispatch-runs`, `dispatch-none`, `dispatch-ambiguous`).
   `Ambiguous` carries every applicable entry. The message's candidate list, which Julia trims to
   the undominated ones, is #642's.
@@ -363,7 +363,7 @@ M7's model:
 
 ## The layers
 
-1. **Specificity, spec and difftest** (`crates/types`): `specs/Specific.antt`, a driver, and the
+1. **Specificity, spec and difftest** (`crates/verne/types`): `specs/Specific.antt`, a driver, and the
    difftest against `Base.morespecific`.
 2. **Specificity, code and theorems:** `specific.rt` proved equal to the spec; irreflexive,
    asymmetric, and strict subtyping on tuples.

@@ -1,0 +1,128 @@
+# ir: Verne's IR, Julia's untyped lowered CodeInfo
+
+The form that M5's lowering produces and its interpreter runs (#333, under #24). As #102's spike
+chose, it is a model of Julia's untyped lowered `CodeInfo`: a flat list of statements, 1-based,
+where statement *i* defines `SSAValue(i)`; jumps to statement indices; slots for arguments and
+locals; and atomic operands only. `IRCode` (Phi nodes, basic blocks, types) is a later form.
+
+**Use it when** you build, check or run lowered code: `CodeInfo` and its parts, and
+`well_formed(ci)`.
+
+**Not for** the syntax tree, which is [`ast`](../ast)'s `Expr`, or values, which are
+[`base`](../base)'s.
+
+## What it offers
+
+| Item | What it is |
+|---|---|
+| `Operand` | `Slot(n)` (`SlotNumber`, from 1), `Ssa(i)` (`SSAValue`, from 1), `Global(module, name)` (`GlobalRef`), `Literal(value)`. |
+| `Target`, `Rhs` | An assignment's left side (a slot or a global) and its value (a call's, or an operand's). |
+| `Stmt` | `Call` (callee first), `Atom` (an operand read into SSA, as `%5 = x`), `Assign`, `Goto`, `GotoIfNot`, `Ret`, `Unreachable` (a `ReturnNode` with no value), `Newvar`, `Isdefined`; and, for definitions (#654), `DeclareFunction(name)`, `DefineMethod(name, argument-type operands, body)` and `LatestWorld`, as 1.14's `Core.define_method` and `latestworld`, a method's body an index into the bodies the code comes with. A `DefineMethod`'s operands are checked as a call's. `DeclareType(name, supertype operand)` (#740) is an abstract type's declaration, 1.14's `Core._abstracttype`, `_setsuper!`, `_typebody!` and `declare_const` in one; `DeclareStruct(name, supertype operand, mutable, field names, field-type operands)` a struct's, 1.14's `resolve_typegroup` over its `svec`s and `declare_const`; `NewStruct(operands)`, Julia's `new(T, args…)`, has a value. |
+| `CodeInfo` | `code`, `slotnames` (arguments first), `nargs`, and `site`: where its method is defined, its definition's first byte (#642; none for a top-level thunk). |
+| `well_formed(ci)` | Equal to `specs.well_formed`: the arguments among the slots; at least one statement; every slot in range; every jump to a statement; every `SSAValue` of an earlier statement that has a value (a call, an atom or `isdefined`) and dominates the use; every argument (of a call, a branch, a return or an assignment) not a global of `Main`, which may be undefined and so is read by an `atom` statement of its own, as JuliaLowering's `is_valid_ir_argument` requires (#345; so an argument's read throws only for an undefined slot, as in Julia); every call with a callee, an argument like the others: a global of `Main` callee is read into a statement of its own first, as 1.14 does (`call_ok`, #667); and the last statement a terminator (`goto`, `return` or `unreachable`), so control can't run off the end. |
+
+## The labelled form
+
+`linear` holds what lowering emits before its statements are numbered (#335), as JuliaLowering's
+linear IR: `Linear`, a list of `Item`s, each a statement (`LStmt`, `ir`'s with a label as a jump's
+target) with the temporary id that names its value, or a `Label`, which names the next statement.
+Operands (`LOperand`) name an earlier statement's value by its temporary. `renumber(l)` makes
+`CodeInfo`, equal to `specs/Linear.antt`'s `renumber`: `tables` records each temporary's statement
+index and each label's next statement in `Vec`s indexed by id (ids come from counters, `temps` and
+`labels`), and `stmts` rewrites the statements, dropping the labels; so it is linear in the code's
+length. `numbered(l)` (`specs.numbered`, #336) says when `renumber` maps the code faithfully: statement `i`
+(from 0) is temporary `i`, so it becomes `SSAValue(i + 1)`; every temporary an operand uses is below the
+count (one past it, `renumber` would send to statement 0); and each label is placed once. `lower`'s
+tests check it on every generated program; it is the premise of #336's bridge from `renumber`'s code
+to the labelled code. A definition's statements (#656) are `LStmt`'s too: `DeclareFunction`, `DefineMethod` (its types' operands numbered like any), `LatestWorld`, `DeclareType` and `DeclareStruct` (#740).
+
+### What dominance means (`lemmas/Dominance.antt`, #364)
+
+`specs.dominates code j i` is defined by the passes that `avoiding` runs, an algorithm. #364 proves it
+means what SPEC.md says, against `specs.Reach code j q`: statement `q` is reached from the entry
+(statement 1) along `specs.follows`' edges without passing `j`.
+
+| Lemma | Says |
+|---|---|
+| `avoiding-sound` | Every mark of `avoiding code j` is reached so (`Sound`: `mark`, `spread`, `pass` and `passes` keep the marks so). |
+| `avoiding-complete` | Every statement so reached is marked. The marks only grow (`Sub`); a pass that changes them adds one (`trues`, `sub-eq`), so as many passes as statements reach a fixed point (`passes-fixed`); a fixed point is closed under the edges (`pass-covers`, `fixed-closed`); so every reached statement is marked, by induction on the path (`reach-marked`). |
+| `dominates-no-path`, `no-path-dominates` | Together: for a statement `i` (`1 ≤ i`), `dominates code j i ≡ true` exactly when no path reaches `i` without passing `j`. |
+
+### Exported lemmas (`lemmas/Renumber.antt`, #336)
+
+For lowering's proofs, which read a node's meaning off the numbered code that `eval_ir` runs:
+`Rattle.ir.specs.Lemmas.Renumber`.
+
+| Lemma | Says |
+|---|---|
+| `stmts-append` | A segment of items becomes a segment of statements: `stmts` distributes over `++`. |
+| `ordered-temps` | In `ordered` code, temporary `t` (below the count) is statement `t + 1`. |
+| `ordered-labels` | In `ordered` code, a label placed after `pre` is statement `count pre + 1`. |
+| `stmts-length`, `stmts-at`, `count-append` | One statement per item that isn't a label; the statement after `xs` is the next item's; `count` over `++`. |
+| `numbered-ordered` | `numbered` code is `ordered` (`ordered` is `numbered` without the uses' check, which the refinement doesn't rely on). |
+| `ordered-temp`, `ordered-count` | In ordered code, an item after `xs` has temporary `count xs`, and the counter is the statements' count. |
+| `scan-append`, `scan-unplaced`, `scan-labels-length`, `ordered-once`, `scan-temps` | Their steps: the tables over two segments; an unplaced label's entry; the table's length; a label placed once; the temporaries' table from statement `k` on. |
+
+## Basic blocks
+
+`blocks` cuts the statements into basic blocks as Julia 1.14's `Compiler.compute_basic_blocks`
+does (#355, `specs/Blocks.antt`): a block starts at statement 1, at each jump's target, and after
+each `goto`, `gotoifnot`, `return` or `unreachable`, and runs to the statement before the next start.
+`leaders(code)` marks the starts, `starts(code)` lists them, and `block_ranges(code)` gives each
+block's first and last statement (Julia's `StmtRange`), each equal to its spec.
+`proofs/Blocks.antt`'s `blocks-partition` proves that the blocks of code with a statement are its
+statements, each once, in order. The edges are Julia's `CFG`'s: `block_for(starts, i)` is the
+block statement `i` is in; `succs(code)` gives each block's successors by its last statement (none
+after a return; a `goto`'s target's block; a branch's target's block, unless it is the next block,
+then the next block; otherwise the next block, if any), in Julia's order; and `preds(code)` gives each
+block's predecessors: 0, the entry's virtual one, for block 1, then each block that has it as a
+successor, in order (quadratic in the blocks).
+
+## Dominance
+
+Statement *j* dominates statement *i* when every path from the entry (statement 1) to *i* passes
+*j*. `avoiding(code, j)` marks the statements that the entry reaches without passing *j*, by passes
+over the code that spread each mark along its edges (to the next statement, and to a jump's
+target); *j* dominates *i* when *i* is unmarked. The spec (`specs.avoiding`) runs as many passes as
+there are statements, enough for the fixed point; the code stops at the first pass that marks
+nothing new, which `proofs/Dominance.antt`'s `fixed` shows gives the same marks. Each SSA use costs
+a few passes over the code, so a check is about quadratic in its length.
+
+A use in code that can't be reached is dominated by anything, as in Julia.
+
+**Not yet** (#333's checklist): a proof that the passes compute dominance over paths (the spec says
+it as an algorithm); and a printer in `CodeInfo`'s style. `method`, `EnterNode` and `new` come with M6, M7 and
+M10.
+
+## How it is checked
+
+- **Basic blocks** (#355): `leaders`, `starts` and `block_ranges` are proved equal to the spec
+  (their loops in `proofs/BlockLoops.antt`), and the blocks proved a partition. Four planted bugs
+  were refused (a start unmarked, a return's next start dropped, a branch's target taken as itself,
+  the starts numbered from 0), and two false conclusions (the partition from statement 0, a block
+  one statement short); for the edges, seven more (a start counted only before the statement, a
+  branch to the next block kept, the last block given a next, a `goto` falling through, the entry's
+  0 on block 0, predecessors numbered from 0, a block's first statement read as its last). Tests
+  check five programs' ranges, and four programs' successors and predecessors, against Julia 1.14's
+  `compute_basic_blocks`.
+- **Proofs:** every function is proved equal to its spec. The checker's loop and the SSA bound
+  past the code's end are proved in `proofs/Checks.antt`; dominance's passes, and the early stop, in
+  `proofs/Dominance.antt`; `linear`'s loop of zeros in `proofs/Linear.antt`; the rest by the tactic.
+  Five planted bugs in `linear` were refused: a label's index one short, statements not counted, a
+  `goto` numbered from the temporaries, a temporary left unnumbered, and an extra statement. Thirteen planted bugs were refused (three for #345's argument rule): an SSA use of its
+  own statement, a `goto` counted as having a value, a jump to statement 0, the terminator read from
+  the first statement, a branch's second edge dropped, a `goto` spread to the next statement, the
+  early stop inverted, the wrong mark read, the avoided statement marked; and a false `fixed`.
+- **Tests:** `src/tests.rt` (`bazel test //crates/verne/ir:ir_test`) checks lowered code that is
+  accepted, a branch and a loop among it, and ten ways to be out of range; and dominance: a value
+  used where branches join, or after a loop that defines it, is refused, and on its own branch, or
+  before the loop, accepted; and a `Main` global read by its own statement accepted, but refused as an
+  argument, a return value, a condition or an assigned value. And `renumber` (with `expect`: the
+  types have `PartialEq` and a `Show` in `CodeInfo`'s style, `_1`, `%3`, `Base.+(_1, 1)`): a labelled
+  branch with its temporaries out of order is numbered as written by hand, and is well formed. The
+  other tests' move to `expect` is #375.
+- **Not checked:** against Julia. The lowering difftest (#335) will be the first to compare shapes.
+
+## Pitfalls
+
+None recorded yet.

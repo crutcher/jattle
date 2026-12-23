@@ -10,7 +10,7 @@ one proved place; #130 would test the hex round trips with `check` in the meanti
 
 ```sh
 bazel build //crates/math/bigfloat/driver:bigfloat_driver_unproved
-printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/crates/bigfloat/driver/bigfloat_driver_unproved
+printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/crates/math/bigfloat/driver/bigfloat_driver_unproved
 # 3:2
 # domain
 ```

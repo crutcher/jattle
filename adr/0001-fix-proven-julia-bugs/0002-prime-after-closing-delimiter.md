@@ -2,7 +2,7 @@
 
 - **Issue:** #47 (`upstream-julia`)
 - **Julia:** 1.13.5, `Base.JuliaSyntax.Tokenize.lex_prime`
-- **Applies to:** the lexer's spec, `crates/lexer/specs/Lex.antt` (`after_value`)
+- **Applies to:** the lexer's spec, `crates/verne/lexer/specs/Lex.antt` (`after_value`)
 - **Decided by:** the maintainer, 2026-12-19 ("fix it", on #47)
 
 ## The bug

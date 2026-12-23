@@ -1,0 +1,87 @@
+# base: Julia's values and builtins
+
+The values the interpreter holds and the builtin functions over them (#23): the values and outcomes
+(#285), and the builtins with contracts (#287). M4's values are `Int64`, `Float64`, `Bool` and
+`Nothing`, and M5 adds `Tuple` (#378) and `UnitRange{Int64}` (#338), and M7 a function (#653); a builtin gives a value or throws an exception. The interpreter (`crates/verne/eval`, #286)
+depends on this crate.
+
+**Use it when** you need a Julia value as the interpreter holds it, or the outcome of evaluating.
+
+**Not for** a `Float64`'s printing (#289), calling a builtin by its name (`crates/verne/eval`), or types
+beyond M4's (M6 extends these).
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `float64` | `Float64` arithmetic (`specs/Float64.antt`): `fadd`, `fsub`, `fmul`, `fdiv` (IEEE binary64, round to nearest, through `MaybeNan<f64>`) and `fneg`, with NaN bits as Julia gives them on x86: an invalid operation gives the default NaN `0xfff8000000000000`, a NaN operand propagates (the first, quieted), and negation flips the sign bit. `feq`, `flt`, `fle` are IEEE's comparisons; `to_float` is `Float64(i)` (rounded to nearest), and `to_int` is `Int64(x)`, exact or `InexactError`. `int_lt_float`, `float_lt_int` and `int_eq_float` compare an `Int64` with a `Float64` exactly, as Julia does (`2^53 + 1 != Float64(2^53)`). `frem` is Julia's `rem`, exact (the magnitudes' remainder at 2^-1074, through `nat`'s `ratio_to_f64_bits`), with NaN for an infinite `x` or a NaN or zero `y`; `fround` is `round`, ties to even, a NaN quieted; `copysign`; and `fmod` is Julia's `mod` built from `frem` (#323). |
+| `int64` | `Int64` builtins on two's complement words (`specs/Int64.antt`): `add`, `sub`, `mul`, `neg` wrap; `div`, `fld`, `cld`, `remainder`, `modulo` give an `Outcome`, `DivideError` on a zero divisor and on `typemin ÷ -1` for `div`, `fld` and `cld` (whose `rem` and `mod` are 0); `less`; `band`, `bor`, `bxor`, `bnot`; `shl`, `sshr` (`>>`), `ushr` (`>>>`) by any `Int64` count, a negative one shifting the other way. |
+| `print` | Julia's `print` of an `Int64` (`print_int`: a `-`, then the decimal magnitude, `push_decimal`), a `Bool` (`print_bool`) and `nothing` (`print_nothing`), as bytes after what an output `Vec` holds (`specs/Print.antt`). A `Float64` (`print_float`): `NaN` whatever its sign, then the sign, then `Inf`, `0.0`, or its shortest digits (`shortest`) laid out as Julia's `writeshortest` does (`layout`): plain while the decimal point is from 3 places left of the first digit to 6 right (`0.0001`, `123456.789`, `100000.0`), and otherwise `d.ddde±x` (`1.0e6`, `1.5e-7`). |
+| `shortest` | `shortest(bits)`: a positive finite `Float64`'s shortest decimal, as Julia's Ryu (`Base.Ryu.reduce_shortest`) gives it: the digits (a `Nat`) and the decimal exponent plus 400 (`specs/Shortest.antt`). An exact search over `Nat`, everything scaled by 2^1077 · 10^400: from 10^309 down, the first power of ten at which the float's floor or ceiling lies in its rounding interval (ends included when the significand is even; lopsided at a binade's first float), the nearer of the two, ties to even. Powers of ten above the interval's top are passed by comparison alone. Printing's digits (#289). |
+| `values` | `Value` (`Int(u64)`, an `Int64` as its two's complement word; `Float(f64)`; `Bool`; `Nothing`; `Tuple(Vec<Value>)`, modelled as `specs.tuple (specs.of_list xs)`; `Range(first, last)`, a `UnitRange{Int64}`, its last `first - 1` when empty; `Function(decl, name)`, a function: the declaration of its type, `typeof(f)`, and its name, `===` by the declaration, printed as the name; `Type(handle, shown)`, a type (#655): its handle in the process's type store, which starts as `types::type_of::seeded`, and how Julia prints it, `===` by the handle, its `type_of` `Core.TypeEgal{shown}` as a `MethodError` names it; `Instance(decl, name, fields)`, an immutable struct's instance (#740): its type's declaration, the name Julia prints, and its fields' values as a tuple, the two boxed so that a `Value` stays small, `===` by the declaration and the fields, its `type_of` the name), with a written `Clone` (proved equal to the original) and `PartialEq` (`==` is `same`, so tests compare floats by their bits), `Exception` (M4's: `DivideError`, `InexactError`, `MethodError(name, arguments)`, `UndefVarError(name, scope)` (`VarScope`: a global of `Main`, or a local, #570), `TypeError`, `StackOverflowError`, `Unsupported` for what M4 doesn't support yet, and `BoundsError` for an index out of range, #378), (`TypeError` carries the non-`Bool` value, `InexactError` the conversion's name and the value, `BoundsError` the collection and the indices as values (each an integer, or a range of positions, #425), and `MethodError` the function's name and the arguments, #367) with a written `Clone` (proved equal to the original) and `type_name` (its type's name, `specs.type_name`, which the difftest driver and the conformance checker print, #385), `Outcome` (`Ok(value)` or `Thrown(exception)`), each with a `Model` to its spec type; `same`, Julia's `===` (`specs.identical`: a float by its bits); `type_of`, a value's Julia type as Julia writes it (`Tuple{Int64, Float64}`, `UnitRange{Int64}`; `specs.type_of`, #367); and `Show` for each, for tests. |
+
+## Specs
+
+| File | What it defines |
+|---|---|
+| [`Float64.antt`](specs/Float64.antt) | `default_nan`, `quiet`, `julia` (an operation's NaN bits from its operands and IEEE's result), each operation, the comparisons (the mixed ones by the algorithm they run, and `exact_int`, an Int64's exact value as a float, against which `proofs/Mixed.antt` proves them), and the conversions (`to_int` in the operations the code uses: in range, and the cast toward zero rounding back to `x`). |
+| [`Int64.antt`](specs/Int64.antt) | The `Int64` builtins over words: `is_neg`, `mag`, `of_signed`, the quotient and remainder toward zero, and each builtin. |
+| [`Print.antt`](specs/Print.antt) | `decimal` (with `decimal_go`, the digits by fuel), `print_int`, `print_bool`, `print_nothing`, and for floats `zeros`, `layout` and `print_float`. |
+| [`Shortest.antt`](specs/Shortest.antt) | `field`, `binade`, `significand`, `unit`, `value`, `low_end`, `high_end`, `inside`, `ten`, `at` (the candidate at a power of ten), `search`, `shortest`. |
+| [`Lib.antt`](specs/Lib.antt) | `Value` and `Values` (a `mutual` pair, since AnTT's data types can't hold a `List Value`: `tuple : Values → Value`, with `of_list` and `to_list`; a float is Rattle's IEEE `Float`, which `f64` is), `size` and `sizes` (a measure for recursion over values), `signed` (the `Int64` a word stands for), `identical` and `identical_all` (`===`, elementwise on tuples), `Exception` and `type_name`, `Outcome`. |
+
+## Lemmas
+
+[`lemmas/Elements.antt`](lemmas/Elements.antt), exported as `Rattle.base.specs.Lemmas.Elements` for
+the crates built on base: `element_is_smaller` (an element of a tuple is smaller than the tuple, by
+`size`), which ends recursion over a tuple's elements (eval's `print_value`).
+
+[`lemmas/ReadsBack.antt`](lemmas/ReadsBack.antt), exported as `Rattle.base.specs.Lemmas.ReadsBack`
+(#322): `shortest-in-interval` (the shortest digits are inside the float's rounding interval) and
+`reads-back` (a value `num / den` inside a positive finite float's interval has `round binary64 false
+num den ≡ of_bits binary64 b`), with `near-rounds` (rounding to nearest, ties to even, of a quotient
+within half a unit) and the cases of the bits (`bits-normal`, `bits-edge` at the bottom of a binade,
+`bits-low` for the first binade and the subnormals). eval's `prints-back` builds on it.
+
+## How it is checked
+
+- **Proofs:** `same` returns exactly `specs.identical`. Two planted bugs were refused when it was
+  written (floats compared with `==`, which gets NaN and `-0.0` wrong; `nothing` not itself), and
+  four for tuples (#378: the first element skipped, a shorter second tuple not checked, a clone
+  dropping an element, and a false lemma on lengths). Recursion over a tuple's elements (`same`,
+  `clone`, `drop`, `show_value`) ends by `size` (`proofs/Values.antt`). `==`'s laws (symmetric and
+  transitive) are proved by mutual induction in `proofs/Impls.antt`.
+- **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `base` runs each `Int64`
+  builtin through [`driver`](driver) on edge words and shift counts (small, around 64, negative),
+  against Julia's `Int64` ([`tools/julia/difftest/base.jl`](../../../tools/julia/difftest/base.jl)), with
+  regressions at `typemin ÷ -1`, zero divisors, the signs of `fld`, `cld` and `mod`, and large shifts.
+  The float operations are compared bit for bit, on zeros, infinities, quiet and signalling NaNs
+  with payloads and either sign, subnormals and the extremes. Seven planted bugs in `int64`, and five
+  in `float64`, were refused by their proofs when they were written.
+- **Mixed comparisons, exactly (#301):** `proofs/Mixed.antt` proves the algorithm's specs equal to
+  IEEE's comparisons with the integer's exact value: for every word `w < 2^64` and every `x` of
+  binary64, `int_lt_float w x ≡ lt (exact_int w) x`, `float_lt_int x w ≡ lt x (exact_int w)` and
+  `int_eq_float w x ≡ eq (exact_int w) x`. The way: `lt` and `eq` depend only on values (`lt-value`,
+  from `below` being unchanged when both sides are scaled); `of_int` of `x` cut toward zero is exact
+  (`trunc-value`: `round_whole` when small, `round_exact` when `x` is whole); and the whole part
+  `q`, with `q * D ≤ N < q * D + D`, decides the rest (`core-lt`, `core-gt`, `core-eq`). Thirteen
+  planted false conclusions and spec bugs were refused (`le` for `lt` at `2^63` among them).
+- **Shortest digits:** `fshort` against Julia's `Base.Ryu.reduce_shortest` agrees on 60,000 floats over three seeds (zeros, subnormals, extremes, NaN payloads skipped) and 20 regressions (2^53 and its neighbours, 1e21 to 1e23, a binade's first float). Seven planted bugs in `shortest` were refused (ties, the lopsided interval, the even ends, the search's start, the skip's guard and its bound).
+- **Remainders:** `frem` and `fround` against Julia's `rem` and `round` agree on 40,000 cases and 18 regressions (signed zeros, subnormals, 1e308 rem 1e-308, ties); three planted bugs in `frem` and `fmod` were refused.
+- **Printing floats:** `printf` against Julia's `string(x)` agrees on 60,000 floats over three seeds (any pattern, and values from 10^-6 to 10^8 where the layout changes) and 18 regressions. Five planted bugs in the layout were refused.
+- **Tests:** `src/values/tests.rt`: `same` on NaN, `±0.0`, mixed types, and tuples (element by
+  element, lengths, floats at any depth, a tuple against other values); a clone is the same value;
+  `Show` of each value and outcome.
+
+## Pitfalls
+
+- **A NaN from `MaybeNan` arithmetic has unspecified bits** (Rattle's model forgets them). Julia's
+  `===` and `reinterpret` see the bits, so `float64` makes them itself: never read the bits of a
+  NaN that arithmetic gave.
+
+- **`===` is by bits for floats.** `==` is IEEE equality, under which a NaN isn't itself and
+  `0.0 == -0.0`; Julia's `===` (and so `same`) is the reverse on both.
+- **A type that recurs under a model gets no derived `Clone` or `PartialEq`** (Rattle's rule), so
+  `Value`'s are written; `Drop` still derives, and needs `values-Value-impl-Drop-drop-size`. A
+  trait method's measure can't be stated over the spec's type, so `Show` calls `show_value`, a free
+  function whose measure is `size`.

@@ -2,7 +2,7 @@
 
 - **Issue:** #598 (`upstream-julia`)
 - **Julia:** 1.14.0-rc1, `src/subtype.c` (`typeeq_kind_mask` and its use in `subtype`)
-- **Applies to:** the subtype relation, `crates/types/specs/Atoms.antt` (`atyp`, `covers_node`) and
+- **Applies to:** the subtype relation, `crates/verne/types/specs/Atoms.antt` (`atyp`, `covers_node`) and
   `subtype::is_subtype`
 - **Decided by:** the maintainer, 2026-12-21, on #541: `<:` is set inclusion, and none of the
   departures there is documented upstream as intended
@@ -31,5 +31,5 @@ no single member covers it. `<:` is then not transitive: `A <: B` and `B <: C`, 
 ## What Verne does
 
 `Type{t}` splits into one atom per kind of `t` (`atyp k t`), and tuples distribute over atoms as
-they do over unions, so `A <: C` is true. `crates/types/src/subtype/tests.rt` holds the case
+they do over unions, so `A <: C` is true. `crates/verne/types/src/subtype/tests.rt` holds the case
 (`type_of_as_julia`).

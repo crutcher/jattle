@@ -125,7 +125,7 @@ From `jl_precompute_memoized_dt`:
 
 ## The design
 
-- **Terms** (`crates/types`, new): the grammar above, over a type store that interns each
+- **Terms** (`crates/verne/types`, new): the grammar above, over a type store that interns each
   normalized term to a handle, so that `===` is handle equality (#354). Nominal types are declared
   with a supertype; the builtin ones (the numeric tower, the kinds, `Nothing`, `Bool`) are there
   from the start.
@@ -141,7 +141,7 @@ From `jl_precompute_memoized_dt`:
   inside one member, given open-world witnesses for abstract types. Transitivity follows from the
   set model.
 
-  **Layer 1 (#560), as proved** (`crates/types/specs/Atoms.antt`): an atom is a nominal type, `Any`,
+  **Layer 1 (#560), as proved** (`crates/verne/types/specs/Atoms.antt`): an atom is a nominal type, `Any`,
   or a tuple of atoms. Its witness is `inst d`, `foreign` (a value of no declared type, so that `Any`
   is more than the union of the declared types), or the tuple of its elements' witnesses. `covers`
   checks an atom against the right side structurally, taking some member at each union, so a union

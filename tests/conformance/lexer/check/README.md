@@ -1,9 +1,9 @@
 # lexer_conformance: the lexer against Julia, on the corpus
 
-This test package checks that the proved [`lexer`](../../../../crates/lexer/README.md) gives, on
+This test package checks that the proved [`lexer`](../../../../crates/verne/lexer/README.md) gives, on
 each file of the lexer corpus, the tokens that Julia 1.14 gives: each one's name, length and the precedence an operator carries. Its `Checker`, `Lexes`, names
 each token as Julia names it, through
-[`syntax_matchers`](../../../../crates/syntax/matchers/README.md), and compares; [`corpus`](../../../../crates/rattle/corpus/README.md) runs it on every file. The checker is a
+[`syntax_matchers`](../../../../crates/verne/syntax/matchers/README.md), and compares; [`corpus`](../../../../crates/rattle/corpus/README.md) runs it on every file. The checker is a
 library of its own, so its comparison is proved, and its test reads the corpus from `lex_files`, a
 crate that `rattle_files` makes in [`tests/conformance/corpus`](../../corpus/BUILD.bazel).
 

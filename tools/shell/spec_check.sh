@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks crates/lexer's and crates/syntax's specs and lemmas with AnTT alone, without the Rattle compiler.
+# Checks crates/verne/lexer's and crates/verne/syntax's specs and lemmas with AnTT alone, without the Rattle compiler.
 #
 #   tools/shell/spec_check.sh [--no-cache] [--allow-holes]      (SPEC_PROJECT=DIR sets up DIR in place of build/specdev)
 #

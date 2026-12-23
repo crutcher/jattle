@@ -1,0 +1,183 @@
+# eval: the interpreter of M4
+
+M4's interpreter (#286, under #23): its builtins, called by name, and `eval` over [`ast`](../ast)'s
+`Expr`. Each is written as a spec in `specs/` and proved equal to it. The command line (#291) and
+the conformance run (#292) will use it.
+
+**Use it when** you need to run an M4 program (`eval::run`), run lowered code (`eval_ir::run_ir`,
+#336), or call one of Julia's builtins as M4 has them, by name, on [`base`](../base)'s values.
+
+**Not for** the builtins' arithmetic itself, which is `base`'s (`int64`, `float64`, `print`).
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `eval` | `run(fuel, expr, out)`: a program's outcome, from no globals, with what it prints appended to `out`. `eval(fuel, expr, state)` evaluates in a `State` (the globals, as `Binding`s in the order they were first set, and the trace: the same `Event`s as `eval_ir`'s process, `emit` writing to stdout and `raised` recording an uncaught exception, #367); `run` gives the output as `Process.stdout_of` of the trace. A node is an application spine, and its arguments are read by walking down to its head and back up: `seq` (statements), `values` (a call's arguments), and `chain` with `first` and `link` (comparisons). `assign`, `short` (`&&` and `\|\|`) and `node` (dispatch on the head) complete it. They call each other, measured by the expression's `size`; `fuel` bounds the nesting, and running out of it is a `StackOverflowError`. |
+| `process` | A Julia process (#367): `Process` holds Main's globals (`Global`, a name and its `BindingKind`: `Assigned`, `Constant`, `Declared` or `Imported`, #336) and its `trace` of `Event`s (`Write(stream, bytes)`, `Uncaught(exception)`). `find`, `held`, `assignable`, `assign`, `emit` and `printed` (a builtin's output as a write; nothing printed is no event). |
+| `eval_ir` | `run_ir(fuel, ci)` runs lowered code ([`ir`](../ir)'s `CodeInfo`) as a program in a new process, and gives how it ended (`Run`: `Finished(outcome)` or `OutOfFuel`) and the process, whose trace ends with `Uncaught` if an exception ended it. `eval_ir(fuel, ci, p)` runs it in a given process. A `Machine` is a `Frame` (each slot's value and each statement's) and the process; `step` runs one statement, and `run_from` steps from a statement with fuel. A call's callee is Base's or Core's builtin, by its name (`by_name`, `builtin_call`), or a value read first: a global of Main (Main's binding, with Base's value behind a name Main doesn't bind or imports, #656) or a statement's value; a value a builtin runs is that builtin, by its name (#667, `user_call`). A function of Main (#654): `run_program(fuel, ci, bodies)` runs a program whose `define_method`s name `bodies`, and such a call dispatches in the frame's world and runs the method's body in a frame of its own, up to 100,000 calls deep (`StackOverflowError`, #663: the binary runs the session on a 1 GiB stack, about 3 KB a level), each with the fuel its caller has left (#664), so a method that doesn't end ends the run out of fuel; `run_ir` and `eval_ir` run code with no bodies; `eval_ir_in(fuel, ci, p)` runs it with the process's own `bodies` (#656, lowering's run: the run sees none in its process, and they come back after). The bodies are an `Option`: none before a program defines anything, when no call of a function is supported (as lowering's theorem has it); some, even empty, after, when a call dispatches. Its arguments are read left to right. `Core.kwcall(nt, f, args...)` (#379) reads the keyword values' tuple, then `f`'s value (a statement's, as lowering reads `Main.f` just before the call, #700), then the arguments, and throws `kw_error`: Julia's `MethodError` naming a builtin as Julia does, as no builtin takes keywords. `Core.apply_type(Type, T)` (#655, `apply_type_m`) interns `Type{T}` and gives it as a value, printed `Type{…}`; any other application isn't supported yet. |
+| `builtins` | `op_of(name)`: a builtin's operation by its name, 0 for any other name. Aliases share one: `÷` and `div`, `%` and `rem`, `⊻` and `xor`, `!=` and `≠`, `<=` and `≤`, `>=` and `≥`, `===` and `≡`, `!==` and `≢`; 31 to 35 are `tuple` (`Core.tuple`), `length`, `getindex`, `getfield` (`Core.getfield`) and `indexed_iterate`, which destructuring calls (#378); 36 to 39 are `:`, `first`, `last` and `iterate` (#338); 40 and 41 are `lastindex` and `firstindex`, which `x[end]` and `x[begin]` call (#417): a tuple's or range's length (and 1), a number's 1, and in a dimension `d` what Julia's `axes(x, d)` gives (`MethodError` on `axes` for a tuple or `nothing`; a `d` below 1 is unsupported). `call(name, values, out)` runs it, and appends what `print` and `println` write to `out`. The other functions are `apply` (an operation on the values), `binary` (on two of them), `equal` (`==`, element by element on tuples, so `(1, 2) == (1, 2.0)`) and `less` (#419: `<`, `<=`, `>` and `>=` with a tuple or a range, as Julia's generic ones: tuples at the first elements that aren't `==`, by those elements' `<`, else the shorter first; ranges as arrays, an empty one first, then by their firsts, then the shorter; `<=` is `(a < b) | (a == b)`; values with no order a `MethodError` naming `isless` and them). `length` counts a tuple's elements and is 1 for a number; `getindex` takes an `Int64` or a `Bool` position from 1, a number being its own one element, and throws `BoundsError` out of range (a float position into a tuple is made an `Int64` as `Int(x)` makes it, `InexactError` if it isn't one; into a number, a `MethodError`; into a range, Julia's `ArgumentError`, unsupported). With a range of positions (#425), `getindex` gives a tuple's elements there as a tuple, and a range's as a range (an empty range of positions gives one even out of range); out of range, a tuple's `BoundsError` names the first position, and a range's the range of positions. `indexed_iterate(x, i[, state])` gives a tuple's element and the next position, and `(x, nothing)` for a number, once; `getfield(t, i)` a tuple's element at an `Int64` position. |
+
+**What a call gives**, as Julia does:
+- **Integers:** `Int64` arithmetic, comparison and bit operations, through `base::int64`.
+- **`Bool`s:**
+  - A `Bool` among numbers is 0 or 1 (`true + true` is `2`).
+  - On two `Bool`s, `*`, `&`, `|` and `⊻` give a `Bool`; `div`, `fld` and `cld` give the left one, `rem` and `mod` give `false`, and a `false` divisor throws `DivideError`.
+  - `+(true)` and `-(true)` are `Int64`s.
+  - `!` and `~` negate a `Bool`; `~` also inverts an `Int64`'s bits.
+- **Equality:** `==` compares numbers by value, and anything else as `===`.
+- **Comparison chains:** `a < b < c` is Julia's `a < b && b < c`: each comparison before the last must
+  give a `Bool` (else `TypeError`), and the last one's value is the chain's, as it is (`1 < 2 < missing`
+  is `missing` in Julia 1.14). With M4's builtins every comparison gives a `Bool`, so this shows only in
+  the proof that the lowering agrees with `eval` (#336).
+- **Several arguments:** `+`, `*`, `&`, `|` and `⊻` fold any number from two, from the left.
+- **Floats:**
+  - A `Float64` meets an `Int64` or a `Bool` as Julia promotes them, for `+ - * /`.
+  - `/` always gives a float, `Int64`s included.
+  - Comparisons with a float are exact (`9007199254740993 > 9007199254740992.0`).
+  - `false * x` is a zero with `x`'s sign, even for NaN and the infinities (Julia's strong zero), and
+    `false + x` is `x` itself, `-0.0` too (`ifelse(b, 1 + x, x)`).
+- **Keyword arguments:** no builtin takes one, so a call with a keyword argument is a `MethodError`,
+  after its arguments are evaluated as Julia's lowering orders them (`kwcall`): the compound ones in
+  source order, then the keyword values that are names, then the positional names (#307).
+- **Conversions:** `Float64(x)`, `Int64(x)` and `Bool(x)` of one value: exact, or `InexactError`
+  (`Int64(2.5)`, `Bool(2)`); `nothing` is a `MethodError`.
+  - Unary `-` negates; `print` writes Julia's shortest digits (`base::print::print_float`).
+  - `rem` and `mod` of floats are Julia's (`base::float64::frem`, `fmod`), and `div`, `fld` and `cld`
+    are `round(x / y - rem(x, y, mode) / y)` as in Julia 1.14 (#323, #366: 1.13 had
+    `round((x - rem) / y)`, which differs on signed zeros and NaN payloads); bit operations on a float are a
+    `MethodError`.
+- **Errors:**
+  - The wrong number of arguments, or a non-number, is a `MethodError`. It carries the method and the
+    arguments that Julia reports (`b.reported`, #367): an alias under the function's own name (`%` is
+    `rem`), and a generic method's callee where Julia's calls one: `a > b` is `isless(b, a)`,
+    `first(x)` is `iterate(x)`, `last(x)` is `lastindex(x)`, `a, b = x` is `iterate(x)`. Not yet:
+    `div`'s `RoundingMode` argument, and a keyword call's keywords (both empty for now).
+  - A comparison of one argument (a function in Julia) is `Unsupported`, as is `===` of any but two (an `ArgumentError` in Julia).
+  - So is a name outside the table.
+
+## Specs
+
+| File | What it defines |
+|---|---|
+| [`BaseNames.antt`](specs/BaseNames.antt) | `in_flat` and `is_base_export`: the names Base and Core export, Julia's own (`src/base_names.rt`, generated by `tools/julia/base_names.jl`, #513). |
+| [`Eval.antt`](specs/Eval.antt) | `State` and `Binding`, `lookup`, `bind`, `read_var` (a global, or Base's `nothing`, `Inf` and `NaN`, or a type a program can name as a value, `Typeof.type_value`, #655; any other name Base or Core exports is `Unsupported`, not `UndefVarError`, #513), `lit_value` (with `float_lit`: a float literal's exact value `m × base^±e` rounded once by RattleIeee's `round`, through `nat`'s `ratio_to_f64_bits`; a zero first; `Float32`, and a net exponent past 5000, unsupported), the spine's `head_of` and `callee`, the folds `seq`, `values`, `chain` (`first`, `link`, `test`, `compared`, `finish`), `call` (a name Main binds isn't called, `value_call`, #656, #667: a call reads its callee's value first, then the arguments, as 1.14 does), `assign`, `short`, `node`, and `eval` and `run`. `eval (suc f)` gives `eval f` to the folds, so the spec isn't recursive except in `eval`. |
+| [`Builtins.antt`](specs/Builtins.antt) | The builtins' `table` (#350): each `Builtin`'s name (aliases share an operation), operation, whether it prints, whether it never throws, and how many arguments it takes (`min`, and `max` or none); `op_of` looks a name up in it. The builtins as values (#667): `fn_names` and `canon` (each operation's function as Julia prints it, aliases sharing one), `fn_op` (which operations are functions a program can read), `fn_decls` (their declarations, `typeof(NAME)`, seeded after types' builtins so that operation `k`'s is at `builtins-COUNT + k - 1`), `shown` (`Colon()` for `:`), `fn_decl_of`, `fn_of_op`, `op_decl`, `value_op` (the operation behind a value a call can run, a builtin's function or a type that converts) and `builtin_of` (that builtin's name, if any: the one test the three evaluators share, #706). Then `as_int`, `equal`, `ints`, `on_ints`, `bools`, `numbers`, `binary`, `unary`, `fold`, `is_nary`, `arity_error`, `apply`, `close`, `print_value` with `elems` and `more` (a tuple's elements, a `mutual` block), `print_all`, `any_float`, `call` (the outcome) and `printed` (the bytes). |
+| [`Process.antt`](specs/Process.antt) | The process model (#367): `Stream`, `Event`, `BindingKind`, `Global`, `Process`, `start`, `find`, `held`, `assignable`, `assign`, `emit`, `printed`; `Defs` (#654: the type store, the declarations, the method table, the world counter), `start_defs` (its store `seeded`, so that a type's name is its handle, #655), `define_const`, `set_defs`; the program's method `bodies` (#656), `with_bodies`. |
+| [`Define.antt`](specs/Define.antt) | Defining functions (#654): `type_handles` (the argument types, read as values: each a type, #655), `sig_of` (`Tuple{typeof(f), T…}` of their handles), `declare_defs`, `define_defs`, `with_store`, `binding_case`, `fn_decl`. |
+| [`Ambiguity.antt`](specs/Ambiguity.antt) | An ambiguous call's report (#642), as Julia 1.14's `showerror_ambiguous` prints it: the candidates (`unbeaten`: the applicable entries no other applicable one beats, the latest defined first), each its signature with its parameters' names (`param_names`, `params_text`; an `Any` left unwritten) and its definition's site; and, when the intersection of their signatures (`meet_all`, types' `intersect`) is a tuple more specific than each, "Possible fix, define" and the call (`fix_tail`), else Julia's advice. `ambiguity` gives them, with the store the intersection was interned into. |
+| [`EvalIr.antt`](specs/EvalIr.antt) | `eval_ir` (#336): `Frame`, `Machine`, `entry`, `read` (a slot, an `SSAValue`, a global of Main with Base's names behind it, a type Core names (`core_name`, #655), a literal), `callee_m`, `invoke`, `is_apply_type`, `apply_type_m`, `is_kwcall`, `kw_error`, `kwcall_m`, `call_m`, `Control`, `decide`, `store`, `step`, `Result`, `run_from`, `eval_ir`, `ending` and `run_ir`, written with `Monad.antt`'s `MS`. Calls into code (#654): `call_type`, `apply` (dispatch, then the body), `call_entry`, `returned_from`, `runner` (a body run one level down; opaque to the tactic), the evaluator `…_with` a runner and the bodies, `out_of_calls` and `run_program`. |
+| [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `MS S A`, a step over a state `S` that gives an `A` or fails (`StateT S (Either Exception)`); `M` is it over the tree evaluator's `State`, with `pure`, `bind`, `throw`, `lift` and `traverse`; the monad laws and `traverse-snoc` (one more at the end is one more step after the rest) proved; and `values-is-traverse`, which proves the hand-threaded `values` a traverse. #336's `eval_ir` is written with it. |
+| [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
+
+## Exported lemmas (`lemmas/Walk.antt`, #336)
+
+For lowering's proofs, which run one segment of lowered code at a time: `Rattle.eval.specs.Lemmas.Walk`.
+
+| Name | Says |
+|---|---|
+| `walk ci k i m` | `k` statements from statement `i`, each going where it sends control: `at j m'`, or `ended r m'`. |
+| `run_from-walk` | A run with `k + f` fuel is `walk` for `k` statements, then the rest with `f` (`resume`). |
+| `walk-append` | Walks compose: `j + k` statements are `j`, then `k` (`then_walk`). |
+
+## How it is checked
+
+- **Proofs:** every function is proved equal to its spec.
+  - `builtins`: `apply`'s fold is proved in `proofs/Builtins.antt`, and the rest by the tactic.
+  - The builtins' table (#350): `proofs/Table.antt`'s `table-sound` proves each entry's facts from
+    the spec: its name gives its operation (no earlier entry shadows it), it prints nothing unless
+    marked, and `tuple`, `print` and `println` never throw. Three planted bugs were refused (`print`
+    marked as printing nothing, `length` as never throwing, an alias given another operation).
+    `first(r, n)` and `last(r, n)` of a range are ranges, and `v[]` and `v[i, j, ...]` take
+    trailing `1` indices as Julia's arrays do (#405: `end_two`, `cut`, `index_many`, `all_int`,
+    `all_one`, `all_integer`); five planted bugs were refused, and 35 hand-picked programs agree with
+    Julia 1.14.
+    Each entry's arity is proved too: fewer arguments than its `min`, or more than its `max`, throw.
+    Five planted wrong ranges were refused (`-` of at most one, `!` of two, `+` of at most two,
+    `getindex` of one, `iterate` of two); 16 of 19 arity edges agree with Julia 1.14, and the
+    three that don't are the builtins' own differences (#405). The proofs are generated from the
+    table, one per entry.
+  - `eval`: the mutual recursion's sizes are in `proofs/Invariants.antt`. `bind`'s loop and `eval`'s fuel step are proved in `proofs/Eval.antt`, and the rest by the tactic.
+  - `process`: `assign`'s loop is proved in `proofs/Process.antt`, and `define_const`'s as it.
+  - `define` (#654): its loops' steps in `proofs/Define.antt`; the rest by the tactic.
+  - Calls (#654): `proofs/Calls.antt` answers `apply`'s early returns (an entry or body past its list, by `get_elem?-eq-none`) and `run_callee`'s: its slots loop (`replicate-snoc`) and its return, through `runner-pos` and `callee-runs` (a body run with depth left is `run_from_with` one level down, from the call's entry). The recursion's sizes are in `proofs/Invariants.antt`. Seven planted bugs were refused (the callee's world, the function's slot, a call out of fuel as `Unsupported`, the caller's process not given back, an overflow one level early, and two false lemmas).
+  - A printed float reads back as itself (#322): `proofs/FloatText.antt`'s `prints-back` proves that `float_lit` of `scaled` of `layout d kk`, for the shortest digits of a positive finite float `b`, is `b`. It reads each of `layout`'s four shapes (`exact-small`, `exact-big`, `exact-mid`, `exact-sci`, through `read-number` and `scaled-number`) as `d × 10^(kk - 400)`, and then uses base's `reads-back`.
+  - `eval_ir`: `proofs/EvalIr.antt` proves that reading the arguments leaves the machine as it was
+    (`reads-keep`), a run with fuel left is a step (`run_from-suc`), and a statement past the code
+    is none (`stmt_at-past`); the loops' invariants are in `proofs/Invariants.antt`. Seven planted
+    bugs were refused (a branch's sense, a statement's value one place off, a call's print dropped,
+    a step skipping a statement, Base's names read as Main's, assignment to any global, and a
+    one-byte print dropped).
+- **Tests of `eval_ir`** (with `expect`: `Run`, `Event`, `Stream` and `BindingKind` have `PartialEq` and
+  `Show`): `src/eval_ir_tests.rt` runs hand-built `CodeInfo` shaped as Julia lowers
+  M5's forms: a global set and printed, a loop over slots, an undefined slot and an unbound global
+  (`UndefVarError`), a non-`Bool` condition (`TypeError`), a print before an exception (both
+  events, in order), and an endless loop (out of fuel). `eval_ir ∘ lower` against the tree
+  evaluator is `lower`'s property `lowers_as_evaluated` (#335).
+- **Planted bugs in `eval`:** eight were refused:
+  - a chain's operands in order (no hoisting);
+  - `||` evaluating its right side after `true`;
+  - a global's new value not stored;
+  - `nothing` misspelt;
+  - `-9223372036854775808` refused;
+  - statements giving the first value;
+  - fuel not spent;
+  - a chain's operator dropped.
+- **Planted bugs in `builtins`:** five were refused:
+  - `rem` of two `Bool`s giving the left;
+  - `+(true)` staying a `Bool`;
+  - `<=` as `<`;
+  - three arguments allowed to `==`;
+  - `≤` named as `<`.
+- **Tuples' builtins** (#378): `tuple`, `length`, `getindex` and tuple `==` are proved equal to
+  `specs/Builtins.antt` (`proofs/Tuples.antt`). `call` and `printed` are `unfoldable` in the spec:
+  with three more operations, `grind` lost its way in `op_of`'s chain wherever it unfolded them, so
+  `eval_ir` reasons through `invoke-machine` and `call_m-machine` (what a call leaves of the machine
+  hangs only on what it printed), and `call`'s own answers say `unfolding`. Six planted bugs were
+  refused (the last element out of range, `length(nothing)` as 0, tuples of different lengths
+  `==`, a number's index past 1 throwing `TypeError`, `tuple` dropping arguments, and a false lemma
+  on two-element lists). `src/builtins_tests.rt` checks each against Julia 1.14's answers.
+- **`Core` callees** (#378): `eval_ir` takes a global of `Core` as a builtin's name too, as it does
+  `Base`'s, so lowering's `Core.tuple` is the `tuple` builtin.
+- **Ranges and `iterate`** (#338): `a:b` (an empty range's last made `a - 1`; two `Bool`s, a float
+  end or a step aren't supported yet), `first`, `last`, `length` (wrapping, as Julia's), `getindex`
+  (an `Int64` position only: a `Bool` or a float one is Julia's `ArgumentError`), `==` (every empty
+  range equal), printing (`1:3`), and `iterate` of a range (the state ends it only at its last, as
+  Julia's), a tuple (by position) and a number (once). `indexed_iterate` of anything but a tuple goes
+  through `iterate`, its end a `BoundsError`. Proved equal to the spec; seven planted bugs refused;
+  29 hand-picked programs agree with Julia, and `src/builtins_tests.rt` checks each case.
+- **Destructuring's builtins** (#378): `getfield` and `indexed_iterate` are proved equal to the spec
+  (`field_of`, `iterate_at`, `iterate_of`); `element`'s `found` clause bounds the next position, so
+  `k + 1` can't overflow. Four planted bugs were refused (the position not advanced, a number's pair
+  reversed, a non-`Int` field position as `BoundsError`, a state taken as the first call), and
+  `src/builtins_tests.rt` checks each case against Julia 1.14.
+- **Printing instances** (#740): `print_value` writes a struct's instance as Julia does, its name then
+  its fields as a tuple, `Q(1, 2.0)`, `E()`, but one field without the tuple's comma, `P(1)`;
+  `==` on instances is `===`, Julia's default. Tests: `instances_print_and_compare_as_julia_does`.
+- **Printing tuples** (#378): `print_value` writes a tuple as Julia does, `()`, `(1,)` or
+  `(1, 2.0)`, recursing on its elements by `base`'s `size` (`proofs/Tuples.antt`: `elems-next`, one
+  more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two
+  elements, `,` without its space, and `close` without the comma in the spec). `src/builtins_tests.rt`
+  checks `print` and `println` of tuples, nested and empty, against what Julia 1.14 prints.
+- **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type, Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl)), including what they print. 65,000 cases on four seeds agree, with the regressions in [`tests/difftest/eval`](../../../tests/difftest/eval).
+- **Float literals:** `tools/python/difftest.py eval`'s `floatlit` runs `floatlit`'s literals against Julia's
+  own values, bit for bit. These are decimal and hex literals at the edges of the range, ties below the least
+  subnormal, and long mantissas. 30,000 agree, with 12 regressions. Three planted bugs in
+  `float_lit` were refused.
+- **Whole programs:** `tools/python/difftest.py eval` also runs generated programs (`m4prog`) through `run`, against Julia's `include_string` in a fresh module whose `print` and `println` write to a buffer. The programs set globals, print, and use every builtin, chains, `&&`, `||` and `begin` blocks. 20,000 programs on four seeds agree, as do the regressions:
+  - the chain order;
+  - `&&` and `||` on non-`Bool`s;
+  - typemin;
+  - an empty program.
+
+## Pitfalls
+
+- **Julia doesn't evaluate a chain left to right.** In `a < b < c`, a compound `b` runs before
+  `a` (lowering's `expand-compare-chain` puts it in a temporary). An atom `b` (a literal or a name)
+  is read in place.
+- **An `=` in a prefix call's arguments is a keyword argument in Julia,** even in parentheses:
+  `xor(true, (x = false))` is a `MethodError`, and doesn't assign. `ast` doesn't mark it yet (#307),
+  so the program generator keeps assignments out of call arguments.
+
+- **In the Julia oracle, pass mixed arguments as a tuple, not an array:** `[-70, false]` promotes
+  the `Bool` to an `Int64`, and `println` then prints `-700`.

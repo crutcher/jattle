@@ -2,7 +2,7 @@
 """Runs the built `verne` binary on the conformance programs, as `verne FILE`, and checks what it
 writes against Julia's (#313).
 
-    tools/python/binary_check.py        after `bazel build //crates/cli/verne`
+    tools/python/binary_check.py        after `bazel build //crates/verne/cli/verne`
 
 `cli::session` is proved to give the effects of a run; the binary's `main` only performs them. This
 checks that the binary, through the OS, writes what Julia does:

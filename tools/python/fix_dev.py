@@ -8,7 +8,7 @@
   clauses, to the next blank line) moves above the top-level block that uses it. A definition inside a
   `mutual` block or a record is left alone, as is one that would move twice.
 
-    tools/python/fix_dev.py //crates/eval:eval [--only PREFIX] [--dry-run]
+    tools/python/fix_dev.py //crates/verne/eval:eval [--only PREFIX] [--dry-run]
     tools/python/fix_dev.py --from OUTPUT.txt [--dry-run]     # a saved .dev output, applied once
 
 It prints each fix, and exits 0. Errors of other kinds are left for you.

@@ -19,13 +19,13 @@ Julia itself.
 
 `verne FILE.jl` takes a source file through the same stages Julia does:
 
-1. **Lexing and parsing** (`crates/lexer`, `crates/syntax`): source to a syntax tree, shaped like
+1. **Lexing and parsing** (`crates/verne/lexer`, `crates/verne/syntax`): source to a syntax tree, shaped like
    the one Julia's own parser (JuliaSyntax) builds.
-2. **The AST** (`crates/ast`): the tree as Julia's `Expr`.
-3. **Lowering** (`crates/lower`): each statement to Julia's lowered form, a flat list of simple
+2. **The AST** (`crates/verne/ast`): the tree as Julia's `Expr`.
+3. **Lowering** (`crates/verne/lower`): each statement to Julia's lowered form, a flat list of simple
    steps.
-4. **Running** (`crates/eval`): the lowered code is interpreted, with Julia's types
-   (`crates/types`), its method tables and multiple dispatch (`crates/dispatch`), and its
+4. **Running** (`crates/verne/eval`): the lowered code is interpreted, with Julia's types
+   (`crates/verne/types`), its method tables and multiple dispatch (`crates/verne/dispatch`), and its
    builtins.
 
 Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`) and testing (`check`,
@@ -136,7 +136,7 @@ Reporting them upstream is [#245](https://github.com/crutcher/verne/issues/245).
   program generators).
 - Each crate's README says what it offers and how it is tested.
 - To build Verne you need the Rattle compiler, built from source:
-  [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Then `bazel build //crates/cli/verne` builds the
-  binary, `bazel-bin/crates/cli/verne/verne FILE.jl` runs a program, and
+  [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Then `bazel build //crates/verne/cli/verne` builds the
+  binary, `bazel-bin/crates/verne/cli/verne/verne FILE.jl` runs a program, and
   `tools/shell/presubmit.sh` runs every check.
 - To work on it: [AGENTS.md](AGENTS.md) and [docs/PITFALLS.md](docs/PITFALLS.md).

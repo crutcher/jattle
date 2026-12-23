@@ -2,7 +2,7 @@
 
 - **Issue:** #540 (`upstream-julia`); upstream, [JuliaLang/julia#63478](https://github.com/JuliaLang/julia/issues/63478)
 - **Julia:** 1.14.0-rc1, `src/subtype.c` (the `x_reps > 2` shortcut in the union enumeration)
-- **Applies to:** the subtype relation, `crates/types/specs/Atoms.antt` (`is_sub`) and `subtype::is_subtype`
+- **Applies to:** the subtype relation, `crates/verne/types/specs/Atoms.antt` (`is_sub`) and `subtype::is_subtype`
 - **Decided by:** the maintainer, 2026-12-21, on #541: `<:` is set inclusion
 
 ## The bug
@@ -31,4 +31,4 @@ enumeration of the left's union choices stops early once a variable is seen more
 
 `is_sub` distributes the unions through the tuple into atoms and asks that each be covered, so it
 answers false. It is proved sound and complete for set inclusion (`lemmas/Atoms.antt`).
-`crates/types/src/subtype/tests.rt` holds the case.
+`crates/verne/types/src/subtype/tests.rt` holds the case.

@@ -85,7 +85,7 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
   `limb_weight`, give the value as a typed fact.
 - **One catch-all for the cases that are all alike:** AnTT checks a catch-all clause's body once for
   each case it covers. So a law over a pair or triple of an enum needs only its diagonal clauses, and
-  then `f x y = refl` or `f x y z h k = absurd cc` (`crates/base/proofs/Impls.antt`, #681). A spec
+  then `f x y = refl` or `f x y z h k = absurd cc` (`crates/verne/base/proofs/Impls.antt`, #681). A spec
   that is `false` or `none` for all but one constructor ends in `f other = false`.
 - **`equal_clones` fits a byte slice's `to_vec`/`clone`** (spill 039). A `Vec<Vec<u8>>`'s `to_vec`
   deep-clones, which is `AreClones`, not `Equal`: return a borrow instead of a copy.

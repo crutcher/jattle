@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Writes the numbering of token kinds, from `enum Kind` in crates/lexer/src/token.rt:
+"""Writes the numbering of token kinds, from `enum Kind` in crates/verne/lexer/src/token.rt:
 
-- crates/lexer/src/kinds.rt: `code(kind)`, the variant's number, by an exhaustive match;
-- crates/lexer/specs/Kinds.antt: `code`, the same in AnTT.
+- crates/verne/lexer/src/kinds.rt: `code(kind)`, the variant's number, by an exhaustive match;
+- crates/verne/lexer/specs/Kinds.antt: `code`, the same in AnTT.
 
 Tests on a kind then compare numbers, which proofs can do without looking at all 126 variants.
 """

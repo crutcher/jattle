@@ -34,7 +34,7 @@ fn lexes() -> u8
 A failure prints:
 
 ```
-crates/lexer/src/lexer.rt:120: expect_that!(tokens.len(), eq(5))
+src/lexer.rt:120: expect_that!(tokens.len(), eq(5))
   Expected: is equal to 5
     Actual: 4,
       which isn't equal to 5
