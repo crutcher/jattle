@@ -13,7 +13,7 @@ from native.List use length, get_elem?, take, drop
 from Prim.Native.Nat use ◌-◌, ◌+◌
 from text.TextBytes use bytes
 from Rattle.base.specs use
-    Value, Values, tuple, range, function, typ, instance, symbol, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical
+    Value, Values, tuple, range, function, typ, instance, symbol, ref, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
@@ -547,6 +547,9 @@ abbrev mutual
   print_value (instance d n t) = n ++ print_value t
   -- A symbol (#740): its name.
   print_value (symbol x) = x
+  -- A mutable instance (#740): its fields are in the heap, which `print` doesn't see; `print_refusing`
+  -- keeps this clause from being reached.
+  print_value (ref d c n) = n
   pub elems : Values → List ℕ
   elems vnil = []
   elems (vcons x xs) = sym_mark x ++ print_value x ++ more xs
@@ -856,10 +859,32 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (apply (op_of name) name vs)))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
+-- Whether a value holds a mutable instance (#740), whose fields are in the heap.
+abbrev mutual
+  pub has_ref : Value → Bool
+  has_ref (ref d c n) = true
+  has_ref (tuple xs) = any_ref xs
+  has_ref (instance d n t) = has_ref t
+  has_ref other = false
+  pub any_ref : Values → Bool
+  any_ref vnil = false
+  any_ref (vcons x xs) = has_ref x || any_ref xs
+
+abbrev pub refs_in : List Value → Bool
+refs_in [] = false
+refs_in (v ∷ vs) = has_ref v || refs_in vs
+
+-- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
+abbrev pub print_refusing : List ℕ → List Value → Bool
+print_refusing name vs = (eqb (op_of name) 25 || eqb (op_of name) 26) && refs_in vs
+
 abbrev pub call_full : List ℕ → List Value → Outcome
-call_full name vs = fill (op_of name) vs (call name vs)
+call_full name vs = cond (print_refusing name vs) (thrown unsupported) (fill (op_of name) vs (call name vs))
 
 -- And the bytes it prints.
-unfoldable pub printed : List ℕ → List Value → List ℕ
-printed name vs =
-  cond (eqb (op_of name) 25) (print_all vs ++ (10 ∷ [])) (cond (eqb (op_of name) 26) (print_all vs) [])
+unfoldable pub printed_raw : List ℕ → List Value → List ℕ
+printed_raw name vs = cond (eqb (op_of name) 25) (print_all vs ++ (10 ∷ [])) (cond (eqb (op_of name) 26) (print_all vs) [])
+
+-- What a call prints: nothing when it refuses to print a mutable instance (#740).
+abbrev pub printed : List ℕ → List Value → List ℕ
+printed name vs = cond (print_refusing name vs) [] (printed_raw name vs)
