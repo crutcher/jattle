@@ -1,0 +1,8 @@
+println(cumsum(Any[1,2]))
+println(accumulate((a,b)->a>1 ? 1.5 : a+b, [1,2]))
+println(accumulate(+, Bool[true,true]))
+println(accumulate((a,b)->a+b, Real[1,2]))
+println(cumsum(Real[1,2.0]))
+println(eltype(Base.promote_op.(identity, [Int])))
+println([x for x in (1, "a") if false])
+println(map(x->x, (1,2.0)[1:0]))
