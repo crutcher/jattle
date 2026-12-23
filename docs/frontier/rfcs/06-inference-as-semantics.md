@@ -121,7 +121,7 @@ Five constraints shape any fix:
 
 ## Evidence
 
-**What 1.14.0-rc1 prints.** All rows were rerun by the review with `~/.juliaup/bin/julia +1.14.0-rc1`,
+**What 1.14.0-rc1 prints.** All rows were rerun by the review with `julia +1.14.0-rc1` (through juliaup),
 each in a fresh process, under the default mode and `--compile=min`. They print the same in both modes
 unless marked. The full corpus is in `../reviews/06/results.tsv`.
 

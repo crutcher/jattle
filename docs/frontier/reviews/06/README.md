@@ -1,9 +1,9 @@
 # RFC 06's experiment: the probe corpus and the stage 1 rules
 
-Run on 2026-12-23 against Julia 1.14.0-rc1 (`~/.juliaup/bin/julia +1.14.0-rc1`), with no Verne build.
+Run on 2026-12-23 against Julia 1.14.0-rc1 (`julia +1.14.0-rc1`, through juliaup), with no Verne build.
 
 ```bash
-~/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no docs/frontier/reviews/06/run.jl
+julia +1.14.0-rc1 --startup-file=no docs/frontier/reviews/06/run.jl
 ```
 
 It takes about 15 seconds. Each case runs in a fresh process, once in the default mode and once with

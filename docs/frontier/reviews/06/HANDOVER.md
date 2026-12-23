@@ -8,7 +8,8 @@ needed to check it, push it and go on.
 ## State
 
 - **Branch:** `rfc/06`. `origin/rfc/06` and draft PR #925 are at `0d1e1b5`. The catch-up is `6945c24` (evidence) and
-  `1714d3b` (the RFC). This page is the commit after them. Not pushed.
+  `1714d3b` (the RFC). The commits after them add this page and name
+  Julia by version, not by a home-folder path. Not pushed.
 - **What the catch-up changed:** only files under `docs/frontier/`. The code on this branch is still what the full
   presubmit passed at `0d1e1b5`: `infer` with stage 0, proved in `crates/verne/eval`.
 - **What it settled:** the verdict stands. #918, #930 and #944 bear on this RFC. It proposes declaring them under
