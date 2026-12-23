@@ -132,7 +132,7 @@ Before a lemma lands here, its first user has to use it.
   built; `each_-each` says it is `each` with the results dropped, and `keeps-each_` keeps invariants).
 - **Laws, pointwise:** `left-id` (by `refl`), `right-id` and `assoc` (by cases on the step), with
   `-step` forms for an outcome already reached.
-- **Invariants:** `Keeps R m`: the end state is `R`-related to the start state. For `R` reflexive and
+- **Invariants:** `Keeps R m`, for any step `m : S → X × S`: the end state is `R`-related to the start state. For `R` reflexive and
   transitive, `keeps-ret`, `keeps-throw`, `keeps-bind` and `keeps-each` prove it from the parts, so a
   spec built from these needs no invariant lemma of its own. `Same N` (a measure unchanged) is the
   commonest `R`, with `same-refl` and `same-trans`.
