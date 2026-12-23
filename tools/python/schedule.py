@@ -3,7 +3,10 @@
 
   schedule.py list               the open issues in schedule order: rank, number, title, iteration
   schedule.py json               the same, as JSON
-  schedule.py add N              adds issue N to the project, last in the order
+  schedule.py add N --kind K     adds issue N to the project, last in the order, of kind K
+  schedule.py kind N K           sets issue N's kind: Feature, Meta or Introspection
+  schedule.py next [--kind K]    the first open issue in the order that can start (its blockers
+                                 closed; not an epic), of kind K if given
   schedule.py move N --after M   moves issue N to just after issue M (--first: to the top)
   schedule.py sync               renumbers Rank to follow the order dragged in the project, and
                                  derives each open issue's Iteration from that order
@@ -25,6 +28,10 @@ is ignored; one later in the order can't push an issue back, so the issue lands 
 and `sync` names it. When the issues need more iterations than the field has, `sync` adds them, two
 weeks each, keeping the existing ones' ids. It writes an issue's iteration only when it changes.
 
+The Kind field (a single select: Feature, Meta or Introspection) says which share of the
+introspection:meta:feature budget an issue's work counts in (docs/META_CYCLE.md). The audits read it, and
+`next --kind K` picks for a kind that is under its share.
+
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
 import argparse, datetime, json, re, subprocess, sys, time
@@ -32,7 +39,8 @@ import argparse, datetime, json, re, subprocess, sys, time
 OWNER = "crutcher"
 REPO = "verne"
 TITLE = "Verne schedule"
-RANK, ITERATION = "Rank", "Iteration"
+RANK, ITERATION, KIND = "Rank", "Iteration", "Kind"
+KINDS = ("Feature", "Meta", "Introspection")
 STEP = 10
 PER_ITERATION = 8
 # Seconds to wait after each write, under GitHub's secondary rate limit for mutations.
@@ -69,6 +77,7 @@ def find_project():
     data = graphql("""query($owner: String!, $title: String!) {
       user(login: $owner) { projectsV2(first: 20, query: $title) { nodes {
         id title fields(first: 50) { nodes { ... on ProjectV2FieldCommon { id name }
+          ... on ProjectV2SingleSelectField { options { id name } }
           ... on ProjectV2IterationField { configuration { duration %s } } } } } } } }""" % ITERATIONS,
                    owner=OWNER, title=TITLE)
     found = [p for p in data["user"]["projectsV2"]["nodes"] if p["title"] == TITLE]
@@ -78,20 +87,24 @@ def find_project():
 
 
 def project():
-    """The project's id, the ids of its Rank and Iteration fields, and the Iteration field's iterations."""
+    """The project's id, the ids of its Rank, Iteration and Kind fields, the Iteration field's
+    iterations, and the Kind field's options by name."""
     found = find_project()
     if not found:
         sys.exit(f"schedule.py: no project titled {TITLE!r} for {OWNER}")
     fields = found["fields"]
     iteration = fields.get(ITERATION)
+    kind = fields.get(KIND)
     return {"id": found["id"], "rank": fields[RANK]["id"], "iteration": iteration and iteration["id"],
-            "iterations": iterations_of((iteration or {}).get("configuration") or {})}
+            "iterations": iterations_of((iteration or {}).get("configuration") or {}),
+            "kind": kind and kind["id"], "kinds": {o["name"]: o["id"] for o in (kind or {}).get("options") or []}}
 
 
 def check():
     """The external names this tool looks up, resolved (spill 041: a rename changed `TITLE` while the
     project kept its old one): the repository, the project by its title, and its Rank and Iteration
-    fields. Gives the names that don't resolve; raises `OSError` if GitHub can't be asked."""
+    fields, and the Kind field's options. Gives the names that don't resolve; raises `OSError` if GitHub
+    can't be asked."""
     repo = subprocess.run(["gh", "repo", "view", f"{OWNER}/{REPO}", "--json", "name"], capture_output=True, text=True)
     if repo.returncode and ("Could not resolve" in repo.stderr or "not found" in repo.stderr.lower()):
         missing = [f"repository {OWNER}/{REPO}"]
@@ -102,7 +115,12 @@ def check():
     found = find_project()
     if not found:
         return missing + [f"project {TITLE!r} of {OWNER}"]
-    return missing + [f"field {name!r} of project {TITLE!r}" for name in (RANK, ITERATION) if name not in found["fields"]]
+    fields = found["fields"]
+    missing += [f"field {name!r} of project {TITLE!r}" for name in (RANK, ITERATION, KIND) if name not in fields]
+    if KIND in fields:
+        options = {o["name"] for o in fields[KIND].get("options") or []}
+        missing += [f"option {k!r} of field {KIND!r}" for k in KINDS if k not in options]
+    return missing
 
 
 def items(proj):
@@ -117,10 +135,11 @@ def items(proj):
               rank: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
               iteration: fieldValueByName(name: "%s") {
                 ... on ProjectV2ItemFieldIterationValue { title iterationId startDate } }
+              kind: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
               content { ... on Issue { number title state url milestone { title }
                 labels(first: 50) { nodes { name } }
                 blockedBy(first: 100) { nodes { number state repository { nameWithOwner } } } } } } } } } }"""
-                       % (RANK, ITERATION), id=proj["id"], **({"after": after} if after else {}))
+                       % (RANK, ITERATION, KIND), id=proj["id"], **({"after": after} if after else {}))
         page = data["node"]["items"]
         for node in page["nodes"]:
             issue = node.get("content") or {}
@@ -133,6 +152,7 @@ def items(proj):
                         "rank": None if rank is None else int(rank) if rank == int(rank) else rank,
                         "iteration": iteration.get("title"), "iteration_id": iteration.get("iterationId"),
                         "iteration_start": iteration.get("startDate"),
+                        "kind": (node.get("kind") or {}).get("name"),
                         "milestone": (issue.get("milestone") or {}).get("title"),
                         "epic": any(l["name"] == "epic" for l in (issue.get("labels") or {}).get("nodes", [])),
                         "blockers": sorted(b["number"] for b in (issue.get("blockedBy") or {}).get("nodes", [])
@@ -206,6 +226,17 @@ def set_rank(proj, item, rank):
     graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $v: Float!) { updateProjectV2ItemFieldValue(input:
       {projectId: $p, itemId: $i, fieldId: $f, value: {number: $v}}) { clientMutationId } }""",
             p=proj["id"], i=item, f=proj["rank"], v=rank)
+
+
+def set_kind(proj, item, kind):
+    """Sets an item's Kind (one of `KINDS`)."""
+    if not proj.get("kind"):
+        sys.exit(f"schedule.py: the project has no {KIND!r} field (schedule.py check)")
+    if kind not in proj["kinds"]:
+        sys.exit(f"schedule.py: {kind!r} isn't an option of {KIND!r}: {', '.join(proj['kinds'])}")
+    graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2ItemFieldValue(input:
+      {projectId: $p, itemId: $i, fieldId: $f, value: {singleSelectOptionId: $o}}) { clientMutationId } }""",
+            p=proj["id"], i=item, f=proj["kind"], o=proj["kinds"][kind])
 
 
 def place_after(proj, item, after):
@@ -375,10 +406,12 @@ def find(rows, number):
     sys.exit(f"schedule.py: #{number} isn't in the project (schedule.py add {number})")
 
 
-def add(proj, number, per=PER_ITERATION):
+def add(proj, number, per=PER_ITERATION, kind=None):
     rows = items(proj)
     if any(r["number"] == number for r in rows):
         print(f"#{number} is already in the project")
+        if kind:
+            set_kind(proj, find(rows, number)["item"], kind)
         return None
     issue = graphql("""query($o: String!, $r: String!, $n: Int!) { repository(owner: $o, name: $r) {
       issue(number: $n) { id } } }""", o=OWNER, r=REPO, n=number)["repository"]["issue"]
@@ -386,7 +419,18 @@ def add(proj, number, per=PER_ITERATION):
       { item { id } } }""", p=proj["id"], c=issue["id"])["addProjectV2ItemById"]["item"]["id"]
     if rows:
         place_after(proj, item, rows[-1]["item"])
+    if kind:
+        set_kind(proj, item, kind)
     return sync(proj, unset={number}, per=per)
+
+
+def next_item(rows, kind=None):
+    """The first open issue in schedule order that can start, its blockers closed and not an epic, of
+    `kind` if given (META_CYCLE's Pick: a kind under its share takes its first item); or None."""
+    for r in rows:
+        if r["state"] == "OPEN" and not r["epic"] and not r["blockers"] and (kind is None or r.get("kind") == kind):
+            return r
+    return None
 
 
 def move(proj, number, after, per=PER_ITERATION):
@@ -399,7 +443,8 @@ def move(proj, number, after, per=PER_ITERATION):
 def show(rows):
     for r in rows:
         rank = "-" if r["rank"] is None else r["rank"]
-        print(f"{rank:>6}  #{r['number']:<5} {r['title']}" + (f"  [{r['iteration']}]" if r["iteration"] else ""))
+        kind = f"  ({r['kind']})" if r.get("kind") else ""
+        print(f"{rank:>6}  #{r['number']:<5} {r['title']}" + (f"  [{r['iteration']}]" if r["iteration"] else "") + kind)
 
 
 def report(proj, result, verbose):
@@ -434,6 +479,12 @@ def main(argv=None):
     s = sub.add_parser("sync")
     a = sub.add_parser("add")
     a.add_argument("number", type=int)
+    a.add_argument("--kind", choices=KINDS, help="the share of the budget its work counts in")
+    k = sub.add_parser("kind")
+    k.add_argument("number", type=int)
+    k.add_argument("kind", choices=KINDS)
+    nx = sub.add_parser("next")
+    nx.add_argument("--kind", choices=KINDS)
     m = sub.add_parser("move")
     m.add_argument("number", type=int)
     where = m.add_mutually_exclusive_group(required=True)
@@ -458,13 +509,22 @@ def main(argv=None):
     if args.command == "list":
         show(scheduled(proj))
     elif args.command == "json":
-        json.dump([{k: r[k] for k in ("place", "rank", "number", "title", "iteration", "iteration_start", "url")}
+        json.dump([{k: r[k] for k in ("place", "rank", "number", "title", "iteration", "iteration_start", "kind", "url")}
                    for r in scheduled(proj)], sys.stdout, indent=1)
         print()
     elif args.command == "sync":
         report(proj, sync(proj, per=args.per_iteration), True)
+    elif args.command == "kind":
+        set_kind(proj, find(items(proj), args.number)["item"], args.kind)
+        show([r for r in scheduled(proj) if r["number"] == args.number])
+    elif args.command == "next":
+        row = next_item(scheduled(proj), args.kind)
+        if row is None:
+            print("nothing can start" + (f" of kind {args.kind}" if args.kind else ""))
+            return 1
+        show([row])
     elif args.command == "add":
-        result = add(proj, args.number, args.per_iteration)
+        result = add(proj, args.number, args.per_iteration, args.kind)
         if result:
             report(proj, result, False)
         show([r for r in scheduled(proj) if r["number"] == args.number])

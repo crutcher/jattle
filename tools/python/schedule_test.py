@@ -21,7 +21,8 @@ class FakeProject:
             more = more[0] if more else {}
             self.items.append({"id": f"I{n}", "number": n, "rank": r, "state": s,
                                "milestone": more.get("milestone"), "epic": more.get("epic", False),
-                               "blockers": more.get("blockers", []), "iteration": more.get("iteration")})
+                               "blockers": more.get("blockers", []), "iteration": more.get("iteration"),
+                               "kind": more.get("kind")})
         self.iterations = [{"id": f"it{k}", "title": f"Iteration {k}", "startDate": f"2027-01-{7 * k:02d}",
                             "duration": 14} for k in range(1, iterations + 1)]
         self.refuse = refuse_new_iterations
@@ -36,7 +37,9 @@ class FakeProject:
                 {"id": "P", "title": "Another project", "fields": {"nodes": []}},
                 {"id": "P1", "title": schedule.TITLE, "fields": {"nodes": [
                     {"id": "F1", "name": schedule.RANK},
-                    {"id": "F2", "name": schedule.ITERATION, "configuration": self.config()}, {}]}}]}}}
+                    {"id": "F2", "name": schedule.ITERATION, "configuration": self.config()},
+                    {"id": "F3", "name": schedule.KIND, "options": [{"id": f"o{k}", "name": k} for k in schedule.KINDS]},
+                    {}]}}]}}}
         if "items(first" in query:
             by_number = {i["number"]: i for i in self.items}
             by_id = {it["id"]: it for it in self.iterations}
@@ -47,7 +50,7 @@ class FakeProject:
 
             return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
                 {"id": i["id"], "rank": None if i["rank"] is None else {"number": float(i["rank"])},
-                 "iteration": iteration(i),
+                 "iteration": iteration(i), "kind": {"name": i["kind"]} if i["kind"] else None,
                  "content": {"number": i["number"], "title": f"Issue {i['number']}", "state": i["state"],
                              "url": f"u/{i['number']}",
                              "milestone": {"title": i["milestone"]} if i["milestone"] else None,
@@ -62,7 +65,7 @@ class FakeProject:
         if "addProjectV2ItemById" in query:
             n = int(v["c"][1:])
             self.items.append({"id": f"I{n}", "number": n, "rank": None, "state": "OPEN", "milestone": None,
-                               "epic": False, "blockers": [], "iteration": None})
+                               "epic": False, "blockers": [], "iteration": None, "kind": None})
             return {"addProjectV2ItemById": {"item": {"id": f"I{n}"}}}
         if "updateProjectV2ItemPosition" in query:
             item = next(i for i in self.items if i["id"] == v["i"])
@@ -74,6 +77,8 @@ class FakeProject:
             item = next(i for i in self.items if i["id"] == v["i"])
             if v["f"] == "F1":
                 item["rank"] = v["v"]
+            elif v["f"] == "F3":
+                item["kind"] = v["o"][1:]
             else:
                 assert v["f"] == "F2" and any(it["id"] == v["v"] for it in self.iterations), v
                 item["iteration"] = v["v"]
@@ -265,6 +270,32 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(fake.placed(), {5: "Iteration 1", 1: "Iteration 1", 2: "Iteration 2", 3: "Iteration 2",
                                          4: "Iteration 3"})
 
+    # ---- Kinds (the introspection:meta:feature budget)
+
+    def test_add_sets_the_kind_and_list_reads_it(self):
+        fake, proj = self.use([(1, 10, "OPEN")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.add(proj, 2, kind="Meta")
+        self.assertEqual([(r["number"], r["kind"]) for r in schedule.scheduled(proj)], [(1, None), (2, "Meta")])
+        schedule.set_kind(proj, "I1", "Feature")
+        self.assertEqual(schedule.scheduled(proj)[0]["kind"], "Feature")
+
+    def test_next_takes_the_first_that_can_start_of_the_kind(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"kind": "Feature", "blockers": [3]}),
+                               (2, 20, "OPEN", {"kind": "Meta", "epic": True}),
+                               (3, 30, "OPEN", {"kind": "Feature"}),
+                               (4, 40, "OPEN", {"kind": "Meta"}),
+                               (5, 50, "CLOSED", {"kind": "Introspection"})])
+        rows = schedule.scheduled(proj)
+        self.assertEqual(schedule.next_item(rows)["number"], 3)          # #1 waits on #3
+        self.assertEqual(schedule.next_item(rows, "Meta")["number"], 4)  # #2 is an epic
+        self.assertIsNone(schedule.next_item(rows, "Introspection"))     # #5 is closed
+
+    def test_an_unknown_kind_is_refused(self):
+        fake, proj = self.use([(1, 10, "OPEN")])
+        with self.assertRaises(SystemExit):
+            schedule.set_kind(proj, "I1", "Chore")
+
     def test_next_iterations_continue_the_titles_and_dates(self):
         its = [{"title": "Sprint 9", "start": "2026-12-28", "duration": 7}]
         self.assertEqual(schedule.next_iterations(its, 2),
@@ -290,8 +321,13 @@ class CheckTest(unittest.TestCase):
         schedule.graphql = lambda query, **v: {"user": {"projectsV2": {"nodes": nodes}}}
 
     def test_all_resolve(self):
-        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}]}}])
+        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}, {"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"}, {"id": "b", "name": "Meta"}, {"id": "c", "name": "Introspection"}]}]}}])
         self.assertEqual(schedule.check(), [])
+
+    def test_a_missing_kind_option(self):
+        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"},
+            {"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"}, {"id": "b", "name": "Meta"}]}]}}])
+        self.assertEqual(schedule.check(), ["option 'Introspection' of field 'Kind'"])
 
     def test_a_renamed_project_is_missing(self):
         self.projects([{"id": "P", "title": "Old schedule", "fields": {"nodes": []}}])
@@ -299,11 +335,12 @@ class CheckTest(unittest.TestCase):
 
     def test_a_missing_field(self):
         self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}]}}])
-        self.assertEqual(schedule.check(), [f"field 'Iteration' of project {schedule.TITLE!r}"])
+        self.assertEqual(schedule.check(), [f"field 'Iteration' of project {schedule.TITLE!r}",
+                                            f"field 'Kind' of project {schedule.TITLE!r}"])
 
     def test_a_missing_repository(self):
         schedule.subprocess.run = lambda *a, **k: subprocess_result(1, "", "GraphQL: Could not resolve to a Repository")
-        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}]}}])
+        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}, {"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"}, {"id": "b", "name": "Meta"}, {"id": "c", "name": "Introspection"}]}]}}])
         self.assertEqual(schedule.check(), [f"repository {schedule.OWNER}/{schedule.REPO}"])
 
     def test_no_network_is_an_error_not_a_missing_name(self):
