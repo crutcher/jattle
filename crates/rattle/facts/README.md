@@ -41,6 +41,7 @@ statement does.
 | `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map`; `Indexed`, the weaker class (an optional part per key) (#838). |
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
 | `Vector` | `Vect n A`, a sequence of fixed size indexed by `Fin n`: every index a lens; `Indexed`; to and from lists of length `n`, its index the list's native `set` (#838). |
+| `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws; `St S E` as a monad (`st-core`) with `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -212,6 +213,16 @@ Before a lemma lands here, its first user has to use it.
   `-past` and `-other`. syntax's `modify` is it (`modify-is-ix`).
 - **Two lists alike:** `Forall2 R`, a recursive `Forall₂` that computes on the lists, with `forall2-refl`,
   `-len`, `-drop`, `-take` and `-set`. syntax's `Shapes` is `Forall2 SameShape`.
+
+### `Control`
+
+- **What it is:** Haskell's `Control.Monad`, generic over Zoo's `MonadCore`. `forever` is left out (not
+  total).
+- **Laws:** `join-pure`, `join-fmap-pure`; Kleisli identity and associativity (`kcomp-*`); `when-true`,
+  `when-false`; `mapM-sequence`; `foldM-append` (a fold over `xs ++ ys` is the two folds); and, against
+  plain reference functions, `filterM-pure` (`filter_b`) and `zipWithM-pure` (`zip_with`).
+- **On `St`:** `st-core` makes `St S E` a `MonadCore` (an `abbrev`, so the combinators compute as `St`'s
+  binds), with `keeps-foldM`, `keeps-zipWithM` and `keeps-when`.
 
 ### `Vector`
 
