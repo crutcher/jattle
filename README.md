@@ -92,6 +92,33 @@ The test tooling is moving its program generators onto syntax trees, from string
 The plan lives in [GitHub issues](https://github.com/crutcher/verne/issues) and
 [milestones](https://github.com/crutcher/verne/milestones).
 
+### Potential Julia bugs
+
+Writing a specification for each part of Julia, and comparing Verne with Julia on generated cases,
+turns up places where Julia 1.14 itself looks wrong. Each one is an issue labelled
+[`upstream-julia`](https://github.com/crutcher/verne/issues?q=label%3Aupstream-julia), with a small
+program that shows it. Where Verne behaves differently on purpose, rather than copying the bug, a
+record in [adr/0001-fix-proven-julia-bugs](adr/0001-fix-proven-julia-bugs) says why. Open now:
+
+- **Subtyping (`<:`):**
+  - [#540](https://github.com/crutcher/verne/issues/540): unsound on tuples of unions, accepting a
+    value the union misses;
+  - [#579](https://github.com/crutcher/verne/issues/579): `Tuple{Vararg{Int}}` isn't split by length,
+    so a true `<:` is false;
+  - [#598](https://github.com/crutcher/verne/issues/598): not transitive through `Type{T}`'s kind
+    over tuples.
+- **Lexing and parsing:**
+  - [#47](https://github.com/crutcher/verne/issues/47): a `'` after a string starts a character,
+    swallowing the rest of the file;
+  - [#370](https://github.com/crutcher/verne/issues/370): a `'` after a suffixed adjoint does the
+    same;
+  - [#537](https://github.com/crutcher/verne/issues/537): a file starting with `)` or `]` fails with
+    an `AssertionError`, not a `ParseError`.
+- **Parsing numbers:** [#189](https://github.com/crutcher/verne/issues/189): `parse(BigInt, …)`
+  accepts a second sign and spaces that `parse(Int, …)` rejects.
+
+Reporting them upstream is [#245](https://github.com/crutcher/verne/issues/245).
+
 ### Where to start reading
 
 - [docs/SPEC.md](docs/SPEC.md): the design and the claims Verne makes.
