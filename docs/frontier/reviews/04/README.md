@@ -61,3 +61,30 @@ nice -n 19 taskset -c 16-31 bazel build //crates/verne/lower
 python3 tools/python/plant.py docs/frontier/reviews/04/plants.json
 nice -n 19 taskset -c 16-31 bazel shutdown
 ```
+
+# What the theorem reaches, counted
+
+*Run 2026-12-23 on `rfc/04`, in the follow-up without builds, on `tests/conformance/run` at `origin/main`
+`1bde1a2` (98 programs; the same files as at `4b500b9`).*
+
+`coverage.jl` parses each program with Julia's own parser, flattens it to top-level statements as
+`lower/specs/Run.antt` does, and classes each statement by its syntax. `coverage.txt` is its output:
+
+| Class | Statements | Reached by |
+|---|---|---|
+| `before` the first definition | 307 (45.8%) | `lower-refines`, today |
+| `plain`: after it, defining nothing and calling nothing of the program's | 126 (18.8%) | the bridge (RFC 04, item 2) |
+| `abstract` | 14 (2.1%) | items 1 and 2 |
+| `fn_decl` | 1 (0.1%) | items 2 and 3 |
+| `method`, structs included | 112 (16.7%) | item 8 |
+| `calls` of the program's functions or types | 111 (16.5%) | item 8 |
+
+It is approximate. It reads syntax, not what runs: a call through a global that holds a builtin counts as
+`calls`, and statements after an uncaught exception are counted too. It doesn't check the theorem's size
+bounds.
+
+```sh
+julia +1.14.0-rc1 --startup-file=no docs/frontier/reviews/04/coverage.jl tests/conformance/run
+```
+
+At `7f00e9a` it gives 70 programs, 25 of which define something. The review counted 24, with `grep`.
