@@ -44,7 +44,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `fn_decl f` | `function f end` (#656) |
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
 | `struct_decl t s m ns ts` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`). Not yet: inner constructors, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
-| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`, or `Type{name}`, `ttype`, #655; none for `Any`), the body. Not yet: defaults, keywords, varargs, other computed types (`bad` parameters), a return type, `where` (`bad`) |
+| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; `H{T…}` with each `T` a name, `tcurly`, #655, #739; or a vararg, `tva_any` and `tva`, #739; none for `Any`), the body. Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what no parse gives |
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
@@ -227,10 +227,10 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | a `for`'s element | `elem-node`, `take-slot-node`, `take-global-node` | The context's element operand (`CtxAgree`), read or stored (`assign-walks`, `assign-global-walks`). |
 | `break`, `continue`, `return` | `jump-sim`, `return-sim`, `return-bare-sim` | A jump to the loop's label (`InLoop`), or the run's end (`ret-walks`). |
 | indexing | `ref-sim`, `indices-sim` | `x`'s code, the indices in `at_index` (whose target is `x`'s operand), then `getindex`. |
+| `Unsupported` shapes | `unsup-sim`, `unsup-node` | Both sides take them for `Unsupported`. |
 
 `values-sim` and `indices-sim` are folds of one step, `cons-sim` (#463): an element's flow, then the
 rest's values, as `reval`'s `cons_r` combines them; `cons-stops` is their `-stops`.
-| `Unsupported` shapes | `unsup-sim`, `unsup-node` | Both sides take them for `Unsupported`. |
 
 The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
 
