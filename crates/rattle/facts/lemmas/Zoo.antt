@@ -16,7 +16,7 @@
 -- - `traverse` needs only an `Applicative`, and an applicative that is no monad (`Valid`, which
 --   accumulates every error) traverses too.
 from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
-from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, map, map-map
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, map, map-map, map-id
 from std.Option use Option, none, some
 from Prim.Native.Nat use ℕ, ◌%◌, suc, zero
 from native.List use length
@@ -481,3 +481,107 @@ mapS-fuse f g xs = simp (unstream-smap, unstream-stream, map-map)
 
 pub mapS-is-map : {A B : Type 0} (f : A → B) (xs : List A) → mapS f xs ≡ map f xs
 mapS-is-map f xs = simp (unstream-smap, unstream-stream)
+
+-- ---- Identity and Const: the applicatives that make traversals into maps and folds
+
+abbrev pub Id : Type 0 → Type 0
+Id A = A
+
+pub id-functor : Functor Id
+id-functor = record { fmap = λ f x. f x; fmap-id = λ x. refl; fmap-comp = λ f g x. refl }
+
+pub id-applicative : Applicative Id id-functor
+unfolding id-functor
+id-applicative = record {
+  pure = λ a. a;
+  ap = λ f x. f x;
+  identity = λ v. refl;
+  homomorphism = λ f x. refl;
+  interchange = λ u y. refl;
+  composition = λ u v w. refl;
+  fmap-ap = λ f x. refl;
+}
+
+-- `Const W A` holds a `W` and no `A`: `ap` joins what both hold, by the monoid.
+abbrev pub Const : Type 0 → Type 0 → Type 0
+Const W A = W
+
+pub const-functor : {W : Type 0} → Functor (Const W)
+const-functor = record { fmap = λ f x. x; fmap-id = λ x. refl; fmap-comp = λ f g x. refl }
+
+pub const-applicative : {W : Type 0} {sg : Semigroup W} → Monoid W sg → Applicative (Const W) const-functor
+unfolding const-functor
+const-applicative {sg = sg} mo = record {
+  pure = λ a. Monoid.mempty mo;
+  ap = λ u v. Semigroup.◌<>◌ sg u v;
+  identity = λ v. Monoid.idl mo v;
+  homomorphism = λ f x. Monoid.idl mo (Monoid.mempty mo);
+  interchange = λ u y. Monoid.idr mo u ∙ sym (Monoid.idl mo u);
+  composition = λ u v w. ap (λ x. Semigroup.◌<>◌ sg (Semigroup.◌<>◌ sg x v) w) (Monoid.idl mo u) ∙ Semigroup.sassoc sg u v w;
+  fmap-ap = λ f x. sym (Monoid.idl mo x);
+}
+
+-- ---- Foldable
+
+pub record Foldable (T : Type 0 → Type 0) : Type 1 where
+  pub foldMap : {W : Type 0} {sg : Semigroup W} → Monoid W sg → {A : Type 0} → (A → W) → T A → W
+
+instance pub list-monoid : {A : Type 0} → Monoid (List A) list-semigroup
+unfolding list-semigroup
+list-monoid = record { mempty = []; idl = λ w. refl; idr = λ w. append-nil w }
+
+abbrev pub list_foldMap : {W : Type 0} {sg : Semigroup W} → Monoid W sg → {A : Type 0} → (A → W) → List A → W
+list_foldMap mo f [] = Monoid.mempty mo
+list_foldMap {sg = sg} mo f (x ∷ xs) = Semigroup.◌<>◌ sg (f x) (list_foldMap mo f xs)
+
+instance pub list-foldable : Foldable List
+list-foldable = record { foldMap = λ mo f xs. list_foldMap mo f xs }
+
+-- `toList`, a fold into the list monoid; for a list, the list itself.
+pub list-toList : {A : Type 0} (xs : List A) → list_foldMap list-monoid (λ a. a ∷ []) xs ≡ xs
+unfolding list-monoid list-semigroup
+list-toList [] = refl
+list-toList (x ∷ xs) = ap (λ r. x ∷ r) (list-toList xs)
+
+-- ---- Traversable, indexed by its functor
+
+-- `traverse` over any applicative. Its laws here: traversing in `Id` changes nothing, and the functor's
+-- `fmap` IS `traverse` in `Id` (one `fmap`, as Applicative's `fmap-ap` makes one `fmap` there).
+pub record Traversable (T : Type 0 → Type 0) (fu : Functor T) : Type 1 where
+  pub traverse : {F : Type 0 → Type 0} {fa : Functor F} → Applicative F fa → {A B : Type 0} → (A → F B) → T A → F (T B)
+  pub t-identity : {A : Type 0} (x : T A) → traverse id-applicative (λ a. a) x ≡ x
+  pub fmap-traverse : {A B : Type 0} (f : A → B) (x : T A) → Functor.fmap fu f x ≡ traverse id-applicative f x
+
+abbrev pub list_traverse : {F : Type 0 → Type 0} {fa : Functor F} → Applicative F fa → {A B : Type 0} → (A → F B) → List A → F (List B)
+list_traverse af f [] = Applicative.pure af []
+list_traverse af f (x ∷ xs) = Applicative.ap af (Applicative.ap af (Applicative.pure af (λ b bs. b ∷ bs)) (f x)) (list_traverse af f xs)
+
+pub list-functor : Functor List
+list-functor = record { fmap = λ f xs. map f xs; fmap-id = λ xs. map-id xs; fmap-comp = λ f g xs. sym (map-map g f xs) }
+
+pub list-t-identity : {A : Type 0} (xs : List A) → list_traverse id-applicative (λ a. a) xs ≡ xs
+unfolding id-applicative
+list-t-identity [] = refl
+list-t-identity (x ∷ xs) = ap (λ r. x ∷ r) (list-t-identity xs)
+
+pub list-fmap-traverse : {A B : Type 0} (f : A → B) (xs : List A) → map f xs ≡ list_traverse id-applicative f xs
+unfolding id-applicative
+list-fmap-traverse f [] = refl
+list-fmap-traverse f (x ∷ xs) = ap (λ r. f x ∷ r) (list-fmap-traverse f xs)
+
+pub list-traversable : Traversable List list-functor
+unfolding list-functor
+list-traversable = record {
+  traverse = λ af f xs. list_traverse af f xs;
+  t-identity = λ xs. list-t-identity xs;
+  fmap-traverse = λ f xs. list-fmap-traverse f xs;
+}
+
+-- Coherence with `Foldable`: `foldMap` is `traverse` in `Const` (Haskell's `foldMapDefault`), proved.
+pub list-foldMap-traverse : {W : Type 0} {sg : Semigroup W} (mo : Monoid W sg) {A : Type 0} (f : A → W) (xs : List A)
+    → list_foldMap mo f xs ≡ list_traverse {F = Const W} (const-applicative mo) {B = A} f xs
+unfolding const-applicative
+list-foldMap-traverse {sg = sg} mo f [] = refl
+list-foldMap-traverse {W = W} {sg = sg} mo {A = A} f (x ∷ xs) =
+  ap (λ r. Semigroup.◌<>◌ sg (f x) r) (list-foldMap-traverse mo f xs)
+  ∙ sym (ap (λ y. Semigroup.◌<>◌ sg y (list_traverse {F = Const W} (const-applicative mo) {B = A} f xs)) (Monoid.idl mo (f x)))
