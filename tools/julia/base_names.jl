@@ -1,4 +1,4 @@
-# Writes crates/eval/src/base_names.rt and crates/eval/specs/BaseNames.antt: the names that Base and
+# Writes crates/verne/eval/src/base_names.rt and crates/verne/eval/specs/BaseNames.antt: the names that Base and
 # Core export, which a program can read without defining them (#513). Verne refuses those it doesn't
 # model ("not supported by verne yet") rather than call them undefined.
 #

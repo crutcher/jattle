@@ -3,7 +3,7 @@
 This test package checks that the parser gives, on each file of the parse corpus, the green tree
 that Julia 1.14's JuliaSyntax gives. Its `Checker`, `Parses`, writes the parser's tree as green
 text and matches it against the `.green` file with
-[`syntax_matchers`](../../../../crates/syntax/matchers/README.md)' `tree_is`;
+[`syntax_matchers`](../../../../crates/verne/syntax/matchers/README.md)' `tree_is`;
 [`corpus`](../../../../crates/rattle/corpus/README.md) runs it on every file. The checker is a library of
 its own, and its test reads the corpus and the known differences from `parse_files`, a crate that
 `rattle_files` makes in [`tests/conformance/corpus`](../../corpus/BUILD.bazel).

@@ -13,7 +13,7 @@ each is compared with its backup byte for byte.
 
 PLANTS.json:
 
-    {"check": "bazel build //crates/types",       the command, run in the repository's root
+    {"check": "bazel build //crates/verne/types",       the command, run in the repository's root
      "caught_if": "[1-9][0-9]* differ",           optional: a regex its output must match;
                                                   without it, the command must exit non-zero
      "plants": [{"name": "...", "edits": [{"file": "crates/...", "old": "...", "new": "..."}],

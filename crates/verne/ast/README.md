@@ -1,0 +1,87 @@
+# ast: Julia's Expr from the green tree
+
+`to_expr(src, nodes)` reads a parse's green tree (`syntax`'s nodes in postorder, over its source) as
+the abstract tree Julia's `Expr` is: JuliaSyntax's `node_to_expr`, for M4's subset (#284) and
+M5's control flow (#332). The
+interpreter of M4 (#286) evaluates it, and M5's lowering will take it as input.
+
+**Use it when** you need the meaning of a parse rather than its bytes: heads with their arguments in
+Julia's order, symbols, and literal values.
+
+**Not for** the bytes of a parse (use `syntax`'s nodes), or for heads outside M4's and M5's subsets
+yet: they come out as their green head over their arguments, which may not be Julia's form (#296
+lists them).
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `lib` | `Expr` (a literal, a symbol, a head with its node's source `Span` (#360; leaves and `named` carry theirs too), `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
+
+## Specs
+
+| File | What it defines |
+|---|---|
+| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, `inner_expr` (M5's heads by `m5_node`, any other by `call_expr`), the M5 rules (`op_eq`, `first_arg` with `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+
+The conversion is a stack machine over the postorder: each subtree leaves an entry (its `Expr`, or
+none for trivia, and its size in green nodes), and an inner node takes the entries its `descendants`
+cover. The rules for M4: an infix call puts its operator first; parentheses give what they hold; a
+number's leaf may start with its sign, which JuliaSyntax glues on (`-1`); hex, octal and binary
+integers are literals with their base; `true` and `false` are `Bool` literals; a symbol is named as
+Julia names it, its text's NFC with Julia's fold (`normalize`'s `symbol_of`, #527); a `TOMBSTONE` node
+isn't in the tree, and its children belong to its parent, as in `(a; b)`; in a call written `f(...)`
+(the PREFIX_CALL flag), an `=` argument after the callee is a keyword argument, `(kw x v)`, in
+parentheses too (#307; `kw` is an `Expr` of its own, as no green node is one), and a trailing
+`parameters` argument moves to second place, its `=` children `kw` (#327); any other node is its
+green head over its arguments in order.
+
+The rules for M5's heads (#332), from `_node_to_expr`: `a ? b : c` is `(if a b c)`; `x += y`, whose
+green node is `op=` over `x`, `+` and `y`, is `(+= x y)`, a `Named` head, and an `op=` over its
+operator alone (`:+=`) is the symbol `+=`; a `DotsIdentifier` (`..` or `...` as a name) is its symbol; a `for`'s iteration specs
+(green `in`, however written: `=`, `in`, `∈`) are each `=`, alone or in a `block` when there are
+several; an `elseif`'s condition is in a `block` (where Julia keeps its line number); and a `let`'s
+bindings leave their `block` when there is one, and it is a name, an `=` or a `::`. `if`, `while`,
+`begin`, `local`, `global`, `break` and `continue` need no rule. Unlike JuliaSyntax, an integer wider than 64 bits stays a
+literal with its exact value, where Julia makes it a `@int128_str`, `@uint128_str` or `@big_str`
+macro call (#293). A literal keeps its
+exact value; rounding a float is the evaluator's.
+
+## Lemmas
+
+[`lemmas/Spine.antt`](lemmas/Spine.antt), exported as `Rattle.ast.specs.Lemmas.Spine` for the passes
+built on `ast`: `spine-apply` (`apply (spine e).0 (spine e).1 ≡ e`), `spine-of-apply` (and back, for
+a head that isn't an application), `spine-head` (the head isn't one), `spine-smaller` (each argument
+is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
+
+## How it is checked
+
+- **Proofs:** `to_expr` returns exactly `specs.to_expr`, given that the leaves fit in the source
+  (every parse's do, #282). Total. `proofs/Stack.antt` relates the `Vec` stacks to the spec's lists
+  (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
+  heads (`proofs/Heads.antt`), and five for spines (#348).
+- **Spans (#360):** a node's head carries the node's byte range, from the green tree: an inner node's
+  is `inner_span`, from the byte after its subtree back by its width. A `struct` (#740, `struct_expr`) is Julia's
+  `Expr(:struct, mutable, name, body)`: JuliaSyntax's mutable flag a literal first, with the node's span. A head a rewrite makes (`to_eq`,
+  `retag`, `in_block`'s `block`, `op_eq`, `short_fn`'s `=` and `block`) keeps the span of the node it
+  came from. A short-form definition `f(x) = body` (#656, `is_short_fn`: `function` with the short-form
+  flag) is `=`, its body in a block unless it is one, as `node_to_expr` makes it. `lower`'s test
+  `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
+- **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `ast` runs
+  [`driver`](driver) on programs (`astprog`): a quarter function definitions (`defprog`, #656: long and
+  short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`; and type
+  definitions, #740: `abstract type`, `struct` and `mutable struct`), and the rest
+  `m5prog`: half M4's (`m4expr`: numbers with and without signs,
+  names, `true`, `false`, `nothing`, arithmetic, comparisons and their chains, `!`, `&&`, `||`,
+  parentheses, calls, assignment, statements), half M5's statements around them (`if`, `elseif`,
+  `else`, `?:`, `while`, `for` with each way to write its specs, `let`, `begin`, compound assignment,
+  `local`, `global`, `break`, `continue`, nested), and compares each `Expr` with JuliaSyntax's `parseall(Expr, ...)` as an
+  S-expression. Presubmit runs it when this crate or the difftest tools change.
+
+## Pitfalls
+
+- **Several parameters blocks don't nest yet.** One trailing `parameters` moves second, `kw` inside;
+  JuliaSyntax nests a second into the first (its frankentuples), which isn't done.
+
+- **A literal's text includes its sign.** The first run of the differential test found that `-1`
+  read as 0, here and in `syntax`'s `float_check` (#294). Read a number past `sign_width`.

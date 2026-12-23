@@ -50,7 +50,7 @@ tests among its static checks (`--static`, about ten seconds).
 | `goals.py` | Summarises a crate's open proof goals, with the facts each may use, and prints answer stubs. |
 | `devout.py` | A crate's `.dev` output, parsed (#138): `run(target, only)`, and `parse(text)`, its open goals with their facts, and its other errors. `goals.py` and `answer_unfolded.py` read it. |
 | `answer_unfolded.py` | Writes answers for goals that only need a spec's definition opened (`--crate`, `lexer` by default). |
-| `spec_check.sh` | Checks `crates/lexer`'s and `crates/syntax`'s specs and lemmas with AnTT alone, without the Rattle compiler: faster, while writing specs. |
+| `spec_check.sh` | Checks `crates/verne/lexer`'s and `crates/verne/syntax`'s specs and lemmas with AnTT alone, without the Rattle compiler: faster, while writing specs. |
 
 ## The syntax crate's specs against Julia
 
@@ -60,9 +60,9 @@ tests among its static checks (`--static`, about ten seconds).
 | `spec_tree.py` | Checks that the green trees Julia's parser gives are well formed by `specs/Tree.antt`. |
 | `classes.py`, `kinds.py` | Generate `specs/Classes.antt` (token kind classes, from JuliaSyntax) and the numbering of token kinds from `enum Kind`. |
 | `unicode_tables.jl` | Writes `specs/Unicode.antt`: the classes of non-ASCII characters that Julia's lexer uses, as sorted ranges of code points, taken from Julia's own functions. |
-| `nfc_tables.jl` | Writes `crates/normalize/src/tables.rt`: the data NFC needs (combining classes, canonical decompositions, compositions), from Julia's own utf8proc, each table checked against `Base.Unicode.normalize` on every code point (#524); and `src/samples.rt`, test inputs with Julia's NFC (#526). Run it under the reference Julia. |
-| `builtin_types.jl` | Writes `crates/types/src/builtins.rt`: Julia's builtin nominal types for M6 (#25), each with its name, supertype, flags and size as Julia declares them. Run it under the reference Julia. |
-| `base_names.jl` | Writes `crates/eval/src/base_names.rt` and `crates/eval/specs/BaseNames.antt`: the names Base and Core export (`names(Base)`, `names(Core)`), which Verne refuses rather than calls undefined when it doesn't model them (#513). Run it under the reference Julia, after a bump of `reference_julia`. It stops if the names' bytes outgrow the 10000 that `types` can hold. |
+| `nfc_tables.jl` | Writes `crates/util/normalize/src/tables.rt`: the data NFC needs (combining classes, canonical decompositions, compositions), from Julia's own utf8proc, each table checked against `Base.Unicode.normalize` on every code point (#524); and `src/samples.rt`, test inputs with Julia's NFC (#526). Run it under the reference Julia. |
+| `builtin_types.jl` | Writes `crates/verne/types/src/builtins.rt`: Julia's builtin nominal types for M6 (#25), each with its name, supertype, flags and size as Julia declares them. Run it under the reference Julia. |
+| `base_names.jl` | Writes `crates/verne/eval/src/base_names.rt` and `crates/verne/eval/specs/BaseNames.antt`: the names Base and Core export (`names(Base)`, `names(Core)`), which Verne refuses rather than calls undefined when it doesn't model them (#513). Run it under the reference Julia, after a bump of `reference_julia`. It stops if the names' bytes outgrow the 10000 that `types` can hold. |
 
 ## Tracking work
 

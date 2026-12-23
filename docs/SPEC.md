@@ -78,37 +78,37 @@ runs out of stack or heap.
 
 ```
 source bytes
-   │  lex            crates/lexer
+   │  lex            crates/verne/lexer
    ▼
 tokens
-   │  parse          crates/syntax
+   │  parse          crates/verne/syntax
    ▼
 syntax tree (green, lossless)
-   │  to_expr        crates/ast
+   │  to_expr        crates/verne/ast
    ▼
 Expr (AST)
-   │  lower          crates/lower
+   │  lower          crates/verne/lower
    ▼
-IR (per method: slots, statements, jumps)    crates/ir
-   │  evaluate       crates/eval ── types (crates/types) ── heap (crates/heap)
+IR (per method: slots, statements, jumps)    crates/verne/ir
+   │  evaluate       crates/verne/eval ── types (crates/verne/types) ── heap (crates/heap)
    ▼
 values, output, errors
 ```
 
 | Crate | Contents |
 |---|---|
-| `crates/lexer` | Bytes, UTF-8 and Unicode classes, tokens and the lexer |
-| `crates/syntax` | The syntax tree and the parser, over `crates/lexer`'s tokens |
-| `crates/ast` | Julia's `Expr` from the syntax tree, as JuliaSyntax builds it |
+| `crates/verne/lexer` | Bytes, UTF-8 and Unicode classes, tokens and the lexer |
+| `crates/verne/syntax` | The syntax tree and the parser, over `crates/verne/lexer`'s tokens |
+| `crates/verne/ast` | Julia's `Expr` from the syntax tree, as JuliaSyntax builds it |
 | `crates/math/nat`, `crates/math/bigint`, `crates/math/bigfloat` | Numbers of any size: naturals, Julia's `BigInt` and `BigFloat` |
-| `crates/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
+| `crates/verne/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
 | `crates/heap` | The object store, value layout and the garbage collector |
-| `crates/ir` | The IR, Julia's untyped lowered `CodeInfo`, and its well-formedness |
-| `crates/lower` | Scope resolution and lowering from the AST to IR |
-| `crates/dispatch` | Method tables, and the entry a call runs (#640) |
-| `crates/eval` | The interpreter; calls through `dispatch` (#641) |
-| `crates/base` | Builtin functions, and the prelude written in Julia |
-| `crates/cli` | The `verne` executable: run a file, or a REPL |
+| `crates/verne/ir` | The IR, Julia's untyped lowered `CodeInfo`, and its well-formedness |
+| `crates/verne/lower` | Scope resolution and lowering from the AST to IR |
+| `crates/verne/dispatch` | Method tables, and the entry a call runs (#640) |
+| `crates/verne/eval` | The interpreter; calls through `dispatch` (#641) |
+| `crates/verne/base` | Builtin functions, and the prelude written in Julia |
+| `crates/verne/cli` | The `verne` executable: run a file, or a REPL |
 | `tests/conformance` | Julia programs with the output that reference Julia gives |
 
 A crate keeps code in `src/`, specifications in `specs/`, proofs in `proofs/`, and lemmas for other

@@ -59,7 +59,7 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
   A failure reads:
 
   ```
-  crates/lexer/src/lexer.rt:120: expect_that!(tokens.len(), eq(3))
+  crates/verne/lexer/src/lexer.rt:120: expect_that!(tokens.len(), eq(3))
     Expected: is equal to 3
       Actual: 4,
         which isn't equal to 3
@@ -77,7 +77,7 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
 | `nat/laws` | One test that runs every property with one recorder and one config. | Left to `check` (#132). |
 | `check`'s tests | `falsify` gives `Option<(Vec<u64>, u64)>`, and the test asserts `matches!(found, Some(_))`, then the stream's length and each choice. | `assert_that!(found, some((elements_are![eq(1000)], anything())))`: a tuple of matchers matches a tuple (#52). |
 | `show`'s tests (from `testkit`) | Text is printed for a person to read, and nothing checks it. | `expect_that!(&mut recorder, text.bytes(), eq(b"..."))`, as `expect`'s own tests do. |
-| `syntax`'s tests | Bare `assert!`s on `bool`s, and a conformance test that compares token lines in Python. | `crates/syntax/matchers`: tokens with their text, `tok` and `tokens_are!` (#53); green trees and `tree_is`, which shows the smallest subtree that differs (#54). Both conformance tests report through `expect_that!`. |
+| `syntax`'s tests | Bare `assert!`s on `bool`s, and a conformance test that compares token lines in Python. | `crates/verne/syntax/matchers`: tokens with their text, `tok` and `tokens_are!` (#53); green trees and `tree_is`, which shows the smallest subtree that differs (#54). Both conformance tests report through `expect_that!`. |
 | Tests of messages (`expect`'s own) | A text that should read exactly so, where the line number is part of it. | `let line = line!();` beside the check, and the expected text built with it. |
 
 So beside the generic matchers, there are these helpers:
@@ -85,7 +85,7 @@ So beside the generic matchers, there are these helpers:
 - **`note!(why, a, b)`** (#50) writes `a = ..., b = ...` into a property's `why`, through `Show`. It is how a property says what it drew. Its checks are then `verify_that!(why, ..) && verify_that!(why, ..)`, as `expect`'s test `a_property_checks_with_matchers` does with `check` itself.
 - **Tuples of matchers** (#52) match tuples, so a pair from a search or a generator needs no field matcher.
 - **A number equal to this one, with both printed** (#127) is just `eq`, once the number has `PartialEq` and `Show`. A type with an equality of its own, such as `Nat`'s `equal`, gets a small matcher of its own (the README says how).
-- **Token and tree matchers** (#53, #54) live in `crates/syntax/matchers`, a crate beside `syntax` (a crate's tests can't depend on a crate that depends on it), with the lexer's tests. Tokens are matched with their text, so a failure shows the source. They are built on `elements_are!`, `all_of!` and `field`.
+- **Token and tree matchers** (#53, #54) live in `crates/verne/syntax/matchers`, a crate beside `syntax` (a crate's tests can't depend on a crate that depends on it), with the lexer's tests. Tokens are matched with their text, so a failure shows the source. They are built on `elements_are!`, `all_of!` and `field`.
 
 Describing values (`Show`) and writing a failure (`run::failure`) each have one place.
 

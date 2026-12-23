@@ -2,7 +2,7 @@
 
 - **Issue:** #370 (`upstream-julia`)
 - **Julia:** 1.14.0-rc1, `Base.JuliaSyntax.Tokenize.lex_prime`
-- **Applies to:** the lexer's spec, `crates/lexer/specs/Lex.antt` (`after_value`)
+- **Applies to:** the lexer's spec, `crates/verne/lexer/specs/Lex.antt` (`after_value`)
 - **Decided by:** case 0002's decision (the maintainer, 2026-12-19, "fix it", on #47): this is the
   same bug, which 1.14 brought back for another token (#366)
 

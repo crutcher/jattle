@@ -11,7 +11,7 @@ trips with `check` in the meantime.
 
 ```sh
 bazel build //crates/math/nat/driver:nat_driver_unproved
-printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/crates/nat/driver/nat_driver_unproved
+printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/crates/math/nat/driver/nat_driver_unproved
 # 100
 # error
 # 8:5:0

@@ -5,7 +5,7 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
 
 ## What it checks
 
-- **Which crate:** [`cli`](../../../crates/cli), and through it the lexer, parser, `ast`, `lower` (each
+- **Which crate:** [`cli`](../../../crates/verne/cli), and through it the lexer, parser, `ast`, `lower` (each
   statement lowered, #335) and `eval`.
 - **Which claims:** a program's printed output, byte for byte, lowering's warnings as Julia's console
   logger renders them (`cli::render_logs`, the file named `FILE`; the binary names it by its absolute path, as Julia

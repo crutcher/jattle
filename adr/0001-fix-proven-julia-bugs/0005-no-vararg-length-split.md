@@ -4,7 +4,7 @@
   [JuliaLang/julia#54746](https://github.com/JuliaLang/julia/issues/54746) and
   [JuliaLang/julia#64640](https://github.com/JuliaLang/julia/issues/64640)
 - **Julia:** 1.14.0-rc1, `src/subtype.c`
-- **Applies to:** the subtype relation, `crates/types/specs/Atoms.antt` (`var_atoms`) and `subtype::is_subtype`, and through it specificity (`specific::more_specific`, #638), whose rules ask `<:`
+- **Applies to:** the subtype relation, `crates/verne/types/specs/Atoms.antt` (`var_atoms`) and `subtype::is_subtype`, and through it specificity (`specific::more_specific`, #638), whose rules ask `<:`
 - **Decided by:** the maintainer, 2026-12-21, on #541: `<:` is set inclusion, and none of the three
   departures is documented upstream as intended
 
@@ -29,7 +29,7 @@ no single member covers it.
 ## What Verne does
 
 A left `Vararg` splits into a fixed tuple for each length below a bound beyond every list in the
-store, and one long piece (`var_atoms`), so the answer is true. `crates/types/src/subtype/tests.rt`
+store, and one long piece (`var_atoms`), so the answer is true. `crates/verne/types/src/subtype/tests.rt`
 holds the case.
 
 ## Specificity inherits it

@@ -1,4 +1,4 @@
-# Writes crates/lexer/specs/Unicode.antt: the classes of characters outside ASCII that Julia's
+# Writes crates/verne/lexer/specs/Unicode.antt: the classes of characters outside ASCII that Julia's
 # lexer uses, as sorted ranges of code points, taken from Julia's own functions.
 #
 #   julia --startup-file=no tools/julia/unicode_tables.jl

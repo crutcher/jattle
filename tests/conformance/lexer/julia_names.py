@@ -1,6 +1,6 @@
 """Julia's name for each of Verne's token kinds, as JuliaSyntax prints them. Used by
 tools/python/spec_lex.py, tools/python/classes.py, tools/python/spec_parse.py and
-crates/syntax/matchers/names.py."""
+crates/verne/syntax/matchers/names.py."""
 
 NAMES = {
     "BoolLiteral": "Bool", "At": "@", "Comma": ",", "Semicolon": ";", "LBracket": "[", "RBracket": "]",
@@ -60,7 +60,7 @@ def julia_text(kind):
 
 
 # The eleven operators outside ASCII that keep a kind of their own in Julia 1.14; the others are
-# `Operator`s (crates/syntax/matchers/src/julia.rt has the same rule).
+# `Operator`s (crates/verne/syntax/matchers/src/julia.rt has the same rule).
 OWN_POINTS = {0x2208, 0x22c6, 0x00b1, 0x2213, 0x00ac, 0x221a, 0x221b, 0x221c, 0x2254, 0x2a74, 0x2255}
 
 

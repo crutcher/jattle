@@ -1,11 +1,10 @@
 # crates: Verne's Rattle crates, by group
 
 Every crate of Verne, sorted into the groups decided in
-[#770](https://github.com/crutcher/verne/issues/770), and moving into a directory per group (#778):
-`rattle/` and `math/` have moved; the crates of the other groups are still directly under `crates/`,
-listed below under their group until they move. Each crate's own README says what it offers
-and how it is checked. Every container level of `crates/` has a README that links each crate inside
-it; `tools/python/crate_docs.py` checks that.
+[#770](https://github.com/crutcher/verne/issues/770), each group a directory (#778). Each group's README
+lists its crates, and each crate's README says what it offers and how it is checked. Every container
+level of `crates/` has a README that links each crate or group inside it; `tools/python/crate_docs.py`
+checks that, and `tools/python/group_check.py` checks the groups' rules.
 
 The groups and their rules:
 
@@ -16,7 +15,7 @@ The groups and their rules:
 - **verne:** Julia's pipeline, the project's layers. Anything goes.
 
 A group may depend on the groups listed before it, never on one after it. One edge breaks this
-today: `normalize` uses `lexer`'s UTF-8 decoder. A generic UTF-8 crate would remove it (#770).
+today: `normalize` uses `lexer`'s UTF-8 decoder. A generic UTF-8 crate will remove it (#778).
 
 ## rattle
 
@@ -29,21 +28,9 @@ Its README lists them.
 
 ## util
 
-| Crate | What it is |
-|---|---|
-| [normalize](normalize) | Identifier normalization as JuliaSyntax does it: NFC from utf8proc's tables, then Julia's symbol fold. |
+[util/](util/): what isn't clearly Verne's, nor generic: today, identifier normalization. Its README
+lists it.
 
 ## verne
 
-| Crate | What it is |
-|---|---|
-| [lexer](lexer) | Julia source to tokens, as JuliaSyntax's `Tokenize` cuts it. |
-| [syntax](syntax) | Tokens to JuliaSyntax's lossless green tree. |
-| [ast](ast) | The green tree to Julia's `Expr`. |
-| [lower](lower) | `Expr` to lowered code, in JuliaLowering's order: desugaring, scopes, linearizing. |
-| [ir](ir) | Lowered code: Julia's untyped `CodeInfo`, and the linear form lowering builds. |
-| [base](base) | The values the interpreter holds, its exceptions and its outcomes. |
-| [types](types) | Julia's types: the store of type nodes, subtyping, `typeof`, specificity. |
-| [dispatch](dispatch) | Julia 1.14's method tables and multiple dispatch. |
-| [eval](eval) | The interpreter: builtins, and running lowered code. |
-| [cli](cli) | `verne FILE`: parse, lower and run a file, and report as `julia FILE` does. |
+[verne/](verne/): Julia's pipeline, from source to a run, Verne's own layers. Its README lists them.

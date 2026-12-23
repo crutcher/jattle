@@ -1,0 +1,439 @@
+# lower: lowering, from ast's Expr toward ir's CodeInfo
+
+Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then scope resolution
+(#334), then linearizing to [`ir`](../ir)'s `CodeInfo` (#335):
+- `desugar(e)` gives [`ast`](../ast)'s `Expr` as the core tree that scope resolution reads, and
+  `desugar_first(src)` parses a program and desugars its first statement, for tests and drivers;
+- `scopes::resolve(known, core)` resolves one top-level expression as Julia 1.14 does in a file:
+  its tree with each name bound (`Res`), each binding id's name, the names it warns about, and its
+  first lowering error;
+- `linearize::lower(names, res)` lowers a resolved expression to `ir`'s labelled linear form, which
+  `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
+  statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
+  that compare the two;
+- `run::run_program(fuel, top)` runs a whole program through lowering, as Julia's `include` runs a
+  file: each top-level statement in turn desugared, resolved with the globals that exist when it is
+  reached, lowered, numbered and run by `eval_ir` (`run_one`), in the process the statements before
+  it left. It ends (`Ended`) with the last value or the exception (recorded as `uncaught`), at a
+  lowering error (`LoweringError(e)`, with scope resolution's `Error`, for its text, #418; `lower_stmt`
+  gives the `CodeInfo` or the error), or out of fuel. A statement's lowering warnings are `log` events
+  in the trace, before it runs (`stmt_warns`, `logs_of`, #367), as Julia logs them when it lowers it.
+
+**Use it when** you need a program's meaning past its syntax: what declares and assigns which
+names, where scope blocks are, and the code that runs it.
+
+**Not for** the syntax tree's own shape (use `ast`), or for running code (use `eval`).
+
+## The core tree
+
+`Core` (`specs/Desugar.antt`) keeps `Expr`'s spine (a head applied to its arguments) for everything
+that scopes don't care about. It adds forms for what they do care about:
+
+| Form | From |
+|---|---|
+| `ref x` | a name read (`Expr`'s `sym`) |
+| `quoted k` | a keyword argument's name, which isn't a variable |
+| `assign x v` | `x = v`, and `x op= v` as `x = op(x, v)` |
+| `decl_local x`, `decl_global x` | `local x` and `global x`; `local x = v` is a declaration then an assignment (`seq`) |
+| `scope kind body` | a scope block: `while`'s body (neutral), an empty `let` (hard) |
+| `let_in kind x v body` | `let x = v`: a hard block whose own local `x` (a `local-def`) starts as `v`, evaluated outside it; one block per binding, the first outermost. `let x` is a hard block declaring `local x`, as flisp makes it |
+| `loop_for later it each`, `next_elem x` | `for`: whether it is a later spec of the same `for` (whose `break` leaves the whole of it), the iterator, and what each iteration runs. As flisp's `expand-for` nests it, each outer iteration is a neutral block that declares its variable, takes the element (`next_elem`), and holds the next loop; the innermost copies each outer variable first (a neutral `let_in` each), the last of them holding the loop's variable and the body |
+| `the_elem` | `for (a, b) in xs` (#390): the iteration's element, as a value; the iteration declares the pattern's names as its own locals and destructures this into them |
+| `next_outer x` | `for outer x` (#338): an enclosing scope's local `x` takes the iteration's element, so the iteration declares no `local x`, and a `for` of several specs doesn't copy it |
+| `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
+| `fn_decl f` | `function f end` (#656) |
+| `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
+| `struct_decl t s m ns ts` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`). Not yet: inner constructors, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
+| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`, or `Type{name}`, `ttype`, #655; none for `Any`), the body. Not yet: defaults, keywords, varargs, other computed types (`bad` parameters), a return type, `where` (`bad`) |
+| `bad` | what no parse gives |
+
+`desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
+down, so that only `dsg` recurses, and the fuel (2^60) is more than any expression's size.
+
+## Scope resolution
+
+`specs/Scopes.antt`, following #334's survey, redone for Julia 1.14 (JuliaLowering's
+`enter_scope!`, #366). A block's names are bound when it is entered (`open_block`), from what it
+declares and assigns directly (`direct`; a nested block's are its own):
+- its declarations first, in tree order: a `local` is a new local, a `global` a global, the same
+  again nothing, and a `local` and a `global` of one name an error, worded by the later one's kind;
+  a `let`'s or a `for` copy's variable is the block's first `local`;
+- then each name it only assigns: at the top, a global; below, an existing local stays, and a global
+  declared below the top scope stays; otherwise (no binding, or a top-scope global) it is a new local,
+  which warns in a permeable block (neutral, with no hard block around it) when a global of that
+  name exists. A warning carries where the name is first assigned in the block's own body (inside
+  `if` and `begin`, not nested scopes), as Julia 1.14 reports it (`first_assign`: the `=`'s span, or a
+  destructuring's, #360). `Core`'s
+  `assign` and `destructure` carry the span, from the `=` (or `op=`) node's head; the test
+  `warnings_carry_the_first_assignment` checks six programs against the places Julia 1.14 reports.
+
+A name read is its innermost binding, or a global. Binding ids are the order the locals were made.
+A destructuring's names are assigned names of its block, in order, as an assignment's is; its
+pattern resolves as a read would (`r_destructure`), since a write looks a name up as a read does. One
+from a tuple literal of fewer elements than its pattern is Julia's syntax error (`short_tuple`), which
+JuliaLowering finds while desugaring, before any scope, as it does a call's repeated keyword name
+(`repeated_kw`, #397; desugaring makes such a call `kw_repeat`): `first_err` finds the first of them,
+each node's own before its parts', left to right, so it comes before every scope error of its
+statement (the difftest found the order). `for outer x` needs a local
+`x` in an enclosing scope (Julia 1.14; `outer_missing` if not, a global too); Julia checks a block's
+`outer` names as it enters the block, before its declarations (`check_outers`), which the difftest
+found too, and looks past the iteration's own block, so a body that assigns `x` doesn't make it
+one.
+
+A definition (#656) stands only in the top scope (`at_top`); anywhere else it would be a closure,
+`r_bad` for now. `function f end` is `r_fn_decl f`, `abstract type t <: s end` is `r_type_decl t s`, and a struct `r_struct_decl` (#740). A method is `r_method f names types body`: its
+body is resolved in an id space of its own (`method_open`), its parameters the first locals
+(`param_binds`), in a frame inside the top scope's, opened as a hard block's (`open_method`). So an
+assignment in it makes a local, even of a top-scope global, with no warning, as JuliaLowering's
+lambda scope does. A parameter named twice is Julia 1.14's `function argument name not unique` (`dup_param`). The test
+`resolves_definitions` checks these; lowering a definition is #656's next layer, so for now it's
+unsupported.
+
+## Linearizing
+
+`specs/Lower.antt` (#335), as JuliaLowering's `compile`: each form gives an operand that holds its
+value and emits the statements that compute it. A slot or a Main global is read by a statement of
+its own where it stands, so a call's arguments are read left to right; a call's callee is a global
+of Main (#656), with Base's builtin behind a name Main doesn't bind; `&&`, `||`, comparison chains and `if` branch to labels, their values meeting in a slot of
+their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
+`continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
+(`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
+sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values, a bare name
+there its own); Julia's first pass (`prep`) evaluates, in source order, each that isn't a name or a
+literal, positional or keyword; then the keyword values, inline then the blocks', their tuple (Julia's
+`NamedTuple`), and `Core.kwcall(nt, f, positional...)`, the names and literals among the positional
+arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes keywords.
+`f(;)` is an ordinary call. Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
+Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. A tuple `(a, b)` is a call of `Core.tuple`,
+and `t[i]` one of `Base.getindex` (#378), `t` evaluated first and once. In an index, `end` and `begin`
+are `Base.lastindex` and `Base.firstindex` of `t`'s value, with the index's position for several
+indices (`lastindex(t, k)`), as Julia's lowering gives them (#417): `Ctx.target`, which a nested
+index replaces (`ref_node`, `indices`, `read_global`). The tree evaluator doesn't have them; the
+generated programs it is compared on don't use them. A tuple with an assignment among its elements would be a
+named tuple, which M5 doesn't have, so it is `unreachable` too. A destructuring (#378) is lowered as
+Julia 1.14 lowers it: from a tuple literal of as many elements (and no assignment among them), each
+element is evaluated, then each pattern assigned, and the value is `Core.tuple` of them, which is why
+`(a, b) = (b, a)` swaps; otherwise the value is evaluated once, and each pattern takes
+`Core.getfield(Base.indexed_iterate(x, i[, s]), 1)` in turn, the state `getfield(…, 2)` taken only
+when another follows, and the value is its own. Julia's lowered code reads a global right side again
+for each element; that is the same as reading it once, since only builtins run between, and when a
+pattern assigns the right side's own name Julia copies it first (`t, b = t`). A `for` (#338) is lowered
+as Julia 1.14 lowers it: the iterator evaluated once, `next = Base.iterate(it)` kept in a merge slot,
+at the top `!(next === nothing)` or past the loop, the element and the state `Core.getfield(next, 1)`
+and `getfield(next, 2)`, the variable taking the element (`take_slot`, `take_global`, from `Ctx`'s
+`elem`), then the body, `continue`'s label, `next = iterate(it, state)`, and back to the top. In a
+`for` of several specs, `break` leaves the whole of it and `continue` goes on with the latest spec,
+as Julia's (`loop_for`'s `later`). Differences from Julia 1.14's statements,
+kept until the values exist (#368): a global is assigned directly where Julia has `declare_global` and
+`convert` (M6). A call of a global of Main is 1.14's: the callee read into a statement of its own first
+(`%1 = Main.f`), then the arguments, then the call of the value read (#667); a keyword call reads
+`Main.f` last, just before `Core.kwcall`, as 1.14 does (#700).
+
+## Resolved code as a tree (`specs/Reval.antt`, #336)
+
+A call of a global of Main (`call_r`, #656) is `eval_ir`'s with no method bodies: the name's value first
+(`read_global`: Base's if Main doesn't bind the name or imports it; its exception, before any argument),
+then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667): a builtin's
+function, or a type that converts, is that builtin called by its name, and any other value isn't
+called (`unsupported`). The refinement proves it by `mcall-sim`: the callee's statement
+(`global-read-sim`) and the arguments are one `cons_r` (`mrun-cons`, `cons-sim`), then `main-step`
+calls the value (`call-walks-value`, `call-walks-other`, and `invoke-sim` for a call by name).
+
+`reval` runs resolved code (`Res`) as a tree: the semantics that `lower`'s code refines, against which #336's
+refinement theorem is proved one pass at a time. Linearizing is proved against `reval`, and the front
+passes relate `reval` to the tree evaluator. It makes each of `lower`'s choices, in its order:
+- arguments are evaluated left to right;
+- `&&`, `||`, chains and `if` decide on a `Bool`, and any other value is a `TypeError`;
+- `end` and `begin` in an index are the indexed value's `lastindex` and `firstindex`;
+- what `lower` leaves `unreachable` throws `Unsupported`.
+
+A node ends as a `Flow`: a value, an exception, `break`, `continue`, `return`, or out of fuel. It runs
+every form `lower` lowers.
+
+Its executable twin, `reval::reval` (`src/reval.rt`, #434), is proved equal to the spec. The property
+`reval_agrees_with_lowered_code` difftests the spec itself: on 3000 generated programs (`statement`:
+`if`, `while`, `for` with patterns and two specs, `let`, `local`, destructuring and keyword calls, #480), `reval` of the
+resolved tree gives what `eval_ir` gives on the lowered code (the outcome, the globals and every event).
+It skips a run out of fuel on either side; `Unsupported` it compares like any outcome. Keyword calls are in it (`prep_r`, `args_r`, `kw_r`: Julia's first pass, the
+keyword values and their tuple, the positional arguments, then `kw_error`, in `kw_node`'s order);
+`reval_runs_keyword_calls` compares it with the lowered code on the programs `lowers_keyword_calls`
+checks against Julia's. `for` is in it (`for_r`, `iter_r`: the iterable, `iterate` of it, then while its
+result isn't `nothing`, the element and state by `getfield`, the body with the element in `RCtx.elem`,
+and `iterate` of the iterable and the state; a later spec's `break` ends the outer loops too, in
+`for_node`'s order); `reval_runs_for_loops` does the same for `lowers_for`'s programs without patterns.
+Destructuring is in it (`destructure_r`, in `destructure_node`'s order: from a tuple literal of as many
+elements, their values, each pattern assigned, then `Core.tuple`; otherwise the value once, and
+`unpack_args_r`'s `indexed_iterate` and `getfield` per pattern, a target assigned by `assign_target_r`
+as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructuring`'s programs and
+`lowers_for`'s with patterns.
+
+### The refinement theorem (`proofs/Refine.antt`, #336)
+
+**The theorem, `lower-refines`.**
+- **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, and run by `eval_ir` from a fresh frame in process `p`.
+- **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
+- **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
+
+**The induction, `pass-refines`.**
+- **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
+- **What `Supp` leaves out:** only a chain ending in a lone operator; it covers every form `lower` lowers (#436). It asks of a destructuring's patterns that each local's index be below `top` (`SuppPat`). Shapes that both sides take for `Unsupported` are covered.
+- **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
+
+**What a node's lemma says.** `Simulates c rc code run` says, for every build `b` (`SimAt`), three things:
+1. **The code only appends** (`Extends`), and keeps the build's counters in order:
+   - labels and merge slots only grow below `top`;
+   - temporaries are numbered (`TempsOK`);
+   - its labels are placed once, within its range (`Fresh` of `placed`).
+2. **Walked from its first statement, it does what the run does** (`Sim`), from any machine with these premises:
+   - `Agree`: the same process, and each local's slot holding `reval`'s local;
+   - `Room`: the merge slots past the locals, below `top`;
+   - `InRange`: its labels in the code's range;
+   - `CtxAgree`: the index target reads `reval`'s, slots are named alike, and the innermost `for`'s element operand reads `reval`'s element (`RCtx.elem`).
+3. **What `Sim` says,** per flow:
+   - **On a value:** the walk reaches the code's end, its operand reads the value (`Stable`), the earlier values are kept (`Keeps`), and the state still agrees.
+   - **On an exception or a `return`:** the run ends with it, and `reval`'s process.
+   - **On `break` or `continue`:** the walk reaches the innermost loop's label (`Jumped`).
+
+`NodeSim n f c rc r` is `Simulates` for `cmp`'s and `reval`'s own code.
+
+**Composing.**
+
+| Lemma | What it composes |
+|---|---|
+| `ext-trans`, `ext-emit` | Extensions in a row. |
+| `walk-then`, `sim-then`, `jumped-then` | A walk that keeps the values, before a part's walk, `Sim` or jump. |
+| `then-sim` | Two parts in a row (`then_r`). |
+| `node-via` | A node whose clauses reduce to code with a lemma. |
+| `room-at`, `in-range-at`, `ctx-later`, `stable-later` | The premises, carried to a later part. |
+| `reval-len` (`proofs/RevalLen.antt`) | `reval` keeps the number of locals. |
+
+**The nodes.**
+
+| Node | Lemma | How |
+|---|---|---|
+| literal, `void` | `literal-any-node`, `void-node`, `literal-sim` | No code for a value; `unreachable` for a wide integer. |
+| global | `global-any-node` | `global-read-run`; inside an index, `end` and `begin` are the target's `lastindex` and `firstindex` (`index-end-run`). |
+| local | `slot-any-node`, `slot-node` | The slot holds `reval`'s local, or both are undefined. |
+| assignment | `set-slot-node`, `set-global-node` | The value's code, then the store (`assign-walks`, `assign-global-walks`). |
+| sequence, block, `let` | `seq-node`, `seq-list-sim`, `block-node`, `init-plain-node`, `init-block-node` | Parts in order; `newvars-sim` makes a block's locals undefined. |
+| call, tuple | `vcall-sim` (`call-any`, `tuple-any`) | The arguments' values (`values-sim`), then the builtin (`call-step`; `Callable`). |
+| keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the positional arguments left for later, then `Core.kwcall`'s error (`kwcall-walks`). |
+| `&&`, `||`, `if` | `diamond-sim` | One shape for all three: condition, branch, two arms into a merge slot, the slot's read (`merge-read`, `agree-past`). |
+| comparison chain | `chain-sim`, `links-sim` | Each link branches to the chain's `false` label (`LSim`). |
+| `while` | `while-sim`, `while-run` | By induction on the iterations; the body in `loop_ctx`. |
+| `for` | `for-sim`, `for-run`, `for-break` | The iterable, `iterate` of it into a state slot past the locals; then by induction on the iterations: the slot's read (`merge-read`), `===` and `!`, the branch to the exit, the element and state (`getfield`), the body in `for_ctx`, `iterate` again into the slot (`agree-past`), and the jump to the top. A later spec's `break` reaches the outer loop's exit (`for-break`). Each step is a `Sim` bound to the rest (`bind-sim`). |
+| destructuring | `destructure-any`, `fast-sim`, `whole-sim`, `unpack-sim`, `unpack-args-sim`, `assign-each-sim` | From a tuple literal of as many elements, their values, each pattern assigned its value's operand, then `Core.tuple`; otherwise the value once, then per pattern `indexed_iterate`, `getfield` 1 into the pattern, and `getfield` 2 for the next state. A pattern's code takes operands that read their values stably (`OpSim`); a target is assigned (`pat-slot-sim`, `pat-global-sim`), and a tuple's parts recurse, by induction on the fuel. |
+| a `for`'s element | `elem-node`, `take-slot-node`, `take-global-node` | The context's element operand (`CtxAgree`), read or stored (`assign-walks`, `assign-global-walks`). |
+| `break`, `continue`, `return` | `jump-sim`, `return-sim`, `return-bare-sim` | A jump to the loop's label (`InLoop`), or the run's end (`ret-walks`). |
+| indexing | `ref-sim`, `indices-sim` | `x`'s code, the indices in `at_index` (whose target is `x`'s operand), then `getindex`. |
+
+`values-sim` and `indices-sim` are folds of one step, `cons-sim` (#463): an element's flow, then the
+rest's values, as `reval`'s `cons_r` combines them; `cons-stops` is their `-stops`.
+| `Unsupported` shapes | `unsup-sim`, `unsup-node` | Both sides take them for `Unsupported`. |
+
+The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
+
+### Against the tree evaluator (`proofs/Front.antt`, `proofs/EvalFuel.antt`, #336 pass (ii))
+
+The refinement theorem relates the code to `reval`. These proofs relate `reval` and the lowered code to `eval`'s tree evaluator, an independent semantics of M4's subset. So lowering is proved correct against it.
+
+**The theorems, from the program down.**
+- **`program-lowers`:** an M4 file, run by `run_program` with enough fuel for each statement, ends with the outcome of `e.run` over the whole file. Its process's globals match `eval`'s state, and its trace is `eval`'s trace: the same events, the uncaught exception included (#367).
+  - Nothing is claimed when `eval` runs out of nesting fuel.
+  - Premises: each statement is M4 (`StmtOk`, within `lower-refines`' size bounds), and an inner `toplevel` is not empty (`NestOk`).
+- **`prog-runs`:** the statements run in turn, against `evalS`, `eval` per statement, as Julia's `include` runs them.
+- **`m4-lowers`:** one statement. It composes `lower-refines` with `corr` through `resolve-flat`: an M4 statement resolves with every name a global, and with no error or warning.
+- **`corr`:** the induction on fuel over `M4`. `eval` of an expression corresponds to `reval` of its translation (`glob (dsg m x)`, `2 * n ≤ m`) at the same fuel: the same outcome (`OutRel`), and states that stay matched (`Matches`: the same globals, each assigned, and the same output).
+
+**The forms' correspondences (`StepRel`).**
+
+| Form | Lemma |
+|---|---|
+| Sequences | `seq-corr` |
+| Assignment | `assign-corr` |
+| `&&` and `||` | `and-corr` and `or-corr`, through `decide-corr` |
+| Calls without keywords | `call-corr` |
+| Calls with keywords | `call-kw-corr` |
+| Comparison chains | `chain-corr` |
+
+Calls with keywords compare `eval`'s three passes (`passL`) with `kw_r`'s `prep_r` and reads (`PassRel`, `PrepOut`). `simple-atom` shows that a translation is a name or a literal exactly when the expression is an atom, so both sides read the same arguments later.
+
+**Supporting results.**
+- **`supp-m4`:** every translation meets `lower-refines`' premise.
+- **`eval-mono` (`EvalFuel.antt`):** wherever `eval f` doesn't run out of fuel, `eval g` with `g ≥ f` is the same. Each combinator passes an exception out.
+
+**Found by these proofs:** `eval` required a chain's last comparison to give a `Bool`. Julia returns it as it is (#499).
+
+## Running programs
+
+`specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
+with a `toplevel` among them flattened (`flat`): JuliaSyntax gives `a; b` on one line of a file as a
+`toplevel` inside the file's, and `include` runs each of its arguments as a statement of its own, so
+`y = 2; local y = y` lowers its second statement knowing `y` is a global. Each statement has `fuel`
+steps of its own. The globals a statement's scopes know are the process's assigned ones (`names`), so an
+assignment in one statement makes a global the next ones see. Only assigned globals count, as Julia
+1.14 tests `binding_kind(m, x) === PARTITION_KIND_GLOBAL` (JuliaLowering's
+`is_defined_and_owned_global`, rechecked for #336): a declared-only global, a constant and an import
+don't, so assigning one in a soft scope makes a local, with no warning. M5 makes assigned globals
+only; M6's `const` and later kinds meet this rule.
+
+
+**Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
+without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
+as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then its default constructor,
+`T(x::FT…) = new(T, x…)` (`method_def` without `declared`, its body `r_new`, `new_operands`), as
+`_defaultctors` defines it (`struct_decl_node`); the converting `T(x…)` waits for `convert` (#768); `function f end` to `declare_function f`,
+`latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
+again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
+`Core.apply_type(Main.Type, Main.T)` for `Type{T}` (a statement before `define_method`, #655), and
+`Core.Any` for an untyped parameter (`type_op`, `type_ops`). `k` is the body's number in the program: the builder's `base` (the bodies of
+the statements before) and the statement's `defs` so far. Each `Def` (the body's names, `#self#`
+first; its argument count; its tree) is lowered on its own (`body_of`). `lower_stmt` numbers from
+the process's bodies only if the statement defines a method (`base_of`, `has_def`), and
+`stmt_bodies` gives the statement's bodies. `run_one` runs a statement with the program's bodies so far
+(`run_code`): before the program defines anything (`bodies` none), by `eval_ir`, as before; from its
+first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`'s `eval_ir_in`, which
+dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
+keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
+the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
+## How it is checked
+
+- **Proofs:** `desugar` and `scopes::resolve` are proved equal to their specs. Its functions recurse mutually, measured
+  by (64 × level + rank) × 2^64 plus a list's length (`proofs/Invariants.antt`). The pops are proved
+  in `proofs/Desugar.antt`, with `facts`' `pop-rev`. Eight planted bugs were refused: a hard `while`,
+  a neutral `let`, no copy of an outer `for` variable, `local` and `global` swapped, `+=`'s operator
+  kept with its `=`, `let` dropped, a keyword argument's name as a variable, and an empty `let` with no
+  block.
+- **Linearizing:** proved equal to `specs/Lower.antt`, with `ir`'s `pop` read through `popped` and
+  `snoc-rev` in the tactic; its measures are desugar's (`proofs/Invariants.antt`). Six planted bugs
+  were refused (a branch's join before its `false`, a loop jumping to its exit, `break` and
+  `continue` swapped, a slot unnumbered, a chain's operands swapped, merge slots colliding).
+- **Tuples** (#378): `tuple_node`, `ref_node` and `has_assign` are proved equal to the spec
+  (`proofs/Tuples.antt`: `has_assign-reverse`, since the code reads the elements latest first; and
+  `cmp`'s build split by the kind of expression, which the tactic stopped proving at once when
+  `node` grew). Five planted bugs were refused (`Base.tuple` for `Core.tuple`, a global's assignment
+  missed in a tuple, `getfield` for `getindex`, `Core` callees not resolved, and a false `cmp-head`).
+  `src/lower_tests.rt`'s `lowers_tuples_and_indexing` runs tuples, nesting, printing, `BoundsError`,
+  `==` and a named tuple.
+- **Lowering destructuring** (#378): `unpack`, `unpack_args` (with `iterate_op` and `field_op`),
+  `assign_each`, `refold` and `destructure_node` are proved equal to the spec (`proofs/Tuples.antt`:
+  `refold-rspine`, a spine put back together is its tree; `destructure-fast` and
+  `destructure-whole`, the two paths). Five planted bugs were refused (the element's `getfield` at
+  2, the position not advanced, the values assigned from the second, a global target in `Base`,
+  and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
+  reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
+  `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **Which statement stopped a run** (#360): `run::run_program_at` runs a program as `run_program`
+  does and also gives the number of the top-level child whose statement stopped it (`a; b` on one
+  line is one child), for `julia FILE`'s `in expression starting at FILE:LINE`; `lemmas/RunAt.antt`
+  proves its ending and process `run_program`'s (`run_program_at-run`, exported for the CLI). Three planted bugs were
+  refused (a stop numbered 0, the count from 0, a false `flat-parts`); a test checks four programs.
+- **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every other
+  syntax error of its statement, as JuliaLowering does; a call whose keyword names repeat is marked
+  but kept, so an `&` in it is still found. Four planted bugs were refused. 15 hand-picked programs
+  agree with Julia 1.14 as runs and as scope errors, and `m5run` makes `print(&x)` now and then.
+- **Repeated keyword names** (#397): `entry_name`, `entries_from`, `kw_name_of`, `arg_names`,
+  `names_from`, `mem`, `has_dup`, `by_head` and `first_err` are proved equal to the spec
+  (`proofs/Names.antt`); seven planted bugs were refused (the first name's check dropped, `same`
+  negated, a bare entry's name dropped, the walk stuck on one argument, the check on tuples, the
+  parts checked right to left, the error misnamed). 20 hand-picked programs agree with Julia 1.14
+  both as runs and as scope errors (JuliaLowering's order against short tuples, `for outer` and
+  conflicts), and `m5run` repeats a keyword name now and then.
+- **Implicit multiplication** (#395): `by_head` is proved equal to the spec; three planted bugs were
+  refused (`+` for `*`, the case skipped, the callee without its `call` head). 12 hand-picked
+  programs agree with Julia 1.14, and `m5run` generates `2x` and `3(…)`.
+- **Keyword arguments** (#379): `kw_split`, `sort_arg`, `classify`, `any_kw`, `pos_of`,
+  `first_pass`, `prep`, `arg_ops`, `kw_node` and `call_node` are proved equal to the spec
+  (`proofs/Kwargs.antt`); eight planted bugs were refused (in eval: the tuple not read, the error's
+  condition flipped, `kwcall` misspelled; here: a global not simple, a keyword value pushed before the
+  later ones', the blocks' values before the inline ones, a block taken for an argument, an empty
+  block taken for a keyword). 23 hand-picked programs agree with Julia 1.14, the order-sensitive ones
+  among them (an undefined name read after a keyword value prints), and so do 60,042 generated
+  cases; the tree evaluator's `kwcall` (#307) orders the arguments the same way, and the property
+  `lowering_agrees_with_the_tree_evaluator` now makes some keyword calls.
+- **A pattern loop variable** (#390): `for (a, b) in xs` (`spec_pat`, `spec_names`, `takes_of`,
+  `the_elem`) is proved equal to the spec; seven planted bugs were refused (a pattern dropped, its
+  names declared global, a later spec not copying them, the element resolved to nothing, and three in
+  `ast::copy_expr`). 13 hand-picked programs agree with Julia 1.14 (nested patterns, `(a,)`, an
+  element too short or not iterable, a pattern spec before or after another), and both generators
+  make some.
+- **`for outer`** (#338): desugaring (`spec_outer`, `takes_of`) and its resolution (`outers`,
+  `check_outers`, `next_outer`) are proved equal to the spec; four planted bugs were refused (the
+  iteration's own block searched, a global taken for a local, the element taken by a new local, the
+  check made after the block's declarations). 9 hand-picked programs agree with Julia 1.14, and both
+  difftest generators make some `outer`; the two differences they found are regressions.
+- **Lowering `for`** (#338): `for_node`, `take_slot` and `take_global` are proved equal to the spec,
+  and `later` through desugaring and scopes. Six planted bugs were refused (several specs' `break`
+  leaving only the inner one, the element as the state, `continue` with no label, the variable's
+  slot off by one, every spec but the first not `later`, the next state in another slot).
+  `lowers_for` runs ranges, tuples, a number, `nothing`, `break` and `continue` with one and with
+  two specs, and the variable reassigned. The difftest found that several specs' `break` leaves
+  the whole `for`.
+- **Running programs:** `run::run_program` and its parts are proved equal to `specs/Run.antt`
+  (`proofs/Run.antt`), with lemmas that name `lower_stmt`'s and `run_one`'s results so that `grind`
+  doesn't unfold them. Twelve planted bugs were refused, among them running out of fuel reported as
+  a lowering error or as going on, the `uncaught` event replaced, the last value not updated, the
+  lowering error's check inverted, the globals' names reversed, a statement's arguments dropped, a
+  `block` flattened as a `toplevel`, and false conclusions in two lemmas.
+- **Lowering end to end** (`src/lower_tests.rt`, with `expect` and `check`): programs lowered,
+  well formed and run by `eval_ir` (calls and globals, `&&`, `||`, chains, `if`, `elseif`, `?:`,
+  `let`, `while` with `break` and `continue`, Julia's soft scope in a file, `UndefVarError`s); and the
+  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ lower` gives the tree
+  evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
+  spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
+- **Destructuring** (#378): desugaring (`pat`, `tup`, `pnames`, `decl_all`, and `eq_of`'s and
+  `decl1`'s new cases, with `eq_of-other` in `proofs/Desugar.antt`) and scope resolution are proved
+  equal to the spec. Six planted bugs were refused (a pattern taken on either part, the names in
+  reverse, the pattern and the value swapped, the names not assigned, `local` declared `global`,
+  and a false `eq_of-other`). The scopes difftest's `scopetle` destructures (plain, nested, after
+  `local` and `global`).
+- **Tests:** `src/tests.rt` parses programs (through `desugar_first`, outside `#[cfg(test)]` so that
+  its proof can be answered) and checks their cores, written as S-expressions and compared with
+  `expect`: compound assignment (and `global x += 1`), `let`'s
+  blocks (with and without values, and with none), `for`'s copies, declarations, `while`, and a
+  keyword argument.
+- **Scope resolution, planted bugs:** seventeen were refused, among them E1 and E2 swapped, the
+  warning without its lookup, the top scope's assignments as declared globals, a neutral block's
+  hardness forgotten, the top scope's globals counted, the environment not restored, `local-def`s
+  found before `local`s, and globals checked from the first.
+- **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `lower` runs
+  [`driver`](driver) on one top-level expression with some of `x`, `y`, `z`, `i` already globals
+  (`scopetle`: assignments, `+=`, reads, `local` and `global` with and without values, `let`, `for`
+  with one or two specs, `while false`, `if`, `begin`, nested), and compares its locals, warnings and
+  error with Julia's ([`tools/julia/difftest/lower.jl`](../../../tools/julia/difftest/lower.jl)): the locals from
+  `Meta.lower`'s slots (a `#k#x` rename counts as `x`), the warnings and the error from
+  `include_string` in a module with those globals. 12,000 cases over three seeds agree (and 45,000 more,
+  both ops, once it destructured); about 2% warn,
+  2% are E1 and 0.6% E2. Warnings are compared sorted: their order is #340's.
+
+  `lower`'s `run` (`lowerrun`) runs whole programs through `run::run_program` and through Julia's
+  `include_string`, and compares the outcome and every byte printed. A quarter are programs with
+  definitions (`defrun`, #656): one to three methods, long and short forms, typed and untyped
+  parameters, redefinitions and second methods, `return`, a body's local, each body calling only
+  functions defined before it; then calls of them, printed, some with no method or an ambiguous one.
+  The rest (`m5run`) are several statements, some on
+  one line with `;`, of assignments, `+=`, `local` and `global`, `let`, `if`/`elseif`, `while` with a
+  counter and `break`/`continue`, `&&`, `||`, comparisons, and calls of `println` and arithmetic.
+  Its `print` and `println` take keyword arguments now and then (#379: inline, in parentheses or
+  not, and after a `;`, a bare name there too; distinct names). It destructures (#378: distinct names, nested, after `local` or `global`, from a
+  tuple literal of at least as many elements, from `tt` or from a scalar; 1,572 of 5,000 programs do).
+  It runs `for` (#338) over short ranges, tuple literals, `tt` and scalars, with one or two specs.
+  Tuples (#378) are held only in `tt`,
+  with scalar elements, and meet indexing (`Int64` and `Bool` positions, in and out of range),
+  `length`, `==`, `!=`, `===` and printing (nested there): Julia orders tuples with `<`, which M5
+  doesn't. 60,000 cases over three seeds agree, with destructuring too; it found that a line's `;`
+  statements are top-level statements each.
+
+## Pitfalls
+
+- **flisp's block structure decides counts, not just bindings.** A `for` with two specs copies the
+  outer variable into the innermost iteration's block, which also holds the loop's variable; a
+  `local-def` and a `local` of one name are two locals. The difftest found each; read
+  `expand-let`, `expand-for` and `resolve-scopes` before changing the core tree.
+
+- **`a; b` on one line of a file is a `toplevel` inside the file's,** and Julia runs each of its
+  statements on its own, so the second lowers knowing the globals the first made. Running it as one
+  statement gave `y = 2; local y = y` the wrong scopes; the difftest found it.
+
+- **`local a, b = 1` is a tuple's destructuring,** `local (a, b) = 1`, not two declarations. A test
+  assumed otherwise.

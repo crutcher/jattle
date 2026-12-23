@@ -1,4 +1,4 @@
-# Writes crates/normalize/src/tables.rt: the Unicode data that NFC needs (#524), as Julia's own
+# Writes crates/util/normalize/src/tables.rt: the Unicode data that NFC needs (#524), as Julia's own
 # utf8proc has it: combining classes, canonical decompositions (but the Hangul syllables, which
 # decompose by arithmetic), and the compositions. Each table is checked against utf8proc's `normalize`.
 #
