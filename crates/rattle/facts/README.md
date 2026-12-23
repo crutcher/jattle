@@ -159,8 +159,8 @@ Before a lemma lands here, its first user has to use it.
   `fuse-fold`, and stream fusion (`Stream`, `mapS-fuse`, `mapS-is-map`): proved lemmas that `simp`
   uses as GHC uses RULES. A rule's head must stay opaque for the rule to match, so `unstream`, `stream`
   and `smap` are `unfoldable` (GHC's NOINLINE).
-- **Friction:** a class's carrier is given explicitly; instances are opaque, so proofs about one unfold
-  it where it is declared; implicits are bound by name in clauses (`{W = W}`).
+- **Friction:** a class's carrier is given explicitly; instances are opaque, so a module that needs one's
+  insides cites a lemma proved beside it (`id-fmap`, `list-fmap`, `lens-affine-preview`); implicits are bound by name in clauses (`{W = W}`).
 
 ### `Lens`
 
