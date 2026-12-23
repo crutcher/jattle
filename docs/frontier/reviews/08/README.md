@@ -21,6 +21,7 @@ scratchpad; each script regenerates them.
 | `typehash_probe.jl`, `typehash_model.py`, `typehash_modules.jl` | Follow-up item 2: rc1's `objectid` and `hash` of types, instances and modules, and type-keyed `Dict` order, recomputed in Python from the C recipe and each module's build id; the count of image modules that declare a type | `out/typehash/probe-*.txt`, `out/typehash/model.txt` |
 | `exp_julia.jl`, `exp_model.py`, `fusion-map.md` | Follow-up item 3: rc1's `exp` on 10^6 inputs and its 256-entry table; an exact model of `exp_impl` with each of its seven `muladd` sites switchable, searched over all 128 choices; the fusion map for `exp` and `pow_body` | `out/exp_table.txt`, `out/exp_search.txt`, `out/exp_search_x86-64.txt`, `out/pow_sites.txt` |
 | `julia-versions.md` (follow-up) | Follow-up item 6: every row's upstream change; the lowering rows split by rerunning their programs under rc1 with `JULIA_USE_FLISP_LOWERING=true`; the upstream-bug table from the patch set's reproducers, rerun on rc1 and the patched build | `out/flisp_lowering.txt` |
+| `pow_verne.jl`, `pow_verne.py` | Follow-up item 5: `pow_body` in the subset `verne` runs; IR statements per call from the fuel threshold (in one frame, since a callee gets fresh fuel), and CPU time of 10^4 calls | `out/pow_verne.txt` |
 
 To rerun everything (about 15 minutes on a loaded machine, apart from the SSE2 run of `p4.jl`):
 
@@ -55,4 +56,6 @@ julia +1.14.0-rc1 --startup-file=no -C x86-64 $R/exp_julia.jl $S/exp_in.txt > $S
 julia +1.14.0-rc1 --startup-file=no $R/exp_julia.jl table > $S/table.txt     # = out/exp_table.txt
 python3 -I $R/exp_model.py search $S/exp_out.txt $S/table.txt --jobs 8   # every site fused: 0
 python3 -I $R/exp_model.py search $S/exp_x86.txt $S/table.txt --jobs 8   # none fused: 0
+bazel build //crates/verne/cli/verne
+TMPDIR=$S python3 -I $R/pow_verne.py bazel-bin/crates/verne/cli/verne/verne   # 686 and 1,181 statements
 ```

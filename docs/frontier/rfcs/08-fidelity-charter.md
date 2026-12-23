@@ -371,10 +371,16 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
 - **Math functions are Julia code in the prelude,** copied from the pinned `base/special/*.jl` with
   provenance and the fusion map, and tested by bit sweeps against the oracle. No correctness proof about
   `exp` is needed to claim fidelity; only the intrinsics need specs, and a version bump becomes a source
-  diff plus a fusion-map rerun. Interpreted, `x^n` with a four-digit `n` should run about a thousand IR
-  statements (an estimate: `pow_body` lowers to 138, its loop runs about 14 times, and it calls
-  `two_mul`). At RFC 10's estimated 2–3 million statements a second, a 10^6-input difftest takes minutes
-  on one core: practical, with nothing evaluated in the proof checker.
+  diff plus a fusion-map rerun. Interpreted, `x^n` runs 686 IR statements for `n = 1234` and 1,181 for
+  `n = 24575`, about the costliest `n` in the range (14 passes, 13 of them odd; *follow-up*, `reviews/08/pow_verne.jl`: `pow_body` in the
+  subset `verne` runs, its helpers written into one frame, counted from the fuel threshold). On a
+  build of `verne` as shipped (proved, dev level), 10^6 calls take 309 CPU seconds for `n = 1234` and
+  721 for `n = 24575` (`reviews/08/out/pow_verne.txt`). RFC 10's review measured its stage 0 at 8× the
+  shipped statement rate (3.5 to 28 million a second, on loops) and 4.8× on `fib(25)`, which is all
+  calls; scaled by those, 10^6 calls take 39–64 s for `n = 1234` and 90–150 s for `n = 24575` (*RFC 10's
+  factor, applied here, not run*). So a 10^6-input difftest takes 5–12 minutes on one core today and
+  one to three after stage 0: practical, with nothing evaluated in the proof checker. The compiled
+  spike (`reviews/08/pow/`) runs the same 10^6 in 0.22 s.
 - **Before the prelude can express them** (parametric `where`, `Val`, `NTuple`, `@evalpoly`, `UInt64`),
   a few may be builtins marked temporary, transcribed from Julia's code, never from Rattle's
   `library/core/src/num/elementary` (see RFC 09 below).
@@ -587,8 +593,12 @@ their files.
   that RFC 09's ledger should list. RFC 09 should cite §1's type-hash rule: **Profile**, from the
   reference image's 80 module build ids (0 for `jl_init_types`' type names), **Any** for modules made at
   run time, and **Exact** from 1.15. `reviews/08/typehash_model.py` is the recipe it would transcribe.
-- **RFC 10, the performance runway:** its 2–3 million IR statements a second is an estimate; this RFC's
-  difftests of interpreted math (minutes for 10^6 inputs) rest on it.
+- **RFC 10, the performance runway:** its review measured 3.5 million IR statements a second shipped and
+  28 million after stage 0. This RFC's follow-up measured interpreted `x^n` on the shipped
+  configuration (§2: 309 CPU seconds per 10^6 calls for `n = 1234`) and scales it by that factor. Two
+  things for RFC 10: `verne`'s fuel is per frame (a callee starts with its caller's whole fuel,
+  `eval/src/eval_ir.rt:541-558`), so a statement count read from the fuel threshold covers one frame
+  only, and the work of one top-level statement is not bounded by `FUEL`.
 - **RFC 11, proofs about Julia programs:** a published semantics would be tagged per Julia minor version,
   which needs this RFC's version-as-data.
 - **The frontier index** (`docs/frontier/README.md`) should note the corrected decide-by list (the fusion
