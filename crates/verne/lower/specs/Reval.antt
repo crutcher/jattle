@@ -329,15 +329,27 @@ in_loop_r c = record { names = RCtx.names c; in_loop = true; target = RCtx.targe
 
 -- `while`, with fuel for its iterations: the condition, then the body, until the condition is false or
 -- the body breaks; `nothing`.
+-- What a loop does after its body: go round again (a value, `continue`) or leave (`break`). Any other
+-- flow passes through: with this view, the library's `bind_view` is `catch`.
+pub data LoopNext : Type 0 where
+  again : LoopNext
+  leave : LoopNext
+
+abbrev pub loop_view : Flow → Option LoopNext
+loop_view (value w) = some again
+loop_view continued = some again
+loop_view broke = some leave
+loop_view other = none
+
+abbrev pub loop_next : LoopNext → (RState → Flow × RState) → (RState → Flow × RState) → RState → Flow × RState
+loop_next again a l s = a s
+loop_next leave a l s = l s
+
 abbrev pub while_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Res → Res → RState → Flow × RState
 while_r zero go c k body s = (starved, s)
 while_r (suc f) go c k body s = then_r (go c k s) (λ v. decide_r v
-  (λ s1. let r = go (in_loop_r c) body s1 in elim r.0 [
-      | value w ↦ while_r f go c k body r.1
-      | continued ↦ while_r f go c k body r.1
-      | broke ↦ (value nothing, r.1)
-      | other ↦ (other, r.1)
-    ])
+  (λ s1. bind_view loop_view (go (in_loop_r c) body s1)
+      (λ nx. loop_next nx (while_r f go c k body) (λ s2. (value nothing, s2))))
   (λ s1. (value nothing, s1)))
 
 -- ---- `for` (#338, #436), in `for_node`'s order
@@ -357,12 +369,9 @@ iter_r (suc f) go c later iv body n s =
   then_r (invoke_r (bytes "!") (d ∷ []) s1) (λ g s2. decide_r g
     (λ s3. then_r (invoke_r (bytes "getfield") (n ∷ int 1 ∷ []) s3) (λ ev s4.
       then_r (invoke_r (bytes "getfield") (n ∷ int 2 ∷ []) s4) (λ sv s5.
-        let r = go (for_ctx_r c ev) body s5 in elim r.0 [
-          | value w ↦ then_r (invoke_r (bytes "iterate") (iv ∷ sv ∷ []) r.1) (λ n2 s6. iter_r f go c later iv body n2 s6)
-          | continued ↦ then_r (invoke_r (bytes "iterate") (iv ∷ sv ∷ []) r.1) (λ n2 s6. iter_r f go c later iv body n2 s6)
-          | broke ↦ (cond later broke (value nothing), r.1)
-          | other ↦ (other, r.1)
-        ])))
+        bind_view loop_view (go (for_ctx_r c ev) body s5) (λ nx. loop_next nx
+          (λ s6. then_r (invoke_r (bytes "iterate") (iv ∷ sv ∷ []) s6) (λ n2 s7. iter_r f go c later iv body n2 s7))
+          (λ s6. (cond later broke (value nothing), s6))))))
     (λ s3. (value nothing, s3)) s2))
 
 -- `for`: the iterable, `iterate` of it, then the iterations.
