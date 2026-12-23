@@ -761,12 +761,24 @@ pub flow-out : (o : Outcome) → OutRel o (rv.flow_of o)
 flow-out (ok v) = refl
 flow-out (thrown x) = refl
 
--- A builtin called by its name: what it returns and prints, alike.
+-- A builtin called by its name: what it returns and prints, alike; a process operation (#740) on the
+-- definitions, which match.
+pub named-flow : (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
+    → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call n vs s1).0) × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1
+named-flow n vs ws s1 rs1 eq m =
+  elim (b.proc_op (b.op_of n)) as (λ q. b.proc_op (b.op_of n) ≡ q
+      → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call n vs s1).0) × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1) [
+    | true ↦ λ pq. (grind (pq, eq, m.2), (grind (pq, m.0), grind (pq, m.1), grind (pq, eq, m.2)))
+    | false ↦ λ pq.
+        let pa = printed-agrees (b.printed n ws) (rv.RState.process rs1) in
+        (grind (pq, eq), (grind (pq, m.0), grind (pq, m.1, pa, eq, m.0), grind (pq, m.2)))
+  ] refl
+
 pub named-out : (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
     → OutRel (e.named_call n vs s1).0 (rv.invoke_r n ws rs1).0 × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1
 named-out n vs ws s1 rs1 eq m =
-  let pa = printed-agrees (b.printed n ws) (rv.RState.process rs1) in
-  (grind (eq, flow-out (b.call_full n ws)), (grind (m.0), grind (m.1, pa, eq, m.0), grind (m.2)))
+  let nf = named-flow n vs ws s1 rs1 eq m in
+  (subst (λ z. OutRel (e.named_call n vs s1).0 z) (sym nf.0) (flow-out (e.named_call n vs s1).0), nf.1)
 
 -- A value called on the gathered values: what it returns and prints, alike. A builtin's function, or a
 -- type that converts, is that builtin by its name (#667).
@@ -825,13 +837,6 @@ pub linksE-stopped : (ev : Expr → State → Outcome × State) (o : Outcome) (x
 linksE-stopped ev o [] s = refl
 linksE-stopped ev o (x ∷ xs) s = linksE-stopped ev o xs s
 
--- A builtin's printing keeps the states matched.
-pub print-matches : (f : List ℕ) (vs : List Value) (s : State) (rs : rv.RState) → Matches s rs
-    → Matches (e.emit s (b.printed f vs)) (rv.with_process (printed (b.printed f vs) (rv.RState.process rs)) rs)
-print-matches f vs s rs m =
-  let pa = printed-agrees (b.printed f vs) (rv.RState.process rs) in
-  (grind (m.0), grind (m.1, pa), grind (m.2))
-
 -- A chain's later arguments and their translations: the same operator, and corresponding operands.
 abbrev pub ChainPairs : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List Res → Type 0
 ChainPairs ev go [] [] = Unit {0}
@@ -843,19 +848,19 @@ ChainPairs ev go P Q = ⊥
 pub test-then : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (P : List Expr) (Q : List Res) (op op2 : List ℕ) → op ≡ op2
     → ((w2 t2 : Value) → StepRel (λ s0. finL (linksE ev (e.left w2 t2) P s0)) (λ rs0. rv.links_r go c w2 t2 Q rs0))
-    → (w w2 : Value) → StepRel (λ s2. finL (linksE ev (e.compared w2 (b.call_full op (w ∷ w2 ∷ []))) P (e.emit s2 (b.printed op (w ∷ w2 ∷ [])))))
+    → (w w2 : Value) → StepRel (λ s2. finL (linksE ev (e.compared w2 (e.named_call op (w ∷ w2 ∷ []) s2).0) P (e.named_call op (w ∷ w2 ∷ []) s2).1))
         (λ rs2. rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3))
 test-then ev go c P Q op op2 eq ih w w2 = λ s2 rs2 m2.
-  let pm = print-matches op (w ∷ w2 ∷ []) s2 rs2 m2 in
-  elim (b.call_full op (w ∷ w2 ∷ [])) as (λ o. b.call_full op (w ∷ w2 ∷ []) ≡ o
-      → OutRel (finL (linksE ev (e.compared w2 (b.call_full op (w ∷ w2 ∷ []))) P (e.emit s2 (b.printed op (w ∷ w2 ∷ []))))).0
+  let nf = named-flow op (w ∷ w2 ∷ []) (w ∷ w2 ∷ []) s2 rs2 refl m2 in
+  elim (e.named_call op (w ∷ w2 ∷ []) s2).0 as (λ o. (e.named_call op (w ∷ w2 ∷ []) s2).0 ≡ o
+      → OutRel (finL (linksE ev (e.compared w2 (e.named_call op (w ∷ w2 ∷ []) s2).0) P (e.named_call op (w ∷ w2 ∷ []) s2).1)).0
           (rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)).0
-        × Matches (finL (linksE ev (e.compared w2 (b.call_full op (w ∷ w2 ∷ []))) P (e.emit s2 (b.printed op (w ∷ w2 ∷ []))))).1
+        × Matches (finL (linksE ev (e.compared w2 (e.named_call op (w ∷ w2 ∷ []) s2).0) P (e.named_call op (w ∷ w2 ∷ []) s2).1)).1
           (rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)).1) [
     | ok t2 ↦ λ ec.
-        let r = ih w2 t2 (e.emit s2 (b.printed op (w ∷ w2 ∷ []))) (rv.with_process (printed (b.printed op (w ∷ w2 ∷ [])) (rv.RState.process rs2)) rs2) pm in
-        grind (r, ec, eq)
-    | thrown x ↦ λ ec. grind (ec, eq, pm, linksE-stopped ev (thrown x) P (e.emit s2 (b.printed op (w ∷ w2 ∷ []))))
+        let r = ih w2 t2 (e.named_call op (w ∷ w2 ∷ []) s2).1 (rv.invoke_r op (w ∷ w2 ∷ []) rs2).1 nf.1 in
+        grind (r, ec, eq, nf.0)
+    | thrown x ↦ λ ec. grind (ec, eq, nf.0, nf.1, linksE-stopped ev (thrown x) P (e.named_call op (w ∷ w2 ∷ []) s2).1)
   ] refl
 
 -- A chain's later links, from its last right operand `w` and comparison `t`, against `links_r`:
@@ -873,7 +878,7 @@ links-corr ev go c (a.sym op osp ∷ z ∷ P) (global op2 ∷ rz ∷ Q) cp w t =
           (rv.links_r go c w t (global op2 ∷ rz ∷ Q) rs).1) [
     | bool true ↦ λ et.
         let b = bind-corr (ev z) (go c rz)
-          (λ w2 s2. finL (linksE ev (e.compared w2 (b.call_full op (w ∷ w2 ∷ []))) P (e.emit s2 (b.printed op (w ∷ w2 ∷ [])))))
+          (λ w2 s2. finL (linksE ev (e.compared w2 (e.named_call op (w ∷ w2 ∷ []) s2).0) P (e.named_call op (w ∷ w2 ∷ []) s2).1))
           (λ w2 s2. rv.then_r (rv.op_r (global op2) w w2 s2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)) cp.1
           (λ w2 s2 rs2 m2. test-then ev go c P Q op op2 cp.0 ih w w2 s2 rs2 m2) s rs m in
         grind (b, et, linksE-stopped)
@@ -911,15 +916,15 @@ chain-apply ev hd x o y (z ∷ ys) s =
 pub chain-first : (ev : Expr → State → Outcome × State) (h : Head) (sp osp : a.Span) (x y : Expr) (op : List ℕ) (P : List Expr) (s : State)
     → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
       ≡ then_e (ev x s) (λ v s1. then_e (ev y s1) (λ w s2.
-          finL (linksE ev (e.compared w (b.call_full op (v ∷ w ∷ []))) P (e.emit s2 (b.printed op (v ∷ w ∷ []))))))
+          finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))
 chain-first ev h sp osp x y op P s =
   elim (ev x s).0 as (λ o1. (ev x s).0 ≡ o1 → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
       ≡ then_e (o1, (ev x s).1) (λ v s1. then_e (ev y s1) (λ w s2.
-          finL (linksE ev (e.compared w (b.call_full op (v ∷ w ∷ []))) P (e.emit s2 (b.printed op (v ∷ w ∷ []))))))) [
+          finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))) [
     | ok v ↦ λ e1. elim (ev y (ev x s).1).0 as (λ o2. (ev y (ev x s).1).0 ≡ o2
           → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
             ≡ then_e (ok v, (ev x s).1) (λ v0 s1. then_e (ev y s1) (λ w s2.
-                finL (linksE ev (e.compared w (b.call_full op (v0 ∷ w ∷ []))) P (e.emit s2 (b.printed op (v0 ∷ w ∷ []))))))) [
+                finL (linksE ev (e.compared w (e.named_call op (v0 ∷ w ∷ []) s2).0) P (e.named_call op (v0 ∷ w ∷ []) s2).1)))) [
         | ok w ↦ λ e2. grind (e1, e2)
         | thrown z ↦ λ e2. grind (e1, e2, linksE-stopped ev (thrown z) P (ev y (ev x s).1).1)
       ] refl
@@ -936,10 +941,10 @@ pub chain-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Re
 chain-corr ev go c h sp osp x y op op2 rx ry P Q sx sy eq cp = λ s rs m.
   let lc = links-corr ev go c P Q cp in
   let b = bind-corr (ev x) (go c rx)
-    (λ v s1. then_e (ev y s1) (λ w s2. finL (linksE ev (e.compared w (b.call_full op (v ∷ w ∷ []))) P (e.emit s2 (b.printed op (v ∷ w ∷ []))))))
+    (λ v s1. then_e (ev y s1) (λ w s2. finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))
     (λ v s1. rv.then_r (go c ry s1) (λ w s2. rv.then_r (rv.op_r (global op2) v w s2) (λ t s3. rv.links_r go c w t Q s3))) sx
     (λ v. bind-corr (ev y) (go c ry)
-      (λ w s2. finL (linksE ev (e.compared w (b.call_full op (v ∷ w ∷ []))) P (e.emit s2 (b.printed op (v ∷ w ∷ [])))))
+      (λ w s2. finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1))
       (λ w s2. rv.then_r (rv.op_r (global op2) v w s2) (λ t s3. rv.links_r go c w t Q s3)) sy
       (λ w. test-then ev go c P Q op op2 eq lc v w)) s rs m in
   grind (b, chain-first ev h sp osp x y op P s)
