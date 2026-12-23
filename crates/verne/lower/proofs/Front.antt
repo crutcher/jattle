@@ -69,10 +69,12 @@ abbrev pub globals_of : List Binding → List Global
 globals_of [] = []
 globals_of (g ∷ gs) = record { name = Binding.name g; kind = assigned (Binding.value g) } ∷ globals_of gs
 
--- `eval`'s state and `reval`'s agree: the same globals, each assigned, and the same trace (#367, option B).
+-- `eval`'s state and `reval`'s agree: the same globals, each assigned, the same trace (#367, option B),
+-- and the same definitions (#740).
 abbrev pub Matches : State → rv.RState → Type 0
 Matches s rs = (Process.globals (rv.RState.process rs) ≡ globals_of (State.globals s))
   × (Process.trace (rv.RState.process rs) ≡ State.trace s)
+  × (Process.defs (rv.RState.process rs) ≡ State.defs s)
 
 -- ---- Reading and writing globals
 
@@ -111,7 +113,7 @@ pub store-agrees : (n : List ℕ) (v : Value) (s : State) (rs : rv.RState) → M
     → ((rv.store_global n v rs).0 ≡ rv.value v) × Matches (set_global n v s) (rv.store_global n v rs).1
 store-agrees n v s rs m =
   let a = assignable-globals_of n (State.globals s) in
-  (grind (m.0, a), (grind (m.0, a, assign-globals_of n v (State.globals s)), grind (m.0, m.1, a)))
+  (grind (m.0, a), (grind (m.0, a, assign-globals_of n v (State.globals s)), grind (m.0, m.1, a), grind (m.2)))
 
 -- ---- Output
 
@@ -764,7 +766,7 @@ pub named-out : (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RStat
     → OutRel (e.named_call n vs s1).0 (rv.invoke_r n ws rs1).0 × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1
 named-out n vs ws s1 rs1 eq m =
   let pa = printed-agrees (b.printed n ws) (rv.RState.process rs1) in
-  (grind (eq, flow-out (b.call_full n ws)), (grind (m.0), grind (m.1, pa, eq, m.0)))
+  (grind (eq, flow-out (b.call_full n ws)), (grind (m.0), grind (m.1, pa, eq, m.0), grind (m.2)))
 
 -- A value called on the gathered values: what it returns and prints, alike. A builtin's function, or a
 -- type that converts, is that builtin by its name (#667).
@@ -828,7 +830,7 @@ pub print-matches : (f : List ℕ) (vs : List Value) (s : State) (rs : rv.RState
     → Matches (e.emit s (b.printed f vs)) (rv.with_process (printed (b.printed f vs) (rv.RState.process rs)) rs)
 print-matches f vs s rs m =
   let pa = printed-agrees (b.printed f vs) (rv.RState.process rs) in
-  (grind (m.0), grind (m.1, pa))
+  (grind (m.0), grind (m.1, pa), grind (m.2))
 
 -- A chain's later arguments and their translations: the same operator, and corresponding operands.
 abbrev pub ChainPairs : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List Res → Type 0
@@ -1907,6 +1909,7 @@ lower_stmt-m4 known k e0 fl =
 -- A `State` against a process: its globals and trace.
 abbrev pub MatchesGT : State → Process → Type 0
 MatchesGT s q = (Process.globals q ≡ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
+  × (Process.defs q ≡ State.defs s)
 
 -- The same, in a run of statements: the program has defined nothing (no bodies), as M4's statements
 -- define nothing.
@@ -1992,7 +1995,7 @@ OneRuns x p (thrown y) s1 = (y ≡ stack_overflow)
 
 -- Matched states, after an uncaught exception, recorded by both.
 pub matches-uncaught : (s : State) (q : Process) (y : _) → MatchesP s q → MatchesP (e.raised y s) (emit (uncaught y) q)
-matches-uncaught s q y m = ((m.0.0, ap (λ t. t ++ (uncaught y ∷ [])) m.0.1), m.1)
+matches-uncaught s q y m = ((m.0.0, ap (λ t. t ++ (uncaught y ∷ [])) m.0.1, m.0.2), m.1)
 
 pub one-of : (x : Expr) (p : Process) (ci : CodeInfo) (o : Outcome) (s1 : State)
     → ((F : ℕ) → run_one F x p ≡ ended_of (run_code F ci none (emit_all [] p)))
@@ -2011,7 +2014,7 @@ stmt-runs x p s ok0 m =
   let ls = lower_stmt-m4 (names (Process.globals p)) K x fl in
   let nd : has_def (desugar x) ≡ false = flat-no-def (desugar x) fl in
   let ci = renumber (lw.lower [] (r_block [] (glob (desugar x)))) in
-  let m2 : Matches s (state0 [] (emit_all [] p)) = (m.0.0, grind (m.0.1, append-nil)) in
+  let m2 : Matches s (state0 [] (emit_all [] p)) = (m.0.0, grind (m.0.1, append-nil), grind (m.0.2)) in
   let ra = m4-lowers ok0.0 x s (emit_all [] p) ok0.1 ok0.2 m2 ok0.3 ok0.4 ok0.5 in
   let bs : next_bodies (Process.bodies p) (has_def (desugar x)) (stmt_bodies (names (Process.globals p)) K x) ≡ none =
     ap (λ b. next_bodies b (has_def (desugar x)) (stmt_bodies (names (Process.globals p)) K x)) m.1
@@ -2187,7 +2190,7 @@ flat-eval (suc f) le v (x ∷ L) s en h =
 
 -- `eval`'s start: no globals, nothing printed.
 abbrev pub s0 : State
-s0 = record { globals = []; trace = [] }
+s0 = record { globals = []; trace = []; defs = pr.start_defs }
 
 -- #336: an M4 program, as `julia FILE` runs it, lowered: `run_program`, with enough fuel for each
 -- statement, ends with the outcome of the tree evaluator's run of the file (`e.run`), in a process
@@ -2203,7 +2206,7 @@ program-lowers (suc f) sp args le en es h =
   let top = a.apply (a.head Toplevel sp) args in
   let ee : e.eval (suc f) top s0 ≡ seqL (e.eval f) nothing args s0 = top-eval f (a.head Toplevel sp) args s0 refl in
   let fe : seqL (e.eval f) nothing args s0 ≡ evalS nothing (flat args) s0 = flat-eval f (grind (le)) nothing args s0 en (grind (h, ee)) in
-  let pr0 = prog-runs (flat args) nothing pr.start s0 es ((refl, refl), refl) in
+  let pr0 = prog-runs (flat args) nothing pr.start s0 es ((refl, refl, refl), refl) in
   let sa : flat (a.spine top).1 ≡ flat args = ap (λ q. flat q.1) (spine-of-apply (a.head Toplevel sp) args refl) in
   subst (λ l. ProgRuns l nothing pr.start (e.eval (suc f) top s0).0 (e.eval (suc f) top s0).1) (sym sa)
     (subst (λ z. ProgRuns (flat args) nothing pr.start z.0 z.1) (sym (ee ∙ fe)) pr0)
