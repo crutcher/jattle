@@ -707,7 +707,7 @@ def gen_type_run_program(c):
     `S <: T` and `R <: S <: T` printed, over values (integers, floats, `Bool`s, `nothing`, tuples, the
     structs' instances, built with an integer or a float the converting constructor converts, functions, symbols) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
     (`Union{…}`, `Tuple{…}`, `Type{Int}`, nested), and the defined
-    ones). A struct's field by its name (`S0(3).x`), and its type (`fieldtype(S0, 1)`, `fieldtype(S0, :x)`).
+    ones). A type's own type (`typeof(Int)`, its kind). A struct's field by its name (`S0(3).x`), and its type (`fieldtype(S0, 1)`, `fieldtype(S0, :x)`).
     `convert(T, v)` among Int64, Float64 and Bool, and to abstract types `v` is already in (an inexact one
     is an `InexactError`). Now and then it ends with a `TypeError` (`isa` or `<:` given a value that isn't
     a type) or a `FieldError`."""
@@ -737,7 +737,7 @@ def gen_type_run_program(c):
     for _ in range(1 + c.draw(5)):
         k = c.draw(6)
         if k == 0:
-            stmts.append(b"println(typeof(" + val() + b"))")
+            stmts.append(b"println(typeof(" + (val() if c.draw(2) else ty()) + b"))")
         elif k == 1:
             stmts.append(b"println(isa(" + val() + b", " + ty() + b"))")
         elif k == 2:
