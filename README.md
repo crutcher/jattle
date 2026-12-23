@@ -116,6 +116,10 @@ record in [adr/0001-fix-proven-julia-bugs](adr/0001-fix-proven-julia-bugs) says 
     an `AssertionError`, not a `ParseError`.
 - **Parsing numbers:** [#189](https://github.com/crutcher/verne/issues/189): `parse(BigInt, …)`
   accepts a second sign and spaces that `parse(Int, …)` rejects.
+- **Error messages:** [#773](https://github.com/crutcher/verne/issues/773): after a struct is
+  redefined, a `MethodError` lists the old type as `@world(Point, 44544:44548)`. Those are internal
+  world-age numbers, which vary with the Julia build, and the hint that explains them appears only
+  sometimes.
 
 Reporting them upstream is [#245](https://github.com/crutcher/verne/issues/245).
 
