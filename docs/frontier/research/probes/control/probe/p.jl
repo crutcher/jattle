@@ -1,0 +1,5 @@
+t = @task println(stdout, "TASK")
+schedule(t)
+println(stdout, "a", "b")
+println(stdout, "c")
+wait(t)
