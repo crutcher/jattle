@@ -4,11 +4,11 @@
 -- lowering's refinement theorem and Front each split on it once, not once per path.
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, ◌&&◌
+from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list
 use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, length
@@ -167,12 +167,57 @@ call_process n vs ds h =
     (cond (eqb (b.op_of n) 46) ((on3h setprop vs ds h).0, (ds, (on3h setprop vs ds h).1))
       ((call_defs n vs ds).0, ((call_defs n vs ds).1, h)))
 
+-- ---- Printing mutable instances (#740, mutable structs layer 2c)
+
+-- Whether `c` is among the cells `cs`.
+abbrev pub member : ℕ → List ℕ → Bool
+member c [] = false
+member c (k ∷ ks) = eqb c k || member c ks
+
+-- A value with each mutable instance in it replaced by an immutable one of the same declaration, name
+-- and fields, read from its cell: Julia prints the two alike (`M(1)`), so `print_value` prints it. A
+-- cell met again inside itself (Julia's `#= circular reference @-1 =#`) isn't supported, nor is running
+-- out of the fuel `f`, which every call spends.
+abbrev mutual
+  pub materialize : ℕ → List Cell → List ℕ → Value → Option Value
+  materialize zero h vis v = none
+  materialize (suc f) h vis (ref d c n) = cond (member c vis) none (elim (get_elem? h c) [
+      | some cl ↦ elim (materialize_all f h (c ∷ vis) (Cell.fields cl)) [
+          | some ws ↦ some (instance d n (tuple (of_list ws)))
+          | none ↦ none
+        ]
+      | none ↦ none
+    ])
+  materialize (suc f) h vis (tuple xs) = elim (materialize_all f h vis (to_list xs)) [ | some ws ↦ some (tuple (of_list ws)) | none ↦ none ]
+  materialize (suc f) h vis (instance d n t) = elim (materialize f h vis t) [ | some u ↦ some (instance d n u) | none ↦ none ]
+  materialize (suc f) h vis v = some v
+  pub materialize_all : ℕ → List Cell → List ℕ → List Value → Option (List Value)
+  materialize_all f h vis [] = some []
+  materialize_all zero h vis (v ∷ vs) = none
+  materialize_all (suc f) h vis (v ∷ vs) = elim (materialize f h vis v) [
+      | some w ↦ elim (materialize_all f h vis vs) [ | some ws ↦ some (w ∷ ws) | none ↦ none ]
+      | none ↦ none
+    ]
+
+-- Enough fuel for any heap and values that fit in memory.
+unfoldable pub print_fuel : ℕ
+print_fuel = 1152921504606846976
+
+-- A builtin's arguments as it runs them: `print`'s and `println`'s, when one holds a mutable instance,
+-- materialized from the heap (none: not supported); any other's as they are (`===` sees cells).
+abbrev pub heap_args : List Cell → List ℕ → List Value → Option (List Value)
+heap_args h n vs = cond ((eqb (b.op_of n) 25 || eqb (b.op_of n) 26) && b.refs_in vs) (materialize_all print_fuel h [] vs) (some vs)
+
 -- The builtin named `n` on `vs`, in process `p`: a process operation on its definitions and heap; any
--- other on its values alone (`b.call_full`), with what it prints written.
+-- other on its values alone (`b.call_full`, `print`'s arguments read from the heap), with what it
+-- prints written.
 abbrev pub run_builtin : List ℕ → List Value → Process → Outcome × Process
 run_builtin n vs p = cond (b.proc_op (b.op_of n))
   ((call_process n vs (Process.defs p) (Process.heap p)).0, set_dh (call_process n vs (Process.defs p) (Process.heap p)).1 p)
-  (b.call_full n vs, printed (b.printed n vs) p)
+  (elim (heap_args (Process.heap p) n vs) [
+    | some ws ↦ (b.call_full n ws, printed (b.printed n ws) p)
+    | none ↦ (thrown unsupported, p)
+  ])
 
 -- ---- `Core.apply_type` (#655, #739), on the definitions: `eval_ir`'s `apply_type_m`, and a curly
 -- value's (#740, layer 4)
