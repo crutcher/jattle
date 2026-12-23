@@ -43,7 +43,7 @@ statement does.
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
 | `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
-| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
+| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation; `elim-some` and `elim-none`, an `elim` of an `Option` whose case is known. |
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`St S E A` is `S → Step E A × S`, Haskell's `ExceptT E (State S) A`: a stop keeps the state, as an imperative language keeps what ran before a throw; the file's header says why, and why the parameters come in this order): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). Loops over an `each`: `each_rest` with `-start`, `-step` (a stop ends the whole) and `-end`. |
@@ -131,6 +131,10 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - `dec b : (b ≡ true) ⊎ (b ≡ false)` and `dec_opt o : ((x : A) × (o ≡ some x)) ⊎ (o ≡ none)`, for
   `elim (dec …) [ | inl yes ↦ … | inr no ↦ … ]` with the case's equation in hand (#628). The `types`,
   `ir` and `syntax` crates had written them again, `dec_opt` once for each type it split.
+- `elim-some at : elim o [ | some y ↦ s y | none ↦ d ] ≡ s x`, for `at : o ≡ some x`, and `elim-none at`
+  (`≡ d`, for `at : o ≡ none`): one step of a function that looks something up and branches, such as
+  `types`' `atoms (suc f) L store h` at a handle that holds `n` (#712). `s` and `d` are read off the
+  goal, so there is no need to write the branches, or a step lemma for each function.
 
 ### `State`
 - **What it is:** a spec that threads a state by hand (`let r = f s in … r.1`), with a type of its own
