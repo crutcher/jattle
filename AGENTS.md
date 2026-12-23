@@ -24,7 +24,7 @@ Check that `rattle/build/rattle` exists in the Rattle checkout. Building it take
 
 The `verne` skill (`.claude/skills/verne/SKILL.md`) supplements those two for this repository:
 where the shared libraries and tools are, the loop and the patterns that work here, and corrections
-to the general skills. Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
+to the general skills. For proofs, [strategies/](strategies/README.md) says which move to make given what a trial says. Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
 cycle here, grouped by where they bite. Add one when it costs you a cycle.
 
 ## Before writing a utility

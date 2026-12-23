@@ -79,6 +79,10 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 
 ## Proof patterns that work here
 
+Which move to make next, given what a trial says, is in [strategies/](../../../strategies/README.md):
+an index by signal, one page per strategy. Below are the idioms those moves use.
+
+
 - **Answer by branch:** `elim known.if-x.branch [ | inl way ↦ .. | inr way ↦ .. ]`, with each arm's
   facts as `way.STEP.FIELD`.
 - **Typed steps:** `let s : a ≡ b = grind (facts) in ..`. When `grind` can't see through a power or
