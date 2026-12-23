@@ -27,6 +27,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | `validate` | `validate_tokens` (#92): each leaf's check (`leaf_check`: float ranges by `float_check` on exact values, escapes, error tokens' messages), the walk (`check`) and the stable sort of the diagnostics (`sort_by_first`). |
 | `messages` | `token_error`: the message of each error token kind, with Julia's `repr` of the character (`repr_char`) or invalid bytes (`repr_invalid`) it names. For `validate_tokens` (#92). |
 | `shape` | `well_formed`: whether nodes in postorder are one tree over the source (`specs/Tree.antt`). Proved equal to the spec; the difftest runs it on every parse (#21). |
+| `align` | `aligned`: whether a parse's leaves follow its tokens (`specs/Align.antt`): each token a run of leaves whose spans add up to its length, one of them of its kind (`steal` moves bytes into a leaf of another kind), or two tokens glued into one leaf (a signed number). Proved equal to the spec; the difftest runs it on every parse (#634). |
 | `escapes` | `unescape`: the escapes of character and string literals (`unescape_range`), as the bytes they stand for and a diagnostic for each bad one. For `validate_tokens` (#92) and literal values (#70). |
 
 ## Specs
@@ -35,6 +36,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 |---|---|
 | [`Classes.antt`](specs/Classes.antt) | The kind classes, `prec`, `kind_text`, and `utf8` (a code point's bytes). **Generated.** |
 | [`Tree.antt`](specs/Tree.antt) | `well_formed`: a list of nodes in postorder that is exactly one tree, whose leaves cover its span. |
+| [`Align.antt`](specs/Align.antt) | `aligned`: the leaves, read in order, follow the tokens: every token boundary is a leaf boundary but a glued pair's, and each token's run has a leaf of its kind. |
 | [`Stream.antt`](specs/Stream.antt) | `ParseStream` as a value, and its functions (`peek`, `bump`, `emit`, ...). Bytes count from 0, where JuliaSyntax counts from 1. |
 | [`Parse.antt`](specs/Parse.antt) | The parser: a recursive function is named by a `Which`, and `run` dispatches on it with fuel. `parse_all` is the whole source. |
 | [`Model.antt`](specs/Model.antt) | Which spec `Stream` a Rattle `State` is (`model`), `total` (the tokens' bytes), and `runs`, `run` at a depth. |
@@ -65,7 +67,7 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `bump_rest` adds nothing. A parse that ran out of depth or steps ends in error leaves after its
   trees (#108).
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
-`validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`).
+`validate` (`Validate.antt`), `escapes` (`Escapes.antt`), `messages` (`Messages.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`); `align`'s answers are all the tactic's.
 
 ## How it is checked
 
@@ -102,7 +104,8 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.py` bear on it. Of
   `parse_validated` (lex, parse, validate) is proved equal to the spec's whole pipeline: `fits`
   carries `leaf_span s.out ≤ s.byte` through every stream function, so a parse's leaves fit in its
-  source (#277). No mutation run is recorded.
+  source (#277). Nor that the leaves follow the tokens (#634): the difftest's `aligned` checks it on
+  every parse, and its regressions hold a glued number and dedented strings. No mutation run is recorded.
 
 ## Pitfalls
 
