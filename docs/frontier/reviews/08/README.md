@@ -1,0 +1,33 @@
+# RFC 08 review: experiment files
+
+Scripts and small outputs behind the review of `../../rfcs/08-fidelity-charter.md` (2026-12-23). All
+runs: Ryzen 9 5950X (Zen 3: AVX2 and FMA, no AVX-512), at `nice -n 19 taskset -c 16-31`. Julia builds:
+`~/.juliaup/bin/julia +1.14.0-rc1` (the reference), `~/.local/opt/julia-1.12.6`, and the nightly
+`~/.local/opt/julia-nightly-20261223` (1.15.0-DEV.1397, commit `14085d322fc`, the build the fidelity
+report used). Large outputs (the 164 MB libm sweeps, the 10^6 `pow` inputs) stay in the session
+scratchpad; each script regenerates them.
+
+| File | What it does | Output |
+|---|---|---|
+| `drift.sh` | Piece 3: the drift run over all 434 conformance programs whose expectations `regenerate.sh` writes (the research probe covered 106) | `out/drift/*.txt` |
+| `julia-versions.md` | Piece 3: the ledger, seeded from those runs | — |
+| `reductions.jl`, `run_reductions.sh`, `analyse_reductions.py` | Piece 1: `sum`, `prod`, `mapreduce`, `maximum` and a user `@simd` loop on 48 vectors, under eight command lines, against a sequential model of Julia's pairwise algorithm | `out/reductions_summary.txt` |
+| `run_probes.sh`, `probes/{floats,dicts,closures,io}.jl` | Piece 1: float, `Dict`, closure and stdout/stderr probes under ten command lines and versions | `out/probes/<label>/` |
+| `compare_sweeps.py` | Rechecks the fidelity report's sweep counts, comparing bit patterns as integers | `out/sweeps.txt` |
+| `probes/typehash.jl` | Piece 4: `hash` and `objectid` of symbols, types and structs, in `Main` and in two modules, across sessions | `out/typehash/` |
+| `pow_model.py`, `pow_julia.jl` | Piece 2: an exact model of `^(::Float64, ::Integer)` from the intrinsic set, difftested on 10^6 inputs | `out/pow_check.txt`, `out/pow_default_vs_x86-64.txt` |
+| `run_misc.sh`, `probes/{pow_literal,muladd_modes,nan_fma,pow_copies,pow_sites,pow_accuracy,rounding}.jl` | The smaller checks: `muladd` per command line, NaN payloads through `fma`, which `muladd` sites rc1 fuses, accuracy against MPFR | `out/misc.txt` |
+
+To rerun everything (about 15 minutes on a loaded machine, apart from the SSE2 run of `p4.jl`):
+
+```bash
+S=$(mktemp -d); R=docs/frontier/reviews/08
+$R/run_reductions.sh $S/red && python3 -I $R/analyse_reductions.py $S/red
+$R/run_probes.sh $S/probes
+OUT=$S/drift JOBS=6 $R/drift.sh rc1 nice -n 19 taskset -c 16-31 ~/.juliaup/bin/julia +1.14.0-rc1
+python3 -I $R/pow_model.py gen 1000000 793 > $S/in.txt
+~/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no $R/pow_julia.jl $S/in.txt > $S/out.txt
+python3 -I $R/pow_model.py check $S/out.txt --sites LE --jobs 8    # 0 mismatches
+python3 -I $R/pow_model.py check $S/out.txt --sites LEF --jobs 8   # the RFC's muladd = fma: 128,078
+$R/run_misc.sh $S/misc
+```

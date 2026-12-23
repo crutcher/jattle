@@ -1,0 +1,11 @@
+# Names that depend on counters.
+f = x -> x; println(f)
+g = (x, y) -> x + y; println(g)
+h(a) = b -> a + b; println(h(1)); println(typeof(h(1)))
+println(typeof(x -> 2x))
+println(nameof(typeof(f)))
+println(gensym(), " ", gensym(:x))
+println(Symbol("#", 1))
+k = let c = 0; () -> (c += 1); end; println(k)
+println(map(x -> x + 1, [1, 2]))
+println(Meta.@lower x -> x)
