@@ -131,6 +131,7 @@ const OPS = Dict(
     "fmul" => (a, b) -> bits(f64(a) * f64(b)),
     "fdiv" => (a, b) -> bits(f64(a) / f64(b)),
     "fneg" => (a, b) -> bits(-f64(a)),
+    "fpow" => (a, b) -> bits(f64(a)^i64(b)),
     "iadd" => (a, b) -> word(i64(a) + i64(b)),
     "isub" => (a, b) -> word(i64(a) - i64(b)),
     "imul" => (a, b) -> word(i64(a) * i64(b)),

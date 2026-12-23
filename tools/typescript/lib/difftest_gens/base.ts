@@ -8,11 +8,13 @@ import {
   at,
   type Choices,
   edgyWord,
+  F64_EDGES,
   f64Bits,
   type Generator,
   genF64Any,
   genF64Bits,
   genInt,
+  type OperandsGenerator,
   pyMod,
   W,
 } from "./common.ts";
@@ -145,6 +147,30 @@ export function genF64Fma(c: Choices): bigint {
   return (c.draw(1) << 63n) | (field << 52n) | digits;
 }
 
+/**
+ * The operands of `x^n` (#793): a Float64's bits and an Int64 word, for `n` from -2^12 to 3 * 2^13,
+ * where Julia powers by squaring. `x` is drawn after `n`, so that most results are finite and normal:
+ * e^(u/|n|) for `u` over binary64's range, or from ±[0.5, 2), any bits, or an edge value.
+ */
+export function genPowOperands(c: Choices): bigint[] {
+  let n: bigint;
+  if (c.draw(9) < 3n) n = c.draw(80) - 40n;
+  else if (c.draw(19) === 0n) n = at([24576n, 24575n, -4096n, -4095n, 1024n, -1024n, 8192n, -2048n], c.draw(7));
+  else n = c.draw(24576 + 4096) - 4096n;
+  const word = pyMod(n, W);
+  const k = c.draw(19);
+  const part = 1n << 53n;
+  let x: number;
+  if (k < 9n) {
+    const size = Math.max(1, Math.abs(Number(n)));
+    x = Math.exp(((Number(c.draw(part)) / Number(part)) * 1454 - 745) / size);
+  } else if (k < 14n) x = 0.5 + 1.5 * (Number(c.draw(part)) / Number(part));
+  else if (k < 19n) return [c.draw(W - 1n), word];
+  else return [at(F64_EDGES, c.draw(F64_EDGES.length - 1)), word];
+  if (c.draw(2) === 2n) x = -x;
+  return [f64Bits(x), word];
+}
+
 export const HASH_SEED = 0xbdd89aa982704029n;
 
 /** A seed for `hash(x, h)`: Julia's `HASH_SEED` (so `hash(x)`), 0, or any word. */
@@ -265,13 +291,14 @@ export function genDictOps(c: Choices): bigint {
 }
 
 /** base's own generators; `f64bits`, `intnear` and `f64print`, which eval's use too, are `common.ts`'s. */
-export const GENERATORS: Record<string, Generator> = {
+export const GENERATORS: Record<string, Generator | OperandsGenerator> = {
   f64round: genF64Round,
   dkind: genDictKind,
   dlen: genDictLen,
   dops: genDictOps,
   f64narrow: genF64Narrow,
   f64fma: genF64Fma,
+  powargs: genPowOperands,
   shiftcount: genShiftCount,
   fixkind: genFixKind,
   fixword: genFixWord,
@@ -327,6 +354,7 @@ export const CRATE: Crate = {
     fmul: ["f64bits", "f64bits"],
     fdiv: ["f64bits", "f64bits"],
     fneg: ["f64bits", "f64bits"],
+    fpow: ["powargs"],
     iadd: ["word", "word"],
     isub: ["word", "word"],
     imul: ["word", "word"],

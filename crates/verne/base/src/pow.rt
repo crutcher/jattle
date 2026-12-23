@@ -1,0 +1,130 @@
+//! Julia 1.14.0-rc1's `x^n` for a `Float64` and an `Int64` (`specs/Pow.antt`, #793): compensated power by
+//! squaring, a transcription of `base/special/pow.jl:58-70` and `:126-152` with each `muladd` fused or
+//! not as rc1 has it. `n` is its word.
+
+use crate::float64::{fadd, fdiv, feq, ffma, fmul, fneg, is_finite};
+
+ghost { use Rattle.base.specs.Pow as p };
+
+#[cfg(test)]
+mod tests;
+
+fn fzero() -> f64
+    ensures { result ≡ p.fzero }
+{
+    f64::from_bits(0)
+}
+
+fn fone() -> f64
+    ensures { result ≡ p.fone }
+{
+    f64::from_bits(0x3ff0000000000000)
+}
+
+fn ftwo() -> f64
+    ensures { result ≡ p.ftwo }
+{
+    f64::from_bits(0x4000000000000000)
+}
+
+fn fminus_one() -> f64
+    ensures { result ≡ p.fminus_one }
+{
+    f64::from_bits(0xbff0000000000000)
+}
+
+/// `pow_body`'s loop (`pow.jl:138-148`), from the state `(x, xnlo, y, ynlo)` and `n`.
+fn pow_loop(x0: f64, xnlo0: f64, y0: f64, ynlo0: f64, n0: u64) -> (f64, f64, f64, f64)
+    ensures { result ≡ p.loop n0 x0 xnlo0 y0 ynlo0 n0 }
+{
+    let mut x = x0;
+    let mut xnlo = xnlo0;
+    let mut y = y0;
+    let mut ynlo = ynlo0;
+    let mut n = n0;
+    while n > 1 {
+        if n % 2 == 1 {
+            let err = ffma(y, xnlo, fmul(x, ynlo));
+            let hi = fmul(x, y);
+            let lo = ffma(x, y, fneg(hi));
+            y = hi;
+            ynlo = fadd(lo, err);
+        }
+        let err = fmul(fmul(x, ftwo()), xnlo);
+        let hi = fmul(x, x);
+        let lo = ffma(x, x, fneg(hi));
+        x = hi;
+        xnlo = fadd(lo, err);
+        n = n / 2;
+    }
+    (x, xnlo, y, ynlo)
+}
+
+/// The final `muladd(x, y, err)` (`pow.jl:151`), unfused as in rc1, which Verne copies (ADR 0008,
+/// decision 4; #917). `ffma(x, y, err)` here and in `specs/Pow.antt` would fuse it.
+fn last_muladd(x: f64, y: f64, err: f64) -> f64
+    ensures { result ≡ p.last_muladd x y err }
+{
+    fadd(fmul(x, y), err)
+}
+
+/// After the loop (`pow.jl:149-151`).
+fn finish(s: (f64, f64, f64, f64)) -> f64
+    ensures { result ≡ p.finish s }
+{
+    let (x, xnlo, y, ynlo) = s;
+    let err = ffma(y, xnlo, fmul(x, ynlo));
+    if is_finite(x) & is_finite(err) & !feq(err, fzero()) {
+        return last_muladd(x, y, err);
+    }
+    fmul(x, y)
+}
+
+/// `pow_body(x, n)` (`pow.jl:126-152`), `n` as its word.
+fn pow_body(x: f64, w: u64) -> f64
+    ensures { result ≡ p.pow_body x w }
+{
+    if w == 3 {
+        return fmul(fmul(x, x), x);
+    }
+    if w >= 9223372036854775808 {
+        let m = (18446744073709551615 - w) + 1;
+        let rx = fdiv(fone(), x);
+        if m == 2 {
+            return fmul(rx, rx);
+        }
+        let xnlo = if is_finite(x) { fmul(fneg(ffma(x, rx, fminus_one())), rx) } else { fzero() };
+        return finish(pow_loop(rx, xnlo, fone(), fzero(), m));
+    }
+    finish(pow_loop(x, fzero(), fone(), fzero(), w))
+}
+
+/// Whether `n`, as its word, is in `-2^12 <= n <= 3 * 2^13`, where Julia powers by squaring.
+fn covered(w: u64) -> bool
+    ensures { result ≡ p.covered w }
+{
+    if w >= 9223372036854775808 {
+        return (18446744073709551615 - w) + 1 <= 4096;
+    }
+    w <= 24576
+}
+
+/// `x^n` (`pow.jl:58-70`) for an `Int64` `n` given as its word, to the last bit, a NaN's too. `None`
+/// means not covered: `n` outside `-2^12 <= n <= 3 * 2^13`, where Julia calls `pow_large_int`.
+pub fn fpow(x: f64, w: u64) -> Option<f64>
+    ensures { result ≡ p.fpow x w }
+{
+    if !covered(w) {
+        return None;
+    }
+    if w == 0 {
+        return Some(fone());
+    }
+    if w == 1 {
+        return Some(x);
+    }
+    if w == 2 {
+        return Some(fmul(x, x));
+    }
+    Some(pow_body(x, w))
+}
