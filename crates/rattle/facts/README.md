@@ -28,7 +28,7 @@ statement does.
 ## Modules
 
 **Haskell's names here.** `return`/`pure`: `ret` (State), `pure` (Zoo, `MonadCore`); `>>=`: `bind`
-(State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (Control,
+(State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (StateControl,
 `each-is-mapM`) and its generalization to an applicative is Zoo's `traverse`/`list_traverse` (one, by `traverse-is-list_traverse`);
 `mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`), over an applicative `traverse_` (Zoo); `>=>`: `kcomp` (Control),
 `Kleisli` (Zoo); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
@@ -52,7 +52,8 @@ statement does.
 | `Map` | Finite maps by their laws: `get`, `put`, `empty` and three laws; what follows, up to lookups (`Agree`); `Strict` maps, a lens per key (`at`, `keeps-other-key`); `fn-map` and `slot-map`; `Indexed`, the weaker class (an optional part per key) (#838). |
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
 | `Vector` | `Vect n A`, a sequence of fixed size indexed by `Fin n`: every index a lens; `Indexed`; to and from lists of length `n`, its index the list's native `set` (#838). |
-| `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws; `St S E` as a monad (`st-core`) with `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
+| `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws (#864). |
+| `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
 | `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
 | `Writer` | The Writer monad over a `Monoid`: `tell`, `listen`, `censor`, `tell-tell`; the shape of output that only grows (eval's trace, the parser's diagnostics) (#864). |
 
@@ -193,7 +194,7 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   (`DecEq`), as `Agree` (every lookup alike): two layouts may be the same map.
 - **Strict maps:** a canonical layout makes those equalities. Then each key is a lens (`at`), and
   `keeps-other-key` is the frame rule per key.
-- **`Indexed`, the weaker class:** a part at each key that may be absent (lens's `Ixed`): read or
+- **`Indexed`, the weaker class (in `Lens`, beside `Affine`):** a part at each key that may be absent (lens's `Ixed`): read or
   replace, never add or remove a key. Beyond `Affine`'s laws, a set at one key leaves every other.
   Every strict map is one (`map-indexed`), and so is every sequence (`seq-indexed`) and a list by
   position over native `get_elem?` and `set` (`list-indexed`): reval's locals (`local_ix`).
@@ -221,7 +222,7 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - **Laws:** `join-pure`, `join-fmap-pure`; Kleisli identity and associativity (`kcomp-*`); `when-true`,
   `when-false`; `mapM-sequence`; `mapM-snoc`; `mapM_-mapM` (and State's `each_-each`, from it); `foldM-append` (a fold over `xs ++ ys` is the two folds); and, against
   plain reference functions, `filterM-pure` (`filter_b`) and `zipWithM-pure` (`zip_with`).
-- **On `St`:** `st-core` makes `St S E` a `MonadCore` (an `abbrev`, so the combinators compute as `St`'s
+- **On `St` (module `StateControl`, so `Control` depends on Zoo alone):** `st-core` makes `St S E` a `MonadCore` (an `abbrev`, so the combinators compute as `St`'s
   binds), with `keeps-foldM`, `keeps-zipWithM` and `keeps-when`.
 
 ### `Vector`

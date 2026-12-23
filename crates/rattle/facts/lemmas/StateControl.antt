@@ -1,0 +1,55 @@
+-- facts' `St S E` as a `Control` monad (#864): `st-core`, the bridges from State's own `each`/`each_` to
+-- `mapM`/`mapM_`, and the invariant rules for `Control`'s combinators over `St`. Here, so that `Control`
+-- depends on Zoo alone and `State` on nothing of these.
+from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, cond, true, false
+from Rattle.facts.specs.Lemmas.Zoo use MonadCore
+from Rattle.facts.specs.Lemmas.State use St, ret, fmap, bind as st_bind, bind_step, Keeps, keeps-bind, keeps-ret,
+    right-id as st-right-id, assoc as st-assoc, each, each_
+from Rattle.facts.specs.Lemmas.Control use foldM, zipWithM, when, mapM, mapM_, mapM_-mapM
+
+-- `abbrev`, so the combinators over it compute as `St`'s own binds do.
+abbrev pub st-core : {S E : Type 0} → MonadCore (λ A. St S E A)
+st-core = record {
+  pure = λ a. ret a;
+  bind = λ m k. st_bind m k;
+  left-id = λ a k. refl;
+  right-id = λ m. fun_ext (λ s. st-right-id m s);
+  assoc = λ m k h. fun_ext (λ s. st-assoc m k h s);
+}
+
+-- Invariants through the combinators over `St`: with `R` reflexive and transitive, a fold, a zip and a
+-- `when` keep it when each step does (as `keeps-each` for `each`).
+pub keeps-foldM : {S E A B : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
+    → (f : B → A → St S E B) → ((z : B) (x : A) → Keeps R (f z x)) → (z : B) (xs : List A) → Keeps R (foldM st-core f z xs)
+keeps-foldM R rf tr f hf z [] s = rf s
+keeps-foldM R rf tr f hf z (x ∷ xs) s = keeps-bind R rf tr (f z x) (λ z1. foldM st-core f z1 xs) (hf z x) (λ z1. keeps-foldM R rf tr f hf z1 xs) s
+
+pub keeps-zipWithM : {S E A B C : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
+    → (f : A → B → St S E C) → ((x : A) (y : B) → Keeps R (f x y)) → (xs : List A) (ys : List B) → Keeps R (zipWithM st-core f xs ys)
+keeps-zipWithM R rf tr f hf [] ys s = rf s
+keeps-zipWithM R rf tr f hf (x ∷ xs) [] s = rf s
+keeps-zipWithM {E = E} R rf tr f hf (x ∷ xs) (y ∷ ys) s =
+  keeps-bind R rf tr (f x y) (λ r. st_bind (zipWithM st-core f xs ys) (λ rs. ret (r ∷ rs))) (hf x y)
+    (λ r. keeps-bind R rf tr (zipWithM st-core f xs ys) (λ rs. ret (r ∷ rs)) (keeps-zipWithM R rf tr f hf xs ys) (λ rs. keeps-ret {E = E} R rf (r ∷ rs))) s
+
+pub keeps-when : {S E : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → (b : Bool) (m : St S E Unit) → Keeps R m
+    → Keeps R (when st-core b m)
+keeps-when R rf b m hm = elim b as (λ q. Keeps R (cond q m (ret tt))) [
+  | true ↦ hm
+  | false ↦ λ s. rf s
+]
+
+-- State's own `each` and `each_` (which specs compute with) are `mapM` and `mapM_` over `st-core`.
+pub each-is-mapM : {S E A B : Type 0} (f : A → St S E B) (xs : List A) → each f xs ≡ mapM st-core f xs
+each-is-mapM f [] = fun_ext (λ s. refl)
+each-is-mapM f (x ∷ xs) = fun_ext (λ s. ap (λ q. bind_step (f x s) (λ b. st_bind q (λ bs. ret (b ∷ bs)))) (each-is-mapM f xs))
+
+pub each_-is-mapM_ : {S E A B : Type 0} (f : A → St S E B) (xs : List A) → each_ f xs ≡ mapM_ st-core f xs
+each_-is-mapM_ f [] = fun_ext (λ s. refl)
+each_-is-mapM_ f (x ∷ xs) = fun_ext (λ s. ap (λ q. bind_step (f x s) (λ b. q)) (each_-is-mapM_ f xs))
+
+-- State's `each_` is its `each` with the results dropped: from the bridges and `mapM_-mapM`.
+pub each_-each : {S E A B : Type 0} (f : A → St S E B) (xs : List A) (s : S) → each_ f xs s ≡ fmap (λ bs. tt) (each f xs) s
+each_-each f xs s = ap (λ m. m s) (each_-is-mapM_ f xs ∙ mapM_-mapM st-core f xs ∙ ap (λ m. st_bind m (λ a. ret tt)) (sym (each-is-mapM f xs)))

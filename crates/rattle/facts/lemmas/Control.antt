@@ -1,14 +1,12 @@
 -- Haskell's `Control.Monad`, over any monad (#864): the combinators, each with the laws that make it
 -- usable in proofs, derived from the monad laws alone. They take a `MonadCore` (Zoo.antt: `pure`,
--- `bind` and the three laws), so they apply to `Option`, to facts' `St S E` (`st-core`, below) and to any
+-- `bind` and the three laws), so they apply to `Option`, to facts' `St S E` (`st-core`, StateControl.antt) and to any
 -- other monad built that way. `forever` is left out: it isn't total.
 from std.Path use refl, sym, ap, fun_ext, ◌≡◌, ◌∙◌
 from std.List use List, [], ◌∷◌, ◌++◌, map, zip_with
 from std.Bool use Bool, cond, true, false
 from Prim.Native.Nat use ℕ, suc, zero
 from Rattle.facts.specs.Lemmas.Zoo use MonadCore, bind-cong
-from Rattle.facts.specs.Lemmas.State use St, ret, fmap, bind as st_bind, bind_step, Keeps, keeps-bind-step,
-    right-id as st-right-id, assoc as st-assoc, each, each_
 
 -- ---- The combinators
 
@@ -178,54 +176,3 @@ zipWithM-pure c f (x ∷ xs) (y ∷ ys) =
   MonadCore.left-id c (f x y) (λ r. MonadCore.bind c (zipWithM c (λ u v. MonadCore.pure c (f u v)) xs ys) (λ rs. MonadCore.pure c (r ∷ rs)))
   ∙ ap (λ q. MonadCore.bind c q (λ rs. MonadCore.pure c (f x y ∷ rs))) (zipWithM-pure c f xs ys)
   ∙ MonadCore.left-id c (zip_with f xs ys) (λ rs. MonadCore.pure c (f x y ∷ rs))
-
--- ---- facts' `St S E` is a monad
-
--- `abbrev`, so the combinators over it compute as `St`'s own binds do.
-abbrev pub st-core : {S E : Type 0} → MonadCore (λ A. St S E A)
-st-core = record {
-  pure = λ a. ret a;
-  bind = λ m k. st_bind m k;
-  left-id = λ a k. refl;
-  right-id = λ m. fun_ext (λ s. st-right-id m s);
-  assoc = λ m k h. fun_ext (λ s. st-assoc m k h s);
-}
-
--- Invariants through the combinators over `St`: with `R` reflexive and transitive, a fold, a zip and a
--- `when` keep it when each step does (as `keeps-each` for `each`).
-pub keeps-foldM : {S E A B : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
-    → (f : B → A → St S E B) → ((z : B) (x : A) → Keeps R (f z x)) → (z : B) (xs : List A) → Keeps R (foldM st-core f z xs)
-keeps-foldM R rf tr f hf z [] s = rf s
-keeps-foldM R rf tr f hf z (x ∷ xs) s =
-  tr s (f z x s).1 (foldM st-core f z (x ∷ xs) s).1 (hf z x s)
-    (keeps-bind-step R rf (f z x s).0 (f z x s).1 (λ z1. foldM st-core f z1 xs) (λ z1. keeps-foldM R rf tr f hf z1 xs))
-
-pub keeps-zipWithM : {S E A B C : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
-    → (f : A → B → St S E C) → ((x : A) (y : B) → Keeps R (f x y)) → (xs : List A) (ys : List B) → Keeps R (zipWithM st-core f xs ys)
-keeps-zipWithM R rf tr f hf [] ys s = rf s
-keeps-zipWithM R rf tr f hf (x ∷ xs) [] s = rf s
-keeps-zipWithM {E = E} R rf tr f hf (x ∷ xs) (y ∷ ys) s =
-  tr s (f x y s).1 (zipWithM st-core f (x ∷ xs) (y ∷ ys) s).1 (hf x y s)
-    (keeps-bind-step R rf (f x y s).0 (f x y s).1 _
-      (λ r u. tr u (zipWithM st-core f xs ys u).1 _ (keeps-zipWithM R rf tr f hf xs ys u)
-        (keeps-bind-step R rf (zipWithM st-core f xs ys u).0 (zipWithM st-core f xs ys u).1 _ (λ rs v. rf v))))
-
-pub keeps-when : {S E : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → (b : Bool) (m : St S E Unit) → Keeps R m
-    → Keeps R (when st-core b m)
-keeps-when R rf b m hm = elim b as (λ q. Keeps R (cond q m (ret tt))) [
-  | true ↦ hm
-  | false ↦ λ s. rf s
-]
-
--- State's own `each` and `each_` (which specs compute with) are `mapM` and `mapM_` over `st-core`.
-pub each-is-mapM : {S E A B : Type 0} (f : A → St S E B) (xs : List A) → each f xs ≡ mapM st-core f xs
-each-is-mapM f [] = fun_ext (λ s. refl)
-each-is-mapM f (x ∷ xs) = fun_ext (λ s. ap (λ q. bind_step (f x s) (λ b. st_bind q (λ bs. ret (b ∷ bs)))) (each-is-mapM f xs))
-
-pub each_-is-mapM_ : {S E A B : Type 0} (f : A → St S E B) (xs : List A) → each_ f xs ≡ mapM_ st-core f xs
-each_-is-mapM_ f [] = fun_ext (λ s. refl)
-each_-is-mapM_ f (x ∷ xs) = fun_ext (λ s. ap (λ q. bind_step (f x s) (λ b. q)) (each_-is-mapM_ f xs))
-
--- State's `each_` is its `each` with the results dropped: from the bridges and `mapM_-mapM`.
-pub each_-each : {S E A B : Type 0} (f : A → St S E B) (xs : List A) (s : S) → each_ f xs s ≡ fmap (λ bs. tt) (each f xs) s
-each_-each f xs s = ap (λ m. m s) (each_-is-mapM_ f xs ∙ mapM_-mapM st-core f xs ∙ ap (λ m. st_bind m (λ a. ret tt)) (sym (each-is-mapM f xs)))
