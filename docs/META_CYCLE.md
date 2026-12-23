@@ -92,9 +92,16 @@ old, or there is none, run a pass (below) before picking feature work.
   - **Feature** is Julia's surface.
 
   The aim is to lower the cost of both meta and feature work, step by step, by addressing the largest
-  cost points. The ratio is of **time invested**; PR count, lines and issues are proxies for it. While
-  the last audit is under target for a class, take that class's item first. Among meta items, prefer
-  the ones introspection ranked highest by cost saved.
+  cost points. The ratio is of **time invested**; PR count, lines and issues are proxies for it.
+  - **Each issue's kind** is the schedule project's Kind field (Feature, Meta or Introspection), set
+    when it is filed (`schedule.py add N --kind K`, or `schedule.py kind N K`).
+  - **Picking by kind:** while the last audit has a kind under its share, take that kind's first item
+    that can start, `tools/python/schedule.py next --kind K`. Otherwise take the first item that can
+    start, `schedule.py next`. Among meta items, prefer the ones introspection ranked highest by cost
+    saved.
+  - **A layer that mixes kinds** counts in each by its share of the time.
+  - **The budget binds agents.** The maintainer chooses their own work, and it counts in the audits
+    without being steered by them.
 
 **Evidence:** the `status:in-progress` label; the issue's timeline; the schedule project's order.
 
@@ -200,7 +207,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | A utility existed but wasn't found, or was misused | An issue labelled `findability`; fix the docs, the index (`docs/LIBRARIES.md`) or the grouping | the label |
 | A constraint from another component | Ask whether that component is drawn too narrowly; generalise it when the result is a natural object | the design issue |
 | Work turns up along the way | A new issue under the epic it serves, with blocked-by links. Plans aren't kept in files | the tracker |
-| An issue is filed | Add it to the schedule project, last in the order: `tools/python/schedule.py add N` | `tools/python/schedule.py list`; the tracker's `rank` |
+| An issue is filed | Add it to the schedule project, last in the order, with its kind: `tools/python/schedule.py add N --kind Feature` (or `Meta`, `Introspection`) | `tools/python/schedule.py list`; the tracker's `rank` |
 | A choice that is the maintainer's | A `decision` question on the issue, and continue on the stated assumption | the label |
 | The maintainer answers a `decision` | Act at once (see `Decisions`) | the issue |
 | A message from the maintainer that is ambiguous, or that conflicts with the code | Ask before acting; don't silently swap in a corrected reading | the conversation |
@@ -219,7 +226,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | Feature order review (introspection; the maintainer, 2026-12-22): review the order of the next feature layers from the effects of the choices made so far and the workaround surface, meaning what missing features force: refused forms, known differences, probes or programs that can't be written, generators that leave shapes out, layers shaped around a gap. Weigh `feature-gap` spills by time; file what has no issue; move issues in the schedule (`schedule.py move`) and their blocked-by links to match; put structural changes to the milestone plan to the maintainer as `decision` issues | with each parsimony pass, at layer and milestone boundaries, and when the maintainer asks | a read-only agent sweeps the evidence; the conclusions are checked inline | #39's "Feature order review" comments (the first: 2026-12-22, which filed #739, #740 and #741) |
 | README overview (the maintainer, 2026-12-23): README.md's "Project overview", written for a reader new to the project, not for whoever runs it. It covers what Verne is, how a program runs, how it's checked, what runs today (an example program checked against Julia), what's next, the milestones in plain words, the potential Julia bugs (the open `upstream-julia` issues, each linked), and where to start reading. No internal process vocabulary. Its first line stamps the time it was written. Refresh it when at least 8 hours have passed since that stamp and a newcomer would see something changed (a milestone, what runs, what's next); never more often than every 8 hours | checked at the start of each cycle, beside the decisions check | inline; the example program run through `verne` and the reference Julia before it goes in | README.md's stamp |
 | Foundation rescan | when a foundation lands, and at milestone boundaries | a background agent | `backport` issues |
-| Introspection:meta:feature audit: classify the work since the last audit as introspection (spill capture and review, audits, cost-point analysis, payoff checks), meta (tools, harnesses, libraries, parsimony, process) or feature, by time (the gap between merges charged to the PR that ends it, plus meta work that ends in no PR: scans, audits, filing, tracker refreshes), with count and lines as proxies, against the 10:50:40 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
+| Introspection:meta:feature audit: classify the work since the last audit as introspection (spill capture and review, audits, cost-point analysis, payoff checks), meta (tools, harnesses, libraries, parsimony, process) or feature, by the schedule project's Kind field (a layer mixing kinds split by share), by time (the gap between merges charged to the PR that ends it, plus meta work that ends in no PR: scans, audits, filing, tracker refreshes), with count and lines as proxies, against the 10:50:40 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
 | Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
 | Presubmit | before each merge | a background job; the tree stays untouched until it ends | the push hook's record; the PR body |
 | The Rattle stream: candidates and refinement, as notes | a candidate when a Rattle gap or bug costs a cycle; refinement between main-line layers | file a verne issue labelled `upstream-rattle` (a minimal reproduction, the workaround, the Rattle pin), and refine it read-only (Rattle's source, scratch copies of verne's `.dev` scripts) until the issue says what a PR would change. For now (decided 2026-12-21) nothing edits, forks, builds or bootstraps Rattle: `~/git/rattle` is the pinned toolchain, and the bootstrap is expensive. verne works around a gap on its own side meanwhile | `upstream-rattle` issues |
