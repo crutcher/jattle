@@ -1,7 +1,7 @@
 #!/bin/bash
 # timing.sh RUNS PROGRAM BIN... : wall seconds and max RSS (KB) per run, interleaved across binaries.
-# Copy each binary from bazel-bin/docs/frontier/reviews/02/verne_{big,small}/verne_{big,small}_unproved into bin/
-# under its name first.
+# Copy each binary from bazel-bin/docs/frontier/reviews/02/verne_{big,small}/ into bin/ under its name first
+# (the review timed verne_*_unproved, the follow-up the proved verne_*).
 cd "$(dirname "$0")" && mkdir -p bin
 runs=$1; prog=$2; shift 2
 echo "# $(date -Is) $prog; uptime: $(uptime)"
