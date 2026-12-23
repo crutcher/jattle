@@ -1,6 +1,6 @@
 # expect: matchers for tests
 
-`expect` checks values in Rattle tests the way googletest does: `expect_that!(&mut recorder, tokens.len(), eq(3))`. A failure says where the check is, what it wanted, what it found and why that doesn't match. Each matcher is a generic struct whose `matches` is proved to return its spec, so a proved test can use a match as a fact. It sits on [`show`](../show) (the `Text` that messages are built in, and `Show`) and [`testkit`](../testkit/src/lib.rt) (the linear `Recorder`), and its design is in [docs/design/testing.md](../../../docs/design/testing.md#the-matchers-expect).
+`expect` checks values in Rattle tests the way googletest-rust does: `verify_that!(tokens.len(), eq(3))?` in a runner's body, `expect_that!(log, tokens.len(), eq(3))` to go on after a failure. A failure says where the check is, what it wanted, what it found and why that doesn't match. Each matcher is a generic struct whose `matches` is proved to return its spec, so a proved test can use a match as a fact. It sits on [`show`](../show) (the `Text` that messages are built in, and `Show`) and [`testkit`](../testkit/src/lib.rt) (the linear `Recorder`), and its design is in [docs/design/testing.md](../../../docs/design/testing.md#the-matchers-expect).
 
 **Use it when** a test compares values and a failure should say what differed: unit tests, `check` properties (through `verify_that!`), and proved tests that want to learn a fact from a check.
 
@@ -11,13 +11,40 @@
 
 ## A test
 
+A new test runs its body on `testkit`'s runner, where it can't print or panic, and checks with
+`verify_that!` (ends the body, as googletest-rust's) and `expect_that!` (goes on):
+
 ```rattle
-use expect::{eq, gt, Recorder};
+use expect::{eq, gt, Env, Failure, Log, Rng};
 
 #[test]
 #[partial]
 fn lexes() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let tokens = tokenize(b"a + 1");
+        verify_that!(tokens.len(), eq(5))?;
+        expect_that!(log, tokens[0].length, gt(0));
+        Ok(())
+    }).finish()
+}
+```
+
+- After `verify_that!(tokens.len(), eq(5))?`, the proof knows `length tokens ≡ 5`, so `tokens[0]` is in
+  bounds.
+- `finish()` is the one host: it prints the log's failures and gives the test's status.
+
+An older test keeps a `Recorder`, which prints each failure at once, and may `assert_that!`:
+
+```rattle
+#[test]
+#[partial]
+fn lexes() -> u8
     requires io { [] ≡ io.old }
+    panics_only_if { ⊤ }
     always io { ⊤ }
 {
     let mut recorder = Recorder::new();
@@ -28,8 +55,8 @@ fn lexes() -> u8
 }
 ```
 
-- The io clauses let the test print. A test in a `#![total]` crate that prints is `#[partial]`, since IO isn't total.
-- `recorder.finish()` is the test's status: 1 if a check failed. The recorder is linear, so a test can't drop it and lose its failures.
+- The io clauses let it print, and `panics_only_if` lets `assert_that!` abort in a `#![never_panics]`
+  crate. The recorder is linear, so a test can't drop it and lose its failures.
 
 A failure prints:
 
@@ -40,13 +67,19 @@ src/lexer.rt:120: expect_that!(tokens.len(), eq(5))
       which isn't equal to 5
 ```
 
-## The three checks
+## The checks
+
+The names follow googletest-rust.
 
 | Check | On a failure | Gives |
 |---|---|---|
-| `verify_that!(why, actual, m)` | writes it into `why`, a `&mut Text`, on a line of its own | whether it matched |
-| `expect_that!(recorder, actual, m)` | prints it, and records it in `recorder`, a `&mut Recorder` | whether it matched |
-| `assert_that!(actual, m)` | prints it, and aborts the test | nothing; after it, the spec holds |
+| `verify_that!(actual, m)` | returns `Err(Failure)` with it; prints nothing | `Result<(), Failure>`: with `?`, the spec holds after it |
+| `expect_that!(log, actual, m)` | records it in `log`, a `&mut Log`, and prints nothing (the host's `finish` does); or, with a `&mut Recorder`, prints it at once and records it | whether it matched |
+| `assert_that!(actual, m)` | prints it, and aborts the test (needs `panics_only_if { ⊤ }`) | nothing; after it, the spec holds |
+| `verify_that!(why, actual, m)` | writes it into `why`, a `&mut Text`, on a line of its own: the form for `check`'s properties | whether it matched |
+
+`verify_that!` with two arguments and with three are different checks: the first gives a `Result`, the
+second a `bool`. The types keep them apart.
 
 Each returns or ensures `M-Matcher.spec m actual`, so `if expect_that!(..) { .. }` knows the match in its branch. `actual` is borrowed, not moved, and its type needs `Show`.
 
@@ -183,7 +216,8 @@ impl Matcher<u64> for Even {
 
 ## Pitfalls
 
-- **The first argument of `verify_that!` and `expect_that!` is a `&mut`.** Write `expect_that!(&mut recorder, ..)` for a recorder of the test's own, and `verify_that!(why, ..)` where `why` is already a `&mut Text`.
+- **The first argument of `expect_that!` and of the three-argument `verify_that!` is a `&mut`.** Write `expect_that!(&mut recorder, ..)` for a recorder of the test's own, `expect_that!(log, ..)` in a runner's body, and `verify_that!(why, ..)` where `why` is already a `&mut Text`.
+- **A value captured by a runner's body loses what the proof knew of it:** in `let x = 5; check(|..| { verify_that!(x + 1, ..) })` the sum may overflow. Make such values inside the body.
 - **A test that prints needs `requires io { [] ≡ io.old }` and `always io { ⊤ }`,** and in a `#![total]` crate, `#[partial]`. A helper that prints needs only `always io { ⊤ }`, so that it can be called after other IO.
 - **`assert!` in a test of a confined crate prints nothing** when it fails. Prefer `expect_that!`, which shows both sides.
 - **A matcher's text has no contract.** Test it, as `src/tests.rt` does, with `testing`'s helpers: `describes(m, positive)` and `explains(m, actual)` give its text, and `failure_at(file, line)` the start of a failure's, for a line taken by `let line = line!();` on the check's line (#178).
