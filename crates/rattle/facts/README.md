@@ -42,6 +42,8 @@ statement does.
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
 | `Vector` | `Vect n A`, a sequence of fixed size indexed by `Fin n`: every index a lens; `Indexed`; to and from lists of length `n`, its index the list's native `set` (#838). |
 | `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws; `St S E` as a monad (`st-core`) with `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
+| `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
+| `Writer` | The Writer monad over a `Monoid`: `tell`, `listen`, `censor`, `tell-tell`; the shape of output that only grows (eval's trace, the parser's diagnostics) (#864). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
