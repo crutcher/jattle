@@ -49,17 +49,17 @@ Every function is total and proved. A `requires` is the only way an operation ca
   | `trailing_zeros` | the place of the lowest set bit (`IsLowestOne`), or `None` for 0 |
   | `popcount` | `count_ones self self`, the number of ones |
 
-- **Text:** `to_text(base)` writes the number as Julia's `string(n; base)` does, for bases 2 to 62, in
+- **Text:** `to_text(base)` writes the number as GMP's `mpz_get_str` does, for bases 2 to 62, in
   [`show`](../../rattle/show)'s digit alphabet: most significant first, no leading 0, and `0` for 0. Its contract
   is that reading it back gives the number (`specs.read base result ≡ Some self`). `from_text(text,
-  base)` is `specs.read base text`: what Julia's `parse` reads, or `None` for empty text or a character
+  base)` is `specs.read base text`: one digit or more and nothing else, or `None` for empty text or a character
   that isn't a digit below the base. Up to base 36, letters read in either case. Under these are
   `to_digits(base)`, the digit values in a base from 2 to 256 with no leading 0
   (`specs.of_digits`, `specs.AllBelow`, `specs.Leading`; 0 has none), and `from_digits(digits, base)`.
   `Show` writes `to_text(10)`.
 
 - **Floats:** `to_f64()` is `of_int binary64 (pos self)`, RattleIeee's IEEE rounding of the integer:
-  Julia's `Float64(n)`, nearest with ties to even, and `Inf` past the largest float.
+  nearest with ties to even, and `Inf` past the largest float.
   `to_f64_bits(negative)` gives the bit pattern with a sign, which `BigInt` uses; its contract is
   `of_bits binary64 result ≡ round binary64 negative self 1`. `lemmas/Ieee.antt` holds the proof:
   RattleIeee's `round` of an integer is `round_to`'s `NearestEven` quotient, and each of the four
@@ -116,8 +116,8 @@ one: `tools/python/lemmas.py`.
 - **Proofs:** every contract is proved, and the build checks each one.
 - **Mutation testing:** `tools/python/mutants.py nat --all`; the survivors that mean the same as the original
   are listed, with why, in `tests/mutants/nat.txt`.
-- **Julia:** `tools/python/difftest.py nat` compares each operation with Julia's `BigInt` on naturals biased
-  to limb edges.
+- **Against a reference:** the differential test's driver, [`tests/drivers/nat`](../../../tests/drivers/nat),
+  compares each operation with a reference implementation on naturals biased to limb edges.
 - **Laws:** `crates/math/nat/laws` states them as `check` properties: subtraction undoes addition,
   multiplication distributes, division and remainder rebuild the number, roots, gcds, digits,
   rounding and the rest.
@@ -127,7 +127,7 @@ one: `tools/python/lemmas.py`.
 - **`sub` requires `other ≤ self`.** There is no saturating form: compare first (`less`), as `BigInt`
   does.
 - **`to_digits` gives digit values, not characters,** and `0` has none: for text, use `to_text`.
-- **`from_text` reads no sign, space or `_`,** which Julia's `parse` accepts around the digits.
+- **`from_text` reads no sign, space or `_`,** which some readers accept around the digits.
 - **`trailing_zeros` and `bit_length` return `u128`,** since a number can have more than `2^64` bits in
   the model, even if not in memory.
 - **`round_to` requires `0 < p`.**

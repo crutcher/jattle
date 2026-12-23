@@ -4,11 +4,11 @@ Numbers of any size, each with its mathematical model: `Nat` as ℕ, `BigInt` as
 MPFR's arbitrary-precision floats. The group's rule (#770): no Julia or Verne specifics, and no
 dependency on a later group (util, verne); `rattle/` it may use. `tools/python/group_check.py` checks
 both, and the breaks still listed in `tools/python/group_check_exceptions.txt` name the layer of #778
-that removes each: today, the Julia text rules and division names these crates still carry.
+that removes each: today, bigfloat's text module, Julia's `tryparse` and `string`, which moves to util.
 
 | Crate | What it gives |
 |---|---|
 | [nat](nat) | Naturals of any size, proved: arithmetic, bits, division, powers, roots, gcd, and text in a base. The magnitude under `BigInt` and `BigFloat`. Its proof libraries, `proofs/`: Lemmas about limb lists (`Limbs`), limbs as bits (`Bits`), digits (`Digits`) and rounding (`Round`). They stay here until a second crate works on limbs (#118). Its lemmas, `lemmas/`: What other crates import from `nat`: widths (`Widths`) and IEEE's rounding of an integer and its float patterns (`Ieee`). Exported as `Rattle.nat.specs.Lemmas.*`. |
 | [nat_testing](nat/testing) | Generators for tests of `Nat` and the crates on it: `nats()` (the same mix as difftest's `gen_nat`) and `shifts()` (at most 400), as `check::Gen`s. difftest's tests check that the two mixes match. |
 | [bigint](bigint) | Integers of any size: a sign and a `Nat`, with `ℤ` contracts that compose with Rattle's fixed-width integers. Arithmetic and comparison so far. |
-| [bigfloat](bigfloat) | Julia's `BigFloat` with MPFR's semantics: a precision per value, Julia's five rounding modes, signed zeros, infinities and NaN, MPFR's exponent range; every result the exact value rounded (`specs.round_exact`). |
+| [bigfloat](bigfloat) | Arbitrary-precision binary floats with MPFR's semantics: a precision per value, MPFR's five rounding modes, signed zeros, infinities and NaN, MPFR's exponent range; every result the exact value rounded (`specs.round_exact`). |

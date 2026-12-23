@@ -6,6 +6,5 @@ What `bigint` claims, and how each claim stands (#369; the format is `tools/pyth
 |---|---|---|---|
 | `bigint.add` | `add` is `+ℤ` | proved: `add` | `nat.add`, `nat.sub` |
 | `bigint.mul` | `mul` is `*ℤ` | proved: `mul` | `nat.mul` |
-| `bigint.divide` | `div`, `rem`, `fld`, `cld` and `modulo` round as Julia's | proved: `divide` | `nat.divrem` |
+| `bigint.divide` | `div`, `rem`, `div_floor`, `div_ceil` and `rem_floor` round as truncated, floored and ceiling division | proved: `divide` | `nat.divrem` |
 | `bigint.to_text` | `to_text` and `from_text` are decimal text | proved: `to_text` | `nat.to_text` |
-| `bigint.julia` | each operation is Julia's `BigInt` | checked: `difftest bigint add`, and the other ops of `difftest bigint` | |
