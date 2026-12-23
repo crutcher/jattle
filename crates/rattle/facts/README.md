@@ -35,6 +35,7 @@ statement does.
 | `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
+| `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, and invariants kept through `bind` and `each` (#838). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -116,6 +117,21 @@ Before a lemma lands here, its first user has to use it.
 - `dec b : (b ≡ true) ⊎ (b ≡ false)` and `dec_opt o : ((x : A) × (o ≡ some x)) ⊎ (o ≡ none)`, for
   `elim (dec …) [ | inl yes ↦ … | inr no ↦ … ]` with the case's equation in hand (#628). The `types`,
   `ir` and `syntax` crates had written them again, `dec_opt` once for each type it split.
+
+### `State`
+- **What it is:** a spec that threads a state by hand (`let r = f s in … r.1`), with a type of its own
+  for "stopped" (reval's `Flow`, `Vals`), is this monad written out. `St S E A = S → Step E A × S`; a
+  `Step` is `done a` or `stop e`, and a stop passes through `bind`.
+- **Combinators:** `ret`, `throw`, `get`, `put`, `modify`, `bind` (through `bind_step`, bind on an
+  outcome already reached), `fmap`, and `each`, which is `mapM`.
+- **Laws, pointwise:** `left-id` (by `refl`), `right-id` and `assoc` (by cases on the step), with
+  `-step` forms for an outcome already reached.
+- **Invariants:** `Keeps R m`: the end state is `R`-related to the start state. For `R` reflexive and
+  transitive, `keeps-ret`, `keeps-throw`, `keeps-bind` and `keeps-each` prove it from the parts, so a
+  spec built from these needs no invariant lemma of its own. `Same N` (a measure unchanged) is the
+  commonest `R`, with `same-refl` and `same-trans`.
+- **Not here:** the bridges from a crate's own carriers (`lower`'s reval). Those live in that crate.
+  #838 has the design and why existing specs aren't rewritten.
 
 ### `Bytes` and `BytesLaws`
 - `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`

@@ -1,0 +1,116 @@
+-- State with a short circuit (#838): an action on a state `S` either gives a result `A` or stops with an
+-- `E`, which ends the computation; the state goes on either way. Haskell's `StateT S (Except E)`.
+--
+-- A spec that threads a state by hand (`let r = f s in … r.1`), with a type of its own for "stopped",
+-- is this monad written out. Writing new specs with `bind` and `each`, or bridging old ones to them,
+-- gives their invariants once: `keeps-bind` and `keeps-each` prove that an action keeps a relation
+-- between its start and end states (a measure unchanged, a trace only growing) from its parts.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+
+-- ---- The monad
+
+-- A step's outcome: a result, or what stopped it.
+pub data Step (E : Type 0) (A : Type 0) : Type 0 where
+  done : A → Step E A
+  stop : E → Step E A
+
+-- An action: from a state, its outcome and the state after.
+abbrev pub St : Type 0 → Type 0 → Type 0 → Type 0
+St S E A = S → Step E A × S
+
+abbrev pub ret : {S E A : Type 0} → A → St S E A
+ret a s = (done a, s)
+
+-- Stop with `e`, the state unchanged.
+abbrev pub throw : {S E A : Type 0} → E → St S E A
+throw e s = (stop e, s)
+
+-- The state, as the result; a new state.
+abbrev pub get : {S E : Type 0} → St S E S
+get s = (done s, s)
+
+abbrev pub put : {S E : Type 0} → S → St S E S
+put t s = (done t, t)
+
+abbrev pub modify : {S E : Type 0} → (S → S) → St S E S
+modify f s = (done (f s), f s)
+
+-- Bind on an outcome already reached: a result goes on to `k`, a stop passes through.
+abbrev pub bind_step : {S E A B : Type 0} → Step E A × S → (A → St S E B) → Step E B × S
+bind_step (done a, s) k = k a s
+bind_step (stop e, s) k = (stop e, s)
+
+abbrev pub bind : {S E A B : Type 0} → St S E A → (A → St S E B) → St S E B
+bind m k s = bind_step (m s) k
+
+-- The result changed by `f`.
+abbrev pub fmap : {S E A B : Type 0} → (A → B) → St S E A → St S E B
+fmap f m = bind m (λ a. ret (f a))
+
+-- `mapM`: each element's action in order, their results in a list; the first stop ends it.
+abbrev pub each : {S E A B : Type 0} → (A → St S E B) → List A → St S E (List B)
+each f [] s = (done [], s)
+each f (x ∷ xs) s = bind_step (f x s) (λ b. bind (each f xs) (λ bs. ret (b ∷ bs)))
+
+-- ---- The laws, pointwise
+
+pub left-id : {S E A B : Type 0} (a : A) (k : A → St S E B) (s : S) → bind (ret a) k s ≡ k a s
+left-id a k s = refl
+
+pub right-id-step : {S E A : Type 0} (x : Step E A) (s : S) → bind_step (x, s) ret ≡ (x, s)
+right-id-step (done a) s = refl
+right-id-step (stop e) s = refl
+
+pub right-id : {S E A : Type 0} (m : St S E A) (s : S) → bind m ret s ≡ m s
+right-id m s = right-id-step (m s).0 (m s).1
+
+pub assoc-step : {S E A B C : Type 0} (x : Step E A) (s : S) (k : A → St S E B) (h : B → St S E C)
+    → bind_step (bind_step (x, s) k) h ≡ bind_step (x, s) (λ a. bind (k a) h)
+assoc-step (done a) s k h = refl
+assoc-step (stop e) s k h = refl
+
+pub assoc : {S E A B C : Type 0} (m : St S E A) (k : A → St S E B) (h : B → St S E C) (s : S)
+    → bind (bind m k) h s ≡ bind m (λ a. bind (k a) h) s
+assoc m k h s = assoc-step (m s).0 (m s).1 k h
+
+-- ---- Invariants: a relation between an action's start and end states
+
+-- `m` keeps `R` when its end state is always `R`-related to its start state.
+abbrev pub Keeps : {S E A : Type 0} → (S → S → Type 0) → St S E A → Type 0
+Keeps {S = S} R m = (s : S) → R s (m s).1
+
+-- With `R` reflexive (`rf`) and transitive (`tr`), every combinator keeps it if its parts do.
+pub keeps-ret : {S E A : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → (a : A) → Keeps {S = S} {E = E} R (ret a)
+keeps-ret R rf a s = rf s
+
+pub keeps-throw : {S E A : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → (e : E) → Keeps {S = S} {E = E} {A = A} R (throw e)
+keeps-throw R rf e s = rf s
+
+pub keeps-bind-step : {S E A B : Type 0} (R : S → S → Type 0) → ((s : S) → R s s)
+    → (x : Step E A) (s : S) (k : A → St S E B) → ((a : A) → Keeps R (k a)) → R s (bind_step (x, s) k).1
+keeps-bind-step R rf (done a) s k hk = hk a s
+keeps-bind-step R rf (stop e) s k hk = rf s
+
+pub keeps-bind : {S E A B : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
+    → (m : St S E A) (k : A → St S E B) → Keeps R m → ((a : A) → Keeps R (k a)) → Keeps R (bind m k)
+keeps-bind R rf tr m k hm hk s = tr s (m s).1 (bind_step (m s) k).1 (hm s) (keeps-bind-step R rf (m s).0 (m s).1 k hk)
+
+pub keeps-each : {S E A B : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
+    → (f : A → St S E B) → ((x : A) → Keeps R (f x)) → (xs : List A) → Keeps R (each f xs)
+keeps-each R rf tr f hf [] s = rf s
+keeps-each {E = E} R rf tr f hf (x ∷ xs) s =
+  tr s (f x s).1 (each f (x ∷ xs) s).1 (hf x s)
+    (keeps-bind-step R rf (f x s).0 (f x s).1 (λ b. bind (each f xs) (λ bs. ret (b ∷ bs)))
+      (λ b. keeps-bind R rf tr (each f xs) (λ bs. ret (b ∷ bs)) (keeps-each R rf tr f hf xs) (λ bs. keeps-ret {E = E} R rf (b ∷ bs))))
+
+-- The commonest relation: a measure of the state unchanged (`Same N s t` is `N t ≡ N s`).
+abbrev pub Same : {S : Type 0} → (S → ℕ) → S → S → Type 0
+Same {S = S} N s t = N t ≡ N s
+
+pub same-refl : {S : Type 0} (N : S → ℕ) (s : S) → Same N s s
+same-refl N s = refl
+
+pub same-trans : {S : Type 0} (N : S → ℕ) (a b c : S) → Same N a b → Same N b c → Same N a c
+same-trans N a b c ab bc = bc ∙ ab
