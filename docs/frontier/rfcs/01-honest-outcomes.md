@@ -26,12 +26,18 @@
 >   the maintainer's answer: Verne's depth limit (100,000 calls) throws a catchable `StackOverflowError`
 >   where Julia 1.14 still recurses (150,000 levels finish), so the review recommends treating it as a
 >   limit too.
+> - **Rechecked at `origin/main` `1bde1a2` after #864,** 2026-12-23, text only. `Outcome` is now facts'
+>   `Step Exception Value` (`ok` and `thrown` are `done` and `stop` renamed), and the step monad is facts'
+>   two-case `Step`, shared by `eval`, `eval_ir`, `reval` and lowering's run. The flag stands as written:
+>   `Exception` and the fuel tunnel are unchanged. Point 3 now reads as a limit case in the stop type, as
+>   `reval`'s `Stop` has `s_starved`; a third case in the step monad has become the expensive route. The
+>   typed alternative got cheaper (305 `Outcome` splits, from 373), not enough to change the verdict.
 
 *Scratch draft, 2026-12-23, against `main` at `7f00e9a`. Not a decision. Paths without a prefix are under
-`crates/verne/`; line numbers are at `7f00e9a`. Research behind it: the control report (R1–R2), the
-programs report (R1) and the types report (R1), in `docs/frontier/research/`. Three of the nine research
-streams found the core problem on their own. Revised by the review above; the experiment files are in
-`docs/frontier/reviews/01/`.*
+`crates/verne/`; line numbers are at `1bde1a2`, except in the review's table at the end, which is at
+`7f00e9a`. Research behind it: the control report (R1–R2), the programs report (R1) and the types report
+(R1), in `docs/frontier/research/`. Three of the nine research streams found the core problem on their
+own. Revised by the review above; the experiment files are in `docs/frontier/reviews/01/`.*
 
 ## Context
 
@@ -55,9 +61,9 @@ carries the first three differently:
 
 | | `eval` (tree, M4) | `reval` (what lowering refines) | `eval_ir` (programs) |
 |---|---|---|---|
-| out of fuel | `thrown stack_overflow` (`Eval.antt:349`) | `starved`, its own case (`Reval.antt:45`, `:424`) | `out_of_fuel`, its own `Result` (`EvalIr.antt:112-114`, `:476`); inside a call the exception `exhausted` (`:181`), turned back by `out_of_calls` (`:520`) |
+| out of fuel | `thrown stack_overflow` (`Eval.antt:363`) | `starved`, its own case (`stop s_starved`, `Reval.antt:54`, `:547`) | `out_of_fuel`, its own `Result` (`EvalIr.antt:126-128`, `:476`); inside a call the exception `exhausted` (`:191`), turned back by `out_of_calls` (`:517`) |
 | not supported | `thrown unsupported` | `threw unsupported` | `thrown unsupported` |
-| depth limit | the fuel | none | `thrown stack_overflow` at 100,000 calls (`:494`, `:500`) |
+| depth limit | the fuel | none | `thrown stack_overflow` at 100,000 calls (`:491`, `:497`) |
 
 | Bites at | What breaks |
 |---|---|
@@ -74,27 +80,32 @@ handler, and M10 will write exactly one.
 Each item says whether it was rechecked (for the draft, for its revision, or by the review on 2026-12-23)
 or comes unchecked from a research report.
 
-- **Verne's limits are `Exception`s.** `base/specs/Lib.antt:95-128` defines `Exception`, which includes
-  `stack_overflow` (`:105`), `unsupported` (`:107`) and `exhausted` (`:113`, "the interpreter's fuel ran
-  out inside a call"). *Rechecked by the review* (on `main`: `:100-136`, with a new `field_error`).
-- **Two evaluators already keep fuel apart.** `reval`'s `Flow` has `starved` (`lower/specs/Reval.antt:45`;
-  `reval zero c r s = (starved, s)`, `:424`). `eval_ir`'s `Result` is `finished Outcome | out_of_fuel`
-  (`EvalIr.antt:112-114`; `run_from_with … zero … = (out_of_fuel, m)`, `:476`). The CLI ends such a run
-  with `ran_out` (`cli/specs/Lib.antt:48-49`). *Rechecked by the review.*
-- **The tree evaluator reports fuel as a Julia error.** `eval/specs/Eval.antt:349`:
+- **Verne's limits are `Exception`s.** `base/specs/Lib.antt:107-143` defines `Exception`, which includes
+  `stack_overflow` (`:117`), `unsupported` (`:119`) and `exhausted` (`:125`, "the interpreter's fuel ran
+  out inside a call"). *Rechecked by the review, and at `1bde1a2`* (unchanged by #864).
+- **Two evaluators already keep fuel apart.** `reval`'s `Flow` is facts' `Step Stop Value`, and `Stop` has
+  `s_starved` (`lower/specs/Reval.antt:49-57`; `starved = stop s_starved`, `:74-75`;
+  `reval zero c r s = (starved, s)`, `:547`). `eval_ir`'s `Result` is `finished Outcome | out_of_fuel`
+  (`EvalIr.antt:126-128`; `run_from_with … zero … = (out_of_fuel, m)`, `:476`). The CLI ends such a run
+  with `ran_out` (`cli/specs/Lib.antt:48-49`). *Rechecked by the review, and at `1bde1a2`.*
+- **The tree evaluator reports fuel as a Julia error.** `eval/specs/Eval.antt:363`:
   `eval zero e s = (thrown stack_overflow, s)`. Lowering's proof joins the two conventions at
-  `OutRel (thrown x) rv.starved = x ≡ stack_overflow` (`lower/proofs/Front.antt:488`). *Rechecked.*
+  `OutRel (thrown x) rv.starved = x ≡ stack_overflow` (`lower/proofs/Front.antt:481`). *Rechecked.*
 - **IR calls tunnel fuel through an exception.** `run_callee` maps a callee's `OutOfFuel` to
-  `Exception::Exhausted` (`eval/src/eval_ir.rt:625`; spec `returned_from`, `EvalIr.antt:178-182`), and
-  `out_of_calls` turns `finished (thrown exhausted)` back into `out_of_fuel` at the top
-  (`EvalIr.antt:519-521`; `eval_ir.rt:960`, `:978`). At depth zero `runner` returns
-  `thrown stack_overflow` (`EvalIr.antt:500`). *Rechecked.*
+  `Exception::Exhausted` (`eval/src/eval_ir.rt:565`; spec `returned_from`, `EvalIr.antt:188-192`, which
+  gives `stop exhausted`), and `out_of_calls` turns `finished (thrown exhausted)` back into `out_of_fuel`
+  at the top (`EvalIr.antt:516-518`; `eval_ir.rt:920`, `:938`). At depth zero `runner` returns
+  `thrown stack_overflow` (`EvalIr.antt:497`). *Rechecked, and at `1bde1a2`.*
 - **The fuel proof leans on "everything propagates".** `lower/proofs/EvalFuel.antt:1-3`: "Every form
   passes an exception out, so a part that ran out would make the whole run out." Its `Mono` premise is
   `isov (ev x s).0 ≡ false`, with `isov (thrown stack_overflow) = true` (`:18-28`). A `try` that catches
   the marker makes the sentence false. *Rechecked.*
-- **The step monad has two cases.** `eval/specs/Monad.antt:12-14` (`done`, `fail`); `lift` (`:34-35`)
-  takes an `Outcome`'s `ok` and `thrown`. *Rechecked.*
+- **The step monad has two cases, and they are `Outcome`'s.** The step is facts' `Step`
+  (`crates/rattle/facts/lemmas/State.antt:17-19`, `done` and `stop`), with `Exception` as the stop since
+  #838 (`eval/specs/Monad.antt:12-13`). Since #864 `Outcome` is `Step Exception Value`
+  (`base/specs/Lib.antt:185-190`), whose `ok` and `thrown` are `done` and `stop` renamed (`:23-24`), so
+  there is no `lift` any more, and the same `Step` carries `reval`'s flow (`lower/specs/Reval.antt:56-57`)
+  and lowering's run. *Rechecked at `1bde1a2`.*
 - **Julia has one handler.** On 1.14.0-rc1, `Meta.@lower try; f() finally; g() end` gives `enter #4`, and
   block 4 runs `g()`, then `Base.rethrow()`; `try … catch e` gives the same `enter`, with
   `Expr(:the_exception)` and `pop_exception`. So `catch` and `finally` are one IR mechanism, and whatever
@@ -102,7 +113,7 @@ or comes unchecked from a research report.
 - **Truncation is tested, not stated.** `tests/conformance/run_check/src/lib.rt:65-76`: a program in
   `unsupported/` must give its `.refused` file exactly, the output so far and then the refusal. SPEC.md
   doesn't state it. *Rechecked by the review.*
-- **Verne's depth limit isn't Julia's.** `EvalIr.antt:491-494`: 100,000, "which a 1 GiB stack (the binary's
+- **Verne's depth limit isn't Julia's.** `EvalIr.antt:488-491`: 100,000, "which a 1 GiB stack (the binary's
   session thread) allows with margin". On 1.14.0-rc1, `f(n) = n == 0 ? 0 : 1 + f(n - 1)` returns at
   `n = 150000` and throws `StackOverflowError` at `1000000`, natively and with `--compile=min`
   (`reviews/01/depth.jl`). SPEC.md:214-215 calls it "`StackOverflowError` at a stated depth limit".
@@ -142,7 +153,7 @@ or comes unchecked from a research report.
   inheritance, variadic tuples, plain-bits values and singleton types (§3), and `Theta` isn't in it (§5).
   *Rechecked by the review against the extended version.*
 - **Rendering is outside the evaluator.** Uncaught errors are rendered by `render_uncaught`
-  (`cli/specs/Lib.antt:353`), after the run. Julia's `showerror` is an ordinary method that user code can
+  (`cli/specs/Lib.antt:359`), after the run. Julia's `showerror` is an ordinary method that user code can
   extend: on 1.14.0-rc1 a program's `Base.showerror(io::IO, ::MyError)` gives
   `ERROR: LoadError: custom text from the program` for an uncaught `MyError()`
   ([reviews/01/showerror.jl](../reviews/01/showerror.jl)). So rendering must move into the evaluator or
@@ -161,19 +172,23 @@ Exception gains: raised Value                        -- at M10, for `throw(42)` 
    construct Verne doesn't support, its depth limit) are never caught. A program that meets one stops
    there, with the output so far and Verne's own message, as `run_check`'s `Refuses` already requires of
    unsupported programs.
-2. **The handler.** M10's `enter` takes a `fail e` only when `catchable e`; any other passes out. The
+2. **The handler.** M10's `enter` takes a `stop e` only when `catchable e`; any other passes out. The
    handler pushes a `Catchable` on the exception stack, and `the_exception`, `current_exceptions` and
    `rethrow` read only that stack, so no reader can get a limit by construction. Since Julia lowers
    `finally` to the same handler, a limit runs no `finally`, which is what keeps the output a prefix of
    Julia's: a `finally` that prints would print something Julia never reaches. `catchable` lists the
    limits and ends `catchable other = true`, so a new Julia exception is catchable by default.
 3. **Fuel inside calls.** `returned_from` passes a callee's `out_of_fuel` up as itself, not as
-   `fail exhausted`, and `out_of_calls` goes. That needs a third case in the step monad, or RFC 02's
-   machine, where calls don't nest. Do it with #664, which changes `run_from_with`'s result anyway, and
-   state #346 for `eval_ir` on `Result`'s `out_of_fuel` with no exception in its premise. Until then,
-   `catchable exhausted = false` keeps `mono` true (the toy's `mono-c`).
+   `stop exhausted`, and `out_of_calls` goes. That needs a limit case beside the exception in the step's
+   stop type, as `reval`'s `Stop` has `s_starved` beside `s_threw` (`lower/specs/Reval.antt:49-54`, since
+   `863a13f`), or RFC 02's machine, where calls don't nest. A third case in the step monad is now the
+   expensive way: since #864 it would be a third constructor of facts' `Step`, which is `Outcome` too and
+   is shared by `eval`, `eval_ir`, `reval` and lowering's run. Do it with #664, which changes
+   `run_from_with`'s result anyway, and state #346 for `eval_ir` on `Result`'s `out_of_fuel` with no
+   exception in its premise. Until then, `catchable exhausted = false` keeps `mono` true (the toy's
+   `mono-c`).
 4. **The tree evaluator,** only if it gets `try` (RFC 04 decides whether it does): `eval zero` returns a
-   case of its own, as `reval`'s `starved`, and `OutRel`'s third clause (`Front.antt:488`) becomes
+   case of its own, as `reval`'s `starved`, and `OutRel`'s third clause (`Front.antt:481`) becomes
    `starved` to `starved`. Then `stack_overflow` is only ever the depth limit.
 5. **Values as exceptions.** Add `raised Value` and a total `reify : Defs → Exception → Value`, the only
    reader at `catch`. Built-in exceptions become instances of seeded struct types (#740 brought
@@ -192,13 +207,19 @@ Exception gains: raised Value                        -- at M10, for `throw(42)` 
   `Exception`. The type then enforces what the `Catchable` stack enforces at the one reader. Measured
   cost (`reviews/01/count.py` at `7f00e9a`): 230 lines build `unsupported`, 358 split an `Outcome` (203 in
   lowering's proofs, 72 in `eval`'s Rattle code), 19 split the step monad and 19 a `Result`; only 27 examine
-  a limit as a case. `tools/python/split_default_arms.py` (on `main`, #812) reshapes generated
-  default-arm proofs when a type gains a constructor, which helps with the Rattle side but not with the
-  hand-written `Outcome` splits in `Front.antt` and `Refine.antt`. Worth it only if exceptions get readers
-  that can't take a `Catchable`.
+  a limit as a case. Rerun at `1bde1a2`, after #864: 305 lines split an `Outcome` (373 at `4b500b9`;
+  `eval`'s specs 42 to 17, lowering's proofs 207 to 169), the Rattle code's splits are unchanged (78 in
+  `eval`, 11 in `lower`), and 286 build `unsupported` (287 at `4b500b9`; the script counts 269, missing
+  the 17 that `c5db9f9` respelled from `fail unsupported` to `stop unsupported`). Cheaper, but still
+  hundreds of lines against the flag's handful. `tools/python/split_default_arms.py` (on `main`, #812)
+  reshapes generated default-arm proofs when a type gains a constructor, which helps with the Rattle side
+  but not with the hand-written `Outcome` splits in `Front.antt` and `Refine.antt`. Worth it only if
+  exceptions get readers that can't take a `Catchable`.
 - **`aborted` in the run result and the step monad, not in `Outcome`.** That is point 3 for fuel. For
-  `unsupported` it changes the builtins too, which return an `Outcome` (`eval/specs/Builtins.antt`, 74
-  lines in `eval`'s specs build `unsupported`), and their contracts.
+  `unsupported` it changes the builtins too, which return an `Outcome` (`eval/specs/Builtins.antt`; 99
+  lines in `eval`'s specs build `unsupported` at `1bde1a2`, 74 at `7f00e9a`), and their contracts. Since
+  #864 the step's result and `Outcome` are one type, so "not in `Outcome`" means point 3's limit case in
+  the stop type.
 - **`thrown : Value` now.** Cleanest, but it touches every builtin contract and waits on seeded exception
   types and `String`.
 - **Map a type `gave_up` to Julia's `StackOverflowError`** (the types report's suggestion). That copies
@@ -227,7 +248,7 @@ Run by the review, 2026-12-23. Files in `docs/frontier/reviews/01/`.
 
    The same counterexample in `eval_ir`, once M10's handler exists and if it catches everything:
    `g(n) = n == 0 ? 0 : g(n - 1)`, then `r = try g(1000) catch; -1 end` and `println(r)`. With little fuel,
-   the innermost call runs out, `returned_from` makes it `fail exhausted`, and the program prints `-1`;
+   the innermost call runs out, `returned_from` makes it `stop exhausted`, and the program prints `-1`;
    with enough, it prints `0`. Both are finished runs.
 2. **The size of the draft's change** (`count.py`, by crate and kind of file):
 
@@ -242,9 +263,10 @@ Run by the review, 2026-12-23. Files in `docs/frontier/reviews/01/`.
    | **all** | **230** | **28** | **358** | **19** | **19** |
 
    Lines, by pattern, comments left out; one "examine" hit is lowering's own `unsupported` helper, which
-   emits `unreachable`. On `origin/main` (`a2da323`) the totals are 239, 28, 366, 19 and 19. *Forecast
-   from it:* the draft's design edits about 600 existing lines, most of them case splits in proofs, against
-   a handful for this revision.
+   emits `unreachable`. On `origin/main` (`a2da323`) the totals are 239, 28, 366, 19 and 19; at
+   `1bde1a2`, after #864, 269, 28, 305, 21 and 19. The script predates `stop` (`c5db9f9`), so the first
+   misses 17 lines spelled `stop unsupported` (286 in all). *Forecast from it:* the draft's design edits
+   about 600 existing lines, most of them case splits in proofs, against a handful for this revision.
 3. **`Verdict` at dispatch:** not run. The dispatch claims are stated over `applicable` and `beats` and
    don't depend on `is_sub` being exact, and Stage A's `Verdict` would be a lift of a `Bool`, so the lemma
    is definitional and the claims are unchanged. Stage B's restated claims are already in #28's plan
@@ -274,7 +296,7 @@ step. Step 3's question answers itself, and `Verdict` waits for M9.
   Julia's depth, which depends on frame sizes and the thread's stack. An uncaught one would still print
   Julia's text and exit 1, so only catching it changes.
 - Should an abort have its own exit status? Today a run out of fuel and an uncaught `unsupported` both exit
-  1, as an uncaught Julia error does (`cli/specs/Lib.antt:474-476`).
+  1, as an uncaught Julia error does (`cli/specs/Lib.antt:484-487`).
 - Should SPEC.md state truncation (a limit stops the run with the output so far), which `run_check` tests?
 - One fuel budget for a type query, or one shared with the run (RFC 05, and #664)?
 
@@ -283,15 +305,20 @@ step. Step 3's question answers itself, and `Verdict` waits for M9.
 - **RFC 02, the machine:** puts frames, handlers and the exception stack in the spec as data, so `throw`
   unwinds a list. A limit skips the handlers (RFC 02's point 3) and needs nothing else: in one `run` loop
   an abort is the loop stopping, so point 3 here becomes a `run` result next to `Done` and `Blocked`, with
-  no case added to the step monad. The two compose.
+  no case added to the step monad. The two compose. RFC 02's follow-up item 3 (branch `rfc/02`) runs
+  `eval_ir_in` on the machine, with one budget that runs out at the run's level, and deletes `runner` and
+  `run_callee`; `returned_from`'s `stop exhausted` and `out_of_calls` go with them. That is point 3 here.
 - **RFC 04, reference semantics and coverage:** decides whether `eval` gets `try`; point 4 applies only
   then. The fuel and refinement theorems that the rule keeps true are the ones it wants to cover every form.
 - **RFC 05, Stage B types:** the algorithmic spec of `<:` with type variables, where `Verdict` becomes
   necessary. With this revision `Verdict` is RFC 05's: its decide-by line "`Verdict`: before M9, with RFC
-  01" should read "at M9's first layer", and its summary of RFC 01 should drop `Verdict`.
+  01" should read "at M9's first layer", and its summary of RFC 01 should drop `Verdict`. A case of what
+  `Verdict` is for: the Julia patch for #540 (branch `verne/tuple-union-soundness`) gives up when its
+  union search passes 4,096 choices on the left, and then answers `false` ("Beyond them the answer is
+  `false`", in its design note's limits). That is a type query giving up as "no".
 - **RFC 06, inference as semantics:** maps `specs.infer`'s `none` to `aborted unsupported`. Under this
-  revision that is `thrown unsupported`, uncatchable, or a run-level abort after point 3; RFC 06 should say
-  which.
+  revision that is `thrown unsupported`, uncatchable, or a run-level abort after point 3. RFC 06's
+  follow-up chose `thrown unsupported`, not a run-level abort.
 - **RFC 11, proofs about programs:** relies on limits not being catchable; the rule gives that.
 - **The index** (`docs/frontier/README.md`, headline 1) should say that fuel is already separate in `reval`
   and at `eval_ir`'s top level, and that the `Bool` half moves to RFC 05.
@@ -307,7 +334,8 @@ worth it, since the rule fixes what "unsupported" means for every later layer.
 ## Review: claims checked
 
 Against `7f00e9a` and Julia 1.14.0-rc1 (`~/.juliaup/bin/julia +1.14.0-rc1`, source at tag
-`v1.14.0-rc1`), 2026-12-23. "Main" lines are `origin/main` at `a2da323`.
+`v1.14.0-rc1`), 2026-12-23. "Main" lines are `origin/main` at `a2da323`. The table stays as checked; the
+text above cites lines at `1bde1a2`.
 
 | # | Claim (draft) | Verdict | Evidence |
 |---|---|---|---|
