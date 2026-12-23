@@ -2,35 +2,42 @@
 
 > **Verdict: revise.** 2026-12-23, evening: a research phase with no builds, on branch `rfc/03` (from
 > `rfc/base` at `730fdc7`). Code was read at `main` `1bde1a2`. Line numbers in what this phase added
-> point there, and older text keeps the commit it names.
+> point there, and older text keeps the commit it names. RFC 02 is cited at `rfc/02` `33601eb`.
 > - **Interface style: lenses and zooms, every setter written with record update syntax, and an
->   interface's laws as lemmas beside definitions that compute** (Interfaces). This is (b) with (c) as its
->   spelling. It is not a record of heap operations with law fields that specs compute through, which was
->   (a), the draft's form. `main` already reaches state this way, and it proves: 6 lenses and 10 zooms,
->   with reval's locals through facts' `Indexed`. #910 and #911 fall on definitions made through a
->   record's projections, an instance or a `MonadCore` record. Their workaround, record-literal bodies
->   with the idiomatic form as a lemma, is (a) reduced to (b) and (c).
->   - #910's failing definition also went through `list-semigroup`, an `instance` not marked `abbrev`
+>   interface's laws as lemmas beside definitions that compute** (Interfaces). Of the three styles
+>   compared there, this is (b), lenses and zooms, spelled with (c), setters written with update syntax.
+>   It is not (a), the draft's form: a record of heap operations with law fields that specs compute
+>   through.
+>   - `main` already reaches state this way, and it proves: 6 lenses and 10 zooms, with reval's locals
+>     through facts' `Indexed`.
+>   - The case against (a) rests on the heap. It has one instance, and its spec representation doesn't
+>     change (next bullet), so law fields would buy nothing that lemmas beside the list functions don't.
+>     As an `instance` it would be abstract by design. #911 would touch it only through combinators that
+>     are generic over the record.
+>   - #910's failing definition went through `list-semigroup`, an `instance` not marked `abbrev`
 >     (`Zoo.antt:141`), which AnTT keeps abstract by design. So part of #910 may be a one-word change in
 >     Verne *(inferred, untested)*.
->   - An update of a variable elaborates to the literal, up to unfolding a projection function, so update
->     syntax can't meet #910. `syntax/specs/Parse.antt` already has 42 record updates.
+>   - An update of a variable elaborates to the hand-written literal, up to unfolding a projection
+>     function, so update syntax gives #910 and #911 nothing to fail on. `syntax/specs/Parse.antt`
+>     already has 42 record updates.
 >   - ADR 0003's library route is facts itself, plus a `heap` crate for the code's store.
->   - No Rattle change is needed. Two narrowed asks, which extend #910 and #911, would make (a) usable.
->   - An Opus second opinion, briefed with the sources and not with this conclusion, reached the same
->     recommendation.
-> - **The heap changes representation only below the model,** so the spec needs no barrier for M8.
->   Decision 1 keeps `Process.heap : List Cell`. Collection, presence and the slot map live in the code's
->   store, behind its Rattle contracts. Those contracts are the heap's interface.
+>   - No Rattle change is needed. Two narrowed asks, which extend #910 and #911, would make (a) provable
+>     as an instance.
+> - **The heap changes representation only below the model,** so the spec needs no barrier for the
+>   collector. Decision 1 keeps `Process.heap : List Cell`. Collection, presence and the slot map live in
+>   the code's store, behind its Rattle contracts. Those contracts are the heap's interface. M8's
+>   `Memory` is another matter: a new kind of object, which changes the heap's element type in the spec.
+>   A barrier would have had to change with it (The heap).
 > - **Every item re-forecast at `1bde1a2`** (Follow-up work).
 >   - **Setter rule:** 36 literals of the six state records in the specs and proofs (9 of them `Process`,
 >     up from 6 at `7f00e9a`), 4 of them in proof files, and none written with update syntax. Forecast:
->     at most 7 proof lines change, all to move hand-built start records.
+>     at most 7 proof lines change: two start records move, and one proof rebuilds a `Machine` from its
+>     fields.
 >   - **Interning:** keep it. When RFC 04 adds user calls to reval, route them through `apply`'s dispatch.
 >   - **Collector:** designed over (b), and called between top-level statements. It moves to `s_run`'s
 >     loop head once RFC 02 makes the callers data.
 >   - **What waits for RFC 02:** collection inside calls, the roots as a function of its `State`, and
->     `Machine.antt`'s copy of `apply`.
+>     `s_apply`, its copy of `apply`.
 >
 > **Earlier verdict: revise.** 2026-12-23, Opus review of `7f00e9a`, rechecked against `main` at `941d256`
 > (branch `review/rfc-03`; spikes 1, 2b and 3 run, spike 2 in part).
@@ -234,8 +241,7 @@ Four questions are best settled before the heap's first layer. The review measur
       "so every use needs a bridge lemma".
     - `list-semigroup` is declared `instance pub`, not `instance abbrev pub` (`facts/lemmas/Zoo.antt:141`).
       AnTT's primer: "An instance is abstract like any definition: mark it `abbrev` too if its fields are
-      to compute" (`antt/docs/primer-language.md:194`); the tactics go through "an `instance abbrev`
-      whose fields have computed" (`primer-tactics.md:169`). So the repro mixes a lens with an instance
+      to compute" (`antt/docs/primer-language.md:194`). So the repro mixes a lens with an instance
       that is abstract by design, and the lens half alone isn't shown to fail. *Read; not built.*
     - Workaround: "keep the record-literal definitions, and state the idiomatic form as a lemma
       (`emit-tell`, `raised-tell`)". So `emit` stays a literal, beside
@@ -251,7 +257,7 @@ Four questions are best settled before the heap's first layer. The review measur
   - **ADR 0003** (`1bde1a2`, #941; `adr/0003-build-our-own-surface/README.md`): "Where Rattle's exported
     surface limits us, Verne rebuilds a clean library as its own surface … which reuses Rattle's
     machinery internally". "Gaps only Rattle can close are filed upstream." Its first precedent is
-    `crates/rattle/facts`. It names neither lenses nor #910 nor #911. `AGENTS.md:80-82` points to it.
+    `crates/rattle/facts`. It names neither lenses nor #910 nor #911. `AGENTS.md:79-81` points to it.
   - **facts' own rules:** "a lens that a spec computes through is an `abbrev`", and "instances are
     opaque, so a module that needs one's insides cites a lemma proved beside it"
     (`crates/rattle/facts/README.md:185`, `:167-168`).
@@ -305,12 +311,14 @@ Four decisions, then smaller rules. Each says what the review changed, and what 
    tuples, strings (#744), symbols and immutable structs never go on the heap. *Kept. Taken on `main`
    for struct instances (#818, #820), with every field assigned; `Memory` and `Array` are still to come.*
 3. **State is reached through lenses, and state records are written with record update syntax.**
-   - A state record is made from nothing only by its start function, in the file that defines it.
-   - Every other value of it is an existing value with some fields replaced, `record p { f = x }`, or a
-     lens's `set`.
+   - A state record is made from nothing only where a new one starts (a run's start, a callee's first
+     frame), in the file that defines it.
+   - Every other value of it is an existing value with some fields replaced, `record p { f = x }`. A
+     lens's `set` is written the same way.
    - An action on one part of the state is a `zoom` through that part's lens.
-   - A definition that a contract computes through keeps a body that computes to native operations and
-     record literals. Its interface's laws, and its idiomatic form, are lemmas beside it.
+   - A definition is written in its idiomatic form, as #864 asks. Where the prover forces another shape
+     (#910, #911), it keeps a body that computes to native operations and record literals, and its
+     idiomatic form, or its interface's laws, are lemmas beside it.
 
    *Replaced twice.* The draft made `unfoldable`, with laws, every component that would be re-represented.
    The review replaced that with setters written with update syntax. This phase adds `main`'s lenses
@@ -332,6 +340,20 @@ Four decisions, then smaller rules. Each says what the review changed, and what 
   implementation's business. `Value` gains `ref ℕ`. `===` is handle equality for mutables and stays
   structural for immutables (`I(1, a) === I(1, b)` is `false` for distinct mutables `a` and `b`, in
   `probe.jl`). Immutables can't form cycles without a mutable between them.
+- *At `1bde1a2` the objects are `main`'s, not the draft's.* A heap object is a `pr.Cell`, `{ decl; name;
+  fields : List Value }` with every field assigned (`Process.antt:77-80`), and a mutable is
+  `ref decl cell name` (`base/specs/Lib.antt:50`). The spec's heap is `Process.heap`, and the code's store
+  goes in a `heap` crate with `heap/specs/Heap.antt` ("The collector", below). The draft's
+  `eval/specs/Heap.antt`, its `memory` and `instance` objects and `ref ℕ` were never built.
+- **M8's `Memory` changes the heap's element type.** `Cell` has no case for a `Memory`, whose elements may
+  be unassigned. Adding one changes `heap : List Cell` in the spec, and every spec that reads cells with
+  it: 20 spec lines in `Process.antt`, `Reflect.antt` and `Eval.antt` name `Cell` or its fields (`git
+  grep` at `1bde1a2`), as do 2 proof lines and cell literals such as `Reflect.antt:239`.
+  - That is a new kind of object, not a new representation. A record of heap operations, (a), would change
+    with it too, since a `Memory` needs reads and writes of its own. So it is no argument for a barrier
+    now.
+  - *Where `Memory` goes is M8's to decide:* a `data` of objects with an instance case and a memory case,
+    or a `Cell` whose fields are `Option Value`.
 - **The witness is a `Vec<Seen<Obj>>`, not a ghost field.** The implementation's `Store` holds
   `history: Vec<Seen<Obj>>` (zero bytes per entry), the objects it still keeps, and a serial → slot map
   whose empty parts are dropped. A flat `Vec` indexed by serial would leak about 8 bytes for every
@@ -350,7 +372,7 @@ Four decisions, then smaller rules. Each says what the review changed, and what 
   - *Forecast, at `1bde1a2`:* the code functions that would carry it are the seven in `reflect.rt` that
     read or write cells: `cell_field`, `getprop`, `setprop`, `call_process` and `run_builtin` (`:390`,
     `:402`, `:483`, `:514`, `:537`), and `materialize` and `materialize_all` (`:581`, `:616`). Add
-    `new_cell` (`eval_ir.rt:787`), the tree evaluator's `named_call` (`eval.rt:363`), and the run loop's
+    `new_cell` (`eval_ir.rt:787`), the tree evaluator's `named_call` (`eval.rt:358`), and the run loop's
     invariant.
   - In the spec, the heap is now reached in two places only: `run_builtin_at`, through the lens
     `process_dh` or `state_dh` (`Reflect.antt:309-315`), and `alloc`, from `new_cell` (`Process.antt:107-109`).
@@ -402,14 +424,17 @@ contracts.
 - **Where it is called, before RFC 02:** in `run_stmts` (`lower/src/run.rt:204`), between top-level
   statements, and never inside a call. `run_callee` keeps the caller's frame in a Rust local while the
   callee runs (`eval_ir.rt:542-556`), where no marker can see it.
-  - The roots there are Main's globals, plus the values held by the trace's `uncaught` events: an
-    `Exception` can carry `Value`s, `MethodError`'s arguments for one.
-  - RFC 02's rule "events carry bytes" (render when the event is emitted) would remove that second root.
-- **What RFC 02's frames as data give it** (from `rfc/02` at `0206db3`, `eval/lemmas/Machine.antt:134-146`):
+  - The roots there are Main's globals and `last`, the previous statement's value, which `run_stmts`
+    carries to the end and which can be a `ref` (`run.rt:209`, `:223`, `:232`).
+  - The trace adds none today. An `uncaught` event's exception can hold `Value`s (`method_error`'s
+    arguments, `base/specs/Lib.antt:112`), but `run_one` pushes it and the run stops (`run.rt:183-186`,
+    `:226`, `:235`). Its values become roots only if a session runs on after an error (M11's REPL), unless
+    RFC 02's rule "events carry bytes" lands first.
+- **What RFC 02's frames as data give it** (from `rfc/02` at `33601eb`, `eval/specs/EvalIr.antt:660-673`):
   `State` holds the running `Machine` and `callers : List Suspended`, and each suspended caller has its
   `frame`.
   - So the roots become a plain function of `State`: the globals, and every frame's slots and statement
-    values, the running one's and each caller's.
+    values, the running one's and each caller's (with `last` between statements).
   - The safe point becomes `s_run`'s loop head, so collection can run inside calls.
   - A lens `state_machine : Lens State Machine` would make "a step leaves the callers as they were" an
     instance of `keeps-zoom`. *Inferred.*
@@ -431,38 +456,36 @@ contracts.
 - Write every setter, and every lens's `set`, with record update syntax.
 - Keep an interface's laws as lemmas beside definitions that compute.
 
-That is (b), with (c) as its spelling, and (a)'s laws without (a)'s form.
+That is style (b) below, written in style (c). The laws that style (a) would have kept in a record's
+fields are kept too, as lemmas or as the code store's contracts, without the record.
 - Add a lens only where an action zooms through it or a frame lemma uses it. The maintainer's scope for
   #864's follow-ups is "borrow from the FP stack only where it is useful to us … no machinery we don't
   use" (#919).
 - (a)'s laws go on the code's `Store`, as its contracts, and in the spec as lemmas such as `Indexed`'s
   `ix-other`.
-- An Opus second opinion, given the sources and not this conclusion, recommended the same: update syntax
-  everywhere, `main`'s zooms kept, and (a) out of the specs.
 
 The three styles follow, each with what #910, #911 and ADR 0003 do to it.
 
 - **(a) A record of heap operations with law fields** (`alloc`, `load`, `store`, `reachable`, `collect`,
   and laws such as load after store), with the list model as its instance, which specs compute through.
   The draft and the review gave this as the form for a change of representation.
-  - **#910 falls here.** Its failure is a definition made through a record's projections and an
-    instance. An instance can't be unfolded outside its module, "so every use needs a bridge lemma".
-    - A heap record would put every evaluator's heap access behind such projections.
-    - As an `instance`, for instance search, every operation would be sealed behind a bridge lemma, as
-      `list-<>` is.
+  - **The case against it is the heap's, more than #910's.**
+    - A heap has one instance, and its spec representation doesn't change (below). Law fields pay only
+      for clients that are generic over the record.
     - As an `abbrev` record, the operations compute, as `list-indexed`'s do for reval's locals. But then
-      the tactic proves through the list functions and plain list lemmas, never through the law fields.
-      The laws pay only for clients that are generic over the record, and a heap has one instance.
-    - Load after a store elsewhere has a side condition (`k ≢ h`), so it is a rule the tactic must
-      match, and #910 asks for matching up to unfolding. Opacity with rules like that once left 249
-      goals (`docs/PITFALLS.md:89-92`).
+      the tactic proves through the list functions and plain list lemmas, never through the law fields:
+      the record is `list-indexed` under another name.
+    - As an `instance`, for instance search, it is abstract by design, and every operation needs a bridge
+      lemma, as `list-<>` does. That is the half of #910 its repro shows. The lens half isn't shown to
+      fail (Evidence).
+    - Side conditions aren't the obstacle. In spike 2b the tactic applied a law with a `k ≢ h`
+      condition in a client, given the `k ≢ h` from two `alloc`s (Experiment).
   - **#911 falls here too,** if the operations are generic over the record, as `foldM` over `st-core`
     was.
-  - **ADR 0003** would make the record ours to shape, but it can't make it provable. The gap is in
-    Rattle's tactic, and "gaps only Rattle can close are filed upstream". The library would have to ship
-    a bridge lemma for each operation and each shape of use. A foundation library also owes layered docs
-    and tested laws, here for a class with one instance. #909 deleted facts' unused `Map` on the same day
-    for less.
+  - **ADR 0003** would make the record ours to shape. As an instance, the library would have to ship a
+    bridge lemma for each operation and each shape of use. A gap left in the tactic is Rattle's: "gaps
+    only Rattle can close are filed upstream". A foundation library also owes layered docs and tested
+    laws, here for a class with one instance. #909 deleted facts' unused `Map` on the same day for less.
   - What it would buy, a barrier in the spec for a change of representation, isn't needed (below).
   - #864's convention, "classes as records with erased law fields", is this form for *classes*. facts
     follows it (`MonadCore`, `Semigroup`), and its README already tells a module that needs an
@@ -475,9 +498,9 @@ The three styles follow, each with what #910, #911 and ADR 0003 do to it.
   - **Its payoff is measured but modest so far.** `keeps-zoom` has two uses, each one line
     (`RevalLen.antt:55`, `:243`). The trace's two lenses carry no proof yet: only the unused `emit-tell`
     lemmas mention them.
-  - **A hidden cost:** each lens's `set` is one more literal that lists every field. #864 added the 9th
-    `Process` literal this way (`Process.antt:170`), so it made a new field dearer. Update syntax takes
-    that cost back.
+  - **A hidden cost:** a lens's `set` can be one more literal that lists every field. Two of the six
+    are (`Process.antt:170`, `Eval.antt:82`), and the other four call a setter. #864 added the 9th
+    `Process` literal this way, so it made a new field dearer. Update syntax takes that cost back.
   - **#910** touched (b) only where a definition also went through an *instance*
     (`tell_at … list-semigroup`). Its workaround is in place: `emit` stays a literal, and `emit-tell`
     relates it to `tell_at` (`Process.antt:183-188`).
@@ -493,25 +516,27 @@ The three styles follow, each with what #910, #911 and ADR 0003 do to it.
     of the state determines, with no lemma per action. That serves RFC 10's fuel field, and validity
     (The heap, "The collector").
 - **(c) Setters written with record update syntax** (decision 3, as the review measured it).
-  - **Neither #910 nor #911 can touch it.** An update of a variable, or of a field of one, elaborates to
-    the literal, with each kept field the projection `p.f` (Evidence). That equals the hand literal's
+  - **#910 and #911 have nothing in it to fail on.** An update of a variable, or of a field of one,
+    elaborates to the literal, with each kept field the projection `p.f` (Evidence). That equals the hand literal's
     `Process.globals p` once the projection function is unfolded. The setter's name, and so every rule's
     head, stays the same. That explains spike 1's result: no proof edit (`fda7025`).
   - **Already on `main`:** 42 record updates in `syntax/specs/Parse.antt`, 12 of them whole setters.
     The parser's contracts prove against them (`parser.rt:929-931`).
   - **What it buys:** a new field touches only the record, its start and the code's struct and model
     (8+/3− at `7f00e9a`, `0c457c9`).
-  - **ADR 0003** adds nothing: AnTT's update syntax isn't a thin surface. A presubmit check would be the
-    ADR's "misuse treated as a defect". It is optional, and would flag two things: a state record made
-    from nothing outside its own file, and an update of anything but a variable or a field of one, which
-    elaborates to a `let`.
+  - **ADR 0003** adds nothing: AnTT's update syntax isn't a thin surface. A presubmit check would match
+    the ADR's "misuse and unfindability treated as defects"
+    (`adr/0003-build-our-own-surface/README.md:27-28`). It is optional. Scoped to the six state records, it would flag two things: one made from nothing
+    outside its own file, and an update of one that isn't a variable or a field of one, which elaborates
+    to a `let`. Other records may update compound terms, as `Parse.antt:1902` and `:1940` do.
   - It isn't an alternative to (b). A lens's `set` is a setter and should be written the same way;
     `process_trace`'s `set` lists all five fields today (`Process.antt:170`).
 
 **Why not (a) for the heap: its representation changes below the model.**
 - Decision 1 keeps the spec's `heap : List Cell`, which is only appended to. Collection, presence, the
   history and the slot map belong to the code's `Store`, and the code's `Process` model projects only
-  `objects`. So no spec term changes when the heap's representation does.
+  `objects`. So no spec term changes when the heap's representation does. (M8's `Memory` changes what
+  the heap holds, not how: The heap.)
 - The barrier that (a) was meant to be is the Rattle module boundary of the `heap` crate. Spike 2b's
   clients needed only the store's contracts.
 - Where a spec representation does change (M11's per-module globals, if the spec doesn't keep one list
@@ -537,15 +562,15 @@ The three styles follow, each with what #910, #911 and ADR 0003 do to it.
   `magnify` and `heap_args` (`Reflect.antt:309-315`). `call_full` now has one spec caller
   (`Reflect.antt:313`), not two (#906).
 
-**What would change the answer.** These are asks for the report, not filed (#910 and #911 are "notes
-only"). Neither is needed for the recommendation.
+**What would change the answer.** These are asks of Rattle, written down here and not filed (#910 and
+#911 are "notes only"). Neither is needed for the recommendation.
 - **First, a Verne-side experiment, before any ask of #910.** Mark `list-semigroup` and `list-monoid`
   `instance abbrev pub` (`Zoo.antt:141`, `:177`), and retry #903's definition of `emit` as
   `tell_at process_trace list-semigroup …` against `eval-emit` and `eval_ir-run_program`. One build.
   *Inferred:* the instance half of #910 is AnTT working as documented (`primer-language.md:194`).
-- **Extending #910, only if that still fails:** rule matching and `grind` reduce a projection of a
-  δ-unfolded `abbrev` record literal before matching (`Lens.set process_trace …` inside `tell_at`).
-  File it with a repro that has no instance in it. Then a rule stated over native `set` and `get_elem?`
+- **Extending #910, only if that still fails:** rule matching and `grind` reduce a projection of an
+  `abbrev` record literal reached by unfolding a definition, before matching (`Lens.set process_trace …`
+  inside `tell_at`). File it with a repro that has no instance in it. Then a rule stated over native `set` and `get_elem?`
   (facts' `ix-other-list`) would also fire on a goal written through `Affine.set (Indexed.ix H k)`. (a)
   would then prove as written, and so would `tell_at` as `emit`'s definition.
 - **Extending #911, as filed:** don't count reductions through an `abbrev` record's projections
@@ -567,7 +592,7 @@ only"). Neither is needed for the recommendation.
   from matching the store, and costs `apply`'s implementation a scratch store.
 - **Keep the interning: this phase's choice, by reading.** `apply` still interns the call's tuple type
   into the caller's store and returns it (`EvalIr.antt:217-244` at `1bde1a2`: `m2` at `:222`, and the
-  ambiguity branch at `:241`). Its shape hasn't changed since `7f00e9a` (`:207-231` there), and spike 3's
+  ambiguity branch at `:241`). Its shape hasn't changed since `7f00e9a` (`:207-234` there), and spike 3's
   two answers are still `eval/proofs/Calls.antt:45` and `:72`.
   - Keeping it costs nothing now. RFC 10's review found that a cache hit that still interns the key
     "leaves exactly the store the spec does, since interning a type already present doesn't grow it".
@@ -622,12 +647,15 @@ only"). Neither is needed for the recommendation.
   field dearer and buys nothing until a representation changes. The `keeps` case (rules with side
   conditions) is untested.
 - **The heap's operations as a record with law fields that specs compute through** (style (a), the
-  draft's and the review's form for a change of representation). It runs into #910 and #911 today, and
-  the change of representation it was for happens below the model (Interfaces). It becomes usable if
-  Rattle closes the two asks there. Until then its laws live as lemmas.
+  draft's and the review's form for a change of representation). The change of representation it was
+  for happens below the model, and a heap has one instance (Interfaces). As an `instance` it is abstract
+  by design. Its laws live as lemmas and as the store's contracts. The two asks under Interfaces would
+  make it provable as an instance.
 - **Setters by update syntax without lenses** (style (c) alone, the review's rule). It gives a new field
-  for free, but not the frame rule. `main` has moved past it: its zooms and `keeps-zoom` are what make
-  reval's frame lemmas one line each.
+  for free, but not the frame rule. `main` has moved past it, with zooms and `keeps-zoom` (two
+  one-line uses, `RevalLen.antt:55`, `:243`). Update syntax alone would keep those two by `refl` as well,
+  since `with_process` would replace the process and nothing else *(inferred)*. What lenses add is one rule
+  for every action.
 - **Full CertiKOS layering with contextual refinement.** Far more machinery than one interpreter needs.
 
 ## Experiment
@@ -712,7 +740,8 @@ cores 16–31. Everything below was measured unless it says *forecast*.
   - Until then the code keeps every cell, and the spec's `unsupported` branch for a missing cell needs no
     validity.
   - If it waits, the collector reaches the cell functions through claim 3's weaker reading, at whatever
-    size they have grown to: seven in `reflect.rt` at `1bde1a2`, up from six.
+    size they have grown to: seven in `reflect.rt` at `1bde1a2` (the earlier count of six missed
+    `run_builtin`).
   - Collection between top-level statements needs nothing from RFC 02. Collection inside calls waits for
     its machine.
 - **Before `reval` covers user calls (RFC 04): `apply`'s interning.** Today it is one function's proof.
@@ -759,10 +788,11 @@ the proofs.
   - From this phase, for RFC 02's own text:
     - **Roots:** a function `roots : State → List Value` over the globals and every frame's slots and
       statement values, the running one's and each caller's (`Suspended.frame`).
-    - **Events carry bytes:** RFC 02's own rule. Without it, `uncaught` events are roots as well.
+    - **Events carry bytes:** RFC 02's own rule. It matters for roots only once a session runs on after
+      an uncaught error (M11). Today the run stops at the first, so the trace holds no root.
     - **Update syntax** for the setters of `State` and `Suspended` from the start.
     - **A `state_machine` lens,** so that "a step leaves the callers as they were" is `keeps-zoom`.
-    - **`Machine.antt`'s copy of `apply`** (`s_apply`, `rfc/02`'s `eval/lemmas/Machine.antt:53`) follows
+    - **`s_apply`, RFC 02's copy of `apply`** (`rfc/02`'s `eval/specs/EvalIr.antt:570`), follows
       whichever interning side lands. Keeping the interning, as recommended here, needs no change.
 - **RFC 04, reference semantics and coverage:** names `eval_ir` with the heap as *the* semantics, and keeps
   the tree evaluator a heap-free M4 theorem. On `main` the tree evaluator's `State` already holds the
@@ -787,31 +817,40 @@ the proofs.
 
 ## Would become
 
-Amendments to SPEC.md's heap claims and to #27: claim 3 as equality on the model; presence and validity;
-`Memory` as the primitive; roots; safe points; a `Seen` history; `ids` as a parameter; and `reval`'s
-allocation rule, with boxing decided in scope resolution. A small T2 issue for the setter rule (record
+Amendments to SPEC.md's heap claims, drafted below: claim 3 as equality on the model, presence and
+validity, roots, and safe points. Left to #27's design, and not drafted here: `Memory` as a primitive
+(M8), a `Seen` history, `ids` as a parameter, and `reval`'s allocation rule (Observation levels), with
+boxing decided in scope resolution. A small T2 issue for the setter rule (record
 update syntax, and the start records built in `Calls.antt`, `Refine.antt` and `Front.antt`). A decision
 on `apply`'s interning, with RFC 04. The validity experiment on `main`'s cell functions before #27's
-collector. No `upstream-rattle` case. The two Rattle asks under Interfaces go to the report.
+collector. No `upstream-rattle` case. The two Rattle asks under Interfaces are written there, not filed.
 
 **The sentence for `AGENTS.md`** (the "Rules" list; drafted in this phase, item 5):
 
-> - A state record is made from nothing only by its start function, in the file that defines it. Any
->   other value of it is written `record p { f = x }`, with `p` a variable or a field of one, or is a
->   lens's `set`, so a new field touches no setter and no proof. An action on one part of the state is a
->   `zoom` through that part's lens (facts' `Lens`). A definition that a contract computes through keeps
->   a body of native operations and record literals. Its idiomatic form, or its interface's laws, are
->   lemmas beside it (#910, #911).
+> - In AnTT, a state record is built from nothing only where a new one starts (a run's start, a callee's
+>   first frame), in the file that defines it. Any other value of it is an update, `record p { f = x }`
+>   with `p` a variable or a field of one, and a lens's `set` is written the same way. Then a new field
+>   changes no setter, and a proof only where it rebuilds a record from its fields. An action on one part
+>   of the state is a `zoom` through that part's lens (facts' `Lens`). Write a definition in its idiomatic
+>   form. Where the prover forces another shape (#910, #911), give it a body that computes to native
+>   operations and record literals, and keep the idiomatic form as a lemma beside it.
 
 What each sentence rests on:
-- **"Made from nothing … no proof":** spike 1 measured the setters (`fda7025`, `0c457c9`, at `7f00e9a`).
-  An update of a variable elaborates to the literal, up to unfolding a projection function
-  (`primer-language.md:254`; `antt-refiner/src/record.rs:673-679`). `Parse.antt` has 42 record updates
-  already. Item 1 measures the rule on `main`. *Forecast at `1bde1a2`.*
+- **"Built from nothing … rebuilds a record from its fields":** spike 1 measured the setters (`fda7025`,
+  `0c457c9`, at `7f00e9a`). An update of a variable elaborates to the literal, up to unfolding a
+  projection function (`primer-language.md:254`; `antt-refiner/src/record.rs:673-679`). `Parse.antt` has
+  42 record updates already.
+  - The fresh records on `main` are the `start`s and `call_entry`'s frame (`EvalIr.antt:182`).
+  - `callee-runs` is the one proof that rebuilds a `Machine` from its fields (item 1).
+  - The sentence is about AnTT. The code's struct literals change with a new field whatever the spec
+    does (`process.rt:148`, `eval_ir.rt:347`, `:554`).
+  - Item 1 measures the rule on `main`. *Forecast at `1bde1a2`.*
 - **"An action on one part … `zoom`":** `main`'s 6 lenses and 10 zooms, which prove (Evidence, at
   `1bde1a2`), and #864's convention.
-- **"Keeps a body … lemmas beside it":** #910's and #911's workarounds, which their authors measured on
-  `main` (`emit-tell`, `steps-foldM`).
+- **"Write a definition in its idiomatic form …":** #864's working rule, which makes the idiomatic form
+  the default and keeps "the idiomatic equation as a lemma" only where the prover forces another shape.
+  #910's and #911's workarounds are that exception, measured by their authors on `main` (`emit-tell`,
+  `steps-foldM`).
 
 **The text for `docs/SPEC.md:198-205`** (drafted in this phase; item 5 ties each sentence to its commit
 after the build phase):
@@ -819,35 +858,43 @@ after the build phase):
 > ### Heap and garbage collection
 >
 > Mutable values live in an object store that the interpreter owns, and a value refers to one by handle.
-> Immutable values (numbers, tuples, strings, symbols, and instances of immutable structs) are values,
-> never objects. The model of the store is the sequence of every object ever allocated, indexed by
-> handle: allocation appends, and no handle is reused. The spec never collects.
+> Immutable values (numbers, tuples, symbols and instances of immutable structs) are values, never
+> objects. The spec models the store as the sequence of every object ever allocated, indexed by handle:
+> allocation appends, and no handle is reused. The spec never collects. The implementation's store also
+> knows which objects it still holds, and the spec doesn't see that.
 >
-> - The roots are Main's globals, the slots and statement values of every frame (the running one's and
->   each caller's), and any value an event of the trace holds. Every handle reachable from them names an
->   object that the store still holds, and whose layout matches its type.
+> - The roots are Main's globals and the value of the last top-level statement. Every handle reachable
+>   from them names an object that the store still holds.
 > - Reads and writes act on the model as sequence lookup and update. A read of an object that the store
 >   no longer holds is refused by its precondition, never answered.
 > - A collection never changes the model, and every object reachable from the roots stays held. It runs
->   only where every live value is in a root: between top-level statements, and at the head of the
->   machine's loop once callers are data.
-> - Collection is not observable: `WeakRef` and finalizers aren't supported, and `objectid` and
->   allocation statistics are outside fidelity.
+>   only where every live value is in a root: between top-level statements.
+> - Collection is not observable in Verne: `WeakRef` and finalizers aren't supported, and `objectid` and
+>   allocation statistics are outside fidelity. In Julia they do make it observable.
 
-What each part rests on, and what is measured:
-- **The sequence model, appending, and no reuse:** measured on `main`. `heap : List Cell`, and `alloc`
-  appends (`Process.antt:89-90`, `:107-109`), proved since #818.
-- **Immutables are values:** measured on `main`. Immutable instances are `instance` values, and only
-  mutables are `ref`s (#820).
-- **The roots:** the frames are RFC 02's (`rfc/02`, `Machine.antt:134-146`). The events are `uncaught`'s
-  exceptions at `1bde1a2`, until RFC 02's "events carry bytes" makes them vacuous. *Read.*
-- **Validity, and a refused read:** measured on a toy store by spike 2b (`698defb`), where a load of a
-  dropped object is refused. On `main` it is item 3. *Forecast.*
-- **A collection never changes the model:** measured on a toy store by spike 2 (`b38ad17`,
-  `drop_object` keeps `self.new ≡ self.old`). A collector over roots is item 2. *Forecast.*
-- **Where it runs:** between statements is item 3 *(inferred)*; the loop head is RFC 02's.
-- **Not observable:** `probe.jl` on 1.14.0-rc1 (a dead `WeakRef` reads `nothing`, finalizers run, ids
-  are reused) and RFC 08. *Measured on Julia.*
+When RFC 02's machine lands, the roots add every frame's slots and statement values, the running one's
+and each caller's, and collection may also run at the head of the machine's loop. The text describes
+`main` as it stands when it lands, not a machine still in review.
+
+What each part rests on:
+- **The sequence model, appending, and no reuse:** true of `main`'s spec by definition: `heap : List
+  Cell`, and `alloc` appends (`Process.antt:90`, `:107-109`), since #818. *Read.*
+- **Presence in the store, hidden from the spec:** spike 2b (`698defb`), and the Proposal's heap section.
+- **Immutables are values:** true of `main` by definition. Immutable instances are `instance` values, and
+  only mutables are `ref`s (`base/specs/Lib.antt:43-50`, #820). Strings aren't values on `main` yet
+  (#744), so the text doesn't name them. *Read.*
+- **The roots:** Main's globals and `last` at `1bde1a2` (`lower/src/run.rt:209`, `:223`, `:232`). The
+  trace adds none, since a run stops at its first `uncaught` event (`:183-186`). A session that runs on
+  after an error (M11) would make those events' values roots, unless RFC 02's "events carry bytes" lands
+  first. *Read.*
+- **Validity, and a refused read:** spike 2b on a toy store, where a load of a dropped object is refused.
+  On `main` it is item 3. *Forecast.*
+- **A collection never changes the model:** spike 2 on a toy store (`b38ad17`, `drop_object` keeps
+  `self.new ≡ self.old`). A collector over roots is item 2. *Forecast.*
+- **Where it runs:** between statements, item 3 *(inferred)*.
+- **Not observable in Verne:** a design choice. `probe.jl` on 1.14.0-rc1 shows that Julia's collection is
+  observable (a dead `WeakRef` reads `nothing`, finalizers run, ids are reused), which is why those stay
+  unsupported (RFC 08).
 
 ## Follow-up work
 
@@ -877,21 +924,22 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
        becomes a named `start`.
      - **Lenses.** `process_trace`'s and `state_trace`'s `set`s (`Process.antt:170`, `Eval.antt:82`)
        become `record p { trace = t }`. No new lens is needed for this item.
-     - **Proof lines, forecast at no more than 7.** `callee-runs` (`eval/proofs/Calls.antt:107`, `:109`)
-       rebuilds a `Machine` from its three fields: up to 3 lines. `state0` (`lower/proofs/Refine.antt:4917-4918`)
-       moves to `Reval.antt` as reval's start: 2 lines. `s0` (`lower/proofs/Front.antt:2077-2078`) becomes
-       the tree evaluator's new `start`: 2 lines.
+     - **Proof lines, forecast at no more than 7.**
+       - `callee-runs` (`eval/proofs/Calls.antt:107`, `:109`) rebuilds a `Machine` from its three fields:
+         up to 3 lines.
+       - `state0` (`lower/proofs/Refine.antt:4917-4918`) moves to `Reval.antt` as reval's start: 2 lines.
+       - `s0` (`lower/proofs/Front.antt:2077-2078`) becomes the tree evaluator's new `start`: 2 lines.
      - **No other proof edit is expected.** An update of a variable elaborates to the literal, up to
        unfolding a projection function, and the setters keep their names, so rule heads don't move. Every
-       setter updates a variable. An update of a compound term would become a `let` and isn't allowed by
-       the rule. A new `Machine` field that a
-       call sets (RFC 02's, or RFC 10's fuel) may still add a hypothesis to `callee-runs`, because the code
-       builds the callee's machine field by field (`eval_ir.rt:554`).
+       setter updates a variable. An update of a compound term would become a `let`, and the rule doesn't
+       allow it.
+       - A new `Machine` field that a call sets (RFC 02's, or RFC 10's fuel) may still add a hypothesis
+         to `callee-runs`, because the code builds the callee's machine field by field (`eval_ir.rt:554`).
      - **The new field's cost:** forecast 8+/3−, as at `7f00e9a`. That is the record and `start` in
        `Process.antt`; the struct, its `impl Model` literal and `start` in `process.rt`; and
        `empty_process` (`eval_ir.rt:346-354`).
-     - **Builds:** two or three, unchanged. The brief's stop rule (more than about 50 proof lines) is far
-       off.
+     - **Builds:** two or three, unchanged. Stop and report if the proof edits pass about 50 lines; the
+       forecast is far below that.
    - **Done when:** `bazel build` of `//crates/verne/eval`, `//crates/verne/lower` and `//crates/verne/cli`
      proves with every setter of those records written by update syntax; a plant (a setter that sets the new
      field to 0) is refused; and the RFC states the proof lines edited and the field's cost on `main`.
@@ -938,9 +986,10 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
    - **At `1bde1a2` (research phase, read):**
      - **The code functions** that touch cells are seven in `reflect.rt`: `cell_field` `:390`, `getprop`
        `:402`, `setprop` `:483`, `call_process` `:514`, `run_builtin` `:537`, `materialize` `:581` and
-       `materialize_all` `:616`. `run_builtin` joined when #906 made one builtin runner. Add `new_cell`
-       (`eval_ir.rt:787`), and the tree evaluator's `State.heap` (`eval.rt:47`) with its `named_call`
-       (`:363`). `Process.heap` is still `process.rt:126`.
+       `materialize_all` `:616`. The earlier count of six missed `run_builtin`, which read `p.heap` for
+       `print` at `4b500b9` too (`reflect.rt:535-545`). Add `new_cell` (`eval_ir.rt:787`), and the tree
+       evaluator's `State.heap` (`eval.rt:47`) with its `named_call` (`:358`). `Process.heap` is still
+       `process.rt:126`.
      - **In the spec,** the heap is reached only through `run_builtin_at`'s lens (`Reflect.antt:309-315`)
        and `alloc` (`Process.antt:107-109`).
      - **Under lenses,** the preservation lemmas are forecast at five: `new_cell`, `setprop` (once, for
@@ -948,8 +997,9 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
        definitions need none, once they go through a `machine_defs` lens. That lens is written as an
        `abbrev` record (facts' `compose` is plain `pub`), and the zooms are forecast to need no proof
        edit, since they compute to the same terms *(inferred)*.
-     - **The roots between statements** are Main's globals and the values in the trace's `uncaught`
-       events, unless RFC 02's "events carry bytes" lands first.
+     - **The roots between statements** are Main's globals and `last`, the previous statement's value
+       (`run.rt:209`, `:223`, `:232`), which the item's "only Main's globals" missed. The trace holds no
+       `uncaught` event between statements, since the run stops at one (`run.rt:183-186`).
      - **Forecast unchanged:** 300–800 lines and 5–10 builds **[inferred]**. Collection between statements
        doesn't wait for RFC 02. Collection inside calls does.
    - **Done when:** `eval`, `lower` and `cli` prove with the store in place; `lower/proofs/Refine.antt` and
@@ -972,7 +1022,8 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
        The code's `apply` is `eval_ir.rt:459`, and spike 3's answers are still `Calls.antt:45` and `:72`.
        Its shape hasn't changed since `7f00e9a`, so the forecast stands: under 150 lines and 2–3 builds
        **[inferred]**.
-     - `rfc/02`'s `s_apply` copy (`eval/lemmas/Machine.antt:53`) follows whichever side lands.
+     - `s_apply`, `rfc/02`'s copy of `apply` (`eval/specs/EvalIr.antt:570`), interns as `apply` does and
+       follows whichever side lands.
    - **Done when:** `bazel build //crates/verne/eval` proves the variant with a plant refused, `lower` and
      `cli` pass with no edit, and the RFC states its cost beside "keep interning" and records the choice made.
 5. [ ] **Write the amendments.** In the RFC, give the replacement text for `docs/SPEC.md:198-205` word for word
@@ -990,11 +1041,11 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
 #740's later layers add functions that touch cells before the session starts, they join item 3. Collection
 inside a call needs RFC 02's frames as data (roots as a spec function), which item 3 doesn't attempt.
 
-**What waits for RFC 02** (re-read at `1bde1a2` and `rfc/02` at `0206db3`):
+**What waits for RFC 02** (re-read at `1bde1a2` and `rfc/02` at `33601eb`):
 - Collection inside calls, and the roots as a function of its `State`.
-- `Machine.antt`'s copy of `apply`, which follows item 4.
-- RFC 02's own rule that events carry bytes, which removes `uncaught`'s values from the roots between
-  statements.
+- `s_apply`, its copy of `apply`, which follows item 4.
+- RFC 02's rule that events carry bytes matters for roots only once a session runs on after an uncaught
+  error (M11). Today the run stops at the first.
 
 Items 1, 2 and 4, and item 3 with collection between statements only, wait for nothing.
 
@@ -1074,10 +1125,10 @@ draft's where it gave them. Julia snippets are in `docs/frontier/reviews/03/prob
 | Record update syntax elaborates to the full literal | Confirmed for an update of a variable or a projection of one, up to unfolding the projection function; any other updated term becomes a `let` | `antt/docs/primer-language.md:254`; `antt-refiner/src/record.rs:673-687`, `:134-142` at Rattle `3237c1496`; 42 record updates in `syntax/specs/Parse.antt` |
 | The tactic can't compute through a lens's projections (#910's title) | Partly: it computes through `abbrev` lens records in 10 zooms and `refl` lemmas. #910's repro also goes through `list-semigroup`, an `instance` not marked `abbrev`, which AnTT keeps abstract by design | `eval/proofs/EvalIr.antt:67-71`; `RevalLen.antt:55`, `:243`; `Zoo.antt:141`; `primer-language.md:194` |
 | `emit-tell`, `raised-tell` serve the proofs | No: nothing uses them, nor the trace lenses beyond them | `git grep` at `1bde1a2` |
-| `grind` hits its depth limit through a `MonadCore` record (#911) | Confirmed as reported; not re-run | #911; `steps-foldM` in `lower/specs/Run.antt` |
+| `grind` hits its depth limit through a `MonadCore` record (#911) | As reported; not re-run | #911; `steps-foldM` in `lower/specs/Run.antt` |
 | ADR 0003 addresses lenses or tactic gaps | No: it names `#[test]`, lemma libraries and std, and sends tactic gaps upstream | `adr/0003-build-our-own-surface/README.md` |
 | facts' `compose` can be computed through | No: it is plain `pub` | `crates/rattle/facts/lemmas/Lens.antt:24` |
 | `call_full` has two spec callers | Now one | `Reflect.antt:313`; `builtins.rt:1766` is the code's contract |
 | `apply` interns into the caller's store (`EvalIr.antt:207-212`) | Confirmed, now `:217-244` | `:221-222`, `:241`; spike 3's answers still `Calls.antt:45`, `:72` |
-| Six code functions in `reflect.rt` touch cells | Now seven: `run_builtin` reads `p.heap` | `reflect.rt:390-616` |
+| Six code functions in `reflect.rt` touch cells | Seven: the count of six missed `run_builtin`, which read `p.heap` at `4b500b9` too (`:535-545`) | `reflect.rt:390-616` |
 | `state0` at `Refine.antt:5194`, `s0` at `Front.antt:2199` | Moved | `Refine.antt:4917-4918`, `Front.antt:2077-2078` |
