@@ -1,6 +1,6 @@
 # nat_testing: generators of Nats for tests
 
-Generators of [`Nat`](..)s and the shifts their operations take, as [`check`](../../check)`::Gen`s,
+Generators of [`Nat`](..)s and the shifts their operations take, as [`check`](../../rattle/check)`::Gen`s,
 for the laws of `nat` and of the crates built on it ([`crates/nat/laws`](../laws),
 [`crates/bigint/laws`](../../bigint/laws)). [`tools/python/difftest.py`](../../../tools/python/difftest.py) draws
 the same distributions (`gen_nat`, `gen_shift`) from its own stream, so a law and the comparison with

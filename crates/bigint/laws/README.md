@@ -1,7 +1,7 @@
 # laws: the laws of bigint's `BigInt`, as property tests
 
 This package states the laws of [`bigint`](../README.md)'s operations as
-[`check`](../../check/README.md) properties, with [`expect`](../../expect/README.md)'s matchers on the
+[`check`](../../rattle/check/README.md) properties, with [`expect`](../../rattle/expect/README.md)'s matchers on the
 integers themselves: `BigInt` has `PartialEq` and `Show`, so a failure shows both values in decimal.
 Like [`nat`'s laws](../../nat/laws/README.md), it is a crate of tests only, apart from the library.
 `bigint` has no tests of its own beside these.

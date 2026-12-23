@@ -1,7 +1,7 @@
 # laws: the laws of nat's `Nat`, as property tests
 
-This package states the laws of [`nat`](../README.md)'s operations as [`check`](../../check/README.md)
-properties, written with [`expect`](../../expect/README.md)'s `note!` and `verify_that!`. It is a
+This package states the laws of [`nat`](../README.md)'s operations as [`check`](../../rattle/check/README.md)
+properties, written with [`expect`](../../rattle/expect/README.md)'s `note!` and `verify_that!`. It is a
 crate of tests only, apart from `nat`, so that `nat` itself stays `#![total]` (the crate's own
 comment). Its numbers come from [`nat_testing`](../testing/src/lib.rt), which is built on `nat`, so
 as a test dependency of `nat` it would be a build cycle ([PITFALLS](../../../docs/PITFALLS.md)).

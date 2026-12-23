@@ -143,11 +143,11 @@ belongs to.
   that calls `check`'s generators. A test with `assert_that!` declares `always io { ⊤ }`.
 - **A generator's value is a fact only if the generator says so:** `check`'s `Gen` has `gives`, and
   each constructor names its fields, so `words(1, 9).draw(c)` gives `1 ≤ x ≤ 9`.
-- **A library's tests that use `expect`** live in a package of their own (`crates/check/tests`)
+- **A library's tests that use `expect`** live in a package of their own (`crates/rattle/check/tests`)
   when `expect`'s tests use the library: test dependencies are built with the library, so the two
   would be a cycle.
 - **Reading a file in a test:** there is no `include_bytes!`, and `rattle_test` takes no data. Use
-  `rattle_files` and `testfiles` (`crates/testfiles/README.md`). No spaces in the file's path.
+  `rattle_files` and `testfiles` (`crates/rattle/testfiles/README.md`). No spaces in the file's path.
 - **A mutation run of a library runs only its own tests,** not its users': cover it in its own tests.
 
 ## Crates and the build

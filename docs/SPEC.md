@@ -244,7 +244,7 @@ functional claim is that it prints the output trace that `run` gives.
 | M0 Foundations | None. Toolchain, build, conformance harness. |
 | M1 Lexer | All tokens of Julia source, ASCII identifiers first and Unicode after |
 | M2 Parser | Expressions, statements, definitions, as JuliaSyntax's green tree |
-| M3 Test matchers | None. A matcher library for Rattle tests (`crates/expect`), and the lexer's and parser's tests rewritten with it |
+| M3 Test matchers | None. A matcher library for Rattle tests (`crates/rattle/expect`), and the lexer's and parser's tests rewritten with it |
 | M4 Expressions | `Int64`, `Float64`, `Bool`, `Nothing`, arithmetic, comparison, `println` of these |
 | M5 Lowering and control flow | Variables, scopes, `if`, `while`, `for` over ranges, `&&`, short functions, `let`, `begin` |
 | M6 Types | `abstract type`, `struct`, `mutable struct`, tuples, unions, `isa`, `<:`, `typeof` |

@@ -108,7 +108,7 @@ class TablesTest(unittest.TestCase):
             self.assertEqual(set(spec["ops"]), driver_ops, f"{crate}: difftest.py and the driver")
 
     def test_edges_and_limit_match_check(self):
-        source = (difftest.ROOT / "crates/check/src/lib.rt").read_text()
+        source = (difftest.ROOT / "crates/rattle/check/src/lib.rt").read_text()
         block = source[source.index("const EDGES"):]
         block = block[block.index("= [") + 3:block.index("];")]
         edges = [int(v.replace("_", ""), 0) for v in re.findall(r"0x[0-9a-f_]+|\d+", block)]
