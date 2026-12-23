@@ -436,16 +436,60 @@ fn set_value(vs: &[Value], k: usize, v: &Value) -> Vec<Value>
     out
 }
 
-/// `setproperty!(u, :x, v)` (`rf.setprop`, #740): a mutable instance's untyped field set in its cell.
-fn setprop(u: &Value, w: &Value, v: &Value, ds: &Defs, h: &mut Vec<Cell>) -> Outcome
-    ensures { result ≡ (rf.setprop u.now w.now v.now ds.now h.old).0 }
-    ensures heap { h.new ≡ (rf.setprop u.now w.now v.now ds.now h.old).1 }
+/// Declaration `d`'s field `k`'s type's handle (`rf.ftype_handle`, #740).
+fn ftype_handle(ds: &Defs, d: u32, k: usize) -> Option<u32>
+    ensures { result ≡ rf.ftype_handle ds.now d k }
+{
+    if (d as usize) < ds.decls.len() {
+        if k < ds.decls[d as usize].ftypes.len() {
+            return Some(ds.decls[d as usize].ftypes[k]);
+        }
+    }
+    None
+}
+
+/// Whether `v` is of the type with handle `f`, its type interned (`rf.isa_h`, #740).
+fn isa_h(f: u32, v: &Value, ds: &mut Defs) -> bool
+    ensures { result ≡ (rf.isa_h f v.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_h f v.now ds.old).1 }
+{
+    match typeof_value(&mut ds.store, v) {
+        Some(k) => {
+            if k >= 4294967296 {
+                return false;
+            }
+            is_subtype(&ds.store, &ds.decls, k as u32, f)
+        }
+        None => false,
+    }
+}
+
+/// Whether field `k` of declaration `d` takes `v` as it is (`rf.field_takes`, #740).
+fn field_takes(ds: &mut Defs, d: u32, k: usize, v: &Value) -> bool
+    ensures { result ≡ (rf.field_takes ds.old d k v.now).0 }
+    ensures defs { ds.new ≡ (rf.field_takes ds.old d k v.now).1 }
+{
+    if untyped_field(ds, d, k) {
+        return true;
+    }
+    match ftype_handle(ds, d, k) {
+        Some(f) => isa_h(f, v, ds),
+        None => false,
+    }
+}
+
+/// `setproperty!(u, :x, v)` (`rf.setprop`, #740): a mutable instance's field set in its cell, if it
+/// takes `v` as it is.
+fn setprop(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.setprop u.now w.now v.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.setprop u.now w.now v.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.setprop u.now w.now v.now ds.old h.old).1.1 }
 {
     if let (Value::Ref(d, c, n), Value::Symbol(x)) = (u, w) {
         let fs = fields_of(&ds.decls, *d);
         return match find_field(&fs, x) {
             Some(k) => {
-                if !untyped_field(ds, *d, k) {
+                if !field_takes(ds, *d, k, v) {
                     return Outcome::Thrown(Exception::Unsupported);
                 }
                 let i = *c as usize;

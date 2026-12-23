@@ -194,46 +194,65 @@ getprop (ref d c n) (symbol x) ds h = elim (find_field (fields_of (Defs.decls ds
 ]
 getprop v w ds h = (getproperty_of v w ds).0
 
--- Whether declaration `d`'s field `k` is untyped (`Any`): it takes any value. A typed field needs
--- `convert`, which isn't modelled yet.
+-- Whether declaration `d`'s field `k` is untyped (`Any`): it takes any value.
 abbrev pub untyped_field : Defs → ℕ → ℕ → Bool
 untyped_field ds d k = elim (get_elem? (Defs.decls ds) d) [
   | some dc ↦ elim (get_elem? (Decl.ftypes dc) k) [ | some f ↦ is_any (Defs.store ds) f | none ↦ false ]
   | none ↦ false
 ]
 
+-- Declaration `d`'s field `k`'s type's handle.
+abbrev pub ftype_handle : Defs → ℕ → ℕ → Option ℕ
+ftype_handle ds d k = elim (get_elem? (Defs.decls ds) d) [ | some dc ↦ get_elem? (Decl.ftypes dc) k | none ↦ none ]
+
+-- Whether `v` is of the type whose handle is `f`: its type, interned, a subtype (`isa_of`'s test), and
+-- the definitions after.
+abbrev pub isa_h : ℕ → Value → Defs → Bool × Defs
+isa_h f v ds = (elim (t.typeof_v (Defs.store ds) v).1 [
+    | some k ↦ ltb k (2 ^ 32) && sa.is_sub (t.typeof_v (Defs.store ds) v).0 (Defs.decls ds) k f
+    | none ↦ false
+  ], d.with_store (t.typeof_v (Defs.store ds) v).0 ds)
+
+-- Whether field `k` of declaration `d` takes `v` as it is (#740, convert layer 3a): an untyped field
+-- takes any value, a typed one a value of its type. A value it would `convert` isn't supported yet:
+-- Julia's `a.x = v` has `v` as its value, not `setproperty!`'s converted one (#826).
+abbrev pub field_takes : Defs → ℕ → ℕ → Value → Bool × Defs
+field_takes ds d k v = cond (untyped_field ds d k) (true, ds)
+  (elim (ftype_handle ds d k) [ | some f ↦ isa_h f v ds | none ↦ (false, ds) ])
+
 -- Setting a field that exists on an immutable instance: Julia's error; on any other value, not supported.
 abbrev pub immutable_error : Value → Outcome
 immutable_error (instance d n t) = thrown (error_exception (bytes "setfield!: immutable struct of type " ++ n ++ bytes " cannot be changed"))
 immutable_error other = thrown unsupported
 
--- `setproperty!(u, :x, v)`: a mutable instance's untyped field set in its cell, the value `v`; a field
--- that isn't there is `FieldError`, as `getproperty` has it, on any value; one that is, on an immutable
--- instance, Julia's `setfield!` error.
-abbrev pub setprop : Value → Value → Value → Defs → List Cell → Outcome × List Cell
+-- `setproperty!(u, :x, v)`: a mutable instance's field set in its cell, if it takes `v` as it is
+-- (`field_takes`), the value `v`; and the definitions and heap after. A field that isn't there is
+-- `FieldError`, as `getproperty` has it, on any value; one that is, on an immutable instance, Julia's
+-- `setfield!` error.
+abbrev pub setprop : Value → Value → Value → Defs → List Cell → Outcome × (Defs × List Cell)
 setprop (ref d c n) (symbol x) v ds h = elim (find_field (fields_of (Defs.decls ds) d) x 0) [
-  | some k ↦ cond (untyped_field ds d k) (elim (get_elem? h c) [
-      | some cl ↦ (ok v, set h c (record { decl = Cell.decl cl; name = Cell.name cl; fields = set (Cell.fields cl) k v }))
-      | none ↦ (thrown unsupported, h)
-    ]) (thrown unsupported, h)
-  | none ↦ (thrown (field_error n x (fields_of (Defs.decls ds) d)), h)
+  | some k ↦ cond (field_takes ds d k v).0 (elim (get_elem? h c) [
+      | some cl ↦ (ok v, ((field_takes ds d k v).1, set h c (record { decl = Cell.decl cl; name = Cell.name cl; fields = set (Cell.fields cl) k v })))
+      | none ↦ (thrown unsupported, ((field_takes ds d k v).1, h))
+    ]) (thrown unsupported, ((field_takes ds d k v).1, h))
+  | none ↦ (thrown (field_error n x (fields_of (Defs.decls ds) d)), (ds, h))
 ]
-setprop u w v ds h = (elim (getproperty_of u w ds).0 [ | ok y ↦ immutable_error u | thrown e ↦ thrown e ], h)
+setprop u w v ds h = (elim (getproperty_of u w ds).0 [ | ok y ↦ immutable_error u | thrown e ↦ thrown e ], (ds, h))
 
 abbrev pub on2h : (Value → Value → Defs → List Cell → Outcome) → List Value → Defs → List Cell → Outcome
 on2h f (v ∷ w ∷ []) ds h = f v w ds h
 on2h f vs ds h = thrown unsupported
 
-abbrev pub on3h : (Value → Value → Value → Defs → List Cell → Outcome × List Cell) → List Value → Defs → List Cell → Outcome × List Cell
+abbrev pub on3h : (Value → Value → Value → Defs → List Cell → Outcome × (Defs × List Cell)) → List Value → Defs → List Cell → Outcome × (Defs × List Cell)
 on3h f (u ∷ w ∷ v ∷ []) ds h = f u w v ds h
-on3h f vs ds h = (thrown unsupported, h)
+on3h f vs ds h = (thrown unsupported, (ds, h))
 
 -- A process operation `n` on `vs`, with the definitions `ds` and the heap `h`: its outcome, and the
 -- definitions and the heap after.
 abbrev pub call_process : List ℕ → List Value → Defs → List Cell → Outcome × (Defs × List Cell)
 call_process n vs ds h =
   cond (eqb (b.op_of n) 45) (on2h getprop vs ds h, (ds, h))
-    (cond (eqb (b.op_of n) 46) ((on3h setprop vs ds h).0, (ds, (on3h setprop vs ds h).1))
+    (cond (eqb (b.op_of n) 46) (on3h setprop vs ds h)
       ((call_defs n vs ds).0, ((call_defs n vs ds).1, h)))
 
 -- ---- Printing mutable instances (#740, mutable structs layer 2c)
