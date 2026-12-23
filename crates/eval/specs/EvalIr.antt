@@ -9,7 +9,7 @@
 -- A function as a value, and a callee other than a builtin's name, aren't supported yet.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
 from native.Bool use eqb, ltb, leb
-from native.List use length, get_elem?, get_or, set, replicate
+from native.List use length, get_elem?, get_or, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌, not
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
@@ -180,11 +180,19 @@ prog_bodies (some bs) = bs
 unfoldable pub call_type : List Node → Value → List Value → List Node × Option ℕ
 call_type store fv vs = t.typeof_v store (tuple (of_list (fv ∷ vs)))
 
+-- A call's arguments as body `body` takes them (#739): those past its fixed ones packed into one tuple,
+-- its last argument, when it is `isva`; else exactly its count. `none` if they don't fit.
+abbrev pub args_for : CodeInfo → List Value → Option (List Value)
+args_for body vs = cond (CodeInfo.isva body)
+  (cond (leb 2 (CodeInfo.nargs body) && leb (CodeInfo.nargs body - 2) (length vs))
+    (some (take (CodeInfo.nargs body - 2) vs ++ (tuple (of_list (drop (CodeInfo.nargs body - 2) vs)) ∷ []))) none)
+  (cond (eqb (CodeInfo.nargs body) (suc (length vs))) (some vs) none)
+
 -- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body
 -- run by `r`; `MethodError` if no method applies, with the closest candidates, or the call is ambiguous
 -- (#642).
--- The store must be well formed and addressable, as `dispatch` needs; a method whose arguments aren't
--- the call's count (a `Vararg` one) isn't supported yet.
+-- The store must be well formed and addressable, as `dispatch` needs. A method that is `isva` (#739)
+-- takes the arguments past its fixed ones as one tuple (`args_for`).
 abbrev pub apply : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Value
 apply r bs dl fv vs m =
   let p = Machine.process m in
@@ -197,8 +205,10 @@ apply r bs dl fv vs m =
         (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (Machine.world m) ct) [
           | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
               | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
-                  | some body ↦ cond (eqb (CodeInfo.nargs body) (suc (length vs)))
-                      (returned_from (r body (call_entry body (fv ∷ vs) m2)) m2) (fail unsupported, m2)
+                  | some body ↦ elim (args_for body vs) [
+                      | some xs ↦ returned_from (r body (call_entry body (fv ∷ xs) m2)) m2
+                      | none ↦ (fail unsupported, m2)
+                    ]
                   | none ↦ (fail unsupported, m2)
                 ]
               | none ↦ (fail unsupported, m2)
@@ -344,20 +354,25 @@ declare_m f m =
     (fail unsupported, m)
 
 -- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655).
-abbrev pub define_vals : ℕ → List Value → ℕ → MS Machine Control
-define_vals dl vs b m =
+abbrev pub define_vals : ℕ → List Value → ℕ → Bool → MS Machine Control
+define_vals dl vs b va m =
   let p = Machine.process m in
   elim (d.type_handles vs []) [
-    | some hs ↦ (cond (d.define_defs (Process.defs p) dl hs b).1 (done next) (fail unsupported),
-        with_process (pr.set_defs (d.define_defs (Process.defs p) dl hs b).0 p) m)
+    | some hs ↦ (cond (d.define_defs (Process.defs p) dl hs b va).1 (done next) (fail unsupported),
+        with_process (pr.set_defs (d.define_defs (Process.defs p) dl hs b va).0 p) m)
     | none ↦ (fail unsupported, m)
   ]
 
--- `define_method f ts b`: a method of the function `f`, its arguments' types read from `ts`.
-abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → MS Machine Control
-define_m ci f ts b m =
+-- Whether body `b` of a program's takes the rest of a call's arguments as a tuple (#739).
+abbrev pub isva_at : Option (List CodeInfo) → ℕ → Bool
+isva_at bs b = elim (get_elem? (prog_bodies bs) b) [ | some ci ↦ CodeInfo.isva ci | none ↦ false ]
+
+-- `define_method f ts b`: a method of the function `f`, its arguments' types read from `ts`, the last
+-- the rest's if the body is `isva`, `va`.
+abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
+define_m ci f ts b va m =
   elim (d.fn_decl (find f (Process.globals (Machine.process m)))) [
-    | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals dl vs b) m
+    | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals dl vs b va) m
     | none ↦ (fail unsupported, m)
   ]
 
@@ -373,7 +388,7 @@ step_with r bs ci i unreachable = throw unsupported
 step_with r bs ci i (newvar s) = λ m. (done next, put_slot s none m)
 step_with r bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
 step_with r bs ci i (declare_function f) = declare_m f
-step_with r bs ci i (define_method f ts b) = define_m ci f ts b
+step_with r bs ci i (define_method f ts b) = define_m ci f ts b (isva_at bs b)
 step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
 
 -- ---- Running

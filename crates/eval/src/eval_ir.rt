@@ -544,13 +544,10 @@ fn apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, depth: u32, bodies:
                 return Valued::Fail(Exception::Unsupported);
             }
             let body = &bs[b];
-            if body.nargs == 0 {
-                return Valued::Fail(Exception::Unsupported);
+            match args_for(body, vs) {
+                Some(xs) => run_callee(body, fv, &xs, m, depth, bodies, fuel),
+                None => Valued::Fail(Exception::Unsupported),
             }
-            if body.nargs - 1 != vs.len() {
-                return Valued::Fail(Exception::Unsupported);
-            }
-            run_callee(body, fv, vs, m, depth, bodies, fuel)
         }
         Dispatched::NoMethod => {
             let name = fn_name(fv);
@@ -572,6 +569,31 @@ fn apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, depth: u32, bodies:
             let (cs, tail) = ambiguity(&mut m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, &app);
             Valued::Fail(Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail))))
         }
+    }
+}
+
+/// A call's arguments as `body` takes them (`spec.args_for`, #739): those past its fixed ones packed
+/// into one tuple when it is `isva`; else exactly its count; none if they don't fit.
+fn args_for(body: &CodeInfo, vs: &[Value]) -> Option<Vec<Value>>
+    ensures { result ≡ spec.args_for body.now vs.now }
+{
+    if body.isva {
+        if body.nargs < 2 {
+            return None;
+        }
+        if body.nargs - 2 > vs.len() {
+            return None;
+        }
+        let (fixed, rest) = vs.split_at(body.nargs - 2);
+        let mut xs = fixed.to_vec();
+        xs.push(Value::Tuple(rest.to_vec()));
+        Some(xs)
+    } else if body.nargs == 0 {
+        None
+    } else if body.nargs - 1 == vs.len() {
+        Some(vs.to_vec())
+    } else {
+        None
     }
 }
 
@@ -715,11 +737,23 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
     }
 }
 
+/// Whether body `b` of a program's takes the rest of a call's arguments as a tuple (`spec.isva_at`, #739).
+fn isva_at(bodies: &Option<Vec<CodeInfo>>, b: usize) -> bool
+    ensures { result ≡ spec.isva_at bodies.now b }
+{
+    match bodies {
+        Some(bs) => {
+            if b < bs.len() { bs[b].isva } else { false }
+        }
+        None => false,
+    }
+}
+
 /// `define_method f ts b` (`spec.define_m`): a method of the function `f`, its arguments' types read
 /// from `ts` as values (#655).
-fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, m: &mut Machine) -> Stepped
-    ensures { result ≡ (spec.define_m ci.now f.now ts.now b m.old).0 }
-    ensures { m.new ≡ (spec.define_m ci.now f.now ts.now b m.old).1 }
+fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_m ci.now f.now ts.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_m ci.now f.now ts.now b va m.old).1 }
 {
     let k = find(&m.process.globals, f);
     let Some(dl) = define::fn_decl(&k) else {
@@ -732,7 +766,7 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, m: &mut Machin
     let Some(hs) = define::type_handles(&vs) else {
         return Stepped::Fail(Exception::Unsupported)
     };
-    if define::define(&mut m.process.defs, dl, hs, b) {
+    if define::define(&mut m.process.defs, dl, hs, b, va) {
         Stepped::Done(Control::Next)
     } else {
         Stepped::Fail(Exception::Unsupported)
@@ -783,7 +817,7 @@ pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bod
             Stepped::Done(Control::Next)
         }
         Stmt::DeclareFunction(f) => declare_stmt(f, m),
-        Stmt::DefineMethod(f, ts, b) => define_stmt(ci, f, ts, *b, m),
+        Stmt::DefineMethod(f, ts, b) => define_stmt(ci, f, ts, *b, isva_at(bodies, *b), m),
         Stmt::LatestWorld => {
             m.world = m.process.defs.world;
             Stepped::Done(Control::Next)

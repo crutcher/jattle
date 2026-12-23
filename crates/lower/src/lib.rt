@@ -40,12 +40,18 @@ impl Model for Kind {
 pub enum PType {
     Name(Vec<u8>),
     Curly(Vec<u8>, Vec<Vec<u8>>),
+    /// The last parameter takes the rest of a call's arguments (#739): `ys...`, `Vararg{Any}`.
+    VaAny,
+    /// `ys::T...`, `Vararg{T}`, with `T` a name.
+    Va(Vec<u8>),
 }
 
 impl Model for PType {
     ghost Value = { ds.PType };
     ghost Name = { ds.tname };
     ghost Curly = { ds.tcurly };
+    ghost VaAny = { ds.tva_any };
+    ghost Va = { ds.tva };
 }
 
 /// Names, copied.
@@ -75,6 +81,12 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
             let mut head: Vec<u8> = Vec::new();
             base::print::append(&mut head, h);
             Some(PType::Curly(head, copy_names(ns)))
+        }
+        Some(PType::VaAny) => Some(PType::VaAny),
+        Some(PType::Va(x)) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, x);
+            Some(PType::Va(out))
         }
         None => None,
     }
@@ -765,8 +777,57 @@ fn param_shape(h: Expr, rev: Vec<Expr>) -> Core
             if rev.len() == 0 { Core::Param(x, None) } else { Core::Bad }
         }
         Expr::Head(hd, _) => {
-            if same_head(hd, Head::Token(TokenKind::ColonColon)) { param_typed(rev) } else { Core::Bad }
+            if same_head(hd, Head::Token(TokenKind::ColonColon)) {
+                param_typed(rev)
+            } else if same_head(hd, Head::Splat) {
+                param_splat(rev)
+            } else {
+                Core::Bad
+            }
         }
+        _ => Core::Bad,
+    }
+}
+
+/// A parameter that takes the rest of a call's arguments, its one argument given (`ds.param_splat`, #739):
+/// `ys...`, or `ys::T...` with `T` a name.
+fn param_splat(rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.param_splat (reverse rev) }
+{
+    if rev.len() != 1 {
+        return Core::Bad;
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(e) => {
+            let (h, args) = spine(e);
+            match h {
+                Expr::Sym(x, _) => {
+                    if args.len() == 0 { Core::Param(x, Some(PType::VaAny)) } else { Core::Bad }
+                }
+                Expr::Head(hd, _) => {
+                    if same_head(hd, Head::Token(TokenKind::ColonColon)) { splat_typed(args) } else { Core::Bad }
+                }
+                _ => Core::Bad,
+            }
+        }
+        None => Core::Bad,
+    }
+}
+
+/// `ys::T...`'s parts, given the latest first (`ds.splat_typed`).
+fn splat_typed(rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.splat_typed (reverse rev) }
+{
+    if rev.len() != 2 {
+        return Core::Bad;
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(x, _)) => match rest.pop() {
+            Some(Expr::Sym(t, _)) => Core::Param(x, Some(PType::Va(t))),
+            _ => Core::Bad,
+        },
         _ => Core::Bad,
     }
 }
