@@ -812,11 +812,18 @@ call-step lin lp md xs ys t fname ops vs m s cl is h st agree room =
 abbrev pub vcall : (lw.Ctx → Res → lw.Build → LOperand × lw.Build) → lw.Ctx → Module → List ℕ → List Res → lw.Build → LOperand × lw.Build
 vcall go c md fname args b = let vr = lw.values go c args b in lw.emit (l_call (l_global md fname ∷ vr.0)) vr.1
 
--- Its code does what `call_vals` of `values_r` does: each argument's flow, then the builtin's.
-pub vcall-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (md : Module) (fname : List ℕ) (args : List Res)
-    → Callable md fname → Each (NodeSim n f c rc) args
-    → Simulates c rc (vcall (lw.cmp n) c md fname args) (λ s. rv.call_vals fname (rv.values_r (rv.reval f) rc args s))
-vcall-sim n f c rc md fname args cl each b =
+-- A call of `md.fname` on the arguments' values, whose last step `reval` runs as `K` (#804): its code does
+-- what `K` of `values_r` does, given that the call statement simulates `K` on values (`step`) and that `K`
+-- passes on how the arguments stopped.
+pub vcall-by : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (md : Module) (fname : List ℕ) (args : List Res)
+    (K : rv.Vals × rv.RState → rv.Flow × rv.RState) → ((x : rv.Flow) (s : rv.RState) → K (rv.stopped x, s) ≡ (x, s))
+    → ((lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value) (m : Machine) (s : rv.RState)
+        → Linear.items lin ≡ xs ++ (item t (l_call (l_global md fname ∷ ops)) ∷ ys) → ordered lin ≡ true
+        → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (Machine.frame m))
+        → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (K (rv.got vs, s)).0 (K (rv.got vs, s)).1)
+    → Each (NodeSim n f c rc) args
+    → Simulates c rc (vcall (lw.cmp n) c md fname args) (λ s. K (rv.values_r (rv.reval f) rc args s))
+vcall-by n f c rc md fname args K kst step each b =
   let vr = lw.values (lw.cmp n) c args b in
   let callst = l_call (l_global md fname ∷ vr.0) in
   let em = lw.emit callst vr.1 in
@@ -835,24 +842,32 @@ vcall-sim n f c rc md fname args cl each b =
     let j2 : count (lw.Build.items em.1) + 1 ≡ count xs + 2 = grind (items-em, count-append xs (item t callst ∷ [])) in
     let v1 = vsim.1 (item t callst ∷ post) lin m s shape h same room1 (room-at c vr.1 em.1 m m s s rm (λ lt. grind) refl refl)
       (in-range-at vr.1 em.1 lin lab (λ lt. grind)) tg in
-    let core : Sim lin lp J (count xs + 2) (l_temp t) m (rv.call_vals fname VV).0 (rv.call_vals fname VV).1 =
+    let core : Sim lin lp J (count xs + 2) (l_temp t) m (K VV).0 (K VV).1 =
       elim VV.0 as (λ vv. VV.0 ≡ vv → VSim lin lp J (count xs + 1) vr.0 m vv VV.1
-          → Sim lin lp J (count xs + 2) (l_temp t) m (rv.call_vals fname (vv, VV.1)).0 (rv.call_vals fname (vv, VV.1)).1) [
+          → Sim lin lp J (count xs + 2) (l_temp t) m (K (vv, VV.1)).0 (K (vv, VV.1)).1) [
         | rv.got vs ↦ λ e w1.
             let room2 : count xs < length (Frame.values (Machine.frame w1.1)) = grind (room, items-em, count-append xs (item t callst ∷ []), w1.6) in
             sim-then lin lp J (count xs + 1) (count xs + 2) (l_temp t) m w1.1 w1.0 _ _ le w1.2 w1.5 w1.6 w1.7
-              (call-step lin lp md xs post t fname vr.0 vs w1.1 VV.1 cl shape h w1.3 w1.4 room2)
+              (step lin lp xs post t vr.0 vs w1.1 VV.1 shape h w1.3 w1.4 room2)
         | rv.stopped fl ↦ λ e w1. elim fl as (λ g. fl ≡ g → VSim lin lp J (count xs + 1) vr.0 m (rv.stopped g) VV.1
-              → Sim lin lp J (count xs + 2) (l_temp t) m (rv.call_vals fname (rv.stopped g, VV.1)).0 (rv.call_vals fname (rv.stopped g, VV.1)).1) [
-            | rv.threw y ↦ λ eg w2. w2
+              → Sim lin lp J (count xs + 2) (l_temp t) m (K (rv.stopped g, VV.1)).0 (K (rv.stopped g, VV.1)).1) [
+            | rv.threw y ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst (rv.threw y) VV.1)) w2
             | rv.value x ↦ λ eg w2. absurd (values-stops (rv.reval f) rc args s x (e ∙ ap rv.stopped eg))
-            | rv.broke ↦ λ eg w2. w2
-            | rv.continued ↦ λ eg w2. w2
-            | rv.returned x ↦ λ eg w2. w2
-            | rv.starved ↦ λ eg w2. tt
+            | rv.broke ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst (rv.broke) VV.1)) w2
+            | rv.continued ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst (rv.continued) VV.1)) w2
+            | rv.returned x ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst (rv.returned x) VV.1)) w2
+            | rv.starved ↦ λ eg w2. subst (λ z. Sim lin lp J (count xs + 2) (l_temp t) m z.0 z.1) (sym (kst rv.starved VV.1)) tt
           ] refl w1
       ] refl v1 in
     grind (core, j2))
+
+-- Its code does what `call_vals` of `values_r` does: each argument's flow, then the builtin's.
+pub vcall-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (md : Module) (fname : List ℕ) (args : List Res)
+    → Callable md fname → Each (NodeSim n f c rc) args
+    → Simulates c rc (vcall (lw.cmp n) c md fname args) (λ s. rv.call_vals fname (rv.values_r (rv.reval f) rc args s))
+vcall-sim n f c rc md fname args cl each =
+  vcall-by n f c rc md fname args (rv.call_vals fname) (λ x s. refl)
+    (λ lin lp xs ys t ops vs m s is h st agree room. call-step lin lp md xs ys t fname ops vs m s cl is h st agree room) each
 
 -- `Core.apply_type` on `vs`, run on a process (#740): `Reflect.apply_type_d` on its definitions.
 abbrev pub apply_p : List Value → Process → Outcome × Process
@@ -891,43 +906,7 @@ apply-step lin lp xs ys t ops vs m s is h st agree room =
 pub vapply-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res)
     → Each (NodeSim n f c rc) args
     → Simulates c rc (vcall (lw.cmp n) c core (bytes "apply_type") args) (λ s. rv.apply_vals (rv.values_r (rv.reval f) rc args s))
-vapply-sim n f c rc args each b =
-  let vr = lw.values (lw.cmp n) c args b in
-  let callst = l_call (l_global core (bytes "apply_type") ∷ vr.0) in
-  let em = lw.emit callst vr.1 in
-  let vsim = values-sim n f c rc args each b in
-  let items-em : lw.Build.items em.1 ≡ lw.Build.items vr.1 ++ (item (lw.Build.temps vr.1) callst ∷ []) = refl in
-  let ext : Extends b em.1 = ext-trans b vr.1 em.1 vsim.0 (ext-emit callst vr.1) in
-  (ext, λ post lin m s is h same room rm lab tg.
-    let lp = lw.Ctx.loops c in
-    let t = lw.Build.temps vr.1 in
-    let xs = lw.Build.items vr.1 in
-    let J = count (lw.Build.items b) + 1 in
-    let VV = rv.values_r (rv.reval f) rc args s in
-    let shape : Linear.items lin ≡ xs ++ (item t callst ∷ post) = grind (is, items-em, append_assoc) in
-    let room1 : count xs ≤ length (Frame.values (Machine.frame m)) = grind (room, items-em, count-append xs (item t callst ∷ [])) in
-    let le : J - 1 ≤ count xs + 1 - 1 = grind (vsim.0.1, count-append (lw.Build.items b) vsim.0.0) in
-    let j2 : count (lw.Build.items em.1) + 1 ≡ count xs + 2 = grind (items-em, count-append xs (item t callst ∷ [])) in
-    let v1 = vsim.1 (item t callst ∷ post) lin m s shape h same room1 (room-at c vr.1 em.1 m m s s rm (λ lt. grind) refl refl)
-      (in-range-at vr.1 em.1 lin lab (λ lt. grind)) tg in
-    let core : Sim lin lp J (count xs + 2) (l_temp t) m (rv.apply_vals VV).0 (rv.apply_vals VV).1 =
-      elim VV.0 as (λ vv. VV.0 ≡ vv → VSim lin lp J (count xs + 1) vr.0 m vv VV.1
-          → Sim lin lp J (count xs + 2) (l_temp t) m (rv.apply_vals (vv, VV.1)).0 (rv.apply_vals (vv, VV.1)).1) [
-        | rv.got vs ↦ λ e w1.
-            let room2 : count xs < length (Frame.values (Machine.frame w1.1)) = grind (room, items-em, count-append xs (item t callst ∷ []), w1.6) in
-            sim-then lin lp J (count xs + 1) (count xs + 2) (l_temp t) m w1.1 w1.0 _ _ le w1.2 w1.5 w1.6 w1.7
-              (apply-step lin lp xs post t vr.0 vs w1.1 VV.1 shape h w1.3 w1.4 room2)
-        | rv.stopped fl ↦ λ e w1. elim fl as (λ g. fl ≡ g → VSim lin lp J (count xs + 1) vr.0 m (rv.stopped g) VV.1
-              → Sim lin lp J (count xs + 2) (l_temp t) m (rv.apply_vals (rv.stopped g, VV.1)).0 (rv.apply_vals (rv.stopped g, VV.1)).1) [
-            | rv.threw y ↦ λ eg w2. w2
-            | rv.value x ↦ λ eg w2. absurd (values-stops (rv.reval f) rc args s x (e ∙ ap rv.stopped eg))
-            | rv.broke ↦ λ eg w2. w2
-            | rv.continued ↦ λ eg w2. w2
-            | rv.returned x ↦ λ eg w2. w2
-            | rv.starved ↦ λ eg w2. tt
-          ] refl w1
-      ] refl v1 in
-    grind (core, j2))
+vapply-sim n f c rc args each = vcall-by n f c rc core (bytes "apply_type") args rv.apply_vals (λ x s. refl) apply-step each
 
 -- ---- Calls of Main's globals (#656)
 
