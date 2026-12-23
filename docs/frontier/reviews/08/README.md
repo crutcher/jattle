@@ -23,6 +23,9 @@ scratchpad; each script regenerates them.
 | `julia-versions.md` (follow-up) | Follow-up item 6: every row's upstream change; the lowering rows split by rerunning their programs under rc1 with `JULIA_USE_FLISP_LOWERING=true`; the upstream-bug table from the patch set's reproducers, rerun on rc1 and the patched build | `out/flisp_lowering.txt` |
 | `pow_verne.jl`, `pow_verne.py` | Follow-up item 5: `pow_body` in the subset `verne` runs; IR statements per call from the fuel threshold (in one frame, since a callee gets fresh fuel), and CPU time of 10^4 calls | `out/pow_verne.txt` |
 | `pow/`, `plants-pow.json` | Follow-up item 4: the crate `pow08`, Julia's `x^n` for `Float64` proved equal to a transcription of `pow.jl` over RattleIeee ([pow/README.md](pow/README.md)); its driver `pow/run`; the 20 bugs planted to see the build refuse each claim | `out/pow_spike.txt`, `out/plants_pow.txt` |
+| `pow-inv.md`, `probes/pow_inv.jl` | Catch-up: a literal `x^-1` against `x^n` at `n = -1`, on six Julias; a Julia-bug candidate, not filed | `out/pow_inv.txt` |
+| `probes/pow917.jl`, `probes/pow_ranges.jl` | Catch-up: #917's fix, on the patched build and evaluated into rc1, against the model with every site fused; how far `x^n` is from the nearest `Float64` by the range of the result | `out/catchup.txt` |
+| `julia-versions.md` (catch-up) | The upstream-bug table brought level with #245; every reproducer on 1.13.5, rc1, the nightly and the patched build; the corpus at `-O1` and on the patched build | `out/catchup.txt` |
 
 To rerun everything (about 15 minutes on a loaded machine, apart from the SSE2 run of `p4.jl`):
 
@@ -62,4 +65,17 @@ TMPDIR=$S python3 -I $R/pow_verne.py bazel-bin/crates/verne/cli/verne/verne   # 
 bazel build //$R/pow/... && bazel test //$R/pow:pow08_test
 bazel-bin/$R/pow/run/pow08_run_unproved < $S/in.txt | cmp - $S/out.txt        # identical
 tools/python/plant.py $R/plants-pow.json                                         # 20 caught
+```
+
+The catch-up's runs (2026-12-23, a few minutes; `PATCHED` is a build of `verne/1.14-patches`):
+
+```bash
+S=$(mktemp -d); R=docs/frontier/reviews/08
+julia +1.14.0-rc1 --startup-file=no $R/probes/pow_inv.jl                              # 247 of 10^6
+julia +1.14.0-rc1 --startup-file=no $R/probes/pow_ranges.jl 60000
+python3 -I $R/pow_model.py gen 1000000 793 > $S/in.txt
+$PATCHED --startup-file=no $R/pow_julia.jl $S/in.txt > $S/out917.txt      # or rc1 with -L $R/probes/pow917.jl
+python3 -I $R/pow_model.py check $S/out917.txt --sites LEF --jobs 8                   # every site fused: 0
+OUT=$S/drift JOBS=6 $R/drift.sh rc1-O1 julia +1.14.0-rc1 -O1                          # 0 of 462
+OUT=$S/drift JOBS=6 $R/drift.sh patched $PATCHED                                      # 6 of 462
 ```

@@ -34,6 +34,11 @@ unfused because the other arm of its `ifelse` computes `x*y`: LLVM keeps one pro
 the shared product loses `contract` (the review, `out/pow_check.txt`). The final `muladd` is thus not an
 optimiser's free choice in practice: it follows from how the source is written.
 
+**Under #917's fix** (being tested on `verne/1.14-patches`, 2026-12-23) `:151` is an `fma` in the source, so F is
+fused. The patched build that has it, 1.14.0-rc1.12, gives the model with `--sites LEF` on all 10^6 inputs, and
+differs from rc1 on the 128,078 above (`out/catchup.txt`). So does rc1 with the method evaluated in
+(`probes/pow917.jl`). A reference with that fix flips this one row.
+
 ## `exp(::Float64)`: `exp_impl(x, Val(:ℯ))` (`base/special/exp.jl:207-231`)
 
 Model: `exp_model.py`, the intrinsic set of `pow_model.py`, rc1's 256-entry `J_TABLE` dumped by
