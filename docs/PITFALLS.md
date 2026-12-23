@@ -378,15 +378,15 @@ belongs to.
   run spun for two and a half hours before anyone looked (#335). Parenthesize what a generator
   splices into a condition. The watchdog in `run_julia` now stops a case that takes more than
   `JULIA_PATIENCE` seconds and names it. The driver's `outoffuel` points to the same case.
-- **Julia 1.14 has two lowering paths, and they can disagree.** `include_string` with a file name
-  (`include_string(m, src, "case.jl")`) lowers through JuliaLowering; without one, and `Meta.lower`,
-  through flisp. Their messages differ ("repeated keyword argument name" against "keyword argument
-  "x" repeated in call to …"), and so can their order (flisp reports a repeated keyword name before a
-  short tuple that comes first; JuliaLowering reports the first in the source). The scopes oracle
-  (`tools/julia/difftest/lower.jl`) uses JuliaLowering, which the project follows. Probe with a file name,
-  and with a logger installed, as the oracle runs it: without one, a statement JuliaLowering can't
-  lower (an `&x`, #405) falls back to flisp, with flisp's message and order. Probe through the
-  oracle's own `scopes` function to be sure: `tools/shell/lower_probe.sh` does (#794).
+- **Julia 1.14 has two lowerers, and they can disagree.** 1.14.0-rc1 lowers through JuliaLowering by
+  default, whichever way it is asked: `include_string` with or without a file name, and `Meta.lower`
+  (checked 2026-12-23, for a repeated keyword and for `&x`; an earlier version of this entry had the
+  last two going through flisp). `JULIA_USE_FLISP_LOWERING=1` brings flisp back, and so does an older
+  Julia. Their messages differ ("repeated keyword argument name" against "keyword argument "a" repeated
+  in call to …"), and so can their order (flisp reports a repeated keyword name before a short tuple
+  that comes first; JuliaLowering reports the first in the source). The scopes oracle
+  (`tools/julia/difftest/lower.jl`) uses JuliaLowering, which the project follows. Probe with
+  `tools/shell/lower_probe.sh`, which goes through the oracle's own `scopes`.
 - **Fuel that drops by one is wrong for a recursion that starts again on another handle.** `cover`'s
   `Type{t}` case asks whether `t` equals `u` with one step less, but `t` comes from the other side
   and can be as deep as the store, so equality was cut short and answered wrongly on a raw store
