@@ -23,6 +23,8 @@ include("model.jl")
 include("model_fixed.jl")
 
 const JULIA = split(get(ENV, "JULIA", joinpath(homedir(), ".juliaup", "bin", "julia") * " +1.14.0-rc1"))
+# The reference's version, which the summaries name (not its command, a path on this machine).
+reference_version() = readchomp(`$JULIA --startup-file=no -e "print(VERSION)"`)
 const HERE = @__DIR__
 
 VERSION == v"1.14.0-rc1" || @warn "the driver isn't running on 1.14.0-rc1" VERSION
@@ -234,7 +236,7 @@ function main_review(label)
     end
     open(joinpath(outdir, "random_summary.txt"), "w") do io
         println(io, "random cases: $n (seed 20261223), none a control",
-                label === nothing ? "" : "; reference: $(join(JULIA, ' '))")
+                label === nothing ? "" : "; reference: Julia $(reference_version())")
         errs = count(r -> occursin("[stderr", r.def), rows)
         println(io, "cases whose reference run wrote to stderr: $errs")
         label === nothing || println(io, "default and --compile=min agree: $(count(r -> r.def == r.mn, rows)) of $n")
@@ -282,7 +284,7 @@ function main_wide(n, seed; dry = false)
         end
     end
     open(joinpath(HERE, "wide_summary.txt"), "w") do io
-        println(io, "wide random cases: $n (seed $seed); reference: $(join(JULIA, ' '))")
+        println(io, "wide random cases: $n (seed $seed); reference: Julia $(reference_version())")
         println(io, "cases whose reference run wrote to stderr: $(count(r -> occursin("[stderr", r.def), rows))")
         println(io, "by form: ", join(["$f $(count(r -> r.c.form === f, rows))" for (f, _) in WIDE_FORMS], ", "))
         println(io, "two-argument user functions: $(count(r -> any(f -> length(f.methods[1].sig) == 2, r.c.funs), rows))")

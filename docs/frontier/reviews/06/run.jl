@@ -18,6 +18,8 @@ else
 end
 
 const JULIA = split(get(ENV, "JULIA", joinpath(homedir(), ".juliaup", "bin", "julia") * " +1.14.0-rc1"))
+# The reference's version, which the summaries name (not its command, a path on this machine).
+reference_version() = readchomp(`$JULIA --startup-file=no -e "print(VERSION)"`)
 const HERE = @__DIR__
 const LABEL = isempty(ARGS) ? nothing : ARGS[1]
 const OUT = LABEL === nothing ? HERE : joinpath(HERE, "versions", LABEL)
@@ -68,7 +70,7 @@ function main()
     end
     open(joinpath(OUT, "summary.txt"), "w") do io
         n = length(rows)
-        LABEL === nothing || println(io, "reference: ", join(JULIA, ' '))
+        LABEL === nothing || println(io, "reference: Julia ", reference_version())
         ctl = count(r -> r.c.kind === :control, rows)
         println(io, "cases: $n ($ctl controls, where no inference reaches the output)")
         println(io, "default and --compile=min agree: $(count(r -> r.def == r.mn, rows)) of $n")
