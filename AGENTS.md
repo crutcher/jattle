@@ -87,6 +87,12 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 - Specs prefer standard FP structures, unified locally with `facts`' stack; Haskell is the yardstick,
   not a task ([ADR 0007](adr/0007-fp-alignment-scope/README.md)).
 
+## Terms
+
+- The `.rt` language is **Rattle**, never "Rust", even where it looks like Rust. Rust's own crates and
+  tools are Rust.
+- A **Rattle note** is an `upstream-rattle` issue in [ADR 0006](adr/0006-rattle-policy/README.md)'s form.
+
 ## Decisions and Julia's bugs
 
 - Decisions that shape the design are recorded in [`adr/`](adr/README.md). Read them before

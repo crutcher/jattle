@@ -14,7 +14,13 @@ gives:
 - the **evidence** that shows when it last ran.
 
 When the maintainer gives a new "every time" or "every so often" rule, add it here, in the same
-shape.
+shape. A rule's substance (what to do and why) lives in its ADR, SPEC rule or CRATES requirement;
+this page keeps its trigger, cadence and evidence, and links there.
+
+**The current mode** (since 2026-12-23): the integration phase (#980). Feature work pauses; each pass
+makes the changes the FP, type, set and wrapper work exposes, tightens bounds, expands proofs, and
+runs a parsimony and an introspection cycle, until a pass exposes nothing new. Then feature work
+resumes.
 
 ## The states
 
@@ -63,7 +69,8 @@ to take it in, and the two-week iteration that order puts each issue in.
 - Act on an answer at once:
   1. acknowledge it on the issue;
   2. drop the `decision` label;
-  3. do what it says, before other work.
+  3. do what it says, before other work;
+  4. refresh the tracker, since a decision's label changed (filing a `decision` question does too).
 
 **Evidence:** the `decision` label's open issues, and their last comments.
 
@@ -167,7 +174,7 @@ Agents merge their own layers once the presubmit has passed; the maintainer revi
 ### AfterMerge: every merge
 
 - Close the issue, or tick its checklist.
-- Refresh the tracker (below) after every merge, or at least every few.
+- Refresh the tracker (below) after every merge; never let more than two merges go by without one.
 - Every few merges, post a short progress note on #39: what merged, what is in flight, what is
   next.
 - Then go back to `Decisions`.
@@ -219,7 +226,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
-| Tracker refresh | every merge, at least every few | inline: `tools/python/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/python/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
+| Tracker refresh | every merge, and never more than two merges apart; also when an issue closes or a `decision` label changes | inline: `tools/python/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/python/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; and review `scratch/spill/`: act on each candidate's index fix (PITFALLS, a skill note, a group's README, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle; and earlier when a pass clearly changes the default trajectory, as before a large layer whose order an audit or the spill backlog could change (the maintainer, 2026-12-23) | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |
@@ -232,7 +239,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
 | Presubmit | before each merge | a background job; the tree stays untouched until it ends | the push hook's record; the PR body |
 | The Rattle stream: Rattle notes ([ADR 0006](../adr/0006-rattle-policy/README.md)) | a note when a Rattle gap or bug costs a cycle; refinement between main-line layers | file or refine an `upstream-rattle` issue in ADR 0006's form, read-only (Rattle's source, scratch copies of verne's `.dev` scripts); work around the gap on verne's side meanwhile | `upstream-rattle` issues |
-| Side requests (the tracker, tools) | when asked | a background agent in its own worktree, opening a PR for the coordinator to merge | the PR |
+| Side requests (the tracker, tools) | when asked | a background agent in its own worktree, opening a PR that it merges itself once its full presubmit passes | the PR |
 | Reference Julia bump | when Julia 1.14.0 is released | inline: `tools/reference_julia`, then the regenerated outputs | `git log tools/reference_julia` |
 
 ## Concurrency
