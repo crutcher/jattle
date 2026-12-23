@@ -238,7 +238,8 @@ belongs to.
   for `../rattle` beside the tree, and `user.bazelrc`, which can say where else it is, is ignored by
   git, so a new worktree has none. Presubmit fails at once with "there is no Rattle checkout". In the
   worktree, write `user.bazelrc` with `common --override_module=rattle=$HOME/git/rattle/rattle` (the
-  full path) before building.
+  full path) before building. `tools/shell/worktree.sh PATH [REV]` makes a sibling worktree with the
+  checkout's `user.bazelrc` and the reference Julia's override (#794).
 - **A Python file restored after a plant can run as the plant.** Python's bytecode cache checks a source's
   size and its modification time to the second. Restoring a planted `tools/*.py` from a copy of the same
   size within the same second keeps the planted bytecode, and the tests fail on correct code (#515).
@@ -254,6 +255,9 @@ belongs to.
 
 ## Shell
 
+- **Bash reads a script as it runs it:** a script in the checkout that outlives a branch switch reads
+  the new file at its old offset. `presubmit_snapshot.sh` and `ship.sh` are each one function, called
+  at the end, so bash parses all of it first (spill 054).
 - **A daemon inherits a `flock`'s descriptor and keeps the lock:** Bazel's server, started inside a
   locked run, held `build/presubmit_snapshot.lock` after it ended. Close the lock's fd for such
   children (`cmd 9>&-`) (#794).
