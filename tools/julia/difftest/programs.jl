@@ -8,6 +8,8 @@ show_value(x::Float64) = "f" * string(reinterpret(UInt64, x), base = 16)
 show_value(x::Tuple) = "t" * bytes2hex(codeunits(sprint(print, x)))
 show_value(x::UnitRange{Int64}) = "r" * bytes2hex(codeunits(sprint(print, x)))
 # A type (#655): `T` and how Julia shows it.
+# A symbol (#740): `Y` and its name.
+show_value(x::Symbol) = "Y" * bytes2hex(codeunits(string(x)))
 show_value(x::Type) = "T" * bytes2hex(codeunits(sprint(show, x)))
 show_value(x) = "Unsupported"
 
@@ -22,9 +24,13 @@ function run(t)
     out = IOContext(io, :module => m)
     Core.eval(m, :(println(xs...) = Base.println($out, xs...)))
     Core.eval(m, :(print(xs...) = Base.print($out, xs...)))
+    # Whether the run threw: its result is then the exception's name, a `Symbol`, and a program's own
+    # symbol value (#740) is not one.
+    threw = false
     result = try
         include_string(m, text_of(t))
     catch e
+        threw = true
         e = e isa LoadError ? e.error : e
         e isa Base.Meta.ParseError || (e isa ErrorException && startswith(e.msg, "syntax:")) ? :error :
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError :
@@ -34,6 +40,6 @@ function run(t)
         e isa ArgumentError ? :Unsupported : e isa ErrorException ? :ErrorException : rethrow()
     end
     printed = take!(io)
-    shown = result isa Symbol ? string(result) : show_value(result)
+    shown = threw ? string(result) : show_value(result)
     shown * " " * (isempty(printed) ? "-" : bytes2hex(printed))
 end

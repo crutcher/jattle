@@ -10,4 +10,5 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | `base.print` | `print` of an `Int64`, a `Bool`, `nothing` and a `Float64` (shortest digits) | proved: `print_float` | |
 | `base.shortest` | the shortest digits read back as the same float (#322) | proved: `shortest` | |
 | `base.same` | `same` is `===` | proved: `same` | |
+| `base.same-bytes` | `same_bytes` is equality of byte strings (a symbol's name, #740), symmetric and transitive as `===` needs | proved: `same_bytes` | |
 | `base.julia` | the builtins are Julia's | checked: `difftest base iadd`, and the other ops of `difftest base` | |
