@@ -8,9 +8,10 @@ from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list, inexact_error, bounds_error, Exception
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list, inexact_error, bounds_error, Exception, identical
 use Rattle.base.specs.Float64 as f64
 from RattleIeee.Float use Float
+from RattleOwnership.References use RefValue
 from native.Bool use leb
 from std.Bool use true
 from Rattle.types.types use Nominal, Union, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-INTEGER, builtins-SIGNED, builtins-ABSTRACTFLOAT, builtins-NOTHING,
@@ -389,33 +390,59 @@ call_process n vs ds h =
 
 -- ---- Printing mutable instances (#740, mutable structs layer 2c)
 
--- Whether `c` is among the cells `cs`.
-abbrev pub member : ℕ → List ℕ → Bool
-member c [] = false
-member c (k ∷ ks) = eqb c k || member c ks
+-- How many levels up `v` is among the values `up` it is inside, the innermost first and `k` levels up;
+-- none if it isn't. Compared as `===` does: a mutable instance by its cell.
+abbrev pub levels_up : Value → List Value → ℕ → Option ℕ
+levels_up v [] k = none
+levels_up v (u ∷ us) k = cond (identical v u) (some k) (levels_up v us (suc k))
+
+-- The values that borrows look at: the code holds the levels as borrows, so that a level costs no copy.
+abbrev pub looked : List (RefValue Value) → List Value
+looked [] = []
+looked (r ∷ rs) = r.now ∷ looked rs
+
+-- What prints for a struct's instance named `n`, or a tuple (`n` empty), met again `k` levels inside
+-- itself (#836): Julia's mark in place of its fields, `M(#= circular reference @-1 =#)`. It is a type
+-- value, which prints as the text it holds.
+abbrev pub circular : List ℕ → ℕ → Value
+circular n k = typ 0 (n ++ bytes "(#= circular reference @-" ++ pt.print_int k ++ bytes " =#)")
+
+-- An instance's fields, held as a tuple.
+abbrev pub fields_in : Value → List Value
+fields_in (tuple xs) = to_list xs
+fields_in other = []
 
 -- A value with each mutable instance in it replaced by an immutable one of the same declaration, name
--- and fields, read from its cell: Julia prints the two alike (`M(1)`), so `print_value` prints it. A
--- cell met again inside itself (Julia's `#= circular reference @-1 =#`) isn't supported, nor is running
--- out of the fuel `f`, which every call spends.
+-- and fields, read from its cell: Julia prints the two alike (`M(1)`), so `print_value` prints it. `up`
+-- holds the structs' instances and tuples it is inside, each a level, the innermost first; one met again
+-- inside itself is `circular`. Running out of the fuel `f`, which every call spends, isn't supported.
 abbrev mutual
-  pub materialize : ℕ → List Cell → List ℕ → Value → Option Value
-  materialize zero h vis v = none
-  materialize (suc f) h vis (ref d c n) = cond (member c vis) none (elim (get_elem? h c) [
-      | some cl ↦ elim (materialize_all f h (c ∷ vis) (Cell.fields cl)) [
-          | some ws ↦ some (instance d n (tuple (of_list ws)))
+  pub materialize : ℕ → List Cell → List Value → Value → Option Value
+  materialize zero h up v = none
+  materialize (suc f) h up (ref d c n) = elim (levels_up (ref d c n) up 1) [
+      | some k ↦ some (circular n k)
+      | none ↦ elim (get_elem? h c) [
+          | some cl ↦ elim (materialize_all f h (ref d c n ∷ up) (Cell.fields cl)) [
+              | some ws ↦ some (instance d n (tuple (of_list ws)))
+              | none ↦ none
+            ]
           | none ↦ none
         ]
-      | none ↦ none
-    ])
-  materialize (suc f) h vis (tuple xs) = elim (materialize_all f h vis (to_list xs)) [ | some ws ↦ some (tuple (of_list ws)) | none ↦ none ]
-  materialize (suc f) h vis (instance d n t) = elim (materialize f h vis t) [ | some u ↦ some (instance d n u) | none ↦ none ]
-  materialize (suc f) h vis v = some v
-  pub materialize_all : ℕ → List Cell → List ℕ → List Value → Option (List Value)
-  materialize_all f h vis [] = some []
-  materialize_all zero h vis (v ∷ vs) = none
-  materialize_all (suc f) h vis (v ∷ vs) = elim (materialize f h vis v) [
-      | some w ↦ elim (materialize_all f h vis vs) [ | some ws ↦ some (w ∷ ws) | none ↦ none ]
+    ]
+  materialize (suc f) h up (tuple xs) = elim (levels_up (tuple xs) up 1) [
+      | some k ↦ some (circular [] k)
+      | none ↦ elim (materialize_all f h (tuple xs ∷ up) (to_list xs)) [ | some ws ↦ some (tuple (of_list ws)) | none ↦ none ]
+    ]
+  materialize (suc f) h up (instance d n t) = elim (levels_up (instance d n t) up 1) [
+      | some k ↦ some (circular n k)
+      | none ↦ elim (materialize_all f h (instance d n t ∷ up) (fields_in t)) [ | some ws ↦ some (instance d n (tuple (of_list ws))) | none ↦ none ]
+    ]
+  materialize (suc f) h up v = some v
+  pub materialize_all : ℕ → List Cell → List Value → List Value → Option (List Value)
+  materialize_all f h up [] = some []
+  materialize_all zero h up (v ∷ vs) = none
+  materialize_all (suc f) h up (v ∷ vs) = elim (materialize f h up v) [
+      | some w ↦ elim (materialize_all f h up vs) [ | some ws ↦ some (w ∷ ws) | none ↦ none ]
       | none ↦ none
     ]
 

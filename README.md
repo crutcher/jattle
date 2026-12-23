@@ -89,7 +89,7 @@ supported by verne yet", by design, rather than guessing at an answer.
 ### What's next
 
 In order:
-1. parametric types (`struct P{T}`), and printing an instance that holds itself;
+1. parametric types (`struct P{T}`);
 2. strings;
 3. then `try`/`catch`, with exceptions as values.
 

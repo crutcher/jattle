@@ -974,6 +974,25 @@ def gen_def_run_program(c):
     return program(c, statements + [atom("nothing")])
 
 
+def cyclic_prints(c):
+    """Up to three mutable instances, each field set to a number or to one of them, bare, in a tuple or in
+    an immutable struct, so that they often hold themselves; then each printed (#836)."""
+    count = 1 + c.draw(2)
+    one = lambda: b"c%d" % c.draw(count - 1)
+    held = lambda: [b"1", one(), b"(" + one() + b",)", b"(" + one() + b", 2)", b"K(" + one() + b")", b"K((" + one() + b", :s))",
+                    b"(K(" + one() + b"), " + one() + b")"][c.draw(6)]
+    stmts = [b"mutable struct C\n    x\n    y\nend", b"struct K\n    x\nend"]
+    stmts += [b"c%d = C(0, 0)" % k for k in range(count)]
+    for k in range(count):
+        stmts.append(b"c%d.x = " % k + held())
+        if c.draw(1):
+            stmts.append(b"c%d.y = " % k + held())
+    stmts += [b"println(c%d)" % k for k in range(count)]
+    stmts.append(b"println(" + held() + b")")
+    stmts.append(b"println(" + one() + b".x)")
+    return stmts
+
+
 def gen_type_run_program(c):
     """Programs that ask about types (#740, layer 3b): up to three abstract types and two structs, each
     under a builtin abstract type or one defined before it; then `typeof(v)`, `isa(v, T)`, `v isa T`,
@@ -985,7 +1004,8 @@ def gen_type_run_program(c):
     `fieldtype` of tuples and unions (#836).
     `convert(T, v)` among Int64, Float64 and Bool, to abstract types, whether or not `v` is in them, and to
     `Union{Nothing, T}` (#836; an inexact one
-    is an `InexactError`). Now and then it ends with a `TypeError` (`isa` or `<:` given a value that isn't
+    is an `InexactError`). A quarter of them also print mutable structs whose fields hold one another, bare, in
+    tuples and in structs (`cyclic_prints`, #836). Now and then it ends with a `TypeError` (`isa` or `<:` given a value that isn't
     a type) or a `FieldError`."""
     abstract = [b"Any", b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat"]
     types = abstract + [b"Int", b"Int64", b"Bool", b"Float64", b"Nothing", b"Function", b"Unsigned",
@@ -1040,6 +1060,8 @@ def gen_type_run_program(c):
             stmts.append(b"println(fieldtype(" + of + [b", 1))", b", 2))"][c.draw(1)])
         else:
             stmts.append(b"println(" + ty() + b" <: " + ty() + b" <: " + ty() + b")")
+    if c.draw(3) == 0:
+        stmts += cyclic_prints(c)
     if c.draw(7) == 0:
         stmts.append([b"isa(1, 3)", b"Int <: 2", b"2 <: Int", b"isa(nothing, 1.5)", b"(1, 2).x", b"nothing.y",
                       b"(S0(1)).y" if structs else b"true.z", b"fieldtype(Tuple{Int, Bool}, 3)", b"fieldtype(Int, 1)",

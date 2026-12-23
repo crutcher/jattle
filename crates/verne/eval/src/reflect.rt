@@ -791,58 +791,98 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
 /// The fuel `rf.print_fuel`.
 pub const PRINT_FUEL: u64 = 1152921504606846976;
 
-/// Whether `c` is among the cells `cs` (`rf.member`).
-fn member(c: u32, cs: &[u32]) -> bool
-    ensures { result ≡ rf.member c cs.now }
+/// How many levels up `v` is among the values `up` it is inside (`rf.levels_up`, from 1).
+fn levels_up(v: &Value, up: &[&Value]) -> Option<usize>
+    ensures { result ≡ rf.levels_up v.now (rf.looked up.now) 1 }
 {
     let mut i = 0;
-    while i < cs.len() {
-        if cs[i] == c {
-            return true;
+    while i < up.len() {
+        if base::values::same(v, up[i]) {
+            return Some(i + 1);
         }
         i += 1;
     }
-    false
+    None
 }
 
-/// A value with its mutable instances read from the heap as immutable ones (`rf.materialize`, #740).
-fn materialize(f: u64, h: &[Cell], vis: &[u32], v: &Value) -> Option<Value>
-    ensures { result ≡ rf.materialize f h.now vis.now v.now }
+/// What prints for an instance or a tuple met again `k` levels inside itself (`rf.circular`, #836).
+fn circular(n: &[u8], k: usize) -> Value
+    ensures { result ≡ rf.circular n.now k }
+{
+    let mut shown: Vec<u8> = Vec::new();
+    shown.extend_from_slice(n);
+    shown.extend_from_slice(b"(#= circular reference @-");
+    print::print_int(&mut shown, k as u64);
+    shown.extend_from_slice(b" =#)");
+    Value::Type(0, shown)
+}
+
+/// An instance's fields, held as a tuple (`rf.fields_in`).
+fn fields_in(t: &Value) -> &[Value]
+    ensures { result.now ≡ rf.fields_in t.now }
+{
+    match t {
+        Value::Tuple(xs) => xs,
+        _ => &[],
+    }
+}
+
+/// The levels `up` with `v` innermost.
+fn inside<'a>(v: &'a Value, up: &[&'a Value]) -> Vec<&'a Value>
+    ensures { rf.looked result ≡ v.now ∷ rf.looked up.now }
+{
+    let mut out: Vec<&'a Value> = Vec::new();
+    out.push(v);
+    out.extend_from_slice(up);
+    out
+}
+
+/// A value with its mutable instances read from the heap as immutable ones (`rf.materialize`, #740), and
+/// `circular` for one met again inside itself (#836).
+fn materialize(f: u64, h: &[Cell], up: &[&Value], v: &Value) -> Option<Value>
+    ensures { result ≡ rf.materialize f h.now (rf.looked up.now) v.now }
 {
     if f == 0 {
         return None;
     }
     match v {
         Value::Ref(d, c, n) => {
-            if member(*c, vis) {
-                return None;
+            if let Some(k) = levels_up(v, up) {
+                return Some(circular(n, k));
             }
             if (*c as usize) >= h.len() {
                 return None;
             }
-            let mut inner: Vec<u32> = Vec::new();
-            inner.push(*c);
-            inner.extend_from_slice(vis);
-            match materialize_all(f - 1, h, &inner, &h[*c as usize].fields) {
+            match materialize_all(f - 1, h, &inside(v, up), &h[*c as usize].fields) {
                 Some(ws) => Some(Value::Instance(*d, Box::new(copy_bytes(n)), Box::new(Value::Tuple(ws)))),
                 None => None,
             }
         }
-        Value::Tuple(xs) => match materialize_all(f - 1, h, vis, xs) {
-            Some(ws) => Some(Value::Tuple(ws)),
-            None => None,
-        },
-        Value::Instance(d, n, t) => match materialize(f - 1, h, vis, t) {
-            Some(u) => Some(Value::Instance(*d, Box::new(copy_bytes(n)), Box::new(u))),
-            None => None,
-        },
+        Value::Tuple(xs) => {
+            if let Some(k) = levels_up(v, up) {
+                return Some(circular(&[], k));
+            }
+            match materialize_all(f - 1, h, &inside(v, up), xs) {
+                Some(ws) => Some(Value::Tuple(ws)),
+                None => None,
+            }
+        }
+        Value::Instance(d, n, t) => {
+            if let Some(k) = levels_up(v, up) {
+                return Some(circular(n, k));
+            }
+            match materialize_all(f - 1, h, &inside(v, up), fields_in(t)) {
+                Some(ws) => Some(Value::Instance(*d, Box::new(copy_bytes(n)), Box::new(Value::Tuple(ws)))),
+                None => None,
+            }
+        }
         _ => Some(v.clone()),
     }
 }
 
 /// Each value materialized (`rf.materialize_all`).
-pub fn materialize_all(f: u64, h: &[Cell], vis: &[u32], vs: &[Value]) -> Option<Vec<Value>>
-    ensures { result ≡ rf.materialize_all f h.now vis.now vs.now }
+pub fn materialize_all(f: u64, h: &[Cell], up: &[&Value], vs: &[Value]) -> Option<Vec<Value>>
+    ensures { result ≡ rf.materialize_all f h.now (rf.looked up.now) vs.now }
 {
     if vs.len() == 0 {
         return Some(Vec::new());
@@ -851,8 +891,8 @@ pub fn materialize_all(f: u64, h: &[Cell], vis: &[u32], vs: &[Value]) -> Option<
         return None;
     }
     let (first, rest) = vs.split_at(1);
-    match materialize(f - 1, h, vis, &first[0]) {
-        Some(w) => match materialize_all(f - 1, h, vis, rest) {
+    match materialize(f - 1, h, up, &first[0]) {
+        Some(w) => match materialize_all(f - 1, h, up, rest) {
             Some(ws) => {
                 let mut out: Vec<Value> = Vec::new();
                 out.push(w);
