@@ -33,6 +33,7 @@ from Rattle.ir.specs.Linear use l_call
 from Rattle.eval.specs.EvalIr use with_process
 from Rattle.eval.specs.Process use printed
 use Rattle.eval.specs.Builtins as bt
+use Rattle.eval.specs.Reflect as rf
 from Rattle.ir.specs.Linear use l_unreachable, l_literal
 from Rattle.base.specs use unsupported
 from Rattle.ir.specs.Linear use Linear, Item, item, l_atom, l_global, l_temp, renumber, tables, stmts, stmt, operand, numbered, ordered
@@ -726,9 +727,9 @@ callable-callee ci core f cl = (refl, grind (cl), grind (cl))
 
 -- Where a call of the builtin named `n` on `vs` leaves the walk, at statement `count xs + 1`.
 abbrev pub called : List Item → Machine → List ℕ → List Value → Walked
-called xs m n vs = elim (bt.call_full n vs) [
-  | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (printed (bt.printed n vs) (Machine.process m)) m))
-  | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed n vs) (Machine.process m)) m)
+called xs m n vs = elim ((rf.run_builtin n vs (Machine.process m)).0) [
+  | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process ((rf.run_builtin n vs (Machine.process m)).1) m))
+  | thrown y ↦ ended (finished (thrown y)) (with_process ((rf.run_builtin n vs (Machine.process m)).1) m)
 ]
 
 -- A builtin's call by its name `n`, walked to `called`: `invoke_r`'s flow and state.
@@ -739,9 +740,13 @@ pub invoke-sim : (lin : Linear) (lp : List (ℕ × ℕ)) (xs ys : List Item) (t 
     → walk (renumber lin) 1 (count xs + 1) m ≡ called xs m n vs
     → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r n vs s).0 (rv.invoke_r n vs s).1
 invoke-sim lin lp xs ys t cs n vs m s is h agree room cw =
-  let mp = with_process (printed (bt.printed n vs) (Machine.process m)) m in
-  elim (bt.call_full n vs) as (λ o. bt.call_full n vs ≡ o
-      → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process (printed (bt.printed n vs) (rv.RState.process s)) s)) [
+  let R = rf.run_builtin n vs (Machine.process m) in
+  let mp = with_process R.1 m in
+  let ir : rv.invoke_r n vs s ≡ (rv.flow_of R.0, rv.with_process R.1 s) =
+    ap (λ q. (rv.flow_of (rf.run_builtin n vs q).0, rv.with_process (rf.run_builtin n vs q).1 s)) (sym agree.0) in
+  subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym ir)
+  (elim R.0 as (λ o. R.0 ≡ o
+      → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_process R.1 s)) [
     | ok v ↦ λ e2.
         let m2 = put_value (count xs + 1) v mp in
         let opis = temp-operand lin xs ys t cs is h in
@@ -752,7 +757,7 @@ invoke-sim lin lp xs ys t cs n vs m s is h agree room cw =
           grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) m2 m3 same-entry) in
         (1, m2, grind (cw, e2), stable, grind (agree), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
     | thrown y ↦ λ e2. (1, mp, grind (cw, e2), grind (agree.0))
-  ] refl
+  ] refl)
 
 pub call-walks : (lin : Linear) (md : Module) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
     → Callable md f → Linear.items lin ≡ xs ++ (item t (l_call (l_global md f ∷ ops)) ∷ ys) → AllStable lin ops vs i m
@@ -762,10 +767,10 @@ call-walks lin md xs ys t f ops vs i m cl is st =
     grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global md f ∷ ops))) in
   let args = reads-all lin ops vs i m st in
   let cc = callable-callee (renumber lin) md f cl in
-  elim (bt.call_full f vs) as (λ o. bt.call_full f vs ≡ o → walk (renumber lin) 1 (count xs + 1) m
+  elim ((rf.run_builtin f vs (Machine.process m)).0) as (λ o. (rf.run_builtin f vs (Machine.process m)).0 ≡ o → walk (renumber lin) 1 (count xs + 1) m
       ≡ elim o [
-          | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (printed (bt.printed f vs) (Machine.process m)) m))
-          | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed f vs) (Machine.process m)) m)
+          | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process ((rf.run_builtin f vs (Machine.process m)).1) m))
+          | thrown y ↦ ended (finished (thrown y)) (with_process ((rf.run_builtin f vs (Machine.process m)).1) m)
         ]) [
     | ok v ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2)
     | thrown y ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2)
@@ -846,10 +851,10 @@ call-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (ssa j0 ∷ operands (tables lin).0 ops)) =
     grind (oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
   let args = reads-all lin ops vs i m st in
-  elim (bt.call_full n vs) as (λ o. bt.call_full n vs ≡ o → walk (renumber lin) 1 (count xs + 1) m
+  elim ((rf.run_builtin n vs (Machine.process m)).0) as (λ o. (rf.run_builtin n vs (Machine.process m)).0 ≡ o → walk (renumber lin) 1 (count xs + 1) m
       ≡ elim o [
-          | ok w ↦ at (count xs + 2) (put_value (count xs + 1) w (with_process (printed (bt.printed n vs) (Machine.process m)) m))
-          | thrown y ↦ ended (finished (thrown y)) (with_process (printed (bt.printed n vs) (Machine.process m)) m)
+          | ok w ↦ at (count xs + 2) (put_value (count xs + 1) w (with_process ((rf.run_builtin n vs (Machine.process m)).1) m))
+          | thrown y ↦ ended (finished (thrown y)) (with_process ((rf.run_builtin n vs (Machine.process m)).1) m)
         ]) [
     | ok w ↦ λ e. grind (found, args, e, rv0, z)
     | thrown y ↦ λ e. grind (found, args, e, rv0, z)
