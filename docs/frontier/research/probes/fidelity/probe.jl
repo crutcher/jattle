@@ -1,0 +1,12 @@
+using Random
+println(hash(1), " ", hash(1.0), " ", hash("abc"), " ", hash(:abc), " ", hash((1,2)), " ", hash(1//2)==hash(0.5))
+d=Dict("a"=>1,"b"=>2,"c"=>3,"d"=>4,"e"=>5); println(d)
+println(Set([1,2,3,4,5,6,7,8]))
+println(Set([:alpha,:beta,:gamma,:delta]))
+println(sum([1/i for i in 1:100000]), " ", foldl(+,[1/i for i in 1:100000]))
+println(exp(1.5), " ", sin(1e22), " ", log(10.0), " ", 2.0^0.5, " ", 1.1^30, " ", cbrt(27.0), " ", muladd(0.1,10.0,-1.0), " ", fma(0.1,10.0,-1.0))
+println(0.0/0.0, " ", reinterpret(UInt64,0.0/0.0), " ", reinterpret(UInt64,sqrt(NaN)), " ", reinterpret(UInt64, Inf-Inf))
+println(string(Float16(0.1)), " ", 0.1f0, " ", big"0.1", " ", precision(BigFloat))
+mutable struct M end; println(objectid((1,2)), " ", objectid("x"))
+println(Ref(1), " ", x->x)
+println(rand(Xoshiro(1)), " ", rand(MersenneTwister(1)))
