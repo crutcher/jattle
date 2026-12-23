@@ -1,9 +1,14 @@
 # Run RFC 06's probe corpus: each case in a fresh reference process, under the default mode and under
 # `--compile=min`, then compare with the stage 1 model.
 #
-#   ~/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no docs/frontier/reviews/06/run.jl
+#   julia +1.14.0-rc1 --startup-file=no docs/frontier/reviews/06/run.jl [LABEL]
 #
-# Writes `corpus.txt` (every program), `results.tsv` and `summary.txt` next to this file.
+# `JULIA` is the reference command; it defaults to juliaup's `julia +1.14.0-rc1`. The driver itself
+# runs on 1.14.0-rc1, so the models' answers are the same whichever reference it runs.
+#
+# With no LABEL, writes `corpus.txt` (every program), `results.tsv` and `summary.txt` next to this
+# file. With a LABEL (follow-up item 2: another Julia version), writes `versions/LABEL/results.tsv`
+# and `versions/LABEL/summary.txt`.
 
 include("model.jl")
 if isfile(joinpath(@__DIR__, "model_fixed.jl"))
@@ -12,15 +17,17 @@ else
     stage1_fixed(c) = REFUSE      # before the fixed model exists
 end
 
-const JULIA = get(ENV, "REF_JULIA", joinpath(homedir(), ".juliaup", "bin", "julia"))
+const JULIA = split(get(ENV, "JULIA", joinpath(homedir(), ".juliaup", "bin", "julia") * " +1.14.0-rc1"))
 const HERE = @__DIR__
+const LABEL = isempty(ARGS) ? nothing : ARGS[1]
+const OUT = LABEL === nothing ? HERE : joinpath(HERE, "versions", LABEL)
 
 VERSION == v"1.14.0-rc1" || @warn "the driver isn't running on 1.14.0-rc1" VERSION
 
 function reference(src::String, dir::String, id::String, mode::Vector{String})
     path = joinpath(dir, id * ".jl")
     write(path, src)
-    cmd = `nice -n 19 taskset -c 16-31 $JULIA +1.14.0-rc1 --startup-file=no --history-file=no $mode $path`
+    cmd = `nice -n 19 taskset -c 16-31 $JULIA --startup-file=no --history-file=no $mode $path`
     out = IOBuffer(); err = IOBuffer()
     ok = success(pipeline(ignorestatus(cmd); stdout = out, stderr = err))
     s = rstrip(String(take!(out)))
@@ -42,24 +49,26 @@ function main()
     verdict(r, pred) = pred === :control ? "control" :
                        pred === REFUSE ? "refused" :
                        pred == r.def ? "match" : "DIFFERS"
-    open(joinpath(HERE, "corpus.txt"), "w") do io
+    mkpath(OUT)
+    LABEL === nothing && open(joinpath(HERE, "corpus.txt"), "w") do io
         for r in rows
             println(io, "## ", r.c.id, isempty(r.c.note) ? "" : "  ($(r.c.note))")
             println(io, r.src)
         end
     end
-    open(joinpath(HERE, "results.tsv"), "w") do io
+    open(joinpath(OUT, "results.tsv"), "w") do io
         println(io, join(["id", "group", "kind", "julia_default", "julia_compile_min", "modes_agree",
                           "stage1_as_written", "verdict_as_written", "stage1_fixed", "verdict_fixed"], '\t'))
         for r in rows
-            show_(p) = p === REFUSE ? "none" : p === :control ? "-" : string(p)
+            show_(p) = p === REFUSE ? "none" : p === :control ? "-" : replace(string(p), '\n' => " | ")
             println(io, join([r.c.id, r.c.group, string(r.c.kind), replace(r.def, '\n' => " | "),
                               replace(r.mn, '\n' => " | "), string(r.def == r.mn),
                               show_(r.lit), verdict(r, r.lit), show_(r.fix), verdict(r, r.fix)], '\t'))
         end
     end
-    open(joinpath(HERE, "summary.txt"), "w") do io
+    open(joinpath(OUT, "summary.txt"), "w") do io
         n = length(rows)
+        LABEL === nothing || println(io, "reference: ", join(JULIA, ' '))
         ctl = count(r -> r.c.kind === :control, rows)
         println(io, "cases: $n ($ctl controls, where no inference reaches the output)")
         println(io, "default and --compile=min agree: $(count(r -> r.def == r.mn, rows)) of $n")
@@ -83,7 +92,7 @@ function main()
         diffs = [r for r in rows if r.def != r.mn]
         isempty(diffs) || println(io, "\nmodes differ: ", join([r.c.id for r in diffs], ", "))
     end
-    print(read(joinpath(HERE, "summary.txt"), String))
+    print(read(joinpath(OUT, "summary.txt"), String))
 end
 
 main()
