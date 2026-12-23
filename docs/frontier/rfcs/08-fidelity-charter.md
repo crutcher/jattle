@@ -26,6 +26,16 @@
 >   in a `module` hashes differently in every process, so `Dict` order with such keys is no more stable
 >   than with mutable keys. `hash` of floats is Exact, not Profile. NaN payloads out of `fma` change with
 >   the CPU feature set and with `-O0`.
+> - **Follow-up, 2026-12-23** (branch `rfc/08`, from `730fdc7` on `origin/main` `4b500b9`): every item
+>   of Follow-up work is done and measured, so by its own test the RFC is complete. `-O1` is the oracle
+>   for everything: it prints the default's output on all 352 of RFC 06's cases. Type hashes have one
+>   rule, recomputed from rc1's C recipe on 89 of 89 values: **Profile** from the reference image's 80
+>   module build ids, **Any** for modules made at run time, **Exact** from 1.15. The fusion map exists:
+>   `exp` matches rc1 on 10^6 inputs with all seven sites fused, `x^n` with all but its final one. `x^n`
+>   is now Rattle code proved against a transcription of `pow.jl` over RattleIeee; it gives rc1's bits on
+>   all 10^6 inputs, and the build refuses 20 planted bugs. Interpreted, `x^n` costs 686 to 1,181 IR
+>   statements a call and 5–12 minutes per 10^6 calls today. Every ledger row names its upstream change.
+>   Left for the maintainer: the two open questions on `x^n`'s final `muladd` and on `sum` at `-O1`.
 > - **Before adopting:** §1's profile names `-O1` as the reduction oracle, plus a check that the system
 >   image compiles no float `+`/`*` reduction. §2 replaces `muladd ≡ fma` with recorded per-site fusion.
 >   The classes gain **Any** (Julia's set is wide, Verne picks one, nothing is compared), so
@@ -386,6 +396,7 @@ reading them from the host. *Rechecked.* The only mechanism for "differs on purp
   `library/core/src/num/elementary` (see RFC 09 below).
 - **Re-scope #793:** literal powers through `literal_pow`, then `pow_body` transcribed with its final
   `muladd` unfused, checked against `reviews/08/pow_model.py`'s 10^6 inputs.
+  `reviews/08/pow/` is that transcription, proved, and matches rc1 on the 10^6 (*follow-up*).
 - **`BigFloat`:** correctly rounded, as MPFR is. Model 1.14's two layers of precision and rounding state, a
   global `Ref` overridden by a `ScopedValue` (`base/mpfr.jl:113-116`, `248-251`; rechecked). #253's Ziv
   loop needs fuel and a "not supported" exit.
@@ -553,9 +564,26 @@ The draft's four pieces, each run by the review. Measured results first, then wh
 
 - Is it acceptable that Verne's `sum` matches `julia -O1` (the pairwise algorithm with leaves in order),
   not default `julia`?
+  - *For:* default `julia`'s float reductions are LLVM's vectorising of `@simd` leaves for the CPU it
+    runs on: one binary prints `…344` natively and `…346` under `-C x86-64`, and the default matches
+    the in-order model on only 10 to 17 of 48 vectors. So they are a property of the machine, not of
+    the source. `-O1` gives the algorithm as written, the same on every x86-64, and the follow-up
+    found that it changes nothing else: all 434 programs and all 352 of RFC 06's cases print as by
+    default. Verne's spec then reads as `reduce.jl` reads.
+  - *Against:* a user who runs `julia` sees default's `sum`, so on long float vectors Verne's last bits
+    can differ from theirs; the class is Profile, not Exact. The alternative, modelling AVX2's
+    reassociation, ties the spec to one vector width and is wrong on AVX-512 and ARM.
 - Should Verne copy rc1's unfused final `muladd` in `x^n`, which makes about a quarter of results not
   correctly rounded, or follow the algorithm as written and declare a difference? Either way, should
   the finding go upstream (#245)?
+  - *Copy:* `x^n` stays Exact. The spike (`reviews/08/pow/`) shows it costs nothing to write or prove:
+    the site is one line, the spec pins it, the build refuses it flipped (`site-F-fused`), and the
+    binary matches rc1 on all 10^6 inputs. If upstream fixes the accuracy, the fusion-map rerun at that
+    bump shows a quarter of results moving, and the site flips with the version.
+  - *Declare:* Verne would be more accurate than Julia (correctly rounded on the review's 60,000
+    inputs), but differ from it on 128,078 of 10^6 `x^n`: a Relation class, "within 1 ulp", for every
+    program that prints a power, and a known-differences entry that the drift run must keep.
+  - Upstream is the user's call with the batch (#245); nothing is filed.
 - ~~Is the reference the official binary, `Main`'s `build_id` included, or 1.14 from any build?~~
   *Settled by the follow-up* (§1): the official binary, with its image's 80 module build ids as data.
   The recipe reproduces every type hash from them; "any build" would move every type not made by
@@ -622,7 +650,7 @@ The RFC is complete when the profile names one compile mode for each observable 
 hashes, both measured, and when the two numerics pieces the review left (`exp`'s fusion sites, and `x^n`
 over RattleIeee, proved) and the cost of interpreted math are measured rather than forecast.
 
-1. [ ] **Run RFC 06's corpus under the oracle flag.** RFC 06's review ran its 152 cases under the default
+1. [x] **Run RFC 06's corpus under the oracle flag.** RFC 06's review ran its 152 cases under the default
    mode and `--compile=min` only, and `typeof.(Int[])` differs between them. Run the same corpus
    (`reviews/06/run.jl` on `review/rfc-06`) under `-O1`, and rerun `reviews/08/probes/muladd_modes.jl`
    beside it. Then write §1's oracle as one rule: `-O1` for everything, if every case prints as it does by
@@ -632,7 +660,9 @@ over RattleIeee, proved) and the cost of interpreted math are measured rather th
    - Forecast: RFC 06 says its corpus reruns in about 15 s. No build.
    - **Done when:** the RFC states how many of the 152 cases print the same under `-O1` as by default, and
      §1 names the compile mode for reductions and for element types.
-2. [ ] **Recompute a type's hash from its recipe.** Piece 4 read the recipe (`src/builtins.c:563-564`,
+   - *Done:* `fceaac8`: `-O1` prints the default's output on all 352 cases (Experiment, piece 1; §1's
+     oracle).
+2. [x] **Recompute a type's hash from its recipe.** Piece 4 read the recipe (`src/builtins.c:563-564`,
    `src/datatype.c:85`, `src/module.c:602`) but recomputed no hash from it. Write a model in `reviews/08/`
    that computes `objectid` and `hash` of a type, and the default `hash` of a struct instance
    (`base/hashing.jl:46`), from the name's symbol hash, `bitmix` and the module's `build_id`, without
@@ -646,7 +676,9 @@ over RattleIeee, proved) and the cost of interpreted math are measured rather th
    - **Done when:** the model gives rc1's exact `objectid` and `hash` for every type and instance tested,
      or the RFC states which piece of the recipe fails; and §1 has one row for type hashes that RFC 09
      can cite.
-3. [ ] **Find `exp`'s fusion sites, and record the first fusion map.** Not run in review (Experiment,
+   - *Done:* `235d112`, `f0aef95`: 89 of 89 values recomputed in rc1, the nightly and the patched build;
+     §1's type-hash rule.
+3. [x] **Find `exp`'s fusion sites, and record the first fusion map.** Not run in review (Experiment,
    piece 2). `exp` fuses at least one `muladd` site: 6 of 20,000 results move without FMA, and its native
    code has 7 `vfmadd`s. Write an exact model of `Base.Math.exp_impl` for `Float64` from the intrinsic
    set, in `pow_model.py`'s style: each `@evalpoly` and `muladd` site fusable on its own, and the
@@ -662,7 +694,9 @@ over RattleIeee, proved) and the cost of interpreted math are measured rather th
      infinities, subnormals and overflow included, or the RFC states the best mismatch count and what
      else the compiler changed; and `fusion-map.md` lists every site of `pow_body` and `exp_impl` with its
      evidence.
-4. [ ] **Write `x^n` over RattleIeee, and prove it.** Not run in review (Experiment, piece 2). An AnTT
+   - *Done:* `2364523`: `reviews/08/fusion-map.md`; `exp` with every site fused matches rc1 on all 10^6
+     inputs.
+4. [x] **Write `x^n` over RattleIeee, and prove it.** Not run in review (Experiment, piece 2). An AnTT
    spec of `^(::Float64, ::Integer)` over RattleIeee's `Float`, using `mul`, `add`, `div` and `mul_add`
    (`rattle/logic/semantics/ieee/src/Arithmetic.antt` in the Rattle checkout). `fma` gets Julia's NaN
    layer, written as `base/specs/Float64.antt:30-40` writes the others'. `have_fma ≡ true`. `pow_body`'s
@@ -680,7 +714,9 @@ over RattleIeee, proved) and the cost of interpreted math are measured rather th
    - **Done when:** `bazel build` of the package proves it, with a planted bug refused for each claim (the
      `fma` NaN layer, each fused and unfused site, the special cases, the loop's bound); and the binary
      gives rc1's bits on all 10^6 inputs. The RFC states the count.
-5. [ ] **Measure interpreted math.** §2 forecasts that interpreted `x^n` with a four-digit `n` runs about
+   - *Done:* `b7d37dc`: `reviews/08/pow/` proves; the build refuses 20 planted bugs; rc1's bits on all
+     10^6 inputs.
+5. [x] **Measure interpreted math.** §2 forecasts that interpreted `x^n` with a four-digit `n` runs about
    a thousand IR statements, and that a 10^6-input difftest takes minutes at 2–3 million statements a
    second. RFC 10's review measured 3.5 million a second on the shipped binary and 28 million after its
    stage 0. Write `pow_body` in the subset Verne runs today, with `fma` and `two_mul` as plain Julia
@@ -693,7 +729,8 @@ over RattleIeee, proved) and the cost of interpreted math are measured rather th
      build.
    - **Done when:** the RFC states statements per call and seconds per 10^6 calls, in place of the
      estimate, or names the constructs Verne doesn't run yet that stop the measurement.
-6. [ ] **Triage the ledger seed.** "Upstream PR numbers were not looked up: that is the triage step"
+   - *Done:* `08e5bbd`: 686 and 1,181 statements a call; 309 and 721 CPU seconds per 10^6 calls (§2).
+6. [x] **Triage the ledger seed.** "Upstream PR numbers were not looked up: that is the triage step"
    (Experiment, piece 3). For each row of `reviews/08/julia-versions.md` whose upstream is `?`, find the
    change in the local Julia checkout's history between `v1.12.6` and `v1.14.0-rc1`, or up to the
    nightly's commit `14085d322fc` for the rc1 → nightly rows. A document.
@@ -701,6 +738,7 @@ over RattleIeee, proved) and the cost of interpreted math are measured rather th
    - Forecast: none in the RFC. **[inferred]** An hour. No build.
    - **Done when:** every row names its upstream PR or commit, or says it wasn't found and what was
      searched.
+   - *Done:* `a0656a5`: every row names its change; the upstream-bug table rerun (Experiment, piece 3).
 
 **Depends on:** nothing. Item 4 transcribes the algorithm quick fix 03 describes, so it should agree with
 that draft as corrected on `scratch/frontier`, but doesn't wait for it. Items 1 and 2 read files from
@@ -773,3 +811,8 @@ report's own build. Scripts and outputs: `docs/frontier/reviews/08/` (`out/` for
 `compare_julia.sh`, `SPEC.md`, `numbers.md`, `Float64.antt`, `known_differences.txt` or
 `reference_julia`. Two bear on this RFC: `Symbol` values (#813) and mutable instances in a heap
 (#818–#821).
+
+*Rechecked by the follow-up against `origin/main` `4b500b9`, 28 commits after `7f00e9a`:* of the files
+above, two changed. `cli/src/lib.rt` gained field access (#815), which moves `FUEL` from `:35` to
+`:36`; `reports/known_differences.txt` lost `struct_constructor_typed.jl`, which Verne now prints as
+Julia does (#827). The others are unchanged.
