@@ -22,6 +22,7 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   - `reprchar t`, `reprinvalid t`: `messages::repr_char` and `messages::repr_invalid` of `t`.
   - `wellformed t`: whether `parser::parse_all`'s tree of `t` is one tree over it
     (`shape::well_formed`, #21).
+  - `aligned t`: whether `parser::parse_all`'s leaves of `t` follow its tokens (`align::aligned`, #634).
   - `int t`: `literal::int_literal` of `t`, if it is one integer literal.
   - `scaled t`: `literal::scaled` of `t`, if it is one float literal.
   - `validate t`: `t` lexed, parsed and validated, by `validate::parse_validated`.
@@ -34,6 +35,8 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   - `reprchar`, `reprinvalid`: the bytes of the `repr`, in hex.
   - `wellformed`: `1` or `0`. The oracle always answers `1`: JuliaSyntax's trees are one tree by
     construction, so this tests the parser's shape until #21 proves it.
+  - `aligned`: `1` or `0`. The oracle always answers `1`: JuliaSyntax writes its leaves from its tokens,
+    so this tests the parser's leaves until #634 proves it.
   - `int`: the value in hex, the base, and how many digits, or `notint`.
   - `scaled`: the exact value as a reduced fraction `n/d`, both in hex, or `notfloat`. The oracle
     computes it from the text as a `Rational{BigInt}`, apart from the spec.

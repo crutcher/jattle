@@ -16,6 +16,8 @@ const OPS = Dict(
     end,
     # JuliaSyntax's trees are one tree over the source by construction (#21): the driver checks its own.
     "wellformed" => t -> "1",
+    # The parse's leaves follow its tokens (#634): always, in JuliaSyntax.
+    "aligned" => t -> "1",
     # If t is one integer literal, its value (as JuliaSyntax parses it) in hex, its base and how many
     # digits it has, or `notint`.
     "int" => t -> begin

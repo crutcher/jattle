@@ -1,0 +1,77 @@
+-- The leaves follow the tokens (#634, #21's second claim), as a check that the syntax difftest runs on
+-- every parse until it is proved (src/align.rt).
+--
+-- Read in order, the leaves (inner nodes skipped) cover the tokens one after another:
+-- - each token is a run of leaves whose spans add up to its length: one leaf, as `take` writes it, or
+--   pieces where `steal` moved its first bytes into the empty leaf before it (a string's indentation);
+--   a piece keeps the kind its leaf had, so only one leaf of the run, or an empty leaf right after it
+--   (a donor that `steal` emptied), needs the token's kind;
+-- - or two tokens are one leaf of the second's kind, as `glue_two` writes a signed number (`-1`);
+-- - an empty leaf may come anywhere (an invisible token, an error with nothing in it).
+-- So every token boundary is a leaf boundary but a glued pair's, and the leaves' bytes are the tokens'.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from Rattle.lexer.types use token-Kind as Kind, token-Token as Token, EndMarker
+from Rattle.syntax.types use tree-Node as Node, align-Align as Align
+from Rattle.syntax.specs.Stream use same
+
+-- A run that has taken all its token's bytes: its kind is still owed if no leaf of it had it.
+abbrev pub fin : Align → Align
+fin a = cond (eqb a.need 0) (record a { pending = not a.seen }) a
+
+-- A leaf of `span` bytes and kind `orig`, inside the current token's run.
+abbrev pub piece : Align → ℕ → Kind → Option Align
+piece a span orig = cond (leb span a.need)
+    (some (fin (record a { need = a.need - span; seen = a.seen || same orig a.kind }))) none
+
+-- The first leaf of token `t`'s run.
+abbrev pub plain : Align → Token → ℕ → Kind → Option Align
+plain a t span orig = piece (record a { next = suc a.next; need = t.length; kind = t.kind; seen = false; pending = false }) span orig
+
+-- Whether a leaf is tokens `t` and `u` glued, of `u`'s kind.
+abbrev pub glued : Token → Token → ℕ → Kind → Bool
+glued t u span orig = ltb t.length span && eqb (span - t.length) u.length && same orig u.kind
+
+-- A leaf with bytes, between runs: it starts the next token's, or is two tokens glued.
+abbrev pub start : List Token → Align → ℕ → Kind → Option Align
+start tokens a span orig = elim (get_elem? tokens a.next) [
+  | none ↦ none
+  | some t ↦ elim (get_elem? tokens (suc a.next)) [
+      | none ↦ plain a t span orig
+      | some u ↦ cond (glued t u span orig)
+          (some (record a { next = suc (suc a.next); need = 0; kind = u.kind; seen = true; pending = false }))
+          (plain a t span orig)
+    ]
+]
+
+-- One leaf. Between runs, an empty leaf may pay the last run's kind; a leaf with bytes needs it paid.
+abbrev pub feed : List Token → Align → ℕ → Kind → Option Align
+feed tokens a span orig = cond (eqb a.need 0)
+    (cond (eqb span 0) (some (record a { pending = a.pending && not (same orig a.kind) }))
+      (cond a.pending none (start tokens a span orig)))
+    (piece a span orig)
+
+-- One node: inner nodes are skipped.
+abbrev pub step : List Token → Node → Align → Option Align
+step tokens n a = cond n.leaf (feed tokens a n.span n.orig) (some a)
+
+-- The rest of the nodes.
+abbrev pub align_go : List Token → List Node → Option Align → Option Align
+align_go tokens ns none = none
+align_go tokens [] (some a) = some a
+align_go tokens (n ∷ rest) (some a) = align_go tokens rest (step tokens n a)
+
+abbrev pub begin : Align
+begin = record { next = 0; need = 0; kind = EndMarker; seen = true; pending = false }
+
+-- Every token read, no run open, and no kind owed.
+abbrev pub done : List Token → Align → Bool
+done tokens a = eqb a.need 0 && not a.pending && eqb a.next (length tokens)
+
+-- Whether the nodes' leaves follow the tokens.
+abbrev pub aligned : List Node → List Token → Bool
+aligned nodes tokens = elim (align_go tokens nodes (some begin)) [ | none ↦ false | some a ↦ done tokens a ]

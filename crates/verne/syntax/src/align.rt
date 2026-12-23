@@ -1,0 +1,90 @@
+//! Whether a parse's leaves follow the tokens (`specs/Align.antt`'s `aligned`, #634): each token a run
+//! of leaves whose spans add up to its length, one of them of its kind, or two tokens glued into one
+//! leaf. A checker for #21's second claim, run on parses by the syntax difftest until it is proved.
+
+use crate::stream::same;
+use crate::tree::Node;
+use lexer::token::{Kind, Token};
+
+ghost { use Rattle.syntax.specs.Align as al };
+
+/// Where the check is (`al.feed`): the next token, the bytes its run still needs, its kind, whether a
+/// leaf of the run had that kind, and whether a finished run still owes it.
+#[derive(Clone, Copy)]
+pub struct Align {
+    pub next: usize,
+    pub need: usize,
+    pub kind: Kind,
+    pub seen: bool,
+    pub pending: bool,
+}
+
+fn fin(a: Align) -> Align
+    ensures { result ≡ al.fin a }
+{
+    if a.need == 0 {
+        Align { next: a.next, need: a.need, kind: a.kind, seen: a.seen, pending: !a.seen }
+    } else {
+        a
+    }
+}
+
+fn piece(a: Align, span: usize, orig: Kind) -> Option<Align>
+    ensures { result ≡ al.piece a span orig }
+{
+    if span <= a.need {
+        Some(fin(Align { next: a.next, need: a.need - span, kind: a.kind, seen: a.seen | same(orig, a.kind), pending: a.pending }))
+    } else {
+        None
+    }
+}
+
+fn start(tokens: &[Token], a: Align, span: usize, orig: Kind) -> Option<Align>
+    ensures { result ≡ al.start tokens.now a span orig }
+{
+    if a.next >= tokens.len() {
+        return None;
+    }
+    let t = tokens[a.next];
+    let plain = Align { next: a.next + 1, need: t.length, kind: t.kind, seen: false, pending: false };
+    if a.next + 1 < tokens.len() {
+        let u = tokens[a.next + 1];
+        if t.length < span {
+            if (span - t.length == u.length) & same(orig, u.kind) {
+                return Some(Align { next: a.next + 2, need: 0, kind: u.kind, seen: true, pending: false });
+            }
+        }
+    }
+    piece(plain, span, orig)
+}
+
+fn feed(tokens: &[Token], a: Align, span: usize, orig: Kind) -> Option<Align>
+    ensures { result ≡ al.feed tokens.now a span orig }
+{
+    if a.need == 0 {
+        if span == 0 {
+            return Some(Align { next: a.next, need: a.need, kind: a.kind, seen: a.seen, pending: a.pending & !same(orig, a.kind) });
+        }
+        if a.pending {
+            return None;
+        }
+        return start(tokens, a, span, orig);
+    }
+    piece(a, span, orig)
+}
+
+/// Whether the leaves of `nodes` follow `tokens` (`al.aligned`).
+pub fn aligned(nodes: &[Node], tokens: &[Token]) -> bool
+    ensures { result ≡ al.aligned nodes.now tokens.now }
+{
+    let mut a = Align { next: 0, need: 0, kind: Kind::EndMarker, seen: true, pending: false };
+    for n in nodes {
+        if n.leaf {
+            match feed(tokens, a, n.span, n.orig) {
+                Some(b) => a = b,
+                None => return false,
+            }
+        }
+    }
+    (a.need == 0) & !a.pending & (a.next == tokens.len())
+}

@@ -1542,6 +1542,7 @@ CRATES = {
             "int": ["intlit"],
             "scaled": ["floatlit"],
             "wellformed": ["anytext"],
+            "aligned": ["anytext"],
         },
     },
     "ast": {
