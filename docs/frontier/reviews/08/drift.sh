@@ -4,7 +4,7 @@
 # normalises (at 7f00e9a), and prints one line for each expectation that differs:
 #
 #   reviews/08/drift.sh LABEL JULIA-COMMAND...
-#   e.g. reviews/08/drift.sh rc1-min ~/.juliaup/bin/julia +1.14.0-rc1 --compile=min
+#   e.g. reviews/08/drift.sh rc1-min julia +1.14.0-rc1 --compile=min
 #
 # Unlike the research probe (research/probes/fidelity/drift.sh), it also covers lex/ (tokens) and
 # parse/ (tree and green), 328 of the 434 programs, which is where #366 moved most. Each kind of

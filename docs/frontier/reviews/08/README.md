@@ -2,9 +2,8 @@
 
 Scripts and small outputs behind the review of `../../rfcs/08-fidelity-charter.md` (2026-12-23). All
 runs: Ryzen 9 5950X (Zen 3: AVX2 and FMA, no AVX-512), at `nice -n 19 taskset -c 16-31`. Julia builds:
-`~/.juliaup/bin/julia +1.14.0-rc1` (the reference), `~/.local/opt/julia-1.12.6`, and the nightly
-`~/.local/opt/julia-nightly-20261223` (1.15.0-DEV.1397, commit `14085d322fc`, the build the fidelity
-report used). Large outputs (the 164 MB libm sweeps, the 10^6 `pow` inputs) stay in the session
+`julia +1.14.0-rc1` (through juliaup; the reference), 1.12.6, and the 2026-12-23 nightly
+(1.15.0-DEV.1397, commit `14085d322fc`, the build the fidelity report used). Large outputs (the 164 MB libm sweeps, the 10^6 `pow` inputs) stay in the session
 scratchpad; each script regenerates them.
 
 | File | What it does | Output |
@@ -33,9 +32,9 @@ To rerun everything (about 15 minutes on a loaded machine, apart from the SSE2 r
 S=$(mktemp -d); R=docs/frontier/reviews/08
 $R/run_reductions.sh $S/red && python3 -I $R/analyse_reductions.py $S/red
 $R/run_probes.sh $S/probes
-OUT=$S/drift JOBS=6 $R/drift.sh rc1 nice -n 19 taskset -c 16-31 ~/.juliaup/bin/julia +1.14.0-rc1
+OUT=$S/drift JOBS=6 $R/drift.sh rc1 nice -n 19 taskset -c 16-31 julia +1.14.0-rc1
 python3 -I $R/pow_model.py gen 1000000 793 > $S/in.txt
-~/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no $R/pow_julia.jl $S/in.txt > $S/out.txt
+julia +1.14.0-rc1 --startup-file=no $R/pow_julia.jl $S/in.txt > $S/out.txt
 python3 -I $R/pow_model.py check $S/out.txt --sites LE --jobs 8    # 0 mismatches
 python3 -I $R/pow_model.py check $S/out.txt --sites LEF --jobs 8   # the RFC's muladd = fma: 128,078
 $R/run_misc.sh $S/misc

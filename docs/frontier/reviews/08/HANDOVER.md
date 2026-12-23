@@ -7,8 +7,8 @@ evidence in [README.md](README.md). This page is what is needed to check it, pus
 ## State
 
 - **Branch:** `rfc/08`. `origin/rfc/08` and draft PR #929 are at `1d7bdfb`. The catch-up is `204993b` (evidence),
-  `2c3dcd5` (the RFC), `3cc71a9` (#956 and #957 cited) and `f666ae1` (`x^-1`'s two counts). This page is the commit
-  after them. Not pushed.
+  `2c3dcd5` (the RFC), `3cc71a9` (#956 and #957 cited) and `f666ae1` (`x^-1`'s two counts). The commits after them
+  add this page and name Julia by version, not by a home-folder path. Not pushed.
 - **What the catch-up changed:** only files under `docs/frontier/`, and nothing in the proved spike `pow/`.
 - **What it settled:**
   - 1.14.0-rc1 stays the reference until §1's three conditions hold.
