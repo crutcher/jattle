@@ -151,6 +151,9 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
   `k + 1` can't overflow. Four planted bugs were refused (the position not advanced, a number's pair
   reversed, a non-`Int` field position as `BoundsError`, a state taken as the first call), and
   `src/builtins_tests.rt` checks each case against Julia 1.14.
+- **Printing instances** (#740): `print_value` writes a struct's instance as Julia does, its name then
+  its fields as a tuple, `Q(1, 2.0)`, `E()`, but one field without the tuple's comma, `P(1)`;
+  `==` on instances is `===`, Julia's default. Tests: `instances_print_and_compare_as_julia_does`.
 - **Printing tuples** (#378): `print_value` writes a tuple as Julia does, `()`, `(1,)` or
   `(1, 2.0)`, recursing on its elements by `base`'s `size` (`proofs/Tuples.antt`: `elems-next`, one
   more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two
