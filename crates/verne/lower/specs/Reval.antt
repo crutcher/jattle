@@ -14,7 +14,7 @@ from std.Path use refl, fun_ext, ◌≡◌
 from std.Logic use ◌⊎◌, inl, inr
 from Rattle.facts.specs.Lemmas.Zoo use MonadCore
 from Rattle.facts.specs.Lemmas.Control use mapM
-from Rattle.facts.specs.Lemmas.State use Step, done, stop, map_step, step_split, split_step, bind_view, cons_view, each_view, bind_split
+from Rattle.facts.specs.Lemmas.State use split_step, bind_view, cons_view, bind_split
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
 from native.Bool use eqb
@@ -73,6 +73,32 @@ flow_split broke = inr broke
 flow_split continued = inr continued
 flow_split (returned v) = inr (returned v)
 flow_split starved = inr starved
+
+abbrev pub flow_map : {A B : Type 0} → (A → B) → FlowP A → FlowP B
+flow_map f (value a) = value (f a)
+flow_map f (threw y) = threw y
+flow_map f broke = broke
+flow_map f continued = continued
+flow_map f (returned v) = returned v
+flow_map f starved = starved
+
+-- A flow that isn't a value, carried over to a list's result, and back (the value cases never occur
+-- where these are used: the Rattle code's matches have already taken them).
+abbrev pub stop_vals : FlowP Value → FlowP (List Value)
+stop_vals (value v) = value []
+stop_vals (threw y) = threw y
+stop_vals broke = broke
+stop_vals continued = continued
+stop_vals (returned v) = returned v
+stop_vals starved = starved
+
+abbrev pub vals_flow : FlowP (List Value) → FlowP Value
+vals_flow (value vs) = value nothing
+vals_flow (threw y) = threw y
+vals_flow broke = broke
+vals_flow continued = continued
+vals_flow (returned v) = returned v
+vals_flow starved = starved
 
 abbrev pub flow_bind : {A B : Type 0} → RStep A → (A → RStep B) → RStep B
 flow_bind m k s = bind_split flow_split (m s) k
@@ -147,12 +173,12 @@ invoke_r n vs s = zoom process_lens (λ p. (flow_of (rf.run_builtin n vs p).0, (
 
 -- ---- The forms, given `go`, which runs a part
 
--- Each in order, while each has a value: the values, or how one ended. facts' `Step` (#838): `done` with the
--- values, or `stop` with the flow.
+-- Each in order, while each has a value: the values, or how one ended (#838: a step of reval's monad
+-- giving the list, `FlowP (List Value)`).
 abbrev pub Vals : Type 0
-Vals = Step Flow (List Value)
+Vals = FlowP (List Value)
 
--- A flow's value, if it is one: the view through which ``then_r` and `values_r` are the library's `bind_view` and `each_view`.
+-- A flow's value, if it is one: the view through which `then_r` is the library's `bind_view`.
 abbrev pub flow_value : Flow → Option Value
 flow_value (value v) = some v
 flow_value other = none
@@ -164,15 +190,15 @@ abbrev pub then_r : Flow × RState → (Value → RState → Flow × RState) →
 then_r r k = bind_view flow_value r k
 
 abbrev pub cons_vals : Value → Vals → Vals
-cons_vals v x = map_step (λ vs. v ∷ vs) x
+cons_vals v x = flow_map (λ vs. v ∷ vs) x
 
 -- An element's flow, then the rest's values (#463): the element's value before them, or the flow that
--- stop it. `values_r` and `indices_r` are each a fold of it.
+-- stop it. `indices_r` and `args_r` are each a fold of it; `values_r` is `Control`'s `mapM` over `flow-core`.
 abbrev pub cons_r : Flow × RState → (RState → Vals × RState) → Vals × RState
-cons_r r rest = cons_view flow_value cons_vals (λ f. stop f) r rest
+cons_r r rest = bind_split flow_split r (λ v s1. ((cons_vals v (rest s1).0), (rest s1).1))
 
 abbrev pub values_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Vals × RState
-values_r go c args s = each_view flow_value cons_vals (λ f. stop f) (done []) (go c) args s
+values_r go c args s = mapM flow-core (go c) args s
 
 -- Statements in order: the last one's value, `nothing` for none.
 abbrev pub seq_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
@@ -184,7 +210,7 @@ seq_r go c (x ∷ y ∷ zs) s = then_r (go c x s) (λ v s1. seq_r go c (y ∷ zs
 -- The values go on, a stop ends the node with its flow: a bind through the library's `bind_split`
 -- (#838), as `then_r` is one through `bind_view`.
 abbrev pub vals_split : Vals → List Value ⊎ Flow
-vals_split v = step_split v
+vals_split v = flow_split v
 
 abbrev pub then_vals : Vals × RState → (List Value → RState → Flow × RState) → Flow × RState
 then_vals r k = bind_split vals_split r k
@@ -240,7 +266,7 @@ prep_r go c (i_blk es ∷ xs) s = prep_r go c xs s
 
 -- The arguments' values, those left for later read now, in order.
 abbrev pub args_r : (RCtx → Res → RState → Flow × RState) → RCtx → List RArg → RState → Vals × RState
-args_r go c [] s = (done [], s)
+args_r go c [] s = (value [], s)
 args_r go c (rnow v ∷ xs) s = let rs = args_r go c xs s in (cons_vals v rs.0, rs.1)
 args_r go c (rlater a ∷ xs) s = cons_r (go c a s) (args_r go c xs)
 
@@ -316,7 +342,7 @@ abbrev pub at_index_r : RCtx → Value → ℕ → ℕ → RCtx
 at_index_r c t k m = record { names = RCtx.names c; in_loop = RCtx.in_loop c; target = some t; pos = k; count = m; elem = RCtx.elem c }
 
 abbrev pub indices_r : (RCtx → Res → RState → Flow × RState) → RCtx → Value → ℕ → ℕ → List Res → RState → Vals × RState
-indices_r go c t k m [] s = (done [], s)
+indices_r go c t k m [] s = (value [], s)
 indices_r go c t k m (i ∷ is) s = cons_r (go (at_index_r c t k m) i s) (indices_r go c t (sat_add k 1) m is)
 
 -- `x[i, ...]`: `x` once, then the indices, then `getindex`.

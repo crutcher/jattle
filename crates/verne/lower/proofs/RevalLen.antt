@@ -10,7 +10,8 @@ from text.TextBytes use bytes
 from std.Path use ap
 from Rattle.facts.specs.Lemmas.Lens use keeps-zoom
 from Rattle.facts.specs.Lemmas.Sequence use ix-set-length
-from Rattle.facts.specs.Lemmas.State use Keeps as KeepsSt, keeps-view-cons, keeps-view-step, keeps-split-step, keeps-each-view, bind_view, Same, same-refl, same-trans
+from Rattle.facts.specs.Lemmas.State use Keeps as KeepsSt, keeps-view-cons, keeps-view-step, keeps-split-step, bind_view, Same, same-refl, same-trans
+from Rattle.facts.specs.Lemmas.Control use mapM
 from std.Bool use cond, not, ◌&&◌
 from native.Bool use eqb
 from std.Option use none, some, Option
@@ -20,7 +21,6 @@ from std.Path use refl, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, bool, nothing, int
 from std.Bool use Bool
 use Rattle.lower.specs.Reval as rv
-from Rattle.facts.specs.Lemmas.State use done, stop
 use Rattle.eval.specs.Reflect as rf
 from Rattle.eval.specs.Process use Process, find, assignable, assign, set_globals, assign_error
 use Rattle.lower.specs.Scopes as sc
@@ -68,13 +68,22 @@ set_vals-len vv t = keeps-split-step (Same N) (same-refl N) (rv.vals_split vv) t
   (λ vs u. ap N (with_value-state (rv.third_v vs) (rv.invoke_r (bytes "setproperty!") vs u).0 (rv.invoke_r (bytes "setproperty!") vs u).1)
     ∙ invoke-len (bytes "setproperty!") vs u)
 
+-- One element, then the rest's values (`cons_r`, a bind through `flow_split`): keeps the count when both do.
+pub cons-len : (r : rv.Flow × rv.RState) (rest : rv.RState → rv.Vals × rv.RState) (t : rv.RState)
+    → N r.1 ≡ N t → ((u : rv.RState) → N (rest u).1 ≡ N u) → N (rv.cons_r r rest).1 ≡ N t
+cons-len r rest t hr hrest =
+  keeps-split-step (Same N) (same-refl N) (rv.flow_split r.0) r.1 (λ v s1. (rv.cons_vals v (rest s1).0, (rest s1).1)) (λ v u. hrest u) ∙ hr
+
 pub values-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.values_r go c args t).1 ≡ N t
--- By facts' `State` (#838): `values_r` is `each_view` over the parts, which keeps the count of locals
--- when each part does (`keeps-each-view`).
-values-len go hg c args t =
-  keeps-each-view (Same N) (same-refl N) (same-trans N) rv.flow_value rv.cons_vals (λ f. stop f) (done []) (go c)
-    (λ x u. hg c x u) args t
+-- `values_r` is `Control`'s `mapM` over reval's step monad (`flow-core`): each bind keeps the count
+-- when its parts do (`keeps-split-step`).
+values-len go hg c [] t = refl
+values-len go hg c (x ∷ xs) t =
+  keeps-split-step (Same N) (same-refl N) (rv.flow_split (go c x t).0) (go c x t).1 _
+    (λ b u. keeps-split-step (Same N) (same-refl N) (rv.flow_split (mapM rv.flow-core (go c) xs u).0) (mapM rv.flow-core (go c) xs u).1 _
+       (λ bs v. refl) ∙ values-len go hg c xs u)
+  ∙ hg c x t
 
 pub seq-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.seq_r go c args t).1 ≡ N t
@@ -86,8 +95,7 @@ pub indices-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) 
     → (c : rv.RCtx) (tv : Value) (k m : ℕ) (args : List Res) (t : rv.RState) → N (rv.indices_r go c tv k m args t).1 ≡ N t
 indices-len go hg c tv k m [] t = refl
 indices-len go hg c tv k m (i ∷ is) t =
-  keeps-view-cons (Same N) (same-trans N) (rv.flow_value (go (rv.at_index_r c tv k m) i t).0) rv.cons_vals (λ f. stop f)
-    (go (rv.at_index_r c tv k m) i t) (rv.indices_r go c tv (lw.sat_add k 1) m is) t (hg (rv.at_index_r c tv k m) i t)
+  cons-len (go (rv.at_index_r c tv k m) i t) (rv.indices_r go c tv (lw.sat_add k 1) m is) t (hg (rv.at_index_r c tv k m) i t)
     (λ u. indices-len go hg c tv (lw.sat_add k 1) m is u)
 
 pub links-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
@@ -124,8 +132,7 @@ pub args-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) →
 args-len go hg c [] t = refl
 args-len go hg c (rv.rnow v ∷ xs) t = args-len go hg c xs t
 args-len go hg c (rv.rlater a ∷ xs) t =
-  keeps-view-cons (Same N) (same-trans N) (rv.flow_value (go c a t).0) rv.cons_vals (λ f. stop f) (go c a t) (rv.args_r go c xs) t
-    (hg c a t) (λ u. args-len go hg c xs u)
+  cons-len (go c a t) (rv.args_r go c xs) t (hg c a t) (λ u. args-len go hg c xs u)
 
 pub kw-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (f : List ℕ) (items : List lw.CallArg) (t : rv.RState) → N (rv.kw_r go c f items t).1 ≡ N t
