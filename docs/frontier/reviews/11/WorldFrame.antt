@@ -1,0 +1,101 @@
+-- Scratch for the RFC 11 review: the world-frame lemma over dispatch/specs, the analogue of
+-- Juliette's context irrelevance. Checked as a module of dispatch's proofs/ (see README.md).
+--
+-- Entries born after world `w` don't change what a call in `w` runs, for the same store and
+-- declarations. Verne's tables only grow at the end (`Define.define_defs` appends an entry with
+-- `min = world + 1` and `max = none`), so this covers every later definition's table. It does not cover
+-- the store and declarations that later definitions also grow (`sig_of` interns the signature;
+-- `declare_defs` adds a declaration): that is a second frame lemma, over `types`' subtyping.
+from RattleGenerated.Prelude use ThisTarget
+mod WorldFrame ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from RattleGenerated.Prelude use ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Cases use dec
+from Rattle.types.types use Node, Decl
+from Rattle.types.specs.Order use all_by
+from Rattle.dispatch.types use Entry, Dispatched
+from Rattle.dispatch.specs use live, applicable, applicables, beats_at, wins, first_winner, decide, dispatch
+
+-- Entries born after world `w`.
+abbrev pub Later : ℕ → List Entry → Type 0
+Later w [] = Unit {0}
+Later w (e ∷ es) = (w < Entry.min e) × Later w es
+
+-- Indices, each below `n`.
+abbrev pub Below : ℕ → List ℕ → Type 0
+Below n [] = Unit {0}
+Below n (j ∷ js) = (j < n) × Below n js
+
+-- An entry born after `w` isn't applicable in `w`.
+pub later-not : (store : List Node) (ds : List Decl) (w ct : ℕ) (e : Entry) → w < Entry.min e
+    → applicable store ds w ct e ≡ false
+later-not store ds w ct e lt = grind (lt)
+
+-- So later entries add no applicable index, and appending them leaves the indices as they were.
+pub apps-later : (store : List Node) (ds : List Decl) (w ct : ℕ) (extra : List Entry) (i : ℕ) → Later w extra
+    → applicables store ds w ct extra i ≡ []
+apps-later store ds w ct [] i l = refl
+apps-later store ds w ct (e ∷ es) i l = grind (later-not store ds w ct e l.0, apps-later store ds w ct es (suc i) l.1)
+
+pub apps-append : (store : List Node) (ds : List Decl) (w ct : ℕ) (table extra : List Entry) (i : ℕ) → Later w extra
+    → applicables store ds w ct (table ++ extra) i ≡ applicables store ds w ct table i
+apps-append store ds w ct [] extra i l = apps-later store ds w ct extra i l
+apps-append store ds w ct (e ∷ es) extra i l = grind (apps-append store ds w ct es extra (suc i) l)
+
+-- The applicable indices are below the table's end.
+pub apps-below : (store : List Node) (ds : List Decl) (w ct : ℕ) (table : List Entry) (i : ℕ)
+    → Below (i + length table) (applicables store ds w ct table i)
+apps-below store ds w ct [] i = tt
+apps-below store ds w ct (e ∷ es) i =
+  let rest = applicables store ds w ct es (suc i) in
+  let n = i + length (e ∷ es) in
+  let r : Below n rest = subst (λ (k : ℕ). Below k rest) (grind) (apps-below store ds w ct es (suc i)) in
+  elim (dec (applicable store ds w ct e)) [
+    | inl t ↦ subst (λ (b : Bool). Below n (cond b (i ∷ rest) rest)) (sym t) (grind, r)
+    | inr f ↦ subst (λ (b : Bool). Below n (cond b (i ∷ rest) rest)) (sym f) r
+  ]
+
+-- Below a table's end, an appended table reads as the table.
+pub get-append : (xs ys : List Entry) (k : ℕ) → k < length xs → get_elem? (xs ++ ys) k ≡ get_elem? xs k
+get-append [] ys k lt = absurd (grind (lt))
+get-append (x ∷ xs) ys zero lt = refl
+get-append (x ∷ xs) ys (suc k) lt = get-append xs ys k (grind (lt))
+
+pub beats-append : (store : List Node) (ds : List Decl) (table extra : List Entry) (i j : ℕ)
+    → i < length table → j < length table → beats_at store ds (table ++ extra) i j ≡ beats_at store ds table i j
+beats-append store ds table extra i j hi hj = grind (get-append table extra i hi, get-append table extra j hj)
+
+pub wins-append : (store : List Node) (ds : List Decl) (table extra : List Entry) (app : List ℕ) (i : ℕ)
+    → i < length table → Below (length table) app → wins store ds (table ++ extra) app i ≡ wins store ds table app i
+wins-append store ds table extra [] i hi b = refl
+wins-append store ds table extra (j ∷ js) i hi b =
+  grind (beats-append store ds table extra i j hi b.0, wins-append store ds table extra js i hi b.1)
+
+pub fw-append : (store : List Node) (ds : List Decl) (table extra : List Entry) (app is : List ℕ)
+    → Below (length table) app → Below (length table) is
+    → first_winner store ds (table ++ extra) app is ≡ first_winner store ds table app is
+fw-append store ds table extra app [] ba bi = refl
+fw-append store ds table extra app (i ∷ is) ba bi =
+  grind (wins-append store ds table extra app i bi.0 ba, fw-append store ds table extra app is ba bi.1)
+
+pub decide-append : (store : List Node) (ds : List Decl) (table extra : List Entry) (app : List ℕ)
+    → Below (length table) app → decide store ds (table ++ extra) app ≡ decide store ds table app
+decide-append store ds table extra [] b = refl
+decide-append store ds table extra (i ∷ is) b = grind (fw-append store ds table extra (i ∷ is) (i ∷ is) b b)
+
+-- **The world-frame lemma**: entries born after `w`, appended to the table, don't change what a call
+-- in `w` runs.
+pub world-frame : (store : List Node) (ds : List Decl) (table extra : List Entry) (w ct : ℕ) → Later w extra
+    → dispatch store ds (table ++ extra) w ct ≡ dispatch store ds table w ct
+world-frame store ds table extra w ct l =
+  let app = applicables store ds w ct table 0 in
+  let b : Below (length table) app = subst (λ (k : ℕ). Below k app) (grind) (apps-below store ds w ct table 0) in
+  grind (apps-append store ds w ct table extra 0 l, decide-append store ds table extra app b)
