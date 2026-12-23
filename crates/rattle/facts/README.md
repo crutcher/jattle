@@ -128,7 +128,7 @@ Before a lemma lands here, its first user has to use it.
   for "stopped" (reval's `Flow`, `Vals`), is this monad written out. `St S E A = S → Step E A × S`; a
   `Step` is `done a` or `stop e`, and a stop passes through `bind`.
 - **Combinators:** `ret`, `throw`, `get`, `put`, `modify`, `bind` (through `bind_step`, bind on an
-  outcome already reached), `fmap`, `each`, which is `mapM`, and `each_`, which is `mapM_` (no list
+  outcome already reached), `fmap`, `map_step` (`Step E` as a functor), `each`, which is `mapM`, and `each_`, which is `mapM_` (no list
   built; `each_-each` says it is `each` with the results dropped, and `keeps-each_` keeps invariants).
 - **Laws, pointwise:** `left-id` (by `refl`), `right-id` and `assoc` (by cases on the step), with
   `-step` forms for an outcome already reached.
