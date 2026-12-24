@@ -32,7 +32,6 @@ export const PENDING: string[] = [
   "crates/verne/lower/driver",
   "crates/verne/syntax/driver",
   "crates/verne/types/driver",
-  "tests/driver",
   "tests/driver/outcome",
   "tests/drivers/bigfloat",
   "tests/drivers/bigint",

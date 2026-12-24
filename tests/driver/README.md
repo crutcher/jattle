@@ -33,7 +33,10 @@ one's README says how), or `tools/python/difftest.py CRATE`.
 
 ## How it is checked
 
-- **Unproved,** with no tests of its own (#130).
+- **Unproved.** Its tests (`src/tests.rt`, #1189, #130) check `lines`, `words` and the hex functions on
+  examples, and the round trips as properties: limbs through `put_hex_limbs` and `hex_limbs`, and
+  bytes through `put_hex_bytes` and `hex_text` (500 cases each). The test target is
+  `driver_test_unproved`, as an unproved crate's must be.
 - **Through the drivers:** every differential test (`tools/python/difftest.py nat`, `bigint`, `bigfloat`)
   sends its operands through `hex_limbs` and its answers through `put_hex_limbs`, and compares them
   with Julia's. A bug here shows as a difference in every crate at once.
