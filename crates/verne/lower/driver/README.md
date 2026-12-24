@@ -21,6 +21,12 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   otherwise `error`.
 - `types T`: the same, for the programs that ask about types (`typeof`, `isa`, `<:` over defined
   abstract types and structs, #740), which `difftest.py lower` generates as an operation of their own.
+- `premises T`: the program `T` (in hex) run as `run` runs it, then the load checks of `sub_env`'s store
+  premises (#1313, `types::premises`) on the store and declarations it leaves. It prints `ok`, or the
+  names of the checks that fail. It isn't part of the difftest. It checks the stores that real
+  programs build: on 2026-12-24, all 477 `.jl` programs under `tests/conformance` printed `ok`.
+  To repeat that, write one `premises HEX` line a program and run the driver under
+  `tools/shell/probe.sh --mem 1G`.
 
 The oracle is [`tools/julia/difftest/lower.jl`](../../../../tools/julia/difftest/lower.jl).
 
