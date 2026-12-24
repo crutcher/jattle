@@ -74,13 +74,16 @@ carries that up to a whole program (`crates/verne/lower/specs/Run.antt`, "A prog
   events in front. It holds because no move looks at the trace (`crates/verne/eval/lemmas/Trace.antt`),
   so whoever runs the program can write what it did, keep nothing, and go on.
 
+`verne` does that (`cli::session::step`): a program's output appears as it runs, and one that never ends runs
+until it is stopped, as in Julia, in the memory it needs and no more.
+
 ## Choices, and what would change them
 
 | Choice | Now | It changes if |
 |---|---|---|
 | Room | 100,000 callers, as before; about 0.8 KB each | Verne's depth limit is decided to be memory, or not to be Julia's `StackOverflowError` at all (RFC 01) |
 | The limit's form | a call compares how many wait with the room | never: `move-above` rests on it |
-| Fuel | one unit a move | a faster engine wants to charge only jumps back and calls (RFC 10) |
+| Fuel | one unit a move; `verne` gives a statement 2^62, which no run spends | a faster engine wants to charge only jumps back and calls (RFC 10) |
 | Frames | copied into `Suspended` whole | M8 needs them in one place; `State` already is one |
 
 ## What it is for next

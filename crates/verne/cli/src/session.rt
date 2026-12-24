@@ -1,13 +1,19 @@
 //! The pseudo-main (#313, `specs/Session.antt`): everything `verne FILE` does, as effects for the
-//! binary's `main` to perform. `session` does no IO, so what it returns is all that it does.
+//! binary's `main` to perform. `open` and `step` give them a little at a time, as the program runs (#921);
+//! neither does IO, so what they return is all that it does.
 
 use crate::paths::{resolve, shown};
-use crate::{exit_code, interpret_trace, render_log, stderr_report};
+use crate::{ending_at, exit_code, line_from, prepare, render_log, stderr_report, Ending, Prepared, FUEL};
+use core::marker::Model;
 use eval::process::{Event, Stream};
+use lower::run::{advance, begin_program, take_trace, Going, Running};
+use syntax::tree::Node;
 use utf8::valid_text;
 
 ghost { use Rattle.cli.specs.Session as ss };
 ghost { from native.List use length };
+ghost { use Rattle.syntax.specs.Validate as v };
+ghost { from Rattle.cli.types use Write, Exit };
 
 /// An effect at the OS boundary: bytes written to a file descriptor, or the exit status.
 #[derive(Drop)]
@@ -25,16 +31,51 @@ fn copied(bytes: &[u8]) -> Vec<u8>
     out
 }
 
+/// A program that is running (`ss.Live`): the file's names, its source, what the report of its end needs,
+/// and the program where it is paused.
+#[derive(Drop)]
+pub struct Live {
+    full: Vec<u8>,
+    sh: Vec<u8>,
+    src: Vec<u8>,
+    nodes: Vec<Node>,
+    broken: bool,
+    error: Option<usize>,
+    running: Running,
+    /// The nodes' leaves fit the source, as `line_from` needs.
+    ghost fits: { v.leaf_span nodes < 2 ^ 60 },
+}
+
+impl Model for Live {
+    ghost Value = { ss.Live };
+    ghost Live = { λ full sh src nodes broken error running. record { full = full; sh = sh; src = src; nodes = nodes; broken = broken; error = error; running = running } };
+}
+
+/// A session part-way (`ss.Stage`): a program running, or effects with nothing left to run.
+#[derive(Drop)]
+pub enum Stage {
+    Live(Live),
+    Last(Vec<Effect>),
+}
+
+impl Model for Stage {
+    ghost Value = { ss.Stage };
+    ghost Live = { ss.live };
+    ghost Last = { ss.last };
+}
+
 /// verne's own error line, and status 1 (`ss.fail`).
-fn fail(message: &[u8], out: &mut Vec<Effect>)
-    ensures { out.new ≡ out.old ++ ss.fail message.now }
+fn fail(message: &[u8]) -> Stage
+    ensures { ss.left_of result ≡ ss.fail message.now }
 {
     let mut line: Vec<u8> = Vec::new();
     line.extend_from_slice(b"ERROR: ");
     line.extend_from_slice(message);
     line.push(10);
+    let mut out: Vec<Effect> = Vec::new();
     out.push(Effect::Write(2, line));
     out.push(Effect::Exit(1));
+    Stage::Last(out)
 }
 
 /// What the run did, as effects, in order (`ss.effects_of`).
@@ -55,19 +96,61 @@ fn effects_of(sh: &[u8], src: &[u8], trace: &[Event], out: &mut Vec<Effect>)
     }
 }
 
-/// A file run (`ss.ran`): what it did, in order, then the ending's report, then the status.
-fn ran(full: &[u8], sh: &[u8], src: &[u8], out: &mut Vec<Effect>)
-    ensures { out.new ≡ out.old ++ ss.ran full.now sh.now src.now }
+/// The ending's report, then the status.
+fn conclude(full: &[u8], sh: &[u8], src: &[u8], ending: &Ending, line: &Option<usize>, out: &mut Vec<Effect>)
+    ensures { out.new ≡ out.old ++ (Write 2 (specs.stderr_report full.now sh.now src.now ending.now line.now) ∷ Exit (specs.exit_code ending.now) ∷ []) }
 {
-    let mut trace: Vec<Event> = Vec::new();
-    let mut line: Option<usize> = None;
-    let ending = interpret_trace(src, &mut trace, &mut line);
-    effects_of(sh, src, &trace, out);
     let mut err: Vec<u8> = Vec::new();
-    stderr_report(full, sh, src, &ending, &line, &mut err);
-    let code = exit_code(&ending);
+    stderr_report(full, sh, src, ending, line, &mut err);
     out.push(Effect::Write(2, err));
-    out.push(Effect::Exit(code));
+    out.push(Effect::Exit(exit_code(ending)));
+}
+
+/// A file about to run, all of `ss.ran` left to do: its program, or the report of why there is none.
+fn ran(full: Vec<u8>, sh: Vec<u8>, src: &[u8]) -> Stage
+    ensures { ss.left_of result ≡ ss.ran full sh src.now }
+{
+    let mut out: Vec<Effect> = Vec::new();
+    if src.len() >= 0x1000000000000000 {
+        conclude(&full, &sh, src, &Ending::TooLarge, &None, &mut out);
+        return Stage::Last(out);
+    }
+    let Prepared { program, nodes, broken, error } = prepare(src);
+    match program {
+        None => {
+            conclude(&full, &sh, src, &Ending::SyntaxError, &error, &mut out);
+            Stage::Last(out)
+        }
+        Some(x) => Stage::Live(Live { full, sh, src: copied(src), nodes, broken, error, running: begin_program(FUEL, x) }),
+    }
+}
+
+/// A session taken a little further: the next effects, in order, and the stage with the rest, or none after
+/// the end. A running program takes up to `n` moves (give at least 1), and what it did in them comes out
+/// now. What a stage has left to do is what it gives now, then what the next has left.
+pub fn step(n: u64, stage: Stage) -> (Vec<Effect>, Option<Stage>)
+    ensures { ss.left_of stage ≡ result.0 ++ ss.left result.1 }
+{
+    let l = match stage {
+        Stage::Last(es) => return (es, None),
+        Stage::Live(l) => l,
+    };
+    let Live { full, sh, src, nodes, broken, error, running } = l;
+    let mut out: Vec<Effect> = Vec::new();
+    match advance(n, running) {
+        Going::More(r) => {
+            let mut running = r;
+            let done = take_trace(&mut running);
+            effects_of(&sh, &src, &done, &mut out);
+            (out, Some(Stage::Live(Live { full, sh, src, nodes, broken, error, running })))
+        }
+        Going::Over(x, p, k) => {
+            effects_of(&sh, &src, &p.trace, &mut out);
+            let line = line_from(&src, &nodes, &error, k);
+            conclude(&full, &sh, &src, &ending_at(broken, x), &line, &mut out);
+            (out, None)
+        }
+    }
 }
 
 /// The file the arguments name, as Julia opens it (`ss.wanted_file`): the first after the program's,
@@ -85,42 +168,32 @@ pub fn wanted_file(args: &[Vec<u8>], cwd: &Option<Vec<u8>>) -> Option<Vec<u8>>
     }
 }
 
-/// A run of the resolved file (`ss.ran_read`).
-fn ran_read(full: &[u8], sh: &[u8], read: &Option<Vec<u8>>, out: &mut Vec<Effect>)
-    ensures { out.new ≡ out.old ++ ss.ran_read full.now sh.now read.now }
-{
-    match read {
-        None => fail(b"can't read the file", out),
-        Some(src) => ran(full, sh, src, out),
-    }
-}
-
-/// Everything `verne FILE` does, from its arguments, the working directory, and what reading the
-/// file gave (`ss.session`). The program's name is `args[0]`.
+/// The start of `verne FILE`, from its arguments, the working directory, and what reading the file gave:
+/// all of `ss.session` is left to do. The program's name is `args[0]`.
 /// `tags` is what the binary found walking the resolved path's prefixes (`paths::shown`, #487).
-pub fn session(args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Vec<Effect>
-    ensures { result ≡ ss.session args.now cwd.now tags.now read.now }
+pub fn open(args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Stage
+    ensures { ss.left_of result ≡ ss.session args.now cwd.now tags.now read.now }
 {
-    let mut out: Vec<Effect> = Vec::new();
     if args.len() < 1 {
+        let mut out: Vec<Effect> = Vec::new();
         out.push(Effect::Exit(2));
-        return out;
+        return Stage::Last(out);
     }
     if args.len() < 2 {
-        fail(b"usage: verne FILE", &mut out);
-        return out;
+        return fail(b"usage: verne FILE");
     }
     let path = &args[1];
     if !valid_text(path) {
-        fail(b"the path isn't UTF-8", &mut out);
-        return out;
+        return fail(b"the path isn't UTF-8");
     }
     match resolve(cwd, path) {
-        None => fail(b"can't find the working directory", &mut out),
+        None => fail(b"can't find the working directory"),
         Some(full) => {
             let sh = shown(tags, &full);
-            ran_read(&full, &sh, read, &mut out);
+            match read {
+                None => fail(b"can't read the file"),
+                Some(src) => ran(full, sh, src),
+            }
         }
     }
-    out
 }

@@ -1,10 +1,10 @@
 //! `verne FILE`: runs a Julia file (#291), as `julia FILE` does. Everything it does is
-//! `cli::session::session`'s, a proved pseudo-main with no IO (#313): its effects are the bytes for
-//! stdout and stderr and the exit status. This wrapper only reads the arguments, the working directory, the
+//! `cli::session`'s, a proved pseudo-main with no IO (#313): its effects are the bytes for stdout and
+//! stderr and the exit status, given as the program runs. This wrapper only reads the arguments, the working directory, the
 //! one file that `cli::session::wanted_file` names, and which of that path's prefixes is the home
 //! directory (`home_tags`), and performs the effects in order. It is proved never to panic.
 
-use cli::session::{session, wanted_file, Effect};
+use cli::session::{open, step, wanted_file, Effect, Stage};
 use std::env;
 use std::ffi::RefOsStr;
 use std::fs;
@@ -67,6 +67,33 @@ fn home_tags(path: &[u8]) -> Vec<Vec<u8>> {
     tags
 }
 
+/// How many moves a program makes between two writes of what it did: a few milliseconds at most.
+const MOVES: u64 = 65536;
+
+/// Performs a session's effects, each as soon as `step` gives it, to its exit status; 1 if a write fails.
+/// It loops for as long as the program runs, which may be for ever.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn perform(first: Stage) -> u8 {
+    let mut next = Some(first);
+    while let Some(stage) = next {
+        let (effects, rest) = step(MOVES, stage);
+        next = rest;
+        for effect in effects {
+            match effect {
+                Effect::Write(file, bytes) => {
+                    if !write_all(file, &bytes) {
+                        return 1;
+                    }
+                }
+                Effect::Exit(code) => return code,
+            }
+        }
+    }
+    0
+}
+
 #[never_panics]
 #[unconfined]
 fn main() -> u8 {
@@ -94,18 +121,8 @@ fn main() -> u8 {
     };
     // The interpreter recurses along a node's arguments, and a file's top level is one node: its own
     // thread's stack of 1 GiB (reserved, not used until needed) runs millions of statements (#310).
-    let (effects, _) = thread::join_with_stack(1 << 30, || session(&args, &cwd, &tags, &read), || ());
-    for effect in effects {
-        match effect {
-            Effect::Write(file, bytes) => {
-                if !write_all(file, &bytes) {
-                    return 1;
-                }
-            }
-            Effect::Exit(code) => return code,
-        }
-    }
-    0
+    let (status, _) = thread::join_with_stack(1 << 30, || perform(open(&args, &cwd, &tags, &read)), || ());
+    status
 }
 
 #[cfg(test)]

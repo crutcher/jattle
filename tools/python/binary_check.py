@@ -13,14 +13,19 @@ checks that the binary, through the OS, writes what Julia does:
   file's warnings, then `ERROR: LoadError: ` and the status line when that isn't `ok`, and it exits
   0 only for `ok`. With a `.merged` file, what one pipe for both streams gets, up to an `ERROR: ` line,
   is that file: the streams' writes are in Julia's order (#957).
+- two programs that never end: what they print comes out while they run, and one that prints for ever
+  keeps its memory (#921).
 Programs in `run/known_differences.txt` and `reports/known_differences.txt` are skipped, as the
 conformance test expects them to differ.
 """
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 from toolkit import ROOT
 from crate_dirs import crate_dir, crate_dirs, crate_path, label
@@ -45,6 +50,30 @@ def run_merged(source, work):
     done = subprocess.run([str(BINARY), "FILE"], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           env=dict(os.environ, HOME=""))
     return (b"\n" + done.stdout).split(b"\nERROR: ", 1)[0][1:] + (b"\n" if b"\nERROR: " in b"\n" + done.stdout else b"")
+
+
+def endless(work):
+    """What is wrong with how verne runs programs that never end: each must write its first line while it
+    runs, and one that prints for ever must not grow (its peak, once it has written 40,000 lines)."""
+    bad = []
+    for name, text, lines in [("a loop after a print", "println(1)\nwhile true\nend\n", 1),
+                              ("a loop that prints", "i = 0\nwhile true\n  global i = i + 1\n  println(i)\nend\n", 40000)]:
+        (work / "FILE").write_text(text)
+        with subprocess.Popen([str(BINARY), "FILE"], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as run:
+            stop = threading.Timer(60, run.kill)
+            stop.start()
+            got = [run.stdout.readline() for _ in range(lines)]
+            time.sleep(0.2)  # a run that has ended is seen to have
+            running = run.poll() is None
+            peak = pathlib.Path(f"/proc/{run.pid}/status")
+            grown = re.search(r"VmHWM:\s*(\d+)", peak.read_text()) if running and peak.exists() else None
+            stop.cancel()
+            run.kill()
+        if got != [b"%d\n" % (i + 1) for i in range(lines)] or not running:
+            bad.append(f"{name}: its output doesn't come out while it runs")
+        elif grown and int(grown[1]) > 64 * 1024:
+            bad.append(f"{name}: it keeps what it wrote ({grown[1]} kB)")
+    return bad
 
 
 # The lines that name the file with the home directory as `~` (Julia's `contractuser`, #487).
@@ -130,6 +159,8 @@ def main():
                     bad.append(f"{rel}: stdout and stderr in one pipe differ in order")
             elif warnings:
                 bad.append(f"{rel}: warns, but has no .merged file (tests/conformance/regenerate.sh writes it)")
+        checked += 2
+        bad += endless(work)
     for b in bad:
         print(f"error: {b}", file=sys.stderr)
     print(f"{checked} programs through the binary, {len(bad)} differ")

@@ -35,11 +35,12 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   read. `main` only reads the arguments, the working directory, and the file
   `cli::session::wanted_file` names (by its absolute path, as Julia opens it, #487), and which of
   that path's prefixes is `HOME` (`home_tags`, for the `~` form), and performs
-  the effects in order. That `main` does so is by reading it and by `tools/python/binary_check.py`, which runs
+  the effects in order, each as soon as `cli::session::step` gives it: a program's output appears while it
+  runs (#921), a few milliseconds after it is made at most. That `main` does so is by reading it and by `tools/python/binary_check.py`, which runs
   this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
   `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is
-  one node, so `main` runs `session` on a thread with a 1 GiB stack (`thread::join_with_stack`),
+  one node, so `main` runs the session on a thread with a 1 GiB stack (`thread::join_with_stack`),
   reserved, not used until needed (#310). 2,000,000 statements run (in 31 s, with 2 GiB of memory);
   presubmit runs 300,000. The stack is outside every theorem (SPEC.md).
 - **Tested:** by the conformance programs (#292), against `julia`'s output and exit code.
