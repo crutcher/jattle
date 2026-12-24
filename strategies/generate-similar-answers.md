@@ -10,7 +10,7 @@ branch, per function of a pair, or per constructor of a catch-all arm.
 3. Generate every answer, run the trial once, and fix names from the errors. Each `has no field`
    error lists the right ones ([Read before answering](read-before-answering.md)).
 4. Keep the generated text in the proof file and the script in scratch. The proof is the artifact.
-5. For the alternatives of a default arm in a spec definition, use `tools/python/split_default_arms.py`.
+5. For the alternatives of a default arm in a spec definition, use `bun tools/typescript/src/split_default_arms.ts`.
 
 **Why it works:** most of the cost of an answer is names and plumbing, which are identical across the
 family. One trial checks them all, and its errors name exactly what differs.

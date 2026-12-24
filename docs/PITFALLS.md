@@ -234,7 +234,7 @@ belongs to.
   out of room". Run the evaluation in `std::thread::join_with_stack(1 << 30, …)`, in a function without
   `io` clauses: a closure can't call one that has them (`corpus::run` does; a `Checker`'s `agrees`
   doesn't, so `tests/conformance/run_check` runs each program there).
-- **A new `Value` or `Exception` variant reshapes every positional default-arm proof** (`elim …in_default….is [ … | inr^k x ↦ … ]`): the last arm splits in two. `tools/python/split_default_arms.py FILE…` does it; then the trials name what is left (#740).
+- **A new `Value` or `Exception` variant reshapes every positional default-arm proof** (`elim …in_default….is [ … | inr^k x ↦ … ]`): the last arm splits in two. `bun tools/typescript/src/split_default_arms.ts FILE…` does it; then the trials name what is left (#740).
 - **A larger `Exception` or `Value` variant overflows deep recursion's stack.** Every `Outcome` and
   `Valued` on the stack is as large as the largest variant: `MethodAmbiguity` with two more `Vec`s
   made lowering's `reval_agrees_with_lowered_code` fail as "ran out of room" (exit 133, a stack
