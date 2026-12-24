@@ -20,7 +20,7 @@ from Rattle.types.types use Node, Nominal, Union, Tuple, Vararg, Decl, Param, De
     gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym,
     gsets-Put, Intern, Find
 from Rattle.types.specs use intern
-from Rattle.types.specs.Sets use Value, WellFormed, subtype, mem, member, parts_below
+from Rattle.types.specs.Sets use Value, WellFormed, subtype, mem, member, parts_below, has
 from Rattle.types.specs.GMatch use Cons, sjoin, fold_join, pick, values, pin_of, covs_of
 from std.List use ◌++◌, append-nil, append_assoc
 from Rattle.types.specs.Lemmas.Sets use mem-at
@@ -187,6 +187,7 @@ te-done {A = A} X Q p a t e q = subst (λ z. ((b : A) × (z.0 ≡ done b) × Q b
 abbrev pub JoinFacts : List Decl → ℕ → ℕ → ℕ → List Node → Type 0
 JoinFacts ds acc x r G = (is_sub G ds acc r ≡ true) × (is_sub G ds x r ≡ true)
     × ((y : ℕ) → is_sub G ds acc y ≡ true → is_sub G ds x y ≡ true → is_sub G ds r y ≡ true)
+    × ((is_sub G ds acc x ≡ true) ⊎ (is_sub G ds x acc ≡ true) → (r ≡ acc) ⊎ (r ≡ x))
 
 pub keeps-sjoin : (ds : List Decl) (acc x : ℕ) → Keeps Ext (sjoin ds acc x)
 keeps-sjoin ds acc x s = elim (dec (is_sub s ds x acc)) [
@@ -211,14 +212,16 @@ sjoin-joins ds ok acc x s p =
   let Q : ℕ → List Node → Type 0 = λ r t. (r < length t) × Up ds (JoinFacts ds acc x r) t in
   let old : (G : List Node) → Ext s G → Good ds G → (a b : ℕ) → a < length s → b < length s → is_sub s ds a b ≡ true → is_sub G ds a b ≡ true =
     λ G e g a b al bl h. let gs = good-prefix ds s G e g in is_sub-ext s G ds gs.0 g.0 e.0 ok gs.1 a b al bl ∙ h in
+  let back : (G : List Node) → Ext s G → Good ds G → (a b : ℕ) → a < length s → b < length s → is_sub G ds a b ≡ true → is_sub s ds a b ≡ true =
+    λ G e g a b al bl h. let gs = good-prefix ds s G e g in sym (is_sub-ext s G ds gs.0 g.0 e.0 ok gs.1 a b al bl) ∙ h in
   elim (dec (is_sub s ds x acc)) [
   | inl c1 ↦
     te-done (Bad ds) Q (sjoin ds acc x s) acc s (grind (c1))
-      (p.0, λ G e g. (sub-refl ds G g acc, old G e g x acc p.1 p.0 c1, λ y h1 h2. h1))
+      (p.0, λ G e g. (sub-refl ds G g acc, old G e g x acc p.1 p.0 c1, λ y h1 h2. h1, λ hc. inl refl))
   | inr n1 ↦ elim (dec (is_sub s ds acc x)) [
     | inl c2 ↦
       te-done (Bad ds) Q (sjoin ds acc x s) x s (grind (n1, c2))
-        (p.1, λ G e g. (old G e g acc x p.0 p.1 c2, sub-refl ds G g x, λ y h1 h2. h2))
+        (p.1, λ G e g. (old G e g acc x p.0 p.1 c2, sub-refl ds G g x, λ y h1 h2. h2, λ hc. inr refl))
     | inr n2 ↦
       let n : Node = Union (acc ∷ x ∷ []) in
       let i = intern s n in
@@ -238,7 +241,14 @@ sjoin-joins ds ok acc x s p =
                 is_sub-complete G ds i.1 y g.0 g.1 (λ v okv m. elim (dec (mem (teq G ds) G ds v acc)) [
                   | inl ma ↦ s1 v okv ma
                   | inr na ↦ s2 v okv (grind (u v, m, na))
-                ])))
+                ])
+            , λ hc.
+                let ip = intern-prefix s n in
+                let es : Ext s G = ext-trans s i.0 G (ip, intern-len s n) e in
+                elim hc [
+                | inl h ↦ absurd (grind (n2, back G es g acc x p.0 p.1 h))
+                | inr h ↦ absurd (grind (n1, back G es g x acc p.1 p.0 h))
+                ]))
       | inr ge ↦
         let e1 : (sjoin ds acc x s).1 ≡ i.0 = ap (λ z. z.1) (e0 ∙ fit-stop i ge) in
         inr (subst (λ t. Bad ds t) (sym e1) (big-bad ds i.0 (grind (ge, intern-lt s n))))
@@ -246,9 +256,22 @@ sjoin-joins ds ok acc x s p =
   ]
   ]
 
+-- The lower bound is below each part, and the parts below each other: the join is one of them.
+abbrev pub Chain : List Node → List Decl → ℕ → List ℕ → Type 0
+Chain G ds lb cs = ((c : ℕ) → has c cs ≡ true → is_sub G ds lb c ≡ true)
+    × ((c c2 : ℕ) → has c cs ≡ true → has c2 cs ≡ true → is_sub G ds c c2 ≡ true)
+
+pub chain-tail : (G : List Node) (ds : List Decl) (acc x : ℕ) (xs : List ℕ) (a2 : ℕ) → Chain G ds acc (x ∷ xs) → (a2 ≡ acc) ⊎ (a2 ≡ x)
+    → Chain G ds a2 xs
+chain-tail G ds acc x xs a2 ch w = elim w [
+  | inl e ↦ (λ c hc. subst (λ y. is_sub G ds y c ≡ true) (sym e) (ch.0 c (grind (hc))), λ c c2 h1 h2. ch.1 c c2 (grind (h1)) (grind (h2)))
+  | inr e ↦ (λ c hc. subst (λ y. is_sub G ds y c ≡ true) (sym e) (ch.1 x c (grind) (grind (hc))), λ c c2 h1 h2. ch.1 c c2 (grind (h1)) (grind (h2)))
+]
+
 abbrev pub FoldFacts : List Decl → ℕ → List ℕ → ℕ → List Node → Type 0
 FoldFacts ds lb cs e G = (is_sub G ds lb e ≡ true) × EachN (λ c. is_sub G ds c e ≡ true) cs
     × ((y : ℕ) → is_sub G ds lb y ≡ true → EachN (λ c. is_sub G ds c y ≡ true) cs → is_sub G ds e y ≡ true)
+    × (Chain G ds lb cs → (e ≡ lb) ⊎ (has e cs ≡ true))
 
 -- `fold_join` gives a least upper bound of `acc` and the parts; or the store goes bad.
 pub fold-joins : (ds : List Decl) → DeclsOk ds → (cs : List ℕ) (acc : ℕ)
@@ -256,7 +279,7 @@ pub fold-joins : (ds : List Decl) → DeclsOk ds → (cs : List ℕ) (acc : ℕ)
         (λ e t. (e < length t) × Up ds (FoldFacts ds acc cs e) t)
 fold-joins ds ok [] acc =
   triplee-ret (Bad ds) (λ s. (acc < length s) × EachN (λ c. c < length s) []) (λ e t. (e < length t) × Up ds (FoldFacts ds acc [] e) t) acc
-    (λ s p. (p.0, λ G e g. (sub-refl ds G g acc, tt, λ y h1 h2. h1)))
+    (λ s p. (p.0, λ G e g. (sub-refl ds G g acc, tt, λ y h1 h2. h1, λ ch. inl refl)))
 fold-joins ds ok (x ∷ xs) acc =
   let Q : ℕ → List Node → Type 0 = λ a2 t. ((a2 < length t) × Up ds (JoinFacts ds acc x a2) t) × EachN (λ c. c < length t) xs in
   let R : ℕ → List Node → Type 0 = λ e t. (e < length t) × Up ds (FoldFacts ds acc (x ∷ xs) e) t in
@@ -275,7 +298,16 @@ fold-joins ds ok (x ∷ xs) acc =
         let F = r.0.1 G eg g in
         ( sub-trans ds G g ok acc a2 e J.0 F.0
         , (sub-trans ds G g ok x a2 e J.1 F.0, F.1)
-        , λ y h1 hc. F.2 y (J.2 y h1 hc.0) hc.1 )))
+        , λ y h1 hc. F.2 y (J.2 y h1 hc.0) hc.1
+        , λ ch.
+            let w : (a2 ≡ acc) ⊎ (a2 ≡ x) = J.3 (inl (ch.0 x (grind))) in
+            elim (F.3 (chain-tail G ds acc x xs a2 ch w)) [
+              | inl ea ↦ elim w [
+                | inl e2 ↦ inl (ea ∙ e2)
+                | inr e2 ↦ inr (grind (ea ∙ e2))
+                ]
+              | inr hx ↦ inr (grind (hx))
+            ] )))
       c in
   triplee-conseq (Bad ds) (λ s. ((acc < length s) × (x < length s)) × EachN (λ c. c < length s) xs) (λ s. (acc < length s) × EachN (λ c. c < length s) (x ∷ xs)) R R
     (bind (sjoin ds acc x) (λ a2. fold_join ds a2 xs)) (λ s p. ((p.0, p.1.0), p.1.1)) (λ e t r. r)
