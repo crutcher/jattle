@@ -62,6 +62,11 @@ lines are the cheap proxy: presubmit warns past 10,000 lines of code, specs and 
    its invariant first.
 4. `bazel build //crates/GROUP/NAME` is the verdict. `bazel test //...` runs the tests.
 
+**Memory is shared.** At most two Bazel builds run at once on the machine: `tools/bazel`, which bazelisk
+runs in place of Bazel, makes the others wait for a slot. A probe of a limit (deep nesting, deep calls,
+a large input) runs under `tools/shell/probe.sh`, capped at 1 GB: measure small and extrapolate, never
+push a binary to its full stack. Both came after the OOM killer ended a session (2026-12-24).
+
 ## Rules
 
 These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer), in short:
