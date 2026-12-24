@@ -70,7 +70,10 @@ nodes are normal, type identity (`===`) is handle equality.
   a function's own declaration (`typeof(f)`). New builtin declarations: `Function`, `Core.Builtin`, and
   `UnitRange{Int64}` with its supertypes up to `AbstractVector{Int64}`, each instantiation a declaration
   of its own. Membership of a value in its type is #658.
-- **Next:** idempotence proved (#588); `<:` on nested `Vararg`s against a union is slow (#644).
+- **Not idempotent, as in Julia** (#588): normalizing a normal union's components again can give
+  another, equal type, where a merged `Vararg` tuple covers a component kept before it or sits out of
+  order (`renormalizes_as_julia`).
+- **Next:** `<:` on nested `Vararg`s against a union is slow (#644).
 
 **Use it when** a type has to be named, compared for identity, or stored.
 **Not for** values: those are `base`'s.
