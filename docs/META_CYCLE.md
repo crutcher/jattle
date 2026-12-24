@@ -211,7 +211,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | A utility existed but wasn't found, or was misused | An issue labelled `findability`; fix the docs, the index (`crates/README.md` and its groups') or the grouping | the label |
 | A constraint from another component | Ask whether that component is drawn too narrowly; generalise it when the result is a natural object | the design issue |
 | Work turns up along the way | A new issue under the epic it serves, with blocked-by links. Plans aren't kept in files | the tracker |
-| An issue is filed | Add it to the schedule project, last in the order, with its kind: `tools/python/schedule.py add N --kind Feature` (or `Meta`, `Introspection`) | `tools/python/schedule.py list`; the tracker's `rank` |
+| An issue is filed | Add it to the schedule project, last in the order, with its kind: `tools/python/schedule.py add N --kind Feature` (or `Meta`, `Introspection`). Give it one `domain:*` label from the domain map (#1373) and an `area:*` label ([PLANNING.md](PLANNING.md#domains)) | `tools/python/schedule.py list`; the tracker's `rank`; the labels |
 | A choice that is the maintainer's | A `decision` question on the issue, and continue on the stated assumption | the label |
 | The maintainer answers a `decision` | Act at once (see `Decisions`) | the issue |
 | A message from the maintainer that is ambiguous, or that conflicts with the code | Ask before acting; don't silently swap in a corrected reading | the conversation |

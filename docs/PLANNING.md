@@ -83,6 +83,24 @@ when what is left moves to other issues (say where).
 Small fixes inside one PR stay in that PR. A sub-issue is for a layer that is reviewed and merged
 on its own.
 
+## Domains
+
+The trajectory console shows progress by **domain**: a part of the Julia surface (parsing, numbers,
+types, dispatch, …) or of the tooling (test libraries, proof engineering, planning, …). Inside a
+domain, issues are grouped by their `area:*` label.
+
+- **The map** is one issue of type Log titled `Domain map` (#1373). Its body holds exactly one fenced
+  code block with the info string `domains`: a JSON array, in the order the console lists them, of
+  `{"id", "name", "group", "expected", "summary", "basis"}`. `id` is a slug (`[a-z0-9-]+`), `group` is
+  `julia` or `tooling`, `expected` is an integer, and `basis` says how it was estimated.
+- **One domain per issue.** Every issue, open or closed, carries exactly one `domain:<id>` label,
+  and an `area:*` label. Logs and upstream reports (`upstream-julia`, `upstream-rattle`) carry none.
+- **Expected size** is a domain's whole size in layers (merged stacked PRs), done and to come:
+  merged work, open issues at the domain's observed layers per issue, and the surface not yet filed.
+  It is re-estimated at plan steps, and the step's #1340 comment names what changed.
+- **New domains** are added to the map, with their label, at a plan step. A new issue gets its
+  domain and area when it is filed.
+
 ## Plan steps
 
 The forecast changes only at a plan step. A plan step is triggered by:
