@@ -56,8 +56,9 @@ decision that is the maintainer's.
 2. Read the latest comment on #39, the current state.
 3. Go to `Decisions`.
 
-The tracker (https://claude.ai/artifact/533mgg18Kk1yuMFNYikVYM) shows the open work by iteration
-(its Schedule view) or by dependency (its Dependencies view). The schedule project
+The trajectory console (https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA) shows the ranked queue as
+Now, Next and Later, with a forecast from the close rate, as of the last plan step. How the plan is
+kept, the work queue and plan steps: [PLANNING.md](PLANNING.md). The schedule project
 (https://github.com/users/crutcher/projects/4, read with `tools/python/schedule.py list`) holds the order
 to take it in, and the two-week iteration that order puts each issue in.
 
@@ -69,7 +70,7 @@ to take it in, and the two-week iteration that order puts each issue in.
   1. acknowledge it on the issue;
   2. drop the `decision` label;
   3. do what it says, before other work;
-  4. refresh the tracker, since a decision's label changed (filing a `decision` question does too).
+  4. take a plan step ([PLANNING.md](PLANNING.md#plan-steps)), since a decision's label changed (filing a `decision` question does too).
 
 **Evidence:** the `decision` label's open issues, and their last comments.
 
@@ -81,14 +82,18 @@ old, or there is none, run a pass (below) before picking feature work.
 - Take the current iteration's highest-ranked open item whose blockers are closed, under the work in
   progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
   with its iteration. The order is the "Verne schedule" project
-  (https://github.com/users/crutcher/projects/4), which the maintainer reshuffles by dragging; it is
+  (https://github.com/users/crutcher/projects/4), which an agent re-ranks at each plan step
+  ([PLANNING.md](PLANNING.md)); it is
   separate from the "blocked by" links, which still say what can start (the tracker's Dependencies
   view, leftmost column, "Can start now"). If nothing in the current iteration can start, take the
   next iteration's highest-ranked item that can.
 - The iterations are derived from the order (`schedule.py sync`). An issue ranked above an issue it
   waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's
   Schedule view draws its arrow in red. Its blocker still goes first.
-- Label it `status:in-progress`.
+- Claim it ([PLANNING.md](PLANNING.md#the-work-queue)): label it `status:in-progress` until the
+  project's Status has its Ready and In review options, then by Status, the Agent field and a claim
+  comment.
+- When its layers are planned, file each as a sub-issue of it ([PLANNING.md](PLANNING.md#layers-as-sub-issues)).
 - Keep the budget at **10:50:40, introspection:meta:feature** (the maintainer, 2026-12-22; it was
   60:40 and before that 40:60 meta:feature).
   - **Introspection** is the analysis of the process: what work costs, where time is lost (the spill
@@ -216,7 +221,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
-| Tracker refresh | every 10 merges (the maintainer, 2026-12-24; a refresh at planning steps instead is proposed on #1327); and at once when a `decision` issue is filed or answered | inline: `tools/python/schedule.py audit` first (read-only: open issues missing from the project, no Kind, epics with no open task, issues placed before a blocker, stale `status:in-progress`; fix what it lists by the rules above), then `tools/python/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/python/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
+| Plan step ([PLANNING.md](PLANNING.md#plan-steps)) | at a re-rank or when an issue's layers are planned; when a batch of issues is filed from a design; when a milestone or epic opens or closes; when a `decision` is filed or answered; at the end of a feature-order review or a parsimony pass. Never between them: the console isn't refreshed on merges (the maintainer, 2026-12-24, #1327) | inline: `tools/python/schedule.py audit` (fix what it lists), re-rank and `schedule.py sync`, one comment on #1340, then `tools/python/trajectory.py build/trajectory/trajectory.json` and a republish of the console with `index.html` and `trajectory.json` | #1340's latest step; the console's build time |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; lift duplication that recurs across crates' `testing/` subcrates into a core (a shared Verne testing crate, or `expect`/`testkit`; [CRATES.md](CRATES.md#a-testing-subcrate)); and review `scratch/spill/`: act on each candidate's index fix (PITFALLS, a skill note, a group's README, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle; and earlier when a pass clearly changes the default trajectory, as before a large layer whose order an audit or the spill backlog could change (the maintainer, 2026-12-23) | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |

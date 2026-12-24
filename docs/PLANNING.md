@@ -1,0 +1,94 @@
+# Planning: the plan, the queue and the dashboard
+
+The policy for Verne's plan, decided on #1327 (2026-12-24). The plan itself never lives in this
+repository. It lives in GitHub issues and the "Verne schedule" project
+(https://github.com/users/crutcher/projects/4). This page says how they are kept; [META_CYCLE.md](META_CYCLE.md)
+says when.
+
+## Where each part of the plan lives
+
+| Part | Where |
+|---|---|
+| The order of work | The project's **Rank** field, issue by issue |
+| A feature's layers (one per stacked PR) | **Sub-issues** of its issue, ranked in the project like any item |
+| Each issue's kind (budget share) | The project's **Kind** field: Feature, Meta or Introspection |
+| What state an item is in | The project's **Status** field (below) |
+| What blocks what | GitHub's blocked-by links |
+| Dates | Iterations, refit from the measured close rate at each plan step |
+| The history of the plan | One comment per plan step on the planning log, #1340 |
+| Questions for the maintainer | Issues labelled `decision`, or asked directly |
+| Reports against Julia or Rattle | Issues labelled `upstream-julia` or `upstream-rattle`: in the project, but in their own view, never in the ranked queue or the trajectory |
+
+No plan data goes in git-tracked files or only in the dashboard's datasets. The dashboard is derived
+from issues and the project, and can be rebuilt from them at any time.
+
+## Who decides
+
+An agent ranks and schedules (the maintainer, 2026-12-24). At each plan step it re-ranks and
+re-schedules, and records the moves in the step's #1340 comment. A call that is the maintainer's
+goes to a `decision` issue, or is asked directly.
+
+## The work queue
+
+The project is the queue agents take work from. Each item's **Status** moves:
+
+`Backlog` → `Ready` → `In progress` → `In review` → `Done`
+
+| Status | Meaning | Who sets it |
+|---|---|---|
+| Backlog | Filed; not yet fit to start | Auto-add; a plan step |
+| Ready | Fit for an agent to start (below) | A plan step, or whoever files it if it meets the bar |
+| In progress | Claimed by one session | The agent, when it claims |
+| In review | The item's PR is up | The agent |
+| Done | Closed | The *Item closed* workflow |
+
+"Blocked" is not a Status. It is read from the blocked-by links, so the two can't disagree.
+
+**Ready** means:
+- **Scope:** one stack's worth of work, or one layer for a sub-issue. The issue says what is in and
+  out, and names the crates and files.
+- **Acceptance:** stated as checks, such as a test, a probe table against the reference Julia, a
+  lemma's statement, or a SPEC claim. Presubmit passes.
+- **Unblocked:** every blocker is closed; no open `decision` is on it; and no claimed item is
+  changing its files.
+- **Fields:** Kind, a milestone and a Rank place are set.
+
+**Claiming.** Every session runs as one account, so the assignee can't tell sessions apart. To
+claim, set Status to In progress and the **Agent** field to the session's short ref, then post a
+claim comment: the session URL, the branch (`crutcher/<ref>/<name>`) and the planned layers.
+
+**Leases.** A claim with no commit or PR activity for 48 hours goes back to Ready, and its Agent field
+is cleared.
+
+**Picking.** Take the first Ready item by Rank, of a kind under its share of the 10:50:40 budget
+(META_CYCLE's Pick).
+
+**Until the Status options exist** (Ready and In review are added in the web UI): claim with the
+`status:in-progress` label, as before, and treat Todo as Backlog.
+
+## Layers as sub-issues
+
+When an issue's layers are planned, file each layer as a sub-issue of it, in order. The project's
+*Auto-add sub-issues* workflow adds them. Each says what the layer does and how it is checked. The
+layer's PR closes its sub-issue with `Closes #N`. The parent closes with its last layer, or by hand
+when what is left moves to other issues (say where).
+
+Small fixes inside one PR stay in that PR. A sub-issue is for a layer that is reviewed and merged
+on its own.
+
+## Plan steps
+
+The forecast changes only at a plan step. A plan step is triggered by:
+- a re-rank, or layers planned for an issue (sub-issues filed);
+- a batch of issues filed from a design;
+- a milestone or epic that opens or closes;
+- a `decision` filed or answered;
+- the end of a feature-order review or a parsimony pass.
+
+A step:
+1. runs `tools/python/schedule.py audit` and fixes what it lists;
+2. re-ranks, moves Backlog items that meet the bar to Ready, and syncs the iterations;
+3. posts one comment on #1340: the moves, items added and dropped, and what is now first;
+4. rebuilds and uploads the dashboard.
+
+Between plan steps the dashboard is not refreshed: it is a snapshot of the last step.
