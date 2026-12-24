@@ -99,6 +99,9 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
     `getindex` of one, `iterate` of two); 16 of 19 arity edges agree with Julia 1.14, and the
     three that don't are the builtins' own differences (#405). The proofs are generated from the
     table, one per entry.
+    The name a `MethodError` is raised under (#708) is the name the builtin was called by:
+    `proofs/Named.antt`'s `call-named`, and `binary-named` for a step of a fold. So `fill` names the
+    error by its operation alone (`canon`), and no list of aliases is kept beside the table.
   - `eval`: the mutual recursion's sizes are in `proofs/Invariants.antt`. `bind`'s loop and `eval`'s fuel step are proved in `proofs/Eval.antt`, and the rest by the tactic.
   - `process`: `assign`'s loop is proved in `proofs/Process.antt`, and `define_const`'s as it.
   - `define` (#654): its loops' steps in `proofs/Define.antt`; the rest by the tactic.
