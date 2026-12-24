@@ -174,7 +174,7 @@ Agents merge their own layers once the presubmit has passed; the maintainer revi
 ### AfterMerge: every merge
 
 - Close the issue, or tick its checklist.
-- Refresh the tracker (below) after every merge; never let more than two merges go by without one.
+- Refresh the tracker (below) every 10 merges.
 - Every few merges, post a short progress note on #39: what merged, what is in flight, what is
   next.
 - Then go back to `Decisions`.
@@ -226,7 +226,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
-| Tracker refresh | every merge, and never more than two merges apart; also when an issue closes or a `decision` label changes | inline: `tools/python/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/python/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
+| Tracker refresh | every 10 merges (the maintainer, 2026-12-24); and at once when a `decision` issue is filed or answered | inline: `tools/python/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/python/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; lift duplication that recurs across crates' `testing/` subcrates into a core (a shared Verne testing crate, or `expect`/`testkit`; [CRATES.md](CRATES.md#a-testing-subcrate)); and review `scratch/spill/`: act on each candidate's index fix (PITFALLS, a skill note, a group's README, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle; and earlier when a pass clearly changes the default trajectory, as before a large layer whose order an audit or the spill backlog could change (the maintainer, 2026-12-23) | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |

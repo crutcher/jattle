@@ -17,7 +17,9 @@ numbers don't. Nor for checking values: `expect`'s matchers say what was expecte
 | Item | What it does |
 |---|---|
 | `Env::new()`, `with_seed(seed)` | A test's environment: the default seed is 1. |
-| `Env::check(self, body) -> Log` | Runs `body(&mut Log, &mut Rng) -> Result<(), Failure>` with a fresh log and a generator seeded from the environment; an `Err`'s failure is the log's last. Total, never panics, does no I/O. |
+| `Env::check(self, body) -> Log` | Runs `body(&mut Log, &mut Rng) -> Result<(), Failure>` with a fresh log and a generator seeded from the environment; an `Err`'s failure is the log's last. Total, never panics, does no I/O, and asks of every caller a body that ends and never panics (a `requires` over the closure's `total_if` and `allows`): the closure says `total_if { ⊤ }`. |
+| `Env::check_partial(self, body) -> Log` | `check` for a body that never panics but isn't shown to end yet (a loop in test code, which can't take an invariant, or a call to a helper not yet total). Each use is a place for the tightening review to climb. |
+| `Env::seed(&self)` | The environment's seed, for a wrapper that runs a body itself. |
 | `Log::expect(ok, message)` | A check: if `ok` is false, records a failure that says `message`. Prints nothing. |
 | `Log::fail(message)`, `failures()`, `text()` | Records a failure; how many; what they say, one to a line. |
 | `Log::finish(self) -> u8` | The host: prints the failures and a count to standard error, and gives the exit status (0 if none). `#[partial]`, since it prints. |
@@ -35,11 +37,11 @@ numbers don't. Nor for checking values: `expect`'s matchers say what was expecte
 - **A `Recorder` is linear.** It has no `Drop`, so a test must `finish` it, and can't record a
   failure and forget to fail. To read the count and still finish, call `failures()` first.
 - **Everything is total and never panics** except `Recorder::fail` and `Log::finish`, which print.
-- **The body's environment:** `check` does no I/O, so a body that prints is refused at build. In a
-  `#![never_panics]` crate a body can't panic either. A body is total only if it says so
-  (`total_if { ⊤ }` on the closure) or is a named function in a `#![total]` crate: a generic
-  function's `#[total]` can't ask it of its closure (Rattle note #959). A total body that runs
-  another body needs that one total too.
+- **The body's environment:** `check` does no I/O, so a body that prints is refused at build, and its
+  `requires` refuse, at every call site, a body that may loop or panic: the closure says
+  `total_if { ⊤ }` and the crate is `#![never_panics]`. `check_partial` asks only that the body never
+  panics. The idiom is a `requires` over the closure's `F-FnOnce.call_once-total_if` and `-allows`
+  (Rattle note #959).
 - **A `Log` can be dropped,** unlike a `Recorder`: finishing it is the test's job, as its result.
 
 ## How it is checked

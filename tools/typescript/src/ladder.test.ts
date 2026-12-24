@@ -60,7 +60,8 @@ error: \`tests-b\` has goals
 
 test("countRungs counts each rung, and not a qualified name as a bare one", () => {
   const t = "assert!(a); assert_eq!(a, b); expect_that_io!(r, x, m); verify_that_pure!(x, m)?; prove_true!(c); verify_that_why!(w, x, m);";
-  expect(countRungs(t)).toEqual([2, 0, 1, 1, 1, 1]);
+  expect(countRungs(t)).toEqual([2, 0, 1, 1, 1, 1, 0, 0]);
+  expect(countRungs("Env::new().check(|l, r| {}); e.check_partial(|l, r| {}); check_types(Env::new(), |l| {})").slice(6)).toEqual([1, 2]);
 });
 
 test("fixImports keeps the matchers and names exactly the checks used", () => {
