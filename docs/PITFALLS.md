@@ -241,6 +241,9 @@ belongs to.
 - **Search before filing:** `gh issue list --state all --search "WORDS"`, or a duplicate gets filed
   (spill 008).
 - **A PR in a GitHub stack merges only through `gh stack merge`.**
+- **A stack layer of two commits merges under its branch name** (#1001 landed as "exception kind"): `gh stack
+  submit` titles a PR from its commit only when it has one, and `gh stack merge --squash` uses the title
+  as the commit's subject. Keep one commit per layer, or set the title (`gh pr edit N --title`) before merging.
 - **`gh stack submit` fails on a stale remote-tracking branch** ("stale info") of the same name as an
   old, deleted one: `git fetch --prune` first.
 - **A full presubmit fails at once when `julia` isn't on the PATH** (#980): a non-interactive shell
