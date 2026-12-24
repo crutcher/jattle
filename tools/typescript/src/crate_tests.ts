@@ -35,7 +35,9 @@ export function isTestPackage(pkg: string): boolean {
 
 /** Whether a crate has its own tests: a `rattle_test` target, and a `#[test]` in its source. */
 export function hasOwnTests(build: string, src: string): boolean {
-  return build.includes("rattle_test(") && src.includes("#[test]");
+  // A `#[test]` in a doc comment (an example) is no test.
+  const code = src.split("\n").filter((l) => !/^\s*\/\/[\/!]/.test(l)).join("\n");
+  return build.includes("rattle_test(") && /^\s*#\[test\]/m.test(code);
 }
 
 /** Why `pkg` has tests, or null. `pkgs` is every crate's path. */
