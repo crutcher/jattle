@@ -20,6 +20,9 @@ follow GMP's convention).
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `parse` then `to_text` at 53 bits on eight texts, against what
+  Julia 1.14.0-rc1's `string(tryparse(BigFloat, s; precision = 53))` gives (`0.1` as
+  `0.10000000000000001`, stripped spaces, an underscore that doesn't read), and `decimal_length`.
 - **Proofs:** every function is proved equal to its spec when the crate is built
   (`bazel build //crates/util/numtext`): its loops by `proofs/Invariants.antt`, the rest by
   `proofs/Lib.antt`'s answers and `proofs/Text.antt`'s lemmas.
