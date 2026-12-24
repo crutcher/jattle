@@ -96,8 +96,8 @@ belongs to.
   (`0x1p-1075`). Before you call a survivor equivalent, check that the spec says what Julia does
   there.
 - **To list what a goal knows, answer it with `known.zzz`**: the error names every fact.
-- **When a proof passes on the first try, plant a false conclusion** and see the build refuse it. A
-  file left out of the build passes silently.
+- **A file left out of the build passes silently:** a new proofs file needs its `pub mod` in
+  `proofs/Lib.antt`.
 - **`grind` can't conclude that a product is zero only when a factor is.** Split on the factor and use
   `mul-pos`.
 - **`grind_qf` has a step limit.** On a bit pattern with large constants, spell out the fields:
