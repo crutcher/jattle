@@ -27,6 +27,7 @@ Where a page needs an idiom or a pitfall, it links to it rather than repeating i
 | A proof, or a whole trial, passes on the first try | [Distrust a pass](distrust-a-pass.md) |
 | A new form looks like an existing one (a head, a builtin, a `-any` lemma) | [Copy a sibling, then audit it](copy-a-sibling.md) |
 | The claim is right, but proving it would take far longer than it is worth now | [Check before proving](check-before-proving.md) |
+| A test body or helper stays partial for a `while`, a worklist, a recursion or an untyped closure | [Loops become `for`](loops-become-for.md) |
 
 ## The loop these strategies serve
 
