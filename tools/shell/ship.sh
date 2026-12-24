@@ -8,7 +8,7 @@
 # presubmit_snapshot.sh), which must hold HEAD's hash: so a failing or stale run can't be shipped, as a
 # background run's wrapper exit code once let one be (#680). The PR's title is the commit's subject;
 # its body is the commit's body without its trailers, then the Claude Code line and the session's URL
-# (the `Claude-Session:` trailer), as AGENTS.md asks. The merge's subject is the title and `(#N)`.
+# (the `Claude-Session:` trailer), as STYLE.md's commit form has them. The merge's subject is the title and `(#N)`.
 # One branch, one PR: a stack ships through `gh stack submit` and `gh stack merge`.
 set -euo pipefail
 # One function, read whole before it runs: this script checks out `main` partway, which may rewrite

@@ -29,7 +29,8 @@ function opts out only with a reason that it states:
 `PENDING_MARKS`, with the issue that adds it.
 
 **Limits** (#950): a proved crate also says what its functions may do, in Rattle's module limit,
-`specs/Allows.antt` (listed in `specs/Lib.antt`): a crate-wide row of `no_more` (`facts`, `utf8`: nothing
+`specs/Allows.antt` (listed in `specs/Lib.antt`): a crate-wide row that is a bound (`no_more`,
+`heap_aborts`, `fallible_allocations` or `allocations`; today `no_more` for `facts` and `utf8`: nothing
 beyond their bounds' methods) or `allocations` (every other library: allocation, and no system call
 but memory's, no IO, no thread), an `unrestricted` row for each `#[cfg(test)]` module, and `unrestricted`
 for a host at the system's edge, with its reason (`cli`'s `interpret_deep` starts a thread; the

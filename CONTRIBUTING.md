@@ -66,10 +66,13 @@ PATH=$HOME/.julia/juliaup/julia-1.14.0-rc1+0.x64.linux.gnu/bin:$PATH \
 ```
 
 It checks `REV` in a sibling worktree, so your tree stays free to edit while it runs (a few
-minutes).
+minutes): run it in the background and keep building the next layers. In a stack it runs on the top
+layer only; each layer below gets its own crates' builds and tests and `--static` (or `--smoke BASE`).
+`tools/shell/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed, and lets
+through any commit that a passed one stands on.
 
-Never get a pass by weakening a contract, strengthening a `requires`, or adding `proved = False`,
-`unproved` or `axioms` to a shipped target. If a goal stays open, say which one and why on the issue.
+The rules a pass must keep are [AGENTS.md's](AGENTS.md#rules) (from [the spec](docs/SPEC.md)): above
+all, never get a pass by weakening a contract, strengthening a `requires`, or skipping proofs.
 
 ## 5. Commit, submit, merge
 

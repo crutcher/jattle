@@ -105,28 +105,11 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 ## Tracking work
 
 GitHub issues are the plan. Each milestone has an epic issue with a task list, and each task is an
-issue.
+issue. How a change lands (picking an issue, a branch never on `main`, stacks, presubmit, merging) is
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
-- The schedule order is the GitHub project "Verne schedule", apart from the "blocked by" links:
-  take the next item from `tools/python/schedule.py list`, and add each new issue with `tools/python/schedule.py add N`.
-- Pick up an issue by labelling it `status:in-progress`. Use `status:blocked` with a comment that
-  names what it waits for.
-- Work that turns up along the way becomes a new issue under the right milestone, linked from its
-  epic. Don't keep plans in files.
-- Never commit to `main`, not even locally: every edit is on a local branch, made before the first
-  edit ([CONTRIBUTING.md](CONTRIBUTING.md#2-work-on-a-branch-never-on-main)).
-- A milestone is delivered as one stack of small pull requests (`gh stack`), each of which builds
-  and proves on its own and closes its issue.
-- `tools/shell/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
-  (#6). A full run needs the reference Julia on the PATH and fails without it (the recipe is in its
-  message). Run it as `tools/shell/presubmit_snapshot.sh [REV]`, which checks the commit in a sibling
-  worktree with a warm Bazel cache, so the working tree stays free to edit while it runs (#794). Then
-  `tools/shell/ship.sh` pushes, opens the PR (body from the commit) and squash-merges it, only if the
-  stamp names HEAD; a stack ships through `gh stack` instead. `tools/shell/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.
-- In a stack, the full check runs on the top layer only, since it is slow. Between layers,
-  `tools/shell/presubmit.sh --smoke BASE` (BASE being the layer below) builds and tests what depends on
-  the change, and runs the quick checks. The stack merges once its top layer has passed, and the hook
-  lets through any commit that the passed one stands on.
+- A milestone is delivered as one stack of small pull requests, each of which builds and proves on
+  its own and closes its issue.
 - A later milestone's epic is split into task issues when its turn comes.
 - Milestones that add Julia features are `M1`, `M2` and so on. Milestones for tooling (test libraries,
   build, conformance infrastructure) are `T1`, `T2` and so on. Their order relative to each other is
