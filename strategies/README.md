@@ -16,6 +16,7 @@ Where a page needs an idiom or a pitfall, it links to it rather than repeating i
 | What the trial says, or what you see | Start with |
 |---|---|
 | Any open goal, before writing anything | [Read before answering](read-before-answering.md) |
+| New code will thread state through a recursion or loop (plan before writing it), a spec threads state, errors, context or output, or a goal says a run of steps keeps something | [Reach for the class hierarchy](reach-for-the-class-hierarchy.md) |
 | `has goals that its tactic doesn't prove`, after an `if` or `match` | [Answer by branch](answer-by-branch.md) |
 | Many goals across functions that all go through one spec function | [State each case once](state-each-case-once.md) |
 | `prove a part of the goal as a lemma of its own, with fewer hypotheses in reach` | [Cut the search](cut-the-search.md), then [Choose what unfolds](choose-what-unfolds.md) |

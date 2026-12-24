@@ -41,6 +41,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | A lemma about ℕ, bits, lists, ratios or binary64 | `tools/python/lemmas.py WORDS` (or `--name`), then `crates/rattle/facts` |
 | Widths, IEEE rounding of integers | `crates/math/nat/lemmas` (`Widths`, `Ieee`) |
 | Numbers of any size | `crates/math/nat`, `crates/math/bigint` (READMEs list each contract) |
+| New code that threads state through a recursion or loop, a spec that stops with an error, reads a context or appends output; a loop or fold in a monad | `crates/rattle/facts`' Haskell-style stack (`State`, `Lens`, `Reader`, `Writer`, `Control`, `Zoo`): plan the classes before writing the Rattle functions, define the spec as them and cite their laws ([strategies/reach-for-the-class-hierarchy.md](../../../strategies/reach-for-the-class-hierarchy.md)) |
 | Showing a value in a failure | `crates/rattle/show` (`Show`, `Text`) |
 | Property tests | `crates/rattle/check` (`Gen`: `words`, `edgy`, `pick`, `one_of`, `vec_of`, tuples; `check_kept`) |
 | A proved unwrap (no panic, the caller shows the variant) | `crates/rattle/prove`: `x.prove_ok()` on a `Result` or `Option`, `x.prove_err()` |
