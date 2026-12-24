@@ -3,7 +3,7 @@
 //! `true`/`false`, `float`, `call`, `parameters`, `kw`, a `Named` head's text, `app` for an
 //! application, and `head` for another head.
 
-use super::{from_source, spine, Expr, Lit};
+use super::{copy_expr, from_source, spine, Expr, Lit};
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use syntax::parser::same_head;
 use syntax::tree::Head;
@@ -48,6 +48,18 @@ fn tag(e: &Expr) -> Vec<u8> {
                 b"call".to_vec()
             } else if same_head(*h, Head::Parameters) {
                 b"parameters".to_vec()
+            } else if same_head(*h, Head::Ref) {
+                b"ref".to_vec()
+            } else if same_head(*h, Head::Curly) {
+                b"curly".to_vec()
+            } else if same_head(*h, Head::Tuple) {
+                b"tuple".to_vec()
+            } else if same_head(*h, Head::Vect) {
+                b"vect".to_vec()
+            } else if same_head(*h, Head::Macrocall) {
+                b"macrocall".to_vec()
+            } else if same_head(*h, Head::Dotcall) {
+                b"dotcall".to_vec()
             } else {
                 b"head".to_vec()
             }
@@ -68,6 +80,38 @@ fn shape(src: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+/// An expression as an S-expression of tags: `(head arg ...)` for an application.
+#[partial]
+fn deep(e: &Expr) -> Vec<u8> {
+    match e {
+        Expr::App(_) => {
+            let (h, args) = spine(copy_expr(e));
+            let mut out = b"(".to_vec();
+            out.extend_from_slice(&deep(&h));
+            // `spine` gives the arguments last first.
+            let n = args.len();
+            for k in 0..n {
+                if let Some(a) = args.get(n - 1 - k) {
+                    out.push(b' ');
+                    out.extend_from_slice(&deep(a));
+                }
+            }
+            out.push(b')');
+            out
+        }
+        other => tag(other),
+    }
+}
+
+/// The first statement as `deep` writes it; empty if there is none.
+#[partial]
+fn sexp(src: &[u8]) -> Vec<u8> {
+    match first(src) {
+        Some(e) => deep(&e),
+        None => Vec::new(),
+    }
 }
 
 fn tags(xs: &[&[u8]]) -> Vec<Vec<u8>> {
@@ -133,6 +177,29 @@ fn m5_heads() -> u8
         expect_that_pure!(log, shape(b"x += 1"), eq(tags(&[b"+=", b"x", b"int"])));
         // `a ? b : c` is `(if a b c)`.
         expect_that_pure!(log, shape(b"a ? b : c"), eq(tags(&[b"head", b"a", b"b", b"c"])));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn rows_place_parameters_and_keywords() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // Trailing `parameters` nest from the end, and go second (#296 layer 2).
+        expect_that_pure!(log, sexp(b"f(a; b; c)"), eq(b"(call f (parameters (parameters c) b) a)".to_vec()));
+        expect_that_pure!(log, sexp(b"f(a; b, c=1; d=2)"), eq(b"(call f (parameters (parameters (kw d int)) b (kw c int)) a)".to_vec()));
+        expect_that_pure!(log, sexp(b"@m(x; y=1)"), eq(b"(macrocall (head m) (parameters (kw y int)) x)".to_vec()));
+        // `kw` in `ref` and in a prefix `dotcall`.
+        expect_that_pure!(log, sexp(b"a[i, j=1]"), eq(b"(ref a i (kw j int))".to_vec()));
+        expect_that_pure!(log, sexp(b"f.(x, y=1)"), eq(b"(dotcall f x (kw y int))".to_vec()));
+        // `curly` and `vect` keep `=` in their `parameters`; a `tuple`'s are `kw`, and go first.
+        expect_that_pure!(log, sexp(b"T{A; B=1}"), eq(b"(curly T (parameters (head B int)) A)".to_vec()));
+        expect_that_pure!(log, sexp(b"[a, b; c=1]"), eq(b"(vect (parameters (head c int)) a b)".to_vec()));
+        expect_that_pure!(log, sexp(b"(1, 2; x=1)"), eq(b"(tuple (parameters (kw x int)) int int)".to_vec()));
+        // An infix call keeps its operator first.
+        expect_that_pure!(log, sexp(b"x + y"), eq(b"(call + x y)".to_vec()));
         Ok(())
     }).finish()
 }

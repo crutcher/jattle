@@ -602,9 +602,60 @@ def gen_def_program(c):
     return int.from_bytes(sep.join(stmt() for _ in range(1 + c.draw(2))), "big")
 
 
+def gen_args_program(c):
+    """Arguments fixed by their head's row (#296 layer 2), for ast's conversion: calls, `ref`, `curly`,
+    `tuple`, `vect` and `braces`, with `=` arguments (bare and in parentheses), and `parameters`
+    after one `;` or several (JuliaSyntax nests them from the end)."""
+    name = lambda: [b"a", b"b", b"x", b"y1"][c.draw(3)]
+
+    def atom():
+        k = c.draw(4)
+        if k == 4:
+            return b"g(" + name() + b")"
+        return [name(), b"1", b"2.5", b"(x + 1)"][k]
+
+    def arg():
+        k = c.draw(4)
+        if k == 3:
+            return name() + b" = " + atom()
+        if k == 4:
+            return b"(" + name() + b"=" + atom() + b")"
+        return atom()
+
+    def params():
+        return b"".join(b"; " + b", ".join(arg() for _ in range(c.draw(2))) for _ in range(c.draw(2)))
+
+    def stmt():
+        pos = b", ".join(arg() for _ in range(c.draw(3)))
+        k = c.draw(5)
+        if k == 0:
+            return b"f(" + pos + params() + b")"
+        if k == 1:
+            # A `;` in brackets after a name makes a `typed_vcat`, so `ref` has no `parameters`.
+            return name() + b"[" + pos + b"]"
+        if k == 2:
+            return b"T{" + pos + params() + b"}"
+        if k == 3:
+            return b"(" + pos + (b"," if pos and c.draw(1) else b"") + params() + b")"
+        # `[;]` and `[; x]` are `ncat`s (layer 5), so `vect` and `braces` have an argument first.
+        pos = pos or atom()
+        if k == 4:
+            return b"[" + pos + params() + b"]"
+        return b"{" + pos + params() + b"}"
+
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(stmt() for _ in range(1 + c.draw(2))), "big")
+
+
 def gen_ast_program(c):
-    """For ast's conversion: a quarter function definitions (`gen_def_program`), the rest M5's programs."""
-    return gen_def_program(c) if c.draw(3) == 0 else gen_m5_program(c)
+    """For ast's conversion: a quarter function definitions (`gen_def_program`), a quarter heads with
+    rows (`gen_args_program`), the rest M5's programs."""
+    k = c.draw(3)
+    if k == 0:
+        return gen_def_program(c)
+    if k == 1:
+        return gen_args_program(c)
+    return gen_m5_program(c)
 
 
 def gen_def_run_program(c):
@@ -1568,7 +1619,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 

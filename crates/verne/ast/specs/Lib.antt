@@ -12,7 +12,7 @@ from std.Option use Option, some, none
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from native.Bool use eqb, leb
 from native.List use drop, length, take
-from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Parens, Tombstone, Token as HeadToken, Parameters, Block, Iteration, OpEq, DotsIdentifier
+from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Dotcall, Macrocall, Ref, Curly, Tuple, Vect, Braces, Parens, Tombstone, Token as HeadToken, Parameters, Block, Iteration, OpEq, DotsIdentifier
 from Rattle.syntax.types use Error as ErrorHead
 from Rattle.normalize.specs use symbol_of
 from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq, Question, KwIf, KwElseif, KwFor, KwLet, KwIn, ColonColon, KwFunction, KwStruct
@@ -52,8 +52,9 @@ pub data Rule : Type 0 where
   r_plain : Rule
   -- Parentheses give what they hold.
   r_parens : Rule
-  -- A call: an infix one's operator first; a prefix one's keywords and `parameters` (`call_expr`).
-  r_call : Rule
+  -- A call, `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` or `braces`: its arguments fixed
+  -- by its row (`row_of`), an infix call's operator first, and its `parameters` placed.
+  r_args : Rule
   -- `..` or `...` as a name.
   r_dots : Rule
   -- `f(x) = body`.
@@ -150,25 +151,74 @@ abbrev pub params_kw : Expr → Expr
 params_kw (app f a) = app (params_kw f) (to_kw a)
 params_kw e = e
 
--- JuliaSyntax's `_reorder_parameters!` in a call: a trailing `parameters` argument moves to just
--- after the callee, its `=` children as `kw` (several trailing ones would nest; one is moved here).
-abbrev pub move_params : List Expr → List Expr
-move_params [] = []
-move_params (c ∷ rest) = elim (reverse rest) [
-  | [] ↦ c ∷ rest
-  | p ∷ others ↦ cond (is_params p) (c ∷ params_kw p ∷ reverse others) (c ∷ rest)
-]
+-- ---- The rows (#296): what a head does to its arguments before its rule, as JuliaSyntax's
+-- `fixup_Expr_child` and `_reorder_parameters!` do
 
--- The arguments of a prefix call (`k`), once `later` than the callee: `to_kw`'s; the callee stays, and
--- so does a `parameters` node, whose `=` children `params_kw` makes `kw`.
-abbrev pub keywords : Bool → Bool → List Expr → List Expr
-keywords k later [] = []
-keywords k later (a ∷ rest) = cond (k && later && not (is_params a)) (to_kw a) a ∷ keywords k true rest
+-- A head's row.
+pub record Row : Type 0 where
+  -- An `=` argument after the first is a keyword argument, `kw`.
+  pub kw_args : Bool
+  -- A `parameters` argument's `=` children are `kw`.
+  pub kw_params : Bool
+  -- Where the trailing `parameters` arguments go, nested into one: 1 first, 2 second.
+  pub params_at : ℕ
+
+abbrev pub row : Bool → Bool → ℕ → Row
+row a p k = record { kw_args = a; kw_params = p; params_at = k }
 
 -- A call written `f(...)`: JuliaSyntax's PREFIX_CALL flag, bits 3 and 4 of the flags both 0 (1 is
 -- an infix call, 2 a prefix operator as in `-x`, 3 a postfix one).
-abbrev pub prefix_call : Node → Bool
-prefix_call n = same_head n.head Call && eqb (n.flags / 8 % 4) 0
+abbrev pub prefix_flags : Node → Bool
+prefix_flags n = eqb (n.flags / 8 % 4) 0
+
+-- The rows of the heads whose rule is `r_args`: `kw` in a prefix `call` or `dotcall` and in `ref`;
+-- `kw` inside `parameters` under all but `ref`, `curly`, `vect` and `braces`; and the `parameters`
+-- second, after the callee, but first in a `tuple`, `vect` or `braces`. No other head holds a
+-- `parameters` or an `=` that could be `kw`.
+abbrev pub row_of : Node → Row
+row_of n =
+    cond (same_head n.head Call || same_head n.head Dotcall) (row (prefix_flags n) true 2)
+      (cond (same_head n.head Macrocall) (row false true 2)
+        (cond (same_head n.head Ref) (row true false 2)
+          (cond (same_head n.head Curly) (row false false 2)
+            (cond (same_head n.head Tuple) (row false true 1) (row false false 1)))))
+
+-- An argument fixed by its parent's row; `first` says whether it is the first.
+abbrev pub fix_arg : Row → Bool → Expr → Expr
+fix_arg r first a = cond (is_params a) (cond r.kw_params (params_kw a) a) (cond (r.kw_args && not first) (to_kw a) a)
+
+abbrev pub fix_args : Row → Bool → List Expr → List Expr
+fix_args r first [] = []
+fix_args r first (a ∷ rest) = fix_arg r first a ∷ fix_args r false rest
+
+-- `x` as the first argument of `p`.
+abbrev pub prepend : Expr → Expr → Expr
+prepend (app f a) x = app (prepend f x) a
+prepend e x = app e x
+
+abbrev pub into : Expr → Option Expr → Expr
+into p none = p
+into p (some inner) = prepend p inner
+
+-- From the end (the arguments are given the last first): each trailing `parameters` argument goes
+-- first into the one before it; what is left, and the one they make.
+abbrev pub gather : List Expr → Option Expr → List Expr × Option Expr
+gather [] acc = ([], acc)
+gather (a ∷ rest) acc = cond (is_params a) (gather rest (some (into a acc))) (a ∷ rest, acc)
+
+-- `x` after the first `k` of `xs` (at the end, if there are fewer).
+abbrev pub insert_at : ℕ → Expr → List Expr → List Expr
+insert_at k x xs = take k xs ++ x ∷ drop k xs
+
+-- JuliaSyntax's `_reorder_parameters!`: the trailing `parameters` arguments, nested
+-- (`f(a; b; c)` is `(call f (parameters (parameters c) b) a)`), go to place `at`.
+abbrev pub reorder : ℕ → List Expr → List Expr
+reorder at args = let g = gather (reverse args) none in
+  elim g.1 [ | none ↦ reverse g.0 | some p ↦ insert_at (at - 1) p (reverse g.0) ]
+
+-- Whether an operator goes before its first operand: an infix call's.
+abbrev pub operand_first : Node → Bool
+operand_first n = same_head n.head Call && is_infix n
 
 -- ---- M5's heads (#332), as JuliaSyntax's `_node_to_expr` rewrites them
 
@@ -227,12 +277,7 @@ first_rule r_for sp e = iterspec e
 first_rule r_let sp e = let_binds e
 first_rule other sp e = e
 
--- ---- Calls, parentheses, and every other head
-
-abbrev pub call_expr : Node → Span → List Expr → Expr
-call_expr n sp args =
-    cond (same_head n.head Parens) (elim (only args) [ | some a ↦ a | none ↦ node n.head sp args ])
-      (cond (same_head n.head Call && is_infix n) (node n.head sp (swap args)) (node n.head sp (keywords (prefix_call n) false (cond (prefix_call n) (move_params args) args))))
+-- ---- Every other head
 
 -- An inner node, from its arguments in source order.
 -- `..` or `...` as a name (1.14): its numeric flags count the dots.
@@ -268,13 +313,16 @@ rule_of n =
                 (cond (same_head n.head (HeadToken KwFor)) r_for
                   (cond (same_head n.head (HeadToken KwLet)) r_let
                     (cond (same_head n.head Parens) r_parens
-                      (cond (same_head n.head Call) r_call r_plain)))))))))
+                      (cond (same_head n.head Call || same_head n.head Dotcall || same_head n.head Macrocall
+                          || same_head n.head Ref || same_head n.head Curly || same_head n.head Tuple
+                          || same_head n.head Vect || same_head n.head Braces) r_args r_plain)))))))))
 
 -- A node by its rule, from its arguments in source order.
 abbrev pub rewrite : Rule → Node → Span → List Expr → Expr
 rewrite r_plain n sp args = node n.head sp args
 rewrite r_parens n sp args = elim (only args) [ | some a ↦ a | none ↦ node n.head sp args ]
-rewrite r_call n sp args = call_expr n sp args
+rewrite r_args n sp args = let r = row_of n in
+  node n.head sp (reorder r.params_at (cond (operand_first n) (swap (fix_args r true args)) (fix_args r true args)))
 rewrite r_dots n sp args = sym (dots_name n.flags) sp
 rewrite r_short_fn n sp args = short_fn sp args
 rewrite r_struct n sp args = struct_expr n sp args
