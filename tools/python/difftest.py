@@ -24,7 +24,6 @@ import argparse
 import os
 import pathlib
 import random
-import re
 import subprocess
 import sys
 import threading
@@ -1045,194 +1044,199 @@ def gen_m5_run_program(c):
     or after a `;`. Implicit multiplication (`2x`, `3(…)`, #395). `^` (#940), but by no negative literal
     (`2^-1`, which Julia gives a method of its own; not supported yet). Not yet: strings, and literals no
     `Int64` holds."""
-    name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
-    ops = [op.encode() for op in OPERATORS["m5run"]]
+    T = template
+    names = ["x", "y", "i", "zz"]
+    name = lambda: atom(pick(c, names))
 
-    def power(depth):
-        # A power's right side (#940): a literal that isn't negative, a name, or a sum, which is no literal.
-        return [str(c.draw(70)).encode(), name(), b"(0 + " + expr(depth) + b")"][c.draw(2)]
+    def make(depth):
+        """What a template's holes ask for, `depth` deep: an expression, a condition, an argument (no
+        bare assignment, which would be a keyword there), a name, or a tuple literal."""
+        rules = {"expr": expr, "test": test, "arg": argument, "tuple": tuple_lit, "name": lambda _: name()}
+        return lambda sort: rules[sort](depth)
 
     def expr(depth):
         k = c.draw(7) if depth > 0 else c.draw(2)
+        below = make(depth - 1)
         if k == 0:
-            return [str(c.draw(20)).encode(), b"true", b"false", b"nothing", b"-3"][c.draw(4)]
+            return atom(pick(c, [str(c.draw(20)), "true", "false", "nothing", "-3"]))
         if k == 1 or k == 2:
             return name()
         if k == 3:
-            op = ops[c.draw(len(ops) - 1)]
-            return expr(depth - 1) + b" " + op + b" " + (power(depth - 1) if op == b"^" else expr(depth - 1))
+            return infix(c, pick(c, OPERATORS["m5run"]), lambda: expr(depth - 1), name=name)
         if k == 4:
             if c.draw(3) == 0:
-                # Implicit multiplication (#395): a number before a name or a parenthesized expression.
-                return str(c.draw(9)).encode() + [name(), b"(" + expr(depth - 1) + b")"][c.draw(1)]
-            return [b"-", b"!"][c.draw(1)] + b"(" + expr(depth - 1) + b")"
+                # Implicit multiplication (#395): a number before a name or a bracketed expression.
+                return T(pick(c, ["(juxtapose ?n ?a:name)", "(juxtapose ?n ?a:expr)"])).fill(below, n=str(c.draw(9)))
+            return T(pick(c, ["(call-pre - ?a:expr)", "(call-pre ! ?a:expr)"])).fill(below)
         if k == 5:
-            return expr(depth - 1) + b" < " + expr(depth - 1) + b" <= " + expr(depth - 1)
+            return comparison(c, [expr(depth - 1), "<", expr(depth - 1), "<=", expr(depth - 1)])
         if k == 6:
-            return b"(" + test(depth - 1) + b" ? " + expr(depth - 1) + b" : " + expr(depth - 1) + b")"
+            return T("(? ?c:test ?a:expr ?b:expr)").fill(below)
         if k == 7 and c.draw(3) == 0:
             return tuple_expr(depth - 1)
-        return b"(" + name() + b" = " + expr(depth - 1) + b")"
+        return T("(= ?x:name ?a:expr)").fill(below)
 
     def test(depth):
         # A condition: a comparison most often, so that more programs take their branches than stop at
-        # a TypeError.
+        # a TypeError. Now and then two of them, under an `&&` or an `||`.
         if c.draw(3) == 0:
             return expr(depth)
-        cmp = [b"<", b"<=", b"==", b"!=", b">", b">="][c.draw(5)]
-        return expr(depth) + b" " + cmp + b" " + expr(depth)
+        if c.draw(23) == 23:
+            return infix(c, pick(c, LOGIC), lambda: test(max(depth - 1, 0)))
+        return infix(c, pick(c, COMPARE), lambda: expr(depth))
 
     def argument(depth):
-        # `(x = v)` in a call is a keyword argument, which lowering doesn't take yet: in a block, it is
-        # an assignment.
+        # An assignment in a call or a tuple is a keyword argument or a named tuple's field: in a
+        # block, it is an assignment.
         a = expr(depth)
-        if not re.match(rb"\((x|y|i|zz) = ", a):
-            return a
-        depth_at = 0
-        for at, ch in enumerate(a):
-            depth_at += (ch == ord("(")) - (ch == ord(")"))
-            if depth_at == 0:
-                # The assignment's parentheses close at `at`: the whole argument only if that's the end.
-                return b"begin " + a[1:-1] + b" end" if at == len(a) - 1 else a
-        return a
+        return T(pick(c, ["(block ?a)", "(block-p ?a)"])).fill(a=a) if assigns(a) else a
 
     def call_args():
-        # Positional arguments; now and then keyword ones too (#379), inline (bare or in parentheses) or
-        # after a `;` (a bare name there is `name = name`), their names distinct but now and then
-        # (Julia's syntax error, #397).
+        # Positional arguments; now and then keyword ones too (#379), inline or after a `;` (a bare
+        # name there is `name = name`), their names distinct but now and then (Julia's syntax error,
+        # #397).
         args = [argument(c.draw(2)) for _ in range(c.draw(2))]
         if c.draw(3) != 0:
-            return b", ".join(args)
-        kw_names = [b"x", b"y", b"i", b"zz"]
+            return args
+        left = list(names)
         repeat = c.draw(7) == 0
-        take = lambda: kw_names[c.draw(len(kw_names) - 1)] if repeat else kw_names.pop(c.draw(len(kw_names) - 1))
+        take = lambda: pick(c, left) if repeat else left.pop(c.draw(len(left) - 1))
+        keyword = lambda: T("(= ?x ?a)").fill(x=take(), a=expr(c.draw(2)))
         for _ in range(c.draw(2)):
-            kw = take() + b" = " + expr(c.draw(2))
-            args.insert(c.draw(len(args)), b"(" + kw + b")" if c.draw(2) == 0 else kw)
-        params = []
-        for _ in range(c.draw(2)):
-            params.append(take() if c.draw(2) == 0 else take() + b" = " + expr(c.draw(2)))
-        return b", ".join(args) + ((b"; " + b", ".join(params)) if params or c.draw(3) == 0 else b"")
+            args.insert(c.draw(len(args)), keyword())
+        params = [take() if c.draw(2) == 0 else keyword() for _ in range(c.draw(2))]
+        return args + ([T("(parameters ?kw...)").fill(kw=params)] if params or c.draw(3) == 0 else [])
+
+    def tuple_of(items):
+        return T("(tuple-p-, ?x...)" if len(items) == 1 else "(tuple-p ?x...)").fill(x=items)
 
     def tuple_lit(depth):
-        # `(a,)` for one element; an element that is an assignment is in `begin … end`, since in a
-        # tuple's parentheses it would be a named tuple's.
-        items = [argument(c.draw(max(depth, 0))) for _ in range(c.draw(3))]
-        if len(items) == 1:
-            return b"(" + items[0] + b",)"
-        return b"(" + b", ".join(items) + b")"
+        return tuple_of([argument(c.draw(max(depth, 0))) for _ in range(c.draw(3))])
 
     def destructure(depth):
         # Distinct names; a tuple literal on the right has at least as many elements as the pattern.
-        names = [b"x", b"y", b"i", b"zz"]
-        rng_names = []
-        for _ in range(2 + c.draw(1)):
-            rng_names.append(names.pop(c.draw(len(names) - 1)))
+        left = list(names)
+        taken = [left.pop(c.draw(len(left) - 1)) for _ in range(2 + c.draw(1))]
+        args = lambda n, d: [argument(d) for _ in range(n)]
         if c.draw(2) == 0:
-            pattern = rng_names[0] + b", (" + b", ".join(rng_names[1:]) + b",)" if len(rng_names) == 2 else rng_names[0] + b", (" + rng_names[1] + b", " + rng_names[2] + b")"
-            inner = b"(" + b", ".join(argument(0) for _ in range(len(rng_names) - 1)) + (b",)" if len(rng_names) == 2 else b")")
-            rhs = [b"(" + argument(depth) + b", " + inner + b")", b"tt", expr(depth)][c.draw(2)]
+            pattern = T("(tuple ?a ?rest)").fill(a=taken[0], rest=tuple_of(taken[1:]))
+            k = c.draw(2)
+            rhs = tuple_of([argument(depth), tuple_of(args(len(taken) - 1, 0))]) if k == 0 else None
         else:
-            pattern = b", ".join(rng_names)
-            extra = c.draw(1)
-            rhs = [b"(" + b", ".join(argument(depth) for _ in range(len(rng_names) + extra)) + b")", b"tt", expr(depth),
-                   b"(" + b", ".join(reversed(rng_names)) + b")", b"(" + argument(depth) + b",)"][c.draw(4)]
-        word = [b"", b"", b"local ", b"global "][c.draw(3)]
-        return word + pattern + b" = " + rhs
+            pattern = T("(tuple ?x...)").fill(x=taken)
+            k = c.draw(4)
+            rhs = (tuple_of(args(len(taken) + c.draw(1), depth)) if k == 0 else tuple_of(taken[::-1]) if k == 3
+                   else tuple_of(args(1, depth)) if k == 4 else None)
+        if rhs is None:
+            rhs = atom("tt") if k == 1 else expr(depth)
+        return T(pick(c, ["(= ?p ?v)", "(= ?p ?v)", "(local (= ?p ?v))", "(global (= ?p ?v))"])).fill(p=pattern, v=rhs)
 
     def tuple_expr(depth):
+        def make(sort):
+            return {"small": lambda: atom(pick(c, ["0", "1", "2", "3", "-1"])),
+                    "count": lambda: atom(pick(c, ["0", "2", "9", "-1", "true", "i"])),
+                    "index": lambda: atom(pick(c, ["1", "2", "0", "true", "i"])),
+                    "any": lambda: atom(pick(c, ["0", "1", "2", "3", "-1", "true", "false", "i"])),
+                    "name": name, "tuple": lambda: tuple_lit(depth), "arg": lambda: argument(depth)}[sort]()
         if c.draw(3) == 0:
             # #405: `first`/`last` of a range and a count, and several indices (trailing `1`s).
-            small = lambda: [b"0", b"1", b"2", b"3", b"-1"][c.draw(4)]
-            rng = b"(" + small() + b":" + small() + b")"
-            idx = lambda: [b"1", b"2", b"0", b"true", b"i"][c.draw(4)]
-            return [b"length(" + [b"first", b"last"][c.draw(1)] + b"(" + rng + b", " + [b"0", b"2", b"9", b"-1", b"true", b"i"][c.draw(5)] + b"))",
-                    rng + b"[" + idx() + b", " + idx() + b"]",
-                    name() + b"[" + idx() + b", " + idx() + b"]"][c.draw(2)]
-        k = c.draw(4)
-        if k == 0:
-            return b"tt[" + [b"0", b"1", b"2", b"3", b"-1", b"true", b"false", b"i"][c.draw(7)] + b"]"
-        if k == 1:
-            return b"length(" + [b"tt", tuple_lit(depth)][c.draw(1)] + b")"
-        if k == 2:
-            return b"(tt " + [b"==", b"!=", b"==="][c.draw(2)] + b" " + tuple_lit(depth) + b")"
-        if k == 3:
-            return tuple_lit(depth) + b"[" + [b"1", b"2", b"true"][c.draw(2)] + b"]"
-        return b"length(" + argument(depth) + b")"
+            forms = [["(call length (call first (call-i ?a:small : ?b:small) ?n:count))",
+                      "(call length (call last (call-i ?a:small : ?b:small) ?n:count))"],
+                     ["(ref (call-i ?a:small : ?b:small) ?i:index ?j:index)"], ["(ref ?x:name ?i:index ?j:index)"]]
+        else:
+            forms = [["(ref tt ?i:any)"], ["(call length tt)", "(call length ?t:tuple)"],
+                     ["(call-i tt == ?t:tuple)", "(call-i tt != ?t:tuple)", "(call-i tt === ?t:tuple)"],
+                     ["(ref ?t:tuple ?i:index)"], ["(call length ?a:arg)"]]
+        return T(pick(c, pick(c, forms))).fill(make)
+
+    def printed(args):
+        return call(pick(c, ["print", "println"]), args)
 
     def block(depth, loop):
-        sep = [b"; ", b"\n"][c.draw(1)]
-        return sep.join(stmt(depth, loop) for _ in range(c.draw(3)))
+        return [s for _ in range(c.draw(3)) for s in stmt(depth, loop)]
+
+    def iterand():
+        # Something short.
+        k = c.draw(3)
+        if k == 0:
+            return T("(call-i ?a : ?b)").fill(a=str(c.draw(3)), b=str(c.draw(3)))
+        return tuple_lit(1) if k == 1 else atom("tt") if k == 2 else expr(1)
+
+    def iterations():
+        if c.draw(3) == 0:
+            # A pattern of distinct names takes each element apart (#390).
+            a, b = pick(c, [("x", "y"), ("i", "zz"), ("y", "i")])
+            over = pick(c, ["(tuple-p (tuple-p ?a:arg ?b:arg) (tuple-p ?c:arg ?d:arg))", "tt", "(tuple-p-, (tuple-p ?a:arg ?b:arg))"])
+            specs = [T("(in (tuple-p ?x ?y) ?over)").fill(x=a, y=b, over=T(over).fill(make(1)))]
+        else:
+            outer = c.draw(3) == 0 and c.draw(1) == 1
+            specs = [T("(in (outer ?x) ?over)" if outer else "(in ?x ?over)").fill(x=name(), over=iterand())]
+        if c.draw(3) == 0:
+            specs.append(T("(in ?x ?over)").fill(x=name(), over=iterand()))
+        return specs
+
+    def branches(depth, loop):
+        """What follows an `if`'s condition: its block, and now and then `elseif`s and an `else`."""
+        out = [T("(block ?body...)").fill(body=block(depth, loop))]
+        k = c.draw(3)
+        if k == 1:
+            out.append(T("(block ?body...)").fill(body=block(depth, loop)))
+        elif k > 1:
+            out.append(T("(elseif ?c ?rest...)").fill(c=test(c.draw(2)), rest=branches(depth, loop)))
+        return out
 
     def stmt(depth, loop):
+        """One statement, as a list: a `while` comes with the statement that sets its counter."""
+        value = lambda sort: {"name": lambda _: name(), "expr": expr, "test": test}[sort](c.draw(2))
         if c.draw(5) == 0:
             # Tuples: `tt` set, printed (nested too), or read; or a destructuring.
             if c.draw(2) == 0:
-                return destructure(1)
+                return [destructure(1)]
             k = c.draw(2)
             if k == 0:
-                return b"tt = " + tuple_lit(1)
+                return [T("(= tt ?a:tuple)").fill(make(1))]
             if k == 1:
-                inner = [b"tt", tuple_lit(1), b"(" + tuple_lit(0) + b", tt)"][c.draw(2)]
-                return [b"print(", b"println("][c.draw(1)] + inner + b")"
-            return tuple_expr(1)
+                return [printed([T(pick(c, ["tt", "?a:tuple", "(tuple-p ?a:tuple tt)"])).fill(make(1))])]
+            return [tuple_expr(1)]
         k = c.draw(11) if depth > 0 else c.draw(3)
         if k == 0:
-            return name() + b" = " + expr(c.draw(2))
+            return [T("(= ?x:name ?a:expr)").fill(value)]
         if k == 1:
-            op = pick(c, ASSIGN_OPS["m5run"]).encode()
-            return name() + b" " + op + b"= " + (power(0) if op == b"^" else expr(c.draw(1)))
+            op = pick(c, ASSIGN_OPS["m5run"])
+            right = exponent(c, name, lambda: expr(0)) if op == "^" else expr(c.draw(1))
+            return [T("(op= ?x:name ?op ?a)").fill(value, op=op, a=right)]
         if k == 2:
-            return [b"print(", b"println("][c.draw(1)] + call_args() + b")"
+            return [printed(call_args())]
         if k == 3:
             # Now and then an `&` (#405): Julia's invalid syntax, ahead of the statement's other errors.
-            return expr(c.draw(3)) if c.draw(31) else b"print(&" + name() + b")"
+            return [expr(c.draw(3)) if c.draw(31) else T("(call print (& ?x:name))").fill(value)]
         if k == 4:
-            s = b"if " + test(c.draw(2)) + b"\n" + block(depth - 1, loop)
-            for _ in range(c.draw(2) if c.draw(1) else 0):
-                s += b"\nelseif " + test(c.draw(2)) + b"\n" + block(depth - 1, loop)
-            if c.draw(1):
-                s += b"\nelse\n" + block(depth - 1, loop)
-            return s + b"\nend"
+            return [T("(if ?c:test ?rest...)").fill(value, rest=branches(depth - 1, loop))]
         if k == 5 and c.draw(1) == 0:
-            # `for` over something short.
-            def iterand():
-                return [str(c.draw(3)).encode() + b":" + str(c.draw(3)).encode(), tuple_lit(1), b"tt", expr(1)][c.draw(3)]
-            if c.draw(3) == 0:
-                # A pattern of distinct names takes each element apart (#390).
-                a_name, b_name = [(b"x", b"y"), (b"i", b"zz"), (b"y", b"i")][c.draw(2)]
-                pair = lambda: b"(" + argument(1) + b", " + argument(1) + b")"
-                specs = b"(" + a_name + b", " + b_name + b") in " + [b"(" + pair() + b", " + pair() + b")", b"tt", b"(" + pair() + b",)"][c.draw(2)]
-            else:
-                specs = [b"", b"outer "][c.draw(1) if c.draw(3) == 0 else 0] + name() + [b" in ", b" = "][c.draw(1)] + iterand()
-            if c.draw(3) == 0:
-                specs += b", " + name() + b" in " + iterand()
-            return b"for " + specs + b"\n" + block(depth - 1, True) + b"\nend"
+            return [T("(for (iteration ?specs...) (block ?body...))").fill(specs=iterations(), body=block(depth - 1, True))]
         if k == 5 or k == 6:
-            counter = b"k" + str(4 - depth).encode()
-            cond = b"(" + counter + b" = " + counter + b" + 1) <= 3"
-            if c.draw(1):
-                # In parentheses: a test with `||` in it would otherwise take the counter's bound with
-                # it, as in `(k1 <= 3 && a) || true`, and the loop wouldn't end.
-                cond += b" && (" + test(c.draw(1)) + b")"
-            return counter + b" = 0\nwhile " + cond + b"\n" + block(depth - 1, True) + b"\nend"
+            # The counter bounds the loop whatever the rest of the condition is: `&&` is the root, and
+            # the printer brackets an `||` under it.
+            count = "(call-i (= ?k (call-i ?k + 1)) <= 3)"
+            t = T(pick(c, [f"(while {count} (block ?body...))", f"(while (&& {count} ?c:test) (block ?body...))"]))
+            counter = f"k{4 - depth}"
+            return [T("(= ?k 0)").fill(k=counter), t.fill(make(c.draw(1)), k=counter, body=block(depth - 1, True))]
         if k == 7:
-            binds = b", ".join([name(), name() + b" = " + expr(c.draw(1))][c.draw(1)] for _ in range(c.draw(2)))
-            return b"let " + binds + b"\n" + block(depth - 1, loop) + b"\nend"
+            binds = [T(pick(c, ["?x:name", "(= ?x:name ?a:expr)"])).fill(make(c.draw(1))) for _ in range(c.draw(2))]
+            return [T("(let (block ?binds...) (block ?body...))").fill(binds=binds, body=block(depth - 1, loop))]
         if k == 8:
-            return b"begin\n" + block(depth - 1, loop) + b"\nend"
+            return [T("(block ?body...)").fill(body=block(depth - 1, loop))]
         if k == 9:
-            # Two names bare: `local a, b = v` is a destructuring assignment.
-            word = [b"local ", b"global "][c.draw(1)]
-            return word + [name(), name() + b" = " + expr(c.draw(1)), name() + b", " + name()][c.draw(2)]
+            return [T(pick(c, [f"({word} {what})" for word in ("local", "global")
+                               for what in ("?x:name", "(= ?x:name ?a:expr)", "?x:name ?y:name")])).fill(make(c.draw(1)))]
         if loop:
-            return [b"break", b"continue"][c.draw(1)]
-        return name() + b" = " + expr(c.draw(2))
+            return [T(pick(c, ["(break)", "(continue)"])).fill()]
+        return [T("(= ?x:name ?a:expr)").fill(value)]
 
     # Most programs set the names first, so that fewer stop at an UndefVarError.
-    first = [] if c.draw(3) == 0 else [b"x = 1; y = 2; i = 0; zz = true; tt = (1, 2.5, nothing)"]
-    sep = [b"; ", b"\n"][c.draw(1)]
-    return int.from_bytes(sep.join(first + [stmt(3, False) for _ in range(1 + c.draw(3))]), "big")
+    first = [] if c.draw(3) == 0 else [T(t).fill() for t in (
+        "(= x 1)", "(= y 2)", "(= i 0)", "(= zz true)", "(= tt (tuple-p 1 2.5 nothing))")]
+    return program(c, first + [s for _ in range(1 + c.draw(3)) for s in stmt(3, False)])
 
 
 def gen_m4_program(c):
