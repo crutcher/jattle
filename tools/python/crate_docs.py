@@ -46,11 +46,7 @@ LABELS = {
 
 
 # Marks a library doesn't have yet, each with its issue: totality needs loop measures there (#950).
-PENDING_MARKS = {
-    "check": ("#![total]",),
-    "corpus": ("#![total]",),
-    "nat_testing": ("#![total]",),
-}
+PENDING_MARKS = {}
 
 MARKS = ("#![total]", "#![never_panics]")
 

@@ -28,7 +28,8 @@ The four constants are public, so that `tools/python/difftest_test.py` can read 
 
 ## How it is checked
 
-- **Proofs:** the crate is proved (it is a plain `rattle_library`), with `shifts()`'s `k ≤ 400`.
+- **Proofs:** the crate is `#![total]` and `#![never_panics]` (`nats()`' loop stops at 64 limbs), with
+  `shifts()`'s `k ≤ 400`.
 - **Matched with difftest:** `tools/python/difftest_test.py`'s `test_nat_mix_matches_nat_testing` reads the
   four constants from `src/lib.rt` and checks that `gen_nat` in `difftest.py` uses the same ones.
 - **Through its users:** the laws of `nat` and `bigint` draw from it.
