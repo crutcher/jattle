@@ -1,0 +1,242 @@
+-- The interning pass keeps the store well-formed and declared (#1302): every node a closing interns
+-- has its parts in the store (each a handle that a closing returned, a closed type of the pattern, or
+-- a value of `σ`), and is declared (an instance is a declaration, and none but `TypeofBottom` is
+-- under `TypeofBottom`). So `check`'s store keeps the invariants of the store it was given, which
+-- `check-sound` asks of it. The triples are partial (`PTriple`): a closing that stops still leaves its
+-- store behind.
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each, Keeps
+from Rattle.facts.specs.Lemmas.Triple use PTriple, AllAt, ptriple-ret, ptriple-bind, ptriple-carry, ptriple-each
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.types.types use Node, Decl, Param, Nominal, Union, Tuple, Vararg, gstore-GNode, gstore-GArg, Closed, BVar, App,
+    GUnion, GTuple, GVararg, GTy, GInt, GBool, GSym, gsets-Put, Intern, builtins-TYPEOFBOTTOM
+from Rattle.types.specs use intern, find, nominal_le
+from Rattle.types.specs.Sets use WellFormed, parts_below, all_below
+from Rattle.types.specs.Atoms use Declared as DeclaredIn, declared_node
+from Rattle.types.specs.GSets use put_a, fit_a, fail_a, instance_at, close_node, close_at, close_arg, param_at
+from Rattle.types.specs.Instances use instance_of
+from Rattle.types.specs.Lemmas.Sets use intern-wf
+from Rattle.types.specs.Lemmas.Store use at-snoc
+from Rattle.types.specs.Lemmas.Merge use intern-len, intern-lt
+from Rattle.types.specs.Lemmas.GIntern use Ext, ext-refl, ext-trans, fit-state, keeps-close-intern
+from Rattle.types.specs.Lemmas.GrowMem use GBelow, SBelow
+from Rattle.types.specs.Lemmas.GSets use instance_of-hit
+from Rattle.types.specs.Lemmas.Premises use BottomAlone, premises-of
+from Rattle.types.specs.Premises use premises_ok
+from Rattle.types.specs.GSets use subG
+from Rattle.types.specs.Lemmas.GSets use check-sound
+from Rattle.types.specs.Lemmas.GPass use EnvBelow
+from Rattle.types.specs.GSets use intern_node, intern_pass, check
+from Rattle.types.types use All
+
+-- The store is well-formed and declared, and holds the first `L0` handles.
+abbrev pub WD : List Decl → ℕ → List Node → Type 0
+WD ds L0 s = WellFormed s × DeclaredIn s ds × (L0 ≤ length s)
+
+-- A handle of the store.
+abbrev pub InS : ℕ → List Node → Type 0
+InS h s = h < length s
+
+pub in-up : (h : ℕ) (s t : List Node) → InS h s → Ext s t → InS h t
+in-up h s t i e = omega (i, e.1)
+
+-- ---- One node
+
+pub intern-declared-by : (s : List Node) (n : Node) (ds : List Decl) (o : Option ℕ) → find s n ≡ o → DeclaredIn s ds
+    → declared_node ds n ≡ true → DeclaredIn (intern s n).0 ds
+intern-declared-by s n ds (some k) found dc dn =
+  let same : (intern s n).0 ≡ s = grind (found) in
+  subst (λ st. DeclaredIn st ds) (sym same) dc
+intern-declared-by s n ds none found dc dn =
+  let grown : (intern s n).0 ≡ s ++ (n ∷ []) = grind (found) in
+  let dc2 : DeclaredIn (s ++ (n ∷ [])) ds = λ h n2 at.
+    elim (at-snoc s n n2 h at) [
+      | inl old ↦ dc h n2 old.1
+      | inr new ↦ subst (λ y. declared_node ds y ≡ true) (sym new.1) dn
+    ] in
+  subst (λ st. DeclaredIn st ds) (sym grown) dc2
+
+pub intern-declared : (s : List Node) (n : Node) (ds : List Decl) → DeclaredIn s ds → declared_node ds n ≡ true → DeclaredIn (intern s n).0 ds
+intern-declared s n ds dc dn = intern-declared-by s n ds (find s n) refl dc dn
+
+-- Interning a node whose parts are in the store, and which is declared.
+pub put-wd : (ds : List Decl) (L0 : ℕ) (n : Node)
+    → PTriple (λ s. WD ds L0 s × (parts_below n (length s) ≡ true) × (declared_node ds n ≡ true)) (WD ds L0) (put_a Intern n) InS
+put-wd ds L0 n s p =
+  let fs : (put_a Intern n s).1 ≡ (intern s n).0 = fit-state (intern s n) in
+  let wd : WD ds L0 (intern s n).0 = (intern-wf s n p.0.0 p.1, intern-declared s n ds p.0.1 p.2, omega (p.0.2, intern-len s n)) in
+  ( subst (λ t. WD ds L0 t) (sym fs) wd
+  , λ h d.
+      let hh : (intern s n).1 ≡ h = grind (d) in
+      let lt : InS (intern s n).1 (intern s n).0 = intern-lt s n in
+      subst (λ t. InS h t) (sym fs) (subst (λ k. InS k (intern s n).0) hh lt) )
+
+-- An instance is declared, and so is its `Nominal`.
+pub instance-wd : (ds : List Decl) (L0 : ℕ) → BottomAlone ds → (w : ℕ) (ps : List Param)
+    → PTriple (WD ds L0) (WD ds L0) (instance_at Intern ds w ps) InS
+instance-wd ds L0 ba w ps s p =
+  let R : Step ⊤ ℕ × List Node → Type 0 = λ r. WD ds L0 r.1 × ((h : ℕ) → r.0 ≡ done h → InS h r.1) in
+  elim (dec_opt (instance_of s ds w ps)) [
+    | inl y ↦
+      let d : ℕ = y.0 in
+      let hit = instance_of-hit s ds w ps d y.1 in
+      let dl : d < length ds = at_bound ds d hit.1 in
+      let dn : declared_node ds (Nominal d) ≡ true =
+        elim (dec (nominal_le ds d builtins-TYPEOFBOTTOM)) [
+          | inl t ↦ let db : d ≡ builtins-TYPEOFBOTTOM = ba d dl t in grind (dl, db)
+          | inr f ↦ grind (dl, f)
+        ] in
+      elim (dec (ltb d (2 ^ 32))) [
+        | inl lt ↦
+          let ie : instance_at Intern ds w ps s ≡ put_a Intern (Nominal d) s = grind (y.1, lt) in
+          subst R (sym ie) (put-wd ds L0 (Nominal d) s (p, refl, dn))
+        | inr ge ↦
+          let ie : instance_at Intern ds w ps s ≡ (stop tt, s) = grind (y.1, ge) in
+          subst R (sym ie) (p, λ h e. absurd (grind (e)))
+      ]
+    | inr n0 ↦
+      let ie : instance_at Intern ds w ps s ≡ (stop tt, s) = grind (n0) in
+      subst R (sym ie) (p, λ h e. absurd (grind (e)))
+  ]
+
+-- ---- A closing
+
+pub allat-below : (cs : List ℕ) (s : List Node) → AllAt InS cs s → all_below cs (length s) ≡ true
+allat-below [] s a = refl
+allat-below (c ∷ cs) s a = grind (a.0, allat-below cs s a.1)
+
+pub allat-up : (cs : List ℕ) (s t : List Node) → AllAt InS cs s → Ext s t → AllAt InS cs t
+allat-up [] s t a e = tt
+allat-up (c ∷ cs) s t a e = (in-up c s t a.0 e, allat-up cs s t a.1 e)
+
+-- The nodes of results in the store, interned.
+pub put-parts : (ds : List Decl) (L0 : ℕ) (cs : List ℕ) (mk : List ℕ → Node)
+    → ((s : List Node) → AllAt InS cs s → (parts_below (mk cs) (length s) ≡ true) × (declared_node ds (mk cs) ≡ true))
+    → PTriple (λ s. WD ds L0 s × AllAt InS cs s) (WD ds L0) (put_a Intern (mk cs)) InS
+put-parts ds L0 cs mk ok s p = let o = ok s p.1 in put-wd ds L0 (mk cs) s (p.0, o.0, o.1)
+
+-- Each argument of a type name closed: no result facts are needed.
+pub arg-wd : (ds : List Decl) (L0 : ℕ) (r : ℕ → St (List Node) ⊤ ℕ) → ((k : ℕ) → PTriple (WD ds L0) (WD ds L0) (r k) InS)
+    → (x : gstore-GArg) → PTriple (WD ds L0) (WD ds L0) (close_arg r x) (λ q s. ⊤)
+arg-wd ds L0 r tr (GTy k) =
+  ptriple-bind (WD ds L0) (WD ds L0) InS (λ q s. ⊤) (r k) (λ c s. (done (param_at s c), s)) (tr k)
+    (λ c s p. (p.0, λ q e. tt))
+arg-wd ds L0 r tr x = λ s p. (p, λ q e. tt)
+
+pub node-wd : (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (L0 : ℕ) → BottomAlone ds → GBelow g L0 → SBelow σ L0
+    → (r : ℕ → St (List Node) ⊤ ℕ) → ((k : ℕ) → PTriple (WD ds L0) (WD ds L0) (r k) InS) → ((k : ℕ) → Keeps Ext (r k))
+    → (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n → PTriple (WD ds L0) (WD ds L0) (close_node Intern r ds σ n) InS
+node-wd ds g σ L0 ba gb sb r tr kr h (Closed a) at s p = (p, λ c e. let ac : a ≡ c = grind (e) in omega (gb h a at, p.2, ac))
+node-wd ds g σ L0 ba gb sb r tr kr h (BVar k) at s p =
+  elim (dec_opt (get_elem? σ k)) [
+    | inl y ↦
+      let ln : length (close_node Intern r ds σ (BVar k) s).1 ≡ length s = grind (y.1) in
+      (grind (p, y.1), λ c e. let tc : y.0 ≡ c = grind (e, y.1) in omega (sb k y.0 y.1, p.2, tc, ln))
+    | inr n0 ↦ (grind (p, n0), λ c e. absurd (grind (e, n0)))
+  ]
+node-wd ds g σ L0 ba gb sb r tr kr h (App w xs) at s p =
+  ptriple-bind (WD ds L0) (WD ds L0) (AllAt (λ q s. ⊤)) InS (each (close_arg r) xs) (λ ps. instance_at Intern ds w ps)
+    (ptriple-each (WD ds L0) (λ q s. ⊤) (λ s t. ⊤) (λ s. tt) (λ a b c x y. tt) (λ q s t u v. tt) (close_arg r) (λ x s. tt)
+      (arg-wd ds L0 r tr) xs)
+    (λ ps s p. instance-wd ds L0 ba w ps s p.0) s p
+node-wd ds g σ L0 ba gb sb r tr kr h (GUnion xs) at s p =
+  ptriple-bind (WD ds L0) (WD ds L0) (AllAt InS) InS (each r xs) (λ cs. put_a Intern (Union cs))
+    (ptriple-each (WD ds L0) InS Ext ext-refl ext-trans in-up r kr tr xs)
+    (λ cs. put-parts ds L0 cs (λ ys. Union ys) (λ s a. (allat-below cs s a, refl))) s p
+node-wd ds g σ L0 ba gb sb r tr kr h (GTuple xs) at s p =
+  ptriple-bind (WD ds L0) (WD ds L0) (AllAt InS) InS (each r xs) (λ cs. put_a Intern (Tuple cs))
+    (ptriple-each (WD ds L0) InS Ext ext-refl ext-trans in-up r kr tr xs)
+    (λ cs. put-parts ds L0 cs (λ ys. Tuple ys) (λ s a. (allat-below cs s a, refl))) s p
+node-wd ds g σ L0 ba gb sb r tr kr h (GVararg xs t) at s p =
+  ptriple-bind (WD ds L0) (WD ds L0) (AllAt InS) InS (each r xs) (λ cs. bind (r t) (λ c. put_a Intern (Vararg cs c)))
+    (ptriple-each (WD ds L0) InS Ext ext-refl ext-trans in-up r kr tr xs)
+    (λ cs. ptriple-bind (λ s. WD ds L0 s × AllAt InS cs s) (WD ds L0) (λ c s. InS c s × AllAt InS cs s) InS (r t)
+      (λ c. put_a Intern (Vararg cs c))
+      (ptriple-carry Ext (AllAt InS cs) (λ s u a e. allat-up cs s u a e) (WD ds L0) (WD ds L0) InS (r t) (kr t) (tr t))
+      (λ c s p. put-wd ds L0 (Vararg cs c) s (p.0, grind (allat-below cs s p.1.1, p.1.0), refl))) s p
+node-wd ds g σ L0 ba gb sb r tr kr h n at s p = (p, λ c e. absurd (grind (e)))
+
+-- A closing keeps the store well-formed and declared, and gives a handle of it.
+pub close-wd : (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (L0 : ℕ) → BottomAlone ds → GBelow g L0 → SBelow σ L0
+    → (f k : ℕ) → PTriple (WD ds L0) (WD ds L0) (close_at Intern f ds g σ k) InS
+close-wd ds g σ L0 ba gb sb zero k s p = (p, λ c e. absurd (grind (e)))
+close-wd ds g σ L0 ba gb sb (suc f) k s p =
+  let R : Step ⊤ ℕ × List Node → Type 0 = λ x. WD ds L0 x.1 × ((c : ℕ) → x.0 ≡ done c → InS c x.1) in
+  elim (dec_opt (get_elem? g k)) [
+    | inl y ↦
+      let r : ℕ → St (List Node) ⊤ ℕ = λ j. close_at Intern f ds g σ j in
+      let e : close_at Intern (suc f) ds g σ k s ≡ close_node Intern r ds σ y.0 s =
+        ap (λ o. elim o [ | some n ↦ close_node Intern r ds σ n s | none ↦ (stop tt, s) ]) y.1 in
+      subst R (sym e) (node-wd ds g σ L0 ba gb sb r (λ j. close-wd ds g σ L0 ba gb sb f j) (λ j. keeps-close-intern ds g σ f j) k y.0 y.1 s p)
+    | inr n0 ↦
+      let e : close_at Intern (suc f) ds g σ k s ≡ (stop tt, s) = ap (λ o. elim o [ | some n ↦ close_node Intern (λ j. close_at Intern f ds g σ j) ds σ n s | none ↦ (stop tt, s) ]) n0 in
+      subst R (sym e) (p, λ c d. absurd (grind (d)))
+  ]
+
+-- ---- The pass, and `check`'s store
+
+pub sbelow-push : (t : ℕ) (σ : List ℕ) (L : ℕ) → t < L → SBelow σ L → SBelow (t ∷ σ) L
+sbelow-push t σ L tl sb zero u at = let tu : t ≡ u = grind (at) in omega (tl, tu)
+sbelow-push t σ L tl sb (suc k) u at = sb k u (grind (at))
+
+pub inode-wd : (ds : List Decl) (g : List gstore-GNode) (L0 : ℕ) → BottomAlone ds → GBelow g L0
+    → (R : List ℕ → List ℕ → ℕ → St (List Node) ⊤ ⊤)
+    → ((σ2 env2 : List ℕ) (h2 : ℕ) → SBelow σ2 L0 → EnvBelow env2 L0 → PTriple (WD ds L0) (WD ds L0) (R σ2 env2 h2) (λ u s. ⊤))
+    → (f : ℕ) (σ env : List ℕ) (h : ℕ) (n : gstore-GNode) → SBelow σ L0 → EnvBelow env L0
+    → PTriple (WD ds L0) (WD ds L0) (intern_node R f ds g σ env h n) (λ u s. ⊤)
+inode-wd ds g L0 ba gb R tr f σ (t ∷ env) h (All x l u b) sb eb =
+  ptriple-bind (WD ds L0) (WD ds L0) InS (λ v s. ⊤) (close_at Intern f ds g σ l) (λ c. bind (close_at Intern f ds g σ u) (λ c2. R (t ∷ σ) env b))
+    (close-wd ds g σ L0 ba gb sb f l)
+    (λ c. ptriple-bind (λ s. WD ds L0 s × InS c s) (WD ds L0) InS (λ v s. ⊤) (close_at Intern f ds g σ u) (λ c2. R (t ∷ σ) env b)
+      (λ s p. close-wd ds g σ L0 ba gb sb f u s p.0)
+      (λ c2 s p. tr (t ∷ σ) env b (sbelow-push t σ L0 (eb 0 t refl) sb) (λ k v at. eb (suc k) v at) s p.0))
+inode-wd ds g L0 ba gb R tr f σ [] h n sb eb =
+  ptriple-bind (WD ds L0) (WD ds L0) InS (λ v s. ⊤) (close_at Intern (suc f) ds g σ h) (λ c. ret tt)
+    (close-wd ds g σ L0 ba gb sb (suc f) h)
+    (λ c s p. (p.0, λ v e. tt))
+inode-wd ds g L0 ba gb R tr f σ env h n sb eb = λ s p. (p, λ v e. tt)
+
+-- The interning pass keeps the store well-formed and declared.
+pub pass-wd : (ds : List Decl) (g : List gstore-GNode) (L0 : ℕ) → BottomAlone ds → GBelow g L0
+    → (f : ℕ) (σ env : List ℕ) (h : ℕ) → SBelow σ L0 → EnvBelow env L0
+    → PTriple (WD ds L0) (WD ds L0) (intern_pass f ds g σ env h) (λ u s. ⊤)
+pass-wd ds g L0 ba gb zero σ env h sb eb s p = (p, λ v e. tt)
+pass-wd ds g L0 ba gb (suc f) σ env h sb eb s p =
+  let R0 : Step ⊤ ⊤ × List Node → Type 0 = λ x. WD ds L0 x.1 × ((v : ⊤) → x.0 ≡ done v → ⊤) in
+  let R : List ℕ → List ℕ → ℕ → St (List Node) ⊤ ⊤ = λ σ2 env2 h2. intern_pass f ds g σ2 env2 h2 in
+  elim (dec_opt (get_elem? g h)) [
+    | inl y ↦
+      let e : intern_pass (suc f) ds g σ env h s ≡ intern_node R f ds g σ env h y.0 s =
+        ap (λ o. elim o [ | some n ↦ intern_node R f ds g σ env h n s | none ↦ (done tt, s) ]) y.1 in
+      subst R0 (sym e) (inode-wd ds g L0 ba gb R (λ σ2 env2 h2 sb2 eb2. pass-wd ds g L0 ba gb f σ2 env2 h2 sb2 eb2) f σ env h y.0 sb eb s p)
+    | inr n0 ↦
+      let e : intern_pass (suc f) ds g σ env h s ≡ (done tt, s) =
+        ap (λ o. elim o [ | some n ↦ intern_node R f ds g σ env h n s | none ↦ (done tt, s) ]) n0 in
+      subst R0 (sym e) (p, λ v d. tt)
+  ]
+
+-- `check`'s store is well-formed and declared when the store it was given is.
+pub check-wd : (ds : List Decl) (g : List gstore-GNode) (st : List Node) (env : List ℕ) (a b f : ℕ) → BottomAlone ds
+    → GBelow g (length st) → EnvBelow env (length st) → WellFormed st → DeclaredIn st ds
+    → WellFormed (check f st ds g env a b).1 × DeclaredIn (check f st ds g env a b).1 ds
+check-wd ds g st env a b f ba gb eb wf dc =
+  let r = pass-wd ds g (length st) ba gb f [] env b (λ k t at. absurd (grind (at))) eb st (wf, dc, omega) in
+  (r.0.0, r.0.1)
+
+-- `check-sound` from the store it is given: the store premises of one load check
+-- (`premises::premises_ok`), a pattern and an environment whose closed types are in that store.
+pub check-sound-checked : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (env : List ℕ) (a b : ℕ)
+    → premises_ok st ds ≡ true → GBelow g (length st) → EnvBelow env (length st)
+    → (check (length g) st ds g env a b).0 ≡ true → subG (check (length g) st ds g env a b).1 ds g ρ a b
+check-sound-checked st ds g ρ env a b w gb eb e =
+  let cs = premises-of st ds w in
+  let kw = check-wd ds g st env a b (length g) cs.7 gb eb cs.0.0 cs.6 in
+  check-sound st ds g ρ env a b kw.0 cs.0.1 kw.1 (cs.8 (check (length g) st ds g env a b).1) e

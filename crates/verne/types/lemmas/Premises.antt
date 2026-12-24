@@ -12,17 +12,22 @@ from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from Rattle.types.types use Decl, builtins-NO_SUPER, NO_WRAPPER, builtins-TYPEOFBOTTOM, Ty
 from Rattle.types.specs.Flags use decl_abstract
 from Rattle.types.specs.Premises use decls_ok_from, sup_abstract_from, wrap_free, one_inst_from, is_nominal_at, is_union_at, none_sub_but, union_ok_from, node_canon, unions_canon_from, param_ok, params_all, params_ok_from
-from Rattle.types.specs use nominal_le, Param, Declared
+from Rattle.types.specs use nominal_le, Param, Declared, drop
+from Rattle.types.types use IntValue, BoolValue, SymValue
 from Rattle.types.specs.Sets use Value, valid, any_part, all_below, member, WellFormed, inst, tuple, vnil, subtype
 from Rattle.types.specs.Atoms use Declared as DeclaredIn
-from Rattle.types.specs.GSets use in_decl, is_type_param, param_at
+from Rattle.types.specs.GSets use in_decl, is_type_param, param_at, param_same, params_same
 from Rattle.types.specs.Lemmas.Sets use mem-at, reaches-self, nominal-trans
 from Rattle.types.specs.Lemmas.GSets use Iff, mem-nominal
 from Rattle.types.specs.Lemmas.Equal use is_sub-complete
 from Rattle.types.specs.Lemmas.GAgree use PIn, DeclParam, pin_vals, PinsDecide
-from Rattle.types.specs.Lemmas.GInstOk use ClosedDecide, ParamCanon
-from Rattle.types.specs.Instances use same_param
-from Rattle.types.specs.Premises use kind_ok, declared_from, premises_ok
+from Rattle.types.specs.Lemmas.GInstOk use ClosedDecide, ParamCanon, same_bool-refl
+from Rattle.types.specs.Instances use same_param, same_bool, same_syms, same_params
+from Rattle.types.specs.Premises use kind_ok, declared_from, premises_ok, bottom_alone_n, none_twin, twins, unique_n
+from Rattle.types.specs.Premises use twin_free_at
+from Rattle.types.specs.Lemmas.Store use same_list-refl
+from Rattle.types.specs.Lemmas.Instances use same_params-symm
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.types.specs.Atoms use declared_node
 from Rattle.types.specs.Sets use wf_from
 from Rattle.types.specs.Lemmas.Specific use wf_from-wf
@@ -46,6 +51,7 @@ from Rattle.types.specs.Lemmas.Sets use reaches-at, reaches-step, reaches-le, re
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.types.specs.Lemmas.Sets use DeclsOk
 from Rattle.types.specs.Lemmas.Flags use SupAbstract
+from Rattle.types.specs.Premises use twin_free_at
 
 pub decls_ok_from-at : (ds : List Decl) (i k : ℕ) (d : Decl) → decls_ok_from ds i ≡ true → get_elem? ds k ≡ some d
     → (Decl.sup d ≡ builtins-NO_SUPER) ⊎ (Decl.sup d < i + k)
@@ -433,11 +439,97 @@ declared-ok st ds w h n e = declared_from-at ds st h n w e
 
 -- ---- Every premise, from every check
 
+-- No declaration but `TypeofBottom` is under `TypeofBottom`.
+abbrev pub BottomAlone : List Decl → Type 0
+BottomAlone ds = (d : ℕ) → d < length ds → nominal_le ds d builtins-TYPEOFBOTTOM ≡ true → d ≡ builtins-TYPEOFBOTTOM
+
 -- What the load checks give: every premise of `sub_env-complete-app` about the store and the
 -- declarations.
 abbrev pub CheckedStore : List Node → List Decl → Type 0
 CheckedStore st ds = StorePremises st ds × Inhabits st ds × ParamsBelow ds (length st) × ClosedDecide st ds × ParamCanon st ds
-  × (length ds ≤ 2 ^ 32) × DeclaredIn st ds
+  × (length ds ≤ 2 ^ 32) × DeclaredIn st ds × BottomAlone ds × ((st2 : List Node) → UniqueInstances st2 ds)
+
+pub bottom_alone_n-at : (ds : List Decl) (i n d : ℕ) → bottom_alone_n ds i n ≡ true → i ≤ d → d < i + n
+    → (eqb d builtins-TYPEOFBOTTOM || not (nominal_le ds d builtins-TYPEOFBOTTOM)) ≡ true
+bottom_alone_n-at ds i zero d w le lt = absurd (omega (le, lt))
+bottom_alone_n-at ds i (suc n) d w le lt =
+  elim (dec (eqb i d)) [
+    | inl y ↦ let id : i ≡ d = grind (y) in subst (λ k. (eqb k builtins-TYPEOFBOTTOM || not (nominal_le ds k builtins-TYPEOFBOTTOM)) ≡ true) id (grind (w))
+    | inr y ↦ bottom_alone_n-at ds (suc i) n d (grind (w)) (grind (le, y)) (omega (lt))
+  ]
+
+pub bottom-alone-ok : (ds : List Decl) → bottom_alone_n ds 0 (length ds) ≡ true → BottomAlone ds
+bottom-alone-ok ds w d dl t =
+  let h = bottom_alone_n-at ds 0 (length ds) d w (omega) (omega (dl)) in
+  grind (h, t)
+
+-- Parameters of the declarations that are the same, as sets of values, are spelled the same.
+pub param-twin : (st0 st : List Node) (ds : List Decl) → DeclsOk ds → (p q : Param) → param_ok st0 ds p ≡ true → param_ok st0 ds q ≡ true
+    → param_same st ds p q → same_param st0 ds p q ≡ true
+param-twin st0 st ds ok (Declared a) (Declared b) op oq s =
+  let ab : a ≡ b = decl-decl st ds a b ok (grind (op)) (grind (op)) (grind (oq))
+    (λ w v. (λ x. sym (s.2 w v) ∙ x, λ x. s.2 w v ∙ x)) in
+  grind (ab)
+param-twin st0 st ds ok (IntValue a) (IntValue b) op oq s = grind (s)
+param-twin st0 st ds ok (BoolValue a) (BoolValue b) op oq s = subst (λ c. same_bool a c ≡ true) s (same_bool-refl a)
+param-twin st0 st ds ok (SymValue a) (SymValue b) op oq s = subst (λ c. same_syms a c ≡ true) s (same_list-refl a)
+param-twin st0 st ds ok p q op oq s = absurd (grind (op, oq, s.0, s.1))
+
+pub params-twin : (st0 st : List Node) (ds : List Decl) → DeclsOk ds → (ps qs : List Param) → params_all st0 ds ps ≡ true
+    → params_all st0 ds qs ≡ true → params_same st ds ps qs → same_params st0 ds ps qs ≡ true
+params-twin st0 st ds ok [] [] ap aq s = refl
+params-twin st0 st ds ok [] (q ∷ qs) ap aq s = absurd s
+params-twin st0 st ds ok (p ∷ ps) [] ap aq s = absurd s
+params-twin st0 st ds ok (p ∷ ps) (q ∷ qs) ap aq s =
+  grind (param-twin st0 st ds ok p q (grind (ap)) (grind (aq)) s.0, params-twin st0 st ds ok ps qs (grind (ap)) (grind (aq)) s.1)
+
+pub unique_n-at : (st : List Node) (ds : List Decl) (i n d : ℕ) → unique_n st ds i n ≡ true → i ≤ d → d < i + n → twin_free_at st ds d ≡ true
+unique_n-at st ds i zero d w le lt = absurd (omega (le, lt))
+unique_n-at st ds i (suc n) d w le lt =
+  elim (dec (eqb i d)) [
+    | inl y ↦ let id : i ≡ d = grind (y) in subst (λ k. twin_free_at st ds k ≡ true) id (grind (w))
+    | inr y ↦ unique_n-at st ds (suc i) n d (grind (w)) (grind (le, y)) (omega (lt))
+  ]
+
+pub at-drop-plus : {A : Type 0} (xs : List A) (m k : ℕ) → get_elem? (drop m xs) k ≡ get_elem? xs (m + k)
+at-drop-plus [] m k = grind
+at-drop-plus (x ∷ xs) zero k = grind
+at-drop-plus (x ∷ xs) (suc m) k = grind (at-drop-plus xs m k)
+
+pub none_twin-at : (st : List Node) (ds : List Decl) (d : Decl) (es : List Decl) (j : ℕ) (e : Decl) → none_twin st ds d es ≡ true
+    → get_elem? es j ≡ some e → twins st ds d e ≡ false
+none_twin-at st ds d [] j e w at = absurd (grind (at))
+none_twin-at st ds d (x ∷ xs) zero e w at = let xe : x ≡ e = grind (at) in grind (w, xe)
+none_twin-at st ds d (x ∷ xs) (suc j) e w at = none_twin-at st ds d xs j e (grind (w)) (grind (at))
+
+-- Declaration `e` has no twin at `e'`, after it.
+pub no-later-twin : (st0 : List Node) (ds : List Decl) → unique_n st0 ds 0 (length ds) ≡ true → (e e' : ℕ) (de de' : Decl)
+    → get_elem? ds e ≡ some de → get_elem? ds e' ≡ some de' → e < e' → twins st0 ds de de' ≡ false
+no-later-twin st0 ds w e e' de de' ae ae' lt =
+  let el : e < length ds = at_bound ds e ae in
+  let tf : twin_free_at st0 ds e ≡ true = unique_n-at st0 ds 0 (length ds) e w (omega) (omega (el)) in
+  let nt : none_twin st0 ds de (drop (suc e) ds) ≡ true = grind (tf, ae) in
+  let k : ℕ = e' - suc e in
+  let at2 : get_elem? (drop (suc e) ds) k ≡ some de' = let ix : suc e + k ≡ e' = omega (lt) in at-drop-plus ds (suc e) k ∙ ap (λ i. get_elem? ds i) ix ∙ ae' in
+  none_twin-at st0 ds de (drop (suc e) ds) k de' nt at2
+
+-- The load check gives `UniqueInstances` in every store the declarations are used with: their
+-- parameters have no type of a store (`Ty`), so are the same only when spelled the same.
+pub unique-ok : (st0 st : List Node) (ds : List Decl) → DeclsOk ds → params_ok_from st0 ds ds ≡ true
+    → unique_n st0 ds 0 (length ds) ≡ true → UniqueInstances st ds
+unique-ok st0 st ds ok pw uw e e' de de' ae ae' we nw ps =
+  let sp : same_params st0 ds (Decl.params de) (Decl.params de') ≡ true =
+    params-twin st0 st ds ok (Decl.params de) (Decl.params de') (params_ok_from-at st0 ds ds e de pw ae) (params_ok_from-at st0 ds ds e' de' pw ae') ps in
+  let cases : (e < e') ⊎ ((e ≡ e') ⊎ (e' < e)) = omega in
+  elim cases [
+    | inl lt ↦ absurd (grind (no-later-twin st0 ds uw e e' de de' ae ae' lt, we, nw, sp))
+    | inr r ↦ elim r [
+      | inl eq ↦ eq
+      | inr gt ↦
+        let sp2 : same_params st0 ds (Decl.params de') (Decl.params de) ≡ true = same_params-symm st0 ds (Decl.params de) (Decl.params de') sp in
+        absurd (grind (no-later-twin st0 ds uw e' e de' de ae' ae gt, we, nw, sp2))
+    ]
+  ]
 
 pub premises-of : (st : List Node) (ds : List Decl) → premises_ok st ds ≡ true → CheckedStore st ds
 premises-of st ds w =
@@ -450,6 +542,8 @@ premises-of st ds w =
   let w7 : declared_from ds st ≡ true = grind (w) in
   let tb : decl_abstract ds builtins-TYPEOFBOTTOM ≡ false = grind (w) in
   let w9 : leb (length ds) (2 ^ 32) ≡ true = grind (w) in
+  let ba : bottom_alone_n ds 0 (length ds) ≡ true = grind (w) in
+  let un : unique_n st ds 0 (length ds) ≡ true = grind (w) in
   let dl : length ds ≤ 2 ^ 32 = grind (w9) in
   let wf = wf_from-wf st w1 in
   let ok = decls_ok-ok ds w2 in
@@ -458,7 +552,7 @@ premises-of st ds w =
   let pb : ParamsBelow ds (length st) = λ e de at a pin.
     absurd (grind (params_all-in st ds (Decl.params de) (Ty a) (params_ok_from-at st ds ds e de po at) pin)) in
   ((wf, ok, one_inst-ok ds ok w4, sa, pins-decide st ds ok po), (wf, sa, tb), pb, closed-decide st ds wf ok dc uc po,
-    param-canon st ds po, dl, dc)
+    param-canon st ds po, dl, dc, bottom-alone-ok ds ba, λ st2. unique-ok st st2 ds ok po un)
 
 -- ---- SPEC claim 4, from the load checks
 
@@ -473,3 +567,5 @@ pub sub_env-complete-checked : (st : List Node) (ds : List Decl) (g : List gstor
 sub_env-complete-checked st ds g ρ a b w gb F0 cc fa pcv sb gd ui =
   let cs = premises-of st ds w in
   sub_env-complete-app st ds g ρ a b cs.0 cs.1 cs.2 gb cs.3 cs.4 cs.5 F0 cc fa pcv sb gd ui
+
+-- ---- No declaration but `TypeofBottom` under it, and one instance per parameters (#1302)
