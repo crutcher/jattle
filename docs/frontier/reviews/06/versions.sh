@@ -10,11 +10,11 @@
 # The drivers themselves run on rc1. Logs go to $TMPDIR (set it off a RAM /tmp for long runs).
 set -u
 cd "$(dirname "$0")"
-D="$HOME/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no"
+D="${JULIA_RC1:-julia +1.14.0-rc1} --startup-file=no"
 LOG="${TMPDIR:-/tmp}"
 declare -A J=(
   [1.12.6]="${JULIA_1_12:-}"
-  [rc1]="${JULIA_RC1:-$HOME/.juliaup/bin/julia +1.14.0-rc1}"
+  [rc1]="${JULIA_RC1:-julia +1.14.0-rc1}"
   ["${NIGHTLY_LABEL:-nightly}"]="${JULIA_NIGHTLY:-}"
   [patched]="${JULIA_PATCHED:-}"
 )
