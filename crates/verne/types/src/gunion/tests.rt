@@ -1,8 +1,8 @@
 //! `flatten_g` and `drop_g` against Julia 1.14.0-rc1's `Base.uniontypes`, each case in a fresh process
 //! (the plan's table is on #1228; the cases below were probed again for #1367).
 
-use super::{drop_g, flatten_g};
-use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INT8, INTEGER, TYPENAME_ABSTRACTARRAY};
+use super::{drop_g, flatten_g, member_cmp, sort_g};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INT8, INTEGER, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE};
 use crate::gstore::{intern_g, GArg, GNode};
 use crate::testing::{handle, put, union};
 use crate::{builtins, Node};
@@ -137,6 +137,73 @@ fn drops_as_julia() -> u8
         expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(all_vec), Some(av)]), eq(None));
         // A variable without bounds in `tv` gives up.
         expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(lost), Some(int8)]), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// `union_sort_cmp` over open members, as Julia 1.14.0-rc1's `Base.uniontypes` orders them: by rank
+/// (singletons, isbits, other datatypes, `Type{…}`, the rest), then `datatype_name_cmp` of the keys,
+/// where a parameter that isn't a datatype, a `UnionAll` or a value compares equal.
+#[test]
+#[partial]
+fn orders_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int8_s = put(&mut s, Node::Nominal(INT8))?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let av_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let type_int_s = put(&mut s, Node::TypeOf(int_s))?;
+        let tup_int_s = put(&mut s, Node::Tuple(vec![int_s]))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int8 = handle(intern_g(&mut g, GNode::Closed(int8_s)))?;
+        let av = handle(intern_g(&mut g, GNode::Closed(av_s)))?;
+        let type_int = handle(intern_g(&mut g, GNode::Closed(type_int_s)))?;
+        let tup_int = handle(intern_g(&mut g, GNode::Closed(tup_int_s)))?;
+        let b0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let x = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let y = handle(intern_g(&mut g, GNode::Free(1)))?;
+        let av_x = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(x), GArg::GInt(1)])))?;
+        let av_y = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(y), GArg::GInt(1)])))?;
+        let a3_x = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(x), GArg::GInt(3)])))?;
+        let ar_x = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTRANGE, vec![GArg::GTy(x)])))?;
+        let av0 = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(b0), GArg::GInt(1)])))?;
+        let ar0 = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTRANGE, vec![GArg::GTy(b0)])))?;
+        let all_av = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, any, av0)))?;
+        let all_ar = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, any, ar0)))?;
+        let tup_x = handle(intern_g(&mut g, GNode::GTuple(vec![x])))?;
+        let type_x = handle(intern_g(&mut g, GNode::GTypeOf(x)))?;
+        verify_true_pure!(s.len() < 2305843009213693952)?;
+        verify_true_pure!(g.len() < 2305843009213693952)?;
+        verify_true_pure!(ds.len() < 2305843009213693952)?;
+        // `Union{T, Ref{T}, Int8, Vector{S} where S}` is `[Int8, Ref{T}, Vector, T]`: isbits, an open
+        // datatype, then the rest, where a `UnionAll`'s body is a datatype and a variable isn't.
+        expect_that_pure!(log, sort_g(&s, &ds, &g, &[x, av_x, int8, all_av]), eq(vec![int8, av_x, all_av, x]));
+        // `Union{S, T, Ref{S}, Ref{T}}` is `[Ref{S}, Ref{T}, S, T]`: two variables compare equal.
+        expect_that_pure!(log, sort_g(&s, &ds, &g, &[x, y, av_x, av_y]), eq(vec![av_x, av_y, x, y]));
+        // `Union{Ref{T}, Ref{Int}}` keeps its order (`T` and `Int64` compare equal); a value parameter
+        // still counts: `AbstractVector{Int64}` before `AbstractArray{T, 3}`.
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, av, av_x), eq(1));
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, av_x, av), eq(1));
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, av, a3_x), eq(0));
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, a3_x, av_x), eq(2));
+        // `Base` before `Core`: `AbstractRange{T}` before `AbstractVector{Int64}`, and `AbstractRange{S}
+        // where S` before `AbstractVector{S} where S`.
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, ar_x, av), eq(0));
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, all_av, all_ar), eq(2));
+        // Ranks: the isbits `Tuple{Int64}` before the open `Tuple{T}`; `Type{T}` after `Type{Int64}` (its
+        // key isn't a datatype); `Type{…}` before a `UnionAll`.
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, tup_x, tup_int), eq(2));
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, type_x, type_int), eq(2));
+        expect_that_pure!(log, member_cmp(&s, &ds, &g, type_x, all_av), eq(0));
         Ok(())
     }).finish()
 }

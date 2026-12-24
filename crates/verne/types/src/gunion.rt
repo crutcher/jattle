@@ -10,13 +10,20 @@ use crate::fast::is_subtype_fast;
 use crate::gmatch::{peel, sub_env};
 use crate::gsets::{leaf_lb, Verdict};
 use crate::gshow::{closed_any, closed_bottom};
-use crate::gstore::{avoids, copy_node, no_free, open_body, put_g, GNode};
-use crate::{Decl, Node};
+use crate::gmatch::copy_param;
+use crate::gstore::{avoids, copy_arg, copy_node, no_free, open_body, put_g, GArg, GNode};
+use crate::order::{dt_module, dt_name, dt_nparams, dt_param, is_dt, is_typeof, isbits, num_cmp, singleton, str_cmp, union_cmp,
+    value_cmp, value_rank};
+use crate::{typename_module, typename_name, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GUnion as su };
 ghost { use Rattle.types.specs.GStore as sg };
 ghost { from Rattle.facts.specs.Lemmas.State use each };
 ghost { from Rattle.types.types use Closed };
+ghost { use Rattle.types.specs.Normal as sn };
+ghost { use Rattle.types.specs.Order as so };
+ghost { use Rattle.types.specs.GMatch as sm };
+ghost { from native.List use length };
 
 #[cfg(test)]
 mod tests;
@@ -385,4 +392,544 @@ pub fn drop_g(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u
     let f = tv.len() + tv.len() + 1;
     let n = temp.len();
     drop_rows(f, store, ds, g, tv, n, temp)
+}
+
+// ---- The order (`su.member_cmp`, `union_sort_cmp` over open members)
+
+/// A parameter for the order: Stage A's, or the open store's.
+#[derive(Drop)]
+pub enum Up {
+    AParam(Param),
+    GParam(GArg),
+}
+
+/// An open handle as a parameter (`su.up_of`): a closed one as Stage A's.
+fn up_of(g: &[GNode], h: u32) -> Up
+    ensures { result ≡ su.up_of g.now h }
+{
+    match closed_id(g, h) {
+        Some(a) => Up::AParam(Param::Ty(a)),
+        None => Up::GParam(GArg::GTy(h)),
+    }
+}
+
+/// `su.up_arg`.
+fn up_arg(g: &[GNode], a: &GArg) -> Up
+    ensures { result ≡ su.up_arg g.now a.now }
+{
+    match a {
+        GArg::GTy(h) => up_of(g, *h),
+        other => Up::GParam(copy_arg(other)),
+    }
+}
+
+/// `su.open_dt`.
+fn open_dt(n: &GNode) -> bool
+    ensures { result ≡ su.open_dt n.now }
+{
+    match n {
+        GNode::App(_, _) => true,
+        GNode::GTuple(_) => true,
+        GNode::GVararg(_, _) => true,
+        _ => false,
+    }
+}
+
+/// `su.open_module`.
+fn open_module(n: &GNode) -> Vec<u8>
+    ensures { result ≡ su.open_module n.now }
+{
+    match n {
+        GNode::App(w, _) => typename_module(*w as usize),
+        _ => b"Core".to_vec(),
+    }
+}
+
+/// `su.open_name`.
+fn open_name(n: &GNode) -> Vec<u8>
+    ensures { result ≡ su.open_name n.now }
+{
+    match n {
+        GNode::App(w, _) => typename_name(*w as usize),
+        GNode::GTuple(_) => b"Tuple".to_vec(),
+        GNode::GVararg(_, _) => b"Tuple".to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// `su.open_nparams`.
+fn open_nparams(n: &GNode) -> usize
+    ensures { result ≡ su.open_nparams n.now }
+{
+    match n {
+        GNode::App(_, xs) => xs.len(),
+        GNode::GTuple(xs) => xs.len(),
+        GNode::GVararg(xs, _) => xs.len() + 1,
+        _ => 0,
+    }
+}
+
+/// `su.open_param`.
+fn open_param(g: &[GNode], n: &GNode, i: usize) -> Option<Up>
+    ensures { result ≡ su.open_param g.now n.now i }
+{
+    match n {
+        GNode::App(_, xs) => {
+            if i < xs.len() {
+                Some(up_arg(g, &xs[i]))
+            } else {
+                None
+            }
+        }
+        GNode::GTuple(xs) => {
+            if i < xs.len() {
+                Some(up_of(g, xs[i]))
+            } else {
+                None
+            }
+        }
+        GNode::GVararg(xs, _) => {
+            if i < xs.len() {
+                Some(up_of(g, xs[i]))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `su.up_dt`.
+fn up_dt(store: &[Node], g: &[GNode], a: &Up) -> bool
+    ensures { result ≡ su.up_dt store.now g.now a.now }
+{
+    match a {
+        Up::AParam(p) => match p {
+            Param::Declared(d) => is_dt(&Node::Nominal(*d)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < store.len() {
+                    is_dt(&store[i])
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+        Up::GParam(x) => match x {
+            GArg::GTy(h) => {
+                let i = *h as usize;
+                if i < g.len() {
+                    open_dt(&g[i])
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+    }
+}
+
+/// `su.up_module`.
+fn up_module(store: &[Node], ds: &[Decl], g: &[GNode], a: &Up) -> Vec<u8>
+    ensures { result ≡ su.up_module store.now ds.now g.now a.now }
+{
+    match a {
+        Up::AParam(p) => match p {
+            Param::Declared(d) => dt_module(ds, &Node::Nominal(*d)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < store.len() {
+                    dt_module(ds, &store[i])
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        },
+        Up::GParam(x) => match x {
+            GArg::GTy(h) => {
+                let i = *h as usize;
+                if i < g.len() {
+                    open_module(&g[i])
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// `su.up_name`.
+fn up_name(store: &[Node], ds: &[Decl], g: &[GNode], a: &Up) -> Vec<u8>
+    ensures { result ≡ su.up_name store.now ds.now g.now a.now }
+{
+    match a {
+        Up::AParam(p) => match p {
+            Param::Declared(d) => dt_name(ds, &Node::Nominal(*d)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < store.len() {
+                    dt_name(ds, &store[i])
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        },
+        Up::GParam(x) => match x {
+            GArg::GTy(h) => {
+                let i = *h as usize;
+                if i < g.len() {
+                    open_name(&g[i])
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// `su.up_nparams`.
+fn up_nparams(store: &[Node], ds: &[Decl], g: &[GNode], a: &Up) -> usize
+    ensures { result ≡ su.up_nparams store.now ds.now g.now a.now }
+{
+    match a {
+        Up::AParam(p) => match p {
+            Param::Declared(d) => dt_nparams(ds, &Node::Nominal(*d)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < store.len() {
+                    dt_nparams(ds, &store[i])
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        },
+        Up::GParam(x) => match x {
+            GArg::GTy(h) => {
+                let i = *h as usize;
+                if i < g.len() {
+                    open_nparams(&g[i])
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        },
+    }
+}
+
+/// `su.up_aparam`.
+fn up_aparam(p: Option<Param>) -> Option<Up>
+    ensures { result ≡ su.up_aparam p }
+{
+    match p {
+        Some(q) => Some(Up::AParam(q)),
+        None => None,
+    }
+}
+
+/// `su.up_param`.
+fn up_param(store: &[Node], ds: &[Decl], g: &[GNode], a: &Up, k: usize) -> Option<Up>
+    ensures { result ≡ su.up_param store.now ds.now g.now a.now k }
+{
+    match a {
+        Up::AParam(p) => match p {
+            Param::Declared(d) => up_aparam(dt_param(ds, &Node::Nominal(*d), k)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < store.len() {
+                    up_aparam(dt_param(ds, &store[i], k))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        Up::GParam(x) => match x {
+            GArg::GTy(h) => {
+                let i = *h as usize;
+                if i < g.len() {
+                    open_param(g, &g[i], k)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+    }
+}
+
+/// `su.up_value`.
+fn up_value(a: &Up) -> Option<Param>
+    ensures { result ≡ su.up_value a.now }
+{
+    match a {
+        Up::AParam(p) => {
+            if value_rank(p) < 3 {
+                Some(copy_param(p))
+            } else {
+                None
+            }
+        }
+        Up::GParam(x) => match x {
+            GArg::GTy(_) => None,
+            GArg::GInt(v) => Some(Param::IntValue(*v)),
+            GArg::GBool(b) => Some(Param::BoolValue(*b)),
+            GArg::GSym(s) => Some(Param::SymValue(s.clone())),
+        },
+    }
+}
+
+/// `su.up_ua`.
+fn up_ua(g: &[GNode], a: &Up) -> bool
+    ensures { result ≡ su.up_ua g.now a.now }
+{
+    match a {
+        Up::GParam(x) => match x {
+            GArg::GTy(h) => {
+                let i = *h as usize;
+                if i < g.len() {
+                    match &g[i] {
+                        GNode::All(_, _, _, _) => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+        Up::AParam(_) => false,
+    }
+}
+
+/// The body under a run of binders (`(sm.peel (length g) g h).1`).
+fn body_of(g: &[GNode], h: u32) -> u32
+    ensures { result ≡ (sm.peel (length g.now) g.now h).1 }
+{
+    let mut ls: Vec<u32> = Vec::new();
+    peel(g.len(), g, h, &mut ls)
+}
+
+/// `su.up_unwrap`.
+fn up_unwrap(g: &[GNode], a: &Up) -> Up
+    ensures { result ≡ su.up_unwrap g.now a.now }
+{
+    match a {
+        Up::GParam(x) => match x {
+            GArg::GTy(h) => up_of(g, body_of(g, *h)),
+            other => Up::GParam(copy_arg(other)),
+        },
+        Up::AParam(p) => Up::AParam(copy_param(p)),
+    }
+}
+
+/// `su.opt_cmp` of `su.up_cmp` with fuel `f`.
+fn opt_cmp(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], p: &Option<Up>, q: &Option<Up>) -> u8
+    ensures { result ≡ su.opt_cmp (λ x y. su.up_cmp f store.now ds.now g.now x y) p.now q.now }
+{
+    match p {
+        Some(x) => match q {
+            Some(y) => up_cmp(f, store, ds, g, x, y),
+            None => 1,
+        },
+        None => 1,
+    }
+}
+
+/// `datatype_name_cmp` (`su.up_name_cmp`), parameters by `up_cmp` with fuel `f`.
+fn up_name_cmp(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], a: &Up, b: &Up) -> u8
+    ensures { result ≡ su.up_name_cmp (λ x y. su.up_cmp f store.now ds.now g.now x y) store.now ds.now g.now a.now b.now }
+{
+    if !up_dt(store, g, a) {
+        return if up_dt(store, g, b) { 2 } else { 1 };
+    }
+    if !up_dt(store, g, b) {
+        return 0;
+    }
+    let c = str_cmp(&up_module(store, ds, g, a), &up_module(store, ds, g, b));
+    if c != 1 {
+        return c;
+    }
+    let c = str_cmp(&up_name(store, ds, g, a), &up_name(store, ds, g, b));
+    if c != 1 {
+        return c;
+    }
+    let na = up_nparams(store, ds, g, a);
+    let c = num_cmp(na, up_nparams(store, ds, g, b));
+    if c != 1 {
+        return c;
+    }
+    let mut i: usize = 0;
+    while (i < 3) & (i < na) {
+        let c = opt_cmp(f, store, ds, g, &up_param(store, ds, g, a, i), &up_param(store, ds, g, b, i));
+        if c != 1 {
+            return c;
+        }
+        i += 1;
+    }
+    1
+}
+
+/// Two parameters, with fuel `f` (`su.up_cmp`).
+fn up_cmp(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], a: &Up, b: &Up) -> u8
+    ensures { result ≡ su.up_cmp f store.now ds.now g.now a.now b.now }
+{
+    if f == 0 {
+        return 1;
+    }
+    let k = f - 1;
+    if up_dt(store, g, a) & up_dt(store, g, b) {
+        return up_name_cmp(k, store, ds, g, a, b);
+    }
+    if up_ua(g, a) & up_ua(g, b) {
+        let ua = up_unwrap(g, a);
+        let ub = up_unwrap(g, b);
+        return up_name_cmp(k, store, ds, g, &ua, &ub);
+    }
+    match up_value(a) {
+        Some(p) => match up_value(b) {
+            Some(q) => value_cmp(&p, &q),
+            None => 1,
+        },
+        None => 1,
+    }
+}
+
+/// `su.closed_rank`.
+fn closed_rank(store: &[Node], ds: &[Decl], a: u32) -> usize
+    ensures { result ≡ su.closed_rank store.now ds.now a }
+{
+    let i = a as usize;
+    if i >= store.len() {
+        return 4;
+    }
+    if is_dt(&store[i]) {
+        if singleton(store.len(), store, ds, a) {
+            0
+        } else if isbits(store.len(), store, ds, a) {
+            1
+        } else {
+            2
+        }
+    } else if is_typeof(&store[i]) {
+        3
+    } else {
+        4
+    }
+}
+
+/// `su.rank`.
+fn rank(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> usize
+    ensures { result ≡ su.rank store.now ds.now g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return 4;
+    }
+    match &g[i] {
+        GNode::Closed(a) => closed_rank(store, ds, *a),
+        GNode::App(_, _) => 2,
+        GNode::GTuple(_) => 2,
+        GNode::GVararg(_, _) => 2,
+        GNode::GTypeOf(_) => 3,
+        _ => 4,
+    }
+}
+
+/// `su.closed_key`.
+fn closed_key(a: u32, n: &Node) -> Up
+    ensures { result ≡ su.closed_key a n.now }
+{
+    match n {
+        Node::TypeOf(t) => Up::AParam(Param::Ty(*t)),
+        Node::TypeEgal(_, t) => Up::AParam(Param::Ty(*t)),
+        _ => Up::AParam(Param::Ty(a)),
+    }
+}
+
+/// `su.sort_key`.
+fn sort_key(store: &[Node], g: &[GNode], h: u32) -> Up
+    ensures { result ≡ su.sort_key store.now g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return Up::GParam(GArg::GTy(h));
+    }
+    match &g[i] {
+        GNode::Closed(a) => {
+            let k = *a as usize;
+            if k < store.len() {
+                closed_key(*a, &store[k])
+            } else {
+                Up::AParam(Param::Ty(*a))
+            }
+        }
+        GNode::GTypeOf(t) => up_of(g, *t),
+        GNode::All(_, _, _, _) => up_of(g, body_of(g, h)),
+        _ => Up::GParam(GArg::GTy(h)),
+    }
+}
+
+/// `su.open_cmp`.
+fn open_cmp(store: &[Node], ds: &[Decl], g: &[GNode], x: u32, y: u32) -> u8
+    requires { length store.now + (length g.now + length ds.now) < 2 ^ 63 }
+    ensures { result ≡ su.open_cmp store.now ds.now g.now x y }
+{
+    let c = num_cmp(rank(store, ds, g, x), rank(store, ds, g, y));
+    if c != 1 {
+        return c;
+    }
+    let f = store.len() + (g.len() + ds.len()) + 1;
+    up_name_cmp(f, store, ds, g, &sort_key(store, g, x), &sort_key(store, g, y))
+}
+
+/// `union_sort_cmp` on two open members (`su.member_cmp`): `order::union_cmp` when both are closed.
+pub fn member_cmp(store: &[Node], ds: &[Decl], g: &[GNode], x: u32, y: u32) -> u8
+    requires { length store.now + (length g.now + length ds.now) < 2 ^ 63 }
+    ensures { result ≡ su.member_cmp store.now ds.now g.now x y }
+{
+    match closed_id(g, x) {
+        Some(a) => match closed_id(g, y) {
+            Some(b) => union_cmp(store, ds, a, b),
+            None => open_cmp(store, ds, g, x, y),
+        },
+        None => open_cmp(store, ds, g, x, y),
+    }
+}
+
+/// `x` inserted into the sorted `acc` (`sn.ins` of `member_cmp`).
+fn ins(store: &[Node], ds: &[Decl], g: &[GNode], x: u32, acc: &mut Vec<u32>)
+    requires { length store.now + (length g.now + length ds.now) < 2 ^ 63 }
+    ensures { acc.new ≡ sn.ins (λ a b. su.member_cmp store.now ds.now g.now a b) x acc.old }
+{
+    let mut j = acc.len();
+    loop {
+        if j == 0 {
+            break;
+        }
+        if member_cmp(store, ds, g, x, acc[j - 1]) != 0 {
+            break;
+        }
+        j -= 1;
+    }
+    acc.insert(j, x);
+}
+
+/// The members sorted as `isort_union` sorts them (`su.sort_g`): a stable insertion sort by
+/// `member_cmp`.
+pub fn sort_g(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> Vec<u32>
+    requires { length store.now + (length g.now + length ds.now) < 2 ^ 63 }
+    ensures { result ≡ su.sort_g store.now ds.now g.now xs.now }
+{
+    let mut acc: Vec<u32> = Vec::new();
+    for &x in xs {
+        ins(store, ds, g, x, &mut acc);
+    }
+    acc
 }
