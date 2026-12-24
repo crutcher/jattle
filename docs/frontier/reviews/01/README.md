@@ -11,4 +11,4 @@ built by Bazel.
 | `depth.jl` | Julia 1.14's recursion depth against Verne's 100,000 | `julia +1.14.0-rc1 depth.jl 150000` |
 | `showerror.jl` | `showerror` is a method a program extends, and Julia's uncaught report calls it | `julia +1.14.0-rc1 showerror.jl` |
 
-`julia` here is `~/.juliaup/bin/julia`, the reference 1.14.0-rc1; plain `julia` on this machine is 1.12.6.
+`julia` here is the reference, 1.14.0-rc1, run as `julia +1.14.0-rc1` (through juliaup); plain `julia` on the review's machine was 1.12.6.

@@ -333,7 +333,7 @@ worth it, since the rule fixes what "unsupported" means for every later layer.
 
 ## Review: claims checked
 
-Against `7f00e9a` and Julia 1.14.0-rc1 (`~/.juliaup/bin/julia +1.14.0-rc1`, source at tag
+Against `7f00e9a` and Julia 1.14.0-rc1 (`julia +1.14.0-rc1` through juliaup, source at tag
 `v1.14.0-rc1`), 2026-12-23. "Main" lines are `origin/main` at `a2da323`. The table stays as checked; the
 text above cites lines at `1bde1a2`.
 
