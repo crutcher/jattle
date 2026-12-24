@@ -697,9 +697,12 @@ def gen_def_run_program(c):
     too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
     `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples `(1, true)`
     and `()` as atoms (#739), and `Type{Int}` inside a tuple, with `(Int, 1)` and `(Bool, 1)`: a type
-    inside a tuple has its kind, so `Tuple{Type{Int}, Int}` takes neither (#1004). Now and then a default for the last parameter, and calls that leave it
-    out (#739); or a Vararg last parameter (`b...`, `b::Int...`), called with one argument fewer or
-    more (#739). Ends with `nothing`, so that no function is the outcome."""
+    inside a tuple has its kind, so `Tuple{Type{Int}, Int}` takes neither (#1004). Now and then a default for the last parameter, or both, and calls that leave
+    them out (#739): a parameter then sometimes has the function's own name, or the name of a function or a
+    global that its default reads, and a default may assign an earlier parameter (#745). Or a Vararg last
+    parameter (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a `let` may
+    call through a local that holds a function (#745), now and then one that an argument assigns, or that
+    is undefined. Ends with `nothing`, so that no function is the outcome."""
     names = [b"f", b"g", b"h"]
     params = [b"a", b"b"]
     ops = [op.encode() for op in OPERATORS["defrun"]]
@@ -733,12 +736,43 @@ def gen_def_run_program(c):
         if k == 1:
             return expr(depth - 1, scope, me) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1, scope, me)
         # A redefinition must not close a cycle: no callee whose bodies can call back to `me`.
-        callable_ = [(n, a) for (n, a) in defined if n != me and not reaches(n, me)]
+        # Nor one that a parameter's name hides.
+        callable_ = [(n, a) for (n, a) in defined if n != me and n not in scope and not reaches(n, me)]
         if k == 2 and callable_:
             n, a = callable_[c.draw(len(callable_) - 1)]
             current[0].add(n)
             return n + b"(" + b", ".join(expr(depth - 1, scope, me) for _ in range(a)) + b")"
         return b"(" + expr(depth - 1, scope, me) + b" < " + expr(depth - 1, scope, me) + b" ? " + expr(depth - 1, scope, me) + b" : " + expr(depth - 1, scope, me) + b")"
+
+    def held(me, scope):
+        # A function for a local to hold, and how many arguments to give it.
+        callable_ = [(n, a) for (n, a) in defined if n != me and n not in scope and not reaches(n, me)]
+        if callable_ and c.draw(3) != 0:
+            n, a = callable_[c.draw(len(callable_) - 1)]
+            current[0].add(n)
+            return n, a
+        return ops[c.draw(4)], 2
+
+    def through_local(scope, me):
+        # A call through a local `t` (#745), of a function's arity or one more; now and then its first
+        # argument assigns `t`, which doesn't change what is called, or `t` is undefined.
+        n, a = held(me, scope)
+        # Mostly numbers, so that more calls have a method.
+        value = lambda: str(c.draw(9)).encode() if c.draw(3) != 0 else expr(1, scope, me)
+        args = [value() for _ in range(a + (c.draw(7) == 0))]
+        if args and c.draw(3) == 0:
+            args[0] = b"(t = " + held(me, scope)[0] + b"; " + args[0] + b")"
+        return b"local t" + (b"" if c.draw(7) == 0 else b" = " + n) + b"\nt(" + b", ".join(args) + b")"
+
+    def default_value(name, before, me):
+        # A default (#739): it may read the parameters before it, now and then assigns one, or reads the
+        # global of its own parameter's name (#745).
+        k = c.draw(5)
+        if k == 0 and name in global_names:
+            return name
+        if k == 1 and before:
+            return b"(" + before[c.draw(len(before) - 1)] + b" = " + expr(0, [], me) + b"; " + expr(1, before, me) + b")"
+        return expr(1, before, me)
 
     def definition():
         me = names[c.draw(2)]
@@ -750,16 +784,33 @@ def gen_def_run_program(c):
                       b"::Tuple{Union{Int, Type}, Int}"][c.draw(12)] for p in ps]
         # Now and then the last parameter has a default, which may read the ones before it, or takes
         # the rest of the arguments as a tuple (#739).
-        k_last = c.draw(3) if arity > 0 else 3
-        default, vararg = k_last == 0, k_last == 1
+        k_last = c.draw(4) if arity > 0 else 3
+        default, vararg = k_last in (0, 4), k_last == 1
+        if default and arity == 2 and c.draw(2) == 0:
+            # A parameter with the function's own name: the shorter method still calls the function (#745).
+            typed[0] = me + typed[0][len(ps[0]):]
+            ps = [me] + ps[1:]
+        both = default and arity == 2 and c.draw(2) == 0
+        if both:
+            typed[0] += b" = " + default_value(ps[0], [], me)
         if default:
-            typed[-1] += b" = " + expr(1, ps[:-1], me)
+            # Now and then a parameter with the name of a function that its default calls (#745).
+            hidden = [(n, a) for (n, a) in defined if n != me and n not in ps and not reaches(n, me)]
+            if hidden and c.draw(2) == 0:
+                n, a = hidden[c.draw(len(hidden) - 1)]
+                current[0].add(n)
+                typed[-1] = n + typed[-1][len(ps[-1]):] + b" = " + n + b"(" + b", ".join(expr(0, ps[:-1], me) for _ in range(a)) + b")"
+                ps = ps[:-1] + [n]
+            else:
+                typed[-1] += b" = " + default_value(ps[-1], ps[:-1], me)
         elif vararg:
             typed[-1] = ps[-1] + [b"", b"::Int", b"::Bool"][c.draw(2)] + b"..."
         sig = me + b"(" + b", ".join(typed) + b")"
         body = expr(2, ps, me)
-        k = c.draw(2)
-        if k == 0:
+        k = c.draw(3)
+        if k == 3:
+            text = b"function " + sig + b"\n    " + through_local(ps, me).replace(b"\n", b"\n    ") + b"\nend"
+        elif k == 0:
             text = sig + b" = " + body
         elif k == 1:
             text = b"function " + sig + b"\n    local t = " + body + b"\n    t\nend"
@@ -770,14 +821,24 @@ def gen_def_run_program(c):
         defined.append((me, arity))
         if default:
             defined.append((me, arity - 1))
+        if both:
+            defined.append((me, 0))
         if vararg:
             defined.append((me, arity - 1))
             defined.append((me, arity + 1))
         return text
 
-    stmts = [definition() for _ in range(1 + c.draw(2))]
+    # Now and then a global with a parameter's name.
+    stmts = []
+    global_names = [n for n in params if c.draw(3) == 0]
+    for n in global_names:
+        stmts.append(n + b" = " + atom([]))
+    stmts += [definition() for _ in range(1 + c.draw(2))]
     for _ in range(1 + c.draw(2)):
         n, a = defined[c.draw(len(defined) - 1)]
+        if c.draw(1) == 0:
+            stmts.append(b"println(let\n" + through_local([], None) + b"\nend)")
+            continue
         stmts.append(b"println(" + n + b"(" + b", ".join(atom([]) for _ in range(a)) + b"))")
     stmts.append(b"nothing")
     return int.from_bytes(b"\n".join(stmts), "big")

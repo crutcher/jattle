@@ -94,7 +94,8 @@ unsupported.
 `specs/Lower.antt` (#335), as JuliaLowering's `compile`: each form gives an operand that holds its
 value and emits the statements that compute it. A slot or a Main global is read by a statement of
 its own where it stands, so a call's arguments are read left to right; a call's callee is a global
-of Main (#656), with Base's builtin behind a name Main doesn't bind; `&&`, `||`, comparison chains and `if` branch to labels, their values meeting in a slot of
+of Main (#656), with Base's builtin behind a name Main doesn't bind, or a local that holds a function
+(#745), and any other is unsupported; `&&`, `||`, comparison chains and `if` branch to labels, their values meeting in a slot of
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
@@ -133,16 +134,27 @@ as Julia's (`loop_for`'s `later`). Differences from Julia 1.14's statements,
 kept until the values exist (#368): a global is assigned directly where Julia has `declare_global` and
 `convert` (M6). A call of a global of Main is 1.14's: the callee read into a statement of its own first
 (`%1 = Main.f`), then the arguments, then the call of the value read (#667); a keyword call reads
-`Main.f` last, just before `Core.kwcall`, as 1.14 does (#700).
+`Main.f` last, just before `Core.kwcall`, as 1.14 does (#700). A call of a local (#745) is the same code
+with the local's slot for `Main.f` (`call_read`, `kw_node`, which take the callee's operand): the slot is
+read into a statement of its own before the arguments, so `h((h = println; 1))` calls what `h` was, and
+an undefined `h` throws before any argument. 1.14 reads it there too when an argument could change it or
+it may be undefined; when neither can be, it names the slot in the call itself (`(h)(y)`), which behaves
+the same (#368). A method that fills defaults calls its own function so, through `#self#` (`self_call`),
+which a method's scope binds to id 0, slot 1 of its code (`open_method`): 1.14's written contract that the
+method is recursive, and right when a parameter has the function's name (`f(f, y = 2) = f + y`). The
+defaults it fills are placed as 1.14's `optional_positional_defs` places them (`fill`): each but the last
+is a `let`'s variable around the rest, so its value is computed outside it (`f(a, b = b)` reads the outer
+`b`) and a later default sees it; the last is the call's last argument, so the parameters before it are
+read first (`h(x, y = (x = 10; 5))` passes the old `x`).
 
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 
-A call of a global of Main (`call_r`, #656) is `eval_ir`'s with no method bodies: the name's value first
-(`read_global`: Base's if Main doesn't bind the name or imports it; its exception, before any argument),
-then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667): a builtin's
+A call of a global of Main or of a local (`call_r`, #656, #745) is `eval_ir`'s with no method bodies: the
+callee's value first (`callee_r`: `read_global`, Base's if Main doesn't bind the name or imports it, or
+`local_r`; its exception, before any argument), then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667): a builtin's
 function, or a type that converts, is that builtin called by its name, and any other value isn't
-called (`unsupported`). The refinement proves it by `mcall-sim`: the callee's statement
-(`global-read-sim`) and the arguments are one `cons_r` (`mrun-cons`, `cons-sim`), then `main-step`
+called (`unsupported`). The refinement proves it by `mcall-sim`, for any callee whose statement simulates
+`callee_r` (`CalleeSim`: `global-callee`, and for a local `slot-any-node`): that statement and the arguments are one `cons_r` (`mrun-cons`, `cons-sim`), then `main-step`
 calls the value (`call-walks-value`, `call-walks-other`, and `invoke-sim` for a call by name).
 
 `reval` runs resolved code (`Res`) as a tree: the semantics that `lower`'s code refines, against which #336's
@@ -224,6 +236,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | assignment | `set-slot-node`, `set-global-node` | The value's code, then the store (`assign-walks`, `assign-global-walks`). |
 | sequence, block, `let` | `seq-node`, `seq-list-sim`, `block-node`, `init-plain-node`, `init-block-node` | Parts in order; `newvars-sim` makes a block's locals undefined. |
 | call, tuple | `vcall-sim` (`call-any`, `tuple-any`) | The arguments' values (`values-sim`), then the builtin (`call-step`; `Callable`). |
+| a call's callee | `CalleeSim`, `global-callee`, `slot-any-node` | The callee's statement simulates `callee_r`: a global of Main's read, or a local's (#745). `mcall-sim` and `kw-sim` take it as a premise, so another kind of callee needs only its `CalleeSim`. |
 | keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the positional arguments left for later, then `Core.kwcall`'s error (`kwcall-walks`). |
 | `&&`, `||`, `if` | `diamond-sim` | One shape for all three: condition, branch, two arms into a merge slot, the slot's read (`merge-read`, `agree-past`). |
 | comparison chain | `chain-sim`, `links-sim` | Each link branches to the chain's `false` label (`LSim`). |
@@ -362,6 +375,16 @@ the program has defined nothing (`bodies` none). The test `runs_definitions` run
   among them (an undefined name read after a keyword value prints), and so do 60,042 generated
   cases; the tree evaluator's `kwcall` (#307) orders the arguments the same way, and the property
   `lowering_agrees_with_the_tree_evaluator` now makes some keyword calls.
+- **Calls through a local** (#745): `call_read`, `read_call_r`, `callee_r` and `local_r` are proved equal
+  to the spec, and so are `fill`, and `#self#` in `self_call` and `open_method`. Thirteen planted bugs were
+  refused (the callee read after the arguments, its slot off by one, a local not lowered or not read, an
+  undefined one's scope, `#self#` bound to a parameter or misnamed, a filled default bound before the call,
+  not passed or passed twice, and three of these in the spec and the code alike, which `Refine` refuses).
+  `lowers_calls_through_locals` runs eleven programs, and `statement` makes some for the property tests.
+  12,000 generated programs with definitions agree with Julia 1.14 (`gen_def_run_program`): 9,996 have a
+  call through a local, 1,042 a default that reads or calls a global with its own parameter's name, and 474 a
+  default that assigns a name. Definitions aren't in the refinement theorem, so what a default's names mean
+  rests on these and on `function_default_scope` in the conformance tests.
 - **A pattern loop variable** (#390): `for (a, b) in xs` (`spec_pat`, `spec_names`, `takes_of`,
   `the_elem`) is proved equal to the spec; seven planted bugs were refused (a pattern dropped, its
   names declared global, a later spec not copying them, the element resolved to nothing, and three in
