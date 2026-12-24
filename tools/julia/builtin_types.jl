@@ -65,6 +65,42 @@ tnames = [string(t.name) for t in TYPENAMES]
 tstarts = cumsum([0; length.(codeunits.(tnames))])[1:end-1]
 tbytes = isempty(tnames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in tnames])
 
+# M9 (#1225): the aliases Julia prints a type name's instances by (`AbstractVector{Int64}` for
+# `AbstractArray{Int64, 1}`, as rc1's `show_typealias` finds them among Base's bindings): a binding of Base
+# or Core whose value is `W{…} where …`, for a builtin type name `W`, with one parameter fixed to a small
+# `Int` and the others its unbounded variables in their order. Other aliases (a fixed type, bounds, more
+# fixed parameters) aren't needed by any builtin instance yet, and are refused here, not dropped silently.
+function alias_rows()
+    rows = Tuple{String, Int, Int, Int}[]
+    for mod in (Base, Core), s in sort(names(mod))
+        isdefined(mod, s) || continue
+        v = getglobal(mod, s)
+        v isa UnionAll || continue
+        b = Base.unwrap_unionall(v)
+        b isa DataType || continue
+        k = findfirst(==(b.name), TYPENAMES)
+        (k === nothing || v === b.name.wrapper) && continue
+        vars = TypeVar[]
+        x = v
+        while x isa UnionAll
+            push!(vars, x.var)
+            x = x.body
+        end
+        fixed = [(j, p) for (j, p) in enumerate(b.parameters) if !(p isa TypeVar)]
+        frees = [p for p in b.parameters if p isa TypeVar]
+        simple = length(fixed) == 1 && fixed[1][2] isa Int && 0 <= fixed[1][2] < 2^32 && frees == vars &&
+            all(t -> t.lb === Union{} && t.ub === Any, vars)
+        simple || error("alias $mod.$s = $v isn't one this table can hold: widen it")
+        push!(rows, (string(s), k - 1, fixed[1][1] - 1, fixed[1][2]))
+    end
+    length(unique([r[2:4] for r in rows])) == length(rows) || error("two aliases print the same instances")
+    rows
+end
+const ALIASES = alias_rows()
+anames = [r[1] for r in ALIASES]
+astarts = cumsum([0; length.(codeunits.(anames))])[1:end-1]
+abytes = isempty(anames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in anames])
+
 names = [name(T) for T in TYPES]
 starts = cumsum([0; length.(codeunits.(names))])[1:end-1]
 bytes = reduce(vcat, [collect(codeunits(n)) for n in names])
@@ -91,6 +127,9 @@ table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [p
 table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
 println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
+println(io, "/// How many aliases print builtin type names' instances (#1225): alias `a` is named by `ALIAS_NAMES`, and\n/// stands for type name `ALIAS_WRAPPERS[a]` with parameter `ALIAS_POSITIONS[a]` fixed to the `Int`\n/// `ALIAS_VALUES[a]`, its other parameters in order.\npub const ALIAS_COUNT: usize = $(length(ALIASES));\n")
+table("ALIAS_NAMES", abytes); table("ALIAS_STARTS", astarts); table("ALIAS_LENS", length.(codeunits.(anames)))
+table("ALIAS_WRAPPERS", [r[2] for r in ALIASES]); table("ALIAS_POSITIONS", [r[3] for r in ALIASES]); table("ALIAS_VALUES", [r[4] for r in ALIASES])
 for (i, t) in enumerate(TYPENAMES)
     println(io, "/// The type name `$(t.name)`.\npub const TYPENAME_$(uppercase(string(t.name))): u32 = $(i - 1);\n")
 end
