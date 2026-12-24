@@ -158,6 +158,9 @@ def theorem_exists(crate, name):
                     break
     thm = re.compile(r"^\s*(abbrev |unfoldable )?pub " + re.escape(name) + r"(\s|$|\{)", re.M)
     for p in crate_files(crate, {".antt"}):
+        # What a reject fixture states is refused, so it proves nothing (law_fixtures.py).
+        if p.parent.name == "reject" and p.parent.parent.name == "laws":
+            continue
         if thm.search(p.read_text(errors="replace")):
             return True
     return False

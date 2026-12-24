@@ -40,6 +40,13 @@ class LedgerTest(unittest.TestCase):
     def load(self):
         return pl.load()
 
+    def test_a_reject_fixture_proves_nothing(self):
+        for side in ("accept", "reject"):
+            (self.root / "crates/a/laws" / side).mkdir(parents=True)
+            (self.root / "crates/a/laws" / side / "A.antt").write_text(f"pub {side}-thm : ⊤\n")
+        self.assertTrue(pl.theorem_exists("a", "accept-thm"))
+        self.assertFalse(pl.theorem_exists("a", "reject-thm"))
+
     def test_missing_lists_uncited_contracts(self):
         (self.root / "crates/a/src/more.rt").write_text(
             "pub fn h(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n"

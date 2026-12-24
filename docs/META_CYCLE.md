@@ -152,6 +152,8 @@ an issue or one step of it. Its exits:
 - `bazel test //...`.
 - Against Julia, where there is a driver: `tools/python/difftest.py`, hand-picked edges, and conformance
   outputs regenerated with `tests/conformance/regenerate.sh`.
+- For a law or lemma in pure AnTT, where a false claim is worth keeping: a reject case, a file in the crate's
+  `laws/reject/` that runs in every `bazel test` (#843, `tools/python/law_fixtures.py`).
 - For a foundation library: its laws (`check`, `expect`) and a mutation run (`tools/python/mutants.py`),
   with each survivor explained.
 

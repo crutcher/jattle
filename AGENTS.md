@@ -47,6 +47,7 @@ Each crate under `crates/` has:
 | `specs/` | The AnTT definitions that contracts name. This is what a reader trusts. |
 | `proofs/` | Proofs, loop invariants and measures |
 | `lemmas/` | Proofs that other crates import |
+| `laws/accept/`, `laws/reject/` | Uses of the lemmas that AnTT must accept, and false claims it must refuse (`tools/python/law_fixtures.py`) |
 | `BUILD.bazel` | A `rattle_library` or `rattle_binary`, and a `rattle_test` |
 
 Every crate has a README that meets [docs/CRATES.md](docs/CRATES.md)'s baseline, which presubmit

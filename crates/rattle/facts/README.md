@@ -305,6 +305,16 @@ for tests or mutation runs to exercise, so a mistake shows as a statement too we
 Before a lemma lands here, its first user has to use it. (The functional-programming modules, #838 and #864, are
 library API with their laws: not every piece has a user yet.)
 
+The laws also have cases that stay (#843), in `laws/`, which `bazel test //crates/rattle/facts:laws` checks:
+- **`laws/accept/`:** uses that must go through, such as a composition law by `simp`, an instance found by
+  search, or a fold that keeps an order.
+- **`laws/reject/`:** false claims that must be refused, each with its error and why: a validation that
+  doubles its errors, a stop that undoes the state, a lens that overwrites its neighbour. Each names its twin in
+  `laws/accept/`, mostly the same proof of the true claim, so that the refusal is about the claim.
+
+A case can import only the modules that AnTT checks alone: not `Lists`, `Arith`, `Bits`, `Floats` or
+`BytesLaws`, which use Rattle's core library or prelude.
+
 ## Pitfalls
 
 - **Two `replicate`s, two `ℕ`s.** `std.List`'s `replicate` counts with `std`'s unary `ℕ`, which isn't
