@@ -55,7 +55,8 @@ So the specs are Verne's definition of Julia's semantics, the proofs tie the cod
 the conformance tests tie the specs to Julia. A wrong spec is a bug that the proofs cannot find.
 
 Where Julia itself is proven wrong, Verne may do the correct thing instead, as
-[ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md) allows. Each such difference is listed there.
+[ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md) allows. Each such difference is a case in
+[variants/](../variants/README.md).
 
 Every Rattle proof also rests on Rattle's own trusted base, which its
 [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.

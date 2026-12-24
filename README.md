@@ -112,7 +112,8 @@ Writing a specification for each part of Julia, and comparing Verne with Julia o
 turns up places where Julia 1.14 itself looks wrong. Each one is an issue labelled
 [`upstream-julia`](https://github.com/crutcher/verne/issues?q=label%3Aupstream-julia), with a small
 program that shows it. Where Verne behaves differently on purpose, rather than copying the bug, a
-record in [adr/0001-fix-proven-julia-bugs](adr/0001-fix-proven-julia-bugs) says why. Open now:
+case in [variants/](variants/README.md) says why; the same index lists the fixes in the maintainer's fork
+of Julia. Open now:
 
 - **Subtyping (`<:`):**
   - [#540](https://github.com/crutcher/verne/issues/540): unsound on tuples of unions, accepting a
@@ -149,6 +150,8 @@ Reporting them upstream is [#245](https://github.com/crutcher/verne/issues/245).
 - [docs/design/](docs/design): one note per subsystem (types, dispatch, numbers, testing, the
   program generators).
 - Each crate's README says what it offers and how it is tested.
+- [variants/](variants/README.md): every place Verne deliberately fixes a Julia bug instead of copying
+  it, and the fixes carried in the maintainer's fork of Julia.
 - To build Verne you need the Rattle compiler, built from source:
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Then `bazel build //crates/verne/cli/verne` builds the
   binary, `bazel-bin/crates/verne/cli/verne/verne FILE.jl` runs a program, and

@@ -100,7 +100,8 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
   changing what they cover.
 - A bug found in Julia itself gets an issue labelled `upstream-julia`, with a minimal reproduction,
   to report upstream later. Verne copies Julia's behaviour by default. It may fix a proven bug
-  instead, under [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md), which then gets a case file.
+  instead, under [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md), which then gets a case file in
+  [variants/](variants/README.md).
 
 ## Tracking work
 

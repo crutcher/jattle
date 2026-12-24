@@ -30,7 +30,8 @@ A case qualifies only when all of these hold:
    cause and what Verne does instead, so that the bug can be reported upstream later.
 3. **The fix is the obvious one.** Verne does what Julia does in the comparable cases, or what its
    documentation says. Where the correct behaviour is open to argument, Verne copies Julia.
-4. **It is written down here.** A file in this folder records the case.
+4. **It is written down here.** A file records the case, in [variants/](../../variants/README.md)
+   (this folder until 2026-12-24).
 
 ## Consequences
 
@@ -44,14 +45,5 @@ A case qualifies only when all of these hold:
 
 ## Cases
 
-The list is `tools/python/adr_cases.py`'s, which also names where each case is encoded; presubmit checks that this
-table, the write-ups and those places agree with it. Add a case there first.
-
-| Case | Bug | Issue |
-|---|---|---|
-| [0001](0001-overlong-utf8-after-word.md) | The lexer throws on a word followed by an overlong UTF-8 encoding (closed: fixed in Julia 1.14) | #45 |
-| [0002](0002-prime-after-closing-delimiter.md) | A `'` after a closing quote opens a character, swallowing the code after it | #47 |
-| [0003](0003-prime-after-suffixed-prime.md) | A `'` after a suffixed adjoint opens a character, swallowing the code after it (new in 1.14) | #370 |
-| [0004](0004-unsound-tuples-of-unions.md) | `<:` is unsound on tuples of unions | #540 |
-| [0005](0005-no-vararg-length-split.md) | `<:` doesn't split a `Vararg` on the left by length | #579 |
-| [0006](0006-kind-cover-over-tuples.md) | `<:` isn't transitive through `Type{T}`'s kind cover over tuples | #598 |
+The cases, their write-ups and the fork's patches are indexed in [variants/](../../variants/README.md);
+`tools/python/adr_cases.py` is the list, and presubmit checks the index against it.

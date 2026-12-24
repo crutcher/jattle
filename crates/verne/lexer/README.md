@@ -59,9 +59,9 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
   it is the ordinary token.
 - **Fixed on purpose** ([ADR 0001](../../../adr/0001-fix-proven-julia-bugs/README.md)): a word followed
   directly by an overlong encoding gives `ErrorInvalidUTF8`, where Julia throws
-  ([case 0001](../../../adr/0001-fix-proven-julia-bugs/0001-overlong-utf8-after-word.md), #45); and a
+  ([case 0001](../../../variants/0001-overlong-utf8-after-word.md), #45); and a
   `'` right after a closing `"` or `` ` `` is the adjoint, where Julia opens a character
-  ([case 0002](../../../adr/0001-fix-proven-julia-bugs/0002-prime-after-closing-delimiter.md), #47).
+  ([case 0002](../../../variants/0002-prime-after-closing-delimiter.md), #47).
 
 ## How it is checked
 

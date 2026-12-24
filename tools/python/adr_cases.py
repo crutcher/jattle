@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""ADR 0001's fixed cases (#142): where Verne deliberately differs from Julia, in one list.
+"""ADR 0001's fixed cases (#142): where Verne deliberately differs from Julia, in one list. Their
+write-ups and index are in variants/.
 
     tools/python/adr_cases.py           print the cases, and where each is encoded
-    tools/python/adr_cases.py --check   check that each case's write-up exists, that the ADR's table is this
+    tools/python/adr_cases.py --check   check that each case's write-up exists, that variants/README.md's table is this
                                  list, and that every place named cites its case
 
 A case is set aside, tested or explained in several places: the spec tools' comparisons, the
@@ -18,7 +19,7 @@ import sys
 from toolkit import ROOT
 from crate_dirs import crate_dir, crate_dirs, crate_path, label
 
-ADR = ROOT / "adr" / "0001-fix-proven-julia-bugs"
+ADR = ROOT / "variants"  # the write-ups, and the index whose table this list makes (variants/README.md)
 
 # (number, write-up, issue, what Julia gets wrong, the places that encode it)
 CASES = [
@@ -69,7 +70,7 @@ def check():
                 problems.append(f"case {n}: {place} doesn't cite it (`case {n}`)")
     readme = (ADR / "README.md").read_text()
     if table() not in readme:
-        problems.append("adr/0001-fix-proven-julia-bugs/README.md: its table of cases isn't tools/python/adr_cases.py's (`--table` prints it)")
+        problems.append("variants/README.md: its table of cases isn't tools/python/adr_cases.py's (`--table` prints it)")
     files = sorted(p.name for p in ADR.glob("[0-9][0-9][0-9][0-9]-*.md"))
     listed = sorted(f for _, f, _, _, _ in CASES)
     for extra in set(files) - set(listed):
@@ -80,7 +81,7 @@ def check():
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--check", action="store_true", help="check the cases against the ADR and the places")
-    ap.add_argument("--table", action="store_true", help="print the ADR's table of cases")
+    ap.add_argument("--table", action="store_true", help="print variants/README.md's table of cases")
     args = ap.parse_args()
     if args.table:
         print(table())
@@ -89,7 +90,7 @@ def main():
         problems = check()
         for p in problems:
             print(f"error: {p}")
-        print(f"{len(CASES)} cases" + ("" if problems else ", each written up, in the ADR's table, and cited where it is encoded"))
+        print(f"{len(CASES)} cases" + ("" if problems else ", each written up, in variants/README.md's table, and cited where it is encoded"))
         return 1 if problems else 0
     for n, f, issue, what, places in CASES:
         print(f"{n} (#{issue}): {what}\n    {', '.join(places)}")
