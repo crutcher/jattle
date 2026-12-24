@@ -12,6 +12,8 @@ function stack_from(bs)
         kind, n = b ÷ 16, Int(b % 16)
         if b < 16
             push!(st, LEAVES[b + 1])
+        elseif b == 66
+            push!(st, UnitRange{Int64})
         elseif b == 64
             isempty(st) && continue
             push!(st, Type{pop!(st)})
@@ -152,7 +154,65 @@ function idem_of(t)
     Union{Base.uniontypes(u)...} === u ? "same" : "differs"
 end
 
+# `subenv` (#1230): `n` binders with bound codes (0 none, 1 `<:Integer`, 2 `>:Integer`), a closed
+# program for `a`, 255, and an open program for the body (leaves, binder `k` as 80 + k, tuples, `Vararg`
+# tuples, and `AbstractVector{top}` as 96). `yes` and the static parameters Julia's method matching
+# finds (`jl_type_intersection_with_env`), each in hex; `no` where `a <: b` is false; `open` where Julia
+# leaves a parameter undetermined, which any answer agrees with.
+function subenv_of(t)
+    bs = bytes_of(t)
+    isempty(bs) && return "error"
+    n = Int(bs[1])
+    sep = findfirst(==(0xff), bs)
+    (1 <= n <= 2 && sep !== nothing && sep >= 2 + n) || return "error"
+    st = try stack_from(bs[2+n:sep-1]) catch; return "error" end
+    isempty(st) && return "error"
+    a = st[end]
+    vars = Any[]
+    for k in 1:n
+        code = bs[1+k]
+        lb, ub = code == 1 ? (Union{}, Integer) : code == 2 ? (Integer, Any) : (Union{}, Any)
+        push!(vars, TypeVar(Symbol("T", k), lb, ub))
+    end
+    os = Any[]
+    for b in bs[sep+1:end]
+        kind, m = b ÷ 16, Int(b % 16)
+        if b < 16
+            push!(os, LEAVES[b + 1])
+        elseif b == 66
+            push!(os, UnitRange{Int64})
+        elseif 80 <= b < 80 + n
+            push!(os, vars[b - 79])
+        elseif b == 96
+            isempty(os) && return "error"
+            push!(os, AbstractVector{pop!(os)})
+        elseif kind == 2 && m <= 4
+            length(os) >= m || continue
+            xs = os[end-m+1:end]; resize!(os, length(os) - m)
+            push!(os, Tuple{xs...})
+        elseif kind == 3 && m <= 3
+            length(os) >= m + 1 || continue
+            xs = os[end-m:end]; resize!(os, length(os) - m - 1)
+            push!(os, Tuple{xs[1:m]..., Vararg{xs[end]}})
+        end
+    end
+    isempty(os) && return "error"
+    body = os[end]
+    u = try foldr((v, x) -> UnionAll(v, x), vars; init = body) catch; return "error" end
+    a <: u || return "no"
+    # A bare binder as the body, `f(::T) where T`: the intersection simplifies it away, while a call
+    # binds `T` to the argument's type, or leaves it undefined where that type is outside its bounds.
+    if body isa TypeVar
+        return n == 1 && body.lb <: a <: body.ub ? "yes " * bytes2hex(codeunits(repr(a))) : "open"
+    end
+    env = collect(ccall(:jl_type_intersection_with_env, Any, (Any, Any), a, u)[2])
+    (length(env) == n && all(x -> x isa Type, env)) || return "open"
+    join(["yes"; [bytes2hex(codeunits(repr(x))) for x in env]], " ")
+end
+
 const OPS = Dict(
+    # A run of binders' values guessed by `sub_env`, against Julia's static parameters (#1230).
+    "subenv" => subenv_of,
     # Unions and tuples of builtins, nested, in normal form and printed.
     "normal" => normal_of,
     # Normalizing a normal union's components again gives it back.
