@@ -40,6 +40,26 @@ function error_code(msg)
     "other"
 end
 
+# One top-level expression, `src` parsed as `ex`, lowered as `julia case.jl` lowers it, with the globals in
+# `known` defined: Julia's `syntax:` error (or nothing), its warnings, and the lowered code (nothing after
+# an error). `scopes` and lower_probe.jl's `probe` both ask through here, so that they answer by one path.
+function lowering(known, src, ex)
+    err = nothing
+    g = Grab(String[])
+    with_logger(g) do
+        try
+            include_string(module_with(known), src, "case.jl")
+        catch e
+            e = e isa LoadError ? e.error : e
+            if e isa ErrorException && startswith(e.msg, "syntax:")
+                err = e.msg
+            end
+        end
+    end
+    code = err === nothing ? Meta.lower(module_with(known), ex) : nothing
+    (; err, warnings = g.msgs, code)
+end
+
 # `L:` the TLE's locals (its slots, but the temporaries), `W:` the names it warns about, `E:` its
 # lowering error: each sorted. Errors when it runs don't matter here.
 function scopes(known, t)
@@ -49,40 +69,27 @@ function scopes(known, t)
     catch e
         return "error"
     end
-    err = "-"
-    g = Grab(String[])
-    with_logger(g) do
-        try
-            include_string(module_with(known), src, "case.jl")
-        catch e
-            e = e isa LoadError ? e.error : e
-            if e isa ErrorException && startswith(e.msg, "syntax:")
-                err = error_code(e.msg)
-            end
-        end
-    end
-    err == "-" || return "L: W: E:" * err
-    warns = sort([match(r"`([^`]*)`", w).captures[1] for w in g.msgs if occursin("soft scope is ambiguous", w)])
+    low = lowering(known, src, ex)
+    low.err === nothing || return "L: W: E:" * error_code(low.err)
+    warns = sort([match(r"`([^`]*)`", w).captures[1] for w in low.warnings if occursin("soft scope is ambiguous", w)])
     slots = String[]
-    if err == "-"
-        ci = Meta.lower(module_with(known), ex)
-        if ci isa Expr && ci.head == :thunk
-            # JuliaLowering's own temporaries are unnamed or named `tmp` (the generator never uses
-            # that name); 1.13's flisp named them `#...` and renamed a conflicting local `#k#x`.
-            named = String[]
-            for s in ci.args[1].slotnames
-                n = string(s)
-                r = match(r"^#\d+#(.+)$", n)
-                if r !== nothing
-                    push!(named, r.captures[1])
-                elseif !startswith(n, "#") && n != "" && n != "tmp"
-                    push!(named, n)
-                end
+    ci = low.code
+    if ci isa Expr && ci.head == :thunk
+        # JuliaLowering's own temporaries are unnamed or named `tmp` (the generator never uses
+        # that name); 1.13's flisp named them `#...` and renamed a conflicting local `#k#x`.
+        named = String[]
+        for s in ci.args[1].slotnames
+            n = string(s)
+            r = match(r"^#\d+#(.+)$", n)
+            if r !== nothing
+                push!(named, r.captures[1])
+            elseif !startswith(n, "#") && n != "" && n != "tmp"
+                push!(named, n)
             end
-            slots = sort(named)
         end
+        slots = sort(named)
     end
-    "L:" * join(slots, ",") * " W:" * join(warns, ",") * " E:" * err
+    "L:" * join(slots, ",") * " W:" * join(warns, ",") * " E:-"
 end
 
 # ---- `ir`: each top-level statement's lowered code, for tools/python/ir_parity.py (#368)
