@@ -1286,10 +1286,11 @@ UNITRANGE, BINDER, ABSTRACTVECTOR, SEP = 66, 80, 96, 255
 
 def gen_subenv_program(c):
     """A `subenv` case (#1230): one or two binders with bound codes (mostly none, else `<:Integer` or
-    `>:Integer`), a closed left side (mostly a tuple of concrete leaves, `UnitRange{Int64}` among them),
-    and an open body shaped like it: each element a binder, `AbstractVector{binder}`, the left side's
-    own leaf or another, sometimes with a `Vararg` binder tail or an element more or fewer. Each binder
-    appears in the body, so Julia determines it."""
+    `>:Integer`), a closed left side (mostly a tuple of concrete leaves, `UnitRange{Int64}` among them,
+    now and then `Type{}` of one), and an open body shaped like it: each element a binder,
+    `Type{binder}`, `Union{binder, leaf}` (#1240), `AbstractVector{binder}`, the left side's own leaf or
+    another, sometimes with a `Vararg` binder tail or an element more or fewer. Each binder appears in
+    the body, though in a union Julia may leave it undetermined (`open`)."""
     n = 1 + c.draw(1)
     out = bytearray([n])
     for _ in range(n):
@@ -1306,7 +1307,9 @@ def gen_subenv_program(c):
         return int.from_bytes(bytes(out), "big")
     m = 1 + c.draw(2)
     xs = [left[c.draw(5) if c.draw(3) else c.draw(len(left) - 1)] for _ in range(m)]
-    out += bytes(xs + [TUPLE_OF + m, SEP])
+    # Now and then a left element is `Type{x}`, for a body's `Type{binder}` (#1240).
+    types = [c.draw(5) == 0 for _ in range(m)]
+    out += b"".join(bytes([x, TYPE_OF] if t else [x]) for x, t in zip(xs, types)) + bytes([TUPLE_OF + m, SEP])
     om = max(n, min(3, m + [0, 0, 0, 0, 1, -1][c.draw(5)]))
     body = bytearray()
     for i in range(om):
@@ -1314,7 +1317,14 @@ def gen_subenv_program(c):
         k = c.draw(2) if i < n else c.draw(5)
         b = BINDER + i if i < n else binder()
         if k < 2:
-            body.append(b)
+            # Sometimes the binder sits in `Type{}` or a union with a leaf (#1240).
+            shape = c.draw(7)
+            if shape == 0 or (i < m and types[i] and shape < 4):
+                body += bytes([b, TYPE_OF])
+            elif shape == 1:
+                body += bytes([b, left[c.draw(len(left) - 1)], UNION_OF + 2])
+            else:
+                body.append(b)
         elif k == 2:
             body += bytes([b, ABSTRACTVECTOR])
         elif k == 3 and i < m:

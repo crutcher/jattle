@@ -25,8 +25,9 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   An operation without enough operands is skipped.
 - **`subenv p`** (#1230): `p` is `n` (1 or 2), each binder's bounds outermost first (0 none, 1
   `<:Integer`, 2 `>:Integer`), a program for `a` as above (its top type), the byte 255, and a program for
-  the body of `b`: leaves, `80 + k` for binder `k` (outermost is 0), tuples (`32 + m`), `Vararg`
-  tuples (`48 + m`) and `AbstractVector{top}` (96). It prints `yes` and the binders' values that
+  the body of `b`: leaves, `80 + k` for binder `k` (outermost is 0), unions (`16 + m`, m from 2 to
+  4), tuples (`32 + m`), `Vararg` tuples (`48 + m`), `Type{top}` (64, #1240) and `AbstractVector{top}`
+  (96). It prints `yes` and the binders' values that
   `gmatch::sub_env` finds, outermost first, each in hex; `refused` where it gives up; `error` for a
   program it can't read. Julia's side gives the static parameters of a method with signature `b`
   called at `a` (`jl_type_intersection_with_env`), `no` where `a <: b` is false, and `open` where Julia
