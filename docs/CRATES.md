@@ -28,6 +28,14 @@ function opts out only with a reason that it states:
 `tools/python/crate_docs.py` checks both marks. A library that doesn't have one yet is listed in its
 `PENDING_MARKS`, with the issue that adds it.
 
+**Limits** (#950): a proved crate also says what its functions may do, in Rattle's module limit,
+`specs/Allows.antt` (listed in `specs/Lib.antt`): a crate-wide row of `no_more` (`facts`, `utf8`: nothing
+beyond their bounds' methods) or `allocations` (every other library: allocation, and no system call
+but memory's, no IO, no thread), an `unrestricted` row for each `#[cfg(test)]` module, and `unrestricted`
+for a host at the system's edge, with its reason (`cli`'s `interpret_deep` starts a thread; the
+`verne` binary's reads and writes). A call into a crate with a larger allowance is a goal, so a crate
+is limited after the crates it calls. `tools/typescript/src/limits.ts` checks the tables in presubmit.
+
 The marks are claims, so a library's ledger has a `CRATE.marks` row (`proved: `marks``, which
 `proof_ledger.py` checks against the root), and the stack's claims rest on them (`stack.never_panics`).
 
