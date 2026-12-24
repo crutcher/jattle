@@ -43,10 +43,15 @@
 >     answers the non-empty ones from their values. rc1 throws on some of those (`S.(Int, [1, 2])`).
 >     **Chosen:** keep the answer, and declare it under ADR 0001 when M9 can reach it.
 >   - **#930 and #944:** a type parameter, and so a printed type, can depend on what the compiler knew, or on
->     dispatch's inner types, with no call to inference in Base. Neither goes through `infer`. **Chosen:**
->     declare both too, at M9.
+>     dispatch's inner types, with no call to inference in Base. **Chosen:** declare both too, at M9.
 >   - The reference stays rc1 (RFC 08, §1), so an answer `infer` gives must be rc1's, unless an ADR 0001 case
 >     declares another.
+> - **Update, 2026-12-24.** Four corrections, marked *update* below. None changes the verdict:
+>   - #930 does reach `infer`: through a direct `promote_op`, and through an empty broadcast. The catch-up said
+>     that neither #930 nor #944 does. Stage 0 refuses both, and a later stage has to decide.
+>   - #944's cause is traced, and it has a tested fix, which should land after JuliaLang/julia#64829.
+>   - #918's two changes have passed Julia's tests, and a build has them.
+>   - #1009, a fourth regression, also changes what an empty broadcast prints.
 
 *Scratch draft, 2026-12-23. Not a decision. Paths without a prefix are under `crates/verne/`. The
 review's line numbers are at `7f00e9a`, and were rechecked at `4b500b9`: the claims table names those
@@ -214,9 +219,29 @@ cases that the 1,552 of the experiment don't cover. 1.12.6 and 1.13.5 agree, rc1
 - The wrong non-empty results have two causes. One is an inferred type that is concrete and has `Type{Int64}` as a
   parameter: `copy` makes the array with it, then converts or throws. The other is older: an inferred union that
   holds `Type{Int64}` fails `copy`'s type assertion (`972-974`), as in the last row.
-- #918's fix is two changes, both being tested. The first (`_bc_eltype`) mends a type passed as an argument, and the
-  second (`promote_typejoin_union`) an array of types. The second gives `Type` where 1.13.5 gave `DataType`, since a
+- #918's fix is two changes. *Update:* both have passed Julia's own tests, on a build of rc1 with all 20 of the fixes
+  in #245, and that build prints the table's last column. The first (`_bc_eltype`) mends a type passed as an argument,
+  and the second (`promote_typejoin_union`) an array of types. The second gives `Type` where 1.13.5 gave `DataType`, since a
   `Type{Int}[]` can also hold a `UnionAll` that is `==` to `Int`.
+
+**Broadcasting over an abstract element type** (*update*, #1009). Another 1.14 regression in the same function, with no
+type among the arguments. rc1 prints the same under `-O1` and `--compile=min`, and so does the nightly:
+
+| Program | 1.13.5 | 1.14.0-rc1 |
+|---|---|---|
+| `Int.(Any[])` | `Int64[]` | `Any[]` |
+| `sum(Int.(Any[]))` | `0` | **throws** a `MethodError` |
+| `f.(Any[])`, where `f` has 3 methods that each return 1 | `Int64[]` | the same |
+| `f.(Any[])` with a fourth such method | `Int64[]` | `Any[]` |
+| `map(f, Any[])` with the four methods | `Any[]` | the same |
+| `Int.(Any[1])`, non-empty | `[1]` | the same |
+
+- 1.13.5 asks for the return type of the function itself, and `return_type` then looks at every method. rc1's
+  `result_eltype` asks for `_bc_eltype`'s (`broadcast.jl:756-761`), which calls the function inside, so the limit of 3
+  methods applies.
+- Only empty results change, so stage 0 refuses them. A later stage has to ask what rc1 asks, `_bc_eltype` as in
+  Proposal 1, and not what the function returns.
+- It has no fix of ours, and #918's changes don't mend it. JuliaLang/julia#63422, open, raises the limit for this query.
 
 **Channels outside Base's inference sites** (*catch-up*; `../reviews/06/probes/sparam.jl`). Two 1.14 regressions
 make a printed type depend on the compiler with no `_return_type` call at all:
@@ -229,11 +254,25 @@ make a printed type depend on the compiler with no `_return_type` call at all:
     is a `Vector{DataType}`.
   - Where the compiler knows the type itself, or nothing, rc1 is right: `S1(Int)`, `x -> S1(x)` called with `Int`,
     `f(Any[Int])`. So are tuples, pairs, `Set((v[1],))`, `fill`, and `map(S1, v)`.
+  - *Update:* it reaches two of `infer`'s sites as well, since inference itself gives the wrong type. On rc1
+    `Base.promote_op(S1, Type{Int})` is `S1{Type{Int64}}`, and `S1.(Type{Int}[])` is an `S1{Type{Int64}}[]`. 1.13.5 has
+    `S1{DataType}` in both.
+    - `typeof(S1(Int))` is `S1{DataType}` in both versions. So rc1's answer isn't the upper bound that `promote_op`'s
+      docstring promises: "return a type `R` such that `f(args...) isa R`".
+    - `-O1`, `--compile=min` and the nightly give rc1's answers, and so does the build with #918's changes. On a
+      patched rc1 with JuliaLang/julia#64829's changes to the C library, `promote_op` gives
+      `S1{T} where T<:Union{DataType, UnionAll}`, which is an upper bound again.
 - **#944, a type parameter bounded by another.** `g(x::S) where {T, S<:T} = (S, T)` gives
   `(DataType, Core.TypeEgal{Int64})` for `g(Int)`, in every mode. 1.13.5 gives `(DataType, DataType)`. A method that
   returns `T[x]` gives a `Vector{Core.TypeEgal{Int64}}`.
+  - *Update:* its cause is traced, by reading `subtype_unionall` in `src/subtype.c`. Dispatch matches `Int` as the key
+    `Core.TypeEgal{Int}`, and comparing it with `S`'s bound gives `T` that key as its lower bound. `S` is widened to
+    `DataType` when it is reported, and `T` isn't told.
+  - *Update:* it has a fix of ours, which has passed Julia's own tests on the same build as #918's, and gives 1.13.5's
+    answers. It should land after JuliaLang/julia#64829: on plain rc1, the compiler then gets some type parameters
+    wrong that it had right.
 
-The nightly has both. JuliaLang/julia#64829, open, fixes most of #930, and #944 has no fix.
+The nightly has both. JuliaLang/julia#64829, open, fixes most of #930, and doesn't fix #944.
 
 **What decides the answer** (Julia source at the tag, and the review's probes):
 - `Compiler/src/Compiler.jl:147`: `global MAX_METHODS::Int = 3`. `Compiler/src/types.jl:305-325`
@@ -369,17 +408,20 @@ reaches uses that host's compiler and tables.
    Anything else returns `none`: recursion, a loop whose carried type changes, closures over reassigned
    variables, Base internals, a union that tmerge would widen. This is a small abstract interpreter
    over Julia's lattice, and each Julia version may change a heuristic it copies.
-   No stage of `infer` answers #930 or #944 (*catch-up*). They aren't element types that Base asks for:
-   nothing calls `infer`, so stage 0 has nothing to refuse, and Verne would print another type than rc1
-   without warning. Verne has no compiler, so it binds a type parameter from the value: `S1{DataType}` for #930,
-   which is 1.13.5's answer, and rc1's own when it doesn't infer the call; `(DataType, DataType)` for #944's `g(Int)`,
-   which is 1.13.5's.
+   No stage of `infer` answers #944, or #930 in a call that no site asks about (*catch-up*, corrected by the
+   *update*). They aren't element types that Base asks for: nothing calls `infer`, so stage 0 has nothing to refuse,
+   and Verne would print another type than rc1 without warning. Verne has no compiler, so it binds a type parameter
+   from the value: `S1{DataType}` for #930, which is 1.13.5's answer, and rc1's own when it doesn't infer the call;
+   `(DataType, DataType)` for #944's `g(Int)`, which is 1.13.5's.
    - **Chosen:** declare both under ADR 0001 at M9, which brings `where`, parametric methods and parametric
      structs, if the reference still has them. Each case lands with the change that first reaches it.
    - #930 qualifies because the same call has two answers. Its affected inputs, which the ADR asks to set
      aside, are those where rc1's default and `--compile=min` runs differ.
+   - *Update:* where a site does ask, #930 is in the answer (Evidence, Channels). Stage 0 refuses both cases. A later
+     stage must give rc1's answer or `none`, unless the ADR 0001 case declares another. Both of rc1's modes are wrong
+     there, so the rule above doesn't find these inputs, and the case has to name them.
    - #944 qualifies because the parameters contradict the method's own `where` clause, and a proof about dispatch
-     needs that clause to hold. Its cause isn't traced yet, and should be before the case is written.
+     needs that clause to hold. Its cause is traced (*update*, Evidence, Channels).
    - Refusing instead would be too wide. Verne can't tell what rc1's compiler knew without a stage 2, so it
      would refuse every type passed to a type parameter, `S1(Int)` included.
 4. **Conformance is one-sided.** A generator of random programs compares each answer with the
@@ -597,7 +639,7 @@ The follow-up answered four of the review's questions, and the verdict records e
   - Its reference rule (*catch-up*, RFC 08 §1): rc1 stays the reference until the reworked `<:` fixes pass a
     review, #917's and #918's pass the full tests, and one patched binary is archived. Under a patched
     reference with #918's fix, the empty broadcasts over a type change, and the non-empty ones need no ADR case.
-    No build has it yet.
+    *Update:* #917's and #918's have passed the full tests, and a build of rc1 has them. It isn't the reference.
 - **The index** (`../README.md:81,109`) listed stage 1 under "Before M11/M12" as if it were settled.
   The follow-up corrected both lines: stage 1 is the maintainer's call, and stage 0 refuses
   dynamically.
@@ -812,4 +854,5 @@ Checked against `7f00e9a` (then `main`) and Julia 1.14.0-rc1. "Corpus" means
 | *Follow-up:* "each Julia version may change a heuristic it copies" | holds, but small so far | `versions/comparison.txt`: no default-mode answer moved between 1.12.6 and the 2026-12-23 nightly |
 | *Catch-up:* "A Julia version changes little" (the follow-up's verdict) | holds for the 1,552 cases only | They hold 172 broadcasts, none with a type as an argument, and no struct. `probes/broadcast_types.jl`: 11 of 27 programs that pass or hold types changed between 1.13.5 and rc1 (#918, and `map(identity, Type{Int}[])`) |
 | *Catch-up:* `convert`'s error text shows `Core.TypeEgal` on the patches build | no longer | #916's fix is in 1.14.0-rc1.11 and later: `typeegal_repro.jl` exits 0 there, and 1 on rc1 |
+| *Update:* "Neither goes through `infer`" (the catch-up, of #930 and #944) | wrong for #930 | On rc1 `Base.promote_op(S1, Type{Int})` is `S1{Type{Int64}}` and `S1.(Type{Int}[])` an `S1{Type{Int64}}[]`, with `struct S1{T}; t::T; end`. 1.13.5 has `S1{DataType}` in both |
 | *Catch-up:* Verne's lines at `1bde1a2` | moved, same text | `base/specs/Lib.antt`: `unsupported` at 119, its type name at 173. `eval/specs/Process.antt`: `Defs` at 66. `Builtins.antt` and `docs/SPEC.md` as at `4b500b9`; `map`, `collect` and `^` still aren't in the table |
