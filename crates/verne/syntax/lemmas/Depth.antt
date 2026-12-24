@@ -1,0 +1,96 @@
+-- The parse is monotone in its depth (RFC 12, #1253): a parse that never reaches its nesting limit is
+-- the same at every larger limit. So a larger profile (`limits`) only turns "nested too deeply" into a
+-- parse; it never changes a parse that fitted.
+--
+-- How, without looking inside `dispatch`'s hundred cases: `run_with b` is `run` with what happens at
+-- depth zero as a parameter, `b` (`run` is `run_with` at `too_deep`: `run-is-with`). One more level
+-- of depth is one level less with "run one level deep" at the bottom (`deeper`), by induction on the
+-- depth and the loop's steps, with `dispatch`'s two function arguments equal by `fun_ext`. A run
+-- that is `settled` (the same whatever its bottom does, so it never reached it) is then the same one
+-- level deeper (`settled-deeper`), and so at any depth above (`settled-up`, `parse_all-monotone`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from native.List use length
+from std.List use List
+from Rattle.lexer.types use token-Token as Token
+from std.Path use ap, refl, sym, fun_ext, ◌≡◌, ◌∙◌
+from Rattle.syntax.specs.Parse use Go, Which, ToplevelFrom, dispatch, too_deep, run, parse_all, normal
+from Rattle.syntax.specs.Stream use Stream, start, position, bump_rest
+from Rattle.syntax.types use stream-Ctx as Ctx
+
+-- What a run does at depth zero, from its loop's steps left, the function, the context and the stream.
+abbrev pub Bottom : Type 0
+Bottom = ℕ → Which → Ctx → Stream → Stream
+
+-- `run`, with `b` at depth zero.
+abbrev pub run_with : Bottom → ℕ → ℕ → ℕ → Which → Ctx → Stream → Stream
+run_with b steps zero l w ctx s = b l w ctx s
+run_with b steps (suc d) zero w ctx s = s
+run_with b steps (suc d) (suc l) w ctx s = dispatch (run_with b steps d steps) (run_with b steps (suc d) l) w ctx s
+
+-- `run`'s own bottom: the diagnostic, and nothing more read.
+abbrev pub stop_bottom : Bottom
+stop_bottom l w ctx s = too_deep s
+
+pub run-is-with : (steps d l : ℕ) (w : Which) (ctx : Ctx) (s : Stream) → run steps d l w ctx s ≡ run_with stop_bottom steps d l w ctx s
+run-is-with steps zero l w ctx s = refl
+run-is-with steps (suc d) zero w ctx s = refl
+run-is-with steps (suc d) (suc l) w ctx s =
+  let go : run steps d steps ≡ run_with stop_bottom steps d steps =
+    fun_ext (λ w1. fun_ext (λ c1. fun_ext (λ t1. run-is-with steps d steps w1 c1 t1))) in
+  let again : run steps (suc d) l ≡ run_with stop_bottom steps (suc d) l =
+    fun_ext (λ w1. fun_ext (λ c1. fun_ext (λ t1. run-is-with steps (suc d) l w1 c1 t1))) in
+  λ i. dispatch (go i) (again i) w ctx s
+
+-- The bottom one level deeper down: a run of one level over `b`.
+abbrev pub lift : ℕ → Bottom → Bottom
+lift steps b l w ctx s = run_with b steps (suc zero) l w ctx s
+
+-- One more level over `b` is one level less over `lift steps b`.
+pub deeper : (b : Bottom) (steps d l : ℕ) (w : Which) (ctx : Ctx) (s : Stream)
+  → run_with b steps (suc d) l w ctx s ≡ run_with (lift steps b) steps d l w ctx s
+deeper b steps zero l w ctx s = refl
+deeper b steps (suc d) zero w ctx s = refl
+deeper b steps (suc d) (suc l) w ctx s =
+  let go : run_with b steps (suc d) steps ≡ run_with (lift steps b) steps d steps =
+    fun_ext (λ w1. fun_ext (λ c1. fun_ext (λ t1. deeper b steps d steps w1 c1 t1))) in
+  let again : run_with b steps (suc (suc d)) l ≡ run_with (lift steps b) steps (suc d) l =
+    fun_ext (λ w1. fun_ext (λ c1. fun_ext (λ t1. deeper b steps (suc d) l w1 c1 t1))) in
+  λ i. dispatch (go i) (again i) w ctx s
+
+-- A run that never reaches its depth limit: whatever happens at the bottom, it is `run`'s.
+abbrev pub settled : ℕ → ℕ → ℕ → Which → Ctx → Stream → Type 0
+settled steps d l w ctx s = (b : Bottom) → run_with b steps d l w ctx s ≡ run steps d l w ctx s
+
+-- A settled run is the same one level deeper.
+pub settled-deeper : (steps d l : ℕ) (w : Which) (ctx : Ctx) (s : Stream) → settled steps d l w ctx s
+  → run steps (suc d) l w ctx s ≡ run steps d l w ctx s
+settled-deeper steps d l w ctx s ok =
+  run-is-with steps (suc d) l w ctx s ∙ deeper stop_bottom steps d l w ctx s ∙ ok (lift steps stop_bottom)
+
+-- And is settled one level deeper.
+pub settled-suc : (steps d l : ℕ) (w : Which) (ctx : Ctx) (s : Stream) → settled steps d l w ctx s
+  → settled steps (suc d) l w ctx s
+settled-suc steps d l w ctx s ok b =
+  deeper b steps d l w ctx s ∙ ok (lift steps b) ∙ sym (settled-deeper steps d l w ctx s ok)
+
+-- So at any depth above: `k` levels more give the same stream, and the run is still settled.
+pub settled-up : (steps d l : ℕ) (w : Which) (ctx : Ctx) (s : Stream) → settled steps d l w ctx s
+  → (k : ℕ) → (run steps (d + k) l w ctx s ≡ run steps d l w ctx s) × settled steps (d + k) l w ctx s
+settled-up steps d l w ctx s ok zero =
+  let e : d + zero ≡ d = omega in
+  (ap (λ n. run steps n l w ctx s) e, λ b. ap (λ n. run_with b steps n l w ctx s) e ∙ ok b ∙ sym (ap (λ n. run steps n l w ctx s) e))
+settled-up steps d l w ctx s ok (suc k) =
+  let prev = settled-up steps d l w ctx s ok k in
+  let e : d + suc k ≡ suc (d + k) = omega in
+  let same : run steps (d + suc k) l w ctx s ≡ run steps d l w ctx s =
+    ap (λ n. run steps n l w ctx s) e ∙ settled-deeper steps (d + k) l w ctx s prev.1 ∙ prev.0 in
+  let up : settled steps (suc (d + k)) l w ctx s = settled-suc steps (d + k) l w ctx s prev.1 in
+  (same, λ b. ap (λ n. run_with b steps n l w ctx s) e ∙ up b ∙ sym (ap (λ n. run steps n l w ctx s) e))
+
+-- A whole source's parse: if its run is settled at depth `d`, the parse at `d + k` is the parse at `d`.
+pub parse_all-monotone : (d k : ℕ) (src : List ℕ) (tokens : List Token)
+  → settled (suc (length tokens)) d (suc (length tokens)) (ToplevelFrom (position (start src tokens))) normal (start src tokens)
+  → parse_all (d + k) src tokens ≡ parse_all d src tokens
+parse_all-monotone d k src tokens ok =
+  ap (bump_rest (length tokens))
+    (settled-up (suc (length tokens)) d (suc (length tokens)) (ToplevelFrom (position (start src tokens))) normal (start src tokens) ok k).0
