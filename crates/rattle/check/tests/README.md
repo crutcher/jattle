@@ -16,6 +16,8 @@ build cycle ([PITFALLS](../../../../docs/PITFALLS.md)).
   value, though that changes what each later choice means.
 - **Combinators:** a `vec_of` list shrinks to its one least failing item; `edgy` finds its top edge
   and its least power of two; `pick`, `one_of` and a pair shrink to their least failing value.
+- **Continuing:** `Choices::continuing` gives the choices given, then what its seed draws.
+- **Features:** each pair of label and value is a feature of its own, and reporting one draws nothing.
 - **Passing:** a property that holds is never falsified.
 - **Reporting:** `check` records a failure, and `check_kept` replays kept cases and records just the
   one that fails.

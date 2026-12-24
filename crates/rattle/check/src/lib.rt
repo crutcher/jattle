@@ -35,25 +35,34 @@ use testkit::{Rng, Text};
 /// draws `more` before each element.
 pub(crate) const LIMIT: usize = 8192;
 
-/// The stream of choices of one test case: drawn at random, or replayed from a stream given.
+/// The stream of choices of one test case: drawn at random, or replayed from a stream given. It also
+/// collects the features that the case reaches (`feature`).
 #[derive(Drop)]
 pub struct Choices {
+    /// What the first draws give.
     given: Vec<u64>,
     made: Vec<u64>,
-    replay: bool,
+    /// Whether the draws past `given` are random, and not 0.
+    fresh: bool,
     rng: Rng,
+    features: Vec<u64>,
 }
 
 impl Choices {
     /// Choices drawn at random from `seed`.
     pub fn random(seed: u64) -> Choices {
-        Choices { given: Vec::new(), made: Vec::new(), replay: false, rng: Rng::new(seed) }
+        Choices::continuing(Vec::new(), seed)
     }
 
     /// Choices replayed from `given`. A draw takes the next one, made no larger than its bound, and
     /// past the end it gives 0.
     pub fn replaying(given: Vec<u64>) -> Choices {
-        Choices { given, made: Vec::new(), replay: true, rng: Rng::new(0) }
+        Choices { given, made: Vec::new(), fresh: false, rng: Rng::new(0), features: Vec::new() }
+    }
+
+    /// Choices replayed from `given`, and past its end drawn at random from `seed`.
+    pub fn continuing(given: Vec<u64>, seed: u64) -> Choices {
+        Choices { given, made: Vec::new(), fresh: true, rng: Rng::new(seed), features: Vec::new() }
     }
 
     /// A number from 0 to `max`.
@@ -63,17 +72,13 @@ impl Choices {
         let i = self.made.len();
         let mut value: u64 = 0;
         if i < LIMIT {
-            if self.replay {
-                if i < self.given.len() {
-                    value = self.given[i];
-                    if value > max {
-                        value = max;
-                    }
+            if i < self.given.len() {
+                value = self.given[i];
+                if value > max {
+                    value = max;
                 }
-            } else if max == u64::MAX {
-                value = self.rng.next();
-            } else {
-                value = self.rng.below(max + 1);
+            } else if self.fresh {
+                value = if max == u64::MAX { self.rng.next() } else { self.rng.below(max + 1) };
             }
         }
         self.made.push(value);
@@ -83,6 +88,27 @@ impl Choices {
     /// The choices made so far.
     pub fn made(&self) -> Vec<u64> {
         self.made.clone()
+    }
+
+    /// Says that the case reached `value` of the kind `label`, such as a token's kind or a tree's
+    /// depth. `check` ignores it. A fuzzer (`crates/rattle/fuzz`) keeps a case that reaches a pair of
+    /// label and value that no case has before, and makes new cases from it. So report values that come
+    /// in tens or hundreds, not a number that is new each time. Past 8,192 a case, the rest are dropped.
+    pub fn feature(&mut self, label: &[u8], value: u64) {
+        if self.features.len() < LIMIT {
+            // FNV-1a over the label, then over the value as one item.
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for &byte in label {
+                hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
+            }
+            hash = (hash ^ (hash >> 32) ^ value).wrapping_mul(0x9e3779b97f4a7c15);
+            self.features.push(hash ^ (hash >> 32));
+        }
+    }
+
+    /// The features reported so far, each as one number: a hash of its label and value.
+    pub fn features(&self) -> &[u64] {
+        &self.features
     }
 }
 

@@ -13,6 +13,8 @@ use `check`, which `fuzz` is built on ([PITFALLS](../../../../docs/PITFALLS.md))
 - **Shrinking:** the find that is saved is the least failing case, and its file gives the regression.
 - **The corpus:** a find is saved, the next run replays it first, and it passes once the property holds;
   a file that isn't a stream is reported; so is a case that the last run stopped in.
+- **Guidance:** a combination of one in 10^9 is found in 200,000 cases with features, and not without, and
+  a kept stream isn't kept again.
 - **The real host:** `keeps_a_corpus_on_disk` runs it on the test's temporary directory: finds, `running`
   files that killed runs would have left, a damaged find, and a corpus that can't be made.
 - **Stream files:** what `write` gives, `read` reads back (`stream_laws`), and edge cases by hand.

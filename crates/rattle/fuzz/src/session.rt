@@ -8,9 +8,11 @@
 //! so that a run that is killed, or that runs out of stack, leaves the case behind.
 
 use crate::options::{Budget, Options};
+use crate::mutate::mutate;
 use crate::stream;
 use check::{case_seed, push_stream, shrink, Choices, Property};
-use testkit::Text;
+use std::collections::HashSet;
+use testkit::{Rng, Text};
 
 /// What the host does for a session.
 #[derive(Drop)]
@@ -37,8 +39,9 @@ const NEW: &[u8] = b"new";
 pub enum Case {
     /// The corpus file of this name, and its stream.
     Kept(Vec<u8>, Vec<u64>),
-    /// The generated case of this number, from 0.
-    Generated(u64),
+    /// The generated case of this number, from 0: these choices, and past their end random ones from the
+    /// case's seed. There are none for a fresh case, and some for one made from a kept stream.
+    Generated(u64, Vec<u64>),
 }
 
 impl Case {
@@ -50,12 +53,20 @@ impl Case {
                 out.push(b"corpus file ");
                 out.push(file);
             }
-            Case::Generated(number) => {
-                out.push(b"--seed ");
-                out.push_decimal(seed);
-                out.push(b" --from ");
-                out.push_decimal(*number);
-                out.push(b" --cases 1");
+            Case::Generated(number, choices) => {
+                if choices.len() == 0 {
+                    out.push(b"--seed ");
+                    out.push_decimal(seed);
+                    out.push(b" --from ");
+                    out.push_decimal(*number);
+                    out.push(b" --cases 1");
+                } else {
+                    out.push(b"Choices::continuing(");
+                    push_stream(&mut out, choices);
+                    out.push(b".to_vec(), ");
+                    out.push_decimal(case_seed(seed, *number));
+                    out.push(b")");
+                }
             }
         }
         out.push_byte(b'\n');
@@ -86,6 +97,12 @@ pub struct Session {
     /// How many of the corpus's streams have run, and how many generated cases.
     replayed: u64,
     ran: u64,
+    /// The features that some case has reached.
+    seen: HashSet<u64>,
+    /// The streams that new cases are made from: the corpus's that passed, and those that reached a new
+    /// feature, `added` of them in this run.
+    pool: Vec<Vec<u64>>,
+    added: u64,
     /// Whether the property has failed, which ends the run.
     failed: bool,
     /// The failing case that is still to be shrunk.
@@ -140,6 +157,9 @@ impl Session {
             waiting: Vec::new(),
             replayed: 0,
             ran: 0,
+            seen: HashSet::new(),
+            pool: Vec::new(),
+            added: 0,
             failed: false,
             failing: None,
             has_corpus: false,
@@ -194,7 +214,40 @@ impl Session {
         if self.failed || self.budget.is_spent(self.ran, millis) {
             return None;
         }
-        Some(Case::Generated(self.from.wrapping_add(self.ran)))
+        let number = self.from.wrapping_add(self.ran);
+        // Half the cases are made from the pool, if there is one. The seed differs from the case's
+        // own, which its random choices come from.
+        let mut rng = Rng::new(!case_seed(self.seed, number));
+        if self.pool.len() == 0 || rng.below(2) == 0 {
+            return Some(Case::Generated(number, Vec::new()));
+        }
+        // The later of two, since what was kept last got furthest.
+        let first = rng.below(self.pool.len() as u64) as usize;
+        let second = rng.below(self.pool.len() as u64) as usize;
+        let one = if first < second { second } else { first };
+        let other = rng.below(self.pool.len() as u64) as usize;
+        Some(Case::Generated(number, mutate(&self.pool[one], &self.pool[other], &mut rng)))
+    }
+
+    /// Takes in a case that passed: whether it reached a feature that none had.
+    fn reaches(&mut self, c: &Choices) -> bool {
+        let mut is_new = false;
+        for &feature in c.features() {
+            if self.seen.insert(feature) {
+                is_new = true;
+            }
+        }
+        is_new
+    }
+
+    /// Keeps the stream of a generated case that passed, if it reached a new feature.
+    fn keep(&mut self, effects: &mut Vec<Effect>, c: &Choices) {
+        if self.reaches(c) {
+            let made = c.made();
+            self.added = self.added.saturating_add(1);
+            effects.push(Effect::Save(stream::name(NEW, &made), stream::write(&made, b"")));
+            self.pool.push(made);
+        }
     }
 
     /// Runs `case` on `p`, and gives what there is to do about its outcome. A failure ends the run
@@ -211,6 +264,8 @@ impl Session {
                 self.replayed = self.replayed.saturating_add(1);
                 let mut c = Choices::replaying(choices);
                 if p.holds(&mut c, &mut why) {
+                    self.reaches(&c);
+                    self.pool.push(c.made());
                     return effects;
                 }
                 title.push(b"corpus file ");
@@ -218,17 +273,19 @@ impl Session {
                 title.push(b")");
                 self.fail(&mut effects, &title, c.made(), !is_kind(&file, FIND));
             }
-            Case::Generated(number) => {
+            Case::Generated(number, choices) => {
                 self.ran = self.ran.saturating_add(1);
-                let mut c = Choices::random(case_seed(self.seed, number));
+                let is_fresh = choices.len() == 0;
+                let mut c = Choices::continuing(choices, case_seed(self.seed, number));
                 if p.holds(&mut c, &mut why) {
+                    self.keep(&mut effects, &c);
                     return effects;
                 }
                 title.push(b"seed ");
                 title.push_decimal(self.seed);
                 title.push(b", case ");
                 title.push_decimal(number);
-                title.push(b")");
+                title.push(if is_fresh { b")" } else { b", made from a kept stream)" });
                 self.fail(&mut effects, &title, c.made(), true);
             }
         }
@@ -312,6 +369,11 @@ impl Session {
             message.push(b" and ");
             message.push_decimal(self.replayed);
             message.push(b" of the corpus");
+        }
+        if self.added > 0 {
+            message.push(b", ");
+            message.push_decimal(self.added);
+            message.push(b" that reached something new");
         }
         message.push(b", in ");
         message.push_decimal(millis);
