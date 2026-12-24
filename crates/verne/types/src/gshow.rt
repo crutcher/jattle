@@ -7,10 +7,10 @@
 //! prints in place as `<:U` or `>:L`. Layer 5: a last parameter with the wrapper's own bounds is dropped
 //! (`AbstractArray{Int64}`). The class plan is on #1227.
 
-use crate::gstore::{avoids, GArg, GNode};
+use crate::gstore::{GArg, GNode, avoids, copy_arg};
 use crate::instances::same_syms;
-use crate::show::{show_type, tail_len};
-use crate::builtins::{TYPENAME_PARAM_COUNTS, TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS};
+use crate::show::{alias_name, show_type, tail_len};
+use crate::builtins::{ALIAS_POSITIONS, ALIAS_VALUES, ALIAS_WRAPPERS, TYPENAME_PARAM_COUNTS, TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS};
 use crate::{typename_name, Decl, Node};
 use base::print::{print_int, push_decimal, push_escape_raw};
 
@@ -282,21 +282,6 @@ fn garg_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u3
             out.extend_from_slice(b":");
             out.extend_from_slice(n);
         }
-    }
-}
-
-/// Arguments, each shown, with `, ` between (`sh.args_from … 0`).
-fn args_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[GArg], out: &mut Vec<u8>)
-    requires { length g.now < 2 ^ 32 }
-    ensures { out.new ≡ out.old ++ sh.args_from (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) xs.now 0 }
-{
-    let mut i: usize = 0;
-    while i < xs.len() {
-        if i > 0 {
-            out.extend_from_slice(b", ");
-        }
-        garg_g(f, store, ds, g, tv, env, &xs[i], out);
-        i += 1;
     }
 }
 
@@ -605,11 +590,11 @@ fn egal_ok(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], xs: &[GArg],
     (i == n - 1) & egal_var(store, g, &ws[q], o) & can_elide(g, ws, xs, i, e, q)
 }
 
-/// The parameters and binders a datatype body `m` with parameters `xs` keeps (`sh.elide`), from the last
-/// parameter back, as `show_typeparams` takes them.
-fn elide(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], m: &GNode, xs: &[GArg]) -> (usize, usize)
+/// The parameters and binders a datatype with parameters `xs` keeps (`sh.elide`), from the last parameter
+/// back, as `show_typeparams` takes them: its own parameters' bounds are an alias's (`a`) or `m`'s type name's.
+fn elide(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], m: &GNode, a: bool, xs: &[GArg]) -> (usize, usize)
     requires { length g.now < 2 ^ 32 }
-    ensures { result ≡ sh.elide store.now g.now ws.now m.now xs.now }
+    ensures { result ≡ sh.elide store.now g.now ws.now (sh.part_orig m.now a) xs.now }
     ensures within { (result.0 ≤ length xs.now) × (result.1 ≤ length ws.now) }
 {
     let mut n = xs.len();
@@ -619,7 +604,8 @@ fn elide(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], m: &GNode, xs:
         i -= 1;
         match arg_pos(g, ws.len(), &xs[i]) {
             Some(q) => {
-                if egal_ok(store, g, ws, xs, dt_orig(m, i), i, n, e, q) {
+                let o = if a { Some((0, 1)) } else { dt_orig(m, i) };
+                if egal_ok(store, g, ws, xs, o, i, n, e, q) {
                     if n > 0 {
                         n -= 1;
                     }
@@ -690,6 +676,72 @@ fn short_args(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
     }
 }
 
+
+/// Whether parameter `pos` is the `Int` `v` (`sh.gfixed_at`).
+fn gfixed_at(xs: &[GArg], pos: usize, v: u32) -> bool
+    ensures { result ≡ sh.gfixed_at xs.now pos v }
+{
+    if pos < xs.len() {
+        match &xs[pos] {
+            GArg::GInt(u) => *u == v as u64,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// The first alias of type name `w` that fixes one of `xs` as it is (`sh.galias_of`).
+fn galias_of(w: u32, xs: &[GArg]) -> Option<usize>
+    ensures { result ≡ sh.galias_of w xs.now }
+{
+    let mut i: usize = 0;
+    while i < ALIAS_WRAPPERS.len() {
+        if ALIAS_WRAPPERS[i] == w {
+            let pos = if i < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[i] } else { 0 };
+            let v = if i < ALIAS_VALUES.len() { ALIAS_VALUES[i] } else { 0 };
+            if gfixed_at(xs, pos as usize, v) {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The parameters without parameter `p` (`sh.args_without`).
+fn args_without(xs: &[GArg], p: usize) -> Vec<GArg>
+    ensures { result ≡ sh.args_without p xs.now }
+{
+    let mut out: Vec<GArg> = Vec::new();
+    let mut i: usize = 0;
+    for x in xs {
+        if i != p {
+            out.push(copy_arg(x));
+        }
+        if i < usize::MAX {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A datatype `m` printed as `name` with parameters `xs` (by an alias when `a`) under binders `ws`
+/// (`sh.dt_shown`): the parameters kept, in braces unless none is, then the binders kept.
+fn dt_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], ws: &[(Vec<u8>, u32, u32)], full: &[(Vec<u8>, u32, u32)], m: &GNode, name: &[u8], xs: &[GArg], a: bool, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
+    requires { full.now ≡ env.now ++ ws.now }
+    ensures { out.new ≡ out.old ++ sh.dt_shown (λ e k. sh.show_g f store.now ds.now g.now tv.now e k) store.now g.now env.now ws.now m.now (name.now, xs.now, a) }
+{
+    let ne = elide(store, g, ws, m, a, xs);
+    out.extend_from_slice(name);
+    if ne.0 > 0 {
+        out.extend_from_slice(b"{");
+        short_args(f, store, ds, g, tv, env, ws, full, ne.1, xs.split_at(ne.0).0, out);
+        out.extend_from_slice(b"}");
+    }
+    wheres(f, store, ds, g, tv, env, ws.split_at(ne.1).0, out);
+}
 /// A run's body at `b`, under its binders `ws`, then its `where` clause (`sh.run_at`): a datatype's
 /// parameters may print in place.
 fn run_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], ws: &[(Vec<u8>, u32, u32)], b: u32, out: &mut Vec<u8>)
@@ -706,27 +758,21 @@ fn run_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32
         return;
     }
     match &g[i] {
-        GNode::App(w, xs) => {
-            let ne = elide(store, g, ws, &g[i], xs);
-            let name = typename_name(*w as usize);
-            out.extend_from_slice(&name);
-            if ne.0 > 0 {
-                out.extend_from_slice(b"{");
-                short_args(f, store, ds, g, tv, env, ws, &full, ne.1, xs.split_at(ne.0).0, out);
-                out.extend_from_slice(b"}");
+        GNode::App(w, xs) => match galias_of(*w, xs) {
+            Some(a) => {
+                let pos = if a < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[a] as usize } else { 0 };
+                let ys = args_without(xs, pos);
+                let name = alias_name(a);
+                dt_g(f, store, ds, g, tv, env, ws, &full, &g[i], &name, &ys, true, out);
             }
-            wheres(f, store, ds, g, tv, env, ws.split_at(ne.1).0, out);
-        }
+            None => {
+                let name = typename_name(*w as usize);
+                dt_g(f, store, ds, g, tv, env, ws, &full, &g[i], &name, xs, false, out);
+            }
+        },
         GNode::GTypeOf(a) => {
             let xs: Vec<GArg> = vec![GArg::GTy(*a)];
-            let ne = elide(store, g, ws, &g[i], &xs);
-            out.extend_from_slice(b"Type");
-            if ne.0 > 0 {
-                out.extend_from_slice(b"{");
-                short_args(f, store, ds, g, tv, env, ws, &full, ne.1, xs.split_at(ne.0).0, out);
-                out.extend_from_slice(b"}");
-            }
-            wheres(f, store, ds, g, tv, env, ws.split_at(ne.1).0, out);
+            dt_g(f, store, ds, g, tv, env, ws, &full, &g[i], b"Type", &xs, false, out);
         }
         _ => {
             show_g(f, store, ds, g, tv, &full, b, out);
@@ -750,14 +796,9 @@ pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
     let e = f - 1;
     match &g[i] {
         GNode::Closed(a) => show_type(store, ds, *a, out),
-        GNode::App(w, xs) => {
-            let name = typename_name(*w as usize);
-            out.extend_from_slice(&name);
-            if xs.len() > 0 {
-                out.extend_from_slice(b"{");
-                args_join(e, store, ds, g, tv, env, xs, out);
-                out.extend_from_slice(b"}");
-            }
+        GNode::App(_, _) => {
+            let none: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+            run_g(e, store, ds, g, tv, env, &none, h, out);
         }
         GNode::BVar(k) => bvar_shown(env, *k, out),
         GNode::Free(v) => {
@@ -779,10 +820,9 @@ pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
         }
         GNode::GTuple(xs) => tuple_g(e, store, ds, g, tv, env, xs, out),
         GNode::GVararg(xs, t) => vararg_g(e, store, ds, g, tv, env, xs, *t, out),
-        GNode::GTypeOf(a) => {
-            out.extend_from_slice(b"Type{");
-            show_g(e, store, ds, g, tv, env, *a, out);
-            out.extend_from_slice(b"}");
+        GNode::GTypeOf(_) => {
+            let none: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+            run_g(e, store, ds, g, tv, env, &none, h, out);
         }
     }
 }
