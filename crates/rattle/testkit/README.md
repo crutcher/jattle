@@ -56,8 +56,8 @@ numbers don't. Nor for checking values: `expect`'s matchers say what was expecte
   draws.
 - **Plants refused:** `check` dropping the `Err`, `fail` losing its newline (tests fail); `expect`
   inverted (its contract); a body that prints (the build).
-- **Not proved:** that `check` records the body's `Err` (its contract can't name the closure's
-  result); the tests cover it.
+- **Proved since:** that a runner records the body's `Err` (`Log::ended`'s contract, which every runner
+  ends with).
 
 ## Pitfalls
 

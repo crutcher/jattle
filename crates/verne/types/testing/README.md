@@ -13,7 +13,7 @@ helpers in `types/src/testing.rt`.
 ## What it offers
 
 ```rust
-check_types(Env::new(), |log, _rng, s, ds| -> Result<(), Failure> total_if { ⊤ } {
+check_types(Env::new(), |log: &mut Log, _rng: &mut Rng, s: &mut Vec<Node>, ds: &[Decl]| -> Result<(), Failure> total_if { ⊤ } {
     let any = put(s, Node::Any)?;
     let u = union(s, ds, &[any, put(s, Node::Bottom)?])?;
     expect_that_pure!(log, u, eq(any));

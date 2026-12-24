@@ -1,6 +1,6 @@
 // Tests of tools/typescript/src/ladder.ts (#1021).
 import { expect, test } from "bun:test";
-import { callArgs, countRungs, crateOf, fixImports, order, parseBuild, proved, unproved, type Crate } from "./ladder.ts";
+import { callArgs, countRungs, crateOf, emptyStrict, fixImports, order, parseBuild, proved, unproved, type Crate } from "./ladder.ts";
 
 test("parseBuild reads a crate's name and its deps, without its own package or test deps", () => {
   const c = parseBuild("crates/verne/dispatch", `rattle_library(
@@ -69,3 +69,11 @@ test("fixImports keeps the matchers and names exactly the checks used", () => {
 fn t() { Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> { expect_that_pure!(log, x, eq(1)); Ok(()) }) }`;
   expect(fixImports(t).split("\n")[0]).toBe("use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};");
 });
+
+test("emptyStrict finds a strict body with no check, and not one with a check", () => {
+  const empty = "Env::new().check(|l: &mut Log, r: &mut Rng| -> Result<(), Failure>\n    total_if { ⊤ }\n    {\n    let x = 1;\n    Ok(())\n})";
+  const full = "Env::new().check(|l: &mut Log, r: &mut Rng| -> Result<(), Failure>\n    total_if { ⊤ }\n    {\n    expect_that_pure!(l, 1, eq(1));\n    Ok(())\n})";
+  expect(emptyStrict(empty)).toBe(1);
+  expect(emptyStrict(full)).toBe(0);
+});
+

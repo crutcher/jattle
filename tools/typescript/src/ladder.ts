@@ -116,6 +116,25 @@ export function countRungs(text: string): number[] {
   return RUNGS.map(([, re]) => [...text.matchAll(re)].length);
 }
 
+/** The strict runner bodies in `text` that hold no check (only setup and `Ok(())`). */
+export function emptyStrict(text: string): number {
+  let n = 0;
+  const head = /\.check\(\|[^|]*\|\s*-> Result<\(\), Failure>\s*\n\s*total_if \{ ⊤ \}\s*\n\s*\{/g;
+  for (const m of text.matchAll(head)) {
+    let depth = 1;
+    let i = (m.index ?? 0) + m[0].length;
+    const start = i;
+    for (; i < text.length && depth > 0; i++) {
+      if (text[i] === "{") depth++;
+      else if (text[i] === "}") depth--;
+    }
+    const body = text.slice(start, i);
+    // a check, or the log handed to a helper that checks (judged(log, …), runs_as(log, …))
+    if (!/(expect|verify)_\w+_pure!|prove_\w+!|\.expect\(|check_\w*pure\(|\blog\b|\binner\b/.test(body)) n++;
+  }
+  return n;
+}
+
 // ---- Calls, with balanced arguments
 
 /** The top-level argument texts of the call whose `(` is at `open`, and the index after its `)`. */
@@ -297,6 +316,10 @@ export function main(argv: string[]): number {
       console.log([o.crate.pkg.padEnd(34), ...t.map((n) => String(n).padStart(8))].join(" "));
     }
     console.log(["total".padEnd(34), ...sum.map((n) => String(n).padStart(8))].join(" "));
+    // A strict body that holds no check counts as one but proves nothing: a split left behind.
+    let empty = 0;
+    for (const f of git(["ls-files", "*.rt"]).split("\n").filter(Boolean)) empty += emptyStrict(readFileSync(f, "utf8"));
+    if (empty > 0) console.log(`warning: ${empty} strict bod${empty === 1 ? "y holds" : "ies hold"} no check`);
     return 0;
   }
   if (cmd === "prove-up" && rest.length > 0) return proveUp(rest);
