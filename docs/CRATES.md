@@ -36,7 +36,8 @@ The marks are claims, so a library's ledger has a `CRATE.marks` row (`proved: `m
 Every crate has tests (#1189): libraries, binaries and drivers alike. A crate's tests are its own
 `#[test]`s, run by a `rattle_test` target, or a package dedicated to them: `NAME/tests` (when the tests
 need a library that is built on the crate), `NAME/laws` (property tests), or a home that
-`crate_tests.ts` names (`syntax_matchers` for `syntax`). A test package is tests itself. Difftests and
+`crate_tests.ts` names (`syntax_matchers` for `syntax`). A test package is tests itself. A crate with
+no code (`facts`: lemmas only) is checked by its proofs, and by the proofs that use them. Difftests and
 conformance runs check a crate further, but are not its tests: a driver's tests cover its pure parts,
 such as reading a line into an operation and writing an answer.
 
