@@ -17,7 +17,9 @@ use crate::define;
 use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Process};
 use dispatch::{dispatch, Dispatched};
 use types::type_of::{lookup_tuple, type_value};
-use types::{intern, well_formed, Decl, Node};
+use types::builtins::{COUNT, FUNCTION, NUMBER};
+use types::flags::decl_abstract;
+use types::{intern, nominal_le, well_formed, Decl, Node};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
 ghost { use Rattle.eval.specs.Eval as e };
@@ -455,6 +457,24 @@ fn user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, dept
     apply(dl, &fv, &vs, m, depth, bodies, fuel)
 }
 
+/// Whether Julia may have constructors that Verne lacks for the type at `h` (`spec.lacks_ctors`, #1052);
+/// `bare`, whether no candidate was found.
+fn lacks_ctors(store: &[Node], ds: &[Decl], h: u32, bare: bool) -> bool
+    ensures { result ≡ spec.lacks_ctors store.now ds.now h bare }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return true;
+    }
+    match &store[i] {
+        Node::Any => false,
+        Node::Nominal(d) => {
+            (((*d as usize) < COUNT) & (*d != FUNCTION)) | nominal_le(ds, *d, NUMBER) | (bare & !decl_abstract(ds, *d))
+        }
+        _ => true,
+    }
+}
+
 /// The type a call is dispatched on, `Tuple{typeof(f), typeof(x)…}`, interned (`spec.call_type`).
 fn call_type(store: &mut Vec<Node>, fv: &Value, vs: &[Value]) -> Option<usize>
     ensures { (store.new, result) ≡ spec.call_type store.old fv.now vs.now }
@@ -511,6 +531,9 @@ fn apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, depth: u32, bodies:
                 None => &none,
             };
             let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
+            if is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0) {
+                return Valued::Fail(Exception::Unsupported);
+            }
             Valued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
         }
         Dispatched::Ambiguous(app) => {

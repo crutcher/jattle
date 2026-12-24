@@ -355,5 +355,25 @@ class TimeLimitTest(unittest.TestCase):
                 del difftest.CRATES["fake"]
 
 
+class RefusalTest(unittest.TestCase):
+    def verdicts(self, op, got, want):
+        """`compare`'s verdict on one case, the driver and Julia faked."""
+        saved = difftest.run_driver, difftest.run_julia
+        difftest.run_driver, difftest.run_julia = (lambda crate, lines: [got]), (lambda crate, lines: [want])
+        try:
+            return difftest.compare("lower", [(op, (1,))])[0]
+        finally:
+            difftest.run_driver, difftest.run_julia = saved
+
+    def test_a_type_program_may_be_refused_after_the_same_output(self):
+        self.assertIsNone(self.verdicts("types", "Unsupported 41", "Int64 4142"))
+        self.assertIsNotNone(self.verdicts("types", "Unsupported 43", "Int64 4142"))
+        self.assertIsNotNone(self.verdicts("types", "MethodError 41", "Int64 4142"))
+
+    def test_other_operations_may_not(self):
+        self.assertIsNotNone(self.verdicts("run", "Unsupported 41", "Int64 4142"))
+        self.assertIsNone(self.verdicts("run", "refused", "Int64 4142"))
+
+
 if __name__ == "__main__":
     unittest.main()
