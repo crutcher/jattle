@@ -302,15 +302,71 @@ fn open_var(g: &mut Vec<GNode>, u: u32, h: u32, e: usize, j: u32) -> Option<u32>
     }
 }
 
-/// Handles, each opened (`each` of `sg.open_at`).
-fn open_list(f: usize, g: &mut Vec<GNode>, u: u32, xs: &[u32], e: usize) -> Option<Vec<u32>>
+/// An outer index raised by one under a new binder, an inner one kept (`sg.abstract_var`).
+fn abstract_var(g: &mut Vec<GNode>, h: u32, e: usize, j: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ sg.abstract_var h e j g.old }
+{
+    if (j as usize) < e {
+        Some(h)
+    } else if j < 4294967295 {
+        put_g(g, GNode::BVar(j + 1))
+    } else {
+        None
+    }
+}
+
+/// The free variable `id` made the new binder's variable, another kept (`sg.abstract_free`).
+fn abstract_free(g: &mut Vec<GNode>, id: u32, h: u32, e: usize, i: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ sg.abstract_free id h e i g.old }
+{
+    if i == id {
+        if e < 4294967296 {
+            put_g(g, GNode::BVar(e as u32))
+        } else {
+            None
+        }
+    } else {
+        Some(h)
+    }
+}
+
+/// Which rebuild (`sg.var_hook`, `sg.free_hook`): open a binder with a term, or abstract a free variable
+/// under a new one.
+#[derive(Drop)]
+pub enum Rewrite {
+    Open(u32),
+    Abstract(u32),
+}
+
+/// A bound variable, rewritten (`sg.var_hook`).
+fn var_hook(g: &mut Vec<GNode>, m: &Rewrite, h: u32, e: usize, j: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ sg.var_hook m.now h e j g.old }
+{
+    match m {
+        Rewrite::Open(u) => open_var(g, *u, h, e, j),
+        Rewrite::Abstract(_) => abstract_var(g, h, e, j),
+    }
+}
+
+/// A free variable, rewritten (`sg.free_hook`).
+fn free_hook(g: &mut Vec<GNode>, m: &Rewrite, h: u32, e: usize, i: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ sg.free_hook m.now h e i g.old }
+{
+    match m {
+        Rewrite::Open(_) => Some(h),
+        Rewrite::Abstract(id) => abstract_free(g, *id, h, e, i),
+    }
+}
+
+/// Handles, each rebuilt (`each` of `sg.rebuild`).
+fn rebuild_list(f: usize, g: &mut Vec<GNode>, m: &Rewrite, xs: &[u32], e: usize) -> Option<Vec<u32>>
     requires { f + e < 2 ^ 33 }
-    ensures { (sg.as_step result, g.new) ≡ each (λ k. sg.open_at f u k e) xs.now g.old }
+    ensures { (sg.as_step result, g.new) ≡ each (λ k. sg.rebuild m.now f k e) xs.now g.old }
 {
     let mut out: Vec<u32> = Vec::new();
     let mut i: usize = 0;
     while i < xs.len() {
-        match open_at(f, g, u, xs[i], e) {
+        match rebuild_at(f, g, m, xs[i], e) {
             Some(k) => out.push(k),
             None => return None,
         }
@@ -319,16 +375,16 @@ fn open_list(f: usize, g: &mut Vec<GNode>, u: u32, xs: &[u32], e: usize) -> Opti
     Some(out)
 }
 
-/// Arguments, each rebuilt (`each` of `sg.rebuild_arg` of `sg.open_at`).
-fn open_args(f: usize, g: &mut Vec<GNode>, u: u32, xs: &[GArg], e: usize) -> Option<Vec<GArg>>
+/// Arguments, each rebuilt (`each` of `sg.rebuild_arg` of `sg.rebuild`).
+fn rebuild_args(f: usize, g: &mut Vec<GNode>, m: &Rewrite, xs: &[GArg], e: usize) -> Option<Vec<GArg>>
     requires { f + e < 2 ^ 33 }
-    ensures { (sg.as_step result, g.new) ≡ each (sg.rebuild_arg (λ k. sg.open_at f u k e)) xs.now g.old }
+    ensures { (sg.as_step result, g.new) ≡ each (sg.rebuild_arg (λ k. sg.rebuild m.now f k e)) xs.now g.old }
 {
     let mut out: Vec<GArg> = Vec::new();
     let mut i: usize = 0;
     while i < xs.len() {
         match &xs[i] {
-            GArg::GTy(k) => match open_at(f, g, u, *k, e) {
+            GArg::GTy(k) => match rebuild_at(f, g, m, *k, e) {
                 Some(k2) => out.push(GArg::GTy(k2)),
                 None => return None,
             },
@@ -339,11 +395,11 @@ fn open_args(f: usize, g: &mut Vec<GNode>, u: u32, xs: &[GArg], e: usize) -> Opt
     Some(out)
 }
 
-/// Handle `h`, `e` binders inside the one opened, with that binder's variable made `u`, with fuel `f`
-/// (`sg.open_at`).
-fn open_at(f: usize, g: &mut Vec<GNode>, u: u32, h: u32, e: usize) -> Option<u32>
+/// Handle `h`, `e` binders inside where the rebuild began, rebuilt by `m`, with fuel `f`
+/// (`sg.rebuild`): one traversal for opening and abstracting.
+fn rebuild_at(f: usize, g: &mut Vec<GNode>, m: &Rewrite, h: u32, e: usize) -> Option<u32>
     requires { f + e < 2 ^ 33 }
-    ensures { (sg.as_step result, g.new) ≡ sg.open_at f u h e g.old }
+    ensures { (sg.as_step result, g.new) ≡ sg.rebuild m.now f h e g.old }
 {
     if f == 0 {
         return None;
@@ -356,15 +412,15 @@ fn open_at(f: usize, g: &mut Vec<GNode>, u: u32, h: u32, e: usize) -> Option<u32
     let n = copy_node(&g[i]);
     match n {
         GNode::Closed(_) => Some(h),
-        GNode::App(w, xs) => match open_args(k, g, u, &xs, e) {
+        GNode::App(w, xs) => match rebuild_args(k, g, m, &xs, e) {
             Some(ys) => put_g(g, GNode::App(w, ys)),
             None => None,
         },
-        GNode::BVar(j) => open_var(g, u, h, e, j),
-        GNode::Free(_) => Some(h),
-        GNode::All(name, l, ub, b) => match open_at(k, g, u, l, e) {
-            Some(l2) => match open_at(k, g, u, ub, e) {
-                Some(u2) => match open_at(k, g, u, b, e + 1) {
+        GNode::BVar(j) => var_hook(g, m, h, e, j),
+        GNode::Free(v) => free_hook(g, m, h, e, v),
+        GNode::All(name, l, ub, b) => match rebuild_at(k, g, m, l, e) {
+            Some(l2) => match rebuild_at(k, g, m, ub, e) {
+                Some(u2) => match rebuild_at(k, g, m, b, e + 1) {
                     Some(b2) => put_g(g, GNode::All(name, l2, u2, b2)),
                     None => None,
                 },
@@ -372,22 +428,22 @@ fn open_at(f: usize, g: &mut Vec<GNode>, u: u32, h: u32, e: usize) -> Option<u32
             },
             None => None,
         },
-        GNode::GUnion(xs) => match open_list(k, g, u, &xs, e) {
+        GNode::GUnion(xs) => match rebuild_list(k, g, m, &xs, e) {
             Some(ys) => put_g(g, GNode::GUnion(ys)),
             None => None,
         },
-        GNode::GTuple(xs) => match open_list(k, g, u, &xs, e) {
+        GNode::GTuple(xs) => match rebuild_list(k, g, m, &xs, e) {
             Some(ys) => put_g(g, GNode::GTuple(ys)),
             None => None,
         },
-        GNode::GVararg(xs, t) => match open_list(k, g, u, &xs, e) {
-            Some(ys) => match open_at(k, g, u, t, e) {
+        GNode::GVararg(xs, t) => match rebuild_list(k, g, m, &xs, e) {
+            Some(ys) => match rebuild_at(k, g, m, t, e) {
                 Some(t2) => put_g(g, GNode::GVararg(ys, t2)),
                 None => None,
             },
             None => None,
         },
-        GNode::GTypeOf(a) => match open_at(k, g, u, a, e) {
+        GNode::GTypeOf(a) => match rebuild_at(k, g, m, a, e) {
             Some(a2) => put_g(g, GNode::GTypeOf(a2)),
             None => None,
         },
@@ -400,7 +456,16 @@ pub fn open_body(g: &mut Vec<GNode>, b: u32, u: u32) -> Option<u32>
     requires { length g.old < 2 ^ 32 }
     ensures { (sg.as_step result, g.new) ≡ sg.open_body g.old b u }
 {
-    open_at(g.len(), g, u, b, 0)
+    rebuild_at(g.len(), g, &Rewrite::Open(u), b, 0)
+}
+
+/// A body with the free variable `id` made the variable of a new binder around it
+/// (`sg.abstract_body`): `None` when a new node's handle won't fit a `u32`.
+pub fn abstract_body(g: &mut Vec<GNode>, b: u32, id: u32) -> Option<u32>
+    requires { length g.old < 2 ^ 32 }
+    ensures { (sg.as_step result, g.new) ≡ sg.abstract_body g.old b id }
+{
+    rebuild_at(g.len(), g, &Rewrite::Abstract(id), b, 0)
 }
 
 #[cfg(test)]

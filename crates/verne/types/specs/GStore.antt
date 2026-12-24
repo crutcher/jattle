@@ -14,7 +14,8 @@ from native.List use get_elem?, length
 from std.Bool use Bool, cond, true, false, not, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
-from Rattle.types.types use gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym
+from Rattle.types.types use gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym,
+    gstore-Rewrite, Open, Abstract
 from Rattle.types.specs.Instances use same_syms, same_bool
 from Rattle.types.specs use same_list
 from Rattle.facts.specs.Lemmas.Lists use same_by, every
@@ -108,38 +109,64 @@ rebuild_arg r (GTy k) = bind (r k) (λ k2. ret (GTy k2))
 rebuild_arg r a = ret a
 
 -- Node `n` at handle `h`, `e` binders inside where the rebuild began, rebuilt: its parts by `r` (a
--- handle and its depth), a bound variable by `v` (its handle, the depth, its index), and the node
--- interned again. A closed node and a free variable stay as they are. Lists go by State's `each`,
+-- handle and its depth), a bound variable by `v` and a free one by `z` (its handle, the depth, its
+-- index or identity), and the node interned again. A closed node stays as it is. Lists go by State's `each`,
 -- which is `mapM st-core` (facts' `each-is-mapM`) and which a code loop follows (`each_rest`).
 abbrev pub rebuild_node : (ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ) → (ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ)
-    → ℕ → gstore-GNode → ℕ → St (List gstore-GNode) ⊤ ℕ
-rebuild_node r v h (Closed a) e = ret h
-rebuild_node r v h (App w xs) e = bind (each (rebuild_arg (λ k. r k e)) xs) (λ ys. put_g (App w ys))
-rebuild_node r v h (BVar j) e = v h e j
-rebuild_node r v h (Free i) e = ret h
-rebuild_node r v h (All n l u b) e =
+    → (ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ) → ℕ → gstore-GNode → ℕ → St (List gstore-GNode) ⊤ ℕ
+rebuild_node r v z h (Closed a) e = ret h
+rebuild_node r v z h (App w xs) e = bind (each (rebuild_arg (λ k. r k e)) xs) (λ ys. put_g (App w ys))
+rebuild_node r v z h (BVar j) e = v h e j
+rebuild_node r v z h (Free i) e = z h e i
+rebuild_node r v z h (All n l u b) e =
   bind (r l e) (λ l2. bind (r u e) (λ u2. bind (r b (suc e)) (λ b2. put_g (All n l2 u2 b2))))
-rebuild_node r v h (GUnion xs) e = bind (each (λ k. r k e) xs) (λ ys. put_g (GUnion ys))
-rebuild_node r v h (GTuple xs) e = bind (each (λ k. r k e) xs) (λ ys. put_g (GTuple ys))
-rebuild_node r v h (GVararg xs t) e = bind (each (λ k. r k e) xs) (λ ys. bind (r t e) (λ t2. put_g (GVararg ys t2)))
-rebuild_node r v h (GTypeOf a) e = bind (r a e) (λ a2. put_g (GTypeOf a2))
+rebuild_node r v z h (GUnion xs) e = bind (each (λ k. r k e) xs) (λ ys. put_g (GUnion ys))
+rebuild_node r v z h (GTuple xs) e = bind (each (λ k. r k e) xs) (λ ys. put_g (GTuple ys))
+rebuild_node r v z h (GVararg xs t) e = bind (each (λ k. r k e) xs) (λ ys. bind (r t e) (λ t2. put_g (GVararg ys t2)))
+rebuild_node r v z h (GTypeOf a) e = bind (r a e) (λ a2. put_g (GTypeOf a2))
 
 -- With fuel `f`; running out, or a handle past the store, stops.
-abbrev pub rebuild_at : ℕ → (ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ) → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
-rebuild_at zero v h e g = (stop tt, g)
-rebuild_at (suc f) v h e g = elim (get_elem? g h) [ | some n ↦ rebuild_node (λ k d. rebuild_at f v k d) v h n e g | none ↦ (stop tt, g) ]
+abbrev pub rebuild_at : ℕ → (ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ) → (ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ)
+    → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+rebuild_at zero v z h e g = (stop tt, g)
+rebuild_at (suc f) v z h e g = elim (get_elem? g h) [ | some n ↦ rebuild_node (λ k d. rebuild_at f v z k d) v z h n e g | none ↦ (stop tt, g) ]
 
 -- Opening a binder with `u`: the variable bound by it (`BVar e`, `e` binders inside) becomes `u`; an
 -- index past it, an outer binder's, drops by one; one below it, an inner binder's, stays.
 abbrev pub open_var : ℕ → ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
 open_var u h e j = cond (eqb j e) (ret u) (cond (ltb e j) (put_g (BVar (j - 1))) (ret h))
 
+-- Abstracting `Free id` under a new binder (the inverse): `Free id` becomes the binder's variable
+-- (`BVar e`, `e` binders inside), and an index of an outer binder (`j ≥ e`) rises by one. An index that
+-- won't fit a `u32` stops.
+abbrev pub abstract_var : ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+abstract_var h e j g = cond (ltb j e) (done h, g) (cond (ltb (suc j) (2 ^ 32)) (put_g (BVar (suc j)) g) (stop tt, g))
+
+abbrev pub abstract_free : ℕ → ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+abstract_free id h e i g = cond (eqb i id) (cond (ltb e (2 ^ 32)) (put_g (BVar e) g) (stop tt, g)) (done h, g)
+
+-- Which rebuild: the code's `Rewrite` names it, as Rattle code takes no closures.
+abbrev pub var_hook : gstore-Rewrite → ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+var_hook (Open u) h e j = open_var u h e j
+var_hook (Abstract id) h e j = abstract_var h e j
+
+abbrev pub free_hook : gstore-Rewrite → ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+free_hook (Open u) h e i = ret h
+free_hook (Abstract id) h e i = abstract_free id h e i
+
+abbrev pub rebuild : gstore-Rewrite → ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+rebuild m f h e = rebuild_at f (var_hook m) (free_hook m) h e
+
 abbrev pub open_at : ℕ → ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
-open_at f u h e = rebuild_at f (open_var u) h e
+open_at f u h e = rebuild (Open u) f h e
 
 -- An `All`'s body `b` opened with `u` (a locally closed term, such as a free variable).
 abbrev pub open_body : List gstore-GNode → ℕ → ℕ → Step ⊤ ℕ × List gstore-GNode
 open_body g b u = open_at (length g) u b 0 g
+
+-- A body with `Free id` made the variable of a new binder around it (`id` must occur in it).
+abbrev pub abstract_body : List gstore-GNode → ℕ → ℕ → Step ⊤ ℕ × List gstore-GNode
+abstract_body g b id = rebuild (Abstract id) (length g) b 0 g
 
 -- A code result as an outcome: `None` is the stop.
 abbrev pub as_step : {A : Type 0} → Option A → Step ⊤ A
