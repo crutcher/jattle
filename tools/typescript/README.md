@@ -9,10 +9,11 @@ one tool per layer, in the order #829 gives). The first port is `split_default`.
 - **Layout:** the tools live in `src/NAME.ts`, each with `src/NAME.test.ts` beside it, run by Bun's own
   runner (`bun test`). Shared code goes in `lib/` once two tools need it: `lib/toolkit.ts` (`ROOT`, the
   reference Julia, and Python's line count and path order, for ports whose output must match),
-  `lib/crate_size.ts` (the crates and their lines), `lib/crate_dirs.ts` (where each crate is). A shared
-  Python module's port goes here while its Python copy stays for its Python importers (#829's one
-  exception to one copy of a tool); the tool's command line moves to `src/` at once, and the Python copy
-  keeps only what its importers use. `lib/`'s tests sit in `src/`, beside the tool's.
+  `lib/crate_size.ts` (the crates and their lines), `lib/crate_dirs.ts` (where each crate is),
+  `lib/devout.ts` (a `.dev` output, parsed). A shared Python module's port goes here while its Python
+  copy stays for its Python importers (#829's one exception to one copy of a tool); the tool's command
+  line moves to `src/` at once, and the Python copy keeps only what its importers use. `lib/`'s tests
+  sit in `src/`, beside the tool's.
 - **A port** keeps its tool's behaviour exactly: its Python tests are carried over as `bun test` cases,
   the two are compared on real inputs before the Python one is deleted (`split_default`: every `.antt`
   in the repository, outputs identical by hash), and its callers (presubmit, skills, docs) switch in the
