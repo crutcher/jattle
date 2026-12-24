@@ -22,6 +22,7 @@ class CloseRate(unittest.TestCase):
         self.assertEqual(rate["days"][0]["date"], "2026-12-20")
         self.assertEqual(rate["mid"], 35)
         self.assertEqual((rate["low"], rate["high"]), (14.0, 61.2))
+        self.assertEqual(rate["day"], {"mid": 5.0, "low": 2.0, "high": 8.8})
 
     def test_today_is_left_out(self):
         rate = trajectory.close_rate([D(2026, 12, 23), D(2026, 12, 24)], D(2026, 12, 24))
@@ -78,7 +79,11 @@ class Forecast(unittest.TestCase):
         items = [item(1), item(2, layers=(True, False, False)), item(3)]
         trajectory.forecast(items, {"low": 7, "high": 14}, D(2026, 12, 24))
         self.assertEqual([i["queue"] for i in items], [1, 3, 4])
-        self.assertEqual(items[2]["eta"], {"from": "2026-12-26", "to": "2026-12-28"})
+        self.assertEqual(items[2]["eta"], {"from": "2026-12-26", "to": "2026-12-28", "days_from": 2, "days_to": 4})
+
+    def test_no_slow_end(self):
+        items = trajectory.forecast([item(1)], {"low": 0, "high": 7}, D(2026, 12, 24))
+        self.assertEqual(items[0]["eta"], {"from": "2026-12-25", "to": None, "days_from": 1, "days_to": None})
 
     def test_no_rate_no_dates(self):
         items = trajectory.forecast([item(1)], {"low": 0, "high": 0}, D(2026, 12, 24))

@@ -107,7 +107,7 @@ def project_items(proj):
 def close_rate(closed, today, days=RATE_DAYS):
     """Issues closed on each of the last `days` full days (from the first close on, if later), oldest
     first, and the weekly rate: seven times the median day, with the lower and upper quartile days as
-    its range. `closed` holds closing dates."""
+    its range; `day` holds the same per day (the console shows days). `closed` holds closing dates."""
     first = min(closed) if closed else today
     start = max(today - datetime.timedelta(days=days), first)
     span = [start + datetime.timedelta(days=k) for k in range((today - start).days)]
@@ -118,8 +118,10 @@ def close_rate(closed, today, days=RATE_DAYS):
     else:
         low = high = counts[0] if counts else 0
     week = lambda x: round(7 * x, 1)
+    mid = statistics.median(counts) if counts else 0
     return {"days": [{"date": d.isoformat(), "closed": n} for d, n in zip(span, counts)],
-            "mid": week(statistics.median(counts)) if counts else 0, "low": week(low), "high": week(high)}
+            "mid": week(mid), "low": week(low), "high": week(high),
+            "day": {"mid": round(mid, 1), "low": round(low, 1), "high": round(high, 1)}}
 
 
 def queued_work(c):
@@ -140,15 +142,20 @@ def units(item):
 
 def forecast(items, rate, today):
     """Each ranked item's place in the queue and the range of dates by which it should be done,
-    from the close rate: the fast end at the upper quartile, the slow end at the lower one."""
+    from the close rate: the fast end at the upper quartile, the slow end at the lower one. The range
+    is given as dates (`from`, `to`) and as days from `today` (`days_from`, `days_to`)."""
     done_before = 0
     for item in items:
         done_before += units(item)
         fast, slow = rate["high"], rate["low"]
         item["queue"] = done_before
-        item["eta"] = None if not fast else {
-            "from": (today + datetime.timedelta(weeks=done_before / fast)).isoformat(),
-            "to": None if not slow else (today + datetime.timedelta(weeks=done_before / slow)).isoformat()}
+        if not fast:
+            item["eta"] = None
+            continue
+        first = today + datetime.timedelta(weeks=done_before / fast)
+        last = today + datetime.timedelta(weeks=done_before / slow) if slow else None
+        item["eta"] = {"from": first.isoformat(), "to": last and last.isoformat(),
+                       "days_from": (first - today).days, "days_to": last and (last - today).days}
     return items
 
 
