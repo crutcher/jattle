@@ -61,7 +61,8 @@ Every claim is checked by the build, and the tests that apply.
 | Before merging | the full presubmit on the top commit (below) |
 
 There is no CI (#6), so the full presubmit is the gate, and the gate is at the merge: pushing a branch or
-opening a pull request doesn't need it. It needs the reference Julia on the
+opening a pull request doesn't need it ([FLOW.md](FLOW.md): agents push and hand off, and whoever merges
+runs the full presubmit and adds `mergeable`). It needs the reference Julia on the
 `PATH` and fails without it:
 
 ```sh

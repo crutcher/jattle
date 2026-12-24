@@ -1,5 +1,6 @@
 #!/bin/bash
-# The check that stands in for CI: run it before a pull request is merged. Pushing a branch doesn't need it.
+# The check that stands in for CI: run it before a pull request is merged. Pushing a branch doesn't need it
+# (FLOW.md: the gate is at the merge, and a pass on a PR's exact head is its `mergeable` label).
 #
 #   tools/shell/presubmit.sh                 check the commit that is checked out
 #   tools/shell/presubmit.sh --smoke [BASE]  a quick check of what changed since BASE (default origin/main)
@@ -79,7 +80,7 @@ fi
 
 if [ $static = no ]; then
   step "The working tree is clean"
-  [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed, so what passes isn't what is pushed"
+  [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed, so what passes isn't what is merged"
 fi
 
 step "Rattle is at its pin"
