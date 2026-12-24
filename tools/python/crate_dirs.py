@@ -1,19 +1,18 @@
-#!/usr/bin/env python3
 """Where each crate is (#778): a crate's name to its directory, wherever under `crates/` it sits.
 
-    tools/python/crate_dirs.py NAME      the directory of crate NAME, relative to the repository's root
-    tools/python/crate_dirs.py --all     every top-level crate: its name, then its directory
+The module for the Python tools. Its command line, for shell and Julia, is
+`tools/typescript/src/crate_dirs.ts` (`NAME`, or `--all`), over `tools/typescript/lib/crate_dirs.ts`, the
+same in TypeScript; this copy stays, as #829 decided, until its last Python importer is ported.
 
 A top-level crate is a package under `crates/` with a `rattle_library` or `rattle_binary` and a `src/`
-(`crate_size.crates`) that isn't inside another crate's package: `crates/math/nat`, or after the grouping
-of #778 `crates/math/nat`. Its name is its directory's last part, which is also its target's. Tools
-find crates through this module, never by writing `crates/NAME`, so that moving a crate between
-groups needs no tool to change (`crate_dirs_test.py` checks the tools for such paths).
+(`crate_size.crates`) that isn't inside another crate's package: `crates/math/nat`. Its name is its
+directory's last part, which is also its target's. Tools find crates through this module, never by
+writing `crates/NAME`, so that moving a crate between groups needs no tool to change
+(`crate_dirs_test.py` checks the tools for such paths).
 """
 
 import functools
 import pathlib
-import sys
 
 from crate_size import ROOT, crates
 
@@ -56,22 +55,3 @@ def label(name, target=None):
     """A Bazel label in crate NAME's package: `//crates/math/nat:nat`, or `//crates/math/nat:TARGET`."""
     return f"//{crate_path(name)}:{target or name}"
 
-
-def main(argv):
-    if argv == ["--all"]:
-        for name, path in sorted(crate_dirs().items()):
-            print(f"{name} {path}")
-        return 0
-    if len(argv) != 1:
-        print(__doc__.strip().splitlines()[2], file=sys.stderr)
-        return 2
-    try:
-        print(crate_path(argv[0]))
-    except KeyError as e:
-        print(f"error: {e.args[0]}", file=sys.stderr)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

@@ -11,8 +11,8 @@
 # (`bazel build`), or the script says so. Julia is the reference, through `tools/shell/julia_probe.sh`.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-verne="$root/bazel-bin/$(python3 "$root/tools/python/crate_dirs.py" cli)/verne/verne"
-[ -x "$verne" ] || { echo "error: no $verne: bazel build //$(python3 "$root/tools/python/crate_dirs.py" cli)/verne" >&2; exit 2; }
+verne="$root/bazel-bin/$(bun "$root/tools/typescript/src/crate_dirs.ts" cli)/verne/verne"
+[ -x "$verne" ] || { echo "error: no $verne: bazel build //$(bun "$root/tools/typescript/src/crate_dirs.ts" cli)/verne" >&2; exit 2; }
 [ $# -gt 0 ] || { echo "usage: tools/shell/compare_julia.sh FILE..." >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

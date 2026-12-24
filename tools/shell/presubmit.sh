@@ -224,7 +224,7 @@ PY
     # every crate; an oracle's own table, its crate.
     shared='tools/python/(difftest|jtree)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
     for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
-      if echo "$changed" | grep -qE "^($(python3 tools/python/crate_dirs.py "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|($shared)\$)"; then
+      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|($shared)\$)"; then
         step "A short comparison of $crate with Julia $reference_julia"
         tools/python/difftest.py "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
       fi
@@ -249,7 +249,7 @@ step "verne runs a long file (#310)"
 # need verne's own deep stack.
 long=$(mktemp --suffix=.jl)
 python3 -c 'import sys; open(sys.argv[1], "w").write("x = 1\n" * 300000 + "println(x + 1)\n")' "$long"
-[ "$(bazel-bin/$(python3 tools/python/crate_dirs.py cli)/verne/verne "$long")" = "2" ] || fail "verne doesn't run 300,000 statements"
+[ "$(bazel-bin/$(bun tools/typescript/src/crate_dirs.ts cli)/verne/verne "$long")" = "2" ] || fail "verne doesn't run 300,000 statements"
 rm -f "$long"
 
 step "The binary writes what Julia does, on the conformance programs (#313)"

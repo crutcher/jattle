@@ -134,7 +134,7 @@ for (name, _, _) in tables
     println(proofs, "unicode-is_$(name)-returns known = known.in_ranges.ensures.value\n")
 end
 # A crate's directory, wherever its group puts it (#778).
-crate_path(name) = readchomp(`python3 $(joinpath(dirname(dirname(@__DIR__)), "tools", "python", "crate_dirs.py")) $name`)
+crate_path(name) = readchomp(`bun $(joinpath(dirname(dirname(@__DIR__)), "tools", "typescript", "src", "crate_dirs.ts")) $name`)
 root = joinpath(dirname(dirname(@__DIR__)), crate_path("lexer"))
 write(joinpath(root, "proofs", "UnicodeTables.antt"), take!(proofs))
 write(joinpath(root, "specs", "Unicode.antt"), take!(spec))
