@@ -12,10 +12,16 @@ out = sys.argv[1]
 def gh(*args):
     return json.loads(subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout)
 
-issues = gh("issue", "list", "-R", REPO, "--state", "all", "--limit", "500", "--json",
+issues = gh("issue", "list", "-R", REPO, "--state", "all", "--limit", "5000", "--json",
             "number,title,state,labels,milestone,url,closedAt,body")
-prs = gh("pr", "list", "-R", REPO, "--state", "all", "--limit", "500", "--json", "number,title,state,url,mergedAt")
+prs = gh("pr", "list", "-R", REPO, "--state", "all", "--limit", "5000", "--json", "number,title,state,url,mergedAt")
 milestones = gh("api", f"repos/{REPO}/milestones?state=all&per_page=100")
+# `gh … list` stops at its --limit without saying so: a full list must stay below it.
+for name, got in (("issues", issues), ("pull requests", prs)):
+    if len(got) >= 5000:
+        sys.exit(f"dashboard_data.py: {len(got)} {name}, at the --limit; raise it")
+if len(milestones) >= 100:
+    sys.exit("dashboard_data.py: 100 milestones, a full page; page through them")
 
 def status(issue, labels):
     if issue["state"] == "CLOSED":
