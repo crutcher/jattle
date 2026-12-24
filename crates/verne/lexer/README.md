@@ -9,8 +9,8 @@ The parser ([`syntax`](../syntax)) reads these tokens, and so do
 ([`tests/conformance/lexer`](../../../tests/conformance/lexer)).
 
 **Use it when** you need Julia's tokens, a text's columns as Julia's `textwidth`, or test a character against
-Julia's classes outside ASCII; or, in a proof, when you need what the lexer's spec promises
-(`Rattle.lexer.specs.Lemmas.*`).
+Julia's classes outside ASCII, or a text against `Base.isidentifier` (`scan::is_identifier`); or, in a
+proof, when you need what the lexer's spec promises (`Rattle.lexer.specs.Lemmas.*`).
 
 **Not for** trees or parsing (use [`syntax`](../syntax)), or for the values of literals: a token has
 no value, only a span (reading literals is #69, #70).
@@ -23,7 +23,7 @@ no value, only a span (reading literals is #69, #70).
 | `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it. As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Verne's kinds keep their names, and `syntax_matchers::julia` projects them. |
 | `widths` | Over [`utf8`](../../util/utf8)'s decoding (#778): `char_width` and `text_width`, Julia's `textwidth`; `char_count`, Julia's `length`; `is_space_char`, Base's `isspace` (#533). |
 | `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
-| `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words. |
+| `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words; `is_identifier`, Julia's `Base.isidentifier` (one identifier, valid UTF-8, not `true` or `false`), which `types` uses to show a name. |
 | `numbers` | Numeric literals, and the errors around them. |
 | `kinds` | `code(kind)` and `point(kind)`, a kind as numbers, and the tests on the token before (`after_value`, `after_name`, ...). **Generated.** |
 | `ops` | Operators and delimiters, and characters outside ASCII in code. |
