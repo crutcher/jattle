@@ -456,14 +456,51 @@ fn overflows_the_stack() -> u8
         defines(&mut s, b"g", 0);
         s.push(call(main_fn(b"g"), vec![int(1)]));
         s.push(Stmt::Ret(Operand::Ssa(5)));
-        // Each level runs with its caller's fuel left (#664): enough for `DEPTH` levels (100,000, #663), on a
-        // stack of 1 GiB, as the binary's (reserved, not used until needed).
-        let ci = code(s, &[]);
-        let (out, _) = std::thread::join_with_stack(1 << 30, move || run_program(10000000, &ci, bodies), || ());
-        let (run, p) = out;
+        // 10^7 moves are enough for `ROOM` callers (100,000, #663). They wait on the heap (#921), so the
+        // test's own thread, with its 8 MB of stack, runs it.
+        let (run, p) = run_program(10000000, &code(s, &[]), bodies);
         expect_that_pure!(log, run, eq(Run::threw(Exception::StackOverflowError)));
         expect_that_pure!(log, p.trace, elements_are![eq(Event::Uncaught(Exception::StackOverflowError))]);
             Ok(())
+    }).finish()
+}
+
+/// The caller goes on with what its callee left of one budget (#664): four calls of a method whose loop
+/// takes about 500 moves don't fit in 1,000, though each one does.
+#[test]
+#[partial]
+fn one_budget_covers_the_calls() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // `g(x)`: `i = 1; while i <= 100; i = i + 1; end; return x`
+        let mut g = Vec::new();
+        g.push(Stmt::Assign(Target::ToSlot(3), Rhs::Atom(int(1))));
+        g.push(call(base(b"<="), vec![Operand::Slot(3), int(100)]));
+        g.push(Stmt::GotoIfNot(Operand::Ssa(2), 7));
+        g.push(call(base(b"+"), vec![Operand::Slot(3), int(1)]));
+        g.push(Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Ssa(4))));
+        g.push(Stmt::Goto(2));
+        g.push(Stmt::Ret(Operand::Slot(2)));
+        let mut whole = body(g, &[b"x"]);
+        whole.slotnames.push(b"i".to_vec());
+        let mut bodies = Vec::new();
+        bodies.push(whole);
+        let mut s = Vec::new();
+        defines(&mut s, b"g", 0);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(call(main_fn(b"g"), vec![int(2)]));
+        s.push(call(main_fn(b"g"), vec![int(3)]));
+        s.push(call(main_fn(b"g"), vec![int(4)]));
+        s.push(Stmt::Ret(int(7)));
+        let (short, _) = run_program(1000, &code(s.clone(), &[]), bodies.clone());
+        expect_that_pure!(log, short, eq(Run::OutOfFuel));
+        let (enough, _) = run_program(3000, &code(s, &[]), bodies);
+        expect_that_pure!(log, enough, eq(Run::returned(Value::Int(7))));
+        Ok(())
     }).finish()
 }
 
