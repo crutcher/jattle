@@ -21,7 +21,7 @@ keeps the two tests that print a report.
 bazel test //crates/rattle/show/tests:show_tests_test
 ```
 
-Each check is `expect_that!` on the text as a `String`, so a failure prints what was written and
+Each check is `expect_that_io!` on the text as a `String`, so a failure prints what was written and
 what was wanted.
 
 ## How it is checked

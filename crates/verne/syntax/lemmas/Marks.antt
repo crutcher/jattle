@@ -3,6 +3,7 @@
 -- every good mark at or below it good (`good-emit`), since what follows such a mark stays whole trees
 -- (`forest-close`).
 from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.Sequence use Forall2, forall2-refl, forall2-len, forall2-drop, forall2-take, forall2-set
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from native.Bool use eqb
 from native.List use length, take, drop, take-append-drop, drop-append_of_le, take-append_of_le, drop-drop, length-drop, length-append
@@ -15,7 +16,8 @@ from native.Bool use leb, ltb
 from Rattle.syntax.types use tree-Node as Node, stream-Mark as Mark
 from Rattle.syntax.specs.Tree use Read, read, take_trees, on_top, push, trees, forest, well_formed
 from Rattle.syntax.specs.Validate use leaf_span, leaf_bytes
-from Rattle.syntax.specs.Model use good, keeps, boundary, keeps_but, indents_ok, all_above, last_covers
+from Rattle.syntax.specs.Model use good, keeps, boundary, keeps_but, indents_ok, all_above, last_covers, frame, blank
+from native.List use get_or, get_or-append
 from Rattle.syntax.specs.Stream use Stream, modify, reset_at, node_at, give, trivia_flag, take as take_token, bump_go, bump_until, leaf, skipped, is_whitespace, remap_or, with_flag
 from Rattle.lexer.types use token-Token as Token, token-Kind as Kind, EndMarker
 from Rattle.syntax.types use stream-Ahead as Ahead
@@ -108,33 +110,42 @@ good-emit out m k n byte gm lb km gk nl d sp =
     let tk : take c (out ++ (n ∷ [])) ≡ take c out = take-append_of_le c out (n ∷ []) cl in
     (grind (cl, length-append out (n ∷ [])), ap forest dr ∙ ap (λ x. forest (x ++ (n ∷ []))) (sym pf) ∙ closed, grind (tk, gk.2))
 
+-- ---- The frame: nodes below a bound keep what alignment reads (#634)
+
+pub frame-same : (b : ℕ) (out : List Node) → frame b out out
+frame-same b out = λ i ib il. (refl, refl, refl)
+
+pub frame-trans : (b b' : ℕ) (o1 o2 o3 : List Node) → b ≤ b' → length o1 ≤ length o2 → frame b o1 o2 → frame b' o2 o3 → frame b o1 o3
+frame-trans b b' o1 o2 o3 le ln f12 f23 = λ i ib il.
+  let r = f12 i ib il in
+  let r2 = f23 i (grind (ib, le)) (grind (il, ln)) in
+  (r2.0 ∙ r.0, r2.1 ∙ r.1, r2.2 ∙ r.2)
+
+pub frame-append : (b : ℕ) (out more : List Node) → frame b out (out ++ more)
+frame-append b out more = λ i ib il. let e = get_or-append out more blank i il in (ap Node.leaf e, ap Node.span e, ap Node.orig e)
+
+-- Two lists with the same first part keep it.
+pub frame-prefix : (P X Y : List Node) → frame (length P) (P ++ X) (P ++ Y)
+frame-prefix P X Y = λ j jb jl. let e = get_or-append P Y blank j jb ∙ sym (get_or-append P X blank j jb) in (ap Node.leaf e, ap Node.span e, ap Node.orig e)
+
 -- ---- Keeping marks good: the steps the stream's clauses take
 
 pub keeps-same : (b : ℕ) (out : List Node) → keeps b out out
 
-keeps-same b out = (grind, λ k kb g. g)
+keeps-same b out = (grind, λ k kb g. g, frame-same b out)
 
 pub keeps-trans : (b b' : ℕ) (o1 o2 o3 : List Node) → b ≤ b' → keeps b o1 o2 → keeps b' o2 o3 → keeps b o1 o3
 
-keeps-trans b b' o1 o2 o3 le k12 k23 = (grind (k12.0, k23.0), λ k kb g. k23.1 k (grind (kb, le)) (k12.1 k kb g))
-
-pub keeps-mono : (b b' : ℕ) (o o' : List Node) → b ≤ b' → keeps b' o o' → keeps b o o'
-
-keeps-mono b b' o o' le k = (k.0, λ j jb g. k.1 j (grind (jb, le)) g)
+keeps-trans b b' o1 o2 o3 le k12 k23 = (grind (k12.0, k23.0), λ k kb g. k23.1 k (grind (kb, le)) (k12.1 k kb g), frame-trans b b' o1 o2 o3 le k12.0 k12.2 k23.2)
 
 pub keeps-leaf : (b : ℕ) (out : List Node) (l : Node) → Node.leaf l ≡ true → Node.descendants l ≡ 0 → keeps b out (out ++ (l ∷ []))
 
-keeps-leaf b out l lf d = (grind (length-append out (l ∷ [])), λ k kb g. good-leaf out l k lf d g)
+keeps-leaf b out l lf d = (grind (length-append out (l ∷ [])), λ k kb g. good-leaf out l k lf d g, frame-append b out (l ∷ []))
 
 pub keeps-emit : (out : List Node) (m : Mark) (n : Node) (byte : ℕ) → good out m → leaf_span out ≡ byte → Node.leaf n ≡ false
     → Node.descendants n ≡ length out - Mark.count m → Node.span n ≡ byte - Mark.byte m → keeps (Mark.count m) out (out ++ (n ∷ []))
 
-keeps-emit out m n byte gm lb nl d sp = (grind (length-append out (n ∷ [])), λ k kb gk. good-emit out m k n byte gm lb kb gk nl d sp)
-
--- The mark at the end, the leaves covering `byte` bytes, is good: nothing follows it.
-pub good-end : (out : List Node) (k : Mark) → Mark.count k ≡ length out → Mark.byte k ≡ leaf_span out → good out k
-good-end out k c b =
-    (grind (c), grind (c, drop-length out), grind (c, b, take_of_length-le out {i = Mark.count k} (grind (c))))
+keeps-emit out m n byte gm lb nl d sp = (grind (length-append out (n ∷ [])), λ k kb gk. good-emit out m k n byte gm lb kb gk nl d sp, frame-append (Mark.count m) out (n ∷ []))
 
 -- The same, through an equation for the new nodes, as the code's `push` gives them.
 pub keeps-push : (b : ℕ) (old new' : List Node) (l : Node) → new' ≡ old ++ (l ∷ []) → Node.leaf l ≡ true → Node.descendants l ≡ 0
@@ -151,35 +162,21 @@ keeps-emit-push old new' m n byte e gm lb nl d sp = subst (λ o. keeps (Mark.cou
 
 -- ---- The same shape: what reading trees looks at (`reset_node` changes only heads and flags)
 
-abbrev pub Shapes : List Node → List Node → Type 0
-Shapes [] [] = Unit {0}
-Shapes [] (y ∷ ys) = ⊥
-Shapes (x ∷ xs) [] = ⊥
-Shapes (x ∷ xs) (y ∷ ys) = (Node.leaf x ≡ Node.leaf y) × (Node.descendants x ≡ Node.descendants y) × (Node.span x ≡ Node.span y) × Shapes xs ys
+-- The same leaf, descendants and span (#864: `Shapes` is facts' `Forall2` of it).
+abbrev pub SameShape : Node → Node → Type 0
+SameShape x y = (Node.leaf x ≡ Node.leaf y) × (Node.descendants x ≡ Node.descendants y) × (Node.span x ≡ Node.span y) × (Node.orig x ≡ Node.orig y)
 
-pub shapes-refl : (xs : List Node) → Shapes xs xs
-shapes-refl [] = tt
-shapes-refl (x ∷ xs) = (refl, refl, refl, shapes-refl xs)
+abbrev pub Shapes : List Node → List Node → Type 0
+Shapes xs ys = Forall2 SameShape xs ys
 
 pub shapes-len : (xs ys : List Node) → Shapes xs ys → length xs ≡ length ys
-shapes-len [] [] h = refl
-shapes-len [] (y ∷ ys) h = absurd h
-shapes-len (x ∷ xs) [] h = absurd h
-shapes-len (x ∷ xs) (y ∷ ys) h = grind (shapes-len xs ys h.3)
+shapes-len xs ys h = forall2-len SameShape xs ys h
 
 pub shapes-drop : (c : ℕ) (xs ys : List Node) → Shapes xs ys → Shapes (drop c xs) (drop c ys)
-shapes-drop zero xs ys h = h
-shapes-drop (suc c) [] [] h = tt
-shapes-drop (suc c) [] (y ∷ ys) h = absurd h
-shapes-drop (suc c) (x ∷ xs) [] h = absurd h
-shapes-drop (suc c) (x ∷ xs) (y ∷ ys) h = shapes-drop c xs ys h.3
+shapes-drop c xs ys h = forall2-drop SameShape c xs ys h
 
 pub shapes-take : (c : ℕ) (xs ys : List Node) → Shapes xs ys → Shapes (take c xs) (take c ys)
-shapes-take zero xs ys h = tt
-shapes-take (suc c) [] [] h = tt
-shapes-take (suc c) [] (y ∷ ys) h = absurd h
-shapes-take (suc c) (x ∷ xs) [] h = absurd h
-shapes-take (suc c) (x ∷ xs) (y ∷ ys) h = (h.0, h.1, h.2, shapes-take c xs ys h.3)
+shapes-take c xs ys h = forall2-take SameShape c xs ys h
 
 pub shapes-push : (x y : Node) (st : List Read) → Node.leaf x ≡ Node.leaf y → Node.descendants x ≡ Node.descendants y
     → Node.span x ≡ Node.span y → push x st ≡ push y st
@@ -188,16 +185,14 @@ shapes-push x y st l d sp = grind (l, d, sp)
 pub shapes-trees : (xs ys : List Node) → Shapes xs ys → (st : Option (List Read)) → trees xs st ≡ trees ys st
 shapes-trees xs ys h none = refl
 shapes-trees [] [] h (some st) = refl
-shapes-trees [] (y ∷ ys) h (some st) = absurd h
-shapes-trees (x ∷ xs) [] h (some st) = absurd h
 shapes-trees (x ∷ xs) (y ∷ ys) h (some st) =
-    ap (λ o. trees xs o) (shapes-push x y st h.0 h.1 h.2) ∙ shapes-trees xs ys h.3 (push y st)
+    ap (λ o. trees xs o) (shapes-push x y st h.0.0 h.0.1 h.0.2) ∙ shapes-trees xs ys h.1 (push y st)
+shapes-trees ca0 ca1 h (some st) = absurd h
 
 pub shapes-leaf_span : (xs ys : List Node) → Shapes xs ys → leaf_span xs ≡ leaf_span ys
 shapes-leaf_span [] [] h = refl
-shapes-leaf_span [] (y ∷ ys) h = absurd h
-shapes-leaf_span (x ∷ xs) [] h = absurd h
-shapes-leaf_span (x ∷ xs) (y ∷ ys) h = grind (h.0, h.2, shapes-leaf_span xs ys h.3)
+shapes-leaf_span (x ∷ xs) (y ∷ ys) h = grind (h.0.0, h.0.2, shapes-leaf_span xs ys h.1)
+shapes-leaf_span ca0 ca1 h = absurd h
 
 pub good-shapes : (xs ys : List Node) (k : Mark) → Shapes xs ys → good xs k → good ys k
 good-shapes xs ys k h g =
@@ -206,21 +201,25 @@ good-shapes xs ys k h g =
      ap (λ o. elim o [ | some st ↦ true | none ↦ false ]) (sym (shapes-trees (drop c xs) (drop c ys) (shapes-drop c xs ys h) (some []))) ∙ g.1,
      g.2 ∙ shapes-leaf_span (take c xs) (take c ys) (shapes-take c xs ys h))
 
+-- Same shapes keep the frame.
+pub shapes-get_or : (xs ys : List Node) (i : ℕ) → Shapes xs ys → i < length xs → SameShape (get_or xs i blank) (get_or ys i blank)
+shapes-get_or [] ys i h il = absurd (grind (il))
+shapes-get_or (x ∷ xs) [] i h il = absurd h
+shapes-get_or (x ∷ xs) (y ∷ ys) zero h il = h.0
+shapes-get_or (x ∷ xs) (y ∷ ys) (suc i) h il = shapes-get_or xs ys i h.1 (grind (il))
+
+pub frame-shapes : (b : ℕ) (xs ys : List Node) → Shapes xs ys → frame b xs ys
+frame-shapes b xs ys h = λ i ib il. let r = shapes-get_or xs ys i h il in (sym r.0, sym r.2, sym r.3)
+
 pub keeps-shapes : (b : ℕ) (xs ys : List Node) → Shapes xs ys → keeps b xs ys
 
-keeps-shapes b xs ys h = (grind (shapes-len xs ys h), λ k kb g. good-shapes xs ys k h g)
+keeps-shapes b xs ys h = (grind (shapes-len xs ys h), λ k kb g. good-shapes xs ys k h g, frame-shapes b xs ys h)
 
 -- One node set to another of its shape.
 pub shapes-set : (xs : List Node) (i : ℕ) (n : Node) → ((x : Node) → get_elem? xs i ≡ some x
-    → (Node.leaf x ≡ Node.leaf n) × (Node.descendants x ≡ Node.descendants n) × (Node.span x ≡ Node.span n)) → Shapes xs (set xs i n)
-shapes-set [] i n h = tt
-shapes-set (x ∷ xs) zero n h = let e = h x refl in (e.0, e.1, e.2, shapes-refl xs)
-shapes-set (x ∷ xs) (suc i) n h = (refl, refl, refl, shapes-set xs i n (λ y e. h y e))
-
--- A good mark at or below a kept bound is still good.
-pub keeps-apply : (b : ℕ) (o o' : List Node) (k : Mark) → keeps b o o' → Mark.count k ≤ b → good o k → good o' k
-
-keeps-apply b o o' k h kb g = h.1 k kb g
+    → (Node.leaf x ≡ Node.leaf n) × (Node.descendants x ≡ Node.descendants n) × (Node.span x ≡ Node.span n) × (Node.orig x ≡ Node.orig n))
+    → Shapes xs (set xs i n)
+shapes-set xs i n h = forall2-set SameShape (λ x. (refl, refl, refl, refl)) xs i n h
 
 -- ---- Two leaves that trade bytes (`steal`, #21)
 
@@ -330,7 +329,7 @@ steal-keeps at n s bd =
     elim (dec (stealable at n s)) [
       inr nok ↦
         let e : Stream.out (steal at n s) ≡ out = grind (nok) in
-        (grind (e), λ k nb g. subst (λ o. good o k) (sym e) g)
+        (grind (e), λ k nb g. subst (λ o. good o k) (sym e) g, subst (λ o. frame (at - 1) out o) (sym e) (frame-same (at - 1) out))
     | inl ok ↦
         let p = stealable-at at n s (node_at at s) (node_at (suc at) s) refl refl ok in
         let a = p.0 in
@@ -355,7 +354,10 @@ steal-keeps at n s bd =
          λ k nb gk.
            let gk' : good (P ++ (a ∷ b ∷ C)) k = subst (λ o. good o k) mp.1 gk in
            subst (λ o. good o k) (sym (e ∙ mp.0))
-             (good-steal P C a b (f a) (g b) k p.4 p.5 refl refl refl refl (grind (p.4, p.5, p.6, p.7)) fc (λ c. nb (grind (c, lp, si))) gk'))
+             (good-steal P C a b (f a) (g b) k p.4 p.5 refl refl refl refl (grind (p.4, p.5, p.6, p.7)) fc (λ c. nb (grind (c, lp, si))) gk'),
+         let fr : frame (at - 1) (P ++ (a ∷ b ∷ C)) (P ++ (f a ∷ g b ∷ C)) =
+           subst (λ c. frame c (P ++ (a ∷ b ∷ C)) (P ++ (f a ∷ g b ∷ C))) (lp ∙ omega) (frame-prefix P (a ∷ b ∷ C) (f a ∷ g b ∷ C)) in
+         subst (λ o. frame (at - 1) out o) (sym (e ∙ mp.0)) (subst (λ o. frame (at - 1) o (P ++ (f a ∷ g b ∷ C))) (sym mp.1) fr))
     ]
 
 -- ---- Reading tokens adds leaves (`chunk_step`'s indentation, #21)
@@ -364,10 +366,6 @@ steal-keeps at n s bd =
 abbrev pub all_leaves : List Node → Bool
 all_leaves [] = true
 all_leaves (n ∷ ns) = Node.leaf n && eqb (Node.descendants n) 0 && all_leaves ns
-
-pub all_leaves-app : (xs ys : List Node) → all_leaves xs ≡ true → all_leaves ys ≡ true → all_leaves (xs ++ ys) ≡ true
-all_leaves-app [] ys hx hy = hy
-all_leaves-app (x ∷ xs) ys hx hy = grind (hx, all_leaves-app xs ys (grind (hx)) hy)
 
 -- Leaves are whole trees.
 pub forest-leaves-on : (L : List Node) (T : List Read) → all_leaves L ≡ true → (R : List Read) × (trees L (some T) ≡ some R)
@@ -420,7 +418,7 @@ indents-after-steal floor p out out' (q ∷ qs) h le ab ok =
 
 -- And the marks at or below the floor stay good.
 pub keeps-floor-steal : (floor p : ℕ) (o0 out out' : List Node) → floor < p → keeps floor o0 out → keeps_but p out out' → keeps floor o0 out'
-keeps-floor-steal floor p o0 out out' fp k kb = (grind (k.0, kb.0), λ m mc g. kb.1 m (λ e. grind (e, mc, fp)) (k.1 m mc g))
+keeps-floor-steal floor p o0 out out' fp k kb = (grind (k.0, kb.0), λ m mc g. kb.1 m (λ e. grind (e, mc, fp)) (k.1 m mc g), frame-trans floor (p - 1) o0 out out' (omega (fp)) k.0 k.2 kb.2)
 
 -- Marks kept up to the node count keep the indentations right.
 pub indents-keeps : (floor : ℕ) (out out' : List Node) (ps : List ℕ) → keeps (length out) out out' → indents_ok floor out ps
@@ -489,7 +487,7 @@ keeps-append-leaves b out [] h = subst (λ o. keeps b out o) (sym (append-nil ou
 keeps-append-leaves b out (x ∷ M) h =
     let one = keeps-leaf b out x (grind (h)) (grind (h)) in
     let rest = keeps-append-leaves b (out ++ (x ∷ [])) M (grind (h)) in
-    let both : keeps b out ((out ++ (x ∷ [])) ++ M) = (grind (one.0, rest.0), λ k kb g. rest.1 k kb (one.1 k kb g)) in
+    let both : keeps b out ((out ++ (x ∷ [])) ++ M) = (grind (one.0, rest.0), λ k kb g. rest.1 k kb (one.1 k kb g), frame-trans b b out (out ++ (x ∷ [])) ((out ++ (x ∷ [])) ++ M) (omega) one.0 one.2 rest.2) in
     subst (λ o. keeps b out o) (append_assoc out (x ∷ []) M) both
 
 -- An indentation's tombstone `x` put, then a token read up to: its place is a right indentation.

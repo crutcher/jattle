@@ -10,7 +10,7 @@ from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil, rever
 from std.List use reverse-reverse
 from std.Bool use Bool, cond
 from std.Option use Option, some, none
-from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from std.Path use refl, ap, sym, subst, fun_ext, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, bool, type_error
 from Rattle.base.specs use tuple, of_list, method_error
 from text.TextBytes use bytes
@@ -40,7 +40,10 @@ from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, 
     printed, emit, wrote
 from Rattle.eval.specs.EvalIr use read_global
 from Rattle.eval.specs.Eval use kw_read_error
+use Rattle.lower.crate.proofs.RevalMonad as RM
 use Rattle.lower.specs.Reval as rv
+from Rattle.facts.specs.Lemmas.State use bind-view-assoc, split_step, done, stop as halt, bind_step, bind as st_bind
+from Rattle.facts.specs.Lemmas.Control use mapM, mapM-snoc
 use Rattle.lower.specs.Scopes as sc
 use Rattle.ast.specs as a
 use Rattle.eval.specs.Builtins as b
@@ -60,7 +63,7 @@ from Rattle.lower.specs.Scopes use Res, r_lit, r_quoted, r_head, r_named, r_kw, 
 from Rattle.lower.specs.Desugar use Core, lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app
 from Rattle.lower.specs.Desugar use assign as c_assign
-from std.Bool use ◌&&◌, false≢true
+from std.Bool use ◌&&◌, false≢true, and-eq-true_iff
 
 -- ---- The state relation
 
@@ -157,9 +160,7 @@ abbrev pub NoLocals : List Frame → Type 0
 NoLocals env = (x : List ℕ) → (sc_read env x ≡ global x) × ((v : Res) → sc_write env x v ≡ sc.set_global x v)
 
 pub and-parts : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
-and-parts true true e = (refl, refl)
-and-parts true false e = absurd (false≢true e)
-and-parts false b e = absurd (false≢true e)
+and-parts a b e = (and-eq-true_iff a b).0 e
 
 -- A flat tree resolves to `glob` of it, the state untouched.
 pub res-flat : (known : List (List ℕ)) (env : List Frame) (h : Bool) (c : Core) (st : sc.State) → Flat c ≡ true → NoLocals env
@@ -363,10 +364,6 @@ flat-capply f (c ∷ cs) ff fc =
 abbrev pub FlatAt : ℕ → ℕ → Expr → Type 0
 FlatAt n m x = M4 n x → Flat (dsg m x) ≡ true
 
--- A name desugars to a reference, with any fuel.
-pub flat-sym : (m : ℕ) (x : List ℕ) (sp : a.Span) → Flat (dsg (suc m) (a.sym x sp)) ≡ true
-flat-sym m x sp = refl
-
 -- A call's argument: a keyword argument's value is two levels down.
 pub flat-callarg : (n m : ℕ) (x : Expr) → ((y : Expr) (k : ℕ) → 2 * n ≤ k → FlatAt n k y) → 2 * n + 1 ≤ m
     → CallArg (M4 n) x → Flat (dsg m x) ≡ true
@@ -397,20 +394,15 @@ flat-node n m Block sp args ih le e = flat-capply (c_head Block) (map (dsg m) ar
 flat-node n m Call sp (a.sym f fsp ∷ rest) ih le e =
   grind (e.1, flat-capply (c_head Call) (map (dsg m) (a.sym f fsp ∷ rest)) refl
     (grind (flat-callargs n m rest ih le e.0, le)))
-flat-node n m Call sp other ih le e = absurd e
 flat-node n m Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) ih le e =
   flat-capply (c_head Comparison) (map (dsg m) (x ∷ a.sym op osp ∷ y ∷ rest)) refl
     (grind (ih x m (grind (le)) e.0, ih y m (grind (le)) e.1, flat-chainrest n m rest (λ z. ih z m (grind (le))) (grind (le)) e.2, le))
-flat-node n m Comparison sp other ih le e = absurd e
 flat-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) ih le e = ih v m (grind (le)) e
-flat-node n m (HeadToken Eq) sp other ih le e = absurd e
 flat-node n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) ih le e =
   flat-capply (c_head (HeadToken AmpAmp)) (map (dsg m) (x ∷ y ∷ [])) refl (grind (ih x m (grind (le)) e.0, ih y m (grind (le)) e.1))
-flat-node n m (HeadToken AmpAmp) sp other ih le e = absurd e
 flat-node n m (HeadToken BarBar) sp (x ∷ y ∷ []) ih le e =
   flat-capply (c_head (HeadToken BarBar)) (map (dsg m) (x ∷ y ∷ [])) refl (grind (ih x m (grind (le)) e.0, ih y m (grind (le)) e.1))
-flat-node n m (HeadToken BarBar) sp other ih le e = absurd e
-flat-node n m other sp args ih le e = absurd e
+flat-node n m ca2 sp ca4 ih le e = absurd e
 
 -- A spine of M4's desugars flat.
 pub flat-shape : (n m : ℕ) (h : Expr) (args : List Expr) → ((y : Expr) (k : ℕ) → 2 * n ≤ k → FlatAt n k y)
@@ -504,61 +496,29 @@ pub apply-snoc : (g : Expr) (xs : List Expr) (y : Expr) → a.apply g (xs ++ (y 
 apply-snoc g [] y = refl
 apply-snoc g (x ∷ xs) y = apply-snoc (a.app g x) xs y
 
--- A sequence with one more part: the part after the rest's value.
-pub seq_r-snoc : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (r0 : Res) (rs : List Res) (r : Res) (s : rv.RState)
-    → rv.seq_r go c ((r0 ∷ rs) ++ (r ∷ [])) s
-      ≡ (let q = rv.seq_r go c (r0 ∷ rs) s in elim q.0 [ | rv.value v ↦ go c r q.1 | other ↦ (other, q.1) ])
-seq_r-snoc go c r0 [] r s = refl
-seq_r-snoc go c r0 (r1 ∷ rs) r s =
-  let ih = seq_r-snoc go c r1 rs r in
-  let q = go c r0 s in
-  elim q.0 as (λ z. q.0 ≡ z → rv.seq_r go c ((r0 ∷ r1 ∷ rs) ++ (r ∷ [])) s
-      ≡ (let q2 = rv.seq_r go c (r0 ∷ r1 ∷ rs) s in elim q2.0 [ | rv.value v ↦ go c r q2.1 | other ↦ (other, q2.1) ])) [
-    | rv.value v ↦ λ e. grind (e, ih q.1)
-    | other ↦ λ e. grind (e)
-  ] refl
-
--- `eval`'s bind: a value goes on, an exception stops.
-abbrev pub then_e : Outcome × State → (Value → State → Outcome × State) → Outcome × State
-then_e r k = elim r.0 [ | ok v ↦ k v r.1 | thrown x ↦ (thrown x, r.1) ]
-
 -- Two bound steps, from corresponding outcomes.
 pub bind-out : (K : Value → State → Outcome × State) (L : Value → rv.RState → rv.Flow × rv.RState)
     → ((v : Value) → StepRel (K v) (L v))
     → (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState) → OutRel o fl → Matches s1 rs1
-    → OutRel (then_e (o, s1) K).0 (rv.then_r (fl, rs1) L).0 × Matches (then_e (o, s1) K).1 (rv.then_r (fl, rs1) L).1
+    → OutRel (e.then_o (o, s1) K).0 (rv.then_r (fl, rs1) L).0 × Matches (e.then_o (o, s1) K).1 (rv.then_r (fl, rs1) L).1
 bind-out K L kl (ok v) (rv.value w) s1 rs1 eq m = subst (λ (u : Value). OutRel (K v s1).0 (L u rs1).0 × Matches (K v s1).1 (L u rs1).1) eq (kl v s1 rs1 m)
 bind-out K L kl (thrown x) (rv.threw y) s1 rs1 eq m = (eq, m)
 bind-out K L kl (thrown x) rv.starved s1 rs1 eq m = (eq, m)
-bind-out K L kl (ok v) (rv.threw y) s1 rs1 eq m = absurd eq
-bind-out K L kl (ok v) rv.starved s1 rs1 eq m = absurd eq
-bind-out K L kl (ok v) rv.broke s1 rs1 eq m = absurd eq
-bind-out K L kl (ok v) rv.continued s1 rs1 eq m = absurd eq
-bind-out K L kl (ok v) (rv.returned w) s1 rs1 eq m = absurd eq
-bind-out K L kl (thrown x) (rv.value w) s1 rs1 eq m = absurd eq
-bind-out K L kl (thrown x) rv.broke s1 rs1 eq m = absurd eq
-bind-out K L kl (thrown x) rv.continued s1 rs1 eq m = absurd eq
-bind-out K L kl (thrown x) (rv.returned w) s1 rs1 eq m = absurd eq
+bind-out K L kl o fl s1 rs1 eq m = absurd eq
 
 pub bind-corr : (A : State → Outcome × State) (B : rv.RState → rv.Flow × rv.RState)
     (K : Value → State → Outcome × State) (L : Value → rv.RState → rv.Flow × rv.RState)
-    → StepRel A B → ((v : Value) → StepRel (K v) (L v)) → StepRel (λ s. then_e (A s) K) (λ rs. rv.then_r (B rs) L)
+    → StepRel A B → ((v : Value) → StepRel (K v) (L v)) → StepRel (λ s. e.then_o (A s) K) (λ rs. rv.then_r (B rs) L)
 bind-corr A B K L ab kl = λ s rs m. let r = ab s rs m in bind-out K L kl (A s).0 (B rs).0 (A s).1 (B rs).1 r.0 r.1
 
 -- `seq_r`'s step, as a bind.
+-- A sequence with one more statement at the end is the sequence, then it (`bind-view-assoc`).
 pub seq_r-then : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (z : Res) (zs : List Res) (r : Res) (s : rv.RState)
     → rv.seq_r go c ((z ∷ zs) ++ (r ∷ [])) s ≡ rv.then_r (rv.seq_r go c (z ∷ zs) s) (λ v rs1. go c r rs1)
-seq_r-then go c z zs r s =
-  let q = rv.seq_r go c (z ∷ zs) s in
-  seq_r-snoc go c z zs r s ∙ (elim q.0 as (λ w. q.0 ≡ w → (elim w [ | rv.value v ↦ go c r q.1 | other ↦ (other, q.1) ])
-      ≡ rv.then_r (w, q.1) (λ v rs1. go c r rs1)) [
-    | rv.value v ↦ λ e. refl
-    | rv.threw y ↦ λ e. refl
-    | rv.broke ↦ λ e. refl
-    | rv.continued ↦ λ e. refl
-    | rv.returned v ↦ λ e. refl
-    | rv.starved ↦ λ e. refl
-  ] refl)
+seq_r-then go c z [] r s = refl
+seq_r-then go c z (z1 ∷ zs) r s =
+  ap (λ q. rv.then_r (go c z s) q) (fun_ext (λ v. fun_ext (λ s1. seq_r-then go c z1 zs r s1)))
+  ∙ sym (bind-view-assoc rv.flow_value (go c z s) (λ v s1. rv.seq_r go c (z1 ∷ zs) s1) (λ v rs1. go c r rs1))
 
 -- A nonempty list reversed is nonempty.
 pub rev-nonempty : {A : Type 0} (x : A) (xs : List A) → (z : A) × (zs : List A) × (reverse (x ∷ xs) ≡ z ∷ zs)
@@ -581,7 +541,7 @@ seq-corr ev go c h sp (y ∷ y2 ∷ ys) (r ∷ r2 ∷ rs) pr = λ s rs1 m.
     (λ v s1. ev y s1) (λ v rs2. go c r rs2) ih (λ v. pr.0) s rs1 m in
   let ae : a.apply (a.head h sp) (reverse (y ∷ y2 ∷ ys)) ≡ a.app (a.apply (a.head h sp) (reverse (y2 ∷ ys))) y =
     ap (a.apply (a.head h sp)) (reverse-cons y (y2 ∷ ys)) ∙ apply-snoc (a.head h sp) (reverse (y2 ∷ ys)) y in
-  let ee : e.seq ev (a.apply (a.head h sp) (reverse (y ∷ y2 ∷ ys))) s ≡ then_e (e.seq ev (a.apply (a.head h sp) (reverse (y2 ∷ ys))) s) (λ v s1. ev y s1) =
+  let ee : e.seq ev (a.apply (a.head h sp) (reverse (y ∷ y2 ∷ ys))) s ≡ e.then_o (e.seq ev (a.apply (a.head h sp) (reverse (y2 ∷ ys))) s) (λ v s1. ev y s1) =
     ap (λ z. e.seq ev z s) ae in
   let rn = rev-nonempty r2 rs in
   let re : rv.seq_r go c (reverse (r ∷ r2 ∷ rs)) rs1 ≡ rv.then_r (rv.seq_r go c (reverse (r2 ∷ rs)) rs1) (λ v rs2. go c r rs2) =
@@ -635,10 +595,10 @@ or-corr ev gx gy h sp x y sx sy = λ s rs m.
 
 -- ---- Calls (layer 4d)
 
--- Argument values gathered: the same values, or an exception as a stop with a corresponding flow.
+-- Argument values gathered: the same values, or an exception with a corresponding flow.
 abbrev pub VRel : e.Got → rv.Vals → Type 0
-VRel (e.got vs) (rv.got ws) = vs ≡ ws
-VRel (e.threw x) (rv.stopped fl) = OutRel (thrown x) fl
+VRel (ok vs) (rv.value ws) = vs ≡ ws
+VRel (thrown x) fl = OutRel (thrown x) (rv.vals_flow fl)
 VRel g v = ⊥
 
 abbrev pub VStep : (State → e.Got × State) → (rv.RState → rv.Vals × rv.RState) → Type 0
@@ -647,74 +607,28 @@ VStep ev go = (s : State) (rs : rv.RState) → Matches s rs → VRel (ev s).0 (g
 -- One more value gathered, last.
 pub values_r-snoc : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (rs : List Res) (r : Res) (s : rv.RState)
     → rv.values_r go c (rs ++ (r ∷ [])) s
-      ≡ (let q = rv.values_r go c rs s in elim q.0 [
-          | rv.got ws ↦ let p = go c r q.1 in elim p.0 [ | rv.value v ↦ (rv.got (ws ++ (v ∷ [])), p.1) | other ↦ (rv.stopped other, p.1) ]
-          | rv.stopped fl ↦ (rv.stopped fl, q.1)
-        ])
-values_r-snoc go c [] r s =
-  let p = go c r s in
-  elim p.0 as (λ z. p.0 ≡ z → rv.values_r go c (r ∷ []) s
-      ≡ (elim z [ | rv.value v ↦ (rv.got (v ∷ []), p.1) | other ↦ (rv.stopped other, p.1) ])) [
-    | rv.value v ↦ λ eq. grind (eq)
-    | other ↦ λ eq. grind (eq)
-  ] refl
-values_r-snoc go c (r0 ∷ rs) r s =
-  let p0 = go c r0 s in
-  let ih = values_r-snoc go c rs r in
-  elim p0.0 as (λ z. p0.0 ≡ z → rv.values_r go c ((r0 ∷ rs) ++ (r ∷ [])) s
-      ≡ (let q = rv.values_r go c (r0 ∷ rs) s in elim q.0 [
-          | rv.got ws ↦ let p = go c r q.1 in elim p.0 [ | rv.value v ↦ (rv.got (ws ++ (v ∷ [])), p.1) | other ↦ (rv.stopped other, p.1) ]
-          | rv.stopped fl ↦ (rv.stopped fl, q.1)
-        ])) [
-    | rv.value v0 ↦ λ eq.
-        let q = rv.values_r go c rs p0.1 in
-        elim q.0 as (λ w. q.0 ≡ w → rv.values_r go c ((r0 ∷ rs) ++ (r ∷ [])) s
-            ≡ (let q2 = rv.values_r go c (r0 ∷ rs) s in elim q2.0 [
-                | rv.got ws ↦ let p = go c r q2.1 in elim p.0 [ | rv.value v ↦ (rv.got (ws ++ (v ∷ [])), p.1) | other ↦ (rv.stopped other, p.1) ]
-                | rv.stopped fl ↦ (rv.stopped fl, q2.1)
-              ])) [
-          | rv.got ws ↦ λ e2.
-              let p = go c r q.1 in
-              elim p.0 as (λ u. p.0 ≡ u → rv.values_r go c ((r0 ∷ rs) ++ (r ∷ [])) s
-                  ≡ (let q2 = rv.values_r go c (r0 ∷ rs) s in elim q2.0 [
-                      | rv.got ws2 ↦ let p2 = go c r q2.1 in elim p2.0 [ | rv.value v ↦ (rv.got (ws2 ++ (v ∷ [])), p2.1) | other ↦ (rv.stopped other, p2.1) ]
-                      | rv.stopped fl ↦ (rv.stopped fl, q2.1)
-                    ])) [
-                | rv.value v ↦ λ e3. grind (eq, ih p0.1, e2, e3)
-                | other ↦ λ e3. grind (eq, ih p0.1, e2, e3)
-              ] refl
-          | rv.stopped fl ↦ λ e2. grind (eq, ih p0.1, e2)
-        ] refl
-    | other ↦ λ eq. grind (eq)
-  ] refl
+      ≡ st_bind (mapM rv.flow-core (go c) rs) (λ ws. st_bind (go c r) (λ v s2. (rv.value (ws ++ (v ∷ [])), s2))) s
+values_r-snoc go c rs r s = ap (λ m. m s) (mapM-snoc rv.flow-core (go c) rs r)
 
 -- One more value gathered, from corresponding outcomes.
 pub vstep-out : (vs ws : List Value) (o : Outcome) (fl : rv.Flow) (s2 : State) (rs2 : rv.RState) → vs ≡ ws → OutRel o fl → Matches s2 rs2
-    → VRel (elim o [ | ok v ↦ e.got (vs ++ (v ∷ [])) | thrown x ↦ e.threw x ])
-           (elim fl [ | rv.value v ↦ rv.got (ws ++ (v ∷ [])) | other ↦ rv.stopped other ]) × Matches s2 rs2
+    → VRel (elim o [ | ok v ↦ ok (vs ++ (v ∷ [])) | thrown x ↦ thrown x ])
+           (split_step (rv.flow_split fl) rs2 (λ v s3. (rv.value (ws ++ (v ∷ [])), s3))).0 × Matches s2 (split_step (rv.flow_split fl) rs2 (λ v s3. (rv.value (ws ++ (v ∷ [])), s3))).1
 vstep-out vs ws (ok v) (rv.value w) s2 rs2 e1 e2 m = (grind (e1, e2), m)
 vstep-out vs ws (thrown x) (rv.threw y) s2 rs2 e1 e2 m = (e2, m)
 vstep-out vs ws (thrown x) rv.starved s2 rs2 e1 e2 m = (e2, m)
-vstep-out vs ws (ok v) (rv.threw y) s2 rs2 e1 e2 m = absurd e2
-vstep-out vs ws (ok v) rv.starved s2 rs2 e1 e2 m = absurd e2
-vstep-out vs ws (ok v) rv.broke s2 rs2 e1 e2 m = absurd e2
-vstep-out vs ws (ok v) rv.continued s2 rs2 e1 e2 m = absurd e2
-vstep-out vs ws (ok v) (rv.returned w) s2 rs2 e1 e2 m = absurd e2
-vstep-out vs ws (thrown x) (rv.value w) s2 rs2 e1 e2 m = absurd e2
-vstep-out vs ws (thrown x) rv.broke s2 rs2 e1 e2 m = absurd e2
-vstep-out vs ws (thrown x) rv.continued s2 rs2 e1 e2 m = absurd e2
-vstep-out vs ws (thrown x) (rv.returned w) s2 rs2 e1 e2 m = absurd e2
+vstep-out vs ws o fl s2 rs2 e1 e2 m = absurd e2
 
 -- The values so far, then one more, from corresponding gathers.
 pub vouter-out : (A : State → Outcome × State) (B : rv.RState → rv.Flow × rv.RState) → StepRel A B
     → (g : e.Got) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
-    → VRel (elim g [ | e.got vs ↦ elim (A s1).0 [ | ok v ↦ e.got (vs ++ (v ∷ [])) | thrown x ↦ e.threw x ] | e.threw x ↦ e.threw x ])
-           (elim vv [ | rv.got ws ↦ elim (B rs1).0 [ | rv.value v ↦ rv.got (ws ++ (v ∷ [])) | other ↦ rv.stopped other ] | rv.stopped fl ↦ rv.stopped fl ])
-      × Matches (elim g [ | e.got vs ↦ (A s1).1 | e.threw x ↦ s1 ]) (elim vv [ | rv.got ws ↦ (B rs1).1 | rv.stopped fl ↦ rs1 ])
-vouter-out A B ab (e.got vs) (rv.got ws) s1 rs1 eq m = let r = ab s1 rs1 m in vstep-out vs ws (A s1).0 (B rs1).0 (A s1).1 (B rs1).1 eq r.0 r.1
-vouter-out A B ab (e.threw x) (rv.stopped fl) s1 rs1 eq m = (eq, m)
-vouter-out A B ab (e.got vs) (rv.stopped fl) s1 rs1 eq m = absurd eq
-vouter-out A B ab (e.threw x) (rv.got ws) s1 rs1 eq m = absurd eq
+    → VRel (elim g [ | ok vs ↦ elim (A s1).0 [ | ok v ↦ ok (vs ++ (v ∷ [])) | thrown x ↦ thrown x ] | thrown x ↦ thrown x ])
+           (split_step (rv.flow_split vv) rs1 (λ ws s2. split_step (rv.flow_split (B s2).0) (B s2).1 (λ v s3. (rv.value (ws ++ (v ∷ [])), s3)))).0
+      × Matches (elim g [ | ok vs ↦ (A s1).1 | thrown x ↦ s1 ]) (split_step (rv.flow_split vv) rs1 (λ ws s2. split_step (rv.flow_split (B s2).0) (B s2).1 (λ v s3. (rv.value (ws ++ (v ∷ [])), s3)))).1
+vouter-out A B ab (ok vs) (rv.value ws) s1 rs1 eq m = let r = ab s1 rs1 m in vstep-out vs ws (A s1).0 (B rs1).0 (A s1).1 (B rs1).1 eq r.0 r.1
+vouter-out A B ab (thrown x) (rv.threw y) s1 rs1 eq m = (eq, m)
+vouter-out A B ab (thrown x) rv.starved s1 rs1 eq m = (eq, m)
+vouter-out A B ab ca3 ca4 s1 rs1 eq m = absurd eq
 
 -- A call's argument values, after its callee: `eval`'s `values` over the spine against `values_r`
 -- over the translations, the lists reversed for the induction.
@@ -732,8 +646,7 @@ values-corr ev go c h sp c0 (y ∷ ys) (r ∷ rs) pr = λ s rs1 m.
     ap (λ l. a.apply (a.head h sp) (c0 ∷ l)) (reverse-cons y ys) ∙ apply-snoc (a.head h sp) (c0 ∷ reverse ys) y ∙ ap (λ z. a.app z y) aa.2 in
   let re : rv.values_r go c (reverse (r ∷ rs)) rs1 ≡ _ = ap (λ l. rv.values_r go c l rs1) (reverse-cons r rs) ∙ values_r-snoc go c (reverse rs) r rs1 in
   grind (o, ae, aa.2, re)
-values-corr ev go c h sp c0 [] (r ∷ rs) pr = absurd pr
-values-corr ev go c h sp c0 (y ∷ ys) [] pr = absurd pr
+values-corr ev go c h sp c0 ca6 ca7 pr = absurd pr
 
 abbrev pub EachR : (Res → Type 0) → List Res → Type 0
 EachR P [] = Unit {0}
@@ -784,9 +697,9 @@ named-out n vs ws s1 rs1 eq m =
 -- A value called on the gathered values: what it returns and prints, alike. A builtin's function, or a
 -- type that converts, is that builtin by its name (#667).
 pub call-out : (v : Value) (g : e.Got) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
-    → OutRel (elim g [ | e.got vs ↦ (e.value_call v vs s1).0 | e.threw x ↦ thrown x ]) (rv.value_vals v (vv, rs1)).0
-      × Matches (elim g [ | e.got vs ↦ (e.value_call v vs s1).1 | e.threw x ↦ s1 ]) (rv.value_vals v (vv, rs1)).1
-call-out v (e.got vs) (rv.got ws) s1 rs1 eq m =
+    → OutRel (elim g [ | ok vs ↦ (e.value_call v vs s1).0 | thrown x ↦ thrown x ]) (rv.value_vals v (vv, rs1)).0
+      × Matches (elim g [ | ok vs ↦ (e.value_call v vs s1).1 | thrown x ↦ s1 ]) (rv.value_vals v (vv, rs1)).1
+call-out v (ok vs) (rv.value ws) s1 rs1 eq m =
   elim (eqb (b.value_op v) 0) as (λ q. eqb (b.value_op v) 0 ≡ q
       → OutRel (e.value_call v vs s1).0 (rv.value_call_r v ws rs1).0 × Matches (e.value_call v vs s1).1 (rv.value_call_r v ws rs1).1) [
     | true ↦ λ z. (grind (z), grind (m, z))
@@ -794,9 +707,9 @@ call-out v (e.got vs) (rv.got ws) s1 rs1 eq m =
         let r = named-out (b.canon (b.value_op v)) vs ws s1 rs1 eq m in
         (grind (r.0, z), grind (r.1, z))
   ] refl
-call-out v (e.threw x) (rv.stopped fl) s1 rs1 eq m = (eq, m)
-call-out v (e.got vs) (rv.stopped fl) s1 rs1 eq m = absurd eq
-call-out v (e.threw x) (rv.got ws) s1 rs1 eq m = absurd eq
+call-out v (thrown x) (rv.threw y) s1 rs1 eq m = (eq, m)
+call-out v (thrown x) rv.starved s1 rs1 eq m = (eq, m)
+call-out v ca1 ca2 s1 rs1 eq m = absurd eq
 
 -- A call with no keyword argument: the callee's value first (as Julia 1.14 reads it, #667), then the
 -- arguments' values in order, then the value called.
@@ -916,15 +829,15 @@ chain-apply ev hd x o y (z ∷ ys) s =
 -- The first comparison and the links after it, as binds.
 pub chain-first : (ev : Expr → State → Outcome × State) (h : Head) (sp osp : a.Span) (x y : Expr) (op : List ℕ) (P : List Expr) (s : State)
     → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
-      ≡ then_e (ev x s) (λ v s1. then_e (ev y s1) (λ w s2.
+      ≡ e.then_o (ev x s) (λ v s1. e.then_o (ev y s1) (λ w s2.
           finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))
 chain-first ev h sp osp x y op P s =
   elim (ev x s).0 as (λ o1. (ev x s).0 ≡ o1 → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
-      ≡ then_e (o1, (ev x s).1) (λ v s1. then_e (ev y s1) (λ w s2.
+      ≡ e.then_o (o1, (ev x s).1) (λ v s1. e.then_o (ev y s1) (λ w s2.
           finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))) [
     | ok v ↦ λ e1. elim (ev y (ev x s).1).0 as (λ o2. (ev y (ev x s).1).0 ≡ o2
           → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
-            ≡ then_e (ok v, (ev x s).1) (λ v0 s1. then_e (ev y s1) (λ w s2.
+            ≡ e.then_o (ok v, (ev x s).1) (λ v0 s1. e.then_o (ev y s1) (λ w s2.
                 finL (linksE ev (e.compared w (e.named_call op (v0 ∷ w ∷ []) s2).0) P (e.named_call op (v0 ∷ w ∷ []) s2).1)))) [
         | ok w ↦ λ e2. grind (e1, e2)
         | thrown z ↦ λ e2. grind (e1, e2, linksE-stopped ev (thrown z) P (ev y (ev x s).1).1)
@@ -942,7 +855,7 @@ pub chain-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Re
 chain-corr ev go c h sp osp x y op op2 rx ry P Q sx sy eq cp = λ s rs m.
   let lc = links-corr ev go c P Q cp in
   let b = bind-corr (ev x) (go c rx)
-    (λ v s1. then_e (ev y s1) (λ w s2. finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))
+    (λ v s1. e.then_o (ev y s1) (λ w s2. finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))
     (λ v s1. rv.then_r (go c ry s1) (λ w s2. rv.then_r (rv.op_r (global op2) v w s2) (λ t s3. rv.links_r go c w t Q s3))) sx
     (λ v. bind-corr (ev y) (go c ry)
       (λ w s2. finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1))
@@ -1010,15 +923,15 @@ has_kw-apply-true g (x ∷ xs) k =
 
 -- A pass's result against `args_r`'s: both go on, or the same exception as a stop.
 abbrev pub VOut : Outcome → rv.Vals → Type 0
-VOut (ok v) (rv.got ws) = v ≡ v
-VOut (thrown x) (rv.stopped fl) = OutRel (thrown x) fl
+VOut (ok v) (rv.value ws) = v ≡ v
+VOut (thrown x) fl = OutRel (thrown x) (rv.vals_flow fl)
 VOut o vv = ⊥
 
 pub vout-cons : (o : Outcome) (w : Value) (vv : rv.Vals) → VOut o vv → VOut o (rv.cons_vals w vv)
-vout-cons (ok v) w (rv.got ws) p = p
-vout-cons (thrown x) w (rv.stopped fl) p = p
-vout-cons (ok v) w (rv.stopped fl) p = absurd p
-vout-cons (thrown x) w (rv.got ws) p = absurd p
+vout-cons (ok v) w (rv.value ws) p = p
+vout-cons (thrown x) w (rv.threw y) p = p
+vout-cons (thrown x) w rv.starved p = p
+vout-cons ca0 w ca2 p = absurd p
 
 -- Pass `m` over the arguments `L` does what `args_r` does over `xs`.
 abbrev pub PassRel : (Expr → State → Outcome × State) → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx
@@ -1046,7 +959,7 @@ stepE ev m L (thrown x) s1 = (thrown x, s1)
 
 abbrev pub stepR : (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → List rv.RArg → rv.Flow → rv.RState → rv.Vals × rv.RState
 stepR go c xs (rv.value v) rs1 = (rv.cons_vals v (rv.args_r go c xs rs1).0, (rv.args_r go c xs rs1).1)
-stepR go c xs other rs1 = (rv.stopped other, rs1)
+stepR go c xs other rs1 = (rv.stop_vals other, rs1)
 
 -- One read now, from corresponding outcomes.
 pub later-out : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
@@ -1060,15 +973,7 @@ later-out ev go c m L xs pr (ok w) (rv.value v) s1 rs1 eq mt =
   let r = pr s1 rs1 mt in (vout-cons (passL ev m L s1).0 v (rv.args_r go c xs rs1).0 r.0, r.1)
 later-out ev go c m L xs pr (thrown x) (rv.threw y) s1 rs1 eq mt = (eq, mt)
 later-out ev go c m L xs pr (thrown x) rv.starved s1 rs1 eq mt = (eq, mt)
-later-out ev go c m L xs pr (ok w) (rv.threw y) s1 rs1 eq mt = absurd eq
-later-out ev go c m L xs pr (ok w) rv.starved s1 rs1 eq mt = absurd eq
-later-out ev go c m L xs pr (ok w) rv.broke s1 rs1 eq mt = absurd eq
-later-out ev go c m L xs pr (ok w) rv.continued s1 rs1 eq mt = absurd eq
-later-out ev go c m L xs pr (ok w) (rv.returned u) s1 rs1 eq mt = absurd eq
-later-out ev go c m L xs pr (thrown x) (rv.value v) s1 rs1 eq mt = absurd eq
-later-out ev go c m L xs pr (thrown x) rv.broke s1 rs1 eq mt = absurd eq
-later-out ev go c m L xs pr (thrown x) rv.continued s1 rs1 eq mt = absurd eq
-later-out ev go c m L xs pr (thrown x) (rv.returned u) s1 rs1 eq mt = absurd eq
+later-out ev go c m L xs pr o fl s1 rs1 eq mt = absurd eq
 
 -- An argument read in this pass, where it is used.
 pub passrel-later : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
@@ -1101,8 +1006,8 @@ argof-nokw other h = refl
 -- values and positional arguments `prep_r` keeps do what passes 1 and 2 do.
 abbrev pub PrepOut : (Expr → State → Outcome × State) → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx
     → List Expr → Outcome → rv.Prep → Type 0
-PrepOut ev go c L (ok v) (rv.prepped ks ps) = PassRel ev go c 1 L ks × PassRel ev go c 2 L ps
-PrepOut ev go c L (thrown x) (rv.halted fl) = OutRel (thrown x) fl
+PrepOut ev go c L (ok v) (rv.value kp) = PassRel ev go c 1 L kp.0 × PassRel ev go c 2 L kp.1
+PrepOut ev go c L (thrown x) fl = OutRel (thrown x) (rv.prep_flow fl)
 PrepOut ev go c L o p = ⊥
 
 abbrev pub PrepRel : (Expr → State → Outcome × State) → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx
@@ -1116,26 +1021,26 @@ pub prep-kw : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res �
     → ((ks : List rv.RArg) → PassRel ev go c 1 L ks → PassRel ev go c 1 (y ∷ L) (x ∷ ks))
     → ((ps : List rv.RArg) → PassRel ev go c 2 L ps → PassRel ev go c 2 (y ∷ L) ps)
     → PrepOut ev go c L o p → PrepOut ev go c (y ∷ L) o (rv.add_kw_r x (p, st)).0 × ((rv.add_kw_r x (p, st)).1 ≡ st)
-prep-kw ev go c y L x (ok v) (rv.prepped ks ps) st f1 f2 po = ((f1 ks po.0, f2 ps po.1), refl)
-prep-kw ev go c y L x (thrown z) (rv.halted fl) st f1 f2 po = (po, refl)
-prep-kw ev go c y L x (ok v) (rv.halted fl) st f1 f2 po = absurd po
-prep-kw ev go c y L x (thrown z) (rv.prepped ks ps) st f1 f2 po = absurd po
+prep-kw ev go c y L x (ok v) (rv.value kp) st f1 f2 po = ((f1 kp.0 po.0, f2 kp.1 po.1), refl)
+prep-kw ev go c y L x (thrown z) (rv.threw yy) st f1 f2 po = (po, refl)
+prep-kw ev go c y L x (thrown z) rv.starved st f1 f2 po = (po, refl)
+prep-kw ev go c y L x ca6 ca7 st f1 f2 po = absurd po
 
 pub prep-pos : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (y : Expr) (L : List Expr) (x : rv.RArg) (o : Outcome) (p : rv.Prep) (st : rv.RState)
     → ((ks : List rv.RArg) → PassRel ev go c 1 L ks → PassRel ev go c 1 (y ∷ L) ks)
     → ((ps : List rv.RArg) → PassRel ev go c 2 L ps → PassRel ev go c 2 (y ∷ L) (x ∷ ps))
     → PrepOut ev go c L o p → PrepOut ev go c (y ∷ L) o (rv.add_pos_r x (p, st)).0 × ((rv.add_pos_r x (p, st)).1 ≡ st)
-prep-pos ev go c y L x (ok v) (rv.prepped ks ps) st f1 f2 po = ((f1 ks po.0, f2 ps po.1), refl)
-prep-pos ev go c y L x (thrown z) (rv.halted fl) st f1 f2 po = (po, refl)
-prep-pos ev go c y L x (ok v) (rv.halted fl) st f1 f2 po = absurd po
-prep-pos ev go c y L x (thrown z) (rv.prepped ks ps) st f1 f2 po = absurd po
+prep-pos ev go c y L x (ok v) (rv.value kp) st f1 f2 po = ((f1 kp.0 po.0, f2 kp.1 po.1), refl)
+prep-pos ev go c y L x (thrown z) (rv.threw yy) st f1 f2 po = (po, refl)
+prep-pos ev go c y L x (thrown z) rv.starved st f1 f2 po = (po, refl)
+prep-pos ev go c y L x ca6 ca7 st f1 f2 po = absurd po
 
 -- `prep_r` after an argument it evaluates.
 abbrev pub stepP : (rv.RArg → rv.Prep × rv.RState → rv.Prep × rv.RState) → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx
     → List lw.CallArg → rv.Flow → rv.RState → rv.Prep × rv.RState
 stepP add go c cs (rv.value w) rs1 = add (rv.rnow w) (rv.prep_r go c cs rs1)
-stepP add go c cs other rs1 = (rv.halted other, rs1)
+stepP add go c cs other rs1 = (rv.stop_prep other, rs1)
 
 pub stepE-eq : (ev : Expr → State → Outcome × State) (m : ℕ) (L : List Expr) (o : Outcome) (s1 : State)
     → stepE ev m L o s1 ≡ elim o [ | ok w ↦ passL ev m L s1 | thrown x ↦ (thrown x, s1) ]
@@ -1144,7 +1049,7 @@ stepE-eq ev m L (thrown x) s1 = refl
 
 pub stepP-eq : (add : rv.RArg → rv.Prep × rv.RState → rv.Prep × rv.RState) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (cs : List lw.CallArg) (fl : rv.Flow) (rs1 : rv.RState)
-    → stepP add go c cs fl rs1 ≡ elim fl [ | rv.value w ↦ add (rv.rnow w) (rv.prep_r go c cs rs1) | other ↦ (rv.halted other, rs1) ]
+    → stepP add go c cs fl rs1 ≡ elim fl [ | rv.value w ↦ add (rv.rnow w) (rv.prep_r go c cs rs1) | other ↦ (rv.stop_prep other, rs1) ]
 stepP-eq add go c cs (rv.value w) rs1 = refl
 stepP-eq add go c cs (rv.threw x) rs1 = refl
 stepP-eq add go c cs rv.starved rs1 = refl
@@ -1167,15 +1072,7 @@ now-out ev go c y L cs add pr ha (ok w) (rv.value v) s1 rs1 eq mt =
   (ad.0, subst (λ z. Matches (passL ev 0 L s1).1 z) (sym ad.1) r.1)
 now-out ev go c y L cs add pr ha (thrown x) (rv.threw z) s1 rs1 eq mt = (eq, mt)
 now-out ev go c y L cs add pr ha (thrown x) rv.starved s1 rs1 eq mt = (eq, mt)
-now-out ev go c y L cs add pr ha (ok w) (rv.threw z) s1 rs1 eq mt = absurd eq
-now-out ev go c y L cs add pr ha (ok w) rv.starved s1 rs1 eq mt = absurd eq
-now-out ev go c y L cs add pr ha (ok w) rv.broke s1 rs1 eq mt = absurd eq
-now-out ev go c y L cs add pr ha (ok w) rv.continued s1 rs1 eq mt = absurd eq
-now-out ev go c y L cs add pr ha (ok w) (rv.returned u) s1 rs1 eq mt = absurd eq
-now-out ev go c y L cs add pr ha (thrown x) (rv.value v) s1 rs1 eq mt = absurd eq
-now-out ev go c y L cs add pr ha (thrown x) rv.broke s1 rs1 eq mt = absurd eq
-now-out ev go c y L cs add pr ha (thrown x) rv.continued s1 rs1 eq mt = absurd eq
-now-out ev go c y L cs add pr ha (thrown x) (rv.returned u) s1 rs1 eq mt = absurd eq
+now-out ev go c y L cs add pr ha o fl s1 rs1 eq mt = absurd eq
 
 -- A positional argument, in pass 0.
 pub prep-corr-pos : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
@@ -1264,12 +1161,12 @@ abbrev pub kwcallL : (Expr → State → Outcome × State) → List ℕ → List
 kwcallL ev f L s = topE ev f L (passL ev 0 L s).0 (passL ev 0 L s).1
 
 abbrev pub midR : (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → List ℕ → List rv.RArg → rv.Vals → rv.RState → rv.Flow × rv.RState
-midR go c f ps (rv.got kv) rs1 = rv.kw_fin f (rv.args_r go c ps rs1).0 (rv.args_r go c ps rs1).1
-midR go c f ps (rv.stopped fl) rs1 = (fl, rs1)
+midR go c f ps (rv.value kv) rs1 = rv.kw_fin f (rv.args_r go c ps rs1).0 (rv.args_r go c ps rs1).1
+midR go c f ps other rs1 = (rv.vals_flow other, rs1)
 
 abbrev pub topR : (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → List ℕ → rv.Prep → rv.RState → rv.Flow × rv.RState
-topR go c f (rv.prepped ks ps) rs1 = midR go c f ps (rv.args_r go c ks rs1).0 (rv.args_r go c ks rs1).1
-topR go c f (rv.halted fl) rs1 = (fl, rs1)
+topR go c f (rv.value kp) rs1 = midR go c f kp.1 (rv.args_r go c kp.0 rs1).0 (rv.args_r go c kp.0 rs1).1
+topR go c f other rs1 = (rv.prep_flow other, rs1)
 
 -- `eval`'s keyword call over the spine is the passes over the arguments.
 pub kwcall-apply : (ev : Expr → State → Outcome × State) (f : List ℕ) (h : Head) (sp : a.Span) (c0 : Expr) (L : List Expr) (s : State)
@@ -1285,43 +1182,43 @@ pub kw_r-eq : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c :
 kw_r-eq go c f cs s bc =
   let P = rv.prep_r go c cs s in
   elim P.0 as (λ z. P.0 ≡ z → rv.kw_r go c f cs s ≡ topR go c f z P.1) [
-    | rv.halted fl ↦ λ ep. grind (ep)
-    | rv.prepped ks ps ↦ λ ep.
-        let K = rv.args_r go c ks P.1 in
-        elim K.0 as (λ w. K.0 ≡ w → rv.kw_r go c f cs s ≡ topR go c f (rv.prepped ks ps) P.1) [
-          | rv.stopped fl ↦ λ ek. grind (ep, ek)
-          | rv.got kv ↦ λ ek. grind (ep, ek, bc, tuple-invoke (kv ++ []) K.1, append-nil kv)
+    | halt sx ↦ λ ep. grind (ep)
+    | rv.value kp ↦ λ ep.
+        let K = rv.args_r go c kp.0 P.1 in
+        elim K.0 as (λ w. K.0 ≡ w → rv.kw_r go c f cs s ≡ topR go c f (rv.value kp) P.1) [
+          | halt sx ↦ λ ek. grind (ep, ek)
+          | rv.value kv ↦ λ ek. grind (ep, ek, bc, tuple-invoke (kv ++ []) K.1, append-nil kv)
         ] refl
   ] refl
 
 -- The last part: pass 2 against the positional arguments read, then the callee's read and the same error (#700).
 pub fin-out : (f : List ℕ) (o : Outcome) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → eqb (b.op_of f) 0 ≡ false
     → VOut o vv → Matches s1 rs1 → OutRel (e.kw_last f o s1).0 (rv.kw_fin f vv rs1).0 × Matches (e.kw_last f o s1).1 (rv.kw_fin f vv rs1).1
-fin-out f (ok u) (rv.got pv) s1 rs1 nz vo m = (grind (read-agrees f s1 rs1 m), m)
-fin-out f (thrown x) (rv.stopped fl) s1 rs1 nz vo m = (vo, m)
-fin-out f (ok u) (rv.stopped fl) s1 rs1 nz vo m = absurd vo
-fin-out f (thrown x) (rv.got pv) s1 rs1 nz vo m = absurd vo
+fin-out f (ok u) (rv.value pv) s1 rs1 nz vo m = (grind (read-agrees f s1 rs1 m), m)
+fin-out f (thrown x) (rv.threw y) s1 rs1 nz vo m = (vo, m)
+fin-out f (thrown x) rv.starved s1 rs1 nz vo m = (vo, m)
+fin-out f ca1 ca2 s1 rs1 nz vo m = absurd vo
 
 pub mid-out : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (f : List ℕ) (L : List Expr) (ps : List rv.RArg) → PassRel ev go c 2 L ps → eqb (b.op_of f) 0 ≡ false
     → (o : Outcome) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → VOut o vv → Matches s1 rs1
     → OutRel (midE ev f L o s1).0 (midR go c f ps vv rs1).0 × Matches (midE ev f L o s1).1 (midR go c f ps vv rs1).1
-mid-out ev go c f L ps p2 nz (ok w) (rv.got kv) s1 rs1 vo m =
+mid-out ev go c f L ps p2 nz (ok w) (rv.value kv) s1 rs1 vo m =
   let r = p2 s1 rs1 m in fin-out f (passL ev 2 L s1).0 (rv.args_r go c ps rs1).0 (passL ev 2 L s1).1 (rv.args_r go c ps rs1).1 nz r.0 r.1
-mid-out ev go c f L ps p2 nz (thrown x) (rv.stopped fl) s1 rs1 vo m = (vo, m)
-mid-out ev go c f L ps p2 nz (ok w) (rv.stopped fl) s1 rs1 vo m = absurd vo
-mid-out ev go c f L ps p2 nz (thrown x) (rv.got kv) s1 rs1 vo m = absurd vo
+mid-out ev go c f L ps p2 nz (thrown x) (rv.threw y) s1 rs1 vo m = (vo, m)
+mid-out ev go c f L ps p2 nz (thrown x) rv.starved s1 rs1 vo m = (vo, m)
+mid-out ev go c f L ps p2 nz ca8 ca9 s1 rs1 vo m = absurd vo
 
 pub top-out : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (f : List ℕ) (L : List Expr) → eqb (b.op_of f) 0 ≡ false
     → (o : Outcome) (p : rv.Prep) (s1 : State) (rs1 : rv.RState) → PrepOut ev go c L o p → Matches s1 rs1
     → OutRel (topE ev f L o s1).0 (topR go c f p rs1).0 × Matches (topE ev f L o s1).1 (topR go c f p rs1).1
-top-out ev go c f L nz (ok v) (rv.prepped ks ps) s1 rs1 po m =
+top-out ev go c f L nz (ok v) (rv.value kp) s1 rs1 po m =
   let r = po.0 s1 rs1 m in
-  mid-out ev go c f L ps po.1 nz (passL ev 1 L s1).0 (rv.args_r go c ks rs1).0 (passL ev 1 L s1).1 (rv.args_r go c ks rs1).1 r.0 r.1
-top-out ev go c f L nz (thrown x) (rv.halted fl) s1 rs1 po m = (po, m)
-top-out ev go c f L nz (ok v) (rv.halted fl) s1 rs1 po m = absurd po
-top-out ev go c f L nz (thrown x) (rv.prepped ks ps) s1 rs1 po m = absurd po
+  mid-out ev go c f L kp.1 po.1 nz (passL ev 1 L s1).0 (rv.args_r go c kp.0 rs1).0 (passL ev 1 L s1).1 (rv.args_r go c kp.0 rs1).1 r.0 r.1
+top-out ev go c f L nz (thrown x) (rv.threw y) s1 rs1 po m = (po, m)
+top-out ev go c f L nz (thrown x) rv.starved s1 rs1 po m = (po, m)
+top-out ev go c f L nz ca6 ca7 s1 rs1 po m = absurd po
 
 -- A call with keyword arguments, of a builtin, with no `parameters` block: `eval`'s three passes
 -- against `kw_r`, the same exception first, or the same `MethodError`, since no builtin takes keywords.
@@ -1424,13 +1321,11 @@ pub atom-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → M4No
 atom-node n m Toplevel sp args e0 = atomic-capply (c_head Toplevel) (map (dsg m) args) refl
 atom-node n m Block sp args e0 = atomic-capply (c_head Block) (map (dsg m) args) refl
 atom-node n m Call sp (a.sym f fsp ∷ rest) e0 = grind (e0.1, atomic-capply (c_head Call) (map (dsg m) (a.sym f fsp ∷ rest)) refl)
-atom-node n m Call sp other e0 = absurd e0
 atom-node n m Comparison sp args e0 = atomic-capply (c_head Comparison) (map (dsg m) args) refl
 atom-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) e0 = refl
-atom-node n m (HeadToken Eq) sp other e0 = absurd e0
 atom-node n m (HeadToken AmpAmp) sp args e0 = atomic-capply (c_head (HeadToken AmpAmp)) (map (dsg m) args) refl
 atom-node n m (HeadToken BarBar) sp args e0 = atomic-capply (c_head (HeadToken BarBar)) (map (dsg m) args) refl
-atom-node n m other sp args e0 = absurd e0
+atom-node n m ca2 sp ca4 e0 = absurd e0
 
 pub atom-shape : (n m : ℕ) (h : Expr) (args : List Expr) → M4Spine (M4 n) h args
     → atomic (shape (dsg m) h args) ≡ e.is_atom (a.apply h args)
@@ -1461,13 +1356,11 @@ pub sort-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → M4No
 sort-node n m Toplevel sp args e0 = sort-generic Toplevel (map (dsg m) args) refl
 sort-node n m Block sp args e0 = sort-generic Block (map (dsg m) args) refl
 sort-node n m Call sp (a.sym f fsp ∷ rest) e0 = grind (e0.1, sort-generic Call (map (dsg m) (a.sym f fsp ∷ rest)) refl)
-sort-node n m Call sp other e0 = absurd e0
 sort-node n m Comparison sp args e0 = sort-generic Comparison (map (dsg m) args) refl
 sort-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) e0 = refl
-sort-node n m (HeadToken Eq) sp other e0 = absurd e0
 sort-node n m (HeadToken AmpAmp) sp args e0 = sort-generic (HeadToken AmpAmp) (map (dsg m) args) refl
 sort-node n m (HeadToken BarBar) sp args e0 = sort-generic (HeadToken BarBar) (map (dsg m) args) refl
-sort-node n m other sp args e0 = absurd e0
+sort-node n m ca2 sp ca4 e0 = absurd e0
 
 pub sort-shape : (n m : ℕ) (h : Expr) (args : List Expr) → M4Spine (M4 n) h args
     → lw.sort_arg (glob (shape (dsg m) h args)) ≡ lw.i_pos (glob (shape (dsg m) h args))
@@ -1513,8 +1406,7 @@ pub pairs-snoc : (ev : Expr → State → Outcome × State) (go : Res → rv.RSt
     → PairRel ev go (L ++ (y ∷ [])) (R ++ (r ∷ []))
 pairs-snoc ev go [] [] y r pr st = (st, tt)
 pairs-snoc ev go (x ∷ L) (q ∷ R) y r pr st = (pr.0, pairs-snoc ev go L R y r pr.1 st)
-pairs-snoc ev go [] (q ∷ R) y r pr st = absurd pr
-pairs-snoc ev go (x ∷ L) [] y r pr st = absurd pr
+pairs-snoc ev go ca2 ca3 y r pr st = absurd pr
 
 pub pairs-rev : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
     (L : List Expr) (R : List Res) → PairRel ev go L R → PairRel ev go (reverse L) (reverse R)
@@ -1523,8 +1415,7 @@ pairs-rev ev go (x ∷ L) (q ∷ R) pr =
   subst (λ z. PairRel ev go z (reverse (q ∷ R))) (sym (reverse-cons x L))
     (subst (λ z. PairRel ev go (reverse L ++ (x ∷ [])) z) (sym (reverse-cons q R))
       (pairs-snoc ev go (reverse L) (reverse R) x q (pairs-rev ev go L R pr.1) pr.0))
-pairs-rev ev go [] (q ∷ R) pr = absurd pr
-pairs-rev ev go (x ∷ L) [] pr = absurd pr
+pairs-rev ev go ca2 ca3 pr = absurd pr
 
 -- ---- The induction (layer 5b)
 
@@ -1555,10 +1446,6 @@ pub each-zero : (L : List Expr) → EachE (CallArg (M4 zero)) L → L ≡ []
 each-zero [] e0 = refl
 each-zero (a.app (a.app a.kw (a.sym k sp)) v ∷ L) e0 = absurd e0.0
 each-zero (y ∷ L) e0 = absurd e0.0
-
-pub each-m4-zero : (L : List Expr) → EachE (M4 zero) L → L ≡ []
-each-m4-zero [] e0 = refl
-each-m4-zero (y ∷ L) e0 = absurd e0.0
 
 -- A chain's later arguments and their translations.
 pub chainpairs-of : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState) (P : Expr → Type 0) (m : ℕ)
@@ -1938,15 +1825,7 @@ runs-of ci p (thrown x) (rv.threw y) s1 rs1 eq m rf =
   inr (rf.0, rv.RState.process rs1,
    (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (thrown z), rv.RState.process rs1)) (sym eq) (rf.1 f)), m)
 runs-of ci p (thrown x) rv.starved s1 rs1 eq m rf = inl eq
-runs-of ci p (ok v) (rv.threw y) s1 rs1 eq m rf = absurd eq
-runs-of ci p (ok v) rv.starved s1 rs1 eq m rf = absurd eq
-runs-of ci p (ok v) rv.broke s1 rs1 eq m rf = absurd eq
-runs-of ci p (ok v) rv.continued s1 rs1 eq m rf = absurd eq
-runs-of ci p (ok v) (rv.returned u) s1 rs1 eq m rf = absurd eq
-runs-of ci p (thrown x) (rv.value w) s1 rs1 eq m rf = absurd eq
-runs-of ci p (thrown x) rv.broke s1 rs1 eq m rf = absurd eq
-runs-of ci p (thrown x) rv.continued s1 rs1 eq m rf = absurd eq
-runs-of ci p (thrown x) (rv.returned u) s1 rs1 eq m rf = absurd eq
+runs-of ci p o fl s1 rs1 eq m rf = absurd eq
 
 -- The fuel a lowered statement's `reval` has inside its block: `lw.fuel` less one.
 abbrev pub inner_fuel : ℕ
@@ -2041,7 +1920,7 @@ ProgRuns xs v p (thrown y) s1 = (y ≡ stack_overflow)
 
 -- `run_stmts` after its first statement's step.
 abbrev pub afterOne : ℕ → List Expr → Step → Ended × Process
-afterOne F xs st = elim st [ | go_on w q ↦ run_stmts F w xs q | stop x q ↦ (x, q) ]
+afterOne F xs st = elim st.0 [ | done w ↦ run_stmts F w xs st.1 | halt x ↦ (x, st.1) ]
 
 -- A first statement that goes on, then the rest.
 pub prog-cons : (x : Expr) (xs : List Expr) (v w : Value) (p q : Process) (k : ℕ) → ((f : ℕ) → run_one (k + f) x p ≡ go_on w q)

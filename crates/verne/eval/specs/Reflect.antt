@@ -17,7 +17,9 @@ from Rattle.types.types use Nominal, builtins-INT64, builtins-FLOAT64, builtins-
 use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, length
-from Rattle.eval.specs.Process use Process, Defs, printed, set_defs, set_dh, Cell
+from Rattle.eval.specs.Process use Process, Defs, printed, set_defs, set_dh, Cell, process_dh
+from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
+from Rattle.facts.specs.Lemmas.Reader use magnify
 from native.List use set
 from Rattle.types.specs.Show use show_type, is_any
 from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
@@ -300,16 +302,23 @@ print_fuel = 1152921504606846976
 abbrev pub heap_args : List Cell → List ℕ → List Value → Option (List Value)
 heap_args h n vs = cond ((eqb (b.op_of n) 25 || eqb (b.op_of n) 26) && b.refs_in vs) (materialize_all print_fuel h [] vs) (some vs)
 
+-- A builtin in any state whose definitions and heap the lens `dh` sees (#864): a process operation
+-- zoomed onto them; any other a read of the heap through `magnify` (`print`'s arguments, `heap_args`),
+-- then the call on what it gives, with what it prints written by `pr`. `run_builtin` (a process) and
+-- `eval`'s `named_call` (the tree evaluator's state) are its instances.
+abbrev pub run_builtin_at : {S : Type 0} → Lens S (Defs × List Cell) → (List ℕ → S → S) → List ℕ → List Value → S → Outcome × S
+run_builtin_at dh pr n vs s = cond (b.proc_op (b.op_of n))
+  (zoom dh (λ q. call_process n vs q.0 q.1) s)
+  (elim (magnify dh (λ q. heap_args q.1 n vs) s) [
+    | some ws ↦ (b.call_full n ws, pr (b.printed n ws) s)
+    | none ↦ (thrown unsupported, s)
+  ])
+
 -- The builtin named `n` on `vs`, in process `p`: a process operation on its definitions and heap; any
 -- other on its values alone (`b.call_full`, `print`'s arguments read from the heap), with what it
 -- prints written.
 abbrev pub run_builtin : List ℕ → List Value → Process → Outcome × Process
-run_builtin n vs p = cond (b.proc_op (b.op_of n))
-  ((call_process n vs (Process.defs p) (Process.heap p)).0, set_dh (call_process n vs (Process.defs p) (Process.heap p)).1 p)
-  (elim (heap_args (Process.heap p) n vs) [
-    | some ws ↦ (b.call_full n ws, printed (b.printed n ws) p)
-    | none ↦ (thrown unsupported, p)
-  ])
+run_builtin n vs p = run_builtin_at process_dh printed n vs p
 
 -- ---- `Core.apply_type` (#655, #739), on the definitions: `eval_ir`'s `apply_type_m`, and a curly
 -- value's (#740, layer 4)

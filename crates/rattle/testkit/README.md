@@ -1,11 +1,13 @@
 # testkit: what the testing libraries share
 
-`testkit` is the bottom of the testing stack: a `Recorder` of a test's failures, and `Rng`, a seeded
-generator of random numbers. It re-exports `Text` and `report` from [`show`](../show), so tests keep
-writing `testkit::Text`. [`check`](../check) and [`expect`](../expect) are built on it.
+`testkit` is the bottom of the testing stack: the test runner (`Env`, `Log`, `Failure`), a `Recorder`
+of a test's failures, and `Rng`, a seeded generator of random numbers. It re-exports `Text` and
+`report` from [`show`](../show), so tests keep writing `testkit::Text`. [`check`](../check) and [`expect`](../expect) are built on it.
 
-**Use it when** a test records failures and returns its exit status (`Recorder`), or needs
-reproducible random numbers outside `check`'s choice stream (`Rng`).
+**Use it when** a test's body should run where it can't print, panic or (if it says so) loop: give it
+to `Env::check`, and its checks go into a `Log` as data (the runner, #943, ADR 0003/0001). `Recorder`
+is the older way, for a test that records failures and prints them itself; `Rng` gives reproducible
+random numbers outside `check`'s choice stream.
 
 **Not for** generating test values: `check`'s generators draw from a stream that shrinks, and `Rng`'s
 numbers don't. Nor for checking values: `expect`'s matchers say what was expected and found.
@@ -14,6 +16,12 @@ numbers don't. Nor for checking values: `expect`'s matchers say what was expecte
 
 | Item | What it does |
 |---|---|
+| `Env::new()`, `with_seed(seed)` | A test's environment: the default seed is 1. |
+| `Env::check(self, body) -> Log` | Runs `body(&mut Log, &mut Rng) -> Result<(), Failure>` with a fresh log and a generator seeded from the environment; an `Err`'s failure is the log's last. Total, never panics, does no I/O. |
+| `Log::expect(ok, message)` | A check: if `ok` is false, records a failure that says `message`. Prints nothing. |
+| `Log::fail(message)`, `failures()`, `text()` | Records a failure; how many; what they say, one to a line. |
+| `Log::finish(self) -> u8` | The host: prints the failures and a count to standard error, and gives the exit status (0 if none). `#[partial]`, since it prints. |
+| `Failure::new(text)`, `message(bytes)`, `text()` | Why a body stopped, as a value: return it as `Err` to end the body. |
 | `Recorder::new()` | A recorder with no failures. |
 | `Recorder::fail(&mut self, message)` | Prints `message` to standard error, and counts a failure. `#[partial]`, since it prints. |
 | `Recorder::failures(&self)` | How many failures it has recorded. |
@@ -26,15 +34,31 @@ numbers don't. Nor for checking values: `expect`'s matchers say what was expecte
 
 - **A `Recorder` is linear.** It has no `Drop`, so a test must `finish` it, and can't record a
   failure and forget to fail. To read the count and still finish, call `failures()` first.
-- **Everything is total** except `Recorder::fail`, which prints.
+- **Everything is total and never panics** except `Recorder::fail` and `Log::finish`, which print.
+- **The body's environment:** `check` does no I/O, so a body that prints is refused at build. In a
+  `#![never_panics]` crate a body can't panic either. A body is total only if it says so
+  (`total_if { ⊤ }` on the closure) or is a named function in a `#![total]` crate: a generic
+  function's `#[total]` can't ask it of its closure (Rattle note #959). A total body that runs
+  another body needs that one total too.
+- **A `Log` can be dropped,** unlike a `Recorder`: finishing it is the test's job, as its result.
 
 ## How it is checked
 
-- **Proofs:** totality, and `below`'s bound.
+- **Proofs:** totality and panic freedom; `below`'s bound; `Log::expect` leaves the log as it was when its
+  check passes and records a failure when it doesn't, and `finish` gives 0 exactly when nothing failed.
 - **Tests:** `crates/rattle/testkit/tests`, in a package of its own because it uses `expect`, which is built
-  on `testkit`: `Rng` is reproducible and in range, and an empty recorder finishes with 0.
+  on `testkit`: `Rng` is reproducible and in range, and an empty recorder finishes with 0. The runner's
+  tests run on the runner, checking inner runs' logs: a passing body records nothing, each failed check
+  is one failure with its message, an `Err` ends the body and comes last, and the seed decides the
+  draws.
+- **Plants refused:** `check` dropping the `Err`, `fail` losing its newline (tests fail); `expect`
+  inverted (its contract); a body that prints (the build).
+- **Not proved:** that `check` records the body's `Err` (its contract can't name the closure's
+  result); the tests cover it.
 
 ## Pitfalls
 
 - **Dropping a `Recorder` is a build error** ("a value that can't be dropped is lost here"): `finish`
   it, on every path.
+- **`total_if { ⊤ }` on an outer body** asks it of every body run inside: give the inner closure the
+  clause too, or the build leaves a `check-…-ends` goal.

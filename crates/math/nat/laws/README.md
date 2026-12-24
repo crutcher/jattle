@@ -1,7 +1,7 @@
 # laws: the laws of nat's `Nat`, as property tests
 
 This package states the laws of [`nat`](../README.md)'s operations as [`check`](../../../rattle/check/README.md)
-properties, written with [`expect`](../../../rattle/expect/README.md)'s `note!` and `verify_that!`. It is a
+properties, written with [`expect`](../../../rattle/expect/README.md)'s `note!` and `verify_that_why!`. It is a
 crate of tests only, apart from `nat`, so that `nat` itself stays `#![total]` (the crate's own
 comment). Its numbers come from [`nat_testing`](../testing/src/lib.rt), which is built on `nat`, so
 as a test dependency of `nat` it would be a build cycle ([PITFALLS](../../../../docs/PITFALLS.md)).
@@ -36,7 +36,7 @@ bazel test //crates/math/nat/laws:laws_test
 
 `laws` runs every property with `check_all!` at 500 cases, seed 1, so a run is reproducible. A
 failure prints `property NAME fails (seed 1, case K)`, the shrunk choices, the same stream as
-Rattle source to keep with `check_kept`, the values `note!` drew, and the `verify_that!` that
+Rattle source to keep with `check_kept`, the values `note!` drew, and the `verify_that_why!` that
 failed with both sides.
 
 ## How it is checked

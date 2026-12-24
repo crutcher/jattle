@@ -1,0 +1,157 @@
+//! The test runner (#943, ADR 0003/0001): a test's body runs in a stronger environment than
+//! `#[test]` gives, and one host prints what it found.
+//!
+//! - **The body** is a closure (or a named function) given to `Env::check`. `check` is total, never
+//!   panics and does no I/O, so the body can't print, and in a `#![never_panics]` crate it can't panic.
+//!   Its checks go into a `Log` as data; it ends early by returning `Err(Failure)`.
+//! - **The host** is `Log::finish`, the one function here that prints. It writes each failure to
+//!   standard error and gives the test's exit status.
+//!
+//! A body is total only if it says so (`total_if { ⊤ }` on the closure) or is a named function in a
+//! `#![total]` crate: a generic function's `#[total]` can't ask it of its closure (Rattle note #959).
+//!
+//! ```
+//! #[test]
+//! #[partial]
+//! fn adds_up() -> u8 panics_only_if { ⊤ } always io { ⊤ } {
+//!     Env::new().with_seed(7).check(|log: &mut Log, rng: &mut Rng| -> Result<(), Failure>
+//!         total_if { ⊤ }
+//!     {
+//!         log.expect(rng.below(10) < 10, b"below stays below");
+//!         Ok(())
+//!     }).finish()
+//! }
+//! ```
+
+use crate::Rng;
+use show::{report, Text};
+
+/// Why a test's body stopped: what failed, as text. A value, never printed by the body.
+#[derive(Drop)]
+pub struct Failure {
+    text: Text,
+}
+
+impl Failure {
+    /// A failure that says `text`.
+    pub fn new(text: Text) -> Failure {
+        Failure { text }
+    }
+
+    /// A failure that says `message`.
+    pub fn message(message: &[u8]) -> Failure {
+        let mut text = Text::new();
+        text.push(message);
+        Failure { text }
+    }
+
+    /// What it says.
+    pub fn text(&self) -> &Text {
+        &self.text
+    }
+}
+
+/// The failures of a test's body, kept as data: nothing here prints. `finish` is the host that does.
+#[derive(Drop)]
+pub struct Log {
+    failures: u64,
+    text: Text,
+}
+
+impl Log {
+    pub fn new() -> Log
+        ensures { result.failures ≡ 0 }
+    {
+        Log { failures: 0, text: Text::new() }
+    }
+
+    /// Records a failure that says `message`.
+    pub fn fail(&mut self, message: &Text)
+        ensures { 0 < self.new.failures }
+    {
+        self.text.push_text(message);
+        self.text.push_byte(b'\n');
+        self.failures = self.failures.saturating_add(1);
+        if self.failures == 0 {
+            self.failures = 1;
+        }
+    }
+
+    /// A check: if `ok` is false, records a failure that says `message`.
+    pub fn expect(&mut self, ok: bool, message: &[u8])
+        ensures { ok ≡ true → self.new.failures ≡ self.old.failures }
+        ensures { ok ≡ false → 0 < self.new.failures }
+    {
+        if !ok {
+            let mut text = Text::new();
+            text.push(message);
+            self.fail(&text);
+        }
+    }
+
+    /// How many failures it holds.
+    pub fn failures(&self) -> u64
+        ensures { result ≡ self.now.failures }
+    {
+        self.failures
+    }
+
+    /// What its failures say, one to a line.
+    pub fn text(&self) -> &Text {
+        &self.text
+    }
+
+    /// The host: writes the failures to standard error, and gives the test's exit status, 0 if
+    /// nothing failed and 1 if something did.
+    #[partial]
+    pub fn finish(self) -> u8
+        ensures { (result ≡ 0) ↔ (self.failures ≡ 0) }
+        always io { ⊤ }
+    {
+        let Log { failures, text } = self;
+        if failures == 0 {
+            return 0;
+        }
+        report(text.bytes());
+        let mut summary = Text::new();
+        summary.push_decimal(failures);
+        summary.push(b" check(s) failed\n");
+        report(summary.bytes());
+        1
+    }
+}
+
+/// A test's environment: its options, then `check`, which runs the body.
+#[derive(Clone, Copy)]
+pub struct Env {
+    seed: u64,
+}
+
+impl Env {
+    /// The default environment: seed 1.
+    pub fn new() -> Env {
+        Env { seed: 1 }
+    }
+
+    /// The same, with the random generator seeded with `seed`.
+    pub fn with_seed(self, seed: u64) -> Env
+        ensures { result.seed ≡ seed }
+    {
+        Env { seed }
+    }
+
+    /// Runs `body` with a fresh log and a generator seeded from the environment, and gives the log.
+    /// If the body returns `Err`, its failure is the log's last. Total, never panics, does no I/O.
+    pub fn check<F: FnOnce(&mut Log, &mut Rng) -> Result<(), Failure> + Unconditional + Drop>(self, body: F) -> Log {
+        let mut log = Log::new();
+        let mut rng = Rng::new(self.seed);
+        match body(&mut log, &mut rng) {
+            Ok(()) => {}
+            Err(failure) => {
+                let Failure { text } = failure;
+                log.fail(&text);
+            }
+        }
+        log
+    }
+}
