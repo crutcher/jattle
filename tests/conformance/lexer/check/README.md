@@ -35,6 +35,8 @@ failure names the file (`lex/numbers.jl: differs`), then `differs at token T, by
 - **Proofs:** `Lexes`, the comparison, is proved like any library: `proofs/Invariants.antt` holds its
   loop invariants, and it slices the `.tokens` text only within `testfiles`' spans. No unproved code
   runs in this test.
+- **Marks:** `#![total]` and `#![never_panics]` (#950): each loop has a measure. The test prints
+  through `corpus::run`, so it is `#[partial]`.
 - **Planted:** a changed `.tokens` line was seen to fail with the file, the token, the byte and both
   windows, and to pass again when restored (#218).
 - **The expectations:** presubmit reruns `regenerate.sh` with the reference Julia and fails if any

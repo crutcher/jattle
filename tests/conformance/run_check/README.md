@@ -46,7 +46,10 @@ bazel test //tests/conformance/run_check:run_test --test_output=errors
 
 ## How it is checked
 
-- **Tested only:** the checker is test code, and unproved. A changed expectation (`globals.out`'s
-  `202` as `203`) made it fail, naming the program and both outputs.
+- **Proved marks:** the crate is `#![total]` and `#![never_panics]` (#950). Each checker's `agrees` ends
+  whenever two more locks may be taken (`total_if { 2 < this-call.lock_limit }`), because `cli`'s
+  `interpret_deep` runs the program on a thread of its own. The tests print, so they are `#[partial]`.
+- **Tested:** a changed expectation (`globals.out`'s `202` as `203`) made it fail, naming the program
+  and both outputs.
 - **The expectations:** presubmit regenerates them from the reference Julia, so they can't drift from
   Julia's.
