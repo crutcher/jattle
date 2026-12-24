@@ -170,6 +170,10 @@ belongs to.
 - **`&mut` and macros:** `&mut $why` fails when the argument is itself a `&mut` parameter. Take a
   `&mut` expression.
 - **Macros from another crate** are imported by name: `use expect::{expect_that_pure, …}`.
+- **No macro can write a closure's `total_if`** (#1116): Rattle's `docs/MACROS.md` forbids a
+  contract written in a body, or in another crate. So there is no `body!` for the runner's closure
+  header, and the error is a misleading "syntax error" at the `macro_rules!`. `ladder.ts`'s passes
+  write the header (Rattle note #942).
 - **IO in a `#![total]` crate:** a test that prints is `#[partial]`, and so is a `Property::holds`
   that calls `check`'s generators. A test with `assert_that_panics!` declares `always io { ⊤ }` and `panics_only_if { ⊤ }`.
 - **A generator's value is a fact only if the generator says so:** `check`'s `Gen` has `gives`, and
