@@ -19,7 +19,8 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
    - **A report channel.** A failure has to be printed from a test, and in Rattle that means a test with `io` clauses (`println!` needs `#[unconfined]`). The one place that writes is `report`, now in the `show` crate (#168), which `testkit` re-exports.
    - **A recorder of failures,** which is linear, so it can't be dropped with failures unreported.
    - **A deterministic generator of random numbers** (`splitmix64`), seeded.
-2. **`expect`** (M3): matchers and `expect_that!`/`assert_that!` over the kit's recorder. See [the matchers](#the-matchers-expect).
+   - **The runner** (#943, [ADR 0005](../../adr/0005-test-environments/README.md)): `Env::check` runs a test's body where it can't print, and in a `#![never_panics]` crate can't panic; its checks go into a pure `Log`, and `Log::finish` is the one host that prints. A body that says `total_if { ⊤ }` can't loop either.
+2. **`expect`** (M3): matchers and the checks: `verify_that_pure!`/`expect_that_pure!` on the runner, `verify_that_why!` for properties, `expect_that_io!`/`assert_that_panics!` over the kit's recorder. See [the matchers](#the-matchers-expect).
 3. **`check`** (#105): property tests over the kit.
    - **One stream of choices.** Generators draw bounded words from it, and the stream is the test case.
    - **Shrinking works on the stream,** so no generator needs a shrinker of its own, and a shrunk case is always one that the generator can make.
@@ -43,7 +44,7 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
 | `Nat`, `BigInt`, `BigFloat` | Numbers, `Vec<u64>` limbs | Equality and order, and the value printed in the failure: `Nat` and `BigInt` implement `PartialEq`, `Ord` and `Show` (in decimal) themselves (#172, #174). |
 | Lowering and the interpreter | IR, values, `Result`s of Julia errors | `ok`, `err`, `some`, `none`, a field of a struct, and matchers of their own. |
 | Diagnostics | Messages, as bytes or `&str` | `starts_with`, `ends_with`, `contains_substring`. |
-| Proved tests | Anything | A matcher's result as a fact: `eq(3).matches(&x)` is true only if `x ≡ 3`, and code after `assert_that!` knows that the value matched. |
+| Proved tests | Anything | A matcher's result as a fact: `eq(3).matches(&x)` is true only if `x ≡ 3`, and code after `assert_that_panics!` or `verify_that_pure!(…)?` knows that the value matched. |
 | Tests in a `#![total]` crate (`syntax`, `nat`) | | Matching is total. Printing isn't, so a test that prints is `#[partial]`. |
 
 ### Design
@@ -51,15 +52,17 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
 - **A matcher is a generic struct**, with no `dyn` and no closure. `Matcher<T>` has a ghost member `spec : Self → T → Bool`, and `matches` ensures `result ≡ spec self.now actual.now`. So `eq(x)`'s spec is `PartialEq`'s `eq a x`, and a proof sees through it.
 - **Text has no contract.** `describe(positive, out)` says what the matcher wants, or with `positive` false what it rules out, such as "is equal to 3" and "isn't equal to 3". `not` just flips it. `explain(actual, out)` says why this value did or didn't match. By default that is "which " and the description that holds.
 - **`Show` prints values,** into a `Text`. Both live in the `show` crate (#168), not here, so a type's own crate can implement `Show`: Rattle enforces the orphan rule, and a production crate shouldn't depend on a test library. A list of bytes prints as `b"text"`, and anything else as `[a, b]`, since `show_list` is a method that `u8` overrides.
-- **Three ways to check, over one function that writes the failure.**
-  - `verify_that!(why, actual, matcher)` writes the failure into `why`, a `&mut Text`, and returns the result. It is for `check`'s properties and for testing matchers.
-  - `expect_that!(&mut recorder, actual, matcher)` reports the failure, records it, and returns the result. The test goes on, and fails when it returns `recorder.finish()`.
-  - `assert_that!(actual, matcher)` reports the failure and aborts. After it, the spec holds.
+- **The checks, over one function that writes the failure.** Each name's suffix says its environment (`expect`'s README has the full table).
+  - `verify_that_pure!(actual, matcher)` gives `Result<(), Failure>`: with `?` in a runner's body it ends the body, and after it the spec holds. `expect_that_pure!(log, actual, matcher)` records the failure in the `Log` and goes on. Neither prints.
+  - `prove_that!(actual, matcher)` is proved at build where it's written; nothing happens at run time.
+  - `verify_that_why!(why, actual, matcher)` writes the failure into `why`, a `&mut Text`, and returns the result. It is for `check`'s properties and for testing matchers.
+  - `expect_that_io!(&mut recorder, actual, matcher)` reports the failure, records it, and returns the result. The test goes on, and fails when it returns `recorder.finish()`.
+  - `assert_that_panics!(actual, matcher)` reports the failure and aborts. After it, the spec holds.
 
   A failure reads:
 
   ```
-  crates/verne/lexer/src/lexer.rt:120: expect_that!(tokens.len(), eq(3))
+  crates/verne/lexer/src/lexer.rt:120: expect_that_io!(tokens.len(), eq(3))
     Expected: is equal to 3
       Actual: 4,
         which isn't equal to 3
@@ -73,16 +76,16 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
 
 | Where | Shape | What it becomes |
 |---|---|---|
-| `nat/laws`, every property | Draw values, print each into `why` with a helper (`put`), then return a conjunction of `.equal(..)` tests. A failure says only which values were drawn. | `note!(why, a, b)` prints the drawn values through `Show`, and each check is `verify_that!(why, .., eq(..))`, so a failure says which law failed and both sides. |
+| `nat/laws`, every property | Draw values, print each into `why` with a helper (`put`), then return a conjunction of `.equal(..)` tests. A failure says only which values were drawn. | `note!(why, a, b)` prints the drawn values through `Show`, and each check is `verify_that_why!(why, .., eq(..))`, so a failure says which law failed and both sides. |
 | `nat/laws` | One test that runs every property with one recorder and one config. | Left to `check` (#132). |
-| `check`'s tests | `falsify` gives `Option<(Vec<u64>, u64)>`, and the test asserts `matches!(found, Some(_))`, then the stream's length and each choice. | `assert_that!(found, some((elements_are![eq(1000)], anything())))`: a tuple of matchers matches a tuple (#52). |
-| `show`'s tests (from `testkit`) | Text is printed for a person to read, and nothing checks it. | `expect_that!(&mut recorder, text.bytes(), eq(b"..."))`, as `expect`'s own tests do. |
-| `syntax`'s tests | Bare `assert!`s on `bool`s, and a conformance test that compares token lines in Python. | `crates/verne/syntax/matchers`: tokens with their text, `tok` and `tokens_are!` (#53); green trees and `tree_is`, which shows the smallest subtree that differs (#54). Both conformance tests report through `expect_that!`. |
+| `check`'s tests | `falsify` gives `Option<(Vec<u64>, u64)>`, and the test asserts `matches!(found, Some(_))`, then the stream's length and each choice. | `assert_that_panics!(found, some((elements_are![eq(1000)], anything())))`: a tuple of matchers matches a tuple (#52). |
+| `show`'s tests (from `testkit`) | Text is printed for a person to read, and nothing checks it. | `expect_that_io!(&mut recorder, text.bytes(), eq(b"..."))`, as `expect`'s own tests do. |
+| `syntax`'s tests | Bare `assert!`s on `bool`s, and a conformance test that compares token lines in Python. | `crates/verne/syntax/matchers`: tokens with their text, `tok` and `tokens_are!` (#53); green trees and `tree_is`, which shows the smallest subtree that differs (#54). Both conformance tests report through `expect_that_io!`. |
 | Tests of messages (`expect`'s own) | A text that should read exactly so, where the line number is part of it. | `let line = line!();` beside the check, and the expected text built with it. |
 
 So beside the generic matchers, there are these helpers:
 
-- **`note!(why, a, b)`** (#50) writes `a = ..., b = ...` into a property's `why`, through `Show`. It is how a property says what it drew. Its checks are then `verify_that!(why, ..) && verify_that!(why, ..)`, as `expect`'s test `a_property_checks_with_matchers` does with `check` itself.
+- **`note!(why, a, b)`** (#50) writes `a = ..., b = ...` into a property's `why`, through `Show`. It is how a property says what it drew. Its checks are then `verify_that_why!(why, ..) && verify_that_why!(why, ..)`, as `expect`'s test `a_property_checks_with_matchers` does with `check` itself.
 - **Tuples of matchers** (#52) match tuples, so a pair from a search or a generator needs no field matcher.
 - **A number equal to this one, with both printed** (#127) is just `eq`, once the number has `PartialEq` and `Show`. A type with an equality of its own, such as `Nat`'s `equal`, gets a small matcher of its own (the README says how).
 - **Token and tree matchers** (#53, #54) live in `crates/verne/syntax/matchers`, a crate beside `syntax` (a crate's tests can't depend on a crate that depends on it), with the lexer's tests. Tokens are matched with their text, so a failure shows the source. They are built on `elements_are!`, `all_of!` and `field`.

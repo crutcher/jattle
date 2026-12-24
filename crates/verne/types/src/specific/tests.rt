@@ -6,98 +6,72 @@ use crate::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NU
 use crate::fast::is_subtype_fast;
 use crate::normal::{tuple_of, union_of};
 use crate::{builtins, intern, well_formed, Decl, Node};
-
-/// A node's handle in the store.
-#[partial]
-fn put(store: &mut Vec<Node>, n: Node) -> u32 {
-    let h = intern(store, n);
-    assert!(h < 4294967296);
-    h as u32
-}
-
-/// A tuple in normal form; `va` its `Vararg`'s element type.
-#[partial]
-fn tup(store: &mut Vec<Node>, xs: &[u32], va: Option<u32>) -> u32 {
-    match tuple_of(store, xs, va) {
-        Some(h) => {
-            assert!(h < 4294967296);
-            h as u32
-        }
-        None => panic!(),
-    }
-}
-
-/// A union in normal form.
-#[partial]
-fn uni(store: &mut Vec<Node>, ds: &[Decl], xs: &[u32]) -> u32 {
-    match union_of(store, ds, xs) {
-        Some(h) => {
-            assert!(h < 4294967296);
-            h as u32
-        }
-        None => panic!(),
-    }
-}
+use expect::{prove_true, verify_true_pure};
+use crate::testing::{put, tup, union};
+use testkit::{Env, Failure, Log, Rng};
 
 /// `a` more specific than `b`, and `b` than `a`.
 #[partial]
-fn both(s: &[Node], ds: &[Decl], a: u32, b: u32) -> (bool, bool) {
-    assert!(s.len() <= 4294967296);
-    assert!(well_formed(s));
-    (more_specific(s, ds, a, b), more_specific(s, ds, b, a))
+fn both(s: &[Node], ds: &[Decl], a: u32, b: u32) -> Result<(bool, bool), Failure> {
+    verify_true_pure!(s.len() <= 4294967296)?;
+    verify_true_pure!(well_formed(s))?;
+    Ok((more_specific(s, ds, a, b), more_specific(s, ds, b, a)))
 }
 
 #[test]
 #[partial]
-fn orders_as_julia()
+fn orders_as_julia() -> u8
     always io { ⊤ }
 {
-    let ds = builtins();
-    let mut s: Vec<Node> = Vec::new();
-    let any = put(&mut s, Node::Any);
-    let bottom = put(&mut s, Node::Bottom);
-    let int = put(&mut s, Node::Nominal(INT64));
-    let float = put(&mut s, Node::Nominal(FLOAT64));
-    let integer = put(&mut s, Node::Nominal(INTEGER));
-    let real = put(&mut s, Node::Nominal(REAL));
-    let datatype = put(&mut s, Node::Nominal(DATATYPE));
-    let type_int = put(&mut s, Node::TypeOf(int));
-    let type_bottom = put(&mut s, Node::TypeOf(bottom));
-    let t_int = tup(&mut s, &[int], None);
-    let t_any = tup(&mut s, &[any], None);
-    let t_empty = tup(&mut s, &[], None);
-    let t_any_int = tup(&mut s, &[any, int], None);
-    let t_any_any = tup(&mut s, &[any, any], None);
-    let t_tb_any = tup(&mut s, &[type_bottom, any], None);
-    let v_integer = tup(&mut s, &[], Some(integer));
-    let v_int = tup(&mut s, &[], Some(int));
-    let v_any_int = tup(&mut s, &[any], Some(int));
-    let float_int = uni(&mut s, &ds, &[float, int]);
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any = put(&mut s, Node::Any)?;
+        let bottom = put(&mut s, Node::Bottom)?;
+        let int = put(&mut s, Node::Nominal(INT64))?;
+        let float = put(&mut s, Node::Nominal(FLOAT64))?;
+        let integer = put(&mut s, Node::Nominal(INTEGER))?;
+        let real = put(&mut s, Node::Nominal(REAL))?;
+        let datatype = put(&mut s, Node::Nominal(DATATYPE))?;
+        let type_int = put(&mut s, Node::TypeOf(int))?;
+        let type_bottom = put(&mut s, Node::TypeOf(bottom))?;
+        let t_int = tup(&mut s, &[int], None)?;
+        let t_any = tup(&mut s, &[any], None)?;
+        let t_empty = tup(&mut s, &[], None)?;
+        let t_any_int = tup(&mut s, &[any, int], None)?;
+        let t_any_any = tup(&mut s, &[any, any], None)?;
+        let t_tb_any = tup(&mut s, &[type_bottom, any], None)?;
+        let v_integer = tup(&mut s, &[], Some(integer))?;
+        let v_int = tup(&mut s, &[], Some(int))?;
+        let v_any_int = tup(&mut s, &[any], Some(int))?;
+        let float_int = union(&mut s, &ds, &[float, int])?;
 
-    // A declaration and its supertype.
-    assert!(both(&s, &ds, int, real) == (true, false));
-    // `Type{Int}` beats a kind it isn't under (`Type{Int} <: DataType` is false in 1.14).
-    assert!(both(&s, &ds, type_int, datatype) == (true, false));
-    // The shorter tuple wins when it ends unbeaten, though the two are disjoint.
-    assert!(both(&s, &ds, t_int, t_any_int) == (true, false));
-    // The bottom-first rule.
-    assert!(both(&s, &ds, t_tb_any, t_any_int) == (true, false));
-    // A `Vararg` beats a fixed tuple it isn't under.
-    assert!(both(&s, &ds, v_int, t_any_any) == (true, false));
-    // Not transitive: each step is ordered, the ends aren't.
-    assert!(both(&s, &ds, v_integer, t_any) == (true, false));
-    assert!(both(&s, &ds, t_any, v_any_int) == (true, false));
-    assert!(both(&s, &ds, v_integer, v_any_int) == (false, false));
-    // Again through a union: `Float64` ≻ `Union{Float64, Int64}` ≻ `Integer`, and `Float64`, `Integer`
-    // are unordered.
-    assert!(both(&s, &ds, float, float_int) == (true, false));
-    assert!(both(&s, &ds, float_int, integer) == (true, false));
-    assert!(both(&s, &ds, float, integer) == (false, false));
-    // `Union{}` beats only `Any`.
-    assert!(both(&s, &ds, bottom, int) == (false, false));
-    assert!(both(&s, &ds, bottom, any) == (true, false));
-    // Two distinct concrete types are unordered.
-    assert!(both(&s, &ds, t_empty, t_int) == (false, false));
+        // A declaration and its supertype.
+        verify_true_pure!(both(&s, &ds, int, real)? == (true, false))?;
+        // `Type{Int}` beats a kind it isn't under (`Type{Int} <: DataType` is false in 1.14).
+        verify_true_pure!(both(&s, &ds, type_int, datatype)? == (true, false))?;
+        // The shorter tuple wins when it ends unbeaten, though the two are disjoint.
+        verify_true_pure!(both(&s, &ds, t_int, t_any_int)? == (true, false))?;
+        // The bottom-first rule.
+        verify_true_pure!(both(&s, &ds, t_tb_any, t_any_int)? == (true, false))?;
+        // A `Vararg` beats a fixed tuple it isn't under.
+        verify_true_pure!(both(&s, &ds, v_int, t_any_any)? == (true, false))?;
+        // Not transitive: each step is ordered, the ends aren't.
+        verify_true_pure!(both(&s, &ds, v_integer, t_any)? == (true, false))?;
+        verify_true_pure!(both(&s, &ds, t_any, v_any_int)? == (true, false))?;
+        verify_true_pure!(both(&s, &ds, v_integer, v_any_int)? == (false, false))?;
+        // Again through a union: `Float64` ≻ `Union{Float64, Int64}` ≻ `Integer`, and `Float64`, `Integer`
+        // are unordered.
+        verify_true_pure!(both(&s, &ds, float, float_int)? == (true, false))?;
+        verify_true_pure!(both(&s, &ds, float_int, integer)? == (true, false))?;
+        verify_true_pure!(both(&s, &ds, float, integer)? == (false, false))?;
+        // `Union{}` beats only `Any`.
+        verify_true_pure!(both(&s, &ds, bottom, int)? == (false, false))?;
+        verify_true_pure!(both(&s, &ds, bottom, any)? == (true, false))?;
+        // Two distinct concrete types are unordered.
+        verify_true_pure!(both(&s, &ds, t_empty, t_int)? == (false, false))?;
+        Ok(())
+    }).finish()
 }
 
 /// Whether `h` is a tuple type.
@@ -119,74 +93,77 @@ fn is_tuple(s: &[Node], h: u32) -> bool {
 /// `more_specific-irrefl`.) Transitivity is false, and `orders_as_julia` pins two triples.
 #[test]
 #[partial]
-fn laws_hold_on_a_universe()
+fn laws_hold_on_a_universe() -> u8
     always io { ⊤ }
 {
-    let ds = builtins();
-    let mut s: Vec<Node> = Vec::new();
-    let mut all: Vec<u32> = Vec::new();
-    all.push(put(&mut s, Node::Any));
-    all.push(put(&mut s, Node::Bottom));
-    let decls = [INT64, INT8, FLOAT64, BOOL, NOTHING, REAL, INTEGER, SIGNED, NUMBER, DATATYPE, UNION, UNIONALL, TYPEEQ, TYPEOFBOTTOM];
-    for &d in decls.iter() {
-        all.push(put(&mut s, Node::Nominal(d)));
-    }
-    // The working set: the numeric tower's ends, `Any`, a kind, `TypeofBottom`, `Type{Int64}`, a union.
-    let any = put(&mut s, Node::Any);
-    let int = put(&mut s, Node::Nominal(INT64));
-    let integer = put(&mut s, Node::Nominal(INTEGER));
-    let real = put(&mut s, Node::Nominal(REAL));
-    let datatype = put(&mut s, Node::Nominal(DATATYPE));
-    let tb = put(&mut s, Node::Nominal(TYPEOFBOTTOM));
-    let type_int = put(&mut s, Node::TypeOf(int));
-    let float = put(&mut s, Node::Nominal(FLOAT64));
-    let float_int = uni(&mut s, &ds, &[float, int]);
-    let w = [any, int, integer, real, datatype, tb, type_int, float_int];
-    for &x in w.iter() {
-        all.push(put(&mut s, Node::TypeOf(x)));
-        all.push(tup(&mut s, &[x], None));
-        all.push(tup(&mut s, &[], Some(x)));
-        for &y in w.iter() {
-            all.push(uni(&mut s, &ds, &[x, y]));
-            all.push(tup(&mut s, &[x, y], None));
-            all.push(tup(&mut s, &[x], Some(y)));
-            // Unions of tuples of different lengths, which the shorter-tuple rule orders against
-            // `Tuple{}` and each other.
-            let t_x = tup(&mut s, &[x], None);
-            let t_xy = tup(&mut s, &[x, y], None);
-            all.push(uni(&mut s, &ds, &[t_x, t_xy]));
-            all.push(uni(&mut s, &ds, &[t_xy, y]));
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let mut all: Vec<u32> = Vec::new();
+        all.push(put(&mut s, Node::Any)?);
+        all.push(put(&mut s, Node::Bottom)?);
+        let decls = [INT64, INT8, FLOAT64, BOOL, NOTHING, REAL, INTEGER, SIGNED, NUMBER, DATATYPE, UNION, UNIONALL, TYPEEQ, TYPEOFBOTTOM];
+        for &d in decls.iter() {
+            all.push(put(&mut s, Node::Nominal(d))?);
         }
-    }
-    all.push(tup(&mut s, &[], None));
-    assert!(s.len() <= 4294967296);
-    assert!(well_formed(&s));
-    let mut ordered: usize = 0;
-    let mut strict: usize = 0;
-    let mut i: usize = 0;
-    while i < all.len() {
-        let a = all[i];
-        assert!(!more_specific(&s, &ds, a, a));
-        let mut j: usize = 0;
-        while j < all.len() {
-            let b = all[j];
-            let ab = more_specific(&s, &ds, a, b);
-            if ab {
-                assert!(!more_specific(&s, &ds, b, a));
-                assert!(ordered < 4294967296);
-                ordered += 1;
+        // The working set: the numeric tower's ends, `Any`, a kind, `TypeofBottom`, `Type{Int64}`, a union.
+        let any = put(&mut s, Node::Any)?;
+        let int = put(&mut s, Node::Nominal(INT64))?;
+        let integer = put(&mut s, Node::Nominal(INTEGER))?;
+        let real = put(&mut s, Node::Nominal(REAL))?;
+        let datatype = put(&mut s, Node::Nominal(DATATYPE))?;
+        let tb = put(&mut s, Node::Nominal(TYPEOFBOTTOM))?;
+        let type_int = put(&mut s, Node::TypeOf(int))?;
+        let float = put(&mut s, Node::Nominal(FLOAT64))?;
+        let float_int = union(&mut s, &ds, &[float, int])?;
+        let w = [any, int, integer, real, datatype, tb, type_int, float_int];
+        for &x in w.iter() {
+            all.push(put(&mut s, Node::TypeOf(x))?);
+            all.push(tup(&mut s, &[x], None)?);
+            all.push(tup(&mut s, &[], Some(x))?);
+            for &y in w.iter() {
+                all.push(union(&mut s, &ds, &[x, y])?);
+                all.push(tup(&mut s, &[x, y], None)?);
+                all.push(tup(&mut s, &[x], Some(y))?);
+                // Unions of tuples of different lengths, which the shorter-tuple rule orders against
+                // `Tuple{}` and each other.
+                let t_x = tup(&mut s, &[x], None)?;
+                let t_xy = tup(&mut s, &[x, y], None)?;
+                all.push(union(&mut s, &ds, &[t_x, t_xy])?);
+                all.push(union(&mut s, &ds, &[t_xy, y])?);
             }
-            if is_tuple(&s, a) && is_subtype_fast(&s, &ds, a, b) && !is_subtype_fast(&s, &ds, b, a) {
-                assert!(ab);
-                assert!(strict < 4294967296);
-                strict += 1;
-            }
-            j += 1;
         }
-        i += 1;
-    }
-    // Not vacuous: more than 32,000 of the pairs are ordered (fewer than 48,000), and the subtype law
-    // applies to more than 5,000 (fewer than 7,000).
-    assert!(ordered > 32000);
-    assert!(strict > 5000);
+        all.push(tup(&mut s, &[], None)?);
+        verify_true_pure!(s.len() <= 4294967296)?;
+        verify_true_pure!(well_formed(&s))?;
+        let mut ordered: usize = 0;
+        let mut strict: usize = 0;
+        let mut i: usize = 0;
+        while i < all.len() {
+            let a = all[i];
+            prove_true!(!more_specific(&s, &ds, a, a));
+            let mut j: usize = 0;
+            while j < all.len() {
+                let b = all[j];
+                let ab = more_specific(&s, &ds, a, b);
+                if ab {
+                    verify_true_pure!(!more_specific(&s, &ds, b, a))?;
+                    verify_true_pure!(ordered < 4294967296)?;
+                    ordered += 1;
+                }
+                if is_tuple(&s, a) && is_subtype_fast(&s, &ds, a, b) && !is_subtype_fast(&s, &ds, b, a) {
+                    verify_true_pure!(ab)?;
+                    verify_true_pure!(strict < 4294967296)?;
+                    strict += 1;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        // Not vacuous: more than 32,000 of the pairs are ordered (fewer than 48,000), and the subtype law
+        // applies to more than 5,000 (fewer than 7,000).
+        verify_true_pure!(ordered > 32000)?;
+        verify_true_pure!(strict > 5000)?;
+        Ok(())
+    }).finish()
 }
