@@ -14,7 +14,7 @@
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌, inl, inr
 from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
-from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, ret, throw, bind, bind_step, each, Keeps
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, ret, throw, bind, bind_step, each, Keeps, keeps-each
 
 -- ---- Triples
 
@@ -146,3 +146,72 @@ triplee-carry X R U up P Q m km t s p = elim (t s p.0) [
   | inl r ↦ inl (r.0, r.1, (r.2, up s (m s).1 p.1 (km s)))
   | inr x ↦ inr x
 ]
+
+-- ---- Partial triples with an end invariant
+
+-- `PTriple P I m Q`: from a start state in `P`, `m` ends in a state where `I` holds, whether it is done
+-- or stopped, and where `Q a` holds too if it is done with `a`. For what an action keeps of its state
+-- on every path, with the result's facts when there is one: a store kept well-formed by closings
+-- whose handles are in range, where a closing that stops still leaves its store behind (#1302).
+abbrev pub PTriple : {S E A : Type 0} → (S → Type 0) → (S → Type 0) → St S E A → (A → S → Type 0) → Type 0
+PTriple {S = S} {A = A} P I m Q = (s : S) → P s → I (m s).1 × ((a : A) → (m s).0 ≡ done a → Q a (m s).1)
+
+-- `ret a` ends done with `a`, where it started.
+pub ptriple-ret : {S E A : Type 0} (P I : S → Type 0) (Q : A → S → Type 0) (a : A) → ((s : S) → P s → I s × Q a s)
+    → PTriple P I (ret {S = S} {E = E} a) Q
+ptriple-ret P I Q a pq s p =
+  let r = pq s p in
+  (r.0, λ b e. let ab : a ≡ b = grind (e) in subst (λ c. Q c s) ab r.1)
+
+-- `throw e` ends stopped, where it started.
+pub ptriple-throw : {S E A : Type 0} (P I : S → Type 0) (Q : A → S → Type 0) (e : E) → ((s : S) → P s → I s)
+    → PTriple P I (throw {S = S} {E = E} {A = A} e) Q
+ptriple-throw P I Q e pi s p = (pi s p, λ b d. absurd (grind (d)))
+
+pub ptriple-bind-step : {S E A B : Type 0} (I : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (k : A → St S E B)
+    → ((a : A) → PTriple (λ t. I t × Q a t) I (k a) R) → (x : Step E A) (t : S) → I t × ((a : A) → x ≡ done a → Q a t)
+    → I (bind_step (x, t) k).1 × ((b : B) → (bind_step (x, t) k).0 ≡ done b → R b (bind_step (x, t) k).1)
+ptriple-bind-step I Q R k tk (done a) t h = tk a t (h.0, h.1 a refl)
+ptriple-bind-step I Q R k tk (stop e) t h = (h.0, λ b d. absurd (grind (d)))
+
+-- Sequencing: `m` from `P` ends in `I`, and in `Q a` when done with `a`; `k a` from there ends in `I`,
+-- and in `R` when done.
+pub ptriple-bind : {S E A B : Type 0} (P I : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (m : St S E A)
+    (k : A → St S E B) → PTriple P I m Q → ((a : A) → PTriple (λ t. I t × Q a t) I (k a) R) → PTriple P I (bind m k) R
+ptriple-bind P I Q R m k tm tk s p = ptriple-bind-step I Q R k tk (m s).0 (m s).1 (tm s p)
+
+-- The rule of consequence.
+pub ptriple-conseq : {S E A : Type 0} (P P' I I' : S → Type 0) (Q Q' : A → S → Type 0) (m : St S E A)
+    → ((s : S) → P' s → P s) → ((s : S) → I s → I' s) → ((a : A) (s : S) → Q a s → Q' a s) → PTriple P I m Q → PTriple P' I' m Q'
+ptriple-conseq P P' I I' Q Q' m pre inv post t s p =
+  let r = t s (pre s p) in
+  (inv (m s).1 r.0, λ a d. post a (m s).1 (r.1 a d))
+
+-- What holds of the start state and stays true along a relation `m` keeps holds of the end state too,
+-- when `m` is done (the frame rule, as `triple-carry`).
+pub ptriple-carry : {S E A : Type 0} (R : S → S → Type 0) (U : S → Type 0) → ((s t : S) → U s → R s t → U t)
+    → (P I : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Keeps R m → PTriple P I m Q
+    → PTriple (λ s. P s × U s) I m (λ a t. Q a t × U t)
+ptriple-carry R U up P I Q m km t s p =
+  let r = t s p.0 in
+  (r.0, λ a d. (r.1 a d, up s (m s).1 p.1 (km s)))
+
+-- Each of a list's results is in `U`, at state `t`.
+abbrev pub AllAt : {S B : Type 0} → (B → S → Type 0) → List B → S → Type 0
+AllAt U [] t = Unit {0}
+AllAt U (b ∷ bs) t = U b t × AllAt U bs t
+
+-- A loop over a list keeps the invariant `I` when each element's action does, and gives results in
+-- `U` when each one's result is: a result already in `U` stays there along what the later actions
+-- keep (`R`, reflexive and transitive).
+pub ptriple-each : {S E A B : Type 0} (I : S → Type 0) (U : B → S → Type 0) (R : S → S → Type 0)
+    → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c) → ((b : B) (s t : S) → U b s → R s t → U b t)
+    → (f : A → St S E B) → ((x : A) → Keeps R (f x)) → ((x : A) → PTriple I I (f x) U)
+    → (xs : List A) → PTriple I I (each f xs) (AllAt U)
+ptriple-each {E = E} I U R rf tr up f kf tf [] s p = (p, λ bs d. let e : [] ≡ bs = grind (d) in subst (λ c. AllAt U c s) e tt)
+ptriple-each {E = E} {B = B} I U R rf tr up f kf tf (x ∷ xs) s p =
+  ptriple-bind I I U (AllAt U) (f x) (λ b. bind (each f xs) (λ bs. ret (b ∷ bs))) (tf x)
+    (λ b. ptriple-bind (λ t. I t × U b t) I (λ bs t. AllAt U bs t × U b t) (AllAt U) (each f xs) (λ bs. ret (b ∷ bs))
+      (ptriple-carry R (U b) (λ s t q r. up b s t q r) I I (AllAt U) (each f xs) (keeps-each R rf tr f kf xs)
+        (ptriple-each I U R rf tr up f kf tf xs))
+      (λ bs. ptriple-ret {E = E} (λ t. I t × (AllAt U bs t × U b t)) I (AllAt U) (b ∷ bs) (λ t q. (q.0, (q.1.1, q.1.0))))) s p
