@@ -24,7 +24,6 @@ export const HOMES: Record<string, string> = {
 
 /** Crates without tests yet (#1189). */
 export const PENDING: string[] = [
-  "crates/math/bigfloat",
   "crates/verne/ast/driver",
   "crates/verne/base/driver",
   "crates/verne/cli/driver",

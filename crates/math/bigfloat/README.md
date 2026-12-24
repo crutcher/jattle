@@ -69,6 +69,9 @@ range. The model is `mp precision (specs.as_big class negative mantissa exponent
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): exact arithmetic (each operation, `fma` and `ldexp` included),
+  rounding to an integer in each mode (ties to even), 1/3 rounded down below rounded up, √2 squared,
+  a result's precision, and NaN, infinity and the two zeros.
 - **Proofs:** `from_exact`, which every operation calls, is proved to be `round_exact`, part by part
   (`overflowed`, `underflowed`, `is_power`, `normalized`), with `proofs/Round.antt` and `nat`'s
   exported `round_value-wide`.
