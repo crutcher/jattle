@@ -17,3 +17,4 @@ What `lower` claims, and how each claim stands (#369; the format is `tools/pytho
 | `lower.lower-refines` | pass (i): lowered code runs as `reval` runs the resolved tree | proved: `lower-refines`, assuming: the code meets its size bounds | `lower.lower` |
 | `lower.program-lowers` | pass (ii): an M4 program lowered and run by `eval_ir` runs as the tree evaluator `eval` runs it, with the same trace of events (#367) | proved: `program-lowers`, assuming: the code meets `lower-refines`' size bounds, and `eval` doesn't run out of nesting | `lower.lower-refines`, `eval.eval` |
 | `lower.julia` | the spec's scopes and runs are Julia 1.14's | checked: `difftest lower scopes`, `difftest lower run` and `runs_as_julia` | `ast.julia` |
+| `lower.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |

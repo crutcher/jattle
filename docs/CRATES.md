@@ -28,6 +28,9 @@ function opts out only with a reason that it states:
 `tools/python/crate_docs.py` checks both marks. A library that doesn't have one yet is listed in its
 `PENDING_MARKS`, with the issue that adds it.
 
+The marks are claims, so a library's ledger has a `CRATE.marks` row (`proved: `marks``, which
+`proof_ledger.py` checks against the root), and the stack's claims rest on them (`stack.never_panics`).
+
 ## A testing subcrate
 
 A crate may have a `testing/` subcrate, `NAME_testing` in `crates/GROUP/NAME/testing`: matchers,

@@ -12,3 +12,4 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | `base.same` | `same` is `===` | proved: `same` | |
 | `base.same-bytes` | `same_bytes` is equality of byte strings (a symbol's name, #740), symmetric and transitive as `===` needs | proved: `same_bytes` | |
 | `base.julia` | the builtins are Julia's | checked: `difftest base iadd`, and the other ops of `difftest base` | |
+| `base.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |

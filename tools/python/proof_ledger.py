@@ -23,6 +23,8 @@ The status is one of:
 - `proved: `NAME`, assuming: TEXT`: the same, under assumptions given in words;
 - `checked: `NAME` …`: a test function (`fn NAME`) in the crate or `tests/`, `difftest CRATE OP`, an
   operation of `tools/python/difftest.py`, or a script under `tools/` that presubmit runs;
+- `proved: `marks``: the crate's root is `#![total]` and `#![never_panics]`, so the build proves that
+  every function ends and never panics, but those that state an exemption (ADR 0004);
 - `composed`: only in `docs/PROOFS.md`, a claim that is its parts;
 - `open: #N`: not yet shown, with its issue.
 
@@ -125,6 +127,11 @@ def crate_files(crate, suffixes):
 def theorem_exists(crate, name):
     """Whether `name` is a function with an `ensures` in the crate's code, or a public theorem in its
     AnTT files."""
+    if name == "marks":
+        roots = [crate_base(crate) / "src" / n for n in ("lib.rt", "main.rt")]
+        root = next((r for r in roots if r.exists()), None)
+        text = root.read_text(errors="replace") if root else ""
+        return re.search(r"#!\[total(\(|\])", text) is not None and "#![never_panics]" in text
     last = name.split("::")[-1]
     # A function with clauses has its body's `{` on a line of its own (indented, for a method), and its
     # clauses hold braces of
