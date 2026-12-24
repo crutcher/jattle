@@ -99,7 +99,7 @@ add("rfc: diagonal depends on bounds, Integer", "RFC 05, evidence, with Integer 
 add("rfc: diagonal without the bound", "RFC 05, evidence", Tuple{Number,Number}, Tuple{T,T} where T, false;
     verne = :gave_up, driver = "subenv 01000a0a22ff505022", why = "`sub_env` never says no yet")
 add("rfc: static parameter left unbound", "RFC 05, evidence, `g(x::Union{Int,T}) where T` at 1", Int, Union{Int,T} where T, true;
-    verne = :unposed, why = "a union with a variable in the body: the driver has none, and `sub_env` gives up on one (#1231)")
+    verne = :gave_up, driver = "subenv 010000ff005012", why = "`sub_env` gives up on a union with a variable (#1231)")
 add("rfc: identity, the same object", "RFC 05, evidence (#1141; two objects are held out below)", Ref{Ref{Ref{W}} where IS<:W<:IS}, Ref{Ref{S}} where S, true;
     verne = :unposed, why = "$NO_DECL `Ref`; a `where` inside a parameter")
 
@@ -140,7 +140,7 @@ held("#598 Type{Int} by its kinds, in a tuple", Tuple{Type{Int}}, Union{Tuple{Da
      verne = :fixed, driver = "sub 420040210b210d2112", why = "$CLOSED (case 0006)")
 held("#579 with a variable on the right", Tuple{Vararg{Int}}, Union{Tuple{},Tuple{T,Vararg{T}}} where T, true, true,
      (x, y) -> x == Union{Tuple{},Tuple{Int,Vararg{Int}}} && Tuple{} <: y && Tuple{Int,Vararg{Int}} <: y;
-     verne = :unposed, why = "a union with a variable in the body (#1231)")
+     verne = :gave_up, driver = "subenv 01000030ff2050503112", why = "`sub_env` gives up on a union with a variable (#1231)")
 held("#579 with a where in the element", Tuple{Vararg{Vector}}, Union{Tuple{Vararg{String}},Tuple{AbstractVector,Vararg{AbstractVector}}}, false, true,
      (x, y) -> Tuple{} <: y && Tuple{Vector,Vararg{Vector}} <: y; verne = :unposed, why = "$NO_DECL `Array` or `String`")
 held("#598 with a variable on the right", Tuple{Type{Int}}, Union{Tuple{DataType},Tuple{UnionAll},Tuple{Ref{T}}} where T, false, true,
@@ -174,7 +174,9 @@ let x = Tuple{Union{Int,String},Real}, U1 = Union{Int,String}
          verne = :unposed, why = "$NO_DECL `String`; bounds by object")
 end
 held("JuliaLang/julia#62464 T = Union{Nothing,Vector}", Tuple{Type{Union{Nothing,Vector}},Nothing}, Tuple{Type{Union{T,Nothing}},T} where T, false, true,
-     (x, y) -> x <: Tuple{Type{Union{Nothing,Vector}},Union{Nothing,Vector}}; verne = :unposed, why = "$NO_DECL `Array`; `Type{}` and a union with a variable in the body")
+     (x, y) -> x <: Tuple{Type{Union{Nothing,Vector}},Union{Nothing,Vector}}; verne = :unposed, why = "$NO_DECL `Array`; posed with `Int` below")
+held("JuliaLang/julia#62464 with Int for Vector", Tuple{Type{Union{Nothing,Int}},Nothing}, Tuple{Type{Union{T,Nothing}},T} where T, true, true, nothing;
+     verne = :gave_up, driver = "subenv 0100040012400422ff500412405022", why = "rc1 is right here; `sub_env` gives up on `Type{}` with a variable (#1231)")
 const V = Union{Int,String}
 struct D2{A,B} end; struct E1 end; struct E2 end; struct Z1{A} end; struct Q1{A<:Integer} end
 held("#540 two alternatives, two elements", Tuple{V,V}, Union{Tuple{V,Int},Tuple{String,V}}, true, false,
@@ -185,7 +187,7 @@ held("#540 two variables for three members", Tuple{Vararg{Union{Int,String,F}}},
      (x, y) -> (1, "a", 2.0) isa x && !((1, "a", 2.0) isa y); verne = :unposed, why = "$NO_DECL `String`; a union with variables in the body")
 held("#540 two variables for Integer", Tuple{Vararg{Integer}}, Tuple{Vararg{Union{T,S}}} where {T,S}, true, false,
      (x, y) -> (Int8(1), Int16(1), Int32(1)) isa x && !((Int8(1), Int16(1), Int32(1)) isa y);
-     verne = :unposed, why = "a union with variables in the body (#1231)")
+     verne = :gave_up, driver = "subenv 0200000630ff50511230", why = "`sub_env` gives up on a union with a variable (#1231)")
 held("#540 a variable in one alternative", Tuple{V,V}, Union{Tuple{V,String},Tuple{Int,T} where T}, true, false,
      (x, y) -> ("a", 1) isa x && !(("a", 1) isa y); verne = :unposed, why = "$NO_DECL `String`; a `where` inside a union")
 held("#540 the same cause, a wrong no", Tuple{Union{Char,String},V}, Union{Tuple{Union{Char,String},Union{F,Int}},Tuple{T,String} where T}, false, true,

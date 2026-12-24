@@ -156,8 +156,8 @@ function idem_of(t)
 end
 
 # `subenv` (#1230): `n` binders with bound codes (0 none, 1 `<:Integer`, 2 `>:Integer`), a closed
-# program for `a`, 255, and an open program for the body (leaves, binder `k` as 80 + k, tuples, `Vararg`
-# tuples, and `AbstractVector{top}` as 96). `yes` and the static parameters Julia's method matching
+# program for `a`, 255, and an open program for the body (leaves, binder `k` as 80 + k, unions of 2 to 4,
+# tuples, `Vararg` tuples, `Type{top}` as 64 and `AbstractVector{top}` as 96). `yes` and the static parameters Julia's method matching
 # finds (`jl_type_intersection_with_env`), each in hex; `no` where `a <: b` is false; `open` where Julia
 # leaves a parameter undetermined, which any answer agrees with.
 function subenv_of(t)
@@ -203,6 +203,13 @@ function subenv_query(bs)
         elseif b == 96
             isempty(os) && return "error"
             push!(os, AbstractVector{pop!(os)})
+        elseif b == 64
+            isempty(os) && return "error"
+            push!(os, Type{pop!(os)})
+        elseif kind == 1 && 2 <= m <= 4
+            length(os) >= m || continue
+            xs = os[end-m+1:end]; resize!(os, length(os) - m)
+            push!(os, Union{xs...})
         elseif kind == 2 && m <= 4
             length(os) >= m || continue
             xs = os[end-m+1:end]; resize!(os, length(os) - m)
