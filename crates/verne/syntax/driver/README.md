@@ -48,6 +48,9 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
+  whole input, and the tests check `respond` on cases from the regression file, against what the driver
+  wrote for them when the difftest agreed with Julia.
 - **Unproved,** and not tested on its own: only through the differential test.
 - **The differential test:** `tools/python/difftest.py syntax` builds the driver, runs its regressions
   ([`tests/difftest/syntax/regressions.txt`](../../../../tests/difftest/syntax/regressions.txt)) and

@@ -33,6 +33,9 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
+  whole input, and the tests check `respond` on cases from the regression file, against what the driver
+  wrote for them when the difftest agreed with Julia.
 - **Unproved,** and tested only through the differential test.
 - **The oracle,** [`tools/julia/difftest/base.jl`](../../../../tools/julia/difftest/base.jl), reinterprets the words
   as `Int64` and applies Julia's own operators.

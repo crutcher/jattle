@@ -36,6 +36,9 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
+  whole input, and the tests check `respond` on cases from the regression file, against what the driver
+  wrote for them when the difftest agreed with Julia.
 - **Unproved,** and tested only through the differential test.
 - **The oracle,** [`tools/julia/difftest/eval.jl`](../../../../tools/julia/difftest/eval.jl), looks each name up in
   Julia's `Base`. It calls the function on the values as a tuple, and captures what it prints.

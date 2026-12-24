@@ -30,6 +30,9 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver_unp
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
+  whole input, and the tests check `respond` on each kind of operation, against what the driver
+  wrote for them when the difftest agreed with Julia.
 - **Unproved,** and not tested on its own: only through the differential test.
 - **The differential test:** `tools/python/difftest.py bigint` builds the driver, runs generated cases
   through it and through Julia's oracle ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl)),
