@@ -16,7 +16,7 @@ The other process pages:
 | **The maintainer** (crutcher) | Sets direction, answers `decision` issues, hands work off, and redirects agents at any time | Anything |
 | **Contributors** (other people, such as napes) | Open issues, RFCs and pull requests, and hand their own work off | Their own work, as the maintainer allows |
 | **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them | Its own and its agents' PRs, and PRs in Handoff |
-| **Agent sessions** (up to four, one per pool worktree) | Build one claimed item each on its own branch, run the checks below the full presubmit, and report back | Nothing: they never push to `main`, open PRs or merge |
+| **Agent sessions** (up to four, one per pool worktree) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Nothing: they never push to `main` or merge |
 
 Agents work in a fixed pool of worktrees under `.claude/worktrees/`, which are reused, not
 re-created, so their Bazel and kache state stays warm. Branches are `crutcher/<session ref>/<name>`.
@@ -59,7 +59,7 @@ A PR carries only **flow labels**. These say what may be done with the PR. What 
 
 | Label | Means | Added by | Removed by | Allows |
 |---|---|---|---|---|
-| `handoff` | Handed off: the author is done with it, and the maintainer's agents may take it from here | The maintainer, or the PR's author. **Never an agent** | The author or the maintainer, to take the work back; it ends when the PR merges or closes | Agents may rebase it, push to its branch, close it as superseded, and merge it |
+| `handoff` | Handed off: the author is done with it, and the maintainer's agents may take it from here | The maintainer, or the PR's author, including an agent session for the PRs it wrote. **Never an agent for anyone else's work** | The author or the maintainer, to take the work back; it ends when the PR merges or closes | Agents may rebase it, push to its branch, close it as superseded, and merge it |
 | `float` | Keep it up to date, but don't merge it yet | The maintainer, or the PR's author. **Never an agent** | The author or the maintainer, to take it back, or when moving it to `handoff` | Agents may rebase it and push to its branch, and nothing more: never merge or close it |
 | `mergeable` | Rebased on current `main`, and the full presubmit passed on its exact head | Whoever ran the presubmit, after reading the verdict | Anyone who pushes to it, since a new head needs a new pass; also when `main` moves under it with a conflict | A merge, in its stack's order, by whoever may merge it |
 | `decision` | Waiting on the maintainer | Anyone who reaches a question only the maintainer can answer | The session that acts on the answer, citing it | Nothing: a PR with `decision` is not merged |
@@ -79,8 +79,8 @@ work may have gone stale against `main`, or it may be a submission waiting for a
 
 **Authority.** The maintainer's agents may update or merge **another person's PR only while it is in
 Handoff**, and may update but never merge one in Float. Outside those two they may read it, test it
-locally and comment, nothing more. Agents never
-put anything into Handoff themselves: the permission always comes from a person.
+locally and comment, nothing more. An agent puts only its own PRs into Handoff, never anyone
+else's: for another author's work the permission always comes from a person.
 
 **For people: handing work off.**
 1. Put the `handoff` label on each PR. For a stack, label every layer.
@@ -90,6 +90,20 @@ put anything into Handoff themselves: the permission always comes from a person.
    it as a proposal.
 
 To take work back, remove the label. Agents stop at their next step, and say what they had changed.
+
+**For agents: finishing side work.** An agent session hands its own work off **before** it reports
+completion, so the work stays visible on GitHub if the session dies:
+1. Push its branch to `origin` (never `main`). For a stack, push every layer's branch.
+2. Open one PR per layer. The bottom layer is based on `main`, and each layer above on the branch
+   below it. Title each PR with its commit's subject. The body says what changed, how it was
+   checked, which issue it serves (`Closes #N` for a layer's sub-issue), and the session URL.
+3. Put each PR into Handoff with `tools/shell/handoff.sh PR...`: the `handoff` label and Status
+   **Handoff**. Run `schedule.py review N` on the issue, which moves it to In Review.
+4. Then report to the coordinator, with the PR numbers.
+
+The coordinator then integrates them like any handed-off work: the full presubmit on the top of the
+stack, `mergeable`, and the merge in order. A session that dies after step 3 loses nothing; one
+that dies before it leaves its branch, which the next triage finds by its claim comment.
 
 **For agents: triage, at each plan step.** `tools/python/schedule.py handoff` lists Handoff items with
 their stack, base branch, age and mergeability. For each stack, bottom layer first:
