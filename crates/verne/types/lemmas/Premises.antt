@@ -1,21 +1,49 @@
 -- The store premises from their load checks (#1313): `decls_ok_from` gives `DeclsOk`, and
 -- `sup_abstract_from` gives `SupAbstract`.
-from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌^◌
 from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
 from Rattle.facts.specs.Lemmas.Cases use dec
-from native.Bool use eqb, ltb
+from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
-from Rattle.types.types use Decl, builtins-NO_SUPER, NO_WRAPPER
+from Rattle.types.types use Decl, builtins-NO_SUPER, NO_WRAPPER, builtins-TYPEOFBOTTOM, Ty
 from Rattle.types.specs.Flags use decl_abstract
-from Rattle.types.specs.Premises use decls_ok_from, sup_abstract_from, wrap_free, one_inst_from
+from Rattle.types.specs.Premises use decls_ok_from, sup_abstract_from, wrap_free, one_inst_from, is_nominal_at, is_union_at, none_sub_but, union_ok_from, node_canon, unions_canon_from, param_ok, params_all, params_ok_from
+from Rattle.types.specs use nominal_le, Param, Declared
+from Rattle.types.specs.Sets use Value, valid, any_part, all_below, member, WellFormed, inst, tuple, vnil, subtype
+from Rattle.types.specs.Atoms use Declared as DeclaredIn
+from Rattle.types.specs.GSets use in_decl, is_type_param, param_at
+from Rattle.types.specs.Lemmas.Sets use mem-at, reaches-self, nominal-trans
+from Rattle.types.specs.Lemmas.GSets use Iff, mem-nominal
+from Rattle.types.specs.Lemmas.Equal use is_sub-complete
+from Rattle.types.specs.Lemmas.GAgree use PIn, DeclParam, pin_vals, PinsDecide
+from Rattle.types.specs.Lemmas.GInstOk use ClosedDecide, ParamCanon
+from Rattle.types.specs.Instances use same_param
+from Rattle.types.specs.Premises use kind_ok, declared_from, premises_ok
+from Rattle.types.specs.Atoms use declared_node
+from Rattle.types.specs.Sets use wf_from
+from Rattle.types.specs.Lemmas.Specific use wf_from-wf
+from Rattle.types.specs.Lemmas.GAgree use StorePremises
+from Rattle.types.specs.Lemmas.GWitness use Inhabits
+from Rattle.types.specs.Lemmas.GrowMem use ParamsBelow, GBelow
+from Rattle.types.specs.Lemmas.GComplete2 use sub_env-complete-app, FragAtV
+from Rattle.types.specs.Lemmas.GDiag use PlainCovs
+from Rattle.types.specs.GSets use subG, UniqueInstances
+from Rattle.types.specs.Flags use concrete
+from Rattle.types.specs.Lemmas.GIntern use Good
+from Rattle.types.types use gstore-GNode, gsets-Verdict, Yes
+use Rattle.types.specs.GMatch as sm
+from Rattle.types.specs.Atoms use is_sub, teq
+from Rattle.types.specs.GSets use memA
+from Rattle.types.specs.Lemmas.Stable use member-ext, prefix-refl
+from Rattle.types.types use Node, Union, Nominal, Any
 from Rattle.types.specs use reaches
 from Rattle.types.specs.GMatch use OneInstancePerChain
 from Rattle.types.specs.Lemmas.Sets use reaches-at, reaches-step, reaches-le, reaches-bound
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.types.specs.Lemmas.Sets use DeclsOk
 from Rattle.types.specs.Lemmas.Flags use SupAbstract
 
@@ -129,3 +157,319 @@ one_inst-ok ds ok w f f' d e e' de de' at at' r r' ew nw =
     | inl p ↦ one_inst-up ds ok w p.0 e e' de de' at at' p.1 ew nw
     | inr p ↦ sym (one_inst-up ds ok w p.0 e' e de' de at' at p.1 (sym ew) (subst (λ x. eqb x NO_WRAPPER ≡ false) ew nw))
   ]
+
+-- ---- Declared types are told apart by their values (#1313 layer D)
+
+-- Under `DeclsOk`, a path goes down: to itself, or to a lesser declaration.
+pub reaches-down : (f : ℕ) (ds : List Decl) (a b : ℕ) → DeclsOk ds → reaches f ds a b ≡ true → (a ≡ b) ⊎ (b < a)
+reaches-down zero ds a b ok r = inl (grind (r))
+reaches-down (suc f) ds a b ok r =
+  elim (dec (eqb a b)) [
+    | inl e ↦ inl (grind (e))
+    | inr ne ↦
+      let found = reaches-at f ds a b r ne (get_elem? ds a) refl in
+      let st = reaches-step f ds a b r ne found.0 found.1 in
+      let below : Decl.sup found.0 < a = elim (ok a found.0 found.1) [ | inl top ↦ absurd (grind (top, st.0)) | inr lt ↦ lt ] in
+      elim (reaches-down f ds (Decl.sup found.0) b ok st.1) [ | inl e2 ↦ inr (omega (below, e2)) | inr lt2 ↦ inr (omega (below, lt2)) ]
+  ]
+
+-- Declarations under each other are one.
+pub nominal-antisym : (ds : List Decl) (a b : ℕ) → DeclsOk ds → nominal_le ds a b ≡ true → nominal_le ds b a ≡ true → a ≡ b
+nominal-antisym ds a b ok ab ba =
+  elim (reaches-down (length ds) ds a b ok ab) [
+    | inl e ↦ e
+    | inr lt ↦ elim (reaches-down (length ds) ds b a ok ba) [ | inl e ↦ sym e | inr lt2 ↦ absurd (omega (lt, lt2)) ]
+  ]
+
+pub any_part-at : (m : Value → ℕ → Bool) (v : Value) (xs : List ℕ) → any_part m v xs ≡ true
+    → (i : ℕ) × (x : ℕ) × (get_elem? xs i ≡ some x) × (m v x ≡ true)
+any_part-at m v [] h = absurd (grind (h))
+any_part-at m v (t ∷ ts) h =
+  elim (dec (m v t)) [
+    | inl y ↦ (0, t, refl, y)
+    | inr n ↦ let r = any_part-at m v ts (grind (h, n)) in (suc r.0, r.1, grind (r.2), r.3)
+  ]
+
+pub any_part-of : (m : Value → ℕ → Bool) (v : Value) (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ some x → m v x ≡ true → any_part m v xs ≡ true
+any_part-of m v [] i x e h = absurd (grind (e))
+any_part-of m v (t ∷ ts) zero x e h = let tx : t ≡ x = grind (e) in grind (subst (λ y. m v y ≡ true) (sym tx) h)
+any_part-of m v (t ∷ ts) (suc i) x e h = grind (any_part-of m v ts i x (grind (e)) h)
+
+pub all_below-at : (xs : List ℕ) (h i x : ℕ) → all_below xs h ≡ true → get_elem? xs i ≡ some x → x < h
+all_below-at [] h i x a e = absurd (grind (e))
+all_below-at (t ∷ ts) h zero x a e = let tx : t ≡ x = grind (e) in grind (a, tx)
+all_below-at (t ∷ ts) h (suc i) x a e = all_below-at ts h i x (grind (a)) (grind (e))
+
+pub union_ok_from-at : (st : List Node) (ds : List Decl) (all : List ℕ) (i0 : ℕ) (xs : List ℕ) (k x : ℕ) → union_ok_from st ds all i0 xs ≡ true
+    → get_elem? xs k ≡ some x → (is_union_at st x ≡ false) × ((is_nominal_at st x ≡ true) → none_sub_but st ds x (i0 + k) 0 all ≡ true)
+union_ok_from-at st ds all i0 [] k x w e = absurd (grind (e))
+union_ok_from-at st ds all i0 (t ∷ ts) zero x w e =
+  let tx : t ≡ x = grind (e) in
+  let h : (not (is_union_at st t) && (not (is_nominal_at st t) || none_sub_but st ds t i0 0 all)) ≡ true = grind (w) in
+  let h2 : (not (is_union_at st x) && (not (is_nominal_at st x) || none_sub_but st ds x i0 0 all)) ≡ true =
+    subst (λ y. (not (is_union_at st y) && (not (is_nominal_at st y) || none_sub_but st ds y i0 0 all)) ≡ true) tx h in
+  let z : i0 + 0 ≡ i0 = omega in
+  (grind (h2), λ nx. subst (λ j. none_sub_but st ds x j 0 all ≡ true) (sym z) (grind (h2, nx)))
+union_ok_from-at st ds all i0 (t ∷ ts) (suc k) x w e =
+  let r = union_ok_from-at st ds all (suc i0) ts k x (grind (w)) (grind (e)) in
+  let z : suc i0 + k ≡ i0 + suc k = omega in
+  (r.0, λ nx. subst (λ j. none_sub_but st ds x j 0 all ≡ true) z (r.1 nx))
+
+pub none_sub_but-at : (st : List Node) (ds : List Decl) (m j k0 : ℕ) (ys : List ℕ) (i y : ℕ) → none_sub_but st ds m j k0 ys ≡ true
+    → get_elem? ys i ≡ some y → (j ≡ k0 + i → ⊥) → is_sub st ds y m ≡ false
+none_sub_but-at st ds m j k0 [] i y w e ne = absurd (grind (e))
+none_sub_but-at st ds m j k0 (t ∷ ts) zero y w e ne =
+  let ty : t ≡ y = grind (e) in
+  let jk : eqb j k0 ≡ false = elim (dec (eqb j k0)) [ | inl q ↦ let jq : j ≡ k0 = grind (q) in absurd (ne (omega (jq))) | inr q ↦ q ] in
+  let h : (eqb j k0 || not (is_sub st ds t m)) ≡ true = grind (w) in
+  subst (λ z. is_sub st ds z m ≡ false) ty (grind (h, jk))
+none_sub_but-at st ds m j k0 (t ∷ ts) (suc i) y w e ne =
+  none_sub_but-at st ds m j (suc k0) ts i y (grind (w)) (grind (e)) (λ q. ne (omega (q)))
+
+pub unions_canon_from-at : (st : List Node) (ds : List Decl) (ns : List Node) (c : ℕ) (xs : List ℕ) → unions_canon_from st ds ns ≡ true
+    → get_elem? ns c ≡ some (Union xs) → (ltb 1 (length xs) ≡ true) × (union_ok_from st ds xs 0 xs ≡ true)
+unions_canon_from-at st ds [] c xs w e = absurd (grind (e))
+unions_canon_from-at st ds (n ∷ ns) zero xs w e =
+  let nu : n ≡ Union xs = grind (e) in
+  let h : node_canon st ds n ≡ true = grind (w) in
+  let h2 : node_canon st ds (Union xs) ≡ true = subst (λ y. node_canon st ds y ≡ true) nu h in
+  (grind (h2), grind (h2))
+unions_canon_from-at st ds (n ∷ ns) (suc c) xs w e = unions_canon_from-at st ds ns c xs (grind (w)) (grind (e))
+
+-- A part of a stored type, at one step less fuel, has its values.
+pub part-mem : (st : List Node) (ds : List Decl) → WellFormed st → (c x : ℕ) → c < length st → x < c → (v : Value)
+    → member (teq st ds) (length st - 1) st ds v x ≡ memA st ds v x
+part-mem st ds wf c x cl xl v =
+  member-ext (teq st ds) (length st - 1) (length st) st st ds wf (prefix-refl st) x (omega (cl, xl)) (omega (cl, xl)) (omega (cl, xl)) v
+
+-- A union's members' values are its values.
+pub union-has : (st : List Node) (ds : List Decl) → WellFormed st → (c : ℕ) (xs : List ℕ) → get_elem? st c ≡ some (Union xs)
+    → (i x : ℕ) → get_elem? xs i ≡ some x → (v : Value) → memA st ds v x ≡ true → memA st ds v c ≡ true
+union-has st ds wf c xs at i x gx v h =
+  let cl : c < length st = at_bound st c at in
+  let xl : x < c = all_below-at xs c i x (grind (wf c (Union xs) at)) gx in
+  let mx : member (teq st ds) (length st - 1) st ds v x ≡ true = part-mem st ds wf c x cl xl v ∙ h in
+  mem-at (teq st ds) st ds v c (Union xs) at ∙ any_part-of (λ w k. member (teq st ds) (length st - 1) st ds w k) v xs i x gx mx
+
+pub union-at : (st : List Node) (ds : List Decl) → WellFormed st → (c : ℕ) (xs : List ℕ) → get_elem? st c ≡ some (Union xs)
+    → (v : Value) → memA st ds v c ≡ true → (i : ℕ) × (x : ℕ) × (get_elem? xs i ≡ some x) × (memA st ds v x ≡ true) × (x < c)
+union-at st ds wf c xs at v h =
+  let M : Value → ℕ → Bool = λ w k. member (teq st ds) (length st - 1) st ds w k in
+  let ap0 : any_part M v xs ≡ true = sym (mem-at (teq st ds) st ds v c (Union xs) at) ∙ h in
+  let a = any_part-at M v xs ap0 in
+  let cl : c < length st = at_bound st c at in
+  let xl : a.1 < c = all_below-at xs c a.0 a.1 (grind (wf c (Union xs) at)) a.2 in
+  (a.0, a.1, a.2, sym (part-mem st ds wf c a.1 cl xl v) ∙ a.3, xl)
+
+-- A declaration off `TypeofBottom` has its own instance, a valid value of it.
+pub inst-own : (st : List Node) (ds : List Decl) (d : ℕ) → d < length ds → nominal_le ds d builtins-TYPEOFBOTTOM ≡ false
+    → (valid ds (inst d) ≡ true) × (in_decl st ds (inst d) d ≡ true)
+inst-own st ds d dl nb = (grind (dl, nb), grind (reaches-self (length ds) ds d))
+
+-- Two declarations with the same values are one, when the first is off `TypeofBottom`.
+pub decl-decl : (st : List Node) (ds : List Decl) (a e : ℕ) → DeclsOk ds → a < length ds → nominal_le ds a builtins-TYPEOFBOTTOM ≡ false
+    → e < length ds → ((w : Value) → valid ds w ≡ true → Iff (in_decl st ds w a ≡ true) (in_decl st ds w e ≡ true)) → a ≡ e
+decl-decl st ds a e ok al nb el iff =
+  let ia = inst-own st ds a al nb in
+  let ae : nominal_le ds a e ≡ true = grind ((iff (inst a) ia.0).0 ia.1) in
+  let eb : nominal_le ds e builtins-TYPEOFBOTTOM ≡ false =
+    elim (dec (nominal_le ds e builtins-TYPEOFBOTTOM)) [
+      | inl t ↦ absurd (grind (nominal-trans ds a e builtins-TYPEOFBOTTOM ok al ae t, nb))
+      | inr f ↦ f
+    ] in
+  let ie = inst-own st ds e el eb in
+  let ea : nominal_le ds e a ≡ true = grind ((iff (inst e) ie.0).1 ie.1) in
+  nominal-antisym ds a e ok ae ea
+
+-- The member of a canonical union with `d`'s values that holds `inst d` is `d`.
+pub union-member : (st : List Node) (ds : List Decl) → WellFormed st → DeclsOk ds → DeclaredIn st ds → (c d : ℕ) (xs : List ℕ)
+    → get_elem? st c ≡ some (Union xs) → d < length ds → nominal_le ds d builtins-TYPEOFBOTTOM ≡ false
+    → ((w : Value) → valid ds w ≡ true → Iff (in_decl st ds w d ≡ true) (memA st ds w c ≡ true))
+    → (i x : ℕ) → get_elem? xs i ≡ some x → is_union_at st x ≡ false → memA st ds (inst d) x ≡ true
+    → (nx : Node) → get_elem? st x ≡ some nx → get_elem? st x ≡ some (Nominal d)
+union-member st ds wf ok dc c d xs at dl nb iff i x gx nu mx (Nominal e) ax =
+  let el : e < length ds = grind (dc x (Nominal e) ax) in
+  let de : nominal_le ds d e ≡ true = grind (mx, mem-nominal st ds x e ax (inst d)) in
+  let eb : nominal_le ds e builtins-TYPEOFBOTTOM ≡ false =
+    elim (dec (nominal_le ds e builtins-TYPEOFBOTTOM)) [
+      | inl t ↦ absurd (grind (nominal-trans ds d e builtins-TYPEOFBOTTOM ok dl de t, nb))
+      | inr f ↦ f
+    ] in
+  let ie = inst-own st ds e el eb in
+  let mex : memA st ds (inst e) x ≡ true = mem-nominal st ds x e ax (inst e) ∙ ie.1 in
+  let mec : memA st ds (inst e) c ≡ true = union-has st ds wf c xs at i x gx (inst e) mex in
+  let ed : nominal_le ds e d ≡ true = grind ((iff (inst e) ie.0).1 mec) in
+  let same : d ≡ e = nominal-antisym ds d e ok de ed in
+  subst (λ k. get_elem? st x ≡ some (Nominal k)) (sym same) ax
+union-member st ds wf ok dc c d xs at dl nb iff i x gx nu mx (Union ys) ax = absurd (grind (nu, ax))
+union-member st ds wf ok dc c d xs at dl nb iff i x gx nu mx Any ax =
+  let mt : memA st ds (tuple vnil) x ≡ true = mem-at (teq st ds) st ds (tuple vnil) x Any ax in
+  let mc : memA st ds (tuple vnil) c ≡ true = union-has st ds wf c xs at i x gx (tuple vnil) mt in
+  absurd (grind ((iff (tuple vnil) refl).1 mc))
+union-member st ds wf ok dc c d xs at dl nb iff i x gx nu mx nx ax =
+  absurd (grind (mem-at (teq st ds) st ds (inst d) x nx ax, mx))
+
+-- In a canonical store, a stored type that isn't a `Nominal` never has a declaration's values (one
+-- off `TypeofBottom`): `Any` has tuples, a union's member with `inst d` would be `d` with the others
+-- under it, and the rest lack `inst d`.
+pub not-decl : (st : List Node) (ds : List Decl) → WellFormed st → DeclsOk ds → DeclaredIn st ds → unions_canon_from st ds st ≡ true
+    → (c d : ℕ) (n : Node) → get_elem? st c ≡ some n → is_nominal_at st c ≡ false → d < length ds → nominal_le ds d builtins-TYPEOFBOTTOM ≡ false
+    → ((w : Value) → valid ds w ≡ true → Iff (in_decl st ds w d ≡ true) (memA st ds w c ≡ true)) → ⊥
+not-decl st ds wf ok dc uc c d (Nominal e) at nn dl nb iff = absurd (grind (at, nn))
+not-decl st ds wf ok dc uc c d Any at nn dl nb iff =
+  let mt : memA st ds (tuple vnil) c ≡ true = mem-at (teq st ds) st ds (tuple vnil) c Any at in
+  absurd (grind ((iff (tuple vnil) refl).1 mt))
+not-decl st ds wf ok dc uc c d (Union xs) at nn dl nb iff =
+  let id = inst-own st ds d dl nb in
+  let mc : memA st ds (inst d) c ≡ true = (iff (inst d) id.0).0 id.1 in
+  let u = union-at st ds wf c xs at (inst d) mc in
+  let cu = unions_canon_from-at st ds st c xs uc at in
+  let ux = union_ok_from-at st ds xs 0 xs u.0 u.1 cu.1 u.2 in
+  let cl : c < length st = at_bound st c at in
+  let hx = has_some st u.1 (omega (u.4, cl)) in
+  let ax : get_elem? st u.1 ≡ some (Nominal d) = union-member st ds wf ok dc c d xs at dl nb iff u.0 u.1 u.2 ux.0 u.3 hx.0 hx.1 in
+  let ns : none_sub_but st ds u.1 (0 + u.0) 0 xs ≡ true = ux.1 (grind (ax)) in
+  let two : 1 < length xs = grind (cu.0) in
+  let pick : (k : ℕ) × (k < length xs) × (0 + u.0 ≡ 0 + k → ⊥) =
+    elim (dec (eqb u.0 0)) [
+      | inl z ↦ (1, two, λ q. absurd (grind (z, q)))
+      | inr z ↦ (0, omega (two), λ q. absurd (grind (z, q)))
+    ] in
+  let hy = has_some xs pick.0 pick.1 in
+  let sub : subtype (teq st ds) st ds hy.0 u.1 = λ v vv my.
+    let mc2 : memA st ds v c ≡ true = union-has st ds wf c xs at pick.0 hy.0 hy.1 v my in
+    mem-nominal st ds u.1 d ax v ∙ (iff v vv).1 mc2 in
+  let yes : is_sub st ds hy.0 u.1 ≡ true = is_sub-complete st ds hy.0 u.1 wf dc sub in
+  let no : is_sub st ds hy.0 u.1 ≡ false = none_sub_but-at st ds u.1 (0 + u.0) 0 xs pick.0 hy.0 ns hy.1 pick.2 in
+  absurd (grind (yes, no))
+not-decl st ds wf ok dc uc c d n at nn dl nb iff =
+  let id = inst-own st ds d dl nb in
+  let mc : memA st ds (inst d) c ≡ true = (iff (inst d) id.0).0 id.1 in
+  absurd (grind (mem-at (teq st ds) st ds (inst d) c n at, mc))
+
+-- ---- The premises
+
+pub params_all-in : (st : List Node) (ds : List Decl) (ps : List Param) (p : Param) → params_all st ds ps ≡ true → PIn p ps → param_ok st ds p ≡ true
+params_all-in st ds [] p w i = absurd i
+params_all-in st ds (q ∷ qs) p w i =
+  elim i [
+    | inl e ↦ let h : param_ok st ds q ≡ true = grind (w) in subst (λ y. param_ok st ds y ≡ true) (sym e) h
+    | inr r ↦ params_all-in st ds qs p (grind (w)) r
+  ]
+
+pub params_ok_from-at : (st : List Node) (ds all : List Decl) (e : ℕ) (de : Decl) → params_ok_from st ds all ≡ true
+    → get_elem? all e ≡ some de → params_all st ds (Decl.params de) ≡ true
+params_ok_from-at st ds [] e de w at = absurd (grind (at))
+params_ok_from-at st ds (x ∷ xs) zero de w at =
+  let xd : x ≡ de = grind (at) in
+  let h : params_all st ds (Decl.params x) ≡ true = grind (w) in
+  subst (λ y. params_all st ds (Decl.params y) ≡ true) xd h
+params_ok_from-at st ds (x ∷ xs) (suc e) de w at = params_ok_from-at st ds xs e de (grind (w)) (grind (at))
+
+-- A declaration's parameter is canonical.
+pub param-ok-of : (st : List Node) (ds : List Decl) → params_ok_from st ds ds ≡ true → (p : Param) → DeclParam ds p → param_ok st ds p ≡ true
+param-ok-of st ds w p dp = params_all-in st ds (Decl.params dp.1) p (params_ok_from-at st ds ds dp.0 dp.1 w dp.2) dp.3
+
+pub pins-pair : (st : List Node) (ds : List Decl) → DeclsOk ds → (p q : Param) → param_ok st ds p ≡ true → param_ok st ds q ≡ true
+    → is_type_param p ≡ true → is_type_param q ≡ true
+    → ((w : Value) → valid ds w ≡ true → Iff (pin_vals st ds p w) (pin_vals st ds q w)) → same_param st ds p q ≡ true
+pins-pair st ds ok (Declared a) (Declared b) pa pb tp tq iff =
+  let al : a < length ds = grind (pa) in
+  let nb : nominal_le ds a builtins-TYPEOFBOTTOM ≡ false = grind (pa) in
+  let bl : b < length ds = grind (pb) in
+  let ab : a ≡ b = decl-decl st ds a b ok al nb bl iff in
+  grind (ab)
+pins-pair st ds ok (Ty a) q pa pb tp tq iff = absurd (grind (pa))
+pins-pair st ds ok p (Ty b) pa pb tp tq iff = absurd (grind (pb))
+pins-pair st ds ok p q pa pb tp tq iff = absurd (grind (tp, tq))
+
+-- `PinsDecide` from the load checks.
+pub pins-decide : (st : List Node) (ds : List Decl) → DeclsOk ds → params_ok_from st ds ds ≡ true → PinsDecide st ds
+pins-decide st ds ok w p q dp dq tp tq iff = pins-pair st ds ok p q (param-ok-of st ds w p dp) (param-ok-of st ds w q dq) tp tq iff
+
+pub closed-pair : (st : List Node) (ds : List Decl) → WellFormed st → DeclsOk ds → DeclaredIn st ds → unions_canon_from st ds st ≡ true
+    → (p : Param) (c : ℕ) (n : Node) → get_elem? st c ≡ some n → param_ok st ds p ≡ true → is_type_param p ≡ true
+    → ((w : Value) → valid ds w ≡ true → Iff (pin_vals st ds p w) (memA st ds w c ≡ true)) → same_param st ds p (param_at st c) ≡ true
+closed-pair st ds wf ok dc uc (Declared a) c (Nominal e) at pa tp iff =
+  let al : a < length ds = grind (pa) in
+  let nb : nominal_le ds a builtins-TYPEOFBOTTOM ≡ false = grind (pa) in
+  let el : e < length ds = grind (dc c (Nominal e) at) in
+  let iff2 : (w : Value) → valid ds w ≡ true → Iff (in_decl st ds w a ≡ true) (in_decl st ds w e ≡ true) = λ w vw.
+    let m : memA st ds w c ≡ in_decl st ds w e = mem-nominal st ds c e at w in
+    ( λ h. sym m ∙ (iff w vw).0 h , λ h. (iff w vw).1 (m ∙ h) ) in
+  let ae : a ≡ e = decl-decl st ds a e ok al nb el iff2 in
+  let pc : param_at st c ≡ Declared e = grind (at) in
+  grind (ae, pc)
+closed-pair st ds wf ok dc uc (Declared a) c n at pa tp iff =
+  let al : a < length ds = grind (pa) in
+  let nb : nominal_le ds a builtins-TYPEOFBOTTOM ≡ false = grind (pa) in
+  absurd (not-decl st ds wf ok dc uc c a n at (grind (at)) al nb iff)
+closed-pair st ds wf ok dc uc (Ty a) c n at pa tp iff = absurd (grind (pa))
+closed-pair st ds wf ok dc uc p c n at pa tp iff = absurd (grind (tp))
+
+-- `ClosedDecide` from the load checks.
+pub closed-decide : (st : List Node) (ds : List Decl) → WellFormed st → DeclsOk ds → DeclaredIn st ds → unions_canon_from st ds st ≡ true
+    → params_ok_from st ds ds ≡ true → ClosedDecide st ds
+closed-decide st ds wf ok dc uc w p c dp tp cl iff =
+  let hc = has_some st c cl in
+  closed-pair st ds wf ok dc uc p c hc.0 hc.1 (param-ok-of st ds w p dp) tp iff
+
+-- `ParamCanon` from the load checks: no declaration has a `Ty` parameter.
+pub param-canon : (st : List Node) (ds : List Decl) → params_ok_from st ds ds ≡ true → ParamCanon st ds
+param-canon st ds w e de at a pin = absurd (grind (params_all-in st ds (Decl.params de) (Ty a) (params_ok_from-at st ds ds e de w at) pin))
+
+pub declared_from-at : (ds : List Decl) (ns : List Node) (h : ℕ) (n : Node) → declared_from ds ns ≡ true → get_elem? ns h ≡ some n
+    → declared_node ds n ≡ true
+declared_from-at ds [] h n w e = absurd (grind (e))
+declared_from-at ds (x ∷ xs) zero n w e =
+  let xn : x ≡ n = grind (e) in
+  let h1 : declared_node ds x ≡ true = grind (w) in
+  subst (λ y. declared_node ds y ≡ true) xn h1
+declared_from-at ds (x ∷ xs) (suc h) n w e = declared_from-at ds xs h n (grind (w)) (grind (e))
+
+-- The load check gives `Declared`.
+pub declared-ok : (st : List Node) (ds : List Decl) → declared_from ds st ≡ true → DeclaredIn st ds
+declared-ok st ds w h n e = declared_from-at ds st h n w e
+
+-- ---- Every premise, from every check
+
+-- What the load checks give: every premise of `sub_env-complete-app` about the store and the
+-- declarations.
+abbrev pub CheckedStore : List Node → List Decl → Type 0
+CheckedStore st ds = StorePremises st ds × Inhabits st ds × ParamsBelow ds (length st) × ClosedDecide st ds × ParamCanon st ds
+  × (length ds ≤ 2 ^ 32) × DeclaredIn st ds
+
+pub premises-of : (st : List Node) (ds : List Decl) → premises_ok st ds ≡ true → CheckedStore st ds
+premises-of st ds w =
+  let w1 : wf_from st 0 ≡ true = grind (w) in
+  let w2 : decls_ok_from ds 0 ≡ true = grind (w) in
+  let w3 : sup_abstract_from ds ds ≡ true = grind (w) in
+  let w4 : one_inst_from ds (length ds) ds ≡ true = grind (w) in
+  let po : params_ok_from st ds ds ≡ true = grind (w) in
+  let uc : unions_canon_from st ds st ≡ true = grind (w) in
+  let w7 : declared_from ds st ≡ true = grind (w) in
+  let tb : decl_abstract ds builtins-TYPEOFBOTTOM ≡ false = grind (w) in
+  let w9 : leb (length ds) (2 ^ 32) ≡ true = grind (w) in
+  let dl : length ds ≤ 2 ^ 32 = grind (w9) in
+  let wf = wf_from-wf st w1 in
+  let ok = decls_ok-ok ds w2 in
+  let sa = sup_abstract-ok ds w3 in
+  let dc = declared-ok st ds w7 in
+  let pb : ParamsBelow ds (length st) = λ e de at a pin.
+    absurd (grind (params_all-in st ds (Decl.params de) (Ty a) (params_ok_from-at st ds ds e de po at) pin)) in
+  ((wf, ok, one_inst-ok ds ok w4, sa, pins-decide st ds ok po), (wf, sa, tb), pb, closed-decide st ds wf ok dc uc po,
+    param-canon st ds po, dl, dc)
+
+-- ---- SPEC claim 4, from the load checks
+
+-- `sub_env-complete-app` with its premises about the store and the declarations from one check,
+-- `premises::premises_ok`: on the dispatch fragment with type names, when every value of `a` is a
+-- value of `b`, `sub_env` says `Yes` in any good store it leaves.
+pub sub_env-complete-checked : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → premises_ok st ds ≡ true → GBelow g (length st)
+    → (F0 : ℕ) → concrete F0 st ds a ≡ true → FragAtV (length g) st g b → PlainCovs (length g) st ds g a b
+    → subG st ds g ρ a b → Good ds (sm.sub_env st ds g a b).1 → UniqueInstances (sm.sub_env st ds g a b).1 ds
+    → (env : List ℕ) × ((sm.sub_env st ds g a b).0 ≡ Yes env)
+sub_env-complete-checked st ds g ρ a b w gb F0 cc fa pcv sb gd ui =
+  let cs = premises-of st ds w in
+  sub_env-complete-app st ds g ρ a b cs.0 cs.1 cs.2 gb cs.3 cs.4 cs.5 F0 cc fa pcv sb gd ui
