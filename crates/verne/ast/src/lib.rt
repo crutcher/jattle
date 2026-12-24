@@ -235,24 +235,118 @@ fn start(n: &Node, sp: Span, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
     (Expr::Head(n.head, sp), rest)
 }
 
+/// A head's rule (#296, `specs.Rule`): one for each branch of JuliaSyntax's `_node_to_expr` that Verne
+/// follows. `rule_of` is the table.
+#[derive(Clone, Copy, Drop)]
+pub enum Rule {
+    /// The head over its arguments.
+    Plain,
+    /// Parentheses give what they hold.
+    Parens,
+    /// A call: an infix one's operator first; a prefix one's keywords and `parameters`.
+    Call,
+    /// `..` or `...` as a name.
+    Dots,
+    /// `f(x) = body`.
+    ShortFn,
+    /// `struct`, its mutable flag first.
+    Struct,
+    /// `a ? b : c` is `if`.
+    If,
+    /// `x += y`.
+    OpEq,
+    /// `elseif`, `for` and `let`: their first argument rewritten.
+    Elseif,
+    For,
+    Let,
+}
+
+impl Model for Rule {
+    ghost Value = { specs.Rule };
+    ghost Plain = { specs.r_plain };
+    ghost Parens = { specs.r_parens };
+    ghost Call = { specs.r_call };
+    ghost Dots = { specs.r_dots };
+    ghost ShortFn = { specs.r_short_fn };
+    ghost Struct = { specs.r_struct };
+    ghost If = { specs.r_if };
+    ghost OpEq = { specs.r_op_eq };
+    ghost Elseif = { specs.r_elseif };
+    ghost For = { specs.r_for };
+    ghost Let = { specs.r_let };
+}
+
+/// A node's rule: the table (`specs.rule_of`).
+pub fn rule_of(n: &Node) -> Rule
+    ensures { result ≡ specs.rule_of n.now }
+{
+    let h = n.head;
+    if same_head(h, Head::DotsIdentifier) {
+        return Rule::Dots;
+    }
+    if is_short_fn(n) {
+        return Rule::ShortFn;
+    }
+    if same_head(h, Head::Token(Kind::KwStruct)) {
+        return Rule::Struct;
+    }
+    if same_head(h, Head::Token(Kind::Question)) {
+        return Rule::If;
+    }
+    if same_head(h, Head::OpEq) {
+        return Rule::OpEq;
+    }
+    if same_head(h, Head::Token(Kind::KwElseif)) {
+        return Rule::Elseif;
+    }
+    if same_head(h, Head::Token(Kind::KwFor)) {
+        return Rule::For;
+    }
+    if same_head(h, Head::Token(Kind::KwLet)) {
+        return Rule::Let;
+    }
+    if same_head(h, Head::Parens) {
+        return Rule::Parens;
+    }
+    if same_head(h, Head::Call) {
+        return Rule::Call;
+    }
+    Rule::Plain
+}
+
 /// An inner node from its arguments, given the latest first (`specs.inner_expr` of them reversed):
-/// M5's heads by their rules, and any other by `call_expr`.
+/// the rule of its head, by the table.
 fn inner_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
     ensures { result ≡ specs.inner_expr n.now sp (reverse rev) }
 {
-    if same_head(n.head, Head::DotsIdentifier) {
-        return Expr::Sym(dots_name(n.flags), sp);
+    match rule_of(n) {
+        Rule::Plain => fold(Expr::Head(n.head, sp), rev),
+        Rule::Parens => parens(n.head, sp, rev),
+        Rule::Call => call_expr(n, sp, rev),
+        Rule::Dots => Expr::Sym(dots_name(n.flags), sp),
+        Rule::ShortFn => short_fn(sp, rev),
+        Rule::Struct => struct_expr(n, sp, rev),
+        Rule::If => fold(Expr::Head(Head::Token(Kind::KwIf), sp), rev),
+        Rule::OpEq => op_eq(sp, rev),
+        Rule::Elseif => first_node(Rule::Elseif, n.head, sp, rev),
+        Rule::For => first_node(Rule::For, n.head, sp, rev),
+        Rule::Let => first_node(Rule::Let, n.head, sp, rev),
     }
-    if is_short_fn(n) {
-        return short_fn(sp, rev);
+}
+
+/// Parentheses, from their arguments given the latest first: what they hold, if one thing
+/// (`specs.rewrite specs.r_parens`).
+fn parens(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ elim (specs.only (reverse rev)) [ | some a ↦ a | none ↦ specs.node h sp (reverse rev) ] }
+{
+    let mut rest = rev;
+    if rest.len() == 1 {
+        match rest.pop() {
+            Some(a) => return a,
+            None => return Expr::Kw,
+        }
     }
-    if same_head(n.head, Head::Token(Kind::KwStruct)) {
-        return struct_expr(n, sp, rev);
-    }
-    if is_m5(n.head) {
-        return m5_node(n.head, sp, rev);
-    }
-    call_expr(n, sp, rev)
+    fold(Expr::Head(h, sp), rest)
 }
 
 /// A `struct` (#740, `specs.struct_expr`), from its arguments given the latest first: the mutable flag
@@ -489,33 +583,19 @@ fn op_eq(sp: Span, rev: Vec<Expr>) -> Expr
     }
 }
 
-/// Whether a head has a rule of M5's (`specs.is_m5`).
-fn is_m5(h: Head) -> bool
-    ensures { result ≡ specs.is_m5 h }
+/// A node of `elseif`, `for` or `let`, from its arguments given the latest first: its first argument
+/// rewritten by its rule (`specs.first_rule`).
+fn first_node(r: Rule, h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.node h sp (specs.first_arg (specs.first_rule r sp) (reverse rev)) }
 {
-    same_head(h, Head::Token(Kind::Question)) | same_head(h, Head::OpEq) | same_head(h, Head::Token(Kind::KwElseif))
-        | same_head(h, Head::Token(Kind::KwFor)) | same_head(h, Head::Token(Kind::KwLet))
-}
-
-/// A node with one of M5's heads, from its arguments given the latest first (`specs.m5_node`).
-fn m5_node(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.m5_node h sp (reverse rev) }
-{
-    if same_head(h, Head::Token(Kind::Question)) {
-        return fold(Expr::Head(Head::Token(Kind::KwIf), sp), rev);
-    }
-    if same_head(h, Head::OpEq) {
-        return op_eq(sp, rev);
-    }
     let mut rest = rev;
     match rest.pop() {
         Some(a) => {
-            let b = if same_head(h, Head::Token(Kind::KwElseif)) {
-                Expr::App(Box::new((Expr::Head(Head::Block, sp), a)))
-            } else if same_head(h, Head::Token(Kind::KwFor)) {
-                iterspec(a)
-            } else {
-                let_binds(a)
+            let b = match r {
+                Rule::Elseif => Expr::App(Box::new((Expr::Head(Head::Block, sp), a))),
+                Rule::For => iterspec(a),
+                Rule::Let => let_binds(a),
+                _ => a,
             };
             rest.push(b);
         }

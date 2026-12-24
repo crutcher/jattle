@@ -18,15 +18,20 @@ lists them).
 
 | Module | What it holds |
 |---|---|
-| `lib` | `Expr` (a literal, a symbol, a head with its node's source `Span` (#360; leaves and `named` carry theirs too), `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
+| `lib` | `Rule` and `rule_of`, the head table (#296); `Expr` (a literal, a symbol, a head with its node's source `Span` (#360; leaves and `named` carry theirs too), `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
 
 ## Specs
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, `inner_expr` (M5's heads by `m5_node`, any other by `call_expr`), the M5 rules (`op_eq`, `first_arg` with `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
 
-The conversion is a stack machine over the postorder: each subtree leaves an entry (its `Expr`, or
+The conversion is a stack machine over the postorder, and an inner node is built by its head's rule
+in one table (#296): `rule_of` gives each head a `Rule`, and `rewrite` applies it. The survey on #296
+lists every head with what Julia does with it; the heads with no row yet come out as their green
+head over their arguments.
+
+The stack machine: each subtree leaves an entry (its `Expr`, or
 none for trivia, and its size in green nodes), and an inner node takes the entries its `descendants`
 cover. The rules for M4: an infix call puts its operator first; parentheses give what they hold; a
 number's leaf may start with its sign, which JuliaSyntax glues on (`-1`); hex, octal and binary
