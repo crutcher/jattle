@@ -3,11 +3,15 @@
 //! the left side's part (`covs`); in an invariant position it is pinned (`pins`), and two pins must be
 //! the same parameter. A guess need not be right: `gsets::try_env` checks it before it is believed.
 
+use crate::gsets::{close_at, put_a, try_env, Put, Verdict};
 use crate::gstore::{GArg, GNode};
 use crate::instances::same_param;
+use crate::subtype::is_subtype;
 use crate::{builtins, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GMatch as sm };
+ghost { use Rattle.types.specs.GStore as sgst };
+ghost { from native.List use replicate };
 
 /// A copy of a parameter.
 pub fn copy_param(p: &Param) -> Param
@@ -240,6 +244,144 @@ pub fn match_at(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], inv: bool, p
             None => false,
         },
         _ => false,
+    }
+}
+
+// ---- The values (`sm.sub_env`)
+
+/// `b`'s run of binders (`sm.peel`): their lower bounds appended to `ls`, outermost first, and the
+/// body under them.
+pub fn peel(f: usize, g: &[GNode], h: u32, ls: &mut Vec<u32>) -> u32
+    ensures { result ≡ (sm.peel f g.now h).1 }
+    ensures lbs { ls.new ≡ ls.old ++ (sm.peel f g.now h).0 }
+{
+    if f == 0 {
+        return h;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return h;
+    }
+    match &g[i] {
+        GNode::All(_, l, _, b) => {
+            ls.push(*l);
+            peel(f - 1, g, *b, ls)
+        }
+        _ => h,
+    }
+}
+
+/// Julia's `simple_join` of closed `acc` and `x` (`sm.sjoin`): the larger if one is below the other,
+/// else their union.
+fn sjoin(store: &mut Vec<Node>, ds: &[Decl], acc: u32, x: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sm.sjoin ds.now acc x store.old }
+{
+    if is_subtype(store, ds, x, acc) {
+        return Some(acc);
+    }
+    if is_subtype(store, ds, acc, x) {
+        return Some(x);
+    }
+    let mut parts: Vec<u32> = Vec::new();
+    parts.push(acc);
+    parts.push(x);
+    put_a(&Put::Intern, store, Node::Union(parts))
+}
+
+/// The parts `xs` joined into `acc`, one after another (`sm.fold_join`), as `var_gt` raises a
+/// binder's `lb`.
+fn fold_join(store: &mut Vec<Node>, ds: &[Decl], acc: u32, xs: &[u32]) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sm.fold_join ds.now acc xs.now store.old }
+{
+    match xs.split_first() {
+        None => Some(acc),
+        Some((x, rest)) => match sjoin(store, ds, acc, *x) {
+            Some(a2) => fold_join(store, ds, a2, rest),
+            None => None,
+        },
+    }
+}
+
+/// A binder's value (`sm.pick`): its pin; else its lower bound `l`, closed under the values before it,
+/// raised by its covariant parts `cs`.
+fn pick(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], l: u32, pin: &Option<Param>, cs: &[u32]) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sm.pick f ds.now g.now sigma.now l pin.now cs.now store.old }
+{
+    match pin {
+        Some(Param::Declared(d)) => put_a(&Put::Intern, store, Node::Nominal(*d)),
+        Some(Param::Ty(c)) => Some(*c),
+        Some(_) => None,
+        None => match close_at(&Put::Intern, f, store, ds, g, sigma, l) {
+            Some(c0) => fold_join(store, ds, c0, cs),
+            None => None,
+        },
+    }
+}
+
+/// The binders' values, outermost first, appended to `acc` (`sm.values`); `bs` their lower bounds,
+/// `sigma` the values before them, innermost first.
+fn values(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], pins: &[Option<Param>], covs: &[Vec<u32>], bs: &[u32],
+    sigma: &[u32], acc: Vec<u32>) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ sm.values f ds.now g.now (pins.now, covs.now) bs.now sigma.now acc store.old }
+{
+    match bs.split_first() {
+        None => Some(acc),
+        Some((l, rest)) => {
+            let k = rest.len();
+            let none: Option<Param> = None;
+            let empty: Vec<u32> = Vec::new();
+            let pin = if k < pins.len() { &pins[k] } else { &none };
+            let cs: &[u32] = if k < covs.len() { &covs[k] } else { &empty };
+            match pick(f, store, ds, g, sigma, *l, pin, cs) {
+                Some(v) => {
+                    let mut inner: Vec<u32> = Vec::new();
+                    inner.push(v);
+                    inner.extend_from_slice(sigma);
+                    let mut more = acc;
+                    more.push(v);
+                    values(f, store, ds, g, pins, covs, rest, &inner, more)
+                }
+                None => None,
+            }
+        }
+    }
+}
+
+/// Empty constraints for `n` binders.
+fn fresh(n: usize, pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>)
+    requires { pins.old ≡ [] }
+    requires { covs.old ≡ [] }
+    ensures { pins.new ≡ replicate n None }
+    ensures { covs.new ≡ replicate n [] }
+{
+    let mut i: usize = 0;
+    while i < n {
+        pins.push(None);
+        covs.push(Vec::new());
+        i += 1;
+    }
+}
+
+/// Whether closed `a` is below `b`, by a guess of `b`'s binders' values (`sm.sub_env`): `b`'s run
+/// peeled, `a` matched against its body, each binder's value taken from what it met, and the guess
+/// checked (`gsets::try_env`). `Yes` keeps its promise (`lgm.sub_env-ok`); it gives up where the guess
+/// does, and never says `No` yet.
+pub fn sub_env(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sm.sub_env store.old ds.now g.now a b }
+{
+    let f = g.len();
+    let mut ls: Vec<u32> = Vec::new();
+    let body = peel(f, g, b, &mut ls);
+    let mut pins: Vec<Option<Param>> = Vec::new();
+    let mut covs: Vec<Vec<u32>> = Vec::new();
+    fresh(ls.len(), &mut pins, &mut covs);
+    if !match_at(f, store, ds, g, false, &Param::Ty(a), body, &mut pins, &mut covs) {
+        return Verdict::GaveUp;
+    }
+    let none: Vec<u32> = Vec::new();
+    match values(f, store, ds, g, &pins, &covs, &ls, &none, Vec::new()) {
+        Some(env) => try_env(store, ds, g, &env, a, b),
+        None => Verdict::GaveUp,
     }
 }
 
