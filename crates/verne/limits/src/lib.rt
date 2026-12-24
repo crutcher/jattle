@@ -1,0 +1,57 @@
+//! Verne's own resource limits (RFC 12, #1248). Where Julia has only its native stack (nesting a type,
+//! an expression or calls until the stack runs out) or no bound at all (a loop that runs on), Verne is
+//! total, so it needs a bound. Each bound is a field of `Limits`, and a profile gives their values for
+//! one target: `cli` for the `verne` binary, `difftest` for the drivers, `tests` for the test runners.
+//!
+//! `Limits` is no Julia value: no Julia binding reads or sets it, and a program only learns of a limit by
+//! reaching it. Only a host (ADR 0002) chooses the profile. Each profile proves that it fits its target
+//! (`fits`) and that no layer bounds below the layer before it (`layered`).
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+#[cfg(test)]
+mod tests;
+
+/// The bound on each resource Verne may use for one program (RFC 12).
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Levels of the parser's recursion (#108): each level of nesting in the source costs several.
+    pub parse_depth: usize,
+    /// Levels of nesting in a type expression, as lowering reads a signature's curly (#764).
+    pub type_depth: usize,
+    /// Calls waiting on each other (#663): past this, `StackOverflowError`.
+    pub call_depth: u32,
+    /// Steps of a program's run, past which it stops out of fuel (#664).
+    pub fuel: u64,
+    /// The stack the host runs the program on, in bytes.
+    pub stack_bytes: usize,
+}
+
+/// The stack a waiting call takes, at most, in bytes (`eval_ir`'s frames take about 3 KB, #663).
+pub const CALL_FRAME_BYTES: usize = 4096;
+
+/// The `verne` binary's profile: the program runs on a 1 GiB stack.
+pub fn cli() -> Limits
+    ensures fits { result.call_depth * types.CALL_FRAME_BYTES ≤ result.stack_bytes }
+    ensures layered { result.parse_depth ≤ result.type_depth }
+{
+    Limits { parse_depth: 2000, type_depth: 2000, call_depth: 100000, fuel: 1000000, stack_bytes: 1 << 30 }
+}
+
+/// The differential test drivers' profile: each runs its programs on a 1 GiB stack, with a smaller fuel.
+pub fn difftest() -> Limits
+    ensures fits { result.call_depth * types.CALL_FRAME_BYTES ≤ result.stack_bytes }
+    ensures layered { result.parse_depth ≤ result.type_depth }
+{
+    Limits { parse_depth: 2000, type_depth: 2000, call_depth: 100000, fuel: 100000, stack_bytes: 1 << 30 }
+}
+
+/// The test runners' profile: a test that recurses deep runs on a 1 GiB stack (`thread::join_with_stack`).
+pub fn tests() -> Limits
+    ensures fits { result.call_depth * types.CALL_FRAME_BYTES ≤ result.stack_bytes }
+    ensures layered { result.parse_depth ≤ result.type_depth }
+{
+    Limits { parse_depth: 2000, type_depth: 2000, call_depth: 100000, fuel: 1000000, stack_bytes: 1 << 30 }
+}
