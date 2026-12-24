@@ -25,3 +25,8 @@ test("a dedicated package or a home counts", () => {
 test("a crate with no code (lemmas only) needs no tests", () => {
   expect(testedBy({ pkg: "crates/rattle/facts", build: "", src: "#![total]\n" }, new Set())).toBe("no code: lemmas only");
 });
+
+test("a #[test] in a doc comment is no test", () => {
+  expect(hasOwnTests('rattle_test(name = "x_test")', "//! ```\n//! #[test]\n//! fn t() {}\n//! ```\nfn f() {}")).toBe(false);
+});
+
