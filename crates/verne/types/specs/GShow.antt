@@ -5,12 +5,14 @@
 -- bounds (open store handles). `env` holds the binders in scope, outermost first; `tv` is the `TypeVar`
 -- side table, by `Free` id. The class plan is on #1227.
 --
--- Layer 1, the plain forms. Not yet: renaming a shadowed name (`T1`), the short form `{<:X}`, and a
--- `UnionAll` printed as its wrapper or an alias (`Vector`, `Dict`, `Pair{A} where A`).
-from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+-- Layers 1 and 2: the plain forms, and a binder renamed when its name would be shadowed (`T1`, `_1`).
+-- Not yet: the short form `{<:X}`, and a `UnionAll` printed as its wrapper or an alias (`Vector`,
+-- `Dict`, `Pair{A} where A`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌
+from RattleGenerated.Prelude use min
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
@@ -19,6 +21,8 @@ from Rattle.types.specs use typename_name
 from Rattle.types.specs.Show use show_type, join_from, is_any
 from Rattle.types.specs.Flags use is_bottom_node
 from Rattle.base.specs.Print use decimal, print_int
+from Rattle.types.specs.Instances use same_syms
+from Rattle.types.specs.GStore use avoids
 
 -- Whether handle `h` is Stage A's `Any`, or `Union{}`.
 abbrev pub closed_is : (ℕ → Bool) → gstore-GNode → Bool
@@ -69,15 +73,37 @@ bvar_shown env k = cond (ltb k (length env))
   (elim (get_elem? env (length env - 1 - k)) [ | some v ↦ v.0 | none ↦ [] ])
   (bytes "#" ++ decimal k)
 
--- The binders of a run of `UnionAll`s, outermost first, and the body under them; with fuel.
-abbrev pub peel_node : (ℕ → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) × ℕ) → ℕ → List (List ℕ × ℕ × ℕ) → gstore-GNode
-    → List (List ℕ × ℕ × ℕ) × ℕ
-peel_node p h acc (All n l u b) = p b (acc ++ ((n, l, u) ∷ []))
-peel_node p h acc m = (acc, h)
+-- Whether a binder in scope named `m` has its variable in handle `h` (Julia's `io_has_tvar_name`):
+-- `env`'s last binder is the innermost, `#0` at `h`.
+abbrev pub clash : List gstore-GNode → ℕ → List ℕ → List (List ℕ × ℕ × ℕ) → Bool
+clash g h m [] = false
+clash g h m (v ∷ vs) = (same_syms v.0 m && not (avoids g h (length vs))) || clash g h m vs
 
-abbrev pub peel : ℕ → List gstore-GNode → ℕ → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) × ℕ
-peel zero g h acc = (acc, h)
-peel (suc f) g h acc = elim (get_elem? g h) [ | some n ↦ peel_node (λ k a. peel f g k a) h acc n | none ↦ (acc, h) ]
+abbrev pub suffixed : List ℕ → ℕ → List ℕ
+suffixed n c = n ++ decimal c
+
+-- The first of `n` followed by `c`, `c + 1`, … that doesn't clash, trying at most `f`. Each binder in
+-- scope clashes with one name at most, so `length env` tries leave one that doesn't; `renamed` caps the
+-- tries at 2^32, which is exact for fewer binders in scope than that.
+abbrev pub fresh_from : ℕ → List gstore-GNode → ℕ → List ℕ → List (List ℕ × ℕ × ℕ) → ℕ → List ℕ
+fresh_from zero g h n env c = suffixed n c
+fresh_from (suc f) g h n env c = cond (clash g h (suffixed n c) env) (fresh_from f g h n env (suc c)) (suffixed n c)
+
+-- The name a binder `n` at handle `h` prints under, in `env` (Julia's `_show_type`): its own, unless it
+-- is `_` or would be shadowed; then with the first counter from 1 that isn't.
+abbrev pub renamed : List gstore-GNode → ℕ → List ℕ → List (List ℕ × ℕ × ℕ) → List ℕ
+renamed g h n env = cond (same_syms n (bytes "_") || clash g h n env) (fresh_from (min (length env) (2 ^ 32)) g h n env 1) n
+
+-- The binders of a run of `UnionAll`s under `env`, outermost first, each named as it prints, and the
+-- body under them; with fuel.
+abbrev pub peel_node : (ℕ → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) × ℕ) → List gstore-GNode → List (List ℕ × ℕ × ℕ)
+    → ℕ → List (List ℕ × ℕ × ℕ) → gstore-GNode → List (List ℕ × ℕ × ℕ) × ℕ
+peel_node p g env h acc (All n l u b) = p b (acc ++ ((renamed g h n (env ++ acc), l, u) ∷ []))
+peel_node p g env h acc m = (acc, h)
+
+abbrev pub peel : ℕ → List gstore-GNode → List (List ℕ × ℕ × ℕ) → ℕ → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) × ℕ
+peel zero g env h acc = (acc, h)
+peel (suc f) g env h acc = elim (get_elem? g h) [ | some n ↦ peel_node (λ k a. peel f g env k a) g env h acc n | none ↦ (acc, h) ]
 
 -- ` where T`, or ` where {S, T<:X}`: each binder with its bounds, under the binders before it.
 abbrev pub wheres_from : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
@@ -101,7 +127,7 @@ show_gnode r st ds g tv env h (BVar k) = bvar_shown env k
 show_gnode r st ds g tv env h (Free i) =
   elim (get_elem? tv i) [ | some v ↦ var_shown (r env) st g v.0 v.1 v.2 | none ↦ bytes "#free" ]
 show_gnode r st ds g tv env h (All n l u b) =
-  let pb = peel (length g) g h [] in r (env ++ pb.0) pb.1 ++ wheres_shown r st g env pb.0
+  let pb = peel (length g) g env h [] in r (env ++ pb.0) pb.1 ++ wheres_shown r st g env pb.0
 show_gnode r st ds g tv env h (GUnion xs) = bytes "Union{" ++ (join_from (r env) xs 0 ++ bytes "}")
 show_gnode r st ds g tv env h (GTuple xs) = bytes "Tuple{" ++ (join_from (r env) xs 0 ++ bytes "}")
 show_gnode r st ds g tv env h (GVararg xs t) =

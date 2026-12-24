@@ -1,9 +1,11 @@
 //! Printing open types (#1227, `specs/GShow.antt`): types with variables as Julia 1.14.0-rc1's `repr`
 //! prints them. A Writer under a Reader: the binders in scope (`env`, outermost first) name each bound
 //! variable, and the `TypeVar` side table (`tv`, by `Free` id) a free one; a variable is its printed name
-//! and its bounds. Layer 1, the plain forms; the class plan is on #1227.
+//! and its bounds. Layers 1 and 2: the plain forms, and a binder renamed when its name would be
+//! shadowed (`T1`, `_1`); the class plan is on #1227.
 
-use crate::gstore::{GArg, GNode};
+use crate::gstore::{avoids, GArg, GNode};
+use crate::instances::same_syms;
 use crate::show::show_type;
 use crate::{typename_name, Decl, Node};
 use base::print::{print_int, push_decimal};
@@ -109,11 +111,67 @@ fn bvar_shown(env: &[(Vec<u8>, u32, u32)], k: u32, out: &mut Vec<u8>)
     }
 }
 
-/// The binders of a run of `UnionAll`s from `h`, outermost first, and the body (`sh.peel`).
-fn peel(g: &[GNode], h: u32) -> (Vec<(Vec<u8>, u32, u32)>, u32)
-    ensures { result ≡ sh.peel (length g.now) g.now h [] }
+/// Whether a binder in scope named `m` has its variable in handle `h` (`sh.clash`, Julia's
+/// `io_has_tvar_name`): `env`'s last binder is the innermost.
+fn clash(g: &[GNode], h: u32, m: &[u8], env: &[(Vec<u8>, u32, u32)]) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.clash g.now h m.now env.now }
+{
+    let n = env.len();
+    let mut i: usize = 0;
+    while i < n {
+        if same_syms(&env[i].0, m) & !avoids(g, h, n - 1 - i) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `n` followed by `c` in decimal (`sh.suffixed`).
+fn suffixed(n: &[u8], c: usize) -> Vec<u8>
+    ensures { result ≡ sh.suffixed n.now c }
+{
+    let mut m: Vec<u8> = Vec::new();
+    m.extend_from_slice(n);
+    push_decimal(&mut m, c as u64);
+    m
+}
+
+/// The name binder `n` at handle `h` prints under, in `env` (`sh.renamed`, Julia's `_show_type`): its
+/// own, unless it is `_` or would be shadowed; then with the first counter from 1 that isn't (trying at
+/// most 2^32).
+fn renamed(g: &[GNode], h: u32, n: &[u8], env: &[(Vec<u8>, u32, u32)]) -> Vec<u8>
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.renamed g.now h n.now env.now }
+{
+    if !(same_syms(n, b"_") | clash(g, h, n, env)) {
+        let mut own: Vec<u8> = Vec::new();
+        own.extend_from_slice(n);
+        return own;
+    }
+    let mut c: usize = 1;
+    let mut fuel = if env.len() < 4294967296 { env.len() } else { 4294967296 };
+    while fuel > 0 {
+        let m = suffixed(n, c);
+        if !clash(g, h, &m, env) {
+            return m;
+        }
+        c += 1;
+        fuel -= 1;
+    }
+    suffixed(n, c)
+}
+
+/// The binders of a run of `UnionAll`s from `h` under `env`, outermost first, each named as it prints,
+/// and the body (`sh.peel`).
+fn peel(g: &[GNode], env: &[(Vec<u8>, u32, u32)], h: u32) -> (Vec<(Vec<u8>, u32, u32)>, u32)
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.peel (length g.now) g.now env.now h [] }
 {
     let mut acc: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    let mut scope: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    append_vars(&mut scope, env);
     let mut cur = h;
     let mut fuel = g.len();
     while fuel > 0 {
@@ -123,7 +181,10 @@ fn peel(g: &[GNode], h: u32) -> (Vec<(Vec<u8>, u32, u32)>, u32)
         }
         match &g[i] {
             GNode::All(n, l, u, b) => {
-                acc.push((n.to_vec(), *l, *u));
+                let name = renamed(g, cur, n, &scope);
+                let v = (name, *l, *u);
+                scope.push(copy_var(&v));
+                acc.push(v);
                 cur = *b;
             }
             _ => {
@@ -137,6 +198,7 @@ fn peel(g: &[GNode], h: u32) -> (Vec<(Vec<u8>, u32, u32)>, u32)
 
 /// A bound, in parentheses when it is a `UnionAll` (`sh.bound_shown`).
 fn bound_shown(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
     ensures { out.new ≡ out.old ++ sh.bound_shown (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) g.now h }
 {
     if is_all(g, h) {
@@ -150,6 +212,7 @@ fn bound_shown(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8
 
 /// A variable outside the binders in scope (`sh.var_shown`): `T`, `T<:U`, `T>:L` or `L<:T<:U`.
 fn var_shown(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], name: &[u8], lb: u32, ub: u32, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
     ensures { out.new ≡ out.old ++ sh.var_shown (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) store.now g.now name.now lb ub }
 {
     let any_ub = closed_any(store, g, ub);
@@ -172,6 +235,7 @@ fn var_shown(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>,
 
 /// Arguments, each shown, with `, ` between (`sh.args_from … 0`).
 fn args_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[GArg], out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
     ensures { out.new ≡ out.old ++ sh.args_from (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) xs.now 0 }
 {
     let mut i: usize = 0;
@@ -200,6 +264,7 @@ fn args_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>,
 
 /// Handles, each shown, with `, ` between (`ss.join_from … 0`).
 fn handles_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[u32], out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
     ensures { out.new ≡ out.old ++ ss.join_from (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) xs.now 0 }
 {
     let mut i: usize = 0;
@@ -215,6 +280,7 @@ fn handles_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u
 /// ` where T`, or ` where {S, T<:X}` (`sh.wheres_shown`): each binder with its bounds, under the
 /// binders before it.
 fn wheres(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], ws: &[(Vec<u8>, u32, u32)], out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
     ensures { out.new ≡ out.old ++ sh.wheres_shown (λ e k. sh.show_g f store.now ds.now g.now tv.now e k) store.now g.now env.now ws.now }
 {
     let n = ws.len();
@@ -240,6 +306,7 @@ fn wheres(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u3
 
 /// Handle `h` printed under `env`, in at most `f` steps down the store (`sh.show_g`).
 pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
     ensures { out.new ≡ out.old ++ sh.show_g f store.now ds.now g.now tv.now env.now h }
 {
     if f == 0 {
@@ -271,7 +338,7 @@ pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
             }
         }
         GNode::All(_, _, _, _) => {
-            let pb = peel(g, h);
+            let pb = peel(g, env, h);
             let mut inner: Vec<(Vec<u8>, u32, u32)> = Vec::new();
             append_vars(&mut inner, env);
             append_vars(&mut inner, &pb.0);
@@ -308,6 +375,7 @@ pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
 
 /// An open type as Julia prints it (`sh.show_open`): under no binders, with the store's length as fuel.
 pub fn show_open(store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
     ensures { out.new ≡ out.old ++ sh.show_open store.now ds.now g.now tv.now h }
 {
     let env: Vec<(Vec<u8>, u32, u32)> = Vec::new();
