@@ -78,7 +78,7 @@ if the demonstrator's own proof doesn't get shorter with the rules, stop there.
 For the two researchers, with what the RFC suggests:
 
 1. Is a claim over `reval` "about the program"? **No:** the statement must name `run_program` or `run_stmts`,
-   and the binary's fuel. This goes with ADR 0004 on `rfc/04`.
+   and the binary's fuel. This goes with ADR 0008 on `rfc/04`.
 2. Who is the user? **A Julia compiler developer first.** A judgement, since only Verne's own work has used the
    specs so far.
 3. Is publication a goal? **One page on `<:`, for Julia 1.14, then decide.**

@@ -439,7 +439,7 @@ hand-written models of Base grow without a language semantics under them.
 
 - **Is a claim about `reval`, with `lower-refines`, "about the program"? No, and there is a simple test: look at
   the statement, not the proof.** A claim is about a program when it says how `run_program` on the program's
-  source ends, or `run_stmts` from any process that meets a stated condition. ADR 0004 (proposed by RFC 04)
+  source ends, or `run_stmts` from any process that meets a stated condition. ADR 0008 (proposed by RFC 04)
   names `run_program` the reference, and the CLI's claims rest on it. **It must also say at which fuel.** The
   binary gives each statement 1,000,000 steps, so a claim about the binary says "this answer, or out of fuel",
   or proves that the steps suffice. "At some fuel" says that the program ends, not that `verne` gets there. A
