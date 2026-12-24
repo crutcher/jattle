@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# The Bazel gate: at most two builds at once on this machine, across every checkout, worktree and agent.
+#
+# Bazelisk (/usr/bin/bazel) runs this file in place of Bazel whenever it exists in the workspace, with
+# the real binary in BAZEL_REAL, so no one has to remember to call it. Each Bazel server's build takes
+# many GB; more than two at once, with large probes beside them, brought the OOM killer (2026-12-24).
+#
+# - Commands that build (`build`, `test`, `run`, `coverage`, `fetch`, `sync`) wait for one of the
+#   slots; every other command (`info`, `query`, `shutdown`, `version`, ...) goes straight through.
+# - A slot is an flock on `$SLOT_DIR/slot.N`, held by this script's `flock` while Bazel runs, not by
+#   Bazel (`flock -o`), so the long-lived server never inherits it: the slot frees when Bazel's client
+#   exits. Killing only the calling shell leaves the build, and its slot, running until it ends.
+# - A Bazel call from inside a gated one (a `bazel run` target that builds) passes through, or two
+#   nested callers could wait on each other forever.
+#
+# VERNE_BAZEL_SLOTS (default 2) sets the count, VERNE_BAZEL_SLOT_DIR (default ~/.cache/verne/bazel-slots)
+# the lock files' directory, which every checkout must share.
+set -euo pipefail
+
+real="${BAZEL_REAL:-}"
+if [[ -z "$real" ]]; then
+    echo "tools/bazel: BAZEL_REAL is not set; run this through bazelisk (bazel)" >&2
+    exit 2
+fi
+
+# The command is the first argument that isn't a startup option (`--output_base=...`, `--batch`).
+cmd=""
+for a in "$@"; do
+    if [[ "$a" != -* ]]; then
+        cmd="$a"
+        break
+    fi
+done
+
+case "$cmd" in
+    build | test | run | coverage | fetch | sync) ;;
+    *) exec "$real" "$@" ;;
+esac
+
+if [[ -n "${VERNE_BAZEL_SLOT:-}" ]]; then
+    exec "$real" "$@"
+fi
+
+slots="${VERNE_BAZEL_SLOTS:-2}"
+dir="${VERNE_BAZEL_SLOT_DIR:-$HOME/.cache/verne/bazel-slots}"
+mkdir -p "$dir"
+
+busy=200 # flock's exit status when the slot is taken (-E), apart from any of Bazel's
+said=""
+while true; do
+    for ((i = 0; i < slots; i++)); do
+        set +e
+        VERNE_BAZEL_SLOT="$i" flock -n -o -E "$busy" "$dir/slot.$i" "$real" "$@"
+        status=$?
+        set -e
+        if [[ "$status" -ne "$busy" ]]; then
+            exit "$status"
+        fi
+    done
+    if [[ -z "$said" ]]; then
+        echo "tools/bazel: $slots Bazel builds are running; waiting for a slot ($dir)" >&2
+        said=1
+    fi
+    sleep 2
+done

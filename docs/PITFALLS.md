@@ -309,6 +309,10 @@ belongs to.
 - **A daemon inherits a `flock`'s descriptor and keeps the lock:** Bazel's server, started inside a
   locked run, held `build/presubmit_snapshot.lock` after it ended. Close the lock's fd for such
   children (`cmd 9>&-`) (#794).
+- **Probes and builds share the machine's memory:** a session measuring `verne`'s stack with very deep
+  nesting and calls, beside other agents' builds, filled it, and the OOM killer ended the session
+  (2026-12-24). Run a limit probe under `tools/shell/probe.sh` (a 1 GB cgroup cap), measure at small
+  sizes and extrapolate. `tools/bazel` lets two Bazel builds run at once and queues the rest.
 - **A shell variable doesn't outlive its call:** each tool call is a new shell. Name scratchpad files
   by their absolute path in every call, never through a variable set in an earlier one (spill 037).
 - **Rewrite prose by exact replacement.** A regex that replaced a README bullet "up to the next `- **`"
