@@ -1,8 +1,10 @@
 /**
  * Shared plumbing for the TypeScript tools (#829; from `tools/python/toolkit.py`, which stays until its
- * last Python importer is ported): the repository's root so far. Each tool imports what it needs.
+ * last Python importer is ported): the repository's root and the reference Julia, so far. Each tool
+ * imports what it needs.
  */
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
@@ -16,6 +18,29 @@ export function findRoot(from: string): string {
     if (existsSync(join(dir, "MODULE.bazel"))) return dir;
     if (dirname(dir) === dir) throw new Error(`no MODULE.bazel above ${from}`);
   }
+}
+
+/** The Julia binary to run: `JULIA` in the environment, or `julia` on the path. */
+export const JULIA = process.env.JULIA ?? "julia";
+
+/** The Julia version Verne follows (`tools/reference_julia`). */
+export function referenceJulia(): string {
+  return readFileSync(join(ROOT, "tools", "reference_julia"), "utf8").trim();
+}
+
+/**
+ * The version of the Julia that would run in the repository's root, or null if there is none. Asked in
+ * the root, where the tools run Julia: juliaup's directory overrides make `julia` another version
+ * elsewhere (Python's `julia_version` asks in the working directory).
+ */
+export function juliaVersion(julia: string = JULIA): string | null {
+  const out = spawnSync(julia, ["--startup-file=no", "-e", "print(VERSION)"], { cwd: ROOT, encoding: "utf8", timeout: 120_000 });
+  return out.error === undefined && out.status === 0 ? out.stdout.trim() : null;
+}
+
+/** Whether the Julia that would run is the reference one. */
+export function haveReferenceJulia(julia: string = JULIA): boolean {
+  return juliaVersion(julia) === referenceJulia();
 }
 
 /**

@@ -36,7 +36,7 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
   written; `unicode_test` checks known values of the lookup. The built lookup was compared with rc1's
   `isprint` on all 1,114,112 code points by hand, with #1065's `compare.jl` and its driver (none
   differ); that check is not in the repository.
-- **Up to date:** presubmit's generated-files check (`tools/python/generated.py`) reruns the generator
+- **Up to date:** presubmit's generated-files check (`tools/typescript/src/generated.ts`) reruns the generator
   under the reference Julia and compares `src/print.rt`, `specs/Print.antt` and `proofs/Tables.antt`,
   headers included, so a table from another utf8proc or Unicode version fails it. Without the reference
   Julia the check is skipped.
