@@ -1,17 +1,19 @@
 //! Printing open types (#1227, `specs/GShow.antt`): types with variables as Julia 1.14.0-rc1's `repr`
 //! prints them. A Writer under a Reader: the binders in scope (`env`, outermost first) name each bound
 //! variable, and the `TypeVar` side table (`tv`, by `Free` id) a free one; a variable is its printed name
-//! and its bounds. Layers 1 and 2: the plain forms, and a binder renamed when its name would be
-//! shadowed (`T1`, `_1`); the class plan is on #1227.
+//! and its bounds. Layers 1 to 3: the plain forms; a binder renamed when its name would be shadowed
+//! (`T1`, `_1`); and tuples in Stage A's forms (`NTuple`, `Vararg{T, 4}`, a bare `Vararg`). The class
+//! plan is on #1227.
 
 use crate::gstore::{avoids, GArg, GNode};
 use crate::instances::same_syms;
-use crate::show::show_type;
+use crate::show::{show_type, tail_len};
 use crate::{typename_name, Decl, Node};
 use base::print::{print_int, push_decimal};
 
 ghost { use Rattle.types.specs.GShow as sh };
 ghost { use Rattle.types.specs.Show as ss };
+ghost { from Rattle.types.types use Tuple, Vararg };
 ghost { from native.List use length, drop, take };
 
 /// Whether handle `h` is Stage A's `Any` (`sh.g_any`).
@@ -277,6 +279,66 @@ fn handles_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u
     }
 }
 
+/// A tuple of fixed elements (`ss.show_node` of a `Tuple`, with the open printer): `NTuple{n, T}` for more
+/// than three equal elements, `Tuple{…, Vararg{T, k}}` for more than three equal last ones.
+fn tuple_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[u32], out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ ss.show_node (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) (sh.g_any store.now g.now) ds.now (Tuple xs.now) }
+{
+    let n = xs.len();
+    if n == 0 {
+        out.extend_from_slice(b"Tuple{}");
+        return;
+    }
+    let p = xs[n - 1];
+    let t = tail_len(xs, p);
+    if (3 < t) & (t == n) {
+        out.extend_from_slice(b"NTuple{");
+        push_decimal(out, n as u64);
+        out.extend_from_slice(b", ");
+        show_g(f, store, ds, g, tv, env, p, out);
+        out.extend_from_slice(b"}");
+    } else if 3 < t {
+        out.extend_from_slice(b"Tuple{");
+        handles_join(f, store, ds, g, tv, env, xs.split_at(n - t).0, out);
+        out.extend_from_slice(b", Vararg{");
+        show_g(f, store, ds, g, tv, env, p, out);
+        out.extend_from_slice(b", ");
+        push_decimal(out, t as u64);
+        out.extend_from_slice(b"}}");
+    } else {
+        out.extend_from_slice(b"Tuple{");
+        handles_join(f, store, ds, g, tv, env, xs, out);
+        out.extend_from_slice(b"}");
+    }
+}
+
+/// `Tuple{xs…, Vararg{r}}` (`ss.show_node` of a `Vararg`, with the open printer): `Vararg{Any}` is a bare
+/// `Vararg`, and `Tuple{Vararg{Any}}` is `Tuple`.
+fn vararg_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[u32], r: u32, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ ss.show_node (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) (sh.g_any store.now g.now) ds.now (Vararg xs.now r) }
+{
+    if closed_any(store, g, r) {
+        if xs.len() == 0 {
+            out.extend_from_slice(b"Tuple");
+        } else {
+            out.extend_from_slice(b"Tuple{");
+            handles_join(f, store, ds, g, tv, env, xs, out);
+            out.extend_from_slice(b", Vararg}");
+        }
+    } else {
+        out.extend_from_slice(b"Tuple{");
+        handles_join(f, store, ds, g, tv, env, xs, out);
+        if xs.len() > 0 {
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(b"Vararg{");
+        show_g(f, store, ds, g, tv, env, r, out);
+        out.extend_from_slice(b"}}");
+    }
+}
+
 /// ` where T`, or ` where {S, T<:X}` (`sh.wheres_shown`): each binder with its bounds, under the
 /// binders before it.
 fn wheres(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], ws: &[(Vec<u8>, u32, u32)], out: &mut Vec<u8>)
@@ -350,21 +412,8 @@ pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
             handles_join(e, store, ds, g, tv, env, xs, out);
             out.extend_from_slice(b"}");
         }
-        GNode::GTuple(xs) => {
-            out.extend_from_slice(b"Tuple{");
-            handles_join(e, store, ds, g, tv, env, xs, out);
-            out.extend_from_slice(b"}");
-        }
-        GNode::GVararg(xs, t) => {
-            out.extend_from_slice(b"Tuple{");
-            handles_join(e, store, ds, g, tv, env, xs, out);
-            if xs.len() > 0 {
-                out.extend_from_slice(b", ");
-            }
-            out.extend_from_slice(b"Vararg{");
-            show_g(e, store, ds, g, tv, env, *t, out);
-            out.extend_from_slice(b"}}");
-        }
+        GNode::GTuple(xs) => tuple_g(e, store, ds, g, tv, env, xs, out),
+        GNode::GVararg(xs, t) => vararg_g(e, store, ds, g, tv, env, xs, *t, out),
         GNode::GTypeOf(a) => {
             out.extend_from_slice(b"Type{");
             show_g(e, store, ds, g, tv, env, *a, out);
