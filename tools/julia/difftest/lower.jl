@@ -85,9 +85,118 @@ function scopes(known, t)
     "L:" * join(slots, ",") * " W:" * join(warns, ",") * " E:" * err
 end
 
+# ---- `ir`: each top-level statement's lowered code, for tools/python/ir_parity.py (#368)
+
+# An operand as `ir`'s `Show` writes one (crates/verne/ir): `%3`, `_1`, `Main.x` (the program's
+# module is `Main`), `Int64(0x1)`, `:k`. What verne has no form for is written so that it can't equal
+# one of verne's: `$(head)(...)` for an `Expr`, `quote(...)` for a `QuoteNode` of anything but a symbol.
+ir_operand(x::Core.SSAValue, m) = "%" * string(x.id)
+ir_operand(x::Core.SlotNumber, m) = "_" * string(x.id)
+ir_operand(x::Core.Argument, m) = "_" * string(x.n)
+ir_operand(x::GlobalRef, m) = (x.mod === m ? "Main" : string(nameof(x.mod))) * "." * string(x.name)
+ir_operand(x::Int64, m) = "Int64(0x" * string(reinterpret(UInt64, x), base = 16) * ")"
+ir_operand(x::Float64, m) = "Float64(bits 0x" * string(reinterpret(UInt64, x), base = 16) * ")"
+ir_operand(x::Bool, m) = string(x)
+ir_operand(::Nothing, m) = "nothing"
+ir_operand(x::Module, m) = x === m ? "Main" : string(x)
+ir_operand(x::Symbol, m) = ":" * string(x)
+ir_operand(x::QuoteNode, m) = x.value isa Symbol ? ":" * string(x.value) :
+    x.value isa LineNumberNode ? "quote(line)" : "quote(" * repr(x.value) * ")"
+ir_operand(x::Core.CodeInfo, m) = "body"
+ir_operand(x::Expr, m) = "\$(" * string(x.head) * ")(" * join([ir_operand(a, m) for a in x.args], ", ") * ")"
+ir_operand(x, m) = "lit(" * replace(repr(x), "\n" => " ") * ")"
+
+ir_call(f, args, m) = ir_operand(f, m) * "(" * join([ir_operand(a, m) for a in args], ", ") * ")"
+
+# A statement as `ir`'s `Show` writes one: `Base.+(_1, 1)`, `_1 = %5`, `goto #7 if not %3`.
+function ir_stmt(s, m)
+    s isa Core.GotoNode && return "goto #" * string(s.label)
+    s isa Core.GotoIfNot && return "goto #" * string(s.dest) * " if not " * ir_operand(s.cond, m)
+    s isa Core.ReturnNode && return isdefined(s, :val) ? "return " * ir_operand(s.val, m) : "unreachable"
+    s isa Core.NewvarNode && return "newvar " * ir_operand(s.slot, m)
+    s isa Expr || return ir_operand(s, m)
+    s.head === :call && return ir_call(s.args[1], s.args[2:end], m)
+    s.head === :(=) && return ir_operand(s.args[1], m) * " = " * ir_stmt(s.args[2], m)
+    s.head === :latestworld && return "latestworld"
+    s.head === :new && return "new(" * join([ir_operand(a, m) for a in s.args], ", ") * ")"
+    s.head === :isdefined && length(s.args) == 1 && s.args[1] isa Core.SlotNumber && return "isdefined " * ir_operand(s.args[1], m)
+    ir_operand(s, m)
+end
+
+# A `CodeInfo`, as the driver writes one: its slots' names, its statements; then the method bodies
+# its statements define, in order, each as `body` and its own.
+function ir_code(io, c::Core.CodeInfo, m)
+    println(io, "slots ", join(string.(c.slotnames), ","))
+    bodies = Core.CodeInfo[]
+    for s in c.code
+        println(io, ir_stmt(s, m))
+        s isa Expr && append!(bodies, [a for a in s.args if a isa Core.CodeInfo])
+    end
+    for b in bodies
+        println(io, "body")
+        ir_code(io, b, m)
+    end
+end
+
+# Each top-level statement lowered with `Meta.lower` in the program's module, then run, as `include`
+# runs it: `top` and its code. A lowering error is `error`, and it stops at that or an exception. What
+# lowers to no thunk (a literal, a name) is written as code that returns it. In hex.
+function ir(t)
+    m = Module()
+    Core.eval(m, :(println(xs...) = nothing))
+    Core.eval(m, :(print(xs...) = nothing))
+    top = try
+        Meta.parseall(text_of(t))
+    catch
+        return "error"
+    end
+    stmts = Any[]
+    flat(x) = x isa Expr && x.head === :toplevel ? foreach(flat, x.args) : x isa LineNumberNode || push!(stmts, x)
+    flat(top)
+    io = IOBuffer()
+    with_logger(NullLogger()) do
+        ir_stmts(io, stmts, m)
+    end
+    bytes2hex(take!(io))
+end
+
+# `ir`'s statements, each lowered, written to `io` and run, with lowering's warnings silenced.
+function ir_stmts(io, stmts, m)
+    for ex in stmts
+        if ex isa Expr && ex.head in (:error, :incomplete)
+            println(io, "error")
+            break
+        end
+        lw = try
+            Meta.lower(m, ex)
+        catch
+            println(io, "error")
+            break
+        end
+        if lw isa Expr && lw.head in (:error, :incomplete)
+            println(io, "error")
+            break
+        end
+        println(io, "top")
+        if lw isa Expr && lw.head === :thunk
+            ir_code(io, lw.args[1], m)
+        else
+            println(io, "slots ")
+            println(io, "return ", ir_operand(lw isa Symbol ? GlobalRef(m, lw) : lw, m))
+        end
+        try
+            Core.eval(m, ex)
+        catch
+            break
+        end
+    end
+end
+
 const OPS = Dict(
     "scopes" => scopes,
     "run" => run,
     # Programs that ask about types (#740): run as any program.
     "types" => run,
+    # Not one of difftest.py's operations: tools/python/ir_parity.py's (#368).
+    "ir" => ir,
 )
