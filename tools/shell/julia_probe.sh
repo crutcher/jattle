@@ -8,6 +8,10 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 want=$(cat "$root/tools/reference_julia")
-got=$(julia "+$want" --startup-file=no -e 'print(VERSION)')
-[ "$got" = "$want" ] || { echo "error: the reference is Julia $want, and juliaup gives $got" >&2; exit 1; }
-exec julia "+$want" --startup-file=no "$@"
+# `+VERSION` is for juliaup's launcher only. The reference's own binary, first on the path, takes it for a file.
+version() { "$@" --startup-file=no -e 'print(VERSION)' 2> /dev/null || true; }
+run=(julia)
+[ "$(version julia)" = "$want" ] || run=(julia "+$want")
+got=$(version "${run[@]}")
+[ "$got" = "$want" ] || { echo "error: the reference is Julia $want, and ${run[*]} gives ${got:-an error}" >&2; exit 1; }
+exec "${run[@]}" --startup-file=no "$@"
