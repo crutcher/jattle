@@ -50,6 +50,18 @@ What was checked, and how:
    `main`. The first two commits on `rfc/02` (`2ee7517`, `1e4997e`) are `rfc/base`'s docs commits,
    rebased; they drop out once `rfc/base` has `main`. The body is drafted beside the other sessions'
    hand-overs, as `02-pr-body.md`.
+4. **Bringing `rfc/02` up to `main` at `8b1ec6a`** (in `rfc/base`'s merge `e457179`). `git merge-tree`
+   finds two conflicts, both in tests that #969 and #992 moved into `Env::new().check(...)` with
+   `expect_that_pure!`:
+   - `eval/src/eval_ir_tests.rt`, the `StackOverflowError` test: keep `main`'s form. Inside it, replace the
+     `join_with_stack` lines with `let (run, p) = run_program(10000000, &code(s, &[]), bodies);` and 02's
+     comment ("One budget covers the run …").
+   - `lower/src/lower_tests.rt`, `runs_definitions`: keep `main`'s form. Change the `spin` line's comment to
+     02's: "A method that doesn't end uses up the run's one budget (#664, RFC 02): the run ends out of
+     fuel."
+
+   Every other file merges cleanly, `cli/src/lib.rt` included, which both changed. Then build and test
+   `eval`, `lower` and `cli` again (step 1 covers it).
 
 ## Not verified
 
