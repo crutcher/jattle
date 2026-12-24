@@ -72,7 +72,7 @@ No Bazel build ran in this phase. The machine's load was about 290 during the wi
 Each item is in the RFC's Follow-up work, with its done-when.
 
 1. **Setter rule:** rewrite `Process`, `Defs`, `Machine`, `Frame` and `RState` with update syntax, then
-   measure a new field. The tree evaluator's `State` stays out, under ADR 0004.
+   measure a new field. The tree evaluator's `State` stays out, under ADR 0008.
    - *Forecast:* at most 5 proof lines (7 with that `State`), 2–3 builds; a new field costs 8+/3−.
    - *Waits for:* nothing.
 2. **The `heap` crate and its collector over roots.**

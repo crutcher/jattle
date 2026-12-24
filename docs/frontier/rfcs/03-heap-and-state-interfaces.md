@@ -32,7 +32,7 @@
 >   - **Setter rule:** 36 literals of the six state records in the specs and proofs (9 of them `Process`,
 >     up from 6 at `7f00e9a`), 4 of them in proof files, and none written with update syntax. Forecast:
 >     at most 5 proof lines change: `state0` moves, and one proof rebuilds a `Machine` from its fields.
->     The tree evaluator's `State` is left out, since ADR 0004 (proposed on `rfc/04`) freezes it at M4.
+>     The tree evaluator's `State` is left out, since ADR 0008 (proposed on `rfc/04`, where it was drafted as 0004) freezes it at M4.
 >   - **Interning:** keep it. When RFC 04 adds user calls to reval, route them through `apply`'s dispatch.
 >     The decision is due before RFC 04's item 8, which waits for RFC 02's machine and #795's split.
 >   - **Collector:** designed over (b), and called between top-level statements. It moves to `s_run`'s
@@ -545,7 +545,7 @@ The three styles follow, each with what #910, #911 and ADR 0003 do to it.
 
 **The rule** (decision 3) goes into `AGENTS.md`; Would become quotes it. Apply it to `Process`, `Defs`,
 `Machine`, `Frame` and `RState` (Follow-up work, item 1). The tree evaluator's `State` comes under it
-when a change next reaches it. ADR 0004 (proposed, `rfc/04` at `9c2c82f`) freezes the tree evaluator at
+when a change next reaches it. ADR 0008 (proposed, `rfc/04` at `9c2c82f`) freezes the tree evaluator at
 M4's forms, so no new form adds a field to it. The setters stay `abbrev pub`, so the rule doesn't
 conflict with the Rattle skill.
 
@@ -803,7 +803,7 @@ the proofs.
       whichever interning side lands. Keeping the interning, as recommended here, needs no change.
 - **RFC 04, reference semantics and coverage:** its draft named `eval_ir` with the heap as *the* semantics,
   and kept the tree evaluator a heap-free M4 theorem. On `main` the tree evaluator's `State` already holds
-  the heap (#821). RFC 04's research phase (`rfc/04` at `9c2c82f`) takes that as given. Its ADR 0004
+  the heap (#821). RFC 04's research phase (`rfc/04` at `9c2c82f`) takes that as given. Its ADR 0008
   (proposed) makes `specs.run_program` the reference, and freezes the tree evaluator at M4's forms,
   "frozen in the forms it runs, not free of a heap". Decision 4 is its Q7, due before its item 8.
   This phase recommends keeping the interning. reval's user calls should then go through a dispatch
@@ -831,7 +831,7 @@ validity, roots, and safe points. Left to #27's design, and not drafted here: `M
 (M8), a `Seen` history, `ids` as a parameter, and `reval`'s allocation rule (Observation levels), with
 boxing decided in scope resolution. A small T2 issue for the setter rule (record
 update syntax, the `Machine` rebuilt in `Calls.antt` and `state0` moved out of `Refine.antt`; the tree
-evaluator's `State` and `Front.antt`'s `s0` stay, under ADR 0004). A decision
+evaluator's `State` and `Front.antt`'s `s0` stay, under ADR 0008). A decision
 on `apply`'s interning, with RFC 04. The validity experiment on `main`'s cell functions before #27's
 collector. No `upstream-rattle` case. The two Rattle asks under Interfaces are written there, not filed.
 
@@ -931,7 +931,7 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
        `set`. `Defs`: 4, written in place as `record defs { … }` in `Define.antt:53`, `:60`, `:67` and
        `EvalIr.antt:378`; `start_defs` stays. `Machine`: 5, with `Frame` nested in 2 of them; `entry`
        stays. `RState`: 2.
-     - **The tree evaluator's `State` stays as it is.** ADR 0004 (proposed, `rfc/04` at `9c2c82f`) freezes
+     - **The tree evaluator's `State` stays as it is.** ADR 0008 (proposed, `rfc/04` at `9c2c82f`) freezes
        the tree evaluator at M4's forms, so no form will add a field to it. Its 5 setters, `state_trace`'s
        `set` (`Eval.antt:82`), `run`'s inline start (`Eval.antt:373`) and `s0` stay unless a change of the
        process reaches them. That keeps `Front.antt` (2,097 lines at `1bde1a2`, the home of `program-lowers`) out of item 1.
@@ -1014,7 +1014,7 @@ decision 4 are built, so that decisions 1, 3 and 4 rest on measurements.
      - **The roots between statements** are Main's globals and `last`, the previous statement's value
        (`run.rt:209`, `:223`, `:232`), which the item's "only Main's globals" missed. The trace holds no
        `uncaught` event between statements, since the run stops at one (`run.rt:183-186`).
-     - **The tree evaluator's heap** stays under ADR 0004: RFC 04 calls the tree evaluator "frozen in the
+     - **The tree evaluator's heap** stays under ADR 0008: RFC 04 calls the tree evaluator "frozen in the
        forms it runs, not free of a heap". Nothing runs `collect` on it, so its store needs no roots. Its
        invariant can be that nothing was ever collected, which gives every load its `present h`. It
        changes only because it shares `call_process` and `materialize_all` with `eval_ir`, and
