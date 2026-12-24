@@ -1,0 +1,124 @@
+-- Guessing the binders' values (#1230, layer 1): a closed left side matched against an open body, as
+-- rc1's search does on the dispatch fragment (subtype.c `var_gt`, `var_lt`). A binder in a covariant
+-- position gains the left side's part as a covariant part (Julia raises its `lb` to their join); in
+-- an invariant position it is pinned, and two pins must be the same parameter. A guess need not be
+-- right: `check` judges it (`lemmas/GSets.antt`'s `try_env-ok`), so this spec says only what the code
+-- computes, and stops (gives up) where the slice doesn't go: unions, `Type{…}`, inner `UnionAll`s.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from Rattle.types.types use Node, Nominal, Tuple, Decl, Param, Declared, Ty, builtins-NO_SUPER,
+    gstore-GNode, gstore-GArg, Closed, App, BVar, GTuple, GVararg, GTy
+from Rattle.types.specs.Instances use same_param
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
+
+-- The constraints, one entry per binder, innermost first: its pin, and its covariant parts.
+abbrev pub Cons : Type 0
+Cons = List (Option Param) × List (List ℕ)
+
+abbrev pub fail_m : St Cons ⊤ ⊤
+fail_m s = (stop tt, s)
+
+-- A covariant part for binder `k`.
+abbrev pub add_cov : ℕ → ℕ → St Cons ⊤ ⊤
+add_cov k c s = elim (get_elem? s.1 k) [ | some l ↦ (done tt, (s.0, set s.1 k (l ++ (c ∷ [])))) | none ↦ (stop tt, s) ]
+
+-- A pin for binder `k`: the first, or one the same as it.
+abbrev pub pin_with : List Node → List Decl → ℕ → Param → Option (Option Param) → St Cons ⊤ ⊤
+pin_with st ds k p (some (some q)) s = cond (same_param st ds q p) (done tt, s) (stop tt, s)
+pin_with st ds k p (some none) s = (done tt, (set s.0 k (some p), s.1))
+pin_with st ds k p none s = (stop tt, s)
+
+abbrev pub add_pin : List Node → List Decl → ℕ → Param → St Cons ⊤ ⊤
+add_pin st ds k p s = pin_with st ds k p (get_elem? s.0 k) s
+
+-- A binder's part in a covariant position: a type's handle.
+abbrev pub cov_of : ℕ → Param → St Cons ⊤ ⊤
+cov_of k (Ty c) = add_cov k c
+cov_of k p = fail_m
+
+-- The closed side's node: a type's, or a declaration's `Nominal`.
+abbrev pub subject_node : List Node → Param → Option Node
+subject_node st (Ty c) = get_elem? st c
+subject_node st (Declared d) = some (Nominal d)
+subject_node st p = none
+
+-- Declaration `d`'s first supertype (itself included) that is an instance of `w`.
+abbrev pub ancestor_of : ℕ → List Decl → ℕ → ℕ → Option ℕ
+ancestor_of zero ds w d = none
+ancestor_of (suc f) ds w d = elim (get_elem? ds d) [
+  | some dd ↦ cond (eqb (Decl.wrapper dd) w) (some d) (cond (eqb (Decl.sup dd) builtins-NO_SUPER) none (ancestor_of f ds w (Decl.sup dd)))
+  | none ↦ none
+]
+
+-- `R inv p h` matches closed `p` against open handle `h`, invariantly if `inv`.
+
+-- Elements against elements, the lists as long.
+abbrev pub match_list : (Bool → Param → ℕ → St Cons ⊤ ⊤) → Bool → List ℕ → List ℕ → St Cons ⊤ ⊤
+match_list R inv [] [] = ret tt
+match_list R inv (a ∷ ys) (x ∷ xs) = bind (R inv (Ty a) x) (λ u. match_list R inv ys xs)
+match_list R inv ys xs = fail_m
+
+-- Elements against the fixed ones, then each of the rest against the tail.
+abbrev pub match_front : (Bool → Param → ℕ → St Cons ⊤ ⊤) → Bool → List ℕ → List ℕ → ℕ → St Cons ⊤ ⊤
+match_front R inv [] [] t = ret tt
+match_front R inv (a ∷ ys) [] t = bind (R inv (Ty a) t) (λ u. match_front R inv ys [] t)
+match_front R inv (a ∷ ys) (x ∷ xs) t = bind (R inv (Ty a) x) (λ u. match_front R inv ys xs t)
+match_front R inv [] (x ∷ xs) t = fail_m
+
+-- An instance's parameters against an `App`'s, each invariantly; a value is left to `check`.
+abbrev pub match_params : (Bool → Param → ℕ → St Cons ⊤ ⊤) → List Param → List gstore-GArg → St Cons ⊤ ⊤
+match_params R [] [] = ret tt
+match_params R (q ∷ qs) (GTy k ∷ xs) = bind (R true q k) (λ u. match_params R qs xs)
+match_params R (q ∷ qs) (x ∷ xs) = match_params R qs xs
+match_params R qs xs = fail_m
+
+abbrev pub match_tuple : (Bool → Param → ℕ → St Cons ⊤ ⊤) → Bool → Node → List ℕ → St Cons ⊤ ⊤
+match_tuple R inv (Tuple ys) xs = match_list R inv ys xs
+match_tuple R inv n xs = fail_m
+
+abbrev pub match_vararg : (Bool → Param → ℕ → St Cons ⊤ ⊤) → Bool → Node → List ℕ → ℕ → St Cons ⊤ ⊤
+match_vararg R inv (Tuple ys) xs t = match_front R inv ys xs t
+match_vararg R inv n xs t = fail_m
+
+abbrev pub match_decl : (Bool → Param → ℕ → St Cons ⊤ ⊤) → Option Decl → List gstore-GArg → St Cons ⊤ ⊤
+match_decl R (some dd) xs = match_params R (Decl.params dd) xs
+match_decl R none xs = fail_m
+
+abbrev pub match_app : (Bool → Param → ℕ → St Cons ⊤ ⊤) → List Decl → ℕ → Node → List gstore-GArg → St Cons ⊤ ⊤
+match_app R ds w (Nominal d) xs = elim (ancestor_of (length ds) ds w d) [ | some e ↦ match_decl R (get_elem? ds e) xs | none ↦ fail_m ]
+match_app R ds w n xs = fail_m
+
+-- The declaration a node names.
+abbrev pub nominal_decl : Node → Option ℕ
+nominal_decl (Nominal d) = some d
+nominal_decl n = none
+
+abbrev pub on_subject : List Node → Param → (Node → St Cons ⊤ ⊤) → St Cons ⊤ ⊤
+on_subject st p k = elim (subject_node st p) [ | some n ↦ k n | none ↦ fail_m ]
+
+abbrev pub match_node : (Bool → Param → ℕ → St Cons ⊤ ⊤) → List Node → List Decl → Bool → Param → gstore-GNode → St Cons ⊤ ⊤
+match_node R st ds inv p (Closed c) = ret tt
+match_node R st ds inv p (BVar k) = cond inv (add_pin st ds k p) (cov_of k p)
+match_node R st ds inv p (GTuple xs) = on_subject st p (λ n. match_tuple R inv n xs)
+match_node R st ds inv p (GVararg xs t) = on_subject st p (λ n. match_vararg R inv n xs t)
+match_node R st ds inv p (App w xs) = on_subject st p (λ n. match_app R ds w n xs)
+match_node R st ds inv p n = fail_m
+
+-- Closed `p` matched against open handle `h`, in at most `f` steps down the open store.
+abbrev pub match_at : ℕ → List Node → List Decl → List gstore-GNode → Bool → Param → ℕ → St Cons ⊤ ⊤
+match_at zero st ds g inv p h = fail_m
+match_at (suc f) st ds g inv p h = elim (get_elem? g h) [
+  | some n ↦ match_node (λ i2 p2 h2. match_at f st ds g i2 p2 h2) st ds inv p n
+  | none ↦ fail_m
+]
+
+-- A code result's step: `true` for done.
+abbrev pub step_of : Bool → Step ⊤ ⊤
+step_of true = done tt
+step_of false = stop tt

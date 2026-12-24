@@ -1,0 +1,247 @@
+//! Guessing a run of binders' values (#1230, `specs/GMatch.antt`): a closed left side matched against
+//! an open body, as rc1's search does on the dispatch fragment. A binder in a covariant position gains
+//! the left side's part (`covs`); in an invariant position it is pinned (`pins`), and two pins must be
+//! the same parameter. A guess need not be right: `gsets::try_env` checks it before it is believed.
+
+use crate::gstore::{GArg, GNode};
+use crate::instances::same_param;
+use crate::{builtins, Decl, Node, Param};
+
+ghost { use Rattle.types.specs.GMatch as sm };
+
+/// A copy of a parameter.
+pub fn copy_param(p: &Param) -> Param
+    ensures { result ≡ p.now }
+{
+    match p {
+        Param::Declared(d) => Param::Declared(*d),
+        Param::Ty(c) => Param::Ty(*c),
+        Param::IntValue(v) => Param::IntValue(*v),
+        Param::BoolValue(b) => Param::BoolValue(*b),
+        Param::SymValue(x) => Param::SymValue(x.to_vec()),
+    }
+}
+
+/// A covariant part `c` for binder `k` (`sm.add_cov`).
+fn add_cov(k: u32, c: u32, pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>) -> bool
+    ensures { (sm.step_of result, (pins.new, covs.new)) ≡ sm.add_cov k c (pins.old, covs.old) }
+{
+    let i = k as usize;
+    if i < covs.len() {
+        covs[i].push(c);
+        true
+    } else {
+        false
+    }
+}
+
+/// A pin `p` for binder `k`: the first, or one the same as it (`sm.add_pin`).
+fn add_pin(store: &[Node], ds: &[Decl], k: u32, p: &Param, pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>) -> bool
+    ensures { (sm.step_of result, (pins.new, covs.new)) ≡ sm.add_pin store.now ds.now k p.now (pins.old, covs.old) }
+{
+    let i = k as usize;
+    if i >= pins.len() {
+        return false;
+    }
+    let same = match &pins[i] {
+        Some(q) => Some(same_param(store, ds, q, p)),
+        None => None,
+    };
+    match same {
+        Some(b) => b,
+        None => {
+            pins[i] = Some(copy_param(p));
+            true
+        }
+    }
+}
+
+/// Binder `k`'s part in a covariant position (`sm.cov_of`): a type's handle.
+fn cov_of(k: u32, p: &Param, pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>) -> bool
+    ensures { (sm.step_of result, (pins.new, covs.new)) ≡ sm.cov_of k p.now (pins.old, covs.old) }
+{
+    match p {
+        Param::Ty(c) => add_cov(k, *c, pins, covs),
+        _ => false,
+    }
+}
+
+/// Declaration `d`'s first supertype, itself included, that is an instance of `w` (`sm.ancestor_of`).
+pub fn ancestor_of(f: usize, ds: &[Decl], w: u32, d: u32) -> Option<usize>
+    ensures { result ≡ sm.ancestor_of f ds.now w d }
+    ensures bound { (e : ℕ) → result ≡ Some e → e < length ds.now }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = d as usize;
+    if i >= ds.len() {
+        return None;
+    }
+    if ds[i].wrapper == w {
+        return Some(i);
+    }
+    let up = ds[i].sup;
+    if up == builtins::NO_SUPER {
+        return None;
+    }
+    ancestor_of(f - 1, ds, w, up)
+}
+
+/// Elements against elements, the lists as long (`sm.match_list`).
+fn match_list(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], inv: bool, ys: &[u32], xs: &[u32],
+    pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>) -> bool
+    ensures {
+        (sm.step_of result, (pins.new, covs.new)) ≡ sm.match_list (λ i2 p2 h2. sm.match_at f store.now ds.now g.now i2 p2 h2) inv ys.now xs.now (pins.old, covs.old)
+    }
+{
+    let mut i: usize = 0;
+    while i < ys.len() && i < xs.len() {
+        let p = Param::Ty(ys[i]);
+        if !match_at(f, store, ds, g, inv, &p, xs[i], pins, covs) {
+            return false;
+        }
+        i += 1;
+    }
+    ys.len() == xs.len()
+}
+
+/// Elements against the fixed ones, then each of the rest against the tail (`sm.match_front`).
+fn match_front(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], inv: bool, ys: &[u32], xs: &[u32], t: u32,
+    pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>) -> bool
+    ensures {
+        (sm.step_of result, (pins.new, covs.new)) ≡ sm.match_front (λ i2 p2 h2. sm.match_at f store.now ds.now g.now i2 p2 h2) inv ys.now xs.now t (pins.old, covs.old)
+    }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if i >= ys.len() {
+            return false;
+        }
+        let p = Param::Ty(ys[i]);
+        if !match_at(f, store, ds, g, inv, &p, xs[i], pins, covs) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut j: usize = i;
+    while j < ys.len() {
+        let p = Param::Ty(ys[j]);
+        if !match_at(f, store, ds, g, inv, &p, t, pins, covs) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// An instance's parameters against an `App`'s, each invariantly (`sm.match_params`).
+fn match_params(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], qs: &[Param], xs: &[GArg],
+    pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>) -> bool
+    ensures {
+        (sm.step_of result, (pins.new, covs.new)) ≡ sm.match_params (λ i2 p2 h2. sm.match_at f store.now ds.now g.now i2 p2 h2) qs.now xs.now (pins.old, covs.old)
+    }
+{
+    let mut i: usize = 0;
+    while i < qs.len() && i < xs.len() {
+        let q = &qs[i];
+        match &xs[i] {
+            GArg::GTy(k) => {
+                if !match_at(f, store, ds, g, true, q, *k, pins, covs) {
+                    return false;
+                }
+            }
+            GArg::GInt(_) => {}
+            GArg::GBool(_) => {}
+            GArg::GSym(_) => {}
+        }
+        i += 1;
+    }
+    qs.len() == xs.len()
+}
+
+/// The declaration a closed side names, as a `Nominal`, if it does.
+fn nominal_of(store: &[Node], p: &Param) -> Option<u32>
+    ensures { result ≡ elim (sm.subject_node store.now p.now) [ | Some n ↦ sm.nominal_decl n | None ↦ None ] }
+{
+    match p {
+        Param::Ty(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Nominal(d) => Some(*d),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Param::Declared(d) => Some(*d),
+        _ => None,
+    }
+}
+
+/// Closed `p` matched against open handle `h`, invariantly if `inv`, in at most `f` steps down the
+/// open store (`sm.match_at`); false where it gives up.
+pub fn match_at(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], inv: bool, p: &Param, h: u32,
+    pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>) -> bool
+    ensures { (sm.step_of result, (pins.new, covs.new)) ≡ sm.match_at f store.now ds.now g.now inv p.now h (pins.old, covs.old) }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::Closed(_) => true,
+        GNode::BVar(j) => {
+            if inv {
+                add_pin(store, ds, *j, p, pins, covs)
+            } else {
+                cov_of(*j, p, pins, covs)
+            }
+        }
+        GNode::GTuple(xs) => match p {
+            Param::Ty(c) => {
+                let ci = *c as usize;
+                if ci < store.len() {
+                    match &store[ci] {
+                        Node::Tuple(ys) => match_list(k, store, ds, g, inv, ys, xs, pins, covs),
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+        GNode::GVararg(xs, t) => match p {
+            Param::Ty(c) => {
+                let ci = *c as usize;
+                if ci < store.len() {
+                    match &store[ci] {
+                        Node::Tuple(ys) => match_front(k, store, ds, g, inv, ys, xs, *t, pins, covs),
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+        GNode::App(w, xs) => match nominal_of(store, p) {
+            Some(d) => match ancestor_of(ds.len(), ds, *w, d) {
+                Some(e) => match_params(k, store, ds, g, &ds[e].params, xs, pins, covs),
+                None => false,
+            },
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
