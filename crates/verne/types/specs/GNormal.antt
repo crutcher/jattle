@@ -1,0 +1,66 @@
+-- Normalizing open types (#1228, docs/design/parametric.md §1 "Normalization"): Julia 1.14.0-rc1's
+-- `normalize_unionalls` (jltypes.c:2267), which `inst_datatype_inner` runs on each parameter of an
+-- applied type (J:2559–2575).
+--
+-- Layer 1 (#1366), the substitution test: `T where lb<:T<:ub` may become its body at `ub` when
+-- `lb === ub`, or when `T` occurs nowhere invariantly and either at most once covariantly or with a
+-- concrete `ub` (`may_substitute_ub`, J:2239–2265, and J:2303).
+--
+-- Positions are the type walker's (`julia_internal.h`'s `JL_WALK_*`): a type name's parameters and a
+-- `Type{…}` are invariant; tuples, unions, and an inner binder's bounds and body keep the position they
+-- are in. That differs from `GSets.occurs` (subtype.c's diagonal rule), where an inner binder's bounds
+-- are invariant: `Ref{Tuple{Vector{S}} where S<:T where T}` is `Ref{Tuple{Vector{S}} where S}` in
+-- Julia. An occurrence inside a `Vararg` element is invariant for the walk unless `ub` is concrete;
+-- counting a `Vararg` tail twice, as `GSets.occ_node` does, gives the same answer: with a concrete
+-- `ub` every covariant count is allowed, and without one a tail's count of two is not.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, true, false, ◌&&◌, ◌||◌
+from std.Option use some, none
+from std.List use List
+from Rattle.types.types use Node, Decl, gstore-GNode, Closed, All
+from Rattle.types.specs.GSets use occ_add, occ_node
+from Rattle.types.specs.Flags use isconcretetype
+
+-- ---- Occurrences, by the walker's positions
+
+-- Binder `j`'s occurrences in node `n`, as `GSets.occ_node` counts them, except that an inner binder's
+-- bounds keep the position `inv` they are in.
+abbrev pub walk_node : (ℕ → ℕ → Bool → ℕ × ℕ) → ℕ → Bool → gstore-GNode → ℕ × ℕ
+walk_node o j inv (All x l u b) = occ_add (occ_add (o l j inv) (o u j inv)) (o b (suc j) inv)
+walk_node o j inv n = occ_node o j inv n
+
+-- Binder `j`'s occurrences in handle `h`, covariant and invariant, each stopping at two, in at most `f`
+-- steps down the store.
+abbrev pub walk_occurs : ℕ → List gstore-GNode → ℕ → ℕ → Bool → ℕ × ℕ
+walk_occurs zero g h j inv = (0, 0)
+walk_occurs (suc f) g h j inv = elim (get_elem? g h) [ | some n ↦ walk_node (λ k i v. walk_occurs f g k i v) j inv n | none ↦ (0, 0) ]
+
+-- ---- The substitution test
+
+-- Whether a bound is concrete (`jl_is_concrete_type`): a closed concrete type. An `App` or a tuple
+-- with no variable in it can be concrete in Julia (`Base.RefValue{Vector}`), but no builtin type name
+-- makes one (`UnitRange`'s parameter is below `Real`, which no `UnionAll` is); it comes with programs'
+-- own parametric structs.
+abbrev pub gconcrete_node : List Node → List Decl → gstore-GNode → Bool
+gconcrete_node st ds (Closed a) = isconcretetype st ds a
+gconcrete_node st ds n = false
+
+abbrev pub concrete_g : List Node → List Decl → List gstore-GNode → ℕ → Bool
+concrete_g st ds g u = elim (get_elem? g u) [ | some n ↦ gconcrete_node st ds n | none ↦ false ]
+
+-- `may_substitute_ub` for a binder with body `b` and upper bound `u`: no invariant occurrence, and at
+-- most one covariant occurrence or a concrete bound.
+abbrev pub may_substitute : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Bool
+may_substitute st ds g b u =
+  eqb (walk_occurs (length g) g b 0 false).1 0 && (leb (walk_occurs (length g) g b 0 false).0 1 || concrete_g st ds g u)
+
+-- Whether the `UnionAll` at `h` becomes its body at its upper bound (J:2303): its bounds are one
+-- handle (`lb === ub`), or `may_substitute`. Anything else is not a `UnionAll`, so no.
+abbrev pub subst_node : List Node → List Decl → List gstore-GNode → gstore-GNode → Bool
+subst_node st ds g (All x l u b) = eqb l u || may_substitute st ds g b u
+subst_node st ds g n = false
+
+abbrev pub substitutable : List Node → List Decl → List gstore-GNode → ℕ → Bool
+substitutable st ds g h = elim (get_elem? g h) [ | some n ↦ subst_node st ds g n | none ↦ false ]
