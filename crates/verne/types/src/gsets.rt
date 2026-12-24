@@ -1,0 +1,154 @@
+//! Open types' values (#1229, `specs/GSets.antt`): Stage A's meaning extended to the `GNode` store,
+//! with membership a relation (`memG`, `subG`), and the pieces of it that code decides. Layer 1: the
+//! diagonal rule's tests, a binder's occurrences counted in its body (`occurs`, stopping at two) and
+//! whether a closed type is a leaf (`is_leaf`), as subtype.c's `is_leaf_bound` and `is_leaf_typevar`.
+
+use crate::flags::is_concrete;
+use crate::gstore::{GArg, GNode};
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.GSets as sg };
+
+/// Whether a closed type is a leaf (`sg.is_leaf`): `Union{}`, a `Type{…}`, or concrete.
+pub fn is_leaf(store: &[Node], ds: &[Decl], t: u32) -> bool
+    ensures { result ≡ sg.is_leaf store.now ds.now t }
+{
+    let i = t as usize;
+    if i < store.len() {
+        let shape = match &store[i] {
+            Node::Bottom => true,
+            Node::TypeOf(_) => true,
+            Node::TypeEgal(_, _) => true,
+            _ => false,
+        };
+        shape | is_concrete(store, ds, t)
+    } else {
+        false
+    }
+}
+
+/// A count that stops at two (`sg.sat`).
+fn sat(a: usize, b: usize) -> usize
+    requires { a ≤ 2 }
+    requires { b ≤ 2 }
+    ensures { result ≡ sg.sat a b }
+{
+    if a + b > 2 { 2 } else { a + b }
+}
+
+/// Two counts added (`sg.occ_add`).
+fn occ_add(a: (usize, usize), b: (usize, usize)) -> (usize, usize)
+    requires { (a.0 ≤ 2) × (a.1 ≤ 2) × (b.0 ≤ 2) × (b.1 ≤ 2) }
+    ensures { result ≡ sg.occ_add a b }
+    ensures within { (result.0 ≤ 2) × (result.1 ≤ 2) }
+{
+    (sat(a.0, b.0), sat(a.1, b.1))
+}
+
+/// Binder `j`'s occurrences in the handles `xs` (`sg.occ_list`).
+fn occ_list(f: usize, g: &[GNode], j: usize, inv: bool, xs: &[u32]) -> (usize, usize)
+    requires { j + f < 2 ^ 64 }
+    ensures { result ≡ sg.occ_list (λ k i v. sg.occurs f g.now k i v) j inv xs.now }
+    ensures within { (result.0 ≤ 2) × (result.1 ≤ 2) }
+{
+    let mut acc: (usize, usize) = (0, 0);
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        acc = occ_add(occurs(f, g, xs[i], j, inv), acc);
+    }
+    acc
+}
+
+/// Binder `j`'s occurrences in a type name's parameters (`sg.occ_args`): invariant.
+fn occ_args(f: usize, g: &[GNode], j: usize, xs: &[GArg]) -> (usize, usize)
+    requires { j + f < 2 ^ 64 }
+    ensures { result ≡ sg.occ_args (λ k i v. sg.occurs f g.now k i v) j xs.now }
+    ensures within { (result.0 ≤ 2) × (result.1 ≤ 2) }
+{
+    let mut acc: (usize, usize) = (0, 0);
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        let here = match &xs[i] {
+            GArg::GTy(k) => occurs(f, g, *k, j, true),
+            _ => (0, 0),
+        };
+        acc = occ_add(here, acc);
+    }
+    acc
+}
+
+/// Binder `j`'s occurrences in handle `h` (`sg.occurs`), covariant and invariant, each stopping at two.
+pub fn occurs(f: usize, g: &[GNode], h: u32, j: usize, inv: bool) -> (usize, usize)
+    requires { j + f < 2 ^ 64 }
+    ensures { result ≡ sg.occurs f g.now h j inv }
+    ensures within { (result.0 ≤ 2) × (result.1 ≤ 2) }
+{
+    if f == 0 {
+        return (0, 0);
+    }
+    let e = f - 1;
+    let i = h as usize;
+    if i >= g.len() {
+        return (0, 0);
+    }
+    match &g[i] {
+        GNode::Closed(_) => (0, 0),
+        GNode::BVar(k) => {
+            if *k as usize == j {
+                if inv { (0, 1) } else { (1, 0) }
+            } else {
+                (0, 0)
+            }
+        }
+        GNode::Free(_) => (0, 0),
+        GNode::App(_, xs) => occ_args(e, g, j, xs),
+        GNode::All(_, l, u, b) => {
+            let bounds = occ_add(occurs(e, g, *l, j, true), occurs(e, g, *u, j, true));
+            occ_add(bounds, occurs(e, g, *b, j + 1, inv))
+        }
+        GNode::GUnion(xs) => occ_list(e, g, j, inv, xs),
+        GNode::GTuple(xs) => occ_list(e, g, j, inv, xs),
+        GNode::GVararg(xs, t) => {
+            let tail = occurs(e, g, *t, j, inv);
+            occ_add(occ_list(e, g, j, inv, xs), occ_add(tail, tail))
+        }
+        GNode::GTypeOf(a) => occurs(e, g, *a, j, true),
+    }
+}
+
+/// Whether a binder with body `b` is diagonal (`sg.diagonal`): at least two covariant occurrences,
+/// none invariant.
+pub fn diagonal(g: &[GNode], b: u32) -> bool
+    ensures { result ≡ sg.diagonal g.now b }
+{
+    let o = occurs(g.len(), g, b, 0, false);
+    (o.0 > 1) & (o.1 == 0)
+}
+
+/// Whether a binder's lower bound `l` is a leaf (`sg.leaf_lb`): a closed leaf or a `Type{…}`.
+pub fn leaf_lb(store: &[Node], ds: &[Decl], g: &[GNode], l: u32) -> bool
+    ensures { result ≡ sg.leaf_lb store.now ds.now g.now l }
+{
+    let i = l as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::Closed(a) => is_leaf(store, ds, *a),
+            GNode::GTypeOf(_) => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether `t` may be the value of a binder with lower bound `l` and body `b` (`sg.diag_ok`).
+pub fn diag_ok(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, l: u32, t: u32) -> bool
+    ensures { result ≡ sg.diag_ok store.now ds.now g.now b l t }
+{
+    !(diagonal(g, b) & leaf_lb(store, ds, g, l)) | is_leaf(store, ds, t)
+}
+
+#[cfg(test)]
+mod tests;

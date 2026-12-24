@@ -1,0 +1,207 @@
+-- Open types' values (#1229, docs/design/parametric.md §3): `Sets`' meaning extended to the `GNode`
+-- store. Membership is a relation, not a `Bool`, because a `UnionAll` quantifies over types: a value
+-- is in `T where lb<:T<:ub` when some type `t` between the bounds (and a leaf, if `T` is diagonal) has
+-- it in the body with `T` as `t`. `σ` gives the binders' values (Stage A handles, innermost first, so
+-- `BVar k` is `σ[k]`), and `ρ` the `Free` ids'. A witness `t` is one of the store's own handles: for a
+-- yes that is the stronger claim, and a store-extension lemma covers the reading over every extension.
+--
+-- The diagonal rule (subtype.c, the 1.14 fork's line 2015, `is_leaf_typevar` and `is_leaf_bound`): a
+-- binder that occurs covariantly at least twice and never invariantly in its body, with a leaf lower
+-- bound, takes only leaf types (concrete, `Union{}` or a `Type{…}`). Julia counts the occurrences as
+-- its search meets them; here they are counted in the body once, a `Vararg` tail as two. So
+-- `Tuple{Integer} <: (Tuple{Vararg{T}} where T)`, true in Julia, is false here: only an abstract left
+-- side tells the two apart, which the dispatch fragment (§2) doesn't have.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from RattleGenerated.Prelude use ⊤, min, ◌⊎◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from Rattle.types.types use Node, Bottom, Nominal, TypeOf, TypeEgal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue,
+    gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, inst, tuple, valid, mem, member_node
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.Atoms use teq
+from Rattle.types.specs.Flags use isconcretetype
+
+-- ---- Closed types
+
+-- A closed type's values: Stage A's, with `teq` as the equality of types.
+abbrev pub memA : List Node → List Decl → Value → ℕ → Bool
+memA st ds v h = mem (teq st ds) st ds v h
+
+-- A declared type's values (a `Declared` parameter's): Stage A's `Nominal` rule.
+abbrev pub in_decl : List Node → List Decl → Value → ℕ → Bool
+in_decl st ds v d = member_node (λ w k. false) (teq st ds) (λ u. member_kinds st u) ds v (Nominal d)
+
+-- Whether a closed type is a leaf (`is_leaf_bound`): `Union{}`, a `Type{…}`, or concrete.
+abbrev pub leaf_node : Node → Bool
+leaf_node Bottom = true
+leaf_node (TypeOf u) = true
+leaf_node (TypeEgal k u) = true
+leaf_node n = false
+
+abbrev pub is_leaf : List Node → List Decl → ℕ → Bool
+is_leaf st ds t = elim (get_elem? st t) [ | some n ↦ leaf_node n || isconcretetype st ds t | none ↦ false ]
+
+-- ---- The diagonal rule
+
+-- A count that stops at two: only "none", "once" and "more" matter.
+abbrev pub sat : ℕ → ℕ → ℕ
+sat a b = min 2 (a + b)
+
+-- Two counts of occurrences, covariant and invariant, added.
+abbrev pub occ_add : ℕ × ℕ → ℕ × ℕ → ℕ × ℕ
+occ_add a b = (sat a.0 b.0, sat a.1 b.1)
+
+abbrev pub occ_list : (ℕ → ℕ → Bool → ℕ × ℕ) → ℕ → Bool → List ℕ → ℕ × ℕ
+occ_list o j inv [] = (0, 0)
+occ_list o j inv (x ∷ xs) = occ_add (o x j inv) (occ_list o j inv xs)
+
+abbrev pub occ_arg : (ℕ → ℕ → Bool → ℕ × ℕ) → ℕ → gstore-GArg → ℕ × ℕ
+occ_arg o j (GTy k) = o k j true
+occ_arg o j x = (0, 0)
+
+abbrev pub occ_args : (ℕ → ℕ → Bool → ℕ × ℕ) → ℕ → List gstore-GArg → ℕ × ℕ
+occ_args o j [] = (0, 0)
+occ_args o j (x ∷ xs) = occ_add (occ_arg o j x) (occ_args o j xs)
+
+-- Binder `j`'s occurrences (counted from the node's depth) in node `n`, `o` giving a part's at a depth
+-- and a variance (`inv`): covariant in a union, a tuple or a body, invariant in a type name's
+-- parameters, a `Type{…}` and a binder's bounds; a `Vararg` tail counts twice.
+abbrev pub occ_node : (ℕ → ℕ → Bool → ℕ × ℕ) → ℕ → Bool → gstore-GNode → ℕ × ℕ
+occ_node o j inv (Closed a) = (0, 0)
+occ_node o j inv (BVar k) = cond (eqb k j) (cond inv (0, 1) (1, 0)) (0, 0)
+occ_node o j inv (Free i) = (0, 0)
+occ_node o j inv (App w xs) = occ_args o j xs
+occ_node o j inv (All x l u b) = occ_add (occ_add (o l j true) (o u j true)) (o b (suc j) inv)
+occ_node o j inv (GUnion xs) = occ_list o j inv xs
+occ_node o j inv (GTuple xs) = occ_list o j inv xs
+occ_node o j inv (GVararg xs t) = occ_add (occ_list o j inv xs) (occ_add (o t j inv) (o t j inv))
+occ_node o j inv (GTypeOf a) = o a j true
+
+-- Binder `j`'s occurrences in handle `h`, in at most `f` steps down the store.
+abbrev pub occurs : ℕ → List gstore-GNode → ℕ → ℕ → Bool → ℕ × ℕ
+occurs zero g h j inv = (0, 0)
+occurs (suc f) g h j inv = elim (get_elem? g h) [ | some n ↦ occ_node (λ k i v. occurs f g k i v) j inv n | none ↦ (0, 0) ]
+
+-- Whether a binder with body `b` is diagonal: at least two covariant occurrences, none invariant.
+abbrev pub diagonal : List gstore-GNode → ℕ → Bool
+diagonal g b = ltb 1 (occurs (length g) g b 0 false).0 && eqb (occurs (length g) g b 0 false).1 0
+
+-- Whether a binder's lower bound `l` is a leaf (`is_leaf_typevar`): a closed leaf or a `Type{…}`; a
+-- bound that names a binder isn't.
+abbrev pub leaf_lb_node : List Node → List Decl → gstore-GNode → Bool
+leaf_lb_node st ds (Closed a) = is_leaf st ds a
+leaf_lb_node st ds (GTypeOf a) = true
+leaf_lb_node st ds n = false
+
+abbrev pub leaf_lb : List Node → List Decl → List gstore-GNode → ℕ → Bool
+leaf_lb st ds g l = elim (get_elem? g l) [ | some n ↦ leaf_lb_node st ds n | none ↦ false ]
+
+-- Whether `t` may be the value of a binder with lower bound `l` and body `b`.
+abbrev pub diag_ok : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ → Bool
+diag_ok st ds g b l t = not (diagonal g b && leaf_lb st ds g l) || is_leaf st ds t
+
+-- ---- Membership
+
+-- `M`, membership in a part under binder values, gives each of these.
+
+-- Some arm has the value.
+abbrev pub anyG : (List ℕ → Value → ℕ → Type 0) → List ℕ → Value → List ℕ → Type 0
+anyG M σ v [] = ⊥
+anyG M σ v (x ∷ xs) = M σ v x ⊎ anyG M σ v xs
+
+-- Each element has its value, the lists as long.
+abbrev pub eachG : (List ℕ → Value → ℕ → Type 0) → List ℕ → Values → List ℕ → Type 0
+eachG M σ vnil [] = ⊤
+eachG M σ vnil (x ∷ xs) = ⊥
+eachG M σ (vcons w ws) [] = ⊥
+eachG M σ (vcons w ws) (x ∷ xs) = M σ w x × eachG M σ ws xs
+
+abbrev pub allG : (List ℕ → Value → ℕ → Type 0) → List ℕ → Values → ℕ → Type 0
+allG M σ vnil r = ⊤
+allG M σ (vcons w ws) r = M σ w r × allG M σ ws r
+
+-- The fixed elements, then any number of values of `r`.
+abbrev pub each_thenG : (List ℕ → Value → ℕ → Type 0) → List ℕ → Values → List ℕ → ℕ → Type 0
+each_thenG M σ ws [] r = allG M σ ws r
+each_thenG M σ vnil (x ∷ xs) r = ⊥
+each_thenG M σ (vcons w ws) (x ∷ xs) r = M σ w x × each_thenG M σ ws xs r
+
+-- A closed type `u` and an open one `k` have the same values.
+abbrev pub sameG : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List ℕ → ℕ → ℕ → Type 0
+sameG M st ds σ u k = (w : Value) → valid ds w ≡ true → (memA st ds w u ≡ true → M σ w k) × (M σ w k → memA st ds w u ≡ true)
+
+-- An instance's parameter and an `App`'s are the same: as types, the same values (invariance); as
+-- values, equal.
+abbrev pub param_eqG : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List ℕ → Param → gstore-GArg → Type 0
+param_eqG M st ds σ (Ty a) (GTy k) = sameG M st ds σ a k
+param_eqG M st ds σ (Declared d) (GTy k) =
+  (w : Value) → valid ds w ≡ true → (in_decl st ds w d ≡ true → M σ w k) × (M σ w k → in_decl st ds w d ≡ true)
+param_eqG M st ds σ (IntValue a) (GInt b) = a ≡ b
+param_eqG M st ds σ (BoolValue a) (GBool b) = a ≡ b
+param_eqG M st ds σ (SymValue a) (GSym b) = a ≡ b
+param_eqG M st ds σ p x = ⊥
+
+abbrev pub params_eqG : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List ℕ → List Param → List gstore-GArg → Type 0
+params_eqG M st ds σ [] [] = ⊤
+params_eqG M st ds σ [] (x ∷ xs) = ⊥
+params_eqG M st ds σ (p ∷ ps) [] = ⊥
+params_eqG M st ds σ (p ∷ ps) (x ∷ xs) = param_eqG M st ds σ p x × params_eqG M st ds σ ps xs
+
+-- `W{xs…}`'s values: an instance of a declaration under some instance `e` of `W` whose parameters are
+-- the same as `xs`.
+abbrev pub in_app : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List ℕ → Value → ℕ → List gstore-GArg → Type 0
+in_app M st ds σ (inst d) w xs =
+  (e : ℕ) × (de : Decl) × (get_elem? ds e ≡ some de) × (nominal_le ds d e ≡ true) × (Decl.wrapper de ≡ w)
+    × params_eqG M st ds σ (Decl.params de) xs
+in_app M st ds σ v w xs = ⊥
+
+-- `Type{a}`'s values: as Stage A's `Type{u}`, for a closed `u` with `a`'s values.
+abbrev pub in_typeof : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List ℕ → Value → ℕ → Type 0
+in_typeof M st ds σ v a = (u : ℕ) × (ltb u (length st) ≡ true) × sameG M st ds σ u a
+  × (member_node (λ w k. false) (teq st ds) (λ x. member_kinds st x) ds v (TypeOf u) ≡ true)
+
+-- `T where l<:T<:u` (body `b`): some leaf-if-diagonal `t` of the store between the bounds has `v` in
+-- the body, with `t` as the innermost binder's value.
+abbrev pub in_all : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List gstore-GNode → List ℕ → Value
+    → ℕ → ℕ → ℕ → Type 0
+in_all M st ds g σ v l u b = (t : ℕ) × (ltb t (length st) ≡ true)
+  × ((w : Value) → valid ds w ≡ true → M σ w l → memA st ds w t ≡ true)
+  × ((w : Value) → valid ds w ≡ true → memA st ds w t ≡ true → M σ w u)
+  × (diag_ok st ds g b l t ≡ true) × M (t ∷ σ) v b
+
+-- Whether `v` is a value of node `n` under binder values `σ` and `Free` values `ρ`.
+abbrev pub memG_node : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ)
+    → List ℕ → Value → gstore-GNode → Type 0
+memG_node M st ds g ρ σ v (Closed a) = memA st ds v a ≡ true
+memG_node M st ds g ρ σ v (BVar k) = elim (get_elem? σ k) [ | some t ↦ memA st ds v t ≡ true | none ↦ ⊥ ]
+memG_node M st ds g ρ σ v (Free i) = elim (ρ i) [ | some t ↦ memA st ds v t ≡ true | none ↦ ⊥ ]
+memG_node M st ds g ρ σ v (App w xs) = in_app M st ds σ v w xs
+memG_node M st ds g ρ σ v (All x l u b) = in_all M st ds g σ v l u b
+memG_node M st ds g ρ σ v (GUnion xs) = anyG M σ v xs
+memG_node M st ds g ρ σ (tuple ws) (GTuple xs) = eachG M σ ws xs
+memG_node M st ds g ρ σ (tuple ws) (GVararg xs r) = each_thenG M σ ws xs r
+memG_node M st ds g ρ σ v (GTypeOf a) = in_typeof M st ds σ v a
+memG_node M st ds g ρ σ v n = ⊥
+
+-- Whether `v` is a value of handle `h`, in at most `f` steps down the store.
+abbrev pub memG : ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → Value → ℕ → Type 0
+memG zero st ds g ρ σ v h = ⊥
+memG (suc f) st ds g ρ σ v h = elim (get_elem? g h) [
+  | some n ↦ memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n
+  | none ↦ ⊥
+]
+
+-- In a well-formed store a node's parts come before it, so as many steps as nodes are enough.
+abbrev pub memOpen : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → Value → ℕ → Type 0
+memOpen st ds g ρ σ v h = memG (length g) st ds g ρ σ v h
+
+-- `a <: b` for a closed `a` (the dispatch fragment's left side) and an open `b`: every value of `a` is
+-- a value of `b`.
+abbrev pub subG : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → ℕ → Type 0
+subG st ds g ρ a b = (v : Value) → valid ds v ≡ true → memA st ds v a ≡ true → memOpen st ds g ρ [] v b
