@@ -68,7 +68,7 @@ the conformance run (#292) will use it.
 | [`Define.antt`](specs/Define.antt) | Defining functions (#654): `type_handles` (the argument types, read as values: each a type, #655), `sig_of` (`Tuple{typeof(f), T…}` of their handles), `declare_defs`, `define_defs`, `with_store`, `binding_case`, `fn_decl`. |
 | [`Ambiguity.antt`](specs/Ambiguity.antt) | An ambiguous call's report (#642), as Julia 1.14's `showerror_ambiguous` prints it: the candidates (`unbeaten`: the applicable entries no other applicable one beats, the latest defined first), each its signature with its parameters' names (`param_names`, `params_text`; an `Any` left unwritten) and its definition's site; and, when the intersection of their signatures (`meet_all`, types' `intersect`) is a tuple more specific than each, "Possible fix, define" and the call (`fix_tail`), else Julia's advice. `ambiguity` gives them, with the store the intersection was interned into. |
 | [`Reflect.antt`](specs/Reflect.antt) | `call_process` (a process operation on `Defs`: outcome and definitions after) and `run_builtin` (the one function every evaluator runs a builtin by, so that lowering's refinement theorem and Front split on it once, #740). And `Core.apply_type` on `Defs` (`apply_type_d`: `Type{T}`, `Union{…}`, `Tuple{…}`; `made`, `shown_type`), which `EvalIr.antt`'s `apply_type_m` runs on the process's definitions, and a curly value will (#740, layer 4). |
-| [`EvalIr.antt`](specs/EvalIr.antt) | `eval_ir` (#336): `Frame`, `Machine`, `entry`, `read` (a slot, an `SSAValue`, a global of Main with Base's names behind it, a type Core names (`core_name`, #655), a literal), `callee_m`, `invoke`, `is_apply_type`, `apply_type_m`, `is_kwcall`, `kwcall_m` (with Eval's `kw_error`), `call_m`, `Control`, `decide`, `store`, `step`, `Result`, `run_from`, `eval_ir`, `ending` and `run_ir`, written with `Monad.antt`'s `MS`. Calls into code (#654): `call_type`, `apply` (dispatch, then the body), `call_entry`, `returned_from`, `runner` (a body run one level down; opaque to the tactic), the evaluator `…_with` a runner and the bodies, `out_of_calls` and `run_program`. |
+| [`EvalIr.antt`](specs/EvalIr.antt) | `eval_ir` (#336): `Frame`, `Machine`, `entry`, `read` (a slot, an `SSAValue`, a global of Main with Base's names behind it, a type Core names (`core_name`, #655), a literal), `callee_m`, `invoke`, `is_apply_type`, `apply_type_m`, `is_kwcall`, `kwcall_m` (with Eval's `kw_error`), `call_m`, `Control`, `decide`, `store`, `step`, `Result`, `run_from`, `eval_ir`, `ending` and `run_ir`, written with `Monad.antt`'s `MS`. Calls into code (#654): `call_type`, `apply` (dispatch, then the body), `call_entry`, `returned_from`, `runner` (a body run one level down; opaque to the tactic), the evaluator `…_with` a runner and the bodies, `out_of_calls` and `run_program`. The machine (#921, [the design](../../../docs/design/machine.md)), which runs calls with the callers as data: `Called`, `entry_frame`, `s_apply` (dispatch, then the body's entry, not run), `s_user_call`, `s_call_with`, `s_rhs_with`, `Dest`, `deliver`, `SControl`, `s_step` (one statement, frame-local), `Suspended`, `State`, `move` (a step, a push or a pop), `room`, `s_run` (one budget) and `s_eval_ir`. |
 | [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `MS S A`, a step over a state `S` that gives an `A` or stops with an exception (`StateT S (Either Exception)`). Since #838 it is facts' `State` (`St S Exception`; `Step`'s constructors `done` and `stop`): `pure`, `bind`, `throw` and `traverse` are aliases of `ret`, `bind`, `throw` and `each` that eval_ir's spec and the Rattle code's models use. Base's `Outcome` is `Step Exception Value` (#864), so the tree evaluator's steps are the same monad, and a builtin's outcome is a step as it is; the laws are facts' (`step-cases`, `right-id`, `assoc`, `mapM-snoc`). |
 | [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
 
@@ -81,6 +81,17 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
 | `walk ci k i m` | `k` statements from statement `i`, each going where it sends control: `at j m'`, or `ended r m'`. |
 | `run_from-walk` | A run with `k + f` fuel is `walk` for `k` statements, then the rest with `f` (`resume`). |
 | `walk-append` | Walks compose: `j + k` statements are `j`, then `k` (`then_walk`). |
+
+## Exported lemmas (`lemmas/Machine.antt`, #921)
+
+About the machine that keeps callers as data ([the design](../../../docs/design/machine.md)):
+`Rattle.eval.specs.Lemmas.Machine`.
+
+| Name | Says |
+|---|---|
+| `s_step-none` | With no method bodies, the machine's step is `step`. |
+| `s_run-flat`, `s_eval_ir-flat` | With no bodies and no callers, `s_run` is `run_from` at any room, and `s_eval_ir` is `eval_ir`. Lowering's theorem is stated over `s_eval_ir` and proved through these. |
+| `move-above`, `s_walk-above` | A move, or a walk still running, with callers `k` below its own (`above`) is the same with `length k` more room; a return from the bottom returns into `k` (`lifted`). What a proof about calls needs. |
 
 ## How it is checked
 
