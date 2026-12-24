@@ -12,7 +12,12 @@ use crate::gmatch::copy_param;
 use crate::gstore::{put_g, GArg, GNode};
 use crate::instances::{first_misfit, instance_of};
 use crate::show::instance_name;
-use crate::{intern, Decl, Node, Param};
+use crate::builtins::TYPEOFBOTTOM;
+use crate::flags::decl_abstract;
+use crate::premises::{params_all, wrap_free};
+use crate::{intern, nominal_le, Decl, Node, Param, NO_WRAPPER};
+
+ghost { from Rattle.types.specs.Lemmas.Premises use DeclChecks };
 
 /// A supertype argument from the tables (`kind`, `v`), of a type name with `n` parameters: parameter
 /// `v` is `BVar(n - 1 - v)`, and an `Int` or a `Bool` is itself. `None` for a declared type (kind 3), which
@@ -187,7 +192,9 @@ fn put_args(g: &[GNode], n: usize, ps: &[Param], xs: &[GArg]) -> Option<Vec<Para
 /// first, so a supertype's index is always less (`DeclsOk`). Its name is `instance_name`'s. Only an
 /// abstract type name is instantiated for now: a concrete one needs its fields' templates and a layout
 /// (#1237). `fuel` bounds the supertype chain's length; `supers` is `builtin_supers`' result.
-pub fn instantiate(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[GNode], supers: &[Option<u32>], w: u32, ps: &[Param]) -> Instance {
+pub fn instantiate(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[GNode], supers: &[Option<u32>], w: u32, ps: &[Param]) -> Instance
+    ensures keeps { DeclChecks ds.old → DeclChecks ds.new }
+{
     let wi = w as usize;
     if fuel == 0 {
         return Instance::Unmade;
@@ -238,14 +245,36 @@ pub fn instantiate(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[
         },
         None => TYPENAME_SUPER_DECLS[wi],
     };
+    let d = ds.len();
+    if d >= 4294967296 {
+        return Instance::Unmade;
+    }
+    // What the store premises ask of the new declaration, checked here so that `DeclChecks` carries
+    // over (`decl-checks-push`): no twin among the declarations now (the supertypes just made
+    // included); canonical parameters; an abstract supertype off `TypeofBottom`; no instance of `w`
+    // above it.
+    if instance_of(store, ds, w, &cs).is_some() {
+        return Instance::Unmade;
+    }
+    if !params_all(store, ds, &cs) {
+        return Instance::Unmade;
+    }
+    if w == NO_WRAPPER {
+        return Instance::Unmade;
+    }
     if sup != NO_SUPER {
         if sup as usize >= ds.len() {
             return Instance::Unmade;
         }
-    }
-    let d = ds.len();
-    if d >= 4294967296 {
-        return Instance::Unmade;
+        if !decl_abstract(ds, sup) {
+            return Instance::Unmade;
+        }
+        if nominal_le(ds, sup, TYPEOFBOTTOM) {
+            return Instance::Unmade;
+        }
+        if !wrap_free(ds.len(), ds, w, sup) {
+            return Instance::Unmade;
+        }
     }
     let name = instance_name(store, ds, w, &cs);
     ds.push(Decl { name, sup, flags: TYPENAME_FLAGS[wi], size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: w, params: cs });
