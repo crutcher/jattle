@@ -21,10 +21,11 @@ for test generators' bounds (`MAX_LIMBS`, `TUPLE_DEPTH`).
 | Item | What it is |
 |---|---|
 | `Limits` | `parse_depth` (levels of the parser's recursion, #108), `type_depth` (a type expression's nesting, #764), `call_depth` (#663), `fuel` (#664), `stack_bytes` |
-| `cli()`, `difftest()`, `testing()` | The profiles. Each proves `fits` (its calls' frames fit its stack: `call_depth · CALL_FRAME_BYTES ≤ stack_bytes`) and `layered` (no layer bounds below the one before it: `parse_depth ≤ type_depth`, so what parses also lowers) |
-| `CALL_FRAME_BYTES` | The stack a waiting call takes, at most: 4 KB (`eval_ir`'s frames take about 3 KB, #663) |
+| `cli()`, `difftest()`, `testing()` | The profiles. Each proves `fits` (its parser's levels and its calls' frames fit its stack together: `parse_depth · PARSE_LEVEL_BYTES + call_depth · CALL_FRAME_BYTES ≤ stack_bytes`) and `layered` (no layer bounds below the one before it: `parse_depth ≤ type_depth`, so what parses also lowers) |
+| `CALL_FRAME_BYTES`, `PARSE_LEVEL_BYTES` | The stack a waiting call takes, at most, 4 KB (measured at about 2.3 KB), and a level of the parser's recursion, 512 bytes (measured at 230) (#1254) |
+| (values) | `cli` covers Julia 1.14.0-rc1's working range on its 1 GiB stack (#1254): 400,000 parser levels (about 14,800 levels of nesting, where Julia's parser overflows near 9,675 on 8 MiB) and 200,000 calls (Julia runs past 150,000). Its fuel, 1,000,000 steps a statement, stops a simple recursion near 100,000 calls first; the fuel is RFC 02's (#921). `difftest` and `testing` keep 2,000 and 100,000: their programs run on 1 GiB stacks too, and don't nest deeper. |
 
-The values are today's constants, gathered; #1254 sets each profile's to cover Julia 1.14.0-rc1's working
+The values started as the constants they gathered; #1254 set `cli`'s to cover Julia 1.14.0-rc1's working
 range on its target.
 
 ## How it is checked
