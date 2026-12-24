@@ -1,4 +1,4 @@
-"""Tests of tools/python/crate_size.py: that it finds the crates and counts what a reproof reads.
+"""Tests of tools/python/crate_size.py, the library half of tools/typescript/src/crate_size.ts: that it finds the crates and counts what a reproof reads.
 
     python3 -m unittest discover -s tools/python -p '*_test.py'
 """

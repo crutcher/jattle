@@ -136,8 +136,8 @@ fi
 
 step "No crate is past the line budget"
 # A warning, not a failure: AGENTS.md's rule is to split a crate before it gets there (#143).
-python3 tools/python/crate_size.py > /dev/null
-echo "measured (tools/python/crate_size.py lists every crate)"
+bun tools/typescript/src/crate_size.ts > /dev/null
+echo "measured (tools/typescript/src/crate_size.ts lists every crate)"
 
 # The static checks, before Bazel, so that what fails in seconds doesn't fail after the build's
 # minutes (the spill log: twelve presubmits failed late on rules like these, about 15 minutes each).
