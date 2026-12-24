@@ -2,12 +2,15 @@
 //! `sub_env` (`lemmas/GComplete2.antt`) takes them as premises; each check here decides one, and
 //! `lemmas/Premises.antt` takes its `true` to the premise.
 
-use crate::builtins::{NO_SUPER, TYPEOFBOTTOM};
+use crate::builtins::{NO_SUPER, TYPEEGAL, TYPEOFBOTTOM};
+use crate::kinds::kinds_of;
 use crate::subtype::is_subtype;
 use crate::flags::decl_abstract;
-use crate::{nominal_le, Decl, Node, Param, NO_WRAPPER};
+use crate::{nominal_le, well_formed, Decl, Node, Param, NO_WRAPPER};
 
 ghost { use Rattle.types.specs.Premises as sp };
+ghost { use Rattle.types.specs.Sets as ss };
+ghost { use Rattle.types.specs.Atoms as sa };
 ghost { from native.List use length, drop };
 
 /// Whether each declaration's supertype is none or comes before it (`sp.decls_ok_from`): then
@@ -120,7 +123,7 @@ fn param_ok(store: &[Node], ds: &[Decl], p: &Param) -> bool
 {
     match p {
         Param::Declared(d) => ((*d as usize) < ds.len()) & !nominal_le(ds, *d, TYPEOFBOTTOM),
-        Param::Ty(a) => ((*a as usize) < store.len()) & !is_nominal_at(store, *a),
+        Param::Ty(_) => false,
         _ => true,
     }
 }
@@ -140,7 +143,8 @@ fn params_all(store: &[Node], ds: &[Decl], ps: &[Param]) -> bool
 }
 
 /// Whether every parameter of every declaration is canonical (`sp.params_ok_from`): a declared type
-/// isn't under `TypeofBottom`, and a type isn't a `Nominal`.
+/// isn't under `TypeofBottom`, and no parameter is a type held as a handle (`Ty`), which no
+/// declaration has yet.
 pub fn params_ok(store: &[Node], ds: &[Decl]) -> bool
     ensures { result ≡ sp.params_ok_from store.now ds.now ds.now }
 {
@@ -201,4 +205,57 @@ pub fn unions_canon(store: &[Node], ds: &[Decl]) -> bool
         i += 1;
     }
     true
+}
+
+/// Whether kind `k` is declared off `TypeofBottom` (`sp.kind_ok`).
+fn kind_ok(ds: &[Decl], k: u32) -> bool
+    ensures { result ≡ sp.kind_ok ds.now k }
+{
+    (k == TYPEOFBOTTOM) | !nominal_le(ds, k, TYPEOFBOTTOM)
+}
+
+/// Whether each of `ks` is declared, and off `TypeofBottom` (`declared_node`'s test of `Type{…}`).
+fn kinds_ok(ds: &[Decl], ks: &[u32]) -> bool
+    ensures { result ≡ (ss.all_below ks.now (length ds.now) && sa.all_kinds (λ k. sp.kind_ok ds.now k) ks.now) }
+{
+    let mut i: usize = 0;
+    while i < ks.len() {
+        if !(((ks[i] as usize) < ds.len()) & kind_ok(ds, ks[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether every stored node is declared (`sp.declared_from`): then `Declared` (`declared-ok`).
+pub fn declared(store: &[Node], ds: &[Decl]) -> bool
+    ensures { result ≡ sp.declared_from ds.now store.now }
+{
+    let mut ek = kinds_of(true, true, true, true, true);
+    ek.push(TYPEEGAL);
+    let tk = kinds_ok(ds, &ek);
+    let mut i: usize = 0;
+    while i < store.len() {
+        let ok = match &store[i] {
+            Node::Nominal(e) => ((*e as usize) < ds.len()) & kind_ok(ds, *e),
+            Node::TypeOf(_) => tk,
+            Node::TypeEgal(k, _) => ((*k as usize) < ds.len()) & kind_ok(ds, *k),
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Every load check of the store premises (`sp.premises_ok`): then `lemmas/Premises.antt`'s
+/// `premises-of` gives every premise of `sub_env-complete-app` about the store and declarations.
+pub fn premises_ok(store: &[Node], ds: &[Decl]) -> bool
+    ensures { result ≡ sp.premises_ok store.now ds.now }
+{
+    well_formed(store) & decls_ok(ds) & sup_abstract(ds) & one_inst(ds) & params_ok(store, ds) & unions_canon(store, ds)
+        & declared(store, ds) & !decl_abstract(ds, TYPEOFBOTTOM) & (ds.len() <= 4294967296)
 }
