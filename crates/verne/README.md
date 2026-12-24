@@ -20,4 +20,5 @@ flat; `tools/python/group_check.py` checks only that no other group depends on i
 | [types_testing](types/testing) | `types`' testing subcrate: the store's helpers (`put`, `tuple`, `tup`, `union`, `handle`), each returning `Err` in place of asserting, and `TypesEnv::check_types`, a runner whose body is handed a store and the builtins. |
 | [dispatch](dispatch) | Method tables and dispatch (#640, M7): the entry a call runs, by Julia 1.14's rule; `NoMethod`; `Ambiguous`. |
 | [eval](eval) | The interpreter: builtins, and running lowered code. |
+| [limits](limits) | Verne's own resource limits (RFC 12): one record (parse depth, type nesting, call depth, fuel, stack), a profile per target (`cli`, `difftest`, `tests`), each proved to fit its stack; hidden from Julia. |
 | [cli](cli) | `verne FILE`: parse, lower and run a file, and report as `julia FILE` does. |
