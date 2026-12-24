@@ -1,0 +1,80 @@
+-- Total-correctness triples for `St` (#1230): `Triple P m Q` says that from any start state where `P`
+-- holds, `m` ends `done`, with a result `a` and an end state where `Q a` holds. A stop is ruled out:
+-- the triple proves that the action succeeds, not only what holds if it does.
+--
+-- Where `Keeps` (State) is a relation between start and end that holds on every path, a triple is a
+-- precondition and a postcondition on the path that returns. Use a triple to prove that a search,
+-- match or check *never gives up* under some precondition (a completeness proof), and `Keeps` for what
+-- holds whether or not it stops. `triple-frame` combines them: a `Keeps` relation to a fixed state
+-- rides along any triple.
+--
+-- The rules are Hoare logic's, for a monad with failure: `triple-ret` and `triple-bind` from the parts,
+-- `triple-conseq` to strengthen a precondition and weaken a postcondition, `triple-each` with an
+-- invariant over a list, and `triple-throw` only from an impossible precondition.
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, ret, throw, bind, bind_step, each, Keeps
+
+-- ---- Triples
+
+-- From a start state in `P`, `m` ends done with a result `a`, in an end state in `Q a`.
+abbrev pub Triple : {S E A : Type 0} → (S → Type 0) → St S E A → (A → S → Type 0) → Type 0
+Triple {S = S} {A = A} P m Q = (s : S) → P s → (a : A) × ((m s).0 ≡ done a) × Q a (m s).1
+
+-- A step that is done binds to its continuation at its state.
+pub bind_step-done : {S E A B : Type 0} (x : Step E A × S) (a : A) (k : A → St S E B) → x.0 ≡ done a
+    → bind_step x k ≡ k a x.1
+bind_step-done x a k e = ap (λ y. bind_step (y, x.1) k) e
+
+-- ---- The rules
+
+-- `ret a` ends done with `a`, where it started.
+pub triple-ret : {S E A : Type 0} (P : S → Type 0) (Q : A → S → Type 0) (a : A) → ((s : S) → P s → Q a s)
+    → Triple P (ret {S = S} {E = E} a) Q
+triple-ret P Q a pq s p = (a, refl, pq s p)
+
+-- `throw e` never ends done, so only an impossible precondition has a triple.
+pub triple-throw : {S E A : Type 0} (P : S → Type 0) (Q : A → S → Type 0) (e : E) → ((s : S) → P s → ⊥)
+    → Triple P (throw {S = S} {E = E} {A = A} e) Q
+triple-throw P Q e never s p = absurd (never s p)
+
+-- Sequencing: `m` from `P` ends in `Q a`, and `k a` from `Q a` ends in `R`.
+pub triple-bind : {S E A B : Type 0} (P : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (m : St S E A)
+    (k : A → St S E B) → Triple P m Q → ((a : A) → Triple (Q a) (k a) R) → Triple P (bind m k) R
+triple-bind P Q R m k tm tk s p =
+  let r = tm s p in
+  let bs : bind m k s ≡ k r.0 (m s).1 = bind_step-done (m s) r.0 k r.1 in
+  let r2 = tk r.0 (m s).1 r.2 in
+  (r2.0, ap (λ x. x.0) bs ∙ r2.1, subst (λ x. R r2.0 x.1) (sym bs) r2.2)
+
+-- The rule of consequence: a stronger precondition, a weaker postcondition.
+pub triple-conseq : {S E A : Type 0} (P P' : S → Type 0) (Q Q' : A → S → Type 0) (m : St S E A)
+    → ((s : S) → P' s → P s) → ((a : A) (s : S) → Q a s → Q' a s) → Triple P m Q → Triple P' m Q'
+triple-conseq P P' Q Q' m pre post t s p =
+  let r = t s (pre s p) in
+  (r.0, r.1, post r.0 (m s).1 r.2)
+
+-- A relation that `m` keeps, to a fixed state `s0`, rides along: with `R` transitive, `R s0` before
+-- gives `R s0` after.
+pub triple-frame : {S E A : Type 0} (R : S → S → Type 0) → ((a b c : S) → R a b → R b c → R a c)
+    → (P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) (s0 : S) → Keeps R m → Triple P m Q
+    → Triple (λ s. P s × R s0 s) m (λ a t. Q a t × R s0 t)
+triple-frame R tr P Q m s0 km t s p =
+  let r = t s p.0 in
+  (r.0, r.1, (r.2, tr s0 s (m s).1 p.1 (km s)))
+
+-- A loop over a list keeps an invariant `I` when each element's action does.
+pub triple-each : {S E A B : Type 0} (I : S → Type 0) (f : A → St S E B) → ((x : A) → Triple I (f x) (λ b. I))
+    → (xs : List A) → Triple I (each f xs) (λ bs. I)
+triple-each {E = E} I f tf [] s p = ([], refl, p)
+triple-each {E = E} {B = B} I f tf (x ∷ xs) s p =
+  triple-bind I (λ b. I) (λ bs. I) (f x) (λ b. bind (each f xs) (λ bs. ret (b ∷ bs))) (tf x)
+    (λ b. triple-bind I (λ bs. I) (λ bs. I) (each f xs) (λ bs. ret (b ∷ bs)) (triple-each I f tf xs)
+      (λ bs. triple-ret {E = E} I (λ c. I) (b ∷ bs) (λ t q. q))) s p
+
+-- What a triple gives at one state: the action's whole outcome.
+pub triple-at : {S E A : Type 0} (P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Triple P m Q
+    → (s : S) → P s → (a : A) × (m s ≡ (done a, (m s).1)) × Q a (m s).1
+triple-at P Q m t s p =
+  let r = t s p in
+  (r.0, ap (λ y. (y, (m s).1)) r.1, r.2)
