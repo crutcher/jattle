@@ -14,14 +14,17 @@ the code's contracts allow, turns the test into a theorem.
 ## Decision
 
 - **New tests run on `testkit`'s runner** ([0003/0001](../0003-build-our-own-surface/0001-test-environment.md)):
-  `Env::new().check(|log, rng| -> Result<(), Failure> { … }).finish()`. The body can't print, and in a
+  `Env::new().check(|log: &mut Log, rng: &mut Rng| -> Result<(), Failure> total_if { ⊤ } { … }).finish()`.
+  The body can't print, and in a
   `#![never_panics]` crate can't panic; with `total_if { ⊤ }` it can't loop. `Log::finish` is the one
   host that prints ([0002/0002](../0002-prove-to-a-proxy-at-the-boundary/0002-test-host.md)).
 - **Each check is named for its environment,** with googletest-rust's verbs and a qualifier, and is
   typed to it, so a check used in the wrong environment fails the build: `_pure` (total, never panics,
   no I/O: `verify_that_pure!`, `expect_that_pure!`, `verify_true_pure!`, `expect_true_pure!`), `_why`
   (pure, into a `Text`, for `check`'s properties: `verify_that_why!`), `_io` (prints through a
-  `Recorder`: `expect_that_io!`, `expect_true_io!`), `_panics` (aborts: `assert_that_panics!`). No form
+  `Recorder`: `expect_that_io!`, `expect_true_io!`), `_panics` (aborts: `assert_that_panics!`); the
+  `_fails_` family (`verify_fails_pure!`, `expect_fails_pure!`, `expect_fails_io!`, `assert_fails_panics!`,
+  `prove_fails!`) checks that a failure happens. `expect`'s README has the full list. No form
   is bare. A macro whose forms give different guarantees gets one name per form; it is never
   overloaded by arity.
 - **`prove_that!` and `prove_true!`** are proved at build where they're written, and do nothing at run

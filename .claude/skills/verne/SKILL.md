@@ -107,7 +107,8 @@ an index by signal, one page per strategy. Below are the idioms those moves use.
 - A library's tests that use `expect`, when `expect`'s tests use the library, live in a package of
   their own (`crates/rattle/check/tests`), or the build has a cycle.
 - `Recorder` is linear: `finish` it on every path; read `failures()` first if you need the count.
-- New tests: `Env::new().check(|log, rng| -> Result<(), Failure> total_if { ⊤ } { … }).finish()`. The body
+- New tests: `Env::new().check(|log: &mut Log, rng: &mut Rng| -> Result<(), Failure> total_if { ⊤ } { … }).finish()`
+  (the parameters typed). The body
   can't print, panic or loop (`check`'s `requires`); `check_partial` for one that can't yet be shown to end. Check with `verify_that_pure!(x, m)?` (ends the body; the spec is a fact after it) and
   `expect_that_pure!(log, x, m)` (goes on), as googletest-rust names them (#943). See `crates/rattle/expect/README.md`.
 - A test with `assert_that_panics!` declares `always io { ⊤ }` and `panics_only_if { ⊤ }`.

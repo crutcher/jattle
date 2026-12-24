@@ -4,8 +4,8 @@
  * `tools/python/check_names.py`, #829).
  *
  * The checks are named for their environment: `verify_that_pure!`, `verify_that_why!`, `expect_that_pure!`,
- * `expect_that_io!`, `assert_that_panics!`, `verify_true_pure!`, `expect_true_pure!`, `expect_true_io!`, and
- * `prove_that!`/`prove_true!`. A bare `verify_that!`, `expect_that!`, `assert_that!`, `verify_true!` or
+ * `expect_that_io!`, `assert_that_panics!`, `verify_true_pure!`, `expect_true_pure!`, `expect_true_io!`, the `_fails_`
+ * family, and `prove_that!`/`prove_true!`/`prove_fails!` (the full list is `expect`'s README). A bare `verify_that!`, `expect_that!`, `assert_that!`, `verify_true!` or
  * `expect_true!` is a name from before the qualifiers, as is `check`'s `check_all!` (now `check_all_pure!` and
  * `check_all_io!`). A line that names googletest is exempt: googletest-rust's
  * own macros have the bare names. `adr/` keeps its words.
