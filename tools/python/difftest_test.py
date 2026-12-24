@@ -317,10 +317,6 @@ class ProgramsTest(unittest.TestCase):
         for text, takes in difftest.DEF_ANNOTATIONS:
             self.assertEqual([h.name for h in difftest.template(text).holes], ["p"])
             self.assertLessEqual(set(takes), sorts)
-            # Verne refuses a `Type{…}` inside a `Tuple{…}` (#1004).
-            for n in self.nodes(difftest.template(text).fill(p="a")):
-                if n.head == "curly" and n.children[0].text == "Tuple":
-                    self.assertNotIn("Type", self.names(n), text)
         for _, takes, gives in difftest.DEF_HELD:
             self.assertLessEqual({*takes, gives}, sorts)
 

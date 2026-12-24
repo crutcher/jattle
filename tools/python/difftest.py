@@ -752,7 +752,8 @@ def gen_ast_program(c):
 
 
 # The sorts of `gen_def_run_program`'s expressions, each with its simplest values: `Type` is a type as
-# a value, `IntType` only `Int` (what `::Type{Int}` takes), and `Pair` a `Tuple{Int, Bool}`.
+# a value, `IntType` only `Int` (what `::Type{Int}` takes), `Pair` a `Tuple{Int, Bool}`, and `TypeInt` a type
+# and an `Int` in a tuple, a `Tuple{DataType, Int64}`: a type inside a tuple has its kind (#1004).
 DEF_VALUES = {
     "Int": ["0", "1", "2", "3", "7", "9", "-2"],
     "Bool": ["true", "false"],
@@ -760,6 +761,7 @@ DEF_VALUES = {
     "IntType": ["Int"],
     "Pair": ["(tuple-p 1 true)"],
     "Tuple": ["(tuple-p)", "(tuple-p 1 true)"],
+    "TypeInt": ["(tuple-p Int 1)", "(tuple-p Bool 1)"],
 }
 # A value of the first sort is one of the second.
 DEF_WIDER = {("IntType", "Type"), ("Pair", "Tuple")}
@@ -770,7 +772,11 @@ DEF_ANNOTATIONS = [
     ("(::-i ?p (curly Union Int Bool))", ["Int", "Bool"]), ("(::-i ?p (curly Tuple Int Bool))", ["Pair"]),
     ("(::-i ?p (curly Union Bool DataType))", ["Bool", "Type"]),
     ("(::-i ?p (curly Union Bool (curly Tuple Int Bool) (curly Tuple)))", ["Bool", "Pair", "Tuple"]),
-    ("(::-i ?p (curly Tuple (curly Union Bool Int) (curly Union Bool (curly Tuple Int))))", ["Pair"])]
+    ("(::-i ?p (curly Tuple (curly Union Bool Int) (curly Union Bool (curly Tuple Int))))", ["Pair"]),
+    # A type inside a tuple (#1004, #1422): `(Int, 1)` is a `Tuple{DataType, Int}`, so the first takes it and
+    # the third does; `Tuple{Type{Int}, Int}` takes no value at all, and its calls are Julia's `MethodError`.
+    ("(::-i ?p (curly Tuple DataType Int))", ["TypeInt"]), ("(::-i ?p (curly Tuple (curly Type Int) Int))", ["TypeInt"]),
+    ("(::-i ?p (curly Tuple (curly Union Int Type) Int))", ["TypeInt"])]
 # The operators that a local may hold (#745), as functions: what each takes and gives.
 DEF_HELD = [("+", ["Int", "Int"], "Int"), ("-", ["Int", "Int"], "Int"), ("*", ["Int", "Int"], "Int"),
             ("==", ["Int", "Int"], "Bool"), ("<", ["Int", "Int"], "Bool")]
@@ -796,7 +802,8 @@ def gen_def_run_program(c):
     program ends. Type values (`Int`, `Bool`) are arguments too, and `::DataType`, `::Type{Int}` and
     `::Type` annotations, so that calls dispatch on `Core.TypeEgal{T}` (#655). `Union{…}` and
     `Tuple{…}` annotations, with the tuples `(1, true)` and `()` (#739), and curlies inside them
-    (#764). Now and then a default for the last parameter, or both, and calls that leave them out
+    (#764), `Type{Int}` among them, with `(Int, 1)` and `(Bool, 1)`: a type inside a tuple has its kind,
+    so `Tuple{Type{Int}, Int}` takes neither (#1004). Now and then a default for the last parameter, or both, and calls that leave them out
     (#739): a parameter then sometimes has the function's own name, or the name of a function or a
     global that its default reads, and a default may assign an earlier parameter (#745). Or a Vararg
     last parameter (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a
