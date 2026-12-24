@@ -56,6 +56,11 @@ The project is the queue agents take work from. Each item's **Status** moves:
 **Claiming.** Every session runs as one account, so the assignee can't tell sessions apart. To
 claim, set Status to In progress and the **Agent** field to the session's short ref, then post a
 claim comment: the session URL, the branch (`crutcher/<ref>/<name>`) and the planned layers.
+`tools/python/schedule.py claim N --agent REF --branch B --layers TEXT` does all three (the session URL
+from `--session URL` or `$CLAUDE_SESSION_URL`), and refuses an item another session holds unless
+given `--force`. When the item's PR is up, `schedule.py review N` moves it to In review;
+`schedule.py release N` gives a claim back (Agent cleared, Status Ready). `schedule.py next` picks
+(below), and `schedule.py audit` lists idle claims and the other queue checks.
 
 **Leases.** A claim with no commit or PR activity for 48 hours goes back to Ready, and its Agent field
 is cleared.
@@ -63,8 +68,10 @@ is cleared.
 **Picking.** Take the first Ready item by Rank, of a kind under its share of the 10:50:40 budget
 (META_CYCLE's Pick).
 
-**Until the Status options exist** (Ready and In review are added in the web UI): claim with the
-`status:in-progress` label, as before, and treat Todo as Backlog.
+**Until the Status options exist** (Ready and In review are added in the web UI): Todo is Backlog,
+and the `status:in-progress` and `status:ready-for-review` labels still mark claims beside the
+Status. `schedule.py claim`, `review` and `release` keep them in step, and `next` takes the first
+unclaimed item that can start rather than the first Ready one.
 
 ## Layers as sub-issues
 
