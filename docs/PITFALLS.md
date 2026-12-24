@@ -160,6 +160,10 @@ belongs to.
 
 ## Macros and tests
 
+- **After a call whose contract is a spec of the new state, a test knows only that spec** (#1226): a
+  later call that `requires` the state's length (`union_all`, `scoped`, with `length g < 2 ^ 32`)
+  is a goal the tactic can't close once `g` came back from such a call. Make the checks that need it
+  first, or use a fresh store for each case that needs one.
 - **A test function's goals can't be answered in `proofs/`** (spill 028): `crate.needs` doesn't
   list test-only functions. A test helper whose goals need a hand proof (`desugar_first`,
   `tree_run`) goes in the library, outside `#[cfg(test)]`.

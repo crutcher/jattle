@@ -1,6 +1,6 @@
 //! The open store: interning gives one handle to the same node, and a new one to each other.
 
-use super::{abstract_body, intern_g, open_body, scoped, GArg, GNode};
+use super::{abstract_body, free_of, intern_g, open_body, scoped, union_all, GArg, GNode};
 use expect::some;
 use expect::{eq, expect_that_pure};
 use testkit::{Env, Failure, Log, Rng};
@@ -131,6 +131,59 @@ fn abstracting_makes_a_free_variable_bound() -> u8
         let dangling = intern_g(&mut g, GNode::GTuple(vec![free, t])) as u32;
         let shifted = intern_g(&mut g, GNode::GTuple(vec![t, s1])) as u32;
         expect_that_pure!(log, abstract_body(&mut g, dangling, 5), some(eq(shifted)));
+        Ok(())
+    }).finish()
+}
+
+/// `Core.UnionAll(tv, body)` as Julia 1.14.0-rc1 makes it (probed): `UnionAll(T, T)` is `T`'s upper
+/// bound, `UnionAll(T, Int)` is `Int64`, `UnionAll(T, Vector{T})` binds `T`, and two `TypeVar`s of one
+/// name and bounds give `===` results where another name doesn't.
+#[test]
+#[partial]
+fn union_all_follows_julias_rules() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut g: Vec<GNode> = Vec::new();
+        let bottom = intern_g(&mut g, GNode::Closed(1)) as u32;
+        let integer = intern_g(&mut g, GNode::Closed(20)) as u32;
+        let int = intern_g(&mut g, GNode::Closed(21)) as u32;
+        let t = intern_g(&mut g, GNode::Free(5)) as u32;
+        expect_that_pure!(log, union_all(&mut g, b"T", bottom, integer, 5, t), some(eq(integer)));
+        expect_that_pure!(log, union_all(&mut g, b"T", bottom, integer, 5, int), some(eq(int)));
+        expect_that_pure!(log, free_of(&g, int, 5), eq(true));
+        let vector = intern_g(&mut g, GNode::App(7, vec![GArg::GTy(t), GArg::GInt(1)])) as u32;
+        expect_that_pure!(log, free_of(&g, vector, 5), eq(false));
+        let b0 = intern_g(&mut g, GNode::BVar(0)) as u32;
+        let body = intern_g(&mut g, GNode::App(7, vec![GArg::GTy(b0), GArg::GInt(1)])) as u32;
+        let want = intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, integer, body)) as u32;
+        expect_that_pure!(log, union_all(&mut g, b"T", bottom, integer, 5, vector), some(eq(want)));
+        // Another `TypeVar` (id 9) of the same name and bounds: the same handle, as `===` says.
+        let t9 = intern_g(&mut g, GNode::Free(9)) as u32;
+        let vector9 = intern_g(&mut g, GNode::App(7, vec![GArg::GTy(t9), GArg::GInt(1)])) as u32;
+        expect_that_pure!(log, union_all(&mut g, b"T", bottom, integer, 9, vector9), some(eq(want)));
+        // Another name: another handle.
+        let named_u = union_all(&mut g, b"U", bottom, integer, 9, vector9);
+        expect_that_pure!(log, named_u == Some(want), eq(false));
+        // `Tuple{T, S} where {S, T<:Integer}`: abstracting `S` over `Tuple{#0, S} where T` makes `S` #1
+        // inside `T`'s binder.
+        let mut h: Vec<GNode> = Vec::new();
+        let bottom2 = intern_g(&mut h, GNode::Closed(1)) as u32;
+        let integer2 = intern_g(&mut h, GNode::Closed(20)) as u32;
+        let any = intern_g(&mut h, GNode::Closed(0)) as u32;
+        let c0 = intern_g(&mut h, GNode::BVar(0)) as u32;
+        let c1 = intern_g(&mut h, GNode::BVar(1)) as u32;
+        let s6 = intern_g(&mut h, GNode::Free(6)) as u32;
+        let open_pair = intern_g(&mut h, GNode::GTuple(vec![c0, s6])) as u32;
+        let inner = intern_g(&mut h, GNode::All(b"T".to_vec(), bottom2, integer2, open_pair)) as u32;
+        let tuple = intern_g(&mut h, GNode::GTuple(vec![c0, c1])) as u32;
+        let inner_want = intern_g(&mut h, GNode::All(b"T".to_vec(), bottom2, integer2, tuple)) as u32;
+        let outer_want = intern_g(&mut h, GNode::All(b"S".to_vec(), bottom2, any, inner_want)) as u32;
+        expect_that_pure!(log, scoped(&h, outer_want, 0), eq(true));
+        expect_that_pure!(log, scoped(&h, inner_want, 0), eq(false));
+        expect_that_pure!(log, union_all(&mut h, b"S", bottom2, any, 6, inner), some(eq(outer_want)));
         Ok(())
     }).finish()
 }
