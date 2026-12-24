@@ -1,0 +1,102 @@
+use super::{diag_ok, diagonal, is_leaf};
+use crate::builtins::{INT64, INTEGER, TYPENAME_ABSTRACTARRAY};
+use crate::gstore::{intern_g, GArg, GNode};
+use crate::testing::{handle, put};
+use crate::{builtins, Node};
+use expect::{eq, expect_that_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+#[test]
+#[partial]
+fn leaves_are_julias() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any = put(&mut s, Node::Any)?;
+        let bottom = put(&mut s, Node::Bottom)?;
+        let int = put(&mut s, Node::Nominal(INT64))?;
+        let integer = put(&mut s, Node::Nominal(INTEGER))?;
+        let type_int = put(&mut s, Node::TypeOf(int))?;
+        let pair = put(&mut s, Node::Tuple(vec![int, int]))?;
+        let loose = put(&mut s, Node::Tuple(vec![int, integer]))?;
+        let either = put(&mut s, Node::Union(vec![int, integer]))?;
+        // `is_leaf_bound`: `Union{}`, a `Type{…}`, or a concrete type.
+        expect_that_pure!(log, is_leaf(&s, &ds, bottom), eq(true));
+        expect_that_pure!(log, is_leaf(&s, &ds, int), eq(true));
+        expect_that_pure!(log, is_leaf(&s, &ds, type_int), eq(true));
+        expect_that_pure!(log, is_leaf(&s, &ds, pair), eq(true));
+        expect_that_pure!(log, is_leaf(&s, &ds, integer), eq(false));
+        expect_that_pure!(log, is_leaf(&s, &ds, any), eq(false));
+        expect_that_pure!(log, is_leaf(&s, &ds, loose), eq(false));
+        expect_that_pure!(log, is_leaf(&s, &ds, either), eq(false));
+        expect_that_pure!(log, is_leaf(&s, &ds, 4000), eq(false));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn diagonal_binders_are_julias() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let t0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let t1 = handle(intern_g(&mut g, GNode::BVar(1)))?;
+        // Each verdict below is the one Julia 1.14.0-rc1's `<:` shows against a left side of
+        // `Integer`s: false for a diagonal binder, which takes only leaf types.
+        let tt = handle(intern_g(&mut g, GNode::GTuple(vec![t0, t0])))?;
+        expect_that_pure!(log, diagonal(&g, tt), eq(true));
+        let t = handle(intern_g(&mut g, GNode::GTuple(vec![t0])))?;
+        expect_that_pure!(log, diagonal(&g, t), eq(false));
+        let vec_t = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t0), GArg::GInt(1)])))?;
+        let t_vec = handle(intern_g(&mut g, GNode::GTuple(vec![t0, vec_t])))?;
+        expect_that_pure!(log, diagonal(&g, t_vec), eq(false));
+        let ty = handle(intern_g(&mut g, GNode::GTypeOf(t0)))?;
+        let t_ty = handle(intern_g(&mut g, GNode::GTuple(vec![t0, ty])))?;
+        expect_that_pure!(log, diagonal(&g, t_ty), eq(false));
+        let t_tup = handle(intern_g(&mut g, GNode::GTuple(vec![t0, t])))?;
+        expect_that_pure!(log, diagonal(&g, t_tup), eq(true));
+        let either = handle(intern_g(&mut g, GNode::GUnion(vec![t0, int])))?;
+        let u_t = handle(intern_g(&mut g, GNode::GTuple(vec![either, t0])))?;
+        expect_that_pure!(log, diagonal(&g, u_t), eq(true));
+        let t_or_vec = handle(intern_g(&mut g, GNode::GUnion(vec![t0, vec_t])))?;
+        let u_inv = handle(intern_g(&mut g, GNode::GTuple(vec![t_or_vec])))?;
+        expect_that_pure!(log, diagonal(&g, u_inv), eq(false));
+        // An inner binder's body counts covariantly, one level deeper: `Tuple{T, Tuple{S, T} where S}`.
+        let s_t = handle(intern_g(&mut g, GNode::GTuple(vec![t0, t1])))?;
+        let inner = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, any, s_t)))?;
+        let outer = handle(intern_g(&mut g, GNode::GTuple(vec![t0, inner])))?;
+        expect_that_pure!(log, diagonal(&g, outer), eq(true));
+        // A `Vararg` tail counts twice. Julia counts what it matches, so against one `Integer`
+        // `Tuple{Vararg{T}} where T` is true there; only an abstract left side shows it.
+        let va = handle(intern_g(&mut g, GNode::GVararg(vec![], t0)))?;
+        expect_that_pure!(log, diagonal(&g, va), eq(true));
+        let va1 = handle(intern_g(&mut g, GNode::GVararg(vec![t0], t0)))?;
+        expect_that_pure!(log, diagonal(&g, va1), eq(true));
+        // The lower bound decides whether the rule applies: `Union{}` and `Int64` are leaves,
+        // `Integer` isn't (`Tuple{T,T} where T>:Integer` is true against `Integer`s, `T>:Int` false).
+        expect_that_pure!(log, diag_ok(&s, &ds, &g, tt, bottom, integer_s), eq(false));
+        expect_that_pure!(log, diag_ok(&s, &ds, &g, tt, bottom, int_s), eq(true));
+        expect_that_pure!(log, diag_ok(&s, &ds, &g, tt, int, integer_s), eq(false));
+        expect_that_pure!(log, diag_ok(&s, &ds, &g, tt, integer, integer_s), eq(true));
+        expect_that_pure!(log, diag_ok(&s, &ds, &g, t, bottom, integer_s), eq(true));
+        Ok(())
+    }).finish()
+}
