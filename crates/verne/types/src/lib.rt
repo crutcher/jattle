@@ -6,7 +6,7 @@
 #![total]
 #![never_panics]
 
-ghost { from native.List use length };
+ghost { from native.List use length, get_or };
 ghost { use Rattle.types.specs.Sets as ss };
 
 pub mod builtins;
@@ -22,7 +22,10 @@ pub mod specific;
 pub mod subtype;
 pub mod type_of;
 
-use builtins::{COUNT, FLAGS, NAMES, NAME_LENS, NAME_STARTS, NO_SUPER, SIZES, SUPERS};
+use builtins::{
+    COUNT, FLAGS, NAMES, NAME_LENS, NAME_STARTS, NO_SUPER, PARAM1_KINDS, PARAM1_VALUES, PARAM2_KINDS, PARAM2_VALUES,
+    PARAM_COUNTS, SIZES, SUPERS, TYPENAME_LENS, TYPENAME_NAMES, TYPENAME_STARTS, WRAPPERS,
+};
 
 /// A type node, its parts by handle (`specs/Lib.antt`'s reading of it).
 #[derive(Drop)]
@@ -134,14 +137,30 @@ pub fn intern(store: &mut Vec<Node>, node: Node) -> usize
 
 // ---- Declarations (#25)
 
-/// A parameter of an applied type (`P{Int64}`, `Array{Int64, 1}`, `Val{true}`, `Val{:x}`): a type's
-/// handle, or a bits value (#1224, RFC 05 proposal 12).
+/// A parameter of an applied type (`P{Int64}`, `Array{Int64, 1}`, `Val{true}`, `Val{:x}`) (#1224,
+/// RFC 05 proposal 12): a declared type by its declaration (`Declared`, the one form of a parameter that
+/// is a nominal type), another type by its handle, or a bits value.
 #[derive(Drop)]
 pub enum Param {
+    Declared(u32),
     Ty(u32),
-    Int(u64),
-    Bool(bool),
-    Sym(Vec<u8>),
+    IntValue(u64),
+    BoolValue(bool),
+    SymValue(Vec<u8>),
+}
+
+/// The parameter a builtin table's entry stands for (`specs.param_of`): kind 0 a declared type, 1 an
+/// `Int`, 2 a `Bool`.
+fn param_of(kind: u32, value: u32) -> Param
+    ensures { result ≡ specs.param_of kind value }
+{
+    if kind == 0 {
+        Param::Declared(value)
+    } else if kind == 1 {
+        Param::IntValue(value as u64)
+    } else {
+        Param::BoolValue(value == 1)
+    }
 }
 
 /// The `wrapper` of a declaration that is no instance of an applied type.
@@ -150,8 +169,9 @@ pub const NO_WRAPPER: u32 = 65535;
 /// A nominal type's declaration: its name, its supertype's declaration (`builtins::NO_SUPER` for
 /// `Any`), its flags (abstract 1, primitive 2, mutable 4, isbits 8, printed with `Core.` 16) and a
 /// primitive type's size; a struct's field names and their types' handles (#740), none for the others.
-/// An instance of an applied type (#1224) also names its wrapper, the declaration of the type it
-/// applies (`Array`'s for `Array{Int64, 1}`), and its parameters; any other has `NO_WRAPPER` and none.
+/// An instance of an applied type (#1224) also names its wrapper, its type name (Julia's `TypeName`,
+/// in a table of its own, not a declaration: `AbstractArray`'s for `AbstractVector{Int64}`), and its
+/// parameters; any other has `NO_WRAPPER` and none.
 #[derive(Drop)]
 pub struct Decl {
     pub name: Vec<u8>,
@@ -164,12 +184,31 @@ pub struct Decl {
     pub params: Vec<Param>,
 }
 
+/// Entry `i` of a generated table, or `default` past its end (`get_or`).
+fn at(table: &[u32], i: usize, default: u32) -> u32
+    ensures { result ≡ get_or table.now i default }
+{
+    if i < table.len() { table[i] } else { default }
+}
+
+/// The `nth` parameter of an instance with `count` of them, from a table's `kind` and `value`; none if
+/// it has fewer.
+fn param_slot(count: u32, nth: u32, kind: u32, value: u32) -> Vec<Param>
+    ensures { result ≡ cond (leb nth count) [ specs.param_of kind value ] [] }
+{
+    let mut out: Vec<Param> = Vec::new();
+    if count >= nth {
+        out.push(param_of(kind, value));
+    }
+    out
+}
+
 /// Builtin declaration `i`, from the generated tables (`specs.builtin`).
 pub fn builtin(i: usize) -> Decl
     ensures { result ≡ specs.builtin i }
 {
-    let start = if i < NAME_STARTS.len() { NAME_STARTS[i] as usize } else { 0 };
-    let len = if i < NAME_LENS.len() { NAME_LENS[i] as usize } else { 0 };
+    let start = at(&NAME_STARTS, i, 0) as usize;
+    let len = at(&NAME_LENS, i, 0) as usize;
     let mut name: Vec<u8> = Vec::new();
     let mut k: usize = 0;
     // At most `len` bytes, and none past the table's end, as `take` of `drop` gives them.
@@ -177,16 +216,40 @@ pub fn builtin(i: usize) -> Decl
         name.push((NAMES[start + k] % 256) as u8);
         k += 1;
     }
+    let count = at(&PARAM_COUNTS, i, 0);
+    let mut params = param_slot(count, 1,
+        at(&PARAM1_KINDS, i, 0),
+        at(&PARAM1_VALUES, i, 0));
+    let mut second = param_slot(count, 2,
+        at(&PARAM2_KINDS, i, 0),
+        at(&PARAM2_VALUES, i, 0));
+    params.append(&mut second);
     Decl {
         name,
-        sup: if i < SUPERS.len() { SUPERS[i] } else { 0 },
-        flags: if i < FLAGS.len() { FLAGS[i] } else { 0 },
-        size: if i < SIZES.len() { SIZES[i] } else { 0 },
+        sup: at(&SUPERS, i, 0),
+        flags: at(&FLAGS, i, 0),
+        size: at(&SIZES, i, 0),
         fields: Vec::new(),
         ftypes: Vec::new(),
-        wrapper: NO_WRAPPER,
-        params: Vec::new(),
+        wrapper: at(&WRAPPERS, i, NO_WRAPPER),
+        params,
     }
+}
+
+/// Builtin type name `i`'s name (`specs.typename_name`), as `AbstractArray` (#1224).
+pub fn typename_name(i: usize) -> Vec<u8>
+    ensures { result ≡ specs.typename_name i }
+{
+    let start = if i < TYPENAME_STARTS.len() { TYPENAME_STARTS[i] as usize } else { 0 };
+    let len = if i < TYPENAME_LENS.len() { TYPENAME_LENS[i] as usize } else { 0 };
+    let mut name: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    // At most `len` bytes, and none past the table's end, as `take` of `drop` gives them.
+    while (k < len) & (start + k < TYPENAME_NAMES.len()) {
+        name.push((TYPENAME_NAMES[start + k] % 256) as u8);
+        k += 1;
+    }
+    name
 }
 
 /// The builtin declarations, in order (`specs.builtins`): what a program starts with.

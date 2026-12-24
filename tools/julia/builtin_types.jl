@@ -42,6 +42,29 @@ for (i, T) in enumerate(TYPES)
     s == NO_SUPER || s < i - 1 || error("$T's supertype comes after it")
 end
 
+# M9 (#1224): a parametric instantiation is an instance of its type name (Julia's `TypeName`, which an
+# alias shares: `AbstractVector{Int64}` is `AbstractArray{Int64, 1}`), with its parameters. A type name
+# isn't a declaration: it is in a table of its own. A parameter is a declared type (kind 0, its
+# declaration's index), an `Int` (kind 1) or a `Bool` (kind 2); a builtin instance has at most two.
+const NO_WRAPPER = 65535
+const TYPENAMES = unique([T.name for T in TYPES if T isa DataType && !isempty(T.parameters)])
+wrapper(T) = T isa DataType && !isempty(T.parameters) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
+params(T) = T isa DataType ? collect(T.parameters) : []
+function param(p)
+    p isa Type && return (0, index(p))
+    p isa Bool && return (2, Int(p))
+    p isa Int && 0 <= p < 2^32 && return (1, p)
+    error("a builtin instance's parameter $p isn't a declared type, a small Int or a Bool")
+end
+for T in TYPES
+    length(params(T)) <= 2 || error("$T has more than two parameters: widen the tables")
+end
+pcount(T) = length(params(T))
+pcol(T, j, part) = pcount(T) >= j ? param(params(T)[j])[part] : 0
+tnames = [string(t.name) for t in TYPENAMES]
+tstarts = cumsum([0; length.(codeunits.(tnames))])[1:end-1]
+tbytes = isempty(tnames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in tnames])
+
 names = [name(T) for T in TYPES]
 starts = cumsum([0; length.(codeunits.(names))])[1:end-1]
 bytes = reduce(vcat, [collect(codeunits(n)) for n in names])
@@ -52,13 +75,25 @@ println(io, """
 //! tools/julia/builtin_types.jl: don't edit it by hand. Declaration `i`'s name is `NAME_LENS[i]` bytes of
 //! `NAMES` from `NAME_STARTS[i]`; its supertype is `SUPERS[i]`, a lesser index, or `NO_SUPER` for
 //! `Any`; `FLAGS[i]` holds abstract (1), primitive (2), mutable (4) and isbits (8); `SIZES[i]` is a
-//! primitive type's size in bytes (`Nothing`'s is 0).
+//! primitive type's size in bytes (`Nothing`'s is 0). An instance of an applied type (#1224) names its
+//! type name, `WRAPPERS[i]` (`NO_WRAPPER_INDEX` for any other), an index into the type names'
+//! `TYPENAME_NAMES` tables, and its `PARAM_COUNTS[i]` parameters (at most two): each a kind (0, a
+//! declared type; 1, an `Int`; 2, a `Bool`) and a value.
 """)
 table(name, xs) = println(io, "pub const $name: [u32; $(length(xs))] = [", join(xs, ", "), "];\n")
 println(io, "/// The supertype of a declaration whose supertype is `Any`.\npub const NO_SUPER: u32 = $NO_SUPER;\n")
 println(io, "/// How many builtin declarations there are.\npub const COUNT: usize = $(length(TYPES));\n")
 table("NAMES", bytes); table("NAME_STARTS", starts); table("NAME_LENS", length.(codeunits.(names)))
 table("SUPERS", sup.(TYPES)); table("FLAGS", flags.(TYPES)); table("SIZES", size.(TYPES))
+println(io, "/// The wrapper of a declaration that is no instance of an applied type.\npub const NO_WRAPPER_INDEX: u32 = $NO_WRAPPER;\n")
+table("WRAPPERS", wrapper.(TYPES)); table("PARAM_COUNTS", pcount.(TYPES))
+table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [pcol(T, 1, 2) for T in TYPES])
+table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
+println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
+table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
+for (i, t) in enumerate(TYPENAMES)
+    println(io, "/// The type name `$(t.name)`.\npub const TYPENAME_$(uppercase(string(t.name))): u32 = $(i - 1);\n")
+end
 for (i, T) in enumerate(TYPES)
     println(io, "/// `$(name(T))`'s declaration.\npub const $(constname(T)): u32 = $(i - 1);\n")
 end
