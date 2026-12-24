@@ -33,9 +33,9 @@ What `types` claims, and how each claim stands (#369; the format is `tools/pytho
 | `types.sub_env-complete-checked` | SPEC claim 4 with type names, with every premise about the store and the declarations from one load check, `premises::premises_ok` (#1313) | proved: `sub_env-complete-checked` | `types.sub_env-complete-app`, `types.premises-checks` |
 | `types.values` | `gmatch::values` is `GMatch.values`: each binder's value from its pin, or its lower bound joined with its covariant parts (#1230; public since #1231) | proved: `values` | |
 | `types.fresh` | `gmatch::fresh` gives empty constraints for `n` binders (#1230; public since #1231) | proved: `fresh` | |
-| `types.copy_node` | `gstore::copy_node` gives the node itself | proved: `copy_node` | |
+| `types.copy_node` | `gstore::copy_node` and `meet::copy_node` give the node itself | proved: `copy_node` | |
 | `types.copy_store` | `gstore::copy_store` gives the open store itself, node by node (#1231) | proved: `copy_store` | `types.copy_node` |
-| `types.search` | `gsearch::search` is `GSearch.search` at a budget of 256 tries, over the right side's union choices (#1231 layer 1) | proved: `search` | `types.copy_store`, `types.values`, `types.fresh` |
+| `types.search` | `gsearch::search` is `GSearch.search` at a budget of 256 tries, over the right side's union choices (#1231 layer 1), each matching up to 256 of the left side's (layer 2) | proved: `search` | `types.copy_store`, `types.values`, `types.fresh` |
 | `types.search-ok` | `search`'s verdict keeps its promise in the store it leaves: each `Yes` is `try_env`'s, against the original `b` in the original open store (#1231 layer 1) | proved: `search-ok` | `types.search` |
 | `types.check-sound-checked` | SPEC claim 3 from the store it is given (#1302): with the store premises of one load check, `premises::premises_ok`, and a pattern and an environment whose closed types are in that store, a `true` from `check` is sound; the interning pass keeps the store well-formed and declared (`pass-wd`, by partial triples) | proved: `check-sound-checked` | `types.premises-checks` |
 | `types.is_subtype-julia` | `is_subtype` answers as Julia 1.14 does on nominal types, unions, tuples and `Vararg`s, except ADR 0001 cases 0004 and 0005 | checked: `decides_as_julia`, and `tuples_of_unions_are_sound` | `types.is_subtype` |
