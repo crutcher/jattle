@@ -7,13 +7,15 @@
 from Prim.Native.Nat use ℕ, suc, zero
 from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb
-from native.List use get_elem?, length, set
+from native.List use get_elem?, length, set, replicate
 from std.Bool use Bool, cond, true, false
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use ◌≡◌
-from Rattle.types.types use Node, Nominal, Tuple, Decl, Param, Declared, Ty, builtins-NO_SUPER,
-    gstore-GNode, gstore-GArg, Closed, App, BVar, GTuple, GVararg, GTy
+from Rattle.types.types use Node, Nominal, Tuple, Union, Decl, Param, Declared, Ty, builtins-NO_SUPER,
+    gstore-GNode, gstore-GArg, Closed, App, BVar, All, GTuple, GVararg, GTy, Intern, gsets-Verdict, GaveUp
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.GSets use put_a, close_at, try_env
 from Rattle.types.specs.Instances use same_param
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
 
@@ -122,3 +124,58 @@ match_at (suc f) st ds g inv p h = elim (get_elem? g h) [
 abbrev pub step_of : Bool → Step ⊤ ⊤
 step_of true = done tt
 step_of false = stop tt
+
+-- ---- The values (layer 2)
+
+-- `b`'s run of binders: their lower bounds, outermost first, and the body under them.
+abbrev pub peel_node : (ℕ → List ℕ × ℕ) → ℕ → gstore-GNode → List ℕ × ℕ
+peel_node R h (All x l u b) = (l ∷ (R b).0, (R b).1)
+peel_node R h n = ([], h)
+
+abbrev pub peel : ℕ → List gstore-GNode → ℕ → List ℕ × ℕ
+peel zero g h = ([], h)
+peel (suc f) g h = elim (get_elem? g h) [ | some n ↦ peel_node (λ b. peel f g b) h n | none ↦ ([], h) ]
+
+-- Julia's `simple_join` of two closed types: the larger if one is below the other, else their union.
+abbrev pub sjoin : List Decl → ℕ → ℕ → St (List Node) ⊤ ℕ
+sjoin ds acc x s = cond (is_sub s ds x acc) (done acc, s) (cond (is_sub s ds acc x) (done x, s) (put_a Intern (Union (acc ∷ x ∷ [])) s))
+
+-- The parts joined into `acc`, one after another, as `var_gt` raises a binder's `lb`.
+abbrev pub fold_join : List Decl → ℕ → List ℕ → St (List Node) ⊤ ℕ
+fold_join ds acc [] = ret acc
+fold_join ds acc (x ∷ xs) = bind (sjoin ds acc x) (λ a2. fold_join ds a2 xs)
+
+-- A binder's value: its pin; else its lower bound, closed under the values before it, raised by its
+-- covariant parts. A value parameter can't be a binder's value here: it gives up.
+abbrev pub pick : ℕ → List Decl → List gstore-GNode → List ℕ → ℕ → Option Param → List ℕ → St (List Node) ⊤ ℕ
+pick f ds g σ l (some (Declared d)) cs = put_a Intern (Nominal d)
+pick f ds g σ l (some (Ty c)) cs = ret c
+pick f ds g σ l (some p) cs = λ s. (stop tt, s)
+pick f ds g σ l none cs = bind (close_at Intern f ds g σ l) (λ c0. fold_join ds c0 cs)
+
+abbrev pub pin_of : List (Option Param) → ℕ → Option Param
+pin_of ps k = elim (get_elem? ps k) [ | some o ↦ o | none ↦ none ]
+
+abbrev pub covs_of : List (List ℕ) → ℕ → List ℕ
+covs_of cs k = elim (get_elem? cs k) [ | some l ↦ l | none ↦ [] ]
+
+-- The binders' values, outermost first, after those in `acc`; binder `k` (innermost first) is the
+-- one with `k` after it.
+abbrev pub values : ℕ → List Decl → List gstore-GNode → Cons → List ℕ → List ℕ → List ℕ → St (List Node) ⊤ (List ℕ)
+values f ds g c [] σ acc = ret acc
+values f ds g c (l ∷ bs) σ acc =
+  bind (pick f ds g σ l (pin_of c.0 (length bs)) (covs_of c.1 (length bs))) (λ v. values f ds g c bs (v ∷ σ) (acc ++ (v ∷ [])))
+
+-- `a <: b` decided by a guess: peel `b`'s run, match `a` against its body, take each binder's value,
+-- and check them (`try_env`). It gives up where the guess does.
+abbrev pub sub_env : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+sub_env st ds g a b =
+  let pb = peel (length g) g b in
+  let n = length pb.0 in
+  let m = match_at (length g) st ds g false (Ty a) pb.1 (replicate n none, replicate n []) in
+  elim m.0 [
+    | done u ↦
+      let v = values (length g) ds g m.1 pb.0 [] [] st in
+      elim v.0 [ | done env ↦ try_env v.1 ds g env a b | stop e ↦ (GaveUp, v.1) ]
+    | stop e ↦ (GaveUp, st)
+  ]
