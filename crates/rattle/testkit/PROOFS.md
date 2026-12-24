@@ -10,3 +10,8 @@ What `testkit` claims, and how each claim stands (#369; the format is `tools/pyt
 | `testkit.log-finish` | `Log::finish` gives 0 exactly when nothing failed | proved: `Log::finish` | |
 | `testkit.runner-err` | `Env::check` records the body's `Err` as the log's last failure | checked: `an_err_ends_the_body_and_is_recorded` (a plant that drops it fails) | |
 | `testkit.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
+| `testkit.log-fail` | `Log::fail` records a failure, so a log that failed has failures | proved: `Log::fail` | |
+| `testkit.log-failures` | `Log::failures` is the log's count of failures | proved: `Log::failures` | |
+| `testkit.log-and` | `Log::and` keeps a failure of either log: nothing failed only if neither failed | proved: `Log::and` | |
+| `testkit.env-seed` | `Env::with_seed` sets the seed and `Env::seed` gives it, so a wrapper runs a body with the environment's generator | proved: `Env::with_seed` | |
+| `testkit.env-seed-read` | `Env::seed` is the environment's seed | proved: `Env::seed` | |

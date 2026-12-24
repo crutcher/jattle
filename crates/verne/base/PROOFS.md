@@ -13,3 +13,8 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | `base.same-bytes` | `same_bytes` is equality of byte strings (a symbol's name, #740), symmetric and transitive as `===` needs | proved: `same_bytes` | |
 | `base.julia` | the builtins are Julia's | checked: `difftest base iadd`, and the other ops of `difftest base` | |
 | `base.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
+| `base.exception-kind` | `Exception::kind` is an exception's Julia type, `specs.exception_kind` (MethodError's three printings and TypeError's two each one kind) | proved: `Exception::kind` | |
+| `base.throws` | `base_testing`'s `throws(kind)` builds the matcher of an outcome that threw an exception of that kind | proved: `throws` | |
+| `base.throws-that` | `throws_that(m)` builds the matcher of an outcome that threw an exception whose kind `m` matches | proved: `throws_that` | |
+| `base.thrown` | `thrown(m)` builds the matcher of an outcome that threw an exception `m` matches | proved: `thrown` | |
+| `base.returns` | `returns(m)` builds the matcher of an outcome that returned a value `m` matches | proved: `returns` | |
