@@ -83,6 +83,34 @@ def edgy_word(c):
     return c.draw(W - 1)
 
 
+# ---- Julia's operators, one table for every program generator (#605, #749)
+
+ARITH = ["+", "-", "*"]
+DIVIDE = ["÷", "%"]
+COMPARE = ["==", "!=", "<", "<=", ">", ">="]
+BITS = ["&", "|"]
+SHIFTS = ["<<", ">>", ">>>"]
+LOGIC = ["&&", "||"]
+# What each generator's layer takes: M4's syntax, its evaluator (which has `/` with floats), M5's
+# statements when they run (`===` for tuples), and definitions.
+OPERATORS = {
+    "m4expr": ARITH + ["/", "%", "^"] + COMPARE + LOGIC + ["÷"],
+    "m4prog": ARITH + DIVIDE + COMPARE + BITS + ["⊻"] + SHIFTS + ["===", "!=="] + LOGIC + ["≤", "≠"],
+    "m5run": ARITH + DIVIDE + COMPARE + BITS + LOGIC + ["==="],
+    "defrun": ARITH + ["==", "<"] + BITS,
+}
+# The operators of compound assignment (`x += 1`).
+ASSIGN_OPS = {
+    "m5prog": ARITH + ["/", "%", "^"] + BITS + ["÷"],
+    "m5run": ARITH + DIVIDE + BITS,
+}
+
+
+def pick(c, choices):
+    """One of `choices`, drawn; the first is the simplest."""
+    return choices[c.draw(len(choices) - 1)]
+
+
 # ---- Operands
 
 def gen_nat(c):
@@ -456,7 +484,7 @@ def m4_expr(c, depth):
     if k == 2:
         return [b"true", b"false", b"nothing"][c.draw(2)]
     if k == 3 or k == 4:
-        op = [b"+", b"-", b"*", b"/", b"%", b"^", b"==", b"!=", b"<", b"<=", b">", b">=", b"&&", b"||", b"\xc3\xb7"][c.draw(14)]
+        op = pick(c, OPERATORS["m4expr"]).encode()
         sp = b" " if c.draw(1) else b""
         return expr(depth - 1) + sp + op + sp + expr(depth - 1)
     if k == 5:
@@ -535,8 +563,8 @@ def gen_m5_program(c):
         if k == 7:
             return b"begin\n" + block(depth - 1) + b"\nend"
         if k == 8:
-            op = [b"+=", b"-=", b"*=", b"/=", b"%=", b"^=", b"&=", b"|=", b"\xc3\xb7="][c.draw(8)]
-            return name() + b" " + op + b" " + expr()
+            op = pick(c, ASSIGN_OPS["m5prog"]).encode()
+            return name() + b" " + op + b"= " + expr()
         if k == 9:
             word = [b"local ", b"global "][c.draw(1)]
             return word + b", ".join([name(), name() + b" = " + expr()][c.draw(1)] for _ in range(1 + c.draw(1)))
@@ -674,7 +702,7 @@ def gen_def_run_program(c):
     more (#739). Ends with `nothing`, so that no function is the outcome."""
     names = [b"f", b"g", b"h"]
     params = [b"a", b"b"]
-    ops = [b"+", b"-", b"*", b"==", b"<", b"&", b"|"]
+    ops = [op.encode() for op in OPERATORS["defrun"]]
     defined = []  # (name, arity)
     calls = {}  # name -> the names its methods' bodies call
     current = [set()]  # what the definition being made calls
@@ -888,7 +916,7 @@ def gen_m5_run_program(c):
     or after a `;`. Implicit multiplication (`2x`, `3(…)`, #395). Not yet: `^`, strings, and literals no
     `Int64` holds."""
     name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
-    ops = [b"+", b"-", b"*", b"\xc3\xb7", b"%", b"==", b"!=", b"<", b"<=", b">", b">=", b"&", b"|", b"&&", b"||", b"==="]
+    ops = [op.encode() for op in OPERATORS["m5run"]]
 
     def expr(depth):
         k = c.draw(7) if depth > 0 else c.draw(2)
@@ -1017,8 +1045,8 @@ def gen_m5_run_program(c):
         if k == 0:
             return name() + b" = " + expr(c.draw(2))
         if k == 1:
-            op = [b"+=", b"-=", b"*=", b"\xc3\xb7=", b"%=", b"&=", b"|="][c.draw(6)]
-            return name() + b" " + op + b" " + expr(c.draw(1))
+            op = pick(c, ASSIGN_OPS["m5run"]).encode()
+            return name() + b" " + op + b"= " + expr(c.draw(1))
         if k == 2:
             return [b"print(", b"println("][c.draw(1)] + call_args() + b")"
         if k == 3:
@@ -1078,8 +1106,7 @@ def gen_m4_program(c):
     comparison chains, `&&`, `||`, `begin` blocks, and `print` and `println`; half of them with
     floats, `/` and the conversions. No wide literals or other functions: those are Unsupported, by
     design (#293)."""
-    ops = ["+", "-", "*", "\u00f7", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "\u22bb", "<<", ">>", ">>>",
-           "===", "!==", "&&", "||", "\u2264", "\u2260"]
+    ops = OPERATORS["m4prog"]
     # Not `&(..)`: Julia reads it as the old `ccall` address syntax, an error.
     calls = ["div", "rem", "mod", "fld", "cld", "xor", "println", "print", "+", "*", "|"]
 

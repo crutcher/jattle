@@ -25,8 +25,15 @@ off its end. A node with no children and a leaf written in parentheses (`(error)
     from jtree import Node, Leaf, read, write
     t = read(open("x.tree").read())        # the tree; the diagnostics after it are left alone
     write(t)                               # the same text, one node on each line
+
+A generator builds its trees from templates (#749), S-expressions with holes, and prints them:
+
+    template("(call-i ?a + ?b)").fill(a="x", b="1")      # (call-i x + 1)
+    template("(? ?c:Bool ?a:Int ?b:Int)").fill(make)     # each hole from make(sort), left to right
+    source(t, draw)                                      # as Julia source, its layout drawn
 """
 import dataclasses
+import functools
 import re
 
 # A leaf's kind, after its text: `::` and a name (`Identifier`, `Integer`, `String`, `Char`, `Float`).
@@ -168,11 +175,15 @@ for _n, (_ops, _right) in enumerate(_LEVELS):
         if _right:
             RIGHT.add(_op)
 NARY = {"+", "*", "++", ":"}
-COMPARISON = {"==", "!=", "===", "!==", "<", "<=", ">", ">=", "<:", ">:", "in", "isa"}
+COMPARISON = {"==", "!=", "≠", "===", "!==", "<", "<=", "≤", ">", ">=", "≥", "<:", ">:", "in", "isa"}
+# The operators that are prefix ones too: `+(a)` is a prefix call, and only `+(a, b)` a call by name.
+PREFIX = {"+", "-", "!", "~", "√", "&", "::", "<:", ">:"}
 # Precedences of the forms that aren't binary calls.
 # A prefix operator binds tighter than `*` and looser than `^` (`-x ^ 2` is `-(x ^ 2)`).
 P_ASSIGN, P_COND, P_OR, P_AND, P_COMPARE, P_DECL, P_ATOM = 1, 3, 5, 6, 7, 45, 50
 P_UNARY = PREC["^"] - 1
+# `a + b...` splats the sum, and `a < b...` compares with a splat: `...` binds just under a range.
+P_SPLAT = PREC[":"] - 1
 
 
 def _bin_prec(op):
@@ -210,7 +221,9 @@ def _prec(t):
         return P_COMPARE
     if h == "call-i":
         return _bin_prec(t.children[1].text)
-    if h in ("call-pre", "juxtapose"):
+    if h == "...":
+        return P_SPLAT
+    if h in ("call-pre", "juxtapose", "&"):
         # `4y ^ 2` is `4 * (y ^ 2)`: juxtaposition binds like a prefix operator, looser than `^`.
         return P_UNARY
     if h == "::-i":
@@ -246,11 +259,11 @@ def _infix(op, draw):
     return f" {op} " if op.isalpha() or op == ":" or draw(1) == 0 else op
 
 
-def _join_infix(op, parts, draw):
-    """Operands joined by an infix operator: spaced, or (drawn) not, unless an operand then starts with
-    an operator's character, which would lex as one longer operator (`a--b`)."""
+def _join_infix(ops, parts, draw):
+    """Operands with an infix operator between each two: spaced, or (drawn) not, unless an operand then
+    starts or ends with an operator's character, which would lex as one longer operator (`a--b`, `a<|(b)`)."""
     out = parts[0]
-    for x in parts[1:]:
+    for op, x in zip(ops, parts[1:]):
         tight = _infix(op, draw) == op and not (x[:1] in "+-*/\\^%&|<>=!~:÷." or out[-1:] in "+-*/\\^%&|<>=!~:÷.")
         out += (op if tight else f" {op} ") + x
     return out
@@ -261,11 +274,31 @@ def _join(parts, sep=", "):
 
 
 def _block_lines(t, draw, indent):
-    """A block's statements, one on each line, indented."""
+    """A block's statements, indented, each on a line of its own or (drawn) after a `;`: a block's tree
+    doesn't show which, unlike the top level's."""
     if not isinstance(t, Node) or t.head != "block":
         raise PrintError(f"expected a block, got {t!r}")
     pad = "    " * indent
-    return "".join(f"{pad}{_stmt(c, draw, indent)}\n" for c in t.children)
+    out = ""
+    for i, c in enumerate(t.children):
+        out += pad if i == 0 else "; " if draw(1) else "\n" + pad
+        out += _stmt(c, draw, indent)
+    return out + "\n" if out else ""
+
+
+def _condition(t, draw):
+    """What an `if`, `elseif` or `while` tests: an assignment there is bracketed, or Julia refuses it."""
+    return _wrap(t, P_ASSIGN + 1, draw)
+
+
+def _iteration(t, draw):
+    """One of a `for`'s specs, `x in xs`: written with `in`, `=` or `∈`, which the tree doesn't show."""
+    if not isinstance(t, Node) or t.head != "in" or len(t.children) != 2:
+        raise PrintError(f"a `for` iterates over `in`s, not {t!r}")
+    var, over = t.children
+    outer = isinstance(var, Node) and var.head == "outer"
+    name = "outer " + _src(var.children[0], draw) if outer else _src(var, draw)
+    return name + (" in ", " = ", " ∈ ")[draw(2)] + _wrap(over, PREC["|>"], draw)
 
 
 def _stmt(t, draw, indent):
@@ -281,21 +314,20 @@ def _compound(t, draw, indent):
     if h == "block":
         return "begin\n" + _block_lines(t, draw, indent + 1) + pad + "end"
     if h == "while":
-        return "while " + _src(c[0], draw) + "\n" + _block_lines(c[1], draw, indent + 1) + pad + "end"
+        return "while " + _condition(c[0], draw) + "\n" + _block_lines(c[1], draw, indent + 1) + pad + "end"
     if h == "for":
         it = c[0]
-        if it.head != "iteration" or len(it.children) != 1 or it.children[0].head != "in":
-            raise PrintError(f"a `for` over one `in`: {t!r}")
-        var, over = it.children[0].children
-        return ("for " + _src(var, draw) + " in " + _src(over, draw) + "\n" + _block_lines(c[1], draw, indent + 1)
+        if it.head != "iteration" or not it.children:
+            raise PrintError(f"a `for` needs its iterations: {t!r}")
+        return ("for " + _join([_iteration(x, draw) for x in it.children]) + "\n" + _block_lines(c[1], draw, indent + 1)
                 + pad + "end")
     if h == "if":
-        out = "if " + _src(c[0], draw) + "\n" + _block_lines(c[1], draw, indent + 1)
+        out = "if " + _condition(c[0], draw) + "\n" + _block_lines(c[1], draw, indent + 1)
         rest = c[2:]
         while rest:
             r = rest[0]
             if isinstance(r, Node) and r.head == "elseif":
-                out += pad + "elseif " + _src(r.children[0], draw) + "\n" + _block_lines(r.children[1], draw, indent + 1)
+                out += pad + "elseif " + _condition(r.children[0], draw) + "\n" + _block_lines(r.children[1], draw, indent + 1)
                 rest = r.children[2:]
             else:
                 out += pad + "else\n" + _block_lines(r, draw, indent + 1)
@@ -330,13 +362,13 @@ def _src(t, draw, indent=0):
             same = isinstance(a, Node) and a.head == "call-i" and a.children[1].text == op.text
             first = "(" + _src(a, draw) + ")" if same else _wrap(a, p, draw, strict=False)
             rest = [_wrap(x, p, draw, strict=True) for x in c[2:]]
-            return _join_infix(op.text, [first] + rest, draw)
+            return _join_infix([op.text] * len(rest), [first] + rest, draw)
         if len(c) != 3:
             raise PrintError(f"a binary call with {len(c) - 1} operands: {t!r}")
         b = c[2]
         left = _wrap(a, p, draw, strict=right or chains)
         right_s = _wrap(b, p, draw, strict=not right or chains)
-        return _join_infix(op.text, [left, right_s], draw)
+        return _join_infix([op.text], [left, right_s], draw)
     if h == "call-pre":
         op, x = c
         inner = _wrap(x, P_UNARY, draw)
@@ -344,17 +376,16 @@ def _src(t, draw, indent=0):
         if isinstance(x, Node) and x.head.startswith("tuple-p"):
             # `-(a, b)` and `-()` are calls, and `- (a, b)` an error: no source gives this tree.
             raise PrintError(f"a prefix call on a tuple has no source: {_src(x, _never)}")
-        if isinstance(x, Leaf) and x.kind in ("Integer", "Float") or inner[:1] in "+-!~√" or inner[:1].isdigit():
+        # An operand that starts with an operator could join it (`--x`, and `-%(x)` since 1.14).
+        if isinstance(x, Leaf) and x.kind in ("Integer", "Float") or not (inner[:1].isalpha() or inner[:1] in "_(\"'[:"):
             inner = "(" + _src(x, draw) + ")"
         elif inner[:1] == "(" and not _one_bracket(inner):
             # `!(2,) ^ y` would call `!` on `(2,)`: the whole operand in brackets of its own.
             inner = "(" + inner + ")"
         return op.text + inner
     if h == "comparison":
-        parts = [_wrap(c[0], P_COMPARE, draw, strict=True)]
-        for i in range(1, len(c), 2):
-            parts.append(_infix(c[i].text, draw) + _wrap(c[i + 1], P_COMPARE, draw, strict=True))
-        return "".join(parts)
+        parts = [_wrap(x, P_COMPARE, draw, strict=True) for x in c[::2]]
+        return _join_infix([op.text for op in c[1::2]], parts, draw)
     if h in ("||", "&&"):
         p = P_OR if h == "||" else P_AND
         return _wrap(c[0], p, draw, strict=True) + f" {h} " + _wrap(c[1], p, draw)
@@ -362,7 +393,8 @@ def _src(t, draw, indent=0):
         return (_cond_part(c[0], draw, True) + " ? " + _cond_part(c[1], draw, True) + " : "
                 + _cond_part(c[2], draw, False))
     if h == "=":
-        return _src(c[0], draw) + " = " + (_src(c[1], draw) if _prec(c[1]) <= P_ASSIGN else _wrap(c[1], P_ASSIGN, draw))
+        # A bare tuple on the right stays bare: in brackets it would be a `tuple-p`.
+        return _src(c[0], draw) + " = " + (_src(c[1], draw) if _prec(c[1]) == 0 else _wrap(c[1], P_ASSIGN, draw))
     if h == "op=":
         return _src(c[0], draw) + f" {c[1].text}= " + _wrap(c[2], P_ASSIGN, draw)
     if h == "call":
@@ -371,6 +403,9 @@ def _src(t, draw, indent=0):
         args, params = list(c[1:]), None
         if args and isinstance(args[-1], Node) and args[-1].head == "parameters":
             params = args.pop()
+        if isinstance(f, Leaf) and (f.text == "&" or f.text in PREFIX and len(args) == 1 and
+                                    not (isinstance(args[0], Node) and args[0].head == "...")):
+            raise PrintError(f"`{f.text}` before one argument is a prefix call: {t!r}")
         s = fs + "(" + _join([_arg(a, draw) for a in args])
         if params is not None:
             s += "; " + _join([_arg(a, draw) for a in params.children])
@@ -382,19 +417,34 @@ def _src(t, draw, indent=0):
         return _join([_wrap(x, P_ASSIGN + 1, draw) for x in c])
     if h == "juxtapose":
         a, b = c
-        return _src(a, draw) + _wrap(b, P_ATOM, draw, strict=False)
+        left, right = _src(a, draw), _wrap(b, P_ATOM, draw)
+        # Only a name, or what starts with one or a bracket, can follow a number: `35` is one number,
+        # and so are `0x…`, `3e-1` and `3f0`.
+        named = right[:1].isalpha() and not (isinstance(b, Leaf) and b.kind != "Identifier" or
+                                             isinstance(b, Node) and b.head == "block")
+        joins = left == "0" and right[:1] in "xXobOB" or re.match(r"[eEfF]([-+\d]|$)", right)
+        return left + (right if right[:1] == "(" or named and not joins else "(" + right + ")")
     if h == "::-i":
         return _wrap(c[0], P_DECL, draw, strict=True) + "::" + _wrap(c[1], P_DECL, draw, strict=True)
     if h == "curly":
         return _src(c[0], draw) + "{" + _join([_src(x, draw) for x in c[1:]]) + "}"
     if h == "ref":
-        return _wrap(c[0], P_ATOM, draw) + "[" + _join([_src(x, draw) for x in c[1:]]) + "]"
+        return _wrap(c[0], P_ATOM, draw) + "[" + _join([_index(x, draw) for x in c[1:]]) + "]"
     if h in ("return", "local", "global"):
         return h + ("" if not c else " " + _join([_src(x, draw) for x in c]))
     if h in ("break", "continue"):
         return h
     if h == "function-=":
         return _src(c[0], draw) + " = " + _wrap(c[1], P_ASSIGN, draw)
+    if h == "...":
+        return _wrap(c[0], P_SPLAT + 1, draw) + "..."
+    if h == "&":
+        return "&" + (_src(c[0], draw) if isinstance(c[0], Leaf) else "(" + _src(c[0], draw) + ")")
+    if h == "block-p":
+        # `(a; b)`, and `(a;)` for one statement, since `(a)` is only `a`.
+        if not c:
+            raise PrintError("`(;)` is a tuple: a `block-p` needs a statement")
+        return "(" + _join([_stmt(x, draw, indent) for x in c], "; ") + (";" if len(c) == 1 or draw(7) == 7 else "") + ")"
     if h == "string":
         return '"' + "".join(x.text[1:-1] if x.kind == "String" else "$" + x.text for x in c) + '"'
     if h == "char":
@@ -448,8 +498,164 @@ def _open_colon(s):
     return False
 
 
+def _index(t, draw):
+    """An index. `begin` there is the first index, in brackets too, so no source gives a block in one."""
+    s = _src(t, draw)
+    if re.search(r"\bbegin\b", s):
+        raise PrintError(f"a block in an index has no source: {s}")
+    return s
+
+
 def _arg(t, draw):
-    """An argument in a call or a tuple: `=` is a keyword there, so an assignment is bracketed."""
-    if isinstance(t, Node) and t.head == "=" and len(t.children) == 2 and isinstance(t.children[0], Leaf):
-        return _src(t.children[0], draw) + " = " + _wrap(t.children[1], P_ASSIGN + 1, draw)
+    """An argument in a call or a tuple. `=` there gives a keyword's value, or a parameter's default
+    (`a::Int = 1`), and does so in brackets of its own too: an assignment as an argument is a `block`."""
+    if isinstance(t, Node) and t.head == "=" and (isinstance(t.children[0], Leaf) or t.children[0].head == "::-i"):
+        s = _src(t.children[0], draw) + " = " + _wrap(t.children[1], P_ASSIGN + 1, draw)
+        return "(" + s + ")" if draw(7) == 7 else s
     return _wrap(t, P_ASSIGN + 1, draw)
+
+
+# ---- Templates (#749)
+#
+# A template is a tree in S-expression text, with holes: `(call-i ?a + ?b)`. It is read once, and
+# filled as often as a generator draws. `?a` stands for one tree and `?a...` for any number of
+# children; `?a:Int` has a sort, which says what may fill it. What a sort means is the generator's: a
+# name of its grammar (`expr`, `test`), or a type that it tracks (`Int`, `Bool`).
+
+NUMBER = (("Integer", re.compile(r"-?\d+")), ("Float", re.compile(r"-?\d+\.\d+(e-?\d+)?")))
+KINDS = {"Identifier", "Integer", "BinInt", "OctInt", "HexInt", "Float", "Float32", "Bool", "String", "Char"}
+TOKEN = re.compile(r"""\s*(\(|\)|"(?:[^"\\]|\\.)*"|[^\s()"][^\s()]*)""")
+HOLE = re.compile(r"\?([a-z_]\w*)(?::(\w+))?(\.\.\.)?")
+
+
+class TemplateError(ValueError):
+    """A template that can't be read, or a hole that isn't filled as it asks."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Hole:
+    name: str
+    sort: str = None
+    many: bool = False
+
+
+def atom(text):
+    """The leaf `text` stands for, its kind from its spelling: `3`, `-2.5` and `5.0e-5` as Julia shows
+    them, `true`, a string in its quotes, and otherwise a name or an operator. Any other kind is
+    written out (`'a'::Char`)."""
+    m = KIND.match(text)
+    if m:
+        if not m.group(1) or m.group(2) not in KINDS:
+            raise TemplateError(f"`{m.group(2)}` isn't a leaf's kind: a declaration is `(::-i {m.group(1)} {m.group(2)})`")
+        return Leaf(m.group(1), m.group(2))
+    for kind, form in NUMBER:
+        if form.fullmatch(text):
+            return Leaf(text, kind)
+    if text[:1].isdigit():
+        raise TemplateError(f"what kind of number is `{text}`? Write it as `{text}::Kind`")
+    return Leaf(text, "Bool" if text in ("true", "false") else "String" if text.startswith('"') else "Identifier")
+
+
+def _read_template(text):
+    """The tree `text` writes, a `Hole` where it has one."""
+    tokens, at = [], 0
+    text = text.rstrip()
+    while at < len(text):
+        m = TOKEN.match(text, at)
+        if not m:
+            raise TemplateError(f"can't read a template's `{text[at:]}`")
+        tokens.append(m.group(1))
+        at = m.end()
+
+    def item(i):
+        if i >= len(tokens) or tokens[i] == ")":
+            raise TemplateError(f"a tree is missing in `{text}`")
+        if tokens[i] != "(":
+            hole = HOLE.fullmatch(tokens[i])
+            if hole:
+                return Hole(hole.group(1), hole.group(2), bool(hole.group(3))), i + 1
+            if tokens[i].startswith("?") and len(tokens[i]) > 1:
+                raise TemplateError(f"`{tokens[i]}` isn't a hole: `?name`, `?name:sort`, each with `...` or not")
+            return atom(tokens[i]), i + 1
+        if i + 1 >= len(tokens) or tokens[i + 1] in "()":
+            raise TemplateError(f"a node without its head in `{text}`")
+        head, children, i = tokens[i + 1], [], i + 2
+        while i < len(tokens) and tokens[i] != ")":
+            child, i = item(i)
+            children.append(child)
+        if i >= len(tokens):
+            raise TemplateError(f"`({head}` isn't closed in `{text}`")
+        return Node(head, tuple(children)), i + 1
+
+    tree, end = item(0)
+    if end != len(tokens):
+        raise TemplateError(f"one tree to a template, and more follows it in `{text}`")
+    if isinstance(tree, Hole) and tree.many:
+        raise TemplateError(f"`{text}` has no node to hold its children")
+    return tree
+
+
+def _holes(tree):
+    if isinstance(tree, Hole):
+        return [tree]
+    return [h for c in tree.children for h in _holes(c)] if isinstance(tree, Node) else []
+
+
+class Template:
+    """A tree with holes. `holes` lists them from left to right."""
+
+    def __init__(self, text):
+        self.text = text
+        self.tree = _read_template(text)
+        self.holes = tuple(_holes(self.tree))
+        sorts = {}
+        for h in self.holes:
+            if sorts.setdefault(h.name, h) != h:
+                raise TemplateError(f"`?{h.name}` is two different holes in `{text}`")
+        self.names = frozenset(sorts)
+
+    def fill(self, make=None, **given):
+        """The tree with each hole filled, from left to right: from `given` by its name, and otherwise
+        by `make(sort)`. A string given is an atom. A hole named twice is made once, and is the same
+        tree in both places. Every hole must be filled, and everything given must have its hole."""
+        extra = set(given) - self.names
+        if extra:
+            raise TemplateError(f"`{self.text}` has no hole `?{min(extra)}`")
+        values = {}
+        for h in self.holes:
+            if h.name in values:
+                continue
+            if h.name in given:
+                value = given[h.name]
+            elif make is not None and h.sort is not None:
+                value = make(h.sort)
+            else:
+                raise TemplateError(f"nothing fills `?{h.name}` in `{self.text}`")
+            values[h.name] = self._checked(h, value)
+        return _filled(self.tree, values)
+
+    def _checked(self, hole, value):
+        if hole.many and not isinstance(value, (list, tuple)):
+            raise TemplateError(f"`?{hole.name}...` in `{self.text}` takes a list of trees, not {value!r}")
+        trees = tuple(atom(v) if isinstance(v, str) else v for v in (value if hole.many else (value,)))
+        for t in trees:
+            if not isinstance(t, (Leaf, Node)):
+                raise TemplateError(f"`?{hole.name}` in `{self.text}` takes a tree, not {t!r}")
+        return trees
+
+
+def _filled(tree, values):
+    if isinstance(tree, Hole):
+        return values[tree.name][0]
+    if isinstance(tree, Leaf):
+        return tree
+    children = []
+    for c in tree.children:
+        children += values[c.name] if isinstance(c, Hole) else (_filled(c, values),)
+    return Node(tree.head, tuple(children))
+
+
+@functools.lru_cache(maxsize=None)
+def template(text):
+    """The template `text` writes, read the first time and kept."""
+    return Template(text)
