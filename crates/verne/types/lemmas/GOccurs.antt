@@ -1,0 +1,525 @@
+-- Invariant occurrences (#1230 stage 2, layer 1): a binder the match pins has an invariant
+-- occurrence, so it isn't diagonal.
+--
+-- `occurs` counts a binder's occurrences, covariant and invariant, each saturating at two. Here only
+-- whether the invariant count is positive matters (`InvPos`): it survives more fuel (`occurs-up`,
+-- `occurs-le`) and comes up through a type name's parameters, tuples and binders' bodies.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, min
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.types.types use gstore-GNode, gstore-GArg, GTy, Closed, BVar, Free, App, All, GUnion, GTuple, GVararg, GTypeOf
+from Rattle.types.specs.GSets use sat, occ_add, occ_list, occ_arg, occ_args, occ_node, occurs, diagonal
+from Rattle.types.specs.GMatch use frag, frag_node, flat_node, flat_arg, flat_args, run, run_node, peel, pin_of
+from Rattle.types.specs.Lemmas.GRun use fuel_after, fuel_after-le as fuel_after-le2
+from Rattle.types.specs.Lemmas.GComplete use FragAt, match_end, rep-at
+from Rattle.types.specs.Lemmas.GGoals use pin_of-some
+from native.List use replicate
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+
+from Rattle.types.types use Node, Decl, Param, Ty, Tuple, Nominal
+from Rattle.facts.specs.Lemmas.State use St, ret, bind, Keeps, keeps-bind, keeps-ret
+from Rattle.types.specs.GMatch use Cons
+use Rattle.types.specs.GMatch as sm
+from Rattle.types.specs.Lemmas.GPlain use SamePins, sp-fail, sp-add_cov
+from Rattle.types.specs.Lemmas.GWitness use keeps-opt-eq
+from native.List use set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other
+
+-- ---- Saturating sums
+
+pub sat-pos : (a b : ℕ) → 0 < sat a b → (0 < a) ⊎ (0 < b)
+sat-pos a b p = let c : (0 < a) ⊎ (a ≡ 0) = omega in elim c [ | inl x ↦ inl x | inr z ↦ inr (grind (p, z)) ]
+
+pub pos-sat-l : (a b : ℕ) → 0 < a → 0 < sat a b
+pos-sat-l a b p = grind (p)
+
+pub pos-sat-r : (a b : ℕ) → 0 < b → 0 < sat a b
+pos-sat-r a b p = grind (p)
+
+-- Positive invariant count, carried from `o` to `o'`.
+abbrev pub Carries : (ℕ → ℕ → Bool → ℕ × ℕ) → (ℕ → ℕ → Bool → ℕ × ℕ) → Type 0
+Carries o o' = (x j : ℕ) (inv : Bool) → 0 < (o x j inv).1 → 0 < (o' x j inv).1
+
+pub carry-add : (x y x' y' : ℕ × ℕ) → (0 < x.1 → 0 < x'.1) → (0 < y.1 → 0 < y'.1) → 0 < (occ_add x y).1 → 0 < (occ_add x' y').1
+carry-add x y x' y' hx hy p = elim (sat-pos x.1 y.1 p) [
+  | inl a ↦ pos-sat-l x'.1 y'.1 (hx a)
+  | inr b ↦ pos-sat-r x'.1 y'.1 (hy b)
+]
+
+pub carry-list : (o o' : ℕ → ℕ → Bool → ℕ × ℕ) → Carries o o' → (j : ℕ) (inv : Bool) (xs : List ℕ)
+    → 0 < (occ_list o j inv xs).1 → 0 < (occ_list o' j inv xs).1
+carry-list o o' c j inv [] p = absurd (grind (p))
+carry-list o o' c j inv (x ∷ xs) p =
+  carry-add (o x j inv) (occ_list o j inv xs) (o' x j inv) (occ_list o' j inv xs) (c x j inv) (carry-list o o' c j inv xs) p
+
+pub carry-args : (o o' : ℕ → ℕ → Bool → ℕ × ℕ) → Carries o o' → (j : ℕ) (xs : List gstore-GArg)
+    → 0 < (occ_args o j xs).1 → 0 < (occ_args o' j xs).1
+carry-args o o' c j [] p = absurd (grind (p))
+carry-args o o' c j (GTy k ∷ xs) p =
+  carry-add (o k j true) (occ_args o j xs) (o' k j true) (occ_args o' j xs) (c k j true) (carry-args o o' c j xs) p
+carry-args o o' c j (y ∷ xs) p =
+  carry-add (occ_arg o j y) (occ_args o j xs) (occ_arg o' j y) (occ_args o' j xs) (λ q. absurd (grind (q))) (carry-args o o' c j xs) p
+
+pub carry-node : (o o' : ℕ → ℕ → Bool → ℕ × ℕ) → Carries o o' → (j : ℕ) (inv : Bool) (n : gstore-GNode)
+    → 0 < (occ_node o j inv n).1 → 0 < (occ_node o' j inv n).1
+carry-node o o' c j inv (BVar k) p = p
+carry-node o o' c j inv (App w xs) p = carry-args o o' c j xs p
+carry-node o o' c j inv (All x l u b) p =
+  carry-add (occ_add (o l j true) (o u j true)) (o b (suc j) inv) (occ_add (o' l j true) (o' u j true)) (o' b (suc j) inv)
+    (carry-add (o l j true) (o u j true) (o' l j true) (o' u j true) (c l j true) (c u j true)) (c b (suc j) inv) p
+carry-node o o' c j inv (GUnion xs) p = carry-list o o' c j inv xs p
+carry-node o o' c j inv (GTuple xs) p = carry-list o o' c j inv xs p
+carry-node o o' c j inv (GVararg xs t) p =
+  carry-add (occ_list o j inv xs) (occ_add (o t j inv) (o t j inv)) (occ_list o' j inv xs) (occ_add (o' t j inv) (o' t j inv))
+    (carry-list o o' c j inv xs) (carry-add (o t j inv) (o t j inv) (o' t j inv) (o' t j inv) (c t j inv) (c t j inv)) p
+carry-node o o' c j inv (GTypeOf a) p = c a j true p
+carry-node o o' c j inv n p = absurd (grind (p))
+
+-- ---- Fuel
+
+pub occurs-up : (f : ℕ) (g : List gstore-GNode) → Carries (λ h j inv. occurs f g h j inv) (λ h j inv. occurs (suc f) g h j inv)
+occurs-up zero g h j inv p = absurd (grind (p))
+occurs-up (suc f) g h j inv p = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let e1 : occurs (suc f) g h j inv ≡ occ_node (λ k i v. occurs f g k i v) j inv y.0 =
+      ap (λ o. elim o [ | some n ↦ occ_node (λ k i v. occurs f g k i v) j inv n | none ↦ (0, 0) ]) y.1 in
+    let e2 : occurs (suc (suc f)) g h j inv ≡ occ_node (λ k i v. occurs (suc f) g k i v) j inv y.0 =
+      ap (λ o. elim o [ | some n ↦ occ_node (λ k i v. occurs (suc f) g k i v) j inv n | none ↦ (0, 0) ]) y.1 in
+    let q : 0 < (occ_node (λ k i v. occurs f g k i v) j inv y.0).1 = subst (λ z. 0 < z.1) e1 p in
+    subst (λ z. 0 < z.1) (sym e2) (carry-node (λ k i v. occurs f g k i v) (λ k i v. occurs (suc f) g k i v) (occurs-up f g) j inv y.0 q)
+  | inr n0 ↦
+    let e1 : occurs (suc f) g h j inv ≡ (0, 0) = ap (λ o. elim o [ | some n ↦ occ_node (λ k i v. occurs f g k i v) j inv n | none ↦ (0, 0) ]) n0 in
+    absurd (grind (subst (λ z. 0 < z.1) e1 p))
+]
+
+pub occurs-le : (f f' : ℕ) (g : List gstore-GNode) (h j : ℕ) (inv : Bool) → f ≤ f' → 0 < (occurs f g h j inv).1 → 0 < (occurs f' g h j inv).1
+occurs-le f zero g h j inv le p = let fz : f ≡ zero = omega (le) in subst (λ k. 0 < (occurs k g h j inv).1) fz p
+occurs-le f (suc f') g h j inv le p =
+  let cases : (f ≡ suc f') ⊎ (f ≤ f') = omega (le) in
+  elim cases [
+    | inl e ↦ subst (λ k. 0 < (occurs k g h j inv).1) e p
+    | inr l ↦ occurs-up f' g h j inv (occurs-le f f' g h j inv l p)
+  ]
+
+-- ---- Pins sit at invariant occurrences
+
+-- Each pin of `t` was in `s`, or its binder has `P`.
+abbrev pub PinsNew : (ℕ → Type 0) → Cons → Cons → Type 0
+PinsNew P s t = (k : ℕ) (q : Param) → get_elem? t.0 k ≡ some (some q) → (get_elem? s.0 k ≡ some (some q)) ⊎ P k
+
+pub pn-refl : (P : ℕ → Type 0) (s : Cons) → PinsNew P s s
+pn-refl P s k q h = inl h
+
+pub pn-trans : (P : ℕ → Type 0) (a b c : Cons) → PinsNew P a b → PinsNew P b c → PinsNew P a c
+pn-trans P a b c ab bc k q h = elim (bc k q h) [ | inl hb ↦ ab k q hb | inr p ↦ inr p ]
+
+pub pn-weaken : (P P' : ℕ → Type 0) → ((k : ℕ) → P k → P' k) → (m : St Cons ⊤ ⊤) → Keeps (PinsNew P) m → Keeps (PinsNew P') m
+pn-weaken P P' w m hm s k q h = elim (hm s k q h) [ | inl a ↦ inl a | inr p ↦ inr (w k p) ]
+
+pub pn-same : (P : ℕ → Type 0) (m : St Cons ⊤ ⊤) → Keeps SamePins m → Keeps (PinsNew P) m
+pn-same P m hm s k q h = inl (subst (λ ps. get_elem? ps k ≡ some (some q)) (hm s) h)
+
+pub pn-bind : (P : ℕ → Type 0) (m : St Cons ⊤ ⊤) (k : ⊤ → St Cons ⊤ ⊤) → Keeps (PinsNew P) m → ((u : ⊤) → Keeps (PinsNew P) (k u))
+    → Keeps (PinsNew P) (bind m k)
+pn-bind P m k hm hk = keeps-bind (PinsNew P) (pn-refl P) (pn-trans P) m k hm hk
+
+pub pn-fail : (P : ℕ → Type 0) → Keeps (PinsNew P) sm.fail_m
+pn-fail P = pn-same P sm.fail_m sp-fail
+
+pub pn-ret : (P : ℕ → Type 0) → Keeps (PinsNew P) (ret {S = Cons} {E = ⊤} tt)
+pn-ret P = keeps-ret {E = ⊤} (PinsNew P) (pn-refl P) tt
+
+pub pn-add_pin : (st : List Node) (ds : List Decl) (j : ℕ) (p : Param) → Keeps (PinsNew (λ k. k ≡ j)) (sm.add_pin st ds j p)
+pn-add_pin st ds j p s = elim (dec_opt (get_elem? s.0 j)) [
+  | inl y ↦ elim y.0 as (λ o. get_elem? s.0 j ≡ some o → PinsNew (λ k. k ≡ j) s (sm.add_pin st ds j p s).1) [
+    | some q0 ↦ λ e.
+      let r : (sm.add_pin st ds j p s).1 ≡ s = grind (e) in
+      λ k q h. inl (subst (λ z. get_elem? z.0 k ≡ some (some q)) r h)
+    | none ↦ λ e.
+      let r : (sm.add_pin st ds j p s).1 ≡ (set s.0 j (some p), s.1) = grind (e) in
+      λ k q h. elim (dec (eqb k j)) [
+        | inl kj ↦ inr (grind (kj))
+        | inr nk ↦
+          let h2 : get_elem? (set s.0 j (some p)) k ≡ some (some q) = subst (λ z. get_elem? z.0 k ≡ some (some q)) r h in
+          inl (sym (at_set_other s.0 j k (some p) (λ z. grind (nk, z))) ∙ h2)
+      ]
+  ] y.1
+  | inr n0 ↦
+    let r : (sm.add_pin st ds j p s).1 ≡ s = grind (n0) in
+    λ k q h. inl (subst (λ z. get_elem? z.0 k ≡ some (some q)) r h)
+]
+
+abbrev pub InvP : ℕ → List gstore-GNode → ℕ → Bool → ℕ → Type 0
+InvP f g h inv k = 0 < (occurs f g h k inv).1
+
+abbrev pub PinOccOk : ℕ → List Node → List Decl → List gstore-GNode → Type 0
+PinOccOk f st ds g = (inv : Bool) (p : Param) (h : ℕ) → Keeps (PinsNew (InvP f g h inv)) (sm.match_at f st ds g inv p h)
+
+pub list-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g → (inv : Bool) (ys xs : List ℕ)
+    → Keeps (PinsNew (λ k. 0 < (occ_list (λ x j i. occurs f g x j i) k inv xs).1))
+        (sm.match_list (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv ys xs)
+list-pinocc f st ds g ih inv [] [] = pn-ret (λ k. 0 < (occ_list (λ x j i. occurs f g x j i) k inv []).1)
+list-pinocc f st ds g ih inv (a ∷ ys) (x ∷ xs) =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ x2 j i. occurs f g x2 j i in
+  let P : ℕ → Type 0 = λ k. 0 < (occ_list o k inv (x ∷ xs)).1 in
+  pn-bind P (sm.match_at f st ds g inv (Ty a) x) (λ u. sm.match_list (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv ys xs)
+    (pn-weaken (InvP f g x inv) P (λ k q. pos-sat-l (o x k inv).1 (occ_list o k inv xs).1 q) (sm.match_at f st ds g inv (Ty a) x) (ih inv (Ty a) x))
+    (λ u. pn-weaken (λ k. 0 < (occ_list o k inv xs).1) P (λ k q. pos-sat-r (o x k inv).1 (occ_list o k inv xs).1 q)
+      (sm.match_list (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv ys xs) (list-pinocc f st ds g ih inv ys xs))
+list-pinocc f st ds g ih inv ys xs = pn-fail (λ k. 0 < (occ_list (λ x j i. occurs f g x j i) k inv xs).1)
+
+abbrev pub VarP : ℕ → List gstore-GNode → Bool → List ℕ → ℕ → ℕ → Type 0
+VarP f g inv xs t k =
+  0 < (occ_add (occ_list (λ x j i. occurs f g x j i) k inv xs) (occ_add (occurs f g t k inv) (occurs f g t k inv))).1
+
+pub front-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g → (inv : Bool) (ys xs : List ℕ) (t : ℕ)
+    → Keeps (PinsNew (VarP f g inv xs t)) (sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv ys xs t)
+front-pinocc f st ds g ih inv [] [] t = pn-ret (VarP f g inv [] t)
+front-pinocc f st ds g ih inv (a ∷ ys) [] t =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ x2 j i. occurs f g x2 j i in
+  pn-bind (VarP f g inv [] t) (sm.match_at f st ds g inv (Ty a) t) (λ u. sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv ys [] t)
+    (pn-weaken (InvP f g t inv) (VarP f g inv [] t)
+      (λ k q. pos-sat-r (occ_list o k inv []).1 (occ_add (o t k inv) (o t k inv)).1 (pos-sat-l (o t k inv).1 (o t k inv).1 q))
+      (sm.match_at f st ds g inv (Ty a) t) (ih inv (Ty a) t))
+    (λ u. front-pinocc f st ds g ih inv ys [] t)
+front-pinocc f st ds g ih inv (a ∷ ys) (x ∷ xs) t =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ x2 j i. occurs f g x2 j i in
+  let T : ℕ → ℕ × ℕ = λ k. occ_add (o t k inv) (o t k inv) in
+  pn-bind (VarP f g inv (x ∷ xs) t) (sm.match_at f st ds g inv (Ty a) x)
+    (λ u. sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv ys xs t)
+    (pn-weaken (InvP f g x inv) (VarP f g inv (x ∷ xs) t)
+      (λ k q. pos-sat-l (occ_list o k inv (x ∷ xs)).1 (T k).1 (pos-sat-l (o x k inv).1 (occ_list o k inv xs).1 q))
+      (sm.match_at f st ds g inv (Ty a) x) (ih inv (Ty a) x))
+    (λ u. pn-weaken (VarP f g inv xs t) (VarP f g inv (x ∷ xs) t)
+      (λ k q. carry-add (occ_list o k inv xs) (T k) (occ_list o k inv (x ∷ xs)) (T k)
+        (λ q2. pos-sat-r (o x k inv).1 (occ_list o k inv xs).1 q2) (λ q2. q2) q)
+      (sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv ys xs t) (front-pinocc f st ds g ih inv ys xs t))
+front-pinocc f st ds g ih inv ys xs t = pn-fail (VarP f g inv xs t)
+
+pub params-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g → (qs : List Param) (xs : List gstore-GArg)
+    → Keeps (PinsNew (λ k. 0 < (occ_args (λ x j i. occurs f g x j i) k xs).1))
+        (sm.match_params (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) qs xs)
+params-pinocc f st ds g ih [] [] = pn-ret (λ k. 0 < (occ_args (λ x j i. occurs f g x j i) k []).1)
+params-pinocc f st ds g ih (q ∷ qs) (GTy x ∷ xs) =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ x2 j i. occurs f g x2 j i in
+  let P : ℕ → Type 0 = λ k. 0 < (occ_args o k (GTy x ∷ xs)).1 in
+  pn-bind P (sm.match_at f st ds g true q x) (λ u. sm.match_params (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) qs xs)
+    (pn-weaken (InvP f g x true) P (λ k r. pos-sat-l (o x k true).1 (occ_args o k xs).1 r) (sm.match_at f st ds g true q x) (ih true q x))
+    (λ u. pn-weaken (λ k. 0 < (occ_args o k xs).1) P (λ k r. pos-sat-r (o x k true).1 (occ_args o k xs).1 r)
+      (sm.match_params (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) qs xs) (params-pinocc f st ds g ih qs xs))
+params-pinocc f st ds g ih (q ∷ qs) (y ∷ xs) =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ x2 j i. occurs f g x2 j i in
+  pn-weaken (λ k. 0 < (occ_args o k xs).1) (λ k. 0 < (occ_args o k (y ∷ xs)).1)
+    (λ k r. pos-sat-r (occ_arg o k y).1 (occ_args o k xs).1 r)
+    (sm.match_params (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) qs xs) (params-pinocc f st ds g ih qs xs)
+params-pinocc f st ds g ih qs xs = pn-fail (λ k. 0 < (occ_args (λ x j i. occurs f g x j i) k xs).1)
+
+pub cov_of-same : (j : ℕ) (p : Param) → Keeps SamePins (sm.cov_of j p)
+cov_of-same j (Ty c) = sp-add_cov j c
+cov_of-same j p = sp-fail
+
+abbrev pub NodeP : ℕ → List gstore-GNode → Bool → gstore-GNode → ℕ → Type 0
+NodeP f g inv nd k = 0 < (occ_node (λ x j i. occurs f g x j i) k inv nd).1
+
+pub tuple-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g → (inv : Bool) (xs : List ℕ) (sc : Node)
+    → Keeps (PinsNew (NodeP f g inv (GTuple xs))) (sm.match_tuple (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv sc xs)
+tuple-pinocc f st ds g ih inv xs (Tuple ys) = list-pinocc f st ds g ih inv ys xs
+tuple-pinocc f st ds g ih inv xs sc = pn-fail (NodeP f g inv (GTuple xs))
+
+pub vararg-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g → (inv : Bool) (xs : List ℕ) (t : ℕ) (sc : Node)
+    → Keeps (PinsNew (NodeP f g inv (GVararg xs t))) (sm.match_vararg (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv sc xs t)
+vararg-pinocc f st ds g ih inv xs t (Tuple ys) = front-pinocc f st ds g ih inv ys xs t
+vararg-pinocc f st ds g ih inv xs t sc = pn-fail (NodeP f g inv (GVararg xs t))
+
+pub decl-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g → (inv : Bool) (w : ℕ) (xs : List gstore-GArg)
+    → (od : Option Decl) → Keeps (PinsNew (NodeP f g inv (App w xs))) (sm.match_decl (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) od xs)
+decl-pinocc f st ds g ih inv w xs (some dd) = params-pinocc f st ds g ih (Decl.params dd) xs
+decl-pinocc f st ds g ih inv w xs none = pn-fail (NodeP f g inv (App w xs))
+
+pub app-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g → (inv : Bool) (w : ℕ) (xs : List gstore-GArg) (sc : Node)
+    → Keeps (PinsNew (NodeP f g inv (App w xs))) (sm.match_app (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) ds w sc xs)
+app-pinocc f st ds g ih inv w xs (Nominal d) =
+  keeps-opt-eq (PinsNew (NodeP f g inv (App w xs))) (sm.ancestor_of (length ds) ds w d)
+    (λ e. sm.match_decl (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) (get_elem? ds e) xs) sm.fail_m
+    (λ e q. decl-pinocc f st ds g ih inv w xs (get_elem? ds e)) (pn-fail (NodeP f g inv (App w xs)))
+app-pinocc f st ds g ih inv w xs sc = pn-fail (NodeP f g inv (App w xs))
+
+pub node-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g → (inv : Bool) (p : Param) (nd : gstore-GNode)
+    → Keeps (PinsNew (NodeP f g inv nd)) (sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds inv p nd)
+node-pinocc f st ds g ih inv p (Closed a) = pn-ret (NodeP f g inv (Closed a))
+node-pinocc f st ds g ih true p (BVar j) =
+  pn-weaken (λ k. k ≡ j) (NodeP f g true (BVar j)) (λ k e. grind (e)) (sm.add_pin st ds j p) (pn-add_pin st ds j p)
+node-pinocc f st ds g ih false p (BVar j) = pn-same (NodeP f g false (BVar j)) (sm.cov_of j p) (cov_of-same j p)
+node-pinocc f st ds g ih inv p (GTuple xs) =
+  keeps-opt-eq (PinsNew (NodeP f g inv (GTuple xs))) (sm.subject_node st p)
+    (λ n. sm.match_tuple (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv n xs) sm.fail_m
+    (λ n e. tuple-pinocc f st ds g ih inv xs n) (pn-fail (NodeP f g inv (GTuple xs)))
+node-pinocc f st ds g ih inv p (GVararg xs t) =
+  keeps-opt-eq (PinsNew (NodeP f g inv (GVararg xs t))) (sm.subject_node st p)
+    (λ n. sm.match_vararg (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) inv n xs t) sm.fail_m
+    (λ n e. vararg-pinocc f st ds g ih inv xs t n) (pn-fail (NodeP f g inv (GVararg xs t)))
+node-pinocc f st ds g ih inv p (App w xs) =
+  keeps-opt-eq (PinsNew (NodeP f g inv (App w xs))) (sm.subject_node st p)
+    (λ n. sm.match_app (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) ds w n xs) sm.fail_m
+    (λ n e. app-pinocc f st ds g ih inv w xs n) (pn-fail (NodeP f g inv (App w xs)))
+node-pinocc f st ds g ih inv p nd = pn-fail (NodeP f g inv nd)
+
+-- Every pin the match sets is at an invariant occurrence of its binder, below the handle matched.
+pub match-pinocc : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → PinOccOk f st ds g
+match-pinocc zero st ds g inv p h = pn-fail (InvP zero g h inv)
+match-pinocc (suc f) st ds g inv p h =
+  keeps-opt-eq (PinsNew (InvP (suc f) g h inv)) (get_elem? g h)
+    (λ x. sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds inv p x) sm.fail_m
+    (λ x e.
+      let back : (k : ℕ) → NodeP f g inv x k → InvP (suc f) g h inv k = λ k q.
+        let eo : occurs (suc f) g h k inv ≡ occ_node (λ k2 i v. occurs f g k2 i v) k inv x =
+          ap (λ o. elim o [ | some n ↦ occ_node (λ k2 i v. occurs f g k2 i v) k inv n | none ↦ (0, 0) ]) e in
+        subst (λ z. 0 < z.1) (sym eo) q in
+      pn-weaken (NodeP f g inv x) (InvP (suc f) g h inv) back
+        (sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds inv p x) (node-pinocc f st ds g (match-pinocc f st ds g) inv p x))
+    (pn-fail (InvP (suc f) g h inv))
+
+-- ---- On the fragment, the fuel doesn't change the count
+
+pub flat-occ-node : (f1 f2 : ℕ) (g : List gstore-GNode) (n j : ℕ) (inv : Bool) (x : gstore-GNode) → flat_node n x ≡ true
+    → occ_node (λ k2 i v. occurs f1 g k2 i v) j inv x ≡ occ_node (λ k2 i v. occurs f2 g k2 i v) j inv x
+flat-occ-node f1 f2 g n j inv (Closed c) fx = refl
+flat-occ-node f1 f2 g n j inv (BVar k) fx = refl
+flat-occ-node f1 f2 g n j inv x fx = absurd (grind (fx))
+
+-- A flat node's occurrences don't read the store further.
+pub flat-occ : (f1 f2 : ℕ) (g : List gstore-GNode) (n k j : ℕ) (inv : Bool) → flat_arg n g (GTy k) ≡ true
+    → occurs (suc f1) g k j inv ≡ occurs (suc f2) g k j inv
+flat-occ f1 f2 g n k j inv fl = elim (dec_opt (get_elem? g k)) [
+  | inl y ↦
+    let fx : flat_node n y.0 ≡ true = sym (ap (λ o. elim o [ | some x ↦ flat_node n x | none ↦ false ]) y.1) ∙ fl in
+    let e1 : occurs (suc f1) g k j inv ≡ occ_node (λ k2 i v. occurs f1 g k2 i v) j inv y.0 =
+      ap (λ o. elim o [ | some n2 ↦ occ_node (λ k2 i v. occurs f1 g k2 i v) j inv n2 | none ↦ (0, 0) ]) y.1 in
+    let e2 : occurs (suc f2) g k j inv ≡ occ_node (λ k2 i v. occurs f2 g k2 i v) j inv y.0 =
+      ap (λ o. elim o [ | some n2 ↦ occ_node (λ k2 i v. occurs f2 g k2 i v) j inv n2 | none ↦ (0, 0) ]) y.1 in
+    e1 ∙ flat-occ-node f1 f2 g n j inv y.0 fx ∙ sym e2
+  | inr n0 ↦ absurd (grind (fl, n0))
+]
+
+pub args-occ : (f1 f2 : ℕ) (g : List gstore-GNode) (n j : ℕ) (xs : List gstore-GArg) → flat_args n g xs ≡ true
+    → occ_args (λ k2 i v. occurs (suc f1) g k2 i v) j xs ≡ occ_args (λ k2 i v. occurs (suc f2) g k2 i v) j xs
+args-occ f1 f2 g n j [] fl = refl
+args-occ f1 f2 g n j (GTy k ∷ xs) fl =
+  let fa : flat_arg n g (GTy k) ≡ true = and-l (flat_arg n g (GTy k)) (flat_args n g xs) fl in
+  let e1 = flat-occ f1 f2 g n k j true fa in
+  let e2 = args-occ f1 f2 g n j xs (and-r (flat_arg n g (GTy k)) (flat_args n g xs) fl) in
+  grind (e1, e2)
+args-occ f1 f2 g n j (y ∷ xs) fl =
+  let e2 = args-occ f1 f2 g n j xs (and-r (flat_arg n g y) (flat_args n g xs) fl) in
+  ap (λ z. occ_add (occ_arg (λ k2 i v. occurs (suc f1) g k2 i v) j y) z) e2
+
+pub list-occ : (f f' : ℕ) (g : List gstore-GNode) (n j : ℕ) (inv : Bool)
+    → ((h : ℕ) → frag f' g n h ≡ true → occurs f g h j inv ≡ occurs f' g h j inv)
+    → (xs : List ℕ) → all_by (λ k. frag f' g n k) xs ≡ true
+    → occ_list (λ k2 i v. occurs f g k2 i v) j inv xs ≡ occ_list (λ k2 i v. occurs f' g k2 i v) j inv xs
+list-occ f f' g n j inv ih [] p = refl
+list-occ f f' g n j inv ih (x ∷ xs) p =
+  let e1 = ih x (and-l (frag f' g n x) (all_by (λ k. frag f' g n k) xs) p) in
+  let e2 = list-occ f f' g n j inv ih xs (and-r (frag f' g n x) (all_by (λ k. frag f' g n k) xs) p) in
+  grind (e1, e2)
+
+pub frag-occ-node : (f' f : ℕ) (g : List gstore-GNode) (n j : ℕ) (inv : Bool) → f' ≤ f
+    → ((h : ℕ) (j2 : ℕ) (inv2 : Bool) → frag f' g n h ≡ true → occurs f g h j2 inv2 ≡ occurs f' g h j2 inv2)
+    → (x : gstore-GNode) → frag_node (λ k. frag f' g n k) (ltb 0 f') n g x ≡ true
+    → occ_node (λ k2 i v. occurs f g k2 i v) j inv x ≡ occ_node (λ k2 i v. occurs f' g k2 i v) j inv x
+frag-occ-node f' f g n j inv le ih (Closed c) fx = refl
+frag-occ-node f' f g n j inv le ih (BVar k) fx = refl
+frag-occ-node f' f g n j inv le ih (GTuple xs) fx = list-occ f f' g n j inv (λ h fr. ih h j inv fr) xs fx
+frag-occ-node f' f g n j inv le ih (GVararg xs t) fx =
+  let e1 = list-occ f f' g n j inv (λ h fr. ih h j inv fr) xs (and-l (all_by (λ k. frag f' g n k) xs) (frag f' g n t) fx) in
+  let e2 = ih t j inv (and-r (all_by (λ k. frag f' g n k) xs) (frag f' g n t) fx) in
+  grind (e1, e2)
+frag-occ-node zero f g n j inv le ih (App w xs) fx = absurd (grind (fx))
+frag-occ-node (suc f') zero g n j inv le ih (App w xs) fx = absurd (omega (le))
+frag-occ-node (suc f') (suc f) g n j inv le ih (App w xs) fx =
+  let fl : flat_args n g xs ≡ true = grind (fx) in
+  args-occ f f' g n j xs fl
+frag-occ-node f' f g n j inv le ih x fx = absurd (grind (fx))
+
+pub occurs-frag : (f' f : ℕ) (g : List gstore-GNode) (n h j : ℕ) (inv : Bool) → f' ≤ f → frag f' g n h ≡ true
+    → occurs f g h j inv ≡ occurs f' g h j inv
+occurs-frag zero f g n h j inv le fr = absurd (grind (fr))
+occurs-frag (suc f') zero g n h j inv le fr = absurd (omega (le))
+occurs-frag (suc f') (suc f) g n h j inv le fr = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let fx : frag_node (λ k. frag f' g n k) (ltb 0 f') n g y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ frag_node (λ k. frag f' g n k) (ltb 0 f') n g x | none ↦ false ]) y.1) ∙ fr in
+    let e1 : occurs (suc f) g h j inv ≡ occ_node (λ k2 i v. occurs f g k2 i v) j inv y.0 =
+      ap (λ o. elim o [ | some n2 ↦ occ_node (λ k2 i v. occurs f g k2 i v) j inv n2 | none ↦ (0, 0) ]) y.1 in
+    let e2 : occurs (suc f') g h j inv ≡ occ_node (λ k2 i v. occurs f' g k2 i v) j inv y.0 =
+      ap (λ o. elim o [ | some n2 ↦ occ_node (λ k2 i v. occurs f' g k2 i v) j inv n2 | none ↦ (0, 0) ]) y.1 in
+    e1 ∙ frag-occ-node f' f g n j inv (omega (le)) (λ h2 j2 inv2 fr2. occurs-frag f' f g n h2 j2 inv2 (omega (le)) fr2) y.0 fx ∙ sym e2
+  | inr n0 ↦ absurd (grind (fr, n0))
+]
+
+-- ---- An occurrence in a fragment body names one of its binders
+
+pub flat-bound-node : (f : ℕ) (g : List gstore-GNode) (n k : ℕ) (x : gstore-GNode) → flat_node n x ≡ true
+    → 0 < (occ_node (λ k3 i v. occurs f g k3 i v) k true x).1 → k < n
+flat-bound-node f g n k (BVar j) fx p = elim (dec (eqb j k)) [ | inl e ↦ grind (e, fx) | inr ne ↦ absurd (grind (ne, p)) ]
+flat-bound-node f g n k (Closed c) fx p = absurd (grind (p))
+flat-bound-node f g n k x fx p = absurd (grind (fx))
+
+pub flat-bound : (f : ℕ) (g : List gstore-GNode) (n k2 k : ℕ) → flat_arg n g (GTy k2) ≡ true → 0 < (occurs (suc f) g k2 k true).1 → k < n
+flat-bound f g n k2 k fl p = elim (dec_opt (get_elem? g k2)) [
+  | inl y ↦
+    let fx : flat_node n y.0 ≡ true = sym (ap (λ o. elim o [ | some x ↦ flat_node n x | none ↦ false ]) y.1) ∙ fl in
+    let e1 : occurs (suc f) g k2 k true ≡ occ_node (λ k3 i v. occurs f g k3 i v) k true y.0 =
+      ap (λ o. elim o [ | some n2 ↦ occ_node (λ k3 i v. occurs f g k3 i v) k true n2 | none ↦ (0, 0) ]) y.1 in
+    flat-bound-node f g n k y.0 fx (subst (λ z. 0 < z.1) e1 p)
+  | inr n0 ↦ absurd (grind (fl, n0))
+]
+
+pub args-bound : (f : ℕ) (g : List gstore-GNode) (n k : ℕ) (xs : List gstore-GArg) → flat_args n g xs ≡ true
+    → 0 < (occ_args (λ k3 i v. occurs (suc f) g k3 i v) k xs).1 → k < n
+args-bound f g n k [] fl p = absurd (grind (p))
+args-bound f g n k (GTy k2 ∷ xs) fl p =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k3 i v. occurs (suc f) g k3 i v in
+  elim (sat-pos (o k2 k true).1 (occ_args o k xs).1 p) [
+    | inl q ↦ flat-bound f g n k2 k (and-l (flat_arg n g (GTy k2)) (flat_args n g xs) fl) q
+    | inr q ↦ args-bound f g n k xs (and-r (flat_arg n g (GTy k2)) (flat_args n g xs) fl) q
+  ]
+args-bound f g n k (y ∷ xs) fl p =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k3 i v. occurs (suc f) g k3 i v in
+  elim (sat-pos (occ_arg o k y).1 (occ_args o k xs).1 p) [
+    | inl q ↦ absurd (grind (q))
+    | inr q ↦ args-bound f g n k xs (and-r (flat_arg n g y) (flat_args n g xs) fl) q
+  ]
+
+pub list-bound : (f : ℕ) (g : List gstore-GNode) (n k : ℕ) (inv : Bool)
+    → ((h : ℕ) → frag f g n h ≡ true → 0 < (occurs f g h k inv).1 → k < n)
+    → (xs : List ℕ) → all_by (λ h. frag f g n h) xs ≡ true → 0 < (occ_list (λ k3 i v. occurs f g k3 i v) k inv xs).1 → k < n
+list-bound f g n k inv ih [] p q = absurd (grind (q))
+list-bound f g n k inv ih (x ∷ xs) p q =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k3 i v. occurs f g k3 i v in
+  elim (sat-pos (o x k inv).1 (occ_list o k inv xs).1 q) [
+    | inl r ↦ ih x (and-l (frag f g n x) (all_by (λ h. frag f g n h) xs) p) r
+    | inr r ↦ list-bound f g n k inv ih xs (and-r (frag f g n x) (all_by (λ h. frag f g n h) xs) p) r
+  ]
+
+pub frag-bound-node : (f : ℕ) (g : List gstore-GNode) (n k : ℕ) (inv : Bool)
+    → ((h : ℕ) (inv2 : Bool) → frag f g n h ≡ true → 0 < (occurs f g h k inv2).1 → k < n)
+    → (x : gstore-GNode) → frag_node (λ h. frag f g n h) (ltb 0 f) n g x ≡ true
+    → 0 < (occ_node (λ k3 i v. occurs f g k3 i v) k inv x).1 → k < n
+frag-bound-node f g n k inv ih (Closed c) fx p = absurd (grind (p))
+frag-bound-node f g n k inv ih (BVar j) fx p = elim (dec (eqb j k)) [ | inl e ↦ grind (e, fx) | inr ne ↦ absurd (grind (ne, p)) ]
+frag-bound-node f g n k inv ih (GTuple xs) fx p = list-bound f g n k inv (λ h. ih h inv) xs fx p
+frag-bound-node f g n k inv ih (GVararg xs t) fx p =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k3 i v. occurs f g k3 i v in
+  let pa = and-l (all_by (λ h. frag f g n h) xs) (frag f g n t) fx in
+  let pt = and-r (all_by (λ h. frag f g n h) xs) (frag f g n t) fx in
+  elim (sat-pos (occ_list o k inv xs).1 (occ_add (o t k inv) (o t k inv)).1 p) [
+    | inl q ↦ list-bound f g n k inv (λ h. ih h inv) xs pa q
+    | inr q ↦ elim (sat-pos (o t k inv).1 (o t k inv).1 q) [ | inl r ↦ ih t inv pt r | inr r ↦ ih t inv pt r ]
+  ]
+frag-bound-node zero g n k inv ih (App w xs) fx p = absurd (grind (fx))
+frag-bound-node (suc f) g n k inv ih (App w xs) fx p = args-bound f g n k xs (grind (fx)) p
+frag-bound-node f g n k inv ih x fx p = absurd (grind (fx))
+
+pub occ-bound : (f : ℕ) (g : List gstore-GNode) (n h k : ℕ) (inv : Bool) → frag f g n h ≡ true → 0 < (occurs f g h k inv).1 → k < n
+occ-bound zero g n h k inv fr p = absurd (grind (fr))
+occ-bound (suc f) g n h k inv fr p = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let fx : frag_node (λ k2. frag f g n k2) (ltb 0 f) n g y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ frag_node (λ k2. frag f g n k2) (ltb 0 f) n g x | none ↦ false ]) y.1) ∙ fr in
+    let e1 : occurs (suc f) g h k inv ≡ occ_node (λ k2 i v. occurs f g k2 i v) k inv y.0 =
+      ap (λ o. elim o [ | some n2 ↦ occ_node (λ k2 i v. occurs f g k2 i v) k inv n2 | none ↦ (0, 0) ]) y.1 in
+    frag-bound-node f g n k inv (λ h2 inv2 fr2 p2. occ-bound f g n h2 k inv2 fr2 p2) y.0 fx (subst (λ z. 0 < z.1) e1 p)
+  | inr n0 ↦ absurd (grind (fr, n0))
+]
+
+-- ---- Up a run of binders
+
+pub run-occ-node : (fr F : ℕ) (g : List gstore-GNode) (y j : ℕ) (inv : Bool)
+    → ((b j2 : ℕ) → 0 < (occurs F g (run fr g b).1 (j2 + length (run fr g b).0) inv).1 → 0 < (occurs (F + length (run fr g b).0) g b j2 inv).1)
+    → (nd : gstore-GNode) → get_elem? g y ≡ some nd
+    → 0 < (occurs F g (run_node (λ b. run fr g b) y nd).1 (j + length (run_node (λ b. run fr g b) y nd).0) inv).1
+    → 0 < (occurs (F + length (run_node (λ b. run fr g b) y nd).0) g y j inv).1
+run-occ-node fr F g y j inv ih (All x l u b) e p =
+  let R = run fr g b in
+  let ej : j + length (run_node (λ b2. run fr g b2) y (All x l u b)).0 ≡ suc j + length R.0 = grind in
+  let p2 : 0 < (occurs F g R.1 (suc j + length R.0) inv).1 = subst (λ i. 0 < (occurs F g R.1 i inv).1) ej p in
+  let q : 0 < (occurs (F + length R.0) g b (suc j) inv).1 = ih b (suc j) p2 in
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k2 i v. occurs (F + length R.0) g k2 i v in
+  let eo : occurs (suc (F + length R.0)) g y j inv ≡ occ_node o j inv (All x l u b) =
+    ap (λ z. elim z [ | some n2 ↦ occ_node o j inv n2 | none ↦ (0, 0) ]) e in
+  let r : 0 < (occurs (suc (F + length R.0)) g y j inv).1 =
+    subst (λ z. 0 < z.1) (sym eo) (pos-sat-r (occ_add (o l j true) (o u j true)).1 (o b (suc j) inv).1 q) in
+  let em : suc (F + length R.0) ≡ F + length (run_node (λ b2. run fr g b2) y (All x l u b)).0 = grind in
+  subst (λ m. 0 < (occurs m g y j inv).1) em r
+run-occ-node fr F g y j inv ih nd e p =
+  let e0 : run_node (λ b. run fr g b) y nd ≡ ([], y) = grind in
+  let p1 : 0 < (occurs F g y (j + length {A = ℕ × ℕ × ℕ} []) inv).1 = subst (λ z. 0 < (occurs F g z.1 (j + length z.0) inv).1) e0 p in
+  let p2 : 0 < (occurs F g y j inv).1 = subst (λ i. 0 < (occurs F g y i inv).1) (omega) p1 in
+  subst (λ z. 0 < (occurs (F + length z.0) g y j inv).1) (sym e0) (subst (λ m. 0 < (occurs m g y j inv).1) (omega) p2)
+
+-- A binder's occurrence at the run's body, seen from the run's head.
+pub run-occ : (fr F : ℕ) (g : List gstore-GNode) (y j : ℕ) (inv : Bool)
+    → 0 < (occurs F g (run fr g y).1 (j + length (run fr g y).0) inv).1 → 0 < (occurs (F + length (run fr g y).0) g y j inv).1
+run-occ zero F g y j inv p =
+  let p2 : 0 < (occurs F g y j inv).1 = subst (λ i. 0 < (occurs F g y i inv).1) (omega) p in
+  subst (λ m. 0 < (occurs m g y j inv).1) (omega) p2
+run-occ (suc fr) F g y j inv p = elim (dec_opt (get_elem? g y)) [
+  | inl w ↦
+    let er : run (suc fr) g y ≡ run_node (λ b. run fr g b) y w.0 =
+      ap (λ o. elim o [ | some n2 ↦ run_node (λ b. run fr g b) y n2 | none ↦ ([], y) ]) w.1 in
+    let p2 = subst (λ z. 0 < (occurs F g z.1 (j + length z.0) inv).1) er p in
+    subst (λ z. 0 < (occurs (F + length z.0) g y j inv).1) (sym er)
+      (run-occ-node fr F g y j inv (λ b j2 q. run-occ fr F g b j2 inv q) w.0 w.1 p2)
+  | inr n0 ↦
+    let er : run (suc fr) g y ≡ ([], y) = ap (λ o. elim o [ | some n2 ↦ run_node (λ b. run fr g b) y n2 | none ↦ ([], y) ]) n0 in
+    let p2 : 0 < (occurs F g y j inv).1 = subst (λ i. 0 < (occurs F g y i inv).1) (omega) (subst (λ z. 0 < (occurs F g z.1 (j + length z.0) inv).1) er p) in
+    subst (λ z. 0 < (occurs (F + length z.0) g y j inv).1) (sym er) (subst (λ m. 0 < (occurs m g y j inv).1) (omega) p2)
+]
+
+pub frag-pos : (f : ℕ) (g : List gstore-GNode) (n h : ℕ) → frag f g n h ≡ true → 0 < f
+frag-pos zero g n h p = absurd (grind (p))
+frag-pos (suc f) g n h p = omega
+
+pub fuel_after-sum : (f : ℕ) (bs : List ℕ) → 0 < fuel_after f bs → fuel_after f bs + length bs ≡ f
+fuel_after-sum f [] p = omega
+fuel_after-sum zero (t ∷ ts) p = absurd (grind (p))
+fuel_after-sum (suc f) (t ∷ ts) p = let ih = fuel_after-sum f ts p in grind (ih)
+
+-- ---- A pinned binder isn't diagonal
+
+-- On the fragment, a binder the match pins (`k`, counted from the body) has an invariant occurrence
+-- in the body of the binder that `k` names, so that binder isn't diagonal.
+pub pinned-not-diag : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (a b : ℕ) → FragAt f st g b → f ≤ length g
+    → (k : ℕ) (q : Param) → pin_of (match_end f st ds g a b).0 k ≡ some q
+    → (fr b2 : ℕ) → (run fr g b2).1 ≡ (peel f g b).1 → length (run fr g b2).0 ≡ k → diagonal g b2 ≡ false
+pinned-not-diag f st ds g a b fa fl k q pk fr b2 rb rl =
+  let bs : List ℕ = (peel f g b).0 in
+  let hb : ℕ = (peel f g b).1 in
+  let n : ℕ = length bs in
+  let s0 : Cons = (replicate n none, replicate n []) in
+  let F' : ℕ = fuel_after f bs in
+  let gp = pin_of-some (match_end f st ds g a b).0 k q pk in
+  let fr0 : frag F' g n hb ≡ true = fa.0 in
+  elim (match-pinocc f st ds g false (Ty a) hb s0 k q gp) [
+    | inl h0 ↦ absurd (grind (rep-at n k none (some q) h0))
+    | inr ip ↦
+      let eo = occurs-frag F' f g n hb k false (fuel_after-le2 f bs) fr0 in
+      let ip2 : 0 < (occurs F' g hb k false).1 = subst (λ z. 0 < z.1) eo ip in
+      let kn : k < n = occ-bound F' g n hb k false fr0 ip2 in
+      let sm2 : F' + n ≡ f = fuel_after-sum f bs (frag-pos F' g n hb fr0) in
+      let ip3 : 0 < (occurs F' g (run fr g b2).1 (0 + length (run fr g b2).0) false).1 =
+        subst (λ i. 0 < (occurs F' g (run fr g b2).1 i false).1) (grind (rl))
+          (subst (λ y. 0 < (occurs F' g y k false).1) (sym rb) ip2) in
+      let up : 0 < (occurs (F' + length (run fr g b2).0) g b2 0 false).1 = run-occ fr F' g b2 0 false ip3 in
+      let up2 : 0 < (occurs (length g) g b2 0 false).1 =
+        occurs-le (F' + length (run fr g b2).0) (length g) g b2 0 false (omega (rl, kn, sm2, fl)) up in
+      grind (up2)
+  ]
