@@ -31,18 +31,34 @@ function opts out only with a reason that it states:
 The marks are claims, so a library's ledger has a `CRATE.marks` row (`proved: `marks``, which
 `proof_ledger.py` checks against the root), and the stack's claims rest on them (`stack.never_panics`).
 
+## Tests
+
+Every crate has tests (#1189): libraries, binaries and drivers alike. A crate's tests are its own
+`#[test]`s, run by a `rattle_test` target, or a package dedicated to them: `NAME/tests` (when the tests
+need a library that is built on the crate), `NAME/laws` (property tests), or a home that
+`crate_tests.ts` names (`syntax_matchers` for `syntax`). A test package is tests itself. Difftests and
+conformance runs check a crate further, but are not its tests: a driver's tests cover its pure parts,
+such as reading a line into an operation and writing an answer.
+
+`tools/typescript/src/crate_tests.ts` checks it in presubmit. A crate without tests yet is in its
+`PENDING`, with the issue that adds them.
+
 ## A testing subcrate
 
 A crate may have a `testing/` subcrate, `NAME_testing` in `crates/GROUP/NAME/testing`: matchers,
-helpers and environment wrappers for the crate's own API ([ADR 0005](../adr/0005-test-environments/README.md)).
+property helpers, builders and environment wrappers for the crate's own API ([ADR 0005](../adr/0005-test-environments/README.md)).
 It is public, so a crate that uses the API tests it with the same matchers. Examples: `nat_testing`
 (generators of `Nat`s), `base_testing` (matchers on an `Outcome`), `types_testing` (the store's helpers
 and a runner that hands a body a store), `lower_testing` (generators of Julia programs, total by their
 depth), and `syntax_matchers`, the first of them, under its older name.
 
-- **What goes in it:** a matcher on the crate's values (with a spec, so `prove_that!` sees through it);
-  a helper that builds the crate's values without a panic (`Result<_, Failure>`); an `Env` extension
-  that hands a runner's body what the crate's tests set up again and again.
+- **What goes in it:**
+  - a **matcher** on the crate's values (with a spec, so `prove_that!` sees through it);
+  - **property helpers:** generators of the crate's values or inputs (`nat_testing`'s `nats()`,
+    `lower_testing`'s programs), and `Property` implementations of laws the API keeps (a round trip,
+    an operation against its spec), so that the crate's tests and its users' run the same properties;
+  - a **helper** that builds the crate's values without a panic (`Result<_, Failure>`);
+  - an **`Env` extension** that hands a runner's body what the crate's tests set up again and again.
 - **Its rule:** a library with the marks above, and the README of a library.
 - **The crate's own tests can't use it** (a crate's tests can't depend on a crate built on it): they
   keep a private copy, or move to a `tests` package that depends on both. A copy's header says
