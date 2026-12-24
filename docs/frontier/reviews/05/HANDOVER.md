@@ -66,6 +66,10 @@ with an overview on #245, and comments with new forms on #540, #579 and #598. Ev
 | 5. A slice of the Rattle transcription | one session with builds **[inferred]** | nothing |
 | 6. The oracle, in the types difftest | half a session **[inferred]** | nothing |
 | 8. The finished patched build, and #944's rule | an hour or two **[inferred]** | that build |
+| 9. Specificity with type variables, in the model | about 400 lines **[inferred]** | nothing |
+| 10. The certificate's checker, proved | none yet | item 2 |
+
+The order, and why, is in the RFC under "How tractable this is".
 
 ## Decisions
 

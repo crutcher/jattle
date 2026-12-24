@@ -39,6 +39,7 @@ nice -n 19 taskset -c 16-31 julia +1.14.0-rc1 -O1 --startup-file=no table.jl
 | `heldout/cases.jl` | 38 queries around the known bugs, with right answers and their checks. With the argument `julia` it runs on any version from 1.10 |
 | `heldout/generators.jl` | Random queries where the bugs are, each judged by an oracle. `tuples` and `kinds` need the driver of `types` (`bazel build //crates/verne/types/driver:types_driver_unproved`), named by `DRIVER` |
 | `new-bugs.jl` | The new candidates by their effect in plain code, on any version. Its arguments `crash` and `counter` end the process |
+| `specific.jl` | How rc1 orders its own method pairs: by `<:`, or by the further rules of specificity |
 | `slow.jl` | The time of two shapes without a limit, and of the model |
 | `identity-bounds.jl` | Which pointer comparisons need bounds that nothing satisfies |
 | `versions.jl` | The two representation-dependent answers, to run on several Julia versions |

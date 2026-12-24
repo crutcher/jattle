@@ -30,8 +30,11 @@
 > - **Kept from the first review.** The 2018 rules that SPEC and #28 follow have the right shape, a search that
 >   threads an environment, but describe Julia 0.6.2. `Apply` as a store node can wait for M9: M8 needs only closed
 >   applied types, which can be declarations made on demand.
+> - **How tractable it is.** The spec and closed applied types: high. Proving the search: unmeasured. A gap: which of two
+>   methods is more specific, when they have type variables. See
+>   [How tractable this is](#how-tractable-this-is-and-the-order-of-work).
 > - **Before adopting.** The maintainer decides on the new ADR 0001 cases of proposal 5. Restate SPEC.md and #28
->   (proposal 1). Items 1, 2 and 5 of the follow-up work need builds and are open.
+>   (proposal 1). Items 1, 2, 5 and 10 of the follow-up work need builds and are open.
 
 *Scratch draft, 2026-12-23, revised in review the same day and on 2026-12-24. Not a decision. Paths without a prefix
 are under `crates/verne/`; line numbers at `8b1ec6a`. Julia line numbers are at tag `v1.14.0-rc1`. Research behind it:
@@ -473,8 +476,11 @@ site; OOPSLA 2018 from the project page fzn.fr/projects/lambdajulia).*
    inside `<:` (proposal 3), and Julia computes `sparams` with `jl_type_intersection_env` or
    `jl_subtype_matching` (`gf.c`).
 11. **Specificity:** cycles exist, so claim no order law. Keep the dispatch theorems, which assume none.
-   Use a difftest contract for specificity itself. Reconsider whether #646 (asymmetry) is worth proving if
-   it won't survive variables.
+   Use a difftest contract for specificity itself. With type variables it needs a spec as well, which this RFC
+   doesn't have yet (follow-up item 9). `<:` doesn't settle the order: of rc1's own method pairs that some call fits
+   and that are ordered, 2,153 of 18,748 need the further rules of `jl_type_morespecific` (`subtype.c:7308-7860`).
+   Where a type variable is involved it's 1,249 of 6,030 ([specific.jl](../reviews/05/specific.jl)). Reconsider
+   whether #646 (asymmetry) is worth proving if it won't survive variables.
 12. **Closed applied types as declarations, before #27's `Vector{Any}` item; `Apply` in `Node` at M9.**
    - A declaration gains a type name (its wrapper) and a list of parameters, each a type handle or a bits
      value. `instantiate(name, params)` makes one on demand. It looks up an existing instance by `==` of
@@ -906,12 +912,42 @@ Quick fixes that can land at once:
 - Add the PLDI gadget, the intransitive triple, and the held-out queries of
   [heldout/cases.jl](../reviews/05/heldout/cases.jl) to the conformance corpus, marked unsupported.
 
+## How tractable this is, and the order of work
+
+*2026-12-24, a judgement on the evidence above.* Mostly tractable, if "resolved" means a precise spec, yeses that are
+checked, and honest give-ups. Completeness can't be the goal: subtyping with type variables is undecidable in general
+(PLDI 2024), and Julia's own relation isn't transitive.
+
+| Goal | Tractability | Why |
+|---|---|---|
+| Closed applied types, before M8 | High | Declarations made on demand; `Node` doesn't change (proposal 12) |
+| The spec of `<:` with variables | High, mostly settled | The model gives rc1's answer on every real type tried, and leaving out the shortcuts changes 5 of 3,917,780 |
+| The search in Rattle, before proofs | Good | The logic is known. Normalisation, which the Julia model gets for free, must be rebuilt |
+| A proof that a yes is right | Good for concrete calls | The certificate of proposal 4 passes in 25,320 of 25,322 compiled calls. 11,785 of them need a nested query with a `where`. With abstract arguments, 765 of 3,553 have no certificate |
+| A proof that the code equals the spec | Unknown | Nothing is measured in Rattle (item 5) |
+| Type variables in the store, at M9 | Unknown, and the biggest risk | About 190 sites, and the fuel bound may not survive parameter lists (item 2) |
+| Specificity with variables | Unknown, probably good | Not modelled (item 9). Verne has the rules without variables, and Julia's are about 550 lines |
+
+The order:
+1. **Closed applied types** (item 1). They unblock M8 and wait for nothing.
+2. **The spike in the store** (item 2), right after, and thrown away. If the fuel argument fails, M9 needs another
+   design, and that is worth knowing early.
+3. **The checker before the search** (item 10). A small proved checker makes every yes that it accepts trustworthy, even
+   while the search is only tested. It says nothing about a wrong no, which matters too: the call gets no method, or a
+   less specific one. Those still need the comparison with Julia and the oracle (item 6).
+4. **One slice of the search with proofs** (item 5), to measure the cost. If it's too high, ship the search as tested
+   code behind the checker, and prove it later.
+5. **Specificity in the model** (item 9). No builds, so it can run beside the rest.
+6. **The ADR 0001 cases as one batch,** any time before M9.
+
+The full proof of the search shouldn't start before 2 and 4 are in: they decide whether it's worth its cost.
+
 ## Follow-up work
 
 The RFC is complete when both ways of making applied types are built and proved, so the choice before M8
 is measured rather than argued; when the model also gives the static parameters dispatch returns and is
 checked on types from real code (done); and when a slice of the Rattle transcription turns "would be larger" into
-a measured ratio.
+a measured ratio. Item 9 is needed for M9's dispatch.
 
 1. [ ] **Build closed instances as declarations (proposal 12).** Make `instantiate` the missing branch of
    `apply_type_d` (`eval/specs/Reflect.antt:345-356` and `eval/src/reflect.rt:684`). A `Decl`
@@ -983,12 +1019,33 @@ a measured ratio.
    - **Done when:** proposal 5's table of the two builds has the finished one's numbers, each difference from the spec
      has a cause, and the spec's static parameters satisfy their bounds on every call that `sparamtest.jl` makes,
      apart from #979's.
+9. [ ] **Model specificity with type variables.** Extend the model with `jl_type_morespecific`
+   (`subtype.c:7308-7860`), as it was done for `<:`: follow the source, compare with rc1, then decide what to copy.
+   Verne's `types/specs/Specific.antt` has these rules for types without variables. New are:
+   - how often a variable is used: one that is used twice says more than one that is used once;
+   - two variables, ordered by their bounds, and a variable against a type;
+   - applied types, scored parameter by parameter;
+   - a tuple length `N` that the other signature fixes;
+   - `<:` on parts with their variables put back (`sub_msp`).
+   - Starts from: [model.jl](../reviews/05/model.jl) and [specific.jl](../reviews/05/specific.jl). No builds.
+   - Forecast: about 400 lines beside the model **[inferred]**.
+   - **Done when:** it gives `Base.morespecific`'s answer on every pair of rc1's methods of one function, on the pairs
+     of `test/specificity.jl` and on random signatures; it says which real pairs change their order when the
+     `<:` underneath is proposal 3's, since specificity asks `<:` both ways first; and the RFC says what a give-up
+     means there.
+10. [ ] **Prove the certificate's checker** (proposal 6, the second theorem). Given a signature, argument types and
+   an environment: put the values in, check the declared bounds, the inclusion and the diagonal condition, with
+   today's proved `is_sub` for closed queries. Start with those that have no `where` left inside.
+   - Starts from: nothing on the branch. It needs a representation of open types, so it follows item 2.
+   - Forecast: none yet.
+   - **Done when:** AnTT proves that a yes that it accepts is an inclusion, except where a variable under the diagonal
+     rule stands for a `Type{X}`, and a planted bug is refused for each check.
 
 **Depends on:** nothing that must land first. Item 1 builds on #740's `Decl` fields and `apply_type_d`,
 which are on `main`. Check `git log origin/main` first: the project overview names parametric types
 (`struct P{T}`) as `main`'s next step, and if that has started, item 1 must use its representation or be
 compared with it. Item 2 edits `types/src/subtype.rt` and its neighbours, which quick fix 14 also changes,
-so it should follow quick fix 14 **[inferred]**. Item 6 needs nothing. Item 8 needs the finished build.
+so it should follow quick fix 14 **[inferred]**. Items 6 and 9 need nothing. Item 8 needs the finished build. Item 10 follows item 2.
 
 **Touches:**
 - Item 1: `types/src/lib.rt` (`Decl`), `types/specs/Lib.antt` (`builtin`, `reaches`), `types/src/builtins.rt`
@@ -1005,7 +1062,7 @@ so it should follow quick fix 14 **[inferred]**. Item 6 needs nothing. Item 8 ne
   `Fast`, `Flags`, `Fuel`, `Layout`, `Merge`, `Normal`, `Probe`, `Stable`, `Store`, `Typeof`) and
   `proofs/Show.antt`. Outside it: `eval/src/closest.rt`, `eval/src/define.rt`, `eval/specs/Ambiguity.antt`,
   `eval/specs/Closest.antt`, `base/specs/Lib.antt`.
-- Items 5 and 8: only [reviews/05/](../reviews/05/) (item 5's scratch package).
+- Items 5, 8 and 9: only [reviews/05/](../reviews/05/) (item 5's scratch package).
 - Item 6: `tools/julia/difftest/` and its driver script.
 
 ## Review: claims checked
