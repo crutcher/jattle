@@ -37,7 +37,8 @@ A crate may have a `testing/` subcrate, `NAME_testing` in `crates/GROUP/NAME/tes
 helpers and environment wrappers for the crate's own API ([ADR 0005](../adr/0005-test-environments/README.md)).
 It is public, so a crate that uses the API tests it with the same matchers. Examples: `nat_testing`
 (generators of `Nat`s), `base_testing` (matchers on an `Outcome`), `types_testing` (the store's helpers
-and a runner that hands a body a store), and `syntax_matchers`, the first of them, under its older name.
+and a runner that hands a body a store), `lower_testing` (generators of Julia programs, total by their
+depth), and `syntax_matchers`, the first of them, under its older name.
 
 - **What goes in it:** a matcher on the crate's values (with a spec, so `prove_that!` sees through it);
   a helper that builds the crate's values without a panic (`Result<_, Failure>`); an `Env` extension

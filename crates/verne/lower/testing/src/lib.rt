@@ -1,0 +1,260 @@
+//! `lower`'s testing subcrate (docs/CRATES.md, "A testing subcrate"; #1068): generators of the Julia
+//! programs `lower`'s property tests run, from `check`'s choices. Each is `depth` levels deep at most,
+//! which is its size, so it ends; in `lower`'s own tests it couldn't be given one. It doesn't depend on
+//! `lower`, so `lower`'s tests use it.
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use check::{boolean, word, Choices};
+
+pub const NAMES: [&[u8]; 3] = [b"x", b"y", b"z"];
+pub const BINARY: [&[u8]; 8] = [b"+", b"-", b"*", b"<", b"<=", b"==", b"!=", b"&"];
+pub const CALLED: [&[u8]; 4] = [b"div", b"rem", b"+", b"max"];
+
+/// An expression of M4's subset, `depth` levels deep at most.
+pub fn expr(c: &mut Choices, depth: u64, out: &mut Vec<u8>) {
+    if depth == 0 || word(c, 0, 2) == 0 {
+        match word(c, 0, 3) {
+            0 => {
+                let n = word(c, 0, 9);
+                out.push(b'0' + n as u8);
+            }
+            1 => out.extend_from_slice(NAMES[word(c, 0, 2) as usize]),
+            2 => out.extend_from_slice(if boolean(c) { b"true" } else { b"false" }),
+            _ => out.extend_from_slice(b"nothing"),
+        }
+        return;
+    }
+    match word(c, 0, 7) {
+        0 => {
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.push(b' ');
+            out.extend_from_slice(BINARY[word(c, 0, 7) as usize]);
+            out.push(b' ');
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        1 => {
+            out.extend_from_slice(CALLED[word(c, 0, 3) as usize]);
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b", ");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        2 => {
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" && ");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        3 => {
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" || ");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        4 => {
+            out.push(b'(');
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" < ");
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" <= ");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+        5 => {
+            // In a block: `x = e` as a call's argument would be a keyword argument, even in parentheses.
+            out.extend_from_slice(b"begin ");
+            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+            out.extend_from_slice(b" = ");
+            expr(c, depth - 1, out);
+            out.extend_from_slice(b" end");
+        }
+        6 => {
+            out.extend_from_slice(if boolean(c) { b"print(" } else { b"println(" });
+            expr(c, depth - 1, out);
+            // Now and then a keyword argument (#379): its value goes in Julia's order, then a MethodError.
+            if word(c, 0, 3) == 0 {
+                out.extend_from_slice(b", k = ");
+                expr(c, depth - 1, out);
+            }
+            out.push(b')');
+        }
+        _ => {
+            out.extend_from_slice(b"(-");
+            expr(c, depth - 1, out);
+            out.push(b')');
+        }
+    }
+}
+
+/// A program: some statements in a `begin` block, so that every name is a global.
+pub fn program(c: &mut Choices) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"begin\n");
+    let n = word(c, 1, 4);
+    let mut k = 0;
+    while k < n {
+        expr(c, 3, &mut out);
+        out.push(b'\n');
+        k += 1;
+    }
+    out.extend_from_slice(b"end\n");
+    out
+}
+
+/// A statement of M5's: an expression, or `if`, `while` and `for` (with `break` and `continue` in
+/// their bodies), `let`, `local` and destructuring, nested `depth` levels at most.
+pub fn statement(c: &mut Choices, depth: u64, in_loop: bool, out: &mut Vec<u8>) {
+    if depth == 0 {
+        expr(c, 2, out);
+        return;
+    }
+    match word(c, 0, 8) {
+        0 => {
+            out.extend_from_slice(b"if ");
+            expr(c, 2, out);
+            out.push(b'\n');
+            statement(c, depth - 1, in_loop, out);
+            if boolean(c) {
+                out.extend_from_slice(b"\nelseif ");
+                expr(c, 2, out);
+                out.push(b'\n');
+                statement(c, depth - 1, in_loop, out);
+            }
+            if boolean(c) {
+                out.extend_from_slice(b"\nelse\n");
+                statement(c, depth - 1, in_loop, out);
+            }
+            out.extend_from_slice(b"\nend");
+        }
+        1 => {
+            out.extend_from_slice(b"while ");
+            expr(c, 2, out);
+            out.push(b'\n');
+            statement(c, depth - 1, true, out);
+            out.extend_from_slice(b"\nend");
+        }
+        2 => {
+            out.extend_from_slice(b"let ");
+            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+            out.extend_from_slice(b" = ");
+            expr(c, 2, out);
+            out.push(b'\n');
+            statement(c, depth - 1, in_loop, out);
+            out.extend_from_slice(b"\nend");
+        }
+        3 => {
+            out.extend_from_slice(b"begin\nlocal ");
+            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+            out.push(b'\n');
+            statement(c, depth - 1, in_loop, out);
+            out.push(b'\n');
+            statement(c, depth - 1, in_loop, out);
+            out.extend_from_slice(b"\nend");
+        }
+        4 => {
+            if in_loop {
+                out.extend_from_slice(if boolean(c) { b"break" } else { b"continue" });
+            } else {
+                expr(c, 2, out);
+            }
+        }
+        5 => {
+            // `for` (#480): one spec, now and then a second, a later spec's `break` ending both.
+            out.extend_from_slice(b"for ");
+            iter_spec(c, out);
+            if word(c, 0, 3) == 0 {
+                out.extend_from_slice(b", ");
+                iter_spec(c, out);
+            }
+            out.push(b'\n');
+            statement(c, depth - 1, true, out);
+            out.extend_from_slice(b"\nend");
+        }
+        6 => {
+            // Destructuring (#480): from a tuple literal (lowering's fast path, when the counts match)
+            // or from any value, its pattern nested now and then.
+            pattern(c, out);
+            out.extend_from_slice(b" = ");
+            if boolean(c) {
+                tuple_value(c, TUPLE_DEPTH, out);
+            } else {
+                expr(c, 2, out);
+            }
+        }
+        _ => expr(c, 3, out),
+    }
+}
+
+/// A `for` spec (#480): a name over a range, a tuple or any value, or a pattern over a tuple of tuples
+/// or any value.
+pub fn iter_spec(c: &mut Choices, out: &mut Vec<u8>) {
+    if word(c, 0, 3) == 0 {
+        out.push(b'(');
+        pattern(c, out);
+        out.extend_from_slice(b") in ");
+        if boolean(c) {
+            out.push(b'(');
+            tuple_value(c, TUPLE_DEPTH, out);
+            out.extend_from_slice(b", ");
+            tuple_value(c, TUPLE_DEPTH, out);
+            out.push(b')');
+        } else {
+            expr(c, 1, out);
+        }
+        return;
+    }
+    out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+    out.extend_from_slice(b" in ");
+    match word(c, 0, 2) {
+        0 => {
+            out.extend_from_slice(b"1:");
+            out.push(b'0' + word(c, 0, 3) as u8);
+        }
+        1 => tuple_value(c, TUPLE_DEPTH, out),
+        _ => expr(c, 1, out),
+    }
+}
+
+/// A pattern of names: two, or a name and a pair.
+pub fn pattern(c: &mut Choices, out: &mut Vec<u8>) {
+    out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+    out.extend_from_slice(b", ");
+    if word(c, 0, 3) == 0 {
+        out.push(b'(');
+        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+        out.extend_from_slice(b", ");
+        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+        out.push(b')');
+    } else {
+        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
+    }
+}
+
+/// How deep `tuple_value` nests at most.
+pub const TUPLE_DEPTH: u64 = 4;
+
+/// A tuple literal of two or three values, now and then nested, `depth` levels at most. It draws
+/// whether to nest even at depth 0, so that the choices it takes are the same up to the bound.
+pub fn tuple_value(c: &mut Choices, depth: u64, out: &mut Vec<u8>) {
+    out.push(b'(');
+    expr(c, 1, out);
+    out.extend_from_slice(b", ");
+    if boolean(c) && depth > 0 {
+        tuple_value(c, depth - 1, out);
+    } else {
+        expr(c, 1, out);
+    }
+    if word(c, 0, 3) == 0 {
+        out.extend_from_slice(b", ");
+        expr(c, 1, out);
+    }
+    out.push(b')');
+}

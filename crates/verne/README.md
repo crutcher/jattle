@@ -12,6 +12,7 @@ flat; `tools/python/group_check.py` checks only that no other group depends on i
 | [syntax_matchers](syntax/matchers) | `expect` for `syntax`: `lex` gives tokens with their text, matched by `tok`/`kind_is`/`text_is` and `tokens_are!`; `green_of` gives the parser's tree as Julia's green text, matched by `tree_is`, whose failure shows the smallest subtree that differs; kind and head names in Verne and Julia. The lexer's and parser's unit tests live there. |
 | [ast](ast) | The green tree to Julia's `Expr`. Its lemmas, `lemmas/`: Spines (`Spine`): `spine` takes an `Expr` apart into its head and arguments, `apply` puts it back, and each argument is smaller, so a pass recurses over arguments as a list (#348). Exported as `Rattle.ast.specs.Lemmas.*`. |
 | [lower](lower) | `Expr` to lowered code, in JuliaLowering's order: desugaring, scopes, linearizing. |
+| [lower_testing](lower/testing) | `lower`'s testing subcrate: generators of Julia programs (`expr`, `statement`, `program`) for its property tests, total by their depth. |
 | [ir](ir) | Lowered code: Julia's untyped `CodeInfo`, and the linear form lowering builds. |
 | [base](base) | The values the interpreter holds, its exceptions and its outcomes. |
 | [base_testing](base/testing) | `base`'s testing subcrate: matchers on an `Outcome` (`throws(kind)`, `throws_that`, `thrown`, `returns`), for every check form, `prove_that!` included. |

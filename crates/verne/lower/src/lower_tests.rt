@@ -4,7 +4,8 @@
 //! and every byte printed, and the lowered code is well formed.
 
 use base::values::{Exception, Outcome, Value, VarScope};
-use check::{boolean, check_kept_pure, word, Choices, Config, Property};
+use check::{check_kept_pure, Choices, Config, Property};
+use lower_testing::{program, statement};
 use eval::eval_ir::{eval_ir, run_ir, Run};
 use eval::process::{start, BindingKind, Event, Global, Process, Stream};
 use expect::{eq, note, quoted, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
@@ -264,92 +265,6 @@ fn lowers_for() -> u8
 
 // ---- The property: lowering then `eval_ir` agrees with the tree evaluator
 
-const NAMES: [&[u8]; 3] = [b"x", b"y", b"z"];
-const BINARY: [&[u8]; 8] = [b"+", b"-", b"*", b"<", b"<=", b"==", b"!=", b"&"];
-const CALLED: [&[u8]; 4] = [b"div", b"rem", b"+", b"max"];
-
-/// An expression of M4's subset, `depth` levels deep at most.
-#[partial]
-fn expr(c: &mut Choices, depth: u64, out: &mut Vec<u8>) {
-    if depth == 0 || word(c, 0, 2) == 0 {
-        match word(c, 0, 3) {
-            0 => {
-                let n = word(c, 0, 9);
-                out.push(b'0' + n as u8);
-            }
-            1 => out.extend_from_slice(NAMES[word(c, 0, 2) as usize]),
-            2 => out.extend_from_slice(if boolean(c) { b"true" } else { b"false" }),
-            _ => out.extend_from_slice(b"nothing"),
-        }
-        return;
-    }
-    match word(c, 0, 7) {
-        0 => {
-            out.push(b'(');
-            expr(c, depth - 1, out);
-            out.push(b' ');
-            out.extend_from_slice(BINARY[word(c, 0, 7) as usize]);
-            out.push(b' ');
-            expr(c, depth - 1, out);
-            out.push(b')');
-        }
-        1 => {
-            out.extend_from_slice(CALLED[word(c, 0, 3) as usize]);
-            out.push(b'(');
-            expr(c, depth - 1, out);
-            out.extend_from_slice(b", ");
-            expr(c, depth - 1, out);
-            out.push(b')');
-        }
-        2 => {
-            out.push(b'(');
-            expr(c, depth - 1, out);
-            out.extend_from_slice(b" && ");
-            expr(c, depth - 1, out);
-            out.push(b')');
-        }
-        3 => {
-            out.push(b'(');
-            expr(c, depth - 1, out);
-            out.extend_from_slice(b" || ");
-            expr(c, depth - 1, out);
-            out.push(b')');
-        }
-        4 => {
-            out.push(b'(');
-            expr(c, depth - 1, out);
-            out.extend_from_slice(b" < ");
-            expr(c, depth - 1, out);
-            out.extend_from_slice(b" <= ");
-            expr(c, depth - 1, out);
-            out.push(b')');
-        }
-        5 => {
-            // In a block: `x = e` as a call's argument would be a keyword argument, even in parentheses.
-            out.extend_from_slice(b"begin ");
-            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
-            out.extend_from_slice(b" = ");
-            expr(c, depth - 1, out);
-            out.extend_from_slice(b" end");
-        }
-        6 => {
-            out.extend_from_slice(if boolean(c) { b"print(" } else { b"println(" });
-            expr(c, depth - 1, out);
-            // Now and then a keyword argument (#379): its value goes in Julia's order, then a MethodError.
-            if word(c, 0, 3) == 0 {
-                out.extend_from_slice(b", k = ");
-                expr(c, depth - 1, out);
-            }
-            out.push(b')');
-        }
-        _ => {
-            out.extend_from_slice(b"(-");
-            expr(c, depth - 1, out);
-            out.push(b')');
-        }
-    }
-}
-
 #[test]
 #[partial]
 fn lowers_keyword_calls() -> u8
@@ -443,27 +358,10 @@ fn a_run_names_the_statement_that_stopped_it() -> u8
     }).finish()
 }
 
-/// A program: some statements in a `begin` block, so that every name is a global.
-#[partial]
-fn program(c: &mut Choices) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(b"begin\n");
-    let n = word(c, 1, 4);
-    let mut k = 0;
-    while k < n {
-        expr(c, 3, &mut out);
-        out.push(b'\n');
-        k += 1;
-    }
-    out.extend_from_slice(b"end\n");
-    out
-}
-
 /// `eval_ir ∘ lower` gives the tree evaluator's outcome and output, on well-formed code.
 struct LowersAsEvaluated;
 
 impl Property for LowersAsEvaluated {
-    #[partial]
     fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
         let src = program(c);
         let shown = quoted(&src);
@@ -480,160 +378,10 @@ impl Property for LowersAsEvaluated {
     }
 }
 
-/// A statement of M5's: an expression, or `if`, `while` and `for` (with `break` and `continue` in
-/// their bodies), `let`, `local` and destructuring, nested `depth` levels at most.
-#[partial]
-fn statement(c: &mut Choices, depth: u64, in_loop: bool, out: &mut Vec<u8>) {
-    if depth == 0 {
-        expr(c, 2, out);
-        return;
-    }
-    match word(c, 0, 8) {
-        0 => {
-            out.extend_from_slice(b"if ");
-            expr(c, 2, out);
-            out.push(b'\n');
-            statement(c, depth - 1, in_loop, out);
-            if boolean(c) {
-                out.extend_from_slice(b"\nelseif ");
-                expr(c, 2, out);
-                out.push(b'\n');
-                statement(c, depth - 1, in_loop, out);
-            }
-            if boolean(c) {
-                out.extend_from_slice(b"\nelse\n");
-                statement(c, depth - 1, in_loop, out);
-            }
-            out.extend_from_slice(b"\nend");
-        }
-        1 => {
-            out.extend_from_slice(b"while ");
-            expr(c, 2, out);
-            out.push(b'\n');
-            statement(c, depth - 1, true, out);
-            out.extend_from_slice(b"\nend");
-        }
-        2 => {
-            out.extend_from_slice(b"let ");
-            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
-            out.extend_from_slice(b" = ");
-            expr(c, 2, out);
-            out.push(b'\n');
-            statement(c, depth - 1, in_loop, out);
-            out.extend_from_slice(b"\nend");
-        }
-        3 => {
-            out.extend_from_slice(b"begin\nlocal ");
-            out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
-            out.push(b'\n');
-            statement(c, depth - 1, in_loop, out);
-            out.push(b'\n');
-            statement(c, depth - 1, in_loop, out);
-            out.extend_from_slice(b"\nend");
-        }
-        4 => {
-            if in_loop {
-                out.extend_from_slice(if boolean(c) { b"break" } else { b"continue" });
-            } else {
-                expr(c, 2, out);
-            }
-        }
-        5 => {
-            // `for` (#480): one spec, now and then a second, a later spec's `break` ending both.
-            out.extend_from_slice(b"for ");
-            iter_spec(c, out);
-            if word(c, 0, 3) == 0 {
-                out.extend_from_slice(b", ");
-                iter_spec(c, out);
-            }
-            out.push(b'\n');
-            statement(c, depth - 1, true, out);
-            out.extend_from_slice(b"\nend");
-        }
-        6 => {
-            // Destructuring (#480): from a tuple literal (lowering's fast path, when the counts match)
-            // or from any value, its pattern nested now and then.
-            pattern(c, out);
-            out.extend_from_slice(b" = ");
-            if boolean(c) {
-                tuple_value(c, out);
-            } else {
-                expr(c, 2, out);
-            }
-        }
-        _ => expr(c, 3, out),
-    }
-}
-
-/// A `for` spec (#480): a name over a range, a tuple or any value, or a pattern over a tuple of tuples
-/// or any value.
-#[partial]
-fn iter_spec(c: &mut Choices, out: &mut Vec<u8>) {
-    if word(c, 0, 3) == 0 {
-        out.push(b'(');
-        pattern(c, out);
-        out.extend_from_slice(b") in ");
-        if boolean(c) {
-            out.push(b'(');
-            tuple_value(c, out);
-            out.extend_from_slice(b", ");
-            tuple_value(c, out);
-            out.push(b')');
-        } else {
-            expr(c, 1, out);
-        }
-        return;
-    }
-    out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
-    out.extend_from_slice(b" in ");
-    match word(c, 0, 2) {
-        0 => {
-            out.extend_from_slice(b"1:");
-            out.push(b'0' + word(c, 0, 3) as u8);
-        }
-        1 => tuple_value(c, out),
-        _ => expr(c, 1, out),
-    }
-}
-
-/// A pattern of names: two, or a name and a pair.
-fn pattern(c: &mut Choices, out: &mut Vec<u8>) {
-    out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
-    out.extend_from_slice(b", ");
-    if word(c, 0, 3) == 0 {
-        out.push(b'(');
-        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
-        out.extend_from_slice(b", ");
-        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
-        out.push(b')');
-    } else {
-        out.extend_from_slice(NAMES[word(c, 0, 2) as usize]);
-    }
-}
-
-/// A tuple literal of two or three values, now and then nested.
-#[partial]
-fn tuple_value(c: &mut Choices, out: &mut Vec<u8>) {
-    out.push(b'(');
-    expr(c, 1, out);
-    out.extend_from_slice(b", ");
-    if boolean(c) {
-        tuple_value(c, out);
-    } else {
-        expr(c, 1, out);
-    }
-    if word(c, 0, 3) == 0 {
-        out.extend_from_slice(b", ");
-        expr(c, 1, out);
-    }
-    out.push(b')');
-}
-
 /// Lowering M5's forms gives well-formed code, which `eval_ir` runs to an end (with fuel).
 struct LowersWellFormed;
 
 impl Property for LowersWellFormed {
-    #[partial]
     fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
         let mut src: Vec<u8> = Vec::new();
         src.extend_from_slice(b"begin\n");
@@ -669,7 +417,9 @@ fn lowering_m5_gives_well_formed_code() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
         check::check_pure(b"lowers_well_formed", &LowersWellFormed, Config { cases: 2000, seed: 2 }, log);
         Ok(())
     }).finish()
@@ -681,7 +431,9 @@ fn lowering_agrees_with_the_tree_evaluator() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
         check_kept_pure(b"lowers_as_evaluated", &LowersAsEvaluated, &[], log);
         check::check_pure(b"lowers_as_evaluated", &LowersAsEvaluated, Config { cases: 2000, seed: 1 }, log);
         Ok(())
@@ -689,17 +441,15 @@ fn lowering_agrees_with_the_tree_evaluator() -> u8
 }
 
 /// Whether two processes have the same globals, by name and binding, in order.
-#[partial]
 fn same_globals(a: &Process, b: &Process) -> bool {
     if a.globals.len() != b.globals.len() {
         return false;
     }
-    let mut i = 0;
-    while i < a.globals.len() {
-        if (a.globals[i].name != b.globals[i].name) | (a.globals[i].kind != b.globals[i].kind) {
+    for i in 0..a.globals.len() {
+        let (Some(x), Some(y)) = (a.globals.get(i), b.globals.get(i)) else { return false };
+        if (x.name != y.name) | (x.kind != y.kind) {
             return false;
         }
-        i += 1;
     }
     true
 }
@@ -710,7 +460,6 @@ fn same_globals(a: &Process, b: &Process) -> bool {
 /// `reval` of a program's resolved tree gives what `eval_ir` gives on its lowered code: the outcome
 /// (`Unsupported` too: `reval` runs every form, #436), the globals and every event. A run out of fuel on
 /// either side proves nothing either way.
-#[partial]
 fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
     if src.len() >= 0x1000000000000000 {
         return true;
@@ -747,7 +496,6 @@ fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
 struct RevalAgrees;
 
 impl Property for RevalAgrees {
-    #[partial]
     fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
         let mut src: Vec<u8> = Vec::new();
         src.extend_from_slice(b"begin\n");
@@ -767,7 +515,9 @@ fn reval_runs_keyword_calls() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
         let programs: [&[u8]; 8] = [
             b"begin\nprint(1; x = 2)\nend\n",
             b"begin\nprint((x = 1))\nend\n",
@@ -952,7 +702,9 @@ fn reval_runs_destructuring() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
         let programs: [&[u8]; 13] = [
             b"begin a = 1; b = 2; (a, b) = (b, a); println(a, b); a end",
             b"begin a, b = (print(1); 2), (print(3); 4); a + b end",
@@ -985,7 +737,9 @@ fn reval_runs_for_loops() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
         let programs: [&[u8]; 11] = [
             b"begin\nfor i in 1:3\n print(i)\nend\nend\n",
             b"begin\nfor i in 3:1\n print(i)\nend\nend\n",
@@ -1014,7 +768,9 @@ fn reval_agrees_with_lowered_code() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
         check::check_pure(b"reval_agrees", &RevalAgrees, Config { cases: 3000, seed: 3 }, log);
         Ok(())
     }).finish()
@@ -1105,17 +861,37 @@ fn resolves_definitions() -> u8
     }).finish()
 }
 
-/// Whether a resolved tree has a `Bad` (`bad`), or a `Method`.
-#[partial]
+/// How many nodes `has_form` looks at, at most: far more than any test's tree has.
+const WALK_STEPS: usize = 1 << 20;
+
+/// Whether a resolved tree has a `Bad` (`bad`), or a `Method`. It walks a stack of the subtrees left,
+/// so that it needs no measure (a test function can't be given one); past `WALK_STEPS`, it says no.
 fn has_form(r: &crate::scopes::Res, bad: bool) -> bool {
     use crate::scopes::Res;
-    match r {
-        Res::Bad => bad,
-        Res::Method(_, _, _, _, _) => !bad,
-        Res::App(p) | Res::Init(_, p) | Res::Loop(_, p) | Res::Seq(p) | Res::Destructure(p) => has_form(&p.0, bad) | has_form(&p.1, bad),
-        Res::SetSlot(_, v) | Res::SetGlobal(_, v) | Res::Block(_, v) => has_form(v, bad),
-        _ => false,
+    let mut todo: Vec<&Res> = Vec::new();
+    todo.push(r);
+    for _ in 0..WALK_STEPS {
+        let Some(t) = todo.pop() else { return false };
+        match t {
+            Res::Bad => {
+                if bad {
+                    return true;
+                }
+            }
+            Res::Method(_, _, _, _, _) => {
+                if !bad {
+                    return true;
+                }
+            }
+            Res::App(p) | Res::Init(_, p) | Res::Loop(_, p) | Res::Seq(p) | Res::Destructure(p) => {
+                todo.push(&p.1);
+                todo.push(&p.0);
+            }
+            Res::SetSlot(_, v) | Res::SetGlobal(_, v) | Res::Block(_, v) => todo.push(v),
+            _ => {}
+        }
     }
+    false
 }
 
 /// A program run through lowering: how it ended and what it printed (none if it doesn't parse or
