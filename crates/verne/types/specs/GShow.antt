@@ -10,17 +10,19 @@
 -- by its `show_node`, given the open printer and which handles are `Any`. A name with a `#` (a gensym's)
 -- prints as `var"…"`, as `show_sym` does for any name that isn't an identifier.
 -- Layer 4: a gensym binder used once, as a parameter of the run's body, prints as `<:U` or `>:L` in
--- place (`show_typeparams` and `show_can_elide`). Not yet: a `UnionAll` printed as its wrapper or an
--- alias (`Vector`, `Dict`), and a trailing variable dropped for being the wrapper's own.
-from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌
+-- place (`show_typeparams` and `show_can_elide`). Layer 5: a last parameter that is a run binder with the
+-- wrapper's own bounds is dropped (`AbstractArray{Int64}`, and the wrapper itself as its name). Not yet:
+-- an alias (`AbstractVector`), and wrappers whose bounds name other parameters (`print_without_params`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌, ◌+◌
 from RattleGenerated.Prelude use min
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length, take
+from native.List use get_elem?, get_or, length, take
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.types.types use Node, Decl, Tuple, Vararg, gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym
+from Rattle.types.types use Node, Decl, Tuple, Vararg, Nominal, builtins-TYPENAME_PARAM_STARTS, builtins-TYPENAME_PARAM_COUNTS,
+    builtins-TYPENAME_PARAM_LBS, builtins-TYPENAME_PARAM_UBS, gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym
 from Rattle.types.specs use typename_name
 from Rattle.types.specs.Show use show_type, join_from, is_any, show_node
 from Rattle.types.specs.Flags use is_bottom_node
@@ -167,27 +169,76 @@ abbrev pub later_avoid : List gstore-GNode → List (List ℕ × ℕ × ℕ) →
 later_avoid g [] e q = true
 later_avoid g (v ∷ vs) e q = bounds_avoid g v e q && later_avoid g vs e (suc q)
 
--- Whether parameter `i`, the run binder at position `q`, is elided with `e` binders kept.
+-- Whether the run binder at position `q`, parameter `i`, may leave the `where` clause with `e` binders
+-- kept (`show_can_elide`): it is the innermost one kept, no later binder's bound names it, and no other
+-- parameter does.
+abbrev pub can_elide : List gstore-GNode → List (List ℕ × ℕ × ℕ) → List gstore-GArg → ℕ → ℕ → ℕ → Bool
+can_elide g ws xs i e q = not (eqb e 0) && (eqb q (e - 1) && (later_avoid g ws e 0 && others_avoid g (length ws - e) xs i 0))
+
+-- Whether parameter `i`, the run binder at position `q`, prints in place with `e` binders kept: a gensym
+-- with a default bound.
 abbrev pub short_ok : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List gstore-GArg → ℕ → ℕ → ℕ → Bool
 short_ok st g ws xs i e q = elim (get_elem? ws q) [
-  | some v ↦ (g_bottom st g v.1 || g_any st g v.2) && (is_gensym v.0 && (not (eqb e 0) && (eqb q (e - 1)
-      && (later_avoid g ws e 0 && others_avoid g (length ws - e) xs i 0))))
+  | some v ↦ (g_bottom st g v.1 || g_any st g v.2) && (is_gensym v.0 && can_elide g ws xs i e q)
   | none ↦ false
 ]
 
-abbrev pub elidable : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List gstore-GArg → ℕ → ℕ → Bool
-elidable st g ws xs i e = elim (get_elem? xs i) [
-  | some x ↦ elim (arg_pos g (length ws) x) [ | some q ↦ short_ok st g ws xs i e q | none ↦ false ]
+-- Whether node `n` at handle `h` is declaration `d`'s type, or how a bound is coded (0 for `Union{}`, 1
+-- for `Any`, 2 + `d` for declaration `d`, as `TYPENAME_PARAM_LBS` and `_UBS` code it).
+abbrev pub nominal_is : ℕ → Node → Bool
+nominal_is d (Nominal e) = eqb d e
+nominal_is d n = false
+
+abbrev pub g_decl : List Node → List gstore-GNode → ℕ → ℕ → Bool
+g_decl st g h d = elim (get_elem? g h) [
+  | some n ↦ closed_is (λ a. elim (get_elem? st a) [ | some m ↦ nominal_is d m | none ↦ false ]) n
   | none ↦ false
 ]
 
--- The binders kept, from the parameters before index `i` back.
-abbrev pub elide_from : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List gstore-GArg → ℕ → ℕ → ℕ
-elide_from st g ws xs zero e = e
-elide_from st g ws xs (suc i) e = elide_from st g ws xs i (cond (elidable st g ws xs i e) (e - 1) e)
+abbrev pub bound_is : List Node → List gstore-GNode → ℕ → ℕ → Bool
+bound_is st g h c = cond (eqb c 0) (g_bottom st g h) (cond (eqb c 1) (g_any st g h) (g_decl st g h (c - 2)))
 
-abbrev pub elide : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List gstore-GArg → ℕ
-elide st g ws xs = elide_from st g ws xs (length xs) (length ws)
+-- A datatype's own parameter `i`, as its wrapper binds it: its bounds, coded.
+abbrev pub dt_orig : gstore-GNode → ℕ → Option (ℕ × ℕ)
+dt_orig (App w xs) i = cond (ltb i (get_or builtins-TYPENAME_PARAM_COUNTS w 0))
+  (some (get_or builtins-TYPENAME_PARAM_LBS (get_or builtins-TYPENAME_PARAM_STARTS w 0 + i) 0,
+         get_or builtins-TYPENAME_PARAM_UBS (get_or builtins-TYPENAME_PARAM_STARTS w 0 + i) 0))
+  none
+dt_orig (GTypeOf a) i = cond (eqb i 0) (some (0, 1)) none
+dt_orig n i = none
+
+-- Whether binder `v` has the bounds of the wrapper's own parameter (`egal_var`).
+abbrev pub egal_var : List Node → List gstore-GNode → List ℕ × ℕ × ℕ → Option (ℕ × ℕ) → Bool
+egal_var st g v (some b) = bound_is st g v.1 b.0 && bound_is st g v.2 b.1
+egal_var st g v none = false
+
+-- Whether parameter `i`, the run binder at position `q`, is dropped with `n` parameters and `e` binders
+-- kept: it is the last one kept, and has the wrapper's own bounds (`o`).
+abbrev pub egal_ok : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List gstore-GArg → Option (ℕ × ℕ)
+    → ℕ → ℕ → ℕ → ℕ → Bool
+egal_ok st g ws xs o i n e q = eqb (suc i) n && ((elim (get_elem? ws q) [ | some v ↦ egal_var st g v o | none ↦ false ])
+  && can_elide g ws xs i e q)
+
+-- One parameter's step, from the last back (`show_typeparams`' loop): the parameters and binders kept.
+abbrev pub elide_at : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → gstore-GNode → List gstore-GArg → ℕ
+    → ℕ × ℕ → ℕ × ℕ
+elide_at st g ws m xs i ne = elim (get_elem? xs i) [
+  | some x ↦ elim (arg_pos g (length ws) x) [
+      | some q ↦ cond (egal_ok st g ws xs (dt_orig m i) i ne.0 ne.1 q) (ne.0 - 1, ne.1 - 1)
+          (cond (short_ok st g ws xs i ne.1 q) (ne.0, ne.1 - 1) ne)
+      | none ↦ ne
+    ]
+  | none ↦ ne
+]
+
+abbrev pub elide_from : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → gstore-GNode → List gstore-GArg → ℕ
+    → ℕ × ℕ → ℕ × ℕ
+elide_from st g ws m xs zero ne = ne
+elide_from st g ws m xs (suc i) ne = elide_from st g ws m xs i (elide_at st g ws m xs i ne)
+
+-- The parameters and binders a datatype body `m` with parameters `xs` keeps.
+abbrev pub elide : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → gstore-GNode → List gstore-GArg → ℕ × ℕ
+elide st g ws m xs = elide_from st g ws m xs (length xs) (length xs, length ws)
 
 -- An elided binder in place: `<:U`, else `>:L`, each bound under the binders before it; else its name.
 abbrev pub short_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
@@ -221,8 +272,9 @@ dt_parts n = none
 abbrev pub run_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
     → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → gstore-GNode → List ℕ
 run_shown r st g env ws b n = elim (dt_parts n) [
-  | some p ↦ p.0 ++ (cond (eqb (length p.1) 0) [] (bytes "{" ++ (short_from r st g env ws (elide st g ws p.1) p.1 0 ++ bytes "}"))
-      ++ wheres_shown r st g env (take (elide st g ws p.1) ws))
+  | some p ↦ p.0 ++ (cond (eqb (elide st g ws n p.1).0 0) []
+        (bytes "{" ++ (short_from r st g env ws (elide st g ws n p.1).1 (take (elide st g ws n p.1).0 p.1) 0 ++ bytes "}"))
+      ++ wheres_shown r st g env (take (elide st g ws n p.1).1 ws))
   | none ↦ r (env ++ ws) b ++ wheres_shown r st g env ws
 ]
 
