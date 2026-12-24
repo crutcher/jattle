@@ -1,0 +1,93 @@
+# Contributing to Verne
+
+How a change gets from an idea to `main`. The rules for the code itself are in
+[AGENTS.md](AGENTS.md) and [the spec](docs/SPEC.md); how it is written is [STYLE.md](STYLE.md).
+Agents and people follow the same process.
+
+## 1. Start from an issue
+
+GitHub issues are the plan: there are no plan files.
+
+- Start at the pinned entry issue, [#246](https://github.com/crutcher/verne/issues/246), for the epics
+  and the process, and at #39 for the current state.
+- Take the next item from `tools/python/schedule.py list`, and label it `status:in-progress`.
+- Work you find along the way becomes a new issue, filed under the epic it serves
+  (`tools/python/schedule.py add N`).
+- A question only the maintainer can answer goes on its issue with the `decision` label. Don't
+  guess the answer.
+
+## 2. Work on a branch, never on `main`
+
+**Never commit to `main`, not even locally.** Every edit is made on a local branch, created before
+the first edit.
+
+- For one step, use a plain branch. For more than one, use a stack of small layers on one line of
+  branches (`gh stack init NAME`, then `gh stack add NAME` for each next layer). Each layer builds,
+  proves and passes on its own.
+- Check that `gh stack init` and `add` succeeded, and that the branch name is new. A failed `init`
+  leaves you on `main`.
+- If a commit lands on `main` anyway: branch it (`git branch NAME`), switch to that branch, and point
+  `main` back at `origin/main` (`git branch -f main origin/main`).
+- Never use `git checkout -- FILE` to undo an experiment: it throws away uncommitted work. Restore
+  from a copy, or from `git show HEAD:FILE`.
+
+## 3. Write it
+
+- Read [AGENTS.md](AGENTS.md) first: before writing code, before writing a utility, and the loop.
+- Look for an existing library or lemma before writing one. [crates/README.md](crates/README.md)
+  lists every library, and `tools/python/lemmas.py` searches the lemmas. A utility that existed but
+  wasn't found is a defect: file it with the `findability` label.
+- A new crate meets [docs/CRATES.md](docs/CRATES.md): its README sections, its marks, and its
+  testing subcrate if it has one.
+- A decision that shapes the design gets an ADR in [adr/](adr/README.md). Read the ADRs that cover
+  what you change.
+- A mistake that costs you a build cycle goes in [docs/PITFALLS.md](docs/PITFALLS.md). A gap in
+  Rattle becomes a Rattle note ([ADR 0006](adr/0006-rattle-policy/README.md)); Rattle itself is
+  read-only for now.
+
+## 4. Check it
+
+Every claim is checked by the build, and every check is checked once by breaking it.
+
+| When | Run |
+|---|---|
+| After each edit | `bazel run //crates/GROUP/NAME:NAME.dev` (open goals; no verdict) |
+| For the verdict | `bazel build //crates/GROUP/NAME`, then `bazel test` on its tests |
+| Once per claim | plant a bug and see the build refuse it (`tools/python/plant.py`) |
+| Before each commit | `tools/shell/presubmit.sh --static` (about ten seconds) |
+| Between stack layers | `tools/shell/presubmit.sh --smoke BASE` |
+| Before pushing or merging | the full presubmit on the top commit (below) |
+
+There is no CI (#6), so the full presubmit is the gate. It needs the reference Julia on the
+`PATH` and fails without it:
+
+```sh
+PATH=$HOME/.julia/juliaup/julia-1.14.0-rc1+0.x64.linux.gnu/bin:$PATH \
+  tools/shell/presubmit_snapshot.sh REV
+```
+
+It checks `REV` in a sibling worktree, so your tree stays free to edit while it runs (a few
+minutes).
+
+Never get a pass by weakening a contract, strengthening a `requires`, or adding `proved = False`,
+`unproved` or `axioms` to a shipped target. If a goal stays open, say which one and why on the issue.
+
+## 5. Commit, submit, merge
+
+- **Commit messages** follow [STYLE.md](STYLE.md#commits-and-pull-requests): what changed, why, and
+  a `Checked:` paragraph saying how it was checked.
+- **Submit** a stack with `gh stack submit --auto --open` (`git fetch --prune` first if it reports
+  stale info). A single branch ships with `tools/shell/ship.sh`.
+- **Title each PR** with its commit's subject before merging. A layer of several commits otherwise
+  merges under its branch name.
+- **Merge** only after the full presubmit has passed on that exact commit, and after reading its
+  verdict:
+  - a stack: `gh stack merge TOP --squash --yes`;
+  - a single PR: `gh pr merge N --squash --subject "SUBJECT (#N)" --delete-branch`.
+- **Afterwards,** pull `main`, close the issues the change finished with a comment naming the PR, and
+  rebase any layers still above it.
+
+## What happens every time, and every so often
+
+[docs/META_CYCLE.md](docs/META_CYCLE.md) maps the recurring duties: rechecking open issues, the
+tightening review after a feature lands, parsimony scans, introspection, and tracker refreshes.
