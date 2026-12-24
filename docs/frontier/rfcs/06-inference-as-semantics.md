@@ -41,11 +41,14 @@
 >   `1bde1a2`). Three 1.14 regressions bear on this RFC, and none changes the verdict:
 >   - **#918:** broadcasting with a type infers the wrong element type. Stage 0 refuses the empty results, and
 >     answers the non-empty ones from their values. rc1 throws on some of those (`S.(Int, [1, 2])`).
->     **Chosen:** keep the answer, and declare it under ADR 0001 when M9 can reach it.
+>     **Chosen:** keep the answer, and fix Julia (Proposal 7).
 >   - **#930 and #944:** a type parameter, and so a printed type, can depend on what the compiler knew, or on
->     dispatch's inner types, with no call to inference in Base. **Chosen:** declare both too, at M9.
+>     dispatch's inner types, with no call to inference in Base. **Chosen:** fix both in Julia.
 >   - The reference stays rc1 (RFC 08, §1), so an answer `infer` gives must be rc1's, unless an ADR 0001 case
 >     declares another.
+> - **Chosen, 2026-12-24: fix Julia.** The catch-up chose to declare #918, #930 and #944 as differences, under
+>   ADR 0001. They are small, well-scoped bugs, so the plan is now to get them fixed in Julia. An ADR case is the
+>   fallback, for a bug that the reference still has when M9 first reaches it (Proposal 7).
 > - **Update, 2026-12-24.** Four corrections, marked *update* below. None changes the verdict:
 >   - #930 does reach `infer`: through a direct `promote_op`, and through an empty broadcast. The catch-up said
 >     that neither #930 nor #944 does. Stage 0 refuses both, and a later stage has to decide.
@@ -362,11 +365,11 @@ reaches uses that host's compiler and tables.
    writes the site.
    - The values' type is what rc1 prints, with two exceptions, where rc1 throws or prints a `Type{Int64}`
      parameter: a type among the arguments (#918), and a constructor over an array of types (`S1.(v)`, #930
-     below). **Chosen:** answer from the values all the same, and declare the difference under ADR 0001. #918
-     meets the ADR's tests: the cause is found in Julia's source, and the values' type is what rc1 with both
+     below). **Chosen:** answer from the values all the same, and fix Julia (Proposal 7). If the fallback is needed,
+     #918 meets the ADR's tests: the cause is found in Julia's source, and the values' type is what rc1 with both
      changes prints on every non-empty case tried. 1.13.5 agrees on all but `ifelse.` above.
-   - No program reaches this before M9's parametric types and vectors of types. The case lands with the change
-     that first reaches it, if the reference still has the bug, so Verne never differs in silence.
+   - No program reaches this before M9's parametric types and vectors of types. If the reference still has
+     the bug then, the ADR case lands with the change that first reaches it, so Verne never differs in silence.
    - The other option, kept: refuse a non-empty broadcast with a type among its arguments. It is safe, and it
      refuses `round.(Int, v)` and `parse.(Int, v)`, which every version answers alike.
 
@@ -413,8 +416,9 @@ reaches uses that host's compiler and tables.
    and Verne would print another type than rc1 without warning. Verne has no compiler, so it binds a type parameter
    from the value: `S1{DataType}` for #930, which is 1.13.5's answer, and rc1's own when it doesn't infer the call;
    `(DataType, DataType)` for #944's `g(Int)`, which is 1.13.5's.
-   - **Chosen:** declare both under ADR 0001 at M9, which brings `where`, parametric methods and parametric
-     structs, if the reference still has them. Each case lands with the change that first reaches it.
+   - **Chosen** (*update*): fix both in Julia (Proposal 7). M9 brings `where`, parametric methods and parametric
+     structs. If the reference still has one of them then, its ADR 0001 case lands with the change that first reaches
+     it.
    - #930 qualifies because the same call has two answers. Its affected inputs, which the ADR asks to set
      aside, are those where rc1's default and `--compile=min` runs differ.
    - *Update:* where a site does ask, #930 is in the answer (Evidence, Channels). Stage 0 refuses both cases. A later
@@ -428,13 +432,26 @@ reaches uses that host's compiler and tables.
    reference's printed element type. A `some T` that differs from Julia is a failure; `none` is allowed.
    A fixed list isn't enough: the held-out random cases found a rule the fixed corpus missed. The
    generator must also pass types as arguments and build structs, which this RFC's never did, and set aside
-   the ADR 0001 cases (*catch-up*).
+   any ADR 0001 cases (*catch-up*).
 5. **Stage 2, after Base loads:** run `Compiler/` interpreted as a second implementation, and keep the
    fragment, if there is one, as a fast path tested against it.
 6. **Record it in SPEC.md** as a named dependency of the semantics on an inference oracle, with the
    reference pinned to 1.14.0's `Compiler` **in the harness's compiled mode** (RFC 08's `-O1`, which
    prints the default mode's element types), folding or running each consultation as that mode does.
    The text is under Would become.
+7. **Fix Julia, and declare a difference only as a fallback** (*update*, 2026-12-24).
+   - **#918:** our two changes, which are tested.
+   - **#944:** our change, which is tested, once JuliaLang/julia#64829 has landed.
+   - **#930:** JuliaLang/julia#64829 itself. We have the example under Channels to offer, and no change of our own.
+   - **#1009:** stage 0 refuses the results it changes, so no ADR case was planned for it. JuliaLang/julia#63422 is
+     open and fixes it.
+
+   They go to Julia in one batch with the other bugs in #245. Nothing has been sent, and nothing goes without a
+   maintainer's yes.
+   - **The fallback:** if the reference still has #918, #930 or #944 when a change first reaches it, that change brings
+     the ADR 0001 case. Proposals 2 and 3 say why each one qualifies.
+   - **Copying the bugs** isn't the plan for any of the three. #930's answer depends on what Julia's compiler knew,
+     which Verne can't tell without stage 2.
 
 ## Alternatives
 
@@ -443,8 +460,8 @@ reaches uses that host's compiler and tables.
 - **Refuse until stage 2 (chosen, until after M9).** Stage 0 alone, with no fragment: every empty
   result with an inferred element type, and every `promote_op` site, stays unsupported until
   `Compiler/` runs. It costs 7.3% of the programs in rc1's array and iteration tests and none of the
-  manual's doctests, and it never prints anything Julia wouldn't, but for the differences declared under
-  ADR 0001 (#918, #930, #944).
+  manual's doctests, and it never prints anything Julia wouldn't, but for any difference that
+  Proposal 7's fallback declares.
 - **Stage 1 after M9 (kept open).** The corrected fragment, with the two rules the held-out cases found.
   Upkeep per version looks small: in the default mode, no answer among the 352 cases moved between 1.12.6 and
   the 2026-12-23 nightly, though programs that broadcast over types did move (#918). Its cost is the misses: 9
@@ -604,9 +621,8 @@ The follow-up answered four of the review's questions, and the verdict records e
   `Generator{UnitRange{Int64}, Core.TypeEgal{Int64}}`. So a method on `Generator{I, Type{T}}`, which
   matched it in 1.13.5, no longer does (`../reviews/06/typeegal.md`). It is the design, but NEWS.md
   doesn't mention it. The maintainer decides; nothing was filed.
-- **Declare #918, #930 and #944, or refuse?** (*catch-up*) The catch-up chose to declare them under ADR 0001 when
-  M9 reaches them, and Proposals 2 and 3 describe refusing. The question goes away if 1.14.0's release,
-  or the reference, has the fixes first. The maintainer decides, since each is an ADR case.
+- ~~Declare #918, #930 and #944, or refuse?~~ Settled on 2026-12-24 (*update*): neither, if it can be helped. The plan
+  is to fix them in Julia, with ADR 0001 as the fallback (Proposal 7).
 - **Do the shares hold for user programs?** T and M are rc1's own tests and manual. M8's conformance
   programs, once they use comprehensions, are the next corpus.
 
@@ -788,7 +804,9 @@ in Rattle, if chosen, waits until after M9, as Decide by says.
 - [x] The `TypeEgal` texts that #776's and #916's fix doesn't reach, swept (`../reviews/06/typeegal.md`).
 - [ ] **Left, for a phase with builds:** `infer.rt`'s doc should say that a broadcast calls it only for an empty
   result (Proposal 2). A comment, with one proof check of `eval`. **[inferred]** Minutes, when M8 writes the site.
-- [ ] **Left, for M9:** the ADR 0001 cases for #918, #930 and #944, if the reference still has them.
+- [ ] **Left, for the batch in #245:** #918's, #944's and #1009's fixes, and #930's example (Proposal 7).
+- [ ] **Left, for M9, only as the fallback:** the ADR 0001 cases for #918, #930 and #944, if the reference still has
+  them.
   **[inferred]** One document each, with a row in `tools/python/adr_cases.py`.
 
 **Depends on:** nothing. Item 4 uses today's `unsupported`, which is what RFC 06 chose (Proposal 1). It

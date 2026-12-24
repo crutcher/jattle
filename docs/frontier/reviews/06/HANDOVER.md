@@ -12,8 +12,9 @@ needed to check it, push it and go on.
   Julia by version, not by a home-folder path. Not pushed.
 - **What the catch-up changed:** only files under `docs/frontier/`. The code on this branch is still what the full
   presubmit passed at `0d1e1b5`: `infer` with stage 0, proved in `crates/verne/eval`.
-- **What it settled:** the verdict stands. #918, #930 and #944 bear on this RFC. It proposes declaring them under
-  ADR 0001 at M9.
+- **What it settled:** the verdict stands. #918, #930 and #944 bear on this RFC. The catch-up proposed
+  declaring them under ADR 0001 at M9. Since 2026-12-24 the plan is to fix them in Julia, with ADR 0001 as the fallback
+  (the RFC's Proposal 7).
 
 | Checked | How | Result |
 |---|---|---|
@@ -55,8 +56,8 @@ needed to check it, push it and go on.
 ## Not verified
 
 - ~~**`infer` on current `main`:** see step 4.~~ Proved on `8b1ec6a` (step 4).
-- **#944's cause** isn't traced. It should be before its ADR 0001 case is written.
-- **#918's fix** was tried by loading its two changes into rc1. No build has it.
+- ~~**#944's cause** isn't traced.~~ Traced, and it has a tested fix (2026-12-24).
+- ~~**#918's fix** was tried by loading its two changes into rc1. No build has it.~~ Tested on a build of rc1 (2026-12-24).
 - **The ADR 0001 cases themselves:** proposed, not written, and no maintainer has agreed.
 - **"No program reaches it before M9"** is from reading SPEC and the corpora.
 
@@ -66,7 +67,7 @@ needed to check it, push it and go on.
 |---|---|---|
 | `infer.rt`'s doc: a broadcast calls `infer` only for an empty result (Proposal 2) | one sentence, one build of `eval` | builds. Left out so that this branch's code stays what presubmit passed |
 | Stage 0's refusal at each M8 collection site, and the one-sided check against Verne | in the RFC | #27's comprehension item |
-| ADR 0001 cases for #918, #930 and #944 | three write-ups, each with the change that first reaches it | M9, and whether the reference still has the bugs |
+| ADR 0001 cases for #918, #930 and #944 | three write-ups, each with the change that first reaches it. Only the fallback, since 2026-12-24 | M9, and whether the reference still has the bugs |
 | The next held-out generator passes types as arguments and builds structs | in the RFC, Proposal 4 | stage 1, or the check against Verne |
 | RFC 07's note (hub log, 07 → 06), not read into the RFC yet: `World` can be the latest only until M10, not M12, since a `catch` runs in an older world; `infer` needs each global's kind, constant value and declared type; boxing shows in element types (#936) | an edit to the text | whoever takes RFC 06 next |
 
@@ -76,7 +77,7 @@ needed to check it, push it and go on.
   - stage 1 after M9, or refuse until stage 2;
   - `Vector{T}` for M4's types before #27's comprehension item;
   - whether to raise 1.14's `TypeEgal` design upstream;
-  - declare #918, #930 and #944 under ADR 0001, or refuse those programs. The RFC suggests declaring.
+  - ~~declare #918, #930 and #944 under ADR 0001, or refuse those programs~~: settled on 2026-12-24, fix them in Julia.
 - **The user:** nothing more for this branch, but the check-in before the final presubmits.
 
 ## Cleanup
