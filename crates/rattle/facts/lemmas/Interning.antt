@@ -2,15 +2,18 @@
 -- as a `PSt` over the store (`PlainState`). A hash-consed store of terms has this shape; written once
 -- here with its laws, each such store is an instance.
 -- `Prefix` is the relation every interning step keeps: an old handle names the same node afterwards.
-from Prim.Native.Nat use ℕ, suc
-from std.Bool use Bool, cond, true
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, cond, true, false
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
-from native.List use length, get_elem?
+from native.List use length, get_elem?, drop, drop_of_length-le, length-append
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at, at_bound, at_front
+from Rattle.core.specs.Lemmas.Lists use at_pushed
+from std.Logic use ◌⊎◌
 from std.Option use Option, some, none
 from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
 from Rattle.facts.specs.Lemmas.PlainState use PSt
 from Rattle.facts.specs.Lemmas.State use Keeps
-from Rattle.facts.specs.Lemmas.Cases use dec
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
 from RattleGenerated.Prelude use inl, inr, ◌-◌
 
 -- ---- Prefix: the old list, then more.
@@ -57,4 +60,79 @@ find_by-at eq (y ∷ ys) x i h found =
   elim (dec (eq y x)) [
     | inl hit ↦ (y, grind (found, hit), hit)
     | inr miss ↦ let r = find_by-at eq ys x (suc i) h (grind (found, miss)) in (r.0, grind (r.1, found, miss), r.2)
+  ]
+
+-- ---- A distinct store, and interning keeping it so
+
+-- No two nodes at different indices are equal by `eq`.
+abbrev pub Distinct : {A : Type 0} → (A → A → Bool) → List A → Type 0
+Distinct {A = A} eq s = (i j : ℕ) (a b : A) → get_elem? s i ≡ some a → get_elem? s j ≡ some b → eq a b ≡ true → i ≡ j
+
+-- `find_by`'s walk over a store from index `i`, a step at a time (a loop's invariant is
+-- `find_by eq s x 0 ≡ find_by eq (drop i s) x i`).
+pub find_by-step : {A : Type 0} (eq : A → A → Bool) (s : List A) (x y : A) (i : ℕ) → get_elem? s i ≡ some y
+    → find_by eq (drop i s) x i ≡ cond (eq y x) (some i) (find_by eq (drop (i + 1) s) x (i + 1))
+find_by-step eq s x y i at =
+    let next : drop (i + 1) s ≡ drop (suc i) s = ap (λ k. drop k s) (let e : i + 1 ≡ suc i = omega in e) in
+    let at_i : i + 1 ≡ suc i = omega in
+    rw (drop_at s i at, next, at_i) refl
+
+pub find_by-end : {A : Type 0} (eq : A → A → Bool) (s : List A) (x : A) (i : ℕ) → length s ≤ i → find_by eq (drop i s) x i ≡ none
+find_by-end eq s x i done = rw (drop_of_length-le s done) refl
+
+-- When `find_by` finds nothing, no node from `i` on is equal.
+pub find_by-none : {A : Type 0} (eq : A → A → Bool) (ms : List A) (x : A) (i : ℕ) → find_by eq ms x i ≡ none
+    → (k : ℕ) (m : A) → get_elem? ms k ≡ some m → eq m x ≡ false
+find_by-none eq [] x i e k m at = absurd (grind (at))
+find_by-none eq (m0 ∷ ms) x i e zero m at =
+    let h : m0 ≡ m = grind (at) in
+    grind (e, h)
+find_by-none eq (m0 ∷ ms) x i e (suc k) m at =
+    let rest : find_by eq ms x (suc i) ≡ none = grind (e) in
+    find_by-none eq ms x (suc i) rest k m (grind (at))
+
+-- A node of a store with one more: an old one, or the new last.
+pub at-snoc : {A : Type 0} (s : List A) (x y : A) (k : ℕ) → get_elem? (s ++ (x ∷ [])) k ≡ some y
+    → ((k < length s) × (get_elem? s k ≡ some y)) ⊎ ((k ≡ length s) × (y ≡ x))
+at-snoc s x y k at =
+    let cases : (k < length s) ⊎ (length s ≤ k) = omega in
+    elim cases [
+      inl lt ↦ inl (lt, sym (at_front s (x ∷ []) k lt) ∙ at)
+    | inr ge ↦
+        let within : k < length (s ++ (x ∷ [])) = at_bound (s ++ (x ∷ [])) k at in
+        let total : length (s ++ (x ∷ [])) ≡ suc (length s) = grind (length-append s (x ∷ [])) in
+        let is_last : k ≡ length s = omega (within, total, ge) in
+        let pushed : get_elem? (s ++ (x ∷ [])) k ≡ some x = at_pushed s x k is_last in
+        inr (is_last, grind (pushed, at))
+    ]
+
+-- A node the store doesn't hold, added, leaves it distinct, for an `eq` that is reflexive and means
+-- equality (as a structural comparison of interned nodes does).
+pub distinct-snoc : {A : Type 0} (eq : A → A → Bool) → ((a : A) → eq a a ≡ true) → ((a b : A) → eq a b ≡ true → a ≡ b)
+    → (s : List A) (x : A) → Distinct eq s → find_by eq s x 0 ≡ none → Distinct eq (s ++ (x ∷ []))
+distinct-snoc eq rf sound s x d missing i j a b at_i at_j same =
+    let none_same : (k : ℕ) (m : _) → get_elem? s k ≡ some m → eq m x ≡ false = find_by-none eq s x 0 missing in
+    elim (at-snoc s x a i at_i) [
+      inl old_i ↦
+        elim (at-snoc s x b j at_j) [
+          inl old_j ↦ d i j a b old_i.1 old_j.1 same
+        | inr new_j ↦ absurd (grind (none_same i a old_i.1, new_j.1, same))
+        ]
+    | inr new_i ↦
+        elim (at-snoc s x b j at_j) [
+          inl old_j ↦
+            let e : x ≡ b = grind (sound a b same, new_i.1) in
+            let self : eq b x ≡ true = grind (e, rf x) in
+            absurd (grind (none_same j b old_j.1, self))
+        | inr new_j ↦ new_i.0 ∙ sym new_j.0
+        ]
+    ]
+
+-- Interning keeps a store distinct.
+pub keeps-distinct : {A : Type 0} (eq : A → A → Bool) → ((a : A) → eq a a ≡ true) → ((a b : A) → eq a b ≡ true → a ≡ b)
+    → (x : A) → Keeps (λ s t. Distinct eq s → Distinct eq t) (intern_by eq x)
+keeps-distinct eq rf sound x s d =
+  elim (dec_opt (find_by eq s x 0)) [
+    | inl hit ↦ grind (d, hit.1)
+    | inr miss ↦ grind (distinct-snoc eq rf sound s x d miss, miss)
   ]

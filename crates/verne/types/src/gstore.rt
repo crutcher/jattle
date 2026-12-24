@@ -1,0 +1,162 @@
+//! The open store (#1226, RFC 05 §3, `specs/GStore.antt`): types with variables, in locally nameless
+//! form, interned in a second store layered on Stage A's. Interning is facts' `intern_by` by
+//! `same_gnode`, the same instance as Stage A's `intern`; the class plan is on #1226.
+
+use crate::instances::same_syms;
+use crate::same_list;
+
+ghost { use Rattle.types.specs.GStore as sg };
+ghost { use Rattle.facts.specs.Lemmas.Interning as fi };
+ghost { from native.List use length, drop };
+ghost { from Rattle.facts.specs.Lemmas.Lists use same_by };
+
+/// An argument of an applied type with a variable in it: a type by its open store handle, or a bits
+/// value (an `Int64` as its word, as `Param::IntValue` holds it).
+#[derive(Drop)]
+pub enum GArg {
+    GTy(u32),
+    GInt(u64),
+    GBool(bool),
+    GSym(Vec<u8>),
+}
+
+/// A node of the open store; its parts are open store handles unless said otherwise.
+#[derive(Drop)]
+pub enum GNode {
+    /// A Stage A handle: a type without variables or binders.
+    Closed(u32),
+    /// Type name `w` applied to its arguments, at least one of them open.
+    App(u32, Vec<GArg>),
+    /// A bound variable, by de Bruijn index (0 the innermost binder).
+    BVar(u32),
+    /// A `Core.TypeVar`, by its identity.
+    Free(u32),
+    /// `UnionAll`: the variable's name, its lower and upper bounds (under the outer binders only), and the
+    /// body.
+    All(Vec<u8>, u32, u32, u32),
+    /// `Union{…}`.
+    GUnion(Vec<u32>),
+    /// `Tuple{…}`.
+    GTuple(Vec<u32>),
+    /// `Tuple{…, Vararg{t}}`: the fixed elements, then the rest's element type.
+    GVararg(Vec<u32>, u32),
+    /// `Type{t}`.
+    GTypeOf(u32),
+}
+
+/// Whether two arguments are the same (`sg.same_garg`).
+pub fn same_garg(a: &GArg, b: &GArg) -> bool
+    ensures { result ≡ sg.same_garg a.now b.now }
+{
+    match a {
+        GArg::GTy(x) => match b {
+            GArg::GTy(y) => *x == *y,
+            _ => false,
+        },
+        GArg::GInt(x) => match b {
+            GArg::GInt(y) => *x == *y,
+            _ => false,
+        },
+        GArg::GBool(x) => match b {
+            GArg::GBool(y) => if *x { *y } else { !*y },
+            _ => false,
+        },
+        GArg::GSym(x) => match b {
+            GArg::GSym(y) => same_syms(x, y),
+            _ => false,
+        },
+    }
+}
+
+/// Whether two argument lists are the same, element by element (`sg.same_gargs`).
+pub fn same_gargs(a: &[GArg], b: &[GArg]) -> bool
+    ensures { result ≡ sg.same_gargs a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if !same_garg(&a[i], &b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether two nodes are the same (`sg.same_gnode`).
+pub fn same_gnode(a: &GNode, b: &GNode) -> bool
+    ensures { result ≡ sg.same_gnode a.now b.now }
+{
+    match a {
+        GNode::Closed(x) => match b {
+            GNode::Closed(y) => *x == *y,
+            _ => false,
+        },
+        GNode::App(w, xs) => match b {
+            GNode::App(v, ys) => (*w == *v) && same_gargs(xs, ys),
+            _ => false,
+        },
+        GNode::BVar(x) => match b {
+            GNode::BVar(y) => *x == *y,
+            _ => false,
+        },
+        GNode::Free(x) => match b {
+            GNode::Free(y) => *x == *y,
+            _ => false,
+        },
+        GNode::All(n, l, u, x) => match b {
+            GNode::All(m, l2, u2, y) => same_syms(n, m) && ((*l == *l2) && ((*u == *u2) && (*x == *y))),
+            _ => false,
+        },
+        GNode::GUnion(xs) => match b {
+            GNode::GUnion(ys) => same_list(xs, ys),
+            _ => false,
+        },
+        GNode::GTuple(xs) => match b {
+            GNode::GTuple(ys) => same_list(xs, ys),
+            _ => false,
+        },
+        GNode::GVararg(xs, r) => match b {
+            GNode::GVararg(ys, s) => same_list(xs, ys) && (*r == *s),
+            _ => false,
+        },
+        GNode::GTypeOf(x) => match b {
+            GNode::GTypeOf(y) => *x == *y,
+            _ => false,
+        },
+    }
+}
+
+/// A node's handle if the store holds it (`sg.find_g`).
+pub fn find_g(g: &[GNode], node: &GNode) -> Option<usize>
+    ensures { result ≡ sg.find_g g.now node.now }
+{
+    let mut i: usize = 0;
+    while i < g.len() {
+        if same_gnode(&g[i], node) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A node's handle: the one it has if the store holds it, or a new one (`sg.intern_g`, facts'
+/// `intern_by`). It keeps the store distinct (`fi.keeps-distinct`, Lemmas/GStore).
+pub fn intern_g(g: &mut Vec<GNode>, node: GNode) -> usize
+    ensures { (result, g.new) ≡ sg.intern_g node g.old }
+{
+    match find_g(g, &node) {
+        Some(h) => h,
+        None => {
+            let h = g.len();
+            g.push(node);
+            h
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
