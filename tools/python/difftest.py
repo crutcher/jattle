@@ -1280,6 +1280,55 @@ def gen_type_program(c):
     return int.from_bytes(bytes(out), "big")
 
 
+UNITRANGE, BINDER, ABSTRACTVECTOR, SEP = 66, 80, 96, 255
+
+
+def gen_subenv_program(c):
+    """A `subenv` case (#1230): one or two binders with bound codes (mostly none, else `<:Integer` or
+    `>:Integer`), a closed left side (mostly a tuple of concrete leaves, `UnitRange{Int64}` among them),
+    and an open body shaped like it: each element a binder, `AbstractVector{binder}`, the left side's
+    own leaf or another, sometimes with a `Vararg` binder tail or an element more or fewer. Each binder
+    appears in the body, so Julia determines it."""
+    n = 1 + c.draw(1)
+    out = bytearray([n])
+    for _ in range(n):
+        out.append([0, 0, 0, 1, 2][c.draw(4)])
+    left = [INT64, INT8, FLOAT64, BOOL, NOTHING, UNITRANGE, INTEGER, REAL, ANY]
+    binder = lambda: BINDER + c.draw(n - 1)
+    if c.draw(5) == 0:
+        # A bare body has one binder.
+        out = bytearray([1, out[1]])
+        binder = lambda: BINDER
+        x = left[c.draw(len(left) - 1)]
+        out += bytes([x, SEP])
+        out += bytes([binder()] if c.draw(1) else [binder(), ABSTRACTVECTOR])
+        return int.from_bytes(bytes(out), "big")
+    m = 1 + c.draw(2)
+    xs = [left[c.draw(5) if c.draw(3) else c.draw(len(left) - 1)] for _ in range(m)]
+    out += bytes(xs + [TUPLE_OF + m, SEP])
+    om = max(n, min(3, m + [0, 0, 0, 0, 1, -1][c.draw(5)]))
+    body = bytearray()
+    for i in range(om):
+        # The first `n` elements mention each binder once, so none is left undetermined.
+        k = c.draw(2) if i < n else c.draw(5)
+        b = BINDER + i if i < n else binder()
+        if k < 2:
+            body.append(b)
+        elif k == 2:
+            body += bytes([b, ABSTRACTVECTOR])
+        elif k == 3 and i < m:
+            body.append(xs[i])
+        else:
+            body.append(left[c.draw(len(left) - 1)])
+    if c.draw(4) == 0:
+        body.append(binder())
+        body.append(VARARG_OF + om)
+    else:
+        body.append(TUPLE_OF + om)
+    out += body
+    return int.from_bytes(bytes(out), "big")
+
+
 # Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
 MS_LEAVES = [INT64, INTEGER, REAL, ANY, SIGNED, FLOAT64, INT8, DATATYPE, UNION_T, TYPEOFBOTTOM, TYPEEQ, UNIONALL,
              BOOL, NOTHING, NUMBER, BOTTOM]
@@ -1503,7 +1552,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "subenvprog": gen_subenv_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1584,6 +1633,7 @@ CRATES = {
             "typeof": ["valueprog"],
             "flags": ["typeprog"],
             "layout": ["typeprog"],
+            "subenv": ["subenvprog"],
         },
     },
     "lower": {
@@ -1840,7 +1890,9 @@ def run_julia(crate, lines):
 
 def compare(crate, cases):
     """For each case, None if the driver and Julia agree, or else both answers. A driver's `refused` agrees
-    with any answer: verne refusing what it doesn't support is never a wrong answer (#5)."""
+    with any answer: verne refusing what it doesn't support is never a wrong answer (#5). Julia's `open`
+    agrees with any answer too: it marks a question Julia leaves undetermined, as a static parameter its
+    method matching doesn't fix (#1230), where any answer verne proves is right."""
     lines = [line(op, args) for op, args in cases]
     if not lines:
         return []
@@ -1852,7 +1904,7 @@ def compare(crate, cases):
             side = "the driver" if g == "unknown" else "Julia"
             sys.exit(f"error: {side} doesn't know the operation in `{text}`: the operation tables are out of step")
     REFUSED[0] += sum(1 for g in got if g == "refused")
-    return [None if g == w or g == "refused" else (g, w) for g, w in zip(got, want)]
+    return [None if g == w or g == "refused" or w == "open" else (g, w) for g, w in zip(got, want)]
 
 
 def slow(verdict):

@@ -1,7 +1,10 @@
 //! Builds types from small programs and prints them, for tools/python/difftest.py `types`. See README.md.
 
 use driver_unproved::{hex_text, lines, put_hex_bytes, read_all, words, write_all};
-use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPEOFBOTTOM, UNION, UNIONALL};
+use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPENAME_ABSTRACTARRAY, TYPEOFBOTTOM, UNION, UNIONALL, UNITRANGE_INT64};
+use types::gmatch::sub_env;
+use types::gsets::Verdict;
+use types::gstore::{intern_g, GArg, GNode};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
 use types::flags::{is_concrete, is_dispatch_tuple};
@@ -49,6 +52,8 @@ fn build(prog: &[u8], ds: &[types::Decl]) -> Result<(Vec<Node>, Vec<u32>), ()> {
         let (kind, n) = (b / 16, (b % 16) as usize);
         if b < 16 {
             stack.push(intern(&mut store, leaf(b)) as u32);
+        } else if b == 66 {
+            stack.push(intern(&mut store, Node::Nominal(UNITRANGE_INT64)) as u32);
         } else if b == 64 {
             let Some(t) = stack.pop() else {
                 continue
@@ -357,6 +362,114 @@ fn idem(prog: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// A binder's bounds by its code: 0 none, 1 `<:Integer`, 2 `>:Integer`.
+fn bounds(store: &mut Vec<Node>, code: u8) -> (u32, u32) {
+    let any = intern(store, Node::Any) as u32;
+    let bottom = intern(store, Node::Bottom) as u32;
+    let integer = intern(store, Node::Nominal(INTEGER)) as u32;
+    match code {
+        1 => (bottom, integer),
+        2 => (integer, any),
+        _ => (bottom, any),
+    }
+}
+
+/// An open body (#1230): leaves as in `build` (closed, in `store`), binder `k` outermost first
+/// (80 + k, its `BVar` counted from the innermost of `n`), a tuple of the top `m` (32 + m, m up to 4),
+/// a tuple of the top `m` and a `Vararg` of the one above them (48 + m, m up to 3), and
+/// `AbstractVector{top}` (96). Gives the body's handle in `g`.
+fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) -> Option<u32> {
+    let mut stack: Vec<u32> = Vec::new();
+    for &b in prog {
+        let (kind, m) = (b / 16, (b % 16) as usize);
+        let node = if b < 16 || b == 66 {
+            let h = if b == 66 { intern(store, Node::Nominal(UNITRANGE_INT64)) } else { intern(store, leaf(b)) };
+            GNode::Closed(h as u32)
+        } else if (b >= 80) && ((b - 80) as usize) < n {
+            GNode::BVar((n - 1 - (b - 80) as usize) as u32)
+        } else if b == 96 {
+            let t = stack.pop()?;
+            GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)])
+        } else if (kind == 2) & (m <= 4) {
+            if stack.len() < m {
+                continue;
+            }
+            GNode::GTuple(stack.split_off(stack.len() - m))
+        } else if (kind == 3) & (m <= 3) {
+            if stack.len() < m + 1 {
+                continue;
+            }
+            let mut xs = stack.split_off(stack.len() - m - 1);
+            let r = xs.pop()?;
+            GNode::GVararg(xs, r)
+        } else {
+            continue;
+        };
+        let h = intern_g(g, node);
+        stack.push(u32::try_from(h).ok()?);
+    }
+    stack.last().copied()
+}
+
+/// `subenv p` (#1230): `p` is `n` (1 or 2), the binders' bound codes (outermost first, see `bounds`), a
+/// closed program for `a` (`build`'s, its top), 255, and an open program for `b`'s body
+/// (`build_open`). Prints `yes` and the binders' values found by `sub_env`, outermost first, each in
+/// hex; `refused` where it gives up; `error` for a program it can't read.
+fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    let Some(&n0) = prog.first() else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let n = n0 as usize;
+    let Some(sep) = prog.iter().position(|&b| b == 255) else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    if n < 1 || n > 2 || sep < 1 + n {
+        out.extend_from_slice(b"error");
+        return
+    }
+    let (mut store, stack) = match build(&prog[1 + n..sep], &ds) {
+        Ok(r) => r,
+        Err(()) => {
+            out.extend_from_slice(b"error");
+            return
+        }
+    };
+    let Some(&a) = stack.last() else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let mut g: Vec<GNode> = Vec::new();
+    let Some(mut body) = build_open(&prog[sep + 1..], n, &mut store, &mut g) else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        let (l, u) = bounds(&mut store, prog[1 + k]);
+        let lc = intern_g(&mut g, GNode::Closed(l)) as u32;
+        let uc = intern_g(&mut g, GNode::Closed(u)) as u32;
+        let name = vec![b'T', b'1' + k as u8];
+        body = intern_g(&mut g, GNode::All(name, lc, uc, body)) as u32;
+    }
+    match sub_env(&mut store, &ds, &g, a, body) {
+        Verdict::Yes(env) => {
+            out.extend_from_slice(b"yes");
+            for &t in &env {
+                out.push(b' ');
+                let mut shown: Vec<u8> = Vec::new();
+                show_type(&store, &ds, t, &mut shown);
+                put_hex_bytes(out, &shown);
+            }
+        }
+        Verdict::No => out.extend_from_slice(b"no"),
+        Verdict::GaveUp => out.extend_from_slice(b"refused"),
+    }
+}
+
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -383,6 +496,8 @@ fn respond(src: &[u8]) -> Vec<u8> {
             typeof_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"dispatch" {
             dispatch_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
+        } else if op == b"subenv" {
+            subenv_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"idem" {
             idem(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else {

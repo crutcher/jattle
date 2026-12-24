@@ -12,9 +12,10 @@ bazel build //crates/verne/types/driver:types_driver_unproved
 printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_unproved
 ```
 
-- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `flags p` or `layout p`, a program as its bytes in hex. Each byte is:
+- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `flags p`, `layout p` or `subenv p`, a program as its bytes in hex. Each byte is:
   - a leaf, 0 to 15: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
     `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`, `Core.TypeofBottom`;
+  - 66: `UnitRange{Int64}`;
   - 64: `Type{t}` of the top `t` (#562). As in Julia, `Type{Type{Union{}}}` is built as
     `Type{Core.TypeofBottom}`, the equal type its cache gives back;
   - `16 + n` (n from 1 to 4): the union of the top `n`;
@@ -22,6 +23,15 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   - `48 + n` (n up to 3): the tuple of the top `n` and a `Vararg` of the one above them.
 
   An operation without enough operands is skipped.
+- **`subenv p`** (#1230): `p` is `n` (1 or 2), each binder's bounds outermost first (0 none, 1
+  `<:Integer`, 2 `>:Integer`), a program for `a` as above (its top type), the byte 255, and a program for
+  the body of `b`: leaves, `80 + k` for binder `k` (outermost is 0), tuples (`32 + m`), `Vararg`
+  tuples (`48 + m`) and `AbstractVector{top}` (96). It prints `yes` and the binders' values that
+  `gmatch::sub_env` finds, outermost first, each in hex; `refused` where it gives up; `error` for a
+  program it can't read. Julia's side gives the static parameters of a method with signature `b`
+  called at `a` (`jl_type_intersection_with_env`), `no` where `a <: b` is false, and `open` where Julia
+  leaves a parameter undefined (`f(::Tuple{T,T}) where T>:Integer` at `(1, true)`), which any answer
+  agrees with: `sub_env`'s values are checked by `try_env`, so any it gives shows `a <: b`.
 - **Output:** for `layout`, the top type's `SIZE ALIGN POINTERS OFFSET,…`, or `none`. For `flags`, the top type's `isconcretetype`, `isdispatchtuple` and `isbitstype` as three
   digits (`1` for true). For `dispatch` (#640), `p`'s first byte is `n` and the rest a program: its top type is a call's, and the `n` below it the signatures of a table, defined in order (entry `k` live from world `k + 1`, the call in world `n + 1`); `runs k`, `none` or `ambiguous` (`dispatch::dispatch`), `bad` where a signature or the call isn't a tuple. For `typeof` (#652), `p` builds a value instead: bytes 0 to 4 push `1`, `1.0`, `true`, `nothing` and `1:3`, and `32 + n` makes a tuple of the top `n`; its type as `show_type` prints it, in hex (`typeof_value`). For `ms`, two digits: whether the type below the top is more specific than the top, then the reverse (`more_specific`, #638), `short` for fewer than two types. For `sub`, `true` or `false` for whether the type below the top is `<:` the top
   (`is_subtype`), `short` for fewer than two types. For `idem`, `same` if normalizing the top union's components again gives it back, else `differs`. For `normal`, the top type as Julia prints it, in hex; `error` where Julia throws ("Tuple field type
@@ -33,6 +43,6 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   whole input, and the tests check `respond` on cases from the regression file, against what the driver
   wrote for them when the difftest agreed with Julia.
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
-  `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, each proved to its spec.
+  `sub_env` (for `subenv`), `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, each proved to its spec.
 - **Against Julia:** `tools/python/difftest.py types` compares every answer with Julia's. A driver that
   mapped `Real` to `Integer` made 181 of 1,000 cases differ.
