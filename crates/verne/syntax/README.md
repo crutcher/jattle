@@ -28,7 +28,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | `messages` | `token_error`: the message of each error token kind, with Julia's `repr` of the character (`repr_char`) or invalid bytes (`repr_invalid`) it names. For `validate_tokens` (#92). |
 | `shape` | `well_formed`: whether nodes in postorder are one tree over the source (`specs/Tree.antt`). Proved equal to the spec; the difftest runs it on every parse (#21). |
 | `align` | `aligned`: whether a parse's leaves follow its tokens (`specs/Align.antt`): each token a run of leaves whose spans add up to its length, one of them of its kind (`steal` moves bytes into a leaf of another kind), or two tokens glued into one leaf (a signed number). Proved equal to the spec; the difftest runs it on every parse (#634). |
-| `escapes` | `unescape`: the escapes of character and string literals (`unescape_range`), as the bytes they stand for and a diagnostic for each bad one. For `validate_tokens` (#92) and literal values (#70). |
+| `escapes` | `unescape`: the escapes of character and string literals (`unescape_range`), as the bytes they stand for and a diagnostic for each bad one; `unescape_raw`: a raw string's or command's text (`unescape_raw_range`), where only backslashes before the delimiter or the end are escapes, and `\r\n` is `\n`. For `validate_tokens` (#92) and literal values (#70). |
 
 ## Specs
 

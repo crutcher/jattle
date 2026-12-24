@@ -9,7 +9,7 @@ use crate::stream::Diagnostic;
 ghost { use Rattle.syntax.specs.Validate as v };
 ghost { from RattleGenerated.Prelude use cond, ltb, eqb, length };
 ghost { from Prim.Native.Nat use suc };
-ghost { from native.List use get_or };
+ghost { from native.List use get_or, replicate };
 ghost { from text.TextBytes use bytes };
 ghost { use Rattle.syntax.specs.Classes as spec };
 ghost { from std.List use reverse };
@@ -219,4 +219,58 @@ pub fn unescape(src: &[u8], start: usize, e: usize) -> (Vec<u8>, Vec<Diagnostic>
         fuel -= 1;
     }
     (out, found, error)
+}
+
+/// `k` backslashes, written after `out`.
+fn push_backslashes(out: &mut Vec<u8>, k: usize)
+    ensures { out.new ≡ out.old ++ replicate k 92 }
+{
+    for j in 0..k {
+        out.push(92);
+    }
+}
+
+/// One step of `unescape_raw` at `i`, after `run` backslashes not yet written: the run after it, and the
+/// next place. It is `v.raw_steps` one call deeper.
+fn raw_step(src: &[u8], delim: u8, i: usize, e: usize, out: &mut Vec<u8>, run: usize) -> (usize, usize)
+    requires { (i < e) × (e ≤ length src.now) × (run ≤ i) }
+    ensures step { (f : ℕ) → v.raw_steps (suc f) src.now delim i e out.old run ≡ v.raw_steps f src.now delim result.1 e out.new result.0 }
+    ensures next { (i < result.1) × (result.1 ≤ e) × (result.0 ≤ result.1) }
+{
+    let c = src[i];
+    if c == 92 {
+        (run + 1, i + 1)
+    } else if run > 0 {
+        push_backslashes(out, if c == delim { run / 2 } else { run });
+        out.push(c);
+        (0, i + 1)
+    } else if (c == 13) & (i + 1 < e) && src[i + 1] == 10 {
+        out.push(10);
+        (0, i + 2)
+    } else {
+        out.push(if c == 13 { 10 } else { c });
+        (0, i + 1)
+    }
+}
+
+/// A raw string's text from `start` up to `e` (`v.unescape_raw_range`), `delim` its delimiter (`"`, or
+/// `` ` `` for a command): only backslashes before the delimiter, or before the end, are escapes, each
+/// pair one backslash; `\r` and `\r\n` are `\n`. JuliaSyntax's `unescape_raw_string`.
+pub fn unescape_raw(src: &[u8], delim: u8, start: usize, e: usize) -> Vec<u8>
+    requires { (start ≤ e) × (e ≤ length src.now) }
+    ensures { result ≡ v.unescape_raw_range src.now delim start e }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut run: usize = 0;
+    let mut i = start;
+    // The spec's fuel: at least what is left, and one less each step.
+    let mut fuel = e - start;
+    while i < e {
+        let (r, next) = raw_step(src, delim, i, e, &mut out, run);
+        run = r;
+        i = next;
+        fuel -= 1;
+    }
+    push_backslashes(&mut out, run / 2);
+    out
 }
