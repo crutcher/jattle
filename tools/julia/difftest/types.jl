@@ -123,12 +123,13 @@ function dispatch_of(t)
 end
 
 # A value built by the program, and `repr(typeof(v))` in hex (#652): bytes 0 to 4 push `1`, `1.0`,
-# `true`, `nothing`, `1:3`; `32 + n` makes a tuple of the top `n`.
+# `true`, `nothing`, `1:3`, and 5 to 9 the types `Int64`, `Union{}`, `Union{Bool, Int64}`, `Type{Int64}` and
+# `Tuple{Int64}` (#1004); `32 + n` makes a tuple of the top `n`.
 function typeof_of(t)
     st = Any[]
     for b in bytes_of(t)
-        if b <= 4
-            push!(st, Any[1, 1.0, true, nothing, 1:3][b + 1])
+        if b <= 9
+            push!(st, Any[1, 1.0, true, nothing, 1:3, Int64, Union{}, Union{Bool, Int64}, Type{Int64}, Tuple{Int64}][b + 1])
         elseif 32 <= b <= 36
             n = Int(b - 32)
             length(st) >= n || continue

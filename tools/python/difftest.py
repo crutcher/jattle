@@ -705,7 +705,8 @@ def gen_type_run_program(c):
     """Programs that ask about types (#740, layer 3b): up to three abstract types and two structs, each
     under a builtin abstract type or one defined before it; then `typeof(v)`, `isa(v, T)`, `v isa T`,
     `S <: T` and `R <: S <: T` printed, over values (integers, floats, `Bool`s, `nothing`, tuples, the
-    structs' instances, built with an integer or a float the converting constructor converts, functions, symbols) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
+    structs' instances, built with an integer or a float the converting constructor converts, functions, symbols, tuples that hold
+    types, #1004) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
     (`Union{…}`, `Tuple{…}`, `Type{Int}`, nested), and the defined
     ones). A type's own type (`typeof(Int)`, its kind). A struct's field by its name (`S0(3).x`), and its type (`fieldtype(S0, 1)`, `fieldtype(S0, :x)`).
     `convert(T, v)` among Int64, Float64 and Bool, and to abstract types `v` is already in (an inexact one
@@ -714,9 +715,10 @@ def gen_type_run_program(c):
     abstract = [b"Any", b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat"]
     types = abstract + [b"Int", b"Int64", b"Bool", b"Float64", b"Nothing", b"Function", b"Unsigned",
              b"Union{Int, Bool}", b"Union{Nothing, Float64}", b"Tuple{}", b"Tuple{Int, Bool}", b"Tuple{Integer, Any}",
-             b"Type{Int}", b"Union{Int, Tuple{Bool}}", b"Symbol", b"Union{Symbol, Nothing}"]
+             b"Type{Int}", b"Union{Int, Tuple{Bool}}", b"Symbol", b"Union{Symbol, Nothing}", b"Tuple{Type{Int}, Int}",
+             b"Tuple{DataType, Int}", b"Tuple{Type, Any}", b"Tuple{Union{Type{Bool}, Tuple{Type{Int}}}, Int}"]
     values = [b"1", b"-7", b"2.5", b"true", b"nothing", b"(1, true)", b"(2.0,)", b"((1, 2), nothing)", b"+", b"isa", b"println",
-              b":x", b"(:a, 1)"]
+              b":x", b"(:a, 1)", b"(Int, 1)", b"(Union{Int, Bool}, 1)", b"(Union{}, 1)", b"((Int,), 2)"]
     stmts = []
     for k in range(c.draw(3)):
         name = b"A%d" % k
@@ -1522,11 +1524,11 @@ def gen_dispatch_program(c):
 
 
 def gen_value_program(c):
-    """A value for `typeof` (#652): leaves (`1`, `1.0`, `true`, `nothing`, `1:3`) and tuples of up to 4,
-    nested; a non-zero first byte (`1.0`), as a program can't start with byte 0."""
+    """A value for `typeof` (#652): leaves (`1`, `1.0`, `true`, `nothing`, `1:3`, five types) and tuples of up
+    to 4, nested; a non-zero first byte (`1.0`), as a program can't start with byte 0."""
     out = bytearray([1])
     for _ in range(c.draw(10)):
-        out.append(c.draw(4) if c.draw(2) > 0 else 32 + c.draw(4))
+        out.append(c.draw(9) if c.draw(2) > 0 else 32 + c.draw(4))
     return int.from_bytes(bytes(out), "big")
 
 
