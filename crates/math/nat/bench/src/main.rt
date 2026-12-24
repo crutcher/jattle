@@ -1,0 +1,175 @@
+//! Times `Nat`'s operations by size (#125), so that a faster algorithm (#122) can show that it is
+//! faster, and where. The numbers are the same in every run: `Rng`'s, from a fixed seed.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use bench::{main_of, repeat, Suite};
+use core::hint::black_box;
+use nat::Nat;
+use show::Text;
+use testkit::Rng;
+
+/// The sizes, in limbs of 64 bits.
+const SIZES: [usize; 4] = [1, 4, 16, 64];
+
+/// The operations, in the order that they are timed.
+#[derive(Clone, Copy)]
+enum Op {
+    Less,
+    Add,
+    Sub,
+    Mul,
+    DivremSmall,
+    Divrem,
+    Gcd,
+    Isqrt,
+    Shl,
+    Shr,
+    ToText,
+    FromText,
+}
+
+const OPS: [(&[u8], Op); 12] = [
+    (b"less", Op::Less),
+    (b"add", Op::Add),
+    (b"sub", Op::Sub),
+    (b"mul", Op::Mul),
+    (b"divrem_small", Op::DivremSmall),
+    (b"divrem", Op::Divrem),
+    (b"gcd", Op::Gcd),
+    (b"isqrt", Op::Isqrt),
+    (b"shl", Op::Shl),
+    (b"shr", Op::Shr),
+    (b"to_text", Op::ToText),
+    (b"from_text", Op::FromText),
+];
+
+/// The operands of one size: `b` and `a` of that many limbs, `wide` of twice as many, and `a` in decimal.
+#[derive(Drop)]
+struct Inputs {
+    limbs: usize,
+    a: Nat,
+    b: Nat,
+    wide: Nat,
+    text: Vec<u8>,
+    ghost ordered: { b ≤ a },
+    ghost positive: { 0 < b },
+}
+
+/// A number of just `limbs` limbs, at most a half of the largest one.
+fn number(rng: &mut Rng, limbs: usize) -> Nat {
+    let mut all: Vec<u64> = Vec::new();
+    for _ in 1..limbs {
+        all.push(rng.next());
+    }
+    all.push(rng.next() >> 2 | 1 << 60);
+    Nat::from_limbs(all)
+}
+
+fn inputs(limbs: usize) -> Inputs {
+    let mut rng = Rng::new(limbs as u64);
+    let b = number(&mut rng, limbs).add(&Nat::from_u64(1));
+    let a = b.add(&number(&mut rng, limbs));
+    let wide = a.mul(&number(&mut rng, limbs));
+    let text = a.to_text(10);
+    Inputs { limbs, a, b, wide, text }
+}
+
+#[derive(Drop)]
+struct Nats {
+    inputs: Vec<Inputs>,
+}
+
+impl Nats {
+    fn new() -> Nats {
+        let mut all: Vec<Inputs> = Vec::new();
+        for limbs in SIZES {
+            all.push(inputs(limbs));
+        }
+        Nats { inputs: all }
+    }
+}
+
+impl Suite for Nats {
+    fn count(&self) -> u32 {
+        (OPS.len() * SIZES.len()) as u32
+    }
+
+    fn name(&self, which: u32) -> Vec<u8> {
+        let mut out = Text::new();
+        let (op, size) = place(which);
+        out.push(b"nat/");
+        out.push(OPS[op].0);
+        out.push_byte(b'/');
+        out.push_decimal(SIZES[size] as u64);
+        out.bytes().to_vec()
+    }
+
+    fn run(&self, which: u32, iterations: u64) {
+        let (op, size) = place(which);
+        let Some(x) = self.inputs.get(size) else {
+            return;
+        };
+        match OPS[op].1 {
+            Op::Less => repeat(iterations, || black_box(&x.b).less(black_box(&x.a))),
+            Op::Add => repeat(iterations, || black_box(&x.a).add(black_box(&x.b))),
+            Op::Sub => repeat(iterations, || black_box(&x.a).sub(black_box(&x.b))),
+            Op::Mul => repeat(iterations, || black_box(&x.a).mul(black_box(&x.b))),
+            Op::DivremSmall => repeat(iterations, || black_box(&x.a).divrem_small(black_box(1000000007))),
+            Op::Divrem => repeat(iterations, || black_box(&x.wide).divrem(black_box(&x.b))),
+            Op::Gcd => repeat(iterations, || black_box(&x.a).gcd(black_box(&x.b))),
+            Op::Isqrt => repeat(iterations, || black_box(&x.a).isqrt()),
+            Op::Shl => repeat(iterations, || black_box(&x.a).shl(black_box(67))),
+            Op::Shr => repeat(iterations, || black_box(&x.a).shr(black_box(67))),
+            Op::ToText => repeat(iterations, || black_box(&x.a).to_text(10)),
+            Op::FromText => repeat(iterations, || Nat::from_text(black_box(&x.text), 10)),
+        }
+    }
+}
+
+/// The operation and the size of benchmark `which`: all the sizes of the first operation come first.
+fn place(which: u32) -> (usize, usize)
+    ensures { (result.0 < 12) × (result.1 < 4) }
+{
+    let which = which as usize % (OPS.len() * SIZES.len());
+    (which / SIZES.len(), which % SIZES.len())
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    main_of(&Nats::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Nats;
+    use bench::Suite;
+    use expect::{eq, expect_that_pure, verify_that_pure, Env, Failure, Log, Rng};
+
+    /// Runs every benchmark once, with no clock, and checks that each has a name that no other has.
+    #[test]
+    #[partial]
+    fn every_benchmark_runs() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let suite = Nats::new();
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            for which in 0..suite.count() {
+                suite.run(which, 1);
+                let name = suite.name(which);
+                for other in &names {
+                    expect_that_pure!(log, (name.to_vec(), other.as_slice() == name.as_slice()), eq((name.to_vec(), false)));
+                }
+                names.push(name);
+            }
+            verify_that_pure!(names.len(), eq(48))?;
+            expect_that_pure!(log, names[0], eq(b"nat/less/1".to_vec()));
+            expect_that_pure!(log, names[47], eq(b"nat/from_text/64".to_vec()));
+            Ok(())
+        }).finish()
+    }
+}
