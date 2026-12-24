@@ -1,0 +1,341 @@
+-- Appending a declaration keeps the checks of the declarations alone (#1224, layer 4b-3): an old
+-- declaration's lookups, supertype chain (`reaches`, `nominal_le`, `wrap_free`) and checks read the same
+-- after the append, given `DeclsOk` (a supertype comes first); the new one passes them when
+-- `instantiate`'s run-time checks hold of it. `decl-checks-push` puts these together for `DeclChecks`.
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.types.types use Decl, Node, builtins-NO_SUPER, NO_WRAPPER, builtins-TYPEOFBOTTOM, Ty
+from Rattle.types.specs use reaches, nominal_le, Param, Declared
+from Rattle.types.specs.Flags use decl_abstract
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Premises use decls_ok_from, sup_abstract_from, wrap_free, one_inst_from, param_ok, params_all, params_ok_from, bottom_alone_n, unique_n, twin_free_at, none_twin, twins
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.types.specs.Instances use same_param, same_params, instance_of, is_instance, instance_from
+from Rattle.types.specs.Lemmas.GInstOk use instance_from-finds
+from Rattle.types.specs.Lemmas.Premises use params_ok_from-at, DeclChecks, decls_ok-ok, params_all-store
+
+pub get-snoc-old : (ds : List Decl) (D : Decl) (a : ℕ) → a < length ds → get_elem? (ds ++ (D ∷ [])) a ≡ get_elem? ds a
+get-snoc-old [] D a lt = absurd (omega (lt))
+get-snoc-old (x ∷ xs) D zero lt = refl
+get-snoc-old (x ∷ xs) D (suc a) lt = grind (get-snoc-old xs D a (grind (lt)))
+
+pub get-snoc-new : (ds : List Decl) (D : Decl) → get_elem? (ds ++ (D ∷ [])) (length ds) ≡ some D
+get-snoc-new [] D = refl
+get-snoc-new (x ∷ xs) D = grind (get-snoc-new xs D)
+
+pub length-snoc : (ds : List Decl) (D : Decl) → length (ds ++ (D ∷ [])) ≡ suc (length ds)
+length-snoc [] D = refl
+length-snoc (x ∷ xs) D = grind (length-snoc xs D)
+
+pub reaches-snoc : (f : ℕ) (ds : List Decl) (D : Decl) → DeclsOk ds → (a b : ℕ) → a < length ds
+    → reaches f (ds ++ (D ∷ [])) a b ≡ reaches f ds a b
+reaches-snoc zero ds D ok a b lt = refl
+reaches-snoc (suc f) ds D ok a b lt =
+  let ga : get_elem? (ds ++ (D ∷ [])) a ≡ get_elem? ds a = get-snoc-old ds D a lt in
+  elim (dec_opt (get_elem? ds a)) [
+    | inl y ↦ elim (ok a y.0 y.1) [
+        | inl ns ↦ grind (ga, y.1, ns)
+        | inr sl ↦ grind (ga, y.1, reaches-snoc f ds D ok (Decl.sup y.0) b (omega (sl, lt)))
+      ]
+    | inr n0 ↦ grind (ga, n0)
+  ]
+
+-- More fuel than the chain from `a` is long changes nothing.
+pub reaches-more : (f : ℕ) (ds : List Decl) → DeclsOk ds → (a b : ℕ) → a < f → reaches (suc f) ds a b ≡ reaches f ds a b
+reaches-more zero ds ok a b lt = absurd (omega (lt))
+reaches-more (suc f) ds ok a b lt =
+  elim (dec_opt (get_elem? ds a)) [
+    | inl y ↦ elim (ok a y.0 y.1) [
+        | inl ns ↦ grind (y.1, ns)
+        | inr sl ↦ grind (y.1, reaches-more f ds ok (Decl.sup y.0) b (omega (sl, lt)))
+      ]
+    | inr n0 ↦ grind (n0)
+  ]
+
+pub nominal_le-snoc : (ds : List Decl) (D : Decl) → DeclsOk ds → (a b : ℕ) → a < length ds
+    → nominal_le (ds ++ (D ∷ [])) a b ≡ nominal_le ds a b
+nominal_le-snoc ds D ok a b lt =
+  ap (λ n. reaches n (ds ++ (D ∷ [])) a b) (length-snoc ds D) ∙ reaches-snoc (suc (length ds)) ds D ok a b lt
+    ∙ reaches-more (length ds) ds ok a b lt
+
+pub decl_abstract-snoc : (ds : List Decl) (D : Decl) (a : ℕ) → a < length ds → decl_abstract (ds ++ (D ∷ [])) a ≡ decl_abstract ds a
+decl_abstract-snoc ds D a lt = grind (get-snoc-old ds D a lt)
+
+-- ---- `wrap_free`, as `reaches`
+
+pub wrap_free-snoc : (f : ℕ) (ds : List Decl) (D : Decl) → DeclsOk ds → (w a : ℕ) → a < length ds
+    → wrap_free f (ds ++ (D ∷ [])) w a ≡ wrap_free f ds w a
+wrap_free-snoc zero ds D ok w a lt = grind (get-snoc-old ds D a lt)
+wrap_free-snoc (suc f) ds D ok w a lt =
+  let ga : get_elem? (ds ++ (D ∷ [])) a ≡ get_elem? ds a = get-snoc-old ds D a lt in
+  elim (dec_opt (get_elem? ds a)) [
+    | inl y ↦ elim (ok a y.0 y.1) [
+        | inl ns ↦ grind (ga, y.1, ns)
+        | inr sl ↦ grind (ga, y.1, wrap_free-snoc f ds D ok w (Decl.sup y.0) (omega (sl, lt)))
+      ]
+    | inr n0 ↦ grind (ga, n0)
+  ]
+
+pub wrap_free-more : (f : ℕ) (ds : List Decl) → DeclsOk ds → (w a : ℕ) → a < f → wrap_free (suc f) ds w a ≡ wrap_free f ds w a
+wrap_free-more zero ds ok w a lt = absurd (omega (lt))
+wrap_free-more (suc f) ds ok w a lt =
+  elim (dec_opt (get_elem? ds a)) [
+    | inl y ↦ elim (ok a y.0 y.1) [
+        | inl ns ↦ grind (y.1, ns)
+        | inr sl ↦ grind (y.1, wrap_free-more f ds ok w (Decl.sup y.0) (omega (sl, lt)))
+      ]
+    | inr n0 ↦ grind (n0)
+  ]
+
+-- ---- The checks over a list, with one more element, and with one more declaration to read
+
+pub decls_ok_from-snoc : (ds : List Decl) (D : Decl) (i : ℕ)
+    → decls_ok_from (ds ++ (D ∷ [])) i ≡ (decls_ok_from ds i && (eqb (Decl.sup D) builtins-NO_SUPER || ltb (Decl.sup D) (i + length ds)))
+decls_ok_from-snoc [] D i = grind
+decls_ok_from-snoc (x ∷ xs) D i = grind (decls_ok_from-snoc xs D (suc i))
+
+-- Each supertype of `xs` is none or a declaration of `ds`.
+abbrev pub SupsIn : List Decl → ℕ → Type 0
+SupsIn xs L = (j : ℕ) (d : Decl) → get_elem? xs j ≡ some d → (Decl.sup d ≡ builtins-NO_SUPER) ⊎ (Decl.sup d < L)
+
+pub sups-in : (ds : List Decl) → DeclsOk ds → SupsIn ds (length ds)
+sups-in ds ok j d at = elim (ok j d at) [ | inl ns ↦ inl ns | inr sl ↦ inr (omega (sl, at_bound ds j at)) ]
+
+pub sup_abstract_from-snoc : (all xs : List Decl) (D : Decl)
+    → sup_abstract_from all (xs ++ (D ∷ [])) ≡ (sup_abstract_from all xs && (eqb (Decl.sup D) builtins-NO_SUPER || decl_abstract all (Decl.sup D)))
+sup_abstract_from-snoc all [] D = grind
+sup_abstract_from-snoc all (x ∷ xs) D = grind (sup_abstract_from-snoc all xs D)
+
+pub sup_abstract_from-all : (ds : List Decl) (D : Decl) (xs : List Decl) → SupsIn xs (length ds)
+    → sup_abstract_from (ds ++ (D ∷ [])) xs ≡ sup_abstract_from ds xs
+sup_abstract_from-all ds D [] si = refl
+sup_abstract_from-all ds D (x ∷ xs) si =
+  let rest = sup_abstract_from-all ds D xs (λ j d at. si (suc j) d at) in
+  elim (si 0 x refl) [
+    | inl ns ↦ grind (ns, rest)
+    | inr sl ↦ grind (decl_abstract-snoc ds D (Decl.sup x) sl, rest)
+  ]
+
+pub one_inst_from-snoc : (all xs : List Decl) (n : ℕ) (D : Decl)
+    → one_inst_from all n (xs ++ (D ∷ [])) ≡ (one_inst_from all n xs
+      && (eqb (Decl.wrapper D) NO_WRAPPER || eqb (Decl.sup D) builtins-NO_SUPER || wrap_free n all (Decl.wrapper D) (Decl.sup D)))
+one_inst_from-snoc all [] n D = grind
+one_inst_from-snoc all (x ∷ xs) n D = grind (one_inst_from-snoc all xs n D)
+
+pub one_inst_from-all : (ds : List Decl) (D : Decl) → DeclsOk ds → (xs : List Decl) → SupsIn xs (length ds)
+    → one_inst_from (ds ++ (D ∷ [])) (suc (length ds)) xs ≡ one_inst_from ds (length ds) xs
+one_inst_from-all ds D ok [] si = refl
+one_inst_from-all ds D ok (x ∷ xs) si =
+  let rest = one_inst_from-all ds D ok xs (λ j d at. si (suc j) d at) in
+  elim (si 0 x refl) [
+    | inl ns ↦ grind (ns, rest)
+    | inr sl ↦ grind (wrap_free-snoc (suc (length ds)) ds D ok (Decl.wrapper x) (Decl.sup x) sl,
+        wrap_free-more (length ds) ds ok (Decl.wrapper x) (Decl.sup x) sl, rest)
+  ]
+
+-- ---- Parameters: canonical ones stay so, and compare the same in any store and declarations
+
+pub same_param-any : (st st2 : List Node) (ds ds2 : List Decl) (p q : Param) → param_ok st ds p ≡ true
+    → same_param st ds p q ≡ same_param st2 ds2 p q
+same_param-any st st2 ds ds2 (Ty a) q op = absurd (grind (op))
+same_param-any st st2 ds ds2 p q op = refl
+
+pub same_params-any : (st st2 : List Node) (ds ds2 : List Decl) (ps qs : List Param) → params_all st ds ps ≡ true
+    → same_params st ds ps qs ≡ same_params st2 ds2 ps qs
+same_params-any st st2 ds ds2 [] [] ap = refl
+same_params-any st st2 ds ds2 [] (q ∷ qs) ap = refl
+same_params-any st st2 ds ds2 (p ∷ ps) [] ap = refl
+same_params-any st st2 ds ds2 (p ∷ ps) (q ∷ qs) ap =
+  grind (same_param-any st st2 ds ds2 p q (grind (ap)), same_params-any st st2 ds ds2 ps qs (grind (ap)))
+
+pub param_ok-snoc : (st : List Node) (ds : List Decl) (D : Decl) → DeclsOk ds → (p : Param) → param_ok st ds p ≡ true
+    → param_ok st (ds ++ (D ∷ [])) p ≡ true
+param_ok-snoc st ds D ok (Declared d) op =
+  let lt : d < length ds = grind (op) in
+  grind (op, length-snoc ds D, nominal_le-snoc ds D ok d builtins-TYPEOFBOTTOM lt)
+param_ok-snoc st ds D ok (Ty a) op = absurd (grind (op))
+param_ok-snoc st ds D ok p op = refl
+
+pub params_all-snoc : (st : List Node) (ds : List Decl) (D : Decl) → DeclsOk ds → (ps : List Param) → params_all st ds ps ≡ true
+    → params_all st (ds ++ (D ∷ [])) ps ≡ true
+params_all-snoc st ds D ok [] ap = refl
+params_all-snoc st ds D ok (p ∷ ps) ap = grind (param_ok-snoc st ds D ok p (grind (ap)), params_all-snoc st ds D ok ps (grind (ap)))
+
+pub params_ok_from-snoc : (st : List Node) (ds : List Decl) (D : Decl) → DeclsOk ds → (xs : List Decl) → params_ok_from st ds xs ≡ true
+    → params_ok_from st (ds ++ (D ∷ [])) xs ≡ true
+params_ok_from-snoc st ds D ok [] po = refl
+params_ok_from-snoc st ds D ok (x ∷ xs) po =
+  grind (params_all-snoc st ds D ok (Decl.params x) (grind (po)), params_ok_from-snoc st ds D ok xs (grind (po)))
+
+pub params_ok_from-app : (st : List Node) (all xs : List Decl) (D : Decl)
+    → params_ok_from st all (xs ++ (D ∷ [])) ≡ (params_ok_from st all xs && params_all st all (Decl.params D))
+params_ok_from-app st all [] D = grind
+params_ok_from-app st all (x ∷ xs) D = grind (params_ok_from-app st all xs D)
+
+-- ---- `TypeofBottom` alone
+
+pub abstract-bound : (ds : List Decl) (a : ℕ) → decl_abstract ds a ≡ false → a < length ds
+abstract-bound ds a nf = elim (dec_opt (get_elem? ds a)) [
+  | inl y ↦ at_bound ds a y.1
+  | inr n0 ↦ absurd (grind (nf, n0))
+]
+
+pub bottom_alone_n-last : (all : List Decl) (i n : ℕ) → bottom_alone_n all i (suc n) ≡ (bottom_alone_n all i n
+    && (ltb (i + n) (2 ^ 32) && (eqb (i + n) builtins-TYPEOFBOTTOM || not (nominal_le all (i + n) builtins-TYPEOFBOTTOM))))
+bottom_alone_n-last all i zero = grind
+bottom_alone_n-last all i (suc n) = grind (bottom_alone_n-last all (suc i) n)
+
+pub bottom_alone_n-snoc : (ds : List Decl) (D : Decl) → DeclsOk ds → (i n : ℕ) → i + n ≤ length ds
+    → bottom_alone_n (ds ++ (D ∷ [])) i n ≡ bottom_alone_n ds i n
+bottom_alone_n-snoc ds D ok i zero le = refl
+bottom_alone_n-snoc ds D ok i (suc n) le =
+  grind (nominal_le-snoc ds D ok i builtins-TYPEOFBOTTOM (omega (le)), bottom_alone_n-snoc ds D ok (suc i) n (omega (le)))
+
+-- The new declaration is off `TypeofBottom`, when its supertype is (or it has none).
+pub nominal_le-new : (ds : List Decl) (D : Decl) → DeclsOk ds → builtins-TYPEOFBOTTOM < length ds
+    → (Decl.sup D ≡ builtins-NO_SUPER) ⊎ ((Decl.sup D < length ds) × (nominal_le ds (Decl.sup D) builtins-TYPEOFBOTTOM ≡ false))
+    → nominal_le (ds ++ (D ∷ [])) (length ds) builtins-TYPEOFBOTTOM ≡ false
+nominal_le-new ds D ok tb sup =
+  let gn : get_elem? (ds ++ (D ∷ [])) (length ds) ≡ some D = get-snoc-new ds D in
+  let nq : ¬ (length ds ≡ builtins-TYPEOFBOTTOM) = omega (tb) in
+  let ne : eqb (length ds) builtins-TYPEOFBOTTOM ≡ false = grind (nq) in
+  elim sup [
+    | inl ns ↦ grind (length-snoc ds D, gn, ne, ns)
+    | inr s ↦ grind (length-snoc ds D, gn, ne, reaches-snoc (length ds) ds D ok (Decl.sup D) builtins-TYPEOFBOTTOM s.0, s.1,
+        reaches-more (length ds) ds ok (Decl.sup D) builtins-TYPEOFBOTTOM s.0)
+  ]
+
+-- ---- Unique instances
+
+pub none-bound : (ds : List Decl) (j : ℕ) → get_elem? ds j ≡ none → length ds ≤ j
+none-bound [] j n0 = omega
+none-bound (x ∷ xs) zero n0 = absurd (grind (n0))
+none-bound (x ∷ xs) (suc j) n0 = grind (none-bound xs j (grind (n0)))
+
+pub none_twin-any : (st st2 : List Node) (ds ds2 : List Decl) (d : Decl) (es : List Decl) → params_all st ds (Decl.params d) ≡ true
+    → none_twin st ds d es ≡ none_twin st2 ds2 d es
+none_twin-any st st2 ds ds2 d [] ap = refl
+none_twin-any st st2 ds ds2 d (e ∷ es) ap =
+  grind (same_params-any st st2 ds ds2 (Decl.params d) (Decl.params e) ap, none_twin-any st st2 ds ds2 d es ap)
+
+pub none_twin-app : (st : List Node) (ds : List Decl) (d D : Decl) (es : List Decl)
+    → none_twin st ds d (es ++ (D ∷ [])) ≡ (none_twin st ds d es && not (twins st ds d D))
+none_twin-app st ds d D [] = grind
+none_twin-app st ds d D (e ∷ es) = grind (none_twin-app st ds d D es)
+
+pub drop-snoc : (xs : List Decl) (D : Decl) (m : ℕ) → m ≤ length xs → drop m (xs ++ (D ∷ [])) ≡ drop m xs ++ (D ∷ [])
+drop-snoc xs D zero le = refl
+drop-snoc [] D (suc m) le = absurd (omega (le))
+drop-snoc (x ∷ xs) D (suc m) le = grind (drop-snoc xs D m (grind (le)))
+
+pub drop-past : (xs : List Decl) (D : Decl) → drop (suc (length xs)) (xs ++ (D ∷ [])) ≡ []
+drop-past [] D = refl
+drop-past (x ∷ xs) D = grind (drop-past xs D)
+
+pub unique_n-last : (st : List Node) (all : List Decl) (i n : ℕ)
+    → unique_n st all i (suc n) ≡ (unique_n st all i n && twin_free_at st all (i + n))
+unique_n-last st all i zero = grind
+unique_n-last st all i (suc n) = grind (unique_n-last st all (suc i) n)
+
+-- An instance of `w` at `ps` that `instance_of` doesn't find isn't there.
+pub instance_of-miss : (st : List Node) (ds : List Decl) (w : ℕ) (ps : List Param) → instance_of st ds w ps ≡ none
+    → eqb w NO_WRAPPER ≡ false → (j : ℕ) (d : Decl) → get_elem? ds j ≡ some d → is_instance st ds w ps d ≡ false
+instance_of-miss st ds w ps miss nw j d at = elim (dec (is_instance st ds w ps d)) [
+  | inl h ↦ let r = instance_from-finds st ds w ps ds 0 j d at h in absurd (grind (miss, nw, r.1))
+  | inr nh ↦ nh
+]
+
+-- An old declaration with no later twin has none once `D` is appended, when `D` is no instance like it.
+pub twin_free_at-snoc : (st st0 : List Node) (ds : List Decl) (D : Decl) → params_ok_from st0 ds ds ≡ true
+    → ((j : ℕ) (d : Decl) → get_elem? ds j ≡ some d → is_instance st0 ds (Decl.wrapper D) (Decl.params D) d ≡ false)
+    → (j : ℕ) → j < length ds → twin_free_at st ds j ≡ true → twin_free_at st (ds ++ (D ∷ [])) j ≡ true
+twin_free_at-snoc st st0 ds D po miss j lt tf = elim (dec_opt (get_elem? ds j)) [
+  | inl y ↦
+    let ap : params_all st0 ds (Decl.params y.0) ≡ true = params_ok_from-at st0 ds ds j y.0 po y.1 in
+    let old : none_twin st ds y.0 (drop (suc j) ds) ≡ true = grind (tf, y.1) in
+    let old2 : none_twin st (ds ++ (D ∷ [])) y.0 (drop (suc j) ds) ≡ true =
+      sym (none_twin-any st0 st ds (ds ++ (D ∷ [])) y.0 (drop (suc j) ds) ap) ∙ none_twin-any st0 st ds ds y.0 (drop (suc j) ds) ap ∙ old in
+    let ii : is_instance st0 ds (Decl.wrapper D) (Decl.params D) y.0 ≡ false = miss j y.0 y.1 in
+    let tw : twins st (ds ++ (D ∷ [])) y.0 D ≡ false =
+      grind (ii, same_params-any st0 st ds (ds ++ (D ∷ [])) (Decl.params y.0) (Decl.params D) ap) in
+    grind (get-snoc-old ds D j lt, y.1, drop-snoc ds D (suc j) (omega (lt)), none_twin-app st (ds ++ (D ∷ [])) y.0 D (drop (suc j) ds), old2, tw)
+  | inr n0 ↦ absurd (omega (lt, none-bound ds j n0))
+]
+
+pub unique_n-snoc : (st st0 : List Node) (ds : List Decl) (D : Decl) → params_ok_from st0 ds ds ≡ true
+    → ((j : ℕ) (d : Decl) → get_elem? ds j ≡ some d → is_instance st0 ds (Decl.wrapper D) (Decl.params D) d ≡ false)
+    → (i n : ℕ) → i + n ≤ length ds → unique_n st ds i n ≡ true → unique_n st (ds ++ (D ∷ [])) i n ≡ true
+unique_n-snoc st st0 ds D po miss i zero le u = refl
+unique_n-snoc st st0 ds D po miss i (suc n) le u =
+  grind (twin_free_at-snoc st st0 ds D po miss i (omega (le)) (grind (u)),
+    unique_n-snoc st st0 ds D po miss (suc i) n (omega (le)) (grind (u)))
+
+-- ---- Every declaration check, kept
+
+-- What `instantiate` checks of a declaration before it appends it (`templates.rt`) keeps `DeclChecks`:
+-- its supertype is none, or a declared abstract type off `TypeofBottom` with no instance of the same
+-- type name above it; its parameters are canonical; no declaration is its twin; it has a type name;
+-- and its number fits 32 bits.
+pub decl-checks-push : (st0 : List Node) (ds : List Decl) (D : Decl) → DeclChecks ds
+    → (Decl.sup D ≡ builtins-NO_SUPER) ⊎ ((Decl.sup D < length ds) × (decl_abstract ds (Decl.sup D) ≡ true)
+      × (nominal_le ds (Decl.sup D) builtins-TYPEOFBOTTOM ≡ false) × (wrap_free (length ds) ds (Decl.wrapper D) (Decl.sup D) ≡ true))
+    → params_all st0 ds (Decl.params D) ≡ true → instance_of st0 ds (Decl.wrapper D) (Decl.params D) ≡ none
+    → eqb (Decl.wrapper D) NO_WRAPPER ≡ false → length ds < 2 ^ 32 → DeclChecks (ds ++ (D ∷ []))
+decl-checks-push st0 ds D c sup pa miss nw small =
+  let ok : DeclsOk ds = decls_ok-ok ds c.0 in
+  let ls : length (ds ++ (D ∷ [])) ≡ suc (length ds) = length-snoc ds D in
+  let si : SupsIn ds (length ds) = sups-in ds ok in
+  let tbb : builtins-TYPEOFBOTTOM < length ds = abstract-bound ds builtins-TYPEOFBOTTOM c.4 in
+  let ns : (eqb (Decl.sup D) builtins-NO_SUPER || ltb (Decl.sup D) (0 + length ds)) ≡ true = elim sup [
+    | inl e ↦ grind (e)
+    | inr s ↦ grind (s.0)
+  ] in
+  let c0 : decls_ok_from (ds ++ (D ∷ [])) 0 ≡ true = grind (decls_ok_from-snoc ds D 0, c.0, ns) in
+  let na : (eqb (Decl.sup D) builtins-NO_SUPER || decl_abstract (ds ++ (D ∷ [])) (Decl.sup D)) ≡ true = elim sup [
+    | inl e ↦ grind (e)
+    | inr s ↦ grind (decl_abstract-snoc ds D (Decl.sup D) s.0, s.1)
+  ] in
+  let c1 : sup_abstract_from (ds ++ (D ∷ [])) (ds ++ (D ∷ [])) ≡ true =
+    grind (sup_abstract_from-snoc (ds ++ (D ∷ [])) ds D, sup_abstract_from-all ds D ds si, c.1, na) in
+  let nwf : (eqb (Decl.wrapper D) NO_WRAPPER || eqb (Decl.sup D) builtins-NO_SUPER
+      || wrap_free (suc (length ds)) (ds ++ (D ∷ [])) (Decl.wrapper D) (Decl.sup D)) ≡ true = elim sup [
+    | inl e ↦ grind (e)
+    | inr s ↦ grind (wrap_free-snoc (suc (length ds)) ds D ok (Decl.wrapper D) (Decl.sup D) s.0,
+        wrap_free-more (length ds) ds ok (Decl.wrapper D) (Decl.sup D) s.0, s.3)
+  ] in
+  let c2 : one_inst_from (ds ++ (D ∷ [])) (length (ds ++ (D ∷ []))) (ds ++ (D ∷ [])) ≡ true =
+    grind (ls, one_inst_from-snoc (ds ++ (D ∷ [])) ds (suc (length ds)) D, one_inst_from-all ds D ok ds si, c.2, nwf) in
+  let c3 : (st : List Node) → params_ok_from st (ds ++ (D ∷ [])) (ds ++ (D ∷ [])) ≡ true = λ st.
+    let pst : params_all st ds (Decl.params D) ≡ true = sym (params_all-store st0 st ds (Decl.params D)) ∙ pa in
+    grind (params_ok_from-app st (ds ++ (D ∷ [])) ds D, params_ok_from-snoc st ds D ok ds (c.3 st),
+      params_all-snoc st ds D ok (Decl.params D) pst) in
+  let c4 : decl_abstract (ds ++ (D ∷ [])) builtins-TYPEOFBOTTOM ≡ false = decl_abstract-snoc ds D builtins-TYPEOFBOTTOM tbb ∙ c.4 in
+  let lb : suc (length ds) ≤ 2 ^ 32 = omega (small) in
+  let c5 : leb (length (ds ++ (D ∷ []))) (2 ^ 32) ≡ true = grind (ls, lb) in
+  let nb : nominal_le (ds ++ (D ∷ [])) (length ds) builtins-TYPEOFBOTTOM ≡ false = nominal_le-new ds D ok tbb (elim sup [
+    | inl e ↦ inl e
+    | inr s ↦ inr (s.0, s.2)
+  ]) in
+  let c6 : bottom_alone_n (ds ++ (D ∷ [])) 0 (length (ds ++ (D ∷ []))) ≡ true =
+    grind (ls, bottom_alone_n-last (ds ++ (D ∷ [])) 0 (length ds), bottom_alone_n-snoc ds D ok 0 (length ds) (omega), c.6, small, nb) in
+  let mi = instance_of-miss st0 ds (Decl.wrapper D) (Decl.params D) miss nw in
+  let po : params_ok_from st0 ds ds ≡ true = c.3 st0 in
+  let c7 : (st : List Node) → unique_n st (ds ++ (D ∷ [])) 0 (length (ds ++ (D ∷ []))) ≡ true = λ st.
+    grind (ls, unique_n-last st (ds ++ (D ∷ [])) 0 (length ds), unique_n-snoc st st0 ds D po mi 0 (length ds) (omega) (c.7 st),
+      get-snoc-new ds D, drop-past ds D) in
+  (c0, c1, c2, c3, c4, c5, c6, c7)
+
+-- `decl-checks-push`, given the list a push leaves.
+pub decl-checks-pushed : (st0 : List Node) (ds ds' : List Decl) (D : Decl) → ds' ≡ ds ++ (D ∷ []) → DeclChecks ds
+    → (Decl.sup D ≡ builtins-NO_SUPER) ⊎ ((Decl.sup D < length ds) × (decl_abstract ds (Decl.sup D) ≡ true)
+      × (nominal_le ds (Decl.sup D) builtins-TYPEOFBOTTOM ≡ false) × (wrap_free (length ds) ds (Decl.wrapper D) (Decl.sup D) ≡ true))
+    → params_all st0 ds (Decl.params D) ≡ true → instance_of st0 ds (Decl.wrapper D) (Decl.params D) ≡ none
+    → eqb (Decl.wrapper D) NO_WRAPPER ≡ false → length ds < 2 ^ 32 → DeclChecks ds'
+decl-checks-pushed st0 ds ds' D e c sup pa miss nw small = subst DeclChecks (sym e) (decl-checks-push st0 ds D c sup pa miss nw small)
