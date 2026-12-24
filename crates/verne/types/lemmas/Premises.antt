@@ -1,17 +1,21 @@
 -- The store premises from their load checks (#1313): `decls_ok_from` gives `DeclsOk`, and
 -- `sup_abstract_from` gives `SupAbstract`.
-from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌+◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
 from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
 from Rattle.facts.specs.Lemmas.Cases use dec
 from native.Bool use eqb, ltb
 from native.List use length, get_elem?
-from std.Bool use Bool, true, false, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
-from Rattle.types.types use Decl, builtins-NO_SUPER
+from Rattle.types.types use Decl, builtins-NO_SUPER, NO_WRAPPER
 from Rattle.types.specs.Flags use decl_abstract
-from Rattle.types.specs.Premises use decls_ok_from, sup_abstract_from
+from Rattle.types.specs.Premises use decls_ok_from, sup_abstract_from, wrap_free, one_inst_from
+from Rattle.types.specs use reaches
+from Rattle.types.specs.GMatch use OneInstancePerChain
+from Rattle.types.specs.Lemmas.Sets use reaches-at, reaches-step, reaches-le, reaches-bound
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.types.specs.Lemmas.Sets use DeclsOk
 from Rattle.types.specs.Lemmas.Flags use SupAbstract
 
@@ -49,3 +53,79 @@ sup_abstract_from-at all (x ∷ ds) (suc k) d w e = sup_abstract_from-at all ds 
 -- The load check gives `SupAbstract`.
 pub sup_abstract-ok : (ds : List Decl) → sup_abstract_from ds ds ≡ true → SupAbstract ds
 sup_abstract-ok ds w i d e ns = elim (sup_abstract_from-at ds ds i d w e) [ | inl a ↦ absurd (ns a) | inr b ↦ b ]
+
+-- ---- One instance per chain
+
+-- Two declarations on paths from one are on one path.
+pub reaches-comparable : (f f' : ℕ) (ds : List Decl) (d e e' : ℕ) → reaches f ds d e ≡ true → reaches f' ds d e' ≡ true
+    → ((k : ℕ) × (reaches k ds e e' ≡ true)) ⊎ ((k : ℕ) × (reaches k ds e' e ≡ true))
+reaches-comparable zero f' ds d e e' r r' = let de : d ≡ e = grind (r) in inl (f', subst (λ x. reaches f' ds x e' ≡ true) de r')
+reaches-comparable (suc f) zero ds d e e' r r' = let de : d ≡ e' = grind (r') in inr (suc f, subst (λ x. reaches (suc f) ds x e ≡ true) de r)
+reaches-comparable (suc f) (suc f') ds d e e' r r' =
+  elim (dec (eqb d e)) [
+    | inl de ↦ inl (suc f', subst (λ x. reaches (suc f') ds x e' ≡ true) (grind (de)) r')
+    | inr ne ↦ elim (dec (eqb d e')) [
+      | inl de ↦ inr (suc f, subst (λ x. reaches (suc f) ds x e ≡ true) (grind (de)) r)
+      | inr ne' ↦
+        let found = reaches-at f ds d e r ne (get_elem? ds d) refl in
+        let st = reaches-step f ds d e r ne found.0 found.1 in
+        let st' = reaches-step f' ds d e' r' ne' found.0 found.1 in
+        reaches-comparable f f' ds (Decl.sup found.0) e e' st.1 st'.1
+    ]
+  ]
+
+-- Nothing on a wrapper-free path has the wrapper.
+pub wrap_free-reaches : (f : ℕ) (ds : List Decl) (w a b : ℕ) (db : Decl) → wrap_free f ds w a ≡ true → reaches f ds a b ≡ true
+    → get_elem? ds b ≡ some db → Decl.wrapper db ≡ w → ⊥
+wrap_free-reaches zero ds w a b db wf r at ew =
+  let ab : a ≡ b = grind (r) in
+  let at2 : get_elem? ds a ≡ some db = subst (λ x. get_elem? ds x ≡ some db) (sym ab) at in
+  absurd (grind (wf, at2, ew))
+wrap_free-reaches (suc f) ds w a b db wf r at ew =
+  elim (dec (eqb a b)) [
+    | inl e ↦
+      let at2 : get_elem? ds a ≡ some db = subst (λ x. get_elem? ds x ≡ some db) (sym (grind (e))) at in
+      absurd (grind (wf, at2, ew))
+    | inr ne ↦
+      let found = reaches-at f ds a b r ne (get_elem? ds a) refl in
+      let st = reaches-step f ds a b r ne found.0 found.1 in
+      let wf2 : wrap_free f ds w (Decl.sup found.0) ≡ true = grind (wf, found.1, st.0) in
+      wrap_free-reaches f ds w (Decl.sup found.0) b db wf2 st.1 at ew
+  ]
+
+pub one_inst_from-at : (all : List Decl) (n : ℕ) (ds : List Decl) (k : ℕ) (d : Decl) → one_inst_from all n ds ≡ true → get_elem? ds k ≡ some d
+    → (eqb (Decl.wrapper d) NO_WRAPPER || eqb (Decl.sup d) builtins-NO_SUPER || wrap_free n all (Decl.wrapper d) (Decl.sup d)) ≡ true
+one_inst_from-at all n [] k d w e = absurd (grind (e))
+one_inst_from-at all n (x ∷ ds) zero d w e =
+  let xd : x ≡ d = grind (e) in
+  let h : (eqb (Decl.wrapper x) NO_WRAPPER || eqb (Decl.sup x) builtins-NO_SUPER || wrap_free n all (Decl.wrapper x) (Decl.sup x)) ≡ true = grind (w) in
+  subst (λ y. (eqb (Decl.wrapper y) NO_WRAPPER || eqb (Decl.sup y) builtins-NO_SUPER || wrap_free n all (Decl.wrapper y) (Decl.sup y)) ≡ true) xd h
+one_inst_from-at all n (x ∷ ds) (suc k) d w e = one_inst_from-at all n ds k d (grind (w)) (grind (e))
+
+-- A strict supertype of a type name's declaration isn't of that type name.
+pub one_inst-up : (ds : List Decl) → DeclsOk ds → one_inst_from ds (length ds) ds ≡ true → (k e e' : ℕ) (de de' : Decl)
+    → get_elem? ds e ≡ some de → get_elem? ds e' ≡ some de' → reaches k ds e e' ≡ true → Decl.wrapper de ≡ Decl.wrapper de'
+    → eqb (Decl.wrapper de) NO_WRAPPER ≡ false → e ≡ e'
+one_inst-up ds ok w zero e e' de de' at at' r ew nw = grind (r)
+one_inst-up ds ok w (suc k) e e' de de' at at' r ew nw =
+  elim (dec (eqb e e')) [
+    | inl q ↦ grind (q)
+    | inr ne ↦
+      let st = reaches-step k ds e e' r ne de at in
+      let s : ℕ = Decl.sup de in
+      let below : s < e = elim (ok e de at) [ | inl top ↦ absurd (grind (top, st.0)) | inr lt ↦ lt ] in
+      let el : e < length ds = at_bound ds e at in
+      let near : reaches (suc s) ds s e' ≡ true = reaches-bound k ds s e' ok st.1 in
+      let far : reaches (length ds) ds s e' ≡ true = reaches-le (suc s) (length ds) ds s e' (omega (below, el)) near in
+      let ck = one_inst_from-at ds (length ds) ds e de w at in
+      let wf : wrap_free (length ds) ds (Decl.wrapper de) s ≡ true = grind (ck, nw, st.0) in
+      absurd (wrap_free-reaches (length ds) ds (Decl.wrapper de) s e' de' wf far at' (sym ew))
+  ]
+
+-- The load check gives `OneInstancePerChain`, given `DeclsOk`.
+pub one_inst-ok : (ds : List Decl) → DeclsOk ds → one_inst_from ds (length ds) ds ≡ true → OneInstancePerChain ds
+one_inst-ok ds ok w f f' d e e' de de' at at' r r' ew nw =
+  elim (reaches-comparable f f' ds d e e' r r') [
+    | inl p ↦ one_inst-up ds ok w p.0 e e' de de' at at' p.1 ew nw
+    | inr p ↦ sym (one_inst-up ds ok w p.0 e' e de' de at' at p.1 (sym ew) (subst (λ x. eqb x NO_WRAPPER ≡ false) ew nw))
+  ]
