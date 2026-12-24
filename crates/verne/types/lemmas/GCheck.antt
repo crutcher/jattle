@@ -1,0 +1,102 @@
+-- `check` passes, given its goals (#1230 layer 4d-v-c, the mechanical half).
+--
+-- After `intern_pass`, `check_find` looks each closing up by `Find`, and `FindsPass` (`GPass`) says
+-- that it is there. What is left is `Goals`: each binder's value a handle, above the closed lower bound
+-- and below the closed upper one, a leaf if the binder is diagonal; and `a` below the closed body.
+-- `check-of-goals` gives `check_find` from the two, and `check-ok` gives `check` from `Goals` alone, in
+-- a good store, over a run without type names.
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
+from Rattle.facts.specs.Lemmas.Triple use TripleE
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.types.types use Node, Decl, gstore-GNode, All, Find, Intern
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.GSets use close_at, step_opt, found_at, lb_ok, ub_ok, diag_ok, check_node, check_find, check, intern_pass
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.GIntern use Ext, ext-refl, Up, Good, Bad
+from Rattle.types.specs.Lemmas.GrowMem use GBelow, SBelow, ParamsBelow
+from Rattle.types.specs.Lemmas.GFind use CP
+from Rattle.types.specs.Lemmas.GPass use pass_plain, Finds, FindsNode, FindsOpt, FindsPass, EnvBelow, pass-plain
+
+-- ---- The goals
+
+abbrev pub GoalsNode : (List ℕ → List ℕ → ℕ → Type 0) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ
+    → gstore-GNode → Type 0
+GoalsNode R f F ds g σ (t ∷ env) a h (All x l u b) =
+  (ltb t (length F) ≡ true)
+  × ((c : ℕ) → close_at Find f ds g σ l F ≡ (done c, F) → is_sub F ds c t ≡ true)
+  × ((c : ℕ) → close_at Find f ds g σ u F ≡ (done c, F) → is_sub F ds t c ≡ true)
+  × (diag_ok F ds g b l t ≡ true) × R (t ∷ σ) env b
+GoalsNode R f F ds g σ [] a h x = (c : ℕ) → close_at Find (suc f) ds g σ h F ≡ (done c, F) → is_sub F ds a c ≡ true
+GoalsNode R f F ds g σ env a h x = ⊥
+
+abbrev pub GoalsOpt : (List ℕ → List ℕ → ℕ → Type 0) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ
+    → Option gstore-GNode → Type 0
+GoalsOpt R f F ds g σ env a h (some x) = GoalsNode R f F ds g σ env a h x
+GoalsOpt R f F ds g σ env a h none = ⊥
+
+abbrev pub Goals : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Goals zero F ds g σ env a h = ⊥
+Goals (suc f) F ds g σ env a h = GoalsOpt (λ σ2 env2 h2. Goals f F ds g σ2 env2 a h2) f F ds g σ env a h (get_elem? g h)
+
+-- ---- From the goals to `check_find`
+
+pub found-of : (m : St (List Node) ⊤ ℕ) (F : List Node) (c : ℕ) → m F ≡ (done c, F) → step_opt (m F).0 ≡ some c
+found-of m F c e = ap (λ z. step_opt z.0) e
+
+pub check-node-of : (RF RG : List ℕ → List ℕ → ℕ → Type 0) (RB : List ℕ → List ℕ → ℕ → Bool) (f : ℕ) (F : List Node) (ds : List Decl)
+    (g : List gstore-GNode) → ((σ2 env2 : List ℕ) (h2 : ℕ) → RF σ2 env2 h2 → RG σ2 env2 h2 → RB σ2 env2 h2 ≡ true)
+    → (σ env : List ℕ) (a h : ℕ) (x : gstore-GNode) → FindsNode RF f F ds g σ env h x → GoalsNode RG f F ds g σ env a h x
+    → check_node RB f F ds g σ env a h x ≡ true
+check-node-of RF RG RB f F ds g ih σ (t ∷ env) a h (All x l u b) fd gl =
+  let fl : found_at f ds g σ l F ≡ some fd.0.0 = found-of (close_at Find f ds g σ l) F fd.0.0 fd.0.1 in
+  let fu : found_at f ds g σ u F ≡ some fd.1.0 = found-of (close_at Find f ds g σ u) F fd.1.0 fd.1.1 in
+  let lo : lb_ok f F ds g σ l t ≡ true =
+    ap (λ o. elim o [ | some c ↦ is_sub F ds c t | none ↦ false ]) fl ∙ gl.1 fd.0.0 fd.0.1 in
+  let uo : ub_ok f F ds g σ u t ≡ true =
+    ap (λ o. elim o [ | some c ↦ is_sub F ds t c | none ↦ false ]) fu ∙ gl.2 fd.1.0 fd.1.1 in
+  let r : RB (t ∷ σ) env b ≡ true = ih (t ∷ σ) env b fd.2 gl.4 in
+  grind (gl.0, lo, uo, gl.3, r)
+check-node-of RF RG RB f F ds g ih σ [] a h x fd gl =
+  let fb : found_at (suc f) ds g σ h F ≡ some fd.0 = found-of (close_at Find (suc f) ds g σ h) F fd.0 fd.1 in
+  ap (λ o. elim o [ | some c ↦ is_sub F ds a c | none ↦ false ]) fb ∙ gl fd.0 fd.1
+check-node-of RF RG RB f F ds g ih σ env a h x fd gl = absurd gl
+
+pub check-of-goals : (f : ℕ) (F : List Node) (ds : List Decl) (g : List gstore-GNode) (σ env : List ℕ) (a h : ℕ)
+    → FindsPass f F ds g σ env h → Goals f F ds g σ env a h → check_find f F ds g σ env a h ≡ true
+check-of-goals zero F ds g σ env a h fd gl = absurd gl
+check-of-goals (suc f) F ds g σ env a h fd gl = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let RF : List ℕ → List ℕ → ℕ → Type 0 = λ σ2 env2 h2. FindsPass f F ds g σ2 env2 h2 in
+    let RG : List ℕ → List ℕ → ℕ → Type 0 = λ σ2 env2 h2. Goals f F ds g σ2 env2 a h2 in
+    let RB : List ℕ → List ℕ → ℕ → Bool = λ σ2 env2 h2. check_find f F ds g σ2 env2 a h2 in
+    let fd2 : FindsNode RF f F ds g σ env h y.0 = subst (λ o. FindsOpt RF f F ds g σ env h o) y.1 fd in
+    let gl2 : GoalsNode RG f F ds g σ env a h y.0 = subst (λ o. GoalsOpt RG f F ds g σ env a h o) y.1 gl in
+    let r = check-node-of RF RG RB f F ds g (λ σ2 env2 h2 p q. check-of-goals f F ds g σ2 env2 a h2 p q) σ env a h y.0 fd2 gl2 in
+    ap (λ o. elim o [ | some n ↦ check_node RB f F ds g σ env a h n | none ↦ false ]) y.1 ∙ r
+  | inr n0 ↦
+    let gl2 : GoalsOpt (λ σ2 env2 h2. Goals f F ds g σ2 env2 a h2) f F ds g σ env a h none =
+      subst (λ o. GoalsOpt (λ σ2 env2 h2. Goals f F ds g σ2 env2 a h2) f F ds g σ env a h o) n0 gl in
+    absurd gl2
+]
+
+-- ---- `check`, over a run without type names
+
+-- `check` passes on its goals in the store it ends in, when that store is good.
+pub check-ok : (ds : List Decl) (g : List gstore-GNode) (L0 : ℕ) → DeclsOk ds → ParamsBelow ds L0 → GBelow g L0
+    → (f : ℕ) (st : List Node) (env : List ℕ) (a b : ℕ) → pass_plain f g 0 env b ≡ true → EnvBelow env L0 → L0 ≤ length st
+    → Good ds (check f st ds g env a b).1 → Goals f (check f st ds g env a b).1 ds g [] env a b → (check f st ds g env a b).0 ≡ true
+check-ok ds g L0 ok pbd gb f st env a b pp eb lst gd gl =
+  let st2 = (intern_pass f ds g [] env b st).1 in
+  let cp : CP L0 [] st = (lst, λ k t at. absurd (grind (at))) in
+  elim (pass-plain ds g L0 ok pbd gb f [] env b 0 (grind) eb pp st cp) [
+    | inl d ↦ check-of-goals f st2 ds g [] env a b (d.2 st2 (ext-refl st2) gd) gl
+    | inr bd ↦ absurd (bd gd)
+  ]
