@@ -18,6 +18,10 @@ from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.GSets use put_a, close_at, try_env
 from Rattle.types.specs.Instances use same_param
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
+from RattleGenerated.Prelude use ◌⊎◌, ◌&&◌
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, tuple
+from Rattle.types.specs.GSets use memA
 
 -- The constraints, one entry per binder, innermost first: its pin, and its covariant parts.
 abbrev pub Cons : Type 0
@@ -179,3 +183,81 @@ sub_env st ds g a b =
       elim v.0 [ | done env ↦ try_env v.1 ds g env a b | stop e ↦ (GaveUp, v.1) ]
     | stop e ↦ (GaveUp, st)
   ]
+
+-- ---- The flat fragment, and where a value's parts sit (#1230 layer 4b)
+
+-- A flat parameter of an `App`: a value, or a type that is closed or a binder.
+abbrev pub flat_node : gstore-GNode → Bool
+flat_node (Closed c) = true
+flat_node (BVar k) = true
+flat_node n = false
+
+abbrev pub flat_arg : List gstore-GNode → gstore-GArg → Bool
+flat_arg g (GTy k) = elim (get_elem? g k) [ | some n ↦ flat_node n | none ↦ false ]
+flat_arg g x = true
+
+abbrev pub flat_args : List gstore-GNode → List gstore-GArg → Bool
+flat_args g [] = true
+flat_args g (x ∷ xs) = flat_arg g x && flat_args g xs
+
+-- The completeness claim's bodies: closed types, binders, tuples and `Vararg` tuples of them, and
+-- type names applied to flat parameters. No unions, `Type{…}` or inner binders, and no binder inside
+-- another type name's parameter (`Vector{Tuple{T}}`).
+abbrev pub frag_node : (ℕ → Bool) → List gstore-GNode → gstore-GNode → Bool
+frag_node F g (Closed c) = true
+frag_node F g (BVar k) = true
+frag_node F g (GTuple xs) = all_by F xs
+frag_node F g (GVararg xs t) = all_by F xs && F t
+frag_node F g (App w xs) = flat_args g xs
+frag_node F g n = false
+
+abbrev pub frag : ℕ → List gstore-GNode → ℕ → Bool
+frag zero g h = false
+frag (suc f) g h = elim (get_elem? g h) [ | some n ↦ frag_node (λ k. frag f g k) g n | none ↦ false ]
+
+-- `BVar k`'s values under `σ`, as `memG` gives them.
+abbrev pub in_bv : List Node → List Decl → List ℕ → ℕ → Value → Type 0
+in_bv st ds σ k v = elim (get_elem? σ k) [ | some t ↦ memA st ds v t ≡ true | none ↦ ⊥ ]
+
+-- `w` is a part of the tuple at a covariant position of the elements `xs`, `C` saying it for one.
+abbrev pub cov_list : (ℕ → Value → Type 0) → Values → List ℕ → Type 0
+cov_list C vnil xs = ⊥
+cov_list C (vcons u us) [] = ⊥
+cov_list C (vcons u us) (x ∷ xs) = C x u ⊎ cov_list C us xs
+
+abbrev pub cov_then : (ℕ → Value → Type 0) → Values → List ℕ → ℕ → Type 0
+cov_then C vnil xs t = ⊥
+cov_then C (vcons u us) [] t = C t u ⊎ cov_then C us [] t
+cov_then C (vcons u us) (x ∷ xs) t = C x u ⊎ cov_then C us xs t
+
+-- `w` is the part of `v` that node `n` puts at an occurrence of binder `k` outside any type name's
+-- parameters: `v` itself at `BVar k`, else a tuple element's part.
+abbrev pub cov_node : (ℕ → Value → Type 0) → ℕ → Value → Value → gstore-GNode → Type 0
+cov_node C k v w (BVar j) = (j ≡ k) × (v ≡ w)
+cov_node C k (tuple us) w (GTuple xs) = cov_list C us xs
+cov_node C k (tuple us) w (GVararg xs t) = cov_then C us xs t
+cov_node C k v w n = ⊥
+
+abbrev pub cov_at : ℕ → List gstore-GNode → ℕ → ℕ → Value → Value → Type 0
+cov_at zero g h k v w = ⊥
+cov_at (suc f) g h k v w = elim (get_elem? g h) [ | some n ↦ cov_node (λ x u. cov_at f g x k u w) k v w n | none ↦ ⊥ ]
+
+-- Binder `k` is a type name's parameter somewhere in the body.
+abbrev pub inv_args : List gstore-GNode → ℕ → List gstore-GArg → Type 0
+inv_args g k [] = ⊥
+inv_args g k (GTy x ∷ xs) = (get_elem? g x ≡ some (BVar k)) ⊎ inv_args g k xs
+inv_args g k (y ∷ xs) = inv_args g k xs
+
+abbrev pub inv_list : (ℕ → Type 0) → List ℕ → Type 0
+inv_list I [] = ⊥
+inv_list I (x ∷ xs) = I x ⊎ inv_list I xs
+
+abbrev pub inv_node : (ℕ → Type 0) → List gstore-GNode → ℕ → gstore-GNode → Type 0
+inv_node I g k (App w xs) = inv_args g k xs
+inv_node I g k (GTuple xs) = inv_list I xs
+inv_node I g k (GVararg xs t) = inv_list I xs ⊎ I t
+inv_node I g k n = ⊥
+
+abbrev pub inv_at : ℕ → List gstore-GNode → ℕ → ℕ → Type 0
+inv_at zero g h k = ⊥
+inv_at (suc f) g h k = elim (get_elem? g h) [ | some n ↦ inv_node (λ x. inv_at f g x k) g k n | none ↦ ⊥ ]
