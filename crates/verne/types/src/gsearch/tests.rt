@@ -1,0 +1,108 @@
+use super::{next_at, search};
+use crate::gsets::Verdict;
+use crate::builtins;
+use crate::builtins::{BOOL, INT64, NOTHING, FLOAT64, TYPENAME_ABSTRACTARRAY};
+use crate::gstore::{intern_g, GArg, GNode};
+use crate::testing::{handle, put};
+use crate::Node;
+use expect::{eq, expect_that_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+/// The values of a `Yes`, or none.
+fn yes_env(v: Verdict) -> Option<Vec<u32>>
+{
+    match v {
+        Verdict::Yes(env) => Some(env),
+        _ => None,
+    }
+}
+
+/// Whether the verdict is `GaveUp`.
+fn gave_up(v: Verdict) -> bool
+{
+    match v {
+        Verdict::GaveUp => true,
+        _ => false,
+    }
+}
+
+#[test]
+#[partial]
+fn the_next_choices_are_julias() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // No union met: no more choices.
+        expect_that_pure!(log, next_at(&[], &[]), eq(None));
+        // One binary union: the second member next, then none.
+        expect_that_pure!(log, next_at(&[], &[2]), eq(Some(vec![1])));
+        expect_that_pure!(log, next_at(&[1], &[2]), eq(None));
+        // Two: the deepest first, and a bumped position drops what follows it.
+        expect_that_pure!(log, next_at(&[], &[2, 3]), eq(Some(vec![0, 1])));
+        expect_that_pure!(log, next_at(&[0, 2], &[2, 3]), eq(Some(vec![1])));
+        expect_that_pure!(log, next_at(&[1, 2], &[2, 3]), eq(None));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn search_tries_julias_union_choices() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let bool_s = put(&mut s, Node::Nominal(BOOL))?;
+        let float_s = put(&mut s, Node::Nominal(FLOAT64))?;
+        let nothing_s = put(&mut s, Node::Nominal(NOTHING))?;
+        let int_float = put(&mut s, Node::Tuple(vec![int_s, float_s]))?;
+        let int_int = put(&mut s, Node::Tuple(vec![int_s, int_s]))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let float = handle(intern_g(&mut g, GNode::Closed(float_s)))?;
+        let nothing = handle(intern_g(&mut g, GNode::Closed(nothing_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let t = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        // Int <: Union{T,Nothing} where T: T = Int64 (the first choice).
+        let t_nothing = handle(intern_g(&mut g, GNode::GUnion(vec![t, nothing])))?;
+        let b1 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, t_nothing)))?;
+        // Int <: Union{Float64,T} where T: the first choice fails its check, the second gives T = Int64.
+        let float_t = handle(intern_g(&mut g, GNode::GUnion(vec![float, t])))?;
+        let b2 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, float_t)))?;
+        // Tuple{Int,Float64} <: Tuple{Union{T,Float64},Union{T,Float64}} where T: (T, T) fails the diagonal
+        // rule, (T, Float64) gives T = Int64.
+        let t_float = handle(intern_g(&mut g, GNode::GUnion(vec![t, float])))?;
+        let tup3 = handle(intern_g(&mut g, GNode::GTuple(vec![t_float, t_float])))?;
+        let b3 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, tup3)))?;
+        // Tuple{Int,Int} <: Union{Tuple{T,Float64},Tuple{Int,T}} where T: the second member, T = Int64.
+        let ts = handle(intern_g(&mut g, GNode::GTuple(vec![t, float])))?;
+        let it = handle(intern_g(&mut g, GNode::GTuple(vec![int, t])))?;
+        let either = handle(intern_g(&mut g, GNode::GUnion(vec![ts, it])))?;
+        let b4 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, either)))?;
+        // A body with no union: one try, as `sub_env`.
+        let tt = handle(intern_g(&mut g, GNode::GTuple(vec![t, t])))?;
+        let b5 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, tt)))?;
+        // A union in a type name's parameter is left to the match, which gives up.
+        let vec_u = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t_nothing), GArg::GInt(1)])))?;
+        let b6 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, vec_u)))?;
+        expect_that_pure!(log, yes_env(search(&mut s, &ds, &g, int_s, b1)), eq(Some(vec![int_s])));
+        expect_that_pure!(log, yes_env(search(&mut s, &ds, &g, int_s, b2)), eq(Some(vec![int_s])));
+        expect_that_pure!(log, yes_env(search(&mut s, &ds, &g, int_float, b3)), eq(Some(vec![int_s])));
+        expect_that_pure!(log, yes_env(search(&mut s, &ds, &g, int_int, b4)), eq(Some(vec![int_s])));
+        expect_that_pure!(log, yes_env(search(&mut s, &ds, &g, int_int, b5)), eq(Some(vec![int_s])));
+        expect_that_pure!(log, gave_up(search(&mut s, &ds, &g, int_float, b5)), eq(true));
+        expect_that_pure!(log, gave_up(search(&mut s, &ds, &g, int_s, b6)), eq(true));
+        // Bool <: Union{Float64,T} where T: T = Bool.
+        expect_that_pure!(log, yes_env(search(&mut s, &ds, &g, bool_s, b2)), eq(Some(vec![bool_s])));
+        Ok(())
+    }).finish()
+}

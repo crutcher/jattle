@@ -1,0 +1,64 @@
+-- The search keeps its promise (#1231 layer 1): every verdict of `search` is one that `try_env` gave
+-- in the store it leaves, against the original `b` in the original open store, or `GaveUp`. So a `Yes`
+-- holds by `try_env-ok` alone, whatever the choices and the scratch store were.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleGenerated.Prelude use ⊤, inl, inr
+from std.List use List, []
+from std.Option use Option, some, none
+from std.Path use refl, sym, subst, ◌≡◌
+from Rattle.types.types use Node, Decl, gstore-GNode, gsets-Verdict, Yes, No, GaveUp
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, step-cases
+from Rattle.facts.specs.Lemmas.Cases use dec_opt
+from Rattle.types.specs.Lemmas.GSets use try_env-ok
+from Rattle.types.specs.Lemmas.GMatch use Keeps_promise, gave_up-keeps
+use Rattle.types.specs.GSearch as sse
+use Rattle.types.specs.GMatch as sm
+from native.List use length
+
+-- A checked guess keeps its promise: `try_env`'s, or a give-up.
+pub check_guess-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (x : Step ⊤ (List ℕ)) (st : List Node)
+    → Keeps_promise ds g ρ a b (sse.check_guess ds g a b (x, st))
+check_guess-ok ds g ρ a b (done env) st = λ wf ok dc ui. try_env-ok st ds g ρ env a b wf ok dc ui
+check_guess-ok ds g ρ a b (stop e) st = gave_up-keeps ds g ρ a b st
+
+-- One try keeps its promise in the store it leaves.
+pub try_choice-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (cs : List ℕ)
+    → Keeps_promise ds g ρ a b ((sse.try_choice st ds g a b cs).0, (sse.try_choice st ds g a b cs).1)
+try_choice-ok st ds g ρ a b cs =
+  let pb = sm.peel (length g) g b in
+  let c = sse.choose (length g) cs pb.1 ([], g) in
+  elim (step-cases c.0) [
+    | inl cd ↦
+      let r = sse.check_guess ds g a b (sse.guess_in st ds c.1.1 pb.0 cd.0 a) in
+      let e : ((sse.try_choice st ds g a b cs).0, (sse.try_choice st ds g a b cs).1) ≡ r = grind (cd.1) in
+      subst (λ x. Keeps_promise ds g ρ a b x) (sym e) (check_guess-ok ds g ρ a b (sse.guess_in st ds c.1.1 pb.0 cd.0 a).0 (sse.guess_in st ds c.1.1 pb.0 cd.0 a).1)
+    | inr cs2 ↦
+      let e : ((sse.try_choice st ds g a b cs).0, (sse.try_choice st ds g a b cs).1) ≡ (GaveUp, st) = grind (cs2.1) in
+      subst (λ x. Keeps_promise ds g ρ a b x) (sym e) (gave_up-keeps ds g ρ a b st)
+  ]
+
+-- What follows a verdict keeps its promise if the verdict does and the rest does.
+pub go_on-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (v : gsets-Verdict) (st : List Node)
+    (k : List Node → gsets-Verdict × List Node) → Keeps_promise ds g ρ a b (v, st) → ((s2 : List Node) → Keeps_promise ds g ρ a b (k s2))
+    → Keeps_promise ds g ρ a b (sse.go_on v st k)
+go_on-ok ds g ρ a b GaveUp st k h hk = hk st
+go_on-ok ds g ρ a b (Yes env) st k h hk = h
+go_on-ok ds g ρ a b No st k h hk = h
+
+-- The search keeps its promise, at every budget and from every choice vector.
+pub search_at-ok : (n : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (cs : List ℕ)
+    → Keeps_promise ds g ρ a b (sse.search_at n st ds g a b cs)
+search_at-ok zero st ds g ρ a b cs = gave_up-keeps ds g ρ a b st
+search_at-ok (suc n) st ds g ρ a b cs =
+  let t = sse.try_choice st ds g a b cs in
+  go_on-ok ds g ρ a b t.0 t.1 (λ s2. elim (sse.next_at cs t.2) [ | some cs2 ↦ sse.search_at n s2 ds g a b cs2 | none ↦ (GaveUp, s2) ])
+    (try_choice-ok st ds g ρ a b cs)
+    (λ s2. elim (sse.next_at cs t.2) as (λ o. Keeps_promise ds g ρ a b (elim o [ | some cs2 ↦ sse.search_at n s2 ds g a b cs2 | none ↦ (GaveUp, s2) ])) [
+      | some cs2 ↦ search_at-ok n s2 ds g ρ a b cs2
+      | none ↦ gave_up-keeps ds g ρ a b s2
+    ])
+
+-- `search`'s verdict keeps its promise in the store it leaves.
+pub search-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → Keeps_promise ds g ρ a b (sse.search budget st ds g a b)
+search-ok budget st ds g ρ a b = search_at-ok budget st ds g ρ a b []

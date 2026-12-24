@@ -99,7 +99,7 @@ add("rfc: diagonal depends on bounds, Integer", "RFC 05, evidence, with Integer 
 add("rfc: diagonal without the bound", "RFC 05, evidence", Tuple{Number,Number}, Tuple{T,T} where T, false;
     verne = :gave_up, driver = "subenv 01000a0a22ff505022", why = "`sub_env` never says no yet")
 add("rfc: static parameter left unbound", "RFC 05, evidence, `g(x::Union{Int,T}) where T` at 1", Int, Union{Int,T} where T, true;
-    verne = :gave_up, driver = "subenv 010000ff005012", why = "`sub_env` gives up on a union with a variable (#1231)")
+    verne = :agree, driver = "subenv 010000ff005012", why = "the search's first choice, `Int`, leaves `T` at `Union{}`; rc1 leaves it unbound (#1231)")
 add("rfc: identity, the same object", "RFC 05, evidence (#1141; two objects are held out below)", Ref{Ref{Ref{W}} where IS<:W<:IS}, Ref{Ref{S}} where S, true;
     verne = :unposed, why = "$NO_DECL `Ref`; a `where` inside a parameter")
 
