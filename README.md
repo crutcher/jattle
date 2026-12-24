@@ -146,4 +146,5 @@ Reporting them upstream is [#245](https://github.com/crutcher/verne/issues/245).
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Then `bazel build //crates/verne/cli/verne` builds the
   binary, `bazel-bin/crates/verne/cli/verne/verne FILE.jl` runs a program, and
   `tools/shell/presubmit.sh` runs every check.
-- To work on it: [AGENTS.md](AGENTS.md) and [docs/PITFALLS.md](docs/PITFALLS.md).
+- To work on it: [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [STYLE.md](STYLE.md) and
+  [docs/PITFALLS.md](docs/PITFALLS.md).

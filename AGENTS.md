@@ -8,6 +8,8 @@ The plan and the process live in GitHub issues. Start at the pinned entry issue,
 lands, and how to pick up where the last session stopped (#39 holds the current state).
 [The meta-cycle](docs/META_CYCLE.md) maps what is done every time something happens, and what is done
 every so often (rechecks, tracker refreshes, parsimony scans, back-ports), with the evidence of each.
+How a change lands is [CONTRIBUTING.md](CONTRIBUTING.md); how code, tests, tools and prose are
+written is [STYLE.md](STYLE.md).
 
 ## Before writing code
 
@@ -112,6 +114,8 @@ issue.
   names what it waits for.
 - Work that turns up along the way becomes a new issue under the right milestone, linked from its
   epic. Don't keep plans in files.
+- Never commit to `main`, not even locally: every edit is on a local branch, made before the first
+  edit ([CONTRIBUTING.md](CONTRIBUTING.md#2-work-on-a-branch-never-on-main)).
 - A milestone is delivered as one stack of small pull requests (`gh stack`), each of which builds
   and proves on its own and closes its issue.
 - `tools/shell/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
