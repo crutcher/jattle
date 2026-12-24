@@ -28,6 +28,8 @@ The four constants are public, so that `tools/python/difftest_test.py` can read 
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): replayed choices draw zero, a shift as drawn and one at a limb's
+  edge; as properties, every `Nat` has at most `MAX_LIMBS` limbs and every shift is at most 400.
 - **Proofs:** the crate is `#![total]` and `#![never_panics]` (`nats()`' loop stops at 64 limbs), with
   `shifts()`'s `k ≤ 400`.
 - **Matched with difftest:** `tools/python/difftest_test.py`'s `test_nat_mix_matches_nat_testing` reads the
