@@ -112,7 +112,8 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 
 GitHub issues are the plan. Each milestone has an epic issue with a task list, and each task is an
 issue. How a change lands (picking an issue, a branch never on `main`, stacks, presubmit, merging) is
-[CONTRIBUTING.md](CONTRIBUTING.md).
+[CONTRIBUTING.md](CONTRIBUTING.md). Who may move work and how, including the PR labels and another
+author's PRs (Handoff and Float), is [FLOW.md](FLOW.md).
 
 - A milestone is delivered as one stack of small pull requests, each of which builds and proves on
   its own and closes its issue.
