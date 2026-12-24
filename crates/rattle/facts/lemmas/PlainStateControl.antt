@@ -1,0 +1,51 @@
+-- `PSt S` (PlainState.antt) as a `Control` monad (#838): the invariant rules for its bind and for
+-- `Control`'s loops over `pst-core`, as StateControl.antt has them for `St`. `Keeps R m` is State's: the
+-- end state is `R`-related to the start state, for any step `m : S → X × S`, a `PSt` included. A builder
+-- threaded through a pass (lowering's `Build`) proves "every step only appends" once per primitive, and
+-- its binds, `mapM`s and folds inherit it from these.
+from std.List use List, [], ◌∷◌
+from Rattle.facts.specs.Lemmas.Zoo use MonadCore
+from Rattle.facts.specs.Lemmas.State use Keeps
+from Rattle.facts.specs.Lemmas.PlainState use PSt, pst-core, get, gets, modify
+from Rattle.facts.specs.Lemmas.Control use mapM, mapM_, foldM
+
+-- `pure`, `get` and `gets` leave the state as it was.
+pub keeps-pst-pure : {S A : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → (a : A)
+    → Keeps R (MonadCore.pure (pst-core {S = S}) a)
+keeps-pst-pure R rf a s = rf s
+
+pub keeps-pst-gets : {S A : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → (f : S → A) → Keeps R (gets f)
+keeps-pst-gets R rf f s = rf s
+
+-- A change keeps `R` when each change it makes is `R`-related.
+pub keeps-pst-modify : {S : Type 0} (R : S → S → Type 0) → (f : S → S) → ((s : S) → R s (f s)) → Keeps R (modify f)
+keeps-pst-modify R f hf s = hf s
+
+-- A bind needs only transitivity: there is no stop to pass through.
+pub keeps-pst-bind : {S A B : Type 0} (R : S → S → Type 0) → ((a b c : S) → R a b → R b c → R a c)
+    → (m : PSt S A) (k : A → PSt S B) → Keeps R m → ((a : A) → Keeps R (k a))
+    → Keeps R (MonadCore.bind (pst-core {S = S}) m k)
+keeps-pst-bind R tr m k hm hk s = tr s (m s).1 (k (m s).0 (m s).1).1 (hm s) (hk (m s).0 (m s).1)
+
+-- The loops: with `R` reflexive (for the empty list) and transitive, `mapM`, `mapM_` and `foldM` keep
+-- it when each step does.
+pub keeps-pst-mapM : {S A B : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
+    → (f : A → PSt S B) → ((x : A) → Keeps R (f x)) → (xs : List A) → Keeps R (mapM (pst-core {S = S}) f xs)
+keeps-pst-mapM R rf tr f hf [] s = rf s
+keeps-pst-mapM {S = S} {B = B} R rf tr f hf (x ∷ xs) s =
+  keeps-pst-bind R tr (f x) (λ b. MonadCore.bind (pst-core {S = S}) (mapM (pst-core {S = S}) f xs) (λ bs. MonadCore.pure (pst-core {S = S}) (b ∷ bs)))
+    (hf x)
+    (λ b. keeps-pst-bind R tr (mapM (pst-core {S = S}) f xs) (λ bs. MonadCore.pure (pst-core {S = S}) (b ∷ bs))
+      (keeps-pst-mapM R rf tr f hf xs) (λ bs t. rf t)) s
+
+pub keeps-pst-mapM_ : {S A B : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
+    → (f : A → PSt S B) → ((x : A) → Keeps R (f x)) → (xs : List A) → Keeps R (mapM_ (pst-core {S = S}) f xs)
+keeps-pst-mapM_ R rf tr f hf [] s = rf s
+keeps-pst-mapM_ {S = S} R rf tr f hf (x ∷ xs) s =
+  keeps-pst-bind R tr (f x) (λ b. mapM_ (pst-core {S = S}) f xs) (hf x) (λ b. keeps-pst-mapM_ R rf tr f hf xs) s
+
+pub keeps-pst-foldM : {S A B : Type 0} (R : S → S → Type 0) → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c)
+    → (f : B → A → PSt S B) → ((z : B) (x : A) → Keeps R (f z x)) → (z : B) (xs : List A) → Keeps R (foldM (pst-core {S = S}) f z xs)
+keeps-pst-foldM R rf tr f hf z [] s = rf s
+keeps-pst-foldM {S = S} R rf tr f hf z (x ∷ xs) s =
+  keeps-pst-bind R tr (f z x) (λ z1. foldM (pst-core {S = S}) f z1 xs) (hf z x) (λ z1. keeps-pst-foldM R rf tr f hf z1 xs) s
