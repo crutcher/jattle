@@ -1,10 +1,14 @@
 # facts: general AnTT facts that crates share
 
-Lemmas about ℕ, its bits, lists, and binary64 floats, proved once and imported by any crate that needs them. The crate has
+Lemmas about ℕ, its bits, lists, and binary64 floats, and a library of functional-programming structure (state
+and its invariant rules, lenses, Haskell's class zoo, `Control.Monad`, Reader and Writer, containers defined by their
+laws), proved once and imported by any crate that needs them. The crate has
 no code: its lemmas are in `lemmas/`, which Rattle serves as `Rattle.facts.specs.Lemmas.*`.
 
+Its FP stack follows [ADR 0007](../../../adr/0007-fp-alignment-scope/README.md): standard structures, unified locally.
+
 **Use it when** a proof needs a fact about numbers, bits or lists that says nothing about your crate's
-own types. Search first: `tools/python/lemmas.py` searches this library together with AnTT's and Rattle's, so a
+own types, or a spec threads state, passes a context or appends output (see `State`, `Lens`, `Control`). Search first: `tools/python/lemmas.py` searches this library together with AnTT's and Rattle's, so a
 fact that AnTT already has isn't added here again.
 
 **Not for** facts about one crate's specs (limbs, tokens, trees): those stay in that crate, or in a domain
@@ -25,6 +29,13 @@ statement does.
 
 ## Modules
 
+**Haskell's names here.** `return`/`pure`: `ret` (State), `pure` (Zoo, `MonadCore`); `>>=`: `bind`
+(State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (StateControl,
+`each-is-mapM`) and its generalization to an applicative is Zoo's `traverse` (`list_traverse` with instance arguments);
+`mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`); `>=>`: `kcomp` (Control); `foldM`, `zipWithM`, `when`, `join`, …: Control; `StateT s (Either e)`: `St S E`;
+`Reader`, `Writer` (as a log in a state: `MonadWriter`), `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`: `Lens`, `Affine`, `Indexed`.
+
+
 | Module | What it holds |
 |---|---|
 | `Lists` | Facts about lists. |
@@ -35,6 +46,15 @@ statement does.
 | `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
+| `State` | State with a short circuit (`StateT S (Except E)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
+| `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad`, each `MonadCore` all three (`core-functor`, `core-applicative`, `core-monad`); `Semigroup` ⊂ `Monoid` with the list instances; `Foldable` and `Traversable` with `Id` (#838, #864). |
+| `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, the frame rule `keeps-zoom`, optional parts (`Affine`), and a part at each key (`Indexed`) (#838). |
+| `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
+| `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws (#864). |
+| `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
+| `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; lens's `magnify` (a read of the part a `Lens` sees) and `zoom-read` (a read run through `zoom` leaves the state as it was); the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
+| `PlainState` | The State monad without failure (`PSt S A = S → A × S`, Haskell's `State s`): `pst-core` (its laws by computation), `get`, `gets`, `modify`; the shape of a builder threaded through a pass (#864). |
+| `Writer` | The Writer monad as a log kept in a state (mtl's `MonadWriter`), through a `Lens`: `tell_at` (any `Semigroup`; `tell_at-get`, `tell_at-tell_at`, `tell_at-list`), and for list logs `listen_at`, `censor_at` over any action `S → X × S`, with `told`, `listen_at-tell`, `censor_at-tell`; the shape of output that only grows (eval's trace) (#864). |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -90,19 +110,6 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   - `word-fields b`: a word is its sign, field and digits; `float-fields x`: a float that `fits` is what its pattern's fields spell.
 - **`units`** (IEEE's `round`'s last step): `units-in` (in range it is `odd 54`) and `units-over` (past it, `inf`).
 
-## How it is checked
-
-Every lemma is proved, and the build checks each proof (`bazel build //crates/rattle/facts`). A lemma has no code
-for tests or mutation runs to exercise, so a mistake shows as a statement too weak to be useful.
-Before a lemma lands here, its first user has to use it.
-
-## Pitfalls
-
-- **Two `replicate`s, two `ℕ`s.** `std.List`'s `replicate` counts with `std`'s unary `ℕ`, which isn't
-  `Prim.Native.Nat`'s. Write facts against `native.List`, as the crates do.
-- **The 64 is a parameter.** `mod-low` and `count_ones-split` take the word width as an argument
-  (`mod-low x r b 64 …`), so they serve any width, not only limbs of 64 bits.
-
 ### `Fuel`
 - `fuel-stable F F' R R' N s s' ag f g a h`: `F f a h ≡ F' g a h` for `h < N` and fuels `f`, `g` above `h`,
   when `F (suc f) a h ≡ R (F f) a h` and `F'`'s likewise below `N` (`Steps`), and `R` and `R'` agree at
@@ -117,6 +124,91 @@ Before a lemma lands here, its first user has to use it.
   `elim (dec …) [ | inl yes ↦ … | inr no ↦ … ]` with the case's equation in hand (#628). The `types`,
   `ir` and `syntax` crates had written them again, `dec_opt` once for each type it split.
 
+### `State`
+- **What it is:** a spec that threads a state by hand (`let r = f s in … r.1`), with a type of its own
+  for "stopped" (reval's `Flow`, `Vals`), is this monad written out. `St S E A = S → Step E A × S`; a
+  `Step` is `done a` or `stop e`, and a stop passes through `bind`.
+- **Combinators:** `ret`, `throw`, `get`, `put`, `modify`, `bind` (through `bind_step`, bind on an
+  outcome already reached), `fmap`, `map_step` (`Step E` as a functor), `each`, which is `mapM`, and `each_`, which is `mapM_` (no list
+  built; `each_-each` says it is `each` with the results dropped, and `keeps-each_` keeps invariants).
+- **Laws, pointwise:** `left-id` (by `refl`), `right-id` and `assoc` (by cases on the step), with
+  `-step` forms for an outcome already reached.
+- **Invariants:** `Keeps R m`, for any step `m : S → X × S`: the end state is `R`-related to the start state. For `R` reflexive and
+  transitive, `keeps-ret`, `keeps-throw`, `keeps-bind` and `keeps-each` prove it from the parts, so a
+  spec built from these needs no invariant lemma of its own. `Same N` (a measure unchanged) is the
+  commonest `R`, with `same-refl` and `same-trans`.
+- **Through a view:** a spec whose outcome type is its own (reval's `Flow`) binds through a view
+  `A → Option B` instead of converting to `Step`: `bind_view`, `cons_view` and `each_view`, with
+  `keeps-bind-view` and `keeps-each-view`. They compute as the hand-written splits did, so proofs by
+  `refl` keep working. A catch is a bind through another view (reval's `loop_view`). Binds through one view
+  associate (`bind-view-assoc`).
+- **A `Step` carrier:** `step_value` and `step_split` are `Step`'s own view and split, for a spec whose
+  carrier is a `Step` (an outcome that is `Step Exception Value`, and a list of values gathered so).
+- **Through a split:** a carrier with its own stops binds through `R → A ⊎ Q` (`bind_split`, with
+  `keeps-split-step`). A carrier that is a `Step` with richer stops (`Step Stop A`, its cases named by
+  pattern abbrevs) needs no split: it is `St` itself, and `st-core` its monad.
+- **Not here:** the bridges from a crate's own carriers (`lower`'s `proofs/RevalMonad.antt`). Those
+  live in that crate. #838 has the design.
+
+### `Zoo`
+
+- **What it is:** the functional-programming classes as records of operations and laws. Each class is
+  indexed by the one below it (`Applicative F fu`, `Monad M fu af`), with coherence laws (`fmap-ap`,
+  `ap-bind`), so Haskell's gap between `Applicative` and `Monad` can't open. `MonadCore` builds all
+  three from `pure` and `bind`, every law derived (`core-functor`, `core-applicative` through the
+  `rr-*` laws, `core-monad`): `st-core`, `pst-core` and `reader-core` are each a lawful functor,
+  applicative and monad by these.
+- **Instances:** `list-semigroup` (its `<>` is `++`, `list-<>`) and `list-monoid`; `Id` and `id-functor`,
+  `id-applicative`.
+- **Traversing:** `Foldable`; `Traversable T fu`, indexed by its functor, with `t-identity` and
+  `fmap-traverse`; for lists, `list_traverse` (`traverse`), with `list-t-identity` and
+  `list-fmap-traverse` (`fmap` is `traverse` in `Id`). `Sequence` builds its instances from these.
+- **Trimmed (#864):** the classes and instances nothing used (`Category`/`Arrow`/`Kleisli`, `Valid`,
+  `Option`'s instances, `Const`, `traverse_`, the rewrite rules and stream fusion) were removed; git
+  history has them.
+- **Friction:** a class's carrier is given explicitly; instances are opaque, so a module that needs one's
+  insides cites a lemma proved beside it (`id-fmap`, `list-fmap`, `list-<>`); implicits are bound by name in clauses (`{W = W}`).
+
+### `Lens`
+
+- **What it is:** a `Lens S A` names a part `A` of a state `S`: `get` and `set`, with get-set, set-get
+  and set-set. `compose` gives a part of a part, `over` the part changed by a function.
+- **The frame rule:** `zoom l m` runs an action on the part alone, and `keeps-zoom` says it keeps any
+  measure of the state that setting the part doesn't change. `lower`'s reval runs builtins and global
+  stores as zooms through its process (`process_lens`), so their "the locals keep their length" lemmas
+  are one line each.
+- **Optional parts:** `Affine S A` is at most one `A` in an `S` (an index that may be out of range):
+  `preview`, and `set`, which changes nothing where nothing is, with a lens's laws weakened by that
+  "if". Every lens is one (`lens-affine`).
+- **`Indexed`, the weaker class:** a part at each key that may be absent (lens's `Ixed`): read or
+  replace, never add or remove a key. Beyond `Affine`'s laws, a set at one key leaves every other.
+  Every sequence is one (`seq-indexed`), and so is a list by
+  position over native `get_elem?` and `set` (`list-indexed`): reval's locals (`local_ix`).
+- **Making one:** a lens that a spec computes through is an `abbrev`.
+### `Sequence`
+
+- **What it is:** a functor `T` with `toList` and `fromList` inverse each way, and `toList` taking `fmap`
+  to `map`. The rest is derived from those laws alone: `seq-traversable`, `seq-foldable`, `seq_length`,
+  `seq_ix` (an index as an optional part), and `seq_cons`/`seq_uncons` with `uncons-cons` and
+  `cons-uncons`.
+- **Instances:** `list-sequence`, `rev-sequence` (a list kept reversed: a `Vec` used as a stack), and
+  `clist-sequence` (a cons list of its own).
+- **Lengths:** `ix-set-length`: a native `set` never changes a list's length.
+- **An element changed:** `ix_modify f i` (the index's `over`; past the end, nothing), with `ix-modify-set`,
+  `-past` and `-other`. syntax's `modify` is it (`modify-is-ix`).
+- **Two lists alike:** `Forall2 R`, a recursive `Forall₂` that computes on the lists, with `forall2-refl`,
+  `-len`, `-drop`, `-take` and `-set`. syntax's `Shapes` is `Forall2 SameShape`.
+
+### `Control`
+
+- **What it is:** Haskell's `Control.Monad`, generic over Zoo's `MonadCore`. `forever` is left out (not
+  total).
+- **Laws:** `join-pure`, `join-fmap-pure`; Kleisli identity and associativity (`kcomp-*`); `when-true`,
+  `when-false`; `mapM-sequence`; `mapM-snoc`; `mapM_-mapM` (and State's `each_-each`, from it); `foldM-append` (a fold over `xs ++ ys` is the two folds); and, against
+  plain reference functions, `filterM-pure` (`filter_b`) and `zipWithM-pure` (`zip_with`).
+- **On `St` (module `StateControl`, so `Control` depends on Zoo alone):** `st-core` makes `St S E` a `MonadCore` (an `abbrev`, so the combinators compute as `St`'s
+  binds), with `keeps-mapM`, `keeps-foldM`, `keeps-zipWithM` and `keeps-when`.
+
 ### `Bytes` and `BytesLaws`
 - `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`
   (an alias, so the crates that compare names keep their name for it), base's symbols' names, and the
@@ -128,3 +220,16 @@ Before a lemma lands here, its first user has to use it.
 - `Bytes` uses no core lemma, so `tools/shell/spec_check.sh` can check lexer's spec, which imports it;
   the laws that use core lemmas are in `BytesLaws`.
 
+## How it is checked
+
+Every lemma is proved, and the build checks each proof (`bazel build //crates/rattle/facts`). A lemma has no code
+for tests or mutation runs to exercise, so a mistake shows as a statement too weak to be useful.
+Before a lemma lands here, its first user has to use it. (The functional-programming modules, #838 and #864, are
+library API with their laws: not every piece has a user yet.)
+
+## Pitfalls
+
+- **Two `replicate`s, two `ℕ`s.** `std.List`'s `replicate` counts with `std`'s unary `ℕ`, which isn't
+  `Prim.Native.Nat`'s. Write facts against `native.List`, as the crates do.
+- **The 64 is a parameter.** `mod-low` and `count_ones-split` take the word width as an argument
+  (`mod-low x r b 64 …`), so they serve any width, not only limbs of 64 bits.

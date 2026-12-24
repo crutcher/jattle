@@ -8,6 +8,11 @@ from native.List use length, lengths, set
 from std.List use List, [], ◌∷◌, ◌++◌
 from text.TextBytes use bytes
 from std.Path use ap
+from Rattle.facts.specs.Lemmas.Lens use keeps-zoom
+from Rattle.facts.specs.Lemmas.Sequence use ix-set-length
+from Rattle.facts.specs.Lemmas.StateControl use keeps-mapM
+from Rattle.facts.specs.Lemmas.State use Keeps as KeepsSt, keeps-view-cons, keeps-view-step, keeps-split-step, bind_view, Same, same-refl, same-trans
+from Rattle.facts.specs.Lemmas.Control use mapM
 from std.Bool use cond, not, ◌&&◌
 from native.Bool use eqb
 from std.Option use none, some, Option
@@ -17,6 +22,8 @@ from std.Path use refl, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, bool, nothing, int
 from std.Bool use Bool
 use Rattle.lower.specs.Reval as rv
+use Rattle.eval.specs.Reflect as rf
+from Rattle.eval.specs.Process use Process, find, assignable, assign, set_globals, assign_error
 use Rattle.lower.specs.Scopes as sc
 use Rattle.lower.specs.Lower as lw
 from Rattle.lower.crate.proofs.Reval use init-other
@@ -27,22 +34,14 @@ abbrev pub N : rv.RState → ℕ
 N s = length (rv.RState.locals s)
 
 -- A runner that keeps the number of locals.
+-- Each node's evaluation keeps the count (facts' `Keeps`, by `Same N`).
 abbrev pub Keeps : (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Type 0
-Keeps go = (c : rv.RCtx) (r : Res) (s : rv.RState) → N (go c r s).1 ≡ N s
-
-pub then-len : (x : rv.Flow) (t : rv.RState) (k : Value → rv.RState → rv.Flow × rv.RState)
-    → ((v : Value) (t' : rv.RState) → N (k v t').1 ≡ N t') → N (rv.then_r (x, t) k).1 ≡ N t
-then-len (rv.value v) t k hk = hk v t
-then-len (rv.threw y) t k hk = refl
-then-len rv.broke t k hk = refl
-then-len rv.continued t k hk = refl
-then-len (rv.returned v) t k hk = refl
-then-len rv.starved t k hk = refl
+Keeps go = (c : rv.RCtx) (r : Res) → KeepsSt (Same N) (go c r)
 
 -- `then_r` of a pair, its parts named.
 pub then-len2 : (r : rv.Flow × rv.RState) (k : Value → rv.RState → rv.Flow × rv.RState) (t : rv.RState)
     → N r.1 ≡ N t → ((v : Value) (t' : rv.RState) → N (k v t').1 ≡ N t') → N (rv.then_r r k).1 ≡ N t
-then-len2 r k t hr hk = grind (then-len r.0 r.1 k hk, hr)
+then-len2 r k t hr hk = keeps-view-step (Same N) (same-trans N) (rv.flow_value r.0) r t k hr hk
 
 pub decide-len : (v : Value) (a o : rv.RState → rv.Flow × rv.RState) (t : rv.RState)
     → ((t' : rv.RState) → N (a t').1 ≡ N t') → ((t' : rv.RState) → N (o t').1 ≡ N t') → N (rv.decide_r v a o t).1 ≡ N t
@@ -50,56 +49,49 @@ decide-len (bool true) a o t ha ho = ha t
 decide-len (bool false) a o t ha ho = ho t
 decide-len other a o t ha ho = grind
 
+-- A builtin acts on the process alone (`invoke_r` is a `zoom` through `process_lens`), and setting the
+-- process leaves the locals: the frame rule (#838).
 pub invoke-len : (n : List ℕ) (vs : List Value) (t : rv.RState) → N (rv.invoke_r n vs t).1 ≡ N t
-invoke-len n vs t = refl
+invoke-len n vs t = keeps-zoom rv.process_lens N (λ p s. refl)
+  (λ p. (rv.flow_of (rf.run_builtin n vs p).0, (rf.run_builtin n vs p).1)) t
 
 pub call_vals-len : (n : List ℕ) (vv : rv.Vals) (t : rv.RState) → N (rv.call_vals n (vv, t)).1 ≡ N t
-call_vals-len n (rv.got vs) t = refl
-call_vals-len n (rv.stopped x) t = refl
+call_vals-len n vv t = keeps-split-step (Same N) (same-refl N) (rv.vals_split vv) t (λ vs u. rv.invoke_r n vs u)
+  (λ vs u. invoke-len n vs u)
 
--- `with_value` keeps the state (#826).
+-- `with_value` keeps the state (#826): it is a bind through the flow view, so the library's rule.
 pub with_value-state : (v : Value) (fl : rv.Flow) (t : rv.RState) → (rv.with_value v (fl, t)).1 ≡ t
-with_value-state v (rv.value w) t = refl
-with_value-state v (rv.threw y) t = refl
-with_value-state v rv.broke t = refl
-with_value-state v rv.continued t = refl
-with_value-state v (rv.returned w) t = refl
-with_value-state v rv.starved t = refl
+with_value-state v fl t = keeps-view-step (λ a b. b ≡ a) (λ a b c p q. q ∙ p) (rv.flow_value fl) (fl, t) t (λ w s. (rv.value v, s)) refl (λ w u. refl)
 
 pub set_vals-len : (vv : rv.Vals) (t : rv.RState) → N (rv.set_vals (vv, t)).1 ≡ N t
-set_vals-len (rv.got vs) t =
-  let p = rv.invoke_r (bytes "setproperty!") vs t in
-  let e : (rv.with_value (rv.third_v vs) p).1 ≡ p.1 = with_value-state (rv.third_v vs) p.0 p.1 in
-  ap N e
-set_vals-len (rv.stopped x) t = refl
+set_vals-len vv t = keeps-split-step (Same N) (same-refl N) (rv.vals_split vv) t
+  (λ vs u. rv.with_value (rv.third_v vs) (rv.invoke_r (bytes "setproperty!") vs u))
+  (λ vs u. ap N (with_value-state (rv.third_v vs) (rv.invoke_r (bytes "setproperty!") vs u).0 (rv.invoke_r (bytes "setproperty!") vs u).1)
+    ∙ invoke-len (bytes "setproperty!") vs u)
+
+-- One element, then the rest's values (`cons_r`, a bind through `flow_split`): keeps the count when both do.
+pub cons-len : (r : rv.Flow × rv.RState) (rest : rv.RState → rv.Vals × rv.RState) (t : rv.RState)
+    → N r.1 ≡ N t → ((u : rv.RState) → N (rest u).1 ≡ N u) → N (rv.cons_r r rest).1 ≡ N t
+cons-len r rest t hr hrest =
+  keeps-split-step (Same N) (same-refl N) (rv.flow_split r.0) r.1 (λ v s1. (rv.cons_vals v (rest s1).0, (rest s1).1)) (λ v u. hrest u) ∙ hr
 
 pub values-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.values_r go c args t).1 ≡ N t
-values-len go hg c [] t = refl
-values-len go hg c (x ∷ xs) t =
-  elim (go c x t).0 as (λ fl. (go c x t).0 ≡ fl → N (rv.values_r go c (x ∷ xs) t).1 ≡ N t) [
-    | rv.value v ↦ λ e. grind (e, values-len go hg c xs (go c x t).1, hg c x t)
-    | other ↦ λ e. grind (e, hg c x t)
-  ] refl
+-- `values_r` is `Control`'s `mapM` over facts' `State` monad (#864): facts' `keeps-mapM`.
+values-len go hg c args t = keeps-mapM (Same N) (same-refl N) (same-trans N) (go c) (hg c) args t
 
 pub seq-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.seq_r go c args t).1 ≡ N t
 seq-len go hg c [] t = refl
 seq-len go hg c (x ∷ []) t = hg c x t
-seq-len go hg c (x ∷ y ∷ zs) t =
-  elim (go c x t).0 as (λ fl. (go c x t).0 ≡ fl → N (rv.seq_r go c (x ∷ y ∷ zs) t).1 ≡ N t) [
-    | rv.value v ↦ λ e. grind (e, seq-len go hg c (y ∷ zs) (go c x t).1, hg c x t)
-    | other ↦ λ e. grind (e, hg c x t)
-  ] refl
+seq-len go hg c (x ∷ y ∷ zs) t = then-len2 (go c x t) _ t (hg c x t) (λ v s1. seq-len go hg c (y ∷ zs) s1)
 
 pub indices-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (tv : Value) (k m : ℕ) (args : List Res) (t : rv.RState) → N (rv.indices_r go c tv k m args t).1 ≡ N t
 indices-len go hg c tv k m [] t = refl
 indices-len go hg c tv k m (i ∷ is) t =
-  elim (go (rv.at_index_r c tv k m) i t).0 as (λ fl. (go (rv.at_index_r c tv k m) i t).0 ≡ fl → N (rv.indices_r go c tv k m (i ∷ is) t).1 ≡ N t) [
-    | rv.value v ↦ λ e. grind (e, indices-len go hg c tv (lw.sat_add k 1) m is (go (rv.at_index_r c tv k m) i t).1, hg (rv.at_index_r c tv k m) i t)
-    | other ↦ λ e. grind (e, hg (rv.at_index_r c tv k m) i t)
-  ] refl
+  cons-len (go (rv.at_index_r c tv k m) i t) (rv.indices_r go c tv (lw.sat_add k 1) m is) t (hg (rv.at_index_r c tv k m) i t)
+    (λ u. indices-len go hg c tv (lw.sat_add k 1) m is u)
 
 pub links-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (prev tv : Value) (args : List Res) (t : rv.RState) → N (rv.links_r go c prev tv args t).1 ≡ N t
@@ -113,36 +105,20 @@ links-len go hg c prev tv (op ∷ z ∷ rest) t =
     (λ s1. refl)
 links-len go hg c prev tv (op ∷ []) t = decide-len tv (λ s1. (rv.threw _, s1)) (λ s1. (rv.value (bool false), s1)) t (λ s1. refl) (λ s1. refl)
 
--- A keyword call's passes keep it (#436).
-abbrev pub PN : rv.Prep × rv.RState → ℕ
-PN r = N r.1
-
-pub add-kw-len : (x : rv.RArg) (r : rv.Prep × rv.RState) → PN (rv.add_kw_r x r) ≡ PN r
-add-kw-len x (rv.prepped ks ps, s) = refl
-add-kw-len x (rv.halted f, s) = refl
-
-pub add-pos-len : (x : rv.RArg) (r : rv.Prep × rv.RState) → PN (rv.add_pos_r x r) ≡ PN r
-add-pos-len x (rv.prepped ks ps, s) = refl
-add-pos-len x (rv.halted f, s) = refl
-
 pub prep-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (items : List lw.CallArg) (t : rv.RState) → N (rv.prep_r go c items t).1 ≡ N t
 prep-len go hg c [] t = refl
 prep-len go hg c (lw.i_kw v ∷ xs) t =
   elim (lw.is_simple v) as (λ q. lw.is_simple v ≡ q → N (rv.prep_r go c (lw.i_kw v ∷ xs) t).1 ≡ N t) [
-    | true ↦ λ e. grind (e, add-kw-len (rv.rlater v) (rv.prep_r go c xs t), prep-len go hg c xs t)
-    | false ↦ λ e. elim (go c v t).0 as (λ fl. (go c v t).0 ≡ fl → N (rv.prep_r go c (lw.i_kw v ∷ xs) t).1 ≡ N t) [
-        | rv.value w ↦ λ e2. grind (e, e2, add-kw-len (rv.rnow w) (rv.prep_r go c xs (go c v t).1), prep-len go hg c xs (go c v t).1, hg c v t)
-        | other ↦ λ e2. grind (e, e2, hg c v t)
-      ] refl
+    | true ↦ λ e. grind (e, prep-len go hg c xs t)
+    | false ↦ λ e. grind (e, keeps-view-cons (Same N) (same-trans N) (rv.flow_value (go c v t).0) (λ w q. rv.kw_add (rv.rnow w) q) (λ f. rv.stop_prep f)
+        (go c v t) (rv.prep_r go c xs) t (hg c v t) (λ u. prep-len go hg c xs u))
   ] refl
 prep-len go hg c (lw.i_pos a ∷ xs) t =
   elim (lw.is_simple a) as (λ q. lw.is_simple a ≡ q → N (rv.prep_r go c (lw.i_pos a ∷ xs) t).1 ≡ N t) [
-    | true ↦ λ e. grind (e, add-pos-len (rv.rlater a) (rv.prep_r go c xs t), prep-len go hg c xs t)
-    | false ↦ λ e. elim (go c a t).0 as (λ fl. (go c a t).0 ≡ fl → N (rv.prep_r go c (lw.i_pos a ∷ xs) t).1 ≡ N t) [
-        | rv.value w ↦ λ e2. grind (e, e2, add-pos-len (rv.rnow w) (rv.prep_r go c xs (go c a t).1), prep-len go hg c xs (go c a t).1, hg c a t)
-        | other ↦ λ e2. grind (e, e2, hg c a t)
-      ] refl
+    | true ↦ λ e. grind (e, prep-len go hg c xs t)
+    | false ↦ λ e. grind (e, keeps-view-cons (Same N) (same-trans N) (rv.flow_value (go c a t).0) (λ w q. rv.pos_add (rv.rnow w) q) (λ f. rv.stop_prep f)
+        (go c a t) (rv.prep_r go c xs) t (hg c a t) (λ u. prep-len go hg c xs u))
   ] refl
 prep-len go hg c (lw.i_blk es ∷ xs) t = prep-len go hg c xs t
 
@@ -151,43 +127,27 @@ pub args-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) →
 args-len go hg c [] t = refl
 args-len go hg c (rv.rnow v ∷ xs) t = args-len go hg c xs t
 args-len go hg c (rv.rlater a ∷ xs) t =
-  elim (go c a t).0 as (λ fl. (go c a t).0 ≡ fl → N (rv.args_r go c (rv.rlater a ∷ xs) t).1 ≡ N t) [
-    | rv.value v ↦ λ e. grind (e, args-len go hg c xs (go c a t).1, hg c a t)
-    | other ↦ λ e. grind (e, hg c a t)
-  ] refl
+  cons-len (go c a t) (rv.args_r go c xs) t (hg c a t) (λ u. args-len go hg c xs u)
 
 pub kw-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (f : List ℕ) (items : List lw.CallArg) (t : rv.RState) → N (rv.kw_r go c f items t).1 ≡ N t
 kw-len go hg c f items t =
+  -- Each stage binds the last one's result (`bind_split`, `then_vals`, `then_r`), so each is the
+  -- library's rule over the parts' lemmas.
   let P = rv.prep_r go c items t in
-  let pl = prep-len go hg c items t in
-  elim P.0 as (λ q. P.0 ≡ q → N (rv.kw_r go c f items t).1 ≡ N t) [
-    | rv.halted fl ↦ λ e. grind (e, pl)
-    | rv.prepped ks ps ↦ λ e.
-        let KI = rv.args_r go c ks P.1 in
-        let kl = args-len go hg c ks P.1 in
-        elim KI.0 as (λ q2. KI.0 ≡ q2 → N (rv.kw_r go c f items t).1 ≡ N t) [
-          | rv.stopped fl ↦ λ e2. grind (e, e2, pl, kl)
-          | rv.got kv ↦ λ e2.
-              let KB = rv.values_r go c (lw.blocks_of items) KI.1 in
-              let bl = values-len go hg c (lw.blocks_of items) KI.1 in
-              elim KB.0 as (λ q3. KB.0 ≡ q3 → N (rv.kw_r go c f items t).1 ≡ N t) [
-                | rv.stopped fl ↦ λ e3. grind (e, e2, e3, pl, kl, bl)
-                | rv.got bv ↦ λ e3.
-                    let NT = rv.invoke_r (bytes "tuple") (kv ++ bv) KB.1 in
-                    elim NT.0 as (λ q4. NT.0 ≡ q4 → N (rv.kw_r go c f items t).1 ≡ N t) [
-                      | rv.value tt2 ↦ λ e4.
-                          let RP = rv.args_r go c ps NT.1 in
-                          let rl = args-len go hg c ps NT.1 in
-                          elim RP.0 as (λ q5. RP.0 ≡ q5 → N (rv.kw_r go c f items t).1 ≡ N t) [
-                            | rv.stopped fl ↦ λ e5. grind (e, e2, e3, e4, e5, pl, kl, bl, rl)
-                            | rv.got pv ↦ λ e5. grind (e, e2, e3, e4, e5, pl, kl, bl, rl)
-                          ] refl
-                      | other ↦ λ e4. grind (e, e2, e3, e4, pl, kl, bl)
-                    ] refl
-              ] refl
-        ] refl
-  ] refl
+  keeps-split-step (Same N) (same-refl N) (rv.flow_split P.0) P.1 _
+    (λ kp s1.
+      let KI = rv.args_r go c kp.0 s1 in
+      keeps-split-step (Same N) (same-refl N) (rv.vals_split KI.0) KI.1 _
+        (λ kv s2.
+          let KB = rv.values_r go c (lw.blocks_of items) s2 in
+          keeps-split-step (Same N) (same-refl N) (rv.vals_split KB.0) KB.1 _
+            (λ bv s3. then-len2 (rv.invoke_r (bytes "tuple") (kv ++ bv) s3) _ s3 (invoke-len (bytes "tuple") (kv ++ bv) s3)
+              (λ t2 s4. keeps-split-step (Same N) (same-refl N) (rv.vals_split (rv.args_r go c kp.1 s4).0) (rv.args_r go c kp.1 s4).1 _
+                 (λ pv u. refl) ∙ args-len go hg c kp.1 s4))
+          ∙ values-len go hg c (lw.blocks_of items) s2)
+      ∙ args-len go hg c kp.0 s1)
+  ∙ prep-len go hg c items t
 
 pub call-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.call_r go c args t).1 ≡ N t
@@ -209,10 +169,9 @@ pub ref-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → 
     → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.ref_r go c args t).1 ≡ N t
 ref-len go hg c [] t = refl
 ref-len go hg c (x ∷ is) t =
-  elim (go c x t).0 as (λ fl. (go c x t).0 ≡ fl → N (rv.ref_r go c (x ∷ is) t).1 ≡ N t) [
-    | rv.value tv ↦ λ e. grind (e, hg c x t, indices-len go hg c tv 1 (length is) is (go c x t).1)
-    | other ↦ λ e. grind (e, hg c x t)
-  ] refl
+  then-len2 (go c x t) _ t (hg c x t) (λ tv s1.
+    call_vals-len (bytes "getindex") (rv.cons_vals tv (rv.indices_r go c tv 1 (length is) is s1).0) (rv.indices_r go c tv 1 (length is) is s1).1
+    ∙ indices-len go hg c tv 1 (length is) is s1)
 
 pub global-len : (x : List ℕ) (c : rv.RCtx) (t : rv.RState) → N (rv.global_r x c t).1 ≡ N t
 global-len x c t = grind
@@ -245,28 +204,24 @@ if-len go hg c other t = grind
 pub return-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.return_r go c args t).1 ≡ N t
 return-len go hg c [] t = refl
-return-len go hg c (x ∷ xs) t = then-len2 (go c x t) _ t (hg c x t) (λ v s1. refl)
+return-len go hg c (x ∷ xs) t = then-len2 (go c x t) (λ v s1. (rv.returned v, s1)) t (hg c x t) (λ v s1. refl)
 
--- One iteration's body, as `while_r` runs it.
-abbrev pub after_body : ℕ → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → Res → Res → rv.RState → rv.Flow × rv.RState
-after_body fuel go c k body s1 = elim (go (rv.in_loop_r c) body s1).0 [
-    | rv.value w ↦ rv.while_r fuel go c k body (go (rv.in_loop_r c) body s1).1
-    | rv.continued ↦ rv.while_r fuel go c k body (go (rv.in_loop_r c) body s1).1
-    | rv.broke ↦ (rv.value nothing, (go (rv.in_loop_r c) body s1).1)
-    | other ↦ (other, (go (rv.in_loop_r c) body s1).1)
-  ]
+-- A loop's next step keeps the count when both ways on do (#838: loops through `bind_view`).
+pub loop-next-len : (nx : rv.LoopNext) (a l : rv.RState → rv.Flow × rv.RState)
+    → ((u : rv.RState) → N (a u).1 ≡ N u) → ((u : rv.RState) → N (l u).1 ≡ N u) → (u : rv.RState) → N (rv.loop_next nx a l u).1 ≡ N u
+loop-next-len rv.again a l ha hl u = ha u
+loop-next-len rv.leave a l ha hl u = hl u
 
 pub while-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (k body : Res) (t : rv.RState) → N (rv.while_r fuel go c k body t).1 ≡ N t
 while-len zero go hg c k body t = refl
 while-len (suc fuel) go hg c k body t =
-  let ab : (s1 : rv.RState) → N (after_body fuel go c k body s1).1 ≡ N s1 = λ s1.
-    elim (go (rv.in_loop_r c) body s1).0 as (λ fl. (go (rv.in_loop_r c) body s1).0 ≡ fl → N (after_body fuel go c k body s1).1 ≡ N s1) [
-      | rv.value w ↦ λ e. grind (e, while-len fuel go hg c k body (go (rv.in_loop_r c) body s1).1, hg (rv.in_loop_r c) body s1)
-      | rv.continued ↦ λ e. grind (e, while-len fuel go hg c k body (go (rv.in_loop_r c) body s1).1, hg (rv.in_loop_r c) body s1)
-      | other ↦ λ e. grind (e, hg (rv.in_loop_r c) body s1)
-    ] refl in
-  then-len2 (go c k t) _ t (hg c k t) (λ v s1. decide-len v (after_body fuel go c k body) (λ s2. (rv.value nothing, s2)) s1 ab (λ s2. refl))
+  let K = λ (nx : rv.LoopNext). rv.loop_next nx (rv.while_r fuel go c k body) (λ s2. (rv.value nothing, s2)) in
+  let ab : (s1 : rv.RState) → N (bind_view rv.loop_view (go (rv.in_loop_r c) body s1) K).1 ≡ N s1 = λ s1.
+    keeps-view-step (Same N) (same-trans N) (rv.loop_view (go (rv.in_loop_r c) body s1).0) (go (rv.in_loop_r c) body s1) s1 K (hg (rv.in_loop_r c) body s1)
+      (λ nx u. loop-next-len nx _ _ (λ u'. while-len fuel go hg c k body u') (λ u'. refl) u) in
+  then-len2 (go c k t) (λ v. rv.decide_r v (λ s1. bind_view rv.loop_view (go (rv.in_loop_r c) body s1) K) (λ s1. (rv.value nothing, s1))) t (hg c k t)
+    (λ v s1. decide-len v (λ s2. bind_view rv.loop_view (go (rv.in_loop_r c) body s2) K) (λ s2. (rv.value nothing, s2)) s1 ab (λ s2. refl))
 
 pub node-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (h : Head) (args : List Res) (t : rv.RState) → N (rv.node_r fuel go c h args t).1 ≡ N t
@@ -275,15 +230,19 @@ node-len fuel go hg c h args t =
   grind (call-len go hg c args t, seq-len go hg c args t, and-len go hg c args t, or-len go hg c args t, chain-len go hg c args t,
     if-len go hg c args t, return-len go hg c args t, tuple-len go hg c args t, ref-len go hg c args t, dot-len go hg c args t, wl)
 
+-- Writing a local (`set_local`, `undefine`) is a set through `local_ix`, which keeps the list's length.
 pub undefine-len : (ids : List ℕ) (t : rv.RState) → N (rv.undefine ids t) ≡ N t
 undefine-len [] t = refl
-undefine-len (k ∷ ks) t = grind (undefine-len ks (rv.with_locals (set (rv.RState.locals t) k none) t), lengths)
+undefine-len (k ∷ ks) t = undefine-len ks (rv.with_locals (set (rv.RState.locals t) k none) t) ∙ ix-set-length (rv.RState.locals t) k none
 
 pub set_local-len : (k : ℕ) (w : Value) (t : rv.RState) → N (rv.set_local k w t) ≡ N t
-set_local-len k w t = grind (lengths)
+set_local-len k w t = ix-set-length (rv.RState.locals t) k (some w)
 
+-- Storing a global acts on the process alone (a `zoom`): the frame rule.
 pub store-len : (x : List ℕ) (w : Value) (t : rv.RState) → N (rv.store_global x w t).1 ≡ N t
-store-len x w t = grind
+store-len x w t = keeps-zoom rv.process_lens N (λ p s. refl)
+  (λ p. cond (assignable (find x (Process.globals p))) (rv.value w, set_globals (assign x w (Process.globals p)) p)
+    (rv.threw (assign_error x (find x (Process.globals p))), p)) t
 
 -- Destructuring keeps it (#436): a target assigned, patterns taking elements, each pattern in turn.
 pub assign-target-len : (tg : LTarget) (v : Value) (t : rv.RState) → N (rv.assign_target_r tg v t).1 ≡ N t
@@ -291,7 +250,7 @@ assign-target-len (l_to_slot j) v t = set_local-len (j - 1) v t
 assign-target-len (l_to_global md x) v t = then-len2 (rv.store_global x v t) (λ w s1. (rv.value nothing, s1)) t (store-len x v t) (λ w s1. refl)
 
 abbrev pub UKeeps : (Res → Value → rv.RState → rv.Flow × rv.RState) → Type 0
-UKeeps unp = (q : Res) (e : Value) (t : rv.RState) → N (unp q e t).1 ≡ N t
+UKeeps unp = (q : Res) (e : Value) → KeepsSt (Same N) (unp q e)
 
 pub unpack-args-len : (unp : Res → Value → rv.RState → rv.Flow × rv.RState) → UKeeps unp
     → (qs : List Res) (x : Value) (i : ℕ) (st : Option Value) (t : rv.RState) → N (rv.unpack_args_r unp qs x i st t).1 ≡ N t
@@ -331,17 +290,17 @@ destructure-len go hg unp hu c p v t =
   let ps = (lw.rspine p).1 in
   let WHOLE = rv.whole_r go unp c ps v t in
   let whole : N WHOLE.1 ≡ N t =
-    then-len2 (go c v t) _ t (hg c v t) (λ x s1. then-len2 (rv.unpack_args_r unp ps x 1 none s1) _ s1 (unpack-args-len unp hu ps x 1 none s1) (λ u s2. refl)) in
-  let TAIL : rv.Vals × rv.RState → rv.Flow × rv.RState = λ r. elim r.0 [
-      | rv.got ws ↦ rv.then_r (rv.assign_each_r unp ps ws r.1) (λ u s2. rv.invoke_r (bytes "tuple") ws s2)
-      | rv.stopped x ↦ (x, r.1)
-    ] in
+    then-len2 (go c v t) (λ x s1. rv.then_r (rv.unpack_args_r unp ps x 1 none s1) (λ u s2. (rv.value x, s2))) t (hg c v t)
+      (λ x s1. then-len2 (rv.unpack_args_r unp ps x 1 none s1) (λ u s2. (rv.value x, s2)) s1 (unpack-args-len unp hu ps x 1 none s1) (λ u s2. refl)) in
+  let K : List Value → rv.RState → rv.Flow × rv.RState = λ ws s1.
+    rv.then_r (rv.assign_each_r unp ps ws s1) (λ u s2. rv.invoke_r (bytes "tuple") ws s2) in
+  let TAIL : rv.Vals × rv.RState → rv.Flow × rv.RState = λ r. rv.then_vals r K in
+  -- The tuple's values, then each pattern assigned: a bind through `then_vals`, kept by the library's rule.
   let fast : (vs : List Res) → N (TAIL (rv.values_r go c vs t)).1 ≡ N t = λ vs.
     let R = rv.values_r go c vs t in
-    elim R.0 as (λ z. N (TAIL (z, R.1)).1 ≡ N t) [
-      | rv.got ws ↦ then-len2 (rv.assign_each_r unp ps ws R.1) _ R.1 (assign-each-len unp hu ps ws R.1) (λ u s2. refl) ∙ values-len go hg c vs t
-      | rv.stopped x ↦ values-len go hg c vs t
-    ] in
+    keeps-split-step (Same N) (same-refl N) (rv.vals_split R.0) R.1 K
+      (λ ws s1. then-len2 (rv.assign_each_r unp ps ws s1) _ s1 (assign-each-len unp hu ps ws s1) (λ u s2. refl))
+    ∙ values-len go hg c vs t in
   let BODY : Option (List Res) → rv.Flow × rv.RState = λ o. elim o [
       | some vs ↦ cond (eqb (length vs) (length ps) && not (lw.has_assign vs)) (TAIL (rv.values_r go c vs t)) WHOLE
       | none ↦ WHOLE
@@ -366,17 +325,8 @@ iter-len (suc fuel) go hg c later iv body n t =
         let R = go (rv.for_ctx_r c ev) body s5 in
         let nx : (s6 : rv.RState) → N (rv.then_r (rv.invoke_r (bytes "iterate") (iv ∷ sv ∷ []) s6) (λ n2 s7. rv.iter_r fuel go c later iv body n2 s7)).1 ≡ N s6 =
           λ s6. then-len2 (rv.invoke_r (bytes "iterate") (iv ∷ sv ∷ []) s6) _ s6 refl (λ n2 s7. iter-len fuel go hg c later iv body n2 s7) in
-        elim R.0 as (λ fl. R.0 ≡ fl → N (elim fl as (λ _. rv.Flow × rv.RState) [
-            | rv.value w ↦ rv.then_r (rv.invoke_r (bytes "iterate") (iv ∷ sv ∷ []) R.1) (λ n2 s6. rv.iter_r fuel go c later iv body n2 s6)
-            | rv.continued ↦ rv.then_r (rv.invoke_r (bytes "iterate") (iv ∷ sv ∷ []) R.1) (λ n2 s6. rv.iter_r fuel go c later iv body n2 s6)
-            | rv.broke ↦ (cond later rv.broke (rv.value nothing), R.1)
-            | other ↦ (other, R.1)
-          ]).1 ≡ N s5) [
-          | rv.value w ↦ λ e. nx R.1 ∙ hg (rv.for_ctx_r c ev) body s5
-          | rv.continued ↦ λ e. nx R.1 ∙ hg (rv.for_ctx_r c ev) body s5
-          | rv.broke ↦ λ e. hg (rv.for_ctx_r c ev) body s5
-          | other ↦ λ e. hg (rv.for_ctx_r c ev) body s5
-        ] refl)))
+        keeps-view-step (Same N) (same-trans N) (rv.loop_view R.0) R s5 _ (hg (rv.for_ctx_r c ev) body s5)
+          (λ w u. loop-next-len w _ _ (λ u'. nx u') (λ u'. refl) u))))
     (λ s3. refl)))
 
 -- So `reval` keeps it, at every fuel.

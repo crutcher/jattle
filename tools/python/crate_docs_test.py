@@ -47,6 +47,23 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class MarksTest(unittest.TestCase):
+    def test_a_marked_root_passes(self):
+        self.assertEqual(crate_docs.mark_problems("lexer", "#![total]\n#![never_panics]\n"), [])
+
+    def test_total_with_options_counts(self):
+        self.assertEqual(crate_docs.mark_problems("lexer", "#![total(derives)]\n#![never_panics]\n"), [])
+
+    def test_each_missing_mark_is_named(self):
+        found = crate_docs.mark_problems("lexer", "#![targets(\"x86_64-linux\")]\n")
+        self.assertEqual(len(found), 2)
+        self.assertIn("#![total]", found[0])
+        self.assertIn("#![never_panics]", found[1])
+
+    def test_a_pending_mark_is_excused(self):
+        self.assertEqual(crate_docs.mark_problems("check", "#![never_panics]\n"), [])
+
+
 class ContainersTest(unittest.TestCase):
     def test_crates_and_group_directories_are_containers(self):
         found = crate_docs.containers([pathlib.Path("crates/nat"), pathlib.Path("crates/nat/laws"),

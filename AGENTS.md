@@ -83,10 +83,30 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
 - Never get a pass by weakening a contract, strengthening a `requires`, or adding
   `proved = False`, `unproved` or `axioms` to a shipped target. If a goal stays open, say which and
   why on the issue.
-- Code that handles Julia input never panics. Julia errors are values.
+- Code that handles Julia input never panics. Julia errors are values. Every library carries the strongest
+  marks it can prove, `#![total]` and `#![never_panics]` at least ([ADR 0004](adr/0004-strongest-marks/README.md)).
 - Recursion over input has an explicit depth bound.
 - A spec is written to be read. The plain implementation follows it function by function, and a
   faster one takes the same contract text.
+- At a boundary with the outside world (the OS, a gap in Rattle's std, a host runtime), prove to a
+  proxy interface and reach the real system through one thin host, by inspection and aggressive tests
+  ([ADR 0002](adr/0002-prove-to-a-proxy-at-the-boundary/README.md)). Don't stop the proof short of the
+  edge, and don't wait on the outside fix.
+- Where Rattle's exported surface is too thin (its `#[test]`, its lemma libraries, its std), build our own
+  clean library over its machinery and program against that
+  ([ADR 0003](adr/0003-build-our-own-surface/README.md)), not a workaround at each call site.
+- New tests run on `testkit`'s runner, with checks named for their environment, and climb toward
+  `prove_that!` where they can ([ADR 0005](adr/0005-test-environments/README.md)).
+- Rattle is read-only for now: a gap that costs a cycle becomes a Rattle note, an `upstream-rattle`
+  issue in the ready-to-file form ([ADR 0006](adr/0006-rattle-policy/README.md)).
+- Specs prefer standard FP structures, unified locally with `facts`' stack; Haskell is the yardstick,
+  not a task ([ADR 0007](adr/0007-fp-alignment-scope/README.md)).
+
+## Terms
+
+- The `.rt` language is **Rattle**, never "Rust", even where it looks like Rust. Rust's own crates and
+  tools are Rust.
+- A **Rattle note** is an `upstream-rattle` issue in [ADR 0006](adr/0006-rattle-policy/README.md)'s form.
 
 ## Decisions and Julia's bugs
 
@@ -110,7 +130,8 @@ issue.
 - A milestone is delivered as one stack of small pull requests (`gh stack`), each of which builds
   and proves on its own and closes its issue.
 - `tools/shell/presubmit.sh` must pass before a pull request is pushed or merged, since there is no CI
-  (#6). Run it as `tools/shell/presubmit_snapshot.sh [REV]`, which checks the commit in a sibling
+  (#6). A full run needs the reference Julia on the PATH and fails without it (the recipe is in its
+  message). Run it as `tools/shell/presubmit_snapshot.sh [REV]`, which checks the commit in a sibling
   worktree with a warm Bazel cache, so the working tree stays free to edit while it runs (#794). Then
   `tools/shell/ship.sh` pushes, opens the PR (body from the commit) and squash-merges it, only if the
   stamp names HEAD; a stack ships through `gh stack` instead. `tools/shell/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed.

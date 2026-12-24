@@ -71,8 +71,8 @@ runs out of stack or heap.
 - A contract is never weakened to make a proof pass. If a claim can't be proved, the issue records
   which goal is open and why.
 - Each claim is checked by planting a bug and seeing the proof fail.
-- Code that handles Julia input never panics: the crates are `#![never_panics]` or `#![total]`.
-  Every Julia error is a value.
+- Code that handles Julia input never panics: every library is `#![total]` and `#![never_panics]`
+  ([ADR 0004](../adr/0004-strongest-marks/README.md)). Every Julia error is a value.
 
 ## Architecture
 
@@ -245,7 +245,9 @@ The spec is a definitional interpreter in AnTT over IR and the heap model, with 
 ### Command line
 
 The driver that reads files and writes output is proved memory safe and free of panics. Its
-functional claim is that it prints the output trace that `run` gives.
+functional claim is that it prints the output trace that `run` gives. That is proved up to a pure
+pseudo-main (`cli::session`, every effect as data), which a thin `main` performs, accepted by
+inspection and checked byte for byte ([ADR 0002](../adr/0002-prove-to-a-proxy-at-the-boundary/README.md)).
 
 ## How Rattle shapes the design
 

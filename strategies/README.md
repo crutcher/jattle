@@ -1,6 +1,6 @@
 # Strategies for AnTT iteration
 
-How to choose the next move when a trial (`bazel run //crates/NAME:NAME.dev`) leaves goals or errors.
+How to choose the next move when a trial (`bazel run //crates/GROUP/NAME:NAME.dev`) leaves goals or errors.
 Each page is one reasoning strategy: the signal that calls for it, the move, why it works (what the
 prover is doing), an example from this repository, and what to try when it doesn't work.
 
@@ -23,6 +23,7 @@ Where a page needs an idiom or a pitfall, it links to it rather than repeating i
 | The goal is true, but a fact it needs comes from a library contract that the tactic can't see through | [Move the code toward the spec](move-the-code-toward-the-spec.md) |
 | The goal needs a fact about a recursive spec function, for all inputs | [Induction goes in lemmas](induction-goes-in-lemmas.md) |
 | Several goals with the same shape (one per clause, per branch, per function) | [Generate similar answers](generate-similar-answers.md) |
+| Most of a lemma's clauses are `= absurd h`, one per impossible constructor pair | [Close impossible cases once](close-impossible-cases-once.md) |
 | A proof, or a whole trial, passes on the first try | [Distrust a pass](distrust-a-pass.md) |
 | A new form looks like an existing one (a head, a builtin, a `-any` lemma) | [Copy a sibling, then audit it](copy-a-sibling.md) |
 | The claim is right, but proving it would take far longer than it is worth now | [Check before proving](check-before-proving.md) |

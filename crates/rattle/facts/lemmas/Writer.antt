@@ -1,0 +1,69 @@
+-- The Writer monad as a log kept in a state (#864; mtl's `MonadWriter` for a state that carries its log):
+-- `tell_at` appends output to the part of the state a lens sees, `listen_at` gives what an action
+-- appended, `censor_at` changes it. Specs that only ever append have this shape: eval's trace, inside
+-- its `State` and `Process`. `listen_at` and `censor_at` are for list logs, where what an action
+-- appended is the log past its old length; they work for any action `S → X × S` (`St`, `PSt`).
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use drop, length
+from Rattle.facts.specs.Lemmas.Zoo use Semigroup, list-semigroup, list-<>
+from Rattle.facts.specs.Lemmas.Lens use Lens
+
+-- `w` appended to the log that the lens `l` sees in `s`: `tell` where the output is a part of a state
+-- (eval's trace, inside its `State` and `Process`).
+abbrev pub tell_at : {S W : Type 0} → Lens S W → Semigroup W → W → S → S
+tell_at l sg w s = Lens.set l (Semigroup.◌<>◌ sg (Lens.get l s) w) s
+
+-- The log after: the one before, then `w`.
+pub tell_at-get : {S W : Type 0} (l : Lens S W) (sg : Semigroup W) (w : W) (s : S)
+    → Lens.get l (tell_at l sg w s) ≡ Semigroup.◌<>◌ sg (Lens.get l s) w
+tell_at-get l sg w s = Lens.get-set l _ s
+
+-- Two outputs in a row are their concatenation (`tell-tell`).
+pub tell_at-tell_at : {S W : Type 0} (l : Lens S W) (sg : Semigroup W) (u v : W) (s : S)
+    → tell_at l sg v (tell_at l sg u s) ≡ tell_at l sg (Semigroup.◌<>◌ sg u v) s
+tell_at-tell_at l sg u v s =
+  ap (λ w. Lens.set l (Semigroup.◌<>◌ sg w v) (tell_at l sg u s)) (Lens.get-set l _ s)
+  ∙ Lens.set-set l _ _ s
+  ∙ ap (λ w. Lens.set l w s) (Semigroup.sassoc sg (Lens.get l s) u v)
+
+-- Over lists, `tell_at` appends.
+pub tell_at-list : {S A : Type 0} (l : Lens S (List A)) (w : List A) (s : S)
+    → tell_at l list-semigroup w s ≡ Lens.set l (Lens.get l s ++ w) s
+tell_at-list l w s = ap (λ t. Lens.set l t s) (list-<> (Lens.get l s) w)
+
+-- ---- What an action appended (list logs)
+
+-- Dropping a prefix's length drops the prefix.
+pub drop-prefix : {A : Type 0} (a b : List A) → drop (length a) (a ++ b) ≡ b
+drop-prefix [] b = refl
+drop-prefix (x ∷ xs) b = drop-prefix xs b
+
+-- What the log grew by from `s` to `t`.
+abbrev pub told : {S A : Type 0} → Lens S (List A) → S → S → List A
+told l s t = drop (length (Lens.get l s)) (Lens.get l t)
+
+-- An action's value with what it appended (`listen`).
+abbrev pub listen_at : {S X A : Type 0} → Lens S (List A) → (S → X × S) → S → (X × List A) × S
+listen_at l m s = (((m s).0, told l s (m s).1), (m s).1)
+
+-- An action with what it appended changed by `f` (`censor`).
+abbrev pub censor_at : {S X A : Type 0} → Lens S (List A) → (List A → List A) → (S → X × S) → S → X × S
+censor_at l f m s = ((m s).0, Lens.set l (Lens.get l s ++ f (told l s (m s).1)) (m s).1)
+
+-- `tell_at` appends exactly its output.
+pub told-tell : {S A : Type 0} (l : Lens S (List A)) (w : List A) (s : S) → told l s (tell_at l list-semigroup w s) ≡ w
+told-tell l w s =
+  ap (λ t. drop (length (Lens.get l s)) t) (tell_at-get l list-semigroup w s ∙ list-<> (Lens.get l s) w)
+  ∙ drop-prefix (Lens.get l s) w
+
+-- mtl's laws: `listen (tell w)` gives `w`; `censor f (tell w)` tells `f w`.
+pub listen_at-tell : {S A : Type 0} (l : Lens S (List A)) (w : List A) (s : S)
+    → listen_at l (λ t. (tt, tell_at l list-semigroup w t)) s ≡ ((tt, w), tell_at l list-semigroup w s)
+listen_at-tell l w s = ap (λ u. ((tt, u), tell_at l list-semigroup w s)) (told-tell l w s)
+
+pub censor_at-tell : {S A : Type 0} (l : Lens S (List A)) (f : List A → List A) (w : List A) (s : S)
+    → censor_at l f (λ t. (tt, tell_at l list-semigroup w t)) s ≡ (tt, tell_at l list-semigroup (f w) s)
+censor_at-tell l f w s =
+  ap (λ u. (tt, Lens.set l (Lens.get l s ++ f u) (tell_at l list-semigroup w s))) (told-tell l w s)
+  ∙ ap (λ t. (tt, t)) (Lens.set-set l _ _ s ∙ sym (tell_at-list l (f w) s))

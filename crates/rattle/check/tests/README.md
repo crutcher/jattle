@@ -26,7 +26,7 @@ build cycle ([PITFALLS](../../../../docs/PITFALLS.md)).
 bazel test //crates/rattle/check/tests:check_tests_test
 ```
 
-The shrinking tests use `assert_that!`, so a failure prints the line, what was expected, and the
+The shrinking tests use `assert_that_panics!`, so a failure prints the line, what was expected, and the
 stream that shrinking reached. `reports_a_failure` and `replays_kept_cases` mean their property to
 fail: the report they print in a passing run is expected, and each test fails only when the failure
 it expects (exactly one, for kept cases) isn't recorded.
