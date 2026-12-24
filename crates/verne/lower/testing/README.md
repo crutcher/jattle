@@ -31,7 +31,9 @@ statement(c, 3, false, &mut src);  // a statement of M5's, three levels deep at 
 
 - **Proofs:** the crate is `#![total]` and `#![never_panics]`; each recursive generator's size is its
   depth (`proofs/Invariants.antt`).
-- **Through `lower`'s tests:** its properties run the programs it writes. It has no tests of its own.
+- **Tests** (`src/tests.rt`): every program and statement it writes parses with no error (300 cases
+  each), a program is a `begin` block, and an expression at depth 0 is a leaf.
+- **Through `lower`'s tests:** its properties run the programs it writes.
 
 ## Pitfalls
 
