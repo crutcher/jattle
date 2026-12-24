@@ -29,6 +29,9 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
+  whole input, and the tests check `respond` on cases from the regression file, against what the driver
+  wrote for them when the difftest agreed with Julia.
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
   `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, each proved to its spec.
 - **Against Julia:** `tools/python/difftest.py types` compares every answer with Julia's. A driver that

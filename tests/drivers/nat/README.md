@@ -33,6 +33,9 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
+  whole input, and the tests check `respond` on cases from the regression file, against what the driver
+  wrote for them when the difftest agreed with Julia.
 - **Unproved,** and not tested on its own: only through the differential test (#130).
 - **The differential test:** `tools/python/difftest.py nat` builds the driver, runs the regressions in
   [`tests/difftest/nat/regressions.txt`](../../difftest/nat/regressions.txt) and 1000

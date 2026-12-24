@@ -23,6 +23,9 @@ printf 'expr %s\n' $(printf '1 + x * 2' | xxd -p) | bazel-bin/crates/verne/ast/d
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
+  whole input, and the tests check `respond` on cases from the regression file, against what the driver
+  wrote for them when the difftest agreed with Julia.
 - **Unproved,** and tested only through the differential test.
 - **The oracle,** [`tools/julia/difftest/ast.jl`](../../../../tools/julia/difftest/ast.jl), prints JuliaSyntax's
   `parseall(Expr, ...)` the same way, line numbers left out, and `error` on a `ParseError`; and

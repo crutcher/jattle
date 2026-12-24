@@ -29,4 +29,7 @@ input and output would follow #313 (`verne`'s I/O).
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
+  whole input, and the tests check `respond` on cases from the regression file, against what the driver
+  wrote for them when the difftest agreed with Julia.
 Through the differential test, which compares its output with Julia's for each case.
