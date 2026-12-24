@@ -1,0 +1,148 @@
+# Flow: how work moves, and who may move it
+
+The process policy for people and agents, decided by the maintainer on 2026-12-24. It says who
+does what, how a piece of work moves from an idea to `main`, and what each label on a pull request
+means and allows.
+
+The other process pages:
+- [CONTRIBUTING.md](CONTRIBUTING.md): the mechanics of one change, from branch and checks to merge.
+- [docs/PLANNING.md](docs/PLANNING.md): where the plan lives, and the work queue's rules.
+- [docs/META_CYCLE.md](docs/META_CYCLE.md): when each recurring duty happens.
+
+## Who takes part
+
+| Who | Does | May merge |
+|---|---|---|
+| **The maintainer** (crutcher) | Sets direction, answers `decision` issues, hands work off, and redirects agents at any time | Anything |
+| **Contributors** (other people, such as napes) | Open issues, RFCs and pull requests, and hand their own work off | Their own work, as the maintainer allows |
+| **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them | Its own and its agents' PRs, and PRs in Handoff |
+| **Agent sessions** (up to four, one per pool worktree) | Build one claimed item each on its own branch, run the checks below the full presubmit, and report back | Nothing: they never push to `main`, open PRs or merge |
+
+Agents work in a fixed pool of worktrees under `.claude/worktrees/`, which are reused, not
+re-created, so their Bazel and kache state stays warm. Branches are `crutcher/<session ref>/<name>`.
+
+## The flow
+
+```
+            issue filed ──► Backlog ──► Ready ──► In Progress ──► In Review ──► Done
+                               ▲          ▲            │                │
+                               │          │            ▼                │
+   someone's finished work ──► Handoff ───┘      decision? ──► maintainer answers
+   (PR or RFC)        ▲   triage at a plan step
+                      │   (or closed as superseded)
+   work to keep ──► Float
+   current, not yet merged
+```
+
+1. **Filed.** An issue joins the project by the *Auto-add* workflow, in Backlog. It gets a type
+   (Task, Bug, Enhancement, Epic, RFC, Upstream report or Log), a `domain:*` label and an `area:*`
+   label when it is filed.
+2. **Ready.** At a plan step an agent moves an item that meets PLANNING.md's Ready bar to Ready, and
+   gives it a Rank.
+3. **In Progress.** A session claims it with `tools/python/schedule.py claim`: Status, the Agent
+   field and a claim comment. A claim with no activity for 48 hours goes back to Ready.
+4. **In Review.** The work is up as a PR, or a stack of PRs, one per layer.
+5. **Done.** The PR merges and closes its issue. Done goes only on closed issues: the project's
+   *Auto-close* workflow closes any issue that is set to Done.
+
+Three side paths:
+- **A decision.** A question only the maintainer can answer goes on the issue with the `decision`
+  label, and the item stays out of Ready until it is answered.
+- **Handoff.** Finished work by someone else comes in through Handoff (below).
+- **Float.** Work that should stay current with `main` but must not merge yet waits in Float
+  (below), until a person moves it to Handoff or takes it back.
+
+## Labels on pull requests
+
+A PR carries only **flow labels**. These say what may be done with the PR. What the work *is*
+(area, domain, kind, upstream and so on) goes on its issue, not on the PR.
+
+| Label | Means | Added by | Removed by | Allows |
+|---|---|---|---|---|
+| `handoff` | Handed off: the author is done with it, and the maintainer's agents may take it from here | The maintainer, or the PR's author. **Never an agent** | The author or the maintainer, to take the work back; it ends when the PR merges or closes | Agents may rebase it, push to its branch, close it as superseded, and merge it |
+| `float` | Keep it up to date, but don't merge it yet | The maintainer, or the PR's author. **Never an agent** | The author or the maintainer, to take it back, or when moving it to `handoff` | Agents may rebase it and push to its branch, and nothing more: never merge or close it |
+| `mergeable` | Rebased on current `main`, and the full presubmit passed on its exact head | Whoever ran the presubmit, after reading the verdict | Anyone who pushes to it, since a new head needs a new pass; also when `main` moves under it with a conflict | A merge, in its stack's order, by whoever may merge it |
+| `decision` | Waiting on the maintainer | Anyone who reaches a question only the maintainer can answer | The session that acts on the answer, citing it | Nothing: a PR with `decision` is not merged |
+
+Retired labels: `status:in-progress`, `status:ready-for-review` and `status:blocked`. The project's
+Status field and GitHub's blocked-by links replace them, so don't add them. The tools remove them
+where they find them.
+
+**Draft PRs** are work in progress. Nobody but the author touches a draft unless it is in Handoff.
+The RFC drafts (`rfc/*` branches) are the usual case.
+
+## Handoff
+
+Handoff is how finished work by someone other than the maintainer's sessions joins the plan. That
+includes a contributor's speculative stack, an RFC, or a branch an old session left behind. Such
+work may have gone stale against `main`, or it may be a submission waiting for a place in the queue.
+
+**Authority.** The maintainer's agents may update or merge **another person's PR only while it is in
+Handoff**, and may update but never merge one in Float. Outside those two they may read it, test it
+locally and comment, nothing more. Agents never
+put anything into Handoff themselves: the permission always comes from a person.
+
+**For people: handing work off.**
+1. Put the `handoff` label on each PR. For a stack, label every layer.
+2. Set the PR's project Status to **Handoff**. If the PR isn't in the project, the label is enough:
+   the next triage adds it.
+3. Optionally, say in a comment what you'd like done: merge as is, refresh against `main`, or treat
+   it as a proposal.
+
+To take work back, remove the label. Agents stop at their next step, and say what they had changed.
+
+**For agents: triage, at each plan step.** `tools/python/schedule.py handoff` lists Handoff items with
+their stack, base branch, age and mergeability. For each stack, bottom layer first:
+
+| Finding | Outcome |
+|---|---|
+| Still applies, and merges cleanly or with small conflicts | Ready, ranked like any item. Its issue is the item; the PRs are its layers |
+| Still applies, but needs real rework against `main` | Backlog, with a comment listing what changed under it |
+| Changes a design, an RFC or a declared difference from Julia | `decision`, with the question on the PR or its issue |
+| Superseded by work already on `main` | Closed, with a comment naming what replaced it |
+
+Each outcome gets a comment on the PR saying what was found and why.
+
+**Updating and merging handed-off work.**
+- **Rebase on the PR's own branch**, keeping the author's commits and authorship. Don't open a copy
+  under another branch name: the PR's history and review stay in one place.
+- When a stack's lower layer merges, retarget the next layer's base to `main` and rebase it.
+- Run the full presubmit on the top of the stack, add `mergeable`, and merge in order with
+  `gh pr merge N --squash`, as for any stack ([CONTRIBUTING.md §5](CONTRIBUTING.md#5-commit-submit-merge)).
+  The squashed commit keeps the author's name, and the PR body credits them.
+- Work that is in flight has priority. If a Handoff stack changes files that a claimed item is
+  changing, it waits until that item merges, then rebases onto it.
+
+## Float
+
+Float is for work that should keep up with `main` but must not merge yet. Examples: a stack that
+waits on an RFC's acceptance, a speculative branch the author wants to keep alive, or an RFC draft
+whose code should keep building.
+
+**For people.** Put the `float` label on each PR (every layer of a stack), and set its Status to
+**Float**. To let it merge, swap `float` for `handoff` and set Status to Handoff: it is then
+triaged like any handed-off work. To take it back, remove the label.
+
+**For agents.** At each plan step, and after a merge that touches a Float PR's files:
+- rebase it onto the current `main`, on its own branch, keeping the author's commits. A stack is
+  rebased bottom layer first, each layer onto the one below;
+- run `tools/shell/presubmit.sh --static`, and the builds and tests of the crates it changes. The
+  full presubmit is not needed, because nothing merges from Float;
+- comment only when something changed: what was rebased, and what conflicted. A conflict that
+  needs the author's judgment is left unresolved, with a comment saying where it is, rather than
+  guessed.
+
+A Float PR never gets `mergeable` and is never merged or closed by an agent. When a Float stack
+and a claimed item touch the same files, the claimed item wins, and the Float stack is rebased onto
+it after it merges.
+
+## How people redirect the work
+
+- **On an issue:** a comment on the item's issue. The claiming session reads it at its next step.
+- **On a decision:** answer on the `decision` issue. The coordinator checks those before each cycle.
+- **Directly:** a message to the coordinator session. It relays to the agents. An agent that is
+  redirected mid-layer finishes or abandons that layer cleanly, with no half-made commits.
+- **Taking an item off the queue:** set its Status back to Backlog, with a comment.
+
+The coordinator never merges anything that carries `decision` or `float`. It never lets an agent
+change another author's PR unless that PR is in Handoff or Float.

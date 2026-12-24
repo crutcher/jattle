@@ -2,7 +2,9 @@
 
 How a change gets from an idea to `main`. The rules for the code itself are in
 [AGENTS.md](AGENTS.md) and [the spec](docs/SPEC.md); how it is written is [STYLE.md](STYLE.md).
-Agents and people follow the same process.
+Agents and people follow the same process. Who takes part, the flow of work through the project's
+Status, and what each PR label means and allows are in [FLOW.md](FLOW.md). Read it before touching a
+PR you didn't open: another author's PR may be changed only in Handoff or Float.
 
 ## 1. Start from an issue
 
