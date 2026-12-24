@@ -33,6 +33,7 @@ import time
 from toolkit import ROOT
 from toolkit import JULIA
 from crate_dirs import crate_path
+from jtree import COMPARISON, PREFIX, Node, atom, source, template
 # How long one case may take in Julia, in seconds, before the run stops as hung (the first case includes
 # Julia's start and compiling).
 JULIA_PATIENCE = int(os.environ.get("DIFFTEST_PATIENCE", "300"))
@@ -468,6 +469,72 @@ def gen_any_text(c):
         if c.draw(2) == 0:
             out += b" "
     return int.from_bytes(bytes(out), "big")
+
+
+# ---- Programs as trees (#746): jtree's templates, printed with a layout drawn from the same stream
+#
+# `gen_m4_program`, `gen_m5_run_program` and `gen_def_run_program` build trees. The printer brackets
+# them, so no generator has to know what binds tighter or which operators would lex as one.
+
+def program(c, statements):
+    """The program of these statements, printed: each on a line of its own, or after a `;`."""
+    lines = []
+    for s in statements:
+        if lines and c.draw(1):
+            lines[-1].append(s)
+        else:
+            lines.append([s])
+    tree = Node("toplevel", tuple(x[0] if len(x) == 1 else Node("toplevel-;", tuple(x)) for x in lines))
+    return int.from_bytes(source(tree, c.draw).encode(), "big")
+
+
+def comparison(c, parts):
+    """Operands and the comparisons between them, `[a, "<", b]`. Julia reads `a < b == c` as one chain, so
+    an operand that is a comparison mostly joins this one, and is now and then bracketed: chains grow
+    as deep as the expression does. A comparison with a tuple stays apart, since in a chain the tuple
+    would meet the next operator too."""
+    row = []
+    for x in parts:
+        joins = isinstance(x, Node) and (x.head == "comparison" or x.head == "call-i" and x.children[1].text in COMPARISON)
+        if joins and not any(isinstance(y, Node) and y.head.startswith("tuple") for y in x.children) and c.draw(3) != 3:
+            row += x.children
+        else:
+            row.append(x)
+    return template("(call-i ?x...)" if len(row) == 3 else "(comparison ?x...)").fill(x=row)
+
+
+def exponent(c, name, operand):
+    """A power's right side (#940): a number, a name, or a sum. Never a negative literal, bare or in
+    brackets: Julia gives `x^-1` a method of its own, which Verne refuses."""
+    k = c.draw(2)
+    return atom(str(c.draw(70))) if k == 0 else name() if k == 1 else template("(call-i 0 + ?a)").fill(a=operand())
+
+
+def infix(c, op, operand, name=None):
+    """`operand() op operand()`; more operands of a `+` or `*` now and then, which are one node in Julia's
+    tree (`a + b + c`); and chains of comparisons (`comparison`). `name()` makes a name for `^`'s right
+    side (`exponent`), so a generator with `^` gives it."""
+    if op in LOGIC:
+        return template(f"({op} ?a:x ?b:x)").fill(lambda _: operand())
+    if op in COMPARISON:
+        return comparison(c, [operand(), op, operand()])
+    if op == "^":
+        return template("(call-i ?a ^ ?n)").fill(a=operand(), n=exponent(c, name, operand))
+    operands = [operand(), operand()]
+    while op in ("+", "*") and c.draw(5) == 5:
+        operands.append(operand())
+    return template("(call-i ?a ?op ?rest...)").fill(a=operands[0], op=op, rest=operands[1:])
+
+
+def call(f, args):
+    """`f(args...)`: a prefix call when that is what Julia reads, as in `+(a)`."""
+    head = "call-pre" if f in PREFIX and len(args) == 1 else "call"
+    return template(f"({head} ?f ?args...)").fill(f=f, args=args)
+
+
+def assigns(tree):
+    """Whether a tree is an assignment. As a call's argument it would be a keyword argument (#307)."""
+    return isinstance(tree, Node) and tree.head == "="
 
 
 def m4_expr(c, depth):
@@ -1187,75 +1254,64 @@ def gen_m4_program(c):
     def literal():
         k = c.draw(11 if with_floats else 8)
         if k >= 9:
-            return ["1.5", "0.1", "2.0e-3", "1e300", "-0.0", "3.0"][c.draw(5)]
+            return pick(c, ["1.5", "0.1", "5.0e-5", "1.0e300", "-0.0", "3.0"])
         if k < 7:
             return str(c.draw(20))
         return ["9223372036854775807", "-9223372036854775808", "4611686018427387904"][k - 7]
 
     def expr(depth):
         k = c.draw(10) if depth > 0 else c.draw(2)
+        make = lambda _: expr(depth - 1)
         if k == 0:
-            return literal()
+            return atom(literal())
         if k == 1:
-            return ["x", "y", "x", "y", "x", "y", "true", "z"][c.draw(7)]
+            return atom(pick(c, ["x", "y", "x", "y", "x", "y", "true", "z"]))
         if k == 2:
-            return ["true", "false", "nothing"][c.draw(2)]
+            return atom(pick(c, ["true", "false", "nothing"]))
         if k in (3, 4, 5):
-            # Spaced: unspaced, `<` then `|(...)` would lex as `<|`.
-            op = ops[c.draw(len(ops) - 1)]
-            # A power's right side (#940) is no negative literal: Julia gives `x^-1` a method of its own.
-            right = [str(c.draw(70)), "x", "(0 + " + expr(depth - 1) + ")"][c.draw(2)] if op == "^" else expr(depth - 1)
-            left = expr(depth - 1)
-            if op == "^" and left.endswith("-9223372036854775808"):
-                # `^` binds tighter than the literal's sign, and 9223372036854775808 alone is an `Int128` (#293).
-                left = left.removesuffix("-9223372036854775808") + "(-9223372036854775808)"
-            return left + " " + op + " " + right
+            return infix(c, pick(c, ops), lambda: expr(depth - 1), name=lambda: atom("x"))
         if k == 6:
-            return ["-", "!", "~", "+"][c.draw(3)] + "(" + expr(depth - 1) + ")"
+            return template("(call-pre ?op ?a:expr)").fill(make, op=pick(c, ["-", "!", "~", "+"]))
         if k == 7:
-            return "(" + "; ".join(expr(depth - 1) for _ in range([1, 1, 2][c.draw(2)])) + ")"
+            return template(pick(c, ["?a:expr", "(block-p ?a:expr)", "(block-p ?a:expr ?b:expr)"])).fill(make)
         if k == 8:
-            f = calls[c.draw(len(calls) - 1)]
-            names = ["x", "y"]
-            return f + "(" + ", ".join(argument(depth - 1, names) for _ in range(c.draw(3))) + ")"
+            return call(pick(c, calls), arguments(depth - 1))
         if k == 9:
-            return expr(depth - 1) + " < " + expr(depth - 1) + " <= " + expr(depth - 1)
-        return "(" + ["x", "y"][c.draw(1)] + " = " + expr(depth - 1) + ")"
+            return comparison(c, [expr(depth - 1), "<", expr(depth - 1), "<=", expr(depth - 1)])
+        return template("(= ?x ?a:expr)").fill(make, x=pick(c, ["x", "y"]))
 
-    def argument(depth, names):
-        # A call's argument: an assignment there, in parentheses or not, is a keyword argument in
-        # Julia (#307), which no builtin takes. Each name once in a call: a repeated one is an error
-        # in Julia's lowering.
-        a = expr(depth)
-        inner = a.lstrip("(")
-        for n in ("x", "y"):
-            if inner.startswith(n + " = "):
-                # Already a keyword argument, in parentheses: once per name, or in an infix call.
-                if n in names:
-                    names.remove(n)
-                    return a
-                return "1 * " + a
-        if names and c.draw(9) == 0:
-            return names.pop() + " = " + a
-        return a
+    def arguments(depth):
+        """Up to three arguments, now and then a keyword one (#307), which no builtin takes. Each name
+        once in a call, since a repeated one is an error in Julia's lowering: an assignment that would
+        repeat one is in a block."""
+        names, args = ["x", "y"], []
+        for _ in range(c.draw(3)):
+            a = expr(depth)
+            if assigns(a):
+                if a.children[0].text in names:
+                    names.remove(a.children[0].text)
+                else:
+                    a = template("(block-p ?a)").fill(a=a)
+            elif names and c.draw(9) == 0:
+                a = template("(= ?x ?a)").fill(x=names.pop(), a=a)
+            args.append(a)
+        return args
 
     def statement():
         k = c.draw(5)
         if k < 2:
-            return ["x", "y"][c.draw(1)] + " = " + expr(c.draw(3))
+            return template("(= ?x ?a)").fill(x=pick(c, ["x", "y"]), a=expr(c.draw(3)))
         if k == 2:
-            names = ["x", "y"]
-            return "println(" + ", ".join(argument(c.draw(2), names) for _ in range(c.draw(3))) + ")"
+            return call("println", arguments(c.draw(2)))
         if k == 3:
-            return "begin " + "; ".join(statement() for _ in range(1 + c.draw(1))) + " end"
+            return template("(block ?body...)").fill(body=[statement() for _ in range(1 + c.draw(1))])
         return expr(c.draw(3))
 
     # Most programs set `x` and `y` first, so that fewer stop at an UndefVarError.
-    out = [] if c.draw(3) == 0 else ["x = " + literal() + "; y = " + ["true", "false", literal()][c.draw(2)], "\n"]
-    for i in range(1 + c.draw(4)):
-        out.append(statement())
-        out.append(["; ", "\n"][c.draw(1)])
-    return int.from_bytes("".join(out[:-1]).encode(), "big")
+    first = [] if c.draw(3) == 0 else [
+        template("(= x ?a)").fill(a=literal()),
+        template("(= y ?a)").fill(a=pick(c, ["true", "false", literal()]))]
+    return program(c, first + [statement() for _ in range(1 + c.draw(4))])
 
 
 def gen_shift_count(c):
