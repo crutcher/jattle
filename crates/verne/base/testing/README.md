@@ -7,6 +7,11 @@
 **Use it when** a test checks that evaluation threw an exception of a kind, or one that matches, or
 returned a value that matches, by the outcome itself rather than its printed text.
 
+**Users:** none yet, ahead of demand (#1120). `eval`'s and `lower`'s tests compare whole exceptions,
+messages included (`Run::threw(Exception::ErrorException(b"…"))`), which is stronger than a kind, so
+they keep `eq`. A test that can't know the message, as a property over generated programs, is the
+first user.
+
 **Not for** the printed form of an error, which is what Julia's error text tests compare: that is
 `Show` and the `eq` of bytes.
 
