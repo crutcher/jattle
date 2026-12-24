@@ -9,22 +9,25 @@
 ## A test
 
 ```rattle
-use expect::{expect_that_io, Recorder};
+use expect::expect_that_pure;
 use lexer::token::Kind;
 use syntax_matchers::{lex, tok, tokens_are};
+use testkit::{Env, Failure, Log, Rng};
 
 #[test]
 #[partial]
 fn lexes_an_expression() -> u8
-    requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    expect_that_io!(&mut r, lex(b"a + 1"), tokens_are![
-        tok(Kind::Identifier, b"a"), tok(Kind::Whitespace, b" "), tok(Kind::Plus, b"+"),
-        tok(Kind::Whitespace, b" "), tok(Kind::Integer, b"1"),
-    ]);
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, lex(b"a + 1"), tokens_are![
+            tok(Kind::Identifier, b"a"), tok(Kind::Whitespace, b" "), tok(Kind::Plus, b"+"),
+            tok(Kind::Whitespace, b" "), tok(Kind::Integer, b"1"),
+        ]);
+        Ok(())
+    }).finish()
 }
 ```
 
@@ -36,10 +39,11 @@ A failure shows each token as its kind, its text and where it starts:
       whose element [1] is Minus "-" at 1, which isn't Plus
 ```
 
-A parser test writes the tree that Julia gives (run `julia tests/conformance/tools/green.jl FILE` to get it):
+A parser test writes the tree that Julia gives (run `julia tests/conformance/tools/green.jl FILE` to get it).
+`green_of` and `green_text` end and never panic (#1068), so the check can be in a strict body:
 
 ```rattle
-expect_that_io!(&mut r, green_of(b"a + 1"), tree_is(green_text(b"
+expect_that_pure!(log, green_of(b"a + 1"), tree_is(green_text(b"
 toplevel\t5\t1
   call-i\t5\t5
     Identifier\t1

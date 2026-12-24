@@ -18,6 +18,7 @@ use lexer::lexer::tokenize;
 use syntax::parser::parse_all;
 use lexer::token::Kind;
 use syntax::tree::{Head, Node};
+use testfiles::lines;
 
 /// How deep the parser may nest, as tools/python/spec_parse.py evaluates the spec.
 pub const DEPTH: usize = 2000;
@@ -183,8 +184,8 @@ fn is_tombstone(node: &Node) -> bool {
 
 /// The green tree of `nodes`, which are in postorder with the root last, as lines in preorder; `src`
 /// is what their leaves cover, in order. A node whose count of descendants runs past the start is
-/// cut there.
-#[partial]
+/// cut there. A tree visits each node once, so the walk takes at most `nodes.len()` steps; a malformed
+/// one is cut there too.
 pub fn green(src: &[u8], nodes: &[Node]) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     if nodes.len() == 0 {
@@ -195,7 +196,10 @@ pub fn green(src: &[u8], nodes: &[Node]) -> Vec<Line> {
     todo.push((nodes.len() - 1, 0));
     // Where the next leaf starts: leaves come in the order of the source.
     let mut at: usize = 0;
-    while let Some((end, depth)) = todo.pop() {
+    let mut steps: usize = 0;
+    while steps < nodes.len() {
+        steps += 1;
+        let Some((end, depth)) = todo.pop() else { break };
         let Some(node) = nodes.get(end) else { continue };
         if node.leaf {
             let from = if at < src.len() { at } else { src.len() };
@@ -230,29 +234,43 @@ pub fn green(src: &[u8], nodes: &[Node]) -> Vec<Line> {
     out
 }
 
-/// The lines of a green tree's text, as green.jl writes it. A line that doesn't read is left out.
-/// Partial: its loop over `split`'s lines isn't shown to end (#1068).
-#[partial]
+/// The lines of a green tree's text, as green.jl writes it: an indent of two spaces a level, then the
+/// head, the span and the count of children, separated by tabs. A line with no head is left out.
 pub fn green_text(text: &[u8]) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
-    for line in text.split(|&b| b == b'\n') {
+    for (start, end) in lines(text) {
+        let line = &text[start..end];
         let mut spaces: usize = 0;
-        let mut rest: &[u8] = line;
-        while rest.len() > 0 && rest[0] == b' ' {
-            rest = &rest[1..];
-            spaces = spaces.saturating_add(1);
+        while spaces < line.len() && line[spaces] == b' ' {
+            spaces += 1;
         }
-        let mut fields = rest.split(|&b| b == b'\t');
-        let Some(head) = fields.next() else { continue };
+        // The fields after the indent, split at tabs.
+        let mut fields: Vec<Vec<u8>> = Vec::new();
+        let mut field: Vec<u8> = Vec::new();
+        let mut i = spaces;
+        while i < line.len() {
+            if line[i] == b'\t' {
+                fields.push(field);
+                field = Vec::new();
+            } else {
+                field.push(line[i]);
+            }
+            i += 1;
+        }
+        fields.push(field);
+        let Some(head) = fields.get(0) else { continue };
         if head.is_empty() {
             continue;
         }
-        let span = number(fields.next().unwrap_or(b"0"));
-        let children = match fields.next() {
-            Some(n) => Some(number(n)),
+        let span = match fields.get(1) {
+            Some(f) => number(f),
+            None => 0,
+        };
+        let children = match fields.get(2) {
+            Some(f) => Some(number(f)),
             None => None,
         };
-        out.push(Line { depth: spaces / 2, head: head.to_vec(), span, children });
+        out.push(Line { depth: spaces / 2, head: head.clone(), span, children });
     }
     out
 }
@@ -356,7 +374,6 @@ impl<L: PartialEq + Show + Nested> Matcher<Vec<L>> for TreeIs<L> {
 }
 
 /// The green tree of `src`, as a test reads it.
-#[partial]
 pub fn green_of(src: &[u8]) -> Vec<Line> {
     green(src, &parse(src))
 }
