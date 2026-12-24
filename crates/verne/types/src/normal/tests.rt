@@ -1,7 +1,8 @@
 //! `union_of` against the normal forms Julia 1.14.0-rc1 prints.
 
 use super::{tuple_of, union_of};
-use crate::builtins::{BOOL, FLOAT64, INT64, INT8, INTEGER, NOTHING, REAL, SIGNED};
+use crate::builtins::{BOOL, FLOAT64, INT64, INT8, INTEGER, NOTHING, REAL, SIGNED, UNION};
+use crate::instances::type_eq;
 use crate::{builtins, intern, Decl, Node};
 use expect::{prove_true, verify_true_pure};
 use crate::testing::{put, union};
@@ -62,6 +63,66 @@ fn normalizes_as_julia() -> u8
         // The scan stops at `Int64`, so `Tuple{}` stays: `Union{Tuple{}, Int64, Tuple{Int64, Vararg{Int64}}}`.
         let want = put(&mut s, Node::Union(vec![t0, int, v_int1]))?;
         verify_true_pure!(union(&mut s, &ds, &[int, t0, t_int, v_int2])? == want)?;
+        Ok(())
+    }).finish()
+}
+
+/// Normalizing a normal union's components again need not give it back, in Julia 1.14.0-rc1 as here
+/// (#588): `Vararg` tuples merge after the subsumed components are dropped and the rest sorted, so a
+/// merged tuple can cover a component kept before it, or sit out of order. The second pass drops or
+/// sorts it, and the two are equal types (`T == U` in Julia, `type_eq` here). The difftest's op `idem`
+/// compares the same thing with Julia's `===`. Julia's answers:
+///
+/// ```julia
+/// T = Union{Tuple{Integer}, Tuple{Int64,Vararg{Int64}}, Tuple{Integer,Integer,Vararg{Integer}}}
+/// # Union{Tuple{Int64, Vararg{Int64}}, Tuple{Integer, Vararg{Integer}}}
+/// U = Union{Base.uniontypes(T)...}   # Tuple{Integer, Vararg{Integer}}
+/// T === U, T == U                    # (false, true)
+/// T = Union{Tuple{Integer}, Tuple{Integer,Integer}, Tuple{Union,Union}, Tuple{Integer,Integer,Integer,Vararg{Integer}}}
+/// # Union{Tuple{Union, Union}, Tuple{Integer, Vararg{Integer}}}
+/// U = Union{Base.uniontypes(T)...}   # Union{Tuple{Integer, Vararg{Integer}}, Tuple{Union, Union}}
+/// T === U, T == U                    # (false, true)
+/// Union{Base.uniontypes(U)...} === U # true
+/// ```
+#[test]
+#[partial]
+fn renormalizes_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let int = put(&mut s, Node::Nominal(INT64))?;
+        let integer = put(&mut s, Node::Nominal(INTEGER))?;
+        let un = put(&mut s, Node::Nominal(UNION))?;
+        let t_integer = put(&mut s, Node::Tuple(vec![integer]))?;
+        let t_integer2 = put(&mut s, Node::Tuple(vec![integer, integer]))?;
+        let t_union2 = put(&mut s, Node::Tuple(vec![un, un]))?;
+        let v_int1 = put(&mut s, Node::Vararg(vec![int], int))?;
+        let v_integer1 = put(&mut s, Node::Vararg(vec![integer], integer))?;
+        let v_integer2 = put(&mut s, Node::Vararg(vec![integer, integer], integer))?;
+        let v_integer3 = put(&mut s, Node::Vararg(vec![integer, integer, integer], integer))?;
+        // The merged `Tuple{Integer, Vararg{Integer}}` covers `Tuple{Int64, Vararg{Int64}}`, kept before it.
+        let t = union(&mut s, &ds, &[t_integer, v_int1, v_integer2])?;
+        let want = put(&mut s, Node::Union(vec![v_int1, v_integer1]))?;
+        verify_true_pure!(t == want)?;
+        let u = union(&mut s, &ds, &[v_int1, v_integer1])?;
+        verify_true_pure!(u == v_integer1)?;
+        verify_true_pure!(u != t)?;
+        verify_true_pure!(type_eq(&s, &ds, t, u))?;
+        // The merged tuple sits after `Tuple{Union, Union}`, out of order; the second pass sorts it.
+        let t = union(&mut s, &ds, &[t_integer, t_integer2, t_union2, v_integer3])?;
+        let want = put(&mut s, Node::Union(vec![t_union2, v_integer1]))?;
+        verify_true_pure!(t == want)?;
+        let u = union(&mut s, &ds, &[t_union2, v_integer1])?;
+        let want = put(&mut s, Node::Union(vec![v_integer1, t_union2]))?;
+        verify_true_pure!(u == want)?;
+        verify_true_pure!(u != t)?;
+        verify_true_pure!(type_eq(&s, &ds, t, u))?;
+        // The sorted union is a fixed point.
+        verify_true_pure!(union(&mut s, &ds, &[v_integer1, t_union2])? == u)?;
         Ok(())
     }).finish()
 }

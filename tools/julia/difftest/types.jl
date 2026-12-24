@@ -145,8 +145,9 @@ function normal_of(t)
     u === nothing ? "empty" : bytes2hex(codeunits(repr(u)))
 end
 
-# Whether the union of the top union's components is itself (`same`); `same` for a type that isn't a
-# union.
+# Whether the union of the top union's components is itself (`same`), by `===`; `same` for a type that
+# isn't a union. It need not be: a merged `Vararg` tuple can cover a component kept before it, or sit
+# out of order, and the second pass drops or sorts it; the two are still `==` (#588).
 function idem_of(t)
     u = try build(t) catch; return "error" end
     u === nothing && return "empty"
@@ -215,7 +216,8 @@ const OPS = Dict(
     "subenv" => subenv_of,
     # Unions and tuples of builtins, nested, in normal form and printed.
     "normal" => normal_of,
-    # Normalizing a normal union's components again gives it back.
+    # Whether normalizing a normal union's components again gives it back; not always, in Julia as in
+    # Verne (#588).
     "idem" => idem_of,
     # `<:` on the two types on top.
     "sub" => sub_of,
