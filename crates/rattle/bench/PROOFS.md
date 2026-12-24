@@ -12,6 +12,8 @@ What `bench` claims, and how each claim stands (#369; the format is `tools/pytho
 | `bench.summary` | `summarize` is the estimate of all the times, and steady when the first half's interval and the last's are within the margin | proved: `summarize` | `bench.estimate` |
 | `bench.judge` | `judge` reports a change only between steady runs whose intervals are apart by more than the margin | proved: `judge` | |
 | `bench.mirror` | swapping two runs swaps the verdict | proved: `judge-mirror` | `bench.judge` |
+| `bench.start` | `Session::new` is the spec's `start`: a session of `count` benchmarks with none timed | proved: `new` | |
+| `bench.count` | `Session::count` is how many benchmarks the session has | proved: `count` | |
 | `bench.session` | `ask` and `tell` are the spec's: double each benchmark until it takes 1 ms, then time all of them in turn, 41 times | proved: `ask` | |
 | `bench.ends` | each answer brings a session's end nearer, so it ends whatever the timings are | proved: `tell` | `bench.session` |
 | `bench.times` | a finished session gives each benchmark its own times, for one iteration | proved: `times` | `bench.session` |
