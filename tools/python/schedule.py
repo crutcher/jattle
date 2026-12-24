@@ -266,7 +266,8 @@ def derive(rows, per=PER_ITERATION):
     tasks that is later than those of its blockers placed so far. A blocker outside `rows` is ignored,
     and so is one not placed yet (later in the order), so an issue can land before its blocker
     (`conflicts` lists those). An epic takes no room: it goes in the iteration of its milestone's last
-    task, or, with no task there, the first one after its blockers. An epic's tasks are the issues of
+    task, or a blocker's outside the milestone if that is later, or, with no task there, the first one
+    after its blockers. An epic's tasks are the issues of
     its milestone that aren't epics, as in `dashboard_data.py`'s progress of an epic.
     """
     inside = {r["number"]: r for r in rows}
@@ -280,7 +281,18 @@ def derive(rows, per=PER_ITERATION):
         mine = tasks.get(r["milestone"]) if r["milestone"] else None
         if mine:
             placed = [place[t] for t in mine if t in place]
-            return max(placed) if placed else None
+            if not placed:
+                return None
+            # A blocker outside the milestone holds the epic back to its own iteration (#1341):
+            # an epic may share its blocker's iteration, as `conflicts` allows.
+            at = max(placed)
+            for b in r["blockers"]:
+                if b not in inside or b in seen or b in mine:
+                    continue
+                bp = epic_place(inside[b], seen | {b}) if inside[b]["epic"] else place.get(b)
+                if bp is not None:
+                    at = max(at, bp)
+            return at
         return after(r, seen)
 
     def after(r, seen):

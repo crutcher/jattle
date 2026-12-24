@@ -234,6 +234,15 @@ class ScheduleTest(unittest.TestCase):
         _, placed, _, _ = self.sync(rows, per=8)
         self.assertEqual(placed, {1: "Iteration 1", 10: "Iteration 1", 2: "Iteration 2"})
 
+    def test_an_epic_waits_for_a_blocker_outside_its_milestone(self):
+        # #1341: M1's last task is in iteration 1, but the epic's blocker #5, of M2, is in iteration 2.
+        rows = [(1, 10, "OPEN", {"milestone": "M1"}), (4, 20, "OPEN", {"milestone": "M2"}),
+                (5, 30, "OPEN", {"milestone": "M2"}),
+                (10, 40, "OPEN", {"milestone": "M1", "epic": True, "blockers": [1, 5]})]
+        _, placed, clashes, _ = self.sync(rows, per=2)
+        self.assertEqual(placed, {1: "Iteration 1", 4: "Iteration 1", 5: "Iteration 2", 10: "Iteration 2"})
+        self.assertEqual(clashes, [])
+
     def test_more_iterations_are_added_keeping_the_old_ones(self):
         fake, proj = self.use([(n, 10 * n, "OPEN", {"iteration": "it2"}) for n in range(1, 6)], iterations=2)
         _, _, _, overflow = schedule.sync(proj, per=1)
