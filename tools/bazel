@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The Bazel gate: at most two builds at once on this machine, across every checkout, worktree and agent.
+# The Bazel gate: a few builds at once on this machine (two by default), across every checkout, worktree
+# and agent.
 #
 # Bazelisk (/usr/bin/bazel) runs this file in place of Bazel whenever it exists in the workspace, with
 # the real binary in BAZEL_REAL, so no one has to remember to call it. Each Bazel server's build takes
@@ -13,8 +14,12 @@
 # - A Bazel call from inside a gated one (a `bazel run` target that builds) passes through, or two
 #   nested callers could wait on each other forever.
 #
-# VERNE_BAZEL_SLOTS (default 2) sets the count, VERNE_BAZEL_SLOT_DIR (default ~/.cache/verne/bazel-slots)
-# the lock files' directory, which every checkout must share.
+# The count is VERNE_BAZEL_SLOTS if set; else the number in `$SLOT_DIR/slots`, a machine-wide setting
+# re-read while a caller waits, so raising or lowering it takes effect without restarting anyone
+# (tools/shell/bazel_slots.sh adjusts it to the machine's memory); else 2. It is kept between 1 and
+# 16. VERNE_BAZEL_SLOT_DIR (default ~/.cache/verne/bazel-slots) is the lock files' directory, which
+# every checkout must share. Lowering the count never stops a running build: it only makes new ones
+# wait.
 set -euo pipefail
 
 real="${BAZEL_REAL:-}"
@@ -41,13 +46,26 @@ if [[ -n "${VERNE_BAZEL_SLOT:-}" ]]; then
     exec "$real" "$@"
 fi
 
-slots="${VERNE_BAZEL_SLOTS:-2}"
 dir="${VERNE_BAZEL_SLOT_DIR:-$HOME/.cache/verne/bazel-slots}"
 mkdir -p "$dir"
+
+slot_count() {
+    local n="${VERNE_BAZEL_SLOTS:-}"
+    if [[ -z "$n" && -r "$dir/slots" ]]; then
+        n="$(tr -dc 0-9 < "$dir/slots")"
+    fi
+    if [[ -z "$n" ]]; then
+        n=2
+    fi
+    if ((n < 1)); then n=1; fi
+    if ((n > 16)); then n=16; fi
+    echo "$n"
+}
 
 busy=200 # flock's exit status when the slot is taken (-E), apart from any of Bazel's
 said=""
 while true; do
+    slots="$(slot_count)"
     for ((i = 0; i < slots; i++)); do
         set +e
         VERNE_BAZEL_SLOT="$i" flock -n -o -E "$busy" "$dir/slot.$i" "$real" "$@"
