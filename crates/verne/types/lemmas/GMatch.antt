@@ -3,7 +3,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌
 from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
 from native.Bool use eqb
-from native.List use length, drop
+from native.List use length, drop, get_elem?
 from std.Bool use Bool, true, false
 from std.List use List, [], ◌∷◌
 from std.Path use refl, ◌≡◌
@@ -19,6 +19,12 @@ from Rattle.types.specs.Lemmas.Sets use DeclsOk
 from Rattle.types.specs.GSets use verdict_ok, try_env, UniqueInstances
 from Rattle.types.specs.Lemmas.GSets use try_env-ok
 use Rattle.types.specs.GMatch as sm
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Prim.Native.Nat use ◌<◌
+from std.Path use ap, ◌∙◌
+from Rattle.types.specs use reaches, nominal_le
+from Rattle.types.types use NO_WRAPPER, builtins-NO_SUPER
+from Rattle.types.specs.Lemmas.Sets use reaches-self, reaches-step, reaches-at, reaches-same
 
 -- Past the shorter list, `match_list` is done when the lists were as long, else it stops.
 pub match_list-end : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) (inv : Bool) (ys xs : List ℕ) (i : ℕ) (s : sm.Cons)
@@ -77,3 +83,59 @@ sub_env-ok st ds g ρ a b =
       let e : sm.sub_env st ds g a b ≡ (GaveUp, st) = grind (ms.1) in
       subst (λ r. Keeps_promise ds g ρ a b r) (sym e) (gave_up-keeps ds g ρ a b st)
   ]
+
+-- ---- Finding a type name's instance on a chain (#1230 layer 4c)
+
+-- What `ancestor_of` finds is an instance of the type name on the declaration's chain.
+pub ancestor_of-sound : (f : ℕ) (ds : List Decl) (w d e : ℕ) → sm.ancestor_of f ds w d ≡ some e
+    → (de : Decl) × (get_elem? ds e ≡ some de) × (Decl.wrapper de ≡ w) × (reaches f ds d e ≡ true)
+ancestor_of-sound zero ds w d e h = absurd (grind (h))
+ancestor_of-sound (suc f) ds w d e h = elim (dec_opt (get_elem? ds d)) [
+  | inl y ↦ elim (dec (eqb (Decl.wrapper y.0) w)) [
+    | inl hit ↦
+      let de : d ≡ e = grind (h, y.1, hit) in
+      (y.0, subst (λ x. get_elem? ds x ≡ some y.0) de y.1, grind (hit), reaches-same (suc f) ds d e de)
+    | inr miss ↦ elim (dec (eqb (Decl.sup y.0) builtins-NO_SUPER)) [
+      | inl top ↦ absurd (grind (h, y.1, miss, top))
+      | inr up ↦
+        let r = ancestor_of-sound f ds w (Decl.sup y.0) e (grind (h, y.1, miss, up)) in
+        (r.0, r.1, r.2, grind (y.1, up, r.3))
+    ]
+  ]
+  | inr n0 ↦ absurd (grind (h, n0))
+]
+
+-- On a chain with one instance per type name, `ancestor_of` finds the instance of `w` that the
+-- declaration reaches, given fuel above the declaration (supertypes come first, `DeclsOk`).
+pub ancestor_of-finds : (g f : ℕ) (ds : List Decl) → DeclsOk ds → sm.OneInstancePerChain ds → (w d e : ℕ) (de : Decl)
+    → d < f → reaches g ds d e ≡ true → get_elem? ds e ≡ some de → Decl.wrapper de ≡ w → eqb w NO_WRAPPER ≡ false
+    → sm.ancestor_of f ds w d ≡ some e
+ancestor_of-finds g zero ds ok one w d e de lt r at wr nw = absurd (omega (lt))
+ancestor_of-finds zero (suc f) ds ok one w d e de lt r at wr nw =
+  let ed : d ≡ e = grind (r) in
+  let atd : get_elem? ds d ≡ some de = subst (λ x. get_elem? ds x ≡ some de) (sym ed) at in
+  grind (atd, wr, ed)
+ancestor_of-finds (suc g) (suc f) ds ok one w d e de lt r at wr nw = elim (dec (eqb d e)) [
+  | inl same ↦
+    let ed : d ≡ e = grind (same) in
+    let atd : get_elem? ds d ≡ some de = subst (λ x. get_elem? ds x ≡ some de) (sym ed) at in
+    grind (atd, wr, ed)
+  | inr other ↦
+    let y = reaches-at g ds d e r other (get_elem? ds d) refl in
+    let st = reaches-step g ds d e r other y.0 y.1 in
+    elim (dec (eqb (Decl.wrapper y.0) w)) [
+      | inl hit ↦
+        let ed : d ≡ e = one (suc g) (suc g) d d e y.0 de y.1 at (reaches-self (suc g) ds d) r (grind (hit, wr)) (grind (hit, nw)) in
+        absurd (grind (other, ed))
+      | inr miss ↦
+        let below : Decl.sup y.0 < d = elim (ok d y.0 y.1) [ | inl top ↦ absurd (grind (st.0, top)) | inr lt2 ↦ lt2 ] in
+        let rec = ancestor_of-finds g f ds ok one w (Decl.sup y.0) e de (omega (below, lt)) st.1 at wr nw in
+        grind (y.1, miss, st.0, rec)
+    ]
+]
+
+-- At the guess's fuel: a declaration's instance of `w` on its chain is what `ancestor_of` finds.
+pub ancestor_of-nominal : (ds : List Decl) → DeclsOk ds → sm.OneInstancePerChain ds → (w d e : ℕ) (de : Decl)
+    → d < length ds → nominal_le ds d e ≡ true → get_elem? ds e ≡ some de → Decl.wrapper de ≡ w → eqb w NO_WRAPPER ≡ false
+    → sm.ancestor_of (length ds) ds w d ≡ some e
+ancestor_of-nominal ds ok one w d e de lt r at wr nw = ancestor_of-finds (length ds) (length ds) ds ok one w d e de lt r at wr nw
