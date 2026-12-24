@@ -80,5 +80,5 @@ other work ran). After a change, Bazel still proves whatever depends on it.
 bazel build //...                          # build and prove everything
 bazel run //crates/verne/lexer:lexer.dev        # recheck only what changed, without a verdict
 bazel test //...                           # unit and conformance tests
-tools/shell/presubmit.sh                         # everything above, before a pull request is pushed or merged
+tools/shell/presubmit.sh                         # everything above, before a pull request is merged
 ```
