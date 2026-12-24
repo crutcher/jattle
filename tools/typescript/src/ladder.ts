@@ -7,6 +7,16 @@
  *     bun tools/typescript/src/ladder.ts rungs               checks by rung, per crate
  *     bun tools/typescript/src/ladder.ts prove-up FILE...    try each runner check as prove_that!/prove_true!
  *     bun tools/typescript/src/ladder.ts fix-imports FILE... each file's `use expect::{…}` names what it uses
+ *     bun tools/typescript/src/ladder.ts unmark-panics CRATE  drop the test marks `panics_only_if { ⊤ }` the build doesn't need
+ *     bun tools/typescript/src/ladder.ts unmark-partial CRATE [--lib]  drop `#[partial]` from test helpers (and with
+ *                                                         --lib, library functions) the build proves total
+ *     bun tools/typescript/src/ladder.ts chase PASS [--lib]   a pass over every crate, in `order`'s order: after a
+ *                                                         feature breaks totality along the spine, chase it back up
+ *     bun tools/typescript/src/ladder.ts strict CRATE         climb partial runner bodies to `check` where they prove
+ *     bun tools/typescript/src/ladder.ts split CRATE          split partial tests into a strict body and a partial one
+ *
+ * The rewriting passes are in `ladder_passes.ts`: each keeps every check and every literal line, and
+ * restores the files on any failure. CRATE is the crate's package (`crates/verne/ir`).
  *
  * **order** reads every crate's Bazel deps and lists the crates so that each comes after what it depends
  * on; within a layer, a crate that more crates depend on (transitively) comes first, since a contract or a
@@ -22,6 +32,7 @@
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
+import { drive, dropPanicMarks, dropPartialMarks, markPartial, restoreFn, splitPass, toStrict } from "./ladder_passes.ts";
 
 // ---- Crates and their dependencies
 
@@ -327,7 +338,34 @@ export function main(argv: string[]): number {
     for (const f of rest) writeFileSync(f, fixImports(readFileSync(f, "utf8")));
     return 0;
   }
-  console.error("usage: ladder.ts order | rungs | prove-up FILE... | fix-imports FILE...");
+  const lib = rest.includes("--lib");
+  const args = rest.filter((a) => a !== "--lib");
+  if (cmd === "chase" && args.length === 1 && ["unmark-panics", "unmark-partial", "strict", "split"].includes(args[0] ?? "")) {
+    let status = 0;
+    for (const o of order(crates())) {
+      console.log(`== ${o.crate.pkg}`);
+      status = Math.max(status, main([args[0] ?? "", o.crate.pkg, ...(lib ? ["--lib"] : [])]));
+    }
+    return status;
+  }
+  if (["unmark-panics", "unmark-partial", "strict", "split"].includes(cmd ?? "") && args.length === 1) {
+    const crate = crates().find((c) => c.pkg === args[0]?.replace(/\/$/, ""));
+    if (!crate) { console.error(`${args[0]}: no crate`); return 2; }
+    if (cmd === "split") {
+      const r = splitPass(crate);
+      if (!r) return 1;
+      console.log(`${crate.pkg}: split ${r.split} test(s); given back ${r.back.length}`);
+      return 0;
+    }
+    const pass = cmd === "unmark-panics" ? { rewrite: dropPanicMarks, back: restoreFn }
+      : cmd === "unmark-partial" ? { rewrite: (x: string, f: string) => dropPartialMarks(x, f, lib), back: markPartial }
+      : { rewrite: (t: string) => toStrict(t), back: restoreFn };
+    const r = drive(crate, pass.rewrite, pass.back);
+    if (!r) return 1;
+    console.log(`${crate.pkg}: ${r.changed} file(s) changed; given back: ${r.back.join(", ") || "none"}`);
+    return 0;
+  }
+  console.error("usage: ladder.ts order | rungs | prove-up FILE... | fix-imports FILE... | unmark-panics CRATE | unmark-partial CRATE | strict CRATE | split CRATE");
   return 2;
 }
 
