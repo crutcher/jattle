@@ -1,6 +1,6 @@
 # RFC 05: hand-over
 
-*2026-12-24.* The phase without builds, follow-up items 3 and 4, is done, and so is item 7, the times. The decisions, the open questions and the next
+*2026-12-24.* The phase without builds, follow-up items 3 and 4, is done, and so are item 7, the times, and item 9, specificity. The decisions, the open questions and the next
 items are in [the RFC](../../rfcs/05-stage-b-types.md). This page adds what is needed to check, push and continue.
 
 ## State
@@ -66,7 +66,6 @@ with an overview on #245, and comments with new forms on #540, #579 and #598. Ev
 | 5. A slice of the Rattle transcription | one session with builds **[inferred]** | nothing |
 | 6. The oracle, in the types difftest | half a session **[inferred]** | nothing |
 | 8. The finished patched build, and #944's rule | an hour or two **[inferred]** | that build |
-| 9. Specificity with type variables, in the model | about 400 lines **[inferred]** | nothing |
 | 10. The certificate's checker, proved | none yet | item 2 |
 
 The order, and why, is in the RFC under "How tractable this is".
