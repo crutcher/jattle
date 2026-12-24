@@ -2,16 +2,21 @@
 //! with membership a relation (`memG`, `subG`), and the pieces of it that code decides. Layer 1: the
 //! diagonal rule's tests, a binder's occurrences counted in its body (`occurs`, stopping at two) and
 //! whether a closed type is a leaf (`is_leaf`), as subtype.c's `is_leaf_bound` and `is_leaf_typevar`.
-//! Layer 2: an open term closed under its binders' values and interned as a Stage A type (`close_g`).
+//! Layer 2: an open term closed under its binders' values and interned as a Stage A type (`close_at`).
+//! Layer 4: a closed type checked against a run of binders, given their values (`check`), sound by
+//! `lemmas/GSets.antt`'s `check-sound`.
 
 use crate::flags::is_concrete;
 use crate::gstore::{GArg, GNode};
 use crate::instances::instance_of;
+use crate::subtype::is_subtype;
 use crate::{find, intern, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GSets as sg };
 ghost { use Rattle.types.specs.GStore as sgst };
 ghost { from Rattle.facts.specs.Lemmas.State use each };
+ghost { use Rattle.types.specs.Lemmas.GSets as lgs };
+ghost { use Rattle.types.specs.Atoms as sa };
 
 /// Whether a closed type is a leaf (`sg.is_leaf`): `Union{}`, a `Type{…}`, or concrete.
 pub fn is_leaf(store: &[Node], ds: &[Decl], t: u32) -> bool
@@ -306,3 +311,134 @@ pub fn close_at(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNod
 
 #[cfg(test)]
 mod tests;
+
+// ---- Checking against a run of binders (`sg.check`)
+
+/// Handle `h` closed by `Find` (`sg.found_at`), the store left as it is.
+fn found_at(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> Option<u32>
+    ensures { result ≡ sg.found_at f ds.now g.now sigma.now h store.old }
+    ensures { store.new ≡ store.old }
+{
+    close_at(&Put::Find, f, store, ds, g, sigma, h)
+}
+
+/// The closed lower bound is below `t` (`sg.lb_ok`).
+fn lb_ok(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], l: u32, t: u32) -> bool
+    ensures { result ≡ sg.lb_ok f store.old ds.now g.now sigma.now l t }
+    ensures { store.new ≡ store.old }
+{
+    match found_at(f, store, ds, g, sigma, l) {
+        Some(c) => is_subtype(store, ds, c, t),
+        None => false,
+    }
+}
+
+/// `t` is below the closed upper bound (`sg.ub_ok`).
+fn ub_ok(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], u: u32, t: u32) -> bool
+    ensures { result ≡ sg.ub_ok f store.old ds.now g.now sigma.now u t }
+    ensures { store.new ≡ store.old }
+{
+    match found_at(f, store, ds, g, sigma, u) {
+        Some(c) => is_subtype(store, ds, t, c),
+        None => false,
+    }
+}
+
+/// `a` below handle `h` closed by `Find` (`check_node`'s last case).
+fn body_ok(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], a: u32, h: u32) -> bool
+    ensures { result ≡ elim (sg.found_at f ds.now g.now sigma.now h store.old) [ | Some c ↦ sa.is_sub store.old ds.now a c | None ↦ false ] }
+    ensures { store.new ≡ store.old }
+{
+    match found_at(f, store, ds, g, sigma, h) {
+        Some(c) => is_subtype(store, ds, a, c),
+        None => false,
+    }
+}
+
+/// `a <: h` under `sigma`, with `env` (outermost first) as the values of `h`'s run of binders
+/// (`sg.check_find`): each value a handle of the store, between its bounds closed under the values
+/// before it, a leaf if the binder is diagonal; then `a` below the body closed under all of them.
+pub fn check_find(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], env: &[u32], a: u32, h: u32) -> bool
+    ensures { result ≡ sg.check_find f store.old ds.now g.now sigma.now env.now a h }
+    ensures { store.new ≡ store.old }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let k = f - 1;
+    let node = &g[i];
+    match env.split_first() {
+        None => body_ok(f, store, ds, g, sigma, a, h),
+        Some((t, rest)) => match node {
+            GNode::All(_, l, u, b) => {
+                if (*t as usize) >= store.len() {
+                    return false;
+                }
+                if !lb_ok(k, store, ds, g, sigma, *l, *t) {
+                    return false;
+                }
+                if !ub_ok(k, store, ds, g, sigma, *u, *t) {
+                    return false;
+                }
+                if !diag_ok(store, ds, g, *b, *l, *t) {
+                    return false;
+                }
+                let mut inner: Vec<u32> = Vec::new();
+                inner.push(*t);
+                inner.extend_from_slice(sigma);
+                check_find(k, store, ds, g, &inner, rest, a, *b)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// What `check_find` looks up, interned (`sg.intern_pass`): the same closings, by `Intern`.
+fn intern_pass(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], env: &[u32], h: u32)
+    ensures { store.new ≡ (sg.intern_pass f ds.now g.now sigma.now env.now h store.old).1 }
+{
+    if f == 0 {
+        return;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return;
+    }
+    let k = f - 1;
+    match env.split_first() {
+        None => {
+            let _ = close_at(&Put::Intern, f, store, ds, g, sigma, h);
+        }
+        Some((t, rest)) => match &g[i] {
+            GNode::All(_, l, u, b) => {
+                if close_at(&Put::Intern, k, store, ds, g, sigma, *l).is_none() {
+                    return;
+                }
+                if close_at(&Put::Intern, k, store, ds, g, sigma, *u).is_none() {
+                    return;
+                }
+                let mut inner: Vec<u32> = Vec::new();
+                inner.push(*t);
+                inner.extend_from_slice(sigma);
+                intern_pass(k, store, ds, g, &inner, rest, *b)
+            }
+            _ => {}
+        },
+    }
+}
+
+/// Whether closed `a` is below `b`'s run of binders with `env` (outermost first) as their values
+/// (`sg.check`): what the check looks up is interned, then the check finds it. Where it says yes,
+/// `a <: b` holds in the store it leaves (`lgs.check-sound`).
+pub fn check(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], env: &[u32], a: u32, b: u32) -> bool
+    ensures { (result, store.new) ≡ sg.check (length g.now) store.old ds.now g.now env.now a b }
+{
+    let f = g.len();
+    let none: Vec<u32> = Vec::new();
+    intern_pass(f, store, ds, g, &none, env, b);
+    check_find(f, store, ds, g, &none, env, a, b)
+}
