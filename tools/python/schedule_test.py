@@ -352,3 +352,44 @@ class CheckTest(unittest.TestCase):
 def subprocess_result(code, out, err):
     import types
     return types.SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+
+class AuditTest(unittest.TestCase):
+    """`audit` lists what keeps the schedule from showing the work."""
+
+    NOW = schedule.datetime.datetime(2027, 1, 10, tzinfo=schedule.datetime.timezone.utc)
+
+    def row(self, n, **more):
+        r = {"number": n, "milestone": None, "epic": False, "blockers": [], "kind": "Feature"}
+        r.update(more)
+        return r
+
+    def issue(self, n, labels=(), updated="2027-01-10T00:00:00Z"):
+        return {"number": n, "labels": list(labels), "updatedAt": updated}
+
+    def test_a_clean_schedule_lists_nothing(self):
+        rows = [self.row(1, milestone="M1"), self.row(2, milestone="M1", epic=True)]
+        found = schedule.audit(rows, [self.issue(1), self.issue(2)], self.NOW)
+        self.assertEqual(found, {"missing": [], "no_kind": [], "no_task": [], "conflicts": [], "stale": []})
+
+    def test_an_issue_outside_the_project_is_missing(self):
+        found = schedule.audit([self.row(1)], [self.issue(1), self.issue(7), self.issue(3)], self.NOW)
+        self.assertEqual(found["missing"], [3, 7])
+
+    def test_no_kind(self):
+        found = schedule.audit([self.row(1), self.row(2, kind=None)], [], self.NOW)
+        self.assertEqual(found["no_kind"], [2])
+
+    def test_an_epic_whose_tasks_are_all_done(self):
+        rows = [self.row(5, milestone="M2", epic=True), self.row(6, milestone="M3"), self.row(7, milestone="M3", epic=True)]
+        self.assertEqual(schedule.audit(rows, [], self.NOW)["no_task"], [5])
+
+    def test_an_issue_before_its_blocker(self):
+        rows = [self.row(1, blockers=[2]), self.row(2)]
+        self.assertEqual(schedule.audit(rows, [], self.NOW)["conflicts"], [(1, 2)])
+
+    def test_stale_in_progress(self):
+        repo = [self.issue(1, ["status:in-progress"], "2027-01-07T00:00:00Z"),
+                self.issue(2, ["status:in-progress"], "2027-01-09T12:00:00Z"),
+                self.issue(3, [], "2027-01-01T00:00:00Z")]
+        self.assertEqual(schedule.audit([], repo, self.NOW)["stale"], [1])

@@ -469,6 +469,51 @@ def report(proj, result, verbose):
         print(f"{it['title']} ({it['start']}): {counts.get(it['title'], 0)} open issues")
 
 
+def audit(rows, repo_open, now, stale_hours=48):
+    """What keeps the schedule from showing the work: a read-only check, for a planning step.
+
+    `rows` are the project's open issues in schedule order (`scheduled`); `repo_open` the
+    repository's open issues, each with its `number`, `labels` (names) and `updatedAt` (ISO 8601);
+    `now` a datetime. Gives lists of issue numbers, and pairs for `conflicts`:
+      missing    open issues of the repository that the project doesn't hold (`add` them);
+      no_kind    project issues with no Kind;
+      no_task    epics whose milestone has no open task in the project;
+      conflicts  (issue, blocker) pairs placed out of order (`conflicts`);
+      stale      issues labelled status:in-progress, untouched for `stale_hours`.
+    """
+    inside = {r["number"] for r in rows}
+    milestones = {r["milestone"] for r in rows if not r["epic"] and r["milestone"]}
+    old = now - datetime.timedelta(hours=stale_hours)
+
+    def touched(i):
+        return datetime.datetime.fromisoformat(i["updatedAt"].replace("Z", "+00:00"))
+
+    return {
+        "missing": sorted(i["number"] for i in repo_open if i["number"] not in inside),
+        "no_kind": [r["number"] for r in rows if not r.get("kind")],
+        "no_task": [r["number"] for r in rows if r["epic"] and r["milestone"] not in milestones],
+        "conflicts": conflicts(rows, derive(rows)),
+        "stale": sorted(i["number"] for i in repo_open
+                        if "status:in-progress" in i["labels"] and touched(i) < old),
+    }
+
+
+def repo_open_issues():
+    """The repository's open issues, for `audit`."""
+    out = subprocess.run(["gh", "issue", "list", "-R", f"{OWNER}/{REPO}", "--state", "open", "--limit", "5000",
+                          "--json", "number,labels,updatedAt"], capture_output=True, text=True, check=True).stdout
+    got = json.loads(out)
+    if len(got) >= 5000:
+        sys.exit("schedule.py audit: 5000 open issues, at gh's --limit; raise it")
+    return [{"number": i["number"], "labels": [l["name"] for l in i["labels"]], "updatedAt": i["updatedAt"]}
+            for i in got]
+
+
+AUDIT_NAMES = {"missing": "open issues not in the project", "no_kind": "project issues with no Kind",
+               "no_task": "epics with no open task in the project", "conflicts": "issues placed before a blocker",
+               "stale": "status:in-progress, untouched for 48 hours"}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -483,6 +528,8 @@ def main(argv=None):
     k = sub.add_parser("kind")
     k.add_argument("number", type=int)
     k.add_argument("kind", choices=KINDS)
+    au = sub.add_parser("audit", help="list what keeps the schedule from showing the work (changes nothing)")
+    au.add_argument("--strict", action="store_true", help="exit 1 if anything is listed")
     nx = sub.add_parser("next")
     nx.add_argument("--kind", choices=KINDS)
     m = sub.add_parser("move")
@@ -512,6 +559,15 @@ def main(argv=None):
         json.dump([{k: r[k] for k in ("place", "rank", "number", "title", "iteration", "iteration_start", "kind", "url")}
                    for r in scheduled(proj)], sys.stdout, indent=1)
         print()
+    elif args.command == "audit":
+        found = audit(scheduled(proj), repo_open_issues(), datetime.datetime.now(datetime.timezone.utc))
+        for key, name in AUDIT_NAMES.items():
+            got = found[key]
+            shown = (", ".join(f"#{a} before #{b}" for a, b in got) if key == "conflicts"
+                     else " ".join(f"#{a}" for a in got))
+            print(f"{len(got):4}  {name}" + (f": {shown}" if got else ""))
+        if args.strict and any(found.values()):
+            return 1
     elif args.command == "sync":
         report(proj, sync(proj, per=args.per_iteration), True)
     elif args.command == "kind":
