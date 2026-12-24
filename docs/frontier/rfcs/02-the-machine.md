@@ -1,5 +1,24 @@
 # RFC 02: The machine: frames, roots, handlers and effects as data, before M8
 
+> **Follow-up verdict: adopt.** 2026-12-24, Opus follow-up of items 1–4, started from `4b500b9` and rebased
+> onto `1bde1a2` after #864; branch `rfc/02`. Items 5 and 6 are open.
+>
+> - **`eval_ir_in` runs on the proved stack machine, and the recursion is gone** (`cca07a3`). Callers wait
+>   as data in a `State` beside `Machine`, a `Dest` says where a callee's value goes, one fuel budget
+>   covers the run, and the room is 100,000 callers, tested as room left. `runner`, `depth`,
+>   `run_callee`, the seven recursion measures, `runner-pos` and `callee-runs` are deleted (716 lines of
+>   `crates/` out, 216 in). `eval`, `lower` and `cli` prove; `lower-refines` is unchanged, through
+>   `s_eval_ir-flat`. Twelve planted bugs are refused.
+> - **Same output.** All 107 conformance programs give the same stdout, stderr and exit status from the
+>   recursive and the stack builds, and `run_check` passes on the machine.
+> - **No slower, and under a third of the memory** (proved O3 builds, load about 100): `fib(25)` in 1.16 s
+>   against 1.17 s; depth 99,990 in 0.63 s of CPU against 0.77 s, and 84 MB against 288 MB, 0.82 KB a
+>   waiting caller. On an 8 MB thread the stack build reaches the room; the recursion stops at 4,329.
+> - **The CLI's budget is 2^62 moves a statement**, calls included, quick fix 05's number. A runaway loop
+>   runs until it is killed, as in Julia, but prints nothing before, until the trace streams (item 5).
+> - **Eval's reproof of a one-line edit takes 73 s**, past AGENTS.md's 30 s. Eval was already 40% past
+>   the line budget on `main`; the machine adds 2.3%. Where it would split is in Experiment.
+
 > **Verdict: revise.** 2026-12-23, Opus review of `7f00e9a`; code half and `main`'s mutable-struct heap (#740, to
 > `941d256`) added the same day.
 > Brief: [../reviews/02-the-machine.md](../reviews/02-the-machine.md).
@@ -274,13 +293,15 @@ Raw runs are in `docs/frontier/reviews/02/timing/results.txt`, pinned to one cor
 - **One budget changes the CLI's fuel.** Today each frame restarts from its caller's count. Under one
   budget, `FUEL = 10^6` per top-level statement would stop `fib(25)`, which runs a few million statements
   (estimated, not counted), so the spike raises it to 10^10. A runaway loop then runs for hours, not under
-  a second: the CLI needs a budget it can explain, or a time limit (Open questions).
+  a second: the CLI needs a budget it can explain, or a time limit (Open questions). The follow-up chose
+  2^62 (Chosen in the follow-up).
 
-**Forecast, not measured: the code's proofs.** The seven recursion measures and `runner-pos`/`callee-runs`
-go. `run_callee` becomes a push. One loop invariant over `State`, stated by `s_run`, replaces
-`run_from`'s. About 150 lines of `EvalIr.antt` change (the spike's `Machine.antt` already states them), as
-does most of `Calls.antt`. `eval_ir.rt`'s contracts for the copies are those of `Machine.antt`'s
-`s_call_with` and `s_apply`.
+**The code's proofs, measured by the follow-up** (the review's forecast). The seven recursion measures and
+`runner-pos`/`callee-runs` went, and `run_callee` became a push. One loop invariant over `State`, stated by
+`s_run`, replaced `run_from`'s (`eval/proofs/Invariants.antt:417-421`). `EvalIr.antt` gained the machine
+(199 lines, item 2) and lost the recursion (79 lines in, 154 out, item 3), and `Calls.antt` went from 196
+lines to 38. The copies' contracts are their spec definitions, as forecast. See "The follow-up,
+measured", below.
 
 **The IO half, measured in part** (fourth `spike:` commit, `docs/frontier/reviews/02/io`). This is a toy
 machine, not Verne's. A write is an event in its trace, and a read stops it (`blocked`), the only
@@ -296,6 +317,76 @@ writes the prompt 5 ms after the start, and the rest after the reply. Six plante
 framework, here "the log's writes are the trace's events in order, and its reads the replies". Moving
 the lemmas from the toy to Verne's machine also needs `go-grows` for every builtin: each process update
 appends to the trace or keeps it.
+
+**The follow-up, measured** (`rfc/02`, items 1–4, on `1bde1a2`). The raw runs are in
+`docs/frontier/reviews/02/timing/results-proved.txt`.
+
+- **#864 landed during the follow-up.** It moved the evaluators onto the facts library's state monad:
+  `Step` is facts' (`fail` is `stop`), the process is a lens part of the machine (`machine_process`,
+  `zoom`), `run_from` splits a step with `bind_split step_result`, and every builtin runs through
+  `run_builtin_at` (`eval/specs/Reflect.antt:309-315`), which writes the trace with `tell_at
+  process_trace` (`eval/specs/Process.antt:165-188`). The branch was rebased with no conflict. The
+  machine needed 18 renames from `fail` to `stop`, the code's two models (`st.done`, `st.stop`), and
+  `bind-at` restated through `bind_step` (`9ad372b`). `apply` changed only by that rename, so the
+  machine's copies still follow it line for line. Item 3 states `run_from` directly, in #864's style, and
+  the machine's `ready_m` and `plain_m` use facts' `map_step`.
+- **Proved.** Item 1 (`2cd0792`): the spike, 366 lines of `eval/lemmas/Machine.antt`, and `Refines`
+  restated (6 lines of `Refine.antt`, 3 of `Front.antt`). Item 2 (`33601eb`, `9ad372b`): the machine's
+  definitions move into `eval/specs/EvalIr.antt` (`Called`, `Dest`, `Suspended`, `State`, `move` and
+  `s_run`, at `:459-654`), and their copies into `eval/src/eval_ir.rt` (372 lines), each with its spec
+  definition as its contract. `move_one` (`:982`) is one move, and `s_run` (`:1046`) loops over it with
+  one invariant and the fuel as its measure. Item 3 (`cca07a3`): `eval_ir_in`, `run_program` and the
+  code's `eval_ir` run `s_run`. The last keeps its contract, `spec.eval_ir`, through `s_eval_ir-flat`
+  (`eval/proofs/EvalIr.antt:31`). `eval`, `lower` and `cli` build, and their tests pass.
+- **Twelve planted bugs, all refused** (`docs/frontier/reviews/02/plants-machine.json`):
+  - Three ran before the rebase, each through a full `bazel build //crates/verne/eval`, judged by its exit
+    code: the entry frame without the function, the wrong body, and the bodies flipped.
+  - Nine ran after it through eval's trial check (`eval.dev`). Each was judged by the goal it names
+    (`caught_if`), not by the exit code:
+    - a keyword call taken for a plain one (`s_call`);
+    - an atom unsupported (`s_rhs`);
+    - an assignment's value sent to its statement (`s_step`);
+    - a statement's value put in a slot (`deliver`);
+    - the absolute depth test in the code, a pop that keeps the callee's world, and a caller resumed at
+      its call, not after it (all three `move_one`);
+    - a pop that costs fuel (`s_run`);
+    - the absolute depth test in the spec, refused by the stack-generic lemma `moved-above`
+      (`eval/lemmas/Machine.antt:172-194`).
+- **Same behaviour.** All 107 programs of `tests/conformance/run` and `unsupported` give the same
+  stdout, stderr and exit status from the recursive build and from both stack builds. `run_check`
+  compares `cli`'s run with Julia's `.out` and with the `.refused` texts, and it passes on the machine.
+- **Speed and memory.** Proved O3 builds of the same tree before and after item 3 (the base is `9ad372b`
+  with item 3's budget), pinned to one core, with a load average of 100–115 on 32 cores. Medians:
+
+  | | recursion | stack, 1 GiB | stack, 8 MB |
+  |---|---|---|---|
+  | `fib(25)`, wall, 7 runs | 1.17 s | 1.16 s | 1.18 s |
+  | depth 99,990, CPU, 5 runs | 0.77 s | 0.63 s | 0.62 s |
+  | depth 99,990, peak memory | 288 MB | 84 MB | 84 MB |
+  | quick fix 05's loop at 10^7, wall, 3 runs | 45.3 s | 44.5 s | – |
+
+  That is 2.9 KB a level for the recursion, and 0.82 KB a waiting caller, as the review found. Both sides
+  of `fib(25)` take twice the review's 0.58 s, mostly from the load. The build mode adds a little: the
+  proved base is about 10% slower than the unproved one from the same tree (1.14 s against 1.03 s, five
+  runs each). Rattle compiles a proved binary whole, and links an unproved one crate by crate.
+- **The room.** Depth 99,999 runs, and depth 100,000 throws `StackOverflowError`, in all three builds. On
+  an 8 MB thread the recursion stops at depth 4,329, bisected, for the proved and the unproved build
+  alike. The review found 4,806 at `7f00e9a`, so the frames have grown on `main`. The stack build
+  reaches the room.
+- **A runaway loop.** `println(1); while true end` runs until it is killed under the 2^62 budget, in both
+  builds. Killed at 60 s, it has printed nothing, since the trace is written at the end. `main`'s 10^6
+  printed `1` and stopped. Item 5 removes the loss.
+- **Check time, and where eval would split.**
+  - Cold, at a load of about 80, a full build's theorem checks take 163 s for `eval`, 113 s for `lower`
+    and 67 s for `cli`. `Refine.antt` was not timed alone; it is inside `lower`'s 113 s.
+  - Eval's trial check after a one-line code edit to `move_one` takes 73 s (load 105), and after a
+    comment edit 21 s. Both pass AGENTS.md's 30 s.
+  - Eval had 13,962 lines on `main`, past `tools/python/crate_size.py`'s budget of 10,000, and the machine
+    adds 327 (2.3%).
+  - If eval splits, the cut is its IR evaluator: `EvalIr.antt`, `eval_ir.rt`, `lemmas/Machine.antt` and
+    their proofs, about 2,200 lines, as a crate above the builtins and the tree evaluator. Inside it,
+    `move_one` could split into a push, a pop and a step, each with its own contract, so that an edit
+    reproves one. No crate was split.
 
 ## Decide by
 
@@ -344,9 +435,11 @@ this review: it measures the early cost.
   compiled simple recursion passes 400,000 levels, and the same function interpreted (`--compile=min`)
   stops at 3,901. In `verne`, fuel ends a recursion before 100,001 levels. With frames on the heap, the
   limit is a free parameter: the spike held ten million callers in 8 GB on an 8 MB thread, about 0.8 KB
-  each. It could be raised, or stated as memory.
+  each. It could be raised, or stated as memory. *Follow-up: kept at 100,000 (Chosen in the follow-up);
+  0.82 KB a caller, measured on the proved build.*
 - What fuel does the CLI pass once one budget covers calls? Today's 10^6 per top-level statement would stop
   `fib(25)`. A large budget lets a runaway loop run for hours, so a time limit may be the honest bound.
+  *Follow-up: 2^62 a statement, as quick fix 05; a killed runaway loses its output until item 5.*
 - The 1 GiB thread has a second user: `main.rt`'s comment gives the front end's recursion over a file's
   top level (#310). The machine retires the thread for calls only.
 - Should the tree evaluator `eval` stay recursive? (Suggested: yes; it is an M4 reference, see RFC 04.)
@@ -359,15 +452,24 @@ this review: it measures the early cost.
 ## Related proposals
 
 - **RFC 01, honest outcomes:** separates aborts (fuel, unsupported) from Julia exceptions; an abort is
-  what skips this machine's handlers.
+  what skips this machine's handlers. Item 3 deletes `stop exhausted` (`returned_from`'s `out_of_fuel`
+  case) and `out_of_calls`, which is RFC 01's item 3, "Fuel inside calls", done by the machine: a callee
+  that runs out of fuel ends the run with `out_of_fuel`.
 - **RFC 03, heap and state interfaces:** a spec heap that never collects, with roots as a spec function
   of this machine's `State` and collection only at `s_run`'s loop head. `main` now has such a heap in the
   `Process`.
 - **RFC 04, reference semantics and coverage:** wants calls in `lower-refines`; that needs `reval` to have
   methods first, and then the stack-generic lemma of this RFC's spike.
-- **RFC 08, fidelity charter:** what "the same output as Julia" means, including stream order.
-- **RFC 10, performance runway:** charging fuel only at back-edges and calls, and a second engine that
-  enters and leaves frames.
+- **RFC 08, fidelity charter:** what "the same output as Julia" means, including stream order. Its
+  follow-up found `verne`'s fuel per frame: a callee starts with all the fuel its caller has left, and the
+  caller loses none of it (`eval/src/eval_ir.rt:542-559` at `1bde1a2`). Item 3 removes this.
+- **RFC 09, foreign surface and text:** its "interface" status for OS-level symbols goes through this
+  RFC's effect requests, a soft dependency (`rfc/09`, RFC 09:244, 505-506). Item 5 builds the write half.
+- **RFC 10, performance runway:** a second engine that enters and leaves frames, and fuel's shape, to be
+  decided once with #664 (`review/rfc-10`, RFC 10:393-400). It names two shapes: (a) charge only at
+  back-edges and calls, which needs a second measure for forward steps; (b) one unit a statement exactly,
+  a fused block of `n` charging `n` at its entry. The machine keeps one unit a move and pops free, which
+  is (b) as it stands; (a) would change `move`'s charge in one place.
 - **Index (`docs/frontier/README.md`):** its line for RFC 02 ("before M8") stands. It could add "or before
   #664's fix or M10's handlers, if either comes first". **Quick fix 11** stands as written: its order needs no machine.
 
@@ -376,13 +478,38 @@ this review: it measures the early cost.
 A design note `docs/design/machine.md` and an epic-level issue placed before #664's fix and M8's
 collector, closing or absorbing #664, with M10's handler work and #313's IO layer depending on it.
 
+## Chosen in the follow-up
+
+- **Shape.** As the review's item 2. `Machine` stays the running activation. `State = {code, pc, m,
+  callers}` (`eval/specs/EvalIr.antt:575`) holds the callers innermost last, so the spec's
+  `List Suspended` is the code's `Vec<Suspended>` read in order. A push is `cs ++ [x]`, and a pop takes the
+  element at `length cs - 1`, as `Vec::push` and `Vec::pop` state them, with no `reverse`. `code` is 0
+  for the run's own code and `b + 1` for body `b`.
+- **Destinations.** `Dest = to_ssa i | to_place t` (`:530`). `deliver` (`:544`) puts a callee's value in
+  statement `i`, or stores it as an assignment does, which can throw in the caller after the return.
+- **Room.** 100,000 callers may wait (`room`, `:635`; the code's `ROOM`, `eval/src/eval_ir.rt:633`). A
+  call tests it as `length callers < lim`, that is, as room left. RFC 01's review treats the depth limit
+  as an uncatchable limit and gives no number, so the number stays. Each waiting caller takes 0.82 KB,
+  measured, so a full room is about 82 MB. It could be raised, or stated as memory.
+- **The CLI's budget.** 2^62 moves a top-level statement, calls included (`cli/src/lib.rt:37`,
+  `cli/specs/Lib.antt:76`): quick fix 05's "unlimited". Even at 10^7 moves a second, faster than any loop
+  timed here, 2^62 moves take about 14,000 years. So a runaway loop runs until it is killed, as in Julia.
+  Unlike Julia, it prints nothing before it is killed, until item 5 streams the trace. Tests keep small
+  budgets (`lower_tests.rt` passes 10^6).
+- **`print_fuel`.** A stated side budget (2^60, `eval/specs/Reflect.antt:297-298`), not charged to the run.
+  It bounds `materialize`'s recursion over a value's depth and position, which no heap that fits in
+  memory reaches. Charging it would change the per-move law, which is RFC 10's to set.
+- **Writes** stay trace events.
+- **Fuel's shape** is not settled here; it is RFC 10's. The machine keeps one budget, one unit a move,
+  and pops free.
+
 ## Follow-up work
 
 The RFC is complete when `eval_ir_in` itself runs on the proved stack machine, with one fuel budget and
 depth stated as room left, lowering's theorem is stated over that machine, a run's output streams from a
 resumable run, and the proved build's speed and memory are measured.
 
-1. [ ] **Port the spec spike to `main`.** Bring `eval/lemmas/Machine.antt` (the machine beside today's
+1. [x] **Port the spec spike to `main`.** Bring `eval/lemmas/Machine.antt` (the machine beside today's
    `runner`, with `s_step-none`, `s_run-flat`, `s_eval_ir-flat`, `move-above` and `s_walk-above`) and the
    restated `Refines` onto `main`. Since `7f00e9a`, #740 changed `EvalIr.antt` by 60 lines (`apply_type_m`,
    `new_m` and `new_cell`, the heap), `Refine.antt` by 248 and `Front.antt` by 19 (`Matches` gained the
@@ -395,7 +522,9 @@ resumable run, and the proved build's speed and memory are measured.
    - **Done when:** `bazel build //crates/verne/eval` and `bazel build //crates/verne/lower` prove it on
      `main`, and the nine plants in `reviews/02/plants.json` and `reviews/02/plants-lower.json` are refused
      again.
-2. [ ] **Prove the code's stack loop, beside the recursion.** Port the code half to `eval/src/eval_ir.rt`:
+   - **Done** (`2cd0792`): both build on `4b500b9`, with no conflict, and again on `1bde1a2`. The nine
+     spike plants were not rerun; item 2's twelve cover the machine's contracts.
+2. [x] **Prove the code's stack loop, beside the recursion.** Port the code half to `eval/src/eval_ir.rt`:
    `Dest`, `Suspended`, `s_apply`, `s_user_call`, `s_call`, `s_step`, `deliver` and `s_run`. Leave
    `eval_ir_in` on `run_from`, and the CLI's `FUEL`, as they are in this item. Give each copy the contract
    of its `Machine.antt` definition, and give `s_run` one loop invariant over the `State`, its
@@ -409,7 +538,10 @@ resumable run, and the proved build's speed and memory are measured.
    - **Done when:** `bazel build //crates/verne/eval` proves `s_run` and the copies, with a planted bug
      refused for each new contract, among them the absolute depth test (`length callers < depth`) and a pop
      that charges fuel.
-3. [ ] **Run `eval_ir_in` on the machine, and delete the recursion.** `eval_ir_in`'s spec becomes `s_run`
+   - **Done** (`33601eb`, `9ad372b` after #864, `facc976`): the machine's definitions in
+     `eval/specs/EvalIr.antt`, 372 lines of code in `eval_ir.rt`, inside the stop rule's bounds; twelve
+     plants refused (Experiment).
+3. [x] **Run `eval_ir_in` on the machine, and delete the recursion.** `eval_ir_in`'s spec becomes `s_run`
    over the process's bodies. The machine's definitions move from `eval/lemmas/Machine.antt` into
    `eval/specs/` (into `EvalIr.antt`, or a spec file of their own), since a reader trusts `specs/`.
    `runner`, `depth` and `run_callee` go, with the seven recursion measures `8 * d + k` (`eval/proofs/Invariants.antt:274-296` at
@@ -424,7 +556,10 @@ resumable run, and the proved build's speed and memory are measured.
    - **Done when:** `eval`, `lower` and `cli` prove with no `runner` and no recursion measure left; every
      program under `tests/conformance/` prints the same from the proved `verne` as from `main`'s, or is
      listed in the RFC with the reason; and the RFC states the CLI budget chosen, and why.
-4. [ ] **Measure the proved machine.** Rerun the review's timings (`reviews/02/timing/timing.sh`) on proved
+   - **Done** (`cca07a3`): all three prove, and their tests pass; 107 conformance programs agree; the
+     budget is in Chosen in the follow-up. The forecast held: 154 lines of `EvalIr.antt` out and 79 in, and
+     `Calls.antt` from 196 lines to 38, in four trial runs and one build after the drafts were applied.
+4. [x] **Measure the proved machine.** Rerun the review's timings (`reviews/02/timing/timing.sh`) on proved
    builds: `fib(25)`; depth 99,990, its time and peak memory; the deepest recursion on an 8 MB thread; and
    how long a runaway loop runs under the chosen budget. Time the `eval` and `lower` checks, with a cold
    `Refine.antt` check, which the review didn't take.
@@ -432,6 +567,8 @@ resumable run, and the proved build's speed and memory are measured.
    - Forecast: one build per binary and about an hour of timing **[inferred]**.
    - **Done when:** the RFC replaces the unproved spike's numbers with the proved build's, marked measured,
      and says whether "the same speed for `fib(25)`, a third of the memory per call" still holds.
+   - **Done** (`3c164a8`, and the raw runs in `timing/results-proved.txt`): it holds, at 29% of the
+     memory (Experiment). Eval's reproof passes 30 s; where it would split is in Experiment.
 5. [ ] **Stream the trace from a resumable run.** Let `s_run` stop after a given number of moves and return
    its `State`. Prove, over Verne's machine, the toy's two lemmas: `go-split` (a run in chunks is the run at
    once) and `go-grows` (a run only adds to the trace), the second for every process update through
@@ -443,7 +580,13 @@ resumable run, and the proved build's speed and memory are measured.
    - Starts from: `f1c1f52` (`spike: the IO half, a toy machine with a total step and a partial driver`), as
      the model. Its crate stays in `reviews/02/io/`.
    - Forecast: the RFC gives none. The toy took 117 lines of code, 60 of spec and 66 of proof. On Verne's
-     machine, 300–600 lines and four to eight builds **[inferred]**.
+     machine, 300–600 lines and four to eight builds before #864; after it, 150–300 lines and three to
+     five builds **[inferred]**. The trace is now a Writer told through `process_trace`
+     (`eval/specs/Process.antt:165-188`), and every builtin's output goes through `run_builtin_at`
+     (`eval/specs/Reflect.antt:309-315`). So `go-grows` is one facts `Keeps` argument over `tell_at`, the
+     trace's new part is Writer's `told` (`facts/lemmas/Writer.antt:43`), and `go-split` fits
+     `foldM-append` (`facts/lemmas/Control.antt:136`). Under the 2^62 budget a killed runaway prints
+     nothing (measured), so this item is the CLI's next step.
    - **Done when:** `eval` proves `go-split` and `go-grows` for Verne's `s_run`, and `cli` proves the
      chunked output equal to today's whole output, with a plant refused for each; `println(1); while true
      end` writes `1` before the run ends; and every conformance program prints the same.
@@ -457,7 +600,7 @@ resumable run, and the proved build's speed and memory are measured.
 
 **Depends on:** nothing has to land first. Item 3 is #664's fix in effect (one budget through calls), so it
 must come before anyone builds #664's fix, M8's roots or M10's handlers on `runner`: that is the RFC's
-deadline. Quick fixes 04 and 05 change the same `FUEL` and #664's text, and quick fix 11 the same session;
+deadline. Item 3 is done on `rfc/02` (`cca07a3`), so the deadline now falls on landing it. Quick fixes 04 and 05 change the same `FUEL` and #664's text, and quick fix 11 the same session;
 whichever lands second follows the other. RFC 01's depth-limit decision informs item 3's limit, but doesn't
 block it. #740's later layers keep changing `EvalIr.antt`, `eval_ir.rt` and `Refine.antt`, so each item
 starts from the newest `main`.
@@ -468,11 +611,34 @@ starts from the newest `main`.
 `cli/src/lib.rt`, `cli/specs/Lib.antt`, `cli/README.md`, and for item 5 `cli/src/session.rt`,
 `cli/specs/Session.antt`, `cli/proofs/Session.antt` and `cli/verne/src/main.rt`; `docs/frontier/reviews/02/`.
 Not `eval/lemmas/Walk.antt`, which the spike left alone, nor `lower/specs/Run.antt` **[inferred]**.
+Item 3 also changed comments in `lower/specs/Reval.antt`, `lower/src/lower_tests.rt` and
+`docs/design/dispatch.md`.
 
 ## Review: claims checked
 
 Against `7f00e9a` and Julia 1.14.0-rc1, 2026-12-23. "Measured" rows ran the `verne` binary built from
 `main` that morning, or the reference Julia.
+
+**Rechecked at `1bde1a2`** (`origin/main` after #864, which the follow-up rebased onto), 2026-12-23. Every
+verdict stands. Lines moved:
+
+- #1: `Machine` at `EvalIr.antt:53`, `Process` at `Process.antt:82`.
+- #2: `lower-refines` at `Refine.antt:4938`, `Refines` at `:4922`.
+- #3, #15, #16: `depth` at `EvalIr.antt:490-491` (comment `:488-489`), `runner` at `:496-498`.
+- #4, #17: `run_callee` at `eval_ir.rt:542-566`; spec `apply`'s pending `returned_from` at `EvalIr.antt:230`.
+- #18: `interpret_deep`'s thread at `cli/src/lib.rt:346`; `main.rt:97` unchanged.
+- #19: `f - 1` at `eval_ir.rt:889`; `FUEL` at `cli/src/lib.rt:37`.
+- #23: 544, 982, 196 and 75 lines.
+- #24: `Refine.antt:152`; 4,978 lines; still 23 `ended (finished (thrown …`.
+- #25: `Supp`'s `⊥` forms from `Refine.antt:4572`; `runner none` at `EvalIr.antt:503-512`, `eval_ir` at `:521`.
+- #29: `step_with`'s `call` and `assign` at `EvalIr.antt:445,447`.
+- #34: `Agree` at `Refine.antt:103`.
+- #35: `run_builtin` at `Reflect.antt:320`, now an instance of `run_builtin_at` (`:309`).
+- #36: `uncaught` at `Process.antt:47`.
+- #21 unchanged. The seven recursion measures are at `eval/proofs/Invariants.antt:277-295`.
+
+After item 3, #3, #4, #15–#17, #19 and #29 describe code that is gone from `rfc/02`: no `runner`,
+`depth`, `run_callee` or recursive `run_from` remains in the code, and `step_with` takes no runner.
 
 | # | Claim | Verdict | Evidence |
 |---|---|---|---|
