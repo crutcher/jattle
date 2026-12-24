@@ -13,12 +13,13 @@
 -- place (`show_typeparams` and `show_can_elide`). Layer 5: a last parameter that is a run binder with the
 -- wrapper's own bounds is dropped (`AbstractArray{Int64}`, and the wrapper itself as its name). Layer 6: an
 -- instance printed by an alias that fixes one parameter (`AbstractVector{T} where T<:Integer`), its other
--- parameters elided as the alias's own unbounded ones (`AbstractVector`), wherever a datatype prints. Not
--- yet: a free variable as an alias's parameter, which Julia adds to the `where` clause (`make_wheres`).
+-- parameters elided as the alias's own unbounded ones (`AbstractVector`), wherever a datatype prints. Layer 7:
+-- a free variable as an alias's parameter joins the `where` clause in front of the run's binders
+-- (`make_wheres`), and is elided as they are (`AbstractVector` for `AbstractArray{T,1}` with `T` free).
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌, ◌+◌
 from RattleGenerated.Prelude use min
 from native.Bool use eqb, ltb
-from native.List use get_elem?, get_or, length, take
+from native.List use get_elem?, get_or, length, take, drop
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
@@ -30,7 +31,7 @@ from Rattle.types.specs.Show use show_type, join_from, is_any, show_node, alias_
 from Rattle.types.specs.Flags use is_bottom_node
 from Rattle.base.specs.Print use decimal, print_int, escape_raw
 from Rattle.types.specs.Instances use same_syms
-from Rattle.types.specs.GStore use avoids
+from Rattle.types.specs.GStore use avoids, free_of
 from Rattle.lexer.specs.Lex use is_identifier
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
 
@@ -143,17 +144,23 @@ abbrev pub peel : ℕ → List gstore-GNode → List (List ℕ × ℕ × ℕ) �
 peel zero g env h acc = (acc, h)
 peel (suc f) g env h acc = elim (get_elem? g h) [ | some n ↦ peel_node (λ k a. peel f g env k a) g env h acc n | none ↦ (acc, h) ]
 
--- ` where T`, or ` where {S, T<:X}`: each binder with its bounds, under the binders before it.
+-- ` where T`, or ` where {S, T<:X}`: each binder with its bounds, under the binders before it. The first
+-- `nf` are free variables (layer 7), whose bounds have no bound variable: each prints under `env` as it
+-- is, and binds nothing.
 abbrev pub wheres_from : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
-    → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → List ℕ
-wheres_from r st g env [] i n = []
-wheres_from r st g env (v ∷ vs) i n =
+    → List (List ℕ × ℕ × ℕ) → ℕ → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → List ℕ
+wheres_from r st g env nf [] i n = []
+wheres_from r st g env nf (v ∷ vs) i n =
   cond (eqb n 1) (bytes " where ") (cond (eqb i 0) (bytes " where {") (bytes ", "))
-  ++ (var_shown (r env) st g v.0 v.1 v.2 ++ wheres_from r st g (env ++ (v ∷ [])) vs (suc i) n)
+  ++ (var_shown (r env) st g v.0 v.1 v.2 ++ wheres_from r st g (cond (ltb i nf) env (env ++ (v ∷ []))) nf vs (suc i) n)
+
+abbrev pub wheres_after : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → ℕ → List (List ℕ × ℕ × ℕ) → List ℕ
+wheres_after r st g env nf ws = wheres_from r st g env nf ws 0 (length ws) ++ cond (ltb 1 (length ws)) (bytes "}") []
 
 abbrev pub wheres_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
     → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → List ℕ
-wheres_shown r st g env ws = wheres_from r st g env ws 0 (length ws) ++ cond (ltb 1 (length ws)) (bytes "}") []
+wheres_shown r st g env ws = wheres_after r st g env 0 ws
 
 -- ---- Layer 4, the short forms (`show_typeparams`). A run's body that is a datatype (an `App`, or
 -- `Type{…}`) shows its parameters after its name; a run binder may print in place, as `<:U` or `>:L`,
@@ -253,15 +260,6 @@ elide_at st g ws o xs i ne = elim (get_elem? xs i) [
   | none ↦ ne
 ]
 
-abbrev pub elide_from : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → (ℕ → Option (ℕ × ℕ)) → List gstore-GArg
-    → ℕ → ℕ × ℕ → ℕ × ℕ
-elide_from st g ws o xs zero ne = ne
-elide_from st g ws o xs (suc i) ne = elide_from st g ws o xs i (elide_at st g ws o xs i ne)
-
--- The parameters and binders a datatype with parameters `xs` keeps, `o` giving its own parameters' bounds.
-abbrev pub elide : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → (ℕ → Option (ℕ × ℕ)) → List gstore-GArg → ℕ × ℕ
-elide st g ws o xs = elide_from st g ws o xs (length xs) (length xs, length ws)
-
 -- An elided binder in place: `<:U`, else `>:L`, each bound under the binders before it; else its name.
 abbrev pub short_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
     → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → gstore-GArg → List ℕ
@@ -314,32 +312,191 @@ dt_parts (App w xs) = some (elim (galias_of w xs) [
 dt_parts (GTypeOf a) = some (bytes "Type", GTy a ∷ [], false)
 dt_parts n = none
 
+-- ---- Layer 7, a free variable as an alias's parameter (`make_wheres`). Julia puts each in the `where`
+-- clause in front of the run's binders, then elides it as one of them (`show_typeparams`). A free variable
+-- here is its `Free` id, then its `TypeVar`'s name and bounds, as `tv` has them. Kept, it prints as its
+-- name in place, as a variable in scope does; its bounds have no bound variable, so they print under `env`.
+-- Only an alias brings them in: `show_datatype` passes no `env` to `make_wheres`. Julia prints a variable
+-- in the clause bare everywhere below it, here only where it stands as the parameter: that is all the alias
+-- table can show, as each alias leaves one parameter and `union_all` builds no binder its body doesn't use.
+
+-- The id of the free variable that parameter `x` is.
+abbrev pub node_free : gstore-GNode → Option ℕ
+node_free (Free v) = some v
+node_free n = none
+
+abbrev pub free_id : List gstore-GNode → gstore-GArg → Option ℕ
+free_id g (GTy k) = elim (get_elem? g k) [ | some n ↦ node_free n | none ↦ none ]
+free_id g x = none
+
+-- The free variable that parameter `x` is, if `tv` has it.
+abbrev pub free_var : List (List ℕ × ℕ × ℕ) → Option ℕ → Option (ℕ × List ℕ × ℕ × ℕ)
+free_var tv (some v) = elim (get_elem? tv v) [ | some t ↦ some (v, t.0, t.1, t.2) | none ↦ none ]
+free_var tv none = none
+
+abbrev pub free_arg : List gstore-GNode → List (List ℕ × ℕ × ℕ) → gstore-GArg → Option (ℕ × List ℕ × ℕ × ℕ)
+free_arg g tv x = free_var tv (free_id g x)
+
+-- Whether a parameter of `xs` is the free variable `v`.
+abbrev pub is_id : ℕ → Option ℕ → Bool
+is_id v (some u) = eqb u v
+is_id v none = false
+
+abbrev pub any_free : List gstore-GNode → ℕ → List gstore-GArg → Bool
+any_free g v [] = false
+any_free g v (x ∷ xs) = is_id v (free_id g x) || any_free g v xs
+
+-- The free variables that parameters `xs` are, each once, at its last place: `make_wheres` takes the
+-- parameters from the last back, and puts each it hasn't seen in front.
+abbrev pub frees_of : List gstore-GNode → List (List ℕ × ℕ × ℕ) → List gstore-GArg → List (ℕ × List ℕ × ℕ × ℕ)
+frees_of g tv [] = []
+frees_of g tv (x ∷ xs) = elim (free_arg g tv x) [
+  | some u ↦ cond (any_free g u.0 xs) [] (u ∷ []) ++ frees_of g tv xs
+  | none ↦ frees_of g tv xs
+]
+
+-- The position of free variable `v` among `fs`, the first at `i`; and of parameter `x`'s.
+abbrev pub free_index : ℕ → List (ℕ × List ℕ × ℕ × ℕ) → ℕ → Option ℕ
+free_index v [] i = none
+free_index v (u ∷ us) i = cond (eqb u.0 v) (some i) (free_index v us (suc i))
+
+abbrev pub index_of : List (ℕ × List ℕ × ℕ × ℕ) → Option ℕ → Option ℕ
+index_of fs (some v) = free_index v fs 0
+index_of fs none = none
+
+abbrev pub free_pos : List gstore-GNode → List (ℕ × List ℕ × ℕ × ℕ) → gstore-GArg → Option ℕ
+free_pos g fs x = index_of fs (free_id g x)
+
+-- Whether the bounds of free variables `fs`, or of binders `ws`, avoid free variable `v` (`has_typevar`,
+-- negated); and every parameter but the one at `skip` (`i` is the first's index).
+abbrev pub frees_avoid : List gstore-GNode → ℕ → List (ℕ × List ℕ × ℕ × ℕ) → Bool
+frees_avoid g v [] = true
+frees_avoid g v (u ∷ us) = (free_of g u.2 v && free_of g u.3 v) && frees_avoid g v us
+
+abbrev pub binders_avoid : List gstore-GNode → ℕ → List (List ℕ × ℕ × ℕ) → Bool
+binders_avoid g v [] = true
+binders_avoid g v (w ∷ ws) = (free_of g w.1 v && free_of g w.2 v) && binders_avoid g v ws
+
+abbrev pub arg_free_of : List gstore-GNode → ℕ → gstore-GArg → Bool
+arg_free_of g v (GTy k) = free_of g k v
+arg_free_of g v x = true
+
+abbrev pub others_free_of : List gstore-GNode → ℕ → List gstore-GArg → ℕ → ℕ → Bool
+others_free_of g v [] skip i = true
+others_free_of g v (x ∷ xs) skip i = (eqb i skip || arg_free_of g v x) && others_free_of g v xs skip (suc i)
+
+-- Whether the free variable at position `f`, parameter `i`, may leave the `where` clause with `ef` free
+-- variables and `e` binders kept (`show_can_elide`): every binder has left, it is the innermost one kept,
+-- no later variable's bound names it (the run's binders are all later), and no other parameter does.
+abbrev pub free_can_elide : List gstore-GNode → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → List gstore-GArg
+    → ℕ → ℕ → ℕ → ℕ → Bool
+free_can_elide g fs ws xs i ef e f = eqb e 0 && (not (eqb ef 0) && (eqb f (ef - 1) && elim (get_elem? fs f) [
+  | some u ↦ frees_avoid g u.0 (drop ef fs) && (binders_avoid g u.0 ws && others_free_of g u.0 xs i 0)
+  | none ↦ false
+]))
+
+-- A free parameter's step, as `elide_at`'s for a binder: the parameters, free variables and binders kept.
+-- It goes if it is the last parameter kept and has the wrapper's own bounds `o`, or leaves the clause to
+-- print in place if it is a gensym with a default bound.
+abbrev pub free_step : List Node → List gstore-GNode → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → Option (ℕ × ℕ)
+    → List gstore-GArg → ℕ → ℕ → ℕ × ℕ × ℕ → ℕ × ℕ × ℕ
+free_step st g fs ws o xs i f ne = elim (get_elem? fs f) [
+  | some u ↦ cond (eqb (suc i) ne.0 && (egal_var st g (u.1, u.2, u.3) o && free_can_elide g fs ws xs i ne.1 ne.2 f))
+      (ne.0 - 1, ne.1 - 1, ne.2)
+      (cond ((g_bottom st g u.2 || g_any st g u.3) && (is_gensym u.1 && free_can_elide g fs ws xs i ne.1 ne.2 f)) (ne.0, ne.1 - 1, ne.2) ne)
+  | none ↦ ne
+]
+
+-- One parameter's step, from the last back: a free variable's, else a binder's (`elide_at`).
+abbrev pub with_run : ℕ × ℕ × ℕ → ℕ × ℕ → ℕ × ℕ × ℕ
+with_run ne r = (r.0, ne.1, r.1)
+
+abbrev pub keep_at : List Node → List gstore-GNode → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → (ℕ → Option (ℕ × ℕ))
+    → List gstore-GArg → ℕ → ℕ × ℕ × ℕ → ℕ × ℕ × ℕ
+keep_at st g fs ws o xs i ne = elim (get_elem? xs i) [
+  | some x ↦ elim (free_pos g fs x) [
+      | some f ↦ free_step st g fs ws (o i) xs i f ne
+      | none ↦ with_run ne (elide_at st g ws o xs i (ne.0, ne.2))
+    ]
+  | none ↦ ne
+]
+
+abbrev pub keep_from : List Node → List gstore-GNode → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → (ℕ → Option (ℕ × ℕ))
+    → List gstore-GArg → ℕ → ℕ × ℕ × ℕ → ℕ × ℕ × ℕ
+keep_from st g fs ws o xs zero ne = ne
+keep_from st g fs ws o xs (suc i) ne = keep_from st g fs ws o xs i (keep_at st g fs ws o xs i ne)
+
+-- The parameters, free variables and binders a datatype with parameters `xs` keeps.
+abbrev pub kept : List Node → List gstore-GNode → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → (ℕ → Option (ℕ × ℕ))
+    → List gstore-GArg → ℕ × ℕ × ℕ
+kept st g fs ws o xs = keep_from st g fs ws o xs (length xs) (length xs, length fs, length ws)
+
+-- The free variable at position `f`, with `ef` kept: its name if it is kept; else in place, `<:U`, else
+-- `>:L`, else its name.
+abbrev pub free_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → List (ℕ × List ℕ × ℕ × ℕ) → ℕ → ℕ → List ℕ
+free_shown r st g env fs ef f = elim (get_elem? fs f) [
+  | some u ↦ cond (ltb f ef) (name_shown u.1)
+      (cond (g_bottom st g u.2) (bytes "<:" ++ r env u.3) (cond (g_any st g u.3) (bytes ">:" ++ r env u.2) (name_shown u.1)))
+  | none ↦ []
+]
+
+-- A parameter, with `ef` free variables and `e` binders kept.
+abbrev pub param_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → gstore-GArg → List ℕ
+param_shown r st g env fs ws ef e x = elim (free_pos g fs x) [
+  | some f ↦ free_shown r st g env fs ef f
+  | none ↦ short_arg r st g env ws e x
+]
+
+abbrev pub params_from : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → List gstore-GArg → ℕ → List ℕ
+params_from r st g env fs ws ef e [] i = []
+params_from r st g env fs ws ef e (x ∷ xs) i =
+  cond (eqb i 0) [] (bytes ", ") ++ (param_shown r st g env fs ws ef e x ++ params_from r st g env fs ws ef e xs (suc i))
+
+-- The free variables as binders of the `where` clause: name and bounds.
+abbrev pub free_binders : List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ)
+free_binders [] = []
+free_binders (u ∷ us) = (u.1, u.2, u.3) ∷ free_binders us
+
 -- The printed parameters' own bounds: an alias's are its unbounded variables (the alias table holds
 -- no other, `tools/julia/builtin_types.jl`), else the type name's.
 abbrev pub part_orig : gstore-GNode → Bool → ℕ → Option (ℕ × ℕ)
 part_orig m a i = cond a (some (0, 1)) (dt_orig m i)
 
--- A datatype `n` printed as its parts `p` (name, parameters, whether by an alias) under binders `ws`:
--- the parameters kept, in braces unless none is, then the `where` clause of the binders kept.
-abbrev pub dt_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+-- A datatype printed as its parts `p` (name, parameters, whether by an alias), with the free variables
+-- `fs` in front of its binders `ws`, and `ne` the parameters, free variables and binders kept: the
+-- parameters kept, in braces unless none is, then the `where` clause of the variables kept.
+abbrev pub dt_kept : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → List ℕ × List gstore-GArg × Bool
+    → ℕ × ℕ × ℕ → List ℕ
+dt_kept r st g env fs ws p ne = p.0 ++ (cond (eqb ne.0 0) []
+    (bytes "{" ++ (params_from r st g env fs ws ne.1 ne.2 (take ne.0 p.1) 0 ++ bytes "}"))
+  ++ wheres_after r st g env ne.1 (free_binders (take ne.1 fs) ++ take ne.2 ws))
+
+abbrev pub dt_with : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → List (ℕ × List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → gstore-GNode → List ℕ × List gstore-GArg × Bool → List ℕ
+dt_with r st g env fs ws n p = dt_kept r st g env fs ws p (kept st g fs ws (part_orig n p.2) p.1)
+
+-- A datatype `n` printed as its parts `p` under binders `ws`: an alias's free parameters join them.
+abbrev pub dt_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ)
     → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → gstore-GNode → List ℕ × List gstore-GArg × Bool → List ℕ
-dt_shown r st g env ws n p = p.0 ++ (cond (eqb (elide st g ws (part_orig n p.2) p.1).0 0) []
-    (bytes "{" ++ (short_from r st g env ws (elide st g ws (part_orig n p.2) p.1).1 (take (elide st g ws (part_orig n p.2) p.1).0 p.1) 0 ++ bytes "}"))
-  ++ wheres_shown r st g env (take (elide st g ws (part_orig n p.2) p.1).1 ws))
+dt_shown r st g tv env ws n p = dt_with r st g env (cond p.2 (frees_of g tv p.1) []) ws n p
 
 -- A run's body `n` at `b`, under its binders `ws`, then its `where` clause.
-abbrev pub run_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+abbrev pub run_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ)
     → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → gstore-GNode → List ℕ
-run_shown r st g env ws b n = elim (dt_parts n) [
-  | some p ↦ dt_shown r st g env ws n p
+run_shown r st g tv env ws b n = elim (dt_parts n) [
+  | some p ↦ dt_shown r st g tv env ws n p
   | none ↦ r (env ++ ws) b ++ wheres_shown r st g env ws
 ]
 
 -- A run's body at `b`, under its binders `ws`, then its `where` clause.
-abbrev pub run_at : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+abbrev pub run_at : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ)
     → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → List ℕ
-run_at r st g env ws b = elim (get_elem? g b) [
-  | some n ↦ run_shown r st g env ws b n
+run_at r st g tv env ws b = elim (get_elem? g b) [
+  | some n ↦ run_shown r st g tv env ws b n
   | none ↦ r (env ++ ws) b ++ wheres_shown r st g env ws
 ]
 
@@ -347,16 +504,16 @@ run_at r st g env ws b = elim (get_elem? g b) [
 abbrev pub show_gnode : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List Decl → List gstore-GNode
     → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → gstore-GNode → List ℕ
 show_gnode r st ds g tv env h (Closed a) = show_type st ds a
-show_gnode r st ds g tv env h (App w xs) = run_shown r st g env [] h (App w xs)
+show_gnode r st ds g tv env h (App w xs) = run_shown r st g tv env [] h (App w xs)
 show_gnode r st ds g tv env h (BVar k) = bvar_shown env k
 show_gnode r st ds g tv env h (Free i) =
   elim (get_elem? tv i) [ | some v ↦ var_shown (r env) st g v.0 v.1 v.2 | none ↦ bytes "#free" ]
 show_gnode r st ds g tv env h (All n l u b) =
-  let pb = peel (length g) g env h [] in run_at r st g env pb.0 pb.1
+  let pb = peel (length g) g env h [] in run_at r st g tv env pb.0 pb.1
 show_gnode r st ds g tv env h (GUnion xs) = bytes "Union{" ++ (join_from (r env) xs 0 ++ bytes "}")
 show_gnode r st ds g tv env h (GTuple xs) = show_node (r env) (g_any st g) ds (Tuple xs)
 show_gnode r st ds g tv env h (GVararg xs t) = show_node (r env) (g_any st g) ds (Vararg xs t)
-show_gnode r st ds g tv env h (GTypeOf a) = run_shown r st g env [] h (GTypeOf a)
+show_gnode r st ds g tv env h (GTypeOf a) = run_shown r st g tv env [] h (GTypeOf a)
 
 -- Handle `h` printed under `env`, in at most `f` steps down the store.
 abbrev pub show_g : ℕ → List Node → List Decl → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → List ℕ
