@@ -3,11 +3,12 @@
 Found while RFC 05 listed the places where `subtype.c` answers without finishing its search
 ([gives-up.md](gives-up.md)), and while it compared static parameters ([sparamtest.jl](sparamtest.jl)). Not
 filed: filing is the maintainer's call. [new-bugs.jl](new-bugs.jl) shows each by its effect in plain code (the
-crash only with the argument `crash`). [heldout/cases.jl](heldout/cases.jl) checks each right answer with queries
+two that end the process only with the argument `crash` or `counter`). [heldout/cases.jl](heldout/cases.jl) checks each right answer with queries
 that the bug doesn't touch. Line numbers are in `src/subtype.c` at `v1.14.0-rc1` (commit `31c5bbd0476`).
 
 Run on 1.10.11, 1.11.9, 1.12.6, 1.13.5, 1.14.0-rc1, the patched 1.14.0-rc1 and the nightly 1.15.0-DEV.1397. "All" means
-all seven. None of the fixes in the patched build changes any of them. Julia's master with the later fixes answers *order* right.
+all seven. The patched build has all of them but *counter*. Julia's master with the later fixes has neither
+*counter* nor *order*.
 
 ## Wrong yes: `X <: Y`, though a value is in `X` alone
 
@@ -44,6 +45,7 @@ In plain code, a call finds no method, or a less specific one.
 | Name | Query | Cause | Versions |
 |---|---|---|---|
 | throws | With `struct Q{A<:Integer} end`: `Tuple{(Tuple{Q{T}} where String<:T<:String)} <: (Tuple{Tuple{S}} where S)` | 2093–2095. Putting `String` for `T` makes `Q{String}`, which `jltypes.c` (1780–1786) refuses with a `TypeError`. It should be yes, since the left side has no value | 1.14 only |
+| counter | With `struct C{I,S} end`, a tuple of 33,000 unions `Union{C{1,Int},C{2,Int}}`, `Union{C{3,Int},C{4,Int}}` and so on, then `C{0,String}`, below `Tuple{Vararg{C{I,T} where I}} where T`. The answer is no, and the process crashes: a segmentation fault, or an abort on 1.13.5 | 48–60 and 286–345. The number of choices is an `int16_t`. When one pass meets 32,768 unions on the left it wraps, and the search writes at a negative position, outside its stack of choices. The `assert`s that would notice are dropped in release builds. No real type is that large | All but the patched build |
 
 ## In dispatch, not in `<:`
 

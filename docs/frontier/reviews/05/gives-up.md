@@ -48,8 +48,8 @@ The first two can make a wrong *no* as well.
 
 | Place | Lines | What rc1 does | Verne | The user sees |
 |---|---|---|---|---|
-| Size of the search | 3594-3625, 3403-3445 | No limit on steps or depth. Work doubles with each union on the left | A budget of 1,000,000 `sub` steps, then `gave_up`. The slowest real query needs 233,076 (rc1's own search: 153,600) | `not supported by verne yet`, where Julia is slow or never ends |
-| Choice counters | 48-60, 286-345 | `int16_t`, with an `assert` that release builds drop. Past 32,768 choices it wraps, and one choice more takes about twenty times as long | The same budget. The counters are natural numbers | The same |
+| Size of the search | 3594-3625, 3403-3445 | No limit on steps or depth. Work doubles with each union on the left: 39 ms for a tuple of 14 two-member unions, 180 ms for 16 ([slow.jl](slow.jl)) | A budget of 1,000,000 `sub` steps, then `gave_up`. The slowest real query needs 233,076 (rc1's own search: 153,600) | `not supported by verne yet`, where Julia is slow or never ends |
+| Choice counters | 48-60, 286-345 | `int16_t`, with an `assert` that release builds drop. With 32,768 unions in one pass it wraps, and the search writes outside its stack: a crash on all six versions tried (*counter*) | The same budget. The counters are natural numbers | An answer, where Julia crashes |
 | Recursion | everywhere | A type that keeps growing ends in a `StackOverflowError`, which a program can catch | `gave_up`: a limit, never an exception (RFC 01) | `not supported by verne yet`, where Julia prints a `StackOverflowError` |
 | Stack space | 3365, 3433 | `alloca` in a loop, once per left choice that is settled | None: no counterpart | |
 

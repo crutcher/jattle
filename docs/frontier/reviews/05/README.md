@@ -12,7 +12,7 @@ nice -n 19 taskset -c 16-31 julia +1.14.0-rc1 -O1 --startup-file=no table.jl
 | File | What it says |
 |---|---|
 | [gives-up.md](gives-up.md) | Every place where rc1's `<:` takes a shortcut or stops looking, how often real types meet it, and what Verne does there |
-| [new-bugs.md](new-bugs.md) | Fourteen bug candidates found on the way, twelve in `<:` and two in dispatch, and new forms of #540, #579 and #598. Not filed |
+| [new-bugs.md](new-bugs.md) | Fifteen bug candidates found on the way, thirteen in `<:` and two in dispatch, and new forms of #540, #579 and #598. Not filed |
 | [meet-regression.md](meet-regression.md) | #915: cause, first bad commit, versions, how often |
 
 **Scripts and results**
@@ -38,7 +38,8 @@ nice -n 19 taskset -c 16-31 julia +1.14.0-rc1 -O1 --startup-file=no table.jl
 | `builds.jl` | rc1, another Julia build and the RFC's spec against each other, on every pair of the random universes |
 | `heldout/cases.jl` | 38 queries around the known bugs, with right answers and their checks. With the argument `julia` it runs on any version from 1.10 |
 | `heldout/generators.jl` | Random queries where the bugs are, each judged by an oracle. `tuples` and `kinds` need the driver of `types` (`bazel build //crates/verne/types/driver:types_driver_unproved`), named by `DRIVER` |
-| `new-bugs.jl` | The new candidates by their effect in plain code, on any version. Its argument `crash` ends the process |
+| `new-bugs.jl` | The new candidates by their effect in plain code, on any version. Its arguments `crash` and `counter` end the process |
+| `slow.jl` | The time of two shapes without a limit, and of the model |
 | `identity-bounds.jl` | Which pointer comparisons need bounds that nothing satisfies |
 | `versions.jl` | The two representation-dependent answers, to run on several Julia versions |
 | `results.txt` | The first pass's difftest runs |

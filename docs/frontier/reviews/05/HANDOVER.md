@@ -1,6 +1,6 @@
 # RFC 05: hand-over
 
-*2026-12-24.* The phase without builds, follow-up items 3 and 4, is done. The decisions, the open questions and the next
+*2026-12-24.* The phase without builds, follow-up items 3 and 4, is done, and so is item 7, the times. The decisions, the open questions and the next
 items are in [the RFC](../../rfcs/05-stage-b-types.md). This page adds what is needed to check, push and continue.
 
 ## State
@@ -50,7 +50,6 @@ depends on them. The others corrected the text.
 - **Not in the model:** #944's rule for static parameters (follow-up item 8), and intersection.
 - **Moving:** the second patched build, Julia's master with the later fixes, is rebuilt often. Its numbers are for
   1.15.0-DEV.1423 (`682ce0da68`).
-- **Times** were taken on a busy machine (item 7).
 
 ## Left
 
@@ -60,16 +59,15 @@ depends on them. The others corrected the text.
 | 2. Spike: `Apply` in `Node` | one to two sessions with builds | item 1's base, quick fix 14 |
 | 5. A slice of the Rattle transcription | one session with builds **[inferred]** | nothing |
 | 6. The oracle, in the types difftest | half a session **[inferred]** | nothing |
-| 7. The times again | minutes | a quiet machine |
 | 8. The finished patched build, and #944's rule | an hour or two **[inferred]** | that build |
 
 ## Decisions
 
 For the maintainer. The RFC gives a suggestion for each.
 
-1. The ten new cases of ADR 0001, and the three that extend 0004, 0005 and 0006 (proposal 5). Each needs an
+1. The eleven new cases of ADR 0001, and the three that extend 0004, 0005 and 0006 (proposal 5). Each needs an
    `upstream-julia` issue.
-2. Filing the fourteen bug candidates of [new-bugs.md](new-bugs.md), and the new forms of #540, #579 and #598. None is
+2. Filing the fifteen bug candidates of [new-bugs.md](new-bugs.md), and the new forms of #540, #579 and #598. None is
    filed. Only *offset* has an upstream report, JuliaLang/julia#39099.
 3. Two choices that ADR 0001 leaves open: copying *type leaf*, the one known wrong yes, and refusing bounds that nothing
    satisfies.

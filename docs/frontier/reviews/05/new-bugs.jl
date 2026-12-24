@@ -62,9 +62,18 @@ ran("any length", h3, ((1, 2), Val(Any)), Tuple{Tuple{Vararg{Int}},Val{Any}})
 h4(::Union{Tuple{Union{Int,String},String}, Tuple{Int,T} where T}) = 1       # 540 with a variable in one member
 ran("540", h4, ("a", 1), Tuple{Union{Int,String},Union{Int,String}})
 println(rpad(VERSION, 18), join(OUT, "  "))
-# 14. crash: a match whose declared bounds nothing satisfies. Run it with the argument `crash`: it ends the process.
 flush(stdout)
+# The last two end the process. Run each with its name as the argument.
+# 14. crash: a match whose declared bounds nothing satisfies.
 if ARGS == ["crash"]
     f14(::Union{Type{T},T}...) where {Type{Int}<:T<:Int} = 1
     println("crash: ", f14(Int, Int, 1))
+end
+# 15. counter (48-60, 286-345): the 16-bit counter of choices wraps when one pass meets 32,768 unions on the left, and the
+# search writes outside its stack.
+struct C{I,S} end
+const ONE_LAST = Tuple{Vararg{C{I,T} where I}} where T
+if ARGS == ["counter"]
+    many = Tuple{(Union{C{2i-1,Int},C{2i,Int}} for i in 1:33_000)..., C{0,String}}
+    for _ in 1:3; println("counter: ", many <: ONE_LAST); flush(stdout); GC.gc(); end
 end
