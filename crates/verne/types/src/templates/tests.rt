@@ -1,9 +1,11 @@
-use super::{builtin_supers, super_template};
+use super::{builtin_supers, instantiate, super_template, Instance};
 use crate::builtins::{NO_WRAPPER_INDEX, TYPENAME_COUNT, TYPENAME_PARAM_COUNTS};
 use crate::gstore::{GArg, GNode};
 use crate::gmatch::copy_param;
 use crate::instances::same_params;
-use crate::{builtins, Node, Param};
+use crate::builtins::{FLOAT64, INT64, NOTHING, NO_SUPER, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_UNITRANGE};
+use crate::testing::put;
+use crate::{builtins, Decl, Node, Param};
 use expect::{eq, expect_that_pure};
 use testkit::{Env, Failure, Log, Rng};
 
@@ -96,6 +98,86 @@ fn templates_rebuild_the_builtin_chain() -> u8
         let again = super_template(&mut g, 4);
         expect_that_pure!(log, Some(again), eq(supers.get(4).copied()));
         expect_that_pure!(log, g.len(), eq(before));
+        Ok(())
+    }).finish()
+}
+
+/// Whether declaration `i` of `ds` is declaration `i` of `full`: name, supertype, flags, wrapper and
+/// parameters.
+fn same_decl(store: &[Node], full: &[Decl], ds: &[Decl], i: usize) -> bool {
+    match (ds.get(i), full.get(i)) {
+        (Some(a), Some(b)) => (a.name.as_slice() == b.name.as_slice()) & (a.sup == b.sup) & (a.flags == b.flags) & (a.wrapper == b.wrapper)
+            & same_params(store, full, &a.params, &b.params),
+        _ => false,
+    }
+}
+
+/// The declaration `instantiate` gave, or `usize::MAX` for a misfit or none.
+fn decl_of(r: Instance) -> usize {
+    match r {
+        Instance::Found(d) => d as usize,
+        Instance::Misfit(_) => usize::MAX,
+        Instance::Unmade => usize::MAX,
+    }
+}
+
+/// `instantiate` as Julia 1.14.0-rc1's `apply_type` (#1224, layer 4b): from the builtins before the
+/// `UnitRange{Int64}` chain, `AbstractUnitRange{Int64}` rebuilds declarations 29–32 in order, each after its
+/// supertype and as the builtins declare it; a second time finds it; a parameter out of bounds is a
+/// misfit (`UnitRange{Nothing}`, a `TypeError` in Julia); a concrete type name isn't made yet; a type
+/// parameter given as a handle is canonical; and a new instance is named as Julia prints it.
+#[test]
+#[partial]
+fn instantiate_rebuilds_the_chain() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let full = builtins();
+        let mut ds = builtins();
+        ds.truncate(29);
+        let mut store: Vec<Node> = Vec::new();
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        let int = vec![Param::Declared(INT64)];
+        let made = decl_of(instantiate(8, &mut store, &mut ds, &g, &supers, TYPENAME_ABSTRACTUNITRANGE, &int));
+        expect_that_pure!(log, made, eq(32usize));
+        expect_that_pure!(log, ds.len(), eq(33usize));
+        expect_that_pure!(log, (same_decl(&store, &full, &ds, 29), same_decl(&store, &full, &ds, 30)), eq((true, true)));
+        expect_that_pure!(log, (same_decl(&store, &full, &ds, 31), same_decl(&store, &full, &ds, 32)), eq((true, true)));
+        let again = decl_of(instantiate(8, &mut store, &mut ds, &g, &supers, TYPENAME_ABSTRACTUNITRANGE, &int));
+        expect_that_pure!(log, again, eq(32usize));
+        expect_that_pure!(log, ds.len(), eq(33usize));
+        // `UnitRange{Nothing}`: `T<:Real` fails at parameter 0, before the concrete type name is turned down.
+        let nothing = vec![Param::Declared(NOTHING)];
+        let misfit = match instantiate(8, &mut store, &mut ds, &g, &supers, TYPENAME_UNITRANGE, &nothing) {
+            Instance::Misfit(k) => Some(k),
+            _ => None,
+        };
+        expect_that_pure!(log, misfit, eq(Some(0usize)));
+        let unmade = match instantiate(8, &mut store, &mut ds, &g, &supers, TYPENAME_UNITRANGE, &int) {
+            Instance::Unmade => true,
+            _ => false,
+        };
+        expect_that_pure!(log, unmade, eq(true));
+        // In the full builtins, `UnitRange{Int64}` exists, and `AbstractArray{Int64, 1}` is found from a handle.
+        let mut ds2 = builtins();
+        let found = decl_of(instantiate(8, &mut store, &mut ds2, &g, &supers, TYPENAME_UNITRANGE, &int));
+        expect_that_pure!(log, found, eq(33usize));
+        let h = put(&mut store, Node::Nominal(INT64))?;
+        let by_handle = vec![Param::Ty(h), Param::IntValue(1)];
+        let vector = decl_of(instantiate(8, &mut store, &mut ds2, &g, &supers, TYPENAME_ABSTRACTARRAY, &by_handle));
+        expect_that_pure!(log, vector, eq(29usize));
+        // `AbstractArray{Float64, 2}` is new: `AbstractMatrix{Float64}`, under `Any`, after the builtins.
+        let matrix = vec![Param::Declared(FLOAT64), Param::IntValue(2)];
+        let m = decl_of(instantiate(8, &mut store, &mut ds2, &g, &supers, TYPENAME_ABSTRACTARRAY, &matrix));
+        expect_that_pure!(log, m, eq(full.len()));
+        let shown = match ds2.get(m) {
+            Some(d) => Some((d.name.clone(), d.sup, d.flags)),
+            None => None,
+        };
+        expect_that_pure!(log, shown, eq(Some((b"AbstractMatrix{Float64}".to_vec(), NO_SUPER, 1u32))));
         Ok(())
     }).finish()
 }
