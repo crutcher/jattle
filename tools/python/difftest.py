@@ -617,7 +617,8 @@ def gen_def_run_program(c):
     methods of one name can be ambiguous (both `MethodError`). Type values (`Int`, `Bool`) are atoms
     too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
     `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples `(1, true)`
-    and `()` as atoms (#739). Now and then a default for the last parameter, and calls that leave it
+    and `()` as atoms (#739), and `Type{Int}` inside a tuple, with `(Int, 1)` and `(Bool, 1)`: a type
+    inside a tuple has its kind, so `Tuple{Type{Int}, Int}` takes neither (#1004). Now and then a default for the last parameter, and calls that leave it
     out (#739); or a Vararg last parameter (`b...`, `b::Int...`), called with one argument fewer or
     more (#739). Ends with `nothing`, so that no function is the outcome."""
     names = [b"f", b"g", b"h"]
@@ -643,7 +644,8 @@ def gen_def_run_program(c):
         k = c.draw(3)
         if k == 0 and scope:
             return scope[c.draw(len(scope) - 1)]
-        return [str(c.draw(9)).encode(), b"true", b"false", b"-2", b"Int", b"Bool", b"(1, true)", b"()"][c.draw(7)]
+        return [str(c.draw(9)).encode(), b"true", b"false", b"-2", b"Int", b"Bool", b"(1, true)", b"()", b"(Int, 1)",
+                b"(Bool, 1)"][c.draw(9)]
 
     def expr(depth, scope, me):
         k = c.draw(3) if depth > 0 else 0
@@ -665,7 +667,8 @@ def gen_def_run_program(c):
         arity = c.draw(2)
         ps = params[:arity]
         typed = [p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type", b"::Union{Int, Bool}",
-                      b"::Tuple{Int, Bool}", b"::Union{Bool, DataType}"][c.draw(9)] for p in ps]
+                      b"::Tuple{Int, Bool}", b"::Union{Bool, DataType}", b"::Tuple{Type{Int}, Int}", b"::Tuple{DataType, Int}",
+                      b"::Tuple{Union{Int, Type}, Int}"][c.draw(12)] for p in ps]
         # Now and then the last parameter has a default, which may read the ones before it, or takes
         # the rest of the arguments as a tuple (#739).
         k_last = c.draw(3) if arity > 0 else 3
