@@ -46,12 +46,13 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | A proved unwrap (no panic, the caller shows the variant) | `crates/rattle/prove`: `x.prove_ok()` on a `Result` or `Option`, `x.prove_err()` |
 | Matchers | `crates/rattle/expect` (`verify_that_pure!`, `expect_that_pure!`, `verify_that_why!`, `note!`, `eq`, `some`, `elements_are!`; each check's suffix names its environment: `_pure`, `_why`, `_io`, `_panics`; `prove_that!`/`prove_true!` are proved at build, in any environment) |
 | Generated `Nat`s | `crates/math/nat/testing` (`nats()`, `shifts()`) |
+| Generated Julia programs (M4, M5) | `crates/verne/lower/testing` (`program`, `statement`, `expr`) |
 | Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/rattle/testfiles` (`lines`, `words`, `blocks`, `find`) |
 | A corpus checked against Julia | `crates/rattle/corpus` (`run`, a `Checker`, known differences) |
 | Every library | `crates/README.md` and its groups' READMEs; every tool, `tools/README.md` |
 | Julia's behaviour, for a probe | `tools/shell/julia_probe.sh` (the reference Julia, from anywhere) |
 | A type gained a constructor, and answers by branch broke | `bun tools/typescript/src/split_default.ts` |
-| What a new crate needs (README sections, checks) | `docs/CRATES.md`, checked by `tools/python/crate_docs.py` |
+| What a new crate needs (README sections, tests, limits, checks) | `docs/CRATES.md`, checked by `tools/python/crate_docs.py`, `tools/typescript/src/crate_tests.ts`, `limits.ts` and `copies.ts` |
 
 A utility that existed but wasn't found is a defect: file it with the `findability` label.
 

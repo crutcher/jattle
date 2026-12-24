@@ -6,8 +6,7 @@ and [`bigfloat_driver_unproved`](../drivers/bigfloat). It reads all of standard 
 standard output, splits lines into words, and reads and writes numbers in hex as limbs of 64 bits,
 the lowest first. It is unproved because drivers only read and write, and its hex code is unchecked
 except through the drivers. #140 would put the drivers' IO in one proved place (and have the lexer's
-driver, [`lex_unproved`](../conformance/lexer), use it too, which it doesn't yet); #130 would test
-its round trips, such as hex to limbs and back, as `check` properties.
+driver, [`lex_unproved`](../conformance/lexer), use it too, which it doesn't yet); Its round trips are `check` properties in its own tests.
 
 | Function | Does |
 |---|---|
@@ -34,8 +33,9 @@ one's README says how), or `tools/python/difftest.py CRATE`.
 ## How it is checked
 
 - **Unproved.** Its tests (`src/tests.rt`, #1189, #130) check `lines`, `words` and the hex functions on
-  examples, and the round trips as properties: limbs through `put_hex_limbs` and `hex_limbs`, and
-  bytes through `put_hex_bytes` and `hex_text` (500 cases each). The test target is
+  examples, and the round trips as properties: limbs through `put_hex_limbs` and `hex_limbs`, bytes
+  through `put_hex_bytes` and `hex_text`, and a text in Python's form (no leading `0` digit, so maybe
+  an odd number) through `hex_text` (500 cases each). The test target is
   `driver_test_unproved`, as an unproved crate's must be.
 - **Through the drivers:** every differential test (`tools/python/difftest.py nat`, `bigint`, `bigfloat`)
   sends its operands through `hex_limbs` and its answers through `put_hex_limbs`, and compares them

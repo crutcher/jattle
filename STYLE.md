@@ -61,8 +61,7 @@ The `rattle` and `verne` skills cover the language and this repository's pattern
 - Name lemmas apart from functions: a `pub` lemma with a function's name counts as its answer.
 - Answer only what the tactic leaves, one goal at a time, with the facts named as the build prints
   them.
-- A new proof file is listed in `proofs/Lib.antt` (`pub mod NAME`): one left out of the build passes
-  silently.
+- A new proof file is listed in `proofs/Lib.antt` (`pub mod NAME`; PITFALLS has why).
 - [strategies/](strategies/README.md) says which move to make given what a trial says.
 
 ## Tests
@@ -84,8 +83,8 @@ a ladder toward proof.
 - **Context:** `log.note(label, &value)` adds context on a failure, never a failure made on purpose.
 - **Expected text:** byte for byte, as Julia gives it. Line numbers come from `line!()` on the line
   of the check, never typed in.
-- **Property tests** use `check` (`check_all_pure!` in a runner's body). A property gets a matching
-  proof where one can be made.
+- **Property tests** use `check`: `check_all_pure!` for several properties at one config, or
+  `check_pure` for one, in a runner's body. A property gets a matching proof where one can be made.
 
 ## Tools
 

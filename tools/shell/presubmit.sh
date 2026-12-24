@@ -4,7 +4,7 @@
 #   tools/shell/presubmit.sh                 check the commit that is checked out
 #   tools/shell/presubmit.sh --smoke [BASE]  a quick check of what changed since BASE (default origin/main)
 #   tools/shell/presubmit.sh --no-build      skip Bazel, to try the other steps. This is never a pass.
-#   tools/shell/presubmit.sh --static        only the static checks, in about a minute and with no Bazel,
+#   tools/shell/presubmit.sh --static        only the static checks, in about ten seconds and with no Bazel,
 #                                      before committing as well: READMEs, ledgers, tools' tests,
 #                                      the spec tools, ADR cases and generated files. Never a pass.
 #   tools/shell/presubmit.sh --install-hook  make `git push` refuse a commit that hasn't passed
