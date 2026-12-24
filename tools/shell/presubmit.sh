@@ -255,14 +255,33 @@ python3 tools/python/binary_check.py || fail "verne's binary differs from Julia 
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
-  # Side by side, PRESUBMIT_DIFFTESTS at a time (default: a quarter of the CPUs), each with its own Julia. The
-  # drivers are built already, by `bazel build //...`, so that no comparison waits for Bazel's lock on another.
+  # Side by side, but few at a time, since the machine is shared (#1264): PRESUBMIT_DIFFTESTS at once
+  # (default 2), and never more than the Bazel gate's live slot count, which `bazel_slots.sh govern`
+  # lowers when memory or the load is high; it is read again before each crate starts. Each comparison
+  # (its harness, Julia and driver) runs under probe.sh's memory cap, PRESUBMIT_DIFFTEST_MEM (default
+  # 1G; the largest, lower's, peaked at about 400 MB on 2026-12-24), where systemd-run is there. The
+  # drivers are built already, by `bazel build //...`, so each runs with --no-build and none waits for a
+  # Bazel slot.
   crates=$(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print("\n".join(sorted(difftest.CRATES)))')
-  at_once=${PRESUBMIT_DIFFTESTS:-$((($(nproc) + 3) / 4))}
+  want=${PRESUBMIT_DIFFTESTS:-2}
+  limit() {
+    local slots
+    slots=$(tools/shell/bazel_slots.sh show | sed -n 's/^slots \([0-9]*\),.*/\1/p')
+    local n=$want
+    if [ -n "$slots" ] && [ "$slots" -lt "$n" ]; then n=$slots; fi
+    if [ "$n" -lt 1 ]; then n=1; fi
+    echo "$n"
+  }
+  capped=(tools/shell/probe.sh --mem "${PRESUBMIT_DIFFTEST_MEM:-1G}")
+  command -v systemd-run > /dev/null || capped=()
   logs=$(mktemp -d)
-  # shellcheck disable=SC2016
-  echo "$crates" | xargs -P "$at_once" -I CRATE sh -c \
-    'tools/python/difftest.py "$1" --no-build --fuzz 5000 --seed 1 > "$2/$1.log" 2>&1; echo $? > "$2/$1.code"' sh CRATE "$logs" || true
+  for crate in $crates; do
+    while [ "$(jobs -rp | wc -l)" -ge "$(limit)" ]; do wait -n || true; done
+    # The subshell has the script's `set -e`, so the status is kept by `||`, not read after.
+    ( "${capped[@]}" tools/python/difftest.py "$crate" --no-build --fuzz 5000 --seed 1 > "$logs/$crate.log" 2>&1 \
+        && echo 0 > "$logs/$crate.code" || echo $? > "$logs/$crate.code" ) &
+  done
+  wait
   differ=
   for crate in $crates; do
     cat "$logs/$crate.log"
