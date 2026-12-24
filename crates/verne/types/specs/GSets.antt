@@ -19,9 +19,13 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use ◌≡◌
-from Rattle.types.types use Node, Bottom, Nominal, TypeOf, TypeEgal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue,
-    gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym
-from Rattle.types.specs use nominal_le
+from Rattle.types.types use Node, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue,
+    gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym,
+    gsets-Put, Intern, Find
+from Rattle.types.specs use nominal_le, intern, find
+from Rattle.types.specs.Instances use instance_of
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
+from Prim.Native.Nat use ◌^◌
 from Rattle.types.specs.Sets use Value, Values, vnil, vcons, inst, tuple, valid, mem, member_node
 from Rattle.types.specs.Kinds use member_kinds
 from Rattle.types.specs.Atoms use teq
@@ -153,13 +157,12 @@ params_eqG M st ds σ [] (x ∷ xs) = ⊥
 params_eqG M st ds σ (p ∷ ps) [] = ⊥
 params_eqG M st ds σ (p ∷ ps) (x ∷ xs) = param_eqG M st ds σ p x × params_eqG M st ds σ ps xs
 
--- `W{xs…}`'s values: an instance of a declaration under some instance `e` of `W` whose parameters are
--- the same as `xs`.
+-- `W{xs…}`'s values: those of some instance `e` of `W` whose parameters are the same as `xs`, by Stage
+-- A's `Nominal(e)` rule.
 abbrev pub in_app : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List ℕ → Value → ℕ → List gstore-GArg → Type 0
-in_app M st ds σ (inst d) w xs =
-  (e : ℕ) × (de : Decl) × (get_elem? ds e ≡ some de) × (nominal_le ds d e ≡ true) × (Decl.wrapper de ≡ w)
-    × params_eqG M st ds σ (Decl.params de) xs
-in_app M st ds σ v w xs = ⊥
+in_app M st ds σ v w xs =
+  (e : ℕ) × (de : Decl) × (get_elem? ds e ≡ some de) × (Decl.wrapper de ≡ w)
+    × params_eqG M st ds σ (Decl.params de) xs × (in_decl st ds v e ≡ true)
 
 -- `Type{a}`'s values: as Stage A's `Type{u}`, for a closed `u` with `a`'s values.
 abbrev pub in_typeof : (List ℕ → Value → ℕ → Type 0) → List Node → List Decl → List ℕ → Value → ℕ → Type 0
@@ -205,3 +208,59 @@ memOpen st ds g ρ σ v h = memG (length g) st ds g ρ σ v h
 -- a value of `b`.
 abbrev pub subG : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → ℕ → Type 0
 subG st ds g ρ a b = (v : Value) → valid ds v ≡ true → memA st ds v a ≡ true → memOpen st ds g ρ [] v b
+
+-- ---- Closing an open term (layer 2): binder values substituted, the result interned as a Stage A type
+
+-- An `St` over the Stage A store, as gstore's `rebuild` is over the open one. It stops (`tt`) where no
+-- Stage A type can stand for the term: a binder without a value, a `Free` variable, an inner `UnionAll`,
+-- an `App` with no instance yet, and (until a later layer) a `Type{…}`; or where a handle won't fit a
+-- `u32`. A closing puts each node by its mode: `Intern` adds what the store lacks; `Find` only finds,
+-- stopping at a missing node, so the store stays as it is. `check` interns, then finds: the meaning is
+-- proved for one store.
+
+-- A node's handle, stopping when it is too large to be a part.
+abbrev pub fit_a : List Node × ℕ → Step ⊤ ℕ × List Node
+fit_a (s, h) = cond (ltb h (2 ^ 32)) (done h, s) (stop tt, s)
+
+-- A node put by the mode.
+abbrev pub put_a : gsets-Put → Node → St (List Node) ⊤ ℕ
+put_a Intern n s = fit_a (intern s n)
+put_a Find n s = elim (find s n) [ | some h ↦ fit_a (s, h) | none ↦ (stop tt, s) ]
+
+abbrev pub fail_a : St (List Node) ⊤ ℕ
+fail_a s = (stop tt, s)
+
+-- A closed handle as an instance's parameter: a declared type by its declaration, as instances hold
+-- them, any other type by its handle.
+abbrev pub param_node : ℕ → Node → Param
+param_node c (Nominal d) = Declared d
+param_node c n = Ty c
+
+abbrev pub param_at : List Node → ℕ → Param
+param_at s c = elim (get_elem? s c) [ | some n ↦ param_node c n | none ↦ Ty c ]
+
+-- An argument closed, given `r`, the closing of a type's handle.
+abbrev pub close_arg : (ℕ → St (List Node) ⊤ ℕ) → gstore-GArg → St (List Node) ⊤ Param
+close_arg r (GTy k) = bind (r k) (λ c s. (done (param_at s c), s))
+close_arg r (GInt v) = ret (IntValue v)
+close_arg r (GBool b) = ret (BoolValue b)
+close_arg r (GSym x) = ret (SymValue x)
+
+-- Type name `w`'s instance with parameters `ps`, as a `Nominal`.
+abbrev pub instance_at : gsets-Put → List Decl → ℕ → List Param → St (List Node) ⊤ ℕ
+instance_at m ds w ps s = elim (instance_of s ds w ps) [ | some d ↦ cond (ltb d (2 ^ 32)) (put_a m (Nominal d) s) (stop tt, s) | none ↦ (stop tt, s) ]
+
+-- Node `n` closed, its parts by `r`, binder `k` as `σ[k]`, nodes put by mode `m`.
+abbrev pub close_node : gsets-Put → (ℕ → St (List Node) ⊤ ℕ) → List Decl → List ℕ → gstore-GNode → St (List Node) ⊤ ℕ
+close_node m r ds σ (Closed a) = ret a
+close_node m r ds σ (BVar k) = elim (get_elem? σ k) [ | some t ↦ ret t | none ↦ fail_a ]
+close_node m r ds σ (App w xs) = bind (each (close_arg r) xs) (λ ps. instance_at m ds w ps)
+close_node m r ds σ (GUnion xs) = bind (each r xs) (λ cs. put_a m (Union cs))
+close_node m r ds σ (GTuple xs) = bind (each r xs) (λ cs. put_a m (Tuple cs))
+close_node m r ds σ (GVararg xs t) = bind (each r xs) (λ cs. bind (r t) (λ c. put_a m (Vararg cs c)))
+close_node m r ds σ n = fail_a
+
+-- Handle `h` closed under `σ`, in at most `f` steps down the open store, nodes put by mode `m`.
+abbrev pub close_at : gsets-Put → ℕ → List Decl → List gstore-GNode → List ℕ → ℕ → St (List Node) ⊤ ℕ
+close_at m zero ds g σ h s = (stop tt, s)
+close_at m (suc f) ds g σ h s = elim (get_elem? g h) [ | some n ↦ close_node m (λ k. close_at m f ds g σ k) ds σ n s | none ↦ (stop tt, s) ]

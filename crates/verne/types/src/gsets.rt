@@ -2,12 +2,16 @@
 //! with membership a relation (`memG`, `subG`), and the pieces of it that code decides. Layer 1: the
 //! diagonal rule's tests, a binder's occurrences counted in its body (`occurs`, stopping at two) and
 //! whether a closed type is a leaf (`is_leaf`), as subtype.c's `is_leaf_bound` and `is_leaf_typevar`.
+//! Layer 2: an open term closed under its binders' values and interned as a Stage A type (`close_g`).
 
 use crate::flags::is_concrete;
 use crate::gstore::{GArg, GNode};
-use crate::{Decl, Node};
+use crate::instances::instance_of;
+use crate::{find, intern, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GSets as sg };
+ghost { use Rattle.types.specs.GStore as sgst };
+ghost { from Rattle.facts.specs.Lemmas.State use each };
 
 /// Whether a closed type is a leaf (`sg.is_leaf`): `Union{}`, a `Type{…}`, or concrete.
 pub fn is_leaf(store: &[Node], ds: &[Decl], t: u32) -> bool
@@ -148,6 +152,156 @@ pub fn diag_ok(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, l: u32, t: u32)
     ensures { result ≡ sg.diag_ok store.now ds.now g.now b l t }
 {
     !(diagonal(g, b) & leaf_lb(store, ds, g, l)) | is_leaf(store, ds, t)
+}
+
+// ---- Closing (`sg.close_at`)
+
+/// How a closing puts a node (`sg.put_a`): interning it, or only finding it, so the store stays as it
+/// is. `check` interns, then finds.
+#[derive(Drop)]
+pub enum Put {
+    Intern,
+    Find,
+}
+
+/// A node put by the mode, stopping when its handle won't fit a `u32` (`sg.put_a`).
+fn put_a(m: &Put, store: &mut Vec<Node>, n: Node) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sg.put_a m.now n store.old }
+{
+    match m {
+        Put::Intern => {
+            let h = intern(store, n);
+            if h < 4294967296 {
+                Some(h as u32)
+            } else {
+                None
+            }
+        }
+        Put::Find => match find(store, &n) {
+            Some(h) => {
+                if h < 4294967296 {
+                    Some(h as u32)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+    }
+}
+
+/// A closed handle as an instance's parameter (`sg.param_at`).
+fn param_at(store: &[Node], c: u32) -> Param
+    ensures { result ≡ sg.param_at store.now c }
+{
+    let i = c as usize;
+    if i < store.len() {
+        match &store[i] {
+            Node::Nominal(d) => Param::Declared(*d),
+            _ => Param::Ty(c),
+        }
+    } else {
+        Param::Ty(c)
+    }
+}
+
+/// Type name `w`'s instance with parameters `ps`, as a `Nominal` (`sg.instance_at`).
+fn instance_at(m: &Put, store: &mut Vec<Node>, ds: &[Decl], w: u32, ps: &[Param]) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sg.instance_at m.now ds.now w ps.now store.old }
+{
+    match instance_of(store, ds, w, ps) {
+        Some(d) => {
+            if d < 4294967296 {
+                put_a(m, store, Node::Nominal(d as u32))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// The handles `xs`, each closed (`each` of `sg.close_at`).
+fn close_list(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], xs: &[u32]) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ each (λ k. sg.close_at m.now f ds.now g.now sigma.now k) xs.now store.old }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match close_at(m, f, store, ds, g, sigma, xs[i]) {
+            Some(c) => out.push(c),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Arguments, each closed to an instance's parameter (`each` of `sg.close_arg`).
+fn close_args(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], xs: &[GArg]) -> Option<Vec<Param>>
+    ensures { (sgst.as_step result, store.new) ≡ each (sg.close_arg (λ k. sg.close_at m.now f ds.now g.now sigma.now k)) xs.now store.old }
+{
+    let mut out: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match &xs[i] {
+            GArg::GTy(k) => match close_at(m, f, store, ds, g, sigma, *k) {
+                Some(c) => out.push(param_at(store, c)),
+                None => return None,
+            },
+            GArg::GInt(v) => out.push(Param::IntValue(*v)),
+            GArg::GBool(b) => out.push(Param::BoolValue(*b)),
+            GArg::GSym(x) => out.push(Param::SymValue(x.to_vec())),
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Handle `h` closed under the binder values `sigma` (innermost first) as a Stage A type, its nodes put
+/// by mode `m`, with fuel `f` (`sg.close_at`); none where no Stage A type stands for it.
+pub fn close_at(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sg.close_at m.now f ds.now g.now sigma.now h store.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::Closed(a) => Some(*a),
+        GNode::BVar(j) => {
+            let jj = *j as usize;
+            if jj < sigma.len() {
+                Some(sigma[jj])
+            } else {
+                None
+            }
+        }
+        GNode::App(w, xs) => match close_args(m, k, store, ds, g, sigma, xs) {
+            Some(ps) => instance_at(m, store, ds, *w, &ps),
+            None => None,
+        },
+        GNode::GUnion(xs) => match close_list(m, k, store, ds, g, sigma, xs) {
+            Some(cs) => put_a(m, store, Node::Union(cs)),
+            None => None,
+        },
+        GNode::GTuple(xs) => match close_list(m, k, store, ds, g, sigma, xs) {
+            Some(cs) => put_a(m, store, Node::Tuple(cs)),
+            None => None,
+        },
+        GNode::GVararg(xs, t) => match close_list(m, k, store, ds, g, sigma, xs) {
+            Some(cs) => match close_at(m, k, store, ds, g, sigma, *t) {
+                Some(c) => put_a(m, store, Node::Vararg(cs, c)),
+                None => None,
+            },
+            None => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]

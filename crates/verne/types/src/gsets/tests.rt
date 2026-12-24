@@ -1,5 +1,5 @@
-use super::{diag_ok, diagonal, is_leaf};
-use crate::builtins::{INT64, INTEGER, TYPENAME_ABSTRACTARRAY};
+use super::{close_at, diag_ok, diagonal, is_leaf, Put};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INTEGER, TYPENAME_ABSTRACTARRAY, TYPENAME_UNITRANGE, UNITRANGE_INT64};
 use crate::gstore::{intern_g, GArg, GNode};
 use crate::testing::{handle, put};
 use crate::{builtins, Node};
@@ -97,6 +97,84 @@ fn diagonal_binders_are_julias() -> u8
         expect_that_pure!(log, diag_ok(&s, &ds, &g, tt, int, integer_s), eq(false));
         expect_that_pure!(log, diag_ok(&s, &ds, &g, tt, integer, integer_s), eq(true));
         expect_that_pure!(log, diag_ok(&s, &ds, &g, t, bottom, integer_s), eq(true));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn closing_substitutes_and_interns() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let t0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let t1 = handle(intern_g(&mut g, GNode::BVar(1)))?;
+        let f = g.len();
+        let sigma: Vec<u32> = vec![int_s];
+        // A closed part is itself; a binder is its value, or none without one.
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, integer), eq(Some(integer_s)));
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, t0), eq(Some(int_s)));
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, t1), eq(None));
+        // Unions and tuples are interned, so closing what the store has finds its handle.
+        let pair_s = put(&mut s, Node::Tuple(vec![int_s, int_s]))?;
+        let pair = handle(intern_g(&mut g, GNode::GTuple(vec![t0, t0])))?;
+        let f = g.len();
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, pair), eq(Some(pair_s)));
+        let either = handle(intern_g(&mut g, GNode::GUnion(vec![t0, integer])))?;
+        let va = handle(intern_g(&mut g, GNode::GVararg(vec![t0], t0)))?;
+        let f = g.len();
+        let either_c = close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, either);
+        let either_s = put(&mut s, Node::Union(vec![int_s, integer_s]))?;
+        expect_that_pure!(log, either_c, eq(Some(either_s)));
+        let va_c = close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, va);
+        let va_s = put(&mut s, Node::Vararg(vec![int_s], int_s))?;
+        expect_that_pure!(log, va_c, eq(Some(va_s)));
+        // An `App` is the instance its closed parameters name, or none without one.
+        let vec_t = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t0), GArg::GInt(1)])))?;
+        let mat_t = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t0), GArg::GInt(2)])))?;
+        let ur_t = handle(intern_g(&mut g, GNode::App(TYPENAME_UNITRANGE, vec![GArg::GTy(t0)])))?;
+        let f = g.len();
+        let vec_c = close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, vec_t);
+        let vec_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        expect_that_pure!(log, vec_c, eq(Some(vec_s)));
+        let ur_c = close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, ur_t);
+        let ur_s = put(&mut s, Node::Nominal(UNITRANGE_INT64))?;
+        expect_that_pure!(log, ur_c, eq(Some(ur_s)));
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, mat_t), eq(None));
+        let sigma_integer: Vec<u32> = vec![integer_s];
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma_integer, ur_t), eq(None));
+        // No Stage A type stands for a `UnionAll` or (until a later layer) a `Type{…}`.
+        let all = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, t0)))?;
+        let ty = handle(intern_g(&mut g, GNode::GTypeOf(t0)))?;
+        let f = g.len();
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, all), eq(None));
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, ty), eq(None));
+        // `Find` only finds: none for a node the store lacks, the store as it was. After interning,
+        // it finds the same handle, and a second interning adds nothing.
+        let fresh = handle(intern_g(&mut g, GNode::GTuple(vec![t0, integer, t0])))?;
+        let f = g.len();
+        let before = s.len();
+        expect_that_pure!(log, close_at(&Put::Find, f, &mut s, &ds, &g, &sigma, fresh), eq(None));
+        expect_that_pure!(log, s.len(), eq(before));
+        let first = close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, fresh);
+        expect_that_pure!(log, s.len(), eq(before + 1));
+        let grown = s.len();
+        expect_that_pure!(log, close_at(&Put::Find, f, &mut s, &ds, &g, &sigma, fresh), eq(first));
+        expect_that_pure!(log, close_at(&Put::Intern, f, &mut s, &ds, &g, &sigma, fresh), eq(first));
+        expect_that_pure!(log, s.len(), eq(grown));
+        expect_that_pure!(log, close_at(&Put::Find, f, &mut s, &ds, &g, &sigma, vec_t), eq(vec_c));
         Ok(())
     }).finish()
 }
