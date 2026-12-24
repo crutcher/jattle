@@ -25,8 +25,8 @@ means (`lemmas/Dispatch.antt`).
 | `Entry` | A table's entry: `sig`, the signature's handle (a tuple type); `method`, an index the caller keeps; `min` and `max`, the first and last world it is live in (`None`: every later one). |
 | `Dispatched` | `Runs(k)`, an index into the table; `NoMethod`; `Ambiguous(app)`, the applicable entries' indices, in order. |
 | `dispatch(store, decls, table, w, ct)` | What a call of type `ct` in world `w` runs (`specs.dispatch`), as above. Requires a well-formed store (`types::well_formed`) of at most 2^32 nodes. |
-| `live(w, e)`, `applicable(store, decls, w, ct, e)` | Live in world `w`; and the call's type under the signature too (`specs.live`, `specs.applicable`). |
-| `beats(store, decls, e, f)` | Julia's `jl_method_morespecific` (`specs.beats`): `e`'s signature more specific (`types::specific::more_specific`), or, between type-equal signatures, `e` defined in a later world. |
+| `live(w, e)`, `applicable(store, decls, w, ct, e, bd)` | Live in world `w`; and the call's type under the signature too (`specs.live`, `specs.applicable`). `bd` is the store's `types::subtype::bound` (required: `bd ≡ sa.bound store`), which `dispatch` computes once per call, since it reads every node. |
+| `beats(store, decls, e, f, bd)` | Julia's `jl_method_morespecific` (`specs.beats`): `e`'s signature more specific (`types::specific::more_specific`), or, between type-equal signatures, `e` defined in a later world. |
 
 ## Specs
 
@@ -38,8 +38,8 @@ means (`lemmas/Dispatch.antt`).
 ## How it is checked
 
 - **Proofs:** each function is proved equal to its spec, and the three claims are proved of the
-  spec. The crate is `#![total]`. `<:` is `types::fast::is_subtype_fast`, which is `is_sub` in a
-  well-formed store (`fast-is_sub`).
+  spec. The crate is `#![total]`. `<:` is `types::fast::is_subtype_fast_bd`, which is `is_sub` in a
+  well-formed store (`fast-is_sub`), given the store's bound.
 - **Planted bugs,** each refused by the build: a type-equal tie going to the earlier entry; an
   entry not live in its first world; the first applicable entry taken as the winner; a false
   `dispatch-none`.

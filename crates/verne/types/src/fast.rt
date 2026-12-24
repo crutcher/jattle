@@ -1,11 +1,15 @@
 //! A faster `<:` (#581, `specs/Fast.antt`): by the left side's structure, without building its atoms.
 //! `is_subtype_fast` is `sf.fast_sub` in as many steps as the store has nodes, which
 //! `lemmas/Fast.antt` proves equal to `is_sub` in a well-formed store: so it answers as `is_subtype`.
+//! Each step down passes the store's `bound` (`bd`, required to be `sa.bound store`) to the atoms'
+//! decision at the leaves, `is_subtype_bd`, which would otherwise read the whole store at each one;
+//! `is_subtype_fast_bd` takes it from a caller that asks many questions of one store.
 
-use crate::subtype::is_subtype;
+use crate::subtype::{bound, is_subtype_bd};
 use crate::{Decl, Node};
 
 ghost { use Rattle.types.specs.Fast as sf };
+ghost { use Rattle.types.specs.Atoms as sa };
 ghost { use Rattle.types.specs.Order as so };
 ghost { use Rattle.types.specs.Kinds as sk };
 ghost { from native.List use length, drop, get_elem? };
@@ -55,7 +59,8 @@ fn any_empty(f: usize, store: &[Node], xs: &[u32]) -> bool
 }
 
 /// Each element under its counterpart (`sf.all2 (sf.fast_sub f …)`).
-fn all2(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32]) -> bool
+fn all2(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32], bd: usize) -> bool
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ sf.all2 (λ x y. sf.fast_sub f store.now ds.now x y) xs.now ys.now }
 {
     if xs.len() != ys.len() {
@@ -63,7 +68,7 @@ fn all2(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32]) -> bool
     }
     let mut j: usize = 0;
     while j < xs.len() {
-        if !fast_sub(f, store, ds, xs[j], ys[j]) {
+        if !fast_sub(f, store, ds, xs[j], ys[j], bd) {
             return false;
         }
         j += 1;
@@ -72,7 +77,8 @@ fn all2(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32]) -> bool
 }
 
 /// The elements under the fixed types, then under the tail (`sf.all_then (sf.fast_sub f …)`).
-fn all_then(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32], t: u32) -> bool
+fn all_then(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32], t: u32, bd: usize) -> bool
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ sf.all_then (λ x y. sf.fast_sub f store.now ds.now x y) xs.now ys.now t }
 {
     if xs.len() < ys.len() {
@@ -80,14 +86,14 @@ fn all_then(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32], t: u3
     }
     let mut j: usize = 0;
     while j < ys.len() {
-        if !fast_sub(f, store, ds, xs[j], ys[j]) {
+        if !fast_sub(f, store, ds, xs[j], ys[j], bd) {
             return false;
         }
         j += 1;
     }
     let mut k: usize = ys.len();
     while k < xs.len() {
-        if !fast_sub(f, store, ds, xs[k], t) {
+        if !fast_sub(f, store, ds, xs[k], t, bd) {
             return false;
         }
         k += 1;
@@ -96,12 +102,13 @@ fn all_then(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32], t: u3
 }
 
 /// Some member covers all of `a` (`sk.any_by (λ y. sf.fast_sub f … a y)`).
-fn any_member(f: usize, store: &[Node], ds: &[Decl], a: u32, ys: &[u32]) -> bool
+fn any_member(f: usize, store: &[Node], ds: &[Decl], a: u32, ys: &[u32], bd: usize) -> bool
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ sk.any_by (λ y. sf.fast_sub f store.now ds.now a y) ys.now }
 {
     let mut j: usize = 0;
     while j < ys.len() {
-        if fast_sub(f, store, ds, a, ys[j]) {
+        if fast_sub(f, store, ds, a, ys[j], bd) {
             return true;
         }
         j += 1;
@@ -110,7 +117,8 @@ fn any_member(f: usize, store: &[Node], ds: &[Decl], a: u32, ys: &[u32]) -> bool
 }
 
 /// A tuple `a` of elements `xs` against `b` (`sf.tup_node`, or the missing node's answer).
-fn tup(f: usize, store: &[Node], ds: &[Decl], a: u32, xs: &[u32], b: u32) -> bool
+fn tup(f: usize, store: &[Node], ds: &[Decl], a: u32, xs: &[u32], b: u32, bd: usize) -> bool
+    requires bound { bd ≡ sa.bound store.now }
     ensures {
         result ≡ elim (get_elem? store.now b) [
           | some m ↦ sf.tup_node (λ x y. sf.fast_sub f store.now ds.now x y) (λ k. sf.empty (length store.now) store.now k) store.now ds.now a xs.now b m
@@ -125,15 +133,16 @@ fn tup(f: usize, store: &[Node], ds: &[Decl], a: u32, xs: &[u32], b: u32) -> boo
     }
     match &store[i] {
         Node::Any => true,
-        Node::Tuple(ys) => any_empty(n, store, xs) || all2(f, store, ds, xs, ys),
-        Node::Vararg(ys, t) => any_empty(n, store, xs) || all_then(f, store, ds, xs, ys, *t),
-        Node::Union(ys) => any_member(f, store, ds, a, ys) || is_subtype(store, ds, a, b),
+        Node::Tuple(ys) => any_empty(n, store, xs) || all2(f, store, ds, xs, ys, bd),
+        Node::Vararg(ys, t) => any_empty(n, store, xs) || all_then(f, store, ds, xs, ys, *t, bd),
+        Node::Union(ys) => any_member(f, store, ds, a, ys, bd) || is_subtype_bd(store, ds, a, b, bd),
         _ => any_empty(n, store, xs),
     }
 }
 
 /// The `Vararg` tuple `a` (elements `xs`, then any number of `t`) against `b` (`sf.var_node`, #621).
-fn var(f: usize, store: &[Node], ds: &[Decl], a: u32, xs: &[u32], t: u32, b: u32) -> bool
+fn var(f: usize, store: &[Node], ds: &[Decl], a: u32, xs: &[u32], t: u32, b: u32, bd: usize) -> bool
+    requires bound { bd ≡ sa.bound store.now }
     ensures {
         result ≡ elim (get_elem? store.now b) [
           | some m ↦ sf.var_node (λ x y. sf.fast_sub f store.now ds.now x y) (λ k. sf.empty (length store.now) store.now k) store.now ds.now a xs.now t b m
@@ -148,21 +157,22 @@ fn var(f: usize, store: &[Node], ds: &[Decl], a: u32, xs: &[u32], t: u32, b: u32
     }
     match &store[i] {
         Node::Any => true,
-        Node::Tuple(ys) => any_empty(n, store, xs) || (empty(n, store, t) && all2(f, store, ds, xs, ys)),
+        Node::Tuple(ys) => any_empty(n, store, xs) || (empty(n, store, t) && all2(f, store, ds, xs, ys, bd)),
         Node::Vararg(ys, u) => {
-            any_empty(n, store, xs) || (all_then(f, store, ds, xs, ys, *u) && (empty(n, store, t) || fast_sub(f, store, ds, t, *u)))
+            any_empty(n, store, xs) || (all_then(f, store, ds, xs, ys, *u, bd) && (empty(n, store, t) || fast_sub(f, store, ds, t, *u, bd)))
         }
-        Node::Union(ys) => any_member(f, store, ds, a, ys) || is_subtype(store, ds, a, b),
+        Node::Union(ys) => any_member(f, store, ds, a, ys, bd) || is_subtype_bd(store, ds, a, b, bd),
         _ => any_empty(n, store, xs),
     }
 }
 
 /// `a <: b`, in at most `f` steps down `a`, then by the atoms (`sf.fast_sub`).
-pub fn fast_sub(f: usize, store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
+pub fn fast_sub(f: usize, store: &[Node], ds: &[Decl], a: u32, b: u32, bd: usize) -> bool
+    requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ sf.fast_sub f store.now ds.now a b }
 {
     if f == 0 {
-        return is_subtype(store, ds, a, b);
+        return is_subtype_bd(store, ds, a, b, bd);
     }
     let i = a as usize;
     if i >= store.len() {
@@ -172,16 +182,16 @@ pub fn fast_sub(f: usize, store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
         Node::Union(xs) => {
             let mut j: usize = 0;
             while j < xs.len() {
-                if !fast_sub(f - 1, store, ds, xs[j], b) {
+                if !fast_sub(f - 1, store, ds, xs[j], b, bd) {
                     return false;
                 }
                 j += 1;
             }
             true
         }
-        Node::Tuple(xs) => tup(f - 1, store, ds, a, xs, b),
-        Node::Vararg(xs, t) => var(f - 1, store, ds, a, xs, *t, b),
-        _ => is_subtype(store, ds, a, b),
+        Node::Tuple(xs) => tup(f - 1, store, ds, a, xs, b, bd),
+        Node::Vararg(xs, t) => var(f - 1, store, ds, a, xs, *t, b, bd),
+        _ => is_subtype_bd(store, ds, a, b, bd),
     }
 }
 
@@ -190,5 +200,14 @@ pub fn fast_sub(f: usize, store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
 pub fn is_subtype_fast(store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool
     ensures { result ≡ sf.fast_sub (length store.now) store.now ds.now a b }
 {
-    fast_sub(store.len(), store, ds, a, b)
+    fast_sub(store.len(), store, ds, a, b, bound(store))
+}
+
+/// `is_subtype_fast` with the store's `bound` given, so that a caller that asks many questions of one
+/// store (dispatch, once per method-table entry) reads the whole store once, not at each atom.
+pub fn is_subtype_fast_bd(store: &[Node], ds: &[Decl], a: u32, b: u32, bd: usize) -> bool
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ sf.fast_sub (length store.now) store.now ds.now a b }
+{
+    fast_sub(store.len(), store, ds, a, b, bd)
 }
