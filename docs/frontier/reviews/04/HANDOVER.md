@@ -9,7 +9,7 @@ is needed to check, push and continue.
 
 - **Branch:** `rfc/04`, from `rfc/base` (`730fdc7`, so its code is `main` at `4b500b9`). Not pushed. Its head is
   the commit that adds this page, or a later one.
-- **On it:** ADR 0004 (Proposed), three ledger rows, `open: #975` since #975 was filed (they named #946 before), `tools/typescript/src/escapes.ts` with its
+- **On it:** ADR 0008 (Proposed), three ledger rows, `open: #975` since #975 was filed (they named #946 before), `tools/typescript/src/escapes.ts` with its
   tests and one warning step in `presubmit.sh`, the RFC, and this folder.
 - **Proved:** nothing new. No file under `crates/` changes but two `PROOFS.md`.
 
@@ -34,8 +34,9 @@ is needed to check, push and continue.
 2. **Then the push,** and a draft PR into `rfc/base`, labelled `RFC`. No commit of this branch since `rfc/base`
    names a machine path, a session or an email. The files that `rfc/base` itself carries do name a path; the
    hub's log has the fix.
-3. **When `main` is merged,** here or through `rfc/base`: only `adr/README.md` conflicts. Keep the rows of 0002,
-   0003 and 0004.
+3. **`main` is merged** through `rfc/base` (`e457179`, `main` at `8b1ec6a`). Only `adr/README.md` conflicted.
+   Main's ADRs 0004 to 0007 took this ADR's number, so it is now ADR 0008 (`adr/0008-reference-semantics/`), and
+   RFCs 03 and 11 and the hub say 0008 too. If `main` adds another ADR first, renumber again.
 4. **Refresh #946 and #920** from the cards (`meta.py --issue 04`, `meta.py --issue`).
 
 ## What was run
@@ -73,7 +74,7 @@ Scope and "done when" for each are in the RFC's Follow-up work.
 
 ## Decisions
 
-- **The maintainer:** Q1 (accept ADR 0004), Q2 (keep the tree evaluator, frozen at M4), Q3 (one `proof-debt`
+- **The maintainer:** Q1 (accept ADR 0008), Q2 (keep the tree evaluator, frozen at M4), Q3 (one `proof-debt`
   issue under #26), and Q7 with RFC 03.
 - **The user:** whether to push `rfc/04` and open its draft PR. They asked for the branch to be up, and then for
   the full presubmit to wait for a quieter machine.

@@ -72,7 +72,7 @@ SPEC.md and #28 plan Stage B as a declarative relation "following Zappa Nardelli
   `0005-no-vararg-length-split.md`, `0006-kind-cover-over-tuples.md`) are Stage A's departures from
   Julia. *Rechecked (files exist).*
 
-**What 1.14.0-rc1 does.** All rows rerun for this draft with `~/.juliaup/bin/julia +1.14.0-rc1`:
+**What 1.14.0-rc1 does.** All rows rerun for this draft with `julia +1.14.0-rc1` (through juliaup):
 
 | Query | Result |
 |---|---|

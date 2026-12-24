@@ -9,14 +9,15 @@
 //! {
 //!     let mut recorder = Recorder::new();
 //!     let tokens = tokenize(b"a + 1");
-//!     expect_that!(&mut recorder, tokens.len(), eq(5));
-//!     assert_that!(tokens[0].length, gt(0));
+//!     expect_that_io!(&mut recorder, tokens.len(), eq(5));
+//!     assert_that_panics!(tokens[0].length, gt(0));
 //!     recorder.finish()
 //! }
 //! ```
 
 #![targets("x86_64-linux")]
 #![total]
+#![never_panics]
 
 // What users write.
 pub mod matcher;
@@ -45,46 +46,148 @@ pub use testing::{describes, explains, failure_at};
 pub use showing::{quoted, shown, Quoted};
 pub use show::{push_quoted, Show};
 pub use text::{contains_substring, ends_with, starts_with, ContainsSubstring, EndsWith, StartsWith};
-pub use testkit::{Recorder, Text};
+pub use testkit::{Env, Failure, Log, Recorder, Rng, Text};
 
-/// `verify_that!(why, actual, matcher)`: whether `actual` matches. If it doesn't, writes why into
-/// `why`, a `&mut Text`. For a property of `check`, and for testing matchers.
-#[macro_export]
-macro_rules! verify_that {
-    ($why:expr, $actual:expr, $matcher:expr $(,)?) => {
-        $crate::run::verify_that(
-            &$actual,
-            &$matcher,
-            $crate::run::Site { file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) },
-            $why,
-        )
-    };
-}
+// ---- The checks. Each name says its environment (#943): `_pure` (total, never panics, no I/O: a
+// runner's body), `_why` (pure, into a `Text`: `check`'s properties), `_io` (prints, through a
+// `Recorder`), `_panics` (aborts). The verbs are googletest-rust's. Each is typed to its environment.
 
-/// `expect_that!(recorder, actual, matcher)`: whether `actual` matches. If it doesn't, reports why
-/// and records the failure in `recorder`, a `&mut Recorder`. The test goes on, and fails at its end,
-/// when it returns `recorder.finish()`.
+/// `verify_that_pure!(actual, matcher)`, googletest-rust's `verify_that!`: `Ok(())` if `actual`
+/// matches, else `Err(Failure)` saying why. With `?` in a runner's body (`Env::check`) it ends the
+/// body without a panic, and on `Ok` the matcher's spec is a fact for the rest of it. Prints nothing.
 #[macro_export]
-macro_rules! expect_that {
-    ($recorder:expr, $actual:expr, $matcher:expr $(,)?) => {
-        $crate::run::expect_that(
-            &$actual,
-            &$matcher,
-            $crate::run::Site { file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) },
-            $recorder,
-        )
-    };
-}
-
-/// `assert_that!(actual, matcher)`: if `actual` doesn't match, reports why and aborts the test.
-#[macro_export]
-macro_rules! assert_that {
+macro_rules! verify_that_pure {
     ($actual:expr, $matcher:expr $(,)?) => {
-        $crate::run::assert_that(
-            &$actual,
-            &$matcher,
-            $crate::run::Site { file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) },
-        )
+        $crate::run::verify_result(&$actual, &$matcher, $crate::run::Site { check: "verify_that_pure", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) })
+    };
+}
+
+/// `verify_that_why!(why, actual, matcher)`: whether `actual` matches. If it doesn't, writes why into
+/// `why`, a `&mut Text`. Pure. For a property of `check`, and for testing matchers.
+#[macro_export]
+macro_rules! verify_that_why {
+    ($why:expr, $actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::verify_that(&$actual, &$matcher, $crate::run::Site { check: "verify_that_why", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) }, $why)
+    };
+}
+
+/// `expect_that_pure!(log, actual, matcher)`: whether `actual` matches. If it doesn't, records why in
+/// `log`, a `&mut Log`, and the body goes on. Prints nothing; the host's `finish` does.
+#[macro_export]
+macro_rules! expect_that_pure {
+    ($log:expr, $actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::expect_pure(&$actual, &$matcher, $crate::run::Site { check: "expect_that_pure", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) }, $log)
+    };
+}
+
+/// `expect_that_io!(recorder, actual, matcher)`: whether `actual` matches. If it doesn't, prints why
+/// at once and records the failure in `recorder`, a `&mut Recorder`; the test goes on, and fails at
+/// its end, when it returns `recorder.finish()`. Needs the test's `always io` clause.
+#[macro_export]
+macro_rules! expect_that_io {
+    ($recorder:expr, $actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::expect_io(&$actual, &$matcher, $crate::run::Site { check: "expect_that_io", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) }, $recorder)
+    };
+}
+
+/// `verify_true_pure!(condition)`: `verify_that_pure!` of `condition` against `eq(true)`. With `?` in a
+/// runner's body it takes the place of `assert!`, and after it the condition is a fact.
+#[macro_export]
+macro_rules! verify_true_pure {
+    ($condition:expr $(,)?) => {
+        $crate::run::verify_result(&$condition, &$crate::eq(true), $crate::run::Site { check: "verify_true_pure", file: file!(), line: line!(), actual: stringify!($condition), matcher: "" })
+    };
+}
+
+/// `expect_true_pure!(log, condition)`: `expect_that_pure!` of `condition` against `eq(true)`.
+#[macro_export]
+macro_rules! expect_true_pure {
+    ($log:expr, $condition:expr $(,)?) => {
+        $crate::run::expect_pure(&$condition, &$crate::eq(true), $crate::run::Site { check: "expect_true_pure", file: file!(), line: line!(), actual: stringify!($condition), matcher: "" }, $log)
+    };
+}
+
+/// `expect_true_io!(recorder, condition)`: `expect_that_io!` of `condition` against `eq(true)`.
+#[macro_export]
+macro_rules! expect_true_io {
+    ($recorder:expr, $condition:expr $(,)?) => {
+        $crate::run::expect_io(&$condition, &$crate::eq(true), $crate::run::Site { check: "expect_true_io", file: file!(), line: line!(), actual: stringify!($condition), matcher: "" }, $recorder)
+    };
+}
+
+/// `prove_that!(actual, matcher)`: the build proves that `actual` matches, where the check is
+/// written; a claim it can't prove is refused. Nothing happens at run time, so it needs no qualifier:
+/// it holds in every environment. After it, the matcher's spec is a fact.
+#[macro_export]
+macro_rules! prove_that {
+    ($actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::prove_that(&$actual, &$matcher, $crate::run::Site { check: "prove_that", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) })
+    };
+}
+
+/// `prove_true!(condition)`: `prove_that!` of `condition` against `eq(true)`.
+#[macro_export]
+macro_rules! prove_true {
+    ($condition:expr $(,)?) => {
+        $crate::run::prove_that(&$condition, &$crate::eq(true), $crate::run::Site { check: "prove_true", file: file!(), line: line!(), actual: stringify!($condition), matcher: "" })
+    };
+}
+
+// ---- Checks that a failure happens (#977): each `_fails_` form is its `_that` form on a `Result`
+// with `err(matcher)`, so it passes only on an `Err` whose error matches. A crate whose failures
+// aren't a `Result` gives matchers of its own (a testing subcrate's, as docs/CRATES.md says).
+
+/// `verify_fails_pure!(result, matcher)`: `Ok(())` if `result` is an `Err` whose error matches, else
+/// `Err(Failure)`. With `?` in a runner's body. Prints nothing.
+#[macro_export]
+macro_rules! verify_fails_pure {
+    ($actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::verify_result(&$actual, &$crate::err($matcher), $crate::run::Site { check: "verify_fails_pure", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) })
+    };
+}
+
+/// `expect_fails_pure!(log, result, matcher)`: whether `result` is an `Err` whose error matches; if
+/// not, records why in `log`. Prints nothing.
+#[macro_export]
+macro_rules! expect_fails_pure {
+    ($log:expr, $actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::expect_pure(&$actual, &$crate::err($matcher), $crate::run::Site { check: "expect_fails_pure", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) }, $log)
+    };
+}
+
+/// `expect_fails_io!(recorder, result, matcher)`: whether `result` is an `Err` whose error matches; if
+/// not, prints why at once and records it in `recorder`.
+#[macro_export]
+macro_rules! expect_fails_io {
+    ($recorder:expr, $actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::expect_io(&$actual, &$crate::err($matcher), $crate::run::Site { check: "expect_fails_io", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) }, $recorder)
+    };
+}
+
+/// `assert_fails_panics!(result, matcher)`: if `result` isn't an `Err` whose error matches, prints why
+/// and aborts the test.
+#[macro_export]
+macro_rules! assert_fails_panics {
+    ($actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::assert_panics(&$actual, &$crate::err($matcher), $crate::run::Site { check: "assert_fails_panics", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) })
+    };
+}
+
+/// `prove_fails!(result, matcher)`: the build proves that `result` is an `Err` whose error matches,
+/// where the check is written. Nothing happens at run time.
+#[macro_export]
+macro_rules! prove_fails {
+    ($actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::prove_that(&$actual, &$crate::err($matcher), $crate::run::Site { check: "prove_fails", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) })
+    };
+}
+
+/// `assert_that_panics!(actual, matcher)`: if `actual` doesn't match, prints why and aborts the test.
+/// After it, the spec holds. Needs `panics_only_if { ⊤ }` and `always io` on the test.
+#[macro_export]
+macro_rules! assert_that_panics {
+    ($actual:expr, $matcher:expr $(,)?) => {
+        $crate::run::assert_panics(&$actual, &$matcher, $crate::run::Site { check: "assert_that_panics", file: file!(), line: line!(), actual: stringify!($actual), matcher: stringify!($matcher) })
     };
 }
 

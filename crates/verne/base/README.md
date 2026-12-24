@@ -28,7 +28,7 @@ beyond M4's (M6 extends these).
 | [`Int64.antt`](specs/Int64.antt) | The `Int64` builtins over words: `is_neg`, `mag`, `of_signed`, the quotient and remainder toward zero, and each builtin. |
 | [`Print.antt`](specs/Print.antt) | `decimal` (with `decimal_go`, the digits by fuel), `print_int`, `print_bool`, `print_nothing`, and for floats `zeros`, `layout` and `print_float`. |
 | [`Shortest.antt`](specs/Shortest.antt) | `field`, `binade`, `significand`, `unit`, `value`, `low_end`, `high_end`, `inside`, `ten`, `at` (the candidate at a power of ten), `search`, `shortest`. |
-| [`Lib.antt`](specs/Lib.antt) | `Value` and `Values` (a `mutual` pair, since AnTT's data types can't hold a `List Value`: `tuple : Values → Value`, with `of_list` and `to_list`; a float is Rattle's IEEE `Float`, which `f64` is), `size` and `sizes` (a measure for recursion over values), `signed` (the `Int64` a word stands for), `identical` and `identical_all` (`===`, elementwise on tuples), `Exception` and `type_name`, `Outcome`. |
+| [`Lib.antt`](specs/Lib.antt) | `Value` and `Values` (a `mutual` pair, since AnTT's data types can't hold a `List Value`: `tuple : Values → Value`, with `of_list` and `to_list`; a float is Rattle's IEEE `Float`, which `f64` is), `size` and `sizes` (a measure for recursion over values), `signed` (the `Int64` a word stands for), `identical` and `identical_all` (`===`, elementwise on tuples), `Exception` and `type_name`, `Outcome` (`OutcomeP A` is facts' `Step Exception A`, #864: `ok` and `thrown` are `done` and `stop` re-exported under the evaluators' names; a Rattle `ghost` import takes them only as `done` and `stop`). |
 
 ## Lemmas
 

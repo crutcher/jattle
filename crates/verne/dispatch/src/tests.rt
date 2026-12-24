@@ -5,35 +5,19 @@ use super::{dispatch, Dispatched, Entry};
 use types::builtins::{FLOAT64, INT64, INTEGER, NOTHING};
 use types::normal::tuple_of;
 use types::{builtins, intern, well_formed, Decl, Node};
-
-#[partial]
-fn put(store: &mut Vec<Node>, n: Node) -> u32 {
-    let h = intern(store, n);
-    assert!(h < 4294967296);
-    h as u32
-}
-
-#[partial]
-fn tup(store: &mut Vec<Node>, xs: &[u32], va: Option<u32>) -> u32 {
-    match tuple_of(store, xs, va) {
-        Some(h) => {
-            assert!(h < 4294967296);
-            h as u32
-        }
-        None => panic!(),
-    }
-}
+use expect::{prove_true, verify_true_pure};
+use testkit::{Env, Failure, Log, Rng};
+use types_testing::{put, tup};
 
 /// An entry live from world `min` on.
 fn entry(sig: u32, method: u32, min: u64) -> Entry {
     Entry { sig, method, min, max: None }
 }
 
-#[partial]
-fn run(s: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -> Dispatched {
-    assert!(s.len() <= 4294967296);
-    assert!(well_formed(s));
-    dispatch(s, ds, table, w, ct)
+fn run(s: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -> Result<Dispatched, Failure> {
+    verify_true_pure!(s.len() <= 4294967296)?;
+    verify_true_pure!(well_formed(s))?;
+    Ok(dispatch(s, ds, table, w, ct))
 }
 
 #[partial]
@@ -64,57 +48,63 @@ fn no_method(d: &Dispatched) -> bool {
 /// `a` and `c` are unordered, so `p(1)` is ambiguous though `b` is applicable too.
 #[test]
 #[partial]
-fn dispatches_as_julia()
+fn dispatches_as_julia() -> u8
     always io { ⊤ }
 {
-    let ds = builtins();
-    let mut s: Vec<Node> = Vec::new();
-    let any = put(&mut s, Node::Any);
-    let int = put(&mut s, Node::Nominal(INT64));
-    let float = put(&mut s, Node::Nominal(FLOAT64));
-    let integer = put(&mut s, Node::Nominal(INTEGER));
-    let nothing = put(&mut s, Node::Nominal(NOTHING));
-    let sig_a = tup(&mut s, &[], Some(integer));
-    let sig_b = tup(&mut s, &[any], None);
-    let sig_c = tup(&mut s, &[any], Some(int));
-    let call_int = tup(&mut s, &[int], None);
-    let call_float = tup(&mut s, &[float], None);
-    let call_none = tup(&mut s, &[], None);
-    let call_int_int = tup(&mut s, &[int, int], None);
-    let call_nothing2 = tup(&mut s, &[nothing, nothing], None);
-    let call_float_int = tup(&mut s, &[float, int], None);
-    let table = vec![entry(sig_a, 0, 1), entry(sig_b, 1, 1), entry(sig_c, 2, 1)];
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any = put(&mut s, Node::Any)?;
+        let int = put(&mut s, Node::Nominal(INT64))?;
+        let float = put(&mut s, Node::Nominal(FLOAT64))?;
+        let integer = put(&mut s, Node::Nominal(INTEGER))?;
+        let nothing = put(&mut s, Node::Nominal(NOTHING))?;
+        let sig_a = tup(&mut s, &[], Some(integer))?;
+        let sig_b = tup(&mut s, &[any], None)?;
+        let sig_c = tup(&mut s, &[any], Some(int))?;
+        let call_int = tup(&mut s, &[int], None)?;
+        let call_float = tup(&mut s, &[float], None)?;
+        let call_none = tup(&mut s, &[], None)?;
+        let call_int_int = tup(&mut s, &[int, int], None)?;
+        let call_nothing2 = tup(&mut s, &[nothing, nothing], None)?;
+        let call_float_int = tup(&mut s, &[float, int], None)?;
+        let table = vec![entry(sig_a, 0, 1), entry(sig_b, 1, 1), entry(sig_c, 2, 1)];
 
-    // `p(1)`: all three apply; none beats both others.
-    let d = run(&s, &ds, &table, 1, call_int);
-    match &d {
-        Dispatched::Ambiguous(app) => assert!((app.len() == 3) && (app[0] == 0) && (app[1] == 1) && (app[2] == 2)),
-        _ => panic!(),
-    }
-    // `p(1.0)`: `b`. `p()`: `a`. `p(1.0, 2)`: `c`.
-    assert!(runs(&run(&s, &ds, &table, 1, call_float)) == Some(1));
-    assert!(runs(&run(&s, &ds, &table, 1, call_none)) == Some(0));
-    assert!(runs(&run(&s, &ds, &table, 1, call_float_int)) == Some(2));
-    // `p(1, 2)`: `a` and `c` apply, unordered.
-    assert!(ambiguous_between(&run(&s, &ds, &table, 1, call_int_int), 0, 2));
-    // `p(nothing, nothing)`: none applies.
-    assert!(no_method(&run(&s, &ds, &table, 1, call_nothing2)));
-    // Before the methods were defined, none is live.
-    assert!(no_method(&run(&s, &ds, &table, 0, call_float)));
+        // `p(1)`: all three apply; none beats both others.
+        let d = run(&s, &ds, &table, 1, call_int)?;
+        match &d {
+            Dispatched::Ambiguous(app) => verify_true_pure!((app.len() == 3) && (app[0] == 0) && (app[1] == 1) && (app[2] == 2))?,
+            _ => return Err(Failure::message(b"another outcome")),
+        }
+        // `p(1.0)`: `b`. `p()`: `a`. `p(1.0, 2)`: `c`.
+        verify_true_pure!(runs(&run(&s, &ds, &table, 1, call_float)?) == Some(1))?;
+        verify_true_pure!(runs(&run(&s, &ds, &table, 1, call_none)?) == Some(0))?;
+        verify_true_pure!(runs(&run(&s, &ds, &table, 1, call_float_int)?) == Some(2))?;
+        // `p(1, 2)`: `a` and `c` apply, unordered.
+        verify_true_pure!(ambiguous_between(&run(&s, &ds, &table, 1, call_int_int)?, 0, 2))?;
+        // `p(nothing, nothing)`: none applies.
+        verify_true_pure!(no_method(&run(&s, &ds, &table, 1, call_nothing2)?))?;
+        // Before the methods were defined, none is live.
+        verify_true_pure!(no_method(&run(&s, &ds, &table, 0, call_float)?))?;
+        Ok(())
+    }).finish()
 }
 
 /// `r(::Int) = 1`, then `r(::Int) = 2` in a later world: the newer wins, and the older still runs in
 /// the world before.
 #[test]
 #[partial]
-fn redefinition_wins_by_world()
+fn redefinition_wins_by_world() -> u8
     always io { ⊤ }
 {
-    let ds = builtins();
-    let mut s: Vec<Node> = Vec::new();
-    let int = put(&mut s, Node::Nominal(INT64));
-    let sig = tup(&mut s, &[int], None);
-    let table = vec![entry(sig, 0, 1), entry(sig, 1, 2)];
-    assert!(runs(&run(&s, &ds, &table, 2, sig)) == Some(1));
-    assert!(runs(&run(&s, &ds, &table, 1, sig)) == Some(0));
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let int = put(&mut s, Node::Nominal(INT64))?;
+        let sig = tup(&mut s, &[int], None)?;
+        let table = vec![entry(sig, 0, 1), entry(sig, 1, 2)];
+        verify_true_pure!(runs(&run(&s, &ds, &table, 2, sig)?) == Some(1))?;
+        verify_true_pure!(runs(&run(&s, &ds, &table, 1, sig)?) == Some(0))?;
+        Ok(())
+    }).finish()
 }

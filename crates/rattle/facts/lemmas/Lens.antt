@@ -1,0 +1,89 @@
+-- Lenses (#838): a part `A` of a whole `S`, read by `get` and replaced by `set`, with the three laws
+-- that make it a part (van Laarhoven's and Foster et al.'s "very well-behaved" lens). For specs that
+-- thread a large state of which each step touches one part (reval's `RState`: its locals and its
+-- process), a lens names the part once, and `zoom` runs an action on it alone. The payoff is the frame
+-- rule: an action zoomed into one part keeps any measure of the state that the rest determines
+-- (`keeps-zoom`), with no lemma per action. Also here: optional parts (`Affine`, lens's `Optional`) and a
+-- part at each key (`Indexed`, lens's `Ixed`).
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Option use Option, none, some, get_or
+
+pub record Lens (S : Type 0) (A : Type 0) : Type 0 where
+  pub get : S → A
+  pub set : A → S → S
+  -- You get what you put; putting back what you got changes nothing; the last put wins.
+  pub get-set : (a : A) (s : S) → get (set a s) ≡ a
+  pub set-get : (s : S) → set (get s) s ≡ s
+  pub set-set : (a b : A) (s : S) → set b (set a s) ≡ set b s
+
+-- The part changed by `f`.
+abbrev pub over : {S A : Type 0} → Lens S A → (A → A) → S → S
+over l f s = Lens.set l (f (Lens.get l s)) s
+
+-- A part of a part.
+pub compose : {S A B : Type 0} → Lens S A → Lens A B → Lens S B
+compose l m = record {
+  get = λ s. Lens.get m (Lens.get l s);
+  set = λ b s. Lens.set l (Lens.set m b (Lens.get l s)) s;
+  get-set = λ b s. ap (Lens.get m) (Lens.get-set l (Lens.set m b (Lens.get l s)) s) ∙ Lens.get-set m b (Lens.get l s);
+  set-get = λ s. ap (λ a. Lens.set l a s) (Lens.set-get m (Lens.get l s)) ∙ Lens.set-get l s;
+  set-set = λ a b s.
+    Lens.set-set l (Lens.set m a (Lens.get l s)) (Lens.set m b (Lens.get l (Lens.set l (Lens.set m a (Lens.get l s)) s))) s
+    ∙ ap (λ x. Lens.set l (Lens.set m b x) s) (Lens.get-set l (Lens.set m a (Lens.get l s)) s)
+    ∙ ap (λ x. Lens.set l x s) (Lens.set-set m a b (Lens.get l s));
+}
+
+-- An action on the part `A`, with any result `R`, run on the whole: the part read, acted on, and put back.
+abbrev pub zoom : {S A R : Type 0} → Lens S A → (A → R × A) → S → R × S
+zoom l m s = ((m (Lens.get l s)).0, Lens.set l (m (Lens.get l s)).1 s)
+
+-- The frame rule: a measure that setting the part never changes is kept by any action zoomed into it.
+pub keeps-zoom : {S A R V : Type 0} (l : Lens S A) (N : S → V) → ((a : A) (s : S) → N (Lens.set l a s) ≡ N s)
+    → (m : A → R × A) (s : S) → N (zoom l m s).1 ≡ N s
+keeps-zoom l N frame m s = frame (m (Lens.get l s)).1 s
+
+-- ---- Optional parts (an affine traversal; Haskell's `Optional`)
+
+-- At most one `A` in an `S`: an index into a sequence, which may be out of range. `preview` reads it if
+-- it is there; `set` replaces it if it is there and otherwise changes nothing. Its laws are a lens's,
+-- weakened by that "if".
+abbrev pub replace : {A : Type 0} → A → Option A → Option A
+replace a none = none
+replace a (some x) = some a
+
+pub record Affine (S : Type 0) (A : Type 0) : Type 0 where
+  pub preview : S → Option A
+  pub set : A → S → S
+  -- What was there is replaced, and nothing appears where nothing was; putting back what is there
+  -- changes nothing; the last set wins.
+  pub preview-set : (a : A) (s : S) → preview (set a s) ≡ replace a (preview s)
+  pub set-preview : (a : A) (s : S) → preview s ≡ some a → set a s ≡ s
+  pub set-set : (a b : A) (s : S) → set b (set a s) ≡ set b s
+
+-- Every lens is an optional part that is always there.
+pub lens-affine : {S A : Type 0} → Lens S A → Affine S A
+lens-affine l = record {
+  preview = λ s. some (Lens.get l s);
+  set = λ a s. Lens.set l a s;
+  preview-set = λ a s. ap some (Lens.get-set l a s);
+  set-preview = λ a s h. ap (λ x. Lens.set l x s) (sym (ap (λ o. get_or o (Lens.get l s)) h)) ∙ Lens.set-get l s;
+  set-set = λ a b s. Lens.set-set l a b s;
+}
+
+-- What `lens-affine` does, for use without unfolding it.
+pub lens-affine-preview : {S A : Type 0} (l : Lens S A) (s : S) → Affine.preview (lens-affine l) s ≡ some (Lens.get l s)
+unfolding lens-affine
+lens-affine-preview l s = refl
+
+pub lens-affine-set : {S A : Type 0} (l : Lens S A) (a : A) (s : S) → Affine.set (lens-affine l) a s ≡ Lens.set l a s
+unfolding lens-affine
+lens-affine-set l a s = refl
+
+-- ---- An optional part at each key (lens's `Ixed`)
+
+-- Read what a key holds, or replace it, but never add or remove a key: each key an `Affine`, the parts
+-- independent (a law `Ixed` leaves unstated, and the frame rule needs). Instances: every `Sequence`
+-- (`seq-indexed`), and a list by position (`list-indexed`).
+pub record Indexed (K : Type 0) (V : Type 0) (M : Type 0) : Type 0 where
+  pub ix : K → Affine M V
+  pub ix-other : (j k : K) (v : V) (m : M) → ¬ (j ≡ k) → Affine.preview (ix k) (Affine.set (ix j) v m) ≡ Affine.preview (ix k) m

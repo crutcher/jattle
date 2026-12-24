@@ -7,7 +7,7 @@ prints each one's transitive status: the weakest of everything under it.
 |---|---|---|---|
 | `stack.numbers` | the math crates' operations (nat, bigint, bigfloat) agree with Julia's `BigInt` and `BigFloat` (GMP and MPFR) on generated cases; the crates themselves claim only their mathematics | checked: `difftest nat add`, and the other ops of `difftest nat`, `difftest bigint` and `difftest bigfloat` | |
 | `stack.lexer` | the lexer is total and lossless, and is Julia's lexer but for the ADR cases | composed | `lexer.tokenize`, `lexer.lossless`, `lexer.julia` |
-| `stack.parser` | the parser's tree is JuliaSyntax's green tree, well formed over the source | composed | `syntax.parse_validated`, `syntax.tree-well_formed`, `syntax.julia` |
+| `stack.parser` | the parser's tree is JuliaSyntax's green tree, well formed over the source, its leaves following the tokens | composed | `syntax.parse_validated`, `syntax.tree-well_formed`, `syntax.aligned-lexed`, `syntax.julia` |
 | `stack.expr` | `Expr` is Julia's `Expr` for M5's heads | composed | `ast.to_expr`, `ast.julia` |
 | `stack.lowering` | lowering follows Julia's scope rules, and lowered code runs as the reference interpreter | composed | `lower.lower`, `lower.program-lowers`, `lower.refines-definitions`, `lower.julia` |
 | `stack.interpreter` | the IR interpreter is its spec | composed | `eval.eval_ir`, `eval.julia` |

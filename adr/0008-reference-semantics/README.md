@@ -1,4 +1,4 @@
-# 0004: The reference semantics is `specs.run_program`
+# 0008: The reference semantics is `specs.run_program`
 
 - **Status:** Proposed, 2026-12-23
 - **Decided by:** the maintainer (not yet decided)

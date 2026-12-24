@@ -43,6 +43,22 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A fact every function must carry: an opaque conjunct of `fits`, kept by an implication on the
+  primitives.** syntax's `follows` (the leaves follow the tokens, #634) as a transparent conjunct left 133
+  goals; as an `unfoldable` atom, with `ensures follows { follows old → follows new }` on the 24
+  primitives that state `same_input`, the tactic carried it through ~400 functions untouched.
+- **A relation composed along `keeps` must be pointwise equalities, not a `Σ` or an opaque atom.** The
+  frame added to `keeps` (nodes below the bound keep leaf, span, kind) failed in 100 functions as `(i) →
+  … → (n' : Node) × …` and as an opaque atom; written with `get_or` as three equalities per index, the
+  tactic composed it everywhere, as it does the good-marks conjunct.
+- **`NAME.dev -- --only PREFIX` doesn't check the crate's lemma modules.** A planted false lemma passed
+  an `--only` run; check `lemmas/` with a full `.dev` run.
+- **A new `prove!` renumbers the later ones.** Adding one before `parse_all`'s two turned their facts
+  `known.prove`/`prove-2` into `prove-2`/`prove-3`, breaking an answer that cited them (#914).
+- **A `pattern abbrev` names a pattern, a tuple's too, but a tuple's heads no `elim` case.** lower's run
+  `Step` is facts' `Step Ended Value × Process`, with `go_on w q = (done w, q)` and `stop x q` as pattern
+  abbrevs: clauses match `(go_on w q)`, but an `elim` over a `Step` matches its `.0` (`done w`, `halt x`)
+  and uses `.1`. A synonym that computes to a constructor (`two+ n = suc (suc n)`) heads cases freely (#864).
 - **A large fuel constant must be opaque to `grind`** (spill 055). A spec that recurs on a fuel
   given as a big numeral (`print_fuel = 2^60`) gets evaluated, clause by clause, by any `grind` that
   unfolds its caller. That runs out even under `grind only`. Make the constant `unfoldable`, with a
@@ -109,6 +125,10 @@ belongs to.
 
 ## Rattle code and contracts
 
+- **A `ghost { from … use }` takes a constructor only under its declared name.** AnTT files accept
+  `pub from M use done as ok` and import `ok` from there; a Rattle ghost import of that `ok` is refused
+  ("a constructor can be imported only under its declared name"). Import `done` itself, or name it
+  qualified (`bs.ok`) (#897, base's `ok`/`thrown`).
 - **"this name is already taken" at a `#[derive]`** means the derive is duplicated: an insertion landed
   between an item and its attributes (spill 005).
 - **A NaN that `MaybeNan` arithmetic gives has no bits you may rely on.** Rattle's model forgets
@@ -149,9 +169,9 @@ belongs to.
   there is no `field!` macro.
 - **`&mut` and macros:** `&mut $why` fails when the argument is itself a `&mut` parameter. Take a
   `&mut` expression.
-- **Macros from another crate** are imported by name: `use expect::{expect_that, …}`.
+- **Macros from another crate** are imported by name: `use expect::{expect_that_pure, …}`.
 - **IO in a `#![total]` crate:** a test that prints is `#[partial]`, and so is a `Property::holds`
-  that calls `check`'s generators. A test with `assert_that!` declares `always io { ⊤ }`.
+  that calls `check`'s generators. A test with `assert_that_panics!` declares `always io { ⊤ }` and `panics_only_if { ⊤ }`.
 - **A generator's value is a fact only if the generator says so:** `check`'s `Gen` has `gives`, and
   each constructor names its fields, so `words(1, 9).draw(c)` gives `1 ≤ x ≤ 9`.
 - **A library's tests that use `expect`** live in a package of their own (`crates/rattle/check/tests`)
@@ -160,6 +180,12 @@ belongs to.
 - **Reading a file in a test:** there is no `include_bytes!`, and `rattle_test` takes no data. Use
   `rattle_files` and `testfiles` (`crates/rattle/testfiles/README.md`). No spaces in the file's path.
 - **A mutation run of a library runs only its own tests,** not its users': cover it in its own tests.
+- **A planted `assert!` that can't fail plants nothing** (#950): `assert!(1 + 1 == 2)` is proved never
+  to abort, so a `#![never_panics]` crate accepts it. Plant one that can fail, such as
+  `assert!(Vec::<u8>::new().len() == 1)`.
+- **Under `#![never_panics]`, a test's `assert!` is a goal:** give the test `panics_only_if { ⊤ }`, or
+  check with `expect_that_io!`, which records and doesn't abort (or move the test to the runner, #943). A `Property::holds` can't take the clause
+  (an impl can't add one), so what it calls mustn't panic.
 
 ## Crates and the build
 
@@ -217,9 +243,10 @@ belongs to.
 - **A PR in a GitHub stack merges only through `gh stack merge`.**
 - **`gh stack submit` fails on a stale remote-tracking branch** ("stale info") of the same name as an
   old, deleted one: `git fetch --prune` first.
-- **Presubmit skips its Julia stages, with a warning, when `julia` isn't on the PATH** (it is in
-  `~/.juliaup/bin`, which a non-interactive shell may not have). It still says "Presubmit passed":
-  look for `skipped`.
+- **A full presubmit fails at once when `julia` isn't on the PATH** (#980): a non-interactive shell
+  may not have juliaup's directory. Run it as `PATH=$HOME/.julia/juliaup/julia-VERSION+0.x64.linux.gnu/bin:$PATH
+  tools/shell/presubmit_snapshot.sh`, VERSION from `tools/reference_julia`. `--smoke` and `--no-build`
+  still skip the Julia stages, with a warning.
 - **A planting script that backs files up by base name clobbers one with another**: `specs/Atoms.antt`
   and `lemmas/Atoms.antt` shared `Atoms.antt.pb`, and the spec was "restored" with the lemmas' text.
   Name each backup by its whole path, and compare each restored file with a copy taken first.
@@ -349,3 +376,9 @@ belongs to.
   constructor adds an alternative, and each `elim` over it must split its last one (#653, #656).
   `bun tools/typescript/src/split_default.ts --name in_default-X --times N FILE` does it; run `.dev` first to see which
   lists fail.
+- **An alias in a spec the Rattle tactic unfolds can push a contract past its search.** Writing
+  syntax's `modify` as `ix_modify` (facts' copy, #864) made `stream-glue_two`'s goal fail, though it
+  never calls `modify`: one more unfolding step was enough. Keep such a spec function written out
+  and prove it equal to the library's once (`modify-is-ix`), then state its laws through that. The same
+  contract broke again when syntax's `proofs/Lib.antt` dropped its own `leaf_span-append` (in its default
+  ruleset) for `Leaves`' copy of the same statement: leave a ruleset's lemmas where they are.

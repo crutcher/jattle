@@ -14,7 +14,7 @@
 > - **The bridge is worth more statements than programs.** With it, `lower-refines` reaches 126 more
 >   statements (19%), but no more whole programs. So the program-level theorem should be stated for a
 >   run of statements from any process, not only for whole programs.
-> - **The ADR is drafted** ([0004](../../../adr/0004-reference-semantics/README.md), Proposed). It names
+> - **The ADR is drafted** ([0004](../../../adr/0008-reference-semantics/README.md), Proposed). It names
 >   `specs.run_program` as the reference, and keeps `reval` and the tree evaluator to check it. Three
 >   `open:` ledger rows say what is missing, and `stack.lowering` now reads `open`.
 > - **The escape warning works, and had to ask GitHub.** The five `Supp` clauses do cite an issue, #656,
@@ -43,7 +43,7 @@ it is proved, and none of it is on `main`. What is left is below. Each item's sc
 
 | # | Question | Suggested | Who decides | What it holds up |
 |---|---|---|---|---|
-| Q1 | Is `specs.run_program` the reference semantics (ADR 0004)? | yes | the maintainer | merging the ADR and its rows; what RFC 11 may call "about the program" |
+| Q1 | Is `specs.run_program` the reference semantics (ADR 0008)? | yes | the maintainer | merging the ADR and its rows; what RFC 11 may call "about the program" |
 | Q2 | Keep the tree evaluator, frozen at M4? | yes, and ask again at #795's split | the maintainer | #795's split; whether RFC 01's `try` needs a case in `eval` |
 | Q3 | Where is the proof debt tracked? | #975, a `proof-debt` checklist under #26 (filed 2026-12-23 with quick fix 02's issue, #976) | the maintainer | settled: the three rows name #975 |
 | Q4 | Is "defines no method" a premise, or proved from `Supp`? | a premise first | item 2's session | how the bridge is stated |
@@ -76,10 +76,11 @@ Settled: `has_def` stays true for declarations (item 5).
 | #795 | needs | the split of `lower`, before item 8 and for Proposal 6 |
 | RFC 11 | is needed by | the export of `lower-refines` (Proposal 6). A claim about two statements needs item 4, and one about a function needs item 8. |
 | RFC 01 | informs | with Q2 as suggested, `eval` gets no `try` |
-| RFC 07 | shares a text | its SPEC.md section, ADR 0004 and quick fix 01 describe the same two theorems |
+| RFC 07 | shares a text | its SPEC.md section, ADR 0008 and quick fix 01 describe the same two theorems |
 
 **When it merges:** a trial merge is clean against every other `rfc/NN` but `rfc/02`. With `main` and `rfc/02`
-it conflicts in `adr/README.md` (keep the rows of 0002, 0003 and 0004). With `rfc/02` it also conflicts in
+it conflicted in `adr/README.md`. Main's ADRs 0004 to 0007 landed on 2026-12-23, so this ADR is now 0008,
+with its row after theirs. With `rfc/02` it also conflicts in
 the two RFCs' own texts, since that branch was rebased: take each from its own branch.
 
 **For the cross-RFC review**
@@ -90,7 +91,7 @@ the two RFCs' own texts, since that branch was rebased: take each from its own b
 - **03, 04:** confirm Q7, and that RFC 03's interfaces (lenses and zooms) still let `Agree` compare whole
   processes.
 - **04, 07:** one text should own what the two theorems cover, with the others linking to it. RFC 07's
-  SPEC.md text also says that `lower`'s claims are about *expanded* trees, which ADR 0004 doesn't say.
+  SPEC.md text also says that `lower`'s claims are about *expanded* trees, which ADR 0008 doesn't say.
 - **04, 11:** is a claim over `reval` "about the program"? Both now say no (`rfc/11`, `ce0500c`): its statement
   must name `run_program`, which takes items 2 and 4, and item 8 for functions. RFC 11 adds that such a claim
   must hold at the binary's fuel, where `Refines` says only "for some `k`". That needs #346 for `eval_ir`.
@@ -215,7 +216,7 @@ inside a function caught outside it (M10). Proofs about Julia *functions* (RFC 1
 
 ## Proposal
 
-1. **An ADR naming the reference semantics.** Drafted: [ADR 0004](../../../adr/0004-reference-semantics/README.md).
+1. **An ADR naming the reference semantics.** Drafted: [ADR 0008](../../../adr/0008-reference-semantics/README.md).
    - The reference is `specs.run_program`: each statement lowered and run as IR, with the program's
      bodies from its first definition on. It is what runs, what the CLI's claims rest on, and what
      SPEC.md already says. It keeps that name when RFC 02 changes the machine and RFC 03 the heap.
@@ -400,7 +401,7 @@ One is new:
 
 ## Would become
 
-- ADR 0004, naming the reference semantics (drafted).
+- ADR 0008, naming the reference semantics (drafted).
 - A documentation PR: quick fixes 01 and 02, with the three ledger rows (drafted).
 - The escape warning (drafted), as a tool under #829.
 - One `proof-debt` issue under M7, which the nine clauses and the three rows cite.
@@ -467,8 +468,9 @@ measured over RFC 02's machine or stated as blocked on it. Items 6 and 7 are don
 5. [x] **Answer `has_def` for declarations.** Settled by reading and two probes (Open questions): keep it
    true. No experiment is needed. What is left is a conformance program that calls a declared abstract
    type, so that the choice is pinned.
-6. [x] **Draft the ADR naming the reference.** [ADR 0004](../../../adr/0004-reference-semantics/README.md),
-   with its row in `adr/README.md` (0002 and 0003 landed on `main` on 2026-12-23). The three ledger rows
+6. [x] **Draft the ADR naming the reference.** [ADR 0008](../../../adr/0008-reference-semantics/README.md),
+   with its row in `adr/README.md` (drafted as 0004; renumbered when `main`'s 0002 to 0007 landed on
+   2026-12-23). The three ledger rows
    are in `lower/PROOFS.md` and `eval/PROOFS.md`, and `proof_ledger.py --claim stack.lowering` reads
    `open`. In `docs/PROOFS.md` only `stack.lowering`'s "Rests on" cell changed.
 7. [x] **Prototype the escape warning (Proposal 3).** `tools/typescript/src/escapes.ts`, with tests, called

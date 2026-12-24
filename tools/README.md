@@ -43,6 +43,7 @@ tests among its static checks (`--static`, about ten seconds).
 
 | Tool | What it is for |
 |---|---|
+| `check_names.py` | Checks that no tracked doc or source names one of `expect`'s checks without its environment qualifier (`expect_that!` for `expect_that_pure!`/`expect_that_io!`, and so on); a line that names googletest is exempt. Presubmit runs it (#980). |
 | `crate_docs.py` | Checks each crate's README against `docs/CRATES.md`'s baseline for its kind (library, test package, binary): the title, and the sections it requires; and that every container level of `crates/` has a README linking what it holds (#770). Presubmit runs it. |
 | `crate_dirs.py` | Where each crate is (#778): `crate_dirs()`, `crate_path(NAME)`, `crate_dir(NAME)` and `label(NAME)` in Python, `crate_dirs.py NAME` in shell and Julia. Every tool finds crates through it, so that moving a crate between groups (`rattle/`, `math/`, `util/`, `verne/`) needs no tool to change; `crate_dirs_test.py` fails if a tool writes a `crates/NAME` path itself. |
 | `move_crates.py` | Moves crates into a group's directory (#778): `move_crates.py GROUP NAME...` does the `git mv`, rewrites every `crates/NAME` path and label in the tracked text files, and recomputes the relative Markdown links whose file or target moved. Module names follow Bazel targets, so no proof changes. |

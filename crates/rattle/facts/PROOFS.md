@@ -6,4 +6,6 @@ What `facts` claims, and how each claim stands (#369; the format is `tools/pytho
 |---|---|---|---|
 | `facts.bits` | a bit of a number is its value's digit, and counts of ones add and split | proved: `bit-value` | |
 | `facts.count_ones` | the ones of a wider window count those of the narrower | proved: `count_ones-wide` | |
+| `facts.state-laws` | the state-with-short-circuit monad meets the monad laws, pointwise (`left-id`, `right-id`, `assoc`) | proved: `assoc` | |
+| `facts.state-keeps` | an action built from `ret`, `throw`, `bind` and `each` keeps any reflexive, transitive relation between start and end states that its parts keep | proved: `keeps-each` | |
 | `facts.fuel-stable` | a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle, and two whose steps agree give the same | proved: `fuel-stable` | |
