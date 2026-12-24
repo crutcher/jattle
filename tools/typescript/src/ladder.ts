@@ -33,7 +33,7 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { CHECK_NAMES, CHECK_RUNGS, rungCalls } from "./checks.ts";
-import { drive, dropPanicMarks, dropPartialMarks, markPartial, restoreFn, splitPass, toStrict } from "./ladder_passes.ts";
+import { build, drive, dropPanicMarks, dropPartialMarks, goalLines, markPartial, restoreFn, splitPass, toStrict } from "./ladder_passes.ts";
 
 // ---- Crates and their dependencies
 
@@ -190,29 +190,9 @@ export function proved(line: string): string | null {
 
 // ---- Building, and the goals that name a file's lines
 
-const ANSI = /\x1b\[[0-9;]*m/g;
-
 /** For each file, the lines of the proved claims the build couldn't prove. */
 export function unproved(output: string): Map<string, Set<number>> {
-  const out = new Map<string, Set<number>>();
-  let file: string | null = null;
-  for (const line of output.replace(ANSI, "").split("\n")) {
-    const at = /^\s*-->\s+([^:\s]+):\d+:\d+/.exec(line);
-    if (at) { file = at[1] ?? null; continue; }
-    const goal = /goal prove_(?:that|true|fails)!prove_that[-\d]*-requires, line (\d+)/.exec(line);
-    if (goal && file !== null) {
-      const set = out.get(file) ?? new Set<number>();
-      set.add(Number(goal[1]));
-      out.set(file, set);
-    }
-  }
-  return out;
-}
-
-function build(crate: Crate): { ok: boolean; output: string } {
-  const r = spawnSync("bazel", ["build", `//${crate.pkg}:${crate.name}`], { encoding: "utf8", maxBuffer: 1 << 28 });
-  const output = (r.stdout ?? "") + (r.stderr ?? "");
-  return { ok: r.status === 0 && !output.includes("did NOT complete"), output };
+  return goalLines(output, /goal prove_(?:that|true|fails)!prove_that[-\d]*-requires, line (\d+)/);
 }
 
 export function proveUp(files: string[], rounds = 30): number {
