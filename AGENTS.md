@@ -11,21 +11,6 @@ every so often (rechecks, tracker refreshes, parsimony scans, back-ports), with 
 How a change lands is [CONTRIBUTING.md](CONTRIBUTING.md); how code, tests, tools and prose are
 written is [STYLE.md](STYLE.md).
 
-## The reference is Julia 1.14
-
-Verne follows Julia 1.14, at the version in `tools/reference_julia`, and no other. Take every claim
-about what Julia does from that version, run through `tools/shell/julia_probe.sh`, or from its source
-at that tag. Plain `julia` may be an older one. Use other versions only to compare on purpose, such as
-to date a bug, and name the version beside the result.
-
-Julia 1.14 itself reads code as edition 1.13, without a warning, in two cases:
-
-- `Meta.parse` and `Meta.parseall` without `mod`: pass `mod=Main` or `mod=Base`.
-- Code run in a module made by `Module()`: first call `Core.set_edition(m, Base.LATEST_EDITION)`.
-
-There, 1.14's syntax (`typegroup`, `+%`, `break` with a label) is an error, which `parseall` returns
-as an `:error` expression instead of throwing. After parsing files, check that there is none.
-
 ## Before writing code
 
 Rattle looks like Rust and AnTT looks like Agda or Lean, but neither is, and habits from those give

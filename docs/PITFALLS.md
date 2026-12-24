@@ -357,6 +357,15 @@ belongs to.
   `tools/shell/julia_probe.sh`, which runs the reference wherever it is called from and checks its
   version.
 
+- **Julia 1.14 reads code as edition 1.13 in two places, without a warning (checked on 1.14.0-rc1).**
+  `Meta.parse` and `Meta.parseall` without `mod`, and code run in a module made by `Module()`
+  (base/meta.jl:308-314, src/module.c:763). There 1.14's syntax (`typegroup`, `+%`, `break` with a
+  label) is an error, which `parseall` returns as an `:error` expression inside its `:toplevel`
+  instead of throwing. Pass `mod=Main` (or `mod=Base`), or call
+  `Core.set_edition(m, Base.LATEST_EDITION)` on a new module first, and after parsing files check that
+  no `:error` came back. A search over Base parsed without `mod` missed two fifths of its statements
+  (#1043, #1093).
+
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
   the `Bool` to an `Int64`, so `println(args...)` prints `-700`. The difference looked like an
   interpreter bug for a cycle (#286).
