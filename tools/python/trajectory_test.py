@@ -1,5 +1,5 @@
 """Tests for trajectory.py's pure parts: the close rate, what counts toward it, the forecast, the
-planning log's steps and the queue state."""
+planning log's steps, the queue state, the bands and the domain view."""
 
 import datetime
 import unittest
@@ -107,6 +107,118 @@ class StateOf(unittest.TestCase):
         self.assertEqual(trajectory.state_of(item(1, status="Todo", blockers=(4,))), "blocked")
         self.assertEqual(trajectory.state_of(item(1, status="Ready")), "ready")
         self.assertEqual(trajectory.state_of(item(1, status="Todo")), "backlog")
+
+
+def issue(number, labels=(), open=True, parent=None, subs=(), type="Task", reason=None, closed=None):
+    return {"number": number, "title": f"t{number}", "url": f"u{number}", "open": open, "reason": reason,
+            "type": type, "labels": list(labels), "parent": parent, "closed": closed,
+            "subs": [{"number": n, "title": f"t{n}", "url": f"u{n}", "done": d} for n, d in subs]}
+
+
+def pr(number, title, body="", merged="2026-12-20"):
+    return {"number": number, "title": title, "body": body, "url": f"p{number}", "mergedAt": merged}
+
+
+class Bands(unittest.TestCase):
+    def test_now_next_soon_later(self):
+        states = [(1, "progress"), (2, "blocked"), (3, "decision")] + [(n, "ready") for n in range(10, 23)]
+        band = trajectory.bands(states)
+        self.assertEqual((band[1], band[2], band[3]), ("now", "later", "now"))
+        self.assertEqual([n for n in range(10, 23) if band[n] == "next"], list(range(10, 20)))
+        self.assertEqual([n for n in range(10, 23) if band[n] == "soon"], [20, 21])
+        self.assertEqual(band[22], "later")
+
+    def test_a_claim_after_next_is_still_now(self):
+        band = trajectory.bands([(n, "backlog") for n in range(12)] + [(99, "review")])
+        self.assertEqual(band[99], "now")
+
+
+class DomainMap(unittest.TestCase):
+    def test_reads_the_fenced_block(self):
+        body = 'Intro.\n\n```domains\n[{"id": "types", "name": "Types", "group": "julia", "expected": 40,' \
+               ' "summary": "s", "basis": "b"}, {"id": "ci", "expected": "5"}]\n```\n\nAfter.'
+        self.assertEqual(trajectory.domain_map(body), [
+            {"id": "types", "name": "Types", "group": "julia", "expected": 40, "summary": "s", "basis": "b"},
+            {"id": "ci", "name": "ci", "group": "tooling", "expected": 5, "summary": "", "basis": ""}])
+
+    def test_no_block(self):
+        self.assertEqual(trajectory.domain_map("```json\n[]\n```"), [])
+        self.assertEqual(trajectory.domain_map(None), [])
+
+
+class PrRefs(unittest.TestCase):
+    def test_title_tokens(self):
+        known = {1224, 22, 1}
+        self.assertEqual(trajectory.pr_refs(pr(1, "types: x, #1224 layer 4b-2"), known), {1224})
+        self.assertEqual(trajectory.pr_refs(pr(1, "fix #22 and #1"), known), {22, 1})
+        self.assertEqual(trajectory.pr_refs(pr(1, "see #12245 and a#22 and x/#1"), known), set())
+
+    def test_body_only_by_keyword_when_the_title_has_none(self):
+        known = {1224, 1340, 1264}
+        self.assertEqual(trajectory.pr_refs(pr(1, "types bounds", "Layer 4a of #1224.\nSee #1340."), known), {1224})
+        self.assertEqual(trajectory.pr_refs(pr(1, "gate", "Closes #1264. For #1224."), known), {1264, 1224})
+        self.assertEqual(trajectory.pr_refs(pr(1, "#1224 x", "Closes #1264."), known), {1224})
+        self.assertEqual(trajectory.pr_refs(pr(1, "y", None), known), set())
+
+
+class Domains(unittest.TestCase):
+    DMAP = [{"id": "types", "name": "Types", "group": "julia", "expected": 20, "summary": "", "basis": ""},
+            {"id": "ci", "name": "CI", "group": "tooling", "expected": 2, "summary": "", "basis": ""}]
+
+    def run_it(self, issues, prs, band=None, info=None):
+        out = trajectory.domains(self.DMAP, issues, prs, band or {}, info or {})
+        return {d["id"]: d for d in out}
+
+    def test_done_scheduled_pending_and_unplanned(self):
+        issues = [
+            issue(1, ("domain:types", "area:types"), open=False, closed="2026-12-20"),
+            issue(2, ("domain:types", "area:types"), open=False, closed="2026-12-22"),
+            issue(3, ("domain:types", "area:eval"), subs=((30, True), (31, False), (32, False))),
+            issue(30, ("domain:types",), open=False, parent=3), issue(31, ("domain:types",), parent=3),
+            issue(32, ("domain:types",), parent=3),
+            issue(4, ("domain:types", "area:types")),
+        ]
+        prs = [pr(100, "a, #1"), pr(101, "b, #1"), pr(102, "c, #1"), pr(103, "d", "Closes #30."), pr(104, "e, #2")]
+        d = self.run_it(issues, prs, band={3: "next", 4: "later"}, info={3: {"queue": 1, "eta": {"from": "x"}}})["types"]
+        # Done: #1's three PRs, #2's one, #3's layer #30. Scheduled: #3's two open layers.
+        # Pending: #4, estimated at the mean of the closed chunks' sizes (2) less none done.
+        self.assertEqual((d["done"], d["scheduled"], d["pending"], d["unplanned"], d["over"]), (5, 2, 2, 11, False))
+        self.assertEqual(d["mean"], 2)
+        chunks = {c["number"]: c for a in d["areas"] for c in a["chunks"]}
+        self.assertEqual(set(chunks), {1, 2, 3, 4})  # the layers #30-#32 are inside #3, not chunks
+        self.assertEqual(chunks[3]["state"], "scheduled")
+        self.assertEqual((chunks[3]["layers_done"], chunks[3]["layers_left"], chunks[3]["estimated"]), (1, 2, False))
+        self.assertEqual([p["number"] for p in chunks[3]["prs"]], [103])
+        self.assertEqual(chunks[3]["eta"], {"from": "x"})
+        self.assertEqual((chunks[4]["state"], chunks[4]["layers_left"], chunks[4]["estimated"]), ("pending", 2, True))
+        self.assertEqual([a["area"] for a in d["areas"]], ["area:eval", "area:types"])
+        # In an area: open chunks by rank, then done ones newest first.
+        self.assertEqual([c["number"] for c in d["areas"][1]["chunks"]], [4, 2, 1])
+
+    def test_over_and_a_closed_chunk_with_no_pr_counts_one(self):
+        issues = [issue(n, ("domain:ci", "area:testing"), open=False) for n in (1, 2, 3)]
+        d = self.run_it(issues, [])["ci"]
+        self.assertEqual((d["done"], d["unplanned"], d["over"]), (3, 0, True))
+
+    def test_unassigned_catches_missing_and_unknown_domains(self):
+        issues = [issue(1), issue(2, ("domain:nope",)), issue(3, ("domain:ci",))]
+        out = trajectory.domains(self.DMAP, issues, [], {}, {})
+        self.assertEqual([d["id"] for d in out], ["types", "ci", "unassigned"])
+        un = out[-1]
+        self.assertEqual((un["group"], un["expected"], un["chunks"]), ("unassigned", 0, 2))
+        self.assertEqual(un["areas"][0]["area"], "(no area)")
+
+    def test_logs_upstream_epics_and_not_planned_are_not_chunks(self):
+        issues = [issue(1, type="Log"), issue(2, ("upstream-julia",), type=None), issue(3, type="Upstream report"),
+                  issue(4, ("epic",), subs=((5, False),)), issue(5, ("domain:ci",), parent=4),
+                  issue(6, ("domain:ci",), open=False, reason="NOT_PLANNED")]
+        out = trajectory.domains(self.DMAP, issues, [], {}, {})
+        self.assertEqual([d["id"] for d in out], ["types", "ci"])  # no Unassigned: nothing lands there
+        self.assertEqual([c["number"] for a in out[1]["areas"] for c in a["chunks"]], [5])  # an epic's task is a chunk
+
+    def test_no_closed_chunks_estimates_one(self):
+        d = self.run_it([issue(1, ("domain:ci",))], [])["ci"]
+        self.assertEqual((d["pending"], d["mean"]), (1, 1))
 
 
 if __name__ == "__main__":

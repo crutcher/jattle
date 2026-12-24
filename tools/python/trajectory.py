@@ -2,9 +2,10 @@
 """The forward trajectory of Verne's plan, as one JSON file for the trajectory console (#1327, layer 4).
 
 Everything here is derived from GitHub: the "Verne schedule" project (rank, Kind, Status, iteration),
-the issues (milestones, labels, blockers, layer sub-issues), the planning log (#1340) and the close
-rate. Nothing is stored in the repository (docs/PLANNING.md). A plan step runs this and republishes
-the console; between plan steps the console is not refreshed.
+the issues (milestones, labels, blockers, layer sub-issues, domains and areas), the "Domain map" issue,
+the merged pull requests, the planning log (#1340) and the close rate. Nothing is stored in the
+repository (docs/PLANNING.md). A plan step runs this and republishes the console; between plan steps
+the console is not refreshed.
 
     python3 tools/python/trajectory.py build/trajectory/trajectory.json
 """
@@ -182,6 +183,205 @@ def state_of(item):
     return "backlog"
 
 
+NOW_STATES = ("progress", "review", "decision")
+NEXT_COUNT = 10
+SOON_COUNT = 2
+
+
+def bands(states):
+    """Each queue item's band, from `states`, a list of (number, state) in rank order: "now" (claimed,
+    in review or waiting on a decision), "next" (the first `NEXT_COUNT` unblocked items after those),
+    "soon" (the `SOON_COUNT` unblocked items after Next) or "later". The console's columns and the
+    domain view's "scheduled in this work" (now, next and soon) both read this."""
+    out, nexts, soons = {}, 0, 0
+    for number, state in states:
+        if state in NOW_STATES:
+            out[number] = "now"
+        elif state == "blocked":
+            out[number] = "later"
+        elif nexts < NEXT_COUNT:
+            out[number], nexts = "next", nexts + 1
+        elif soons < SOON_COUNT:
+            out[number], soons = "soon", soons + 1
+        else:
+            out[number] = "later"
+    return out
+
+
+HORIZON = ("now", "next", "soon")
+
+# The domain view (#1327): domains are a Julia surface map plus tooling domains, listed with their
+# expected size in layers in the "Domain map" issue; each issue carries one `domain:<id>` label.
+DOMAIN_MAP_TITLE = "Domain map"
+DOMAIN_BLOCK = re.compile(r"^```[ \t]*domains[ \t]*\n(.*?)^```", re.M | re.S)
+UNASSIGNED = "unassigned"
+NO_AREA = "(no area)"
+
+
+def domain_map(body):
+    """The domains in a Domain map issue's body: the JSON array in its fenced `domains` block, each
+    with id, name, group ("julia" or "tooling"), expected (layers), summary and basis. [] if the body
+    has no such block."""
+    m = DOMAIN_BLOCK.search(body or "")
+    if not m:
+        return []
+    out = []
+    for d in json.loads(m.group(1)):
+        out.append({"id": str(d["id"]), "name": d.get("name") or d["id"], "group": d.get("group") or "tooling",
+                    "expected": int(d.get("expected") or 0), "summary": d.get("summary") or "",
+                    "basis": d.get("basis") or ""})
+    return out
+
+
+REF = re.compile(r"(?<![\w/&])#(\d+)\b")
+BODY_REF = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of|for|of)\s+#(\d+)\b", re.I)
+
+
+def pr_refs(pr, known):
+    """The issues in `known` that a merged PR is a layer of: those its title names (`#N` as a whole
+    token); if its title names none, those its body closes, fixes or resolves, or names as "part of",
+    "for" or "of" (#1224's "Layer 4a of #1224"). A body's passing mentions ("see #1340") don't count,
+    so a PR is not a layer of every issue it cites."""
+    title = {int(n) for n in REF.findall(pr.get("title") or "")} & known
+    if title:
+        return title
+    return {int(n) for n in BODY_REF.findall(pr.get("body") or "")} & known
+
+
+def is_epic(issue):
+    return issue.get("type") == "Epic" or "epic" in issue["labels"]
+
+
+def chunks_of(issues):
+    """The chunks, by number, and which chunk each layer sub-issue belongs to. A chunk is one planned
+    stack: an issue that is work (not a log or an upstream report), not an epic (a container of
+    chunks), not closed as not planned, and not a layer (a sub-issue of a non-epic issue)."""
+    by = {i["number"]: i for i in issues}
+    chunks, layer_of = {}, {}
+    for i in issues:
+        if is_log(i) or upstream_of(i, i["labels"]) or is_epic(i) or i.get("reason") in ("NOT_PLANNED", "DUPLICATE"):
+            continue
+        parent = by.get(i.get("parent"))
+        if parent and not is_epic(parent):
+            continue
+        chunks[i["number"]] = i
+    for n, i in chunks.items():
+        for s in i["subs"]:
+            layer_of[s["number"]] = n
+    return chunks, layer_of
+
+
+def domain_of(issue):
+    """An issue's domain id from its `domain:<id>` label, or None."""
+    return next((l.split(":", 1)[1] for l in issue["labels"] if l.startswith("domain:")), None)
+
+
+def areas_of(issue):
+    return sorted(l for l in issue["labels"] if l.startswith("area:")) or [NO_AREA]
+
+
+def domains(dmap, issues, prs, band, queue_info):
+    """The domain view: each domain of `dmap` (plus Unassigned, for chunks with no domain label or one
+    not in the map) with its layers done, scheduled (open chunks in the horizon: Now, Next and Soon),
+    pending (other open chunks) and unplanned (what the expected size leaves), and its chunks by area.
+
+    `issues` are every issue, normalized (number, title, url, open, reason, type, labels, parent,
+    subs, closed); `prs` the merged PRs (number, title, body, url, mergedAt); `band` a queue item's
+    band by number (`bands`); `queue_info` a queue item's rank position and forecast by number."""
+    chunks, layer_of = chunks_of(issues)
+    prs_of = {n: [] for n in chunks}
+    for pr in sorted(prs, key=lambda p: p.get("mergedAt") or ""):
+        for n in {layer_of.get(r, r) for r in pr_refs(pr, set(chunks) | set(layer_of))}:
+            prs_of[n].append({"number": pr["number"], "title": pr["title"], "url": pr["url"]})
+    ids = [d["id"] for d in dmap]
+    dom_of = {n: (domain_of(i) if domain_of(i) in ids else UNASSIGNED) for n, i in chunks.items()}
+
+    def done_layers(i):
+        return max(len(prs_of[i["number"]]), sum(1 for s in i["subs"] if s["done"]),
+                   0 if i["open"] else 1)
+
+    closed_sizes = {}
+    for n, i in chunks.items():
+        if not i["open"]:
+            closed_sizes.setdefault(dom_of[n], []).append(done_layers(i))
+    every = [s for v in closed_sizes.values() for s in v]
+    fallback = statistics.mean(every) if every else 1
+
+    def mean_of(d):
+        sizes = closed_sizes.get(d)
+        return max(1, round(statistics.mean(sizes) if sizes else fallback))
+
+    rows = {}
+    for n, i in chunks.items():
+        d = dom_of[n]
+        done = done_layers(i)
+        left = sum(1 for s in i["subs"] if not s["done"]) if i["open"] else 0
+        estimated = bool(i["open"] and not left)
+        if estimated:
+            left = max(1, mean_of(d) - done)
+        state = "done" if not i["open"] else "scheduled" if band.get(n) in HORIZON else "pending"
+        info = queue_info.get(n) or {}
+        rows.setdefault(d, []).append({
+            "number": n, "title": i["title"], "url": i["url"], "state": state, "band": band.get(n),
+            "layers_done": done, "layers_left": left, "estimated": estimated, "areas": areas_of(i),
+            "prs": prs_of[n], "subissues": [{k: s[k] for k in ("number", "title", "url", "done")} for s in i["subs"]],
+            "rank": info.get("queue"), "eta": info.get("eta"), "closed": i.get("closed")})
+    out = []
+    shown = dmap + ([{"id": UNASSIGNED, "name": "Unassigned", "group": "unassigned", "expected": 0,
+                      "summary": "Work with no domain label, or one not in the Domain map.", "basis": ""}]
+                    if rows.get(UNASSIGNED) else [])
+    order = {"scheduled": 0, "pending": 1, "done": 2}
+    for d in shown:
+        cs = rows.get(d["id"], [])
+        # Open chunks by rank (unranked last), then done ones, newest first.
+        cs.sort(key=lambda c: c["closed"] or "", reverse=True)
+        cs.sort(key=lambda c: (order[c["state"]], c["rank"] if c["rank"] is not None else float("inf")))
+        done = sum(c["layers_done"] for c in cs)
+        scheduled = sum(c["layers_left"] for c in cs if c["state"] == "scheduled")
+        pending = sum(c["layers_left"] for c in cs if c["state"] == "pending")
+        areas = {}
+        for c in cs:
+            areas.setdefault(c["areas"][0], []).append(c)
+        out.append({**d, "done": done, "scheduled": scheduled, "pending": pending,
+                    "unplanned": max(0, d["expected"] - done - scheduled - pending),
+                    "over": done + scheduled + pending > d["expected"],
+                    "mean": mean_of(d["id"]), "chunks": len(cs),
+                    "areas": [{"area": a, "chunks": areas[a]}
+                              for a in sorted(areas, key=lambda a: (a == NO_AREA, a))]})
+    return out
+
+
+def repo_issues():
+    """Every issue in the repository, open and closed, normalized for `domains`."""
+    out, after = [], None
+    while True:
+        data = schedule.graphql("""query($owner: String!, $repo: String!, $after: String) {
+          repository(owner: $owner, name: $repo) { issues(first: 100, after: $after, states: [OPEN, CLOSED]) {
+            pageInfo { hasNextPage endCursor }
+            nodes { number title state stateReason url closedAt issueType { name }
+              labels(first: 40) { nodes { name } } parent { number }
+              subIssues(first: 50) { nodes { number title state url } } } } } }""",
+                                owner=OWNER, repo=REPO, **({"after": after} if after else {}))
+        page = data["repository"]["issues"]
+        for i in page["nodes"]:
+            out.append({"number": i["number"], "title": i["title"], "url": i["url"], "open": i["state"] == "OPEN",
+                        "reason": i.get("stateReason"), "type": type_name(i), "closed": i.get("closedAt"),
+                        "labels": [l["name"] for l in i["labels"]["nodes"]],
+                        "parent": (i.get("parent") or {}).get("number"),
+                        "subs": [{"number": s["number"], "title": s["title"], "url": s["url"], "done": s["state"] != "OPEN"}
+                                 for s in i["subIssues"]["nodes"]]})
+        if not page["pageInfo"]["hasNextPage"]:
+            return out
+        after = page["pageInfo"]["endCursor"]
+
+
+def fetch_domain_map():
+    """The domains from the issue titled exactly "Domain map", or [] if there is none yet."""
+    found = gh_json("issue", "list", "-R", f"{OWNER}/{REPO}", "--state", "all", "--search",
+                    f'in:title "{DOMAIN_MAP_TITLE}"', "--json", "number,title,body")
+    return next((domain_map(i["body"]) for i in found if i["title"].strip() == DOMAIN_MAP_TITLE), [])
+
+
 def build(today=None):
     today = today or datetime.date.today()
     proj = schedule.project()
@@ -204,6 +404,13 @@ def build(today=None):
     closed_dates = [datetime.date.fromisoformat(c["closedAt"][:10]) for c in closed if queued_work(c)]
     rate = close_rate(closed_dates, today)
     forecast(queue, rate, today)
+    for i in queue:
+        i["state"] = state_of(i)
+    band = bands([(i["number"], i["state"]) for i in queue])
+    prs = gh_json("pr", "list", "-R", f"{OWNER}/{REPO}", "--state", "merged", "--limit", "3000",
+                  "--json", "number,title,body,url,mergedAt")
+    doms = domains(fetch_domain_map(), repo_issues(), prs, band,
+                   {i["number"]: {"queue": i["queue"], "eta": i["eta"]} for i in queue})
     log = gh_json("issue", "view", str(PLAN_LOG), "-R", f"{OWNER}/{REPO}", "--json", "comments")
     repo_open = schedule.repo_open_issues()
     found = schedule.audit(schedule.items(proj), repo_open, datetime.datetime.now(datetime.timezone.utc))
@@ -216,10 +423,11 @@ def build(today=None):
         "steps": plan_steps(log["comments"]),
         "queue": [{
             "number": i["number"], "title": i["title"], "url": i["url"], "kind": i["kind"],
-            "milestone": i["milestone"], "state": state_of(i), "blockers": i["blockers"],
+            "milestone": i["milestone"], "state": i["state"], "band": band[i["number"]], "blockers": i["blockers"],
             "labels": [l for l in i["labels"] if l in SHOWN_LABELS],
             "layers": i["layers"], "queue": i["queue"], "eta": i["eta"]} for i in queue],
         "upstream": upstream,
+        "domains": doms,
         "milestones": sorted(milestones, key=lambda m: (m["title"][0], int(re.sub(r"\D", "", m["title"].split()[0]) or 0))),
         "health": {k: {"label": schedule.AUDIT_NAMES[k], "items": [list(x) if isinstance(x, tuple) else x for x in v]}
                    for k, v in found.items()},
