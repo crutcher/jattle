@@ -20,6 +20,9 @@
   schedule.py review N           the claim's PR is up: Status In review
   schedule.py release N [--reason TEXT]
                                  gives a claim back: Agent cleared, Status Ready (Todo before it exists)
+  schedule.py migrate-status [--apply] [--ready N]
+                                 moves claims from the status:* labels onto Status, and marks the top
+                                 qualifying items Ready (at most N, 15 by default); a dry run without --apply
 
 The order is a rough plan of what comes next, separate from dependencies, which stay GitHub's
 "blocked by" links. Its truth is the project's manual order, which the maintainer changes by
@@ -43,11 +46,12 @@ introspection:meta:feature budget an issue's work counts in (docs/META_CYCLE.md)
 
 The project is also the agents' work queue (docs/PLANNING.md): its Status field moves Backlog ->
 Ready -> In progress -> In review -> Done, and the Agent field (text) holds the short ref of the
-session that claimed an item. The Status options are looked up by name, case-insensitively, so this
-works with today's Todo / In Progress / Done (Todo stands for Backlog) and switches over when the
-maintainer adds Ready and In review in the web UI. Until both exist, the `status:in-progress` and
-`status:ready-for-review` labels still mark claims, and `claim`, `review` and `release` keep them; and
-`next` picks by the order, skipping claimed items, rather than by Ready.
+session that claimed an item. The Status options are looked up by name, case-insensitively (Todo
+stands for Backlog). The maintainer added Ready and In review on 2026-12-24, and the queue moved onto
+Status (`migrate-status`, #1327). Before that, the `status:in-progress` and `status:ready-for-review`
+labels marked claims and `next` picked by the order; with both options, `claim`, `review` and
+`release` remove those labels rather than add them, and `next` takes the first Ready item. Done is
+never set on an open issue: the project's Auto-close issue workflow would close it.
 
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
@@ -558,8 +562,12 @@ def next_item(rows, kind=None, ready=False):
 
 # ---- The work queue: claims (docs/PLANNING.md, "The work queue")
 
-def set_status(proj, item, state):
-    """Sets an item's Status to the option for queue state `state`."""
+def set_status(proj, item, state, closed=False):
+    """Sets an item's Status to the option for queue state `state`. Done only with `closed`, for an
+    issue that is already closed: the project's *Auto-close issue* workflow closes an open issue set
+    to Done (the maintainer, 2026-12-24), and its *Item closed* workflow sets Done on its own."""
+    if state == "done" and not closed:
+        sys.exit("schedule.py: Done is set only on a closed issue (Auto-close issue would close an open one)")
     if not proj.get("status") or state not in proj["statuses"]:
         sys.exit(f"schedule.py: the project's {STATUS!r} field has no option for {' or '.join(QUEUE[state])}")
     graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2ItemFieldValue(input:
@@ -580,11 +588,17 @@ def set_agent(proj, item, agent):
           {projectId: $p, itemId: $i, fieldId: $f}) { clientMutationId } }""", p=proj["id"], i=item, f=proj["agent"])
 
 
+LABEL_IDS = {}
+
+
 def label_id(name):
+    if name in LABEL_IDS:
+        return LABEL_IDS[name]
     found = graphql("""query($o: String!, $r: String!, $l: String!) { repository(owner: $o, name: $r) {
       label(name: $l) { id } } }""", o=OWNER, r=REPO, l=name)["repository"]["label"]
     if not found:
         sys.exit(f"schedule.py: {OWNER}/{REPO} has no label {name!r}")
+    LABEL_IDS[name] = found["id"]
     return found["id"]
 
 
@@ -616,7 +630,8 @@ def open_row(proj, number):
 
 def claim(proj, number, agent, branch, layers=None, session=None, force=False):
     """Claims issue `number` for the session whose short ref is `agent`: Status In progress, Agent
-    `agent`, the `status:in-progress` label while labels mark claims, and a claim comment naming the
+    `agent`, the `status:in-progress` label while labels mark claims (once they don't, any claim label
+    is removed), and a claim comment naming the
     session URL, the branch and the planned layers. Refuses an issue another session holds unless
     `force`. Warns (on stderr) if it isn't Ready, is blocked, or carries a `decision`. Returns the
     comment."""
@@ -643,6 +658,8 @@ def claim(proj, number, agent, branch, layers=None, session=None, force=False):
     set_agent(proj, row["item"], agent)
     if labels_mark_claims(proj):
         relabel(row, add=[CLAIMED], remove=[IN_REVIEW])
+    else:
+        relabel(row, remove=[CLAIMED, IN_REVIEW])
     body = "\n".join([f"**Claimed** by agent `{agent}`: {session}", f"- Branch: `{branch}`"]
                      + ([f"- Layers: {layers}"] if layers else [])
                      + [f"\nA claim with no commit or PR activity for {LEASE_HOURS} hours goes back to the queue "
@@ -653,12 +670,15 @@ def claim(proj, number, agent, branch, layers=None, session=None, force=False):
 
 def review(proj, number):
     """Marks a claimed issue's PR as up: Status In review once that option exists, and while labels
-    mark claims, `status:ready-for-review` in place of `status:in-progress`."""
+    mark claims, `status:ready-for-review` in place of `status:in-progress` (once they don't, both
+    are removed)."""
     row = open_row(proj, number)
     if "review" in proj["statuses"]:
         set_status(proj, row["item"], "review")
     if labels_mark_claims(proj):
         relabel(row, add=[IN_REVIEW], remove=[CLAIMED])
+    else:
+        relabel(row, remove=[CLAIMED, IN_REVIEW])
 
 
 def release(proj, number, reason=None):
@@ -692,6 +712,192 @@ def setup(found=None):
     for state, wanted in QUEUE.items():
         lines.append(f"{STATUS} for {state}: " + (repr(names[have[state]]) if state in have
                                                   else f"missing; add {wanted[0].capitalize()!r} in the web UI"))
+    return lines
+
+
+# ---- Moving the queue from the `status:*` labels onto Status (#1327; docs/PLANNING.md)
+
+# The session ref in a claim comment's first line: "agent `a469d9`" (schedule.py's own) or "session
+# a469d9" (the hand-written ones). A ref is 6 to 12 lower-case hex digits; "session_01..." in a URL isn't.
+CLAIM_REF = re.compile(r"\b(?:agent|session)\s+`?([0-9a-f]{6,12})`?(?![0-9A-Za-z_])")
+# Issue types a Ready item can have: the rest (Epic, RFC, Upstream report, Log) are never queue work.
+READY_TYPES = ("Task", "Bug", "Enhancement")
+# How many items `migrate-status` leaves Ready at most: the top of the order, conservatively.
+READY_LIMIT = 15
+# A plan on the issue (its body or a comment): a plan, layers, steps, scope or acceptance heading, a
+# "Layer N" line, or a task list.
+PLAN = re.compile(r"(?im)^\s*#{1,6}[^\n]*\b(?:plan|layers?|steps|scope|acceptance)\b"
+                  r"|^\s*(?:[-*]\s*|\d+\.\s*)?\**(?:layer|L)\s*\d+\b|^\s*[-*]\s*\[[ xX]\]")
+# A design document named: a page under docs/design/, or an RFC.
+DESIGN_DOC = re.compile(r"docs/design/[\w.-]+\.md|\bRFC\s*\d+")
+
+
+def claim_ref(comments):
+    """The session ref of the latest claim comment (one starting "**Claimed"), or None if there is none,
+    a "**Released" comment follows it, or it names no ref. `comments` are bodies, oldest first."""
+    for body in reversed(comments):
+        text = body.lstrip()
+        if text.startswith("**Released"):
+            return None
+        if text.startswith("**Claimed"):
+            found = CLAIM_REF.search(text.splitlines()[0])
+            return found.group(1) if found else None
+    return None
+
+
+def has_plan(row, detail):
+    """Whether an issue meets the Ready bar's planning part as far as its text shows: layer
+    sub-issues, a plan or layer list in its body or a comment, or, for Kind Feature, a design
+    document named."""
+    texts = [detail.get("body") or ""] + list(detail.get("comments") or [])
+    if detail.get("subs") or any(PLAN.search(t) for t in texts):
+        return True
+    return row.get("kind") == "Feature" and any(DESIGN_DOC.search(t) for t in texts)
+
+
+def is_layer(detail):
+    """Whether an issue is a layer: a sub-issue of an open issue that isn't an epic. (A sub-issue of an
+    epic is a task.)"""
+    parent = detail.get("parent")
+    if not parent or parent.get("state") != "OPEN":
+        return False
+    return not is_epic({"name": parent["type"]} if parent.get("type") else None, parent.get("labels") or [])
+
+
+def plan_migration(rows, labelled, details, limit=READY_LIMIT):
+    """What `migrate-status` changes, without changing it.
+
+    `rows` are the project's issues in schedule order (`items`); `labelled` the repository's issues
+    with a `status:*` label, each with its `number`, `issue` (node id), `state` and `labels`;
+    `details` the open issues' text by number (`issue_details`). Returns:
+      changes         [{number, item, issue, status, agent, remove}]: the Status to set (a queue state,
+                      or None to leave it), the Agent to set (or None), the labels to remove. An issue
+                      outside the project has no item and only loses its labels;
+      no_agent        open issues labelled in progress whose claim comment names no session ref;
+      comment_claims  open issues claimed by a comment only (no label, no Status), left out of Ready;
+      ready           the issues it makes Ready (with those already Ready, at most `limit`);
+      outside         open labelled issues the project doesn't hold (`add` them; left alone).
+    The labelled states map: `status:ready-for-review` is In review, `status:in-progress` In progress
+    (Agent from the latest claim comment, when it names one); a closed issue is Done; an open issue
+    with no Status is Backlog. Ready is for open Backlog issues of a type in `READY_TYPES`, in order:
+    unblocked, no `decision`, not claimed, not a layer (`is_layer`), with Kind, a milestone and a Rank
+    set, and a plan (`has_plan`)."""
+    changes, no_agent, comment_claims, ready, outside = [], [], [], [], []
+    in_project = {r["number"] for r in rows}
+    have_ready = sum(1 for r in rows if r["state"] == "OPEN" and r.get("queue") == "ready")
+    for r in rows:
+        labels = r.get("labels") or []
+        remove = [l for l in (CLAIMED, IN_REVIEW) if l in labels]
+        detail = details.get(r["number"]) or {}
+        status, agent = None, None
+        if r["state"] != "OPEN":
+            status = "done" if r.get("queue") != "done" else None
+        elif IN_REVIEW in labels:
+            status = "review" if r.get("queue") != "review" else None
+        elif CLAIMED in labels:
+            status = "progress" if r.get("queue") != "progress" else None
+            if not r.get("agent"):
+                agent = claim_ref(detail.get("comments") or [])
+                if not agent:
+                    no_agent.append(r["number"])
+        else:
+            if r.get("queue") is None:
+                status = "backlog"
+            if r.get("queue") in (None, "backlog") and not r.get("agent"):
+                if claim_ref(detail.get("comments") or []):
+                    comment_claims.append(r["number"])
+                elif (have_ready + len(ready) < limit and r.get("type") in READY_TYPES and not r["blockers"]
+                      and "decision" not in labels and not is_layer(detail) and r.get("kind") and r.get("milestone")
+                      and r.get("rank") is not None and has_plan(r, detail)):
+                    status = "ready"
+                    ready.append(r["number"])
+        if status or agent or remove:
+            changes.append({"number": r["number"], "item": r["item"], "issue": r.get("issue"), "status": status,
+                            "agent": agent, "remove": remove})
+    for i in labelled:
+        if i["number"] in in_project:
+            continue
+        if i["state"] == "OPEN":
+            outside.append(i["number"])
+            continue
+        remove = [l for l in (CLAIMED, IN_REVIEW) if l in i["labels"]]
+        if remove:
+            changes.append({"number": i["number"], "item": None, "issue": i["issue"], "status": None, "agent": None,
+                            "remove": remove})
+    return {"changes": changes, "no_agent": no_agent, "comment_claims": comment_claims, "ready": ready,
+            "outside": sorted(outside)}
+
+
+STATE_NAMES = {"backlog": "Backlog", "ready": "Ready", "progress": "In Progress", "review": "In Review", "done": "Done"}
+
+
+def describe(change, rows_by_number):
+    """One line saying what a migration change does."""
+    row = rows_by_number.get(change["number"]) or {}
+    parts = []
+    if change["status"]:
+        parts.append(f"Status {row.get('status') or '(none)'} -> {STATE_NAMES[change['status']]}")
+    if change["agent"]:
+        parts.append(f"Agent {change['agent']}")
+    if change["remove"]:
+        parts.append("remove " + ", ".join(change["remove"]))
+    if not change["item"]:
+        parts.append("(not in the project)")
+    return f"#{change['number']}: " + "; ".join(parts)
+
+
+def issue_details(numbers, batch=20):
+    """Each issue's body, layer sub-issue count, parent (number, state, type, labels) and last 50
+    comments' bodies, by number, for `plan_migration`."""
+    out = {}
+    numbers = sorted(set(numbers))
+    for k in range(0, len(numbers), batch):
+        part = numbers[k:k + batch]
+        fields = " ".join(f"""i{n}: issue(number: {n}) {{ number body subIssues(first: 1) {{ totalCount }}
+          parent {{ number state issueType {{ name }} labels(first: 20) {{ nodes {{ name }} }} }}
+          comments(last: 50) {{ nodes {{ body }} }} }}""" for n in part)
+        data = graphql("query($o: String!, $r: String!) { repository(owner: $o, name: $r) { %s } }" % fields,
+                       o=OWNER, r=REPO)["repository"]
+        for n in part:
+            i = data.get(f"i{n}") or {}
+            parent = i.get("parent")
+            out[n] = {"body": i.get("body") or "", "subs": (i.get("subIssues") or {}).get("totalCount", 0),
+                      "parent": parent and {"number": parent["number"], "state": parent["state"],
+                                            "type": (parent.get("issueType") or {}).get("name"),
+                                            "labels": [l["name"] for l in (parent.get("labels") or {}).get("nodes", [])]},
+                      "comments": [c["body"] for c in (i.get("comments") or {}).get("nodes", [])]}
+    return out
+
+
+def labelled_issues():
+    """The repository's issues, open or closed, with a `status:*` claim label."""
+    out = {}
+    for label in (CLAIMED, IN_REVIEW):
+        got = subprocess.run(["gh", "issue", "list", "-R", f"{OWNER}/{REPO}", "--label", label, "--state", "all",
+                              "--limit", "1000", "--json", "id,number,state,labels"],
+                             capture_output=True, text=True, check=True).stdout
+        for i in json.loads(got):
+            out[i["number"]] = {"number": i["number"], "issue": i["id"], "state": i["state"],
+                                "labels": [l["name"] for l in i["labels"]]}
+    return [out[n] for n in sorted(out)]
+
+
+def migrate_status(proj, rows, plan, apply=False):
+    """Prints `plan`'s changes and, with `apply`, makes them (one write a second). Returns the lines."""
+    by_number = {r["number"]: r for r in rows}
+    lines = [describe(c, by_number) for c in plan["changes"]]
+    for line in lines:
+        print(line)
+    if not apply:
+        return lines
+    for c in plan["changes"]:
+        if c["status"]:
+            closed = (by_number.get(c["number"]) or {}).get("state") not in (None, "OPEN")
+            set_status(proj, c["item"], c["status"], closed=closed)
+        if c["agent"]:
+            set_agent(proj, c["item"], c["agent"])
+        if c["remove"]:
+            relabel({"issue": c["issue"], "labels": list(c["remove"])}, remove=c["remove"])
     return lines
 
 
@@ -750,7 +956,9 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS):
       review_no_pr     In review issues (or labelled status:ready-for-review) with no open PR that
                        closes them;
       closed_not_done  closed project issues whose Status isn't Done;
-      open_done        open project issues whose Status is Done.
+      open_done        open project issues whose Status is Done: the Auto-close issue workflow closes
+                       an issue when it is set to Done, so one here is about to be closed, or was
+                       reopened.
     """
     open_rows = [r for r in rows if r.get("state", "OPEN") == "OPEN"]
     closed_rows = [r for r in rows if r.get("state", "OPEN") != "OPEN"]
@@ -808,7 +1016,7 @@ AUDIT_NAMES = {"missing": "open issues not in the project", "no_kind": "project 
                "ready_blocked": "Ready, but blocked or awaiting a decision",
                "review_no_pr": "In review, with no open PR that closes it",
                "closed_not_done": "closed, but Status isn't Done",
-               "open_done": "open, but Status is Done"}
+               "open_done": "open, but Status is Done, which closes the issue (Auto-close issue)"}
 
 
 def main(argv=None):
@@ -842,6 +1050,11 @@ def main(argv=None):
     rl = sub.add_parser("release", help="give a claim back: Agent cleared, Status Ready (or Todo)")
     rl.add_argument("number", type=int)
     rl.add_argument("--reason", metavar="TEXT", help="said in the release comment")
+    mg = sub.add_parser("migrate-status", help="move claims from the status:* labels onto Status, and mark "
+                                               "the top qualifying items Ready (a dry run without --apply)")
+    mg.add_argument("--apply", action="store_true", help="make the changes (one write a second)")
+    mg.add_argument("--ready", type=int, default=READY_LIMIT, metavar="N",
+                    help=f"leave at most N items Ready (default {READY_LIMIT})")
     m = sub.add_parser("move")
     m.add_argument("number", type=int)
     where = m.add_mutually_exclusive_group(required=True)
@@ -907,6 +1120,18 @@ def main(argv=None):
     elif args.command == "release":
         release(proj, args.number, args.reason)
         show([r for r in scheduled(proj) if r["number"] == args.number])
+    elif args.command == "migrate-status":
+        if labels_mark_claims(proj):
+            sys.exit(f"schedule.py migrate-status: the {STATUS!r} field needs its Ready and In review options first")
+        rows = items(proj)
+        plan = plan_migration(rows, labelled_issues(),
+                              issue_details([r["number"] for r in rows if r["state"] == "OPEN"]), args.ready)
+        migrate_status(proj, rows, plan, args.apply)
+        for key, name in (("ready", "made Ready"), ("no_agent", "in progress, no session ref in a claim comment"),
+                          ("comment_claims", "claimed by a comment only, left out of Ready"),
+                          ("outside", "labelled, but not in the project")):
+            print(f"{len(plan[key]):4}  {name}" + (": " + " ".join(f"#{n}" for n in plan[key]) if plan[key] else ""))
+        print(f"{len(plan['changes']):4}  changes" + ("" if args.apply else " (a dry run: --apply makes them)"))
     elif args.command == "move":
         report(proj, move(proj, args.number, None if args.first else args.after, args.per_iteration), False)
         show([r for r in scheduled(proj) if r["number"] == args.number])

@@ -432,6 +432,32 @@ class ScheduleTest(unittest.TestCase):
         self.assertIn("isn't Ready", warned)
         self.assertIn("blocked by #7", warned)
 
+    def test_with_the_queue_options_claim_and_review_remove_the_old_labels(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready", "labels": ["status:ready-for-review"]}),
+                               (8, 20, "OPEN", {"status": "Ready", "labels": ["status:in-progress"]})],
+                              statuses=FakeProject.QUEUE)
+        self.claim(proj, 7, force=True)
+        self.assertEqual(fake.item(7)["labels"], [])
+        schedule.review(proj, 8)
+        self.assertEqual((fake.item(8)["status"], fake.item(8)["labels"]), ("In review", []))
+
+    def test_done_is_never_set_on_an_open_issue(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"})], statuses=FakeProject.QUEUE)
+        with self.assertRaises(SystemExit):
+            schedule.set_status(proj, "I7", "done")
+        self.assertEqual(fake.item(7)["status"], "Ready")
+        schedule.set_status(proj, "I7", "done", closed=True)  # for a closed issue only
+        self.assertEqual(fake.item(7)["status"], "Done")
+
+    def test_status_names_match_whatever_their_case(self):
+        fake, proj = self.use([(1, 10, "OPEN")], statuses=("Backlog", "Ready", "In Progress", "In Review", "Done"))
+        self.assertEqual(set(proj["statuses"]), {"backlog", "ready", "progress", "review", "done"})
+        self.assertFalse(schedule.labels_mark_claims(proj))
+        self.claim(proj, 1)
+        self.assertEqual(fake.item(1)["status"], "In Progress")
+        schedule.review(proj, 1)
+        self.assertEqual(fake.item(1)["status"], "In Review")
+
     def test_claim_refuses_a_held_item_and_a_missing_session_or_field(self):
         fake, proj = self.use([(7, 10, "OPEN", {"status": "In Progress", "agent": "bbbbbb"}),
                                (8, 20, "OPEN", {"labels": ["status:in-progress"]}), (9, 30, "CLOSED")])
@@ -615,3 +641,120 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(found["closed_not_done"], [8, 10])
         # A closed issue is in none of the open issues' checks.
         self.assertNotIn(8, found["no_kind"] + [a for a, _ in found["conflicts"]])
+
+
+class MigrateTest(unittest.TestCase):
+    """`migrate-status`: claims move from the `status:*` labels onto Status, and the top qualifying
+    items become Ready."""
+
+    PLANNED = {"body": "## Layers\n1. the first\n2. the second", "subs": 0, "parent": None, "comments": []}
+
+    def setUp(self):
+        self.saved = schedule.graphql
+
+    def tearDown(self):
+        schedule.graphql = self.saved
+
+    def use(self, rows):
+        schedule.graphql = fake = FakeProject(rows, statuses=("Backlog", "Ready", "In Progress", "In Review", "Done"))
+        proj = schedule.project()
+        return fake, proj, schedule.items(proj)
+
+    def ok(self, **more):
+        """An item that qualifies for Ready."""
+        d = {"status": "Backlog", "type": "Task", "kind": "Feature", "milestone": "M9"}
+        d.update(more)
+        return d
+
+    def test_claim_ref_reads_the_latest_claim_unless_released(self):
+        own = "**Claimed** by agent `a469d9`: https://claude.ai/code/session_01CPMi\n- Branch: `b`"
+        by_hand = "**Claimed by an agent** of session 0b12cd (the coordinator): https://claude.ai/code/session_01X."
+        self.assertEqual(schedule.claim_ref([own]), "a469d9")
+        self.assertEqual(schedule.claim_ref([own, "a note", by_hand]), "0b12cd")
+        self.assertIsNone(schedule.claim_ref([own, "**Released**: the claim is given back."]))
+        self.assertIsNone(schedule.claim_ref(["**Claimed** by https://claude.ai/code/session_01CPMi"]))
+        self.assertIsNone(schedule.claim_ref(["I claimed this, agent `a469d9`"]))  # not a claim comment
+        self.assertIsNone(schedule.claim_ref([]))
+
+    def test_has_plan_and_is_layer(self):
+        row = {"kind": "Meta"}
+        self.assertTrue(schedule.has_plan(row, self.PLANNED))
+        self.assertTrue(schedule.has_plan(row, {"body": "- [ ] a\n- [x] b"}))
+        self.assertTrue(schedule.has_plan(row, {"body": "", "comments": ["**Layer 1 (#5):** the checks"]}))
+        self.assertTrue(schedule.has_plan(row, {"body": "", "subs": 2}))
+        self.assertFalse(schedule.has_plan(row, {"body": "Task 10 of docs/design/parametric.md"}))
+        self.assertTrue(schedule.has_plan({"kind": "Feature"}, {"body": "Task 10 of docs/design/parametric.md"}))
+        self.assertFalse(schedule.has_plan({"kind": "Feature"}, {"body": "Do the thing."}))
+        epic = {"number": 1, "state": "OPEN", "type": "Epic", "labels": []}
+        self.assertFalse(schedule.is_layer({"parent": epic}))
+        self.assertFalse(schedule.is_layer({"parent": dict(epic, type=None, labels=["epic"])}))
+        self.assertTrue(schedule.is_layer({"parent": dict(epic, type="Task")}))
+        self.assertFalse(schedule.is_layer({"parent": dict(epic, type="Task", state="CLOSED")}))
+        self.assertFalse(schedule.is_layer({"parent": None}))
+
+    def test_labels_become_status_and_closed_become_done(self):
+        fake, proj, rows = self.use([
+            (1, 10, "OPEN", {"status": "Backlog", "labels": ["status:in-progress"]}),
+            (2, 20, "OPEN", {"status": "In Progress", "agent": "aaaaaa", "labels": ["status:in-progress"]}),
+            (3, 30, "OPEN", {"status": "Backlog", "labels": ["status:ready-for-review", "status:in-progress"]}),
+            (4, 40, "OPEN", {"status": "Backlog", "labels": ["status:in-progress"]}),
+            (5, 50, "CLOSED", {"status": "In Progress", "labels": ["status:in-progress"]}),
+            (6, 60, "CLOSED", {"status": "Done"}),
+            (7, 70, "OPEN", {"status": None})])
+        details = {1: {"comments": ["**Claimed** by agent `0b12cd`: https://s"]}, 4: {"comments": []}}
+        labelled = [{"number": 9, "issue": "C9", "state": "CLOSED", "labels": ["status:ready-for-review"]},
+                    {"number": 11, "issue": "C11", "state": "OPEN", "labels": ["status:in-progress"]},
+                    {"number": 1, "issue": "C1", "state": "OPEN", "labels": ["status:in-progress"]}]
+        plan = schedule.plan_migration(rows, labelled, details)
+        got = {c["number"]: (c["status"], c["agent"], c["remove"]) for c in plan["changes"]}
+        self.assertEqual(got, {
+            1: ("progress", "0b12cd", ["status:in-progress"]),
+            2: (None, None, ["status:in-progress"]),  # its Status and Agent stand
+            3: ("review", None, ["status:in-progress", "status:ready-for-review"]),
+            4: ("progress", None, ["status:in-progress"]),
+            5: ("done", None, ["status:in-progress"]),
+            7: ("backlog", None, []),
+            9: (None, None, ["status:ready-for-review"])})  # outside the project: only its labels
+        self.assertEqual((plan["no_agent"], plan["outside"], plan["ready"]), ([4], [11], []))
+        plan["changes"] = [c for c in plan["changes"] if c["item"]]  # the fake holds project issues only
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            schedule.migrate_status(proj, rows, plan)
+        self.assertEqual(fake.writes, 0)  # a dry run
+        self.assertIn("#1: Status Backlog -> In Progress; Agent 0b12cd; remove status:in-progress", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.migrate_status(proj, rows, plan, apply=True)
+        self.assertEqual([(i["number"], i["status"], i["agent"], i["labels"]) for i in fake.items], [
+            (1, "In Progress", "0b12cd", []), (2, "In Progress", "aaaaaa", []), (3, "In Review", None, []),
+            (4, "In Progress", None, []), (5, "Done", None, []), (6, "Done", None, []), (7, "Backlog", None, [])])
+        # Again, it changes nothing.
+        again = schedule.plan_migration(schedule.items(proj), [], details)
+        self.assertEqual(again["changes"], [])
+
+    def test_ready_takes_the_top_items_that_clearly_qualify(self):
+        epic = {"number": 1, "state": "OPEN", "type": "Epic", "labels": []}
+        task = dict(epic, number=2, type="Task")
+        rows = [(1, 10, "OPEN", self.ok(type="Epic")),
+                (2, 20, "OPEN", self.ok()),                                   # Ready
+                (3, 30, "OPEN", self.ok()),                                   # an epic's task: Ready
+                (4, 40, "OPEN", self.ok()),                                   # a layer of #2
+                (5, 50, "OPEN", self.ok(blockers=[2])),
+                (6, 60, "OPEN", self.ok(labels=["decision"])),
+                (7, 70, "OPEN", self.ok(type="RFC")),
+                (8, 80, "OPEN", self.ok(milestone=None)),
+                (9, 90, "OPEN", self.ok(kind=None)),
+                (10, 100, "OPEN", self.ok()),                                 # no plan
+                (11, 110, "OPEN", self.ok()),                                 # claimed by a comment
+                (12, 120, "OPEN", self.ok(status="In Progress")),
+                (13, 130, "OPEN", self.ok(type="Bug")),                       # Ready
+                (14, 140, "OPEN", self.ok(type="Enhancement")),               # past the limit
+                (15, 150, "OPEN", self.ok(status="Ready"))]                   # already Ready: counts
+        fake, proj, rows = self.use(rows)
+        details = {n: self.PLANNED for n in range(1, 16)}
+        details[3] = dict(self.PLANNED, parent=epic)
+        details[4] = dict(self.PLANNED, parent=task)
+        details[10] = {"body": "Do the thing.", "comments": []}
+        details[11] = dict(self.PLANNED, comments=["**Claimed** by agent `0b12cd`: https://s"])
+        plan = schedule.plan_migration(rows, [], details, limit=4)
+        self.assertEqual(plan["ready"], [2, 3, 13])
+        self.assertEqual(plan["comment_claims"], [11])
+        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {2: "ready", 3: "ready", 13: "ready"})

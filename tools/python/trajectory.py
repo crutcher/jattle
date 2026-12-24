@@ -382,22 +382,31 @@ def fetch_domain_map():
     return next((domain_map(i["body"]) for i in found if i["title"].strip() == DOMAIN_MAP_TITLE), [])
 
 
+def queue_of(open_items):
+    """The ranked queue and the upstream reports, from the project's open items in rank order. A log
+    is in neither, and nor is a layer: a sub-issue of an open issue that isn't an epic, shown under
+    its parent. A sub-issue of an epic is a task, and is in the queue."""
+    by_number = {i["number"]: i for i in open_items}
+    upstream = {name: [] for name in UPSTREAM.values()}
+    queue = []
+    for item in open_items:
+        which = upstream_of(item, item["labels"])
+        parent = by_number.get(item["parent"])
+        if which:
+            upstream[which].append({"number": item["number"], "title": item["title"], "url": item["url"]})
+        elif is_log(item) or (parent and not is_epic(parent)):
+            continue  # a log, or a layer shown under its parent
+        else:
+            queue.append(item)
+    return queue, upstream
+
+
 def build(today=None):
     today = today or datetime.date.today()
     proj = schedule.project()
     every = project_items(proj)
     open_items = [i for i in every if i["open"]]
-    upstream = {name: [] for name in UPSTREAM.values()}
-    queue = []
-    open_numbers = {i["number"] for i in open_items}
-    for item in open_items:
-        which = upstream_of(item, item["labels"])
-        if which:
-            upstream[which].append({"number": item["number"], "title": item["title"], "url": item["url"]})
-        elif is_log(item) or (item["parent"] in open_numbers):
-            continue  # a log, or a layer shown under its parent
-        else:
-            queue.append(item)
+    queue, upstream = queue_of(open_items)
     since = (today - datetime.timedelta(days=RATE_DAYS)).isoformat()
     closed = gh_json("issue", "list", "-R", f"{OWNER}/{REPO}", "--state", "closed", "--limit", "3000",
                      "--search", f"closed:>={since}", "--json", "number,createdAt,closedAt,stateReason,labels,issueType")

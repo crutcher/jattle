@@ -133,6 +133,21 @@ class Bands(unittest.TestCase):
         self.assertEqual(band[99], "now")
 
 
+class QueueOf(unittest.TestCase):
+    def item(self, number, parent=None, type="Task", labels=()):
+        return {"number": number, "title": f"t{number}", "url": f"u{number}", "type": type, "labels": list(labels),
+                "parent": parent}
+
+    def test_an_epics_tasks_are_queued_and_a_tasks_layers_are_not(self):
+        items = [self.item(1, type="Epic"), self.item(2, parent=1), self.item(3, parent=2),
+                 self.item(4, labels=("epic",), type=None), self.item(5, parent=4),
+                 self.item(6, parent=99),  # a parent that is closed, or outside the project
+                 self.item(7, type="Log"), self.item(8, type="Upstream report", labels=("upstream-rattle",))]
+        queue, upstream = trajectory.queue_of(items)
+        self.assertEqual([i["number"] for i in queue], [1, 2, 4, 5, 6])
+        self.assertEqual([i["number"] for i in upstream["rattle"]], [8])
+
+
 class DomainMap(unittest.TestCase):
     def test_reads_the_fenced_block(self):
         body = 'Intro.\n\n```domains\n[{"id": "types", "name": "Types", "group": "julia", "expected": 40,' \

@@ -91,8 +91,8 @@ old, or there is none, run a pass (below) before picking feature work.
   waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's
   Schedule view draws its arrow in red. Its blocker still goes first.
 - Claim it ([PLANNING.md](PLANNING.md#the-work-queue)) with `tools/python/schedule.py claim N --agent
-  REF --branch B --layers TEXT`: Status, the Agent field and a claim comment (and the
-  `status:in-progress` label until the project's Status has its Ready and In review options). When
+  REF --branch B --layers TEXT`: Status, the Agent field and a claim comment. (The `status:*`
+  labels marked claims until 2026-12-24; they are no longer used.) When
   its PR is up, `schedule.py review N`; to give it back, `schedule.py release N`.
 - When its layers are planned, file each as a sub-issue of it ([PLANNING.md](PLANNING.md#layers-as-sub-issues)).
 - Keep the budget at **10:50:40, introspection:meta:feature** (the maintainer, 2026-12-22; it was
@@ -115,7 +115,7 @@ old, or there is none, run a pass (below) before picking feature work.
   - **The budget binds agents.** The maintainer chooses their own work, and it counts in the audits
     without being steered by them.
 
-**Evidence:** the claim (Status and Agent, or the `status:in-progress` label) and its comment; the issue's timeline; the schedule project's order.
+**Evidence:** the claim (Status and Agent) and its comment; the issue's timeline; the schedule project's order.
 
 ### Survey: before a new component, or a design in a new area
 
