@@ -52,7 +52,7 @@ statement does.
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
 | `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws (#864). |
 | `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
-| `Triple` | Total-correctness triples for `St`: `Triple P m Q`, from a start state in `P`, `m` ends done with a result and an end state in `Q` (a stop is ruled out). Hoare logic's rules: `triple-ret`, `triple-bind`, `triple-conseq`, `triple-each` (an invariant over a list), `triple-throw` (only from an impossible precondition), `triple-frame` (a `Keeps` relation to a fixed state rides along), `triple-carry` (a property that a `Keeps` relation preserves rides along), `triple-at`, `bind_step-done`; with an escape, `TripleE` (`triplee-bind`, `triplee-conseq`, `triplee-carry`, …). For proving that a search never gives up (#1230). |
+| `Triple` | Total-correctness triples for `St`: `Triple P m Q`, from a start state in `P`, `m` ends done with a result and an end state in `Q` (a stop is ruled out). Hoare logic's rules: `triple-ret`, `triple-bind`, `triple-conseq`, `triple-each` (an invariant over a list), `triple-throw` (only from an impossible precondition), `triple-frame` (a `Keeps` relation to a fixed state rides along), `triple-carry` (a property that a `Keeps` relation preserves rides along), `triple-at`, `bind_step-done`; with an escape, `TripleE` (`triplee-bind`, `triplee-conseq`, `triplee-carry`, …). Partial, with an end invariant: `PTriple P I m Q` (`ptriple-ret`, `ptriple-throw`, `ptriple-bind`, `ptriple-conseq`, `ptriple-carry`, `ptriple-each` over `AllAt`). For proving that a search never gives up (#1230), and what a closing keeps of its store on every path (#1302). |
 | `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; lens's `magnify` (a read of the part a `Lens` sees) and `zoom-read` (a read run through `zoom` leaves the state as it was); the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
 | `PlainState` | The State monad without failure (`PSt S A = S → A × S`, Haskell's `State s`): `pst-core` (its laws by computation), `get`, `gets`, `modify`; the shape of a builder threaded through a pass (#864). |
 | `Interning` | A store of distinct nodes as a `PSt` over it: `find_by eq`, `intern_by eq` (the first equal node's handle, or a new one at the end), `found_or_added`; `Prefix old new` (`prefix-refl`, `prefix-trans`), which every interning step keeps (`keeps-intern_by`), so old handles name the same nodes afterwards; `find_by-at` (what it finds is there, and equal); `find_by-step`, `-end` (a loop's walk), `-none`, `at-snoc`; `Distinct eq`, `distinct-snoc` and `keeps-distinct` (interning keeps a store distinct, for an `eq` that is reflexive and means equality). The shape of a hash-consed store of terms. |
@@ -171,6 +171,13 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   exceptional (a store past its handle space). Rules: `triplee-of` (from a `Triple`), `triplee-ret`,
   `triplee-escape`, `triplee-conseq`, and `triplee-bind`, which needs the rest to keep `X`
   (`EscapeKept`), with `triplee-bind-step`. `triplee-carry` is `triple-carry` with an escape.
+- **Partial, with an end invariant:** `PTriple P I m Q`, from `P`, `m` ends in `I` whether it is done
+  or stopped, and in `Q a` too when it is done with `a`. For what an action keeps of its state on every
+  path together with facts of its result (types' closings keep their store well-formed and declared
+  and give handles of it, #1302). Rules: `ptriple-ret`, `ptriple-throw`, `ptriple-bind` (the rest
+  starts from `I` and `Q a`, with `ptriple-bind-step`), `ptriple-conseq`, `ptriple-carry` (a property a
+  `Keeps` relation preserves rides along to a done end), and `ptriple-each` (each result in `U`, with
+  `AllAt U`, given that `U` holds on along the `Keeps` relation).
 
 ### `Zoo`
 
