@@ -394,3 +394,10 @@ belongs to.
   and prove it equal to the library's once (`modify-is-ix`), then state its laws through that. The same
   contract broke again when syntax's `proofs/Lib.antt` dropped its own `leaf_span-append` (in its default
   ruleset) for `Leaves`' copy of the same statement: leave a ruleset's lemmas where they are.
+
+## A public function named like a module row takes that row's allowance
+
+A crate's `specs/Allows.antt` keys its rows by path, so a root function named `tests` falls under the
+`("tests", unrestricted)` row that is meant for the test module. Its callers then can't prove they do
+nothing else (`goal tests-effects: DoesNoOther (tests-allows …)`). `limits`' test-runner profile is
+`testing()` for this reason (#1251). Don't name a public function after a module that has a row.
