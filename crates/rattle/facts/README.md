@@ -38,7 +38,7 @@ statement does.
 
 | Module | What it holds |
 |---|---|
-| `Lists` | Facts about lists. |
+| `Lists` | Facts about lists; `same_by eq` (two lists the same element by element, by a comparison of the caller's) with `same_by-lengths`, `-step`, `-end` (a loop over both), `-eq` and `-refl` (from `eq`'s). |
 | `Arith` | Powers, the greatest common divisor, and division with remainders. |
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
@@ -54,7 +54,7 @@ statement does.
 | `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
 | `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; lens's `magnify` (a read of the part a `Lens` sees) and `zoom-read` (a read run through `zoom` leaves the state as it was); the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
 | `PlainState` | The State monad without failure (`PSt S A = S → A × S`, Haskell's `State s`): `pst-core` (its laws by computation), `get`, `gets`, `modify`; the shape of a builder threaded through a pass (#864). |
-| `Interning` | A store of distinct nodes as a `PSt` over it: `find_by eq`, `intern_by eq` (the first equal node's handle, or a new one at the end), `found_or_added`; `Prefix old new` (`prefix-refl`, `prefix-trans`), which every interning step keeps (`keeps-intern_by`), so old handles name the same nodes afterwards; `find_by-at` (what it finds is there, and equal). The shape of a hash-consed store of terms. |
+| `Interning` | A store of distinct nodes as a `PSt` over it: `find_by eq`, `intern_by eq` (the first equal node's handle, or a new one at the end), `found_or_added`; `Prefix old new` (`prefix-refl`, `prefix-trans`), which every interning step keeps (`keeps-intern_by`), so old handles name the same nodes afterwards; `find_by-at` (what it finds is there, and equal); `find_by-step`, `-end` (a loop's walk), `-none`, `at-snoc`; `Distinct eq`, `distinct-snoc` and `keeps-distinct` (interning keeps a store distinct, for an `eq` that is reflexive and means equality). The shape of a hash-consed store of terms. |
 | `Writer` | The Writer monad as a log kept in a state (mtl's `MonadWriter`), through a `Lens`: `tell_at` (any `Semigroup`; `tell_at-get`, `tell_at-tell_at`, `tell_at-list`), and for list logs `listen_at`, `censor_at` over any action `S → X × S`, with `told`, `listen_at-tell`, `censor_at-tell`; the shape of output that only grows (eval's trace) (#864). |
 
 ### `Lists`
