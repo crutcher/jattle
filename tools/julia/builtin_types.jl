@@ -65,6 +65,18 @@ tnames = [string(t.name) for t in TYPENAMES]
 tstarts = cumsum([0; length.(codeunits.(tnames))])[1:end-1]
 tbytes = isempty(tnames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in tnames])
 
+# M9 (#1377): each type name's module, for the order of a union's members (`datatype_name_cmp` compares
+# modules first: `Union{Int64, UnitRange{Int64}}`'s members are `UnitRange{Int64}`, `Base`'s, then `Int64`,
+# `Core`'s). A declaration that is no instance is `Core`'s, as every builtin one is.
+tmodule(T) = string(nameof(Base.unwrap_unionall(T).name.module))
+for T in TYPES
+    wrapper(T) == NO_WRAPPER && tmodule(T) != "Core" && error("$T isn't Core's: give declarations a module")
+end
+mnames = sort(unique([tmodule(t.wrapper) for t in TYPENAMES]))
+mstarts = cumsum([0; length.(codeunits.(mnames))])[1:end-1]
+mbytes = isempty(mnames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in mnames])
+tmodules = [findfirst(==(tmodule(t.wrapper)), mnames) - 1 for t in TYPENAMES]
+
 # M9 (#1227): each type name's own parameters, as its wrapper binds them (`T.name.wrapper`), for printing
 # a `UnionAll` (`show_typeparams` drops a trailing variable with the wrapper's own bounds). A bound is
 # coded 0 for `Union{}`, 1 for `Any`, and 2 + `d` for declaration `d`.
@@ -170,6 +182,8 @@ table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [p
 table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
 println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
+println(io, "/// Type name `w`'s module (#1377): `TYPENAME_MODULES[w]` indexes the module names, each `MODULE_LENS[m]` bytes\n/// of `MODULE_NAMES` from `MODULE_STARTS[m]`. Every declaration that is no instance is `Core`'s.")
+table("TYPENAME_MODULES", tmodules); table("MODULE_NAMES", mbytes); table("MODULE_STARTS", mstarts); table("MODULE_LENS", length.(codeunits.(mnames)))
 println(io, "/// Type name `w`'s own parameters (#1227), as its wrapper binds them: `TYPENAME_PARAM_COUNTS[w]` of them\n/// from `TYPENAME_PARAM_STARTS[w]` in `TYPENAME_PARAM_LBS` and `TYPENAME_PARAM_UBS`, each bound coded 0 for\n/// `Union{}`, 1 for `Any`, and 2 + `d` for declaration `d`.")
 table("TYPENAME_PARAM_STARTS", tpstarts); table("TYPENAME_PARAM_COUNTS", tpcounts)
 table("TYPENAME_PARAM_LBS", tplbs); table("TYPENAME_PARAM_UBS", tpubs)
