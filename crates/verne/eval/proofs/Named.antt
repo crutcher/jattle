@@ -1,0 +1,259 @@
+-- The name a `MethodError` is raised under (#708). A builtin raises one without its arguments, under some
+-- name, and `fill` gives it the arguments and its operation's own name (`canon`), dropping the one it was
+-- raised under. That loses nothing: it is always the name the builtin was called by, which `op_of` takes to
+-- that operation. `call-named` and `binary-named`, the two outcomes `fill` is given, say so.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl
+from text.TextBytes use bytes
+from RattleIeee.Float use Float
+from Rattle.base.specs use
+    Value, Values, tuple, range, int, float, bool, nothing, vnil, vcons, Outcome, ok, thrown, method_error
+use Rattle.base.specs.Int64 as i
+use Rattle.base.specs.Float64 as f
+use Rattle.eval.specs.Builtins as bt
+
+-- An outcome with the name of a `MethodError` that has no arguments replaced by `n`.
+abbrev pub renamed : List ℕ → Outcome → Outcome
+renamed n (thrown (method_error m [])) = thrown (method_error n [])
+renamed n r = r
+
+-- An outcome whose `MethodError`, if it is one without arguments, is raised under the name `n`.
+abbrev pub Named : List ℕ → Outcome → Type 0
+Named n r = renamed n r ≡ r
+
+-- ---- Either way of a test
+
+pub cond-named : (n : List ℕ) (c : Bool) (x y : Outcome) → Named n x → Named n y → Named n (cond c x y)
+cond-named n true x y p q = p
+cond-named n false x y p q = q
+
+-- ---- Two operands
+
+pub ints-named : (o : ℕ) (n : List ℕ) (x y : ℕ) → Named n (bt.ints o n x y)
+ints-named o n x y = grind_qf
+
+pub floats-named : (o : ℕ) (n : List ℕ) (a b : Value) → Named n (bt.floats o n a b)
+floats-named o n a b = grind_qf
+
+pub on_ints-named : (o : ℕ) (n : List ℕ) (a b : Value) → Named n (bt.on_ints o n a b)
+on_ints-named o n a b = grind (ints-named)
+
+pub bools-named : (o : ℕ) (n : List ℕ) (x y : Bool) → Named n (bt.bools o x y)
+bools-named o n x y = grind_qf
+
+pub numbers-named : (o : ℕ) (n : List ℕ) (a b : Value) → Named n (bt.numbers o n a b)
+numbers-named o n (bool x) (bool y) = cond-named n (leb 3 o && leb o 11) _ _ (bools-named o n x y) (on_ints-named o n (bool x) (bool y))
+numbers-named o n (bool x) b = on_ints-named o n (bool x) b
+numbers-named o n a b = on_ints-named o n a b
+
+-- A comparison of tuples or ranges raises none: two numbers have `<`, and what has none names its
+-- arguments (`no_isless`).
+pub number_lt-named : (n : List ℕ) (a b : Value) → bt.is_number a && bt.is_number b ≡ true → Named n (bt.binary_lt a b)
+number_lt-named n (int x) (int y) e = refl
+number_lt-named n (int x) (float y) e = refl
+number_lt-named n (int x) (bool y) e = refl
+number_lt-named n (float x) (int y) e = refl
+number_lt-named n (float x) (float y) e = refl
+number_lt-named n (float x) (bool y) e = refl
+number_lt-named n (bool x) (int y) e = refl
+number_lt-named n (bool x) (float y) e = refl
+number_lt-named n (bool x) (bool y) e = refl
+number_lt-named n (int x) b e = absurd cc
+number_lt-named n (float x) b e = absurd cc
+number_lt-named n (bool x) b e = absurd cc
+number_lt-named n a b e = absurd cc
+
+pub plain_less-named : (n : List ℕ) (a b : Value) (c : Bool) → bt.is_number a && bt.is_number b ≡ c →
+  Named n (cond c (bt.binary_lt a b) (bt.no_isless a b))
+plain_less-named n a b true e = number_lt-named n a b e
+plain_less-named n a b false e = refl
+
+mutual
+  pub less-named : (n : List ℕ) (a b : Value) → Named n (bt.less a b)
+  less-named n (tuple xs) (tuple ys) = less_all-named n xs ys
+  less-named n (range a z) (range c d) = refl
+  less-named n a b = plain_less-named n a b (bt.is_number a && bt.is_number b) refl
+  pub less_all-named : (n : List ℕ) (xs ys : Values) → Named n (bt.less_all xs ys)
+  less_all-named n vnil vnil = refl
+  less_all-named n vnil (vcons y ys) = refl
+  less_all-named n (vcons x xs) vnil = refl
+  less_all-named n (vcons x xs) (vcons y ys) = cond-named n (bt.equal x y) _ _ (less_all-named n xs ys) (less-named n x y)
+
+pub or_equal-named : (n : List ℕ) (a b : Value) (r : Outcome) → Named n r → Named n (bt.or_equal a b r)
+or_equal-named n a b (ok (bool t)) h = refl
+or_equal-named n a b r h = h
+
+pub ordered-named : (o : ℕ) (n : List ℕ) (a b : Value) → Named n (bt.ordered o a b)
+ordered-named o n a b =
+  cond-named n (eqb o 17) _ _ (less-named n a b) (
+  cond-named n (eqb o 19) _ _ (less-named n b a) (
+  cond-named n (eqb o 18) _ _ (or_equal-named n a b (bt.less a b) (less-named n a b)) (or_equal-named n b a (bt.less b a) (less-named n b a))))
+
+-- An operation on two values, called by `n`.
+pub binary-named : (o : ℕ) (n : List ℕ) (a b : Value) → Named n (bt.binary o n a b)
+binary-named o n a b =
+  cond-named n (eqb o 15) _ _ refl (
+  cond-named n (eqb o 16) _ _ refl (
+  cond-named n (eqb o 21) _ _ refl (
+  cond-named n (eqb o 22) _ _ refl (
+  cond-named n (leb 17 o && leb o 20 && (bt.is_seq a || bt.is_seq b)) _ _ (ordered-named o n a b) (
+  cond-named n (bt.is_float a || bt.is_float b) _ _ (floats-named o n a b) (numbers-named o n a b))))))
+
+-- ---- One operand, and any number
+
+pub convert-named : (o : ℕ) (n : List ℕ) (a : Value) → Named n (bt.convert o n a)
+convert-named o n a = grind_qf
+
+pub unary-named : (o : ℕ) (n : List ℕ) (a : Value) → Named n (bt.unary o n a)
+unary-named o n a = grind (convert-named)
+
+pub arity_error-named : (o : ℕ) (n : List ℕ) → Named n (bt.arity_error o n)
+arity_error-named o n = cond-named n (eqb o 21) _ _ refl refl
+
+-- `fill`'s error names its arguments, since the call had one: so of the errors in `fold`, which fills each
+-- step's, none is left without them.
+abbrev pub Given : List ℕ × List Value → Type 0
+Given r = (v : Value) × (ws : List Value) × (r.1 ≡ v ∷ ws)
+
+pub given-cond : (c : Bool) (x y : List ℕ × List Value) → Given x → Given y → Given (cond c x y)
+given-cond true x y p q = p
+given-cond false x y p q = q
+
+pub given-count : (m : List ℕ) (a b : Value) (k : Option ℕ) → Given (elim k [ | some w ↦ (bytes "length", a ∷ []) | none ↦ (m, a ∷ b ∷ []) ])
+given-count m a b (some w) = (a, [], refl)
+given-count m a b none = (a, b ∷ [], refl)
+
+pub reported-given : (o : ℕ) (a : Value) (vs : List Value) → Given (bt.reported o (a ∷ vs))
+reported-given o a [] = given-cond (eqb o 37) _ _ (a, [], refl) (given-cond (eqb o 38) _ _ (a, [], refl) (a, [], refl))
+reported-given o a (b ∷ []) =
+  given-cond (eqb o 17 || eqb o 18) _ _ (a, b ∷ [], refl) (
+  given-cond (eqb o 19 || eqb o 20) _ _ (b, a ∷ [], refl) (
+  given-cond (eqb o 35) _ _ (a, [], refl) (
+  given-cond (eqb o 37 || eqb o 38) _ _ (given-count (bt.canon o) a b (bt.as_int b)) (a, b ∷ [], refl))))
+reported-given o a (b ∷ c ∷ []) = given-cond (eqb o 35) _ _ (a, c ∷ [], refl) (a, b ∷ c ∷ [], refl)
+reported-given o a (b ∷ c ∷ d ∷ vs) = (a, b ∷ c ∷ d ∷ vs, refl)
+
+pub given-named : (n m : List ℕ) (xs : List Value) (v : Value) (ws : List Value) → xs ≡ v ∷ ws → Named n (thrown (method_error m xs))
+given-named n m xs v ws e = rw e refl
+
+pub fill-named : (o : ℕ) (n : List ℕ) (a : Value) (vs : List Value) (r : Outcome) → Named n (bt.fill o (a ∷ vs) r)
+fill-named o n a vs (thrown (method_error m [])) =
+  let w = reported-given o a vs in given-named n (bt.reported o (a ∷ vs)).0 (bt.reported o (a ∷ vs)).1 w.0 w.1 w.2
+fill-named o n a vs (thrown (method_error m (x ∷ xs))) = refl
+fill-named o n a vs r = refl
+
+pub next-named : (o : ℕ) (n : List ℕ) (vs : List Value) (r : Outcome) → ((w : Value) → Named n (bt.fold o n w vs)) → Named n r →
+  Named n (elim r [ | ok w ↦ bt.fold o n w vs | thrown e ↦ thrown e ])
+next-named o n vs (ok w) rest h = rest w
+next-named o n vs (thrown e) rest h = h
+
+pub fold-named : (o : ℕ) (n : List ℕ) (a : Value) (vs : List Value) → Named n (bt.fold o n a vs)
+fold-named o n a [] = refl
+fold-named o n a (v ∷ vs) =
+  next-named o n vs (bt.fill o (a ∷ v ∷ []) (bt.binary o n a v)) (λ w. fold-named o n w vs) (fill-named o n a (v ∷ []) (bt.binary o n a v))
+
+pub apply-named : (o : ℕ) (n : List ℕ) (vs : List Value) → Named n (bt.apply o n vs)
+apply-named o n [] = arity_error-named o n
+apply-named o n (a ∷ []) = unary-named o n a
+apply-named o n (a ∷ b ∷ vs) = cond-named n (bt.is_nary o || bt.is_nil vs) _ _ (fold-named o n a (b ∷ vs)) (arity_error-named o n)
+
+-- ---- Tuples, ranges and their iteration
+
+pub length_of-named : (n : List ℕ) (vs : List Value) → Named n (bt.length_of n vs)
+length_of-named n vs = grind_qf
+
+pub element-named : (n : List ℕ) (xs : List Value) (k : ℕ) → Named n (bt.element xs k)
+element-named n xs k = grind_qf
+
+pub to_int-named : (n : List ℕ) (x : Float) → Named n (f.to_int x)
+to_int-named n x = grind_qf
+
+pub float_index-named : (n : List ℕ) (xs : List Value) (x : Float) → Named n (bt.float_index xs x)
+float_index-named n xs x = grind (element-named, to_int-named)
+
+pub index_plain-named : (n : List ℕ) (v i : Value) → Named n (bt.index_plain n v i)
+index_plain-named n v i = grind (element-named, float_index-named)
+
+pub range_at-named : (n : List ℕ) (a z k : ℕ) → Named n (bt.range_at a z k)
+range_at-named n a z k = cond-named n (i.less k 1 || i.less (bt.range_length a z) k) _ _ refl refl
+
+pub range_index-named : (n : List ℕ) (a z : ℕ) (i : Value) → Named n (bt.range_index a z i)
+range_index-named n a z i = grind (range_at-named)
+
+pub rebound-named : (n : List ℕ) (c : Value) (ks : List Value) (r : Outcome) → Named n r → Named n (bt.rebound c ks r)
+rebound-named n c ks (ok v) h = refl
+rebound-named n c ks (thrown e) h = refl
+
+pub index_many-named : (n : List ℕ) (v : Value) (is : List Value) → Named n (bt.index_many n v is)
+index_many-named n v is = grind (rebound-named, range_at-named)
+
+pub index_one-named : (n : List ℕ) (v i : Value) → Named n (bt.index_one n v i)
+index_one-named n v i = grind (range_index-named, index_plain-named)
+
+pub slice-named : (n : List ℕ) (v : Value) (c d : ℕ) → Named n (bt.slice n v c d)
+slice-named n v c d = grind_qf
+
+pub index_of-named : (n : List ℕ) (vs : List Value) → Named n (bt.index_of n vs)
+index_of-named n vs = grind (slice-named, index_one-named, index_many-named)
+
+pub colon-named : (n : List ℕ) (vs : List Value) → Named n (bt.colon n vs)
+colon-named n vs = grind_qf
+
+pub end_two-named : (l : Bool) (n : List ℕ) (v k : Value) → Named n (bt.end_two l n v k)
+end_two-named l n v k = grind_qf
+
+pub end_of-named : (l : Bool) (n : List ℕ) (vs : List Value) → Named n (bt.end_of l n vs)
+end_of-named l n vs = grind (end_two-named)
+
+pub index_end-named : (s : Bool) (n : List ℕ) (vs : List Value) → Named n (bt.index_end s n vs)
+index_end-named s n vs = grind_qf
+
+pub field_of-named : (n : List ℕ) (vs : List Value) → Named n (bt.field_of n vs)
+field_of-named n vs = grind (element-named)
+
+pub range_iter-named : (n : List ℕ) (a z : ℕ) (s : Option Value) → Named n (bt.range_iter a z s)
+range_iter-named n a z s = grind_qf
+
+pub tuple_iter-named : (n : List ℕ) (xs : List Value) (s : Option Value) → Named n (bt.tuple_iter xs s)
+tuple_iter-named n xs s = grind_qf
+
+pub iterate_v-named : (n : List ℕ) (v : Value) (s : Option Value) → Named n (bt.iterate_v n v s)
+iterate_v-named n v s = grind (range_iter-named, tuple_iter-named)
+
+pub iterate_call-named : (n : List ℕ) (vs : List Value) → Named n (bt.iterate_call n vs)
+iterate_call-named n vs = grind (iterate_v-named)
+
+pub or_bounds-named : (n : List ℕ) (v : Value) (k : ℕ) (r : Outcome) → Named n r → Named n (bt.or_bounds v k r)
+or_bounds-named n v k (ok nothing) h = refl
+or_bounds-named n v k r h = h
+
+pub iterate_at-named : (n : List ℕ) (v i : Value) (s : Option Value) → Named n (bt.iterate_at n v i s)
+iterate_at-named n v i s = grind (element-named, or_bounds-named, iterate_v-named)
+
+pub iterate_of-named : (n : List ℕ) (vs : List Value) → Named n (bt.iterate_of n vs)
+iterate_of-named n vs = grind (iterate_at-named)
+
+-- ---- Any call
+
+-- A call of the builtin `n`.
+pub call-named : (n : List ℕ) (vs : List Value) → Named n (bt.call n vs)
+unfolding bt.call
+call-named n vs =
+  cond-named n (eqb (bt.op_of n) 0) _ _ refl (
+  cond-named n (eqb (bt.op_of n) 25 || eqb (bt.op_of n) 26) _ _ refl (
+  cond-named n (eqb (bt.op_of n) 31) _ _ refl (
+  cond-named n (eqb (bt.op_of n) 32) _ _ (length_of-named n vs) (
+  cond-named n (eqb (bt.op_of n) 33) _ _ (index_of-named n vs) (
+  cond-named n (eqb (bt.op_of n) 34) _ _ (field_of-named n vs) (
+  cond-named n (eqb (bt.op_of n) 35) _ _ (iterate_of-named n vs) (
+  cond-named n (eqb (bt.op_of n) 36) _ _ (colon-named n vs) (
+  cond-named n (eqb (bt.op_of n) 37) _ _ (end_of-named false n vs) (
+  cond-named n (eqb (bt.op_of n) 38) _ _ (end_of-named true n vs) (
+  cond-named n (eqb (bt.op_of n) 39) _ _ (iterate_call-named n vs) (
+  cond-named n (eqb (bt.op_of n) 40) _ _ (index_end-named false n vs) (
+  cond-named n (eqb (bt.op_of n) 41) _ _ (index_end-named true n vs) (
+  apply-named (bt.op_of n) n vs)))))))))))))
