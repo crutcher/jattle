@@ -19,7 +19,7 @@
 >   `open:` ledger rows say what is missing, and `stack.lowering` now reads `open`.
 > - **The escape warning works, and had to ask GitHub.** The five `Supp` clauses do cite an issue, #656,
 >   which is closed. A check for a number alone would have passed them. On `main` it warns of all nine
->   clauses that leave a form out.
+>   clauses that leave a form out. On this branch all nine cite #975, so it warns of none.
 > - **`has_def` should stay true for declarations.** After `abstract type A end`, `A()` is a `MethodError`
 >   in Julia and in Verne. Without `has_def` it would be "not supported by verne yet". The bridge gives
 >   the same coverage without that change.
@@ -491,6 +491,8 @@ measured over RFC 02's machine or stated as blocked on it. Items 6 and 7 are don
    warning: crates/verne/lower/specs/Desugar.antt:427: `lower-refines` leaves out `struct_decl` (`has_def` is true): no issue is cited beside it
    9 clauses leave a form out of `lower-refines`; 0 cite an open issue
    ```
+   Since #975 was filed, a comment above each run of clauses cites it, and the check ends `9 cite an open
+   issue`.
    It doesn't see a shape left out by a helper of `Supp`: today one, a comparison chain that ends in a
    lone operator (`Links`, `Refine.antt:1939`).
 8. [ ] **`reval` runs method bodies, once (Proposal 5).** Cover `r_method`, `r_struct_decl` and `r_new`

@@ -89,6 +89,6 @@ Scope and "done when" for each are in the RFC's Follow-up work.
   `9c2c82f`, behind this branch.
 
 **Added by the coordinator (2026-12-23, late):** #975, the `proof-debt` checklist under #26, is filed, and
-the three rows cite it. `escapes.ts` still warns of the 9 clauses until each cites #975 in a comment
-beside or above it in `lower`'s `.antt` files. That edit makes `lower` prove again, so do it just before
-this branch's full presubmit.
+the three rows cite it. Since 2026-12-24 a comment above each run of the nine clauses cites it too
+(`Refine.antt` above `Supp`'s five, `Desugar.antt` above `has_def`'s four), so `escapes.ts` warns of none.
+The comments change `lower`'s files, so its proofs are checked again in the full presubmit, not before.
