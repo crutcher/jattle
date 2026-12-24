@@ -1,0 +1,138 @@
+//! ast's tests (#1189): `to_expr` on a statement of each rule the README lists, as Julia's
+//! `Meta.parse` gives it. Each statement is described by tags: a symbol's name, `int` or `-int`,
+//! `true`/`false`, `float`, `call`, `parameters`, `kw`, a `Named` head's text, `app` for an
+//! application, and `head` for another head.
+
+use super::{from_source, spine, Expr, Lit};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use syntax::parser::same_head;
+use syntax::tree::Head;
+
+/// The `Expr` of a program.
+fn top(src: &[u8]) -> Option<Expr> {
+    if src.len() >= 0x1000000000000000 {
+        return None;
+    }
+    from_source(src)
+}
+
+/// A program's first statement.
+fn first(src: &[u8]) -> Option<Expr> {
+    // `spine` gives the arguments last first.
+    let (h, mut args) = spine(top(src)?);
+    if !is(&h, Head::Toplevel) {
+        return None;
+    }
+    args.pop()
+}
+
+fn is(e: &Expr, h: Head) -> bool {
+    match e {
+        Expr::Head(x, _) => same_head(*x, h),
+        _ => false,
+    }
+}
+
+/// A node's tag.
+fn tag(e: &Expr) -> Vec<u8> {
+    match e {
+        Expr::Sym(s, _) => s.clone(),
+        Expr::Named(t, _) => t.clone(),
+        Expr::Lit(Lit::Int(neg, _), _) => if *neg { b"-int".to_vec() } else { b"int".to_vec() },
+        Expr::Lit(Lit::Float(_, _, _), _) => b"float".to_vec(),
+        Expr::Lit(Lit::Bool(b), _) => if *b { b"true".to_vec() } else { b"false".to_vec() },
+        Expr::Kw => b"kw".to_vec(),
+        Expr::App(_) => b"app".to_vec(),
+        Expr::Head(h, _) => {
+            if same_head(*h, Head::Call) {
+                b"call".to_vec()
+            } else if same_head(*h, Head::Parameters) {
+                b"parameters".to_vec()
+            } else {
+                b"head".to_vec()
+            }
+        }
+    }
+}
+
+/// The first statement's head's tag, then its arguments' tags; empty if there is none.
+fn shape(src: &[u8]) -> Vec<Vec<u8>> {
+    let Some(e) = first(src) else { return Vec::new() };
+    let (h, args) = spine(e);
+    let mut out = vec![tag(&h)];
+    // `spine` gives the arguments last first.
+    let n = args.len();
+    for k in 0..n {
+        if let Some(a) = args.get(n - 1 - k) {
+            out.push(tag(a));
+        }
+    }
+    out
+}
+
+fn tags(xs: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for x in xs.iter() {
+        out.push(x.to_vec());
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn calls_put_the_callee_first() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // An infix call puts its operator first.
+        expect_that_pure!(log, shape(b"1 + 2"), eq(tags(&[b"call", b"+", b"int", b"int"])));
+        expect_that_pure!(log, shape(b"f(x, y)"), eq(tags(&[b"call", b"f", b"x", b"y"])));
+        // Parentheses give what they hold.
+        expect_that_pure!(log, shape(b"(f(x))"), eq(tags(&[b"call", b"f", b"x"])));
+        // A trailing `parameters` moves to second place.
+        expect_that_pure!(log, shape(b"f(x; y = 1)"), eq(tags(&[b"call", b"f", b"app", b"x"])));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn literals_keep_their_values() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let one = |src: &[u8]| -> Vec<u8> total_if { ⊤ } {
+            match first(src) {
+                Some(e) => tag(&e),
+                None => Vec::new(),
+            }
+        };
+        // A number's leaf may start with its sign, which JuliaSyntax glues on.
+        expect_that_pure!(log, one(b"-1"), eq(b"-int".to_vec()));
+        expect_that_pure!(log, one(b"0x10"), eq(b"int".to_vec()));
+        expect_that_pure!(log, one(b"1.5"), eq(b"float".to_vec()));
+        expect_that_pure!(log, one(b"true"), eq(b"true".to_vec()));
+        expect_that_pure!(log, one(b"x"), eq(b"x".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn m5_heads() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // `x += y` is `(+= x y)`, a `Named` head.
+        expect_that_pure!(log, shape(b"x += 1"), eq(tags(&[b"+=", b"x", b"int"])));
+        // `a ? b : c` is `(if a b c)`.
+        expect_that_pure!(log, shape(b"a ? b : c"), eq(tags(&[b"head", b"a", b"b", b"c"])));
+        Ok(())
+    }).finish()
+}
