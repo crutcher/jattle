@@ -46,6 +46,60 @@ enum Work<'a> {
 /// How many steps `sexp` takes at most: far more than any test's tree needs.
 const SEXP_STEPS: usize = 1 << 20;
 
+/// What `ptype_text` has left to write: a type, or some text.
+#[derive(Clone, Copy)]
+enum TypeWork<'a> {
+    Type(&'a crate::PType),
+    Bytes(&'static [u8]),
+}
+
+/// A parameter's type, as Julia writes it. It walks a stack, as `sexp` does.
+pub(crate) fn ptype_text(t: &crate::PType, out: &mut Text) {
+    let mut todo: Vec<TypeWork> = Vec::new();
+    todo.push(TypeWork::Type(t));
+    for _ in 0..SEXP_STEPS {
+        let Some(w) = todo.pop() else { return };
+        match w {
+            TypeWork::Bytes(b) => out.push(b),
+            TypeWork::Type(crate::PType::Name(n)) => out.push(n),
+            TypeWork::Type(crate::PType::Curly) => out.push(b"curly"),
+            TypeWork::Type(crate::PType::VaAny) => out.push(b"..."),
+            TypeWork::Type(crate::PType::Va(n)) => {
+                out.push(n);
+                out.push(b"...");
+            }
+            TypeWork::Type(p) => curly_step(p, &mut todo),
+        }
+    }
+    out.push(b"...");
+}
+
+/// A curly's parts on `todo`, the next on top: its head, `{`, its arguments with `, ` between them, and `}`.
+fn curly_step<'a>(t: &'a crate::PType, todo: &mut Vec<TypeWork<'a>>) {
+    // The last argument first, and the head last.
+    let mut parts: Vec<&'a crate::PType> = Vec::new();
+    let mut at = t;
+    for _ in 0..SEXP_STEPS {
+        let crate::PType::Arg(p) = at else { break };
+        parts.push(&p.1);
+        at = &p.0;
+    }
+    todo.push(TypeWork::Bytes(b"}"));
+    let mut left = parts.len();
+    if left == 1 {
+        todo.push(TypeWork::Bytes(b"{"));
+    }
+    for p in parts.iter() {
+        todo.push(TypeWork::Type(*p));
+        left = left.saturating_sub(1);
+        if left == 1 {
+            todo.push(TypeWork::Bytes(b"{"));
+        } else if left > 1 {
+            todo.push(TypeWork::Bytes(b", "));
+        }
+    }
+}
+
 /// A core tree as an S-expression. It writes a step at a time from a stack of what is left, so that
 /// it needs no measure (a test function can't be given one); a tree past `SEXP_STEPS` is cut, `...`.
 fn sexp(c: &Core, out: &mut Text) {
@@ -212,29 +266,10 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
         Core::Param(x, t) => {
             out.push(x);
             match t {
-                Some(crate::PType::Name(n)) => {
-                    out.push(b"::");
-                    out.push(n);
-                }
                 Some(crate::PType::VaAny) => out.push(b"..."),
-                Some(crate::PType::Va(n)) => {
+                Some(p) => {
                     out.push(b"::");
-                    out.push(n);
-                    out.push(b"...");
-                }
-                Some(crate::PType::Curly(h, ns)) => {
-                    out.push(b"::");
-                    out.push(h);
-                    out.push_byte(b'{');
-                    let mut first = true;
-                    for n in ns.iter() {
-                        if !first {
-                            out.push(b", ");
-                        }
-                        out.push(n);
-                        first = false;
-                    }
-                    out.push_byte(b'}');
+                    ptype_text(p, out);
                 }
                 None => {}
             }
@@ -449,17 +484,31 @@ fn definitions_are_methods() -> u8
         expect_that_pure!(log, core_of(b"f(x) = x"), eq(text("(method f (tuple x) (block x))")));
         expect_that_pure!(log, core_of(b"+(x) = x"), eq(text("(method + (tuple x) (block x))")));
         expect_that_pure!(log, core_of(b"function g end"), eq(text("(function g)")));
-        // A curly of names (#739): `Type{T}`, `Union{…}` and `Tuple{…}`, `Tuple{}` too.
+        // A curly (#739): `Type{T}`, `Union{…}` and `Tuple{…}`, `Tuple{}` too.
         expect_that_pure!(log, core_of(b"f(x::Union{Int, Bool}, y::Tuple{}) = x"), eq(text("(method f (tuple x::Union{Int, Bool} y::Tuple{}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::Type{Int}, y::Tuple{Int, Bool}) = x"), eq(text("(method f (tuple x::Type{Int} y::Tuple{Int, Bool}) (block x))")));
         // Vararg parameters (#739): untyped, or a name's.
         expect_that_pure!(log, core_of(b"f(x, ys::Int...) = ys"), eq(text("(method f (tuple x ys::Int...) (block ys))")));
         expect_that_pure!(log, core_of(b"g(xs...) = xs"), eq(text("(method g (tuple xs...) (block xs))")));
         expect_that_pure!(log, core_of(b"g(xs::Union{Int, Bool}...) = xs"), eq(text("(method g (tuple bad) (block xs))")));
-        // What isn't supported yet: a computed type, a curly inside a curly, `Type` with other
-        // than one parameter, a return type, `where`.
-        expect_that_pure!(log, core_of(b"f(x::Union{Int, Tuple{}}) = x"), eq(text("(method f (tuple bad) (block x))")));
-        expect_that_pure!(log, core_of(b"f(x::Type{Int, Bool}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        // A curly inside a curly (#764), at any depth, and any head: `Core.apply_type` says what else it takes.
+        expect_that_pure!(log, core_of(b"f(x::Union{Int, Tuple{}}) = x"), eq(text("(method f (tuple x::Union{Int, Tuple{}}) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Union{Tuple{Union{Int, Tuple{Bool, Int}}, Int}, Type{Int}}, y) = x"),
+            eq(text("(method f (tuple x::Union{Tuple{Union{Int, Tuple{Bool, Int}}, Int}, Type{Int}} y) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Type{Union{Int, Tuple{Bool}}}) = x"), eq(text("(method f (tuple x::Type{Union{Int, Tuple{Bool}}}) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Type{Int, Bool}) = x"), eq(text("(method f (tuple x::Type{Int, Bool}) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Vector{Int}) = x"), eq(text("(method f (tuple x::Vector{Int}) (block x))")));
+        // But no `Type{…}` in a `Tuple{…}` (#1004), at any depth, nor what may be one by another name.
+        expect_that_pure!(log, core_of(b"f(x::Tuple{Type{Bool}, Int}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Tuple{Int, Bool, Type{Bool}}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Union{Int, Tuple{Union{Bool, Type{Int}}}}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Tuple{Tuple{Type{Bool}}}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::T{Type{Bool}}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Tuple{Q{Bool}}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        // What isn't supported yet: another computed type, a return type, `where`.
+        expect_that_pure!(log, core_of(b"f(x::g(Int)) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Union{Int, g(Int)}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Tuple{3}) = x"), eq(text("(method f (tuple bad) (block x))")));
         // Defaults (#739): a method for each arity, the shorter calling the method's own function, `#self#`
         // (#745), with the rest: each but the last a `let`'s variable, the last in the call, as 1.14 has them.
         expect_that_pure!(log, core_of(b"f(x = 1) = x"), eq(text("(seq (method f (tuple) (call #self# 1)) (method f (tuple x) (block x)))")));
@@ -467,7 +516,6 @@ fn definitions_are_methods() -> u8
             eq(text("(seq (method f (tuple a) (let hard b 1 (call #self# a b b))) (seq (method f (tuple a b::Int) (call #self# a b b)) (method f (tuple a b::Int c) (block a))))")));
         // A required parameter after a default: Julia's error, not supported yet.
         expect_that_pure!(log, core_of(b"f(x = 1, y) = x"), eq(text("bad")));
-        expect_that_pure!(log, core_of(b"f(x::Vector{Int}) = x"), eq(text("(method f (tuple bad) (block x))")));
         expect_that_pure!(log, core_of(b"f(x)::Int = x"), eq(text("(Eq (ColonColon (call f x) Int) (block x))")));
         expect_that_pure!(log, core_of(b"function f(x) where T x end"), eq(text("bad")));
             Ok(())

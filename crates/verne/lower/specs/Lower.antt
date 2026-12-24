@@ -30,7 +30,7 @@ from Rattle.base.specs use Value, bool, int, nothing, ok, thrown, symbol
 from native.Bool use eqb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit
-from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, targ, tva_any, tva
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly
 from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
@@ -591,13 +591,30 @@ for_node go c later it body b =
 
 -- ---- Definitions (#656)
 
--- A method's type, as `define_method` takes it: a name, Main's; `Type{T}`, the value of
--- `Core.apply_type(Main.Type, Main.T)`, as 1.14 computes it (#655); untyped, `Core.Any`.
+-- A type's value, as 1.14 computes it (#764): a name is Main's, read into a statement of its own; a
+-- curly's head and parameters are computed left to right, an inner curly where it stands, then
+-- `Core.apply_type(H, T…)` of their values (#655, #739). `type_parts` are the values of the parts so far.
+abbrev mutual
+  pub type_val : PType → Build → LOperand × Build
+  type_val (tname t) b = emit (l_atom (l_global main t)) b
+  type_val (targ f a) b =
+    let p = type_parts f b in
+    let v = type_val a p.1 in
+    emit (l_call (l_global core (bytes "apply_type") ∷ (p.0 ++ (v.0 ∷ [])))) v.1
+  type_val tcurly b = unsupported b
+  type_val tva_any b = (l_global core (bytes "Any"), b)
+  type_val (tva t) b = emit (l_atom (l_global main t)) b
+
+  pub type_parts : PType → Build → List LOperand × Build
+  type_parts (targ f a) b =
+    let p = type_parts f b in
+    let v = type_val a p.1 in
+    (p.0 ++ (v.0 ∷ []), v.1)
+  type_parts other b = ([], b)
+
+-- A method's type, as `define_method` takes it: its value (a Vararg's is its element's), or `Core.Any`.
 abbrev pub type_op : Option PType → Build → LOperand × Build
-type_op (some (tname t)) b = (l_global main t, b)
-type_op (some (tcurly h ns)) b = emit (l_call (l_global core (bytes "apply_type") ∷ l_global main h ∷ map (l_global main) ns)) b
-type_op (some tva_any) b = (l_global core (bytes "Any"), b)
-type_op (some (tva t)) b = (l_global main t, b)
+type_op (some t) b = type_val t b
 type_op none b = (l_global core (bytes "Any"), b)
 
 -- Whether a parameter takes the rest of a call's arguments (#739).
@@ -643,6 +660,11 @@ abbrev pub sup_operand : Option (List ℕ) → LOperand
 sup_operand (some x) = l_global main x
 sup_operand none = l_global core (bytes "Any")
 
+-- A struct's supertype, read before its fields' types, as 1.14 reads it.
+abbrev pub sup_read : Option (List ℕ) → Build → LOperand × Build
+sup_read (some x) b = emit (l_atom (l_global main x)) b
+sup_read none b = (l_global core (bytes "Any"), b)
+
 abbrev pub type_decl_node : List ℕ → Option (List ℕ) → Build → LOperand × Build
 type_decl_node t s b = (nothing_op, emit_ (l_declare_type t (sup_operand s)) b)
 
@@ -680,15 +702,16 @@ abbrev pub any_flag : List Bool → Bool
 any_flag [] = false
 any_flag (c ∷ cs) = c || any_flag cs
 
--- `struct t <: s … end` (#740): its fields' types as a method's parameters' (`type_ops`), then the
+-- `struct t <: s … end` (#740): its supertype, its fields' types as a method's parameters' (`type_ops`), then the
 -- struct declared, as `resolve_typegroup` and `declare_const` do, the world advanced; then its default
 -- constructors, as `_defaultctors` defines them: `t(x::T…) = new(t, x…)`, and when a field's type isn't
 -- `Any`, the converting `t(x…)`, each typed field `convert`ed to its `fieldtype` (Julia's tests `isa`
 -- first, but `convert` gives a value of its type unchanged); the value `nothing`.
 abbrev pub struct_decl_node : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Build → LOperand × Build
 struct_decl_node at t s m ns ts b =
-  let to = type_ops ts b in
-  let b1 = emit_ l_latestworld (emit_ (l_declare_struct t (sup_operand s) m ns to.0) to.1) in
+  let su = sup_read s b in
+  let to = type_ops ts su.1 in
+  let b1 = emit_ l_latestworld (emit_ (l_declare_struct t su.0 m ns to.0) to.1) in
   let b2 = method_def t at (bytes "#self#" ∷ ns) ts (r_new t ns []) b1 in
   (nothing_op, cond (any_flag (conv_flags ts))
     (method_def t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (conv_flags ts)) b2) b2)

@@ -1209,25 +1209,50 @@ fn declared(f: &[u8], b: &mut Build)
     emit_(LStmt::LatestWorld, b);
 }
 
-/// A method's type, as `define_method` takes it (`lw.type_op`): a name, Main's; `H{T…}`, the value of
-/// `Core.apply_type(Main.H, Main.T…)` (#655, #739); untyped, `Core.Any`.
+/// A type's value (`lw.type_val`, #764): a name, Main's, read into a statement of its own; a curly's parts,
+/// left to right, then `Core.apply_type` of them (#655, #739).
+fn type_val(t: &PType, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.type_val t.now b.old).0 }
+    ensures { b.new ≡ (lw.type_val t.now b.old).1 }
+{
+    match t {
+        PType::Name(x) => emit(LStmt::Atom(LOperand::Global(Module::Main, copy(x))), b),
+        PType::Arg(p) => {
+            let mut call: Vec<LOperand> = Vec::new();
+            call.push(LOperand::Global(Module::Core, b"apply_type".to_vec()));
+            type_parts(&p.0, b, &mut call);
+            let v = type_val(&p.1, b);
+            call.push(v);
+            emit(LStmt::Call(call), b)
+        }
+        PType::Curly => unsupported(b),
+        PType::VaAny => LOperand::Global(Module::Core, b"Any".to_vec()),
+        PType::Va(x) => emit(LStmt::Atom(LOperand::Global(Module::Main, copy(x))), b),
+    }
+}
+
+/// A curly's head and parameters so far, each one's value, added to `out` (`lw.type_parts`).
+fn type_parts(t: &PType, b: &mut Build, out: &mut Vec<LOperand>)
+    ensures state { b.new ≡ (lw.type_parts t.now b.old).1 }
+    ensures ops { out.new ≡ out.old ++ (lw.type_parts t.now b.old).0 }
+{
+    match t {
+        PType::Arg(p) => {
+            type_parts(&p.0, b, out);
+            let v = type_val(&p.1, b);
+            out.push(v);
+        }
+        _ => {}
+    }
+}
+
+/// A method's type, as `define_method` takes it (`lw.type_op`); untyped, `Core.Any`.
 fn type_op(t: &Option<PType>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.type_op t.now b.old).0 }
     ensures { b.new ≡ (lw.type_op t.now b.old).1 }
 {
     match t {
-        Some(PType::Name(x)) => LOperand::Global(Module::Main, copy(x)),
-        Some(PType::Curly(h, ns)) => {
-            let mut call: Vec<LOperand> = Vec::new();
-            call.push(LOperand::Global(Module::Core, b"apply_type".to_vec()));
-            call.push(LOperand::Global(Module::Main, copy(h)));
-            for x in ns {
-                call.push(LOperand::Global(Module::Main, copy(x)));
-            }
-            emit(LStmt::Call(call), b)
-        }
-        Some(PType::VaAny) => LOperand::Global(Module::Core, b"Any".to_vec()),
-        Some(PType::Va(x)) => LOperand::Global(Module::Main, copy(x)),
+        Some(p) => type_val(p, b),
         None => LOperand::Global(Module::Core, b"Any".to_vec()),
     }
 }
@@ -1267,7 +1292,7 @@ fn va_ok(ts: &[Option<PType>]) -> bool
     }
 }
 
-/// A method's types, in order (`lw.type_ops`).
+/// A type definition's supertype (`lw.sup_operand`, #740).
 fn sup_operand(s: Option<Vec<u8>>) -> LOperand
     ensures { result ≡ lw.sup_operand s }
 {
@@ -1277,6 +1302,18 @@ fn sup_operand(s: Option<Vec<u8>>) -> LOperand
     }
 }
 
+/// A struct's supertype, read before its fields' types (`lw.sup_read`).
+fn sup_read(s: Option<Vec<u8>>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.sup_read s b.old).0 }
+    ensures { b.new ≡ (lw.sup_read s b.old).1 }
+{
+    match s {
+        Some(x) => emit(LStmt::Atom(LOperand::Global(Module::Main, x)), b),
+        None => LOperand::Global(Module::Core, b"Any".to_vec()),
+    }
+}
+
+/// A method's types, in order (`lw.type_ops`).
 fn type_ops(ts: &[Option<PType>], b: &mut Build) -> Vec<LOperand>
     ensures { result ≡ (lw.type_ops ts.now b.old).0 }
     ensures { b.new ≡ (lw.type_ops ts.now b.old).1 }
@@ -1340,8 +1377,9 @@ fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<
     ensures { result ≡ (lw.struct_decl_node at t s m ns ts b.old).0 }
     ensures { b.new ≡ (lw.struct_decl_node at t s m ns ts b.old).1 }
 {
+    let sup = sup_read(s, b);
     let ops = type_ops(&ts, b);
-    emit_(LStmt::DeclareStruct(copy(&t), sup_operand(s), m, ir::copy_names(&ns), ops), b);
+    emit_(LStmt::DeclareStruct(copy(&t), sup, m, ir::copy_names(&ns), ops), b);
     emit_(LStmt::LatestWorld, b);
     let cs = conv_flags(&ts);
     let anys = any_types(ts.len());

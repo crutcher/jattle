@@ -4,7 +4,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from native.List use length, take
 from native.Bool use eqb
-from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, not, true, false, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from Rattle.ast.specs use Expr, Lit, spine
@@ -22,14 +22,20 @@ pub data Kind : Type 0 where
   hard : Kind
   neutral : Kind
 
+-- A parameter's type, a curly's parts applied one at a time, as `Core`'s calls are: `Union{Int, Tuple{}}`
+-- is `targ (targ (targ tcurly Union) Int) (targ tcurly Tuple)` (#655, #739, #764).
 pub data PType : Type 0 where
   tname : List ℕ → PType
-  -- `H{T…}` with each `T` a name: `Type{T}` (#655), `Union{…}` or `Tuple{…}` (#739).
-  tcurly : List ℕ → List (List ℕ) → PType
+  tcurly : PType
+  targ : PType → PType → PType
   -- The last parameter takes the rest of a call's arguments (#739): `ys...`, of type `Vararg{Any}`, and
   -- `ys::T...` with `T` a name, `Vararg{T}`.
   tva_any : PType
   tva : List ℕ → PType
+
+abbrev pub tsize : PType → ℕ
+tsize (targ f a) = tsize f + tsize a + 1
+tsize other = 1
 
 pub data Core : Type 0 where
   lit : Lit → Core
@@ -259,36 +265,42 @@ let_of d args = bad
 
 -- ---- Definitions (#656)
 
--- The names, after `acc`, if every expression is one.
-abbrev pub sym_names : List (List ℕ) → List Expr → Option (List (List ℕ))
-sym_names acc [] = some acc
-sym_names acc (e_sym t s ∷ es) = sym_names (acc ++ (t ∷ [])) es
-sym_names acc (other ∷ es) = none
+abbrev pub is_curly : PType → Bool
+is_curly tcurly = true
+is_curly other = false
 
--- A curly a signature can use, by its head and how many parameters it has: `Type{T}` (#655),
--- `Union{…}` and `Tuple{…}` (#739).
-abbrev pub curly_ok : List ℕ → ℕ → Bool
-curly_ok c n = (same c (bytes "Type") && eqb n 1) || same c (bytes "Union") || same c (bytes "Tuple")
+-- Whether a curly's head is `Union` or `y`.
+abbrev pub union_or : List ℕ → PType → Bool
+union_or y (tname x) = same x (bytes "Union") || same x y
+union_or y other = false
 
--- A curly's head and parameters, each a name.
-abbrev pub ptype_curly : List Expr → Option PType
-ptype_curly (e_sym c s1 ∷ ts) = elim (sym_names [] ts) [
-  | some ns ↦ cond (curly_ok c (length ns)) (some (tcurly c ns)) none
-  | none ↦ none
-]
-ptype_curly other = none
+-- Whether a curly may be a `Tuple{…}`: its head isn't `Union` or `Type`, and another name may stand for
+-- `Tuple` (`T = Tuple`).
+abbrev pub may_tuple : PType → Bool
+may_tuple (targ f a) = cond (is_curly f) (not (union_or (bytes "Type") a)) (may_tuple f)
+may_tuple other = false
 
-abbrev pub ptype_shape : Expr → List Expr → Option PType
-ptype_shape (e_head h sp) args = cond (same_head h Curly) (ptype_curly args) none
-ptype_shape other args = none
+-- Whether a type has a curly in it that may be a `Type{…}`: one whose head isn't `Union` or `Tuple`.
+abbrev pub may_type : PType → Bool
+may_type (targ f a) = cond (is_curly f) (not (union_or (bytes "Tuple") a)) (may_type f || may_type a)
+may_type other = false
 
--- A parameter's type: a name, or `Type{T}`, `Union{…}` or `Tuple{…}` of names.
+-- `f`, a curly so far, with one more part. A `Type{…}` inside a `Tuple{…}`, at any depth, isn't supported
+-- yet: a tuple that holds a type gets the wrong type (#1004), so a call would reach the wrong method.
+abbrev pub targ_of : Option PType → Option PType → Option PType
+targ_of (some f) (some a) = cond (may_tuple f && may_type a) none (some (targ f a))
+targ_of f other = none
+
+-- A parameter's type: a name, or a curly `H{T…}` of types, nested too (#764). What else the head takes is
+-- `Core.apply_type`'s to say, when the definition runs.
 abbrev pub ptype_of : Expr → Option PType
 ptype_of (e_sym t sp) = some (tname t)
-ptype_of other = let (h, args) = spine other in ptype_shape h args
+ptype_of (e_head h sp) = cond (same_head h Curly) (some tcurly) none
+ptype_of (e_app f a) = targ_of (ptype_of f) (ptype_of a)
+ptype_of other = none
 
--- A parameter: `x`, or `x::T` with `T` a name or a curly of names. Anything else (a keyword, varargs,
--- another computed type) isn't supported yet; a default is the definition's (`def_args`, #739).
+-- A parameter: `x`, or `x::T` with `T` a type (`ptype_of`). Anything else (a keyword, another computed
+-- type) isn't supported yet; a default is the definition's (`def_args`, #739).
 abbrev pub param_typed : List Expr → Core
 param_typed (e_sym x _ ∷ t ∷ []) = elim (ptype_of t) [ | some p ↦ param x (some p) | none ↦ bad ]
 param_typed other = bad
@@ -539,9 +551,21 @@ abbrev pub struct_body : Expr → List Expr → Option (List (List ℕ) × List 
 struct_body (e_head h sp) items = cond (same_head h Block) (fields_of [] [] items) none
 struct_body other items = none
 
--- A struct from its parts: a field named twice is Julia's syntax error, not supported yet.
+-- Whether a type names `t`.
+abbrev pub names_type : List ℕ → PType → Bool
+names_type t (tname x) = same x t
+names_type t (targ f a) = names_type t f || names_type t a
+names_type t other = false
+
+abbrev pub any_names : List ℕ → List (Option PType) → Bool
+any_names t [] = false
+any_names t (some p ∷ ts) = names_type t p || any_names t ts
+any_names t (none ∷ ts) = any_names t ts
+
+-- A struct from its parts. A field named twice is Julia's syntax error, not supported yet. Nor is a field
+-- whose type names the struct (#1008): the types are read before the struct exists.
 abbrev pub struct_parts : ℕ → Bool → Option (List ℕ × Option (List ℕ)) → Option (List (List ℕ) × List (Option PType)) → Core
-struct_parts at m (some p) (some f) = cond (has_dup f.0) bad (struct_decl at p.0 p.1 m f.0 f.1)
+struct_parts at m (some p) (some f) = cond (has_dup f.0 || any_names p.0 f.1) bad (struct_decl at p.0 p.1 m f.0 f.1)
 struct_parts at m p f = bad
 
 abbrev pub struct_fields : Expr → Option (List (List ℕ) × List (Option PType))

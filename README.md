@@ -53,9 +53,9 @@ Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`) and testi
 Integers, floats, booleans and symbols with their arithmetic and comparisons; tuples and ranges;
 variables with Julia's scope rules; `if`, `while` and `for`; functions with typed parameters,
 default arguments, `Vararg` parameters (`f(xs...)`) and multiple dispatch, including `Union{…}`,
-`Tuple{…}` and `Type{T}` in signatures. `abstract type`, `struct` and `mutable struct`, with typed
-fields that `convert` what they are given, field access (`p.x`, `m.x = v`, `m.x += 1`), and `typeof`, `isa` and
-`<:` on values and types. Errors print as Julia prints them, down to a `MethodError`'s list of the
+`Tuple{…}` and `Type{T}` in signatures, one inside another too. `abstract type`, `struct` and
+`mutable struct`, with typed fields that `convert` what they are given, field access (`p.x`, `m.x = v`,
+`m.x += 1`), and `typeof`, `isa` and `<:` on values and types. Errors print as Julia prints them, down to a `MethodError`'s list of the
 closest candidates. For example, this program prints the same under Verne as under Julia:
 
 ```julia

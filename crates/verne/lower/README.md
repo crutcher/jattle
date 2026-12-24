@@ -44,7 +44,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `fn_decl f` | `function f end` (#656) |
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
 | `struct_decl t s m ns ts` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`). Not yet: inner constructors, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
-| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; `H{T…}` with each `T` a name, `tcurly`, #655, #739; or a vararg, `tva_any` and `tva`, #739; none for `Any`), the body. Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
+| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a curly `H{T…}` of types, nested too, its parts applied one at a time, `targ` and `tcurly`, #655, #739, #764; or a vararg, `tva_any` and `tva`, #739; none for `Any`), the body. Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what no parse gives |
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
@@ -293,8 +293,8 @@ only; M6's `const` and later kinds meet this rule.
 
 
 **Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
-without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
-as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then its default constructor,
+without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its supertype
+(`sup_read`), its fields' types as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then its default constructor,
 `T(x::FT…) = new(T, x…)` (`method_def` without `declared`, its body `r_new` with no flags), and when a
 field's type isn't `Any` (`conv_flags`, `any_flag`) the converting `T(x…)`, its parameters `Any`
 (`any_types`): each typed field is `Base.convert(Core.fieldtype(Main.T, i), x)` before `new`
@@ -302,9 +302,15 @@ field's type isn't `Any` (`conv_flags`, `any_flag`) the converting `T(x…)`, it
 `_defaultctors` defines them (`struct_decl_node`, #740). The callees are qualified, so a program's own
 `convert` can't capture them; `function f end` to `declare_function f`,
 `latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
-again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
-`Core.apply_type(Main.Type, Main.T)` for `Type{T}` (a statement before `define_method`, #655), and
-`Core.Any` for an untyped parameter (`type_op`, `type_ops`). `k` is the body's number in the program: the builder's `base` (the bodies of
+again, as 1.14 does (`method_node`). Its types are computed first, left to right (`type_op`, `type_ops`,
+`type_val`): a name is read from `Main` in a statement of its own, so the first undefined one is the error;
+a curly `H{T…}` is `Core.apply_type` of its head's and parameters' values (#655, #739), an inner curly's
+computed where it stands (`type_parts`, #764), and what the head takes is `apply_type`'s to say; an untyped
+parameter is `Core.Any`. Desugaring refuses two kinds of type, as supporting them would give wrong answers:
+a `Type{…}` inside a `Tuple{…}` at any depth, until a tuple that holds a type gets Julia's type (#1004), and
+a struct's field type that names the struct (`any_names`, #1008). Any head but `Union` and `Type` may be
+`Tuple` by another name (`may_tuple`), and any but `Union` and `Tuple` may be `Type` (`may_type`). `scopes` doesn't resolve a signature's names, and the refinement leaves
+definitions out, so a type has this tree of its own, `PType`, and not the expression path's `curly_node`. `k` is the body's number in the program: the builder's `base` (the bodies of
 the statements before) and the statement's `defs` so far. Each `Def` (the body's names, `#self#`
 first; its argument count; its tree) is lowered on its own (`body_of`). `lower_stmt` numbers from
 the process's bodies only if the statement defines a method (`base_of`, `has_def`), and
@@ -379,6 +385,16 @@ the program has defined nothing (`bodies` none). The test `runs_definitions` run
   call through a local, 1,042 a default that reads or calls a global with its own parameter's name, and 474 a
   default that assigns a name. Definitions aren't in the refinement theorem, so what a default's names mean
   rests on these and on `function_default_scope` in the conformance tests.
+- **Curlies inside curlies in signatures** (#764): `ptype_of`, `copy_type`, `type_val`, `type_parts`,
+  `sup_read`, `may_tuple`, `may_type` and `any_names` are proved equal to the spec. Thirteen planted bugs
+  were refused (a curly's last parameter read first, a middle one dropped, a name read from `Core`, any head
+  taken for a curly, its parts swapped, a bare one as `Any`, a supertype read after the fields' types, a copy
+  without its parameter, `Tuple` taken for harmless around a `Type{…}`, one looked for in the last part only
+  or not at all, a struct's name not looked for inside a curly or after the first field). Definitions
+  aren't in the refinement theorem, so Julia's order is checked by programs: `nested_curly_order`,
+  `signature_order` and `struct_type_order` in the conformance tests, and by 12,000 generated
+  programs with definitions, 3,009 of them with such a type. What is refused is in `unsupported/`:
+  `signature_tuple_of_*`, `field_tuple_of_type` and `struct_names_itself`.
 - **A pattern loop variable** (#390): `for (a, b) in xs` (`spec_pat`, `spec_names`, `takes_of`,
   `the_elem`) is proved equal to the spec; seven planted bugs were refused (a pattern dropped, its
   names declared global, a later spec not copying them, the element resolved to nothing, and three in

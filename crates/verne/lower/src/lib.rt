@@ -35,12 +35,14 @@ impl Model for Kind {
     ghost Neutral = { ds.neutral };
 }
 
-/// A parameter's type (`ds.PType`): a name, or `H{T…}` of names: `Type{T}` (#655), `Union{…}` or
-/// `Tuple{…}` (#739).
+/// A parameter's type (`ds.PType`): a name, or a curly `H{T…}` of types (#655, #739, #764), its parts
+/// applied one at a time to `Curly`, as `Core`'s calls are.
 #[derive(Drop)]
+#[total]
 pub enum PType {
     Name(Vec<u8>),
-    Curly(Vec<u8>, Vec<Vec<u8>>),
+    Curly,
+    Arg(Box<(PType, PType)>),
     /// The last parameter takes the rest of a call's arguments (#739): `ys...`, `Vararg{Any}`.
     VaAny,
     /// `ys::T...`, `Vararg{T}`, with `T` a name.
@@ -51,21 +53,30 @@ impl Model for PType {
     ghost Value = { ds.PType };
     ghost Name = { ds.tname };
     ghost Curly = { ds.tcurly };
+    ghost Arg = { λ p. ds.targ p.0 p.1 };
     ghost VaAny = { ds.tva_any };
     ghost Va = { ds.tva };
 }
 
-/// Names, copied.
-fn copy_names(ns: &[Vec<u8>]) -> Vec<Vec<u8>>
-    ensures { result ≡ ns.now }
+/// A type, copied.
+fn copy_type(t: &PType) -> PType
+    ensures { result ≡ t.now }
 {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    for x in ns {
-        let mut c: Vec<u8> = Vec::new();
-        base::print::append(&mut c, x);
-        out.push(c);
+    match t {
+        PType::Name(x) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, x);
+            PType::Name(out)
+        }
+        PType::Curly => PType::Curly,
+        PType::Arg(p) => PType::Arg(Box::new((copy_type(&p.0), copy_type(&p.1)))),
+        PType::VaAny => PType::VaAny,
+        PType::Va(x) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, x);
+            PType::Va(out)
+        }
     }
-    out
 }
 
 /// A parameter's type, copied.
@@ -73,26 +84,10 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
     ensures { result ≡ t.now }
 {
     match t {
-        Some(PType::Name(x)) => {
-            let mut out: Vec<u8> = Vec::new();
-            base::print::append(&mut out, x);
-            Some(PType::Name(out))
-        }
-        Some(PType::Curly(h, ns)) => {
-            let mut head: Vec<u8> = Vec::new();
-            base::print::append(&mut head, h);
-            Some(PType::Curly(head, copy_names(ns)))
-        }
-        Some(PType::VaAny) => Some(PType::VaAny),
-        Some(PType::Va(x)) => {
-            let mut out: Vec<u8> = Vec::new();
-            base::print::append(&mut out, x);
-            Some(PType::Va(out))
-        }
+        Some(p) => Some(copy_type(p)),
         None => None,
     }
 }
-
 
 /// The core tree (`ds.Core`): what scope resolution sees. See `specs/Desugar.antt` for each form.
 #[derive(Drop)]
@@ -912,60 +907,70 @@ fn splat_typed(rev: Vec<Expr>) -> Core
     }
 }
 
-/// The names, given the latest first, if every expression is one (`ds.sym_names []`).
-fn sym_names(rev: Vec<Expr>) -> Option<Vec<Vec<u8>>>
-    ensures { result ≡ ds.sym_names [] (reverse rev) }
+fn is_curly(t: &PType) -> bool
+    ensures { result ≡ ds.is_curly t.now }
 {
-    let mut ns: Vec<Vec<u8>> = Vec::new();
-    let mut rest = rev;
-    while rest.len() > 0 {
-        match rest.pop() {
-            Some(Expr::Sym(t, _)) => ns.push(t),
-            Some(_) => return None,
-            None => {}
+    match t {
+        PType::Curly => true,
+        _ => false,
+    }
+}
+
+/// Whether a curly's head is `Union` or `y` (`ds.union_or`).
+fn union_or(y: &[u8], t: &PType) -> bool
+    ensures { result ≡ ds.union_or y.now t.now }
+{
+    match t {
+        PType::Name(x) => same(x, b"Union") | same(x, y),
+        _ => false,
+    }
+}
+
+/// Whether a curly may be a `Tuple{…}` (`ds.may_tuple`).
+fn may_tuple(t: &PType) -> bool
+    ensures { result ≡ ds.may_tuple t.now }
+{
+    match t {
+        PType::Arg(p) => {
+            if is_curly(&p.0) { !union_or(b"Type", &p.1) } else { may_tuple(&p.0) }
         }
-    }
-    Some(ns)
-}
-
-/// A curly a signature can use (`ds.curly_ok`): `Type{T}`, `Union{…}` and `Tuple{…}`.
-fn curly_ok(c: &[u8], n: usize) -> bool
-    ensures { result ≡ ds.curly_ok c.now n }
-{
-    (same(c, b"Type") & (n == 1)) | same(c, b"Union") | same(c, b"Tuple")
-}
-
-/// A curly's head and parameters, given the latest first (`ds.ptype_curly`), each a name.
-fn ptype_curly(rev: Vec<Expr>) -> Option<PType>
-    ensures { result ≡ ds.ptype_curly (reverse rev) }
-{
-    let mut rest = rev;
-    match rest.pop() {
-        Some(Expr::Sym(c, _)) => match sym_names(rest) {
-            Some(ns) => {
-                if curly_ok(&c, ns.len()) { Some(PType::Curly(c, ns)) } else { None }
-            }
-            None => None,
-        },
-        _ => None,
+        _ => false,
     }
 }
 
-/// A parameter's type (`ds.ptype_of`): a name, or `Type{T}`, `Union{…}` or `Tuple{…}` of names.
-fn ptype_of(e: Expr) -> Option<PType>
-    ensures { result ≡ ds.ptype_of e }
+/// Whether a type has a curly in it that may be a `Type{…}` (`ds.may_type`).
+fn may_type(t: &PType) -> bool
+    ensures { result ≡ ds.may_type t.now }
+{
+    match t {
+        PType::Arg(p) => {
+            if is_curly(&p.0) { !union_or(b"Tuple", &p.1) } else { may_type(&p.0) | may_type(&p.1) }
+        }
+        _ => false,
+    }
+}
+
+/// A parameter's type (`ds.ptype_of`): a name, or a curly of types, nested too (#764), but no `Type{…}`
+/// inside a `Tuple{…}` yet (#1004).
+fn ptype_of(e: &Expr) -> Option<PType>
+    ensures { result ≡ ds.ptype_of e.now }
 {
     match e {
-        Expr::Sym(t, _) => Some(PType::Name(t)),
-        other => {
-            let (h, rev) = spine(other);
-            match h {
-                Expr::Head(hd, _) => {
-                    if same_head(hd, Head::Curly) { ptype_curly(rev) } else { None }
-                }
-                _ => None,
-            }
+        Expr::Sym(t, _) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, t);
+            Some(PType::Name(out))
         }
+        Expr::Head(h, _) => {
+            if same_head(*h, Head::Curly) { Some(PType::Curly) } else { None }
+        }
+        Expr::App(p) => match (ptype_of(&p.0), ptype_of(&p.1)) {
+            (Some(f), Some(a)) => {
+                if may_tuple(&f) & may_type(&a) { None } else { Some(PType::Arg(Box::new((f, a)))) }
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -979,7 +984,7 @@ fn param_typed(rev: Vec<Expr>) -> Core
     let mut rest = rev;
     match rest.pop() {
         Some(Expr::Sym(x, _)) => match rest.pop() {
-            Some(t) => match ptype_of(t) {
+            Some(t) => match ptype_of(&t) {
                 Some(p) => Core::Param(x, Some(p)),
                 None => Core::Bad,
             },
@@ -1352,7 +1357,7 @@ fn field_shape(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<PType>)>
             }
             match rest.pop() {
                 Some(Expr::Sym(x, _)) => match rest.pop() {
-                    Some(t) => match ptype_of(t) {
+                    Some(t) => match ptype_of(&t) {
                         Some(p) => Some((x, Some(p))),
                         None => None,
                     },
@@ -1415,6 +1420,30 @@ fn struct_fields(body: Expr) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
     struct_body(h, items)
 }
 
+/// Whether a type names `t` (`ds.names_type`).
+fn names_type(t: &[u8], p: &PType) -> bool
+    ensures { result ≡ ds.names_type t.now p.now }
+{
+    match p {
+        PType::Name(x) => same(x, t),
+        PType::Arg(q) => names_type(t, &q.0) | names_type(t, &q.1),
+        _ => false,
+    }
+}
+
+/// Whether any field's type names `t` (`ds.any_names`).
+fn any_names(t: &[u8], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ ds.any_names t.now ts.now }
+{
+    match ts.split_first() {
+        None => false,
+        Some((h, rest)) => match h {
+            Some(p) => names_type(t, p) | any_names(t, rest),
+            None => any_names(t, rest),
+        },
+    }
+}
+
 /// A struct from its parts (`ds.struct_parts`, #740).
 fn struct_parts(at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>) -> Core
     ensures { result ≡ ds.struct_parts at m p f }
@@ -1422,7 +1451,7 @@ fn struct_parts(at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)>, f: Op
     match p {
         Some((t, s)) => match f {
             Some((ns, ts)) => {
-                if has_dup(&ns) { Core::Bad } else { Core::StructDecl(at, t, s, m, ns, ts) }
+                if has_dup(&ns) | any_names(&t, &ts) { Core::Bad } else { Core::StructDecl(at, t, s, m, ns, ts) }
             }
             None => Core::Bad,
         },

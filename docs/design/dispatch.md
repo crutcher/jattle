@@ -388,8 +388,9 @@ M7's model:
 5. **`MethodError` messages:** no method and ambiguous, then the closest candidates.
 6. **Signature reach** (#739), as layers:
    - **6a:** `Union{…}` and `Tuple{…}` of names as parameter types. Desugaring's `PType` is a name or
-     `H{T…}` (`tcurly`), with `H` one of `Type` (one parameter), `Union` and `Tuple`. Lowering emits
-     `Core.apply_type(Main.H, Main.T…)`, as 1.14 does. Eval's `apply_type` builds `Union` through
+     a curly `H{T…}` of types, nested too (#764). Lowering reads each name and emits
+     `Core.apply_type(H, T…)`, the innermost first, as 1.14 does. A `Type{…}` inside a `Tuple{…}` is
+     refused until a tuple that holds a type gets Julia's type (#1004). Eval's `apply_type` builds `Union` through
      `union_of` (normal form) and `Tuple` through `tuple_of`. `Tuple` is a value: the seeded store
      has `Tuple{Vararg{Any}}` after `Any`;
    - **6b:** defaults. `f(a, b = 1, c = b + 1)` is `f(a)`, `f(a, b)` and `f(a, b, c)`, as 1.14 lowers
@@ -409,5 +410,4 @@ M7's model:
      methods (#762): the rest prints `::T...` if every argument past the fixed ones is under `T`,
      `!Matched::T...` if not, and `T...` when the call has just the fixed ones. Each argument past
      them under `T` counts as a match;
-   - **next:** a curly inside a curly. Curly types as values
-     (`println(Union{Int, Bool})`) come after #740, since they reach lowering's refinement theorem.
+   - **next:** curly types as values (`println(Union{Int, Bool})`) come after #740, since they reach lowering's refinement theorem.
