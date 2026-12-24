@@ -1,0 +1,204 @@
+//! The search around `sub_env`'s guess (#1231, `specs/GSearch.antt`): Julia 1.14.0-rc1's union choices
+//! (subtype.c's `pick_union_element` S:347, `next_union_state` S:322) and the loop over them
+//! (`exists_subtype` S:3578), with a budget of tries. Layer 1 (#1383): the right side's choices. Each try
+//! chooses one member of each union in a covariant position of `b`'s body, guesses the binders' values
+//! on that body as `sub_env` does, and checks the guess against the whole `b` (`gsets::try_env`), so a
+//! `Yes` keeps its promise (`lgse.search-ok`). Past the choices or the budget it gives up.
+
+use crate::gmatch::{fresh, match_at, peel, values};
+use crate::gsets::{try_env, Verdict};
+use crate::gstore::{copy_node, copy_store, put_g, GNode};
+use crate::{Decl, Node, Param};
+
+ghost { use Rattle.types.specs.GSearch as sse };
+ghost { use Rattle.types.specs.GStore as sgst };
+ghost { from Rattle.facts.specs.Lemmas.State use each };
+
+/// The most tries a search makes before it gives up (`sse.search`'s budget).
+pub const SEARCH_BUDGET: usize = 256;
+
+/// The choice at position `i`, 0 past the vector's end (`sse.choice_at`).
+fn choice_at(cs: &[usize], i: usize) -> usize
+    ensures { result ≡ sse.choice_at cs.now i }
+{
+    if i < cs.len() {
+        cs[i]
+    } else {
+        0
+    }
+}
+
+/// A node put into the scratch store (`sse.put_c`); the trail stays as it is.
+fn put_c(ar: &mut Vec<usize>, g: &mut Vec<GNode>, n: GNode) -> Option<u32>
+    ensures { (sgst.as_step result, (ar.new, g.new)) ≡ sse.put_c n (ar.old, g.old) }
+{
+    put_g(g, n)
+}
+
+/// A union met (`sse.pick_member`): its member by the next choice, its arity added to the trail.
+fn pick_member(cs: &[usize], xs: &[u32], ar: &mut Vec<usize>, g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sgst.as_step result, (ar.new, g.new)) ≡ sse.pick_member cs.now xs.now (ar.old, g.old) }
+{
+    let i = choice_at(cs, ar.len());
+    if i < xs.len() {
+        let m = xs[i];
+        ar.push(xs.len());
+        Some(m)
+    } else {
+        None
+    }
+}
+
+/// Handles, each with its unions chosen (`each` of `sse.choose`).
+fn choose_list(f: usize, cs: &[usize], xs: &[u32], ar: &mut Vec<usize>, g: &mut Vec<GNode>) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, (ar.new, g.new)) ≡ each (λ k. sse.choose f cs.now k) xs.now (ar.old, g.old) }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match choose_at(f, cs, xs[i], ar, g) {
+            Some(k) => out.push(k),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Handle `h` with its unions chosen by `cs`, with fuel `f` (`sse.choose`): a tuple's and a `Vararg`'s
+/// parts, a union's chosen member; the rebuilt nodes go into the scratch store `g`.
+fn choose_at(f: usize, cs: &[usize], h: u32, ar: &mut Vec<usize>, g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sgst.as_step result, (ar.new, g.new)) ≡ sse.choose f cs.now h (ar.old, g.old) }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let k = f - 1;
+    let n = copy_node(&g[i]);
+    match n {
+        GNode::GTuple(xs) => match choose_list(k, cs, &xs, ar, g) {
+            Some(ys) => put_c(ar, g, GNode::GTuple(ys)),
+            None => None,
+        },
+        GNode::GVararg(xs, t) => match choose_list(k, cs, &xs, ar, g) {
+            Some(ys) => match choose_at(k, cs, t, ar, g) {
+                Some(t2) => put_c(ar, g, GNode::GVararg(ys, t2)),
+                None => None,
+            },
+            None => None,
+        },
+        GNode::GUnion(xs) => match pick_member(cs, &xs, ar, g) {
+            Some(m) => choose_at(k, cs, m, ar, g),
+            None => None,
+        },
+        _ => Some(h),
+    }
+}
+
+/// The choices after a try with `cs` that met unions of arities `ar` (`sse.next_at`, Julia's
+/// `next_union_state`): the deepest choice with a member after it bumped, those after it dropped.
+fn next_at(cs: &[usize], ar: &[usize]) -> Option<Vec<usize>>
+    ensures { result ≡ sse.next_at cs.now ar.now }
+{
+    match ar.split_first() {
+        None => None,
+        Some((n, rest)) => {
+            let (c, more): (usize, &[usize]) = match cs.split_first() {
+                Some((c0, r)) => (*c0, r),
+                None => (0, cs),
+            };
+            match next_at(more, rest) {
+                Some(r) => {
+                    let mut out: Vec<usize> = Vec::new();
+                    out.push(c);
+                    out.extend_from_slice(&r);
+                    Some(out)
+                }
+                None => {
+                    if c < *n {
+                        if c + 1 < *n {
+                            let mut out: Vec<usize> = Vec::new();
+                            out.push(c + 1);
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `sub_env`'s guess for closed `a` against `body`, under a run with lower bounds `ls`, in open store `g`
+/// (`sse.guess_in`): the match, then the values.
+fn guess_in(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ls: &[u32], body: u32, a: u32) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ sse.guess_in store.old ds.now g.now ls.now body a }
+{
+    let f = g.len();
+    let mut pins: Vec<Option<Param>> = Vec::new();
+    let mut covs: Vec<Vec<u32>> = Vec::new();
+    fresh(ls.len(), &mut pins, &mut covs);
+    if !match_at(f, store, ds, g, false, &Param::Ty(a), body, &mut pins, &mut covs) {
+        return None;
+    }
+    let none: Vec<u32> = Vec::new();
+    values(f, store, ds, g, &pins, &covs, ls, &none, Vec::new())
+}
+
+/// One try with the choices `cs` (`sse.try_choice`): `b`'s body with its unions chosen, in a scratch
+/// copy of `g`, guessed, and the guess checked against `b` in `g`. `ar` gets the arities met.
+fn try_choice(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, cs: &[usize], ar: &mut Vec<usize>) -> Verdict
+    requires { ar.old ≡ [] }
+    ensures { (result, store.new, ar.new) ≡ sse.try_choice store.old ds.now g.now a b cs.now }
+{
+    let f = g.len();
+    let mut ls: Vec<u32> = Vec::new();
+    let body = peel(f, g, b, &mut ls);
+    let mut g2 = copy_store(g);
+    match choose_at(f, cs, body, ar, &mut g2) {
+        Some(c) => match guess_in(store, ds, &g2, &ls, c, a) {
+            Some(env) => try_env(store, ds, g, &env, a, b),
+            None => Verdict::GaveUp,
+        },
+        None => Verdict::GaveUp,
+    }
+}
+
+/// Tries from the choices `cs`, at most `k` of them (`sse.search_at`): the first verdict that isn't
+/// `GaveUp`, or `GaveUp` when the choices or the tries are spent.
+fn search_at(k: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, cs: &[usize]) -> Verdict
+    ensures { (result, store.new) ≡ sse.search_at k store.old ds.now g.now a b cs.now }
+{
+    if k == 0 {
+        return Verdict::GaveUp;
+    }
+    let mut ar: Vec<usize> = Vec::new();
+    let v = try_choice(store, ds, g, a, b, cs, &mut ar);
+    match v {
+        Verdict::GaveUp => match next_at(cs, &ar) {
+            Some(cs2) => search_at(k - 1, store, ds, g, a, b, &cs2),
+            None => Verdict::GaveUp,
+        },
+        other => other,
+    }
+}
+
+/// Whether closed `a` is below `b`, by `sub_env`'s guess on each choice of the unions in `b`'s body, at
+/// most `SEARCH_BUDGET` (256) tries (`sse.search`). A `Yes` keeps its promise (`lgse.search-ok`); it gives
+/// up where every try does, and never says `No` yet.
+pub fn search(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sse.search 256 store.old ds.now g.now a b }
+{
+    let none: Vec<usize> = Vec::new();
+    search_at(SEARCH_BUDGET, store, ds, g, a, b, &none)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1345,7 +1345,8 @@ def gen_subenv_program(c):
     `>:Integer`), a closed left side (mostly a tuple of concrete leaves, `UnitRange{Int64}` among them,
     now and then `Type{}` of one), and an open body shaped like it: each element a binder,
     `Type{binder}`, `Union{binder, leaf}` (#1240), `AbstractVector{binder}`, the left side's own leaf or
-    another, sometimes with a `Vararg` binder tail or an element more or fewer. Each binder appears in
+    another, any of them sometimes in a union with a leaf either way round (#1231), sometimes with a
+    `Vararg` binder tail or an element more or fewer. Each binder appears in
     the body, though in a union Julia may leave it undetermined (`open`)."""
     n = 1 + c.draw(1)
     out = bytearray([n])
@@ -1372,21 +1373,28 @@ def gen_subenv_program(c):
         # The first `n` elements mention each binder once, so none is left undetermined.
         k = c.draw(2) if i < n else c.draw(5)
         b = BINDER + i if i < n else binder()
+        el = bytearray()
         if k < 2:
             # Sometimes the binder sits in `Type{}` or a union with a leaf (#1240).
             shape = c.draw(7)
             if shape == 0 or (i < m and types[i] and shape < 4):
-                body += bytes([b, TYPE_OF])
+                el += bytes([b, TYPE_OF])
             elif shape == 1:
-                body += bytes([b, left[c.draw(len(left) - 1)], UNION_OF + 2])
+                el += bytes([b, left[c.draw(len(left) - 1)], UNION_OF + 2])
             else:
-                body.append(b)
+                el.append(b)
         elif k == 2:
-            body += bytes([b, ABSTRACTVECTOR])
+            el += bytes([b, ABSTRACTVECTOR])
         elif k == 3 and i < m:
-            body.append(xs[i])
+            el.append(xs[i])
         else:
-            body.append(left[c.draw(len(left) - 1)])
+            el.append(left[c.draw(len(left) - 1)])
+        # Sometimes any element is in a union with a leaf, either way round (#1231): the search
+        # chooses a member.
+        if c.draw(7) == 0:
+            other = bytes([left[c.draw(len(left) - 1)]])
+            el = (el + other if c.draw(1) else other + el) + bytes([UNION_OF + 2])
+        body += el
     if c.draw(4) == 0:
         body.append(binder())
         body.append(VARARG_OF + om)
