@@ -1,0 +1,455 @@
+-- Every covariant part the match records is witnessed (#1230 layer 4d-ii).
+--
+-- When the match adds part `c` for binder `k`, each value `w` of `c` is the part, at `k`'s covariant
+-- occurrence, of some value of the left side (`Wit`). Completeness needs this to keep the guessed
+-- value, the join of the parts, below the binder's upper bound: `w` sits in `k`'s value under that
+-- value's own witnesses, which is below the bound. Unlike `match-agrees`, this holds whether or not
+-- the match stops, so it is a `Keeps` fact: the parts in the end state were there at the start, or are
+-- witnessed (`WR`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌-◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr, ◌&&◌, ◌||◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set, length-set
+from std.Bool use Bool, true, false, not, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same, at_set_other
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, Keeps, keeps-bind-het
+from Rattle.types.types use Node, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
+    Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, Nominal, Tuple, builtins-TYPEOFBOTTOM
+from Rattle.types.specs.Sets use has
+from Rattle.types.specs.Instances use same_param
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, inst, tuple, foreign, tval, vbot, valid, valid_all, member, member_node,
+    each, mem, WellFormed, all_below
+from Rattle.types.specs.Atoms use teq
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.GSets use memA, memG, memG_node, eachG, each_thenG, allG
+from Rattle.types.specs.Lemmas.Sets use mem-at, reaches-self
+from Rattle.types.specs.Lemmas.Stable use member-ext, prefix-refl
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.Flags use SupAbstract, reaches-leaf
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Flags use concrete, concrete_node, decl_abstract
+from Rattle.types.types use NO_WRAPPER
+from Rattle.types.specs.GMatch use in_bv, cov_at, cov_node, cov_list, cov_then, frag, frag_node, flat_arg, flat_args, flat_node
+from Rattle.types.specs.Lemmas.GAgree use HasCov, has-append, each-ext, tuple-subject
+use Rattle.types.specs.GMatch as sm
+
+-- ---- The relation
+
+-- Each part in the end state was there at the start, or `W` says it.
+abbrev pub WR : (ℕ → ℕ → Type 0) → sm.Cons → sm.Cons → Type 0
+WR W s t = (k c : ℕ) → HasCov t k c → HasCov s k c ⊎ W k c
+
+pub keeps-fail-w : (W : ℕ → ℕ → Type 0) → Keeps (WR W) sm.fail_m
+keeps-fail-w W s k c h = inl h
+
+pub keeps-ret-w : (W : ℕ → ℕ → Type 0) → Keeps (WR W) (ret {S = sm.Cons} {E = ⊤} tt)
+keeps-ret-w W s k c h = inl h
+
+pub wr-weaken : (W W' : ℕ → ℕ → Type 0) → ((k c : ℕ) → W k c → W' k c) → (m : St sm.Cons ⊤ ⊤) → Keeps (WR W) m → Keeps (WR W') m
+wr-weaken W W' sub m hm s k c h = elim (hm s k c h) [ | inl a ↦ inl a | inr b ↦ inr (sub k c b) ]
+
+pub wr-bind : (W1 W2 W3 : ℕ → ℕ → Type 0) → ((k c : ℕ) → W1 k c → W3 k c) → ((k c : ℕ) → W2 k c → W3 k c)
+    → (m : St sm.Cons ⊤ ⊤) (q : ⊤ → St sm.Cons ⊤ ⊤) → Keeps (WR W1) m → ((u : ⊤) → Keeps (WR W2) (q u)) → Keeps (WR W3) (bind m q)
+wr-bind W1 W2 W3 s1 s2 m q hm hq = keeps-bind-het (WR W1) (WR W2) (WR W3)
+  (λ a b r k c h. elim (r k c h) [ | inl x ↦ inl x | inr y ↦ inr (s1 k c y) ])
+  (λ a b d r1 r2 k c h. elim (r2 k c h) [
+    | inl x ↦ elim (r1 k c x) [ | inl x2 ↦ inl x2 | inr y2 ↦ inr (s1 k c y2) ]
+    | inr y ↦ inr (s2 k c y) ])
+  m q hm hq
+
+-- An `elim` on an option keeps what each arm keeps, knowing which arm it took.
+pub keeps-opt-eq : {X : Type 0} (R : sm.Cons → sm.Cons → Type 0) (o : Option X) (f : X → St sm.Cons ⊤ ⊤) (z : St sm.Cons ⊤ ⊤)
+    → ((x : X) → o ≡ some x → Keeps R (f x)) → Keeps R z → Keeps R (elim o [ | some x ↦ f x | none ↦ z ])
+keeps-opt-eq R o f z hf hz = elim (dec_opt o) [
+  | inl y ↦ subst (λ q. Keeps R (elim q [ | some x ↦ f x | none ↦ z ])) (sym y.1) (hf y.0 y.1)
+  | inr n0 ↦ subst (λ q. Keeps R (elim q [ | some x ↦ f x | none ↦ z ])) (sym n0) hz
+]
+
+-- ---- The steps
+
+pub has-append-inv : (c : ℕ) (l : List ℕ) (x : ℕ) → has c (l ++ (x ∷ [])) ≡ true → (has c l ≡ true) ⊎ (c ≡ x)
+has-append-inv c [] x h = inr (grind (h))
+has-append-inv c (y ∷ ys) x h = elim (dec (eqb c y)) [
+  | inl e ↦ inl (grind (e))
+  | inr ne ↦ elim (has-append-inv c ys x (grind (ne, h))) [ | inl a ↦ inl (grind (ne, a)) | inr b ↦ inr b ]
+]
+
+-- Adding part `c` for binder `j` adds just that.
+pub keeps-add_cov-w : (j c : ℕ) → Keeps (WR (λ k c2. (k ≡ j) × (c2 ≡ c))) (sm.add_cov j c)
+keeps-add_cov-w j c s = elim (dec_opt (get_elem? s.1 j)) [
+  | inl y ↦
+    let e : sm.add_cov j c s ≡ (done tt, (s.0, set s.1 j (y.0 ++ (c ∷ [])))) =
+      ap (λ o. elim o [ | some l ↦ (done tt, (s.0, set s.1 j (l ++ (c ∷ [])))) | none ↦ (stop tt, s) ]) y.1 in
+    let jl : j < length s.1 = at_bound s.1 j y.1 in
+    let r : WR (λ k c2. (k ≡ j) × (c2 ≡ c)) s (s.0, set s.1 j (y.0 ++ (c ∷ []))) =
+      λ k x h. elim (dec (eqb k j)) [
+        | inl kj ↦
+          let kj2 : k ≡ j = grind (kj) in
+          let at : get_elem? (set s.1 j (y.0 ++ (c ∷ []))) k ≡ some (y.0 ++ (c ∷ [])) =
+            subst (λ i. get_elem? (set s.1 j (y.0 ++ (c ∷ []))) i ≡ some (y.0 ++ (c ∷ []))) (sym kj2) (at_set_same s.1 j (y.0 ++ (c ∷ [])) jl) in
+          let ly : h.0 ≡ y.0 ++ (c ∷ []) = grind (h.1, at) in
+          elim (has-append-inv x y.0 c (subst (λ l. has x l ≡ true) ly h.2)) [
+            | inl a ↦ inl (y.0, subst (λ i. get_elem? s.1 i ≡ some y.0) (sym kj2) y.1, a)
+            | inr b ↦ inr (kj2, b)
+          ]
+        | inr nk ↦ inl (h.0, sym (at_set_other s.1 j k (y.0 ++ (c ∷ [])) (λ q. grind (nk, q))) ∙ h.1, h.2)
+      ] in
+    subst (λ q. WR (λ k c2. (k ≡ j) × (c2 ≡ c)) s q.1) (sym e) r
+  | inr n0 ↦
+    let e : sm.add_cov j c s ≡ (stop tt, s) =
+      ap (λ o. elim o [ | some l ↦ (done tt, (s.0, set s.1 j (l ++ (c ∷ [])))) | none ↦ (stop tt, s) ]) n0 in
+    subst (λ q. WR (λ k c2. (k ≡ j) × (c2 ≡ c)) s q.1) (sym e) (λ k x h. inl h)
+]
+
+-- A pin leaves the covariant parts as they were.
+pub pin_with-covs : (st : List Node) (ds : List Decl) (k : ℕ) (p : Param) (o : Option (Option Param)) (s : sm.Cons)
+    → (sm.pin_with st ds k p o s).1.1 ≡ s.1
+pin_with-covs st ds k p (some (some q)) s = elim (dec (same_param st ds q p)) [
+  | inl a ↦ grind (a)
+  | inr b ↦ grind (b)
+]
+pin_with-covs st ds k p (some none) s = refl
+pin_with-covs st ds k p none s = refl
+
+pub keeps-add_pin-w : (W : ℕ → ℕ → Type 0) (st : List Node) (ds : List Decl) (k : ℕ) (p : Param) → Keeps (WR W) (sm.add_pin st ds k p)
+keeps-add_pin-w W st ds k p s j c h =
+  inl (subst (λ l. (l2 : List ℕ) × (get_elem? l j ≡ some l2) × (has c l2 ≡ true)) (pin_with-covs st ds k p (get_elem? s.0 k) s) h)
+
+pub keeps-param-node-w : (W : ℕ → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) (q : Param)
+    (nd : gstore-GNode) → flat_node n nd ≡ true
+    → Keeps (WR W) (sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds true q nd)
+keeps-param-node-w W f st ds g n q (Closed c) fl = keeps-ret-w W
+keeps-param-node-w W f st ds g n q (BVar k) fl = keeps-add_pin-w W st ds k q
+keeps-param-node-w W f st ds g n q nd fl = absurd (grind (fl))
+
+-- A flat parameter, matched invariantly, only pins.
+pub keeps-param-w : (W : ℕ → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) (q : Param) (y : ℕ)
+    → flat_arg n g (GTy y) ≡ true → Keeps (WR W) (sm.match_at f st ds g true q y)
+keeps-param-w W zero st ds g n q y fl = keeps-fail-w W
+keeps-param-w W (suc f) st ds g n q y fl =
+  keeps-opt-eq (WR W) (get_elem? g y) (λ x. sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds true q x) sm.fail_m
+    (λ x e. keeps-param-node-w W f st ds g n q x (sym (ap (λ o. elim o [ | some x2 ↦ flat_node n x2 | none ↦ false ]) e) ∙ fl))
+    (keeps-fail-w W)
+
+pub keeps-params-w : (W : ℕ → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ)
+    (qs : List Param) (xs : List gstore-GArg) → flat_args n g xs ≡ true
+    → Keeps (WR W) (sm.match_params (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) qs xs)
+keeps-params-w W f st ds g n [] [] fl = keeps-ret-w W
+keeps-params-w W f st ds g n [] (x ∷ xs) fl = keeps-fail-w W
+keeps-params-w W f st ds g n (q ∷ qs) [] fl = keeps-fail-w W
+keeps-params-w W f st ds g n (q ∷ qs) (GTy y ∷ xs) fl =
+  wr-bind W W W (λ k c a. a) (λ k c a. a) (sm.match_at f st ds g true q y)
+    (λ u. sm.match_params (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) qs xs)
+    (keeps-param-w W f st ds g n q y (and-l (flat_arg n g (GTy y)) (flat_args n g xs) fl))
+    (λ u. keeps-params-w W f st ds g n qs xs (and-r (flat_arg n g (GTy y)) (flat_args n g xs) fl))
+keeps-params-w W f st ds g n (q ∷ qs) (GInt b ∷ xs) fl = keeps-params-w W f st ds g n qs xs (and-r (flat_arg n g (GInt b)) (flat_args n g xs) fl)
+keeps-params-w W f st ds g n (q ∷ qs) (GBool b ∷ xs) fl = keeps-params-w W f st ds g n qs xs (and-r (flat_arg n g (GBool b)) (flat_args n g xs) fl)
+keeps-params-w W f st ds g n (q ∷ qs) (GSym b ∷ xs) fl = keeps-params-w W f st ds g n qs xs (and-r (flat_arg n g (GSym b)) (flat_args n g xs) fl)
+
+-- ---- Values of concrete types
+
+-- A tuple of values of the elements is a value of the tuple type.
+pub tuple-intro : (st : List Node) (ds : List Decl) → WellFormed st → (c : ℕ) (ys : List ℕ) → get_elem? st c ≡ some (Tuple ys)
+    → (us : Values) → each (λ w k. memA st ds w k) us ys ≡ true → memA st ds (tuple us) c ≡ true
+tuple-intro st ds wf c ys at us e =
+  let M1 : Value → ℕ → Bool = λ w k. member (teq st ds) (length st - 1) st ds w k in
+  let mc = mem-at (teq st ds) st ds (tuple us) c (Tuple ys) at in
+  let cl : c < length st = at_bound st c at in
+  let below : all_below ys c ≡ true = wf c (Tuple ys) at in
+  let ext : each M1 us ys ≡ each (λ w k. memA st ds w k) us ys =
+    each-ext M1 (λ w k. memA st ds w k) c us ys below
+      (λ w y yl. member-ext (teq st ds) (length st - 1) (length st) st st ds wf (prefix-refl st) y (omega (yl, cl)) (omega (yl, cl)) (omega (yl, cl)) w) in
+  mc ∙ ext ∙ e
+
+-- What a concrete type's inhabitant needs of the store.
+abbrev pub Inhabits : List Node → List Decl → Type 0
+Inhabits st ds = WellFormed st × SupAbstract ds × (decl_abstract ds builtins-TYPEOFBOTTOM ≡ false)
+
+abbrev pub Inhabited : List Node → List Decl → ℕ → Type 0
+Inhabited st ds c = (v : Value) × (valid ds v ≡ true) × (memA st ds v c ≡ true)
+
+abbrev pub InhabitedAll : List Node → List Decl → List ℕ → Type 0
+InhabitedAll st ds ys = (us : Values) × (valid_all ds us ≡ true) × (each (λ w k. memA st ds w k) us ys ≡ true)
+
+pub inhabited-all : (st : List Node) (ds : List Decl) (P : ℕ → Bool) → ((y : ℕ) → P y ≡ true → Inhabited st ds y)
+    → (ys : List ℕ) → all_by P ys ≡ true → InhabitedAll st ds ys
+inhabited-all st ds P H [] a = (vnil, refl, refl)
+inhabited-all st ds P H (y ∷ ys) a =
+  let h = H y (and-l (P y) (all_by P ys) a) in
+  let r = inhabited-all st ds P H ys (and-r (P y) (all_by P ys) a) in
+  (vcons h.0 r.0, grind (h.1, r.1), grind (h.2, r.2))
+
+pub concrete-inhabited-node : (st : List Node) (ds : List Decl) → Inhabits st ds → (F c : ℕ) (sc : Node) → get_elem? st c ≡ some sc
+    → concrete_node (λ k. concrete F st ds k) ds sc ≡ true → ((y : ℕ) → concrete F st ds y ≡ true → Inhabited st ds y)
+    → Inhabited st ds c
+concrete-inhabited-node st ds ih0 F c (Nominal d) at cn ih =
+  let na : decl_abstract ds d ≡ false = grind (cn) in
+  let mc = mem-at (teq st ds) st ds vbot c (Nominal d) at in
+  let mi = mem-at (teq st ds) st ds (inst d) c (Nominal d) at in
+  elim (dec_opt (get_elem? ds d)) [
+    | inl yd ↦
+      let dl : d < length ds = at_bound ds d yd.1 in
+      elim (dec (eqb d builtins-TYPEOFBOTTOM)) [
+        | inl e ↦
+          let de : d ≡ builtins-TYPEOFBOTTOM = grind (e) in
+          let tl : ltb builtins-TYPEOFBOTTOM (length ds) ≡ true = grind (de, dl) in
+          (vbot, tl, mc ∙ subst (λ x. nominal_le ds builtins-TYPEOFBOTTOM x ≡ true) (sym de) (reaches-self (length ds) ds builtins-TYPEOFBOTTOM))
+        | inr ne ↦ elim (dec (nominal_le ds d builtins-TYPEOFBOTTOM)) [
+          | inl r ↦ elim (reaches-leaf (length ds) ds ih0.1 d builtins-TYPEOFBOTTOM r) [
+            | inl de ↦ absurd (grind (ne, de))
+            | inr ab ↦ absurd (grind (ab, ih0.2))
+          ]
+          | inr nr ↦ (inst d, grind (dl, nr), mi ∙ reaches-self (length ds) ds d)
+        ]
+      ]
+    | inr n0 ↦ absurd (grind (na, n0))
+  ]
+concrete-inhabited-node st ds ih0 F c (Tuple ys) at cn ih =
+  let r = inhabited-all st ds (λ k. concrete F st ds k) ih ys cn in
+  (tuple r.0, r.1, tuple-intro st ds ih0.0 c ys at r.0 r.2)
+concrete-inhabited-node st ds ih0 F c sc at cn ih = absurd (grind (cn))
+
+-- A concrete type has a value.
+pub concrete-inhabited : (st : List Node) (ds : List Decl) → Inhabits st ds → (F c : ℕ) → concrete F st ds c ≡ true → Inhabited st ds c
+concrete-inhabited st ds ih0 zero c cc = absurd (grind (cc))
+concrete-inhabited st ds ih0 (suc F) c cc = elim (dec_opt (get_elem? st c)) [
+  | inl y ↦
+    let cn : concrete_node (λ k. concrete F st ds k) ds y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ concrete_node (λ k. concrete F st ds k) ds x | none ↦ false ]) y.1) ∙ cc in
+    concrete-inhabited-node st ds ih0 F c y.0 y.1 cn (concrete-inhabited st ds ih0 F)
+  | inr n0 ↦ absurd (grind (cc, n0))
+]
+
+-- ---- Witnessed parts
+
+-- Each value `w` of part `c` is the part at binder `k` of some value of `y`, matched against handle `x`.
+abbrev pub Wit : List Node → List Decl → ℕ → List gstore-GNode → ℕ → ℕ → ℕ → ℕ → Type 0
+Wit st ds f g x y k c = (w : Value) → valid ds w ≡ true → memA st ds w c ≡ true
+  → (v : Value) × (valid ds v ≡ true) × (memA st ds v y ≡ true) × cov_at f g x k v w
+
+-- The same for a tuple's elements `ys` against `xs`, and against `xs` then a tail `t`.
+abbrev pub WitL : List Node → List Decl → ℕ → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ → Type 0
+WitL st ds f g ys xs k c = (w : Value) → valid ds w ≡ true → memA st ds w c ≡ true
+  → (us : Values) × (valid_all ds us ≡ true) × (each (λ u j. memA st ds u j) us ys ≡ true) × cov_list (λ x u. cov_at f g x k u w) us xs
+
+abbrev pub WitT : List Node → List Decl → ℕ → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ → ℕ → Type 0
+WitT st ds f g ys xs t k c = (w : Value) → valid ds w ≡ true → memA st ds w c ≡ true
+  → (us : Values) × (valid_all ds us ≡ true) × (each (λ u j. memA st ds u j) us ys ≡ true) × cov_then (λ x u. cov_at f g x k u w) us xs t
+
+-- What the match at fuel `f` keeps, for the induction.
+abbrev pub WitOk : ℕ → List Node → List Decl → List gstore-GNode → ℕ → Type 0
+WitOk f st ds g n = (c h F : ℕ) → frag f g n h ≡ true → concrete F st ds c ≡ true
+  → Keeps (WR (Wit st ds f g h c)) (sm.match_at f st ds g false (Ty c) h)
+
+pub list-witnessed : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) → Inhabits st ds → WitOk f st ds g n
+    → (ys xs : List ℕ) (F : ℕ) → all_by (λ k. frag f g n k) xs ≡ true → all_by (λ k. concrete F st ds k) ys ≡ true
+    → Keeps (WR (WitL st ds f g ys xs)) (sm.match_list (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys xs)
+list-witnessed f st ds g n ih0 ih [] [] F fr cr = keeps-ret-w (WitL st ds f g [] [])
+list-witnessed f st ds g n ih0 ih [] (x ∷ xs) F fr cr = keeps-fail-w (WitL st ds f g [] (x ∷ xs))
+list-witnessed f st ds g n ih0 ih (a ∷ ys) [] F fr cr = keeps-fail-w (WitL st ds f g (a ∷ ys) [])
+list-witnessed f st ds g n ih0 ih (a ∷ ys) (x ∷ xs) F fr cr =
+  let ca : concrete F st ds a ≡ true = and-l (concrete F st ds a) (all_by (λ k. concrete F st ds k) ys) cr in
+  let cs : all_by (λ k. concrete F st ds k) ys ≡ true = and-r (concrete F st ds a) (all_by (λ k. concrete F st ds k) ys) cr in
+  let fx : frag f g n x ≡ true = and-l (frag f g n x) (all_by (λ k. frag f g n k) xs) fr in
+  let fs : all_by (λ k. frag f g n k) xs ≡ true = and-r (frag f g n x) (all_by (λ k. frag f g n k) xs) fr in
+  wr-bind (Wit st ds f g x a) (WitL st ds f g ys xs) (WitL st ds f g (a ∷ ys) (x ∷ xs))
+    (λ k c W w vw mw.
+      let r = W w vw mw in
+      let rest = inhabited-all st ds (λ j. concrete F st ds j) (concrete-inhabited st ds ih0 F) ys cs in
+      (vcons r.0 rest.0, grind (r.1, rest.1), grind (r.2, rest.2), inl r.3))
+    (λ k c W w vw mw.
+      let r = W w vw mw in
+      let hd = concrete-inhabited st ds ih0 F a ca in
+      (vcons hd.0 r.0, grind (hd.1, r.1), grind (hd.2, r.2), inr r.3))
+    (sm.match_at f st ds g false (Ty a) x) (λ u. sm.match_list (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys xs)
+    (ih a x F fx ca) (λ u. list-witnessed f st ds g n ih0 ih ys xs F fs cs)
+
+pub front-witnessed : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) → Inhabits st ds → WitOk f st ds g n
+    → (ys xs : List ℕ) (t F : ℕ) → all_by (λ k. frag f g n k) xs ≡ true → frag f g n t ≡ true → all_by (λ k. concrete F st ds k) ys ≡ true
+    → Keeps (WR (WitT st ds f g ys xs t)) (sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys xs t)
+front-witnessed f st ds g n ih0 ih [] [] t F fr ft cr = keeps-ret-w (WitT st ds f g [] [] t)
+front-witnessed f st ds g n ih0 ih [] (x ∷ xs) t F fr ft cr = keeps-fail-w (WitT st ds f g [] (x ∷ xs) t)
+front-witnessed f st ds g n ih0 ih (a ∷ ys) [] t F fr ft cr =
+  let ca : concrete F st ds a ≡ true = and-l (concrete F st ds a) (all_by (λ k. concrete F st ds k) ys) cr in
+  let cs : all_by (λ k. concrete F st ds k) ys ≡ true = and-r (concrete F st ds a) (all_by (λ k. concrete F st ds k) ys) cr in
+  wr-bind (Wit st ds f g t a) (WitT st ds f g ys [] t) (WitT st ds f g (a ∷ ys) [] t)
+    (λ k c W w vw mw.
+      let r = W w vw mw in
+      let rest = inhabited-all st ds (λ j. concrete F st ds j) (concrete-inhabited st ds ih0 F) ys cs in
+      (vcons r.0 rest.0, grind (r.1, rest.1), grind (r.2, rest.2), inl r.3))
+    (λ k c W w vw mw.
+      let r = W w vw mw in
+      let hd = concrete-inhabited st ds ih0 F a ca in
+      (vcons hd.0 r.0, grind (hd.1, r.1), grind (hd.2, r.2), inr r.3))
+    (sm.match_at f st ds g false (Ty a) t) (λ u. sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys [] t)
+    (ih a t F ft ca) (λ u. front-witnessed f st ds g n ih0 ih ys [] t F fr ft cs)
+front-witnessed f st ds g n ih0 ih (a ∷ ys) (x ∷ xs) t F fr ft cr =
+  let ca : concrete F st ds a ≡ true = and-l (concrete F st ds a) (all_by (λ k. concrete F st ds k) ys) cr in
+  let cs : all_by (λ k. concrete F st ds k) ys ≡ true = and-r (concrete F st ds a) (all_by (λ k. concrete F st ds k) ys) cr in
+  let fx : frag f g n x ≡ true = and-l (frag f g n x) (all_by (λ k. frag f g n k) xs) fr in
+  let fs : all_by (λ k. frag f g n k) xs ≡ true = and-r (frag f g n x) (all_by (λ k. frag f g n k) xs) fr in
+  wr-bind (Wit st ds f g x a) (WitT st ds f g ys xs t) (WitT st ds f g (a ∷ ys) (x ∷ xs) t)
+    (λ k c W w vw mw.
+      let r = W w vw mw in
+      let rest = inhabited-all st ds (λ j. concrete F st ds j) (concrete-inhabited st ds ih0 F) ys cs in
+      (vcons r.0 rest.0, grind (r.1, rest.1), grind (r.2, rest.2), inl r.3))
+    (λ k c W w vw mw.
+      let r = W w vw mw in
+      let hd = concrete-inhabited st ds ih0 F a ca in
+      (vcons hd.0 r.0, grind (hd.1, r.1), grind (hd.2, r.2), inr r.3))
+    (sm.match_at f st ds g false (Ty a) x) (λ u. sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys xs t)
+    (ih a x F fx ca) (λ u. front-witnessed f st ds g n ih0 ih ys xs t F fs ft cs)
+
+-- ---- The match
+
+abbrev pub WitN : List Node → List Decl → ℕ → List gstore-GNode → gstore-GNode → ℕ → ℕ → ℕ → Type 0
+WitN st ds f g nd y k c = (w : Value) → valid ds w ≡ true → memA st ds w c ≡ true
+  → (v : Value) × (valid ds v ≡ true) × (memA st ds v y ≡ true) × cov_node (λ x u. cov_at f g x k u w) k v w nd
+
+-- A concrete tuple type's elements are concrete.
+pub concrete-elems : (st : List Node) (ds : List Decl) (F c : ℕ) (ys : List ℕ) → concrete F st ds c ≡ true
+    → get_elem? st c ≡ some (Tuple ys) → (F' : ℕ) × (all_by (λ k. concrete F' st ds k) ys ≡ true)
+concrete-elems st ds zero c ys cc at = absurd (grind (cc))
+concrete-elems st ds (suc F) c ys cc at =
+  (F, sym (ap (λ o. elim o [ | some x ↦ concrete_node (λ k. concrete F st ds k) ds x | none ↦ false ]) at) ∙ cc)
+
+pub tuple-node-witnessed : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) → Inhabits st ds → WitOk f st ds g n
+    → (c F : ℕ) (zs : List ℕ) → concrete F st ds c ≡ true → all_by (λ k. frag f g n k) zs ≡ true
+    → (sc : Node) → get_elem? st c ≡ some sc
+    → Keeps (WR (WitN st ds f g (GTuple zs) c)) (sm.match_tuple (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false sc zs)
+tuple-node-witnessed f st ds g n ih0 ih c F zs cc fr (Tuple ys) at =
+  let ce = concrete-elems st ds F c ys cc at in
+  wr-weaken (WitL st ds f g ys zs) (WitN st ds f g (GTuple zs) c)
+    (λ k c2 W w vw mw. let r = W w vw mw in (tuple r.0, r.1, tuple-intro st ds ih0.0 c ys at r.0 r.2, r.3))
+    (sm.match_list (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys zs)
+    (list-witnessed f st ds g n ih0 ih ys zs ce.0 fr ce.1)
+tuple-node-witnessed f st ds g n ih0 ih c F zs cc fr sc at = keeps-fail-w (WitN st ds f g (GTuple zs) c)
+
+pub vararg-node-witnessed : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) → Inhabits st ds → WitOk f st ds g n
+    → (c F : ℕ) (zs : List ℕ) (t : ℕ) → concrete F st ds c ≡ true → all_by (λ k. frag f g n k) zs ≡ true → frag f g n t ≡ true
+    → (sc : Node) → get_elem? st c ≡ some sc
+    → Keeps (WR (WitN st ds f g (GVararg zs t) c)) (sm.match_vararg (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false sc zs t)
+vararg-node-witnessed f st ds g n ih0 ih c F zs t cc fr ft (Tuple ys) at =
+  let ce = concrete-elems st ds F c ys cc at in
+  wr-weaken (WitT st ds f g ys zs t) (WitN st ds f g (GVararg zs t) c)
+    (λ k c2 W w vw mw. let r = W w vw mw in (tuple r.0, r.1, tuple-intro st ds ih0.0 c ys at r.0 r.2, r.3))
+    (sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys zs t)
+    (front-witnessed f st ds g n ih0 ih ys zs t ce.0 fr ft ce.1)
+vararg-node-witnessed f st ds g n ih0 ih c F zs t cc fr ft sc at = keeps-fail-w (WitN st ds f g (GVararg zs t) c)
+
+pub decl-witnessed : (W : ℕ → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ)
+    (xs : List gstore-GArg) → flat_args n g xs ≡ true → (o : Option Decl)
+    → Keeps (WR W) (sm.match_decl (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) o xs)
+decl-witnessed W f st ds g n xs fl (some dd) = keeps-params-w W f st ds g n (Decl.params dd) xs fl
+decl-witnessed W f st ds g n xs fl none = keeps-fail-w W
+
+pub app-witnessed : (W : ℕ → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n w : ℕ)
+    (xs : List gstore-GArg) → flat_args n g xs ≡ true → (m : Node)
+    → Keeps (WR W) (sm.match_app (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) ds w m xs)
+app-witnessed W f st ds g n w xs fl (Nominal d) =
+  keeps-opt-eq (WR W) (sm.ancestor_of (length ds) ds w d) (λ e. sm.match_decl (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) (get_elem? ds e) xs)
+    sm.fail_m (λ e q. decl-witnessed W f st ds g n xs fl (get_elem? ds e)) (keeps-fail-w W)
+app-witnessed W f st ds g n w xs fl m = keeps-fail-w W
+
+pub node-witnessed : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) → Inhabits st ds → WitOk f st ds g n
+    → (c F : ℕ) (nd : gstore-GNode) → frag_node (λ k. frag f g n k) (ltb 0 f) n g nd ≡ true → concrete F st ds c ≡ true
+    → Keeps (WR (WitN st ds f g nd c)) (sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds false (Ty c) nd)
+node-witnessed f st ds g n ih0 ih c F (Closed a) fr cc = keeps-ret-w (WitN st ds f g (Closed a) c)
+node-witnessed f st ds g n ih0 ih c F (BVar j) fr cc =
+  wr-weaken (λ k c2. (k ≡ j) × (c2 ≡ c)) (WitN st ds f g (BVar j) c)
+    (λ k c2 e w vw mw. (w, vw, subst (λ x. memA st ds w x ≡ true) e.1 mw, (sym e.0, refl)))
+    (sm.add_cov j c) (keeps-add_cov-w j c)
+node-witnessed f st ds g n ih0 ih c F (GTuple zs) fr cc =
+  keeps-opt-eq (WR (WitN st ds f g (GTuple zs) c)) (get_elem? st c)
+    (λ m. sm.match_tuple (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false m zs) sm.fail_m
+    (λ m e. tuple-node-witnessed f st ds g n ih0 ih c F zs cc fr m e) (keeps-fail-w (WitN st ds f g (GTuple zs) c))
+node-witnessed f st ds g n ih0 ih c F (GVararg zs t) fr cc =
+  keeps-opt-eq (WR (WitN st ds f g (GVararg zs t) c)) (get_elem? st c)
+    (λ m. sm.match_vararg (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false m zs t) sm.fail_m
+    (λ m e. vararg-node-witnessed f st ds g n ih0 ih c F zs t cc
+      (and-l (all_by (λ k. frag f g n k) zs) (frag f g n t) fr) (and-r (all_by (λ k. frag f g n k) zs) (frag f g n t) fr) m e)
+    (keeps-fail-w (WitN st ds f g (GVararg zs t) c))
+node-witnessed f st ds g n ih0 ih c F (App w xs) fr cc =
+  keeps-opt-eq (WR (WitN st ds f g (App w xs) c)) (get_elem? st c)
+    (λ m. sm.match_app (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) ds w m xs) sm.fail_m
+    (λ m e. app-witnessed (WitN st ds f g (App w xs) c) f st ds g n w xs
+      (and-r (ltb 0 f && not (eqb w NO_WRAPPER)) (flat_args n g xs) fr) m)
+    (keeps-fail-w (WitN st ds f g (App w xs) c))
+node-witnessed f st ds g n ih0 ih c F nd fr cc = keeps-fail-w (WitN st ds f g nd c)
+
+-- Every part the match adds is witnessed by a value of the left side.
+pub match-witnessed : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) → Inhabits st ds → WitOk f st ds g n
+match-witnessed zero st ds g n ih0 c h F fr cc = keeps-fail-w (Wit st ds zero g h c)
+match-witnessed (suc f) st ds g n ih0 c h F fr cc =
+  keeps-opt-eq (WR (Wit st ds (suc f) g h c)) (get_elem? g h)
+    (λ x. sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds false (Ty c) x) sm.fail_m
+    (λ x e.
+      let fn : frag_node (λ k. frag f g n k) (ltb 0 f) n g x ≡ true =
+        sym (ap (λ o. elim o [ | some x2 ↦ frag_node (λ k. frag f g n k) (ltb 0 f) n g x2 | none ↦ false ]) e) ∙ fr in
+      wr-weaken (WitN st ds f g x c) (Wit st ds (suc f) g h c)
+        (λ k c2 W w vw mw. let r = W w vw mw in
+          (r.0, r.1, r.2, subst (λ T. T) (sym (ap (λ o. elim o [ | some x2 ↦ cov_node (λ x3 u. cov_at f g x3 k u w) k r.0 w x2 | none ↦ ⊥ ]) e)) r.3))
+        (sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds false (Ty c) x)
+        (node-witnessed f st ds g n ih0 (match-witnessed f st ds g n ih0) c F x fn cc))
+    (keeps-fail-w (Wit st ds (suc f) g h c))
+
+-- ---- A part at a covariant binder is in the binder's value
+
+pub cov-in-list : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (k : ℕ) (w : Value)
+    → ((x : ℕ) (u : Value) → memG f st ds g ρ σ u x → cov_at f g x k u w → in_bv st ds σ k w)
+    → (us : Values) (xs : List ℕ) → eachG (λ s u j. memG f st ds g ρ s u j) σ us xs → cov_list (λ x u. cov_at f g x k u w) us xs
+    → in_bv st ds σ k w
+cov-in-list f st ds g ρ σ k w ih vnil xs m c = absurd c
+cov-in-list f st ds g ρ σ k w ih (vcons u us) [] m c = absurd c
+cov-in-list f st ds g ρ σ k w ih (vcons u us) (x ∷ xs) m c = elim c [
+  | inl a ↦ ih x u m.0 a
+  | inr b ↦ cov-in-list f st ds g ρ σ k w ih us xs m.1 b
+]
+
+pub cov-in-all : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (k : ℕ) (w : Value)
+    → ((x : ℕ) (u : Value) → memG f st ds g ρ σ u x → cov_at f g x k u w → in_bv st ds σ k w)
+    → (us : Values) (t : ℕ) → allG (λ s u j. memG f st ds g ρ s u j) σ us t → cov_then (λ x u. cov_at f g x k u w) us [] t
+    → in_bv st ds σ k w
+cov-in-all f st ds g ρ σ k w ih vnil t m c = absurd c
+cov-in-all f st ds g ρ σ k w ih (vcons u us) t m c = elim c [
+  | inl a ↦ ih t u m.0 a
+  | inr b ↦ cov-in-all f st ds g ρ σ k w ih us t m.1 b
+]
+
+pub cov-in-then : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (k : ℕ) (w : Value)
+    → ((x : ℕ) (u : Value) → memG f st ds g ρ σ u x → cov_at f g x k u w → in_bv st ds σ k w)
+    → (us : Values) (xs : List ℕ) (t : ℕ) → each_thenG (λ s u j. memG f st ds g ρ s u j) σ us xs t
+    → cov_then (λ x u. cov_at f g x k u w) us xs t → in_bv st ds σ k w
+cov-in-then f st ds g ρ σ k w ih us [] t m c = cov-in-all f st ds g ρ σ k w ih us t m c
+cov-in-then f st ds g ρ σ k w ih vnil (x ∷ xs) t m c = absurd c
+cov-in-then f st ds g ρ σ k w ih (vcons u us) (x ∷ xs) t m c = elim c [
+  | inl a ↦ ih x u m.0 a
+  | inr b ↦ cov-in-then f st ds g ρ σ k w ih us xs t m.1 b
+]
+
+pub cov-in-node : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (k : ℕ) (w : Value)
+    → ((x : ℕ) (u : Value) → memG f st ds g ρ σ u x → cov_at f g x k u w → in_bv st ds σ k w)
+    → (v : Value) (nd : gstore-GNode) → memG_node (λ s u j. memG f st ds g ρ s u j) st ds g ρ σ v nd
+    → cov_node (λ x u. cov_at f g x k u w) k v w nd → in_bv st ds σ k w
+cov-in-node f st ds g ρ σ k w ih v (BVar j) m c =
+  subst (λ i. in_bv st ds σ i w) c.0 (subst (λ u. in_bv st ds σ j u) c.1 m)
+cov-in-node f st ds g ρ σ k w ih (tuple us) (GTuple xs) m c = cov-in-list f st ds g ρ σ k w ih us xs m c
+cov-in-node f st ds g ρ σ k w ih (tuple us) (GVararg xs t) m c = cov-in-then f st ds g ρ σ k w ih us xs t m c
+cov-in-node f st ds g ρ σ k w ih v nd m c = absurd c
+
+-- A value's part at binder `k`'s covariant occurrence is a value of `k` under the value's binder values.
+pub cov-in : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (k : ℕ) (w : Value)
+    → (h : ℕ) (v : Value) → memG f st ds g ρ σ v h → cov_at f g h k v w → in_bv st ds σ k w
+cov-in zero st ds g ρ σ k w h v m c = absurd m
+cov-in (suc f) st ds g ρ σ k w h v m c = elim (dec_opt (get_elem? g h)) [
+  | inl yy ↦
+    let mn = subst (λ T. T) (ap (λ o. elim o [ | some x ↦ memG_node (λ s u j. memG f st ds g ρ s u j) st ds g ρ σ v x | none ↦ ⊥ ]) yy.1) m in
+    let cn = subst (λ T. T) (ap (λ o. elim o [ | some x ↦ cov_node (λ x2 u. cov_at f g x2 k u w) k v w x | none ↦ ⊥ ]) yy.1) c in
+    cov-in-node f st ds g ρ σ k w (λ x u. cov-in f st ds g ρ σ k w x u) v yy.0 mn cn
+  | inr n0 ↦ absurd (subst (λ T. T) (ap (λ o. elim o [ | some x ↦ memG_node (λ s u j. memG f st ds g ρ s u j) st ds g ρ σ v x | none ↦ ⊥ ]) n0) m)
+]
