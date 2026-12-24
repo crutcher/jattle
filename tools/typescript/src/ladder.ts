@@ -32,6 +32,7 @@
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
+import { CHECK_NAMES, CHECK_RUNGS, rungCalls } from "./checks.ts";
 import { drive, dropPanicMarks, dropPartialMarks, markPartial, restoreFn, splitPass, toStrict } from "./ladder_passes.ts";
 
 // ---- Crates and their dependencies
@@ -114,11 +115,7 @@ export function crateOf(file: string, all: Crate[]): Crate | undefined {
 
 export const RUNGS: [string, RegExp][] = [
   ["assert!", /(?<![\p{L}\p{N}_!])assert(_eq)?!\(/gu],
-  ["_panics", /(?<![\p{L}\p{N}_])assert_(that|fails)_panics!\(/gu],
-  ["_io", /(?<![\p{L}\p{N}_])expect_(that|true|fails)_io!\(/gu],
-  ["_why", /(?<![\p{L}\p{N}_])verify_that_why!\(/gu],
-  ["_pure", /(?<![\p{L}\p{N}_])(verify|expect)_(that|true|fails)_pure!\(/gu],
-  ["prove_", /(?<![\p{L}\p{N}_])prove_(that|true|fails)!\(/gu],
+  ...CHECK_RUNGS.map((r): [string, RegExp] => [r, rungCalls(r)]),
   ["body~", /(?<![\p{L}\p{N}_])(check_partial|check_types_partial)\(/gu],
   ["body", /(?:\.check\(\||(?<![\p{L}\p{N}_])check_types\()/gu],
 ];
@@ -277,9 +274,7 @@ export function proveUp(files: string[], rounds = 30): number {
 
 // ---- Imports
 
-const CHECKS = ["verify_that_pure", "verify_that_why", "expect_that_pure", "expect_that_io", "assert_that_panics",
-  "verify_true_pure", "expect_true_pure", "expect_true_io", "prove_that", "prove_true", "verify_fails_pure",
-  "expect_fails_pure", "expect_fails_io", "assert_fails_panics", "prove_fails"];
+const CHECKS = CHECK_NAMES;
 const TYPES = ["Env", "Failure", "Log", "Rng", "Recorder"];
 
 /** `text` with its first `use expect::{…}` naming the checks and runner types the rest uses, no others. */
