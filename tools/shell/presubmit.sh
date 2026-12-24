@@ -255,9 +255,21 @@ python3 tools/python/binary_check.py || fail "verne's binary differs from Julia 
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
-  for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
-    tools/python/difftest.py "$crate" --fuzz 5000 --seed 1 || fail "$crate differs from Julia"
+  # Side by side, PRESUBMIT_DIFFTESTS at a time (default: a quarter of the CPUs), each with its own Julia. The
+  # drivers are built already, by `bazel build //...`, so that no comparison waits for Bazel's lock on another.
+  crates=$(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print("\n".join(sorted(difftest.CRATES)))')
+  at_once=${PRESUBMIT_DIFFTESTS:-$((($(nproc) + 3) / 4))}
+  logs=$(mktemp -d)
+  # shellcheck disable=SC2016
+  echo "$crates" | xargs -P "$at_once" -I CRATE sh -c \
+    'tools/python/difftest.py "$1" --no-build --fuzz 5000 --seed 1 > "$2/$1.log" 2>&1; echo $? > "$2/$1.code"' sh CRATE "$logs" || true
+  differ=
+  for crate in $crates; do
+    cat "$logs/$crate.log"
+    [ "$(cat "$logs/$crate.code" 2> /dev/null)" = 0 ] || differ="$differ $crate"
   done
+  rm -rf "$logs"
+  [ -z "$differ" ] || fail "these differ from Julia, or didn't run:$differ"
 else
   echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
 fi
