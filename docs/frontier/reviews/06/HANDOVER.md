@@ -49,9 +49,12 @@ needed to check it, push it and go on.
 
    Then build `//crates/verne/eval`: `infer` hasn't been proved on `main` since #864.
 
+   Done on 2026-12-24, through `rfc/base` `e457179` (`main` at `8b1ec6a`): both conflicts resolved as above, and
+   `bazel test //crates/verne/eval //crates/verne/eval:eval_test` passed, `infer` proved.
+
 ## Not verified
 
-- **`infer` on current `main`:** see step 4.
+- ~~**`infer` on current `main`:** see step 4.~~ Proved on `8b1ec6a` (step 4).
 - **#944's cause** isn't traced. It should be before its ADR 0001 case is written.
 - **#918's fix** was tried by loading its two changes into rc1. No build has it.
 - **The ADR 0001 cases themselves:** proposed, not written, and no maintainer has agreed.
