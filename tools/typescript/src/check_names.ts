@@ -6,7 +6,8 @@
  * The checks are named for their environment: `verify_that_pure!`, `verify_that_why!`, `expect_that_pure!`,
  * `expect_that_io!`, `assert_that_panics!`, `verify_true_pure!`, `expect_true_pure!`, `expect_true_io!`, and
  * `prove_that!`/`prove_true!`. A bare `verify_that!`, `expect_that!`, `assert_that!`, `verify_true!` or
- * `expect_true!` is a name from before the qualifiers. A line that names googletest is exempt: googletest-rust's
+ * `expect_true!` is a name from before the qualifiers, as is `check`'s `check_all!` (now `check_all_pure!` and
+ * `check_all_io!`). A line that names googletest is exempt: googletest-rust's
  * own macros have the bare names. `adr/` keeps its words.
  *
  *     bun tools/typescript/src/check_names.ts
@@ -14,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 
-const BARE = /(?<![\p{L}\p{N}_$:])(verify_that|expect_that|assert_that|verify_true|expect_true)!/gu;
+const BARE = /(?<![\p{L}\p{N}_$:])(verify_that|expect_that|assert_that|verify_true|expect_true|check_all)!/gu;
 
 /** Each `path:line: name!` that names a check without its qualifier. */
 export function problems(path: string, text: string): string[] {
