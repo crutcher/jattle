@@ -43,9 +43,11 @@ drivers that evaluate depend on `eval` (#1098).
   that isn't a number in hex (`panics_only_if`). `read_all` and `write_all` are `#[partial]`, since they do
   IO; the rest is total.
 - **Not proved:** what `read_all` gives, and what `put_hex_bytes` writes. The drivers themselves are unproved.
-- **Tests** (`src/tests.rt`, #1189, #130): `lines`, `words` and the hex functions on examples, and two round
-  trips as properties, 500 cases each: a number through `put_nat` and `hex_nat`, and a text in Python's form
-  (no leading `0` digit, so maybe an odd number) through `hex_text`.
+- **Tests** (`src/tests.rt`, #1189, #130): `lines`, `words` and the hex functions on examples, and the round
+  trips as properties, 500 cases each: a number through `put_nat` and `hex_nat`, from capitals too; a word
+  through `put_word` and `hex_word`, and in decimal through `put_number`; a number's bytes through `hex_text`
+  and `put_hex_bytes`; and a text in Python's form (no leading `0` digit, so maybe an odd number) through
+  `hex_text`.
 - **Through the drivers:** every differential test (`tools/python/difftest.py CRATE`) sends its operands
   through `hex_nat`, `hex_word` or `hex_text`, and compares the answers with Julia's. A bug here shows as
   a difference in every crate at once.
