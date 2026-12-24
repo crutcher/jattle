@@ -1,0 +1,626 @@
+-- Membership as the store grows (#1302 T4, for #1230 layer 4d-v).
+--
+-- A value names types by handle (`tval k t`), and membership compares those handles by the store's
+-- `teq`, so a value's meaning moves with the store. Two values correspond (`VRel r`) when they have the
+-- same shape and related handles; with `r` the agreement of `teq` in a store and in one it grows into
+-- (`TeqAg`), corresponding values are members of the same old types (`member-rel`, `memA-rel`). Each
+-- value of either store has a partner in the other (`vrel-proj`, `vrel-emb`).
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌-◌, ◌+◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, builtins-TYPEOFBOTTOM
+from Rattle.types.specs.Sets use Value, Values, inst, tuple, foreign, tval, vbot, vnil, vcons, valid, valid_all, member, member_node,
+    mem, WellFormed, parts_below, all_below, any_part, each, all_of, each_then, has
+from Rattle.types.specs.Atoms use teq, Declared as DeclaredIn
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.GSets use memA, memG, memG_node, eachG, allG, each_thenG, sameG, param_eqG, params_eqG, in_app, in_decl
+from Rattle.types.specs.GMatch use frag, frag_node, flat_arg, flat_args, flat_node, cov_list, cov_then, cov_node, cov_at, inv_args, inv_node, inv_at
+from Rattle.types.types use gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym,
+    Param, Ty, Declared, IntValue, BoolValue, SymValue, NO_WRAPPER
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.GSets use Iff
+from Rattle.types.specs.Lemmas.GAgree use PIn
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Stable use Prefix, prefix-refl, member-ext, member_kinds-ext, lt-some
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Lemmas.Decision use member-none
+from Rattle.types.specs.Lemmas.Equal use teq-refl, trans-below
+from Rattle.types.specs.Lemmas.Grow use teq-ext
+from Rattle.types.specs.Lemmas.GIntern use Ext, Good, good-prefix
+from Rattle.types.specs.Lemmas.GSets use bool-ext
+from Rattle.types.specs.Lemmas.Instances use teq-symm
+from Rattle.types.specs.Lemmas.Decision use teq-out
+
+-- ---- Corresponding values
+
+unfoldable mutual
+  pub VRel : (ℕ → ℕ → Type 0) → Value → Value → Type 0
+  VRel r (inst d) (inst e) = d ≡ e
+  VRel r (tuple vs) (tuple ws) = VRels r vs ws
+  VRel r foreign foreign = ⊤
+  VRel r (tval k t) (tval j u) = (k ≡ j) × r t u
+  VRel r vbot vbot = ⊤
+  VRel r v w = ⊥
+  pub VRels : (ℕ → ℕ → Type 0) → Values → Values → Type 0
+  VRels r vnil vnil = ⊤
+  VRels r (vcons v vs) (vcons w ws) = VRel r v w × VRels r vs ws
+  VRels r vs ws = ⊥
+
+mutual
+  unfolding VRel
+  pub vrel-valid : (r : ℕ → ℕ → Type 0) (ds : List Decl) (v w : Value) → VRel r v w → valid ds v ≡ valid ds w
+  vrel-valid r ds (inst d) (inst e) h = ap (λ x. ltb x (length ds) && not (nominal_le ds x builtins-TYPEOFBOTTOM)) h
+  vrel-valid r ds (tuple vs) (tuple ws) h = vrels-valid r ds vs ws h
+  vrel-valid r ds foreign foreign h = refl
+  vrel-valid r ds (tval k t) (tval j u) h = ap (λ x. ltb x (length ds) && not (nominal_le ds x builtins-TYPEOFBOTTOM)) h.0
+  vrel-valid r ds vbot vbot h = refl
+  vrel-valid r ds v w h = absurd h
+  pub vrels-valid : (r : ℕ → ℕ → Type 0) (ds : List Decl) (vs ws : Values) → VRels r vs ws → valid_all ds vs ≡ valid_all ds ws
+  vrels-valid r ds vnil vnil h = refl
+  vrels-valid r ds (vcons v vs) (vcons w ws) h = grind (vrel-valid r ds v w h.0, vrels-valid r ds vs ws h.1)
+  vrels-valid r ds vs ws h = absurd h
+
+-- Values with their handles mapped.
+unfoldable mutual
+  pub vmap : (ℕ → ℕ) → Value → Value
+  vmap φ (inst d) = inst d
+  vmap φ (tuple vs) = tuple (vmaps φ vs)
+  vmap φ foreign = foreign
+  vmap φ (tval k t) = tval k (φ t)
+  vmap φ vbot = vbot
+  pub vmaps : (ℕ → ℕ) → Values → Values
+  vmaps φ vnil = vnil
+  vmaps φ (vcons v vs) = vcons (vmap φ v) (vmaps φ vs)
+
+mutual
+  unfolding VRel vmap
+  pub vrel-map-r : (r : ℕ → ℕ → Type 0) (φ : ℕ → ℕ) → ((t : ℕ) → r t (φ t)) → (v : Value) → VRel r v (vmap φ v)
+  vrel-map-r r φ h (inst d) = refl
+  vrel-map-r r φ h (tuple vs) = vrels-map-r r φ h vs
+  vrel-map-r r φ h foreign = tt
+  vrel-map-r r φ h (tval k t) = (refl, h t)
+  vrel-map-r r φ h vbot = tt
+  pub vrels-map-r : (r : ℕ → ℕ → Type 0) (φ : ℕ → ℕ) → ((t : ℕ) → r t (φ t)) → (vs : Values) → VRels r vs (vmaps φ vs)
+  vrels-map-r r φ h vnil = tt
+  vrels-map-r r φ h (vcons v vs) = (vrel-map-r r φ h v, vrels-map-r r φ h vs)
+
+mutual
+  unfolding VRel vmap
+  pub vrel-map-l : (r : ℕ → ℕ → Type 0) (φ : ℕ → ℕ) → ((t : ℕ) → r (φ t) t) → (v : Value) → VRel r (vmap φ v) v
+  vrel-map-l r φ h (inst d) = refl
+  vrel-map-l r φ h (tuple vs) = vrels-map-l r φ h vs
+  vrel-map-l r φ h foreign = tt
+  vrel-map-l r φ h (tval k t) = (refl, h t)
+  vrel-map-l r φ h vbot = tt
+  pub vrels-map-l : (r : ℕ → ℕ → Type 0) (φ : ℕ → ℕ) → ((t : ℕ) → r (φ t) t) → (vs : Values) → VRels r (vmaps φ vs) vs
+  vrels-map-l r φ h vnil = tt
+  vrels-map-l r φ h (vcons v vs) = (vrel-map-l r φ h v, vrels-map-l r φ h vs)
+
+-- ---- Membership of corresponding values
+
+-- `m` and `m'` agree on corresponding values, at handles below `h`.
+abbrev pub MAg : (ℕ → ℕ → Type 0) → (Value → ℕ → Bool) → (Value → ℕ → Bool) → ℕ → Type 0
+MAg r m m' h = (w w' : Value) (k : ℕ) → k < h → VRel r w w' → m w k ≡ m' w' k
+
+pub any-rel : (r : ℕ → ℕ → Type 0) (m m' : Value → ℕ → Bool) (h : ℕ) → MAg r m m' h → (v w : Value) → VRel r v w
+    → (xs : List ℕ) → all_below xs h ≡ true → any_part m v xs ≡ any_part m' w xs
+unfolding VRel
+any-rel r m m' h ag v w vr [] b = refl
+any-rel r m m' h ag v w vr (x ∷ xs) b = grind (ag v w x (grind (b)) vr, any-rel r m m' h ag v w vr xs (grind (b)))
+
+pub each-rel : (r : ℕ → ℕ → Type 0) (m m' : Value → ℕ → Bool) (h : ℕ) → MAg r m m' h → (vs ws : Values) → VRels r vs ws
+    → (xs : List ℕ) → all_below xs h ≡ true → each m vs xs ≡ each m' ws xs
+unfolding VRel
+each-rel r m m' h ag vnil vnil vr [] b = refl
+each-rel r m m' h ag vnil vnil vr (x ∷ xs) b = refl
+each-rel r m m' h ag (vcons v vs) (vcons w ws) vr [] b = refl
+each-rel r m m' h ag (vcons v vs) (vcons w ws) vr (x ∷ xs) b =
+  grind (ag v w x (grind (b)) vr.0, each-rel r m m' h ag vs ws vr.1 xs (grind (b)))
+each-rel r m m' h ag vs ws vr xs b = absurd vr
+
+pub all_of-rel : (r : ℕ → ℕ → Type 0) (m m' : Value → ℕ → Bool) (h : ℕ) → MAg r m m' h → (vs ws : Values) → VRels r vs ws
+    → (t : ℕ) → t < h → all_of m vs t ≡ all_of m' ws t
+unfolding VRel
+all_of-rel r m m' h ag vnil vnil vr t tl = refl
+all_of-rel r m m' h ag (vcons v vs) (vcons w ws) vr t tl = grind (ag v w t tl vr.0, all_of-rel r m m' h ag vs ws vr.1 t tl)
+all_of-rel r m m' h ag vs ws vr t tl = absurd vr
+
+pub each_then-rel : (r : ℕ → ℕ → Type 0) (m m' : Value → ℕ → Bool) (h : ℕ) → MAg r m m' h → (vs ws : Values) → VRels r vs ws
+    → (xs : List ℕ) (t : ℕ) → all_below xs h ≡ true → t < h → each_then m vs xs t ≡ each_then m' ws xs t
+unfolding VRel
+each_then-rel r m m' h ag vs ws vr [] t b tl = all_of-rel r m m' h ag vs ws vr t tl
+each_then-rel r m m' h ag vnil vnil vr (x ∷ xs) t b tl = refl
+each_then-rel r m m' h ag (vcons v vs) (vcons w ws) vr (x ∷ xs) t b tl =
+  grind (ag v w x (grind (b)) vr.0, each_then-rel r m m' h ag vs ws vr.1 xs t (grind (b)) tl)
+each_then-rel r m m' h ag vs ws vr (x ∷ xs) t b tl = absurd vr
+
+-- One node's membership, of corresponding values: the same, given agreement on its parts.
+pub node-rel : (r : ℕ → ℕ → Type 0) (m m' : Value → ℕ → Bool) (eqt eqt' : ℕ → ℕ → Bool) (ks ks' : ℕ → List ℕ) (ds : List Decl) (h : ℕ)
+    → MAg r m m' h → ((t t' u : ℕ) → r t t' → u < h → eqt t u ≡ eqt' t' u) → ((u : ℕ) → u < h → ks u ≡ ks' u)
+    → (n : Node) → parts_below n h ≡ true → (v w : Value) → VRel r v w → member_node m eqt ks ds v n ≡ member_node m' eqt' ks' ds w n
+unfolding VRel
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka Any pb v w vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka Bottom pb v w vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Union xs) pb v w vr = any-rel r m m' h ag v w vr xs pb
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Nominal e) pb (inst d) (inst d') vr = ap (λ x. nominal_le ds x e) vr
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Nominal e) pb (tuple vs) (tuple ws) vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Nominal e) pb foreign foreign vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Nominal e) pb (tval k t) (tval j u) vr = ap (λ x. nominal_le ds x e) vr.0
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Nominal e) pb vbot vbot vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Tuple xs) pb (inst d) (inst d') vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Tuple xs) pb (tuple vs) (tuple ws) vr = each-rel r m m' h ag vs ws vr xs pb
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Tuple xs) pb foreign foreign vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Tuple xs) pb (tval k t) (tval j u) vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Tuple xs) pb vbot vbot vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Vararg xs t) pb (inst d) (inst d') vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Vararg xs t) pb (tuple vs) (tuple ws) vr =
+  each_then-rel r m m' h ag vs ws vr xs t (grind (pb)) (grind (pb))
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Vararg xs t) pb foreign foreign vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Vararg xs t) pb (tval k t2) (tval j u) vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (Vararg xs t) pb vbot vbot vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeOf u) pb (inst d) (inst d') vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeOf u) pb (tuple vs) (tuple ws) vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeOf u) pb foreign foreign vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeOf u) pb (tval k t) (tval j t') vr =
+  let ul : u < h = grind (pb) in
+  grind (vr.0, ka u ul, ea t t' u vr.1 ul)
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeOf u) pb vbot vbot vr = ap (λ l. has builtins-TYPEOFBOTTOM l) (ka u (grind (pb)))
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeEgal k u) pb (inst d) (inst d') vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeEgal k u) pb (tuple vs) (tuple ws) vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeEgal k u) pb foreign foreign vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeEgal k u) pb (tval j t) (tval j' t') vr =
+  grind (vr.0, ea t t' u vr.1 (grind (pb)))
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka (TypeEgal k u) pb vbot vbot vr = refl
+node-rel r m m' eqt eqt' ks ks' ds h ag ea ka n pb v w vr = absurd vr
+
+-- Corresponding values are members of the same old types, in a store and in one it grows into, with
+-- the equalities agreeing on the related handles.
+pub member-rel : (r : ℕ → ℕ → Type 0) (eqt eqt' : ℕ → ℕ → Bool) (f : ℕ) (F s : List Node) (ds : List Decl) → WellFormed s → Prefix s F
+    → ((t t' u : ℕ) → r t t' → u < length s → eqt t u ≡ eqt' t' u) → (h : ℕ) → h < length s → (v w : Value) → VRel r v w
+    → member eqt f F ds v h ≡ member eqt' f s ds w h
+member-rel r eqt eqt' zero F s ds wf pre ea h hl v w vr = refl
+member-rel r eqt eqt' (suc f) F s ds wf pre ea h hl v w vr = elim (dec_opt (get_elem? s h)) [
+  | inl y ↦
+    let atF : get_elem? F h ≡ some y.0 = pre h hl ∙ y.1 in
+    let pb : parts_below y.0 h ≡ true = wf h y.0 y.1 in
+    ap (λ o. elim o [ | some x ↦ member_node (λ q j. member eqt f F ds q j) eqt (λ u. member_kinds F u) ds v x | none ↦ false ]) atF
+      ∙ node-rel r (λ q j. member eqt f F ds q j) (λ q j. member eqt' f s ds q j) eqt eqt' (λ u. member_kinds F u) (λ u. member_kinds s u) ds h
+          (λ q q' j jl qr. member-rel r eqt eqt' f F s ds wf pre ea j (omega (jl, hl)) q q' qr)
+          (λ t t' u tr ul. ea t t' u tr (omega (ul, hl)))
+          (λ u ul. member_kinds-ext s F wf pre u (omega (ul, hl)))
+          y.0 pb v w vr
+      ∙ sym (ap (λ o. elim o [ | some x ↦ member_node (λ q j. member eqt' f s ds q j) eqt' (λ u. member_kinds s u) ds w x | none ↦ false ]) y.1)
+  | inr n0 ↦ absurd (lt-some s h hl n0)
+]
+
+-- `teq` in the grown store at `t`, and in the old one at `t'`, agree on old handles.
+abbrev pub TeqAg : List Node → List Node → List Decl → ℕ → ℕ → Type 0
+TeqAg F s ds t t' = (u : ℕ) → u < length s → teq F ds t u ≡ teq s ds t' u
+
+pub memA-rel : (F s : List Node) (ds : List Decl) → WellFormed s → WellFormed F → Ext s F → (h : ℕ) → h < length s
+    → (v w : Value) → VRel (TeqAg F s ds) v w → memA F ds v h ≡ memA s ds w h
+memA-rel F s ds wf wfF e h hl v w vr =
+  let le = e.1 in
+  member-ext (teq F ds) (length F) (length s) F F ds wfF (prefix-refl F) h (omega (hl, le)) (omega (hl, le)) (omega (hl)) v
+    ∙ member-rel (TeqAg F s ds) (teq F ds) (teq s ds) (length s) F s ds wf e.0 (λ t t' u tr ul. tr u ul) h hl v w vr
+
+-- ---- Every value has a partner
+
+-- The first `u < n` with `p u`.
+abbrev pub first_true : (ℕ → Bool) → ℕ → Option ℕ
+first_true p zero = none
+first_true p (suc n) = elim (first_true p n) [ | some u ↦ some u | none ↦ cond (p n) (some n) none ]
+
+pub first-some : (p : ℕ → Bool) (n u : ℕ) → first_true p n ≡ some u → (u < n) × (p u ≡ true)
+first-some p zero u e = absurd (grind (e))
+first-some p (suc n) u e = elim (dec_opt (first_true p n)) [
+  | inl y ↦
+    let r = first-some p n y.0 y.1 in
+    let eq : u ≡ y.0 = grind (e, y.1) in
+    (omega (eq, r.0), subst (λ x. p x ≡ true) (sym eq) r.1)
+  | inr n0 ↦ elim (dec (p n)) [
+    | inl t ↦ let eq : u ≡ n = grind (e, n0, t) in (omega (eq), subst (λ x. p x ≡ true) (sym eq) t)
+    | inr f ↦ absurd (grind (e, n0, f))
+  ]
+]
+
+pub first-none : (p : ℕ → Bool) (n : ℕ) → first_true p n ≡ none → (u : ℕ) → u < n → p u ≡ false
+first-none p zero e u ul = absurd (omega (ul))
+first-none p (suc n) e u ul = elim (dec_opt (first_true p n)) [
+  | inl y ↦ absurd (grind (e, y.1))
+  | inr n0 ↦ elim (dec (p n)) [
+    | inl t ↦ absurd (grind (e, n0, t))
+    | inr f ↦
+      let cases : (u < n) ⊎ (u ≡ n) = omega (ul) in
+      elim cases [ | inl lt ↦ first-none p n n0 u lt | inr eq ↦ subst (λ x. p x ≡ false) (sym eq) f ]
+  ]
+]
+
+-- A handle of the grown store as the old one sees it: itself if old, else an old handle `teq` to it,
+-- else one past the old store (equal to nothing there).
+abbrev pub proj : List Node → List Node → List Decl → ℕ → ℕ
+proj F s ds t = cond (ltb t (length s)) t (elim (first_true (λ u. teq F ds t u) (length s)) [ | some u ↦ u | none ↦ length s ])
+
+-- A handle of the old store in the grown one: itself if old, else one past the grown store.
+abbrev pub emb : List Node → List Node → ℕ → ℕ
+emb F s t = cond (ltb t (length s)) t (length F)
+
+pub proj-ag : (F s : List Node) (ds : List Decl) → Good ds F → Ext s F → DeclsOk ds → (t : ℕ) → TeqAg F s ds t (proj F s ds t)
+proj-ag F s ds gF e ok t u ul =
+  let gs = good-prefix ds s F e gF in
+  let tr = trans-below F ds gF.0 ok gF.1 (suc (length F)) in
+  let cases : (t < length s) ⊎ (length s ≤ t) = omega in
+  elim cases [
+  | inl lt ↦
+    let pe : proj F s ds t ≡ t = grind (lt) in
+    teq-ext s F ds gs.0 gF.0 e.0 ok gs.1 t u lt ul ∙ ap (λ x. teq s ds x u) (sym pe)
+  | inr ge ↦ elim (dec_opt (first_true (λ x. teq F ds t x) (length s))) [
+    | inl y ↦
+      let fs = first-some (λ x. teq F ds t x) (length s) y.0 y.1 in
+      let u0 = y.0 in
+      let pe : proj F s ds t ≡ u0 = grind (ge, y.1) in
+      let tF : t < length F = grind (fs.1) in
+      let u0F : u0 < length F = omega (fs.0, e.1) in
+      let uF : u < length F = omega (ul, e.1) in
+      let back : teq F ds u0 t ≡ true = teq-symm F ds t u0 fs.1 in
+      let step : teq F ds t u ≡ teq F ds u0 u = bool-ext (teq F ds t u) (teq F ds u0 u)
+        (λ h. tr u0 t u (omega (u0F)) (omega (tF)) (omega (uF)) back h)
+        (λ h. tr t u0 u (omega (tF)) (omega (u0F)) (omega (uF)) fs.1 h) in
+      step ∙ teq-ext s F ds gs.0 gF.0 e.0 ok gs.1 u0 u fs.0 ul ∙ ap (λ x. teq s ds x u) (sym pe)
+    | inr n0 ↦
+      let pe : proj F s ds t ≡ length s = grind (ge, n0) in
+      first-none (λ x. teq F ds t x) (length s) n0 u ul
+        ∙ sym (teq-out s ds (length s) u (omega)) ∙ ap (λ x. teq s ds x u) (sym pe)
+  ]
+  ]
+
+pub emb-ag : (F s : List Node) (ds : List Decl) → Good ds F → Ext s F → DeclsOk ds → (t : ℕ) → TeqAg F s ds (emb F s t) t
+emb-ag F s ds gF e ok t u ul =
+  let gs = good-prefix ds s F e gF in
+  let cases : (t < length s) ⊎ (length s ≤ t) = omega in
+  elim cases [
+  | inl lt ↦
+    let pe : emb F s t ≡ t = grind (lt) in
+    ap (λ x. teq F ds x u) pe ∙ teq-ext s F ds gs.0 gF.0 e.0 ok gs.1 t u lt ul
+  | inr ge ↦
+    let pe : emb F s t ≡ length F = grind (ge) in
+    ap (λ x. teq F ds x u) pe ∙ teq-out F ds (length F) u (omega) ∙ sym (teq-out s ds t u ge)
+  ]
+
+-- Membership in the grown store, as the old store sees the value; and an old value, in the grown store.
+pub memA-proj : (F s : List Node) (ds : List Decl) → Good ds F → Ext s F → DeclsOk ds → (h : ℕ) → h < length s → (v : Value)
+    → memA F ds v h ≡ memA s ds (vmap (proj F s ds) v) h
+memA-proj F s ds gF e ok h hl v =
+  let gs = good-prefix ds s F e gF in
+  memA-rel F s ds gs.0 gF.0 e h hl v (vmap (proj F s ds) v) (vrel-map-r (TeqAg F s ds) (proj F s ds) (proj-ag F s ds gF e ok) v)
+
+pub memA-emb : (F s : List Node) (ds : List Decl) → Good ds F → Ext s F → DeclsOk ds → (h : ℕ) → h < length s → (w : Value)
+    → memA F ds (vmap (emb F s) w) h ≡ memA s ds w h
+memA-emb F s ds gF e ok h hl w =
+  let gs = good-prefix ds s F e gF in
+  memA-rel F s ds gs.0 gF.0 e h hl (vmap (emb F s) w) w (vrel-map-l (TeqAg F s ds) (emb F s) (emb-ag F s ds gF e ok) w)
+
+-- ---- Open terms' membership, of corresponding values (on the fragment)
+
+pub iff-eq : (a b : Bool) → a ≡ b → Iff (a ≡ true) (b ≡ true)
+iff-eq a b e = (λ h. sym e ∙ h, λ h. e ∙ h)
+
+-- The closed handles of `g`, the binders' values, and the declarations' type parameters are old.
+abbrev pub GBelow : List gstore-GNode → ℕ → Type 0
+GBelow g L = (k c : ℕ) → get_elem? g k ≡ some (Closed c) → c < L
+
+abbrev pub SBelow : List ℕ → ℕ → Type 0
+SBelow σ L = (k t : ℕ) → get_elem? σ k ≡ some t → t < L
+
+abbrev pub ParamsBelow : List Decl → ℕ → Type 0
+ParamsBelow ds L = (e : ℕ) (de : Decl) → get_elem? ds e ≡ some de → (a : ℕ) → PIn (Ty a) (Decl.params de) → a < L
+
+-- What carrying membership between the stores needs.
+abbrev pub Moves : List Node → List Node → List Decl → List gstore-GNode → List ℕ → Type 0
+Moves F s ds g σ = Good ds F × Ext s F × DeclsOk ds × GBelow g (length s) × SBelow σ (length s) × ParamsBelow ds (length s)
+
+pub moves-memA : (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) → Moves F s ds g σ → (h : ℕ) → h < length s
+    → (v v' : Value) → VRel (TeqAg F s ds) v v' → Iff (memA F ds v h ≡ true) (memA s ds v' h ≡ true)
+moves-memA F s ds g σ mv h hl v v' vr =
+  let gs = good-prefix ds s F mv.1 mv.0 in
+  iff-eq (memA F ds v h) (memA s ds v' h) (memA-rel F s ds gs.0 mv.0.0 mv.1 h hl v v' vr)
+
+pub in_decl-rel : (F s : List Node) (ds : List Decl) (d : ℕ) (v v' : Value) → VRel (TeqAg F s ds) v v' → in_decl F ds v d ≡ in_decl s ds v' d
+in_decl-rel F s ds d v v' vr =
+  node-rel (TeqAg F s ds) (λ w k. false) (λ w k. false) (teq F ds) (teq s ds) (λ u. member_kinds F u) (λ u. member_kinds s u) ds 0
+    (λ w w' k kl wr. absurd (omega (kl))) (λ t t' u tr ul. absurd (omega (ul))) (λ u ul. absurd (omega (ul))) (Nominal d) refl v v' vr
+
+pub flat-node-rel : (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (n y : ℕ)
+    (MF Ms : List ℕ → Value → ℕ → Type 0) → Moves F s ds g σ → (nd : gstore-GNode) → get_elem? g y ≡ some nd → flat_node n nd ≡ true
+    → (u u' : Value) → VRel (TeqAg F s ds) u u' → Iff (memG_node MF F ds g ρ σ u nd) (memG_node Ms s ds g ρ σ u' nd)
+flat-node-rel F s ds g ρ σ n y MF Ms mv (Closed c) at fn u u' vr = moves-memA F s ds g σ mv c (mv.3 y c at) u u' vr
+flat-node-rel F s ds g ρ σ n y MF Ms mv (BVar k) at fn u u' vr = elim (dec_opt (get_elem? σ k)) [
+  | inl t ↦
+    let i = moves-memA F s ds g σ mv t.0 (mv.4 k t.0 t.1) u u' vr in
+    let eF : memG_node MF F ds g ρ σ u (BVar k) ≡ (memA F ds u t.0 ≡ true) = ap (λ o. elim o [ | some x ↦ memA F ds u x ≡ true | none ↦ ⊥ ]) t.1 in
+    let es : memG_node Ms s ds g ρ σ u' (BVar k) ≡ (memA s ds u' t.0 ≡ true) = ap (λ o. elim o [ | some x ↦ memA s ds u' x ≡ true | none ↦ ⊥ ]) t.1 in
+    subst (λ T. Iff T (memG_node Ms s ds g ρ σ u' (BVar k))) (sym eF) (subst (λ T. Iff (memA F ds u t.0 ≡ true) T) (sym es) i)
+  | inr n0 ↦
+    let eF : memG_node MF F ds g ρ σ u (BVar k) ≡ ⊥ = ap (λ o. elim o [ | some x ↦ memA F ds u x ≡ true | none ↦ ⊥ ]) n0 in
+    let es : memG_node Ms s ds g ρ σ u' (BVar k) ≡ ⊥ = ap (λ o. elim o [ | some x ↦ memA s ds u' x ≡ true | none ↦ ⊥ ]) n0 in
+    (λ m. absurd (subst (λ T. T) eF m), λ m. absurd (subst (λ T. T) es m))
+]
+flat-node-rel F s ds g ρ σ n y MF Ms mv nd at fn u u' vr = absurd (grind (fn))
+
+-- A flat parameter's values, of corresponding values.
+pub flat-rel : (f : ℕ) (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (n y : ℕ)
+    → Moves F s ds g σ → flat_arg n g (GTy y) ≡ true → (u u' : Value) → VRel (TeqAg F s ds) u u'
+    → Iff (memG f F ds g ρ σ u y) (memG f s ds g ρ σ u' y)
+flat-rel zero F s ds g ρ σ n y mv fl u u' vr = (λ m. m, λ m. m)
+flat-rel (suc f) F s ds g ρ σ n y mv fl u u' vr = elim (dec_opt (get_elem? g y)) [
+  | inl yy ↦
+    let MF : List ℕ → Value → ℕ → Type 0 = λ s2 w k. memG f F ds g ρ s2 w k in
+    let Ms : List ℕ → Value → ℕ → Type 0 = λ s2 w k. memG f s ds g ρ s2 w k in
+    let unfF : memG (suc f) F ds g ρ σ u y ≡ memG_node MF F ds g ρ σ u yy.0 =
+      ap (λ o. elim o [ | some x0 ↦ memG_node MF F ds g ρ σ u x0 | none ↦ ⊥ ]) yy.1 in
+    let unfs : memG (suc f) s ds g ρ σ u' y ≡ memG_node Ms s ds g ρ σ u' yy.0 =
+      ap (λ o. elim o [ | some x0 ↦ memG_node Ms s ds g ρ σ u' x0 | none ↦ ⊥ ]) yy.1 in
+    let fn : flat_node n yy.0 ≡ true = sym (ap (λ o. elim o [ | some x0 ↦ flat_node n x0 | none ↦ false ]) yy.1) ∙ fl in
+    let node = flat-node-rel F s ds g ρ σ n y MF Ms mv yy.0 yy.1 fn u u' vr in
+    subst (λ T. Iff T (memG (suc f) s ds g ρ σ u' y)) (sym unfF) (subst (λ T. Iff (memG_node MF F ds g ρ σ u yy.0) T) (sym unfs) node)
+  | inr n0 ↦ absurd (grind (fl, n0))
+]
+
+-- `∀ w. P w ↔ Q w`, as `sameG` states it, in both stores, given partners both ways.
+abbrev pub SameShape : List Decl → (Value → Type 0) → (Value → Type 0) → Type 0
+SameShape ds P Q = (w : Value) → valid ds w ≡ true → (P w → Q w) × (Q w → P w)
+
+pub shape-rel : (r : ℕ → ℕ → Type 0) (ds : List Decl) (PF Ps QF Qs : Value → Type 0)
+    → ((w w' : Value) → VRel r w w' → Iff (PF w) (Ps w')) → ((w w' : Value) → VRel r w w' → Iff (QF w) (Qs w'))
+    → (vt vf : Value → Value) → ((w : Value) → VRel r w (vt w)) → ((w : Value) → VRel r (vf w) w)
+    → Iff (SameShape ds PF QF) (SameShape ds Ps Qs)
+shape-rel r ds PF Ps QF Qs pr qr vt vf to fro =
+  ( λ hF w' vw'.
+      let w = vf w' in
+      let vr = fro w' in
+      let vw : valid ds w ≡ true = vrel-valid r ds w w' vr ∙ vw' in
+      (λ p. (qr w w' vr).0 ((hF w vw).0 ((pr w w' vr).1 p)), λ q. (pr w w' vr).0 ((hF w vw).1 ((qr w w' vr).1 q)))
+  , λ hs w vw.
+      let w' = vt w in
+      let vr = to w in
+      let vw' : valid ds w' ≡ true = sym (vrel-valid r ds w w' vr) ∙ vw in
+      (λ p. (qr w w' vr).1 ((hs w' vw').0 ((pr w w' vr).0 p)), λ q. (pr w w' vr).1 ((hs w' vw').1 ((qr w w' vr).0 q))) )
+
+pub param-rel : (f : ℕ) (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (n : ℕ)
+    → Moves F s ds g σ → (p : Param) → ((a : ℕ) → p ≡ Ty a → a < length s) → (x : gstore-GArg) → flat_arg n g x ≡ true
+    → Iff (param_eqG (λ s2 w k. memG f F ds g ρ s2 w k) F ds σ p x) (param_eqG (λ s2 w k. memG f s ds g ρ s2 w k) s ds σ p x)
+param-rel f F s ds g ρ σ n mv (Ty a) pb (GTy y) fl =
+  let r = TeqAg F s ds in
+  shape-rel r ds (λ w. memA F ds w a ≡ true) (λ w. memA s ds w a ≡ true) (λ w. memG f F ds g ρ σ w y) (λ w. memG f s ds g ρ σ w y)
+    (λ w w' vr. moves-memA F s ds g σ mv a (pb a refl) w w' vr) (λ w w' vr. flat-rel f F s ds g ρ σ n y mv fl w w' vr)
+    (vmap (proj F s ds)) (vmap (emb F s)) (vrel-map-r r (proj F s ds) (proj-ag F s ds mv.0 mv.1 mv.2))
+    (vrel-map-l r (emb F s) (emb-ag F s ds mv.0 mv.1 mv.2))
+param-rel f F s ds g ρ σ n mv (Declared d) pb (GTy y) fl =
+  let r = TeqAg F s ds in
+  shape-rel r ds (λ w. in_decl F ds w d ≡ true) (λ w. in_decl s ds w d ≡ true) (λ w. memG f F ds g ρ σ w y) (λ w. memG f s ds g ρ σ w y)
+    (λ w w' vr. iff-eq (in_decl F ds w d) (in_decl s ds w' d) (in_decl-rel F s ds d w w' vr)) (λ w w' vr. flat-rel f F s ds g ρ σ n y mv fl w w' vr)
+    (vmap (proj F s ds)) (vmap (emb F s)) (vrel-map-r r (proj F s ds) (proj-ag F s ds mv.0 mv.1 mv.2))
+    (vrel-map-l r (emb F s) (emb-ag F s ds mv.0 mv.1 mv.2))
+param-rel f F s ds g ρ σ n mv p pb x fl = (λ h. h, λ h. h)
+
+pub params-rel : (f : ℕ) (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (n : ℕ)
+    → Moves F s ds g σ → (ps : List Param) → ((a : ℕ) → PIn (Ty a) ps → a < length s) → (xs : List gstore-GArg) → flat_args n g xs ≡ true
+    → Iff (params_eqG (λ s2 w k. memG f F ds g ρ s2 w k) F ds σ ps xs) (params_eqG (λ s2 w k. memG f s ds g ρ s2 w k) s ds σ ps xs)
+params-rel f F s ds g ρ σ n mv [] pb [] fl = (λ h. h, λ h. h)
+params-rel f F s ds g ρ σ n mv [] pb (x ∷ xs) fl = (λ h. h, λ h. h)
+params-rel f F s ds g ρ σ n mv (p ∷ ps) pb [] fl = (λ h. h, λ h. h)
+params-rel f F s ds g ρ σ n mv (p ∷ ps) pb (x ∷ xs) fl =
+  let a = param-rel f F s ds g ρ σ n mv p (λ a0 e. pb a0 (inl (sym e))) x (and-l (flat_arg n g x) (flat_args n g xs) fl) in
+  let b = params-rel f F s ds g ρ σ n mv ps (λ a0 i. pb a0 (inr i)) xs (and-r (flat_arg n g x) (flat_args n g xs) fl) in
+  (λ h. (a.0 h.0, b.0 h.1), λ h. (a.1 h.0, b.1 h.1))
+
+-- The parts' membership agrees, at the handles `P` allows.
+abbrev pub PartsRel : (ℕ → ℕ → Type 0) → (List ℕ → Value → ℕ → Type 0) → (List ℕ → Value → ℕ → Type 0) → List ℕ → (ℕ → Bool) → Type 0
+PartsRel r MF Ms σ P = (k : ℕ) → P k ≡ true → (u u' : Value) → VRel r u u' → Iff (MF σ u k) (Ms σ u' k)
+
+pub eachG-rel : (r : ℕ → ℕ → Type 0) (MF Ms : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (P : ℕ → Bool) → PartsRel r MF Ms σ P
+    → (ws ws' : Values) → VRels r ws ws' → (xs : List ℕ) → all_by P xs ≡ true → Iff (eachG MF σ ws xs) (eachG Ms σ ws' xs)
+unfolding VRel
+eachG-rel r MF Ms σ P ih vnil vnil vr [] b = (λ h. h, λ h. h)
+eachG-rel r MF Ms σ P ih vnil vnil vr (x ∷ xs) b = (λ h. h, λ h. h)
+eachG-rel r MF Ms σ P ih (vcons w ws) (vcons w' ws') vr [] b = (λ h. h, λ h. h)
+eachG-rel r MF Ms σ P ih (vcons w ws) (vcons w' ws') vr (x ∷ xs) b =
+  let a = ih x (and-l (P x) (all_by P xs) b) w w' vr.0 in
+  let c = eachG-rel r MF Ms σ P ih ws ws' vr.1 xs (and-r (P x) (all_by P xs) b) in
+  (λ h. (a.0 h.0, c.0 h.1), λ h. (a.1 h.0, c.1 h.1))
+eachG-rel r MF Ms σ P ih ws ws' vr xs b = absurd vr
+
+pub allG-rel : (r : ℕ → ℕ → Type 0) (MF Ms : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (P : ℕ → Bool) → PartsRel r MF Ms σ P
+    → (ws ws' : Values) → VRels r ws ws' → (t : ℕ) → P t ≡ true → Iff (allG MF σ ws t) (allG Ms σ ws' t)
+unfolding VRel
+allG-rel r MF Ms σ P ih vnil vnil vr t pt = (λ h. h, λ h. h)
+allG-rel r MF Ms σ P ih (vcons w ws) (vcons w' ws') vr t pt =
+  let a = ih t pt w w' vr.0 in
+  let c = allG-rel r MF Ms σ P ih ws ws' vr.1 t pt in
+  (λ h. (a.0 h.0, c.0 h.1), λ h. (a.1 h.0, c.1 h.1))
+allG-rel r MF Ms σ P ih ws ws' vr t pt = absurd vr
+
+pub each_thenG-rel : (r : ℕ → ℕ → Type 0) (MF Ms : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (P : ℕ → Bool) → PartsRel r MF Ms σ P
+    → (ws ws' : Values) → VRels r ws ws' → (xs : List ℕ) (t : ℕ) → all_by P xs ≡ true → P t ≡ true
+    → Iff (each_thenG MF σ ws xs t) (each_thenG Ms σ ws' xs t)
+unfolding VRel
+each_thenG-rel r MF Ms σ P ih ws ws' vr [] t b pt = allG-rel r MF Ms σ P ih ws ws' vr t pt
+each_thenG-rel r MF Ms σ P ih vnil vnil vr (x ∷ xs) t b pt = (λ h. h, λ h. h)
+each_thenG-rel r MF Ms σ P ih (vcons w ws) (vcons w' ws') vr (x ∷ xs) t b pt =
+  let a = ih x (and-l (P x) (all_by P xs) b) w w' vr.0 in
+  let c = each_thenG-rel r MF Ms σ P ih ws ws' vr.1 xs t (and-r (P x) (all_by P xs) b) pt in
+  (λ h. (a.0 h.0, c.0 h.1), λ h. (a.1 h.0, c.1 h.1))
+each_thenG-rel r MF Ms σ P ih ws ws' vr (x ∷ xs) t b pt = absurd vr
+
+-- A type name applied to flat parameters, of corresponding values.
+pub in_app-rel : (f : ℕ) (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (n : ℕ)
+    → Moves F s ds g σ → (w : ℕ) (xs : List gstore-GArg) → flat_args n g xs ≡ true → (v v' : Value) → VRel (TeqAg F s ds) v v'
+    → Iff (in_app (λ s2 u k. memG f F ds g ρ s2 u k) F ds σ v w xs) (in_app (λ s2 u k. memG f s ds g ρ s2 u k) s ds σ v' w xs)
+in_app-rel f F s ds g ρ σ n mv w xs fl v v' vr =
+  let pr : (e : ℕ) (de : Decl) → get_elem? ds e ≡ some de → Iff (params_eqG (λ s2 u k. memG f F ds g ρ s2 u k) F ds σ (Decl.params de) xs)
+        (params_eqG (λ s2 u k. memG f s ds g ρ s2 u k) s ds σ (Decl.params de) xs) =
+    λ e de at. params-rel f F s ds g ρ σ n mv (Decl.params de) (λ a i. mv.5 e de at a i) xs fl in
+  let dr : (e : ℕ) → in_decl F ds v e ≡ in_decl s ds v' e = λ e. in_decl-rel F s ds e v v' vr in
+  ( λ m. (m.0, m.1, m.2, m.3, (pr m.0 m.1 m.2).0 m.4, sym (dr m.0) ∙ m.5)
+  , λ m. (m.0, m.1, m.2, m.3, (pr m.0 m.1 m.2).1 m.4, dr m.0 ∙ m.5) )
+
+-- One fragment node, given the parts one step down.
+pub node-rel-G : (f : ℕ) (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (n h : ℕ)
+    → Moves F s ds g σ → PartsRel (TeqAg F s ds) (λ s2 u k. memG f F ds g ρ s2 u k) (λ s2 u k. memG f s ds g ρ s2 u k) σ (λ k. frag f g n k)
+    → (nd : gstore-GNode) → get_elem? g h ≡ some nd → frag_node (λ k. frag f g n k) (ltb 0 f) n g nd ≡ true
+    → (v v' : Value) → VRel (TeqAg F s ds) v v'
+    → Iff (memG_node (λ s2 u k. memG f F ds g ρ s2 u k) F ds g ρ σ v nd) (memG_node (λ s2 u k. memG f s ds g ρ s2 u k) s ds g ρ σ v' nd)
+unfolding VRel
+node-rel-G f F s ds g ρ σ n h mv ih (Closed c) at fn v v' vr =
+  flat-node-rel F s ds g ρ σ n h (λ s2 u k. memG f F ds g ρ s2 u k) (λ s2 u k. memG f s ds g ρ s2 u k) mv (Closed c) at refl v v' vr
+node-rel-G f F s ds g ρ σ n h mv ih (BVar k) at fn v v' vr =
+  flat-node-rel F s ds g ρ σ n h (λ s2 u k2. memG f F ds g ρ s2 u k2) (λ s2 u k2. memG f s ds g ρ s2 u k2) mv (BVar k) at fn v v' vr
+node-rel-G f F s ds g ρ σ n h mv ih (App w xs) at fn v v' vr =
+  in_app-rel f F s ds g ρ σ n mv w xs (and-r (ltb 0 f && not (eqb w NO_WRAPPER)) (flat_args n g xs) fn) v v' vr
+node-rel-G f F s ds g ρ σ n h mv ih (GTuple xs) at fn (tuple ws) (tuple ws') vr =
+  eachG-rel (TeqAg F s ds) (λ s2 u k. memG f F ds g ρ s2 u k) (λ s2 u k. memG f s ds g ρ s2 u k) σ (λ k. frag f g n k) ih ws ws' vr xs fn
+node-rel-G f F s ds g ρ σ n h mv ih (GTuple xs) at fn (inst d) (inst d') vr = (λ m. m, λ m. m)
+node-rel-G f F s ds g ρ σ n h mv ih (GTuple xs) at fn foreign foreign vr = (λ m. m, λ m. m)
+node-rel-G f F s ds g ρ σ n h mv ih (GTuple xs) at fn (tval k t) (tval j u) vr = (λ m. m, λ m. m)
+node-rel-G f F s ds g ρ σ n h mv ih (GTuple xs) at fn vbot vbot vr = (λ m. m, λ m. m)
+node-rel-G f F s ds g ρ σ n h mv ih (GTuple xs) at fn v v' vr = absurd vr
+node-rel-G f F s ds g ρ σ n h mv ih (GVararg xs t) at fn (tuple ws) (tuple ws') vr =
+  each_thenG-rel (TeqAg F s ds) (λ s2 u k. memG f F ds g ρ s2 u k) (λ s2 u k. memG f s ds g ρ s2 u k) σ (λ k. frag f g n k) ih ws ws' vr xs t
+    (and-l (all_by (λ k. frag f g n k) xs) (frag f g n t) fn) (and-r (all_by (λ k. frag f g n k) xs) (frag f g n t) fn)
+node-rel-G f F s ds g ρ σ n h mv ih (GVararg xs t) at fn (inst d) (inst d') vr = (λ m. m, λ m. m)
+node-rel-G f F s ds g ρ σ n h mv ih (GVararg xs t) at fn foreign foreign vr = (λ m. m, λ m. m)
+node-rel-G f F s ds g ρ σ n h mv ih (GVararg xs t) at fn (tval k t2) (tval j u) vr = (λ m. m, λ m. m)
+node-rel-G f F s ds g ρ σ n h mv ih (GVararg xs t) at fn vbot vbot vr = (λ m. m, λ m. m)
+node-rel-G f F s ds g ρ σ n h mv ih (GVararg xs t) at fn v v' vr = absurd vr
+node-rel-G f F s ds g ρ σ n h mv ih nd at fn v v' vr = absurd (grind (fn))
+
+-- On the fragment, corresponding values are members of the same open terms in the two stores.
+pub memG-rel : (f : ℕ) (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (n : ℕ)
+    → Moves F s ds g σ → PartsRel (TeqAg F s ds) (λ s2 u k. memG f F ds g ρ s2 u k) (λ s2 u k. memG f s ds g ρ s2 u k) σ (λ k. frag f g n k)
+memG-rel zero F s ds g ρ σ n mv h fr v v' vr = absurd (grind (fr))
+memG-rel (suc f) F s ds g ρ σ n mv h fr v v' vr = elim (dec_opt (get_elem? g h)) [
+  | inl yy ↦
+    let MF : List ℕ → Value → ℕ → Type 0 = λ s2 w k. memG f F ds g ρ s2 w k in
+    let Ms : List ℕ → Value → ℕ → Type 0 = λ s2 w k. memG f s ds g ρ s2 w k in
+    let unfF : memG (suc f) F ds g ρ σ v h ≡ memG_node MF F ds g ρ σ v yy.0 =
+      ap (λ o. elim o [ | some x0 ↦ memG_node MF F ds g ρ σ v x0 | none ↦ ⊥ ]) yy.1 in
+    let unfs : memG (suc f) s ds g ρ σ v' h ≡ memG_node Ms s ds g ρ σ v' yy.0 =
+      ap (λ o. elim o [ | some x0 ↦ memG_node Ms s ds g ρ σ v' x0 | none ↦ ⊥ ]) yy.1 in
+    let fn : frag_node (λ k. frag f g n k) (ltb 0 f) n g yy.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x0 ↦ frag_node (λ k. frag f g n k) (ltb 0 f) n g x0 | none ↦ false ]) yy.1) ∙ fr in
+    let node = node-rel-G f F s ds g ρ σ n h mv (memG-rel f F s ds g ρ σ n mv) yy.0 yy.1 fn v v' vr in
+    subst (λ T. Iff T (memG (suc f) s ds g ρ σ v' h)) (sym unfF) (subst (λ T. Iff (memG_node MF F ds g ρ σ v yy.0) T) (sym unfs) node)
+  | inr n0 ↦ absurd (grind (fr, n0))
+]
+
+-- ---- Where corresponding values' parts sit
+
+-- A part at a covariant occurrence of binder `k` has its partner at the same place.
+abbrev pub CovStep : ℕ → List gstore-GNode → ℕ → (ℕ → ℕ → Type 0) → Type 0
+CovStep f g k r = (x : ℕ) (u u' w : Value) → VRel r u u' → cov_at f g x k u w → (w' : Value) × cov_at f g x k u' w' × VRel r w w'
+
+pub cov-list-rel : (f : ℕ) (g : List gstore-GNode) (k : ℕ) (r : ℕ → ℕ → Type 0) → CovStep f g k r
+    → (us us' : Values) → VRels r us us' → (xs : List ℕ) (w : Value) → cov_list (λ x u. cov_at f g x k u w) us xs
+    → (w' : Value) × cov_list (λ x u. cov_at f g x k u w') us' xs × VRel r w w'
+unfolding VRel
+cov-list-rel f g k r ih vnil vnil vr xs w c = absurd c
+cov-list-rel f g k r ih (vcons u us) (vcons u' us') vr [] w c = absurd c
+cov-list-rel f g k r ih (vcons u us) (vcons u' us') vr (x ∷ xs) w c = elim c [
+  | inl c1 ↦ let r1 = ih x u u' w vr.0 c1 in (r1.0, inl r1.1, r1.2)
+  | inr c2 ↦ let r2 = cov-list-rel f g k r ih us us' vr.1 xs w c2 in (r2.0, inr r2.1, r2.2)
+]
+cov-list-rel f g k r ih us us' vr xs w c = absurd vr
+
+pub cov-then-rel : (f : ℕ) (g : List gstore-GNode) (k : ℕ) (r : ℕ → ℕ → Type 0) → CovStep f g k r
+    → (us us' : Values) → VRels r us us' → (xs : List ℕ) (t : ℕ) (w : Value) → cov_then (λ x u. cov_at f g x k u w) us xs t
+    → (w' : Value) × cov_then (λ x u. cov_at f g x k u w') us' xs t × VRel r w w'
+unfolding VRel
+cov-then-rel f g k r ih vnil vnil vr xs t w c = absurd c
+cov-then-rel f g k r ih (vcons u us) (vcons u' us') vr [] t w c = elim c [
+  | inl c1 ↦ let r1 = ih t u u' w vr.0 c1 in (r1.0, inl r1.1, r1.2)
+  | inr c2 ↦ let r2 = cov-then-rel f g k r ih us us' vr.1 [] t w c2 in (r2.0, inr r2.1, r2.2)
+]
+cov-then-rel f g k r ih (vcons u us) (vcons u' us') vr (x ∷ xs) t w c = elim c [
+  | inl c1 ↦ let r1 = ih x u u' w vr.0 c1 in (r1.0, inl r1.1, r1.2)
+  | inr c2 ↦ let r2 = cov-then-rel f g k r ih us us' vr.1 xs t w c2 in (r2.0, inr r2.1, r2.2)
+]
+cov-then-rel f g k r ih us us' vr xs t w c = absurd vr
+
+pub cov-node-rel : (f : ℕ) (g : List gstore-GNode) (k : ℕ) (r : ℕ → ℕ → Type 0) → CovStep f g k r
+    → (n : gstore-GNode) (v v' w : Value) → VRel r v v' → cov_node (λ x u. cov_at f g x k u w) k v w n
+    → (w' : Value) × cov_node (λ x u. cov_at f g x k u w') k v' w' n × VRel r w w'
+unfolding VRel
+cov-node-rel f g k r ih (BVar j) v v' w vr c = (v', (c.0, refl), subst (λ z. VRel r z v') c.1 vr)
+cov-node-rel f g k r ih (GTuple xs) (tuple us) (tuple us') w vr c = cov-list-rel f g k r ih us us' vr xs w c
+cov-node-rel f g k r ih (GTuple xs) (tuple us) v' w vr c = absurd vr
+cov-node-rel f g k r ih (GVararg xs t) (tuple us) (tuple us') w vr c = cov-then-rel f g k r ih us us' vr xs t w c
+cov-node-rel f g k r ih (GVararg xs t) (tuple us) v' w vr c = absurd vr
+cov-node-rel f g k r ih n v v' w vr c = absurd c
+
+pub cov-rel : (f : ℕ) (g : List gstore-GNode) (k : ℕ) (r : ℕ → ℕ → Type 0) → CovStep f g k r
+cov-rel zero g k r x u u' w vr c = absurd c
+cov-rel (suc f) g k r x u u' w vr c = elim (dec_opt (get_elem? g x)) [
+  | inl y ↦
+    let unf : (a b : Value) → cov_at (suc f) g x k a b ≡ cov_node (λ x2 u2. cov_at f g x2 k u2 b) k a b y.0 =
+      λ a b. ap (λ o. elim o [ | some n ↦ cov_node (λ x2 u2. cov_at f g x2 k u2 b) k a b n | none ↦ ⊥ ]) y.1 in
+    let rr = cov-node-rel f g k r (cov-rel f g k r) y.0 u u' w vr (subst (λ T. T) (unf u w) c) in
+    (rr.0, subst (λ T. T) (sym (unf u' rr.0)) rr.1, rr.2)
+  | inr n0 ↦ absurd (subst (λ T. T) (ap (λ o. elim o [ | some n ↦ cov_node (λ x2 u2. cov_at f g x2 k u2 w) k u w n | none ↦ ⊥ ]) n0) c)
+]
+
+-- A binder that is a type name's parameter where a value reaches is one where its partner reaches.
+abbrev pub InvStep : ℕ → List gstore-GNode → ℕ → (ℕ → ℕ → Type 0) → Type 0
+InvStep f g k r = (x : ℕ) (u u' : Value) → VRel r u u' → inv_at f g x k u → inv_at f g x k u'
+
+pub inv-list-rel : (f : ℕ) (g : List gstore-GNode) (k : ℕ) (r : ℕ → ℕ → Type 0) → InvStep f g k r
+    → (us us' : Values) → VRels r us us' → (xs : List ℕ) → cov_list (λ x u. inv_at f g x k u) us xs → cov_list (λ x u. inv_at f g x k u) us' xs
+unfolding VRel
+inv-list-rel f g k r ih vnil vnil vr xs c = absurd c
+inv-list-rel f g k r ih (vcons u us) (vcons u' us') vr [] c = absurd c
+inv-list-rel f g k r ih (vcons u us) (vcons u' us') vr (x ∷ xs) c = elim c [
+  | inl c1 ↦ inl (ih x u u' vr.0 c1)
+  | inr c2 ↦ inr (inv-list-rel f g k r ih us us' vr.1 xs c2)
+]
+inv-list-rel f g k r ih us us' vr xs c = absurd vr
+
+pub inv-then-rel : (f : ℕ) (g : List gstore-GNode) (k : ℕ) (r : ℕ → ℕ → Type 0) → InvStep f g k r
+    → (us us' : Values) → VRels r us us' → (xs : List ℕ) (t : ℕ) → cov_then (λ x u. inv_at f g x k u) us xs t
+    → cov_then (λ x u. inv_at f g x k u) us' xs t
+unfolding VRel
+inv-then-rel f g k r ih vnil vnil vr xs t c = absurd c
+inv-then-rel f g k r ih (vcons u us) (vcons u' us') vr [] t c = elim c [
+  | inl c1 ↦ inl (ih t u u' vr.0 c1)
+  | inr c2 ↦ inr (inv-then-rel f g k r ih us us' vr.1 [] t c2)
+]
+inv-then-rel f g k r ih (vcons u us) (vcons u' us') vr (x ∷ xs) t c = elim c [
+  | inl c1 ↦ inl (ih x u u' vr.0 c1)
+  | inr c2 ↦ inr (inv-then-rel f g k r ih us us' vr.1 xs t c2)
+]
+inv-then-rel f g k r ih us us' vr xs t c = absurd vr
+
+pub inv-node-rel : (f : ℕ) (g : List gstore-GNode) (k : ℕ) (r : ℕ → ℕ → Type 0) → InvStep f g k r
+    → (n : gstore-GNode) (v v' : Value) → VRel r v v' → inv_node (λ x u. inv_at f g x k u) g k v n → inv_node (λ x u. inv_at f g x k u) g k v' n
+unfolding VRel
+inv-node-rel f g k r ih (App w xs) v v' vr c = c
+inv-node-rel f g k r ih (GTuple xs) (tuple us) (tuple us') vr c = inv-list-rel f g k r ih us us' vr xs c
+inv-node-rel f g k r ih (GTuple xs) (tuple us) v' vr c = absurd vr
+inv-node-rel f g k r ih (GVararg xs t) (tuple us) (tuple us') vr c = inv-then-rel f g k r ih us us' vr xs t c
+inv-node-rel f g k r ih (GVararg xs t) (tuple us) v' vr c = absurd vr
+inv-node-rel f g k r ih n v v' vr c = absurd c
+
+pub inv-rel : (f : ℕ) (g : List gstore-GNode) (k : ℕ) (r : ℕ → ℕ → Type 0) → InvStep f g k r
+inv-rel zero g k r x u u' vr c = absurd c
+inv-rel (suc f) g k r x u u' vr c = elim (dec_opt (get_elem? g x)) [
+  | inl y ↦
+    let unf : (a : Value) → inv_at (suc f) g x k a ≡ inv_node (λ x2 u2. inv_at f g x2 k u2) g k a y.0 =
+      λ a. ap (λ o. elim o [ | some n ↦ inv_node (λ x2 u2. inv_at f g x2 k u2) g k a n | none ↦ ⊥ ]) y.1 in
+    subst (λ T. T) (sym (unf u')) (inv-node-rel f g k r (inv-rel f g k r) y.0 u u' vr (subst (λ T. T) (unf u) c))
+  | inr n0 ↦ absurd (subst (λ T. T) (ap (λ o. elim o [ | some n ↦ inv_node (λ x2 u2. inv_at f g x2 k u2) g k u n | none ↦ ⊥ ]) n0) c)
+]

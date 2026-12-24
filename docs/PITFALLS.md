@@ -51,6 +51,11 @@ belongs to.
   frame added to `keeps` (nodes below the bound keep leaf, span, kind) failed in 100 functions as `(i) →
   … → (n' : Node) × …` and as an opaque atom; written with `get_or` as three equalities per index, the
   tactic composed it everywhere, as it does the good-marks conjunct.
+- **A premise can be uninhabited, and then the theorem holds vacuously.** `PinsDecide` (#1230 4c-iii)
+  asked every pair of type parameters with the same values to be `same_param`; an out-of-range `Ty a` has
+  no values and isn't `teq` to itself, so no store had it, and `match-agrees` proved nothing. Quantify a
+  premise over what the proof meets (the declarations' parameters, `DeclParam`), and check a premise by
+  its smallest instance (one parameter, against itself) before building on it.
 - **`NAME.dev -- --only PREFIX` doesn't check the crate's lemma modules.** A planted false lemma passed
   an `--only` run; check `lemmas/` with a full `.dev` run.
 - **A new `prove!` renumbers the later ones.** Adding one before `parse_all`'s two turned their facts
