@@ -75,6 +75,14 @@ class LedgerTest(unittest.TestCase):
         claims, errors = self.load()
         self.assertEqual(len(errors), 1)
 
+    def test_marks_are_the_roots(self):
+        self.ledger(["| `a.marks` | every function ends and never panics | proved: `marks` | |"])
+        claims, errors = self.load()
+        self.assertEqual(len(errors), 1)
+        (self.root / "crates/a/src/lib.rt").write_text("#![total]\n#![never_panics]\n" + (self.root / "crates/a/src/lib.rt").read_text())
+        claims, errors = self.load()
+        self.assertEqual(errors, [])
+
     def test_names_that_dont_exist(self):
         self.ledger([
             "| `a.g` | g has no ensures | proved: `g` | |",

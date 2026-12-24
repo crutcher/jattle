@@ -34,3 +34,4 @@ What `eval` claims, and how each claim stands (#369; the format is `tools/python
 | `eval.define_defs` | `define::define` is `define_defs`: the method's entry, live from the next world, and whether it was added; the signature's nodes interned either way | proved: `define` | `types.tuple_of` |
 | `eval.binding_case` | `define::binding_case` and `define::fn_decl` are their specs: what a binding allows a declaration, and the function it holds | proved: `binding_case` | |
 | `eval.define_const` | `process::define_const` is `specs/Process.antt`'s `define_const`: the name bound as a constant, in its place | proved: `define_const` | |
+| `eval.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |

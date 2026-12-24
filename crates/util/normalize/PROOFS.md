@@ -12,3 +12,4 @@ What `normalize` claims, and how each claim stands (#369; the format is `tools/p
 | `normalize.nfc-julia` | `specs.nfc` is Julia's NFC | checked: `nfc_samples` on 1567 samples | `normalize.tables-julia` |
 | `normalize.symbol_of` | `symbol_of` is `specs.symbol_of`: the fold, NFC, then UTF-8 | proved: `symbol_of` | `normalize.nfc` |
 | `normalize.symbol_of-julia` | `specs.symbol_of` is JuliaSyntax's `normalize_identifier` | checked: `difftest ast symbol` on 20,000 names | `normalize.nfc-julia` |
+| `normalize.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
