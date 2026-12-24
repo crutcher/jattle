@@ -1,7 +1,14 @@
 //! One target's run, with no I/O: which case comes next, and what each one's outcome is worth saying.
-//! The host asks `next` for a case, gives it to `run`, and performs the effects that come back.
+//! The host gives `new` the corpus, asks `next` for a case, gives it to `run`, and performs the effects
+//! that come back.
+//!
+//! A target's corpus is a list of files, each one stream (`stream`). `find-*` files are streams that
+//! failed, and `new-*` files are streams that reached something new. Every one is replayed before any
+//! new case. Other files are left alone, except `running`: the host keeps the case under way there,
+//! so that a run that is killed, or that runs out of stack, leaves the case behind.
 
-use crate::options::Budget;
+use crate::options::{Budget, Options};
+use crate::stream;
 use check::{case_seed, Choices, Property};
 use testkit::Text;
 
@@ -10,13 +17,50 @@ use testkit::Text;
 pub enum Effect {
     /// Writes the bytes to standard error.
     Say(Vec<u8>),
+    /// Writes the bytes to the file of this name in the target's corpus, if there is a corpus.
+    Save(Vec<u8>, Vec<u8>),
 }
+
+/// The file that the host keeps the case under way in.
+pub const RUNNING: &[u8] = b"running";
+
+/// What the names start with of the files that the next run moves a leftover `running` to. Each case
+/// has a file of its own, so that a later one doesn't replace it.
+const STOPPED: &[u8] = b"stopped";
+
+/// What the names of the corpus's streams start with.
+const FIND: &[u8] = b"find";
+const NEW: &[u8] = b"new";
 
 /// One case to run.
 #[derive(Drop)]
-pub struct Case {
-    /// Which generated case of the run it is, from 0.
-    number: u64,
+pub enum Case {
+    /// The corpus file of this name, and its stream.
+    Kept(Vec<u8>, Vec<u64>),
+    /// The generated case of this number, from 0.
+    Generated(u64),
+}
+
+impl Case {
+    /// How to run the case again, for the `running` file.
+    pub fn describe(&self, seed: u64) -> Vec<u8> {
+        let mut out = Text::new();
+        match self {
+            Case::Kept(file, _) => {
+                out.push(b"corpus file ");
+                out.push(file);
+            }
+            Case::Generated(number) => {
+                out.push(b"--seed ");
+                out.push_decimal(seed);
+                out.push(b" --from ");
+                out.push_decimal(*number);
+                out.push(b" --cases 1");
+            }
+        }
+        out.push_byte(b'\n');
+        out.bytes().to_vec()
+    }
 }
 
 /// A target's run so far.
@@ -25,49 +69,172 @@ pub struct Session {
     name: Vec<u8>,
     budget: Budget,
     seed: u64,
-    /// How many cases have run.
+    /// The first generated case.
+    from: u64,
+    /// The corpus's streams that are still to be replayed, the next one last.
+    waiting: Vec<(Vec<u8>, Vec<u64>)>,
+    /// How many of the corpus's streams have run, and how many generated cases.
+    replayed: u64,
     ran: u64,
     /// Whether the property has failed, which ends the run.
     failed: bool,
+    /// Whether the run has a corpus, and whether each of its stream files holds a stream.
+    has_corpus: bool,
+    is_whole: bool,
+}
+
+/// Adds `bytes` to the effects, as something to say.
+fn say(effects: &mut Vec<Effect>, message: &Text) {
+    effects.push(Effect::Say(message.bytes().to_vec()));
+}
+
+/// Whether `file` is named `kind-*`.
+fn is_kind(file: &[u8], kind: &[u8]) -> bool {
+    file.len() > kind.len() && file[kind.len()] == b'-' && file.split_at(kind.len()).0 == kind
+}
+
+/// The first line of `text`, with its end. A `running` file is one line, and after it what pads it over
+/// a longer one.
+fn first_line(text: &[u8]) -> Vec<u8> {
+    let mut line: Vec<u8> = Vec::new();
+    let mut is_over = false;
+    for &byte in text {
+        is_over |= byte == b'\n';
+        if !is_over {
+            line.push(byte);
+        }
+    }
+    line.push(b'\n');
+    line
+}
+
+/// The file that keeps `line`, the case that a run stopped in: `stopped-`, and a hash of the line.
+fn stopped_name(line: &[u8]) -> Vec<u8> {
+    let mut choices: Vec<u64> = Vec::new();
+    for &byte in line {
+        choices.push(byte as u64);
+    }
+    stream::name(STOPPED, &choices)
 }
 
 impl Session {
     /// A run of the target `name` that has run nothing.
-    pub fn new(name: &[u8], budget: Budget, seed: u64) -> Session {
-        Session { name: name.to_vec(), budget, seed, ran: 0, failed: false }
+    pub fn new(name: &[u8], options: &Options) -> Session {
+        Session {
+            name: name.to_vec(),
+            budget: options.budget,
+            seed: options.seed,
+            from: options.from,
+            waiting: Vec::new(),
+            replayed: 0,
+            ran: 0,
+            failed: false,
+            has_corpus: false,
+            is_whole: true,
+        }
     }
 
-    /// The next case, `millis` milliseconds into the run, or `None` when the run is over: the budget is
-    /// spent, or the property has failed.
+    /// Takes in the target's corpus, `files` by name, before the first case. They are replayed in
+    /// the order given. A `find-*` or `new-*` file that holds no stream is skipped and named, and the
+    /// corpus isn't whole then. It isn't called for a run without a corpus.
+    pub fn load(&mut self, files: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Effect> {
+        let mut effects: Vec<Effect> = Vec::new();
+        self.has_corpus = true;
+        for (file, text) in files {
+            if is_kind(&file, FIND) || is_kind(&file, NEW) {
+                match stream::read(&text) {
+                    Some(choices) => self.waiting.push((file, choices)),
+                    None => {
+                        self.is_whole = false;
+                        let mut message = Text::new();
+                        message.push(&self.name);
+                        message.push(b": skipped the corpus file ");
+                        message.push(&file);
+                        message.push(b", which isn't a stream\n");
+                        say(&mut effects, &message);
+                    }
+                }
+            } else if file.as_slice() == RUNNING {
+                let line = first_line(&text);
+                let kept = stopped_name(&line);
+                let mut message = Text::new();
+                message.push(&self.name);
+                message.push(b": the last run stopped in the middle of a case (kept in the file ");
+                message.push(&kept);
+                message.push(b"):\n  ");
+                message.push(&line);
+                say(&mut effects, &message);
+                effects.push(Effect::Save(kept, line));
+            }
+        }
+        self.waiting.reverse();
+        effects
+    }
+
+    /// The next case, `millis` milliseconds into the run, or `None` when the run is over. The corpus
+    /// comes first, all of it, whatever the budget. Then generated cases follow until the budget is spent, or
+    /// none if one of the corpus failed.
     pub fn next(&mut self, millis: u64) -> Option<Case> {
+        if let Some((file, choices)) = self.waiting.pop() {
+            return Some(Case::Kept(file, choices));
+        }
         if self.failed || self.budget.is_spent(self.ran, millis) {
             return None;
         }
-        Some(Case { number: self.ran })
+        Some(Case::Generated(self.from.wrapping_add(self.ran)))
     }
 
-    /// Runs `case` on `p`, and gives what there is to do about its outcome. A failure ends the run,
-    /// since a longer one would mostly find the same bug again.
+    /// Runs `case` on `p`, and gives what there is to do about its outcome. A failure ends the run
+    /// after the corpus, since a longer one would mostly find the same bug again.
     pub fn run<P: Property>(&mut self, p: &P, case: Case) -> Vec<Effect> {
         let mut effects: Vec<Effect> = Vec::new();
-        let mut c = Choices::random(case_seed(self.seed, case.number));
         let mut why = Text::new();
-        let holds = p.holds(&mut c, &mut why);
-        self.ran = self.ran.saturating_add(1);
-        if !holds {
-            self.failed = true;
-            let mut message = Text::new();
-            message.push(&self.name);
-            message.push(b" fails (seed ");
-            message.push_decimal(self.seed);
-            message.push(b", case ");
-            message.push_decimal(case.number);
-            message.push(b")\n  ");
-            message.push_text(&why);
-            message.push(b"\n");
-            effects.push(Effect::Say(message.bytes().to_vec()));
+        let mut title = Text::new();
+        title.push(&self.name);
+        title.push(b" fails (");
+        match case {
+            Case::Kept(file, choices) => {
+                self.replayed = self.replayed.saturating_add(1);
+                let mut c = Choices::replaying(choices);
+                if p.holds(&mut c, &mut why) {
+                    return effects;
+                }
+                title.push(b"corpus file ");
+                title.push(&file);
+                title.push(b")");
+                self.fail(&mut effects, &title, c.made(), &why, !is_kind(&file, FIND));
+            }
+            Case::Generated(number) => {
+                self.ran = self.ran.saturating_add(1);
+                let mut c = Choices::random(case_seed(self.seed, number));
+                if p.holds(&mut c, &mut why) {
+                    return effects;
+                }
+                title.push(b"seed ");
+                title.push_decimal(self.seed);
+                title.push(b", case ");
+                title.push_decimal(number);
+                title.push(b")");
+                self.fail(&mut effects, &title, c.made(), &why, true);
+            }
         }
         effects
+    }
+
+    /// Reports the failing `stream`, and saves it as a find if `is_new`.
+    fn fail(&mut self, effects: &mut Vec<Effect>, title: &Text, stream: Vec<u64>, why: &Text, is_new: bool) {
+        self.failed = true;
+        let mut about = Text::new();
+        about.push_text(title);
+        about.push(b":\n");
+        about.push_text(why);
+        let mut message = Text::new();
+        message.push_text(&about);
+        message.push(b"\n");
+        say(effects, &message);
+        if is_new {
+            effects.push(Effect::Save(stream::name(FIND, &stream), stream::write(&stream, about.bytes())));
+        }
     }
 
     /// Whether the property has held so far.
@@ -75,17 +242,35 @@ impl Session {
         !self.failed
     }
 
+    /// Whether every `find-*` and `new-*` file of the corpus held a stream.
+    pub fn is_whole(&self) -> bool {
+        self.is_whole
+    }
+
     /// What to say when the run is over, `millis` milliseconds after it began.
     pub fn summary(&self, millis: u64) -> Vec<Effect> {
         let mut message = Text::new();
         message.push(&self.name);
-        message.push(if self.failed { b": FAILED after " } else { b": held for " });
+        if self.failed {
+            message.push(b": FAILED, after ");
+        } else if self.ran == 0 && self.replayed == 0 {
+            message.push(b": nothing ran: ");
+        } else {
+            message.push(b": held for ");
+        }
         message.push_decimal(self.ran);
-        message.push(b" cases in ");
+        message.push(b" cases");
+        // Said for a corpus that held nothing too, since its path may be mistyped.
+        if self.has_corpus {
+            message.push(b" and ");
+            message.push_decimal(self.replayed);
+            message.push(b" of the corpus");
+        }
+        message.push(b", in ");
         message.push_decimal(millis);
         message.push(b" ms\n");
         let mut effects: Vec<Effect> = Vec::new();
-        effects.push(Effect::Say(message.bytes().to_vec()));
+        say(&mut effects, &message);
         effects
     }
 }

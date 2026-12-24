@@ -6,10 +6,17 @@
 
 #[cfg(test)]
 mod tests {
-    use check::{falsify, word, Choices, Config, Property};
-    use expect::{contains_substring, eq, none, some, verify_that_pure};
+    use check::{any_word, bytes, check_all_pure, falsify, pick, vec_of, word, Choices, Config, Gen, Property};
+    use expect::{contains_substring, elements_are, eq, none, note, some, starts_with, verify_that_pure, verify_that_why};
     use fuzz::options::{decimal, parse, Budget, Options, DEFAULT_SECONDS};
-    use fuzz::session::{Effect, Session};
+    use fuzz::host;
+    use fuzz::memory::run;
+    use fuzz::stream;
+    use std::env;
+    use std::ffi::RefOsStr;
+    use std::fs;
+    use std::io;
+    use std::path::RefPath;
     use testkit::{Env, Failure, Log, Rng, Text};
 
     /// Fails for one word in a thousand.
@@ -34,24 +41,9 @@ mod tests {
         }
     }
 
-    /// Runs a session to its end, a millisecond a case, and gives all that it said.
-    fn said<P: Property>(p: &P, session: &mut Session) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::new();
-        let mut millis: u64 = 0;
-        while let Some(case) = session.next(millis) {
-            for effect in session.run(p, case) {
-                match effect {
-                    Effect::Say(bytes) => out.extend_from_slice(&bytes),
-                }
-            }
-            millis = millis.saturating_add(1);
-        }
-        for effect in session.summary(millis) {
-            match effect {
-                Effect::Say(bytes) => out.extend_from_slice(&bytes),
-            }
-        }
-        out
+    /// Options that run every target with this budget and seed.
+    fn options(cases: Option<u64>, seconds: Option<u64>, seed: u64) -> Options {
+        Options { targets: Vec::new(), budget: Budget { cases, seconds }, seed, from: 0, corpus: None, list: false }
     }
 
     #[test]
@@ -61,9 +53,8 @@ mod tests {
     {
         Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
         {
-            let mut session = Session::new(b"RarelyFails", Budget { cases: Some(100000), seconds: None }, 7);
-            let out = said(&RarelyFails, &mut session);
-            verify_that_pure!(session.is_clean(), eq(false))?;
+            let out = run(b"RarelyFails", &RarelyFails, &options(Some(100000), None, 7), Vec::new());
+            verify_that_pure!(out.is_clean, eq(false))?;
             // `check` with the same seed first fails on the same case.
             let mut expected = Text::new();
             expected.push(b"RarelyFails fails (seed 7, case ");
@@ -72,7 +63,7 @@ mod tests {
                 None => {}
             }
             expected.push(b")");
-            verify_that_pure!(out, contains_substring(expected.bytes()))?;
+            verify_that_pure!(out.said, contains_substring(expected.bytes()))?;
             Ok(())
         }).finish()
     }
@@ -84,12 +75,250 @@ mod tests {
     {
         Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
         {
-            let mut by_cases = Session::new(b"Holds", Budget { cases: Some(50), seconds: Some(1) }, 1);
-            verify_that_pure!(said(&Holds, &mut by_cases), contains_substring(b"Holds: held for 50 cases"))?;
-            verify_that_pure!(by_cases.is_clean(), eq(true))?;
+            let by_cases = run(b"Holds", &Holds, &options(Some(50), Some(1), 1), Vec::new());
+            verify_that_pure!(by_cases.said, contains_substring(b"Holds: held for 50 cases"))?;
+            verify_that_pure!(by_cases.is_clean, eq(true))?;
             // A millisecond a case.
-            let mut by_time = Session::new(b"Holds", Budget { cases: Some(5000), seconds: Some(2) }, 1);
-            verify_that_pure!(said(&Holds, &mut by_time), contains_substring(b"Holds: held for 2000 cases"))?;
+            let by_time = run(b"Holds", &Holds, &options(Some(5000), Some(2), 1), Vec::new());
+            verify_that_pure!(by_time.said, contains_substring(b"Holds: held for 2000 cases"))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn keeps_a_find_and_replays_it_first() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let found = run(b"RarelyFails", &RarelyFails, &options(Some(100000), None, 7), Vec::new());
+            verify_that_pure!(found.saved.len(), eq(1))?;
+            // The next run fails on the kept case, runs no new one, and keeps nothing twice.
+            let again = run(b"RarelyFails", &RarelyFails, &options(Some(100000), None, 8), found.saved.clone());
+            verify_that_pure!(again.said, contains_substring(b"RarelyFails fails (corpus file find-"))?;
+            verify_that_pure!(again.said, contains_substring(b"FAILED, after 0 cases and 1 of the corpus"))?;
+            verify_that_pure!(again.saved.len(), eq(0))?;
+            // Once the property holds, the kept case passes, and new cases run.
+            let fixed = run(b"Holds", &Holds, &options(Some(5), None, 8), found.saved.clone());
+            verify_that_pure!(fixed.is_clean, eq(true))?;
+            verify_that_pure!(fixed.said, contains_substring(b"held for 5 cases and 1 of the corpus"))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn reports_what_it_cannot_read_and_what_stopped() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let mut files: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            files.push((b"find-1".to_vec(), b"not a stream".to_vec()));
+            files.push((b"notes".to_vec(), b"not a stream".to_vec()));
+            files.push((b"running".to_vec(), b"--seed 3 --from 14 --cases 1\n".to_vec()));
+            let memory = run(b"Holds", &Holds, &options(Some(1), None, 1), files);
+            verify_that_pure!(memory.said, contains_substring(b"skipped the corpus file find-1,"))?;
+            verify_that_pure!(memory.said, contains_substring(b"--seed 3 --from 14 --cases 1"))?;
+            verify_that_pure!(memory.saved.len(), eq(1))?;
+            verify_that_pure!(memory.saved[0].0, starts_with(b"stopped-"))?;
+            verify_that_pure!((memory.is_clean, memory.is_whole), eq((true, false)))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// What a run on a corpus that holds only `running`, with this text, saves.
+    #[partial]
+    fn saved_from(running: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let files = vec![(b"running".to_vec(), running.to_vec())];
+        run(b"Holds", &Holds, &options(Some(1), None, 1), files).saved
+    }
+
+    #[test]
+    #[partial]
+    fn keeps_every_stopped_case() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let one = saved_from(b"--from 14\n");
+            let other = saved_from(b"--from 15\n");
+            verify_that_pure!((one.len(), other.len()), eq((1, 1)))?;
+            verify_that_pure!(one[0].1, eq(b"--from 14\n".to_vec()))?;
+            verify_that_pure!(other[0].1, eq(b"--from 15\n".to_vec()))?;
+            verify_that_pure!(one[0].0 == other[0].0, eq(false))?;
+            // The padding over a longer case before it isn't part of the case.
+            verify_that_pure!(saved_from(b"--from 14\n   "), eq(one))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn says_when_nothing_ran_or_was_replayed() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let none = run(b"Holds", &Holds, &options(Some(0), None, 1), Vec::new());
+            verify_that_pure!(none.said, eq(b"Holds: nothing ran: 0 cases, in 0 ms\n".to_vec()))?;
+            // A corpus without a stream, as when its path is mistyped.
+            let files = vec![(b"notes".to_vec(), b"none".to_vec())];
+            let empty = run(b"Holds", &Holds, &options(Some(2), None, 1), files);
+            verify_that_pure!(empty.said, eq(b"Holds: held for 2 cases and 0 of the corpus, in 2 ms\n".to_vec()))?;
+            verify_that_pure!((empty.is_clean, empty.is_whole), eq((true, true)))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// The names of the files in `folder`, in order.
+    #[unconfined]
+    fn names_in(folder: &[u8]) -> Result<Vec<Vec<u8>>, Failure> {
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let Ok(entries) = fs::read_dir(RefPath::new(RefOsStr::from_bytes(folder))) else {
+            return Err(Failure::message(b"the corpus can't be read"))
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return Err(Failure::message(b"the corpus can't be read"))
+            };
+            names.push(entry.file_name().into_vec());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Writes `text` to `folder/name`.
+    #[unconfined]
+    fn put(folder: &[u8], name: &[u8], text: &[u8]) -> Result<(), Failure> {
+        let mut path = folder.to_vec();
+        path.push(b'/');
+        path.extend_from_slice(name);
+        match fs::write(RefPath::new(RefOsStr::from_bytes(&path)), text) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(Failure::message(b"the corpus can't be written")),
+        }
+    }
+
+    /// The host on a corpus that killed runs left `running` in, and that then has a damaged find.
+    #[unconfined]
+    fn recovers_on_disk(corpus: &[u8]) -> Result<(), Failure> {
+        let mut asked = options(Some(1), None, 7);
+        asked.corpus = Some(corpus.to_vec());
+        verify_that_pure!(host::run(b"Holds", &Holds, &asked), eq(0))?;
+        let mut folder = corpus.to_vec();
+        folder.extend_from_slice(b"/Holds");
+        verify_that_pure!(names_in(&folder)?.len(), eq(0))?;
+        put(&folder, b"running", b"--seed 3 --from 14 --cases 1\n")?;
+        verify_that_pure!(host::run(b"Holds", &Holds, &asked), eq(0))?;
+        verify_that_pure!(names_in(&folder)?, elements_are![starts_with(b"stopped-")])?;
+        put(&folder, b"running", b"--seed 3 --from 15 --cases 1\n")?;
+        verify_that_pure!(host::run(b"Holds", &Holds, &asked), eq(0))?;
+        verify_that_pure!(names_in(&folder)?, elements_are![starts_with(b"stopped-"), starts_with(b"stopped-")])?;
+        put(&folder, b"find-1", b"not a stream")?;
+        verify_that_pure!(host::run(b"Holds", &Holds, &asked), eq(2))?;
+        Ok(())
+    }
+
+    /// The host itself, on a real directory: a find is written, and read again by the next run, and no
+    /// `running` file stays behind.
+    #[unconfined]
+    fn runs_on_disk() -> Result<(), Failure> {
+        let Some(folder) = env::var_bytes(b"TEST_TMPDIR") else {
+            return Err(Failure::message(b"no TEST_TMPDIR"))
+        };
+        let mut corpus = folder.to_vec();
+        corpus.extend_from_slice(b"/corpus");
+        let mut asked = options(Some(100000), None, 7);
+        asked.corpus = Some(corpus.clone());
+        recovers_on_disk(&corpus)?;
+        verify_that_pure!(host::run(b"RarelyFails", &RarelyFails, &asked), eq(1))?;
+        // With no case to generate, only the kept one can fail. A property that holds passes on it.
+        asked.budget = Budget { cases: Some(0), seconds: None };
+        verify_that_pure!(host::run(b"RarelyFails", &RarelyFails, &asked), eq(1))?;
+        corpus.extend_from_slice(b"/RarelyFails");
+        let names = names_in(&corpus)?;
+        verify_that_pure!(names, elements_are![starts_with(b"find-")])?;
+        // A corpus that can't be made: its parent is a file.
+        corpus.push(b'/');
+        for name in &names {
+            corpus.extend_from_slice(name);
+        }
+        asked.corpus = Some(corpus);
+        verify_that_pure!(host::run(b"RarelyFails", &RarelyFails, &asked), eq(2))?;
+        Ok(())
+    }
+
+    /// The one test that isn't on the runner, since a runner's body can't touch files.
+    #[test]
+    #[unconfined]
+    fn keeps_a_corpus_on_disk() -> u8 {
+        match runs_on_disk() {
+            Ok(()) => 0,
+            Err(failure) => {
+                let _ = io::write(2, failure.text().bytes());
+                let _ = io::write(2, b"\n");
+                1
+            }
+        }
+    }
+
+    /// A stream is read back from its file, whatever is said about it.
+    struct ReadsBack;
+
+    impl Property for ReadsBack {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let choices = vec_of(any_word(), 4, 64).draw(c);
+            let about = bytes(c, 12);
+            note!(why, choices, about);
+            verify_that_why!(why, stream::read(&stream::write(&choices, &about)), some(eq(choices.clone())))
+        }
+    }
+
+    /// Reading arbitrary text, biased to a stream's own bytes, gives a stream only if writing it again
+    /// and reading that gives the same one.
+    struct ReadsText;
+
+    impl Property for ReadsText {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let text = vec_of(pick(b"&[0x1f], /\ng"), 8, 64).draw(c);
+            note!(why, text);
+            match stream::read(&text) {
+                Some(choices) => verify_that_why!(why, stream::read(&stream::write(&choices, b"")), some(eq(choices.clone()))),
+                None => true,
+            }
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn stream_laws() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            check_all_pure!(log, Config { cases: 2000, seed: 1 }; ReadsBack, ReadsText);
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn reads_streams() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            verify_that_pure!(stream::read(b"// a\n// b\n&[0x0, 0x1f]\n"), some(eq(vec![0u64, 31])))?;
+            verify_that_pure!(stream::read(b"&[]"), some(eq(Vec::new())))?;
+            verify_that_pure!(stream::read(b"&[0xffffffffffffffff]"), some(eq(vec![0xffff_ffff_ffff_ffffu64])))?;
+            verify_that_pure!(stream::read(b"&[0x10000000000000000]"), none())?;
+            verify_that_pure!(stream::read(b"&[0x]"), none())?;
+            verify_that_pure!(stream::read(b"&[0x1"), none())?;
+            verify_that_pure!(stream::read(b"&[0x1] x"), none())?;
+            verify_that_pure!(stream::read(b""), none())?;
             Ok(())
         }).finish()
     }
@@ -102,6 +331,25 @@ mod tests {
         }
         let names: [&[u8]; 2] = [b"A", b"B"];
         parse(&owned, &names)
+    }
+
+    #[test]
+    #[partial]
+    fn reads_the_corpus_options() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            match parsed(&[b"--corpus", b"some/where", b"--from", b"3"]) {
+                Ok(options) => {
+                    verify_that_pure!(options.corpus, some(eq(b"some/where".to_vec())))?;
+                    verify_that_pure!(options.from, eq(3))?;
+                }
+                Err(_) => return Err(Failure::message(b"it doesn't parse")),
+            }
+            verify_that_pure!(error(&[b"--corpus", b""]), contains_substring(b"--corpus needs a directory"))?;
+            Ok(())
+        }).finish()
     }
 
     /// The error that `parse` gives, or nothing.

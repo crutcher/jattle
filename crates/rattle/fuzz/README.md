@@ -35,10 +35,33 @@ bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --seconds 60 --seed 7
 | `TARGET...` | The properties to run, by their structs' names. With none, every one, in turn. |
 | `--seconds N`, `--cases N` | Each target's budget: it stops at whichever comes first. With neither, 10 seconds. |
 | `--seed N` | Where the cases are drawn from, 1 if it isn't given. |
+| `--from N` | The first case's number, 0 if it isn't given. `--seed S --from K --cases 1` runs one case again. |
+| `--corpus DIR` | Keeps each target's corpus in `DIR/TARGET/`, which is made if it isn't there. |
 | `--list` | Names the targets, and runs none. |
 
 It reports to standard error. The exit status is 0 if every target held, 1 if one failed, and 2 if the
-command line is wrong.
+command line is wrong, a corpus can't be read or written, or a `find-*` or `new-*` file in it holds no
+stream. The rest of that corpus still runs.
+
+## The corpus
+
+With `--corpus DIR`, a target keeps streams of choices in `DIR/TARGET/`, a text file each, and replays
+all of them before any new case, whatever the budget:
+
+| File | What it holds |
+|---|---|
+| `find-HASH` | A stream that failed, with the report as comments above it. |
+| `new-HASH` | A stream that reached something new. |
+| `running` | The case under way. It is removed at the end, so one that is there means that the last run was killed, or ran out of stack or memory. The next run reports it, and moves it to `stopped-HASH`. |
+| `stopped-HASH` | How to run a case that a run stopped in. It isn't replayed, since it would stop the next run too. |
+
+If a kept stream fails, the target ends after the corpus, and no new case runs. A find that passes again
+stays, as a regression. Any other file is left alone, so notes can lie beside the streams. A stream file
+is `//` comments and then `&[0x0, 0x1f]`, which is also what `check_kept` takes. `HASH` is that of
+what the file holds, so the same stream, or the same stopped case, is kept once.
+
+The last line of a run says how many streams of the corpus it replayed, also when there were none, so
+that a mistyped `DIR` shows.
 
 ## Modules
 
@@ -46,8 +69,10 @@ command line is wrong.
 |---|---|
 | the crate root | `fuzz_targets!`, a binary's whole `main`. |
 | `options` | The command line: `parse`, `Options`, and `Budget`, whose `is_spent` is proved to be `specs.spent`. |
+| `stream` | The text of a kept stream: `write`, `read` and its file `name`. |
 | `session` | One target's run, with no I/O: `next` gives a case, `run` runs it, and what to do about it comes back as `Effect`s. |
-| `host` | The I/O: it reads the arguments and the clock, and performs the effects. |
+| `host` | The I/O: it reads the arguments, the clock and the corpus, and performs the effects. |
+| `memory` | A second host, for tests: a corpus as a list, a clock of a millisecond a case, and all that was said and saved given back. |
 
 ## Semantics
 
@@ -60,16 +85,21 @@ command line is wrong.
 
 ## How it is checked
 
-- **Proofs:** nothing in it panics, and it is total but for the host. That includes running a case, since
-  `check`'s properties are total. The build proves that `options` and `session` do no I/O, and that
+- **Proofs:** nothing in it panics, and it is total but for the two hosts. That includes running a case,
+  since `check`'s properties are total. The build proves that `options` and `session` do no I/O, and that
   `Budget::is_spent` says exactly when a budget is spent. That a session stops then is tested, not proved.
-- **By inspection:** `host`, which reads the arguments and the clock, runs the session's loop, and performs
-  its effects ([ADR 0002, case 0004](../../../adr/0002-prove-to-a-proxy-at-the-boundary/0004-fuzz-binary.md)).
+- **By inspection:** `host`, which reads the arguments, the clock and the corpus, runs the session's loop,
+  performs its effects, and keeps `running` itself ([ADR 0002, case 0004](../../../adr/0002-prove-to-a-proxy-at-the-boundary/0004-fuzz-binary.md)).
 - **Tests:** `crates/rattle/fuzz/tests`, in a package of its own because it uses `expect`: sessions run
-  against a host in memory.
+  against the host in `memory`, and one test runs the real host on a directory.
 
 ## Pitfalls
 
 - **What the proofs leave can still end the whole run:** a stack overflow, or no memory. (A property can't
-  panic, since `check` is `#![never_panics]`.) The fuzzer can't catch one, shrink it, or go on.
+  panic, since `check` is `#![never_panics]`.) The fuzzer can't catch one, shrink it, or go on. With
+  `--corpus`, `running` names the case.
+- **One run at a time per target and corpus:** two would share `running`. Give each its own directory,
+  and copy the `find-*` and `new-*` files together afterwards.
+- **A stream means something else once its generators change.** An old corpus still runs, but may no
+  longer reach what it was kept for. A regression that must stay goes in a test, by its values.
 - **`bazel run` changes the working directory.** Build the binary, and run it from `bazel-bin`.
