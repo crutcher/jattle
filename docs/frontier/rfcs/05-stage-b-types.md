@@ -219,8 +219,11 @@ rc1's answer on all of them. Names in italics are in [new-bugs.md](../reviews/05
   can give a wrong no. In each the search goes on, or ends, as if it had looked everywhere.
 - Some answers outlive the query. `Union{…}` and the type cache keep a wrong yes for the rest of the session. A
   compiled call can get the static parameters of another signature, or none.
-- There is no limit on steps or depth. Past 32,768 choices on the left a 16-bit counter wraps, and one choice more
-  takes about twenty times as long.
+- There is no limit on steps or depth. For a tuple of 14 two-member unions that all need their own choice rc1 takes
+  39 ms, and each further union doubles that ([slow.jl](../reviews/05/slow.jl)).
+- A 16-bit counter holds the choices of one pass. With 32,768 unions on the left it wraps, and the search writes
+  outside its stack. All six versions tried, from 1.10.11 to the nightly, crash on it (*counter*). No real type is
+  that large.
 - The patched build adds limits of its own, and answers no past each: 65,536 passes and 4,096 left choices (#540), and
   32 lengths (#579).
 
@@ -379,12 +382,14 @@ site; OOPSLA 2018 from the project page fzn.fr/projects/lambdajulia).*
    | Depends on which object a type is | *identity* | Fix: equal types are one object | rc1 gives both answers in one session, so there is none to copy | One new case | Exact |
    | A static parameter outside its bound | #944 | Fix, as 1.13.5 has it (proposal 8) | The method's own `where` clause says so | One new case | Exact |
    | A static parameter that depends on the compiler, or on earlier calls | #930, *history* | Fix: from the value, and from the call's own signature (proposal 8) | rc1 gives two answers to one program | RFC 06 has #930's; *history*: one new case | Exact |
+   | A crash | *crash*, *counter* | *crash* has bounds that nothing satisfies: refuse. *counter*: answer | A crash can't be copied. Here the counters are natural numbers, and the answer takes 132,006 steps | *counter*: one new case | Refused; Exact |
    | Slow | No limit in rc1 | Refuse after 1,000,000 steps | | None | Refused |
 
-   - *The ADR cases.* Ten new ones, one for each mechanism: bounds not compared again (926); the diagonal check
+   - *The ADR cases.* Eleven new ones, one for each mechanism: bounds not compared again (926); the diagonal check
      against a variable out of scope; `Any` taken for a length; the meet node (915); the three cuts; equal types as
-     one object; static parameters outside their bounds (944), and those left by an earlier call. Three more extend a
-     case: 0004, 0005 and 0006. Each needs an `upstream-julia` issue. #915, #926 and #944 exist.
+     one object; the counter that wraps; static parameters outside their bounds (944), and those left by an earlier
+     call. Three more extend a case: 0004, 0005 and 0006. Each needs an `upstream-julia` issue. #915, #926 and #944
+     exist.
    - *What the fixes cost in fidelity.* On the 3,917,780 real pairs they change five answers, all from
      no to yes, and no static parameter. All are among the unions of signatures, for `kron`, `kron!`, `hcat` and
      `vcat`. In each, rc1 puts every part of the left side below the right side, but not the whole. On rc1's own tests
@@ -417,7 +422,7 @@ site; OOPSLA 2018 from the project page fzn.fr/projects/lambdajulia).*
        together. With #926's fix the second build also says no for bounds that nothing satisfies, and the refusal
        could become that no. Its lookup rejects a method even when only an unused variable has such bounds. rc1 runs
        those, and so does the spec.
-     - *order* closes with #540's fix. The other new candidates stay.
+     - *counter* closes in both builds, and *order* in the second. The other new candidates stay.
 
      Neither build is final. The first still carries the withdrawn fixes of #540, #579 and #598, and #540's fix in the
      second is still being corrected (follow-up item 8).
@@ -667,8 +672,8 @@ Two spikes were planned. The review ran the first and scoped the second.
        `202`, and `wide:4`. 2,450,000 pairs, 0 disagreements.
      - All 52 hand cases agree on every run.
      - Model time per universe is 35–101 s ([reviews/05/results-followup.txt](../reviews/05/results-followup.txt)),
-       on a busy machine. The second phase made the model faster, but its times are from a busy machine too, so
-       none is given.
+       on a busy machine. The second phase's model takes 2 to 5 s, and rc1 0.1 to 0.2 s, with the machine's load at 5
+       ([slow.jl](../reviews/05/slow.jl)).
    - *Ablation of the new switches* (extra disagreements when off):
 
      | Switched off | `vararg:1` | `typ:1` | rc1's tests |
@@ -793,8 +798,6 @@ Two spikes were planned. The review ran the first and scoped the second.
    - Intersection is left out. For a concrete call rc1's lookup needs only its first test, `obviously_disjoint`, and
      where that alone rejects a method the spec never said yes (*Calls* above). A call with abstract arguments needs
      all of it.
-   - The times in this section, and rc1's own on slow queries, were taken on a busy machine and need a rerun
-     (follow-up item 7).
 2. **`Apply` in the store** (needs a build): scoped, not run. The machine allowed a build (2 Bazel
    servers, 88 GB free), but the spike as briefed, `Apply` only in `Sets`' membership and `Atoms`'
    `covers_node`, can't be built that small. Rattle's matches and AnTT's clauses on `Node` are exhaustive,
@@ -970,8 +973,8 @@ a measured ratio.
    - Forecast: half a session, without proofs **[inferred]**. Its closed queries go through the proved driver.
    - **Done when:** it runs in the types difftest, notices at least the 26 held-out answers that the sketch does, and
      every other finding on rc1 has a cause.
-7. [ ] **Rerun the times on a quiet machine.** The model's seconds per universe, and rc1's on the slow queries of
-   [gives-up.md](../reviews/05/gives-up.md) (sections 2 and 3). Minutes. No decision rests on them.
+7. [x] **Rerun the times on a quiet machine.** Done in `8b27834`, with [slow.jl](../reviews/05/slow.jl) and the
+   machine's load at 5. The times are in Evidence and in "Extended". They found *counter*, a crash.
 8. [ ] **Compare with the finished patched build,** and add #944's rule to `model.jl` as a switch.
    - Starts from: [realtypes.jl](../reviews/05/realtypes.jl), [heldout/](../reviews/05/heldout/) and
      [sparamtest.jl](../reviews/05/sparamtest.jl), run with that build in place of rc1. Nothing to build here.
@@ -984,7 +987,7 @@ a measured ratio.
 which are on `main`. Check `git log origin/main` first: the project overview names parametric types
 (`struct P{T}`) as `main`'s next step, and if that has started, item 1 must use its representation or be
 compared with it. Item 2 edits `types/src/subtype.rt` and its neighbours, which quick fix 14 also changes,
-so it should follow quick fix 14 **[inferred]**. Items 6 and 7 need nothing. Item 8 needs the finished build.
+so it should follow quick fix 14 **[inferred]**. Item 6 needs nothing. Item 8 needs the finished build.
 
 **Touches:**
 - Item 1: `types/src/lib.rt` (`Decl`), `types/specs/Lib.antt` (`builtin`, `reaches`), `types/src/builtins.rt`
@@ -1001,7 +1004,7 @@ so it should follow quick fix 14 **[inferred]**. Items 6 and 7 need nothing. Ite
   `Fast`, `Flags`, `Fuel`, `Layout`, `Merge`, `Normal`, `Probe`, `Stable`, `Store`, `Typeof`) and
   `proofs/Show.antt`. Outside it: `eval/src/closest.rt`, `eval/src/define.rt`, `eval/specs/Ambiguity.antt`,
   `eval/specs/Closest.antt`, `base/specs/Lib.antt`.
-- Items 5, 7 and 8: only [reviews/05/](../reviews/05/) (item 5's scratch package).
+- Items 5 and 8: only [reviews/05/](../reviews/05/) (item 5's scratch package).
 - Item 6: `tools/julia/difftest/` and its driver script.
 
 ## Review: claims checked
@@ -1064,6 +1067,7 @@ Against `7f00e9a` and Julia 1.14.0-rc1. "Drift" means `origin/main` at `775fd7e`
 | (second phase) The model gives rc1's static parameters | measured | 157,790 environments, 32,520 calls, 29,333 specializations, 0 differences |
 | (second phase) Verne lines cited in Evidence and Follow-up | confirmed | compared line by line with `origin/main` at `8b1ec6a`. Those that had moved now have its numbers. The rows of this table keep theirs |
 | (second phase, draft) The spec gives no wrong yes | **wrong** | the review found one kind, 540 with two variables and an abstract or nested element. Fixed in the model; `valuetest.jl` |
+| (second phase, draft) Past 32,768 choices rc1's search only gets slower | **wrong** | it writes outside its stack and crashes: *counter* in `new-bugs.jl`, on six versions |
 | (second phase, draft) Dispatch on concrete calls needs no intersection | **wrong** | rc1's lookup asks `obviously_disjoint` first, `subtype.c:6756`; `calltest.jl` |
 | (follow-up) `main` already makes closed applied types | **no** | `b7dd902`: `apply_type_d` refuses all but `Type`, `Union`, `Tuple`; `Node` unchanged |
 | Spike 2: `Apply` only in `Sets` and `Atoms` | scoped | exhaustive matches make it a whole-arm change; see Experiment |
