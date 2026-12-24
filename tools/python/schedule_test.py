@@ -17,7 +17,7 @@ class FakeProject:
     TODAY = ("Todo", "In Progress", "Done")
     QUEUE = ("Backlog", "Ready", "In progress", "In review", "Done")
 
-    def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True):
+    def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True, prs=()):
         # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration,
         # kind, status, agent, labels, updated, prs, type}). `epic` is the label; `type` the issue type.
         self.items = []
@@ -29,6 +29,9 @@ class FakeProject:
                                "kind": more.get("kind"), "status": more.get("status"), "agent": more.get("agent"),
                                "labels": list(more.get("labels", [])), "updated": more.get("updated"),
                                "prs": more.get("prs", []), "type": more.get("type")})
+        # prs: (number, author, status, labels, base, head) pull request items, kept apart from the issues.
+        self.prs = [{"id": f"I{n}", "number": n, "author": a, "status": st, "agent": None, "labels": list(ls),
+                     "base": b, "head": h, "state": "OPEN"} for n, a, st, ls, b, h in prs]
         self.statuses = {f"s{k}": name for k, name in enumerate(statuses)}
         self.agent_field = agent_field
         self.comments = []
@@ -52,6 +55,17 @@ class FakeProject:
                      "options": [{"id": i, "name": name} for i, name in self.statuses.items()]},
                     *([{"id": "F5", "name": schedule.AGENT}] if self.agent_field else []),
                     {}]}}]}}}
+        if "items(first" in query and "on PullRequest" in query:
+            return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+                {"id": p["id"], "status": {"name": p["status"]} if p["status"] else None,
+                 "agent": {"text": p["agent"]} if p["agent"] else None,
+                 "content": {"id": f"C{p['number']}", "number": p["number"], "title": f"PR {p['number']}",
+                             "state": p["state"], "url": f"p/{p['number']}", "createdAt": "2027-01-01T00:00:00Z",
+                             "updatedAt": None, "mergeable": "MERGEABLE", "baseRefName": p["base"],
+                             "headRefName": p["head"], "author": {"login": p["author"]},
+                             "labels": {"nodes": [{"name": l} for l in p["labels"]]},
+                             "commits": {"nodes": [{"commit": {"committedDate": "2027-01-01T00:00:00Z"}}]}}}
+                for p in self.prs]}}}
         if "items(first" in query:
             by_number = {i["number"]: i for i in self.items}
             by_id = {it["id"]: it for it in self.iterations}
@@ -100,7 +114,7 @@ class FakeProject:
             return {}
         if "clearProjectV2ItemFieldValue" in query:
             assert v["f"] == "F5"
-            next(i for i in self.items if i["id"] == v["i"])["agent"] = None
+            next(i for i in self.items + self.prs if i["id"] == v["i"])["agent"] = None
             return {}
         if "addProjectV2ItemById" in query:
             n = int(v["c"][1:])
@@ -115,7 +129,7 @@ class FakeProject:
             self.items.insert(at, item)
             return {}
         if "updateProjectV2ItemFieldValue" in query:
-            item = next(i for i in self.items if i["id"] == v["i"])
+            item = next(i for i in self.items + self.prs if i["id"] == v["i"])
             if v["f"] == "F1":
                 item["rank"] = v["v"]
             elif v["f"] == "F3":
@@ -142,7 +156,7 @@ class FakeProject:
         raise AssertionError(query)
 
     def by_content(self, content):
-        return next(i for i in self.items if f"C{i['number']}" == content)
+        return next(i for i in self.items + self.prs if f"C{i['number']}" == content)
 
     def item(self, number):
         return next(i for i in self.items if i["number"] == number)
@@ -432,6 +446,32 @@ class ScheduleTest(unittest.TestCase):
         self.assertIn("isn't Ready", warned)
         self.assertIn("blocked by #7", warned)
 
+    def test_with_the_queue_options_claim_and_review_remove_the_old_labels(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready", "labels": ["status:ready-for-review"]}),
+                               (8, 20, "OPEN", {"status": "Ready", "labels": ["status:in-progress"]})],
+                              statuses=FakeProject.QUEUE)
+        self.claim(proj, 7, force=True)
+        self.assertEqual(fake.item(7)["labels"], [])
+        schedule.review(proj, 8)
+        self.assertEqual((fake.item(8)["status"], fake.item(8)["labels"]), ("In review", []))
+
+    def test_done_is_never_set_on_an_open_issue(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"})], statuses=FakeProject.QUEUE)
+        with self.assertRaises(SystemExit):
+            schedule.set_status(proj, "I7", "done")
+        self.assertEqual(fake.item(7)["status"], "Ready")
+        schedule.set_status(proj, "I7", "done", closed=True)  # for a closed issue only
+        self.assertEqual(fake.item(7)["status"], "Done")
+
+    def test_status_names_match_whatever_their_case(self):
+        fake, proj = self.use([(1, 10, "OPEN")], statuses=("Backlog", "Ready", "In Progress", "In Review", "Done"))
+        self.assertEqual(set(proj["statuses"]), {"backlog", "ready", "progress", "review", "done"})
+        self.assertFalse(schedule.labels_mark_claims(proj))
+        self.claim(proj, 1)
+        self.assertEqual(fake.item(1)["status"], "In Progress")
+        schedule.review(proj, 1)
+        self.assertEqual(fake.item(1)["status"], "In Review")
+
     def test_claim_refuses_a_held_item_and_a_missing_session_or_field(self):
         fake, proj = self.use([(7, 10, "OPEN", {"status": "In Progress", "agent": "bbbbbb"}),
                                (8, 20, "OPEN", {"labels": ["status:in-progress"]}), (9, 30, "CLOSED")])
@@ -615,3 +655,237 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(found["closed_not_done"], [8, 10])
         # A closed issue is in none of the open issues' checks.
         self.assertNotIn(8, found["no_kind"] + [a for a, _ in found["conflicts"]])
+
+
+class MigrateTest(unittest.TestCase):
+    """`migrate-status`: claims move from the `status:*` labels onto Status, and the top qualifying
+    items become Ready."""
+
+    PLANNED = {"body": "## Layers\n1. the first\n2. the second", "subs": 0, "parent": None, "comments": []}
+
+    def setUp(self):
+        self.saved = schedule.graphql
+
+    def tearDown(self):
+        schedule.graphql = self.saved
+
+    def use(self, rows):
+        schedule.graphql = fake = FakeProject(rows, statuses=("Backlog", "Ready", "In Progress", "In Review", "Done"))
+        proj = schedule.project()
+        return fake, proj, schedule.items(proj)
+
+    def ok(self, **more):
+        """An item that qualifies for Ready."""
+        d = {"status": "Backlog", "type": "Task", "kind": "Feature", "milestone": "M9"}
+        d.update(more)
+        return d
+
+    def test_claim_ref_reads_the_latest_claim_unless_released(self):
+        own = "**Claimed** by agent `a469d9`: https://claude.ai/code/session_01CPMi\n- Branch: `b`"
+        by_hand = "**Claimed by an agent** of session 0b12cd (the coordinator): https://claude.ai/code/session_01X."
+        self.assertEqual(schedule.claim_ref([own]), "a469d9")
+        self.assertEqual(schedule.claim_ref([own, "a note", by_hand]), "0b12cd")
+        self.assertIsNone(schedule.claim_ref([own, "**Released**: the claim is given back."]))
+        self.assertIsNone(schedule.claim_ref(["**Claimed** by https://claude.ai/code/session_01CPMi"]))
+        self.assertIsNone(schedule.claim_ref(["I claimed this, agent `a469d9`"]))  # not a claim comment
+        self.assertIsNone(schedule.claim_ref([]))
+
+    def test_has_plan_and_is_layer(self):
+        row = {"kind": "Meta"}
+        self.assertTrue(schedule.has_plan(row, self.PLANNED))
+        self.assertTrue(schedule.has_plan(row, {"body": "- [ ] a\n- [x] b"}))
+        self.assertTrue(schedule.has_plan(row, {"body": "", "comments": ["**Layer 1 (#5):** the checks"]}))
+        self.assertTrue(schedule.has_plan(row, {"body": "", "subs": 2}))
+        self.assertFalse(schedule.has_plan(row, {"body": "Task 10 of docs/design/parametric.md"}))
+        self.assertTrue(schedule.has_plan({"kind": "Feature"}, {"body": "Task 10 of docs/design/parametric.md"}))
+        self.assertFalse(schedule.has_plan({"kind": "Feature"}, {"body": "Do the thing."}))
+        epic = {"number": 1, "state": "OPEN", "type": "Epic", "labels": []}
+        self.assertFalse(schedule.is_layer({"parent": epic}))
+        self.assertFalse(schedule.is_layer({"parent": dict(epic, type=None, labels=["epic"])}))
+        self.assertTrue(schedule.is_layer({"parent": dict(epic, type="Task")}))
+        self.assertFalse(schedule.is_layer({"parent": dict(epic, type="Task", state="CLOSED")}))
+        self.assertFalse(schedule.is_layer({"parent": None}))
+
+    def test_labels_become_status_and_closed_become_done(self):
+        fake, proj, rows = self.use([
+            (1, 10, "OPEN", {"status": "Backlog", "labels": ["status:in-progress"]}),
+            (2, 20, "OPEN", {"status": "In Progress", "agent": "aaaaaa", "labels": ["status:in-progress"]}),
+            (3, 30, "OPEN", {"status": "Backlog", "labels": ["status:ready-for-review", "status:in-progress"]}),
+            (4, 40, "OPEN", {"status": "Backlog", "labels": ["status:in-progress"]}),
+            (5, 50, "CLOSED", {"status": "In Progress", "labels": ["status:in-progress"]}),
+            (6, 60, "CLOSED", {"status": "Done"}),
+            (7, 70, "OPEN", {"status": None})])
+        details = {1: {"comments": ["**Claimed** by agent `0b12cd`: https://s"]}, 4: {"comments": []}}
+        labelled = [{"number": 9, "issue": "C9", "state": "CLOSED", "labels": ["status:ready-for-review"]},
+                    {"number": 11, "issue": "C11", "state": "OPEN", "labels": ["status:in-progress"]},
+                    {"number": 1, "issue": "C1", "state": "OPEN", "labels": ["status:in-progress"]}]
+        plan = schedule.plan_migration(rows, labelled, details)
+        got = {c["number"]: (c["status"], c["agent"], c["remove"]) for c in plan["changes"]}
+        self.assertEqual(got, {
+            1: ("progress", "0b12cd", ["status:in-progress"]),
+            2: (None, None, ["status:in-progress"]),  # its Status and Agent stand
+            3: ("review", None, ["status:in-progress", "status:ready-for-review"]),
+            4: ("progress", None, ["status:in-progress"]),
+            5: ("done", None, ["status:in-progress"]),
+            7: ("backlog", None, []),
+            9: (None, None, ["status:ready-for-review"])})  # outside the project: only its labels
+        self.assertEqual((plan["no_agent"], plan["outside"], plan["ready"]), ([4], [11], []))
+        plan["changes"] = [c for c in plan["changes"] if c["item"]]  # the fake holds project issues only
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            schedule.migrate_status(proj, rows, plan)
+        self.assertEqual(fake.writes, 0)  # a dry run
+        self.assertIn("#1: Status Backlog -> In Progress; Agent 0b12cd; remove status:in-progress", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.migrate_status(proj, rows, plan, apply=True)
+        self.assertEqual([(i["number"], i["status"], i["agent"], i["labels"]) for i in fake.items], [
+            (1, "In Progress", "0b12cd", []), (2, "In Progress", "aaaaaa", []), (3, "In Review", None, []),
+            (4, "In Progress", None, []), (5, "Done", None, []), (6, "Done", None, []), (7, "Backlog", None, [])])
+        # Again, it changes nothing.
+        again = schedule.plan_migration(schedule.items(proj), [], details)
+        self.assertEqual(again["changes"], [])
+
+    def test_ready_takes_the_top_items_that_clearly_qualify(self):
+        epic = {"number": 1, "state": "OPEN", "type": "Epic", "labels": []}
+        task = dict(epic, number=2, type="Task")
+        rows = [(1, 10, "OPEN", self.ok(type="Epic")),
+                (2, 20, "OPEN", self.ok()),                                   # Ready
+                (3, 30, "OPEN", self.ok()),                                   # an epic's task: Ready
+                (4, 40, "OPEN", self.ok()),                                   # a layer of #2
+                (5, 50, "OPEN", self.ok(blockers=[2])),
+                (6, 60, "OPEN", self.ok(labels=["decision"])),
+                (7, 70, "OPEN", self.ok(type="RFC")),
+                (8, 80, "OPEN", self.ok(milestone=None)),
+                (9, 90, "OPEN", self.ok(kind=None)),
+                (10, 100, "OPEN", self.ok()),                                 # no plan
+                (11, 110, "OPEN", self.ok()),                                 # claimed by a comment
+                (12, 120, "OPEN", self.ok(status="In Progress")),
+                (13, 130, "OPEN", self.ok(type="Bug")),                       # Ready
+                (14, 140, "OPEN", self.ok(type="Enhancement")),               # past the limit
+                (15, 150, "OPEN", self.ok(status="Ready"))]                   # already Ready: counts
+        fake, proj, rows = self.use(rows)
+        details = {n: self.PLANNED for n in range(1, 16)}
+        details[3] = dict(self.PLANNED, parent=epic)
+        details[4] = dict(self.PLANNED, parent=task)
+        details[10] = {"body": "Do the thing.", "comments": []}
+        details[11] = dict(self.PLANNED, comments=["**Claimed** by agent `0b12cd`: https://s"])
+        plan = schedule.plan_migration(rows, [], details, limit=4)
+        self.assertEqual(plan["ready"], [2, 3, 13])
+        self.assertEqual(plan["comment_claims"], [11])
+        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {2: "ready", 3: "ready", 13: "ready"})
+
+
+class HandoffTest(unittest.TestCase):
+    """Handoff and Float (FLOW.md): work by others, parked outside the queue."""
+
+    STATUSES = ("Backlog", "Ready", "In Progress", "In Review", "Done", "Handoff", "Float")
+
+    def setUp(self):
+        self.saved = schedule.graphql
+
+    def tearDown(self):
+        schedule.graphql = self.saved
+
+    def use(self, rows, prs=()):
+        schedule.graphql = fake = FakeProject(rows, statuses=self.STATUSES, prs=prs)
+        return fake, schedule.project()
+
+    def claim(self, proj, number):
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            body = schedule.claim(proj, number, "a469d9", "crutcher/a469d9/w", session="https://s/1")
+        return body, said.getvalue()
+
+    def test_parked_and_floating(self):
+        self.assertEqual(schedule.parked({"queue": "handoff", "labels": []}), "handoff")
+        self.assertEqual(schedule.parked({"queue": "float", "labels": []}), "float")
+        self.assertEqual(schedule.parked({"queue": None, "labels": ["float", "handoff"]}), "handoff")
+        self.assertEqual(schedule.parked({"queue": "backlog", "labels": ["float"]}), "float")
+        self.assertIsNone(schedule.parked({"queue": "ready", "labels": ["handoff"]}))  # triaged
+        self.assertTrue(schedule.floating({"queue": "progress", "labels": ["float"]}))  # claimed, still Float
+        self.assertFalse(schedule.floating({"queue": "progress", "labels": ["float", "handoff"]}))
+        self.assertEqual(set(self.use([(1, 10, "OPEN")])[1]["statuses"]),
+                         {"backlog", "ready", "progress", "review", "done", "handoff", "float"})
+
+    def test_next_never_takes_handoff_or_float(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "Handoff"}), (2, 20, "OPEN", {"status": "Float"}),
+                               (3, 30, "OPEN", {"status": "Ready", "labels": ["float"]}),
+                               (4, 40, "OPEN", {"status": "Ready", "labels": ["handoff"]})])
+        rows = schedule.scheduled(proj)
+        self.assertEqual(schedule.next_item(rows, ready=True)["number"], 4)  # a triaged Handoff item
+        self.assertEqual(schedule.next_item(rows)["number"], 4)
+
+    def test_claim_on_another_authors_pr_needs_handoff_or_float(self):
+        prs = [(50, "napes", "Backlog", [], "main", "a"), (51, "napes", "Handoff", [], "main", "b"),
+               (52, "napes", "Float", ["float"], "main", "c"), (53, "crutcher", "Backlog", [], "main", "d"),
+               (54, "crutcher", "Handoff", ["handoff"], "main", "e")]
+        fake, proj = self.use([(1, 10, "OPEN")], prs=prs)
+        with self.assertRaises(SystemExit):
+            self.claim(proj, 50)
+        _, warned = self.claim(proj, 51)
+        self.assertEqual(warned, "")
+        body, warned = self.claim(proj, 52)
+        self.assertIn("never merge", warned)
+        self.assertIn("Float", body)
+        self.claim(proj, 53)  # the same account's PR
+        self.claim(proj, 54)  # the same account's, handed off: a normal Handoff item
+        self.assertEqual([(p["number"], p["status"]) for p in fake.prs],
+                         [(50, "Backlog"), (51, "In Progress"), (52, "In Progress"), (53, "In Progress"),
+                          (54, "In Progress")])
+        # Released, a Float PR goes back to Float, never to Ready.
+        schedule.release(proj, 52)
+        schedule.release(proj, 51)
+        self.assertEqual((fake.prs[2]["status"], fake.prs[1]["status"]), ("Float", "Ready"))
+
+    def test_migration_maps_the_labels_when_the_options_exist(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "Backlog", "labels": ["handoff"], "type": "Task"}),
+                               (2, 20, "OPEN", {"status": None, "labels": ["float"]}),
+                               (3, 30, "OPEN", {"status": "Ready", "labels": ["handoff"]})],
+                              prs=[(60, "napes", "Backlog", ["handoff"], "main", "x")])
+        rows = schedule.items(proj) + schedule.project_prs(proj)
+        plan = schedule.plan_migration(rows, [], {}, options=set(proj["statuses"]))
+        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {1: "handoff", 2: "float", 60: "handoff"})
+        plan = schedule.plan_migration(rows, [], {}, options={"backlog", "ready", "progress", "review", "done"})
+        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {2: "backlog"})
+        self.assertEqual(plan["ready"], [])  # a labelled item is never made Ready
+
+    def pr(self, n, base, head, **more):
+        r = {"number": n, "title": f"PR {n}", "url": f"p/{n}", "state": "OPEN", "base": base, "head": head,
+             "author": "napes", "labels": [], "queue": None}
+        r.update(more)
+        return r
+
+    def test_stacks_follow_base_branches_to_main(self):
+        prs = [self.pr(3, "b", "c"), self.pr(1, "main", "a"), self.pr(2, "a", "b"), self.pr(9, "rfc/base", "rfc/9"),
+               self.pr(7, "main", "z")]
+        stacks = schedule.stacks_of(prs, {2, 9})
+        self.assertEqual([(s["base"], s["main"], [p["number"] for p in s["prs"]]) for s in stacks],
+                         [("main", True, [1, 2, 3]), ("rfc/base", False, [9])])
+        # A cycle of bases doesn't loop.
+        self.assertEqual(len(schedule.stacks_of([self.pr(4, "q", "p"), self.pr(5, "p", "q")], {4})), 1)
+
+    def test_parked_work_merges_the_project_and_the_repository(self):
+        project = [dict(self.pr(2, "a", "b", queue="float"), item="I2")]
+        every = [self.pr(1, "main", "a", labels=["handoff"]), self.pr(2, "a", "b"), self.pr(8, "main", "k")]
+        issues = [{"number": 5, "state": "OPEN", "queue": "handoff", "labels": [], "title": "t", "url": "u"},
+                  {"number": 6, "state": "OPEN", "queue": "ready", "labels": [], "title": "t", "url": "u"}]
+        work = schedule.parked_work(issues, project, every)
+        self.assertEqual([(p["number"], p["parked"], bool(p.get("item"))) for p in work["prs"]],
+                         [(1, "handoff", False), (2, "float", True)])
+        self.assertEqual([r["number"] for r in work["issues"]], [5])
+        self.assertEqual([[p["number"] for p in s["prs"]] for s in work["stacks"]], [[1, 2]])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            schedule.show_parked(work, schedule.datetime.datetime(2027, 1, 3, tzinfo=schedule.datetime.timezone.utc))
+        self.assertIn("(not in the project)", out.getvalue())
+
+    def test_audit_flags_float_and_unhanded_prs(self):
+        now = schedule.datetime.datetime(2027, 1, 20, tzinfo=schedule.datetime.timezone.utc)
+        old, recent, main = "2027-01-05T00:00:00Z", "2027-01-18T00:00:00Z", "2027-01-19T00:00:00Z"
+        prs = [self.pr(1, "main", "a", queue="progress"),                               # flagged
+               self.pr(2, "main", "b", queue="progress", labels=["handoff"]),
+               self.pr(3, "main", "c", queue="progress", author="crutcher"),
+               self.pr(4, "main", "d", queue="float", labels=["mergeable"], head_at=recent),  # mergeable
+               self.pr(5, "main", "e", queue="float", head_at=old),                     # stale
+               self.pr(6, "main", "f", queue="progress", labels=["float"], head_at=recent),
+               self.pr(7, "main", "g", queue="float", head_at=old, state="MERGED")]
+        found = schedule.audit([], [], now, prs=prs, main_at=main)
+        self.assertEqual((found["pr_no_handoff"], found["float_mergeable"], found["float_stale"]), ([1], [4], [5]))
+        self.assertEqual(schedule.audit([], [], now, prs=prs, main_at=old)["float_stale"], [])  # main hasn't moved

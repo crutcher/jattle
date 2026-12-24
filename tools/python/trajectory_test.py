@@ -133,6 +133,39 @@ class Bands(unittest.TestCase):
         self.assertEqual(band[99], "now")
 
 
+class QueueOf(unittest.TestCase):
+    def item(self, number, parent=None, type="Task", labels=()):
+        return {"number": number, "title": f"t{number}", "url": f"u{number}", "type": type, "labels": list(labels),
+                "parent": parent, "status": None}
+
+    def test_an_epics_tasks_are_queued_and_a_tasks_layers_are_not(self):
+        items = [self.item(1, type="Epic"), self.item(2, parent=1), self.item(3, parent=2),
+                 self.item(4, labels=("epic",), type=None), self.item(5, parent=4),
+                 self.item(6, parent=99),  # a parent that is closed, or outside the project
+                 self.item(7, type="Log"), self.item(8, type="Upstream report", labels=("upstream-rattle",))]
+        queue, upstream, parked = trajectory.queue_of(items)
+        self.assertEqual([i["number"] for i in queue], [1, 2, 4, 5, 6])
+        self.assertEqual([i["number"] for i in upstream["rattle"]], [8])
+        self.assertEqual(parked, [])
+
+    def test_handoff_and_float_stay_out_of_the_queue(self):
+        items = [dict(self.item(1), status="Handoff"), dict(self.item(2, labels=("float",)), status="Backlog"),
+                 dict(self.item(3, labels=("handoff",)), status="Ready"),  # triaged: in the queue
+                 dict(self.item(4), status="Float")]
+        queue, _, parked = trajectory.queue_of([dict(i, status=i.get("status")) for i in items])
+        self.assertEqual([i["number"] for i in queue], [3])
+        self.assertEqual([(i["number"], i["parked"]) for i in parked], [(1, "handoff"), (2, "float"), (4, "float")])
+
+    def test_handoff_view_ages_and_keeps_the_stack_order(self):
+        pr = lambda n, base, head, parked: {"number": n, "title": f"t{n}", "url": f"p{n}", "author": "napes",
+                                            "mergeable": "MERGEABLE", "parked": parked, "created": "2026-12-20T01:00:00Z",
+                                            "base": base, "head": head}
+        stacks = [{"base": "main", "main": True, "prs": [pr(5, "main", "a", "float"), pr(6, "a", "b", "float")]}]
+        view = trajectory.handoff_view([], stacks, D(2026, 12, 24))
+        self.assertEqual([(p["number"], p["age"], p["parked"]) for p in view["stacks"][0]["prs"]],
+                         [(5, 4, "float"), (6, 4, "float")])
+
+
 class DomainMap(unittest.TestCase):
     def test_reads_the_fenced_block(self):
         body = 'Intro.\n\n```domains\n[{"id": "types", "name": "Types", "group": "julia", "expected": 40,' \

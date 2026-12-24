@@ -13,7 +13,7 @@ def gh(*args):
     return json.loads(subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout)
 
 issues = gh("issue", "list", "-R", REPO, "--state", "all", "--limit", "5000", "--json",
-            "number,title,state,labels,milestone,url,closedAt,body")
+            "number,title,state,labels,milestone,url,closedAt,body,issueType")
 prs = gh("pr", "list", "-R", REPO, "--state", "all", "--limit", "5000", "--json", "number,title,state,url,mergedAt")
 milestones = gh("api", f"repos/{REPO}/milestones?state=all&per_page=100")
 # `gh … list` stops at its --limit without saying so: a full list must stay below it.
@@ -127,7 +127,8 @@ json.dump(areas, open(f"{out}/areas.json", "w"), indent=0)
 
 # The graph of open work: each open issue with its progress, and the open issues it waits on (GitHub's
 # "blocked by" links). Progress is an issue's checklist if it has one; or else, for an epic, the share of
-# its milestone's tasks that are done; or else 0. The handoff issue isn't work, so it is left out.
+# its milestone's tasks that are done; or else 0. A log (issue type Log, such as the state issue #39)
+# isn't work, so it is left out. (The `handoff` label once marked #39; it now means FLOW.md's Handoff.)
 by_number = {r["number"]: r for r in rows}
 
 # A card's name: a few words. Rules give most; these read better said by hand.
@@ -175,8 +176,7 @@ def summary(body):
 milestone_share = {m["milestone"]: (m["done"], m["tasks"]) for m in ms}
 graph = []
 for issue in sorted(issues, key=lambda i: i["number"]):
-    labels = [l["name"] for l in issue["labels"]]
-    if issue["state"] != "OPEN" or "handoff" in labels:
+    if issue["state"] != "OPEN" or (issue.get("issueType") or {}).get("name") == "Log" or issue["number"] == 39:
         continue
     row = by_number[issue["number"]]
     body = issue.get("body") or ""
