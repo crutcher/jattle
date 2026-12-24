@@ -798,7 +798,8 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(schedule.parked({"queue": "handoff", "labels": []}), "handoff")
         self.assertEqual(schedule.parked({"queue": "float", "labels": []}), "float")
         self.assertEqual(schedule.parked({"queue": None, "labels": ["float", "handoff"]}), "handoff")
-        self.assertEqual(schedule.parked({"queue": "backlog", "labels": ["float"]}), "float")
+        self.assertEqual(schedule.parked({"queue": None, "labels": ["float"]}), "float")
+        self.assertIsNone(schedule.parked({"queue": "backlog", "labels": ["handoff"]}))  # triaged to Backlog
         self.assertIsNone(schedule.parked({"queue": "ready", "labels": ["handoff"]}))  # triaged
         self.assertTrue(schedule.floating({"queue": "progress", "labels": ["float"]}))  # claimed, still Float
         self.assertFalse(schedule.floating({"queue": "progress", "labels": ["float", "handoff"]}))
@@ -835,17 +836,22 @@ class HandoffTest(unittest.TestCase):
         schedule.release(proj, 51)
         self.assertEqual((fake.prs[2]["status"], fake.prs[1]["status"]), ("Float", "Ready"))
 
-    def test_migration_maps_the_labels_when_the_options_exist(self):
-        fake, proj = self.use([(1, 10, "OPEN", {"status": "Backlog", "labels": ["handoff"], "type": "Task"}),
+    def test_migration_maps_the_labels_only_onto_an_empty_status(self):
+        planned = {"body": "## Layers\n1. one", "subs": 0, "parent": None, "comments": []}
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "Backlog", "labels": ["handoff"], "type": "Task",
+                                                "kind": "Feature", "milestone": "M9"}),  # triaged: stays in Backlog
                                (2, 20, "OPEN", {"status": None, "labels": ["float"]}),
                                (3, 30, "OPEN", {"status": "Ready", "labels": ["handoff"]})],
-                              prs=[(60, "napes", "Backlog", ["handoff"], "main", "x")])
+                              prs=[(60, "napes", None, ["handoff"], "main", "x"),
+                                   (61, "napes", "Backlog", ["handoff"], "main", "y")])
         rows = schedule.items(proj) + schedule.project_prs(proj)
-        plan = schedule.plan_migration(rows, [], {}, options=set(proj["statuses"]))
-        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {1: "handoff", 2: "float", 60: "handoff"})
-        plan = schedule.plan_migration(rows, [], {}, options={"backlog", "ready", "progress", "review", "done"})
-        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {2: "backlog"})
-        self.assertEqual(plan["ready"], [])  # a labelled item is never made Ready
+        plan = schedule.plan_migration(rows, [], {1: planned}, options=set(proj["statuses"]))
+        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {2: "float", 60: "handoff"})
+        self.assertEqual(plan["ready"], [])  # a handed-off item in Backlog isn't made Ready either
+        # Without the options, an item with no Status gets Backlog.
+        plan = schedule.plan_migration(rows, [], {1: planned}, options={"backlog", "ready", "progress", "review", "done"})
+        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {2: "backlog", 60: "backlog"})
+        self.assertEqual(plan["ready"], [])
 
     def pr(self, n, base, head, **more):
         r = {"number": n, "title": f"PR {n}", "url": f"p/{n}", "state": "OPEN", "base": base, "head": head,

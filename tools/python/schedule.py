@@ -657,12 +657,13 @@ def not_work(row):
 
 def parked(row):
     """"handoff", "float" or None: whether an item waits outside the queue. Its Status says so; or,
-    with no Status or Backlog (before triage, or before the option exists), its `handoff` label (which
-    wins) or `float` label."""
+    with no Status at all (before the project gave it one), its `handoff` label (which wins) or
+    `float` label. The labels are a lasting permission and Status the queue state, so a labelled item
+    that triage put in Backlog (or anywhere else) stays there."""
     queue, labels = row.get("queue"), row.get("labels") or ()
     if queue in ("handoff", "float"):
         return queue
-    if queue in (None, "backlog"):
+    if queue is None:
         if HANDOFF in labels:
             return "handoff"
         if FLOAT in labels:
@@ -929,7 +930,7 @@ def plan_migration(rows, labelled, details, limit=READY_LIMIT, options=()):
       outside         open labelled issues the project doesn't hold (`add` them; left alone).
     The labelled states map: `status:ready-for-review` is In review, `status:in-progress` In progress
     (Agent from the latest claim comment, when it names one); a closed issue is Done; an open issue
-    with no Status is Backlog; one labelled `handoff` or `float` with no Status or Backlog (`parked`)
+    with no Status is Backlog; one labelled `handoff` or `float` with no Status (`parked`; a Backlog one stays)
     goes to Handoff or Float, if `options` (the queue states Status has options for) holds it. Ready is for open Backlog issues of a type in `READY_TYPES`, in order:
     unblocked, no `decision`, not claimed, not a layer (`is_layer`), with Kind, a milestone and a Rank
     set, and a plan (`has_plan`)."""
@@ -959,7 +960,8 @@ def plan_migration(rows, labelled, details, limit=READY_LIMIT, options=()):
         else:
             if r.get("queue") is None:
                 status = "backlog"
-            if r.get("queue") in (None, "backlog") and not r.get("agent") and not parked(r) and not floating(r):
+            if (r.get("queue") in (None, "backlog") and not r.get("agent") and not parked(r) and not floating(r)
+                    and HANDOFF not in labels):
                 if claim_ref(detail.get("comments") or []):
                     comment_claims.append(r["number"])
                 elif (have_ready + len(ready) < limit and r.get("type") in READY_TYPES and not r["blockers"]
