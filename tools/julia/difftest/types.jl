@@ -161,7 +161,23 @@ end
 # finds (`jl_type_intersection_with_env`), each in hex; `no` where `a <: b` is false; `open` where Julia
 # leaves a parameter undetermined, which any answer agrees with.
 function subenv_of(t)
-    bs = bytes_of(t)
+    q = subenv_query(bytes_of(t))
+    q isa Tuple || return q
+    a, u, n, body = q
+    a <: u || return "no"
+    # A bare binder as the body, `f(::T) where T`: the intersection simplifies it away, while a call
+    # binds `T` to the argument's type, or leaves it undefined where that type is outside its bounds.
+    if body isa TypeVar
+        return n == 1 && body.lb <: a <: body.ub ? "yes " * bytes2hex(codeunits(repr(a))) : "open"
+    end
+    env = collect(ccall(:jl_type_intersection_with_env, Any, (Any, Any), a, u)[2])
+    (length(env) == n && all(x -> x isa Type, env)) || return "open"
+    join(["yes"; [bytes2hex(codeunits(repr(x))) for x in env]], " ")
+end
+
+# A `subenv` program's query, `(a, b, n, body)`, or `"error"` where it doesn't read (also used by
+# tests/conformance/subtype/cases.jl, to check that a case's driver line poses it).
+function subenv_query(bs)
     isempty(bs) && return "error"
     n = Int(bs[1])
     sep = findfirst(==(0xff), bs)
@@ -200,15 +216,7 @@ function subenv_of(t)
     isempty(os) && return "error"
     body = os[end]
     u = try foldr((v, x) -> UnionAll(v, x), vars; init = body) catch; return "error" end
-    a <: u || return "no"
-    # A bare binder as the body, `f(::T) where T`: the intersection simplifies it away, while a call
-    # binds `T` to the argument's type, or leaves it undefined where that type is outside its bounds.
-    if body isa TypeVar
-        return n == 1 && body.lb <: a <: body.ub ? "yes " * bytes2hex(codeunits(repr(a))) : "open"
-    end
-    env = collect(ccall(:jl_type_intersection_with_env, Any, (Any, Any), a, u)[2])
-    (length(env) == n && all(x -> x isa Type, env)) || return "open"
-    join(["yes"; [bytes2hex(codeunits(repr(x))) for x in env]], " ")
+    (a, u, n, body)
 end
 
 const OPS = Dict(

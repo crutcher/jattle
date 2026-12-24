@@ -63,3 +63,7 @@ done
 for source in unsupported/*.jl; do
   julia --startup-file=no "$source" > /dev/null 2>&1 || { echo "error: Julia doesn't run $source" >&2; exit 1; }
 done
+
+# `<:` with type variables (subtype/README.md): Julia's answers to the cases, checked and recorded.
+timeout 300 julia --startup-file=no subtype/cases.jl > subtype/record.txt 2> /dev/null ||
+  { julia --startup-file=no subtype/cases.jl 2>&1 > /dev/null | grep -v '^Warning: detected a stack overflow' >&2; exit 1; }
