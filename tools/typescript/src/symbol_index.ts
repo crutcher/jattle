@@ -20,9 +20,14 @@
  *   within the crate);
  * - its **summary**: the comment lines just above it, if any.
  *
+ * Beside the records, it lists every **name** each file declares, with how (`lemmas.ts --symbols`, #794):
+ * private AnTT declarations, data constructors and `mutual` blocks' names as well as public ones, and a
+ * Verne crate's Rattle items (`fn`, `struct`, `enum`, `const`, `mod`, ..., and an `impl`'s or a trait's
+ * functions as `OWNER::NAME`).
+ *
  * Where it looks is `sources()`: AnTT's `native` and `std`, Rattle's libraries' specs, Rattle's logic
- * libraries (each named by its `antt-project.json`), and each Verne crate's `specs/`, `lemmas/` and
- * `proofs/`. The cache is `build/symbol_index/cache.json` (git-ignored). A file whose size and mtime are
+ * libraries (each named by its `antt-project.json`), and each Verne crate's `src/`, `specs/`, `lemmas/`
+ * and `proofs/` (`.antt` and `.rt` files; `src/` gives names only). The cache is `build/symbol_index/cache.json` (git-ignored). A file whose size and mtime are
  * unchanged is taken from it unread; one that changed is read and hashed, and parsed again only if its
  * hash differs. `RATTLE` names the Rattle checkout (by default the repository's sibling `rattle`).
  */
@@ -34,7 +39,7 @@ export const ROOT = join(import.meta.dir, "../../..");
 export const RATTLE = process.env.RATTLE ?? join(ROOT, "..", "rattle");
 export const CACHE = join(ROOT, "build", "symbol_index", "cache.json");
 /** Bumped whenever `parse` changes what it gives, so an old cache is reread. */
-const VERSION = 1;
+const VERSION = 2;
 
 export type Kind = "lemma" | "definition" | "ruleset" | "data" | "record";
 
@@ -49,10 +54,29 @@ export type Decl = {
   members?: string[];
 };
 
-/** One library root: its name, the module prefix its files are named under, and its reach. */
-export type Source = { library: string; prefix: string; root: string; reach: 0 | 1 | 2; note: string };
+/**
+ * One name a file declares, public or not, and how (`pub`, `abbrev pub`, `private`, `constructor of T`,
+ * `pub fn`, ...): every name, where a `Decl` is a public declaration's whole record.
+ */
+export type Name = { name: string; how: string; line: number };
 
-export type Sym = Decl & { library: string; module: string; file: string; reach: 0 | 1 | 2; note: string };
+/**
+ * One library root: its name, the module prefix its files are named under, its reach, and the file
+ * suffixes read. A Verne crate's roots also give its part (`src`, `specs`, `lemmas` or `proofs`).
+ */
+export type Source = {
+  library: string;
+  prefix: string;
+  root: string;
+  reach: 0 | 1 | 2;
+  note: string;
+  suffixes?: string[];
+  part?: string;
+};
+
+type Place = { library: string; module: string; file: string; reach: 0 | 1 | 2; note: string; part: string };
+export type Sym = Decl & Place;
+export type Named = Name & Place;
 
 // Python's `\w` knows Unicode letters and digits; JavaScript's knows only ASCII.
 const W = String.raw`[\p{L}\p{N}_]`;
@@ -159,8 +183,70 @@ export function parse(text: string): Decl[] {
   return out;
 }
 
+// Every name a file declares (#794, ported from napes's `lemmas.py --symbols`, #995): an AnTT
+// declaration, private or not, and a block whose lines may declare names too; a Rattle item, and an
+// `impl`, `trait` or `mod` whose functions go by its name.
+const NAMED = /^\s*((?:(?:pattern|abbrev|unfoldable|instance|pub) )*)([^\s:(){}]+)(?: \{[^{}]*\})* :(?: |$)/u;
+const BLOCK = new RegExp(String.raw`^\s*(?:abbrev |unfoldable )?((?:pub )?(?:data|record)|mutual)(?!${W})(?: ([^\s:]+))?`, "u");
+const ITEM = new RegExp(
+  String.raw`^(\s*)((?:pub(?:\(${W}+\))? )?(?:const )?(?:fn|struct|enum|const|static|type|trait|mod|macro_rules!)) (${W}+)`,
+  "u",
+);
+const OWNER = new RegExp(String.raw`^(?:pub(?:\(${W}+\))? )?(?:impl(?:<[^{]*?>)?|trait|mod) (${W}+)[^{]*\{`, "u");
+
+/**
+ * The names an AnTT file declares: at the top, in a `mutual` block, or as a data type's constructor.
+ * A record's fields go by the record's name.
+ */
+export function anttNames(lines: string[]): Name[] {
+  const out: Name[] = [];
+  // Around the line: its kind, its name, its indent, and its own lines' indent.
+  const blocks: { kind: string; name: string | undefined; indent: number; inner: number | null }[] = [];
+  lines.forEach((line, k) => {
+    if (!line.trim() || line.trimStart().startsWith("--")) return;
+    const indent = indentOf(line);
+    while (blocks.length && indent <= (blocks[blocks.length - 1]?.indent ?? 0)) blocks.pop();
+    const inside = blocks[blocks.length - 1];
+    if (inside && inside.inner === null) inside.inner = indent;
+    if (indent !== (inside ? inside.inner : 0) || (inside && inside.kind.endsWith("record"))) return;
+    const block = BLOCK.exec(line);
+    const rules = block ? null : RULESET.exec(line);
+    const named = block || rules ? null : NAMED.exec(line);
+    if (block) {
+      if (block[2]) out.push({ name: block[2], how: block[1] ?? "", line: k + 1 });
+      blocks.push({ kind: block[1] ?? "", name: block[2], indent, inner: null });
+    } else if (rules) {
+      out.push({ name: rules[1] ?? "", how: "pub ruleset", line: k + 1 });
+    } else if (named) {
+      const how = inside?.name ? `constructor of ${inside.name}` : (named[1] ?? "").trim() || "private";
+      out.push({ name: named[2] ?? "", how, line: k + 1 });
+    }
+  });
+  return out;
+}
+
+/**
+ * The items a Rattle file declares. A function in an `impl` of a type, a `trait` or a `mod` is
+ * `OWNER::NAME`; one in an `impl` of a trait isn't listed, since the trait names it.
+ */
+export function rattleNames(lines: string[]): Name[] {
+  const out: Name[] = [];
+  let owner: string | undefined;
+  lines.forEach((line, k) => {
+    if (line[0] !== undefined && line[0].trim()) {
+      const m = OWNER.exec(line);
+      owner = m && !line.includes(" for ") ? m[1] : undefined;
+    }
+    const m = ITEM.exec(line);
+    if (m && !m[1]) out.push({ name: m[3] ?? "", how: m[2] ?? "", line: k + 1 });
+    else if (m && owner && (m[1] ?? "").length === 4) out.push({ name: `${owner}::${m[3]}`, how: m[2] ?? "", line: k + 1 });
+  });
+  return out;
+}
+
 /** Every file under `dir` whose name ends in `suffix`, sorted as Python sorts paths (part by part). */
-export function walk(dir: string, suffix: string): string[] {
+export function walk(dir: string, suffix: string | string[]): string[] {
+  const suffixes = typeof suffix === "string" ? [suffix] : suffix;
   const out: string[] = [];
   const visit = (d: string) => {
     let entries;
@@ -172,7 +258,7 @@ export function walk(dir: string, suffix: string): string[] {
     for (const e of entries) {
       const p = join(d, e.name);
       if (e.isDirectory()) visit(p);
-      else if (e.name.endsWith(suffix) && (e.isFile() || (e.isSymbolicLink() && statSync(p, { throwIfNoEntry: false })?.isFile()))) out.push(p);
+      else if (suffixes.some((x) => e.name.endsWith(x)) && (e.isFile() || (e.isSymbolicLink() && statSync(p, { throwIfNoEntry: false })?.isFile()))) out.push(p);
     }
   };
   visit(dir);
@@ -242,8 +328,12 @@ export function sources(rattle: string = RATTLE, crates: Map<string, string> = v
   }
   for (const [n, dir] of [...crates].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const add = (sub: string, prefix: string, reach: 0 | 1, note = "") => {
-      if (isDir(join(dir, sub))) out.push({ library: n, prefix, root: join(dir, sub), reach, note });
+      if (isDir(join(dir, sub))) {
+        out.push({ library: n, prefix, root: join(dir, sub), reach, note, suffixes: [".antt", ".rt"], part: sub });
+      }
     };
+    // `src/` gives names (its Rattle items) to `--symbols`, not lemmas to a search.
+    add("src", `Rattle.${n}`, 1);
     add("specs", `Rattle.${n}.specs`, 1);
     add("lemmas", `Rattle.${n}.specs.Lemmas`, 1);
     add("proofs", `Rattle.${n}.crate.proofs`, 0, `only within ${n}`);
@@ -253,14 +343,14 @@ export function sources(rattle: string = RATTLE, crates: Map<string, string> = v
 
 /** The module a file declares: its source's prefix, then its path, leaving out `Lib` directories. */
 export function moduleOf(source: Source, file: string): string {
-  const parts = relative(source.root, file).replace(/\.antt$/, "").split("/").filter((p) => p !== "Lib");
+  const parts = relative(source.root, file).replace(/\.(antt|rt)$/, "").split("/").filter((p) => p !== "Lib");
   return [source.prefix, ...parts].join(".");
 }
 
-type Entry = { size: number; mtimeMs: number; hash: string; decls: Decl[] };
+type Entry = { size: number; mtimeMs: number; hash: string; decls: Decl[]; names: [string, string, number][] };
 type Cache = { version: number; files: Record<string, Entry> };
 
-export type Stats = { files: number; unread: number; rehashed: number; parsed: number; records: number };
+export type Stats = { files: number; unread: number; rehashed: number; parsed: number; records: number; names: number };
 
 function loadCache(path: string): Cache {
   try {
@@ -274,15 +364,20 @@ function loadCache(path: string): Cache {
  * Every record of `srcs`, from the cache at `cachePath` where a file is unchanged, and the cache brought
  * up to date. `rebuild` rereads everything.
  */
-export function index(srcs: Source[] = sources(), cachePath: string = CACHE, rebuild = false): { symbols: Sym[]; stats: Stats } {
+export function index(
+  srcs: Source[] = sources(),
+  cachePath: string = CACHE,
+  rebuild = false,
+): { symbols: Sym[]; names: Named[]; stats: Stats } {
   const old = rebuild ? { version: VERSION, files: {} } : loadCache(cachePath);
   const files: Record<string, Entry> = {};
-  const stats: Stats = { files: 0, unread: 0, rehashed: 0, parsed: 0, records: 0 };
+  const stats: Stats = { files: 0, unread: 0, rehashed: 0, parsed: 0, records: 0, names: 0 };
   const symbols: Sym[] = [];
+  const names: Named[] = [];
   let changed = rebuild;
   for (const source of srcs) {
     if (!isDir(source.root)) continue;
-    for (const file of walk(source.root, ".antt")) {
+    for (const file of walk(source.root, source.suffixes ?? ".antt")) {
       stats.files += 1;
       const st = statSync(file);
       let entry = old.files[file];
@@ -297,14 +392,19 @@ export function index(srcs: Source[] = sources(), cachePath: string = CACHE, reb
           entry = { ...entry, size: st.size, mtimeMs: st.mtimeMs };
         } else {
           stats.parsed += 1;
-          entry = { size: st.size, mtimeMs: st.mtimeMs, hash, decls: parse(new TextDecoder().decode(bytes)) };
+          const text = new TextDecoder().decode(bytes);
+          const rt = file.endsWith(".rt");
+          const named = (rt ? rattleNames : anttNames)(splitLines(text)).map(
+            (x): [string, string, number] => [x.name, x.how, x.line],
+          );
+          entry = { size: st.size, mtimeMs: st.mtimeMs, hash, decls: rt ? [] : parse(text), names: named };
         }
       }
       files[file] = entry;
       const module = moduleOf(source, file);
-      for (const d of entry.decls) {
-        symbols.push({ ...d, library: source.library, module, file, reach: source.reach, note: source.note });
-      }
+      const place = { library: source.library, module, file, reach: source.reach, note: source.note, part: source.part ?? "" };
+      for (const d of entry.decls) symbols.push({ ...d, ...place });
+      for (const [name, how, line] of entry.names) names.push({ name, how, line, ...place });
     }
   }
   if (Object.keys(old.files).some((f) => !(f in files))) changed = true;
@@ -315,7 +415,8 @@ export function index(srcs: Source[] = sources(), cachePath: string = CACHE, reb
     renameSync(tmp, cachePath);
   }
   stats.records = symbols.length;
-  return { symbols, stats };
+  stats.names = names.length;
+  return { symbols, names, stats };
 }
 
 export function main(argv: string[]): number {
@@ -325,15 +426,16 @@ export function main(argv: string[]): number {
     return 2;
   }
   const t0 = performance.now();
-  const { symbols, stats } = index(sources(), CACHE, argv.includes("--rebuild"));
+  const { symbols, names, stats } = index(sources(), CACHE, argv.includes("--rebuild"));
   if (argv.includes("--json")) {
     for (const s of symbols) console.log(JSON.stringify(s));
+    for (const n of names) console.log(JSON.stringify({ kind: "name", ...n }));
     return 0;
   }
   const kinds = new Map<string, number>();
   for (const s of symbols) kinds.set(s.kind, (kinds.get(s.kind) ?? 0) + 1);
   const byKind = [...kinds].map(([k, n]) => `${n} ${k}`).join(", ");
-  console.log(`${stats.records} records (${byKind}) from ${stats.files} files`);
+  console.log(`${stats.records} records (${byKind}) and ${stats.names} names from ${stats.files} files`);
   console.log(
     `${stats.unread} files unchanged, ${stats.rehashed} touched but the same, ${stats.parsed} parsed; ` +
       `${Math.round(performance.now() - t0)} ms; cache ${relative(ROOT, CACHE)}`,

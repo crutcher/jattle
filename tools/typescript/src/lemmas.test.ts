@@ -3,8 +3,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { score, search } from "./lemmas.ts";
+import { join, relative } from "node:path";
+import { printSymbols, score, search } from "./lemmas.ts";
 import { index, sources, type Sym } from "./symbol_index.ts";
 
 let dir = "";
@@ -82,4 +82,61 @@ test("a word matches a whole symbol, as Python's Unicode \\w splits them", () =>
   expect(score(["ℕ₁"], "x", "(n : ℕ₁) → n ≡ n", false)).not.toBeNull();
   expect(score(["drop"], "x", "drop_next l ≡ l", false)).not.toBeNull(); // by substring, as Python's `count`
   expect(score(["drop", "drop"], "x", "drop_next l ≡ l", false)).toBeNull();
+});
+
+// `--symbols` (#794; carried over from napes's tests in #995).
+function crateNames(files: Record<string, string>) {
+  const nat = join(dir, "verne/crates/nat");
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(join(nat, path, ".."), { recursive: true });
+    writeFileSync(join(nat, path), text);
+  }
+  return index(sources(join(dir, "rattle"), new Map([["nat", nat]])), join(dir, "names.json")).names.filter((n) => n.library === "nat");
+}
+
+test("a crate's symbols: private names and code too", () => {
+  // #794: a helper's name is checked against all that its crate declares.
+  const names = crateNames({
+    "specs/Lib.antt":
+      "from native.Bool use eqb\n" +
+      "-- old : a comment\n" +
+      "pub record Pair : Type 0 where\n  pub left : ℕ\n\n" +
+      "mutual\n" +
+      "  pub data Tree : Type 0 where\n    -- A leaf.\n    leaf : Tree\n    node : Trees → Tree\n" +
+      "  pub data Trees : Type 0 where\n    none_left : Trees\n\n" +
+      "abbrev mutual\n  pub size : Tree → ℕ\n  size leaf = 1\n  pub sizes : Trees → ℕ\n\n" +
+      "helper : (n : ℕ)\n    → n ≡ n\nhelper n = refl\n" +
+      "abbrev pub fold {𝓁} : fold-given {𝓁, _}\npattern abbrev pub value : A → Flow A\n" +
+      "pub ruleset lengths = (a, b)\n",
+    "src/lib.rt":
+      "use a::b;\npub mod limbs;\n\n/// fn doc\npub(crate) const fn low(x: u64) -> u64 {\n    let y = x;\n}\n\n" +
+      "impl<T: Seq<U>> Nat<T> {\n    pub fn size(&self) -> usize {\n    }\n}\n\n" +
+      "impl Drop for Nat {\n    fn drop(self) {\n    }\n}\n\nfn after() {}\n",
+  });
+  expect(Object.fromEntries(names.map((n) => [n.name, n.how]))).toEqual({
+    limbs: "pub mod", low: "pub(crate) const fn", "Nat::size": "pub fn", after: "fn",
+    Pair: "pub record", Tree: "pub data", leaf: "constructor of Tree", node: "constructor of Tree",
+    Trees: "pub data", none_left: "constructor of Trees", size: "pub", sizes: "pub",
+    helper: "private", fold: "abbrev pub", value: "pattern abbrev pub", lengths: "pub ruleset", "take-snoc": "pub",
+  });
+  const low = names.find((n) => n.name === "low");
+  expect(`${relative(join(dir, "verne"), low?.file ?? "")}:${low?.line}`).toBe("crates/nat/src/lib.rt:5");
+  // A crate's `src/` gives names, never lemmas to a search.
+  expect(search(index(sources(join(dir, "rattle"), new Map([["nat", join(dir, "verne/crates/nat")]])), join(dir, "names.json")).symbols, ["Pair"], true, false)).toEqual([]);
+});
+
+test("symbols are printed exact first, and counted", () => {
+  const names = crateNames({ "src/lib.rt": "fn a_take() {}\nfn take() {}\n" });
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (s: string) => lines.push(s);
+  try {
+    expect(printSymbols(names, "nat", ["take"], 2, join(dir, "verne"))).toBe(0);
+    expect(printSymbols(names, "nat", ["free"], undefined, join(dir, "verne"))).toBe(1);
+  } finally {
+    console.log = log;
+  }
+  expect(lines.slice(0, 2).map((l) => l.split(/\s+/)[0])).toEqual(["take", "a_take"]);
+  expect(lines[0]).toBe("take    fn  crates/nat/src/lib.rt:2");
+  expect(lines.slice(2)).toEqual(["2 of 3 names (more with --limit)", "0 of 0 names"]);
 });

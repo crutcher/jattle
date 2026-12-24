@@ -39,6 +39,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | Need | Look in |
 |---|---|
 | A lemma about ℕ, bits, lists, ratios or binary64 | `bun tools/typescript/src/lemmas.ts WORDS` (or `--name`), then `crates/rattle/facts` |
+| Whether a helper's name is taken in its crate | `bun tools/typescript/src/lemmas.ts --symbols CRATE WORD` (src, specs, lemmas, proofs: `.rt` items and private names too) |
 | Widths, IEEE rounding of integers | `crates/math/nat/lemmas` (`Widths`, `Ieee`) |
 | Numbers of any size | `crates/math/nat`, `crates/math/bigint` (READMEs list each contract) |
 | New code that threads state through a recursion or loop, a spec that stops with an error, reads a context or appends output; a loop or fold in a monad | `crates/rattle/facts`' Haskell-style stack (`State`, `Lens`, `Reader`, `Writer`, `Control`, `Zoo`): plan the classes before writing the Rattle functions, define the spec as them and cite their laws ([strategies/reach-for-the-class-hierarchy.md](../../../strategies/reach-for-the-class-hierarchy.md)) |
