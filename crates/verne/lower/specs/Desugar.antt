@@ -24,8 +24,10 @@ pub data Kind : Type 0 where
 
 pub data PType : Type 0 where
   tname : List ℕ → PType
-  -- `H{T…}` with each `T` a name: `Type{T}` (#655), `Union{…}` or `Tuple{…}` (#739).
-  tcurly : List ℕ → List (List ℕ) → PType
+  -- A curly type, `Type{T}` (#655), `Union{…}` or `Tuple{…}` (#739), nested (#764): its nodes in
+  -- postorder, each a name (`none`) or a head applied to the last `k` nodes' types (`some k`).
+  -- `Union{Int, Tuple{}}` is `Int`, `Tuple` of 0, `Union` of 2.
+  tcurly : List (List ℕ × Option ℕ) → PType
   -- The last parameter takes the rest of a call's arguments (#739): `ys...`, of type `Vararg{Any}`, and
   -- `ys::T...` with `T` a name, `Vararg{T}`.
   tva_any : PType
@@ -259,33 +261,40 @@ let_of d args = bad
 
 -- ---- Definitions (#656)
 
--- The names, after `acc`, if every expression is one.
-abbrev pub sym_names : List (List ℕ) → List Expr → Option (List (List ℕ))
-sym_names acc [] = some acc
-sym_names acc (e_sym t s ∷ es) = sym_names (acc ++ (t ∷ [])) es
-sym_names acc (other ∷ es) = none
-
 -- A curly a signature can use, by its head and how many parameters it has: `Type{T}` (#655),
 -- `Union{…}` and `Tuple{…}` (#739).
 abbrev pub curly_ok : List ℕ → ℕ → Bool
 curly_ok c n = (same c (bytes "Type") && eqb n 1) || same c (bytes "Union") || same c (bytes "Tuple")
 
--- A curly's head and parameters, each a name.
-abbrev pub ptype_curly : List Expr → Option PType
-ptype_curly (e_sym c s1 ∷ ts) = elim (sym_names [] ts) [
-  | some ns ↦ cond (curly_ok c (length ns)) (some (tcurly c ns)) none
-  | none ↦ none
-]
-ptype_curly other = none
+-- How deep a signature's curly may nest (#764): deeper isn't supported.
+abbrev pub curly_depth : ℕ
+curly_depth = 16
 
-abbrev pub ptype_shape : Expr → List Expr → Option PType
-ptype_shape (e_head h sp) args = cond (same_head h Curly) (ptype_curly args) none
-ptype_shape other args = none
+-- The nodes of a curly's parameters, each by `f`, after `acc`.
+abbrev pub curly_args : (Expr → Option (List (List ℕ × Option ℕ))) → List Expr → List (List ℕ × Option ℕ) → Option (List (List ℕ × Option ℕ))
+curly_args f [] acc = some acc
+curly_args f (t ∷ ts) acc = elim (f t) [ | some ns ↦ curly_args f ts (acc ++ ns) | none ↦ none ]
 
--- A parameter's type: a name, or `Type{T}`, `Union{…}` or `Tuple{…}` of names.
+-- A curly `c{T…}`'s nodes, its parameters' by `f`, then its own, when `curly_ok`.
+abbrev pub curly_shape : (Expr → Option (List (List ℕ × Option ℕ))) → Expr → List Expr → Option (List (List ℕ × Option ℕ))
+curly_shape f (e_head h sp) (e_sym c s1 ∷ ts) =
+  cond (same_head h Curly && curly_ok c (length ts))
+    (elim (curly_args f ts []) [ | some ns ↦ some (ns ++ ((c, some (length ts)) ∷ [])) | none ↦ none ])
+    none
+curly_shape f other args = none
+
+-- A type's nodes in postorder, `d` levels deep at most: a name is one node, a curly its parameters'
+-- then its own.
+abbrev pub curly_nodes : ℕ → Expr → Option (List (List ℕ × Option ℕ))
+curly_nodes zero e = none
+curly_nodes (suc d) (e_sym t sp) = some ((t, none) ∷ [])
+curly_nodes (suc d) other = let (h, args) = spine other in curly_shape (curly_nodes d) h args
+
+-- A parameter's type: a name, or a curly (`Type{T}`, `Union{…}`, `Tuple{…}`), nested up to
+-- `curly_depth`.
 abbrev pub ptype_of : Expr → Option PType
 ptype_of (e_sym t sp) = some (tname t)
-ptype_of other = let (h, args) = spine other in ptype_shape h args
+ptype_of other = elim (curly_nodes curly_depth other) [ | some ns ↦ some (tcurly ns) | none ↦ none ]
 
 -- A parameter: `x`, or `x::T` with `T` a name or a curly of names. Anything else (a keyword, varargs,
 -- another computed type) isn't supported yet; a default is the definition's (`def_args`, #739).

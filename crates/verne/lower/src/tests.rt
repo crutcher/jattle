@@ -222,19 +222,9 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
                     out.push(n);
                     out.push(b"...");
                 }
-                Some(crate::PType::Curly(h, ns)) => {
+                Some(crate::PType::Curly(ns)) => {
                     out.push(b"::");
-                    out.push(h);
-                    out.push_byte(b'{');
-                    let mut first = true;
-                    for n in ns.iter() {
-                        if !first {
-                            out.push(b", ");
-                        }
-                        out.push(n);
-                        first = false;
-                    }
-                    out.push_byte(b'}');
+                    out.push(&curly_text(ns));
                 }
                 None => {}
             }
@@ -456,9 +446,11 @@ fn definitions_are_methods() -> u8
         expect_that_pure!(log, core_of(b"f(x, ys::Int...) = ys"), eq(text("(method f (tuple x ys::Int...) (block ys))")));
         expect_that_pure!(log, core_of(b"g(xs...) = xs"), eq(text("(method g (tuple xs...) (block xs))")));
         expect_that_pure!(log, core_of(b"g(xs::Union{Int, Bool}...) = xs"), eq(text("(method g (tuple bad) (block xs))")));
-        // What isn't supported yet: a computed type, a curly inside a curly, `Type` with other
-        // than one parameter, a return type, `where`.
-        expect_that_pure!(log, core_of(b"f(x::Union{Int, Tuple{}}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        // A curly inside a curly (#764), however deep, and `Tuple{}` with no parameters.
+        expect_that_pure!(log, core_of(b"f(x::Union{Int, Tuple{}}) = x"), eq(text("(method f (tuple x::Union{Int, Tuple{}}) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Tuple{Int, Union{Int, Tuple{Bool}}}) = x"), eq(text("(method f (tuple x::Tuple{Int, Union{Int, Tuple{Bool}}}) (block x))")));
+        // What isn't supported yet: a computed type, `Type` with other than one parameter, a
+        // return type, `where`.
         expect_that_pure!(log, core_of(b"f(x::Type{Int, Bool}) = x"), eq(text("(method f (tuple bad) (block x))")));
         // Defaults (#739): a method for each arity, the shorter filling the rest in order and calling the
         // function with them all.
@@ -473,3 +465,35 @@ fn definitions_are_methods() -> u8
             Ok(())
     }).finish()
 }
+
+/// A curly's nodes as Julia writes the type (#764): `Union{Int, Tuple{}}`. A stack of texts: a name
+/// pushes itself, and a head of `k` pops the last `k` and pushes itself over them.
+pub(crate) fn curly_text(ns: &[(Vec<u8>, Option<usize>)]) -> Vec<u8> {
+    let mut st: Vec<Vec<u8>> = Vec::new();
+    for i in 0..ns.len() {
+        let Some((x, k)) = ns.get(i) else { continue };
+        let Some(n) = k else {
+            st.push(x.clone());
+            continue;
+        };
+        let keep = st.len().saturating_sub(*n);
+        let args = st.split_off(keep);
+        let mut t = x.clone();
+        t.push(b'{');
+        for j in 0..args.len() {
+            if j > 0 {
+                t.extend_from_slice(b", ");
+            }
+            if let Some(a) = args.get(j) {
+                t.extend_from_slice(a);
+            }
+        }
+        t.push(b'}');
+        st.push(t);
+    }
+    match st.pop() {
+        Some(t) => t,
+        None => Vec::new(),
+    }
+}
+
