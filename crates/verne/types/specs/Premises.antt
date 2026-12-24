@@ -3,10 +3,12 @@
 from Prim.Native.Nat use ℕ, suc, zero
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
-from native.List use get_elem?
+from native.List use length, get_elem?
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌
-from Rattle.types.types use Decl, builtins-NO_SUPER, NO_WRAPPER
+from Rattle.types.types use Decl, Node, Nominal, Union, Param, Declared, Ty, builtins-NO_SUPER, builtins-TYPEOFBOTTOM, NO_WRAPPER
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Flags use decl_abstract
 
 -- `DeclsOk`, decided: from position `i` on, each declaration's supertype is none or comes before it.
@@ -33,3 +35,48 @@ abbrev pub one_inst_from : List Decl → ℕ → List Decl → Bool
 one_inst_from all n [] = true
 one_inst_from all n (d ∷ ds) = (eqb (Decl.wrapper d) NO_WRAPPER || eqb (Decl.sup d) builtins-NO_SUPER || wrap_free n all (Decl.wrapper d) (Decl.sup d))
   && one_inst_from all n ds
+
+-- ---- Canonical parameters and unions (for `PinsDecide` and `ClosedDecide`)
+
+-- Handle `a` holds a `Nominal`, or a `Union`.
+abbrev pub is_nominal_at : List Node → ℕ → Bool
+is_nominal_at st a = elim (get_elem? st a) [ | some n ↦ elim n [ | Nominal d ↦ true | _ ↦ false ] | none ↦ false ]
+
+abbrev pub is_union_at : List Node → ℕ → Bool
+is_union_at st a = elim (get_elem? st a) [ | some n ↦ elim n [ | Union xs ↦ true | _ ↦ false ] | none ↦ false ]
+
+-- A declaration's parameter is canonical: a declared type is declared and has its own instance
+-- (it isn't under `TypeofBottom`); a type is stored, and not as a `Nominal`.
+abbrev pub param_ok : List Node → List Decl → Param → Bool
+param_ok st ds (Declared d) = ltb d (length ds) && not (nominal_le ds d builtins-TYPEOFBOTTOM)
+param_ok st ds (Ty a) = ltb a (length st) && not (is_nominal_at st a)
+param_ok st ds p = true
+
+abbrev pub params_all : List Node → List Decl → List Param → Bool
+params_all st ds [] = true
+params_all st ds (p ∷ ps) = param_ok st ds p && params_all st ds ps
+
+-- Every parameter of `ds`'s declarations is canonical.
+abbrev pub params_ok_from : List Node → List Decl → List Decl → Bool
+params_ok_from st ds [] = true
+params_ok_from st ds (d ∷ rest) = params_all st ds (Decl.params d) && params_ok_from st ds rest
+
+-- No member of `ys` but the one at position `j` (counting from `k`) is under `m`.
+abbrev pub none_sub_but : List Node → List Decl → ℕ → ℕ → ℕ → List ℕ → Bool
+none_sub_but st ds m j k [] = true
+none_sub_but st ds m j k (y ∷ ys) = (eqb j k || not (is_sub st ds y m)) && none_sub_but st ds m j (suc k) ys
+
+-- From position `i` on, no member of the union `all` is a union, and none is under a `Nominal` one.
+abbrev pub union_ok_from : List Node → List Decl → List ℕ → ℕ → List ℕ → Bool
+union_ok_from st ds all i [] = true
+union_ok_from st ds all i (x ∷ xs) = (not (is_union_at st x) && (not (is_nominal_at st x) || none_sub_but st ds x i 0 all))
+  && union_ok_from st ds all (suc i) xs
+
+-- A stored union is canonical: it has two members or more, as `union_of` leaves it.
+abbrev pub node_canon : List Node → List Decl → Node → Bool
+node_canon st ds (Union xs) = ltb 1 (length xs) && union_ok_from st ds xs 0 xs
+node_canon st ds n = true
+
+abbrev pub unions_canon_from : List Node → List Decl → List Node → Bool
+unions_canon_from st ds [] = true
+unions_canon_from st ds (n ∷ ns) = node_canon st ds n && unions_canon_from st ds ns
