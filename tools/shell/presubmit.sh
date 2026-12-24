@@ -67,6 +67,15 @@ fi
 step() { echo; echo "== $1"; }
 fail() { echo "error: $1" >&2; exit 1; }
 
+# A full run needs the reference Julia: without it the Julia stages would be skipped, and a pass
+# that skipped them isn't a full check (the maintainer, #980). --no-build and --smoke may skip them.
+if [ $static = no ] && [ $smoke = no ] && [ $build = yes ]; then
+  step "Julia $reference_julia is on the path"
+  [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ] ||
+    fail "a full presubmit needs julia $reference_julia on the PATH, as juliaup installs it: PATH=\$HOME/.julia/juliaup/julia-$reference_julia+0.x64.linux.gnu/bin:\$PATH tools/shell/presubmit_snapshot.sh"
+  echo "julia $reference_julia"
+fi
+
 if [ $static = no ]; then
   step "The working tree is clean"
   [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed, so what passes isn't what is pushed"
@@ -106,6 +115,10 @@ rm -f /tmp/crate_docs.$$
 echo "all of them"
 step "The crate groups' rules hold (#778)"
 python3 tools/python/group_check.py || fail "a crate breaks its group's rules: see crates/README.md and tools/python/group_check_exceptions.txt"
+
+step "Every check is named with its environment's qualifier (#980)"
+python3 tools/python/check_names.py || fail "a doc or source names a check without its qualifier: see the expect crate's README"
+echo "all of them"
 
 step "The proof ledgers check (#369)"
 python3 tools/python/proof_ledger.py > /tmp/proof_ledger.$$ 2>&1 || { cat /tmp/proof_ledger.$$; rm -f /tmp/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }

@@ -5,6 +5,8 @@ and its invariant rules, lenses, Haskell's class zoo, `Control.Monad`, Reader an
 laws), proved once and imported by any crate that needs them. The crate has
 no code: its lemmas are in `lemmas/`, which Rattle serves as `Rattle.facts.specs.Lemmas.*`.
 
+Its FP stack follows [ADR 0007](../../../adr/0007-fp-alignment-scope/README.md): standard structures, unified locally.
+
 **Use it when** a proof needs a fact about numbers, bits or lists that says nothing about your crate's
 own types, or a spec threads state, passes a context or appends output (see `State`, `Lens`, `Control`). Search first: `tools/python/lemmas.py` searches this library together with AnTT's and Rattle's, so a
 fact that AnTT already has isn't added here again.

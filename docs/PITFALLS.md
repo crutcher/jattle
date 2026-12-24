@@ -169,9 +169,9 @@ belongs to.
   there is no `field!` macro.
 - **`&mut` and macros:** `&mut $why` fails when the argument is itself a `&mut` parameter. Take a
   `&mut` expression.
-- **Macros from another crate** are imported by name: `use expect::{expect_that, …}`.
+- **Macros from another crate** are imported by name: `use expect::{expect_that_pure, …}`.
 - **IO in a `#![total]` crate:** a test that prints is `#[partial]`, and so is a `Property::holds`
-  that calls `check`'s generators. A test with `assert_that!` declares `always io { ⊤ }`.
+  that calls `check`'s generators. A test with `assert_that_panics!` declares `always io { ⊤ }` and `panics_only_if { ⊤ }`.
 - **A generator's value is a fact only if the generator says so:** `check`'s `Gen` has `gives`, and
   each constructor names its fields, so `words(1, 9).draw(c)` gives `1 ≤ x ≤ 9`.
 - **A library's tests that use `expect`** live in a package of their own (`crates/rattle/check/tests`)
@@ -184,7 +184,7 @@ belongs to.
   to abort, so a `#![never_panics]` crate accepts it. Plant one that can fail, such as
   `assert!(Vec::<u8>::new().len() == 1)`.
 - **Under `#![never_panics]`, a test's `assert!` is a goal:** give the test `panics_only_if { ⊤ }`, or
-  check with `expect_that!`, which records and doesn't abort. A `Property::holds` can't take the clause
+  check with `expect_that_io!`, which records and doesn't abort (or move the test to the runner, #943). A `Property::holds` can't take the clause
   (an impl can't add one), so what it calls mustn't panic.
 
 ## Crates and the build
@@ -243,9 +243,10 @@ belongs to.
 - **A PR in a GitHub stack merges only through `gh stack merge`.**
 - **`gh stack submit` fails on a stale remote-tracking branch** ("stale info") of the same name as an
   old, deleted one: `git fetch --prune` first.
-- **Presubmit skips its Julia stages, with a warning, when `julia` isn't on the PATH** (it is in
-  `~/.juliaup/bin`, which a non-interactive shell may not have). It still says "Presubmit passed":
-  look for `skipped`.
+- **A full presubmit fails at once when `julia` isn't on the PATH** (#980): a non-interactive shell
+  may not have juliaup's directory. Run it as `PATH=$HOME/.julia/juliaup/julia-VERSION+0.x64.linux.gnu/bin:$PATH
+  tools/shell/presubmit_snapshot.sh`, VERSION from `tools/reference_julia`. `--smoke` and `--no-build`
+  still skip the Julia stages, with a warning.
 - **A planting script that backs files up by base name clobbers one with another**: `specs/Atoms.antt`
   and `lemmas/Atoms.antt` shared `Atoms.antt.pb`, and the spec was "restored" with the lemmas' text.
   Name each backup by its whole path, and compare each restored file with a copy taken first.

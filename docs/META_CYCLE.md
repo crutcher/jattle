@@ -14,7 +14,13 @@ gives:
 - the **evidence** that shows when it last ran.
 
 When the maintainer gives a new "every time" or "every so often" rule, add it here, in the same
-shape.
+shape. A rule's substance (what to do and why) lives in its ADR, SPEC rule or CRATES requirement;
+this page keeps its trigger, cadence and evidence, and links there.
+
+**The current mode** (since 2026-12-23): the integration phase (#980). Feature work pauses; each pass
+makes the changes the FP, type, set and wrapper work exposes, tightens bounds, expands proofs, and
+runs a parsimony and an introspection cycle, until a pass exposes nothing new. Then feature work
+resumes.
 
 ## The states
 
@@ -63,7 +69,8 @@ to take it in, and the two-week iteration that order puts each issue in.
 - Act on an answer at once:
   1. acknowledge it on the issue;
   2. drop the `decision` label;
-  3. do what it says, before other work.
+  3. do what it says, before other work;
+  4. refresh the tracker, since a decision's label changed (filing a `decision` question does too).
 
 **Evidence:** the `decision` label's open issues, and their last comments.
 
@@ -167,7 +174,7 @@ Agents merge their own layers once the presubmit has passed; the maintainer revi
 ### AfterMerge: every merge
 
 - Close the issue, or tick its checklist.
-- Refresh the tracker (below) after every merge, or at least every few.
+- Refresh the tracker (below) after every merge; never let more than two merges go by without one.
 - Every few merges, post a short progress note on #39: what merged, what is in flight, what is
   next.
 - Then go back to `Decisions`.
@@ -219,20 +226,20 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
-| Tracker refresh | every merge, at least every few | inline: `tools/python/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/python/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
+| Tracker refresh | every merge, and never more than two merges apart; also when an issue closes or a `decision` label changes | inline: `tools/python/schedule.py sync` (Rank follows the maintainer's drags, and each open issue's Iteration is derived from that order: 8 tasks an iteration, after its blockers; iterations are added to the field as needed), `tools/python/dashboard_data.py`, then the upload of its six files (issues, milestones, facts, graph, areas, iterations); see the dashboard's notes | the datasets' `updated.at` |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
-| Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; and review `scratch/spill/`: act on each candidate's index fix (PITFALLS, a skill note, a group's README, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle; and earlier when a pass clearly changes the default trajectory, as before a large layer whose order an audit or the spill backlog could change (the maintainer, 2026-12-23) | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |
+| Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; lift duplication that recurs across crates' `testing/` subcrates into a core (a shared Verne testing crate, or `expect`/`testkit`; [CRATES.md](CRATES.md#a-testing-subcrate)); and review `scratch/spill/`: act on each candidate's index fix (PITFALLS, a skill note, a group's README, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle; and earlier when a pass clearly changes the default trajectory, as before a large layer whose order an audit or the spill backlog could change (the maintainer, 2026-12-23) | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |
 | Cost-point review (introspection): rank the open spill candidates and other measured costs (failed presubmits, slow loops, repeated searches) by the time they cost; propose the meta work that removes the largest; check that past fixes paid off: does a fixed spill's kind recur after its fix's merge (e.g. missing-import errors after #724)? | with each parsimony pass, and when the maintainer asks | inline, or a read-only agent over the session log | #39's "Parsimony pass" comments: the ranked cost points, and the payoff checks |
-| Tightening review (the maintainer, 2026-12-23): bottom-up, strengthen the marks that our own code carries wherever they prove: `#![never_panics]` and `#![total]` crate by crate, `limited_to no_effects` function by function (callees first), fewer `requires` (closures taken as `Unconditional`). A `#[partial]` or `panics_only_if` stays only with a reason (it calls `std::io::write`; it is a test's `assert!` not yet on the runner, #943). Where a local change to an implementation's structure would let AnTT or Rattle prove a tighter property (a measure for totality, a panic-free path, an effect-free core with a thin host, ADR 0002), consider it, provided it doesn't explode performance (timings before and after). The marks are worth having for future compilers, whatever today's toolchain does with them | with each parsimony pass, and whenever a crate is touched | the marks survey per crate (`#![total]`, `#![never_panics]`, `#[partial]`, `panics_only_if`, `io` clauses), then a probe that adds a mark and builds; the changes as a stack | #39's "Tightening review" comments, and the tracking issue |
+| Tightening review (the maintainer, 2026-12-23): bottom-up, strengthen the marks our own code carries ([ADR 0004](../adr/0004-strongest-marks/README.md)), and move tests up the ladder toward proof ([ADR 0005](../adr/0005-test-environments/README.md), #977). Local restructuring is in scope where it allows a tighter proof without a performance explosion | with each parsimony pass, and whenever a crate is touched | the marks survey per crate (`#![total]`, `#![never_panics]`, `#[partial]`, `panics_only_if`, `io` clauses), then a probe that adds a mark and builds; the test ladder's count per crate (checks by rung: `_panics`, `_io`, `_why`, `_pure`, `prove_`); the changes as a stack | #39's "Tightening review" comments, and the tracking issue |
 | Feature order review (introspection; the maintainer, 2026-12-22): review the order of the next feature layers from the effects of the choices made so far and the workaround surface, meaning what missing features force: refused forms, known differences, probes or programs that can't be written, generators that leave shapes out, layers shaped around a gap. Weigh `feature-gap` spills by time; file what has no issue; move issues in the schedule (`schedule.py move`) and their blocked-by links to match; put structural changes to the milestone plan to the maintainer as `decision` issues | with each parsimony pass, at layer and milestone boundaries, and when the maintainer asks | a read-only agent sweeps the evidence; the conclusions are checked inline | #39's "Feature order review" comments (the first: 2026-12-22, which filed #739, #740 and #741) |
 | README overview (the maintainer, 2026-12-23): README.md's "Project overview", written for a reader new to the project, not for whoever runs it. It covers what Verne is, how a program runs, how it's checked, what runs today (an example program checked against Julia), what's next, the milestones in plain words, the potential Julia bugs (the open `upstream-julia` issues, each linked), and where to start reading. No internal process vocabulary. Its first line stamps the time it was written. Refresh it when at least 8 hours have passed since that stamp and a newcomer would see something changed (a milestone, what runs, what's next); never more often than every 8 hours | checked at the start of each cycle, beside the decisions check | inline; the example program run through `verne` and the reference Julia before it goes in | README.md's stamp |
 | Foundation rescan | when a foundation lands, and at milestone boundaries | a background agent | `backport` issues |
 | Introspection:meta:feature audit: classify the work since the last audit as introspection (spill capture and review, audits, cost-point analysis, payoff checks), meta (tools, harnesses, libraries, parsimony, process) or feature, by the schedule project's Kind field (a layer mixing kinds split by share), by time (the gap between merges charged to the PR that ends it, plus meta work that ends in no PR: scans, audits, filing, tracker refreshes), with count and lines as proxies, against the 10:50:40 budget; when meta is under, the next cycles take meta items first (the audit's suggestions filed as `parsimony` issues) | daily, and when the maintainer asks | a background agent, read-only | #39's "Meta:feature audit" comments |
 | Spike on a set-aside blocker | when a blocker is encapsulated | a background agent in its own worktree, or a spike issue | the spike issue |
 | Presubmit | before each merge | a background job; the tree stays untouched until it ends | the push hook's record; the PR body |
-| The Rattle stream: candidates and refinement, as notes | a candidate when a Rattle gap or bug costs a cycle; refinement between main-line layers | file a verne issue labelled `upstream-rattle` (a minimal reproduction, the workaround, the Rattle pin), and refine it read-only (Rattle's source, scratch copies of verne's `.dev` scripts) until the issue says what a PR would change. For now (decided 2026-12-21) nothing edits, forks, builds or bootstraps Rattle: `~/git/rattle` is the pinned toolchain, and the bootstrap is expensive. verne works around a gap on its own side meanwhile | `upstream-rattle` issues |
-| Side requests (the tracker, tools) | when asked | a background agent in its own worktree, opening a PR for the coordinator to merge | the PR |
+| The Rattle stream: Rattle notes ([ADR 0006](../adr/0006-rattle-policy/README.md)) | a note when a Rattle gap or bug costs a cycle; refinement between main-line layers | file or refine an `upstream-rattle` issue in ADR 0006's form, read-only (Rattle's source, scratch copies of verne's `.dev` scripts); work around the gap on verne's side meanwhile | `upstream-rattle` issues |
+| Side requests (the tracker, tools) | when asked | a background agent in its own worktree, opening a PR that it merges itself once its full presubmit passes | the PR |
 | Reference Julia bump | when Julia 1.14.0 is released | inline: `tools/reference_julia`, then the regenerated outputs | `git log tools/reference_julia` |
 
 ## Concurrency
