@@ -117,7 +117,7 @@ step "The crate groups' rules hold (#778)"
 python3 tools/python/group_check.py || fail "a crate breaks its group's rules: see crates/README.md and tools/python/group_check_exceptions.txt"
 
 step "Every check is named with its environment's qualifier (#980)"
-python3 tools/python/check_names.py || fail "a doc or source names a check without its qualifier: see the expect crate's README"
+bun tools/typescript/src/check_names.ts || fail "a doc or source names a check without its qualifier: see the expect crate's README"
 echo "all of them"
 
 step "The proof ledgers check (#369)"
