@@ -5,7 +5,7 @@ Julia in [Rattle](https://github.com/anthropics/rattle): a new implementation of
 
 ## Project overview
 
-*Last updated 2026-12-23 08:01 UTC. This section is refreshed at most every 8 hours.*
+*Last updated 2026-12-24 05:29 UTC. This section is refreshed at most every 8 hours.*
 
 ### What Verne is
 
@@ -35,6 +35,13 @@ Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`) and testi
 
 - **Proofs:** every function in the main crates is proved equal to its specification when it is
   built.
+- **What the code may do:** every library is proved to end and never to panic. Each also says what
+  its functions may do, and the build holds them to it: nothing beyond computing (`utf8`, `facts`), or
+  allocating memory and nothing else, with no IO, no system call and no thread. The few functions at
+  the edge that read files or start a thread are named, each with its reason.
+- **Tests:** every crate has tests of its own. Almost every test body (all but seven, which can't
+  by design) is itself proved to end and never to panic, and a test moves to a proof where one can be
+  made.
 - **Conformance programs:** 98 Julia programs whose output and error messages must match Julia's
   byte for byte. The parser is checked against Julia's trees for 320 source files. The few
   remaining differences are listed, each with its reason.
