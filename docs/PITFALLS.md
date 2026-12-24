@@ -30,7 +30,7 @@ belongs to.
   - `||` and `&&` need `◌||◌` and `◌&&◌` imported. `×`, `→`, `⊥`, `¬` are built in, and importing
     `◌×◌` is an error.
   - `native.Nat` mixes styles: `mul_assoc`, but `mul-pos`, `pow-add`, `mul-div-mul_right`.
-  - Before proving a general lemma, search: `tools/python/lemmas.py`.
+  - Before proving a general lemma, search: `bun tools/typescript/src/lemmas.ts`.
 - **Enum variants are bare in clauses:** `types.Below`, even when the type has a module prefix
   (`compare-Side`).
 - **A trait's ghost member shadows a namespace:** a member named `specs` hides `specs.*` in clauses.
@@ -412,8 +412,8 @@ belongs to.
   in the block's own body, not in nested scopes (#486). Before building on a recorded Julia behaviour,
   rerun the probe against the reference Julia, and keep each probe's program in the test that relies
   on it.
-- **One query word can bury a lemma.** `tools/python/lemmas.py replicate` lists many lemmas, and
-  `head` cut `facts`' `replicate-snoc` off the list; a crate proved its eighth copy (#361). Query
+- **One query word can bury a lemma.** `bun tools/typescript/src/lemmas.ts replicate` lists many
+  lemmas, and `head` cut `facts`' `replicate-snoc` off the list; a crate proved its eighth copy (#361). Query
   with the lemma's two words (`replicate snoc`), and read the whole list.
 - **A new constructor breaks every answer by branch over a default arm.** A `match` with `_ =>`
   gives a fact `in_default-X.is` whose alternatives are the constructors it covers; one more

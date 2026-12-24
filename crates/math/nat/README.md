@@ -109,7 +109,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 | `Ieee.antt` | IEEE's rounding in `nat`'s terms: `round-int` (IEEE's `round` of an integer is `rounded NearestEven`'s quotient), `round-int-small`, and the four cases of an integer's float pattern (`float-zero`, `float-small`, `float-large`, `float-over`); a ratio's: `ratio_cut` and `ratio_rounded` (what `round` computes for `num / den`), `round-ratio`, the bounds `ratio-top`, `ratio-low` and `ratio-over`, and its pattern (`float-ratio`, `float-ratio-over`) |
 
 General facts about `ℕ`, bits, lists and binary64 go to [`facts`](../../rattle/facts), not here. Search before proving
-one: `tools/python/lemmas.py`.
+one: `bun tools/typescript/src/lemmas.ts`.
 
 ## How it is checked
 

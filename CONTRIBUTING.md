@@ -38,8 +38,8 @@ the first edit.
 
 - Read [AGENTS.md](AGENTS.md) first: before writing code, before writing a utility, and the loop.
 - Look for an existing library or lemma before writing one. [crates/README.md](crates/README.md)
-  lists every library, and `tools/python/lemmas.py` searches the lemmas. A utility that existed but
-  wasn't found is a defect: file it with the `findability` label.
+  lists every library, and `bun tools/typescript/src/lemmas.ts` searches the lemmas. A utility that
+  existed but wasn't found is a defect: file it with the `findability` label.
 - A new crate meets [docs/CRATES.md](docs/CRATES.md): its README sections, its marks, and its
   testing subcrate if it has one.
 - A decision that shapes the design gets an ADR in [adr/](adr/README.md). Read the ADRs that cover
