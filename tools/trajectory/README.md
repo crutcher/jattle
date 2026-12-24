@@ -2,7 +2,9 @@
 
 The page of the trajectory console (#1327): https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA. It
 shows Verne's ranked queue as Now, Next and Later, with a forecast cone from the close rate,
-milestones, pace, plan steps, schedule health and parked upstream reports.
+milestones, pace, plan steps, schedule health, parked upstream reports, and the Handoff and Float
+items ([FLOW.md](../../FLOW.md#handoff)), PRs grouped by stack, with a chip for each; neither is in
+the forecast.
 
 Its **Domains** section is the high-level view: one bar per domain (the Julia surface map, then the
 tooling and utility domains), at the domain's expected size in layers, split into done, scheduled in

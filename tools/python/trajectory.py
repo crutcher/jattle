@@ -383,22 +383,40 @@ def fetch_domain_map():
 
 
 def queue_of(open_items):
-    """The ranked queue and the upstream reports, from the project's open items in rank order. A log
-    is in neither, and nor is a layer: a sub-issue of an open issue that isn't an epic, shown under
-    its parent. A sub-issue of an epic is a task, and is in the queue."""
+    """The ranked queue, the upstream reports and the issues in Handoff or Float, from the project's
+    open items in rank order. A log is in none of them, and nor is a layer: a sub-issue of an open
+    issue that isn't an epic, shown under its parent. A sub-issue of an epic is a task, and is in the
+    queue. Handoff and Float issues stay out of the queue and the forecast."""
     by_number = {i["number"]: i for i in open_items}
     upstream = {name: [] for name in UPSTREAM.values()}
-    queue = []
+    queue, parked = [], []
     for item in open_items:
         which = upstream_of(item, item["labels"])
         parent = by_number.get(item["parent"])
+        row = {"queue": schedule.queue_state(item["status"]), "labels": item["labels"]}
+        waits = schedule.parked(row) or ("float" if schedule.floating(row) else None)
         if which:
             upstream[which].append({"number": item["number"], "title": item["title"], "url": item["url"]})
+        elif waits:
+            parked.append({"number": item["number"], "title": item["title"], "url": item["url"], "parked": waits})
         elif is_log(item) or (parent and not is_epic(parent)):
             continue  # a log, or a layer shown under its parent
         else:
             queue.append(item)
-    return queue, upstream
+    return queue, upstream, parked
+
+
+def handoff_view(issues, stacks, today):
+    """The console's Handoff panel: the stacks of PRs in Handoff or Float (`schedule.stacks_of`, each PR
+    with its `parked`), and the issues (`queue_of`'s third list)."""
+    def age(t):
+        return max(0, (today - datetime.date.fromisoformat(t[:10])).days) if t else None
+
+    return {"stacks": [{"base": st["base"], "main": st["main"], "prs": [
+                {"number": p["number"], "title": p["title"], "url": p["url"], "author": p.get("author"),
+                 "mergeable": p.get("mergeable"), "parked": p.get("parked"), "age": age(p.get("created")),
+                 "base": p.get("base"), "head": p.get("head")} for p in st["prs"]]} for st in stacks],
+            "issues": issues}
 
 
 def build(today=None):
@@ -406,7 +424,7 @@ def build(today=None):
     proj = schedule.project()
     every = project_items(proj)
     open_items = [i for i in every if i["open"]]
-    queue, upstream = queue_of(open_items)
+    queue, upstream, parked_issues = queue_of(open_items)
     since = (today - datetime.timedelta(days=RATE_DAYS)).isoformat()
     closed = gh_json("issue", "list", "-R", f"{OWNER}/{REPO}", "--state", "closed", "--limit", "3000",
                      "--search", f"closed:>={since}", "--json", "number,createdAt,closedAt,stateReason,labels,issueType")
@@ -422,7 +440,10 @@ def build(today=None):
                    {i["number"]: {"queue": i["queue"], "eta": i["eta"]} for i in queue})
     log = gh_json("issue", "view", str(PLAN_LOG), "-R", f"{OWNER}/{REPO}", "--json", "comments")
     repo_open = schedule.repo_open_issues()
-    found = schedule.audit(schedule.items(proj), repo_open, datetime.datetime.now(datetime.timezone.utc))
+    project_prs = schedule.project_prs(proj)
+    found = schedule.audit(schedule.items(proj), repo_open, datetime.datetime.now(datetime.timezone.utc),
+                           prs=project_prs, main_at=schedule.main_moved_at())
+    waiting = schedule.parked_work([], project_prs, schedule.open_prs())
     milestones = [{"title": m["title"], "open": m["open_issues"], "closed": m["closed_issues"], "due": m.get("due_on")}
                   for m in gh_json("api", f"repos/{OWNER}/{REPO}/milestones?state=all&per_page=100")]
     return {
@@ -436,6 +457,7 @@ def build(today=None):
             "labels": [l for l in i["labels"] if l in SHOWN_LABELS],
             "layers": i["layers"], "queue": i["queue"], "eta": i["eta"]} for i in queue],
         "upstream": upstream,
+        "handoff": handoff_view(parked_issues, waiting["stacks"], today),
         "domains": doms,
         "milestones": sorted(milestones, key=lambda m: (m["title"][0], int(re.sub(r"\D", "", m["title"].split()[0]) or 0))),
         "health": {k: {"label": schedule.AUDIT_NAMES[k], "items": [list(x) if isinstance(x, tuple) else x for x in v]}

@@ -17,7 +17,7 @@ class FakeProject:
     TODAY = ("Todo", "In Progress", "Done")
     QUEUE = ("Backlog", "Ready", "In progress", "In review", "Done")
 
-    def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True):
+    def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True, prs=()):
         # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration,
         # kind, status, agent, labels, updated, prs, type}). `epic` is the label; `type` the issue type.
         self.items = []
@@ -29,6 +29,9 @@ class FakeProject:
                                "kind": more.get("kind"), "status": more.get("status"), "agent": more.get("agent"),
                                "labels": list(more.get("labels", [])), "updated": more.get("updated"),
                                "prs": more.get("prs", []), "type": more.get("type")})
+        # prs: (number, author, status, labels, base, head) pull request items, kept apart from the issues.
+        self.prs = [{"id": f"I{n}", "number": n, "author": a, "status": st, "agent": None, "labels": list(ls),
+                     "base": b, "head": h, "state": "OPEN"} for n, a, st, ls, b, h in prs]
         self.statuses = {f"s{k}": name for k, name in enumerate(statuses)}
         self.agent_field = agent_field
         self.comments = []
@@ -52,6 +55,17 @@ class FakeProject:
                      "options": [{"id": i, "name": name} for i, name in self.statuses.items()]},
                     *([{"id": "F5", "name": schedule.AGENT}] if self.agent_field else []),
                     {}]}}]}}}
+        if "items(first" in query and "on PullRequest" in query:
+            return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+                {"id": p["id"], "status": {"name": p["status"]} if p["status"] else None,
+                 "agent": {"text": p["agent"]} if p["agent"] else None,
+                 "content": {"id": f"C{p['number']}", "number": p["number"], "title": f"PR {p['number']}",
+                             "state": p["state"], "url": f"p/{p['number']}", "createdAt": "2027-01-01T00:00:00Z",
+                             "updatedAt": None, "mergeable": "MERGEABLE", "baseRefName": p["base"],
+                             "headRefName": p["head"], "author": {"login": p["author"]},
+                             "labels": {"nodes": [{"name": l} for l in p["labels"]]},
+                             "commits": {"nodes": [{"commit": {"committedDate": "2027-01-01T00:00:00Z"}}]}}}
+                for p in self.prs]}}}
         if "items(first" in query:
             by_number = {i["number"]: i for i in self.items}
             by_id = {it["id"]: it for it in self.iterations}
@@ -100,7 +114,7 @@ class FakeProject:
             return {}
         if "clearProjectV2ItemFieldValue" in query:
             assert v["f"] == "F5"
-            next(i for i in self.items if i["id"] == v["i"])["agent"] = None
+            next(i for i in self.items + self.prs if i["id"] == v["i"])["agent"] = None
             return {}
         if "addProjectV2ItemById" in query:
             n = int(v["c"][1:])
@@ -115,7 +129,7 @@ class FakeProject:
             self.items.insert(at, item)
             return {}
         if "updateProjectV2ItemFieldValue" in query:
-            item = next(i for i in self.items if i["id"] == v["i"])
+            item = next(i for i in self.items + self.prs if i["id"] == v["i"])
             if v["f"] == "F1":
                 item["rank"] = v["v"]
             elif v["f"] == "F3":
@@ -142,7 +156,7 @@ class FakeProject:
         raise AssertionError(query)
 
     def by_content(self, content):
-        return next(i for i in self.items if f"C{i['number']}" == content)
+        return next(i for i in self.items + self.prs if f"C{i['number']}" == content)
 
     def item(self, number):
         return next(i for i in self.items if i["number"] == number)
@@ -758,3 +772,120 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(plan["ready"], [2, 3, 13])
         self.assertEqual(plan["comment_claims"], [11])
         self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {2: "ready", 3: "ready", 13: "ready"})
+
+
+class HandoffTest(unittest.TestCase):
+    """Handoff and Float (FLOW.md): work by others, parked outside the queue."""
+
+    STATUSES = ("Backlog", "Ready", "In Progress", "In Review", "Done", "Handoff", "Float")
+
+    def setUp(self):
+        self.saved = schedule.graphql
+
+    def tearDown(self):
+        schedule.graphql = self.saved
+
+    def use(self, rows, prs=()):
+        schedule.graphql = fake = FakeProject(rows, statuses=self.STATUSES, prs=prs)
+        return fake, schedule.project()
+
+    def claim(self, proj, number):
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            body = schedule.claim(proj, number, "a469d9", "crutcher/a469d9/w", session="https://s/1")
+        return body, said.getvalue()
+
+    def test_parked_and_floating(self):
+        self.assertEqual(schedule.parked({"queue": "handoff", "labels": []}), "handoff")
+        self.assertEqual(schedule.parked({"queue": "float", "labels": []}), "float")
+        self.assertEqual(schedule.parked({"queue": None, "labels": ["float", "handoff"]}), "handoff")
+        self.assertEqual(schedule.parked({"queue": "backlog", "labels": ["float"]}), "float")
+        self.assertIsNone(schedule.parked({"queue": "ready", "labels": ["handoff"]}))  # triaged
+        self.assertTrue(schedule.floating({"queue": "progress", "labels": ["float"]}))  # claimed, still Float
+        self.assertFalse(schedule.floating({"queue": "progress", "labels": ["float", "handoff"]}))
+        self.assertEqual(set(self.use([(1, 10, "OPEN")])[1]["statuses"]),
+                         {"backlog", "ready", "progress", "review", "done", "handoff", "float"})
+
+    def test_next_never_takes_handoff_or_float(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "Handoff"}), (2, 20, "OPEN", {"status": "Float"}),
+                               (3, 30, "OPEN", {"status": "Ready", "labels": ["float"]}),
+                               (4, 40, "OPEN", {"status": "Ready", "labels": ["handoff"]})])
+        rows = schedule.scheduled(proj)
+        self.assertEqual(schedule.next_item(rows, ready=True)["number"], 4)  # a triaged Handoff item
+        self.assertEqual(schedule.next_item(rows)["number"], 4)
+
+    def test_claim_on_another_authors_pr_needs_handoff_or_float(self):
+        prs = [(50, "napes", "Backlog", [], "main", "a"), (51, "napes", "Handoff", [], "main", "b"),
+               (52, "napes", "Float", ["float"], "main", "c"), (53, "crutcher", "Backlog", [], "main", "d"),
+               (54, "crutcher", "Handoff", ["handoff"], "main", "e")]
+        fake, proj = self.use([(1, 10, "OPEN")], prs=prs)
+        with self.assertRaises(SystemExit):
+            self.claim(proj, 50)
+        _, warned = self.claim(proj, 51)
+        self.assertEqual(warned, "")
+        body, warned = self.claim(proj, 52)
+        self.assertIn("never merge", warned)
+        self.assertIn("Float", body)
+        self.claim(proj, 53)  # the same account's PR
+        self.claim(proj, 54)  # the same account's, handed off: a normal Handoff item
+        self.assertEqual([(p["number"], p["status"]) for p in fake.prs],
+                         [(50, "Backlog"), (51, "In Progress"), (52, "In Progress"), (53, "In Progress"),
+                          (54, "In Progress")])
+        # Released, a Float PR goes back to Float, never to Ready.
+        schedule.release(proj, 52)
+        schedule.release(proj, 51)
+        self.assertEqual((fake.prs[2]["status"], fake.prs[1]["status"]), ("Float", "Ready"))
+
+    def test_migration_maps_the_labels_when_the_options_exist(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "Backlog", "labels": ["handoff"], "type": "Task"}),
+                               (2, 20, "OPEN", {"status": None, "labels": ["float"]}),
+                               (3, 30, "OPEN", {"status": "Ready", "labels": ["handoff"]})],
+                              prs=[(60, "napes", "Backlog", ["handoff"], "main", "x")])
+        rows = schedule.items(proj) + schedule.project_prs(proj)
+        plan = schedule.plan_migration(rows, [], {}, options=set(proj["statuses"]))
+        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {1: "handoff", 2: "float", 60: "handoff"})
+        plan = schedule.plan_migration(rows, [], {}, options={"backlog", "ready", "progress", "review", "done"})
+        self.assertEqual({c["number"]: c["status"] for c in plan["changes"]}, {2: "backlog"})
+        self.assertEqual(plan["ready"], [])  # a labelled item is never made Ready
+
+    def pr(self, n, base, head, **more):
+        r = {"number": n, "title": f"PR {n}", "url": f"p/{n}", "state": "OPEN", "base": base, "head": head,
+             "author": "napes", "labels": [], "queue": None}
+        r.update(more)
+        return r
+
+    def test_stacks_follow_base_branches_to_main(self):
+        prs = [self.pr(3, "b", "c"), self.pr(1, "main", "a"), self.pr(2, "a", "b"), self.pr(9, "rfc/base", "rfc/9"),
+               self.pr(7, "main", "z")]
+        stacks = schedule.stacks_of(prs, {2, 9})
+        self.assertEqual([(s["base"], s["main"], [p["number"] for p in s["prs"]]) for s in stacks],
+                         [("main", True, [1, 2, 3]), ("rfc/base", False, [9])])
+        # A cycle of bases doesn't loop.
+        self.assertEqual(len(schedule.stacks_of([self.pr(4, "q", "p"), self.pr(5, "p", "q")], {4})), 1)
+
+    def test_parked_work_merges_the_project_and_the_repository(self):
+        project = [dict(self.pr(2, "a", "b", queue="float"), item="I2")]
+        every = [self.pr(1, "main", "a", labels=["handoff"]), self.pr(2, "a", "b"), self.pr(8, "main", "k")]
+        issues = [{"number": 5, "state": "OPEN", "queue": "handoff", "labels": [], "title": "t", "url": "u"},
+                  {"number": 6, "state": "OPEN", "queue": "ready", "labels": [], "title": "t", "url": "u"}]
+        work = schedule.parked_work(issues, project, every)
+        self.assertEqual([(p["number"], p["parked"], bool(p.get("item"))) for p in work["prs"]],
+                         [(1, "handoff", False), (2, "float", True)])
+        self.assertEqual([r["number"] for r in work["issues"]], [5])
+        self.assertEqual([[p["number"] for p in s["prs"]] for s in work["stacks"]], [[1, 2]])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            schedule.show_parked(work, schedule.datetime.datetime(2027, 1, 3, tzinfo=schedule.datetime.timezone.utc))
+        self.assertIn("(not in the project)", out.getvalue())
+
+    def test_audit_flags_float_and_unhanded_prs(self):
+        now = schedule.datetime.datetime(2027, 1, 20, tzinfo=schedule.datetime.timezone.utc)
+        old, recent, main = "2027-01-05T00:00:00Z", "2027-01-18T00:00:00Z", "2027-01-19T00:00:00Z"
+        prs = [self.pr(1, "main", "a", queue="progress"),                               # flagged
+               self.pr(2, "main", "b", queue="progress", labels=["handoff"]),
+               self.pr(3, "main", "c", queue="progress", author="crutcher"),
+               self.pr(4, "main", "d", queue="float", labels=["mergeable"], head_at=recent),  # mergeable
+               self.pr(5, "main", "e", queue="float", head_at=old),                     # stale
+               self.pr(6, "main", "f", queue="progress", labels=["float"], head_at=recent),
+               self.pr(7, "main", "g", queue="float", head_at=old, state="MERGED")]
+        found = schedule.audit([], [], now, prs=prs, main_at=main)
+        self.assertEqual((found["pr_no_handoff"], found["float_mergeable"], found["float_stale"]), ([1], [4], [5]))
+        self.assertEqual(schedule.audit([], [], now, prs=prs, main_at=old)["float_stale"], [])  # main hasn't moved

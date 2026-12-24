@@ -20,6 +20,8 @@
   schedule.py review N           the claim's PR is up: Status In review
   schedule.py release N [--reason TEXT]
                                  gives a claim back: Agent cleared, Status Ready (Todo before it exists)
+  schedule.py handoff [--add]    the Handoff and Float items, PRs by stack (base, mergeability, age):
+                                 the triage input; --add adds their PRs that the project lacks
   schedule.py migrate-status [--apply] [--ready N]
                                  moves claims from the status:* labels onto Status, and marks the top
                                  qualifying items Ready (at most N, 15 by default); a dry run without --apply
@@ -53,6 +55,11 @@ labels marked claims and `next` picked by the order; with both options, `claim`,
 `release` remove those labels rather than add them, and `next` takes the first Ready item. Done is
 never set on an open issue: the project's Auto-close issue workflow would close it.
 
+Handoff and Float (FLOW.md) hold work by others outside the queue, each as a label and a Status
+option that only a person sets: Handoff waits to be triaged into the queue at a plan step (`handoff`
+lists it); Float is kept up to date but never merged. `next` never takes either; `claim` takes
+another author's PR only in one of them.
+
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
 import argparse, datetime, json, os, re, subprocess, sys, time
@@ -65,9 +72,15 @@ KINDS = ("Feature", "Meta", "Introspection")
 # The work queue's states (docs/PLANNING.md), each with the Status option names that mean it, lower
 # case, the preferred first: Todo is Backlog until the maintainer renames it.
 QUEUE = {"backlog": ("backlog", "todo"), "ready": ("ready",), "progress": ("in progress",),
-         "review": ("in review",), "done": ("done",)}
+         "review": ("in review",), "done": ("done",), "handoff": ("handoff",), "float": ("float",)}
 # The labels that marked claims before the Status options; kept in step until Ready and In review exist.
 CLAIMED, IN_REVIEW = "status:in-progress", "status:ready-for-review"
+# Work by others parked outside the queue (FLOW.md): Handoff is done work waiting to be triaged into
+# the queue; Float is kept up to date but not merged. Each is a label and a Status option; only a
+# person sets either. The label stays as the permission to touch another author's PR after triage.
+HANDOFF, FLOAT, MERGEABLE = "handoff", "float", "mergeable"
+# A Float PR whose head is older than this while main has moved is due a rebase.
+FLOAT_STALE_DAYS = 7
 LEASE_HOURS = 48
 STEP = 10
 PER_ITERATION = 8
@@ -244,6 +257,104 @@ def items(proj):
         if not page["pageInfo"]["hasNextPage"]:
             return out
         after = page["pageInfo"]["endCursor"]
+
+
+def project_prs(proj):
+    """Every pull request in the project, in its manual order, as rows like `items`' (with `pr` true,
+    no blockers and no type) and their `author`, `base` and `head` branches, `mergeable` (GitHub's
+    MERGEABLE, CONFLICTING or UNKNOWN), `created`, and `head_at`, when their head commit was made (a
+    rebase renews it)."""
+    out, after = [], None
+    while True:
+        data = graphql("""query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
+          items(first: 100, after: $after, orderBy: {field: POSITION, direction: ASC}) {
+            pageInfo { hasNextPage endCursor }
+            nodes { id
+              status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+              agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
+              content { ... on PullRequest { id number title state url createdAt updatedAt mergeable
+                baseRefName headRefName author { login } labels(first: 30) { nodes { name } }
+                commits(last: 1) { nodes { commit { committedDate } } } } } } } } } }""" % (STATUS, AGENT),
+                       id=proj["id"], **({"after": after} if after else {}))
+        page = data["node"]["items"]
+        for node in page["nodes"]:
+            pr = node.get("content") or {}
+            if "baseRefName" not in pr:
+                continue  # an issue or a draft
+            status = (node.get("status") or {}).get("name")
+            head = (pr.get("commits") or {}).get("nodes") or [{}]
+            out.append(pr_row(pr, item=node["id"], status=status, agent=(node.get("agent") or {}).get("text") or None,
+                              head_at=((head[-1] or {}).get("commit") or {}).get("committedDate")))
+        if not page["pageInfo"]["hasNextPage"]:
+            return out
+        after = page["pageInfo"]["endCursor"]
+
+
+def pr_row(pr, item=None, status=None, agent=None, head_at=None):
+    """A pull request as a row, from GraphQL's fields or `gh pr list --json`'s (whose `id` is the node id)."""
+    labels = [l["name"] for l in ((pr.get("labels") or {}).get("nodes", []) if isinstance(pr.get("labels"), dict)
+                                  else pr.get("labels") or [])]
+    return {"item": item, "issue": pr.get("id"), "number": pr["number"], "title": pr["title"], "state": pr["state"],
+            "url": pr["url"], "pr": True, "status": status, "queue": queue_state(status), "agent": agent,
+            "labels": labels, "author": (pr.get("author") or {}).get("login"), "base": pr.get("baseRefName"),
+            "head": pr.get("headRefName"), "mergeable": pr.get("mergeable"), "created": pr.get("createdAt"),
+            "updated": pr.get("updatedAt"), "head_at": head_at, "blockers": [], "type": None, "epic": False,
+            "kind": None, "milestone": None, "rank": None, "prs": []}
+
+
+def open_prs():
+    """The repository's open pull requests, as `pr_row`s outside the project (no item or Status)."""
+    out = subprocess.run(["gh", "pr", "list", "-R", f"{OWNER}/{REPO}", "--state", "open", "--limit", "1000", "--json",
+                          "id,number,title,state,url,createdAt,updatedAt,mergeable,baseRefName,headRefName,author,labels"],
+                         capture_output=True, text=True, check=True).stdout
+    return [pr_row(p) for p in json.loads(out)]
+
+
+def main_moved_at():
+    """When main's head commit was made."""
+    out = subprocess.run(["gh", "api", f"repos/{OWNER}/{REPO}/commits/main", "--jq", ".commit.committer.date"],
+                         capture_output=True, text=True, check=True).stdout
+    return out.strip() or None
+
+
+def stacks_of(prs, wanted):
+    """The stacks of pull requests that hold one of `wanted` (numbers), each as {"base", "main", "prs"}:
+    the branch its bottom PR is based on, whether that is main, and its PRs bottom up. A PR sits on
+    the open PR whose head branch is its base; `prs` are the open PRs, so a chain is followed through
+    PRs outside `wanted` too. Stacks come in the order of their bottom PRs' numbers."""
+    by_head = {p["head"]: p for p in prs if p.get("head")}
+
+    def below(p):
+        q = by_head.get(p.get("base"))
+        return q if q is not None and q is not p else None
+
+    def bottom(p):
+        seen = {p["number"]}
+        while (q := below(p)) is not None and q["number"] not in seen:
+            seen.add(q["number"])
+            p = q
+        return p
+
+    groups = {}
+    for p in prs:
+        groups.setdefault(bottom(p)["number"], []).append(p)
+    out = []
+    for root in sorted(groups):
+        members = groups[root]
+        if not any(p["number"] in wanted for p in members):
+            continue
+        depth = {}
+
+        def level(p, seen=()):
+            if p["number"] not in depth:
+                q = below(p)
+                depth[p["number"]] = 0 if q is None or q["number"] in seen else level(q, seen + (p["number"],)) + 1
+            return depth[p["number"]]
+
+        members.sort(key=lambda p: (level(p), p["number"]))
+        base = members[0].get("base")
+        out.append({"base": base, "main": base == "main", "prs": members})
+    return out
 
 
 def scheduled(proj):
@@ -544,15 +655,38 @@ def not_work(row):
     return any(l in UPSTREAM_LABELS for l in row.get("labels") or ())
 
 
+def parked(row):
+    """"handoff", "float" or None: whether an item waits outside the queue. Its Status says so; or,
+    with no Status or Backlog (before triage, or before the option exists), its `handoff` label (which
+    wins) or `float` label."""
+    queue, labels = row.get("queue"), row.get("labels") or ()
+    if queue in ("handoff", "float"):
+        return queue
+    if queue in (None, "backlog"):
+        if HANDOFF in labels:
+            return "handoff"
+        if FLOAT in labels:
+            return "float"
+    return None
+
+
+def floating(row):
+    """Whether an item is in Float: its Status, or its `float` label without `handoff` (the label
+    outlasts a claim, whose Status is In Progress)."""
+    labels = row.get("labels") or ()
+    return row.get("queue") == "float" or (FLOAT in labels and HANDOFF not in labels and row.get("queue") != "handoff")
+
+
 def next_item(rows, kind=None, ready=False):
     """The first open issue in schedule order that can start, of `kind` if given (META_CYCLE's Pick:
     a kind under its share takes its first item); or None. One that can start has its blockers closed,
-    isn't an epic, isn't claimed, and is work (`not_work`). With `ready` (once the Status field has a
+    isn't an epic, isn't claimed, is work (`not_work`), and isn't in Handoff or Float (`parked`,
+    `floating`). With `ready` (once the Status field has a
     Ready option), it must also be Ready and carry no `decision`."""
     for r in rows:
         if r["state"] != "OPEN" or r["epic"] or r["blockers"] or (kind is not None and r.get("kind") != kind):
             continue
-        if claim_state(r) or not_work(r):
+        if claim_state(r) or not_work(r) or parked(r) or floating(r):
             continue
         if ready and (r.get("queue") != "ready" or "decision" in (r.get("labels") or ())):
             continue
@@ -622,7 +756,11 @@ def comment(row, body):
 
 
 def open_row(proj, number):
-    row = find(items(proj), number)
+    """The open issue or pull request `number` in the project."""
+    rows = items(proj)
+    if not any(r["number"] == number for r in rows):
+        rows = project_prs(proj) or rows
+    row = find(rows, number)
     if row["state"] != "OPEN":
         sys.exit(f"schedule.py: #{number} is closed")
     return row
@@ -643,11 +781,19 @@ def claim(proj, number, agent, branch, layers=None, session=None, force=False):
     if "progress" not in proj["statuses"]:
         sys.exit(f"schedule.py: the project's {STATUS!r} field has no 'In progress' option")
     row = open_row(proj, number)
+    labels = row["labels"]
+    handed = row.get("queue") == "handoff" or HANDOFF in labels
+    if row.get("pr") and row.get("author") != OWNER and not (handed or floating(row)):
+        sys.exit(f"schedule.py claim: #{number} is {row.get('author')}'s pull request: an agent takes another "
+                 "author's PR only in Handoff or Float (FLOW.md)")
+    if floating(row) and not handed:
+        print(f"schedule.py claim: #{number} is in Float: keep it up to date (rebase, push), but never merge it, "
+              f"close it or add `{MERGEABLE}` (FLOW.md)", file=sys.stderr)
     holder = row["agent"] or ("another session" if claim_state(row) else None)
     if claim_state(row) and holder != agent and not force:
         sys.exit(f"schedule.py claim: #{number} is claimed by {holder} ({row['status'] or CLAIMED}); "
                  "--force to take it over")
-    if "ready" in proj["statuses"] and row["queue"] not in ("ready", "progress"):
+    if "ready" in proj["statuses"] and row["queue"] not in ("ready", "progress") and not (handed or floating(row)):
         print(f"schedule.py claim: #{number} isn't Ready (it is {row['status'] or 'without a Status'})", file=sys.stderr)
     if row["blockers"]:
         print(f"schedule.py claim: #{number} is blocked by {' '.join(f'#{b}' for b in row['blockers'])}",
@@ -662,6 +808,7 @@ def claim(proj, number, agent, branch, layers=None, session=None, force=False):
         relabel(row, remove=[CLAIMED, IN_REVIEW])
     body = "\n".join([f"**Claimed** by agent `{agent}`: {session}", f"- Branch: `{branch}`"]
                      + ([f"- Layers: {layers}"] if layers else [])
+                     + (["- Float: kept up to date, not merged (FLOW.md)"] if floating(row) and not handed else [])
                      + [f"\nA claim with no commit or PR activity for {LEASE_HOURS} hours goes back to the queue "
                         "(docs/PLANNING.md)."])
     comment(row, body)
@@ -683,9 +830,12 @@ def review(proj, number):
 
 def release(proj, number, reason=None):
     """Gives a claim back to the queue: Agent cleared, Status Ready (Backlog, today's Todo, before
-    Ready exists), the claim labels removed, and a comment saying so (with `reason` if given)."""
+    Ready exists; Float for an item in Float, so that it doesn't become Ready to merge), the claim
+    labels removed, and a comment saying so (with `reason` if given)."""
     row = open_row(proj, number)
     back = "ready" if "ready" in proj["statuses"] else "backlog"
+    if floating(row) and "float" in proj["statuses"]:
+        back = "float"
     set_status(proj, row["item"], back)
     if proj.get("agent") and row["agent"]:
         set_agent(proj, row["item"], None)
@@ -764,7 +914,7 @@ def is_layer(detail):
     return not is_epic({"name": parent["type"]} if parent.get("type") else None, parent.get("labels") or [])
 
 
-def plan_migration(rows, labelled, details, limit=READY_LIMIT):
+def plan_migration(rows, labelled, details, limit=READY_LIMIT, options=()):
     """What `migrate-status` changes, without changing it.
 
     `rows` are the project's issues in schedule order (`items`); `labelled` the repository's issues
@@ -779,7 +929,8 @@ def plan_migration(rows, labelled, details, limit=READY_LIMIT):
       outside         open labelled issues the project doesn't hold (`add` them; left alone).
     The labelled states map: `status:ready-for-review` is In review, `status:in-progress` In progress
     (Agent from the latest claim comment, when it names one); a closed issue is Done; an open issue
-    with no Status is Backlog. Ready is for open Backlog issues of a type in `READY_TYPES`, in order:
+    with no Status is Backlog; one labelled `handoff` or `float` with no Status or Backlog (`parked`)
+    goes to Handoff or Float, if `options` (the queue states Status has options for) holds it. Ready is for open Backlog issues of a type in `READY_TYPES`, in order:
     unblocked, no `decision`, not claimed, not a layer (`is_layer`), with Kind, a milestone and a Rank
     set, and a plan (`has_plan`)."""
     changes, no_agent, comment_claims, ready, outside = [], [], [], [], []
@@ -800,10 +951,15 @@ def plan_migration(rows, labelled, details, limit=READY_LIMIT):
                 agent = claim_ref(detail.get("comments") or [])
                 if not agent:
                     no_agent.append(r["number"])
+        elif parked(r) and parked(r) != r.get("queue"):
+            if parked(r) in options:
+                status = parked(r)
+            elif r.get("queue") is None:
+                status = "backlog"
         else:
             if r.get("queue") is None:
                 status = "backlog"
-            if r.get("queue") in (None, "backlog") and not r.get("agent"):
+            if r.get("queue") in (None, "backlog") and not r.get("agent") and not parked(r) and not floating(r):
                 if claim_ref(detail.get("comments") or []):
                     comment_claims.append(r["number"])
                 elif (have_ready + len(ready) < limit and r.get("type") in READY_TYPES and not r["blockers"]
@@ -828,7 +984,8 @@ def plan_migration(rows, labelled, details, limit=READY_LIMIT):
             "outside": sorted(outside)}
 
 
-STATE_NAMES = {"backlog": "Backlog", "ready": "Ready", "progress": "In Progress", "review": "In Review", "done": "Done"}
+STATE_NAMES = {"backlog": "Backlog", "ready": "Ready", "progress": "In Progress", "review": "In Review", "done": "Done",
+               "handoff": "Handoff", "float": "Float"}
 
 
 def describe(change, rows_by_number):
@@ -939,7 +1096,31 @@ def report(proj, result, verbose):
         print(f"{it['title']} ({it['start']}): {counts.get(it['title'], 0)} open issues")
 
 
-def audit(rows, repo_open, now, stale_hours=LEASE_HOURS):
+def parked_work(issues, prs, every_open_pr):
+    """The work waiting outside the queue, for `handoff` and the console: {"issues", "prs", "stacks"}.
+    `issues` and `prs` are the project's (`items`, `project_prs`); `every_open_pr` the repository's
+    open PRs (`open_prs`). Each open issue or PR in Handoff or Float (`parked`, or `floating`) is
+    listed, with `parked` set to "handoff" or "float"; a PR the project doesn't hold has no `item`.
+    `stacks` are the stacks those PRs are in (`stacks_of`), every PR of them with its `parked`."""
+    in_project = {p["number"]: p for p in prs}
+    merged = []
+    for p in every_open_pr:
+        q = dict(in_project.get(p["number"]) or p)
+        for k in ("base", "head", "mergeable", "created", "author"):
+            q[k] = q.get(k) or p.get(k)
+        merged.append(q)
+
+    def mark(r):
+        r["parked"] = parked(r) or ("float" if floating(r) else None)
+        return r
+
+    merged = [mark(p) for p in merged]
+    waiting = [p for p in merged if p["parked"]]
+    return {"issues": [r for r in map(lambda r: mark(dict(r)), issues) if r["state"] == "OPEN" and r["parked"]],
+            "prs": waiting, "stacks": stacks_of(merged, {p["number"] for p in waiting})}
+
+
+def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None):
     """What keeps the schedule and the queue from showing the work: a read-only check, for a plan step.
 
     `rows` are the project's issues in schedule order (`items`; `scheduled` gives only the open ones,
@@ -958,9 +1139,15 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS):
       closed_not_done  closed project issues whose Status isn't Done;
       open_done        open project issues whose Status is Done: the Auto-close issue workflow closes
                        an issue when it is set to Done, so one here is about to be closed, or was
-                       reopened.
+                       reopened;
+      pr_no_handoff    open PRs of `prs` (the project's, `project_prs`) by another author that are
+                       claimed (In Progress or In Review) but neither in Handoff nor Float (FLOW.md);
+      float_mergeable  Float PRs labelled `mergeable`: a Float PR is never merged;
+      float_stale      Float PRs whose head commit is older than `FLOAT_STALE_DAYS` while main has
+                       moved since (`main_at`, when main's head commit was made): due a rebase.
     """
     open_rows = [r for r in rows if r.get("state", "OPEN") == "OPEN"]
+    open_prs = [p for p in prs if p.get("state", "OPEN") == "OPEN"]
     closed_rows = [r for r in rows if r.get("state", "OPEN") != "OPEN"]
     inside = {r["number"] for r in open_rows}
     milestones = {r["milestone"] for r in open_rows if not r["epic"] and r["milestone"]}
@@ -996,7 +1183,32 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS):
                                and not any(p["state"] == "OPEN" for p in by_row[n].get("prs") or [])),
         "closed_not_done": [r["number"] for r in closed_rows if r.get("queue") != "done"],
         "open_done": [r["number"] for r in open_rows if r.get("queue") == "done"],
+        "pr_no_handoff": sorted(p["number"] for p in open_prs if p.get("author") and p["author"] != OWNER
+                                and claim_state(p) and not (parked(p) or floating(p)
+                                                            or HANDOFF in (p.get("labels") or ()))),
+        "float_mergeable": sorted(p["number"] for p in open_prs if floating(p) and MERGEABLE in (p.get("labels") or ())),
+        "float_stale": sorted(p["number"] for p in open_prs if floating(p) and p.get("head_at") and main_at
+                              and at(p["head_at"]) < now - datetime.timedelta(days=FLOAT_STALE_DAYS)
+                              and at(main_at) > at(p["head_at"])),
     }
+
+
+def show_parked(work, now):
+    """Prints `parked_work`'s stacks (each PR: its state, author, mergeability, age and branches) and
+    issues."""
+    def age(t):
+        return f"{max(0, (now - datetime.datetime.fromisoformat(t.replace('Z', '+00:00'))).days)}d" if t else "?"
+
+    for st in work["stacks"]:
+        print(f"stack on {st['base']}" + ("" if st["main"] else " (not main)") + f": {len(st['prs'])} PR" + ("" if len(st["prs"]) == 1 else "s"))
+        for p in st["prs"]:
+            where = "" if p.get("item") else "  (not in the project)"
+            print(f"  #{p['number']:<5} {(p['parked'] or '-').capitalize():8} {p.get('author') or '?':10} "
+                  f"{(p.get('mergeable') or '?').lower():11} {age(p.get('created')):>5}  {p['base']} <- {p['head']}  "
+                  f"{p['title']}{where}")
+    for r in work["issues"]:
+        print(f"issue #{r['number']:<5} {r['parked'].capitalize():8} {r.get('status') or '(no Status)':12} {r['title']}")
+    print(f"{len(work['prs'])} PRs and {len(work['issues'])} issues in Handoff or Float")
 
 
 def repo_open_issues():
@@ -1016,7 +1228,10 @@ AUDIT_NAMES = {"missing": "open issues not in the project", "no_kind": "project 
                "ready_blocked": "Ready, but blocked or awaiting a decision",
                "review_no_pr": "In review, with no open PR that closes it",
                "closed_not_done": "closed, but Status isn't Done",
-               "open_done": "open, but Status is Done, which closes the issue (Auto-close issue)"}
+               "open_done": "open, but Status is Done, which closes the issue (Auto-close issue)",
+               "pr_no_handoff": "another author's PR claimed outside Handoff or Float",
+               "float_mergeable": "Float PRs labelled mergeable (a Float PR is never merged)",
+               "float_stale": f"Float PRs not rebased for {FLOAT_STALE_DAYS} days while main moved"}
 
 
 def main(argv=None):
@@ -1050,6 +1265,8 @@ def main(argv=None):
     rl = sub.add_parser("release", help="give a claim back: Agent cleared, Status Ready (or Todo)")
     rl.add_argument("number", type=int)
     rl.add_argument("--reason", metavar="TEXT", help="said in the release comment")
+    ho = sub.add_parser("handoff", help="list the Handoff and Float items, PRs by stack: the plan step's triage input")
+    ho.add_argument("--add", action="store_true", help="add their PRs that the project lacks to it")
     mg = sub.add_parser("migrate-status", help="move claims from the status:* labels onto Status, and mark "
                                                "the top qualifying items Ready (a dry run without --apply)")
     mg.add_argument("--apply", action="store_true", help="make the changes (one write a second)")
@@ -1088,7 +1305,8 @@ def main(argv=None):
                    for r in scheduled(proj)], sys.stdout, indent=1)
         print()
     elif args.command == "audit":
-        found = audit(items(proj), repo_open_issues(), datetime.datetime.now(datetime.timezone.utc))
+        found = audit(items(proj), repo_open_issues(), datetime.datetime.now(datetime.timezone.utc),
+                      prs=project_prs(proj), main_at=main_moved_at())
         for key, name in AUDIT_NAMES.items():
             got = found[key]
             shown = (", ".join(f"#{a} before #{b}" for a, b in got) if key == "conflicts"
@@ -1120,12 +1338,24 @@ def main(argv=None):
     elif args.command == "release":
         release(proj, args.number, args.reason)
         show([r for r in scheduled(proj) if r["number"] == args.number])
+    elif args.command == "handoff":
+        now = datetime.datetime.now(datetime.timezone.utc)
+        work = parked_work(items(proj), project_prs(proj), open_prs())
+        show_parked(work, now)
+        if args.add:
+            for p in work["prs"]:
+                if not p.get("item"):
+                    graphql("""mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c})
+                      { item { id } } }""", p=proj["id"], c=p["issue"])
+                    print(f"#{p['number']}: added to the project")
     elif args.command == "migrate-status":
         if labels_mark_claims(proj):
             sys.exit(f"schedule.py migrate-status: the {STATUS!r} field needs its Ready and In review options first")
-        rows = items(proj)
+        issues = items(proj)
+        rows = issues + project_prs(proj)
         plan = plan_migration(rows, labelled_issues(),
-                              issue_details([r["number"] for r in rows if r["state"] == "OPEN"]), args.ready)
+                              issue_details([r["number"] for r in issues if r["state"] == "OPEN"]), args.ready,
+                              options=set(proj["statuses"]))
         migrate_status(proj, rows, plan, args.apply)
         for key, name in (("ready", "made Ready"), ("no_agent", "in progress, no session ref in a claim comment"),
                           ("comment_claims", "claimed by a comment only, left out of Ready"),

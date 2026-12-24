@@ -42,6 +42,9 @@ The project is the queue agents take work from. Each item's **Status** moves:
 | In Review | The item's PR is up | The agent |
 | Done | Closed | The *Item closed* and *Pull request merged* workflows |
 
+**Handoff** and **Float** hold work by others outside the queue, by label and Status: see
+[FLOW.md](../FLOW.md#handoff).
+
 "Blocked" is not a Status. It is read from the blocked-by links, so the two can't disagree.
 
 **Done is never set by hand or by a tool on an open issue.** The project's *Auto-close issue*
@@ -119,7 +122,8 @@ The forecast changes only at a plan step. A plan step is triggered by:
 - the end of a feature-order review or a parsimony pass.
 
 A step:
-1. runs `tools/python/schedule.py audit` and fixes what it lists;
+1. runs `tools/python/schedule.py audit` and fixes what it lists, and triages the Handoff items
+   that `schedule.py handoff` lists ([FLOW.md](../FLOW.md#handoff));
 2. re-ranks, moves Backlog items that meet the bar to Ready, and syncs the iterations;
 3. posts one comment on #1340: the moves, items added and dropped, and what is now first;
 4. rebuilds and uploads the dashboard.
