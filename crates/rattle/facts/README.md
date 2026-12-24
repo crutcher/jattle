@@ -38,7 +38,7 @@ statement does.
 
 | Module | What it holds |
 |---|---|
-| `Lists` | Facts about lists; `same_by eq` (two lists the same element by element, by a comparison of the caller's) with `same_by-lengths`, `-step`, `-end` (a loop over both), `-eq` and `-refl` (from `eq`'s). |
+| `Lists` | Facts about lists; `same_by eq` (two lists the same element by element, by a comparison of the caller's) with `same_by-lengths`, `-step`, `-end` (a loop over both), `-eq` and `-refl` (from `eq`'s); `every p` (each element passes) with `every-step`, `every-end`. |
 | `Arith` | Powers, the greatest common divisor, and division with remainders. |
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |

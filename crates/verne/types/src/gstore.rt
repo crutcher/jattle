@@ -8,7 +8,7 @@ use crate::same_list;
 ghost { use Rattle.types.specs.GStore as sg };
 ghost { use Rattle.facts.specs.Lemmas.Interning as fi };
 ghost { from native.List use length, drop };
-ghost { from Rattle.facts.specs.Lemmas.Lists use same_by };
+ghost { from Rattle.facts.specs.Lemmas.Lists use same_by, every };
 
 /// An argument of an applied type with a variable in it: a type by its open store handle, or a bits
 /// value (an `Int64` as its word, as `Param::IntValue` holds it).
@@ -156,6 +156,78 @@ pub fn intern_g(g: &mut Vec<GNode>, node: GNode) -> usize
             h
         }
     }
+}
+
+// ---- Well-scoped (`sg.scoped`)
+
+/// Whether each handle is well-scoped under `d` binders, with fuel `f` (`every` of `sg.scoped_at`).
+fn scoped_all(f: usize, g: &[GNode], xs: &[u32], d: usize) -> bool
+    requires { f + d < 2 ^ 33 }
+    ensures { result ≡ every (λ k. sg.scoped_at f g.now k d) xs.now }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !scoped_at(f, g, xs[i], d) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether each argument is well-scoped (`every` of `sg.arg_scoped`).
+fn scoped_args(f: usize, g: &[GNode], xs: &[GArg], d: usize) -> bool
+    requires { f + d < 2 ^ 33 }
+    ensures { result ≡ every (sg.arg_scoped (λ k. sg.scoped_at f g.now k d)) xs.now }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match &xs[i] {
+            GArg::GTy(t) => {
+                if !scoped_at(f, g, *t, d) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether handle `h` is well-scoped under `d` binders, with fuel `f` (`sg.scoped_at`).
+fn scoped_at(f: usize, g: &[GNode], h: u32, d: usize) -> bool
+    requires { f + d < 2 ^ 33 }
+    ensures { result ≡ sg.scoped_at f g.now h d }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let e = f - 1;
+    match &g[i] {
+        GNode::Closed(_) => true,
+        GNode::App(_, xs) => scoped_args(e, g, xs, d),
+        GNode::BVar(k) => (*k as usize) < d,
+        GNode::Free(_) => true,
+        GNode::All(_, l, u, b) => scoped_at(e, g, *l, d) && (scoped_at(e, g, *u, d) && scoped_at(e, g, *b, d + 1)),
+        GNode::GUnion(xs) => scoped_all(e, g, xs, d),
+        GNode::GTuple(xs) => scoped_all(e, g, xs, d),
+        GNode::GVararg(xs, t) => scoped_all(e, g, xs, d) && scoped_at(e, g, *t, d),
+        GNode::GTypeOf(a) => scoped_at(e, g, *a, d),
+    }
+}
+
+/// Whether handle `h` is well-scoped under `d` binders (`sg.scoped`): a `BVar k` only under more than
+/// `k` binders. The store holds fewer than 2^32 nodes, as its handles are `u32`s.
+pub fn scoped(g: &[GNode], h: u32, d: u32) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sg.scoped g.now h d }
+{
+    scoped_at(g.len(), g, h, d as usize)
 }
 
 #[cfg(test)]
