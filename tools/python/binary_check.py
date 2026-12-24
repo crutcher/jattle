@@ -11,7 +11,8 @@ checks that the binary, through the OS, writes what Julia does:
   trace;
 - `tests/conformance/run`: its stdout is the `.out` file's output, its stderr starts with the `.out`
   file's warnings, then `ERROR: LoadError: ` and the status line when that isn't `ok`, and it exits
-  0 only for `ok`.
+  0 only for `ok`. With a `.merged` file, what one pipe for both streams gets, up to an `ERROR: ` line,
+  is that file: the streams' writes are in Julia's order (#957).
 Programs in `run/known_differences.txt` and `reports/known_differences.txt` are skipped, as the
 conformance test expects them to differ.
 """
@@ -36,6 +37,14 @@ def run(source, work, given="FILE", home=""):
     env = dict(os.environ, HOME=home)
     done = subprocess.run([str(BINARY), given], cwd=work, capture_output=True, env=env)
     return done.stdout, done.stderr, done.returncode
+
+
+def run_merged(source, work):
+    """What `verne FILE` writes with stdout and stderr in one pipe, up to a line of its `ERROR: `."""
+    (work / "FILE").write_bytes(source.read_bytes())
+    done = subprocess.run([str(BINARY), "FILE"], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env=dict(os.environ, HOME=""))
+    return (b"\n" + done.stdout).split(b"\nERROR: ", 1)[0][1:] + (b"\n" if b"\nERROR: " in b"\n" + done.stdout else b"")
 
 
 # The lines that name the file with the home directory as `~` (Julia's `contractuser`, #487).
@@ -114,6 +123,13 @@ def main():
                     problems.append(f"status {code}")
                 if problems:
                     bad.append(f"{rel}{' (at home)' if at_home else ''}: {', '.join(problems)} differ")
+            merged = source.with_suffix(".merged")
+            if merged.exists():
+                checked += 1
+                if run_merged(source, work) != named(merged.read_bytes(), work):
+                    bad.append(f"{rel}: stdout and stderr in one pipe differ in order")
+            elif warnings:
+                bad.append(f"{rel}: warns, but has no .merged file (tests/conformance/regenerate.sh writes it)")
     for b in bad:
         print(f"error: {b}", file=sys.stderr)
     print(f"{checked} programs through the binary, {len(bad)} differ")

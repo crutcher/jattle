@@ -83,18 +83,16 @@ fn settle(e: Ending) -> Ending
     }
 }
 
-/// An `Expr` run through lowering from no globals (`specs.lowered`), appending what it writes to
-/// stdout to `out`.
-fn lowered(x: ast::Expr, out: &mut Vec<u8>, at: &mut u64, logs: &mut Vec<Log>) -> Ending
+/// An `Expr` run through lowering from no globals (`specs.lowered`): how it ends, with what it did in
+/// `trace` and the number of the statement that stopped it in `at`.
+fn lowered(x: ast::Expr, trace: &mut Vec<Event>, at: &mut u64) -> Ending
     ensures { result ≡ (specs.lowered specs.fuel x).0 }
-    ensures printed { out.new ≡ out.old ++ (specs.lowered specs.fuel x).1 }
+    ensures trace { trace.new ≡ specs.trace_in (Some x) }
     ensures at { at.new ≡ (rn.run_program_at specs.fuel x).2 }
-    ensures logs { logs.new ≡ logs.old ++ specs.logs_in (Some x) }
 {
     let (ended, p, k) = run_program_at(fuel(), x);
     *at = k;
-    eval::process::stdout_of(&p.trace, out);
-    logs_of_trace(&p.trace, logs);
+    *trace = p.trace;
     match ended {
         Ended::Ran(o) => Ending::Ran(o),
         Ended::LoweringError(x) => Ending::LoweringError(x),
@@ -331,7 +329,8 @@ pub fn render_logs(path: &[u8], src: &[u8], logs: &[Log], out: &mut Vec<u8>)
 }
 
 /// What `verne FILE` writes to stderr (`specs.stderr_of`, #714): the log records, then the ending's
-/// report. The session writes it, and the conformance checkers compare it with Julia's.
+/// report. The conformance checkers compare it with Julia's; the session writes the same bytes, each
+/// record in its place among stdout's writes.
 pub fn stderr_of(full: &[u8], sh: &[u8], src: &[u8], ending: &Ending, line: &Option<usize>, logs: &[Log], out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.stderr_of full.now sh.now src.now ending.now line.now logs.now }
 {
@@ -940,7 +939,22 @@ pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>, l
     ensures line { line.new ≡ specs.run_line src.now }
     ensures logs { logs.new ≡ logs.old ++ specs.run_logs src.now }
 {
+    let mut trace: Vec<Event> = Vec::new();
+    let ending = interpret_trace(src, &mut trace, line);
+    eval::process::stdout_of(&trace, out);
+    logs_of_trace(&trace, logs);
+    ending
+}
+
+/// `interpret`, with everything the run did, in order (`specs.run_trace`), and the line of the statement
+/// that stopped it (`specs.run_line`): what the session turns into effects.
+pub fn interpret_trace(src: &[u8], trace: &mut Vec<Event>, line: &mut Option<usize>) -> Ending
+    ensures { result ≡ (specs.interpret src.now).0 }
+    ensures trace { trace.new ≡ specs.run_trace src.now }
+    ensures line { line.new ≡ specs.run_line src.now }
+{
     *line = None;
+    *trace = Vec::new();
     if src.len() >= 0x1000000000000000 {
         return Ending::TooLarge;
     }
@@ -957,7 +971,7 @@ pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>, l
                     Ending::SyntaxError
                 }
                 Some(x) => {
-                    let e = settle(lowered(x, out, &mut at, logs));
+                    let e = settle(lowered(x, trace, &mut at));
                     salvaged = lines::stmt_line(src, &kept, at);
                     e
                 }
@@ -976,7 +990,7 @@ pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>, l
             Ending::SyntaxError
         }
         Some(x) => {
-            let e = lowered(x, out, &mut at, logs);
+            let e = lowered(x, trace, &mut at);
             *line = lines::stmt_line(src, &nodes, at);
             e
         }
