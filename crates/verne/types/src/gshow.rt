@@ -3,7 +3,8 @@
 //! variable, and the `TypeVar` side table (`tv`, by `Free` id) a free one; a variable is its printed name
 //! and its bounds. Layers 1 to 3: the plain forms; a binder renamed when its name would be shadowed
 //! (`T1`, `_1`); and tuples in Stage A's forms (`NTuple`, `Vararg{T, 4}`, a bare `Vararg`). A name with
-//! a `#` prints as `var"…"`. The class plan is on #1227.
+//! a `#` prints as `var"…"`. Layer 4: a gensym binder used once, as a parameter of its run's body,
+//! prints in place as `<:U` or `>:L`. The class plan is on #1227.
 
 use crate::gstore::{avoids, GArg, GNode};
 use crate::instances::same_syms;
@@ -260,6 +261,28 @@ fn var_shown(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>,
     }
 }
 
+/// An argument of an applied type (`sh.garg_shown`).
+fn garg_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], x: &GArg, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ sh.garg_shown (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) x.now }
+{
+    match x {
+        GArg::GTy(k) => show_g(f, store, ds, g, tv, env, *k, out),
+        GArg::GInt(v) => print_int(out, *v),
+        GArg::GBool(b) => {
+            if *b {
+                out.extend_from_slice(b"true");
+            } else {
+                out.extend_from_slice(b"false");
+            }
+        }
+        GArg::GSym(n) => {
+            out.extend_from_slice(b":");
+            out.extend_from_slice(n);
+        }
+    }
+}
+
 /// Arguments, each shown, with `, ` between (`sh.args_from … 0`).
 fn args_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[GArg], out: &mut Vec<u8>)
     requires { length g.now < 2 ^ 32 }
@@ -270,21 +293,7 @@ fn args_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>,
         if i > 0 {
             out.extend_from_slice(b", ");
         }
-        match &xs[i] {
-            GArg::GTy(k) => show_g(f, store, ds, g, tv, env, *k, out),
-            GArg::GInt(v) => print_int(out, *v),
-            GArg::GBool(b) => {
-                if *b {
-                    out.extend_from_slice(b"true");
-                } else {
-                    out.extend_from_slice(b"false");
-                }
-            }
-            GArg::GSym(x) => {
-                out.extend_from_slice(b":");
-                out.extend_from_slice(x);
-            }
-        }
+        garg_g(f, store, ds, g, tv, env, &xs[i], out);
         i += 1;
     }
 }
@@ -391,6 +400,236 @@ fn wheres(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u3
     }
 }
 
+// ---- Layer 4, the short forms (`show_typeparams`, `show_can_elide`)
+
+/// The run binder that argument `x` names, by its position from the outermost, in a body under `m` of
+/// them (`sh.arg_pos`).
+fn arg_pos(g: &[GNode], m: usize, x: &GArg) -> Option<usize>
+    ensures { result ≡ sh.arg_pos g.now m x.now }
+{
+    match x {
+        GArg::GTy(k) => {
+            let i = *k as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::BVar(j) => {
+                        let jj = *j as usize;
+                        if jj < m {
+                            Some(m - 1 - jj)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether an argument avoids the variable `j` binders out (`sh.arg_avoids`).
+fn arg_avoids(g: &[GNode], j: usize, x: &GArg) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.arg_avoids g.now j x.now }
+{
+    match x {
+        GArg::GTy(k) => avoids(g, *k, j),
+        GArg::GInt(_) => true,
+        GArg::GBool(_) => true,
+        GArg::GSym(_) => true,
+    }
+}
+
+/// Whether every parameter but the one at `skip` avoids the variable `j` binders out
+/// (`sh.others_avoid … 0`).
+fn others_avoid(g: &[GNode], j: usize, xs: &[GArg], skip: usize) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.others_avoid g.now j xs.now skip 0 }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !((i == skip) | arg_avoids(g, j, &xs[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether binder `v`, at position `q`, has bounds that avoid the binder at `e - 1`, if `q` is `e` or
+/// after (`sh.bounds_avoid`).
+fn bounds_avoid(g: &[GNode], v: &(Vec<u8>, u32, u32), e: usize, q: usize) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.bounds_avoid g.now v.now e q }
+{
+    if q < e {
+        true
+    } else {
+        avoids(g, v.1, q - e) & avoids(g, v.2, q - e)
+    }
+}
+
+/// Whether the bounds of every binder from position `e` on avoid the one at `e - 1`
+/// (`sh.later_avoid … 0`).
+fn later_avoid(g: &[GNode], ws: &[(Vec<u8>, u32, u32)], e: usize) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.later_avoid g.now ws.now e 0 }
+{
+    let mut q: usize = 0;
+    while q < ws.len() {
+        if !bounds_avoid(g, &ws[q], e, q) {
+            return false;
+        }
+        q += 1;
+    }
+    true
+}
+
+/// Whether parameter `i`, the run binder at position `q`, is elided with `e` binders kept
+/// (`sh.short_ok`).
+fn short_ok(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], xs: &[GArg], i: usize, e: usize, q: usize) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.short_ok store.now g.now ws.now xs.now i e q }
+{
+    if q >= ws.len() {
+        return false;
+    }
+    if e == 0 {
+        return false;
+    }
+    let j = if e <= ws.len() { ws.len() - e } else { 0 };
+    (closed_bottom(store, g, ws[q].1) | closed_any(store, g, ws[q].2)) & is_gensym(&ws[q].0) & (q == e - 1)
+        & later_avoid(g, ws, e) & others_avoid(g, j, xs, i)
+}
+
+/// Whether parameter `i` is elided with `e` binders kept (`sh.elidable`).
+fn elidable(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], xs: &[GArg], i: usize, e: usize) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.elidable store.now g.now ws.now xs.now i e }
+{
+    if i >= xs.len() {
+        return false;
+    }
+    match arg_pos(g, ws.len(), &xs[i]) {
+        Some(q) => short_ok(store, g, ws, xs, i, e, q),
+        None => false,
+    }
+}
+
+/// How many of the run's binders the `where` clause keeps (`sh.elide`), from the last parameter back.
+fn elide(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], xs: &[GArg]) -> usize
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.elide store.now g.now ws.now xs.now }
+    ensures within { result ≤ length ws.now }
+{
+    let mut e = ws.len();
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        if elidable(store, g, ws, xs, i, e) & (e > 0) {
+            e -= 1;
+        }
+    }
+    e
+}
+
+/// An elided binder in place (`sh.short_shown`): `<:U`, else `>:L`, each bound under the binders before
+/// it; else the argument as it is. `full` is `env` then `ws`.
+fn short_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], ws: &[(Vec<u8>, u32, u32)], full: &[(Vec<u8>, u32, u32)], q: usize, x: &GArg, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
+    requires { full.now ≡ env.now ++ ws.now }
+    ensures { out.new ≡ out.old ++ sh.short_shown (λ e k. sh.show_g f store.now ds.now g.now tv.now e k) store.now g.now env.now ws.now q x.now }
+{
+    if q >= ws.len() {
+        garg_g(f, store, ds, g, tv, full, x, out);
+        return;
+    }
+    let lb = ws[q].1;
+    let ub = ws[q].2;
+    let mut before: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    append_vars(&mut before, env);
+    append_vars(&mut before, ws.split_at(q).0);
+    if closed_bottom(store, g, lb) {
+        out.extend_from_slice(b"<:");
+        show_g(f, store, ds, g, tv, &before, ub, out);
+    } else if closed_any(store, g, ub) {
+        out.extend_from_slice(b">:");
+        show_g(f, store, ds, g, tv, &before, lb, out);
+    } else {
+        garg_g(f, store, ds, g, tv, full, x, out);
+    }
+}
+
+/// The parameters of a run's body, with `e` binders kept (`sh.short_from … 0`). `full` is `env` then `ws`.
+fn short_args(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], ws: &[(Vec<u8>, u32, u32)], full: &[(Vec<u8>, u32, u32)], e: usize, xs: &[GArg], out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
+    requires { full.now ≡ env.now ++ ws.now }
+    ensures { out.new ≡ out.old ++ sh.short_from (λ e2 k. sh.show_g f store.now ds.now g.now tv.now e2 k) store.now g.now env.now ws.now e xs.now 0 }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if i > 0 {
+            out.extend_from_slice(b", ");
+        }
+        match arg_pos(g, ws.len(), &xs[i]) {
+            Some(q) => {
+                if q < e {
+                    garg_g(f, store, ds, g, tv, full, &xs[i], out);
+                } else {
+                    short_g(f, store, ds, g, tv, env, ws, full, q, &xs[i], out);
+                }
+            }
+            None => garg_g(f, store, ds, g, tv, full, &xs[i], out),
+        }
+        i += 1;
+    }
+}
+
+/// A run's body at `b`, under its binders `ws`, then its `where` clause (`sh.run_at`): a datatype's
+/// parameters may print in place.
+fn run_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], ws: &[(Vec<u8>, u32, u32)], b: u32, out: &mut Vec<u8>)
+    requires { length g.now < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ sh.run_at (λ e k. sh.show_g f store.now ds.now g.now tv.now e k) store.now g.now env.now ws.now b }
+{
+    let mut full: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    append_vars(&mut full, env);
+    append_vars(&mut full, ws);
+    let i = b as usize;
+    if i >= g.len() {
+        show_g(f, store, ds, g, tv, &full, b, out);
+        wheres(f, store, ds, g, tv, env, ws, out);
+        return;
+    }
+    match &g[i] {
+        GNode::App(w, xs) => {
+            let e = elide(store, g, ws, xs);
+            let name = typename_name(*w as usize);
+            out.extend_from_slice(&name);
+            if xs.len() > 0 {
+                out.extend_from_slice(b"{");
+                short_args(f, store, ds, g, tv, env, ws, &full, e, xs, out);
+                out.extend_from_slice(b"}");
+            }
+            wheres(f, store, ds, g, tv, env, ws.split_at(e).0, out);
+        }
+        GNode::GTypeOf(a) => {
+            let xs: Vec<GArg> = vec![GArg::GTy(*a)];
+            let e = elide(store, g, ws, &xs);
+            out.extend_from_slice(b"Type{");
+            short_args(f, store, ds, g, tv, env, ws, &full, e, &xs, out);
+            out.extend_from_slice(b"}");
+            wheres(f, store, ds, g, tv, env, ws.split_at(e).0, out);
+        }
+        _ => {
+            show_g(f, store, ds, g, tv, &full, b, out);
+            wheres(f, store, ds, g, tv, env, ws, out);
+        }
+    }
+}
+
 /// Handle `h` printed under `env`, in at most `f` steps down the store (`sh.show_g`).
 pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
     requires { length g.now < 2 ^ 32 }
@@ -426,11 +665,7 @@ pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
         }
         GNode::All(_, _, _, _) => {
             let pb = peel(g, env, h);
-            let mut inner: Vec<(Vec<u8>, u32, u32)> = Vec::new();
-            append_vars(&mut inner, env);
-            append_vars(&mut inner, &pb.0);
-            show_g(e, store, ds, g, tv, &inner, pb.1, out);
-            wheres(e, store, ds, g, tv, env, &pb.0, out);
+            run_g(e, store, ds, g, tv, env, &pb.0, pb.1, out);
         }
         GNode::GUnion(xs) => {
             out.extend_from_slice(b"Union{");
