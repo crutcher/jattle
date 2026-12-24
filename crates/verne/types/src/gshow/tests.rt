@@ -1,0 +1,100 @@
+//! Printing open types, against what Julia 1.14.0-rc1's `repr` prints (probed on #1227).
+
+use super::show_open;
+use crate::builtins::{INT64, INTEGER, REAL, TYPENAME_ABSTRACTARRAY};
+use crate::gstore::{intern_g, GArg, GNode};
+use crate::testing::{handle, put};
+use crate::{builtins, Decl, Node};
+use expect::{eq, expect_that_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+fn shown(st: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    show_open(st, ds, g, tv, h, &mut out);
+    out
+}
+
+#[test]
+#[partial]
+fn open_types_print_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let real_s = put(&mut s, Node::Nominal(REAL))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let real = handle(intern_g(&mut g, GNode::Closed(real_s)))?;
+        let t = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let s1 = handle(intern_g(&mut g, GNode::BVar(1)))?;
+        let a = TYPENAME_ABSTRACTARRAY;
+        let aa = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(t), GArg::GInt(3)])))?;
+        // The forms of a binder's bounds, as `show(::TypeVar)` writes them.
+        let upper = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, integer, aa)))?;
+        let plain = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, aa)))?;
+        let both = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), int, real, aa)))?;
+        let lower = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), int, any, aa)))?;
+        // Two binders, outermost first in braces; the inner sees the outer as `#1`.
+        let pair = handle(intern_g(&mut g, GNode::GTuple(vec![t, s1])))?;
+        let inner = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, integer, pair)))?;
+        let two = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, any, inner)))?;
+        // A `UnionAll` bound is in parentheses; a `UnionAll` argument is not.
+        let aas = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, integer, aa)))?;
+        let paren = handle(intern_g(&mut g, GNode::All(b"X".to_vec(), bottom, aas, aa)))?;
+        let nested = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(upper), GArg::GInt(3)])))?;
+        let va = handle(intern_g(&mut g, GNode::GVararg(vec![], t)))?;
+        let va_all = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, va)))?;
+        let va1 = handle(intern_g(&mut g, GNode::GVararg(vec![int], t)))?;
+        let va1_all = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, va1)))?;
+        let un = handle(intern_g(&mut g, GNode::GUnion(vec![int, aa])))?;
+        let un_all = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, un)))?;
+        let ty = handle(intern_g(&mut g, GNode::GTypeOf(t)))?;
+        let ty_all = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, integer, ty)))?;
+        let neg = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(int), GArg::GInt(0xFFFF_FFFF_FFFF_FFFF)])))?;
+        let both_t = handle(intern_g(&mut g, GNode::GTuple(vec![aa, t])))?;
+        let both_all = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, integer, both_t)))?;
+        let tv: Vec<(Vec<u8>, u32, u32)> = vec![
+            (b"T".to_vec(), bottom, integer),
+            (b"T".to_vec(), int, real),
+            (b"T".to_vec(), int, any),
+            (b"T".to_vec(), bottom, any),
+        ];
+        // A free variable, outside every binder, shows its bounds where it stands.
+        let f0 = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let f1 = handle(intern_g(&mut g, GNode::Free(1)))?;
+        let f2 = handle(intern_g(&mut g, GNode::Free(2)))?;
+        let f3 = handle(intern_g(&mut g, GNode::Free(3)))?;
+        let ft = handle(intern_g(&mut g, GNode::GTuple(vec![int, f0])))?;
+        let fa = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(f0), GArg::GInt(3)])))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, upper), eq(b"AbstractArray{T, 3} where T<:Integer".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, plain), eq(b"AbstractArray{T, 3} where T".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, both), eq(b"AbstractArray{T, 3} where Int64<:T<:Real".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, lower), eq(b"AbstractArray{T, 3} where T>:Int64".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, two), eq(b"Tuple{T, S} where {S, T<:Integer}".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, paren), eq(b"AbstractArray{X, 3} where X<:(AbstractArray{S, 3} where S<:Integer)".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, nested), eq(b"AbstractArray{AbstractArray{T, 3} where T<:Integer, 3}".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, va_all), eq(b"Tuple{Vararg{T}} where T".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, va1_all), eq(b"Tuple{Int64, Vararg{T}} where T".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, un_all), eq(b"Union{Int64, AbstractArray{T, 3}} where T".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, ty_all), eq(b"Type{T} where T<:Integer".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, neg), eq(b"AbstractArray{Int64, -1}".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, both_all), eq(b"Tuple{AbstractArray{T, 3}, T} where T<:Integer".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, f0), eq(b"T<:Integer".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, f1), eq(b"Int64<:T<:Real".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, f2), eq(b"T>:Int64".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, f3), eq(b"T".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, ft), eq(b"Tuple{Int64, T<:Integer}".to_vec()));
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, fa), eq(b"AbstractArray{T<:Integer, 3}".to_vec()));
+        Ok(())
+    }).finish()
+}
