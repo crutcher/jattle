@@ -27,6 +27,8 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
     (`scopes_let`); `end` and `begin` in an index (`index_end`, #417); tuples and ranges ordered (`tuple_order`, #419); soft-scope warnings at their first assignment (`soft_scope`, #367); and the errors `BoundsError` (`bounds_error`, `destructure_error`) a lowering
     error after what runs before it (`lowering_error`); and an unassigned local's `UndefVarError`, which names local scope (`undef_local`, #570). None uses a string literal: strings are M10's.
 
+  A program that warns also has a `.merged` file, which `tools/python/binary_check.py` uses: Julia's
+  output with both streams in one pipe, in order (#957).
   Each `.out` file is the status line, then the warnings (none for most), then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the

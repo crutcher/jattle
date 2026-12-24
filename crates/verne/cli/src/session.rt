@@ -2,7 +2,8 @@
 //! binary's `main` to perform. `session` does no IO, so what it returns is all that it does.
 
 use crate::paths::{resolve, shown};
-use crate::{exit_code, interpret_line, stderr_of};
+use crate::{exit_code, interpret_trace, render_log, stderr_report};
+use eval::process::{Event, Stream};
 use utf8::valid_text;
 
 ghost { use Rattle.cli.specs.Session as ss };
@@ -36,19 +37,35 @@ fn fail(message: &[u8], out: &mut Vec<Effect>)
     out.push(Effect::Exit(1));
 }
 
-/// A file run (`ss.ran`): what it printed, then the log records and the ending's report, then the
-/// status.
+/// What the run did, as effects, in order (`ss.effects_of`).
+fn effects_of(sh: &[u8], src: &[u8], trace: &[Event], out: &mut Vec<Effect>)
+    ensures { out.new ≡ out.old ++ ss.effects_of sh.now src.now trace.now }
+{
+    for e in trace {
+        match e {
+            Event::Write(Stream::Stdout, bytes) => out.push(Effect::Write(1, copied(bytes))),
+            Event::Write(Stream::Stderr, bytes) => out.push(Effect::Write(2, copied(bytes))),
+            Event::Log(l) => {
+                let mut line: Vec<u8> = Vec::new();
+                render_log(sh, src, l, &mut line);
+                out.push(Effect::Write(2, line));
+            }
+            Event::Uncaught(_) => {}
+        }
+    }
+}
+
+/// A file run (`ss.ran`): what it did, in order, then the ending's report, then the status.
 fn ran(full: &[u8], sh: &[u8], src: &[u8], out: &mut Vec<Effect>)
     ensures { out.new ≡ out.old ++ ss.ran full.now sh.now src.now }
 {
-    let mut printed: Vec<u8> = Vec::new();
+    let mut trace: Vec<Event> = Vec::new();
     let mut line: Option<usize> = None;
-    let mut logs = Vec::new();
-    let ending = interpret_line(src, &mut printed, &mut line, &mut logs);
+    let ending = interpret_trace(src, &mut trace, &mut line);
+    effects_of(sh, src, &trace, out);
     let mut err: Vec<u8> = Vec::new();
-    stderr_of(full, sh, src, &ending, &line, &logs, &mut err);
+    stderr_report(full, sh, src, &ending, &line, &mut err);
     let code = exit_code(&ending);
-    out.push(Effect::Write(1, printed));
     out.push(Effect::Write(2, err));
     out.push(Effect::Exit(code));
 }
