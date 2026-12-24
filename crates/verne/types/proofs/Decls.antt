@@ -4,16 +4,16 @@ mod Decls ⦃this_target : ThisTarget⦄ where
 -- Declarations (#25): the builtins' names, and nominal subtyping's walk up the supertypes.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
 from native.Bool use eqb
-from native.List use length, take, drop, drop-drop, get_elem?, get_elem?-eq-none
+from native.List use length, take, drop, drop-drop, get_elem?, get_elem?-eq-none, get_or, get_elem?-eq-get_or, get_or-eq_default
 from std.Bool use Bool, cond, true, false, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌, map, map-append, append_assoc
 from std.Option use some, none
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from std.Logic use inl, inr
 from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, at_drop
-from Rattle.types.crate.needs use builtin-loop-k-preserved-goal, nominal_le-returns-then-i-len-goal
-from Rattle.types.specs use reaches, nominal_le
-from Rattle.types.types use Decl, builtins-NAMES
+from Rattle.types.crate.needs use builtin-loop-k-preserved-goal, nominal_le-returns-then-i-len-goal, at-returns-goal, builtins-loop-i-preserved-goal
+from Rattle.types.specs use reaches, nominal_le, builtin, builtins, builtins_from
+from Rattle.types.types use Decl, builtins-NAMES, builtins-COUNT
 
 -- An element of a list's tail, by its index in the list.
 pub at-drop : {A : Type 0} (l : List A) (s k : ℕ) → get_elem? (drop s l) k ≡ get_elem? l (s + k)
@@ -22,7 +22,7 @@ at-drop l s k = sym (at_drop (drop s l) k) ∙ ap (λ x. get_elem? x 0) (drop-dr
 pub builtin-loop-k-preserved {𝓁} : builtin-loop-k-preserved-goal {𝓁}
 builtin-loop-k-preserved known =
   let inv = known.loop-k.invariant in
-  let start = known.if-i-len.start in
+  let start = known.start.result in
   let k = known.loop-k.k in
   let x = known.element-value.value in
   let at : get_elem? (drop start builtins-NAMES) k ≡ some x = at-drop builtins-NAMES start k ∙ known.element-value.is in
@@ -45,3 +45,39 @@ nominal_le-returns-then-i-len known =
   let ne : eqb cur known.args.b ≡ false = grind (known.if-cur-b.is) in
   let pos : 0 < known.loop-cur.fuel = grind (known.if-fuel-eq0.is) in
   grind (known.loop-cur.invariant.1, reaches-out known.loop-cur.fuel ds cur known.args.b pos ne out)
+
+-- `at` (#1224): inside the table, the element is `get_or`'s; past its end, the default is.
+pub at-returns {𝓁} : at-returns-goal {𝓁}
+at-returns known =
+  let t = known.args.table.now in
+  let i = known.args.i in
+  let d = known.args.default in
+  elim known.if-i-len.branch [
+    | inl way ↦
+        let inside : i < length t = grind (way.if-i-len.is, known.len.ensures.value) in
+        grind (way.element-table.is, way.value-is, get_elem?-eq-get_or t d {n = i} inside)
+    | inr way ↦
+        let past : length t ≤ i = grind (way.if-i-len.is, known.len.ensures.value) in
+        grind (get_or-eq_default t d {n = i} past)
+  ]
+
+-- The builtins' loop (#1224): `builtin i` is a large record now, so the step is composed by hand
+-- rather than searched, and `builtin` is never unfolded.
+pub builtins-loop-i-preserved {𝓁} : builtins-loop-i-preserved-goal {𝓁}
+builtins-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let i = known.loop-i.i in
+  let n = builtins-COUNT - (i + 1) in
+  let cnt : builtins-COUNT - i ≡ suc n = omega only (known.loop-i-test.is) in
+  let nexti : suc i ≡ i + 1 = omega in
+  let step : builtins_from (builtins-COUNT - i) i ≡ builtin i ∷ builtins_from n (i + 1) =
+    ap (λ m. builtins_from m i) cnt ∙ ap (λ j. builtin i ∷ builtins_from n j) nexti in
+  let pushed : known.borrow-push.new ≡ known.loop-i.out ++ (builtin i ∷ []) =
+    known.push.ensures.value ∙ ap (λ b. known.loop-i.out ++ (b ∷ [])) known.builtin.ensures.value in
+  let rest : known.borrow-push.new ++ builtins_from n (i + 1) ≡ builtins =
+    ap (λ o. o ++ builtins_from n (i + 1)) pushed
+    ∙ append_assoc known.loop-i.out (builtin i ∷ []) (builtins_from n (i + 1))
+    ∙ ap (λ r. known.loop-i.out ++ r) (sym step)
+    ∙ inv.1 in
+  (omega only (known.loop-i-test.is, known.i.is), grind only (rest, known.i.is))
+
