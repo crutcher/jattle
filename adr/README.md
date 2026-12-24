@@ -8,6 +8,11 @@ number, which says what the case was and how the decision applies.
 A decision is changed by a new one that replaces it, and never by editing the old one. Cases are
 added as they come, and a case file may update its own status; only a decision's text is frozen.
 
+The decision is distinct from the machinery that enforces it. Where a decision names a tool or a library
+(a check in presubmit, a crate, a script), the reference is kept current as the machinery moves or is
+ported: that is upkeep, not a change of the decision. `tools/typescript/src/adr_refs.ts`, in presubmit,
+checks that every path an ADR names exists.
+
 | Number | Decision | Status |
 |---|---|---|
 | [0001](0001-fix-proven-julia-bugs/README.md) | Verne may fix a proven bug in Julia instead of copying it | Accepted |

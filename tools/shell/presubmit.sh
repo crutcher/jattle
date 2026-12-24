@@ -164,6 +164,10 @@ tools/shell/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_chec
 tail -1 /tmp/spec_check.$$
 rm -f /tmp/spec_check.$$
 
+step "Every path an ADR names exists (adr/README.md)"
+bun tools/typescript/src/adr_refs.ts || fail "an ADR names machinery that moved: keep its reference current"
+echo "all of them"
+
 step "ADR 0001's fixed cases are written up, tabled and cited (#142)"
 python3 tools/python/adr_cases.py --check || fail "tools/python/adr_cases.py --check found a case out of step"
 

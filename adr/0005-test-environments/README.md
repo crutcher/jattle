@@ -33,7 +33,7 @@ the code's contracts allow, turns the test into a theorem.
 
 ## Consequences
 
-- `tools/python/check_names.py`, in presubmit, keeps a bare check name out of docs and sources.
+- `tools/typescript/src/check_names.ts`, in presubmit, keeps a bare check name out of docs and sources.
 - The tightening review records the count of checks by rung, per crate.
 - Test helpers that `assert!` become `Result`-returning helpers, shared per crate (as `types`'
   `src/testing.rt`).
