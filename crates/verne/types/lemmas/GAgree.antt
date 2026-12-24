@@ -230,18 +230,30 @@ pin_vals st ds (Ty c) w = memA st ds w c ≡ true
 pin_vals st ds (Declared d) w = in_decl st ds w d ≡ true
 pin_vals st ds p w = ⊥
 
--- Pin `q` of binder `k` agrees with `σ`: a type parameter with the values `σ` gives `k`.
+-- `p` is among the list.
+abbrev pub PIn : Param → List Param → Type 0
+PIn p [] = ⊥
+PIn p (q ∷ qs) = (p ≡ q) ⊎ PIn p qs
+
+-- `p` is a parameter of one of the declarations: where every pin comes from.
+abbrev pub DeclParam : List Decl → Param → Type 0
+DeclParam ds p = (e : ℕ) × (de : Decl) × (get_elem? ds e ≡ some de) × PIn p (Decl.params de)
+
+-- Pin `q` of binder `k` agrees with `σ`: a declaration's type parameter with the values `σ` gives `k`.
 abbrev pub PinOk : List Node → List Decl → List ℕ → ℕ → Param → Type 0
 PinOk st ds σ k q = (is_type_param q ≡ true) × ((w : Value) → valid ds w ≡ true → Iff (pin_vals st ds q w) (in_bv st ds σ k w))
+  × DeclParam ds q
 
 -- A state agrees with `σ`: an entry per binder, and every pin agrees.
 abbrev pub Agrees : List Node → List Decl → List ℕ → sm.Cons → Type 0
 Agrees st ds σ s = (length s.0 ≡ length σ) × (length s.1 ≡ length σ)
   × ((k : ℕ) (q : Param) → get_elem? s.0 k ≡ some (some q) → PinOk st ds σ k q)
 
--- A store premise of completeness: type parameters with the same values are the same parameter.
+-- A store premise of completeness: declarations' type parameters with the same values are the same
+-- parameter. (Over every parameter it would fail: an out-of-range `Ty a` has no values, and isn't
+-- `teq` to itself.)
 abbrev pub PinsDecide : List Node → List Decl → Type 0
-PinsDecide st ds = (p q : Param) → is_type_param p ≡ true → is_type_param q ≡ true
+PinsDecide st ds = (p q : Param) → DeclParam ds p → DeclParam ds q → is_type_param p ≡ true → is_type_param q ≡ true
   → ((w : Value) → valid ds w ≡ true → Iff (pin_vals st ds p w) (pin_vals st ds q w)) → same_param st ds p q ≡ true
 
 -- Binder `k` is pinned.
@@ -272,7 +284,7 @@ add_pin-agrees st ds dec0 σ k p kl ok s ag =
       let at : get_elem? s.0 k ≡ some (some yq.0) = hs.1 ∙ ap some yq.1 in
       let oq = ag.2 k yq.0 at in
       let same : same_param st ds yq.0 p ≡ true =
-        dec0 yq.0 p oq.0 ok.0 (λ w vw. (λ a. (ok.1 w vw).1 ((oq.1 w vw).0 a), λ b. (oq.1 w vw).1 ((ok.1 w vw).0 b))) in
+        dec0 yq.0 p oq.2 ok.2 oq.0 ok.0 (λ w vw. (λ a. (ok.1 w vw).1 ((oq.1 w vw).0 a), λ b. (oq.1 w vw).1 ((ok.1 w vw).0 b))) in
       let e : sm.add_pin st ds k p s ≡ (done tt, s) = grind (at, same) in
       (tt, ap (λ r. r.0) e, subst (λ r. Agrees st ds σ r.1 × Pinned r.1 k) (sym e) (ag, (yq.0, at)))
     | inr yn ↦
@@ -352,17 +364,17 @@ pinned_at-up g y s t p gr k e = pinned-up k s t (p k e) gr
 -- One flat parameter's node.
 pub param-node-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → PinsDecide st ds
     → (σ : List ℕ) (q : Param) (y : ℕ) (nd : gstore-GNode) → get_elem? g y ≡ some nd → flat_node (length σ) nd ≡ true
-    → is_type_param q ≡ true
+    → is_type_param q ≡ true → DeclParam ds q
     → ((w : Value) → valid ds w ≡ true → Iff (pin_vals st ds q w) (memG_node (λ s u j. memG f st ds g ρ s u j) st ds g ρ σ w nd))
     → Triple (Agrees st ds σ) (sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds true q nd) (λ u t. Agrees st ds σ t × PinnedAt g y t)
-param-node-agrees f st ds g ρ dec0 σ q y (Closed c) at fl tq H =
+param-node-agrees f st ds g ρ dec0 σ q y (Closed c) at fl tq dq H =
   triple-ret (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinnedAt g y t) tt (λ s a. (a, λ k e. absurd (grind (at, e))))
-param-node-agrees f st ds g ρ dec0 σ q y (BVar k) at fl tq H =
+param-node-agrees f st ds g ρ dec0 σ q y (BVar k) at fl tq dq H =
   triple-conseq (Agrees st ds σ) (Agrees st ds σ) (λ u t. Agrees st ds σ t × Pinned t k) (λ u t. Agrees st ds σ t × PinnedAt g y t)
     (sm.add_pin st ds k q) (λ s a. a)
     (λ u t r. (r.0, λ k2 e. let kk : k2 ≡ k = grind (at, e) in subst (λ i. Pinned t i) (sym kk) r.1))
-    (add_pin-agrees st ds dec0 σ k q (grind (fl)) (tq, H))
-param-node-agrees f st ds g ρ dec0 σ q y nd at fl tq H = λ s a. absurd (grind (fl))
+    (add_pin-agrees st ds dec0 σ k q (grind (fl)) (tq, H, dq))
+param-node-agrees f st ds g ρ dec0 σ q y nd at fl tq dq H = λ s a. absurd (grind (fl))
 
 -- What `param_eqG` says of a parameter against an open type: a type parameter, with its values.
 pub param-type : (st : List Node) (ds : List Decl) (σ : List ℕ) (f : ℕ) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (q : Param) (y : ℕ)
@@ -384,11 +396,11 @@ param-iff st ds σ f g ρ (SymValue a) y pe w vw = absurd pe
 
 -- One flat parameter, matched invariantly: a closed type binds nothing, a binder is pinned to it.
 pub param-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → PinsDecide st ds
-    → (σ : List ℕ) (q : Param) (y : ℕ) → ltb 0 f ≡ true → flat_arg (length σ) g (GTy y) ≡ true
+    → (σ : List ℕ) (q : Param) (y : ℕ) → DeclParam ds q → ltb 0 f ≡ true → flat_arg (length σ) g (GTy y) ≡ true
     → param_eqG (λ s u j. memG f st ds g ρ s u j) st ds σ q (GTy y)
     → Triple (Agrees st ds σ) (sm.match_at f st ds g true q y) (λ u t. Agrees st ds σ t × PinnedAt g y t)
-param-agrees zero st ds g ρ dec0 σ q y pos fl pe = λ s a. absurd (grind (pos))
-param-agrees (suc f) st ds g ρ dec0 σ q y pos fl pe = elim (dec_opt (get_elem? g y)) [
+param-agrees zero st ds g ρ dec0 σ q y dq pos fl pe = λ s a. absurd (grind (pos))
+param-agrees (suc f) st ds g ρ dec0 σ q y dq pos fl pe = elim (dec_opt (get_elem? g y)) [
   | inl yy ↦
     let M : List ℕ → Value → ℕ → Type 0 = λ s u j. memG f st ds g ρ s u j in
     let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
@@ -397,7 +409,7 @@ param-agrees (suc f) st ds g ρ dec0 σ q y pos fl pe = elim (dec_opt (get_elem?
     let unf : (w : Value) → memG (suc f) st ds g ρ σ w y ≡ memG_node M st ds g ρ σ w yy.0 =
       λ w. ap (λ o. elim o [ | some x ↦ memG_node M st ds g ρ σ w x | none ↦ ⊥ ]) yy.1 in
     let fn : flat_node (length σ) yy.0 ≡ true = sym (ap (λ o. elim o [ | some x ↦ flat_node (length σ) x | none ↦ false ]) yy.1) ∙ fl in
-    let t = param-node-agrees f st ds g ρ dec0 σ q y yy.0 yy.1 fn (param-type st ds σ (suc f) g ρ q y pe)
+    let t = param-node-agrees f st ds g ρ dec0 σ q y yy.0 yy.1 fn (param-type st ds σ (suc f) g ρ q y pe) dq
       (λ w vw. let i = param-iff st ds σ (suc f) g ρ q y pe w vw in
         (λ a. subst (λ T. T) (unf w) (i.0 a), λ b. i.1 (subst (λ T. T) (sym (unf w)) b))) in
     subst (λ m. Triple (Agrees st ds σ) m (λ u t. Agrees st ds σ t × PinnedAt g y t)) (sym mp) t
@@ -411,17 +423,18 @@ PinsArgs g xs t = (k : ℕ) → inv_args g k xs → Pinned t k
 -- A type name's flat parameters, matched one by one against an instance's: each binder among them
 -- is pinned.
 pub params-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → PinsDecide st ds
-    → (σ : List ℕ) (qs : List Param) (xs : List gstore-GArg) → ltb 0 f ≡ true → flat_args (length σ) g xs ≡ true
+    → (σ : List ℕ) (qs : List Param) (xs : List gstore-GArg) → ((q : Param) → PIn q qs → DeclParam ds q) → ltb 0 f ≡ true
+    → flat_args (length σ) g xs ≡ true
     → params_eqG (λ s u j. memG f st ds g ρ s u j) st ds σ qs xs
     → Triple (Agrees st ds σ) (sm.match_params (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) qs xs) (λ u t. Agrees st ds σ t × PinsArgs g xs t)
-params-agrees f st ds g ρ dec0 σ [] [] pos fl pe =
+params-agrees f st ds g ρ dec0 σ [] [] dqs pos fl pe =
   triple-ret (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinsArgs g [] t) tt (λ s a. (a, λ k i. absurd i))
-params-agrees f st ds g ρ dec0 σ [] (x ∷ xs) pos fl pe = λ s a. absurd pe
-params-agrees f st ds g ρ dec0 σ (q ∷ qs) [] pos fl pe = λ s a. absurd pe
-params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GTy y ∷ xs) pos fl pe =
+params-agrees f st ds g ρ dec0 σ [] (x ∷ xs) dqs pos fl pe = λ s a. absurd pe
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) [] dqs pos fl pe = λ s a. absurd pe
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GTy y ∷ xs) dqs pos fl pe =
   let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
-  let first = param-agrees f st ds g ρ dec0 σ q y pos (and-l (flat_arg (length σ) g (GTy y)) (flat_args (length σ) g xs) fl) pe.0 in
-  let rest = params-agrees f st ds g ρ dec0 σ qs xs pos (and-r (flat_arg (length σ) g (GTy y)) (flat_args (length σ) g xs) fl) pe.1 in
+  let first = param-agrees f st ds g ρ dec0 σ q y (dqs q (inl refl)) pos (and-l (flat_arg (length σ) g (GTy y)) (flat_args (length σ) g xs) fl) pe.0 in
+  let rest = params-agrees f st ds g ρ dec0 σ qs xs (λ q2 i. dqs q2 (inr i)) pos (and-r (flat_arg (length σ) g (GTy y)) (flat_args (length σ) g xs) fl) pe.1 in
   let carried = triple-carry Grows (PinnedAt g y) (pinned_at-up g y) (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinsArgs g xs t)
     (sm.match_params R qs xs) (keeps-match_params R (keeps-match_at f st ds g) qs xs) rest in
   let both = triple-bind (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinnedAt g y t) (λ u t. (Agrees st ds σ t × PinsArgs g xs t) × PinnedAt g y t)
@@ -429,12 +442,12 @@ params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GTy y ∷ xs) pos fl pe =
   triple-conseq (Agrees st ds σ) (Agrees st ds σ) (λ u t. (Agrees st ds σ t × PinsArgs g xs t) × PinnedAt g y t)
     (λ u t. Agrees st ds σ t × PinsArgs g (GTy y ∷ xs) t) (sm.match_params R (q ∷ qs) (GTy y ∷ xs)) (λ s a. a)
     (λ u t r. (r.0.0, λ k i. elim i [ | inl e ↦ r.1 k e | inr j ↦ r.0.1 k j ])) both
-params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GInt b ∷ xs) pos fl pe =
-  params-agrees f st ds g ρ dec0 σ qs xs pos (and-r (flat_arg (length σ) g (GInt b)) (flat_args (length σ) g xs) fl) pe.1
-params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GBool b ∷ xs) pos fl pe =
-  params-agrees f st ds g ρ dec0 σ qs xs pos (and-r (flat_arg (length σ) g (GBool b)) (flat_args (length σ) g xs) fl) pe.1
-params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GSym b ∷ xs) pos fl pe =
-  params-agrees f st ds g ρ dec0 σ qs xs pos (and-r (flat_arg (length σ) g (GSym b)) (flat_args (length σ) g xs) fl) pe.1
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GInt b ∷ xs) dqs pos fl pe =
+  params-agrees f st ds g ρ dec0 σ qs xs (λ q2 i. dqs q2 (inr i)) pos (and-r (flat_arg (length σ) g (GInt b)) (flat_args (length σ) g xs) fl) pe.1
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GBool b ∷ xs) dqs pos fl pe =
+  params-agrees f st ds g ρ dec0 σ qs xs (λ q2 i. dqs q2 (inr i)) pos (and-r (flat_arg (length σ) g (GBool b)) (flat_args (length σ) g xs) fl) pe.1
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GSym b ∷ xs) dqs pos fl pe =
+  params-agrees f st ds g ρ dec0 σ qs xs (λ q2 i. dqs q2 (inr i)) pos (and-r (flat_arg (length σ) g (GSym b)) (flat_args (length σ) g xs) fl) pe.1
 
 -- ---- The match agrees
 
@@ -790,7 +803,7 @@ match-node-agrees f st ds g ρ sp σ ih c v0 F (App w xs) fr cc m mg =
   let m2 : sm.match_app R ds w (Nominal ns.0) xs ≡ sm.match_decl R (get_elem? ds mg.0) xs =
     ap (λ o. elim o [ | some e ↦ sm.match_decl R (get_elem? ds e) xs | none ↦ sm.fail_m ]) anc in
   let m3 : sm.match_decl R (get_elem? ds mg.0) xs ≡ sm.match_params R (Decl.params mg.1) xs = ap (λ o. sm.match_decl R o xs) mg.2 in
-  let pa = params-agrees f st ds g ρ sp.4 σ (Decl.params mg.1) xs pos fl mg.4 in
+  let pa = params-agrees f st ds g ρ sp.4 σ (Decl.params mg.1) xs (λ q i. (mg.0, mg.1, mg.2, i)) pos fl mg.4 in
   let t2 = triple-conseq (Agrees st ds σ) (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinsArgs g xs t) (NodePost st ds f g σ c (App w xs))
     (sm.match_params R (Decl.params mg.1) xs) (λ s ag. ag)
     (λ u t r. (r.0, λ v mv k i. r.1 k i, λ v mv k w2 i. absurd i)) pa in
