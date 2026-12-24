@@ -26,6 +26,8 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
 
 ## How it is checked
 
+- **Tests** (`src/main.rt`, #1189): `home_tags` gives no tags for a path under a directory that doesn't
+  exist, whatever `HOME` is. The test is unconfined, as the host is, so it returns its verdict.
 - **Proved never to panic,** and memory safe: every function is `#[never_panics]`, and the build
   checks them.
 - **What it does is `cli::session`'s** (#313): a pseudo-main with no IO, proved to give every effect

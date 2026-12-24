@@ -24,8 +24,6 @@ export const HOMES: Record<string, string> = {
 
 /** Crates without tests yet (#1189). */
 export const PENDING: string[] = [
-  "crates/verne/cli/verne",
-  "tests/driver/outcome",
 ];
 
 export type Pkg = { pkg: string; build: string; src: string };

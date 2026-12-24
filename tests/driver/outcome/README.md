@@ -22,6 +22,8 @@ run `tools/python/difftest.py eval` or `lower`.
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): each kind of outcome and the word and printed-text writers, as
+  the difftest reads them. The test target is `driver_outcome_test_unproved`.
 - **Unproved,** with no tests of its own.
 - **Through the drivers:** `eval`'s and `lower`'s differential tests write every answer through
   `put_outcome` and compare it with Julia's; a bug here shows as a difference in both at once.
