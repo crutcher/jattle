@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import type { Crate } from "./ladder.ts";
+import { CHECK_NAMES } from "./checks.ts";
 
 // ---- Text: literals and checks
 
@@ -50,8 +51,10 @@ export function literalLines(text: string): string[] {
   return out;
 }
 
-const CHECK = /(?:expect|verify)_\w+_pure!|prove_\w+!|log\.expect\(/;
-const CHECK_LINE = /((?:expect|verify)_\w+_pure!|prove_\w+!|log\.expect\()[^\n]*/g;
+// Every check in checks.ts's table, and a runner log's own `expect`.
+const CHECK_ALT = `(?:${CHECK_NAMES.join("|")})!|log\\.expect\\(`;
+const CHECK = new RegExp(CHECK_ALT);
+const CHECK_LINE = new RegExp(`(${CHECK_ALT})[^\\n]*`, "g");
 
 /** The multiset of `text`'s check lines. */
 export function checks(text: string): Map<string, number> {
@@ -130,14 +133,17 @@ export function named(output: string): Set<string> {
   return out;
 }
 
-/** For each file, the lines the build's goals are on (each goal under its error's `-->` file). */
-export function goalLines(output: string): Map<string, Set<number>> {
+/**
+ * For each file, the lines of the build's goals that `goal` matches (its group 1 is the line), each
+ * under its error's `-->` file. By default every goal.
+ */
+export function goalLines(output: string, goal: RegExp = /^\s+goal .*, line (\d+)\s*:/): Map<string, Set<number>> {
   const out = new Map<string, Set<number>>();
   let file: string | null = null;
-  for (const line of output.split("\n")) {
+  for (const line of output.replace(ANSI, "").split("\n")) {
     const at = /^\s*-->\s+([^:\s]+):\d+:\d+/.exec(line);
     if (at) { file = at[1] ?? null; continue; }
-    const g = /^\s+goal .*, line (\d+)\s*:/.exec(line);
+    const g = goal.exec(line);
     if (g && file !== null) {
       const set = out.get(file) ?? new Set<number>();
       set.add(Number(g[1]));

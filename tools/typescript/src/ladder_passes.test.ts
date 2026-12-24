@@ -97,3 +97,10 @@ test("strictMapped maps each output line to its original, and splitText splits b
   expect(r.text).toContain(".and(Env::new().check_partial(");
   expect(unsafeRewrite(t, r.text)).toBeNull();
 });
+
+test("a rewrite that drops a check of any rung is unsafe, _why and _io included", () => {
+  const before = "verify_that_why!(why, x, eq(1)) && verify_that_why!(why, y, eq(2))\nexpect_that_io!(&mut r, z, eq(3));";
+  expect(unsafeRewrite(before, "verify_that_why!(why, x, eq(1))\nexpect_that_io!(&mut r, z, eq(3));")).toContain("appears 0 times");
+  expect(unsafeRewrite(before, "verify_that_why!(why, x, eq(1)) && verify_that_why!(why, y, eq(2))")).toContain("appears 0 times");
+});
+
