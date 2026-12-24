@@ -1,0 +1,227 @@
+-- The decision as the store grows (#1302, for #1230 layer 4d).
+--
+-- `values` and `check` intern as they go, so completeness carries facts about old handles from a store to
+-- the one it grows into. The decision's equality `teq` reads a type's atoms up to `bound store`, which
+-- grows with the store. This file shows the answer does not depend on that bound, once it is past the
+-- store's widest node (`is_sub_by`, `bound-indep`).
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌+◌, ◌*◌, ◌≤◌
+from native.Bool use ltb
+from native.List use length, get_elem?, get_elem?-eq-none
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.types.types use Node, Decl, TypeOf, builtins-TYPEOFBOTTOM
+from native.Bool use eqb
+from std.List use map
+from Rattle.types.specs.Sets use Value, member, mem, valid, subtype, WellFormed, parts_below, has
+from Rattle.types.specs.Atoms use Atom, atyp, anom, atoms_node, bound, deep, teq, atoms, cover, cover_by, covers_node, is_sub, Declared, witness, all_covered
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Atoms use atoms-has, atoms-sound, atoms-ok, atoms-long, witness-in, witness-valid,
+    cover-sound, cover-complete, covered-at, covered-intro, bounded, Bounded, pbelow, pbelow-mono, TransB, ReflB, EQ
+from Rattle.types.specs.Lemmas.Fuel use ladder, ladder-sq, atoms-below, node-atoms-cong, node-cov-cong, atoms-stab, cover-stab, eq-stab,
+    all_covered-cong
+from Rattle.types.specs.Lemmas.Atoms use widest-at, In
+from Rattle.types.specs.Lemmas.Stable use Prefix, member_kinds-ext, lt-some, prefix-len
+from Rattle.types.specs.Lemmas.Decision use member-none, some-lt, mem-deep, cover-deep-teq, teq-out, atoms-range, clip, clip-valid,
+    clip-below, member-clip
+from Rattle.types.specs.Lemmas.Equal use teq-refl, trans-below
+
+-- `is_sub` with the atoms read up to bound `B`.
+abbrev pub is_sub_by : List Node → List Decl → ℕ → ℕ → ℕ → Bool
+is_sub_by store ds B a b = all_covered (λ p. cover (deep store) store ds p b) (atoms (length store) B store a)
+
+-- Sound at any bound.
+pub is_sub_by-sound : (store : List Node) (ds : List Decl) (B a b : ℕ) → WellFormed store → DeclsOk ds
+    → TransB (teq store ds) (teq store ds) (suc (length store)) → is_sub_by store ds B a b ≡ true → subtype (teq store ds) store ds a b
+is_sub_by-sound store ds B a b wf ok tr h v okv ma =
+    let L = length store in
+    let e = teq store ds in
+    let v' = clip L v in
+    let cl : (k : ℕ) → mem e store ds v' k ≡ mem e store ds v k = λ k. member-clip e L store ds L (teq-out store ds) v k in
+    let ma' : mem e store ds v' a ≡ true = cl a ∙ ma in
+    let okv' : valid ds v' ≡ true = clip-valid ds L v ∙ okv in
+    let r = atoms-has e L B store ds a v' ma' in
+    let al : a < L = atoms-range L B store a r.0 r.1 in
+    let pb : pbelow L r.0 ≡ true = pbelow-mono a L (grind (al)) r.0 (atoms-below L B store wf a r.0 r.1) in
+    let cv = covered-at (λ p. cover (deep store) store ds p b) (atoms L B store a) r.0 h r.1 in
+    elim (dec_opt (get_elem? store b)) [
+      inl s ↦
+        let bl : b < L = some-lt store b s.0 s.1 in
+        let cv' : cover_by e (deep store) store ds r.0 b ≡ true = sym (cover-deep-teq store ds wf b bl r.0 pb) ∙ cv in
+        let mb : member e (deep store) store ds v' b ≡ true =
+          cover-sound e (deep store) store ds (suc L) wf ok tr r.0 b v' (clip-below L v) (pbelow-mono L (suc L) (grind) r.0 pb) (grind (bl))
+            okv' cv' r.2 in
+        sym (cl b) ∙ sym (mem-deep e store ds wf v' b (get_elem? store b) refl) ∙ mb
+    | inr nn ↦
+        let c0 : cover (deep store) store ds r.0 b ≡ false =
+          ap (λ o. elim o [ | some x ↦ covers_node (λ q k. cover (length store * suc (length store)) store ds q k) (EQ (length store * suc (length store)) store ds) (λ u. member_kinds store u) ds r.0 x | none ↦ false ]) nn in
+        absurd (grind (cv, c0))
+    ]
+
+-- Complete at any bound past the store's widest node.
+pub is_sub_by-complete : (store : List Node) (ds : List Decl) (B a b : ℕ) → Bounded store B → WellFormed store → Declared store ds
+    → ReflB (teq store ds) (length store) → subtype (teq store ds) store ds a b → is_sub_by store ds B a b ≡ true
+is_sub_by-complete store ds B a b bd wf decl rf sub =
+    let L = length store in
+    let e = teq store ds in
+    covered-intro (λ p. cover (deep store) store ds p b) (atoms L B store a) (λ p i.
+      let al : a < L = atoms-range L B store a p i in
+      let pb : pbelow L p ≡ true = pbelow-mono a L (grind (al)) p (atoms-below L B store wf a p i) in
+      let wv = witness-valid ds p (atoms-ok L B store ds decl a p i) in
+      let wa = atoms-sound e L B store ds a p (witness p) i wv (witness-in e ds L rf p pb) in
+      let wb : mem e store ds (witness p) b ≡ true = sub (witness p) wv wa in
+      elim (dec_opt (get_elem? store b)) [
+        inl s ↦
+          let bl : b < L = some-lt store b s.0 s.1 in
+          cover-deep-teq store ds wf b bl p pb
+            ∙ cover-complete e (deep store) store ds B bd p b (atoms-long L B store a p i)
+                (mem-deep e store ds wf (witness p) b (get_elem? store b) refl ∙ wb)
+      | inr nn ↦ absurd (grind (wb, member-none e L store ds (witness p) b nn))
+      ])
+
+-- The answer is the same at any bound past the widest node.
+pub bound-indep : (store : List Node) (ds : List Decl) (B a b : ℕ) → Bounded store B → WellFormed store → DeclsOk ds → Declared store ds
+    → is_sub_by store ds B a b ≡ is_sub store ds a b
+bound-indep store ds B a b bd wf ok decl =
+    let tr = trans-below store ds wf ok decl (suc (length store)) in
+    let rf = teq-refl store ds wf decl in
+    elim (dec (is_sub_by store ds B a b)) [
+      | inl t ↦
+        let s = is_sub_by-sound store ds B a b wf ok tr t in
+        t ∙ sym (is_sub_by-complete store ds (bound store) a b (bounded store) wf decl rf s)
+      | inr f0 ↦ elim (dec (is_sub store ds a b)) [
+        | inl t2 ↦
+          let s = is_sub_by-sound store ds (bound store) a b wf ok tr t2 in
+          absurd (grind (f0, is_sub_by-complete store ds B a b bd wf decl rf s))
+        | inr f2 ↦ f0 ∙ sym f2
+      ]
+    ]
+
+-- ---- Atoms and covering, read in a store and in one it grows into
+
+pub atoms-node-ks : (a : ℕ → List Atom) (ks ks' : ℕ → List ℕ) (L h : ℕ) → ((u : ℕ) → u < h → ks u ≡ ks' u)
+    → (n : Node) → parts_below n h ≡ true → atoms_node a ks L n ≡ atoms_node a ks' L n
+atoms-node-ks a ks ks' L h kk (TypeOf t) b = ap (λ l. map (λ k. atyp k t) l) (kk t (grind (b)))
+atoms-node-ks a ks ks' L h kk n b = refl
+
+pub covers-node-ks : (c : Atom → ℕ → Bool) (e : ℕ → ℕ → Bool) (ks ks' : ℕ → List ℕ) (ds : List Decl) (h : ℕ)
+    → ((u : ℕ) → u < h → ks u ≡ ks' u) → (p : Atom) (n : Node) → parts_below n h ≡ true
+    → covers_node c e ks ds p n ≡ covers_node c e ks' ds p n
+covers-node-ks c e ks ks' ds h kk (atyp k t) (TypeOf s) b = ap (λ l. has k l && (eqb k builtins-TYPEOFBOTTOM || e t s)) (kk s (grind (b)))
+covers-node-ks c e ks ks' ds h kk (anom d) (TypeOf s) b = ap (λ l. eqb d builtins-TYPEOFBOTTOM && has builtins-TYPEOFBOTTOM l) (kk s (grind (b)))
+covers-node-ks c e ks ks' ds h kk p n b = refl
+
+-- An old handle's atoms are the same in the grown store, at the same fuel and bound.
+pub atoms-prefix : (f L : ℕ) (s F : List Node) → WellFormed s → Prefix s F → (h : ℕ) → h < length s → atoms f L F h ≡ atoms f L s h
+atoms-prefix zero L s F wf pre h hl = refl
+atoms-prefix (suc f) L s F wf pre h hl = elim (dec_opt (get_elem? s h)) [
+  | inl y ↦
+    let atF : get_elem? F h ≡ some y.0 = pre h hl ∙ y.1 in
+    let uF : atoms (suc f) L F h ≡ atoms_node (λ k. atoms f L F k) (λ t. member_kinds F t) L y.0 =
+      ap (λ o. elim o [ | some n ↦ atoms_node (λ k. atoms f L F k) (λ t. member_kinds F t) L n | none ↦ [] ]) atF in
+    let us : atoms (suc f) L s h ≡ atoms_node (λ k. atoms f L s k) (λ t. member_kinds s t) L y.0 =
+      ap (λ o. elim o [ | some n ↦ atoms_node (λ k. atoms f L s k) (λ t. member_kinds s t) L n | none ↦ [] ]) y.1 in
+    let pb : parts_below y.0 h ≡ true = wf h y.0 y.1 in
+    uF ∙ node-atoms-cong (λ k. atoms f L F k) (λ k. atoms f L s k) (λ t. member_kinds F t) L h
+          (λ k kl. atoms-prefix f L s F wf pre k (omega (kl, hl))) y.0 pb
+       ∙ atoms-node-ks (λ k. atoms f L s k) (λ t. member_kinds F t) (λ t. member_kinds s t) L h
+          (λ u ul. member_kinds-ext s F wf pre u (omega (ul, hl))) y.0 pb
+       ∙ sym us
+  | inr n0 ↦ absurd (lt-some s h hl n0)
+]
+
+-- Covering an old handle is the same in the grown store, at the same fuel from `E + h + 1`, when the
+-- equalities it nests agree from fuel `E`.
+pub cover-cross : (f E P H : ℕ) (s F : List Node) (ds : List Decl) → WellFormed s → Prefix s F
+    → ((g t u : ℕ) → E ≤ g → t < P → u < H → EQ g F ds t u ≡ EQ g s ds t u)
+    → (h : ℕ) → h ≤ H → h < length s → E + h + 1 ≤ f → (p : Atom) → pbelow P p ≡ true → cover f F ds p h ≡ cover f s ds p h
+cover-cross zero E P H s F ds wf pre eqa h hH hl lf p pb = absurd (omega (lf))
+cover-cross (suc f) E P H s F ds wf pre eqa h hH hl lf p pb = elim (dec_opt (get_elem? s h)) [
+  | inl y ↦
+    let atF : get_elem? F h ≡ some y.0 = pre h hl ∙ y.1 in
+    let uF : cover (suc f) F ds p h ≡ covers_node (λ q k. cover f F ds q k) (EQ f F ds) (λ u. member_kinds F u) ds p y.0 =
+      ap (λ o. elim o [ | some n ↦ covers_node (λ q k. cover f F ds q k) (EQ f F ds) (λ u. member_kinds F u) ds p n | none ↦ false ]) atF in
+    let us : cover (suc f) s ds p h ≡ covers_node (λ q k. cover f s ds q k) (EQ f s ds) (λ u. member_kinds s u) ds p y.0 =
+      ap (λ o. elim o [ | some n ↦ covers_node (λ q k. cover f s ds q k) (EQ f s ds) (λ u. member_kinds s u) ds p n | none ↦ false ]) y.1 in
+    let pbn : parts_below y.0 h ≡ true = wf h y.0 y.1 in
+    uF ∙ node-cov-cong (λ q k. cover f F ds q k) (λ q k. cover f s ds q k) (EQ f F ds) (EQ f s ds) (λ u. member_kinds F u) P h
+          (λ q k qb kl. cover-cross f E P H s F ds wf pre eqa k (omega (kl, hH)) (omega (kl, hl)) (omega (kl, lf)) q qb)
+          (λ t u tl ul. eqa f t u (omega (lf)) tl (omega (ul, hH)))
+          ds p pb y.0 pbn
+       ∙ covers-node-ks (λ q k. cover f s ds q k) (EQ f s ds) (λ u. member_kinds F u) (λ u. member_kinds s u) ds h
+          (λ u ul. member_kinds-ext s F wf pre u (omega (ul, hl))) p y.0 pbn
+       ∙ sym us
+  | inr n0 ↦ absurd (lt-some s h hl n0)
+]
+
+-- ---- `teq` and `is_sub` on old handles
+
+pub ladder-mono : (m n : ℕ) → m ≤ n → ladder m ≤ ladder n
+ladder-mono m zero le = let mz : m ≡ zero = omega (le) in subst (λ k. ladder k ≤ 0) (sym mz) (omega)
+ladder-mono m (suc n) le =
+  let cases : (m ≡ suc n) ⊎ (m ≤ n) = omega (le) in
+  elim cases [
+    | inl e ↦ subst (λ k. ladder k ≤ ladder (suc n)) (sym e) (omega)
+    | inr l ↦ let r = ladder-mono m n l in grind (r)
+  ]
+
+-- One direction of `EQ`.
+abbrev pub Sub : ℕ → List Node → List Decl → ℕ → ℕ → Bool
+Sub f S ds t u = all_covered (λ q. cover f S ds q u) (atoms (length S) (bound S) S t)
+
+-- What the grown store's decision gives on old handles below `m`, from fuel `ladder m`: the old one's.
+abbrev pub SubAgrees : ℕ → List Node → List Node → List Decl → Type 0
+SubAgrees m s F ds = (f t u : ℕ) → ladder m ≤ f → t < m → u < m → Sub f F ds t u ≡ is_sub s ds t u
+
+-- The old store's widest node is no wider than the grown one's.
+pub bounded-grown : (s F : List Node) → Prefix s F → Bounded s (bound F)
+bounded-grown s F pre h n at =
+  let hl : h < length s = some-lt s h n at in
+  let w = widest-at F h n (pre h hl ∙ at) in
+  omega (w)
+
+pub eq-agrees : (m : ℕ) (s F : List Node) (ds : List Decl) → WellFormed s → m ≤ length s → SubAgrees m s F ds
+    → (g t u : ℕ) → ladder m ≤ g → t < m → u < m → EQ g F ds t u ≡ EQ g s ds t u
+eq-agrees m s F ds wf ms sa g t u lg tl ul =
+  let st = eq-stab m s ds wf g (deep s) t u lg (grind (ladder-sq (length s), ladder-mono m (length s) ms)) tl ul in
+  grind (sa g t u lg tl ul, sa g u t lg ul tl, st)
+
+pub sub-agrees : (m : ℕ) (s F : List Node) (ds : List Decl) → WellFormed s → WellFormed F → Prefix s F → DeclsOk ds → Declared s ds
+    → m ≤ length s → SubAgrees m s F ds
+sub-agrees zero s F ds wf wfF pre ok decl ms f t u lf tl ul = absurd (omega (tl))
+sub-agrees (suc m) s F ds wf wfF pre ok decl ms f t u lf tl ul =
+  let ih = sub-agrees m s F ds wf wfF pre ok decl (omega (ms)) in
+  let tsl : t < length s = omega (tl, ms) in
+  let usl : u < length s = omega (ul, ms) in
+  let le : length s ≤ length F = prefix-len s F pre in
+  let at1 : atoms (length F) (bound F) F t ≡ atoms (length s) (bound F) s t =
+    atoms-stab (length F) (length s) (bound F) F wfF t (omega (tsl, le)) (omega (tsl))
+      ∙ atoms-prefix (length s) (bound F) s F wf pre t tsl in
+  let cv : (q : Atom) → In q (atoms (length s) (bound F) s t) → cover f F ds q u ≡ cover (deep s) s ds q u =
+    λ q i.
+      let pt : pbelow t q ≡ true = atoms-below (length s) (bound F) s wf t q i in
+      let pm : pbelow m q ≡ true = pbelow-mono t m (omega (tl)) q pt in
+      cover-cross f (ladder m) m m s F ds wf pre (eq-agrees m s F ds wf (omega (ms)) ih) u (omega (ul)) usl (grind (lf, ul)) q pm
+        ∙ cover-stab (ladder m) m m s ds wf (eq-stab m s ds wf) f (deep s) u (omega (ul)) q pm (grind (lf, ul))
+            (grind (ladder-sq (length s), ladder-mono m (length s) (omega (ms)), usl)) in
+  ap (λ l. all_covered (λ q. cover f F ds q u) l) at1
+    ∙ all_covered-cong (λ q. cover f F ds q u) (λ q. cover (deep s) s ds q u) (atoms (length s) (bound F) s t) cv
+    ∙ bound-indep s ds (bound F) t u (bounded-grown s F pre) wf ok decl
+
+-- The decision on old handles is the same in a store and in one it grows into.
+pub is_sub-ext : (s F : List Node) (ds : List Decl) → WellFormed s → WellFormed F → Prefix s F → DeclsOk ds → Declared s ds
+    → (t u : ℕ) → t < length s → u < length s → is_sub F ds t u ≡ is_sub s ds t u
+is_sub-ext s F ds wf wfF pre ok decl t u tl ul =
+  let le : length s ≤ length F = prefix-len s F pre in
+  sub-agrees (length s) s F ds wf wfF pre ok decl (omega) (deep F) t u
+    (grind (ladder-sq (length s), ladder-sq (length F), ladder-mono (length s) (length F) le)) tl ul
+
+pub teq-ext : (s F : List Node) (ds : List Decl) → WellFormed s → WellFormed F → Prefix s F → DeclsOk ds → Declared s ds
+    → (t u : ℕ) → t < length s → u < length s → teq F ds t u ≡ teq s ds t u
+teq-ext s F ds wf wfF pre ok decl t u tl ul =
+  let le : length s ≤ length F = prefix-len s F pre in
+  grind (is_sub-ext s F ds wf wfF pre ok decl t u tl ul, is_sub-ext s F ds wf wfF pre ok decl u t ul tl, tl, ul, le)
