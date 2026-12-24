@@ -34,7 +34,7 @@ of at most 7 choices.
 bazel test //crates/math/nat/laws:laws_test
 ```
 
-`laws` runs every property with `check_all!` at 500 cases, seed 1, so a run is reproducible. A
+`laws` runs every property with `check_all_pure!` on `testkit`'s runner at 500 cases, seed 1, so a run is reproducible. A
 failure prints `property NAME fails (seed 1, case K)`, the shrunk choices, the same stream as
 Rattle source to keep with `check_kept`, the values `note!` drew, and the `verify_that_why!` that
 failed with both sides.

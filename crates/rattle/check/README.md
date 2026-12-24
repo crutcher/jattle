@@ -42,7 +42,7 @@ A test of many properties is one call, each named by its struct:
 ```rust
 #[test]
 fn laws() -> u8 requires io { [] ≡ io.old } always io { ⊤ } {
-    check_all!(Config { cases: 500, seed: 1 }; AddsBack, Distributes, Multiplies)
+    check_all_io!(Config { cases: 500, seed: 1 }; AddsBack, Distributes, Multiplies)
 }
 ```
 
@@ -63,7 +63,7 @@ source, so they are reviewed with it, and need no file to read.
 | Module | What it holds |
 |---|---|
 | `gens` | `Gen<T>`, generators as values, and the combinators. |
-| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check` and `check_kept`, which print through a `Recorder`; `check_pure` and `check_kept_pure`, which write a failing case into a runner's `Log` and print nothing (#1016); the pure messages `falsified` and `kept_failure` they share; `falsify`; and the macro `check_all!`. |
+| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check` and `check_kept`, which print through a `Recorder`; `check_pure` and `check_kept_pure`, which write a failing case into a runner's `Log` and print nothing (#1016); the pure messages `falsified` and `kept_failure` they share; `falsify`; and the macros `check_all_pure!(log, config; …)`, for a runner's body, and `check_all_io!(config; …)`, through a `Recorder`. |
 
 ### `gens`: generators and combinators
 

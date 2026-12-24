@@ -21,3 +21,9 @@ test("a line about googletest is exempt", () => {
 test("a macro path is not a use", () => {
   expect(problems("a.rt", "$crate::expect_that!(x)")).toEqual([]);
 });
+
+test("check's bare check_all is an old name; its qualified forms pass", () => {
+  expect(problems("a.rt", "check_all!(cfg; A)")).toEqual(["a.rt:1: check_all!"]);
+  expect(problems("a.rt", "check_all_pure!(log, cfg; A); check_all_io!(cfg; A)")).toEqual([]);
+});
+
