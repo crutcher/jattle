@@ -241,6 +241,8 @@ belongs to.
 - **A stack's layer gets its own fixes.** A bug found while building a higher layer, in something a
   lower layer did, is fixed in that lower layer (amend it, `gh stack rebase`); then smoke-check every
   layer below the top. Fixed above, the lower layer failed its own smoke check (#784, spill 050).
+- **Chain a commit on the static check with `&&`, not `;`** (spill 061): `presubmit.sh --static; git
+  commit` commits whatever the check said. Write `presubmit.sh --static > LOG && git commit …`.
 - **A failed `gh stack init` leaves you on `main`,** and the commits that follow land there (2026-12-24:
   the branch name was taken by an old branch, and the output went to `/dev/null`). Never hide its
   output; check `git branch --show-current` before the first edit. Never commit to `main`.
