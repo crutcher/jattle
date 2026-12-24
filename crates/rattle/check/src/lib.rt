@@ -21,13 +21,14 @@
 //! ```
 
 #![targets("x86_64-linux")]
+#![total]
 #![never_panics]
 
 pub mod gens;
 
 pub use gens::{any_word, booleans, edgy, one_of, pick, vec_of, words, AnyWord, Booleans, Edgy, Gen, OneOf, Pick, VecOf, Words};
 
-pub use testkit::Recorder;
+pub use testkit::{Log, Recorder};
 use testkit::{Rng, Text};
 
 /// How many choices a case may make. Past it, every draw gives 0, which ends any generator that
@@ -207,19 +208,25 @@ fn with(stream: &[u64], at: usize, value: u64) -> Vec<u64> {
     out
 }
 
-/// The simplest failing stream that shrinking finds from `stream`, which fails.
+/// The most steps a shrink takes.
+pub const SHRINK_STEPS: u64 = 100000;
+
+/// The simplest failing stream that shrinking finds from `stream`, which fails. It takes at most
+/// `SHRINK_STEPS` steps, a bound far above what a shrink takes, which makes it total (ADR 0004).
 fn shrink<P: Property>(p: &P, stream: Vec<u64>) -> Vec<u64> {
     let mut best = stream;
-    let mut rounds = 0;
+    let mut rounds: u64 = 0;
     let mut better = true;
+    let mut budget: u64 = SHRINK_STEPS;
     while better && rounds < 100 {
         better = false;
         rounds += 1;
         // Delete blocks of choices, the largest first.
-        let mut size = 8;
+        let mut size: usize = 8;
         while size > 0 {
             let mut at = 0;
-            while at < best.len() {
+            while at < best.len() && budget > 0 {
+                budget -= 1;
                 let tried = without(&best, at, size);
                 let mut kept = false;
                 if let Some(found) = fails(p, &tried) {
@@ -238,7 +245,8 @@ fn shrink<P: Property>(p: &P, stream: Vec<u64>) -> Vec<u64> {
         // Make each choice as small as it can be: 0 if that fails, or else the least value that
         // fails, by halving the gap between one that passes and one that fails.
         let mut at = 0;
-        while at < best.len() {
+        while at < best.len() && budget > 0 {
+            budget -= 1;
             let v = best[at];
             if v > 0 {
                 let mut passes: u64 = 0;
@@ -289,8 +297,6 @@ pub fn falsify<P: Property>(p: &P, config: Config) -> Option<(Vec<u64>, u64)> {
     None
 }
 
-/// Checks `p` on `config.cases` generated cases. On a failure, it reports the shrunk case with its
-/// seed and its stream, and records the failure.
 /// A stream as Rattle source, `&[0x3, 0x0]`, to paste into a list of kept cases.
 fn push_stream(out: &mut Text, stream: &[u64]) {
     out.push(b"&[");
@@ -306,6 +312,56 @@ fn push_stream(out: &mut Text, stream: &[u64]) {
     out.push_byte(b']');
 }
 
+/// The failure message of kept case `i`, if it now fails: its index, its stream, and what the property
+/// wrote into `why`. Pure.
+pub fn kept_failure<P: Property>(name: &[u8], p: &P, case: &[u64], i: usize) -> Option<Text> {
+    let mut given: Vec<u64> = Vec::new();
+    given.extend_from_slice(case);
+    let mut c = Choices::replaying(given);
+    let mut why = Text::new();
+    if p.holds(&mut c, &mut why) {
+        return None;
+    }
+    let mut message = Text::new();
+    message.push(b"property ");
+    message.push(name);
+    message.push(b" fails on kept case ");
+    message.push_decimal(i as u64);
+    message.push(b": ");
+    push_stream(&mut message, case);
+    message.push(b"\n  ");
+    message.push_text(&why);
+    Some(message)
+}
+
+/// The failure message of `p` under `config`, if a case fails: the shrunk case with its seed and
+/// stream, ready to keep, and what the property wrote into `why` on it. Pure.
+pub fn falsified<P: Property>(name: &[u8], p: &P, config: Config) -> Option<Text> {
+    let (small, k) = falsify(p, config)?;
+    let mut again = Choices::replaying(small.clone());
+    let mut explained = Text::new();
+    p.holds(&mut again, &mut explained);
+    let mut message = Text::new();
+    message.push(b"property ");
+    message.push(name);
+    message.push(b" fails (seed ");
+    message.push_decimal(config.seed);
+    message.push(b", case ");
+    message.push_decimal(k);
+    message.push(b")\n  shrunk choices:");
+    let mut i = 0;
+    while i < small.len() {
+        message.push_byte(b' ');
+        message.push_hex(small[i]);
+        i += 1;
+    }
+    message.push(b"\n  to keep it, add to the property's kept cases (check_kept): ");
+    push_stream(&mut message, &small);
+    message.push(b"\n  ");
+    message.push_text(&explained);
+    Some(message)
+}
+
 /// Replays cases kept from earlier failures, each of which must now pass: a regression test that
 /// runs the same cases every time. Run it before `check`. A failing case is reported with its index
 /// and what the property wrote into `why`; `check`'s report prints a shrunk case's stream ready to
@@ -315,59 +371,45 @@ fn push_stream(out: &mut Text, stream: &[u64]) {
 /// check_kept(b"adds_back", &AddsBack, &[&[0x0, 0x1, 0x1, 0x0]], &mut recorder);
 /// check(b"adds_back", &AddsBack, Config::new(), &mut recorder);
 /// ```
+#[partial]
 pub fn check_kept<P: Property>(name: &[u8], p: &P, kept: &[&[u64]], recorder: &mut Recorder)
     always io { ⊤ }
 {
     let mut i = 0;
     while i < kept.len() {
-        let mut given: Vec<u64> = Vec::new();
-        given.extend_from_slice(kept[i]);
-        let mut c = Choices::replaying(given);
-        let mut why = Text::new();
-        if !p.holds(&mut c, &mut why) {
-            let mut message = Text::new();
-            message.push(b"property ");
-            message.push(name);
-            message.push(b" fails on kept case ");
-            message.push_decimal(i as u64);
-            message.push(b": ");
-            push_stream(&mut message, kept[i]);
-            message.push(b"\n  ");
-            message.push_text(&why);
+        if let Some(message) = kept_failure(name, p, kept[i], i) {
             recorder.fail(&message);
         }
         i += 1;
     }
 }
 
+/// Checks `p` on `config.cases` generated cases. On a failure, it reports the shrunk case with its
+/// seed and its stream, and records the failure.
+#[partial]
 pub fn check<P: Property>(name: &[u8], p: &P, config: Config, recorder: &mut Recorder)
     always io { ⊤ }
 {
-    if let Some((small, k)) = falsify(p, config) {
-        {
-            let mut again = Choices::replaying(small.clone());
-            let mut explained = Text::new();
-            p.holds(&mut again, &mut explained);
-            let mut message = Text::new();
-            message.push(b"property ");
-            message.push(name);
-            message.push(b" fails (seed ");
-            message.push_decimal(config.seed);
-            message.push(b", case ");
-            message.push_decimal(k);
-            message.push(b")\n  shrunk choices:");
-            let mut i = 0;
-            while i < small.len() {
-                message.push_byte(b' ');
-                message.push_hex(small[i]);
-                i += 1;
-            }
-            message.push(b"\n  to keep it, add to the property's kept cases (check_kept): ");
-            push_stream(&mut message, &small);
-            message.push(b"\n  ");
-            message.push_text(&explained);
-            recorder.fail(&message);
+    if let Some(message) = falsified(name, p, config) {
+        recorder.fail(&message);
+    }
+}
+
+/// `check_kept` for a runner's body (#1016): each failing kept case goes into `log`. Prints nothing.
+pub fn check_kept_pure<P: Property>(name: &[u8], p: &P, kept: &[&[u64]], log: &mut Log) {
+    let mut i = 0;
+    while i < kept.len() {
+        if let Some(message) = kept_failure(name, p, kept[i], i) {
+            log.fail(&message);
         }
+        i += 1;
+    }
+}
+
+/// `check` for a runner's body (#1016): a shrunk failing case goes into `log`. Prints nothing.
+pub fn check_pure<P: Property>(name: &[u8], p: &P, config: Config, log: &mut Log) {
+    if let Some(message) = falsified(name, p, config) {
+        log.fail(&message);
     }
 }
 

@@ -61,7 +61,9 @@ class MarksTest(unittest.TestCase):
         self.assertIn("#![never_panics]", found[1])
 
     def test_a_pending_mark_is_excused(self):
-        self.assertEqual(crate_docs.mark_problems("check", "#![never_panics]\n"), [])
+        with mock.patch.dict(crate_docs.PENDING_MARKS, {"pending_crate": ("#![total]",)}):
+            self.assertEqual(crate_docs.mark_problems("pending_crate", "#![never_panics]\n"), [])
+        self.assertEqual(len(crate_docs.mark_problems("pending_crate", "#![never_panics]\n")), 1)
 
 
 class ContainersTest(unittest.TestCase):

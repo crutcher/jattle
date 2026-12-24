@@ -48,7 +48,8 @@ with known differences): the corpus crate is made by
 
 ## How it is checked
 
-- **Proofs:** the runner is proved to slice only within its texts (through `testfiles`' spans).
+- **Proofs:** the crate is `#![total]` and `#![never_panics]`, each loop with a measure; the runner is
+  proved to slice only within its texts (through `testfiles`' spans).
 - **Tests:** the lexer's and parser's conformance (`//tests/conformance/lexer/check:lex_test`,
   `//tests/conformance/parser/check:parse_test`) run through it. A changed `.tokens` file was seen to
   fail with the file, the token, the byte and both windows; a known difference taken off the list

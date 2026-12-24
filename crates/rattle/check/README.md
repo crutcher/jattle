@@ -63,7 +63,7 @@ source, so they are reviewed with it, and need no file to read.
 | Module | What it holds |
 |---|---|
 | `gens` | `Gen<T>`, generators as values, and the combinators. |
-| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check`, `check_kept`, `falsify`, and the macro `check_all!`. |
+| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check` and `check_kept`, which print through a `Recorder`; `check_pure` and `check_kept_pure`, which write a failing case into a runner's `Log` and print nothing (#1016); the pure messages `falsified` and `kept_failure` they share; `falsify`; and the macro `check_all!`. |
 
 ### `gens`: generators and combinators
 
@@ -105,12 +105,15 @@ nothing more is known.
 
 ## How it is checked
 
-- **Proofs:** the generators' contracts (`gives`, the ranges of `word` and `draw`), with
-  `proofs/Invariants.antt`'s loop invariants.
+- **Proofs:** the crate is `#![total]` and `#![never_panics]` (ADR 0004): every loop has a measure, and
+  shrinking takes at most `SHRINK_STEPS` (100,000) steps, far above what a shrink takes, which bounds its
+  inner loops. Also the generators' contracts (`gives`, the ranges of `word` and `draw`), with
+  `proofs/Invariants.antt`'s loop invariants. A plant (a shrink loop without its step) is refused.
 - **Tests:** `crates/rattle/check/tests` (a package of its own, since its tests use `expect`, whose own
   tests use `check`) checks with `assert_that_panics!` that shrinking reaches the least failing case through
   each combinator: a list shrinks to its one least failing item, `edgy` finds its top edge and its least
-  power of two, `pick`, `one_of` and pairs shrink to their least.
+  power of two, `pick`, `one_of` and pairs shrink to their least; `check_pure` and `check_kept_pure`
+  write a failing case, and only that, into a `Log`.
 - **Mutation testing:** `tools/python/mutants.py check`.
 
 ## Pitfalls
