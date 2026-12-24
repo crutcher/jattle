@@ -44,6 +44,36 @@ If your `~/.bazelrc` uses a config that this repository doesn't define, such as
 `build --config=remote`, define it in `user.bazelrc` too, for example as
 `build:remote --show_timestamps`, or Bazel stops with "Config value 'remote' is not defined".
 
+## One cache for all your checkouts
+
+Bazel keeps what it built and proved for each checkout apart, so a new clone or worktree proves
+everything again. A shared disk cache avoids that. Put this in your `~/.bazelrc`:
+
+```
+build --disk_cache=~/.cache/bazel-disk
+build --guard_against_concurrent_changes=full
+build --experimental_disk_cache_gc_max_size=80G
+build --experimental_disk_cache_gc_idle_delay=1m
+```
+
+With it, a build of `//crates/verne/cli/verne:verne` in a second checkout of the same commit took 11
+seconds instead of about ten minutes, with 159 of 164 actions from the cache (on 16 vCPUs, while
+other work ran). After a change, Bazel still proves whatever depends on it.
+
+- `--guard_against_concurrent_changes=full` keeps a result out of the cache if one of its sources
+  changed while it was being made. By default Bazel looks only at this repository's sources, and not
+  at the Rattle checkout beside it.
+- Bazel trims the cache to the size given, oldest entries first, once one of its servers has been idle
+  for the delay. A `bazel shutdown` right after each build leaves no time for that. One commit of
+  Verne takes about 10 GB.
+- The cache is trusted: an entry stands for a proof that isn't run again. Share it between your own
+  checkouts, not with people whose builds you wouldn't trust. `--disk_cache=`, with no path, builds
+  without it.
+- Each checkout still has an output base of several GB. Run `bazel clean --expunge` in a worktree
+  before you remove it.
+- This is in `~/.bazelrc` and not in this repository's `.bazelrc`, since where to keep the cache, and
+  how much of it, is for each machine.
+
 ## Commands
 
 ```sh
