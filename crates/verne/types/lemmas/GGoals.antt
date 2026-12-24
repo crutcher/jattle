@@ -1,0 +1,405 @@
+-- `check`'s goals hold for the guess (#1230 layer 4d-v-c-2).
+--
+-- The match and the witnesses live in the store `s` the match ran in; `check` runs in a good store `F`
+-- grown from it. A subtype among `s`'s own handles, shown by values in `s`, holds by `is_sub` in `F`
+-- (`sub-lift`). A closed bound closes to its handle (`closed-close`). A binder's value that is the
+-- join of its closed lower bound and its parts is between the bounds when the bound and each part are
+-- below the upper bound (`join-bounds`).
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.types.types use Node, Decl, gstore-GNode, Closed, Find
+from Rattle.types.specs.Sets use Value, valid, WellFormed
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.GSets use memA, close_at
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Equal use is_sub-complete
+from Rattle.types.specs.Lemmas.Grow use is_sub-ext
+from Rattle.types.specs.Lemmas.GIntern use EachN, Ext, Good, good-prefix, FoldFacts
+from Rattle.types.types use All
+from Rattle.types.specs.GSets use memG, memG_node
+from Rattle.types.specs.GMatch use run, run_node, push_all, cov_at, cov_node, cov_list, cov_then, inv_at, inv_node
+from Rattle.types.specs.Sets use Values, vnil, vcons, tuple
+from Rattle.types.types use BVar, GTuple, GVararg, App, Nominal, Param, Ty, Declared
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.Sets use mem, member_node, valid_all, inst, foreign, tval, vbot, has
+from Rattle.types.specs.Atoms use teq
+from Rattle.types.specs.GSets use in_decl
+from Rattle.types.specs.GMatch use in_bv
+from Rattle.types.specs.Lemmas.Sets use mem-at
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.GSets use Iff
+from Rattle.types.specs.Lemmas.GIntern use PinFacts
+from Rattle.types.specs.Lemmas.GAgree use pin_vals, DeclParam, PIn
+from Rattle.types.specs.Lemmas.GrowMem use VRel, VRels, TeqAg, memA-rel, iff-eq, ParamsBelow, in_decl-rel, SBelow
+from Rattle.types.specs.Lemmas.GrowMem use vmap, proj, proj-ag, vrel-map-r, vrel-valid, memA-proj, Moves, memG-rel, cov-rel, inv-rel, GBelow
+from Rattle.types.specs.Lemmas.GTransport use SameOn, CovOn, transport
+from Rattle.types.specs.Lemmas.GSets use close-means
+from Rattle.types.specs.GSets use UniqueInstances
+from Rattle.types.specs.GMatch use Cons, frag, pin_of, covs_of
+from Rattle.types.specs.Lemmas.GAgree use Agrees, PinOk, Pinned, HasCov, PinsFor, CovsFor
+from Rattle.types.specs.Lemmas.GWitness use cov-in
+from Rattle.types.specs.Lemmas.Equal use is_sub-sound
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.types.specs.Lemmas.GRun use BinderOk, RunVals, Witnessed, fuel_after
+
+-- ---- From the match's store to the final one
+
+-- A subtype among `s`'s handles, by values in `s`, holds by `is_sub` in a good `F` grown from `s`.
+pub sub-lift : (F s : List Node) (ds : List Decl) → Good ds F → Ext s F → DeclsOk ds → (a b : ℕ) → a < length s → b < length s
+    → ((w : Value) → valid ds w ≡ true → memA s ds w a ≡ true → memA s ds w b ≡ true) → is_sub F ds a b ≡ true
+sub-lift F s ds gF e ok a b al bl sub =
+  let gs = good-prefix ds s F e gF in
+  is_sub-ext s F ds gs.0 gF.0 e.0 ok gs.1 a b al bl ∙ is_sub-complete s ds a b gs.0 gs.1 sub
+
+-- A closed node closes to its handle.
+pub closed-close : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (l x0 : ℕ) (F : List Node) (c : ℕ)
+    → get_elem? g l ≡ some (Closed x0) → close_at Find f ds g σ l F ≡ (done c, F) → c ≡ x0
+closed-close zero ds g σ l x0 F c at e = absurd (grind (e))
+closed-close (suc f) ds g σ l x0 F c at e = grind (e, at)
+
+pub each-zip : (A B C : ℕ → Type 0) → ((c : ℕ) → A c → B c → C c) → (cs : List ℕ) → EachN A cs → EachN B cs → EachN C cs
+each-zip A B C f [] a b = tt
+each-zip A B C f (c ∷ cs) a b = (f c a.0 b.0, each-zip A B C f cs a.1 b.1)
+
+-- ---- The join's bounds
+
+-- A value joined from the closed lower bound `x0` and the parts `cs` is above `x0`, and below `cu` when
+-- `x0` and each part are.
+pub join-bounds : (F s : List Node) (ds : List Decl) → Good ds F → Ext s F → DeclsOk ds → (x0 cu t : ℕ) (cs : List ℕ)
+    → x0 < length s → cu < length s → EachN (λ c. c < length s) cs → FoldFacts ds x0 cs t F
+    → ((w : Value) → valid ds w ≡ true → memA s ds w x0 ≡ true → memA s ds w cu ≡ true)
+    → EachN (λ c. (w : Value) → valid ds w ≡ true → memA s ds w c ≡ true → memA s ds w cu ≡ true) cs
+    → (is_sub F ds x0 t ≡ true) × (is_sub F ds t cu ≡ true)
+join-bounds F s ds gF e ok x0 cu t cs xl ul csl ff lu cov =
+  ( ff.0
+  , ff.2 cu (sub-lift F s ds gF e ok x0 cu xl ul lu)
+      (each-zip (λ c. c < length s) (λ c. (w : Value) → valid ds w ≡ true → memA s ds w c ≡ true → memA s ds w cu ≡ true)
+        (λ c. is_sub F ds c cu ≡ true) (λ c cl sub. sub-lift F s ds gF e ok c cu cl ul sub) cs csl cov) )
+
+-- ---- A binder's witnesses
+
+-- Membership needs fuel.
+pub fuel-pos : (f : ℕ) (ts : List ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (v : Value) (h : ℕ)
+    → memG (fuel_after f ts) s ds g ρ σ v h → 0 < f
+fuel-pos zero [] s ds g ρ σ v h m = absurd m
+fuel-pos zero (t ∷ ts) s ds g ρ σ v h m = absurd m
+fuel-pos (suc f) ts s ds g ρ σ v h m = omega
+
+-- A closed node's values.
+pub memG-closed : (f : ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (w : Value) (h x0 : ℕ)
+    → get_elem? g h ≡ some (Closed x0) → memG (suc f) s ds g ρ σ w h ≡ (memA s ds w x0 ≡ true)
+memG-closed f s ds g ρ σ w h x0 at =
+  ap (λ o. elim o [ | some n ↦ memG_node (λ s2 w2 k. memG f s ds g ρ s2 w2 k) s ds g ρ σ w n | none ↦ ⊥ ]) at
+
+pub witnessed-ts : (f : ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (v : Value)
+    (r : ℕ × ℕ × ℕ) (rs : List (ℕ × ℕ × ℕ)) (hb : ℕ) (ts : List ℕ)
+    → RunVals (suc f) s ds g ρ σ (r ∷ rs) ts → memG (fuel_after (suc f) ts) s ds g ρ (push_all ts σ) v hb
+    → (t : ℕ) × BinderOk f s ds g ρ σ r t
+      × ((ts2 : List ℕ) × RunVals f s ds g ρ (t ∷ σ) rs ts2 × memG (fuel_after f ts2) s ds g ρ (push_all ts2 (t ∷ σ)) v hb)
+witnessed-ts f s ds g ρ σ v r rs hb [] rv m = absurd rv
+witnessed-ts f s ds g ρ σ v r rs hb (t ∷ ts) rv m = (t, rv.0, (ts, rv.1, m))
+
+-- A run's first binder: its value, fine between its bounds, then the rest of the run under it.
+pub witnessed-all : (f : ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (v : Value)
+    (h : ℕ) (x : List ℕ) (l u b : ℕ) → get_elem? g h ≡ some (All x l u b) → Witnessed (suc f) s ds g ρ σ v h
+    → (t : ℕ) × BinderOk f s ds g ρ σ (l, u, b) t × Witnessed f s ds g ρ (t ∷ σ) v b
+witnessed-all f s ds g ρ σ v h x l u b at w =
+  let ru : run (suc f) g h ≡ ((l, u, b) ∷ (run f g b).0, (run f g b).1) =
+    ap (λ o. elim o [ | some n ↦ run_node (λ b2. run f g b2) h n | none ↦ ([], h) ]) at in
+  let w2 : (ts : List ℕ) × RunVals (suc f) s ds g ρ σ ((l, u, b) ∷ (run f g b).0) ts
+      × memG (fuel_after (suc f) ts) s ds g ρ (push_all ts σ) v (run f g b).1 =
+    subst (λ q. (ts : List ℕ) × RunVals (suc f) s ds g ρ σ q.0 ts × memG (fuel_after (suc f) ts) s ds g ρ (push_all ts σ) v q.1) ru w in
+  witnessed-ts f s ds g ρ σ v (l, u, b) (run f g b).0 (run f g b).1 w2.0 w2.1 w2.2
+
+-- With closed bounds, the lower bound's values are the upper bound's: through the witness.
+pub bound-lu : (f : ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (l u b x0 cu t : ℕ)
+    → 0 < f → get_elem? g l ≡ some (Closed x0) → get_elem? g u ≡ some (Closed cu) → BinderOk f s ds g ρ σ (l, u, b) t
+    → (w : Value) → valid ds w ≡ true → memA s ds w x0 ≡ true → memA s ds w cu ≡ true
+bound-lu zero s ds g ρ σ l u b x0 cu t fp al au bo w vw m = absurd (omega (fp))
+bound-lu (suc f) s ds g ρ σ l u b x0 cu t fp al au bo w vw m =
+  let ml : memG (suc f) s ds g ρ σ w l = subst (λ T. T) (sym (memG-closed f s ds g ρ σ w l x0 al)) m in
+  subst (λ T. T) (memG-closed f s ds g ρ σ w u cu au) (bo.2 w vw (bo.1 w vw ml))
+
+-- A value of the binder, in the witness, is below the closed upper bound.
+pub bound-u : (f : ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (l u b cu t : ℕ)
+    → 0 < f → get_elem? g u ≡ some (Closed cu) → BinderOk f s ds g ρ σ (l, u, b) t
+    → (w : Value) → valid ds w ≡ true → memA s ds w t ≡ true → memA s ds w cu ≡ true
+bound-u zero s ds g ρ σ l u b cu t fp au bo w vw m = absurd (omega (fp))
+bound-u (suc f) s ds g ρ σ l u b cu t fp au bo w vw m = subst (λ T. T) (memG-closed f s ds g ρ σ w u cu au) (bo.2 w vw m)
+
+-- The closed lower bound's values are the binder's, in the witness.
+pub bound-l : (f : ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (l u b x0 t : ℕ)
+    → 0 < f → get_elem? g l ≡ some (Closed x0) → BinderOk f s ds g ρ σ (l, u, b) t
+    → (w : Value) → valid ds w ≡ true → memA s ds w x0 ≡ true → memA s ds w t ≡ true
+bound-l zero s ds g ρ σ l u b x0 t fp al bo w vw m = absurd (omega (fp))
+bound-l (suc f) s ds g ρ σ l u b x0 t fp al bo w vw m =
+  bo.1 w vw (subst (λ T. T) (sym (memG-closed f s ds g ρ σ w l x0 al)) m)
+
+-- ---- `cov_at` and `inv_at` hold at more fuel
+
+pub cov_list-map : (C C' : ℕ → Value → Type 0) → ((x : ℕ) (u : Value) → C x u → C' x u) → (us : Values) (xs : List ℕ)
+    → cov_list C us xs → cov_list C' us xs
+cov_list-map C C' m vnil xs c = absurd c
+cov_list-map C C' m (vcons u us) [] c = absurd c
+cov_list-map C C' m (vcons u us) (x ∷ xs) c = elim c [ | inl a ↦ inl (m x u a) | inr b ↦ inr (cov_list-map C C' m us xs b) ]
+
+pub cov_then-map : (C C' : ℕ → Value → Type 0) → ((x : ℕ) (u : Value) → C x u → C' x u) → (us : Values) (xs : List ℕ) (t : ℕ)
+    → cov_then C us xs t → cov_then C' us xs t
+cov_then-map C C' m vnil xs t c = absurd c
+cov_then-map C C' m (vcons u us) [] t c = elim c [ | inl a ↦ inl (m t u a) | inr b ↦ inr (cov_then-map C C' m us [] t b) ]
+cov_then-map C C' m (vcons u us) (x ∷ xs) t c = elim c [ | inl a ↦ inl (m x u a) | inr b ↦ inr (cov_then-map C C' m us xs t b) ]
+
+pub cov_node-map : (C C' : ℕ → Value → Type 0) → ((x : ℕ) (u : Value) → C x u → C' x u) → (k : ℕ) (v w : Value) (n : gstore-GNode)
+    → cov_node C k v w n → cov_node C' k v w n
+cov_node-map C C' m k v w (BVar j) c = c
+cov_node-map C C' m k (tuple us) w (GTuple xs) c = cov_list-map C C' m us xs c
+cov_node-map C C' m k (tuple us) w (GVararg xs t) c = cov_then-map C C' m us xs t c
+cov_node-map C C' m k v w n c = absurd c
+
+pub inv_node-map : (I I' : ℕ → Value → Type 0) → ((x : ℕ) (u : Value) → I x u → I' x u) → (g : List gstore-GNode) (k : ℕ) (v : Value)
+    (n : gstore-GNode) → inv_node I g k v n → inv_node I' g k v n
+inv_node-map I I' m g k v (App w xs) c = c
+inv_node-map I I' m g k (tuple us) (GTuple xs) c = cov_list-map I I' m us xs c
+inv_node-map I I' m g k (tuple us) (GVararg xs t) c = cov_then-map I I' m us xs t c
+inv_node-map I I' m g k v n c = absurd c
+
+pub cov-suc : (f : ℕ) (g : List gstore-GNode) (h k : ℕ) (v w : Value) → cov_at f g h k v w → cov_at (suc f) g h k v w
+cov-suc zero g h k v w c = absurd c
+cov-suc (suc f) g h k v w c = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let e0 : cov_at (suc f) g h k v w ≡ cov_node (λ x u. cov_at f g x k u w) k v w y.0 =
+      ap (λ o. elim o [ | some n ↦ cov_node (λ x u. cov_at f g x k u w) k v w n | none ↦ ⊥ ]) y.1 in
+    let e1 : cov_at (suc (suc f)) g h k v w ≡ cov_node (λ x u. cov_at (suc f) g x k u w) k v w y.0 =
+      ap (λ o. elim o [ | some n ↦ cov_node (λ x u. cov_at (suc f) g x k u w) k v w n | none ↦ ⊥ ]) y.1 in
+    subst (λ T. T) (sym e1)
+      (cov_node-map (λ x u. cov_at f g x k u w) (λ x u. cov_at (suc f) g x k u w) (λ x u. cov-suc f g x k u w) k v w y.0
+        (subst (λ T. T) e0 c))
+  | inr n0 ↦ absurd (subst (λ T. T) (ap (λ o. elim o [ | some n ↦ cov_node (λ x u. cov_at f g x k u w) k v w n | none ↦ ⊥ ]) n0) c)
+]
+
+pub inv-suc : (f : ℕ) (g : List gstore-GNode) (h k : ℕ) (v : Value) → inv_at f g h k v → inv_at (suc f) g h k v
+inv-suc zero g h k v c = absurd c
+inv-suc (suc f) g h k v c = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let e0 : inv_at (suc f) g h k v ≡ inv_node (λ x u. inv_at f g x k u) g k v y.0 =
+      ap (λ o. elim o [ | some n ↦ inv_node (λ x u. inv_at f g x k u) g k v n | none ↦ ⊥ ]) y.1 in
+    let e1 : inv_at (suc (suc f)) g h k v ≡ inv_node (λ x u. inv_at (suc f) g x k u) g k v y.0 =
+      ap (λ o. elim o [ | some n ↦ inv_node (λ x u. inv_at (suc f) g x k u) g k v n | none ↦ ⊥ ]) y.1 in
+    subst (λ T. T) (sym e1)
+      (inv_node-map (λ x u. inv_at f g x k u) (λ x u. inv_at (suc f) g x k u) (λ x u. inv-suc f g x k u) g k v y.0 (subst (λ T. T) e0 c))
+  | inr n0 ↦ absurd (subst (λ T. T) (ap (λ o. elim o [ | some n ↦ inv_node (λ x u. inv_at f g x k u) g k v n | none ↦ ⊥ ]) n0) c)
+]
+
+pub cov-le : (f f' : ℕ) (g : List gstore-GNode) (h k : ℕ) (v w : Value) → f ≤ f' → cov_at f g h k v w → cov_at f' g h k v w
+cov-le f zero g h k v w le c = let fz : f ≡ zero = omega (le) in subst (λ j. cov_at j g h k v w) fz c
+cov-le f (suc f') g h k v w le c =
+  let cases : (f ≡ suc f') ⊎ (f ≤ f') = omega (le) in
+  elim cases [
+    | inl e ↦ subst (λ j. cov_at j g h k v w) e c
+    | inr l2 ↦ cov-suc f' g h k v w (cov-le f f' g h k v w l2 c)
+  ]
+
+pub inv-le : (f f' : ℕ) (g : List gstore-GNode) (h k : ℕ) (v : Value) → f ≤ f' → inv_at f g h k v → inv_at f' g h k v
+inv-le f zero g h k v le c = let fz : f ≡ zero = omega (le) in subst (λ j. inv_at j g h k v) fz c
+inv-le f (suc f') g h k v le c =
+  let cases : (f ≡ suc f') ⊎ (f ≤ f') = omega (le) in
+  elim cases [
+    | inl e ↦ subst (λ j. inv_at j g h k v) e c
+    | inr l2 ↦ inv-suc f' g h k v (inv-le f f' g h k v l2 c)
+  ]
+
+-- ---- Small facts for the body
+
+-- A part of a valid value at a covariant place is valid.
+pub cov_list-valid : (ds : List Decl) (w : Value) (C : ℕ → Value → Type 0) → ((x : ℕ) (u : Value) → valid ds u ≡ true → C x u → valid ds w ≡ true)
+    → (us : Values) (xs : List ℕ) → valid_all ds us ≡ true → cov_list C us xs → valid ds w ≡ true
+cov_list-valid ds w C ih vnil xs va c = absurd c
+cov_list-valid ds w C ih (vcons u us) [] va c = absurd c
+cov_list-valid ds w C ih (vcons u us) (x ∷ xs) va c = elim c [
+  | inl a ↦ ih x u (and-l (valid ds u) (valid_all ds us) va) a
+  | inr b ↦ cov_list-valid ds w C ih us xs (and-r (valid ds u) (valid_all ds us) va) b
+]
+
+pub cov_then-valid : (ds : List Decl) (w : Value) (C : ℕ → Value → Type 0) → ((x : ℕ) (u : Value) → valid ds u ≡ true → C x u → valid ds w ≡ true)
+    → (us : Values) (xs : List ℕ) (t : ℕ) → valid_all ds us ≡ true → cov_then C us xs t → valid ds w ≡ true
+cov_then-valid ds w C ih vnil xs t va c = absurd c
+cov_then-valid ds w C ih (vcons u us) [] t va c = elim c [
+  | inl a ↦ ih t u (and-l (valid ds u) (valid_all ds us) va) a
+  | inr b ↦ cov_then-valid ds w C ih us [] t (and-r (valid ds u) (valid_all ds us) va) b
+]
+cov_then-valid ds w C ih (vcons u us) (x ∷ xs) t va c = elim c [
+  | inl a ↦ ih x u (and-l (valid ds u) (valid_all ds us) va) a
+  | inr b ↦ cov_then-valid ds w C ih us xs t (and-r (valid ds u) (valid_all ds us) va) b
+]
+
+pub cov_node-valid : (ds : List Decl) (w : Value) (C : ℕ → Value → Type 0) → ((x : ℕ) (u : Value) → valid ds u ≡ true → C x u → valid ds w ≡ true)
+    → (k : ℕ) (v : Value) (n : gstore-GNode) → valid ds v ≡ true → cov_node C k v w n → valid ds w ≡ true
+cov_node-valid ds w C ih k v (BVar j) vv c = subst (λ x. valid ds x ≡ true) c.1 vv
+cov_node-valid ds w C ih k (tuple us) (GTuple xs) vv c = cov_list-valid ds w C ih us xs vv c
+cov_node-valid ds w C ih k (tuple us) (GVararg xs t) vv c = cov_then-valid ds w C ih us xs t vv c
+cov_node-valid ds w C ih k v n vv c = absurd c
+
+pub cov-valid : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (h k : ℕ) (v w : Value) → valid ds v ≡ true → cov_at f g h k v w
+    → valid ds w ≡ true
+cov-valid zero ds g h k v w vv c = absurd c
+cov-valid (suc f) ds g h k v w vv c = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let cn = subst (λ T. T) (ap (λ o. elim o [ | some n ↦ cov_node (λ x u. cov_at f g x k u w) k v w n | none ↦ ⊥ ]) y.1) c in
+    cov_node-valid ds w (λ x u. cov_at f g x k u w) (λ x u vu cu. cov-valid f ds g x k u w vu cu) k v y.0 vv cn
+  | inr n0 ↦ absurd (subst (λ T. T) (ap (λ o. elim o [ | some n ↦ cov_node (λ x u. cov_at f g x k u w) k v w n | none ↦ ⊥ ]) n0) c)
+]
+
+-- A `Nominal` node's members don't depend on the membership it is given.
+pub nominal-same : (m m' : Value → ℕ → Bool) (eqt eqt' : ℕ → ℕ → Bool) (ks ks' : ℕ → List ℕ) (ds : List Decl) (w : Value) (d : ℕ)
+    → member_node m eqt ks ds w (Nominal d) ≡ member_node m' eqt' ks' ds w (Nominal d)
+nominal-same m m' eqt eqt' ks ks' ds (inst e) d = refl
+nominal-same m m' eqt eqt' ks ks' ds (tuple vs) d = refl
+nominal-same m m' eqt eqt' ks ks' ds foreign d = refl
+nominal-same m m' eqt eqt' ks ks' ds (tval k t) d = refl
+nominal-same m m' eqt eqt' ks ks' ds vbot d = refl
+
+pub memA-nominal : (F : List Node) (ds : List Decl) (w : Value) (t d : ℕ) → get_elem? F t ≡ some (Nominal d)
+    → memA F ds w t ≡ in_decl F ds w d
+memA-nominal F ds w t d at =
+  mem-at (teq F ds) F ds w t (Nominal d) at
+    ∙ nominal-same (λ w2 k. mem (teq F ds) F ds w2 k) (λ w2 k. false) (teq F ds) (teq F ds) (λ u. member_kinds F u) (λ u. member_kinds F u) ds w d
+
+pub each-has : (P : ℕ → Type 0) (c : ℕ) (cs : List ℕ) → EachN P cs → has c cs ≡ true → P c
+each-has P c [] e h = absurd (grind (h))
+each-has P c (x ∷ xs) e h = elim (dec (eqb c x)) [
+  | inl q ↦ let cx : c ≡ x = grind (q) in subst P (sym cx) e.0
+  | inr nq ↦ each-has P c xs e.1 (grind (h, nq))
+]
+
+-- A binder's values carry across the stores, for corresponding values.
+pub in_bv-rel : (F s : List Node) (ds : List Decl) → WellFormed s → WellFormed F → Ext s F → (σ : List ℕ) → SBelow σ (length s)
+    → (k : ℕ) (w w' : Value) → VRel (TeqAg F s ds) w w' → Iff (in_bv F ds σ k w) (in_bv s ds σ k w')
+in_bv-rel F s ds wf wfF e σ sb k w w' vr = elim (dec_opt (get_elem? σ k)) [
+  | inl y ↦
+    let eF : in_bv F ds σ k w ≡ (memA F ds w y.0 ≡ true) = ap (λ o. elim o [ | some t ↦ memA F ds w t ≡ true | none ↦ ⊥ ]) y.1 in
+    let es : in_bv s ds σ k w' ≡ (memA s ds w' y.0 ≡ true) = ap (λ o. elim o [ | some t ↦ memA s ds w' t ≡ true | none ↦ ⊥ ]) y.1 in
+    let i = iff-eq (memA F ds w y.0) (memA s ds w' y.0) (memA-rel F s ds wf wfF e y.0 (sb k y.0 y.1) w w' vr) in
+    (λ a. subst (λ T. T) (sym es) (i.0 (subst (λ T. T) eF a)), λ b. subst (λ T. T) (sym eF) (i.1 (subst (λ T. T) es b)))
+  | inr n0 ↦
+    let eF : in_bv F ds σ k w ≡ ⊥ = ap (λ o. elim o [ | some t ↦ memA F ds w t ≡ true | none ↦ ⊥ ]) n0 in
+    let es : in_bv s ds σ k w' ≡ ⊥ = ap (λ o. elim o [ | some t ↦ memA s ds w' t ≡ true | none ↦ ⊥ ]) n0 in
+    (λ a. absurd (subst (λ T. T) eF a), λ b. absurd (subst (λ T. T) es b))
+]
+
+-- A pin's values in `s` are the guess's in `F`, for corresponding values.
+pub pin-guess : (F s : List Node) (ds : List Decl) → WellFormed s → WellFormed F → Ext s F → ParamsBelow ds (length s)
+    → (q : Param) → DeclParam ds q → (cs : List ℕ) (x0 t : ℕ) → PinFacts ds (some q) cs x0 t F
+    → (w w' : Value) → VRel (TeqAg F s ds) w w' → Iff (memA F ds w t ≡ true) (pin_vals s ds q w')
+pin-guess F s ds wf wfF e pbd (Ty x) dq cs x0 t pf w w' vr =
+  let xl : x < length s = pbd dq.0 dq.1 dq.2 x dq.3 in
+  let r : memA F ds w t ≡ memA s ds w' x = ap (λ y. memA F ds w y) pf ∙ memA-rel F s ds wf wfF e x xl w w' vr in
+  iff-eq (memA F ds w t) (memA s ds w' x) r
+pin-guess F s ds wf wfF e pbd (Declared d) dq cs x0 t pf w w' vr =
+  iff-eq (memA F ds w t) (in_decl s ds w' d) (memA-nominal F ds w t d pf ∙ in_decl-rel F s ds d w w' vr)
+pin-guess F s ds wf wfF e pbd q dq cs x0 t pf w w' vr = absurd pf
+
+-- ---- The body
+
+-- The guess, binder by binder: `σg`'s value at `k` has the pin's facts, or the join's.
+abbrev pub GuessAt : List Decl → Cons → List ℕ → List Node → Type 0
+GuessAt ds cm σg F = (k t : ℕ) → get_elem? σg k ≡ some t → (x0 : ℕ) × PinFacts ds (pin_of cm.0 k) (covs_of cm.1 k) x0 t F
+
+pub pin_of-some : (ps : List (Option Param)) (k : ℕ) (q : Param) → pin_of ps k ≡ some q → get_elem? ps k ≡ some (some q)
+pin_of-some ps k q e = elim (dec_opt (get_elem? ps k)) [
+  | inl y ↦
+    let po : pin_of ps k ≡ y.0 = ap (λ o. elim o [ | some o2 ↦ o2 | none ↦ none ]) y.1 in
+    y.1 ∙ ap some (sym po ∙ e)
+  | inr n0 ↦
+    let po : pin_of ps k ≡ none = ap (λ o. elim o [ | some o2 ↦ o2 | none ↦ none ]) n0 in
+    absurd (grind (sym po ∙ e))
+]
+
+pub in_bv-at : (st : List Node) (ds : List Decl) (σ : List ℕ) (k t : ℕ) (w : Value) → get_elem? σ k ≡ some t
+    → in_bv st ds σ k w ≡ (memA st ds w t ≡ true)
+in_bv-at st ds σ k t w at = ap (λ o. elim o [ | some t2 ↦ memA st ds w t2 ≡ true | none ↦ ⊥ ]) at
+
+pub in_bv-lt : (st : List Node) (ds : List Decl) (σ : List ℕ) (k : ℕ) (w : Value) → in_bv st ds σ k w → k < length σ
+in_bv-lt st ds σ k w ib = elim (dec_opt (get_elem? σ k)) [
+  | inl y ↦ at_bound σ k y.1
+  | inr n0 ↦ absurd (subst (λ T. T) (ap (λ o. elim o [ | some t2 ↦ memA st ds w t2 ≡ true | none ↦ ⊥ ]) n0) ib)
+]
+
+-- What each value of `a` has in the match's store: binder values under which it is a value of the
+-- body, a state of the match that agrees with them.
+abbrev pub Witnesses : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Cons → ℕ → ℕ → Type 0
+Witnesses s ds g ρ a cm f hb = (v : Value) → valid ds v ≡ true → memA s ds v a ≡ true
+  → (σw : List ℕ) × SBelow σw (length s) × Agrees s ds σw cm × memG f s ds g ρ σw v hb
+
+-- Every value of `a` is a value of the body under the guess, so `a` is below the closed body.
+pub body-goal : (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a : ℕ) (cm : Cons) (fm f n hb : ℕ)
+    (σg : List ℕ) → Good ds F → Ext s F → DeclsOk ds → UniqueInstances F ds → GBelow g (length s) → ParamsBelow ds (length s)
+    → a < length s → frag f g n hb ≡ true → f ≤ fm → length σg ≡ length cm.0
+    → ((k cc : ℕ) → HasCov cm k cc → cc < length s) → GuessAt ds cm σg F
+    → PinsFor s ds fm g hb a cm → CovsFor s ds fm g hb a cm → Witnesses s ds g ρ a cm f hb
+    → (c : ℕ) → close_at Find f ds g σg hb F ≡ (done c, F) → is_sub F ds a c ≡ true
+body-goal F s ds g ρ a cm fm f n hb σg gF e ok ui gb pbd al fr fle lg0 cb GA PF CF WIT c ce =
+  let gs = good-prefix ds s F e gF in
+  let φ : ℕ → ℕ = proj F s ds in
+  let rel : (u : Value) → VRel (TeqAg F s ds) u (vmap φ u) = λ u. vrel-map-r (TeqAg F s ds) φ (proj-ag F s ds gF e ok) u in
+  is_sub-complete F ds a c gF.0 gF.1 (λ v vv ma.
+    let v2 = vmap φ v in
+    let vr = rel v in
+    let vv2 : valid ds v2 ≡ true = sym (vrel-valid (TeqAg F s ds) ds v v2 vr) ∙ vv in
+    let ma2 : memA s ds v2 a ≡ true = sym (memA-proj F s ds gF e ok a al v) ∙ ma in
+    let W = WIT v2 vv2 ma2 in
+    let mv : Moves F s ds g W.0 = (gF, e, ok, gb, W.1, pbd) in
+    let mF : memG f F ds g ρ W.0 v hb = (memG-rel f F s ds g ρ W.0 n mv hb fr v v2 vr).1 W.3 in
+    let lw : length σg ≡ length W.0 = lg0 ∙ W.2.0 in
+    let same : SameOn F ds W.0 σg (λ k. inv_at f g hb k v) = λ k iv w vw.
+      let w2 = vmap φ w in
+      let vrw = rel w in
+      let vw2 : valid ds w2 ≡ true = sym (vrel-valid (TeqAg F s ds) ds w w2 vrw) ∙ vw in
+      let pn : Pinned cm k = PF v2 ma2 k (inv-le f fm g hb k v2 fle (inv-rel f g k (TeqAg F s ds) hb v v2 vr iv)) in
+      let po : PinOk s ds W.0 k pn.0 = W.2.2 k pn.0 pn.1 in
+      let kl : k < length σg = omega (at_bound cm.0 k pn.1, lg0) in
+      let hs = has_some σg k kl in
+      let ga = GA k hs.0 hs.1 in
+      let pe : pin_of cm.0 k ≡ some pn.0 = ap (λ o. elim o [ | some o2 ↦ o2 | none ↦ none ]) pn.1 in
+      let pf : PinFacts ds (some pn.0) (covs_of cm.1 k) ga.0 hs.0 F = subst (λ o. PinFacts ds o (covs_of cm.1 k) ga.0 hs.0 F) pe ga.1 in
+      let pg = pin-guess F s ds gs.0 gF.0 e pbd pn.0 po.2 (covs_of cm.1 k) ga.0 hs.0 pf w w2 vrw in
+      let ir = in_bv-rel F s ds gs.0 gF.0 e W.0 W.1 k w w2 vrw in
+      let pv = po.1 w2 vw2 in
+      let eg = in_bv-at F ds σg k hs.0 w hs.1 in
+      ( λ a1. subst (λ T. T) (sym eg) (pg.1 (pv.1 (ir.0 a1)))
+      , λ b1. ir.1 (pv.0 (pg.0 (subst (λ T. T) eg b1))) ) in
+    let cov : CovOn F ds σg (λ k w. cov_at f g hb k v w) = λ k w cv.
+      let cr = cov-rel f g k (TeqAg F s ds) hb v v2 w vr cv in
+      let vw : valid ds w ≡ true = cov-valid f ds g hb k v w vv cv in
+      let vw2 : valid ds cr.0 ≡ true = sym (vrel-valid (TeqAg F s ds) ds w cr.0 cr.2) ∙ vw in
+      let ib : in_bv s ds W.0 k cr.0 = cov-in f s ds g ρ W.0 k cr.0 hb v2 W.3 cr.1 in
+      let kl : k < length σg = omega (in_bv-lt s ds W.0 k cr.0 ib, lw) in
+      let hs = has_some σg k kl in
+      let ga = GA k hs.0 hs.1 in
+      let eg = in_bv-at F ds σg k hs.0 w hs.1 in
+      subst (λ T. T) (sym eg) (elim (dec_opt (pin_of cm.0 k)) [
+        | inl y ↦
+          let po : PinOk s ds W.0 k y.0 = W.2.2 k y.0 (pin_of-some cm.0 k y.0 y.1) in
+          let pf : PinFacts ds (some y.0) (covs_of cm.1 k) ga.0 hs.0 F = subst (λ o. PinFacts ds o (covs_of cm.1 k) ga.0 hs.0 F) y.1 ga.1 in
+          let pg = pin-guess F s ds gs.0 gF.0 e pbd y.0 po.2 (covs_of cm.1 k) ga.0 hs.0 pf w cr.0 cr.2 in
+          pg.1 ((po.1 cr.0 vw2).1 ib)
+        | inr n0 ↦
+          let cv2 = CF v2 ma2 k cr.0 (cov-le f fm g hb k v2 cr.0 fle cr.1) in
+          let hc : HasCov cm k cv2.0 = cv2.1 in
+          let ff : FoldFacts ds ga.0 (covs_of cm.1 k) hs.0 F =
+            subst (λ o. PinFacts ds o (covs_of cm.1 k) ga.0 hs.0 F) n0 ga.1 in
+          let ce1 : covs_of cm.1 k ≡ hc.0 = ap (λ o. elim o [ | some l2 ↦ l2 | none ↦ [] ]) hc.1 in
+          let ics : is_sub F ds cv2.0 hs.0 ≡ true =
+            each-has (λ c2. is_sub F ds c2 hs.0 ≡ true) cv2.0 hc.0 (subst (λ l2. EachN (λ c2. is_sub F ds c2 hs.0 ≡ true) l2) ce1 ff.1) hc.2 in
+          let mw : memA F ds w cv2.0 ≡ true = memA-rel F s ds gs.0 gF.0 e cv2.0 (cb k cv2.0 hc) w cr.0 cr.2 ∙ cv2.2 in
+          is_sub-sound F ds cv2.0 hs.0 gF.0 ok gF.1 ics w vw mw
+      ]) in
+    let mG : memG f F ds g ρ σg v hb = transport f F ds g ρ W.0 σg n hb v fr same cov mF in
+    (close-means F ds g ρ σg gF.0 ok gF.1 ui f hb c ce v vv).0 mG)
