@@ -8,12 +8,15 @@
 # (the 1.14 `TypeEq` kind) with its kind cover, `TypeEgal{T}`, the kinds and `AnyType`, plain values
 # as parameters (`Val{1}`), the entry's `jl_obvious_subtype` fast answer (a release build returns it),
 # and the spelling channel's "keep the pinned spelling" rule (it changes which `lb` object a pinned
-# variable holds, and later steps compare bounds by pointer). Inputs may hold free type variables: a
-# `where` is renamed as `unalias_unionall` and `may_capture_free_var` do.
-# Left out: intersection, `envout` (static parameters) and what feeds only it (the bound channel
-# `lb_certainty`, `pinned`, `intvalued`, `max_offset`), `lb_required` (it only gates the R-union pruning
-# in `env_unchanged`), `obviously_unequal` (in `jl_types_equal`), dangling-var dispatch keys (never met
-# with closed inputs, but modelled), and `TypeApp`.
+# variable holds, and later steps compare bounds by pointer), and `envout`, the static parameters that
+# dispatch returns, with what feeds it (the bound channel `lb_certainty`, `pinned`, `intvalued`,
+# `lb_required`, `tainted_inner`): `msub_env(x, y)` and `dispatch_env(x, y)`. Inputs may hold free type
+# variables: a `where` is renamed as `unalias_unionall` and `may_capture_free_var` do.
+# Left out: intersection (with `max_offset` and `widened_to_kind`, which only it reads), `obviously_unequal`
+# (in `jl_types_equal`), dangling-var dispatch keys (never met with closed inputs, but modelled), and
+# `TypeApp`.
+#
+# `verdict(x, y; budget)` is the same search as a three-valued answer: `:yes`, `:no` or `:gave_up`.
 #
 # It uses Julia only for declarations (`supertype`, `isconcretetype`, `isabstracttype`), for structural
 # walks (`has_free_typevars`, `has_typevar`, `unwrap_unionall`), for kinds (`typeof` of a type, `isa`
@@ -24,8 +27,9 @@
 #
 # FEATURES switches individual pieces of the algorithm off, to measure which ones agreement needs.
 module SubModel
+@nospecialize              # one compiled version per method: the arguments are types of ten kinds
 
-export msub, FEATURES, Unsupported
+export msub, msub_env, dispatch_env, defined_value, verdict, verdict_env, FEATURES, Unsupported, STEPS, BUDGET, UNSET, CUTS, PROPOSED
 
 struct Unsupported <: Exception
     what::String
@@ -60,7 +64,47 @@ const FEATURES = Dict{Symbol,Bool}(
     :widen_type => true,    # widen_Type_if_concrete: a diagonal var's Type{X} lower bound widened to its tag
     :typeeq_join => true,   # simple_join/meet/subtype: kinds absorb TypeEgal and Type{Union{}}, not Type{T}
     :spell_keep => true,    # var_gt/equal_var: a pinned var keeps its lb object (lb_spell, spell channel)
+    # added with `envout`: the first two can change the boolean answer, the others only the environment
+    :lb_required => true,   # env_unchanged: a newly `lb_required` var counts as a change (keeps R choices)
+    :inner_subst => true,   # a var leaving scope is also replaced in the bounds of escaped ("inner") vars
+    :channel => true,       # bound_channel/lb_certainty: how sure a binding is (PROXY, EQ, EGAL)
+    :pins => true,          # record_var_pin: an invariant match with an ∃-free term pins the var
+    :tainted => true,       # tainted_inner: a bound that held an inner var makes the binding uncertain
+    :widen_env => true,     # the envout value of a Type{X} bound is widened to its tag, as for the diagonal rule
+    :empty_meet => true,    # two closed bounds with an empty intersection meet in Union{}, by Julia's intersection
+    # Where rc1 answers without finishing (gives-up.md): on is rc1's behaviour, off the alternative named.
+    # `:tuple_reps`, `:limit_slow`, `:outer_taint`, `:pointers` and `:meet_opaque` above are of this kind too.
+    :closed_search => true, # types without variables go through the search; off: set inclusion (inclusion.jl)
+    :left_numbers => true,  # a left choice is numbered by when it is met, and only the last success's choices are
+                            # tried again; off: numbered by place in the left type, with every success's choices
+    :gt_shortcut => true,   # var_gt skips `a <: ub` when `a` is the lower bound's object (subtype.c:1410)
+    :lb_shortcut => true,   # equal_var skips `lb <: x` when `x` is the upper bound's object (subtype.c:3498)
+    :exit_unchecked => true, # a var whose bounds mention another isn't checked again when that one is settled later;
+                            # off: `lb <: ub` is checked when it leaves scope, unless nothing changed since the last check
+    :declared_unchecked => true, # bounds declared without variables aren't checked at all (24179); off: the same check,
+                            # and refused if rc1 says yes only because it doesn't check them
+    :diag_scope => true,    # the diagonal check is skipped when the lower bound is a var out of scope (2022-2027);
+                            # off: such a var must have been diagonal itself, or have a concrete upper bound
+    :type_leaf => true,     # the diagonal check takes Type{X} for concrete, whatever kinds X's spellings have. The RFC
+                            # copies it: off, Tuple{Type{Int},Type{Int}} <: (Tuple{T,T} where T) is false
+    :flag_leaks => true,    # `concrete` isn't restored on backtracking (save_env, restore_env); off: it is
+    :any_length => true,    # `Any` in a bound stands for an unknown length too (2300-2307); off: only for that
+    :offset_vars => true,   # two length vars that differ by an offset are equated as they are; off: refused if the
+                            # right one is used again
+    :env_prune => true,     # right choices left are dropped once no bound changed (3450); off: they are tried
+    :kind_cap => true,      # the kind cover reads the first 32 closed members of a union (2890); off: all
+    :split_inner => true,   # a left var's union bound isn't split when the var is used under another `where` (1998-2000)
+    :meet_widened => true,  # a var that leaves scope with a Meet for a bound gets a larger real type (2043); off: refused
+    :whole_vararg => true,  # a left tuple of any length is only compared whole with each member of a union;
+                            # off: also length by length, as ADR 0001's case 0005 has it for types without variables
 )
+# The switches that RFC 05 proposes to turn off in Verne's spec, all at once.
+const PROPOSED = [:closed_search, :left_numbers, :tuple_reps, :lb_shortcut, :exit_unchecked, :declared_unchecked, :gt_shortcut, :diag_scope,
+                  :any_length, :offset_vars, :meet_widened, :limit_slow, :env_prune, :flag_leaks, :kind_cap, :pointers, :meet_opaque,
+                  :whole_vararg]
+# Which of those places the last top-level query went through.
+const CUTS = Set{Symbol}()
+cut(k) = (push!(CUTS, k); on(k))
 on(f) = FEATURES[f]
 
 # ---- the environment
@@ -78,23 +122,42 @@ mutable struct VB
     body_inv::Bool     # the var occurs inside an invariant constructor in its UnionAll's body
     innervars::Vector{TypeVar}  # vars that left their scope through an outer ∃ bound (outermost only)
     lb_spell::Int      # spelling authority of the contribution that supplied the current `lb` object
+    # read by `envout` only, except `lb_required`, which env_unchanged reads too
+    pinned::Bool       # an invariant occurrence matched a term free of ∃ vars
+    intvalued::Bool    # occurs as a Vararg length
+    lb_certainty::Int  # strongest channel through which a lower bound arrived
+    lb_required::Bool  # a lower bound came from a tuple element that every member of the left has
+    tainted::Bool      # its bounds mentioned a var that has left scope (tainted_inner)
+    seen::Any          # not in C: what the last check that `lb <: ub` rested on (`rests_on`), or nothing
+    body::Any          # not in C: the type its `where` is around
 end
+VB(var, lb, ub, right, depth0, body_inv) =
+    VB(var, lb, ub, right, 0, 0, 0, false, depth0, body_inv, TypeVar[], BOUND_NONE, false, false, BOUND_NONE, false, false, nothing, Union{})
 
 mutable struct UState
     depth::Int
     more::Int
     used::Int
     bits::Vector{Bool}
+    # read only by the alternative of `:left_numbers`
+    zeros::Vector{Int}    # the choices this pass read as 0
+    open::Vector{Bool}    # the choices that some pass which succeeded, under the same earlier ones, read as 0
 end
-UState() = UState(0, 0, 0, Bool[])
-Base.copy(s::UState) = UState(s.depth, s.more, s.used, copy(s.bits))
+UState() = UState(0, 0, 0, Bool[], Int[], Bool[])
+Base.copy(s::UState) = UState(s.depth, s.more, s.used, copy(s.bits), copy(s.zeros), copy(s.open))
 function restore!(s::UState, t::UState)
     s.depth = t.depth; s.more = t.more; s.used = t.used; s.bits = copy(t.bits)
+    s.zeros = copy(t.zeros); s.open = copy(t.open)
     nothing
 end
+start_search!(s::UState) = (s.used = 0; empty!(s.open); nothing)
+start_pass!(s::UState) = (s.depth = 0; s.more = 0; empty!(s.zeros); nothing)
 
 # Certainty channels (jl_bound_certainty_t). Only the spelling channel reaches the boolean answer.
 const BOUND_NONE, BOUND_PROXY, BOUND_EQ, BOUND_EGAL = 0, 1, 2, 3
+
+struct Unset end
+const UNSET = Unset()      # an environment slot C leaves NULL
 
 mutable struct Env
     vars::Vector{VB}   # innermost last
@@ -106,11 +169,20 @@ mutable struct Env
     spell::Int         # spell_channel
     value_descent::Bool  # inside a bound check on a closed x-term
     closed::Bool       # the top-level inputs have no free typevars (closed_inputs)
+    out::Vector{Any}   # envout: one slot per leading `where` of the right side
+    outidx::Int        # envidx: how many of those are open
+    channel::Int       # bound_channel
+    ignore_required::Bool  # ignore_lb_required: inside a check of a variable's declared bound
+    concrete_inner::Vector{TypeVar}  # not in C: escaped left variables that were diagonal, so only concrete
 end
-Env(closed = true) = Env(VB[], UState(), UState(), 0, 0, 0, BOUND_EGAL, false, closed)
+Env(closed = true, n = 0) = Env(VB[], UState(), UState(), 0, 0, 0, BOUND_EGAL, false, closed,
+                                Any[UNSET for _ in 1:n], 0, BOUND_EGAL, false, TypeVar[])
+fills_env(e::Env) = e.outidx < length(e.out)
 
 const COV, INV, NONE = 1, 2, 0
-const FUEL = 200_000
+const FUEL = 200_000           # per search, as an emergency stop when no budget is given
+const STEPS = Ref(0)           # `sub` calls since the last top-level query, nested searches included
+const BUDGET = Ref(typemax(Int))   # what `verdict` allows of them
 
 function lookup(e::Env, v)
     v isa TypeVar || return nothing
@@ -122,17 +194,25 @@ end
 # An escaped ("inner") variable: not bound, but quantified over its own bounds (lookup_binding's `inner`).
 isinner(e::Env, v) = v isa TypeVar && on(:innervars) && any(b -> any(w -> w === v, b.innervars), e.vars)
 
-const SavedVar = Tuple{Any,Any,Int,Int,Int,Int}   # lb, ub, occurs_inv, occurs_cov, cov_diag, lb_spell
+# lb, ub, occurs_inv, occurs_cov, cov_diag, lb_spell, lb_certainty, lb_required, pinned, concrete, seen
+const SavedVar = Tuple{Any,Any,Int,Int,Int,Int,Int,Bool,Bool,Bool,Any}
 struct Saved
     b::Vector{SavedVar}
     rdepth::Int
 end
-save(e::Env) = Saved(SavedVar[(v.lb, v.ub, v.occurs_inv, v.occurs_cov, v.cov_diag, v.lb_spell) for v in e.vars], e.R.depth)
-function restore!(e::Env, s::Saved)
+save(e::Env) = Saved(SavedVar[(v.lb, v.ub, v.occurs_inv, v.occurs_cov, v.cov_diag, v.lb_spell, v.lb_certainty,
+                               v.lb_required, v.pinned, v.concrete, v.seen) for v in e.vars], e.R.depth)
+function restore!(e::Env, s::Saved; keep_out = false)
     for (v, t) in zip(e.vars, s.b)
-        v.lb, v.ub, v.occurs_inv, v.occurs_cov, v.cov_diag, v.lb_spell = t
+        v.lb, v.ub, v.occurs_inv, v.occurs_cov, v.cov_diag, v.lb_spell, v.lb_certainty, v.lb_required, v.pinned, flag, v.seen = t
+        v.concrete == flag || cut(:flag_leaks) || (v.concrete = flag)     # C doesn't save this one
     end
     e.R.depth = s.rdepth
+    if !keep_out
+        for i in e.outidx+1:length(e.out)
+            e.out[i] = UNSET
+        end
+    end
     nothing
 end
 get_cov(e) = [v.occurs_cov for v in e.vars]
@@ -154,6 +234,7 @@ function pick_decision!(s::UState, R::Bool)
     end
     ui = getbit(s, s.depth); s.depth += 1
     ui || (s.more = s.depth)        # the deepest choice still to try
+    ui || R || on(:left_numbers) || push!(s.zeros, s.depth)
     (R ? on(:rsearch) : on(:lsearch)) || (s.more = 0)
     ui
 end
@@ -162,11 +243,79 @@ function next_state!(s::UState)
     s.used = s.more; setbit!(s, s.used - 1, true)
     true
 end
+# The left side's next choices, after a pass that succeeded. rc1 goes back to the deepest choice which that pass
+# read as 0. That isn't enough: an earlier success may rest on a choice that the last one didn't read.
+function next_left!(s::UState)
+    on(:left_numbers) && return next_state!(s)
+    for d in s.zeros
+        while length(s.open) < d
+            push!(s.open, false)
+        end
+        s.open[d] = true
+    end
+    d = findlast(s.open)
+    d === nothing && return false
+    setbit!(s, d - 1, true); s.used = d
+    resize!(s.open, d - 1)
+    true
+end
 function pick_element(u, s::UState, R::Bool)
     while u isa Union
         u = pick_decision!(s, R) ? u.b : u.a
     end
     u
+end
+
+# The ways to match `t` by choosing union members: all of them, and those that use no variable
+function ways(t)
+    t isa Union && return min.(1_000_000, ways(t.a) .+ ways(t.b))
+    has_free(t) || return (1, 1)
+    is_vararg(t) && return ways(va_T(t))
+    is_tuple_type(t) || return (1, 0)
+    w = (1, 1)
+    for p in t.parameters; w = min.(1_000_000, w .* ways(p)); end
+    w
+end
+open_ways(t) = -(ways(t)...)
+# The most copies that this query makes of an element of a `Vararg` (sub_tuple_varargs). Set once for each query.
+const COPIES = Ref(2)
+most_copies(t) = t isa Union || t isa Meet ? max(most_copies(t.a), most_copies(t.b)) :
+    t isa UnionAll ? max(most_copies(t.var.lb), most_copies(t.var.ub), most_copies(t.body)) :
+    is_vararg(t) ? max(2 * open_ways(va_T(t)), most_copies(va_T(t))) :
+    is_some_Type(t) ? most_copies(tparam(t)) :
+    t isa DataType ? maximum(most_copies, t.parameters; init = 2) : 2
+set_copies!(x, y) = (COPIES[] = on(:tuple_reps) ? 2 : max(most_copies(x), most_copies(y)); nothing)
+
+# The most left choices that meeting `t` can take. Every occurrence of a variable brings those of its upper
+# bound. An upper estimate is enough: a number that isn't read costs nothing.
+function choices(t, e, inner = (), fuel = 40)
+    fuel == 0 && return 0
+    (t isa Union || t isa Meet) && return 1 + choices(t.a, e, inner, fuel - 1) + choices(t.b, e, inner, fuel - 1)
+    if t isa TypeVar
+        for (v, n) in inner
+            v === t && return n
+        end
+        vb = lookup(e, t)
+        return choices(vb === nothing ? t.ub : vb.ub, e, inner, fuel - 1)
+    end
+    if t isa UnionAll
+        n = choices(t.var.ub, e, inner, fuel - 1)
+        return n + choices(t.body, e, ((t.var, n), inner...), fuel - 1)
+    end
+    is_tuple_type(t) || return 0
+    sum(p -> is_vararg(p) ? COPIES[] * choices(va_T(p), e, inner, fuel - 1) : choices(p, e, inner, fuel - 1), t.parameters; init = 0)
+end
+# After an element, move past every number it could have used, so that the next one always starts at the same.
+function by_place!(e, start, t)
+    on(:left_numbers) && return
+    s = e.L
+    to = max(start + choices(t, e), s.depth)
+    to - start > 1_000_000 && throw(Unsupported("budget"))
+    while s.used < to
+        setbit!(s, s.used, false); s.used += 1
+    end
+    s.depth = to
+    nothing
 end
 
 # ---- structural helpers
@@ -206,14 +355,25 @@ has_free(t) = t isa TypeVar || (t isa Meet ? has_free(t.a) || has_free(t.b) :
     (istype(t) || is_vararg(t)) && Base.has_free_typevars(t))
 has_var(t, v::TypeVar) = t === v || (t isa Meet ? has_var(t.a, v) || has_var(t.b, v) :
     (istype(t) || is_vararg(t)) && ccall(:jl_has_typevar, Cint, (Any, Any), t, v) != 0)
-has_existential(t, e) = any(v -> v.right && has_var(t, v.var), e.vars)
+# (A closure over a type is compiled once per type in 1.14, so the loops over a type's environment are written out.)
+function has_existential(t, e)
+    for v in e.vars
+        v.right && has_var(t, v.var) && return true
+    end
+    false
+end
 is_existential_var(t, e) = t isa TypeVar && (b = lookup(e, t); b !== nothing && b.right)
 # C's `==` on jl_value_t*: pointer identity. Julia's `===` is structural for the immutable Union, UnionAll
 # and TypeEq (which 1.14 allocates afresh on every application), so the two differ for equal objects
 # built apart, and rc1's answers follow the pointer.
 ptr(x) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
 boxed_type(a) = a isa Union || a isa UnionAll || is_some_Type(a)
-same(a, b) = a === b && (!boxed_type(a) || !on(:pointers) || ptr(a) == ptr(b))
+# C's `a == b`: one object. Equal types can be two objects, `Tuple{Any,Any}` too.
+function same(a, b)
+    a === b || return false
+    (!istype(a) || ptr(a) == ptr(b)) && return true
+    !cut(:pointers)
+end
 
 function obviously_egal(a, b)
     same(a, b) && return true
@@ -279,18 +439,19 @@ function occurs_inv(t, var::TypeVar, inv::Bool = false)
 end
 # Every occurrence of `var` in `t` is covariant: under tuples, unions and Vararg elements only, not
 # inside a UnionAll, a Vararg length or a Type{} (var_occurs_covariant_only).
-function covariant_only(t, var::TypeVar)
+function covariant_only(t, var::TypeVar, nested = false)     # nested: also under a `where` whose bounds don't use `var`
     t === var && return true
-    t isa Union && return covariant_only(t.a, var) && covariant_only(t.b, var)
-    t isa UnionAll && return !has_var(t, var)
+    t isa Union && return covariant_only(t.a, var, nested) && covariant_only(t.b, var, nested)
+    t isa UnionAll && return nested && !has_var(t.var.lb, var) && !has_var(t.var.ub, var) ? covariant_only(t.body, var, nested) :
+        !has_var(t, var)
     if t isa DataType
-        t.name === Tuple.name && return all(p -> covariant_only(p, var), t.parameters)
+        t.name === Tuple.name && return all(p -> covariant_only(p, var, nested), t.parameters)
         return !has_var(t, var)
     end
     if is_vararg(t)
         N = va_N(t)
         N !== nothing && has_var(N, var) && return false
-        return covariant_only(va_T(t), var)
+        return covariant_only(va_T(t), var, nested)
     end
     (is_some_Type(t) || t isa Meet) && return !has_var(t, var)
     true
@@ -305,6 +466,65 @@ function record!(vb, e::Env, param)
     end
 end
 cov_count(vb) = max(vb.occurs_cov, on(:ccheck_scope) ? vb.cov_diag : 0)
+function has_universal(t, e)
+    for v in e.vars
+        !v.right && has_var(t, v.var) && return true
+        for w in v.innervars
+            has_var(t, w) && return true
+        end
+    end
+    false
+end
+has_env_var(t, e) = has_free(t) && (has_universal(t, e) || has_existential(t, e))
+# record_var_pin: only when an environment was asked for
+function record_pin!(vb, a, e::Env, param)
+    if on(:pins) && !isempty(e.out) && param == INV && e.invdepth > vb.depth0 && !vb.pinned &&
+       (!has_free(a) || !has_existential(a, e))
+        vb.pinned = true
+    end
+    nothing
+end
+certain!(vb, a, e::Env) = (a !== Union{} && vb.lb_certainty < e.channel && (vb.lb_certainty = e.channel); nothing)
+
+# Is `v` bound to `typeof` of an argument by every call that matches `t`? (pins_typeof_static)
+function pins_static(v::TypeVar, t)
+    t === v && return true
+    while t isa UnionAll
+        t.var.ub === v && t.var.lb === Union{} && pins_static(t.var, t.body) && return true
+        t.var === v && return false
+        t = t.body
+    end
+    t isa Union && return pins_static(v, t.a) && pins_static(v, t.b)
+    (t isa DataType && !isabstracttype(t) && t.name === Tuple.name) || return false
+    any(p -> !is_vararg(p) && pins_static(v, p), t.parameters)
+end
+# Does every concrete call that matches `t` determine `v`? `false` is always safe. (constrains_param_static)
+function constrains_static(v::TypeVar, t, cov::Bool)
+    t === v && return !cov || v.lb === Union{}
+    while t isa UnionAll
+        cov && t.var.lb === Union{} && has_var(t.var.ub, v) && pins_static(t.var, t.body) &&
+            constrains_static(v, t.var.ub, true) && return true
+        t.var === v && return false
+        t = t.body
+    end
+    t isa Union && return constrains_static(v, t.a, cov) && constrains_static(v, t.b, cov)
+    is_typeeq(t) && return constrains_static(v, tparam(t), false)
+    (t isa DataType && !isempty(t.parameters)) || return false
+    t.name === Tuple.name || return any(p -> constrains_static(v, p, false), t.parameters)
+    any(p -> constrains_static(v, p, cov), t.parameters[i] for i in 1:length(t.parameters)-1) && return true
+    last = t.parameters[end]
+    if is_vararg(last)
+        return va_N(last) !== nothing && constrains_static(v, va_N(last), cov)
+    end
+    constrains_static(v, last, cov)
+end
+# mark_required_tuple_element: a left element outside any Vararg was matched against `rhs`
+function mark_required!(e::Env, rhs)
+    e.ignore_required && return
+    for v in e.vars
+        v.right && v.lb !== Union{} && !v.lb_required && constrains_static(v.var, rhs, true) && (v.lb_required = true)
+    end
+end
 
 # ---- Type{T}'s kind cover (subtype.c `typeeq_*`, after #62263): a superset of the kinds of the members
 # of T's `==`-class; `Type{T} <: y` needs each of them in `y`.
@@ -435,6 +655,9 @@ function typeeq_kind_mask1(t, env)
     end
     K_ALL
 end
+# Are the types equal to `t` all of one kind? Hardly ever, as rc1's mask has it: even `Int` has a `UnionAll` for an equal,
+# `Union{T,S} where {T<:Int,S<:Int}`.
+one_kind(t) = !(t isa TypeVar) && count_ones(typeeq_kind_mask(t)) == 1
 typeeq_kind_mask(t) = t === Union{} ? K_BOTTOM : K_UNIONALL | typeeq_kind_mask1(t, nothing)
 function typeeq_kind_le(k::DataType, y)
     y isa DataType || return false
@@ -444,7 +667,12 @@ function typeeq_kind_le(k::DataType, y)
     end
     y === Any
 end
-typeeq_mask_le(mask, y) = all(b -> mask & b == 0 || typeeq_kind_le(kind_datatype(b), y), KIND_BITS)
+function typeeq_mask_le(mask, y)
+    for b in KIND_BITS
+        mask & b == 0 || typeeq_kind_le(kind_datatype(b), y) || return false
+    end
+    true
+end
 # `Type{T} where lb<:T<:ub` with `lb == ub` ranges over exactly the class of `lb`
 function typeeq_unpin_tvar(tp0)
     on(:unpin) || return tp0
@@ -460,7 +688,7 @@ end
 function collect_closed!(out, y)
     if y isa Union
         collect_closed!(out, y.a); collect_closed!(out, y.b)
-    elseif length(out) < 32 && !has_free(y)
+    elseif !has_free(y) && (length(out) < 32 || !cut(:kind_cap))
         push!(out, y)
     end
     out
@@ -473,7 +701,7 @@ function typeeq_subtype_kind_cover(tp0, y)
     kinds = Any[kind_datatype(b) for b in KIND_BITS if mask & b != 0]
     closed = collect_closed!(Any[], y)
     isempty(closed) && return false
-    msub(Union{kinds...}, Union{closed...})
+    query(Union{kinds...}, Union{closed...})
 end
 # Does `t` contain a typevar bound by an enclosing `where` of the query (typeeq_vars_bound_in_env)?
 function vars_bound(t, e, wenv)
@@ -526,17 +754,16 @@ function widen_Type_if_concrete(t, e, wenv)
     t
 end
 
-# ---- joins and meets of bounds (jltypes.c `simple_union`, `simple_intersect`, much simplified)
+# ---- joins and meets of bounds (jltypes.c `simple_union`, `simple_intersect`)
 
 # jltypes.c `simple_subtype`: decided when closed; through a variable's upper bound on the left and
 # its lower bound on the right (unless that is concrete); otherwise no.
 function closed_sub(a, b)
     (a === Union{} || b === Any || egal(a, b)) && return true
-    (a isa Meet || b isa Meet) && return false
     if !has_free(a) && !has_free(b)
         # issue #24521: Type{T}s whose typeof(T) differ aren't merged
         on(:typeeq_join) && is_typeeq(a) && is_typeeq(b) && typeof(tparam(a)) !== typeof(tparam(b)) && return false
-        return msub(a, b)
+        return query(a, b)
     end
     a isa TypeVar && return closed_sub(a.ub, b)
     b isa TypeVar && return !is_leaf_bound(b.lb) && closed_sub(a, b.lb)
@@ -544,11 +771,38 @@ function closed_sub(a, b)
     b === Core.TypeofBottom && on(:typeeq_join) && return is_typeeq(a) && tparam(a) === Union{}
     false
 end
+# jltypes.c `simple_subtype2`: (a <: b, b <: a)
+function closed_sub_both(a, b)
+    egal(a, b) && return (true, true)
+    (a === Union{} || b === Any) && return (true, false)
+    (b === Union{} || a === Any) && return (false, true)
+    (has_free(a) || has_free(b)) && return (closed_sub(a, b), closed_sub(b, a))
+    on(:typeeq_join) && is_typeeq(a) && is_typeeq(b) && typeof(tparam(a)) !== typeof(tparam(b)) &&
+        return (false, false)
+    typeof(a) === typeof(b) && struct_equiv(a, b) && return (true, true)
+    (query(a, b), query(b, a))
+end
 # a kind absorbs a TypeEgal{T} with that tag, and TypeofBottom absorbs Type{Union{}}: returns the kind
 function kind_absorbs(k, t)
     on(:typeeq_join) || return false
     is_kind(k) && is_typeegal(t) && typeof(tparam(t)) === k && return true
     k === Core.TypeofBottom && is_typeeq(t) && tparam(t) === Union{}
+end
+# jltypes.c `flatten_type_union`: with `widen`, a `where` around a union gives one `where` per member
+function members!(out, t, widen::Bool)
+    while t isa Union
+        members!(out, t.a, widen)
+        t = t.b
+    end
+    u = widen && t isa UnionAll ? Base.unwrap_unionall(t) : nothing
+    if u isa Union
+        for m in members!(members!(Any[], u.a, widen), u.b, widen)
+            push!(out, Base.rewrap_unionall(m, t))
+        end
+    else
+        push!(out, t)
+    end
+    out
 end
 function simple_join(a, b)
     (a === Union{} || b === Any || obviously_egal(a, b)) && return b
@@ -558,45 +812,256 @@ function simple_join(a, b)
     kind_absorbs(b, a) && return b
     a isa TypeVar && obviously_egal(b, a.lb) && return a
     b isa TypeVar && obviously_egal(a, b.lb) && return b
-    # simple_union: when each is below the other, the first wins
-    sab, sba = closed_sub(a, b), closed_sub(b, a)
-    sab && sba && return a
-    sab && return b
-    sba && return a
-    a isa Meet || b isa Meet ? Any : Union{a, b}
+    # simple_union: members below a member of the other side go; a side that keeps all of its own wins
+    ts = members!(Any[], a, true)
+    na = length(ts)
+    n = length(members!(ts, b, true))
+    live = trues(n)
+    left, ra, rb = n, na, n - na
+    for i in 1:na, j in na+1:n
+        live[i] && live[j] || continue
+        ab, ba = closed_sub_both(ts[i], ts[j])
+        if ab
+            live[i] = false; left -= 1
+            ba || (ra = 0)
+        elseif ba
+            live[j] = false; left -= 1
+            rb = 0
+        end
+    end
+    left == ra && return a
+    left == rb && return b
+    for i in 1:n, j in (i <= na ? (1:na) : (na+1:n))
+        i != j && live[i] && live[j] && closed_sub(ts[i], ts[j]) && (live[i] = false)
+    end
+    Union{ts[live]...}
 end
 function simple_meet(a, b, exact = on(:exact_meet))
     (a === Any || b === Union{} || obviously_egal(a, b)) && return b
     (b === Any || a === Union{}) && return a
-    (a isa Meet || b isa Meet) && return exact ? Meet(a, b) : b
+    exact && (a isa Meet || b isa Meet) && return Meet(a, b)
     (istype(a) || a isa TypeVar) && (istype(b) || b isa TypeVar) || return Union{}
     kind_absorbs(a, b) && return b
     kind_absorbs(b, a) && return a
     a isa TypeVar && obviously_egal(b, a.ub) && return a
     b isa TypeVar && obviously_egal(a, b.ub) && return b
-    closed_sub(a, b) && return a
-    closed_sub(b, a) && return b
-    exact ? Meet(a, b) : b
+    # simple_intersect: members disjoint from the whole other side go
+    ts = members!(Any[], a, false)
+    na = length(ts)
+    n = length(members!(ts, b, false))
+    keep = falses(n)
+    for i in 1:na, j in na+1:n
+        keep[i] && keep[j] && continue
+        disjoint(ts[i], ts[j]) || (keep[i] = keep[j] = true)
+    end
+    any(keep) || return Union{}
+    # -1: strictly above a member of the other side; 1: equal to one; 2: strictly below one
+    rel = zeros(Int, n)
+    for i in 1:na, j in na+1:n
+        keep[i] && keep[j] || continue
+        ab, ba = closed_sub_both(ts[i], ts[j])
+        if ab != ba
+            lo, hi = ab ? (i, j) : (j, i)
+            rel[hi] = -1
+            rel[lo] >= 0 && (rel[lo] = 2)
+        elseif ab
+            rel[i] == 0 && (rel[i] = 1)
+            rel[j] == 0 && (rel[j] = 1)
+        end
+    end
+    all(i -> keep[i] && rel[i] > 0, 1:na) && return a
+    all(i -> keep[i] && rel[i] > 0, na+1:n) && return b
+    for side in (1:na, na+1:n)
+        all(i -> !keep[i] || rel[i] > 0, side) && return Union{ts[filter(i -> keep[i], side)]...}
+    end
+    exact && return Meet(a, b)
+    Union{ts[filter(i -> keep[i] && rel[i] >= (i <= na ? 2 : 0), 1:n)]...}
 end
 # widen_intersect: a Meet over-approximated by a real type before it can leave subtype_unionall
-# (simple_meet with overesi == 2; for two incomparable non-union operands that keeps `b`)
 widen_meet(t) = t isa Meet ? simple_meet(widen_meet(t.a), widen_meet(t.b), false) : t
 
-# ---- the entry point (jl_subtype_env without an environment)
+# Whether two members share no value. For closed ones C runs its intersection half; the model asks it.
+disjoint(a, b) = !has_free(a) && !has_free(b) && on(:empty_meet) ?
+    ccall(:jl_has_empty_intersection, Cint, (Any, Any), a, b) != 0 : obviously_disjoint(a, b, true)
+# subtype.c `obviously_disjoint_` with `specificity == 0`. `cov`: compared as sets of values, so a
+# variable has only the values of its upper bound.
+function obviously_disjoint(a, b, cov::Bool)
+    if cov
+        a, b = var_ub(a), var_ub(b)
+    end
+    (same(a, b) || a === Any || b === Any) && return false
+    isconcretetype(a) && isconcretetype(b) && equality_is_identity(a, b) && return true
+    a, b = Base.unwrap_unionall(a), Base.unwrap_unionall(b)
+    a isa Union && return obviously_disjoint(a.a, b, cov) && obviously_disjoint(a.b, b, cov)
+    b isa Union && return obviously_disjoint(a, b.a, cov) && obviously_disjoint(a, b.b, cov)
+    if is_some_Type(a) && is_some_Type(b)
+        ta, tb = tparam(a), tparam(b)
+        never = params_never_equal(ta, tb)
+        (has_free(ta) || has_free(tb)) && return never
+        return never || ((isconcretetype(ta) || isconcretetype(tb)) && obviously_disjoint(ta, tb, false))
+    elseif is_some_Type(a) || is_some_Type(b)
+        d = is_some_Type(a) ? b : a
+        return d isa DataType && !(d === Any || super_named(d, Core.AnyType.name) !== Any)
+    end
+    a isa DataType && b isa DataType || return a === Union{} || b === Union{}
+    if a.name !== b.name
+        sa, sb = super_named(a, b.name), super_named(b, a.name)
+        sa === Any && sb === Any && return true
+        sa === Any ? (b = sb) : (a = sa)
+    end
+    istuple = is_tuple_type(a)
+    pa, pb = collect(Any, a.parameters), collect(Any, b.parameters)
+    if istuple
+        va, vb = is_va_tuple(pa), is_va_tuple(pb)
+        va || vb || length(pa) == length(pb) || return true
+        va && pop!(pa)
+        vb && pop!(pb)
+    end
+    for (x, y) in zip(pa, pb)
+        if istuple && cov
+            x, y = var_ub(x), var_ub(y)
+        end
+        if x isa TypeVar || y isa TypeVar
+            !istuple && params_never_equal(x, y) && return true
+        elseif istype(x) && istype(y)
+            istuple && (x === Union{} || y === Union{}) && continue
+            obviously_disjoint(x, y, istuple && cov) && return true
+        elseif istype(x) || istype(y)
+            (istype(x) ? x : y) === Any || return true
+        elseif !egal(x, y)
+            return true
+        end
+    end
+    false
+end
+var_ub(t) = (while t isa TypeVar; t = t.ub; end; t)
+is_va_tuple(ps) = !isempty(ps) && is_vararg(ps[end])
+# jltypes.c `jl_type_equality_is_identity`, for two concrete types. Two tuples can both be concrete and still
+# be related, as Tuple{Union{}} and Tuple{Int} are.
+equality_is_identity(a, b) = !is_tuple_type(a) || !is_tuple_type(b) || (a.flags & 0x20 != 0 && b.flags & 0x20 != 0) ||
+    !concrete_above(a) || !concrete_above(b)
+function concrete_above(t)      # has_concrete_supertype; flags 0x20 and 0x40: has_concrete_subtype, maybe_subtype_of_cache
+    t = Base.unwrap_unionall(t)
+    t isa TypeVar && return concrete_above(t.ub)
+    t isa Union && return concrete_above(t.a) && concrete_above(t.b)
+    (t === Union{} || is_some_Type(t)) && return true
+    t isa DataType && !isabstracttype(t) && t.flags & 0x40 != 0 || return false
+    !is_tuple_type(t) || all(p -> concrete_above(is_vararg(p) ? va_T(p) : p), t.parameters)
+end
+super_named(t, name) = (while t !== Any && t.name !== name; t = supertype(t); end; t)
+function params_never_equal(x, y)
+    x isa TypeVar && y isa TypeVar && return false
+    if x isa TypeVar || y isa TypeVar
+        istype(x isa TypeVar ? y : x) || return false     # a variable may stand for a value
+        x, y = x isa TypeVar ? (x.ub, y) : (x, y.ub)
+    end
+    x, y = Base.unwrap_unionall(x), Base.unwrap_unionall(y)
+    x isa DataType && y isa DataType && x !== Any && y !== Any || return false
+    x.name !== y.name && super_named(x, y.name) === Any && super_named(y, x.name) === Any
+end
 
-function msub(x, y)
+include("inclusion.jl")
+
+# ---- the entry points (jl_subtype_env), and the search as a three-valued answer
+
+msub(x, y) = (STEPS[] = 0; BUDGET[] = typemax(Int); empty!(CUTS); set_copies!(x, y); query(x, y))
+# `(answer, environment)`: one slot per leading `where` of `y`, `UNSET` where C leaves NULL
+function msub_env(x, y)
+    STEPS[] = 0; BUDGET[] = typemax(Int); set_copies!(x, y)
+    out = Any[UNSET for _ in 1:env_size(y)]
+    (query(x, y, out), out)
+end
+# `:yes`, `:no`, or `:gave_up` when the search needs more than `budget` steps (or too deep a recursion)
+verdict(x, y; budget = 100_000) = verdict_env(x, y, Any[]; budget)[1]
+# Did the search open a variable on the right whose declared bounds, without variables, exclude every type?
+const NEVER = Ref(false)
+const UNCHECKED = (:declared_unchecked, :gt_shortcut, :lb_shortcut, :exit_unchecked)    # rc1's rules for bounds
+# The same with the environment, one slot per element of `out`
+function verdict_env(x, y, out = Any[UNSET for _ in 1:env_size(y)]; budget = 100_000)
+    STEPS[] = 0; BUDGET[] = budget; empty!(CUTS); NEVER[] = false; set_copies!(x, y)
+    try
+        query(x, y, out) && return (:yes, out)
+        if NEVER[]      # with `:declared_unchecked` off: does the no rest on those bounds alone?
+            old = [FEATURES[k] for k in UNCHECKED]
+            foreach(k -> FEATURES[k] = true, UNCHECKED)
+            unchecked = try query(x, y) finally foreach((k, o) -> FEATURES[k] = o, UNCHECKED, old) end
+            unchecked && throw(Unsupported("bounds that nothing satisfies"))
+        end
+        return (:no, out)
+    catch err
+        (err isa Unsupported && err.what in ("fuel", "budget")) || err isa StackOverflowError || rethrow()
+        return (:gave_up, out)
+    finally
+        BUDGET[] = typemax(Int)
+    end
+end
+env_size(t) = (n = 0; while t isa UnionAll; n += 1; t = t.body; end; n)
+# What dispatch reads as `T` from a slot: a value; nothing when `T` is left undefined
+# (jl_sparam_defined_value). Returns `Some{Any}(value)` or `nothing`.
+function defined_value(sp)
+    sp === UNSET && return nothing
+    if sp isa Core.SimpleVector
+        (length(sp) == 2 && sp[1] isa TypeVar && sp[2] === true && same(sp[1].lb, sp[1].ub)) || return nothing
+        return Some{Any}(sp[1].lb)
+    end
+    Some{Any}(sp)
+end
+# The environment a method match gets for a call whose argument types are below its signature
+# (jl_type_intersection_env_s): the search's, unless some slot was left NULL.
+function dispatch_env(x, y)
+    ans, out = msub_env(x, y)
+    if ans && any(v -> v === UNSET, out)
+        t = y
+        for i in eachindex(out)
+            out[i] = Core.svec(t.var, constrains_static(t.var, t.body, true))
+            t = t.body
+        end
+    end
+    (ans, out)
+end
+
+function query(x, y, out = Any[])
     (y === Any || x === Union{}) && return true
-    same(x, y) && return true
-    if on(:struct_equiv) && typeof(x) === typeof(y) && (y isa UnionAll || y isa Union || is_some_Type(y)) &&
-       struct_equiv(x, y)
+    if !on(:closed_search) && istype(x) && istype(y) && var_free(x) && var_free(y)
+        r = try included(x, y) catch err; err isa Unsupported ? nothing : rethrow() end
+        r === nothing || return r
+    end
+    if same(x, y) || (on(:struct_equiv) && typeof(x) === typeof(y) && (y isa UnionAll || y isa Union || is_some_Type(y)) &&
+                      struct_equiv(x, y))
+        t = x
+        for i in eachindex(out)
+            out[i] = Core.svec(t.var, constrains_static(t.var, t.body, true))
+            t = t.body
+        end
         return true
     end
     if on(:obvious_subtype)
         r = obvious_subtype(x, y, y)
-        r === nothing || return r
+        r === false && return by_length(x, y)
+        r === true && isempty(out) && return true
     end
     e = Env(!has_free(x) && !has_free(y))
-    forall_exists(x, y, e, NONE)
+    e.out = out
+    forall_exists(x, y, e, NONE) || by_length(x, y)
+end
+# `:whole_vararg` off, after a no. A tuple of any length may lie in a union of tuples but in no one member: the shortest
+# tuple and all the longer ones are asked apart, for as long as some member of `y` tells them apart.
+function by_length(x, y)
+    y isa Union && open_below(x, fixed_length(y)) && !has_free(x) && !has_free(y) && !cut(:whole_vararg) || return false
+    x isa Union && return query(x.a, y) && query(x.b, y)
+    ps = Any[x.parameters...]
+    rest = pop!(ps)
+    query(Tuple{ps...}, y) && query(Tuple{ps..., rest.T, rest}, y)
+end
+# Is some member of `x` a tuple of any length, with fewer than `n` elements before its `Vararg`?
+open_below(x, n) = x isa Union ? open_below(x.a, n) || open_below(x.b, n) :
+    is_tuple_type(x) && is_va_tuple(x.parameters) && va_N(x.parameters[end]) === nothing && length(x.parameters) - 1 < n
+# The longest run of elements before a `Vararg`, over the tuples in `y`; one more than its length for a fixed tuple
+function fixed_length(y)
+    y isa Union && return max(fixed_length(y.a), fixed_length(y.b))
+    y = Base.unwrap_unionall(y)
+    is_tuple_type(y) || return 0
+    length(y.parameters) + (is_va_tuple(y.parameters) ? -1 : 1)
 end
 
 # jl_types_struct_equiv (builtins.c egal_types): alpha-equivalence; TypeEgal parameters compare names.
@@ -633,7 +1098,7 @@ function struct_equiv(a, b, env = nothing, names = false)
     egal(a, b)
 end
 # jl_types_equal, without its obviously_unequal fast reject
-types_equal(a, b) = same(a, b) || (typeof(a) === typeof(b) && struct_equiv(a, b)) || (msub(a, b) && msub(b, a))
+types_equal(a, b) = same(a, b) || (typeof(a) === typeof(b) && struct_equiv(a, b)) || (query(a, b) && query(b, a))
 
 is_typeofbottom_typealias(t) = t === Core.TypeofBottom || (is_typeeq(t) && is_bottom_bound(tparam(t)))
 function is_bottom_bound(T)
@@ -865,10 +1330,10 @@ end
 
 function forall_exists(x, y, e::Env, param)
     se = save(e)
-    e.L.used = 0
+    start_search!(e.L)
     while true
         s = exists(x, y, e, se, param)
-        (!s || !next_state!(e.L)) && return s
+        (!s || !next_left!(e.L)) && return s
         se = save(e)
     end
 end
@@ -876,10 +1341,11 @@ end
 function exists(x, y, e::Env, se::Saved, param)
     e.R.used = 0
     while true
-        e.R.depth = 0; e.R.more = 0; e.L.depth = 0; e.L.more = 0
+        start_pass!(e.R); start_pass!(e.L)
         sub(x, y, e, param) && return true
-        restore!(e, se)
-        next_state!(e.R) || return false
+        more = next_state!(e.R)
+        restore!(e, se; keep_out = more)   # `sub_unionall` compares with the slots already filled
+        more || return false
     end
 end
 
@@ -888,25 +1354,25 @@ function local_forall_exists(x, y, e::Env, param, limit_slow::Int)
     oldRmore = e.R.more
     on(:obvious) && obviously_in_union(y, x) && return true
     kindx, kindy = !has_free(x), !has_free(y)
-    kindx && kindy && return msub(x, y)
+    kindx && kindy && return query(x, y)
     has_exists = (!kindx && has_existential(x, e)) || (!kindy && has_existential(y, e))
     if !has_exists
         oldR = copy(e.R)
-        e.L.used = e.R.used = 0; e.L.depth = e.R.depth = 0; e.L.more = e.R.more = 0
+        start_search!(e.L); start_search!(e.R); start_pass!(e.L); start_pass!(e.R)
         s = forall_exists(x, y, e, param)
         restore!(e.R, oldR)
         return s
     end
     if is_existential_var(x, e) != is_existential_var(y, e)
         cov_entry = get_cov(e); cov_max = copy(cov_entry)
-        e.L.used = 0
+        start_search!(e.L)
         local s
         while true
-            e.L.more = 0; e.L.depth = 0
+            start_pass!(e.L)
             set_cov!(e, cov_entry)
             s = sub(x, y, e, param)
             max_cov!(e, cov_max)
-            (!s || !next_state!(e.L)) && break
+            (!s || !next_left!(e.L)) && break
         end
         s && set_cov!(e, cov_max)
         return s
@@ -921,15 +1387,16 @@ function local_forall_exists(x, y, e::Env, param, limit_slow::Int)
     while true
         count = ini_count
         cov_max = get_cov(e)
-        ini_count == 0 ? (e.L.used = 0) : restore!(e.L, latestL)
+        ini_count == 0 ? start_search!(e.L) : restore!(e.L, latestL)
         while true
-            e.L.more = 0; e.L.depth = 0
+            start_pass!(e.L)
             count < 4 && (count += 1)
             set_cov!(e, cov_entry)
             s = sub(x, y, e, param)
             max_cov!(e, cov_max)
             limit && count == 4 && (limited = true)
-            (!s || !next_state!(e.L)) && break
+            (!s || !next_left!(e.L)) && break
+            limited && e.R.more != oldRmore && cut(:limit_slow)
             if limited || e.R.more == oldRmore
                 ini_count = count
                 latestL = copy(e.L)
@@ -944,12 +1411,12 @@ function local_forall_exists(x, y, e::Env, param, limit_slow::Int)
         e.R.more = oldRmore
     end
     s && set_cov!(e, cov_max)
-    if s && e.R.more > oldRmore && (limited || unchanged(e, se))
+    if s && e.R.more > oldRmore && (limited ? cut(:limit_slow) : unchanged(e, se) && cut(:env_prune))
         e.R.more = oldRmore
     end
     s
 end
-# env_unchanged: no ∃ bound changed (by pointer), and no ∃ var turned diagonal.
+# env_unchanged: no ∃ bound changed (by pointer), and no ∃ var turned diagonal or `lb_required`.
 function unchanged(e, se)
     for (v, t) in zip(e.vars, se.b)
         v.right || continue
@@ -957,6 +1424,7 @@ function unchanged(e, se)
         if on(:env_diag)
             is_leaf_typevar(v.var) && cov_count(v) > 1 && max(t[4], t[5]) <= 1 && !v.body_inv && return false
         end
+        on(:lb_required) && v.lb_required != t[8] && return false
     end
     true
 end
@@ -1005,6 +1473,24 @@ function forall_exists_equal(x, y, e::Env)
     s
 end
 
+# rc1 never checks declared bounds, nor a variable's bounds again when one that they mention is settled later. For the
+# alternative of `:exit_unchecked`, each variable remembers what the last check of `lb <: ub` rested on: its bounds,
+# and those of every variable they mention.
+function rests_on(vb, e::Env)
+    out = Any[vb.lb, vb.ub]
+    todo = VB[vb]; done = VB[vb]
+    while !isempty(todo)
+        v = pop!(todo)
+        for w in e.vars
+            any(u -> u === w, done) && continue
+            has_var(v.lb, w.var) || has_var(v.ub, w.var) || continue
+            push!(done, w); push!(todo, w); push!(out, w.lb); push!(out, w.ub)
+        end
+    end
+    out
+end
+same_list(a, b) = length(a) == length(b) && all(i -> a[i] === b[i], eachindex(a))
+settled(vb, e) = vb.lb === Union{} || vb.ub === Any || vb.lb === vb.ub || (vb.seen !== nothing && same_list(vb.seen, rests_on(vb, e)))
 function equal_var(v::TypeVar, x, e::Env)
     v === x && return true
     vb = lookup(e, v)
@@ -1017,12 +1503,22 @@ function equal_var(v::TypeVar, x, e::Env)
         return local_forall_exists(x, vb.lb, e, INV, has_free(x) ? 0 : 1) &&
                local_forall_exists(vb.ub, x, e, NONE, 0)
     end
+    # the lower bound `Any` of a length var means "any Int", not the type `Any`
+    vb.intvalued && vb.lb === Any && istype(x) && (cut(:any_length) || return false)
+    record_pin!(vb, x, e, INV)
+    certain!(vb, x, e)
     if same(vb.lb, x)
         vb.lb_spell = max(vb.lb_spell, e.spell)
         return var_lt(v, x, e, NONE, vb)
     end
-    ccheck(x, vb.ub, e) || return false
-    !same(vb.ub, x) && !ccheck(vb.lb, x, e) && return false
+    saved_ignore = e.ignore_required
+    x isa TypeVar && (e.ignore_required = true)
+    ub_ok = ccheck(x, vb.ub, e)
+    e.ignore_required = saved_ignore
+    ub_ok || return false
+    if !(same(vb.ub, x) && (vb.lb === Union{} || cut(:lb_shortcut)))
+        ccheck(vb.lb, x, e) || return false
+    end
     pinned = same(vb.lb, vb.ub) && vb.lb !== Union{}
     lb = same(vb.ub, x) ? simple_join(vb.lb, x) : x
     if on(:spell_keep) && pinned && same(lb, x) && e.spell <= vb.lb_spell
@@ -1031,6 +1527,7 @@ function equal_var(v::TypeVar, x, e::Env)
         vb.lb = lb; vb.lb_spell = e.spell
     end
     vb.ub = x
+    vb.seen = rests_on(vb, e)            # both bounds were just compared with `x`
     true
 end
 
@@ -1049,14 +1546,15 @@ function ccheck(x, y, e::Env)
     oldL = copy(e.L)
     saved = get_cov(e)
     on(:ccheck_scope) && set_cov!(e, zeros(Int, length(saved)))
-    saved_spell, saved_descent = e.spell, e.value_descent
+    saved_spell, saved_descent, saved_channel = e.spell, e.value_descent, e.channel
     if has_free(x)
         e.spell = min(e.spell, BOUND_PROXY)    # a typevar bound proxy, not a value of the query
+        on(:channel) && (e.channel = min(e.channel, BOUND_PROXY))
     else
         e.value_descent = true
     end
     s = local_forall_exists(x, y, e, COV, 1)
-    e.spell, e.value_descent = saved_spell, saved_descent
+    e.spell, e.value_descent, e.channel = saved_spell, saved_descent, saved_channel
     if on(:ccheck_scope)
         for (i, v) in enumerate(e.vars)
             i <= length(saved) || break
@@ -1079,12 +1577,12 @@ function subtype_left_var(x, y, e::Env, param)
 end
 
 # Forall variables' covariant counts are reset while their own bound is checked.
-function with_forall_scope(f, e::Env)
+function left_in_forall_scope(x, y, e::Env, param)
     saved = get_cov(e)
     for v in e.vars
         v.right || (v.occurs_cov = 0)
     end
-    s = f()
+    s = subtype_left_var(x, y, e, param)
     for (i, v) in enumerate(e.vars)
         i <= length(saved) || break
         if !v.right
@@ -1099,17 +1597,30 @@ singleton_sub(v, a) = a === v || a === Any || (a isa Union && (singleton_sub(v, 
 sub_singleton(a, v) = a === v || a === Union{} || (a isa Union && sub_singleton(a.a, v) && sub_singleton(a.b, v))
 
 # A length variable compared with a shifted length: only a var, Union{} or Any can be (var_lt/var_gt).
-offset_reject(e, a) = e.Loffset != 0 && !(a isa TypeVar) && a !== Union{} && a !== Any
+function offset_reject(e, a, b)
+    (e.Loffset == 0 || a === Union{} || a === Any) && return false
+    a isa TypeVar || return true
+    # `b` stands for `a` plus an offset, which nothing records. That matters if `b` is used again.
+    b.right && uses(b.body, b.var) > 1 && !cut(:offset_vars) && throw(Unsupported("length offset"))
+    false
+end
+uses(t, v) = t === v ? 1 : t isa Union || t isa Meet ? uses(t.a, v) + uses(t.b, v) :
+    t isa UnionAll ? uses(t.var.lb, v) + uses(t.var.ub, v) + uses(t.body, v) :
+    t isa DataType ? sum(p -> uses(p, v), t.parameters; init = 0) :
+    is_vararg(t) ? uses(va_T(t), v) + uses(va_N(t), v) : is_some_Type(t) ? uses(tparam(t), v) : 0
 
 # b <: a, for a variable b
 function var_lt(b::TypeVar, a, e::Env, param, bb)
     bb === nothing && return isinner(e, b) ? subtype_left_var(b.ub, a, e, param) : singleton_sub(b, a)
     record!(bb, e, param)
-    offset_reject(e, a) && return false
-    bb.right || return with_forall_scope(() -> subtype_left_var(bb.ub, a, e, param), e)
+    offset_reject(e, a, bb) && return false
+    bb.right || return left_in_forall_scope(bb.ub, a, e, param)
+    record_pin!(bb, a, e, param)
     same(bb.ub, a) && return true
+    before = settled(bb, e)
     (bb.lb === Union{} && !istype(a) && !(a isa TypeVar)) || ccheck(bb.lb, a, e) || return false
     bb.ub = simple_meet(bb.ub, a)
+    bb.seen = before ? rests_on(bb, e) : nothing
     true
 end
 
@@ -1117,14 +1628,21 @@ end
 function var_gt(b::TypeVar, a, e::Env, param, bb)
     bb === nothing && return isinner(e, b) ? subtype_left_var(a, b.lb, e, param) : sub_singleton(a, b)
     record!(bb, e, param)
-    offset_reject(e, a) && return false
-    bb.right || return with_forall_scope(() -> subtype_left_var(a, bb.lb, e, param), e)
+    offset_reject(e, a, bb) && return false
+    bb.right || return left_in_forall_scope(a, bb.lb, e, param)
+    record_pin!(bb, a, e, param)
+    certain!(bb, a, e)
     if same(bb.lb, a)
         bb.lb_spell = max(bb.lb_spell, e.spell)
-        return true
+        return bb.ub === Any || a === Union{} || same(bb.lb, bb.ub) || cut(:gt_shortcut) || ccheck(a, bb.ub, e)
     end
+    before = settled(bb, e)
     if !(bb.ub === Any && !istype(a) && !(a isa TypeVar))
-        ccheck(a, bb.ub, e) || return false
+        saved = e.ignore_required
+        e.ignore_required = true
+        ub_ok = ccheck(a, bb.ub, e)
+        e.ignore_required = saved
+        ub_ok || return false
     end
     pinned = same(bb.lb, bb.ub) && bb.lb !== Union{}
     lb = simple_join(bb.lb, a)
@@ -1133,6 +1651,7 @@ function var_gt(b::TypeVar, a, e::Env, param, bb)
     elseif !same(bb.lb, lb)
         bb.lb = lb; bb.lb_spell = e.spell
     end
+    bb.seen = before ? rests_on(bb, e) : nothing
     true
 end
 
@@ -1150,9 +1669,10 @@ end
 
 # unalias_unionall: rename if the var is already bound, occurs in a bound that changed, or escaped
 function unalias(u::UnionAll, e::Env)
+    uv = u.var
     for v in Iterators.reverse(e.vars)
-        if v.var === u.var || (!same(v.lb, v.var.lb) && has_var(v.lb, u.var)) ||
-           (!same(v.ub, v.var.ub) && has_var(v.ub, u.var)) || any(w -> w === u.var, v.innervars)
+        if v.var === uv || (!same(v.lb, v.var.lb) && has_var(v.lb, uv)) ||
+           (!same(v.ub, v.var.ub) && has_var(v.ub, uv)) || any(w -> w === uv, v.innervars)
             return rename(u)
         end
     end
@@ -1164,12 +1684,21 @@ may_capture_free_var(t, v, e) = !(t isa DataType && !has_free(t)) && !e.closed &
 function sub_unionall(t, u::UnionAll, e::Env, R::Bool, param)
     u = unalias(u, e)
     may_capture_free_var(t, u.var, e) && (u = rename(u))
-    vb = VB(u.var, u.var.lb, u.var.ub, R, 0, 0, 0, false, e.invdepth, occurs_inv(u.body, u.var), TypeVar[], BOUND_NONE)
+    vb = VB(u.var, u.var.lb, u.var.ub, R, e.invdepth, occurs_inv(u.body, u.var))
+    vb.body = u.body
     push!(e.vars, vb)
     if R
+        # Off, the two checks of declared bounds pass over a variable that the body doesn't use. Julia's `UnionAll` drops
+        # such a `where`, so only the signature of a method can have one.
+        if !on(:declared_unchecked) && vb.lb !== Union{} && vb.ub !== Any && !has_free(vb.lb) && !has_free(vb.ub) && has_var(u.body, u.var)
+            query(vb.lb, vb.ub) || (NEVER[] = true)
+        end
+        e.outidx += 1
         ans = sub(t, u.body, e, param)
+        e.outidx -= 1
     else
-        if on(:lsplit) && vb.lb === Union{} && vb.ub isa Union && !vb.body_inv && covariant_only(u.body, u.var)
+        if on(:lsplit) && vb.lb === Union{} && vb.ub isa Union && !vb.body_inv &&
+           (covariant_only(u.body, u.var) || (covariant_only(u.body, u.var, true) && !cut(:split_inner)))
             vb.ub = pick_element(vb.ub, e.L, false)
         end
         ans = sub(u.body, t, e, param)
@@ -1177,36 +1706,130 @@ function sub_unionall(t, u::UnionAll, e::Env, R::Bool, param)
     diagonal = on(:diagonal) && cov_count(vb) > 1 && !vb.body_inv
     # the diagonal check sees a Type{X} lower bound widened to its tag, when that tag holds all of it
     concrete_lb = diagonal && vb.occurs_inv == 0 && on(:widen_type) ? widen_Type_if_concrete(vb.lb, e, nothing) : vb.lb
+    # the environment sees it for one ordinary argument-slot occurrence too
+    env_lb = on(:widen_env) && vb.occurs_inv == 0 && (diagonal || (vb.occurs_cov == 1 && vb.cov_diag == 0)) ?
+        widen_Type_if_concrete(vb.lb, e, nothing) : vb.lb
     if ans && (vb.concrete || (diagonal && is_leaf_bound(u.var.lb)))
         if vb.concrete && !diagonal && !is_leaf_bound(vb.ub)
             ans = false
         elseif vb.lb isa TypeVar
             w = lookup(e, vb.lb)
-            w === nothing || (w.concrete = true)
-        elseif !is_leaf_bound(concrete_lb)
+            if w !== nothing
+                w.concrete = true
+            elseif !is_leaf_bound(vb.lb.ub) && !any(c -> c === vb.lb, e.concrete_inner) && !cut(:diag_scope)
+                ans = false
+            end
+        elseif !is_leaf_bound(concrete_lb) || (is_typeeq(concrete_lb) && !one_kind(tparam(concrete_lb)) && !cut(:type_leaf))
             ans = false
+        end
+    end
+    if ans && R && !settled(vb, e) && !cut(has_free(u.var.lb) || has_free(u.var.ub) ? :exit_unchecked : :declared_unchecked) && has_var(u.body, u.var)
+        kept = [(w.pinned, w.lb_certainty, w.lb_required, w.tainted, w.occurs_inv, w.occurs_cov, w.cov_diag, w.concrete, w.lb_spell) for w in e.vars]
+        out = copy(e.out)
+        ans = ccheck(vb.lb, vb.ub, e)
+        copyto!(e.out, out)                 # a branch that fails in there clears the slots of the vars inside this one
+        for (w, k) in zip(e.vars, kept)     # a question, not a step of the search: it leaves no mark
+            w.pinned, w.lb_certainty, w.lb_required, w.tainted, w.occurs_inv, w.occurs_cov, w.cov_diag, w.concrete, w.lb_spell = k
         end
     end
     pop!(e.vars)
     ans || return false
+    widened = vb.ub isa Meet
     vb.ub = widen_meet(vb.ub)
     # Outer ∃ bounds that mention this variable: through an invariant constructor they can't hold
     # for every value of it, unless it was pinned to one value.
-    for w in e.vars
+    val = same(vb.lb, vb.ub) ? Some{Any}(vb.lb) : nothing     # new_tvar
+    for w in Iterators.reverse(e.vars)
         w.right || continue
         if has_var(w.ub, vb.var) || has_var(w.lb, vb.var)
-            on(:outer_taint) && w.depth0 != vb.depth0 && !same(vb.lb, vb.ub) && return false
-            if same(vb.lb, vb.ub)
-                val = vb.lb
-            else
-                val = newtvar(vb.var.name, vb.lb, vb.ub)
-                push!(e.vars[1].innervars, val)
+            w.depth0 != vb.depth0 && !same(vb.lb, vb.ub) && cut(:outer_taint) && return false
+            on(:tainted) && (w.tainted = true)
+            if val === nothing                           # one fresh var for all the outer ones
+                widened && !cut(:meet_widened) && throw(Unsupported("widened meet"))
+                val = Some{Any}(newtvar(vb.var.name, vb.lb, vb.ub))
+                push!(e.vars[1].innervars, something(val))
+                !R && diagonal && is_leaf_bound(u.var.lb) && push!(e.concrete_inner, something(val))
             end
-            w.ub = subst(w.ub, vb.var, val)
-            w.lb = subst(w.lb, vb.var, val)
+            w.ub = subst(w.ub, vb.var, something(val))
+            w.lb = subst(w.lb, vb.var, something(val))
+            for v in e.vars                              # the renaming changes no check
+                v.seen === nothing || (v.seen = Any[subst(t, vb.var, something(val)) for t in v.seen])
+            end
+        end
+        if val !== nothing && on(:inner_subst)
+            for v in w.innervars
+                has_var(v.lb, vb.var) && setfield_lb!(v, subst(v.lb, vb.var, something(val)))
+                has_var(v.ub, vb.var) && setfield_ub!(v, subst(v.ub, vb.var, something(val)))
+            end
         end
     end
+    R && fills_env(e) && fill_out!(e, t, u, vb, env_lb, val)
     true
+end
+# An inner var's bounds are replaced in place, as C does. (`TypeVar` is mutable, with constant fields.)
+setfield_lb!(v::TypeVar, x) = (KEEP_ALIVE[v] = push!(get(KEEP_ALIVE, v, Any[]), x);
+    unsafe_store!(Ptr{Ptr{Cvoid}}(pointer_from_objref(v)), ptr(x), 2); nothing)
+setfield_ub!(v::TypeVar, x) = (KEEP_ALIVE[v] = push!(get(KEEP_ALIVE, v, Any[]), x);
+    unsafe_store!(Ptr{Ptr{Cvoid}}(pointer_from_objref(v)), ptr(x), 3); nothing)
+const KEEP_ALIVE = IdDict{TypeVar,Vector{Any}}()
+
+# ---- the environment: the value of the ∃ variable of `u`, now that its body holds (subtype_unionall's
+# end, subtype_unionall_envout_value). `svec(T, constrained)` marks an uncertain value.
+
+function fill_out!(e::Env, t, u::UnionAll, vb::VB, lb, val)
+    vb.pinned && has_existential(vb.lb, e) && !has_env_var(vb.ub, e) && (lb = vb.ub)
+    # a var bound only through another var's declared bounds (PROXY) needn't be determined by every call
+    constrained = vb.occurs_inv > 0 || (cov_count(vb) > 0 && u.var.lb === Union{} &&
+                                        (vb.lb_certainty > BOUND_PROXY || vb.lb_required))
+    new = out_value(e, t, u, vb, lb, val, constrained)
+    i = e.outidx + 1
+    old = e.out[i]
+    if old !== UNSET && !egal(old, new)
+        # two union branches gave different values: unknown, unless both pin the same one
+        a, b = defined_value(old), defined_value(new)
+        if a !== nothing && b !== nothing && egal(something(a), something(b))
+            old isa Core.SimpleVector || (e.out[i] = new)
+        else
+            flag(s) = s isa Core.SimpleVector && length(s) == 2 ? s[2] === true : true
+            e.out[i] = Core.svec(u.var, flag(old) && flag(new))
+        end
+    else
+        e.out[i] = new
+    end
+    nothing
+end
+# a closed type reached only through `==` positions is known up to `==`: a var with both bounds equal to it
+function eq_marker(u, vb, lb, constrained)
+    if istype(lb) && lb !== Union{} && vb.lb_certainty < BOUND_EGAL && !has_free(lb)
+        return Core.svec(newtvar(u.var.name, lb, lb), constrained || vb.lb_certainty == BOUND_EQ)
+    end
+    nothing
+end
+function out_value(e, t, u, vb, lb, val, constrained)
+    vb.intvalued && lb === Any && return Vararg          # stands for "N, any Int"
+    if !vb.pinned && lb !== Union{}
+        if vb.occurs_inv > 0 && (vb.tainted || has_env_var(lb, e))
+            return Core.svec(lb, constrained && !has_existential(lb, e))
+        end
+        if is_leaf_bound(lb) && !has_env_var(lb, e)
+            m = eq_marker(u, vb, lb, constrained)
+            return m === nothing ? lb : m
+        end
+        if constrained && !has_free(t) && !has_free(lb) &&
+           ((t isa DataType && isconcretetype(t)) || Base.isdispatchtuple(t))
+            return lb                                    # a concrete left side: the least solution
+        end
+        lb isa TypeVar && return Core.svec(lb, constrained)
+        return Core.svec(newtvar(u.var.name, Union{}, lb), constrained)
+    end
+    if same(lb, vb.ub) || lb !== Union{}
+        (vb.tainted || has_env_var(lb, e)) && return Core.svec(lb, constrained && !has_existential(lb, e))
+        m = eq_marker(u, vb, lb, constrained)
+        return m === nothing ? lb : m
+    end
+    same(lb, u.var.lb) && same(vb.ub, u.var.ub) && val === nothing && return Core.svec(u.var, constrained)
+    val === nothing && return Core.svec(newtvar(u.var.name, vb.lb, vb.ub), constrained)
+    Core.svec(something(val), constrained)
 end
 
 function rename(u::UnionAll)
@@ -1215,9 +1838,10 @@ function rename(u::UnionAll)
 end
 # Structural substitution of `x` for `v` in `t`, rebuilding through Julia's constructors (which
 # normalize as jl_instantiate_type_in_env does: `Vararg{T,2}` expands, `Type{}` is allocated afresh).
+names_var(t, v) = t isa Meet ? names_var(t.a, v) || names_var(t.b, v) : has_var(t, v)
 function subst(t, v::TypeVar, x)
     t === v && return x
-    t isa Meet && return on(:meet_opaque) ? t : Meet(subst(t.a, v, x), subst(t.b, v, x))
+    t isa Meet && return !names_var(t, v) || cut(:meet_opaque) ? t : Meet(subst(t.a, v, x), subst(t.b, v, x))
     has_var(t, v) || return t
     t isa Union && return Union{subst(t.a, v, x), subst(t.b, v, x)}
     if t isa UnionAll
@@ -1256,9 +1880,9 @@ end
 # the element check of a tuple position (subtype_tuple_tail's and subtype_tuple_varargs's shared shape)
 function tuple_elem(xi, yi, e::Env, param)
     if (e.R.depth == 0 ? !has_free(xi) : (xi isa DataType && isconcretetype(xi))) && !has_free(yi)
-        return msub(xi, yi)          # a separable sub-formula, decided on its own (jl_subtype)
+        return query(xi, yi)         # a separable sub-formula, decided on its own (jl_subtype)
     end
-    sub(xi, yi, e, param)
+    by_length(xi, yi) || sub(xi, yi, e, param)
 end
 
 function sub_tuple_varargs(vtx, vty, lastx, lasty, vx, vy, x_reps, e::Env, param)
@@ -1284,17 +1908,23 @@ function sub_tuple_varargs(vtx, vty, lastx, lasty, vx, vy, x_reps, e::Env, param
         x_same = vx > 1 || (lastx !== nothing && obviously_egal(xp0, lastx))
         y_same = vy > 1 || (lasty !== nothing && obviously_egal(yp0, lasty))
         x_reps = y_same && x_same ? x_reps + 1 : 1
-        if x_reps > 2 && on(:tuple_reps)
+        if x_reps > 2 && cut(:tuple_reps)
             # an identical type on the left needn't be compared to the same element more than twice
         elseif on(:tuple_reps) && x_same && e.R.depth == 0 && y_same && !has_free(xp0) && !has_free(yp0)
             # repeated elements
         elseif (e.R.depth == 0 ? !has_free(xp0) : (xp0 isa DataType && isconcretetype(xp0))) && !has_free(yp0)
-            msub(xp0, yp0) || return false
+            query(xp0, yp0) || return false
+        elseif by_length(xp0, yp0)
         else
             # in Vararg{T1} <: Vararg{T2}, check twice to simulate several arguments (the diagonal rule)
-            sub(xp0, yp0, e, param) || return false
-            if x_reps < 2 && on(:va_twice)
-                sub(xp0, yp0, e, COV) || return false
+            copies = !on(:va_twice) || x_reps >= 2 ? 1 : 2
+            # Two copies use each of two variables once, and then neither has to be concrete. Twice as many copies as
+            # there are ways to match with a variable were enough for every query tried (valuetest.jl); not proved.
+            has_free(yp0) && open_ways(yp0) > 1 && !cut(:tuple_reps) && (copies = 2 * open_ways(yp0))
+            for i in 1:copies
+                start = e.L.depth
+                sub(xp0, yp0, e, i == 1 ? param : COV) || return false
+                by_place!(e, start, xp0)
             end
         end
     end
@@ -1309,6 +1939,7 @@ function sub_tuple_varargs(vtx, vty, lastx, lasty, vx, vy, x_reps, e::Env, param
         is_long(yl2) && return false     # x's length is free, y's is now fixed
         if ylv2 !== nothing
             (ylv2.depth0 != e.invdepth || ylv2.lb !== Union{} || ylv2.ub !== Any) && return false
+            ylv2.intvalued = true
         end
         # set N's lower bound to Any (`intvalued` reads that as "any Int", for envout only)
         e.invdepth += 1
@@ -1320,6 +1951,8 @@ function sub_tuple_varargs(vtx, vty, lastx, lasty, vx, vy, x_reps, e::Env, param
     e.invdepth += 1
     bx = xp1 isa TypeVar ? lookup(e, xp1) : nothing
     by = yp1 isa TypeVar ? lookup(e, yp1) : nothing
+    bx === nothing || (bx.intvalued = true)
+    by === nothing || (by.intvalued = true)
     bx !== nothing && is_long(bx.lb) && (xp1 = bx.lb)
     by !== nothing && is_long(by.lb) && (yp1 = by.lb)
     if is_long(xp1) && is_long(yp1)
@@ -1369,10 +2002,12 @@ function sub_tuple_tail(xd::DataType, yd::DataType, e::Env, param)
         j >= ly && return vx != 0
         xi = vx != 0 ? va_T(xi) : xi
         yi = vy != 0 ? va_T(yi) : yi
+        required = vx == 0 && param == COV
         x_same = vx > 1 || (lastx !== nothing && obviously_egal(xi, lastx))
         y_same = vy > 1 || (lasty !== nothing && obviously_egal(yi, lasty))
         x_reps = y_same && x_same ? x_reps + 1 : 1
-        if x_reps > 2 && on(:tuple_reps)
+        start = e.L.depth
+        if x_reps > 2 && cut(:tuple_reps)
             # an identical type on the left needn't be compared to the same element more than twice
         elseif on(:tuple_reps) && x_same && e.R.depth == 0 &&
                ((y_same && !has_free(xi) && !has_free(yi)) ||
@@ -1381,6 +2016,8 @@ function sub_tuple_tail(xd::DataType, yd::DataType, e::Env, param)
         else
             tuple_elem(xi, yi, e, param) || return false
         end
+        by_place!(e, start, xi)
+        required && mark_required!(e, yi)
         lastx = xi; lasty = yi
         (i < lx - 1 || vx == 0) && (i += 1)
         (j < ly - 1 || vy == 0) && (j += 1)
@@ -1436,8 +2073,12 @@ function sub_tuple(xd::DataType, yd::DataType, e::Env, param)
 end
 
 # The main case analysis (subtype in subtype.c), in its order.
-function sub(x, y, e::Env, param)
-    (e.steps += 1) > FUEL && throw(Unsupported("fuel"))
+# Every recursion of the search goes through here. The barrier only keeps Julia's type inference from
+# following the whole search as one cycle, which made the model take minutes to compile.
+sub(x, y, e::Env, param) = Base.inferencebarrier(sub_cases)(x, y, e, param)::Bool
+function sub_cases(x, y, e::Env, param)
+    (e.steps += 1) > (BUDGET[] == typemax(Int) ? FUEL : BUDGET[]) && throw(Unsupported("fuel"))
+    (STEPS[] += 1) > BUDGET[] && throw(Unsupported("budget"))
     x isa Meet && throw(Unsupported("Meet on the left"))
     (is_vararg(x) || is_vararg(y)) && throw(Unsupported("bare Vararg"))
     if x isa Union
@@ -1520,11 +2161,11 @@ function sub(x, y, e::Env, param)
         xd === Any && return false
     end
     if x isa UnionAll
-        same(x, y) && return true
+        same(x, y) && !fills_env(e) && return true
         return sub_unionall(y, x, e, false, param)
     end
     # every member of a closed Type{X}/TypeEgal{X} is a type, so bare `Type` holds
-    if on(:type_any) && y isa UnionAll && ptr(y) == ptr(Type) && is_some_Type(x) && !has_free(x)
+    if on(:type_any) && y isa UnionAll && ptr(y) == ptr(Type) && !fills_env(e) && is_some_Type(x) && !has_free(x)
         return true
     end
     y isa UnionAll && return sub_unionall(x, y, e, true, param)
@@ -1551,12 +2192,15 @@ function sub(x, y, e::Env, param)
         return ans
     end
     if is_typeeq(x) && is_typeeq(y)
-        saved = e.spell
-        param != INV && !e.value_descent && (e.spell = min(e.spell, BOUND_EQ))
+        saved, saved_channel = e.spell, e.channel
+        if param != INV && !e.value_descent      # an argument slot pins its type only up to `==`
+            e.spell = min(e.spell, BOUND_EQ)
+            on(:channel) && (e.channel = min(e.channel, BOUND_EQ))
+        end
         e.invdepth += 1
         ans = forall_exists_equal(tparam(x), tparam(y), e)
         e.invdepth -= 1
-        e.spell = saved
+        e.spell, e.channel = saved, saved_channel
         return ans
     end
     if is_typeeq(x) && y isa DataType

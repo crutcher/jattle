@@ -1,9 +1,15 @@
-# RFC 05 review: run Julia 1.14.0-rc1's own test/subtype.jl with every `<:`-style query recorded, then
-# compare model.jl with rc1 on each distinct recorded pair. The test file is read from the Julia checkout
-# at the tag (set JULIA_SRC to another checkout). Add `ablate` to switch each feature off in turn.
-#   ~/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no harvest.jl [ablate]
-include(joinpath(@__DIR__, "model.jl"))
-using .SubModel, Serialization
+# RFC 05 review: run one of Julia 1.14.0-rc1's own test files with every `<:`-style query recorded, then
+# compare model.jl with this Julia on each distinct recorded pair, environments included (measure.jl). The
+# file is read from the Julia checkout at the tag (set JULIA_SRC to another checkout).
+#   julia +1.14.0-rc1 --startup-file=no harvest.jl [subtype | specificity | core] [shard/nshards] [ablate]
+# `subtype` records what the file asks with `<:` and its helpers. The other two also record `isa` and
+# `args_morespecific` (both ways), and what their definitions and calls ask: each method that the file
+# defines against its siblings, and each compiled call against them.
+include(joinpath(@__DIR__, "measure.jl"))
+using Serialization
+const FILE = isempty(ARGS) || !(ARGS[1] in ("subtype", "specificity", "core")) ? "subtype" : ARGS[1]
+const SHARD = (i = findfirst(contains('/'), ARGS); i === nothing ? (1, 1) : Tuple(parse.(Int, split(ARGS[i], '/'))))
+source(f) = read(`git -C $(get(ENV, "JULIA_SRC", "../julia")) show v1.14.0-rc1:test/$f`, String)
 const RECORDED = Vector{Tuple{Any,Any}}(); const SEEN = Set{Tuple{UInt,UInt}}(); const ERRS = String[]
 module Sandbox
     const RECF = Ref{Any}()
@@ -14,16 +20,25 @@ Sandbox.RECF[] = function (f, a, b)
         k = (objectid(a), objectid(b))
         k in SEEN || (push!(SEEN, k); push!(RECORDED, (a, b)))
     end
+    f === :args_morespecific && return (a <: b; b <: a; Sandbox.RECF[](:<:, b, a); ccall(:jl_type_morespecific, Cint, (Any, Any), a, b) != 0)
     f === :issub || f === :<: ? a <: b : f === :>: ? a >: b : f === :issub_strict ? (a <: b && !(b <: a)) :
     f === :isequal_type ? (a <: b && b <: a) : f === :notequal_type ? !(a <: b && b <: a) : error()
 end
-const QFUNS = (:issub, :issub_strict, :isequal_type, :notequal_type, :<:, :>:)
+const QFUNS = (:issub, :issub_strict, :isequal_type, :notequal_type, :<:, :>:, (FILE == "subtype" ? () : (:args_morespecific,))...)
+Core.eval(Sandbox, quote
+    ISA(x, T) = (T isa Type && REC(:<:, x isa Type ? Core.TypeEgal{x} : typeof(x), T); isa(x, T))
+    INC(f) = foreach(a -> Core.eval($Sandbox, a), Meta.parseall($source(f)).args)
+end)
 function rw(e, decl = false)
     e isa Expr || return e
     h = e.head
     if !decl && h === :call && length(e.args) == 3 && e.args[1] in QFUNS
         return Expr(:call, GlobalRef(Sandbox, :REC), QuoteNode(e.args[1]), rw(e.args[2]), rw(e.args[3]))
     end
+    if !decl && FILE != "subtype" && h === :call && length(e.args) == 3 && e.args[1] === :isa
+        return Expr(:call, GlobalRef(Sandbox, :ISA), rw(e.args[2]), rw(e.args[3]))
+    end
+    h === :call && e.args[1] === :include && return Expr(:call, GlobalRef(Sandbox, :INC), e.args[2])
     if !decl && (h === :<: || h === :>:) && length(e.args) == 2
         return Expr(:call, GlobalRef(Sandbox, :REC), QuoteNode(h), rw(e.args[1]), rw(e.args[2]))
     end
@@ -45,8 +60,7 @@ function rw(e, decl = false)
     end
     Expr(h, (rw(a, decl && h in (:braces, :<:, :>:, :comparison)) for a in e.args)...)
 end
-src = read(`git -C $(get(ENV, "JULIA_SRC", "../julia")) show v1.14.0-rc1:test/subtype.jl`, String)
-ex = rw(Meta.parseall(src))
+ex = rw(Meta.parseall(source(FILE * ".jl")))
 redirect_stdout(devnull) do
     redirect_stderr(devnull) do
         for a in ex.args
@@ -67,27 +81,34 @@ for (a, b) in RECORDED
     k = string(a, " <: ", b, " | ", objectid(a), objectid(b))
     haskey(seen, k) || (seen[k] = (a, b))
 end
-P = collect(values(seen))
-foreach(println, first(ERRS, 15)); println(length(ERRS), " errors"); println("recorded ", length(RECORDED), ", distinct ", length(P))
-jsub(a, b) = try a <: b catch e; :error end
-msub_(a, b) = try msub(a, b) catch e; e isa SubModel.Unsupported ? Symbol("U:", e.what) : Symbol("crash:", typeof(e)) end
-nb = 0; nc = 0; other = Dict{Any,Int}(); bads = Any[]
-for (x, y) in P
-    j = jsub(x, y); m = msub_(x, y)
-    if j isa Bool && m isa Bool
-        global nc += 1
-        j != m && (global nb += 1; push!(bads, (x, y, j, m)))
-    else
-        k = (j isa Bool ? :ok : j, m isa Bool ? :ok : m); other[k] = get(other, k, 0) + 1
+if FILE != "subtype"      # what the file's definitions and calls ask
+    inside(m) = (while m !== parentmodule(m) && m !== Sandbox; m = parentmodule(m); end; m === Sandbox)
+    byname = Dict{Any,Vector{Method}}()
+    Base.visit(Core.methodtable) do m
+        m isa Method && inside(m.module) && push!(get!(byname, (m.module, m.name), Method[]), m)
+    end
+    for ms in values(byname), a in ms, b in ms
+        a === b || (seen[string("sig ", objectid(a.sig), objectid(b.sig))] = (a.sig, b.sig))
+        s = a.specializations
+        for mi in (s isa Core.MethodInstance ? (s,) : s)
+            mi isa Core.MethodInstance && (seen[string("mi ", objectid(mi), objectid(b.sig))] = (mi.specTypes, b.sig))
+        end
     end
 end
-sort!(bads, by = b -> length(string(b[1], b[2])))
-for (x, y, j, m) in first(bads, 40)
-    println("  BAD ", x, "  <:  ", y, "   julia=", j, " model=", m, "   free:", Base.has_free_typevars(x) || Base.has_free_typevars(y))
+order = sort!(collect(keys(seen)))
+P = [seen[k] for k in order[SHARD[1]:SHARD[2]:end]]
+foreach(println, first(ERRS, 15)); println(length(ERRS), " errors"); println("recorded ", length(RECORDED), ", distinct ", length(seen))
+free(t) = Base.has_free_typevars(t)
+c = Count(); nfree = 0
+for (x, y) in P
+    free(x) || free(y) ? (global nfree += 1; julia_sub(x, y) == model_sub(x, y) || println("  free: ", x, "  <:  ", y)) : check!(c, x, y)
 end
-println("compared ", nc, ", disagreements ", nb, " (with free typevars in inputs: ", count(b -> Base.has_free_typevars(b[1]) || Base.has_free_typevars(b[2]), bads), "), not compared ", other)
+println("free type variables in the query: ", nfree)
+report("test/" * FILE, c)
+jsub(a, b) = julia_sub(a, b)
+msub_(a, b) = model_sub(a, b)
 
-if get(ARGS, 1, "") == "ablate"
+if "ablate" in ARGS
     J = [jsub(x, y) for (x, y) in P]
     for f in sort(collect(keys(FEATURES)))
         FEATURES[f] = false

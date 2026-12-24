@@ -1,5 +1,5 @@
 # Difftest of model.jl against Julia's `<:` (RFC 05, spike 1). Run with the reference Julia:
-#   ~/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no difftest.jl [universe] [ablate]
+#   julia +1.14.0-rc1 --startup-file=no difftest.jl [universe] [ablate]
 # universe: `sig` (the types report's 706 types, probes/types/probe/x.jl, seed 3); `deep[:seed]` (a second
 # generator: deeper nesting, unions inside invariant parameters, lower bounds, a two-parameter type;
 # seed 7 is the one the model was debugged against); `wide[:seed]` (a third, never used while writing the
@@ -9,7 +9,7 @@
 # the older pieces and both added with the model's Vararg/Type{}/value extension (seeds 1-99 used while
 # debugging it; seeds of 1000 and up held out).
 using Random
-include(joinpath(@__DIR__, "model.jl"))
+isdefined(@__MODULE__, :SubModel) || include(joinpath(@__DIR__, "model.jl"))
 using .SubModel
 
 # The report's generator (probes/types/probe/v.jl), unchanged.
