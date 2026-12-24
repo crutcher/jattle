@@ -1,0 +1,132 @@
+//! Normalizing open types (#1228, `specs/GNormal.antt`): Julia 1.14.0-rc1's `normalize_unionalls`
+//! (jltypes.c:2267), run on each parameter of an applied type (J:2559–2575). Layer 1 (#1366), the
+//! substitution test: whether `T where lb<:T<:ub` becomes its body at `ub` (`substitutable`, J:2303 and
+//! `may_substitute_ub`, J:2239), by a binder's occurrences counted at the type walker's positions
+//! (`walk_occurs`), where an inner binder's bounds keep their position, unlike `gsets::occurs`.
+
+use crate::flags::is_concrete;
+use crate::gsets::occ_add;
+use crate::gstore::{GArg, GNode};
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.GNormal as sn };
+ghost { use Rattle.types.specs.GSets as sgs };
+
+/// Binder `j`'s occurrences in the handles `xs` (`sgs.occ_list` of `sn.walk_occurs`).
+fn walk_list(f: usize, g: &[GNode], j: usize, inv: bool, xs: &[u32]) -> (usize, usize)
+    requires { j + f < 2 ^ 64 }
+    ensures { result ≡ sgs.occ_list (λ k i v. sn.walk_occurs f g.now k i v) j inv xs.now }
+    ensures within { (result.0 ≤ 2) × (result.1 ≤ 2) }
+{
+    let mut acc: (usize, usize) = (0, 0);
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        acc = occ_add(walk_occurs(f, g, xs[i], j, inv), acc);
+    }
+    acc
+}
+
+/// Binder `j`'s occurrences in a type name's parameters (`sgs.occ_args` of `sn.walk_occurs`):
+/// invariant.
+fn walk_args(f: usize, g: &[GNode], j: usize, xs: &[GArg]) -> (usize, usize)
+    requires { j + f < 2 ^ 64 }
+    ensures { result ≡ sgs.occ_args (λ k i v. sn.walk_occurs f g.now k i v) j xs.now }
+    ensures within { (result.0 ≤ 2) × (result.1 ≤ 2) }
+{
+    let mut acc: (usize, usize) = (0, 0);
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        let here = match &xs[i] {
+            GArg::GTy(k) => walk_occurs(f, g, *k, j, true),
+            _ => (0, 0),
+        };
+        acc = occ_add(here, acc);
+    }
+    acc
+}
+
+/// Binder `j`'s occurrences in handle `h` (`sn.walk_occurs`), covariant and invariant, each stopping at
+/// two, at the type walker's positions: invariant in a type name's parameters and a `Type{…}`; a
+/// tuple, a union, and an inner binder's bounds and body keep `inv`; a `Vararg` tail counts twice.
+pub fn walk_occurs(f: usize, g: &[GNode], h: u32, j: usize, inv: bool) -> (usize, usize)
+    requires { j + f < 2 ^ 64 }
+    ensures { result ≡ sn.walk_occurs f g.now h j inv }
+    ensures within { (result.0 ≤ 2) × (result.1 ≤ 2) }
+{
+    if f == 0 {
+        return (0, 0);
+    }
+    let e = f - 1;
+    let i = h as usize;
+    if i >= g.len() {
+        return (0, 0);
+    }
+    match &g[i] {
+        GNode::Closed(_) => (0, 0),
+        GNode::BVar(k) => {
+            if *k as usize == j {
+                if inv { (0, 1) } else { (1, 0) }
+            } else {
+                (0, 0)
+            }
+        }
+        GNode::Free(_) => (0, 0),
+        GNode::App(_, xs) => walk_args(e, g, j, xs),
+        GNode::All(_, l, u, b) => {
+            let bounds = occ_add(walk_occurs(e, g, *l, j, inv), walk_occurs(e, g, *u, j, inv));
+            occ_add(bounds, walk_occurs(e, g, *b, j + 1, inv))
+        }
+        GNode::GUnion(xs) => walk_list(e, g, j, inv, xs),
+        GNode::GTuple(xs) => walk_list(e, g, j, inv, xs),
+        GNode::GVararg(xs, t) => {
+            let tail = walk_occurs(e, g, *t, j, inv);
+            occ_add(walk_list(e, g, j, inv, xs), occ_add(tail, tail))
+        }
+        GNode::GTypeOf(a) => walk_occurs(e, g, *a, j, true),
+    }
+}
+
+/// Whether bound `u` is concrete (`sn.concrete_g`): a closed concrete type.
+pub fn concrete_g(store: &[Node], ds: &[Decl], g: &[GNode], u: u32) -> bool
+    ensures { result ≡ sn.concrete_g store.now ds.now g.now u }
+{
+    let i = u as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::Closed(a) => is_concrete(store, ds, *a),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Julia's `may_substitute_ub` for a binder with body `b` and upper bound `u` (`sn.may_substitute`):
+/// no invariant occurrence, and at most one covariant occurrence or a concrete bound.
+pub fn may_substitute(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, u: u32) -> bool
+    ensures { result ≡ sn.may_substitute store.now ds.now g.now b u }
+{
+    let o = walk_occurs(g.len(), g, b, 0, false);
+    (o.1 == 0) & ((o.0 <= 1) | concrete_g(store, ds, g, u))
+}
+
+/// Whether the `UnionAll` at `h` becomes its body at its upper bound (`sn.substitutable`, J:2303): its
+/// bounds are one handle, or `may_substitute`. False for anything that isn't a `UnionAll`.
+pub fn substitutable(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sn.substitutable store.now ds.now g.now h }
+{
+    let i = h as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::All(_, l, u, b) => (*l == *u) | may_substitute(store, ds, g, *b, *u),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests;
