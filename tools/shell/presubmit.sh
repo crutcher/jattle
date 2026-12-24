@@ -155,7 +155,8 @@ fi
 
 step "The names the tools look up on GitHub resolve (spill 041)"
 # A repository, project or field renamed on one side only breaks the tracker's sync after merging.
-python3 tools/python/schedule.py check; code=$?
+# `|| code=$?`, not `; code=$?`: under `set -e` a nonzero exit would end the script before the case.
+code=0; python3 tools/python/schedule.py check || code=$?
 case $code in
   0) echo "resolved" ;;
   2) echo "warning: skipped, since GitHub can't be asked" >&2 ;;
