@@ -205,36 +205,6 @@ fn is_infix(n: &Node) -> bool
     (n.flags / 8) % 4 == 1
 }
 
-/// Where an inner node's spine starts, from its arguments given the latest first: parentheses give
-/// their one argument, an infix call its operator applied to its first argument, and any other node
-/// its head. With the arguments still to apply, the latest first.
-fn start(n: &Node, sp: Span, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
-    ensures prefix { specs.prefix_call n.now ≡ true → (result.0 ≡ specs.head n.now.head sp) × (result.1 ≡ rev) }
-    ensures other { specs.prefix_call n.now ≡ false → specs.call_expr n.now sp (reverse rev) ≡ specs.apply result.0 (reverse result.1) }
-{
-    let mut rest = rev;
-    let parens = same_head(n.head, Head::Parens);
-    if parens && (rest.len() == 1) {
-        return match rest.pop() {
-            Some(a) => (a, Vec::new()),
-            None => (Expr::Head(n.head, sp), Vec::new()),
-        };
-    }
-    if !parens && same_head(n.head, Head::Call) && is_infix(n) && (rest.len() >= 2) {
-        match rest.pop() {
-            Some(a) => match rest.pop() {
-                Some(b) => {
-                    let f = Expr::App(Box::new((Expr::App(Box::new((Expr::Head(n.head, sp), b))), a)));
-                    return (f, rest);
-                }
-                None => {}
-            },
-            None => {}
-        }
-    }
-    (Expr::Head(n.head, sp), rest)
-}
-
 /// A head's rule (#296, `specs.Rule`): one for each branch of JuliaSyntax's `_node_to_expr` that Verne
 /// follows. `rule_of` is the table.
 #[derive(Clone, Copy, Drop)]
@@ -243,8 +213,9 @@ pub enum Rule {
     Plain,
     /// Parentheses give what they hold.
     Parens,
-    /// A call: an infix one's operator first; a prefix one's keywords and `parameters`.
-    Call,
+    /// A call, `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` or `braces`: its arguments fixed
+    /// by its row, an infix call's operator first, and its `parameters` placed.
+    Args,
     /// `..` or `...` as a name.
     Dots,
     /// `f(x) = body`.
@@ -265,7 +236,7 @@ impl Model for Rule {
     ghost Value = { specs.Rule };
     ghost Plain = { specs.r_plain };
     ghost Parens = { specs.r_parens };
-    ghost Call = { specs.r_call };
+    ghost Args = { specs.r_args };
     ghost Dots = { specs.r_dots };
     ghost ShortFn = { specs.r_short_fn };
     ghost Struct = { specs.r_struct };
@@ -308,8 +279,11 @@ pub fn rule_of(n: &Node) -> Rule
     if same_head(h, Head::Parens) {
         return Rule::Parens;
     }
-    if same_head(h, Head::Call) {
-        return Rule::Call;
+    if same_head(h, Head::Call) | same_head(h, Head::Dotcall) | same_head(h, Head::Macrocall)
+        | same_head(h, Head::Ref) | same_head(h, Head::Curly) | same_head(h, Head::Tuple)
+        | same_head(h, Head::Vect) | same_head(h, Head::Braces)
+    {
+        return Rule::Args;
     }
     Rule::Plain
 }
@@ -322,7 +296,7 @@ fn inner_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
     match rule_of(n) {
         Rule::Plain => fold(Expr::Head(n.head, sp), rev),
         Rule::Parens => parens(n.head, sp, rev),
-        Rule::Call => call_expr(n, sp, rev),
+        Rule::Args => args_node(n, sp, rev),
         Rule::Dots => Expr::Sym(dots_name(n.flags), sp),
         Rule::ShortFn => short_fn(sp, rev),
         Rule::Struct => struct_expr(n, sp, rev),
@@ -606,40 +580,161 @@ fn first_node(r: Rule, h: Head, sp: Span, rev: Vec<Expr>) -> Expr
 
 // ---- Calls, parentheses, and every other head
 
-/// A node that isn't one of M5's, from its arguments given the latest first (`specs.call_expr` of
-/// them reversed).
-fn call_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.call_expr n.now sp (reverse rev) }
+// ---- The rows (#296): `fixup_Expr_child` and `_reorder_parameters!`
+
+/// A head's row (`specs.Row`): what it does to its arguments before its rule.
+#[derive(Clone, Copy, Drop)]
+pub struct Row {
+    /// An `=` argument after the first is `kw`.
+    pub kw_args: bool,
+    /// A `parameters` argument's `=` children are `kw`.
+    pub kw_params: bool,
+    /// Where the trailing `parameters` go, nested into one: 1 first, 2 second.
+    pub params_at: usize,
+}
+
+impl Model for Row {
+    ghost Value = { specs.Row };
+    ghost Row = { λ kw_args kw_params params_at. record { kw_args = kw_args; kw_params = kw_params; params_at = params_at } };
+}
+
+/// The row of a head whose rule is `Args` (`specs.row_of`).
+pub fn row_of(n: &Node) -> Row
+    ensures { result ≡ specs.row_of n.now }
 {
-    let k = prefix_call(n);
-    let (mut f, mut rest) = start(n, sp, rev);
-    // The earliest argument is at the end: the callee, then the rest, keyword arguments among them.
-    let mut later = false;
-    // A trailing `parameters` argument, first here, goes just after the callee (#327).
-    if k & (rest.len() >= 2) {
-        if is_params(&rest[0]) {
-            let p = rest.remove(0);
-            match rest.pop() {
-                Some(c) => {
-                    f = Expr::App(Box::new((f, c)));
-                }
-                None => {}
-            }
-            f = Expr::App(Box::new((f, params_kw(p))));
-            later = true;
-        }
+    let h = n.head;
+    if same_head(h, Head::Call) | same_head(h, Head::Dotcall) {
+        return Row { kw_args: (n.flags / 8) % 4 == 0, kw_params: true, params_at: 2 };
     }
+    if same_head(h, Head::Macrocall) {
+        return Row { kw_args: false, kw_params: true, params_at: 2 };
+    }
+    if same_head(h, Head::Ref) {
+        return Row { kw_args: true, kw_params: false, params_at: 2 };
+    }
+    if same_head(h, Head::Curly) {
+        return Row { kw_args: false, kw_params: false, params_at: 2 };
+    }
+    if same_head(h, Head::Tuple) {
+        return Row { kw_args: false, kw_params: true, params_at: 1 };
+    }
+    Row { kw_args: false, kw_params: false, params_at: 1 }
+}
+
+/// An argument fixed by its parent's row (`specs.fix_arg`).
+fn fix_arg(r: Row, first: bool, a: Expr) -> Expr
+    ensures { result ≡ specs.fix_arg r first a }
+{
+    if is_params(&a) {
+        if r.kw_params { params_kw(a) } else { a }
+    } else if r.kw_args & !first {
+        to_kw(a)
+    } else {
+        a
+    }
+}
+
+/// The arguments, given the latest first, fixed by the row, in source order (`specs.fix_args`).
+fn fix_args(r: Row, rev: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ specs.fix_args r true (reverse rev) }
+{
+    let mut rest = rev;
+    let mut out: Vec<Expr> = Vec::new();
+    let mut first = true;
     while rest.len() > 0 {
         match rest.pop() {
-            Some(a) => {
-                let b = if k & later & !is_params(&a) { to_kw(a) } else { a };
-                f = Expr::App(Box::new((f, b)));
+            Some(a) => out.push(fix_arg(r, first, a)),
+            None => {}
+        }
+        first = false;
+    }
+    out
+}
+
+/// The first two arguments swapped (`specs.swap`).
+fn swap_two(args: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ specs.swap args }
+{
+    let mut v = args;
+    if v.len() >= 2 {
+        let a = v.remove(0);
+        v.insert(1, a);
+    }
+    v
+}
+
+/// `x` as the first argument of `p` (`specs.prepend`).
+fn prepend(p: Expr, x: Expr) -> Expr
+    ensures { result ≡ specs.prepend p x }
+{
+    match p {
+        Expr::App(q) => {
+            let (f, a) = *q;
+            Expr::App(Box::new((prepend(f, x), a)))
+        }
+        other => Expr::App(Box::new((other, x))),
+    }
+}
+
+/// The trailing `parameters` arguments, nested, at place `at` (`specs.reorder`).
+fn reorder(at: usize, args: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ specs.reorder at args }
+{
+    let mut front = args;
+    let mut acc: Option<Expr> = None;
+    'gather: loop {
+        let n = front.len();
+        if n == 0 {
+            break 'gather;
+        }
+        if !is_params(&front[n - 1]) {
+            break 'gather;
+        }
+        match front.pop() {
+            Some(p) => {
+                acc = match acc {
+                    None => Some(p),
+                    Some(inner) => Some(prepend(p, inner)),
+                };
             }
             None => {}
         }
-        later = true;
     }
-    f
+    match acc {
+        None => front,
+        Some(p) => {
+            let j = if at >= 1 { at - 1 } else { 0 };
+            let k = if j <= front.len() { j } else { front.len() };
+            front.insert(k, p);
+            front
+        }
+    }
+}
+
+/// `f` applied to the arguments in source order (`specs.apply`).
+fn apply_all(f: Expr, args: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.apply f args }
+{
+    let mut rest = args;
+    let mut rev: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => rev.push(a),
+            None => {}
+        }
+    }
+    fold(f, rev)
+}
+
+/// A node whose rule is `Args`, from its arguments given the latest first (`specs.rewrite
+/// specs.r_args`): fixed by its row, an infix call's operator first, its `parameters` placed.
+fn args_node(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.rewrite specs.r_args n.now sp (reverse rev) }
+{
+    let r = row_of(n);
+    let fixed = fix_args(r, rev);
+    let ordered = if same_head(n.head, Head::Call) & is_infix(n) { swap_two(fixed) } else { fixed };
+    apply_all(Expr::Head(n.head, sp), reorder(r.params_at, ordered))
 }
 
 /// Whether an expression is a `parameters` node (`specs.is_params`).
@@ -664,13 +759,6 @@ fn params_kw(e: Expr) -> Expr
         }
         other => other,
     }
-}
-
-/// Whether a node is a prefix call (`specs.prefix_call`).
-fn prefix_call(n: &Node) -> bool
-    ensures { result ≡ specs.prefix_call n.now }
-{
-    same_head(n.head, Head::Call) & ((n.flags / 8) % 4 == 0)
 }
 
 /// An `=` argument as a keyword argument (`specs.to_kw`).
