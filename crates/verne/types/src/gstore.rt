@@ -9,6 +9,8 @@ ghost { use Rattle.types.specs.GStore as sg };
 ghost { use Rattle.facts.specs.Lemmas.Interning as fi };
 ghost { from native.List use length, drop };
 ghost { from Rattle.facts.specs.Lemmas.Lists use same_by, every };
+ghost { from Rattle.facts.specs.Lemmas.State use each, each_rest };
+ghost { from native.List use take };
 
 /// An argument of an applied type with a variable in it: a type by its open store handle, or a bits
 /// value (an `Int64` as its word, as `Param::IntValue` holds it).
@@ -228,6 +230,177 @@ pub fn scoped(g: &[GNode], h: u32, d: u32) -> bool
     ensures { result ≡ sg.scoped g.now h d }
 {
     scoped_at(g.len(), g, h, d as usize)
+}
+
+// ---- Opening a binder (`sg.open_at`, an instance of `sg.rebuild_at`)
+
+/// A copy of an argument.
+fn copy_arg(a: &GArg) -> GArg
+    ensures { result ≡ a.now }
+{
+    match a {
+        GArg::GTy(k) => GArg::GTy(*k),
+        GArg::GInt(v) => GArg::GInt(*v),
+        GArg::GBool(b) => GArg::GBool(*b),
+        GArg::GSym(x) => GArg::GSym(x.to_vec()),
+    }
+}
+
+/// A copy of an argument list.
+fn copy_args(xs: &[GArg]) -> Vec<GArg>
+    ensures { result ≡ xs.now }
+{
+    let mut out: Vec<GArg> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        out.push(copy_arg(&xs[i]));
+        i += 1;
+    }
+    out
+}
+
+/// A copy of a node, so the store can change while its parts are rebuilt.
+fn copy_node(n: &GNode) -> GNode
+    ensures { result ≡ n.now }
+{
+    match n {
+        GNode::Closed(a) => GNode::Closed(*a),
+        GNode::App(w, xs) => GNode::App(*w, copy_args(xs)),
+        GNode::BVar(j) => GNode::BVar(*j),
+        GNode::Free(i) => GNode::Free(*i),
+        GNode::All(name, l, u, b) => GNode::All(name.to_vec(), *l, *u, *b),
+        GNode::GUnion(xs) => GNode::GUnion(xs.to_vec()),
+        GNode::GTuple(xs) => GNode::GTuple(xs.to_vec()),
+        GNode::GVararg(xs, t) => GNode::GVararg(xs.to_vec(), *t),
+        GNode::GTypeOf(a) => GNode::GTypeOf(*a),
+    }
+}
+
+/// A node's handle, `None` when it won't fit a `u32` (`sg.put_g`); the store keeps the node.
+fn put_g(g: &mut Vec<GNode>, n: GNode) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ sg.put_g n g.old }
+{
+    let h = intern_g(g, n);
+    if h < 4294967296 {
+        Some(h as u32)
+    } else {
+        None
+    }
+}
+
+/// A bound variable, opened (`sg.open_var`).
+fn open_var(g: &mut Vec<GNode>, u: u32, h: u32, e: usize, j: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ sg.open_var u h e j g.old }
+{
+    let k = j as usize;
+    if k == e {
+        Some(u)
+    } else if e < k {
+        put_g(g, GNode::BVar(j - 1))
+    } else {
+        Some(h)
+    }
+}
+
+/// Handles, each opened (`each` of `sg.open_at`).
+fn open_list(f: usize, g: &mut Vec<GNode>, u: u32, xs: &[u32], e: usize) -> Option<Vec<u32>>
+    requires { f + e < 2 ^ 33 }
+    ensures { (sg.as_step result, g.new) ≡ each (λ k. sg.open_at f u k e) xs.now g.old }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match open_at(f, g, u, xs[i], e) {
+            Some(k) => out.push(k),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Arguments, each rebuilt (`each` of `sg.rebuild_arg` of `sg.open_at`).
+fn open_args(f: usize, g: &mut Vec<GNode>, u: u32, xs: &[GArg], e: usize) -> Option<Vec<GArg>>
+    requires { f + e < 2 ^ 33 }
+    ensures { (sg.as_step result, g.new) ≡ each (sg.rebuild_arg (λ k. sg.open_at f u k e)) xs.now g.old }
+{
+    let mut out: Vec<GArg> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match &xs[i] {
+            GArg::GTy(k) => match open_at(f, g, u, *k, e) {
+                Some(k2) => out.push(GArg::GTy(k2)),
+                None => return None,
+            },
+            other => out.push(copy_arg(other)),
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Handle `h`, `e` binders inside the one opened, with that binder's variable made `u`, with fuel `f`
+/// (`sg.open_at`).
+fn open_at(f: usize, g: &mut Vec<GNode>, u: u32, h: u32, e: usize) -> Option<u32>
+    requires { f + e < 2 ^ 33 }
+    ensures { (sg.as_step result, g.new) ≡ sg.open_at f u h e g.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let k = f - 1;
+    let n = copy_node(&g[i]);
+    match n {
+        GNode::Closed(_) => Some(h),
+        GNode::App(w, xs) => match open_args(k, g, u, &xs, e) {
+            Some(ys) => put_g(g, GNode::App(w, ys)),
+            None => None,
+        },
+        GNode::BVar(j) => open_var(g, u, h, e, j),
+        GNode::Free(_) => Some(h),
+        GNode::All(name, l, ub, b) => match open_at(k, g, u, l, e) {
+            Some(l2) => match open_at(k, g, u, ub, e) {
+                Some(u2) => match open_at(k, g, u, b, e + 1) {
+                    Some(b2) => put_g(g, GNode::All(name, l2, u2, b2)),
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        },
+        GNode::GUnion(xs) => match open_list(k, g, u, &xs, e) {
+            Some(ys) => put_g(g, GNode::GUnion(ys)),
+            None => None,
+        },
+        GNode::GTuple(xs) => match open_list(k, g, u, &xs, e) {
+            Some(ys) => put_g(g, GNode::GTuple(ys)),
+            None => None,
+        },
+        GNode::GVararg(xs, t) => match open_list(k, g, u, &xs, e) {
+            Some(ys) => match open_at(k, g, u, t, e) {
+                Some(t2) => put_g(g, GNode::GVararg(ys, t2)),
+                None => None,
+            },
+            None => None,
+        },
+        GNode::GTypeOf(a) => match open_at(k, g, u, a, e) {
+            Some(a2) => put_g(g, GNode::GTypeOf(a2)),
+            None => None,
+        },
+    }
+}
+
+/// An `All`'s body `b` opened with `u`, a locally closed term such as a free variable (`sg.open_body`):
+/// the binder's variable becomes `u`. `None` when a new node's handle won't fit a `u32`.
+pub fn open_body(g: &mut Vec<GNode>, b: u32, u: u32) -> Option<u32>
+    requires { length g.old < 2 ^ 32 }
+    ensures { (sg.as_step result, g.new) ≡ sg.open_body g.old b u }
+{
+    open_at(g.len(), g, u, b, 0)
 }
 
 #[cfg(test)]
