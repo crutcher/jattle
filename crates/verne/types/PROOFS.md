@@ -37,6 +37,15 @@ What `types` claims, and how each claim stands (#369; the format is `tools/pytho
 | `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp` | proved: `union_cmp` | `types.typename_module` |
 | `types.union_cmp-julia` | `union_cmp` orders as Julia 1.14's `union_sort_cmp` | checked: `orders_as_julia` | `types.union_cmp` |
 | `types.union_cmp-instances` | `union_cmp` orders instances of applied types as Julia 1.14's `union_sort_cmp`: by the type name's module and name, then the parameters (#1377) | checked: `instances_order_as_julia` | `types.union_cmp` |
+| `types.order-num_cmp` | `order::num_cmp` is `Order.num_cmp` | proved: `num_cmp` | |
+| `types.order-is_dt` | `order::is_dt` is `Order.is_dt` | proved: `is_dt` | |
+| `types.order-is_typeof` | `order::is_typeof` is `Order.is_typeof` | proved: `is_typeof` | |
+| `types.order-dt_module` | `order::dt_module` is `Order.dt_module` | proved: `dt_module` | |
+| `types.order-dt_name` | `order::dt_name` is `Order.dt_name` | proved: `dt_name` | |
+| `types.order-dt_nparams` | `order::dt_nparams` is `Order.dt_nparams` | proved: `dt_nparams` | |
+| `types.order-dt_param` | `order::dt_param` is `Order.dt_param` | proved: `dt_param` | |
+| `types.order-value_rank` | `order::value_rank` is `Order.value_rank` | proved: `value_rank` | |
+| `types.order-value_cmp` | `order::value_cmp` is `Order.value_cmp` | proved: `value_cmp` | |
 | `types.typename_module` | `typename_module` is `specs.typename_module`, a builtin type name's module from the generated tables | proved: `typename_module` | |
 | `types.union_of` | `normal::union_of` is `specs/Normal.antt`'s `union_of` | proved: `union_of` | `types.is_subtype`, `types.union_cmp` |
 | `types.union_of-julia` | `union_of` gives Julia 1.14's normal forms (subsumption, order, `Vararg` merging) | checked: `normalizes_as_julia` | `types.union_of` |
@@ -97,6 +106,9 @@ What `types` claims, and how each claim stands (#369; the format is `tools/pytho
 | `types.gunion-flatten_g` | `gunion::flatten_g` is `GUnion.flatten_g`, Julia's `flatten_type_union` with `widen` | proved: `flatten_g` | `types.gunion-rewrap`, `types.gstore-copy_node` |
 | `types.gunion-drop_g` | `gunion::drop_g` is `GUnion.drop_g`, the drop pass of Julia's `jl_type_union` by `simple_subtype`, giving up where a `<:` with a binder on the left is needed | proved: `drop_g` | `types.gstore-no_free`, `types.gshow-closed_any`, `types.gshow-closed_bottom` |
 | `types.gunion-julia` | `flatten_g` and `drop_g` give Julia 1.14's members and drops (`Base.uniontypes`), or give up | checked: `flattens_as_julia`, `drops_as_julia` | `types.gunion-flatten_g`, `types.gunion-drop_g` |
+| `types.gunion-member_cmp` | `gunion::member_cmp` is `GUnion.member_cmp`: Julia's `union_sort_cmp` over open members, `Order.union_cmp` when both are closed | proved: `member_cmp` | `types.union_cmp`, `types.order-dt_param`, `types.order-value_cmp` |
+| `types.gunion-sort_g` | `gunion::sort_g` is `GUnion.sort_g`, `Normal.isort` by `member_cmp` | proved: `sort_g` | `types.gunion-member_cmp` |
+| `types.gunion-order-julia` | `member_cmp` and `sort_g` order open members as Julia 1.14's `Base.uniontypes` does | checked: `orders_as_julia` | `types.gunion-sort_g` |
 | `types.gstore-no_free` | `gstore::no_free` is `GStore.no_free`: no free variable in a term | proved: `no_free` | |
 | `types.gstore-copy_node` | `gstore::copy_node` gives its node back | proved: `copy_node` | |
 | `types.gshow-closed_any` | `gshow::closed_any` is `GShow.g_any` | proved: `closed_any` | |
