@@ -1,0 +1,109 @@
+//! What a benchmark's times say: their median, an interval around it, whether they held still, and
+//! whether they differ from another run's. All of it is integers, and proved to be `specs`' text.
+//! Times are picoseconds for one iteration.
+
+use show::{Show, Text};
+
+ghost { from native.List use get_or };
+
+/// How many times each benchmark is timed. It is odd, so the median is a time that was measured.
+pub const SAMPLES: usize = 41;
+/// How many of the times at each end the interval leaves out. The true median is outside such an
+/// interval less than once in 100 runs, if the times are independent (`confidence`, in proofs/Laws.antt).
+pub const SKIP: usize = 11;
+/// The times in the first part of a run, and in its last. The one in the middle is in neither.
+pub const HALF: usize = 20;
+/// What `SKIP` is, for the interval of a half (`half-confidence`).
+pub const HALF_SKIP: usize = 3;
+/// The difference that is never reported as a change, in thousandths: 2%.
+pub const MARGIN: u64 = 20;
+
+/// A median, and the interval that it is known to.
+#[derive(Clone, Copy)]
+pub struct Estimate {
+    pub low: u64,
+    pub median: u64,
+    pub high: u64,
+}
+
+/// What one benchmark's run gave. Each time is of `2^doublings` iterations, divided by their number.
+/// It is `steady` if its first half and its last give the same time.
+#[derive(Clone, Copy)]
+pub struct Summary {
+    pub doublings: u32,
+    pub time: Estimate,
+    pub steady: bool,
+}
+
+/// How a run compares with an older one. `Unsteady` is no answer: one of the two didn't hold still.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Same,
+    Faster,
+    Slower,
+    Unsteady,
+}
+
+impl Show for Verdict {
+    fn show(&self, out: &mut Text) {
+        out.push(match self {
+            Verdict::Same => b"Same",
+            Verdict::Faster => b"Faster",
+            Verdict::Slower => b"Slower",
+            Verdict::Unsteady => b"Unsteady",
+        });
+    }
+}
+
+/// The median of `times`, between the time with `skip` others below it and the one with `skip` above.
+pub fn estimate(times: &[u64], skip: usize) -> Estimate
+    requires { 2 * skip < length times.now }
+    ensures value { result ≡ specs.estimate times.now skip }
+    ensures low { specs.IsAt skip times.now result.low }
+    ensures median { specs.IsAt (length times.now / 2) times.now result.median }
+    ensures high { specs.IsAt (length times.now - 1 - skip) times.now result.high }
+{
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    prove! {
+        (length sorted ≡ length times.now)
+        × ((k : ℕ) → k < length times.now → specs.IsAt k times.now (get_or sorted k 0))
+    };
+    let n = sorted.len();
+    Estimate { low: sorted[skip], median: sorted[n / 2], high: sorted[n - 1 - skip] }
+}
+
+/// Whether all of `a`'s interval is below all of `b`'s, by more than `MARGIN`.
+fn below(a: Estimate, b: Estimate) -> bool
+    ensures { result ≡ specs.below a b }
+{
+    (a.high as u128) * ((1000 + MARGIN) as u128) < (b.low as u128) * 1000
+}
+
+/// What a benchmark's `SAMPLES` times say, in the order that they were measured.
+pub fn summarize(doublings: u32, times: &[u64]) -> Summary
+    requires { length times.now ≡ types.stats-SAMPLES }
+    ensures { result ≡ specs.summary doublings times.now }
+{
+    let time = estimate(times, SKIP);
+    let first = estimate(times.split_at(HALF).0, HALF_SKIP);
+    let last = estimate(times.split_at(HALF + 1).1, HALF_SKIP);
+    let steady = !below(first, last) & !below(last, first);
+    Summary { doublings, time, steady }
+}
+
+/// Whether `new` is a real change from `old`.
+pub fn judge(old: Summary, new: Summary) -> Verdict
+    ensures { result ≡ specs.judge old new }
+{
+    if !old.steady || !new.steady {
+        return Verdict::Unsteady;
+    }
+    if below(new.time, old.time) {
+        return Verdict::Faster;
+    }
+    if below(old.time, new.time) {
+        return Verdict::Slower;
+    }
+    Verdict::Same
+}

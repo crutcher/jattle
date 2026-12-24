@@ -14,6 +14,8 @@ import { crates, isTestPackage } from "./crate_tests.ts";
 
 /** Functions that may do anything, by crate: the hosts at the system's edge (ADR 0002). */
 export const HOSTS: Record<string, Record<string, string>> = {
+  "crates/rattle/bench": { host: "reads the clock, the arguments and a file, and writes the report" },
+  "crates/rattle/bench/tests/host": { "impl-Suite-for-Sleeps::run": "its benchmarks sleep" },
   "crates/verne/cli": { interpret_deep: "starts a thread for its 1 GiB stack" },
   "crates/verne/cli/verne": { home_tags: "reads the file system and HOME", write_all: "writes to standard output and error" },
 };

@@ -1,0 +1,152 @@
+-- Places in increasing order: a list's number at place `k` is what sorting it puts there.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, Permᴰ, [], ◌∷◌
+use std.List.Permᴰ
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.bench.specs use IsAt, count_below, count_upto, estimate, first_at, is_at, rank
+from Rattle.bench.types use stats-Estimate
+from Rattle.core.specs.Traits.Cmp use IsSorted, nat_cmp
+from std.Option use some
+
+-- ---- Counting
+
+pub below-moved : (x : ℕ) {xs ys : List ℕ} → Permᴰ xs ys → count_below x xs ≡ count_below x ys
+below-moved x Permᴰ.nil = refl
+below-moved x (Permᴰ.cons e d) = rw (e, below-moved x d) refl
+below-moved x (Permᴰ.swap e f) = rw (e, f) omega
+below-moved x (Permᴰ.trans d e) = below-moved x d ∙ below-moved x e
+
+pub upto-moved : (x : ℕ) {xs ys : List ℕ} → Permᴰ xs ys → count_upto x xs ≡ count_upto x ys
+upto-moved x Permᴰ.nil = refl
+upto-moved x (Permᴰ.cons e d) = rw (e, upto-moved x d) refl
+upto-moved x (Permᴰ.swap e f) = rw (e, f) omega
+upto-moved x (Permᴰ.trans d e) = upto-moved x d ∙ upto-moved x e
+
+-- What is at most `x` is below any `y` above it.
+pub upto-below : (x y : ℕ) (xs : List ℕ) → x < y → count_upto x xs ≤ count_below y xs
+upto-below x y [] _ = omega
+upto-below x y (z ∷ zs) lt = grind (upto-below x y zs lt)
+
+-- A number that some are at most, and fewer are below, is there.
+pub occurs : (x : ℕ) (xs : List ℕ)
+    → count_below x xs < count_upto x xs → (i : ℕ) × (i < length xs) × (get_or xs i 0 ≡ x)
+occurs x [] lt = absurd (omega only lt)
+occurs x (y ∷ ys) lt = go (occurs x ys) same
+  where
+    same : (y ≡ x) ⊎ (count_below x ys < count_upto x ys)
+    same = grind (lt)
+    go : (count_below x ys < count_upto x ys → (i : ℕ) × (i < length ys) × (get_or ys i 0 ≡ x))
+        → (y ≡ x) ⊎ (count_below x ys < count_upto x ys)
+        → (i : ℕ) × (i < length (y ∷ ys)) × (get_or (y ∷ ys) i 0 ≡ x)
+    go _ (inl e) = (zero, omega, e)
+    go rest (inr more) = let r = rest more in (suc r.0, omega (r.1), r.2)
+
+-- ---- One number at each place
+
+pub at-unique : (k : ℕ) (xs : List ℕ) (x y : ℕ) → IsAt k xs x → IsAt k xs y → x ≡ y
+at-unique k xs x y p q = elim cases [ | inl lt ↦ absurd (omega (p.1, q.0, upto-below x y xs lt)) | inr rest ↦ elim rest [ | inl gt ↦ absurd (omega (q.1, p.0, upto-below y x xs gt)) | inr e ↦ e ] ]
+  where
+    cases : (x < y) ⊎ ((y < x) ⊎ (x ≡ y))
+    cases = omega
+
+pub first-found : (k : ℕ) (xs ys : List ℕ) (x i : ℕ)
+    → IsAt k xs x → i < length ys → get_or ys i 0 ≡ x → first_at k xs ys ≡ x
+first-found k xs [] x i _ lt _ = absurd (omega only lt)
+first-found k xs (y ∷ ys) x i p lt e = go (λ j. first-found k xs ys x j p) (is_at k xs y) refl i lt e
+  where
+    go : ((j : ℕ) → j < length ys → get_or ys j 0 ≡ x → first_at k xs ys ≡ x)
+        → (b : Bool) → is_at k xs y ≡ b → (j : ℕ) → j < length (y ∷ ys) → get_or (y ∷ ys) j 0 ≡ x
+        → cond b y (first_at k xs ys) ≡ x
+    go _ true here _ _ _ = at-unique k xs y x (grind only (here), grind only (here)) p
+    go _ false other zero _ f = absurd (grind only (other, f, p.0, p.1))
+    go rest false _ (suc j) below f = rest j (omega only below) f
+
+pub rank-is : (k : ℕ) (xs : List ℕ) (x : ℕ) → IsAt k xs x → rank k xs ≡ x
+unfolding rank
+rank-is k xs x p =
+    let there = occurs x xs (omega (p.0, p.1)) in first-found k xs xs x there.0 p there.1 there.2
+
+-- ---- Sorted lists
+
+pub few-below : (x k : ℕ) (ys : List ℕ)
+    → ((j : ℕ) → k ≤ j → j < length ys → x ≤ get_or ys j 0) → count_below x ys ≤ k
+few-below x k [] _ = omega
+few-below x zero (y ∷ ys) above =
+    let head : x ≤ y = above 0 omega omega in
+    let rest = few-below x zero ys (λ j _ lt. above (suc j) omega (omega only lt)) in
+    grind only (head, rest)
+few-below x (suc k) (y ∷ ys) above =
+    let rest = few-below x k ys (λ j le lt. above (suc j) (omega only le) (omega only lt)) in
+    grind only (rest)
+
+pub many-upto : (x k : ℕ) (ys : List ℕ)
+    → k < length ys → ((j : ℕ) → j ≤ k → get_or ys j 0 ≤ x) → k < count_upto x ys
+many-upto x k [] lt _ = absurd (omega only lt)
+many-upto x zero (y ∷ ys) _ under = let head : y ≤ x = under 0 omega in grind only (head)
+many-upto x (suc k) (y ∷ ys) lt under =
+    let head : y ≤ x = under 0 omega in
+    let rest = many-upto x k ys (omega only lt) (λ j le. under (suc j) (omega only le)) in
+    grind only (head, rest)
+
+abbrev pub Rising : List ℕ → Type 0
+Rising ys = (i j : ℕ) → i < j → j < length ys → get_or ys i 0 ≤ get_or ys j 0
+
+-- Sorting `xs` puts the number at place `k` there.
+pub sorted-at : (k : ℕ) (xs ys : List ℕ)
+    → Permᴰ xs ys → Rising ys → k < length ys → IsAt k xs (get_or ys k 0)
+sorted-at k xs ys moved rising lt =
+    let x = get_or ys k 0 in
+    (rw (below-moved x moved) (few-below x k ys (λ j le below. up j below (omega only le))),
+      rw (upto-moved x moved) (many-upto x k ys lt (λ j le. down j (omega only le))))
+  where
+    up : (j : ℕ) → j < length ys → (k < j) ⊎ (k ≡ j) → get_or ys k 0 ≤ get_or ys j 0
+    up j below (inl later) = rising k j later below
+    up j below (inr e) = rw e omega
+    down : (j : ℕ) → (j < k) ⊎ (j ≡ k) → get_or ys j 0 ≤ get_or ys k 0
+    down j (inl before) = rising j k before lt
+    down j (inr e) = rw e omega
+
+-- What Rattle's sort promises, by `get_or`.
+pub rising : (ys : List ℕ) → IsSorted nat_cmp ys → Rising ys
+rising ys sorted i j lt below =
+    let x = get_or ys i 0 in
+    let y = get_or ys j 0 in
+    let fine = sorted i j x y lt (get_elem?-eq-get_or ys 0 (omega only (lt, below))) (get_elem?-eq-get_or ys 0 below) in
+    grind only (fine)
+
+pub item-is : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → get_or xs i 0 ≡ x
+item-is [] _ e = absurd (grind only (e))
+item-is (y ∷ ys) zero e = grind only (e)
+item-is (y ∷ ys) (suc i) e = item-is ys i e
+
+pub item-in : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → i < length xs
+item-in [] _ e = absurd (grind only (e))
+item-in (y ∷ ys) zero e = omega
+item-in (y ∷ ys) (suc i) e = omega only (item-in ys i e)
+
+pub estimate-is : (xs : List ℕ) (skip low median high : ℕ)
+    → IsAt skip xs low → IsAt (length xs / 2) xs median → IsAt (length xs - 1 - skip) xs high
+    → ◌≡◌ {A = stats-Estimate} (record { low = low; median = median; high = high; }) (estimate xs skip)
+estimate-is xs skip low median high l m h =
+    rw (rank-is skip xs low l, rank-is (length xs / 2) xs median m, rank-is (length xs - 1 - skip) xs high h) refl
+
+pub moved-length : {xs ys : List ℕ} → Permᴰ xs ys → length xs ≡ length ys
+moved-length Permᴰ.nil = refl
+moved-length (Permᴰ.cons _ d) = ap suc (moved-length d)
+moved-length (Permᴰ.swap _ _) = refl
+moved-length (Permᴰ.trans d e) = moved-length d ∙ moved-length e
+
+pub places : (xs ys : List ℕ) → Permᴰ xs ys → IsSorted nat_cmp ys
+    → (length ys ≡ length xs) × ((k : ℕ) → k < length xs → IsAt k xs (get_or ys k 0))
+places xs ys moved up =
+    let same = moved-length moved in
+    (sym same, λ k lt. sorted-at k xs ys moved (rising ys up) (omega only (same, lt)))
+
+pub picked : (xs ys : List ℕ) (k i : ℕ) {v : ℕ}
+    → ((j : ℕ) → j < length xs → IsAt j xs (get_or ys j 0))
+    → i ≡ k → k < length xs → get_elem? ys i ≡ some v → IsAt k xs v
+picked xs ys k i all same lt at = subst (IsAt k xs) (item-is ys k (rw (← same) at)) (all k lt)

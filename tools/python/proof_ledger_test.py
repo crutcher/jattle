@@ -83,6 +83,20 @@ class LedgerTest(unittest.TestCase):
         claims, errors = self.load()
         self.assertEqual(errors, [])
 
+    def test_a_script_needs_an_sh_test_that_runs_it(self):
+        self.ledger(["| `a.host` | the host works | checked: `crates/a/tests/host_test.sh` | |"])
+        (self.root / "crates/a/tests").mkdir()
+        build = self.root / "crates/a/tests/BUILD.bazel"
+        rule = 'sh_test(\n    name = "host_test",\n    srcs = ["host_test.sh"],\n)\n'
+        build.write_text(rule)
+        self.assertEqual(len(self.load()[1]), 1)  # no script
+        (self.root / "crates/a/tests/host_test.sh").write_text("")
+        self.assertEqual(self.load()[1], [])
+        build.write_text(rule.replace("host_test.sh", "other.sh") + 'filegroup(\n    srcs = ["host_test.sh"],\n)\n')
+        self.assertEqual(len(self.load()[1]), 1)  # nothing runs it
+        build.unlink()
+        self.assertEqual(len(self.load()[1]), 1)
+
     def test_names_that_dont_exist(self):
         self.ledger([
             "| `a.g` | g has no ensures | proved: `g` | |",

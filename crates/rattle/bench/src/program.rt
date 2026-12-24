@@ -1,0 +1,57 @@
+//! What a benchmark program does besides timing, with no I/O in it: which file it reads, and what it
+//! writes and exits with. `host` performs it (ADR 0002).
+
+use super::report::{lines, read, table, write, Line};
+use super::session::Session;
+
+/// All that a program does at its end: what goes to standard output, then to standard error, and its
+/// exit status.
+#[derive(Drop)]
+pub struct Ending {
+    pub report: Vec<u8>,
+    pub message: Vec<u8>,
+    pub status: u8,
+}
+
+fn stop(message: &[u8], status: u8) -> Ending {
+    Ending { report: Vec::new(), message: message.to_vec(), status }
+}
+
+/// The one file that the program reads: the report after `--against`, if the arguments are just that.
+/// `args[0]` is the program's name.
+pub fn wanted_file(args: &[Vec<u8>]) -> Option<&[u8]> {
+    if args.len() == 3 && args[1].as_slice() == b"--against" {
+        return Some(args[2].as_slice());
+    }
+    None
+}
+
+/// What to do before anything is timed, given what `wanted_file` holds, if it could be read: the
+/// report to compare with, if there is to be one, or an ending. So a wrong path costs no run.
+pub fn start(args: &[Vec<u8>], file: Option<&[u8]>) -> Result<Option<Vec<Line>>, Ending> {
+    if args.len() <= 1 {
+        return Ok(None);
+    }
+    if wanted_file(args).is_none() {
+        return Err(stop(b"usage: [--against REPORT]. The report goes to standard output.\n", 2));
+    }
+    let Some(text) = file else {
+        return Err(stop(b"error: the report to compare with can't be read\n", 1));
+    };
+    match read(text) {
+        Some(old) => Ok(Some(old)),
+        None => Err(stop(b"error: the report to compare with isn't one that this version writes\n", 1)),
+    }
+}
+
+/// What to do once `session` has run, or if the clock failed (`None`): the report, and the table
+/// against `old`.
+pub fn finish(session: Option<&Session>, names: &[Vec<u8>], old: Option<&[Line]>) -> Ending {
+    let Some(session) = session else {
+        return stop(b"error: the clock can't be read\n", 1);
+    };
+    match lines(session, names) {
+        Some(lines) => Ending { report: write(&lines), message: table(&lines, old), status: 0 },
+        None => stop(b"error: the suite's number of benchmarks changed\n", 1),
+    }
+}

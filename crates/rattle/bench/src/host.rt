@@ -1,0 +1,98 @@
+//! The one place that reads a clock, a file and the arguments, and prints (ADR 0002). `measure` times
+//! what a session asks for, one timing at a time, and `main_of` performs what `program` says. Neither
+//! decides anything, so read all of this file to know what no proof or test of the rest covers.
+
+use super::program::{finish, start, wanted_file};
+use super::session::Session;
+use core::hint::black_box;
+use std::env;
+use std::ffi::RefOsStr;
+use std::fs;
+use std::io;
+use std::path::RefPath;
+use std::time::Instant;
+
+/// The benchmarks of one program, numbered from 0.
+pub trait Suite {
+    fn count(&self) -> u32;
+
+    /// What reports call benchmark `which`. Each needs a name of its own.
+    fn name(&self, which: u32) -> Vec<u8>;
+
+    /// Does benchmark `which`'s work `iterations` times: a call of `repeat`. What comes before that is
+    /// timed too, so make the inputs when the suite is made. It may be `#[partial]`.
+    fn run(&self, which: u32, iterations: u64);
+}
+
+/// Does `work` that many times. The optimizer has to keep each result, but may still move work whose
+/// inputs it knows out of the loop: pass those through `black_box`.
+#[partial]
+#[inline]
+pub fn repeat<T: Drop, F: Fn() -> T + Unconditional + Drop>(iterations: u64, work: F) {
+    let mut i = 0;
+    while i < iterations {
+        black_box(work());
+        i += 1;
+    }
+}
+
+/// Times all of `suite`, and nothing else.
+#[partial]
+#[unconfined]
+fn measure<S: Suite>(suite: &S) -> io::Result<Session> {
+    let mut session = Session::new(suite.count());
+    while let Some(timing) = session.ask() {
+        let start = Instant::try_now()?;
+        suite.run(timing.which, timing.iterations);
+        let end = Instant::try_now()?;
+        session.tell(end.duration_since(start).as_nanos());
+    }
+    Ok(session)
+}
+
+/// A benchmark program's `main`: times `suite`, writes the report to standard output, and the table to
+/// standard error. With `--against FILE`, the table compares the run with that report. Its result is the
+/// exit status: 0, or 1 if something couldn't be read, timed or written, or 2 for other arguments.
+#[partial]
+#[unconfined]
+pub fn main_of<S: Suite>(suite: &S) -> u8 {
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    let mut arguments = env::args();
+    while let Some(argument) = arguments.next_bytes() {
+        args.push(argument.to_vec());
+    }
+    let file: Option<Vec<u8>> = match wanted_file(&args) {
+        Some(path) => fs::read(RefPath::new(RefOsStr::from_bytes(path))).ok(),
+        None => None,
+    };
+    let ending = match start(&args, file.as_deref()) {
+        Err(ending) => ending,
+        Ok(old) => {
+            let session = measure(suite).ok();
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            for which in 0..suite.count() {
+                names.push(suite.name(which));
+            }
+            finish(session.as_ref(), &names, old.as_deref())
+        }
+    };
+    if write_all(1, &ending.report) && write_all(2, &ending.message) { ending.status } else { 1 }
+}
+
+/// Writes all of `bytes` to `file`. False if a write fails, or takes nothing.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn write_all(file: u32, bytes: &[u8]) -> bool {
+    let mut waiting: &[u8] = bytes;
+    while waiting.len() > 0 {
+        let Ok(count) = io::write(file, waiting) else {
+            return false;
+        };
+        if count == 0 {
+            return false;
+        }
+        waiting = waiting.split_at(count).1;
+    }
+    true
+}

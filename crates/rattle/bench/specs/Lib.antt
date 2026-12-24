@@ -1,0 +1,130 @@
+-- What `bench` promises: which time a median is, what its interval is worth, when two runs differ, and
+-- what a session asks for.
+pub mod Allows
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use refl, ◌≡◌
+from Rattle.bench.types use
+    Faster, Same, Slower, Unsteady, session-Session, session-Timing, stats-HALF as HALF, stats-HALF_SKIP as HALF_SKIP, stats-MARGIN as MARGIN, stats-SAMPLES as SAMPLES, stats-SKIP as SKIP,
+    stats-Estimate, stats-Summary, stats-Verdict
+
+-- ---- Medians
+
+-- How many of a list's numbers are below `x`, and how many are at most `x`.
+abbrev pub count_below : ℕ → List ℕ → ℕ
+count_below _ [] = 0
+count_below x (y ∷ ys) = cond (ltb y x) 1 0 + count_below x ys
+
+abbrev pub count_upto : ℕ → List ℕ → ℕ
+count_upto _ [] = 0
+count_upto x (y ∷ ys) = cond (leb y x) 1 0 + count_upto x ys
+
+-- `x` is at place `k` of `xs` in increasing order, counted from 0.
+abbrev pub IsAt : ℕ → List ℕ → ℕ → Type 0
+IsAt k xs x = (count_below x xs ≤ k) × (k < count_upto x xs)
+
+abbrev pub is_at : ℕ → List ℕ → ℕ → Bool
+is_at k xs x = leb (count_below x xs) k && ltb k (count_upto x xs)
+
+abbrev pub first_at : ℕ → List ℕ → List ℕ → ℕ
+first_at _ _ [] = 0
+first_at k xs (y ∷ ys) = cond (is_at k xs y) y (first_at k xs ys)
+
+-- The number at place `k` of `xs` in increasing order: the median is `rank (length xs / 2) xs`.
+unfoldable pub rank : ℕ → List ℕ → ℕ
+rank k xs = first_at k xs xs
+
+abbrev pub estimate : List ℕ → ℕ → stats-Estimate
+estimate xs skip = record {
+  low = rank skip xs;
+  median = rank (length xs / 2) xs;
+  high = rank (length xs - 1 - skip) xs;
+}
+
+-- ---- What an interval is worth
+
+-- `n` times are each below the true median or not, as `n` tosses of a coin. `row n` counts the outcomes
+-- by their number of heads: it is a row of Pascal's triangle.
+abbrev pub next_row : ℕ → List ℕ → List ℕ
+next_row left [] = left ∷ []
+next_row left (x ∷ xs) = (left + x) ∷ next_row x xs
+
+abbrev pub row : ℕ → List ℕ
+row zero = 1 ∷ []
+row (suc n) = next_row 0 (row n)
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (x ∷ xs) = x + total xs
+
+-- Of the 2 ^ n outcomes, those where the interval that leaves out `skip` times at each end misses the
+-- true median: at most `skip` heads, or at most `skip` tails.
+abbrev pub misses : ℕ → ℕ → ℕ
+misses n skip = 2 * total (take (skip + 1) (row n))
+
+-- ---- Changes
+
+-- All of `a` is below all of `b`, by more than the margin.
+abbrev pub below : stats-Estimate → stats-Estimate → Bool
+below a b = ltb (a.high * (1000 + MARGIN)) (b.low * 1000)
+
+abbrev pub summary : ℕ → List ℕ → stats-Summary
+summary doublings times =
+    let first = estimate (take HALF times) HALF_SKIP in
+    let last = estimate (drop (HALF + 1) times) HALF_SKIP in
+    record {
+      doublings = doublings;
+      time = estimate times SKIP;
+      steady = not (below first last) && not (below last first);
+    }
+
+abbrev pub judge : stats-Summary → stats-Summary → stats-Verdict
+judge old new =
+    cond (not old.steady || not new.steady) Unsteady
+      (cond (below new.time old.time) Faster (cond (below old.time new.time) Slower Same))
+
+-- ---- What to time
+
+abbrev pub start : ℕ → session-Session
+start count = record { count = count; trying = 0; settled = []; samples = []; }
+
+abbrev pub settling : session-Session → Bool
+settling s = ltb (length s.settled) s.count
+
+abbrev pub sampling : session-Session → Bool
+sampling s = ltb (length s.samples) (s.count * SAMPLES)
+
+abbrev pub ask : session-Session → Option session-Timing
+ask s =
+    let which = length s.samples % s.count in
+    cond (settling s) (Some (record { which = length s.settled; iterations = 2 ^ s.trying; }))
+      (cond (sampling s) (Some (record { which = which; iterations = 2 ^ get_or s.settled which 0; })) None)
+
+abbrev pub word : ℕ → ℕ
+word n = cond (ltb n (2 ^ 64)) n (2 ^ 64 - 1)
+
+abbrev pub tell : session-Session → ℕ → session-Session
+tell s elapsed =
+    cond (settling s)
+      (cond (leb 1000000 elapsed || leb 40 s.trying)
+        (record s { settled = s.settled ++ (s.trying ∷ []); trying = 0; })
+        (record s { trying = s.trying + 1; }))
+      (cond (sampling s) (record s { samples = s.samples ++ (word elapsed ∷ []); }) s)
+
+-- More than the answers that are still to come.
+abbrev pub left : session-Session → ℕ
+left s = (s.count - length s.settled) * 41 - s.trying + (s.count * SAMPLES - length s.samples)
+
+-- The first `rounds` times of benchmark `which`, for one iteration.
+abbrev pub times_of : ℕ → session-Session → ℕ → List ℕ
+times_of zero _ _ = []
+times_of (suc r) s which =
+    times_of r s which
+      ++ (word (get_or s.samples (r * s.count + which) 0 * 1000 / 2 ^ get_or s.settled which 0) ∷ [])
+
+abbrev pub times : session-Session → ℕ → List ℕ
+times = times_of SAMPLES

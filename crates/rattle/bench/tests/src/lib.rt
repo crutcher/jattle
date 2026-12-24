@@ -1,0 +1,542 @@
+//! `bench`'s own tests: the statistics on fixed times, a session on a clock that is made up, and the
+//! exact text of a report and a table. None of them reads a clock.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+#[cfg(test)]
+mod tests {
+    use bench::program::{finish, start, wanted_file};
+    use bench::report::{lines, spread};
+    use bench::stats::{HALF, SAMPLES};
+    use bench::{estimate, judge, read, repeat, summarize, table, write, Estimate, Line, Session, Summary, Verdict};
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use check::{check, word, Choices, Config, Property};
+    use expect::{eq, expect_that_pure, note, some, verify_that_why, Env, Failure, Log, Rng};
+    use testkit::{Recorder, Text};
+
+    /// `SAMPLES` times: `base`, and up to `noise` more, from `seed`.
+    fn noisy(base: u64, noise: u64, seed: u64) -> Vec<u64> {
+        let mut rng = Rng::new(seed);
+        let mut times = Vec::new();
+        while times.len() < SAMPLES {
+            times.push(base.saturating_add(rng.below(noise.saturating_add(1))));
+        }
+        times
+    }
+
+    fn summary_of(times: &[u64]) -> Summary {
+        if times.len() == SAMPLES {
+            return summarize(0, times);
+        }
+        Summary { doublings: 0, time: Estimate { low: 0, median: 0, high: 0 }, steady: false }
+    }
+
+    /// The times 1 to 41 in a scrambled order have the median 21, between the 12th and the 30th.
+    #[test]
+    #[partial]
+    fn a_median_and_its_interval() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let mut times: Vec<u64> = Vec::new();
+            for i in 0..41u64 {
+                times.push(i * 7 % 41 + 1);
+            }
+            let s = summary_of(&times);
+            expect_that_pure!(log, s.time.low, eq(12));
+            expect_that_pure!(log, s.time.median, eq(21));
+            expect_that_pure!(log, s.time.high, eq(30));
+            expect_that_pure!(log, spread(s.time), eq(857));
+            expect_that_pure!(log, spread(Estimate { low: 0, median: 0, high: 5 }), eq(0));
+            expect_that_pure!(log, spread(Estimate { low: 0, median: 1, high: u64::MAX }), eq(u64::MAX));
+            expect_that_pure!(log, spread(Estimate { low: 0, median: 125, high: 1 << 61 }), eq(u64::MAX));
+            Ok(())
+        }).finish()
+    }
+
+    /// A few wild times, as an interrupt gives, move nothing.
+    #[test]
+    #[partial]
+    fn outliers_change_nothing() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let calm = noisy(100000, 500, 1);
+            let mut wild: Vec<u64> = Vec::new();
+            for i in 0..calm.len() {
+                wild.push(if i % 10 == 3 { 90000000 } else { calm[i] });
+            }
+            let v = judge(summary_of(&calm), summary_of(&wild));
+            expect_that_pure!(log, v, eq(Verdict::Same));
+            Ok(())
+        }).finish()
+    }
+
+    /// The verdicts at the margin: 2% isn't a change, and a little more is.
+    #[test]
+    #[partial]
+    fn verdicts_at_the_margin() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let flat = |t: u64| Summary { doublings: 0, time: Estimate { low: t, median: t, high: t }, steady: true };
+            let shaky = |t: u64| Summary { doublings: 0, time: Estimate { low: t, median: t, high: t }, steady: false };
+            expect_that_pure!(log, judge(flat(1000), flat(1000)), eq(Verdict::Same));
+            expect_that_pure!(log, judge(flat(1000), flat(1020)), eq(Verdict::Same));
+            expect_that_pure!(log, judge(flat(1000), flat(1021)), eq(Verdict::Slower));
+            expect_that_pure!(log, judge(flat(1020), flat(1000)), eq(Verdict::Same));
+            expect_that_pure!(log, judge(flat(1021), flat(1000)), eq(Verdict::Faster));
+            expect_that_pure!(log, judge(shaky(1000), flat(3000)), eq(Verdict::Unsteady));
+            expect_that_pure!(log, judge(flat(1000), shaky(3000)), eq(Verdict::Unsteady));
+            expect_that_pure!(log, judge(flat(0), flat(0)), eq(Verdict::Same));
+            let wide = Summary { doublings: 0, time: Estimate { low: 900, median: 1000, high: 1100 }, steady: true };
+            expect_that_pure!(log, judge(wide, flat(1115)), eq(Verdict::Same));
+            expect_that_pure!(log, judge(wide, flat(1123)), eq(Verdict::Slower));
+            expect_that_pure!(log, judge(flat(1), flat(u64::MAX)), eq(Verdict::Slower));
+            Ok(())
+        }).finish()
+    }
+
+    /// The same benchmark with 3% of noise is never called a change, in 500 pairs of runs, and one
+    /// that is 10% slower always is.
+    #[test]
+    #[partial]
+    fn noise_is_not_a_change() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let (mut changed, mut missed) = (0u64, 0u64);
+            for seed in 0..500u64 {
+                let old = summary_of(&noisy(100000, 3000, seed));
+                let same = summary_of(&noisy(100000, 3000, seed + 1000));
+                let slow = summary_of(&noisy(110000, 3300, seed + 2000));
+                match judge(old, same) {
+                    Verdict::Same => {}
+                    _ => changed = changed.saturating_add(1),
+                }
+                match judge(old, slow) {
+                    Verdict::Slower => {}
+                    _ => missed = missed.saturating_add(1),
+                }
+            }
+            expect_that_pure!(log, changed, eq(0));
+            expect_that_pure!(log, missed, eq(0));
+            Ok(())
+        }).finish()
+    }
+
+    /// A machine that slows down halfway through a run makes it unsteady, whichever way.
+    #[test]
+    #[partial]
+    fn drift_is_unsteady() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let calm = noisy(100000, 500, 7);
+            let (mut up, mut down): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+            for i in 0..calm.len() {
+                up.push(if i > HALF { calm[i].saturating_add(5000) } else { calm[i] });
+                down.push(if i < HALF { calm[i].saturating_add(5000) } else { calm[i] });
+            }
+            expect_that_pure!(log, summary_of(&calm).steady as u64, eq(1));
+            expect_that_pure!(log, summary_of(&up).steady as u64, eq(0));
+            expect_that_pure!(log, summary_of(&down).steady as u64, eq(0));
+            Ok(())
+        }).finish()
+    }
+
+    /// Swapping two runs swaps the verdict.
+    struct Mirrors;
+
+    impl Property for Mirrors {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let base = word(c, 1000, 1200);
+            let noise = word(c, 0, 60);
+            let old = summary_of(&noisy(1100, 20, word(c, 0, 1000)));
+            let new = summary_of(&noisy(base, noise, word(c, 0, 1000)));
+            note!(why, base, noise);
+            let mirrored = match judge(new, old) {
+                Verdict::Faster => Verdict::Slower,
+                Verdict::Slower => Verdict::Faster,
+                other => other,
+            };
+            verify_that_why!(why, judge(old, new), eq(mirrored))
+        }
+    }
+
+    /// `estimate` picks what counting picks: no more than `skip` times are below `low`, and so on.
+    struct Counts;
+
+    impl Property for Counts {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let n = word(c, 1, 30);
+            let mut times: Vec<u64> = Vec::new();
+            for _ in 0..n {
+                times.push(word(c, 0, 12));
+            }
+            let skip = word(c, 0, 14) as usize;
+            if times.len() <= skip * 2 {
+                return true;
+            }
+            let e = estimate(&times, skip);
+            let (mut under, mut over, mut below, mut above) = (0u64, 0u64, 0u64, 0u64);
+            for &t in &times {
+                under = under.saturating_add((t < e.low) as u64);
+                over = over.saturating_add((t > e.high) as u64);
+                below = below.saturating_add((t < e.median) as u64);
+                above = above.saturating_add((t > e.median) as u64);
+            }
+            note!(why, times, skip as u64, e.low, e.median, e.high);
+            verify_that_why!(why, under <= skip as u64 && over <= skip as u64, eq(true))
+                && verify_that_why!(why, below <= n / 2 && above <= n / 2, eq(true))
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn laws_hold() -> u8
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        check(b"Mirrors", &Mirrors, Config::new(), &mut recorder);
+        check(b"Counts", &Counts, Config::new(), &mut recorder);
+        recorder.finish()
+    }
+
+    /// A clock that is made up: benchmark `which` takes `cost[which]` picoseconds for each iteration.
+    /// The log has what was asked, and stops after 1000 timings.
+    fn drive(session: &mut Session, costs: &[u64], asked: &mut Vec<(u32, u64)>) {
+        while let Some(timing) = session.ask() {
+            if asked.len() >= 1000 {
+                return;
+            }
+            asked.push((timing.which, timing.iterations));
+            let cost = match costs.get(timing.which as usize) {
+                Some(&cost) => cost,
+                None => 0,
+            };
+            session.tell((cost as u128).saturating_mul(timing.iterations as u128) / 1000);
+        }
+    }
+
+    /// One benchmark of 100 ns and one of 3 ms. The first needs 2^14 iterations to pass 1 ms, and the
+    /// second only one. Then they take turns.
+    #[test]
+    #[partial]
+    fn a_session_settles_then_takes_turns() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let mut session = Session::new(2);
+            let mut asked: Vec<(u32, u64)> = Vec::new();
+            drive(&mut session, &[100000, 3000000000], &mut asked);
+            // 1, 2, .. 2^14 is 15 timings, then 1 for the second, then 41 rounds of both.
+            expect_that_pure!(log, asked.len() as u64, eq(98));
+            let mut i = 0;
+            while i < asked.len() {
+                let (which, iterations) = asked[i];
+                let (want_which, want): (u64, u64) = if i < 15 {
+                    (0, 1 << i)
+                } else if i == 15 {
+                    (1, 1)
+                } else if i % 2 == 0 {
+                    (0, 16384)
+                } else {
+                    (1, 1)
+                };
+                expect_that_pure!(log, which as u64, eq(want_which));
+                expect_that_pure!(log, iterations, eq(want));
+                i += 1;
+            }
+            let names = [b"quick".to_vec(), b"slow one".to_vec()];
+            match lines(&session, &names) {
+                None => log.expect(false, b"there should be two lines"),
+                Some(got) => {
+                    expect_that_pure!(
+                        log,
+                        write(&got),
+                        eq(b"bench 1\nquick\t14\t100000\t100000\t100000\tsteady\nslow_one\t0\t3000000000\t3000000000\t3000000000\tsteady\n".to_vec()),
+                    );
+                }
+            }
+            Ok(())
+        }).finish()
+    }
+
+    /// Work that takes no time stops doubling at 2^40. No benchmarks is a run that is over, and a
+    /// session that isn't over, or has another number of names, gives no lines.
+    #[test]
+    #[partial]
+    fn a_session_always_ends() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let mut session = Session::new(1);
+            let mut asked: Vec<(u32, u64)> = Vec::new();
+            drive(&mut session, &[0], &mut asked);
+            expect_that_pure!(log, asked.len() as u64, eq(82));
+            if asked.len() == 82 {
+                expect_that_pure!(log, asked[81].1, eq(1 << 40));
+            }
+            // 1 ms is enough, and a nanosecond less isn't.
+            for (cost, want) in [(1000000000, 42), (999999000, 43)] {
+                let mut session = Session::new(1);
+                let mut asked: Vec<(u32, u64)> = Vec::new();
+                drive(&mut session, &[cost], &mut asked);
+                expect_that_pure!(log, asked.len() as u64, eq(want));
+            }
+            let empty = Session::new(0);
+            expect_that_pure!(log, empty.ask().is_none() as u64, eq(1));
+            expect_that_pure!(log, lines(&empty, &[]).is_some() as u64, eq(1));
+            let started = Session::new(1);
+            expect_that_pure!(log, lines(&started, &[b"x".to_vec()]).is_none() as u64, eq(1));
+            expect_that_pure!(log, lines(&session, &[]).is_none() as u64, eq(1));
+            Ok(())
+        }).finish()
+    }
+
+    /// A time past what a word holds is the largest word, and not a small number.
+    #[test]
+    #[partial]
+    fn a_long_time_is_kept_large() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let mut session = Session::new(1);
+            while let Some(_) = session.ask() {
+                session.tell(1 << 100);
+            }
+            match lines(&session, &[b"x".to_vec()]) {
+                Some(got) if got.len() == 1 => {
+                    expect_that_pure!(log, got[0].summary.time.median, eq(u64::MAX));
+                }
+                _ => log.expect(false, b"there should be one line"),
+            }
+            Ok(())
+        }).finish()
+    }
+
+    /// What `write` writes, `read` reads.
+    struct ReadsBack;
+
+    impl Property for ReadsBack {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let mut some: Vec<Line> = Vec::new();
+            for _ in 0..word(c, 0, 4) {
+                let mut name: Vec<u8> = Vec::new();
+                for _ in 0..word(c, 1, 6) {
+                    name.push(word(c, 33, 255) as u8);
+                }
+                // `#` starts a comment.
+                if name.len() > 0 && name[0] == b'#' {
+                    name = b"n".to_vec();
+                }
+                let time = Estimate { low: check::edgy_u64(c), median: check::edgy_u64(c), high: check::edgy_u64(c) };
+                let summary = Summary { doublings: word(c, 0, 40) as u32, time, steady: word(c, 0, 1) == 1 };
+                some.push(Line { name, summary });
+            }
+            let text = write(&some);
+            match read(&text) {
+                None => verify_that_why!(why, false, eq(true)),
+                Some(again) => {
+                    verify_that_why!(why, again.len(), eq(some.len())) && verify_that_why!(why, write(&again), eq(text))
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn reports_read_back() -> u8
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        check(b"ReadsBack", &ReadsBack, Config::new(), &mut recorder);
+        recorder.finish()
+    }
+
+    /// Text that isn't a report is refused, and comments and blank lines are skipped.
+    #[test]
+    #[partial]
+    fn bad_reports_are_refused() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            let good: [&[u8]; 5] = [
+                b"bench 1",
+                b"\nbench 1\n",
+                b"bench 1\n",
+                b"# a commit\n\nbench 1\n# more\nx\t0\t1\t2\t3\tsteady\n\n",
+                b"bench 1\nx\t63\t0\t0\t18446744073709551615\tunsteady",
+            ];
+            for text in good {
+                expect_that_pure!(log, (text.to_vec(), read(text).is_some()), eq((text.to_vec(), true)));
+            }
+            let bad: [&[u8]; 14] = [
+                b"",
+                b"# only a comment\n",
+                b"bench 2\n",
+                b"bench 1 \n",
+                b"x\t0\t1\t2\t3\tsteady\nbench 1\n",
+                b"bench 1\nx\t0\t1\t2\t3\n",
+                b"bench 1\nx\t0\t1\t2\t3\tsteady\t\n",
+                b"bench 1\n\t0\t1\t2\t3\tsteady\n",
+                b"bench 1\nx\t64\t1\t2\t3\tsteady\n",
+                b"bench 1\nx\t0\t\t2\t3\tsteady\n",
+                b"bench 1\nx\t0\t1\t-2\t3\tsteady\n",
+                b"bench 1\nx\t0\t1\t2\t3a\tsteady\n",
+                b"bench 1\nx\t0\t1\t2\t18446744073709551616\tsteady\n",
+                b"bench 1\nx\t0\t1\t2\t3\tstable\n",
+            ];
+            for text in bad {
+                expect_that_pure!(log, (text.to_vec(), read(text).is_some()), eq((text.to_vec(), false)));
+            }
+            Ok(())
+        }).finish()
+    }
+
+    /// The table, with and without an older report.
+    #[test]
+    #[partial]
+    fn the_table_reads_well() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let line = |name: &[u8], t: u64, steady: bool| Line {
+                name: name.to_vec(),
+                summary: Summary { doublings: 3, time: Estimate { low: t.saturating_sub(5), median: t, high: t.saturating_add(10) }, steady },
+            };
+            let mut now: Vec<Line> = Vec::new();
+            now.push(line(b"a b", 12034, true));
+            now.push(line(b"up", 2000, true));
+            now.push(line(b"down", 1000, true));
+            now.push(line(b"shaky", 1000, false));
+            now.push(line(b"added", 1000, true));
+            let mut old: Vec<Line> = Vec::new();
+            old.push(line(b"a_b", 12030, true));
+            old.push(line(b"up", 1000, true));
+            old.push(line(b"down", 2000, true));
+            old.push(line(b"shaky", 2000, true));
+            expect_that_pure!(
+                log,
+                table(&now[..1], None),
+                eq(b"a_b: 12.034 ns (12.029 to 12.044, spread 0.1%)\nnoise: 0 of 1 unsteady, widest spread 0.1%\n".to_vec()),
+                );
+            let mut wide: Vec<Line> = Vec::new();
+            let time = Estimate { low: 1200, median: 2000, high: 2210 };
+            wide.push(Line { name: b"wide".to_vec(), summary: Summary { doublings: 0, time, steady: true } });
+            expect_that_pure!(
+                log,
+                table(&wide, None),
+                eq(b"wide: 2.000 ns (1.200 to 2.210, spread 50.5%)\nnoise: 0 of 1 unsteady, widest spread 50.5%\n".to_vec()),
+                );
+            expect_that_pure!(
+                log,
+                table(&now, Some(&old)),
+                eq(b"a_b: 12.034 ns (12.029 to 12.044, spread 0.1%), no change from 12.030 ns
+up: 2.000 ns (1.995 to 2.010, spread 0.7%), SLOWER from 1.000 ns
+down: 1.000 ns (0.995 to 1.010, spread 1.5%), FASTER from 2.000 ns
+shaky: 1.000 ns (0.995 to 1.010, spread 1.5%) unsteady, can't tell from 2.000 ns
+added: 1.000 ns (0.995 to 1.010, spread 1.5%), new
+1 faster, 1 slower
+noise: 1 of 5 unsteady, widest spread 1.5%
+".to_vec()),
+                );
+            Ok(())
+        }).finish()
+    }
+
+    /// `repeat` does its work as often as it says: a time is divided by that number.
+    #[test]
+    #[partial]
+    fn repeat_repeats() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            for iterations in [0, 1, 2, 5, 64] {
+                let calls = AtomicU64::new(0);
+                repeat(iterations, || calls.fetch_add(1, Ordering::Relaxed));
+                expect_that_pure!(log, calls.load(Ordering::Relaxed), eq(iterations));
+            }
+            Ok(())
+        }).finish()
+    }
+
+    /// What a program reads, writes and exits with, for each way that it can be called or can fail.
+    #[test]
+    #[partial]
+    fn a_program_ends_as_it_should() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let good: &[u8] = b"bench 1\nx\t0\t1000\t1000\t1000\tsteady\n";
+            let alone = [b"p".to_vec()];
+            let against = [b"p".to_vec(), b"--against".to_vec(), b"old".to_vec()];
+            expect_that_pure!(log, wanted_file(&against).map(|path| path.to_vec()), some(eq(b"old".to_vec())));
+            expect_that_pure!(log, wanted_file(&alone).is_none(), eq(true));
+            expect_that_pure!(log, starts(&[], None), eq((3, b"".to_vec())));
+            expect_that_pure!(log, starts(&alone, None), eq((3, b"".to_vec())));
+            expect_that_pure!(log, starts(&against, Some(good)), eq((4, b"".to_vec())));
+            let usage: &[u8] = b"usage: [--against REPORT]. The report goes to standard output.\n";
+            for wrong in [
+                [b"p".to_vec(), b"--against".to_vec()].as_slice(),
+                [b"p".to_vec(), b"--versus".to_vec(), b"old".to_vec()].as_slice(),
+                [b"p".to_vec(), b"--against".to_vec(), b"old".to_vec(), b"more".to_vec()].as_slice(),
+            ] {
+                expect_that_pure!(log, starts(wrong, Some(good)), eq((2, usage.to_vec())));
+                expect_that_pure!(log, wanted_file(wrong).is_none(), eq(true));
+            }
+            let unread: &[u8] = b"error: the report to compare with can't be read\n";
+            expect_that_pure!(log, starts(&against, None), eq((1, unread.to_vec())));
+            let strange: &[u8] = b"error: the report to compare with isn't one that this version writes\n";
+            expect_that_pure!(log, starts(&against, Some(b"x")), eq((1, strange.to_vec())));
+
+            let ending = finish(None, &[], None);
+            expect_that_pure!(log, ending.message, eq(b"error: the clock can't be read\n".to_vec()));
+            expect_that_pure!(log, (ending.report.len(), ending.status), eq((0, 1)));
+            let mut session = Session::new(1);
+            let ending = finish(Some(&session), &[b"x".to_vec()], None);
+            expect_that_pure!(log, ending.message, eq(b"error: the suite's number of benchmarks changed\n".to_vec()));
+            expect_that_pure!(log, (ending.report.len(), ending.status), eq((0, 1)));
+            let mut asked: Vec<(u32, u64)> = Vec::new();
+            drive(&mut session, &[1000000000], &mut asked);
+            let old = read(good);
+            let ending = finish(Some(&session), &[b"x".to_vec()], old.as_deref());
+            expect_that_pure!(
+                log,
+                ending.report,
+                eq(b"bench 1\nx\t0\t1000000000\t1000000000\t1000000000\tsteady\n".to_vec()),
+            );
+            let table: &[u8] = b"x: 1000000.000 ns (1000000.000 to 1000000.000, spread 0.0%), SLOWER from 1.000 ns
+0 faster, 1 slower
+noise: 0 of 1 unsteady, widest spread 0.0%
+";
+            expect_that_pure!(log, ending.message, eq(table.to_vec()));
+            expect_that_pure!(log, ending.status, eq(0));
+            Ok(())
+        }).finish()
+    }
+
+    /// `start` as a value to compare: 3 to run alone, 4 to run against a report, or the ending.
+    fn starts(args: &[Vec<u8>], file: Option<&[u8]>) -> (u8, Vec<u8>) {
+        match start(args, file) {
+            Ok(None) => (3, Vec::new()),
+            Ok(Some(_)) => (4, Vec::new()),
+            Err(ending) => (ending.status, ending.message),
+        }
+    }
+}

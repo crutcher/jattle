@@ -48,6 +48,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | Matchers | `crates/rattle/expect` (`verify_that_pure!`, `expect_that_pure!`, `verify_that_why!`, `note!`, `eq`, `some`, `elements_are!`; each check's suffix names its environment: `_pure`, `_why`, `_io`, `_panics`; `prove_that!`/`prove_true!` are proved at build, in any environment) |
 | Generated `Nat`s | `crates/math/nat/testing` (`nats()`, `shifts()`) |
 | Generated Julia programs (M4, M5) | `crates/verne/lower/testing` (`program`, `statement`, `expr`) |
+| How long a function takes, or whether a change made it faster | `crates/rattle/bench` (`Suite`, `repeat`, `main_of`); `crates/math/nat/bench` is an example |
 | Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/rattle/testfiles` (`lines`, `words`, `blocks`, `find`) |
 | A corpus checked against Julia | `crates/rattle/corpus` (`run`, a `Checker`, known differences) |
 | Every library | `crates/README.md` and its groups' READMEs; every tool, `tools/README.md` |
