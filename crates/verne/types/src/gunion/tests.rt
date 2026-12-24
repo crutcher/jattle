@@ -1,0 +1,142 @@
+//! `flatten_g` and `drop_g` against Julia 1.14.0-rc1's `Base.uniontypes`, each case in a fresh process
+//! (the plan's table is on #1228; the cases below were probed again for #1367).
+
+use super::{drop_g, flatten_g};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INT8, INTEGER, TYPENAME_ABSTRACTARRAY};
+use crate::gstore::{intern_g, GArg, GNode};
+use crate::testing::{handle, put, union};
+use crate::{builtins, Node};
+use expect::{eq, expect_that_pure, verify_true_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+/// `Union{…}`'s members as `flatten_g` gives them: a `UnionAll` over a union splits member by member,
+/// each member wrapped in the binders it uses (`jl_rewrap_unionall`): the variable alone becomes its upper
+/// bound, and a binder whose variable a member lacks goes.
+#[test]
+#[partial]
+fn flattens_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int8_s = put(&mut s, Node::Nominal(INT8))?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let u_s = union(&mut s, &ds, &[int8_s, int_s])?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int8 = handle(intern_g(&mut g, GNode::Closed(int8_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let u = handle(intern_g(&mut g, GNode::Closed(u_s)))?;
+        let b0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let b1 = handle(intern_g(&mut g, GNode::BVar(1)))?;
+        let x = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let y = handle(intern_g(&mut g, GNode::Free(1)))?;
+        let t = b"T".to_vec();
+        let sn = b"S".to_vec();
+        let tup0 = handle(intern_g(&mut g, GNode::GTuple(vec![b0])))?;
+        let vec0 = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(b0), GArg::GInt(1)])))?;
+        // `Union{Union{Tuple{T}, AbstractVector{T}} where T, Int8}`: `Tuple{T} where T`,
+        // `AbstractVector{T} where T`, `Int8`.
+        let body = handle(intern_g(&mut g, GNode::GUnion(vec![tup0, vec0])))?;
+        let e = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, any, body)))?;
+        let all_tup = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, any, tup0)))?;
+        let all_vec = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, any, vec0)))?;
+        expect_that_pure!(log, flatten_g(&s, &mut g, &[e, int8]), eq(Some(vec![all_tup, all_vec, int8])));
+        // `Union{Union{T, Tuple{T}} where T<:Integer, Int8}`: `Integer`, `Tuple{T} where T<:Integer`, `Int8`.
+        let body = handle(intern_g(&mut g, GNode::GUnion(vec![b0, tup0])))?;
+        let e = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, integer, body)))?;
+        let all_tup = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, integer, tup0)))?;
+        expect_that_pure!(log, flatten_g(&s, &mut g, &[e, int8]), eq(Some(vec![integer, all_tup, int8])));
+        // `Union{Union{Int8, AbstractVector{S}} where S, Int64}`: `Int8` loses the binder.
+        let body = handle(intern_g(&mut g, GNode::GUnion(vec![int8, vec0])))?;
+        let e = handle(intern_g(&mut g, GNode::All(sn.to_vec(), bottom, any, body)))?;
+        let all_vec = handle(intern_g(&mut g, GNode::All(sn.to_vec(), bottom, any, vec0)))?;
+        expect_that_pure!(log, flatten_g(&s, &mut g, &[e, int]), eq(Some(vec![int8, all_vec, int])));
+        // `Union{Tuple{S,T}, AbstractVector{T}} where S where T`: `Tuple{S, T} where {T, S}`, and
+        // `AbstractVector{T} where T`, out of `S`'s binder, its index one lower.
+        let tup01 = handle(intern_g(&mut g, GNode::GTuple(vec![b0, b1])))?;
+        let vec1 = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(b1), GArg::GInt(1)])))?;
+        let body = handle(intern_g(&mut g, GNode::GUnion(vec![tup01, vec1])))?;
+        let inner = handle(intern_g(&mut g, GNode::All(sn.to_vec(), bottom, any, body)))?;
+        let e = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, any, inner)))?;
+        let tup_s = handle(intern_g(&mut g, GNode::All(sn.to_vec(), bottom, any, tup01)))?;
+        let tup_ts = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, any, tup_s)))?;
+        let vec_t = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, any, vec0)))?;
+        expect_that_pure!(log, flatten_g(&s, &mut g, &[e]), eq(Some(vec![tup_ts, vec_t])));
+        // A Stage A union's members (`Union{Int64, Int8}`, as Julia orders them), and a nested union's.
+        let nested = handle(intern_g(&mut g, GNode::GUnion(vec![x, int8])))?;
+        let i8_u = handle(intern_g(&mut g, GNode::Closed(int8_s)))?;
+        let int_u = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        expect_that_pure!(log, flatten_g(&s, &mut g, &[u, nested, y]), eq(Some(vec![int_u, i8_u, x, int8, y])));
+        Ok(())
+    }).finish()
+}
+
+/// The drop pass, as Julia's `simple_subtype` decides it, and its refusals: a `<:` with a binder on
+/// the left gives up (#1231).
+#[test]
+#[partial]
+fn drops_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int8_s = put(&mut s, Node::Nominal(INT8))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let av_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int8 = handle(intern_g(&mut g, GNode::Closed(int8_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let av = handle(intern_g(&mut g, GNode::Closed(av_s)))?;
+        let b0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let x = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let y = handle(intern_g(&mut g, GNode::Free(1)))?;
+        let lost = handle(intern_g(&mut g, GNode::Free(5)))?;
+        let vec_x = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(x), GArg::GInt(1)])))?;
+        let vec0 = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(b0), GArg::GInt(1)])))?;
+        let all_vec = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, vec0)))?;
+        let t = b"T".to_vec();
+        verify_true_pure!(g.len() < 4294967296)?;
+        // `T<:Int8`: `Union{T, Int8}` is `Int8` (the upper bound is `===`).
+        let tv = vec![(t.to_vec(), bottom, int8)];
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(x), Some(int8)]), eq(Some(vec![None, Some(int8)])));
+        // `Int8<:T<:Integer`: both stay (a leaf lower bound blocks the drop).
+        let tv = vec![(t.to_vec(), int8, integer)];
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(x), Some(int8)]), eq(Some(vec![Some(x), Some(int8)])));
+        // `Integer<:T`: `Int8` goes (under the lower bound); with `AbstractVector{T}` and
+        // `AbstractVector{Int64}`, which stay, `Integer` goes (`===` the lower bound).
+        let tv = vec![(t.to_vec(), integer, any)];
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(x), Some(int8)]), eq(Some(vec![Some(x), None])));
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(vec_x), Some(av), Some(x), Some(integer)]),
+            eq(Some(vec![Some(vec_x), Some(av), Some(x), None])));
+        // `S<:T`: `Union{S, T}` is `T`.
+        let tv = vec![(b"S".to_vec(), bottom, y), (t.to_vec(), bottom, any)];
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(x), Some(y)]), eq(Some(vec![None, Some(y)])));
+        // `Union{}` on the left and `Any` on the right always go under; closed pairs by Stage A's `<:`.
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(bottom), Some(x), Some(any)]), eq(Some(vec![None, None, Some(any)])));
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(int8), Some(integer)]), eq(Some(vec![None, Some(integer)])));
+        // `Union{AbstractVector{Int64}, AbstractVector{T} where T}`: the closed member goes (`sub_env`);
+        // the other way round, `AbstractVector{T} where T` on the left gives up (#1231), though Julia
+        // drops `AbstractVector{Int64}` there too.
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(av), Some(all_vec)]), eq(Some(vec![None, Some(all_vec)])));
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(all_vec), Some(av)]), eq(None));
+        // A variable without bounds in `tv` gives up.
+        expect_that_pure!(log, drop_g(&mut s, &ds, &g, &tv, vec![Some(lost), Some(int8)]), eq(None));
+        Ok(())
+    }).finish()
+}

@@ -1,0 +1,388 @@
+//! Unions with variables (#1367, layer 2 of #1228; `specs/GUnion.antt`): Julia 1.14.0-rc1's
+//! `jl_type_union` (jltypes.c:780) over the open store. This part has the flattening, with the
+//! widening (`flatten_type_union`, J:655, and `jl_rewrap_unionall`, J:1797), and the drop pass
+//! (`simple_subtype`, J:696).
+//!
+//! Refuse rather than guess: where a step needs a `<:` this stage can't decide yet (two members without
+//! free variables, the left holding a binder, #1231), the answer is "gave up" (`None`), never a guess.
+
+use crate::fast::is_subtype_fast;
+use crate::gmatch::{peel, sub_env};
+use crate::gsets::{leaf_lb, Verdict};
+use crate::gshow::{closed_any, closed_bottom};
+use crate::gstore::{avoids, copy_node, no_free, open_body, put_g, GNode};
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.GUnion as su };
+ghost { use Rattle.types.specs.GStore as sg };
+ghost { from Rattle.facts.specs.Lemmas.State use each };
+ghost { from Rattle.types.types use Closed };
+
+#[cfg(test)]
+mod tests;
+
+// ---- Rewrapping (`su.rewrap`)
+
+/// Whether handle `h` is the variable of the innermost binder over it (`su.bvar_at`).
+fn bvar_at(g: &[GNode], h: u32) -> bool
+    ensures { result ≡ su.bvar_at g.now h 0 }
+{
+    let i = h as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::BVar(k) => *k == 0,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// `t` taken out of a binder named `n` with bounds `l` and `u` (`su.strip`).
+fn strip(g: &mut Vec<GNode>, n: Vec<u8>, l: u32, u: u32, t: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ su.strip n l u t g.old }
+{
+    if bvar_at(g, t) {
+        return Some(u);
+    }
+    if g.len() >= 4294967296 {
+        return None;
+    }
+    if avoids(g, t, 0) {
+        open_body(g, t, u)
+    } else {
+        put_g(g, GNode::All(n, l, u, t))
+    }
+}
+
+/// `t` taken out of the run of binders at `e`, with fuel `f` (`su.rewrap_at`).
+fn rewrap_at(f: usize, g: &mut Vec<GNode>, t: u32, e: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ su.rewrap_at f t e g.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = e as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match copy_node(&g[i]) {
+        GNode::All(n, l, u, b) => match rewrap_at(f - 1, g, t, b) {
+            Some(t2) => strip(g, n, l, u, t2),
+            None => None,
+        },
+        _ => Some(t),
+    }
+}
+
+/// `t`, a part of the body under the binders at `e`, wrapped in them as `jl_rewrap_unionall` does
+/// (`su.rewrap`): a binder whose variable `t` doesn't hold goes, and the variable alone becomes its
+/// upper bound. `None` when a new node's handle won't fit a `u32`.
+pub fn rewrap(g: &mut Vec<GNode>, t: u32, e: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ su.rewrap t e g.old }
+{
+    rewrap_at(g.len(), g, t, e)
+}
+
+/// Each of `ms` wrapped in the binders at `e` (`each` of `su.rewrap`).
+fn rewrap_each(g: &mut Vec<GNode>, ms: &[u32], e: u32) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, g.new) ≡ each (λ m. su.rewrap m e) ms.now g.old }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < ms.len() {
+        match rewrap(g, ms[i], e) {
+            Some(k) => out.push(k),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+// ---- Flattening (`su.flatten_g`)
+
+/// Each Stage A handle of `xs` as a `Closed` node (`each` of `sg.put_g`).
+fn put_each(g: &mut Vec<GNode>, xs: &[u32]) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, g.new) ≡ each (λ x. sg.put_g (Closed x)) xs.now g.old }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match put_g(g, GNode::Closed(xs[i])) {
+            Some(k) => out.push(k),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The members of Stage A's type `a`, held at `h` (`su.closed_members`).
+fn closed_members(store: &[Node], g: &mut Vec<GNode>, h: u32, a: u32) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, g.new) ≡ su.closed_members store.now h a g.old }
+{
+    let i = a as usize;
+    if i < store.len() {
+        match &store[i] {
+            Node::Union(xs) => put_each(g, xs),
+            _ => Some(vec![h]),
+        }
+    } else {
+        Some(vec![h])
+    }
+}
+
+/// A `UnionAll` at `h` widened (`su.widen`), its union's members flattened with fuel `f`.
+fn widen(f: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, g.new) ≡ su.widen (λ xs. su.flat_list (λ x. su.flat_at f store.now x) xs []) h g.old }
+{
+    let mut ls: Vec<u32> = Vec::new();
+    let b = peel(g.len(), g, h, &mut ls);
+    let i = b as usize;
+    if i >= g.len() {
+        return Some(vec![h]);
+    }
+    match copy_node(&g[i]) {
+        GNode::GUnion(ys) => match flat_list(f, store, g, &ys, Vec::new()) {
+            Some(ms) => rewrap_each(g, &ms, h),
+            None => None,
+        },
+        _ => Some(vec![h]),
+    }
+}
+
+/// Handles, each flattened with fuel `f`, appended to `acc` (`su.flat_list`).
+fn flat_list(f: usize, store: &[Node], g: &mut Vec<GNode>, xs: &[u32], acc: Vec<u32>) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, g.new) ≡ su.flat_list (λ x. su.flat_at f store.now x) xs.now acc g.old }
+{
+    let mut out = acc;
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match flat_at(f, store, g, xs[i]) {
+            Some(ys) => {
+                let mut more = ys;
+                out.append(&mut more);
+            }
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Handle `h` as members, with fuel `f` (`su.flat_at`).
+fn flat_at(f: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, g.new) ≡ su.flat_at f store.now h g.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match copy_node(&g[i]) {
+        GNode::GUnion(xs) => flat_list(f - 1, store, g, &xs, Vec::new()),
+        GNode::Closed(a) => closed_members(store, g, h, a),
+        GNode::All(_, _, _, _) => widen(f - 1, store, g, h),
+        _ => Some(vec![h]),
+    }
+}
+
+/// The members of `Union{hs…}` (`su.flatten_g`): nested unions flattened, a Stage A union's members
+/// taken, and a `UnionAll` over a union split member by member, each wrapped in its binders again
+/// (`rewrap`). `None` when a new node's handle won't fit a `u32`.
+pub fn flatten_g(store: &[Node], g: &mut Vec<GNode>, hs: &[u32]) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, g.new) ≡ su.flatten_g store.now hs.now g.old }
+{
+    let f = g.len();
+    flat_list(f, store, g, hs, Vec::new())
+}
+
+// ---- Dropping (`su.drop_g`)
+
+/// The free variable at `h`, if it is one (`su.free_id`).
+fn free_id(g: &[GNode], h: u32) -> Option<u32>
+    ensures { result ≡ su.free_id g.now h }
+{
+    let i = h as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::Free(v) => Some(*v),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// The Stage A handle at `h`, if it is closed (`su.closed_id`).
+fn closed_id(g: &[GNode], h: u32) -> Option<u32>
+    ensures { result ≡ su.closed_id g.now h }
+{
+    let i = h as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::Closed(a) => Some(*a),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// A verdict as yes, no, or gave up (`su.verdict_bool`).
+fn verdict_bool(v: &Verdict) -> Option<bool>
+    ensures { result ≡ su.verdict_bool v.now }
+{
+    match v {
+        Verdict::Yes(_) => Some(true),
+        Verdict::No => Some(false),
+        Verdict::GaveUp => None,
+    }
+}
+
+/// `<:` of two members without free variables (`su.closed_sub`).
+fn closed_sub(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Option<bool>
+    ensures { (result, store.new) ≡ su.closed_sub store.old ds.now g.now a b }
+{
+    match closed_id(g, a) {
+        Some(x) => match closed_id(g, b) {
+            Some(y) => Some(is_subtype_fast(store, ds, x, y)),
+            None => {
+                let v = sub_env(store, ds, g, x, b);
+                verdict_bool(&v)
+            }
+        },
+        None => None,
+    }
+}
+
+/// `simple_subtype(a, b)` for a union, with fuel `f` for a chain of bounds (`su.simple_sub`): yes, no,
+/// or gave up (`None`).
+fn simple_sub(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], a: u32, b: u32)
+    -> Option<bool>
+    requires { length g.now < 2 ^ 32 }
+    ensures { (result, store.new) ≡ su.simple_sub f ds.now g.now tv.now a b store.old }
+{
+    if f == 0 {
+        return None;
+    }
+    if closed_bottom(store, g, a) | (closed_any(store, g, b) | (a == b)) {
+        return Some(true);
+    }
+    if no_free(g, a) & no_free(g, b) {
+        return closed_sub(store, ds, g, a, b);
+    }
+    match free_id(g, a) {
+        Some(i) => {
+            let k = i as usize;
+            if k < tv.len() {
+                simple_sub(f - 1, store, ds, g, tv, tv[k].2, b)
+            } else {
+                None
+            }
+        }
+        None => match free_id(g, b) {
+            Some(i) => {
+                let k = i as usize;
+                if k < tv.len() {
+                    let l = tv[k].1;
+                    if leaf_lb(store, ds, g, l) {
+                        Some(false)
+                    } else {
+                        simple_sub(f - 1, store, ds, g, tv, a, l)
+                    }
+                } else {
+                    None
+                }
+            }
+            None => Some(false),
+        },
+    }
+}
+
+/// Whether entry `i` holds a member (`su.present`).
+fn present(t: &[Option<u32>], i: usize) -> bool
+    ensures { result ≡ su.present t.now i }
+{
+    if i < t.len() {
+        match t[i] {
+            Some(_) => true,
+            None => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Entry `i`'s member, or 0 (`su.member`).
+fn member(t: &[Option<u32>], i: usize) -> u32
+    ensures { result ≡ su.member t.now i }
+{
+    if i < t.len() {
+        match t[i] {
+            Some(h) => h,
+            None => 0,
+        }
+    } else {
+        0
+    }
+}
+
+/// Member `i` against all `n` (`su.drop_row` from 0).
+fn drop_row(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], i: usize, n: usize,
+    temp: Vec<Option<u32>>) -> Option<Vec<Option<u32>>>
+    requires { length g.now < 2 ^ 32 }
+    ensures { (result, store.new) ≡ su.drop_row f ds.now g.now tv.now i 0 n temp store.old }
+{
+    let mut t = temp;
+    let mut j: usize = 0;
+    while j < n {
+        if (i != j) & (present(&t, i) & present(&t, j)) {
+            match simple_sub(f, store, ds, g, tv, member(&t, i), member(&t, j)) {
+                Some(s) => {
+                    if s {
+                        t[i] = None;
+                    }
+                }
+                None => return None,
+            }
+        }
+        j += 1;
+    }
+    Some(t)
+}
+
+/// Every member against all `n` (`su.drop_rows` from 0).
+fn drop_rows(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], n: usize,
+    temp: Vec<Option<u32>>) -> Option<Vec<Option<u32>>>
+    requires { length g.now < 2 ^ 32 }
+    ensures { (result, store.new) ≡ su.drop_rows f ds.now g.now tv.now n 0 n temp store.old }
+{
+    let mut t = temp;
+    let mut i: usize = 0;
+    while i < n {
+        match drop_row(f, store, ds, g, tv, i, n, t) {
+            Some(t2) => t = t2,
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(t)
+}
+
+/// The drop pass of `jl_type_union` (`su.drop_g`, J:801): each member that `simple_subtype` puts under
+/// another still there becomes `None`. Free variables' bounds are in `tv`, by identity. `None` gives up:
+/// a `<:` this stage can't decide (#1231), or a variable `tv` lacks.
+pub fn drop_g(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], temp: Vec<Option<u32>>)
+    -> Option<Vec<Option<u32>>>
+    requires { length g.now < 2 ^ 32 }
+    requires { length tv.now < 2 ^ 62 }
+    ensures { (result, store.new) ≡ su.drop_g ds.now g.now tv.now temp store.old }
+{
+    let f = tv.len() + tv.len() + 1;
+    let n = temp.len();
+    drop_rows(f, store, ds, g, tv, n, temp)
+}
