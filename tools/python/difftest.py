@@ -92,12 +92,11 @@ BITS = ["&", "|"]
 SHIFTS = ["<<", ">>", ">>>"]
 LOGIC = ["&&", "||"]
 # What each generator's layer takes: M4's syntax, its evaluator (which has `/` with floats), M5's
-# statements when they run (`===` for tuples), and definitions.
+# statements when they run (`===` for tuples).
 OPERATORS = {
     "m4expr": ARITH + ["/", "%", "^"] + COMPARE + LOGIC + ["÷"],
     "m4prog": ARITH + DIVIDE + COMPARE + BITS + ["⊻"] + SHIFTS + ["===", "!=="] + LOGIC + ["≤", "≠"] + ["^"],
     "m5run": ARITH + DIVIDE + COMPARE + BITS + LOGIC + ["==="] + ["^"],
-    "defrun": ARITH + ["==", "<"] + BITS,
 }
 # The operators of compound assignment (`x += 1`).
 ASSIGN_OPS = {
@@ -752,29 +751,65 @@ def gen_ast_program(c):
     return gen_m5_program(c)
 
 
+# The sorts of `gen_def_run_program`'s expressions, each with its simplest values: `Type` is a type as
+# a value, `IntType` only `Int` (what `::Type{Int}` takes), and `Pair` a `Tuple{Int, Bool}`.
+DEF_VALUES = {
+    "Int": ["0", "1", "2", "3", "7", "9", "-2"],
+    "Bool": ["true", "false"],
+    "Type": ["Int", "Bool"],
+    "IntType": ["Int"],
+    "Pair": ["(tuple-p 1 true)"],
+    "Tuple": ["(tuple-p)", "(tuple-p 1 true)"],
+}
+# A value of the first sort is one of the second.
+DEF_WIDER = {("IntType", "Type"), ("Pair", "Tuple")}
+# A parameter's annotations, and the sorts of argument each takes.
+DEF_ANNOTATIONS = [
+    ("?p", list(DEF_VALUES)), ("(::-i ?p Int)", ["Int"]), ("(::-i ?p Bool)", ["Bool"]), ("(::-i ?p Any)", list(DEF_VALUES)),
+    ("(::-i ?p DataType)", ["Type"]), ("(::-i ?p (curly Type Int))", ["IntType"]), ("(::-i ?p Type)", ["Type"]),
+    ("(::-i ?p (curly Union Int Bool))", ["Int", "Bool"]), ("(::-i ?p (curly Tuple Int Bool))", ["Pair"]),
+    ("(::-i ?p (curly Union Bool DataType))", ["Bool", "Type"]),
+    ("(::-i ?p (curly Union Bool (curly Tuple Int Bool) (curly Tuple)))", ["Bool", "Pair", "Tuple"]),
+    ("(::-i ?p (curly Tuple (curly Union Bool Int) (curly Union Bool (curly Tuple Int))))", ["Pair"])]
+# The operators that a local may hold (#745), as functions: what each takes and gives.
+DEF_HELD = [("+", ["Int", "Int"], "Int"), ("-", ["Int", "Int"], "Int"), ("*", ["Int", "Int"], "Int"),
+            ("==", ["Int", "Int"], "Bool"), ("<", ["Int", "Int"], "Bool")]
+# How an expression of a sort is made from others: each hole's sort is the type its place needs.
+DEF_FORMS = {
+    "Int": ["(call-i ?a:Int + ?b:Int)", "(call-i ?a:Int - ?b:Int)", "(call-i ?a:Int * ?b:Int)", "(call-i ?a:Bool + ?b:Int)",
+            "(call-i ?a:Int - ?b:Bool)", "(call-i ?a:Int * ?b:Bool)", "(call-i ?a:Int + ?b:Int ?c:Int)", "(call-i ?a:Int * ?b:Int ?c:Int)",
+            "(call-i ?a:Int & ?b:Int)", "(call-i ?a:Int | ?b:Int)"],
+    "Bool": ["(call-i ?a:Int < ?b:Int)", "(call-i ?a:Int < ?b:Int)", "(call-i ?a:Bool < ?b:Int)", "(call-i ?a:Int == ?b:Int)",
+             "(comparison ?a:Int < ?b:Int < ?c:Int)", "(comparison ?a:Int == ?b:Int < ?c:Int)",
+             "(comparison ?a:Int < ?b:Int == ?c:Int < ?d:Int)",
+             "(call-i ?a:Bool == ?b:Bool)", "(call-i ?a:Bool & ?b:Bool)", "(call-i ?a:Bool | ?b:Bool)",
+             "(call-i ?a:Type == ?b:Type)", "(call-i ?a:Tuple == ?b:Tuple)"],
+}
+
+
 def gen_def_run_program(c):
     """Programs with function definitions to run (#656): one to three definitions, long and short forms,
     with no parameters to two, plain or typed (`Int`, `Bool`, `Any`), a name now and then defined
     again (a redefinition, or a second method), `return` from an `if`, and a body's own local; then
     calls of them, printed. A body calls only functions defined before it, by other names, and none
     whose bodies can call back to it, so no call recurses, even through a redefinition, and every
-    program ends. The arguments are `Int64`s and `Bool`s, so some calls have no method, and two
-    methods of one name can be ambiguous (both `MethodError`). Type values (`Int`, `Bool`) are atoms
-    too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that calls dispatch on
-    `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples `(1, true)`
-    and `()` as atoms (#739), and `Type{Int}` inside a tuple, with `(Int, 1)` and `(Bool, 1)`: a type
-    inside a tuple has its kind, so `Tuple{Type{Int}, Int}` takes neither (#1004). Now and then a default for the last parameter, or both, and calls that leave
-    them out (#739): a parameter then sometimes has the function's own name, or the name of a function or a
-    global that its default reads, and a default may assign an earlier parameter (#745). Or a Vararg last
-    parameter (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a `let` may
-    call through a local that holds a function (#745), now and then one that an argument assigns, or that
-    is undefined. Ends with `nothing`, so that no function is the outcome."""
-    names = [b"f", b"g", b"h"]
-    params = [b"a", b"b"]
-    ops = [op.encode() for op in OPERATORS["defrun"]]
-    defined = []  # (name, arity)
+    program ends. Type values (`Int`, `Bool`) are arguments too, and `::DataType`, `::Type{Int}` and
+    `::Type` annotations, so that calls dispatch on `Core.TypeEgal{T}` (#655). `Union{…}` and
+    `Tuple{…}` annotations, with the tuples `(1, true)` and `()` (#739), and curlies inside them
+    (#764). Now and then a default for the last parameter, or both, and calls that leave them out
+    (#739): a parameter then sometimes has the function's own name, or the name of a function or a
+    global that its default reads, and a default may assign an earlier parameter (#745). Or a Vararg
+    last parameter (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a
+    `let` may call through a local that holds a function (#745), now and then one that an argument
+    assigns, or that is undefined. Ends with `nothing`, so that no function is the outcome.
+
+    Expressions are typed (#752): each is made for a sort, from forms whose holes have the sorts their
+    places need, and a call passes what the callee's signature takes. Now and then one is of any sort
+    instead, so some calls still have no method, or two that are ambiguous (both `MethodError`)."""
+    T = template
+    signatures = {}  # (name, its annotations) -> the calls it takes: (name, argument sorts, result's sort)
     calls = {}  # name -> the names its methods' bodies call
-    current = [set()]  # what the definition being made calls
+    fits = lambda have, want: have == want or (have, want) in DEF_WIDER
 
     def reaches(n, target):
         """Whether calling `n` can reach `target`, through the bodies defined so far."""
@@ -788,126 +823,148 @@ def gen_def_run_program(c):
                 todo.extend(calls.get(x, ()))
         return False
 
-    def atom(scope):
-        k = c.draw(3)
-        if k == 0 and scope:
-            return scope[c.draw(len(scope) - 1)]
-        return [str(c.draw(9)).encode(), b"true", b"false", b"-2", b"Int", b"Bool", b"(1, true)", b"()", b"(Int, 1)",
-                b"(Bool, 1)"][c.draw(9)]
+    def value(sort):
+        return T(pick(c, DEF_VALUES[sort])).fill()
 
-    def expr(depth, scope, me):
-        k = c.draw(3) if depth > 0 else 0
-        if k == 0:
-            return atom(scope)
-        if k == 1:
-            return expr(depth - 1, scope, me) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1, scope, me)
-        # A redefinition must not close a cycle: no callee whose bodies can call back to `me`.
-        # Nor one that a parameter's name hides.
-        callable_ = [(n, a) for (n, a) in defined if n != me and n not in scope and not reaches(n, me)]
-        if k == 2 and callable_:
-            n, a = callable_[c.draw(len(callable_) - 1)]
-            current[0].add(n)
-            return n + b"(" + b", ".join(expr(depth - 1, scope, me) for _ in range(a)) + b")"
-        return b"(" + expr(depth - 1, scope, me) + b" < " + expr(depth - 1, scope, me) + b" ? " + expr(depth - 1, scope, me) + b" : " + expr(depth - 1, scope, me) + b")"
+    def astray(sort):
+        """The sort asked for, or now and then any."""
+        return pick(c, list(DEF_VALUES)) if c.draw(15) == 15 else sort
 
-    def held(me, scope):
-        # A function for a local to hold, and how many arguments to give it.
-        callable_ = [(n, a) for (n, a) in defined if n != me and n not in scope and not reaches(n, me)]
-        if callable_ and c.draw(3) != 0:
-            n, a = callable_[c.draw(len(callable_) - 1)]
-            current[0].add(n)
-            return n, a
-        return ops[c.draw(4)], 2
+    def able(me, scope=()):
+        """The calls that a body of `me` may make: a redefinition must not close a cycle, so to no
+        function whose bodies can call back to `me`; nor to one that a parameter's name in `scope`
+        hides. Outside a definition `me` is None."""
+        hidden = {me, *(p for p, _ in scope)}
+        return [x for group in signatures.values() for x in group if x[0] not in hidden and not reaches(x[0], me)]
 
-    def through_local(scope, me):
-        # A call through a local `t` (#745), of a function's arity or one more; now and then its first
-        # argument assigns `t`, which doesn't change what is called, or `t` is undefined.
-        n, a = held(me, scope)
-        # Mostly numbers, so that more calls have a method.
-        value = lambda: str(c.draw(9)).encode() if c.draw(3) != 0 else expr(1, scope, me)
-        args = [value() for _ in range(a + (c.draw(7) == 0))]
+    def through_local(me, called, value, scope=()):
+        """The two statements of a call through a local `t` (#745), and the sort it gives. The call is of
+        the function's arity, or one more. Now and then its first argument assigns `t`, which doesn't
+        change what is called, or `t` is undefined. `value(sort)` makes an argument."""
+        def held():
+            some = able(me, scope)
+            f, takes, gives = pick(c, some if some and c.draw(3) else DEF_HELD)
+            called.add(f)
+            return f, takes, gives
+        f, takes, gives = held()
+        args = [value(s) for s in takes] + ([value("Int")] if c.draw(7) == 0 else [])
         if args and c.draw(3) == 0:
-            args[0] = b"(t = " + held(me, scope)[0] + b"; " + args[0] + b")"
-        return b"local t" + (b"" if c.draw(7) == 0 else b" = " + n) + b"\nt(" + b", ".join(args) + b")"
-
-    def default_value(name, before, me):
-        # A default (#739): it may read the parameters before it, now and then assigns one, or reads the
-        # global of its own parameter's name (#745).
-        k = c.draw(5)
-        if k == 0 and name in global_names:
-            return name
-        if k == 1 and before:
-            return b"(" + before[c.draw(len(before) - 1)] + b" = " + expr(0, [], me) + b"; " + expr(1, before, me) + b")"
-        return expr(1, before, me)
+            args[0] = T("(block-p (= t ?f) ?a)").fill(f=held()[0], a=args[0])
+        local = T("(local t)").fill() if c.draw(7) == 0 else T("(local (= t ?f))").fill(f=f)
+        return [local, call("t", args)], gives
 
     def definition():
-        me = names[c.draw(2)]
-        current[0] = set()
-        arity = c.draw(2)
-        ps = params[:arity]
-        typed = [p + [b"", b"::Int", b"::Bool", b"::Any", b"::DataType", b"::Type{Int}", b"::Type", b"::Union{Int, Bool}",
-                      b"::Tuple{Int, Bool}", b"::Union{Bool, DataType}", b"::Tuple{Type{Int}, Int}", b"::Tuple{DataType, Int}",
-                      b"::Tuple{Union{Int, Type}, Int}"][c.draw(12)] for p in ps]
-        # Now and then the last parameter has a default, which may read the ones before it, or takes
-        # the rest of the arguments as a tuple (#739).
-        k_last = c.draw(4) if arity > 0 else 3
-        default, vararg = k_last in (0, 4), k_last == 1
-        if default and arity == 2 and c.draw(2) == 0:
+        me = pick(c, ["f", "g", "h"])
+        called = set()
+
+        def expr(sort, depth, scope):
+            """An expression of a sort, over the parameters in `scope` (each a name and its sort)."""
+            sort = astray(sort)
+            make = lambda s: expr(s, depth - 1, scope)
+            k = c.draw(4) if depth > 0 else 0
+            if k == 1 or k == 2:
+                forms = DEF_FORMS.get(sort)
+                if forms:
+                    return T(pick(c, forms)).fill(make)
+            if k == 3:
+                some = [x for x in able(me, scope) if fits(x[2], sort)]
+                if some:
+                    f, takes, _ = pick(c, some)
+                    called.add(f)
+                    return call(f, [make(s) for s in takes])
+            if k == 4:
+                return T("(? ?c:Bool ?a ?b)").fill(make, a=make(sort), b=make(sort))
+            near = [p for p, s in scope if fits(s, sort)]
+            return atom(pick(c, near)) if near and c.draw(3) else value(sort)
+
+        def default(name, sort, before):
+            """A parameter's default (#739). It may read the parameters before it; now and then it
+            assigns one, or reads the global of its own parameter's name (#745)."""
+            k = c.draw(5)
+            if k == 0 and name in global_names:
+                return atom(name)
+            made = expr(sort, 1, before)
+            if k == 1 and before:
+                p, s = pick(c, before)
+                return T("(block-p (= ?p ?v) ?a)").fill(p=p, v=value(s), a=made)
+            return made
+
+        # Its parameters, each with an annotation, and the sort that the body reads it as.
+        names = ["a", "b"][:c.draw(2)]
+        annotated, takes = [], []
+        for _ in names:
+            text, sorts = pick(c, DEF_ANNOTATIONS)
+            annotated.append(text)
+            takes.append(pick(c, sorts))
+        # Now and then the last has a default, or both have, or it takes the rest of the arguments as a
+        # tuple (#739).
+        k_last = c.draw(4) if names else 3
+        defaults = k_last in (0, 4)
+        if defaults and len(names) == 2 and c.draw(2) == 0:
             # A parameter with the function's own name: the shorter method still calls the function (#745).
-            typed[0] = me + typed[0][len(ps[0]):]
-            ps = [me] + ps[1:]
-        both = default and arity == 2 and c.draw(2) == 0
-        if both:
-            typed[0] += b" = " + default_value(ps[0], [], me)
-        if default:
-            # Now and then a parameter with the name of a function that its default calls (#745).
-            hidden = [(n, a) for (n, a) in defined if n != me and n not in ps and not reaches(n, me)]
-            if hidden and c.draw(2) == 0:
-                n, a = hidden[c.draw(len(hidden) - 1)]
-                current[0].add(n)
-                typed[-1] = n + typed[-1][len(ps[-1]):] + b" = " + n + b"(" + b", ".join(expr(0, ps[:-1], me) for _ in range(a)) + b")"
-                ps = ps[:-1] + [n]
-            else:
-                typed[-1] += b" = " + default_value(ps[-1], ps[:-1], me)
-        elif vararg:
-            typed[-1] = ps[-1] + [b"", b"::Int", b"::Bool"][c.draw(2)] + b"..."
-        sig = me + b"(" + b", ".join(typed) + b")"
-        body = expr(2, ps, me)
+            names[0] = me
+        both = defaults and len(names) == 2 and c.draw(2) == 0
+        named = None
+        if defaults and c.draw(2) == 0:
+            # A parameter with the name of a function that its default calls (#745).
+            before = list(zip(names, takes))[:-1]
+            some = able(me, before)
+            some = [x for x in some if fits(x[2], takes[-1])] or some
+            if some:
+                f, wants, _ = pick(c, some)
+                called.add(f)
+                names[-1], named = f, call(f, [expr(s, 0, before) for s in wants])
+        typed = [T(text).fill(p=p) for text, p in zip(annotated, names)]
+        scope = list(zip(names, takes))
+        accepts = [takes]
+        if defaults:
+            last = named or default(names[-1], takes[-1], scope[:-1])
+            typed[-1] = T("(= ?p ?v)").fill(p=typed[-1], v=last)
+            accepts.append(takes[:-1])
+            if both:
+                typed[0] = T("(= ?p ?v)").fill(p=typed[0], v=default(names[0], takes[0], []))
+                accepts.append([])
+        elif k_last == 1:
+            text, each = pick(c, [("?p", "Int"), ("(::-i ?p Int)", "Int"), ("(::-i ?p Bool)", "Bool")])
+            annotated[-1] = f"(... {text})"
+            typed[-1] = T(annotated[-1]).fill(p=names[-1])
+            accepts = [takes[:-1] + [each] * n for n in (1, 0, 2)]
+            scope[-1] = (names[-1], "Tuple")
+        sig = T("(call ?f ?params...)").fill(f=me, params=typed)
+        gives = pick(c, ["Int", "Bool", "Int", "Bool", "Type", "Tuple"])
         k = c.draw(3)
-        if k == 3:
-            text = b"function " + sig + b"\n    " + through_local(ps, me).replace(b"\n", b"\n    ") + b"\nend"
-        elif k == 0:
-            text = sig + b" = " + body
-        elif k == 1:
-            text = b"function " + sig + b"\n    local t = " + body + b"\n    t\nend"
+        if k < 3:
+            body = expr(gives, 2 + c.draw(1), scope)
         else:
-            cond = expr(1, ps, me) + b" < " + expr(1, ps, me)
-            text = b"function " + sig + b"\n    if " + cond + b"\n        return " + expr(1, ps, me) + b"\n    end\n    " + body + b"\nend"
-        calls.setdefault(me, set()).update(current[0])
-        defined.append((me, arity))
-        if default:
-            defined.append((me, arity - 1))
-        if both:
-            defined.append((me, 0))
-        if vararg:
-            defined.append((me, arity - 1))
-            defined.append((me, arity + 1))
-        return text
+            # Mostly plain values, so that more calls have a method.
+            body, gives = through_local(me, called, lambda s: value(astray(s)) if c.draw(3) else expr(s, 1, scope), scope)
+        if k == 3:
+            tree = T("(function ?sig (block ?body...))").fill(sig=sig, body=body)
+        elif k == 0:
+            tree = T("(function-= ?sig ?body)").fill(sig=sig, body=body)
+        elif k == 1:
+            tree = T("(function ?sig (block (local (= t ?body)) t))").fill(sig=sig, body=body)
+        else:
+            tree = T("(function ?sig (block (if ?c (block (return ?early))) ?body))").fill(
+                sig=sig, body=body, c=expr("Bool", 1, scope), early=expr(gives, 1, scope))
+        calls.setdefault(me, set()).update(called)
+        # A definition with the same annotations replaces the one before.
+        signatures[me, tuple(annotated)] = [(me, a, gives) for a in accepts]
+        return tree
 
     # Now and then a global with a parameter's name.
-    stmts = []
-    global_names = [n for n in params if c.draw(3) == 0]
-    for n in global_names:
-        stmts.append(n + b" = " + atom([]))
-    stmts += [definition() for _ in range(1 + c.draw(2))]
+    global_names = [n for n in ("a", "b") if c.draw(3) == 3]
+    statements = [T("(= ?x ?v)").fill(x=n, v=value(pick(c, list(DEF_VALUES)))) for n in global_names]
+    statements += [definition() for _ in range(1 + c.draw(2))]
+    plain = lambda sort: value(astray(sort))
     for _ in range(1 + c.draw(2)):
-        n, a = defined[c.draw(len(defined) - 1)]
+        f, takes, _ = pick(c, able(None))
         if c.draw(1) == 0:
-            stmts.append(b"println(let\n" + through_local([], None) + b"\nend)")
-            continue
-        stmts.append(b"println(" + n + b"(" + b", ".join(atom([]) for _ in range(a)) + b"))")
-    stmts.append(b"nothing")
-    return int.from_bytes(b"\n".join(stmts), "big")
+            shown = T("(let (block) (block ?body...))").fill(body=through_local(None, set(), plain)[0])
+        else:
+            shown = call(f, [plain(s) for s in takes])
+        statements.append(T("(call println ?a)").fill(a=shown))
+    return program(c, statements + [atom("nothing")])
 
 
 def gen_type_run_program(c):
