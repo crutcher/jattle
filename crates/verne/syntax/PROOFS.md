@@ -16,4 +16,5 @@ What `syntax` claims, and how each claim stands (#369; the format is `tools/pyth
 | `syntax.aligned-lexed` | the lexer's tokens each have bytes, so `parse_all` of them has leaves that follow them (#931) | proved: `lex-positive` | `syntax.aligned-proved`, `lexer.tokenize` |
 | `syntax.tree-checked` | the parses of the difftest's texts are well formed | checked: `difftest syntax wellformed` | `syntax.well_formed` |
 | `syntax.julia` | the spec's parse is JuliaSyntax's green tree, and its diagnostics Julia's | checked: `parses_as_julia` on the conformance corpus, and `difftest syntax validate` | `lexer.julia` |
+| `syntax.depth-monotone` | a parse that never reaches its nesting limit (`settled`) is the same at every larger limit, so a larger profile only turns "nested too deeply" into a parse (RFC 12; `lemmas/Depth.antt`) | proved: `parse_all-monotone` | |
 | `syntax.unescape-raw` | `unescape_raw` is JuliaSyntax's `unescape_raw_string` (`v.unescape_raw_range`): only backslashes before the delimiter or the end are escapes, each pair one; `\r` and `\r\n` are `\n` | proved: `unescape_raw` | |
