@@ -1,0 +1,284 @@
+-- Sequences, specified by their laws (#838): a sequence type is a functor that is naturally the same
+-- as `List`: `toList` and `fromList` undo each other, and `toList` takes the functor's `fmap` to
+-- `map`. Everything else is derived and lawful from those laws alone: `traverse` (so it is
+-- `Traversable`), `foldMap` (so it is `Foldable`), its length, and an optional part at each index
+-- (`seq_ix`, an `Affine`: an index may be out of range; together, `Indexed`). Instances: `List` itself, a list kept
+-- reversed (the shape of a `Vec` used as a stack, see Lists.antt), and `CList`, a cons list of its own.
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Option use Option, none, some, get_or, none-ne-some
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append, reverse, reverse-append, reverse-reverse
+from native.List use length, get_elem?, set, take, drop
+from Rattle.facts.specs.Lemmas.Lens use Affine, replace, Indexed
+from Rattle.facts.specs.Lemmas.Zoo use Functor, Applicative, Traversable, Foldable,
+    list_traverse, list-t-identity, list-fmap-traverse, list_foldMap, list-functor, id-fmap, list-fmap
+
+pub record Sequence (T : Type 0 → Type 0) (fu : Functor T) : Type 1 where
+  pub toList : {A : Type 0} → T A → List A
+  pub fromList : {A : Type 0} → List A → T A
+  pub to-from : {A : Type 0} (xs : List A) → toList (fromList xs) ≡ xs
+  pub from-to : {A : Type 0} (s : T A) → fromList (toList s) ≡ s
+  pub toList-fmap : {A B : Type 0} (f : A → B) (s : T A) → toList (Functor.fmap fu f s) ≡ map f (toList s)
+
+-- ---- Traversable and Foldable, derived
+
+-- Traverse the elements in order, then rebuild the sequence.
+abbrev pub seq_traverse : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {F : Type 0 → Type 0} {fa : Functor F}
+    → Applicative F fa → {A B : Type 0} → (A → F B) → T A → F (T B)
+seq_traverse sq {fa = fa} af f s = Functor.fmap fa (λ xs. Sequence.fromList sq xs) (list_traverse af f (Sequence.toList sq s))
+
+pub seq-traversable : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → Traversable T fu
+seq-traversable sq = record {
+  traverse = λ af f s. seq_traverse sq af f s;
+  t-identity = λ s. id-fmap (λ xs. Sequence.fromList sq xs) _
+    ∙ ap (λ xs. Sequence.fromList sq xs) (list-t-identity (Sequence.toList sq s)) ∙ Sequence.from-to sq s;
+  fmap-traverse = λ f s. sym (Sequence.from-to sq _)
+    ∙ ap (λ xs. Sequence.fromList sq xs) (Sequence.toList-fmap sq f s ∙ list-fmap-traverse f (Sequence.toList sq s))
+    ∙ sym (id-fmap (λ xs. Sequence.fromList sq xs) _);
+}
+
+pub seq-foldable : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → Foldable T
+seq-foldable sq = record { foldMap = λ mo f s. list_foldMap mo f (Sequence.toList sq s) }
+
+abbrev pub seq_length : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {A : Type 0} → T A → ℕ
+seq_length sq s = length (Sequence.toList sq s)
+
+-- ---- An optional part at each index
+
+-- On a list, native `get_elem?` and `set`: `set` past the end changes nothing. (These are what reval's
+-- locals use.)
+pub ix-preview-set : {A : Type 0} (xs : List A) (i : ℕ) (a : A) → get_elem? (set xs i a) i ≡ replace a (get_elem? xs i)
+ix-preview-set [] i a = refl
+ix-preview-set (x ∷ xs) zero a = refl
+ix-preview-set (x ∷ xs) (suc i) a = ix-preview-set xs i a
+
+pub ix-set-preview : {A : Type 0} (xs : List A) (i : ℕ) (a : A) → get_elem? xs i ≡ some a → set xs i a ≡ xs
+ix-set-preview [] i a h = refl
+ix-set-preview (x ∷ xs) zero a h = ap (λ y. y ∷ xs) (sym (ap (λ o. get_or o x) h))
+ix-set-preview (x ∷ xs) (suc i) a h = ap (λ r. x ∷ r) (ix-set-preview xs i a h)
+
+pub ix-set-set : {A : Type 0} (xs : List A) (i : ℕ) (a b : A) → set (set xs i a) i b ≡ set xs i b
+ix-set-set [] i a b = refl
+ix-set-set (x ∷ xs) zero a b = refl
+ix-set-set (x ∷ xs) (suc i) a b = ap (λ r. x ∷ r) (ix-set-set xs i a b)
+
+pub ix-other-list : {A : Type 0} (xs : List A) (j k : ℕ) (a : A) → ¬ (j ≡ k) → get_elem? (set xs j a) k ≡ get_elem? xs k
+ix-other-list [] j k a ne = refl
+ix-other-list (x ∷ xs) zero zero a ne = absurd (ne refl)
+ix-other-list (x ∷ xs) zero (suc k) a ne = refl
+ix-other-list (x ∷ xs) (suc j) zero a ne = refl
+ix-other-list (x ∷ xs) (suc j) (suc k) a ne = ix-other-list xs j k a (λ p. ne (ap suc p))
+
+-- A set never changes a list's length: setting through the list instance keeps its shape.
+pub ix-set-length : {A : Type 0} (xs : List A) (i : ℕ) (a : A) → length (set xs i a) ≡ length xs
+ix-set-length [] i a = refl
+ix-set-length (x ∷ xs) zero a = refl
+ix-set-length (x ∷ xs) (suc i) a = ap (λ n. suc n) (ix-set-length xs i a)
+
+-- A list's slots: `Indexed` by position, the parts exactly native `get_elem?` and `set`.
+abbrev pub list-indexed : {A : Type 0} → Indexed ℕ A (List A)
+list-indexed = record {
+  ix = λ i. record {
+    preview = λ xs. get_elem? xs i;
+    set = λ a xs. set xs i a;
+    preview-set = λ a xs. ix-preview-set xs i a;
+    set-preview = λ a xs h. ix-set-preview xs i a h;
+    set-set = λ a b xs. ix-set-set xs i a b;
+  };
+  ix-other = λ j k a xs ne. ix-other-list xs j k a ne;
+}
+
+-- The element at an index, as an optional part, for any sequence (through its list).
+abbrev pub seq_ix : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {A : Type 0} → ℕ → Affine (T A) A
+seq_ix sq i = record {
+  preview = λ s. get_elem? (Sequence.toList sq s) i;
+  set = λ a s. Sequence.fromList sq (set (Sequence.toList sq s) i a);
+  preview-set = λ a s. ap (λ xs. get_elem? xs i) (Sequence.to-from sq (set (Sequence.toList sq s) i a)) ∙ ix-preview-set (Sequence.toList sq s) i a;
+  set-preview = λ a s h. ap (λ xs. Sequence.fromList sq xs) (ix-set-preview (Sequence.toList sq s) i a h) ∙ Sequence.from-to sq s;
+  set-set = λ a b s. ap (λ xs. Sequence.fromList sq (set xs i b)) (Sequence.to-from sq (set (Sequence.toList sq s) i a))
+    ∙ ap (λ xs. Sequence.fromList sq xs) (ix-set-set (Sequence.toList sq s) i a b);
+}
+
+-- Every sequence is `Indexed` by position.
+pub seq-indexed : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {A : Type 0} → Indexed ℕ A (T A)
+seq-indexed sq = record {
+  ix = λ i. seq_ix sq i;
+  ix-other = λ j k a s ne. ap (λ xs. get_elem? xs k) (Sequence.to-from sq (set (Sequence.toList sq s) j a)) ∙ ix-other-list (Sequence.toList sq s) j k a ne;
+}
+
+-- ---- Cons and uncons, derived
+
+abbrev pub seq_cons : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {A : Type 0} → A → T A → T A
+seq_cons sq x s = Sequence.fromList sq (x ∷ Sequence.toList sq s)
+
+abbrev pub list_uncons : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {A : Type 0} → List A → Option (A × T A)
+list_uncons sq [] = none
+list_uncons sq (x ∷ xs) = some (x, Sequence.fromList sq xs)
+
+abbrev pub seq_uncons : {T : Type 0 → Type 0} {fu : Functor T} → Sequence T fu → {A : Type 0} → T A → Option (A × T A)
+seq_uncons sq s = list_uncons sq (Sequence.toList sq s)
+
+-- Uncons takes back what cons put on; only the empty sequence has nothing to take.
+pub uncons-cons : {T : Type 0 → Type 0} {fu : Functor T} (sq : Sequence T fu) {A : Type 0} (x : A) (s : T A)
+    → seq_uncons sq (seq_cons sq x s) ≡ some (x, s)
+uncons-cons sq x s = ap (λ xs. list_uncons sq xs) (Sequence.to-from sq (x ∷ Sequence.toList sq s))
+  ∙ ap (λ t. some (x, t)) (Sequence.from-to sq s)
+
+pub cons-uncons : {T : Type 0 → Type 0} {fu : Functor T} (sq : Sequence T fu) {A : Type 0} (x : A) (s t : T A)
+    → seq_uncons sq s ≡ some (x, t) → seq_cons sq x t ≡ s
+cons-uncons sq x s t h = elim (Sequence.toList sq s) as (λ l. Sequence.toList sq s ≡ l → list_uncons sq l ≡ some (x, t) → seq_cons sq x t ≡ s) [
+  | [] ↦ λ e h2. absurd (none-ne-some _ h2)
+  | y ∷ ys ↦ λ e h2.
+      let hd : y ≡ x = ap (λ o. elim o [ | none ↦ y | some p ↦ p.0 ]) h2 in
+      let tl : Sequence.fromList sq ys ≡ t = ap (λ o. elim o [ | none ↦ Sequence.fromList sq ys | some p ↦ p.1 ]) h2 in
+      ap (λ r. Sequence.fromList sq (x ∷ Sequence.toList sq r)) (sym tl)
+      ∙ ap (λ r. Sequence.fromList sq (x ∷ r)) (Sequence.to-from sq ys)
+      ∙ ap (λ z. Sequence.fromList sq (z ∷ ys)) (sym hd)
+      ∙ ap (λ l. Sequence.fromList sq l) (sym e) ∙ Sequence.from-to sq s
+] refl h
+
+-- ---- The element at an index, changed
+
+-- The element at `i` changed by `f`; past the end, nothing changes (the optional part's `over`).
+abbrev pub ix_modify : {A : Type 0} → (A → A) → ℕ → List A → List A
+ix_modify f i [] = []
+ix_modify f zero (x ∷ xs) = f x ∷ xs
+ix_modify f (suc i) (x ∷ xs) = x ∷ ix_modify f i xs
+
+pub ix-modify-set : {A : Type 0} (f : A → A) (xs : List A) (i : ℕ) {n : A} → get_elem? xs i ≡ some n → ix_modify f i xs ≡ set xs i (f n)
+ix-modify-set f [] i {n} found = absurd (none-ne-some n found)
+ix-modify-set f (x ∷ xs) zero found = ap (λ y. f y ∷ xs) (ap (λ o. get_or o x) found)
+ix-modify-set f (x ∷ xs) (suc i) found = ap (λ r. x ∷ r) (ix-modify-set f xs i found)
+
+pub ix-modify-past : {A : Type 0} (f : A → A) (xs : List A) (i : ℕ) → length xs ≤ i → ix_modify f i xs ≡ xs
+ix-modify-past f [] i past = refl
+ix-modify-past f (x ∷ xs) zero past = absurd (omega (past))
+ix-modify-past f (x ∷ xs) (suc i) past = ap (λ r. x ∷ r) (ix-modify-past f xs i (omega (past)))
+
+pub ix-modify-other : {A : Type 0} (f : A → A) (xs : List A) (i j : ℕ) → ¬ (i ≡ j) → get_elem? (ix_modify f i xs) j ≡ get_elem? xs j
+ix-modify-other f [] i j ne = refl
+ix-modify-other f (y ∷ ys) zero zero ne = absurd (ne refl)
+ix-modify-other f (y ∷ ys) zero (suc j) ne = refl
+ix-modify-other f (y ∷ ys) (suc i) zero ne = refl
+ix-modify-other f (y ∷ ys) (suc i) (suc j) ne = ix-modify-other f ys i j (λ e. ne (ap (λ k. suc k) e))
+
+-- ---- Two lists alike, element by element
+
+-- `R` between the elements at each place, and the same length: a recursive `Forall₂` (std's is an
+-- inductive), which computes on the lists, so a spec's relation can be this and its proofs project.
+abbrev pub Forall2 : {A B : Type 0} → (A → B → Type 0) → List A → List B → Type 0
+Forall2 R [] [] = Unit
+Forall2 R [] (y ∷ ys) = ⊥
+Forall2 R (x ∷ xs) [] = ⊥
+Forall2 R (x ∷ xs) (y ∷ ys) = R x y × Forall2 R xs ys
+
+pub forall2-refl : {A : Type 0} (R : A → A → Type 0) → ((x : A) → R x x) → (xs : List A) → Forall2 R xs xs
+forall2-refl R r [] = tt
+forall2-refl R r (x ∷ xs) = (r x, forall2-refl R r xs)
+
+pub forall2-len : {A B : Type 0} (R : A → B → Type 0) (xs : List A) (ys : List B) → Forall2 R xs ys → length xs ≡ length ys
+forall2-len R [] [] h = refl
+forall2-len R (x ∷ xs) (y ∷ ys) h = ap (λ n. suc n) (forall2-len R xs ys h.1)
+forall2-len R ca1 ca2 h = absurd h
+
+pub forall2-drop : {A B : Type 0} (R : A → B → Type 0) (c : ℕ) (xs : List A) (ys : List B)
+    → Forall2 R xs ys → Forall2 R (drop c xs) (drop c ys)
+forall2-drop R zero xs ys h = h
+forall2-drop R (suc c) [] [] h = tt
+forall2-drop R (suc c) (x ∷ xs) (y ∷ ys) h = forall2-drop R c xs ys h.1
+forall2-drop R (suc c) ca2 ca3 h = absurd h
+
+pub forall2-take : {A B : Type 0} (R : A → B → Type 0) (c : ℕ) (xs : List A) (ys : List B)
+    → Forall2 R xs ys → Forall2 R (take c xs) (take c ys)
+forall2-take R zero xs ys h = tt
+forall2-take R (suc c) [] [] h = tt
+forall2-take R (suc c) (x ∷ xs) (y ∷ ys) h = (h.0, forall2-take R c xs ys h.1)
+forall2-take R (suc c) ca2 ca3 h = absurd h
+
+-- A list against itself with one element set to one `R`-related to what was there.
+pub forall2-set : {A : Type 0} (R : A → A → Type 0) → ((x : A) → R x x) → (xs : List A) (i : ℕ) (n : A)
+    → ((x : A) → get_elem? xs i ≡ some x → R x n) → Forall2 R xs (set xs i n)
+forall2-set R r [] i n h = tt
+forall2-set R r (x ∷ xs) zero n h = (h x refl, forall2-refl R r xs)
+forall2-set R r (x ∷ xs) (suc i) n h = (r x, forall2-set R r xs i n (λ y e. h y e))
+
+-- ---- Instances
+
+pub list-sequence : Sequence List list-functor
+list-sequence = record {
+  toList = λ xs. xs;
+  fromList = λ xs. xs;
+  to-from = λ xs. refl;
+  from-to = λ xs. refl;
+  toList-fmap = λ f xs. list-fmap f xs;
+}
+
+-- A list kept reversed: its first element is the sequence's last.
+abbrev pub Rev : Type 0 → Type 0
+Rev A = List A
+
+pub map-reverse : {A B : Type 0} (f : A → B) (xs : List A) → reverse (map f xs) ≡ map f (reverse xs)
+map-reverse f [] = refl
+map-reverse f (x ∷ xs) = reverse-append (f x ∷ []) (map f xs)
+  ∙ ap (λ r. r ++ (f x ∷ [])) (map-reverse f xs)
+  ∙ sym (map-append f (reverse xs) (x ∷ []))
+  ∙ sym (ap (λ r. map f r) (reverse-append (x ∷ []) xs))
+
+pub rev-sequence : Sequence Rev list-functor
+rev-sequence = record {
+  toList = λ xs. reverse xs;
+  fromList = λ xs. reverse xs;
+  to-from = λ xs. reverse-reverse xs;
+  from-to = λ xs. reverse-reverse xs;
+  toList-fmap = λ f xs. ap (λ ys. reverse ys) (list-fmap f xs) ∙ map-reverse f xs;
+}
+
+-- A cons list of its own (not std's `List`): a sequence by converting each way.
+pub data CList (A : Type 0) : Type 0 where
+  cnil : CList A
+  ccons : A → CList A → CList A
+
+abbrev pub clist_to : {A : Type 0} → CList A → List A
+clist_to cnil = []
+clist_to (ccons x xs) = x ∷ clist_to xs
+
+abbrev pub clist_from : {A : Type 0} → List A → CList A
+clist_from [] = cnil
+clist_from (x ∷ xs) = ccons x (clist_from xs)
+
+abbrev pub clist_map : {A B : Type 0} → (A → B) → CList A → CList B
+clist_map f cnil = cnil
+clist_map f (ccons x xs) = ccons (f x) (clist_map f xs)
+
+pub clist-to-from : {A : Type 0} (xs : List A) → clist_to (clist_from xs) ≡ xs
+clist-to-from [] = refl
+clist-to-from (x ∷ xs) = ap (λ r. x ∷ r) (clist-to-from xs)
+
+pub clist-from-to : {A : Type 0} (s : CList A) → clist_from (clist_to s) ≡ s
+clist-from-to cnil = refl
+clist-from-to (ccons x xs) = ap (λ r. ccons x r) (clist-from-to xs)
+
+pub clist-to-map : {A B : Type 0} (f : A → B) (s : CList A) → clist_to (clist_map f s) ≡ map f (clist_to s)
+clist-to-map f cnil = refl
+clist-to-map f (ccons x xs) = ap (λ r. f x ∷ r) (clist-to-map f xs)
+
+pub clist-map-id : {A : Type 0} (s : CList A) → clist_map (λ a. a) s ≡ s
+clist-map-id cnil = refl
+clist-map-id (ccons x xs) = ap (λ r. ccons x r) (clist-map-id xs)
+
+pub clist-map-comp : {A B C : Type 0} (f : A → B) (g : B → C) (s : CList A) → clist_map (λ a. g (f a)) s ≡ clist_map g (clist_map f s)
+clist-map-comp f g cnil = refl
+clist-map-comp f g (ccons x xs) = ap (λ r. ccons (g (f x)) r) (clist-map-comp f g xs)
+
+pub clist-functor : Functor CList
+clist-functor = record { fmap = λ f s. clist_map f s; fmap-id = λ s. clist-map-id s; fmap-comp = λ f g s. clist-map-comp f g s }
+
+pub clist-sequence : Sequence CList clist-functor
+unfolding clist-functor
+clist-sequence = record {
+  toList = λ s. clist_to s;
+  fromList = λ xs. clist_from xs;
+  to-from = λ xs. clist-to-from xs;
+  from-to = λ s. clist-from-to s;
+  toList-fmap = λ f s. clist-to-map f s;
+}

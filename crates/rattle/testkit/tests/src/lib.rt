@@ -1,11 +1,13 @@
 //! `testkit`'s own tests, apart from it so that they can use `expect`, which is built on `testkit`.
 
 #![targets("x86_64-linux")]
+#![total]
+#![never_panics]
 
 #[cfg(test)]
 mod tests {
-    use expect::{assert_that, eq, lt};
-    use testkit::{Recorder, Rng};
+    use expect::{eq, lt, assert_that_panics};
+    use testkit::{Env, Failure, Log, Recorder, Rng};
 
     #[test]
     fn records_nothing() -> u8 {
@@ -16,16 +18,91 @@ mod tests {
     #[test]
     #[partial]
     fn is_reproducible()
+        panics_only_if { ⊤ }
         always io { ⊤ }
     {
         let mut a = Rng::new(7);
         let mut b = Rng::new(7);
         let mut i = 0;
         while i < 100 {
-            assert_that!(a.next(), eq(b.next()));
-            assert_that!(a.below(10), lt(10));
+            assert_that_panics!(a.next(), eq(b.next()));
+            assert_that_panics!(a.below(10), lt(10));
             b.below(10);
             i += 1;
         }
+    }
+
+    // ---- The runner (#943): its tests run on the runner, checking the logs of inner runs.
+
+    #[test]
+    #[partial]
+    fn a_passing_body_leaves_an_empty_log() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            let inner = Env::new().check(|inner: &mut Log, _: &mut Rng| -> Result<(), Failure>
+                total_if { ⊤ }
+            {
+                inner.expect(1 + 1 == 2, b"adds");
+                Ok(())
+            });
+            log.expect(inner.failures() == 0, b"a passing body records nothing");
+            log.expect(inner.text().bytes().len() == 0, b"and says nothing");
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn each_failed_check_is_recorded() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _: &mut Rng| -> Result<(), Failure> {
+            let inner = Env::new().check(|inner: &mut Log, _: &mut Rng| -> Result<(), Failure> {
+                inner.expect(false, b"first");
+                inner.expect(true, b"passes");
+                inner.expect(false, b"second");
+                Ok(())
+            });
+            log.expect(inner.failures() == 2, b"two failed checks are two failures");
+            log.expect(inner.text().bytes() == b"first\nsecond\n".as_slice(), b"each says what it was, one to a line");
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn an_err_ends_the_body_and_is_recorded() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _: &mut Rng| -> Result<(), Failure> {
+            let inner = Env::new().check(|inner: &mut Log, _: &mut Rng| -> Result<(), Failure> {
+                inner.expect(false, b"before");
+                Err(Failure::message(b"stopped"))
+            });
+            log.expect(inner.failures() == 2, b"the checks before it, and the Err");
+            log.expect(inner.text().bytes() == b"before\nstopped\n".as_slice(), b"the Err's failure comes last");
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn the_seed_decides_the_draws() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _: &mut Rng| -> Result<(), Failure> {
+            let mut first: u64 = 0;
+            let mut again: u64 = 1;
+            let mut other: u64 = 0;
+            Env::new().with_seed(7).check(|_: &mut Log, rng: &mut Rng| -> Result<(), Failure> { first = rng.next(); Ok(()) });
+            Env::new().with_seed(7).check(|_: &mut Log, rng: &mut Rng| -> Result<(), Failure> { again = rng.next(); Ok(()) });
+            Env::new().with_seed(8).check(|_: &mut Log, rng: &mut Rng| -> Result<(), Failure> { other = rng.next(); Ok(()) });
+            log.expect(first == again, b"the same seed gives the same draws");
+            log.expect(first != other, b"another seed gives others");
+            Ok(())
+        }).finish()
     }
 }

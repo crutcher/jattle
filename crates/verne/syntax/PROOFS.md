@@ -12,5 +12,7 @@ What `syntax` claims, and how each claim stands (#369; the format is `tools/pyth
 | `syntax.forest` | reading nodes into trees: in two parts, on a deeper stack left alone, with sizes and spans that add up, and a forest taken off exactly by its size and span (`lemmas/Tree.antt`) | proved: `trees-base` | |
 | `syntax.aligned` | the checker `aligned` is the spec's `aligned`: a parse's leaves follow its tokens (#634) | proved: `aligned` | |
 | `syntax.aligned-checked` | the parses of the difftest's texts have leaves that follow their tokens; a planted kind bug (`take` keeping the remapped kind) gave 577 differences in 3,000 cases, where `wellformed` saw none | checked: `difftest syntax aligned` | `syntax.aligned` |
+| `syntax.aligned-proved` | for tokens that each have bytes, `parse_all`'s leaves follow them (the spec's `aligned`): every token is a run of leaves, two glued tokens one leaf, and empty leaves anywhere (#634, #21's second claim) | proved: `parse_all` | `syntax.aligned` |
+| `syntax.aligned-lexed` | the lexer's tokens each have bytes, so `parse_all` of them has leaves that follow them (#931) | proved: `lex-positive` | `syntax.aligned-proved`, `lexer.tokenize` |
 | `syntax.tree-checked` | the parses of the difftest's texts are well formed | checked: `difftest syntax wellformed` | `syntax.well_formed` |
 | `syntax.julia` | the spec's parse is JuliaSyntax's green tree, and its diagnostics Julia's | checked: `parses_as_julia` on the conformance corpus, and `difftest syntax validate` | `lexer.julia` |

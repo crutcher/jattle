@@ -16,14 +16,27 @@ use crate::scopes::Res;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
 ghost { use Rattle.lower.specs.Reval as rv };
+ghost { use Rattle.facts.specs.Lemmas.State as st };
 ghost { from Rattle.base.specs use int };
 ghost { from text.TextBytes use bytes };
 ghost { use Rattle.lower.specs.Lower as lw };
 
 /// How a node ends (`rv.Flow`).
 #[derive(Drop)]
-pub enum Flow {
-    Val(Value),
+pub enum Flow<T> {
+    Val(T),
+    Stop(Stop),
+}
+
+impl<T> Model for Flow<T> {
+    ghost Value = { rv.FlowP T };
+    ghost Val = { λ it. st.done it };
+    ghost Stop = { λ it. st.stop it };
+}
+
+/// How a node ends other than with a value (`rv.Stop`).
+#[derive(Drop)]
+pub enum Stop {
     Threw(Exception),
     Broke,
     Continued,
@@ -31,14 +44,13 @@ pub enum Flow {
     Starved,
 }
 
-impl Model for Flow {
-    ghost Value = { rv.Flow };
-    ghost Val = { rv.value };
-    ghost Threw = { rv.threw };
-    ghost Broke = { rv.broke };
-    ghost Continued = { rv.continued };
-    ghost Returned = { rv.returned };
-    ghost Starved = { rv.starved };
+impl Model for Stop {
+    ghost Value = { rv.Stop };
+    ghost Threw = { rv.s_threw };
+    ghost Broke = { rv.s_broke };
+    ghost Continued = { rv.s_continued };
+    ghost Returned = { rv.s_returned };
+    ghost Starved = { rv.s_starved };
 }
 
 /// The locals and the process (`rv.RState`).
@@ -71,18 +83,8 @@ impl Model for RCtx {
     };
 }
 
-/// Values in order, or how one ended (`rv.Vals`).
-#[derive(Drop)]
-pub enum Vals {
-    Got(Vec<Value>),
-    Stopped(Flow),
-}
 
-impl Model for Vals {
-    ghost Value = { rv.Vals };
-    ghost Got = { rv.got };
-    ghost Stopped = { rv.stopped };
-}
+
 
 fn copy(bytes: &[u8]) -> Vec<u8>
     ensures { result ≡ bytes.now }
@@ -137,17 +139,17 @@ fn copy_types(ts: &[Option<PType>]) -> Vec<Option<PType>>
 }
 
 /// An outcome as a flow (`rv.flow_of`).
-fn flow_of(o: Outcome) -> Flow
+fn flow_of(o: Outcome) -> Flow<Value>
     ensures { result ≡ rv.flow_of o }
 {
     match o {
         Outcome::Ok(v) => Flow::Val(v),
-        Outcome::Thrown(y) => Flow::Threw(y),
+        Outcome::Thrown(y) => Flow::Stop(Stop::Threw(y)),
     }
 }
 
 /// A builtin applied, what it prints written (`rv.invoke_r`).
-fn invoke_r(n: &[u8], vs: Vec<Value>, s: &mut RState) -> Flow
+fn invoke_r(n: &[u8], vs: Vec<Value>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.invoke_r n.now vs s.old).0 }
     ensures state { s.new ≡ (rv.invoke_r n.now vs s.old).1 }
 {
@@ -155,42 +157,42 @@ fn invoke_r(n: &[u8], vs: Vec<Value>, s: &mut RState) -> Flow
 }
 
 /// A value before the others (`rv.cons_vals`).
-fn cons_vals(v: Value, rest: Vals) -> Vals
+fn cons_vals(v: Value, rest: Flow<Vec<Value>>) -> Flow<Vec<Value>>
     ensures { result ≡ rv.cons_vals v rest }
 {
     match rest {
-        Vals::Got(vs) => {
+        Flow::Val(vs) => {
             let mut all: Vec<Value> = Vec::new();
             all.push(v);
             for x in vs {
                 all.push(x);
             }
-            Vals::Got(all)
+            Flow::Val(all)
         }
-        Vals::Stopped(x) => Vals::Stopped(x),
+        other => other,
     }
 }
 
 /// Each in order (`rv.values_r`), the list the latest first.
-fn values_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Vals
+fn values_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Vec<Value>>
     ensures { result ≡ (rv.values_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.values_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     match rest.pop() {
-        None => Vals::Got(Vec::new()),
+        None => Flow::Val(Vec::new()),
         Some(x) => match reval(f, c, x, s) {
             Flow::Val(v) => {
                 let more = values_r(f, c, rest, s);
                 cons_vals(v, more)
             }
-            other => Vals::Stopped(other),
+            Flow::Stop(sx) => Flow::Stop(sx),
         },
     }
 }
 
 /// Statements in order (`rv.seq_r`).
-fn seq_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn seq_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.seq_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.seq_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
@@ -210,41 +212,41 @@ fn seq_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
 }
 
 /// A builtin of the values, once they all have one (`rv.call_vals`).
-fn call_vals(n: &[u8], vals: Vals, s: &mut RState) -> Flow
+fn call_vals(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.call_vals n.now (vals, s.old)).0 }
     ensures state { s.new ≡ (rv.call_vals n.now (vals, s.old)).1 }
 {
     match vals {
-        Vals::Got(vs) => invoke_r(n, vs, s),
-        Vals::Stopped(x) => x,
+        Flow::Val(vs) => invoke_r(n, vs, s),
+        Flow::Stop(sx) => Flow::Stop(sx),
     }
 }
 
 /// A call of what a binding of Main holds (`rv.value_call_r`): a builtin's function is that builtin, by
 /// its name (#667); no other value is callable here.
-fn value_call_r(v: Value, vs: Vec<Value>, s: &mut RState) -> Flow
+fn value_call_r(v: Value, vs: Vec<Value>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.value_call_r v vs s.old).0 }
     ensures state { s.new ≡ (rv.value_call_r v vs s.old).1 }
 {
     match eval::builtins::builtin_of(&v) {
         Some(n) => invoke_r(&n, vs, s),
-        None => Flow::Threw(Exception::Unsupported),
+        None => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
 }
 
 /// The value's call on the arguments' values, or how they stopped (`rv.value_vals`).
-fn value_vals(v: Value, vals: Vals, s: &mut RState) -> Flow
+fn value_vals(v: Value, vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.value_vals v (vals, s.old)).0 }
     ensures state { s.new ≡ (rv.value_vals v (vals, s.old)).1 }
 {
     match vals {
-        Vals::Got(vs) => value_call_r(v, vs, s),
-        Vals::Stopped(x) => x,
+        Flow::Val(vs) => value_call_r(v, vs, s),
+        Flow::Stop(sx) => Flow::Stop(sx),
     }
 }
 
 /// A call of a global of Main: its value first, then the arguments, then the value called (`rv.call_r`).
-fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.call_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.call_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
@@ -261,12 +263,12 @@ fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
             // The callee's value first, as Julia 1.14 reads it (#667, 667c-2).
             let v = match eval::eval_ir::read_global(&g, &s.process) {
                 Outcome::Ok(v) => v,
-                Outcome::Thrown(y) => return Flow::Threw(y),
+                Outcome::Thrown(y) => return Flow::Stop(Stop::Threw(y)),
             };
             let vals = values_r(f, c, ps, s);
             value_vals(v, vals, s)
         }
-        _ => Flow::Threw(Exception::Unsupported),
+        _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
 }
 
@@ -288,14 +290,16 @@ impl Model for RArg {
 #[derive(Drop)]
 enum Prep {
     Prepped(Vec<RArg>, Vec<RArg>),
-    Halted(Flow),
+    Stop(Stop),
 }
 
 impl Model for Prep {
     ghost Value = { rv.Prep };
-    ghost Prepped = { λ ks ps. rv.prepped (reverse ks) (reverse ps) };
-    ghost Halted = { rv.halted };
+    ghost Prepped = { λ ks ps. rv.value (reverse ks, reverse ps) };
+    ghost Stop = { λ it. st.stop it };
 }
+
+
 
 /// A keyword value's argument, before the rest (`rv.add_kw_r`).
 fn add_kw(x: RArg, p: Prep) -> Prep
@@ -307,7 +311,7 @@ fn add_kw(x: RArg, p: Prep) -> Prep
             all.push(x);
             Prep::Prepped(all, ps)
         }
-        Prep::Halted(fl) => Prep::Halted(fl),
+        other => other,
     }
 }
 
@@ -321,7 +325,7 @@ fn add_pos(x: RArg, p: Prep) -> Prep
             all.push(x);
             Prep::Prepped(ks, all)
         }
-        Prep::Halted(fl) => Prep::Halted(fl),
+        other => other,
     }
 }
 
@@ -361,9 +365,9 @@ fn prep_r(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState, blks: &mut Vec<Re
                         let p = prep_r(f, c, rest, s, blks);
                         add_kw(RArg::Now(w), p)
                     }
-                    other => {
+                    Flow::Stop(sx) => {
                         blocks(rest, blks);
-                        Prep::Halted(other)
+                        Prep::Stop(sx)
                     }
                 }
             }
@@ -378,9 +382,9 @@ fn prep_r(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState, blks: &mut Vec<Re
                         let p = prep_r(f, c, rest, s, blks);
                         add_pos(RArg::Now(w), p)
                     }
-                    other => {
+                    Flow::Stop(sx) => {
                         blocks(rest, blks);
-                        Prep::Halted(other)
+                        Prep::Stop(sx)
                     }
                 }
             }
@@ -395,13 +399,13 @@ fn prep_r(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState, blks: &mut Vec<Re
 }
 
 /// The arguments' values, those left for later read now, in order (`rv.args_r`).
-fn args_r(f: u64, c: &RCtx, rev: Vec<RArg>, s: &mut RState) -> Vals
+fn args_r(f: u64, c: &RCtx, rev: Vec<RArg>, s: &mut RState) -> Flow<Vec<Value>>
     ensures { result ≡ (rv.args_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.args_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     match rest.pop() {
-        None => Vals::Got(Vec::new()),
+        None => Flow::Val(Vec::new()),
         Some(RArg::Now(v)) => {
             let more = args_r(f, c, rest, s);
             cons_vals(v, more)
@@ -411,7 +415,7 @@ fn args_r(f: u64, c: &RCtx, rev: Vec<RArg>, s: &mut RState) -> Vals
                 let more = args_r(f, c, rest, s);
                 cons_vals(v, more)
             }
-            other => Vals::Stopped(other),
+            Flow::Stop(sx) => Flow::Stop(sx),
         },
     }
 }
@@ -429,49 +433,49 @@ fn append_vals(a: Vec<Value>, b: Vec<Value>) -> Vec<Value>
 
 /// A call with keyword values (`rv.kw_r`): the first pass, the keyword values and their tuple, the
 /// positional arguments, then `Core.kwcall`'s error.
-fn kw_r(f: u64, c: &RCtx, g: &[u8], rev: Vec<CallArg>, s: &mut RState) -> Flow
+fn kw_r(f: u64, c: &RCtx, g: &[u8], rev: Vec<CallArg>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) s.old).1 }
 {
     let mut blks: Vec<Res> = Vec::new();
     match prep_r(f, c, rev, s, &mut blks) {
-        Prep::Halted(fl) => fl,
         Prep::Prepped(ks, ps) => match args_r(f, c, ks, s) {
-            Vals::Stopped(fl) => fl,
-            Vals::Got(kv) => match values_r(f, c, blks, s) {
-                Vals::Stopped(fl) => fl,
-                Vals::Got(bv) => match invoke_r(b"tuple", append_vals(kv, bv), s) {
+            Flow::Val(kv) => match values_r(f, c, blks, s) {
+                Flow::Val(bv) => match invoke_r(b"tuple", append_vals(kv, bv), s) {
                     Flow::Val(_) => match args_r(f, c, ps, s) {
-                        Vals::Stopped(fl) => fl,
-                        Vals::Got(_) => Flow::Threw(eval::eval_ir::kw_read_error(&eval::eval_ir::read_global(g, &s.process))),
+                        Flow::Val(_) => Flow::Stop(Stop::Threw(eval::eval_ir::kw_read_error(&eval::eval_ir::read_global(g, &s.process)))),
+                        Flow::Stop(sx) => Flow::Stop(sx),
                     },
                     other => other,
                 },
+                Flow::Stop(sx) => Flow::Stop(sx),
             },
+            Flow::Stop(sx) => Flow::Stop(sx),
         },
+        Prep::Stop(sx) => Flow::Stop(sx),
     }
 }
 
 /// `(a, b, ...)` (`rv.tuple_r`).
-fn tuple_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn tuple_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.tuple_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.tuple_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     if has_assign(&rev) {
-        return Flow::Threw(Exception::Unsupported);
+        return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
     let vals = values_r(f, c, rev, s);
     call_vals(b"tuple", vals, s)
 }
 
 /// A call of `Core.apply_type` on the values (`rv.apply_vals`, #740): on the process's definitions.
-fn apply_vals(vals: Vals, s: &mut RState) -> Flow
+fn apply_vals(vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.apply_vals (vals, s.old)).0 }
     ensures state { s.new ≡ (rv.apply_vals (vals, s.old)).1 }
 {
     match vals {
-        Vals::Got(vs) => flow_of(eval::reflect::apply_type_d(&vs, &mut s.process.defs)),
-        Vals::Stopped(x) => x,
+        Flow::Val(vs) => flow_of(eval::reflect::apply_type_d(&vs, &mut s.process.defs)),
+        Flow::Stop(sx) => Flow::Stop(sx),
     }
 }
 
@@ -486,25 +490,25 @@ fn third_v(vs: &[Value]) -> Value
 }
 
 /// `Base.setproperty!` of the values (`rv.set_vals`, #826): the call's state, the third value its value.
-fn set_vals(vals: Vals, s: &mut RState) -> Flow
+fn set_vals(vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.set_vals (vals, s.old)).0 }
     ensures state { s.new ≡ (rv.set_vals (vals, s.old)).1 }
 {
     match vals {
-        Vals::Got(vs) => {
+        Flow::Val(vs) => {
             let v = third_v(&vs);
             match invoke_r(b"setproperty!", vs, s) {
                 Flow::Val(_) => Flow::Val(v),
                 other => other,
             }
         }
-        Vals::Stopped(x) => x,
+        Flow::Stop(sx) => Flow::Stop(sx),
     }
 }
 
 /// `a.x` (`rv.dot_r`, #826): `Base.getproperty(a, :x)` of the values; `a.x = v`, `Base.setproperty!`'s,
 /// with `v`'s value.
-fn dot_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn dot_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.dot_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.dot_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
@@ -517,25 +521,25 @@ fn dot_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
 }
 
 /// `H{T…}` (`rv.curly_r`, #740): `Core.apply_type(H, T…)` of the values.
-fn curly_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn curly_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.curly_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.curly_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     if has_assign(&rev) {
-        return Flow::Threw(Exception::Unsupported);
+        return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
     let vals = values_r(f, c, rev, s);
     apply_vals(vals, s)
 }
 
 /// The indices, index `k` on of `m`, into `t` (`rv.indices_r`).
-fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut RState) -> Vals
+fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut RState) -> Flow<Vec<Value>>
     ensures { result ≡ (rv.indices_r (rv.reval f) c.now t.now k m (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.indices_r (rv.reval f) c.now t.now k m (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     match rest.pop() {
-        None => Vals::Got(Vec::new()),
+        None => Flow::Val(Vec::new()),
         Some(i) => {
             let at = RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone() };
             match reval(f, &at, i, s) {
@@ -543,7 +547,7 @@ fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut
                     let more = indices_r(f, c, t, k.saturating_add(1), m, rest, s);
                     cons_vals(v, more)
                 }
-                other => Vals::Stopped(other),
+                Flow::Stop(sx) => Flow::Stop(sx),
             }
         }
     }
@@ -561,7 +565,7 @@ pub(crate) fn copy_names(names: &[Vec<u8>]) -> Vec<Vec<u8>>
 }
 
 /// `x[i, ...]` (`rv.ref_r`).
-fn ref_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn ref_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.ref_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.ref_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
@@ -580,7 +584,7 @@ fn ref_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
 }
 
 /// `end` or `begin` of `t` (`rv.index_end_r`).
-fn index_end_r(n: &[u8], t: &Value, c: &RCtx, s: &mut RState) -> Flow
+fn index_end_r(n: &[u8], t: &Value, c: &RCtx, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.index_end_r n.now t.now c.now s.old).0 }
     ensures state { s.new ≡ (rv.index_end_r n.now t.now c.now s.old).1 }
 {
@@ -593,7 +597,7 @@ fn index_end_r(n: &[u8], t: &Value, c: &RCtx, s: &mut RState) -> Flow
 }
 
 /// A global's value, `end` and `begin` in an index the indexed value's ends (`rv.global_r`).
-fn global_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow
+fn global_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.global_r x.now c.now s.old).0 }
     ensures state { s.new ≡ (rv.global_r x.now c.now s.old).1 }
 {
@@ -629,7 +633,7 @@ fn set_local(k: usize, v: Value, s: &mut RState)
 }
 
 /// A global assigned, if its kind allows it (`rv.store_global`).
-fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow
+fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.store_global x.now v s.old).0 }
     ensures state { s.new ≡ (rv.store_global x.now v s.old).1 }
 {
@@ -637,50 +641,50 @@ fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow
         process::assign(&mut s.process.globals, x, v.clone());
         Flow::Val(v)
     } else {
-        Flow::Threw(process::assign_error(x, &process::find(&s.process.globals, x)))
+        Flow::Stop(Stop::Threw(process::assign_error(x, &process::find(&s.process.globals, x))))
     }
 }
 
 /// `x && y` (`rv.and_r`).
-fn and_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn and_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.and_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.and_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     if rest.len() != 2 {
-        return Flow::Threw(Exception::Unsupported);
+        return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
-    let Some(x) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
-    let Some(y) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(x) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+    let Some(y) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
     match reval(f, c, x, s) {
         Flow::Val(Value::Bool(true)) => reval(f, c, y, s),
         Flow::Val(Value::Bool(false)) => Flow::Val(Value::Bool(false)),
-        Flow::Val(other) => Flow::Threw(Exception::TypeError(other)),
+        Flow::Val(other) => Flow::Stop(Stop::Threw(Exception::TypeError(other))),
         other => other,
     }
 }
 
 /// `x || y` (`rv.or_r`).
-fn or_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn or_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.or_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.or_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     if rest.len() != 2 {
-        return Flow::Threw(Exception::Unsupported);
+        return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
-    let Some(x) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
-    let Some(y) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(x) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+    let Some(y) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
     match reval(f, c, x, s) {
         Flow::Val(Value::Bool(true)) => Flow::Val(Value::Bool(true)),
         Flow::Val(Value::Bool(false)) => reval(f, c, y, s),
-        Flow::Val(other) => Flow::Threw(Exception::TypeError(other)),
+        Flow::Val(other) => Flow::Stop(Stop::Threw(Exception::TypeError(other))),
         other => other,
     }
 }
 
 /// `x op y`, `op` a builtin's name (`rv.op_r`).
-fn op_r(op: Res, x: Value, y: Value, s: &mut RState) -> Flow
+fn op_r(op: Res, x: Value, y: Value, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.op_r op x y s.old).0 }
     ensures state { s.new ≡ (rv.op_r op x y s.old).1 }
 {
@@ -691,12 +695,12 @@ fn op_r(op: Res, x: Value, y: Value, s: &mut RState) -> Flow
             vs.push(y);
             invoke_r(&g, vs, s)
         }
-        _ => Flow::Threw(Exception::Unsupported),
+        _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
 }
 
 /// A chain's later links (`rv.links_r`).
-fn links_r(f: u64, c: &RCtx, prev: Value, t: Value, rev: Vec<Res>, s: &mut RState) -> Flow
+fn links_r(f: u64, c: &RCtx, prev: Value, t: Value, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.links_r (rv.reval f) c.now prev t (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.links_r (rv.reval f) c.now prev t (reverse rev) s.old).1 }
 {
@@ -706,16 +710,16 @@ fn links_r(f: u64, c: &RCtx, prev: Value, t: Value, rev: Vec<Res>, s: &mut RStat
     }
     let holds = match t {
         Value::Bool(b) => b,
-        other => return Flow::Threw(Exception::TypeError(other)),
+        other => return Flow::Stop(Stop::Threw(Exception::TypeError(other))),
     };
     if !holds {
         return Flow::Val(Value::Bool(false));
     }
     if rest.len() == 1 {
-        return Flow::Threw(Exception::Unsupported);
+        return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
-    let Some(op) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
-    let Some(z) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(op) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+    let Some(z) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
     match reval(f, c, z, s) {
         Flow::Val(w) => match op_r(op, prev, w.clone(), s) {
             Flow::Val(t2) => links_r(f, c, w, t2, rest, s),
@@ -726,17 +730,17 @@ fn links_r(f: u64, c: &RCtx, prev: Value, t: Value, rev: Vec<Res>, s: &mut RStat
 }
 
 /// `a < b <= c` (`rv.chain_r`).
-fn chain_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn chain_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.chain_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.chain_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     if rest.len() < 3 {
-        return Flow::Threw(Exception::Unsupported);
+        return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
-    let Some(a) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
-    let Some(op) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
-    let Some(y) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(a) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+    let Some(op) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+    let Some(y) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
     match reval(f, c, a, s) {
         Flow::Val(x) => match reval(f, c, y, s) {
             Flow::Val(w) => match op_r(op, x, w.clone(), s) {
@@ -750,16 +754,16 @@ fn chain_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
 }
 
 /// `if` (`rv.if_r`).
-fn if_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn if_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.if_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.if_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     if rest.len() < 2 {
-        return Flow::Threw(Exception::Unsupported);
+        return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
-    let Some(k) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
-    let Some(t) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+    let Some(k) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+    let Some(t) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
     let other = rest.pop();
     match reval(f, c, k, s) {
         Flow::Val(Value::Bool(true)) => reval(f, c, t, s),
@@ -767,59 +771,59 @@ fn if_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
             None => Flow::Val(Value::Nothing),
             Some(x) => reval(f, c, x, s),
         },
-        Flow::Val(v) => Flow::Threw(Exception::TypeError(v)),
+        Flow::Val(v) => Flow::Stop(Stop::Threw(Exception::TypeError(v))),
         flow => flow,
     }
 }
 
 /// `break` and `continue` (`rv.jump_r`).
-fn jump_r(j: Flow, c: &RCtx, s: &RState) -> Flow
+fn jump_r(j: Flow<Value>, c: &RCtx, s: &RState) -> Flow<Value>
     ensures { result ≡ (rv.jump_r j c.now s.now).0 }
 {
-    if c.in_loop { j } else { Flow::Threw(Exception::Unsupported) }
+    if c.in_loop { j } else { Flow::Stop(Stop::Threw(Exception::Unsupported)) }
 }
 
 /// `return x` (`rv.return_r`).
-fn return_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow
+fn return_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.return_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.return_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     match rest.pop() {
-        None => Flow::Returned(Value::Nothing),
+        None => Flow::Stop(Stop::Returned(Value::Nothing)),
         Some(x) => match reval(f, c, x, s) {
-            Flow::Val(v) => Flow::Returned(v),
+            Flow::Val(v) => Flow::Stop(Stop::Returned(v)),
             other => other,
         },
     }
 }
 
 /// `while`, with fuel for its iterations (`rv.while_r`).
-fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> Flow
+fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.while_r fuel (rv.reval f) c.now k.now body.now s.old).0 }
     ensures state { s.new ≡ (rv.while_r fuel (rv.reval f) c.now k.now body.now s.old).1 }
 {
     if fuel == 0 {
-        return Flow::Starved;
+        return Flow::Stop(Stop::Starved);
     }
     match reval(f, c, dup_res(k), s) {
         Flow::Val(Value::Bool(true)) => {
             let inner = RCtx { names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone() };
             match reval(f, &inner, dup_res(body), s) {
                 Flow::Val(_) => while_r(fuel - 1, f, c, k, body, s),
-                Flow::Continued => while_r(fuel - 1, f, c, k, body, s),
-                Flow::Broke => Flow::Val(Value::Nothing),
+                Flow::Stop(Stop::Continued) => while_r(fuel - 1, f, c, k, body, s),
+                Flow::Stop(Stop::Broke) => Flow::Val(Value::Nothing),
                 other => other,
             }
         }
         Flow::Val(Value::Bool(false)) => Flow::Val(Value::Nothing),
-        Flow::Val(v) => Flow::Threw(Exception::TypeError(v)),
+        Flow::Val(v) => Flow::Stop(Stop::Threw(Exception::TypeError(v))),
         other => other,
     }
 }
 
 /// A value assigned to a pattern's target (`rv.assign_target_r`).
-fn assign_target_r(t: LTarget, v: Value, s: &mut RState) -> Flow
+fn assign_target_r(t: LTarget, v: Value, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.assign_target_r t v s.old).0 }
     ensures state { s.new ≡ (rv.assign_target_r t v s.old).1 }
 {
@@ -854,7 +858,7 @@ fn iterate_args(x: &Value, i: u64, st: Option<Value>) -> Vec<Value>
 }
 
 /// The patterns, the latest first, take `x`'s elements from position `i` on (`rv.unpack_args_r`).
-fn unpack_args_r(n: u64, rev: Vec<Res>, x: &Value, i: u64, st: Option<Value>, s: &mut RState) -> Flow
+fn unpack_args_r(n: u64, rev: Vec<Res>, x: &Value, i: u64, st: Option<Value>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.unpack_args_r (rv.unpack_r n) (reverse rev) x.now i st s.old).0 }
     ensures state { s.new ≡ (rv.unpack_args_r (rv.unpack_r n) (reverse rev) x.now i st s.old).1 }
 {
@@ -892,12 +896,12 @@ fn unpack_args_r(n: u64, rev: Vec<Res>, x: &Value, i: u64, st: Option<Value>, s:
 }
 
 /// A pattern takes a value (`rv.unpack_r`), with fuel for its depth.
-fn unpack_r(n: u64, p: Res, v: Value, s: &mut RState) -> Flow
+fn unpack_r(n: u64, p: Res, v: Value, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.unpack_r n p v s.old).0 }
     ensures state { s.new ≡ (rv.unpack_r n p v s.old).1 }
 {
     if n == 0 {
-        return Flow::Starved;
+        return Flow::Stop(Stop::Starved);
     }
     match target_of(&p) {
         Some(t) => assign_target_r(t, v, s),
@@ -909,7 +913,7 @@ fn unpack_r(n: u64, p: Res, v: Value, s: &mut RState) -> Flow
 }
 
 /// Each pattern, the latest first, takes its value from `ws` at `j` on (`rv.assign_each_r`).
-fn assign_each_r(n: u64, rev: Vec<Res>, ws: &[Value], j: usize, s: &mut RState) -> Flow
+fn assign_each_r(n: u64, rev: Vec<Res>, ws: &[Value], j: usize, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.assign_each_r (rv.unpack_r n) (reverse rev) (drop j ws.now) s.old).0 }
     ensures state { s.new ≡ (rv.assign_each_r (rv.unpack_r n) (reverse rev) (drop j ws.now) s.old).1 }
 {
@@ -926,7 +930,7 @@ fn assign_each_r(n: u64, rev: Vec<Res>, ws: &[Value], j: usize, s: &mut RState) 
 }
 
 /// The value evaluated once, and the patterns, the latest first, taking its elements (`rv.whole_r`).
-fn whole_r(f: u64, c: &RCtx, prev: Vec<Res>, v: Res, s: &mut RState) -> Flow
+fn whole_r(f: u64, c: &RCtx, prev: Vec<Res>, v: Res, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.whole_r (rv.reval f) (rv.unpack_r f) c.now (reverse prev) v s.old).0 }
     ensures state { s.new ≡ (rv.whole_r (rv.reval f) (rv.unpack_r f) c.now (reverse prev) v s.old).1 }
 {
@@ -940,7 +944,7 @@ fn whole_r(f: u64, c: &RCtx, prev: Vec<Res>, v: Res, s: &mut RState) -> Flow
 }
 
 /// `p = v` (`rv.destructure_r`).
-fn destructure_r(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState) -> Flow
+fn destructure_r(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.destructure_r (rv.reval f) (rv.unpack_r f) c.now p v s.old).0 }
     ensures state { s.new ≡ (rv.destructure_r (rv.reval f) (rv.unpack_r f) c.now p v s.old).1 }
 {
@@ -949,11 +953,11 @@ fn destructure_r(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState) -> Flow
     if let Res::Head(h) = &bottom {
         if same_head(*h, Head::Tuple) & (vrev.len() == prev.len()) & !has_assign(&vrev) {
             return match values_r(f, c, vrev, s) {
-                Vals::Got(ws) => match assign_each_r(f, prev, &ws, 0, s) {
+                Flow::Val(ws) => match assign_each_r(f, prev, &ws, 0, s) {
                     Flow::Val(_) => invoke_r(b"tuple", ws, s),
                     other => other,
                 },
-                Vals::Stopped(x) => x,
+                Flow::Stop(sx) => Flow::Stop(sx),
             };
         }
     }
@@ -961,7 +965,7 @@ fn destructure_r(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState) -> Flow
 }
 
 /// `iterate` of the iterable and the state, then the iterations left (`rv.iter_r`'s next step).
-fn next_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, sv: Value, s: &mut RState) -> Flow
+fn next_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, sv: Value, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.then_r (rv.invoke_r (bytes "iterate") (iv.now ∷ sv ∷ []) s.old) (λ n2 s6. rv.iter_r fuel (rv.reval f) c.now later iv.now body.now n2 s6)).0 }
     ensures state { s.new ≡ (rv.then_r (rv.invoke_r (bytes "iterate") (iv.now ∷ sv ∷ []) s.old) (λ n2 s6. rv.iter_r fuel (rv.reval f) c.now later iv.now body.now n2 s6)).1 }
 {
@@ -975,12 +979,12 @@ fn next_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, sv: 
 }
 
 /// A `for`'s iterations (`rv.iter_r`), with fuel for them.
-fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: Value, s: &mut RState) -> Flow
+fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: Value, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.iter_r fuel (rv.reval f) c.now later iv.now body.now n s.old).0 }
     ensures state { s.new ≡ (rv.iter_r fuel (rv.reval f) c.now later iv.now body.now n s.old).1 }
 {
     if fuel == 0 {
-        return Flow::Starved;
+        return Flow::Stop(Stop::Starved);
     }
     let mut a: Vec<Value> = Vec::new();
     a.push(n.clone());
@@ -1006,10 +1010,10 @@ fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: V
                                     };
                                     match reval(f, &inner, dup_res(body), s) {
                                         Flow::Val(_) => next_r(fuel - 1, f, c, later, iv, body, sv, s),
-                                        Flow::Continued => next_r(fuel - 1, f, c, later, iv, body, sv, s),
-                                        Flow::Broke => {
+                                        Flow::Stop(Stop::Continued) => next_r(fuel - 1, f, c, later, iv, body, sv, s),
+                                        Flow::Stop(Stop::Broke) => {
                                             if later {
-                                                Flow::Broke
+                                                Flow::Stop(Stop::Broke)
                                             } else {
                                                 Flow::Val(Value::Nothing)
                                             }
@@ -1024,7 +1028,7 @@ fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: V
                     }
                 }
                 Flow::Val(Value::Bool(false)) => Flow::Val(Value::Nothing),
-                Flow::Val(v) => Flow::Threw(Exception::TypeError(v)),
+                Flow::Val(v) => Flow::Stop(Stop::Threw(Exception::TypeError(v))),
                 other => other,
             }
         }
@@ -1033,7 +1037,7 @@ fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: V
 }
 
 /// `for` (`rv.for_r`): the iterable, `iterate` of it, then the iterations.
-fn for_r(f: u64, c: &RCtx, later: bool, it: &Res, body: &Res, s: &mut RState) -> Flow
+fn for_r(f: u64, c: &RCtx, later: bool, it: &Res, body: &Res, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.for_r f (rv.reval f) c.now later it.now body.now s.old).0 }
     ensures state { s.new ≡ (rv.for_r f (rv.reval f) c.now later it.now body.now s.old).1 }
 {
@@ -1051,7 +1055,7 @@ fn for_r(f: u64, c: &RCtx, later: bool, it: &Res, body: &Res, s: &mut RState) ->
 }
 
 /// An inner node, by its head (`rv.node_r`).
-fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow
+fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.node_r f (rv.reval f) c.now h (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.node_r f (rv.reval f) c.now h (reverse rev) s.old).1 }
 {
@@ -1069,16 +1073,16 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow
         if_r(f, c, rev, s)
     } else if same_head(h, Head::Token(TokenKind::KwWhile)) {
         if rev.len() != 2 {
-            return Flow::Threw(Exception::Unsupported);
+            return Flow::Stop(Stop::Threw(Exception::Unsupported));
         }
         let mut rest = rev;
-        let Some(k) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
-        let Some(body) = rest.pop() else { return Flow::Threw(Exception::Unsupported) };
+        let Some(k) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+        let Some(body) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
         while_r(f, f, c, &k, &body, s)
     } else if same_head(h, Head::Token(TokenKind::KwBreak)) {
-        jump_r(Flow::Broke, c, s)
+        jump_r(Flow::Stop(Stop::Broke), c, s)
     } else if same_head(h, Head::Token(TokenKind::KwContinue)) {
-        jump_r(Flow::Continued, c, s)
+        jump_r(Flow::Stop(Stop::Continued), c, s)
     } else if same_head(h, Head::Token(TokenKind::KwReturn)) {
         return_r(f, c, rev, s)
     } else if same_head(h, Head::Tuple) {
@@ -1090,30 +1094,30 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow
     } else if same_head(h, Head::Token(TokenKind::Dot)) {
         dot_r(f, c, rev, s)
     } else {
-        Flow::Threw(Exception::Unsupported)
+        Flow::Stop(Stop::Threw(Exception::Unsupported))
     }
 }
 
 /// Resolved code run as a tree, with fuel (`rv.reval`).
-pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow
+pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.reval f c.now r s.old).0 }
     ensures state { s.new ≡ (rv.reval f c.now r s.old).1 }
 {
     if f == 0 {
-        return Flow::Starved;
+        return Flow::Stop(Stop::Starved);
     }
     let g = f - 1;
     match r {
         Res::Lit(l) => match eval::eval::lit_value(&l) {
             Outcome::Ok(v) => Flow::Val(v),
-            Outcome::Thrown(_) => Flow::Threw(Exception::Unsupported),
+            Outcome::Thrown(_) => Flow::Stop(Stop::Threw(Exception::Unsupported)),
         },
         Res::Quoted(x) => Flow::Val(Value::Symbol(Box::new(x))),
         Res::Slot(k) => {
             let held = if k < s.locals.len() { s.locals[k].clone() } else { None };
             match held {
                 Some(v) => Flow::Val(v),
-                None => Flow::Threw(Exception::UndefVarError(if k < c.names.len() { copy(&c.names[k]) } else { Vec::new() }, VarScope::Local)),
+                None => Flow::Stop(Stop::Threw(Exception::UndefVarError(if k < c.names.len() { copy(&c.names[k]) } else { Vec::new() }, VarScope::Local))),
             }
         }
         Res::Global(x) => global_r(&x, c, s),
@@ -1162,7 +1166,7 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow
             let (bottom, rev) = rspine_go(Res::App(p), Vec::new());
             match bottom {
                 Res::Head(h) => node_r(g, c, h, rev, s),
-                _ => Flow::Threw(Exception::Unsupported),
+                _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
             }
         }
         Res::Loop(l, p) => for_r(g, c, l, &p.0, &p.1, s),
@@ -1179,6 +1183,6 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow
             let (pp, vv) = *p;
             destructure_r(g, c, pp, vv, s)
         }
-        _ => Flow::Threw(Exception::Unsupported),
+        _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
 }

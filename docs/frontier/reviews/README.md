@@ -67,7 +67,7 @@ its top.
   commit `scratch/frontier` was cut from; `main` may have moved since. Check against `7f00e9a` (for
   example `git show 7f00e9a:crates/verne/eval/specs/Eval.antt | sed -n 340,355p`), and note anything that
   changed on `main` since.
-- The reference Julia is `~/.juliaup/bin/julia +1.14.0-rc1`. Plain `julia` is 1.12.6: never use it as
+- The reference Julia is `julia +1.14.0-rc1` (through juliaup). Plain `julia` is 1.12.6: never use it as
   the reference. Julia's source is in a Julia checkout; read it at the tag
   (`git -C JULIA show v1.14.0-rc1:base/special/pow.jl`), since the checkout's branch
   carries other work. Don't change that checkout.
