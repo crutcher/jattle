@@ -1,0 +1,195 @@
+-- Every type name a value of `a` reaches has its instance (#1230 stage 2, layer 3b).
+--
+-- `walk` follows a value of `a` down the body (`memG`): at each type name its part lies in an
+-- instance with the same parameters (`in_app`), and `inst-ok` finds that instance under the guess,
+-- given the pins of the binders among the parameters (`GuessPin`, carried from the body's top by
+-- `inv_at`). A `Vararg`'s tail is reached only when the value's tuple is long enough (#1322), so the
+-- bodies here have plain tails (`fragv`), and a plain body has no type names (`plain-apps`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr, ◌&&◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, true, false, not, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.types.types use Node, Decl, Param, gstore-GNode, gstore-GArg, Closed, BVar, App, GTuple, GVararg, NO_WRAPPER
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, tuple, valid
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.GSets use memG, memG_node, eachG, each_thenG, allG, in_app
+from Rattle.types.specs.GMatch use frag, frag_node, flat_args, inv_at, inv_node, inv_args, cov_list, cov_then
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.GIntern use Ext
+from Rattle.types.specs.Lemmas.GrowMem use GBelow, ParamsBelow
+from Rattle.types.specs.Lemmas.GAgree use PinsDecide
+from Rattle.types.specs.Lemmas.GPass use plain, plain_node
+from Rattle.types.specs.Lemmas.GPassApp use InstOk, AllT, apps_node, AppsAt
+from Rattle.types.specs.Lemmas.GInstOk use ParamCanon, ClosedDecide, GuessPin, inst-ok
+
+-- ---- Bodies whose `Vararg` tails are plain
+
+abbrev pub fragv_node : (ℕ → Bool) → (ℕ → Bool) → Bool → ℕ → List gstore-GNode → gstore-GNode → Bool
+fragv_node F P pos n g (Closed c) = true
+fragv_node F P pos n g (BVar k) = ltb k n
+fragv_node F P pos n g (GTuple xs) = all_by F xs
+fragv_node F P pos n g (GVararg xs t) = all_by F xs && P t
+fragv_node F P pos n g (App w xs) = pos && not (eqb w NO_WRAPPER) && flat_args n g xs
+fragv_node F P pos n g x = false
+
+abbrev pub fragv : ℕ → List gstore-GNode → ℕ → ℕ → Bool
+fragv zero g n h = false
+fragv (suc f) g n h = elim (get_elem? g h) [ | some x ↦ fragv_node (λ k. fragv f g n k) (λ k. plain f g n k) (ltb 0 f) n g x | none ↦ false ]
+
+pub allby-map : (P Q : ℕ → Bool) → ((k : ℕ) → P k ≡ true → Q k ≡ true) → (xs : List ℕ) → all_by P xs ≡ true → all_by Q xs ≡ true
+allby-map P Q m [] p = refl
+allby-map P Q m (x ∷ xs) p = grind (m x (and-l (P x) (all_by P xs) p), allby-map P Q m xs (and-r (P x) (all_by P xs) p))
+
+pub plain-frag-node : (f : ℕ) (g : List gstore-GNode) (n : ℕ) → ((k : ℕ) → plain f g n k ≡ true → frag f g n k ≡ true)
+    → (x : gstore-GNode) → plain_node (λ k. plain f g n k) n x ≡ true → frag_node (λ k. frag f g n k) (ltb 0 f) n g x ≡ true
+plain-frag-node f g n ih (Closed c) p = refl
+plain-frag-node f g n ih (BVar k) p = p
+plain-frag-node f g n ih (GTuple xs) p = allby-map (λ k. plain f g n k) (λ k. frag f g n k) ih xs p
+plain-frag-node f g n ih (GVararg xs t) p =
+  grind (allby-map (λ k. plain f g n k) (λ k. frag f g n k) ih xs (and-l (all_by (λ k. plain f g n k) xs) (plain f g n t) p),
+    ih t (and-r (all_by (λ k. plain f g n k) xs) (plain f g n t) p))
+plain-frag-node f g n ih x p = absurd (grind (p))
+
+pub plain-frag : (f : ℕ) (g : List gstore-GNode) (n h : ℕ) → plain f g n h ≡ true → frag f g n h ≡ true
+plain-frag zero g n h p = absurd (grind (p))
+plain-frag (suc f) g n h p = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let pn : plain_node (λ k. plain f g n k) n y.0 ≡ true = sym (ap (λ o. elim o [ | some x ↦ plain_node (λ k. plain f g n k) n x | none ↦ false ]) y.1) ∙ p in
+    ap (λ o. elim o [ | some x ↦ frag_node (λ k. frag f g n k) (ltb 0 f) n g x | none ↦ false ]) y.1
+      ∙ plain-frag-node f g n (λ k q. plain-frag f g n k q) y.0 pn
+  | inr n0 ↦ absurd (grind (p, n0))
+]
+
+pub fragv-frag-node : (f : ℕ) (g : List gstore-GNode) (n : ℕ) → ((k : ℕ) → fragv f g n k ≡ true → frag f g n k ≡ true)
+    → (x : gstore-GNode) → fragv_node (λ k. fragv f g n k) (λ k. plain f g n k) (ltb 0 f) n g x ≡ true
+    → frag_node (λ k. frag f g n k) (ltb 0 f) n g x ≡ true
+fragv-frag-node f g n ih (Closed c) p = refl
+fragv-frag-node f g n ih (BVar k) p = p
+fragv-frag-node f g n ih (GTuple xs) p = allby-map (λ k. fragv f g n k) (λ k. frag f g n k) ih xs p
+fragv-frag-node f g n ih (GVararg xs t) p =
+  grind (allby-map (λ k. fragv f g n k) (λ k. frag f g n k) ih xs (and-l (all_by (λ k. fragv f g n k) xs) (plain f g n t) p),
+    plain-frag f g n t (and-r (all_by (λ k. fragv f g n k) xs) (plain f g n t) p))
+fragv-frag-node f g n ih (App w xs) p = p
+fragv-frag-node f g n ih x p = absurd (grind (p))
+
+pub fragv-frag : (f : ℕ) (g : List gstore-GNode) (n h : ℕ) → fragv f g n h ≡ true → frag f g n h ≡ true
+fragv-frag zero g n h p = absurd (grind (p))
+fragv-frag (suc f) g n h p = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let pn = sym (ap (λ o. elim o [ | some x ↦ fragv_node (λ k. fragv f g n k) (λ k. plain f g n k) (ltb 0 f) n g x | none ↦ false ]) y.1) ∙ p in
+    ap (λ o. elim o [ | some x ↦ frag_node (λ k. frag f g n k) (ltb 0 f) n g x | none ↦ false ]) y.1
+      ∙ fragv-frag-node f g n (λ k q. fragv-frag f g n k q) y.0 pn
+  | inr n0 ↦ absurd (grind (p, n0))
+]
+
+-- ---- A plain body has no type names
+
+pub plain-apps-list : (f : ℕ) (A : ℕ → List gstore-GArg → Type 0) (g : List gstore-GNode) (n : ℕ)
+    → ((k : ℕ) → plain f g n k ≡ true → AppsAt f A g k) → (xs : List ℕ) → all_by (λ k. plain f g n k) xs ≡ true
+    → AllT (λ k. AppsAt f A g k) xs
+plain-apps-list f A g n ih [] p = tt
+plain-apps-list f A g n ih (x ∷ xs) p =
+  (ih x (and-l (plain f g n x) (all_by (λ k. plain f g n k) xs) p),
+   plain-apps-list f A g n ih xs (and-r (plain f g n x) (all_by (λ k. plain f g n k) xs) p))
+
+pub plain-apps-node : (f : ℕ) (A : ℕ → List gstore-GArg → Type 0) (g : List gstore-GNode) (n : ℕ)
+    → ((k : ℕ) → plain f g n k ≡ true → AppsAt f A g k) → (x : gstore-GNode) → plain_node (λ k. plain f g n k) n x ≡ true
+    → apps_node (λ k. AppsAt f A g k) A x
+plain-apps-node f A g n ih (Closed c) p = tt
+plain-apps-node f A g n ih (BVar k) p = tt
+plain-apps-node f A g n ih (GTuple xs) p = plain-apps-list f A g n ih xs p
+plain-apps-node f A g n ih (GVararg xs t) p =
+  (plain-apps-list f A g n ih xs (and-l (all_by (λ k. plain f g n k) xs) (plain f g n t) p),
+   ih t (and-r (all_by (λ k. plain f g n k) xs) (plain f g n t) p))
+plain-apps-node f A g n ih x p = absurd (grind (p))
+
+pub plain-apps : (f : ℕ) (A : ℕ → List gstore-GArg → Type 0) (g : List gstore-GNode) (n h : ℕ) → plain f g n h ≡ true → AppsAt f A g h
+plain-apps zero A g n h p = tt
+plain-apps (suc f) A g n h p = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let pn : plain_node (λ k. plain f g n k) n y.0 ≡ true = sym (ap (λ o. elim o [ | some x ↦ plain_node (λ k. plain f g n k) n x | none ↦ false ]) y.1) ∙ p in
+    subst (λ o. elim o as (λ z. Type 0) [ | some x ↦ apps_node (λ k. AppsAt f A g k) A x | none ↦ ⊤ ]) (sym y.1)
+      (plain-apps-node f A g n (λ k q. plain-apps f A g n k q) y.0 pn)
+  | inr n0 ↦ absurd (grind (p, n0))
+]
+
+-- ---- The walk
+
+-- The store premises `inst-ok` takes.
+abbrev pub InstCtx : List Node → List Node → List Decl → List gstore-GNode → Type 0
+InstCtx st S0 ds g = DeclsOk ds × PinsDecide st ds × ClosedDecide st ds × ParamCanon st ds × ParamsBelow ds (length st)
+  × GBelow g (length st) × Ext st S0 × (length ds ≤ 2 ^ 32)
+
+-- The walk one step down: from a part `u` at handle `y`, given the pins of the binders under `y`.
+abbrev pub WalkAt : ℕ → List Node → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → List ℕ → ℕ → ℕ → Type 0
+WalkAt F st S0 ds g ρ σv σg n L0 = (y : ℕ) (u : Value) → memG F st ds g ρ σv u y → fragv F g n y ≡ true
+  → ((k : ℕ) → inv_at F g y k u → GuessPin st S0 ds σv σg k) → AppsAt F (InstOk ds g σg S0 L0) g y
+
+pub walk-list : (F : ℕ) (st S0 : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σv σg : List ℕ) (n L0 : ℕ)
+    → WalkAt F st S0 ds g ρ σv σg n L0
+    → (ws : Values) (xs : List ℕ) → eachG (λ s u j. memG F st ds g ρ s u j) σv ws xs → all_by (λ k. fragv F g n k) xs ≡ true
+    → ((k : ℕ) → cov_list (λ y u. inv_at F g y k u) ws xs → GuessPin st S0 ds σv σg k)
+    → AllT (λ k. AppsAt F (InstOk ds g σg S0 L0) g k) xs
+walk-list F st S0 ds g ρ σv σg n L0 ih vnil [] m fx lf = tt
+walk-list F st S0 ds g ρ σv σg n L0 ih (vcons w ws) (x ∷ xs) m fx lf =
+  ( ih x w m.0 (and-l (fragv F g n x) (all_by (λ k. fragv F g n k) xs) fx) (λ k i. lf k (inl i))
+  , walk-list F st S0 ds g ρ σv σg n L0 ih ws xs m.1 (and-r (fragv F g n x) (all_by (λ k. fragv F g n k) xs) fx) (λ k c. lf k (inr c)) )
+walk-list F st S0 ds g ρ σv σg n L0 ih vnil (x ∷ xs) m fx lf = absurd m
+walk-list F st S0 ds g ρ σv σg n L0 ih (vcons w ws) [] m fx lf = absurd m
+
+pub walk-front : (F : ℕ) (st S0 : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σv σg : List ℕ) (n L0 : ℕ)
+    → WalkAt F st S0 ds g ρ σv σg n L0
+    → (ws : Values) (xs : List ℕ) (t : ℕ) → each_thenG (λ s u j. memG F st ds g ρ s u j) σv ws xs t
+    → all_by (λ k. fragv F g n k) xs ≡ true → plain F g n t ≡ true
+    → ((k : ℕ) → cov_then (λ y u. inv_at F g y k u) ws xs t → GuessPin st S0 ds σv σg k)
+    → AllT (λ k. AppsAt F (InstOk ds g σg S0 L0) g k) xs × AppsAt F (InstOk ds g σg S0 L0) g t
+walk-front F st S0 ds g ρ σv σg n L0 ih ws [] t m fx pt lf = (tt, plain-apps F (InstOk ds g σg S0 L0) g n t pt)
+walk-front F st S0 ds g ρ σv σg n L0 ih (vcons w ws) (x ∷ xs) t m fx pt lf =
+  let r = walk-front F st S0 ds g ρ σv σg n L0 ih ws xs t m.1 (and-r (fragv F g n x) (all_by (λ k. fragv F g n k) xs) fx) pt
+    (λ k c. lf k (inr c)) in
+  ((ih x w m.0 (and-l (fragv F g n x) (all_by (λ k. fragv F g n k) xs) fx) (λ k i. lf k (inl i)), r.0), r.1)
+walk-front F st S0 ds g ρ σv σg n L0 ih vnil (x ∷ xs) t m fx pt lf = absurd m
+
+pub walk-node : (F : ℕ) (st S0 : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σv σg : List ℕ) (n L0 : ℕ)
+    → InstCtx st S0 ds g → WalkAt F st S0 ds g ρ σv σg n L0
+    → (u : Value) (x : gstore-GNode) → memG_node (λ s u2 j. memG F st ds g ρ s u2 j) st ds g ρ σv u x
+    → fragv_node (λ k. fragv F g n k) (λ k. plain F g n k) (ltb 0 F) n g x ≡ true
+    → ((k : ℕ) → inv_node (λ y u2. inv_at F g y k u2) g k u x → GuessPin st S0 ds σv σg k)
+    → apps_node (λ k. AppsAt F (InstOk ds g σg S0 L0) g k) (InstOk ds g σg S0 L0) x
+walk-node F st S0 ds g ρ σv σg n L0 ic ih u (Closed c) m fx lf = tt
+walk-node F st S0 ds g ρ σv σg n L0 ic ih u (BVar k) m fx lf = tt
+walk-node F st S0 ds g ρ σv σg n L0 ic ih (tuple ws) (GTuple xs) m fx lf = walk-list F st S0 ds g ρ σv σg n L0 ih ws xs m fx lf
+walk-node F st S0 ds g ρ σv σg n L0 ic ih u (GTuple xs) m fx lf = absurd m
+walk-node F st S0 ds g ρ σv σg n L0 ic ih (tuple ws) (GVararg xs t) m fx lf =
+  walk-front F st S0 ds g ρ σv σg n L0 ih ws xs t m (and-l (all_by (λ k. fragv F g n k) xs) (plain F g n t) fx)
+    (and-r (all_by (λ k. fragv F g n k) xs) (plain F g n t) fx) lf
+walk-node F st S0 ds g ρ σv σg n L0 ic ih u (GVararg xs t) m fx lf = absurd m
+walk-node zero st S0 ds g ρ σv σg n L0 ic ih u (App w xs) m fx lf = absurd (grind (fx))
+walk-node (suc F) st S0 ds g ρ σv σg n L0 ic ih u (App w xs) m fx lf =
+  let fl : flat_args n g xs ≡ true = grind (fx) in
+  let nw : not (eqb w NO_WRAPPER) ≡ true = grind (fx) in
+  inst-ok F st S0 ds g ρ σv σg n L0 ic.0 ic.1 ic.2 ic.3 ic.4 ic.5 ic.6 ic.7 w xs nw fl m.0 m.1 m.2 m.3 m.4 lf
+walk-node F st S0 ds g ρ σv σg n L0 ic ih u x m fx lf = absurd (grind (fx))
+
+-- Every type name a value reaches, from a handle whose binders' pins the guess gives, has its instance.
+pub walk : (F : ℕ) (st S0 : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σv σg : List ℕ) (n L0 : ℕ)
+    → InstCtx st S0 ds g → WalkAt F st S0 ds g ρ σv σg n L0
+walk zero st S0 ds g ρ σv σg n L0 ic h u m fx lf = tt
+walk (suc F) st S0 ds g ρ σv σg n L0 ic h u m fx lf = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let M : List ℕ → Value → ℕ → Type 0 = λ s u2 j. memG F st ds g ρ s u2 j in
+    let m2 : memG_node M st ds g ρ σv u y.0 = subst (λ o. elim o as (λ z. Type 0) [ | some x ↦ memG_node M st ds g ρ σv u x | none ↦ ⊥ ]) y.1 m in
+    let fx2 = sym (ap (λ o. elim o [ | some x ↦ fragv_node (λ k. fragv F g n k) (λ k. plain F g n k) (ltb 0 F) n g x | none ↦ false ]) y.1) ∙ fx in
+    let lf2 : (k : ℕ) → inv_node (λ y2 u2. inv_at F g y2 k u2) g k u y.0 → GuessPin st S0 ds σv σg k = λ k i.
+      lf k (subst (λ o. elim o as (λ z. Type 0) [ | some x ↦ inv_node (λ y2 u2. inv_at F g y2 k u2) g k u x | none ↦ ⊥ ]) (sym y.1) i) in
+    subst (λ o. elim o as (λ z. Type 0) [ | some x ↦ apps_node (λ k. AppsAt F (InstOk ds g σg S0 L0) g k) (InstOk ds g σg S0 L0) x | none ↦ ⊤ ])
+      (sym y.1)
+      (walk-node F st S0 ds g ρ σv σg n L0 ic (λ y2 u2 m3 f3 l3. walk F st S0 ds g ρ σv σg n L0 ic y2 u2 m3 f3 l3) u y.0 m2 fx2 lf2)
+  | inr n0 ↦ absurd (grind (fx, n0))
+]
