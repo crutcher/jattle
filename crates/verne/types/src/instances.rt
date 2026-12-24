@@ -2,7 +2,7 @@
 //! `W{P…}`, found by its wrapper and its parameters, the first spelling winning, as in Julia.
 
 use crate::subtype::is_subtype;
-use crate::{Decl, Node, Param, NO_WRAPPER};
+use crate::{intern, Decl, Node, Param, NO_WRAPPER};
 
 ghost { use Rattle.types.specs.Instances as si };
 ghost { use Rattle.types.specs.Atoms as sa };
@@ -104,4 +104,91 @@ pub fn instance_of(store: &[Node], ds: &[Decl], w: u32, ps: &[Param]) -> Option<
         i += 1;
     }
     None
+}
+
+// ---- Bounds (layer 4a)
+
+/// Whether handle `h` is `Union{}` (`si.bottom_at`).
+fn bottom_at(store: &[Node], h: u32) -> bool
+    ensures { result ≡ si.bottom_at store.now h }
+{
+    let i = h as usize;
+    if i < store.len() {
+        match &store[i] {
+            Node::Bottom => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether handle `h` is `Any` (`si.any_at`).
+fn any_at(store: &[Node], h: u32) -> bool
+    ensures { result ≡ si.any_at store.now h }
+{
+    let i = h as usize;
+    if i < store.len() {
+        match &store[i] {
+            Node::Any => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// A parameter's type as a handle (`si.param_handle`): a declared type's node interned, a type's handle
+/// as it is; none for a value.
+pub fn param_handle(store: &mut Vec<Node>, p: &Param) -> Option<usize>
+    ensures { (store.new, result) ≡ si.param_handle store.old p.now }
+{
+    match p {
+        Param::Declared(d) => Some(intern(store, Node::Nominal(*d))),
+        Param::Ty(h) => Some(*h as usize),
+        Param::IntValue(_) => None,
+        Param::BoolValue(_) => None,
+        Param::SymValue(_) => None,
+    }
+}
+
+/// Whether a parameter is within bounds `lb` and `ub` (`si.fits`): a type when `lb <: p <: ub`, a value
+/// only when the bounds are `Union{}` and `Any`.
+pub fn fits(store: &mut Vec<Node>, ds: &[Decl], lb: u32, ub: u32, p: &Param) -> bool
+    ensures { (store.new, result) ≡ si.fits store.old ds.now lb ub p.now }
+{
+    match param_handle(store, p) {
+        Some(h) => {
+            if h >= 4294967296 {
+                return false;
+            }
+            if is_subtype(store, ds, lb, h as u32) {
+                is_subtype(store, ds, h as u32, ub)
+            } else {
+                false
+            }
+        }
+        None => {
+            if bottom_at(store, lb) { any_at(store, ub) } else { false }
+        }
+    }
+}
+
+/// The first parameter outside its bounds (`si.first_misfit`, from 0); none when all fit. A count that
+/// differs from the bounds' gives the first index past the shorter list.
+pub fn first_misfit(store: &mut Vec<Node>, ds: &[Decl], bounds: &[(u32, u32)], ps: &[Param]) -> Option<usize>
+    ensures { (store.new, result) ≡ si.first_misfit store.old ds.now bounds.now ps.now 0 }
+{
+    let mut i: usize = 0;
+    while i < bounds.len() {
+        if i >= ps.len() {
+            return Some(i);
+        }
+        let (lb, ub) = bounds[i];
+        if !fits(store, ds, lb, ub, &ps[i]) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    if i < ps.len() { Some(i) } else { None }
 }

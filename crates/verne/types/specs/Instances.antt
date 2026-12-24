@@ -10,9 +10,10 @@ from native.List use get_elem?, length
 from std.Bool use Bool, cond, true, false, not, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
-from Rattle.types.types use Node, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue, NO_WRAPPER
-from Rattle.types.specs use same_list
-from Rattle.types.specs.Atoms use teq
+from Rattle.types.types use Node, Any, Bottom, Nominal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue, NO_WRAPPER
+from Rattle.types.specs use same_list, intern
+from Rattle.types.specs.Atoms use teq, is_sub
+from native.Bool use ltb
 
 -- Whether two symbols are the same: their bytes are.
 abbrev pub same_syms : List ℕ → List ℕ → Bool
@@ -53,3 +54,50 @@ instance_from st ds w ps (d ∷ rest) i = cond (is_instance st ds w ps d) (some 
 -- when none does, or when `w` is `NO_WRAPPER`.
 abbrev pub instance_of : List Node → List Decl → ℕ → List Param → Option ℕ
 instance_of st ds w ps = cond (eqb w NO_WRAPPER) none (instance_from st ds w ps ds 0)
+
+-- ---- Bounds (layer 4a): whether each parameter is within its type parameter's bounds, as Julia's
+-- `TypeError: in P, in T, expected T<:Integer, got …` checks them
+
+-- Whether a node is `Union{}`, or `Any`.
+abbrev pub bottom_node : Node → Bool
+bottom_node Bottom = true
+bottom_node other = false
+
+abbrev pub any_node : Node → Bool
+any_node Any = true
+any_node other = false
+
+-- Whether handle `h` is `Union{}`, or `Any`, in the store.
+abbrev pub bottom_at : List Node → ℕ → Bool
+bottom_at st h = elim (get_elem? st h) [ | some n ↦ bottom_node n | none ↦ false ]
+
+abbrev pub any_at : List Node → ℕ → Bool
+any_at st h = elim (get_elem? st h) [ | some n ↦ any_node n | none ↦ false ]
+
+-- A parameter's type as a handle, with the store after: a declared type's `Nominal` node interned, a
+-- type's handle as it is; none for a value.
+abbrev pub param_handle : List Node → Param → List Node × Option ℕ
+param_handle st (Declared d) = ((intern st (Nominal d)).0, some (intern st (Nominal d)).1)
+param_handle st (Ty h) = (st, some h)
+param_handle st (IntValue v) = (st, none)
+param_handle st (BoolValue v) = (st, none)
+param_handle st (SymValue v) = (st, none)
+
+-- Whether a parameter is within bounds `lb` and `ub`, with the store after: a type when `lb <: p <: ub`
+-- (a handle past 32 bits never is), a value only when the bounds are `Union{}` and `Any` (Julia's `Q{1}`
+-- for an unbounded `T`, and a `TypeError` for a bounded one).
+abbrev pub fits_with : List Node → List Decl → ℕ → ℕ → Option ℕ → Bool
+fits_with st ds lb ub (some h) = ltb h 4294967296 && (is_sub st ds lb h && is_sub st ds h ub)
+fits_with st ds lb ub none = bottom_at st lb && any_at st ub
+
+abbrev pub fits : List Node → List Decl → ℕ → ℕ → Param → List Node × Bool
+fits st ds lb ub p = ((param_handle st p).0, fits_with (param_handle st p).0 ds lb ub (param_handle st p).1)
+
+-- The first parameter, from index `i`, outside its bounds, with the store after; none when all fit. A
+-- count that differs from the bounds' gives the first index past the shorter list.
+abbrev pub first_misfit : List Node → List Decl → List (ℕ × ℕ) → List Param → ℕ → List Node × Option ℕ
+first_misfit st ds [] [] i = (st, none)
+first_misfit st ds [] (p ∷ ps) i = (st, some i)
+first_misfit st ds (b ∷ bs) [] i = (st, some i)
+first_misfit st ds (b ∷ bs) (p ∷ ps) i =
+  cond (fits st ds (b.0) (b.1) p).1 (first_misfit (fits st ds (b.0) (b.1) p).0 ds bs ps (suc i)) ((fits st ds (b.0) (b.1) p).0, some i)
