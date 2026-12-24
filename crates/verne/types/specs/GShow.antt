@@ -1,0 +1,118 @@
+-- Printing open types (#1227, RFC 05 §3, after Base's show.jl in 1.14.0-rc1): a Writer under a Reader.
+-- Printing appends bytes, a pure function to `List ℕ`, as Stage A's `show` is; the binders in scope,
+-- Julia's `IOContext(io, :unionall_env => var)`, are a Reader's environment, and in a locally nameless
+-- store they are what names a `BVar`. A variable is a triple: its printed name, and its lower and upper
+-- bounds (open store handles). `env` holds the binders in scope, outermost first; `tv` is the `TypeVar`
+-- side table, by `Free` id. The class plan is on #1227.
+--
+-- Layer 1, the plain forms. Not yet: renaming a shadowed name (`T1`), the short form `{<:X}`, and a
+-- `UnionAll` printed as its wrapper or an alias (`Vector`, `Dict`, `Pair{A} where A`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.types.types use Node, Decl, gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym
+from Rattle.types.specs use typename_name
+from Rattle.types.specs.Show use show_type, join_from, is_any
+from Rattle.types.specs.Flags use is_bottom_node
+from Rattle.base.specs.Print use decimal, print_int
+
+-- Whether handle `h` is Stage A's `Any`, or `Union{}`.
+abbrev pub closed_is : (ℕ → Bool) → gstore-GNode → Bool
+closed_is p (Closed a) = p a
+closed_is p n = false
+
+abbrev pub is_bottom : List Node → ℕ → Bool
+is_bottom st a = elim (get_elem? st a) [ | some n ↦ is_bottom_node n | none ↦ false ]
+
+abbrev pub g_any : List Node → List gstore-GNode → ℕ → Bool
+g_any st g h = elim (get_elem? g h) [ | some n ↦ closed_is (is_any st) n | none ↦ false ]
+
+abbrev pub g_bottom : List Node → List gstore-GNode → ℕ → Bool
+g_bottom st g h = elim (get_elem? g h) [ | some n ↦ closed_is (is_bottom st) n | none ↦ false ]
+
+abbrev pub all_node : gstore-GNode → Bool
+all_node (All n l u b) = true
+all_node m = false
+
+abbrev pub is_all : List gstore-GNode → ℕ → Bool
+is_all g h = elim (get_elem? g h) [ | some n ↦ all_node n | none ↦ false ]
+
+-- A bound, given the printing `r` of a handle: in parentheses when it is a `UnionAll`.
+abbrev pub bound_shown : (ℕ → List ℕ) → List gstore-GNode → ℕ → List ℕ
+bound_shown r g h = cond (is_all g h) (bytes "(" ++ (r h ++ bytes ")")) (r h)
+
+-- A variable outside the binders in scope (`show(::TypeVar)`): `T`, `T<:U`, `T>:L` or `L<:T<:U`.
+abbrev pub var_shown : (ℕ → List ℕ) → List Node → List gstore-GNode → List ℕ → ℕ → ℕ → List ℕ
+var_shown r st g name lb ub =
+  cond (g_bottom st g lb) name
+    (cond (g_any st g ub) (name ++ (bytes ">:" ++ bound_shown r g lb)) (bound_shown r g lb ++ (bytes "<:" ++ name)))
+  ++ cond (g_any st g ub) [] (bytes "<:" ++ bound_shown r g ub)
+
+-- An argument of an applied type.
+abbrev pub garg_shown : (ℕ → List ℕ) → gstore-GArg → List ℕ
+garg_shown r (GTy k) = r k
+garg_shown r (GInt v) = print_int v
+garg_shown r (GBool b) = cond b (bytes "true") (bytes "false")
+garg_shown r (GSym x) = bytes ":" ++ x
+
+abbrev pub args_from : (ℕ → List ℕ) → List gstore-GArg → ℕ → List ℕ
+args_from r [] i = []
+args_from r (x ∷ xs) i = cond (eqb i 0) [] (bytes ", ") ++ (garg_shown r x ++ args_from r xs (suc i))
+
+-- A bound variable's name: binder `k` counted from the innermost.
+abbrev pub bvar_shown : List (List ℕ × ℕ × ℕ) → ℕ → List ℕ
+bvar_shown env k = cond (ltb k (length env))
+  (elim (get_elem? env (length env - 1 - k)) [ | some v ↦ v.0 | none ↦ [] ])
+  (bytes "#" ++ decimal k)
+
+-- The binders of a run of `UnionAll`s, outermost first, and the body under them; with fuel.
+abbrev pub peel_node : (ℕ → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) × ℕ) → ℕ → List (List ℕ × ℕ × ℕ) → gstore-GNode
+    → List (List ℕ × ℕ × ℕ) × ℕ
+peel_node p h acc (All n l u b) = p b (acc ++ ((n, l, u) ∷ []))
+peel_node p h acc m = (acc, h)
+
+abbrev pub peel : ℕ → List gstore-GNode → ℕ → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) × ℕ
+peel zero g h acc = (acc, h)
+peel (suc f) g h acc = elim (get_elem? g h) [ | some n ↦ peel_node (λ k a. peel f g k a) h acc n | none ↦ (acc, h) ]
+
+-- ` where T`, or ` where {S, T<:X}`: each binder with its bounds, under the binders before it.
+abbrev pub wheres_from : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → List ℕ
+wheres_from r st g env [] i n = []
+wheres_from r st g env (v ∷ vs) i n =
+  cond (eqb n 1) (bytes " where ") (cond (eqb i 0) (bytes " where {") (bytes ", "))
+  ++ (var_shown (r env) st g v.0 v.1 v.2 ++ wheres_from r st g (env ++ (v ∷ [])) vs (suc i) n)
+
+abbrev pub wheres_shown : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → List ℕ
+wheres_shown r st g env ws = wheres_from r st g env ws 0 (length ws) ++ cond (ltb 1 (length ws)) (bytes "}") []
+
+-- Node `n` at handle `h` printed under `env`, given the printing `r` of a handle under an environment.
+abbrev pub show_gnode : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List Decl → List gstore-GNode
+    → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → gstore-GNode → List ℕ
+show_gnode r st ds g tv env h (Closed a) = show_type st ds a
+show_gnode r st ds g tv env h (App w xs) =
+  typename_name w ++ cond (eqb (length xs) 0) [] (bytes "{" ++ (args_from (r env) xs 0 ++ bytes "}"))
+show_gnode r st ds g tv env h (BVar k) = bvar_shown env k
+show_gnode r st ds g tv env h (Free i) =
+  elim (get_elem? tv i) [ | some v ↦ var_shown (r env) st g v.0 v.1 v.2 | none ↦ bytes "#free" ]
+show_gnode r st ds g tv env h (All n l u b) =
+  let pb = peel (length g) g h [] in r (env ++ pb.0) pb.1 ++ wheres_shown r st g env pb.0
+show_gnode r st ds g tv env h (GUnion xs) = bytes "Union{" ++ (join_from (r env) xs 0 ++ bytes "}")
+show_gnode r st ds g tv env h (GTuple xs) = bytes "Tuple{" ++ (join_from (r env) xs 0 ++ bytes "}")
+show_gnode r st ds g tv env h (GVararg xs t) =
+  bytes "Tuple{" ++ (join_from (r env) xs 0 ++ (cond (eqb (length xs) 0) [] (bytes ", ") ++ (bytes "Vararg{" ++ (r env t ++ bytes "}}"))))
+show_gnode r st ds g tv env h (GTypeOf a) = bytes "Type{" ++ (r env a ++ bytes "}")
+
+-- Handle `h` printed under `env`, in at most `f` steps down the store.
+abbrev pub show_g : ℕ → List Node → List Decl → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → List ℕ
+show_g zero st ds g tv env h = []
+show_g (suc f) st ds g tv env h = elim (get_elem? g h) [ | some n ↦ show_gnode (λ e k. show_g f st ds g tv e k) st ds g tv env h n | none ↦ [] ]
+
+-- An open type as Julia prints it: under no binders, with the store's length as fuel.
+abbrev pub show_open : List Node → List Decl → List gstore-GNode → List (List ℕ × ℕ × ℕ) → ℕ → List ℕ
+show_open st ds g tv h = show_g (length g) st ds g tv [] h

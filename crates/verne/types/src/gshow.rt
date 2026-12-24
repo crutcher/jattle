@@ -1,0 +1,318 @@
+//! Printing open types (#1227, `specs/GShow.antt`): types with variables as Julia 1.14.0-rc1's `repr`
+//! prints them. A Writer under a Reader: the binders in scope (`env`, outermost first) name each bound
+//! variable, and the `TypeVar` side table (`tv`, by `Free` id) a free one; a variable is its printed name
+//! and its bounds. Layer 1, the plain forms; the class plan is on #1227.
+
+use crate::gstore::{GArg, GNode};
+use crate::show::show_type;
+use crate::{typename_name, Decl, Node};
+use base::print::{print_int, push_decimal};
+
+ghost { use Rattle.types.specs.GShow as sh };
+ghost { use Rattle.types.specs.Show as ss };
+ghost { from native.List use length, drop, take };
+
+/// Whether handle `h` is Stage A's `Any` (`sh.g_any`).
+fn closed_any(store: &[Node], g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sh.g_any store.now g.now h }
+{
+    let i = h as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::Closed(a) => {
+                let j = *a as usize;
+                if j < store.len() {
+                    match &store[j] {
+                        Node::Any => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether handle `h` is Stage A's `Union{}` (`sh.g_bottom`).
+fn closed_bottom(store: &[Node], g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sh.g_bottom store.now g.now h }
+{
+    let i = h as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::Closed(a) => {
+                let j = *a as usize;
+                if j < store.len() {
+                    match &store[j] {
+                        Node::Bottom => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether handle `h` is a `UnionAll` (`sh.is_all`).
+fn is_all(g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sh.is_all g.now h }
+{
+    let i = h as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::All(_, _, _, _) => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// A copy of a variable.
+fn copy_var(v: &(Vec<u8>, u32, u32)) -> (Vec<u8>, u32, u32)
+    ensures { result ≡ v.now }
+{
+    (v.0.to_vec(), v.1, v.2)
+}
+
+/// Variables appended, copied.
+fn append_vars(out: &mut Vec<(Vec<u8>, u32, u32)>, xs: &[(Vec<u8>, u32, u32)])
+    ensures { out.new ≡ out.old ++ xs.now }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        out.push(copy_var(&xs[i]));
+        i += 1;
+    }
+}
+
+/// A bound variable's name (`sh.bvar_shown`).
+fn bvar_shown(env: &[(Vec<u8>, u32, u32)], k: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ sh.bvar_shown env.now k }
+{
+    let n = env.len();
+    let j = k as usize;
+    if j < n {
+        out.extend_from_slice(&env[n - 1 - j].0);
+    } else {
+        out.extend_from_slice(b"#");
+        push_decimal(out, k as u64);
+    }
+}
+
+/// The binders of a run of `UnionAll`s from `h`, outermost first, and the body (`sh.peel`).
+fn peel(g: &[GNode], h: u32) -> (Vec<(Vec<u8>, u32, u32)>, u32)
+    ensures { result ≡ sh.peel (length g.now) g.now h [] }
+{
+    let mut acc: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    let mut cur = h;
+    let mut fuel = g.len();
+    while fuel > 0 {
+        let i = cur as usize;
+        if i >= g.len() {
+            return (acc, cur);
+        }
+        match &g[i] {
+            GNode::All(n, l, u, b) => {
+                acc.push((n.to_vec(), *l, *u));
+                cur = *b;
+            }
+            _ => {
+                return (acc, cur);
+            }
+        }
+        fuel -= 1;
+    }
+    (acc, cur)
+}
+
+/// A bound, in parentheses when it is a `UnionAll` (`sh.bound_shown`).
+fn bound_shown(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ sh.bound_shown (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) g.now h }
+{
+    if is_all(g, h) {
+        out.extend_from_slice(b"(");
+        show_g(f, store, ds, g, tv, env, h, out);
+        out.extend_from_slice(b")");
+    } else {
+        show_g(f, store, ds, g, tv, env, h, out);
+    }
+}
+
+/// A variable outside the binders in scope (`sh.var_shown`): `T`, `T<:U`, `T>:L` or `L<:T<:U`.
+fn var_shown(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], name: &[u8], lb: u32, ub: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ sh.var_shown (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) store.now g.now name.now lb ub }
+{
+    let any_ub = closed_any(store, g, ub);
+    if closed_bottom(store, g, lb) {
+        out.extend_from_slice(name);
+    } else if any_ub {
+        out.extend_from_slice(name);
+        out.extend_from_slice(b">:");
+        bound_shown(f, store, ds, g, tv, env, lb, out);
+    } else {
+        bound_shown(f, store, ds, g, tv, env, lb, out);
+        out.extend_from_slice(b"<:");
+        out.extend_from_slice(name);
+    }
+    if !any_ub {
+        out.extend_from_slice(b"<:");
+        bound_shown(f, store, ds, g, tv, env, ub, out);
+    }
+}
+
+/// Arguments, each shown, with `, ` between (`sh.args_from … 0`).
+fn args_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[GArg], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ sh.args_from (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) xs.now 0 }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if i > 0 {
+            out.extend_from_slice(b", ");
+        }
+        match &xs[i] {
+            GArg::GTy(k) => show_g(f, store, ds, g, tv, env, *k, out),
+            GArg::GInt(v) => print_int(out, *v),
+            GArg::GBool(b) => {
+                if *b {
+                    out.extend_from_slice(b"true");
+                } else {
+                    out.extend_from_slice(b"false");
+                }
+            }
+            GArg::GSym(x) => {
+                out.extend_from_slice(b":");
+                out.extend_from_slice(x);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Handles, each shown, with `, ` between (`ss.join_from … 0`).
+fn handles_join(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[u32], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.join_from (λ k. sh.show_g f store.now ds.now g.now tv.now env.now k) xs.now 0 }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if i > 0 {
+            out.extend_from_slice(b", ");
+        }
+        show_g(f, store, ds, g, tv, env, xs[i], out);
+        i += 1;
+    }
+}
+
+/// ` where T`, or ` where {S, T<:X}` (`sh.wheres_shown`): each binder with its bounds, under the
+/// binders before it.
+fn wheres(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], ws: &[(Vec<u8>, u32, u32)], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ sh.wheres_shown (λ e k. sh.show_g f store.now ds.now g.now tv.now e k) store.now g.now env.now ws.now }
+{
+    let n = ws.len();
+    let mut cur: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    append_vars(&mut cur, env);
+    let mut i: usize = 0;
+    while i < n {
+        if n == 1 {
+            out.extend_from_slice(b" where ");
+        } else if i == 0 {
+            out.extend_from_slice(b" where {");
+        } else {
+            out.extend_from_slice(b", ");
+        }
+        var_shown(f, store, ds, g, tv, &cur, &ws[i].0, ws[i].1, ws[i].2, out);
+        cur.push(copy_var(&ws[i]));
+        i += 1;
+    }
+    if n > 1 {
+        out.extend_from_slice(b"}");
+    }
+}
+
+/// Handle `h` printed under `env`, in at most `f` steps down the store (`sh.show_g`).
+pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ sh.show_g f store.now ds.now g.now tv.now env.now h }
+{
+    if f == 0 {
+        return;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return;
+    }
+    let e = f - 1;
+    match &g[i] {
+        GNode::Closed(a) => show_type(store, ds, *a, out),
+        GNode::App(w, xs) => {
+            let name = typename_name(*w as usize);
+            out.extend_from_slice(&name);
+            if xs.len() > 0 {
+                out.extend_from_slice(b"{");
+                args_join(e, store, ds, g, tv, env, xs, out);
+                out.extend_from_slice(b"}");
+            }
+        }
+        GNode::BVar(k) => bvar_shown(env, *k, out),
+        GNode::Free(v) => {
+            let j = *v as usize;
+            if j < tv.len() {
+                var_shown(e, store, ds, g, tv, env, &tv[j].0, tv[j].1, tv[j].2, out);
+            } else {
+                out.extend_from_slice(b"#free");
+            }
+        }
+        GNode::All(_, _, _, _) => {
+            let pb = peel(g, h);
+            let mut inner: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+            append_vars(&mut inner, env);
+            append_vars(&mut inner, &pb.0);
+            show_g(e, store, ds, g, tv, &inner, pb.1, out);
+            wheres(e, store, ds, g, tv, env, &pb.0, out);
+        }
+        GNode::GUnion(xs) => {
+            out.extend_from_slice(b"Union{");
+            handles_join(e, store, ds, g, tv, env, xs, out);
+            out.extend_from_slice(b"}");
+        }
+        GNode::GTuple(xs) => {
+            out.extend_from_slice(b"Tuple{");
+            handles_join(e, store, ds, g, tv, env, xs, out);
+            out.extend_from_slice(b"}");
+        }
+        GNode::GVararg(xs, t) => {
+            out.extend_from_slice(b"Tuple{");
+            handles_join(e, store, ds, g, tv, env, xs, out);
+            if xs.len() > 0 {
+                out.extend_from_slice(b", ");
+            }
+            out.extend_from_slice(b"Vararg{");
+            show_g(e, store, ds, g, tv, env, *t, out);
+            out.extend_from_slice(b"}}");
+        }
+        GNode::GTypeOf(a) => {
+            out.extend_from_slice(b"Type{");
+            show_g(e, store, ds, g, tv, env, *a, out);
+            out.extend_from_slice(b"}");
+        }
+    }
+}
+
+/// An open type as Julia prints it (`sh.show_open`): under no binders, with the store's length as fuel.
+pub fn show_open(store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ sh.show_open store.now ds.now g.now tv.now h }
+{
+    let env: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    show_g(g.len(), store, ds, g, tv, &env, h, out);
+}
+
+#[cfg(test)]
+mod tests;
