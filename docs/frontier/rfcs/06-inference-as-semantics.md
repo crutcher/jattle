@@ -444,7 +444,8 @@ reaches uses that host's compiler and tables.
    - **#944:** our change, which is tested, once JuliaLang/julia#64829 has landed.
    - **#930:** JuliaLang/julia#64829 itself. We have the example under Channels to offer, and no change of our own.
    - **#1009:** stage 0 refuses the results it changes, so no ADR case was planned for it. JuliaLang/julia#63422 is
-     open and fixes it.
+     open and fixes it, and we back that fix rather than write our own. It passes ten of Julia's own suites on a
+     build of rc1 together with #918's changes (#1190).
 
    They go to Julia in one batch with the other bugs in #245. Nothing has been sent, and nothing goes without a
    maintainer's yes.
@@ -804,7 +805,8 @@ in Rattle, if chosen, waits until after M9, as Decide by says.
 - [x] The `TypeEgal` texts that #776's and #916's fix doesn't reach, swept (`../reviews/06/typeegal.md`).
 - [ ] **Left, for a phase with builds:** `infer.rt`'s doc should say that a broadcast calls it only for an empty
   result (Proposal 2). A comment, with one proof check of `eval`. **[inferred]** Minutes, when M8 writes the site.
-- [ ] **Left, for the batch in #245:** #918's, #944's and #1009's fixes, and #930's example (Proposal 7).
+- [ ] **Left, for the batch in #245:** #918's and #944's fixes, #930's example, and our evidence for #1009's fix
+  (Proposal 7).
 - [ ] **Left, for M9, only as the fallback:** the ADR 0001 cases for #918, #930 and #944, if the reference still has
   them.
   **[inferred]** One document each, with a row in `tools/python/adr_cases.py`.
