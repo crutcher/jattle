@@ -16,3 +16,4 @@ What `testkit` claims, and how each claim stands (#369; the format is `tools/pyt
 | `testkit.env-seed` | `Env::with_seed` sets the seed and `Env::seed` gives it, so a wrapper runs a body with the environment's generator | proved: `Env::with_seed` | |
 | `testkit.env-seed-read` | `Env::seed` is the environment's seed | proved: `Env::seed` | |
 | `testkit.log-ended` | `Log::ended` keeps a body's `Ok` as it was and counts its `Err` as a failure, so every runner records a body's `Err` | proved: `Log::ended` | |
+| `testkit.log-note` | A note is never a failure: `Log::note` keeps the count | proved: `Log::note` | |
