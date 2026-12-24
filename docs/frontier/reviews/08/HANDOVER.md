@@ -81,3 +81,8 @@ evidence in [README.md](README.md). This page is what is needed to check it, pus
   committed.
 - **Refs:** `review/rfc-08`, `refs/backup/review-rfc-08` and `refs/backup/rfc-08` (`1d7bdfb`). None has a file of
   this RFC that the branch lacks.
+
+**Added by the coordinator (2026-12-24):** merged with `rfc/base` `e457179` (`main` at `8b1ec6a`), cleanly. Since #950
+and #980, `pow` carries `#![total]` and `#![never_panics]` (its loop's measure is `n`, in `proofs/Invariants.antt`),
+and its checks are `expect_that_io!`. `bazel test //docs/frontier/reviews/08/pow:pow08_test` passed, proved.
+The scripts take Julia from `JULIA_RC1`, `JULIA_NIGHTLY` and `JULIA_1_12`, as the README says.
