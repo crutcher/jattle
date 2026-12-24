@@ -22,9 +22,34 @@ import schedule  # noqa: E402
 
 OWNER, REPO = schedule.OWNER, schedule.REPO
 PLAN_LOG = 1340
-# Standing issues that are never work (an issue type "Log" will replace this list, #1327 layer 3c).
+# Issue types (#1327 layer 3c): standing issues that are never work are type Log, and reports against
+# Julia or Rattle are type Upstream report, whose label says which upstream. The sets below are the
+# fallback for an issue whose type isn't set.
+LOG_TYPE, UPSTREAM_TYPE = "Log", "Upstream report"
 LOGS = {39, 246, PLAN_LOG}
 UPSTREAM = {"upstream-julia": "julia", "upstream-rattle": "rattle"}
+
+
+def type_name(issue):
+    """An issue's type name, or None: from GraphQL's `issueType` or `gh --json issueType`."""
+    return (issue.get("issueType") or {}).get("name") or issue.get("type")
+
+
+def is_log(issue):
+    """Whether an issue is a log: type Log, or with no type, one of `LOGS`."""
+    kind = type_name(issue)
+    return kind == LOG_TYPE if kind else issue["number"] in LOGS
+
+
+def upstream_of(issue, labels):
+    """Which upstream an issue reports against ("julia" or "rattle"), or None if it isn't an upstream
+    report: type Upstream report, or with no type, an `upstream-*` label. The label says which; a
+    report with no such label counts as Julia's."""
+    which = [UPSTREAM[l] for l in labels if l in UPSTREAM]
+    kind = type_name(issue)
+    if kind:
+        return (which or ["julia"])[0] if kind == UPSTREAM_TYPE else None
+    return which[0] if which else None
 SHOWN_LABELS = ("decision", "epic", "bug", "parsimony", "proof-debt", "findability")
 RATE_DAYS = 14
 
@@ -47,7 +72,7 @@ def project_items(proj):
               rank: fieldValueByName(name: "Rank") { ... on ProjectV2ItemFieldNumberValue { number } }
               kind: fieldValueByName(name: "Kind") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
               status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-              content { ... on Issue { number title state url createdAt closedAt milestone { title }
+              content { ... on Issue { number title state url createdAt closedAt issueType { name } milestone { title }
                 labels(first: 30) { nodes { name } }
                 parent { number }
                 subIssues(first: 50) { nodes { number title state url } }
@@ -60,7 +85,7 @@ def project_items(proj):
                 continue
             labels = [l["name"] for l in (issue.get("labels") or {}).get("nodes", [])]
             out.append({
-                "number": issue["number"], "title": issue["title"], "url": issue["url"],
+                "number": issue["number"], "title": issue["title"], "url": issue["url"], "type": type_name(issue),
                 "open": issue["state"] == "OPEN", "created": issue["createdAt"],
                 "rank": (node.get("rank") or {}).get("number"),
                 "kind": (node.get("kind") or {}).get("name"),
@@ -103,8 +128,8 @@ def queued_work(c):
     def at(t):
         return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
     waited = at(c["closedAt"]) - at(c["createdAt"]) >= datetime.timedelta(days=1)
-    return (c.get("stateReason") == "COMPLETED" and waited and c["number"] not in LOGS
-            and not any(l["name"] in UPSTREAM for l in c["labels"]))
+    return (c.get("stateReason") == "COMPLETED" and waited and not is_log(c)
+            and not upstream_of(c, [l["name"] for l in c["labels"]]))
 
 
 def units(item):
@@ -147,10 +172,9 @@ def state_of(item):
     status = (item["status"] or "").lower()
     if "decision" in item["labels"]:
         return "decision"
-    if status == "in review":
-        return "review"
-    if status == "in progress" or "status:in-progress" in item["labels"]:
-        return "progress"
+    claimed = schedule.claim_state({"queue": schedule.queue_state(status), "labels": item["labels"]})
+    if claimed:
+        return claimed
     if item["blockers"]:
         return "blocked"
     if status == "ready":
@@ -167,22 +191,22 @@ def build(today=None):
     queue = []
     open_numbers = {i["number"] for i in open_items}
     for item in open_items:
-        which = [UPSTREAM[l] for l in item["labels"] if l in UPSTREAM]
+        which = upstream_of(item, item["labels"])
         if which:
-            upstream[which[0]].append({"number": item["number"], "title": item["title"], "url": item["url"]})
-        elif item["number"] in LOGS or (item["parent"] in open_numbers):
+            upstream[which].append({"number": item["number"], "title": item["title"], "url": item["url"]})
+        elif is_log(item) or (item["parent"] in open_numbers):
             continue  # a log, or a layer shown under its parent
         else:
             queue.append(item)
     since = (today - datetime.timedelta(days=RATE_DAYS)).isoformat()
     closed = gh_json("issue", "list", "-R", f"{OWNER}/{REPO}", "--state", "closed", "--limit", "3000",
-                     "--search", f"closed:>={since}", "--json", "number,createdAt,closedAt,stateReason,labels")
+                     "--search", f"closed:>={since}", "--json", "number,createdAt,closedAt,stateReason,labels,issueType")
     closed_dates = [datetime.date.fromisoformat(c["closedAt"][:10]) for c in closed if queued_work(c)]
     rate = close_rate(closed_dates, today)
     forecast(queue, rate, today)
     log = gh_json("issue", "view", str(PLAN_LOG), "-R", f"{OWNER}/{REPO}", "--json", "comments")
     repo_open = schedule.repo_open_issues()
-    found = schedule.audit(schedule.scheduled(proj), repo_open, datetime.datetime.now(datetime.timezone.utc))
+    found = schedule.audit(schedule.items(proj), repo_open, datetime.datetime.now(datetime.timezone.utc))
     milestones = [{"title": m["title"], "open": m["open_issues"], "closed": m["closed_issues"], "due": m.get("due_on")}
                   for m in gh_json("api", f"repos/{OWNER}/{REPO}/milestones?state=all&per_page=100")]
     return {

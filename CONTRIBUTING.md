@@ -10,7 +10,8 @@ GitHub issues are the plan: there are no plan files.
 
 - Start at the pinned entry issue, [#246](https://github.com/crutcher/verne/issues/246), for the epics
   and the process, and at #39 for the current state.
-- Take the next item from `tools/python/schedule.py list`, and label it `status:in-progress`.
+- Take the next item (`tools/python/schedule.py next`), and claim it with `schedule.py claim N --agent
+  REF --branch B` ([docs/PLANNING.md](docs/PLANNING.md#the-work-queue)).
 - Work you find along the way becomes a new issue, filed under the epic it serves
   (`tools/python/schedule.py add N`).
 - A question only the maintainer can answer goes on its issue with the `decision` label. Don't

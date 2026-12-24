@@ -33,9 +33,10 @@ class CloseRate(unittest.TestCase):
 
 
 class QueuedWork(unittest.TestCase):
-    def closed(self, hours, reason="COMPLETED", labels=(), number=5):
+    def closed(self, hours, reason="COMPLETED", labels=(), number=5, kind=None):
         start = datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc)
         return {"number": number, "stateReason": reason, "labels": [{"name": l} for l in labels],
+                "issueType": {"name": kind, "color": "RED"} if kind else None,
                 "createdAt": start.isoformat().replace("+00:00", "Z"),
                 "closedAt": (start + datetime.timedelta(hours=hours)).isoformat().replace("+00:00", "Z")}
 
@@ -49,6 +50,27 @@ class QueuedWork(unittest.TestCase):
         self.assertFalse(trajectory.queued_work(self.closed(30, reason="NOT_PLANNED")))
         self.assertFalse(trajectory.queued_work(self.closed(30, labels=("upstream-julia",))))
         self.assertFalse(trajectory.queued_work(self.closed(30, number=39)))
+
+    def test_reads_the_issue_type_before_the_fallback_lists(self):
+        self.assertFalse(trajectory.queued_work(self.closed(30, kind="Upstream report")))
+        self.assertFalse(trajectory.queued_work(self.closed(30, number=77, kind="Log")))
+        # A type overrides the fallback: #39 typed Task is work, and so is a Bug with a stray label.
+        self.assertTrue(trajectory.queued_work(self.closed(30, number=39, kind="Task")))
+        self.assertTrue(trajectory.queued_work(self.closed(30, labels=("upstream-julia",), kind="Bug")))
+
+
+class Types(unittest.TestCase):
+    def test_upstream_of_reads_the_type_and_the_label_says_which(self):
+        self.assertEqual(trajectory.upstream_of({"type": "Upstream report"}, ["upstream-rattle"]), "rattle")
+        self.assertEqual(trajectory.upstream_of({"type": "Upstream report"}, []), "julia")
+        self.assertIsNone(trajectory.upstream_of({"type": "Task"}, ["upstream-julia"]))
+        self.assertEqual(trajectory.upstream_of({"type": None}, ["upstream-julia"]), "julia")
+        self.assertIsNone(trajectory.upstream_of({"type": None}, ["bug"]))
+
+    def test_is_log_reads_the_type(self):
+        self.assertTrue(trajectory.is_log({"number": 1500, "type": "Log"}))
+        self.assertFalse(trajectory.is_log({"number": 246, "type": "Task"}))
+        self.assertTrue(trajectory.is_log({"number": 246, "type": None}))
 
 
 class Forecast(unittest.TestCase):
@@ -80,6 +102,8 @@ class StateOf(unittest.TestCase):
         self.assertEqual(trajectory.state_of(item(1, labels=("decision",), status="In progress")), "decision")
         self.assertEqual(trajectory.state_of(item(1, status="In review")), "review")
         self.assertEqual(trajectory.state_of(item(1, labels=("status:in-progress",))), "progress")
+        self.assertEqual(trajectory.state_of(item(1, status="In Progress")), "progress")
+        self.assertEqual(trajectory.state_of(item(1, status="In Progress", labels=("status:ready-for-review",))), "review")
         self.assertEqual(trajectory.state_of(item(1, status="Todo", blockers=(4,))), "blocked")
         self.assertEqual(trajectory.state_of(item(1, status="Ready")), "ready")
         self.assertEqual(trajectory.state_of(item(1, status="Todo")), "backlog")

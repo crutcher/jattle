@@ -11,6 +11,15 @@
   schedule.py sync               renumbers Rank to follow the order dragged in the project, and
                                  derives each open issue's Iteration from that order
   --per-iteration N              (add, move, sync) open tasks per iteration; 8 by default
+  schedule.py audit [--strict]   what keeps the schedule and the queue from showing the work
+  schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
+  schedule.py setup              creates the Agent field if it is missing; names the Status options
+  schedule.py claim N --agent REF --branch B [--layers TEXT] [--session URL]
+                                 claims issue N for a session: Status In progress, Agent REF, and a
+                                 claim comment (the session URL, from --session or $CLAUDE_SESSION_URL)
+  schedule.py review N           the claim's PR is up: Status In review
+  schedule.py release N [--reason TEXT]
+                                 gives a claim back: Agent cleared, Status Ready (Todo before it exists)
 
 The order is a rough plan of what comes next, separate from dependencies, which stay GitHub's
 "blocked by" links. Its truth is the project's manual order, which the maintainer changes by
@@ -22,25 +31,40 @@ right even before a sync.
 The Iteration field (two-week iterations) is derived from the order too, by `derive`: rescheduling is
 dragging, and the iterations follow on the next sync. Tasks are walked in order, and each takes the
 earliest iteration that has room (`--per-iteration`) and is later than those of its open blockers. An
-epic (labelled `epic`) takes no room: it goes in the iteration of its milestone's last open task, or,
-if its milestone has none, the first one after its blockers. A blocker outside the project, or closed,
-is ignored; one later in the order can't push an issue back, so the issue lands before its blocker
-and `sync` names it. When the issues need more iterations than the field has, `sync` adds them, two
+epic (type Epic, or with no type, labelled `epic`) takes no room: it goes in the iteration of its
+milestone's last open task, or, if its milestone has none, the first one after its blockers. A
+blocker outside the project, or closed, is ignored; one later in the order can't push an issue back,
+so the issue lands before its blocker and `sync` names it. When the issues need more iterations than the field has, `sync` adds them, two
 weeks each, keeping the existing ones' ids. It writes an issue's iteration only when it changes.
 
 The Kind field (a single select: Feature, Meta or Introspection) says which share of the
 introspection:meta:feature budget an issue's work counts in (docs/META_CYCLE.md). The audits read it, and
 `next --kind K` picks for a kind that is under its share.
 
+The project is also the agents' work queue (docs/PLANNING.md): its Status field moves Backlog ->
+Ready -> In progress -> In review -> Done, and the Agent field (text) holds the short ref of the
+session that claimed an item. The Status options are looked up by name, case-insensitively, so this
+works with today's Todo / In Progress / Done (Todo stands for Backlog) and switches over when the
+maintainer adds Ready and In review in the web UI. Until both exist, the `status:in-progress` and
+`status:ready-for-review` labels still mark claims, and `claim`, `review` and `release` keep them; and
+`next` picks by the order, skipping claimed items, rather than by Ready.
+
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
-import argparse, datetime, json, re, subprocess, sys, time
+import argparse, datetime, json, os, re, subprocess, sys, time
 
 OWNER = "crutcher"
 REPO = "verne"
 TITLE = "Verne schedule"
-RANK, ITERATION, KIND = "Rank", "Iteration", "Kind"
+RANK, ITERATION, KIND, STATUS, AGENT = "Rank", "Iteration", "Kind", "Status", "Agent"
 KINDS = ("Feature", "Meta", "Introspection")
+# The work queue's states (docs/PLANNING.md), each with the Status option names that mean it, lower
+# case, the preferred first: Todo is Backlog until the maintainer renames it.
+QUEUE = {"backlog": ("backlog", "todo"), "ready": ("ready",), "progress": ("in progress",),
+         "review": ("in review",), "done": ("done",)}
+# The labels that marked claims before the Status options; kept in step until Ready and In review exist.
+CLAIMED, IN_REVIEW = "status:in-progress", "status:ready-for-review"
+LEASE_HOURS = 48
 STEP = 10
 PER_ITERATION = 8
 # Seconds to wait after each write, under GitHub's secondary rate limit for mutations.
@@ -86,25 +110,54 @@ def find_project():
     return {"id": found[0]["id"], "fields": {f["name"]: f for f in found[0]["fields"]["nodes"] if f}}
 
 
+def queue_state(name):
+    """The queue state a Status option's name means ("backlog", "ready", "progress", "review" or
+    "done"), case-insensitively; None for another name or none."""
+    name = (name or "").strip().lower()
+    return next((state for state, names in QUEUE.items() if name in names), None)
+
+
+def queue_options(field):
+    """The Status field's option ids by queue state, for the states it has an option for."""
+    options = {}
+    for o in (field or {}).get("options") or []:
+        options.setdefault(o["name"].strip().lower(), o["id"])
+    out = {}
+    for state, names in QUEUE.items():
+        for name in names:
+            if name in options:
+                out[state] = options[name]
+                break
+    return out
+
+
 def project():
-    """The project's id, the ids of its Rank, Iteration and Kind fields, the Iteration field's
-    iterations, and the Kind field's options by name."""
+    """The project's id, the ids of its Rank, Iteration, Kind, Status and Agent fields, the Iteration
+    field's iterations, the Kind field's options by name, and the Status field's by queue state."""
     found = find_project()
     if not found:
         sys.exit(f"schedule.py: no project titled {TITLE!r} for {OWNER}")
     fields = found["fields"]
     iteration = fields.get(ITERATION)
     kind = fields.get(KIND)
+    status = fields.get(STATUS)
+    agent = fields.get(AGENT)
     return {"id": found["id"], "rank": fields[RANK]["id"], "iteration": iteration and iteration["id"],
             "iterations": iterations_of((iteration or {}).get("configuration") or {}),
-            "kind": kind and kind["id"], "kinds": {o["name"]: o["id"] for o in (kind or {}).get("options") or []}}
+            "kind": kind and kind["id"], "kinds": {o["name"]: o["id"] for o in (kind or {}).get("options") or []},
+            "status": status and status["id"], "statuses": queue_options(status), "agent": agent and agent["id"]}
+
+
+def labels_mark_claims(proj):
+    """Whether the `status:*` labels still mark claims: until Status has both Ready and In review."""
+    return not ("ready" in proj["statuses"] and "review" in proj["statuses"])
 
 
 def check():
     """The external names this tool looks up, resolved (spill 041: a rename changed `TITLE` while the
-    project kept its old one): the repository, the project by its title, and its Rank and Iteration
-    fields, and the Kind field's options. Gives the names that don't resolve; raises `OSError` if GitHub
-    can't be asked."""
+    project kept its old one): the repository, the project by its title, its Rank, Iteration, Kind,
+    Status and Agent fields, the Kind field's options, and the Status options that exist today. Gives
+    the names that don't resolve; raises `OSError` if GitHub can't be asked."""
     repo = subprocess.run(["gh", "repo", "view", f"{OWNER}/{REPO}", "--json", "name"], capture_output=True, text=True)
     if repo.returncode and ("Could not resolve" in repo.stderr or "not found" in repo.stderr.lower()):
         missing = [f"repository {OWNER}/{REPO}"]
@@ -116,16 +169,31 @@ def check():
     if not found:
         return missing + [f"project {TITLE!r} of {OWNER}"]
     fields = found["fields"]
-    missing += [f"field {name!r} of project {TITLE!r}" for name in (RANK, ITERATION, KIND) if name not in fields]
+    missing += [f"field {name!r} of project {TITLE!r}" for name in (RANK, ITERATION, KIND, STATUS, AGENT)
+                if name not in fields]
     if KIND in fields:
         options = {o["name"] for o in fields[KIND].get("options") or []}
         missing += [f"option {k!r} of field {KIND!r}" for k in KINDS if k not in options]
+    if STATUS in fields:
+        # Ready and In review are added later, in the web UI; these three are there today.
+        have = queue_options(fields[STATUS])
+        missing += [f"option {' or '.join(repr(n) for n in QUEUE[s])} of field {STATUS!r}"
+                    for s in ("backlog", "progress", "done") if s not in have]
     return missing
 
 
+def is_epic(issue_type, labels):
+    """Whether an issue is an epic: its issue type is Epic, or, with no type set, it is labelled `epic`."""
+    if issue_type and issue_type.get("name"):
+        return issue_type["name"] == "Epic"
+    return "epic" in labels
+
+
 def items(proj):
-    """Every issue in the project, in its manual (dragged) order, with what `derive` needs: its
-    milestone, whether it is an epic, and the open issues of this repository that it is blocked by."""
+    """Every issue in the project, in its manual (dragged) order, with what `derive` needs (its
+    milestone, whether it is an epic, and the open issues of this repository that it is blocked by),
+    and what the queue needs: its Status and queue state, Agent, labels, last update, and the pull
+    requests that close it."""
     out, after = [], None
     while True:
         data = graphql("""query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
@@ -136,10 +204,13 @@ def items(proj):
               iteration: fieldValueByName(name: "%s") {
                 ... on ProjectV2ItemFieldIterationValue { title iterationId startDate } }
               kind: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-              content { ... on Issue { number title state url milestone { title }
+              status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+              agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
+              content { ... on Issue { id number title state url updatedAt issueType { name } milestone { title }
                 labels(first: 50) { nodes { name } }
+                closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state updatedAt } }
                 blockedBy(first: 100) { nodes { number state repository { nameWithOwner } } } } } } } } } }"""
-                       % (RANK, ITERATION, KIND), id=proj["id"], **({"after": after} if after else {}))
+                       % (RANK, ITERATION, KIND, STATUS, AGENT), id=proj["id"], **({"after": after} if after else {}))
         page = data["node"]["items"]
         for node in page["nodes"]:
             issue = node.get("content") or {}
@@ -147,14 +218,22 @@ def items(proj):
                 continue  # a draft or a pull request
             rank = (node.get("rank") or {}).get("number")
             iteration = node.get("iteration") or {}
-            out.append({"item": node["id"], "number": issue["number"], "title": issue["title"],
+            labels = [l["name"] for l in (issue.get("labels") or {}).get("nodes", [])]
+            status = (node.get("status") or {}).get("name")
+            out.append({"item": node["id"], "issue": issue.get("id"), "number": issue["number"], "title": issue["title"],
                         "state": issue["state"], "url": issue["url"],
                         "rank": None if rank is None else int(rank) if rank == int(rank) else rank,
                         "iteration": iteration.get("title"), "iteration_id": iteration.get("iterationId"),
                         "iteration_start": iteration.get("startDate"),
                         "kind": (node.get("kind") or {}).get("name"),
                         "milestone": (issue.get("milestone") or {}).get("title"),
-                        "epic": any(l["name"] == "epic" for l in (issue.get("labels") or {}).get("nodes", [])),
+                        "type": (issue.get("issueType") or {}).get("name"),
+                        "epic": is_epic(issue.get("issueType"), labels), "labels": labels,
+                        "status": status, "queue": queue_state(status),
+                        "agent": (node.get("agent") or {}).get("text") or None,
+                        "updated": issue.get("updatedAt"),
+                        "prs": [{"number": p["number"], "state": p["state"], "updated": p.get("updatedAt")}
+                                for p in (issue.get("closedByPullRequestsReferences") or {}).get("nodes", [])],
                         "blockers": sorted(b["number"] for b in (issue.get("blockedBy") or {}).get("nodes", [])
                                            if b["state"] == "OPEN"
                                            and b["repository"]["nameWithOwner"] == f"{OWNER}/{REPO}")})
@@ -436,13 +515,184 @@ def add(proj, number, per=PER_ITERATION, kind=None):
     return sync(proj, unset={number}, per=per)
 
 
-def next_item(rows, kind=None):
-    """The first open issue in schedule order that can start, its blockers closed and not an epic, of
-    `kind` if given (META_CYCLE's Pick: a kind under its share takes its first item); or None."""
-    for r in rows:
-        if r["state"] == "OPEN" and not r["epic"] and not r["blockers"] and (kind is None or r.get("kind") == kind):
-            return r
+def claim_state(row):
+    """"review", "progress" or None: whether an issue is claimed, by its Status or by the older labels
+    (which a migrated issue no longer carries). `row` has `labels`, and `queue` if it is in the project."""
+    labels = row.get("labels") or ()
+    if row.get("queue") == "review" or IN_REVIEW in labels:
+        return "review"
+    if row.get("queue") == "progress" or CLAIMED in labels:
+        return "progress"
     return None
+
+
+# Issue types that are never queue work (docs/PLANNING.md): reports against Julia or Rattle, kept in
+# their own view, and standing logs. With no type set, the upstream labels say the same.
+NOT_WORK_TYPES = ("Upstream report", "Log")
+UPSTREAM_LABELS = ("upstream-julia", "upstream-rattle")
+
+
+def not_work(row):
+    """Whether an issue is never taken from the queue: type Upstream report or Log, or, with no type,
+    an upstream label."""
+    if row.get("type"):
+        return row["type"] in NOT_WORK_TYPES
+    return any(l in UPSTREAM_LABELS for l in row.get("labels") or ())
+
+
+def next_item(rows, kind=None, ready=False):
+    """The first open issue in schedule order that can start, of `kind` if given (META_CYCLE's Pick:
+    a kind under its share takes its first item); or None. One that can start has its blockers closed,
+    isn't an epic, isn't claimed, and is work (`not_work`). With `ready` (once the Status field has a
+    Ready option), it must also be Ready and carry no `decision`."""
+    for r in rows:
+        if r["state"] != "OPEN" or r["epic"] or r["blockers"] or (kind is not None and r.get("kind") != kind):
+            continue
+        if claim_state(r) or not_work(r):
+            continue
+        if ready and (r.get("queue") != "ready" or "decision" in (r.get("labels") or ())):
+            continue
+        return r
+    return None
+
+
+# ---- The work queue: claims (docs/PLANNING.md, "The work queue")
+
+def set_status(proj, item, state):
+    """Sets an item's Status to the option for queue state `state`."""
+    if not proj.get("status") or state not in proj["statuses"]:
+        sys.exit(f"schedule.py: the project's {STATUS!r} field has no option for {' or '.join(QUEUE[state])}")
+    graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2ItemFieldValue(input:
+      {projectId: $p, itemId: $i, fieldId: $f, value: {singleSelectOptionId: $o}}) { clientMutationId } }""",
+            p=proj["id"], i=item, f=proj["status"], o=proj["statuses"][state])
+
+
+def set_agent(proj, item, agent):
+    """Sets an item's Agent field to `agent`, or clears it if `agent` is empty."""
+    if not proj.get("agent"):
+        sys.exit(f"schedule.py: the project has no {AGENT!r} field (schedule.py setup creates it)")
+    if agent:
+        graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $v: String!) { updateProjectV2ItemFieldValue(input:
+          {projectId: $p, itemId: $i, fieldId: $f, value: {text: $v}}) { clientMutationId } }""",
+                p=proj["id"], i=item, f=proj["agent"], v=agent)
+    else:
+        graphql("""mutation($p: ID!, $i: ID!, $f: ID!) { clearProjectV2ItemFieldValue(input:
+          {projectId: $p, itemId: $i, fieldId: $f}) { clientMutationId } }""", p=proj["id"], i=item, f=proj["agent"])
+
+
+def label_id(name):
+    found = graphql("""query($o: String!, $r: String!, $l: String!) { repository(owner: $o, name: $r) {
+      label(name: $l) { id } } }""", o=OWNER, r=REPO, l=name)["repository"]["label"]
+    if not found:
+        sys.exit(f"schedule.py: {OWNER}/{REPO} has no label {name!r}")
+    return found["id"]
+
+
+def relabel(row, add=(), remove=()):
+    """Adds the labels in `add` that `row`'s issue lacks, and removes those in `remove` it has."""
+    labels = row.get("labels") or []
+    for names, verb in (([n for n in add if n not in labels], "add"), ([n for n in remove if n in labels], "remove")):
+        if not names:
+            continue
+        mutation = "addLabelsToLabelable" if verb == "add" else "removeLabelsFromLabelable"
+        # `graphql` passes strings only, so the label ids go into the text.
+        graphql("""mutation($s: ID!) { %s(input: {labelableId: $s, labelIds: %s}) { clientMutationId } }"""
+                % (mutation, json.dumps([label_id(n) for n in names])), s=row["issue"])
+        row["labels"] = [l for l in labels if l not in names] if verb == "remove" else labels + names
+        labels = row["labels"]
+
+
+def comment(row, body):
+    graphql("""mutation($s: ID!, $b: String!) { addComment(input: {subjectId: $s, body: $b}) { clientMutationId } }""",
+            s=row["issue"], b=body)
+
+
+def open_row(proj, number):
+    row = find(items(proj), number)
+    if row["state"] != "OPEN":
+        sys.exit(f"schedule.py: #{number} is closed")
+    return row
+
+
+def claim(proj, number, agent, branch, layers=None, session=None, force=False):
+    """Claims issue `number` for the session whose short ref is `agent`: Status In progress, Agent
+    `agent`, the `status:in-progress` label while labels mark claims, and a claim comment naming the
+    session URL, the branch and the planned layers. Refuses an issue another session holds unless
+    `force`. Warns (on stderr) if it isn't Ready, is blocked, or carries a `decision`. Returns the
+    comment."""
+    session = session or os.environ.get("CLAUDE_SESSION_URL")
+    if not session:
+        sys.exit("schedule.py claim: give the session URL (--session URL, or $CLAUDE_SESSION_URL)")
+    if not proj.get("agent"):
+        sys.exit(f"schedule.py: the project has no {AGENT!r} field (schedule.py setup creates it)")
+    if "progress" not in proj["statuses"]:
+        sys.exit(f"schedule.py: the project's {STATUS!r} field has no 'In progress' option")
+    row = open_row(proj, number)
+    holder = row["agent"] or ("another session" if claim_state(row) else None)
+    if claim_state(row) and holder != agent and not force:
+        sys.exit(f"schedule.py claim: #{number} is claimed by {holder} ({row['status'] or CLAIMED}); "
+                 "--force to take it over")
+    if "ready" in proj["statuses"] and row["queue"] not in ("ready", "progress"):
+        print(f"schedule.py claim: #{number} isn't Ready (it is {row['status'] or 'without a Status'})", file=sys.stderr)
+    if row["blockers"]:
+        print(f"schedule.py claim: #{number} is blocked by {' '.join(f'#{b}' for b in row['blockers'])}",
+              file=sys.stderr)
+    if "decision" in row["labels"]:
+        print(f"schedule.py claim: #{number} has an open `decision`", file=sys.stderr)
+    set_status(proj, row["item"], "progress")
+    set_agent(proj, row["item"], agent)
+    if labels_mark_claims(proj):
+        relabel(row, add=[CLAIMED], remove=[IN_REVIEW])
+    body = "\n".join([f"**Claimed** by agent `{agent}`: {session}", f"- Branch: `{branch}`"]
+                     + ([f"- Layers: {layers}"] if layers else [])
+                     + [f"\nA claim with no commit or PR activity for {LEASE_HOURS} hours goes back to the queue "
+                        "(docs/PLANNING.md)."])
+    comment(row, body)
+    return body
+
+
+def review(proj, number):
+    """Marks a claimed issue's PR as up: Status In review once that option exists, and while labels
+    mark claims, `status:ready-for-review` in place of `status:in-progress`."""
+    row = open_row(proj, number)
+    if "review" in proj["statuses"]:
+        set_status(proj, row["item"], "review")
+    if labels_mark_claims(proj):
+        relabel(row, add=[IN_REVIEW], remove=[CLAIMED])
+
+
+def release(proj, number, reason=None):
+    """Gives a claim back to the queue: Agent cleared, Status Ready (Backlog, today's Todo, before
+    Ready exists), the claim labels removed, and a comment saying so (with `reason` if given)."""
+    row = open_row(proj, number)
+    back = "ready" if "ready" in proj["statuses"] else "backlog"
+    set_status(proj, row["item"], back)
+    if proj.get("agent") and row["agent"]:
+        set_agent(proj, row["item"], None)
+    relabel(row, remove=[CLAIMED, IN_REVIEW])
+    was = f" by agent `{row['agent']}`" if row["agent"] else ""
+    comment(row, f"**Released**: the claim{was} is given back to the queue." + (f" {reason}" if reason else ""))
+
+
+def setup(found=None):
+    """Creates the Agent field if the project lacks it; returns lines saying what it did and which
+    queue states the Status field has an option for (Ready and In review are added in the web UI)."""
+    found = found or find_project()
+    if not found:
+        sys.exit(f"schedule.py: no project titled {TITLE!r} for {OWNER}")
+    lines = []
+    if AGENT in found["fields"]:
+        lines.append(f"field {AGENT!r}: present")
+    else:
+        graphql("""mutation($p: ID!, $n: String!) { createProjectV2Field(input: {projectId: $p, dataType: TEXT,
+          name: $n}) { projectV2Field { ... on ProjectV2Field { id name } } } }""", p=found["id"], n=AGENT)
+        lines.append(f"field {AGENT!r}: created")
+    have = queue_options(found["fields"].get(STATUS))
+    names = {o["id"]: o["name"] for o in (found["fields"].get(STATUS) or {}).get("options") or []}
+    for state, wanted in QUEUE.items():
+        lines.append(f"{STATUS} for {state}: " + (repr(names[have[state]]) if state in have
+                                                  else f"missing; add {wanted[0].capitalize()!r} in the web UI"))
+    return lines
 
 
 def move(proj, number, after, per=PER_ITERATION):
@@ -456,7 +706,9 @@ def show(rows):
     for r in rows:
         rank = "-" if r["rank"] is None else r["rank"]
         kind = f"  ({r['kind']})" if r.get("kind") else ""
-        print(f"{rank:>6}  #{r['number']:<5} {r['title']}" + (f"  [{r['iteration']}]" if r["iteration"] else "") + kind)
+        held = f"  <{r.get('status') or CLAIMED}: {r['agent']}>" if r.get("agent") else ""
+        print(f"{rank:>6}  #{r['number']:<5} {r['title']}" + (f"  [{r['iteration']}]" if r["iteration"] else "")
+              + kind + held)
 
 
 def report(proj, result, verbose):
@@ -481,32 +733,61 @@ def report(proj, result, verbose):
         print(f"{it['title']} ({it['start']}): {counts.get(it['title'], 0)} open issues")
 
 
-def audit(rows, repo_open, now, stale_hours=48):
-    """What keeps the schedule from showing the work: a read-only check, for a planning step.
+def audit(rows, repo_open, now, stale_hours=LEASE_HOURS):
+    """What keeps the schedule and the queue from showing the work: a read-only check, for a plan step.
 
-    `rows` are the project's open issues in schedule order (`scheduled`); `repo_open` the
-    repository's open issues, each with its `number`, `labels` (names) and `updatedAt` (ISO 8601);
-    `now` a datetime. Gives lists of issue numbers, and pairs for `conflicts`:
-      missing    open issues of the repository that the project doesn't hold (`add` them);
-      no_kind    project issues with no Kind;
-      no_task    epics whose milestone has no open task in the project;
-      conflicts  (issue, blocker) pairs placed out of order (`conflicts`);
-      stale      issues labelled status:in-progress, untouched for `stale_hours`.
+    `rows` are the project's issues in schedule order (`items`; `scheduled` gives only the open ones,
+    and then the closed issues' checks find nothing); `repo_open` the repository's open issues, each
+    with its `number`, `labels` (names) and `updatedAt` (ISO 8601); `now` a datetime. Gives lists of
+    issue numbers, and pairs for `conflicts`:
+      missing          open issues of the repository that the project doesn't hold (`add` them);
+      no_kind          open project issues with no Kind;
+      no_task          epics whose milestone has no open task in the project;
+      conflicts        (issue, blocker) pairs placed out of order (`conflicts`);
+      stale            claimed issues (In progress, or labelled status:in-progress) with no activity
+                       on the issue or a PR that closes it for `stale_hours`: the lease is over;
+      ready_blocked    Ready issues with an open blocker or a `decision`;
+      review_no_pr     In review issues (or labelled status:ready-for-review) with no open PR that
+                       closes them;
+      closed_not_done  closed project issues whose Status isn't Done;
+      open_done        open project issues whose Status is Done.
     """
-    inside = {r["number"] for r in rows}
-    milestones = {r["milestone"] for r in rows if not r["epic"] and r["milestone"]}
+    open_rows = [r for r in rows if r.get("state", "OPEN") == "OPEN"]
+    closed_rows = [r for r in rows if r.get("state", "OPEN") != "OPEN"]
+    inside = {r["number"] for r in open_rows}
+    milestones = {r["milestone"] for r in open_rows if not r["epic"] and r["milestone"]}
     old = now - datetime.timedelta(hours=stale_hours)
 
-    def touched(i):
-        return datetime.datetime.fromisoformat(i["updatedAt"].replace("Z", "+00:00"))
+    def at(t):
+        return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
+
+    # Claims and activity, from the project and the repository's issues together.
+    seen = {}
+    for i in repo_open:
+        seen[i["number"]] = {"labels": list(i["labels"]), "times": [i["updatedAt"]]}
+    for r in open_rows:
+        s = seen.setdefault(r["number"], {"labels": [], "times": []})
+        s["labels"] += r.get("labels") or []
+        s["queue"] = r.get("queue")
+        s["times"] += [r.get("updated")] + [p.get("updated") for p in r.get("prs") or []]
+    by_row = {r["number"]: r for r in open_rows}
+
+    def idle(s):
+        times = [at(t) for t in s["times"] if t]
+        return bool(times) and max(times) < old
 
     return {
         "missing": sorted(i["number"] for i in repo_open if i["number"] not in inside),
-        "no_kind": [r["number"] for r in rows if not r.get("kind")],
-        "no_task": [r["number"] for r in rows if r["epic"] and r["milestone"] not in milestones],
-        "conflicts": conflicts(rows, derive(rows)),
-        "stale": sorted(i["number"] for i in repo_open
-                        if "status:in-progress" in i["labels"] and touched(i) < old),
+        "no_kind": [r["number"] for r in open_rows if not r.get("kind")],
+        "no_task": [r["number"] for r in open_rows if r["epic"] and r["milestone"] not in milestones],
+        "conflicts": conflicts(open_rows, derive(open_rows)),
+        "stale": sorted(n for n, s in seen.items() if claim_state(s) == "progress" and idle(s)),
+        "ready_blocked": [r["number"] for r in open_rows
+                          if r.get("queue") == "ready" and (r["blockers"] or "decision" in (r.get("labels") or ()))],
+        "review_no_pr": sorted(n for n, s in seen.items() if n in by_row and claim_state(s) == "review"
+                               and not any(p["state"] == "OPEN" for p in by_row[n].get("prs") or [])),
+        "closed_not_done": [r["number"] for r in closed_rows if r.get("queue") != "done"],
+        "open_done": [r["number"] for r in open_rows if r.get("queue") == "done"],
     }
 
 
@@ -523,7 +804,11 @@ def repo_open_issues():
 
 AUDIT_NAMES = {"missing": "open issues not in the project", "no_kind": "project issues with no Kind",
                "no_task": "epics with no open task in the project", "conflicts": "issues placed before a blocker",
-               "stale": "status:in-progress, untouched for 48 hours"}
+               "stale": f"claimed, with no activity for {LEASE_HOURS} hours",
+               "ready_blocked": "Ready, but blocked or awaiting a decision",
+               "review_no_pr": "In review, with no open PR that closes it",
+               "closed_not_done": "closed, but Status isn't Done",
+               "open_done": "open, but Status is Done"}
 
 
 def main(argv=None):
@@ -542,8 +827,21 @@ def main(argv=None):
     k.add_argument("kind", choices=KINDS)
     au = sub.add_parser("audit", help="list what keeps the schedule from showing the work (changes nothing)")
     au.add_argument("--strict", action="store_true", help="exit 1 if anything is listed")
-    nx = sub.add_parser("next")
+    nx = sub.add_parser("next", help="the first item that can start: the first Ready one once Status has Ready")
     nx.add_argument("--kind", choices=KINDS)
+    sub.add_parser("setup", help=f"create the {AGENT!r} field if it is missing, and name the Status options")
+    cl = sub.add_parser("claim", help="claim an issue for a session: Status In progress, Agent, a claim comment")
+    cl.add_argument("number", type=int)
+    cl.add_argument("--agent", required=True, metavar="REF", help="the session's short ref")
+    cl.add_argument("--branch", required=True, help="the branch, crutcher/<ref>/<name>")
+    cl.add_argument("--layers", metavar="TEXT", help="the planned layers")
+    cl.add_argument("--session", metavar="URL", help="the session URL (default: $CLAUDE_SESSION_URL)")
+    cl.add_argument("--force", action="store_true", help="take over a claim another session holds")
+    rv = sub.add_parser("review", help="the claim's PR is up: Status In review")
+    rv.add_argument("number", type=int)
+    rl = sub.add_parser("release", help="give a claim back: Agent cleared, Status Ready (or Todo)")
+    rl.add_argument("number", type=int)
+    rl.add_argument("--reason", metavar="TEXT", help="said in the release comment")
     m = sub.add_parser("move")
     m.add_argument("number", type=int)
     where = m.add_mutually_exclusive_group(required=True)
@@ -564,15 +862,20 @@ def main(argv=None):
         for name in missing:
             print(f"schedule.py check: no {name}", file=sys.stderr)
         return 1 if missing else 0
+    if args.command == "setup":
+        for line in setup():
+            print(line)
+        return 0
     proj = project()
     if args.command == "list":
         show(scheduled(proj))
     elif args.command == "json":
-        json.dump([{k: r[k] for k in ("place", "rank", "number", "title", "iteration", "iteration_start", "kind", "url")}
+        json.dump([{k: r[k] for k in ("place", "rank", "number", "title", "iteration", "iteration_start", "kind",
+                                      "status", "agent", "url")}
                    for r in scheduled(proj)], sys.stdout, indent=1)
         print()
     elif args.command == "audit":
-        found = audit(scheduled(proj), repo_open_issues(), datetime.datetime.now(datetime.timezone.utc))
+        found = audit(items(proj), repo_open_issues(), datetime.datetime.now(datetime.timezone.utc))
         for key, name in AUDIT_NAMES.items():
             got = found[key]
             shown = (", ".join(f"#{a} before #{b}" for a, b in got) if key == "conflicts"
@@ -586,7 +889,7 @@ def main(argv=None):
         set_kind(proj, find(items(proj), args.number)["item"], args.kind)
         show([r for r in scheduled(proj) if r["number"] == args.number])
     elif args.command == "next":
-        row = next_item(scheduled(proj), args.kind)
+        row = next_item(scheduled(proj), args.kind, ready="ready" in proj["statuses"])
         if row is None:
             print("nothing can start" + (f" of kind {args.kind}" if args.kind else ""))
             return 1
@@ -595,6 +898,14 @@ def main(argv=None):
         result = add(proj, args.number, args.per_iteration, args.kind)
         if result:
             report(proj, result, False)
+        show([r for r in scheduled(proj) if r["number"] == args.number])
+    elif args.command == "claim":
+        print(claim(proj, args.number, args.agent, args.branch, args.layers, args.session, args.force))
+    elif args.command == "review":
+        review(proj, args.number)
+        show([r for r in scheduled(proj) if r["number"] == args.number])
+    elif args.command == "release":
+        release(proj, args.number, args.reason)
         show([r for r in scheduled(proj) if r["number"] == args.number])
     elif args.command == "move":
         report(proj, move(proj, args.number, None if args.first else args.after, args.per_iteration), False)

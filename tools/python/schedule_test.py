@@ -14,15 +14,24 @@ import schedule
 class FakeProject:
     """Answers schedule.py's GraphQL calls from a list of items in their manual order."""
 
-    def __init__(self, rows, iterations=3, refuse_new_iterations=False):
-        # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration})
+    TODAY = ("Todo", "In Progress", "Done")
+    QUEUE = ("Backlog", "Ready", "In progress", "In review", "Done")
+
+    def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True):
+        # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration,
+        # kind, status, agent, labels, updated, prs, type}). `epic` is the label; `type` the issue type.
         self.items = []
         for n, r, s, *more in rows:
             more = more[0] if more else {}
             self.items.append({"id": f"I{n}", "number": n, "rank": r, "state": s,
                                "milestone": more.get("milestone"), "epic": more.get("epic", False),
                                "blockers": more.get("blockers", []), "iteration": more.get("iteration"),
-                               "kind": more.get("kind")})
+                               "kind": more.get("kind"), "status": more.get("status"), "agent": more.get("agent"),
+                               "labels": list(more.get("labels", [])), "updated": more.get("updated"),
+                               "prs": more.get("prs", []), "type": more.get("type")})
+        self.statuses = {f"s{k}": name for k, name in enumerate(statuses)}
+        self.agent_field = agent_field
+        self.comments = []
         self.iterations = [{"id": f"it{k}", "title": f"Iteration {k}", "startDate": f"2027-01-{7 * k:02d}",
                             "duration": 14} for k in range(1, iterations + 1)]
         self.refuse = refuse_new_iterations
@@ -39,6 +48,9 @@ class FakeProject:
                     {"id": "F1", "name": schedule.RANK},
                     {"id": "F2", "name": schedule.ITERATION, "configuration": self.config()},
                     {"id": "F3", "name": schedule.KIND, "options": [{"id": f"o{k}", "name": k} for k in schedule.KINDS]},
+                    {"id": "F4", "name": schedule.STATUS,
+                     "options": [{"id": i, "name": name} for i, name in self.statuses.items()]},
+                    *([{"id": "F5", "name": schedule.AGENT}] if self.agent_field else []),
                     {}]}}]}}}
         if "items(first" in query:
             by_number = {i["number"]: i for i in self.items}
@@ -51,21 +63,50 @@ class FakeProject:
             return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
                 {"id": i["id"], "rank": None if i["rank"] is None else {"number": float(i["rank"])},
                  "iteration": iteration(i), "kind": {"name": i["kind"]} if i["kind"] else None,
-                 "content": {"number": i["number"], "title": f"Issue {i['number']}", "state": i["state"],
-                             "url": f"u/{i['number']}",
+                 "status": {"name": i["status"]} if i["status"] else None,
+                 "agent": {"text": i["agent"]} if i["agent"] and self.agent_field else None,
+                 "content": {"id": f"C{i['number']}", "number": i["number"], "title": f"Issue {i['number']}",
+                             "state": i["state"], "url": f"u/{i['number']}", "updatedAt": i["updated"],
+                             "issueType": {"name": i["type"]} if i["type"] else None,
                              "milestone": {"title": i["milestone"]} if i["milestone"] else None,
-                             "labels": {"nodes": [{"name": "epic"}] if i["epic"] else [{"name": "bug"}]},
+                             "labels": {"nodes": [{"name": l} for l in
+                                                  (["epic"] if i["epic"] else ["bug"]) + i["labels"]]},
+                             "closedByPullRequestsReferences": {"nodes": [
+                                 {"number": n, "state": st, "updatedAt": t} for n, st, t in i["prs"]]},
                              "blockedBy": {"nodes": [
                                  {"number": b, "state": by_number[b]["state"] if b in by_number else "OPEN",
                                   "repository": {"nameWithOwner": f"{schedule.OWNER}/{schedule.REPO}"}}
                                  for b in i["blockers"]]}}} for i in self.items]}}}
+        if "label(name" in query:
+            return {"repository": {"label": {"id": f"L:{v['l']}"} if v["l"].startswith("status:") else None}}
         if "repository(" in query:
             return {"repository": {"issue": {"id": f"C{v['n']}"}}}
         self.writes += 1
+        if "createProjectV2Field" in query:
+            assert "dataType: TEXT" in query and v["n"] == schedule.AGENT
+            self.agent_field = True
+            return {}
+        if "LabelsToLabelable" in query or "LabelsFromLabelable" in query:
+            item = self.by_content(v["s"])
+            names = [l[2:] for l in re.findall(r'"([^"]*)"', query.split("labelIds:")[1])]
+            if "addLabels" in query:
+                item["labels"] += [n for n in names if n not in item["labels"]]
+            else:
+                assert all(n in item["labels"] for n in names), (names, item["labels"])
+                item["labels"] = [l for l in item["labels"] if l not in names]
+            return {}
+        if "addComment" in query:
+            self.comments.append((self.by_content(v["s"])["number"], v["b"]))
+            return {}
+        if "clearProjectV2ItemFieldValue" in query:
+            assert v["f"] == "F5"
+            next(i for i in self.items if i["id"] == v["i"])["agent"] = None
+            return {}
         if "addProjectV2ItemById" in query:
             n = int(v["c"][1:])
             self.items.append({"id": f"I{n}", "number": n, "rank": None, "state": "OPEN", "milestone": None,
-                               "epic": False, "blockers": [], "iteration": None, "kind": None})
+                               "epic": False, "blockers": [], "iteration": None, "kind": None, "status": "Todo",
+                               "agent": None, "labels": [], "updated": None, "prs": [], "type": None})
             return {"addProjectV2ItemById": {"item": {"id": f"I{n}"}}}
         if "updateProjectV2ItemPosition" in query:
             item = next(i for i in self.items if i["id"] == v["i"])
@@ -79,6 +120,11 @@ class FakeProject:
                 item["rank"] = v["v"]
             elif v["f"] == "F3":
                 item["kind"] = v["o"][1:]
+            elif v["f"] == "F4":
+                item["status"] = self.statuses[v["o"]]
+            elif v["f"] == "F5":
+                assert self.agent_field
+                item["agent"] = v["v"]
             else:
                 assert v["f"] == "F2" and any(it["id"] == v["v"] for it in self.iterations), v
                 item["iteration"] = v["v"]
@@ -94,6 +140,12 @@ class FakeProject:
                                for i, t, d, n in given]
             return {"updateProjectV2Field": {"projectV2Field": {"configuration": self.config()}}}
         raise AssertionError(query)
+
+    def by_content(self, content):
+        return next(i for i in self.items if f"C{i['number']}" == content)
+
+    def item(self, number):
+        return next(i for i in self.items if i["number"] == number)
 
     def order(self):
         return [(i["number"], i["rank"]) for i in self.items if i["state"] == "OPEN"]
@@ -305,6 +357,120 @@ class ScheduleTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             schedule.set_kind(proj, "I1", "Chore")
 
+    # ---- Issue types
+
+    def test_an_epic_is_read_from_the_issue_type_then_the_label(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"type": "Epic"}), (2, 20, "OPEN", {"epic": True}),
+                               (3, 30, "OPEN", {"epic": True, "type": "Task"}), (4, 40, "OPEN", {"type": "Task"})])
+        self.assertEqual({r["number"]: r["epic"] for r in schedule.scheduled(proj)},
+                         {1: True, 2: True, 3: False, 4: False})
+
+    def test_next_skips_upstream_reports_and_logs(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"type": "Upstream report", "labels": ["upstream-julia"]}),
+                               (2, 20, "OPEN", {"labels": ["upstream-rattle"]}),
+                               (3, 30, "OPEN", {"type": "Log"}),
+                               (4, 40, "OPEN", {"type": "Task"})])
+        self.assertEqual(schedule.next_item(schedule.scheduled(proj))["number"], 4)
+
+    # ---- The work queue
+
+    def test_status_options_are_read_by_name_and_todo_is_backlog(self):
+        fake, proj = self.use([(1, 10, "OPEN")])
+        self.assertEqual(set(proj["statuses"]), {"backlog", "progress", "done"})
+        self.assertTrue(schedule.labels_mark_claims(proj))
+        fake, proj = self.use([(1, 10, "OPEN")], statuses=("Todo",) + FakeProject.QUEUE)
+        self.assertEqual(proj["statuses"]["backlog"], "s1")  # Backlog, not Todo
+        self.assertFalse(schedule.labels_mark_claims(proj))
+        self.assertEqual(schedule.queue_state("IN PROGRESS"), "progress")
+        self.assertIsNone(schedule.queue_state("Blocked"))
+
+    def test_next_skips_claims_and_takes_ready_once_it_exists(self):
+        rows = [(1, 10, "OPEN", {"labels": ["status:in-progress"]}), (2, 20, "OPEN", {"status": "In Progress"}),
+                (3, 30, "OPEN", {"status": "Todo"}), (4, 40, "OPEN", {"status": "Ready", "labels": ["decision"]}),
+                (5, 50, "OPEN", {"status": "Ready", "kind": "Meta"}), (6, 60, "OPEN", {"status": "Ready"})]
+        fake, proj = self.use(rows)
+        self.assertEqual(schedule.next_item(schedule.scheduled(proj))["number"], 3)
+        ready = schedule.scheduled(proj)
+        self.assertEqual(schedule.next_item(ready, ready=True)["number"], 5)
+        self.assertEqual(schedule.next_item(ready, "Feature", ready=True), None)
+        self.assertEqual(schedule.next_item(ready, "Meta", ready=True)["number"], 5)
+
+    def claim(self, proj, number, agent="a469d9", **more):
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            body = schedule.claim(proj, number, agent, f"crutcher/{agent}/work", session="https://s/1", **more)
+        return body, said.getvalue()
+
+    def test_claim_review_release_with_todays_options(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Todo"})])
+        body, warned = self.claim(proj, 7, layers="1: the field; 2: the command")
+        item = fake.item(7)
+        self.assertEqual((item["status"], item["agent"], item["labels"]), ("In Progress", "a469d9", ["status:in-progress"]))
+        self.assertEqual(fake.comments, [(7, body)])
+        for part in ("`a469d9`", "https://s/1", "`crutcher/a469d9/work`", "1: the field; 2: the command"):
+            self.assertIn(part, body)
+        self.assertEqual(warned, "")  # no Ready option to be missing
+        # No In review option yet: the label says it.
+        schedule.review(proj, 7)
+        self.assertEqual((item["status"], item["labels"]), ("In Progress", ["status:ready-for-review"]))
+        schedule.release(proj, 7, reason="Superseded.")
+        self.assertEqual((item["status"], item["agent"], item["labels"]), ("Todo", None, []))
+        self.assertIn("Superseded.", fake.comments[-1][1])
+        self.assertIn("`a469d9`", fake.comments[-1][1])
+
+    def test_claim_review_release_with_the_queue_options(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"}), (8, 20, "OPEN", {"status": "Backlog", "blockers": [7]})],
+                              statuses=FakeProject.QUEUE)
+        self.claim(proj, 7)
+        item = fake.item(7)
+        self.assertEqual((item["status"], item["agent"], item["labels"]), ("In progress", "a469d9", []))
+        schedule.review(proj, 7)
+        self.assertEqual((item["status"], item["labels"]), ("In review", []))
+        schedule.release(proj, 7)
+        self.assertEqual((item["status"], item["agent"]), ("Ready", None))
+        # Claiming a Backlog item that is blocked goes ahead, with warnings.
+        _, warned = self.claim(proj, 8)
+        self.assertIn("isn't Ready", warned)
+        self.assertIn("blocked by #7", warned)
+
+    def test_claim_refuses_a_held_item_and_a_missing_session_or_field(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "In Progress", "agent": "bbbbbb"}),
+                               (8, 20, "OPEN", {"labels": ["status:in-progress"]}), (9, 30, "CLOSED")])
+        with self.assertRaises(SystemExit):
+            self.claim(proj, 7)
+        with self.assertRaises(SystemExit):
+            self.claim(proj, 8)
+        with self.assertRaises(SystemExit):
+            self.claim(proj, 9)
+        self.assertEqual(fake.comments, [])
+        self.claim(proj, 7, agent="bbbbbb")  # its own claim, again
+        self.claim(proj, 8, force=True)
+        self.assertEqual(fake.item(8)["agent"], "a469d9")
+        saved = schedule.os.environ.pop("CLAUDE_SESSION_URL", None)
+        try:
+            with self.assertRaises(SystemExit):
+                schedule.claim(proj, 7, "bbbbbb", "b")
+            schedule.os.environ["CLAUDE_SESSION_URL"] = "https://s/env"
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIn("https://s/env", schedule.claim(proj, 7, "bbbbbb", "b"))
+        finally:
+            schedule.os.environ.pop("CLAUDE_SESSION_URL", None)
+            if saved is not None:
+                schedule.os.environ["CLAUDE_SESSION_URL"] = saved
+        fake, proj = self.use([(7, 10, "OPEN")], agent_field=False)
+        with self.assertRaises(SystemExit):
+            self.claim(proj, 7)
+
+    def test_setup_creates_the_agent_field_once_and_names_the_status_options(self):
+        fake, _ = self.use([(7, 10, "OPEN")], agent_field=False)
+        lines = schedule.setup()
+        self.assertIn("field 'Agent': created", lines)
+        self.assertIn("Status for backlog: 'Todo'", lines)
+        self.assertIn("Status for ready: missing; add 'Ready' in the web UI", lines)
+        self.assertTrue(fake.agent_field)
+        writes = fake.writes
+        self.assertIn("field 'Agent': present", schedule.setup())
+        self.assertEqual(fake.writes, writes)
+
     def test_next_iterations_continue_the_titles_and_dates(self):
         its = [{"title": "Sprint 9", "start": "2026-12-28", "duration": 7}]
         self.assertEqual(schedule.next_iterations(its, 2),
@@ -329,13 +495,34 @@ class CheckTest(unittest.TestCase):
     def projects(self, nodes):
         schedule.graphql = lambda query, **v: {"user": {"projectsV2": {"nodes": nodes}}}
 
+    KIND = {"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"}, {"id": "b", "name": "Meta"},
+                                                   {"id": "c", "name": "Introspection"}]}
+    STATUS = {"id": "s", "name": "Status", "options": [{"id": "t", "name": "Todo"}, {"id": "p", "name": "In Progress"},
+                                                       {"id": "d", "name": "Done"}]}
+    AGENT = {"id": "g", "name": "Agent"}
+
+    def fields(self, *nodes):
+        return [{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [
+            {"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}, *nodes]}}]
+
     def test_all_resolve(self):
-        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}, {"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"}, {"id": "b", "name": "Meta"}, {"id": "c", "name": "Introspection"}]}]}}])
+        self.projects(self.fields(self.KIND, self.STATUS, self.AGENT))
+        self.assertEqual(schedule.check(), [])
+        # The queue's own option names resolve too, in any case.
+        self.projects(self.fields(self.KIND, self.AGENT, {"id": "s", "name": "Status", "options": [
+            {"id": "b", "name": "BACKLOG"}, {"id": "r", "name": "Ready"}, {"id": "p", "name": "In progress"},
+            {"id": "v", "name": "In review"}, {"id": "d", "name": "Done"}]}))
         self.assertEqual(schedule.check(), [])
 
+    def test_a_missing_status_option_or_agent_field(self):
+        self.projects(self.fields(self.KIND, {"id": "s", "name": "Status", "options": [{"id": "t", "name": "Todo"}]}))
+        self.assertEqual(schedule.check(), [f"field 'Agent' of project {schedule.TITLE!r}",
+                                            "option 'in progress' of field 'Status'", "option 'done' of field 'Status'"])
+
     def test_a_missing_kind_option(self):
-        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"},
-            {"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"}, {"id": "b", "name": "Meta"}]}]}}])
+        self.projects(self.fields({"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"},
+                                                                          {"id": "b", "name": "Meta"}]},
+                                  self.STATUS, self.AGENT))
         self.assertEqual(schedule.check(), ["option 'Introspection' of field 'Kind'"])
 
     def test_a_renamed_project_is_missing(self):
@@ -344,12 +531,12 @@ class CheckTest(unittest.TestCase):
 
     def test_a_missing_field(self):
         self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}]}}])
-        self.assertEqual(schedule.check(), [f"field 'Iteration' of project {schedule.TITLE!r}",
-                                            f"field 'Kind' of project {schedule.TITLE!r}"])
+        self.assertEqual(schedule.check(), [f"field {name!r} of project {schedule.TITLE!r}"
+                                            for name in ("Iteration", "Kind", "Status", "Agent")])
 
     def test_a_missing_repository(self):
         schedule.subprocess.run = lambda *a, **k: subprocess_result(1, "", "GraphQL: Could not resolve to a Repository")
-        self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}, {"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"}, {"id": "b", "name": "Meta"}, {"id": "c", "name": "Introspection"}]}]}}])
+        self.projects(self.fields(self.KIND, self.STATUS, self.AGENT))
         self.assertEqual(schedule.check(), [f"repository {schedule.OWNER}/{schedule.REPO}"])
 
     def test_no_network_is_an_error_not_a_missing_name(self):
@@ -379,7 +566,7 @@ class AuditTest(unittest.TestCase):
     def test_a_clean_schedule_lists_nothing(self):
         rows = [self.row(1, milestone="M1"), self.row(2, milestone="M1", epic=True)]
         found = schedule.audit(rows, [self.issue(1), self.issue(2)], self.NOW)
-        self.assertEqual(found, {"missing": [], "no_kind": [], "no_task": [], "conflicts": [], "stale": []})
+        self.assertEqual(found, {k: [] for k in schedule.AUDIT_NAMES})
 
     def test_an_issue_outside_the_project_is_missing(self):
         found = schedule.audit([self.row(1)], [self.issue(1), self.issue(7), self.issue(3)], self.NOW)
@@ -402,3 +589,29 @@ class AuditTest(unittest.TestCase):
                 self.issue(2, ["status:in-progress"], "2027-01-09T12:00:00Z"),
                 self.issue(3, [], "2027-01-01T00:00:00Z")]
         self.assertEqual(schedule.audit([], repo, self.NOW)["stale"], [1])
+
+    def test_stale_claims_by_status_count_pr_activity(self):
+        old, new = "2027-01-07T00:00:00Z", "2027-01-09T12:00:00Z"
+        rows = [self.row(1, queue="progress", updated=old, prs=[]),
+                self.row(2, queue="progress", updated=old, prs=[{"number": 9, "state": "OPEN", "updated": new}]),
+                self.row(3, queue="review", updated=old, prs=[]),
+                self.row(4, queue="backlog", updated=old)]
+        found = schedule.audit(rows, [self.issue(n, [], old) for n in (1, 2, 3, 4)], self.NOW)
+        self.assertEqual(found["stale"], [1])  # #3 waits on review, not on its agent
+
+    def test_queue_checks(self):
+        pr = lambda state: [{"number": 90, "state": state, "updated": None}]
+        rows = [self.row(1, queue="ready", blockers=[2]), self.row(2, queue="ready", labels=["decision"]),
+                self.row(3, queue="ready"),
+                self.row(4, queue="review", prs=pr("MERGED")), self.row(5, queue="review", prs=pr("OPEN")),
+                self.row(6, queue="progress", labels=["status:ready-for-review"], prs=[]),
+                self.row(7, queue="done"),
+                self.row(8, state="CLOSED", queue="progress"), self.row(9, state="CLOSED", queue="done"),
+                self.row(10, state="CLOSED", queue=None)]
+        found = schedule.audit(rows, [], self.NOW)
+        self.assertEqual(found["ready_blocked"], [1, 2])
+        self.assertEqual(found["review_no_pr"], [4, 6])
+        self.assertEqual(found["open_done"], [7])
+        self.assertEqual(found["closed_not_done"], [8, 10])
+        # A closed issue is in none of the open issues' checks.
+        self.assertNotIn(8, found["no_kind"] + [a for a, _ in found["conflicts"]])
