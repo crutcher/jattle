@@ -336,6 +336,9 @@ belongs to.
   entry was written (spill 013). Don't use `pkill`: `tools/shell/stop.sh NAME` stops processes by
   exact name, and `tools/shell/stop.sh -f PATTERN` by command line, skipping its own shell and its
   parents.
+  Since #1390 a hook, `tools/shell/guard_pkill.sh`, refuses such a Bash call and names `stop.sh`. It
+  reads the command's text, so a heredoc or quoted string that spells a kill command after `;`, `|`
+  or a backtick is refused too: write that text with a file tool and pass the file.
 
 ## Julia oracles
 
