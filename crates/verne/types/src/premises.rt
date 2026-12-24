@@ -2,9 +2,10 @@
 //! `sub_env` (`lemmas/GComplete2.antt`) takes them as premises; each check here decides one, and
 //! `lemmas/Premises.antt` takes its `true` to the premise.
 
-use crate::builtins::NO_SUPER;
+use crate::builtins::{NO_SUPER, TYPEOFBOTTOM};
+use crate::subtype::is_subtype;
 use crate::flags::decl_abstract;
-use crate::{Decl, NO_WRAPPER};
+use crate::{nominal_le, Decl, Node, Param, NO_WRAPPER};
 
 ghost { use Rattle.types.specs.Premises as sp };
 ghost { from native.List use length, drop };
@@ -78,6 +79,123 @@ pub fn one_inst(ds: &[Decl]) -> bool
         let w = ds[i].wrapper;
         let s = ds[i].sup;
         if !((w == NO_WRAPPER) | (s == NO_SUPER) | wrap_free(n, ds, w, s)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether handle `a` holds a `Nominal` (`sp.is_nominal_at`).
+fn is_nominal_at(store: &[Node], a: u32) -> bool
+    ensures { result ≡ sp.is_nominal_at store.now a }
+{
+    let i = a as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether handle `a` holds a `Union` (`sp.is_union_at`).
+fn is_union_at(store: &[Node], a: u32) -> bool
+    ensures { result ≡ sp.is_union_at store.now a }
+{
+    let i = a as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Union(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a declaration's parameter is canonical (`sp.param_ok`).
+fn param_ok(store: &[Node], ds: &[Decl], p: &Param) -> bool
+    ensures { result ≡ sp.param_ok store.now ds.now p.now }
+{
+    match p {
+        Param::Declared(d) => ((*d as usize) < ds.len()) & !nominal_le(ds, *d, TYPEOFBOTTOM),
+        Param::Ty(a) => ((*a as usize) < store.len()) & !is_nominal_at(store, *a),
+        _ => true,
+    }
+}
+
+/// Whether each of `ps` is canonical (`sp.params_all`).
+fn params_all(store: &[Node], ds: &[Decl], ps: &[Param]) -> bool
+    ensures { result ≡ sp.params_all store.now ds.now ps.now }
+{
+    let mut j: usize = 0;
+    while j < ps.len() {
+        if !param_ok(store, ds, &ps[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether every parameter of every declaration is canonical (`sp.params_ok_from`): a declared type
+/// isn't under `TypeofBottom`, and a type isn't a `Nominal`.
+pub fn params_ok(store: &[Node], ds: &[Decl]) -> bool
+    ensures { result ≡ sp.params_ok_from store.now ds.now ds.now }
+{
+    let mut i: usize = 0;
+    while i < ds.len() {
+        if !params_all(store, ds, &ds[i].params) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether no member of `ys` but the one at position `j` is under `m` (`sp.none_sub_but`).
+fn none_sub_but(store: &[Node], ds: &[Decl], m: u32, j: usize, ys: &[u32]) -> bool
+    ensures { result ≡ sp.none_sub_but store.now ds.now m j 0 ys.now }
+{
+    let mut k: usize = 0;
+    while k < ys.len() {
+        if (k != j) & is_subtype(store, ds, ys[k], m) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether no member of the union `xs` is a union, and none is under a `Nominal` one
+/// (`sp.union_ok_from`).
+fn union_ok(store: &[Node], ds: &[Decl], xs: &[u32]) -> bool
+    ensures { result ≡ sp.union_ok_from store.now ds.now xs.now 0 xs.now }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let x = xs[i];
+        if !(!is_union_at(store, x) & (!is_nominal_at(store, x) | none_sub_but(store, ds, x, i, xs))) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether every stored union is canonical (`sp.unions_canon_from`): two members or more, none a
+/// union, and none under a `Nominal` one, as `normal::union_of` builds them.
+pub fn unions_canon(store: &[Node], ds: &[Decl]) -> bool
+    ensures { result ≡ sp.unions_canon_from store.now ds.now store.now }
+{
+    let mut i: usize = 0;
+    while i < store.len() {
+        let ok = match &store[i] {
+            Node::Union(xs) => (xs.len() > 1) & union_ok(store, ds, xs),
+            _ => true,
+        };
+        if !ok {
             return false;
         }
         i += 1;
