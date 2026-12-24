@@ -160,16 +160,43 @@ pub fn intern_g(g: &mut Vec<GNode>, node: GNode) -> usize
     }
 }
 
-// ---- Well-scoped (`sg.scoped`)
+// ---- Checks over a term (`sg.check_at`): well-scoped, and free of a variable
 
-/// Whether each handle is well-scoped under `d` binders, with fuel `f` (`every` of `sg.scoped_at`).
-fn scoped_all(f: usize, g: &[GNode], xs: &[u32], d: usize) -> bool
+/// Which check (`sg.bvar_ok`, `sg.free_ok`).
+#[derive(Drop)]
+pub enum Check {
+    Scoped,
+    FreeOf(u32),
+}
+
+/// Whether a bound variable passes (`sg.bvar_ok`).
+fn bvar_ok(c: &Check, k: u32, d: usize) -> bool
+    ensures { result ≡ sg.bvar_ok c.now k d }
+{
+    match c {
+        Check::Scoped => (k as usize) < d,
+        Check::FreeOf(_) => true,
+    }
+}
+
+/// Whether a free variable passes (`sg.free_ok`).
+fn free_ok(c: &Check, i: u32) -> bool
+    ensures { result ≡ sg.free_ok c.now i }
+{
+    match c {
+        Check::Scoped => true,
+        Check::FreeOf(id) => i != *id,
+    }
+}
+
+/// Whether each handle passes under `d` binders, with fuel `f` (`every` of `sg.check_at`).
+fn check_all(f: usize, c: &Check, g: &[GNode], xs: &[u32], d: usize) -> bool
     requires { f + d < 2 ^ 33 }
-    ensures { result ≡ every (λ k. sg.scoped_at f g.now k d) xs.now }
+    ensures { result ≡ every (λ k. sg.check_at f c.now g.now k d) xs.now }
 {
     let mut i: usize = 0;
     while i < xs.len() {
-        if !scoped_at(f, g, xs[i], d) {
+        if !check_at(f, c, g, xs[i], d) {
             return false;
         }
         i += 1;
@@ -177,16 +204,16 @@ fn scoped_all(f: usize, g: &[GNode], xs: &[u32], d: usize) -> bool
     true
 }
 
-/// Whether each argument is well-scoped (`every` of `sg.arg_scoped`).
-fn scoped_args(f: usize, g: &[GNode], xs: &[GArg], d: usize) -> bool
+/// Whether each argument passes (`every` of `sg.arg_scoped`).
+fn check_args(f: usize, c: &Check, g: &[GNode], xs: &[GArg], d: usize) -> bool
     requires { f + d < 2 ^ 33 }
-    ensures { result ≡ every (sg.arg_scoped (λ k. sg.scoped_at f g.now k d)) xs.now }
+    ensures { result ≡ every (sg.arg_scoped (λ k. sg.check_at f c.now g.now k d)) xs.now }
 {
     let mut i: usize = 0;
     while i < xs.len() {
         match &xs[i] {
             GArg::GTy(t) => {
-                if !scoped_at(f, g, *t, d) {
+                if !check_at(f, c, g, *t, d) {
                     return false;
                 }
             }
@@ -197,10 +224,10 @@ fn scoped_args(f: usize, g: &[GNode], xs: &[GArg], d: usize) -> bool
     true
 }
 
-/// Whether handle `h` is well-scoped under `d` binders, with fuel `f` (`sg.scoped_at`).
-fn scoped_at(f: usize, g: &[GNode], h: u32, d: usize) -> bool
+/// Whether handle `h` passes check `c` under `d` binders, with fuel `f` (`sg.check_at`).
+fn check_at(f: usize, c: &Check, g: &[GNode], h: u32, d: usize) -> bool
     requires { f + d < 2 ^ 33 }
-    ensures { result ≡ sg.scoped_at f g.now h d }
+    ensures { result ≡ sg.check_at f c.now g.now h d }
 {
     if f == 0 {
         return false;
@@ -212,14 +239,14 @@ fn scoped_at(f: usize, g: &[GNode], h: u32, d: usize) -> bool
     let e = f - 1;
     match &g[i] {
         GNode::Closed(_) => true,
-        GNode::App(_, xs) => scoped_args(e, g, xs, d),
-        GNode::BVar(k) => (*k as usize) < d,
-        GNode::Free(_) => true,
-        GNode::All(_, l, u, b) => scoped_at(e, g, *l, d) && (scoped_at(e, g, *u, d) && scoped_at(e, g, *b, d + 1)),
-        GNode::GUnion(xs) => scoped_all(e, g, xs, d),
-        GNode::GTuple(xs) => scoped_all(e, g, xs, d),
-        GNode::GVararg(xs, t) => scoped_all(e, g, xs, d) && scoped_at(e, g, *t, d),
-        GNode::GTypeOf(a) => scoped_at(e, g, *a, d),
+        GNode::App(_, xs) => check_args(e, c, g, xs, d),
+        GNode::BVar(k) => bvar_ok(c, *k, d),
+        GNode::Free(v) => free_ok(c, *v),
+        GNode::All(_, l, u, b) => check_at(e, c, g, *l, d) && (check_at(e, c, g, *u, d) && check_at(e, c, g, *b, d + 1)),
+        GNode::GUnion(xs) => check_all(e, c, g, xs, d),
+        GNode::GTuple(xs) => check_all(e, c, g, xs, d),
+        GNode::GVararg(xs, t) => check_all(e, c, g, xs, d) && check_at(e, c, g, *t, d),
+        GNode::GTypeOf(a) => check_at(e, c, g, *a, d),
     }
 }
 
@@ -229,7 +256,15 @@ pub fn scoped(g: &[GNode], h: u32, d: u32) -> bool
     requires { length g.now < 2 ^ 32 }
     ensures { result ≡ sg.scoped g.now h d }
 {
-    scoped_at(g.len(), g, h, d as usize)
+    check_at(g.len(), &Check::Scoped, g, h, d as usize)
+}
+
+/// Whether the free variable `id` occurs nowhere in handle `h` (`sg.free_of`).
+pub fn free_of(g: &[GNode], h: u32, id: u32) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sg.free_of g.now h id }
+{
+    check_at(g.len(), &Check::FreeOf(id), g, h, 0)
 }
 
 // ---- Opening a binder (`sg.open_at`, an instance of `sg.rebuild_at`)
@@ -466,6 +501,43 @@ pub fn abstract_body(g: &mut Vec<GNode>, b: u32, id: u32) -> Option<u32>
     ensures { (sg.as_step result, g.new) ≡ sg.abstract_body g.old b id }
 {
     rebuild_at(g.len(), g, &Rewrite::Abstract(id), b, 0)
+}
+
+// ---- `Core.UnionAll(tv, body)` (`sg.union_all`, jltypes.c:1065)
+
+/// Whether handle `b` is the free variable `id` (`sg.free_at`).
+fn free_at(g: &[GNode], b: u32, id: u32) -> bool
+    ensures { result ≡ sg.free_at g.now b id }
+{
+    let i = b as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::Free(v) => *v == id,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// `UnionAll` of the free variable `id` (named `name`, with bounds `lb` and `ub`) over body `b`, as
+/// Julia makes it (`sg.union_all`): `ub` when the body is the variable, the body when the variable
+/// doesn't occur in it, else a new binder around the body with the variable abstracted. `None` when a
+/// new node's handle won't fit a `u32`.
+pub fn union_all(g: &mut Vec<GNode>, name: &[u8], lb: u32, ub: u32, id: u32, b: u32) -> Option<u32>
+    requires { length g.old < 2 ^ 32 }
+    ensures { (sg.as_step result, g.new) ≡ sg.union_all g.old name.now lb ub id b }
+{
+    if free_at(g, b, id) {
+        return Some(ub);
+    }
+    if free_of(g, b, id) {
+        return Some(b);
+    }
+    match abstract_body(g, b, id) {
+        Some(b2) => put_g(g, GNode::All(name.to_vec(), lb, ub, b2)),
+        None => None,
+    }
 }
 
 #[cfg(test)]

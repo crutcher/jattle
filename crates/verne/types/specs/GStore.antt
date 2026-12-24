@@ -15,7 +15,7 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from Rattle.types.types use gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym,
-    gstore-Rewrite, Open, Abstract
+    gstore-Rewrite, Open, Abstract, gstore-Check, Scoped, FreeOf
 from Rattle.types.specs.Instances use same_syms, same_bool
 from Rattle.types.specs use same_list
 from Rattle.facts.specs.Lemmas.Lists use same_by, every
@@ -61,35 +61,50 @@ find_g g n = find_by same_gnode g n 0
 abbrev pub intern_g : gstore-GNode → PSt (List gstore-GNode) ℕ
 intern_g n = intern_by same_gnode n
 
--- ---- Well-scoped: `BVar k` only under more than `k` binders
+-- ---- Checks over a term: every part passes, and each variable passes its test. Well-scoped (`BVar k`
+-- only under more than `k` binders) and free of a variable (`Free id` nowhere) are its instances, picked
+-- by the code's `Check`, as Rattle code takes no closures.
 
--- An argument's check, given the check `r` for types.
+-- An argument passes, given the test `r` for types.
 abbrev pub arg_scoped : (ℕ → Bool) → gstore-GArg → Bool
 arg_scoped r (GTy h) = r h
 arg_scoped r a = true
 
--- A node's check under `d` binders, given the check `r` for its parts (a handle, and the binders over
--- it). An `All`'s bounds are under the outer binders only; its body is under one more.
-abbrev pub node_scoped : (ℕ → ℕ → Bool) → gstore-GNode → ℕ → Bool
-node_scoped r (Closed a) d = true
-node_scoped r (App w xs) d = every (arg_scoped (λ k. r k d)) xs
-node_scoped r (BVar k) d = ltb k d
-node_scoped r (Free i) d = true
-node_scoped r (All n l u b) d = r l d && (r u d && r b (suc d))
-node_scoped r (GUnion xs) d = every (λ k. r k d) xs
-node_scoped r (GTuple xs) d = every (λ k. r k d) xs
-node_scoped r (GVararg xs t) d = every (λ k. r k d) xs && r t d
-node_scoped r (GTypeOf a) d = r a d
+-- A node passes under `d` binders, given the test `r` for its parts (a handle, and the binders over it),
+-- `bv` for a bound variable (its index and `d`) and `fv` for a free one. An `All`'s bounds are under the
+-- outer binders only; its body is under one more.
+abbrev pub node_all : (ℕ → ℕ → Bool) → (ℕ → ℕ → Bool) → (ℕ → Bool) → gstore-GNode → ℕ → Bool
+node_all r bv fv (Closed a) d = true
+node_all r bv fv (App w xs) d = every (arg_scoped (λ k. r k d)) xs
+node_all r bv fv (BVar k) d = bv k d
+node_all r bv fv (Free i) d = fv i
+node_all r bv fv (All n l u b) d = r l d && (r u d && r b (suc d))
+node_all r bv fv (GUnion xs) d = every (λ k. r k d) xs
+node_all r bv fv (GTuple xs) d = every (λ k. r k d) xs
+node_all r bv fv (GVararg xs t) d = every (λ k. r k d) xs && r t d
+node_all r bv fv (GTypeOf a) d = r a d
+
+abbrev pub bvar_ok : gstore-Check → ℕ → ℕ → Bool
+bvar_ok Scoped k d = ltb k d
+bvar_ok (FreeOf id) k d = true
+
+abbrev pub free_ok : gstore-Check → ℕ → Bool
+free_ok Scoped i = true
+free_ok (FreeOf id) i = not (eqb i id)
 
 -- With fuel `f`: a node's parts have smaller handles than it (they are interned first), so a store's
--- length is fuel enough. Running out, or a handle past the store, is not scoped.
-abbrev pub scoped_at : ℕ → List gstore-GNode → ℕ → ℕ → Bool
-scoped_at zero g h d = false
-scoped_at (suc f) g h d = elim (get_elem? g h) [ | some n ↦ node_scoped (λ k e. scoped_at f g k e) n d | none ↦ false ]
+-- length is fuel enough. Running out, or a handle past the store, fails the check.
+abbrev pub check_at : ℕ → gstore-Check → List gstore-GNode → ℕ → ℕ → Bool
+check_at zero c g h d = false
+check_at (suc f) c g h d = elim (get_elem? g h) [ | some n ↦ node_all (λ k e. check_at f c g k e) (bvar_ok c) (free_ok c) n d | none ↦ false ]
 
 -- Whether handle `h` is well-scoped under `d` binders (0 for a whole type).
 abbrev pub scoped : List gstore-GNode → ℕ → ℕ → Bool
-scoped g h d = scoped_at (length g) g h d
+scoped g h d = check_at (length g) Scoped g h d
+
+-- Whether `Free id` occurs nowhere in handle `h`.
+abbrev pub free_of : List gstore-GNode → ℕ → ℕ → Bool
+free_of g h id = check_at (length g) (FreeOf id) g h 0
 
 -- ---- Rebuilding a term (#1226's plan, layer 3): one traversal, of which opening, abstracting and
 -- substituting are instances. An `St` over the open store: a new node's handle must fit in a `u32` to
@@ -172,3 +187,21 @@ abstract_body g b id = rebuild (Abstract id) (length g) b 0 g
 abbrev pub as_step : {A : Type 0} → Option A → Step ⊤ A
 as_step (some a) = done a
 as_step none = stop tt
+
+-- ---- `Core.UnionAll(tv, body)` (jltypes.c:1065): `tv`'s upper bound when the body is `tv` itself,
+-- the body when `tv` doesn't occur in it, else a new binder (named `name`, with bounds `lb` and `ub`)
+-- around the body with `tv` abstracted. Two `TypeVar`s of one name and bounds give the same handle, as
+-- they give `===` `UnionAll`s in Julia.
+
+abbrev pub is_free : ℕ → gstore-GNode → Bool
+is_free id (Free i) = eqb i id
+is_free id n = false
+
+abbrev pub free_at : List gstore-GNode → ℕ → ℕ → Bool
+free_at g b id = elim (get_elem? g b) [ | some n ↦ is_free id n | none ↦ false ]
+
+abbrev pub union_all : List gstore-GNode → List ℕ → ℕ → ℕ → ℕ → ℕ → Step ⊤ ℕ × List gstore-GNode
+union_all g name lb ub id b =
+  cond (free_at g b id) (done ub, g)
+    (cond (free_of g b id) (done b, g)
+      (bind (λ s. abstract_body s b id) (λ b2. put_g (All name lb ub b2)) g))
