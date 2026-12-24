@@ -1,0 +1,379 @@
+-- `intern_pass` completes on bodies with type names (#1230 stage 2, layer 2).
+--
+-- Stage 1 (`GPass`) closed bodies of closed types, binders, tuples and `Vararg`s, which only put
+-- nodes. A type name applied to flat parameters (`App`, as `frag` allows) closes by looking its
+-- instance up, which stops when there is none. So the closing here takes, as a premise, that each
+-- type name's instance is found (`InstOk`, collected over the body by `AppsAt`); layer 3 proves it
+-- for the guess.
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, bind_step, each, Keeps, keeps-ret, keeps-bind, keeps-each
+from Rattle.facts.specs.Lemmas.Triple use TripleE, EscapeKept, triplee-ret, triplee-bind, triplee-conseq, triplee-carry
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌-◌, ◌+◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.types.types use Node, Tuple, Vararg, Nominal, Decl, Param, Ty, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
+    GTy, GInt, GBool, GSym, Closed, App, BVar, All, GTuple, GVararg, Intern, Find
+from Rattle.types.specs.GSets use put_a, fit_a, fail_a, close_node, close_arg, close_at, intern_node, intern_pass, param_at, instance_at
+from Rattle.types.specs.GMatch use frag, frag_node, flat_node, flat_arg, flat_args
+from Rattle.types.specs.Instances use instance_of
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.GIntern use Ext, ext-refl, ext-trans, Up, up-mono, Good, Bad, escape-of-ext, keeps-put-intern, keeps-close-intern,
+    good-prefix
+from Rattle.types.specs.Lemmas.GrowMem use GBelow, SBelow, ParamsBelow
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.GFind use HB, hb-up, CP, cp-up, EachB, eachb-up, close-refinds
+from Rattle.types.specs.Lemmas.GPass use put-ok, te-each, te-refind, plain, close-found, keeps-pass, keeps-inode, sbelow-cons, EnvBelow, Finds, FindsNode, FindsOpt, FindsPass
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+
+-- ---- A type name's parameters, closed
+
+abbrev pub flat_pn : List Node → List ℕ → gstore-GNode → Param
+flat_pn s σ (Closed c) = param_at s c
+flat_pn s σ (BVar k) = elim (get_elem? σ k) [ | some t ↦ param_at s t | none ↦ Ty 0 ]
+flat_pn s σ x = Ty 0
+
+abbrev pub flat_p : List Node → List gstore-GNode → List ℕ → gstore-GArg → Param
+flat_p s g σ (GTy k) = elim (get_elem? g k) [ | some x ↦ flat_pn s σ x | none ↦ Ty 0 ]
+flat_p s g σ (GInt v) = IntValue v
+flat_p s g σ (GBool b) = BoolValue b
+flat_p s g σ (GSym x) = SymValue x
+
+abbrev pub flat_ps : List Node → List gstore-GNode → List ℕ → List gstore-GArg → List Param
+flat_ps s g σ [] = []
+flat_ps s g σ (x ∷ xs) = flat_p s g σ x ∷ flat_ps s g σ xs
+
+-- A flat node closes to itself, or to its binder's value, and leaves the store.
+pub close-flat-node : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (n : ℕ) → n ≤ length σ
+    → (x : gstore-GNode) → flat_node n x ≡ true → (s : List Node)
+    → (c : ℕ) × (close_node Intern (λ k. close_at Intern f ds g σ k) ds σ x s ≡ (done c, s)) × (param_at s c ≡ flat_pn s σ x)
+close-flat-node f ds g σ n nl (Closed c) fx s = (c, refl, refl)
+close-flat-node f ds g σ n nl (BVar k) fx s =
+  let kn : k < n = grind (fx) in
+  let hs = has_some σ k (omega (kn, nl)) in
+  let e : close_node Intern (λ k2. close_at Intern f ds g σ k2) ds σ (BVar k) s ≡ (done hs.0, s) =
+    let X : Option ℕ → Step ⊤ ℕ × List Node = λ o. (elim o as (λ z. St (List Node) ⊤ ℕ) [ | some t ↦ ret t | none ↦ fail_a ]) s in
+    ap X hs.1 in
+  (hs.0, e, sym (ap (λ o. elim o [ | some t ↦ param_at s t | none ↦ Ty 0 ]) hs.1))
+close-flat-node f ds g σ n nl x fx s = absurd (grind (fx))
+
+pub close-flat-arg : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (n : ℕ) → n ≤ length σ
+    → (y : gstore-GArg) → flat_arg n g y ≡ true → (s : List Node)
+    → close_arg (λ k. close_at Intern (suc f) ds g σ k) y s ≡ (done (flat_p s g σ y), s)
+close-flat-arg f ds g σ n nl (GTy k) fl s = elim (dec_opt (get_elem? g k)) [
+  | inl y ↦
+    let fx : flat_node n y.0 ≡ true = sym (ap (λ o. elim o [ | some x ↦ flat_node n x | none ↦ false ]) y.1) ∙ fl in
+    let r = close-flat-node f ds g σ n nl y.0 fx s in
+    let e1 : close_at Intern (suc f) ds g σ k s ≡ (done r.0, s) =
+      ap (λ o. elim o [ | some x ↦ close_node Intern (λ k2. close_at Intern f ds g σ k2) ds σ x s | none ↦ (stop tt, s) ]) y.1 ∙ r.1 in
+    let e2 : flat_p s g σ (GTy k) ≡ flat_pn s σ y.0 = ap (λ o. elim o [ | some x ↦ flat_pn s σ x | none ↦ Ty 0 ]) y.1 in
+    let e3 : close_arg (λ k2. close_at Intern (suc f) ds g σ k2) (GTy k) s ≡ (done (param_at s r.0), s) =
+      ap (λ z. bind_step z (λ c s2. (done (param_at s2 c), s2))) e1 in
+    e3 ∙ ap (λ p. (done p, s)) (r.2 ∙ sym e2)
+  | inr n0 ↦ absurd (grind (fl, n0))
+]
+close-flat-arg f ds g σ n nl (GInt v) fl s = refl
+close-flat-arg f ds g σ n nl (GBool b) fl s = refl
+close-flat-arg f ds g σ n nl (GSym x) fl s = refl
+
+pub close-flat-args : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (n : ℕ) → n ≤ length σ
+    → (xs : List gstore-GArg) → flat_args n g xs ≡ true → (s : List Node)
+    → each (close_arg (λ k. close_at Intern (suc f) ds g σ k)) xs s ≡ (done (flat_ps s g σ xs), s)
+close-flat-args f ds g σ n nl [] fl s = refl
+close-flat-args f ds g σ n nl (y ∷ xs) fl s =
+  let R : gstore-GArg → St (List Node) ⊤ Param = close_arg (λ k. close_at Intern (suc f) ds g σ k) in
+  let e1 = close-flat-arg f ds g σ n nl y (and-l (flat_arg n g y) (flat_args n g xs) fl) s in
+  let e2 = close-flat-args f ds g σ n nl xs (and-r (flat_arg n g y) (flat_args n g xs) fl) s in
+  let s1 : each R (y ∷ xs) s ≡ bind (each R xs) (λ bs. ret (flat_p s g σ y ∷ bs)) s =
+    ap (λ z. bind_step z (λ b. bind (each R xs) (λ bs. ret (b ∷ bs)))) e1 in
+  s1 ∙ ap (λ z. bind_step z (λ bs. ret (flat_p s g σ y ∷ bs))) e2
+
+-- ---- The premise: each type name's instance is found
+
+-- What the closing keeps: `CP`, and the store grows from `S0`.
+abbrev pub CPE : List Node → ℕ → List ℕ → List Node → Type 0
+CPE S0 L0 σ s = CP L0 σ s × Ext S0 s
+
+pub cpe-up : (S0 : List Node) (L0 : ℕ) (σ : List ℕ) (s t : List Node) → CPE S0 L0 σ s → Ext s t → CPE S0 L0 σ t
+cpe-up S0 L0 σ s t p e = (cp-up L0 σ s t p.0 e, ext-trans S0 s t p.1 e)
+
+-- Under `σ`, in any good store grown from `S0` that holds the closing's parts, `w`'s instance with `xs` closed is a
+-- declaration that a node can name.
+abbrev pub InstOk : List Decl → List gstore-GNode → List ℕ → List Node → ℕ → ℕ → List gstore-GArg → Type 0
+InstOk ds g σ S0 L0 w xs = (s : List Node) → CPE S0 L0 σ s → Good ds s
+  → (d : ℕ) × (instance_of s ds w (flat_ps s g σ xs) ≡ some d) × (d < 2 ^ 32)
+
+abbrev pub AllT : (ℕ → Type 0) → List ℕ → Type 0
+AllT Q [] = ⊤
+AllT Q (x ∷ xs) = Q x × AllT Q xs
+
+abbrev pub apps_node : (ℕ → Type 0) → (ℕ → List gstore-GArg → Type 0) → gstore-GNode → Type 0
+apps_node R A (GTuple xs) = AllT R xs
+apps_node R A (GVararg xs t) = AllT R xs × R t
+apps_node R A (App w xs) = A w xs
+apps_node R A x = ⊤
+
+-- `A` at each type name of the body at `h`, in at most `f` steps.
+abbrev pub AppsAt : ℕ → (ℕ → List gstore-GArg → Type 0) → List gstore-GNode → ℕ → Type 0
+AppsAt zero A g h = ⊤
+AppsAt (suc f) A g h = elim (get_elem? g h) [ | some x ↦ apps_node (λ k. AppsAt f A g k) A x | none ↦ ⊤ ]
+
+pub allt-zip : (P : ℕ → Bool) (R : ℕ → Type 0) (xs : List ℕ) → all_by P xs ≡ true → AllT R xs → AllT (λ x. (P x ≡ true) × R x) xs
+allt-zip P R [] p r = tt
+allt-zip P R (x ∷ xs) p r = ((and-l (P x) (all_by P xs) p, r.0), allt-zip P R xs (and-r (P x) (all_by P xs) p) r.1)
+
+-- `te-each` with a premise of each element that is a type.
+pub te-eachT : (ds : List Decl) (Q : ℕ → Type 0) (P : List Node → Type 0) (B : ℕ → List Node → Type 0) (f : ℕ → St (List Node) ⊤ ℕ)
+    → ((s t : List Node) → P s → Ext s t → P t) → ((y : ℕ) (s t : List Node) → B y s → Ext s t → B y t)
+    → ((x : ℕ) → Keeps Ext (f x)) → ((x : ℕ) → Q x → TripleE (Bad ds) P (f x) (λ c t. B c t))
+    → (xs : List ℕ) → AllT Q xs → TripleE (Bad ds) P (each f xs) (λ cs t. P t × EachB B cs t)
+te-eachT ds Q P B f up bup kf tf [] qa = triplee-ret (Bad ds) P (λ cs t. P t × EachB B cs t) [] (λ s p. (p, tt))
+te-eachT ds Q P B f up bup kf tf (x ∷ xs) qa =
+  let ke : Keeps Ext (each f xs) = keeps-each Ext ext-refl ext-trans f kf xs in
+  let K : ℕ → St (List Node) ⊤ (List ℕ) = λ b. bind (each f xs) (λ bs. ret (b ∷ bs)) in
+  let kK : (b : ℕ) → Keeps Ext (K b) =
+    λ b. keeps-bind Ext ext-refl ext-trans (each f xs) (λ bs. ret (b ∷ bs)) ke (λ bs. keeps-ret {E = ⊤} Ext ext-refl (b ∷ bs)) in
+  let tm = triplee-carry (Bad ds) Ext P (λ s t p e. up s t p e) P (λ c t. B c t) (f x) (kf x) (tf x qa.0) in
+  let tk : (b : ℕ) → TripleE (Bad ds) (λ t. B b t × P t) (K b) (λ cs t. P t × EachB B cs t) = λ b.
+    let c = triplee-carry (Bad ds) Ext (λ t. B b t) (λ s t q e. bup b s t q e) P (λ bs t. P t × EachB B bs t) (each f xs) ke
+        (te-eachT ds Q P B f up bup kf tf xs qa.1) in
+    triplee-bind (Bad ds) (λ t. B b t × P t) (λ bs t. (P t × EachB B bs t) × B b t) (λ cs t. P t × EachB B cs t)
+      (each f xs) (λ bs. ret (b ∷ bs)) (λ bs. escape-of-ext ds (ret (b ∷ bs)) (keeps-ret {E = ⊤} Ext ext-refl (b ∷ bs)))
+      (triplee-conseq (Bad ds) (λ s. P s × B b s) (λ t. B b t × P t) (λ bs t. (P t × EachB B bs t) × B b t)
+        (λ bs t. (P t × EachB B bs t) × B b t) (each f xs) (λ s q. (q.1, q.0)) (λ a t r. r) c)
+      (λ bs. triplee-ret (Bad ds) (λ t. (P t × EachB B bs t) × B b t) (λ cs t. P t × EachB B cs t) (b ∷ bs)
+        (λ s q. (q.0.0, (q.1, q.0.1)))) in
+  triplee-conseq (Bad ds) (λ s. P s × P s) P (λ cs t. P t × EachB B cs t) (λ cs t. P t × EachB B cs t) (bind (f x) K)
+    (λ s p. (p, p)) (λ a t r. r)
+    (triplee-bind (Bad ds) (λ s. P s × P s) (λ c t. B c t × P t) (λ cs t. P t × EachB B cs t) (f x) K
+      (λ b. escape-of-ext ds (K b) (kK b)) tm tk)
+
+-- ---- Closing a fragment body
+
+pub close-app : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) (σ : List ℕ) (S0 : List Node) (L0 : ℕ) → n ≤ length σ
+    → (w : ℕ) (xs : List gstore-GArg) → flat_args n g xs ≡ true → InstOk ds g σ S0 L0 w xs
+    → TripleE (Bad ds) (CPE S0 L0 σ) (close_node Intern (λ k. close_at Intern (suc f) ds g σ k) ds σ (App w xs)) (λ c t. HB c t)
+close-app f ds g n σ S0 L0 nl w xs fl io s p =
+  let R : ℕ → St (List Node) ⊤ ℕ = λ k. close_at Intern (suc f) ds g σ k in
+  let ps : List Param = flat_ps s g σ xs in
+  let ea = close-flat-args f ds g σ n nl xs fl s in
+  let e0 : close_node Intern R ds σ (App w xs) s ≡ instance_at Intern ds w ps s =
+    ap (λ z. bind_step z (λ ps2. instance_at Intern ds w ps2)) ea in
+  let Res : Step ⊤ ℕ × List Node → Type 0 = λ z. ((b : ℕ) × (z.0 ≡ done b) × HB b z.1) ⊎ Bad ds z.1 in
+  elim (dec_opt (instance_of s ds w ps)) [
+  | inl y ↦ elim (dec (ltb y.0 (2 ^ 32))) [
+    | inl lt ↦
+      let e1 : instance_at Intern ds w ps s ≡ put_a Intern (Nominal y.0) s = grind (y.1, lt) in
+      subst Res (sym (e0 ∙ e1)) (put-ok ds (CPE S0 L0 σ) (Nominal y.0) s p)
+    | inr ge ↦
+      let e1 : instance_at Intern ds w ps s ≡ (stop tt, s) = grind (y.1, ge) in
+      subst Res (sym (e0 ∙ e1)) (inr (λ gs. let io2 = io s p gs in let dd : y.0 ≡ io2.0 = grind (y.1, io2.1) in absurd (grind (dd, io2.2, ge))))
+    ]
+  | inr n0 ↦
+    let e1 : instance_at Intern ds w ps s ≡ (stop tt, s) = grind (n0) in
+    subst Res (sym (e0 ∙ e1)) (inr (λ gs. let io2 = io s p gs in absurd (grind (n0, io2.1))))
+  ]
+
+pub close-frag-node : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (n : ℕ) (σ : List ℕ) (S0 : List Node) (L0 : ℕ) → n ≤ length σ
+    → ((k : ℕ) → frag f g n k ≡ true → AppsAt f (InstOk ds g σ S0 L0) g k
+        → TripleE (Bad ds) (CPE S0 L0 σ) (close_at Intern f ds g σ k) (λ c t. HB c t))
+    → (nd : gstore-GNode) → ((a : ℕ) → nd ≡ Closed a → a < L0) → frag_node (λ k. frag f g n k) (ltb 0 f) n g nd ≡ true
+    → apps_node (λ k. AppsAt f (InstOk ds g σ S0 L0) g k) (InstOk ds g σ S0 L0) nd
+    → TripleE (Bad ds) (CPE S0 L0 σ) (close_node Intern (λ k. close_at Intern f ds g σ k) ds σ nd) (λ c t. HB c t)
+close-frag-node f ds g n σ S0 L0 nl ih (Closed a) cl fx ap0 =
+  triplee-ret (Bad ds) (CPE S0 L0 σ) (λ c t. HB c t) a (λ s p. omega (cl a refl, p.0.0))
+close-frag-node f ds g n σ S0 L0 nl ih (BVar k) cl fx ap0 =
+  let kn : k < n = grind (fx) in
+  let hs = has_some σ k (omega (kn, nl)) in
+  let X : St (List Node) ⊤ ℕ = elim (get_elem? σ k) [ | some t ↦ ret t | none ↦ fail_a ] in
+  let eqX : X ≡ ret hs.0 = ap (λ o. elim o [ | some t ↦ ret t | none ↦ fail_a ]) hs.1 in
+  subst (λ m. TripleE (Bad ds) (CPE S0 L0 σ) m (λ c t. HB c t)) (sym eqX)
+    (triplee-ret (Bad ds) (CPE S0 L0 σ) (λ c t. HB c t) hs.0 (λ s p. p.0.1 k hs.0 hs.1))
+close-frag-node f ds g n σ S0 L0 nl ih (GTuple xs) cl fx ap0 =
+  let R : ℕ → St (List Node) ⊤ ℕ = λ k. close_at Intern f ds g σ k in
+  let Q : ℕ → Type 0 = λ k. (frag f g n k ≡ true) × AppsAt f (InstOk ds g σ S0 L0) g k in
+  triplee-bind (Bad ds) (CPE S0 L0 σ) (λ cs t. CPE S0 L0 σ t × EachB HB cs t) (λ c t. HB c t) (each R xs) (λ cs. put_a Intern (Tuple cs))
+    (λ cs. escape-of-ext ds (put_a Intern (Tuple cs)) (keeps-put-intern (Tuple cs)))
+    (te-eachT ds Q (CPE S0 L0 σ) HB R (cpe-up S0 L0 σ) hb-up (keeps-close-intern ds g σ f) (λ k q. ih k q.0 q.1) xs
+      (allt-zip (λ k. frag f g n k) (λ k. AppsAt f (InstOk ds g σ S0 L0) g k) xs fx ap0))
+    (λ cs. put-ok ds (λ t. CPE S0 L0 σ t × EachB HB cs t) (Tuple cs))
+close-frag-node f ds g n σ S0 L0 nl ih (GVararg xs u) cl fx ap0 =
+  let R : ℕ → St (List Node) ⊤ ℕ = λ k. close_at Intern f ds g σ k in
+  let Q : ℕ → Type 0 = λ k. (frag f g n k ≡ true) × AppsAt f (InstOk ds g σ S0 L0) g k in
+  let fa : all_by (λ k. frag f g n k) xs ≡ true = and-l (all_by (λ k. frag f g n k) xs) (frag f g n u) fx in
+  let fu : frag f g n u ≡ true = and-r (all_by (λ k. frag f g n k) xs) (frag f g n u) fx in
+  triplee-bind (Bad ds) (CPE S0 L0 σ) (λ cs t. CPE S0 L0 σ t × EachB HB cs t) (λ c t. HB c t) (each R xs)
+    (λ cs. bind (R u) (λ c. put_a Intern (Vararg cs c)))
+    (λ cs. escape-of-ext ds (bind (R u) (λ c. put_a Intern (Vararg cs c)))
+      (keeps-bind Ext ext-refl ext-trans (R u) (λ c. put_a Intern (Vararg cs c)) (keeps-close-intern ds g σ f u) (λ c. keeps-put-intern (Vararg cs c))))
+    (te-eachT ds Q (CPE S0 L0 σ) HB R (cpe-up S0 L0 σ) hb-up (keeps-close-intern ds g σ f) (λ k q. ih k q.0 q.1) xs
+      (allt-zip (λ k. frag f g n k) (λ k. AppsAt f (InstOk ds g σ S0 L0) g k) xs fa ap0.0))
+    (λ cs. triplee-bind (Bad ds) (λ t. CPE S0 L0 σ t × EachB HB cs t) (λ c t. HB c t) (λ c t. HB c t) (R u) (λ c. put_a Intern (Vararg cs c))
+      (λ c. escape-of-ext ds (put_a Intern (Vararg cs c)) (keeps-put-intern (Vararg cs c)))
+      (triplee-conseq (Bad ds) (CPE S0 L0 σ) (λ t. CPE S0 L0 σ t × EachB HB cs t) (λ c t. HB c t) (λ c t. HB c t) (R u) (λ s q. q.0) (λ c t r. r)
+        (ih u fu ap0.1))
+      (λ c. put-ok ds (λ t. HB c t) (Vararg cs c)))
+close-frag-node zero ds g n σ S0 L0 nl ih (App w xs) cl fx ap0 = absurd (grind (fx))
+close-frag-node (suc f) ds g n σ S0 L0 nl ih (App w xs) cl fx ap0 =
+  let fl : flat_args n g xs ≡ true = grind (fx) in
+  close-app f ds g n σ S0 L0 nl w xs fl ap0
+close-frag-node f ds g n σ S0 L0 nl ih nd cl fx ap0 = absurd (grind (fx))
+
+-- A fragment body whose type names' instances are found closes, or the store goes bad.
+pub close-frag : (ds : List Decl) (g : List gstore-GNode) (n : ℕ) (σ : List ℕ) (S0 : List Node) (L0 : ℕ) → GBelow g L0 → n ≤ length σ
+    → (f h : ℕ) → frag f g n h ≡ true → AppsAt f (InstOk ds g σ S0 L0) g h
+    → TripleE (Bad ds) (CPE S0 L0 σ) (close_at Intern f ds g σ h) (λ c t. HB c t)
+close-frag ds g n σ S0 L0 gb nl zero h fr ao = absurd (grind (fr))
+close-frag ds g n σ S0 L0 gb nl (suc f) h fr ao = λ s p. elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let R : ℕ → St (List Node) ⊤ ℕ = λ k. close_at Intern f ds g σ k in
+    let eqI : close_at Intern (suc f) ds g σ h s ≡ close_node Intern R ds σ y.0 s =
+      ap (λ o. elim o [ | some x ↦ close_node Intern R ds σ x s | none ↦ (stop tt, s) ]) y.1 in
+    let fx : frag_node (λ k. frag f g n k) (ltb 0 f) n g y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ frag_node (λ k. frag f g n k) (ltb 0 f) n g x | none ↦ false ]) y.1) ∙ fr in
+    let an : apps_node (λ k. AppsAt f (InstOk ds g σ S0 L0) g k) (InstOk ds g σ S0 L0) y.0 =
+      subst (λ o. elim o as (λ z. Type 0) [ | some x ↦ apps_node (λ k. AppsAt f (InstOk ds g σ S0 L0) g k) (InstOk ds g σ S0 L0) x | none ↦ ⊤ ]) y.1 ao in
+    let r = close-frag-node f ds g n σ S0 L0 nl (λ k fk ak. close-frag ds g n σ S0 L0 gb nl f k fk ak) y.0 (λ a ea. gb h a (y.1 ∙ ap some ea)) fx an s p in
+    subst (λ z. ((b : ℕ) × (z.0 ≡ done b) × HB b z.1) ⊎ Bad ds z.1) (sym eqI) r
+  | inr n0 ↦ absurd (grind (fr, n0))
+]
+
+-- ---- The pass over a run with a fragment body
+
+-- A run whose bounds have no type names and whose body is in the fragment, each over the binders
+-- before it.
+abbrev pub pass_fnode : (ℕ → List ℕ → ℕ → Bool) → ℕ → List gstore-GNode → ℕ → List ℕ → ℕ → gstore-GNode → Bool
+pass_fnode R f g n (t ∷ env) h (All x l u b) = plain f g n l && (plain f g n u && R (suc n) env b)
+pass_fnode R f g n [] h x = frag (suc f) g n h
+pass_fnode R f g n env h x = true
+
+abbrev pub pass_frag : ℕ → List gstore-GNode → ℕ → List ℕ → ℕ → Bool
+pass_frag zero g n env h = true
+pass_frag (suc f) g n env h = elim (get_elem? g h) [ | some x ↦ pass_fnode (λ n2 env2 h2. pass_frag f g n2 env2 h2) f g n env h x | none ↦ true ]
+
+-- `InstOk` at the body, under the binders' values pushed as the pass pushes them.
+abbrev pub apps_pnode : (List ℕ → List ℕ → ℕ → Type 0) → List Decl → List gstore-GNode → List Node → ℕ → ℕ → List ℕ → List ℕ → ℕ → gstore-GNode → Type 0
+apps_pnode R ds g S0 L0 f σ (t ∷ env) h (All x l u b) = R (t ∷ σ) env b
+apps_pnode R ds g S0 L0 f σ [] h x = AppsAt (suc f) (InstOk ds g σ S0 L0) g h
+apps_pnode R ds g S0 L0 f σ env h x = ⊤
+
+abbrev pub AppsPass : List Decl → List gstore-GNode → List Node → ℕ → ℕ → List ℕ → List ℕ → ℕ → Type 0
+AppsPass ds g S0 L0 zero σ env h = ⊤
+AppsPass ds g S0 L0 (suc f) σ env h = elim (get_elem? g h) [ | some x ↦ apps_pnode (λ σ2 env2 h2. AppsPass ds g S0 L0 f σ2 env2 h2) ds g S0 L0 f σ env h x | none ↦ ⊤ ]
+
+-- The closing of a fragment body, with what `Find` finds after it.
+pub close-found-frag : (ds : List Decl) (g : List gstore-GNode) (n : ℕ) (σ : List ℕ) (S0 : List Node) (L0 : ℕ) → DeclsOk ds → ParamsBelow ds L0
+    → GBelow g L0 → n ≤ length σ → (f h : ℕ) → frag f g n h ≡ true → AppsAt f (InstOk ds g σ S0 L0) g h
+    → TripleE (Bad ds) (CPE S0 L0 σ) (close_at Intern f ds g σ h)
+        (λ c t. HB c t × Up ds (λ G. close_at Find f ds g σ h G ≡ (done c, G)) t)
+close-found-frag ds g n σ S0 L0 ok pbd gb nl f h fr ao =
+  te-refind ds (CPE S0 L0 σ) (close_at Intern f ds g σ h) (close_at Find f ds g σ h) HB (keeps-close-intern ds g σ f h)
+    (close-frag ds g n σ S0 L0 gb nl f h fr ao) (λ G gG s p. close-refinds G ds gG ok L0 pbd g gb σ f h s p.0)
+
+-- One node of the pass, given the pass over the rest.
+pub pass-fnode-ok : (ds : List Decl) (g : List gstore-GNode) (S0 : List Node) (L0 : ℕ) → DeclsOk ds → ParamsBelow ds L0 → GBelow g L0 → (f : ℕ)
+    (R : List ℕ → List ℕ → ℕ → St (List Node) ⊤ ⊤) (RP : ℕ → List ℕ → ℕ → Bool) (RF : List Node → List ℕ → List ℕ → ℕ → Type 0)
+    (RA : List ℕ → List ℕ → ℕ → Type 0)
+    → ((σ2 env2 : List ℕ) (h2 : ℕ) → Keeps Ext (R σ2 env2 h2))
+    → ((σ2 env2 : List ℕ) (h2 n2 : ℕ) → n2 ≤ length σ2 → EnvBelow env2 L0 → RP n2 env2 h2 ≡ true → RA σ2 env2 h2
+        → TripleE (Bad ds) (CPE S0 L0 σ2) (R σ2 env2 h2) (λ w t. Up ds (λ G. RF G σ2 env2 h2) t))
+    → (n : ℕ) (σ env : List ℕ) (h : ℕ) (x : gstore-GNode) → n ≤ length σ → EnvBelow env L0 → pass_fnode RP f g n env h x ≡ true
+    → apps_pnode RA ds g S0 L0 f σ env h x
+    → TripleE (Bad ds) (CPE S0 L0 σ) (intern_node R f ds g σ env h x)
+        (λ w t. Up ds (λ G. FindsNode (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ env h x) t)
+pass-fnode-ok ds g S0 L0 ok pbd gb f R RP RF RA kr ih n σ (t ∷ env) h (All x l u b) nl eb pp an =
+  let pl : plain f g n l ≡ true = and-l (plain f g n l) (plain f g n u && RP (suc n) env b) pp in
+  let pr : (plain f g n u && RP (suc n) env b) ≡ true = and-r (plain f g n l) (plain f g n u && RP (suc n) env b) pp in
+  let pu : plain f g n u ≡ true = and-l (plain f g n u) (RP (suc n) env b) pr in
+  let pb : RP (suc n) env b ≡ true = and-r (plain f g n u) (RP (suc n) env b) pr in
+  let CL : St (List Node) ⊤ ℕ = close_at Intern f ds g σ l in
+  let CU : St (List Node) ⊤ ℕ = close_at Intern f ds g σ u in
+  let Ul : ℕ → List Node → Type 0 = λ c s. Up ds (λ G. close_at Find f ds g σ l G ≡ (done c, G)) s in
+  let Uu : ℕ → List Node → Type 0 = λ c s. Up ds (λ G. close_at Find f ds g σ u G ≡ (done c, G)) s in
+  let Post : ⊤ → List Node → Type 0 =
+    λ w s. Up ds (λ G. FindsNode (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ (t ∷ env) h (All x l u b)) s in
+  let tl = triplee-carry (Bad ds) Ext (CPE S0 L0 σ) (cpe-up S0 L0 σ) (CPE S0 L0 σ) (λ c s. HB c s × Ul c s) CL (keeps-close-intern ds g σ f l)
+      (triplee-conseq (Bad ds) (CP L0 σ) (CPE S0 L0 σ) (λ c s. HB c s × Ul c s) (λ c s. HB c s × Ul c s) CL (λ s q. q.0) (λ c s r. r)
+        (close-found ds g n σ L0 ok pbd gb nl f l pl)) in
+  let tb : (c : ℕ) → TripleE (Bad ds) (λ s. (HB c s × Ul c s) × CPE S0 L0 σ s) (bind CU (λ c2. R (t ∷ σ) env b)) Post = λ c.
+    let U2 : List Node → Type 0 = λ s. CPE S0 L0 σ s × Ul c s in
+    let tu = triplee-carry (Bad ds) Ext U2 (λ s s2 q e. (cpe-up S0 L0 σ s s2 q.0 e, up-mono ds (λ G. close_at Find f ds g σ l G ≡ (done c, G)) s s2 q.1 e))
+        (CPE S0 L0 σ) (λ c2 s. HB c2 s × Uu c2 s) CU (keeps-close-intern ds g σ f u) (triplee-conseq (Bad ds) (CP L0 σ) (CPE S0 L0 σ) (λ c s. HB c s × Uu c s) (λ c s. HB c s × Uu c s) CU (λ s q. q.0) (λ c s r. r)
+        (close-found ds g n σ L0 ok pbd gb nl f u pu)) in
+    triplee-bind (Bad ds) (λ s. (HB c s × Ul c s) × CPE S0 L0 σ s) (λ c2 s. (HB c2 s × Uu c2 s) × U2 s) Post CU (λ c2. R (t ∷ σ) env b)
+      (λ c2. escape-of-ext ds (R (t ∷ σ) env b) (kr (t ∷ σ) env b))
+      (triplee-conseq (Bad ds) (λ s. CPE S0 L0 σ s × U2 s) (λ s. (HB c s × Ul c s) × CPE S0 L0 σ s) (λ c2 s. (HB c2 s × Uu c2 s) × U2 s)
+        (λ c2 s. (HB c2 s × Uu c2 s) × U2 s) CU (λ s q. (q.1, (q.1, q.0.1))) (λ c2 s r. r) tu)
+      (λ c2.
+        let U3 : List Node → Type 0 = λ s. Ul c s × Uu c2 s in
+        let tR = triplee-carry (Bad ds) Ext U3
+            (λ s s2 q e. (up-mono ds (λ G. close_at Find f ds g σ l G ≡ (done c, G)) s s2 q.0 e,
+              up-mono ds (λ G. close_at Find f ds g σ u G ≡ (done c2, G)) s s2 q.1 e))
+            (CPE S0 L0 (t ∷ σ)) (λ w s. Up ds (λ G. RF G (t ∷ σ) env b) s) (R (t ∷ σ) env b) (kr (t ∷ σ) env b)
+            (ih (t ∷ σ) env b (suc n) (grind (nl)) (λ k y at. eb (suc k) y (grind (at))) pb an) in
+        triplee-conseq (Bad ds) (λ s. CPE S0 L0 (t ∷ σ) s × U3 s) (λ s. (HB c2 s × Uu c2 s) × U2 s)
+          (λ w s. Up ds (λ G. RF G (t ∷ σ) env b) s × U3 s) Post (R (t ∷ σ) env b)
+          (λ s q. ( ((q.1.0.0.0, sbelow-cons σ (length s) t q.1.0.0.1 (omega (eb 0 t refl, q.1.0.0.0))), q.1.0.1)
+                  , (q.1.1, q.0.1) ))
+          (λ w s r. λ G e gG. ((c, r.1.0 G e gG), (c2, r.1.1 G e gG), r.0 G e gG))
+          tR) in
+  triplee-bind (Bad ds) (CPE S0 L0 σ) (λ c s. (HB c s × Ul c s) × CPE S0 L0 σ s) Post CL (λ c. bind CU (λ c2. R (t ∷ σ) env b))
+    (λ c. escape-of-ext ds (bind CU (λ c2. R (t ∷ σ) env b))
+      (keeps-bind Ext ext-refl ext-trans CU (λ c2. R (t ∷ σ) env b) (keeps-close-intern ds g σ f u) (λ c2. kr (t ∷ σ) env b)))
+    (triplee-conseq (Bad ds) (λ s. CPE S0 L0 σ s × CPE S0 L0 σ s) (CPE S0 L0 σ) (λ c s. (HB c s × Ul c s) × CPE S0 L0 σ s)
+      (λ c s. (HB c s × Ul c s) × CPE S0 L0 σ s) CL (λ s p. (p, p)) (λ c s r. r) tl)
+    tb
+pass-fnode-ok ds g S0 L0 ok pbd gb f R RP RF RA kr ih n σ [] h x nl eb pp an =
+  let Q : ℕ → List Node → Type 0 = λ c s. HB c s × Up ds (λ G. close_at Find (suc f) ds g σ h G ≡ (done c, G)) s in
+  triplee-bind (Bad ds) (CPE S0 L0 σ) Q (λ w s. Up ds (λ G. FindsNode (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ [] h x) s)
+    (close_at Intern (suc f) ds g σ h) (λ c. ret tt) (λ c. escape-of-ext ds (ret tt) (keeps-ret {E = ⊤} Ext ext-refl tt))
+    (close-found-frag ds g n σ S0 L0 ok pbd gb nl (suc f) h pp an)
+    (λ c. triplee-ret (Bad ds) (Q c) (λ w s. Up ds (λ G. FindsNode (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ [] h x) s) tt
+      (λ s q G e gG. (c, q.1 G e gG)))
+pass-fnode-ok ds g S0 L0 ok pbd gb f R RP RF RA kr ih n σ env h x nl eb pp an =
+  triplee-ret (Bad ds) (CPE S0 L0 σ) (λ w s. Up ds (λ G. FindsNode (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ env h x) s) tt
+    (λ s p G e gG. tt)
+
+-- The pass over a run with a fragment body ends done, with each closing it made found by `Find` in
+-- every good store grown from where it ended; or the store goes bad.
+pub pass-frag : (ds : List Decl) (g : List gstore-GNode) (S0 : List Node) (L0 : ℕ) → DeclsOk ds → ParamsBelow ds L0 → GBelow g L0
+    → (f : ℕ) (σ env : List ℕ) (h n : ℕ) → n ≤ length σ → EnvBelow env L0 → pass_frag f g n env h ≡ true
+    → AppsPass ds g S0 L0 f σ env h
+    → TripleE (Bad ds) (CPE S0 L0 σ) (intern_pass f ds g σ env h) (λ w t. Up ds (λ G. FindsPass f G ds g σ env h) t)
+pass-frag ds g S0 L0 ok pbd gb zero σ env h n nl eb pp ap0 = λ s p. inl (tt, refl, λ G e gG. tt)
+pass-frag ds g S0 L0 ok pbd gb (suc f) σ env h n nl eb pp ap0 = λ s p. elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let R : List ℕ → List ℕ → ℕ → St (List Node) ⊤ ⊤ = λ σ2 env2 h2. intern_pass f ds g σ2 env2 h2 in
+    let RP : ℕ → List ℕ → ℕ → Bool = λ n2 env2 h2. pass_frag f g n2 env2 h2 in
+    let RF : List Node → List ℕ → List ℕ → ℕ → Type 0 = λ G σ2 env2 h2. FindsPass f G ds g σ2 env2 h2 in
+    let eqI : intern_pass (suc f) ds g σ env h s ≡ intern_node R f ds g σ env h y.0 s =
+      ap (λ o. elim o [ | some x ↦ intern_node R f ds g σ env h x s | none ↦ (done tt, s) ]) y.1 in
+    let pn : pass_fnode RP f g n env h y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ pass_fnode RP f g n env h x | none ↦ true ]) y.1) ∙ pp in
+    let RA : List ℕ → List ℕ → ℕ → Type 0 = λ σ2 env2 h2. AppsPass ds g S0 L0 f σ2 env2 h2 in
+    let an : apps_pnode RA ds g S0 L0 f σ env h y.0 =
+      subst (λ o. elim o as (λ z. Type 0) [ | some x ↦ apps_pnode RA ds g S0 L0 f σ env h x | none ↦ ⊤ ]) y.1 ap0 in
+    let r = pass-fnode-ok ds g S0 L0 ok pbd gb f R RP RF RA (λ σ2 env2 h2. keeps-pass ds g f σ2 env2 h2)
+        (λ σ2 env2 h2 n2 nl2 eb2 pp2 ap2. pass-frag ds g S0 L0 ok pbd gb f σ2 env2 h2 n2 nl2 eb2 pp2 ap2) n σ env h y.0 nl eb pn an s p in
+    let fe : (G : List Node) → FindsNode (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ env h y.0 → FindsPass (suc f) G ds g σ env h =
+      λ G q. subst (λ o. FindsOpt (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ env h o) (sym y.1) q in
+    let r2 : ((w : ⊤) × ((intern_node R f ds g σ env h y.0 s).0 ≡ done w)
+        × Up ds (λ G. FindsPass (suc f) G ds g σ env h) (intern_node R f ds g σ env h y.0 s).1)
+        ⊎ Bad ds (intern_node R f ds g σ env h y.0 s).1 = elim r [
+      | inl d ↦ inl (d.0, d.1, λ G e gG. fe G (d.2 G e gG))
+      | inr b ↦ inr b
+    ] in
+    subst (λ z. ((w : ⊤) × (z.0 ≡ done w) × Up ds (λ G. FindsPass (suc f) G ds g σ env h) z.1) ⊎ Bad ds z.1) (sym eqI) r2
+  | inr n0 ↦
+    let eqI : intern_pass (suc f) ds g σ env h s ≡ (done tt, s) =
+      ap (λ o. elim o [ | some x ↦ intern_node (λ σ2 env2 h2. intern_pass f ds g σ2 env2 h2) f ds g σ env h x s | none ↦ (done tt, s) ]) n0 in
+    let fe : (G : List Node) → FindsPass (suc f) G ds g σ env h =
+      λ G. subst (λ o. FindsOpt (λ σ2 env2 h2. FindsPass f G ds g σ2 env2 h2) f G ds g σ env h o) (sym n0) tt in
+    subst (λ z. ((w : ⊤) × (z.0 ≡ done w) × Up ds (λ G. FindsPass (suc f) G ds g σ env h) z.1) ⊎ Bad ds z.1) (sym eqI)
+      (inl (tt, refl, λ G e gG. fe G))
+]
