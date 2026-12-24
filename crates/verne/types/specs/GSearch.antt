@@ -12,6 +12,13 @@
 -- to be read afresh. A union inside a type name's parameters is left as it is (the match gives up
 -- there).
 --
+-- Layer 2 (#1384), the left side's choices: Julia's `forall_exists_subtype` (S:3602), which carries the
+-- environment from one left choice to the next. Within one try, each choice of the unions in a
+-- covariant position of the closed `a` is interned (`lchoose`) and matched against the chosen body on
+-- the constraints so far; a match that is done keeps its constraints, one that gives up adds none
+-- (`keep`, `left_at`). Then one `values` and one `try_env` against the whole `a`, so this is still
+-- sound by `try_env-ok`. At most `lb` left choices per try.
+--
 -- The classes (strategies/reach-for-the-class-hierarchy.md): the choice vector is a context read
 -- only (a Reader, passed down); a try's state is `CSt`, the trail and the scratch store, a facts `St`
 -- whose lists go by `each`; a new node is put into the store part alone (`zoom` through `store_lens`).
@@ -23,9 +30,9 @@ from std.Bool use cond, false
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use refl, ◌≡◌
-from Rattle.types.types use Node, Decl, gstore-GNode, GUnion, GTuple, GVararg, gsets-Verdict, GaveUp, Ty
+from Rattle.types.types use Node, Decl, gstore-GNode, GUnion, GTuple, GVararg, gsets-Verdict, GaveUp, Ty, Tuple, Vararg, Union, Intern
 from Rattle.types.specs.GStore use put_g
-from Rattle.types.specs.GSets use try_env
+from Rattle.types.specs.GSets use try_env, put_a
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 use Rattle.types.specs.GMatch as sm
@@ -55,7 +62,7 @@ abbrev pub choice_at : List ℕ → ℕ → ℕ
 choice_at cs i = elim (get_elem? cs i) [ | some c ↦ c | none ↦ 0 ]
 
 -- A union met: its member by the next choice, and its arity recorded. A choice past its members stops.
-abbrev pub pick_member : List ℕ → List ℕ → St CSt ⊤ ℕ
+abbrev pub pick_member : {X : Type 0} → List ℕ → List ℕ → St (List ℕ × X) ⊤ ℕ
 pick_member cs xs s = elim (get_elem? xs (choice_at cs (length s.0))) [
   | some m ↦ (done m, (s.0 ++ (length xs ∷ []), s.1))
   | none ↦ (stop tt, s)
@@ -95,15 +102,60 @@ next_at cs (n ∷ ar) = elim (next_at (tail0 cs) ar) [
   | none ↦ cond (ltb (suc (head0 cs)) n) (some (suc (head0 cs) ∷ [])) none
 ]
 
+-- ---- The left side's choices (layer 2, #1384)
+
+-- A left choice's state: the arities met, and the Stage A store the chosen left side is interned into.
+abbrev pub LSt : Type 0
+LSt = List ℕ × List Node
+
+abbrev pub lstore_lens : Lens LSt (List Node)
+lstore_lens = record {
+  get = λ s. s.1;
+  set = λ st s. (s.0, st);
+  get-set = λ st s. refl;
+  set-get = λ s. refl;
+  set-set = λ st st2 s. refl;
+}
+
+-- A node interned into the store.
+abbrev pub lput : Node → St LSt ⊤ ℕ
+lput n = zoom lstore_lens (put_a Intern n)
+
+-- Closed node `n` at handle `h` with its unions chosen, as `choose_node` does for the open body.
+abbrev pub lchoose_node : (ℕ → St LSt ⊤ ℕ) → List ℕ → ℕ → Node → St LSt ⊤ ℕ
+lchoose_node R cs h (Tuple xs) = bind (each R xs) (λ ys. lput (Tuple ys))
+lchoose_node R cs h (Vararg xs t) = bind (each R xs) (λ ys. bind (R t) (λ t2. lput (Vararg ys t2)))
+lchoose_node R cs h (Union xs) = bind (pick_member cs xs) (λ m. R m)
+lchoose_node R cs h n = ret h
+
+abbrev pub lchoose : ℕ → List ℕ → ℕ → St LSt ⊤ ℕ
+lchoose zero cs h s = (stop tt, s)
+lchoose (suc f) cs h s = elim (get_elem? s.1 h) [ | some n ↦ lchoose_node (λ k. lchoose f cs k) cs h n s | none ↦ (stop tt, s) ]
+
+-- A match's constraints when it is done; those before it when it gives up.
+abbrev pub keep : Step ⊤ ⊤ × sm.Cons → sm.Cons → sm.Cons
+keep (done u, c) c0 = c
+keep (stop e, c) c0 = c0
+
+-- The left side's choices from `lcs`, at most `k` of them: each chosen left side, interned, matched
+-- against `body`. The constraints of every match that is done accumulate, as Julia's
+-- `forall_exists_subtype` (S:3602) carries the environment from one left choice to the next.
+abbrev pub left_at : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → sm.Cons → sm.Cons × List Node
+left_at zero st ds g body a lcs c = (c, st)
+left_at (suc k) st ds g body a lcs c =
+  let l = lchoose (length st) lcs a ([], st) in
+  let c2 : sm.Cons = elim l.0 [ | done a2 ↦ keep (sm.match_at (length g) l.1.1 ds g false (Ty a2) body c) c | stop e ↦ c ] in
+  elim (next_at lcs l.1.0) [ | some l2 ↦ left_at k l.1.1 ds g body a l2 c2 | none ↦ (c2, l.1.1) ]
+
 -- ---- One try, and the search
 
--- `sub_env`'s guess for closed `a` against `body`, under a run with lower bounds `ls`, in open store `g`:
--- the match, then the values.
-abbrev pub guess_in : List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Step ⊤ (List ℕ) × List Node
-guess_in st ds g ls body a =
+-- The guess for closed `a` against `body`, under a run with lower bounds `ls`, in open store `g`: the
+-- left side's choices matched (`left_at`, at most `lb` of them, from no constraints), then the values.
+abbrev pub guess_in : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Step ⊤ (List ℕ) × List Node
+guess_in lb st ds g ls body a =
   let n = length ls in
-  let m = sm.match_at (length g) st ds g false (Ty a) body (replicate n none, replicate n []) in
-  elim m.0 [ | done u ↦ sm.values (length g) ds g m.1 ls [] [] st | stop e ↦ (stop tt, st) ]
+  let m = left_at lb st ds g body a [] (replicate n none, replicate n []) in
+  sm.values (length g) ds g m.0 ls [] [] m.1
 
 -- A guess checked against `b` in `g`; one that stopped gives up.
 abbrev pub check_guess : List Decl → List gstore-GNode → ℕ → ℕ → Step ⊤ (List ℕ) × List Node → gsets-Verdict × List Node
@@ -111,13 +163,13 @@ check_guess ds g a b (done env, st) = try_env st ds g env a b
 check_guess ds g a b (stop e, st) = (GaveUp, st)
 
 -- One try with the choices `cs`: its verdict, the store it leaves, and the arities it met.
-abbrev pub try_choice : List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → gsets-Verdict × List Node × List ℕ
-try_choice st ds g a b cs =
+abbrev pub try_choice : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → gsets-Verdict × List Node × List ℕ
+try_choice lb st ds g a b cs =
   let pb = sm.peel (length g) g b in
   let c = choose (length g) cs pb.1 ([], g) in
   elim c.0 [
     | done body ↦
-      let r = check_guess ds g a b (guess_in st ds c.1.1 pb.0 body a) in (r.0, r.1, c.1.0)
+      let r = check_guess ds g a b (guess_in lb st ds c.1.1 pb.0 body a) in (r.0, r.1, c.1.0)
     | stop e ↦ (GaveUp, st, c.1.0)
   ]
 
@@ -126,14 +178,15 @@ abbrev pub go_on : gsets-Verdict → List Node → (List Node → gsets-Verdict 
 go_on GaveUp st k = k st
 go_on v st k = (v, st)
 
--- Tries from the choices `cs`, at most `k` of them: the first verdict that isn't `GaveUp`, or `GaveUp`
--- when the choices or the tries are spent.
-abbrev pub search_at : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → gsets-Verdict × List Node
-search_at zero st ds g a b cs = (GaveUp, st)
-search_at (suc k) st ds g a b cs =
-  let t = try_choice st ds g a b cs in
-  go_on t.0 t.1 (λ s2. elim (next_at cs t.2) [ | some cs2 ↦ search_at k s2 ds g a b cs2 | none ↦ (GaveUp, s2) ])
+-- Tries from the choices `cs`, at most `k` of them, each with at most `lb` left choices: the first verdict
+-- that isn't `GaveUp`, or `GaveUp` when the choices or the tries are spent.
+abbrev pub search_at : ℕ → ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → gsets-Verdict × List Node
+search_at lb zero st ds g a b cs = (GaveUp, st)
+search_at lb (suc k) st ds g a b cs =
+  let t = try_choice lb st ds g a b cs in
+  go_on t.0 t.1 (λ s2. elim (next_at cs t.2) [ | some cs2 ↦ search_at lb k s2 ds g a b cs2 | none ↦ (GaveUp, s2) ])
 
--- `a <: b` by the search, from the first choices, with `budget` tries.
+-- `a <: b` by the search, from the first choices, with `budget` right choices and as many left choices
+-- in each.
 abbrev pub search : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
-search budget st ds g a b = search_at budget st ds g a b []
+search budget st ds g a b = search_at budget budget st ds g a b []
