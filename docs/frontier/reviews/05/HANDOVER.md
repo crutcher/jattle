@@ -40,6 +40,12 @@ An independent review of the draft (2026-12-24) had 27 findings. Four changed th
 *type leaf* copied, *identity* decided for plain types too, and bounds that nothing satisfies refused only when the answer
 depends on them. The others corrected the text.
 
+**Filed** on 2026-12-24, at the user's word: the fifteen bug candidates of [new-bugs.md](new-bugs.md), as #1137 to #1151,
+with an overview on #245, and comments with new forms on #540, #579 and #598. Every example in them was run on rc1.
+
+**The patched build with twelve fixes** (1.14.0-rc1.12) differs from the one measured (1.14.0-rc1.11) in `x^n` only. Its
+`src/` is the same, and the 38 held-out queries get the same answers.
+
 ## Not verified
 
 - **Not proved:** that `2k` copies of a repeated element are enough (proposal 3). `valuetest.jl` found no counterexample
@@ -65,13 +71,11 @@ depends on them. The others corrected the text.
 
 For the maintainer. The RFC gives a suggestion for each.
 
-1. The eleven new cases of ADR 0001, and the three that extend 0004, 0005 and 0006 (proposal 5). Each needs an
-   `upstream-julia` issue.
-2. Filing the fifteen bug candidates of [new-bugs.md](new-bugs.md), and the new forms of #540, #579 and #598. None is
-   filed. Only *offset* has an upstream report, JuliaLang/julia#39099.
-3. Two choices that ADR 0001 leaves open: copying *type leaf*, the one known wrong yes, and refusing bounds that nothing
+1. The eleven new cases of ADR 0001, and the three that extend 0004, 0005 and 0006 (proposal 5). Their
+   `upstream-julia` issues are filed.
+2. Two choices that ADR 0001 leaves open: copying *type leaf*, the one known wrong yes, and refusing bounds that nothing
    satisfies.
-4. The SPEC.md amendment and #28's checklist (proposal 1).
+3. The SPEC.md amendment and #28's checklist (proposal 1).
 
 ## Cleanup
 

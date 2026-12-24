@@ -12,7 +12,7 @@ nice -n 19 taskset -c 16-31 julia +1.14.0-rc1 -O1 --startup-file=no table.jl
 | File | What it says |
 |---|---|
 | [gives-up.md](gives-up.md) | Every place where rc1's `<:` takes a shortcut or stops looking, how often real types meet it, and what Verne does there |
-| [new-bugs.md](new-bugs.md) | Fifteen bug candidates found on the way, thirteen in `<:` and two in dispatch, and new forms of #540, #579 and #598. Not filed |
+| [new-bugs.md](new-bugs.md) | Fifteen bug candidates found on the way, thirteen in `<:` and two in dispatch, and new forms of #540, #579 and #598. Filed as #1137 to #1151 |
 | [meet-regression.md](meet-regression.md) | #915: cause, first bad commit, versions, how often |
 
 **Scripts and results**

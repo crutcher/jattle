@@ -180,7 +180,8 @@ alternatives to those shortcuts change almost nothing on real types.
 **Where rc1's answers are wrong.** [heldout/cases.jl](../reviews/05/heldout/cases.jl) holds 38 queries: the
 reproducers of #540, #579, #598, #915 and #926, JuliaLang/julia#62464, new candidates, and controls. Each has its
 right answer, with a check that asks only queries the bugs don't touch. The first review's model, unchanged, gives
-rc1's answer on all of them. Names in italics are in [new-bugs.md](../reviews/05/new-bugs.md).
+rc1's answer on all of them. Names in italics are in [new-bugs.md](../reviews/05/new-bugs.md). They were filed on
+2026-12-24, as #1137 to #1151.
 
 | rc1's answer | Queries | Cause | Wrong since |
 |---|---|---|---|
@@ -368,28 +369,28 @@ site; OOPSLA 2018 from the project page fzn.fr/projects/lambdajulia).*
 
    | rc1's answer | Queries | Choice | Why | ADR 0001 | Class |
    |---|---|---|---|---|---|
-   | Wrong, no variables | 540, 579, 598, *32 members* | Fix: set inclusion | #541, as today | Cases 0004–0006; *32 members* extends 0006 | Exact |
+   | Wrong, no variables | 540, 579, 598, *32 members* (#1147) | Fix: set inclusion | #541, as today | Cases 0004–0006; *32 members* extends 0006 | Exact |
    | The causes of 540, with variables | 540, four forms | Fix: number a choice by its place in the type, and compare enough copies of a repeated element | The same causes and the same right answers as without variables. Plain unions show them | Extends 0004 | Exact |
    | Incomplete: no split by length | 579 with a `where` in the element | Fix: ask the lengths apart | Case 0005 already decides it, and real signatures meet it | Extends 0005 | Exact |
-   | Unsound: a wrong yes | 926, *scope*, *any length* | Fix | Julia documents that `L <: R` and `v isa L` imply `v isa R` (`base/operators.jl:5-26`), or a call runs outside its bounds (926) | Three new cases | Exact |
-   | Unsound on purpose | *type leaf* | Copy | rc1's source calls `Type{X}` "quasi-concrete" (`subtype.c:1467-1469`). Every `X` has an equal of another kind: for `Int` it is `Union{T,S} where {T<:Int,S<:Int}`. So a fix would make `Tuple{Type{Int},Type{Int}} <: (Tuple{T,T} where T)` false, which every Julia calls true. A direct call isn't affected | None | Exact |
+   | Unsound: a wrong yes | 926, *scope* (#1137), *any length* (#1139) | Fix | Julia documents that `L <: R` and `v isa L` imply `v isa R` (`base/operators.jl:5-26`), or a call runs outside its bounds (926) | Three new cases | Exact |
+   | Unsound on purpose | *type leaf* (#1140) | Copy | rc1's source calls `Type{X}` "quasi-concrete" (`subtype.c:1469`). Every `X` has an equal of another kind: for `Int` it is `Union{T,S} where {T<:Int,S<:Int}`. So a fix would make `Tuple{Type{Int},Type{Int}} <: (Tuple{T,T} where T)` false, which every Julia calls true. A direct call isn't affected, and `isa` isn't contradicted: no tuple is a `Tuple{Type{Int},Type{Int}}` | None | Exact |
    | Bounds that nothing satisfies | `where {Int<:T<:String}` and the like | Refuse, when the answer depends on them | Open to argument. On JuliaLang/julia#24179 one maintainer called an error right (2017), another the check unnecessary (2022). rc1 itself calls some such methods and refuses others (Evidence). A give-up agrees with whatever upstream decides. It's one closed query on the declared bounds. Bounds that mention another variable are #926's, and a variable that the body doesn't use is left out, as Julia's `UnionAll` leaves it out | None | Refused |
-   | Unsound, and a right answer needs more | *offset* | Refuse | Bounds would have to hold "a length plus a number". It's met once in rc1's tests and never on real types | None | Refused |
+   | Unsound, and a right answer needs more | *offset* (#1138) | Refuse | Bounds would have to hold "a length plus a number". It's met once in rc1's tests and never on real types | None | Refused |
    | Regressed since 1.13 | 915 | Fix | 1.13.5's answer is the obvious one | One new case | Exact |
-   | An exception | *throws* | Refuse | 1.13.5 rightly says yes. The search would have to carry a type that can't be made. No real pair needs it | None | Refused |
-   | Incomplete: a cut in the search | *four choices*, *unchanged*, *concrete flag* | Fix | The answer changes with the order or the number of a union's members, which the types don't have. The complete search is simpler to state | Three new cases | Exact |
-   | Incomplete: outside the search | JuliaLang/julia#62464, the two diagonal ones, *order*, *spelling*, 598 with a variable on the right | Copy | ADR 0001 allows a fix and doesn't require one. Four have no known repair. *order* and 598 have one, and no real pair needs it | None | Exact |
-   | Depends on which object a type is | *identity* | Fix: equal types are one object | rc1 gives both answers in one session, so there is none to copy | One new case | Exact |
+   | An exception | *throws* (#1148) | Refuse | 1.13.5 rightly says yes. The search would have to carry a type that can't be made. No real pair needs it | None | Refused |
+   | Incomplete: a cut in the search | *four choices* (#1143), *unchanged* (#1145), *concrete flag* (#1144) | Fix | The answer changes with the order or the number of a union's members, which the types don't have. The complete search is simpler to state | Three new cases | Exact |
+   | Incomplete: outside the search | JuliaLang/julia#62464, the two diagonal ones, *order* (#1146), *spelling* (#1142), 598 with a variable on the right | Copy | ADR 0001 allows a fix and doesn't require one. Four have no known repair. *order* and 598 have one, and no real pair needs it | None | Exact |
+   | Depends on which object a type is | *identity* (#1141) | Fix: equal types are one object | rc1 gives both answers in one session, so there is none to copy | One new case | Exact |
    | A static parameter outside its bound | #944 | Fix, as 1.13.5 has it (proposal 8) | The method's own `where` clause says so | One new case | Exact |
-   | A static parameter that depends on the compiler, or on earlier calls | #930, *history* | Fix: from the value, and from the call's own signature (proposal 8) | rc1 gives two answers to one program | RFC 06 has #930's; *history*: one new case | Exact |
-   | A crash | *crash*, *counter* | *crash* has bounds that nothing satisfies: refuse. *counter*: answer | A crash can't be copied. Here the counters are natural numbers, and the answer takes 132,006 steps | *counter*: one new case | Refused; Exact |
+   | A static parameter that depends on the compiler, or on earlier calls | #930, *history* (#1151) | Fix: from the value, and from the call's own signature (proposal 8) | rc1 gives two answers to one program | RFC 06 has #930's; *history*: one new case | Exact |
+   | A crash | *crash* (#1150), *counter* (#1149) | *crash* has bounds that nothing satisfies: refuse. *counter*: answer | A crash can't be copied. Here the counters are natural numbers, and the answer takes 132,006 steps | *counter*: one new case | Refused; Exact |
    | Slow | No limit in rc1 | Refuse after 1,000,000 steps | | None | Refused |
 
    - *The ADR cases.* Eleven new ones, one for each mechanism: bounds not compared again (926); the diagonal check
      against a variable out of scope; `Any` taken for a length; the meet node (915); the three cuts; equal types as
      one object; the counter that wraps; static parameters outside their bounds (944), and those left by an earlier
-     call. Three more extend a case: 0004, 0005 and 0006. Each needs an `upstream-julia` issue. #915, #926 and #944
-     exist.
+     call. Three more extend a case: 0004, 0005 and 0006. All have their `upstream-julia` issues: #915, #926 and #944,
+     and those of the table.
    - *What the fixes cost in fidelity.* On the 3,917,780 real pairs they change five answers, all from
      no to yes, and no static parameter. All are among the unions of signatures, for `kron`, `kron!`, `hcat` and
      `vcat`. In each, rc1 puts every part of the left side below the right side, but not the whole. On rc1's own tests
@@ -827,7 +828,7 @@ Two spikes were planned. The review ran the first and scoped the second.
   search-shaped. The real risk is that someone reads "declarative relation" as set inclusion, as #541 did
   for Stage A, and builds a development on the scale of `types/lemmas/Atoms.antt` on it.
 - **Copy, fix or refuse (proposal 5): before `sub_env`'s spec is written,** at M9's first layer. Nothing before M9
-  asks an open query. The ADR cases can be opened earlier, one by one, as their upstream issues are filed.
+  asks an open query. The ADR cases can be opened earlier, one by one. Their issues are filed.
 - **Which Julia `sub_env` transcribes: before transcription starts,** with RFC 08. 1.14.0-rc1 or 1.14.0
   final (`docs/SPEC.md:15`): `subtype.c` was still changing weekly up to the tag. The patched build needs no other
   spec (proposal 5).
@@ -837,8 +838,8 @@ Two spikes were planned. The review ran the first and scoped the second.
 ## Open questions
 
 - **The new ADR 0001 cases of proposal 5:** open them? (Suggested: yes, one for each mechanism, at the latest with
-  `sub_env`.) Each needs an `upstream-julia` issue, and filing is the maintainer's call. The reproducers are in
-  [new-bugs.md](../reviews/05/new-bugs.md).
+  `sub_env`.) Their
+  `upstream-julia` issues are filed, each with a tested reproducer (#1137 to #1151; overview on #245).
 - **Which reference?** RFC 08 decides. It changes the ledger here, not the spec.
 - **Should a yes whose environment fails the check be refused?** It would make soundness unconditional: no theorem
   about the search is needed. On compiled calls with concrete argument types it would refuse
@@ -894,8 +895,8 @@ Two spikes were planned. The review ran the first and scoped the second.
 
 A SPEC.md amendment, and a rewrite of #28's checklist naming 1.14's `subtype.c` as the target and the
 2018 rules as the shape. Also: an issue for closed instance declarations, linked from #27's `Vector{Any}`
-item; #692 restated as the one-sided contract; and the ADR 0001 cases of proposal 5. Each needs an
-`upstream-julia` issue, at the maintainer's word.
+item; #692 restated as the one-sided contract; and the ADR 0001 cases of proposal 5, whose
+`upstream-julia` issues are filed.
 
 Quick fixes that can land at once:
 - Reword #101's item: julia-sub is a starting fragment, not "the completeness fragment". It has no
