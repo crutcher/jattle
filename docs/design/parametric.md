@@ -207,7 +207,7 @@ GNode = Closed(h)                      -- a Stage A handle; the only form of a v
 - **Fuel.** Instantiating supertypes during a query grows the store, which breaks a `deep store`-style bound. Comparing (handle, environment) closures avoids that. Expansive supertypes (#1198) need care.
 - **Recursive supertypes.** `struct V <: AbstractVector{V}` breaks `DeclsOk`'s "supertype first" order.
 - **`memG` is a relation.** Stage A's Bool-valued membership lemmas don't carry over, and the witness lemma needs fresh types (skolems).
-- **Normal forms with variables** need `<:` with variables. A `GaveUp` leaves a union unmerged, so its printing and `===` may differ from Julia's.
+- **Normal forms with variables** need `<:` with variables. A `GaveUp` refuses the whole union rather than leaving it unmerged (#1367), so a normal form is Julia's or refused, and `===` is never wrong.
 - **History-dependent printing** (RFC 05 proposal 13) needs a seed table of Base's spellings.
 - **Static parameters:** #930, #944, #979 and #1151 stay open.
 - **Upstream.** Every wrong answer the probes for this survey met is already filed. One gap could be filed upstream as a documentation issue rather than a bug: the devdocs' "Diagonal types" omits the declared-lower-bound exception (#26453's deliberate fix). `f(x::T, y::T) where {T>:Integer} = T; f(1, 2)` dispatches, then throws `UndefVarError: T not defined in static parameter matching`.

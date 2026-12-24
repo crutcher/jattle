@@ -93,4 +93,12 @@ What `types` claims, and how each claim stands (#369; the format is `tools/pytho
 | `types.gnormal-concrete_g` | `gnormal::concrete_g` is `GNormal.concrete_g`: a closed concrete type | proved: `concrete_g` | |
 | `types.gnormal-may_substitute` | `gnormal::may_substitute` is `GNormal.may_substitute`, Julia's `may_substitute_ub` (jltypes.c:2239) | proved: `may_substitute` | `types.gnormal-walk_occurs`, `types.gnormal-concrete_g` |
 | `types.gnormal-substitutable` | `gnormal::substitutable` is `GNormal.substitutable`: when `normalize_unionalls` makes a `UnionAll` its body at its upper bound (J:2303) | proved: `substitutable` | `types.gnormal-may_substitute` |
+| `types.gunion-rewrap` | `gunion::rewrap` is `GUnion.rewrap`, Julia's `jl_rewrap_unionall` | proved: `rewrap` | `types.gstore-no_free` |
+| `types.gunion-flatten_g` | `gunion::flatten_g` is `GUnion.flatten_g`, Julia's `flatten_type_union` with `widen` | proved: `flatten_g` | `types.gunion-rewrap`, `types.gstore-copy_node` |
+| `types.gunion-drop_g` | `gunion::drop_g` is `GUnion.drop_g`, the drop pass of Julia's `jl_type_union` by `simple_subtype`, giving up where a `<:` with a binder on the left is needed | proved: `drop_g` | `types.gstore-no_free`, `types.gshow-closed_any`, `types.gshow-closed_bottom` |
+| `types.gunion-julia` | `flatten_g` and `drop_g` give Julia 1.14's members and drops (`Base.uniontypes`), or give up | checked: `flattens_as_julia`, `drops_as_julia` | `types.gunion-flatten_g`, `types.gunion-drop_g` |
+| `types.gstore-no_free` | `gstore::no_free` is `GStore.no_free`: no free variable in a term | proved: `no_free` | |
+| `types.gstore-copy_node` | `gstore::copy_node` gives its node back | proved: `copy_node` | |
+| `types.gshow-closed_any` | `gshow::closed_any` is `GShow.g_any` | proved: `closed_any` | |
+| `types.gshow-closed_bottom` | `gshow::closed_bottom` is `GShow.g_bottom` | proved: `closed_bottom` | |
 | `types.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |

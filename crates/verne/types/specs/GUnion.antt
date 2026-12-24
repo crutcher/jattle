@@ -1,0 +1,189 @@
+-- Unions with variables (#1367, layer 2 of #1228; docs/design/parametric.md §6): Julia 1.14's
+-- `jl_type_union` (jltypes.c:780) over the open store, as `Normal.union_of` is over Stage A's. This
+-- part has the flattening, with the widening (`flatten_type_union`, J:655; `jl_rewrap_unionall`,
+-- J:1797), and the drop pass (`simple_subtype`, J:696, run on every ordered pair, J:801).
+--
+-- Refuse rather than guess. Where a step needs a `<:` that this stage can't decide yet, the answer is
+-- `none`, "gave up", never a guess: a wrong `===` is worse than a refusal. The undecided `<:` is
+-- between two members without free variables of which the left holds a binder, as in
+-- `Union{Vector{T} where T, Vector{Int}}`, or of which the right holds one that `GMatch.sub_env` can't
+-- settle. Such unions give up until `∀` on the left lands (#1231).
+--
+-- A free variable's bounds are in `tv`, by its identity (as `GShow` takes them: name, lower bound,
+-- upper bound). Handle equality is `===`: the open store is interned, and a binder holds its
+-- variable's name (`GStore`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from RattleGenerated.Prelude use ⊤
+from Rattle.types.types use Node, Union, Decl, gstore-GNode, Closed, All, GUnion, BVar, Free, gsets-Verdict, Yes, No, GaveUp
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, bind_step, each
+from Rattle.types.specs.GStore use put_g, avoids, open_body, no_free
+from Rattle.types.specs.GShow use g_any, g_bottom
+from Rattle.types.specs.GSets use leaf_lb
+from Rattle.types.specs.GMatch use peel, sub_env
+from Rattle.types.specs.Fast use fast_sub
+
+-- ---- 1. Rewrapping (`jl_rewrap_unionall`)
+
+abbrev pub is_bvar : ℕ → gstore-GNode → Bool
+is_bvar j (BVar k) = eqb k j
+is_bvar j n = false
+
+-- Whether handle `h` is the variable of binder `j`.
+abbrev pub bvar_at : List gstore-GNode → ℕ → ℕ → Bool
+bvar_at g h j = elim (get_elem? g h) [ | some n ↦ is_bvar j n | none ↦ false ]
+
+-- `t`, from under a binder (named `n`, with bounds `l` and `u`), taken out of it: the upper bound for
+-- the variable alone, `t` one binder out when the variable doesn't occur in it, else the binder around
+-- `t`. Past the variable alone, a store of 2^32 nodes stops.
+abbrev pub strip : List ℕ → ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+strip n l u t g =
+  cond (bvar_at g t 0) (done u, g)
+    (cond (not (ltb (length g) (2 ^ 32))) (stop tt, g)
+      (cond (avoids g t 0) (open_body g t u) (put_g (All n l u t) g)))
+
+-- `t` taken out of the run of binders at the node `m` (at handle `e`), the innermost first; `r` does so
+-- for the body.
+abbrev pub rewrap_node : (ℕ → St (List gstore-GNode) ⊤ ℕ) → ℕ → gstore-GNode → St (List gstore-GNode) ⊤ ℕ
+rewrap_node r t (All n l u b) = bind (r b) (λ t2. strip n l u t2)
+rewrap_node r t m = ret t
+
+-- With fuel `f`; running out, or a handle past the store, stops.
+abbrev pub rewrap_at : ℕ → ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+rewrap_at zero t e g = (stop tt, g)
+rewrap_at (suc f) t e g = elim (get_elem? g e) [ | some m ↦ rewrap_node (λ b. rewrap_at f t b) t m g | none ↦ (stop tt, g) ]
+
+-- `t`, a part of the body under `e`'s binders, wrapped in them.
+abbrev pub rewrap : ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+rewrap t e g = rewrap_at (length g) t e g
+
+-- ---- 2. Flattening (`flatten_type_union`, with `widen`)
+
+-- Handles, each flattened by `r` and appended to `acc`.
+abbrev pub flat_list : (ℕ → St (List gstore-GNode) ⊤ (List ℕ)) → List ℕ → List ℕ → St (List gstore-GNode) ⊤ (List ℕ)
+flat_list r [] acc g = (done acc, g)
+flat_list r (x ∷ xs) acc g = bind_step (r x g) (λ ys. flat_list r xs (acc ++ ys))
+
+-- A Stage A type's members as open nodes: a union's members, else the type itself (at `h`).
+abbrev pub members_node : ℕ → Node → St (List gstore-GNode) ⊤ (List ℕ)
+members_node h (Union xs) = each (λ x. put_g (Closed x)) xs
+members_node h n = ret (h ∷ [])
+
+abbrev pub closed_members : List Node → ℕ → ℕ → St (List gstore-GNode) ⊤ (List ℕ)
+closed_members st h a = elim (get_elem? st a) [ | some n ↦ members_node h n | none ↦ ret (h ∷ []) ]
+
+-- The body under the binders of a `UnionAll` (at `h`), node `n`: when a union, its members flattened
+-- (by `r`), each wrapped in the binders again; else the `UnionAll` itself.
+abbrev pub widen_node : (List ℕ → St (List gstore-GNode) ⊤ (List ℕ)) → ℕ → gstore-GNode → St (List gstore-GNode) ⊤ (List ℕ)
+widen_node r h (GUnion ys) = bind (r ys) (λ ms. each (λ m. rewrap m h) ms)
+widen_node r h n = ret (h ∷ [])
+
+abbrev pub widen : (List ℕ → St (List gstore-GNode) ⊤ (List ℕ)) → ℕ → St (List gstore-GNode) ⊤ (List ℕ)
+widen r h g = elim (get_elem? g (peel (length g) g h).1) [ | some n ↦ widen_node r h n g | none ↦ (done (h ∷ []), g) ]
+
+-- Node `n` at handle `h` as members, given `r` for a list: a union's members, flattened; a Stage A
+-- union's members; a `UnionAll` widened; anything else itself.
+abbrev pub flat_node : List Node → (List ℕ → St (List gstore-GNode) ⊤ (List ℕ)) → ℕ → gstore-GNode → St (List gstore-GNode) ⊤ (List ℕ)
+flat_node st r h (GUnion xs) = r xs
+flat_node st r h (Closed a) = closed_members st h a
+flat_node st r h (All n l u b) = widen r h
+flat_node st r h m = ret (h ∷ [])
+
+-- With fuel `f`; running out, or a handle past the store, stops.
+abbrev pub flat_at : ℕ → List Node → ℕ → St (List gstore-GNode) ⊤ (List ℕ)
+flat_at zero st h g = (stop tt, g)
+flat_at (suc f) st h g = elim (get_elem? g h) [
+  | some m ↦ flat_node st (λ xs. flat_list (λ x. flat_at f st x) xs []) h m g
+  | none ↦ (stop tt, g) ]
+
+-- The members of `Union{hs…}`, flattened and widened.
+abbrev pub flatten_g : List Node → List ℕ → St (List gstore-GNode) ⊤ (List ℕ)
+flatten_g st hs g = flat_list (λ x. flat_at (length g) st x) hs [] g
+
+-- ---- 3. Dropping (`simple_subtype`, for a union)
+
+abbrev pub free_node : gstore-GNode → Option ℕ
+free_node (Free i) = some i
+free_node n = none
+
+-- The identity of the free variable at `h`, if it is one.
+abbrev pub free_id : List gstore-GNode → ℕ → Option ℕ
+free_id g h = elim (get_elem? g h) [ | some n ↦ free_node n | none ↦ none ]
+
+abbrev pub closed_node : gstore-GNode → Option ℕ
+closed_node (Closed a) = some a
+closed_node n = none
+
+-- The Stage A handle at `h`, if it is closed.
+abbrev pub closed_id : List gstore-GNode → ℕ → Option ℕ
+closed_id g h = elim (get_elem? g h) [ | some n ↦ closed_node n | none ↦ none ]
+
+abbrev pub verdict_bool : gsets-Verdict → Option Bool
+verdict_bool (Yes env) = some true
+verdict_bool No = some false
+verdict_bool GaveUp = none
+
+-- `<:` of two members without free variables: Stage A's (`fast_sub`, as `Normal.union_of` decides it)
+-- when both are closed; `sub_env`'s verdict when only the left is; else gave up (the left holds a
+-- binder, #1231).
+abbrev pub closed_sub : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Option Bool × List Node
+closed_sub st ds g a b = elim (closed_id g a) [
+  | some x ↦ elim (closed_id g b) [
+      | some y ↦ (some (fast_sub (length st) st ds x y), st)
+      | none ↦ let v = sub_env st ds g x b in (verdict_bool v.0, v.1) ]
+  | none ↦ (none, st) ]
+
+-- `simple_subtype(a, b)`, with fuel `f` for a chain of bounds: yes for `Union{}` on the left, `Any` on
+-- the right, or `a === b`; `closed_sub` when neither has a free variable; a free variable on the left
+-- stands for its upper bound, one on the right for its lower bound unless that is a leaf (then no);
+-- else no. A variable that `tv` lacks, or running out of fuel, gives up.
+abbrev pub simple_sub : ℕ → List Decl → List gstore-GNode → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → List Node → Option Bool × List Node
+simple_sub zero ds g tv a b st = (none, st)
+simple_sub (suc f) ds g tv a b st =
+  cond (g_bottom st g a || (g_any st g b || eqb a b)) (some true, st)
+    (cond (no_free g a && no_free g b) (closed_sub st ds g a b)
+      (elim (free_id g a) [
+        | some i ↦ elim (get_elem? tv i) [ | some v ↦ simple_sub f ds g tv v.2 b st | none ↦ (none, st) ]
+        | none ↦ elim (free_id g b) [
+            | some i ↦ elim (get_elem? tv i) [
+                | some v ↦ cond (leaf_lb st ds g v.1) (some false, st) (simple_sub f ds g tv a v.1 st)
+                | none ↦ (none, st) ]
+            | none ↦ (some false, st) ] ]))
+
+-- Whether entry `i` of `temp` holds a member.
+abbrev pub present : List (Option ℕ) → ℕ → Bool
+present temp i = elim (get_elem? temp i) [ | some x ↦ elim x [ | some h ↦ true | none ↦ false ] | none ↦ false ]
+
+abbrev pub member : List (Option ℕ) → ℕ → ℕ
+member temp i = elim (get_elem? temp i) [ | some x ↦ elim x [ | some h ↦ h | none ↦ 0 ] | none ↦ 0 ]
+
+-- Member `i` against members `j` on, `k` of them: dropped once `simple_sub` puts it under one still
+-- there. `none` gives up.
+abbrev pub drop_row : ℕ → List Decl → List gstore-GNode → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → List (Option ℕ) → List Node
+    → Option (List (Option ℕ)) × List Node
+drop_row f ds g tv i j zero temp st = (some temp, st)
+drop_row f ds g tv i j (suc k) temp st =
+  cond (not (eqb i j) && (present temp i && present temp j))
+    (let r = simple_sub f ds g tv (member temp i) (member temp j) st in
+      elim r.0 [
+        | some s ↦ drop_row f ds g tv i (suc j) k (cond s (set temp i none) temp) r.1
+        | none ↦ (none, r.1) ])
+    (drop_row f ds g tv i (suc j) k temp st)
+
+-- Members `i` on, `k` of them, each against all `n`.
+abbrev pub drop_rows : ℕ → List Decl → List gstore-GNode → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → List (Option ℕ) → List Node
+    → Option (List (Option ℕ)) × List Node
+drop_rows f ds g tv n i zero temp st = (some temp, st)
+drop_rows f ds g tv n i (suc k) temp st =
+  let r = drop_row f ds g tv i 0 n temp st in
+  elim r.0 [ | some t ↦ drop_rows f ds g tv n (suc i) k t r.1 | none ↦ (none, r.1) ]
+
+-- The drop pass (J:801): each member under another still there goes (`none` in its place); `none`
+-- gives up. The fuel for a chain of bounds (down the left, then up the right) is `2 · length tv + 1`.
+abbrev pub drop_g : List Decl → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List (Option ℕ) → List Node
+    → Option (List (Option ℕ)) × List Node
+drop_g ds g tv temp st = drop_rows (suc (length tv + length tv)) ds g tv (length temp) 0 (length temp) temp st
