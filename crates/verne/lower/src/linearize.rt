@@ -462,7 +462,7 @@ fn arg_ops(n: u64, c: &Ctx, rev: Vec<Arg>, b: &mut Build, out: &mut Vec<LOperand
 }
 
 /// A call with keyword values (`lw.kw_node`): the first pass, their tuple, then `Core.kwcall`.
-fn kw_node(n: u64, c: &Ctx, f: Vec<u8>, items: Vec<CallArg>, b: &mut Build) -> LOperand
+fn kw_node(n: u64, c: &Ctx, f: LOperand, items: Vec<CallArg>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) b.old).0 }
     ensures { b.new ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) b.old).1 }
 {
@@ -478,7 +478,7 @@ fn kw_node(n: u64, c: &Ctx, f: Vec<u8>, items: Vec<CallArg>, b: &mut Build) -> L
     let mut ps: Vec<LOperand> = Vec::new();
     arg_ops(n, c, poss, b, &mut ps);
     // The callee read into a statement of its own, last, as 1.14's `%9 = Main.f` (#700).
-    let g = emit(LStmt::Atom(LOperand::Global(Module::Main, f)), b);
+    let g = emit(LStmt::Atom(f), b);
     let mut xs: Vec<LOperand> = Vec::new();
     xs.push(LOperand::Global(Module::Core, b"kwcall".to_vec()));
     xs.push(nt);
@@ -487,29 +487,37 @@ fn kw_node(n: u64, c: &Ctx, f: Vec<u8>, items: Vec<CallArg>, b: &mut Build) -> L
     emit(LStmt::Call(xs), b)
 }
 
-/// A call of a global of Main (`lw.call_node`), as 1.14 lowers one in Main; with keyword values, `kw_node`.
+/// A call, its arguments the latest first (`lw.call_read`), as 1.14 lowers one: the callee `f` read, the
+/// arguments, then the call of the value read; with keyword values, `kw_node`.
+fn call_read(n: u64, c: &Ctx, f: LOperand, rest: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.call_read (lw.cmp n) c.now f (reverse rest) b.old).0 }
+    ensures { b.new ≡ (lw.call_read (lw.cmp n) c.now f (reverse rest) b.old).1 }
+{
+    let mut items: Vec<CallArg> = Vec::new();
+    classify(rest, &mut items);
+    if any_kw(&items) {
+        kw_node(n, c, f, items, b)
+    } else {
+        let mut ps: Vec<Res> = Vec::new();
+        pos_of(items, &mut ps);
+        // The callee read into a statement of its own first, as 1.14's `%1 = Main.f` (#667).
+        let g = emit(LStmt::Atom(f), b);
+        let mut xs: Vec<LOperand> = Vec::new();
+        xs.push(g);
+        values(n, c, ps, b, &mut xs);
+        emit(LStmt::Call(xs), b)
+    }
+}
+
+/// A call of a global of Main, or of a local (`lw.call_node`, #745).
 fn call_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.call_node (lw.cmp n) c.now (reverse rev) b.old).0 }
     ensures { b.new ≡ (lw.call_node (lw.cmp n) c.now (reverse rev) b.old).1 }
 {
     let mut rest = rev;
     match rest.pop() {
-        Some(Res::Global(f)) => {
-            let mut items: Vec<CallArg> = Vec::new();
-            classify(rest, &mut items);
-            if any_kw(&items) {
-                kw_node(n, c, f, items, b)
-            } else {
-                let mut ps: Vec<Res> = Vec::new();
-                pos_of(items, &mut ps);
-                // The callee read into a statement of its own first, as 1.14's `%1 = Main.f` (#667).
-                let g = emit(LStmt::Atom(LOperand::Global(Module::Main, f)), b);
-                let mut xs: Vec<LOperand> = Vec::new();
-                xs.push(g);
-                values(n, c, ps, b, &mut xs);
-                emit(LStmt::Call(xs), b)
-            }
-        }
+        Some(Res::Global(f)) => call_read(n, c, LOperand::Global(Module::Main, f), rest, b),
+        Some(Res::Slot(k)) => call_read(n, c, LOperand::Slot(k.saturating_add(1)), rest, b),
         _ => unsupported(b),
     }
 }

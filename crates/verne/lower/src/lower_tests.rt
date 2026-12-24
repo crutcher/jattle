@@ -303,6 +303,70 @@ fn lowers_keyword_calls() -> u8
     }).finish()
 }
 
+/// Calls through a local (#745), in Julia 1.14's order: the callee's value, then the arguments', then the
+/// call, so an argument that assigns the callee doesn't change what is called.
+const LOCAL_CALLS: [&[u8]; 11] = [
+    b"let p = println\n p(2)\nend",
+    b"let h = div\n h(h(17, 2), 3)\nend",
+    b"let h = -\n h((h = println; 5))\nend",
+    b"let h = -, s = h((h = +; 5))\n h(s, 1)\nend",
+    b"let h\n h(print(1))\nend",
+    b"let h = 3\n h(print(1))\nend",
+    b"for h in (+, -)\n print(h(6, 2))\nend",
+    b"let h = print\n h(1;)\nend",
+    b"let h = print\n h((print(1); 2); x = (print(3); 4))\nend",
+    b"let h = print\n h((print(1); 2); x = (h = -; 4))\nend",
+    b"let h\n h((print(1); 2); x = (print(3); 4))\nend",
+];
+
+#[test]
+#[partial]
+fn lowers_calls_through_locals() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let undefined = || -> Run total_if { ⊤ } { Run::threw(Exception::UndefVarError(b"h".to_vec(), VarScope::Local)) };
+        let no_kw = |f: &[u8]| -> Run total_if { ⊤ } { Run::threw(Exception::MethodError(f.to_vec(), Vec::new())) };
+        runs_as(log, LOCAL_CALLS[0], Run::returned(Value::Nothing), b"2\n");
+        runs_as(log, LOCAL_CALLS[1], Run::returned(Value::Int(2)), b"");
+        // -5, then -4 (`h` is `+` by the second call), as their bits.
+        runs_as(log, LOCAL_CALLS[2], Run::returned(Value::Int(u64::MAX - 4)), b"");
+        runs_as(log, LOCAL_CALLS[3], Run::returned(Value::Int(u64::MAX - 3)), b"");
+        // Undefined: before any argument. A value that isn't a function, after them: not supported yet.
+        runs_as(log, LOCAL_CALLS[4], undefined(), b"");
+        runs_as(log, LOCAL_CALLS[5], Run::threw(Exception::Unsupported), b"1");
+        runs_as(log, LOCAL_CALLS[6], Run::returned(Value::Nothing), b"84");
+        runs_as(log, LOCAL_CALLS[7], Run::returned(Value::Nothing), b"1");
+        // With keyword arguments the callee is read last, so one that assigns it changes the call.
+        runs_as(log, LOCAL_CALLS[8], no_kw(b"print"), b"13");
+        runs_as(log, LOCAL_CALLS[9], no_kw(b"-"), b"1");
+        runs_as(log, LOCAL_CALLS[10], undefined(), b"13");
+        Ok(())
+    }).finish()
+}
+
+/// `reval` runs them as the lowered code does.
+#[test]
+#[partial]
+fn reval_runs_calls_through_locals() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        for src in LOCAL_CALLS {
+            let mut why = Text::new();
+            let agrees = reval_agrees_on(src, &mut why);
+            expect_that_pure!(log, agrees, eq(true));
+        }
+        Ok(())
+    }).finish()
+}
+
 #[test]
 #[partial]
 fn only_assigned_globals_are_known() -> u8

@@ -907,7 +907,7 @@ pub vapply-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res)
     → Simulates c rc (vcall (lw.cmp n) c core (bytes "apply_type") args) (λ s. rv.apply_vals (rv.values_r (rv.reval f) rc args s))
 vapply-sim n f c rc args each = vcall-by n f c rc core (bytes "apply_type") args rv.apply_vals (λ x s nv. RM.then-vals-stop x s _ nv) apply-step each
 
--- ---- Calls of Main's globals (#656)
+-- ---- Calls of a value: a global of Main's (#656), or a local's (#745)
 
 -- A call whose callee is a statement's value `v` (1.14's `(%1)(args…)`, #667): when a builtin runs `v`,
 -- that builtin's call, by its name.
@@ -965,17 +965,33 @@ main-step lin lp xs ys t op0 ops v vs m s j0 is h oj st agree room =
         subst goal (sym same-v) (invoke-sim lin lp xs ys t (l_call (op0 ∷ ops)) (bt.canon (bt.value_op v)) vs m s is h agree room cw)
   ] refl
 
--- A call of a global of Main, as lowered (#667, 667c-2): the callee read into a statement of its own,
--- then the arguments, then the call of the value read.
-abbrev pub mcall : (lw.Ctx → Res → lw.Build → LOperand × lw.Build) → lw.Ctx → List ℕ → List Res → lw.Build → LOperand × lw.Build
-mcall go c fname args b =
-  let g = lw.emit (l_atom (l_global main fname)) b in
+-- A callee's read into a statement of its own, as `reval` reads the callee (#745): a global of Main's
+-- (`global-callee`), or a local's, as a local's node is (`slot-any-node`).
+abbrev pub CalleeSim : lw.Ctx → rv.RCtx → LOperand → Res → Type 0
+CalleeSim c rc o g = Simulates c rc (λ b. lw.emit (l_atom o) b) (λ s. (rv.flow_of (rv.callee_r rc g s), s))
+
+pub global-callee : (c : lw.Ctx) (rc : rv.RCtx) (fname : List ℕ) → CalleeSim c rc (l_global main fname) (sc.global fname)
+global-callee c rc fname = λ b.
+  let atom = l_atom (l_global main fname) in
+  (ext-emit atom b, λ post lin m s is h agree room rm lab tg.
+    let xs = lw.Build.items b in
+    let t = lw.Build.temps b in
+    let shape : Linear.items lin ≡ xs ++ (item t atom ∷ post) = grind (is, append_assoc) in
+    let j2 : count (lw.Build.items (lw.emit atom b).1) + 1 ≡ count xs + 2 = grind (count-append xs (item t atom ∷ [])) in
+    let room0 : count xs < length (Frame.values (Machine.frame m)) = grind (room, count-append xs (item t atom ∷ [])) in
+    grind (global-read-sim lin (lw.Ctx.loops c) xs post t fname m s shape h agree room0, j2, agree.0))
+
+-- A call, as lowered (#667, 667c-2): the callee read into a statement of its own, then the arguments,
+-- then the call of the value read.
+abbrev pub mcall : (lw.Ctx → Res → lw.Build → LOperand × lw.Build) → lw.Ctx → LOperand → List Res → lw.Build → LOperand × lw.Build
+mcall go c o args b =
+  let g = lw.emit (l_atom o) b in
   let vr = lw.values go c args g.1 in
   lw.emit (l_call (g.0 ∷ vr.0)) vr.1
 
 -- And as `reval` runs it.
-abbrev pub mrun : (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → List ℕ → List Res → rv.RState → rv.Flow × rv.RState
-mrun go rc fname args s = elim (read_global fname (rv.RState.process s)) [
+abbrev pub mrun : (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → Res → List Res → rv.RState → rv.Flow × rv.RState
+mrun go rc g args s = elim (rv.callee_r rc g s) [
   | ok v ↦ rv.value_vals v (rv.values_r go rc args s)
   | thrown y ↦ (rv.threw y, s)
 ]
@@ -987,32 +1003,34 @@ value_list (rv.value [], s) = (rv.threw unsupported, s)
 value_list (x, s) = (rv.vals_flow x, s)
 
 -- `mrun` is the callee's read and the arguments' values, one list, called.
-pub mrun-cons : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (rc : rv.RCtx) (fname : List ℕ) (args : List Res) (s : rv.RState)
-    → mrun go rc fname args s ≡ value_list (rv.cons_r (rv.flow_of (read_global fname (rv.RState.process s)), s) (rv.values_r go rc args))
-mrun-cons go rc fname args s =
-  elim (read_global fname (rv.RState.process s)) as (λ o. read_global fname (rv.RState.process s) ≡ o
-      → mrun go rc fname args s ≡ value_list (rv.cons_r (rv.flow_of o, s) (rv.values_r go rc args))) [
-    | ok v ↦ λ e. elim (rv.values_r go rc args s).0 as (λ q. (rv.values_r go rc args s).0 ≡ q
-          → mrun go rc fname args s ≡ value_list (rv.cons_r (rv.flow_of (ok v), s) (rv.values_r go rc args))) [
-        | rv.value vs ↦ λ e2. grind (e, e2)
-        | stop sx ↦ λ e2. grind (e, e2)
+pub mrun-cons : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (rc : rv.RCtx) (g : Res) (args : List Res) (s : rv.RState)
+    → mrun go rc g args s ≡ value_list (rv.cons_r (rv.flow_of (rv.callee_r rc g s), s) (rv.values_r go rc args))
+mrun-cons go rc g args s =
+  elim (rv.callee_r rc g s) as (λ o. elim o [
+          | ok v ↦ rv.value_vals v (rv.values_r go rc args s)
+          | thrown y ↦ (rv.threw y, s)
+        ] ≡ value_list (rv.cons_r (rv.flow_of o, s) (rv.values_r go rc args))) [
+    | ok v ↦ elim (rv.values_r go rc args s).0 as (λ q. (rv.values_r go rc args s).0 ≡ q
+          → rv.value_vals v (rv.values_r go rc args s) ≡ value_list (rv.cons_r (rv.flow_of (ok v), s) (rv.values_r go rc args))) [
+        | rv.value vs ↦ λ e2. grind (e2)
+        | stop sx ↦ λ e2. grind (e2)
       ] refl
-    | thrown y ↦ λ e. grind (e)
-  ] refl
-  ∙ refl
+    | thrown y ↦ refl
+  ]
 
--- A call of a global of Main (#656, #667): the callee's read, each argument's flow, then the value's call.
-pub mcall-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (fname : List ℕ) (args : List Res)
-    → Each (NodeSim n f c rc) args
-    → Simulates c rc (mcall (lw.cmp n) c fname args) (mrun (rv.reval f) rc fname args)
-mcall-sim n f c rc fname args each b =
-  let atom = l_atom (l_global main fname) in
+-- A call (#656, #667, #745): the callee's read, each argument's flow, then the value's call.
+pub mcall-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (o : LOperand) (g : Res) (args : List Res)
+    → CalleeSim c rc o g → Each (NodeSim n f c rc) args
+    → Simulates c rc (mcall (lw.cmp n) c o args) (mrun (rv.reval f) rc g args)
+mcall-sim n f c rc o callee args reads each b =
+  let atom = l_atom o in
   let g = lw.emit atom b in
   let vr = lw.values (lw.cmp n) c args g.1 in
   let callst = l_call (g.0 ∷ vr.0) in
   let em = lw.emit callst vr.1 in
   let vsim = values-sim n f c rc args each g.1 in
-  let ext : Extends b em.1 = ext-trans b g.1 em.1 (ext-emit atom b) (ext-trans g.1 vr.1 em.1 vsim.0 (ext-emit callst vr.1)) in
+  let ext-g : Extends g.1 em.1 = ext-trans g.1 vr.1 em.1 vsim.0 (ext-emit callst vr.1) in
+  let ext : Extends b em.1 = ext-trans b g.1 em.1 (ext-emit atom b) ext-g in
   (ext, λ post lin m s is h same room rm lab tg.
     let lp = lw.Ctx.loops c in
     let xs0 = lw.Build.items b in
@@ -1025,15 +1043,14 @@ mcall-sim n f c rc fname args each b =
     let items-g : lw.Build.items g.1 ≡ xs0 ++ (item t0 atom ∷ []) = refl in
     let items-em : lw.Build.items em.1 ≡ xs ++ (item t callst ∷ []) = refl in
     let shape : Linear.items lin ≡ xs ++ (item t callst ∷ post) = grind (is, items-em, append_assoc) in
-    let shape0 : Linear.items lin ≡ xs0 ++ (item t0 atom ∷ (vsim.0.0 ++ (item t callst ∷ post))) =
-      grind (shape, vsim.0.1, items-g, append_assoc) in
+    let shape-g : Linear.items lin ≡ lw.Build.items g.1 ++ (vsim.0.0 ++ (item t callst ∷ post)) = grind (shape, vsim.0.1, append_assoc) in
+    let shape0 : Linear.items lin ≡ xs0 ++ (item t0 atom ∷ (vsim.0.0 ++ (item t callst ∷ post))) = grind (shape-g, items-g, append_assoc) in
     let kJ : K ≡ count xs0 + 2 = grind (items-g, count-append xs0 (item t0 atom ∷ [])) in
-    let room0 : count xs0 < length (Frame.values (Machine.frame m)) =
-      grind (room, items-em, count-append xs (item t callst ∷ []), vsim.0.1, items-g, count-append xs0 (item t0 atom ∷ []),
-        count-append (lw.Build.items g.1) vsim.0.0) in
-    let sim1 : Sim lin lp J K (l_temp t0) m (rv.flow_of (read_global fname (rv.RState.process s))) s =
-      grind (global-read-sim lin lp xs0 (vsim.0.0 ++ (item t callst ∷ post)) t0 fname m s shape0 h same room0, kJ, same.0) in
-    let R : rv.Flow × rv.RState = (rv.flow_of (read_global fname (rv.RState.process s)), s) in
+    let R : rv.Flow × rv.RState = (rv.flow_of (rv.callee_r rc callee s), s) in
+    let sim1 : Sim lin lp J K (l_temp t0) m R.0 s =
+      (reads b).1 (vsim.0.0 ++ (item t callst ∷ post)) lin m s shape-g h same
+        (le-before g.1 em.1 ext-g (length (Frame.values (Machine.frame m))) room)
+        (room-at c g.1 em.1 m m s s rm ext-g.3 refl refl) (in-range-at g.1 em.1 lin lab ext-g.2) tg in
     let le01 : J - 1 ≤ K - 1 = grind (kJ) in
     let le12 : K - 1 ≤ L - 1 = grind (vsim.0.1, count-append (lw.Build.items g.1) vsim.0.0) in
     let is1 : Linear.items lin ≡ lw.Build.items vr.1 ++ (item t callst ∷ post) = shape in
@@ -1068,7 +1085,7 @@ mcall-sim n f c rc fname args each b =
         | rv.returned x ↦ λ e w2. w2
         | rv.starved ↦ λ e w2. tt
       ] refl v1 in
-    grind (core, j2, mrun-cons (rv.reval f) rc fname args s))
+    grind (core, j2, mrun-cons (rv.reval f) rc callee args s))
 
 -- A node whose `cmp` and `reval` clauses are some code and run: it does what that code's lemma says.
 pub node-via : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (r : Res) (code : lw.Build → LOperand × lw.Build) (run : rv.RState → rv.Flow × rv.RState)
@@ -3909,12 +3926,13 @@ stop-sim lin lp j j1 j2 op1 op2 m (stop sx) s' nv sm = sm
 
 -- `f(args...; kws...)`, as `kw_node` lowers it, against `kw_r`: the first pass (`prep-sim`), the
 -- keyword values left for later (`args-sim`) and the blocks' (`values-sim`), their tuple
--- (`call-step`), the positional arguments left for later, then `Core.kwcall`'s error
+-- (`call-step`), the positional arguments left for later, the callee read (`CalleeSim`), then
+-- `Core.kwcall`'s error
 -- (`kwcall-walks`); or the flow that halted any of them.
-pub kw-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (fname : List ℕ) (items : List lw.CallArg)
-    → EachArg (NodeSim n f c rc) items → Each (NodeSim n f c rc) (lw.blocks_of items)
-    → Simulates c rc (lw.kw_node (lw.cmp n) c fname items) (rv.kw_r (rv.reval f) rc fname items)
-kw-sim n f c rc fname items eA eB = λ b.
+pub kw-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (o : LOperand) (callee : Res) (items : List lw.CallArg)
+    → CalleeSim c rc o callee → EachArg (NodeSim n f c rc) items → Each (NodeSim n f c rc) (lw.blocks_of items)
+    → Simulates c rc (lw.kw_node (lw.cmp n) c o items) (rv.kw_r (rv.reval f) rc callee items)
+kw-sim n f c rc o callee items reads eA eB = λ b.
   let p = lw.prep (lw.cmp n) c items b in
   let bp = p.1 in
   let ki = lw.arg_ops (lw.cmp n) c p.0.0 bp in
@@ -3926,7 +3944,7 @@ kw-sim n f c rc fname items eA eB = λ b.
   let bt = nt.1 in
   let rp = lw.arg_ops (lw.cmp n) c p.0.1 bt in
   let br = rp.1 in
-  let atm = l_atom (l_global main fname) in
+  let atm = l_atom o in
   let g = lw.emit atm br in
   let bg = g.1 in
   let kst = l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ g.0 ∷ rp.0) in
@@ -3936,7 +3954,8 @@ kw-sim n f c rc fname items eA eB = λ b.
   let ca = args-sim n f c rc p.0.0 pl.0 bp in
   let cb = values-sim n f c rc (lw.blocks_of items) eB bi in
   let cr = args-sim n f c rc p.0.1 pl.1 bt in
-  let e-r = ext-trans br bg res.1 (ext-emit atm br) (ext-emit kst bg) in
+  let e-g = ext-emit kst bg in
+  let e-r = ext-trans br bg res.1 (ext-emit atm br) e-g in
   let e-t = ext-trans bt br res.1 cr.0 e-r in
   let e-b = ext-trans bb bt res.1 (ext-emit tst bb) e-t in
   let e-i = ext-trans bi bb res.1 cb.0 e-b in
@@ -3952,10 +3971,9 @@ kw-sim n f c rc fname items eA eB = λ b.
     let Jr = count (lw.Build.items br) + 1 in
     let Je = count (lw.Build.items res.1) + 1 in
     let iT = item (lw.Build.temps bb) tst in
-    let iA = item (lw.Build.temps br) atm in
     let iK = item (lw.Build.temps bg) kst in
     let c-t : count (lw.Build.items bt) ≡ count (lw.Build.items bb) + 1 = grind (count-append (lw.Build.items bb) (iT ∷ [])) in
-    let c-g : count (lw.Build.items bg) ≡ count (lw.Build.items br) + 1 = grind (count-append (lw.Build.items br) (iA ∷ [])) in
+    let c-g : count (lw.Build.items bg) ≡ count (lw.Build.items br) + 1 = grind (count-append (lw.Build.items br) (item (lw.Build.temps br) atm ∷ [])) in
     let c-e : count (lw.Build.items res.1) ≡ count (lw.Build.items bg) + 1 = grind (count-append (lw.Build.items bg) (iK ∷ [])) in
     let is-p : Linear.items lin ≡ lw.Build.items bp ++ (e-p.0 ++ post) = grind (is, e-p.1, append_assoc) in
     let is-i : Linear.items lin ≡ lw.Build.items bi ++ (e-i.0 ++ post) = grind (is, e-i.1, append_assoc) in
@@ -3963,7 +3981,6 @@ kw-sim n f c rc fname items eA eB = λ b.
     let is-r : Linear.items lin ≡ lw.Build.items br ++ (e-r.0 ++ post) = grind (is, e-r.1, append_assoc) in
     let is-t : Linear.items lin ≡ lw.Build.items bt ++ (e-t.0 ++ post) = grind (is, e-t.1, append_assoc) in
     let shape-t : Linear.items lin ≡ lw.Build.items bb ++ (iT ∷ (e-t.0 ++ post)) = grind (is-t, append_assoc) in
-    let shape-a : Linear.items lin ≡ lw.Build.items br ++ (iA ∷ (iK ∷ post)) = grind (is, append_assoc) in
     let shape-k : Linear.items lin ≡ lw.Build.items bg ++ (iK ∷ post) = grind (is, append_assoc) in
     let N = length (Frame.values (Machine.frame m)) in
     let le-p : J - 1 ≤ Jp - 1 = grind (cp.0.1, count-append (lw.Build.items b) cp.0.0) in
@@ -3975,7 +3992,7 @@ kw-sim n f c rc fname items eA eB = λ b.
     let room-b : count (lw.Build.items bb) ≤ N = le-before bb res.1 e-b N room in
     let room-r : count (lw.Build.items br) ≤ N = le-before br res.1 e-r N room in
     let P = rv.prep_r (rv.reval f) rc items s in
-    let KWOF : rv.Prep → rv.Flow × rv.RState = λ pr. rv.kw_prep (rv.reval f) rc fname items pr P.1 in
+    let KWOF : rv.Prep → rv.Flow × rv.RState = λ pr. rv.kw_prep (rv.reval f) rc callee items pr P.1 in
     let sp = cp.1 (e-p.0 ++ post) lin m s is-p h agree room-p (room-at c bp res.1 m m s s rm e-p.3 refl refl) (in-range-at bp res.1 lin lab e-p.2) tg in
     elim P.0 as (λ pr. P.0 ≡ pr → PSim lin lp J Jp p.0 m pr P.1
         → Sim lin lp J Je res.0 m (KWOF pr).0 (KWOF pr).1) [
@@ -3986,7 +4003,7 @@ kw-sim n f c rc fname items eA eB = λ b.
           let s1 = P.1 in
           let l1 = prep-len (rv.reval f) (reval-len f) rc items s in
           let KI = rv.args_r (rv.reval f) rc kq.0 s1 in
-          let KWI : rv.Vals → rv.Flow × rv.RState = λ vv. rv.kw_key (rv.reval f) rc fname items kq.1 vv KI.1 in
+          let KWI : rv.Vals → rv.Flow × rv.RState = λ vv. rv.kw_key (rv.reval f) rc callee items kq.1 vv KI.1 in
           let ka = ca.1 (e-i.0 ++ post) lin m1 s1 kq.0 is-i h sm.5 (grind (room-i, sm.7))
             (room-at c bi res.1 m m1 s s1 rm e-i.3 sm.8 l1) (in-range-at bi res.1 lin lab e-i.2) (ctx-later lin c rc (J - 1) (Jp - 1) m m1 tg le-p sm.6) sm.3 in
           elim KI.0 as (λ vv. KI.0 ≡ vv → VSim lin lp Jp Ji ki.0 m1 vv KI.1 → Sim lin lp J Je res.0 m (KWI vv).0 (KWI vv).1) [
@@ -4000,7 +4017,7 @@ kw-sim n f c rc fname items eA eB = λ b.
                 let kp12 : Keeps (J - 1) m m2 = keeps-trans (J - 1) (Jp - 1) m m1 m2 le-p sm.6 w2.5 in
                 let w12 = walk-then (renumber lin) sm.0 w2.0 J Jp m m1 (at Ji m2) sm.2 w2.2 in
                 let KB = rv.values_r (rv.reval f) rc (lw.blocks_of items) s2 in
-                let KWB : rv.Vals → rv.Flow × rv.RState = λ vv. rv.kw_blk (rv.reval f) rc fname kq.1 kv vv KB.1 in
+                let KWB : rv.Vals → rv.Flow × rv.RState = λ vv. rv.kw_blk (rv.reval f) rc callee kq.1 kv vv KB.1 in
                 let vb = cb.1 (e-b.0 ++ post) lin m2 s2 is-b h w2.4 (grind (room-b, w2.6, sm.7))
                   (room-at c bb res.1 m m2 s s2 rm e-b.3 (w2.7 ∙ sm.8) l2) (in-range-at bb res.1 lin lab e-b.2)
                   (ctx-later lin c rc (J - 1) (Ji - 1) m m2 tg (grind (le-p, le-i)) kp12) in
@@ -4017,7 +4034,7 @@ kw-sim n f c rc fname items eA eB = λ b.
                       let ast : AllStable lin (ki.0 ++ kb.0) (kv ++ bv) (Jb - 1) m3 =
                         allstable-app lin (Jb - 1) m3 ki.0 kb.0 kv bv (allstable-later lin ki.0 kv (Ji - 1) (Jb - 1) m2 m3 w2.3 le-b w3.5) w3.3 in
                       let NTR = rv.invoke_r (bytes "tuple") (kv ++ bv) s3 in
-                      let KWT : rv.Flow → rv.Flow × rv.RState = λ fl0. rv.kw_tup (rv.reval f) rc fname kq.1 fl0 NTR.1 in
+                      let KWT : rv.Flow → rv.Flow × rv.RState = λ fl0. rv.kw_tup (rv.reval f) rc callee kq.1 fl0 NTR.1 in
                       let cs = call-step lin lp core (lw.Build.items bb) (e-t.0 ++ post) (lw.Build.temps bb) (bytes "tuple") (ki.0 ++ kb.0) (kv ++ bv) m3 s3 refl shape-t h ast w3.4
                         (grind (room-b, w3.6, w2.6, sm.7, c-t, room-r, le-r)) in
                       elim NTR.0 as (λ fl. NTR.0 ≡ fl → Sim lin lp Jb (count (lw.Build.items bb) + 2) (l_temp (lw.Build.temps bb)) m3 fl NTR.1
@@ -4030,7 +4047,7 @@ kw-sim n f c rc fname items eA eB = λ b.
                             let kp-r : Keeps (Jp - 1) m1 m4 = keeps-trans (Jp - 1) (Ji - 1) m1 m2 m4 le-i w2.5
                               (keeps-trans (Ji - 1) (Jb - 1) m2 m3 m4 le-b w3.5 w4.5) in
                             let RPV = rv.args_r (rv.reval f) rc kq.1 s4 in
-                            let KWR : rv.Vals → rv.Flow × rv.RState = λ vv. rv.kw_fin fname vv RPV.1 in
+                            let KWR : rv.Vals → rv.Flow × rv.RState = λ vv. rv.kw_fin rc callee vv RPV.1 in
                             let vr = cr.1 (e-r.0 ++ post) lin m4 s4 kq.1 is-r h w4.4 (grind (room-r, w4.6, w3.6, w2.6, sm.7))
                               (room-at c br res.1 m m4 s s4 rm e-r.3 (w4.7 ∙ w3.7 ∙ w2.7 ∙ sm.8) l3) (in-range-at br res.1 lin lab e-r.2)
                               (ctx-later lin c rc (J - 1) (Jt - 1) m m4 tg (grind (le-p, le-i, le-b, c-t)) kp14)
@@ -4044,32 +4061,27 @@ kw-sim n f c rc fname items eA eB = λ b.
                                   let m5 = w5.1 in
                                   let w15 = walk-then (renumber lin) (sm.0 + w2.0 + w3.0 + w4.0) w5.0 J Jt m m4 (at Jr m5) w14 w5.2 in
                                   let K5 = sm.0 + w2.0 + w3.0 + w4.0 + w5.0 in
-                                  let ga = global-walks lin (lw.Build.items br) (iK ∷ post) (lw.Build.temps br) fname m5 shape-a in
-                                  let same-p : Machine.process m5 ≡ rv.RState.process RPV.1 = w5.4.0 in
-                                  let room5 : count (lw.Build.items br) < length (Frame.values (Machine.frame m5)) =
-                                    grind (room, c-e, c-g, w5.6, w4.6, w3.6, w2.6, sm.7) in
-                                  elim (read_global fname (rv.RState.process RPV.1)) as (λ o. read_global fname (rv.RState.process RPV.1) ≡ o
-                                      → Sim lin lp J Je res.0 m (rv.threw (kw_read_error o)) RPV.1) [
-                                    | ok fv ↦ λ ro0.
-                                        let ro : read_global fname (Machine.process m5) ≡ ok fv = ap (λ q. read_global fname q) same-p ∙ ro0 in
-                                        let m6 = put_value (count (lw.Build.items br) + 1) fv m5 in
-                                        let kp56 : Keeps (count (lw.Build.items br)) m5 m6 = λ i lt. grind (lt, elements, lengths) in
+                                  let s5 = RPV.1 in
+                                  let Jg = count (lw.Build.items bg) + 1 in
+                                  let kp15 : Keeps (J - 1) m m5 = keeps-trans (J - 1) (Jt - 1) m m4 m5 (grind (le-p, le-i, le-b, c-t)) kp14 w5.5 in
+                                  let cd = (reads br).1 (iK ∷ post) lin m5 s5 shape-k h w5.4
+                                    (grind (le-before bg res.1 e-g N room, w5.6, w4.6, w3.6, w2.6, sm.7))
+                                    (room-at c bg res.1 m m5 s s5 rm e-g.3 (w5.7 ∙ w4.7 ∙ w3.7 ∙ w2.7 ∙ sm.8) (args-len (rv.reval f) (reval-len f) rc kq.1 s4 ∙ l3))
+                                    (in-range-at bg res.1 lin lab e-g.2) (ctx-later lin c rc (J - 1) (Jr - 1) m m5 tg (grind (le-p, le-i, le-b, c-t, le-r)) kp15) in
+                                  elim (rv.callee_r rc callee s5) as (λ q. Sim lin lp Jr Jg g.0 m5 (rv.flow_of q) s5
+                                      → Sim lin lp J Je res.0 m (rv.threw (kw_read_error q)) s5) [
+                                    | ok fv ↦ λ w6.
+                                        let m6 = w6.1 in
                                         let rd : read (renumber lin) (operand (tables lin).0 nt.0) m6 ≡ ok tv =
-                                          w4.3 m6 (λ i lt. kp56 i (grind (lt, c-t, le-r)) ∙ w5.5 i (grind (lt, c-t))) in
-                                        let opg = temp-operand lin (lw.Build.items br) (iK ∷ post) (lw.Build.temps br) atm shape-a h in
-                                        let rf : read (renumber lin) (operand (tables lin).0 g.0) m6 ≡ ok fv =
-                                          temp-reads lin (lw.Build.items br) (iK ∷ post) (lw.Build.temps br) atm m5 fv shape-a h room5 in
-                                        let st6 = allstable-later lin rp.0 pv (Jr - 1) (Jr - 1) m5 m6 w5.3 (grind) (λ i lt. kp56 i (grind (lt))) in
+                                          w4.3 m6 (λ i lt. w6.5 i (grind (lt, c-t, le-r)) ∙ w5.5 i (grind (lt, c-t))) in
+                                        let rf : read (renumber lin) (operand (tables lin).0 g.0) m6 ≡ ok fv = w6.3 m6 (λ i lt. refl) in
+                                        let st6 = allstable-later lin rp.0 pv (Jr - 1) (Jr - 1) m5 m6 w5.3 (grind) w6.5 in
                                         let kwk = kwcall-walks lin (lw.Build.items bg) post (lw.Build.temps bg) nt.0 g.0 rp.0 tv fv pv (Jr - 1) m6 shape-k rd rf st6 in
-                                        let j6 : count (lw.Build.items bg) + 1 ≡ count (lw.Build.items br) + 2 = grind (c-g) in
-                                        let w16 : walk (renumber lin) (K5 + 1) J m ≡ at (count (lw.Build.items bg) + 1) m6 =
-                                          walk-then (renumber lin) K5 1 J Jr m m5 (at (count (lw.Build.items bg) + 1) m6) w15 (grind (ga, ro, j6)) in
-                                        (K5 + 1 + 1, m6, walk-then (renumber lin) (K5 + 1) 1 J (count (lw.Build.items bg) + 1) m m6 (ended (finished (thrown (kw_error fv))) m6) w16 kwk,
-                                         grind (same-p))
-                                    | thrown y ↦ λ ro0.
-                                        let ro : read_global fname (Machine.process m5) ≡ thrown y = ap (λ q. read_global fname q) same-p ∙ ro0 in
-                                        (K5 + 1, m5, walk-then (renumber lin) K5 1 J Jr m m5 (ended (finished (thrown y)) m5) w15 (grind (ga, ro)), same-p)
-                                  ] refl
+                                        let w16 = walk-then (renumber lin) K5 w6.0 J Jr m m5 (at Jg m6) w15 w6.2 in
+                                        (K5 + w6.0 + 1, m6, walk-then (renumber lin) (K5 + w6.0) 1 J Jg m m6 (ended (finished (thrown (kw_error fv))) m6) w16 kwk, w6.4.0)
+                                    | thrown y ↦ λ w6.
+                                        (K5 + w6.0, w6.1, walk-then (renumber lin) K5 w6.0 J Jr m m5 (ended (finished (thrown y)) w6.1) w15 w6.2, w6.3)
+                                  ] cd
                             ] refl vr
                         | rv.threw y ↦ λ e4 w4.
                             sim-then lin lp J Jb Je res.0 m m3 (sm.0 + w2.0 + w3.0) (rv.threw y) NTR.1 (grind (le-p, le-i, le-b)) w13 kp13 (w3.6 ∙ w2.6 ∙ sm.7) (w3.7 ∙ w2.7 ∙ sm.8) w4
@@ -4496,9 +4508,14 @@ links-map P Q g (op ∷ z ∷ rest) e = (g z e.0, links-map P Q g rest e.1)
 -- What the theorem covers, by fuel as `cmp` goes: every node one that `cmp` and `reval` agree on. Not yet:
 -- destructuring and `for` (with its element's forms), and keyword arguments, which `reval` doesn't run
 -- (#436). Shapes that both take for `Unsupported` are covered.
-abbrev pub SuppCall : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
-SuppCall P c (sc.global fname ∷ args) = cond (lw.has_kw (lw.classify args))
+abbrev pub SuppArgs : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppArgs P c args = cond (lw.has_kw (lw.classify args))
   (EachArg (P c) (lw.classify args) × Each (P c) (lw.blocks_of (lw.classify args))) (Each (P c) (lw.pos_of (lw.classify args)))
+
+-- A local called (#745) is read as any local is: its slot within the context's.
+abbrev pub SuppCall : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
+SuppCall P c (sc.global fname ∷ args) = SuppArgs P c args
+SuppCall P c (sc.slot k ∷ args) = (k < lw.Ctx.slots c) × (k < lw.top) × SuppArgs P c args
 SuppCall P c other = Unit {0}
 
 abbrev pub SuppTwo : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
@@ -4587,29 +4604,39 @@ cond-false {A} {B} q e x = subst (λ (p : Bool). cond p A B) e x
 abbrev pub IH : ℕ → Type 0
 IH n = (c : lw.Ctx) (rc : rv.RCtx) (r : Res) → InLoop c rc → Supp n c r → NodeSim n n c rc r
 
+-- A call of a callee that `reval` reads as its operand's code does: with keyword values, `kw-sim`; else
+-- `mcall-sim`.
+pub read-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (o : LOperand) (callee : Res) (args : List Res) → CalleeSim c rc o callee
+    → InLoop c rc → IH n → SuppArgs (Supp n) c args
+    → Simulates c rc (lw.call_read (lw.cmp n) c o args) (rv.read_call_r (rv.reval n) rc callee args)
+read-any n c rc o callee args reads il ih sup =
+  let NS = NodeSim n n c rc in
+  let up : (r : Res) → Supp n c r → NS r = λ r p. ih c rc r il p in
+  elim (lw.has_kw (lw.classify args)) as (λ q. lw.has_kw (lw.classify args) ≡ q
+      → Simulates c rc (lw.call_read (lw.cmp n) c o args) (rv.read_call_r (rv.reval n) rc callee args)) [
+    | true ↦ λ e.
+        let s1 = cond-true (lw.has_kw (lw.classify args)) e sup in
+        sim-eq c rc (lw.call_read (lw.cmp n) c o args) (lw.kw_node (lw.cmp n) c o (lw.classify args))
+          (rv.read_call_r (rv.reval n) rc callee args) (rv.kw_r (rv.reval n) rc callee (lw.classify args))
+          (λ b. grind (e)) (λ s. grind (e))
+          (kw-sim n n c rc o callee (lw.classify args) reads (eacharg-map (Supp n c) NS up (lw.classify args) s1.0)
+            (each-map (Supp n c) NS up (lw.blocks_of (lw.classify args)) s1.1))
+    | false ↦ λ e.
+        let s1 = cond-false (lw.has_kw (lw.classify args)) e sup in
+        sim-eq c rc (lw.call_read (lw.cmp n) c o args) (mcall (lw.cmp n) c o (lw.pos_of (lw.classify args)))
+          (rv.read_call_r (rv.reval n) rc callee args) (mrun (rv.reval n) rc callee (lw.pos_of (lw.classify args)))
+          (λ b. grind (e)) (λ s. grind (e))
+          (mcall-sim n n c rc o callee (lw.pos_of (lw.classify args)) reads (each-map (Supp n c) NS up (lw.pos_of (lw.classify args)) s1))
+  ] refl
+
 -- Each node kind, at every shape of its arguments: the shape it lowers, or `Unsupported` on both sides.
 pub call-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppCall (Supp n) c args
     → Simulates c rc (lw.call_node (lw.cmp n) c args) (rv.call_r (rv.reval n) rc args)
 call-any n c rc [] il ih sup = unsup-eq c rc (lw.call_node (lw.cmp n) c []) (rv.call_r (rv.reval n) rc []) (λ b. refl) (λ s. refl)
 call-any n c rc (sc.global fname ∷ args) il ih sup =
-  let NS = NodeSim n n c rc in
-  let up : (r : Res) → Supp n c r → NS r = λ r p. ih c rc r il p in
-  elim (lw.has_kw (lw.classify args)) as (λ q. lw.has_kw (lw.classify args) ≡ q
-      → Simulates c rc (lw.call_node (lw.cmp n) c (sc.global fname ∷ args)) (rv.call_r (rv.reval n) rc (sc.global fname ∷ args))) [
-    | true ↦ λ e.
-        let s1 = cond-true (lw.has_kw (lw.classify args)) e sup in
-        sim-eq c rc (lw.call_node (lw.cmp n) c (sc.global fname ∷ args)) (lw.kw_node (lw.cmp n) c fname (lw.classify args))
-          (rv.call_r (rv.reval n) rc (sc.global fname ∷ args)) (rv.kw_r (rv.reval n) rc fname (lw.classify args))
-          (λ b. grind (e)) (λ s. grind (e))
-          (kw-sim n n c rc fname (lw.classify args) (eacharg-map (Supp n c) NS up (lw.classify args) s1.0)
-            (each-map (Supp n c) NS up (lw.blocks_of (lw.classify args)) s1.1))
-    | false ↦ λ e.
-        let s1 = cond-false (lw.has_kw (lw.classify args)) e sup in
-        sim-eq c rc (lw.call_node (lw.cmp n) c (sc.global fname ∷ args)) (mcall (lw.cmp n) c fname (lw.pos_of (lw.classify args)))
-          (rv.call_r (rv.reval n) rc (sc.global fname ∷ args)) (mrun (rv.reval n) rc fname (lw.pos_of (lw.classify args)))
-          (λ b. grind (e)) (λ s. grind (e))
-          (mcall-sim n n c rc fname (lw.pos_of (lw.classify args)) (each-map (Supp n c) NS up (lw.pos_of (lw.classify args)) s1))
-  ] refl
+  read-any n c rc (l_global main fname) (sc.global fname) args (global-callee c rc fname) il ih sup
+call-any n c rc (sc.slot k ∷ args) il ih sup =
+  read-any n c rc (l_slot (lw.sat_add k 1)) (sc.slot k) args (slot-any-node zero zero c rc k sup.0 sup.1) il ih sup.2
 call-any n c rc (other ∷ args) il ih sup = unsup-eq c rc (lw.call_node (lw.cmp n) c (other ∷ args)) (rv.call_r (rv.reval n) rc (other ∷ args)) (λ b. refl) (λ s. refl)
 
 pub and-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppTwo (Supp n) c args

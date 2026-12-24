@@ -3,8 +3,9 @@
 -- operand that holds its value, and emits the statements that compute it:
 -- - a slot or a Main global is read by a statement of its own, where it stands, so a call's
 --   arguments are read left to right as the tree evaluator reads them;
--- - a call's callee is Base's name (`global base f`), where Julia 1.14 reads `Main.:f` and calls the
---   value: function values are M7's (#368 lists the difference);
+-- - a call's callee is read first, into a statement of its own, then the arguments, and the value read is
+--   called: a global of Main (#667), or a local (#745), as Julia 1.14 reads one that an argument could
+--   change (one that none can, it names in the call itself: `(h)(y)`, #368);
 -- - `&&`, `||`, a comparison chain and `if` branch to labels, and their values meet in a slot of their
 --   own, past the bindings' slots (Julia's `@_n`);
 -- - `while` jumps back to its condition; `break` and `continue` jump to the innermost loop's labels;
@@ -264,25 +265,31 @@ abbrev pub arg_ops : (Ctx → Res → Build → LOperand × Build) → Ctx → L
 arg_ops go c xs b = mapM pst-core (arg_op go c) xs b
 
 -- `f(args...; kws...)`, as Julia 1.14 lowers it: the first pass; the keyword values, the inline
--- keywords' then the blocks', and their tuple (Julia's `NamedTuple`); then `f` read into a statement of
--- its own (#700, 1.14's `%9 = Main.f`); then `Core.kwcall(nt, f, args...)`.
-abbrev pub kw_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List ℕ → List CallArg → Build → LOperand × Build
+-- keywords' then the blocks', and their tuple (Julia's `NamedTuple`); then `f`, the callee's operand, read
+-- into a statement of its own (#700, 1.14's `%9 = Main.f`); then `Core.kwcall(nt, f, args...)`.
+abbrev pub kw_node : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → List CallArg → Build → LOperand × Build
 kw_node go c f items b =
   let p = prep go c items b in
   let ki = arg_ops go c p.0.0 p.1 in
   let kb = values go c (blocks_of items) ki.1 in
   let nt = call_of (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 in
   let rp = arg_ops go c p.0.1 nt.1 in
-  let g = emit (l_atom (l_global main f)) rp.1 in
+  let g = emit (l_atom f) rp.1 in
   emit (l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ g.0 ∷ rp.0)) g.1
 
--- `f(args...)`: `f` read into a statement of its own, then the arguments, then the call of the value read
--- (#667, 667c-2, as 1.14's `%1 = Main.f`); with keyword values, `kw_node`. An empty block (`f(;)`)
--- is no argument.
-abbrev pub call_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
-call_node go c (global f ∷ args) b = cond (has_kw (classify args)) (kw_node go c f (classify args) b)
-  (let g = emit (l_atom (l_global main f)) b in
+-- `f(args...)`, `f` the callee's operand: it is read into a statement of its own, then the arguments, then
+-- the call of the value read (#667, 667c-2, as 1.14's `%1 = Main.f`); with keyword values, `kw_node`. An
+-- empty block (`f(;)`) is no argument.
+abbrev pub call_read : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → List Res → Build → LOperand × Build
+call_read go c f args b = cond (has_kw (classify args)) (kw_node go c f (classify args) b)
+  (let g = emit (l_atom f) b in
    let r = values go c (pos_of (classify args)) g.1 in emit (l_call (g.0 ∷ r.0)) r.1)
+
+-- A call's callee: a global of Main, or a local that holds a function (#745), such as a method's own
+-- `#self#`. Any other callee isn't supported yet.
+abbrev pub call_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+call_node go c (global f ∷ args) b = call_read go c (l_global main f) args b
+call_node go c (slot k ∷ args) b = call_read go c (l_slot (sat_add k 1)) args b
 call_node go c other b = unsupported b
 
 -- Whether an assignment is among a tuple's elements: Julia's named tuple, or a syntax error.

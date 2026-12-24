@@ -393,13 +393,14 @@ M7's model:
      `union_of` (normal form) and `Tuple` through `tuple_of`. `Tuple` is a value: the seeded store
      has `Tuple{Vararg{Any}}` after `Any`;
    - **6b:** defaults. `f(a, b = 1, c = b + 1)` is `f(a)`, `f(a, b)` and `f(a, b, c)`, as 1.14 lowers
-     it. A shorter method assigns the missing defaults in order (a later one sees an earlier one), then
-     calls the function with every parameter. 1.14 calls `#self#`; verne calls the method's global
-     name, which behaves the same, until a local callee lowers (#745). `#self#` is kept as Julia's
-     because it is a written contract that the method is recursive (JuliaLowering marks the slot
-     `called`). Without it, an analysis has to prove that fact (dispatch, the binding's stability),
-     possibly only at run time. With it, an optimizer can consider recursion's rewrites, such as tail
-     calls into loops. A required parameter after a default is refused;
+     it. A shorter method calls `#self#`, slot 1, with every parameter, as 1.14 does (#745): each missing
+     default but the last is a `let`'s variable (a later one sees it, its own value doesn't), and the last
+     is the call's last argument. The method's global name wouldn't
+     do: a parameter may have that name (`f(f, y = 2) = f + y`). And `#self#` is a written contract that
+     the method is recursive (JuliaLowering marks the slot `called`). Without it, an analysis has to
+     prove that fact (dispatch, the binding's stability), possibly only at run time. With it, an
+     optimizer can consider recursion's rewrites, such as tail calls into loops. A required parameter
+     after a default is refused;
    - **6c:** `Vararg` parameters. `ys...` and `ys::T...`, the last parameter, desugar to the
      `PType`s `tva_any` and `tva T`. Lowering sets the body's `isva` (Julia's `CodeInfo.isva`).
      `define_method` makes the signature `Tuple{…, Vararg{T}}` from the last type, and `apply` packs
