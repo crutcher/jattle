@@ -169,6 +169,10 @@ belongs to.
   later call that `requires` the state's length (`union_all`, `scoped`, with `length g < 2 ^ 32`)
   is a goal the tactic can't close once `g` came back from such a call. Make the checks that need it
   first, or use a fresh store for each case that needs one.
+- **A test compares a generated table's length with its `COUNT`, never a literal** (spills 023
+  and 052): `assert!(ds.len() == 35)` broke when a builtin was added, first in eval's tests and then,
+  after eval's fix, in types' (`types/src/tests.rt`). Read `types::builtins::COUNT` or `OPS`; eval's
+  README lists what else changes when the table grows.
 - **A test function's goals can't be answered in `proofs/`** (spill 028): `crate.needs` doesn't
   list test-only functions. A test helper whose goals need a hand proof (`desugar_first`,
   `tree_run`) goes in the library, outside `#[cfg(test)]`.
@@ -322,6 +326,9 @@ belongs to.
   nesting and calls, beside other agents' builds, filled it, and the OOM killer ended the session
   (2026-12-24). Run a limit probe under `tools/shell/probe.sh` (a 1 GB cgroup cap), measure at small
   sizes and extrapolate. `tools/bazel` lets two Bazel builds run at once and queues the rest.
+- **Bazel colours its output, so `grep "^ERROR"` misses a failed build:** the line starts
+  `\x1b[31m\x1b[1mERROR:`, the build looked clean, and the old binary ran (spill 053). Gate on the
+  build's exit code (`bazel build … && ./bazel-bin/…`), or pass `--color=no` before grepping.
 - **A shell variable doesn't outlive its call:** each tool call is a new shell. Name scratchpad files
   by their absolute path in every call, never through a variable set in an earlier one (spill 037).
 - **Rewrite prose by exact replacement.** A regex that replaced a README bullet "up to the next `- **`"
@@ -332,8 +339,8 @@ belongs to.
   wrote (#328). Use an unquoted heredoc only to substitute a shell variable, and then keep backticks
   out of it.
 - **`pkill -f PATTERN` matches the shell that runs it**, whose command line holds the pattern: the
-  call dies with exit 144, and nothing after it runs. It happened nine times, five of them after this
-  entry was written (spill 013). Don't use `pkill`: `tools/shell/stop.sh NAME` stops processes by
+  call dies with exit 144, and nothing after it runs. It happened ten times, six of them after this
+  entry was written (spills 013 and 060). Don't use `pkill`: `tools/shell/stop.sh NAME` stops processes by
   exact name, and `tools/shell/stop.sh -f PATTERN` by command line, skipping its own shell and its
   parents.
   Since #1390 a hook, `tools/shell/guard_pkill.sh`, refuses such a Bash call and names `stop.sh`. It

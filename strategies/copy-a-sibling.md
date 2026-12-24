@@ -26,3 +26,14 @@ the guard needed `Supp`'s `.` case to be `Each (P c) args`, as a call's is.
 **When it doesn't work:** the sibling's shape doesn't fit, as when the setter's result is an operand
 rather than the call's temporary. Then generalize the sibling's lemma over what differs, instead of
 copying it (`vcall-by` became `vcall-res-by`, #831).
+
+**When not to copy at all:** the sibling is a whole proof or printer, and the new form differs from it
+in one step. Then copying leaves two bodies that must change together, and the third use copies
+again. On 2026-12-24 this happened three times in one day. Stage 2 of sub_env's completeness copied
+stage 1's `complete-at` and run pass: about 85 verbatim lines in `complete-at-app`, and 90 in
+`pass-fnode-ok`, which differ only in the body check (#1393). `match_at` was walked again for each
+new invariant (#1395). `gshow` copied Stage A's tuple and Vararg printers (#1398). The signal is a
+copy of more than about 30 lines whose diff from its sibling is one call, one premise or one
+predicate. Then write the core once, with that difference as an argument (the check step, the guard,
+the relation). Each copy becomes a thin instance of it. Do this before the copy merges: the spec
+side often shares one already, as `ss.show_node` takes the recursion as an argument.
