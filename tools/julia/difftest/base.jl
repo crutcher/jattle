@@ -7,7 +7,7 @@ word(x::Int64) = reinterpret(UInt64, x)
 outcome(f) = try
     word(f())
 catch e
-    e isa DivideError ? :DivideError : rethrow()
+    e isa DivideError ? :DivideError : e isa DomainError ? :DomainError : rethrow()
 end
 
 f64(x) = reinterpret(Float64, UInt64(x))
@@ -57,6 +57,20 @@ const OPS = Dict(
     "imod" => (a, b) -> outcome(() -> mod(i64(a), i64(b))),
     "ifld" => (a, b) -> outcome(() -> fld(i64(a), i64(b))),
     "icld" => (a, b) -> outcome(() -> cld(i64(a), i64(b))),
+    # `^` called with values: a literal exponent would be `Base.literal_pow`'s (#940).
+    "ipow" => (a, b) -> outcome(() -> i64(a)^i64(b)),
+    "bpow" => (a, b) -> try
+        isodd(a)^i64(b)
+    catch e
+        e isa DomainError ? :DomainError : rethrow()
+    end,
+    # A negative power's message, in hex; `-` for a power that has a value.
+    "powmsg" => (a, b) -> try
+        i64(a)^i64(b)
+        "-"
+    catch e
+        e isa DomainError ? bytes2hex(codeunits(e.msg)) : rethrow()
+    end,
     "ilt" => (a, b) -> i64(a) < i64(b),
     "ishl" => (a, b) -> word(i64(a) << i64(b)),
     "isshr" => (a, b) -> word(i64(a) >> i64(b)),

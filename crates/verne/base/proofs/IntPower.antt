@@ -1,0 +1,93 @@
+-- The integer power (#940): the loop squares the base, halves the exponent, and keeps the product's
+-- remainder mod 2^64.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod IntPower ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Nat use pow-zero, pow-suc, mul-mod, mod-mod, mod-mul-mod, mul-mod-mod, mod-eq_of_lt, mul-one
+from std.Path use ap, sym, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Arith use pow-halve
+from std.List use append_assoc
+use Rattle.base.specs.IntPower as ip
+from Rattle.base.crate.needs use int_power-power-loop-k-preserved-goal, int_power-power-returns-goal, int_power-power_message-returns-goal
+
+-- A power's remainder depends on its base only by the base's remainder.
+pub pow-mod : (b k m : ℕ) → (b % m) ^ k % m ≡ b ^ k % m
+pow-mod b zero m = ap (λ x. x % m) (pow-zero (b % m) ∙ sym (pow-zero b))
+pow-mod b (suc k) m =
+  ap (λ x. x % m) (pow-suc (b % m) k)
+  ∙ mul-mod ((b % m) ^ k) (b % m) m
+  ∙ ap (λ x. x * (b % m % m) % m) (pow-mod b k m)
+  ∙ ap (λ x. b ^ k % m * x % m) (mod-mod b m)
+  ∙ sym (mul-mod (b ^ k) b m)
+  ∙ ap (λ x. x % m) (sym (pow-suc b k))
+
+-- One round of squaring, modulo `m`: the base squared, the exponent halved, and the product taking the
+-- base when the exponent is odd (`square-odd`) or staying (`square-even`).
+squared : (r b k m : ℕ) → r * (b * b % m) ^ k % m ≡ r * (b * b) ^ k % m
+squared r b k m =
+  sym (mul-mod-mod r ((b * b % m) ^ k) m) ∙ ap (λ x. r * x % m) (pow-mod (b * b) k m) ∙ mul-mod-mod r ((b * b) ^ k) m
+
+pub square-odd : (y b k m : ℕ) → k % 2 ≡ 1 → (y * b % m) * (b * b % m) ^ (k / 2) % m ≡ y * b ^ k % m
+square-odd y b k m odd =
+  mod-mul-mod (y * b) ((b * b % m) ^ (k / 2)) m
+  ∙ squared (y * b) b (k / 2) m
+  ∙ ap (λ x. x % m) (sym (pow-halve y b k ∙ ap (λ e. (y * b ^ e) * (b * b) ^ (k / 2)) odd ∙ one))
+  where
+    one : (y * b ^ 1) * (b * b) ^ (k / 2) ≡ (y * b) * (b * b) ^ (k / 2)
+    one = grind (pow-suc b 0, pow-zero b)
+
+pub square-even : (y b k m : ℕ) → k % 2 ≡ 0 → y * (b * b % m) ^ (k / 2) % m ≡ y * b ^ k % m
+square-even y b k m even =
+  squared y b (k / 2) m
+  ∙ ap (λ x. x % m) (sym (pow-halve y b k ∙ ap (λ e. (y * b ^ e) * (b * b) ^ (k / 2)) even ∙ zeroth))
+  where
+    zeroth : (y * b ^ 0) * (b * b) ^ (k / 2) ≡ y * (b * b) ^ (k / 2)
+    zeroth = grind (pow-zero b)
+
+-- The loop's step on the names the code gives the new values, and its end.
+pub round-odd : (y b k m r y' b' k' : ℕ) → k % 2 ≡ 1 → y' ≡ y * b % m → b' ≡ b * b % m → k' ≡ k / 2 →
+  y * b ^ k % m ≡ r → y' * b' ^ k' % m ≡ r
+round-odd y b k m r y' b' k' odd ey eb ek inv = rw (ey, eb, ek) (square-odd y b k m odd ∙ inv)
+
+pub round-even : (y b k m r y' b' k' : ℕ) → k % 2 ≡ 0 → y' ≡ y → b' ≡ b * b % m → k' ≡ k / 2 →
+  y * b ^ k % m ≡ r → y' * b' ^ k' % m ≡ r
+round-even y b k m r y' b' k' even ey eb ek inv = rw (ey, eb, ek) (square-even y b k m even ∙ inv)
+
+pub last-round : (y b k m r : ℕ) → k ≤ 0 → y < m → y * b ^ k % m ≡ r → y ≡ r
+last-round y b (suc k) m r done small inv = absurd omega
+last-round y b zero m r done small inv = sym (ap (λ e. y * e % m) (pow-zero b) ∙ ap (λ v. v % m) (mul-one y) ∙ mod-eq_of_lt small) ∙ inv
+
+-- ---- The code
+
+pub int_power-power-loop-k-preserved {𝓁} : int_power-power-loop-k-preserved-goal {𝓁}
+int_power-power-loop-k-preserved known =
+  let y = known.loop-k.y in
+  let b = known.loop-k.b in
+  let k = known.loop-k.k in
+  let r = known.args.x ^ known.args.p % 2 ^ 64 in
+  elim known.if-k-eq1.branch [
+    | inl way ↦ round-odd y b k (2 ^ 64) r _ _ _ way.if-k-eq1.is (way.y-is ∙ way.wrapping_mul-y.ensures.value)
+        known.wrapping_mul-b.ensures.value known.k.is known.loop-k.invariant
+    | inr way ↦
+        let even : k % 2 ≡ 0 = grind (way.if-k-eq1.is) in
+        round-even y b k (2 ^ 64) r _ _ _ even way.y-is known.wrapping_mul-b.ensures.value known.k.is known.loop-k.invariant
+  ]
+
+pub int_power-power-returns {𝓁} : int_power-power-returns-goal {𝓁}
+int_power-power-returns known =
+  last-round known.loop-k.y known.loop-k.b known.loop-k.k (2 ^ 64) _ known.loop-k-test.is known.ranges-loop-k.y known.loop-k.invariant
+
+-- The message is written piece by piece, so it is the pieces joined.
+pub int_power-power_message-returns {𝓁} : int_power-power_message-returns-goal {𝓁}
+unfolding ip.power_message
+int_power-power_message-returns known =
+  rw (
+      known.append-11.ensures.value, known.print_int-8.ensures.value, known.append-10.ensures.value,
+      known.print_int-7.ensures.value, known.append-9.ensures.value, known.print_int-6.ensures.value, known.append-8.ensures.value,
+      known.print_int-5.ensures.value, known.append-7.ensures.value, known.print_int-4.ensures.value, known.append-6.ensures.value,
+      known.print_float.ensures.value, known.append-5.ensures.value, known.print_int-3.ensures.value, known.append-4.ensures.value,
+      known.print_int-2.ensures.value, known.append-3.ensures.value, known.push.ensures.value, known.append-2.ensures.value,
+      known.print_int.ensures.value, known.append.ensures.value, known.to_float.ensures.value, known.neg.ensures.value,
+      known.new-out.ensures.value)
+    (simp (append_assoc))

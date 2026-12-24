@@ -36,6 +36,10 @@ the conformance run (#292) will use it.
   - A `Float64` meets an `Int64` or a `Bool` as Julia promotes them, for `+ - * /`.
   - `/` always gives a float, `Int64`s included.
   - Comparisons with a float are exact (`9007199254740993 > 9007199254740992.0`).
+  - `^` (#940) is base's `int_power`: an `Int64`'s power wraps, a `Bool`'s is a `Bool`, and a negative power of
+    anything but 1, -1 and `true` is a `DomainError`. Not yet: a power of a float or by one (#793), and a literal
+    negative exponent, however written (`2^-1`, `x ^= -1`), which is `Base.literal_pow`'s in Julia (`2^-1` is `0.5`):
+    both evaluators refuse it (`ast::literal_power`).
   - `false * x` is a zero with `x`'s sign, even for NaN and the infinities (Julia's strong zero), and
     `false + x` is `x` itself, `-0.0` too (`ifelse(b, 1 + x, x)`).
 - **Keyword arguments:** no builtin takes one, so a call with a keyword argument is a `MethodError`,

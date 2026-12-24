@@ -45,7 +45,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
 | `struct_decl t s m ns ts` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`). Not yet: inner constructors, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
 | `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a curly, `Type{T}`, `Union{…}` or `Tuple{…}`, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248), as its nodes in postorder, each a name or a head of `k`, `tcurly`, #655, #739, #764, which lowering makes `Core.apply_type` calls innermost first, as Julia does (`curly_ops`); or a vararg, `tva_any` and `tva`, #739; none for `Any`), the body. Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
-| `bad` | what no parse gives |
+| `bad` | what isn't supported, or no parse gives |
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
 down, so that only `dsg` recurses, and the fuel (2^60) is more than any expression's size.
@@ -103,7 +103,13 @@ there its own); Julia's first pass (`prep`) evaluates, in source order, each tha
 literal, positional or keyword; then the keyword values, inline then the blocks', their tuple (Julia's
 `NamedTuple`), and `Core.kwcall(nt, f, positional...)`, the names and literals among the positional
 arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes keywords.
-`f(;)` is an ordinary call. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
+`f(;)` is an ordinary call. A power by a negative literal (`x^-1`, `x ^= -1`: `ast`'s `literal_power`) isn't
+supported yet (#940): JuliaLowering expands every literal power to `Base.literal_pow(^, x, Val(p))`, which with a
+`p` that isn't negative gives the call's value, and with a negative one another (`2^-1` is `0.5`). It desugars to
+`bad` applied to its translation (`refuse_if`), so it throws `Unsupported` when it runs, and scope analysis still sees
+what it assigns; `local x ^= -1` declares `x` and assigns it `bad`. This refuses a program with a `^` of its own in
+Main too, which Julia calls: desugaring can't tell whose `^` it is. `x^-(1)`, whose exponent is no literal, calls
+`^` by value and runs. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
 Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. `a.x`, a name after a dot, desugars to a `.` node over `a` and `:x` (`dot_of`, #740), which lowering makes `Base.getproperty(a, :x)` (`dot_node`; reval's `dot_r`; `Refine`'s `dot-any`, by `vcall-sim`), qualified as Julia's is, so a program's own `getproperty` doesn't capture it (#826); `a.x op= v`, for a name `a`, to `a.x = a.x op v` (`name_getter`, `field_update`; another object, which Julia reads once, isn't supported); `a.x = v` to a `.` node over `a`, `:x` and `v` (`eq_of` recognises the `.` node on the left: `is_getter`, `setter`), which lowering makes `Base.setproperty!(a, :x, v)` with `v`'s value, not the call's, as Julia's (a typed field's converted value is the call's; `Refine`'s `vcall-res-by` and `set-step`); other dots (`Base.f`) stay unsupported, as reading a module isn't supported. `:x`, a quote of one name, desugars to `quoted x` and lowers to the literal symbol (`quote_of`; in Refine, `quoted-any-node`, #740); a quote of anything else isn't supported. A curly `H{T…}` in an expression is a call of `Core.apply_type` on the values (`curly_node`, #740), which `reval` runs by `Reflect.apply_type_d` on its process (`curly_r`, `apply_vals`; in Refine, `curly-any`, `vapply-sim`, `apply-step` and `proc-sim`). A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378), `t` evaluated first and once. In an index, `end` and `begin`
 are `Base.lastindex` and `Base.firstindex` of `t`'s value, with the index's position for several
