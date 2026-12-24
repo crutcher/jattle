@@ -2,7 +2,7 @@
 -- `sup_abstract_from` gives `SupAbstract`.
 from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌^◌
 from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
-from Rattle.facts.specs.Lemmas.Cases use dec
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
 from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -531,28 +531,91 @@ unique-ok st0 st ds ok pw uw e e' de de' ae ae' we nw ps =
     ]
   ]
 
-pub premises-of : (st : List Node) (ds : List Decl) → premises_ok st ds ≡ true → CheckedStore st ds
-premises-of st ds w =
-  let w1 : wf_from st 0 ≡ true = grind (w) in
-  let w2 : decls_ok_from ds 0 ≡ true = grind (w) in
-  let w3 : sup_abstract_from ds ds ≡ true = grind (w) in
-  let w4 : one_inst_from ds (length ds) ds ≡ true = grind (w) in
+-- What `premises_ok` checks of the declarations alone, true with every store.
+abbrev pub DeclChecks : List Decl → Type 0
+DeclChecks ds = (decls_ok_from ds 0 ≡ true) × (sup_abstract_from ds ds ≡ true) × (one_inst_from ds (length ds) ds ≡ true)
+  × ((st : List Node) → params_ok_from st ds ds ≡ true) × (decl_abstract ds builtins-TYPEOFBOTTOM ≡ false)
+  × (leb (length ds) (2 ^ 32) ≡ true) × (bottom_alone_n ds 0 (length ds) ≡ true) × ((st : List Node) → unique_n st ds 0 (length ds) ≡ true)
+
+-- What it checks of the store: what a store that grows has to keep.
+abbrev pub StoreChecks : List Node → List Decl → Type 0
+StoreChecks st ds = WellFormed st × DeclaredIn st ds × (unions_canon_from st ds st ≡ true)
+
+pub param_ok-store : (st st2 : List Node) (ds : List Decl) (p : Param) → param_ok st ds p ≡ param_ok st2 ds p
+param_ok-store st st2 ds (Declared d) = refl
+param_ok-store st st2 ds (Ty a) = refl
+param_ok-store st st2 ds p = refl
+
+pub params_all-store : (st st2 : List Node) (ds : List Decl) (ps : List Param) → params_all st ds ps ≡ params_all st2 ds ps
+params_all-store st st2 ds [] = refl
+params_all-store st st2 ds (p ∷ ps) = grind (param_ok-store st st2 ds p, params_all-store st st2 ds ps)
+
+pub params_ok_from-store : (st st2 : List Node) (ds all : List Decl) → params_ok_from st ds all ≡ params_ok_from st2 ds all
+params_ok_from-store st st2 ds [] = refl
+params_ok_from-store st st2 ds (d ∷ rest) = grind (params_all-store st st2 ds (Decl.params d), params_ok_from-store st st2 ds rest)
+
+-- Parameters without a `Ty` are the same or not whatever the store.
+pub same_param-store : (st st2 : List Node) (ds : List Decl) (p q : Param) → param_ok st ds p ≡ true
+    → same_param st ds p q ≡ same_param st2 ds p q
+same_param-store st st2 ds (Ty a) q op = absurd (grind (op))
+same_param-store st st2 ds p q op = refl
+
+pub same_params-store : (st st2 : List Node) (ds : List Decl) (ps qs : List Param) → params_all st ds ps ≡ true
+    → same_params st ds ps qs ≡ same_params st2 ds ps qs
+same_params-store st st2 ds [] [] ap = refl
+same_params-store st st2 ds [] (q ∷ qs) ap = refl
+same_params-store st st2 ds (p ∷ ps) [] ap = refl
+same_params-store st st2 ds (p ∷ ps) (q ∷ qs) ap =
+  grind (same_param-store st st2 ds p q (grind (ap)), same_params-store st st2 ds ps qs (grind (ap)))
+
+pub twins-store : (st st2 : List Node) (ds : List Decl) (d e : Decl) → params_all st ds (Decl.params d) ≡ true
+    → twins st ds d e ≡ twins st2 ds d e
+twins-store st st2 ds d e ap = grind (same_params-store st st2 ds (Decl.params d) (Decl.params e) ap)
+
+pub none_twin-store : (st st2 : List Node) (ds : List Decl) (d : Decl) (es : List Decl) → params_all st ds (Decl.params d) ≡ true
+    → none_twin st ds d es ≡ none_twin st2 ds d es
+none_twin-store st st2 ds d [] ap = refl
+none_twin-store st st2 ds d (e ∷ es) ap = grind (twins-store st st2 ds d e ap, none_twin-store st st2 ds d es ap)
+
+pub twin_free_at-store : (st st2 : List Node) (ds : List Decl) → params_ok_from st ds ds ≡ true → (i : ℕ)
+    → twin_free_at st ds i ≡ twin_free_at st2 ds i
+twin_free_at-store st st2 ds po i =
+  elim (dec_opt (get_elem? ds i)) [
+    | inl y ↦ grind (y.1, none_twin-store st st2 ds y.0 (drop (suc i) ds) (params_ok_from-at st ds ds i y.0 po y.1))
+    | inr n0 ↦ grind (n0)
+  ]
+
+pub unique_n-store : (st st2 : List Node) (ds : List Decl) → params_ok_from st ds ds ≡ true → (i n : ℕ)
+    → unique_n st ds i n ≡ unique_n st2 ds i n
+unique_n-store st st2 ds po i zero = refl
+unique_n-store st st2 ds po i (suc n) = grind (twin_free_at-store st st2 ds po i, unique_n-store st st2 ds po (suc i) n)
+
+pub checks-of : (st : List Node) (ds : List Decl) → premises_ok st ds ≡ true → DeclChecks ds × StoreChecks st ds
+checks-of st ds w =
   let po : params_ok_from st ds ds ≡ true = grind (w) in
-  let uc : unions_canon_from st ds st ≡ true = grind (w) in
-  let w7 : declared_from ds st ≡ true = grind (w) in
-  let tb : decl_abstract ds builtins-TYPEOFBOTTOM ≡ false = grind (w) in
-  let w9 : leb (length ds) (2 ^ 32) ≡ true = grind (w) in
-  let ba : bottom_alone_n ds 0 (length ds) ≡ true = grind (w) in
   let un : unique_n st ds 0 (length ds) ≡ true = grind (w) in
-  let dl : length ds ≤ 2 ^ 32 = grind (w9) in
-  let wf = wf_from-wf st w1 in
-  let ok = decls_ok-ok ds w2 in
-  let sa = sup_abstract-ok ds w3 in
-  let dc = declared-ok st ds w7 in
+  ( ( grind (w), grind (w), grind (w)
+    , λ st2. sym (params_ok_from-store st st2 ds ds) ∙ po
+    , grind (w), grind (w), grind (w)
+    , λ st2. sym (unique_n-store st st2 ds po 0 (length ds)) ∙ un )
+  , (wf_from-wf st (grind (w)), declared-ok st ds (grind (w)), grind (w)) )
+
+-- Every premise of `sub_env`'s completeness, from the two halves.
+pub checked-of : (st : List Node) (ds : List Decl) → DeclChecks ds → StoreChecks st ds → CheckedStore st ds
+checked-of st ds dk sk =
+  let wf = sk.0 in
+  let dc = sk.1 in
+  let uc = sk.2 in
+  let po = dk.3 st in
+  let ok = decls_ok-ok ds dk.0 in
+  let sa = sup_abstract-ok ds dk.1 in
   let pb : ParamsBelow ds (length st) = λ e de at a pin.
     absurd (grind (params_all-in st ds (Decl.params de) (Ty a) (params_ok_from-at st ds ds e de po at) pin)) in
-  ((wf, ok, one_inst-ok ds ok w4, sa, pins-decide st ds ok po), (wf, sa, tb), pb, closed-decide st ds wf ok dc uc po,
-    param-canon st ds po, dl, dc, bottom-alone-ok ds ba, λ st2. unique-ok st st2 ds ok po un)
+  ((wf, ok, one_inst-ok ds ok dk.2, sa, pins-decide st ds ok po), (wf, sa, dk.4), pb, closed-decide st ds wf ok dc uc po,
+    param-canon st ds po, grind (dk.5), dc, bottom-alone-ok ds dk.6, λ st2. unique-ok st st2 ds ok po (dk.7 st))
+
+pub premises-of : (st : List Node) (ds : List Decl) → premises_ok st ds ≡ true → CheckedStore st ds
+premises-of st ds w = let k = checks-of st ds w in checked-of st ds k.0 k.1
 
 -- ---- SPEC claim 4, from the load checks
 
@@ -569,3 +632,5 @@ sub_env-complete-checked st ds g ρ a b w gb F0 cc fa pcv sb gd ui =
   sub_env-complete-app st ds g ρ a b cs.0 cs.1 cs.2 gb cs.3 cs.4 cs.5 F0 cc fa pcv sb gd ui
 
 -- ---- No declaration but `TypeofBottom` under it, and one instance per parameters (#1302)
+
+-- ---- The premises that read only the declarations, and those that read the store (#1351)
