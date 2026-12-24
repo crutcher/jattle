@@ -88,7 +88,7 @@ What was checked, and how:
 
 ## Cleanup
 
-- The local scratch folder `~/.cache/rfc02-scratch` holds logs, drafts, the timing runs and the unproved
+- The follow-up's local scratch folder (outside the repository) holds logs, drafts, the timing runs and the unproved
   binaries; delete it after the PR. `docs/frontier/reviews/02/timing/bin/` is ignored and can be deleted.
 - The temporary base worktree was removed, after `bazel clean --expunge`. Bazel is shut down in this
   worktree.

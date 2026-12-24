@@ -1,6 +1,6 @@
 # Strategies for AnTT iteration
 
-How to choose the next move when a trial (`bazel run //crates/NAME:NAME.dev`) leaves goals or errors.
+How to choose the next move when a trial (`bazel run //crates/GROUP/NAME:NAME.dev`) leaves goals or errors.
 Each page is one reasoning strategy: the signal that calls for it, the move, why it works (what the
 prover is doing), an example from this repository, and what to try when it doesn't work.
 

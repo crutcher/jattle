@@ -21,7 +21,7 @@ bazel test //crates/rattle/testkit/tests:testkit_tests_test
 ```
 
 `records_nothing` fails with exit status 1 and no message. `is_reproducible` aborts at its first
-failing `assert_that!`, which prints the line, what was expected and the number found.
+failing `assert_that_panics!`, which prints the line, what was expected and the number found.
 
 ## How it is checked
 

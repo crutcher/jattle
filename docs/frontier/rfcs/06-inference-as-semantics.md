@@ -42,7 +42,7 @@ Three constraints shape any fix:
 
 ## Evidence
 
-**What 1.14.0-rc1 prints.** All rows rerun for this draft with `~/.juliaup/bin/julia +1.14.0-rc1`
+**What 1.14.0-rc1 prints.** All rows rerun for this draft with `julia +1.14.0-rc1` (through juliaup)
 (`research/probes/base/inf*.jl` hold the base report's versions):
 
 | Program | Prints |

@@ -2,7 +2,7 @@
 
 These are the tests of [`testfiles`](../README.md): splitting text into lines, words and blocks, and
 reading files that `rattle_files` embedded. They are written with [`expect`](../../expect/README.md)'s
-`assert_that!`, and read fixtures from [`data/`](data/BUILD.bazel), a `rattle_files` crate,
+`assert_that_panics!`, and read fixtures from [`data/`](data/BUILD.bazel), a `rattle_files` crate,
 `testfiles_fixtures`, which needs a package of its own.
 
 ## What it checks
@@ -22,7 +22,7 @@ reading files that `rattle_files` embedded. They are written with [`expect`](../
 bazel test //crates/rattle/testfiles/tests:testfiles_tests_test
 ```
 
-Each test aborts at its first failing `assert_that!`, which prints the line, what was expected, and
+Each test aborts at its first failing `assert_that_panics!`, which prints the line, what was expected, and
 the spans or bytes found.
 
 ## How it is checked
