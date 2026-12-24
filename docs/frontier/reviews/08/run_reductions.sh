@@ -3,7 +3,7 @@
 # Usage: run_reductions.sh OUTDIR. Low priority, on cores 16-31.
 set -u
 out=${1:?outdir}; here=$(cd "$(dirname "$0")" && pwd); mkdir -p "$out"
-J="nice -n 19 taskset -c 16-31 $HOME/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no"
+J="nice -n 19 taskset -c 16-31 ${JULIA_RC1:-julia +1.14.0-rc1} --startup-file=no"
 run() { label=$1; shift; $J "$@" "$here/reductions.jl" > "$out/red.$label.txt" 2>&1; }
 run default
 run default2

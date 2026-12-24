@@ -4,9 +4,9 @@
 # Usage: run_probes.sh OUTDIR. Low priority, on cores 16-31.
 set -u
 out=${1:?outdir}; here=$(cd "$(dirname "$0")" && pwd)
-J="nice -n 19 taskset -c 16-31 $HOME/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no"
-N="nice -n 19 taskset -c 16-31 $HOME/.local/opt/julia-nightly-20261223/bin/julia --startup-file=no"
-O="nice -n 19 taskset -c 16-31 $HOME/.local/opt/julia-1.12.6/bin/julia --startup-file=no"
+J="nice -n 19 taskset -c 16-31 ${JULIA_RC1:-julia +1.14.0-rc1} --startup-file=no"
+N="nice -n 19 taskset -c 16-31 ${JULIA_NIGHTLY:?set JULIA_NIGHTLY to the 2026-12-23 nightly julia} --startup-file=no"
+O="nice -n 19 taskset -c 16-31 ${JULIA_1_12:?set JULIA_1_12 to a Julia 1.12.6} --startup-file=no"
 run() { label=$1; shift; mkdir -p "$out/$label"; for p in "$here"/probes/*.jl; do n=$(basename "$p" .jl)
   "$@" "$p" > "$out/$label/$n.out" 2> "$out/$label/$n.err"; done; }
 run default $J
