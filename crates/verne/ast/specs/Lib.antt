@@ -45,6 +45,30 @@ pub data Expr : Type 0 where
   -- A head named by its text, which no green node has either: an updating operator's (`+=`, #332).
   named : List ℕ → Span → Expr
 
+-- A head's rule (#296): one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows.
+-- `rule_of` gives each head its own.
+pub data Rule : Type 0 where
+  -- The head over its arguments, as Julia keeps most heads.
+  r_plain : Rule
+  -- Parentheses give what they hold.
+  r_parens : Rule
+  -- A call: an infix one's operator first; a prefix one's keywords and `parameters` (`call_expr`).
+  r_call : Rule
+  -- `..` or `...` as a name.
+  r_dots : Rule
+  -- `f(x) = body`.
+  r_short_fn : Rule
+  -- `struct`, its mutable flag first.
+  r_struct : Rule
+  -- `a ? b : c` is `if`.
+  r_if : Rule
+  -- `x += y`.
+  r_op_eq : Rule
+  -- `elseif`, `for` and `let`: their first argument rewritten (`first_rule`).
+  r_elseif : Rule
+  r_for : Rule
+  r_let : Rule
+
 -- `f` applied to the arguments, the first first.
 -- How many nodes an expression has: a measure for recursion over it.
 abbrev pub size : Expr → ℕ
@@ -195,19 +219,13 @@ op_eq sp (l ∷ sym t ts ∷ r ∷ []) = app (app (named (t ++ (61 ∷ [])) sp) 
 op_eq sp (sym t ts ∷ []) = sym (t ++ (61 ∷ [])) sp
 op_eq sp args = node OpEq sp args
 
--- Whether a head is one of these.
-abbrev pub is_m5 : Head → Bool
-is_m5 h = same_head h (HeadToken Question) || same_head h OpEq || same_head h (HeadToken KwElseif)
-  || same_head h (HeadToken KwFor) || same_head h (HeadToken KwLet)
-
--- `?:` is `if`; `op=` its operator's head; and the first argument of `elseif`, `for` and `let` as above.
-abbrev pub m5_node : Head → Span → List Expr → Expr
-m5_node h sp args =
-    cond (same_head h (HeadToken Question)) (node (HeadToken KwIf) sp args)
-      (cond (same_head h OpEq) (op_eq sp args)
-        (cond (same_head h (HeadToken KwElseif)) (node h sp (first_arg (in_block sp) args))
-          (cond (same_head h (HeadToken KwFor)) (node h sp (first_arg iterspec args))
-            (node h sp (first_arg let_binds args)))))
+-- The first argument's rewrite, for the rules that have one: `elseif`'s condition in a block, `for`'s
+-- iteration, and `let`'s bindings.
+abbrev pub first_rule : Rule → Span → Expr → Expr
+first_rule r_elseif sp e = in_block sp e
+first_rule r_for sp e = iterspec e
+first_rule r_let sp e = let_binds e
+first_rule other sp e = e
 
 -- ---- Calls, parentheses, and every other head
 
@@ -235,12 +253,40 @@ short_fn sp other = node (HeadToken KwFunction) sp other
 abbrev pub struct_expr : Node → Span → List Expr → Expr
 struct_expr n sp args = node n.head sp (lit (bool (eqb (n.flags / 256 % 2) 1)) sp ∷ args)
 
+-- ---- The table (#296): every head's rule, in one place
+
+-- Which head is which rule: JuliaSyntax's `_node_to_expr`, a branch each, and `r_plain` for a head
+-- that Julia keeps as it is.
+abbrev pub rule_of : Node → Rule
+rule_of n =
+    cond (same_head n.head DotsIdentifier) r_dots
+      (cond (is_short_fn n) r_short_fn
+        (cond (same_head n.head (HeadToken KwStruct)) r_struct
+          (cond (same_head n.head (HeadToken Question)) r_if
+            (cond (same_head n.head OpEq) r_op_eq
+              (cond (same_head n.head (HeadToken KwElseif)) r_elseif
+                (cond (same_head n.head (HeadToken KwFor)) r_for
+                  (cond (same_head n.head (HeadToken KwLet)) r_let
+                    (cond (same_head n.head Parens) r_parens
+                      (cond (same_head n.head Call) r_call r_plain)))))))))
+
+-- A node by its rule, from its arguments in source order.
+abbrev pub rewrite : Rule → Node → Span → List Expr → Expr
+rewrite r_plain n sp args = node n.head sp args
+rewrite r_parens n sp args = elim (only args) [ | some a ↦ a | none ↦ node n.head sp args ]
+rewrite r_call n sp args = call_expr n sp args
+rewrite r_dots n sp args = sym (dots_name n.flags) sp
+rewrite r_short_fn n sp args = short_fn sp args
+rewrite r_struct n sp args = struct_expr n sp args
+rewrite r_if n sp args = node (HeadToken KwIf) sp args
+rewrite r_op_eq n sp args = op_eq sp args
+rewrite r_elseif n sp args = node n.head sp (first_arg (first_rule r_elseif sp) args)
+rewrite r_for n sp args = node n.head sp (first_arg (first_rule r_for sp) args)
+rewrite r_let n sp args = node n.head sp (first_arg (first_rule r_let sp) args)
+
+-- An inner node, from its arguments in source order.
 abbrev pub inner_expr : Node → Span → List Expr → Expr
-inner_expr n sp args =
-    cond (same_head n.head DotsIdentifier) (sym (dots_name n.flags) sp)
-      (cond (is_short_fn n) (short_fn sp args)
-        (cond (same_head n.head (HeadToken KwStruct)) (struct_expr n sp args)
-          (cond (is_m5 n.head) (m5_node n.head sp args) (call_expr n sp args))))
+inner_expr n sp args = rewrite (rule_of n) n sp args
 
 -- A subtree read so far: how many green nodes it has, and its `Expr`, or none for trivia.
 pub record Entry : Type 0 where
