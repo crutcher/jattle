@@ -1,0 +1,60 @@
+-- Interning: a store of distinct nodes, where adding a node that's already there gives back its handle,
+-- as a `PSt` over the store (`PlainState`). A hash-consed store of terms has this shape; written once
+-- here with its laws, each such store is an instance.
+-- `Prefix` is the relation every interning step keeps: an old handle names the same node afterwards.
+from Prim.Native.Nat use ℕ, suc
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from native.List use length, get_elem?
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+from Rattle.facts.specs.Lemmas.PlainState use PSt
+from Rattle.facts.specs.Lemmas.State use Keeps
+from Rattle.facts.specs.Lemmas.Cases use dec
+from RattleGenerated.Prelude use inl, inr, ◌-◌
+
+-- ---- Prefix: the old list, then more.
+
+abbrev pub Prefix : {A : Type 0} → List A → List A → Type 0
+Prefix {A = A} old new = (rest : List A) × (new ≡ old ++ rest)
+
+pub prefix-refl : {A : Type 0} (s : List A) → Prefix s s
+prefix-refl s = ([], sym (append-nil s))
+
+pub prefix-trans : {A : Type 0} (a b c : List A) → Prefix a b → Prefix b c → Prefix a c
+prefix-trans a b c ab bc = (ab.0 ++ bc.0, bc.1 ∙ (ap (λ x. x ++ bc.0) ab.1 ∙ append_assoc a ab.0 bc.0))
+
+-- ---- Finding and interning, by an equality `eq` of the caller's.
+
+-- The index of the first node from index `i` on (`s` the nodes from there) that `eq` calls equal to `x`.
+abbrev pub find_by : {A : Type 0} → (A → A → Bool) → List A → A → ℕ → Option ℕ
+find_by eq [] x i = none
+find_by eq (y ∷ ys) x i = cond (eq y x) (some i) (find_by eq ys x (suc i))
+
+-- A found handle with the store as it is, or a new one with `x` at the end.
+abbrev pub found_or_added : {A : Type 0} → List A → A → Option ℕ → ℕ × List A
+found_or_added s x (some h) = (h, s)
+found_or_added s x none = (length s, s ++ (x ∷ []))
+
+-- `x`'s handle: the first equal node's, or a new one at the end.
+abbrev pub intern_by : {A : Type 0} → (A → A → Bool) → A → PSt (List A) ℕ
+intern_by eq x s = found_or_added s x (find_by eq s x 0)
+
+-- Interning keeps `Prefix`: it adds at most one node, at the end.
+pub intern_by-from : {A : Type 0} (s : List A) (x : A) (o : Option ℕ)
+    → Prefix s (found_or_added s x o).1
+intern_by-from s x (some h) = prefix-refl s
+intern_by-from s x none = (x ∷ [], refl)
+
+pub keeps-intern_by : {A : Type 0} (eq : A → A → Bool) (x : A) → Keeps Prefix (intern_by eq x)
+keeps-intern_by eq x s = intern_by-from s x (find_by eq s x 0)
+
+-- What `find_by` finds is there, and equal.
+pub find_by-at : {A : Type 0} (eq : A → A → Bool) (s : List A) (x : A) (i h : ℕ)
+    → find_by eq s x i ≡ some h → (y : A) × (get_elem? s (h - i) ≡ some y) × (eq y x ≡ true)
+find_by-at eq [] x i h found = absurd (grind only found)
+find_by-at eq (y ∷ ys) x i h found =
+  elim (dec (eq y x)) [
+    | inl hit ↦ (y, grind (found, hit), hit)
+    | inr miss ↦ let r = find_by-at eq ys x (suc i) h (grind (found, miss)) in (r.0, grind (r.1, found, miss), r.2)
+  ]
