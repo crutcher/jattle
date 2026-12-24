@@ -131,11 +131,23 @@ def theorem_exists(crate, name):
     # their own. The signature is what comes before, cut at the next `fn`, so that a function with no
     # clauses can't borrow the next one's.
     fn = re.compile(r"\bfn " + re.escape(last) + r"\b(.*?)\n[ \t]*\{[ \t]*\n", re.S)
+    # A trait's method states its contract on a declaration with no body, ended by `;`.
+    decl = re.compile(r"\bfn " + re.escape(last) + r"\b")
     for p in crate_files(crate, {".rt"}):
-        for m in fn.finditer(p.read_text(errors="replace")):
+        text = p.read_text(errors="replace")
+        for m in fn.finditer(text):
             signature = re.split(r"\bfn ", m.group(1), maxsplit=1)[0]
             if re.search(r"\bensures\b", signature):
                 return True
+        for m in decl.finditer(text):
+            lines = text[m.start():].split("\n")
+            for i, line in enumerate(lines[:40]):
+                if line.strip() == "{" or (i > 0 and re.match(r"\s*(pub )?fn ", line)):
+                    break
+                if line.rstrip().endswith(";"):
+                    if re.search(r"\bensures\b", "\n".join(lines[:i + 1])):
+                        return True
+                    break
     thm = re.compile(r"^\s*(abbrev |unfoldable )?pub " + re.escape(name) + r"(\s|$|\{)", re.M)
     for p in crate_files(crate, {".antt"}):
         if thm.search(p.read_text(errors="replace")):
