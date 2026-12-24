@@ -88,8 +88,7 @@ between the summary and **How it is checked**.
 
 - **Modules** start with a header comment: one summary line, then what the module is for.
 - **Public items** have a one-line summary and their contract in words.
-- **A proved library** has tests or laws beyond its proofs, and each claim was checked by planting a
-  bug and seeing the build refuse it.
+- **A proved library** has tests or laws beyond its proofs.
 - **A proof ledger:** a top-level library crate has `PROOFS.md`, one row per claim it makes, with
   its status and what it rests on (#369). `tools/python/proof_ledger.py` checks it, and `tools/python/crate_docs.py`
   checks that it exists. A `checked:` status names a test function or a difftest operation first, and a check

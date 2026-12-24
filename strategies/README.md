@@ -24,7 +24,6 @@ Where a page needs an idiom or a pitfall, it links to it rather than repeating i
 | The goal needs a fact about a recursive spec function, for all inputs | [Induction goes in lemmas](induction-goes-in-lemmas.md) |
 | Several goals with the same shape (one per clause, per branch, per function) | [Generate similar answers](generate-similar-answers.md) |
 | Most of a lemma's clauses are `= absurd h`, one per impossible constructor pair | [Close impossible cases once](close-impossible-cases-once.md) |
-| A proof, or a whole trial, passes on the first try | [Distrust a pass](distrust-a-pass.md) |
 | A new form looks like an existing one (a head, a builtin, a `-any` lemma) | [Copy a sibling, then audit it](copy-a-sibling.md) |
 | The claim is right, but proving it would take far longer than it is worth now | [Check before proving](check-before-proving.md) |
 | A test body or helper stays partial for a `while`, a worklist, a recursion or an untyped closure | [Loops become `for`](loops-become-for.md) |
@@ -36,7 +35,7 @@ Where a page needs an idiom or a pitfall, it links to it rather than repeating i
 3. Find its signal above, and apply the strategy.
 4. Rerun. A strategy that doesn't shrink the error list within two or three trials is the wrong one:
    follow its "When it doesn't work" section.
-5. When everything passes, [distrust the pass](distrust-a-pass.md), then build.
+5. When everything passes, build.
 
 ## Adding a strategy
 

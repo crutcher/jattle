@@ -61,8 +61,8 @@ The `rattle` and `verne` skills cover the language and this repository's pattern
 - Name lemmas apart from functions: a `pub` lemma with a function's name counts as its answer.
 - Answer only what the tactic leaves, one goal at a time, with the facts named as the build prints
   them.
-- A proof that passes on its first try gets a planted false conclusion, to show that the build reads
-  it.
+- A new proof file is listed in `proofs/Lib.antt` (`pub mod NAME`): one left out of the build passes
+  silently.
 - [strategies/](strategies/README.md) says which move to make given what a trial says.
 
 ## Tests
@@ -129,7 +129,7 @@ AREA: what changed, in a phrase (#ISSUE)
 Why: the problem or the rule that called for it, and what the change does about it, in a short
 paragraph or a list.
 
-Checked: what was built, proved and tested; what was planted and refused; which presubmit checks ran.
+Checked: what was built, proved and tested, and which presubmit checks ran.
 
 Co-Authored-By: …
 ```

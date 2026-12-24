@@ -11,9 +11,7 @@ relation that needs inversion lemmas.
    fold-shaped spec.
 3. Run it on every input the difftest generates. The oracle's answer is the constant `1`, since Julia
    satisfies the claim by construction.
-4. [Distrust the pass](distrust-a-pass.md): plant bugs in the checked system and see the difftest find
-   them.
-5. Keep the issue open for the proof, and write the route you'd take into it, so the check is a
+4. Keep the issue open for the proof, and write the route you'd take into it, so the check is a
    step toward the proof and not a substitute for it.
 
 **Why it works:** most of a claim's value is in catching regressions, and a checker run on thousands

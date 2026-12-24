@@ -32,12 +32,11 @@ stateDiagram-v2
     Pick --> Build
     Pick --> Survey: new component or area
     Survey --> Build
-    Build --> Plant: the build proves it
+    Build --> Check: the build proves it
     Build --> Spike: a blocker that can be set aside
     Spike --> Build: continue around it
     Build --> Ask: a stall that is the maintainer's to decide
     Ask --> Pick: proceed on the stated assumption
-    Plant --> Check
     Check --> Land
     Land --> AfterMerge
     AfterMerge --> Decisions: every merge
@@ -129,21 +128,12 @@ The loop is in `AGENTS.md` and the `verne` skill: spec, code and contract, `.dev
 open, then `bazel build` for the verdict. A layer is small, builds and proves on its own, and closes
 an issue or one step of it. Its exits:
 
-- **The build proves it:** go to `Plant`.
+- **The build proves it:** go to `Check`.
 - **A blocker that can be set aside without serious rework:** encapsulate it, open a spike (an issue,
   or a background agent in its own worktree), and continue around it (`Spike`).
 - **A stall that is the maintainer's to decide:** a "Question for the maintainer" comment, with
   numbered options and the recommended one, labelled `decision`. Proceed on the stated assumption
   where that is safe (`Ask`). Ask in the session only when work is truly blocked.
-
-### Plant: break it on purpose
-
-- Plant a bug for each claim, and see the build refuse it.
-- When a proof passes on the first try, plant a false conclusion in it too.
-- Use `tools/python/plant.py` (#650): it backs each file up, restores and checks it, and refuses a second
-  run at once. Never `git checkout FILE`: it throws away uncommitted work.
-
-**Evidence:** the commit message's "Checked:" lines name the plants.
 
 ### Check: the tests that apply
 

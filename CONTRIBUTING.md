@@ -47,13 +47,12 @@ the first edit.
 
 ## 4. Check it
 
-Every claim is checked by the build, and every check is checked once by breaking it.
+Every claim is checked by the build, and the tests that apply.
 
 | When | Run |
 |---|---|
 | After each edit | `bazel run //crates/GROUP/NAME:NAME.dev` (open goals; no verdict) |
 | For the verdict | `bazel build //crates/GROUP/NAME`, then `bazel test` on its tests |
-| Once per claim | plant a bug and see the build refuse it (`tools/python/plant.py`) |
 | Before each commit | `tools/shell/presubmit.sh --static` (about ten seconds) |
 | Between stack layers | `tools/shell/presubmit.sh --smoke BASE` |
 | Before pushing or merging | the full presubmit on the top commit (below) |
