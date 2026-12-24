@@ -17,7 +17,11 @@ test("own tests need both a rattle_test target and a #[test]", () => {
 
 test("a dedicated package or a home counts", () => {
   const pkgs = new Set(["crates/math/nat", "crates/math/nat/laws", "crates/verne/syntax", "crates/verne/syntax/matchers", "crates/util/utf8"]);
-  expect(testedBy({ pkg: "crates/math/nat", build: "", src: "" }, pkgs)).toBe("crates/math/nat/laws");
-  expect(testedBy({ pkg: "crates/verne/syntax", build: "", src: "" }, pkgs)).toBe("crates/verne/syntax/matchers");
-  expect(testedBy({ pkg: "crates/util/utf8", build: "", src: "" }, pkgs)).toBeNull();
+  expect(testedBy({ pkg: "crates/math/nat", build: "", src: "fn f() {}" }, pkgs)).toBe("crates/math/nat/laws");
+  expect(testedBy({ pkg: "crates/verne/syntax", build: "", src: "fn f() {}" }, pkgs)).toBe("crates/verne/syntax/matchers");
+  expect(testedBy({ pkg: "crates/util/utf8", build: "", src: "fn f() {}" }, pkgs)).toBeNull();
+});
+
+test("a crate with no code (lemmas only) needs no tests", () => {
+  expect(testedBy({ pkg: "crates/rattle/facts", build: "", src: "#![total]\n" }, new Set())).toBe("no code: lemmas only");
 });

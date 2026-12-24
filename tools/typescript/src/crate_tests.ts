@@ -5,7 +5,8 @@
  *
  * - it is a test package itself: named `tests` or `laws`, or under `tests/conformance`;
  * - it has its own: a `rattle_test` target, and a `#[test]` in its `src/`;
- * - a package is dedicated to them: `NAME/tests`, `NAME/laws`, or one named in `HOMES`.
+ * - a package is dedicated to them: `NAME/tests`, `NAME/laws`, or one named in `HOMES`;
+ * - it has no code (no `fn` in its `src/`): a crate of lemmas, checked by its proofs.
  *
  * A crate without tests yet is listed in `PENDING`, with the issue that adds them; a listed crate that
  * has tests is reported too, so the list only shrinks.
@@ -26,7 +27,6 @@ export const PENDING: string[] = [
   "crates/math/bigfloat",
   "crates/util/numtext",
   "crates/rattle/corpus",
-  "crates/rattle/facts",
   "crates/math/nat/testing",
   "crates/verne/lower/testing",
   "crates/verne/ast/driver",
@@ -59,6 +59,7 @@ export function hasOwnTests(build: string, src: string): boolean {
 /** Why `pkg` has tests, or null. `pkgs` is every crate's path. */
 export function testedBy(p: Pkg, pkgs: Set<string>): string | null {
   if (isTestPackage(p.pkg)) return "a test package";
+  if (!/\bfn\s+\w+/.test(p.src)) return "no code: lemmas only";
   if (hasOwnTests(p.build, p.src)) return "its own";
   for (const home of [`${p.pkg}/tests`, `${p.pkg}/laws`, HOMES[p.pkg]]) if (home && pkgs.has(home)) return home;
   return null;
