@@ -1,7 +1,10 @@
 # The trajectory console
 
 The page of the trajectory console (#1327): https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA. It
-shows Verne's ranked queue as Now, Next and Later, with a forecast cone from the close rate,
+opens on a compact strip (the forecast cone and figure tiles) above the domain bars, and has no
+prose: explanations are in hover titles. Time is in days: the pace is closed a day, and every ETA is
+days from the build, with its date in the hover title. It shows Verne's ranked queue as Now, Next
+and Later, with a forecast cone from the close rate,
 milestones, pace, plan steps, schedule health, parked upstream reports, and the Handoff and Float
 items ([FLOW.md](../../FLOW.md#handoff)), PRs grouped by stack, with a chip for each; neither is in
 the forecast.
