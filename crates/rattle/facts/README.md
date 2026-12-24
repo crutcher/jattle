@@ -32,7 +32,7 @@ statement does.
 **Haskell's names here.** `return`/`pure`: `ret` (State), `pure` (Zoo, `MonadCore`); `>>=`: `bind`
 (State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (StateControl,
 `each-is-mapM`) and its generalization to an applicative is Zoo's `traverse` (`list_traverse` with instance arguments);
-`mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`); `>=>`: `kcomp` (Control); `foldM`, `zipWithM`, `when`, `join`, …: Control; `ExceptT e (State s)`: `St S E`;
+`mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`); `>=>`: `kcomp` (Control); `foldM`, `zipWithM`, `when`, `join`, …: Control; `s -> (Either e a, s)`: `St S E A`;
 `Reader`, `Writer` (as a log in a state: `MonadWriter`), `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`: `Lens`, `Affine`, `Indexed`.
 
 
@@ -46,7 +46,7 @@ statement does.
 | `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
-| `State` | State with a short circuit (`ExceptT E (State S)`): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
+| `State` | State with a short circuit (`St S E A` is `S → Step E A × S`, so a stop keeps the state): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). |
 | `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad`, each `MonadCore` all three (`core-functor`, `core-applicative`, `core-monad`); `Semigroup` ⊂ `Monoid` with the list instances; `Foldable` and `Traversable` with `Id` (#838, #864). |
 | `Lens` | Lenses: a part of a state with its three laws, `compose`, `over`, `zoom`, the frame rule `keeps-zoom`, optional parts (`Affine`), and a part at each key (`Indexed`) (#838). |
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
