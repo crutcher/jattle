@@ -16,6 +16,6 @@ checks both; the breaks still listed in `tools/python/group_check_exceptions.txt
 | [corpus](corpus) | One runner for conformance corpora: pairs of a source and what it should give, checked by a `Checker`, with known differences that must still differ, and a summary. |
 | [facts](facts) | General AnTT facts that crates share: lists, ℕ (powers, gcd, division, ratios) and bits (counting ones, logic), and binary64 floats (`Floats`: what `odd` builds, a pattern's fields). Imported as `Rattle.facts.specs.Lemmas.*`. |
 | [show](show) | How values read in diagnostics: `Text` (a message built in pieces), `report` (to standard error), and `Show`, which any crate implements for its own types. Its base 2–62 digit alphabet is GMP's (`mpz_get_str`). |
+| [bench](bench) | Benchmarks, criterion-style: times a `Suite` of functions, reports each one's median with an interval around it and the run's own noise, and says which differences from a saved report are real. The statistics are proved, with no clock in them. |
 
-Planned: `fuzz`, long time-budgeted runs with a corpus on `check`'s stream and shrinker (#124), and
-`bench`, timing Rattle code against a baseline (#125).
+Planned: `fuzz`, long time-budgeted runs with a corpus on `check`'s stream and shrinker (#124).

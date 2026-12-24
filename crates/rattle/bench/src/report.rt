@@ -1,0 +1,244 @@
+//! What a run writes: a report for tools to keep, one line a benchmark, and a table for people that
+//! compares it with an older report.
+//!
+//! ```text
+//! bench 1
+//! add/4	15	11020	11055	11102	steady
+//! ```
+//!
+//! The first line names the format. Then come a name, how many doublings each time is of, the low end of
+//! the interval, the median and the high end, in picoseconds for one iteration, and `steady` or
+//! `unsteady`, with a tab between. A reader skips blank lines and those that start with `#`, so a tool
+//! can add a commit or a machine's name to a report that it keeps.
+
+use super::session::Session;
+use super::stats::{judge, Estimate, Summary, Verdict};
+use show::Text;
+
+/// The first line of every report.
+pub const HEADER: &[u8] = b"bench 1";
+
+/// A benchmark and what its times say.
+#[derive(Drop)]
+pub struct Line {
+    pub name: Vec<u8>,
+    pub summary: Summary,
+}
+
+/// What a finished `session` gave, for benchmarks with these `names`, or `None` if it isn't over or
+/// has another number of them.
+pub fn lines(session: &Session, names: &[Vec<u8>]) -> Option<Vec<Line>> {
+    if session.ask().is_some() || names.len() != session.count() as usize {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut which: u32 = 0;
+    while which < session.count() {
+        lines.push(Line { name: names[which as usize].to_vec(), summary: session.summary(which) });
+        which += 1;
+    }
+    Some(lines)
+}
+
+/// The report of `lines`. A name's spaces and control characters become `_`.
+pub fn write(lines: &[Line]) -> Vec<u8> {
+    let mut out = Text::new();
+    out.push(HEADER);
+    out.push_byte(b'\n');
+    for line in lines {
+        let Estimate { low, median, high } = line.summary.time;
+        push_name(&mut out, &line.name);
+        out.push_byte(b'\t');
+        out.push_decimal(line.summary.doublings as u64);
+        out.push_byte(b'\t');
+        out.push_decimal(low);
+        out.push_byte(b'\t');
+        out.push_decimal(median);
+        out.push_byte(b'\t');
+        out.push_decimal(high);
+        out.push(if line.summary.steady { b"\tsteady\n" } else { b"\tunsteady\n" });
+    }
+    out.bytes().to_vec()
+}
+
+fn push_name(out: &mut Text, name: &[u8]) {
+    for &c in name {
+        out.push_byte(if c <= b' ' { b'_' } else { c });
+    }
+}
+
+/// The lines of a report, or `None` if any of it isn't one.
+pub fn read(text: &[u8]) -> Option<Vec<Line>> {
+    let mut lines = Vec::new();
+    let mut started = false;
+    for line in split(text, b'\n') {
+        if line.len() == 0 || line[0] == b'#' {
+            continue;
+        }
+        if started {
+            lines.push(read_line(line)?);
+        } else if line == HEADER {
+            started = true;
+        } else {
+            return None;
+        }
+    }
+    if started { Some(lines) } else { None }
+}
+
+fn read_line(line: &[u8]) -> Option<Line> {
+    let fields = split(line, b'\t');
+    if fields.len() != 6 || fields[0].len() == 0 {
+        return None;
+    }
+    let doublings = read_decimal(fields[1])?;
+    if doublings > 63 {
+        return None;
+    }
+    let time = Estimate {
+        low: read_decimal(fields[2])?,
+        median: read_decimal(fields[3])?,
+        high: read_decimal(fields[4])?,
+    };
+    let steady = fields[5] == b"steady";
+    if !steady && fields[5] != b"unsteady" {
+        return None;
+    }
+    Some(Line { name: fields[0].to_vec(), summary: Summary { doublings: doublings as u32, time, steady } })
+}
+
+/// What is between the `at`s in `text`: one part more than there are `at`s.
+fn split<'a>(text: &'a [u8], at: u8) -> Vec<&'a [u8]> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == at {
+            let (part, after) = rest.split_at(i);
+            parts.push(part);
+            rest = after.split_at(1).1;
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    parts.push(rest);
+    parts
+}
+
+/// A number in decimal, below `2^64`.
+fn read_decimal(text: &[u8]) -> Option<u64> {
+    if text.len() == 0 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &c in text {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    }
+    Some(n)
+}
+
+/// How far an interval reaches from end to end, in thousandths of its median: a run's own noise.
+pub fn spread(time: Estimate) -> u64 {
+    if time.median == 0 {
+        return 0;
+    }
+    let wide = time.high.saturating_sub(time.low) as u128 * 1000 / time.median as u128;
+    if wide < 1 << 64 { wide as u64 } else { u64::MAX }
+}
+
+/// The table for people. Each benchmark has its median, its interval and spread, and what became of it
+/// since the report `old`, if there is one. The last lines count the changes, and say how noisy the
+/// run was.
+pub fn table(lines: &[Line], old: Option<&[Line]>) -> Vec<u8> {
+    let mut out = Text::new();
+    let (mut unsteady, mut faster, mut slower, mut widest) = (0u64, 0u64, 0u64, 0u64);
+    for line in lines {
+        let time = line.summary.time;
+        push_name(&mut out, &line.name);
+        out.push(b": ");
+        push_nanos(&mut out, time.median);
+        out.push(b" ns (");
+        push_nanos(&mut out, time.low);
+        out.push(b" to ");
+        push_nanos(&mut out, time.high);
+        out.push(b", spread ");
+        push_tenths(&mut out, spread(time));
+        out.push(b"%)");
+        if !line.summary.steady {
+            out.push(b" unsteady");
+            unsteady = unsteady.saturating_add(1);
+        }
+        widest = widest.max(spread(time));
+        if let Some(old) = old {
+            match find(old, &line.name) {
+                None => out.push(b", new"),
+                Some(before) => {
+                    let verdict = judge(before, line.summary);
+                    match verdict {
+                        Verdict::Same => out.push(b", no change"),
+                        Verdict::Unsteady => out.push(b", can't tell"),
+                        Verdict::Faster => {
+                            faster = faster.saturating_add(1);
+                            out.push(b", FASTER");
+                        }
+                        Verdict::Slower => {
+                            slower = slower.saturating_add(1);
+                            out.push(b", SLOWER");
+                        }
+                    }
+                    out.push(b" from ");
+                    push_nanos(&mut out, before.time.median);
+                    out.push(b" ns");
+                }
+            }
+        }
+        out.push_byte(b'\n');
+    }
+    if old.is_some() {
+        out.push_decimal(faster);
+        out.push(b" faster, ");
+        out.push_decimal(slower);
+        out.push(b" slower\n");
+    }
+    out.push(b"noise: ");
+    out.push_decimal(unsteady);
+    out.push(b" of ");
+    out.push_decimal(lines.len() as u64);
+    out.push(b" unsteady, widest spread ");
+    push_tenths(&mut out, widest);
+    out.push(b"%\n");
+    out.bytes().to_vec()
+}
+
+/// The first line of that name, as `write` writes names.
+fn find(lines: &[Line], name: &[u8]) -> Option<Summary> {
+    let mut written = Text::new();
+    push_name(&mut written, name);
+    for line in lines {
+        if line.name.as_slice() == written.bytes() {
+            return Some(line.summary);
+        }
+    }
+    None
+}
+
+/// Picoseconds as nanoseconds, to three places.
+fn push_nanos(out: &mut Text, picos: u64) {
+    out.push_decimal(picos / 1000);
+    let part = picos % 1000;
+    out.push_byte(b'.');
+    out.push_byte(b'0' + (part / 100) as u8);
+    out.push_byte(b'0' + (part / 10 % 10) as u8);
+    out.push_byte(b'0' + (part % 10) as u8);
+}
+
+/// Thousandths as hundredths, to one place.
+fn push_tenths(out: &mut Text, thousandths: u64) {
+    out.push_decimal(thousandths / 10);
+    out.push_byte(b'.');
+    out.push_byte(b'0' + (thousandths % 10) as u8);
+}

@@ -1,0 +1,129 @@
+-- What the statistics' definitions are good for: how often an interval misses, that it holds its
+-- median, and that a verdict is about two runs and not about which is named first.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use leb
+from native.List use length, take
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+from Rattle.bench.crate.proofs.Ranks use upto-below
+from Rattle.bench.specs use IsAt, below, count_below, count_upto, judge, misses, next_row, row, total
+from Rattle.bench.types use
+    Faster, Same, Slower, Unsteady, stats-Estimate, stats-HALF as HALF, stats-HALF_SKIP as HALF_SKIP,
+    stats-SAMPLES as SAMPLES, stats-SKIP as SKIP, stats-Summary, stats-Verdict
+
+-- ---- How often an interval misses the true median
+
+-- `SAMPLES` times with `SKIP` left out at each end: less than once in 100. With one more left out, more often.
+pub confidence : misses SAMPLES SKIP * 100 ≤ 2 ^ SAMPLES
+confidence = let is : misses SAMPLES SKIP ≡ 9508587408 = refl in omega only (is)
+
+pub confidence-tight : 2 ^ SAMPLES < misses SAMPLES (SKIP + 1) * 100
+confidence-tight = let is : misses SAMPLES (SKIP + 1) ≡ 25305897248 = refl in omega only (is)
+
+-- `HALF` times with `HALF_SKIP` left out.
+pub half-confidence : misses HALF HALF_SKIP * 100 ≤ 2 ^ HALF
+half-confidence = let is : misses HALF HALF_SKIP ≡ 2702 = refl in omega only (is)
+
+-- What `misses` counts. A time is below the true median or not, as a coin falls: all the ways that `n`
+-- can fall, and how many heads one has.
+abbrev pub tosses : ℕ → List (List Bool)
+tosses zero = [] ∷ []
+tosses (suc n) = map (λ t. true ∷ t) (tosses n) ++ map (λ t. false ∷ t) (tosses n)
+
+abbrev pub heads : List Bool → ℕ
+heads [] = 0
+heads (t ∷ ts) = cond t 1 0 + heads ts
+
+-- How many of `ways` have at most `k` heads.
+abbrev pub few_heads : ℕ → List (List Bool) → ℕ
+few_heads _ [] = 0
+few_heads k (w ∷ ws) = cond (leb (heads w) k) 1 0 + few_heads k ws
+
+pub few-append : (k : ℕ) (vs ws : List (List Bool)) → few_heads k (vs ++ ws) ≡ few_heads k vs + few_heads k ws
+few-append k [] ws = omega
+few-append k (v ∷ vs) ws = omega (few-append k vs ws)
+
+pub few-tail : (k : ℕ) (ws : List (List Bool)) → few_heads k (map (λ t. false ∷ t) ws) ≡ few_heads k ws
+few-tail k [] = refl
+few-tail k (w ∷ ws) = grind (few-tail k ws)
+
+pub few-head : (k : ℕ) (ws : List (List Bool)) → few_heads (suc k) (map (λ t. true ∷ t) ws) ≡ few_heads k ws
+few-head k [] = refl
+few-head k (w ∷ ws) = grind (few-head k ws)
+
+pub none-head : (ws : List (List Bool)) → few_heads 0 (map (λ t. true ∷ t) ws) ≡ 0
+none-head [] = refl
+none-head (w ∷ ws) = grind (none-head ws)
+
+pub next-total : (k left : ℕ) (xs : List ℕ)
+    → total (take (suc k) (next_row left xs)) ≡ left + total (take (suc k) xs) + total (take k xs)
+next-total zero left [] = omega
+next-total (suc k) left [] = omega
+next-total zero left (x ∷ xs) = omega
+next-total (suc k) left (x ∷ xs) = omega (next-total k x xs)
+
+-- The first `k + 1` numbers of a row count the ways with at most `k` heads. By symmetry they count those with at most
+-- `k` tails too, so `misses n k` is twice as many.
+pub row-counts : (n k : ℕ) → total (take (suc k) (row n)) ≡ few_heads k (tosses n)
+row-counts zero zero = refl
+row-counts zero (suc k) = grind
+row-counts (suc n) zero =
+    let split = few-append 0 (map (λ t. true ∷ t) (tosses n)) (map (λ t. false ∷ t) (tosses n)) in
+    omega (split, none-head (tosses n), few-tail 0 (tosses n), next-total 0 0 (row n), row-counts n 0)
+row-counts (suc n) (suc k) =
+    let split = few-append (suc k) (map (λ t. true ∷ t) (tosses n)) (map (λ t. false ∷ t) (tosses n)) in
+    omega
+      (split, few-head k (tosses n), few-tail (suc k) (tosses n), next-total (suc k) 0 (row n), row-counts n k,
+        row-counts n (suc k))
+
+-- An interval misses `m` only in those ways. `estimate` promises these places for its `low` and `high`. If
+-- `m` is under `low`, at most `skip` times are at most `m`, and if it is over `high`, at most `skip` are at least `m`.
+pub misses-low : (xs : List ℕ) (skip low m : ℕ) → IsAt skip xs low → m < low → count_upto m xs ≤ skip
+misses-low xs skip low m at under = omega (at.0, upto-below m low xs under)
+
+pub misses-high : (xs : List ℕ) (skip high m : ℕ)
+    → skip < length xs → IsAt (length xs - 1 - skip) xs high → high < m → length xs - count_below m xs ≤ skip
+misses-high xs skip high m fits at over = omega (fits, at.1, upto-below high m xs over)
+
+-- ---- Places
+
+-- A later place has no smaller number, so an estimate's `low ≤ median ≤ high`.
+pub places-rise : (xs : List ℕ) (i j x y : ℕ) → i ≤ j → IsAt i xs x → IsAt j xs y → x ≤ y
+places-rise xs i j x y le p q = elim cases [ | inl fine ↦ fine | inr lt ↦ absurd (omega (p.0, q.1, upto-below y x xs lt)) ]
+  where
+    cases : (x ≤ y) ⊎ (y < x)
+    cases = omega
+
+-- ---- Verdicts
+
+abbrev pub mirror : stats-Verdict → stats-Verdict
+mirror Same = Same
+mirror Faster = Slower
+mirror Slower = Faster
+mirror Unsteady = Unsteady
+
+abbrev pub Ordered : stats-Estimate → Type 0
+Ordered e = e.low ≤ e.high
+
+-- Swapping two runs swaps the verdict.
+pub judge-mirror : (old new : stats-Summary)
+    → Ordered old.time → Ordered new.time → judge new old ≡ mirror (judge old new)
+judge-mirror old new p q =
+    go old.steady new.steady (below new.time old.time) (below old.time new.time) refl refl
+  where
+    go : (s t a b : Bool) → below new.time old.time ≡ a → below old.time new.time ≡ b
+        → cond (not t || not s) Unsteady (cond b Faster (cond a Slower Same))
+          ≡ mirror (cond (not s || not t) Unsteady (cond a Faster (cond b Slower Same)))
+    go false false _ _ _ _ = refl
+    go false true _ _ _ _ = refl
+    go true false _ _ _ _ = refl
+    go true true true true e f = absurd (grind only (e, f, p, q))
+    go true true true false _ _ = refl
+    go true true false true _ _ = refl
+    go true true false false _ _ = refl
+
+-- A run is no change from itself.
+pub judge-itself : (s : stats-Summary) → Ordered s.time → s.steady ≡ true → judge s s ≡ Same
+judge-itself s p steady = grind_qf (p, steady)

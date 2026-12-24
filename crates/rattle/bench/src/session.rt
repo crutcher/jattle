@@ -1,0 +1,118 @@
+//! What to time next: a run of benchmarks as a machine with no clock in it. `ask` says what to run and
+//! for how many iterations, and `tell` takes how long that took. First each benchmark in turn is run for
+//! twice as many iterations each time, until it takes `ENOUGH`. Then all of them are timed in turn,
+//! `SAMPLES` times over, so what slows the machine for a while falls on every benchmark alike.
+
+use super::stats::{summarize, Summary, SAMPLES};
+
+ghost { from native.List use get_or };
+
+/// The nanoseconds that a timing has to take: 1 ms, tens of thousands of times what reading the clock does.
+pub const ENOUGH: u128 = 1_000_000;
+/// The most doublings, for a benchmark whose work an optimizer dropped.
+pub const MOST_DOUBLINGS: u32 = 40;
+
+/// Benchmark `which`, run `iterations` times.
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub which: u32,
+    pub iterations: u64,
+}
+
+/// How far a run has come.
+#[derive(Drop)]
+pub struct Session {
+    /// How many benchmarks there are.
+    count: u32,
+    /// The doublings of the benchmark that is being settled, which is the first that `settled` lacks.
+    trying: u32,
+    /// The doublings of each benchmark, once they are enough.
+    settled: Vec<u32>,
+    /// The nanoseconds of each timing since all were settled: the first of each benchmark, the second of each, ..
+    samples: Vec<u64>,
+    ghost tries: { trying ≤ 40 },
+    ghost settles: { length settled ≤ count },
+    ghost few: { (i : ℕ) → get_or settled i 0 ≤ 40 },
+    ghost waits: { length settled < count → samples ≡ [] },
+    ghost ends: { length samples ≤ count * 41 },
+}
+
+impl Session {
+    /// A run of `count` benchmarks, with none timed yet.
+    pub fn new(count: u32) -> Session
+        ensures { result ≡ specs.start count }
+    {
+        Session { count, trying: 0, settled: Vec::new(), samples: Vec::new() }
+    }
+
+    /// How many benchmarks there are.
+    pub fn count(&self) -> u32
+        ensures { result ≡ self.now.count }
+    {
+        self.count
+    }
+
+    /// What to time next, or `None` at the end.
+    pub fn ask(&self) -> Option<Timing>
+        ensures { result ≡ specs.ask self.now }
+    {
+        let settled = self.settled.len();
+        if settled < self.count as usize {
+            return Some(Timing { which: settled as u32, iterations: 1 << self.trying });
+        }
+        let taken = self.samples.len();
+        if taken < self.count as usize * SAMPLES {
+            let which = taken % self.count as usize;
+            let doublings = self.settled[which];
+            prove! { (doublings ≡ get_or self.now.settled which 0) × (doublings ≤ 40) };
+            return Some(Timing { which: which as u32, iterations: 1 << doublings });
+        }
+        None
+    }
+
+    /// What `ask` named took `elapsed` nanoseconds. Each answer brings the end nearer.
+    pub fn tell(&mut self, elapsed: u128)
+        ensures state { self.new ≡ specs.tell self.old elapsed }
+        ensures nearer { specs.ask self.old ≢ None → specs.left self.new < specs.left self.old }
+    {
+        if self.settled.len() < self.count as usize {
+            if elapsed >= ENOUGH || self.trying >= MOST_DOUBLINGS {
+                self.settled.push(self.trying);
+                self.trying = 0;
+            } else {
+                self.trying += 1;
+            }
+        } else if self.samples.len() < self.count as usize * SAMPLES {
+            self.samples.push(if elapsed < 1 << 64 { elapsed as u64 } else { u64::MAX });
+        }
+    }
+
+    /// The times of benchmark `which`, in the order that they were measured: picoseconds for one iteration.
+    pub fn times(&self, which: u32) -> Vec<u64>
+        requires over { specs.ask self.now ≡ None }
+        requires which { which < self.now.count }
+        ensures { result ≡ specs.times self.now which }
+    {
+        prove! { (self.now.count ≤ length self.now.settled) × (self.now.count * 41 ≤ length self.now.samples) };
+        let doublings = self.settled[which as usize];
+        prove! { (doublings ≡ get_or self.now.settled which 0) × (doublings ≤ 40) };
+        let mut times = Vec::new();
+        let mut round = 0;
+        while round < SAMPLES {
+            let nanos = self.samples[round * self.count as usize + which as usize];
+            let picos = nanos as u128 * 1000 / (1 << doublings);
+            times.push(if picos < 1 << 64 { picos as u64 } else { u64::MAX });
+            round += 1;
+        }
+        times
+    }
+
+    /// What benchmark `which`'s times say, once the run is over.
+    pub fn summary(&self, which: u32) -> Summary
+        requires over { specs.ask self.now ≡ None }
+        requires which { which < self.now.count }
+        ensures { result ≡ specs.summary (get_or self.now.settled which 0) (specs.times self.now which) }
+    {
+        summarize(self.settled[which as usize], &self.times(which))
+    }
+}

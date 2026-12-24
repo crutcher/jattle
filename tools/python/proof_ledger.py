@@ -22,7 +22,8 @@ The status is one of:
   theorem in its `.antt` files;
 - `proved: `NAME`, assuming: TEXT`: the same, under assumptions given in words;
 - `checked: `NAME` …`: a test function (`fn NAME`) in the crate or `tests/`, `difftest CRATE OP`, an
-  operation of `tools/python/difftest.py`, or a script under `tools/` that presubmit runs;
+  operation of `tools/python/difftest.py`, a script under `tools/` that presubmit runs, or the path of a
+  script that an `sh_test` beside it runs;
 - `proved: `marks``: the crate's root is `#![total]` and `#![never_panics]`, so the build proves that
   every function ends and never panics, but those that state an exemption (ADR 0004);
 - `composed`: only in `docs/PROOFS.md`, a claim that is its parts;
@@ -163,10 +164,15 @@ def theorem_exists(crate, name):
 
 
 def check_exists(crate, name):
-    """Whether a check named in a `checked` row exists: a test function in the crate or `tests/`, or
-    a difftest operation."""
+    """Whether a check named in a `checked` row exists: a test function in the crate or `tests/`, a
+    difftest operation, or a script that is run: one of `tools/`, or an `sh_test`'s."""
     if name.startswith("tools/"):
         return (ROOT / name).is_file()
+    if name.endswith(".sh"):
+        script = ROOT / name
+        build = script.parent / "BUILD.bazel"
+        rules = re.findall(r"^sh_test\((.*?)^\)", build.read_text(), re.S | re.M) if build.is_file() else []
+        return script.is_file() and any(f'"{script.name}"' in rule for rule in rules)
     m = re.match(r"^difftest (\S+) (\S+)$", name)
     if m:
         text = (ROOT / "tools" / "python" / "difftest.py").read_text()
