@@ -165,16 +165,29 @@ claims are structural.
 [`design/types.md`](design/types.md) surveys what Julia 1.14 does on Stage A, and where its `<:` departs
 from set semantics (#540, #541).
 
-The spec is a declarative subtype relation, given as inference rules in AnTT. It is built in two
-stages. Stage A covers `Any`, `Union{}`, nominal abstract and concrete types with their declared
-supertypes, tuples (with a trailing `Vararg`), and finite unions. Stage B adds parametric types,
-type variables with bounds and `UnionAll`, following Zappa Nardelli et al., *Julia Subtyping: A
-Rational Reconstruction* (OOPSLA 2018).
+It is built in two stages. Stage A covers `Any`, `Union{}`, nominal abstract and concrete types with
+their declared supertypes, tuples (with a trailing `Vararg`), and finite unions. Its spec is a
+declarative subtype relation, set inclusion, given as inference rules in AnTT. Stage B adds parametric
+types, type variables with bounds and `UnionAll`. With type variables, `<:` is a search, so Stage B's
+spec is an algorithm: `sub_env`, Julia 1.14.0-rc1's search from `subtype.c` without its shortcuts,
+returning a `Verdict` (yes with the static parameters, no, or gave up). This was decided on RFC 05
+(#947); [`design/parametric.md`](design/parametric.md) is its survey and plan, after Zappa Nardelli et
+al., *Julia Subtyping: A Rational Reconstruction* (OOPSLA 2018), and Belyakova et al., *Decidable
+Subtyping of Existential Types for Julia* (PLDI 2024).
 
 - Stage A: `is_subtype(a, b)` is true exactly when the relation holds (sound and complete). The
-  relation is proved reflexive and transitive.
-- Stage B: `is_subtype` ends, and is sound for the relation. Completeness is proved for the
-  fragment where it holds, and that fragment is stated.
+  relation is proved reflexive and transitive. Closed applied types (`P{Int}`) are declarations made
+  on demand, so Stage A's spec covers them unchanged.
+- Stage B:
+  - `sub_env` ends: its fuel counts calls.
+  - It is conservative: on closed types, it is Stage A's `is_subtype`.
+  - A yes is certified: a proved checker confirms it against the relation's set meaning.
+  - It is complete on the dispatch fragment (a concrete left side): there it ends with yes or no, and
+    a yes carries the least static parameters. Completeness on a wider fragment, PLDI 2024's
+    stratified one, comes later, and is stated when it is proved.
+  - Where 1.14.0-rc1 is wrong, Verne copies, fixes or refuses its answer, by the cause, with an ADR
+    0001 case for each fix.
+  - Reflexivity and transitivity are tested, not promised: 1.14's `<:` has neither in general.
 - Total.
 
 ### Dispatch
