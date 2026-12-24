@@ -65,6 +65,21 @@ tnames = [string(t.name) for t in TYPENAMES]
 tstarts = cumsum([0; length.(codeunits.(tnames))])[1:end-1]
 tbytes = isempty(tnames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in tnames])
 
+# M9 (#1227): each type name's own parameters, as its wrapper binds them (`T.name.wrapper`), for printing
+# a `UnionAll` (`show_typeparams` drops a trailing variable with the wrapper's own bounds). A bound is
+# coded 0 for `Union{}`, 1 for `Any`, and 2 + `d` for declaration `d`.
+function bound_code(b)
+    b === Union{} && return 0
+    b === Any && return 1
+    b isa DataType && isempty(b.parameters) && return 2 + index(b)
+    error("a type name's parameter has the bound $b, which the tables can't code")
+end
+tparams(t) = collect(Base.unwrap_unionall(t.wrapper).parameters)
+tpcounts = [length(tparams(t)) for t in TYPENAMES]
+tpstarts = cumsum([0; tpcounts])[1:end-1]
+tplbs = [bound_code(v.lb) for t in TYPENAMES for v in tparams(t)]
+tpubs = [bound_code(v.ub) for t in TYPENAMES for v in tparams(t)]
+
 # M9 (#1225): the aliases Julia prints a type name's instances by (`AbstractVector{Int64}` for
 # `AbstractArray{Int64, 1}`, as rc1's `show_typealias` finds them among Base's bindings): a binding of Base
 # or Core whose value is `W{…} where …`, for a builtin type name `W`, with one parameter fixed to a small
@@ -127,6 +142,9 @@ table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [p
 table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
 println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
+println(io, "/// Type name `w`'s own parameters (#1227), as its wrapper binds them: `TYPENAME_PARAM_COUNTS[w]` of them\n/// from `TYPENAME_PARAM_STARTS[w]` in `TYPENAME_PARAM_LBS` and `TYPENAME_PARAM_UBS`, each bound coded 0 for\n/// `Union{}`, 1 for `Any`, and 2 + `d` for declaration `d`.")
+table("TYPENAME_PARAM_STARTS", tpstarts); table("TYPENAME_PARAM_COUNTS", tpcounts)
+table("TYPENAME_PARAM_LBS", tplbs); table("TYPENAME_PARAM_UBS", tpubs)
 println(io, "/// How many aliases print builtin type names' instances (#1225): alias `a` is named by `ALIAS_NAMES`, and\n/// stands for type name `ALIAS_WRAPPERS[a]` with parameter `ALIAS_POSITIONS[a]` fixed to the `Int`\n/// `ALIAS_VALUES[a]`, its other parameters in order.\npub const ALIAS_COUNT: usize = $(length(ALIASES));\n")
 table("ALIAS_NAMES", abytes); table("ALIAS_STARTS", astarts); table("ALIAS_LENS", length.(codeunits.(anames)))
 table("ALIAS_WRAPPERS", [r[2] for r in ALIASES]); table("ALIAS_POSITIONS", [r[3] for r in ALIASES]); table("ALIAS_VALUES", [r[4] for r in ALIASES])
