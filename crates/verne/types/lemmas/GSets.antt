@@ -28,7 +28,9 @@ from Rattle.types.specs.Atoms use teq, Declared as DeclaredIn
 from Rattle.types.specs.Kinds use member_kinds
 from Rattle.types.specs.Lemmas.Sets use mem-at
 from Rattle.types.specs.Lemmas.Merge use find_from-hit
-from Rattle.types.specs.Lemmas.Equal use teq-members
+from Rattle.types.specs.Lemmas.Equal use teq-members, is_sub-sound
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.GStore use as_step
 from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
 from Rattle.types.types use NO_WRAPPER
 from Rattle.types.specs.Lemmas.Store use same_list-eq
@@ -39,7 +41,8 @@ from Rattle.types.specs.Instances use same_syms, same_bool
 from Rattle.types.specs.Lemmas.Sets use DeclsOk
 from Rattle.types.specs.GSets use memA, in_decl, memG, memG_node, in_app, anyG, eachG, allG, each_thenG, sameG, param_eqG,
     params_eqG, fit_a, put_a, fail_a, param_at, param_node, close_arg, instance_at, close_node, close_at,
-    pmem, is_type_param, param_same, params_same, UniqueInstances
+    pmem, is_type_param, param_same, params_same, UniqueInstances, step_opt, found_at, lb_ok, ub_ok, check_node, check_find,
+    intern_pass, check, in_all, diag_ok, subG, memOpen
 from Rattle.types.specs.Instances use same_param, same_params, instance_of, instance_from, is_instance
 
 -- Two types are equivalent: each gives the other.
@@ -595,3 +598,121 @@ close-means st ds g ρ σ wf ok dc ui (suc f) k c e w vw = elim (dec_opt (get_el
     subst (λ T. Iff T (memA st ds w c ≡ true)) (sym unf) nm
   | inr n0 ↦ absurd (grind (e, n0))
 ]
+
+-- ---- `check` is sound (layer 4)
+
+-- What a closing by `Find` found, it found in the store as it is.
+pub found-done : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (h : ℕ) (st : List Node) (c : ℕ)
+    → found_at f ds g σ h st ≡ some c → close_at Find f ds g σ h st ≡ (done c, st)
+found-done f ds g σ h st c e =
+  let kept : (close_at Find f ds g σ h st).1 ≡ st = keeps-close ds g σ f h st in
+  elim (step-cases (close_at Find f ds g σ h st).0) [
+    | inl d ↦ let dc : d.0 ≡ c = grind (e, d.1) in grind (d.1, dc, kept)
+    | inr sp ↦ absurd (grind (e, sp.1))
+  ]
+
+-- A closing by `Find`, as code returns it: what `found_at` gives, the store as it was.
+pub as_step-found : (f : ℕ) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (h : ℕ) (st : List Node) (o : Option ℕ)
+    (s2 : List Node) → (as_step o, s2) ≡ close_at Find f ds g σ h st → (o ≡ found_at f ds g σ h st) × (s2 ≡ st)
+as_step-found f ds g σ h st (some c) s2 e =
+  let kept : (close_at Find f ds g σ h st).1 ≡ st = keeps-close ds g σ f h st in
+  (grind (e), grind (e, kept))
+as_step-found f ds g σ h st none s2 e =
+  let kept : (close_at Find f ds g σ h st).1 ≡ st = keeps-close ds g σ f h st in
+  (grind (e), grind (e, kept))
+
+-- A bound that `lb_ok` passed: the open bound's values are `t`'s.
+pub lb-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f l t : ℕ) → lb_ok f st ds g σ l t ≡ true
+    → (w : Value) → valid ds w ≡ true → memG f st ds g ρ σ w l → memA st ds w t ≡ true
+lb-sound st ds g ρ σ wf ok dc ui f l t e w vw ml = elim (dec_opt (found_at f ds g σ l st)) [
+  | inl y ↦
+    let sub : is_sub st ds y.0 t ≡ true = grind (e, y.1) in
+    let m = close-means st ds g ρ σ wf ok dc ui f l y.0 (found-done f ds g σ l st y.0 y.1) w vw in
+    is_sub-sound st ds y.0 t wf ok dc sub w vw (m.0 ml)
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+pub ub-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f u t : ℕ) → ub_ok f st ds g σ u t ≡ true
+    → (w : Value) → valid ds w ≡ true → memA st ds w t ≡ true → memG f st ds g ρ σ w u
+ub-sound st ds g ρ σ wf ok dc ui f u t e w vw mt = elim (dec_opt (found_at f ds g σ u st)) [
+  | inl y ↦
+    let sub : is_sub st ds t y.0 ≡ true = grind (e, y.1) in
+    let m = close-means st ds g ρ σ wf ok dc ui f u y.0 (found-done f ds g σ u st y.0 y.1) w vw in
+    m.1 (is_sub-sound st ds t y.0 wf ok dc sub w vw mt)
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+-- The body's check, one step down, for any binder values.
+abbrev pub BodySound : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → ℕ → Type 0
+BodySound st ds g ρ f a = (σ env : List ℕ) (h : ℕ) → check_find f st ds g σ env a h ≡ true → (v : Value) → valid ds v ≡ true
+  → memA st ds v a ≡ true → memG f st ds g ρ σ v h
+
+pub check-node-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f a : ℕ) → BodySound st ds g ρ f a
+    → (σ env : List ℕ) (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n
+    → check_node (λ σ2 env2 h2. check_find f st ds g σ2 env2 a h2) f st ds g σ env a h n ≡ true
+    → (v : Value) → valid ds v ≡ true → memA st ds v a ≡ true → memG (suc f) st ds g ρ σ v h
+check-node-sound st ds g ρ wf ok dc ui f a ih σ (t ∷ env) h (All x l u b) at e v vv ma =
+  let L = length st in
+  let tl : ltb t L ≡ true = grind (e) in
+  let lo : lb_ok f st ds g σ l t ≡ true = grind (e) in
+  let up : ub_ok f st ds g σ u t ≡ true = grind (e) in
+  let dg : diag_ok st ds g b l t ≡ true = grind (e) in
+  let rb : check_find f st ds g (t ∷ σ) env a b ≡ true = grind (e) in
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w2 j. memG f st ds g ρ s w2 j in
+  let ia : in_all M st ds g σ v l u b =
+    ( t, tl
+    , λ w vw ml. lb-sound st ds g ρ σ wf ok dc ui f l t lo w vw ml
+    , λ w vw mt. ub-sound st ds g ρ σ wf ok dc ui f u t up w vw mt
+    , dg, ih (t ∷ σ) env b rb v vv ma) in
+  let unf : memG (suc f) st ds g ρ σ v h ≡ memG_node M st ds g ρ σ v (All x l u b) =
+    ap (λ o. elim o [ | some n ↦ memG_node M st ds g ρ σ v n | none ↦ ⊥ ]) at in
+  subst (λ T. T) (sym unf) ia
+check-node-sound st ds g ρ wf ok dc ui f a ih σ [] h n at e v vv ma = elim (dec_opt (found_at (suc f) ds g σ h st)) [
+  | inl y ↦
+    let sub : is_sub st ds a y.0 ≡ true = grind (e, y.1) in
+    let m = close-means st ds g ρ σ wf ok dc ui (suc f) h y.0 (found-done (suc f) ds g σ h st y.0 y.1) v vv in
+    m.1 (is_sub-sound st ds a y.0 wf ok dc sub v vv ma)
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+check-node-sound st ds g ρ wf ok dc ui f a ih σ env h n at e v vv ma = absurd (grind (e))
+
+pub check_find-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f a : ℕ) → BodySound st ds g ρ f a
+check_find-sound st ds g ρ wf ok dc ui zero a σ env h e v vv ma = absurd (grind (e))
+check_find-sound st ds g ρ wf ok dc ui (suc f) a σ env h e v vv ma = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    check-node-sound st ds g ρ wf ok dc ui f a (check_find-sound st ds g ρ wf ok dc ui f a) σ env h y.0 y.1 (grind (e, y.1)) v vv ma
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+-- `check` is sound: where it says yes, `a <: b` holds in the store it leaves, given that store's
+-- invariants (the interning keeps them: `WellFormed` by `intern-wf`; `UniqueInstances` waits on a
+-- `teq` that is stable as the store grows).
+pub check-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (env : List ℕ) (a b : ℕ)
+    → WellFormed (check (length g) st ds g env a b).1 → DeclsOk ds → DeclaredIn (check (length g) st ds g env a b).1 ds
+    → UniqueInstances (check (length g) st ds g env a b).1 ds → (check (length g) st ds g env a b).0 ≡ true
+    → subG (check (length g) st ds g env a b).1 ds g ρ a b
+check-sound st ds g ρ env a b wf ok dc ui e v vv ma =
+  check_find-sound (check (length g) st ds g env a b).1 ds g ρ wf ok dc ui (length g) a [] env b e v vv ma
+
+-- ---- `check_find`'s steps, for the code's answers
+
+pub check-nil : (f k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (a h : ℕ) (n : gstore-GNode)
+    → f ≡ suc k → get_elem? g h ≡ some n
+    → check_find f st ds g σ [] a h ≡ elim (found_at f ds g σ h st) [ | some c ↦ is_sub st ds a c | none ↦ false ]
+check-nil f k st ds g σ a h n fk at = grind (fk, at)
+
+pub check-all : (f k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (t : ℕ) (env : List ℕ) (a h : ℕ)
+    (x : List ℕ) (l u b : ℕ) → f ≡ suc k → get_elem? g h ≡ some (All x l u b)
+    → check_find f st ds g σ (t ∷ env) a h
+      ≡ (ltb t (length st) && lb_ok k st ds g σ l t && ub_ok k st ds g σ u t && diag_ok st ds g b l t && check_find k st ds g (t ∷ σ) env a b)
+check-all f k st ds g σ t env a h x l u b fk at = grind (fk, at)
+
+pub check-other : (f k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (t : ℕ) (env : List ℕ) (a h : ℕ)
+    (n : gstore-GNode) → f ≡ suc k → get_elem? g h ≡ some n → ((x : List ℕ) (l u b : ℕ) → n ≡ All x l u b → ⊥)
+    → check_find f st ds g σ (t ∷ env) a h ≡ false
+check-other f k st ds g σ t env a h (All x l u b) fk at na = absurd (na x l u b refl)
+check-other f k st ds g σ t env a h n fk at na = grind (fk, at)

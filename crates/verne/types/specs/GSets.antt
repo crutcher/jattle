@@ -28,7 +28,7 @@ from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
 from Prim.Native.Nat use ◌^◌
 from Rattle.types.specs.Sets use Value, Values, vnil, vcons, inst, tuple, valid, mem, member_node
 from Rattle.types.specs.Kinds use member_kinds
-from Rattle.types.specs.Atoms use teq
+from Rattle.types.specs.Atoms use teq, is_sub
 from Rattle.types.specs.Flags use isconcretetype
 
 -- ---- Closed types
@@ -298,3 +298,59 @@ abbrev pub UniqueInstances : List Node → List Decl → Type 0
 UniqueInstances st ds = (e e' : ℕ) (de de' : Decl) → get_elem? ds e ≡ some de → get_elem? ds e' ≡ some de'
   → Decl.wrapper de ≡ Decl.wrapper de' → eqb (Decl.wrapper de) NO_WRAPPER ≡ false
   → params_same st ds (Decl.params de) (Decl.params de') → e ≡ e'
+
+-- ---- Checking a closed type against a run of binders (layer 4)
+
+-- A step's result, if it was done.
+abbrev pub step_opt : {A : Type 0} → Step ⊤ A → Option A
+step_opt (done a) = some a
+step_opt (stop e) = none
+
+-- Handle `h` closed by `Find` in store `st`, which it leaves as it is: the closed handle, or none.
+abbrev pub found_at : ℕ → List Decl → List gstore-GNode → List ℕ → ℕ → List Node → Option ℕ
+found_at f ds g σ h st = step_opt (close_at Find f ds g σ h st).0
+
+-- The closed `l` is below `t`, and `t` below the closed `u`.
+abbrev pub lb_ok : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Bool
+lb_ok f st ds g σ l t = elim (found_at f ds g σ l st) [ | some c ↦ is_sub st ds c t | none ↦ false ]
+
+abbrev pub ub_ok : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Bool
+ub_ok f st ds g σ u t = elim (found_at f ds g σ u st) [ | some c ↦ is_sub st ds t c | none ↦ false ]
+
+-- `a <: h` under `σ`, with `env`, outermost first, as the values of `h`'s run of binders: each value
+-- `t` a handle of the store, between its bounds closed under the values before it, a leaf if the
+-- binder is diagonal; then `a` below the body closed under all of them. One value per binder. `R`
+-- checks the body under the values so far.
+abbrev pub check_node : (List ℕ → List ℕ → ℕ → Bool) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ
+    → ℕ → gstore-GNode → Bool
+check_node R f st ds g σ (t ∷ env) a h (All x l u b) =
+  ltb t (length st) && lb_ok f st ds g σ l t && ub_ok f st ds g σ u t && diag_ok st ds g b l t && R (t ∷ σ) env b
+check_node R f st ds g σ [] a h n = elim (found_at (suc f) ds g σ h st) [ | some c ↦ is_sub st ds a c | none ↦ false ]
+check_node R f st ds g σ env a h n = false
+
+abbrev pub check_find : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ → Bool
+check_find zero st ds g σ env a h = false
+check_find (suc f) st ds g σ env a h = elim (get_elem? g h) [
+  | some n ↦ check_node (λ σ2 env2 h2. check_find f st ds g σ2 env2 a h2) f st ds g σ env a h n
+  | none ↦ false
+]
+
+-- What `check_find` looks up, interned first: the same closings, by `Intern`.
+abbrev pub intern_node : (List ℕ → List ℕ → ℕ → St (List Node) ⊤ ⊤) → ℕ → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ
+    → gstore-GNode → St (List Node) ⊤ ⊤
+intern_node R f ds g σ (t ∷ env) h (All x l u b) =
+  bind (close_at Intern f ds g σ l) (λ c. bind (close_at Intern f ds g σ u) (λ c2. R (t ∷ σ) env b))
+intern_node R f ds g σ [] h n = bind (close_at Intern (suc f) ds g σ h) (λ c. ret tt)
+intern_node R f ds g σ env h n = ret tt
+
+abbrev pub intern_pass : ℕ → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → St (List Node) ⊤ ⊤
+intern_pass zero ds g σ env h s = (done tt, s)
+intern_pass (suc f) ds g σ env h s = elim (get_elem? g h) [
+  | some n ↦ intern_node (λ σ2 env2 h2. intern_pass f ds g σ2 env2 h2) f ds g σ env h n s
+  | none ↦ (done tt, s)
+]
+
+-- `check`: intern, then check in the store that made.
+abbrev pub check : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Bool × List Node
+check f st ds g env a b =
+  let st2 = (intern_pass f ds g [] env b st).1 in (check_find f st2 ds g [] env a b, st2)
