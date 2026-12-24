@@ -2,13 +2,19 @@
 //! standard input, for tools/python/difftest.py `lower`. See README.md.
 
 use driver_outcome_unproved::{put_outcome, put_printed};
-use driver_unproved::{hex_text, hex_word, lines, read_all, words, write_all};
+use driver_unproved::{hex_text, hex_word, lines, put_hex_bytes, read_all, words, write_all};
 use base::values::Outcome;
 use eval::process::{Event, Stream};
 use lower::run::{run_program, Ended};
 use syntax::validate::parse_validated;
 use lower::scopes::{resolve, Error};
 use lower::{desugar_first, Core};
+use lower::run::{lower_stmt_warns, names, run_one, Step};
+use ast::{copy_expr, fold, spine, Expr};
+use ir::CodeInfo;
+use show::{Show, Text};
+use syntax::parser::same_head;
+use syntax::tree::Head;
 
 /// The names a case's known globals are drawn from, as in `tools/julia/difftest/lower.jl`.
 fn name(k: usize) -> Vec<u8> {
@@ -114,6 +120,27 @@ fn respond(src: &[u8]) -> Vec<u8> {
                     None => out.extend_from_slice(b"none -"),
                 },
             }
+        } else if op == b"ir" {
+            // `ir t`: the program `t` (in hex), each top-level statement's lowered code before it runs,
+            // as `run` lowers and runs it, for `tools/python/ir_parity.py` (#368); in hex.
+            let text = hex_text(&line[w[1].0..w[1].1]);
+            let (all, found) = parse_validated(limits::difftest().parse_depth, &text);
+            let mut errors = false;
+            for d in &found {
+                errors = errors || !d.warning;
+            }
+            if errors {
+                out.extend_from_slice(b"error");
+            } else {
+                match ast::to_expr(&text, &all) {
+                    Some(x) => {
+                        let mut t = Text::new();
+                        put_ir(x, &mut t);
+                        put_hex_bytes(&mut out, t.bytes());
+                    }
+                    None => out.extend_from_slice(b"none"),
+                }
+            }
         } else if op == b"premises" {
             // `premises t`: the program `t` (in hex) run as `run` runs it, then the load checks of
             // `sub_env`'s store premises on the store and declarations it leaves (#1313): `ok`, or the
@@ -198,6 +225,81 @@ fn respond(src: &[u8]) -> Vec<u8> {
         out.push(10);
     }
     out
+}
+
+/// A program's top-level statements, in order, a `toplevel`'s arguments each as one, as
+/// `lower::run::run_stmts` takes them.
+fn top_stmts(top: Expr) -> Vec<Expr> {
+    let (_, mut rest) = spine(top);
+    let mut out: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        let Some(e) = rest.pop() else { return out };
+        let (h, mut kids) = spine(e);
+        let is_top = match &h {
+            Expr::Head(hd, _) => same_head(*hd, Head::Toplevel),
+            _ => false,
+        };
+        if is_top {
+            while kids.len() > 0 {
+                let Some(c) = kids.pop() else { return out };
+                out.push(c);
+            }
+        } else {
+            out.push(fold(h, kids));
+        }
+    }
+    out
+}
+
+/// Lowered code as `ir_parity.py` reads it: a line of its slots' names, then a line a statement.
+fn put_code(ci: &CodeInfo, t: &mut Text) {
+    t.push(b"slots ");
+    let mut first = true;
+    for n in &ci.slotnames {
+        if !first {
+            t.push_byte(b',');
+        }
+        first = false;
+        t.push(n);
+    }
+    t.push_byte(10);
+    for s in &ci.code {
+        s.show(t);
+        t.push_byte(10);
+    }
+}
+
+/// Each top-level statement of a program lowered as `run_one` lowers it, with the globals that exist
+/// when it is reached, then run: `top` and its code, then `body` and the code of each method it
+/// defines. A lowering error is `error`, and the run stops there, as it stops at an exception.
+fn put_ir(top: Expr, t: &mut Text) {
+    let mut p = eval::process::start();
+    for e in top_stmts(top) {
+        let known = names(&p.globals);
+        let k = match &p.bodies {
+            Some(b) => b.len(),
+            None => 0,
+        };
+        let (res, fresh, _, _) = lower_stmt_warns(&known, k, copy_expr(&e));
+        match res {
+            Ok(ci) => {
+                t.push(b"top\n");
+                put_code(&ci, t);
+                for b in &fresh {
+                    t.push(b"body\n");
+                    put_code(b, t);
+                }
+            }
+            Err(_) => {
+                t.push(b"error\n");
+                return;
+            }
+        }
+        match run_one(limits::difftest().fuel, e, p) {
+            Step::GoOn(_, q) => p = q,
+            Step::Stop(_, _) => return,
+        }
+    }
 }
 
 fn drive() -> u8 {

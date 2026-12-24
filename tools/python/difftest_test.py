@@ -97,9 +97,10 @@ class ShrinkTest(unittest.TestCase):
         self.assertEqual(shrink(nat_from, lambda ns: [False] * len(ns), stream), stream)
 
 
-# Driver operations that aren't differential: they check Verne's own state, with no Julia oracle.
-# `lower`'s `premises` runs the load checks of the store premises on what a program leaves (#1313).
-NOT_DIFFTESTED = {"lower": {"premises"}}
+# Driver operations that difftest.py doesn't run. `lower`'s `premises` checks Verne's own state, with no
+# Julia oracle: the load checks of the store premises on what a program leaves (#1313). Its `ir`, with
+# lower.jl's, is ir_parity.py's, which measures how far the two differ and never requires them equal (#368).
+NOT_DIFFTESTED = {"lower": {"premises", "ir"}}
 
 
 class TablesTest(unittest.TestCase):
@@ -108,7 +109,7 @@ class TablesTest(unittest.TestCase):
     def test_operation_tables_agree(self):
         for crate, spec in difftest.CRATES.items():
             julia = (difftest.ROOT / f"tools/julia/difftest/{crate}.jl").read_text()
-            julia_ops = set(re.findall(r'^\s*"(\w+)" =>', julia, re.M))
+            julia_ops = set(re.findall(r'^\s*"(\w+)" =>', julia, re.M)) - NOT_DIFFTESTED.get(crate, set())
             driver = (difftest.ROOT / spec["driver"].split(":")[0].lstrip("/") / "src/main.rt").read_text()
             driver_ops = set(re.findall(r'op == b"(\w+)"', driver)) - NOT_DIFFTESTED.get(crate, set())
             self.assertEqual(set(spec["ops"]), julia_ops, f"{crate}: difftest.py and {crate}.jl")

@@ -21,6 +21,13 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   otherwise `error`.
 - `types T`: the same, for the programs that ask about types (`typeof`, `isa`, `<:` over defined
   abstract types and structs, #740), which `difftest.py lower` generates as an operation of their own.
+- `ir T`: the program `T` (in hex), each top-level statement lowered as `run` lowers it, with the
+  globals that exist when it is reached, and then run. It prints, in hex, `top` and the statement's
+  code (a line `slots` and its slots' names, then a statement a line, as `ir`'s `Show` writes them),
+  then `body` and the code of each method the statement defines; `error` where a statement doesn't
+  lower, which ends it, as an exception does. It isn't part of the difftest: it is
+  [`tools/python/ir_parity.py`](../../../../tools/python/ir_parity.py)'s, which compares it with
+  Julia's `Meta.lower` (#368).
 - `premises T`: the program `T` (in hex) run as `run` runs it, then the load checks of `sub_env`'s store
   premises (#1313, `types::premises`) on the store and declarations it leaves. It prints `ok`, or the
   names of the checks that fail. It isn't part of the difftest. It checks the stores that real
