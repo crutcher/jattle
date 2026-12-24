@@ -1,0 +1,328 @@
+-- `check`'s goals for the guess, binder by binder down the run (#1230 layer 4d-v-c-2b).
+--
+-- `goals-run` walks `b`'s run of binders with the guess and every value's witnesses side by side
+-- (`LevelOk`). At each binder:
+--   - the guess's value is a handle of the final store;
+--   - it is between the closed bounds (`binder-bounds`: the join's bounds by `join-bounds`, a pin's
+--     through the witnesses);
+--   - it is diagonal-ok (`DiagHyp`, the diagonal layer 4d-iv);
+-- and the rest of the run follows. At the body, `body-goal` gives the last goal.
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use done
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.types.types use Node, Decl, Param, gstore-GNode, Closed, All, Find
+from Rattle.types.specs.Sets use Value, valid, has
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.GSets use memA, memG, memG_node, close_at, diag_ok, UniqueInstances
+from Rattle.types.specs.GMatch use Cons, run, run_node, push_all, frag, pin_of, covs_of, cov_at
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Equal use is_sub-complete
+from Rattle.types.specs.Lemmas.GIntern use EachN, Ext, Good, good-prefix, FoldFacts, PinFacts, PickFacts, BindersOk
+from Rattle.types.specs.Lemmas.GRun use BinderOk, RunVals, Witnessed, fuel_after, lows, memG-le, fuel_after-le as fuel_after-le2
+from Rattle.types.specs.Lemmas.GAgree use Agrees, PinOk, HasCov, PinsFor, CovsFor, pin_vals
+from Rattle.types.specs.Lemmas.GWitness use Wit, cov-in
+from Rattle.types.specs.Lemmas.GrowMem use VRel, TeqAg, vmap, proj, proj-ag, vrel-map-r, vrel-valid, memA-proj, GBelow, SBelow,
+    ParamsBelow
+from Rattle.types.specs.Lemmas.GPass use sbelow-cons
+from Rattle.types.specs.Lemmas.GCheck use Goals, GoalsNode, GoalsOpt
+from Rattle.types.specs.Lemmas.GGoals use closed-close, join-bounds, witnessed-all, fuel-pos, bound-l, bound-u, bound-lu, pin-guess,
+    pin_of-some, in_bv-at, GuessAt, Witnesses, body-goal
+
+-- ---- Lists and runs
+
+pub push_all-get : (ts σ : List ℕ) (j : ℕ) → get_elem? (push_all ts σ) (length ts + j) ≡ get_elem? σ j
+push_all-get [] σ j = ap (λ i. get_elem? σ i) (omega)
+push_all-get (u ∷ ts) σ j =
+  let e : length (u ∷ ts) + j ≡ length ts + suc j = grind in
+  ap (λ i. get_elem? (push_all ts (u ∷ σ)) i) e ∙ push_all-get ts (u ∷ σ) (suc j)
+
+pub push_all-at : (ts σ : List ℕ) (t : ℕ) → get_elem? (push_all ts (t ∷ σ)) (length ts) ≡ some t
+push_all-at ts σ t = ap (λ i. get_elem? (push_all ts (t ∷ σ)) i) (omega) ∙ push_all-get ts (t ∷ σ) 0
+
+pub push_all-len : (ts σ : List ℕ) → length (push_all ts σ) ≡ length ts + length σ
+push_all-len [] σ = omega
+push_all-len (u ∷ ts) σ = let r = push_all-len ts (u ∷ σ) in grind (r)
+
+pub runvals-len : (f : ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
+    (rs : List (ℕ × ℕ × ℕ)) (ts : List ℕ) → RunVals f s ds g ρ σ rs ts → length ts ≡ length rs
+runvals-len f s ds g ρ σ [] [] rv = refl
+runvals-len f s ds g ρ σ [] (t ∷ ts) rv = absurd rv
+runvals-len f s ds g ρ σ (r ∷ rs) [] rv = absurd rv
+runvals-len zero s ds g ρ σ (r ∷ rs) (t ∷ ts) rv = absurd rv
+runvals-len (suc f) s ds g ρ σ (r ∷ rs) (t ∷ ts) rv = grind (runvals-len f s ds g ρ (t ∷ σ) rs ts rv.1)
+
+pub fuel_after-len : (f : ℕ) (ts us : List ℕ) → length ts ≡ length us → fuel_after f ts ≡ fuel_after f us
+fuel_after-len f [] [] e = refl
+fuel_after-len f [] (u ∷ us) e = absurd (grind (e))
+fuel_after-len f (t ∷ ts) [] e = absurd (grind (e))
+fuel_after-len zero (t ∷ ts) (u ∷ us) e = refl
+fuel_after-len (suc f) (t ∷ ts) (u ∷ us) e = fuel_after-len f ts us (grind (e))
+
+pub lows-len : (rs : List (ℕ × ℕ × ℕ)) → length (lows rs) ≡ length rs
+lows-len [] = refl
+lows-len (r ∷ rs) = grind (lows-len rs)
+
+pub len-nil : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+len-nil [] e = refl
+len-nil (x ∷ xs) e = absurd (grind (e))
+
+pub run_node-nil : (R : ℕ → List (ℕ × ℕ × ℕ) × ℕ) (h : ℕ) (nd : gstore-GNode) → (run_node R h nd).0 ≡ [] → (run_node R h nd).1 ≡ h
+run_node-nil R h (All x l u b) e = absurd (grind (e))
+run_node-nil R h nd e = refl
+
+-- A run with no binders: the body is the handle itself, with no values.
+pub witnessed-body : (f : ℕ) (s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (v : Value) (h : ℕ)
+    → (run f g h).0 ≡ [] → Witnessed f s ds g ρ σ v h → memG f s ds g ρ σ v (run f g h).1
+witnessed-body f s ds g ρ σ v h e w =
+  let rv : RunVals f s ds g ρ σ [] w.0 = subst (λ rs. RunVals f s ds g ρ σ rs w.0) e w.1 in
+  let tl : length w.0 ≡ 0 = runvals-len f s ds g ρ σ [] w.0 rv in
+  let tn : w.0 ≡ [] = len-nil w.0 tl in
+  subst (λ ts. memG (fuel_after f ts) s ds g ρ (push_all ts σ) v (run f g h).1) tn w.2
+
+pub covs-has : (cm : Cons) (k c : ℕ) → has c (covs_of cm.1 k) ≡ true → HasCov cm k c
+covs-has cm k c hc = elim (dec_opt (get_elem? cm.1 k)) [
+  | inl y ↦
+    let e : covs_of cm.1 k ≡ y.0 = ap (λ o. elim o [ | some l2 ↦ l2 | none ↦ [] ]) y.1 in
+    (y.0, y.1, subst (λ l2. has c l2 ≡ true) e hc)
+  | inr n0 ↦
+    let e : covs_of cm.1 k ≡ [] = ap (λ o. elim o [ | some l2 ↦ l2 | none ↦ [] ]) n0 in
+    absurd (grind (subst (λ l2. has c l2 ≡ true) e hc))
+]
+
+pub each-of : (P : ℕ → Type 0) (cs : List ℕ) → ((c : ℕ) → has c cs ≡ true → P c) → EachN P cs
+each-of P [] h = tt
+each-of P (c ∷ cs) h = (h c (grind), each-of P cs (λ c2 hc. h c2 (grind (hc))))
+
+-- ---- What the walk carries
+
+-- A binder whose bounds are closed types below `L`.
+abbrev pub ClosedB : List gstore-GNode → ℕ → ℕ × ℕ × ℕ → Type 0
+ClosedB g L r = (x0 : ℕ) × (get_elem? g r.0 ≡ some (Closed x0)) × (x0 < L) × (cu : ℕ) × (get_elem? g r.1 ≡ some (Closed cu)) × (cu < L)
+
+abbrev pub RunClosed : List gstore-GNode → ℕ → List (ℕ × ℕ × ℕ) → Type 0
+RunClosed g L [] = ⊤
+RunClosed g L (r ∷ rs) = ClosedB g L r × RunClosed g L rs
+
+-- The diagonal goal, from the guess's facts and every value's witnesses (layer 4d-iv).
+abbrev pub DiagHyp : List Node → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Cons → ℕ → ℕ → Type 0
+DiagHyp F s ds g ρ a cm fm hb = (k l b x0 t : ℕ) → get_elem? g l ≡ some (Closed x0)
+  → PinFacts ds (pin_of cm.0 k) (covs_of cm.1 k) x0 t F
+  → ((v : Value) → valid ds v ≡ true → memA s ds v a ≡ true → (σf : List ℕ) × (tv : ℕ) × (get_elem? σf k ≡ some tv)
+      × (diag_ok s ds g b l tv ≡ true) × memG fm s ds g ρ σf v hb × Agrees s ds σf cm)
+  → diag_ok F ds g b l t ≡ true
+
+-- What holds throughout: the stores, the match's facts, a value of `a`, and the diagonal.
+abbrev pub GuessCtx : List Node → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Cons → ℕ → ℕ → ℕ → Type 0
+GuessCtx F s ds g ρ a cm fm n hb =
+  Good ds F × Ext s F × DeclsOk ds × UniqueInstances F ds × GBelow g (length s) × ParamsBelow ds (length s)
+  × (a < length s) × (length cm.0 ≡ n) × ((k cc : ℕ) → HasCov cm k cc → cc < length s)
+  × PinsFor s ds fm g hb a cm × CovsFor s ds fm g hb a cm
+  × ((σ : List ℕ) (v : Value) → valid ds v ≡ true → memA s ds v a ≡ true → memG fm s ds g ρ σ v hb → length σ ≡ n
+      → Agrees s ds σ cm)
+  × ((k c : ℕ) → HasCov cm k c → Wit s ds fm g hb a k c)
+  × ((v0 : Value) × (valid ds v0 ≡ true) × (memA s ds v0 a ≡ true))
+  × DiagHyp F s ds g ρ a cm fm hb
+
+-- The guess's values so far (innermost first), with `r` binders still to come.
+abbrev pub GuessLvl : List Decl → Cons → List ℕ → ℕ → List Node → Type 0
+GuessLvl ds cm σg r F = (j t : ℕ) → get_elem? σg j ≡ some t → (x0 : ℕ) × PinFacts ds (pin_of cm.0 (j + r)) (covs_of cm.1 (j + r)) x0 t F
+
+-- One level of the walk, at handle `h` with fuel `f`: the guess's values so far `σg` and those to come
+-- `env` (with the lower bounds `bs`), and each value's witnesses so far.
+abbrev pub LevelOk : List Node → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Cons → ℕ → ℕ → ℕ → ℕ → ℕ
+    → List ℕ → List ℕ → List ℕ → Type 0
+LevelOk F s ds g ρ a cm fm n hb f h σg env bs =
+  (length env ≡ length (run f g h).0) × (bs ≡ lows (run f g h).0) × ((run f g h).1 ≡ hb) × (f ≤ fm)
+  × (frag (fuel_after f env) g n hb ≡ true) × (length σg + length env ≡ n) × RunClosed g (length s) (run f g h).0
+  × GuessLvl ds cm σg (length env) F × BindersOk ds g cm bs env F
+  × ((v : Value) → valid ds v ≡ true → memA s ds v a ≡ true
+      → (σw : List ℕ) × SBelow σw (length s) × (length σw ≡ length σg) × Witnessed f s ds g ρ σw v h)
+
+abbrev pub GoalsRunAt : List Node → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Cons → ℕ → ℕ → ℕ → ℕ → Type 0
+GoalsRunAt F s ds g ρ a cm fm n hb f = (h : ℕ) (σg env bs : List ℕ) → LevelOk F s ds g ρ a cm fm n hb f h σg env bs
+  → Goals f F ds g σg env a h
+
+-- ---- One binder
+
+-- A value's witnesses at a binder: its value there, fine between the bounds, the rest of the run, and
+-- the whole run's values, at the match's fuel, with the match agreeing.
+pub lvl-full : (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a : ℕ) (cm : Cons) (fm n hb : ℕ)
+    → GuessCtx F s ds g ρ a cm fm n hb → (f h : ℕ) (x : List ℕ) (l u b : ℕ) (σg env σw : List ℕ) (v : Value)
+    → get_elem? g h ≡ some (All x l u b) → length env ≡ length (run f g b).0 → (run f g b).1 ≡ hb → suc f ≤ fm
+    → frag (fuel_after f env) g n hb ≡ true → length σg + suc (length env) ≡ n → length σw ≡ length σg
+    → valid ds v ≡ true → memA s ds v a ≡ true → Witnessed (suc f) s ds g ρ σw v h
+    → (tv : ℕ) × BinderOk f s ds g ρ σw (l, u, b) tv × Witnessed f s ds g ρ (tv ∷ σw) v b × (0 < f)
+      × (σf : List ℕ) × (get_elem? σf (length env) ≡ some tv) × memG fm s ds g ρ σf v hb × Agrees s ds σf cm
+lvl-full F s ds g ρ a cm fm n hb X f h x l u b σg env σw v at le e3 lf fr ln0 lσ vv ma w =
+  let wa = witnessed-all f s ds g ρ σw v h x l u b at w in
+  let w2 = wa.2 in
+  let tl : length w2.0 ≡ length env = runvals-len f s ds g ρ (wa.0 ∷ σw) (run f g b).0 w2.0 w2.1 ∙ sym le in
+  let fp : 0 < f = fuel-pos f w2.0 s ds g ρ (push_all w2.0 (wa.0 ∷ σw)) v (run f g b).1 w2.2 in
+  let σf : List ℕ = push_all w2.0 (wa.0 ∷ σw) in
+  let at2 : get_elem? σf (length env) ≡ some wa.0 = ap (λ i. get_elem? σf i) (sym tl) ∙ push_all-at w2.0 σw wa.0 in
+  let fe : fuel_after f w2.0 ≡ fuel_after f env = fuel_after-len f w2.0 env tl in
+  let frb : frag (fuel_after f w2.0) g n hb ≡ true = ap (λ k. frag k g n hb) fe ∙ fr in
+  let m3 : memG (fuel_after f w2.0) s ds g ρ σf v hb = subst (λ y. memG (fuel_after f w2.0) s ds g ρ σf v y) e3 w2.2 in
+  let fl : fuel_after f w2.0 ≤ fm = omega (fuel_after-le2 f w2.0, lf) in
+  let m4 : memG fm s ds g ρ σf v hb = (memG-le (fuel_after f w2.0) fm s ds g ρ n hb fl frb σf v).0 m3 in
+  let pl = push_all-len w2.0 (wa.0 ∷ σw) in
+  let ln : length σf ≡ n = grind (pl, tl, lσ, ln0) in
+  (wa.0, wa.1, wa.2, fp, σf, at2, m4, X.11 σf v vv ma m4 ln)
+
+-- The guess at a binder is between its closed bounds: the join by `join-bounds`, a pin through the
+-- witnesses, whose values at the binder are the pin's.
+pub binder-bounds : (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a : ℕ) (cm : Cons) (fm n hb : ℕ)
+    → GuessCtx F s ds g ρ a cm fm n hb → (f h : ℕ) (x : List ℕ) (l u b : ℕ) (σg env : List ℕ) (t : ℕ)
+    → get_elem? g h ≡ some (All x l u b) → length env ≡ length (run f g b).0 → (run f g b).1 ≡ hb → suc f ≤ fm
+    → frag (fuel_after f env) g n hb ≡ true → length σg + suc (length env) ≡ n
+    → (cl : ClosedB g (length s) (l, u, b)) → PinFacts ds (pin_of cm.0 (length env)) (covs_of cm.1 (length env)) cl.0 t F
+    → ((v : Value) → valid ds v ≡ true → memA s ds v a ≡ true
+        → (σw : List ℕ) × SBelow σw (length s) × (length σw ≡ length σg) × Witnessed (suc f) s ds g ρ σw v h)
+    → (is_sub F ds cl.0 t ≡ true) × (is_sub F ds t cl.3 ≡ true)
+binder-bounds F s ds g ρ a cm fm n hb X f h x l u b σg env t at le e3 lf fr ln0 cl pf W1 =
+  let r = length env in
+  let full = λ (v : Value) (vv : valid ds v ≡ true) (ma : memA s ds v a ≡ true).
+    lvl-full F s ds g ρ a cm fm n hb X f h x l u b σg env (W1 v vv ma).0 v at le e3 lf fr ln0 (W1 v vv ma).2 vv ma (W1 v vv ma).3 in
+  let v0 = X.13 in
+  let σw0 : List ℕ = (W1 v0.0 v0.1 v0.2).0 in
+  let fw0 = full v0.0 v0.1 v0.2 in
+  elim (dec_opt (pin_of cm.0 r)) [
+  | inl y ↦
+    let pfq : PinFacts ds (some y.0) (covs_of cm.1 r) cl.0 t F = subst (λ o. PinFacts ds o (covs_of cm.1 r) cl.0 t F) y.1 pf in
+    let po : PinOk s ds fw0.4 r y.0 = fw0.7.2 r y.0 (pin_of-some cm.0 r y.0 y.1) in
+    let gs = good-prefix ds s F X.1 X.0 in
+    let rel : (w : Value) → VRel (TeqAg F s ds) w (vmap (proj F s ds) w) =
+      λ w. vrel-map-r (TeqAg F s ds) (proj F s ds) (proj-ag F s ds X.0 X.1 X.2) w in
+    let pg = λ (w : Value). pin-guess F s ds gs.0 X.0.0 X.1 X.5 y.0 po.2 (covs_of cm.1 r) cl.0 t pfq w (vmap (proj F s ds) w) (rel w) in
+    let eb = λ (w2 : Value). in_bv-at s ds fw0.4 r fw0.0 w2 fw0.5 in
+    ( is_sub-complete F ds cl.0 t X.0.0 X.0.1 (λ w vw m.
+        let w2 = vmap (proj F s ds) w in
+        let vw2 : valid ds w2 ≡ true = sym (vrel-valid (TeqAg F s ds) ds w w2 (rel w)) ∙ vw in
+        let m2 : memA s ds w2 cl.0 ≡ true = sym (memA-proj F s ds X.0 X.1 X.2 cl.0 cl.2 w) ∙ m in
+        let mt : memA s ds w2 fw0.0 ≡ true = bound-l f s ds g ρ σw0 l u b cl.0 fw0.0 fw0.3 cl.1 fw0.1 w2 vw2 m2 in
+        (pg w).1 ((po.1 w2 vw2).1 (subst (λ T. T) (sym (eb w2)) mt)))
+    , is_sub-complete F ds t cl.3 X.0.0 X.0.1 (λ w vw m.
+        let w2 = vmap (proj F s ds) w in
+        let vw2 : valid ds w2 ≡ true = sym (vrel-valid (TeqAg F s ds) ds w w2 (rel w)) ∙ vw in
+        let mt : memA s ds w2 fw0.0 ≡ true = subst (λ T. T) (eb w2) ((po.1 w2 vw2).0 ((pg w).0 m)) in
+        let mc : memA s ds w2 cl.3 ≡ true = bound-u f s ds g ρ σw0 l u b cl.3 fw0.0 fw0.3 cl.4 fw0.1 w2 vw2 mt in
+        memA-proj F s ds X.0 X.1 X.2 cl.3 cl.5 w ∙ mc) )
+  | inr n0 ↦
+    let cs = covs_of cm.1 r in
+    let ff : FoldFacts ds cl.0 cs t F = subst (λ o. PinFacts ds o cs cl.0 t F) n0 pf in
+    let lu = bound-lu f s ds g ρ σw0 l u b cl.0 cl.3 fw0.0 fw0.3 cl.1 cl.4 fw0.1 in
+    let csl : EachN (λ c. c < length s) cs = each-of (λ c. c < length s) cs (λ c hc. X.8 r c (covs-has cm r c hc)) in
+    let cov : EachN (λ c. (w : Value) → valid ds w ≡ true → memA s ds w c ≡ true → memA s ds w cl.3 ≡ true) cs =
+      each-of (λ c. (w : Value) → valid ds w ≡ true → memA s ds w c ≡ true → memA s ds w cl.3 ≡ true) cs (λ c hc w vw mw.
+        let wt = X.12 r c (covs-has cm r c hc) w vw mw in
+        let fw = full wt.0 wt.1 wt.2 in
+        let σw : List ℕ = (W1 wt.0 wt.1 wt.2).0 in
+        let ib = cov-in fm s ds g ρ fw.4 r w hb wt.0 fw.6 wt.3 in
+        let mt : memA s ds w fw.0 ≡ true = subst (λ T. T) (in_bv-at s ds fw.4 r fw.0 w fw.5) ib in
+        bound-u f s ds g ρ σw l u b cl.3 fw.0 fw.3 cl.4 fw.1 w vw mt) in
+    join-bounds F s ds X.0 X.1 X.2 cl.0 cl.3 t cs cl.2 cl.5 csl ff lu cov
+  ]
+
+pub guess-push : (ds : List Decl) (cm : Cons) (σg : List ℕ) (r t : ℕ) (F : List Node) → GuessLvl ds cm σg (suc r) F
+    → (x0 : ℕ) → PinFacts ds (pin_of cm.0 r) (covs_of cm.1 r) x0 t F → GuessLvl ds cm (t ∷ σg) r F
+guess-push ds cm σg r t F G1 x0 pf zero t2 at =
+  let e : t ≡ t2 = grind (at) in
+  let ir : r ≡ 0 + r = omega in
+  (x0, subst (λ k. PinFacts ds (pin_of cm.0 k) (covs_of cm.1 k) x0 t2 F) ir
+         (subst (λ y. PinFacts ds (pin_of cm.0 r) (covs_of cm.1 r) x0 y F) e pf))
+guess-push ds cm σg r t F G1 x0 pf (suc j) t2 at =
+  let q = G1 j t2 (grind (at)) in
+  let ir : j + suc r ≡ suc j + r = omega in
+  (q.0, subst (λ k. PinFacts ds (pin_of cm.0 k) (covs_of cm.1 k) q.0 t2 F) ir q.1)
+
+pub guess-zero : (ds : List Decl) (cm : Cons) (σg : List ℕ) (F : List Node) (env : List ℕ) → length env ≡ 0
+    → GuessLvl ds cm σg (length env) F → GuessAt ds cm σg F
+guess-zero ds cm σg F env z G k t at =
+  let e : k + length env ≡ k = omega (z) in
+  subst (λ j. (x0 : ℕ) × PinFacts ds (pin_of cm.0 j) (covs_of cm.1 j) x0 t F) e (G k t at)
+
+-- ---- The walk
+
+pub goals-node : (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a : ℕ) (cm : Cons) (fm n hb : ℕ)
+    → GuessCtx F s ds g ρ a cm fm n hb → (f : ℕ) → GoalsRunAt F s ds g ρ a cm fm n hb f
+    → (h : ℕ) (σg env bs : List ℕ) (nd : gstore-GNode) → get_elem? g h ≡ some nd → LevelOk F s ds g ρ a cm fm n hb (suc f) h σg env bs
+    → GoalsNode (λ σ2 env2 h2. Goals f F ds g σ2 env2 a h2) f F ds g σg env a h nd
+goals-node F s ds g ρ a cm fm n hb X f ih h σg (t ∷ env) bs (All x l u b) at lv =
+  let ru : run (suc f) g h ≡ ((l, u, b) ∷ (run f g b).0, (run f g b).1) =
+    ap (λ o. elim o [ | some nd2 ↦ run_node (λ b2. run f g b2) h nd2 | none ↦ ([], h) ]) at in
+  let le : length env ≡ length (run f g b).0 = grind (lv.0, ap (λ q. length q.0) ru) in
+  let bs2 : bs ≡ l ∷ lows (run f g b).0 = lv.1 ∙ ap (λ q. lows q.0) ru in
+  let e3 : (run f g b).1 ≡ hb = sym (ap (λ q. q.1) ru) ∙ lv.2 in
+  let ln0 : length σg + suc (length env) ≡ n = grind (lv.5) in
+  let rc : RunClosed g (length s) ((l, u, b) ∷ (run f g b).0) = subst (λ q. RunClosed g (length s) q.0) ru lv.6 in
+  let cl : ClosedB g (length s) (l, u, b) = rc.0 in
+  let g1 : GuessLvl ds cm σg (suc (length env)) F = subst (λ r. GuessLvl ds cm σg r F) (grind) lv.7 in
+  let bo : BindersOk ds g cm (l ∷ lows (run f g b).0) (t ∷ env) F = subst (λ bs3. BindersOk ds g cm bs3 (t ∷ env) F) bs2 lv.8 in
+  let lowl : length (lows (run f g b).0) ≡ length env = lows-len (run f g b).0 ∙ sym le in
+  let pf : PinFacts ds (pin_of cm.0 (length env)) (covs_of cm.1 (length env)) cl.0 t F =
+    subst (λ k. PinFacts ds (pin_of cm.0 k) (covs_of cm.1 k) cl.0 t F) lowl (bo.0.1 cl.0 cl.1) in
+  let W1 = lv.9 in
+  let bb = binder-bounds F s ds g ρ a cm fm n hb X f h x l u b σg env t at le e3 lv.3 lv.4 ln0 cl pf W1 in
+  let dg : diag_ok F ds g b l t ≡ true = X.14 (length env) l b cl.0 t cl.1 pf (λ v vv ma.
+    let fw = lvl-full F s ds g ρ a cm fm n hb X f h x l u b σg env (W1 v vv ma).0 v at le e3 lv.3 lv.4 ln0 (W1 v vv ma).2 vv ma
+        (W1 v vv ma).3 in
+    (fw.4, fw.0, fw.5, fw.1.3, fw.6, fw.7)) in
+  let W2 : (v : Value) → valid ds v ≡ true → memA s ds v a ≡ true
+      → (σw : List ℕ) × SBelow σw (length s) × (length σw ≡ length (t ∷ σg)) × Witnessed f s ds g ρ σw v b = λ v vv ma.
+    let W = W1 v vv ma in
+    let wa = witnessed-all f s ds g ρ W.0 v h x l u b at W.3 in
+    (wa.0 ∷ W.0, sbelow-cons W.0 (length s) wa.0 W.1 (grind (wa.1.0)), grind (W.2), wa.2) in
+  let lv2 : LevelOk F s ds g ρ a cm fm n hb f b (t ∷ σg) env (lows (run f g b).0) =
+    (le, refl, e3, omega (lv.3), lv.4, grind (lv.5), rc.1, guess-push ds cm σg (length env) t F g1 cl.0 pf, bo.1, W2) in
+  ( grind (bo.0.0)
+  , λ c ce. subst (λ y. is_sub F ds y t ≡ true) (sym (closed-close f ds g σg l cl.0 F c cl.1 ce)) bb.0
+  , λ c ce. subst (λ y. is_sub F ds t y ≡ true) (sym (closed-close f ds g σg u cl.3 F c cl.4 ce)) bb.1
+  , dg
+  , ih b (t ∷ σg) env (lows (run f g b).0) lv2 )
+goals-node F s ds g ρ a cm fm n hb X f ih h σg [] bs nd at lv =
+  let ru : run (suc f) g h ≡ run_node (λ b2. run f g b2) h nd =
+    ap (λ o. elim o [ | some nd2 ↦ run_node (λ b2. run f g b2) h nd2 | none ↦ ([], h) ]) at in
+  let z : length (run (suc f) g h).0 ≡ 0 = grind (lv.0) in
+  let r0 : (run (suc f) g h).0 ≡ [] = len-nil (run (suc f) g h).0 z in
+  let h1 : (run (suc f) g h).1 ≡ h = ap (λ q. q.1) ru ∙ run_node-nil (λ b2. run f g b2) h nd (sym (ap (λ q. q.0) ru) ∙ r0) in
+  let hh : h ≡ hb = sym h1 ∙ lv.2 in
+  let lg0 : length σg ≡ length cm.0 = grind (lv.5, X.7) in
+  let GA : GuessAt ds cm σg F = guess-zero ds cm σg F [] refl lv.7 in
+  let WIT : Witnesses s ds g ρ a cm (suc f) hb = λ v vv ma.
+    let W = lv.9 v vv ma in
+    let mb : memG (suc f) s ds g ρ W.0 v hb = subst (λ y. memG (suc f) s ds g ρ W.0 v y) lv.2 (witnessed-body (suc f) s ds g ρ W.0 v h r0 W.3) in
+    let m4 : memG fm s ds g ρ W.0 v hb = (memG-le (suc f) fm s ds g ρ n hb lv.3 lv.4 W.0 v).0 mb in
+    (W.0, W.1, X.11 W.0 v vv ma m4 (grind (W.2, lv.5)), mb) in
+  let bg = body-goal F s ds g ρ a cm fm (suc f) n hb σg X.0 X.1 X.2 X.3 X.4 X.5 X.6 lv.4 lv.3 lg0 X.8 GA X.9 X.10 WIT in
+  subst (λ y. (c : ℕ) → close_at Find (suc f) ds g σg y F ≡ (done c, F) → is_sub F ds a c ≡ true) (sym hh) bg
+goals-node F s ds g ρ a cm fm n hb X f ih h σg (t ∷ env) bs nd at lv =
+  let ru : run (suc f) g h ≡ run_node (λ b2. run f g b2) h nd =
+    ap (λ o. elim o [ | some nd2 ↦ run_node (λ b2. run f g b2) h nd2 | none ↦ ([], h) ]) at in
+  absurd (grind (lv.0, ap (λ q. length q.0) ru))
+
+-- The guess meets `check`'s goals along the run, given the walk's start.
+pub goals-run : (F s : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a : ℕ) (cm : Cons) (fm n hb : ℕ)
+    → GuessCtx F s ds g ρ a cm fm n hb → (f : ℕ) → GoalsRunAt F s ds g ρ a cm fm n hb f
+goals-run F s ds g ρ a cm fm n hb X zero h σg env bs lv =
+  let v0 = X.13 in
+  let W = lv.9 v0.0 v0.1 v0.2 in
+  absurd (omega (fuel-pos zero W.3.0 s ds g ρ (push_all W.3.0 W.0) v0.0 (run zero g h).1 W.3.2))
+goals-run F s ds g ρ a cm fm n hb X (suc f) h σg env bs lv = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    subst (λ o. GoalsOpt (λ σ2 env2 h2. Goals f F ds g σ2 env2 a h2) f F ds g σg env a h o) (sym y.1)
+      (goals-node F s ds g ρ a cm fm n hb X f (goals-run F s ds g ρ a cm fm n hb X f) h σg env bs y.0 y.1 lv)
+  | inr n0 ↦
+    let v0 = X.13 in
+    let W = lv.9 v0.0 v0.1 v0.2 in
+    let ru : run (suc f) g h ≡ ([], h) = ap (λ o. elim o [ | some nd2 ↦ run_node (λ b2. run f g b2) h nd2 | none ↦ ([], h) ]) n0 in
+    let mb : memG (suc f) s ds g ρ W.0 v0.0 (run (suc f) g h).1 = witnessed-body (suc f) s ds g ρ W.0 v0.0 h (ap (λ q. q.0) ru) W.3 in
+    let mh : memG (suc f) s ds g ρ W.0 v0.0 h = subst (λ y. memG (suc f) s ds g ρ W.0 v0.0 y) (ap (λ q. q.1) ru) mb in
+    absurd (subst (λ T. T) (ap (λ o. elim o [ | some nd ↦ memG_node (λ s2 w k. memG f s ds g ρ s2 w k) s ds g ρ W.0 v0.0 nd | none ↦ ⊥ ]) n0) mh)
+]
