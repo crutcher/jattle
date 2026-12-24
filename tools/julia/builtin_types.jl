@@ -174,6 +174,8 @@ println(io, "/// Type name `w`'s own parameters (#1227), as its wrapper binds th
 table("TYPENAME_PARAM_STARTS", tpstarts); table("TYPENAME_PARAM_COUNTS", tpcounts)
 table("TYPENAME_PARAM_LBS", tplbs); table("TYPENAME_PARAM_UBS", tpubs)
 println(io, "/// Type name `w`'s supertype (#1224): type name `TYPENAME_SUPER_WRAPPERS[w]` applied to\n/// `TYPENAME_SUPER_COUNTS[w]` arguments from `TYPENAME_SUPER_STARTS[w]` in `TYPENAME_SUPER_KINDS` and\n/// `TYPENAME_SUPER_VALUES` (kind 0, the type name's own parameter `value`; 1, an `Int`; 2, a `Bool`; 3, a\n/// declared type); or, where the wrapper is `NO_WRAPPER_INDEX`, declaration `TYPENAME_SUPER_DECLS[w]`\n/// (`NO_SUPER` for `Any`).")
+println(io, "/// Type name `w`'s flags (#1224), as `FLAGS` codes them, of its wrapper's body: an instance of an abstract\n/// type name is abstract.")
+table("TYPENAME_FLAGS", [flags(Base.unwrap_unionall(t.wrapper)) for t in TYPENAMES])
 table("TYPENAME_SUPER_WRAPPERS", [r[1] for r in SUPER_ROWS]); table("TYPENAME_SUPER_DECLS", [r[2] for r in SUPER_ROWS])
 table("TYPENAME_SUPER_STARTS", tsstarts); table("TYPENAME_SUPER_COUNTS", tscounts)
 table("TYPENAME_SUPER_KINDS", [a[1] for r in SUPER_ROWS for a in r[3]]); table("TYPENAME_SUPER_VALUES", [a[2] for r in SUPER_ROWS for a in r[3]])

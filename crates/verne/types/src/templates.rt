@@ -7,7 +7,12 @@ use crate::builtins::{
     NO_WRAPPER_INDEX, TYPENAME_COUNT, TYPENAME_PARAM_COUNTS, TYPENAME_SUPER_COUNTS, TYPENAME_SUPER_KINDS,
     TYPENAME_SUPER_STARTS, TYPENAME_SUPER_VALUES, TYPENAME_SUPER_WRAPPERS,
 };
+use crate::builtins::{NO_SUPER, TYPENAME_FLAGS, TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS, TYPENAME_SUPER_DECLS};
+use crate::gmatch::copy_param;
 use crate::gstore::{put_g, GArg, GNode};
+use crate::instances::{first_misfit, instance_of};
+use crate::show::instance_name;
+use crate::{intern, Decl, Node, Param};
 
 /// A supertype argument from the tables (`kind`, `v`), of a type name with `n` parameters: parameter
 /// `v` is `BVar(n - 1 - v)`, and an `Int` or a `Bool` is itself. `None` for a declared type (kind 3), which
@@ -72,6 +77,179 @@ pub fn builtin_supers(g: &mut Vec<GNode>) -> Vec<Option<u32>> {
         w += 1;
     }
     out
+}
+
+// ---- Instantiating (#1224, layer 4b)
+
+/// What `instantiate` gives: the instance's declaration; the first parameter outside its bounds, for
+/// Julia's `TypeError: in W, in T, expected …`; or a refusal, for what it can't instantiate yet.
+#[derive(Drop)]
+pub enum Instance {
+    Found(u32),
+    Misfit(usize),
+    Unmade,
+}
+
+/// A bound as `TYPENAME_PARAM_LBS` codes it, interned: 0 is `Union{}`, 1 is `Any`, and `2 + d` is
+/// declaration `d`.
+fn bound_handle(store: &mut Vec<Node>, code: u32) -> Option<u32> {
+    let h = if code == 0 {
+        intern(store, Node::Bottom)
+    } else if code == 1 {
+        intern(store, Node::Any)
+    } else {
+        intern(store, Node::Nominal(code - 2))
+    };
+    if h < 4294967296 {
+        Some(h as u32)
+    } else {
+        None
+    }
+}
+
+/// Builtin type name `w`'s parameters' bounds, interned, for `first_misfit`.
+fn typename_bounds(store: &mut Vec<Node>, w: usize) -> Option<Vec<(u32, u32)>> {
+    if w >= TYPENAME_COUNT {
+        return None;
+    }
+    let start = TYPENAME_PARAM_STARTS[w] as usize;
+    let n = TYPENAME_PARAM_COUNTS[w] as usize;
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        let at = start + i;
+        if at >= TYPENAME_PARAM_LBS.len() {
+            return None;
+        }
+        if at >= TYPENAME_PARAM_UBS.len() {
+            return None;
+        }
+        let Some(lb) = bound_handle(store, TYPENAME_PARAM_LBS[at]) else {
+            return None;
+        };
+        let Some(ub) = bound_handle(store, TYPENAME_PARAM_UBS[at]) else {
+            return None;
+        };
+        out.push((lb, ub));
+        i += 1;
+    }
+    Some(out)
+}
+
+/// A parameter as a declaration holds it (`params_ok`'s canonical form): a type whose node is
+/// `Nominal(d)` is `Declared(d)`; any other type is refused for now (#1350); a value is itself.
+fn canonical(store: &[Node], p: &Param) -> Option<Param> {
+    match p {
+        Param::Declared(d) => Some(Param::Declared(*d)),
+        Param::Ty(h) => match store.get(*h as usize) {
+            Some(Node::Nominal(d)) => Some(Param::Declared(*d)),
+            _ => None,
+        },
+        Param::IntValue(v) => Some(Param::IntValue(*v)),
+        Param::BoolValue(b) => Some(Param::BoolValue(*b)),
+        Param::SymValue(x) => Some(Param::SymValue(x.to_vec())),
+    }
+}
+
+/// A template's arguments with the instance's parameters `ps` (of `n`) put in for its `BVar`s. `None` for
+/// an argument that is neither a parameter nor a value: a nested type name (none of the builtin
+/// templates has one) or a closed type.
+fn put_args(g: &[GNode], n: usize, ps: &[Param], xs: &[GArg]) -> Option<Vec<Param>> {
+    let mut out: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match &xs[i] {
+            GArg::GTy(k) => match g.get(*k as usize) {
+                Some(GNode::BVar(j)) => {
+                    let jj = *j as usize;
+                    if jj >= n {
+                        return None;
+                    }
+                    if n > ps.len() {
+                        return None;
+                    }
+                    out.push(copy_param(&ps[n - 1 - jj]));
+                }
+                _ => return None,
+            },
+            GArg::GInt(v) => out.push(Param::IntValue(*v)),
+            GArg::GBool(b) => out.push(Param::BoolValue(*b)),
+            GArg::GSym(x) => out.push(Param::SymValue(x.to_vec())),
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The declaration of builtin type name `w`'s instance with parameters `ps`, as Julia's `apply_type`
+/// makes it: the one that exists (`instance_of`, so the first spelling wins), else, when the parameters
+/// fit their bounds (`first_misfit`), a new one appended to `ds`, after its supertype's instance, made
+/// first, so a supertype's index is always less (`DeclsOk`). Its name is `instance_name`'s. Only an
+/// abstract type name is instantiated for now: a concrete one needs its fields' templates and a layout
+/// (#1237). `fuel` bounds the supertype chain's length; `supers` is `builtin_supers`' result.
+pub fn instantiate(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[GNode], supers: &[Option<u32>], w: u32, ps: &[Param]) -> Instance {
+    let wi = w as usize;
+    if fuel == 0 {
+        return Instance::Unmade;
+    }
+    if wi >= TYPENAME_COUNT {
+        return Instance::Unmade;
+    }
+    if wi >= supers.len() {
+        return Instance::Unmade;
+    }
+    let mut cs: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < ps.len() {
+        match canonical(store, &ps[i]) {
+            Some(p) => cs.push(p),
+            None => return Instance::Unmade,
+        }
+        i += 1;
+    }
+    if let Some(d) = instance_of(store, ds, w, &cs) {
+        if d < 4294967296 {
+            return Instance::Found(d as u32);
+        }
+        return Instance::Unmade;
+    }
+    let Some(bounds) = typename_bounds(store, wi) else {
+        return Instance::Unmade;
+    };
+    if let Some(k) = first_misfit(store, ds, &bounds, &cs) {
+        return Instance::Misfit(k);
+    }
+    if TYPENAME_FLAGS[wi] & 1 == 0 {
+        return Instance::Unmade;
+    }
+    let sup = match supers[wi] {
+        Some(t) => match g.get(t as usize) {
+            Some(GNode::App(sw, xs)) => {
+                let Some(sps) = put_args(g, TYPENAME_PARAM_COUNTS[wi] as usize, &cs, xs) else {
+                    return Instance::Unmade;
+                };
+                match instantiate(fuel - 1, store, ds, g, supers, *sw, &sps) {
+                    Instance::Found(d) => d,
+                    Instance::Misfit(_) => return Instance::Unmade,
+                    Instance::Unmade => return Instance::Unmade,
+                }
+            }
+            _ => return Instance::Unmade,
+        },
+        None => TYPENAME_SUPER_DECLS[wi],
+    };
+    if sup != NO_SUPER {
+        if sup as usize >= ds.len() {
+            return Instance::Unmade;
+        }
+    }
+    let d = ds.len();
+    if d >= 4294967296 {
+        return Instance::Unmade;
+    }
+    let name = instance_name(store, ds, w, &cs);
+    ds.push(Decl { name, sup, flags: TYPENAME_FLAGS[wi], size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: w, params: cs });
+    Instance::Found(d as u32)
 }
 
 #[cfg(test)]
