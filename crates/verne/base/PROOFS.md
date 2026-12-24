@@ -11,6 +11,7 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | `base.shortest` | the shortest digits read back as the same float (#322) | proved: `shortest` | |
 | `base.same` | `same` is `===` | proved: `same` | |
 | `base.same-bytes` | `same_bytes` is equality of byte strings (a symbol's name, #740), symmetric and transitive as `===` needs | proved: `same_bytes` | |
+| `base.lookup-of` | `values::lookup_of` is `specs.lookup_of`, the type by which a call looks a value up, as a `MethodError` lists its arguments' (#1004): `Core.TypeEgal{T}` for a type `T`, `Core.TypeofBottom` for `Union{}`, and any other value's `type_of`, in which a type, inside a tuple too, is its kind (`kind_text`) | proved: `lookup_of` | |
 | `base.julia` | the builtins are Julia's | checked: `difftest base iadd`, and the other ops of `difftest base` | |
 | `base.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
 | `base.exception-kind` | `Exception::kind` is an exception's Julia type, `specs.exception_kind` (MethodError's three printings and TypeError's two each one kind) | proved: `Exception::kind` | |

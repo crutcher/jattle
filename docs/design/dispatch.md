@@ -291,7 +291,9 @@ Surveyed for #641 (Julia 1.14.0-rc1 source, every claim probed):
   - a type value `T` gives `Core.TypeEgal{T}`, a third type object beside `TypeEq` under
     `Core.AnyType`, whose only instance is `T` itself (by `===`);
   - `Union{}` gives `TypeofBottom`;
-  - a type with free type variables gives `Type{T}`.
+  - a type with free type variables gives `Type{T}`;
+  - a type inside a tuple isn't looked up so: the tuple is a value, of type `Tuple{DataType, Int64}`.
+    `f(x::Tuple{Type{Int}, Int})` never takes `(Int, 1)`.
 - **How `TypeEgal{A}` subtypes** (subtype.c): it is under `TypeEgal{B}` when `A === B`, and under
   `Type{B}` when `A == B`. Anything else holds when `typeof(A)` does. So `f(Int)` reaches
   `f(::DataType)`, though `Type{Int} <: DataType` is false.
@@ -320,7 +322,9 @@ M7's model:
   - `Int64`, `Float64`, `Bool`, `Nothing`, a tuple of its elements' types, and `UnitRange{Int64}`
     (a nominal type for now).
   - Each function gets a declaration of its own, under a new `Function`.
-  - A type value gives `TypeEgal{T}` (#655: the node in #680; the values in 4e-2).
+  - A type value gives its kind (`DataType`, …). The type a call looks it up by, `lookup_type`, is
+    `TypeEgal{T}` (#655: the node in #680; the values in 4e-2). `isa` and `convert` use that too, and
+    the two differ nowhere else: a type inside a tuple has its kind in both (#1004).
 - **Type values** (4e-2): `Value::Type(handle, shown)`, the handle in the process's store, which
   starts `seeded` (each builtin at its own index, then `Any`) so that reading a name needs no
   interning; `===` compares handles. A name Main can see gives one: `Int`, `UInt`, `Any`, and the

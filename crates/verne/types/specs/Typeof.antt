@@ -1,6 +1,7 @@
 -- A value's type, as a handle in the store (#652, M7; docs/design/dispatch.md, Calls): Julia's
 -- `typeof`, for the values `base` has. A tuple's type is the tuple of its elements' types, interned
--- bottom-up; a range's is `UnitRange{Int64}`; a function's, its own declaration (#653). And a function's own declaration, `typeof(f)`.
+-- bottom-up; a range's is `UnitRange{Int64}`; a function's, its own declaration (#653). A call looks a type
+-- value up by another type, `Core.TypeEgal{T}` (`lookup_v`). And a function's own declaration, `typeof(f)`.
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌/◌, ◌%◌
 from native.Bool use ltb, eqb
 from native.List use length, get_elem?
@@ -49,33 +50,54 @@ egal_of store t = elim (get_elem? store t) [
 abbrev pub nominal : List Node → ℕ → List Node × Option ℕ
 nominal store d = ((intern store (Nominal d)).0, some (intern store (Nominal d)).1)
 
+-- The type of the type value at `t` (#1004): `typeof(T)`, its kind, a builtin; `none` for a handle outside
+-- the store.
+abbrev pub kind_of : List Node → ℕ → List Node × Option ℕ
+kind_of store t = elim (get_elem? store t) [ | some n ↦ nominal store (type_kind n) | none ↦ (store, none) ]
+
+-- A tuple's type from its elements' types, in the store they were interned into.
+abbrev pub tuple_from : List Node × Option (List ℕ) → List Node × Option ℕ
+tuple_from r = elim r.1 [ | some hs ↦ tuple_of r.0 hs none | none ↦ (r.0, none) ]
+
 abbrev mutual
-  -- `typeof(v)`, and the store it was interned into; `none` if a handle doesn't fit 32 bits.
-  pub typeof_v : List Node → Value → List Node × Option ℕ
-  typeof_v store (int n) = nominal store builtins-INT64
-  typeof_v store (float x) = nominal store builtins-FLOAT64
-  typeof_v store (bool b) = nominal store builtins-BOOL
-  typeof_v store nothing = nominal store builtins-NOTHING
-  typeof_v store (range a b) = nominal store builtins-UNITRANGE_INT64
-  typeof_v store (function d n) = nominal store d
+  -- `typeof(v)` (`look` false), or the type by which a call looks up its argument `v` (`look` true), and the
+  -- store it was interned into; `none` if a handle doesn't fit 32 bits. The two differ only for a type
+  -- value `T`: its kind, or `Core.TypeEgal{T}`. A type inside a tuple has its kind either way (#1004), so
+  -- `(Int, 1)` isn't a `Tuple{Type{Int}, Int}`.
+  pub typeof_in : Bool → List Node → Value → List Node × Option ℕ
+  typeof_in look store (int n) = nominal store builtins-INT64
+  typeof_in look store (float x) = nominal store builtins-FLOAT64
+  typeof_in look store (bool b) = nominal store builtins-BOOL
+  typeof_in look store nothing = nominal store builtins-NOTHING
+  typeof_in look store (range a b) = nominal store builtins-UNITRANGE_INT64
+  typeof_in look store (function d n) = nominal store d
   -- A struct's instance (#740): its declaration's type.
-  typeof_v store (instance d n t) = nominal store d
+  typeof_in look store (instance d n t) = nominal store d
   -- A symbol (#740): `Symbol`.
-  typeof_v store (symbol x) = nominal store builtins-SYMBOL
+  typeof_in look store (symbol x) = nominal store builtins-SYMBOL
   -- A mutable instance (#740): its declaration's type, as an immutable one's.
-  typeof_v store (ref d c n) = nominal store d
-  typeof_v store (typ h n) = cond (eqb h builtins-ANYTYPE) (store, none) (egal_of store h)
-  typeof_v store (tuple xs) = elim (typeof_vs store xs []).1 [
-    | some hs ↦ tuple_of (typeof_vs store xs []).0 hs none
-    | none ↦ ((typeof_vs store xs []).0, none)
-  ]
+  typeof_in look store (ref d c n) = nominal store d
+  typeof_in look store (typ h n) = cond (eqb h builtins-ANYTYPE) (store, none) (cond look (egal_of store h) (kind_of store h))
+  typeof_in look store (tuple xs) = tuple_from (types_in false store xs [])
   -- The elements' types after `acc`, in order.
-  pub typeof_vs : List Node → Values → List ℕ → List Node × Option (List ℕ)
-  typeof_vs store vnil acc = (store, some acc)
-  typeof_vs store (vcons x xs) acc = elim (typeof_v store x).1 [
-    | some h ↦ cond (ltb h (2 ^ 32)) (typeof_vs (typeof_v store x).0 xs (acc ++ (h ∷ []))) ((typeof_v store x).0, none)
-    | none ↦ ((typeof_v store x).0, none)
+  pub types_in : Bool → List Node → Values → List ℕ → List Node × Option (List ℕ)
+  types_in look store vnil acc = (store, some acc)
+  types_in look store (vcons x xs) acc = elim (typeof_in look store x).1 [
+    | some h ↦ cond (ltb h (2 ^ 32)) (types_in look (typeof_in look store x).0 xs (acc ++ (h ∷ []))) ((typeof_in look store x).0, none)
+    | none ↦ ((typeof_in look store x).0, none)
   ]
+
+-- `typeof(v)`.
+abbrev pub typeof_v : List Node → Value → List Node × Option ℕ
+typeof_v = typeof_in false
+
+-- The type by which `isa`, `convert` and a call look `v` up.
+abbrev pub lookup_v : List Node → Value → List Node × Option ℕ
+lookup_v = typeof_in true
+
+-- A call's type: the tuple of the types by which its callee and arguments are looked up.
+abbrev pub lookup_tuple : List Node → Values → List Node × Option ℕ
+lookup_tuple store xs = tuple_from (types_in true store xs [])
 
 -- A function's declaration: `typeof(name)`, a singleton under `Function`, or under `Core.Builtin` for
 -- a builtin (`tuple`, `===`, …), as Julia declares them.
