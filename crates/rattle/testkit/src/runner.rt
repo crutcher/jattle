@@ -7,8 +7,8 @@
 //! - **The host** is `Log::finish`, the one function here that prints. It writes each failure to
 //!   standard error and gives the test's exit status.
 //!
-//! A body is total only if it says so (`total_if { ⊤ }` on the closure) or is a named function in a
-//! `#![total]` crate: a generic function's `#[total]` can't ask it of its closure (Rattle note #959).
+//! `check` asks every caller for a body that ends and never panics: a closure says `total_if { ⊤ }`, or
+//! the body is a named function in a `#![total]` crate (Rattle note #959 has the idiom).
 //!
 //! ```
 //! #[test]
@@ -133,6 +133,32 @@ impl Env {
         Env { seed: 1 }
     }
 
+    /// `check` for a body that never panics but may not be shown to end yet: a loop in test code (Rattle
+    /// can't take invariants for test-only functions), or a call to a helper not yet total. Each use is a
+    /// place for the tightening review to climb, to `check` (ADR 0004).
+    pub fn check_partial<F: FnOnce(&mut Log, &mut Rng) -> Result<(), Failure> + Unconditional + Drop>(self, body: F) -> Log
+        requires never_panics { (call : _) (it : _) (a : _) → F-FnOnce.call_once-allows call it a panic → ⊥ }
+        panics_only_if { ⊥ }
+    {
+        let mut log = Log::new();
+        let mut rng = Rng::new(self.seed);
+        match body(&mut log, &mut rng) {
+            Ok(()) => {}
+            Err(failure) => {
+                let Failure { text } = failure;
+                log.fail(&text);
+            }
+        }
+        log
+    }
+
+    /// Its seed, for a wrapper that runs a body itself (as `types_testing::check_types` does).
+    pub fn seed(&self) -> u64
+        ensures { result ≡ self.now.seed }
+    {
+        self.seed
+    }
+
     /// The same, with the random generator seeded with `seed`.
     pub fn with_seed(self, seed: u64) -> Env
         ensures { result.seed ≡ seed }
@@ -141,8 +167,15 @@ impl Env {
     }
 
     /// Runs `body` with a fresh log and a generator seeded from the environment, and gives the log.
-    /// If the body returns `Err`, its failure is the log's last. Total, never panics, does no I/O.
-    pub fn check<F: FnOnce(&mut Log, &mut Rng) -> Result<(), Failure> + Unconditional + Drop>(self, body: F) -> Log {
+    /// If the body returns `Err`, its failure is the log's last. Total, never panics, does no I/O, and
+    /// asks the same of `body`, of every caller (the `requires`, over the closure's `total_if` and
+    /// `allows`): a body says `total_if { ⊤ }`, or is a named function in a `#![total]` crate.
+    pub fn check<F: FnOnce(&mut Log, &mut Rng) -> Result<(), Failure> + Unconditional + Drop>(self, body: F) -> Log
+        requires ends { (call : _) (it : _) (a : _) → F-FnOnce.call_once-total_if call it a }
+        requires never_panics { (call : _) (it : _) (a : _) → F-FnOnce.call_once-allows call it a panic → ⊥ }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let mut log = Log::new();
         let mut rng = Rng::new(self.seed);
         match body(&mut log, &mut rng) {

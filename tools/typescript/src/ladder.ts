@@ -108,6 +108,8 @@ export const RUNGS: [string, RegExp][] = [
   ["_why", /(?<![\p{L}\p{N}_])verify_that_why!\(/gu],
   ["_pure", /(?<![\p{L}\p{N}_])(verify|expect)_(that|true|fails)_pure!\(/gu],
   ["prove_", /(?<![\p{L}\p{N}_])prove_(that|true|fails)!\(/gu],
+  ["body~", /(?<![\p{L}\p{N}_])(check_partial|check_types_partial)\(/gu],
+  ["body", /(?:\.check\(\||(?<![\p{L}\p{N}_])check_types\()/gu],
 ];
 
 export function countRungs(text: string): number[] {

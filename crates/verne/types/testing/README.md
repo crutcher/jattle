@@ -13,7 +13,7 @@ helpers in `types/src/testing.rt`.
 ## What it offers
 
 ```rust
-Env::new().check_types(|log, _rng, s, ds| -> Result<(), Failure> {
+check_types(Env::new(), |log, _rng, s, ds| -> Result<(), Failure> total_if { ⊤ } {
     let any = put(s, Node::Any)?;
     let u = union(s, ds, &[any, put(s, Node::Bottom)?])?;
     expect_that_pure!(log, u, eq(any));
@@ -26,7 +26,7 @@ Env::new().check_types(|log, _rng, s, ds| -> Result<(), Failure> {
 | `handle(h)`, `handle_of(o, what)` | A store's `usize` handle as a node's `u32`, or `Err(Failure)` if it doesn't fit or `o` is `None` |
 | `put(s, n)`, `tuple(s, xs)` | `n`, or the tuple of `xs`, interned as it is |
 | `tup(s, xs, va)`, `union(s, ds, xs)` | The normal tuple (`tuple_of`) or union (`union_of`) |
-| `TypesEnv::check_types(body)` | On `Env`: runs `body(log, rng, store, builtins)` as `Env::check` does |
+| `check_types(env, body)`, `check_types_partial(env, body)` | Runs `body(log, rng, store, builtins)` as `Env::check` and `Env::check_partial` do, asking the same of the body. Free functions: a trait's generic method can't ask that of its closure (Rattle note #959). |
 
 ## How it is checked
 
@@ -37,4 +37,4 @@ Env::new().check_types(|log, _rng, s, ds| -> Result<(), Failure> {
 ## Pitfalls
 
 - **`check_types` takes the body's four parameters typed**, as `|log: &mut Log, _rng: &mut Rng, s: &mut
-  Vec<Node>, ds: &[Decl]|`, and the trait in scope (`use types_testing::TypesEnv`).
+  Vec<Node>, ds: &[Decl]|`.
