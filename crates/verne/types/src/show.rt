@@ -1,6 +1,7 @@
 //! How Julia 1.14 prints a type (#561, `specs/Show.antt`): `show_type`, as `repr` writes it.
 
-use crate::{Decl, Node};
+use crate::builtins::{ALIAS_LENS, ALIAS_NAMES, ALIAS_POSITIONS, ALIAS_STARTS, ALIAS_VALUES, ALIAS_WRAPPERS};
+use crate::{typename_name, Decl, Node, Param};
 use base::print::push_decimal;
 
 ghost { use Rattle.types.specs.Show as ss };
@@ -163,6 +164,130 @@ pub fn show_type(store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ ss.show_type store.now ds.now h }
 {
     show(store.len(), store, ds, h, out);
+}
+
+// ---- An instance's name (#1225)
+
+/// A parameter as Julia prints it inside braces (`ss.param_shown`).
+fn param_shown(store: &[Node], ds: &[Decl], p: &Param, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.param_shown store.now ds.now p.now }
+{
+    match p {
+        Param::Declared(d) => decl_shown(ds, *d, out),
+        Param::Ty(h) => show_type(store, ds, *h, out),
+        Param::IntValue(v) => push_decimal(out, *v),
+        Param::BoolValue(b) => {
+            if *b {
+                out.extend_from_slice(b"true");
+            } else {
+                out.extend_from_slice(b"false");
+            }
+        }
+        Param::SymValue(x) => {
+            out.extend_from_slice(b":");
+            out.extend_from_slice(x);
+        }
+    }
+}
+
+/// The parameters but the one at index `skip`, each shown, with `, ` between (`ss.params_but … 0 0`).
+fn params_join(store: &[Node], ds: &[Decl], ps: &[Param], skip: usize, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.params_but store.now ds.now ps.now skip 0 0 }
+{
+    let mut j: usize = 0;
+    let mut c: usize = 0;
+    while j < ps.len() {
+        if j != skip {
+            if c > 0 {
+                out.extend_from_slice(b", ");
+            }
+            param_shown(store, ds, &ps[j], out);
+            c += 1;
+        }
+        j += 1;
+    }
+}
+
+/// The parameters but the one at `skip` in braces, nothing when none shows (`ss.braced`).
+fn braced(store: &[Node], ds: &[Decl], ps: &[Param], skip: usize, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.braced store.now ds.now ps.now skip }
+{
+    let shown = if skip < ps.len() { ps.len() - 1 } else { ps.len() };
+    if shown == 0 {
+        return;
+    }
+    out.extend_from_slice(b"{");
+    params_join(store, ds, ps, skip, out);
+    out.extend_from_slice(b"}");
+}
+
+/// Alias `a`'s name (`ss.alias_name`).
+fn alias_name(a: usize) -> Vec<u8>
+    ensures { result ≡ ss.alias_name a }
+{
+    let start = if a < ALIAS_STARTS.len() { ALIAS_STARTS[a] as usize } else { 0 };
+    let len = if a < ALIAS_LENS.len() { ALIAS_LENS[a] as usize } else { 0 };
+    let mut name: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    // At most `len` bytes, and none past the table's end, as `take` of `drop` gives them.
+    while (k < len) & (start + k < ALIAS_NAMES.len()) {
+        name.push((ALIAS_NAMES[start + k] % 256) as u8);
+        k += 1;
+    }
+    name
+}
+
+/// Whether parameter `pos` is the `Int` `v` (`ss.fixed_at`).
+fn fixed_at(ps: &[Param], pos: usize, v: u32) -> bool
+    ensures { result ≡ ss.fixed_at ps.now pos v }
+{
+    if pos < ps.len() {
+        match &ps[pos] {
+            Param::IntValue(u) => *u == v as u64,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// The first alias of type name `w` that fixes one of `ps` as it is (`ss.alias_of`).
+fn alias_of(w: u32, ps: &[Param]) -> Option<usize>
+    ensures { result ≡ ss.alias_of w ps.now }
+{
+    let mut i: usize = 0;
+    while i < ALIAS_WRAPPERS.len() {
+        if ALIAS_WRAPPERS[i] == w {
+            let pos = if i < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[i] } else { 0 };
+            let v = if i < ALIAS_VALUES.len() { ALIAS_VALUES[i] } else { 0 };
+            if fixed_at(ps, pos as usize, v) {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The name of type name `w`'s instance with parameters `ps`, as Julia prints it (`ss.instance_name`,
+/// #1225): by an alias that fixes one of them, the others in braces, or by the type name with all of
+/// them. An instance keeps it as its declaration's name.
+pub fn instance_name(store: &[Node], ds: &[Decl], w: u32, ps: &[Param]) -> Vec<u8>
+    ensures { result ≡ ss.instance_name store.now ds.now w ps.now }
+{
+    match alias_of(w, ps) {
+        Some(a) => {
+            let mut out = alias_name(a);
+            let pos = if a < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[a] as usize } else { 0 };
+            braced(store, ds, ps, pos, &mut out);
+            out
+        }
+        None => {
+            let mut out = typename_name(w as usize);
+            braced(store, ds, ps, ps.len(), &mut out);
+            out
+        }
+    }
 }
 
 #[cfg(test)]

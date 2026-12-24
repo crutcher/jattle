@@ -4,13 +4,16 @@
 -- `Tuple{Vararg{Any}}` is `Tuple`. A declaration not visible from Main prints with `Core.` (flag 16).
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌/◌, ◌%◌
 from native.Bool use eqb, ltb
-from native.List use length, get_elem?, get_or, take
+from native.List use length, get_elem?, get_or, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.base.specs.Print use decimal
-from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue,
+    builtins-ALIAS_NAMES, builtins-ALIAS_STARTS, builtins-ALIAS_LENS, builtins-ALIAS_WRAPPERS, builtins-ALIAS_POSITIONS, builtins-ALIAS_VALUES
+from Rattle.types.specs use typename_name
+from std.List use map
 
 -- A declaration's name as Julia prints it.
 abbrev pub decl_shown : List Decl → ℕ → List ℕ
@@ -73,3 +76,66 @@ show (suc f) store ds h = elim (get_elem? store h) [ | some n ↦ show_node (λ 
 
 abbrev pub show_type : List Node → List Decl → ℕ → List ℕ
 show_type store ds h = show (length store) store ds h
+
+-- ---- An instance's name (#1225, RFC 05 proposal 13): its type name and its parameters, or an alias of
+-- Julia's (`AbstractVector{Int64}` for `AbstractArray{Int64, 1}`). An instance keeps this as its
+-- declaration's name, made once with the instance, so `decl_shown` prints it like any other name; a
+-- parameter that is an instance prints by its own stored name.
+
+-- A parameter as Julia prints it inside braces: a type by its name, an `Int` in decimal, a `Bool`, and a
+-- symbol after `:` (a symbol that isn't an identifier, which Julia prints `Symbol("…")`, isn't
+-- distinguished yet).
+abbrev pub param_shown : List Node → List Decl → Param → List ℕ
+param_shown st ds (Declared d) = decl_shown ds d
+param_shown st ds (Ty h) = show_type st ds h
+param_shown st ds (IntValue v) = decimal v
+param_shown st ds (BoolValue b) = cond b (bytes "true") (bytes "false")
+param_shown st ds (SymValue x) = bytes ":" ++ x
+
+-- The parameters from index `j` on, but the one at index `skip`, each shown, with `, ` before each after
+-- the first shown (`c` of them shown so far).
+abbrev pub params_but : List Node → List Decl → List Param → ℕ → ℕ → ℕ → List ℕ
+params_but st ds [] skip j c = []
+params_but st ds (p ∷ ps) skip j c =
+  cond (eqb j skip) (params_but st ds ps skip (suc j) c)
+    (cond (eqb c 0) [] (bytes ", ") ++ (param_shown st ds p ++ params_but st ds ps skip (suc j) (suc c)))
+
+-- How many parameters show when the one at `skip` doesn't.
+abbrev pub shown_but : List Param → ℕ → ℕ
+shown_but ps skip = length ps - cond (ltb skip (length ps)) 1 0
+
+-- The parameters but the one at `skip` in braces; nothing when none shows. With `skip` past the end, all
+-- of them.
+abbrev pub braced : List Node → List Decl → List Param → ℕ → List ℕ
+braced st ds ps skip = cond (eqb (shown_but ps skip) 0) [] (bytes "{" ++ (params_but st ds ps skip 0 0 ++ bytes "}"))
+
+-- Alias `a`'s name.
+abbrev pub alias_name : ℕ → List ℕ
+alias_name a = map (λ b. b % 256) (take (get_or builtins-ALIAS_LENS a 0) (drop (get_or builtins-ALIAS_STARTS a 0) builtins-ALIAS_NAMES))
+
+-- Whether a parameter is the `Int` `v`.
+abbrev pub is_int : ℕ → Param → Bool
+is_int v (IntValue u) = eqb u v
+is_int v p = false
+
+-- Whether parameter `pos` is the `Int` `v`.
+abbrev pub fixed_at : List Param → ℕ → ℕ → Bool
+fixed_at ps pos v = elim (get_elem? ps pos) [ | some p ↦ is_int v p | none ↦ false ]
+
+-- The first alias, from index `i` (`xs` the alias wrappers from there), of type name `w` that fixes one
+-- of `ps` as it is.
+abbrev pub alias_from : List ℕ → ℕ → ℕ → List Param → Option ℕ
+alias_from [] i w ps = none
+alias_from (x ∷ xs) i w ps =
+  cond (eqb x w && fixed_at ps (get_or builtins-ALIAS_POSITIONS i 0) (get_or builtins-ALIAS_VALUES i 0)) (some i) (alias_from xs (suc i) w ps)
+
+abbrev pub alias_of : ℕ → List Param → Option ℕ
+alias_of w ps = alias_from builtins-ALIAS_WRAPPERS 0 w ps
+
+-- The name of type name `w`'s instance with parameters `ps`, as Julia prints it: by an alias that fixes
+-- one of them (the others in braces), or by the type name with all of them.
+abbrev pub instance_name : List Node → List Decl → ℕ → List Param → List ℕ
+instance_name st ds w ps = elim (alias_of w ps) [
+  | some a ↦ alias_name a ++ braced st ds ps (get_or builtins-ALIAS_POSITIONS a 0)
+  | none ↦ typename_name w ++ braced st ds ps (length ps)
+]
