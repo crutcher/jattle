@@ -1,0 +1,827 @@
+-- The guess's match agrees with every witness, on the flat fragment (#1230 layer 4c-iii).
+--
+-- The match walks a concrete left side against the body and records, per binder, a pin (the parameter
+-- it meets in a type name's parameters) and its covariant parts. Here:
+-- - `Grows`: what every step keeps. A pin once set stays, the lists keep their lengths, and a binder's
+--   covariant parts only grow (`keeps-match_at`).
+-- - `match-agrees`: from a state whose pins agree with a witness `σ` (`Agrees`), given one value of the
+--   left side that the body has under `σ`, the match never stops, and its end state agrees with `σ` too.
+--   Each binder that is a type name's parameter is pinned there (`PinsFor`), and each part of any value
+--   of the left side at a binder's covariant occurrence is a value of one of its parts (`CovsFor`).
+--   Taking each value's own witness, the one end state's pins agree with all of them.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌-◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr, ◌&&◌, ◌||◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set, length-set
+from std.Bool use Bool, true, false, not, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same, at_set_other
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, Keeps, keeps-ret, keeps-bind
+from Rattle.types.types use Node, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
+    Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, Nominal, Tuple
+from Rattle.types.specs.Sets use has
+from Rattle.types.specs.Instances use same_param
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, inst, tuple, foreign, tval, vbot, valid, member, member_node, each, mem,
+    WellFormed, all_below
+from Rattle.types.specs.Atoms use teq
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.GSets use memA, in_decl, memG, memG_node, eachG, each_thenG, allG, sameG, param_eqG, params_eqG, is_type_param
+from Rattle.types.specs.Lemmas.GSets use Iff
+from Rattle.types.specs.Lemmas.Sets use mem-at, reaches-at, DeclsOk
+from Rattle.types.specs.Lemmas.GMatch use ancestor_of-nominal
+from Rattle.types.specs use reaches
+from Rattle.types.types use NO_WRAPPER
+from Rattle.types.specs.Lemmas.Stable use member-ext, prefix-refl
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.Flags use tuple-values, sametag, nominal-tag, decl-lt, SupAbstract
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Flags use concrete, concrete_node, decl_abstract
+from Rattle.types.specs.GMatch use in_bv, inv_at, inv_node, inv_args, cov_at, cov_node, cov_list, cov_then, frag, frag_node,
+    flat_arg, flat_args, flat_node
+from Rattle.facts.specs.Lemmas.Triple use Triple, triple-ret, triple-bind, triple-conseq, triple-carry
+use Rattle.types.specs.GMatch as sm
+
+-- ---- What every step keeps
+
+-- `c` is one of binder `k`'s covariant parts.
+abbrev pub HasCov : sm.Cons → ℕ → ℕ → Type 0
+HasCov s k c = (l : List ℕ) × (get_elem? s.1 k ≡ some l) × (has c l ≡ true)
+
+-- Pins once set stay, the lists keep their lengths, and covariant parts are only added.
+abbrev pub Grows : sm.Cons → sm.Cons → Type 0
+Grows s t = ((k : ℕ) (q : Param) → get_elem? s.0 k ≡ some (some q) → get_elem? t.0 k ≡ some (some q))
+  × (length t.0 ≡ length s.0) × (length t.1 ≡ length s.1) × ((k c : ℕ) → HasCov s k c → HasCov t k c)
+
+pub grows-refl : (s : sm.Cons) → Grows s s
+grows-refl s = (λ k q h. h, refl, refl, λ k c h. h)
+
+pub grows-trans : (a b c : sm.Cons) → Grows a b → Grows b c → Grows a c
+grows-trans a b c ab bc = (λ k q h. bc.0 k q (ab.0 k q h), bc.1 ∙ ab.1, bc.2 ∙ ab.2, λ k x h. bc.3 k x (ab.3 k x h))
+
+pub has-append : (c : ℕ) (l : List ℕ) (x : ℕ) → has c l ≡ true → has c (l ++ (x ∷ [])) ≡ true
+has-append c [] x h = absurd (grind (h))
+has-append c (y ∷ ys) x h = elim (dec (eqb c y)) [
+  | inl e ↦ grind (e)
+  | inr ne ↦ grind (ne, h, has-append c ys x (grind (ne, h)))
+]
+
+pub has-last : (c : ℕ) (l : List ℕ) → has c (l ++ (c ∷ [])) ≡ true
+has-last c [] = grind (refl)
+has-last c (y ∷ ys) = grind (has-last c ys)
+
+-- An `elim` on an option keeps what both of its arms keep.
+pub keeps-opt : {X : Type 0} (o : Option X) (f : X → St sm.Cons ⊤ ⊤) (z : St sm.Cons ⊤ ⊤)
+    → ((x : X) → Keeps Grows (f x)) → Keeps Grows z → Keeps Grows (elim o [ | some x ↦ f x | none ↦ z ])
+keeps-opt (some x) f z hf hz = hf x
+keeps-opt none f z hf hz = hz
+
+pub keeps-fail : Keeps Grows sm.fail_m
+keeps-fail s = grows-refl s
+
+pub keeps-ret-tt : Keeps Grows (ret {S = sm.Cons} {E = ⊤} tt)
+keeps-ret-tt s = grows-refl s
+
+pub keeps-bind-g : (m : St sm.Cons ⊤ ⊤) (k : ⊤ → St sm.Cons ⊤ ⊤) → Keeps Grows m → ((u : ⊤) → Keeps Grows (k u))
+    → Keeps Grows (bind m k)
+keeps-bind-g m k hm hk = keeps-bind Grows grows-refl grows-trans m k hm hk
+
+-- Adding a covariant part keeps the others.
+pub keeps-add_cov : (k c : ℕ) → Keeps Grows (sm.add_cov k c)
+keeps-add_cov k c s = elim (dec_opt (get_elem? s.1 k)) [
+  | inl y ↦
+    let e : sm.add_cov k c s ≡ (done tt, (s.0, set s.1 k (y.0 ++ (c ∷ [])))) =
+      ap (λ o. elim o [ | some l ↦ (done tt, (s.0, set s.1 k (l ++ (c ∷ [])))) | none ↦ (stop tt, s) ]) y.1 in
+    let kl : k < length s.1 = at_bound s.1 k y.1 in
+    let g : Grows s (s.0, set s.1 k (y.0 ++ (c ∷ []))) =
+      ( λ j q h. h, refl, length-set s.1 k (y.0 ++ (c ∷ []))
+      , λ j x h. elim (dec (eqb j k)) [
+          | inl jk ↦
+            let jk2 : j ≡ k = grind (jk) in
+            let ly : h.0 ≡ y.0 = grind (h.1, y.1, jk2) in
+            ( y.0 ++ (c ∷ [])
+            , subst (λ i. get_elem? (set s.1 k (y.0 ++ (c ∷ []))) i ≡ some (y.0 ++ (c ∷ []))) (sym jk2) (at_set_same s.1 k (y.0 ++ (c ∷ [])) kl)
+            , has-append x y.0 c (subst (λ l. has x l ≡ true) ly h.2) )
+          | inr nk ↦ (h.0, at_set_other s.1 k j (y.0 ++ (c ∷ [])) (λ q. grind (nk, q)) ∙ h.1, h.2)
+        ] ) in
+    subst (λ r. Grows s r.1) (sym e) g
+  | inr n0 ↦
+    let e : sm.add_cov k c s ≡ (stop tt, s) =
+      ap (λ o. elim o [ | some l ↦ (done tt, (s.0, set s.1 k (l ++ (c ∷ [])))) | none ↦ (stop tt, s) ]) n0 in
+    subst (λ r. Grows s r.1) (sym e) (grows-refl s)
+]
+
+-- Setting a pin where there was none keeps the others.
+pub keeps-add_pin : (st : List Node) (ds : List Decl) (k : ℕ) (p : Param) → Keeps Grows (sm.add_pin st ds k p)
+keeps-add_pin st ds k p s = elim (dec_opt (get_elem? s.0 k)) [
+  | inl y ↦ elim (dec_opt y.0) [
+    | inl yq ↦
+      let at : get_elem? s.0 k ≡ some (some yq.0) = y.1 ∙ ap some yq.1 in
+      elim (dec (same_param st ds yq.0 p)) [
+        | inl sm1 ↦ grind (at, sm1, grows-refl s)
+        | inr sm0 ↦ grind (at, sm0, grows-refl s)
+      ]
+    | inr yn ↦
+      let at : get_elem? s.0 k ≡ some none = y.1 ∙ ap some yn in
+      let kl : k < length s.0 = at_bound s.0 k at in
+      let g : Grows s (set s.0 k (some p), s.1) =
+        ( λ j q h. elim (dec (eqb j k)) [
+            | inl jk ↦ absurd (grind (jk, h, at))
+            | inr nk ↦ at_set_other s.0 k j (some p) (λ e. grind (nk, e)) ∙ h
+          ]
+        , length-set s.0 k (some p), refl, λ j x h. h ) in
+      grind (at, g)
+  ]
+  | inr n0 ↦ grind (n0, grows-refl s)
+]
+
+-- The steps of a match, given that its recursive calls keep `Grows`.
+abbrev pub KeepsR : (Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → Type 0
+KeepsR R = (inv : Bool) (p : Param) (h : ℕ) → Keeps Grows (R inv p h)
+
+pub keeps-cov_of : (k : ℕ) (p : Param) → Keeps Grows (sm.cov_of k p)
+keeps-cov_of k (Ty c) = keeps-add_cov k c
+keeps-cov_of k (Declared d) = keeps-fail
+keeps-cov_of k (IntValue a) = keeps-fail
+keeps-cov_of k (BoolValue a) = keeps-fail
+keeps-cov_of k (SymValue a) = keeps-fail
+
+pub keeps-match_list : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (ys xs : List ℕ)
+    → Keeps Grows (sm.match_list R inv ys xs)
+keeps-match_list R kr inv [] [] = keeps-ret-tt
+keeps-match_list R kr inv [] (x ∷ xs) = keeps-fail
+keeps-match_list R kr inv (a ∷ ys) [] = keeps-fail
+keeps-match_list R kr inv (a ∷ ys) (x ∷ xs) =
+  keeps-bind-g (R inv (Ty a) x) (λ u. sm.match_list R inv ys xs) (kr inv (Ty a) x) (λ u. keeps-match_list R kr inv ys xs)
+
+pub keeps-match_front : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (ys xs : List ℕ) (t : ℕ)
+    → Keeps Grows (sm.match_front R inv ys xs t)
+keeps-match_front R kr inv [] [] t = keeps-ret-tt
+keeps-match_front R kr inv (a ∷ ys) [] t =
+  keeps-bind-g (R inv (Ty a) t) (λ u. sm.match_front R inv ys [] t) (kr inv (Ty a) t) (λ u. keeps-match_front R kr inv ys [] t)
+keeps-match_front R kr inv [] (x ∷ xs) t = keeps-fail
+keeps-match_front R kr inv (a ∷ ys) (x ∷ xs) t =
+  keeps-bind-g (R inv (Ty a) x) (λ u. sm.match_front R inv ys xs t) (kr inv (Ty a) x) (λ u. keeps-match_front R kr inv ys xs t)
+
+pub keeps-match_params : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (qs : List Param) (xs : List gstore-GArg)
+    → Keeps Grows (sm.match_params R qs xs)
+keeps-match_params R kr [] [] = keeps-ret-tt
+keeps-match_params R kr [] (x ∷ xs) = keeps-fail
+keeps-match_params R kr (q ∷ qs) [] = keeps-fail
+keeps-match_params R kr (q ∷ qs) (GTy k ∷ xs) =
+  keeps-bind-g (R true q k) (λ u. sm.match_params R qs xs) (kr true q k) (λ u. keeps-match_params R kr qs xs)
+keeps-match_params R kr (q ∷ qs) (GInt b ∷ xs) = keeps-match_params R kr qs xs
+keeps-match_params R kr (q ∷ qs) (GBool b ∷ xs) = keeps-match_params R kr qs xs
+keeps-match_params R kr (q ∷ qs) (GSym b ∷ xs) = keeps-match_params R kr qs xs
+
+pub keeps-match_tuple : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (n : Node) (xs : List ℕ)
+    → Keeps Grows (sm.match_tuple R inv n xs)
+keeps-match_tuple R kr inv (Tuple ys) xs = keeps-match_list R kr inv ys xs
+keeps-match_tuple R kr inv n xs = keeps-fail
+
+pub keeps-match_vararg : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (n : Node) (xs : List ℕ) (t : ℕ)
+    → Keeps Grows (sm.match_vararg R inv n xs t)
+keeps-match_vararg R kr inv (Tuple ys) xs t = keeps-match_front R kr inv ys xs t
+keeps-match_vararg R kr inv n xs t = keeps-fail
+
+pub keeps-match_decl : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (o : Option Decl) (xs : List gstore-GArg)
+    → Keeps Grows (sm.match_decl R o xs)
+keeps-match_decl R kr (some dd) xs = keeps-match_params R kr (Decl.params dd) xs
+keeps-match_decl R kr none xs = keeps-fail
+
+pub keeps-match_app : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (ds : List Decl) (w : ℕ) (n : Node) (xs : List gstore-GArg)
+    → Keeps Grows (sm.match_app R ds w n xs)
+keeps-match_app R kr ds w (Nominal d) xs =
+  keeps-opt (sm.ancestor_of (length ds) ds w d) (λ e. sm.match_decl R (get_elem? ds e) xs) sm.fail_m
+    (λ e. keeps-match_decl R kr (get_elem? ds e) xs) keeps-fail
+keeps-match_app R kr ds w n xs = keeps-fail
+
+pub keeps-on_subject : (st : List Node) (p : Param) (k : Node → St sm.Cons ⊤ ⊤) → ((n : Node) → Keeps Grows (k n))
+    → Keeps Grows (sm.on_subject st p k)
+keeps-on_subject st p k hk = keeps-opt (sm.subject_node st p) k sm.fail_m hk keeps-fail
+
+pub keeps-match_node : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (st : List Node) (ds : List Decl) (inv : Bool) (p : Param)
+    (n : gstore-GNode) → Keeps Grows (sm.match_node R st ds inv p n)
+keeps-match_node R kr st ds inv p (Closed c) = keeps-ret-tt
+keeps-match_node R kr st ds true p (BVar k) = keeps-add_pin st ds k p
+keeps-match_node R kr st ds false p (BVar k) = keeps-cov_of k p
+keeps-match_node R kr st ds inv p (GTuple xs) = keeps-on_subject st p (λ n. sm.match_tuple R inv n xs) (λ n. keeps-match_tuple R kr inv n xs)
+keeps-match_node R kr st ds inv p (GVararg xs t) =
+  keeps-on_subject st p (λ n. sm.match_vararg R inv n xs t) (λ n. keeps-match_vararg R kr inv n xs t)
+keeps-match_node R kr st ds inv p (App w xs) = keeps-on_subject st p (λ n. sm.match_app R ds w n xs) (λ n. keeps-match_app R kr ds w n xs)
+keeps-match_node R kr st ds inv p n = keeps-fail
+
+-- Every match keeps `Grows`.
+pub keeps-match_at : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → KeepsR (sm.match_at f st ds g)
+keeps-match_at zero st ds g inv p h = keeps-fail
+keeps-match_at (suc f) st ds g inv p h =
+  keeps-opt (get_elem? g h) (λ n. sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds inv p n) sm.fail_m
+    (λ n. keeps-match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) (keeps-match_at f st ds g) st ds inv p n) keeps-fail
+
+-- ---- Agreeing with a witness
+
+-- A parameter's values as a type; none for a value parameter.
+abbrev pub pin_vals : List Node → List Decl → Param → Value → Type 0
+pin_vals st ds (Ty c) w = memA st ds w c ≡ true
+pin_vals st ds (Declared d) w = in_decl st ds w d ≡ true
+pin_vals st ds p w = ⊥
+
+-- Pin `q` of binder `k` agrees with `σ`: a type parameter with the values `σ` gives `k`.
+abbrev pub PinOk : List Node → List Decl → List ℕ → ℕ → Param → Type 0
+PinOk st ds σ k q = (is_type_param q ≡ true) × ((w : Value) → valid ds w ≡ true → Iff (pin_vals st ds q w) (in_bv st ds σ k w))
+
+-- A state agrees with `σ`: an entry per binder, and every pin agrees.
+abbrev pub Agrees : List Node → List Decl → List ℕ → sm.Cons → Type 0
+Agrees st ds σ s = (length s.0 ≡ length σ) × (length s.1 ≡ length σ)
+  × ((k : ℕ) (q : Param) → get_elem? s.0 k ≡ some (some q) → PinOk st ds σ k q)
+
+-- A store premise of completeness: type parameters with the same values are the same parameter.
+abbrev pub PinsDecide : List Node → List Decl → Type 0
+PinsDecide st ds = (p q : Param) → is_type_param p ≡ true → is_type_param q ≡ true
+  → ((w : Value) → valid ds w ≡ true → Iff (pin_vals st ds p w) (pin_vals st ds q w)) → same_param st ds p q ≡ true
+
+-- Binder `k` is pinned.
+abbrev pub Pinned : sm.Cons → ℕ → Type 0
+Pinned s k = (q : Param) × (get_elem? s.0 k ≡ some (some q))
+
+pub pinned-up : (k : ℕ) (s t : sm.Cons) → Pinned s k → Grows s t → Pinned t k
+pinned-up k s t p gr = (p.0, gr.0 k p.0 p.1)
+
+-- The covariant parts cover `w`: one of binder `k`'s parts has it.
+abbrev pub Covered : List Node → List Decl → sm.Cons → ℕ → Value → Type 0
+Covered st ds t k w = (c : ℕ) × HasCov t k c × (memA st ds w c ≡ true)
+
+pub covered-up : (st : List Node) (ds : List Decl) (k : ℕ) (w : Value) (s t : sm.Cons) → Covered st ds s k w → Grows s t
+    → Covered st ds t k w
+covered-up st ds k w s t c gr = (c.0, gr.3 k c.0 c.1, c.2)
+
+-- ---- The two steps that change the state
+
+-- Pinning binder `k` to `p`, which agrees with `σ`, keeps the agreement and leaves `k` pinned.
+pub add_pin-agrees : (st : List Node) (ds : List Decl) → PinsDecide st ds → (σ : List ℕ) (k : ℕ) (p : Param)
+    → k < length σ → PinOk st ds σ k p
+    → Triple (Agrees st ds σ) (sm.add_pin st ds k p) (λ u t. Agrees st ds σ t × Pinned t k)
+add_pin-agrees st ds dec0 σ k p kl ok s ag =
+  let hs = has_some s.0 k (subst (λ x. k < x) (sym ag.0) kl) in
+  elim (dec_opt hs.0) [
+    | inl yq ↦
+      let at : get_elem? s.0 k ≡ some (some yq.0) = hs.1 ∙ ap some yq.1 in
+      let oq = ag.2 k yq.0 at in
+      let same : same_param st ds yq.0 p ≡ true =
+        dec0 yq.0 p oq.0 ok.0 (λ w vw. (λ a. (ok.1 w vw).1 ((oq.1 w vw).0 a), λ b. (oq.1 w vw).1 ((ok.1 w vw).0 b))) in
+      let e : sm.add_pin st ds k p s ≡ (done tt, s) = grind (at, same) in
+      (tt, ap (λ r. r.0) e, subst (λ r. Agrees st ds σ r.1 × Pinned r.1 k) (sym e) (ag, (yq.0, at)))
+    | inr yn ↦
+      let at : get_elem? s.0 k ≡ some none = hs.1 ∙ ap some yn in
+      let kl0 : k < length s.0 = at_bound s.0 k at in
+      let t : sm.Cons = (set s.0 k (some p), s.1) in
+      let e : sm.add_pin st ds k p s ≡ (done tt, t) = grind (at) in
+      let ag2 : Agrees st ds σ t =
+        ( length-set s.0 k (some p) ∙ ag.0, ag.1
+        , λ j q h. elim (dec (eqb j k)) [
+            | inl jk ↦
+              let jk2 : j ≡ k = grind (jk) in
+              let h2 : get_elem? (set s.0 k (some p)) k ≡ some (some q) = subst (λ i. get_elem? (set s.0 k (some p)) i ≡ some (some q)) jk2 h in
+              let qp : q ≡ p = grind (h2, at_set_same s.0 k (some p) kl0) in
+              subst (λ x. PinOk st ds σ j x) (sym qp) (subst (λ i. PinOk st ds σ i p) (sym jk2) ok)
+            | inr nk ↦ ag.2 j q (sym (at_set_other s.0 k j (some p) (λ q2. grind (nk, q2))) ∙ h)
+          ] ) in
+      (tt, ap (λ r. r.0) e, subst (λ r. Agrees st ds σ r.1 × Pinned r.1 k) (sym e) (ag2, (p, at_set_same s.0 k (some p) kl0)))
+  ]
+
+-- A covariant part for binder `k` keeps the agreement, and is then among `k`'s parts.
+pub add_cov-agrees : (st : List Node) (ds : List Decl) (σ : List ℕ) (k c : ℕ) → k < length σ
+    → Triple (Agrees st ds σ) (sm.add_cov k c) (λ u t. Agrees st ds σ t × HasCov t k c)
+add_cov-agrees st ds σ k c kl s ag =
+  let hs = has_some s.1 k (subst (λ x. k < x) (sym ag.1) kl) in
+  let kl0 : k < length s.1 = at_bound s.1 k hs.1 in
+  let t : sm.Cons = (s.0, set s.1 k (hs.0 ++ (c ∷ []))) in
+  let e : sm.add_cov k c s ≡ (done tt, t) =
+    ap (λ o. elim o [ | some l ↦ (done tt, (s.0, set s.1 k (l ++ (c ∷ [])))) | none ↦ (stop tt, s) ]) hs.1 in
+  let ag2 : Agrees st ds σ t = (ag.0, length-set s.1 k (hs.0 ++ (c ∷ [])) ∙ ag.1, ag.2) in
+  (tt, ap (λ r. r.0) e,
+    subst (λ r. Agrees st ds σ r.1 × HasCov r.1 k c) (sym e) (ag2, (hs.0 ++ (c ∷ []), at_set_same s.1 k (hs.0 ++ (c ∷ [])) kl0, has-last c hs.0)))
+
+-- ---- Values of a concrete left side
+
+pub each-ext : (m1 m2 : Value → ℕ → Bool) (c : ℕ) (us : Values) (ys : List ℕ) → all_below ys c ≡ true
+    → ((w : Value) (y : ℕ) → y < c → m1 w y ≡ m2 w y) → each m1 us ys ≡ each m2 us ys
+each-ext m1 m2 c vnil [] b e = refl
+each-ext m1 m2 c vnil (y ∷ ys) b e = refl
+each-ext m1 m2 c (vcons u us) [] b e = refl
+each-ext m1 m2 c (vcons u us) (y ∷ ys) b e =
+  let yl : y < c = grind (and-l (ltb y c) (all_below ys c) b) in
+  grind (e u y yl, each-ext m1 m2 c us ys (and-r (ltb y c) (all_below ys c) b) e)
+
+-- A tuple type's values: tuples of its elements' values.
+pub tuple-mem : (st : List Node) (ds : List Decl) → WellFormed st → (c : ℕ) (ys : List ℕ) → get_elem? st c ≡ some (Tuple ys)
+    → (v : Value) → memA st ds v c ≡ true → (us : Values) × (v ≡ tuple us) × (each (λ w k. memA st ds w k) us ys ≡ true)
+tuple-mem st ds wf c ys at v m =
+  let M1 : Value → ℕ → Bool = λ w k. member (teq st ds) (length st - 1) st ds w k in
+  let mc = mem-at (teq st ds) st ds v c (Tuple ys) at in
+  let tv = tuple-values (teq st ds) (λ u. member_kinds st u) M1 ds ys v (sym mc ∙ m) in
+  let cl : c < length st = at_bound st c at in
+  let below : all_below ys c ≡ true = wf c (Tuple ys) at in
+  let ext : each M1 tv.0 ys ≡ each (λ w k. memA st ds w k) tv.0 ys =
+    each-ext M1 (λ w k. memA st ds w k) c tv.0 ys below
+      (λ w y yl. member-ext (teq st ds) (length st - 1) (length st) st st ds wf (prefix-refl st) y (omega (yl, cl)) (omega (yl, cl)) (omega (yl, cl)) w) in
+  (tv.0, tv.1, sym ext ∙ tv.2)
+
+-- A value with declaration `d`'s tag is in `Nominal e` exactly when `d` reaches `e`.
+pub tag-nominal : (M : Value → ℕ → Bool) (eqt : ℕ → ℕ → Bool) (ks : ℕ → List ℕ) (ds : List Decl) (v : Value) (d e : ℕ)
+    → sametag v (inst d) ≡ true → member_node M eqt ks ds v (Nominal e) ≡ nominal_le ds d e
+tag-nominal M eqt ks ds (inst a) d e t = grind (t)
+tag-nominal M eqt ks ds (tval k x) d e t = grind (t)
+tag-nominal M eqt ks ds vbot d e t = grind (t)
+tag-nominal M eqt ks ds (tuple us) d e t = absurd (grind (t))
+tag-nominal M eqt ks ds foreign d e t = absurd (grind (t))
+
+-- ---- A type name's parameters
+
+-- Binder `k` is pinned wherever handle `y` is `BVar k`.
+abbrev pub PinnedAt : List gstore-GNode → ℕ → sm.Cons → Type 0
+PinnedAt g y t = (k : ℕ) → get_elem? g y ≡ some (BVar k) → Pinned t k
+
+pub pinned_at-up : (g : List gstore-GNode) (y : ℕ) (s t : sm.Cons) → PinnedAt g y s → Grows s t → PinnedAt g y t
+pinned_at-up g y s t p gr k e = pinned-up k s t (p k e) gr
+
+-- One flat parameter's node.
+pub param-node-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → PinsDecide st ds
+    → (σ : List ℕ) (q : Param) (y : ℕ) (nd : gstore-GNode) → get_elem? g y ≡ some nd → flat_node (length σ) nd ≡ true
+    → is_type_param q ≡ true
+    → ((w : Value) → valid ds w ≡ true → Iff (pin_vals st ds q w) (memG_node (λ s u j. memG f st ds g ρ s u j) st ds g ρ σ w nd))
+    → Triple (Agrees st ds σ) (sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds true q nd) (λ u t. Agrees st ds σ t × PinnedAt g y t)
+param-node-agrees f st ds g ρ dec0 σ q y (Closed c) at fl tq H =
+  triple-ret (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinnedAt g y t) tt (λ s a. (a, λ k e. absurd (grind (at, e))))
+param-node-agrees f st ds g ρ dec0 σ q y (BVar k) at fl tq H =
+  triple-conseq (Agrees st ds σ) (Agrees st ds σ) (λ u t. Agrees st ds σ t × Pinned t k) (λ u t. Agrees st ds σ t × PinnedAt g y t)
+    (sm.add_pin st ds k q) (λ s a. a)
+    (λ u t r. (r.0, λ k2 e. let kk : k2 ≡ k = grind (at, e) in subst (λ i. Pinned t i) (sym kk) r.1))
+    (add_pin-agrees st ds dec0 σ k q (grind (fl)) (tq, H))
+param-node-agrees f st ds g ρ dec0 σ q y nd at fl tq H = λ s a. absurd (grind (fl))
+
+-- What `param_eqG` says of a parameter against an open type: a type parameter, with its values.
+pub param-type : (st : List Node) (ds : List Decl) (σ : List ℕ) (f : ℕ) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (q : Param) (y : ℕ)
+    → param_eqG (λ s u j. memG f st ds g ρ s u j) st ds σ q (GTy y) → is_type_param q ≡ true
+param-type st ds σ f g ρ (Ty a) y pe = refl
+param-type st ds σ f g ρ (Declared d) y pe = refl
+param-type st ds σ f g ρ (IntValue a) y pe = absurd pe
+param-type st ds σ f g ρ (BoolValue a) y pe = absurd pe
+param-type st ds σ f g ρ (SymValue a) y pe = absurd pe
+
+pub param-iff : (st : List Node) (ds : List Decl) (σ : List ℕ) (f : ℕ) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (q : Param) (y : ℕ)
+    → param_eqG (λ s u j. memG f st ds g ρ s u j) st ds σ q (GTy y)
+    → (w : Value) → valid ds w ≡ true → Iff (pin_vals st ds q w) (memG f st ds g ρ σ w y)
+param-iff st ds σ f g ρ (Ty a) y pe w vw = pe w vw
+param-iff st ds σ f g ρ (Declared d) y pe w vw = pe w vw
+param-iff st ds σ f g ρ (IntValue a) y pe w vw = absurd pe
+param-iff st ds σ f g ρ (BoolValue a) y pe w vw = absurd pe
+param-iff st ds σ f g ρ (SymValue a) y pe w vw = absurd pe
+
+-- One flat parameter, matched invariantly: a closed type binds nothing, a binder is pinned to it.
+pub param-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → PinsDecide st ds
+    → (σ : List ℕ) (q : Param) (y : ℕ) → ltb 0 f ≡ true → flat_arg (length σ) g (GTy y) ≡ true
+    → param_eqG (λ s u j. memG f st ds g ρ s u j) st ds σ q (GTy y)
+    → Triple (Agrees st ds σ) (sm.match_at f st ds g true q y) (λ u t. Agrees st ds σ t × PinnedAt g y t)
+param-agrees zero st ds g ρ dec0 σ q y pos fl pe = λ s a. absurd (grind (pos))
+param-agrees (suc f) st ds g ρ dec0 σ q y pos fl pe = elim (dec_opt (get_elem? g y)) [
+  | inl yy ↦
+    let M : List ℕ → Value → ℕ → Type 0 = λ s u j. memG f st ds g ρ s u j in
+    let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+    let mp : sm.match_at (suc f) st ds g true q y ≡ sm.match_node R st ds true q yy.0 =
+      ap (λ o. elim o [ | some x ↦ sm.match_node R st ds true q x | none ↦ sm.fail_m ]) yy.1 in
+    let unf : (w : Value) → memG (suc f) st ds g ρ σ w y ≡ memG_node M st ds g ρ σ w yy.0 =
+      λ w. ap (λ o. elim o [ | some x ↦ memG_node M st ds g ρ σ w x | none ↦ ⊥ ]) yy.1 in
+    let fn : flat_node (length σ) yy.0 ≡ true = sym (ap (λ o. elim o [ | some x ↦ flat_node (length σ) x | none ↦ false ]) yy.1) ∙ fl in
+    let t = param-node-agrees f st ds g ρ dec0 σ q y yy.0 yy.1 fn (param-type st ds σ (suc f) g ρ q y pe)
+      (λ w vw. let i = param-iff st ds σ (suc f) g ρ q y pe w vw in
+        (λ a. subst (λ T. T) (unf w) (i.0 a), λ b. i.1 (subst (λ T. T) (sym (unf w)) b))) in
+    subst (λ m. Triple (Agrees st ds σ) m (λ u t. Agrees st ds σ t × PinnedAt g y t)) (sym mp) t
+  | inr n0 ↦ λ s a. absurd (grind (fl, n0))
+]
+
+-- A binder that is one of the parameters `xs` is pinned.
+abbrev pub PinsArgs : List gstore-GNode → List gstore-GArg → sm.Cons → Type 0
+PinsArgs g xs t = (k : ℕ) → inv_args g k xs → Pinned t k
+
+-- A type name's flat parameters, matched one by one against an instance's: each binder among them
+-- is pinned.
+pub params-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → PinsDecide st ds
+    → (σ : List ℕ) (qs : List Param) (xs : List gstore-GArg) → ltb 0 f ≡ true → flat_args (length σ) g xs ≡ true
+    → params_eqG (λ s u j. memG f st ds g ρ s u j) st ds σ qs xs
+    → Triple (Agrees st ds σ) (sm.match_params (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) qs xs) (λ u t. Agrees st ds σ t × PinsArgs g xs t)
+params-agrees f st ds g ρ dec0 σ [] [] pos fl pe =
+  triple-ret (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinsArgs g [] t) tt (λ s a. (a, λ k i. absurd i))
+params-agrees f st ds g ρ dec0 σ [] (x ∷ xs) pos fl pe = λ s a. absurd pe
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) [] pos fl pe = λ s a. absurd pe
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GTy y ∷ xs) pos fl pe =
+  let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+  let first = param-agrees f st ds g ρ dec0 σ q y pos (and-l (flat_arg (length σ) g (GTy y)) (flat_args (length σ) g xs) fl) pe.0 in
+  let rest = params-agrees f st ds g ρ dec0 σ qs xs pos (and-r (flat_arg (length σ) g (GTy y)) (flat_args (length σ) g xs) fl) pe.1 in
+  let carried = triple-carry Grows (PinnedAt g y) (pinned_at-up g y) (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinsArgs g xs t)
+    (sm.match_params R qs xs) (keeps-match_params R (keeps-match_at f st ds g) qs xs) rest in
+  let both = triple-bind (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinnedAt g y t) (λ u t. (Agrees st ds σ t × PinsArgs g xs t) × PinnedAt g y t)
+    (R true q y) (λ u. sm.match_params R qs xs) first (λ u. carried) in
+  triple-conseq (Agrees st ds σ) (Agrees st ds σ) (λ u t. (Agrees st ds σ t × PinsArgs g xs t) × PinnedAt g y t)
+    (λ u t. Agrees st ds σ t × PinsArgs g (GTy y ∷ xs) t) (sm.match_params R (q ∷ qs) (GTy y ∷ xs)) (λ s a. a)
+    (λ u t r. (r.0.0, λ k i. elim i [ | inl e ↦ r.1 k e | inr j ↦ r.0.1 k j ])) both
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GInt b ∷ xs) pos fl pe =
+  params-agrees f st ds g ρ dec0 σ qs xs pos (and-r (flat_arg (length σ) g (GInt b)) (flat_args (length σ) g xs) fl) pe.1
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GBool b ∷ xs) pos fl pe =
+  params-agrees f st ds g ρ dec0 σ qs xs pos (and-r (flat_arg (length σ) g (GBool b)) (flat_args (length σ) g xs) fl) pe.1
+params-agrees f st ds g ρ dec0 σ (q ∷ qs) (GSym b ∷ xs) pos fl pe =
+  params-agrees f st ds g ρ dec0 σ qs xs pos (and-r (flat_arg (length σ) g (GSym b)) (flat_args (length σ) g xs) fl) pe.1
+
+-- ---- The match agrees
+
+-- Each binder that is a type name's parameter where a value of `c` reaches is pinned.
+abbrev pub PinsFor : List Node → List Decl → ℕ → List gstore-GNode → ℕ → ℕ → sm.Cons → Type 0
+PinsFor st ds f g h c t = (v : Value) → memA st ds v c ≡ true → (k : ℕ) → inv_at f g h k v → Pinned t k
+
+-- Each part of a value of `c` at a binder's covariant occurrence is covered by the binder's parts.
+abbrev pub CovsFor : List Node → List Decl → ℕ → List gstore-GNode → ℕ → ℕ → sm.Cons → Type 0
+CovsFor st ds f g h c t = (v : Value) → memA st ds v c ≡ true → (k : ℕ) (w : Value) → cov_at f g h k v w → Covered st ds t k w
+
+-- What the match gives, from a state that agrees with `σ`.
+abbrev pub MatchPost : List Node → List Decl → ℕ → List gstore-GNode → List ℕ → ℕ → ℕ → ⊤ → sm.Cons → Type 0
+MatchPost st ds f g σ h c u t = Agrees st ds σ t × PinsFor st ds f g h c t × CovsFor st ds f g h c t
+
+pub match_post-carry : (st : List Node) (ds : List Decl) (f : ℕ) (g : List gstore-GNode) (h c : ℕ) (s t : sm.Cons)
+    → PinsFor st ds f g h c s × CovsFor st ds f g h c s → Grows s t → PinsFor st ds f g h c t × CovsFor st ds f g h c t
+match_post-carry st ds f g h c s t p gr =
+  (λ v m k i. pinned-up k s t (p.0 v m k i) gr, λ v m k w q. covered-up st ds k w s t (p.1 v m k w q) gr)
+
+-- The match at fuel `f` agrees, from one value of a concrete `c` that the body has under `σ`.
+abbrev pub MatchOk : ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → Type 0
+MatchOk f st ds g ρ σ = (c h : ℕ) (v0 : Value) (F : ℕ) → frag f g (length σ) h ≡ true → concrete F st ds c ≡ true
+  → memA st ds v0 c ≡ true → memG f st ds g ρ σ v0 h
+  → Triple (Agrees st ds σ) (sm.match_at f st ds g false (Ty c) h) (MatchPost st ds f g σ h c)
+
+-- Lists of elements: what each element's match gives, for every list of values of the elements.
+abbrev pub PinsL : List Node → List Decl → ℕ → List gstore-GNode → List ℕ → List ℕ → sm.Cons → Type 0
+PinsL st ds f g ys xs t = (us : Values) → each (λ w k. memA st ds w k) us ys ≡ true → (k : ℕ)
+  → cov_list (λ y u. inv_at f g y k u) us xs → Pinned t k
+
+abbrev pub CovsL : List Node → List Decl → ℕ → List gstore-GNode → List ℕ → List ℕ → sm.Cons → Type 0
+CovsL st ds f g ys xs t = (us : Values) → each (λ w k. memA st ds w k) us ys ≡ true → (k : ℕ) (w : Value)
+  → cov_list (λ x u. cov_at f g x k u w) us xs → Covered st ds t k w
+
+abbrev pub PinsT : List Node → List Decl → ℕ → List gstore-GNode → List ℕ → List ℕ → ℕ → sm.Cons → Type 0
+PinsT st ds f g ys xs tl t = (us : Values) → each (λ w k. memA st ds w k) us ys ≡ true → (k : ℕ)
+  → cov_then (λ y u. inv_at f g y k u) us xs tl → Pinned t k
+
+abbrev pub CovsT : List Node → List Decl → ℕ → List gstore-GNode → List ℕ → List ℕ → ℕ → sm.Cons → Type 0
+CovsT st ds f g ys xs tl t = (us : Values) → each (λ w k. memA st ds w k) us ys ≡ true → (k : ℕ) (w : Value)
+  → cov_then (λ x u. cov_at f g x k u w) us xs tl → Covered st ds t k w
+
+-- No values pair with no elements.
+pub cov_list-none : (C : ℕ → Value → Type 0) (us : Values) → cov_list C us [] → ⊥
+cov_list-none C vnil q = q
+cov_list-none C (vcons u us) q = q
+
+pub each-nil-values : (st : List Node) (ds : List Decl) (us : Values) → each (λ w k. memA st ds w k) us [] ≡ true → us ≡ vnil
+each-nil-values st ds vnil e = refl
+each-nil-values st ds (vcons u us) e = absurd (grind (e))
+
+-- A list's facts from its head's and its tail's.
+pub pins_l-cons : (st : List Node) (ds : List Decl) (f : ℕ) (g : List gstore-GNode) (y x : ℕ) (ys xs : List ℕ) (t : sm.Cons)
+    → PinsFor st ds f g x y t → PinsL st ds f g ys xs t → PinsL st ds f g (y ∷ ys) (x ∷ xs) t
+pins_l-cons st ds f g y x ys xs t ph pr vnil e k i = absurd (grind (e))
+pins_l-cons st ds f g y x ys xs t ph pr (vcons u us) e k i = elim i [
+  | inl a ↦ ph u (and-l (memA st ds u y) (each (λ w j. memA st ds w j) us ys) e) k a
+  | inr b ↦ pr us (and-r (memA st ds u y) (each (λ w j. memA st ds w j) us ys) e) k b
+]
+
+pub covs_l-cons : (st : List Node) (ds : List Decl) (f : ℕ) (g : List gstore-GNode) (y x : ℕ) (ys xs : List ℕ) (t : sm.Cons)
+    → CovsFor st ds f g x y t → CovsL st ds f g ys xs t → CovsL st ds f g (y ∷ ys) (x ∷ xs) t
+covs_l-cons st ds f g y x ys xs t ch cr vnil e k w i = absurd (grind (e))
+covs_l-cons st ds f g y x ys xs t ch cr (vcons u us) e k w i = elim i [
+  | inl a ↦ ch u (and-l (memA st ds u y) (each (λ q j. memA st ds q j) us ys) e) k w a
+  | inr b ↦ cr us (and-r (memA st ds u y) (each (λ q j. memA st ds q j) us ys) e) k w b
+]
+
+pub pins_t-cons : (st : List Node) (ds : List Decl) (f : ℕ) (g : List gstore-GNode) (y x : ℕ) (ys xs : List ℕ) (tl : ℕ) (t : sm.Cons)
+    → PinsFor st ds f g x y t → PinsT st ds f g ys xs tl t → PinsT st ds f g (y ∷ ys) (x ∷ xs) tl t
+pins_t-cons st ds f g y x ys xs tl t ph pr vnil e k i = absurd (grind (e))
+pins_t-cons st ds f g y x ys xs tl t ph pr (vcons u us) e k i = elim i [
+  | inl a ↦ ph u (and-l (memA st ds u y) (each (λ w j. memA st ds w j) us ys) e) k a
+  | inr b ↦ pr us (and-r (memA st ds u y) (each (λ w j. memA st ds w j) us ys) e) k b
+]
+
+pub covs_t-cons : (st : List Node) (ds : List Decl) (f : ℕ) (g : List gstore-GNode) (y x : ℕ) (ys xs : List ℕ) (tl : ℕ) (t : sm.Cons)
+    → CovsFor st ds f g x y t → CovsT st ds f g ys xs tl t → CovsT st ds f g (y ∷ ys) (x ∷ xs) tl t
+covs_t-cons st ds f g y x ys xs tl t ch cr vnil e k w i = absurd (grind (e))
+covs_t-cons st ds f g y x ys xs tl t ch cr (vcons u us) e k w i = elim i [
+  | inl a ↦ ch u (and-l (memA st ds u y) (each (λ q j. memA st ds q j) us ys) e) k w a
+  | inr b ↦ cr us (and-r (memA st ds u y) (each (λ q j. memA st ds q j) us ys) e) k w b
+]
+
+-- The rest of a `Vararg` tuple's values, each against its tail.
+pub pins_t-tail : (st : List Node) (ds : List Decl) (f : ℕ) (g : List gstore-GNode) (y : ℕ) (ys : List ℕ) (tl : ℕ) (t : sm.Cons)
+    → PinsFor st ds f g tl y t → PinsT st ds f g ys [] tl t → PinsT st ds f g (y ∷ ys) [] tl t
+pins_t-tail st ds f g y ys tl t ph pr vnil e k i = absurd (grind (e))
+pins_t-tail st ds f g y ys tl t ph pr (vcons u us) e k i = elim i [
+  | inl a ↦ ph u (and-l (memA st ds u y) (each (λ w j. memA st ds w j) us ys) e) k a
+  | inr b ↦ pr us (and-r (memA st ds u y) (each (λ w j. memA st ds w j) us ys) e) k b
+]
+
+pub covs_t-tail : (st : List Node) (ds : List Decl) (f : ℕ) (g : List gstore-GNode) (y : ℕ) (ys : List ℕ) (tl : ℕ) (t : sm.Cons)
+    → CovsFor st ds f g tl y t → CovsT st ds f g ys [] tl t → CovsT st ds f g (y ∷ ys) [] tl t
+covs_t-tail st ds f g y ys tl t ch cr vnil e k w i = absurd (grind (e))
+covs_t-tail st ds f g y ys tl t ch cr (vcons u us) e k w i = elim i [
+  | inl a ↦ ch u (and-l (memA st ds u y) (each (λ q j. memA st ds q j) us ys) e) k w a
+  | inr b ↦ cr us (and-r (memA st ds u y) (each (λ q j. memA st ds q j) us ys) e) k w b
+]
+
+-- A tuple's elements against the body's, one by one.
+pub list-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
+    → MatchOk f st ds g ρ σ → (us : Values) (ys xs : List ℕ) (F : ℕ)
+    → all_by (λ k. frag f g (length σ) k) xs ≡ true → all_by (λ k. concrete F st ds k) ys ≡ true
+    → each (λ w k. memA st ds w k) us ys ≡ true → eachG (λ s u j. memG f st ds g ρ s u j) σ us xs
+    → Triple (Agrees st ds σ) (sm.match_list (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys xs)
+        (λ u t. Agrees st ds σ t × PinsL st ds f g ys xs t × CovsL st ds f g ys xs t)
+list-agrees f st ds g ρ σ ih vnil [] [] F fr cr em mg =
+  triple-ret (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinsL st ds f g [] [] t × CovsL st ds f g [] [] t) tt
+    (λ s a. (a, λ us e k i. absurd (cov_list-none (λ y u. inv_at f g y k u) us i), λ us e k w i. absurd (cov_list-none (λ x u. cov_at f g x k u w) us i)))
+list-agrees f st ds g ρ σ ih vnil [] (x ∷ xs) F fr cr em mg = λ s a. absurd mg
+list-agrees f st ds g ρ σ ih vnil (y ∷ ys) xs F fr cr em mg = λ s a. absurd (grind (em))
+list-agrees f st ds g ρ σ ih (vcons u us) [] xs F fr cr em mg = λ s a. absurd (grind (em))
+list-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) [] F fr cr em mg = λ s a. absurd mg
+list-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) (x ∷ xs) F fr cr em mg =
+  let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+  let first = ih y x u F (and-l (frag f g (length σ) x) (all_by (λ k. frag f g (length σ) k) xs) fr)
+    (and-l (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+    (and-l (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.0 in
+  let rest = list-agrees f st ds g ρ σ ih us ys xs F (and-r (frag f g (length σ) x) (all_by (λ k. frag f g (length σ) k) xs) fr)
+    (and-r (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+    (and-r (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.1 in
+  let carried = triple-carry Grows (λ t. PinsFor st ds f g x y t × CovsFor st ds f g x y t) (match_post-carry st ds f g x y)
+    (Agrees st ds σ) (λ v t. Agrees st ds σ t × PinsL st ds f g ys xs t × CovsL st ds f g ys xs t)
+    (sm.match_list R false ys xs) (keeps-match_list R (keeps-match_at f st ds g) false ys xs) rest in
+  let both = triple-bind (Agrees st ds σ) (MatchPost st ds f g σ x y)
+    (λ v t. (Agrees st ds σ t × PinsL st ds f g ys xs t × CovsL st ds f g ys xs t) × (PinsFor st ds f g x y t × CovsFor st ds f g x y t))
+    (R false (Ty y) x) (λ v. sm.match_list R false ys xs) first (λ v. triple-conseq
+      (λ s. Agrees st ds σ s × (PinsFor st ds f g x y s × CovsFor st ds f g x y s)) (MatchPost st ds f g σ x y v)
+      (λ w t. (Agrees st ds σ t × PinsL st ds f g ys xs t × CovsL st ds f g ys xs t) × (PinsFor st ds f g x y t × CovsFor st ds f g x y t))
+      (λ w t. (Agrees st ds σ t × PinsL st ds f g ys xs t × CovsL st ds f g ys xs t) × (PinsFor st ds f g x y t × CovsFor st ds f g x y t))
+      (sm.match_list R false ys xs) (λ s p. (p.0, (p.1, p.2))) (λ w t r. r) carried) in
+  triple-conseq (Agrees st ds σ) (Agrees st ds σ)
+    (λ v t. (Agrees st ds σ t × PinsL st ds f g ys xs t × CovsL st ds f g ys xs t) × (PinsFor st ds f g x y t × CovsFor st ds f g x y t))
+    (λ v t. Agrees st ds σ t × PinsL st ds f g (y ∷ ys) (x ∷ xs) t × CovsL st ds f g (y ∷ ys) (x ∷ xs) t)
+    (sm.match_list R false (y ∷ ys) (x ∷ xs)) (λ s a. a)
+    (λ v t r. (r.0.0, pins_l-cons st ds f g y x ys xs t r.1.0 r.0.1, covs_l-cons st ds f g y x ys xs t r.1.1 r.0.2)) both
+
+pub cov_then-none : (st : List Node) (ds : List Decl) (C : ℕ → Value → Type 0) (us : Values) (tl : ℕ)
+    → each (λ w k. memA st ds w k) us [] ≡ true → cov_then C us [] tl → ⊥
+cov_then-none st ds C vnil tl e q = q
+cov_then-none st ds C (vcons u us) tl e q = absurd (grind (e))
+
+-- A `Vararg` tuple's elements: the fixed ones, then the rest each against the tail.
+pub front-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
+    → MatchOk f st ds g ρ σ → (us : Values) (ys xs : List ℕ) (tl : ℕ) (F : ℕ)
+    → all_by (λ k. frag f g (length σ) k) xs ≡ true → frag f g (length σ) tl ≡ true → all_by (λ k. concrete F st ds k) ys ≡ true
+    → each (λ w k. memA st ds w k) us ys ≡ true → each_thenG (λ s u j. memG f st ds g ρ s u j) σ us xs tl
+    → Triple (Agrees st ds σ) (sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys xs tl)
+        (λ u t. Agrees st ds σ t × PinsT st ds f g ys xs tl t × CovsT st ds f g ys xs tl t)
+front-agrees f st ds g ρ σ ih vnil [] [] tl F fr ft cr em mg =
+  triple-ret (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinsT st ds f g [] [] tl t × CovsT st ds f g [] [] tl t) tt
+    (λ s a. (a, λ us e k i. absurd (cov_then-none st ds (λ y u. inv_at f g y k u) us tl e i),
+               λ us e k w i. absurd (cov_then-none st ds (λ x u. cov_at f g x k u w) us tl e i)))
+front-agrees f st ds g ρ σ ih vnil [] (x ∷ xs) tl F fr ft cr em mg = λ s a. absurd mg
+front-agrees f st ds g ρ σ ih vnil (y ∷ ys) xs tl F fr ft cr em mg = λ s a. absurd (grind (em))
+front-agrees f st ds g ρ σ ih (vcons u us) [] xs tl F fr ft cr em mg = λ s a. absurd (grind (em))
+front-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) [] tl F fr ft cr em mg =
+  let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+  let first = ih y tl u F ft (and-l (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+    (and-l (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.0 in
+  let rest = front-agrees f st ds g ρ σ ih us ys [] tl F fr ft (and-r (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+    (and-r (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.1 in
+  let carried = triple-carry Grows (λ t. PinsFor st ds f g tl y t × CovsFor st ds f g tl y t) (match_post-carry st ds f g tl y)
+    (Agrees st ds σ) (λ v t. Agrees st ds σ t × PinsT st ds f g ys [] tl t × CovsT st ds f g ys [] tl t)
+    (sm.match_front R false ys [] tl) (keeps-match_front R (keeps-match_at f st ds g) false ys [] tl) rest in
+  let both = triple-bind (Agrees st ds σ) (MatchPost st ds f g σ tl y)
+    (λ v t. (Agrees st ds σ t × PinsT st ds f g ys [] tl t × CovsT st ds f g ys [] tl t) × (PinsFor st ds f g tl y t × CovsFor st ds f g tl y t))
+    (R false (Ty y) tl) (λ v. sm.match_front R false ys [] tl) first (λ v. triple-conseq
+      (λ s. Agrees st ds σ s × (PinsFor st ds f g tl y s × CovsFor st ds f g tl y s)) (MatchPost st ds f g σ tl y v)
+      (λ w t. (Agrees st ds σ t × PinsT st ds f g ys [] tl t × CovsT st ds f g ys [] tl t) × (PinsFor st ds f g tl y t × CovsFor st ds f g tl y t))
+      (λ w t. (Agrees st ds σ t × PinsT st ds f g ys [] tl t × CovsT st ds f g ys [] tl t) × (PinsFor st ds f g tl y t × CovsFor st ds f g tl y t))
+      (sm.match_front R false ys [] tl) (λ s p. (p.0, (p.1, p.2))) (λ w t r. r) carried) in
+  triple-conseq (Agrees st ds σ) (Agrees st ds σ)
+    (λ v t. (Agrees st ds σ t × PinsT st ds f g ys [] tl t × CovsT st ds f g ys [] tl t) × (PinsFor st ds f g tl y t × CovsFor st ds f g tl y t))
+    (λ v t. Agrees st ds σ t × PinsT st ds f g (y ∷ ys) [] tl t × CovsT st ds f g (y ∷ ys) [] tl t)
+    (sm.match_front R false (y ∷ ys) [] tl) (λ s a. a)
+    (λ v t r. (r.0.0, pins_t-tail st ds f g y ys tl t r.1.0 r.0.1, covs_t-tail st ds f g y ys tl t r.1.1 r.0.2)) both
+front-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) (x ∷ xs) tl F fr ft cr em mg =
+  let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+  let first = ih y x u F (and-l (frag f g (length σ) x) (all_by (λ k. frag f g (length σ) k) xs) fr)
+    (and-l (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+    (and-l (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.0 in
+  let rest = front-agrees f st ds g ρ σ ih us ys xs tl F (and-r (frag f g (length σ) x) (all_by (λ k. frag f g (length σ) k) xs) fr) ft
+    (and-r (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+    (and-r (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.1 in
+  let carried = triple-carry Grows (λ t. PinsFor st ds f g x y t × CovsFor st ds f g x y t) (match_post-carry st ds f g x y)
+    (Agrees st ds σ) (λ v t. Agrees st ds σ t × PinsT st ds f g ys xs tl t × CovsT st ds f g ys xs tl t)
+    (sm.match_front R false ys xs tl) (keeps-match_front R (keeps-match_at f st ds g) false ys xs tl) rest in
+  let both = triple-bind (Agrees st ds σ) (MatchPost st ds f g σ x y)
+    (λ v t. (Agrees st ds σ t × PinsT st ds f g ys xs tl t × CovsT st ds f g ys xs tl t) × (PinsFor st ds f g x y t × CovsFor st ds f g x y t))
+    (R false (Ty y) x) (λ v. sm.match_front R false ys xs tl) first (λ v. triple-conseq
+      (λ s. Agrees st ds σ s × (PinsFor st ds f g x y s × CovsFor st ds f g x y s)) (MatchPost st ds f g σ x y v)
+      (λ w t. (Agrees st ds σ t × PinsT st ds f g ys xs tl t × CovsT st ds f g ys xs tl t) × (PinsFor st ds f g x y t × CovsFor st ds f g x y t))
+      (λ w t. (Agrees st ds σ t × PinsT st ds f g ys xs tl t × CovsT st ds f g ys xs tl t) × (PinsFor st ds f g x y t × CovsFor st ds f g x y t))
+      (sm.match_front R false ys xs tl) (λ s p. (p.0, (p.1, p.2))) (λ w t r. r) carried) in
+  triple-conseq (Agrees st ds σ) (Agrees st ds σ)
+    (λ v t. (Agrees st ds σ t × PinsT st ds f g ys xs tl t × CovsT st ds f g ys xs tl t) × (PinsFor st ds f g x y t × CovsFor st ds f g x y t))
+    (λ v t. Agrees st ds σ t × PinsT st ds f g (y ∷ ys) (x ∷ xs) tl t × CovsT st ds f g (y ∷ ys) (x ∷ xs) tl t)
+    (sm.match_front R false (y ∷ ys) (x ∷ xs) tl) (λ s a. a)
+    (λ v t r. (r.0.0, pins_t-cons st ds f g y x ys xs tl t r.1.0 r.0.1, covs_t-cons st ds f g y x ys xs tl t r.1.1 r.0.2)) both
+
+-- ---- A concrete subject's node
+
+abbrev pub vals_of : Value → Values
+vals_of (tuple us) = us
+vals_of v = vnil
+
+pub tuple-subject-node : (st : List Node) (ds : List Decl) (P : ℕ → Bool) (c : ℕ) (us : Values) (sc : Node)
+    → get_elem? st c ≡ some sc → concrete_node P ds sc ≡ true → memA st ds (tuple us) c ≡ true
+    → (ys : List ℕ) × (get_elem? st c ≡ some (Tuple ys)) × (all_by P ys ≡ true)
+tuple-subject-node st ds P c us (Tuple ys) at cn m = (ys, at, cn)
+tuple-subject-node st ds P c us (Nominal d) at cn m = absurd (grind (m, mem-at (teq st ds) st ds (tuple us) c (Nominal d) at))
+tuple-subject-node st ds P c us sc at cn m = absurd (grind (cn))
+
+-- A concrete type with a tuple value is a tuple type of concrete elements.
+pub tuple-subject : (st : List Node) (ds : List Decl) (F c : ℕ) (us : Values) → concrete F st ds c ≡ true
+    → memA st ds (tuple us) c ≡ true
+    → (F' : ℕ) × (ys : List ℕ) × (get_elem? st c ≡ some (Tuple ys)) × (all_by (λ k. concrete F' st ds k) ys ≡ true)
+tuple-subject st ds zero c us cc m = absurd (grind (cc))
+tuple-subject st ds (suc F) c us cc m = elim (dec_opt (get_elem? st c)) [
+  | inl y ↦
+    let cn : concrete_node (λ k. concrete F st ds k) ds y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ concrete_node (λ k. concrete F st ds k) ds x | none ↦ false ]) y.1) ∙ cc in
+    let r = tuple-subject-node st ds (λ k. concrete F st ds k) c us y.0 y.1 cn m in
+    (F, r.0, r.1, r.2)
+  | inr n0 ↦ absurd (grind (cc, n0))
+]
+
+pub nominal-subject-node : (st : List Node) (ds : List Decl) → SupAbstract ds → (P : ℕ → Bool) (c : ℕ) (v : Value) (e : ℕ) (sc : Node)
+    → get_elem? st c ≡ some sc → concrete_node P ds sc ≡ true → memA st ds v c ≡ true → in_decl st ds v e ≡ true
+    → (d : ℕ) × (get_elem? st c ≡ some (Nominal d)) × (decl_abstract ds d ≡ false) × (nominal_le ds d e ≡ true)
+nominal-subject-node st ds sa P c v e (Nominal d) at cn m ie =
+  let M1 : Value → ℕ → Bool = λ w k. member (teq st ds) (length st - 1) st ds w k in
+  let ca : decl_abstract ds d ≡ false = grind (cn) in
+  let mn : member_node M1 (teq st ds) (λ u. member_kinds st u) ds v (Nominal d) ≡ true =
+    sym (mem-at (teq st ds) st ds v c (Nominal d) at) ∙ m in
+  let tg = nominal-tag (teq st ds) (λ u. member_kinds st u) M1 ds sa d ca v mn in
+  let le : nominal_le ds d e ≡ true = sym (tag-nominal (λ w k. false) (teq st ds) (λ u. member_kinds st u) ds v d e tg) ∙ ie in
+  (d, at, ca, le)
+nominal-subject-node st ds sa P c v e (Tuple ys) at cn m ie =
+  let M1 : Value → ℕ → Bool = λ w k. member (teq st ds) (length st - 1) st ds w k in
+  let tv = tuple-values (teq st ds) (λ u. member_kinds st u) M1 ds ys v (sym (mem-at (teq st ds) st ds v c (Tuple ys) at) ∙ m) in
+  absurd (grind (subst (λ x. in_decl st ds x e ≡ true) tv.1 ie))
+nominal-subject-node st ds sa P c v e sc at cn m ie = absurd (grind (cn))
+
+-- A concrete type with a value in an instance `e` is a declaration's `Nominal` that reaches `e`.
+pub nominal-subject : (st : List Node) (ds : List Decl) → SupAbstract ds → (F c : ℕ) (v : Value) (e : ℕ)
+    → concrete F st ds c ≡ true → memA st ds v c ≡ true → in_decl st ds v e ≡ true
+    → (d : ℕ) × (get_elem? st c ≡ some (Nominal d)) × (decl_abstract ds d ≡ false) × (nominal_le ds d e ≡ true)
+nominal-subject st ds sa zero c v e cc m ie = absurd (grind (cc))
+nominal-subject st ds sa (suc F) c v e cc m ie = elim (dec_opt (get_elem? st c)) [
+  | inl y ↦
+    let cn : concrete_node (λ k. concrete F st ds k) ds y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ concrete_node (λ k. concrete F st ds k) ds x | none ↦ false ]) y.1) ∙ cc in
+    nominal-subject-node st ds sa (λ k. concrete F st ds k) c v e y.0 y.1 cn m ie
+  | inr n0 ↦ absurd (grind (cc, n0))
+]
+
+-- A declaration that reaches a declared one is declared.
+pub reaches-bound-of : (f : ℕ) (ds : List Decl) (d e : ℕ) → reaches f ds d e ≡ true → e < length ds → d < length ds
+reaches-bound-of zero ds d e r el = let de : d ≡ e = grind (r) in grind (de, el)
+reaches-bound-of (suc f) ds d e r el = elim (dec (eqb d e)) [
+  | inl same ↦ let de : d ≡ e = grind (same) in grind (de, el)
+  | inr ne ↦ let a = reaches-at f ds d e r ne (get_elem? ds d) refl in at_bound ds d a.1
+]
+
+-- What a match against one node gives, before `inv_at` and `cov_at` are unfolded to it.
+abbrev pub PinsNode : List Node → List Decl → ℕ → List gstore-GNode → ℕ → gstore-GNode → sm.Cons → Type 0
+PinsNode st ds f g c nd t = (v : Value) → memA st ds v c ≡ true → (k : ℕ) → inv_node (λ y u. inv_at f g y k u) g k v nd → Pinned t k
+
+abbrev pub CovsNode : List Node → List Decl → ℕ → List gstore-GNode → ℕ → gstore-GNode → sm.Cons → Type 0
+CovsNode st ds f g c nd t = (v : Value) → memA st ds v c ≡ true → (k : ℕ) (w : Value)
+  → cov_node (λ x u. cov_at f g x k u w) k v w nd → Covered st ds t k w
+
+abbrev pub NodePost : List Node → List Decl → ℕ → List gstore-GNode → List ℕ → ℕ → gstore-GNode → ⊤ → sm.Cons → Type 0
+NodePost st ds f g σ c nd u t = Agrees st ds σ t × PinsNode st ds f g c nd t × CovsNode st ds f g c nd t
+
+-- The store premises the match's completeness needs.
+abbrev pub StorePremises : List Node → List Decl → Type 0
+StorePremises st ds = WellFormed st × DeclsOk ds × sm.OneInstancePerChain ds × SupAbstract ds × PinsDecide st ds
+
+-- The match against one node agrees, given that the match one step down does.
+pub match-node-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → StorePremises st ds
+    → (σ : List ℕ) → MatchOk f st ds g ρ σ → (c : ℕ) (v0 : Value) (F : ℕ) (nd : gstore-GNode)
+    → frag_node (λ k. frag f g (length σ) k) (ltb 0 f) (length σ) g nd ≡ true → concrete F st ds c ≡ true
+    → memA st ds v0 c ≡ true → memG_node (λ s u j. memG f st ds g ρ s u j) st ds g ρ σ v0 nd
+    → Triple (Agrees st ds σ) (sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds false (Ty c) nd) (NodePost st ds f g σ c nd)
+match-node-agrees f st ds g ρ sp σ ih c v0 F (Closed a) fr cc m mg =
+  triple-ret (Agrees st ds σ) (NodePost st ds f g σ c (Closed a)) tt (λ s ag. (ag, λ v mv k i. absurd i, λ v mv k w i. absurd i))
+match-node-agrees f st ds g ρ sp σ ih c v0 F (BVar j) fr cc m mg =
+  triple-conseq (Agrees st ds σ) (Agrees st ds σ) (λ u t. Agrees st ds σ t × HasCov t j c) (NodePost st ds f g σ c (BVar j))
+    (sm.add_cov j c) (λ s ag. ag)
+    (λ u t r. (r.0, λ v mv k i. absurd i,
+      λ v mv k w q. (c, subst (λ i. HasCov t i c) q.0 r.1, subst (λ x. memA st ds x c ≡ true) q.1 mv)))
+    (add_cov-agrees st ds σ j c (grind (fr)))
+match-node-agrees f st ds g ρ sp σ ih c (tuple ws) F (GTuple xs) fr cc m mg =
+  let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+  let ts = tuple-subject st ds F c ws cc m in
+  let tm = tuple-mem st ds sp.0 c ts.1 ts.2 (tuple ws) m in
+  let wu : ws ≡ tm.0 = ap vals_of tm.1 in
+  let em : each (λ w k. memA st ds w k) ws ts.1 ≡ true = subst (λ x. each (λ w k. memA st ds w k) x ts.1 ≡ true) (sym wu) tm.2 in
+  let la = list-agrees f st ds g ρ σ ih ws ts.1 xs ts.0 fr ts.3 em mg in
+  let mp : sm.match_node R st ds false (Ty c) (GTuple xs) ≡ sm.match_list R false ts.1 xs =
+    ap (λ o. elim o [ | some n ↦ sm.match_tuple R false n xs | none ↦ sm.fail_m ]) ts.2 in
+  let t2 = triple-conseq (Agrees st ds σ) (Agrees st ds σ)
+    (λ u t. Agrees st ds σ t × PinsL st ds f g ts.1 xs t × CovsL st ds f g ts.1 xs t) (NodePost st ds f g σ c (GTuple xs))
+    (sm.match_list R false ts.1 xs) (λ s ag. ag)
+    (λ u t r. (r.0,
+      λ v mv k i. let tv = tuple-mem st ds sp.0 c ts.1 ts.2 v mv in
+        r.1 tv.0 tv.2 k (subst (λ x. inv_node (λ y u2. inv_at f g y k u2) g k x (GTuple xs)) tv.1 i),
+      λ v mv k w i. let tv = tuple-mem st ds sp.0 c ts.1 ts.2 v mv in
+        r.2 tv.0 tv.2 k w (subst (λ x. cov_node (λ y u2. cov_at f g y k u2 w) k x w (GTuple xs)) tv.1 i)))
+    la in
+  subst (λ mm. Triple (Agrees st ds σ) mm (NodePost st ds f g σ c (GTuple xs))) (sym mp) t2
+match-node-agrees f st ds g ρ sp σ ih c v0 F (GTuple xs) fr cc m mg = λ s ag. absurd mg
+match-node-agrees f st ds g ρ sp σ ih c (tuple ws) F (GVararg xs tl) fr cc m mg =
+  let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+  let ts = tuple-subject st ds F c ws cc m in
+  let tm = tuple-mem st ds sp.0 c ts.1 ts.2 (tuple ws) m in
+  let wu : ws ≡ tm.0 = ap vals_of tm.1 in
+  let em : each (λ w k. memA st ds w k) ws ts.1 ≡ true = subst (λ x. each (λ w k. memA st ds w k) x ts.1 ≡ true) (sym wu) tm.2 in
+  let fa = and-l (all_by (λ k. frag f g (length σ) k) xs) (frag f g (length σ) tl) fr in
+  let ft = and-r (all_by (λ k. frag f g (length σ) k) xs) (frag f g (length σ) tl) fr in
+  let la = front-agrees f st ds g ρ σ ih ws ts.1 xs tl ts.0 fa ft ts.3 em mg in
+  let mp : sm.match_node R st ds false (Ty c) (GVararg xs tl) ≡ sm.match_front R false ts.1 xs tl =
+    ap (λ o. elim o [ | some n ↦ sm.match_vararg R false n xs tl | none ↦ sm.fail_m ]) ts.2 in
+  let t2 = triple-conseq (Agrees st ds σ) (Agrees st ds σ)
+    (λ u t. Agrees st ds σ t × PinsT st ds f g ts.1 xs tl t × CovsT st ds f g ts.1 xs tl t) (NodePost st ds f g σ c (GVararg xs tl))
+    (sm.match_front R false ts.1 xs tl) (λ s ag. ag)
+    (λ u t r. (r.0,
+      λ v mv k i. let tv = tuple-mem st ds sp.0 c ts.1 ts.2 v mv in
+        r.1 tv.0 tv.2 k (subst (λ x. inv_node (λ y u2. inv_at f g y k u2) g k x (GVararg xs tl)) tv.1 i),
+      λ v mv k w i. let tv = tuple-mem st ds sp.0 c ts.1 ts.2 v mv in
+        r.2 tv.0 tv.2 k w (subst (λ x. cov_node (λ y u2. cov_at f g y k u2 w) k x w (GVararg xs tl)) tv.1 i)))
+    la in
+  subst (λ mm. Triple (Agrees st ds σ) mm (NodePost st ds f g σ c (GVararg xs tl))) (sym mp) t2
+match-node-agrees f st ds g ρ sp σ ih c v0 F (GVararg xs tl) fr cc m mg = λ s ag. absurd mg
+match-node-agrees f st ds g ρ sp σ ih c v0 F (App w xs) fr cc m mg =
+  let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+  let pw : ltb 0 f && not (eqb w NO_WRAPPER) ≡ true = and-l (ltb 0 f && not (eqb w NO_WRAPPER)) (flat_args (length σ) g xs) fr in
+  let fl : flat_args (length σ) g xs ≡ true = and-r (ltb 0 f && not (eqb w NO_WRAPPER)) (flat_args (length σ) g xs) fr in
+  let pos : ltb 0 f ≡ true = and-l (ltb 0 f) (not (eqb w NO_WRAPPER)) pw in
+  let nw : eqb w NO_WRAPPER ≡ false = grind (and-r (ltb 0 f) (not (eqb w NO_WRAPPER)) pw) in
+  let ns = nominal-subject st ds sp.3 F c v0 mg.0 cc m mg.5 in
+  let el : mg.0 < length ds = at_bound ds mg.0 mg.2 in
+  let dl : ns.0 < length ds = reaches-bound-of (length ds) ds ns.0 mg.0 ns.3 el in
+  let anc = ancestor_of-nominal ds sp.1 sp.2 w ns.0 mg.0 mg.1 dl ns.3 mg.2 mg.3 nw in
+  let m1 : sm.match_node R st ds false (Ty c) (App w xs) ≡ sm.match_app R ds w (Nominal ns.0) xs =
+    ap (λ o. elim o [ | some n ↦ sm.match_app R ds w n xs | none ↦ sm.fail_m ]) ns.1 in
+  let m2 : sm.match_app R ds w (Nominal ns.0) xs ≡ sm.match_decl R (get_elem? ds mg.0) xs =
+    ap (λ o. elim o [ | some e ↦ sm.match_decl R (get_elem? ds e) xs | none ↦ sm.fail_m ]) anc in
+  let m3 : sm.match_decl R (get_elem? ds mg.0) xs ≡ sm.match_params R (Decl.params mg.1) xs = ap (λ o. sm.match_decl R o xs) mg.2 in
+  let pa = params-agrees f st ds g ρ sp.4 σ (Decl.params mg.1) xs pos fl mg.4 in
+  let t2 = triple-conseq (Agrees st ds σ) (Agrees st ds σ) (λ u t. Agrees st ds σ t × PinsArgs g xs t) (NodePost st ds f g σ c (App w xs))
+    (sm.match_params R (Decl.params mg.1) xs) (λ s ag. ag)
+    (λ u t r. (r.0, λ v mv k i. r.1 k i, λ v mv k w2 i. absurd i)) pa in
+  subst (λ mm. Triple (Agrees st ds σ) mm (NodePost st ds f g σ c (App w xs))) (sym (m1 ∙ m2 ∙ m3)) t2
+match-node-agrees f st ds g ρ sp σ ih c v0 F nd fr cc m mg = λ s ag. absurd (grind (fr))
+
+-- The match of a concrete left side against a fragment body agrees with every `σ` under which the body
+-- has one of its values: the pins it sets are `σ`'s, it pins each binder that is a type name's
+-- parameter where the left side's values reach, and it covers each part at a covariant binder.
+pub match-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → StorePremises st ds
+    → (σ : List ℕ) → MatchOk f st ds g ρ σ
+match-agrees zero st ds g ρ sp σ c h v0 F fr cc m mg = absurd mg
+match-agrees (suc f) st ds g ρ sp σ c h v0 F fr cc m mg = elim (dec_opt (get_elem? g h)) [
+  | inl yy ↦
+    let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
+    let M : List ℕ → Value → ℕ → Type 0 = λ s u j. memG f st ds g ρ s u j in
+    let mp : sm.match_at (suc f) st ds g false (Ty c) h ≡ sm.match_node R st ds false (Ty c) yy.0 =
+      ap (λ o. elim o [ | some x ↦ sm.match_node R st ds false (Ty c) x | none ↦ sm.fail_m ]) yy.1 in
+    let fn : frag_node (λ k. frag f g (length σ) k) (ltb 0 f) (length σ) g yy.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ frag_node (λ k. frag f g (length σ) k) (ltb 0 f) (length σ) g x | none ↦ false ]) yy.1) ∙ fr in
+    let mn : memG_node M st ds g ρ σ v0 yy.0 =
+      subst (λ T. T) (ap (λ o. elim o [ | some x ↦ memG_node M st ds g ρ σ v0 x | none ↦ ⊥ ]) yy.1) mg in
+    let iu : (k : ℕ) (v : Value) → inv_at (suc f) g h k v ≡ inv_node (λ y u. inv_at f g y k u) g k v yy.0 =
+      λ k v. ap (λ o. elim o [ | some x ↦ inv_node (λ y u. inv_at f g y k u) g k v x | none ↦ ⊥ ]) yy.1 in
+    let cu : (k : ℕ) (v w : Value) → cov_at (suc f) g h k v w ≡ cov_node (λ x u. cov_at f g x k u w) k v w yy.0 =
+      λ k v w. ap (λ o. elim o [ | some x ↦ cov_node (λ x2 u. cov_at f g x2 k u w) k v w x | none ↦ ⊥ ]) yy.1 in
+    let t = match-node-agrees f st ds g ρ sp σ (match-agrees f st ds g ρ sp σ) c v0 F yy.0 fn cc m mn in
+    let t2 = triple-conseq (Agrees st ds σ) (Agrees st ds σ) (NodePost st ds f g σ c yy.0) (MatchPost st ds (suc f) g σ h c)
+      (sm.match_node R st ds false (Ty c) yy.0) (λ s ag. ag)
+      (λ u t3 r. (r.0, λ v mv k i. r.1 v mv k (subst (λ T. T) (iu k v) i), λ v mv k w i. r.2 v mv k w (subst (λ T. T) (cu k v w) i)))
+      t in
+    subst (λ mm. Triple (Agrees st ds σ) mm (MatchPost st ds (suc f) g σ h c)) (sym mp) t2
+  | inr n0 ↦ absurd (grind (fr, n0))
+]

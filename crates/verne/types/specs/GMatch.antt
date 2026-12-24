@@ -6,9 +6,9 @@
 -- computes, and stops (gives up) where the slice doesn't go: unions, `Type{…}`, inner `UnionAll`s.
 from Prim.Native.Nat use ℕ, suc, zero
 from RattleGenerated.Prelude use ⊤
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use get_elem?, length, set, replicate
-from std.Bool use Bool, cond, true, false
+from std.Bool use Bool, cond, true, false, not
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use ◌≡◌
@@ -188,34 +188,35 @@ sub_env st ds g a b =
 
 -- ---- The flat fragment, and where a value's parts sit (#1230 layer 4b)
 
--- A flat parameter of an `App`: a value, or a type that is closed or a binder.
-abbrev pub flat_node : gstore-GNode → Bool
-flat_node (Closed c) = true
-flat_node (BVar k) = true
-flat_node n = false
+-- A flat parameter of an `App`: a value, or a type that is closed or one of the run's `n` binders.
+abbrev pub flat_node : ℕ → gstore-GNode → Bool
+flat_node n (Closed c) = true
+flat_node n (BVar k) = ltb k n
+flat_node n x = false
 
-abbrev pub flat_arg : List gstore-GNode → gstore-GArg → Bool
-flat_arg g (GTy k) = elim (get_elem? g k) [ | some n ↦ flat_node n | none ↦ false ]
-flat_arg g x = true
+abbrev pub flat_arg : ℕ → List gstore-GNode → gstore-GArg → Bool
+flat_arg n g (GTy k) = elim (get_elem? g k) [ | some x ↦ flat_node n x | none ↦ false ]
+flat_arg n g y = true
 
-abbrev pub flat_args : List gstore-GNode → List gstore-GArg → Bool
-flat_args g [] = true
-flat_args g (x ∷ xs) = flat_arg g x && flat_args g xs
+abbrev pub flat_args : ℕ → List gstore-GNode → List gstore-GArg → Bool
+flat_args n g [] = true
+flat_args n g (y ∷ ys) = flat_arg n g y && flat_args n g ys
 
--- The completeness claim's bodies: closed types, binders, tuples and `Vararg` tuples of them, and
--- type names applied to flat parameters. No unions, `Type{…}` or inner binders, and no binder inside
--- another type name's parameter (`Vector{Tuple{T}}`).
-abbrev pub frag_node : (ℕ → Bool) → List gstore-GNode → gstore-GNode → Bool
-frag_node F g (Closed c) = true
-frag_node F g (BVar k) = true
-frag_node F g (GTuple xs) = all_by F xs
-frag_node F g (GVararg xs t) = all_by F xs && F t
-frag_node F g (App w xs) = flat_args g xs
-frag_node F g n = false
+-- The completeness claim's bodies, under a run of `n` binders: closed types, the binders, tuples and
+-- `Vararg` tuples of them, and type names applied to flat parameters. No unions, `Type{…}` or inner
+-- binders, and no binder inside another type name's parameter (`Vector{Tuple{T}}`). `pos` says that
+-- fuel is left for a type name's parameters.
+abbrev pub frag_node : (ℕ → Bool) → Bool → ℕ → List gstore-GNode → gstore-GNode → Bool
+frag_node F pos n g (Closed c) = true
+frag_node F pos n g (BVar k) = ltb k n
+frag_node F pos n g (GTuple xs) = all_by F xs
+frag_node F pos n g (GVararg xs t) = all_by F xs && F t
+frag_node F pos n g (App w xs) = pos && not (eqb w NO_WRAPPER) && flat_args n g xs
+frag_node F pos n g x = false
 
-abbrev pub frag : ℕ → List gstore-GNode → ℕ → Bool
-frag zero g h = false
-frag (suc f) g h = elim (get_elem? g h) [ | some n ↦ frag_node (λ k. frag f g k) g n | none ↦ false ]
+abbrev pub frag : ℕ → List gstore-GNode → ℕ → ℕ → Bool
+frag zero g n h = false
+frag (suc f) g n h = elim (get_elem? g h) [ | some x ↦ frag_node (λ k. frag f g n k) (ltb 0 f) n g x | none ↦ false ]
 
 -- `BVar k`'s values under `σ`, as `memG` gives them.
 abbrev pub in_bv : List Node → List Decl → List ℕ → ℕ → Value → Type 0
@@ -244,25 +245,22 @@ abbrev pub cov_at : ℕ → List gstore-GNode → ℕ → ℕ → Value → Valu
 cov_at zero g h k v w = ⊥
 cov_at (suc f) g h k v w = elim (get_elem? g h) [ | some n ↦ cov_node (λ x u. cov_at f g x k u w) k v w n | none ↦ ⊥ ]
 
--- Binder `k` is a type name's parameter somewhere in the body.
+-- Binder `k` is a type name's parameter at a position the value `v` reaches: a type name's own
+-- parameters, or a tuple element's (`cov_list`, `cov_then` pair a tuple's values with its elements).
 abbrev pub inv_args : List gstore-GNode → ℕ → List gstore-GArg → Type 0
 inv_args g k [] = ⊥
 inv_args g k (GTy x ∷ xs) = (get_elem? g x ≡ some (BVar k)) ⊎ inv_args g k xs
 inv_args g k (y ∷ xs) = inv_args g k xs
 
-abbrev pub inv_list : (ℕ → Type 0) → List ℕ → Type 0
-inv_list I [] = ⊥
-inv_list I (x ∷ xs) = I x ⊎ inv_list I xs
+abbrev pub inv_node : (ℕ → Value → Type 0) → List gstore-GNode → ℕ → Value → gstore-GNode → Type 0
+inv_node I g k v (App w xs) = inv_args g k xs
+inv_node I g k (tuple us) (GTuple xs) = cov_list I us xs
+inv_node I g k (tuple us) (GVararg xs t) = cov_then I us xs t
+inv_node I g k v x = ⊥
 
-abbrev pub inv_node : (ℕ → Type 0) → List gstore-GNode → ℕ → gstore-GNode → Type 0
-inv_node I g k (App w xs) = inv_args g k xs
-inv_node I g k (GTuple xs) = inv_list I xs
-inv_node I g k (GVararg xs t) = inv_list I xs ⊎ I t
-inv_node I g k n = ⊥
-
-abbrev pub inv_at : ℕ → List gstore-GNode → ℕ → ℕ → Type 0
-inv_at zero g h k = ⊥
-inv_at (suc f) g h k = elim (get_elem? g h) [ | some n ↦ inv_node (λ x. inv_at f g x k) g k n | none ↦ ⊥ ]
+abbrev pub inv_at : ℕ → List gstore-GNode → ℕ → ℕ → Value → Type 0
+inv_at zero g h k v = ⊥
+inv_at (suc f) g h k v = elim (get_elem? g h) [ | some x ↦ inv_node (λ y u. inv_at f g y k u) g k v x | none ↦ ⊥ ]
 
 -- ---- Store premises of completeness (#1230 layer 4c)
 
