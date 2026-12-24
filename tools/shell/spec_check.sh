@@ -103,6 +103,10 @@ for crate in utf8 lexer syntax; do
   mv "$project/src/$crate/specs/Lib.antt" "$project/src/$crate/specs.antt"
   # `Impls.antt` holds a crate's trait impls' specs, which Rattle loads beside the module tree, not in it.
   rm -f "$project/src/$crate/specs/Impls.antt"
+  # `Allows.antt` is the crate's limits (#950), in Rattle's own vocabulary (`RattleDescriptions`), which
+  # only the Rattle compiler has: the spec tools leave it out.
+  rm -f "$project/src/$crate/specs/Allows.antt"
+  sed -i '/^pub mod Allows$/d' "$project/src/$crate/specs.antt"
   cp -r "$root/$(python3 "$root/tools/python/crate_dirs.py" "$crate")/lemmas" "$project/src/$crate/specs/Lemmas"
   # A lemma that leans on Rattle's own library (`Rattle.core`) can't be checked by AnTT alone: leave it
   # out, and say so. The specs, which the spec tools evaluate, don't need the lemmas; Bazel checks them.

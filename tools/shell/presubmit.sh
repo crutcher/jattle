@@ -120,6 +120,7 @@ step "Every check is named with its environment's qualifier (#980)"
 bun tools/typescript/src/check_names.ts || fail "a doc or source names a check without its qualifier: see the expect crate's README"
 bun tools/typescript/src/copies.ts || fail "a file marked copy-of differs from its source: change both (tools/typescript/src/copies.ts)"
 bun tools/typescript/src/crate_tests.ts || fail "a crate has no tests, or PENDING is stale: docs/CRATES.md, \"Tests\" (tools/typescript/src/crate_tests.ts)"
+bun tools/typescript/src/limits.ts || fail "a proved crate doesn't limit what its functions may do: docs/CRATES.md, \"Marks\" (tools/typescript/src/limits.ts)"
 echo "all of them"
 
 step "The proof ledgers check (#369)"
