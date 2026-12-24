@@ -138,7 +138,8 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - **Invariants:** `Keeps R m`, for any step `m : S → X × S`: the end state is `R`-related to the start state. For `R` reflexive and
   transitive, `keeps-ret`, `keeps-throw`, `keeps-bind` and `keeps-each` prove it from the parts, so a
   spec built from these needs no invariant lemma of its own. `Same N` (a measure unchanged) is the
-  commonest `R`, with `same-refl` and `same-trans`.
+  commonest `R`, with `same-refl` and `same-trans`. A relation that changes between a `bind`'s halves: `keeps-bind-het`
+  (`R1` then `R2` gives `R3`, given `R1 ⊆ R3` for a stop and `R1 ; R2 ⊆ R3`), with `keeps-bind-het-step`.
 - **Through a view:** a spec whose outcome type is its own (reval's `Flow`) binds through a view
   `A → Option B` instead of converting to `Step`: `bind_view`, `cons_view` and `each_view`, with
   `keeps-bind-view` and `keeps-each-view`. They compute as the hand-written splits did, so proofs by
