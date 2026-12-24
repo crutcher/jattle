@@ -80,6 +80,34 @@ tpstarts = cumsum([0; tpcounts])[1:end-1]
 tplbs = [bound_code(v.lb) for t in TYPENAMES for v in tparams(t)]
 tpubs = [bound_code(v.ub) for t in TYPENAMES for v in tparams(t)]
 
+# M9 (#1224, 4b): each type name's supertype, as its wrapper declares it, for `instantiate`: either
+# another type name, which must come earlier, applied to arguments, or a declared type
+# (`TYPENAME_SUPER_WRAPPERS[w]` is `NO_WRAPPER`, and `TYPENAME_SUPER_DECLS[w]` holds its index, or
+# `NO_SUPER` for `Any`). An argument is the type name's own parameter `i` (kind 0, value `i`), an `Int`
+# (kind 1), a `Bool` (kind 2) or a declared type (kind 3, its index).
+function super_arg(p, vars)
+    i = findfirst(v -> v === p, vars)
+    i !== nothing && return (0, i - 1)
+    p isa Bool && return (2, Int(p))
+    p isa Int && 0 <= p < 2^32 && return (1, p)
+    p isa DataType && isempty(p.parameters) && return (3, index(p))
+    error("a supertype's argument $p isn't a parameter, a small Int, a Bool or a declared type")
+end
+function super_row(t)
+    b = Base.unwrap_unionall(t.wrapper)
+    s = supertype(b)
+    if s isa DataType && !isempty(s.parameters)
+        k = findfirst(==(s.name), TYPENAMES)
+        k === nothing && error("$(t.name)'s supertype $s has a type name the tables don't hold")
+        k < findfirst(==(t), TYPENAMES) || error("$(t.name)'s supertype's type name comes after it")
+        return (k - 1, NO_SUPER, [super_arg(p, collect(b.parameters)) for p in s.parameters])
+    end
+    (NO_WRAPPER, s === Any ? NO_SUPER : index(s), Tuple{Int, Int}[])
+end
+const SUPER_ROWS = [super_row(t) for t in TYPENAMES]
+tscounts = [length(r[3]) for r in SUPER_ROWS]
+tsstarts = cumsum([0; tscounts])[1:end-1]
+
 # M9 (#1225): the aliases Julia prints a type name's instances by (`AbstractVector{Int64}` for
 # `AbstractArray{Int64, 1}`, as rc1's `show_typealias` finds them among Base's bindings): a binding of Base
 # or Core whose value is `W{…} where …`, for a builtin type name `W`, with one parameter fixed to a small
@@ -145,6 +173,10 @@ table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPEN
 println(io, "/// Type name `w`'s own parameters (#1227), as its wrapper binds them: `TYPENAME_PARAM_COUNTS[w]` of them\n/// from `TYPENAME_PARAM_STARTS[w]` in `TYPENAME_PARAM_LBS` and `TYPENAME_PARAM_UBS`, each bound coded 0 for\n/// `Union{}`, 1 for `Any`, and 2 + `d` for declaration `d`.")
 table("TYPENAME_PARAM_STARTS", tpstarts); table("TYPENAME_PARAM_COUNTS", tpcounts)
 table("TYPENAME_PARAM_LBS", tplbs); table("TYPENAME_PARAM_UBS", tpubs)
+println(io, "/// Type name `w`'s supertype (#1224): type name `TYPENAME_SUPER_WRAPPERS[w]` applied to\n/// `TYPENAME_SUPER_COUNTS[w]` arguments from `TYPENAME_SUPER_STARTS[w]` in `TYPENAME_SUPER_KINDS` and\n/// `TYPENAME_SUPER_VALUES` (kind 0, the type name's own parameter `value`; 1, an `Int`; 2, a `Bool`; 3, a\n/// declared type); or, where the wrapper is `NO_WRAPPER_INDEX`, declaration `TYPENAME_SUPER_DECLS[w]`\n/// (`NO_SUPER` for `Any`).")
+table("TYPENAME_SUPER_WRAPPERS", [r[1] for r in SUPER_ROWS]); table("TYPENAME_SUPER_DECLS", [r[2] for r in SUPER_ROWS])
+table("TYPENAME_SUPER_STARTS", tsstarts); table("TYPENAME_SUPER_COUNTS", tscounts)
+table("TYPENAME_SUPER_KINDS", [a[1] for r in SUPER_ROWS for a in r[3]]); table("TYPENAME_SUPER_VALUES", [a[2] for r in SUPER_ROWS for a in r[3]])
 println(io, "/// How many aliases print builtin type names' instances (#1225): alias `a` is named by `ALIAS_NAMES`, and\n/// stands for type name `ALIAS_WRAPPERS[a]` with parameter `ALIAS_POSITIONS[a]` fixed to the `Int`\n/// `ALIAS_VALUES[a]`, its other parameters in order.\npub const ALIAS_COUNT: usize = $(length(ALIASES));\n")
 table("ALIAS_NAMES", abytes); table("ALIAS_STARTS", astarts); table("ALIAS_LENS", length.(codeunits.(anames)))
 table("ALIAS_WRAPPERS", [r[2] for r in ALIASES]); table("ALIAS_POSITIONS", [r[3] for r in ALIASES]); table("ALIAS_VALUES", [r[4] for r in ALIASES])

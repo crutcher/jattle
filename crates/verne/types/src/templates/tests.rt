@@ -1,0 +1,101 @@
+use super::{builtin_supers, super_template};
+use crate::builtins::{NO_WRAPPER_INDEX, TYPENAME_COUNT, TYPENAME_PARAM_COUNTS};
+use crate::gstore::{GArg, GNode};
+use crate::gmatch::copy_param;
+use crate::instances::same_params;
+use crate::{builtins, Node, Param};
+use expect::{eq, expect_that_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+/// Template `t` with type name `w`'s parameters `ps` put in for its `BVar`s, by hand: the supertype's type
+/// name and parameters. `None` if an argument isn't a parameter or a value.
+fn closed(g: &[GNode], t: u32, n: usize, ps: &[Param]) -> Option<(u32, Vec<Param>)> {
+    let ti = t as usize;
+    if ti >= g.len() {
+        return None;
+    }
+    match &g[ti] {
+        GNode::App(w, xs) => {
+            let mut out: Vec<Param> = Vec::new();
+            for x in xs {
+                match x {
+                    GArg::GTy(k) => {
+                        let ki = *k as usize;
+                        if ki >= g.len() {
+                            return None;
+                        }
+                        match &g[ki] {
+                            GNode::BVar(j) => {
+                                let jj = *j as usize;
+                                if jj >= n || n - 1 - jj >= ps.len() {
+                                    return None;
+                                }
+                                out.push(copy_param(&ps[n - 1 - jj]));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    GArg::GInt(v) => out.push(Param::IntValue(*v)),
+                    GArg::GBool(b) => out.push(Param::BoolValue(*b)),
+                    GArg::GSym(_) => return None,
+                }
+            }
+            Some((*w, out))
+        }
+        _ => None,
+    }
+}
+
+/// Each builtin type name's supertype template, closed at a builtin instance's parameters, gives that
+/// instance's supertype declaration (#1224): `UnitRange{Int64} <: AbstractUnitRange{Int64} <:
+/// OrdinalRange{Int64, Int64} <: AbstractRange{Int64} <: AbstractVector{Int64}`, as Julia 1.14.0-rc1
+/// declares them. `AbstractArray`'s supertype is `Any`, which has no template.
+#[test]
+#[partial]
+fn templates_rebuild_the_builtin_chain() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let store: Vec<Node> = Vec::new();
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        expect_that_pure!(log, supers.len(), eq(TYPENAME_COUNT));
+        expect_that_pure!(log, supers.get(0).copied(), eq(Some(None)));
+        let mut checked: Vec<usize> = Vec::new();
+        for (d, decl) in ds.iter().enumerate() {
+            let w = decl.wrapper as usize;
+            if decl.wrapper == NO_WRAPPER_INDEX || w >= TYPENAME_COUNT || w == 0 {
+                continue;
+            }
+            let Some(&Some(t)) = supers.get(w) else {
+                expect_that_pure!(log, d, eq(usize::MAX));
+                continue;
+            };
+            let n = TYPENAME_PARAM_COUNTS[w] as usize;
+            let Some(sup) = ds.get(decl.sup as usize) else {
+                expect_that_pure!(log, d, eq(usize::MAX));
+                continue;
+            };
+            match closed(&g, t, n, &decl.params) {
+                Some((sw, ps)) => {
+                    expect_that_pure!(log, sw, eq(sup.wrapper));
+                    expect_that_pure!(log, same_params(&store, &ds, &ps, &sup.params), eq(true));
+                    checked.push(d);
+                }
+                None => {
+                    expect_that_pure!(log, d, eq(usize::MAX));
+                }
+            }
+        }
+        expect_that_pure!(log, checked, eq(vec![30usize, 31, 32, 33]));
+        // Interning is idempotent: a second build gives the same handles and grows nothing.
+        let before = g.len();
+        let again = super_template(&mut g, 4);
+        expect_that_pure!(log, Some(again), eq(supers.get(4).copied()));
+        expect_that_pure!(log, g.len(), eq(before));
+        Ok(())
+    }).finish()
+}
