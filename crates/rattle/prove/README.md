@@ -12,6 +12,10 @@ after a check, from a contract, or on a value the prover can evaluate.
 **Not for** a value that may really be the other variant: handle it (`match`, `unwrap_or`), or return
 the error.
 
+**Users:** none yet, ahead of demand (#1120). The first are `Result`s whose `Ok` a contract can state.
+`types_testing`'s `put` and `tup` return `Err` only for a store past `u32`'s range, so a contract
+saying so would let tests `prove_ok()` them in place of `?`.
+
 ## What it offers
 
 ```rust

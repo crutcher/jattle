@@ -65,6 +65,9 @@ source, so they are reviewed with it, and need no file to read.
 | `gens` | `Gen<T>`, generators as values, and the combinators. |
 | the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check` and `check_kept`, which print through a `Recorder`; `check_pure` and `check_kept_pure`, which write a failing case into a runner's `Log` and print nothing (#1016); the pure messages `falsified` and `kept_failure` they share; `falsify`; and the macros `check_all_pure!(log, config; …)`, for a runner's body, and `check_all_io!(config; …)`, through a `Recorder`. |
 
+`check_all_io!` has no users yet: every property now runs in a runner's body (`check_all_pure!`). It
+stays as the `_io` rung, which ADR 0005 keeps for checks that need to print as they go (#1120).
+
 ### `gens`: generators and combinators
 
 `Gen<T>` has one method, `draw(&self, c) -> T`, and a ghost member `gives : Self → T → Type 0`,
