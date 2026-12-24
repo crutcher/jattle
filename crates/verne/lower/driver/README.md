@@ -14,7 +14,7 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   desugar prints `bad`.
 - `run T`: the program `T` (in hex) run through lowering from a new process (`lower::run::
   run_program`, the `difftest` profile's fuel: 100,000 steps a statement today). It prints its outcome as
-  [`driver_outcome_unproved`](../../../../tests/driver/outcome) writes one (`error` for a lowering error,
+  [`driver_outcome`](../../../../tests/driver/outcome) writes one (`error` for a lowering error,
   `outoffuel`; a tuple is `t` and a range `r` and its printed text in hex), then what it printed to
   standard output in hex (`-` for nothing). With a syntax error, the statements before it run first,
   as Julia's `include` runs them (`cli::before_error`): an exception there is the outcome, and

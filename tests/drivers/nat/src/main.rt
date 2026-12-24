@@ -2,41 +2,15 @@
 //! a number in hex, `1` or `0` for a test, or a word such as `none`. The operations are those of
 //! `tools/julia/difftest/nat.jl`.
 
-use driver_unproved::{hex_limbs, hex_word, lines, put_hex_limbs, read_all, words, write_all};
+use driver::{hex_nat, hex_word, lines, low_word, put_nat, read_all, words, write_all};
 use nat::{Nat, Rounding};
-
-fn put_nat(out: &mut Vec<u8>, n: &Nat) {
-    put_hex_limbs(out, &n.to_limbs());
-}
 
 fn put_bool(out: &mut Vec<u8>, b: bool) {
     out.push(if b { b'1' } else { b'0' });
 }
 
-/// A number's bytes, the most significant first, with no leading 0.
-fn bytes_of(n: &Nat) -> Vec<u8> {
-    let limbs = n.to_limbs();
-    let mut out = Vec::new();
-    let mut i = limbs.len();
-    while i > 0 {
-        i -= 1;
-        let mut shift: u32 = 64;
-        while shift > 0 {
-            shift -= 8;
-            let b = ((limbs[i] >> shift) & 255) as u8;
-            if b != 0 || out.len() > 0 {
-                out.push(b);
-            }
-        }
-    }
-    out
-}
-
 fn put_wide(out: &mut Vec<u8>, n: u128) {
-    let mut limbs = Vec::new();
-    limbs.push(n as u64);
-    limbs.push((n >> 64) as u64);
-    put_hex_limbs(out, &limbs);
+    put_nat(out, &Nat::from_u128(n));
 }
 
 fn mode_of(k: u64) -> Rounding {
@@ -108,13 +82,13 @@ fn run(out: &mut Vec<u8>, op: &[u8], a: &Nat, b: &Nat, k: u64) -> bool {
         if k < 2 || k > 62 {
             out.extend_from_slice(b"error");
         } else {
-            match Nat::from_text(&bytes_of(a), k) {
+            match Nat::from_text(&a.to_digits(256), k) {
                 Some(n) => put_nat(out, &n),
                 None => out.extend_from_slice(b"none"),
             }
         }
     } else if op == b"fromdigits" {
-        put_nat(out, &Nat::from_digits(&bytes_of(a), k));
+        put_nat(out, &Nat::from_digits(&a.to_digits(256), k));
     } else if op == b"pow" {
         put_nat(out, &a.pow(k));
     } else if op == b"gcd" {
@@ -151,11 +125,12 @@ fn run(out: &mut Vec<u8>, op: &[u8], a: &Nat, b: &Nat, k: u64) -> bool {
     true
 }
 
-fn arg(args: &Vec<Vec<u64>>, i: usize) -> Vec<u64> {
+/// Argument `i`, or 0 if there are fewer.
+fn arg(args: &Vec<Nat>, i: usize) -> Nat {
     if i < args.len() {
         return args[i].clone();
     }
-    Vec::new()
+    Nat::zero()
 }
 
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
@@ -168,17 +143,15 @@ fn respond(src: &[u8]) -> Vec<u8> {
             continue;
         }
         let op = &line[w[0].0..w[0].1];
-        let mut args: Vec<Vec<u64>> = Vec::new();
+        let mut args: Vec<Nat> = Vec::new();
         for i in 1..w.len() {
-            args.push(hex_limbs(&line[w[i].0..w[i].1]));
+            args.push(hex_nat(&line[w[i].0..w[i].1]));
         }
-        let a = Nat::from_limbs(arg(&args, 0));
+        let a = arg(&args, 0);
         if op == b"round" {
             // round n p mode: `m:e:exact`, with m and e in hex.
-            let p = arg(&args, 1);
-            let m = arg(&args, 2);
-            let p = if p.len() > 0 { p[0] } else { 0 };
-            let mode = if m.len() > 0 { m[0] } else { 0 };
+            let p = low_word(&arg(&args, 1));
+            let mode = low_word(&arg(&args, 2));
             if p == 0 || mode > 3 {
                 out.extend_from_slice(b"error");
             } else {
@@ -195,8 +168,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
             put_nat(&mut out, &a.mul_small_add(f, t));
         } else {
             let second = arg(&args, 1);
-            let k = if second.len() > 0 { second[0] } else { 0 };
-            if !run(&mut out, op, &a, &Nat::from_limbs(second), k) {
+            if !run(&mut out, op, &a, &second, low_word(&second)) {
                 out.extend_from_slice(b"unknown");
             }
         }

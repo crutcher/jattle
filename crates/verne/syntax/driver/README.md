@@ -3,7 +3,7 @@
 Runs [`syntax`](..)'s checks on lines of standard input, for the differential test against
 JuliaSyntax ([`tools/python/difftest.py`](../../../../tools/python/difftest.py) `syntax`). The checks are proved; this
 driver is unproved because it only reads and writes, through
-[`driver_unproved`](../../../../tests/driver)'s IO helpers.
+[`driver`](../../../../tests/driver)'s IO helpers.
 
 ## Running it
 

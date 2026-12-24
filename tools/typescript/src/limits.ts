@@ -19,6 +19,7 @@ export const HOSTS: Record<string, Record<string, string>> = {
   "crates/rattle/fuzz": { host: "reads the clock, the arguments and files, and writes" },
   "crates/verne/cli": { interpret_deep: "starts a thread for its 1 GiB stack" },
   "crates/verne/cli/verne": { home_tags: "reads the file system and HOME" },
+  "tests/driver": { read_all: "reads standard input", write_all: "writes to standard output" },
 };
 
 const BOUNDED = new Set(["no_more", "heap_aborts", "fallible_allocations", "allocations"]);

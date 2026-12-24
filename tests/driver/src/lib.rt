@@ -1,186 +1,107 @@
 //! What the test drivers share: reading all of standard input, writing to standard output, splitting
-//! lines into words, and numbers in hex as limbs of 64 bits, the lowest first.
+//! lines into words (`testfiles`' `lines` and `words`), and numbers and bytes in hex, through `Nat`'s proved text.
 
-use std::io;
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
 
+use nat::Nat;
+use show::digit_char;
+use std::io::{self, Read};
+
+pub use testfiles::{lines, words};
+
+ghost { from Rattle.std.specs.System.Io use Own, WritesOn };
+ghost { use Rattle.nat.specs as ns };
 
 /// All of standard input, or `None` if a read fails.
+#[partial]
+#[unconfined]
 pub fn read_all() -> Option<Vec<u8>> {
     let mut src: Vec<u8> = Vec::new();
-    let mut buffer: Vec<u8> = Vec::zeroed(1 << 16);
-    loop {
-        let Ok(count) = io::read(0, &mut buffer) else {
-            return None
-        };
-        if count == 0 {
-            return Some(src);
-        }
-        src.extend_from_slice(&buffer[..count]);
+    match io::stdin().read_to_end(&mut src) {
+        Ok(_) => Some(src),
+        Err(_) => None,
     }
 }
 
-/// Writes all of `bytes` to standard output. False if a write fails.
-pub fn write_all(bytes: &[u8]) -> bool {
-    let mut waiting: &[u8] = bytes;
-    while waiting.len() > 0 {
-        let Ok(count) = io::write(1, waiting) else {
-            return false
-        };
-        if count == 0 {
-            // A write of nothing would never finish.
-            return false;
-        }
-        waiting = &waiting[count..];
-    }
-    true
+/// Writes all of `bytes` to standard output. False if a write fails or takes nothing.
+#[partial]
+#[unconfined]
+pub fn write_all(bytes: &[u8]) -> bool
+    always io { Own (λ calls. (left : List ℕ) × WritesOn 1 bytes.now io.old calls left) io.log }
+    ensures io { result ≡ true → WritesOn 1 bytes.now io.old io.new [] }
+{
+    io::write_all(1, bytes).is_ok()
 }
 
-/// The words of `line`, split at spaces, as ranges `(start, end)`.
-pub fn words(line: &[u8]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < line.len() {
-        while i < line.len() && line[i] == b' ' {
-            i += 1;
-        }
-        let start = i;
-        while i < line.len() && line[i] != b' ' {
-            i += 1;
-        }
-        if start < i {
-            out.push((start, i));
-        }
+/// The number that `text` is in hex, digits in either case. Panics if it isn't one, so that a malformed
+/// operand stops the driver instead of giving a wrong number.
+pub fn hex_nat(text: &[u8]) -> Nat
+    ensures { ns.read 16 text.now ≡ Some result }
+    panics_only_if { ns.read 16 text.now ≡ None }
+{
+    match Nat::from_text(text, 16) {
+        Some(n) => n,
+        None => panic!("an operand isn't a number in hex"),
     }
-    out
 }
 
-/// The lines of `src`, as ranges `(start, end)` without their `\n`.
-pub fn lines(src: &[u8]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < src.len() {
-        if src[i] == b'\n' {
-            out.push((start, i));
-            start = i + 1;
-        }
-        i += 1;
+/// The lowest 64 bits of `n`.
+pub fn low_word(n: &Nat) -> u64
+    ensures { result ≡ n.now % 2 ^ 64 }
+{
+    match n.low_bits(64).to_u64() {
+        Some(w) => w,
+        None => 0,
     }
-    if start < src.len() {
-        out.push((start, src.len()));
-    }
-    out
 }
 
-fn hex_digit(c: u8) -> u64 {
-    if c >= b'0' && c <= b'9' {
-        return (c - b'0') as u64;
-    }
-    if c >= b'a' && c <= b'f' {
-        return (c - b'a') as u64 + 10;
-    }
-    if c >= b'A' && c <= b'F' {
-        return (c - b'A') as u64 + 10;
-    }
-    0
-}
-
-/// A number in hex, as limbs of 64 bits, the lowest first.
-pub fn hex_limbs(text: &[u8]) -> Vec<u64> {
-    let mut limbs = Vec::new();
-    let mut end = text.len();
-    while end > 0 {
-        let start = if end > 16 { end - 16 } else { 0 };
-        let mut limb: u64 = 0;
-        let mut i = start;
-        while i < end {
-            limb = (limb << 4) | hex_digit(text[i]);
-            i += 1;
-        }
-        limbs.push(limb);
-        end = start;
-    }
-    limbs
+/// The lowest 64 bits of a number in hex.
+pub fn hex_word(text: &[u8]) -> u64
+    ensures { (n : ℕ) × (ns.read 16 text.now ≡ Some n) × (result ≡ n % 2 ^ 64) }
+    panics_only_if { ns.read 16 text.now ≡ None }
+{
+    low_word(&hex_nat(text))
 }
 
 /// The bytes of a number in hex, the most significant first: how difftest writes a text. A text
 /// never starts with a zero byte, so `0` is the empty text.
-pub fn hex_text(hex: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    if (hex.len() == 1) && (hex[0] == 48) {
-        return out;
-    }
-    let mut i = 0;
-    if hex.len() % 2 == 1 {
-        out.push(hex_digit(hex[0]) as u8);
-        i = 1;
-    }
-    while i + 1 < hex.len() {
-        out.push((hex_digit(hex[i]) * 16 + hex_digit(hex[i + 1])) as u8);
-        i += 2;
-    }
-    out
+pub fn hex_text(hex: &[u8]) -> Vec<u8>
+    ensures { ns.read 16 hex.now ≡ Some (ns.of_digits 256 result) }
+    ensures leading { ns.Leading result }
+    panics_only_if { ns.read 16 hex.now ≡ None }
+{
+    hex_nat(hex).to_digits(256)
 }
 
-/// Bytes in hex, two digits each.
+/// Writes `n` in hex, with no leading zeros, and `0` for zero.
+pub fn put_nat(out: &mut Vec<u8>, n: &Nat)
+    ensures { (text : List ℕ) × (out.new ≡ out.old ++ text) × (ns.read 16 text ≡ Some n.now) }
+{
+    out.extend_from_slice(&n.to_text(16));
+}
+
+/// Writes a word in hex, with no leading zeros, and `0` for zero.
+pub fn put_word(out: &mut Vec<u8>, w: u64)
+    ensures { (text : List ℕ) × (out.new ≡ out.old ++ text) × (ns.read 16 text ≡ Some w) }
+{
+    put_nat(out, &Nat::from_u64(w));
+}
+
+/// Writes bytes in hex, two digits each.
 pub fn put_hex_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     for &c in bytes {
-        out.push(HEX[(c / 16) as usize]);
-        out.push(HEX[(c % 16) as usize]);
-    }
-}
-
-/// A word in hex, which must fit in 64 bits.
-pub fn hex_word(text: &[u8]) -> u64 {
-    let limbs = hex_limbs(text);
-    if limbs.len() == 0 {
-        return 0;
-    }
-    limbs[0]
-}
-
-const HEX: &[u8] = b"0123456789abcdef";
-
-/// Writes limbs, the lowest first, in hex with no leading zeros.
-pub fn put_hex_limbs(out: &mut Vec<u8>, limbs: &[u64]) {
-    let mut top = limbs.len();
-    while top > 0 && limbs[top - 1] == 0 {
-        top -= 1;
-    }
-    if top == 0 {
-        out.push(b'0');
-        return;
-    }
-    let mut started = false;
-    let mut i = top;
-    while i > 0 {
-        i -= 1;
-        let mut shift: u32 = 64;
-        while shift > 0 {
-            shift -= 4;
-            let d = ((limbs[i] >> shift) & 15) as usize;
-            if d != 0 || started {
-                out.push(HEX[d]);
-                started = true;
-            }
-        }
+        out.push(digit_char(c / 16, 16));
+        out.push(digit_char(c % 16, 16));
     }
 }
 
 /// Writes `n` in decimal.
-pub fn put_number(out: &mut Vec<u8>, n: usize) {
-    let mut digits: Vec<u8> = Vec::new();
-    let mut left = n;
-    loop {
-        digits.push(b'0' + (left % 10) as u8);
-        left /= 10;
-        if left == 0 {
-            break;
-        }
-    }
-    while let Some(d) = digits.pop() {
-        out.push(d);
-    }
+pub fn put_number(out: &mut Vec<u8>, n: usize)
+    ensures { (text : List ℕ) × (out.new ≡ out.old ++ text) × (ns.read 10 text ≡ Some n) }
+{
+    out.extend_from_slice(&Nat::from_u64(n as u64).to_text(10));
 }
 
 #[cfg(test)]
