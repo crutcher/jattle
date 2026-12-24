@@ -25,6 +25,7 @@ export const HOMES: Record<string, string> = {
 
 /** Crates without tests yet (#1189). */
 export const PENDING: string[] = [
+  "crates/math/nat/fuzz", // the layer that shrinks finds adds its tests (#124)
 ];
 
 export type Pkg = { pkg: string; build: string; src: string };

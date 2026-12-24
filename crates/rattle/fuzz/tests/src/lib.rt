@@ -1,0 +1,163 @@
+//! `fuzz`'s own tests: a session finds a false law and stops at its budget, and the command line reads
+//! as it says. They live in a package of their own because they use `expect`, whose tests use `check`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+#[cfg(test)]
+mod tests {
+    use check::{falsify, word, Choices, Config, Property};
+    use expect::{contains_substring, eq, none, some, verify_that_pure};
+    use fuzz::options::{decimal, parse, Budget, Options, DEFAULT_SECONDS};
+    use fuzz::session::{Effect, Session};
+    use testkit::{Env, Failure, Log, Rng, Text};
+
+    /// Fails for one word in a thousand.
+    struct RarelyFails;
+
+    impl Property for RarelyFails {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let x = word(c, 0, 999999);
+            why.push(b"x = ");
+            why.push_decimal(x);
+            x < 999000
+        }
+    }
+
+    /// Always holds.
+    struct Holds;
+
+    impl Property for Holds {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            word(c, 0, 9);
+            true
+        }
+    }
+
+    /// Runs a session to its end, a millisecond a case, and gives all that it said.
+    fn said<P: Property>(p: &P, session: &mut Session) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut millis: u64 = 0;
+        while let Some(case) = session.next(millis) {
+            for effect in session.run(p, case) {
+                match effect {
+                    Effect::Say(bytes) => out.extend_from_slice(&bytes),
+                }
+            }
+            millis = millis.saturating_add(1);
+        }
+        for effect in session.summary(millis) {
+            match effect {
+                Effect::Say(bytes) => out.extend_from_slice(&bytes),
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[partial]
+    fn finds_what_check_finds() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let mut session = Session::new(b"RarelyFails", Budget { cases: Some(100000), seconds: None }, 7);
+            let out = said(&RarelyFails, &mut session);
+            verify_that_pure!(session.is_clean(), eq(false))?;
+            // `check` with the same seed first fails on the same case.
+            let mut expected = Text::new();
+            expected.push(b"RarelyFails fails (seed 7, case ");
+            match falsify(&RarelyFails, Config { cases: 100000, seed: 7 }) {
+                Some((_, k)) => expected.push_decimal(k),
+                None => {}
+            }
+            expected.push(b")");
+            verify_that_pure!(out, contains_substring(expected.bytes()))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn stops_at_its_budget() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let mut by_cases = Session::new(b"Holds", Budget { cases: Some(50), seconds: Some(1) }, 1);
+            verify_that_pure!(said(&Holds, &mut by_cases), contains_substring(b"Holds: held for 50 cases"))?;
+            verify_that_pure!(by_cases.is_clean(), eq(true))?;
+            // A millisecond a case.
+            let mut by_time = Session::new(b"Holds", Budget { cases: Some(5000), seconds: Some(2) }, 1);
+            verify_that_pure!(said(&Holds, &mut by_time), contains_substring(b"Holds: held for 2000 cases"))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// What `parse` makes of `args`, with the targets `A` and `B`.
+    fn parsed(args: &[&[u8]]) -> Result<Options, Text> {
+        let mut owned: Vec<Vec<u8>> = Vec::new();
+        for &arg in args {
+            owned.push(arg.to_vec());
+        }
+        let names: [&[u8]; 2] = [b"A", b"B"];
+        parse(&owned, &names)
+    }
+
+    /// The error that `parse` gives, or nothing.
+    fn error(args: &[&[u8]]) -> Vec<u8> {
+        match parsed(args) {
+            Ok(_) => Vec::new(),
+            Err(message) => message.bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn reads_the_command_line() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            match parsed(&[b"B", b"--cases", b"12", b"--seed", b"9"]) {
+                Ok(options) => {
+                    verify_that_pure!((options.wants(b"A"), options.wants(b"B")), eq((false, true)))?;
+                    verify_that_pure!(options.budget.cases, some(eq(12)))?;
+                    verify_that_pure!(options.budget.seconds, none())?;
+                    verify_that_pure!((options.seed, options.list), eq((9, false)))?;
+                }
+                Err(_) => return Err(Failure::message(b"it doesn't parse")),
+            }
+            match parsed(&[]) {
+                Ok(options) => {
+                    verify_that_pure!((options.wants(b"A"), options.wants(b"B")), eq((true, true)))?;
+                    verify_that_pure!(options.budget.cases, none())?;
+                    verify_that_pure!(options.budget.seconds, some(eq(DEFAULT_SECONDS)))?;
+                    verify_that_pure!((options.seed, options.list), eq((1, false)))?;
+                }
+                Err(_) => return Err(Failure::message(b"it doesn't parse")),
+            }
+            verify_that_pure!(error(&[b"C"]), contains_substring(b"is named C"))?;
+            verify_that_pure!(error(&[b"--seed"]), contains_substring(b"needs a value after it"))?;
+            verify_that_pure!(error(&[b"--cases", b"-1"]), contains_substring(b"a whole number after it, not -1"))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn reads_decimals() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            verify_that_pure!(decimal(b"0"), some(eq(0)))?;
+            verify_that_pure!(decimal(b"18446744073709551615"), some(eq(0xffff_ffff_ffff_ffff)))?;
+            verify_that_pure!(decimal(b"18446744073709551616"), none())?;
+            verify_that_pure!(decimal(b""), none())?;
+            verify_that_pure!(decimal(b"1x"), none())?;
+            Ok(())
+        }).finish()
+    }
+}

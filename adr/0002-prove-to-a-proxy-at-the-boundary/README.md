@@ -45,3 +45,4 @@ backed by **aggressive tests** that run it against the real system.
 | [0001](0001-verne-binary.md) | `verne FILE` and the OS | `cli::session` (pseudo-main) and its effects | `cli/verne`'s `main` |
 | [0002](0002-test-host.md) | a test's output and status | `testkit`'s `Log` and `Failure` | `Log::finish` |
 | [0003](0003-bench-clock.md) | a benchmark program and the monotonic clock | `bench::session` (`ask` and `tell`) | `bench`'s `host` |
+| [0004](0004-fuzz-binary.md) | a fuzz binary and the OS | `fuzz`'s `options` and `session`, and its `Effect`s | `fuzz::host` |

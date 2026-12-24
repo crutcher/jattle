@@ -1,0 +1,160 @@
+//! A fuzz binary's command line: which targets to run, for how long, and from which seed.
+
+use testkit::Text;
+
+ghost { from RattleGenerated.Prelude use ⊤ };
+
+/// How long a target runs when the command line gives no budget, in seconds.
+pub const DEFAULT_SECONDS: u64 = 10;
+
+/// When a target stops: after `cases` cases or `seconds` seconds, whichever comes first. `None` is no
+/// limit.
+#[derive(Clone, Copy)]
+pub struct Budget {
+    pub cases: Option<u64>,
+    pub seconds: Option<u64>,
+}
+
+impl Budget {
+    /// Whether a target that has run `ran` cases in `millis` milliseconds is to stop.
+    pub fn is_spent(&self, ran: u64, millis: u64) -> bool
+        ensures { result ≡ specs.spent self.now ran millis }
+    {
+        let by_cases = match self.cases {
+            Some(cases) => cases <= ran,
+            None => false,
+        };
+        let by_time = match self.seconds {
+            Some(seconds) => seconds <= millis / 1000,
+            None => false,
+        };
+        by_cases | by_time
+    }
+}
+
+/// What a command line asks for.
+#[derive(Drop)]
+pub struct Options {
+    /// The targets to run. Empty means every one.
+    pub targets: Vec<Vec<u8>>,
+    pub budget: Budget,
+    pub seed: u64,
+    /// `--list`: name the targets, and run none.
+    pub list: bool,
+}
+
+impl Options {
+    /// Whether the target `name` is to run.
+    pub fn wants(&self, name: &[u8]) -> bool {
+        self.targets.len() == 0 || is_among(&self.targets, name)
+    }
+}
+
+fn is_among(names: &[Vec<u8>], name: &[u8]) -> bool {
+    for one in names {
+        if one.as_slice() == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// `digits` as a decimal number, or `None` if it is empty, has another byte, or is above `u64::MAX`.
+pub fn decimal(digits: &[u8]) -> Option<u64> {
+    if digits.len() == 0 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &digit in digits {
+        if digit < b'0' || b'9' < digit {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((digit - b'0') as u64)?;
+    }
+    Some(value)
+}
+
+/// An option that takes a value, which is the next argument.
+#[derive(Clone, Copy)]
+enum Flag {
+    Cases,
+    Seconds,
+    Seed,
+}
+
+/// The option that `arg` names, if it takes a value.
+fn flag(arg: &[u8]) -> Option<Flag> {
+    if arg == b"--cases" {
+        return Some(Flag::Cases);
+    }
+    if arg == b"--seconds" {
+        return Some(Flag::Seconds);
+    }
+    if arg == b"--seed" {
+        return Some(Flag::Seed);
+    }
+    None
+}
+
+/// `before`, then `arg`.
+fn message(before: &[u8], arg: &[u8]) -> Text {
+    let mut out = Text::new();
+    out.push(before);
+    out.push(arg);
+    out
+}
+
+/// Whether `name` is one of `names`.
+fn is_target(names: &[&[u8]], name: &[u8]) -> bool {
+    for &one in names {
+        if one == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads `args`, the arguments after the program's name, for a binary whose targets are `names`. The
+/// error says what is wrong. With neither `--cases` nor `--seconds`, a target runs for
+/// `DEFAULT_SECONDS`; an option given twice counts the last time.
+pub fn parse(args: &[Vec<u8>], names: &[&[u8]]) -> Result<Options, Text> {
+    let mut options = Options {
+        targets: Vec::new(),
+        budget: Budget { cases: None, seconds: None },
+        seed: 1,
+        list: false,
+    };
+    // The option that the next argument is the value of.
+    let mut waiting: Option<Flag> = None;
+    for arg in args {
+        if let Some(which) = waiting {
+            waiting = None;
+            let Some(value) = decimal(arg) else {
+                return Err(message(b"an option needs a whole number after it, not ", arg))
+            };
+            match which {
+                Flag::Cases => options.budget.cases = Some(value),
+                Flag::Seconds => options.budget.seconds = Some(value),
+                Flag::Seed => options.seed = value,
+            }
+        } else if let Some(which) = flag(arg) {
+            waiting = Some(which);
+        } else if arg.as_slice() == b"--list" {
+            options.list = true;
+        } else if is_target(names, arg) {
+            options.targets.push(arg.to_vec());
+        } else {
+            return Err(message(b"no target or option is named ", arg));
+        }
+    }
+    if waiting.is_some() {
+        return Err(message(b"the last option needs a value after it", b""));
+    }
+    if options.budget.cases.is_none() && options.budget.seconds.is_none() {
+        options.budget.seconds = Some(DEFAULT_SECONDS);
+    }
+    Ok(options)
+}
+
+/// How to call the binary.
+pub const USAGE: &[u8] = b"usage: FUZZ [TARGET...] [--seconds N] [--cases N] [--seed N] [--list]\n";

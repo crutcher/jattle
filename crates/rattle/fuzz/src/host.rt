@@ -1,0 +1,105 @@
+//! The host of a fuzz binary: it reads the arguments and the clock, runs a session's loop, and performs
+//! its effects (ADR 0002, case 0004).
+//! What to run and what to say is `options`' and `session`'s, which do no I/O.
+
+use crate::options::{parse, Options, USAGE};
+use crate::session::{Effect, Session};
+use check::Property;
+use std::env;
+use std::io;
+use std::time::Instant;
+
+/// Writes all of `bytes` to `file`. False if a write fails, or takes nothing.
+#[partial]
+#[unconfined]
+fn write_all(file: u32, bytes: &[u8]) -> bool {
+    let mut waiting: &[u8] = bytes;
+    while waiting.len() > 0 {
+        let Ok(count) = io::write(file, waiting) else {
+            return false
+        };
+        if count == 0 {
+            return false;
+        }
+        waiting = waiting.split_at(count).1;
+    }
+    true
+}
+
+/// Performs `effects` in order.
+#[partial]
+#[unconfined]
+fn perform(effects: Vec<Effect>) {
+    for effect in effects {
+        match effect {
+            Effect::Say(bytes) => {
+                write_all(2, &bytes);
+            }
+        }
+    }
+}
+
+/// Milliseconds since `start`. A clock that can't be read counts as the end of time, so that a budget
+/// in seconds still ends.
+#[partial]
+#[unconfined]
+fn millis_since(start: &Option<Instant>) -> u64 {
+    let Some(start) = start else {
+        return u64::MAX
+    };
+    match Instant::try_now() {
+        Ok(now) => {
+            let millis = now.duration_since(*start).as_millis();
+            if millis < u64::MAX as u128 { millis as u64 } else { u64::MAX }
+        }
+        Err(_) => u64::MAX,
+    }
+}
+
+/// Reads the command line of a binary whose targets are `names`. An `Err` is the exit status to stop
+/// with: 0 after `--list`, and 2 when the command line is wrong.
+#[partial]
+#[unconfined]
+pub fn start(names: &[&[u8]]) -> Result<Options, u8> {
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    let mut arguments = env::args();
+    arguments.next_bytes();
+    while let Some(argument) = arguments.next_bytes() {
+        args.push(argument.to_vec());
+    }
+    match parse(&args, names) {
+        Ok(options) => {
+            if options.list {
+                for &name in names {
+                    write_all(1, name);
+                    write_all(1, b"\n");
+                }
+                return Err(0);
+            }
+            Ok(options)
+        }
+        Err(message) => {
+            write_all(2, message.bytes());
+            write_all(2, b"\n");
+            write_all(2, USAGE);
+            Err(2)
+        }
+    }
+}
+
+/// Runs the target `name`, whose property is `p`, until its budget is spent or it fails. Whether it
+/// held.
+#[partial]
+#[unconfined]
+pub fn run<P: Property>(name: &[u8], p: &P, options: &Options) -> bool {
+    let start = match Instant::try_now() {
+        Ok(now) => Some(now),
+        Err(_) => None,
+    };
+    let mut session = Session::new(name, options.budget, options.seed);
+    while let Some(case) = session.next(millis_since(&start)) {
+        perform(session.run(p, case));
+    }
+    perform(session.summary(millis_since(&start)));
+    session.is_clean()
+}
