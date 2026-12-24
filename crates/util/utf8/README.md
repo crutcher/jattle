@@ -28,6 +28,9 @@ rest) as `Rattle.utf8.specs.Lemmas.Utf8`.
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): each width of character (ASCII, `é`, `€`, an emoji), each way one
+  is invalid (a lone continuation, a byte no form starts with, an overlong form, a surrogate, a
+  character cut short), `valid_text`, and the parts (`wanted`, `least`, `is_scalar`).
 - **Proofs:** every function is proved equal to its spec when the crate is built
   (`bazel build //crates/util/utf8`); the loops of `continuations`, `accumulate` and `valid_text` by
   their invariants (`proofs/Invariants.antt`) and `proofs/Lib.antt`'s answers. `tools/shell/spec_check.sh`
