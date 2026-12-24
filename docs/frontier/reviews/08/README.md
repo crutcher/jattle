@@ -26,12 +26,14 @@ scratchpad; each script regenerates them.
 | `probes/pow917.jl`, `probes/pow_ranges.jl` | Catch-up: #917's fix, on the patched build and evaluated into rc1, against the model with every site fused; how far `x^n` is from the nearest `Float64` by the range of the result | `out/catchup.txt` |
 | `julia-versions.md` (catch-up) | The upstream-bug table brought level with #245; every reproducer on 1.13.5, rc1, the nightly and the patched build; the corpus at `-O1` and on the patched build | `out/catchup.txt` |
 
-To rerun everything (about 15 minutes on a loaded machine, apart from the SSE2 run of `p4.jl`):
+To rerun everything (about 15 minutes on a loaded machine, apart from the SSE2 run of `p4.jl`). The scripts run `julia
++1.14.0-rc1` through juliaup unless `JULIA_RC1` names another; `run_probes.sh` also needs `JULIA_NIGHTLY` (the
+2026-12-23 nightly) and `JULIA_1_12` (1.12.6):
 
 ```bash
 S=$(mktemp -d); R=docs/frontier/reviews/08
 $R/run_reductions.sh $S/red && python3 -I $R/analyse_reductions.py $S/red
-$R/run_probes.sh $S/probes
+JULIA_NIGHTLY=/path/to/nightly/julia JULIA_1_12=/path/to/julia-1.12.6 $R/run_probes.sh $S/probes
 OUT=$S/drift JOBS=6 $R/drift.sh rc1 nice -n 19 taskset -c 16-31 julia +1.14.0-rc1
 python3 -I $R/pow_model.py gen 1000000 793 > $S/in.txt
 julia +1.14.0-rc1 --startup-file=no $R/pow_julia.jl $S/in.txt > $S/out.txt
