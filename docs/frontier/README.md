@@ -84,6 +84,7 @@ Next is a gap that is already open:
 | [09](rfcs/09-foreign-surface-and-text.md) | The foreign surface: a ledger, Julia's `Char`, one Unicode crate, a regex subset | `Char` **now** (#744); the rest by M10 | near zero | a `Value` change under every printer |
 | [10](rfcs/10-performance-runway.md) | A performance runway that keeps the contracts | stage 0 now | a short stack of PRs | — (the rules matter more than the speed) |
 | [11](rfcs/11-proofs-about-programs.md) | Proofs about Julia programs, and the specs as a published semantics | after 04 | a demonstrator | the horizon drifts out of reach as the gap widens |
+| [12](rfcs/12-limits-and-profiles.md) | Limits and profiles: Verne's own bounds as one record, set per target, hidden from Julia (added 2026-12-24) | before #1235, with 01 and 02 | the record and one consumer | bounds keep drifting apart, and a layer refuses what the one before it admits |
 
 ### Order
 
