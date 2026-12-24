@@ -3,7 +3,7 @@ mod Run ⦃this_target : ThisTarget⦄ where
 
 -- A lowered run (#335, layer 3): a statement lowers unless resolution reports an error, and the run
 -- goes on from where each statement left it.
-from Rattle.lower.crate.needs use run-lower_stmt_warns-returns-clause-defines-goal, run-run_one-returns-in-Err-goal, run-run_one-returns-goal, run-lower_stmt_warns-returns-goal, run-lower_stmt_warns-returns-clause-bodies-goal,
+from Rattle.lower.crate.needs use run-lower_stmt_warns-returns-clause-defines-goal, run-begin_one-returns-in-Err-goal, run-begin_one-returns-goal, run-lower_stmt_warns-returns-goal, run-lower_stmt_warns-returns-clause-bodies-goal,
     run-lower_stmt_warns-returns-clause-warns-goal, run-run_stmts-returns-in-Stop-goal, run-run_stmts-loop-k-preserved-goal, run-run_stmts-returns-in-Stop-2-goal,
     run-run_stmts-loop-rest-preserved-goal,
 from Rattle.eval.specs.Process use emit, uncaught, emit_all
@@ -17,7 +17,7 @@ from Rattle.ast.specs.Lemmas.Spine use spine-apply
 from std.List use ◌∷◌, ◌++◌, [], reverse
 from std.Bool use cond, true, false
 from native.List use length
-from Prim.Native.Nat use ◌≤◌
+from Prim.Native.Nat use ◌≤◌, ◌+◌, ◌-◌
 from std.Path use refl
 from Rattle.base.specs use Value
 from Rattle.eval.specs.Process use Process, with_bodies
@@ -46,6 +46,14 @@ from Rattle.lower.specs.Scopes use resolve, Res, State, Error
 from Rattle.lower.specs.Lower use lower, lower_at, defs_at
 from Rattle.lower.specs.Desugar use has_def
 use Rattle.lower.specs.Run as rn
+from Rattle.lower.specs.Lemmas.Pause use next-none, run_code-closed, between-taken, inside-taken
+from Rattle.eval.specs.Lemmas.Trace use after, after_s
+from Rattle.eval.specs.EvalIr use with_process
+from std.List use append-nil
+from Rattle.eval.specs.EvalIr use s_run, s_walk, room, start_at, entry, as_moved, going, stopped, Machine, State as MState
+from Rattle.eval.specs.Lemmas.Machine use s_run-split, then_run
+from Rattle.lower.crate.needs use run-next_statement-returns-in-Some-goal, run-next_statement-returns-goal, run-move_on-returns-then-m-moves-goal,
+    run-move_on-returns-goal, run-run_one-returns-goal, run-take_trace-returns-goal
 
 -- `lower_stmt`, `stmt_bodies` and `stmt_warns` with the resolution named, so that no tactic unfolds
 -- `resolve`.
@@ -205,20 +213,8 @@ pub run_one-lowered : (fuel : ℕ) (e : Expr) (p : Process) (ci : CodeInfo) (q :
   → rn.run_one fuel e p ≡ rn.ended_of q
 run_one-lowered fuel e p ci q l r = ap (rn.after_lower fuel e p) l ∙ ap rn.ended_of r
 
--- The bodies after a statement are none only if there were none before.
-pub next_bodies-none : (b : Option (List CodeInfo)) (d : Bool) (xs : List CodeInfo) → rn.next_bodies b d xs ≡ none → b ≡ none
-next_bodies-none none d xs e = refl
-next_bodies-none (some bs) d xs e = absurd (grind (e))
-
--- `run_code` doesn't see the process's own bodies: with none to run, the process has none; with some,
--- they replace its own.
-pub run_code-bodies : (fuel : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (P : Process) → (bs ≡ none → Process.bodies P ≡ none)
-  → rn.run_code fuel ci bs (with_bodies none P) ≡ rn.run_code fuel ci bs P
-run_code-bodies fuel ci none P nob = grind (nob refl)
-run_code-bodies fuel ci (some bs) P nob = refl
-
-pub run-run_one-returns-in-Err {𝓁} : run-run_one-returns-in-Err-goal {𝓁}
-run-run_one-returns-in-Err known =
+pub run-begin_one-returns-in-Err {𝓁} : run-begin_one-returns-in-Err-goal {𝓁}
+run-begin_one-returns-in-Err known =
   let e = known.args.e in
   let p = known.args.p in
   let dr = known.deref-2.result.now in
@@ -234,8 +230,8 @@ run-run_one-returns-in-Err known =
       ∙ sym known.lower_stmt_warns-res.ensures.value ∙ known.in-Err.is in
   sym (run_one-unlowered known.args.fuel e p known.in-Err.field-0 lo)
 
-pub run-run_one-returns {𝓁} : run-run_one-returns-goal {𝓁}
-run-run_one-returns known =
+pub run-begin_one-returns {𝓁} : run-begin_one-returns-goal {𝓁}
+run-begin_one-returns known =
   let p = known.args.p in
   let e = known.args.e in
   let fuel = known.args.fuel in
@@ -262,27 +258,18 @@ run-run_one-returns known =
   let pb : known.fields_of-p1.bodies ≡ Process.bodies p = grind only (known.fields_of-p1.is, known.emit_logs.ensures.value) in
   let D = has_def (desugar e) in
   let BS = rn.next_bodies (Process.bodies p) D (rn.stmt_bodies N K e) in
-  let bs : known.next_bodies-bs.result ≡ BS =
-    known.next_bodies-bs.ensures.value
+  let bs : known.next_bodies-bodies.result ≡ BS =
+    known.next_bodies-bodies.ensures.value
       ∙ ap (λ b. rn.next_bodies b known.lower_stmt_warns-res.result.3 R1) (known.swap.ensures.value ∙ pb)
       ∙ ap (λ d. rn.next_bodies (Process.bodies p) d R1) known.lower_stmt_warns-res.ensures.defines
       ∙ ap (λ y. rn.next_bodies (Process.bodies p) D y) r1 in
-  let rc1 : known.run_code-r.result ≡ rn.run_code fuel ci known.next_bodies-bs.result (with_bodies none E) =
-    grind only (known.run_code-r.ensures.value, known.fields_of-p1.is, known.swap.ensures.unnamed-2) in
-  let nob : BS ≡ none → Process.bodies P1 ≡ none = λ z. next_bodies-none (Process.bodies p) D (rn.stmt_bodies N K e) z in
-  let rc : known.run_code-r.result ≡ rn.run_code fuel ci BS P1 =
-    rc1 ∙ ap (λ b. rn.run_code fuel ci b (with_bodies none E)) bs ∙ ap (λ q. rn.run_code fuel ci BS (with_bodies none q)) pe
-      ∙ run_code-bodies fuel ci BS P1 nob in
-  let l = run_one-lowered fuel e p ci known.run_code-r.result lo (sym rc) in
-  elim known.match-r.branch [
-    | inl way ↦ grind only (l, way.in-OutOfFuel.is, way.r-is, way.value-is)
-    | inr way ↦ elim way.match-r-in-Finished.branch [
-        | inl w ↦
-            grind only (l, way.in-Finished.is, way.r-is, w.in-Thrown.is, w.fields_of-ended.is, w.push.ensures.value,
-              w.clone.ensures.value, w.value-is, way.value-is)
-        | inr w ↦ grind only (l, way.in-Finished.is, way.r-is, w.in-Ok-r.is, w.r-is, w.value-is, way.value-is)
-      ]
-  ]
+  let nob : BS ≡ none → Process.bodies P1 ≡ none = λ z. next-none (Process.bodies p) D (rn.stmt_bodies N K e) z in
+  let st0 : known.begin-state.result ≡ start_at 1 (entry ci (with_bodies none E)) =
+    grind only (known.begin-state.ensures.value, known.fields_of-p1.is, known.swap.ensures.unnamed-2) in
+  let st : known.begin-state.result ≡ start_at 1 (entry ci (with_bodies none P1)) = st0 ∙ ap (λ q. start_at 1 (entry ci (with_bodies none q))) pe in
+  let whole = run_one-lowered fuel e p ci (rn.run_code fuel ci BS P1) lo refl ∙ ap rn.ended_of (run_code-closed fuel ci BS P1 nob) in
+  ap (λ b. rn.ended_of (rn.closed b (s_run fuel room ci b known.begin-state.result))) bs
+    ∙ ap (λ s. rn.ended_of (rn.closed BS (s_run fuel room ci BS s))) st ∙ sym whole
 
 pub run-lower_stmt_warns-returns-clause-defines {𝓁} : run-lower_stmt_warns-returns-clause-defines-goal {𝓁}
 run-lower_stmt_warns-returns-clause-defines known =
@@ -291,4 +278,174 @@ run-lower_stmt_warns-returns-clause-defines known =
   elim known.match-err.branch [
     | inl w ↦ grind only (w.value-is, hd)
     | inr w ↦ grind only (w.value-is, hd)
+  ]
+
+-- ---- A program part-way
+
+-- The next statement of a child, begun: what is left is the whole.
+pub begun-left : (fuel : ℕ) (last : Value) (k : ℕ) (kids kids2 rest : List Expr) (e : Expr) (p : Process) (b : rn.Begun)
+    → reverse kids ≡ e ∷ reverse kids2 → rn.begun_end b ≡ rn.run_one fuel e p
+    → rn.cont fuel k (reverse rest) (bind_step (rn.begun_end b) (λ w q. rn.steps fuel w (reverse kids2) q))
+      ≡ rn.whole_of (rn.running fuel last k kids rest (rn.between p))
+begun-left fuel last k kids kids2 rest e p b rk h =
+  ap (λ r. rn.cont fuel k (reverse rest) (bind_step r (λ w q. rn.steps fuel w (reverse kids2) q))) h
+  ∙ sym (ap (λ l. rn.cont fuel k (reverse rest) (rn.steps fuel last l p)) rk)
+
+-- A child opened.
+pub opened-left : (fuel : ℕ) (last : Value) (k : ℕ) (kids rest rest2 opened : List Expr) (e : Expr) (p : Process)
+    → kids ≡ [] → reverse rest ≡ e ∷ reverse rest2 → reverse opened ≡ rn.parts e
+    → rn.whole_of (rn.running fuel last (k + 1) opened rest2 (rn.between p)) ≡ rn.whole_of (rn.running fuel last k kids rest (rn.between p))
+opened-left fuel last k kids rest rest2 opened e p nk rr op =
+  ap (λ l. rn.cont fuel (k + 1) (reverse rest2) (rn.steps fuel last l p)) op
+  ∙ sym (ap (λ l. rn.cont fuel k l (rn.steps fuel last [] p)) rr)
+  ∙ sym (ap (λ l. rn.cont fuel k (reverse rest) (rn.steps fuel last (reverse l) p)) nk)
+
+-- A statement ended.
+pub ended-left : (fuel : ℕ) (last : Value) (k : ℕ) (kids rest : List Expr) (i : rn.Inside) (s : Step)
+    → s ≡ rn.inside_end i
+    → rn.cont fuel k (reverse rest) (bind_step s (λ w q. rn.steps fuel w (reverse kids) q)) ≡ rn.whole_of (rn.running fuel last k kids rest (rn.inside i))
+ended-left fuel last k kids rest i s h = ap (λ r. rn.cont fuel k (reverse rest) (bind_step r (λ w q. rn.steps fuel w (reverse kids) q))) h
+
+pub empty-list : {A : Type 0} (l : List A) → length l ≡ 0 → l ≡ []
+empty-list [] h = refl
+empty-list (x ∷ xs) h = absurd (omega (h))
+
+pub run-next_statement-returns-in-Some {𝓁} : run-next_statement-returns-in-Some-goal {𝓁}
+run-next_statement-returns-in-Some known =
+  let kids2 = known.borrow-pop.new in
+  let rk : reverse known.args.kids ≡ known.in-Some.field-0 ∷ reverse kids2 =
+    popped known.args.kids (grind (known.pop.ensures.last, known.in-Some.is)) known.pop.ensures.rest in
+  let whole = begun-left known.args.fuel known.args.last known.args.k known.args.kids kids2 known.args.rest known.in-Some.field-0 known.args.p
+    known.begin_one.result rk known.begin_one.ensures.value in
+  let via = λ (b : rn.Begun). rn.cont known.args.fuel known.args.k (reverse known.args.rest)
+    (bind_step (rn.begun_end b) (λ w q. rn.steps known.args.fuel w (reverse kids2) q)) in
+  elim known.match-begin_one.branch [
+    | inl way ↦ ap rn.left way.value-is ∙ sym (ap via way.in-Runs.is) ∙ whole
+    | inr way ↦ ap rn.left way.value-is ∙ sym (ap via way.in-Stops.is) ∙ whole
+  ]
+
+pub run-next_statement-returns {𝓁} : run-next_statement-returns-goal {𝓁}
+run-next_statement-returns known =
+  let e = known.in-Some-pop.field-0 in
+  let nk : known.args.kids ≡ [] = empty-list known.args.kids (known.pop.ensures.some known.in-None.is) in
+  let rr : reverse known.args.rest ≡ e ∷ reverse known.borrow-pop-2.new =
+    popped known.args.rest (grind (known.pop-e.ensures.last, known.in-Some-pop.is)) known.pop-e.ensures.rest in
+  let sp = known.spine-h.ensures.value in
+  let op : reverse known.if-top_head.opened ≡ rn.parts e = elim known.if-top_head.branch [
+    | inl w ↦ grind (sp, known.top_head.ensures.value, w.if-top_head.is, w.opened-is)
+    | inr w ↦
+        let fe : w.fold.result ≡ e = w.fold.ensures.value ∙ sym (ap (λ s. a.apply s.0 s.1) sp) ∙ spine-apply e in
+        grind (sp, known.top_head.ensures.value, w.if-top_head.is, w.opened-is, w.one_expr-opened.ensures.value, fe)
+  ] in
+  opened-left known.args.fuel known.args.last known.args.k known.args.kids known.args.rest known.borrow-pop-2.new known.if-top_head.opened e known.args.p nk rr op
+
+-- A run after `n` of its `f` moves: the rest of it, or its end.
+pub walked-on : (n f : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s s2 : MState) → n ≤ f → s_walk n room ci bs s ≡ going s2
+    → s_run f room ci bs s ≡ s_run (f - n) room ci bs s2
+walked-on n f ci bs s s2 le w =
+  let e : f ≡ n + (f - n) = omega (le) in
+  ap (λ j. s_run j room ci bs s) e ∙ s_run-split n (f - n) room ci bs s ∙ ap (then_run (f - n) room ci bs) w
+
+pub walked-out : (n f : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : MState) (r : Result) (m : Machine) → n ≤ f
+    → s_walk n room ci bs s ≡ stopped r m → s_run f room ci bs s ≡ (r, m)
+walked-out n f ci bs s r m le w =
+  let e : f ≡ n + (f - n) = omega (le) in
+  ap (λ j. s_run j room ci bs s) e ∙ s_run-split n (f - n) room ci bs s ∙ ap (then_run (f - n) room ci bs) w
+
+pub run-move_on-returns-then-m-moves {𝓁} : run-move_on-returns-then-m-moves-goal {𝓁}
+run-move_on-returns-then-m-moves known =
+  let i = known.fields_of-i in
+  let le : known.if-n-moves.m ≤ i.fuel = omega (known.if-m-moves.is) in
+  let w : s_walk known.if-n-moves.m room i.ci i.bodies i.state ≡ going known.borrow-s_walk.new =
+    sym known.s_walk.ensures.value ∙ ap (λ o. as_moved o known.borrow-s_walk.new) known.in-None.is in
+  let on = walked-on known.if-n-moves.m i.fuel i.ci i.bodies i.state known.borrow-s_walk.new le w in
+  let same : rn.inside_end (record { ci = i.ci; bodies = i.bodies; state = known.borrow-s_walk.new; fuel = i.fuel - known.if-n-moves.m }) ≡ rn.inside_end known.args.i =
+    ap (λ r. rn.ended_of (rn.closed i.bodies r)) (sym on) ∙ ap rn.inside_end (sym i.is) in
+  ended-left known.args.fuel known.args.last known.args.k known.args.kids known.args.rest known.args.i _ same
+
+pub run-move_on-returns {𝓁} : run-move_on-returns-goal {𝓁}
+run-move_on-returns known =
+  let i = known.fields_of-i in
+  let n = known.if-n-moves.m in
+  let le : n ≤ i.fuel = elim known.if-n-moves.branch [
+    | inl w ↦ omega (w.if-n-moves.is, w.m-is)
+    | inr w ↦ omega (w.if-n-moves.is, w.m-is)
+  ] in
+  let s2 = known.borrow-s_walk.new in
+  let end : s_run i.fuel room i.ci i.bodies i.state ≡ (known.match-s_walk.r, MState.m s2) = elim known.match-s_walk.branch [
+    | inl w ↦
+        walked-out n i.fuel i.ci i.bodies i.state known.match-s_walk.r (MState.m s2) le
+          (sym known.s_walk.ensures.value ∙ ap (λ o. as_moved o s2) w.in-Some.is ∙ ap (λ r. stopped r (MState.m s2)) (sym w.r-is))
+    | inr w ↦
+        let none-left : i.fuel - n ≡ 0 = omega (w.if-m-moves.is) in
+        walked-on n i.fuel i.ci i.bodies i.state s2 le (sym known.s_walk.ensures.value ∙ ap (λ o. as_moved o s2) w.in-None.is)
+          ∙ ap (λ j. s_run j room i.ci i.bodies s2) none-left ∙ ap (λ r. (r, MState.m s2)) (sym w.r-is)
+  ] in
+  let pm : known.fields_of-s-m.process ≡ Machine.process (MState.m s2) = grind only (known.fields_of-s.is, known.fields_of-s-m.is) in
+  let same : known.end_one.result ≡ rn.inside_end known.args.i =
+    known.end_one.ensures.value ∙ ap (λ q. rn.ended_of (known.match-s_walk.r, with_bodies i.bodies q)) pm
+      ∙ sym (ap (λ r. rn.ended_of (rn.closed i.bodies r)) end) ∙ ap rn.inside_end (sym i.is) in
+  let whole = ended-left known.args.fuel known.args.last known.args.k known.args.kids known.args.rest known.args.i known.end_one.result same in
+  let via = λ (r : Step). rn.cont known.args.fuel known.args.k (reverse known.args.rest)
+    (bind_step r (λ w q. rn.steps known.args.fuel w (reverse known.args.kids) q)) in
+  elim known.match-end_one.branch [
+    | inl way ↦ ap rn.left way.value-is ∙ sym (ap via way.in-GoOn.is) ∙ whole
+    | inr way ↦ ap rn.left way.value-is ∙ sym (ap via way.in-Stop.is) ∙ whole
+  ]
+
+pub run-run_one-returns {𝓁} : run-run_one-returns-goal {𝓁}
+run-run_one-returns known =
+  let fuel = known.args.fuel in
+  elim known.match-begin_one.branch [
+    | inl way ↦ way.value-is ∙ sym (ap rn.begun_end way.in-Stops.is) ∙ known.begin_one.ensures.value
+    | inr way ↦
+        let i = way.fields_of-i in
+        let pm : way.fields_of-s-m.process ≡ Machine.process (MState.m way.borrow-s_run.new) = grind only (way.fields_of-s.is, way.fields_of-s-m.is) in
+        let whole : way.end_one.result ≡ rn.inside_end way.in-Runs.field-0 =
+          way.end_one.ensures.value ∙ ap (λ q. rn.ended_of (way.s_run-r.result, with_bodies i.bodies q)) pm
+            ∙ ap (λ r. rn.ended_of (r, with_bodies i.bodies (Machine.process (MState.m way.borrow-s_run.new)))) way.s_run-r.ensures.value
+            ∙ ap (λ m. rn.ended_of ((s_run i.fuel room i.ci i.bodies i.state).0, with_bodies i.bodies (Machine.process m))) way.s_run-r.ensures.unnamed-2
+            ∙ ap rn.inside_end (sym i.is) in
+        way.value-is ∙ whole ∙ sym (ap rn.begun_end way.in-Runs.is) ∙ known.begin_one.ensures.value
+  ]
+
+-- A process with its trace taken out is itself with the trace before nothing.
+abbrev pub without-trace : Process → Process
+without-trace p = record { globals = Process.globals p; trace = []; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p }
+
+pub put-back : (p : Process) → after (Process.trace p) (without-trace p) ≡ p
+put-back p = ap (λ t. record { globals = Process.globals p; trace = t; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p }) (append-nil (Process.trace p))
+
+pub run-take_trace-returns {𝓁} : run-take_trace-returns-goal {𝓁}
+run-take_trace-returns known =
+  let r = known.fields_of-r in
+  elim known.match-now.branch [
+    | inl way ↦
+        let old = way.in-Between.field-0 in
+        let out : known.match-now.out ≡ Process.trace old = grind only (way.out-is, way.swap.ensures.value, way.fields_of-p.is) in
+        let new : known.borrow-now.new ≡ rn.between (without-trace old) =
+          grind only (way.end-value, way.end-p, way.swap.ensures.unnamed-2, known.new-out.ensures.value, way.fields_of-p.is) in
+        ap rn.whole_of (r.is ∙ ap (rn.running r.fuel r.last r.k r.kids r.rest) (way.in-Between.is ∙ ap rn.between (sym (put-back old))))
+          ∙ between-taken (Process.trace old) r.fuel r.last r.k r.kids r.rest (without-trace old)
+          ∙ ap (λ t. rn.whole_after t (rn.whole_of (rn.running r.fuel r.last r.k r.kids r.rest (rn.between (without-trace old))))) (sym out)
+          ∙ ap (λ n. rn.whole_after known.match-now.out (rn.whole_of (rn.running r.fuel r.last r.k r.kids r.rest n))) (sym new)
+          ∙ ap (λ x. rn.whole_after known.match-now.out (rn.whole_of x)) (sym known.end-r)
+    | inr way ↦
+        let i = way.fields_of-i in
+        let s = i.state in
+        let q = Machine.process (MState.m s) in
+        let s2 : MState = record { code = MState.code s; pc = MState.pc s; m = with_process (without-trace q) (MState.m s); callers = MState.callers s } in
+        let out : known.match-now.out ≡ Process.trace q =
+          grind only (way.out-is, way.swap-in-Inside.ensures.value, way.fields_of-i-state-m-process.is, way.fields_of-i-state-m.is, way.fields_of-i-state.is) in
+        let old : way.in-Inside.field-0 ≡ record { ci = i.ci; bodies = i.bodies; state = after_s (Process.trace q) s2; fuel = i.fuel } =
+          i.is ∙ ap (λ p. record { ci = i.ci; bodies = i.bodies; fuel = i.fuel;
+            state = record { code = MState.code s; pc = MState.pc s; m = with_process p (MState.m s); callers = MState.callers s } }) (sym (put-back q)) in
+        let new : known.borrow-now.new ≡ rn.inside (record { ci = i.ci; bodies = i.bodies; state = s2; fuel = i.fuel }) =
+          grind only (way.end-value, way.end-i, way.swap-in-Inside.ensures.unnamed-2, known.new-out.ensures.value,
+            way.fields_of-i-state-m-process.is, way.fields_of-i-state-m.is, way.fields_of-i-state.is) in
+        ap rn.whole_of (r.is ∙ ap (rn.running r.fuel r.last r.k r.kids r.rest) (way.in-Inside.is ∙ ap rn.inside old))
+          ∙ inside-taken (Process.trace q) r.fuel r.last r.k r.kids r.rest i.ci i.bodies s2 i.fuel
+          ∙ ap (λ t. rn.whole_after t (rn.whole_of (rn.running r.fuel r.last r.k r.kids r.rest (rn.inside (record { ci = i.ci; bodies = i.bodies; state = s2; fuel = i.fuel }))))) (sym out)
+          ∙ ap (λ n. rn.whole_after known.match-now.out (rn.whole_of (rn.running r.fuel r.last r.k r.kids r.rest n))) (sym new)
+          ∙ ap (λ x. rn.whole_after known.match-now.out (rn.whole_of x)) (sym known.end-r)
   ]

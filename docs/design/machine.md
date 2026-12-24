@@ -61,6 +61,19 @@ One more lemma is for later proofs about calls. `move-above`: a move with other 
 is the same move, with `length k` more room. So what a body does can be proved once, on an empty list,
 and used under any callers.
 
+## Stopping and going on
+
+A `State` is a value, so a run can stop after any number of moves and go on later: `s_run-split`. Lowering
+carries that up to a whole program (`crates/verne/lower/specs/Run.antt`, "A program part-way"):
+
+- `Running` is a paused program. `whole_of` is what it has left to do, done: how it ends, its process, and
+  which top-level statement stopped it.
+- `advance` takes it a little further. Its contract is that `whole_of` is the same before and after, and
+  that the program is over or nearer its end, so a pause can't become a halt.
+- `take_trace` takes out what the run did so far. Its contract is that `whole_of` is the same, with those
+  events in front. It holds because no move looks at the trace (`crates/verne/eval/lemmas/Trace.antt`),
+  so whoever runs the program can write what it did, keep nothing, and go on.
+
 ## Choices, and what would change them
 
 | Choice | Now | It changes if |
@@ -76,5 +89,3 @@ and used under any callers.
   frame, and the globals.
 - **M10, `try` and `catch`:** a handler is one more field of an activation, and a throw pops callers until
   one has a handler.
-- **Output as it happens:** a `State` is a value, so a run can stop after some moves, let the binary
-  write, and go on.

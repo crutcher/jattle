@@ -328,6 +328,14 @@ the program has defined nothing (`bodies` none). The test `runs_definitions` run
   and a false `refold-rspine`), and a sixth (the fast path for a longer literal) where the answer
   reads its condition. `lowers_destructuring` runs the swap, side effects' order, nesting,
   `BoundsError` and `local`; 18 hand-picked programs agree with Julia.
+- **A program part-way** (#921, [the design](../../../docs/design/machine.md)): `run::begin_program(fuel, top)`
+  is a `Running`, `advance(n, r)` takes it further (a child opened, a statement begun, or up to `n` moves of
+  the machine; give at least 1) and gives `Going::More` or `Going::Over`, and `take_trace(r)` takes out what it
+  did so far. The contracts say that `whole_of`, what the program has left to do, doesn't change,
+  and that `advance` ends it or takes it nearer its end (`Nearer`), so a loop over it can't stand still
+  (`proofs/Run.antt`, with `lemmas/Pause.antt`). `run_one` is the same two halves, `begin_one` and `end_one`,
+  with the machine run to its end between them. The test `runs_the_same_in_pieces` runs seven programs 1, 2,
+  7 and 10^6 moves at a time.
 - **Which statement stopped a run** (#360): `run::run_program_at` runs a program as `run_program`
   does and also gives the number of the top-level child whose statement stopped it (`a; b` on one
   line is one child), for `julia FILE`'s `in expression starting at FILE:LINE`; `lemmas/RunAt.antt`
