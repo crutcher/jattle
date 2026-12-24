@@ -1,0 +1,111 @@
+//! `fuzz` on `Nat`: a bug planted in a copy of a law is found, shrunk to its least case, saved, and
+//! replayed, by `fuzz` and by `check_kept_pure`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+#[cfg(test)]
+mod tests {
+    use check::{check_kept_pure, Choices, Gen, Property};
+    use expect::{contains_substring, eq, note, verify_that_pure, verify_that_why};
+    use fuzz::memory::run;
+    use fuzz::options::{Budget, Options};
+    use fuzz::stream;
+    use nat::Nat;
+    use nat_testing::nats;
+    use testkit::{Env, Failure, Log, Rng, Text};
+
+    /// `a + b`, with a planted bug: the carry out of each limb is lost.
+    fn add_without_carry(a: &Nat, b: &Nat) -> Nat {
+        let x = a.to_limbs();
+        let y = b.to_limbs();
+        let mut out: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < x.len() || i < y.len() {
+            let left = if i < x.len() { x[i] } else { 0 };
+            let right = if i < y.len() { y[i] } else { 0 };
+            out.push(left.wrapping_add(right));
+            i += 1;
+        }
+        Nat::from_limbs(out)
+    }
+
+    /// A copy of `laws`' `Distributes`, `a * (b + c) == a * b + a * c`, whose first sum is the planted
+    /// one, or the right one once it is `mended`.
+    #[derive(Drop)]
+    struct Distributes {
+        mended: bool,
+    }
+
+    impl Property for Distributes {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = nats().draw(c);
+            let b = nats().draw(c);
+            let d = nats().draw(c);
+            note!(why, a, b, d);
+            let sum = if self.mended { b.add(&d) } else { add_without_carry(&b, &d) };
+            verify_that_why!(why, a.mul(&sum), eq(a.mul(&b).add(&a.mul(&d))))
+        }
+    }
+
+    fn options(cases: u64) -> Options {
+        Options { targets: Vec::new(), budget: Budget { cases: Some(cases), seconds: None }, seed: 1, from: 0, corpus: None, list: false }
+    }
+
+    #[test]
+    #[partial]
+    fn finds_shrinks_saves_and_replays_a_planted_bug() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let planted = Distributes { mended: false };
+            let found = run(b"Distributes", &planted, &options(10000), Vec::new());
+            verify_that_pure!(found.is_clean, eq(false))?;
+            verify_that_pure!(found.saved.len(), eq(1))?;
+
+            // Shrunk to the least case: one times two words that carry, and just carry.
+            let Some(small) = stream::read(&found.saved[0].1) else {
+                return Err(Failure::message(b"there is no stream"))
+            };
+            let mut c = Choices::replaying(small.clone());
+            let a = nats().draw(&mut c);
+            let b = nats().draw(&mut c);
+            let d = nats().draw(&mut c);
+            verify_that_pure!(c.made(), eq(small.clone()))?;
+            verify_that_pure!(a, eq(Nat::from_u64(1)))?;
+            verify_that_pure!(b.add(&d), eq(Nat::from_u64(1).shl(64)))?;
+
+            // The next run replays it, and generates nothing.
+            let again = run(b"Distributes", &planted, &options(10000), found.saved.clone());
+            verify_that_pure!(again.said, contains_substring(b"FAILED, after 0 cases and 1 of the corpus"))?;
+
+            // Once the bug is mended, the kept stream passes, and new cases run.
+            let mended = run(b"Distributes", &Distributes { mended: true }, &options(100), found.saved.clone());
+            verify_that_pure!(mended.is_clean, eq(true))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// As a regression in a test, the find fails while the bug is there, and passes once it is mended.
+    #[test]
+    #[partial]
+    fn check_kept_replays_the_find() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let found = run(b"Distributes", &Distributes { mended: false }, &options(10000), Vec::new());
+            verify_that_pure!(found.saved.len(), eq(1))?;
+            let Some(small) = stream::read(&found.saved[0].1) else {
+                return Err(Failure::message(b"there is no stream"))
+            };
+            let mut planted = Log::new();
+            check_kept_pure(b"Distributes", &Distributes { mended: false }, &[&small], &mut planted);
+            let mut mended = Log::new();
+            check_kept_pure(b"Distributes", &Distributes { mended: true }, &[&small], &mut mended);
+            verify_that_pure!((planted.failures(), mended.failures()), eq((1, 0)))?;
+            Ok(())
+        }).finish()
+    }
+}

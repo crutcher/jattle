@@ -23,4 +23,5 @@ bazel-bin/crates/math/nat/fuzz/nat_fuzz Divides Gcds --seconds 60 --seed 7
 
 - **Proved never to panic,** and memory safe.
 - **What a run does** is `fuzz`'s, with its own proofs and tests. `main` is one macro call.
+- **That a bug in a law is found,** shrunk, saved and replayed is tested in [`tests`](tests/README.md).
 - **The laws** are tested by `laws`, which also checks that a false law is found.

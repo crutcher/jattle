@@ -24,7 +24,7 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
 3. **`check`** (#105): property tests over the kit.
    - **One stream of choices.** Generators draw bounded words from it, and the stream is the test case.
    - **Shrinking works on the stream,** so no generator needs a shrinker of its own, and a shrunk case is always one that the generator can make.
-   - **Regressions** are to be kept as streams (#105; not yet: `check` has no regressions file or replay).
+   - **Regressions** are kept as streams in the test's source (`check_kept`), and a longer run's in a corpus on disk (`crates/rattle/fuzz`, #124).
    - A property's checks are `expect` matchers.
 4. **`tools/python/difftest.py`** (#100), the Julia oracle. It is Python, but it takes the same model: generators draw from a choice stream, and shrinking works on the stream. A failing stream from `check` and a failing case from difftest read the same way, and `--replay STREAM` runs a case again.
    - **Shrinking is batched.** Each round tries every candidate stream in one run of the driver and one of the oracle, and keeps the simplest that fails.

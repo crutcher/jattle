@@ -63,6 +63,24 @@ what the file holds, so the same stream, or the same stopped case, is kept once.
 The last line of a run says how many streams of the corpus it replayed, also when there were none, so
 that a mistyped `DIR` shows.
 
+## A find
+
+A failing case is shrunk with `check`'s shrinker, reported with what the property says of the shrunk
+case, and saved. Shrinking isn't in the budget, so a line says when it begins. A run that is stopped
+before it ends saves no find, but leaves the case in `running` if there is a corpus. The report ends in
+the call that makes it a regression test:
+
+```
+AddsBack fails (seed 7, case 31): shrinking its 58 choices
+AddsBack fails (seed 7, case 31), shrunk from 58 choices to 7:
+a = 0, b = 1
+...
+To keep it as a regression, in the property's test:
+  check_kept(b"AddsBack", &AddsBack, &[&[0x0, 0x0, 0x0, 0x1, 0x1, 0x1, 0x0]], &mut recorder);
+```
+
+In a test on `testkit`'s runner, it is `check_kept_pure`, with the body's `log` for `&mut recorder`.
+
 ## Modules
 
 | Module | What it holds |
@@ -81,7 +99,7 @@ that a mistyped `DIR` shows.
 - **A failure ends its target,** since a longer run would mostly find the same bug again. The other
   targets still run.
 - **The budget is checked between cases.** Every case ends, since a property is total, but a long one isn't
-  cut short.
+  cut short, and shrinking a find isn't counted.
 
 ## How it is checked
 
@@ -92,6 +110,8 @@ that a mistyped `DIR` shows.
   performs its effects, and keeps `running` itself ([ADR 0002, case 0004](../../../adr/0002-prove-to-a-proxy-at-the-boundary/0004-fuzz-binary.md)).
 - **Tests:** `crates/rattle/fuzz/tests`, in a package of its own because it uses `expect`: sessions run
   against the host in `memory`, and one test runs the real host on a directory.
+  [`nat_fuzz_tests`](../../math/nat/fuzz/tests) plants a bug in a copy of a law of `Nat`, and follows it
+  through finding, shrinking, saving and replaying.
 
 ## Pitfalls
 

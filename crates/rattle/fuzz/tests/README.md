@@ -10,6 +10,7 @@ use `check`, which `fuzz` is built on ([PITFALLS](../../../../docs/PITFALLS.md))
 
 - **Finding:** a law that fails one time in a thousand is found, on the case that `check` finds it on.
 - **The budget:** a run stops at its cases or its seconds, whichever comes first.
+- **Shrinking:** the find that is saved is the least failing case, and its file gives the regression.
 - **The corpus:** a find is saved, the next run replays it first, and it passes once the property holds;
   a file that isn't a stream is reported; so is a case that the last run stopped in.
 - **The real host:** `keeps_a_corpus_on_disk` runs it on the test's temporary directory: finds, `running`
