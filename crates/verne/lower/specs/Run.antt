@@ -24,6 +24,10 @@ from Rattle.lower.specs.Scopes use resolve, State, Error
 from RattleGenerated.Prelude use Result, Ok, Err
 from Rattle.lower.specs.Lower use lower, lower_at, defs_at, body_of, Def
 from native.List use length
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop as halt, bind_step
+from std.Path use ap, fun_ext, refl, ◌≡◌
+from Rattle.facts.specs.Lemmas.StateControl use st-core
+from Rattle.facts.specs.Lemmas.Control use foldM
 use Rattle.ast.specs as a
 
 -- How a lowered run ends.
@@ -80,9 +84,15 @@ logs_of ((x, at) ∷ ws) = log (soft_scope x (elim at [ | some sp ↦ some (a.Sp
 -- One statement run in process `p` with `fuel` steps: the run goes on with its value, or stops. Its
 -- lowering's warnings come first, as Julia logs them before it runs the statement; a lowering error
 -- stops it with none (Julia reports the error alone).
-pub data Step : Type 0 where
-  go_on : Value → Process → Step
-  stop : Ended → Process → Step
+-- A step of facts' `State` monad over the process (#864): `go_on` its value, `stop` its ending.
+abbrev pub Step : Type 0
+Step = SStep Ended Value × Process
+
+pattern abbrev pub go_on : Value → Process → Step
+go_on w q = (done w, q)
+
+pattern abbrev pub stop : Ended → Process → Step
+stop x q = (halt x, q)
 
 -- A statement's code run with the program's bodies `bs` (#656): before the program defines anything,
 -- by `eval_ir`, as before; after, by `eval_ir_in`, which dispatches calls even with no bodies. The
@@ -121,7 +131,7 @@ run_one fuel e p = after_lower fuel e p (lower_stmt (names (Process.globals p)) 
 -- one run so far.
 abbrev pub run_stmts : ℕ → Value → List a.Expr → Process → Ended × Process
 run_stmts fuel v [] p = (ran (ok v), p)
-run_stmts fuel v (e ∷ es) p = elim (run_one fuel e p) [ | go_on w q ↦ run_stmts fuel w es q | stop x q ↦ (x, q) ]
+run_stmts fuel v (e ∷ es) p = elim (run_one fuel e p).0 [ | done w ↦ run_stmts fuel w es (run_one fuel e p).1 | halt x ↦ (x, (run_one fuel e p).1) ]
 
 -- Whether an expression's head is `toplevel`.
 abbrev pub top_head : a.Expr → Bool
@@ -148,21 +158,32 @@ parts e = cond (top_head (a.spine e).0) (a.spine e).1 (e ∷ [])
 -- Statements run in turn: the last value and the process, or what stopped the run.
 abbrev pub steps : ℕ → Value → List a.Expr → Process → Step
 steps fuel v [] p = go_on v p
-steps fuel v (e ∷ es) p = elim (run_one fuel e p) [ | go_on w q ↦ steps fuel w es q | stop x q ↦ stop x q ]
+steps fuel v (e ∷ es) p = bind_step (run_one fuel e p) (λ w q. steps fuel w es q)
+
+-- `steps` is `foldM` over facts' `State` monad (#864), each statement's step ignoring the value before.
+pub steps-foldM : (fuel : ℕ) (v : Value) (es : List a.Expr) (p : Process)
+    → steps fuel v es p ≡ foldM st-core (λ u e. run_one fuel e) v es p
+steps-foldM fuel v [] p = refl
+steps-foldM fuel v (e ∷ es) p = ap (λ k. bind_step (run_one fuel e p) k) (fun_ext (λ w. fun_ext (λ q. steps-foldM fuel w es q)))
 
 -- The top-level children from number `k` on, run in turn: the ending, the process, and the number of
 -- the child whose statement stopped the run, from 1 (0 if none did).
 abbrev pub run_at : ℕ → Value → ℕ → List a.Expr → Process → Ended × Process × ℕ
 run_at fuel v k [] p = (ran (ok v), p, 0)
-run_at fuel v k (e ∷ es) p = elim (steps fuel v (parts e) p) [
-  | go_on w q ↦ run_at fuel w (k + 1) es q
-  | stop x q ↦ (x, q, k)
+run_at fuel v k (e ∷ es) p = elim (steps fuel v (parts e) p).0 [
+  | done w ↦ run_at fuel w (k + 1) es (steps fuel v (parts e) p).1
+  | halt x ↦ (x, (steps fuel v (parts e) p).1, k)
 ]
 
 -- What follows child `k`'s statements: the next children, or the stop, at `k` (`run_at` of a child
 -- is `cont` of its steps).
 abbrev pub cont : ℕ → ℕ → List a.Expr → Step → Ended × Process × ℕ
-cont fuel k es s = elim s [ | go_on w q ↦ run_at fuel w (k + 1) es q | stop x q ↦ (x, q, k) ]
+cont fuel k es s = elim s.0 [ | done w ↦ run_at fuel w (k + 1) es s.1 | halt x ↦ (x, s.1, k) ]
+
+-- `run_at` past its first child is `cont` of that child's steps.
+pub run_at-cont : (fuel : ℕ) (v : Value) (k : ℕ) (e : a.Expr) (es : List a.Expr) (p : Process)
+    → run_at fuel v k (e ∷ es) p ≡ cont fuel k es (steps fuel v (parts e) p)
+run_at-cont fuel v k e es p = refl
 
 -- `run_program`, and the number of the top-level child that stopped it (`proofs/Lines.antt` proves its
 -- ending and process `run_program`'s).

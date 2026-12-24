@@ -1,0 +1,62 @@
+-- The Reader monad (#864): a computation over an environment it can read but not change, except for a
+-- sub-computation run in a changed one (`local`). Specs that pass a context down unchanged have this
+-- shape: reval's `RCtx` (`go c`, with `in_loop_r` and `for_ctx_r` as `local`s), eval's code info, the
+-- parser's `Ctx`. Its laws all hold by computation.
+from std.Path use refl, ap, ◌≡◌
+from Rattle.facts.specs.Lemmas.Zoo use MonadCore
+from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
+
+abbrev pub Reader : Type 0 → Type 0 → Type 0
+Reader R A = R → A
+
+abbrev pub reader-core : {R : Type 0} → MonadCore (λ A. Reader R A)
+reader-core = record {
+  pure = λ a r. a;
+  bind = λ m k r. k (m r) r;
+  left-id = λ a k. refl;
+  right-id = λ m. refl;
+  assoc = λ m k h. refl;
+}
+
+-- The environment, a view of it, and a computation run in a changed one.
+abbrev pub ask : {R : Type 0} → Reader R R
+ask r = r
+
+abbrev pub asks : {R A : Type 0} → (R → A) → Reader R A
+asks f r = f r
+
+abbrev pub local : {R A : Type 0} → (R → R) → Reader R A → Reader R A
+local f m r = m (f r)
+
+-- ---- Laws
+
+pub local-id : {R A : Type 0} (m : Reader R A) → local (λ r. r) m ≡ m
+local-id m = refl
+
+-- Two changes in a row are their composite, the outer applied first.
+pub local-local : {R A : Type 0} (f g : R → R) (m : Reader R A) → local f (local g m) ≡ local (λ r. g (f r)) m
+local-local f g m = refl
+
+pub local-ask : {R : Type 0} (f : R → R) → local f ask ≡ asks f
+local-ask f = refl
+
+-- `local` goes through a bind.
+pub local-bind : {R A B : Type 0} (f : R → R) (m : Reader R A) (k : A → Reader R B)
+    → local f (MonadCore.bind reader-core m k) ≡ MonadCore.bind reader-core (local f m) (λ a. local f (k a))
+local-bind f m k = refl
+
+-- Reading twice reads the same thing.
+pub ask-ask : {R B : Type 0} (k : R → R → Reader R B)
+    → MonadCore.bind reader-core ask (λ r. MonadCore.bind reader-core ask (λ r2. k r r2)) ≡ MonadCore.bind reader-core ask (λ r. k r r)
+ask-ask k = refl
+
+-- ---- Reading a part of a larger environment (lens's `magnify`)
+
+-- A read of the part that the lens `l` sees.
+abbrev pub magnify : {S R A : Type 0} → Lens S R → Reader R A → Reader S A
+magnify l m s = m (Lens.get l s)
+
+-- A read run as a state action through `zoom` leaves the state as it was: its value is the magnified
+-- read (by the lens's `set-get`).
+pub zoom-read : {S R A : Type 0} (l : Lens S R) (m : Reader R A) (s : S) → zoom l (λ r. (m r, r)) s ≡ (magnify l m s, s)
+zoom-read l m s = ap (λ t. (m (Lens.get l s), t)) (Lens.set-get l s)

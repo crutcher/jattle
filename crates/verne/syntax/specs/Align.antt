@@ -9,11 +9,12 @@
 -- - or two tokens are one leaf of the second's kind, as `glue_two` writes a signed number (`-1`);
 -- - an empty leaf may come anywhere (an invisible token, an error with nothing in it).
 -- So every token boundary is a leaf boundary but a glued pair's, and the leaves' bytes are the tokens'.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, length
+from native.List use get_elem?, length, take
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌, not
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, none, some
 from Rattle.lexer.types use token-Kind as Kind, token-Token as Token, EndMarker
 from Rattle.syntax.types use tree-Node as Node, align-Align as Align
@@ -75,3 +76,37 @@ done tokens a = eqb a.need 0 && not a.pending && eqb a.next (length tokens)
 -- Whether the nodes' leaves follow the tokens.
 abbrev pub aligned : List Node → List Token → Bool
 aligned nodes tokens = elim (align_go tokens nodes (some begin)) [ | none ↦ false | some a ↦ done tokens a ]
+
+-- ---- As an invariant of the parse (#634; lemmas/Aligns.antt)
+
+-- Every token has bytes. A token's leaf must, to read the token; the lexer's tokens do.
+unfoldable pub positive : List Token → Type 0
+positive tokens = (i : ℕ) (t : Token) → get_elem? tokens i ≡ some t → 0 < t.length
+
+-- Between runs, every kind paid, `k` tokens read.
+abbrev pub settled : ℕ → Align → Type 0
+settled k a = (a.next ≡ k) × (a.need ≡ 0) × (a.pending ≡ false)
+
+-- The nodes align with the first `k` tokens.
+unfoldable pub aligns_to : List Token → List Node → ℕ → Type 0
+aligns_to tokens out k = (a : Align) × (align_go tokens out (some begin) ≡ some a) × settled k a
+
+-- What every stream function keeps (a conjunct of `fits`): if every token has bytes, the leaves follow
+-- the tokens read. Opaque, so that the tactic moves it as one fact.
+unfoldable pub follows : List Token → List Node → ℕ → Type 0
+follows tokens out k = positive tokens → aligns_to tokens out k
+
+-- Where a string's indentation may steal from the chunk after it (#634): an empty leaf `e` at place `p`
+-- (counting from 1), then token `j`'s whole leaf `b`, with the walk over the nodes before `e` settled
+-- at `j`.
+unfoldable pub run_start : List Token → List Node → ℕ → Type 0
+run_start tokens out p = (e : Node) × (b : Node) × (j : ℕ) × (t : Token) × (a : Align)
+    × (1 ≤ p) × (get_elem? out (p - 1) ≡ some e) × (get_elem? out p ≡ some b)
+    × (align_go tokens (take (p - 1) out) (some begin) ≡ some a) × settled j a
+    × (get_elem? tokens j ≡ some t) × (0 < t.length)
+    × (e.leaf ≡ true) × (e.span ≡ 0) × (b.leaf ≡ true) × (b.span ≡ t.length) × (same b.orig t.kind ≡ true)
+
+-- Each of a string's indentations, when every token has bytes.
+unfoldable pub indents_align : List Token → List Node → List ℕ → Type 0
+indents_align tokens out [] = Unit {0}
+indents_align tokens out (p ∷ ps) = (positive tokens → run_start tokens out p) × indents_align tokens out ps
