@@ -44,7 +44,8 @@ and a runner that hands a body a store), and `syntax_matchers`, the first of the
   that hands a runner's body what the crate's tests set up again and again.
 - **Its rule:** a library with the marks above, and the README of a library.
 - **The crate's own tests can't use it** (a crate's tests can't depend on a crate built on it): they
-  keep a private copy, or move to a `tests` package that depends on both.
+  keep a private copy, or move to a `tests` package that depends on both. A copy's header says
+  `//! copy-of: PATH`, and `tools/typescript/src/copies.ts` (in presubmit) holds it to its source.
 - **Parsimony:** the parsimony pass looks for duplication that recurs across `testing/` subcrates, and
   lifts it into a core: a shared Verne testing crate for what is Verne's, or `expect` and `testkit` for
   what is generic.
