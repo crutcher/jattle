@@ -3,7 +3,7 @@
 # Usage: run_misc.sh OUTDIR [POW_INPUTS]. POW_INPUTS defaults to 20,000 inputs from pow_model.py gen 20000 793.
 set -u
 out=${1:?outdir}; here=$(cd "$(dirname "$0")" && pwd); mkdir -p "$out"
-J="nice -n 19 taskset -c 16-31 $HOME/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no"
+J="nice -n 19 taskset -c 16-31 ${JULIA_RC1:-julia +1.14.0-rc1} --startup-file=no"
 inputs=${2:-$out/pow_in_20000.txt}
 [ -f "$inputs" ] || python3 -I "$here/pow_model.py" gen 20000 793 > "$inputs"
 {
