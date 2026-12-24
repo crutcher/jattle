@@ -1,7 +1,8 @@
 //! The order Julia keeps a union's components in (#561, `specs/Order.antt`): `union_cmp`, Julia
 //! 1.14's `union_sort_cmp`. A comparison is 0 (less), 1 (equal) or 2 (greater).
 
-use crate::{Decl, Node};
+use crate::gmatch::copy_param;
+use crate::{typename_module, typename_name, Decl, Node, Param, NO_WRAPPER};
 
 ghost { use Rattle.types.specs.Order as so };
 ghost { from native.List use length, drop, get_elem? };
@@ -141,7 +142,23 @@ pub fn singleton(f: usize, store: &[Node], ds: &[Decl], h: u32) -> bool
     }
 }
 
-/// A datatype's name (`so.dt_name`).
+/// A datatype's module (`so.dt_module`): an instance's type name's, any other's `Core` (#1377).
+fn dt_module(ds: &[Decl], n: &Node) -> Vec<u8>
+    ensures { result ≡ so.dt_module ds.now n.now }
+{
+    if let Node::Nominal(d) = n {
+        let k = *d as usize;
+        if k < ds.len() {
+            if ds[k].wrapper != NO_WRAPPER {
+                return typename_module(ds[k].wrapper as usize);
+            }
+        }
+    }
+    b"Core".to_vec()
+}
+
+/// A datatype's name (`so.dt_name`): an instance's type name's (#1377), any other declaration's own,
+/// `Any`, or `Tuple`.
 fn dt_name(ds: &[Decl], n: &Node) -> Vec<u8>
     ensures { result ≡ so.dt_name ds.now n.now }
 {
@@ -150,7 +167,11 @@ fn dt_name(ds: &[Decl], n: &Node) -> Vec<u8>
         Node::Nominal(d) => {
             let k = *d as usize;
             if k < ds.len() {
-                out.extend_from_slice(&ds[k].name);
+                if ds[k].wrapper == NO_WRAPPER {
+                    out.extend_from_slice(&ds[k].name);
+                } else {
+                    out = typename_name(ds[k].wrapper as usize);
+                }
             }
         }
         Node::Any => out.extend_from_slice(b"Any"),
@@ -172,42 +193,165 @@ pub(crate) fn nparams(n: &Node) -> usize
     }
 }
 
-/// Parameter `i`: an element's handle, or `None` for a trailing `Vararg`.
-fn param(n: &Node, i: usize) -> Option<u32>
-    ensures { result ≡ so.param n.now i }
+/// How many parameters a datatype has for the order (`so.dt_nparams`): a tuple's, and an instance's.
+fn dt_nparams(ds: &[Decl], n: &Node) -> usize
+    ensures { result ≡ so.dt_nparams ds.now n.now }
 {
     match n {
-        Node::Tuple(xs) => if i < xs.len() { Some(xs[i]) } else { None },
-        Node::Vararg(xs, _) => if i < xs.len() { Some(xs[i]) } else { None },
+        Node::Nominal(d) => {
+            let k = *d as usize;
+            if k < ds.len() { ds[k].params.len() } else { 0 }
+        }
+        Node::Tuple(xs) => xs.len(),
+        Node::Vararg(xs, _) => xs.len() + 1,
+        _ => 0,
+    }
+}
+
+/// Parameter `i` (`so.dt_param`): a tuple element's handle, an instance's parameter, or `None`.
+fn dt_param(ds: &[Decl], n: &Node, i: usize) -> Option<Param>
+    ensures { result ≡ so.dt_param ds.now n.now i }
+{
+    match n {
+        Node::Nominal(d) => {
+            let k = *d as usize;
+            if k < ds.len() {
+                if i < ds[k].params.len() { Some(copy_param(&ds[k].params[i])) } else { None }
+            } else {
+                None
+            }
+        }
+        Node::Tuple(xs) => if i < xs.len() { Some(Param::Ty(xs[i])) } else { None },
+        Node::Vararg(xs, _) => if i < xs.len() { Some(Param::Ty(xs[i])) } else { None },
         _ => None,
     }
 }
 
-/// Two element handles: `datatype_name_cmp` when both are datatypes, else equal (`so.elem_cmp`).
-fn elem_cmp(f: usize, store: &[Node], ds: &[Decl], x: u32, y: u32) -> u8
-    ensures { result ≡ so.elem_cmp f store.now ds.now x y }
+/// `so.num_cmp` on words.
+fn word_cmp(a: u64, b: u64) -> u8
+    ensures { result ≡ so.num_cmp a b }
 {
-    if f == 0 {
-        return 1;
-    }
-    let i = x as usize;
-    let j = y as usize;
-    if i >= store.len() {
-        return 1;
-    }
-    if j >= store.len() {
-        return 1;
-    }
-    if is_dt(&store[i]) & is_dt(&store[j]) {
-        name_cmp(f - 1, store, ds, &store[i], &store[j])
+    if a < b {
+        0
+    } else if b < a {
+        2
     } else {
         1
     }
 }
 
-/// `datatype_name_cmp` on two nodes (`so.name_cmp_node`), comparing elements in `g` steps.
+/// A value parameter's type's rank (`so.value_rank`): `Bool`, `Int64`, `Symbol`, then a type.
+fn value_rank(p: &Param) -> usize
+    ensures { result ≡ so.value_rank p.now }
+{
+    match p {
+        Param::BoolValue(_) => 0,
+        Param::IntValue(_) => 1,
+        Param::SymValue(_) => 2,
+        _ => 3,
+    }
+}
+
+/// Whether a word is negative as an `Int64` (`so.neg_word`).
+fn neg_word(v: u64) -> bool
+    ensures { result ≡ so.neg_word v }
+{
+    v >= 9223372036854775808
+}
+
+/// `value_param_cmp` (`so.value_cmp`): values of one type by value, of two types by their types.
+fn value_cmp(p: &Param, q: &Param) -> u8
+    ensures { result ≡ so.value_cmp p.now q.now }
+{
+    match (p, q) {
+        (Param::IntValue(a), Param::IntValue(b)) => {
+            let na = neg_word(*a);
+            let nb = neg_word(*b);
+            if na == nb {
+                word_cmp(*a, *b)
+            } else if na {
+                0
+            } else {
+                2
+            }
+        }
+        (Param::BoolValue(a), Param::BoolValue(b)) => {
+            let x: usize = if *a { 1 } else { 0 };
+            let y: usize = if *b { 1 } else { 0 };
+            num_cmp(x, y)
+        }
+        (Param::SymValue(a), Param::SymValue(b)) => str_cmp(a, b),
+        _ => num_cmp(value_rank(p), value_rank(q)),
+    }
+}
+
+/// Two type parameters by their nodes (`so.nodes_cmp`): `node_cmp`, or equal
+/// when either is a value or a handle past the store.
+fn nodes_cmp(g: usize, store: &[Node], ds: &[Decl], p: &Param, q: &Param) -> u8
+    ensures { result ≡ so.nodes_cmp (λ a b. so.node_cmp g store.now ds.now a b) store.now p.now q.now }
+{
+    match (p, q) {
+        (Param::Declared(d), Param::Declared(e)) => node_cmp(g, store, ds, &Node::Nominal(*d), &Node::Nominal(*e)),
+        (Param::Declared(d), Param::Ty(y)) => {
+            let j = *y as usize;
+            if j < store.len() { node_cmp(g, store, ds, &Node::Nominal(*d), &store[j]) } else { 1 }
+        }
+        (Param::Ty(x), Param::Declared(e)) => {
+            let i = *x as usize;
+            if i < store.len() { node_cmp(g, store, ds, &store[i], &Node::Nominal(*e)) } else { 1 }
+        }
+        (Param::Ty(x), Param::Ty(y)) => {
+            let i = *x as usize;
+            let j = *y as usize;
+            if (i < store.len()) & (j < store.len()) { node_cmp(g, store, ds, &store[i], &store[j]) } else { 1 }
+        }
+        _ => 1,
+    }
+}
+
+/// Two parameters (`so.param_cmp`): equal handles go on, two values by `value_cmp`, two types by
+/// `node_cmp`, anything else equal.
+fn param_cmp(g: usize, store: &[Node], ds: &[Decl], p: &Option<Param>, q: &Option<Param>) -> u8
+    ensures { result ≡ so.param_cmp (λ a b. so.node_cmp g store.now ds.now a b) store.now p.now q.now }
+{
+    match (p, q) {
+        (Some(Param::Ty(x)), Some(Param::Ty(y))) => {
+            if *x == *y {
+                1
+            } else {
+                let i = *x as usize;
+                let j = *y as usize;
+                if (i < store.len()) & (j < store.len()) { node_cmp(g, store, ds, &store[i], &store[j]) } else { 1 }
+            }
+        }
+        (Some(a), Some(b)) => {
+            if (value_rank(a) < 3) & (value_rank(b) < 3) {
+                value_cmp(a, b)
+            } else {
+                nodes_cmp(g, store, ds, a, b)
+            }
+        }
+        _ => 1,
+    }
+}
+
+/// Two nodes: `datatype_name_cmp` when both are datatypes, else equal (`so.node_cmp`).
+fn node_cmp(f: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
+    ensures { result ≡ so.node_cmp f store.now ds.now a.now b.now }
+{
+    if f == 0 {
+        return 1;
+    }
+    if is_dt(a) & is_dt(b) {
+        name_cmp(f - 1, store, ds, a, b)
+    } else {
+        1
+    }
+}
+
+/// `datatype_name_cmp` on two nodes (`so.name_cmp_node`), comparing parameters in `g` steps.
 fn name_cmp(g: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
-    ensures { result ≡ so.name_cmp_node (λ p q. so.elem_cmp g store.now ds.now p q) ds.now a.now b.now }
+    ensures { result ≡ so.name_cmp_node (λ p q. so.node_cmp g store.now ds.now p q) store.now ds.now a.now b.now }
 {
     if !is_dt(a) {
         return if is_dt(b) { 2 } else { 1 };
@@ -215,21 +359,22 @@ fn name_cmp(g: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
     if !is_dt(b) {
         return 0;
     }
+    let c = str_cmp(&dt_module(ds, a), &dt_module(ds, b));
+    if c != 1 {
+        return c;
+    }
     let c = str_cmp(&dt_name(ds, a), &dt_name(ds, b));
     if c != 1 {
         return c;
     }
-    let na = nparams(a);
-    let c = num_cmp(na, nparams(b));
+    let na = dt_nparams(ds, a);
+    let c = num_cmp(na, dt_nparams(ds, b));
     if c != 1 {
         return c;
     }
     let mut i: usize = 0;
     while (i < 3) & (i < na) {
-        let c = match (param(a, i), param(b, i)) {
-            (Some(x), Some(y)) => if x == y { 1 } else { elem_cmp(g, store, ds, x, y) },
-            _ => 1,
-        };
+        let c = param_cmp(g, store, ds, &dt_param(ds, a, i), &dt_param(ds, b, i));
         if c != 1 {
             return c;
         }

@@ -1255,15 +1255,16 @@ def gen_report_text(c):
 UNION_OF, TUPLE_OF, VARARG_OF, TYPE_OF, EGAL_OF = 16, 32, 48, 64, 65
 
 
-def gen_type_program(c):
+def gen_type_program(c, ranges=False):
     """A program of type constructions for the `types` driver (#561): leaves (builtins, `Any`,
-    `Union{}`, the kinds), `Type{t}`, `Core.TypeEgal{t}` (#655), unions of up to 4, tuples of up to 4,
-    and `Vararg` tuples; mostly leaves early on."""
+    `Union{}`, the kinds; with `ranges`, also `UnitRange{Int64}`, `Base`'s, which a union orders first,
+    #1377), `Type{t}`, `Core.TypeEgal{t}` (#655), unions of up to 4, tuples of up to 4, and `Vararg`
+    tuples; mostly leaves early on."""
     out = bytearray()
     for i in range(1 + c.draw(9)):
         k = c.draw(11)
         if k < 5 or i < 2:
-            out.append(c.draw(TYPEOFBOTTOM))
+            out.append(UNITRANGE if ranges and c.draw(7) == 0 else c.draw(TYPEOFBOTTOM))
         elif k == 10:
             out.append(TYPE_OF)
         elif k == 11:
@@ -1552,7 +1553,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "subenvprog": gen_subenv_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -1624,14 +1625,14 @@ CRATES = {
         "driver": f"//{crate_path('types')}/driver:types_driver_unproved",
         "binary": f"bazel-bin/{crate_path('types')}/driver/types_driver_unproved",
         "ops": {
-            "normal": ["typeprog"],
-            "idem": ["typeprog"],
-            "sub": ["typeprog"],
+            "normal": ["rangeprog"],
+            "idem": ["rangeprog"],
+            "sub": ["rangeprog"],
             "meet": ["msprog"],
             "ms": ["msprog"],
             "dispatch": ["dispatchprog"],
             "typeof": ["valueprog"],
-            "flags": ["typeprog"],
+            "flags": ["rangeprog"],
             "layout": ["typeprog"],
             "subenv": ["subenvprog"],
         },

@@ -4,15 +4,19 @@
 -- Singletons come first, then other isbits datatypes, then the other datatypes, then `Type{…}` and
 -- `Core.TypeEgal{…}` (by their parameters), then the rest. Datatypes tie-break by module, then name,
 -- then the number of parameters, then up to three parameters: equal handles go on, two datatypes
--- compare recursively, and anything else gives up (equal). Every declaration is `Core`'s for now (the builtins are); modules come with declarations
--- (#25).
+-- compare recursively, two values by value, and anything else gives up (equal). An instance of an
+-- applied type compares by its type name's module and name and by its parameters (#1377): Julia's
+-- `Union{AbstractArray{Int64, 3}, AbstractVector{Int64}}` keeps `AbstractVector{Int64}` first, and
+-- `Union{Int64, UnitRange{Int64}}` keeps `UnitRange{Int64}` (`Base`'s) first. Every other declaration is
+-- `Core`'s, as the builtins are.
 from Prim.Native.Nat use ℕ, suc, zero, ◌/◌, ◌%◌, ◌+◌
-from native.Bool use eqb, ltb
+from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
-from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, NO_WRAPPER, Param, Declared, Ty, IntValue, BoolValue, SymValue
+from Rattle.types.specs use typename_name, typename_module
 
 -- `strcmp` on bytes.
 abbrev pub str_cmp : List ℕ → List ℕ → ℕ
@@ -94,9 +98,31 @@ singleton (suc f) store ds h = elim (get_elem? store h) [ | some n ↦ singleton
 
 -- ---- `datatype_name_cmp`
 
--- A datatype's name: its declaration's, `Any`, or `Tuple`.
+-- `Core`, the module of every declaration that is no instance (the builtins are; programs'
+-- declarations will carry their own).
+abbrev pub core_name : List ℕ
+core_name = 67 ∷ 111 ∷ 114 ∷ 101 ∷ []
+
+-- A datatype's module (#1377): an instance's is its type name's (`Base` for `UnitRange{Int64}`), any
+-- other's `Core`.
+abbrev pub dt_module : List Decl → Node → List ℕ
+dt_module ds (Nominal d) = elim (get_elem? ds d) [
+  | some x ↦ cond (eqb (Decl.wrapper x) NO_WRAPPER) core_name (typename_module (Decl.wrapper x))
+  | none ↦ core_name ]
+dt_module ds Any = core_name
+dt_module ds (Tuple xs) = core_name
+dt_module ds (Vararg xs r) = core_name
+dt_module ds Bottom = core_name
+dt_module ds (Union xs) = core_name
+dt_module ds (TypeOf t) = core_name
+dt_module ds (TypeEgal k t) = core_name
+
+-- A datatype's name: an instance's type name's (`AbstractArray` for `AbstractVector{Int64}`, #1377), any
+-- other declaration's own, `Any`, or `Tuple`.
 abbrev pub dt_name : List Decl → Node → List ℕ
-dt_name ds (Nominal d) = elim (get_elem? ds d) [ | some x ↦ Decl.name x | none ↦ [] ]
+dt_name ds (Nominal d) = elim (get_elem? ds d) [
+  | some x ↦ cond (eqb (Decl.wrapper x) NO_WRAPPER) (Decl.name x) (typename_name (Decl.wrapper x))
+  | none ↦ [] ]
 dt_name ds Any = 65 ∷ 110 ∷ 121 ∷ []
 dt_name ds (Tuple xs) = 84 ∷ 117 ∷ 112 ∷ 108 ∷ 101 ∷ []
 dt_name ds (Vararg xs r) = 84 ∷ 117 ∷ 112 ∷ 108 ∷ 101 ∷ []
@@ -116,47 +142,103 @@ nparams (Union xs) = 0
 nparams (TypeOf t) = 0
 nparams (TypeEgal k t) = 0
 
--- Parameter `i`: an element's handle, or `none` (a trailing `Vararg`, or none at all).
-abbrev pub param : Node → ℕ → Option ℕ
-param (Tuple xs) i = get_elem? xs i
-param (Vararg xs r) i = get_elem? xs i
-param Any i = none
-param Bottom i = none
-param (Nominal d) i = none
-param (Union xs) i = none
-param (TypeOf t) i = none
-param (TypeEgal k t) i = none
+-- How many parameters a datatype has for the order (#1377): a tuple's, as `nparams`, and an instance's.
+abbrev pub dt_nparams : List Decl → Node → ℕ
+dt_nparams ds (Nominal d) = elim (get_elem? ds d) [ | some x ↦ length (Decl.params x) | none ↦ 0 ]
+dt_nparams ds Any = 0
+dt_nparams ds (Tuple xs) = length xs
+dt_nparams ds (Vararg xs r) = suc (length xs)
+dt_nparams ds Bottom = 0
+dt_nparams ds (Union xs) = 0
+dt_nparams ds (TypeOf t) = 0
+dt_nparams ds (TypeEgal k t) = 0
 
--- Two parameters, given the comparison of two datatypes' handles (`c`): equal handles go on, and
--- anything but two element types gives up.
-abbrev pub param_cmp : (ℕ → ℕ → ℕ) → Option ℕ → Option ℕ → ℕ
-param_cmp c (some x) (some y) = cond (eqb x y) 1 (c x y)
-param_cmp c (some x) none = 1
-param_cmp c none (some y) = 1
-param_cmp c none none = 1
+-- An element's handle as a parameter.
+abbrev pub ty_of : Option ℕ → Option Param
+ty_of (some h) = some (Ty h)
+ty_of none = none
+
+-- Parameter `i`: a tuple element's handle, an instance's parameter, or `none` (a trailing `Vararg`, or
+-- none at all).
+abbrev pub dt_param : List Decl → Node → ℕ → Option Param
+dt_param ds (Nominal d) i = elim (get_elem? ds d) [ | some x ↦ get_elem? (Decl.params x) i | none ↦ none ]
+dt_param ds (Tuple xs) i = ty_of (get_elem? xs i)
+dt_param ds (Vararg xs r) i = ty_of (get_elem? xs i)
+dt_param ds Any i = none
+dt_param ds Bottom i = none
+dt_param ds (Union xs) i = none
+dt_param ds (TypeOf t) i = none
+dt_param ds (TypeEgal k t) i = none
+
+-- A parameter that is a type, as its node: a declared type's `Nominal`, a handle's node; a value, none.
+abbrev pub param_node : List Node → Param → Option Node
+param_node store (Declared d) = some (Nominal d)
+param_node store (Ty h) = get_elem? store h
+param_node store (IntValue v) = none
+param_node store (BoolValue b) = none
+param_node store (SymValue s) = none
+
+-- A value parameter's type, ranked as `datatype_name_cmp` orders their names (`Bool`, `Int64`,
+-- `Symbol`: all `Core`'s, none with parameters); a type ranks after them, but never meets a value.
+abbrev pub value_rank : Param → ℕ
+value_rank (BoolValue b) = 0
+value_rank (IntValue v) = 1
+value_rank (SymValue s) = 2
+value_rank (Declared d) = 3
+value_rank (Ty h) = 3
+
+-- Whether a word is negative as an `Int64`.
+abbrev pub neg_word : ℕ → Bool
+neg_word v = leb 9223372036854775808 v
+
+abbrev pub bool_rank : Bool → ℕ
+bool_rank true = 1
+bool_rank false = 0
+
+-- `value_param_cmp`: values of one type by value (an `Int` as a signed number, a `Bool` false first, a
+-- `Symbol` by `strcmp`), values of two types by their types.
+abbrev pub value_cmp : Param → Param → ℕ
+value_cmp (IntValue a) (IntValue b) = cond (eqb (bool_rank (neg_word a)) (bool_rank (neg_word b))) (num_cmp a b) (cond (neg_word a) 0 2)
+value_cmp (BoolValue a) (BoolValue b) = num_cmp (bool_rank a) (bool_rank b)
+value_cmp (SymValue a) (SymValue b) = str_cmp a b
+value_cmp p q = num_cmp (value_rank p) (value_rank q)
+
+-- Whether a parameter is a value, not a type (`is_value_param`).
+abbrev pub is_value : Param → Bool
+is_value p = ltb (value_rank p) 3
+
+-- Two type parameters by their nodes, given `c`; equal when either is a value or a handle past the store.
+abbrev pub nodes_cmp : (Node → Node → ℕ) → List Node → Param → Param → ℕ
+nodes_cmp c store p q = elim (param_node store p) [ | some a ↦ elim (param_node store q) [ | some b ↦ c a b | none ↦ 1 ] | none ↦ 1 ]
+
+-- Two parameters, given the comparison of two datatypes' nodes (`c`): equal handles go on, two values
+-- compare by `value_cmp`, two types by `c`, and anything else gives up (equal).
+abbrev pub param_cmp : (Node → Node → ℕ) → List Node → Option Param → Option Param → ℕ
+param_cmp c store (some (Ty x)) (some (Ty y)) =
+    cond (eqb x y) 1 (elim (get_elem? store x) [ | some a ↦ elim (get_elem? store y) [ | some b ↦ c a b | none ↦ 1 ] | none ↦ 1 ])
+param_cmp c store (some p) (some q) = cond (is_value p && is_value q) (value_cmp p q) (nodes_cmp c store p q)
+param_cmp c store (some p) none = 1
+param_cmp c store none q = 1
 
 -- Parameters `i` on, at most `k` of them, while `a` has them.
-abbrev pub params_cmp : (ℕ → ℕ → ℕ) → ℕ → ℕ → Node → Node → ℕ
-params_cmp c zero i a b = 1
-params_cmp c (suc k) i a b = cond (ltb i (nparams a)) (lex (param_cmp c (param a i) (param b i)) (params_cmp c k (suc i) a b)) 1
+abbrev pub params_cmp : (Node → Node → ℕ) → List Node → List Decl → ℕ → ℕ → Node → Node → ℕ
+params_cmp c store ds zero i a b = 1
+params_cmp c store ds (suc k) i a b =
+    cond (ltb i (dt_nparams ds a)) (lex (param_cmp c store (dt_param ds a i) (dt_param ds b i)) (params_cmp c store ds k (suc i) a b)) 1
 
--- `datatype_name_cmp` on two nodes: a non-datatype after a datatype; then module (all `Core`),
--- name, the number of parameters, and the first three parameters.
-abbrev pub name_cmp_node : (ℕ → ℕ → ℕ) → List Decl → Node → Node → ℕ
-name_cmp_node c ds a b =
+-- `datatype_name_cmp` on two nodes: a non-datatype after a datatype; then module, name, the number of
+-- parameters, and the first three parameters.
+abbrev pub name_cmp_node : (Node → Node → ℕ) → List Node → List Decl → Node → Node → ℕ
+name_cmp_node c store ds a b =
     cond (not (is_dt a)) (cond (is_dt b) 2 1)
       (cond (not (is_dt b)) 0
-        (lex (str_cmp (dt_name ds a) (dt_name ds b)) (lex (num_cmp (nparams a) (nparams b)) (params_cmp c 3 0 a b))))
+        (lex (str_cmp (dt_module ds a) (dt_module ds b)) (lex (str_cmp (dt_name ds a) (dt_name ds b))
+          (lex (num_cmp (dt_nparams ds a) (dt_nparams ds b)) (params_cmp c store ds 3 0 a b)))))
 
--- Two element handles: `datatype_name_cmp` when both are datatypes, else equal (Julia gives up).
-abbrev pub elem_cmp : ℕ → List Node → List Decl → ℕ → ℕ → ℕ
-elem_cmp zero store ds x y = 1
-elem_cmp (suc f) store ds x y = elim (get_elem? store x) [
-  | some a ↦ elim (get_elem? store y) [
-      | some b ↦ cond (is_dt a && is_dt b) (name_cmp_node (λ p q. elem_cmp f store ds p q) ds a b) 1
-      | none ↦ 1 ]
-  | none ↦ 1
-]
+-- Two parameters' nodes: `datatype_name_cmp` when both are datatypes, else equal (Julia gives up).
+abbrev pub node_cmp : ℕ → List Node → List Decl → Node → Node → ℕ
+node_cmp zero store ds a b = 1
+node_cmp (suc f) store ds a b = cond (is_dt a && is_dt b) (name_cmp_node (λ p q. node_cmp f store ds p q) store ds a b) 1
 
 -- ---- `union_sort_cmp`
 
@@ -183,7 +265,7 @@ sort_key store (Vararg xs r) = some (Vararg xs r)
 -- `datatype_name_cmp` of the two nodes' keys.
 abbrev pub key_cmp : ℕ → List Node → List Decl → Node → Node → ℕ
 key_cmp f store ds a b = elim (sort_key store a) [
-  | some ka ↦ elim (sort_key store b) [ | some kb ↦ name_cmp_node (λ p q. elem_cmp f store ds p q) ds ka kb | none ↦ 1 ]
+  | some ka ↦ elim (sort_key store b) [ | some kb ↦ name_cmp_node (λ p q. node_cmp f store ds p q) store ds ka kb | none ↦ 1 ]
   | none ↦ 1
 ]
 

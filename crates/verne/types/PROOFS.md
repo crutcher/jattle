@@ -34,8 +34,10 @@ What `types` claims, and how each claim stands (#369; the format is `tools/pytho
 | `types.check-sound-checked` | SPEC claim 3 from the store it is given (#1302): with the store premises of one load check, `premises::premises_ok`, and a pattern and an environment whose closed types are in that store, a `true` from `check` is sound; the interning pass keeps the store well-formed and declared (`pass-wd`, by partial triples) | proved: `check-sound-checked` | `types.premises-checks` |
 | `types.is_subtype-julia` | `is_subtype` answers as Julia 1.14 does on nominal types, unions, tuples and `Vararg`s, except ADR 0001 cases 0004 and 0005 | checked: `decides_as_julia`, and `tuples_of_unions_are_sound` | `types.is_subtype` |
 | `types.is_subtype-typeof-julia` | with `Type{T}`, `is_subtype` answers as Julia 1.14 does, except ADR 0001 case 0006 (the kind cover distributed over tuples: true here, false in Julia); `TypeofBottom` and `Type{Union{}}` are equal, as there (#597) | checked: `type_of_as_julia`, and `difftest types` op `sub` | `types.is_subtype` |
-| `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp` | proved: `union_cmp` | |
+| `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp` | proved: `union_cmp` | `types.typename_module` |
 | `types.union_cmp-julia` | `union_cmp` orders as Julia 1.14's `union_sort_cmp` | checked: `orders_as_julia` | `types.union_cmp` |
+| `types.union_cmp-instances` | `union_cmp` orders instances of applied types as Julia 1.14's `union_sort_cmp`: by the type name's module and name, then the parameters (#1377) | checked: `instances_order_as_julia` | `types.union_cmp` |
+| `types.typename_module` | `typename_module` is `specs.typename_module`, a builtin type name's module from the generated tables | proved: `typename_module` | |
 | `types.union_of` | `normal::union_of` is `specs/Normal.antt`'s `union_of` | proved: `union_of` | `types.is_subtype`, `types.union_cmp` |
 | `types.union_of-julia` | `union_of` gives Julia 1.14's normal forms (subsumption, order, `Vararg` merging) | checked: `normalizes_as_julia` | `types.union_of` |
 | `types.tuple_of` | `normal::tuple_of` is `specs/Normal.antt`'s `tuple_of` | proved: `tuple_of` | |
