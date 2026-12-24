@@ -48,6 +48,9 @@ with known differences): the corpus crate is made by
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `ends_with`, `with_end` and `listed`'s format; and `run` on small
+  corpora in memory: agreeing pairs pass, an unlisted difference fails, a listed pair that agrees
+  fails, a listed path that is no source fails, and a source with no expected file fails.
 - **Proofs:** the crate is `#![total]` and `#![never_panics]`, each loop with a measure; the runner is
   proved to slice only within its texts (through `testfiles`' spans).
 - **Tests:** the lexer's and parser's conformance (`//tests/conformance/lexer/check:lex_test`,

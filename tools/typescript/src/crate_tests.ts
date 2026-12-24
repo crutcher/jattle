@@ -26,7 +26,6 @@ export const HOMES: Record<string, string> = {
 export const PENDING: string[] = [
   "crates/math/bigfloat",
   "crates/util/numtext",
-  "crates/rattle/corpus",
   "crates/verne/ast/driver",
   "crates/verne/base/driver",
   "crates/verne/cli/driver",
