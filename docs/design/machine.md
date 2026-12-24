@@ -4,8 +4,8 @@ How Verne runs a call: the caller becomes a value in a list, and the run is one 
 The definitions are in `crates/verne/eval/specs/EvalIr.antt`, under "The machine". The research behind
 them is RFC 02 (#921).
 
-**Where it stands:** lowering's theorem is stated over the machine. The code still runs calls by
-recursion.
+**Where it stands:** lowering's theorem is stated over the machine, and its code is written and proved
+(`s_run` in `eval_ir.rt`). `eval_ir_in` still runs calls by recursion.
 
 ## Why
 
