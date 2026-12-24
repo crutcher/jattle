@@ -5,6 +5,8 @@ the abstract tree Julia's `Expr` is: JuliaSyntax's `node_to_expr`, for M4's subs
 M5's control flow (#332). The
 interpreter of M4 (#286) evaluates it, and M5's lowering will take it as input.
 
+`from_source(src)` is the same for a source, through the parse lowering reads (`parse_validated`).
+
 **Use it when** you need the meaning of a parse rather than its bytes: heads with their arguments in
 Julia's order, symbols, and literal values.
 
@@ -56,6 +58,9 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 
 ## How it is checked
 
+- **Tests** (`src/tests.rt`, #1189): `to_expr`, through `from_source`, on a statement of each rule
+  above: infix and prefix calls, parentheses, `parameters` moved second, a glued sign, hex and float
+  literals, `Bool`s, `+=` and `?:`.
 - **Proofs:** `to_expr` returns exactly `specs.to_expr`, given that the leaves fit in the source
   (every parse's do, #282). Total. `proofs/Stack.antt` relates the `Vec` stacks to the spec's lists
   (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
