@@ -12,6 +12,7 @@
 -- `triple-conseq` to strengthen a precondition and weaken a postcondition, `triple-each` with an
 -- invariant over a list, and `triple-throw` only from an impossible precondition.
 from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
 from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
 from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, ret, throw, bind, bind_step, each, Keeps
 
@@ -87,3 +88,51 @@ pub triple-carry : {S E A : Type 0} (R : S → S → Type 0) (U : S → Type 0) 
 triple-carry R U up P Q m km t s p =
   let r = t s p.0 in
   (r.0, r.1, (r.2, up s (m s).1 p.1 (km s)))
+
+-- ---- Triples with an escape
+
+-- `TripleE X P m Q`: from a start state in `P`, `m` ends done in `Q`, or ends in a state that `X` says
+-- is exceptional. For a step that may stop only where some outside bound is broken (a store past its
+-- handle space), with `X` that bound's failure, kept by every later step (`EscapeKept`).
+abbrev pub TripleE : {S E A : Type 0} → (S → Type 0) → (S → Type 0) → St S E A → (A → S → Type 0) → Type 0
+TripleE {S = S} {A = A} X P m Q = (s : S) → P s → ((a : A) × ((m s).0 ≡ done a) × Q a (m s).1) ⊎ X (m s).1
+
+-- Once exceptional, a state stays so through `m`.
+abbrev pub EscapeKept : {S E A : Type 0} → (S → Type 0) → St S E A → Type 0
+EscapeKept X m = Keeps (λ s t. X s → X t) m
+
+pub triplee-of : {S E A : Type 0} (X P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Triple P m Q → TripleE X P m Q
+triplee-of X P Q m t s p = inl (t s p)
+
+pub triplee-ret : {S E A : Type 0} (X P : S → Type 0) (Q : A → S → Type 0) (a : A) → ((s : S) → P s → Q a s)
+    → TripleE X P (ret {S = S} {E = E} a) Q
+triplee-ret X P Q a pq s p = inl (a, refl, pq s p)
+
+-- A step that, from `P`, always escapes.
+pub triplee-escape : {S E A : Type 0} (X P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → ((s : S) → P s → X (m s).1)
+    → TripleE X P m Q
+triplee-escape X P Q m esc s p = inr (esc s p)
+
+pub triplee-conseq : {S E A : Type 0} (X P P' : S → Type 0) (Q Q' : A → S → Type 0) (m : St S E A)
+    → ((s : S) → P' s → P s) → ((a : A) (s : S) → Q a s → Q' a s) → TripleE X P m Q → TripleE X P' m Q'
+triplee-conseq X P P' Q Q' m pre post t s p = elim (t s (pre s p)) [
+  | inl r ↦ inl (r.0, r.1, post r.0 (m s).1 r.2)
+  | inr x ↦ inr x
+]
+
+pub triplee-bind-step : {S E A B : Type 0} (X : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (k : A → St S E B)
+    → ((a : A) → EscapeKept X (k a)) → ((a : A) → TripleE X (Q a) (k a) R)
+    → (x : Step E A) (t : S) → (((a : A) × (x ≡ done a) × Q a t) ⊎ X t)
+    → ((b : B) × ((bind_step (x, t) k).0 ≡ done b) × R b (bind_step (x, t) k).1) ⊎ X (bind_step (x, t) k).1
+triplee-bind-step X Q R k ek tk (done a) t (inl r) =
+  let aa : a ≡ r.0 = ap (λ y. elim y [ | done b ↦ b | stop e ↦ a ]) r.1 in
+  tk a t (subst (λ c. Q c t) (sym aa) r.2)
+triplee-bind-step X Q R k ek tk (done a) t (inr x) = inr (ek a t x)
+triplee-bind-step X Q R k ek tk (stop e) t (inl r) = absurd (grind (r.1))
+triplee-bind-step X Q R k ek tk (stop e) t (inr x) = inr x
+
+-- Sequencing, given that the rest keeps an escape.
+pub triplee-bind : {S E A B : Type 0} (X P : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (m : St S E A)
+    (k : A → St S E B) → ((a : A) → EscapeKept X (k a)) → TripleE X P m Q → ((a : A) → TripleE X (Q a) (k a) R)
+    → TripleE X P (bind m k) R
+triplee-bind X P Q R m k ek tm tk s p = triplee-bind-step X Q R k ek tk (m s).0 (m s).1 (tm s p)
