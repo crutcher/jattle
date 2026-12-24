@@ -43,6 +43,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | Numbers of any size | `crates/math/nat`, `crates/math/bigint` (READMEs list each contract) |
 | Showing a value in a failure | `crates/rattle/show` (`Show`, `Text`) |
 | Property tests | `crates/rattle/check` (`Gen`: `words`, `edgy`, `pick`, `one_of`, `vec_of`, tuples; `check_kept`) |
+| A proved unwrap (no panic, the caller shows the variant) | `crates/rattle/prove`: `x.prove_ok()` on a `Result` or `Option`, `x.prove_err()` |
 | Matchers | `crates/rattle/expect` (`verify_that_pure!`, `expect_that_pure!`, `verify_that_why!`, `note!`, `eq`, `some`, `elements_are!`; each check's suffix names its environment: `_pure`, `_why`, `_io`, `_panics`; `prove_that!`/`prove_true!` are proved at build, in any environment) |
 | Generated `Nat`s | `crates/math/nat/testing` (`nats()`, `shifts()`) |
 | Files in a test | `bazel/files.bzl`'s `rattle_files`, and `crates/rattle/testfiles` (`lines`, `words`, `blocks`, `find`) |

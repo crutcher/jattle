@@ -65,6 +65,16 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(levels["a.thm"], "proved")
         self.assertEqual(levels["a.later"], "open")
 
+    def test_a_traits_method_declared_with_its_contract(self):
+        (self.root / "crates/a/src/tr.rt").write_text(
+            "pub trait T {\n    fn m(self) -> u8\n        requires { ⊤ }\n        ensures { result ≡ 1 };\n\n    fn plain(self) -> u8;\n}\n")
+        self.ledger(["| `a.m` | m is 1 | proved: `T::m` | |"])
+        claims, errors = self.load()
+        self.assertEqual(errors, [])
+        self.ledger(["| `a.plain` | no contract | proved: `T::plain` | |"])
+        claims, errors = self.load()
+        self.assertEqual(len(errors), 1)
+
     def test_names_that_dont_exist(self):
         self.ledger([
             "| `a.g` | g has no ensures | proved: `g` | |",

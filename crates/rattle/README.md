@@ -8,6 +8,7 @@ checks both; the breaks still listed in `tools/python/group_check_exceptions.txt
 
 | Crate | What it gives |
 |---|---|
+| [prove](prove) | Unwrapping that the caller proves: `prove_ok` (on a `Result` or an `Option`) and `prove_err`, safe, whose `requires` makes every call site show the variant, in any environment. |
 | [testkit](testkit) | What a proved test needs: the test runner (`Env::check`, a body that can't print or panic, its checks in a `Log`), a linear failure recorder (`Recorder`) and a seeded generator (`Rng`). It re-exports `show`'s `Text` and `report`. |
 | [check](check) | Property-based testing: a test case is a stream of choices that generators draw from, and failures shrink by shrinking the stream. Generators are values (`Gen`, with `words`, `edgy`, `pick`, `one_of`, `vec_of` and tuples), and promise what they give. |
 | [expect](expect) | Matchers for tests, googletest-style: `verify_that_pure!` and `expect_that_pure!` (for a runner's body), `verify_that_why!` (for `check` properties), `expect_that_io!` and `assert_that_panics!` (older tests), over comparisons, combinators, containers, text, `Option`/`Result`, tuples and fields. Each matcher's result is proved to be its spec, and a failure says what was expected and found. |
