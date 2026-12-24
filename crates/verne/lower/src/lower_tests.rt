@@ -7,7 +7,7 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use check::{boolean, check_kept, word, Choices, Config, Property};
 use eval::eval_ir::{eval_ir, run_ir, Run};
 use eval::process::{start, BindingKind, Event, Global, Process, Stream};
-use expect::{eq, note, quoted, Recorder, Text, expect_that_io, verify_that_why};
+use expect::{eq, note, quoted, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng, Recorder};
 use ir::well_formed;
 
 use crate::reval::{reval, Flow, RCtx, RState, Stop};
@@ -57,19 +57,18 @@ fn threw(e: Exception) -> Run {
 
 /// Checks that `src` lowers to well-formed code whose run ends as `want` and prints `printed`.
 #[partial]
-fn runs_as(r: &mut Recorder, src: &[u8], want: Run, printed: &[u8])
-    always io { ⊤ }
+fn runs_as(r: &mut Log, src: &[u8], want: Run, printed: &[u8])
 {
     let got = run(src);
     let program = quoted(src);
     match got {
         Some((run, p, ok)) => {
-            if !(expect_that_io!(r, ok, eq(true)) & expect_that_io!(r, run, eq(want)) & expect_that_io!(r, stdout(&p), eq(bytes(printed)))) {
-                expect_that_io!(r, program, eq(quoted(b"")));
+            if !(expect_that_pure!(r, ok, eq(true)) & expect_that_pure!(r, run, eq(want)) & expect_that_pure!(r, stdout(&p), eq(bytes(printed)))) {
+                expect_that_pure!(r, program, eq(quoted(b"")));
             }
         }
         None => {
-            expect_that_io!(r, program, eq(quoted(b"")));
+            expect_that_pure!(r, program, eq(quoted(b"")));
         }
     }
 }
@@ -80,16 +79,17 @@ fn lowers_calls_and_globals() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    runs_as(&mut r, b"1 + 2 * 3", returned(Value::Int(7)), b"");
-    runs_as(&mut r, b"begin x = 2; y = x * 3; x + y end", returned(Value::Int(8)), b"");
-    runs_as(&mut r, b"begin print(1); println(2, 3); 4 end", returned(Value::Int(4)), b"123\n");
-    // A call names Main (#656): a name Main binds isn't Base's builtin, and isn't callable yet; the
-    // arguments run first.
-    runs_as(&mut r, b"begin x = 1; x(2) end", threw(Exception::Unsupported), b"");
-    runs_as(&mut r, b"begin print = 3; print(1) end", threw(Exception::Unsupported), b"");
-    runs_as(&mut r, b"begin x = 1; x(print(5)) end", threw(Exception::Unsupported), b"5");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        runs_as(log, b"1 + 2 * 3", returned(Value::Int(7)), b"");
+        runs_as(log, b"begin x = 2; y = x * 3; x + y end", returned(Value::Int(8)), b"");
+        runs_as(log, b"begin print(1); println(2, 3); 4 end", returned(Value::Int(4)), b"123\n");
+        // A call names Main (#656): a name Main binds isn't Base's builtin, and isn't callable yet; the
+        // arguments run first.
+        runs_as(log, b"begin x = 1; x(2) end", threw(Exception::Unsupported), b"");
+        runs_as(log, b"begin print = 3; print(1) end", threw(Exception::Unsupported), b"");
+        runs_as(log, b"begin x = 1; x(print(5)) end", threw(Exception::Unsupported), b"5");
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -98,15 +98,16 @@ fn lowers_short_circuits_and_chains() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    runs_as(&mut r, b"true && false", returned(Value::Bool(false)), b"");
-    runs_as(&mut r, b"false || 1 < 2", returned(Value::Bool(true)), b"");
-    runs_as(&mut r, b"1 < 2 <= 2 < 3", returned(Value::Bool(true)), b"");
-    runs_as(&mut r, b"3 < 2 < 1", returned(Value::Bool(false)), b"");
-    // Only what runs prints: the chain stops at its first false comparison.
-    runs_as(&mut r, b"begin 2 < 1 < (print(9); 3) end", returned(Value::Bool(false)), b"");
-    runs_as(&mut r, b"1 && true", threw(Exception::TypeError(Value::Int(1))), b"");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        runs_as(log, b"true && false", returned(Value::Bool(false)), b"");
+        runs_as(log, b"false || 1 < 2", returned(Value::Bool(true)), b"");
+        runs_as(log, b"1 < 2 <= 2 < 3", returned(Value::Bool(true)), b"");
+        runs_as(log, b"3 < 2 < 1", returned(Value::Bool(false)), b"");
+        // Only what runs prints: the chain stops at its first false comparison.
+        runs_as(log, b"begin 2 < 1 < (print(9); 3) end", returned(Value::Bool(false)), b"");
+        runs_as(log, b"1 && true", threw(Exception::TypeError(Value::Int(1))), b"");
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -115,13 +116,14 @@ fn lowers_branches_and_lets() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    runs_as(&mut r, b"if 1 < 2\n 10\nelse\n 20\nend", returned(Value::Int(10)), b"");
-    runs_as(&mut r, b"if 2 < 1\n 10\nelseif 1 < 2\n 30\nend", returned(Value::Int(30)), b"");
-    runs_as(&mut r, b"if false\n 1\nend", returned(Value::Nothing), b"");
-    runs_as(&mut r, b"let a = 1, b = a + 1\n a * 10 + b\nend", returned(Value::Int(12)), b"");
-    runs_as(&mut r, b"1 < 2 ? 5 : 6", returned(Value::Int(5)), b"");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        runs_as(log, b"if 1 < 2\n 10\nelse\n 20\nend", returned(Value::Int(10)), b"");
+        runs_as(log, b"if 2 < 1\n 10\nelseif 1 < 2\n 30\nend", returned(Value::Int(30)), b"");
+        runs_as(log, b"if false\n 1\nend", returned(Value::Nothing), b"");
+        runs_as(log, b"let a = 1, b = a + 1\n a * 10 + b\nend", returned(Value::Int(12)), b"");
+        runs_as(log, b"1 < 2 ? 5 : 6", returned(Value::Int(5)), b"");
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -130,16 +132,17 @@ fn lowers_loops() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    runs_as(&mut r, b"begin i = 0; s = 0; while i < 4; global i += 1; global s += i; end; s end", returned(Value::Int(10)), b"");
-    // In a file, `i += 1` in a top-level loop is a new local (Julia's soft scope), read before it is
-    // assigned.
-    runs_as(&mut r, b"begin i = 0; while i < 4; i += 1; end end", threw(Exception::UndefVarError(bytes(b"i"), VarScope::Local)), b"");
-    // continue skips 2, break stops at 4, and the loop's locals are the let's.
-    runs_as(&mut r, b"let s = 0, i = 0\n while true\n i += 1\n i == 2 && continue\n i == 4 && break\n s += i\n end\n s\nend",
-        returned(Value::Int(4)), b"");
-    runs_as(&mut r, b"while false\nend", returned(Value::Nothing), b"");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        runs_as(log, b"begin i = 0; s = 0; while i < 4; global i += 1; global s += i; end; s end", returned(Value::Int(10)), b"");
+        // In a file, `i += 1` in a top-level loop is a new local (Julia's soft scope), read before it is
+        // assigned.
+        runs_as(log, b"begin i = 0; while i < 4; i += 1; end end", threw(Exception::UndefVarError(bytes(b"i"), VarScope::Local)), b"");
+        // continue skips 2, break stops at 4, and the loop's locals are the let's.
+        runs_as(log, b"let s = 0, i = 0\n while true\n i += 1\n i == 2 && continue\n i == 4 && break\n s += i\n end\n s\nend",
+            returned(Value::Int(4)), b"");
+        runs_as(log, b"while false\nend", returned(Value::Nothing), b"");
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -148,11 +151,12 @@ fn reports_what_isnt_there() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    runs_as(&mut r, b"begin print(1); y + 1 end", threw(Exception::UndefVarError(bytes(b"y"), VarScope::Main)), b"1");
-    // A local read before it is assigned.
-    runs_as(&mut r, b"let\n local z\n z\nend", threw(Exception::UndefVarError(bytes(b"z"), VarScope::Local)), b"");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        runs_as(log, b"begin print(1); y + 1 end", threw(Exception::UndefVarError(bytes(b"y"), VarScope::Main)), b"1");
+        // A local read before it is assigned.
+        runs_as(log, b"let\n local z\n z\nend", threw(Exception::UndefVarError(bytes(b"z"), VarScope::Local)), b"");
+        Ok(())
+    }).finish()
 }
 
 /// One index, and a one-element tuple, for a `BoundsError`'s payload (#367).
@@ -187,25 +191,26 @@ fn lowers_tuples_and_indexing() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    // `(a, b)` is `Core.tuple`, and `t[i]` `Base.getindex`, each argument read left to right.
-    runs_as(&mut r, b"begin x = 1; (x, x + 1) end", returned(pair(Value::Int(1), Value::Int(2))), b"");
-    runs_as(&mut r, b"()", returned(Value::Tuple(Vec::new())), b"");
-    runs_as(&mut r, b"begin t = (1, (2, nothing)); println(t); t[2][1] end", returned(Value::Int(2)), b"(1, (2, nothing))\n");
-    runs_as(&mut r, b"begin t = (print(1), print(2)); length(t) end", returned(Value::Int(2)), b"12");
-    runs_as(&mut r, b"(1, 2)[3]", threw(Exception::BoundsError(pair(Value::Int(1), Value::Int(2)), at_index(3))), b"");
-    runs_as(&mut r, b"(1, 2) == (1, 2.0)", returned(Value::Bool(true)), b"");
-    // An assignment among the elements would be a named tuple, which M5 doesn't have.
-    runs_as(&mut r, b"(x = 1, y = 2)", threw(Exception::Unsupported), b"");
-    // `end` and `begin` in an index are `lastindex` and `firstindex` of the indexed value, evaluated
-    // once; in a dimension with several indices; a nested index's are its own (#417).
-    runs_as(&mut r, b"begin t = (4, 5, 6); t[end] end", returned(Value::Int(6)), b"");
-    runs_as(&mut r, b"begin t = (4, 5, 6); t[end - 1] + t[begin] end", returned(Value::Int(9)), b"");
-    runs_as(&mut r, b"(print(1); (7, 8))[end]", returned(Value::Int(8)), b"1");
-    runs_as(&mut r, b"begin u = (1, 2); t = (5, 6, 7); t[u[end]] end", returned(Value::Int(6)), b"");
-    runs_as(&mut r, b"(4:9)[end, end]", returned(Value::Int(9)), b"");
-    runs_as(&mut r, b"nothing[end]", threw(Exception::MethodError(bytes(b"lastindex"), only(Value::Nothing))), b"");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // `(a, b)` is `Core.tuple`, and `t[i]` `Base.getindex`, each argument read left to right.
+        runs_as(log, b"begin x = 1; (x, x + 1) end", returned(pair(Value::Int(1), Value::Int(2))), b"");
+        runs_as(log, b"()", returned(Value::Tuple(Vec::new())), b"");
+        runs_as(log, b"begin t = (1, (2, nothing)); println(t); t[2][1] end", returned(Value::Int(2)), b"(1, (2, nothing))\n");
+        runs_as(log, b"begin t = (print(1), print(2)); length(t) end", returned(Value::Int(2)), b"12");
+        runs_as(log, b"(1, 2)[3]", threw(Exception::BoundsError(pair(Value::Int(1), Value::Int(2)), at_index(3))), b"");
+        runs_as(log, b"(1, 2) == (1, 2.0)", returned(Value::Bool(true)), b"");
+        // An assignment among the elements would be a named tuple, which M5 doesn't have.
+        runs_as(log, b"(x = 1, y = 2)", threw(Exception::Unsupported), b"");
+        // `end` and `begin` in an index are `lastindex` and `firstindex` of the indexed value, evaluated
+        // once; in a dimension with several indices; a nested index's are its own (#417).
+        runs_as(log, b"begin t = (4, 5, 6); t[end] end", returned(Value::Int(6)), b"");
+        runs_as(log, b"begin t = (4, 5, 6); t[end - 1] + t[begin] end", returned(Value::Int(9)), b"");
+        runs_as(log, b"(print(1); (7, 8))[end]", returned(Value::Int(8)), b"1");
+        runs_as(log, b"begin u = (1, 2); t = (5, 6, 7); t[u[end]] end", returned(Value::Int(6)), b"");
+        runs_as(log, b"(4:9)[end, end]", returned(Value::Int(9)), b"");
+        runs_as(log, b"nothing[end]", threw(Exception::MethodError(bytes(b"lastindex"), only(Value::Nothing))), b"");
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -214,23 +219,24 @@ fn lowers_destructuring() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    // From a tuple literal of as many elements: each evaluated, then each assigned, so a swap swaps.
-    runs_as(&mut r, b"begin a = 1; b = 2; (a, b) = (b, a); println(a, b); a end", returned(Value::Int(2)), b"21\n");
-    runs_as(&mut r, b"begin a, b = (print(1); 2), (print(3); 4); a + b end", returned(Value::Int(6)), b"13");
-    // Otherwise through `indexed_iterate`: the value its own, a number once.
-    runs_as(&mut r, b"begin t = (1, 2, 3); a, b = t; a + b end", returned(Value::Int(3)), b"");
-    runs_as(&mut r, b"begin a, (b, c) = (1, (2, 3)); a + b + c end", returned(Value::Int(6)), b"");
-    runs_as(&mut r, b"begin a, b = 1 end", threw(Exception::BoundsError(Value::Int(1), at_index(2))), b"");
-    runs_as(&mut r, b"begin t = (1,); a, b = t end", threw(Exception::BoundsError(single(Value::Int(1)), at_index(2))), b"");
-    // `local` declares each name in its block.
-    runs_as(&mut r, b"let\n local a, b = (5, 6)\n a * b\nend", returned(Value::Int(30)), b"");
-    // Fewer elements in a literal than names: Julia's syntax error, before any scope's; a nested
-    // literal's is a `BoundsError` when it runs.
-    expect_that_io!(&mut r, lower_first(b"a, b = (1,)").is_none(), eq(true));
-    expect_that_io!(&mut r, lower_first(b"let\n local x\n global x\n a, b = (1,)\nend").is_none(), eq(true));
-    runs_as(&mut r, b"a, (b, c) = (1, (2,))", threw(Exception::BoundsError(single(Value::Int(2)), at_index(2))), b"");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // From a tuple literal of as many elements: each evaluated, then each assigned, so a swap swaps.
+        runs_as(log, b"begin a = 1; b = 2; (a, b) = (b, a); println(a, b); a end", returned(Value::Int(2)), b"21\n");
+        runs_as(log, b"begin a, b = (print(1); 2), (print(3); 4); a + b end", returned(Value::Int(6)), b"13");
+        // Otherwise through `indexed_iterate`: the value its own, a number once.
+        runs_as(log, b"begin t = (1, 2, 3); a, b = t; a + b end", returned(Value::Int(3)), b"");
+        runs_as(log, b"begin a, (b, c) = (1, (2, 3)); a + b + c end", returned(Value::Int(6)), b"");
+        runs_as(log, b"begin a, b = 1 end", threw(Exception::BoundsError(Value::Int(1), at_index(2))), b"");
+        runs_as(log, b"begin t = (1,); a, b = t end", threw(Exception::BoundsError(single(Value::Int(1)), at_index(2))), b"");
+        // `local` declares each name in its block.
+        runs_as(log, b"let\n local a, b = (5, 6)\n a * b\nend", returned(Value::Int(30)), b"");
+        // Fewer elements in a literal than names: Julia's syntax error, before any scope's; a nested
+        // literal's is a `BoundsError` when it runs.
+        expect_that_pure!(log, lower_first(b"a, b = (1,)").is_none(), eq(true));
+        expect_that_pure!(log, lower_first(b"let\n local x\n global x\n a, b = (1,)\nend").is_none(), eq(true));
+        runs_as(log, b"a, (b, c) = (1, (2,))", threw(Exception::BoundsError(single(Value::Int(2)), at_index(2))), b"");
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -239,32 +245,33 @@ fn lowers_for() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    // Over a range, a tuple, a number (once), and nothing at all; its value is `nothing`.
-    runs_as(&mut r, b"for i in 1:3\n print(i)\nend", returned(Value::Nothing), b"123");
-    runs_as(&mut r, b"for i in 3:1\n print(i)\nend", returned(Value::Nothing), b"");
-    runs_as(&mut r, b"for x in (1, nothing)\n print(x)\nend", returned(Value::Nothing), b"1nothing");
-    runs_as(&mut r, b"for x in 7\n print(x)\nend", returned(Value::Nothing), b"7");
-    runs_as(&mut r, b"for x in nothing\nend", threw(Exception::MethodError(bytes(b"iterate"), only(Value::Nothing))), b"");
-    // `continue` goes on to the next element, `break` past the loop.
-    runs_as(&mut r, b"for i in 1:5\n i == 2 && continue\n i == 4 && break\n print(i)\nend", returned(Value::Nothing), b"13");
-    // Two specs: `continue` goes on with the later one, and `break` leaves the whole `for`, as Julia's.
-    runs_as(&mut r, b"for i in 1:2, j in 1:3\n j == 2 && continue\n print(i, j)\nend", returned(Value::Nothing), b"11132123");
-    runs_as(&mut r, b"for i in 1:2, j in 1:3\n print(i, j)\n break\nend", returned(Value::Nothing), b"11");
-    // The variable is the iteration's own: assigning it doesn't change what comes next.
-    runs_as(&mut r, b"for i in 1:3\n print(i)\n i = 10\nend", returned(Value::Nothing), b"123");
-    // `for outer i`: an enclosing scope's local takes each element; none there is Julia's syntax error.
-    runs_as(&mut r, b"let\n i = 0\n for outer i in 1:3\n end\n i\nend", returned(Value::Int(3)), b"");
-    runs_as(&mut r, b"let\n i = 5\n for outer i in 1:0\n end\n i\nend", returned(Value::Int(5)), b"");
-    expect_that_io!(&mut r, lower_first(b"for outer i in 1:3\nend").is_none(), eq(true));
-    expect_that_io!(&mut r, lower_first(b"let\n for outer i in 1:3\n  i = 5\n end\nend").is_none(), eq(true));
-    // A pattern of names takes each element apart (#390): its names are the iteration's own locals.
-    runs_as(&mut r, b"for (a, b) in ((1, 2), (3, 4))\n print(a + b)\nend", returned(Value::Nothing), b"37");
-    runs_as(&mut r, b"for (a, (b, c)) in ((1, (2, 3)),)\n print(a, b, c)\nend", returned(Value::Nothing), b"123");
-    runs_as(&mut r, b"for (a,) in ((5,), (6,))\n print(a)\nend", returned(Value::Nothing), b"56");
-    runs_as(&mut r, b"for (a, b) in 1:2\nend", threw(Exception::BoundsError(Value::Int(1), at_index(2))), b"");
-    runs_as(&mut r, b"for (a, b) in ((1, 2),), c in 1:2\n print(a, b, c)\nend", returned(Value::Nothing), b"121122");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // Over a range, a tuple, a number (once), and nothing at all; its value is `nothing`.
+        runs_as(log, b"for i in 1:3\n print(i)\nend", returned(Value::Nothing), b"123");
+        runs_as(log, b"for i in 3:1\n print(i)\nend", returned(Value::Nothing), b"");
+        runs_as(log, b"for x in (1, nothing)\n print(x)\nend", returned(Value::Nothing), b"1nothing");
+        runs_as(log, b"for x in 7\n print(x)\nend", returned(Value::Nothing), b"7");
+        runs_as(log, b"for x in nothing\nend", threw(Exception::MethodError(bytes(b"iterate"), only(Value::Nothing))), b"");
+        // `continue` goes on to the next element, `break` past the loop.
+        runs_as(log, b"for i in 1:5\n i == 2 && continue\n i == 4 && break\n print(i)\nend", returned(Value::Nothing), b"13");
+        // Two specs: `continue` goes on with the later one, and `break` leaves the whole `for`, as Julia's.
+        runs_as(log, b"for i in 1:2, j in 1:3\n j == 2 && continue\n print(i, j)\nend", returned(Value::Nothing), b"11132123");
+        runs_as(log, b"for i in 1:2, j in 1:3\n print(i, j)\n break\nend", returned(Value::Nothing), b"11");
+        // The variable is the iteration's own: assigning it doesn't change what comes next.
+        runs_as(log, b"for i in 1:3\n print(i)\n i = 10\nend", returned(Value::Nothing), b"123");
+        // `for outer i`: an enclosing scope's local takes each element; none there is Julia's syntax error.
+        runs_as(log, b"let\n i = 0\n for outer i in 1:3\n end\n i\nend", returned(Value::Int(3)), b"");
+        runs_as(log, b"let\n i = 5\n for outer i in 1:0\n end\n i\nend", returned(Value::Int(5)), b"");
+        expect_that_pure!(log, lower_first(b"for outer i in 1:3\nend").is_none(), eq(true));
+        expect_that_pure!(log, lower_first(b"let\n for outer i in 1:3\n  i = 5\n end\nend").is_none(), eq(true));
+        // A pattern of names takes each element apart (#390): its names are the iteration's own locals.
+        runs_as(log, b"for (a, b) in ((1, 2), (3, 4))\n print(a + b)\nend", returned(Value::Nothing), b"37");
+        runs_as(log, b"for (a, (b, c)) in ((1, (2, 3)),)\n print(a, b, c)\nend", returned(Value::Nothing), b"123");
+        runs_as(log, b"for (a,) in ((5,), (6,))\n print(a)\nend", returned(Value::Nothing), b"56");
+        runs_as(log, b"for (a, b) in 1:2\nend", threw(Exception::BoundsError(Value::Int(1), at_index(2))), b"");
+        runs_as(log, b"for (a, b) in ((1, 2),), c in 1:2\n print(a, b, c)\nend", returned(Value::Nothing), b"121122");
+        Ok(())
+    }).finish()
 }
 
 // ---- The property: lowering then `eval_ir` agrees with the tree evaluator
@@ -361,33 +368,34 @@ fn lowers_keyword_calls() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    // Without their arguments yet: a keyword call's need its keywords (#367).
-    let no_kw = || threw(Exception::MethodError(bytes(b"print"), Vec::new()));
-    // No builtin takes keywords: Julia's MethodError, after the arguments (#379).
-    runs_as(&mut r, b"print(1; x = 2)", no_kw(), b"");
-    runs_as(&mut r, b"print((x = 1))", no_kw(), b"");
-    runs_as(&mut r, b"y = 3; print(; y)", no_kw(), b"");
-    runs_as(&mut r, b"+(1, 2; x = 3)", threw(Exception::MethodError(bytes(b"+"), Vec::new())), b"");
-    // Julia's order: arguments that aren't names or literals first, in order; then the keyword values,
-    // inline then after the `;`; then the names and literals among the positional ones.
-    runs_as(&mut r, b"print(a = 1, (print(3); 4); b = (print(5); 6))", no_kw(), b"35");
-    runs_as(&mut r, b"print(x = (print(5); 1), (print(2); 3))", no_kw(), b"52");
-    runs_as(&mut r, b"print(q, x = (print(1); 2))", threw(Exception::UndefVarError(bytes(b"q"), VarScope::Main)), b"1");
-    runs_as(&mut r, b"print(x = q; y = (print(1); 2))", threw(Exception::UndefVarError(bytes(b"q"), VarScope::Main)), b"");
-    // An empty `;` is no keyword: an ordinary call.
-    runs_as(&mut r, b"print(1;)", returned(Value::Nothing), b"1");
-    // A repeated keyword name is Julia's syntax error (#397), before a later short tuple's.
-    expect_that_io!(&mut r, lower_first(b"print(x = 1, x = 2)").is_none(), eq(true));
-    expect_that_io!(&mut r, lower_first(b"print(x = 1; x)").is_none(), eq(true));
-    // `&x` is Julia's invalid syntax (#405), and `(&)(1, 3)` a call.
-    expect_that_io!(&mut r, lower_first(b"print(1, &x)").is_none(), eq(true));
-    runs_as(&mut r, b"print((&)(1, 3))", returned(Value::Nothing), b"1");
-    runs_as(&mut r, b"print(x = 1; y = 2)", no_kw(), b"");
-    // Implicit multiplication is a call of `*` (#395).
-    runs_as(&mut r, b"c = 3; print(2c, 2(c + 1))", returned(Value::Nothing), b"68");
-    runs_as(&mut r, b"2q", threw(Exception::UndefVarError(bytes(b"q"), VarScope::Main)), b"");
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // Without their arguments yet: a keyword call's need its keywords (#367).
+        let no_kw = || threw(Exception::MethodError(bytes(b"print"), Vec::new()));
+        // No builtin takes keywords: Julia's MethodError, after the arguments (#379).
+        runs_as(log, b"print(1; x = 2)", no_kw(), b"");
+        runs_as(log, b"print((x = 1))", no_kw(), b"");
+        runs_as(log, b"y = 3; print(; y)", no_kw(), b"");
+        runs_as(log, b"+(1, 2; x = 3)", threw(Exception::MethodError(bytes(b"+"), Vec::new())), b"");
+        // Julia's order: arguments that aren't names or literals first, in order; then the keyword values,
+        // inline then after the `;`; then the names and literals among the positional ones.
+        runs_as(log, b"print(a = 1, (print(3); 4); b = (print(5); 6))", no_kw(), b"35");
+        runs_as(log, b"print(x = (print(5); 1), (print(2); 3))", no_kw(), b"52");
+        runs_as(log, b"print(q, x = (print(1); 2))", threw(Exception::UndefVarError(bytes(b"q"), VarScope::Main)), b"1");
+        runs_as(log, b"print(x = q; y = (print(1); 2))", threw(Exception::UndefVarError(bytes(b"q"), VarScope::Main)), b"");
+        // An empty `;` is no keyword: an ordinary call.
+        runs_as(log, b"print(1;)", returned(Value::Nothing), b"1");
+        // A repeated keyword name is Julia's syntax error (#397), before a later short tuple's.
+        expect_that_pure!(log, lower_first(b"print(x = 1, x = 2)").is_none(), eq(true));
+        expect_that_pure!(log, lower_first(b"print(x = 1; x)").is_none(), eq(true));
+        // `&x` is Julia's invalid syntax (#405), and `(&)(1, 3)` a call.
+        expect_that_pure!(log, lower_first(b"print(1, &x)").is_none(), eq(true));
+        runs_as(log, b"print((&)(1, 3))", returned(Value::Nothing), b"1");
+        runs_as(log, b"print(x = 1; y = 2)", no_kw(), b"");
+        // Implicit multiplication is a call of `*` (#395).
+        runs_as(log, b"c = 3; print(2c, 2(c + 1))", returned(Value::Nothing), b"68");
+        runs_as(log, b"2q", threw(Exception::UndefVarError(bytes(b"q"), VarScope::Main)), b"");
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -396,20 +404,21 @@ fn only_assigned_globals_are_known() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    // As Julia 1.14's `binding_kind(m, x) === PARTITION_KIND_GLOBAL` (#336): a declared-only global, a
-    // constant and an import don't count as existing for the soft-scope rule.
-    let mut globals: Vec<Global> = Vec::new();
-    globals.push(Global { name: bytes(b"a"), kind: BindingKind::Assigned(Value::Int(1)) });
-    globals.push(Global { name: bytes(b"d"), kind: BindingKind::Declared });
-    globals.push(Global { name: bytes(b"c"), kind: BindingKind::Constant(Value::Int(1)) });
-    globals.push(Global { name: bytes(b"p"), kind: BindingKind::Imported });
-    globals.push(Global { name: bytes(b"b"), kind: BindingKind::Assigned(Value::Nothing) });
-    let mut want: Vec<Vec<u8>> = Vec::new();
-    want.push(bytes(b"a"));
-    want.push(bytes(b"b"));
-    expect_that_io!(&mut r, crate::run::names(&globals), eq(want));
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // As Julia 1.14's `binding_kind(m, x) === PARTITION_KIND_GLOBAL` (#336): a declared-only global, a
+        // constant and an import don't count as existing for the soft-scope rule.
+        let mut globals: Vec<Global> = Vec::new();
+        globals.push(Global { name: bytes(b"a"), kind: BindingKind::Assigned(Value::Int(1)) });
+        globals.push(Global { name: bytes(b"d"), kind: BindingKind::Declared });
+        globals.push(Global { name: bytes(b"c"), kind: BindingKind::Constant(Value::Int(1)) });
+        globals.push(Global { name: bytes(b"p"), kind: BindingKind::Imported });
+        globals.push(Global { name: bytes(b"b"), kind: BindingKind::Assigned(Value::Nothing) });
+        let mut want: Vec<Vec<u8>> = Vec::new();
+        want.push(bytes(b"a"));
+        want.push(bytes(b"b"));
+        expect_that_pure!(log, crate::run::names(&globals), eq(want));
+        Ok(())
+    }).finish()
 }
 
 /// The top-level child whose statement stopped a whole program's run, from 1; 0 if none did.
@@ -431,14 +440,15 @@ fn a_run_names_the_statement_that_stopped_it() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    // The top-level child, as `julia FILE`'s `in expression starting at` gives its line (#360); `a; b`
-    // on one line is one child.
-    expect_that_io!(&mut r, stopped_at(b"x = 1\nprint(y)\nx"), eq(2));
-    expect_that_io!(&mut r, stopped_at(b"x = 1; print(y)\nx"), eq(1));
-    expect_that_io!(&mut r, stopped_at(b"x = 1\nprint(x)\n(a, b) = (1,)"), eq(3));
-    expect_that_io!(&mut r, stopped_at(b"x = 1\nprint(x)"), eq(0));
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // The top-level child, as `julia FILE`'s `in expression starting at` gives its line (#360); `a; b`
+        // on one line is one child.
+        expect_that_pure!(log, stopped_at(b"x = 1\nprint(y)\nx"), eq(2));
+        expect_that_pure!(log, stopped_at(b"x = 1; print(y)\nx"), eq(1));
+        expect_that_pure!(log, stopped_at(b"x = 1\nprint(x)\n(a, b) = (1,)"), eq(3));
+        expect_that_pure!(log, stopped_at(b"x = 1\nprint(x)"), eq(0));
+        Ok(())
+    }).finish()
 }
 
 /// A program: some statements in a `begin` block, so that every name is a global.
@@ -764,23 +774,24 @@ fn reval_runs_keyword_calls() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    let programs: [&[u8]; 8] = [
-        b"begin\nprint(1; x = 2)\nend\n",
-        b"begin\nprint((x = 1))\nend\n",
-        b"begin\ny = 3; print(; y)\nend\n",
-        b"begin\n+(1, 2; x = 3)\nend\n",
-        b"begin\nprint(a = 1, (print(3); 4); b = (print(5); 6))\nend\n",
-        b"begin\nprint(x = (print(5); 1), (print(2); 3))\nend\n",
-        b"begin\nprint(q, x = (print(1); 2))\nend\n",
-        b"begin\nprint(x = q; y = (print(1); 2))\nend\n",
-    ];
-    for src in programs {
-        let mut why = Text::new();
-        let agrees = reval_agrees_on(src, &mut why);
-        expect_that_io!(&mut r, agrees, eq(true));
-    }
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let programs: [&[u8]; 8] = [
+            b"begin\nprint(1; x = 2)\nend\n",
+            b"begin\nprint((x = 1))\nend\n",
+            b"begin\ny = 3; print(; y)\nend\n",
+            b"begin\n+(1, 2; x = 3)\nend\n",
+            b"begin\nprint(a = 1, (print(3); 4); b = (print(5); 6))\nend\n",
+            b"begin\nprint(x = (print(5); 1), (print(2); 3))\nend\n",
+            b"begin\nprint(q, x = (print(1); 2))\nend\n",
+            b"begin\nprint(x = q; y = (print(1); 2))\nend\n",
+        ];
+        for src in programs {
+            let mut why = Text::new();
+            let agrees = reval_agrees_on(src, &mut why);
+            expect_that_pure!(log, agrees, eq(true));
+        }
+        Ok(())
+    }).finish()
 }
 
 /// A node's head's source span (#360), or none if it isn't a head.
@@ -821,50 +832,51 @@ fn heads_carry_source_spans() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    match parse_top(b"x = 1\nyy = f(2)\n") {
-        Some(top) => {
-            let (_, mut rev) = ast::spine(top);
-            match rev.pop() {
-                Some(first) => {
-                    let (h, _) = statement_spans(first);
-                    expect_that_io!(&mut r, h, eq((0, 5)));
-                }
-                None => {
-                    expect_that_io!(&mut r, 0, eq(1));
-                }
-            }
-            match rev.pop() {
-                Some(second) => {
-                    let (_, mut args) = ast::spine(ast::copy_expr(&second));
-                    let (h, call) = statement_spans(second);
-                    expect_that_io!(&mut r, h, eq((6, 15)));
-                    expect_that_io!(&mut r, call, eq((11, 15)));
-                    // The leaves: `yy`, then the call's `f` and `2` (arguments come the latest first).
-                    if args.len() == 2 {
-                        let lhs = args.remove(1);
-                        expect_that_io!(&mut r, leaf_span(&lhs), eq((6, 8)));
-                        let (_, mut cargs) = ast::spine(args.remove(0));
-                        if cargs.len() == 2 {
-                            expect_that_io!(&mut r, leaf_span(&cargs.remove(1)), eq((11, 12)));
-                            expect_that_io!(&mut r, leaf_span(&cargs.remove(0)), eq((13, 14)));
-                        } else {
-                            expect_that_io!(&mut r, cargs.len(), eq(2));
-                        }
-                    } else {
-                        expect_that_io!(&mut r, args.len(), eq(2));
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        match parse_top(b"x = 1\nyy = f(2)\n") {
+            Some(top) => {
+                let (_, mut rev) = ast::spine(top);
+                match rev.pop() {
+                    Some(first) => {
+                        let (h, _) = statement_spans(first);
+                        expect_that_pure!(log, h, eq((0, 5)));
+                    }
+                    None => {
+                        expect_that_pure!(log, 0, eq(1));
                     }
                 }
-                None => {
-                    expect_that_io!(&mut r, 0, eq(1));
+                match rev.pop() {
+                    Some(second) => {
+                        let (_, mut args) = ast::spine(ast::copy_expr(&second));
+                        let (h, call) = statement_spans(second);
+                        expect_that_pure!(log, h, eq((6, 15)));
+                        expect_that_pure!(log, call, eq((11, 15)));
+                        // The leaves: `yy`, then the call's `f` and `2` (arguments come the latest first).
+                        if args.len() == 2 {
+                            let lhs = args.remove(1);
+                            expect_that_pure!(log, leaf_span(&lhs), eq((6, 8)));
+                            let (_, mut cargs) = ast::spine(args.remove(0));
+                            if cargs.len() == 2 {
+                                expect_that_pure!(log, leaf_span(&cargs.remove(1)), eq((11, 12)));
+                                expect_that_pure!(log, leaf_span(&cargs.remove(0)), eq((13, 14)));
+                            } else {
+                                expect_that_pure!(log, cargs.len(), eq(2));
+                            }
+                        } else {
+                            expect_that_pure!(log, args.len(), eq(2));
+                        }
+                    }
+                    None => {
+                        expect_that_pure!(log, 0, eq(1));
+                    }
                 }
             }
+            None => {
+                        expect_that_pure!(log, 0, eq(1));
+                    }
         }
-        None => {
-                    expect_that_io!(&mut r, 0, eq(1));
-                }
-    }
-    r.finish()
+        Ok(())
+    }).finish()
 }
 
 /// A statement's warning is a log event in the run's trace, before what the statement prints, with
@@ -876,21 +888,22 @@ fn warnings_are_logged_before_the_statement_runs() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    match parse_top(b"x = 0\nfor i in 1:2\n  x = 3\n  print(i)\nend\n") {
-        Some(top) => {
-            let (_, p) = crate::run::run_program(1000000, top);
-            let mut want: Vec<Event> = Vec::new();
-            want.push(Event::Log(eval::process::Log::SoftScope(b"x".to_vec(), Some(21))));
-            want.push(Event::Write(Stream::Stdout, b"1".to_vec()));
-            want.push(Event::Write(Stream::Stdout, b"2".to_vec()));
-            expect_that_io!(&mut r, p.trace, eq(want));
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        match parse_top(b"x = 0\nfor i in 1:2\n  x = 3\n  print(i)\nend\n") {
+            Some(top) => {
+                let (_, p) = crate::run::run_program(1000000, top);
+                let mut want: Vec<Event> = Vec::new();
+                want.push(Event::Log(eval::process::Log::SoftScope(b"x".to_vec(), Some(21))));
+                want.push(Event::Write(Stream::Stdout, b"1".to_vec()));
+                want.push(Event::Write(Stream::Stdout, b"2".to_vec()));
+                expect_that_pure!(log, p.trace, eq(want));
+            }
+            None => {
+                expect_that_pure!(log, 0, eq(1));
+            }
         }
-        None => {
-            expect_that_io!(&mut r, 0, eq(1));
-        }
-    }
-    r.finish()
+        Ok(())
+    }).finish()
 }
 
 /// A scope warning carries where its name is first assigned in its block's own body, in source order
@@ -902,33 +915,34 @@ fn warnings_carry_the_first_assignment() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    let cases: [(&[u8], (usize, usize)); 6] = [
-        (b"for i in 1:2\n  for j in 1:2\n    x = 2\n  end\n  x = 3\nend\n", (46, 51)),
-        (b"for i in 1:2\n  for j in 1:2\n    x = 2\n  end\nend\n", (32, 37)),
-        (b"for i in 1:2\n  x = 2\n  x = 3\nend\n", (15, 20)),
-        (b"for i in 1:2\n  if true\n    x = 2\n  end\n  x = 3\nend\n", (27, 32)),
-        (b"for i in 1:2\n  let y = 1\n    x = 2\n  end\n  x = 3\nend\n", (43, 48)),
-        (b"for i in 1:2\n  (x, y) = (1, 2)\n  x = 3\nend\n", (15, 30)),
-    ];
-    for (src, want) in cases {
-        if src.len() >= 0x1000000000000000 {
-            continue;
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let cases: [(&[u8], (usize, usize)); 6] = [
+            (b"for i in 1:2\n  for j in 1:2\n    x = 2\n  end\n  x = 3\nend\n", (46, 51)),
+            (b"for i in 1:2\n  for j in 1:2\n    x = 2\n  end\nend\n", (32, 37)),
+            (b"for i in 1:2\n  x = 2\n  x = 3\nend\n", (15, 20)),
+            (b"for i in 1:2\n  if true\n    x = 2\n  end\n  x = 3\nend\n", (27, 32)),
+            (b"for i in 1:2\n  let y = 1\n    x = 2\n  end\n  x = 3\nend\n", (43, 48)),
+            (b"for i in 1:2\n  (x, y) = (1, 2)\n  x = 3\nend\n", (15, 30)),
+        ];
+        for (src, want) in cases {
+            if src.len() >= 0x1000000000000000 {
+                continue;
+            }
+            let mut known: Vec<Vec<u8>> = Vec::new();
+            known.push(b"x".to_vec());
+            let (_, st) = crate::scopes::resolve(&known, crate::desugar_first(src));
+            expect_that_pure!(log, st.warns.len(), eq(1));
+            for (x, at) in &st.warns {
+                expect_that_pure!(log, x.clone(), eq(b"x".to_vec()));
+                let place = match at {
+                    Some(sp) => (sp.start, sp.stop),
+                    None => (usize::MAX, usize::MAX),
+                };
+                expect_that_pure!(log, place, eq(want));
+            }
         }
-        let mut known: Vec<Vec<u8>> = Vec::new();
-        known.push(b"x".to_vec());
-        let (_, st) = crate::scopes::resolve(&known, crate::desugar_first(src));
-        expect_that_io!(&mut r, st.warns.len(), eq(1));
-        for (x, at) in &st.warns {
-            expect_that_io!(&mut r, x.clone(), eq(b"x".to_vec()));
-            let place = match at {
-                Some(sp) => (sp.start, sp.stop),
-                None => (usize::MAX, usize::MAX),
-            };
-            expect_that_io!(&mut r, place, eq(want));
-        }
-    }
-    r.finish()
+        Ok(())
+    }).finish()
 }
 
 /// `reval` runs destructuring in `destructure_node`'s order (#436), as the lowered code does: on the
@@ -939,28 +953,29 @@ fn reval_runs_destructuring() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    let programs: [&[u8]; 13] = [
-        b"begin a = 1; b = 2; (a, b) = (b, a); println(a, b); a end",
-        b"begin a, b = (print(1); 2), (print(3); 4); a + b end",
-        b"begin t = (1, 2, 3); a, b = t; a + b end",
-        b"begin a, (b, c) = (1, (2, 3)); a + b + c end",
-        b"begin a, b = 1 end",
-        b"begin t = (1,); a, b = t end",
-        b"let\n local a, b = (5, 6)\n a * b\nend",
-        b"a, (b, c) = (1, (2,))",
-        b"for (a, b) in ((1, 2), (3, 4))\n print(a + b)\nend",
-        b"for (a, (b, c)) in ((1, (2, 3)),)\n print(a, b, c)\nend",
-        b"for (a,) in ((5,), (6,))\n print(a)\nend",
-        b"for (a, b) in 1:2\nend",
-        b"for (a, b) in ((1, 2),), c in 1:2\n print(a, b, c)\nend",
-    ];
-    for src in programs {
-        let mut why = Text::new();
-        let agrees = reval_agrees_on(src, &mut why);
-        expect_that_io!(&mut r, agrees, eq(true));
-    }
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let programs: [&[u8]; 13] = [
+            b"begin a = 1; b = 2; (a, b) = (b, a); println(a, b); a end",
+            b"begin a, b = (print(1); 2), (print(3); 4); a + b end",
+            b"begin t = (1, 2, 3); a, b = t; a + b end",
+            b"begin a, (b, c) = (1, (2, 3)); a + b + c end",
+            b"begin a, b = 1 end",
+            b"begin t = (1,); a, b = t end",
+            b"let\n local a, b = (5, 6)\n a * b\nend",
+            b"a, (b, c) = (1, (2,))",
+            b"for (a, b) in ((1, 2), (3, 4))\n print(a + b)\nend",
+            b"for (a, (b, c)) in ((1, (2, 3)),)\n print(a, b, c)\nend",
+            b"for (a,) in ((5,), (6,))\n print(a)\nend",
+            b"for (a, b) in 1:2\nend",
+            b"for (a, b) in ((1, 2),), c in 1:2\n print(a, b, c)\nend",
+        ];
+        for src in programs {
+            let mut why = Text::new();
+            let agrees = reval_agrees_on(src, &mut why);
+            expect_that_pure!(log, agrees, eq(true));
+        }
+        Ok(())
+    }).finish()
 }
 
 /// `reval` runs `for` loops in `for_node`'s order (#436), as the lowered code does: on the programs whose
@@ -971,26 +986,27 @@ fn reval_runs_for_loops() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    let programs: [&[u8]; 11] = [
-        b"begin\nfor i in 1:3\n print(i)\nend\nend\n",
-        b"begin\nfor i in 3:1\n print(i)\nend\nend\n",
-        b"begin\nfor x in (1, nothing)\n print(x)\nend\nend\n",
-        b"begin\nfor x in 7\n print(x)\nend\nend\n",
-        b"begin\nfor x in nothing\nend\nend\n",
-        b"begin\nfor i in 1:5\n i == 2 && continue\n i == 4 && break\n print(i)\nend\nend\n",
-        b"begin\nfor i in 1:2, j in 1:3\n j == 2 && continue\n print(i, j)\nend\nend\n",
-        b"begin\nfor i in 1:2, j in 1:3\n print(i, j)\n break\nend\nend\n",
-        b"begin\nfor i in 1:3\n print(i)\n i = 10\nend\nend\n",
-        b"begin\nlet\n i = 0\n for outer i in 1:3\n end\n i\nend\nend\n",
-        b"begin\nlet\n i = 5\n for outer i in 1:0\n end\n i\nend\nend\n",
-    ];
-    for src in programs {
-        let mut why = Text::new();
-        let agrees = reval_agrees_on(src, &mut why);
-        expect_that_io!(&mut r, agrees, eq(true));
-    }
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let programs: [&[u8]; 11] = [
+            b"begin\nfor i in 1:3\n print(i)\nend\nend\n",
+            b"begin\nfor i in 3:1\n print(i)\nend\nend\n",
+            b"begin\nfor x in (1, nothing)\n print(x)\nend\nend\n",
+            b"begin\nfor x in 7\n print(x)\nend\nend\n",
+            b"begin\nfor x in nothing\nend\nend\n",
+            b"begin\nfor i in 1:5\n i == 2 && continue\n i == 4 && break\n print(i)\nend\nend\n",
+            b"begin\nfor i in 1:2, j in 1:3\n j == 2 && continue\n print(i, j)\nend\nend\n",
+            b"begin\nfor i in 1:2, j in 1:3\n print(i, j)\n break\nend\nend\n",
+            b"begin\nfor i in 1:3\n print(i)\n i = 10\nend\nend\n",
+            b"begin\nlet\n i = 0\n for outer i in 1:3\n end\n i\nend\nend\n",
+            b"begin\nlet\n i = 5\n for outer i in 1:0\n end\n i\nend\nend\n",
+        ];
+        for src in programs {
+            let mut why = Text::new();
+            let agrees = reval_agrees_on(src, &mut why);
+            expect_that_pure!(log, agrees, eq(true));
+        }
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -1013,79 +1029,80 @@ fn resolves_definitions() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    let mut known: Vec<Vec<u8>> = Vec::new();
-    known.push(b"z".to_vec());
-    let (res, st) = crate::scopes::resolve(&known, crate::desugar_first(b"function f(x::Int, y, w::Type{Bool}) z = x + y; z end"));
-    expect_that_io!(&mut r, st.warns.len(), eq(0));
-    expect_that_io!(&mut r, st.names.len(), eq(0));
-    let mut found = false;
-    if let crate::scopes::Res::Block(_, b) = &res {
-        if let crate::scopes::Res::Method(f, _, names, types, _) = &**b {
-            found = true;
-            expect_that_io!(&mut r, f.clone(), eq(b"f".to_vec()));
-            let mut want: Vec<Vec<u8>> = Vec::new();
-            want.push(b"#self#".to_vec());
-            want.push(b"x".to_vec());
-            want.push(b"y".to_vec());
-            want.push(b"w".to_vec());
-            want.push(b"z".to_vec());
-            expect_that_io!(&mut r, names.clone(), eq(want));
-            // Each type as text: a name, `H{…}` (#655, #739), or none.
-            let mut got_types: Vec<Option<Vec<u8>>> = Vec::new();
-            for t in types {
-                got_types.push(match t {
-                    Some(crate::PType::Name(n)) => Some(n.clone()),
-                    Some(crate::PType::VaAny) => Some(b"...".to_vec()),
-                    Some(crate::PType::Va(n)) => {
-                        let mut v = n.clone();
-                        v.extend_from_slice(b"...");
-                        Some(v)
-                    }
-                    Some(crate::PType::Curly(h, ns)) => {
-                        let mut v = h.clone();
-                        v.push(b'{');
-                        let mut i = 0;
-                        while i < ns.len() {
-                            if i > 0 {
-                                v.extend_from_slice(b", ");
-                            }
-                            v.extend_from_slice(&ns[i]);
-                            i += 1;
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut known: Vec<Vec<u8>> = Vec::new();
+        known.push(b"z".to_vec());
+        let (res, st) = crate::scopes::resolve(&known, crate::desugar_first(b"function f(x::Int, y, w::Type{Bool}) z = x + y; z end"));
+        expect_that_pure!(log, st.warns.len(), eq(0));
+        expect_that_pure!(log, st.names.len(), eq(0));
+        let mut found = false;
+        if let crate::scopes::Res::Block(_, b) = &res {
+            if let crate::scopes::Res::Method(f, _, names, types, _) = &**b {
+                found = true;
+                expect_that_pure!(log, f.clone(), eq(b"f".to_vec()));
+                let mut want: Vec<Vec<u8>> = Vec::new();
+                want.push(b"#self#".to_vec());
+                want.push(b"x".to_vec());
+                want.push(b"y".to_vec());
+                want.push(b"w".to_vec());
+                want.push(b"z".to_vec());
+                expect_that_pure!(log, names.clone(), eq(want));
+                // Each type as text: a name, `H{…}` (#655, #739), or none.
+                let mut got_types: Vec<Option<Vec<u8>>> = Vec::new();
+                for t in types {
+                    got_types.push(match t {
+                        Some(crate::PType::Name(n)) => Some(n.clone()),
+                        Some(crate::PType::VaAny) => Some(b"...".to_vec()),
+                        Some(crate::PType::Va(n)) => {
+                            let mut v = n.clone();
+                            v.extend_from_slice(b"...");
+                            Some(v)
                         }
-                        v.push(b'}');
-                        Some(v)
-                    }
-                    None => None,
-                });
+                        Some(crate::PType::Curly(h, ns)) => {
+                            let mut v = h.clone();
+                            v.push(b'{');
+                            let mut i = 0;
+                            while i < ns.len() {
+                                if i > 0 {
+                                    v.extend_from_slice(b", ");
+                                }
+                                v.extend_from_slice(&ns[i]);
+                                i += 1;
+                            }
+                            v.push(b'}');
+                            Some(v)
+                        }
+                        None => None,
+                    });
+                }
+                let mut want_types: Vec<Option<Vec<u8>>> = Vec::new();
+                want_types.push(Some(b"Int".to_vec()));
+                want_types.push(None);
+                want_types.push(Some(b"Type{Bool}".to_vec()));
+                expect_that_pure!(log, got_types, eq(want_types));
             }
-            let mut want_types: Vec<Option<Vec<u8>>> = Vec::new();
-            want_types.push(Some(b"Int".to_vec()));
-            want_types.push(None);
-            want_types.push(Some(b"Type{Bool}".to_vec()));
-            expect_that_io!(&mut r, got_types, eq(want_types));
         }
-    }
-    expect_that_io!(&mut r, found, eq(true));
-    let (_, st2) = crate::scopes::resolve(&known, crate::desugar_first(b"function f(x, x) x end"));
-    let dup = match st2.err {
-        Some(crate::scopes::Error::DupParam(x)) => x,
-        _ => Vec::new(),
-    };
-    expect_that_io!(&mut r, dup, eq(b"x".to_vec()));
-    let (res3, _) = crate::scopes::resolve(&known, crate::desugar_first(b"let\n  function h() 1 end\nend"));
-    expect_that_io!(&mut r, (has_form(&res3, true), has_form(&res3, false)), eq((true, false)));
-    // A method knows where its definition starts (#642), in both forms: the first byte of `function`,
-    // and of the short form's signature.
-    let site = |src: &[u8]| -> Option<usize> {
-        match crate::desugar_first(src) {
-            crate::Core::Method(_, at, _) => Some(at),
-            _ => None,
-        }
-    };
-    expect_that_io!(&mut r, site(b"  function f(y) y end"), eq(Some(2)));
-    expect_that_io!(&mut r, site(b"   f(y) = y"), eq(Some(3)));
-    r.finish()
+        expect_that_pure!(log, found, eq(true));
+        let (_, st2) = crate::scopes::resolve(&known, crate::desugar_first(b"function f(x, x) x end"));
+        let dup = match st2.err {
+            Some(crate::scopes::Error::DupParam(x)) => x,
+            _ => Vec::new(),
+        };
+        expect_that_pure!(log, dup, eq(b"x".to_vec()));
+        let (res3, _) = crate::scopes::resolve(&known, crate::desugar_first(b"let\n  function h() 1 end\nend"));
+        expect_that_pure!(log, (has_form(&res3, true), has_form(&res3, false)), eq((true, false)));
+        // A method knows where its definition starts (#642), in both forms: the first byte of `function`,
+        // and of the short form's signature.
+        let site = |src: &[u8]| -> Option<usize> {
+            match crate::desugar_first(src) {
+                crate::Core::Method(_, at, _) => Some(at),
+                _ => None,
+            }
+        };
+        expect_that_pure!(log, site(b"  function f(y) y end"), eq(Some(2)));
+        expect_that_pure!(log, site(b"   f(y) = y"), eq(Some(3)));
+        Ok(())
+    }).finish()
 }
 
 /// Whether a resolved tree has a `Bad` (`bad`), or a `Method`.
@@ -1129,27 +1146,28 @@ fn runs_definitions() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    let mut r = Recorder::new();
-    let ran = |v: u64| Some((returned(Value::Int(v)), Vec::new()));
-    expect_that_io!(&mut r, run_defs(b"function f(x::Int)\n  x + 1\nend\nf(3)\n"), eq(ran(4)));
-    expect_that_io!(&mut r, run_defs(b"g(x) = 2x\ng(21)\n"), eq(ran(42)));
-    expect_that_io!(&mut r, run_defs(b"fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)\nfact(10)\n"), eq(ran(3628800)));
-    expect_that_io!(&mut r, run_defs(b"function h(x)\n  if x > 0\n    return 1\n  end\n  -1\nend\nh(5) * 10 + h(-5)\n"), eq(ran(9)));
-    // A body's assignment makes a local: the global `z` stays.
-    expect_that_io!(&mut r, run_defs(b"z = 7\nfunction k(y)\n  z = y\n  z\nend\nk(1) + z\n"), eq(ran(8)));
-    // Redefined: the later method runs, in the next statement's world.
-    expect_that_io!(&mut r, run_defs(b"m(x) = 1\nm(x) = 2\nm(0)\n"), eq(ran(2)));
-    // Two methods, by the argument's type.
-    expect_that_io!(&mut r, run_defs(b"d(x::Int) = 1\nd(x::Bool) = 2\nd(true) * 10 + d(5)\n"), eq(ran(21)));
-    // Printing from a body.
-    expect_that_io!(&mut r, run_defs(b"function p(x)\n  println(x)\n  x\nend\np(5)\n"), eq(Some((returned(Value::Int(5)), b"5\n".to_vec()))));
-    // No method for a `Float64`, and the closest candidate, defined at byte 0 (#642).
-    let mut args = Vec::new();
-    args.push(Value::Float(1.5));
-    let mut cs = Vec::new();
-    cs.push((bytes(b"q(!Matched::Int64)"), 0));
-    expect_that_io!(&mut r, run_defs(b"q(x::Int) = x\nq(1.5)\n"), eq(Some((threw(Exception::MethodCandidates(bytes(b"q"), args, Box::new((cs, false)))), Vec::new()))));
-    // A method that doesn't end runs with its caller's fuel left (#664): the run ends out of fuel.
-    expect_that_io!(&mut r, run_defs(b"function spin(x)\n  while true\n  end\nend\nspin(1)\n"), eq(Some((Run::OutOfFuel, Vec::new()))));
-    r.finish()
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let ran = |v: u64| Some((returned(Value::Int(v)), Vec::new()));
+        expect_that_pure!(log, run_defs(b"function f(x::Int)\n  x + 1\nend\nf(3)\n"), eq(ran(4)));
+        expect_that_pure!(log, run_defs(b"g(x) = 2x\ng(21)\n"), eq(ran(42)));
+        expect_that_pure!(log, run_defs(b"fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)\nfact(10)\n"), eq(ran(3628800)));
+        expect_that_pure!(log, run_defs(b"function h(x)\n  if x > 0\n    return 1\n  end\n  -1\nend\nh(5) * 10 + h(-5)\n"), eq(ran(9)));
+        // A body's assignment makes a local: the global `z` stays.
+        expect_that_pure!(log, run_defs(b"z = 7\nfunction k(y)\n  z = y\n  z\nend\nk(1) + z\n"), eq(ran(8)));
+        // Redefined: the later method runs, in the next statement's world.
+        expect_that_pure!(log, run_defs(b"m(x) = 1\nm(x) = 2\nm(0)\n"), eq(ran(2)));
+        // Two methods, by the argument's type.
+        expect_that_pure!(log, run_defs(b"d(x::Int) = 1\nd(x::Bool) = 2\nd(true) * 10 + d(5)\n"), eq(ran(21)));
+        // Printing from a body.
+        expect_that_pure!(log, run_defs(b"function p(x)\n  println(x)\n  x\nend\np(5)\n"), eq(Some((returned(Value::Int(5)), b"5\n".to_vec()))));
+        // No method for a `Float64`, and the closest candidate, defined at byte 0 (#642).
+        let mut args = Vec::new();
+        args.push(Value::Float(1.5));
+        let mut cs = Vec::new();
+        cs.push((bytes(b"q(!Matched::Int64)"), 0));
+        expect_that_pure!(log, run_defs(b"q(x::Int) = x\nq(1.5)\n"), eq(Some((threw(Exception::MethodCandidates(bytes(b"q"), args, Box::new((cs, false)))), Vec::new()))));
+        // A method that doesn't end runs with its caller's fuel left (#664): the run ends out of fuel.
+        expect_that_pure!(log, run_defs(b"function spin(x)\n  while true\n  end\nend\nspin(1)\n"), eq(Some((Run::OutOfFuel, Vec::new()))));
+        Ok(())
+    }).finish()
 }
