@@ -1,0 +1,597 @@
+-- The closing's meaning (#1229, layer 3): in a store that a closing by `Find` leaves as it is, an open
+-- term's values under its binders' values are exactly the closed type's (`close-means`). One store,
+-- so one `teq`: `check` interns first, then finds (specs/GSets.antt). The parts:
+--   - a closing by `Find` keeps the store (`keeps-close`), so a `bind` or an `each` that ends in the
+--     store it began in is steps that each end there (`bind-done`, `each-done`);
+--   - an `App` closes to the instance its parameters name. Forward, the decision's `same_param` gives
+--     the parameters' values (`same_param-pmem`, through `teq-members`); backward, two instances whose
+--     parameters have the same values are one (`UniqueInstances`, a hypothesis the builtins keep);
+--   - unions and tuples, element by element (`any-iff`, `each-iff`, `each_then-iff`).
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, bind_step, each, Keeps, step-cases,
+    keeps-ret, keeps-bind, keeps-each
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌-◌, ◌+◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.types.types use Node, Nominal, Union, Tuple, Vararg, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue,
+    gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym,
+    gsets-Put, Intern, Find
+from Rattle.types.specs use find
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, inst, tuple, foreign, tval, vbot, valid, mem, member, member_node,
+    any_part, each as each_m, each_then as each_then_m, all_of, WellFormed
+from Rattle.types.specs.Atoms use teq, Declared as DeclaredIn
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.Lemmas.Sets use mem-at
+from Rattle.types.specs.Lemmas.Merge use find_from-hit
+from Rattle.types.specs.Lemmas.Equal use teq-members
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.types use NO_WRAPPER
+from Rattle.types.specs.Lemmas.Store use same_list-eq
+from Rattle.types.specs.Lemmas.Stable use member-ext, prefix-refl
+from Rattle.types.specs.Lemmas.Decision use some-lt
+from Rattle.types.specs.Sets use valid_all, all_below
+from Rattle.types.specs.Instances use same_syms, same_bool
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.GSets use memA, in_decl, memG, memG_node, in_app, anyG, eachG, allG, each_thenG, sameG, param_eqG,
+    params_eqG, fit_a, put_a, fail_a, param_at, param_node, close_arg, instance_at, close_node, close_at,
+    pmem, is_type_param, param_same, params_same, UniqueInstances
+from Rattle.types.specs.Instances use same_param, same_params, instance_of, instance_from, is_instance
+
+-- Two types are equivalent: each gives the other.
+abbrev pub Iff : Type 0 → Type 0 → Type 0
+Iff A B = (A → B) × (B → A)
+
+-- ---- A closing by `Find` keeps the store
+
+-- The state stays as it is.
+abbrev pub Same : List Node → List Node → Type 0
+Same a b = b ≡ a
+
+pub same-refl-n : (s : List Node) → Same s s
+same-refl-n s = refl
+
+pub same-trans-n : (a b c : List Node) → Same a b → Same b c → Same a c
+same-trans-n a b c ab bc = bc ∙ ab
+
+-- A `bind` that ends done, its first action keeping the state: the first is done in the same state, and
+-- the rest gives the end.
+pub bind-done : {E A B : Type 0} (m : St (List Node) E A) (k : A → St (List Node) E B) (s t : List Node) (c : B)
+    → Keeps Same m → bind m k s ≡ (done c, t) → (a : A) × (m s ≡ (done a, s)) × (k a s ≡ (done c, t))
+bind-done m k s t c km e =
+    let kept : (m s).1 ≡ s = km s in
+    elim (step-cases (m s).0) [
+      | inl d ↦
+        let ms : m s ≡ (done d.0, s) = grind (d.1, kept) in
+        (d.0, ms, grind (e, ms))
+      | inr st ↦
+        let ms : m s ≡ (stop st.0, (m s).1) = grind (st.1) in
+        absurd (grind (e, ms))
+    ]
+
+-- Each element's action done in the state it began in, giving its result.
+abbrev pub AllDone : {A B : Type 0} → (A → St (List Node) ⊤ B) → List Node → List A → List B → Type 0
+AllDone f s [] [] = ⊤
+AllDone f s [] (y ∷ ys) = ⊥
+AllDone f s (x ∷ xs) [] = ⊥
+AllDone f s (x ∷ xs) (y ∷ ys) = (f x s ≡ (done y, s)) × AllDone f s xs ys
+
+-- An `each` that ends done in the state it began in: each element's action did.
+pub each-done : {A B : Type 0} (f : A → St (List Node) ⊤ B) → ((x : A) → Keeps Same (f x)) → (xs : List A) (ys : List B)
+    (s : List Node) → each f xs s ≡ (done ys, s) → AllDone f s xs ys
+each-done f kf [] [] s e = tt
+each-done f kf [] (y ∷ ys) s e = absurd (grind (e))
+each-done f kf (x ∷ xs) [] s e =
+    let first = bind-done (f x) (λ b. bind (each f xs) (λ bs. ret (b ∷ bs))) s s [] (kf x) e in
+    let rest = bind-done (each f xs) (λ bs. ret (first.0 ∷ bs)) s s [] (keeps-each Same same-refl-n same-trans-n f kf xs) first.2 in
+    absurd (grind (rest.2))
+each-done f kf (x ∷ xs) (y ∷ ys) s e =
+    let first = bind-done (f x) (λ b. bind (each f xs) (λ bs. ret (b ∷ bs))) s s (y ∷ ys) (kf x) e in
+    let rest = bind-done (each f xs) (λ bs. ret (first.0 ∷ bs)) s s (y ∷ ys) (keeps-each Same same-refl-n same-trans-n f kf xs) first.2 in
+    let heads : first.0 ≡ y = grind (rest.2) in
+    let tails : rest.0 ≡ ys = grind (rest.2) in
+    (grind (first.1, heads), each-done f kf xs ys s (grind (rest.1, tails)))
+
+-- ---- Every closing step by `Find` keeps the store
+
+pub keeps-fit : (s : List Node) (h : ℕ) → Same s (fit_a (s, h)).1
+keeps-fit s h = elim (dec (ltb h (2 ^ 32))) [ | inl y ↦ grind (y) | inr n ↦ grind (n) ]
+
+pub keeps-put-find : (n : Node) → Keeps Same (put_a Find n)
+keeps-put-find n s = elim (dec_opt (find s n)) [
+  | inl y ↦ grind (y.1, keeps-fit s y.0)
+  | inr n0 ↦ grind (n0)
+]
+
+pub keeps-fail : Keeps Same fail_a
+keeps-fail s = refl
+
+pub keeps-instance-find : (ds : List Decl) (w : ℕ) (ps : List Param) → Keeps Same (instance_at Find ds w ps)
+keeps-instance-find ds w ps s = elim (dec_opt (instance_of s ds w ps)) [
+  | inl y ↦ elim (dec (ltb y.0 (2 ^ 32))) [
+      | inl lt ↦ grind (y.1, lt, keeps-put-find (Nominal y.0) s)
+      | inr ge ↦ grind (y.1, ge)
+    ]
+  | inr n0 ↦ grind (n0)
+]
+
+pub keeps-close_arg : (r : ℕ → St (List Node) ⊤ ℕ) → ((k : ℕ) → Keeps Same (r k)) → (x : gstore-GArg) → Keeps Same (close_arg r x)
+keeps-close_arg r kr (GTy k) = keeps-bind Same same-refl-n same-trans-n (r k) (λ c s. (done (param_at s c), s)) (kr k) (λ c s. refl)
+keeps-close_arg r kr (GInt v) = keeps-ret {E = ⊤} Same same-refl-n (IntValue v)
+keeps-close_arg r kr (GBool b) = keeps-ret {E = ⊤} Same same-refl-n (BoolValue b)
+keeps-close_arg r kr (GSym x) = keeps-ret {E = ⊤} Same same-refl-n (SymValue x)
+
+-- A closing's node, by `Find`, keeps the store, given that its parts' closings do.
+pub keeps-node : (ds : List Decl) (σ : List ℕ) (r : ℕ → St (List Node) ⊤ ℕ) → ((k : ℕ) → Keeps Same (r k))
+    → (n : gstore-GNode) → Keeps Same (close_node Find r ds σ n)
+keeps-node ds σ r kr (Closed a) = keeps-ret {E = ⊤} Same same-refl-n a
+keeps-node ds σ r kr (BVar k) = λ s. elim (dec_opt (get_elem? σ k)) [ | inl y ↦ grind (y.1) | inr n0 ↦ grind (n0) ]
+keeps-node ds σ r kr (Free i) = keeps-fail
+keeps-node ds σ r kr (App w xs) =
+  keeps-bind Same same-refl-n same-trans-n (each (close_arg r) xs) (λ ps. instance_at Find ds w ps)
+    (keeps-each Same same-refl-n same-trans-n (close_arg r) (keeps-close_arg r kr) xs) (keeps-instance-find ds w)
+keeps-node ds σ r kr (All x l u b) = keeps-fail
+keeps-node ds σ r kr (GUnion xs) =
+  keeps-bind Same same-refl-n same-trans-n (each r xs) (λ cs. put_a Find (Union cs)) (keeps-each Same same-refl-n same-trans-n r kr xs)
+    (λ cs. keeps-put-find (Union cs))
+keeps-node ds σ r kr (GTuple xs) =
+  keeps-bind Same same-refl-n same-trans-n (each r xs) (λ cs. put_a Find (Tuple cs)) (keeps-each Same same-refl-n same-trans-n r kr xs)
+    (λ cs. keeps-put-find (Tuple cs))
+keeps-node ds σ r kr (GVararg xs t) =
+  keeps-bind Same same-refl-n same-trans-n (each r xs) (λ cs. bind (r t) (λ c. put_a Find (Vararg cs c)))
+    (keeps-each Same same-refl-n same-trans-n r kr xs)
+    (λ cs. keeps-bind Same same-refl-n same-trans-n (r t) (λ c. put_a Find (Vararg cs c)) (kr t) (λ c. keeps-put-find (Vararg cs c)))
+keeps-node ds σ r kr (GTypeOf a) = keeps-fail
+
+-- A closing by `Find` keeps the store.
+pub keeps-close : (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (f k : ℕ) → Keeps Same (close_at Find f ds g σ k)
+keeps-close ds g σ zero k s = refl
+keeps-close ds g σ (suc f) k s = elim (dec_opt (get_elem? g k)) [
+  | inl y ↦ grind (y.1, keeps-node ds σ (λ j. close_at Find f ds g σ j) (keeps-close ds g σ f) y.0 s)
+  | inr n0 ↦ grind (n0)
+]
+
+-- ---- What a closing by `Find` that ends done found
+
+-- A found node is at its handle.
+pub find-at : (s : List Node) (n : Node) (h : ℕ) → find s n ≡ some h → get_elem? s h ≡ some n
+find-at s n h e = let hit = find_from-hit s n 0 h e in grind (hit.1)
+
+pub put-find-done : (n : Node) (s t : List Node) (c : ℕ) → put_a Find n s ≡ (done c, t) → get_elem? s c ≡ some n
+put-find-done n s t c e = elim (dec_opt (find s n)) [
+  | inl y ↦ elim (dec (ltb y.0 (2 ^ 32))) [
+      | inl lt ↦ let hc : y.0 ≡ c = grind (e, y.1, lt) in grind (find-at s n y.0 y.1, hc)
+      | inr ge ↦ absurd (grind (e, y.1, ge))
+    ]
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+-- The declaration `instance_from` finds is an instance, at its place.
+pub instance_from-hit : (st : List Node) (ds : List Decl) (w : ℕ) (ps : List Param) (rest : List Decl) (i d : ℕ)
+    → instance_from st ds w ps rest i ≡ some d → (i ≤ d) × (dd : Decl) × (get_elem? rest (d - i) ≡ some dd) × (is_instance st ds w ps dd ≡ true)
+instance_from-hit st ds w ps [] i d e = absurd (grind (e))
+instance_from-hit st ds w ps (x ∷ rest) i d e = elim (dec (is_instance st ds w ps x)) [
+  | inl y ↦ let hd : i ≡ d = grind (e, y) in (grind (hd), x, grind (hd), y)
+  | inr n0 ↦
+    let r = instance_from-hit st ds w ps rest (suc i) d (grind (e, n0)) in
+    let back : d - i ≡ suc (d - suc i) = grind (r.0) in
+    (grind (r.0), r.1, grind (back, r.2), r.3)
+]
+
+-- What `instance_of` finds: an instance of `w` with parameters the same as `ps`, and `w` a type name.
+pub instance_of-hit : (st : List Node) (ds : List Decl) (w : ℕ) (ps : List Param) (d : ℕ) → instance_of st ds w ps ≡ some d
+    → (dd : Decl) × (get_elem? ds d ≡ some dd) × (Decl.wrapper dd ≡ w) × (same_params st ds (Decl.params dd) ps ≡ true)
+      × (eqb w NO_WRAPPER ≡ false)
+instance_of-hit st ds w ps d e = elim (dec (eqb w NO_WRAPPER)) [
+  | inl y ↦ absurd (grind (e, y))
+  | inr nw ↦
+    let r = instance_from-hit st ds w ps ds 0 d (grind (e, nw)) in
+    let inst : is_instance st ds w ps r.1 ≡ true = r.3 in
+    (r.1, grind (r.2), grind (inst, and-l (eqb (Decl.wrapper r.1) w) (same_params st ds (Decl.params r.1) ps) inst),
+      and-r (eqb (Decl.wrapper r.1) w) (same_params st ds (Decl.params r.1) ps) inst, nw)
+]
+
+pub instance-find-done : (ds : List Decl) (w : ℕ) (ps : List Param) (s t : List Node) (c : ℕ)
+    → instance_at Find ds w ps s ≡ (done c, t) → (d : ℕ) × (instance_of s ds w ps ≡ some d) × (get_elem? s c ≡ some (Nominal d))
+instance-find-done ds w ps s t c e = elim (dec_opt (instance_of s ds w ps)) [
+  | inl y ↦ elim (dec (ltb y.0 (2 ^ 32))) [
+      | inl lt ↦ (y.0, y.1, put-find-done (Nominal y.0) s t c (grind (e, y.1, lt)))
+      | inr ge ↦ absurd (grind (e, y.1, ge))
+    ]
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+-- ---- Parameters' values
+
+-- Two `Bool`s that give each other are equal.
+pub bool-ext : (a b : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → a ≡ true) → a ≡ b
+bool-ext true true ab ba = refl
+bool-ext true false ab ba = absurd (grind (ab refl))
+bool-ext false true ab ba = absurd (grind (ba refl))
+bool-ext false false ab ba = refl
+
+pub same_bool-eq : (a b : Bool) → same_bool a b ≡ true → a ≡ b
+same_bool-eq true true e = refl
+same_bool-eq true false e = absurd (grind (e))
+same_bool-eq false true e = absurd (grind (e))
+same_bool-eq false false e = refl
+
+-- `Nominal`'s rule doesn't look at its parts' membership.
+pub nominal-m : (m m' : Value → ℕ → Bool) (eqt : ℕ → ℕ → Bool) (ks : ℕ → List ℕ) (ds : List Decl) (v : Value) (d : ℕ)
+    → member_node m eqt ks ds v (Nominal d) ≡ member_node m' eqt ks ds v (Nominal d)
+nominal-m m m' eqt ks ds (inst e) d = refl
+nominal-m m m' eqt ks ds (tuple vs) d = refl
+nominal-m m m' eqt ks ds foreign d = refl
+nominal-m m m' eqt ks ds (tval k t) d = refl
+nominal-m m m' eqt ks ds vbot d = refl
+
+-- A handle holding `Nominal d` has the declared type's values.
+pub mem-nominal : (st : List Node) (ds : List Decl) (c d : ℕ) → get_elem? st c ≡ some (Nominal d) → (v : Value)
+    → memA st ds v c ≡ in_decl st ds v d
+mem-nominal st ds c d at v =
+  mem-at (teq st ds) st ds v c (Nominal d) at
+    ∙ nominal-m (λ w k. member (teq st ds) (length st - 1) st ds w k) (λ w k. false) (teq st ds) (λ u. member_kinds st u) ds v d
+
+-- A closed handle passed as a parameter keeps its values.
+pub param_node-mem : (st : List Node) (ds : List Decl) (c : ℕ) (n : Node) → get_elem? st c ≡ some n → (w : Value)
+    → memA st ds w c ≡ pmem st ds (param_node c n) w
+param_node-mem st ds c (Nominal d) at w = mem-nominal st ds c d at w
+param_node-mem st ds c n at w = refl
+
+pub param_at-mem : (st : List Node) (ds : List Decl) (c : ℕ) (w : Value) → memA st ds w c ≡ pmem st ds (param_at st c) w
+param_at-mem st ds c w = elim (dec_opt (get_elem? st c)) [
+  | inl y ↦ grind (y.1, param_node-mem st ds c y.0 y.1 w)
+  | inr n0 ↦ grind (n0)
+]
+
+pub param_node-type : (c : ℕ) (n : Node) → is_type_param (param_node c n) ≡ true
+param_node-type c (Nominal d) = refl
+param_node-type c n = refl
+
+pub param_at-type : (st : List Node) (c : ℕ) → is_type_param (param_at st c) ≡ true
+param_at-type st c = elim (dec_opt (get_elem? st c)) [
+  | inl y ↦ grind (y.1, param_node-type c y.0)
+  | inr n0 ↦ grind (n0)
+]
+
+-- `same_param` keeps the kind: a type with a type, a value with a value.
+pub same_param-kind : (st : List Node) (ds : List Decl) (p q : Param) → same_param st ds p q ≡ true → is_type_param p ≡ is_type_param q
+same_param-kind st ds (Declared a) (Declared b) e = refl
+same_param-kind st ds (Ty a) (Ty b) e = refl
+same_param-kind st ds (IntValue a) (IntValue b) e = refl
+same_param-kind st ds (BoolValue a) (BoolValue b) e = refl
+same_param-kind st ds (SymValue a) (SymValue b) e = refl
+same_param-kind st ds p q e = absurd (grind (e))
+
+-- The decision's `same_param` gives the same values (`teq-members`).
+pub same_param-pmem : (st : List Node) (ds : List Decl) → WellFormed st → DeclsOk ds → DeclaredIn st ds
+    → (p q : Param) → same_param st ds p q ≡ true → (w : Value) → valid ds w ≡ true → pmem st ds p w ≡ pmem st ds q w
+same_param-pmem st ds wf ok dc (Declared a) (Declared b) e w vw = let ab : a ≡ b = grind (e) in grind (ab)
+same_param-pmem st ds wf ok dc (Ty a) (Ty b) e w vw =
+  let L = length st in
+  let bounds : (ltb a L && ltb b L) ≡ true = and-l (ltb a L && ltb b L) _ e in
+  let al : a < L = grind (and-l (ltb a L) (ltb b L) bounds) in
+  let bl : b < L = grind (and-r (ltb a L) (ltb b L) bounds) in
+  let subs = (teq-members st ds wf ok dc a b al bl).0 e in
+  bool-ext (memA st ds w a) (memA st ds w b) (subs.0 w vw) (subs.1 w vw)
+same_param-pmem st ds wf ok dc (IntValue a) (IntValue b) e w vw = refl
+same_param-pmem st ds wf ok dc (BoolValue a) (BoolValue b) e w vw = refl
+same_param-pmem st ds wf ok dc (SymValue a) (SymValue b) e w vw = refl
+same_param-pmem st ds wf ok dc p q e w vw = absurd (grind (e))
+
+-- What a closed argument came from.
+pub arg-ty-done : (r : ℕ → St (List Node) ⊤ ℕ) → ((k : ℕ) → Keeps Same (r k)) → (k : ℕ) (p : Param) (s : List Node)
+    → close_arg r (GTy k) s ≡ (done p, s) → (c : ℕ) × (r k s ≡ (done c, s)) × (p ≡ param_at s c)
+arg-ty-done r kr k p s e =
+  let b = bind-done (r k) (λ c s2. (done (param_at s2 c), s2)) s s p (kr k) e in
+  (b.0, b.1, grind (b.2))
+
+-- ---- An `App`'s parameters, with the closing's meaning for its parts (`ClosedMeans`, the induction's
+-- hypothesis)
+
+abbrev pub ClosedMeans : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → ℕ → Type 0
+ClosedMeans st ds g ρ σ f = (k c : ℕ) → close_at Find f ds g σ k st ≡ (done c, st) → (w : Value) → valid ds w ≡ true
+  → Iff (memG f st ds g ρ σ w k) (memA st ds w c ≡ true)
+
+-- Forward: the decision found the instance's parameter `q` the same as the closed `p`, so `q` has the
+-- open argument's values.
+pub param-fwd : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (f : ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → ClosedMeans st ds g ρ σ f
+    → (q : Param) (x : gstore-GArg) (p : Param) → close_arg (λ k. close_at Find f ds g σ k) x st ≡ (done p, st)
+    → same_param st ds q p ≡ true → param_eqG (λ s w k. memG f st ds g ρ s w k) st ds σ q x
+param-fwd st ds g ρ σ f wf ok dc ih (Ty a) (GTy k) p e sp =
+  let a0 = arg-ty-done (λ j. close_at Find f ds g σ j) (keeps-close ds g σ f) k p st e in
+  λ w vw.
+    let eqv : memA st ds w a ≡ memA st ds w a0.0 =
+      same_param-pmem st ds wf ok dc (Ty a) p sp w vw ∙ ap (λ p2. pmem st ds p2 w) a0.2 ∙ sym (param_at-mem st ds a0.0 w) in
+    let m = ih k a0.0 a0.1 w vw in
+    (λ h0. m.1 (grind (h0, eqv)), λ mk. grind (m.0 mk, eqv))
+param-fwd st ds g ρ σ f wf ok dc ih (Declared d) (GTy k) p e sp =
+  let a0 = arg-ty-done (λ j. close_at Find f ds g σ j) (keeps-close ds g σ f) k p st e in
+  λ w vw.
+    let eqv : in_decl st ds w d ≡ memA st ds w a0.0 =
+      same_param-pmem st ds wf ok dc (Declared d) p sp w vw ∙ ap (λ p2. pmem st ds p2 w) a0.2 ∙ sym (param_at-mem st ds a0.0 w) in
+    let m = ih k a0.0 a0.1 w vw in
+    (λ h0. m.1 (grind (h0, eqv)), λ mk. grind (m.0 mk, eqv))
+param-fwd st ds g ρ σ f wf ok dc ih q (GTy k) p e sp =
+  let a0 = arg-ty-done (λ j. close_at Find f ds g σ j) (keeps-close ds g σ f) k p st e in
+  absurd (grind (same_param-kind st ds q p sp, param_at-type st a0.0, a0.2))
+param-fwd st ds g ρ σ f wf ok dc ih (IntValue a) (GInt v) p e sp = grind (e, sp)
+param-fwd st ds g ρ σ f wf ok dc ih (BoolValue a) (GBool b) p e sp = same_bool-eq a b (grind (e, sp))
+param-fwd st ds g ρ σ f wf ok dc ih (SymValue a) (GSym b) p e sp = same_list-eq a b (grind (e, sp))
+param-fwd st ds g ρ σ f wf ok dc ih q x p e sp = absurd (grind (e, sp))
+
+pub params-fwd : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (f : ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → ClosedMeans st ds g ρ σ f
+    → (qs : List Param) (xs : List gstore-GArg) (ps : List Param) → AllDone (close_arg (λ k. close_at Find f ds g σ k)) st xs ps
+    → same_params st ds qs ps ≡ true → params_eqG (λ s w k. memG f st ds g ρ s w k) st ds σ qs xs
+params-fwd st ds g ρ σ f wf ok dc ih [] [] [] ad sp = tt
+params-fwd st ds g ρ σ f wf ok dc ih (q ∷ qs) (x ∷ xs) (p ∷ ps) ad sp =
+  ( param-fwd st ds g ρ σ f wf ok dc ih q x p ad.0 (and-l (same_param st ds q p) (same_params st ds qs ps) sp)
+  , params-fwd st ds g ρ σ f wf ok dc ih qs xs ps ad.1 (and-r (same_param st ds q p) (same_params st ds qs ps) sp))
+params-fwd st ds g ρ σ f wf ok dc ih [] [] (p ∷ ps) ad sp = absurd ad
+params-fwd st ds g ρ σ f wf ok dc ih [] (x ∷ xs) [] ad sp = absurd ad
+params-fwd st ds g ρ σ f wf ok dc ih [] (x ∷ xs) (p ∷ ps) ad sp = absurd (grind (sp))
+params-fwd st ds g ρ σ f wf ok dc ih (q ∷ qs) [] [] ad sp = absurd (grind (sp))
+params-fwd st ds g ρ σ f wf ok dc ih (q ∷ qs) [] (p ∷ ps) ad sp = absurd ad
+params-fwd st ds g ρ σ f wf ok dc ih (q ∷ qs) (x ∷ xs) [] ad sp = absurd ad
+
+-- Backward, a value parameter: the open argument fixed it, and the decision matched it.
+pub int-same : (st : List Node) (ds : List Decl) (a v : ℕ) (q2 : Param) → a ≡ v → same_param st ds q2 (IntValue v) ≡ true
+    → param_same st ds (IntValue a) q2
+int-same st ds a v (IntValue b) av sp = grind (av, sp)
+int-same st ds a v q2 av sp = absurd (grind (sp))
+
+pub bool-same : (st : List Node) (ds : List Decl) (a v : Bool) (q2 : Param) → a ≡ v → same_param st ds q2 (BoolValue v) ≡ true
+    → param_same st ds (BoolValue a) q2
+bool-same st ds a v (BoolValue b) av sp = av ∙ sym (same_bool-eq b v sp)
+bool-same st ds a v q2 av sp = absurd (grind (sp))
+
+pub sym-same : (st : List Node) (ds : List Decl) (a v : List ℕ) (q2 : Param) → a ≡ v → same_param st ds q2 (SymValue v) ≡ true
+    → param_same st ds (SymValue a) q2
+sym-same st ds a v (SymValue b) av sp = av ∙ sym (same_list-eq b v sp)
+sym-same st ds a v q2 av sp = absurd (grind (sp))
+
+-- Backward, a type parameter: `q` has the open argument's values, which are the closed `p`'s, which
+-- are `q2`'s.
+pub type-same : (st : List Node) (ds : List Decl) → WellFormed st → DeclsOk ds → DeclaredIn st ds
+    → (q q2 p : Param) (P : Value → Type 0) (c : ℕ) → is_type_param q ≡ true
+    → ((w : Value) → valid ds w ≡ true → Iff (pmem st ds q w ≡ true) (P w))
+    → ((w : Value) → valid ds w ≡ true → Iff (P w) (memA st ds w c ≡ true))
+    → p ≡ param_at st c → same_param st ds q2 p ≡ true → param_same st ds q q2
+type-same st ds wf ok dc (Declared d) q2 p P c tq qp pc pe sp =
+  (refl, grind (same_param-kind st ds q2 p sp, param_at-type st c, pe),
+   λ w vw. bool-ext (pmem st ds (Declared d) w) (pmem st ds q2 w)
+     (λ h0. grind ((pc w vw).0 ((qp w vw).0 h0), param_at-mem st ds c w, pe, same_param-pmem st ds wf ok dc q2 p sp w vw))
+     (λ h1. (qp w vw).1 ((pc w vw).1 (grind (h1, param_at-mem st ds c w, pe, same_param-pmem st ds wf ok dc q2 p sp w vw)))))
+type-same st ds wf ok dc (Ty a) q2 p P c tq qp pc pe sp =
+  (refl, grind (same_param-kind st ds q2 p sp, param_at-type st c, pe),
+   λ w vw. bool-ext (pmem st ds (Ty a) w) (pmem st ds q2 w)
+     (λ h0. grind ((pc w vw).0 ((qp w vw).0 h0), param_at-mem st ds c w, pe, same_param-pmem st ds wf ok dc q2 p sp w vw))
+     (λ h1. (qp w vw).1 ((pc w vw).1 (grind (h1, param_at-mem st ds c w, pe, same_param-pmem st ds wf ok dc q2 p sp w vw)))))
+type-same st ds wf ok dc q q2 p P c tq qp pc pe sp = absurd (grind (tq))
+
+pub param-back : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (f : ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → ClosedMeans st ds g ρ σ f
+    → (q : Param) (x : gstore-GArg) (p q2 : Param) → param_eqG (λ s w k. memG f st ds g ρ s w k) st ds σ q x
+    → close_arg (λ k. close_at Find f ds g σ k) x st ≡ (done p, st) → same_param st ds q2 p ≡ true → param_same st ds q q2
+param-back st ds g ρ σ f wf ok dc ih (Ty a) (GTy k) p q2 pe e sp =
+  let a0 = arg-ty-done (λ j. close_at Find f ds g σ j) (keeps-close ds g σ f) k p st e in
+  type-same st ds wf ok dc (Ty a) q2 p (λ w. memG f st ds g ρ σ w k) a0.0 refl (λ w vw. pe w vw) (λ w vw. ih k a0.0 a0.1 w vw) a0.2 sp
+param-back st ds g ρ σ f wf ok dc ih (Declared d) (GTy k) p q2 pe e sp =
+  let a0 = arg-ty-done (λ j. close_at Find f ds g σ j) (keeps-close ds g σ f) k p st e in
+  type-same st ds wf ok dc (Declared d) q2 p (λ w. memG f st ds g ρ σ w k) a0.0 refl (λ w vw. pe w vw) (λ w vw. ih k a0.0 a0.1 w vw) a0.2 sp
+param-back st ds g ρ σ f wf ok dc ih (IntValue a) (GInt v) p q2 pe e sp = int-same st ds a v q2 pe (grind (e, sp))
+param-back st ds g ρ σ f wf ok dc ih (BoolValue a) (GBool v) p q2 pe e sp = bool-same st ds a v q2 pe (grind (e, sp))
+param-back st ds g ρ σ f wf ok dc ih (SymValue a) (GSym v) p q2 pe e sp = sym-same st ds a v q2 pe (grind (e, sp))
+param-back st ds g ρ σ f wf ok dc ih q x p q2 pe e sp = absurd pe
+
+pub params-back : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (f : ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → ClosedMeans st ds g ρ σ f
+    → (qs : List Param) (xs : List gstore-GArg) (ps qd : List Param) → params_eqG (λ s w k. memG f st ds g ρ s w k) st ds σ qs xs
+    → AllDone (close_arg (λ k. close_at Find f ds g σ k)) st xs ps → same_params st ds qd ps ≡ true → params_same st ds qs qd
+params-back st ds g ρ σ f wf ok dc ih [] [] [] [] pe ad sp = tt
+params-back st ds g ρ σ f wf ok dc ih (q ∷ qs) (x ∷ xs) (p ∷ ps) (q2 ∷ qd) pe ad sp =
+  ( param-back st ds g ρ σ f wf ok dc ih q x p q2 pe.0 ad.0 (and-l (same_param st ds q2 p) (same_params st ds qd ps) sp)
+  , params-back st ds g ρ σ f wf ok dc ih qs xs ps qd pe.1 ad.1 (and-r (same_param st ds q2 p) (same_params st ds qd ps) sp))
+params-back st ds g ρ σ f wf ok dc ih [] [] [] (q2 ∷ qd) pe ad sp = absurd (grind (sp))
+params-back st ds g ρ σ f wf ok dc ih [] [] (p ∷ ps) qd pe ad sp = absurd ad
+params-back st ds g ρ σ f wf ok dc ih [] (x ∷ xs) ps qd pe ad sp = absurd pe
+params-back st ds g ρ σ f wf ok dc ih (q ∷ qs) [] ps qd pe ad sp = absurd pe
+params-back st ds g ρ σ f wf ok dc ih (q ∷ qs) (x ∷ xs) [] qd pe ad sp = absurd ad
+params-back st ds g ρ σ f wf ok dc ih (q ∷ qs) (x ∷ xs) (p ∷ ps) [] pe ad sp = absurd (grind (sp))
+
+-- ---- Unions and tuples, element by element
+
+-- Each open element and its closed one have the same values (`m`, the closed side's membership).
+abbrev pub PartsMean : (List ℕ → Value → ℕ → Type 0) → List ℕ → List Decl → (Value → ℕ → Bool) → List ℕ → List ℕ → Type 0
+PartsMean M σ ds m [] [] = ⊤
+PartsMean M σ ds m [] (c ∷ cs) = ⊥
+PartsMean M σ ds m (x ∷ xs) [] = ⊥
+PartsMean M σ ds m (x ∷ xs) (c ∷ cs) = ((w : Value) → valid ds w ≡ true → Iff (M σ w x) (m w c ≡ true)) × PartsMean M σ ds m xs cs
+
+pub any-iff : (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (ds : List Decl) (m : Value → ℕ → Bool) (v : Value) → valid ds v ≡ true
+    → (xs cs : List ℕ) → PartsMean M σ ds m xs cs → Iff (anyG M σ v xs) (any_part m v cs ≡ true)
+any-iff M σ ds m v vv [] [] pm = (λ h. absurd h, λ e. absurd (grind (e)))
+any-iff M σ ds m v vv (x ∷ xs) (c ∷ cs) pm =
+  let here = pm.0 v vv in
+  let rest = any-iff M σ ds m v vv xs cs pm.1 in
+  ( λ h. elim h [ | inl a ↦ grind (here.0 a) | inr b ↦ grind (rest.0 b) ]
+  , λ e. elim (dec (m v c)) [ | inl y ↦ inl (here.1 y) | inr n0 ↦ inr (rest.1 (grind (e, n0))) ])
+any-iff M σ ds m v vv [] (c ∷ cs) pm = absurd pm
+any-iff M σ ds m v vv (x ∷ xs) [] pm = absurd pm
+
+pub each-iff : (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (ds : List Decl) (m : Value → ℕ → Bool) (ws : Values)
+    → valid_all ds ws ≡ true → (xs cs : List ℕ) → PartsMean M σ ds m xs cs → Iff (eachG M σ ws xs) (each_m m ws cs ≡ true)
+each-iff M σ ds m vnil vv [] [] pm = (λ h. refl, λ e. tt)
+each-iff M σ ds m vnil vv (x ∷ xs) (c ∷ cs) pm = (λ h. absurd h, λ e. absurd (grind (e)))
+each-iff M σ ds m (vcons w ws) vv [] [] pm = (λ h. absurd h, λ e. absurd (grind (e)))
+each-iff M σ ds m (vcons w ws) vv (x ∷ xs) (c ∷ cs) pm =
+  let vw : valid ds w ≡ true = and-l (valid ds w) (valid_all ds ws) vv in
+  let vr : valid_all ds ws ≡ true = and-r (valid ds w) (valid_all ds ws) vv in
+  let here = pm.0 w vw in
+  let rest = each-iff M σ ds m ws vr xs cs pm.1 in
+  ( λ h. grind (here.0 h.0, rest.0 h.1)
+  , λ e. (here.1 (and-l (m w c) (each_m m ws cs) e), rest.1 (and-r (m w c) (each_m m ws cs) e)))
+each-iff M σ ds m ws vv [] (c ∷ cs) pm = absurd pm
+each-iff M σ ds m ws vv (x ∷ xs) [] pm = absurd pm
+
+pub all-iff : (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (ds : List Decl) (m : Value → ℕ → Bool) (ws : Values)
+    → valid_all ds ws ≡ true → (r c : ℕ) → ((w : Value) → valid ds w ≡ true → Iff (M σ w r) (m w c ≡ true))
+    → Iff (allG M σ ws r) (all_of m ws c ≡ true)
+all-iff M σ ds m vnil vv r c rc = (λ h. refl, λ e. tt)
+all-iff M σ ds m (vcons w ws) vv r c rc =
+  let vw : valid ds w ≡ true = and-l (valid ds w) (valid_all ds ws) vv in
+  let vr : valid_all ds ws ≡ true = and-r (valid ds w) (valid_all ds ws) vv in
+  let here = rc w vw in
+  let rest = all-iff M σ ds m ws vr r c rc in
+  ( λ h. grind (here.0 h.0, rest.0 h.1)
+  , λ e. (here.1 (and-l (m w c) (all_of m ws c) e), rest.1 (and-r (m w c) (all_of m ws c) e)))
+
+pub each_then-iff : (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (ds : List Decl) (m : Value → ℕ → Bool) (ws : Values)
+    → valid_all ds ws ≡ true → (xs cs : List ℕ) → PartsMean M σ ds m xs cs → (r c : ℕ)
+    → ((w : Value) → valid ds w ≡ true → Iff (M σ w r) (m w c ≡ true)) → Iff (each_thenG M σ ws xs r) (each_then_m m ws cs c ≡ true)
+each_then-iff M σ ds m ws vv [] [] pm r c rc = all-iff M σ ds m ws vv r c rc
+each_then-iff M σ ds m vnil vv (x ∷ xs) (c0 ∷ cs) pm r c rc = (λ h. absurd h, λ e. absurd (grind (e)))
+each_then-iff M σ ds m (vcons w ws) vv (x ∷ xs) (c0 ∷ cs) pm r c rc =
+  let vw : valid ds w ≡ true = and-l (valid ds w) (valid_all ds ws) vv in
+  let vr : valid_all ds ws ≡ true = and-r (valid ds w) (valid_all ds ws) vv in
+  let here = pm.0 w vw in
+  let rest = each_then-iff M σ ds m ws vr xs cs pm.1 r c rc in
+  ( λ h. grind (here.0 h.0, rest.0 h.1)
+  , λ e. (here.1 (and-l (m w c0) (each_then_m m ws cs c) e), rest.1 (and-r (m w c0) (each_then_m m ws cs c) e)))
+each_then-iff M σ ds m ws vv [] (c0 ∷ cs) pm r c rc = absurd pm
+each_then-iff M σ ds m ws vv (x ∷ xs) [] pm r c rc = absurd pm
+
+-- ---- The parts of a closed node
+
+-- A part's membership, one step less deep, is its own.
+pub part-mem : (st : List Node) (ds : List Decl) → WellFormed st → (k c : ℕ) → k < c → c < length st → (w : Value)
+    → member (teq st ds) (length st - 1) st ds w k ≡ memA st ds w k
+part-mem st ds wf k c kc cl w =
+  member-ext (teq st ds) (length st - 1) (length st) st st ds wf (prefix-refl st) k (grind (kc, cl)) (grind (kc, cl)) (grind (kc, cl)) w
+
+pub part-iff : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (f : ℕ)
+    → WellFormed st → ClosedMeans st ds g ρ σ f → (c : ℕ) → c < length st → (x c0 : ℕ) → close_at Find f ds g σ x st ≡ (done c0, st)
+    → c0 < c → (w : Value) → valid ds w ≡ true → Iff (memG f st ds g ρ σ w x) (member (teq st ds) (length st - 1) st ds w c0 ≡ true)
+part-iff st ds g ρ σ f wf ih c cl x c0 e lt w vw =
+  let pm = part-mem st ds wf c0 c lt cl w in
+  let i = ih x c0 e w vw in
+  (λ h. pm ∙ i.0 h, λ h. i.1 (sym pm ∙ h))
+
+pub parts-mean : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (f : ℕ)
+    → WellFormed st → ClosedMeans st ds g ρ σ f → (c : ℕ) → c < length st → (xs cs : List ℕ)
+    → AllDone (λ k. close_at Find f ds g σ k) st xs cs → all_below cs c ≡ true
+    → PartsMean (λ s w k. memG f st ds g ρ s w k) σ ds (λ w k. member (teq st ds) (length st - 1) st ds w k) xs cs
+parts-mean st ds g ρ σ f wf ih c cl [] [] ad pb = tt
+parts-mean st ds g ρ σ f wf ih c cl (x ∷ xs) (c0 ∷ cs) ad pb =
+  ( λ w vw. part-iff st ds g ρ σ f wf ih c cl x c0 ad.0 (grind (and-l (ltb c0 c) (all_below cs c) pb)) w vw
+  , parts-mean st ds g ρ σ f wf ih c cl xs cs ad.1 (and-r (ltb c0 c) (all_below cs c) pb))
+parts-mean st ds g ρ σ f wf ih c cl [] (c0 ∷ cs) ad pb = absurd ad
+parts-mean st ds g ρ σ f wf ih c cl (x ∷ xs) [] ad pb = absurd ad
+
+-- A tuple's values, element by element; only tuples are in it.
+pub tuple-means : (M : List ℕ → Value → ℕ → Type 0) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    (σ : List ℕ) (v : Value) → valid ds v ≡ true → (xs cs : List ℕ)
+    → PartsMean M σ ds (λ w k. member (teq st ds) (length st - 1) st ds w k) xs cs → (c : ℕ) → get_elem? st c ≡ some (Tuple cs)
+    → Iff (memG_node M st ds g ρ σ v (GTuple xs)) (memA st ds v c ≡ true)
+tuple-means M st ds g ρ σ (tuple ws) vv xs cs pm c at =
+  let memc = mem-at (teq st ds) st ds (tuple ws) c (Tuple cs) at in
+  let i = each-iff M σ ds (λ w k. member (teq st ds) (length st - 1) st ds w k) ws vv xs cs pm in
+  (λ h. memc ∙ i.0 h, λ h. i.1 (sym memc ∙ h))
+tuple-means M st ds g ρ σ v vv xs cs pm c at =
+  let memc = mem-at (teq st ds) st ds v c (Tuple cs) at in
+  (λ h. absurd h, λ h. absurd (grind (h, memc)))
+
+pub vararg-means : (M : List ℕ → Value → ℕ → Type 0) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    (σ : List ℕ) (v : Value) → valid ds v ≡ true → (xs cs : List ℕ)
+    → PartsMean M σ ds (λ w k. member (teq st ds) (length st - 1) st ds w k) xs cs → (t c0 : ℕ)
+    → ((w : Value) → valid ds w ≡ true → Iff (M σ w t) (member (teq st ds) (length st - 1) st ds w c0 ≡ true))
+    → (c : ℕ) → get_elem? st c ≡ some (Vararg cs c0) → Iff (memG_node M st ds g ρ σ v (GVararg xs t)) (memA st ds v c ≡ true)
+vararg-means M st ds g ρ σ (tuple ws) vv xs cs pm t c0 tc c at =
+  let memc = mem-at (teq st ds) st ds (tuple ws) c (Vararg cs c0) at in
+  let i = each_then-iff M σ ds (λ w k. member (teq st ds) (length st - 1) st ds w k) ws vv xs cs pm t c0 tc in
+  (λ h. memc ∙ i.0 h, λ h. i.1 (sym memc ∙ h))
+vararg-means M st ds g ρ σ v vv xs cs pm t c0 tc c at =
+  let memc = mem-at (teq st ds) st ds v c (Vararg cs c0) at in
+  (λ h. absurd h, λ h. absurd (grind (h, memc)))
+
+-- One node: given the meaning one step down, a node that closes by `Find` to `c` has `c`'s values.
+pub node-means : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (f : ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → ClosedMeans st ds g ρ σ f
+    → (n : gstore-GNode) (c : ℕ) → close_node Find (λ k. close_at Find f ds g σ k) ds σ n st ≡ (done c, st)
+    → (v : Value) → valid ds v ≡ true → Iff (memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n) (memA st ds v c ≡ true)
+node-means st ds g ρ σ f wf ok dc ui ih (Closed a) c e v vv =
+  let ac : a ≡ c = grind (e) in (λ h. grind (h, ac), λ h. grind (h, ac))
+node-means st ds g ρ σ f wf ok dc ui ih (BVar k) c e v vv = elim (dec_opt (get_elem? σ k)) [
+  | inl y ↦ let tc : y.0 ≡ c = grind (e, y.1) in (λ h. grind (h, y.1, tc), λ h. grind (h, y.1, tc))
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+node-means st ds g ρ σ f wf ok dc ui ih (App w0 xs) c e v vv =
+  let r : ℕ → St (List Node) ⊤ ℕ = λ k. close_at Find f ds g σ k in
+  let kr = keeps-close ds g σ f in
+  let b = bind-done (each (close_arg r) xs) (λ ps. instance_at Find ds w0 ps) st st c
+            (keeps-each Same same-refl-n same-trans-n (close_arg r) (keeps-close_arg r kr) xs) e in
+  let ad = each-done (close_arg r) (keeps-close_arg r kr) xs b.0 st b.1 in
+  let id = instance-find-done ds w0 b.0 st st c b.2 in
+  let hit = instance_of-hit st ds w0 b.0 id.0 id.1 in
+  let memc : memA st ds v c ≡ in_decl st ds v id.0 = mem-nominal st ds c id.0 id.2 v in
+  ( λ ia.
+      let psame = params-back st ds g ρ σ f wf ok dc ih (Decl.params ia.1) xs b.0 (Decl.params hit.0) ia.4 ad hit.3 in
+      let ee : ia.0 ≡ id.0 = ui ia.0 id.0 ia.1 hit.0 ia.2 hit.1 (ia.3 ∙ sym hit.2) (grind (ia.3, hit.4)) psame in
+      memc ∙ ap (λ j. in_decl st ds v j) (sym ee) ∙ ia.5
+  , λ mc. (id.0, hit.0, hit.1, hit.2, params-fwd st ds g ρ σ f wf ok dc ih (Decl.params hit.0) xs b.0 ad hit.3, sym memc ∙ mc))
+node-means st ds g ρ σ f wf ok dc ui ih (GUnion xs) c e v vv =
+  let r : ℕ → St (List Node) ⊤ ℕ = λ k. close_at Find f ds g σ k in
+  let kr = keeps-close ds g σ f in
+  let b = bind-done (each r xs) (λ cs. put_a Find (Union cs)) st st c (keeps-each Same same-refl-n same-trans-n r kr xs) e in
+  let ad = each-done r kr xs b.0 st b.1 in
+  let at = put-find-done (Union b.0) st st c b.2 in
+  let cl = some-lt st c (Union b.0) at in
+  let pm = parts-mean st ds g ρ σ f wf ih c cl xs b.0 ad (wf c (Union b.0) at) in
+  let memc = mem-at (teq st ds) st ds v c (Union b.0) at in
+  let i = any-iff (λ s w k. memG f st ds g ρ s w k) σ ds (λ w k. member (teq st ds) (length st - 1) st ds w k) v vv xs b.0 pm in
+  (λ h. memc ∙ i.0 h, λ h. i.1 (sym memc ∙ h))
+node-means st ds g ρ σ f wf ok dc ui ih (GTuple xs) c e v vv =
+  let r : ℕ → St (List Node) ⊤ ℕ = λ k. close_at Find f ds g σ k in
+  let kr = keeps-close ds g σ f in
+  let b = bind-done (each r xs) (λ cs. put_a Find (Tuple cs)) st st c (keeps-each Same same-refl-n same-trans-n r kr xs) e in
+  let ad = each-done r kr xs b.0 st b.1 in
+  let at = put-find-done (Tuple b.0) st st c b.2 in
+  let cl = some-lt st c (Tuple b.0) at in
+  let pm = parts-mean st ds g ρ σ f wf ih c cl xs b.0 ad (wf c (Tuple b.0) at) in
+  tuple-means (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v vv xs b.0 pm c at
+node-means st ds g ρ σ f wf ok dc ui ih (GVararg xs t) c e v vv =
+  let r : ℕ → St (List Node) ⊤ ℕ = λ k. close_at Find f ds g σ k in
+  let kr = keeps-close ds g σ f in
+  let b = bind-done (each r xs) (λ cs. bind (r t) (λ c0. put_a Find (Vararg cs c0))) st st c
+            (keeps-each Same same-refl-n same-trans-n r kr xs) e in
+  let b2 = bind-done (r t) (λ c0. put_a Find (Vararg b.0 c0)) st st c (kr t) b.2 in
+  let ad = each-done r kr xs b.0 st b.1 in
+  let at = put-find-done (Vararg b.0 b2.0) st st c b2.2 in
+  let cl = some-lt st c (Vararg b.0 b2.0) at in
+  let pb : (all_below b.0 c && ltb b2.0 c) ≡ true = wf c (Vararg b.0 b2.0) at in
+  let pm = parts-mean st ds g ρ σ f wf ih c cl xs b.0 ad (and-l (all_below b.0 c) (ltb b2.0 c) pb) in
+  let tl : b2.0 < c = grind (and-r (all_below b.0 c) (ltb b2.0 c) pb) in
+  vararg-means (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v vv xs b.0 pm t b2.0
+    (λ w vw. part-iff st ds g ρ σ f wf ih c cl t b2.0 b2.1 tl w vw) c at
+node-means st ds g ρ σ f wf ok dc ui ih n c e v vv = absurd (grind (e))
+
+-- The closing's meaning: in a store that a closing by `Find` leaves as it is, the open term's values
+-- under the binders' values `σ` are the closed type's.
+pub close-means : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f : ℕ) → ClosedMeans st ds g ρ σ f
+close-means st ds g ρ σ wf ok dc ui zero k c e w vw = absurd (grind (e))
+close-means st ds g ρ σ wf ok dc ui (suc f) k c e w vw = elim (dec_opt (get_elem? g k)) [
+  | inl y ↦
+    let M : List ℕ → Value → ℕ → Type 0 = λ s w2 j. memG f st ds g ρ s w2 j in
+    let unf : memG (suc f) st ds g ρ σ w k ≡ memG_node M st ds g ρ σ w y.0 =
+      ap (λ o. elim o [ | some n ↦ memG_node M st ds g ρ σ w n | none ↦ ⊥ ]) y.1 in
+    let nm = node-means st ds g ρ σ f wf ok dc ui (close-means st ds g ρ σ wf ok dc ui f) y.0 c (grind (e, y.1)) w vw in
+    subst (λ T. Iff T (memA st ds w c ≡ true)) (sym unf) nm
+  | inr n0 ↦ absurd (grind (e, n0))
+]
