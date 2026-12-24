@@ -13,7 +13,7 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   none), each sorted; on an error, the error alone, as Julia stops there. A source that doesn't
   desugar prints `bad`.
 - `run T`: the program `T` (in hex) run through lowering from a new process (`lower::run::
-  run_program`, 100,000 steps a statement). It prints its outcome as
+  run_program`, the `difftest` profile's fuel: 100,000 steps a statement today). It prints its outcome as
   [`driver_outcome_unproved`](../../../../tests/driver/outcome) writes one (`error` for a lowering error,
   `outoffuel`; a tuple is `t` and a range `r` and its printed text in hex), then what it printed to
   standard output in hex (`-` for nothing). With a syntax error, the statements before it run first,
