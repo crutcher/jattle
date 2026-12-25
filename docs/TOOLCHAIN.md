@@ -114,6 +114,82 @@ and proved at once (`bazel build //...`, many GB per build), every crate's 5000-
 `probe.sh`'s caps, the conformance programs regenerated and compared with Julia, and the checks of the
 built `verne` binary (a long file, and the conformance programs run as `verne FILE`).
 
+## What a pool day costs
+
+Measured over the first day run by a coordinator with a pool of agent worktrees, 2026-12-24 19:17Z
+to 2026-12-25 09:36Z (#1720), from the session transcripts, the batch presubmit logs and GitHub's
+timelines. 101 agent runs did 70.2 agent-hours in 14.3 hours; 143 pull requests merged in 22 batches.
+Read these before changing the gate, the presubmit queue or the pool's size.
+
+**The build gate is not a cost.** Of 1,654 foreground `bazel build`, `test` and `run` calls, 32
+waited for a slot, for half an hour in all. The count follows the machine's memory
+(`tools/shell/bazel_slots.sh`), and the log showed three builds at once at times. Raising it would
+buy nothing; the 2026-12-24 out-of-memory stop is what it prevents.
+
+**Builds are a quarter of an agent's time.** 17.7 agent-hours were foreground Bazel calls, with a
+median of 14 seconds: 1,113 calls under 30 seconds (2.9 h), 434 from 30 seconds to 2 minutes (7.3 h)
+and 107 longer (7.5 h). `.dev` rechecks were another 2,016 calls and 4.3 hours. The long calls are
+the large crates' whole theorem checks: `types` was the largest named target, so the size of a crate
+is paid here, on every edit (#795).
+
+**The batch presubmit queue.** The coordinator tests a batch of handed-off layers at one head, in
+the snapshot checkout (`tools/shell/presubmit_snapshot.sh`), then merges that exact tree.
+
+| | |
+|---|---|
+| Batch runs | 35, of 4 to 16 minutes each from the first build step, by how much the batch changed |
+| Failed | 6 (17%) |
+| Hand-off to merge, per pull request | median 0.95 h, 90th percentile 3.7 h, longest 5.9 h |
+| Queue delay from the failures | about 110 minutes in all |
+
+Every failure was two layers that each passed alone and broke together. None was a flaky test, and
+none a layer that was broken when handed off:
+- a proof whose goal changed shape under a concurrent edit to the same lemma file (`types`);
+- a test pinned to a refusal that another layer had lifted (`lower`);
+- a program added under `tests/conformance/unsupported/` that Julia itself doesn't run cleanly
+  (twice);
+- the same name imported by two layers (`builtin_supers`);
+- a new `Value` variant that another layer's `match` didn't cover, and a generated table stale
+  after another layer added declarations.
+
+An agent's own checks can't find these. The batch presubmit does, so the cost is the time a batch
+waits for the repair, and it grows with the number of layers in flight in one crate.
+
+**Merge conflicts are mostly in files where every layer adds a row.** About 150 conflicted files
+came up across rebases and batches, in 77 distinct files. The most frequent:
+
+| File | Conflicts |
+|---|---|
+| `tools/python/difftest.py` | 15 |
+| `tools/README.md` | 12 |
+| `crates/verne/eval/README.md` | 11 |
+| `crates/verne/eval/PROOFS.md` | 5 |
+| `crates/verne/lower/README.md`, `eval/specs/Builtins.antt`, `eval/proofs/Invariants.antt` | 4 each |
+| `tests/difftest/*/regressions.txt` | 6 over four files |
+
+By crate: `eval` 41, `tools/python` 16, `types` 15, `lower` 14, `tools/README.md` 12. Index tables,
+ledgers and regression lists are over half of it; both sides are nearly always kept. Taking Handoff,
+porting Float forward, rebasing and merging took 7.6 agent-hours and 5.7 coordinator-hours, a sixth
+of the day.
+
+**Idle worktrees cost more than anything above.** Thirteen worktrees were busy 38% of the time
+(67.5 of 177 worktree-hours). From 21:10Z to 02:35Z about one agent ran: the coordinator was working
+the Handoff backlog itself, and one question to the maintainer held the session for 129 minutes.
+That is about 40 agent-hours not used, more than builds and integration together. Questions now go
+to `decision` issues and work goes on ([META_CYCLE.md](META_CYCLE.md)); the other half of the fix is
+a Ready queue deep enough that every free worktree has an item (plan step 4 made one).
+
+**Waiting on a background job by `sleep`.** 118 calls slept 7.6 hours, 6.1 of them polling a log,
+mostly a recorded mutant run. It costs little compute but holds a worktree. Run the job in the
+background and take the notification, or hand the wait to the coordinator.
+
+**Context is the compute.** The day's agents wrote 20.8 M tokens and read 4.0 billion from the
+prompt cache. A long feature run made 250 to 450 tool calls and re-read 100 to 160 M tokens. Shorter
+runs on narrower layers cost less per layer; so does output piped through `tail` or `grep`.
+
+**GitHub's rate limit** produced 8 errors all day, with calls paced 3 seconds apart. It is not a
+cost at this pool size.
+
 ## Commands
 
 ```sh
