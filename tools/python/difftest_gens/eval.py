@@ -124,6 +124,51 @@ def gen_vword(c):
     return edgy_word(c)
 
 
+# The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
+# `str_name`. To be ported to TypeScript with the other eval generators (#1989).
+STR_NAMES = 18
+
+
+def gen_str_name(c):
+    """A string builtin of eval's driver, by its index in eval.jl's STR_NAMES."""
+    return c.draw(STR_NAMES - 1)
+
+
+def gen_str_arity(c):
+    """How many arguments a string call has: one or two most often."""
+    return [1, 1, 2, 2, 2, 3, 0][c.draw(6)]
+
+
+# The pieces strings are made of. Each is one character as Julia's `iterate` groups bytes: ASCII (letters, a
+# space, the escapes `show` writes, a zero byte), two-, three- and four-byte characters, and bad UTF-8 (a lone
+# continuation byte, a lead cut short, an overlong form, a surrogate, past U+10FFFF, 0xff).
+STR_PIECES = [b"a", b"b", b"Z", b" ", b"\n", b"\t", b'"', b"\\", b"$", b"\x00", "\u00e9".encode(), "\u2200".encode(),
+              "\U0001f600".encode(), b"\x80", b"\xbf", b"\xc3", b"\xe2\x88", b"\xf0\x9f\x98", b"\xc0\x80",
+              b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xff"]
+
+
+def gen_str_bytes(c):
+    """A string's bytes: up to eight of `STR_PIECES`."""
+    out = bytearray()
+    for _ in range(c.draw(8)):
+        out += STR_PIECES[c.draw(len(STR_PIECES) - 1)]
+    return bytes(out)
+
+
+def gen_str_arg(c):
+    """A string call's argument, as the driver's `str_arg` reads it: a kind digit, then its payload. A
+    `String` most often; an `Int64` index near a string's bounds (-1 to 12, or an edge); a `Char`, one of
+    `STR_PIECES` in Julia's word (the bytes left-aligned), as iterating a string can give it."""
+    k = [2, 2, 2, 1, 1, 3][c.draw(5)]
+    if k == 2:
+        return int("2" + gen_str_bytes(c).hex(), 16)
+    if k == 1:
+        i = c.draw(13) - 1 if c.draw(5) else [0, 2**63 - 1, -2**63, 2**62][c.draw(3)]
+        return int("1" + format(i % 2**64, "016x"), 16)
+    bs = STR_PIECES[c.draw(len(STR_PIECES) - 1)]
+    return int("3" + (bs + bytes(4 - len(bs))).hex(), 16)
+
+
 GENERATORS = {
     "intrinsic": gen_intrinsic,
     "m4prog": gen_m4_program,
@@ -131,6 +176,9 @@ GENERATORS = {
     "arity": gen_arity,
     "vtag": gen_vtag,
     "vword": gen_vword,
+    "sname": gen_str_name,
+    "sarity": gen_str_arity,
+    "sarg": gen_str_arg,
 }
 
 CRATE = {
@@ -141,5 +189,6 @@ CRATE = {
         "run": ["m4prog"],
         "floatlit": ["floatlit"],
         "intr": ["intrinsic", "f64any", "f64any", "f64any"],
+        "str": ["sname", "sarity", "sarg", "sarg", "sarg"],
     },
 }

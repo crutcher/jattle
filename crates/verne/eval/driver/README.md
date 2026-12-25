@@ -24,6 +24,12 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
     - The call takes the first `n` values (at most three).
     - Each value is a tag and a word: `0` an `Int64` (the word), `1` a `Bool` (the word's low bit),
       `2` `nothing`, `3` a `Float64` (the word's bits).
+  - `str k n a1 a2 a3`, each word in hex (#2120): string builtin `k`, its index in `eval.jl`'s `STR_NAMES`
+    (the driver's `str_name`), on the first `n` arguments. An argument's first hex digit is its kind and
+    the rest its payload: `1` an `Int64` (16 digits), `2` a `String` (its bytes as hex pairs, so zero
+    bytes survive), `3` a `Char` (Julia's word, 8 digits). The outcome, then the printed bytes.
+    `difftest.py` lets a refusal (`Unsupported`) agree with any answer here, and `--tally` counts them
+    by Julia's answer: the string functions still missing.
   - `intr k a b c`, each word in hex (#1539): float intrinsic `k`, its index in `eval.jl`'s `INTRINSICS`
     (the driver's `intrinsic_name`: `bitcast` twice, to `Int64` and to `Float64`), called by its
     `Core.Intrinsics` name through the builtins' table on floats of bits `a`, `b`, `c` (as many as it
@@ -34,7 +40,8 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
   - The outcome: `i` and an `Int64`'s word in hex, `f` and a `Float64`'s bits (`fnan` for a NaN
     from a call of three or more, whose payload Julia doesn't fix), `true`, `false`, `nothing`, or the exception's
     name (`DivideError`, `DomainError`, `InexactError`, `MethodError`, `UndefVarError`, `TypeError`, `StackOverflowError`,
-    `Unsupported`).
+    `StringIndexError`, `BoundsError`, `Unsupported`); `s` and a string's bytes, `c` and a character's, `t` and a
+    tuple's printed text, each in hex.
   - The bytes printed, in hex, or `-` for none.
 - **A line of fewer than two words gives no output line,** so the answers no longer line up with
   the input; `difftest.ts` stops when the counts differ.

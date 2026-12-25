@@ -301,8 +301,12 @@ export function closeServers(): void {
 /** A verdict: null where the driver and Julia agree, or else both answers. */
 export type Verdict = [string, string] | null;
 
-/** The operations whose programs may use what verne doesn't support: `types`, which calls types (#1052). */
-export const MAY_REFUSE = new Set(["types"]);
+/**
+ * The operations whose programs may use what verne doesn't support: `types`, which calls types (#1052), and
+ * eval's `str`, whose string builtins refuse what they don't have yet; `--tally` counts those by Julia's
+ * answer (#2120).
+ */
+export const MAY_REFUSE = new Set(["types", "str"]);
 
 /** Whether a run's answer, its outcome and what it printed in hex, is a refusal after the start of Julia's output. */
 export function stopped(got: string, want: string): boolean {
