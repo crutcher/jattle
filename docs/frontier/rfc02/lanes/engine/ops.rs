@@ -13,13 +13,20 @@ type I = Simd<i64, 8>;
 type N = Simd<f32, 8>;
 type H = Simd<u32, 8>;
 
-/// Operands as columns (`p`) or as one number for all lanes (`s`), and where the result goes.
-pub struct Args { pub p: [*const u64; 5], pub s: [u64; 5], pub d: *mut u64 }
-pub type F = unsafe fn(&Args, usize);
+/// Where the operands are, and where the result goes. An operand is a column, a set of bits, or one number for all lanes:
+/// the instruction's variant says which, and the pointer table finds all three.
+struct Args { p: [*const u64; 5], d: *mut u64 }
+impl Args {
+    #[inline(always)]
+    unsafe fn of(r: *const *mut u64, i: &[u32; 8]) -> Args { unsafe {
+        Args { d: *r.add(i[1] as usize), p: [*r.add(i[2] as usize), *r.add(i[3] as usize), *r.add(i[4] as usize), *r.add(i[5] as usize), *r.add(i[6] as usize)] }
+    } }
+}
+pub type F = unsafe fn(*const *mut u64, &[u32; 8], usize);
 
 #[inline(always)] unsafe fn col(a: &Args, i: usize, q: usize) -> U { unsafe { (a.p[i].add(q) as *const U).read_unaligned() } }
 #[inline(always)] unsafe fn put(a: &Args, q: usize, x: U) { unsafe { (a.d.add(q) as *mut U).write_unaligned(x) } }
-#[inline(always)] unsafe fn u(a: &Args, i: usize, k: usize, q: usize) -> U { if k >> i & 1 == 1 { U::splat(a.s[i]) } else { unsafe { col(a, i, q) } } }
+#[inline(always)] unsafe fn u(a: &Args, i: usize, k: usize, q: usize) -> U { if k >> i & 1 == 1 { U::splat(*a.p[i]) } else { unsafe { col(a, i, q) } } }
 #[inline(always)] unsafe fn f(a: &Args, i: usize, k: usize, q: usize) -> V { V::from_bits(unsafe { u(a, i, k, q) }) }
 #[inline(always)] unsafe fn h(a: &Args, i: usize, k: usize, q: usize) -> N { N::from_bits(unsafe { u(a, i, k, q) }.cast::<u32>()) }
 #[inline(always)] fn wide(x: N) -> U { x.to_bits().cast::<u64>() }
@@ -48,23 +55,23 @@ macro_rules! bits { ($a:ident, $n:ident, $q:ident, $e:expr) => {{
     }
 }
 
-unsafe fn f2<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, fo::<O>(f(a, 0, K, q), f(a, 1, K, q)).to_bits()) } }
-unsafe fn h2<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, wide(ho::<O>(h(a, 0, K, q), h(a, 1, K, q)))) } }
-unsafe fn i2<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, io::<O>(u(a, 0, K, q), u(a, 1, K, q))) } }
+unsafe fn f2<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, fo::<O>(f(a, 0, K, q), f(a, 1, K, q)).to_bits()) } }
+unsafe fn h2<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, wide(ho::<O>(h(a, 0, K, q), h(a, 1, K, q)))) } }
+unsafe fn i2<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, io::<O>(u(a, 0, K, q), u(a, 1, K, q))) } }
 /// `(a O b) P c`
-unsafe fn f3<const O: usize, const P: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, fo::<P>(fo::<O>(f(a, 0, K, q), f(a, 1, K, q)), f(a, 2, K, q)).to_bits()) } }
-unsafe fn h3<const O: usize, const P: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, wide(ho::<P>(ho::<O>(h(a, 0, K, q), h(a, 1, K, q)), h(a, 2, K, q)))) } }
-unsafe fn i3<const O: usize, const P: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, io::<P>(io::<O>(u(a, 0, K, q), u(a, 1, K, q)), u(a, 2, K, q))) } }
+unsafe fn f3<const O: usize, const P: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, fo::<P>(fo::<O>(f(a, 0, K, q), f(a, 1, K, q)), f(a, 2, K, q)).to_bits()) } }
+unsafe fn h3<const O: usize, const P: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, wide(ho::<P>(ho::<O>(h(a, 0, K, q), h(a, 1, K, q)), h(a, 2, K, q)))) } }
+unsafe fn i3<const O: usize, const P: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, io::<P>(io::<O>(u(a, 0, K, q), u(a, 1, K, q)), u(a, 2, K, q))) } }
 /// `a P (b O c)` for the integer operations whose order matters
-unsafe fn i3r<const O: usize, const P: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, io::<P>(u(a, 0, K, q), io::<O>(u(a, 1, K, q), u(a, 2, K, q)))) } }
+unsafe fn i3r<const O: usize, const P: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, io::<P>(u(a, 0, K, q), io::<O>(u(a, 1, K, q), u(a, 2, K, q)))) } }
 /// `((a O b) P c) Q d`
-unsafe fn f4<const O: usize, const P: usize, const Q: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, fo::<Q>(fo::<P>(fo::<O>(f(a, 0, K, q), f(a, 1, K, q)), f(a, 2, K, q)), f(a, 3, K, q)).to_bits()) } }
+unsafe fn f4<const O: usize, const P: usize, const Q: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, fo::<Q>(fo::<P>(fo::<O>(f(a, 0, K, q), f(a, 1, K, q)), f(a, 2, K, q)), f(a, 3, K, q)).to_bits()) } }
 /// `(a O b) P (c Q d)`
-unsafe fn f22<const O: usize, const P: usize, const Q: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, fo::<P>(fo::<O>(f(a, 0, K, q), f(a, 1, K, q)), fo::<Q>(f(a, 2, K, q), f(a, 3, K, q))).to_bits()) } }
-unsafe fn fma<const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, f(a, 0, K, q).mul_add(f(a, 1, K, q), f(a, 2, K, q)).to_bits()) } }
-unsafe fn hma<const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, wide(h(a, 0, K, q).mul_add(h(a, 1, K, q), h(a, 2, K, q)))) } }
+unsafe fn f22<const O: usize, const P: usize, const Q: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, fo::<P>(fo::<O>(f(a, 0, K, q), f(a, 1, K, q)), fo::<Q>(f(a, 2, K, q), f(a, 3, K, q))).to_bits()) } }
+unsafe fn fma<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, f(a, 0, K, q).mul_add(f(a, 1, K, q), f(a, 2, K, q)).to_bits()) } }
+unsafe fn hma<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, wide(h(a, 0, K, q).mul_add(h(a, 1, K, q), h(a, 2, K, q)))) } }
 /// `fma(a, fma(b, c, d), e)`, two steps of a polynomial
-unsafe fn fma2<const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, { let z = f(a, 1, K, q).mul_add(f(a, 2, K, q), f(a, 3, K, q)); f(a, 0, K, q).mul_add(z, f(a, 4, K, q)).to_bits() }) } }
+unsafe fn fma2<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, { let z = f(a, 1, K, q).mul_add(f(a, 2, K, q), f(a, 3, K, q)); f(a, 0, K, q).mul_add(z, f(a, 4, K, q)).to_bits() }) } }
 
 /// 0 lt, 1 le, 2 eq, 3 ne
 macro_rules! cmpf { ($o:expr, $x:expr, $y:expr) => { match $o { 0 => $x.simd_lt($y), 1 => $x.simd_le($y), 2 => $x.simd_eq($y), _ => $x.simd_ne($y) } }; }
@@ -72,24 +79,23 @@ macro_rules! cmpf { ($o:expr, $x:expr, $y:expr) => { match $o { 0 => $x.simd_lt(
     let (s, t): (I, I) = (x.cast(), y.cast());
     match O { 0 => s.simd_lt(t), 1 => s.simd_le(t), 2 => x.simd_eq(y), 3 => x.simd_ne(y), 4 => x.simd_lt(y), _ => x.simd_le(y) }
 }
-unsafe fn cf2<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe { bits!(a, n, q, cmpf!(O, f(a, 0, K, q), f(a, 1, K, q))) } }
-unsafe fn ch2<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe { bits!(a, n, q, cmpf!(O, h(a, 0, K, q), h(a, 1, K, q))) } }
-unsafe fn ci2<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe { bits!(a, n, q, ci::<O>(u(a, 0, K, q), u(a, 1, K, q))) } }
+unsafe fn cf2<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); bits!(a, n, q, cmpf!(O, f(a, 0, K, q), f(a, 1, K, q))) } }
+unsafe fn ch2<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); bits!(a, n, q, cmpf!(O, h(a, 0, K, q), h(a, 1, K, q))) } }
+unsafe fn ci2<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); bits!(a, n, q, ci::<O>(u(a, 0, K, q), u(a, 1, K, q))) } }
 /// `(a P b) < c` and its like
-unsafe fn cf3<const O: usize, const P: usize, const K: usize>(a: &Args, n: usize) { unsafe { bits!(a, n, q, cmpf!(O, fo::<P>(f(a, 0, K, q), f(a, 1, K, q)), f(a, 2, K, q))) } }
+unsafe fn cf3<const O: usize, const P: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); bits!(a, n, q, cmpf!(O, fo::<P>(f(a, 0, K, q), f(a, 1, K, q)), f(a, 2, K, q))) } }
 /// `a < b ? c : d` and its like
-unsafe fn sf<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, cmpf!(O, f(a, 0, K, q), f(a, 1, K, q)).select(u(a, 2, K, q), u(a, 3, K, q))) } }
-unsafe fn si<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe { lanes!(a, n, q, ci::<O>(u(a, 0, K, q), u(a, 1, K, q)).select(u(a, 2, K, q), u(a, 3, K, q))) } }
+unsafe fn sf<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, cmpf!(O, f(a, 0, K, q), f(a, 1, K, q)).select(u(a, 2, K, q), u(a, 3, K, q))) } }
+unsafe fn si<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, ci::<O>(u(a, 0, K, q), u(a, 1, K, q)).select(u(a, 2, K, q), u(a, 3, K, q))) } }
 /// `bits ? a : b`. The bits are operand 2.
-unsafe fn sel<const K: usize>(a: &Args, n: usize) { unsafe {
+unsafe fn sel<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i);
     let m = a.p[2] as *const u8;
     lanes!(a, n, q, Mask::<i64, 8>::from_bitmask(*m.add(q / 8) as u64).select(u(a, 0, K, q), u(a, 1, K, q)))
 } }
 
-macro_rules! one { ($name:ident, $a:ident, $q:ident, $e:expr) => { unsafe fn $name($a: &Args, n: usize) { unsafe { lanes!($a, n, $q, $e) } } }; }
-macro_rules! each { ($name:ident, $x:ident, $e:expr) => { unsafe fn $name(a: &Args, n: usize) { unsafe { let mut q = 0; while q < n { let $x = *a.p[0].add(q); *a.d.add(q) = $e; q += 1; } } } }; }
-macro_rules! each2 { ($name:ident, $x:ident, $y:ident, $e:expr) => { unsafe fn $name<const K: usize>(a: &Args, n: usize) { unsafe { let mut q = 0; while q < n {
-    let $x = if K & 1 == 1 { a.s[0] } else { *a.p[0].add(q) }; let $y = if K & 2 == 2 { a.s[1] } else { *a.p[1].add(q) }; *a.d.add(q) = $e; q += 1; } } } }; }
+macro_rules! one { ($name:ident, $a:ident, $q:ident, $e:expr) => { unsafe fn $name(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let $a = &Args::of(r, i); lanes!($a, n, $q, $e) } } }; }
+macro_rules! each2 { ($name:ident, $x:ident, $y:ident, $e:expr) => { unsafe fn $name<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); let mut q = 0; while q < n {
+    let $x = if K & 1 == 1 { *a.p[0] } else { *a.p[0].add(q) }; let $y = if K & 2 == 2 { *a.p[1] } else { *a.p[1].add(q) }; *a.d.add(q) = $e; q += 1; } } } }; }
 one!(neg, a, q, (-f(a, 0, 0, q)).to_bits());
 one!(abs, a, q, f(a, 0, 0, q).abs().to_bits());
 one!(sqrt, a, q, f(a, 0, 0, q).sqrt().to_bits());
@@ -138,26 +144,26 @@ each2!(hmax, x, y, hmax1(f32::from_bits(x as u32), f32::from_bits(y as u32)).to_
 
 /// Overflow of a 64-bit operation, as bits: 0 sadd, 1 ssub, 2 smul, 3 uadd, 4 usub, 5 umul
 #[inline(always)] pub fn over1(o: usize, x: u64, y: u64) -> bool { match o { 0 => (x as i64).overflowing_add(y as i64).1, 1 => (x as i64).overflowing_sub(y as i64).1, 2 => (x as i64).overflowing_mul(y as i64).1, 3 => x.overflowing_add(y).1, 4 => x < y, _ => x.overflowing_mul(y).1 } }
-unsafe fn over<const O: usize, const K: usize>(a: &Args, n: usize) { unsafe {
+unsafe fn over<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i);
     let mut w = 0;
     while w * 64 < n { let mut word = 0; let mut q = w * 64; while q < n.min(w * 64 + 64) {
-        let x = if K & 1 == 1 { a.s[0] } else { *a.p[0].add(q) }; let y = if K & 2 == 2 { a.s[1] } else { *a.p[1].add(q) };
+        let x = if K & 1 == 1 { *a.p[0] } else { *a.p[0].add(q) }; let y = if K & 2 == 2 { *a.p[1] } else { *a.p[1].add(q) };
         word |= (over1(O, x, y) as u64) << (q % 64); q += 1; } *a.d.add(w) = word; w += 1; }
 } }
 /// Conditions as numbers 0 and 1, and back
-unsafe fn b2v(a: &Args, n: usize) { unsafe { let m = a.p[0] as *const u8; lanes!(a, n, q, Mask::<i64, 8>::from_bitmask(*m.add(q / 8) as u64).select(U::splat(1), U::splat(0))) } }
-unsafe fn v2b(a: &Args, n: usize) { unsafe { bits!(a, n, q, col(a, 0, q).simd_ne(U::splat(0))) } }
-unsafe fn splat(a: &Args, n: usize) { unsafe { lanes!(a, n, q, U::splat(a.s[0])) } }
+unsafe fn b2v(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); let m = a.p[0] as *const u8; lanes!(a, n, q, Mask::<i64, 8>::from_bitmask(*m.add(q / 8) as u64).select(U::splat(1), U::splat(0))) } }
+unsafe fn v2b(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); bits!(a, n, q, col(a, 0, q).simd_ne(U::splat(0))) } }
+unsafe fn splat(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i); lanes!(a, n, q, U::splat(*a.p[0])) } }
 /// `s0 + lane * s1`
-unsafe fn iota(a: &Args, n: usize) { unsafe {
-    let step = U::splat(a.s[1]); let mut x = U::splat(a.s[0]) + U::from_array([0, 1, 2, 3, 4, 5, 6, 7]) * step; let by = step * U::splat(8);
+unsafe fn iota(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of(r, i);
+    let step = U::splat(*a.p[1]); let mut x = U::splat(*a.p[0]) + U::from_array([0, 1, 2, 3, 4, 5, 6, 7]) * step; let by = step * U::splat(8);
     lanes!(a, n, q, { let y = x; x += by; y })
 } }
 
-macro_rules! k3 { ($t:ident, $f:ident, [$($p:tt),*]) => { $t.push($f::<$($p,)* 0>); $t.push($f::<$($p,)* 1>); $t.push($f::<$($p,)* 2>); }; }
-macro_rules! k8 { ($t:ident, $f:ident, [$($p:tt),*]) => { $t.push($f::<$($p,)* 0>); $t.push($f::<$($p,)* 1>); $t.push($f::<$($p,)* 2>); $t.push($f::<$($p,)* 3>); $t.push($f::<$($p,)* 4>); $t.push($f::<$($p,)* 5>); $t.push($f::<$($p,)* 6>); $t.push($f::<$($p,)* 7>); }; }
-macro_rules! k16 { ($t:ident, $f:ident, [$($p:tt),*]) => { k8!($t, $f, [$($p),*]); $t.push($f::<$($p,)* 8>); $t.push($f::<$($p,)* 9>); $t.push($f::<$($p,)* 10>); $t.push($f::<$($p,)* 11>); $t.push($f::<$($p,)* 12>); $t.push($f::<$($p,)* 13>); $t.push($f::<$($p,)* 14>); $t.push($f::<$($p,)* 15>); }; }
-macro_rules! o { ($m:ident, $t:ident, $f:ident, [$($p:tt),*], [$($o:tt)*]) => { $( $m!($t, $f, [$($p,)* $o]); )* }; }
+macro_rules! k3 { ($t:ident, $f:ident, [$($p:tt)*] $($o:tt)?) => { $t.push($f::<$($p,)* $($o,)? 0>); $t.push($f::<$($p,)* $($o,)? 1>); $t.push($f::<$($p,)* $($o,)? 2>); }; }
+macro_rules! k8 { ($t:ident, $f:ident, [$($p:tt)*] $($o:tt)?) => { $t.push($f::<$($p,)* $($o,)? 0>); $t.push($f::<$($p,)* $($o,)? 1>); $t.push($f::<$($p,)* $($o,)? 2>); $t.push($f::<$($p,)* $($o,)? 3>); $t.push($f::<$($p,)* $($o,)? 4>); $t.push($f::<$($p,)* $($o,)? 5>); $t.push($f::<$($p,)* $($o,)? 6>); $t.push($f::<$($p,)* $($o,)? 7>); }; }
+macro_rules! k16 { ($t:ident, $f:ident, [$($p:tt)*] $($o:tt)?) => { $t.push($f::<$($p,)* $($o,)? 0>); $t.push($f::<$($p,)* $($o,)? 1>); $t.push($f::<$($p,)* $($o,)? 2>); $t.push($f::<$($p,)* $($o,)? 3>); $t.push($f::<$($p,)* $($o,)? 4>); $t.push($f::<$($p,)* $($o,)? 5>); $t.push($f::<$($p,)* $($o,)? 6>); $t.push($f::<$($p,)* $($o,)? 7>); $t.push($f::<$($p,)* $($o,)? 8>); $t.push($f::<$($p,)* $($o,)? 9>); $t.push($f::<$($p,)* $($o,)? 10>); $t.push($f::<$($p,)* $($o,)? 11>); $t.push($f::<$($p,)* $($o,)? 12>); $t.push($f::<$($p,)* $($o,)? 13>); $t.push($f::<$($p,)* $($o,)? 14>); $t.push($f::<$($p,)* $($o,)? 15>); }; }
+macro_rules! o { ($m:ident, $t:ident, $f:ident, $p:tt, [$($o:tt)*]) => { $( $m!($t, $f, $p $o); )* }; }
 
 /// All instructions, and the names under which the translator finds them: `NAME` at the first of its family.
 pub fn table() -> (Vec<F>, Vec<(&'static str, usize)>) {
@@ -176,7 +182,7 @@ pub fn table() -> (Vec<F>, Vec<(&'static str, usize)>) {
     macro_rules! i3s { ($f:ident, $($o:tt)*) => { $( o!(k8, t, $f, [$o], [0 1 2 3 4 5 6 7 8]); )* }; }
     at!("i3"); i3s!(i3, 0 1 2 3 4 5 6 7 8);
     at!("i3r"); i3s!(i3r, 0 1 2 3 4 5 6 7 8);
-    macro_rules! f4s { ($f:ident, [$($q:tt)*], $(($a:tt $b:tt))*) => { $( o!(k16, t, $f, [$a, $b], [$($q)*]); )* }; }
+    macro_rules! f4s { ($f:ident, $q:tt, $(($a:tt $b:tt))*) => { $( o!(k16, t, $f, [$a $b], $q); )* }; }
     at!("f4"); f4s!(f4, [0 1 2 3], (0 0) (0 1) (0 2) (0 3) (1 0) (1 1) (1 2) (1 3) (2 0) (2 1) (2 2) (2 3));
     at!("f22"); f4s!(f22, [0 1 2], (0 0) (0 1) (0 2) (1 0) (1 1) (1 2) (2 0) (2 1) (2 2));
     at!("fma"); k8!(t, fma, []);
@@ -191,3 +197,10 @@ pub fn table() -> (Vec<F>, Vec<(&'static str, usize)>) {
     at!("sel"); t.push(sel::<0>); t.push(sel::<1>); t.push(sel::<2>); t.push(sel::<3>);
     (t, names)
 }
+/// A sum whose order is free: eight at a time.
+pub unsafe fn any_order(double: bool, single: bool, x: u64, v: *const u64, n: usize) -> u64 { unsafe {
+    let whole = n / L * L; let mut q = 0;
+    if double { let mut s = V::splat(-0.0); while q < whole { s += V::from_bits((v.add(q) as *const U).read_unaligned()); q += L; } let mut t = f64::from_bits(x); if whole > 0 { t += s.reduce_sum(); } while q < n { t += f64::from_bits(*v.add(q)); q += 1; } t.to_bits() }
+    else if single { let mut s = N::splat(-0.0); while q < whole { s += N::from_bits((v.add(q) as *const U).read_unaligned().cast::<u32>()); q += L; } let mut t = f32::from_bits(x as u32); if whole > 0 { t += s.reduce_sum(); } while q < n { t += f32::from_bits(*v.add(q) as u32); q += 1; } t.to_bits() as u64 }
+    else { let mut s = U::splat(0); while q < whole { s += (v.add(q) as *const U).read_unaligned(); q += L; } let mut t = x.wrapping_add(s.reduce_sum()); while q < n { t = t.wrapping_add(*v.add(q)); q += 1; } t }
+} }

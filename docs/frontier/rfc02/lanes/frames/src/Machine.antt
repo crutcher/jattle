@@ -1,4 +1,6 @@
 -- One stack of frames. A frame holds many activations, and an activation may have several calls out at once.
+-- A new frame is at one place: the start of the body. After that its activations may stop at different places, so each carries the code that it has left.
+-- An engine that wants one place for a whole piece needs a mask or a split; `tree.rt` has one stop only, and a list of those that called.
 from Prim.Native.Nat use suc, zero, ℕ
 from frames.Code use
     Code, Ins, Later, Mem, Out, Regs, asked, bad, branch, call, early, enter, exec, gives, good,
@@ -30,9 +32,9 @@ walk m (set d i k) e l =
 walk m (call d rs k) e l =
     cond (known rs l) (walk m k e (asked d (map e rs) ∷ l)) (stops e l (call d rs k) m)
 walk m (store a v k) e l =
-    cond (known (a ∷ v ∷ []) l) (walk (put m (e a) (e v)) k e l) (stops e l (store a v k) m)
+    cond (known [ a, v ] l) (walk (put m (e a) (e v)) k e l) (stops e l (store a v k) m)
 walk m (branch c t u) e l =
-    cond (known (c ∷ []) l) (cond (eqb (e c) 0) (walk m u e l) (walk m t e l))
+    cond (known [ c ] l) (cond (eqb (e c) 0) (walk m u e l) (walk m t e l))
       (stops e l (branch c t u) m)
 
 abbrev pub asks : List Later → List (List ℕ)
@@ -44,10 +46,14 @@ asks (put_off _ _ ∷ l) = asks l
 abbrev pub finish : Mem → List Later → List ℕ → Regs → Option Regs
 finish m [] vs e = some e
 finish m (asked d _ ∷ l) [] e = none
-finish m (asked d _ ∷ l) (v ∷ vs) e =
-    elim (finish m l vs e) [ none ↦ none | some e' ↦ some (put e' d v) ]
-finish m (put_off d i ∷ l) vs e =
-    elim (finish m l vs e) [ none ↦ none | some e' ↦ try_now m e' i none λ v. some (put e' d v) ]
+finish m (asked d _ ∷ l) (v ∷ vs) e = elim (finish m l vs e) [
+  | none ↦ none
+  | some e' ↦ some (put e' d v)
+]
+finish m (put_off d i ∷ l) vs e = elim (finish m l vs e) [
+  | none ↦ none
+  | some e' ↦ try_now m e' i none λ v. some (put e' d v)
+]
 
 -- ---- A piece: up to `b` activations that run together
 
@@ -82,8 +88,10 @@ all_calls (a ∷ ps) = calls a ++ all_calls ps
 
 abbrev pub resume : Mem → Act → List ℕ → Walked
 resume m (answered v) vs = over v m
-resume m (waiting e l k) vs =
-    elim (finish m l (reverse vs) e) [ none ↦ fell m | some e' ↦ walk m k e' [] ]
+resume m (waiting e l k) vs = elim (finish m l (reverse vs) e) [
+  | none ↦ fell m
+  | some e' ↦ walk m k e' []
+]
 
 abbrev pub join : Mem → List Act → List ℕ → Piece
 join m [] vs = piece [] m
@@ -115,11 +123,10 @@ mod _ (body : Code) (b : ℕ) (L : Layout) where
   -- After a piece has run: its answers, or ALL its calls into one new frame.
   abbrev pub settle : Piece → List (List ℕ) → List ℕ → List Frame → Machine
   settle (broke m) todo done up = fallback m
-  settle (piece ps m) todo done up =
-      elim (all_over ps) [
-      | some vs ↦ running todo (done ++ vs) up m
-      | none ↦ running (L.lay (all_calls ps)) [] (frame ps todo done ∷ up) m
-      ]
+  settle (piece ps m) todo done up = elim (all_over ps) [
+    | some vs ↦ running todo (done ++ vs) up m
+    | none ↦ running (L.lay (all_calls ps)) [] (frame ps todo done ∷ up) m
+  ]
 
   abbrev pub step : Machine → Machine
   step (running [] done [] m) = answers done m

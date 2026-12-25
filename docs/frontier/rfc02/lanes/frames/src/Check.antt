@@ -1,16 +1,15 @@
 -- What the check `together` promises: nobody writes, and every activation makes all its calls in ONE frame. And the theorem for bodies that pass it.
-from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+-- The check reads paths, not values: it refuses a body whose second call could only be held up on a path that is never taken.
+from Prim.Native.Nat use ℕ, ◌≤◌
 from frames.Code use
     Code, Got, Ins, Later, Mem, Reg, Regs, asked, bad, branch, call, early, ends, exec, gather,
-    gives, good, julia_all, known, put, put_off, quiet, ret, set, store, together, uses, waits,
-    wanted
-from frames.Complete use frames_answer
-from frames.Machine use Layout, Walked, answers, by_frames, engine, fell, over, stops, try_now, walk
+    good, julia_all, known, put, put_off, quiet, ret, set, store, together, uses, waits, wanted
+from frames.Machine use Layout, Walked, engine, fell, over, stops, walk
 from frames.PutOff use and_left, and_right, on
 from frames.Sides use Fair
-from frames.Sound use engine_is_julia, frames_are_julia
+from frames.Sound use engine_is_julia
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -32,13 +31,13 @@ gather_quiet l (ret r) h = refl
 gather_quiet l (set d i k) h =
     on (λ b. b ≡ true → quiet k ≡ true) (early d i l) (λ _. gather_quiet l k)
       (λ _. gather_quiet (put_off d i ∷ l) k) h
-gather_quiet l (call d rs k) h =
-    gather_quiet (asked d [] ∷ l) k (and_right (known rs l) _ h)
+gather_quiet l (call d rs k) h = gather_quiet (asked d [] ∷ l) k (and_right (known rs l) _ h)
 gather_quiet l (store a v k) h = absurd cc
 gather_quiet l (branch c t u) h =
-    on (λ b. b ≡ true → (quiet t && quiet u) ≡ true) (known (c ∷ []) l)
+    on (λ b. b ≡ true → (quiet t && quiet u) ≡ true) (known [ c ] l)
       (λ _ y.
-        both _ _ (gather_quiet l t (and_left _ _ y)) (gather_quiet l u (and_right (gather l t) _ y)))
+        both _ _ (gather_quiet l t (and_left _ _ y))
+          (gather_quiet l u (and_right (gather l t) _ y)))
       (λ _ y. ends_quiet (branch c t u) y) h
 
 pub together_quiet : (c : Code) → together c ≡ true → quiet c ≡ true
@@ -92,17 +91,16 @@ last_stop m (set d i k) e l h =
     on Last (early d i l)
       (λ q.
         go
-          (λ w.
-            last_stop m k (put e d w) l
-              (pick_yes (early d i (bare l)) (gather (bare l) k) (gather (put_off d i ∷ bare l) k)
-                (early_bare d i l ∙ q) h))
+          (λ w. last_stop m k (put e d w) l (
+            pick_yes (early d i (bare l)) (gather (bare l) k) (gather (put_off d i ∷ bare l) k)
+              (early_bare d i l ∙ q) h))
           (exec m e i))
-      λ q.
-      last_stop m k e (put_off d i ∷ l)
-        (pick_no (early d i (bare l)) (gather (bare l) k) (gather (put_off d i ∷ bare l) k)
+      λ q. last_stop m k e (put_off d i ∷ l) (
+        pick_no (early d i (bare l)) (gather (bare l) k) (gather (put_off d i ∷ bare l) k)
           (early_bare d i l ∙ q) h)
   where
-    go : ((w : ℕ) → Last (walk m k (put e d w) l))
+    go :
+        ((w : ℕ) → Last (walk m k (put e d w) l))
         → (x : Got) → Last (elim x [ good v ↦ walk m k (put e d v) l | bad _ ↦ fell m ])
     go ih (good w) = ih w
     go ih (bad _) = tt
@@ -112,17 +110,16 @@ last_stop m (call d rs k) e l h =
       λ q. absurd let p = sym (and_left _ _ h) ∙ known_bare rs l ∙ q in cc
 last_stop m (store a v k) e l h = absurd cc
 last_stop m (branch c t u) e l h =
-    on Last (known (c ∷ []) l)
+    on Last (known [ c ] l)
       (λ q.
         let h' : (gather (bare l) t && gather (bare l) u) ≡ true =
-            pick_yes (known (c ∷ []) (bare l)) (gather (bare l) t && gather (bare l) u)
-              (ends t && ends u) (known_bare (c ∷ []) l ∙ q) h in
-        on Last (eqb (e c) 0)
-          (λ _. last_stop m u e l (and_right (gather (bare l) t) _ h'))
+          pick_yes (known [ c ] (bare l)) (gather (bare l) t && gather (bare l) u)
+            (ends t && ends u) (known_bare [ c ] l ∙ q) h in
+        on Last (eqb (e c) 0) (λ _. last_stop m u e l (and_right (gather (bare l) t) _ h'))
           λ _. last_stop m t e l (and_left _ _ h'))
       λ q.
-      pick_no (known (c ∷ []) (bare l)) (gather (bare l) t && gather (bare l) u) (ends t && ends u)
-        (known_bare (c ∷ []) l ∙ q) h
+        pick_no (known [ c ] (bare l)) (gather (bare l) t && gather (bare l) u) (ends t && ends u)
+          (known_bare [ c ] l ∙ q) h
 
 abbrev pub Done : Walked → Type 0
 Done (fell _) = Unit {0}
@@ -138,7 +135,8 @@ no_stop m (ret r) e h = tt
 no_stop m (set d i k) e h =
     rw (known_nil (uses i)) (go (λ w. no_stop m k (put e d w) h) (exec m e i))
   where
-    go : ((w : ℕ) → Done (walk m k (put e d w) []))
+    go :
+        ((w : ℕ) → Done (walk m k (put e d w) []))
         → (x : Got) → Done (elim x [ good v ↦ walk m k (put e d v) [] | bad _ ↦ fell m ])
     go ih (good w) = ih w
     go ih (bad _) = tt
@@ -154,15 +152,13 @@ pub one_frame : (c : Code)
     → (m : Mem) (e e' : Regs) (l : List Later) (k : Code) (m' : Mem)
     → walk m c e [] ≡ stops e' l k m'
     → (m₁ : Mem) (e₁ : Regs) → Done (walk m₁ k e₁ [])
-one_frame c h m e e' l k m' p m₁ e₁ =
-    no_stop m₁ k e₁ (subst Last p (last_stop m c e [] h))
+one_frame c h m e e' l k m' p m₁ e₁ = no_stop m₁ k e₁ (subst Last p (last_stop m c e [] h))
 
 -- ---- The theorem for bodies that pass the check
 
 pub together_is_julia : (body : Code) (b : ℕ) (L : Layout)
     → Fair L
     → together body ≡ true
-    → (budget n : ℕ)
-    → budget ≤ n
+    → (budget n : ℕ) → budget ≤ n
     → (xs : List (List ℕ)) (m : Mem) → engine body b L budget n xs m ≡ julia_all body n xs m
 together_is_julia body b L fair h = engine_is_julia body b L fair (together_quiet body h)

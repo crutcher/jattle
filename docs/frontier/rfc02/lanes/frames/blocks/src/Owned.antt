@@ -1,0 +1,88 @@
+-- The check that an engine makes at run time: give each place an owner (or none, if it is only read). A run that keeps to it has no race.
+from Prim.Native.Nat use ℕ
+from blocks.Memory use Act, Event, World, awaits, begins, calm, clash, is_at, reads, system, writes
+from blocks.Order use Apart, Free, Run, System, either, grow, hit, move, nobody, stay
+from std.Bool use Bool, cond, false, true
+from std.HLevel use Discrete
+from std.Logic use if_neg, if_pos, inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+mod _ {Task Loc V A S : Type 0} (same : Discrete Task) (at : Discrete Loc) (parent : Task → Task)
+    (act : S → Act Task Loc V A S) where
+  abbrev Tasks : System
+  Tasks = system same at parent act
+
+  mod _ (owner : Loc → Option Task) where
+    abbrev pub Keeps : Task → Event Task Loc → Type 0
+    Keeps k (writes x) = owner x ≡ some k
+    Keeps k (reads x) = (owner x ≡ none) ⊎ (owner x ≡ some k)
+    Keeps k calm = Unit {0}
+    Keeps k (begins _) = Unit {0}
+    Keeps k (awaits _) = Unit {0}
+
+    abbrev pub AllKeep : {s t : World Task Loc V A S} {n : ℕ} → Run Tasks s n t → Type 0
+    AllKeep stay = Unit {0}
+    AllKeep (move k e _ _ r) = Keeps k e × AllKeep r
+
+    elsewhere : (x y : Loc) → x ≢ y → is_at same at parent act x y ≡ false
+    elsewhere x y n = if_neg (at x y) n true false
+
+    pub no_clash : (j k : Task) (f e : Event Task Loc)
+        → j ≢ k
+        → Keeps j f
+        → Keeps k e
+        → clash same at parent act f e ≡ false
+    no_clash j k (reads x) (writes y) n (inl p) q =
+        elsewhere x y λ r. absurd (subst (λ z. owner z ≡ none → ⊥) (sym r) (λ z. absurd cc) p)
+    no_clash j k (reads x) (writes y) n (inr p) q = elsewhere x y λ r. n (cc (p, q, ap owner r))
+    no_clash j k (writes x) (reads y) n p (inl q) =
+        elsewhere x y λ r. absurd (cc (p, q, ap owner r))
+    no_clash j k (writes x) (reads y) n p (inr q) = elsewhere x y λ r. n (cc (p, q, ap owner r))
+    no_clash j k (writes x) (writes y) n p q = elsewhere x y λ r. n (cc (p, q, ap owner r))
+    no_clash j k calm e n p q = refl
+    no_clash j k (begins _) e n p q = refl
+    no_clash j k (awaits _) e n p q = refl
+    no_clash j k (reads x) calm n p q = refl
+    no_clash j k (reads x) (reads _) n p q = refl
+    no_clash j k (reads x) (begins _) n p q = refl
+    no_clash j k (reads x) (awaits _) n p q = refl
+    no_clash j k (writes x) calm n p q = refl
+    no_clash j k (writes x) (begins _) n p q = refl
+    no_clash j k (writes x) (awaits _) n p q = refl
+
+    keeps_apart :
+        (j : Task) (f : Event Task Loc) (D : Task → Bool) {s t : World Task Loc V A S} {n : ℕ}
+        (r : Run Tasks s n t)
+        → Keeps j f
+        → D j ≡ true
+        → AllKeep r
+        → Apart Tasks f D r
+    keeps_apart j f D stay kj dj a = tt
+    keeps_apart j f D (move k e _ _ r) kj dj (ke, a) =
+        go' (hit Tasks D k e) refl (keeps_apart j f (grow Tasks k e D) r kj (rw dj refl) a)
+          (keeps_apart j f D r kj dj a)
+      where
+        go' : (b : Bool)
+            → hit Tasks D k e ≡ b
+            → Apart Tasks f (grow Tasks k e D) r
+            → Apart Tasks f D r
+            → cond b
+                (Apart Tasks f (grow Tasks k e D) r)
+                ((clash same at parent act f e ≡ false) × Apart Tasks f D r)
+        go' true _ x y = x
+        go' false h x y =
+            (no_clash j k f e (λ q. absurd (missed (D k) h (subst (λ i. D i ≡ true) q dj))) kj ke,
+              y)
+          where
+            missed : (b : Bool) {c : Bool} → either b c ≡ false → b ≡ true → ⊥
+            missed true h p = absurd cc
+            missed false h p = absurd cc
+
+    pub owned_is_free :
+        {s t : World Task Loc V A S} {n : ℕ} (r : Run Tasks s n t) → AllKeep r → Free Tasks r
+    owned_is_free stay a = tt
+    owned_is_free (move k e _ _ r) (ke, a) =
+        (keeps_apart k e (grow Tasks k e (nobody Tasks)) r ke
+            (rw (if_pos (same k k) refl true false) refl) a,
+          owned_is_free r a)

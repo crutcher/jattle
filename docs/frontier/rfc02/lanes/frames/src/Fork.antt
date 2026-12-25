@@ -1,0 +1,233 @@
+-- The same body as a program of tasks: each call is a `spawn`, and the first use of an answer that isn't here is a `fetch`. In the model of `blocks.Memory`.
+from Prim.Native.Nat use suc, ℕ
+from blocks.Instances use only_asks
+from blocks.Memory use
+    Act, Effect, Event, Proc, World, after, awaits, begins, begun, calm, does, ends, event, fetch,
+    got, idle, live, load, offer, offered, over, quiet, reads, spawn, store, system, writes
+from blocks.Order use Run, System, move, stay
+use frames.Code as C
+from frames.Code use Code, Got, Reg, Regs, bad, enter, good, put, uses
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.HLevel use Discrete
+from std.List use List, List-discrete, [], append_assoc, append_cancel_right, map, ◌++◌, ◌∷◌
+from std.Logic use if_neg, if_pos, inl, inr, ite, ◌≢◌, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A task is named by its calls from the top, the last one first: `i ∷ t` is the call number `i` of `t`.
+abbrev pub Task : Type 0
+Task = List ℕ
+
+abbrev pub caller : Task → Task
+caller [] = []
+caller (_ ∷ t) = t
+
+abbrev pub same : Discrete Task
+same = List-discrete ℕ_discrete
+
+-- Answers that are still to be fetched, oldest first: the register, and who makes it.
+abbrev pub Owed : Type 0
+Owed = List (Reg × Task)
+
+abbrev pub owes : Reg → Owed → Bool
+owes r [] = false
+owes r ((d, _) ∷ l) = eqb r d || owes r l
+
+abbrev pub clear : List Reg → Owed → Bool
+clear [] l = true
+clear (r ∷ rs) l = not (owes r l) && clear rs l
+
+-- A task's own state: its name, the number of its next call, its code, its registers, and what it is owed. Or it is about to end.
+pub data State : Type 0 where
+  at : Task → ℕ → Code → Regs → Owed → State
+  gone : Got → State
+
+abbrev pub Move : Type 0
+Move = Act Task ℕ ℕ Got State
+
+abbrev pub free : Code → Owed → Bool
+free (C.ret r) [] = true
+free (C.ret r) (_ ∷ _) = false
+free (C.set d i k) l = clear (d ∷ uses i) l
+free (C.call d rs k) l = clear rs l
+free (C.store a v k) l = clear [ a, v ] l
+free (C.branch c t u) l = clear [ c ] l
+
+abbrev pub fetched : Task → ℕ → Code → Regs → Reg → Owed → Got → State
+fetched me j c e d l (good v) = at me j c (put e d v) l
+fetched me j c e d l (bad x) = gone (bad x)
+
+abbrev pub first : Task → ℕ → Code → Regs → Owed → Move
+first me j c e [] = ends (bad 0)  -- never: with nothing owed, nothing holds the task up
+first me j c e ((d, u) ∷ l) = fetch u (fetched me j c e d l)
+
+abbrev pub came : (ℕ → State) → Got → Move
+came f (good v) = quiet (f v)
+came f (bad x) = ends (bad x)
+
+-- ---- Names
+
+-- `u` is `t` or was called from there, however deep.
+abbrev pub Under : Task → Task → Type 0
+Under t u = (p : List ℕ) × (u ≡ p ++ t)
+
+pub longer_name : (j : ℕ) (t : Task) → j ∷ t ≢ t
+longer_name j t h = absurd (omega (ap length h))
+
+pub not_under_call : (i : ℕ) (t : Task) → Under (i ∷ t) t → ⊥
+not_under_call i t (p, h) = absurd (omega (ap length h ∙ length-append p (i ∷ t)))
+
+snoc_last : (p q : List ℕ) (i j : ℕ) → p ++ i ∷ [] ≡ q ++ j ∷ [] → i ≡ j
+snoc_last [] [] i j h = cc
+snoc_last [] [ _ ] i j h = absurd cc
+snoc_last [] (_ ∷ _ ∷ _) i j h = absurd cc
+snoc_last [ _ ] [] i j h = absurd cc
+snoc_last (_ ∷ _ ∷ _) [] i j h = absurd cc
+snoc_last (_ ∷ p) (_ ∷ q) i j h = snoc_last p q i j (ap (λ l. elim l [ [] ↦ [] | _ ∷ l' ↦ l' ]) h)
+
+-- Nobody was called from two different calls of `t`.
+pub one_call : (i j : ℕ) (t u : Task) → Under (i ∷ t) u → Under (j ∷ t) u → i ≡ j
+one_call i j t u (p, h) (q, g) = snoc_last p q i j (
+    append_cancel_right (p ++ i ∷ []) (q ++ j ∷ []) t
+      (append_assoc p [ i ] t ∙ sym h ∙ g ∙ sym (append_assoc q [ j ] t)))
+
+pub itself_or_below : (p : List ℕ) (t u : Task) → u ≡ p ++ t → (u ≡ t) ⊎ ((i : ℕ) × Under (i ∷ t) u)
+itself_or_below [] t u h = inl h
+itself_or_below (x ∷ p) t u h = go (itself_or_below p t (p ++ t) refl)
+  where
+    go : (p ++ t ≡ t) ⊎ ((i : ℕ) × Under (i ∷ t) (p ++ t)) → (u ≡ t) ⊎ ((i : ℕ) × Under (i ∷ t) u)
+    go (inl g) = inr (x, ([], h ∙ ap (λ l. x ∷ l) g))
+    go (inr (i, (q, g))) = inr (i, (x ∷ q, h ∙ ap (λ l. x ∷ l) g))
+
+mod _ (body : Code) where
+  abbrev pub born_as : Task → List ℕ → State
+  born_as t xs = at t 0 body (enter xs) []
+
+  abbrev pub now : Task → ℕ → Code → Regs → Owed → Move
+  now me j (C.ret r) e l = ends (good (e r))
+  now me j (C.set d (C.pure f rs) k) e l = came (λ v. at me j k (put e d v) l) (f (map e rs))
+  now me j (C.set d (C.load a) k) e l = load (e a) λ v. at me j k (put e d v) l
+  now me j (C.call d rs k) e l =
+      spawn (j ∷ me) (born_as (j ∷ me) (map e rs)) (at me (suc j) k e (l ++ (d, j ∷ me) ∷ []))
+  now me j (C.store a v k) e l = store (e a) (e v) (at me j k e l)
+  now me j (C.branch c t u) e l = quiet (at me j (cond (eqb (e c) 0) u t) e l)
+
+  abbrev pub act : State → Move
+  act (at me j c e l) = cond (free c l) (now me j c e l) (first me j c e l)
+  act (gone a) = ends a
+
+  abbrev pub W : Type 0
+  W = World Task ℕ ℕ Got State
+
+  abbrev pub Tasks : System
+  Tasks = system same ℕ_discrete caller act
+
+  -- ---- Single moves
+
+  -- Some moves lead from one world to the other, and none of them writes.
+  abbrev pub Reach : W → W → Type 0
+  Reach w w' = (n : ℕ) × (r : Run Tasks w n w') × only_asks same ℕ_discrete caller act r
+
+  pub reach_on : (w w' w'' : W) → Reach w w' → Reach w' w'' → Reach w w''
+  reach_on w w' w'' (n, r, q) h = go r q
+    where
+      go : {n : ℕ} {w : W} (r : Run Tasks w n w')
+          → only_asks same ℕ_discrete caller act r
+          → Reach w w''
+      go stay q = h
+      go (move k e p g r) (q, q') =
+          let (n', r', q'') = go r q' in (suc n', move k e p g r', (q, q''))
+
+  -- What a move that only concerns `me` leaves behind.
+  abbrev pub Alone : W → Task → Proc Got State → Type 0
+  Alone w me o =
+      (w' : W) × Reach w w'
+      × (w'.mem ≡ w.mem)
+      × (w'.pool me ≡ o)
+      × ((u : Task) → u ≢ me → w'.pool u ≡ w.pool u)
+
+  abbrev doing : W → Task → Move → Option (Event Task ℕ × Effect Task ℕ ℕ Got State)
+  doing w me a = offer same ℕ_discrete caller act w me a
+
+  abbrev Offer : Type 0
+  Offer = Option (Event Task ℕ × Effect Task ℕ ℕ Got State)
+
+  abbrev then_is : W → Task → Offer → W
+  then_is w me x = after same ℕ_discrete caller act w me x
+
+  does_it : (w : W) (me : Task) (p : State) (a : Move)
+      → w.pool me ≡ live p
+      → act p ≡ a
+      → does same ℕ_discrete caller act w me ≡ doing w me a
+  does_it w me p a h g =
+      ap (offered same ℕ_discrete caller act w me) h ∙ ap (offer same ℕ_discrete caller act w me) g
+
+  reach_one : (w : W) (me : Task) (x : Offer) (e : Event Task ℕ)
+      → does same ℕ_discrete caller act w me ≡ x
+      → event same ℕ_discrete caller act x ≡ some e
+      → ((x : ℕ) → e ≡ writes x → ⊥)
+      → Reach w (then_is w me x)
+  reach_one w me x e d q n = (1,
+      move me e (ap (event same ℕ_discrete caller act) d ∙ q)
+        (ap (after same ℕ_discrete caller act w me) d) stay,
+      (n, tt))
+
+  mine_is : (me : Task) (o o' : Proc Got State) → ite (same me me) o o' ≡ o
+  mine_is me o o' = if_pos (same me me) refl o o'
+
+  pub ending : (w : W) (me : Task) (p : State) (a : Got)
+      → w.pool me ≡ live p
+      → act p ≡ ends a
+      → Alone w me (over a)
+  ending w me p a h g = (then_is w me (doing w me (ends a)),
+      reach_one w me _ calm (does_it w me p _ h g) refl λ x q. absurd cc, refl, mine_is me _ _,
+      λ u n. if_neg (same u me) n _ _)
+
+  pub going :
+      (w : W) (me : Task) (p q : State) → w.pool me ≡ live p → act p ≡ quiet q → Alone w me (live q)
+  going w me p q h g = (then_is w me (doing w me (quiet q)),
+      reach_one w me _ calm (does_it w me p _ h g) refl λ x q. absurd cc, refl, mine_is me _ _,
+      λ u n. if_neg (same u me) n _ _)
+
+  pub loading : (w : W) (me : Task) (p : State) (x : ℕ) (f : ℕ → State)
+      → w.pool me ≡ live p
+      → act p ≡ load x f
+      → Alone w me (live (f (w.mem x)))
+  loading w me p x f h g = (then_is w me (doing w me (load x f)),
+      reach_one w me _ (reads x) (does_it w me p _ h g) refl λ x q. absurd cc, refl, mine_is me _ _,
+      λ u n. if_neg (same u me) n _ _)
+
+  pub fetching : (w : W) (me : Task) (p : State) (u : Task) (f : Got → State) (v : Got)
+      → w.pool me ≡ live p
+      → act p ≡ fetch u f
+      → w.pool u ≡ over v
+      → Alone w me (live (f v))
+  fetching w me p u f v h g o =
+      let x : Offer = got same ℕ_discrete caller act u f (over v) in
+      let d : does same ℕ_discrete caller act w me ≡ x =
+        does_it w me p _ h g ∙ ap (got same ℕ_discrete caller act u f) o in
+      (then_is w me x, reach_one w me x (awaits u) d refl λ x q. absurd cc, refl, mine_is me _ _,
+        λ u n. if_neg (same u me) n _ _)
+
+  -- The parent goes on, the child is there, and nobody else has changed.
+  pub spawning : (w : W) (me : Task) (j : ℕ) (p q r : State)
+      → w.pool me ≡ live p
+      → act p ≡ spawn (j ∷ me) q r
+      → w.pool (j ∷ me) ≡ idle
+      → (w' : W) × Reach w w'
+        × (w'.mem ≡ w.mem)
+        × (w'.pool me ≡ live r)
+        × (w'.pool (j ∷ me) ≡ live q)
+        × ((u : Task) → u ≢ me → u ≢ j ∷ me → w'.pool u ≡ w.pool u)
+  spawning w me j p q r h g o =
+      let x : Offer = begun same ℕ_discrete caller act (j ∷ me) q r idle in
+      let d : does same ℕ_discrete caller act w me ≡ x =
+        does_it w me p _ h g
+        ∙ if_pos (same me me) refl _ _
+        ∙ ap (begun same ℕ_discrete caller act (j ∷ me) q r) o in
+      (then_is w me x, reach_one w me x (begins (j ∷ me)) d refl λ x q. absurd cc, refl,
+        mine_is me _ _, if_neg (same (j ∷ me) me) (longer_name j me) _ _ ∙ mine_is (j ∷ me) _ _,
+        λ u n n'. if_neg (same u me) n _ _ ∙ if_neg (same u (j ∷ me)) n' _ _)

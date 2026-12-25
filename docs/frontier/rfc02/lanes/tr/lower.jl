@@ -1,0 +1,223 @@
+# From typed operations to the engine's: all numbers are 64 bits in a cell, small ones with zeros above.
+module Lower
+using ..Graph
+import ..Graph: Unit, Loop, Item, Cube, GiveUp, giveup
+
+struct P
+    op::Symbol
+    args::Vector{Int}
+    imm::Any
+    bool::Bool
+    scope::Int
+end
+Base.:(==)(a::P, b::P) = a.op === b.op && a.args == b.args && a.imm === b.imm && a.bool == b.bool && a.scope == b.scope
+Base.hash(a::P, h::UInt) = hash(a.op, hash(a.args, hash(a.imm, hash(a.bool, hash(a.scope, h)))))
+
+mutable struct PLoop
+    id::Int
+    parent::Int
+    guard::Cube
+    init::Vector{Int}
+    next::Vector{Int}
+    phi::Vector{Int}
+    items::Vector{Item}
+    exits::Int
+    writes::Set{Int}
+    simd::Bool
+end
+
+mutable struct Prog
+    u::Unit
+    n::Vector{P}
+    seen::Dict{P,Int}
+    map::Dict{Int,Int}
+    loops::Dict{Int,PLoop}
+    top::Int                       # the outermost loop
+    outs::Vector{Int}              # what the code after the loop needs
+end
+
+put(p::Prog, x::P) = get!(p.seen, x) do; push!(p.n, x); length(p.n); end
+num(p, x::UInt64) = put(p, P(:const, Int[], x, false, 0))
+bool(p, x::Bool) = put(p, P(:const, Int[], UInt64(x), true, 0))
+isconst(p, i) = p.n[i].op === :const
+cval(p, i) = p.n[i].imm::UInt64
+
+fold1(op, x, y) = op === :add ? x + y : op === :sub ? x - y : op === :mul ? x * y : op === :and ? x & y : op === :or ? x | y : op === :xor ? xor(x, y) :
+    op === :shl ? x << y : op === :lshr ? x >> y : op === :ashr ? (reinterpret(Int64, x) >> min(y, 63)) % UInt64 : nothing
+
+function deepest(p, args)
+    s = 0; d = 0
+    for a in args
+        t = p.n[a].scope; t == s && continue
+        e = Graph.loopdepth(p.u, t); e > d && ((s, d) = (t, e))
+    end
+    s
+end
+function mk(p, op::Symbol, args::Vector{Int}, isbool=false, imm=nothing)
+    if length(args) == 2 && !isbool && all(a -> isconst(p, a), args)
+        x = fold1(op, cval(p, args[1]), cval(p, args[2])); x === nothing || return num(p, x)
+    end
+    if length(args) == 2 && !isbool && isconst(p, args[2])
+        c = cval(p, args[2]); a = p.n[args[1]]
+        op in (:add, :or, :xor, :shl, :lshr, :ashr) && c == 0 && return args[1]
+        op === :and && c == typemax(UInt64) && return args[1]
+        op === :and && c == 0 && return args[2]
+        # A mask over a mask, or over something that is narrow already
+        if op === :and
+            a.op === :and && isconst(p, a.args[2]) && return mk(p, :and, [a.args[1], num(p, c & cval(p, a.args[2]))])
+            width(p, args[1]) <= 64 - leading_zeros(c) && count_ones(c + 1) <= 1 && return args[1]
+        end
+        op === :add && a.op === :add && isconst(p, a.args[2]) && return mk(p, :add, [a.args[1], num(p, c + cval(p, a.args[2]))])
+        op === :mul && c == 1 && return args[1]
+        op === :mul && count_ones(c) == 1 && return mk(p, :shl, [args[1], num(p, UInt64(trailing_zeros(c)))])
+    end
+    if op in (:band, :bor)
+        one = op === :band; a, b = args
+        isconst(p, a) && return (cval(p, a) == 1) == one ? b : a
+        isconst(p, b) && return (cval(p, b) == 1) == one ? a : b
+        a == b && return a
+    elseif op === :bnot
+        isconst(p, args[1]) && return bool(p, cval(p, args[1]) == 0)
+        p.n[args[1]].op === :bnot && return p.n[args[1]].args[1]
+    end
+    put(p, P(op, args, imm, isbool, deepest(p, args)))
+end
+"How many low bits can be set."
+function width(p, i)
+    x = p.n[i]
+    x.op === :const ? 64 - leading_zeros(x.imm) : x.op === :load ? 8 * x.imm[5] : x.op === :b2i ? 1 : x.op === :and ? min(width(p, x.args[1]), width(p, x.args[2])) :
+        x.op === :lshr && isconst(p, x.args[2]) ? max(0, 64 - Int(min(cval(p, x.args[2]), 64))) : x.op in (:ctpop, :ctlz, :cttz) ? 7 : 64
+end
+
+bitsof(T) = 8 * sizeof(T)
+raw(x::Bool) = UInt64(x)
+raw(x) = UInt64(reinterpret(Base.uinttype(typeof(x)), x))
+z(p, T, x) = bitsof(T) == 64 ? x : mk(p, :and, [x, num(p, (UInt64(1) << bitsof(T)) - 1)])
+function sx(p, T, x)
+    w = 64 - bitsof(T); w == 0 && return x
+    mk(p, :ashr, [mk(p, :shl, [x, num(p, UInt64(w))]), num(p, UInt64(w))])
+end
+
+const FLOATS = Dict(:add_float => :add, :sub_float => :sub, :mul_float => :mul, :div_float => :div, :neg_float => :neg, :abs_float => :abs, :sqrt_llvm => :sqrt, :fma_float => :ma,
+    :floor_llvm => :floor, :ceil_llvm => :ceil, :trunc_llvm => :trunc, :rint_llvm => :rint, :min_float => :min, :max_float => :max, :copysign_float => :copysign,
+    :eq_float => :eq, :ne_float => :ne, :lt_float => :lt, :le_float => :le)
+fl(T, s) = Symbol(T === Float64 ? "f" : T === Float32 ? "h" : giveup("numbers of type $T"), s)
+
+function lower(p::Prog, i::Int)
+    haskey(p.map, i) && return p.map[i]
+    n = p.u.nodes[i]; op = n.op; T = n.ty
+    A = isempty(n.args) ? T : p.u.nodes[n.args[1]].ty
+    r = if op === :const; T === Bool ? bool(p, n.imm) : num(p, raw(n.imm))
+    elseif op in (:input, :dim, :which); put(p, P(op, Int[], n.imm, T === Bool, n.scope))
+    elseif op === :phi; put(p, P(:phi, Int[], n.imm, T === Bool, n.scope))
+    elseif op === :out; put(p, P(:out, [lower(p, n.args[1])], n.imm, T === Bool, n.scope))
+    elseif op === :load
+        x = put(p, P(:load, [lower(p, n.args[1])], (n.imm..., sizeof(T)), false, n.scope))
+        T === Bool ? mk(p, :ne, [x, num(p, UInt64(0))], true) : x
+    elseif op === :result; put(p, P(:result, Int[lower(p, a) for a in n.args], n.imm, T === Bool, n.scope))
+    else
+        a = Int[lower(p, x) for x in n.args]
+        lowerop(p, op, T, A, a, n)
+    end
+    p.map[i] = r
+end
+
+function lowerop(p, op, T, A, a, n)
+    c0 = num(p, UInt64(0))
+    if op in (:add_int, :sub_int, :mul_int); return z(p, T, mk(p, op === :add_int ? :add : op === :sub_int ? :sub : :mul, a))
+    elseif op in (:and_int, :or_int, :xor_int); return mk(p, op === :and_int ? :and : op === :or_int ? :or : :xor, a)
+    elseif op === :neg_int; return z(p, T, mk(p, :sub, [c0, a[1]]))
+    elseif op === :shl_int; return z(p, T, mk(p, :shl, a))
+    elseif op === :lshr_int; return mk(p, :lshr, a)
+    elseif op === :ashr_int; return z(p, T, mk(p, :ashr, [sx(p, T, a[1]), a[2]]))
+    elseif op === :ctpop_int; return mk(p, :ctpop, a)
+    elseif op === :ctlz_int; x = mk(p, :ctlz, a); w = 64 - bitsof(T); return w == 0 ? x : mk(p, :sub, [x, num(p, UInt64(w))])
+    elseif op === :cttz_int; return mk(p, :cttz, [bitsof(T) == 64 ? a[1] : mk(p, :or, [a[1], num(p, UInt64(1) << bitsof(T))])])
+    elseif op in (:bswap_int, :bitreverse_int); x = mk(p, op === :bswap_int ? :bswap : :bitrev, a); w = 64 - bitsof(T); return w == 0 ? x : mk(p, :lshr, [x, num(p, UInt64(w))])
+    elseif op === :flipsign_int; return mk(p, :select, [mk(p, :slt, [sx(p, T, a[2]), c0], true), z(p, T, mk(p, :sub, [c0, a[1]])), a[1]])
+    elseif op in (:eq_int, :ne_int) && A !== Bool; return mk(p, op === :eq_int ? :eq : :ne, a, true)
+    elseif op in (:eq_int, :ne_int); x = mk(p, :bxor, a, true); return op === :ne_int ? x : mk(p, :bnot, [x], true)
+    elseif op in (:slt_int, :sle_int); return mk(p, op === :slt_int ? :slt : :sle, [sx(p, A, a[1]), sx(p, A, a[2])], true)
+    elseif op in (:ult_int, :ule_int); return mk(p, op === :ult_int ? :ult : :ule, a, true)
+    elseif op in (:sdiv_int, :srem_int); return z(p, T, mk(p, op === :sdiv_int ? :sdiv : :srem, [sx(p, T, a[1]), sx(p, T, a[2])]))
+    elseif op in (:udiv_int, :urem_int); return mk(p, op === :udiv_int ? :udiv : :urem, a)
+    elseif op === :fpiseq
+        nan(x) = mk(p, fl(A, :ne), [x, x], true)
+        return mk(p, :bor, [mk(p, :eq, a, true), mk(p, :band, [nan(a[1]), nan(a[2])], true)], true)
+    elseif haskey(FLOATS, op); b = T === Bool; return mk(p, fl(A, FLOATS[op]), a, b)
+    elseif op === :zext_int; return A === Bool ? mk(p, :b2i, a) : a[1]
+    elseif op === :sext_int; return z(p, T, sx(p, A, a[1]))
+    elseif op === :trunc_int; return T === Bool ? mk(p, :ne, [mk(p, :and, [a[1], num(p, UInt64(1))]), c0], true) : z(p, T, a[1])
+    elseif op === :bitcast
+        T === Bool && return A === Bool ? a[1] : mk(p, :ne, [a[1], c0], true)
+        return A === Bool ? mk(p, :b2i, a) : a[1]
+    elseif op in (:sitofp, :uitofp)
+        x = A === Bool ? mk(p, :b2i, a) : op === :sitofp ? sx(p, A, a[1]) : a[1]
+        return mk(p, Symbol(op === :sitofp ? "sitof" : "uitof", T === Float64 ? "p" : T === Float32 ? "h" : giveup("numbers of type $T")), [x])
+    elseif op in (:fptosi, :fptoui); return z(p, T, mk(p, Symbol(A === Float64 ? "f" : "h", op === :fptosi ? "ptosi" : "ptoui"), a))
+    elseif op === :fpext; return A === Float32 && T === Float64 ? mk(p, :fpext, a) : giveup("$A to $T")
+    elseif op === :fptrunc; return A === Float64 && T === Float32 ? mk(p, :fptrunc, a) : giveup("$A to $T")
+    elseif op === :select
+        T === Bool || return mk(p, :select, a)
+        return mk(p, :bor, [mk(p, :band, [a[1], a[2]], true), mk(p, :band, [mk(p, :bnot, [a[1]], true), a[3]], true)], true)
+    elseif op === :and; return mk(p, :band, a, true)
+    elseif op === :or; return mk(p, :bor, a, true)
+    elseif op === :xor; return mk(p, :bxor, a, true)
+    elseif op === :not; return mk(p, :bnot, a, true)
+    elseif startswith(string(op), "over_")
+        s = string(op)[6:end]                    # sadd_int and so on
+        signed = s[1] == 's'; o = Symbol(s[2:4])
+        bitsof(A) == 64 && return mk(p, Symbol(s[1:4], "_o"), a, true)
+        !signed && o === :sub && return mk(p, :ult, a, true)
+        r = mk(p, o, signed ? [sx(p, A, x) for x in a] : a)
+        return mk(p, :ne, [signed ? sx(p, A, r) : z(p, A, r), r], true)
+    end
+    giveup("the operation $op on $T")
+end
+
+cube(p, c::Cube) = Cube([(lower(p, l[1]), l[2]) for l in c])
+"A guard after lowering: constants are gone; `nothing` if it never holds."
+function guard(p, c::Cube)
+    out = Tuple{Int,Bool}[]
+    for (i, want) in c
+        j = lower(p, i)
+        while p.n[j].op === :bnot; j = p.n[j].args[1]; want = !want; end
+        if isconst(p, j); (cval(p, j) == 1) == want || return nothing; continue; end
+        (j, want) in out || push!(out, (j, want))
+    end
+    out
+end
+
+function program(u::Unit, top::Int, outs::Vector{Int})
+    p = Prog(u, P[], Dict{P,Int}(), Dict{Int,Int}(), Dict{Int,PLoop}(), top, Int[])
+    lowerloop!(p, top)
+    p.outs = [lower(p, o) for o in outs]
+    p
+end
+function lowerloop!(p, id)
+    L = p.u.loops[id]; items = Item[]
+    x = PLoop(id, L.parent, Cube(), Int[lower(p, i) for i in L.init], Int[], Int[lower(p, i) for i in L.phi], items, L.exits, L.writes, L.simd)
+    p.loops[id] = x
+    done = Set{Any}()
+    for it in L.items
+        g = guard(p, it.guard); g === nothing && continue
+        if it.kind in (:fail, :giveup)
+            # The same test a second time in a turn finds nothing new.
+            g in done && continue; push!(done, g)
+        end
+        what = it.what
+        if it.kind === :store
+            what = (what[1], lower(p, what[2]), [(b, storable(p, v), sizeof(u_ty(p, v))) for (b, v) in what[3]], Base.aligned_sizeof(p.u.arrs[what[1]].T))
+        elseif it.kind === :loop
+            lowerloop!(p, what); p.loops[what].guard = g
+        end
+        push!(items, Item(it.kind, g, what, it.seq))
+    end
+    x.next = Int[lower(p, i) for i in L.next]
+    x
+end
+u_ty(p, v) = p.u.nodes[v].ty
+storable(p, v) = (x = lower(p, v); p.n[x].bool ? mk(p, :b2i, [x]) : x)
+
+inside(p, s, l) = (while s != 0 && s != l; s = p.u.loops[s].parent; end; s == l)
+end
