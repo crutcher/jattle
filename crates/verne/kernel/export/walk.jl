@@ -509,7 +509,8 @@ function inference_cache()
         code = isdefined(ci, :inferred) ? ci.inferred : nothing
         cost = code isa UInt8 ? ccall(:jl_decode_inlining_cost, UInt16, (UInt8,), code) :
                code isa Union{String,Core.CodeInfo} ? ccall(:jl_ir_inlining_cost, UInt16, (Any,), code) : typemax(UInt16)
-        put!(at, 7, UInt64(ci.ipo_purity_bits) | UInt64(api == 2) << 32 | UInt64(api in (-1, 1, 3)) << 33 | UInt64(cost != typemax(UInt16)) << 34)
+        put!(at, 7, UInt64(ci.ipo_purity_bits) | UInt64(api == 2) << 32 | UInt64(api in (-1, 1, 3)) << 33 | UInt64(cost != typemax(UInt16)) << 34 |
+                    UInt64(ccall(:jl_encode_inlining_cost, UInt8, (UInt16,), cost)) << 40)
         put!(at, 8, UInt64(ccall(:jl_type_hash, UInt, (Any,), mi.specTypes)))
         edges = UInt64[]
         used(@nospecialize e) = (e isa Core.CodeInstance && (e = e.def); e isa Core.MethodInstance && haskey(number, e) && push!(edges, UInt64(8number[e] + 1)))
