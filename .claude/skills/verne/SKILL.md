@@ -56,7 +56,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 | Julia's behaviour, for a probe | `tools/shell/julia_probe.sh` (the reference Julia, from anywhere) |
 | What Julia lowers a program to, or its lowering error | `tools/shell/lower_probe.sh FILE...` or `-e CODE` (JuliaLowering, by the scope oracle's path) |
 | A type gained a constructor, and answers by branch broke | `bun tools/typescript/src/split_default.ts` |
-| What a new crate needs (README sections, tests, limits, checks) | `docs/CRATES.md`, checked by `tools/python/crate_docs.py`, `tools/typescript/src/crate_tests.ts`, `limits.ts` and `copies.ts` |
+| What a new crate needs (README sections, tests, limits, checks) | `docs/CRATES.md`, checked by `tools/typescript/src/crate_docs.ts`, `crate_tests.ts`, `limits.ts` and `copies.ts` |
 
 A utility that existed but wasn't found is a defect: file it with the `findability` label.
 

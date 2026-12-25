@@ -2,7 +2,7 @@
 
 The baseline that every crate meets: libraries, binaries, drivers, test packages and conformance
 checks (#234). A foundation library meets the stricter standard below, [the foundation standard](#the-foundation-standard),
-on top of this. `tools/python/crate_docs.py` checks the parts that can be checked, and presubmit runs it.
+on top of this. `tools/typescript/src/crate_docs.ts` checks the parts that can be checked, and presubmit runs it.
 
 A crate is a package with a `rattle_library` or `rattle_binary` and a `src/`. Its **kind** decides
 what its README holds:
@@ -25,7 +25,7 @@ function opts out only with a reason that it states:
 - **`panics_only_if { ⊤ }`:** it is a test whose `assert!` can fail (until it moves to the runner,
   #943), or `expect`'s `assert_that_panics!`, which aborts by design.
 
-`tools/python/crate_docs.py` checks both marks. A library that doesn't have one yet is listed in its
+`tools/typescript/src/crate_docs.ts` checks both marks. A library that doesn't have one yet is listed in its
 `PENDING_MARKS`, with the issue that adds it.
 
 **Limits** (#950): a proved crate also says what its functions may do, in Rattle's module limit,
@@ -117,13 +117,13 @@ between the summary and **How it is checked**.
 - **Public items** have a one-line summary and their contract in words.
 - **A proved library** has tests or laws beyond its proofs.
 - **A proof ledger:** a top-level library crate has `PROOFS.md`, one row per claim it makes, with
-  its status and what it rests on (#369). `tools/python/proof_ledger.py` checks it, and `tools/python/crate_docs.py`
+  its status and what it rests on (#369). `tools/python/proof_ledger.py` checks it, and `tools/typescript/src/crate_docs.ts`
   checks that it exists. A `checked:` status names a test function or a difftest operation first, and a check
   by hand only after it (spill 049). The README's **How it is checked** tells the story, and the ledger lists the
   claims.
 - **Size:** under `tools/typescript/src/crate_size.ts`'s budget, or with an issue to split it (#143).
 - **Listed:** a library has a row in its group's README (`crates/GROUP/README.md`, which
-  `crate_docs.py` checks), and a lemma library one in its crate's row; a tool, in
+  `crate_docs.ts` checks), and a lemma library one in its crate's row; a tool, in
   [tools/README.md](../tools/README.md).
 
 ## The foundation standard
