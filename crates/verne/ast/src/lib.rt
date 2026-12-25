@@ -115,16 +115,17 @@ pub fn copy_expr(e: &Expr) -> Expr
 }
 
 /// A subtree read so far: how many green nodes it has besides its root (`more`, so that its size is
-/// `more + 1` and can't overflow), and its `Expr`, or none for trivia (`specs.Entry`).
+/// `more + 1` and can't overflow), its `Expr`, or none for trivia, and its root (`specs.Entry`).
 #[derive(Drop)]
 pub struct Entry {
     pub more: usize,
     pub expr: Option<Expr>,
+    pub node: Node,
 }
 
 impl Model for Entry {
     ghost Value = { specs.Entry };
-    ghost Entry = { λ more expr. record { size = more + 1; expr = expr } };
+    ghost Entry = { λ more expr node. record { size = more + 1; expr = expr; node = node } };
 }
 
 /// An expression's head and its arguments, the latest first (`specs.spine`, its list reversed): what
@@ -225,15 +226,17 @@ fn macro_leaf(h: Head, t: Vec<u8>) -> Vec<u8>
 }
 
 /// The arguments of an inner node, off the top of the stack (`specs.take_args`): their `Expr`s, the
-/// latest first (the spec's list reversed), or none if the entries don't cover `count` nodes.
-fn take_args(count: usize, stack: &mut Vec<Entry>) -> Option<Vec<Expr>>
+/// latest first (the spec's list reversed), and the first one's root, or none if the entries don't
+/// cover `count` nodes.
+fn take_args(count: usize, stack: &mut Vec<Entry>) -> Option<(Vec<Expr>, Option<Node>)>
     ensures {
-        specs.take_args count count (reverse stack.old) []
-          ≡ elim result [ | None ↦ none | Some rev ↦ some (reverse rev, reverse stack.new) ]
+        specs.take_args count count (reverse stack.old) [] none
+          ≡ elim result [ | None ↦ none | Some r ↦ some (reverse r.0, r.1, reverse stack.new) ]
     }
 {
     let mut c = count;
     let mut rev: Vec<Expr> = Vec::new();
+    let mut fst: Option<Node> = None;
     // The spec's fuel: one less each entry taken.
     let mut fuel = count;
     while c > 0 {
@@ -244,18 +247,21 @@ fn take_args(count: usize, stack: &mut Vec<Entry>) -> Option<Vec<Expr>>
             Some(e) => e,
             None => return None,
         };
-        let Entry { more, expr } = top;
+        let Entry { more, expr, node } = top;
         if more >= c {
             return None;
         }
         c -= more + 1;
         match expr {
-            Some(x) => rev.push(x),
+            Some(x) => {
+                rev.push(x);
+                fst = Some(node);
+            }
             None => {}
         }
         fuel -= 1;
     }
-    Some(rev)
+    Some((rev, fst))
 }
 
 /// Whether a call is infix (`specs.is_infix`).
@@ -414,10 +420,10 @@ pub fn rule_of(n: &Node) -> Rule
     Rule::Plain
 }
 
-/// An inner node from its arguments, given the latest first (`specs.inner_expr` of them reversed):
-/// the rule of its head, by the table.
-fn inner_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.inner_expr n.now sp (reverse rev) }
+/// An inner node from its arguments, given the latest first (`specs.inner_expr` of them reversed), and
+/// its first child `c`: the rule of its head, by the table.
+fn inner_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.inner_expr n.now c.now sp (reverse rev) }
 {
     match rule_of(n) {
         Rule::Plain => fold(Expr::Head(n.head, sp), rev),
@@ -1094,7 +1100,7 @@ fn reversed(args: Vec<Expr>) -> Vec<Expr>
 /// A node whose rule is `Args`, from its arguments given the latest first (`specs.rewrite
 /// specs.r_args`): fixed by its row, its `parameters` placed.
 fn args_node(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.rewrite specs.r_args n.now sp (reverse rev) }
+    ensures { result ≡ specs.args_rule n.now sp (reverse rev) }
 {
     let r = row_of(n);
     apply_all(Expr::Head(n.head, sp), reorder(r.params_at, fix_args(r, rev)))
@@ -1231,7 +1237,7 @@ fn call_head(n: &Node, h: Head, sp: Span, args: Vec<Expr>) -> Expr
 /// A call, `dotcall` or `macrocall`, from its arguments given the latest first (`specs.rewrite
 /// specs.r_call`, `specs.call_rule`).
 fn call_node(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.rewrite specs.r_call n.now sp (reverse rev) }
+    ensures { result ≡ specs.call_rule n.now sp (reverse rev) }
 {
     let r = row_of(n);
     let fixed = fix_args(r, rev);
@@ -1544,18 +1550,23 @@ pub fn to_expr(src: &[u8], nodes: &[Node]) -> Option<Expr>
     for n in nodes {
         if n.leaf {
             let expr = if is_trivia(*n) | same_head(n.head, Head::Tombstone) { None } else { Some(leaf_expr(piece(src, at, at + n.span), n.head, (n.flags / 512) % 2 == 1, Span { start: at, stop: at + n.span })) };
-            stack.push(Entry { more: 0, expr });
+            stack.push(Entry { more: 0, expr, node: *n });
             at += n.span;
         } else if same_head(n.head, Head::Tombstone) {
             // JuliaSyntax drops a tombstone and keeps its children: theirs stay on the stack.
-            stack.push(Entry { more: 0, expr: None });
+            stack.push(Entry { more: 0, expr: None, node: *n });
         } else {
             match take_args(n.descendants, &mut stack) {
                 None => return None,
-                Some(rev) => {
+                Some((rev, fst)) => {
                     let sp = Span { start: if at >= n.span { at - n.span } else { 0 }, stop: at };
-                    let expr = if is_trivia(*n) { None } else { Some(inner_expr(n, sp, rev)) };
-                    stack.push(Entry { more: n.descendants, expr });
+                    // The first child, or the node itself (`specs.or_self`).
+                    let c = match fst {
+                        Some(c) => c,
+                        None => *n,
+                    };
+                    let expr = if is_trivia(*n) { None } else { Some(inner_expr(n, &c, sp, rev)) };
+                    stack.push(Entry { more: n.descendants, expr, node: *n });
                 }
             }
         }
@@ -1565,7 +1576,7 @@ pub fn to_expr(src: &[u8], nodes: &[Node]) -> Option<Expr>
     }
     match stack.pop() {
         Some(e) => {
-            let Entry { more, expr } = e;
+            let Entry { more, expr, node } = e;
             expr
         }
         None => None,

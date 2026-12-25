@@ -372,6 +372,11 @@ call_head n h sp (f ∷ rest) =
       (cond (prefix_flags n) (app (app (head (HeadToken Dot) sp) f) (node Tuple sp rest)) (node Call sp (dot_sym f ∷ rest)))
       (node h sp (f ∷ rest))
 
+-- `ref`, `curly`, `tuple`, `vect` or `braces`, from its arguments in source order: fixed by its row,
+-- the `parameters` placed.
+abbrev pub args_rule : Node → Span → List Expr → Expr
+args_rule n sp args = let r = row_of n in node n.head sp (reorder r.params_at (fix_args r true args))
+
 -- A call, `dotcall` or `macrocall`, from its arguments in source order: fixed by its row, an operator's
 -- operand first, a postfix `'` the head `'`, a `do` block taken off, the `parameters` placed, the
 -- head's rewrite, and the `do` put around it.
@@ -593,52 +598,66 @@ rule_of n =
                                         (cond (same_head n.head Importpath) r_importpath
                                           (cond (same_head n.head (HeadToken KwWhere)) r_where r_plain)))))))))))))))))))
 )
--- A node by its rule, from its arguments in source order.
-abbrev pub rewrite : Rule → Node → Span → List Expr → Expr
-rewrite r_plain n sp args = node n.head sp args
-rewrite r_parens n sp args = elim (only args) [ | some a ↦ in_parens sp a | none ↦ node n.head sp args ]
-rewrite r_args n sp args = let r = row_of n in node n.head sp (reorder r.params_at (fix_args r true args))
-rewrite r_call n sp args = call_rule n sp args
-rewrite r_juxtapose n sp args = juxtapose sp args
-rewrite r_dot_op_eq n sp args = op_eq true n.head sp args
-rewrite r_comparison n sp args = node n.head sp (dot_ops false args)
-rewrite r_macro_name n sp args = macro_name sp args
-rewrite r_var n sp args = lone_arg n sp args
-rewrite r_module n sp args = module_expr n sp args
-rewrite r_scope n sp args = scope_decl n sp args
-rewrite r_importpath n sp args = node (HeadToken Dot) sp (unquote_all args)
-rewrite r_where n sp args = where_expr n sp args
-rewrite r_dots n sp args = sym (dots_name n.flags) sp
-rewrite r_short_fn n sp args = short_fn sp args
-rewrite r_struct n sp args = struct_expr n sp args
-rewrite r_if n sp args = node (HeadToken KwIf) sp args
-rewrite r_op_eq n sp args = op_eq false n.head sp args
-rewrite r_elseif n sp args = node n.head sp (first_arg (first_rule r_elseif sp) args)
-rewrite r_for n sp args = node n.head sp (first_arg (first_rule r_for sp) args)
-rewrite r_let n sp args = node n.head sp (first_arg (first_rule r_let sp) args)
-rewrite r_string n sp args = string_of n.head sp (join_strs args)
 
--- An inner node, from its arguments in source order.
-abbrev pub inner_expr : Node → Span → List Expr → Expr
-inner_expr n sp args = rewrite (rule_of n) n sp args
+-- A node by its rule, from its arguments in source order; `c` is its first child (`firstchildhead`,
+-- whose kind and flags some rules read), or the node itself if it has none.
+abbrev pub rewrite : Rule → Node → Node → Span → List Expr → Expr
+rewrite r_plain n c sp args = node n.head sp args
+rewrite r_parens n c sp args = elim (only args) [ | some a ↦ in_parens sp a | none ↦ node n.head sp args ]
+rewrite r_args n c sp args = args_rule n sp args
+rewrite r_call n c sp args = call_rule n sp args
+rewrite r_juxtapose n c sp args = juxtapose sp args
+rewrite r_dot_op_eq n c sp args = op_eq true n.head sp args
+rewrite r_comparison n c sp args = node n.head sp (dot_ops false args)
+rewrite r_macro_name n c sp args = macro_name sp args
+rewrite r_var n c sp args = lone_arg n sp args
+rewrite r_module n c sp args = module_expr n sp args
+rewrite r_scope n c sp args = scope_decl n sp args
+rewrite r_importpath n c sp args = node (HeadToken Dot) sp (unquote_all args)
+rewrite r_where n c sp args = where_expr n sp args
+rewrite r_dots n c sp args = sym (dots_name n.flags) sp
+rewrite r_short_fn n c sp args = short_fn sp args
+rewrite r_struct n c sp args = struct_expr n sp args
+rewrite r_if n c sp args = node (HeadToken KwIf) sp args
+rewrite r_op_eq n c sp args = op_eq false n.head sp args
+rewrite r_elseif n c sp args = node n.head sp (first_arg (first_rule r_elseif sp) args)
+rewrite r_for n c sp args = node n.head sp (first_arg (first_rule r_for sp) args)
+rewrite r_let n c sp args = node n.head sp (first_arg (first_rule r_let sp) args)
+rewrite r_string n c sp args = string_of n.head sp (join_strs args)
 
--- A subtree read so far: how many green nodes it has, and its `Expr`, or none for trivia.
+-- An inner node, from its arguments in source order and its first child, `c`.
+abbrev pub inner_expr : Node → Node → Span → List Expr → Expr
+inner_expr n c sp args = rewrite (rule_of n) n c sp args
+
+-- A subtree read so far: how many green nodes it has, its `Expr`, or none for trivia, and its root.
 pub record Entry : Type 0 where
   pub size : ℕ
   pub expr : Option Expr
+  pub node : Node
+
+-- The first child so far, the entries being taken the latest first: one with an `Expr` is it.
+abbrev pub first_of : Entry → Option Node → Option Node
+first_of e fst = elim e.expr [ | none ↦ fst | some x ↦ some e.node ]
+
+-- A node's first child, or the node itself if it has none: JuliaSyntax's `firstchildhead`, which
+-- `parseargs!` gives `_node_to_expr`.
+abbrev pub or_self : Node → Option Node → Node
+or_self n none = n
+or_self n (some c) = c
 
 abbrev pub keep : Option Expr → List Expr → List Expr
 keep none acc = acc
 keep (some x) acc = x ∷ acc
 
 -- The arguments of an inner node: the entries that cover `count` green nodes, off the top of the stack
--- (the latest first), as their `Expr`s in source order, and what is left. `fuel` bounds the entries.
-abbrev pub take_args : ℕ → ℕ → List Entry → List Expr → Option (List Expr × List Entry)
-take_args zero count stack acc = cond (eqb count 0) (some (acc, stack)) none
-take_args (suc f) count [] acc = cond (eqb count 0) (some (acc, [])) none
-take_args (suc f) count (e ∷ rest) acc =
-    cond (eqb count 0) (some (acc, e ∷ rest))
-      (cond (leb e.size count) (take_args f (count - e.size) rest (keep e.expr acc)) none)
+-- (the latest first), as their `Expr`s in source order, the first of them's root (`fst`), and what is
+-- left. `fuel` bounds the entries.
+abbrev pub take_args : ℕ → ℕ → List Entry → List Expr → Option Node → Option (List Expr × Option Node × List Entry)
+take_args zero count stack acc fst = cond (eqb count 0) (some (acc, fst, stack)) none
+take_args (suc f) count [] acc fst = cond (eqb count 0) (some (acc, fst, [])) none
+take_args (suc f) count (e ∷ rest) acc fst =
+    cond (eqb count 0) (some (acc, fst, e ∷ rest))
+      (cond (leb e.size count) (take_args f (count - e.size) rest (keep e.expr acc) (first_of e fst)) none)
 
 -- A leaf's span, `at` being where its bytes start.
 abbrev pub leaf_span_of : Node → ℕ → Span
@@ -654,10 +673,10 @@ inner_span n at = record { start = at - n.span; stop = at }
 abbrev pub step : List ℕ → Node → ℕ → List Entry → Option (List Entry)
 step src n at stack =
     cond n.leaf
-      (some (record { size = 1; expr = cond (is_trivia n || same_head n.head Tombstone) none (some (leaf_expr (take n.span (drop at src)) n.head (is_raw n) (leaf_span_of n at))) } ∷ stack))
-      (cond (same_head n.head Tombstone) (some (record { size = 1; expr = none } ∷ stack)) (elim (take_args n.descendants n.descendants stack []) [
+      (some (record { size = 1; expr = cond (is_trivia n || same_head n.head Tombstone) none (some (leaf_expr (take n.span (drop at src)) n.head (is_raw n) (leaf_span_of n at))); node = n } ∷ stack))
+      (cond (same_head n.head Tombstone) (some (record { size = 1; expr = none; node = n } ∷ stack)) (elim (take_args n.descendants n.descendants stack [] none) [
         | none ↦ none
-        | some r ↦ some (record { size = suc n.descendants; expr = cond (is_trivia n) none (some (inner_expr n (inner_span n at) r.0)) } ∷ r.1)
+        | some r ↦ some (record { size = suc n.descendants; expr = cond (is_trivia n) none (some (inner_expr n (or_self n r.1) (inner_span n at) r.0)); node = n } ∷ r.2)
       ]))
 
 -- The entries of the nodes left, from byte `at`.
