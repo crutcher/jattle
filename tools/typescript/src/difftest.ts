@@ -14,6 +14,8 @@
  *     bun tools/typescript/src/difftest.ts types --only subarm --refusals yes    also list the refusals where Julia
  *                                                       said yes, each case decoded where a decoder is known
  *     bun tools/typescript/src/difftest.ts --crates      every crate with a difftest, a line each
+ *     bun tools/typescript/src/difftest.ts nat --fuzz 5000 --reuse   report the pass recorded for the same cases,
+ *                                                       driver, oracle and engine, if there is one (#2253)
  *
  * Each crate has a driver (a Rattle binary that reads `op a b ...` lines with operands in hex), and an
  * operation table for Julia, `tools/julia/difftest/CRATE.jl`. The regressions in
@@ -33,15 +35,23 @@
  * the cases they make: one process a run, asked for the generated cases (`fuzz N SEED`) and for the
  * case each stream makes (`make`, for `--replay` and shrinking). To a case, the engine is its
  * operation line.
+ *
+ * `--reuse` (#2253, `lib/reuse.ts`): a run's verdict is a function of the case lines it sends, the
+ * driver binary, the oracle and the engine, so a pass is recorded under the hash of those (`reuseKey`),
+ * and a later run with the same hash prints the recorded line, marked `reused`, and runs nothing. A
+ * failure is never recorded. Presubmit passes it; the cases are still generated every time, since they
+ * are part of the key.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, join } from "node:path";
+import { cratePath } from "../lib/crate_dirs.ts";
 import { writeErr, writeOut } from "../lib/output.ts";
 import { pyText, textLines } from "../lib/pipes.ts";
 import { juliaCommand, ROOT, SPACE, splitLines } from "../lib/toolkit.ts";
 import { Choices, type Crate as TsCrate, CRATES as TS_CRATES, fuzz as fuzzCases, made as madeCase } from "../lib/difftest_gens/index.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
+import { changed, fileHash, headCommit, juliaClosure, juliaIdentity, Key, lookup, record, tsClosure } from "../lib/reuse.ts";
 
 // ---- Python's text and numbers
 
@@ -113,6 +123,31 @@ export function crates(): Record<string, Crate> {
   // The crates whose generators are TypeScript's (#1971): their cases are made here.
   for (const [name, spec] of Object.entries(TS_CRATES)) table[name] = { driver: spec.driver, binary: spec.binary, ops: Object.keys(spec.ops).sort(byCodePoint) };
   return table;
+}
+
+/**
+ * What a run's verdict is a function of (#2253), as a key: the case lines sent, in order (so the
+ * generators, the seed and the regressions count only through them); the driver's bytes; the oracle
+ * (`oracle.jl`, the crate's table and the Julia files they name, and the crate's directory, where a
+ * table may read data, as eval's reads `builtins.tsv`); the engine (this file and what it imports, less
+ * the generators, which count through the cases); the limits that can turn a case into `too slow`; and
+ * which Julia and Bun.
+ */
+export function reuseKey(crate: string, spec: Crate, regressions: string[], generated: string[], caseTimeout: number): Key {
+  const oracle = juliaClosure(["tools/julia/difftest/oracle.jl", `tools/julia/difftest/${crate}.jl`]);
+  const engine = tsClosure("tools/typescript/src/difftest.ts", (p) => p.startsWith("tools/typescript/lib/difftest_gens/"));
+  return new Key()
+    .text("crate", crate)
+    .text("regressions", regressions.join("\n"))
+    .text("generated cases", generated.join("\n"))
+    .text("driver", fileHash(spec.binary))
+    .files("oracle", oracle)
+    .tree("crate directory", cratePath(crate))
+    .files("engine", engine)
+    .text("case timeout", String(caseTimeout))
+    .text("julia", juliaIdentity(juliaCommand()))
+    .text("julia environment", Object.entries(process.env).filter(([k]) => k.startsWith("JULIA")).map(([k, v]) => `${k}=${v}`).sort().join("\n"))
+    .text("bun", Bun.version);
 }
 
 /** A process that answers batches of lines with a line `end` after each answer (`difftest_cases.py`, `oracle.jl`). */
@@ -583,6 +618,7 @@ function fail(message: string): never {
 const USAGE =
   "usage: difftest.ts [-h] [--fuzz FUZZ] [--seed SEED] [--only [ONLY ...]] [--replay REPLAY] [--save]\n" +
   "                   [--no-build] [--timeout TIMEOUT] [--case-timeout CASE_TIMEOUT] [--tally]\n" +
+  "                   [--reuse]\n" +
   "                   [--refusals WORD]\n" +
   "                   crate\n";
 
@@ -594,6 +630,7 @@ const OPTIONS = `options:
   --replay REPLAY       run one case from its stream of choices, in hex
   --save                keep shrunk failures as regressions
   --no-build            use the driver as it was last built
+  --reuse               print the pass recorded for the same cases, driver, oracle and engine, and run nothing
   --timeout TIMEOUT     seconds for the driver on 200 cases, before they are rerun one by one
   --case-timeout CASE_TIMEOUT
                         seconds for the driver on one case, past which it is reported too slow
@@ -610,6 +647,7 @@ export interface Args {
   replay: string | null;
   save: boolean;
   noBuild: boolean;
+  reuse: boolean;
   timeout: number;
   caseTimeout: number;
   tally: boolean;
@@ -629,10 +667,10 @@ function pyFloat(text: string): number {
 
 export function parseArgs(argv: string[], crateNames: string[]): Args | "help" {
   const args: Args = {
-    crate: "", fuzz: 1000n, seed: 1n, only: [], replay: null, save: false, noBuild: false,
+    crate: "", fuzz: 1000n, seed: 1n, only: [], replay: null, save: false, noBuild: false, reuse: false,
     timeout: limits.chunkPatience, caseTimeout: limits.casePatience, tally: false, refusals: null,
   };
-  const flags = ["--help", "--fuzz", "--seed", "--only", "--replay", "--save", "--no-build", "--timeout", "--case-timeout", "--tally", "--refusals"];
+  const flags = ["--help", "--fuzz", "--seed", "--only", "--replay", "--save", "--no-build", "--reuse", "--timeout", "--case-timeout", "--tally", "--refusals"];
   const takesValue = new Set(["--fuzz", "--seed", "--replay", "--timeout", "--case-timeout", "--refusals"]);
   const positional: string[] = [];
   const isFlag = (w: string) => w.startsWith("-") && w.length > 1 && !/^-\d/.test(w);
@@ -665,6 +703,7 @@ export function parseArgs(argv: string[], crateNames: string[]): Args | "help" {
       if (inline !== null) throw new Usage(`argument ${flag}: ignored explicit argument '${inline}'`);
       if (flag === "--save") args.save = true;
       if (flag === "--no-build") args.noBuild = true;
+      if (flag === "--reuse") args.reuse = true;
       if (flag === "--tally") args.tally = true;
       continue;
     }
@@ -764,6 +803,20 @@ export async function main(argv: string[]): Promise<number> {
     const old = existsSync(regressions) ? readRegressions(readFileSync(regressions, "utf8")) : [];
     const fresh = await gens.fuzz(args.fuzz, args.seed);
 
+    // A pass on the same inputs is reported, not run again (#2253). Not with --save, --tally or
+    // --refusals, which are asked for what a run prints or keeps.
+    const reusing = args.reuse && !args.save && !args.tally && args.refusals === null;
+    const key = reusing ? reuseKey(args.crate, spec, old.map((c) => c.line), fresh.map((c) => c.line), args.caseTimeout) : null;
+    if (key !== null) {
+      const pass = lookup(`difftest-${args.crate}`, key);
+      if (pass !== null) {
+        print(`${pass.summary} (reused: the same cases, driver, oracle and engine passed at ${pass.commit.slice(0, 8)})`);
+        return 0;
+      }
+      const parts = changed(`difftest-${args.crate}`, key);
+      if (parts !== null) writeErr(`${args.crate}: no pass to reuse; changed since the last one: ${parts.join(", ")}\n`);
+    }
+
     const verdictsOld = await compare(args.crate, binary, old);
     if (args.tally || args.refusals) counted.tally = new Map();
     const verdictsNew = await compare(args.crate, binary, fresh);
@@ -782,12 +835,13 @@ export async function main(argv: string[]): Promise<number> {
       return v !== null && !slow(v);
     });
     const total = old.length + fresh.length;
-    print(
+    const summary =
       `${args.crate}: ${old.length} regressions and ${fresh.length} generated cases (seed ${args.seed}): ` +
         `${total - badOld.length - badNew.length - slowCases.length} agree, ${badOld.length + badNew.length} differ` +
         (slowCases.length ? `, ${slowCases.length} too slow (over ${formatG(args.caseTimeout)} s)` : "") +
-        (counted.refused ? ` (${counted.refused} of those agreeing refused)` : ""),
-    );
+        (counted.refused ? ` (${counted.refused} of those agreeing refused)` : "");
+    print(summary);
+    if (key !== null && badOld.length + badNew.length + slowCases.length === 0) record(`difftest-${args.crate}`, key, headCommit(), summary);
     if (tally !== null) {
       print("tally of the generated cases, by operation:");
       print(showTally(tally).join("\n"));
