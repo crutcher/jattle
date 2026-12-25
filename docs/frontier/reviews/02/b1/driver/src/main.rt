@@ -11,6 +11,8 @@ use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 use std::io;
 use std::thread;
 
+mod values;
+
 #[derive(Drop)]
 struct Case {
     name: &'static [u8],
@@ -21,6 +23,8 @@ struct Case {
     out: &'static [u8],
     end: &'static [u8],
     excs: Vec<&'static [u8]>,
+    /// What the uncaught exception prints, if the case says (B4's do).
+    err: &'static [u8],
 }
 
 fn base(name: &[u8]) -> Operand {
@@ -110,7 +114,7 @@ fn tries(s: &mut Vec<Stmt>, tried: Stmt, n: u64) {
 }
 
 fn case(name: &'static [u8], top: Vec<Stmt>, bodies: Vec<CodeInfo>, out: &'static [u8], end: &'static [u8], excs: Vec<&'static [u8]>) -> Case {
-    Case { name, top: code(top, 3, 0), bodies, fuel: 10000000, out, end, excs }
+    Case { name, top: code(top, 3, 0), bodies, fuel: 10000000, out, end, excs, err: b"" }
 }
 
 /// The cases from the handlers model's Julia programs, and `finally` with nothing thrown.
@@ -321,11 +325,13 @@ fn same_value(a: &Option<BindingKind>, b: &Option<BindingKind>) -> bool {
 fn shown(r: &Run, p: &Process) -> Vec<u8> {
     let mut o = Vec::new();
     put(&mut o, ended(r));
+    o.push(32);
+    put(&mut o, &printed(r));
     put(&mut o, b" | out ");
     put(&mut o, &written(p));
     put(&mut o, b" | excs ");
     for e in &p.excs {
-        put(&mut o, e.type_name());
+        put(&mut o, &type_name(e));
         o.push(32);
     }
     put(&mut o, b"| events, globals, heap, world, methods, types ");
@@ -346,6 +352,33 @@ fn ended(r: &Run) -> &'static [u8] {
     }
 }
 
+/// What an uncaught exception prints first.
+fn printed(r: &Run) -> Vec<u8> {
+    let mut o = Vec::new();
+    if let Run::Finished(Outcome::Thrown(e)) = r {
+        cli::render_uncaught(e, &mut o);
+    }
+    o
+}
+
+/// The name of an exception value's type.
+fn type_name(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Instance(_, n, _) => n.as_ref().clone(),
+        Value::Ref(_, _, n) => n.as_ref().clone(),
+        Value::Int(_) => b"Int64".to_vec(),
+        _ => b"?".to_vec(),
+    }
+}
+
+/// Whether two ends are the same, a `MethodError`'s candidates too.
+fn same_end(a: &Run, b: &Run) -> bool {
+    match (a, b) {
+        (Run::Finished(Outcome::Thrown(x)), Run::Finished(Outcome::Thrown(y))) => *x == *y,
+        _ => true,
+    }
+}
+
 fn written(p: &Process) -> Vec<u8> {
     let mut o = Vec::new();
     for e in &p.trace {
@@ -358,7 +391,7 @@ fn written(p: &Process) -> Vec<u8> {
 
 /// Whether two runs ended alike: the end, the exceptions, the globals and the counts.
 fn alike(a: &(Run, Process), b: &(Run, Process)) -> bool {
-    if shown(&a.0, &a.1) != shown(&b.0, &b.1) {
+    if (shown(&a.0, &a.1) != shown(&b.0, &b.1)) | !same_end(&a.0, &b.0) {
         return false;
     }
     let mut i = 0;
@@ -388,9 +421,14 @@ fn paused(c: &Case, fuel: u64) -> (Run, Process) {
         }
         if let Some(r) = r {
             let mut p = s.m.process;
-            if let Run::Finished(Outcome::Thrown(e)) = &r {
-                events.push(Event::Uncaught(e.clone()));
-            }
+            let r = match r {
+                Run::Finished(Outcome::Thrown(e)) => {
+                    let e = eval::eval_ir::uncaught(e, &mut p, &bodies);
+                    events.push(Event::Uncaught(e.clone()));
+                    Run::Finished(Outcome::Thrown(e))
+                }
+                other => other,
+            };
             p.trace = events;
             return (r, p);
         }
@@ -398,12 +436,15 @@ fn paused(c: &Case, fuel: u64) -> (Run, Process) {
 }
 
 fn right(c: &Case, r: &Run, p: &Process) -> bool {
+    if (c.err.len() > 0) & (printed(r) != c.err) {
+        return false;
+    }
     if (ended(r) != c.end) | (written(p) != c.out) | (p.excs.len() != c.excs.len()) {
         return false;
     }
     let mut i = 0;
     while i < c.excs.len() {
-        if p.excs[i].type_name() != c.excs[i] {
+        if type_name(&p.excs[i]) != c.excs[i] {
             return false;
         }
         i += 1;
@@ -448,6 +489,7 @@ fn all() -> (bool, Vec<u8>) {
     let mut cs = Vec::new();
     from_julia(&mut cs);
     of_ours(&mut cs);
+    values::of_b4(&mut cs);
     let mut o = Vec::new();
     let mut good = true;
     for c in &cs {

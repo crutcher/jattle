@@ -1,0 +1,382 @@
+//! SPIKE rfc02-b4: what `e` is in `catch e`. Each case is a program of `../../b4/julia`, by hand.
+
+use crate::{adds, applied, base, body, case, defines, global, int, nothing, one, rethrow, say, throws, Case};
+use base::values::Value;
+use ir::{Module, Operand, Stmt};
+
+fn core(name: &[u8]) -> Operand {
+    Operand::Global(Module::Core, name.to_vec())
+}
+
+fn sym(name: &[u8]) -> Operand {
+    Operand::Literal(Value::Symbol(Box::new(name.to_vec())))
+}
+
+/// Pushes a statement; its number.
+fn put(s: &mut Vec<Stmt>, x: Stmt) -> usize {
+    s.push(x);
+    s.len()
+}
+
+fn does(s: &mut Vec<Stmt>, f: Operand, args: Vec<Operand>) -> Operand {
+    Operand::Ssa(put(s, Stmt::Call(applied(f, args))))
+}
+
+/// `println(f(args…))`.
+fn shows(s: &mut Vec<Stmt>, f: Operand, args: Vec<Operand>) {
+    let v = does(s, f, args);
+    s.push(say(v));
+}
+
+fn field(s: &mut Vec<Stmt>, e: usize, x: &[u8]) {
+    shows(s, base(b"getproperty"), vec![Operand::Ssa(e), sym(x)]);
+}
+
+/// `try`: its number, for the two below.
+fn open(s: &mut Vec<Stmt>) -> usize {
+    put(s, Stmt::Enter(0))
+}
+
+/// `catch e`: the number of `e`.
+fn catches(s: &mut Vec<Stmt>, t: usize) -> usize {
+    adds(s, vec![Stmt::Leave(vec![t]), Stmt::Goto(0)]);
+    let e = put(s, Stmt::TheException);
+    s[t - 1] = Stmt::Enter(e);
+    e
+}
+
+/// `end`.
+fn closes(s: &mut Vec<Stmt>, t: usize, e: usize) {
+    let p = put(s, Stmt::PopException(t));
+    s[e - 2] = Stmt::Goto(p + 1);
+}
+
+/// How many exceptions are being handled, printed: what an `enter` gives.
+fn handled(s: &mut Vec<Stmt>) {
+    let t = open(s);
+    adds(s, vec![say(Operand::Ssa(t)), Stmt::Leave(vec![t])]);
+    let l = s.len() + 1;
+    s[t - 1] = Stmt::Enter(l);
+}
+
+fn throw(x: Operand) -> Stmt {
+    Stmt::Call(applied(core(b"throw"), vec![x]))
+}
+
+fn rethrows(x: Operand) -> Stmt {
+    Stmt::Call(applied(base(b"rethrow"), vec![x]))
+}
+
+/// `struct NAME <: Exception; n; end`: 2 statements.
+fn declares(s: &mut Vec<Stmt>, name: &[u8], mutable: bool) {
+    s.push(Stmt::DeclareStruct(name.to_vec(), global(b"Exception"), mutable, vec![b"n".to_vec()], vec![global(b"Any")]));
+    s.push(Stmt::LatestWorld);
+}
+
+fn new(s: &mut Vec<Stmt>, t: &[u8], args: Vec<Operand>) -> Operand {
+    Operand::Ssa(put(s, Stmt::NewStruct(applied(global(t), args))))
+}
+
+/// `f(x::Int64) = 1`: 4 statements.
+fn defines_f(s: &mut Vec<Stmt>, b: usize) {
+    adds(s, vec![
+        Stmt::DeclareFunction(b"f".to_vec()), Stmt::LatestWorld,
+        Stmt::DefineMethod(b"f".to_vec(), vec![global(b"Int64")], b), Stmt::LatestWorld,
+    ]);
+}
+
+fn yes() -> Operand {
+    Operand::Literal(Value::Bool(true))
+}
+
+fn returned(cs: &mut Vec<Case>, name: &'static [u8], mut s: Vec<Stmt>, bodies: Vec<ir::CodeInfo>, out: &'static [u8]) {
+    s.push(Stmt::Ret(nothing()));
+    cs.push(case(name, s, bodies, out, b"returned", Vec::new()));
+}
+
+/// A program that ends with an uncaught exception of Verne's kind `end`, which prints `err`.
+fn uncaught(cs: &mut Vec<Case>, name: &'static [u8], mut s: Vec<Stmt>, bodies: Vec<ir::CodeInfo>, end: &'static [u8], err: &'static [u8], excs: Vec<&'static [u8]>) {
+    s.push(Stmt::Ret(nothing()));
+    let mut c = case(name, s, bodies, b"", end, excs);
+    c.err = err;
+    cs.push(c);
+}
+
+/// What a catch block sees.
+fn seen(cs: &mut Vec<Case>) {
+    let mut s = Vec::new();
+    let t = open(&mut s);
+    s.push(throws());
+    let e = catches(&mut s, t);
+    shows(&mut s, core(b"typeof"), vec![Operand::Ssa(e)]);
+    shows(&mut s, core(b"isa"), vec![Operand::Ssa(e), global(b"DivideError")]);
+    shows(&mut s, core(b"isa"), vec![Operand::Ssa(e), global(b"ErrorException")]);
+    shows(&mut s, core(b"isa"), vec![Operand::Ssa(e), global(b"Exception")]);
+    closes(&mut s, t, e);
+    returned(cs, b"e: its type", s, Vec::new(), b"DivideError\ntrue\nfalse\ntrue\n");
+
+    let mut s = Vec::new();
+    let t = open(&mut s);
+    s.push(rethrow());
+    let e = catches(&mut s, t);
+    shows(&mut s, core(b"typeof"), vec![Operand::Ssa(e)]);
+    field(&mut s, e, b"msg");
+    closes(&mut s, t, e);
+    returned(cs, b"e.msg", s, Vec::new(), b"ErrorException\nrethrow() not allowed outside a catch block\n");
+
+    let mut s = Vec::new();
+    let t = open(&mut s);
+    s.push(Stmt::Atom(global(b"undefined_name")));
+    let e = catches(&mut s, t);
+    field(&mut s, e, b"var");
+    field(&mut s, e, b"scope");
+    closes(&mut s, t, e);
+    let t = open(&mut s);
+    s.push(Stmt::Atom(Operand::Slot(1)));
+    let e = catches(&mut s, t);
+    field(&mut s, e, b"scope");
+    closes(&mut s, t, e);
+    returned(cs, b"e.var, e.scope", s, Vec::new(), b"undefined_name\nMain\nlocal\n");
+
+    let mut s = Vec::new();
+    defines_f(&mut s, 0);
+    let t = open(&mut s);
+    does(&mut s, global(b"f"), vec![yes()]);
+    let e = catches(&mut s, t);
+    shows(&mut s, core(b"typeof"), vec![Operand::Ssa(e)]);
+    field(&mut s, e, b"f");
+    field(&mut s, e, b"args");
+    let f = does(&mut s, base(b"getproperty"), vec![Operand::Ssa(e), sym(b"f")]);
+    shows(&mut s, core(b"==="), vec![f, global(b"f")]);
+    closes(&mut s, t, e);
+    let t = open(&mut s);
+    does(&mut s, base(b"div"), vec![int(1), nothing()]);
+    let e = catches(&mut s, t);
+    field(&mut s, e, b"f");
+    closes(&mut s, t, e);
+    returned(cs, b"e.f, e.args", s, vec![one_of_one()], b"MethodError\nf\n(true,)\ntrue\ndiv\n");
+
+    // Two reads give the same e; a mutable one isn't another with the same field.
+    let mut s = Vec::new();
+    declares(&mut s, b"M", true);
+    let t = open(&mut s);
+    s.push(throws());
+    let e = catches(&mut s, t);
+    let again = put(&mut s, Stmt::TheException);
+    shows(&mut s, core(b"==="), vec![Operand::Ssa(e), Operand::Ssa(again)]);
+    closes(&mut s, t, e);
+    let t = open(&mut s);
+    let m = new(&mut s, b"M", vec![int(1)]);
+    s.push(throw(m));
+    let e = catches(&mut s, t);
+    let again = put(&mut s, Stmt::TheException);
+    shows(&mut s, core(b"==="), vec![Operand::Ssa(e), Operand::Ssa(again)]);
+    let other = new(&mut s, b"M", vec![int(1)]);
+    shows(&mut s, core(b"==="), vec![Operand::Ssa(e), other]);
+    closes(&mut s, t, e);
+    returned(cs, b"two reads", s, Vec::new(), b"true\ntrue\nfalse\n");
+
+    // The world of a MethodError is the throw's, after a definition in the try and one between two reads.
+    let mut s = Vec::new();
+    defines_f(&mut s, 0);
+    let t = open(&mut s);
+    defines(&mut s, b"g", 1);
+    does(&mut s, global(b"f"), vec![yes()]);
+    let e = catches(&mut s, t);
+    defines(&mut s, b"h", 1);
+    let again = put(&mut s, Stmt::TheException);
+    shows(&mut s, core(b"==="), vec![Operand::Ssa(e), Operand::Ssa(again)]);
+    field(&mut s, e, b"world");
+    closes(&mut s, t, e);
+    returned(cs, b"e.world", s, vec![one_of_one(), one()], b"true\n5\n");
+
+    let mut s = Vec::new();
+    let t = open(&mut s);
+    s.push(throw(int(42)));
+    let e = catches(&mut s, t);
+    s.push(say(Operand::Ssa(e)));
+    closes(&mut s, t, e);
+    returned(cs, b"throw(42), caught", s, Vec::new(), b"42\n");
+
+    let mut s = Vec::new();
+    let t = open(&mut s);
+    let x = new(&mut s, b"StackOverflowError", Vec::new());
+    s.push(throw(x));
+    let e = catches(&mut s, t);
+    shows(&mut s, core(b"typeof"), vec![Operand::Ssa(e)]);
+    closes(&mut s, t, e);
+    returned(cs, b"throw(StackOverflowError()), caught", s, Vec::new(), b"StackOverflowError\n");
+}
+
+/// The body of `f(x) = 1`.
+fn one_of_one() -> ir::CodeInfo {
+    let mut b = body(vec![Stmt::Ret(int(1))]);
+    b.nargs = 2;
+    b
+}
+
+/// The three ways to throw on: 0 `rethrow()`, 1 `rethrow(e)`, 2 `throw(e)`.
+fn on(way: u64, e: usize) -> Stmt {
+    if way == 0 { rethrow() } else if way == 1 { rethrows(Operand::Ssa(e)) } else { throw(Operand::Ssa(e)) }
+}
+
+/// What a catch block throws on.
+fn thrown_on(cs: &mut Vec<Case>) {
+    // A mutable exception changed in the catch block, then thrown on.
+    let mut s = Vec::new();
+    declares(&mut s, b"M", true);
+    for way in 0..3 {
+        let outer = open(&mut s);
+        let t = open(&mut s);
+        let m = new(&mut s, b"M", vec![int(1)]);
+        s.push(throw(m));
+        let e = catches(&mut s, t);
+        does(&mut s, base(b"setproperty!"), vec![Operand::Ssa(e), sym(b"n"), int(2)]);
+        s.push(on(way, e));
+        closes(&mut s, t, e);
+        let e = catches(&mut s, outer);
+        field(&mut s, e, b"n");
+        handled(&mut s);
+        closes(&mut s, outer, e);
+    }
+    returned(cs, b"changed, then thrown on", s, Vec::new(), b"2\n1\n2\n1\n2\n2\n");
+
+    // rethrow of another exception takes the place of the one being handled.
+    let mut s = Vec::new();
+    declares(&mut s, b"M", true);
+    let outer = open(&mut s);
+    let t = open(&mut s);
+    s.push(throws());
+    let e = catches(&mut s, t);
+    let m = new(&mut s, b"M", vec![int(7)]);
+    s.push(rethrows(m));
+    closes(&mut s, t, e);
+    let e = catches(&mut s, outer);
+    shows(&mut s, core(b"typeof"), vec![Operand::Ssa(e)]);
+    handled(&mut s);
+    closes(&mut s, outer, e);
+    returned(cs, b"rethrow(another)", s, Vec::new(), b"M\n1\n");
+
+    // keep() = try; div(1, 0); catch e; e; end; k = keep(); try; throw(k); catch e; e === k; end
+    let mut b = Vec::new();
+    let t = open(&mut b);
+    b.push(throws());
+    let e = catches(&mut b, t);
+    adds(&mut b, vec![Stmt::PopException(t), Stmt::Ret(Operand::Ssa(e))]);
+    closes(&mut b, t, e);
+    b.push(Stmt::Ret(nothing()));
+    let mut s = Vec::new();
+    defines(&mut s, b"keep", 0);
+    let k = does(&mut s, global(b"keep"), Vec::new());
+    handled(&mut s);
+    let kept = s.len();
+    let t = open(&mut s);
+    s.push(throw(again(&k)));
+    let e = catches(&mut s, t);
+    shows(&mut s, core(b"==="), vec![Operand::Ssa(e), k]);
+    closes(&mut s, t, e);
+    let _ = kept;
+    returned(cs, b"caught, returned, thrown", s, vec![body(b)], b"0\ntrue\n");
+}
+
+fn again(x: &Operand) -> Operand {
+    match x {
+        Operand::Ssa(i) => Operand::Ssa(*i),
+        _ => nothing(),
+    }
+}
+
+/// `try; TRIED; catch e; ON; end`, uncaught, for each way on.
+fn leaves(cs: &mut Vec<Case>, name: &'static [u8], before: fn(&mut Vec<Stmt>), tried: fn(&mut Vec<Stmt>), bodies: fn() -> Vec<ir::CodeInfo>, end: &'static [u8], err: &'static [u8], own: &'static [u8]) {
+    for way in 0..3 {
+        let mut s = Vec::new();
+        before(&mut s);
+        let t = open(&mut s);
+        tried(&mut s);
+        let e = catches(&mut s, t);
+        s.push(on(way, e));
+        closes(&mut s, t, e);
+        uncaught(cs, name, s, bodies(), end, err, if way == 2 { vec![own] } else { Vec::new() });
+    }
+}
+
+fn none(_s: &mut Vec<Stmt>) {}
+
+fn no_bodies() -> Vec<ir::CodeInfo> {
+    Vec::new()
+}
+
+fn f_body() -> Vec<ir::CodeInfo> {
+    vec![one_of_one()]
+}
+
+fn f_first(s: &mut Vec<Stmt>) {
+    defines_f(s, 0);
+}
+
+fn s_first(s: &mut Vec<Stmt>) {
+    declares(s, b"S", false);
+}
+
+fn m_first(s: &mut Vec<Stmt>) {
+    declares(s, b"M", true);
+}
+
+fn divides(s: &mut Vec<Stmt>) {
+    s.push(throws());
+}
+
+fn message(s: &mut Vec<Stmt>) {
+    s.push(rethrow());
+}
+
+fn undefined(s: &mut Vec<Stmt>) {
+    s.push(Stmt::Atom(global(b"undefined_name")));
+}
+
+fn local(s: &mut Vec<Stmt>) {
+    s.push(Stmt::Atom(Operand::Slot(1)));
+}
+
+fn calls_f(s: &mut Vec<Stmt>) {
+    does(s, global(b"f"), vec![yes()]);
+}
+
+fn calls_div(s: &mut Vec<Stmt>) {
+    does(s, base(b"div"), vec![int(1), nothing()]);
+}
+
+fn throws_s(s: &mut Vec<Stmt>) {
+    let x = new(s, b"S", vec![int(1)]);
+    s.push(throw(x));
+}
+
+fn throws_m(s: &mut Vec<Stmt>) {
+    let x = new(s, b"M", vec![int(1)]);
+    does(s, base(b"setproperty!"), vec![again(&x), sym(b"n"), int(2)]);
+    s.push(throw(x));
+}
+
+fn throws_42(s: &mut Vec<Stmt>) {
+    s.push(throw(int(42)));
+}
+
+pub fn of_b4(cs: &mut Vec<Case>) {
+    seen(cs);
+    thrown_on(cs);
+    leaves(cs, b"uncaught: DivideError", none, divides, no_bodies, b"DivideError", b"DivideError: integer division error", b"DivideError");
+    leaves(cs, b"uncaught: ErrorException", none, message, no_bodies, b"ErrorException", b"rethrow() not allowed outside a catch block", b"ErrorException");
+    leaves(cs, b"uncaught: UndefVarError", none, undefined, no_bodies, b"UndefVarError", b"UndefVarError: `undefined_name` not defined in `Main`", b"UndefVarError");
+    leaves(cs, b"uncaught: UndefVarError, local", none, local, no_bodies, b"UndefVarError", b"UndefVarError: `s` not defined in local scope", b"UndefVarError");
+    leaves(cs, b"uncaught: MethodError", f_first, calls_f, f_body, b"MethodError", b"MethodError: no method matching f(::Bool)", b"MethodError");
+    leaves(cs, b"uncaught: MethodError, a builtin's", none, calls_div, no_bodies, b"MethodError", b"MethodError: no method matching div(::Int64, ::Nothing)", b"MethodError");
+    leaves(cs, b"uncaught: S(1)", s_first, throws_s, no_bodies, b"Raised", b"S(1)", b"S");
+    leaves(cs, b"uncaught: M(2)", m_first, throws_m, no_bodies, b"Raised", b"M(2)", b"M");
+    leaves(cs, b"uncaught: 42", none, throws_42, no_bodies, b"Raised", b"42", b"Int64");
+    let mut s = Vec::new();
+    let x = new(&mut s, b"StackOverflowError", Vec::new());
+    s.push(throw(x));
+    uncaught(cs, b"uncaught: throw(StackOverflowError())", s, Vec::new(), b"StackOverflowError", b"StackOverflowError:", Vec::new());
+    let s = vec![rethrows(int(1))];
+    uncaught(cs, b"rethrow(e) outside", s, Vec::new(), b"ErrorException", b"rethrow(exc) not allowed outside a catch block", Vec::new());
+}

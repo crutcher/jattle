@@ -20,7 +20,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # M7 (#655): the kind of a type value's lookup type, `Core.TypeEgal{T}`.
     Core.TypeEgal,
     # M7 (#740): a symbol value's type.
-    Symbol]
+    Symbol,
+    # SPIKE rfc02-b4: the first exception types.
+    Exception, DivideError, ErrorException, UndefVarError, MethodError, StackOverflowError]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
@@ -156,6 +158,16 @@ anames = [r[1] for r in ALIASES]
 astarts = cumsum([0; length.(codeunits.(anames))])[1:end-1]
 abytes = isempty(anames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in anames])
 
+# SPIKE rfc02-b4: the exception types' fields: each one's name, and its type as `bound_code` codes it, `Any`
+# for a type that isn't declared here (`AbstractString`).
+exfields(T) = T <: Exception && isconcretetype(T) ? collect(zip(fieldnames(T), fieldtypes(T))) : []
+field_code(t) = t in TYPES ? bound_code(t) : 1
+FIELDS = [f for T in TYPES for f in exfields(T)]
+fcounts = [length(exfields(T)) for T in TYPES]
+fstarts = cumsum([0; fcounts])[1:end-1]
+fnames = [string(f[1]) for f in FIELDS]
+fbytes = reduce(vcat, [collect(codeunits(n)) for n in fnames])
+
 names = [name(T) for T in TYPES]
 starts = cumsum([0; length.(codeunits.(names))])[1:end-1]
 bytes = reduce(vcat, [collect(codeunits(n)) for n in names])
@@ -180,6 +192,10 @@ println(io, "/// The wrapper of a declaration that is no instance of an applied 
 table("WRAPPERS", wrapper.(TYPES)); table("PARAM_COUNTS", pcount.(TYPES))
 table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [pcol(T, 1, 2) for T in TYPES])
 table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
+println(io, "/// SPIKE rfc02-b4: the exception types' fields: `FIELD_COUNTS[i]` of them from `FIELD_STARTS[i]`, their types coded 1\n/// for `Any` and 2 + `d` for declaration `d`.")
+table("FIELD_COUNTS", fcounts); table("FIELD_STARTS", fstarts)
+table("FIELD_NAMES", fbytes); table("FIELD_NAME_STARTS", cumsum([0; length.(codeunits.(fnames))])[1:end-1])
+table("FIELD_NAME_LENS", length.(codeunits.(fnames))); table("FIELD_TYPES", [field_code(f[2]) for f in FIELDS])
 println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
 println(io, "/// Type name `w`'s module (#1377): `TYPENAME_MODULES[w]` indexes the module names, each `MODULE_LENS[m]` bytes\n/// of `MODULE_NAMES` from `MODULE_STARTS[m]`. Every declaration that is no instance is `Core`'s.")

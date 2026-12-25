@@ -17,7 +17,7 @@ use crate::define;
 use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Process};
 use dispatch::{dispatch_cached, new_cache, Dispatched};
 use types::type_of::{lookup_tuple, type_value};
-use types::builtins::{COUNT, FUNCTION, NUMBER};
+use types::builtins::{COUNT, FUNCTION, NUMBER, DIVIDEERROR, ERROREXCEPTION, METHODERROR, STACKOVERFLOWERROR, UNDEFVARERROR};
 use types::flags::decl_abstract;
 use types::{intern, nominal_le, Decl, Node};
 
@@ -797,13 +797,163 @@ fn catch_in(e: Exception, m: &mut Machine) -> Result<usize, Exception> {
     if !catchable(&e) {
         return Err(e);
     }
+    if m.frame.handlers.len() == 0 {
+        return Err(e);
+    }
+    // The value is made here, once, in the world of the throw: before the handler's is back.
+    let v = match reify(e, m.world, &m.process) {
+        Some(v) => v,
+        None => return Err(Exception::Unsupported),
+    };
     match m.frame.handlers.pop() {
-        None => Err(e),
+        None => Err(Exception::Unsupported),
         Some(h) => {
-            m.process.excs.push(e);
+            m.process.excs.push(v);
             m.world = h.world;
             Ok(h.target)
         }
+    }
+}
+
+// ---- SPIKE rfc02-b4: an exception's value, and the way back
+
+/// An instance of a built-in exception type.
+fn instance(d: u32, n: &[u8], fields: Vec<Value>) -> Value {
+    Value::Instance(d, Box::new(n.to_vec()), Box::new(Value::Tuple(fields)))
+}
+
+fn symbol(n: &[u8]) -> Value {
+    Value::Symbol(Box::new(n.to_vec()))
+}
+
+/// The value that an exception names as its callee: a builtin's function or type, else Main's binding.
+fn callee_value(n: &[u8], p: &Process) -> Option<Value> {
+    let k = crate::builtins::op_of(n);
+    if (k == 0) | (k > crate::builtins::OPS) {
+        return match find(&p.globals, n) {
+            Some(b) => held(b),
+            None => None,
+        };
+    }
+    if (28 <= k) & (k <= 30) {
+        return match type_value(n) {
+            Some((h, n)) => Some(Value::Type(h, n)),
+            None => None,
+        };
+    }
+    Some(Value::Function((COUNT as u64 + k - 1) as u32, crate::builtins::shown(k).to_vec()))
+}
+
+/// What `e` is in `catch e`: a value of Julia's type for the exception, thrown in world `w`. None for a type
+/// that the store doesn't have yet. Stand-ins: a symbol for a message (a `String`) and for `Main` (a
+/// `Module`), an `Int` for a world (a `UInt64`).
+fn reify(e: Exception, w: u64, p: &Process) -> Option<Value> {
+    match e {
+        Exception::Raised(v) => Some(v),
+        Exception::DivideError => Some(instance(DIVIDEERROR, b"DivideError", Vec::new())),
+        Exception::ErrorException(m) => Some(instance(ERROREXCEPTION, b"ErrorException", vec![symbol(&m)])),
+        Exception::UndefVarError(n, s) => {
+            let scope: &[u8] = match s {
+                VarScope::Main => b"Main",
+                VarScope::Local => b"local",
+            };
+            Some(instance(UNDEFVARERROR, b"UndefVarError", vec![symbol(&n), Value::Int(w), symbol(scope)]))
+        }
+        Exception::MethodError(n, vs) => method_value(&n, vs, w, p),
+        Exception::MethodCandidates(n, vs, _) => method_value(&n, vs, w, p),
+        Exception::MethodAmbiguity(n, vs, _) => method_value(&n, vs, w, p),
+        _ => None,
+    }
+}
+
+fn method_value(n: &[u8], vs: Vec<Value>, w: u64, p: &Process) -> Option<Value> {
+    match callee_value(n, p) {
+        Some(f) => Some(instance(METHODERROR, b"MethodError", vec![f, Value::Tuple(vs), Value::Int(w)])),
+        None => None,
+    }
+}
+
+/// An exception that leaves the program, after either evaluator, where it becomes an event: what a program threw becomes the exception that Verne prints. One
+/// that is Julia's own gets back what its value doesn't hold (a `MethodError`'s candidates, worked out now, as
+/// rc1 does); in any other, the mutable instances are read from the heap.
+pub fn uncaught(e: Exception, p: &mut Process, bodies: &Option<Vec<CodeInfo>>) -> Exception {
+    let v = match e {
+        Exception::Raised(v) => v,
+        other => return other,
+    };
+    if let Value::Instance(d, _, t) = &v {
+        if let Value::Tuple(fs) = t.as_ref() {
+            if *d == DIVIDEERROR {
+                return Exception::DivideError;
+            }
+            if *d == STACKOVERFLOWERROR {
+                return Exception::StackOverflowError;
+            }
+            if (*d == ERROREXCEPTION) & (fs.len() == 1) {
+                if let Value::Symbol(m) = &fs[0] {
+                    return Exception::ErrorException(m.as_ref().clone());
+                }
+            }
+            if (*d == UNDEFVARERROR) & (fs.len() == 3) {
+                if let (Value::Symbol(n), Value::Symbol(s)) = (&fs[0], &fs[2]) {
+                    let scope = if same(s, b"local") { VarScope::Local } else { VarScope::Main };
+                    return Exception::UndefVarError(n.as_ref().clone(), scope);
+                }
+            }
+            if (*d == METHODERROR) & (fs.len() == 3) {
+                if let (Value::Tuple(vs), Value::Int(w)) = (&fs[1], &fs[2]) {
+                    return no_method(&fs[0], vs, *w, p, bodies);
+                }
+            }
+        }
+    }
+    let one = vec![v.clone()];
+    match crate::reflect::materialize_all(crate::reflect::PRINT_FUEL, &p.heap, &[], &one) {
+        Some(ws) => {
+            if ws.len() == 1 { Exception::Raised(ws[0].clone()) } else { Exception::Raised(v) }
+        }
+        None => Exception::Raised(v),
+    }
+}
+
+/// What Verne prints for a `MethodError` of callee `f` on `vs` in world `w`.
+fn no_method(f: &Value, vs: &[Value], w: u64, p: &mut Process, bodies: &Option<Vec<CodeInfo>>) -> Exception {
+    if let Some(n) = crate::builtins::builtin_of(f) {
+        return Exception::MethodError(n, vs.to_vec());
+    }
+    let name = fn_name(f);
+    let none: Vec<CodeInfo> = Vec::new();
+    let bs: &[CodeInfo] = match bodies {
+        Some(b) => b,
+        None => &none,
+    };
+    let ct = match call_type_d(&mut p.defs, f, vs) {
+        Some(ct) => ct as u32,
+        None => return Exception::Unsupported,
+    };
+    if let Some(Dispatched::Ambiguous(app)) = dispatch_through(&mut p.defs, w, ct) {
+        let (cs, tail) = ambiguity_d(&mut p.defs, bs, &name, &app);
+        return Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail)));
+    }
+    let cs = closest(&p.defs.store, &p.defs.decls, &p.defs.table, bs, &name, w, ct);
+    Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(f))))
+}
+
+/// `throw(v)` and `rethrow(v)`: what is thrown. `rethrow` takes the place of the exception being handled.
+fn throw_value(again: bool, v: Value, m: &mut Machine) -> Exception {
+    if again {
+        if m.process.excs.pop().is_none() {
+            return Exception::ErrorException(b"rethrow(exc) not allowed outside a catch block".to_vec());
+        }
+    }
+    Exception::Raised(v)
+}
+
+fn is_throw(f: &Operand) -> bool {
+    match f {
+        Operand::Global(Module::Base, n) => same(n, b"throw"),
+        Operand::Global(Module::Core, n) => same(n, b"throw"),
+        _ => false,
     }
 }
 
@@ -836,22 +986,21 @@ fn pop_exception(j: usize, m: &mut Machine) -> Stepped {
     }
 }
 
-/// `the_exception` at statement `i`. A stand-in: an `Exception` isn't a `Value` yet, so this gives the
-/// symbol of its type's name.
+/// `the_exception` at statement `i`: the value of the exception being handled.
 fn the_exception(i: usize, m: &mut Machine) -> Stepped {
     let n = m.process.excs.len();
     if n == 0 {
         return Stepped::Fail(Exception::Unsupported);
     }
-    let name = m.process.excs[n - 1].type_name().to_vec();
-    put_value(i, Value::Symbol(Box::new(name)), m);
+    let v = m.process.excs[n - 1].clone();
+    put_value(i, v, m);
     Stepped::Done(Control::Next)
 }
 
 /// `Base.rethrow()`: the exception being handled, off the stack, to throw again.
 fn rethrow(m: &mut Machine) -> Exception {
     match m.process.excs.pop() {
-        Some(e) => e,
+        Some(v) => Exception::Raised(v),
         None => Exception::ErrorException(b"rethrow() not allowed outside a catch block".to_vec()),
     }
 }
@@ -1146,6 +1295,12 @@ fn s_call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Co
     }
     if is_rethrow(&f[0]) & (args.len() == 0) {
         return SValued::Fail(rethrow(m));
+    }
+    if (is_rethrow(&f[0]) | is_throw(&f[0])) & (args.len() == 1) {
+        return match read(ci, &args[0], m) {
+            Outcome::Ok(v) => SValued::Fail(throw_value(is_rethrow(&f[0]), v, m)),
+            Outcome::Thrown(e) => SValued::Fail(e),
+        };
     }
     if by_name(&f[0]) {
         return ready(builtin_call(ci, &f[0], args, m));
@@ -1481,6 +1636,7 @@ pub fn s_run_program(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>) -> (Run, P
     let mut p = s.m.process;
     match r {
         Run::Finished(Outcome::Thrown(e)) => {
+            let e = uncaught(e, &mut p, &prog);
             p.trace.push(Event::Uncaught(e.clone()));
             (Run::Finished(Outcome::Thrown(e)), p)
         }
@@ -1532,6 +1688,7 @@ pub fn run_program(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>) -> (Run, Pro
     let mut p = m.process;
     match r {
         Run::Finished(Outcome::Thrown(e)) => {
+            let e = uncaught(e, &mut p, &prog);
             p.trace.push(Event::Uncaught(e.clone()));
             (Run::Finished(Outcome::Thrown(e)), p)
         }
@@ -1590,6 +1747,7 @@ pub fn run_ir(fuel: u64, ci: &CodeInfo) -> (Run, Process)
     let (r, mut p) = eval_ir(fuel, ci, start());
     match r {
         Run::Finished(Outcome::Thrown(e)) => {
+            let e = uncaught(e, &mut p, &None);
             p.trace.push(Event::Uncaught(e.clone()));
             (Run::Finished(Outcome::Thrown(e)), p)
         }
