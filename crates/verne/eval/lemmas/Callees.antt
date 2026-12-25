@@ -1,33 +1,21 @@
--- Two bodies that call what they don't know (RFC 02): what one body means by itself, whatever its callees do. Here trees do what plain data can't.
+-- What a call depends on (RFC 02).
 --
 -- - `asks-is`: what a call comes to depends on the process and the world, and on nothing else of its caller's.
--- - `Same`: two seeds of the machine's tree between which no difference can be seen. `move-left`, `move-right`: silent moves don't count.
--- - **`same-call`:** two bodies that call the same value on the same arguments in the same process, and between which there is no difference after any
---   answer, have none: whether the callee returns, throws, prints, calls others or never ends.
--- - `calls-out`, `value-call`: a real call statement is such a call.
--- - **`nested-for-named`:** `twice(f, x) = f(f(x))` for `twice(f, x) = (y = f(x); f(y))`, as Verne lowers them, in any program.
-from Prim.Native.Nat use ℕ, suc, zero
+-- - `Calls_out`: a body that calls a value at one of its statements, and what it is after each answer. `calls-out`, `value-call`: a real call statement is one.
+from Prim.Native.Nat use ℕ, suc
 from std.Bool use cond, true, false
 from std.List use List, [], ◌∷◌
-from std.Logic use inl, inr
 from std.Option use Option, some, none
-from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
-from RattleTrees.Node use choose, fin, op
-from RattleTrees.Tree use Tree, node, pure, root, step, ◌>>=◌
-from RattleTrees.Proofs.Tree use root-node, root_injective, pure-bind
-from text.TextBytes use bytes
-from Rattle.base.specs use Value, Exception, ok, thrown, unsupported
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from RattleTrees.Tree use step
+from Rattle.base.specs use Value, Exception, thrown, unsupported
 from Rattle.facts.specs.Lemmas.State use Step, done, stop, bind_step
-from Rattle.ir.specs use CodeInfo, Stmt, Operand, slot, ssa, atom, call, assign, to_slot, rhs_atom, newvar, ret
+from Rattle.ir.specs use CodeInfo, Stmt, Operand, call
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.Monad use MS, throw, bind, traverse
-from Rattle.eval.specs.Process use Process, Event
-from Rattle.eval.specs.EvalIr use Frame, Machine, Result, finished, out_of_fuel, Suspended, State, Moved, going, stopped, quiet, code_at, body_at, Called, ready, enter, ready_m, invoke, fn_of, has_bodies, s_apply, Dest, to_ssa, deliver, next, entry_frame, catch_in, catchable, stmt_at, s_step, on_called, SControl, moved, raise, read_m, s_call_with, is_kwcall, throws, by_name
-from Rattle.eval.specs.Meaning use Writes, Seed, look, watch, told, shown, meaning, free_move, trace_of, hushed, hushed_process
-from Rattle.eval.specs.Lemmas.Meaning use shown-root
-from Rattle.eval.specs.Lemmas.Machine use lifted
-from Rattle.eval.specs.Lemmas.Bodies use Ended, alone, back, back-alone, told-alone, close, opened, rest, call-is, whole-is, plug-alone
-from Rattle.eval.specs.Lemmas.StandIn use Matches, Shows_like, Alike, shows-refl, bind-like, event-like, stand-in, No_difference, just_called
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.EvalIr use Frame, Machine, finished, State, Moved, going, stopped, code_at, body_at, Called, ready, enter, ready_m, invoke, fn_of, has_bodies, s_apply, Dest, deliver, next, catch_in, catchable, stmt_at, s_step, on_called, SControl, moved, raise, read_m, s_call_with, is_kwcall, throws, by_name
+from Rattle.eval.specs.Meaning use free_move
 
 abbrev pub mach : Frame → Process → ℕ → Machine
 mach fr p w = record { frame = fr; process = p; world = w }
@@ -51,58 +39,6 @@ pub asks-is : (bs : Option (List CodeInfo)) (f : Value) (vs : List Value) (fr : 
 asks-is bs f vs fr p w = grind_qf
 
 mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
-  -- ---- Seeds of the machine's tree that show alike
-
-  -- One way: all that the one shows, the other shows.
-  abbrev Way : Seed → Seed → Type 0
-  Way x y = Shows_like Alike (shown ci bs x) (shown ci bs y)
-
-  shown-event : (e : Event) (es : List Event) (x : Moved) → shown ci bs (e ∷ es, x) ≡ node (op e λ _. shown ci bs (es, x))
-  shown-event e es x = root_injective (shown-root ci bs (e ∷ es, x) ∙ sym (root-node _))
-
-  shown-move : (s : State) → shown ci bs ([], going s) ≡ step (shown ci bs (told (free_move ci bs s)))
-  shown-move s = root_injective (shown-root ci bs ([], going s) ∙ sym (root-node _))
-
-  shown-ended : (r : Result) (m : Machine) → shown ci bs ([], stopped r m) ≡ pure (r, m)
-  shown-ended r m = root_injective (shown-root ci bs ([], stopped r m) ∙ sym (root-node _))
-
-  -- The same events first.
-  way-events : (es : List Event) (x y : Moved) → Way ([], x) ([], y) → Way (es, x) (es, y)
-  way-events [] x y h = h
-  way-events (e ∷ es) x y h =
-    subst (λ t. Shows_like Alike t (shown ci bs (e ∷ es, y))) (sym (shown-event e es x))
-      (subst (λ t. Shows_like Alike (node (op e λ _. shown ci bs (es, x))) t) (sym (shown-event e es y)) (event-like Alike e _ _ (way-events es x y h)))
-
-  -- Silent steps don't count, on either side.
-  step-left : {A B : Type 0} (R : A → B → Type 0) (t : Tree Writes A) (u : Tree Writes B) → Shows_like R t u → Shows_like R (step t) u
-  step-left R t u h zero = (0, refl)
-  step-left R t u h (suc k) = let a = h k in (a.0, subst (λ v. Matches R v (watch a.0 u)) (sym (ap (look (watch k)) (root-node (choose (fin 0) λ _. t)))) a.1)
-
-  step-right : {A B : Type 0} (R : A → B → Type 0) (t : Tree Writes A) (u : Tree Writes B) → Shows_like R t u → Shows_like R t (step u)
-  step-right R t u h k = let a = h k in (suc a.0, subst (λ v. Matches R (watch k t) v) (sym (ap (look (watch a.0)) (root-node (choose (fin 0) λ _. u)))) a.1)
-
-  -- A move on the one side, or on the other.
-  way-left : (s : State) (x : Moved) (y : Seed) → free_move ci bs s ≡ x → Way (told x) y → Way ([], going s) y
-  way-left s x y e h = subst (λ t. Shows_like Alike t (shown ci bs y)) (sym (shown-move s ∙ ap (λ x. step (shown ci bs (told x))) e)) (step-left Alike _ _ h)
-
-  way-right : (s : State) (x : Seed) (y : Moved) → free_move ci bs s ≡ y → Way x (told y) → Way x ([], going s)
-  way-right s x y e h = subst (λ t. Shows_like Alike (shown ci bs x) t) (sym (shown-move s ∙ ap (λ x. step (shown ci bs (told x))) e)) (step-right Alike _ _ h)
-
-  -- Ends that no caller can tell apart.
-  way-ended : (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2 → Way (told (stopped r m)) (told (stopped r m2))
-  way-ended r m m2 p =
-    subst (λ es. Way (told (stopped r m)) (es, stopped r (hushed m2))) (ap Process.trace p)
-      (way-events (trace_of m) (stopped r (hushed m)) (stopped r (hushed m2)) (one (r, hushed m) (r, hushed m2) (refl, ap hushed_process p)))
-    where
-      one : (x y : Ended) → Alike x y → Way ([], stopped x.0 x.1) ([], stopped y.0 y.1)
-      one x y a zero = (0, refl)
-      one x y a (suc k) = (1, subst (λ v. Matches Alike v (watch 1 (shown ci bs ([], stopped y.0 y.1)))) (sym (seen k x)) (subst (λ v. Matches Alike ([], some x) v) (sym (seen 0 y)) (refl, a)))
-        where
-          seen : (k : ℕ) (x : Ended) → watch (suc k) (shown ci bs ([], stopped x.0 x.1)) ≡ ([], some x)
-          seen k x = ap (look (watch k)) (shown-root ci bs ([], stopped x.0 x.1))
-
-  -- ---- Two bodies, at a call of the same thing
-
   -- A body at statement `i` of code `k`, with the frame `fr`.
   abbrev pub stands : ℕ → ℕ → Frame → Process → ℕ → State
   stands k i fr p w = record { code = k; pc = i; fuel = 0; m = mach fr p w; callers = [] }
@@ -123,101 +59,11 @@ mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
     pub catches : Frame.handlers fr ≡ []
 
   -- No handler, no catch.
-  uncaught-in : (y : Exception) (fr : Frame) (q : Process) (w : ℕ) → Frame.handlers fr ≡ [] → catch_in y (mach fr q w) ≡ (stop y, mach fr q w)
+  pub uncaught-in : (y : Exception) (fr : Frame) (q : Process) (w : ℕ) → Frame.handlers fr ≡ [] → catch_in y (mach fr q w) ≡ (stop y, mach fr q w)
   uncaught-in y fr q w h = elim (catchable y) as (λ c. catchable y ≡ c → catch_in y (mach fr q w) ≡ (stop y, mach fr q w)) [
     | true ↦ λ e. rw (e, h) refl
     | false ↦ λ e. rw (e) refl
   ] refl
-
-  -- What one caller makes of an end is the rest of the machine's tree.
-  closes-to : (c : Suspended) (x : Ended) → close ci bs (rest ci bs (c ∷ []) x) ≡ shown ci bs (back c x)
-  closes-to c x =
-    let z = back c x in
-    ap (close ci bs) (pure-bind x (λ y. opened ci bs (back c y)) ∙ sym (plug-alone ci bs z.0 z.1 (told-alone ci bs (lifted (c ∷ []) (stopped x.0 x.1)) (back-alone ci bs c x.0 x.1)))) ∙ sym (whole-is ci bs z)
-
-  mod _ {f : Value} {vs : List Value} {k i j n : ℕ} {fr gr : Frame} {d e : Dest} {into onto : Value → Frame}
-      (one : Calls_out f vs k i fr d into) (two : Calls_out f vs j n gr e onto) (w : ℕ)
-      (goes-on : (v : Value) (q : Process) → Way ([], going (stands k (suc i) (into v) (hushed_process q) w)) ([], going (stands j (suc n) (onto v) (hushed_process q) w))) where
-    -- Each, waiting for its callee.
-    abbrev mine : Suspended
-    mine = record { code = k; pc = suc i; fuel = 0; frame = fr; world = w; dest = d }
-    abbrev other : Suspended
-    other = record { code = j; pc = suc n; fuel = 0; frame = gr; world = w; dest = e }
-
-    -- How they go on when the callee has ended.
-    resumes : (x y : Ended) → Alike x y → Way (back mine x) (back other y)
-    resumes x y a = subst (λ r. Way (back mine x) (back other (r, y.1))) a.0 (at x.0 x.1 y.1 a.1)
-      where
-        both : {x x2 y y2 : Seed} → x ≡ x2 → y ≡ y2 → Way x2 y2 → Way x y
-        both {x} {x2} {y} {y2} g h t = subst (λ z. Way z y) (sym g) (subst (λ z. Way x2 z) (sym h) t)
-        at : (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2 → Way (back mine (r, m)) (back other (r, m2))
-        at (finished (ok v)) m m2 p =
-          let q = Machine.process m in
-          let q2 = Machine.process m2 in
-          let a : back mine (finished (ok v), m) ≡ told (going (stands k (suc i) (into v) q w)) = rw (one.answers v q w) refl in
-          let b : back other (finished (ok v), m2) ≡ told (going (stands j (suc n) (onto v) q2 w)) = rw (two.answers v q2 w) refl in
-          both a b (subst (λ z. Way (told (going (stands k (suc i) (into v) q w))) (told (going (stands j (suc n) (onto v) z w)))) p
-            (way-events (Process.trace q) _ _ (goes-on v q)))
-        at (finished (thrown y)) m m2 p =
-          let q = Machine.process m in
-          let q2 = Machine.process m2 in
-          let a : back mine (finished (thrown y), m) ≡ told (stopped (finished (thrown y)) (mach fr q w)) = rw (uncaught-in y fr q w one.catches) refl in
-          let b : back other (finished (thrown y), m2) ≡ told (stopped (finished (thrown y)) (mach gr q2 w)) = rw (uncaught-in y gr q2 w two.catches) refl in
-          both a b (way-ended (finished (thrown y)) (mach fr q w) (mach gr q2 w) p)
-        at out_of_fuel m m2 p = way-ended out_of_fuel m m2 p
-
-    -- In the callee, with the one or the other waiting for it.
-    inside_callee : (l : ℕ) (fr2 : Frame) (q : Process)
-        → Way ([], going (record { code = l; pc = 1; fuel = 0; m = mach fr2 q w; callers = mine ∷ [] })) ([], going (record { code = l; pc = 1; fuel = 0; m = mach fr2 q w; callers = other ∷ [] }))
-    inside_callee l fr2 q =
-      let u : State = record { code = l; pc = 1; fuel = 0; m = mach fr2 q w; callers = mine ∷ [] } in
-      let u2 : State = record { code = l; pc = 1; fuel = 0; m = mach fr2 q w; callers = other ∷ [] } in
-      let t = meaning ci bs (stands l 1 fr2 q w) in
-      let go = λ (x : Ended). close ci bs (rest ci bs (mine ∷ []) x) in
-      let go2 = λ (x : Ended). close ci bs (rest ci bs (other ∷ []) x) in
-      let on : (x y : Ended) → Alike x y → Shows_like Alike (go x) (go2 y) = λ x y a.
-        subst (λ z. Shows_like Alike z (go2 y)) (sym (closes-to mine x)) (subst (λ z. Shows_like Alike (shown ci bs (back mine x)) z) (sym (closes-to other y)) (resumes x y a)) in
-      subst (λ z. Shows_like Alike z (meaning ci bs u2)) (sym (call-is ci bs u))
-        (subst (λ z. Shows_like Alike (t >>= go) z) (sym (call-is ci bs u2)) (bind-like Alike Alike t t go go2 (shows-refl Alike (λ x. (refl, refl)) t) on))
-
-    way-call : (p : Process) → Way ([], going (stands k i fr p w)) ([], going (stands j n gr p w))
-    way-call p =
-      let r = asked bs f vs p w in
-      way-left (stands k i fr p w) (called k i fr d into w r) ([], going (stands j n gr p w)) (one.moves p w)
-        (way-right (stands j n gr p w) (told (called k i fr d into w r)) (called j n gr e onto w r) (two.moves p w) (answered r))
-      where
-        answered : (r : Step Exception Called × Process) → Way (told (called k i fr d into w r)) (told (called j n gr e onto w r))
-        answered (stop y, q) = way-ended (finished (thrown y)) (mach fr q w) (mach gr q w) refl
-        answered (done (ready v), q) = way-events (Process.trace q) _ _ (goes-on v q)
-        answered (done (enter l fr2), q) = elim (body_at bs l) as (λ o. body_at bs l ≡ o
-            → Way (told (called k i fr d into w (done (enter l fr2), q))) (told (called j n gr e onto w (done (enter l fr2), q)))) [
-          | none ↦ λ z. rw (z) (way-ended (finished (thrown unsupported)) (mach fr q w) (mach gr q w) refl)
-          | some body ↦ λ z. rw (z) (way-events (Process.trace q) _ _ (inside_callee l fr2 (hushed_process q)))
-        ] refl
-
-  -- ---- Both ways
-
-  -- **Two seeds between which no difference can be seen.**
-  abbrev pub Same : Seed → Seed → Type 0
-  Same x y = No_difference (shown ci bs x) (shown ci bs y)
-
-  -- A silent move doesn't count, on the one side or on the other.
-  pub move-left : (s : State) (x : Moved) (y : Seed) → free_move ci bs s ≡ x → Same (told x) y → Same ([], going s) y
-  move-left s x y e h = (way-left s x y e h.0, way-right s y x e h.1)
-
-  pub move-right : (s : State) (x : Seed) (y : Moved) → free_move ci bs s ≡ y → Same x (told y) → Same x ([], going s)
-  move-right s x y e h = (way-right s x y e h.0, way-left s y x e h.1)
-
-  -- Ends that no caller can tell apart.
-  pub ended-same : (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2 → Same (told (stopped r m)) (told (stopped r m2))
-  ended-same r m m2 p = (way-ended r m m2 p, way-ended r m2 m (sym p))
-
-  -- **Two bodies that call the same thing in the same process, and between which there is no difference after any answer, have none, whatever the callee does.**
-  pub same-call : {f : Value} {vs : List Value} {k i j n : ℕ} {fr gr : Frame} {d e : Dest} {into onto : Value → Frame}
-      → Calls_out f vs k i fr d into → Calls_out f vs j n gr e onto → (w : ℕ)
-      → ((v : Value) (q : Process) → Same ([], going (stands k (suc i) (into v) (hushed_process q) w)) ([], going (stands j (suc n) (onto v) (hushed_process q) w)))
-      → (p : Process) → Same ([], going (stands k i fr p w)) ([], going (stands j n gr p w))
-  same-call one two w goes-on p = (way-call one two w (λ v q. (goes-on v q).0) p, way-call two one w (λ v q. (goes-on v q).1) p)
 
 -- ---- A call in real code
 
@@ -266,93 +112,3 @@ value-call bs c g xs m f vs rg rxs kw th nm = rw (kw, th, nm, rg) (elim (b.built
       | some n ↦ ready_m (bind (traverse (read_m c) xs) (λ vs. invoke n vs))
       | none ↦ elim (fn_of f) [ | some dl ↦ cond (has_bodies bs) (bind (traverse (read_m c) xs) (λ vs. s_apply bs dl f vs)) (throw unsupported) | none ↦ throw unsupported ]
     ]
-
--- ---- `f(f(x))`, and `y = f(x); f(y)`
-
--- What Verne lowers `twice(f, x) = f(f(x))` to, and the same with a name in between.
-abbrev pub NESTED : Option ℕ → CodeInfo
-NESTED at = record { code = [ atom (slot 2), atom (slot 2), atom (slot 3), call [ ssa 2, ssa 3 ], call [ ssa 1, ssa 4 ], ret (ssa 5) ];
-  slotnames = [ bytes "#self#", bytes "f", bytes "x" ]; nargs = 3; isva = false; site = at }
-
-abbrev pub NAMED : Option ℕ → CodeInfo
-NAMED at = record { code = [ newvar 4, atom (slot 2), atom (slot 3), call [ ssa 2, ssa 3 ], assign (to_slot 4) (rhs_atom (ssa 4)), atom (slot 2), atom (slot 4), call [ ssa 6, ssa 7 ], ret (ssa 8) ];
-  slotnames = [ bytes "#self#", bytes "f", bytes "x", bytes "y" ]; nargs = 3; isva = false; site = at }
-
-mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) {k j : ℕ} {at at2 : Option ℕ} (here : code_at ci bs k ≡ some (NESTED at)) (there : code_at ci bs j ≡ some (NAMED at2)) (self f x : Value) (w : ℕ) where
-  abbrev V : Type 0
-  V = Option Value
-  abbrev A : ℕ → (a b c d e : V) → Process → State
-  A pc a b c d e p = stands ci bs k pc (record { slots = [ some self, some f, some x ]; values = [ a, b, c, d, e, none ]; handlers = [] }) (hushed_process p) w
-  abbrev B : ℕ → (y b c d g h i : V) → Process → State
-  B pc y b c d g h i p = stands ci bs j pc (record { slots = [ some self, some f, some x, y ]; values = [ none, b, c, d, none, g, h, i, none ]; handlers = [] }) (hushed_process p) w
-
-  -- The second call answered: each returns.
-  returns : (y v : Value) (p : Process) → Same ci bs ([], going (A 6 (some f) (some f) (some x) (some y) (some v) p)) ([], going (B 9 (some y) (some f) (some x) (some y) (some f) (some y) (some v) p))
-  returns y v p =
-    let s = A 6 (some f) (some f) (some x) (some y) (some v) p in
-    let u = B 9 (some y) (some f) (some x) (some y) (some f) (some y) (some v) p in
-    move-left ci bs s (stopped (finished (ok v)) (State.m s)) ([], going u) (rw (here) refl)
-      (move-right ci bs u (told (stopped (finished (ok v)) (State.m s))) (stopped (finished (ok v)) (State.m u)) (rw (there) refl) (ended-same ci bs (finished (ok v)) (State.m s) (State.m u) refl))
-
-  -- The second call, `f(y)`: in the one, `y` is where the first call left it; in the other it has a name.
-  second : (y : Value) (p : Process)
-      → Same ci bs ([], going (A 5 (some f) (some f) (some x) (some y) none p)) ([], going (B 8 (some y) (some f) (some x) (some y) (some f) (some y) none p))
-  second y p =
-    let a = calls-out ci bs {f = f} {vs = y ∷ []} {k = k} {i = 5} {fr = Machine.frame (State.m (A 5 (some f) (some f) (some x) (some y) none p))} {d = to_ssa 5}
-      {into = λ v. Machine.frame (State.m (A 6 (some f) (some f) (some x) (some y) (some v) p))} (NESTED at) (call [ ssa 1, ssa 4 ]) here refl
-      (λ q z. ap (λ r. bind_step r (on_called (to_ssa 5))) (value-call bs (NESTED at) (ssa 1) [ ssa 4 ] _ f (y ∷ []) refl refl refl refl refl)) (λ v q z. refl) refl in
-    let b = calls-out ci bs {f = f} {vs = y ∷ []} {k = j} {i = 8} {fr = Machine.frame (State.m (B 8 (some y) (some f) (some x) (some y) (some f) (some y) none p))} {d = to_ssa 8}
-      {into = λ v. Machine.frame (State.m (B 9 (some y) (some f) (some x) (some y) (some f) (some y) (some v) p))} (NAMED at2) (call [ ssa 6, ssa 7 ]) there refl
-      (λ q z. ap (λ r. bind_step r (on_called (to_ssa 8))) (value-call bs (NAMED at2) (ssa 6) [ ssa 7 ] _ f (y ∷ []) refl refl refl refl refl)) (λ v q z. refl) refl in
-    same-call ci bs a b w (λ v q. returns y v q) (hushed_process p)
-
-  -- Between the calls the longer one has three steps of its own.
-  between : (y : Value) (p : Process)
-      → Same ci bs ([], going (A 5 (some f) (some f) (some x) (some y) none p)) ([], going (B 5 none (some f) (some x) (some y) none none none p))
-  between y p =
-    let one = A 5 (some f) (some f) (some x) (some y) none p in
-    let b5 = B 5 none (some f) (some x) (some y) none none none p in
-    let b6 = B 6 (some y) (some f) (some x) (some y) none none none p in
-    let b7 = B 7 (some y) (some f) (some x) (some y) (some f) none none p in
-    let b8 = B 8 (some y) (some f) (some x) (some y) (some f) (some y) none p in
-    move-right ci bs b5 ([], going one) (going b6) (rw (there) refl)
-      (move-right ci bs b6 ([], going one) (going b7) (rw (there) refl)
-        (move-right ci bs b7 ([], going one) (going b8) (rw (there) refl) (second y p)))
-
-  first : (p : Process) → Same ci bs ([], going (A 4 (some f) (some f) (some x) none none p)) ([], going (B 4 none (some f) (some x) none none none none p))
-  first p =
-    let a = calls-out ci bs {f = f} {vs = x ∷ []} {k = k} {i = 4} {fr = Machine.frame (State.m (A 4 (some f) (some f) (some x) none none p))} {d = to_ssa 4}
-      {into = λ v. Machine.frame (State.m (A 5 (some f) (some f) (some x) (some v) none p))} (NESTED at) (call [ ssa 2, ssa 3 ]) here refl
-      (λ q z. ap (λ r. bind_step r (on_called (to_ssa 4))) (value-call bs (NESTED at) (ssa 2) [ ssa 3 ] _ f (x ∷ []) refl refl refl refl refl)) (λ v q z. refl) refl in
-    let b = calls-out ci bs {f = f} {vs = x ∷ []} {k = j} {i = 4} {fr = Machine.frame (State.m (B 4 none (some f) (some x) none none none none p))} {d = to_ssa 4}
-      {into = λ v. Machine.frame (State.m (B 5 none (some f) (some x) (some v) none none none p))} (NAMED at2) (call [ ssa 2, ssa 3 ]) there refl
-      (λ q z. ap (λ r. bind_step r (on_called (to_ssa 4))) (value-call bs (NAMED at2) (ssa 2) [ ssa 3 ] _ f (x ∷ []) refl refl refl refl refl)) (λ v q z. refl) refl in
-    same-call ci bs a b w (λ v q. between v q) (hushed_process p)
-
-  twice : (p : Process) → Same ci bs ([], going (A 1 none none none none none p)) ([], going (B 1 none none none none none none none p))
-  twice p =
-    let a1 = A 1 none none none none none p in
-    let a2 = A 2 (some f) none none none none p in
-    let a3 = A 3 (some f) (some f) none none none p in
-    let a4 = A 4 (some f) (some f) (some x) none none p in
-    let b1 = B 1 none none none none none none none p in
-    let b2 = B 2 none none none none none none none p in
-    let b3 = B 3 none (some f) none none none none none p in
-    let b4 = B 4 none (some f) (some x) none none none none p in
-    move-left ci bs a1 (going a2) ([], going b1) (rw (here) refl)
-      (move-left ci bs a2 (going a3) ([], going b1) (rw (here) refl)
-        (move-left ci bs a3 (going a4) ([], going b1) (rw (here) refl)
-          (move-right ci bs b1 ([], going a4) (going b2) (rw (there) refl)
-            (move-right ci bs b2 ([], going a4) (going b3) (rw (there) refl)
-              (move-right ci bs b3 ([], going a4) (going b4) (rw (there) refl) (first p))))))
-
-  -- **`f(f(x))` for `y = f(x); f(y)`, in any program:** whatever `f` is, and whether it returns, throws, prints or never ends; whatever `x` is, and whoever
-  -- called.
-  pub nested-for-named : (p : Process) (cs : List Suspended) → No_difference
-      (meaning ci bs (quiet (just_called k (NESTED at) [ self, f, x ] p w cs)))
-      (meaning ci bs (quiet (just_called j (NAMED at2) [ self, f, x ] p w cs)))
-  unfolding native.List.replicate
-  nested-for-named p cs =
-    let s : State = quiet (just_called k (NESTED at) [ self, f, x ] p w cs) in
-    let u : State = quiet (just_called j (NAMED at2) [ self, f, x ] p w cs) in
-    stand-in ci bs s u refl (twice p)

@@ -1,0 +1,534 @@
+-- One program, run with two tables of method bodies (RFC 02): the program's own, and an engine's.
+--
+-- The tables agree on all that a call and its error reports read of a body (`Same_header`): how many arguments it takes, where it is defined, and what its
+-- parameters are called. The code may differ.
+--
+-- - `applied-both`: dispatch chooses the same method, or fails with the same words. `move-near`: a move from the same code comes to the same state, or to
+--   the same call.
+-- - `like-near`, **`same-code`:** so the same code means the same under both, with its calls left open.
+-- - `Two`, `two-call`: a body under the one and a body under the other, that call the same value on the same arguments and are alike after any answer.
+-- - **`replaced`:** if the tables differ in one entry, and there the two bodies are alike, then all that the program shows with the one, it shows with the
+--   other, at all calls of that method. (For "no difference", ask it both ways: `Replaced.antt`.)
+from Prim.Native.Nat use ◌-◌, ℕ, suc, zero, ◌≤◌, ◌^◌
+from native.Bool use ltb, leb, eqb
+from native.List use drop, get_elem?, length, length-append, length-take, take
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use of_list, ok, thrown, tuple, Value, Exception, method_ambiguity, method_candidates, unsupported
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, bind_step, map_step
+from Rattle.types.types use Node, Decl
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, assign, call, define_method, rhs_atom, rhs_call
+use Rattle.eval.specs.Builtins as b
+from Rattle.eval.specs.Monad use MS, throw, bind, traverse
+use Rattle.eval.specs.Closest as cl
+use Rattle.eval.specs.Ambiguity as am
+use Rattle.eval.specs.Define as d
+use Rattle.dispatch.specs as dp
+use Rattle.types.specs.Sets as ss
+from RattleTrees.Tree use root, step
+from RattleTrees.Proofs.Tree use root-node
+from Rattle.eval.specs.Meaning use free_move, meaning, hushed, hushed_process, Seed, told, trace_of
+from Rattle.eval.specs.Lemmas.Machine use lifted
+from Rattle.eval.specs.Lemmas.Bodies use alone, back, Ended, Open, open-call, open-ended, open-event, open-move, opened, begun
+from Rattle.eval.specs.Lemmas.Respects use Like, Node_like, programs
+from Rattle.eval.specs.Lemmas.StandIn use Alike, Shows_like, just_called
+from Rattle.eval.specs.Lemmas.Callees use asked, asks, bare_frame, called, Calls_out, mach, stands, uncaught-in
+from native.Decide use ℕ_discrete
+from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous
+from Rattle.eval.specs.Process use Event, Process, Defs, set_defs
+from Rattle.eval.specs.EvalIr use Frame, Machine, Called, ready, enter, s_apply, entry_frame, args_for, by_name, call_type, catch_in, code_at, Control, define_m, deliver, depth, Dest, isva_at, going, jump, next, out_of_fuel, finished, Result, resumed, returned, returned_to, suspend, under, moved, Moved, on_called, plain, plain_m, quiet, raise, runner, SControl, s_call, s_step, State, step_with, stmt_at, stopped, Suspended, to_place, to_ssa, fn_of, has_bodies, invoke, is_kwcall, read_m, ready_m, s_call_with, s_user_call, throws, fn_name, is_inst, is_typ, lacks_ctors, with_process
+
+-- What a call and its error reports read of a method's body: all but its code and its other variables.
+abbrev pub Same_header : CodeInfo → CodeInfo → Type 0
+Same_header a b = (CodeInfo.nargs a ≡ CodeInfo.nargs b) × (CodeInfo.isva a ≡ CodeInfo.isva b) × (CodeInfo.site a ≡ CodeInfo.site b) × (am.param_names a ≡ am.param_names b)
+
+-- Two tables' entries at one place.
+abbrev pub Pair : Option CodeInfo → Option CodeInfo → Type 0
+Pair (some a) (some b) = Same_header a b
+Pair none none = Unit
+Pair (some a) none = ⊥
+Pair none (some b) = ⊥
+
+mod _ (l1 l2 : List CodeInfo) (pairs : (i : ℕ) → Pair (get_elem? l1 i) (get_elem? l2 i)) where
+  site-pair : (a b : Option CodeInfo) → Pair a b → elim a [ | some ci ↦ am.site_of (CodeInfo.site ci) | none ↦ 0 ] ≡ elim b [ | some ci ↦ am.site_of (CodeInfo.site ci) | none ↦ 0 ]
+  site-pair (some a) (some b) h = ap am.site_of h.2
+  site-pair none none h = refl
+  site-pair (some a) none h = absurd h
+  site-pair none (some b) h = absurd h
+
+  site-same : (e : Entry) → cl.site_at l1 e ≡ cl.site_at l2 e
+  site-same e = site-pair (get_elem? l1 (Entry.method e)) (get_elem? l2 (Entry.method e)) (pairs (Entry.method e))
+
+  scored-same : (store : List Node) (ds : List Decl) (f : List ℕ) (w c0 : ℕ) (ts : List ℕ) (es : List Entry) → cl.scored store ds l1 f w c0 ts es ≡ cl.scored store ds l2 f w c0 ts es
+  scored-same store ds f w c0 ts [] = refl
+  scored-same store ds f w c0 ts (e ∷ es) = grind_qf (site-same e, scored-same store ds f w c0 ts es)
+
+  closest-same : (store : List Node) (ds : List Decl) (table : List Entry) (f : List ℕ) (w ct : ℕ) → cl.closest store ds table l1 f w ct ≡ cl.closest store ds table l2 f w ct
+  closest-same store ds table f w ct = elim (cl.split_tuple (get_elem? store ct)) as (λ o. cl.split_tuple (get_elem? store ct) ≡ o → cl.closest store ds table l1 f w ct ≡ cl.closest store ds table l2 f w ct) [
+    | some cp ↦ λ e. rw (e) (ap (cl.ranked (length cp.1)) (scored-same store ds f w cp.0 cp.1 table))
+    | none ↦ λ e. rw (e) refl
+  ] refl
+
+  -- One candidate's text and site, by its body.
+  abbrev told_of : List Node → List Decl → List ℕ → Entry → Option CodeInfo → List ℕ × ℕ
+  told_of store ds f e o = elim o [
+    | some ci ↦ (f ++ bytes "(" ++ am.params_text store ds (am.param_names ci) (am.tuple_args (get_elem? store (Entry.sig e))) ++ bytes ")", am.site_of (CodeInfo.site ci))
+    | none ↦ (f ++ bytes "()", 0)
+  ]
+  candidate-pair : (store : List Node) (ds : List Decl) (f : List ℕ) (e : Entry) (a b : Option CodeInfo) → Pair a b → told_of store ds f e a ≡ told_of store ds f e b
+  candidate-pair store ds f e (some a) (some b) h = rw (h.2, h.3) refl
+  candidate-pair store ds f e none none h = refl
+  candidate-pair store ds f e (some a) none h = absurd h
+  candidate-pair store ds f e none (some b) h = absurd h
+
+  candidates-same : (store : List Node) (ds : List Decl) (table : List Entry) (f is : List ℕ) → am.candidates store ds table l1 f is ≡ am.candidates store ds table l2 f is
+  candidates-same store ds table f [] = refl
+  candidates-same store ds table f (i ∷ is) =
+    let one : am.candidate store ds table l1 f i ≡ am.candidate store ds table l2 f i =
+      elim (get_elem? table i) as (λ o. get_elem? table i ≡ o → am.candidate store ds table l1 f i ≡ am.candidate store ds table l2 f i) [
+        | some e ↦ λ z. rw (z) (candidate-pair store ds f e (get_elem? l1 (Entry.method e)) (get_elem? l2 (Entry.method e)) (pairs (Entry.method e)))
+        | none ↦ λ z. rw (z) refl
+      ] refl in
+    ap (λ c. c ∷ am.candidates store ds table l1 f is) one ∙ ap (λ cs. am.candidate store ds table l2 f i ∷ cs) (candidates-same store ds table f is)
+
+  ambiguity-same : (store : List Node) (ds : List Decl) (table : List Entry) (f app : List ℕ) → am.ambiguity store ds table l1 f app ≡ am.ambiguity store ds table l2 f app
+  ambiguity-same store ds table f app =
+    let cs = am.unbeaten store ds table app app in
+    elim (am.sigs_of table cs) as (λ o. am.sigs_of table cs ≡ o → am.ambiguity store ds table l1 f app ≡ am.ambiguity store ds table l2 f app) [
+      | [] ↦ λ e. rw (e, candidates-same store ds table f cs) refl
+      | h ∷ hs ↦ λ e. rw (e, candidates-same store ds table f cs) refl
+    ] refl
+
+  -- ---- A call, under both
+
+  -- **What a call comes to, under both:** the same answer or the same exception; or the same method entered, on the same arguments, each table's body in its own frame.
+  abbrev pub Entered : Called → Called → Type 0
+  Entered (ready v) (ready v2) = v ≡ v2
+  Entered (enter k fr) (enter k2 fr2) = (e : ℕ) × (a : CodeInfo) × (b : CodeInfo) × (vs : List Value) × (length vs ≡ CodeInfo.nargs a) × (get_elem? l1 e ≡ some a) × (get_elem? l2 e ≡ some b)
+    × (k ≡ suc e) × (k2 ≡ suc e) × (fr ≡ entry_frame a vs) × (fr2 ≡ entry_frame b vs)
+  Entered (ready v) (enter k fr) = ⊥
+  Entered (enter k fr) (ready v) = ⊥
+
+  abbrev pub Comes_to : Step Exception Called → Step Exception Called → Type 0
+  Comes_to (done c) (done c2) = Entered c c2
+  Comes_to (stop y) (stop y2) = y ≡ y2
+  Comes_to (done c) (stop y) = ⊥
+  Comes_to (stop y) (done c) = ⊥
+
+  abbrev pub Both : Step Exception Called × Machine → Step Exception Called × Machine → Type 0
+  Both r r2 = (r.1 ≡ r2.1) × Comes_to r.0 r2.0
+
+  args-same : (a b : CodeInfo) → Same_header a b → (vs : List Value) → args_for a vs ≡ args_for b vs
+  args-same a b h vs = rw (h.0, h.1) refl
+
+  -- A body gets as many arguments as it takes.
+  args-length : (c : CodeInfo) (vs xs : List Value) → args_for c vs ≡ some xs → suc (length xs) ≡ CodeInfo.nargs c
+  args-length c vs xs = elim (CodeInfo.isva c) as (λ v. CodeInfo.isva c ≡ v → Goal) [
+      | false ↦ λ va. elim (eqb (CodeInfo.nargs c) (suc (length vs))) as (λ t. eqb (CodeInfo.nargs c) (suc (length vs)) ≡ t → Goal) [
+          | true ↦ λ t e.
+              let z : some vs ≡ some xs = rw (va, t) at e in
+              let same : xs ≡ vs = cc only (z) in
+              let n : CodeInfo.nargs c ≡ suc (length vs) = grind (t) in
+              ap (λ l. suc (length l)) same ∙ sym n
+          | false ↦ λ t e. absurd (cc only (rw (va, t) at e))
+        ] refl
+      | true ↦ λ va. elim (leb 2 (CodeInfo.nargs c) && leb (CodeInfo.nargs c - 2) (length vs)) as (λ t. (leb 2 (CodeInfo.nargs c) && leb (CodeInfo.nargs c - 2) (length vs)) ≡ t → Goal) [
+          | true ↦ λ t e.
+              let l = take (CodeInfo.nargs c - 2) vs in
+              let r = tuple (of_list (drop (CodeInfo.nargs c - 2) vs)) ∷ [] in
+              let z : some (l ++ r) ≡ some xs = rw (va, t) at e in
+              let same : xs ≡ l ++ r = cc only (z) in
+              let le : 2 ≤ CodeInfo.nargs c = grind (t) in
+              let le2 : CodeInfo.nargs c - 2 ≤ length vs = grind (t) in
+              ap (λ l. suc (length l)) same ∙ omega (length-append l r, length-take (CodeInfo.nargs c - 2) vs, le, le2)
+          | false ↦ λ t e. absurd (cc only (rw (va, t) at e))
+        ] refl
+    ] refl
+    where
+      Goal : Type 0
+      Goal = args_for c vs ≡ some xs → suc (length xs) ≡ CodeInfo.nargs c
+
+  -- The body that dispatch chose.
+  body-both : (e : ℕ) (m2 : Machine) (fv : Value) (vs : List Value) (a b : Option CodeInfo) → get_elem? l1 e ≡ a → get_elem? l2 e ≡ b → Pair a b
+      → Both (elim a [ | some body ↦ elim (args_for body vs) [ | some xs ↦ (done (enter (suc e) (entry_frame body (fv ∷ xs))), m2) | none ↦ (stop unsupported, m2) ] | none ↦ (stop unsupported, m2) ])
+             (elim b [ | some body ↦ elim (args_for body vs) [ | some xs ↦ (done (enter (suc e) (entry_frame body (fv ∷ xs))), m2) | none ↦ (stop unsupported, m2) ] | none ↦ (stop unsupported, m2) ])
+  body-both e m2 fv vs (some a) (some b) p q h = subst (λ y. Both (enters a (args_for a vs)) (enters b y)) (args-same a b h vs) (same (args_for a vs) refl)
+    where
+      enters : CodeInfo → Option (List Value) → Step Exception Called × Machine
+      enters c o = elim o [ | some xs ↦ (done (enter (suc e) (entry_frame c (fv ∷ xs))), m2) | none ↦ (stop unsupported, m2) ]
+      same : (o : Option (List Value)) → args_for a vs ≡ o → Both (enters a o) (enters b o)
+      same (some xs) z = (refl, (e, a, b, fv ∷ xs, args-length a vs xs z, p, q, refl, refl, refl, refl))
+      same none z = (refl, refl)
+  body-both e m2 fv vs none none p q h = (refl, refl)
+  body-both e m2 fv vs (some a) none p q h = absurd h
+  body-both e m2 fv vs none (some b) p q h = absurd h
+
+  one_of : (c : Bool) (y y2 : Exception) (m m2 : Machine) → Both (cond c (stop y, m) (stop y2, m2)) (cond c (stop y, m) (stop y2, m2))
+  one_of true y y2 m m2 = (refl, refl)
+  one_of false y y2 m m2 = (refl, refl)
+
+  applied-both : (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) → Both (s_apply (some l1) dl fv vs m) (s_apply (some l2) dl fv vs m)
+  applied-both dl fv vs m =
+    let p = Machine.process m in
+    let defs = Process.defs p in
+    let ty = call_type (Defs.store defs) fv vs in
+    let m2 = with_process (set_defs (d.with_store ty.0 defs) p) m in
+    let Goal = Both (s_apply (some l1) dl fv vs m) (s_apply (some l2) dl fv vs m) in
+    elim ty.1 as (λ o. ty.1 ≡ o → Goal) [
+      | none ↦ λ e1. rw (e1) (refl, refl)
+      | some ct ↦ λ e1. elim (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0) as (λ o. (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0) ≡ o → Goal) [
+          | false ↦ λ e2. rw (e1, e2) (refl, refl)
+          | true ↦ λ e2. elim (dp.dispatch ty.0 (Defs.decls defs) (Defs.table defs) (Machine.world m) ct) as (λ o. dp.dispatch ty.0 (Defs.decls defs) (Defs.table defs) (Machine.world m) ct ≡ o → Goal) [
+              | Runs k ↦ λ e3. elim (get_elem? (Defs.table defs) k) as (λ o. get_elem? (Defs.table defs) k ≡ o → Goal) [
+                  | some e ↦ λ e4. rw (e1, e2, e3, e4) (body-both (Entry.method e) m2 fv vs _ _ refl refl (pairs (Entry.method e)))
+                  | none ↦ λ e4. rw (e1, e2, e3, e4) (refl, refl)
+                ] refl
+              | NoMethod ↦ λ e3.
+                  let F : List (List ℕ × ℕ) → Step Exception Called × Machine = λ cs.
+                    cond (is_inst fv || (is_typ fv && lacks_ctors ty.0 (Defs.decls defs) dl (eqb (length cs) 0))) (stop unsupported, m2) (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2) in
+                  rw (e1, e2, e3) (subst (λ cs. Both (F (cl.closest ty.0 (Defs.decls defs) (Defs.table defs) l1 (fn_name fv) (Machine.world m) ct)) (F cs))
+                    (closest-same ty.0 (Defs.decls defs) (Defs.table defs) (fn_name fv) (Machine.world m) ct) (one_of _ _ _ _ _))
+              | Ambiguous a ↦ λ e3.
+                  let F : List Node × List (List ℕ × ℕ) × List ℕ → Step Exception Called × Machine = λ r.
+                    cond (is_inst fv) (stop unsupported, m2) (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (set_defs (d.with_store r.0 defs) p) m) in
+                  rw (e1, e2, e3) (subst (λ r. Both (F (am.ambiguity ty.0 (Defs.decls defs) (Defs.table defs) l1 (fn_name fv) a)) (F r))
+                    (ambiguity-same ty.0 (Defs.decls defs) (Defs.table defs) (fn_name fv) a) (one_of _ _ _ _ _))
+            ] refl
+        ] refl
+    ] refl
+
+  -- ---- A statement, under both
+
+  ready-both : (r : Step Exception Value) (m : Machine) → Both (map_step ready r, m) (map_step ready r, m)
+  ready-both (done v) m = (refl, refl)
+  ready-both (stop y) m = (refl, refl)
+
+  then-both : {A : Type 0} (r : Step Exception A × Machine) (f g : A → MS Machine Called) → ((a : A) (m : Machine) → Both (f a m) (g a m)) → Both (bind_step r f) (bind_step r g)
+  then-both (done a, m) f g h = h a m
+  then-both (stop y, m) f g h = (refl, refl)
+
+  user-both : (c : CodeInfo) (g : Operand) (args : List Operand) (m : Machine) → Both (s_user_call (some l1) c g args m) (s_user_call (some l2) c g args m)
+  user-both c g args m = then-both (read_m c g m) _ _ (λ fv m. elim (b.builtin_of fv) as (λ o. b.builtin_of fv ≡ o → Both (called (some l1) fv m) (called (some l2) fv m)) [
+      | some n ↦ λ e. rw (e) (ready-both _ _)
+      | none ↦ λ e. elim (fn_of fv) as (λ o. fn_of fv ≡ o → Both (called (some l1) fv m) (called (some l2) fv m)) [
+          | some dl ↦ λ q. rw (e, q) (then-both (traverse (read_m c) args m) _ _ (λ vs m. applied-both dl fv vs m))
+          | none ↦ λ q. rw (e, q) (refl, refl)
+        ] refl
+    ] refl)
+    where
+      called : Option (List CodeInfo) → Value → MS Machine Called
+      called bs fv = elim (b.builtin_of fv) [
+        | some n ↦ ready_m (bind (traverse (read_m c) args) (λ vs. invoke n vs))
+        | none ↦ elim (fn_of fv) [
+            | some dl ↦ cond (has_bodies bs) (bind (traverse (read_m c) args) (λ vs. s_apply bs dl fv vs)) (throw unsupported)
+            | none ↦ throw unsupported
+          ]
+      ]
+
+  -- The same choice under both.
+  pick : (c : Bool) (k k2 l l2 : MS Machine Called) (m : Machine) → Both (k m) (k2 m) → Both (l m) (l2 m) → Both (cond c k l m) (cond c k2 l2 m)
+  pick true k k2 l l2 m h i = h
+  pick false k k2 l l2 m h i = i
+
+  called-both : (c : CodeInfo) (xs : List Operand) (m : Machine) → Both (s_call_with (some l1) c xs m) (s_call_with (some l2) c xs m)
+  called-both c [] m = (refl, refl)
+  called-both c (g ∷ args) m =
+    pick (is_kwcall g) _ _ _ _ m (ready-both _ _)
+      (pick (throws g args) _ _ _ _ m (ready-both _ _)
+        (pick (by_name g) _ _ _ _ m (ready-both _ _) (user-both c g args m)))
+
+  -- **What a statement's step gives under both:** the same, and no call; or a call of the same method on the same arguments, each table's body in its own frame.
+  abbrev pub No_call : Step Exception SControl → Type 0
+  No_call (done (plain c)) = Unit
+  No_call (done (s_call k fr d)) = ⊥
+  No_call (stop y) = Unit
+
+  abbrev pub Stepped : Step Exception SControl × Machine → Step Exception SControl × Machine → Type 0
+  Stepped r r2 = ((r ≡ r2) × No_call r.0)
+    ⊎ ((e : ℕ) × (a : CodeInfo) × (b : CodeInfo) × (vs : List Value) × (d : Dest) × (m : Machine) × (length vs ≡ CodeInfo.nargs a) × (get_elem? l1 e ≡ some a) × (get_elem? l2 e ≡ some b)
+      × (r ≡ (done (s_call (suc e) (entry_frame a vs) d), m)) × (r2 ≡ (done (s_call (suc e) (entry_frame b vs) d), m)))
+
+  plain-both : (r : Step Exception Control × Machine) → Stepped (map_step plain r.0, r.1) (map_step plain r.0, r.1)
+  plain-both (done c, m) = inl (refl, tt)
+  plain-both (stop y, m) = inl (refl, tt)
+
+  on-both : (r r2 : Step Exception Called × Machine) (d : Dest) → Both r r2 → Stepped (bind_step r (on_called d)) (bind_step r2 (on_called d))
+  on-both (done (ready v), m) (done (ready v2), m2) d h =
+    subst (λ q. Stepped (on_called d (ready v) m) (on_called d (ready v2) q)) h.0 (subst (λ w. Stepped (on_called d (ready v) m) (on_called d (ready w) m)) h.1 (plain-both (deliver d v m)))
+  on-both (done (enter k fr), m) (done (enter k2 fr2), m2) d (p, (e, a, b, vs, len, ga, gb, ka, kb, fa, fb)) = inr (e, a, b, vs, d, m, len, ga, gb, rw (ka, fa) refl, rw (kb, fb, sym p) refl)
+  on-both (stop y, m) (stop y2, m2) d h = rw (h.0, h.1) (inl (refl, tt))
+  on-both (done (ready v), m) (done (enter k fr), m2) d h = absurd h.1
+  on-both (done (enter k fr), m) (done (ready v), m2) d h = absurd h.1
+  on-both (done c, m) (stop y, m2) d h = absurd h.1
+  on-both (stop y, m) (done c, m2) d h = absurd h.1
+
+  isva-pair : (a b : Option CodeInfo) → Pair a b → elim a [ | some ci ↦ CodeInfo.isva ci | none ↦ false ] ≡ elim b [ | some ci ↦ CodeInfo.isva ci | none ↦ false ]
+  isva-pair (some a) (some b) h = h.1
+  isva-pair none none h = refl
+  isva-pair (some a) none h = absurd h
+  isva-pair none (some b) h = absurd h
+
+  step-both : (c : CodeInfo) (i : ℕ) (st : Stmt) (m : Machine) → Stepped (s_step (some l1) c i st m) (s_step (some l2) c i st m)
+  step-both c i (call xs) m = on-both _ _ (to_ssa i) (called-both c xs m)
+  step-both c i (assign t (rhs_call xs)) m = on-both _ _ (to_place t) (called-both c xs m)
+  step-both c i (assign t (rhs_atom x)) m = on-both _ _ (to_place t) (ready-both _ _)
+  step-both c i (define_method f ts j) m =
+    subst (λ v. Stepped (plain_m (define_m c f ts j (isva_at (some l1) j)) m) (plain_m (define_m c f ts j v) m)) (isva-pair _ _ (pairs j)) (plain-both (define_m c f ts j (isva_at (some l1) j) m))
+  step-both c i st m = plain-both (step_with (runner (some l1) depth 0) (some l1) c i st m)
+
+  -- ---- A move, under both
+
+  -- A callee's first state under both.
+  abbrev pub Callee : State → State → Type 0
+  Callee s s2 = (e : ℕ) × (a : CodeInfo) × (b : CodeInfo) × (vs : List Value) × (p : Process) × (w : ℕ) × (length vs ≡ CodeInfo.nargs a) × (get_elem? l1 e ≡ some a) × (get_elem? l2 e ≡ some b)
+    × (s ≡ alone (quiet (just_called (suc e) a vs p w []))) × (s2 ≡ alone (quiet (just_called (suc e) b vs p w [])))
+
+  -- **What one activation of code `k` comes to by a move, under both:** the same state; ends that are alike; or matching callees, with the same caller waiting.
+  abbrev pub Near : ℕ → Moved → Moved → Type 0
+  Near k (going s) (going s2) = ((s ≡ s2) × (State.callers s ≡ []) × (State.code s ≡ k))
+    ⊎ ((c : Suspended) × (Suspended.code c ≡ k) × (State.callers s ≡ c ∷ []) × (State.callers s2 ≡ c ∷ []) × (trace_of (State.m s) ≡ trace_of (State.m s2)) × Callee (alone (quiet s)) (alone (quiet s2)))
+  Near k (stopped r m) (stopped r2 m2) = Alike (r, m) (r2, m2)
+  Near k (going s) (stopped r m) = ⊥
+  Near k (stopped r m) (going s) = ⊥
+
+  mod _ (ci : CodeInfo) where
+    -- What the machine makes of a statement's step, with no caller below.
+    abbrev after : Option (List CodeInfo) → ℕ → ℕ → Step Exception SControl × Machine → Moved
+    after bs k i r = elim r.0 [ | done sc ↦ moved 1 ci bs k i 0 [] sc r.1 | stop y ↦ raise k 0 [] y r.1 ]
+    abbrev at_home : ℕ → ℕ → ℕ → Machine → State
+    at_home k i f m = record { code = k; pc = i; fuel = f; m = m; callers = [] }
+
+    raise-near : (k : ℕ) (y : Exception) (m : Machine) → Near k (raise k 0 [] y m) (raise k 0 [] y m)
+    raise-near k y m = elim (catch_in y m).0 as (λ o. (catch_in y m).0 ≡ o → Near k (raise k 0 [] y m) (raise k 0 [] y m)) [
+      | done l ↦ λ e. rw (e) (inl (refl, refl, refl))
+      | stop z ↦ λ e. rw (e) (refl, refl)
+    ] refl
+
+    after-near : (k i : ℕ) (r r2 : Step Exception SControl × Machine) → Stepped r r2 → Near k (after (some l1) k i r) (after (some l2) k i r2)
+    after-near k i r r2 (inl (e, q)) = subst (λ x. Near k (after (some l1) k i r) (after (some l2) k i x)) e (quiet_step r q)
+      where
+        quiet_step : (r : Step Exception SControl × Machine) → No_call r.0 → Near k (after (some l1) k i r) (after (some l2) k i r)
+        quiet_step (done (plain next), m) q = inl (refl, refl, refl)
+        quiet_step (done (plain (jump l)), m) q = inl (refl, refl, refl)
+        quiet_step (done (plain (returned v)), m) q = (refl, refl)
+        quiet_step (done (s_call j fr d), m) q = absurd q
+        quiet_step (stop y, m) q = raise-near k y m
+    after-near k i r r2 (inr (e, a, b, vs, d, m, len, ga, gb, ra, rb)) =
+      rw (ra, rb, ga, gb) (inr (suspend k i 0 m d, refl, refl, refl, refl, (e, a, b, vs, Machine.process m, Machine.world m, len, ga, gb, refl, refl)))
+
+    move-near : (k i f : ℕ) (m : Machine) → code_at ci (some l1) k ≡ code_at ci (some l2) k → Near k (free_move ci (some l1) (at_home k i f m)) (free_move ci (some l2) (at_home k i f m))
+    move-near k i f m same = elim (code_at ci (some l1) k) as (λ o. code_at ci (some l1) k ≡ o → Near k (free_move ci (some l1) (at_home k i f m)) (free_move ci (some l2) (at_home k i f m))) [
+      | none ↦ λ e. rw (e, sym same ∙ e) (raise-near k unsupported m)
+      | some c ↦ λ e. elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → Near k (free_move ci (some l1) (at_home k i f m)) (free_move ci (some l2) (at_home k i f m))) [
+          | none ↦ λ q. rw (e, sym same ∙ e, q) (raise-near k unsupported m)
+          | some st ↦ λ q. rw (e, sym same ∙ e, q) (after-near k i _ _ (step-both c i st m))
+        ] refl
+    ] refl
+
+    -- A caller goes on with any ending in the same way, whatever frame the callee left.
+    back-near : (k : ℕ) (c : Suspended) → Suspended.code c ≡ k → (x y : Ended) → Alike x y → Near k (lifted (c ∷ []) (stopped x.0 x.1)) (lifted (c ∷ []) (stopped y.0 y.1))
+    back-near k c h (r, m) (r2, m2) (e, p) = subst (λ r2. Near k (lifted (c ∷ []) (stopped r m)) (lifted (c ∷ []) (stopped r2 m2))) e (at r m m2 p)
+      where
+        at : (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2 → Near k (lifted (c ∷ []) (stopped r m)) (lifted (c ∷ []) (stopped r m2))
+        at (finished (ok v)) m m2 p = subst (λ q. Near k (returned_to c [] v m) (returned_to c [] v (record { frame = Machine.frame m; process = q; world = Machine.world m }))) p
+          (let d = deliver (Suspended.dest c) v (resumed c m) in
+           elim d.0 as (λ x. d.0 ≡ x → Near k (returned_to c [] v m) (returned_to c [] v m)) [
+             | done n ↦ λ e. rw (e) (inl (refl, refl, h))
+             | stop y ↦ λ e. elim (catch_in y d.1).0 as (λ x. (catch_in y d.1).0 ≡ x → Near k (returned_to c [] v m) (returned_to c [] v m)) [
+                 | done l ↦ λ q. rw (e, q) (inl (refl, refl, h))
+                 | stop z ↦ λ q. rw (e, q) (refl, refl)
+               ] refl
+           ] refl)
+        at (finished (thrown y)) m m2 p =
+          subst (λ q. Near k (under c (stopped (finished (thrown y)) m)) (under c (stopped (finished (thrown y)) (record { frame = Machine.frame m; process = q; world = Machine.world m })))) p
+            (elim (catch_in y (resumed c m)).0 as (λ x. (catch_in y (resumed c m)).0 ≡ x → Near k (under c (stopped (finished (thrown y)) m)) (under c (stopped (finished (thrown y)) m))) [
+              | done l ↦ λ e. rw (e) (inl (refl, refl, h))
+              | stop z ↦ λ e. rw (e) (refl, refl)
+            ] refl)
+        at out_of_fuel m m2 p = (refl, p)
+
+    -- Both have written the same.
+    traces : (k : ℕ) (x x2 : Moved) → Near k x x2 → (told x).0 ≡ (told x2).0
+    traces k (going s) (going s2) (inl (e, a, c)) = ap (λ s. trace_of (State.m s)) e
+    traces k (going s) (going s2) (inr (c, hc, hs, hs2, t, z)) = t
+    traces k (stopped r m) (stopped r2 m2) (e, p) = ap Process.trace p
+    traces k (going s) (stopped r m) h = absurd h
+    traces k (stopped r m) (going s) h = absurd h
+
+    abbrev T1 : Seed → Open Ended
+    T1 = opened ci (some l1)
+    abbrev T2 : Seed → Open Ended
+    T2 = opened ci (some l2)
+
+    -- **One body, under both tables:** the same nodes, and calls of matching callees.
+    like-near : (n k : ℕ) → code_at ci (some l1) k ≡ code_at ci (some l2) k → (es : List Event) (x x2 : Moved) → Near k x x2 → Like Callee n (T1 (es, (told x).1)) (T2 (es, (told x2).1))
+    like-near zero k same es x x2 h = tt
+    like-near (suc n) k same (e ∷ es) x x2 h =
+      (0, T2 (e ∷ es, (told x2).1), refl, subst (λ r. Node_like Callee (Like Callee n) r (T2 (e ∷ es, (told x2).1))) (sym (ap root (open-event ci (some l1) e es (told x).1) ∙ root-node _))
+        (T2 (es, (told x2).1), open-event ci (some l2) e es (told x2).1, like-near n k same es x x2 h))
+    like-near (suc n) k same [] (stopped r m) (stopped r2 m2) (e, p) =
+      (0, T2 ([], stopped r2 (hushed m2)), refl, subst (λ r. Node_like Callee (Like Callee n) r (T2 ([], stopped r2 (hushed m2)))) (sym (ap root (open-ended ci (some l1) r (hushed m)) ∙ root-node _))
+        ((r2, hushed m2), open-ended ci (some l2) r2 (hushed m2), (e, ap hushed_process p)))
+    like-near (suc n) k same [] (going s) (going s2) (inl (e, a, c)) = subst (λ u. Like Callee (suc n) (T1 ([], going (quiet s))) (T2 ([], going (quiet u)))) e
+      (let q = quiet s in
+       let x = free_move ci (some l1) q in
+       let x2 = free_move ci (some l2) q in
+       let shape : at_home k (State.pc s) (State.fuel s) (State.m q) ≡ q =
+         ap (λ k. record { code = k; pc = State.pc s; fuel = State.fuel s; m = State.m q; callers = [] }) (sym c)
+         ∙ ap (λ l. record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m q; callers = l }) (sym a) in
+       let near : Near k x x2 = subst (λ s. Near k (free_move ci (some l1) s) (free_move ci (some l2) s)) shape (move-near k (State.pc s) (State.fuel s) (State.m q) same) in
+       (1, T2 (told x2), open-move ci (some l2) q a, subst (λ r. Node_like Callee (Like Callee n) r (T2 (told x2))) (sym (ap root (open-move ci (some l1) q a) ∙ root-node _))
+         (λ i. subst (λ es. Like Callee n (T1 (told x)) (T2 (es, (told x2).1))) (traces k x x2 near) (like-near n k same (told x).0 x x2 near))))
+    like-near (suc n) k same [] (going s) (going s2) (inr (c, hc, hs, hs2, t, z)) =
+      let v = T2 ([], going (quiet s2)) in
+      (0, v, refl, subst (λ r. Node_like Callee (Like Callee n) r v) (sym (ap root (open-call ci (some l1) (quiet s) c [] hs) ∙ root-node _))
+        (alone (quiet s2), (λ y. T2 (back c y)), open-call ci (some l2) (quiet s2) c [] hs2, z, λ x y a.
+          let x0 = lifted (c ∷ []) (stopped x.0 x.1) in
+          let y0 = lifted (c ∷ []) (stopped y.0 y.1) in
+          let near : Near k x0 y0 = back-near k c hc x y a in
+          subst (λ es. Like Callee n (T1 (back c x)) (T2 (es, (back c y).1))) (traces k x0 y0 near) (like-near n k same (back c x).0 x0 y0 near)))
+    like-near (suc n) k same [] (going s) (stopped r m) h = absurd h
+    like-near (suc n) k same [] (stopped r m) (going s) h = absurd h
+
+    -- ---- Two bodies, one under each table
+
+    -- Alike to any depth: `x` under the first table, `y` under the second.
+    abbrev pub Two : Seed → Seed → Type 0
+    Two x y = (n : ℕ) → Like Callee n (T1 x) (T2 y)
+
+    -- A silent move of the one, or of the other.
+    pub two-left : (s : State) (x : Moved) (y : Seed) → State.callers s ≡ [] → free_move ci (some l1) s ≡ x → Two (told x) y → Two ([], going s) y
+    two-left s x y a e h zero = tt
+    two-left s x y a e h (suc n) = (0, T2 y, refl, subst (λ r. Node_like Callee (Like Callee n) r (T2 y))
+      (sym (ap root (open-move ci (some l1) s a ∙ ap (λ x. step (T1 (told x))) e) ∙ root-node _)) (λ i. h n))
+
+    pub two-right : (s : State) (x : Seed) (y : Moved) → State.callers s ≡ [] → free_move ci (some l2) s ≡ y → Two x (told y) → Two x ([], going s)
+    two-right s x y a e h zero = tt
+    two-right s x y a e h (suc n) = let z = h (suc n) in (suc z.0, z.1, open-move ci (some l2) s a ∙ ap (λ x. step (T2 (told x))) e ∙ ap step z.2, z.3)
+
+    two-events : (es : List Event) (x y : Moved) → Two ([], x) ([], y) → Two (es, x) (es, y)
+    two-events [] x y h n = h n
+    two-events (e ∷ es) x y h zero = tt
+    two-events (e ∷ es) x y h (suc n) = (0, T2 (e ∷ es, y), refl, subst (λ r. Node_like Callee (Like Callee n) r (T2 (e ∷ es, y))) (sym (ap root (open-event ci (some l1) e es x) ∙ root-node _))
+      (T2 (es, y), open-event ci (some l2) e es y, two-events es x y h n))
+
+    -- Ends that no caller can tell apart.
+    pub two-ended : (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2 → Two (told (stopped r m)) (told (stopped r m2))
+    two-ended r m m2 p n = subst (λ es. Like Callee n (T1 (told (stopped r m))) (T2 (es, stopped r (hushed m2)))) (ap Process.trace p) (like-near n 0 refl (trace_of m) (stopped r m) (stopped r m2) (refl, p))
+
+    asks-both : (f : Value) (vs : List Value) (m : Machine) → Both (asks (some l1) f vs m) (asks (some l2) f vs m)
+    asks-both f vs m = elim (b.builtin_of f) as (λ o. b.builtin_of f ≡ o → Both (asks (some l1) f vs m) (asks (some l2) f vs m)) [
+      | some n ↦ λ e. rw (e) (ready-both _ _)
+      | none ↦ λ e. elim (fn_of f) as (λ o. fn_of f ≡ o → Both (asks (some l1) f vs m) (asks (some l2) f vs m)) [
+          | some dl ↦ λ q. rw (e, q) (applied-both dl f vs m)
+          | none ↦ λ q. rw (e, q) (refl, refl)
+        ] refl
+    ] refl
+
+    mod _ {f : Value} {vs : List Value} {k i j n : ℕ} {fr gr : Frame} {d e : Dest} {into onto : Value → Frame}
+        (one : Calls_out ci (some l1) f vs k i fr d into) (two : Calls_out ci (some l2) f vs j n gr e onto) (w : ℕ)
+        (goes-on : (v : Value) (q : Process) → Two ([], going (stands ci (some l1) k (suc i) (into v) (hushed_process q) w)) ([], going (stands ci (some l2) j (suc n) (onto v) (hushed_process q) w))) where
+      abbrev mine : Suspended
+      mine = record { code = k; pc = suc i; fuel = 0; frame = fr; world = w; dest = d }
+      abbrev other : Suspended
+      other = record { code = j; pc = suc n; fuel = 0; frame = gr; world = w; dest = e }
+
+      -- How they go on when the callee has ended.
+      resume-both : (x y : Ended) → Alike x y → Two (back mine x) (back other y)
+      resume-both x y a = subst (λ r. Two (back mine x) (back other (r, y.1))) a.0 (at x.0 x.1 y.1 a.1)
+        where
+          both : {x x2 y y2 : Seed} → x ≡ x2 → y ≡ y2 → Two x2 y2 → Two x y
+          both {x} {x2} {y} {y2} g h t = subst (λ z. Two z y) (sym g) (subst (λ z. Two x2 z) (sym h) t)
+          at : (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2 → Two (back mine (r, m)) (back other (r, m2))
+          at (finished (ok v)) m m2 p =
+            let q = Machine.process m in
+            let q2 = Machine.process m2 in
+            let a : back mine (finished (ok v), m) ≡ told (going (stands ci (some l1) k (suc i) (into v) q w)) = rw (one.answers v q w) refl in
+            let b : back other (finished (ok v), m2) ≡ told (going (stands ci (some l2) j (suc n) (onto v) q2 w)) = rw (two.answers v q2 w) refl in
+            both a b (subst (λ z. Two (told (going (stands ci (some l1) k (suc i) (into v) q w))) (told (going (stands ci (some l2) j (suc n) (onto v) z w)))) p
+              (two-events (Process.trace q) _ _ (goes-on v q)))
+          at (finished (thrown y)) m m2 p =
+            let q = Machine.process m in
+            let q2 = Machine.process m2 in
+            let a : back mine (finished (thrown y), m) ≡ told (stopped (finished (thrown y)) (mach fr q w)) = rw (uncaught-in ci (some l1) y fr q w one.catches) refl in
+            let b : back other (finished (thrown y), m2) ≡ told (stopped (finished (thrown y)) (mach gr q2 w)) = rw (uncaught-in ci (some l2) y gr q2 w two.catches) refl in
+            both a b (two-ended (finished (thrown y)) (mach fr q w) (mach gr q2 w) p)
+          at out_of_fuel m m2 p = two-ended out_of_fuel m m2 p
+
+      -- **Two bodies that call the same value on the same arguments,** and are alike after any answer.
+      pub two-call : (p : Process) → Two ([], going (stands ci (some l1) k i fr p w)) ([], going (stands ci (some l2) j n gr p w))
+      two-call p =
+        let r = asked (some l1) f vs p w in
+        let r2 = asked (some l2) f vs p w in
+        let same = asks-both f vs (mach bare_frame p w) in
+        two-left (stands ci (some l1) k i fr p w) (called ci (some l1) k i fr d into w r) ([], going (stands ci (some l2) j n gr p w)) refl (one.moves p w)
+          (two-right (stands ci (some l2) j n gr p w) (told (called ci (some l1) k i fr d into w r)) (called ci (some l2) j n gr e onto w r2) refl (two.moves p w)
+            (answered r r2 (ap Machine.process same.0) same.1))
+        where
+          -- Each waits for its callee: a call's node on either side.
+          entered : (c : ℕ) (a a2 : CodeInfo) (us : List Value) (q : Process) → length us ≡ CodeInfo.nargs a → get_elem? l1 c ≡ some a → get_elem? l2 c ≡ some a2
+              → Two ([], going (record { code = suc c; pc = 1; fuel = 0; m = mach (entry_frame a us) (hushed_process q) w; callers = mine ∷ [] }))
+                    ([], going (record { code = suc c; pc = 1; fuel = 0; m = mach (entry_frame a2 us) (hushed_process q) w; callers = other ∷ [] }))
+          entered c a a2 us q len ga gb zero = tt
+          entered c a a2 us q len ga gb (suc z) =
+            let s1 : State = record { code = suc c; pc = 1; fuel = 0; m = mach (entry_frame a us) (hushed_process q) w; callers = mine ∷ [] } in
+            let s2 : State = record { code = suc c; pc = 1; fuel = 0; m = mach (entry_frame a2 us) (hushed_process q) w; callers = other ∷ [] } in
+            (0, T2 ([], going s2), refl, subst (λ r. Node_like Callee (Like Callee z) r (T2 ([], going s2))) (sym (ap root (open-call ci (some l1) s1 mine [] refl) ∙ root-node _))
+              (alone s2, (λ y. T2 (back other y)), open-call ci (some l2) s2 other [] refl, (c, a, a2, us, q, w, len, ga, gb, refl, refl), λ x y al. resume-both x y al z))
+          answered : (r r2 : Step Exception Called × Process) → r.1 ≡ r2.1 → Comes_to r.0 r2.0
+              → Two (told (called ci (some l1) k i fr d into w r)) (told (called ci (some l2) j n gr e onto w r2))
+          answered (stop y, q) (stop y2, q2) pq h =
+            subst (λ y2. Two (told (stopped (finished (thrown y)) (mach fr q w))) (told (stopped (finished (thrown y2)) (mach gr q2 w)))) h (two-ended (finished (thrown y)) (mach fr q w) (mach gr q2 w) pq)
+          answered (done (ready v), q) (done (ready v2), q2) pq h =
+            subst (λ v2. Two (told (going (stands ci (some l1) k (suc i) (into v) q w))) (told (going (stands ci (some l2) j (suc n) (onto v2) q2 w)))) h
+              (subst (λ q2. Two (told (going (stands ci (some l1) k (suc i) (into v) q w))) (told (going (stands ci (some l2) j (suc n) (onto v) q2 w)))) pq
+                (two-events (Process.trace q) _ _ (goes-on v q)))
+          answered (done (enter u fr2), q) (done (enter u2 fr3), q2) pq (c, a, a2, us, len, ga, gb, kl, kl2, ff, ff2) =
+            subst (λ q2. Two (told (called ci (some l1) k i fr d into w (done (enter u fr2), q))) (told (called ci (some l2) j n gr e onto w (done (enter u2 fr3), q2)))) pq
+              (rw (kl, kl2, ff, ff2, ga, gb) (two-events (Process.trace q) _ _ (entered c a a2 us q len ga gb)))
+          answered (done (ready v), q) (done (enter u fr2), q2) pq h = absurd h
+          answered (done (enter u fr2), q) (done (ready v), q2) pq h = absurd h
+          answered (done c, q) (stop y, q2) pq h = absurd h
+          answered (stop y, q) (done c, q2) pq h = absurd h
+
+    -- The same code from the same state, under both tables.
+    pub same-code : (k i : ℕ) (m : Machine) → code_at ci (some l1) k ≡ code_at ci (some l2) k → (n : ℕ) → Like Callee n (begun ci (some l1) (at_home k i 0 m)) (begun ci (some l2) (at_home k i 0 m))
+    same-code k i m same n =
+      let x = free_move ci (some l1) (at_home k i 0 m) in
+      let x2 = free_move ci (some l2) (at_home k i 0 m) in
+      let near : Near k x x2 = move-near k i 0 m same in
+      subst (λ es. Like Callee n (T1 (told x)) (T2 (es, (told x2).1))) (traces k x x2 near) (like-near n k same (told x).0 x x2 near)
+
+    -- An entry that the tables share is one body, and alike.
+    pub shared : (e : ℕ) → get_elem? l1 e ≡ get_elem? l2 e → (a b : CodeInfo) → get_elem? l1 e ≡ some a → get_elem? l2 e ≡ some b → (vs : List Value) (p : Process) (w n : ℕ)
+        → Like Callee n (begun ci (some l1) (alone (quiet (just_called (suc e) a vs p w [])))) (begun ci (some l2) (alone (quiet (just_called (suc e) b vs p w []))))
+    shared e same a b ga gb vs p w n =
+      let one : a ≡ b = cc only (ga, gb, same) in
+      subst (λ b. Like Callee n (begun ci (some l1) (alone (quiet (just_called (suc e) a vs p w [])))) (begun ci (some l2) (alone (quiet (just_called (suc e) b vs p w [])))))
+        one (same-code (suc e) 1 (mach (entry_frame a vs) (hushed_process p) w) same n)
+
+    -- **One method replaced, at all its calls.** The tables differ in entry `e0` alone, and there the two bodies are alike, entered on the same arguments in
+    -- the same process, their calls left open.
+    mod _ (e0 : ℕ) (others : (e : ℕ) → (e ≡ e0 → ⊥) → get_elem? l1 e ≡ get_elem? l2 e)
+        (there : (a b : CodeInfo) → get_elem? l1 e0 ≡ some a → get_elem? l2 e0 ≡ some b → (vs : List Value) → length vs ≡ CodeInfo.nargs a → (p : Process) (w n : ℕ)
+          → Like Callee n (begun ci (some l1) (alone (quiet (just_called (suc e0) a vs p w [])))) (begun ci (some l2) (alone (quiet (just_called (suc e0) b vs p w []))))) where
+      bodies : (s s2 : State) → Callee s s2 → (n : ℕ) → Like Callee n (begun ci (some l1) s) (begun ci (some l2) s2)
+      bodies s s2 (e, a, b, vs, p, w, len, ga, gb, ea, eb) n = subst (λ s. Like Callee n (begun ci (some l1) s) (begun ci (some l2) s2)) (sym ea)
+        (subst (λ s2. Like Callee n (begun ci (some l1) (alone (quiet (just_called (suc e) a vs p w [])))) (begun ci (some l2) s2)) (sym eb)
+          (elim (ℕ_discrete e e0) [
+            | yes same ↦ subst (λ e. Like Callee n (begun ci (some l1) (alone (quiet (just_called (suc e) a vs p w [])))) (begun ci (some l2) (alone (quiet (just_called (suc e) b vs p w [])))))
+                (sym same) (there a b (ap (get_elem? l1) (sym same) ∙ ga) (ap (get_elem? l2) (sym same) ∙ gb) vs len p w n)
+            | no other ↦ shared e (others e other) a b ga gb vs p w n
+          ]))
+
+      -- In code that isn't the replaced method's.
+      pub replaced : (s : State) → (State.code s ≡ suc e0 → ⊥) → Shows_like Alike (meaning ci (some l1) (alone s)) (meaning ci (some l2) (alone s))
+      replaced s far = programs Callee ci ci (some l1) (some l2) bodies s s (same-code (State.code s) (State.pc s) (State.m s) (same (State.code s) far))
+        where
+          same : (k : ℕ) → (k ≡ suc e0 → ⊥) → code_at ci (some l1) k ≡ code_at ci (some l2) k
+          same zero far = refl
+          same (suc e) far = others e (λ h. far (ap suc h))

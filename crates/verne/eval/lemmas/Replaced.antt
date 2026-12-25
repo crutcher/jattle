@@ -1,0 +1,222 @@
+-- **An engine may run another body than the program's own, at every call** (RFC 02): what bodies' trees are for, on real code.
+--
+-- - `Both_ways`: two bodies, one under each table, that are alike to any depth, either way round (`Two`, `Tables.antt`).
+-- - `NESTED`, `NAMED`: `twice(f, x) = f(f(x))` and `twice(f, x) = (y = f(x); f(y))`, as Verne lowers them. They are alike, whatever `f` is, and whether it
+--   returns, throws, prints or never ends.
+-- - **`twice-replaced`:** so one program, run with a table that holds the one or with a table that holds the other, can't be told apart, from any state: at
+--   each call, also below other calls, and if the program never ends.
+-- - `nested-for-named`: with both in one table, the one may run for the other at any single call.
+--
+-- It isn't a theorem about two files. The process is the same in both runs, and it keeps the program's own bodies (`Process.bodies`), which lowering and
+-- error reports read. Two files differ there, and in the lines that their error texts name.
+from Prim.Native.Nat use ℕ, suc
+from native.List use get_elem?, length
+from native.Decide use ℕ_discrete
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, ok
+from Rattle.facts.specs.Lemmas.State use bind_step
+from Rattle.ir.specs use CodeInfo, slot, ssa, atom, call, assign, to_slot, rhs_atom, newvar, ret
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, Suspended, State, Moved, Frame, Dest, going, stopped, quiet, code_at, on_called, to_ssa
+from Rattle.eval.specs.Meaning use Seed, told, meaning, free_move, hushed_process
+from Rattle.eval.specs.Lemmas.Bodies use alone, begun, opened
+from Rattle.eval.specs.Lemmas.StandIn use No_difference, just_called, stand-in
+from Rattle.eval.specs.Lemmas.Respects use Like, programs
+from Rattle.eval.specs.Lemmas.Callees use Calls_out, calls-out, stands, value-call
+from Rattle.eval.specs.Lemmas.Tables use Pair, Callee, Two, two-left, two-right, two-ended, two-call, replaced, shared
+
+-- What Verne lowers `twice(f, x) = f(f(x))` to, and the same with a name in between.
+abbrev pub NESTED : Option ℕ → CodeInfo
+NESTED at = record { code = [ atom (slot 2), atom (slot 2), atom (slot 3), call [ ssa 2, ssa 3 ], call [ ssa 1, ssa 4 ], ret (ssa 5) ];
+  slotnames = [ bytes "#self#", bytes "f", bytes "x" ]; nargs = 3; isva = false; site = at }
+
+abbrev pub NAMED : Option ℕ → CodeInfo
+NAMED at = record { code = [ newvar 4, atom (slot 2), atom (slot 3), call [ ssa 2, ssa 3 ], assign (to_slot 4) (rhs_atom (ssa 4)), atom (slot 2), atom (slot 4), call [ ssa 6, ssa 7 ], ret (ssa 8) ];
+  slotnames = [ bytes "#self#", bytes "f", bytes "x", bytes "y" ]; nargs = 3; isva = false; site = at }
+
+mod _ (ci : CodeInfo) (l1 l2 : List CodeInfo) (pairs : (i : ℕ) → Pair (get_elem? l1 i) (get_elem? l2 i)) (back : (i : ℕ) → Pair (get_elem? l2 i) (get_elem? l1 i)) where
+  -- **Alike to any depth, either way round:** `x` under the first table, `y` under the second.
+  abbrev pub Both_ways : Seed → Seed → Type 0
+  Both_ways x y = Two l1 l2 pairs ci x y × Two l2 l1 back ci y x
+
+  -- A silent move of the one, or of the other.
+  pub move-left : (s : State) (x : Moved) (y : Seed) → State.callers s ≡ [] → free_move ci (some l1) s ≡ x → Both_ways (told x) y → Both_ways ([], going s) y
+  move-left s x y a e h = (two-left l1 l2 pairs ci s x y a e h.0, two-right l2 l1 back ci s y x a e h.1)
+
+  pub move-right : (s : State) (x : Seed) (y : Moved) → State.callers s ≡ [] → free_move ci (some l2) s ≡ y → Both_ways x (told y) → Both_ways x ([], going s)
+  move-right s x y a e h = (two-right l1 l2 pairs ci s x y a e h.0, two-left l2 l1 back ci s y x a e h.1)
+
+  pub ended-same : (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2 → Both_ways (told (stopped r m)) (told (stopped r m2))
+  ended-same r m m2 p = (two-ended l1 l2 pairs ci r m m2 p, two-ended l2 l1 back ci r m2 m (sym p))
+
+  -- **The same call in both, and alike after any answer:** then alike, whatever the callee does.
+  pub same-call : {f : Value} {vs : List Value} {k i j n : ℕ} {fr gr : Frame} {d e : Dest} {into onto : Value → Frame}
+      → Calls_out ci (some l1) f vs k i fr d into → Calls_out ci (some l2) f vs j n gr e onto → (w : ℕ)
+      → ((v : Value) (q : Process) → Both_ways ([], going (stands ci (some l1) k (suc i) (into v) (hushed_process q) w)) ([], going (stands ci (some l2) j (suc n) (onto v) (hushed_process q) w)))
+      → (p : Process) → Both_ways ([], going (stands ci (some l1) k i fr p w)) ([], going (stands ci (some l2) j n gr p w))
+  same-call one two w goes-on p = (two-call l1 l2 pairs ci one two w (λ v q. (goes-on v q).0) p, two-call l2 l1 back ci two one w (λ v q. (goes-on v q).1) p)
+
+  -- ---- `f(f(x))`, and `y = f(x); f(y)`
+
+  mod _ {k j : ℕ} {at at2 : Option ℕ} (here : code_at ci (some l1) k ≡ some (NESTED at)) (there : code_at ci (some l2) j ≡ some (NAMED at2)) (self f x : Value) (w : ℕ) where
+    abbrev V : Type 0
+    V = Option Value
+    abbrev A : ℕ → (a b c d e : V) → Process → State
+    A pc a b c d e p = stands ci (some l1) k pc (record { slots = [ some self, some f, some x ]; values = [ a, b, c, d, e, none ]; handlers = [] }) (hushed_process p) w
+    abbrev B : ℕ → (y b c d g h i : V) → Process → State
+    B pc y b c d g h i p = stands ci (some l2) j pc (record { slots = [ some self, some f, some x, y ]; values = [ none, b, c, d, none, g, h, i, none ]; handlers = [] }) (hushed_process p) w
+
+    -- The second call answered: each returns.
+    returns : (y v : Value) (p : Process) → Both_ways ([], going (A 6 (some f) (some f) (some x) (some y) (some v) p)) ([], going (B 9 (some y) (some f) (some x) (some y) (some f) (some y) (some v) p))
+    returns y v p =
+      let s = A 6 (some f) (some f) (some x) (some y) (some v) p in
+      let u = B 9 (some y) (some f) (some x) (some y) (some f) (some y) (some v) p in
+      move-left s (stopped (finished (ok v)) (State.m s)) ([], going u) refl (rw (here) refl)
+        (move-right u (told (stopped (finished (ok v)) (State.m s))) (stopped (finished (ok v)) (State.m u)) refl (rw (there) refl) (ended-same (finished (ok v)) (State.m s) (State.m u) refl))
+
+    -- The second call, `f(y)`: in the one, `y` is where the first call left it; in the other it has a name.
+    second : (y : Value) (p : Process)
+        → Both_ways ([], going (A 5 (some f) (some f) (some x) (some y) none p)) ([], going (B 8 (some y) (some f) (some x) (some y) (some f) (some y) none p))
+    second y p =
+      let a = calls-out ci (some l1) {f = f} {vs = y ∷ []} {k = k} {i = 5} {fr = Machine.frame (State.m (A 5 (some f) (some f) (some x) (some y) none p))} {d = to_ssa 5}
+        {into = λ v. Machine.frame (State.m (A 6 (some f) (some f) (some x) (some y) (some v) p))} (NESTED at) (call [ ssa 1, ssa 4 ]) here refl
+        (λ q z. ap (λ r. bind_step r (on_called (to_ssa 5))) (value-call (some l1) (NESTED at) (ssa 1) [ ssa 4 ] _ f (y ∷ []) refl refl refl refl refl)) (λ v q z. refl) refl in
+      let b = calls-out ci (some l2) {f = f} {vs = y ∷ []} {k = j} {i = 8} {fr = Machine.frame (State.m (B 8 (some y) (some f) (some x) (some y) (some f) (some y) none p))} {d = to_ssa 8}
+        {into = λ v. Machine.frame (State.m (B 9 (some y) (some f) (some x) (some y) (some f) (some y) (some v) p))} (NAMED at2) (call [ ssa 6, ssa 7 ]) there refl
+        (λ q z. ap (λ r. bind_step r (on_called (to_ssa 8))) (value-call (some l2) (NAMED at2) (ssa 6) [ ssa 7 ] _ f (y ∷ []) refl refl refl refl refl)) (λ v q z. refl) refl in
+      same-call a b w (λ v q. returns y v q) (hushed_process p)
+
+    -- Between the calls the longer one has three steps of its own.
+    between : (y : Value) (p : Process)
+        → Both_ways ([], going (A 5 (some f) (some f) (some x) (some y) none p)) ([], going (B 5 none (some f) (some x) (some y) none none none p))
+    between y p =
+      let one = A 5 (some f) (some f) (some x) (some y) none p in
+      let b5 = B 5 none (some f) (some x) (some y) none none none p in
+      let b6 = B 6 (some y) (some f) (some x) (some y) none none none p in
+      let b7 = B 7 (some y) (some f) (some x) (some y) (some f) none none p in
+      let b8 = B 8 (some y) (some f) (some x) (some y) (some f) (some y) none p in
+      move-right b5 ([], going one) (going b6) refl (rw (there) refl)
+        (move-right b6 ([], going one) (going b7) refl (rw (there) refl)
+          (move-right b7 ([], going one) (going b8) refl (rw (there) refl) (second y p)))
+
+    first : (p : Process) → Both_ways ([], going (A 4 (some f) (some f) (some x) none none p)) ([], going (B 4 none (some f) (some x) none none none none p))
+    first p =
+      let a = calls-out ci (some l1) {f = f} {vs = x ∷ []} {k = k} {i = 4} {fr = Machine.frame (State.m (A 4 (some f) (some f) (some x) none none p))} {d = to_ssa 4}
+        {into = λ v. Machine.frame (State.m (A 5 (some f) (some f) (some x) (some v) none p))} (NESTED at) (call [ ssa 2, ssa 3 ]) here refl
+        (λ q z. ap (λ r. bind_step r (on_called (to_ssa 4))) (value-call (some l1) (NESTED at) (ssa 2) [ ssa 3 ] _ f (x ∷ []) refl refl refl refl refl)) (λ v q z. refl) refl in
+      let b = calls-out ci (some l2) {f = f} {vs = x ∷ []} {k = j} {i = 4} {fr = Machine.frame (State.m (B 4 none (some f) (some x) none none none none p))} {d = to_ssa 4}
+        {into = λ v. Machine.frame (State.m (B 5 none (some f) (some x) (some v) none none none p))} (NAMED at2) (call [ ssa 2, ssa 3 ]) there refl
+        (λ q z. ap (λ r. bind_step r (on_called (to_ssa 4))) (value-call (some l2) (NAMED at2) (ssa 2) [ ssa 3 ] _ f (x ∷ []) refl refl refl refl refl)) (λ v q z. refl) refl in
+      same-call a b w (λ v q. between v q) (hushed_process p)
+
+    -- After the first step of each.
+    inside : (p : Process) → Both_ways ([], going (A 2 (some f) none none none none p)) ([], going (B 2 none none none none none none none p))
+    inside p =
+      let a2 = A 2 (some f) none none none none p in
+      let a3 = A 3 (some f) (some f) none none none p in
+      let a4 = A 4 (some f) (some f) (some x) none none p in
+      let b2 = B 2 none none none none none none none p in
+      let b3 = B 3 none (some f) none none none none none p in
+      let b4 = B 4 none (some f) (some x) none none none none p in
+      move-left a2 (going a3) ([], going b2) refl (rw (here) refl)
+        (move-left a3 (going a4) ([], going b2) refl (rw (here) refl)
+          (move-right b2 ([], going a4) (going b3) refl (rw (there) refl)
+            (move-right b3 ([], going a4) (going b4) refl (rw (there) refl) (first p))))
+
+    -- From the first step of each, as a call's node has it.
+    pub starts : (p : Process) → let a = A 1 none none none none none p in let b = B 1 none none none none none none none p in
+        ((n : ℕ) → Like (Callee l1 l2 pairs) n (begun ci (some l1) a) (begun ci (some l2) b)) × ((n : ℕ) → Like (Callee l2 l1 back) n (begun ci (some l2) b) (begun ci (some l1) a))
+    starts p =
+      let a = A 1 none none none none none p in
+      let b = B 1 none none none none none none none p in
+      let a2 = A 2 (some f) none none none none p in
+      let b2 = B 2 none none none none none none none p in
+      let e : free_move ci (some l1) a ≡ going a2 = rw (here) refl in
+      let q : free_move ci (some l2) b ≡ going b2 = rw (there) refl in
+      (λ n. subst (λ x. Like (Callee l1 l2 pairs) n (opened ci (some l1) (told x)) (begun ci (some l2) b)) (sym e)
+         (subst (λ y. Like (Callee l1 l2 pairs) n (opened ci (some l1) ([], going a2)) (opened ci (some l2) (told y))) (sym q) ((inside p).0 n)),
+       λ n. subst (λ x. Like (Callee l2 l1 back) n (opened ci (some l2) (told x)) (begun ci (some l1) a)) (sym q)
+         (subst (λ y. Like (Callee l2 l1 back) n (opened ci (some l2) ([], going b2)) (opened ci (some l1) (told y))) (sym e) ((inside p).1 n)))
+
+-- ---- In programs
+
+pair-same : (o : Option CodeInfo) → Pair o o
+pair-same (some a) = (refl, refl, refl, refl)
+pair-same none = tt
+
+-- Three arguments.
+three : (vs : List Value) → length vs ≡ 3 → (a : Value) × (b : Value) × (c : Value) × (vs ≡ a ∷ b ∷ c ∷ [])
+three [] e = absurd omega
+three (a ∷ []) e = absurd omega
+three (a ∷ b ∷ []) e = absurd omega
+three (a ∷ b ∷ c ∷ []) e = (a, b, c, refl)
+three (a ∷ b ∷ c ∷ d ∷ vs) e = absurd omega
+
+-- Two tables with `twice` at `e0`, the one nested, the other named, and the same elsewhere: the program's, and an engine's.
+mod _ (ci : CodeInfo) (l1 l2 : List CodeInfo) (e0 : ℕ) {at : Option ℕ} (here : get_elem? l1 e0 ≡ some (NESTED at)) (there : get_elem? l2 e0 ≡ some (NAMED at))
+    (others : (e : ℕ) → (e ≡ e0 → ⊥) → get_elem? l1 e ≡ get_elem? l2 e) where
+  pairs : (i : ℕ) → Pair (get_elem? l1 i) (get_elem? l2 i)
+  pairs i = elim (ℕ_discrete i e0) [
+    | yes e ↦ subst (λ i. Pair (get_elem? l1 i) (get_elem? l2 i)) (sym e) (rw (here, there) (refl, refl, refl, refl))
+    | no n ↦ subst (λ o. Pair (get_elem? l1 i) o) (others i n) (pair-same (get_elem? l1 i))
+  ]
+  back : (i : ℕ) → Pair (get_elem? l2 i) (get_elem? l1 i)
+  back i = elim (ℕ_discrete i e0) [
+    | yes e ↦ subst (λ i. Pair (get_elem? l2 i) (get_elem? l1 i)) (sym e) (rw (here, there) (refl, refl, refl, refl))
+    | no n ↦ subst (λ o. Pair o (get_elem? l1 i)) (others i n) (pair-same (get_elem? l1 i))
+  ]
+
+  to : (a b : CodeInfo) → get_elem? l1 e0 ≡ some a → get_elem? l2 e0 ≡ some b → (vs : List Value) → length vs ≡ CodeInfo.nargs a → (p : Process) (w n : ℕ)
+      → Like (Callee l1 l2 pairs) n (begun ci (some l1) (alone (quiet (just_called (suc e0) a vs p w [])))) (begun ci (some l2) (alone (quiet (just_called (suc e0) b vs p w []))))
+  unfolding native.List.replicate
+  to a b ga gb vs len p w n =
+    let ea : NESTED at ≡ a = cc only (ga, here) in
+    let eb : NAMED at ≡ b = cc only (gb, there) in
+    let v = three vs (len ∙ ap CodeInfo.nargs (sym ea)) in
+    let L = Like (Callee l1 l2 pairs) n in
+    subst (λ a. L (begun ci (some l1) (alone (quiet (just_called (suc e0) a vs p w [])))) (begun ci (some l2) (alone (quiet (just_called (suc e0) b vs p w []))))) ea
+      (subst (λ b. L (begun ci (some l1) (alone (quiet (just_called (suc e0) (NESTED at) vs p w [])))) (begun ci (some l2) (alone (quiet (just_called (suc e0) b vs p w []))))) eb
+        (subst (λ vs. L (begun ci (some l1) (alone (quiet (just_called (suc e0) (NESTED at) vs p w [])))) (begun ci (some l2) (alone (quiet (just_called (suc e0) (NAMED at) vs p w [])))))
+          (sym v.3) ((starts ci l1 l2 pairs back {k = suc e0} {j = suc e0} here there v.0 v.1 v.2 w p).0 n)))
+
+  fro : (b a : CodeInfo) → get_elem? l2 e0 ≡ some b → get_elem? l1 e0 ≡ some a → (vs : List Value) → length vs ≡ CodeInfo.nargs b → (p : Process) (w n : ℕ)
+      → Like (Callee l2 l1 back) n (begun ci (some l2) (alone (quiet (just_called (suc e0) b vs p w [])))) (begun ci (some l1) (alone (quiet (just_called (suc e0) a vs p w []))))
+  unfolding native.List.replicate
+  fro b a gb ga vs len p w n =
+    let ea : NESTED at ≡ a = cc only (ga, here) in
+    let eb : NAMED at ≡ b = cc only (gb, there) in
+    let v = three vs (len ∙ ap CodeInfo.nargs (sym eb)) in
+    let L = Like (Callee l2 l1 back) n in
+    subst (λ a. L (begun ci (some l2) (alone (quiet (just_called (suc e0) b vs p w [])))) (begun ci (some l1) (alone (quiet (just_called (suc e0) a vs p w []))))) ea
+      (subst (λ b. L (begun ci (some l2) (alone (quiet (just_called (suc e0) b vs p w [])))) (begun ci (some l1) (alone (quiet (just_called (suc e0) (NESTED at) vs p w []))))) eb
+        (subst (λ vs. L (begun ci (some l2) (alone (quiet (just_called (suc e0) (NAMED at) vs p w [])))) (begun ci (some l1) (alone (quiet (just_called (suc e0) (NESTED at) vs p w [])))))
+          (sym v.3) ((starts ci l1 l2 pairs back {k = suc e0} {j = suc e0} here there v.0 v.1 v.2 w p).1 n)))
+
+  -- **The two runs can't be told apart,** whatever the program `ci` does with `twice`, how often, from which method, and with which `f`.
+  pub twice-replaced : (s : State) → (State.code s ≡ suc e0 → ⊥) → No_difference (meaning ci (some l1) (alone s)) (meaning ci (some l2) (alone s))
+  twice-replaced s far = (replaced l1 l2 pairs ci e0 others to s far, replaced l2 l1 back ci e0 (λ e n. sym (others e n)) fro s far)
+
+-- **With both in one table, the one may run for the other** at any one call: from any process, for any callers.
+mod _ (ci : CodeInfo) (l : List CodeInfo) {k j : ℕ} {at at2 : Option ℕ} (here : code_at ci (some l) k ≡ some (NESTED at)) (there : code_at ci (some l) j ≡ some (NAMED at2)) (self f x : Value) (w : ℕ) where
+  one_table : (i : ℕ) → Pair (get_elem? l i) (get_elem? l i)
+  one_table i = pair-same (get_elem? l i)
+
+  own : (s s2 : State) → Callee l l one_table s s2 → (n : ℕ) → Like (Callee l l one_table) n (begun ci (some l) s) (begun ci (some l) s2)
+  own s s2 (e, a, b, vs, p, w, len, ga, gb, ea, eb) n =
+    subst (λ s. Like (Callee l l one_table) n (begun ci (some l) s) (begun ci (some l) s2)) (sym ea)
+      (subst (λ s2. Like (Callee l l one_table) n (begun ci (some l) (alone (quiet (just_called (suc e) a vs p w [])))) (begun ci (some l) s2)) (sym eb) (shared l l one_table ci e refl a b ga gb vs p w n))
+
+  pub nested-for-named : (p : Process) (cs : List Suspended) → No_difference
+      (meaning ci (some l) (quiet (just_called k (NESTED at) [ self, f, x ] p w cs))) (meaning ci (some l) (quiet (just_called j (NAMED at2) [ self, f, x ] p w cs)))
+  unfolding native.List.replicate
+  nested-for-named p cs =
+    let s : State = quiet (just_called k (NESTED at) [ self, f, x ] p w cs) in
+    let u : State = quiet (just_called j (NAMED at2) [ self, f, x ] p w cs) in
+    let z = starts ci l l one_table one_table here there self f x w p in
+    let P = Callee l l one_table in
+    stand-in ci (some l) s u refl (programs P ci ci (some l) (some l) own s u z.0, programs P ci ci (some l) (some l) own u s z.1)
+
