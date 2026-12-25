@@ -2,8 +2,8 @@
 
 The crates any Rattle project could use: the testing stack and its matchers, test files and corpora,
 the shared lemmas, and how values show themselves in failures. The group's rule (#770): no Julia or
-Verne specifics, and no dependency on a later group (math, util, verne). `tools/python/group_check.py`
-checks both; the breaks still listed in `tools/python/group_check_exceptions.txt` name the layer of
+Verne specifics, and no dependency on a later group (math, util, verne). `tools/typescript/src/group_check.ts`
+checks both; the breaks still listed in `tools/typescript/src/group_check_exceptions.txt` name the layer of
 #778 that removes each.
 
 | Crate | What it gives |

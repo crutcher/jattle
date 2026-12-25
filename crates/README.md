@@ -4,7 +4,7 @@ Every crate of Verne, sorted into the groups decided in
 [#770](https://github.com/crutcher/verne/issues/770), each group a directory (#778). Each group's README
 lists its crates, and each crate's README says what it offers and how it is checked. Every container
 level of `crates/` has a README that links each crate or group inside it; `tools/python/crate_docs.py`
-checks that, and `tools/python/group_check.py` checks the groups' rules.
+checks that, and `tools/typescript/src/group_check.ts` checks the groups' rules.
 
 **Start here to find a utility** before writing one: rebuilding something that already exists, or
 misusing it, is the failure this index is for (a `findability` issue when it happens). The tree drills

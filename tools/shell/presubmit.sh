@@ -116,7 +116,7 @@ python3 tools/python/crate_docs.py > /tmp/crate_docs.$$ || { grep -v " ok$" /tmp
 rm -f /tmp/crate_docs.$$
 echo "all of them"
 step "The crate groups' rules hold (#778)"
-python3 tools/python/group_check.py || fail "a crate breaks its group's rules: see crates/README.md and tools/python/group_check_exceptions.txt"
+bun tools/typescript/src/group_check.ts || fail "a crate breaks its group's rules: see crates/README.md and tools/typescript/src/group_check_exceptions.txt"
 
 step "Every check is named with its environment's qualifier (#980)"
 bun tools/typescript/src/check_names.ts || fail "a doc or source names a check without its qualifier: see the expect crate's README"
