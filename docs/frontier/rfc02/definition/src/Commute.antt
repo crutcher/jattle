@@ -4,15 +4,16 @@ from Prim.Native.Nat use ℕ, suc
 from native.Bool use eqb
 from std.Bool use false
 from std.List use List, [], ◌∷◌
-from std.Logic use ◌≢◌
-from std.Option use Option, some
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from julia.State use Cell, Decl, Defs, Event, Ref, State, Task, Text, Ty
+from julia.State use Cell, Decl, Defs, Event, Maker, Map, Obj, Ref, State, Task, Text, Ty
 from julia.Lists use len, nth, set
-from julia.Maps use get, get-put, get-put_other, put-put, put-put_same, same_ref, side_is, side_self
+from julia.Maps use get, get-put, get-put_other, put, put-put, put-put_same, same_ref, side_is, side_self
 from julia.Verbs use
-    Do, Got, Head, Touch, any_clash, begin, begins, clash, define, find_cell, find_head, give, got, known, knows, load, look, looks, make,
-    makes, next_name, perform, reads, redefines, stop, stopped, store, stored, threw, throw, touches, with_defs, with_new, with_task, writes
+    Do, Got, Head, Touch, any_clash, begin, begins, clash, define, find_cell, find_head, find_holder, give, got, grows, holder,
+    holds, known, knows, load, locate, look, looks, make, makes, next_name, obj_set, only_one, or_this, perform, reads, redefines, searches, stop, stopped, store,
+    stored, threw, throw, touches, with_defs, with_new, with_task, writes
 
 -- ---- One verb at a time
 
@@ -21,6 +22,7 @@ pub data Verb : Type 0 where
   loading : Ref → ℕ → Verb
   storing : Ref → ℕ → Cell → Verb
   looking : Ref → Verb
+  locating : ℕ → Verb
   making : Ty → ℕ → List Cell → Verb
   beginning : Ref → Task → Verb
   knowing : Verb
@@ -30,6 +32,7 @@ pub data Verb : Type 0 where
 abbrev pub Reply : Verb → Type 0
 Reply (loading r i) = Option Cell
 Reply (looking r) = Option Head
+Reply (locating n) = Option (Ref × ℕ)
 Reply (making T n h) = Ref
 Reply knowing = Defs
 Reply _ = Unit
@@ -39,8 +42,9 @@ abbrev pub acts : Ref → (v : Verb) → State → Reply v × State × Touch
 acts me (loading r i) s = (find_cell r i s, s, reads r i)
 acts me (storing r i c) s = (tt, stored r i c s, writes r i)
 acts me (looking r) s = (find_head r s, s, looks r)
-acts me (making T n h) s = (next_name me s, with_new me T n h s, makes (next_name me s))
-acts me (beginning r T) s = (tt, with_task me r T s, begins r)
+acts me (locating n) s = (find_holder n s, s, searches)
+acts me (making T n h) s = (next_name me s, with_new me T n h s, makes (next_name me s) (grows me n s))
+acts me (beginning r T) s = (tt, with_task me r T s, begins me r)
 acts me knowing s = (s.defs, s, knows)
 acts me (defining ts ms es) s = (tt, with_defs ts ms es s, redefines)
 
@@ -58,6 +62,7 @@ by_verbs me P e h (stop w) s = e (stopped w) s
 by_verbs me P e h (load r i k) s = h (loading r i) k s (by_verbs me P e h (k _) s)
 by_verbs me P e h (store r i c k) s = h (storing r i c) (λ _. k) s (by_verbs me P e h k _)
 by_verbs me P e h (look r k) s = h (looking r) k s (by_verbs me P e h (k _) s)
+by_verbs me P e h (locate n k) s = h (locating n) k s (by_verbs me P e h (k _) s)
 by_verbs me P e h (make T n x k) s = h (making T n x) k s (by_verbs me P e h (k _) _)
 by_verbs me P e h (begin r T k) s = h (beginning r T) (λ _. k) s (by_verbs me P e h k _)
 by_verbs me P e h (known k) s = h knowing k s (by_verbs me P e h (k _) s)
@@ -75,6 +80,14 @@ invariant me P h = by_verbs me (λ f _ s. P s → P (f s).1) (λ g s x. x) (λ v
 abbrev pub IsTask : Ref → State → Type 0
 IsTask r s = (T : Task) × (get r s.tasks ≡ some T)
 
+-- That name has a maker of its own, as each task has, and as a lane of a loop could.
+abbrev pub IsMaker : Ref → State → Type 0
+IsMaker r s = (m : Maker) × (get r s.makers ≡ some m)
+
+-- Nobody else gives that name a maker any more: it has one, or it's a task already.
+abbrev pub Safe : Ref → State → Type 0
+Safe r s = IsMaker r s ⊎ IsTask r s
+
 task_kept : (me r : Ref) (T : Task) (v : Verb) (s : State) → get r s.tasks ≡ some T → get r (acts me v s).1.tasks ≡ some T
 task_kept me r T v s e = grind (e, get-put_other)
 
@@ -82,14 +95,49 @@ task_kept me r T v s e = grind (e, get-put_other)
 pub tasks_stay : {A : Type 0} (me r : Ref) (p : Do A) (s : State) → IsTask r s → get r (perform me p s).1.tasks ≡ get r s.tasks
 tasks_stay me r p s (T, e) = invariant me (λ x. get r x.tasks ≡ some T) (task_kept me r T) p s e ∙ sym e
 
--- What another task names its objects with stays as it is.
+pub is_there : {A : Type 0} (o : Option A) → o ≢ none → (a : A) × (o ≡ some a)
+is_there none n = absurd (n refl)
+is_there (some a) n = (a, refl)
+
+-- A maker stays one. For another's program it stays the same (`makers_stay`).
+maker_kept : (me r : Ref) (v : Verb) (s : State) → IsMaker r s → IsMaker r (acts me v s).1
+maker_kept me r (beginning r' T) s (m, e) =
+  is_there _ (λ q. grind (e, q, side_is r me, side_is r r', side_self, get-put, get-put_other))
+maker_kept me r v s (m, e) = is_there _ (λ q. grind (e, q, side_is r me, side_self, get-put, get-put_other))
+
+safe_kept : (me r : Ref) (v : Verb) (s : State) → Safe r s → Safe r (acts me v s).1
+safe_kept me r v s (inl m) = inl (maker_kept me r v s m)
+safe_kept me r v s (inr (T, e)) = inr (T, task_kept me r T v s e)
+
+pub still_maker : {A : Type 0} (me r : Ref) (p : Do A) (s : State) → IsMaker r s → IsMaker r (perform me p s).1
+still_maker me r = invariant me (IsMaker r) (maker_kept me r)
+
+pub still_safe : {A : Type 0} (me r : Ref) (p : Do A) (s : State) → Safe r s → Safe r (perform me p s).1
+still_safe me r = invariant me (Safe r) (safe_kept me r)
+
+-- What another names its objects with stays as it is.
 pub makers_stay : {A : Type 0} (me you : Ref) (p : Do A) (s : State)
     → me ≢ you
-    → IsTask you s
+    → Safe you s
     → get you (perform me p s).1.makers ≡ get you s.makers
-makers_stay me you p s n (T, e) =
-  (invariant me (λ x. (get you x.tasks ≡ some T) × (get you x.makers ≡ get you s.makers))
-    (λ v x (a, b). (task_kept me you T v x a, grind (n, a, b, get-put_other))) p s (e, refl)).1
+makers_stay me you p s n t =
+  (invariant me (λ x. Safe you x × (get you x.makers ≡ get you s.makers))
+    (λ v x (a, b). (safe_kept me you v x a, grind (n, a, b, get-put_other))) p s (t, refl)).1
+
+-- **Every task has a maker,** and no program changes that. (Moves.antt says the same of whole moves, and of a program's start.)
+abbrev pub TasksAreMakers : State → Type 0
+TasksAreMakers s = (r : Ref) → IsTask r s → IsMaker r s
+
+pub tasks_are_makers : {A : Type 0} (me : Ref) (p : Do A) (s : State) → TasksAreMakers s → TasksAreMakers (perform me p s).1
+tasks_are_makers me = invariant me TasksAreMakers verb
+  where
+    verb : (v : Verb) (s : State) → TasksAreMakers s → TasksAreMakers (acts me v s).1
+    verb (beginning r' T) s h r (U, e) = go (get r s.tasks) refl
+      where
+        go : (o : Option Task) → get r s.tasks ≡ o → IsMaker r (acts me (beginning r' T) s).1
+        go (some V) f = maker_kept me r (beginning r' T) s (h r (V, f))
+        go none f = is_there _ (λ q. grind (e, f, q, side_is r r', side_is r me, side_self, get-put, get-put_other))
+    verb v s h r t = maker_kept me r v s (h r t)
 
 -- The threads, and whether the whole run is over, stay as they are.
 pub rest_stays : {A : Type 0} (me : Ref) (p : Do A) (s : State)
@@ -125,6 +173,23 @@ mod _ {A : Type 0} where
   set_set (x ∷ l) (suc i) (suc j) c d n = ap (λ r. x ∷ r) (set_set l i j c d grind)
   set_set l i j c d n = grind
 
+-- An object that holds an address, named once more, changes nothing.
+held_twice : (n d : ℕ) (r : Ref) (a : Obj) (m : Map Obj) → get r m ≡ some a → holds n a ≡ some d → or_this r d (holder n m) ≡ holder n m
+held_twice n d r a [] e h = absurd cc
+held_twice n d r a ((q, o) ∷ m) e h = grind (e, h, side_is r q, side_self, held_twice n d r a m)
+
+-- What is stored in an object's cells changes neither its address nor its size, so the same objects hold the same addresses.
+holder_kept : (n : ℕ) (r : Ref) (a b : Obj) (m : Map Obj) → get r m ≡ some a → holds n b ≡ holds n a → holder n (put r b m) ≡ holder n m
+holder_kept n r a b [] e h = absurd cc
+holder_kept n r a b ((q, o) ∷ m) e h = grind (e, h, side_is r q, side_self, holder_kept n r a b m, held_twice n _ r a ((q, o) ∷ m))
+
+pub stored_holder : (n : ℕ) (r : Ref) (i : ℕ) (c : Cell) (s : State) → find_holder n (stored r i c s) ≡ find_holder n s
+stored_holder n r i c s = ap (λ h. elim h [ only_one q d ↦ some (q, d) | _ ↦ none ]) (go (get r s.heap) refl)
+  where
+    go : (o : Option Obj) → get r s.heap ≡ o → holder n (elim o [ none ↦ s.heap | some a ↦ put r (obj_set i c a) s.heap ]) ≡ holder n s.heap
+    go none e = refl
+    go (some a) e = holder_kept n r a (obj_set i c a) s.heap e refl
+
 same_sym : (r s : Ref) → same_ref r s ≡ same_ref s r
 same_sym r s = grind (side_is r s, side_is s r, side_self)
 
@@ -136,81 +201,172 @@ clash_sym a b = grind (same_sym, eqb_sym)
 
 -- After the verb of `you` the verb of `me` answers and touches what it does before it, and the state is the same in both orders.
 pair : (me you : Ref) (s : State) (v w : Verb)
-    → me ≢ you
-    → IsTask me s × IsTask you s
+    → Safe me s × Safe you s
     → clash (acts me v s).2 (acts you w s).2 ≡ false
     → acts me v (acts you w s).1 ≡ ((acts me v s).0, (acts you w (acts me v s).1).1, (acts me v s).2)
-pair me you s (loading r i) (storing r' j c) n t e = grind (e, side_self, side_is r r', get-put, get-put_other, nth_set)
-pair me you s (looking r) (storing r' j c) n t e = grind (side_self, side_is r r', get-put, get-put_other, len_set)
-pair me you s (storing r i c) (storing r' j d) n t e =
+pair me you s (loading r i) (storing r' j c) t e = grind (e, side_self, side_is r r', get-put, get-put_other, nth_set)
+pair me you s (looking r) (storing r' j c) t e = grind (side_self, side_is r r', get-put, get-put_other, len_set)
+pair me you s (storing r i c) (storing r' j d) t e =
   grind (e, side_self, side_is r r', get-put, get-put_other, set_set, put-put, put-put_same)
-pair me you s v w n t e = grind (e, n, t.0.1, t.1.1, side_self, get-put_other, put-put)
+pair me you s (locating n) (storing r i c) t e = rw (stored_holder n r i c s) refl
+pair me you s (making T n h) (making U m k) t e = grind (e, side_is me you, side_self, get-put_other, put-put)
+pair me you s (making T n h) (beginning r U) t e =
+  grind (e, t.0, t.1, side_is me you, side_is r me, side_is r you, side_self, get-put, get-put_other, put-put)
+pair me you s (beginning r T) (making U m k) t e =
+  grind (e, t.0, t.1, side_is me you, side_is r me, side_is r you, side_self, get-put, get-put_other, put-put)
+pair me you s (beginning r T) (beginning r' U) t e =
+  grind (e, t.0, t.1, side_is me you, side_is r r', side_is r me, side_is r you, side_is r' me, side_is r' you, side_self, get-put, get-put_other, put-put)
+pair me you s v w t e = grind (e, side_self, get-put_other, put-put)
 
 -- ---- Two programs that don't clash
+
+-- What a verb does depends on who does it, and they may keep something for themselves, of type `M`: a task its name, a lane of a loop its counter.
+abbrev pub Doer : Type 0 → Type 0
+Doer M = (v : Verb) → M → State → Reply v × M × State × Touch
+
+abbrev pub and_then : {M A B : Type 0} → B × M × State × Touch → (B → M → State → Got A × M × State × List Touch) → Got A × M × State × List Touch
+and_then (b, m, s, x) k = let (g, n, t, l) = k b m s in (g, n, t, x ∷ l)
+
+-- **It's enough to know it of single verbs.** `ok` is what someone needs of the state, and no verb takes that away.
+pub record Fair {M : Type 0} (act : Doer M) : Type 1 where
+  pub ok : M → State → Type 0
+  pub mine : (v : Verb) (m : M) (s : State) → ok m s → ok (act v m s).1 (act v m s).2
+  pub yours : (v : Verb) (m n : M) (s : State) → ok n s → ok n (act v m s).2
+  pub pair : (v w : Verb) (m n : M) (s : State)
+      → ok m s
+      → ok n s
+      → clash (act v m s).3 (act w n s).3 ≡ false
+      → act v m (act w n s).2 ≡ ((act v m s).0, (act v m s).1, (act w n (act v m s).2).2, (act v m s).3)
 
 -- no touch in the list clashes with `b`
 abbrev Free : List Touch → Touch → Type 0
 Free [] b = Unit
 Free (a ∷ l) b = (clash a b ≡ false) × Free l b
 
-free : (l m : List Touch) (b : Touch) → any_clash l (b ∷ m) ≡ false → Free l b × (any_clash l m ≡ false)
+pub free : (l m : List Touch) (b : Touch) → any_clash l (b ∷ m) ≡ false → Free l b × (any_clash l m ≡ false)
 free [] m b e = (tt, refl)
 free (a ∷ l) m b e = grind (e, free l m b)
 
-mod _ (me you : Ref) (n : me ≢ you) where
-  still : (r : Ref) (v : Verb) (s : State) → IsTask me s × IsTask you s → IsTask me (acts r v s).1 × IsTask you (acts r v s).1
-  still r v s ((T, a), (U, b)) = ((T, task_kept r me T v s a), (U, task_kept r you U v s b))
+mod _ {M : Type 0} (act : Doer M) where
+  -- A whole program: how it ends, what they keep then, the state, and all that was touched
+  abbrev pub whole : {A : Type 0} → Do A → M → State → Got A × M × State × List Touch
+  whole (give a) m s = (got a, m, s, [])
+  whole (throw e) m s = (threw e, m, s, [])
+  whole (stop w) m s = (stopped w, m, s, [])
+  whole (load r i k) m s = and_then (act (loading r i) m s) (λ c. whole (k c))
+  whole (store r i c k) m s = and_then (act (storing r i c) m s) (λ _. whole k)
+  whole (look r k) m s = and_then (act (looking r) m s) (λ h. whole (k h))
+  whole (locate n k) m s = and_then (act (locating n) m s) (λ x. whole (k x))
+  whole (make T n h k) m s = and_then (act (making T n h) m s) (λ r. whole (k r))
+  whole (begin r T k) m s = and_then (act (beginning r T) m s) (λ _. whole k)
+  whole (known k) m s = and_then (act knowing m s) (λ D. whole (k D))
+  whole (define ts ms es k) m s = and_then (act (defining ts ms es) m s) (λ _. whole k)
 
-  -- First one verb `w` of `you`, before a program of `me` or after it: neither changes what the other answers or touches.
-  abbrev Past : {A : Type 0} → Verb → (State → Got A × State) → (State → List Touch) → State → Type 0
-  Past w f l s = IsTask me s × IsTask you s → Free (l s) (acts you w s).2
-    → (f (acts you w s).1 ≡ ((f s).0, (acts you w (f s).1).1))
-      × (l (acts you w s).1 ≡ l s)
-      × ((acts you w (f s).1).0 ≡ (acts you w s).0)
-      × ((acts you w (f s).1).2 ≡ (acts you w s).2)
+  by_whole : {A : Type 0} (P : (M → State → Got A × M × State × List Touch) → M → State → Type 0)
+      → ((g : Got A) (m : M) (s : State) → P (λ m s. (g, m, s, [])) m s)
+      → ((v : Verb) (k : Reply v → Do A) (m : M) (s : State)
+          → P (whole (k (act v m s).0)) (act v m s).1 (act v m s).2
+          → P (λ m s. and_then (act v m s) (λ a. whole (k a))) m s)
+      → (p : Do A) (m : M) (s : State) → P (whole p) m s
+  by_whole P e h (give a) m s = e (got a) m s
+  by_whole P e h (throw x) m s = e (threw x) m s
+  by_whole P e h (stop w) m s = e (stopped w) m s
+  by_whole P e h (load r i k) m s = h (loading r i) k m s (by_whole P e h (k _) _ _)
+  by_whole P e h (store r i c k) m s = h (storing r i c) (λ _. k) m s (by_whole P e h k _ _)
+  by_whole P e h (look r k) m s = h (looking r) k m s (by_whole P e h (k _) _ _)
+  by_whole P e h (locate n k) m s = h (locating n) k m s (by_whole P e h (k _) _ _)
+  by_whole P e h (make T n x k) m s = h (making T n x) k m s (by_whole P e h (k _) _ _)
+  by_whole P e h (begin r T k) m s = h (beginning r T) (λ _. k) m s (by_whole P e h k _ _)
+  by_whole P e h (known k) m s = h knowing k m s (by_whole P e h (k _) _ _)
+  by_whole P e h (define ts ms es k) m s = h (defining ts ms es) (λ _. k) m s (by_whole P e h k _ _)
 
-  past : {A : Type 0} (w : Verb) (p : Do A) (s : State) → Past w (perform me p) (touches me p) s
-  past w = by_verbs me (Past w) (λ g s t e. (refl, refl, refl, refl))
-    (λ v k s ih t (c, d).
-      let mine = pair me you s v w n t c in
-      let yours = pair you me s w v (λ p. n (sym p)) (t.1, t.0) (clash_sym (acts you w s).2 (acts me v s).2 ∙ c) in
-      let (run, same, answer, touch) = ih (still me v s t) (rw yours d) in
-      rw mine (run, rw same, answer ∙ ap (λ r. r.0) yours, touch ∙ ap (λ r. r.2) yours))
+mod _ {M : Type 0} {act : Doer M} (F : Fair act) where
+  -- First one verb `w` of the one, before a whole program of the other or after it: neither changes what the other answers, keeps or touches.
+  abbrev Past : {A : Type 0} → Verb → M → (M → State → Got A × M × State × List Touch) → M → State → Type 0
+  Past w n f m s = F.ok m s → F.ok n s → Free (f m s).3 (act w n s).3
+    → (f m (act w n s).2 ≡ ((f m s).0, (f m s).1, (act w n (f m s).2).2, (f m s).3))
+      × (act w n (f m s).2 ≡ ((act w n s).0, (act w n s).1, (act w n (f m s).2).2, (act w n s).3))
 
-  -- Then a whole program `g`, `m` of `you`.
-  abbrev Either_way : {A B : Type 0} → Do A → (State → Got B × State) → (State → List Touch) → State → Type 0
-  Either_way p g m s = IsTask me s × IsTask you s → any_clash (touches me p s) (m s) ≡ false
-    → ((g (perform me p s).1).0 ≡ (g s).0)
-      × ((perform me p (g s).1).0 ≡ (perform me p s).0)
-      × ((g (perform me p s).1).1 ≡ (perform me p (g s).1).1)
-      × (m (perform me p s).1 ≡ m s)
-      × (touches me p (g s).1 ≡ touches me p s)
+  pub past : {A : Type 0} (w : Verb) (n : M) (p : Do A) (m : M) (s : State) → Past w n (whole act p) m s
+  past w n = by_whole act (Past w n) (λ g m s o o' e. (refl, refl))
+    (λ v k m s ih o o' (c, d).
+      let mine = F.pair v w m n s o o' c in
+      let yours = F.pair w v n m s o' o (clash_sym (act w n s).3 (act v m s).3 ∙ c) in
+      let (run, other) = ih (F.mine v m s o) (F.yours v m n s o') (rw yours d) in
+      (rw (mine, run) refl, rw yours at other))
 
-  either_way : {A B : Type 0} (p : Do A) (q : Do B) (s : State) → Either_way p (perform you q) (touches you q) s
-  either_way p = by_verbs you (Either_way p) (λ g s t e. (refl, refl, refl, refl, refl))
-    (λ w k s ih t e.
-      let (c, d) = free (touches me p s) (touches you (k (acts you w s).0) (acts you w s).1) (acts you w s).2 e in
-      let (run, same, answer, touch) = past w p s t c in
-      let (yours, mine, state, your_touches, my_touches) = ih (still you w s t) (rw same d) in
-      rw (answer, touch, ← ap (λ r. r.1) run) (yours, mine ∙ ap (λ r. r.0) run, state, rw your_touches, my_touches ∙ same))
+  -- Then a whole program `g` of the other.
+  abbrev Either_way : {A B : Type 0} → Do A → M → (M → State → Got B × M × State × List Touch) → M → State → Type 0
+  Either_way p m g n s = F.ok m s → F.ok n s → any_clash (whole act p m s).3 (g n s).3 ≡ false
+    → (whole act p m (g n s).2 ≡ ((whole act p m s).0, (whole act p m s).1, (g n (whole act p m s).2).2, (whole act p m s).3))
+      × (g n (whole act p m s).2 ≡ ((g n s).0, (g n s).1, (g n (whole act p m s).2).2, (g n s).3))
 
--- **Two programs by two tasks can change places, if neither changes what the other touches:** each answers what it would answer alone,
--- and the state at the end is the same.
-pub independent : {A B : Type 0} (me you : Ref) (p : Do A) (q : Do B) (s : State)
-    → me ≢ you
-    → IsTask me s
-    → IsTask you s
+  pub change_places : {A B : Type 0} (p : Do A) (m : M) (q : Do B) (n : M) (s : State) → Either_way p m (whole act q) n s
+  change_places p m = by_whole act (Either_way p m) (λ g n s o o' e. (refl, refl))
+    (λ w k n s ih o o' e.
+      let (c, d) = free (whole act p m s).3 (whole act (k (act w n s).0) (act w n s).1 (act w n s).2).3 (act w n s).3 e in
+      let (mine, yours) = past w n p m s o o' c in
+      let (a, b) = ih (F.yours w n m s o) (F.mine w n s o') (rw mine d) in
+      (rw yours (rw mine at a), rw (yours, rw mine at b) refl))
+
+-- ---- Two programs by name: two tasks, or whoever else has a maker in the state
+
+-- They keep only their name.
+abbrev pub by_name : Doer Ref
+by_name v me s = let (a, t, x) = acts me v s in (a, me, t, x)
+
+pub named : Fair by_name
+named = record {
+  ok = Safe;
+  mine = λ v m s o. safe_kept m m v s o;
+  yours = λ v m n s o. safe_kept m n v s o;
+  pair = λ v w m n s o o' e. ap (λ (a, t, x). (a, m, t, x)) (pair m n s v w (o, o') e);
+}
+
+-- what they do is `perform`
+pub performs : {A : Type 0} (p : Do A) (me : Ref) (s : State) → whole by_name p me s ≡ ((perform me p s).0, me, (perform me p s).1, touches me p s)
+performs (load r i k) me s = rw (performs (k _) me s) refl
+performs (store r i c k) me s = rw (performs k me _) refl
+performs (look r k) me s = rw (performs (k _) me s) refl
+performs (locate n k) me s = rw (performs (k _) me s) refl
+performs (make T n h k) me s = rw (performs (k _) me _) refl
+performs (begin r T k) me s = rw (performs k me _) refl
+performs (known k) me s = rw (performs (k _) me s) refl
+performs (define ts ms es k) me s = rw (performs k me _) refl
+performs p me s = refl
+
+both : {A B : Type 0} (me you : Ref) (p : Do A) (q : Do B) (s : State)
+    → Safe me s
+    → Safe you s
     → any_clash (touches me p s) (touches you q s) ≡ false
     → ((perform you q (perform me p s).1).0 ≡ (perform you q s).0)
       × ((perform me p (perform you q s).1).0 ≡ (perform me p s).0)
       × ((perform you q (perform me p s).1).1 ≡ (perform me p (perform you q s).1).1)
-independent me you p q s n t u e = let (a, b, c, _, _) = either_way me you n p q s (t, u) e in (a, b, c)
+      × (touches you q (perform me p s).1 ≡ touches you q s)
+      × (touches me p (perform you q s).1 ≡ touches me p s)
+unfolding named
+both me you p q s t u e =
+  let (a, b) = change_places named p me q you s t u (rw (performs p me s, performs q you s) e) in
+  let mine = rw (performs q you s, performs p me s, performs p me (perform you q s).1, performs q you (perform me p s).1) at a in
+  let yours = rw (performs p me s, performs q you s, performs q you (perform me p s).1) at b in
+  (ap (λ x. x.0) yours, ap (λ x. x.0) mine, sym (ap (λ x. x.2) mine), ap (λ x. x.3) yours, ap (λ x. x.3) mine)
+
+-- **Two programs can change places, if they don't clash:** each answers what it would answer alone, and the state at the end is the same.
+-- They may be by two tasks, or by two others that each have a maker, or both by one of these. In the last case not both of them make something,
+-- for their first makings would clash.
+pub independent : {A B : Type 0} (me you : Ref) (p : Do A) (q : Do B) (s : State)
+    → Safe me s
+    → Safe you s
+    → any_clash (touches me p s) (touches you q s) ≡ false
+    → ((perform you q (perform me p s).1).0 ≡ (perform you q s).0)
+      × ((perform me p (perform you q s).1).0 ≡ (perform me p s).0)
+      × ((perform you q (perform me p s).1).1 ≡ (perform me p (perform you q s).1).1)
+independent me you p q s t u e = let (a, b, c, _, _) = both me you p q s t u e in (a, b, c)
 
 -- And each touches what it would touch alone. So in a longer run one can go on and exchange the next two.
 pub same_touches : {A B : Type 0} (me you : Ref) (p : Do A) (q : Do B) (s : State)
-    → me ≢ you
-    → IsTask me s
-    → IsTask you s
+    → Safe me s
+    → Safe you s
     → any_clash (touches me p s) (touches you q s) ≡ false
     → (touches you q (perform me p s).1 ≡ touches you q s) × (touches me p (perform you q s).1 ≡ touches me p s)
-same_touches me you p q s n t u e = let (_, _, _, a, b) = either_way me you n p q s (t, u) e in (a, b)
+same_touches me you p q s t u e = let (_, _, _, a, b) = both me you p q s t u e in (a, b)

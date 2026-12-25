@@ -135,6 +135,7 @@ next_start() = STARTS[] += 1
 struct Object
     start::Int
     at::Int
+    bytes::Int
     type::Any
     cells::Vector{Any}
     note::String
@@ -142,7 +143,7 @@ end
 const OBJECTS = Object[]
 const ROOM = Ref(4294967296)        # the next address
 function object(T, bytes, note)
-    push!(OBJECTS, Object(next_start(), ROOM[], ty(T), Any[], note))
+    push!(OBJECTS, Object(next_start(), ROOM[], bytes, ty(T), Any[], note))
     ROOM[] += 16 + cld(bytes, 16) * 16      # a header of 16 bytes stands before each
     OBJECTS[end]
 end
@@ -752,7 +753,7 @@ function write_image(io, g)
     a_list(io, "modules", "(Text × ℕ)",
         [(string("(", whole(text(nameof(m))), ", ", home(parentmodule(m)), ")"), string(i - 1, " ", m)) for (i, m) in enumerate(MODULES)])
     a_list(io, "objects", "(S.Ref × S.Obj)",
-        [(string("(start ", o.start, ", record { type = ", whole(o.type), "; at = some ", o.at, "; cells = ", whole(o.cells), " })"), o.note)
+        [(string("(start ", o.start, ", record { type = ", whole(o.type), "; at = some ", o.at, "; bytes = ", o.bytes, "; cells = ", whole(o.cells), " })"), o.note)
          for o in sort(OBJECTS; by = o -> o.start)])
     foreach(r -> write_method(io, r), g.methods)
     a_list(io, "events", "S.Event", [

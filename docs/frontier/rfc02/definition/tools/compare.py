@@ -46,7 +46,14 @@ project = work / "project"
 (project / "src").mkdir(parents=True, exist_ok=True)
 subprocess.run([str(D / "check.sh"), "check", "src/Lists.antt"], stdin=subprocess.DEVNULL, capture_output=True)     # writes antt-project.json
 config = json.loads((D / "antt-project.json").read_text())
-config["name"] = "many"; config["mounts"]["julia"] = str(D)
+# a copy of the definition, so that it may be edited while this runs
+copy = work / "definition" / "src"
+copy.mkdir(parents=True, exist_ok=True)
+modules = [l for l in (D / "src" / "Lib.antt").read_text().splitlines() if not re.search(r"Image$|mod Examples$|mod Table$", l)]
+(copy / "Lib.antt").write_text("\n".join(modules) + "\n")
+for l in modules:
+    if l.startswith("pub mod "): (copy / f"{l.split()[2]}.antt").write_text((D / "src" / f"{l.split()[2]}.antt").read_text())
+config["name"] = "many"; config["mounts"]["julia"] = str(copy.parent)
 (project / "antt-project.json").write_text(json.dumps(config))
 ENV = dict(os.environ, ANTT_CACHE_DIR=str(work / "cache"))
 ANTT = os.environ.get("ANTT", os.path.expanduser("~/.local/share/rattle-toolchains/3237c149/antt"))
@@ -126,10 +133,12 @@ with ThreadPoolExecutor(NPROC) as pool:
     list(pool.map(lambda r: run([ANTT, "check", f"src/Run{r[0]}.antt"], project, 100), [r for r in results if r[2]]))
     for r in results: total += r[1]
     print(f"{total} programs to run", flush=True)
+    done = 0
     waiting = {pool.submit(run, [ANTT, "nf", "--whole", f"src/Run{r[0]}.antt", t], project, LIMIT): (r, t) for r in results if r[2] for t in r[2]}
     for w in as_completed(waiting):
         (r, t), (code, out, err) = waiting[w], w.result()
-        part, first = t.split("_")
+        part, first = t.split("_"); done += 1
+        if done % 25 == 0: print(f"... {done} done, {bad} otherwise", flush=True)
         notes = r[5][part]
         if not out.strip():
             for k in range(int(first), int(first) + TERM):
