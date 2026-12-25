@@ -1,0 +1,82 @@
+//! Julia's methods generic over a word's width (#1645): edges at each width, proved at build, and the
+//! `u64` instance read as signed agreeing with `int64`'s builtins.
+
+use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
+
+use crate::int64;
+use crate::values::{Outcome, Value};
+use crate::word::{cld, convert, div, fld, less, modulo, rem, shl, shr, ushr, value, wrap, Word};
+
+/// A division's word, or none where it throws, as `int64`'s builtins give it.
+fn of_outcome(o: Outcome) -> Option<u64> {
+    match o {
+        Outcome::Ok(Value::Int(w)) => Some(w),
+        _ => None,
+    }
+}
+
+/// Edges at each width, proved at build from the contracts.
+#[test]
+fn edges_at_each_width() {
+    // typemin ÷ -1 throws at every signed width; its rem is 0.
+    prove_that!(div::<u8>(true, 0x80, 0xff), eq(None));
+    prove_that!(rem::<u8>(true, 0x80, 0xff), eq(Some(0)));
+    prove_that!(div::<u16>(true, 0x8000, 0xffff), eq(None));
+    // Unsigned, 0xff ÷ 0xff is 1.
+    prove_that!(div::<u8>(false, 0xff, 0xff), eq(Some(1)));
+    // -7 fld 2 is -4, cld is -3, mod 2 is 1 (Int8).
+    prove_that!(fld::<u8>(true, 0xf9, 2), eq(Some(0xfc)));
+    prove_that!(cld::<u8>(true, 0xf9, 2), eq(Some(0xfd)));
+    prove_that!(modulo::<u8>(true, 0xf9, 2), eq(Some(1)));
+    // As unsigned, 0xf9 mod 2 is 1 too, and its cld is 125.
+    prove_that!(cld::<u8>(false, 0xf9, 2), eq(Some(125)));
+    // Int8 -1 < 0, but UInt8 0xff isn't.
+    prove_that!(less::<u8>(true, 0xff, 0), eq(true));
+    prove_that!(less::<u8>(false, 0xff, 0), eq(false));
+    // Shifts: past the width, 0 or the sign; a negative count shifts the other way.
+    prove_that!(shl::<u8>(false, 1, false, 8), eq(0));
+    prove_that!(shr::<u8>(true, 0x80, false, 200), eq(0xff));
+    prove_that!(shr::<u8>(false, 0x80, false, 7), eq(1));
+    prove_that!(shl::<u8>(true, 0x80, true, 1), eq(0xc0));
+    prove_that!(ushr::<u8>(0x80, false, 7), eq(1));
+    // Int8(-1) is -1, 1; UInt8(0xff) is 255.
+    prove_that!(value::<u8>(true, 0xff), eq((true, 1)));
+    prove_that!(value::<u8>(false, 0xff), eq((false, 255)));
+    // convert: Int8(-128) fits, Int8(128) and UInt8(-1) don't; rem(-1, UInt16) is 0xffff.
+    prove_that!(convert::<u8>(true, true, 128), eq(Some(0x80)));
+    prove_that!(convert::<u8>(true, false, 128), eq(None));
+    prove_that!(convert::<u8>(false, true, 1), eq(None));
+    prove_that!(wrap::<u16>(true, 1), eq(0xffff));
+}
+
+#[test]
+#[partial]
+fn the_u64_instance_is_int64() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, rng: &mut Rng| -> Result<(), Failure> {
+        let mut k: u64 = 0;
+        while k < 2000 {
+            let a = rng.next();
+            // Small divisors, -1 and typemin among them, often.
+            let b = if k % 4 == 0 { rng.next() % 5 } else if k % 4 == 1 { (rng.next() % 5).wrapping_neg() } else { rng.next() };
+            expect_that_pure!(log, div::<u64>(true, a, b), eq(of_outcome(int64::div(a, b))));
+            expect_that_pure!(log, rem::<u64>(true, a, b), eq(of_outcome(int64::remainder(a, b))));
+            expect_that_pure!(log, fld::<u64>(true, a, b), eq(of_outcome(int64::fld(a, b))));
+            expect_that_pure!(log, cld::<u64>(true, a, b), eq(of_outcome(int64::cld(a, b))));
+            expect_that_pure!(log, modulo::<u64>(true, a, b), eq(of_outcome(int64::modulo(a, b))));
+            expect_that_pure!(log, less::<u64>(true, a, b), eq(int64::less(a, b)));
+            expect_that_pure!(log, a.add_int(b), eq(int64::add(a, b)));
+            expect_that_pure!(log, a.mul_int(b), eq(int64::mul(a, b)));
+            // An Int64 count, as its sign and magnitude.
+            let s = rng.next() % 140;
+            let c = if k % 2 == 0 { s } else { s.wrapping_neg() };
+            let (neg, m) = value::<u64>(true, c);
+            expect_that_pure!(log, shl::<u64>(true, a, neg, m), eq(int64::shl(a, c)));
+            expect_that_pure!(log, shr::<u64>(true, a, neg, m), eq(int64::sshr(a, c)));
+            expect_that_pure!(log, ushr::<u64>(a, neg, m), eq(int64::ushr(a, c)));
+            k += 1;
+        }
+        Ok(())
+    }).finish()
+}
