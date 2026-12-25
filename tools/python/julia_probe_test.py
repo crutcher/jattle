@@ -26,13 +26,34 @@ BINARY = '#!/bin/sh\nversion=VERSION\ncase "$1" in +*) echo "no such file: $1" >
 LAUNCHER = f'#!/bin/sh\nversion=1.12.6\n[ "$1" = "+{WANT}" ] && {{ version={WANT}; shift; }}\n' + ANSWER
 
 
-def probe(julia, *args):
+def probe(julia, *args, home=None, env=None):
+    """Runs the probe with `julia` first on the path, and a home with no juliaup in it (or `home`, a
+    function that fills the home and returns nothing)."""
     with tempfile.TemporaryDirectory() as folder:
-        path = pathlib.Path(folder) / "julia"
-        path.write_text(julia)
-        path.chmod(0o755)
-        env = dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}")
-        return subprocess.run([str(PROBE), *args], capture_output=True, text=True, env=env)
+        bin = pathlib.Path(folder) / "bin"
+        bin.mkdir()
+        if julia is not None:
+            path = bin / "julia"
+            path.write_text(julia)
+            path.chmod(0o755)
+        if home is not None:
+            home(pathlib.Path(folder))
+        keep = {k: v for k, v in os.environ.items() if k not in ("JULIA", "JULIAUP_HOME", "JULIAUP_DEPOT_PATH")}
+        run_env = dict(keep, PATH=f"{bin}:/usr/bin:/bin", HOME=folder, **(env or {}))
+        run = subprocess.run([str(PROBE), *args], capture_output=True, text=True, env=run_env)
+        run.stdout = run.stdout.replace(folder, "HOME")
+        return run
+
+
+def tool(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+# The reference's own binary as juliaup keeps it: it also says where it is.
+OWN = f'#!/bin/sh\nversion={WANT}\n[ "$*" = "--startup-file=no -e print(Sys.BINDIR)" ] && {{ printf %s "$(dirname "$0")"; exit 0; }}\n' + ANSWER
+DEPOT = f".julia/juliaup/julia-{WANT}+0.x64.linux.gnu/bin"
 
 
 class JuliaProbeTest(unittest.TestCase):
@@ -57,6 +78,31 @@ class JuliaProbeTest(unittest.TestCase):
         run = probe(BINARY.replace("VERSION", "1.12.6", 1), "-e", "1 + 1")
         self.assertEqual((run.returncode, run.stdout), (1, ""))
         self.assertIn(WANT, run.stderr)
+
+    def test_every_place_tried_is_named(self):
+        run = probe(BINARY.replace("VERSION", "1.12.6", 1), "--command")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("julia: Julia 1.12.6", run.stderr)
+        self.assertIn(f"julia +{WANT}: no run", run.stderr)
+
+    def test_no_julia_on_the_path_and_juliaups_launcher_in_the_home(self):
+        run = probe(None, "a.jl", home=lambda home: tool(home / ".juliaup/bin/julia", LAUNCHER))
+        self.assertEqual((run.returncode, run.stdout), (0, f"{WANT}: {FLAGS} a.jl\n"), run.stderr)
+
+    def test_no_launcher_and_juliaups_own_copy_of_the_version(self):
+        run = probe(BINARY.replace("VERSION", "1.12.6", 1), "--command", home=lambda home: tool(home / DEPOT / "julia", OWN))
+        self.assertEqual((run.returncode, run.stdout.split("\n")), (0, [f"HOME/{DEPOT}/julia", *FLAGS.split(), ""]), run.stderr)
+
+    def test_julia_named_in_the_environment_comes_first(self):
+        with tempfile.TemporaryDirectory() as other:
+            named = pathlib.Path(other) / "myjulia"
+            tool(named, BINARY.replace("VERSION", WANT, 1))
+            run = probe(BINARY.replace("VERSION", "1.12.6", 1), "--command", env={"JULIA": str(named)})
+            self.assertEqual((run.returncode, run.stdout.split("\n")[0]), (0, str(named)), run.stderr)
+
+    def test_the_binarys_directory(self):
+        run = probe(None, "--bindir", home=lambda home: tool(home / DEPOT / "julia", OWN))
+        self.assertEqual((run.returncode, run.stdout), (0, f"HOME/{DEPOT}\n"), run.stderr)
 
 
 if __name__ == "__main__":

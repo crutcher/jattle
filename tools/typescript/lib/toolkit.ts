@@ -20,7 +20,7 @@ export function findRoot(from: string): string {
   }
 }
 
-/** The Julia binary to run: `JULIA` in the environment, or `julia` on the path. */
+/** The Julia binary to try first: `JULIA` in the environment, or `julia` on the path. */
 export const JULIA = process.env.JULIA ?? "julia";
 
 /** The Julia version Verne follows (`tools/reference_julia`). */
@@ -36,9 +36,28 @@ export function referenceFlags(): string[] {
   return readFileSync(join(ROOT, "tools", "reference_julia_flags"), "utf8").trim().split(/\s+/);
 }
 
+let found: string | null = null;
+
+/**
+ * The Julia binary the tools run. `JULIA` if it is the reference, or names something else on purpose
+ * (`JULIA=…` in the environment is never overridden); else what the one finder,
+ * `tools/shell/julia_probe.sh --bindir`, finds: `julia` through juliaup's launcher or in juliaup's own
+ * directories, for a shell whose PATH has no reference `julia` (#1772). Asked once a process.
+ */
+export function findJulia(): string {
+  if (found === null) {
+    found = JULIA;
+    if (process.env.JULIA === undefined && juliaVersion(JULIA) !== referenceJulia()) {
+      const out = spawnSync(join(ROOT, "tools", "shell", "julia_probe.sh"), ["--bindir"], { encoding: "utf8", timeout: 300_000 });
+      if (out.error === undefined && out.status === 0 && out.stdout.trim() !== "") found = join(out.stdout.trim(), "julia");
+    }
+  }
+  return found;
+}
+
 /** The command that runs the reference Julia on `args`, with the profile's flags first. */
 export function juliaCommand(...args: string[]): string[] {
-  return [JULIA, ...referenceFlags(), ...args];
+  return [findJulia(), ...referenceFlags(), ...args];
 }
 
 /**
@@ -46,13 +65,13 @@ export function juliaCommand(...args: string[]): string[] {
  * the root, where the tools run Julia: juliaup's directory overrides make `julia` another version
  * elsewhere (Python's `julia_version` asks in the working directory).
  */
-export function juliaVersion(julia: string = JULIA): string | null {
+export function juliaVersion(julia: string = findJulia()): string | null {
   const out = spawnSync(julia, ["--startup-file=no", "-e", "print(VERSION)"], { cwd: ROOT, encoding: "utf8", timeout: 120_000 });
   return out.error === undefined && out.status === 0 ? out.stdout.trim() : null;
 }
 
 /** Whether the Julia that would run is the reference one. */
-export function haveReferenceJulia(julia: string = JULIA): boolean {
+export function haveReferenceJulia(julia: string = findJulia()): boolean {
   return juliaVersion(julia) === referenceJulia();
 }
 

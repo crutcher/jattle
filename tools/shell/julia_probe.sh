@@ -9,18 +9,52 @@
 #     tools/shell/julia_probe.sh /tmp/probe.jl
 #     tools/shell/julia_probe.sh --command      the command it would run, one word a line (for scripts
 #                                               that run Julia many times, as regenerate.sh does)
+#     tools/shell/julia_probe.sh --bindir       the directory of the reference's own binary, for a
+#                                               script that must have plain `julia` be the reference:
+#                                               PATH=$(tools/shell/julia_probe.sh --bindir):$PATH
+#
+# This is the one finder of the reference Julia (#1772): presubmit.sh and doctor.sh ask it, and the
+# Python and TypeScript toolkits name it when the `julia` they would run isn't the reference. It
+# tries, in order: `$JULIA`; `julia` on the path; either as juliaup's launcher, given `+VERSION`;
+# juliaup's launcher where juliaup puts it (`~/.juliaup/bin`), for a shell whose PATH lacks it; and
+# juliaup's own copy of the version (`$JULIAUP_DEPOT_PATH` or `~/.julia`, under `juliaup/`).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 want=$(cat "$root/tools/reference_julia")
 read -r -a flags < "$root/tools/reference_julia_flags"
 # `+VERSION` is for juliaup's launcher only. The reference's own binary, first on the path, takes it for a file.
 version() { "$@" --startup-file=no -e 'print(VERSION)' 2> /dev/null || true; }
-run=(julia)
-[ "$(version julia)" = "$want" ] || run=(julia "+$want")
-got=$(version "${run[@]}")
-[ "$got" = "$want" ] || { echo "error: the reference is Julia $want, and ${run[*]} gives ${got:-an error}" >&2; exit 1; }
+run=()
+tried=""
+try() {
+  [ ${#run[@]} -eq 0 ] || return 0
+  local got
+  got=$(version "$@")
+  if [ "$got" = "$want" ]; then
+    run=("$@")
+  else
+    [ -n "$got" ] && got="Julia $got" || got="no run"
+    tried="$tried
+  $*: $got"
+  fi
+}
+first=${JULIA:-julia}
+try "$first"
+try "$first" "+$want"
+launcher="${JULIAUP_HOME:-$HOME/.juliaup}/bin/julia"
+[ -x "$launcher" ] && try "$launcher" "+$want"
+for own in "${JULIAUP_DEPOT_PATH:-$HOME/.julia}"/juliaup/julia-"$want"+*/bin/julia; do
+  [ -x "$own" ] && try "$own"
+done
+[ ${#run[@]} -gt 0 ] || { echo "error: the reference is Julia $want (tools/reference_julia), and none of these is it:$tried" >&2; exit 1; }
 if [ "${1:-}" = "--command" ]; then
   printf '%s\n' "${run[@]}" "${flags[@]}"
+  exit 0
+fi
+if [ "${1:-}" = "--bindir" ]; then
+  dir=$("${run[@]}" --startup-file=no -e 'print(Sys.BINDIR)')
+  [ -x "$dir/julia" ] || { echo "error: ${run[*]} says its binary is in $dir, and no julia is there" >&2; exit 1; }
+  printf '%s\n' "$dir"
   exit 0
 fi
 exec "${run[@]}" "${flags[@]}" "$@"
