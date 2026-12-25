@@ -3,7 +3,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { index, moduleOf, parse, sources, splitLines, type Source } from "./symbol_index.ts";
+import { splitLines } from "../lib/toolkit.ts";
+import { index, moduleOf, parse, sources, type Source } from "./symbol_index.ts";
 
 let dir = "";
 beforeEach(() => {
