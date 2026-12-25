@@ -19,7 +19,7 @@
 | Q4 | answered | May a limit refuse a move before it's made, by counting the verbs and cells of a primitive? | a theorem over `Verbs.antt` | **Yes, proved for every primitive at once** ([readings](../readings/README.md), C17). Pure work inside a primitive stays uncounted |
 | Q5 | open | What may type inference answer, where a program sees the answer (`typeof([f(x) for x in Int[]])`)? | a rule: any type that holds all results | `kernel` runs Julia's own inference to know what rc1 says |
 | Q6 | open | Do loops beat compiled Julia if their graphs are printed as code, and not interpreted? | 42 loops, one session | 6 of 30 win interpreted |
-| Q7 | open | Can the compiler stage run on an engine, so that the definition never learns of its code? | step 0 of crutcher/verne#2191, both ways | the contract fits tail calls on paper only |
+| Q7 | answered | Can the compiler stage run on an engine, so that the definition never learns of its code? | step 0 of crutcher/verne#2191 | **It needn't** (D10): moving the definition to `XCode` costs about 360 mechanical lines. The contract stays for engines that take other steps |
 | Q8 | open | What does a new Julia cost our proofs of its code? | re-export, and count what still checks | C16 is the first number |
 | Q9 | open | Does an unlogged input get in anywhere: a hash order, an address, a clock? | run a corpus twice and compare whole states | it would break replay without a word |
 | Q10 | open | What does a prefix of thousands of methods cost at start-up? | load a method when it's first called; measure | crutcher/verne#1175 |
@@ -28,8 +28,10 @@
 | Q13 | open | Can the binary itself promise that every byte it writes is what the program means, for programs that never end too? | the contract of our toy, on `verne`'s own loop | today its contract says nothing (`ghost told = ⊤` in `main.rt`) |
 | Q14 | open | Could a primitive's program be *data*, so that one proved evaluator of verbs runs them all, and they can be printed as code? | write ten of them in a small first-order language, and prove that it means the same | `Do` holds functions today |
 | Q15 | open | When are two states the same to everybody who can look? The engine contract asks for equal states, with the count of objects and those that nobody can reach, so a fast `push!` can't sign it | a relation up to names, addresses and garbage, that every verb respects | `rfc02/definition`, `LANES.md`: thought true, not proved; false for programs that ask for an address or an `objectid` |
-| Q16 | open | How many programs does the definition itself run right, in the proof checker? | all that can be wrapped of `main`'s 189, and the 1,008 documentation examples | of 20 picked by script 15 end as in rc1, none differs, 5 weren't done after 7 minutes |
+| Q16 | open | How many programs does the definition itself run right, in the proof checker? | the rest of `main`'s 189 that can be wrapped, and the 1,008 documentation examples | 919 of its own 934, 126 of 146 that an attacker wrote, and 20 of 20 of `main`'s, the longest in 415,517 moves. The checker runs on the Mac too |
 | Q17 | open | How many programs run with Verne's own parser and lowerer in front of Julia's `Base`? | its lowered code on `kernel` | never tried: C7 used Julia's own front end as data |
+| Q18 | open | How far does the bridge go: how many of the 100 rows of `builtins.tsv` do the same as the definition's primitive or as `Base`'s own code? | row by row, first by running both, then by proof | crutcher/verne#2239. 27 rows are primitives, 73 are functions of `Base` as host code |
+| Q19 | open | Do `main`'s proved `<:` and method order (crutcher/verne#1231, crutcher/verne#1233) answer our 252,000 questions as rc1 does? | one bank of questions for `main`, the definition and `kernel` | `main` now transcribes `type_morespecific_` itself, so two of us are writing one judge |
 
 ## Assumptions
 

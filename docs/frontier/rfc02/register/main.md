@@ -12,6 +12,6 @@ A row closes when the two sides agree, when one lands, or when we undo ours. The
 | M6 | open | An immutable value is shared and holds no printed names | It's copied deep, with names | F20, F23 |
 | M7 | open | Asking about a type changes nothing that a program could see | Each question writes the type store, which is part of the process | F26; in `rfc02/definition` types are terms |
 | M8 | open | What two engines must agree on is what can be seen: output, questions, the ending, both ways | Exact agreement of the two evaluators, state and all | ours follows from theirs, so nothing has to give |
-| M9 | open | Handlers for `try`, on both evaluators | None yet; M10 waits for them | on `rfc02/next`; crutcher/verne#1637 |
+| M9 | open | Handlers for `try`, on both evaluators | None yet; M10 waits for them | on `rfc02/next`; crutcher/verne#1637. After layer 3 of crutcher/verne#2191, which takes `eval` and `lower` for itself |
 | M10 | open | Tasks are a goal | `docs/SPEC.md` leaves them out for now | `rfc02/definition`: `Tasks.antt`, `Moves.antt` |
 | M11 | undone | A theorem on `rfc02/next` said less than `main`'s, since it left out values that a program throws | – | repaired on `rfc02/meaning`, `lower/proofs/Thrown.antt` |

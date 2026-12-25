@@ -32,4 +32,7 @@ Bugs, gaps and traps that we confirmed. Each goes to an issue as soon as it's co
 | F28 | filed | A limit on calls bounds the native stack and not the memory of waiting calls: 1.3 GB at 50,000 calls of a function with 100 locals | crutcher/verne#2214 | |
 | F29 | filed | The parser's limit can hide behind another error; and a limit on calls prints what a program's own `StackOverflowError()` would | a comment on crutcher/verne#1255 | |
 | F30 | filed | After the depth diagnostic, parsing goes on a hundred times slower inside a body or a condition | a comment on crutcher/verne#108 | |
-| F31 | filed | A write that is answered from the trace breaks the theorems that no run depends on its trace | a comment on crutcher/verne#2191 | nothing built yet |
+| F31 | filed | A write that is answered from the trace breaks the theorems that no run depends on its trace | a comment on crutcher/verne#2191 | nothing built yet; said again on 2026-12-25 |
+| F32 | filed | Julia: `<:` forgets a tuple's length once its count is fixed elsewhere; compiled `isa` answers wrongly | crutcher/verne#2234 | 1.10 to the nightly |
+| F33 | filed | Julia: `<:` says yes with a variable below one that a `Union` bounds; compiled `isa` answers wrongly | crutcher/verne#2235 | 1.10 to the nightly |
+| F34 | filed | Julia: a method refuses a value of its own declared type, `f(::Pair2)`, because normalizing makes a variable diagonal | crutcher/verne#2236 | also refutes the theorem planned in crutcher/verne#1371 for whole types: a comment there |
