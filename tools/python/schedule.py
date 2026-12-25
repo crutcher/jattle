@@ -1234,7 +1234,9 @@ AREA_CRATES = {
 }
 AREA_DIRS = {
     "area:testing": ("tests",), "area:proofs": ("tools/python", "tests/mutants"),
-    "area:tools": ("tools", "bazel", "build", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock"),
+    # Tracked paths only (#1529): `build/` and `MODULE.bazel.lock` are git-ignored, so no handed-over change
+    # touches them, and a checkout that Bazel hasn't built has neither.
+    "area:tools": ("tools", "bazel", "BUILD.bazel", "MODULE.bazel"),
     "area:docs": ("docs", "adr", "strategies", "AGENTS.md", "CONTRIBUTING.md", "FLOW.md", "README.md", "STYLE.md"),
 }
 
