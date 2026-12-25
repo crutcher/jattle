@@ -1,8 +1,10 @@
 # Seven experiments before the next large implementation
 
-These are proposed research trials. None was executed in this documentation turn. A “session” is
-a scope boundary for the first question, not a promise that its mechanization will finish in that
-time. Preserve a failed conjecture and its smallest counterexample as a useful result.
+These are the original proposed research trials. The [bounded follow-up](labs/README.md) now
+records a partial X1 primitive bridge, an X3 reconstruction model, and X2 source inspection.
+Their full exit gates below remain open. A “session” is a scope boundary for the first question,
+not a promise that its mechanization will finish in that time. Preserve a failed conjecture and
+its smallest counterexample as a useful result.
 
 The recommendation is to start **X1 and X3**: test whether the proof islands connect, and whether
 the engine contract permits genuinely different implementations without becoming vacuous. X2 is

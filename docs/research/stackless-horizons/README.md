@@ -1,8 +1,13 @@
 # Research directions for a stackless Verne
 
-Research snapshot, 2026-12-25. These are proposals and experiment designs, not adopted architecture,
-new proof results, or a replacement for the GitHub work queue. The user requested a local research
+Research snapshot, 2026-12-25. The dossiers are proposals and experiment designs, not adopted
+architecture or a replacement for the GitHub work queue. The user requested a local research
 worktree; the permanent home of these documents is deliberately undecided.
+
+**Latest: [bounded follow-up and checked artifacts](labs/README.md).** X1 now has a symbolic bridge
+between the actual signed-comparison primitives. X3 has a checked reconstruction model and
+executable negative controls. X2 has twelve pinned primitive rows that expose aliasing, partial
+failure and host-request obligations. Neither executable lab establishes whole-machine refinement.
 
 **The strongest direction is to make one small execution semantics support several independently
 useful products: an interpreter, proofs of upstream Base, checked specialization, replay, and
@@ -115,6 +120,7 @@ keep unfavorable results, and stop at each experiment's stated boundary. Promote
 existing RFC register or an issue only after it has survived statement review and an independent
 counterexample attempt. This turn does not approve those future implementation changes.
 
-No Rattle, AnTT, Julia, or production source was changed for this packet. No benchmark or proof was
-rerun to produce its research conclusions. The source inspection, literature checks, document checks,
-and their limits are recorded in [sources.md](sources.md).
+The initial synthesis changed no Rattle, AnTT, Julia, or production source and reran no benchmark
+or proof for its research conclusions; its source inspection and document checks are recorded in
+[sources.md](sources.md). The [follow-up](labs/README.md) adds small AnTT and TypeScript research
+artifacts, with capped warm-cache checks. Production source remains unchanged.

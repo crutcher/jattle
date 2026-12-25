@@ -1,0 +1,138 @@
+-- One reply boundary, not Julia's machine. Every stored number is an opaque scalar.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌*◌
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub record Frame : Type 0 where
+  pub value : ℕ
+  pub world : ℕ
+  pub exception_root : ℕ
+
+pub record Logical : Type 0 where
+  pub active : Frame
+  pub caller : Frame
+  pub pending : ℕ
+  pub deliveries : ℕ
+
+-- The physical order differs from the logical record and has no stored frames.
+pub record Packed : Type 0 where
+  pub p0 : ℕ
+  pub p1 : ℕ
+  pub p2 : ℕ
+  pub p3 : ℕ
+  pub p4 : ℕ
+  pub p5 : ℕ
+  pub p6 : ℕ
+  pub p7 : ℕ
+
+pub data Cell : Type 0 where
+  c0 : Cell
+  c1 : Cell
+  c2 : Cell
+  c3 : Cell
+  c4 : Cell
+  c5 : Cell
+  c6 : Cell
+  c7 : Cell
+
+abbrev pub read_cell : Packed → Cell → ℕ
+read_cell p c0 = p.p0
+read_cell p c1 = p.p1
+read_cell p c2 = p.p2
+read_cell p c3 = p.p3
+read_cell p c4 = p.p4
+read_cell p c5 = p.p5
+read_cell p c6 = p.p6
+read_cell p c7 = p.p7
+
+-- No guest evaluation, user function, loop or arbitrary projection in this syntax.
+pub data Expr : Type 0 where
+  slot : Cell → Expr
+  constant : ℕ → Expr
+
+abbrev pub evaluate : Packed → Expr → ℕ
+evaluate p (slot c) = read_cell p c
+evaluate p (constant n) = n
+
+-- One expression selection and one emitted field are charged per list element.
+-- This is a cost model, not a machine-time or arbitrary-precision arithmetic bound.
+abbrev pub reconstruct : Packed → List Expr → List ℕ × ℕ
+reconstruct p [] = ([], 0)
+reconstruct p (e ∷ es) =
+  let rest = reconstruct p es in (evaluate p e ∷ rest.0, 2 + rest.1)
+
+pub reconstruction_cost : (p : Packed) (es : List Expr) → (reconstruct p es).1 ≡ 2 * length es
+reconstruction_cost p [] = refl
+reconstruction_cost p (e ∷ es) = omega (reconstruction_cost p es)
+
+pub record Schema : Type 0 where
+  pub active_value : Expr
+  pub active_world : Expr
+  pub active_root : Expr
+  pub caller_value : Expr
+  pub caller_world : Expr
+  pub caller_root : Expr
+  pub pending : Expr
+  pub deliveries : Expr
+
+abbrev pub canonical : Schema
+canonical = record {
+  active_value = slot c3; active_world = slot c2; active_root = slot c5;
+  caller_value = slot c4; caller_world = slot c6; caller_root = slot c1;
+  pending = slot c0; deliveries = slot c7;
+}
+
+abbrev pub decode : Schema → Packed → Logical
+decode m p = record {
+  active = record { value = evaluate p m.active_value; world = evaluate p m.active_world; exception_root = evaluate p m.active_root };
+  caller = record { value = evaluate p m.caller_value; world = evaluate p m.caller_world; exception_root = evaluate p m.caller_root };
+  pending = evaluate p m.pending; deliveries = evaluate p m.deliveries;
+}
+
+abbrev pub encode : Logical → Packed
+encode s = record {
+  p0 = s.pending; p1 = s.caller.exception_root; p2 = s.active.world; p3 = s.active.value;
+  p4 = s.caller.value; p5 = s.active.exception_root; p6 = s.caller.world; p7 = s.deliveries;
+}
+
+pub ready : (s : Logical) → decode canonical (encode s) ≡ s
+ready s = refl
+
+-- These operations have a separate input guard: pending must be the fresh reply's id.
+abbrev pub resume : Logical → ℕ → Logical
+resume s answer = record s {
+  active = record s.active { value = answer };
+  pending = 0; deliveries = suc s.deliveries;
+}
+
+abbrev pub packed_resume : Packed → ℕ → Packed
+packed_resume p answer = record p { p0 = 0; p3 = answer; p7 = suc p.p7 }
+
+-- One packed turn matches exactly one reference reply transition, for all data.
+pub resume_refines : (p : Packed) (answer : ℕ) → decode canonical (packed_resume p answer) ≡ resume (decode canonical p) answer
+resume_refines p answer = refl
+
+pub positive_reference_progress : (p : Packed) (answer : ℕ)
+    → (n : ℕ) × (n ≡ 1) × (decode canonical (packed_resume p answer) ≡ resume (decode canonical p) answer)
+positive_reference_progress p answer = (1, refl, resume_refines p answer)
+
+pub roots_preserved : (p : Packed) (answer : ℕ)
+    → ((decode canonical (packed_resume p answer)).active.exception_root ≡ (decode canonical p).active.exception_root)
+    × ((decode canonical (packed_resume p answer)).caller.exception_root ≡ (decode canonical p).caller.exception_root)
+roots_preserved p answer = (refl, refl)
+
+pub worlds_preserved : (p : Packed) (answer : ℕ)
+    → ((decode canonical (packed_resume p answer)).active.world ≡ (decode canonical p).active.world)
+    × ((decode canonical (packed_resume p answer)).caller.world ≡ (decode canonical p).caller.world)
+worlds_preserved p answer = (refl, refl)
+
+pub cannot_consume_twice : (p : Packed) (answer id : ℕ) → (packed_resume p answer).p0 ≡ suc id → ⊥
+cannot_consume_twice p answer id h = omega h
+
+abbrev pub drops_caller_root : Schema
+drops_caller_root = record canonical { caller_root = constant 0 }
+
+pub dropping_root_is_detected : (p : Packed) → p.p1 ≡ 1
+    → (decode drops_caller_root p).caller.exception_root ≡ (decode canonical p).caller.exception_root → ⊥
+dropping_root_is_detected p root h = omega (root, h)

@@ -1,9 +1,10 @@
 # Sources, revisions and limits of the evidence
 
-Snapshot date: **2026-12-25**. This dossier is local research and planning requested by the user.
-It adds no product code and does not adopt a new reference semantics. Existing proofs and timings
-are attributed to their source reports; no Verne, Rattle, AnTT or Julia proof, build or benchmark
-was rerun for the research conclusions.
+Snapshot date: **2026-12-25**. This ledger records the initial local research and planning pass.
+It added no product code and adopted no new reference semantics. Existing proofs and timings
+were attributed to their source reports; no Verne, Rattle, AnTT or Julia proof, build or benchmark
+was rerun for those research conclusions. The later [bounded follow-up](labs/README.md) records
+its new AnTT and TypeScript artifacts and their separate warm-cache validation.
 
 The working tree for the integrated result is `research/stackless-horizons-20261225`, initially
 created from local main `732ed18035d54e8fc9571cda938da70623d82b65`, then based on fetched main
