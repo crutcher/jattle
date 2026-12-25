@@ -1,0 +1,17 @@
+# Where our design differs from `main`
+
+A row closes when the two sides agree, when one lands, or when we undo ours. The evidence is what we'd show.
+
+| Id | Status | We say | `main` has or plans | Evidence, and where it was raised |
+|---|---|---|---|---|
+| M1 | open | Every limit, call depth too, is outside of what a program means. A program sees one only if the host throws it in as an input | Depth is part of the semantics | a proved example that ends with 7 or 1 by the limit; one theorem for all limits (C2). Raised on crutcher/verne#921, 2026-12-25 |
+| M2 | open | A compiler stage's code runs on an engine with a proved contract; the definition stays on `CodeInfo` | Both evaluators move to the stage's code, with 5,223 lines of lowering's proof | C4, C15. Raised on crutcher/verne#2191, with a way to measure both |
+| M3 | open | Load a function of `Base` from Julia's own source before writing it by hand; a hand-written one is a fast path that owes the same answers | Transcriptions now, Julia's source at M11 | C5, C6, C7. Raised on crutcher/verne#2060 |
+| M4 | open | What a write is answered depends on all that was said before, failed attempts too | It depends on the trace | F31. Raised on crutcher/verne#2191 |
+| M5 | open | A call hands over the function and its arguments | It hands over the callee's first frame, whose size depends on the callee's code | `rfc02/meaning`, `Tables.antt`: most of it relates two such frames. Not raised yet |
+| M6 | open | An immutable value is shared and holds no printed names | It's copied deep, with names | F20, F23 |
+| M7 | open | Asking about a type changes nothing that a program could see | Each question writes the type store, which is part of the process | F26; in `rfc02/definition` types are terms |
+| M8 | open | What two engines must agree on is what can be seen: output, questions, the ending, both ways | Exact agreement of the two evaluators, state and all | ours follows from theirs, so nothing has to give |
+| M9 | open | Handlers for `try`, on both evaluators | None yet; M10 waits for them | on `rfc02/next`; crutcher/verne#1637 |
+| M10 | open | Tasks are a goal | `docs/SPEC.md` leaves them out for now | `rfc02/definition`: `Tasks.antt`, `Moves.antt` |
+| M11 | undone | A theorem on `rfc02/next` said less than `main`'s, since it left out values that a program throws | – | repaired on `rfc02/meaning`, `lower/proofs/Thrown.antt` |

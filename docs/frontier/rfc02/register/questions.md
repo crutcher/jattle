@@ -1,0 +1,37 @@
+# Questions, blockers and assumptions
+
+## Blockers
+
+| Id | Status | What is blocked, and by what | What clears it | Issue |
+|---|---|---|---|---|
+| B1 | open | A theorem about a program that people can run: the definition only computes in the proof checker, and the kernel that runs everything isn't proved | a proved interpreter of the definition | – |
+| B2 | open | `Base` from its own files: our lowering takes 25% of its 13,273 statements | the gaps of `docs/design/base-inventory.md` | crutcher/verne#2076 to crutcher/verne#2093 |
+| B3 | open | Tasks, every order, `race`: a run of the definition begins with one thread, and nothing starts another | a row that starts a thread, and which task a thread may take | – |
+| B4 | open | `try` on `main`: handlers exist only on our branches, and lowering's `try` waits for them | the handlers ported, before or after crutcher/verne#2191's pivot | crutcher/verne#1637, crutcher/verne#2091 |
+
+## Open questions
+
+| Id | Status | Question | How it gets answered | Notes |
+|---|---|---|---|---|
+| Q1 | open | Are values as trees fast enough for an engine, or does an engine need flat words and a `decode`? | the interpreter's first hours | `kernel` has flat words in Julia's layout, and most of its mistakes were where values become objects |
+| Q2 | open | Which method wins, said in one sentence? rc1's rule takes 1,390 lines, and nobody who read them could say what they mean | the three implementations on the same questions | rc1 contradicts itself in places |
+| Q3 | open | How much of `Base`'s method choice does `main`'s proved code settle now that it has three-valued specificity? | the 5,588 recorded choices again | it was 31%, none wrong |
+| Q4 | open | May a limit refuse a move before it's made, by counting the verbs and cells of a primitive? | a theorem over `Verbs.antt` | pure work inside a primitive stays uncounted |
+| Q5 | open | What may type inference answer, where a program sees the answer (`typeof([f(x) for x in Int[]])`)? | a rule: any type that holds all results | `kernel` runs Julia's own inference to know what rc1 says |
+| Q6 | open | Do loops beat compiled Julia if their graphs are printed as code, and not interpreted? | 42 loops, one session | 6 of 30 win interpreted |
+| Q7 | open | Can the compiler stage run on an engine, so that the definition never learns of its code? | step 0 of crutcher/verne#2191, both ways | the contract fits tail calls on paper only |
+| Q8 | open | What does a new Julia cost our proofs of its code? | re-export, and count what still checks | C16 is the first number |
+| Q9 | open | Does an unlogged input get in anywhere: a hash order, an address, a clock? | run a corpus twice and compare whole states | it would break replay without a word |
+| Q10 | open | What does a prefix of thousands of methods cost at start-up? | load a method when it's first called; measure | crutcher/verne#1175 |
+| Q11 | open | Which C functions become requests to the host, and which code of ours? `Base`'s sources name 656, and our table has 263 | library by library | GMP and MPFR: `main`'s proved numbers |
+
+## Assumptions
+
+| Id | Status | We assume | Why | It would fall if |
+|---|---|---|---|---|
+| A1 | holds | The meaning of a program is given by lowered code, a statement a move | Julia's compiler works there; two sessions built on it | tools need the source tree's meaning |
+| A2 | fell | We write Julia's library down ourselves | – | `Base` runs as data (C7) |
+| A3 | holds | Rattle stays as it is: x86-64 Linux, no code made at run time | we don't fork it | speed needs a compiler of our own |
+| A4 | holds | Strong models make proofs cheap enough to plan with | 22 functions at 2 to 17 minutes each | proofs about arrays and dispatch cost ten times that |
+| A5 | shaken | Beating rc1 on yardsticks that we chose says something | 204 of 204, and still one in five of the red teams' programs was wrong | yardsticks that nobody chose disagree: use those |
+| A6 | holds | Few programs depend on catching a stack overflow | four places in Julia's own files, all tests | a census of packages |

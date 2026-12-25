@@ -27,3 +27,7 @@ Bugs, gaps and traps that we confirmed. Each goes to an issue as soon as it's co
 | F25 | filed | In `sub_env`'s spec a `where` variable can't stand for a value, so its completeness theorem's "no" can differ from Julia's | crutcher/verne#1823 | |
 | F26 | filed | A call's cost grows with the program, and with the types that it only asks about | a comment on crutcher/verne#1175 | |
 | F27 | filed | The ledger says that lowering's output is proved well formed; it wasn't | a comment on crutcher/verne#1616 | `main` is proving it now (crutcher/verne#2035) |
+| F28 | filed | A limit on calls bounds the native stack and not the memory of waiting calls: 1.3 GB at 50,000 calls of a function with 100 locals | crutcher/verne#2214 | |
+| F29 | filed | The parser's limit can hide behind another error; and a limit on calls prints what a program's own `StackOverflowError()` would | a comment on crutcher/verne#1255 | |
+| F30 | filed | After the depth diagnostic, parsing goes on a hundred times slower inside a body or a condition | a comment on crutcher/verne#108 | |
+| F31 | filed | A write that is answered from the trace breaks the theorems that no run depends on its trace | a comment on crutcher/verne#2191 | nothing built yet |
