@@ -6,7 +6,7 @@
 -- - **`tied`: `meaning` (`Meaning.antt`) is the closed tree of the running body and then of its callers,** an equation between trees: the same events,
 --   the same end, and the same silent steps.
 -- - `close-bind`, **`call-is`**: what runs above some callers means what it means alone, and then those callers with its end.
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌≤◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
 from native.List use length, get_elem?, take
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
 from std.Logic use inl, inr
@@ -16,12 +16,14 @@ from RattleTrees.Node use Node, Signature, choose, fault, fin, graft, map_childr
 from RattleTrees.Tree use Tree, generate, node, pure, root, step, ◌>>=◌
 from RattleTrees.Proofs.Tree use bind-pure, bind_assoc, follows_unique, generate_unique, node-bind, pure-bind, root-bind, root-generate, root-node, root_injective, step-bind
 from Rattle.base.specs use ok, thrown
+from Rattle.facts.specs.Lemmas.State use done, stop
 from Rattle.ir.specs use CodeInfo
 from Rattle.eval.specs.Process use Process, Event
 from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, Suspended, State, Moved, going, stopped, resumed, under, unwind, returned_to, move, quiet, catch_in, deliver
 from Rattle.eval.specs.Meaning use Writes, Seed, told, grow, shown, meaning, bare, free_move, with_fuel, trace_of, hushed
-from Rattle.eval.specs.Lemmas.Machine use above, lifted, move-above, unwind-above, returned_to-above
-from Rattle.eval.specs.Lemmas.Trace use after_moved, after_m, after_s
+from Rattle.eval.specs.Lemmas.Machine use above, lifted, lifted-none, move-above, unwind-above, returned_to-above, none-last
+from Rattle.eval.specs.Lemmas.Limits use Within, fit
+from Rattle.eval.specs.Lemmas.Trace use after_moved, after_m, after_s, returned_to-after, unwind-after
 
 -- A call, seen from its caller: the callee's first state, with no callers; answered by how the callee ended, and the machine that it left.
 abbrev pub Calls : Signature
@@ -103,3 +105,219 @@ mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
       second (choose n k) = refl
       second (op (inl s) k) = refl
       second (op (inr e) k) = refl
+
+  -- ---- The nodes of an open tree
+
+  open-event : (e : Event) (es : List Event) (x : Moved) → opened (e ∷ es, x) ≡ node (op (inr e) λ _. opened (es, x))
+  unfolding opened
+  open-event e es x = root_injective (root-generate open_grow (e ∷ es, x) ∙ sym (root-node _))
+
+  open-ended : (r : Result) (m : Machine) → opened ([], stopped r m) ≡ pure (r, m)
+  unfolding opened
+  open-ended r m = root_injective (root-generate open_grow ([], stopped r m) ∙ sym (root-node _))
+
+  open-move : (s : State) → State.callers s ≡ [] → opened ([], going s) ≡ step (opened (told (free_move ci bs s)))
+  unfolding opened
+  open-move s e = root_injective (root-generate open_grow ([], going s) ∙ rw (e) (sym (root-node _)))
+
+  open-call : (s : State) (c : Suspended) (cs : List Suspended) → State.callers s ≡ c ∷ cs → opened ([], going s) ≡ node (op (inl (alone s)) λ x. opened (back c x))
+  unfolding opened
+  open-call s c cs e = root_injective (root-generate open_grow ([], going s) ∙ rw (e) (sym (root-node _)))
+
+  -- `es` written, and then `t`.
+  abbrev pub written : {A : Type 0} → List Event → Open A → Open A
+  written [] t = t
+  written (e ∷ es) t = node (op (inr e) λ _. written es t)
+
+  open-written : (t es : List Event) (x : Moved) → opened (t ++ es, x) ≡ written t (opened (es, x))
+  open-written [] es x = refl
+  open-written (e ∷ t) es x = open-event e (t ++ es) x ∙ ap (λ u. node (op (inr e) λ _. u)) (open-written t es x)
+
+  written-bind : {A B : Type 0} (es : List Event) (t : Open A) (next : A → Open B) → (written es t >>= next) ≡ written es (t >>= next)
+  written-bind [] t next = refl
+  written-bind (e ∷ es) t next = node-bind (op (inr e) λ _. written es t) next ∙ ap (λ u. node (op (inr e) λ _. u)) (written-bind es t next)
+
+  -- ---- The callers
+
+  -- What some callers make of an ending above them, the last (the innermost) first.
+  abbrev pub rest : List Suspended → Ended → Open Ended
+  rest [] x = pure x
+  rest (c ∷ cs) x = rest cs x >>= λ y. opened (back c y)
+
+  -- The running body, and then its callers.
+  abbrev pub plug : Seed → Open Ended
+  plug (es, going s) = opened (es, going (alone s)) >>= rest (State.callers s)
+  plug (es, stopped r m) = opened (es, stopped r m)
+
+  -- No caller waits in it.
+  abbrev Bare_stack : Moved → Type 0
+  Bare_stack (going s) = State.callers s ≡ []
+  Bare_stack (stopped r m) = Unit {0}
+
+  plug-alone : (es : List Event) (x : Moved) → Bare_stack x → plug (es, x) ≡ opened (es, x)
+  plug-alone es (going s) b =
+    let same : alone s ≡ s = ap (λ l. record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = l }) (sym b) in
+    ap (λ l. opened (es, going (alone s)) >>= rest l) b ∙ bind-pure (opened (es, going (alone s))) ∙ ap (λ s. opened (es, going s)) same
+  plug-alone es (stopped r m) b = refl
+
+  -- What a caller makes of an ending has no caller of its own.
+  back-alone : (c : Suspended) (r : Result) (m : Machine) → Bare_stack (lifted (c ∷ []) (stopped r m))
+  back-alone c (finished (ok v)) m =
+    let d = deliver (Suspended.dest c) v (resumed c m) in
+    elim d.0 as (λ x. d.0 ≡ x → Bare_stack (returned_to c [] v m)) [
+      | done k ↦ λ e. rw (e) refl
+      | stop y ↦ λ e. elim (catch_in y d.1).0 as (λ x. (catch_in y d.1).0 ≡ x → Bare_stack (returned_to c [] v m)) [
+          | done l ↦ λ q. rw (e, q) refl
+          | stop z ↦ λ q. rw (e, q) tt
+        ] refl
+    ] refl
+  back-alone c (finished (thrown y)) m = elim (catch_in y (resumed c m)).0
+    as (λ x. (catch_in y (resumed c m)).0 ≡ x → Bare_stack (under c (stopped (finished (thrown y)) m))) [
+      | done l ↦ λ e. rw (e) refl
+      | stop z ↦ λ e. rw (e) tt
+    ] refl
+  back-alone c out_of_fuel m = tt
+
+  -- A list of callers is its first, and what is left above it.
+  lifted-first : (c : Suspended) (k : List Suspended) (x : Moved) → lifted (c ∷ k) x ≡ lifted (c ∷ []) (lifted k x)
+  lifted-first c k (going s) = refl
+  lifted-first c [] (stopped (finished (ok v)) m) = refl
+  lifted-first c (d ∷ k) (stopped (finished (ok v)) m) =
+    let l = d ∷ k in
+    let i = length l - 1 in
+    let ix : length (c ∷ l) - 1 ≡ suc i = omega in
+    ap (λ j. elim (get_elem? (c ∷ l) j) [ | none ↦ stopped (finished (ok v)) m | some e ↦ returned_to e (take j (c ∷ l)) v m ]) ix
+    ∙ elim (get_elem? l i) as (λ o. get_elem? l i ≡ o → elim o [ | none ↦ stopped (finished (ok v)) m | some e ↦ returned_to e (c ∷ take i l) v m ]
+        ≡ lifted (c ∷ []) (elim o [ | none ↦ stopped (finished (ok v)) m | some e ↦ returned_to e (take i l) v m ])) [
+        | none ↦ λ e. absurd (cc (none-last l e))
+        | some e ↦ λ q. returned_to-above e (take i l) (c ∷ []) v m
+      ] refl
+  lifted-first c k (stopped (finished (thrown y)) m) = unwind-above y k (c ∷ []) m
+  lifted-first c k (stopped out_of_fuel m) = refl
+
+  told-after : (t : List Event) (x : Moved) → told (after_moved t x) ≡ (t ++ (told x).0, (told x).1)
+  told-after t (going s) = refl
+  told-after t (stopped r m) = refl
+
+  lifted-after : (t : List Event) (c : Suspended) (r : Result) (m : Machine) → lifted (c ∷ []) (stopped r (after_m t m)) ≡ after_moved t (lifted (c ∷ []) (stopped r m))
+  lifted-after t c (finished (ok v)) m = returned_to-after t c [] v m
+  lifted-after t c (finished (thrown y)) m = unwind-after t y (c ∷ []) m
+  lifted-after t c out_of_fuel m = refl
+
+  hushed-after : (m : Machine) → after_m (trace_of m) (hushed m) ≡ m
+  hushed-after m =
+    ap (λ t. record { frame = Machine.frame m; process = record (Machine.process m) { trace = t }; world = Machine.world m }) (append-nil (trace_of m))
+
+  told-alone : (x : Moved) → Bare_stack x → Bare_stack (told x).1
+  told-alone (going s) b = b
+  told-alone (stopped r m) b = tt
+
+  -- One caller more.
+  one-more : (c : Suspended) (x : Moved) → plug (told (lifted (c ∷ []) x)) ≡ (plug (told x) >>= λ y. opened (back c y))
+  one-more c (going s) = sym (bind_assoc (opened (trace_of (State.m s), going (alone (quiet s)))) (rest (State.callers s)) (λ y. opened (back c y)))
+  one-more c (stopped r m) =
+    let t = trace_of m in
+    let y = lifted (c ∷ []) (stopped r (hushed m)) in
+    let e : told (lifted (c ∷ []) (stopped r m)) ≡ (t ++ (told y).0, (told y).1) =
+      ap (λ m. told (lifted (c ∷ []) (stopped r m))) (sym (hushed-after m)) ∙ ap told (lifted-after t c r (hushed m)) ∙ told-after t y in
+    let left : plug (told (lifted (c ∷ []) (stopped r m))) ≡ written t (opened (told y)) =
+      ap plug e ∙ plug-alone (t ++ (told y).0) (told y).1 (told-alone y (back-alone c r (hushed m))) ∙ open-written t (told y).0 (told y).1 in
+    let right : (opened (t, stopped r (hushed m)) >>= λ y. opened (back c y)) ≡ written t (opened (told y)) =
+      ap (λ l. opened (l, stopped r (hushed m)) >>= λ y. opened (back c y)) (sym (append-nil t))
+      ∙ ap (λ u. u >>= λ y. opened (back c y)) (open-written t [] (stopped r (hushed m)) ∙ ap (written t) (open-ended r (hushed m)))
+      ∙ written-bind t (pure (r, hushed m)) (λ y. opened (back c y))
+      ∙ ap (written t) (pure-bind (r, hushed m) (λ y. opened (back c y))) in
+    left ∙ sym right
+
+  -- **Above some callers:** the body, and then they.
+  more : (k : List Suspended) (x : Moved) → plug (told (lifted k x)) ≡ (plug (told x) >>= rest k)
+  more [] x = ap (λ x. plug (told x)) (lifted-none x) ∙ sym (bind-pure (plug (told x)))
+  more (c ∷ k) x =
+    ap (λ x. plug (told x)) (lifted-first c k x) ∙ one-more c (lifted k x)
+    ∙ ap (λ u. u >>= λ y. opened (back c y)) (more k x) ∙ bind_assoc (plug (told x)) (rest k) (λ y. opened (back c y))
+
+  -- ---- The tie
+
+  close-event : {A : Type 0} (e : Event) (k : Unit {0} → Open A) → close (node (op (inr e) k)) ≡ node (op e λ u. close (k u))
+  close-event e k = close-of (op (inr e) k)
+
+  close-step : {A : Type 0} (t : Open A) → close (step t) ≡ step (close t)
+  close-step t = close-of (choose (fin 0) λ _. t)
+
+  close-call : {A : Type 0} (s : State) (k : Ended → Open A) → close (node (op (inl s) k)) ≡ step (close (begun s >>= k))
+  close-call s k = close-of (op (inl s) k)
+
+  -- A state that has just called: its call's node, closed, is the callee's body and then the caller.
+  close-called : {A : Type 0} (es : List Event) (s : State) (c : Suspended) → State.callers s ≡ c ∷ [] → (next : Ended → Open A)
+      → close (opened (es, going s) >>= next) ≡ close (opened (es, going (alone s)) >>= rest (c ∷ []) >>= next)
+  close-called [] s c e next =
+    let left : close (opened ([], going s) >>= next) ≡ step (close (begun (alone s) >>= λ x. opened (back c x) >>= next)) =
+      ap (λ t. close (t >>= next)) (open-call s c [] e) ∙ ap close (node-bind (op (inl (alone s)) λ x. opened (back c x)) next)
+      ∙ close-call (alone s) (λ x. opened (back c x) >>= next) in
+    let last : (λ x. rest (c ∷ []) x >>= next) ≡ (λ x. opened (back c x) >>= next) = fun_ext (λ x. ap (λ t. t >>= next) (pure-bind x (λ y. opened (back c y)))) in
+    let right : close (opened ([], going (alone s)) >>= rest (c ∷ []) >>= next) ≡ step (close (begun (alone s) >>= λ x. opened (back c x) >>= next)) =
+      ap close (bind_assoc (opened ([], going (alone s))) (rest (c ∷ [])) next)
+      ∙ ap (λ f. close (opened ([], going (alone s)) >>= f)) last
+      ∙ ap (λ t. close (t >>= λ x. opened (back c x) >>= next)) (open-move (alone s) refl)
+      ∙ ap close (step-bind (begun (alone s)) (λ x. opened (back c x) >>= next)) ∙ close-step (begun (alone s) >>= λ x. opened (back c x) >>= next) in
+    left ∙ sym right
+  close-called {A} (e ∷ es) s c h next =
+    let side : (x : Moved) (f : Ended → Open A) → close (opened (e ∷ es, x) >>= f) ≡ node (op e λ _. close (opened (es, x) >>= f)) = λ x f.
+      ap (λ t. close (t >>= f)) (open-event e es x) ∙ ap close (node-bind (op (inr e) λ _. opened (es, x)) f) ∙ close-event e (λ _. opened (es, x) >>= f) in
+    side (going s) next ∙ ap (λ t. node (op e λ _. t)) (close-called es s c h next ∙ ap close (bind_assoc (opened (es, going (alone s))) (rest (c ∷ [])) next))
+    ∙ sym (side (going (alone s)) (λ x. rest (c ∷ []) x >>= next)) ∙ ap close (sym (bind_assoc (opened (e ∷ es, going (alone s))) (rest (c ∷ [])) next))
+
+  -- A move of the running body, alone, comes to a state with one caller at most.
+  close-plugged : (x : Moved) → Within 1 x → (next : Ended → Open Ended) → close (opened (told x) >>= next) ≡ close (plug (told x) >>= next)
+  close-plugged (going s) w next = elim (State.callers s) as (λ l. State.callers s ≡ l → close (opened (told (going s)) >>= next) ≡ close (plug (told (going s)) >>= next)) [
+    | [] ↦ λ e. ap (λ t. close (t >>= next)) (sym (plug-alone (trace_of (State.m s)) (going (quiet s)) e))
+    | c ∷ cs ↦ λ e. elim cs as (λ l. cs ≡ l → close (opened (told (going s)) >>= next) ≡ close (plug (told (going s)) >>= next)) [
+        | [] ↦ λ q.
+            let one : State.callers s ≡ c ∷ [] = e ∙ ap (λ l. c ∷ l) q in
+            close-called (trace_of (State.m s)) (quiet s) c one next
+            ∙ ap (λ l. close (opened (trace_of (State.m s), going (alone (quiet s))) >>= rest l >>= next)) (sym one)
+        | d ∷ ds ↦ λ q. absurd (omega (w, ap length e, ap length q))
+      ] refl
+  ] refl
+  close-plugged (stopped r m) w next = refl
+
+  -- What a seed of the machine's tree shows, put together from the bodies.
+  abbrev pub whole : Seed → Tree Writes Ended
+  whole x = close (plug x)
+
+  free-above : (s : State) → free_move ci bs s ≡ lifted (State.callers s) (free_move ci bs (alone s))
+  free-above s =
+    let k = State.callers s in
+    let room : suc (length k) ≡ 1 + length k = omega in
+    let whole_stack : with_fuel 1 s ≡ above k (with_fuel 1 (alone s)) =
+      ap (λ l. record { code = State.code s; pc = State.pc s; fuel = 1; m = State.m s; callers = l }) (sym (append-nil k)) in
+    ap (λ n. move n ci bs (with_fuel 1 s)) room ∙ ap (move (1 + length k) ci bs) whole_stack ∙ move-above 1 ci bs k (with_fuel 1 (alone s))
+
+  whole-event : (e : Event) (es : List Event) (x : Moved) → whole (e ∷ es, x) ≡ node (op e λ _. whole (es, x))
+  whole-event e es (going s) =
+    ap (λ t. close (t >>= rest (State.callers s))) (open-event e es (going (alone s)))
+    ∙ ap close (node-bind (op (inr e) λ _. opened (es, going (alone s))) (rest (State.callers s))) ∙ close-event e (λ _. plug (es, going s))
+  whole-event e es (stopped r m) = ap close (open-event e es (stopped r m)) ∙ close-event e (λ _. opened (es, stopped r m))
+
+  whole-move : (s : State) → whole ([], going s) ≡ step (whole (told (free_move ci bs s)))
+  whole-move s =
+    let k = State.callers s in
+    let x = free_move ci bs (alone s) in
+    ap (λ t. close (t >>= rest k)) (open-move (alone s) refl) ∙ ap close (step-bind (opened (told x)) (rest k)) ∙ close-step (opened (told x) >>= rest k)
+    ∙ ap step (close-plugged x (fit 1 ci bs (with_fuel 1 (alone s)) omega) (rest k) ∙ ap close (sym (more k x)) ∙ ap (λ x. whole (told x)) (sym (free-above s)))
+
+  each : (x : Seed) → root (whole x) ≡ map_children whole (grow ci bs x)
+  each (e ∷ es, x) = ap root (whole-event e es x) ∙ root-node (op e λ _. whole (es, x))
+  each ([], going s) = ap root (whole-move s) ∙ root-node (choose (fin 0) λ _. whole (told (free_move ci bs s)))
+  each ([], stopped r m) = ap (λ t. root (close t)) (open-ended r m) ∙ root-close (pure (r, m)) ∙ ap (λ n. map_children close (close_node n)) (root-node (ret (r, m)))
+
+  -- **The two trees are one.** What the machine does from a state is the running body's tree and then its callers', with every call's node
+  -- replaced by the body that it calls.
+  pub tied : (s : State) → meaning ci bs s ≡ close (body (bare s) >>= rest (State.callers (bare s)))
+  unfolding shown
+  tied s = sym (generate_unique (grow ci bs) whole each ([], going (bare s)))
+
+  -- **What a call means:** what the callee means alone, and then its callers with how it ended.
+  pub call-is : (s : State) → meaning ci bs s ≡ (meaning ci bs (alone s) >>= λ x. close (rest (State.callers (bare s)) x))
+  call-is s = tied s ∙ close-bind (body (bare s)) (rest (State.callers (bare s)))
+    ∙ ap (λ t. t >>= λ x. close (rest (State.callers (bare s)) x)) (ap close (sym (bind-pure (body (bare s)))) ∙ sym (tied (alone s)))
