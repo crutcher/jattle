@@ -142,7 +142,9 @@ tests among its static checks (`--static`, about ten seconds).
   single-select field's options and can reset every item's Status, so `schedule.py` never edits them:
   it looks them up by name and works with whichever exist.
 - **A presubmit step that says `reused` didn't run** (#2253): it reports a pass recorded for the same
-  inputs. `PRESUBMIT_FRESH=1 tools/shell/presubmit.sh` runs everything; deleting `build/reuse` in the
+  inputs. The conformance regeneration says how many of Julia's runs it replayed (`regenerate.sh`'s
+  `jl`, `CONFORMANCE_REUSE=1`): a program's bytes under the same Julia; every expectation is still
+  compared. `PRESUBMIT_FRESH=1 tools/shell/presubmit.sh` runs everything; deleting `build/reuse` in the
   main checkout forgets every pass.
 - **`difftest.ts` needs the reference Julia** (`juliaup`, the version in `presubmit.sh`); presubmit
   skips it otherwise.
