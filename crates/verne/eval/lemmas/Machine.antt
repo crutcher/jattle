@@ -6,6 +6,8 @@
 --   `walk`, `Sim` and the rest of `Refine.antt` are about the machine as they stand.
 -- - `move-weight`, `s_run-going`, `s_run-stopped`: every move that goes on makes the state's `weight`
 --   smaller, so `s_run` is the run to its end, one move at a time (the code's loop rests on these).
+-- - `step-factor`: the recursion's step is the machine's step, then the callee run by recursion
+--   (`run_control`): the two evaluators share every statement's code but the run of a body.
 -- - `move-above`, `s_walk-above`: a run above any stack `k` is the same run with `length k` more room,
 --   until it returns from its bottom activation (the stack-generic lemma a proof of calls needs).
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌, ◌≤◌, ◌<◌
@@ -24,9 +26,10 @@ from Rattle.eval.specs.EvalIr use
     run_from, stmt_at, read_m, entry, with_process, call_with, user_call, rhs_with, is_kwcall, by_name, fn_of, has_bodies,
     Called, ready, enter, ready_m, s_user_call, s_call_with, s_rhs_with, Dest, to_ssa, to_place, SControl, plain,
     s_call, plain_m, deliver, on_called, s_step, code_at, Suspended, State, Moved, going, stopped, returned_to, resumed,
-    moved, move, s_run, start_at, s_eval_ir, eval_ir, cost, waiting, weight, s_go, suspend, with_frame
+    moved, move, s_run, start_at, s_eval_ir, eval_ir, cost, waiting, weight, s_go, suspend, with_frame, body_at,
+    run_called, run_control, stored, store, builtin_call, kwcall_m, invoke, s_apply, apply
 from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
-from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, assoc, left-id
 from Rattle.eval.specs.Process use Process
 use Rattle.eval.specs.Builtins as b
 
@@ -119,6 +122,94 @@ s_step-none ci i (assign t x) m =
   ∙ on_called-now (to_place t) (rhs_with (runner none depth 0) none ci x) m
 s_step-none ci i st m = refl
 
+-- ---- One step, two drivers: the recursion's step is the machine's, then the callee run by recursion
+
+-- `bind`, pointwise in its continuation.
+pub bind-ext : {A B : Type 0} (k : MS Machine A) (g h : A → MS Machine B) (m : Machine)
+    → ((a : A) (m2 : Machine) → g a m2 ≡ h a m2) → bind k g m ≡ bind k h m
+bind-ext k g h m e = elim (k m).0 as (λ x. (k m).0 ≡ x → bind k g m ≡ bind k h m) [
+    | done a ↦ λ d. grind (d, e a (k m).1)
+    | stop y ↦ λ d. grind (d)
+  ] refl
+
+-- A value now, run by the recursion, is the value.
+pub run_called-ready : (r : CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (k : MS Machine Value) (m : Machine)
+    → bind (ready_m k) (run_called r bs) m ≡ k m
+run_called-ready r bs k m = elim (k m).0 as (λ x. (k m).0 ≡ x → bind (ready_m k) (run_called r bs) m ≡ k m) [
+    | done v ↦ λ e. grind (e)
+    | stop y ↦ λ e. grind (e)
+  ] refl
+
+-- Control as it is, run by the recursion, is the step's.
+pub run_control-plain : (r : CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (k : MS Machine Control) (m : Machine)
+    → bind (plain_m k) (run_control r bs) m ≡ k m
+run_control-plain r bs k m = elim (k m).0 as (λ x. (k m).0 ≡ x → bind (plain_m k) (run_control r bs) m ≡ k m) [
+    | done c ↦ λ e. grind (e)
+    | stop y ↦ λ e. grind (e)
+  ] refl
+
+-- A call of a value: the machine's, then the body run by the recursion (`apply` is so by definition).
+pub user-factor : (r : CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (ci : CodeInfo) (g : Operand) (args : List Operand) (m : Machine)
+    → user_call r bs ci g args m ≡ bind (s_user_call bs ci g args) (run_called r bs) m
+user-factor r bs ci g args m =
+  elim (read_m ci g m).0 as (λ x. (read_m ci g m).0 ≡ x → user_call r bs ci g args m ≡ bind (s_user_call bs ci g args) (run_called r bs) m) [
+    | done fv ↦ λ e.
+        elim (b.builtin_of fv) as (λ o. b.builtin_of fv ≡ o → user_call r bs ci g args m ≡ bind (s_user_call bs ci g args) (run_called r bs) m) [
+          | some n ↦ λ h. grind (e, h, run_called-ready r bs (bind (traverse (read_m ci) args) (λ vs. invoke n vs)) m)
+          | none ↦ λ h. elim (fn_of fv) as (λ o2. fn_of fv ≡ o2 → user_call r bs ci g args m ≡ bind (s_user_call bs ci g args) (run_called r bs) m) [
+              | some dl ↦ λ h2. elim (has_bodies bs) as (λ o3. has_bodies bs ≡ o3 → user_call r bs ci g args m ≡ bind (s_user_call bs ci g args) (run_called r bs) m) [
+                  | true ↦ λ h3. grind (e, h, h2, h3, assoc (traverse (read_m ci) args) (λ vs. s_apply bs dl fv vs) (run_called r bs) m)
+                  | false ↦ λ h3. grind (e, h, h2, h3)
+                ] refl
+              | none ↦ λ h2. grind (e, h, h2)
+            ] refl
+        ] refl
+    | stop y ↦ λ e. grind (e)
+  ] refl
+
+pub call-factor : (r : CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (ci : CodeInfo) (xs : List Operand) (m : Machine)
+    → call_with r bs ci xs m ≡ bind (s_call_with bs ci xs) (run_called r bs) m
+call-factor r bs ci [] m = refl
+call-factor r bs ci (f ∷ args) m =
+  elim (is_kwcall f) as (λ x. is_kwcall f ≡ x → call_with r bs ci (f ∷ args) m ≡ bind (s_call_with bs ci (f ∷ args)) (run_called r bs) m) [
+    | true ↦ λ e. grind (e, run_called-ready r bs (kwcall_m ci args) m)
+    | false ↦ λ e. elim (by_name f) as (λ y. by_name f ≡ y → call_with r bs ci (f ∷ args) m ≡ bind (s_call_with bs ci (f ∷ args)) (run_called r bs) m) [
+        | true ↦ λ e2. grind (e, e2, run_called-ready r bs (builtin_call ci f args) m)
+        | false ↦ λ e2. grind (e, e2, user-factor r bs ci f args m)
+      ] refl
+  ] refl
+
+pub rhs-factor : (r : CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (ci : CodeInfo) (x : Rhs) (m : Machine)
+    → rhs_with r bs ci x m ≡ bind (s_rhs_with bs ci x) (run_called r bs) m
+rhs-factor r bs ci (rhs_call xs) m = call-factor r bs ci xs m
+rhs-factor r bs ci (rhs_atom x) m = sym (run_called-ready r bs (read_m ci x) m)
+
+-- A call's result, delivered: the recursion's run of it is the machine's control, run by the recursion.
+pub called-to : (r : CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (dst : Dest) (c : Called) (m : Machine)
+    → bind (run_called r bs c) (deliver dst) m ≡ bind (on_called dst c) (run_control r bs) m
+called-to r bs dst (ready v) m = sym (run_control-plain r bs (deliver dst v) m)
+called-to r bs dst (enter k fr) m = refl
+
+-- **One step, two drivers:** the recursion's step, with any runner `r`, is the machine's frame-local step,
+-- then its control run by `r`. Only a body's run is the recursion's own.
+pub step-factor : (r : CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (ci : CodeInfo) (i : ℕ) (st : Stmt) (m : Machine)
+    → step_with r bs ci i st m ≡ bind (s_step bs ci i st) (run_control r bs) m
+step-factor r bs ci i (call xs) m =
+  let f1 = bind-at (call_with r bs ci xs) (bind (s_call_with bs ci xs) (run_called r bs)) (stored i) m (call-factor r bs ci xs m) in
+  let f2 = assoc (s_call_with bs ci xs) (run_called r bs) (stored i) m in
+  let pw = bind-ext (s_call_with bs ci xs) (λ c. bind (run_called r bs c) (stored i)) (λ c. bind (on_called (to_ssa i) c) (run_control r bs)) m
+    (λ c m2. called-to r bs (to_ssa i) c m2) in
+  let f3 = sym (assoc (s_call_with bs ci xs) (on_called (to_ssa i)) (run_control r bs) m) in
+  f1 ∙ f2 ∙ pw ∙ f3
+step-factor r bs ci i (assign t x) m =
+  let f1 = bind-at (rhs_with r bs ci x) (bind (s_rhs_with bs ci x) (run_called r bs)) (store t) m (rhs-factor r bs ci x m) in
+  let f2 = assoc (s_rhs_with bs ci x) (run_called r bs) (store t) m in
+  let pw = bind-ext (s_rhs_with bs ci x) (λ c. bind (run_called r bs c) (store t)) (λ c. bind (on_called (to_place t) c) (run_control r bs)) m
+    (λ c m2. called-to r bs (to_place t) c m2) in
+  let f3 = sym (assoc (s_rhs_with bs ci x) (on_called (to_place t)) (run_control r bs) m) in
+  f1 ∙ f2 ∙ pw ∙ f3
+step-factor r bs ci i st m = sym (run_control-plain r bs (step_with (runner bs depth 0) bs ci i st) m)
+
 -- ---- The measure: every move that goes on makes `weight` smaller
 
 pub cost-gt : (f d : ℕ) → f < cost f d
@@ -197,7 +288,7 @@ moved-weight lim ci bs k i f cs (plain (returned v)) m s2 h =
         ] refl
   ] refl
 moved-weight lim ci bs k i f cs (s_call b fr dst) m s2 h =
-  elim (code_at ci bs b) as (λ x. code_at ci bs b ≡ x → weight lim s2 < cost (suc f) (lim - length cs) + waiting lim 0 cs) [
+  elim (body_at bs b) as (λ x. body_at bs b ≡ x → weight lim s2 < cost (suc f) (lim - length cs) + waiting lim 0 cs) [
     | none ↦ λ e. absurd (grind (e, h))
     | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ y. ltb (length cs) lim ≡ y → weight lim s2 < cost (suc f) (lim - length cs) + waiting lim 0 cs) [
         | true ↦ λ t.
@@ -358,7 +449,7 @@ moved-above lim ci bs kc i f cs k (plain (returned v)) m =
   ] refl
 moved-above lim ci bs kc i f cs k (s_call b fr dst) m =
   let room : ltb (length (k ++ cs)) (lim + length k) ≡ ltb (length cs) lim = grind (lengths) in
-  elim (code_at ci bs b) as (λ o. code_at ci bs b ≡ o → moved (lim + length k) ci bs kc i f (k ++ cs) (s_call b fr dst) m ≡ lifted k (moved lim ci bs kc i f cs (s_call b fr dst) m)) [
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o → moved (lim + length k) ci bs kc i f (k ++ cs) (s_call b fr dst) m ≡ lifted k (moved lim ci bs kc i f cs (s_call b fr dst) m)) [
     | none ↦ λ ec. grind (ec)
     | some c2 ↦ λ ec. elim (ltb (length cs) lim) as (λ x. ltb (length cs) lim ≡ x → moved (lim + length k) ci bs kc i f (k ++ cs) (s_call b fr dst) m ≡ lifted k (moved lim ci bs kc i f cs (s_call b fr dst) m)) [
         | true ↦ λ e. grind (ec, e, room, append_assoc)
