@@ -1,0 +1,176 @@
+//! A `Char`'s code point and arithmetic, as Julia 1.14's `base/char.jl` computes them on the character's
+//! word (`specs/Chars.antt`, #1582): `codepoint`, `Char(u::UInt32)`, and `+%` and `-%` with an integer.
+//! None where Julia throws.
+
+ghost { use Rattle.eval.specs.Chars as ch };
+
+use base::int64;
+
+/// `leading_ones` of a word whose top byte is `b`, as far as 8 (`ch.lead_ones`).
+fn lead_ones(b: u64) -> u64
+    ensures { result ≡ ch.lead_ones b }
+{
+    if b < 128 {
+        return 0;
+    }
+    if b < 192 {
+        return 1;
+    }
+    if b < 224 {
+        return 2;
+    }
+    if b < 240 {
+        return 3;
+    }
+    if b < 248 {
+        return 4;
+    }
+    if b < 252 {
+        return 5;
+    }
+    if b < 254 {
+        return 6;
+    }
+    if b < 255 {
+        return 7;
+    }
+    8
+}
+
+/// How many low bytes of the word are zero, at most 3 (`ch.zero_bytes`).
+fn zero_bytes(u: u64) -> u64
+    ensures { result ≡ ch.zero_bytes u }
+{
+    if u % 16777216 == 0 {
+        return 3;
+    }
+    if u % 65536 == 0 {
+        return 2;
+    }
+    if u % 256 == 0 {
+        return 1;
+    }
+    0
+}
+
+/// A byte between the top one and the zero bytes that isn't a continuation byte (`ch.bad_cont`).
+fn bad_cont(u: u64, z: u64) -> bool
+    ensures { result ≡ ch.bad_cont u z }
+{
+    ((z < 3) & (u / 65536 % 256 / 64 != 2)) | ((z < 2) & (u / 256 % 256 / 64 != 2)) | ((z < 1) & (u % 256 / 64 != 2))
+}
+
+/// Julia's `ismalformed`, for a word of at least 2^31 (`ch.malformed`).
+fn malformed(u: u64) -> bool
+    requires { u < 2 ^ 32 }
+    ensures { result ≡ ch.malformed u }
+{
+    let l1 = lead_ones(u / 16777216);
+    let z = zero_bytes(u);
+    (l1 == 1) | (32 < 8 * l1 + 8 * z) | bad_cont(u, z)
+}
+
+/// The word with the lead's ones masked and the zero bytes shifted out (`ch.payload`).
+fn payload(u: u64) -> u64
+    ensures { result ≡ ch.payload u }
+{
+    let l1 = lead_ones(u / 16777216);
+    let z = zero_bytes(u);
+    let m = if l1 == 2 { 1073741824 } else if l1 == 3 { 536870912 } else { 268435456 };
+    let d = if z == 0 { 1 } else if z == 1 { 256 } else if z == 2 { 65536 } else { 16777216 };
+    u % m / d
+}
+
+/// The seven-bit groups, joined (`ch.groups`).
+fn groups(v: u64) -> u64
+    requires { v < 2 ^ 32 }
+    ensures { result ≡ ch.groups v }
+{
+    v % 128 + v / 256 % 128 * 64 + v / 65536 % 128 * 4096 + v / 16777216 % 128 * 262144
+}
+
+/// `codepoint(c)` of the word `u` (`ch.codepoint`): none for a malformed character.
+pub fn codepoint(u: u32) -> Option<u64>
+    ensures { result ≡ ch.codepoint u }
+{
+    let w = u as u64;
+    if w < 2147483648 {
+        return Some(w / 16777216);
+    }
+    if malformed(w) {
+        return None;
+    }
+    Some(groups(payload(w)))
+}
+
+/// The six-bit groups of `u`, a byte apart (`ch.spread`).
+fn spread(u: u64) -> u64
+    requires { u < 2 ^ 32 }
+    ensures { result ≡ ch.spread u }
+{
+    u % 64 + u / 64 % 64 * 256 + u / 4096 % 64 * 65536 + u / 262144 % 64 * 16777216
+}
+
+/// `Char(u::UInt32)` (`ch.char_of_point`): none from `0x200000`.
+pub fn char_of_point(u: u64) -> Option<u32>
+    requires { u < 2 ^ 32 }
+    ensures { result ≡ ch.char_of_point u }
+{
+    if u < 128 {
+        return Some((u * 16777216) as u32);
+    }
+    if 2097152 <= u {
+        return None;
+    }
+    if u < 2048 {
+        return Some((spread(u) * 65536 + 3229614080) as u32);
+    }
+    if u < 65536 {
+        return Some((spread(u) * 256 + 3766517760) as u32);
+    }
+    Some((spread(u) + 4034953344) as u32)
+}
+
+/// `Char(UInt32(z))` of an `Int64` word (`ch.char_of_int`).
+fn char_of_int(z: u64) -> Option<u32>
+    ensures { result ≡ ch.char_of_int z }
+{
+    if z < 4294967296 {
+        return char_of_point(z);
+    }
+    None
+}
+
+/// `Char(UInt32(s))` of an `Int32`'s bits (`ch.char_of_s32`).
+fn char_of_s32(s: u64) -> Option<u32>
+    requires { s < 2 ^ 32 }
+    ensures { result ≡ ch.char_of_s32 s }
+{
+    if s < 2147483648 {
+        return char_of_point(s);
+    }
+    None
+}
+
+/// `c +% y`, or `c -% y` when `neg` (`ch.char_shift`), for an `Int64` word `y`.
+pub fn char_shift(neg: bool, c: u32, y: u64) -> Option<u32>
+    ensures { result ≡ ch.char_shift neg c y }
+{
+    let w = c as u64;
+    if w < 2147483648 {
+        let u = w / 16777216;
+        return char_of_int(if neg { int64::sub(u, y) } else { int64::add(u, y) });
+    }
+    match codepoint(c) {
+        None => None,
+        Some(p) => {
+            if (y < 2147483648) | (18446744071562067968 <= y) {
+                let y32 = y % 4294967296;
+                let s = if neg { (p + (4294967296 - y32)) % 4294967296 } else { (p + y32) % 4294967296 };
+                char_of_s32(s)
+            } else {
+                None
+            }
+        }
+    }
+}

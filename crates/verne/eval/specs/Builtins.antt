@@ -27,6 +27,7 @@ use Rattle.base.specs.Print as p
 -- Julia's `repr` of a string and of a character (#744), as `syntax`'s error messages already write them.
 from Rattle.syntax.specs.Validate use repr_invalid, repr_char
 use Rattle.eval.specs.Text as tx
+use Rattle.eval.specs.Chars as ch
 from Rattle.lexer.specs.Widths use char_count
 
 -- ---- The builtins, one table (#350)
@@ -1021,23 +1022,29 @@ repr_of name other = thrown (method_error name [])
 abbrev pub ordering : ℕ → Bool
 ordering o = (leb 17 o && leb o 20) || eqb o 56
 
--- Two arguments: a string and an index; two strings or two characters, compared; or `isequal` (55) of any
--- two, one a string or a character.
+-- Two arguments: a string and an index; two strings or two characters, compared; a character and an
+-- integer added (1) or subtracted (2), an integer and a character added, two characters subtracted
+-- (#1582); or `isequal` (55) of any two, one a string or a character.
 abbrev pub text_pair : ℕ → Value → Value → Bool
 text_pair o (str b) (int k) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 55
 text_pair o (str a) (str b) = ordering o || eqb o 55
-text_pair o (chr a) (chr b) = ordering o || eqb o 55
+text_pair o (chr a) (chr b) = ordering o || eqb o 2 || eqb o 55
+text_pair o (chr c) (int k) = eqb o 1 || eqb o 2 || eqb o 55
+text_pair o (chr c) (bool k) = eqb o 1 || eqb o 2 || eqb o 55
+text_pair o (int k) (chr c) = eqb o 1 || eqb o 55
+text_pair o (bool k) (chr c) = eqb o 1 || eqb o 55
 text_pair o x y = eqb o 55 && (is_text x || is_text y)
 
 -- The operation is tested first, so that another's call computes without its arguments.
 abbrev pub text_args : ℕ → List Value → Bool
 text_args o (str b ∷ []) = eqb o 32 || eqb o 39 || eqb o 40 || eqb o 41 || eqb o 52
-text_args o (chr c ∷ []) = eqb o 32 || eqb o 52
+text_args o (chr c ∷ []) = eqb o 32 || eqb o 52 || eqb o 28 || eqb o 29
 text_args o (x ∷ y ∷ []) = text_pair o x y
 text_args o other = false
 
 abbrev pub text_shape : ℕ → List Value → Bool
-text_shape o vs = (eqb o 32 || eqb o 33 || eqb o 39 || eqb o 40 || eqb o 41 || ordering o || (leb 52 o && leb o 56))
+text_shape o vs = (eqb o 1 || eqb o 2 || eqb o 28 || eqb o 29 || eqb o 32 || eqb o 33 || eqb o 39 || eqb o 40 || eqb o 41
+  || ordering o || (leb 52 o && leb o 56))
   && text_args o vs
 
 -- Byte strings in order (#744), as Julia's `cmp(a::String, b::String)`: by the first byte that differs,
@@ -1076,6 +1083,27 @@ str_thisind b k = cond (eqb k 0) (ok (int 0)) (cond (eqb k (length b + 1)) (ok (
 abbrev pub str_nextind : List ℕ → ℕ → Outcome
 str_nextind b k = cond (eqb k 0) (ok (int 1)) (cond (tx.inbounds b k) (ok (int (tx.nextind_in b k))) (str_bounds b k))
 
+-- ---- A character's arithmetic (#1582), as `base/char.jl` has it (`Chars`). Where Julia throws, refused:
+-- its `InvalidCharError`, `CodePointError` and `InexactError`s name unsigned values, which Verne hasn't yet.
+
+-- `c + y` (`neg` false) or `c - y` (`neg` true) of an integer `y`: a character.
+abbrev pub char_shift_out : Bool → ℕ → ℕ → Outcome
+char_shift_out neg c y = elim (ch.char_shift neg c y) [ | some w ↦ ok (chr w) | none ↦ thrown unsupported ]
+
+-- `c - d`: `Int(c) - Int(d)`, the code points' difference, an `Int64`.
+abbrev pub char_diff : ℕ → ℕ → Outcome
+char_diff c d = elim (ch.codepoint c) [
+  | none ↦ thrown unsupported
+  | some p ↦ elim (ch.codepoint d) [ | none ↦ thrown unsupported | some q ↦ ok (int (i.sub p q)) ]
+  ]
+
+-- `Int64(c)` (29) and `Float64(c)` (28): `T(codepoint(c))`.
+abbrev pub char_number : ℕ → ℕ → Outcome
+char_number o c = elim (ch.codepoint c) [
+  | none ↦ thrown unsupported
+  | some p ↦ cond (eqb o 29) (ok (int p)) (ok (float (f.to_float p)))
+  ]
+
 -- Two arguments: `isequal` (55) of a string or a character is `===` (`isequal(x, y) = x == y`, and `==` of
 -- one is `===`).
 abbrev pub text_call2 : ℕ → Value → Value → Outcome
@@ -1084,13 +1112,17 @@ text_call2 o (str b) (int k) = cond (eqb o 55) (ok (bool (identical (str b) (int
 text_call2 o (str a) (str b) = cond (eqb o 55) (ok (bool (identical (str a) (str b))))
   (ok (bool (ordered_by o (bytes_less a b) (bytes_less b a))))
 text_call2 o (chr a) (chr b) = cond (eqb o 55) (ok (bool (identical (chr a) (chr b))))
-  (ok (bool (ordered_by o (ltb a b) (ltb b a))))
+  (cond (eqb o 2) (char_diff a b) (ok (bool (ordered_by o (ltb a b) (ltb b a)))))
+text_call2 o (chr c) (int k) = cond (eqb o 55) (ok (bool (identical (chr c) (int k)))) (char_shift_out (eqb o 2) c k)
+text_call2 o (chr c) (bool k) = cond (eqb o 55) (ok (bool (identical (chr c) (bool k)))) (char_shift_out (eqb o 2) c (cond k 1 0))
+text_call2 o (int k) (chr c) = cond (eqb o 55) (ok (bool (identical (int k) (chr c)))) (char_shift_out false c k)
+text_call2 o (bool k) (chr c) = cond (eqb o 55) (ok (bool (identical (bool k) (chr c)))) (char_shift_out false c (cond k 1 0))
 text_call2 o x y = ok (bool (identical x y))
 
 abbrev pub text_call : ℕ → List Value → Outcome
 text_call o (str b ∷ []) = cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
   (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))
-text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (ok (int (length (p.char_bytes c))))
+text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (cond (eqb o 28 || eqb o 29) (char_number o c) (ok (int (length (p.char_bytes c)))))
 text_call o (x ∷ y ∷ []) = text_call2 o x y
 text_call o other = thrown unsupported
 
