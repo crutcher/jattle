@@ -2,13 +2,13 @@
 --
 -- - `move-refuel`: any `g` over every fuel in the state commutes with a move. With `g` constant that forgets the fuel;
 --   with `g` adding, it is that more fuel changes nothing.
--- - `move-room`: two limits give the same move, unless the smaller one is met, which ends the run.
+-- - `move-room`, `s_go-room`: two limits give the same move, and the same run, unless the smaller one is met, which ends the run.
 -- - `s_run-more`: so a run that didn't run out of fuel ends the same with more (#346).
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use ltb
 from native.List use length, get_elem?, take, length-map, map-take
 from std.Bool use Bool, cond, true, false
-from std.List use List, [], ◌∷◌, ◌++◌, map, map-append
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append, map-map
 from std.Logic use ◌⊎◌, inl, inr
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
@@ -114,7 +114,7 @@ abbrev pub Overflows : Moved → Type 0
 Overflows x = (m : Machine) × (x ≡ stopped (finished (thrown stack_overflow)) m)
 
 moved-room : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
-    → ltb (length cs) lim2 ≡ true → (moved lim ci bs k i f cs c m ≡ moved lim2 ci bs k i f cs c m) ⊎ Overflows (moved lim ci bs k i f cs c m)
+    → (ltb (length cs) lim ≡ true → ltb (length cs) lim2 ≡ true) → (moved lim ci bs k i f cs c m ≡ moved lim2 ci bs k i f cs c m) ⊎ Overflows (moved lim ci bs k i f cs c m)
 moved-room lim lim2 ci bs k i f cs (plain c) m r = inl (plains c)
   where
     plains : (c : _) → moved lim ci bs k i f cs (plain c) m ≡ moved lim2 ci bs k i f cs (plain c) m
@@ -127,15 +127,16 @@ moved-room lim lim2 ci bs k i f cs (s_call b fr dst) m r =
     | none ↦ λ e. inl (rw (e) refl)
     | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o
           → (moved lim ci bs k i f cs (s_call b fr dst) m ≡ moved lim2 ci bs k i f cs (s_call b fr dst) m) ⊎ Overflows (moved lim ci bs k i f cs (s_call b fr dst) m)) [
-        | true ↦ λ h. inl (rw (e, h, r) refl)
+        | true ↦ λ h. inl (rw (e, h, r h) refl)
         | false ↦ λ h. let o = overflow-ends lim ci bs k i f cs b fr dst m c2 e h in inr (o.0, o.1)
       ] refl
   ] refl
 
--- **The limit does nothing until it is met:** with room under `lim2`, a move under `lim` is the same, or overflows.
-pub move-room : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → length (State.callers s) < lim2
+-- **The limit does nothing until it is met:** where `lim2` has room if `lim` has, a move under `lim` is the same, or overflows.
+pub move-under : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+    → (ltb (length (State.callers s)) lim ≡ true → ltb (length (State.callers s)) lim2 ≡ true)
     → (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Overflows (move lim ci bs s)
-move-room lim lim2 ci bs s lt =
+move-under lim lim2 ci bs s r =
   let G : Type 0 = (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Overflows (move lim ci bs s) in
   elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
     | zero ↦ λ ef. inl (rw (ef) refl)
@@ -145,14 +146,35 @@ move-room lim lim2 ci bs s lt =
             | none ↦ λ e. inl (rw (ef, ec, e) refl)
             | some st ↦ λ e. elim (s_step bs c (State.pc s) st (State.m s)).0 as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → G) [
                 | done sc ↦ λ d. rw (ef, ec, e, d) (moved-room lim lim2 ci bs (State.code s) (State.pc s) f (State.callers s) sc
-                    (s_step bs c (State.pc s) st (State.m s)).1 (grind (lt)))
+                    (s_step bs c (State.pc s) st (State.m s)).1 r)
                 | stop y ↦ λ d. inl (rw (ef, ec, e, d) refl)
               ] refl
           ] refl
       ] refl
   ] refl
 
+pub move-room : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → length (State.callers s) < lim2
+    → (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Overflows (move lim ci bs s)
+move-room lim lim2 ci bs s lt = move-under lim lim2 ci bs s (λ e. grind (lt))
+
+-- **More room changes nothing,** for a run that didn't meet the limit.
+pub s_go-room : (n lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → lim ≤ lim2
+    → ((s_go n lim ci bs s).0 ≡ finished (thrown stack_overflow) → ⊥) → s_go n lim2 ci bs s ≡ s_go n lim ci bs s
+s_go-room zero lim lim2 ci bs s le clear = refl
+s_go-room (suc n) lim lim2 ci bs s le clear =
+  elim (move-under lim lim2 ci bs s (λ e. grind (le, e))) [
+    | inr o ↦ absurd (clear (rw (o.1) refl))
+    | inl e ↦ elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → s_go (suc n) lim2 ci bs s ≡ s_go (suc n) lim ci bs s) [
+        | going s2 ↦ λ q. rw (sym e, q) (s_go-room n lim lim2 ci bs s2 le (λ o. clear (rw (q) o)))
+        | stopped r m ↦ λ q. rw (sym e, q) refl
+      ] refl
+  ]
+
 -- ---- More fuel (#346)
+
+pub refuel-refuel : (g h : ℕ → ℕ) (s : State) → refuel g (refuel h s) ≡ refuel (λ x. g (h x)) s
+refuel-refuel g h s = ap (λ l. record { code = State.code s; pc = State.pc s; fuel = g (h (State.fuel s)); m = State.m s; callers = l })
+  (map-map (refuel_caller g) (refuel_caller h) (State.callers s))
 
 -- `d` more fuel, in every activation.
 abbrev pub richer : ℕ → State → State
