@@ -63,12 +63,12 @@ OPS = Dict(
         abs(Int(m) - 1 - parse(Int, ex)) > 131072 && return :toolarge
         Symbol(replace(mant, "." => "") * ":" * string(parse(Int, ex)))
     end,
-    # Julia's string(x); toolarge past the crate's precision limit of 2^16. Past a binary exponent of
-    # 2^17 the crate's digits come from Ziv's strategy (#253), `unsupported` where its rounds don't
-    # decide, which Julia never says.
+    # Julia's string(x); toolarge past the crate's precision limit of 2^20 (2^16 until #1572). Past a
+    # binary exponent of 2^17, and past twice a precision past 2^16, the crate's digits come from Ziv's
+    # strategy (#253), `unsupported` where its rounds don't decide, which Julia never says.
     "str" => (a, pa, k) -> pa < 1 ? :error : begin
         x = scaled(a, pa, k)
-        isfinite(x) && !iszero(x) && precision(x) > 65536 && return :toolarge
+        isfinite(x) && !iszero(x) && precision(x) > 1048576 && return :toolarge
         Symbol(string(x))
     end,
     # ==, <, <= and cmp, as one answer: `eq lt le cmp`.

@@ -73,6 +73,9 @@ texts have exponents of up to 30 digits, past 2^62, 2^64 and 2^66 (#1572): 50,00
 
 `str a pa k` is numtext's `to_text` of `a × 2^k`, against Julia's `string`. Past a binary exponent of
 2^17 its digits come from Ziv's strategy (#253): `unsupported` when its rounds don't decide, and
-`toolarge` only past a precision of 2^16. The exponents are those of `ldexp` above, so about half the
+`toolarge` only past a precision of 2^20 (2^16 until #1572). One case in eight has an integer of up to
+80,000 bits at a precision just past 2^16, and one in four a scale up to ±300,000 (#1572). The exponents are those of `ldexp` above, so about half the
 cases are past 2^17: 40,000 (seeds 1 and 2) agree, and none was `unsupported`. By hand, 65,536 bits
-at `2^±10^15` match Julia's 19,747 digits.
+at `2^±10^15` match Julia's 19,747 digits. With the wide cases (#1572), 5,000 (seeds 1 to 4) agree;
+by hand, 23 values at 10^5 bits and four at 10^6 bits (exact digits near 1 and Ziv's past `2^±3·10^6`)
+match Julia's 30,000 and 301,000 digits.

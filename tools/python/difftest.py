@@ -2022,6 +2022,33 @@ def gen_bfexp(c):
     return -n if negative else n
 
 
+def gen_str_int(c):
+    """`str`'s integer: one of gen_int's, or one in eight of up to 80,000 bits, which fills a mantissa
+    past a precision of 2^16 (#1572)."""
+    if c.draw(7) == 0:
+        negative = c.draw(1) == 1
+        n = c.draw((1 << c.draw(80000)) - 1)
+        return -n if negative else n
+    return gen_int(c)
+
+
+def gen_str_precision(c):
+    """`str`'s precision: one of gen_precision's, or one in eight just past 2^16 (#1572), where `to_text`
+    writes the digits exactly or by Ziv's strategy."""
+    if c.draw(7) == 0:
+        return 65537 + c.draw(8191)
+    return gen_precision(c)
+
+
+def gen_str_exp(c):
+    """`str`'s scale: one of gen_bfexp's, or one in four up to ±300,000, past 2^17 at any precision and
+    past twice a precision just past 2^16, where `to_text` turns from exact digits to Ziv's (#1572)."""
+    if c.draw(3) == 0:
+        n = c.draw(300000)
+        return -n if c.draw(1) == 1 else n
+    return gen_bfexp(c)
+
+
 def gen_int(c):
     """A signed integer: a sign, then a natural biased to limb edges."""
     negative = c.draw(1) == 1
@@ -2694,7 +2721,7 @@ def gen_program_text(c):
 
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base, "f64any": gen_f64_any, "f64round": gen_f64_round, "f64narrow": gen_f64_narrow, "f64fma": gen_f64_fma, "intrinsic": gen_intrinsic,
-              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "strint": gen_str_int, "strprecision": gen_str_precision, "strexp": gen_str_exp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
               "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "subinnerprog": gen_subinner_program, "subarmprog": gen_subarm_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
@@ -2724,7 +2751,7 @@ CRATES = {
             "decz": ["int", "bigdecexp", "precision", "bfmode"],
             "parse": ["floattext", "precision", "bfmode"],
             "sci": ["int", "precision", "bfexp", "precision"],
-            "str": ["int", "precision", "bfexp"],
+            "str": ["strint", "strprecision", "strexp"],
             "toint": ["int", "precision", "bfexp", "bfmode"],
             "tointf": ["f64", "precision", "bfmode"],
             "cmp": ["int", "precision", "bfexp", "int", "precision", "bfexp"],
