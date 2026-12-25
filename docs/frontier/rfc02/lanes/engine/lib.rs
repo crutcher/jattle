@@ -18,7 +18,7 @@ pub struct Machine {
     /// Old contents of what a block has stored before its end.
     /// A branch: the lanes that take it, and whether they were moved to the front.
     amask: [u64; W], apacked: bool, aall: bool,
-    log: Vec<(*mut u8, u64, u32)>, logging: bool, clash: bool, ranges: Vec<Range>, site: u32, fr: Frames, halt: bool, ns: usize, wide: usize,
+    log: Vec<(*mut u8, u64, u32)>, logging: bool, clash: bool, ranges: Vec<Range>, site: u32, fr: Frames, halt: bool, ns: usize, nc: usize, wide: usize,
 }
 /// All places `base + step * lane` that a block has touched of one array: how far apart the bases lie.
 #[derive(Copy, Clone, Default)]
@@ -198,7 +198,8 @@ impl Machine {
                 C::ARM => { self.arm(i, pc); pc = i[1] as usize; }
                 C::SCAT => {
                     let (d, v, one) = (self.r[i[1] as usize], self.r[i[2] as usize], i[4] & 1 != 0);
-                    if self.aall && i[4] == 2 { self.r.swap(i[1] as usize, i[2] as usize); continue; }
+                    // Not among packed lanes: there a register may stand for a packed copy, which goes back at the end of the branch.
+                    if self.aall && i[4] == 2 && self.saved.is_empty() { self.r.swap(i[1] as usize, i[2] as usize); continue; }
                     if self.apacked { let list = self.r[i[3] as usize]; for t in 0..self.n { *d.add(*list.add(t) as usize) = if one { *v } else { *v.add(t) }; } }
                     else { ops::blend(d, v, one, &self.amask, self.n); }
                 }
@@ -599,12 +600,22 @@ pub unsafe extern "C" fn lanes_new(code: *const u32, len: usize, ns: usize, nb: 
     let at = at.add(nb * W); for k in 0..nv { r.push(at.add(k * gap)); }
     Box::into_raw(Box::new(Machine { code, t: ops::table().0, own: r.clone(), r, arr: vec![Arr { p: std::ptr::null_mut(), len: 0 }; na], _cells: cells, saved: Vec::new(),
         n: 1, live: 0, bids: std::ptr::null(), cids: std::ptr::null(), inner: false, leaving: [0; W], gone: Vec::with_capacity(B), ev: false, ev_lane: 0, ev_seq: 0, ev_fail: false, ev_k: 0, lane: 0, amask: [0; W], apacked: false, aall: false,
-        log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0, fr: Frames::default(), halt: false, ns, wide: 0 }))
+        log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0, fr: Frames::default(), halt: false, ns, nc, wide: 0 }))
 } }
+static POISON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// For tests: from now on all registers but the constants hold rubbish when a program starts, so that nothing can lean on an earlier run.
+#[unsafe(no_mangle)]
+pub extern "C" fn lanes_poison(on: bool) { POISON.store(on, std::sync::atomic::Ordering::Relaxed); }
+impl Machine { unsafe fn poison(&mut self) { unsafe {
+    let bad = 0xdead_beef_dead_beef; let at = self.own[0] as usize + (self.ns + 7) / 8 * 64; self.r.copy_from_slice(&self.own);
+    for k in 1 + self.nc..self.ns { *self.own[k] = bad; }
+    for c in self._cells.iter_mut() { if c as *mut u64 as usize >= at { *c = bad; } }
+} } }
 /// Runs it. Numbers `first ..` are the inputs. Gives 0, or 1 + the place where it failed or gave up.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lanes_run(m: *mut Machine, inputs: *const u64, first: usize, ni: usize, arrs: *const Arr, outs: *mut u64, regs: *const u32, no: usize) -> i64 { unsafe {
     let m = &mut *m;
+    if POISON.load(std::sync::atomic::Ordering::Relaxed) { m.poison(); }
     for k in 0..ni { m.set((first + k) as u32, *inputs.add(k)); }
     for k in 0..m.arr.len() { m.arr[k] = *arrs.add(k); }
     m.n = 1; m.live = 0; m.inner = false; m.ev = false; m.logging = false; m.bids = std::ptr::null(); m.cids = std::ptr::null();

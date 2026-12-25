@@ -1,5 +1,5 @@
 # check.jl FILE [names..]: every loop of the set by Julia and by the engine, on the same inputs: results, changed arrays and errors, by bits.
-include("run.jl")
+include("run.jl"); @ccall Run.LIB.lanes_poison(true::Bool)::Cvoid      # nothing may lean on what an earlier run left in the registers
 file = ARGS[1]; include(joinpath(pwd(), file)); @isdefined(LoopSet) || (const LoopSet = LoopSealed)
 const S = LoopSet
 bytes(x::T) where T = isprimitivetype(T) ? reinterpret(Graph.uty(T), x) : x isa String ? codeunits(x) : x isa BitArray ? (copy(x.chunks), length(x)) :

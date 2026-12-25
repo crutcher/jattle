@@ -38,7 +38,9 @@ function smaller(x)
     for k in eachindex(x.args), y in smaller(x.args[k]); push!(out, Expr(x.head, x.args[1:k-1]..., y, x.args[k+1:end]...)); end
     out
 end
-src, _ = randomloop(SEEDN); cur = strip_(Meta.parse(src)); goal = verdict(cur)
+src, _ = randomloop(SEEDN)
+if startswith(src, "global "); k = findfirst("\nfunction (", src)[1]; Core.eval(Main, Meta.parse("let; " * src[1:k] * "; end")); println(src[1:k]); global src = src[k+1:end]; end
+ cur = strip_(Meta.parse(src)); goal = verdict(cur)
 goal === nothing && (println("not reproduced"); exit())
 again = true
 while again && time() - T0 < SECS

@@ -1,6 +1,7 @@
 # inputs.jl PART PARTS SECONDS [SEED]: every loop of the 42 on inputs changed at random (floats by about 1%, integers by one, places exchanged,
 # a value taken out of range now and then), Julia against the engine, by bits: the result, the arrays, and the error.
 include("../tr/run.jl"); include("../set/set.jl"); include("../set/sealed.jl"); using Random
+@ccall Run.LIB.lanes_poison(true::Bool)::Cvoid      # nothing may lean on what an earlier run left in the registers
 const PART, PARTS = parse.(Int, ARGS[1:2]); const SECS = parse(Float64, ARGS[3]); const rng = Xoshiro(length(ARGS) > 3 ? parse(Int, ARGS[4]) : 7)
 few(x) = rand(rng, 1:max(1, length(x) ÷ 50))
 nudge(v::T) where T<:AbstractFloat = (k = rand(rng, 1:4000); k == 1 ? T(NaN) : k == 2 ? T(Inf) : k == 3 ? -v : k == 4 ? zero(T) : v * (1 + T(0.01) * randn(rng, T)))

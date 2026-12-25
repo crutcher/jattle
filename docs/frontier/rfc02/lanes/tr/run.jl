@@ -162,7 +162,8 @@ end
 "A small program that answers the loop's fixed conditions, as far as they follow from the loop's own inputs."
 function decision(u, loop, inputs, machine)
     p = Lower.Prog(u, Lower.P[], Dict{Lower.P,Int}(), Dict{Int,Int}(), Dict{Int,Lower.PLoop}(), loop, Int[]); have = Set(inputs)
-    needs(i) = (x = p.n[i]; x.op in (:input, :dim) ? (x.op, x.imm) in have : x.op in (:phi, :out, :which) ? false : all(needs, x.args))
+    known = Dict{Int,Bool}()
+    needs(i) = get!(() -> (x = p.n[i]; x.op in (:input, :dim) ? (x.op, x.imm) in have : x.op in (:phi, :out, :which) ? false : all(needs, x.args)), known, i)
     conds = [c for c in Lower.fixed(u, loop) if needs(Lower.lower(p, c))]
     isempty(conds) && return nothing, conds
     conds = conds[1:min(end, 60)]; p.outs = [Lower.lower(p, c) for c in conds]

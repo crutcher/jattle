@@ -9,7 +9,29 @@ struct Program
     text::Vector{String}; cost::Float64
 end
 
+"""
+A branch may pack its lanes. Then every column that it reads from outside has to be packed too, and no column that it makes may be read after it,
+except through `SCAT`. If the program breaks this, refuse it.
+"""
+function packs!(g::G)
+    col(a) = a isa R && a.cls in (:v, :p, :b)
+    first_ = Dict{R,Int}(); last_ = Dict{R,Int}(); for (p, i) in enumerate(g.code), a in i; col(a) || continue; get!(first_, a, p); last_[a] = p; end
+    for (p, i) in enumerate(g.code)
+        i[1] == "ARM" || continue
+        pack, e = i[5].at, i[2].at; packed = Set{R}(g.code[q][2] for q in pack:e-1); room = Set{R}(g.code[q][3] for q in pack:e-1)
+        pack < e || continue                 # nothing to pack: it runs on all lanes
+        out = Set{R}(a[2] for a in g.code[p+1:pack-1] if a[1] == "SCAT")
+        for q in p+1:pack-1, (k, a) in enumerate(g.code[q])
+            col(a) && !(k == 4 && g.code[q][1] == "SCAT" && a === i[6]) || continue      # its own list of lanes isn't one of the packed columns
+            first_[a] <= p && !(a in packed) && !(a in out) && return "a branch reads a column that it doesn't pack: $(a.cls)$(a.id) at $(q - 1)"
+            first_[a] > p && last_[a] >= e && !(a in out) && return "a column made in a branch is read after it: $(a.cls)$(a.id) at $(q - 1)"
+        end
+    end
+    nothing
+end
+
 function encode(g::G, outs::Vector{R}, names)
+    w = packs!(g); w === nothing || Gen.giveup(w)
     first_ = Dict{R,Int}(); last_ = Dict{R,Int}()
     see(r, p) = (first_[r] = min(get(first_, r, p), p); last_[r] = max(get(last_, r, 0), p))
     for (p, i) in enumerate(g.code), a in i; a isa R && see(a, p); end

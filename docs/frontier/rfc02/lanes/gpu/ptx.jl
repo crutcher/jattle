@@ -129,7 +129,7 @@ function item!(e, l, it, exit_, regs)
     end
 end
 function loop!(e, l)
-    g = e.g; L = loop(g, l); isempty(L.calls) || giveup("a recursion on the GPU")
+    g = e.g; L = loop(g, l); isempty(g.p.u.loops[l].calls) || giveup("a recursion on the GPU")
     foreach(i -> val(e, i), needs(g, l)); ks = livephis(g, l); init = [val(e, L.init[k]) for k in ks]
     regs = Any[(i, node(g, i).bool ? p!(e) : r!(e)) for i in [outsof(g, l); whichof(g, l)]]
     for (i, d) in regs; o!(e, d[2] == 'p' ? "setp.eq.u32 $d, 0, 1" : "mov.b64 $d, 0"); end

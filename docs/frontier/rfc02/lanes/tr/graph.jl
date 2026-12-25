@@ -933,7 +933,7 @@ function loop!(u, fr, h, es, g; inits=nothing)
         catch
             pop!(u.cur); pop!(u.items); rethrow()
         end
-        learned = false
+        learned = false; still = Int[]          # variables that didn't change in this pass
         gb = isempty(back) ? Cube() : join(u, Cube[b[2] for b in back])
         nexts = Any[]
         for (k, i) in enumerate(phis)
@@ -945,7 +945,7 @@ function loop!(u, fr, h, es, g; inits=nothing)
                 w = arg(u, fr, p.values[e]); v = v isa Undef ? w : choose(u, cubenode(u, Cube(setdiff(eg, gb))), w, v)
             end
             push!(nexts, v)
-            if same_[k] == k && slots[k] != (:same,) && (v isa Undef || eqval(v, fr.env[i])); known[k] = inits[k]; learned = true; end
+            if same_[k] == k && slots[k] != (:same,) && (v isa Undef || eqval(v, fr.env[i])); push!(still, k); end
         end
         old = copy(same_)
         for k in eachindex(phis)
@@ -956,6 +956,8 @@ function loop!(u, fr, h, es, g; inits=nothing)
             same_[k] = something(m, k); learned = true
         end
         if L.writes != writes; union!(writes, L.writes); learned = true; end
+        # What a pass shows holds only if all that it took for granted does: which variables are equal, and what isn't written.
+        if !learned && !isempty(still); for k in still; known[k] = inits[k]; end; learned = true; end
         items = pop!(u.items); pop!(u.cur)
         if learned
             resize!(u.items[end], saved[1]); u.seq = saved[2]; u.memv = copy(saved[3])

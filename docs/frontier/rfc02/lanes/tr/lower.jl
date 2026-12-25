@@ -337,6 +337,7 @@ function lowerloop!(p, id)
         end
         push!(items, Item(it.kind, g, what, it.seq))
     end
+    isempty(L.calls) && !any(it -> it.kind in (:leave, :fail, :giveup), items) && giveup("a loop with no way out")
     merge!(p, items)
     x.next = Int[lower(p, i) for i in L.next]
     for (j, (c, a)) in enumerate(L.calls); g = guard(p, c); g === nothing || push!(x.calls, (g, Int[lower(p, i) for i in a], j)); end

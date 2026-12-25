@@ -1,5 +1,6 @@
 # rnd.jl GENERATOR START STEP SECONDS [SIZES]: random loops, by Julia and by the engine.
 include(joinpath(@__DIR__, "../tr/run.jl"))
+@ccall Run.LIB.lanes_poison(true::Bool)::Cvoid      # nothing may lean on what an earlier run left in the registers
 using Random
 const T0 = time()
 struct P; x::Float64; k::Int32; b::Bool; end
@@ -14,8 +15,13 @@ function outcome(f, args)
     (r, args)
 end
 strict(o) = (o[1] isa String ? o[1] : clean(o[1]), map(clean, o[2])); loose(o) = (o[1] isa String ? o[1] : clean(nn(o[1])), map(clean, map(nn, o[2])))
+# Julia doesn't promise the sign of a NaN, and `copysign` makes a number of it: `cs` takes a NaN's sign as plus.
+cs(x, y) = copysign(x, isnan(y) ? Base.one(y) : y)
 function one(seed; sizes=(1, 7, 64, 511, 512, 513, 1025))
-    src, mk = randomloop(seed)
+    r = one_(randomloop(seed)...; sizes); r[1] == "DIFFERS" && occursin("copysign(", r[3]) || return r
+    q = one_(replace(r[3], "copysign(" => "cs("), randomloop(seed)[2]; sizes); q[1] == "DIFFERS" ? r : ("nansign", r[2], r[3])
+end
+function one_(src, mk; sizes=(1, 7, 64, 511, 512, 513, 1025))
     f = Core.eval(Main, Meta.parse("let; " * src * "; end"))
     A = mk(8, 0)
     t = try; Run.translate(f, Base.typesof(A...)); catch e

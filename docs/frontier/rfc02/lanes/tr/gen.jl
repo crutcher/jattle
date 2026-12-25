@@ -94,7 +94,7 @@ function liveness!(g)
     end
     g.loops_live = loops
 end
-isrec(g, l) = !isempty(loop(g, l).calls)
+isrec(g, l) = !isempty(g.p.u.loops[l].calls)        # also when no call is left after what is known has been used
 "What the calls of a recursion read: their conditions and arguments."
 callsuse(g, l) = Int[x for (c, a, _) in loop(g, l).calls for x in [first.(c); a]]
 effects(g, l) = any(it -> it.kind in (:store, :fail, :giveup) || it.kind === :loop && effects(g, it.what), loop(g, l).items)
@@ -455,10 +455,16 @@ function arms!(g, i)
             patch!(g, at, 5, here(g)); pop_!(g); pop!(g.within)
             moved = R[]
             others = [node(g, s).args[side] for s in S if !(node(g, s).args[side] in a.nodes)]
-            a.costly && for v in unique([a.inputs; others])
-                kindof(g, v) === :U && continue
-                r = kindof(g, v) === :A ? find(g, -v) : find(g, v); r in moved && continue; push!(moved, r)
-                spare = new(g, r.cls === :b ? :b : :v); out!(g, r.cls === :b ? "PKB" : "PK", r, spare); push!(g.keep, (spare, at))
+            if a.costly
+                for v in unique([a.inputs; others])
+                    kindof(g, v) === :U && continue
+                    r = kindof(g, v) === :A ? find(g, -v) : find(g, v); r in moved || push!(moved, r)
+                end
+                # And what was planned for this branch, but had to be made before it: every column that the code reads and that is older than the branch.
+                for q in at+1:here(g)-1, (k, r) in enumerate(g.code[q])
+                    r isa R && r.cls in (:v, :p, :b) && r.id < idx.id && !(k == 2 && g.code[q][1] == "SCAT") && !(r in moved) && push!(moved, r)
+                end
+                for r in moved; spare = new(g, r.cls === :b ? :b : :v); out!(g, r.cls === :b ? "PKB" : "PK", r, spare); push!(g.keep, (spare, at)); end
             end
             patch!(g, at, 2, here(g)); push!(g.spans, (at, here(g) - 1, 0.5)); push!(g.keep, (idx, here(g) - 1))
         end
@@ -469,7 +475,8 @@ end
 
 function col(g, i; into=nothing)
     x = node(g, i)
-    r = find(g, i); r !== nothing && r.cls in (:v, :p) && return r
+    r = find(g, i)
+    if r !== nothing && r.cls in (:v, :p); into === nothing && return r; out!(g, fam(g, "copy"), into, r); return into; end
     k = kindof(g, i)
     if k === :V && x.op === :select && !haskey(g.groupof, i) && x.scope == g.cur[end] && arms!(g, i)
         r = find(g, i); into === nothing && return r
@@ -1031,17 +1038,26 @@ function block!(g, l)
             d = new(g, :p); b = sreg(g, it.what[2]); out!(g, "OUT", d, it.what[1], b, 0, 0, 0, it.seq); col(g, direct[it.seq]; into=d); out!(g, "FLUSH", d, it.what[1], b, 0, 0, 0, it.seq)
         end
         isempty(inorder) || serial!(g, () -> commit!(g, inorder), Set{Int}(), 0)
+        # What the way out and the step to the next block need is made before the two part.
+        for v in keys(final); kindof(g, v) === :A && final[v].cls === :s && sreg(g, g.step[v]); end
+        for k in ks; kindof(g, L.phi[k]) === :A && sreg(g, g.step[L.phi[k]]); end
         patch!(g, at, 3, here(g))
         for (i, d) in results
             v = node(g, i).args[1]; r = final[v]
             r.cls === :s ? (kindof(g, v) === :A ? out!(g, "LASTA", d, r, sreg(g, g.step[v])) : out!(g, "mov", d, r)) : out!(g, r.cls === :b ? "LASTB" : "LASTV", d, r)
         end
         patch!(g, at, 4, here(g))
+        # The next block's values, all at once: a value that is itself a variable of the loop is copied before any of them changes.
+        regs = Set(g.phireg[L.phi[k]] for k in ks); copies = Tuple{R,R}[]; rests = Int[]
+        hand(d, v, r) = r.cls === :s ? (kindof(g, v) === :A ? out!(g, "LASTA", d, r, sreg(g, g.step[v])) : out!(g, "mov", d, r)) : out!(g, r.cls === :b ? "LASTB" : "LASTV", d, r)
         for k in ks
-            f = L.phi[k]; s = g.phireg[f]
-            if kindof(g, f) === :A; out!(g, "ADVA", s, s, sreg(g, g.step[f]))
-            else r = final[L.next[k]]; r == s || out!(g, r.cls === :s ? (kindof(g, L.next[k]) === :A ? "LASTA" : "mov") : r.cls === :b ? "LASTB" : "LASTV", s, r, r.cls === :s && kindof(g, L.next[k]) === :A ? sreg(g, g.step[L.next[k]]) : 0); end
+            f = L.phi[k]; s = g.phireg[f]; kindof(g, f) === :A && continue
+            r = final[L.next[k]]; r == s && kindof(g, L.next[k]) !== :A && continue
+            if r in regs; d = new(g, :s); hand(d, L.next[k], r); push!(copies, (s, d)); else push!(rests, k); end
         end
+        for k in rests; hand(g.phireg[L.phi[k]], L.next[k], final[L.next[k]]); end
+        for k in ks; f = L.phi[k]; kindof(g, f) === :A && out!(g, "ADVA", g.phireg[f], g.phireg[f], sreg(g, g.step[f])); end
+        for (s, d) in copies; out!(g, "mov", s, d); end
         pop_!(g); patch!(g, at, 2, here(g)); push!(g.spans, (at, here(g) - 1, trip(g, l)))
     end
     for (i, d) in results; before[i] = d; push!(g.keep, (d, here(g))); end
