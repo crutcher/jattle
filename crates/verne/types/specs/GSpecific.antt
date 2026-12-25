@@ -1,4 +1,4 @@
--- Specificity on the open store (#1233 layers 2, 3b and 3c): Julia 1.14.0-rc1's `jl_type_morespecific`
+-- Specificity on the open store (#1233 layers 2, 3b, 3c and 3d): Julia 1.14.0-rc1's `jl_type_morespecific`
 -- (subtype.c S:7816–7860) where a side has type variables, after the RFC 05 model (docs/frontier/reviews/05/
 -- specificity.jl on `rfc/05`), whose `more_specific` is:
 --
@@ -12,8 +12,10 @@
 -- the other, `type_morespecific_` is `ms_g` (layer 3b), the model's `ms` with its environment of opened
 -- variables (`genv`): `tuple_ms`, `datatype_ms` and `params_score` over sides. Where `a <: b` gives up,
 -- Julia's answer is `true` if it holds and `ms`'s if not, so a `true` from `ms_g` still stands. Layer 3c
--- adds the model's union rules, on Julia's binary nesting (`arm_a`, `arm_b`). `ms_g` answers `none` for
--- `Type{…}` and the kinds, and wherever a `<:` or an equality under the environment gives up.
+-- adds the model's union rules, on Julia's binary nesting (`arm_a`, `arm_b`), and layer 3d its rules for
+-- `Type{…}` and the kinds (`type_a_rule`, `ms_tt`, `kind_eq_rule`). `ms_g` answers `none` for two
+-- `Type{…}`s of which one is a value's (`TypeEgal`), and wherever a `<:` or an equality under the
+-- environment gives up.
 --
 -- `od_s` leaves out the model's second line (two concrete types whose equality is identity are disjoint
 -- unless the same) where a side is open: an open side isn't concrete, and its closed parts reach Stage
@@ -27,7 +29,7 @@ from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
-from Rattle.types.types use Node, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, Nominal, Union, Tuple, Vararg,
+from Rattle.types.types use Node, Any, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, Nominal, Union, Tuple, Vararg,
     TypeOf, TypeEgal, Bottom, gstore-GNode, gstore-GArg, GTy, GInt, GBool, GSym, App, BVar, Free, All, GUnion, GTuple, GVararg,
     GTypeOf, gsets-Verdict, Yes, No, GaveUp, NO_WRAPPER, builtins-TYPEOFBOTTOM,
     gspecific-Side, OnG, OnA, gspecific-PSide, PT, PV, PU, gspecific-PList, ElemsA, ElemsG, ParamsA, ArgsG,
@@ -38,7 +40,8 @@ from Rattle.types.specs.Instances use same_bool, same_syms
 from Rattle.types.specs.GNodes use closed_id, free_id
 from Rattle.types.specs.GStore use no_free, free_of, put_g
 from Rattle.types.specs.GMatch use ancestor_of
-from Rattle.types.specs.Specific use more_specific, obviously_disjoint, botparam, term, fuel
+from Rattle.types.specs.Specific use more_specific, obviously_disjoint, botparam, term, fuel, under_type
+from Rattle.types.specs.Flags use is_kind
 from Rattle.types.specs.Specific use ms as closed_ms_by
 from Rattle.types.specs.Sets use wf_from
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop
@@ -227,10 +230,11 @@ named_rel ds w d w2 d2 = elim (walk_from ds w d) [ | some e ↦ some (reaches_na
 
 -- ---- `obviously_disjoint` on open terms (the model's `disjoint`)
 
+-- A datatype: a tuple or a named type. `Type{…}` isn't one in 1.14 (a `Core.TypeEq` or `Core.TypeEgal`,
+-- as the model's `istype` keeps them apart; layer 3d).
 abbrev pub dt_shape : gspecific-Shape → Bool
 dt_shape (STuple xs) = true
 dt_shape (SNamed w d ps) = true
-dt_shape SType = true
 dt_shape s = false
 
 abbrev pub bot_shape : gspecific-Shape → Bool
@@ -238,7 +242,7 @@ bot_shape SBottom = true
 bot_shape s = false
 
 -- Two shapes that aren't two tuples or named types: two datatypes it doesn't read; else `Union{}` on
--- either side (a variable is no datatype).
+-- either side (a variable and `Type{…}` are no datatypes).
 abbrev pub od_other : gspecific-Shape → gspecific-Shape → Option Bool
 od_other sx sy = cond (dt_shape sx && dt_shape sy) none (some (bot_shape sx || bot_shape sy))
 
@@ -324,7 +328,8 @@ od_fuel = 4096
 -- Two closed sides take Stage A's `ms` (the environment can't matter to them), when the store, which
 -- `<:` asks may have grown, is still checked well formed. Answers have three values throughout: a
 -- `none` from a `<:` that gives up, or from a case not followed yet, makes the answer `none` unless the
--- other operands settle it (`and3`, `or3`). Not followed yet, so `none`: `Type{…}` and the kinds. Unions
+-- other operands settle it (`and3`, `or3`). Not followed yet, so `none`: two `Type{…}`s where one is a
+-- value's (`TypeEgal`). Unions
 -- recurse on Julia's binary halves: the first member, and the union of the rest, put in the side's store
 -- where it has two or more members (`arm_b`; Stage A's store for a closed union, the open one else).
 
@@ -374,7 +379,7 @@ abbrev pub typeish_g : gstore-GNode → Bool
 typeish_g (GTypeOf t) = true
 typeish_g n = false
 
--- `Type{…}`, which isn't followed yet.
+-- `Type{…}`, either form.
 abbrev pub typeish : List Node → List gstore-GNode → gspecific-Side → Bool
 typeish st g (OnA c) = elim (get_elem? st c) [ | some n ↦ typeish_a n | none ↦ false ]
 typeish st g (OnG h) = elim (get_elem? g h) [ | some n ↦ typeish_g n | none ↦ false ]
@@ -481,6 +486,7 @@ botp_node1 st g env (Free i) = botp_ub st (ub_side g env i)
 botp_node1 st g env (App w xs) = some false
 botp_node1 st g env (GTuple xs) = some false
 botp_node1 st g env (GVararg xs r) = some false
+botp_node1 st g env (GTypeOf a) = some (bot_s st (norm g (OnG a)))
 botp_node1 st g env n = none
 
 -- A union's member (a union's members aren't unions).
@@ -708,6 +714,110 @@ ur3 m1 (m2, st, g) = (not3 (or3 m1 m2), st, g)
 abbrev pub ub_end : Option Bool → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
 ub_end m (r, st, g) = (and3 m (not3 r), st, g)
 
+-- ---- `Type{…}` and the kinds (layer 3d)
+
+-- `Type{T}`'s parameter, in either store; `none` for `TypeEgal`, whose parameter is a value.
+abbrev pub tparam_a : Node → Option gspecific-Side
+tparam_a (TypeOf t) = some (OnA t)
+tparam_a n = none
+
+abbrev pub tparam_g : List gstore-GNode → gstore-GNode → Option gspecific-Side
+tparam_g g (GTypeOf a) = some (norm g (OnG a))
+tparam_g g n = none
+
+abbrev pub tparam_s : List Node → List gstore-GNode → gspecific-Side → Option gspecific-Side
+tparam_s st g (OnA c) = elim (get_elem? st c) [ | some n ↦ tparam_a n | none ↦ none ]
+tparam_s st g (OnG h) = elim (get_elem? g h) [ | some n ↦ tparam_g g n | none ↦ none ]
+
+-- A kind (the model's `is_kind`): `DataType`, `Union`, `UnionAll`, `TypeofBottom`, `TypeEq` or
+-- `TypeEgal`, each closed.
+abbrev pub kind_node_s : Node → Bool
+kind_node_s (Nominal d) = is_kind d
+kind_node_s n = false
+
+abbrev pub kind_s : List Node → gspecific-Side → Bool
+kind_s st (OnA c) = elim (get_elem? st c) [ | some n ↦ kind_node_s n | none ↦ false ]
+kind_s st (OnG h) = false
+
+-- `b <: Type`, where this can tell: Stage A's `under_type` for a closed side; yes for `Type{…}`; no for
+-- a tuple.
+abbrev pub under_type_g : gstore-GNode → Option Bool
+under_type_g (GTypeOf a) = some true
+under_type_g (GTuple xs) = some false
+under_type_g (GVararg xs r) = some false
+under_type_g n = none
+
+abbrev pub under_type_s : List Node → List Decl → List gstore-GNode → gspecific-Side → Option Bool
+under_type_s st ds g (OnA c) = some (under_type (length st) st ds c)
+under_type_s st ds g (OnG h) = elim (get_elem? g h) [ | some n ↦ under_type_g n | none ↦ none ]
+
+-- `Any <: u`, `u` a variable's upper bound: asked through `sub_s` with the store's `Any`; `none` where
+-- the store has none.
+abbrev pub any_le : List Node → List Decl → List gstore-GNode → List genv-Opened → Option gspecific-Side
+    → Option Bool × List Node × List gstore-GNode
+any_le st ds g env (some u) = elim (find st Any) [
+  | some a ↦ cond (ltb a 4294967296) (sub_s st ds g env (OnA a) u) (none, st, g)
+  | none ↦ (none, st, g)
+]
+any_le st ds g env none = (none, st, g)
+
+-- A rule's answer is `some r`; `none` where the rules go on.
+
+-- `!sub(Any, p.ub)` gives `true`; where `Any <: p.ub` the rules go on.
+abbrev pub not_any : Option Bool × List Node × List gstore-GNode → Option (Option Bool) × List Node × List gstore-GNode
+not_any (some true, st, g) = (none, st, g)
+not_any (some false, st, g) = (some (some true), st, g)
+not_any (none, st, g) = (some none, st, g)
+
+-- `sub(Any, q.ub)` gives `true`; where it is no the rules go on.
+abbrev pub yes_any : Option Bool × List Node × List gstore-GNode → Option (Option Bool) × List Node × List gstore-GNode
+yes_any (some true, st, g) = (some (some true), st, g)
+yes_any (some false, st, g) = (none, st, g)
+yes_any (none, st, g) = (some none, st, g)
+
+-- `sub(b, Type)` gives `true`; where it is no the rules go on.
+abbrev pub under_rule : Option Bool → Option (Option Bool)
+under_rule (some true) = some (some true)
+under_rule (some false) = none
+under_rule none = some none
+
+-- `Type{p}` on the left, covariantly: it loses to `TypeofBottom`; `Type{T}` beats a kind unless `T`
+-- takes `Any`; `Type{Union{}}` beats what is under `Type`; any other `Type{p}` beats a kind.
+abbrev pub type_a_p : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+    → Option (Option Bool) × List Node × List gstore-GNode
+type_a_p st ds g env p y = cond (tob_s st y) (some (some false), st, g) (elim (var_id g p) [
+  | some i ↦ cond (kind_s st y) (not_any (any_le st ds g env (ub_side g env i))) (none, st, g)
+  | none ↦ cond (bot_s st p) (under_rule (under_type_s st ds g y), st, g)
+      (cond (kind_s st y) (some (some true), st, g) (none, st, g))
+])
+
+abbrev pub type_a_rule : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+    → Option (Option Bool) × List Node × List gstore-GNode
+type_a_rule st ds g env x y = elim (tparam_s st g x) [ | some p ↦ type_a_p st ds g env p y | none ↦ (none, st, g) ]
+
+-- A kind against `Type{T}`, covariantly: the kind is more specific where `T` takes `Any`.
+abbrev pub kind_eq_q : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side
+    → Option (Option Bool) × List Node × List gstore-GNode
+kind_eq_q st ds g env q = elim (var_id g q) [
+  | some k ↦ yes_any (any_le st ds g env (ub_side g env k))
+  | none ↦ (none, st, g)
+]
+
+abbrev pub kind_eq_rule : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side
+    → Option (Option Bool) × List Node × List gstore-GNode
+kind_eq_rule st ds g env y = elim (tparam_s st g y) [ | some q ↦ kind_eq_q st ds g env q | none ↦ (none, st, g) ]
+
+-- Two `Type{…}`'s parameters: whether they may be equal; no where neither has a free variable and they
+-- aren't (the model's `types_equal`).
+abbrev pub tt_eq : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+    → Option Bool × List Node × List gstore-GNode
+tt_eq st ds g env p q = cond (free_s g p || free_s g q) (some true, st, g) (eq_s st ds g env p q)
+
+-- `params_score(p, q) == 1`.
+abbrev pub tt_end : Option ℕ × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+tt_end (some n, st, g) = (some (eqb n 1), st, g)
+tt_end (none, st, g) = (none, st, g)
+
 -- ---- `ms`
 
 abbrev mutual
@@ -733,9 +843,50 @@ abbrev mutual
     cond (not inv && any_s st x) (some false, st, g)
       (cond (not inv && any_s st y && not (is_var g x)) (some true, st, g)
         (cond (union_s st g x) (ms_ua f st ds g env inv x y)
-          (cond (typeish st g x || typeish st g y) (none, st, g)
-            (cond (union_s st g y) (ms_ub f st ds g env inv x y)
-              (ms_dt f st ds g env inv x y (shape st ds g x) (shape st ds g y))))))
+          (cond (not inv && typeish st g x) (ty_a f ds env inv x y (type_a_rule st ds g env x y))
+            (ms_r f st ds g env inv x y))))
+
+  -- After `Type{…}` on the left: its rule's answer, or the rules after it.
+  pub ty_a : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option (Option Bool) × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ty_a zero ds env inv x y (r, st, g) = (none, st, g)
+  ty_a (suc f) ds env inv x y (some r, st, g) = (r, st, g)
+  ty_a (suc f) ds env inv x y (none, st, g) = ms_r f st ds g env inv x y
+
+  -- The rules after a union and `Type{…}` on the left: a union on the right, two `Type{…}`s, a kind
+  -- against `Type{T}`, then datatypes, variables and binders.
+  pub ms_r : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_r zero st ds g env inv x y = (none, st, g)
+  ms_r (suc f) st ds g env inv x y =
+    cond (union_s st g y) (ms_ub f st ds g env inv x y)
+      (cond (typeish st g x && typeish st g y) (ms_tt f st ds g env x y)
+        (cond (not inv && kind_s st x) (ke f ds env inv x y (kind_eq_rule st ds g env y))
+          (ms_dt f st ds g env inv x y (shape st ds g x) (shape st ds g y))))
+
+  -- A kind on the left: its rule's answer, or datatypes, variables and binders.
+  pub ke : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option (Option Bool) × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ke zero ds env inv x y (r, st, g) = (none, st, g)
+  ke (suc f) ds env inv x y (some r, st, g) = (r, st, g)
+  ke (suc f) ds env inv x y (none, st, g) = ms_dt f st ds g env inv x y (shape st ds g x) (shape st ds g y)
+
+  -- Two `Type{…}`s: `false` where their parameters are known different, else `params_score(p, q) == 1`;
+  -- `none` for `TypeEgal`.
+  pub ms_tt : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_tt zero st ds g env x y = (none, st, g)
+  ms_tt (suc f) st ds g env x y = elim (tparam_s st g x) [
+    | some p ↦ elim (tparam_s st g y) [ | some q ↦ tt1 f ds env p q (tt_eq st ds g env p q) | none ↦ (none, st, g) ]
+    | none ↦ (none, st, g)
+  ]
+
+  pub tt1 : ℕ → List Decl → List genv-Opened → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tt1 zero ds env p q (e, st, g) = (none, st, g)
+  tt1 (suc f) ds env p q (some true, st, g) = tt_end (score f st ds g env (PT p) (PT q))
+  tt1 (suc f) ds env p q (some false, st, g) = (some false, st, g)
+  tt1 (suc f) ds env p q (none, st, g) = (none, st, g)
 
   -- A union on the left: `b`'s binders opened; else not where `b <: a`; else an arm beats `b`, and, where
   -- `b` is a union, no arm of `b` beats `a`.
