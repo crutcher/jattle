@@ -54,6 +54,19 @@ num den ≡ of_bits binary64 b`), with `near-rounds` (rounding to nearest, ties 
 within half a unit) and the cases of the bits (`bits-normal`, `bits-edge` at the bottom of a binade,
 `bits-low` for the first binade and the subnormals). eval's `prints-back` builds on it.
 
+[`lemmas/SlotMap.antt`](lemmas/SlotMap.antt), exported as `Rattle.base.specs.Lemmas.SlotMap` for
+`Dict` (#2160): what `specs/SlotTable.antt`'s table means as a collection. Slots round the table, `pos`
+and `dist` (with `pos-zero`, `pos-dist`, `nxt-pos`); `find-sound` (a found slot is full and its entry
+passes the test) and, in a well-formed table, `find-complete` (a full slot whose entry passes the test
+and has the hash is found), from `find_from-sound` and `find_from-reach`. `Wf hs t`, the table's
+invariant: an entry for each slot, at most `max_slots` slots, `count` the full slots (`nfull`),
+`idxfloor` in range with no full slot below it, and each full slot `placed` (its byte is its entry's
+short hash, it is at most `maxprobe` steps from its `home` slot, and no slot on the way is empty);
+`fresh-wf`, `empty-wf`. Iteration: `fulls` (the full slots in order), `skip_from-fulls`, `fulls-head`,
+`fulls-rising` (each slot once), `fulls-sound`, `fulls-complete`; `walk` (`skip_deleted` from a slot,
+then from the slot after each slot met), `walk-all` (from slot 1 it meets `fulls`) and `walk-floor`
+(from `idxfloor` too, in a well-formed table).
+
 ## How it is checked
 
 - **Proofs:** `same` returns exactly `specs.identical`. Two planted bugs were refused when it was
