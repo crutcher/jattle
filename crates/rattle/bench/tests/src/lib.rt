@@ -212,21 +212,29 @@ mod tests {
     /// A clock that is made up: benchmark `which` takes `cost[which]` picoseconds for each iteration.
     /// The log has what was asked, and stops after 1000 timings.
     fn drive(session: &mut Session, costs: &[u64], asked: &mut Vec<(u32, u64)>) {
+        drive_interrupted(session, costs, &[], asked);
+    }
+
+    /// The same clock, but the timings whose places `interrupted` lists (from 0) take 5 ms more, as when
+    /// the machine runs something else in the middle of one.
+    fn drive_interrupted(session: &mut Session, costs: &[u64], interrupted: &[usize], asked: &mut Vec<(u32, u64)>) {
         while let Some(timing) = session.ask() {
             if asked.len() >= 1000 {
                 return;
             }
+            let place = asked.len();
             asked.push((timing.which, timing.iterations));
             let cost = match costs.get(timing.which as usize) {
                 Some(&cost) => cost,
                 None => 0,
             };
-            session.tell((cost as u128).saturating_mul(timing.iterations as u128) / 1000);
+            let extra: u128 = if interrupted.contains(&place) { 5000000 } else { 0 };
+            session.tell((cost as u128).saturating_mul(timing.iterations as u128) / 1000 + extra);
         }
     }
 
     /// One benchmark of 100 ns and one of 3 ms. The first needs 2^14 iterations to pass 1 ms, and the
-    /// second only one. Then they take turns.
+    /// second only one; each is timed twice at that size to settle. Then they take turns.
     #[test]
     #[partial]
     fn a_session_settles_then_takes_turns() -> u8
@@ -237,14 +245,16 @@ mod tests {
             let mut session = Session::new(2);
             let mut asked: Vec<(u32, u64)> = Vec::new();
             drive(&mut session, &[100000, 3000000000], &mut asked);
-            // 1, 2, .. 2^14 is 15 timings, then 1 for the second, then 41 rounds of both.
-            expect_that_pure!(log, asked.len() as u64, eq(98));
+            // 1, 2, .. 2^14 and 2^14 again is 16 timings, then 1 and 1 for the second, then 41 rounds of both.
+            expect_that_pure!(log, asked.len() as u64, eq(100));
             let mut i = 0;
             while i < asked.len() {
                 let (which, iterations) = asked[i];
                 let (want_which, want): (u64, u64) = if i < 15 {
                     (0, 1 << i)
                 } else if i == 15 {
+                    (0, 16384)
+                } else if i < 18 {
                     (1, 1)
                 } else if i % 2 == 0 {
                     (0, 16384)
@@ -287,7 +297,7 @@ mod tests {
                 expect_that_pure!(log, asked[81].1, eq(1 << 40));
             }
             // 1 ms is enough, and a nanosecond less isn't.
-            for (cost, want) in [(1000000000, 42), (999999000, 43)] {
+            for (cost, want) in [(1000000000, 43), (999999000, 44)] {
                 let mut session = Session::new(1);
                 let mut asked: Vec<(u32, u64)> = Vec::new();
                 drive(&mut session, &[cost], &mut asked);
@@ -299,6 +309,58 @@ mod tests {
             let started = Session::new(1);
             expect_that_pure!(log, lines(&started, &[b"x".to_vec()]).is_none() as u64, eq(1));
             expect_that_pure!(log, lines(&session, &[]).is_none() as u64, eq(1));
+            Ok(())
+        }).finish()
+    }
+
+    /// The iterations of the first `n` timings asked.
+    fn sizes(asked: &[(u32, u64)], n: usize) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        let mut i = 0;
+        while i < n && i < asked.len() {
+            out.push(asked[i].1);
+            i += 1;
+        }
+        out
+    }
+
+    /// The doublings a finished session of one benchmark settled on.
+    fn doublings(session: &Session) -> Option<u32> {
+        match lines(session, &[b"x".to_vec()]) {
+            Some(got) if got.len() == 1 => Some(got[0].summary.doublings),
+            _ => None,
+        }
+    }
+
+    /// One interrupted timing doesn't settle a benchmark (#1044): a 300 µs benchmark settles at 4
+    /// iterations (1, 2, 4, 4), and with its first timing, or its second, taking 5 ms more, it still does,
+    /// after one more timing. Two running interrupted at one size do settle it there.
+    #[test]
+    #[partial]
+    fn an_interrupted_timing_does_not_settle() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let cost: u64 = 300000000;
+            let mut asked: Vec<(u32, u64)> = Vec::new();
+            let mut plain = Session::new(1);
+            drive(&mut plain, &[cost], &mut asked);
+            expect_that_pure!(log, sizes(&asked, 4), eq(vec![1, 2, 4, 4]));
+            expect_that_pure!(log, asked.len() as u64, eq(45));
+            expect_that_pure!(log, doublings(&plain), eq(Some(2)));
+            for (place, want) in [(0, vec![1, 1, 2, 4, 4]), (1, vec![1, 2, 2, 4, 4])] {
+                let mut asked: Vec<(u32, u64)> = Vec::new();
+                let mut session = Session::new(1);
+                drive_interrupted(&mut session, &[cost], &[place], &mut asked);
+                expect_that_pure!(log, sizes(&asked, 5), eq(want));
+                expect_that_pure!(log, asked.len() as u64, eq(46));
+                expect_that_pure!(log, doublings(&session), eq(Some(2)));
+            }
+            let mut asked: Vec<(u32, u64)> = Vec::new();
+            let mut twice = Session::new(1);
+            drive_interrupted(&mut twice, &[cost], &[0, 1], &mut asked);
+            expect_that_pure!(log, doublings(&twice), eq(Some(0)));
             Ok(())
         }).finish()
     }

@@ -14,7 +14,8 @@ What `bench` claims, and how each claim stands (#369; the format is `tools/pytho
 | `bench.mirror` | swapping two runs swaps the verdict | proved: `judge-mirror` | `bench.judge` |
 | `bench.start` | `Session::new` is the spec's `start`: a session of `count` benchmarks with none timed | proved: `new` | |
 | `bench.count` | `Session::count` is how many benchmarks the session has | proved: `count` | |
-| `bench.session` | `ask` and `tell` are the spec's: double each benchmark until it takes 1 ms, then time all of them in turn, 41 times | proved: `ask` | |
+| `bench.session` | `ask` and `tell` are the spec's: double each benchmark until two timings running of one size take 1 ms (or 40 doublings), then time all of them in turn, 41 times | proved: `ask` | |
+| `bench.interrupted` | one timing alone never settles a benchmark below 40 doublings: unless the one before it, of the same size, took 1 ms too, `tell` leaves the settled doublings as they were (#1044) | proved: `one-timing-settles-nothing` | `bench.session` |
 | `bench.ends` | each answer brings a session's end nearer, so it ends whatever the timings are | proved: `tell` | `bench.session` |
 | `bench.times` | a finished session gives each benchmark its own times, for one iteration | proved: `times` | `bench.session` |
 | `bench.result` | a finished session's result for a benchmark is the summary of its times | proved: `summary` | `bench.times`, `bench.summary` |
