@@ -28,9 +28,13 @@ for source in fixed/*.jl; do
   fi
 done
 
+# A parse test is a source and its `.tree` (#755, parser/check/README.md). The lossless `.green` is
+# optional: rewritten where a test has one, and never added, so a test written as a pair stays one.
 find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
   "${julia[@]}" tools/tree.jl "$source" > "${source%.jl}.tree"
-  "${julia[@]}" tools/green.jl "$source" > "${source%.jl}.green"
+  if [ -f "${source%.jl}.green" ]; then
+    "${julia[@]}" tools/green.jl "$source" > "${source%.jl}.green"
+  fi
 done
 
 # How each program is compared (#1535; docs/design/fidelity.md, "Comparing output"): its `# compare:`

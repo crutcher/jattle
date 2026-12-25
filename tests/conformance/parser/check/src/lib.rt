@@ -1,23 +1,141 @@
-//! The parser against Julia on the parse corpus: each `.jl` file's green tree is the `.green` file
-//! beside it, as tests/conformance/tools/green.jl writes JuliaSyntax's. The parser's tree, validated, is written
-//! the same way (`syntax_matchers::tree::green`), and the two are matched with `tree_is`, whose
-//! failure shows the smallest subtree that differs. Those in known_differences.txt must differ.
+//! The parser against Julia on the parse corpus (#755, layer 3). A parse test is a source `x.jl` and the
+//! tree it should give, `x.tree`, as tests/conformance/tools/tree.jl writes JuliaSyntax's or as written
+//! by hand. `Projects` checks it with `syntax_treeform::passes`: the parser's validated tree, projected,
+//! is the tree the `.tree` text reads to, written alike (proved: `specs.passes`, and its claim in
+//! syntax_treeform's proofs/Pair.antt). A test may also have an `x.green`, JuliaSyntax's lossless tree
+//! as tests/conformance/tools/green.jl writes it; `Greens` checks the parser's green tree against it, for
+//! what the `.tree` form drops: trivia, spans and each leaf's kind. On a difference, both write the
+//! smallest subtree that differs (`tree_is`). Those listed in known_differences.txt (`.tree`) and
+//! green_known_differences.txt (`.green`) must differ.
 
 #![targets("x86_64-linux")]
 #![total]
 #![never_panics]
 
 use corpus::Checker;
-use expect::{Text, verify_that_why};
+use expect::{Show, Text, verify_that_why};
 use syntax::validate::parse_validated;
-use syntax_matchers::tree::{green, green_text, tree_is};
+use syntax_matchers::tree::{green, green_text, tree_is, Nested};
+use syntax_treeform::{passes, project};
+use testfiles::lines;
+use treeform::{read, write};
 
-/// The parser's checker: its green tree against a `.green` file.
-pub struct Parses;
+ghost { use Rattle.syntax_treeform.specs as ts };
+ghost { from native.List use length };
 
-impl Checker for Parses {
+/// A line of a tree in the `.tree` form: how deep it is, and its text after the indentation.
+#[derive(Clone, PartialEq, Drop)]
+pub struct Row {
+    pub depth: usize,
+    pub text: Vec<u8>,
+}
+
+impl Show for Row {
+    /// As the `.tree` form writes it: two spaces for each level, then the text.
+    fn show(&self, out: &mut Text) {
+        for _ in 0..self.depth {
+            out.push(b"  ");
+        }
+        out.push(&self.text);
+    }
+
+    /// One line each, after a line break, so that a tree reads as it is written.
+    fn show_list(items: &[Row], out: &mut Text) {
+        for row in items {
+            out.push(b"\n        ");
+            row.show(out);
+        }
+    }
+}
+
+impl Nested for Row {
+    fn depth(&self) -> usize {
+        self.depth
+    }
+}
+
+/// The rows of a tree's text.
+pub fn rows(text: &[u8]) -> Vec<Row> {
+    let mut out = Vec::new();
+    for (start, end) in lines(text) {
+        let line = &text[start..end];
+        let mut spaces = 0;
+        while spaces < line.len() && line[spaces] == b' ' {
+            spaces += 1;
+        }
+        out.push(Row { depth: spaces / 2, text: line[spaces..].to_vec() });
+    }
+    out
+}
+
+/// Whether the parse test of `source` and the `.tree` text `expected` passes (`ts.passes`); if not,
+/// why, in `why`: the text that doesn't read, the parse that isn't one tree, the tree too deep to
+/// write, or the smallest subtree that differs, ours first.
+pub fn passes_why(depth: usize, source: &[u8], expected: &[u8], why: &mut Text) -> bool
+    requires { length source.now < 2 ^ 60 }
+    ensures { result ≡ ts.passes depth source.now expected.now }
+{
+    if passes(depth, source, expected) {
+        return true;
+    }
+    // Why not: each side as `passes` reads it, written.
+    let julia = match read(expected, false) {
+        Ok((tree, _)) => match write(&tree) {
+            Some(text) => text,
+            None => {
+                why.push(b"the expected tree is too deep to write");
+                return false;
+            }
+        },
+        Err(e) => {
+            why.push(b"the expected tree doesn't read: ");
+            why.push(e.reason.text());
+            return false;
+        }
+    };
+    let (nodes, _) = parse_validated(depth, source);
+    let ours = match project(source, &nodes) {
+        Some(tree) => match write(&tree) {
+            Some(text) => text,
+            None => {
+                why.push(b"the projection is too deep to write");
+                return false;
+            }
+        },
+        None => {
+            why.push(b"the parse isn't one tree");
+            return false;
+        }
+    };
+    if verify_that_why!(why, rows(&ours), tree_is(rows(&julia))) {
+        // Not reached: trees written alike pass.
+        why.push(b"the trees are written alike, but don't pass");
+    }
+    false
+}
+
+/// The parse test's checker: a source's projected parse against its `.tree` file's tree.
+pub struct Projects;
+
+impl Checker for Projects {
     fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool {
-        let julia = green_text(expected);
+        if source.len() >= 0x1000000000000000 {
+            // Past what `parse_validated` takes; no corpus file comes near it.
+            return false;
+        }
+        // tree.jl's files have no kinds; diagnostics follow the tree, and are left.
+        passes_why(limits::testing().parse_depth, source, expected, why)
+    }
+}
+
+/// The lossless check's checker: the parser's green tree against a `.green` file. `corpus::run` takes
+/// each `.green` file as the source, so that a parse test with no `.green` is no failure, and the
+/// `.jl` beside it as what it is checked against: `julia` is the `.green` text, and `source` the program.
+pub struct Greens;
+
+impl Checker for Greens {
+    fn agrees(&self, julia: &[u8], source: &[u8], why: &mut Text) -> bool {
+        let expected = green_text(julia);
         if source.len() >= 0x1000000000000000 {
             // Past what `parse_validated` takes; no corpus file comes near it.
             return false;
@@ -26,17 +144,17 @@ impl Checker for Parses {
         // of more than one are error leaves (#70).
         let (nodes, _) = parse_validated(limits::testing().parse_depth, source);
         let ours = green(source, &nodes);
-        verify_that_why!(why, ours, tree_is(julia))
+        verify_that_why!(why, ours, tree_is(expected))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use corpus::run;
-    use parse_files::{FILES, TESTS_CONFORMANCE_PARSER_KNOWN_DIFFERENCES_TXT};
+    use parse_files::{FILES, TESTS_CONFORMANCE_PARSER_GREEN_KNOWN_DIFFERENCES_TXT, TESTS_CONFORMANCE_PARSER_KNOWN_DIFFERENCES_TXT};
     use testkit::Recorder;
 
-    use super::Parses;
+    use super::{Greens, Projects};
 
     #[test]
     #[partial]
@@ -45,7 +163,10 @@ mod tests {
         always io { ⊤ }
     {
         let mut recorder = Recorder::new();
-        run(b"parser", FILES, b".jl", b".green", TESTS_CONFORMANCE_PARSER_KNOWN_DIFFERENCES_TXT, &Parses, &mut recorder);
+        // Every parse test: its source's tree, projected, against its `.tree`.
+        run(b"parser", FILES, b".jl", b".tree", TESTS_CONFORMANCE_PARSER_KNOWN_DIFFERENCES_TXT, &Projects, &mut recorder);
+        // Those with a `.green`: the lossless tree, keyed by the `.green`, against the source beside it.
+        run(b"parser (green)", FILES, b".green", b".jl", TESTS_CONFORMANCE_PARSER_GREEN_KNOWN_DIFFERENCES_TXT, &Greens, &mut recorder);
         recorder.finish()
     }
 }

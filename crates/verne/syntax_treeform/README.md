@@ -1,8 +1,8 @@
 # syntax_treeform: Verne's parse tree in the `.tree` form
 
-`project(src, nodes)` gives the tree that JuliaSyntax's `SyntaxNode` shows of the parser's green tree, in [`treeform`](../../util/treeform/README.md)'s `Tree`, as `tests/conformance/tools/tree.jl` writes JuliaSyntax's: trivia goes, heads keep their flags (`call-i`, `tuple-p`, `toplevel-;`), and each leaf is a name's text, or a literal's value as Julia's `repr` writes it. It is layer 2 of [#755](https://github.com/crutcher/verne/issues/755), proved equal to its spec. [`tests/conformance/projection`](../../../tests/conformance/projection/README.md) checks it against Julia on the parse corpus, and layer 3 is to make parse tests pairs of a source and its `.tree`.
+`project(src, nodes)` gives the tree that JuliaSyntax's `SyntaxNode` shows of the parser's green tree, in [`treeform`](../../util/treeform/README.md)'s `Tree`, as `tests/conformance/tools/tree.jl` writes JuliaSyntax's: trivia goes, heads keep their flags (`call-i`, `tuple-p`, `toplevel-;`), and each leaf is a name's text, or a literal's value as Julia's `repr` writes it. It is layer 2 of [#755](https://github.com/crutcher/verne/issues/755), proved equal to its spec. `passes(depth, src, expected)` is layer 3: whether a parse test, a source and its `.tree` text, passes, proved equal to `specs.passes`. [`tests/conformance/parser/check`](../../../tests/conformance/parser/check/README.md) runs it on the parse corpus, against Julia's trees.
 
-**Use it when** a test or a tool needs the parser's tree as Julia shows it, or as text that reads back (`treeform::write`).
+**Use it when** a test or a tool needs the parser's tree as Julia shows it, or as text that reads back (`treeform::write`), or checks a source against the tree it should parse to (`passes`).
 
 **Not for** the lossless tree, with trivia and spans: that is `syntax`'s nodes, and their green text is [`syntax_matchers`](../syntax/matchers/README.md)'. Nor for literals' values themselves: those are `syntax`'s `literal` and `escapes`.
 
@@ -20,6 +20,7 @@ match project(src, &nodes) {
 | Item | What it is |
 |---|---|
 | `project(src, nodes)` | The tree, `specs.project`, or `None` if `nodes` (in postorder) aren't one tree over `src`. |
+| `passes(depth, src, expected)` | Whether `src`'s validated parse, projected, and the tree the `.tree` text `expected` reads to are both there and written alike (`specs.passes`): a parse test. |
 | `head_text(head, flags)` | A head with the suffixes of its flags, as `untokenize(head)` writes them (`specs.head_text`): `call-i`, `error-t`, `nrow-2`. |
 | `error_head(head)` | Whether a head's kind is an error (`specs.error_head`): such a leaf shows as a node with no children, `(error)`. |
 
@@ -48,26 +49,28 @@ match project(src, &nodes) {
 - a float literal past 5000 in its net exponent keeps its text, where Julia has `ErrorNumericOverflow`, or `0.0`;
 - an operator with no text (a synthetic token) is `Symbol(untokenize(kind))` in Julia, and empty here. None of the corpus has one.
 
-[`tests/conformance/projection/known_differences.txt`](../../../tests/conformance/projection/known_differences.txt) lists the files that differ now, by cause.
+[`tests/conformance/parser/known_differences.txt`](../../../tests/conformance/parser/known_differences.txt) lists the files that differ now, by cause.
 
-**Over the validated tree.** A bad escape, or a character literal of more than one character, is an error leaf in Julia's tree (`ErrorInvalidEscapeSequence`, `ErrorOverLongCharacter`). `syntax::validate::parse_validated` marks them so, and `parse_all` doesn't, so a check against Julia projects `parse_validated`'s nodes, as `tests/conformance/projection` does. Over `parse_all`'s, such a chunk is `✘`, Julia's value that doesn't read.
+**Over the validated tree.** A bad escape, or a character literal of more than one character, is an error leaf in Julia's tree (`ErrorInvalidEscapeSequence`, `ErrorOverLongCharacter`). `syntax::validate::parse_validated` marks them so, and `parse_all` doesn't, so a check against Julia projects `parse_validated`'s nodes, as `passes` does. Over `parse_all`'s, such a chunk is `✘`, Julia's value that doesn't read.
 
 **Leaves the form can't hold.** `var"(a"` and `var" a"` give leaves that start with `(` and with a space, and a raw `var"…"` can hold a line break: `treeform`'s `well_formed` refuses them, and JuliaSyntax's own `.tree` of them doesn't read back either. The projection gives them as they are, so `treeform::write` writes a text that `read` doesn't give back. A check checks `well_formed`'s conditions first.
 
 ### The claim of layer 3
 
-`project` is stated over the parser's output and the source, so layer 3's claim, that a parse test's source parses to its expected tree, can be stated with `treeform`'s specs as they are. For a source `s` and its `.tree` text `T`, with `nodes` the parser's validated tree of `s` (`parse_validated`, which marks bad escapes as Julia does):
+A parse test is a source `s` and its `.tree` text `T`. `specs.passes d s T` (end of [`specs/Lib.antt`](specs/Lib.antt)) holds when `parsed d s`, the parser's validated tree of `s` (`parse_validated`, which marks bad escapes as Julia does) projected, and the tree that `read false T` gives are both there, no deeper than `MAX_DEPTH`, and `same_bytes` as `write` writes them. `passes` decides it, proved. What a pass gives is proved in [`proofs/Pair.antt`](proofs/Pair.antt):
 
-> `read false T ≡ Ok (u, rest)` and `project s nodes ≡ some t`, with `write t ≡ write u`.
+> `passes-writes`: if `parsed d s ≡ some t` and `read false T ≡ Ok (u, rest)`, then `write t ≡ write u`, and both fit;
+> `passes-parses`, `passes-reads`: and those are the only cases, `parsed d s` isn't `none` and `read false T` isn't an error;
+> `passes-same`: with both well formed (`well_formed false`), `t ≡ u`, by `treeform`'s `write-injective`.
 
-By `treeform`'s `write-injective`, that is `t ≡ u` when both are well formed (`well_formed false`) and no deeper than `MAX_DEPTH`. Today it is checked on the corpus, file by file, by `tests/conformance/projection`; a proof about the parser's output (it is one tree, #21) would let it say more.
+The well-formedness of `t` is not checked: a projected leaf can start with `(` or a space (see above), and two such trees could be written alike. `u`, read from the text, is what Julia's tree reads to. [`tests/conformance/parser/check`](../../../tests/conformance/parser/check/README.md) checks the claim on each test of the parse corpus; that the parser's output is one tree for every source (#21) would let it say more.
 
 ## How it is checked
 
-- **Proofs:** every function is total, never panics, and is proved equal to its spec when the crate is built (`bazel build //crates/verne/syntax_treeform`): `project` to `specs.project`, `head_text` to `specs.head_text`, `error_head` to `specs.error_head`, a number's leaf to `Number.number_text`, and a string's, a character's and a name's to `string_text`, `char_text` and `name_text`, built on `syntax`'s proved readers and printers. The loops' invariants are in [`proofs/Invariants.antt`](proofs/Invariants.antt), and the steps the tactic doesn't take (a pop from a list read from its end, an item taken off the stack, a tree moved) are lemmas in [`proofs/Steps.antt`](proofs/Steps.antt), and the digit loops' (`decimal_go`'s fuel doesn't matter past the number itself) and the number's cases in [`proofs/Number.antt`](proofs/Number.antt). The claims are listed in [`PROOFS.md`](PROOFS.md).
-- **Planted bugs:** a misspelled head name, `\n` escaped as `\t`, an item as big as the count taken, `parens` around two children spliced, and a flag bit read as its complement each failed the build.
-- **Tests** ([`src/tests.rt`](src/tests.rt)): small programs, each projected and written, against what `tree.jl` gives for them under Julia 1.14.0-rc1; every head suffix, including those the corpus doesn't reach (`nrow-255`, `module-bare`, `<:-,`); nodes that aren't one tree, or that a tombstone splices; strings, commands and characters with escapes (`\"`, `\$`, a NUL before a digit, `\u200b` before a hex digit, invalid UTF-8, raw strings, a raw name), against `tree.jl`'s tree of them; and numbers of each kind, against JuliaSyntax's leaves for them (`Int128` and `BigInt`, each unsigned width, octal's value test, floats plain and in `e` form, underflow, `-0.0`).
-- **Against Julia:** [`tests/conformance/projection`](../../../tests/conformance/projection/README.md) projects each of the parse corpus's 320 programs and compares it with the `.tree` file that `tree.jl` wrote: 318 agree, and the 2 others are known differences, by cause.
+- **Proofs:** every function is total, never panics, and is proved equal to its spec when the crate is built (`bazel build //crates/verne/syntax_treeform`): `project` to `specs.project`, `passes` to `specs.passes`, `head_text` to `specs.head_text`, `error_head` to `specs.error_head`, a number's leaf to `Number.number_text`, and a string's, a character's and a name's to `string_text`, `char_text` and `name_text`, built on `syntax`'s proved readers and printers. The loops' invariants are in [`proofs/Invariants.antt`](proofs/Invariants.antt), and the steps the tactic doesn't take (a pop from a list read from its end, an item taken off the stack, a tree moved) are lemmas in [`proofs/Steps.antt`](proofs/Steps.antt), and the digit loops' (`decimal_go`'s fuel doesn't matter past the number itself) and the number's cases in [`proofs/Number.antt`](proofs/Number.antt). What a passing parse test gives is in [`proofs/Pair.antt`](proofs/Pair.antt), with `same_bytes-same` (bytes that `same_bytes` finds the same are equal). The claims are listed in [`PROOFS.md`](PROOFS.md).
+- **Planted bugs:** `passes` comparing a text with itself, a misspelled head name, `\n` escaped as `\t`, an item as big as the count taken, `parens` around two children spliced, and a flag bit read as its complement each failed the build.
+- **Tests** ([`src/tests.rt`](src/tests.rt)): small programs, each projected and written, against what `tree.jl` gives for them under Julia 1.14.0-rc1; every head suffix, including those the corpus doesn't reach (`nrow-255`, `module-bare`, `<:-,`); nodes that aren't one tree, or that a tombstone splices; strings, commands and characters with escapes (`\"`, `\$`, a NUL before a digit, `\u200b` before a hex digit, invalid UTF-8, raw strings, a raw name), against `tree.jl`'s tree of them; and numbers of each kind, against JuliaSyntax's leaves for them (`Int128` and `BigInt`, each unsigned width, octal's value test, floats plain and in `e` form, underflow, `-0.0`); and parse tests that pass (laid out three ways, and with diagnostics after the tree) and fail (another tree, a tree that doesn't read, a number as written rather than as its value).
+- **Against Julia:** [`tests/conformance/parser/check`](../../../tests/conformance/parser/check/README.md) runs `passes` on each of the parse corpus's 321 tests, each a source and the `.tree` that `tree.jl` wrote: 319 pass, and the 2 others are known differences, by cause.
 - **Not proved:** that the spec is JuliaSyntax's: the corpus checks that. Mutation runs (`tools/python/mutants.py`) haven't been run.
 
 ## Pitfalls
