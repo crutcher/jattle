@@ -716,10 +716,12 @@ end
 same(@nospecialize(a), @nospecialize(b)) =
     a isa Vector{Any} && b isa Vector{Any} ? length(a) == length(b) && all(i -> same(a[i], b[i]), eachindex(a)) : a === b
 
-"The names in the code of these programs' methods, and those that builtins were asked for. Of a module that a program file makes, all."
+"The names in the code of these programs' methods, and those that builtins were asked for. Of `Main` and of a module that a program file makes, all."
 function names_in(programs)
     names = NAMES()
-    for m in OWN_MODULES, n in Base.names(m; all = true)
+    for m in (Main, OWN_MODULES...), n in Base.names(m; all = true)
+        startswith(string(n), "#") && continue      # the names of functions' types: only if somebody asks
+        has_value(m, n) && value_of(m, n) === @__MODULE__() && continue
         (has_value(m, n) || is_declared(m, n)) && n !== nameof(m) && !(n in (:eval, :include)) && (!has_value(m, n) || writable(value_of(m, n))) && push!(names, (m, n))
     end
     for p in programs
@@ -839,7 +841,7 @@ function matching(calls, ran_ones)
     of_callee = IdDict{Any,Vector{Method}}()        # `_methods_by_ftype` leaves out what a better method covers, so it's asked for all calls at once
     for tt in sort!(collect(Any, calls); by = string)
         is_new(tt) && continue
-        tt isa DataType || continue
+        tt isa DataType && !isempty(tt.parameters) || continue
         all_methods = get!(of_callee, tt.parameters[1]) do
             Method[m.method for m in Base._methods_by_ftype(Tuple{tt.parameters[1],Vararg{Any}}, -1, WORLD[])]
         end

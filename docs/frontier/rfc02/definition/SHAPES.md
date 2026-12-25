@@ -1,6 +1,6 @@
 # The shapes: what a running Julia program is
 
-The state is in [src/State.antt](src/State.antt), 290 lines; the moves are in [src/Step.antt](src/Step.antt), and `./check.sh` checks it all in seconds. This page says why it looks like that, and what lost. **Firm** means that I'd defend it.
+The state is in [src/State.antt](src/State.antt), 300 lines; the moves are in [src/Step.antt](src/Step.antt), and `./check.sh` checks it all in seconds. This page says why it looks like that, and what lost. **Firm** means that I'd defend it.
 
 **In one paragraph.** A state is plain data, with no function in it. It has *objects* by name, *tasks* by name, one numbered list of *definitions*, and the *threads* that run tasks. The step moves one thread by one statement. It reaches what other tasks can reach only through eight verbs: read a cell, write one, look at what never changes of an object, make an object, begin a task, ask for the definitions, add to them, and find the object that a number points into. So what a primitive touches can be read off, and theorems about order and collection are proved once and not for each primitive. The outside is reached through one door: the task waits with a request, and the answer is an input.
 
