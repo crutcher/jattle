@@ -334,6 +334,55 @@ function operator_table()
     Core.svec(out...)
 end
 
+# Bodies of generated functions, made here because the lowerer needs them to lower anything, a generator's result included: those of
+# rc1's own specializations for exact types, and `SEEDS`, which the front end reached first when it ran on the kernel.
+# Four entries each: the method, the call's types, the static parameters, the code.
+const SEEDS = Any[
+    Tuple{typeof(ntuple), Returns{Bool}, Val{1}},
+    Tuple{typeof(ntuple), Base.var"#cvt1#convert##0"{Tuple{Int64, Int64}, Tuple{UInt32, UInt32}}, Val{2}},
+]
+function generated_bodies()
+    world = Base.get_world_counter()
+    seeds = Core.MethodInstance[Base.specialize_method(Base._which(T; world)) for T in SEEDS]
+    out = Any[]; failed = 0
+    all = Core.MethodInstance[]
+    Base.visit(Core.methodtable) do m
+        isdefined(m, :generator) || return
+        for mi in Base.specializations(m)
+            mi !== nothing && Base.isdispatchtuple(mi.specTypes) && push!(all, mi)
+        end
+    end
+    for mi in unique!(append!(all, seeds))
+        code = try
+            ccall(:jl_code_for_staged, Any, (Any, UInt, Ptr{Cvoid}), mi, world, C_NULL)
+        catch
+            failed += 1
+            continue
+        end
+        push!(out, mi.def, Core.svec(mi.specTypes.parameters...), mi.sparam_vals, code)
+    end
+    println(stderr, length(out) ÷ 4, " bodies of generated functions, ", failed, " generators failed")
+    Core.svec(out...)
+end
+
+# Answers of type inference that `collect` and broadcasting ask for, for the exact types that rc1's own image has them for:
+# the function, the types of its arguments, and `Core.Compiler.return_type`'s answer.
+function inferred_types()
+    out = Any[]
+    for f in (Base._iterator_upper_bound, Base.Broadcast._bc_eltype)
+        Base.visit(Core.methodtable) do m
+            m.name === nameof(f) || return
+            for mi in Base.specializations(m)
+                (mi === nothing || !Base.isdispatchtuple(mi.specTypes)) && continue
+                types = mi.specTypes.parameters[2:end]
+                push!(out, f, Core.svec(types...), Core.Compiler.return_type(f, Tuple{types...}))
+            end
+        end
+    end
+    println(stderr, length(out) ÷ 3, " answers of type inference")
+    Core.svec(out...)
+end
+
 # `extra`: objects to carry along, such as questions with rc1's answers for a test.
 function write_image(path::String, extra::Vector{Any} = Any[])
     GC.enable(false)
@@ -345,12 +394,16 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     roots = Any[Main, Base, Core, table, names, current_task(), EMPTY, nothing, Core.methodtable, questions]
     found = UInt64[visit(address(x)) for x in roots]
     drain()
+    tables = Any[unicode_tables(), operator_table(), (), generated_bodies(), Base.JLOptions(), inferred_types()]
+    more = UInt64[visit(address(x)) for x in tables]
+    push!(keep, tables)
+    drain()
+    # everything is reached now: the lists of all types with parameters, and of all symbols
     push!(keep, Core.svec(datatypes...)); push!(found, visit(address(keep[end]))); drain()
     symbols = Any[object(p) for p in keys(place) if p in symbol_places]
     push!(keep, Core.svec(symbols...)); push!(found, visit(address(keep[end]))); drain()
     push!(found, UInt64(Base.get_world_counter()))
-    push!(keep, unicode_tables(), operator_table())
-    for x in (keep[end-1], keep[end], ()); push!(found, visit(address(x))); drain(); end
+    append!(found, more)
     open(path, "w") do io
         write(io, MAGIC, UInt64(length(words)), BASE, UInt64(length(found)), found, words)
     end

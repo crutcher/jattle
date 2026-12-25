@@ -21,6 +21,20 @@ const MAX_FRAMES: usize = 200_000;
 /// So many runs inside runs, and the kernel gives up.
 const MAX_NEST: u32 = 150;
 
+/// The type of a value that nobody has needed yet: an answer of `Core.Compiler.return_type`, a pure question that costs a run of Julia's
+/// type inference, and that `collect` asks each time but uses only for an empty collection. Its `w` is its place in `Run::pending`.
+/// Only a move leaves it as it is; every other use works it out first. It is no address, so a use that forgot would be a fault.
+pub const PENDING: u64 = 8;
+/// In place of a code's number: calling this asks such a question.
+const ASKS: u32 = u32::MAX;
+
+pub struct Pending {
+    f: Val,
+    args: [Val; 2],
+    world: u64,
+    answer: Val,
+}
+
 #[derive(Clone, Copy)]
 pub struct Frame {
     pub code: u32,
@@ -72,6 +86,9 @@ pub struct Run {
     /// Decoded code by method; generated code by method and the call's keys is in `found`.
     pub bodies: Table,
     pub prims: Vec<Prim>,
+    pub pending: Vec<Pending>,
+    /// Set while a pending question is worked out, when `return_type` is an ordinary function.
+    pub asking: bool,
     pub nest: u32,
     /// Set when the exception on its way is the one already on top of the list: `rethrow`.
     pub rethrown: bool,
@@ -106,6 +123,8 @@ impl Run {
             added: Vec::new(),
             bodies: Table::new(1 << 12),
             prims: Vec::new(),
+            pending: Vec::new(),
+            asking: false,
             nest: 0,
             rethrown: false,
             steps: 0,
@@ -201,6 +220,76 @@ impl K {
 
     #[inline(always)]
     pub fn get(&mut self, o: Opd) -> R<Val> {
+        let v = self.get_raw(o)?;
+        if v.t == PENDING { self.answer(v.w) } else { Ok(v) }
+    }
+
+    /// The image's own answer to a question about types, as long as it holds: rc1 throws such an answer away when a new method could
+    /// change it, which here is any method added to a function of the image (a constructor or a new function changes none).
+    fn known_answer(&mut self, f: Val, types: u64, world: u64) -> R<Option<u64>> {
+        if world > self.image_world {
+            let mut i = 0;
+            while i < self.run.added.len() {
+                let (w, m) = self.run.added[i];
+                i += 1;
+                let sig = self.unwrap_unionall(self.mem.ld(m + 48));
+                let of = self.param(sig, 0);
+                if w <= world && of < self.image_end {
+                    return Ok(None);
+                }
+            }
+        }
+        let list = self.roots.inferred;
+        let n = self.svec_len(list);
+        let mut i = 0;
+        while i < n {
+            if self.tag(self.svec_ref(list, i)) == f.t {
+                let known = self.svec_ref(list, i + 1);
+                if self.is_tuple_type(types) && self.svec_len(known) == self.svec_len(self.type_params(types)) {
+                    let mut same = true;
+                    let mut j = 0;
+                    while j < self.svec_len(known) {
+                        same = same && self.svec_ref(known, j) == self.param(types, j);
+                        j += 1;
+                    }
+                    if same {
+                        return Ok(Some(self.svec_ref(list, i + 2)));
+                    }
+                }
+            }
+            i += 3;
+        }
+        Ok(None)
+    }
+
+    /// Works a pending question out, once.
+    #[cold]
+    #[inline(never)]
+    fn answer(&mut self, i: u64) -> R<Val> {
+        let p = &self.run.pending[i as usize];
+        if p.answer.t != 0 {
+            return Ok(p.answer);
+        }
+        let (f, args, world) = (p.f, p.args, p.world);
+        if let Some(t) = self.known_answer(args[0], args[1].w, world)? {
+            let v = self.unbox(t);
+            self.run.pending[i as usize].answer = v;
+            return Ok(v);
+        }
+        if self.run.trace {
+            eprintln!("infer {} for {}", self.show(args[0].t), self.show(args[1].w));
+        }
+        let before = self.run.asking;
+        self.run.asking = true;
+        let r = self.call_julia(f, &args, world);
+        self.run.asking = before;
+        let v = r?;
+        self.run.pending[i as usize].answer = v;
+        Ok(v)
+    }
+
+    #[inline(always)]
+    fn get_raw(&mut self, o: Opd) -> R<Val> {
         let i = (o >> 2) as usize;
         match o & 3 {
             REG => Ok(self.run.regs[self.run.cur.base as usize + i]),
@@ -424,7 +513,8 @@ impl K {
                 return Err(self.method_error(f, &args, world));
             }
         };
-        let (code, whole) = self.code_for(method, sparams, &call, world)?;
+        let asks = n == 3 && self.is_return_type(method);
+        let (code, whole) = if asks { (ASKS, true) } else { self.code_for(method, sparams, &call, world)? };
         let keys = self.run.keys.len() as u32;
         let mut i = 0;
         while i < n {
@@ -446,13 +536,27 @@ impl K {
         Ok(f)
     }
 
+    /// Whether this is `Core.Compiler.return_type(f, types)`.
+    fn is_return_type(&self, method: u64) -> bool {
+        self.symbol_text(self.mem.ld(method)) == "return_type" && self.symbol_text(self.mem.ld(self.mem.ld(method + 8))) == "Compiler"
+    }
+
+    /// The code of `return_type` itself.
+    fn asked(&mut self, e: Found) -> R<Found> {
+        let (code, _) = self.code_for(e.method, e.sparams, &[], e.ver as u64)?;
+        Ok(Found { code, ..e })
+    }
+
     /// The decoded body of a method for a call, and whether it holds in every later world too (until a new method applies).
     pub fn code_for(&mut self, method: u64, sparams: u64, call: &[u64], world: u64) -> R<(u32, bool)> {
         let nargs = self.mem.ld(method + 168) as u32;
         let isva = self.mem.byte(method + 184) != 0;
         let generator = self.mem.ld(method + 112);
         if generator != 0 {
-            let info = self.generate(method, generator, sparams, call, world, nargs, isva)?;
+            let info = match self.generated_body(method, call) {
+                Some(info) => info,
+                None => self.generate(method, generator, sparams, call, world, nargs, isva)?,
+            };
             let code = self.decode(info, method, nargs, isva)?;
             return Ok((code, true));
         }
@@ -475,8 +579,47 @@ impl K {
         Ok((code, true))
     }
 
+    /// The body that the image has for a generated function at exactly these types.
+    fn generated_body(&self, method: u64, call: &[u64]) -> Option<u64> {
+        let list = self.roots.generated;
+        let n = self.svec_len(list);
+        let mut i = 0;
+        while i < n {
+            if self.svec_ref(list, i) == method {
+                let types = self.svec_ref(list, i + 1);
+                if self.svec_len(types) == call.len() as u64 {
+                    let mut same = true;
+                    let mut j = 0;
+                    while j < call.len() {
+                        same = same && self.same_lookup(self.svec_ref(types, j as u64), call[j]);
+                        j += 1;
+                    }
+                    if same {
+                        return Some(self.svec_ref(list, i + 3));
+                    }
+                }
+            }
+            i += 4;
+        }
+        None
+    }
+
+    /// Whether two types ask for the same argument: the same type, or `Type{T}` in either of its forms for the same `T`.
+    fn same_lookup(&self, a: u64, b: u64) -> bool {
+        a == b || (self.is_type_of(a) && self.is_type_of(b) && self.mem.ld(a) == self.mem.ld(b))
+    }
+
     /// `jl_code_for_staged`: runs a generated function's generator, as Julia code, for the types of a call.
     fn generate(&mut self, method: u64, generator: u64, sparams: u64, call: &[u64], world: u64, nargs: u32, isva: bool) -> R<u64> {
+        if self.run.trace {
+            let name = self.symbol_text(self.mem.ld(method));
+            let mut text = String::new();
+            for t in call {
+                text.push_str(&self.show(*t));
+                text.push_str(", ");
+            }
+            eprintln!("generate {} for {}", name, text);
+        }
         let mut args = vec![Val { t: self.known.uint64, w: world }, self.obj(method)];
         for p in self.svec_items(sparams) {
             match self.static_value(p)? {
@@ -576,6 +719,17 @@ impl K {
             return self.call_builtin(b, sp, n, world, ver);
         }
         let e = self.lookup(sp, n, ver, world, site)?;
+        if e.code == ASKS {
+            if !self.run.asking {
+                let regs = &self.run.regs;
+                let p = Pending { f, args: [regs[sp + 1], regs[sp + 2]], world, answer: UNSET };
+                self.run.pending.push(p);
+                return Ok(Some(Val { t: PENDING, w: self.run.pending.len() as u64 - 1 }));
+            }
+            let e = self.asked(e)?;
+            self.enter(e, sp, n, world, ver)?;
+            return Ok(None);
+        }
         self.enter(e, sp, n, world, ver)?;
         Ok(None)
     }
@@ -687,6 +841,7 @@ impl K {
             };
         }
         let e = self.lookup_table(sp, n, ver, world, 0)?;
+        let e = if e.code == ASKS { self.asked(e)? } else { e };
         self.enter(e, sp, n, world, ver)?;
         Ok(None)
     }
@@ -1022,7 +1177,7 @@ impl K {
                     }
                 }
                 Op::Move(o) => {
-                    let v = self.get(o)?;
+                    let v = self.get_raw(o)?;
                     self.store(v, ins.dst);
                 }
                 Op::Goto(to) => self.run.cur.pc = to,

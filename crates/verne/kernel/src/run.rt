@@ -4,6 +4,9 @@ use std::io::Write;
 use crate::kernel::{Stop, K, R};
 use crate::mem::Val;
 
+/// Where the kernel is, for the message about a fault.
+static KERNEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Options {
     out: String,
     limit: u64,
@@ -40,14 +43,20 @@ pub fn command(args: &[String]) -> i32 {
     k.run.limit = o.limit;
     k.run.profile = o.stats;
     let start = std::time::Instant::now();
-    let r = match args[2].as_str() {
-        "light" => k.light(),
-        "run" => k.program(&files[0]),
-        _ => {
-            eprintln!("kernel: no such command");
-            return 64;
-        }
-    };
+    let command = args[2].clone();
+    if command != "light" && command != "run" {
+        eprintln!("kernel: no such command");
+        return 64;
+    }
+    KERNEL.store(&k as *const K as u64, std::sync::atomic::Ordering::Relaxed);
+    std::panic::set_hook(Box::new(|info| {
+        // a fault of the kernel's own, never an outcome of the program
+        eprintln!("kernel: a fault: {}", info);
+        let k = KERNEL.load(std::sync::atomic::Ordering::Relaxed) as *const K;
+        eprintln!("{}", unsafe { (*k).backtrace(30) });
+        std::process::exit(70)
+    }));
+    let r = if command == "light" { k.light() } else { k.program(&files[0]) };
     k.host.flush();
     let took = start.elapsed().as_micros() as u64;
     let ending = k.ending(r);

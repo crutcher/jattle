@@ -1,8 +1,8 @@
 //! The C functions that Julia's own code calls, each after its source at v1.14.0-rc1. One that isn't here ends the run: "not supported".
 
 use std::io::Write;
-use base::hashing::{int64hash, memhash};
-use base::objectid::{bitmix, int32hash};
+use base::hashing::int64hash;
+use base::objectid::bitmix;
 use crate::decode::Foreign;
 use crate::kernel::{Layout, Stop, K, R};
 use crate::mem::{Val, UNSET};
@@ -52,6 +52,7 @@ functions! {
     ToplevelEvalIn "jl_toplevel_eval_in", EvalThunk "jl_eval_thunk", CompressCodelocs "jl_compress_codelocs", Getenv "getenv",
     ClockNow "jl_clock_now", Hrtime "jl_hrtime", GenericFunction "jl_new_generic_function", ModuleMakePublic "jl_module_public",
     ExitOnSigint "jl_exit_on_sigint", CoverageEnabled "jl_coverage_enabled_for", ModuleNextCounter "jl_module_next_counter",
+    GetEdition "jl_get_module_edition", SetEdition "jl_set_module_edition", BeginModule "jl_begin_new_module", EndModule "jl_end_new_module",
     CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
 }
 
@@ -262,13 +263,7 @@ impl K {
     }
 
     fn bits_id(&self, a: u64, size: u64) -> u64 {
-        match size {
-            1 => int32hash(self.mem.byte(a) as i8 as i32 as u32) as i32 as u64,
-            2 => int32hash(self.mem.ldn(a, 2) as u16 as i16 as i32 as u32) as i32 as u64,
-            4 => int32hash(self.mem.ldn(a, 4) as u32) as i32 as u64,
-            8 => int64hash(self.mem.ldn(a, 8)),
-            _ => memhash(&self.mem.bytes(a, size)),
-        }
+        if size == 8 { int64hash(self.mem.ldn(a, 8)) } else { base::objectid::bits_hash(&self.mem.bytes(a, size)) }
     }
 
     /// `immut_id_`
@@ -616,6 +611,11 @@ impl K {
                 let t = self.pointer_type(self.known.int32)?;
                 Ok(self.pointer(t, z))
             }
+            "jl_options" => {
+                let o = self.roots.options;
+                let t = self.pointer_type(self.tag(o))?;
+                Ok(self.pointer(t, o))
+            }
             _ => not_supported!("the C global `{}`", name),
         }
     }
@@ -720,13 +720,13 @@ impl K {
                 Ok(self.obj(self.mem.ld(b)))
             }
             C::GetModuleBinding => {
-                if a[2].w == 0 {
-                    return match self.find_binding(a[0].w, a[1].w) {
-                        Some(b) => Ok(self.obj(b)),
-                        None => not_supported!("a null binding"),
-                    };
+                let b = if a[2].w == 0 { self.find_binding(a[0].w, a[1].w).unwrap_or(0) } else { self.module_binding(a[0].w, a[1].w) };
+                if self.type_name(ret) == self.ptr_name {
+                    return word(b);
                 }
-                let b = self.module_binding(a[0].w, a[1].w);
+                if b == 0 {
+                    not_supported!("a null binding");
+                }
                 Ok(self.obj(b))
             }
             C::GetBindingPartition => {
@@ -1040,7 +1040,17 @@ impl K {
                 let v = self.copy_ast(a[0].w)?;
                 Ok(self.obj(v))
             }
-            C::ToplevelEval | C::ToplevelEvalIn => self.toplevel_eval(a[0].w, a[1]),
+            C::ToplevelEval => self.toplevel_eval(a[0].w, a[1]),
+            C::ToplevelEvalIn => {
+                // toplevel.c: Julia's own evaluator, `Core._toplevel_eval`, in the newest world
+                let s = self.sym("_toplevel_eval");
+                let core = self.obj(self.roots.core);
+                let f = self.get_global(core, s, self.world)?;
+                if self.is_nothing(f) {
+                    return self.toplevel_eval(a[0].w, a[1]);
+                }
+                self.call_julia(f, &[a[0], a[1]], self.world)
+            }
             C::EvalThunk => {
                 self.run.modules.push(a[0].w);
                 let r = self.run_thunk(a[1].w);
@@ -1067,6 +1077,21 @@ impl K {
                 let n = (w as u32).wrapping_add(1);
                 self.mem.st(a[0].w + 88, w >> 32 << 32 | n as u64);
                 word(n as u64)
+            }
+            C::GetEdition => word(self.mem.ld(a[0].w + 88) >> 32),
+            C::SetEdition => {
+                let counter = self.mem.ld(a[0].w + 88) & 0xffff_ffff;
+                self.mem.st(a[0].w + 88, a[1].w << 32 | counter);
+                Ok(self.nothing())
+            }
+            C::BeginModule => {
+                let file = self.c_string(a[3].w);
+                let m = self.begin_module(a[0].w, a[1].w, a[2].w != 0, &file, a[4].w)?;
+                Ok(self.obj(m))
+            }
+            C::EndModule => {
+                self.end_module(a[0].w)?;
+                Ok(self.nothing())
             }
             C::IsOperator => {
                 let s = self.c_string(a[0].w);
