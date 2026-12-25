@@ -415,7 +415,7 @@ fn core(name: &[u8]) -> Operand {
 /// under `Function` with no fields, an instance of it (statement 4), and a method with no name whose first
 /// type is the struct's: 7 statements, body `b`.
 fn defines_closure(s: &mut Vec<Stmt>, b: usize) {
-    s.push(Stmt::DeclareStruct(b"#1#2".to_vec(), core(b"Function"), false, Vec::new(), Vec::new()));
+    s.push(Stmt::DeclareStruct(b"#1#2".to_vec(), core(b"Function"), false, Vec::new(), Vec::new(), Vec::new()));
     s.push(Stmt::LatestWorld);
     s.push(Stmt::Atom(main_fn(b"#1#2")));
     s.push(Stmt::NewStruct(vec![Operand::Ssa(3)]));
@@ -466,7 +466,7 @@ fn calls_a_closure_by_its_type() -> u8
         // An instance of a struct with no method, called: Julia's `objects of type … are not callable`
         // isn't shown yet.
         let mut s4 = Vec::new();
-        s4.push(Stmt::DeclareStruct(b"P".to_vec(), core(b"Any"), false, Vec::new(), Vec::new()));
+        s4.push(Stmt::DeclareStruct(b"P".to_vec(), core(b"Any"), false, Vec::new(), Vec::new(), Vec::new()));
         s4.push(Stmt::LatestWorld);
         s4.push(Stmt::Atom(main_fn(b"P")));
         s4.push(Stmt::NewStruct(vec![Operand::Ssa(3)]));
@@ -918,8 +918,8 @@ fn declares_structs() -> u8
         };
         let next = (types::builtins::COUNT + 3) as u32;
         let mut s = Vec::new();
-        s.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int())));
-        s.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int())));
+        s.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int()), Vec::new()));
+        s.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int()), Vec::new()));
         s.push(Stmt::Atom(Operand::Global(Module::Main, b"Point".to_vec())));
         s.push(Stmt::Ret(Operand::Ssa(3)));
         let (run, p) = run_ir(1000, &code(s, &[]));
@@ -929,8 +929,8 @@ fn declares_structs() -> u8
         expect_that_pure!(log, last_decl(&p.defs.decls), eq((0, 2, 2)));
         // A field's type changed: a new type, mutable.
         let mut t = Vec::new();
-        t.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int())));
-        t.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), true, fields(), types(any())));
+        t.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int()), Vec::new()));
+        t.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), true, fields(), types(any()), Vec::new()));
         t.push(Stmt::Atom(Operand::Global(Module::Main, b"Point".to_vec())));
         t.push(Stmt::Ret(Operand::Ssa(3)));
         let (run2, p2) = run_ir(1000, &code(t, &[]));
@@ -938,7 +938,7 @@ fn declares_structs() -> u8
         expect_that_pure!(log, last_decl(&p2.defs.decls), eq((4, 2, 2)));
         // Under a concrete type: Julia's error.
         let mut u = Vec::new();
-        u.push(Stmt::DeclareStruct(b"B".to_vec(), int(), false, fields(), types(int())));
+        u.push(Stmt::DeclareStruct(b"B".to_vec(), int(), false, fields(), types(int()), Vec::new()));
         u.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run3, _) = run_ir(1000, &code(u, &[]));
         expect_that_pure!(log, run3, eq(Run::threw(Exception::ErrorException(b"invalid subtyping in definition of B: can only subtype abstract types.".to_vec()))));
@@ -948,10 +948,106 @@ fn declares_structs() -> u8
         odd.push(Operand::Literal(Value::Int(3)));
         let mut one: Vec<Vec<u8>> = Vec::new();
         one.push(b"a".to_vec());
-        w.push(Stmt::DeclareStruct(b"Q".to_vec(), any(), false, one, odd));
+        w.push(Stmt::DeclareStruct(b"Q".to_vec(), any(), false, one, odd, Vec::new()));
         w.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run4, _) = run_ir(1000, &code(w, &[]));
         expect_that_pure!(log, run4, eq(Run::threw(Exception::TypeErrorIn(Box::new(b"Q".to_vec()), Box::new(b"type definition".to_vec()), Box::new(b"Type".to_vec()), Box::new(Value::Int(3))))));
+        Ok(())
+    }).finish()
+}
+
+/// A struct with parameters (#1236, layer 2), as 1.14 lowers `struct P{T<:Number}; x::T; y::Int; end`:
+/// `Core.TypeVar(:T, Number)`, then the declaration over it, binding `P` to its wrapper, whose type is
+/// `UnionAll`; `P{Int}` is the declaration `P{Int64}`, made once and found again; `P{String}` is Julia's
+/// `TypeError: in P, in T, expected T<:Number, got Type{String}`; `P{Int, Int}` isn't supported yet.
+#[test]
+#[partial]
+fn declares_parametric_structs() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let main = |n: &[u8]| -> Operand total_if { ⊤ } { Operand::Global(Module::Main, n.to_vec()) };
+        let core = |n: &[u8]| -> Operand total_if { ⊤ } { Operand::Global(Module::Core, n.to_vec()) };
+        // `%1 = TypeVar(:T, Number)`, `%2 = declare_struct P{%1} <: Any {x, y}(%1, Int)`, then the rest.
+        let program = |rest: Vec<Stmt>| -> Vec<Stmt> total_if { ⊤ } {
+            let mut s = Vec::new();
+            let mut tv = Vec::new();
+            tv.push(core(b"TypeVar"));
+            tv.push(Operand::Literal(Value::Symbol(Box::new(b"T".to_vec()))));
+            tv.push(main(b"Number"));
+            s.push(Stmt::Call(tv));
+            let mut fs: Vec<Vec<u8>> = Vec::new();
+            fs.push(b"x".to_vec());
+            fs.push(b"y".to_vec());
+            let mut ts = Vec::new();
+            ts.push(Operand::Ssa(1));
+            ts.push(main(b"Int"));
+            let mut ps = Vec::new();
+            ps.push(Operand::Ssa(1));
+            s.push(Stmt::DeclareStruct(b"P".to_vec(), core(b"Any"), false, fs, ts, ps));
+            for x in rest {
+                s.push(x);
+            }
+            s
+        };
+        let apply = |args: &[&[u8]]| -> Stmt total_if { ⊤ } {
+            let mut xs = Vec::new();
+            xs.push(core(b"apply_type"));
+            xs.push(main(b"P"));
+            for a in args {
+                xs.push(main(a));
+            }
+            Stmt::Call(xs)
+        };
+        // `P{Int}` twice: one declaration, `P{Int64}`.
+        let mut r = Vec::new();
+        r.push(apply(&[b"Int"]));
+        r.push(apply(&[b"Int"]));
+        r.push(Stmt::Ret(Operand::Ssa(4)));
+        let (run, p) = run_ir(1000, &code(program(r), &[]));
+        let n = p.defs.decls.len();
+        expect_that_pure!(log, n, eq(crate::process::start_defs().decls.len() + 1));
+        let (name, nf) = match p.defs.decls.last() {
+            Some(d) => (d.name.clone(), d.fields.len()),
+            None => (Vec::new(), 0),
+        };
+        expect_that_pure!(log, name, eq(b"P{Int64}".to_vec()));
+        expect_that_pure!(log, nf, eq(2usize));
+        let h = match &run {
+            Run::Finished(Outcome::Ok(Value::Type(base::values::TyRef::TyA(h), _))) => *h,
+            _ => 0,
+        };
+        expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(h, b"P{Int64}".to_vec()))));
+        expect_that_pure!(log, p.defs.names.len(), eq(1usize));
+        // `typeof(P)`: `UnionAll`.
+        let mut t = Vec::new();
+        let mut call = Vec::new();
+        call.push(core(b"typeof"));
+        call.push(main(b"P"));
+        t.push(Stmt::Call(call));
+        t.push(Stmt::Ret(Operand::Ssa(3)));
+        let (run2, _) = run_ir(1000, &code(program(t), &[]));
+        expect_that_pure!(log, run2, eq(Run::returned(base::values::stage_type(types::builtins::UNIONALL, b"UnionAll".to_vec()))));
+        // `P{String}`: the bound's `TypeError`.
+        let mut u = Vec::new();
+        u.push(apply(&[b"String"]));
+        u.push(Stmt::Ret(Operand::Ssa(3)));
+        let (run3, _) = run_ir(1000, &code(program(u), &[]));
+        let string = match types::type_of::type_value(b"String") {
+            Some((h, n)) => base::values::stage_type(h, n),
+            None => Value::Nothing,
+        };
+        expect_that_pure!(log, run3, eq(Run::threw(Exception::TypeErrorIn(Box::new(b"P".to_vec()), Box::new(b"T".to_vec()),
+            Box::new(b"T<:Number".to_vec()), Box::new(string)))));
+        // `P{Int, Int}`: not yet.
+        let mut w = Vec::new();
+        w.push(apply(&[b"Int", b"Int"]));
+        w.push(Stmt::Ret(Operand::Ssa(3)));
+        let (run4, _) = run_ir(1000, &code(program(w), &[]));
+        expect_that_pure!(log, run4, eq(Run::threw(Exception::Unsupported)));
         Ok(())
     }).finish()
 }
@@ -976,7 +1072,7 @@ fn makes_instances() -> u8
             let mut ts = Vec::new();
             ts.push(Operand::Global(Module::Core, b"Any".to_vec()));
             ts.push(Operand::Global(Module::Core, b"Any".to_vec()));
-            Stmt::DeclareStruct(b"Point".to_vec(), Operand::Global(Module::Core, b"Any".to_vec()), m, fs, ts)
+            Stmt::DeclareStruct(b"Point".to_vec(), Operand::Global(Module::Core, b"Any".to_vec()), m, fs, ts, Vec::new())
         };
         let decl = (crate::builtins::INTRINSIC_DECL + 1) as u32;
         let made = |n: usize, m: bool| -> Run total_if { ⊤ } {
@@ -1015,7 +1111,7 @@ fn makes_instances() -> u8
             let mut ts = Vec::new();
             ts.push(Operand::Global(Module::Core, b"Any".to_vec()));
             ts.push(Operand::Global(Module::Core, b"Any".to_vec()));
-            Stmt::DeclareStruct(b"Point".to_vec(), Operand::Global(Module::Core, b"Any".to_vec()), m, fs, ts)
+            Stmt::DeclareStruct(b"Point".to_vec(), Operand::Global(Module::Core, b"Any".to_vec()), m, fs, ts, Vec::new())
         };
         let decl = (crate::builtins::INTRINSIC_DECL + 1) as u32;
         let made = |n: usize, m: bool| -> Run total_if { ⊤ } {
