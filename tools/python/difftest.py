@@ -1821,6 +1821,54 @@ def gen_f64_whole(c):
     return struct.unpack("<Q", struct.pack("<d", v))[0]
 
 
+def gen_f64_any(c):
+    """A Float64's bits: gen_f64's fields (the exponent's edges, subnormals, NaN payloads) or
+    gen_f64_bits' edges and any bits."""
+    return gen_f64(c) if c.draw(1) else gen_f64_bits(c)
+
+
+def gen_f64_round(c):
+    """A Float64's bits where rounding to a whole number is decided: a whole number, a half, or a step
+    either side, at any scale up to 2^54 (halves stop at 2^52, whole steps at 2^53), either sign, and
+    zeros' and 0.5's neighbours; otherwise any of gen_f64_any's."""
+    import struct
+    k = c.draw(3)
+    if k == 3:
+        return gen_f64_any(c)
+    if k == 0:
+        v = float(c.draw(1 << c.draw(54))) + [0.0, 0.5, 0.25, 0.75][c.draw(3)]
+    elif k == 1:
+        v = [0.5, 0.49999999999999994, 0.5000000000000001, 1.5, 2.5, 2.0 ** 52 + 1, 2.0 ** 52 - 0.5,
+             2.0 ** 53 - 1, 2.0 ** 53, 5e-324, 2.2250738585072014e-308, 0.0][c.draw(11)]
+    else:
+        v = float(c.draw(1 << 20)) * 2.0 ** -c.draw(30)
+    bits = struct.unpack("<Q", struct.pack("<d", v))[0]
+    bits = (bits + [0, 0, 1, -1][c.draw(3)]) % (1 << 63)
+    return bits | (c.draw(1) << 63)
+
+
+def gen_f64_narrow(c):
+    """A Float64's bits for narrowing to Float32: near Float32's halfway points, its subnormals, overflow
+    (3.4028235677973366e38 and up) and underflow, or NaN payloads with low and high bits; otherwise any
+    of gen_f64_any's."""
+    import struct
+    k = c.draw(3)
+    if k == 3:
+        return gen_f64_any(c)
+    if k == 0:
+        # A float with 25 to 30 significant bits, so that some sit on a Float32 halfway point.
+        field = [1023 - 149, 1023 - 127, 1023 - 126, 1023, 1023 + 127, 1023 + 128, 1023 - 150][c.draw(6)] + c.draw(4) - 2
+        bits = (field << 52) | ((edgy_word(c) % (1 << 30)) << 22)
+        bits += [0, 1, -1][c.draw(2)]
+    elif k == 1:
+        bits = struct.unpack("<Q", struct.pack("<d", [3.4028235677973366e38, 3.4028234663852886e38,
+            3.4028235e38, 1.401298464324817e-45, 7.006492321624085e-46, 1.1754943508222875e-38][c.draw(5)]))[0]
+        bits += [0, 1, -1][c.draw(2)]
+    else:
+        bits = (0x7ff << 52) | (c.draw(1) << 51) | (edgy_word(c) % (1 << 51) or 1)
+    return (bits % (1 << 63)) | (c.draw(1) << 63)
+
+
 def gen_int_near(c):
     """An Int64 word where floats stop being exact or Int64 ends: small, 2^53 and its neighbours, ±2^62,
     ±2^63 and their neighbours; otherwise any edgy word."""
@@ -2320,7 +2368,7 @@ def gen_program_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
-GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
+GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base, "f64any": gen_f64_any, "f64round": gen_f64_round, "f64narrow": gen_f64_narrow,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
@@ -2444,6 +2492,17 @@ CRATES = {
             "printb": ["word", "word"],
             "printn": ["word", "word"],
             "frem": ["f64print", "f64print"],
+            "frint": ["f64round", "word"],
+            "fsqrt": ["f64any", "word"],
+            "fabs": ["f64any", "word"],
+            "fceil": ["f64round", "word"],
+            "ffloor": ["f64round", "word"],
+            "ftrunc": ["f64round", "word"],
+            "fcopysign": ["f64any", "f64any"],
+            "fptosi": ["f64whole", "word"],
+            "fptrunc": ["f64narrow", "word"],
+            "toword": ["f64any", "word"],
+            "ofword": ["word", "word"],
             "fround": ["f64print", "word"],
             "iltf": ["intnear", "f64whole"],
             "flti": ["f64whole", "intnear"],
