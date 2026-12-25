@@ -1,0 +1,119 @@
+-- A whole file that never ends, and all that it prints (RFC 02): `i = 1; while true; println(i); global i += 1; end`.
+--
+-- - `up-runs`: with fuel for `k` passes and four moves, its run writes the lines of 1, 2, … (`k + 1` of them, in order), and the fuel stops its
+--   second statement.
+-- - `up-shows`: so its tree shows as many of them as you like.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌*◌
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from native.List use replicate
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, int as word
+from Rattle.facts.specs.Lemmas.State use Step, done, stop
+from Rattle.ir.specs use CodeInfo, assign, to_global, main, rhs_atom, literal, ret
+from Rattle.syntax.types use Token as HeadToken, Toplevel, Block, Call
+from Rattle.lexer.types use KwWhile, KwGlobal, Eq
+from Rattle.syntax.specs.Literal use int_literal
+from Rattle.ast.specs use Expr, Span, lit, sym as name, head, app, named, bool, int
+from Rattle.eval.specs.Process use Process, Gen, Event, gen0, start, with_bodies
+from Rattle.eval.specs.EvalIr use Machine, State, finished, move, s_run, out_of_fuel
+from Rattle.base.specs use ok
+from Rattle.eval.specs.Lemmas.Machine use s_run-stopped
+from Rattle.eval.specs.Lemmas.Agree use walk-run
+from Rattle.eval.specs.Lemmas.Fair use Limit, steps
+from Rattle.eval.specs.Lemmas.Looks use So_far
+from Rattle.eval.specs.Lemmas.Phase use Halt, limited, Run, as_run, Phase, next_run, seq, given, give, say
+from Rattle.eval.specs.Lemmas.Code use Stop, code, code_run, begin, run_end, left_by
+from Rattle.eval.specs.Lemmas.Counting use UP, with_i, lines, later, runs-out
+from Rattle.lower.specs.Lemmas.File use Own, in_code, renamed, children, file
+from Rattle.lower.specs.Run use stmt_gen
+
+-- ---- The counting file
+
+-- Where each node is in the source, by a number for the node: any places will do, since nothing here depends on them.
+abbrev pub Places : Type 0
+Places = ℕ → Span
+
+abbrev one : Span → Expr
+one at = lit (int false (int_literal (bytes "1"))) at
+
+abbrev i_ : Span → Expr
+i_ at = name (bytes "i") at
+
+abbrev first_ : Places → Expr
+first_ at = app (app (head (HeadToken Eq) (at 1)) (i_ (at 2))) (one (at 3))
+
+abbrev second_ : Places → Expr
+second_ at = app (app (head (HeadToken KwWhile) (at 4)) (lit (bool true) (at 5)))
+  (app (app (head Block (at 6)) (app (app (head Call (at 7)) (name (bytes "println") (at 8))) (i_ (at 9))))
+    (app (head (HeadToken KwGlobal) (at 10)) (app (app (named (bytes "+=") (at 11)) (i_ (at 12))) (one (at 13)))))
+
+abbrev pub up_file : Places → Expr
+up_file at = app (app (head Toplevel (at 0)) (first_ at)) (second_ at)
+
+-- `i = 1`, lowered.
+abbrev I1 : CodeInfo
+I1 = record { code = [ assign (to_global main (bytes "i")) (rhs_atom (literal (word 1))), ret (literal (word 1)) ]; slotnames = []; nargs = 0; isva = false; site = none }
+
+-- ---- Its run
+
+-- The first statement's, in a process that has nothing yet.
+starts : (lim f : ℕ) (n : Gen) → code_run I1 none lim (suc (suc f)) (record start { naming = n }) ≡ (done (word 1), with_i 1 n [])
+unfolding replicate
+starts lim f n =
+  let s = begin I1 (suc (suc f)) (record start { naming = n }) in
+  ap (λ x. (run_end x.0, left_by none x.1)) (walk-run 1 lim I1 none s _ refl ∙ s_run-stopped lim I1 none _ (finished (ok (word 1))) _ refl)
+
+-- What the file makes of the run of child `k`'s code: a stop is told with the child's number, and a value is followed by the `rest`.
+abbrev then_at : ℕ → Run Stop Limit Value → (Value → Process → Run (Own × ℕ) (Limit × ℕ) Value) → Run (Own × ℕ) (Limit × ℕ) Value
+then_at k x rest = next_run (λ x. (x, k)) (λ l. (l, k)) (next_run (λ x. x) (λ l. l) (next_run in_code (λ l. l) x (λ v q. (done v, q))) (λ v q. (done v, q))) rest
+
+abbrev last : Value → Process → Run (Own × ℕ) (Limit × ℕ) Value
+last v q = (done v, q)
+
+abbrev gen1 : Places → Gen
+gen1 at = stmt_gen [] [] gen0 (first_ at)
+
+abbrev pub gen2 : Places → Gen
+gen2 at = stmt_gen (bytes "i" ∷ []) (bytes "i" ∷ []) (gen1 at) (second_ at)
+
+-- The file is its two statements' code, one after the other.
+file-is : (at : Places) (lim f : ℕ) → (file (up_file at)).run lim f start
+    ≡ then_at 1 (code_run I1 none lim f (record start { naming = gen1 at })) (λ v. (children v 2 (second_ at ∷ [])).run lim f)
+unfolding seq given give renamed say code replicate
+file-is at lim f = refl
+
+second-is : (at : Places) (lim f : ℕ) (v : Value) → (children v 2 (second_ at ∷ [])).run lim f (with_i 1 (gen1 at) []) ≡ then_at 2 (code_run UP none lim f (with_i 1 (gen2 at) [])) last
+unfolding seq given give renamed say code replicate
+second-is at lim f v = refl
+
+-- The loop's code, from the process that the first statement leaves.
+loops : (lim k : ℕ) (n : Gen) → code_run UP none lim (9 * k + 4) (with_i 1 n []) ≡ (stop (limited steps), with_i (later 1 k) n (lines 1 (suc k)))
+unfolding replicate
+loops lim k n =
+  let r = runs-out lim k 1 n [] none none none none none none none none none none in
+  ap (λ x. (run_end x.0, left_by none x.1)) r.1 ∙ ap (λ p. (stop (limited steps), with_bodies none p)) r.2
+
+-- **All that the file does,** with fuel for `k` passes and four moves: the lines of 1, 2, … in order, `k + 1` of them. Then the fuel stops its
+-- second statement.
+pub up-runs : (at : Places) (lim k : ℕ) → (file (up_file at)).run lim (9 * k + 4) start ≡ (stop (limited (steps, 2)), with_i (later 1 k) (gen2 at) (lines 1 (suc k)))
+up-runs at lim k =
+  let two : 9 * k + 4 ≡ suc (suc (9 * k + 2)) = omega in
+  file-is at lim (9 * k + 4)
+  ∙ ap (λ x. then_at 1 x (λ v. (children v 2 (second_ at ∷ [])).run lim (9 * k + 4)))
+      (ap (λ f. code_run I1 none lim f (record start { naming = gen1 at })) two ∙ starts lim (9 * k + 2) (gen1 at))
+  ∙ second-is at lim (9 * k + 4) (word 1) ∙ ap (λ x. then_at 2 x last) (loops lim k (gen2 at))
+
+-- **Its tree shows as many of them as you like.**
+pub up-shows : (at : Places) (k : ℕ) → So_far ((file (up_file at)).tree start) (lines 1 (suc k))
+up-shows at k = elim ((file (up_file at)).sound 0 (9 * k + 4) start) [
+  | inl h ↦ absurd (not-stopped h.0 (sym h.1 ∙ ap (λ x. x.0) (up-runs at 0 k)))
+  | inr h ↦ subst (So_far ((file (up_file at)).tree start)) (ap (λ x. Process.trace x.1) (up-runs at 0 k)) h.2
+]
+  where
+    not-stopped : (r : Step (Own × ℕ) Value) → as_run {Y = Limit × ℕ} r ≡ stop (limited (steps, 2)) → ⊥
+    not-stopped (done v) e = absurd (cc (e))
+    not-stopped (stop x) e = absurd (cc (e))
