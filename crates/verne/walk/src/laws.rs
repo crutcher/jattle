@@ -9,6 +9,7 @@ use base::values::Outcome;
 use crate::lines::Quality;
 use crate::look::Watch;
 use crate::run::{Seen, Walk};
+use crate::text::moment;
 use crate::session::{Break, Session};
 
 struct Dice(u64);
@@ -66,20 +67,7 @@ fn real(name: &str, src: &[u8]) -> Done {
     (join(&all), code)
 }
 
-/// A moment, all of it: the machine's state and the walk's notes.
-fn moment(w: &Walk) -> (Vec<u8>, Vec<u64>) {
-    let m = &w.now;
-    let mut n = vec![m.clock, m.moves, m.stops, m.pending as u64, m.this_stop, m.prev_stop, m.this_line, m.prev_line, m.out_len as u64, m.seen as u64, m.ended.is_some() as u64];
-    if m.seen == Seen::Back {
-        n.push(m.came_from);
-    }
-    for a in &m.acts {
-        n.extend([a.born, a.last, a.prev, a.mark as u64, a.since, a.carried]);
-    }
-    (w.state_bytes(), n)
-}
-
-const LAWS: [&str; 18] = [
+const LAWS: [&str; 19] = [
     "the walker's run does what `verne --machine` does",
     "a run that was walked about in ends as one that wasn't",
     "back after next is where you were",
@@ -98,6 +86,7 @@ const LAWS: [&str; 18] = [
     "`run back` finds the breaks that `run` found, the last first",
     "any session of commands leaves the run as it was",
     "a saved line with one letter changed is refused, or is the same moment",
+    "`check` says yes to a saved moment, and no to one with a move less left, or with other output",
 ];
 
 struct Tally {
@@ -337,6 +326,20 @@ fn one(path: &str, dice: &mut Dice, t: &mut Tally, quality: &mut [u64; 3], fuel:
                     t.hold(7, name, c, false);
                 }
                 Ok(mut p) => {
+                    if dice.below(3) == 0 {
+                        t.hold(18, name, c, p.reached());
+                        if p.now.state.fuel > 0 && p.now.ended.is_none() {
+                            p.now.state.fuel -= 1;
+                            t.hold(18, name, c, !p.reached());
+                            p.now.state.fuel += 1;
+                        }
+                        if let Some(o) = p.log[..p.now.out_len].last_mut().filter(|o| !o.1.is_empty()) {
+                            o.1[0] ^= 1;
+                            let caught = !p.reached();
+                            p.log[p.now.out_len - 1].1[0] ^= 1;
+                            t.hold(18, name, c, caught);
+                        }
+                    }
                     t.hold(7, name, c, moment(&p) == here && p.log[..] == w.log[..w.now.out_len] && same_codes(&codes(&p), &codes(&w)));
                     let mut q = w.now.clock;
                     if p.back() {

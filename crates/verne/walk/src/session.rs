@@ -39,6 +39,8 @@ When a limit cut the run (`--fuel N`)
 Taking it with you
   save               this run as one line of text; `verne walk --paste LINE` goes on from it
   save short         a shorter line, which runs the program up to here again
+  check              for a line from someone else: runs the program from its start, and says
+                     whether it comes to this state
   page FILE          this walk as a web page, with a slider
   quit, q
 
@@ -395,6 +397,11 @@ impl Session {
             },
             ("save", "") => format!("{}\n", self.walk.save()),
             ("save", "short") => format!("{}\n", self.walk.save_short()),
+            ("check", "") => if self.walk.reached() {
+                "The program comes to this very state: every value, and all that it printed.\n".to_string()
+            } else {
+                "The program does NOT come to this state. Somebody changed it, or another version of Verne wrote it.\n".to_string()
+            },
             ("page", f) if !f.is_empty() => {
                 let page = crate::page::page(self, "");
                 match page {

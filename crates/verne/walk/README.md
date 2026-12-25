@@ -41,7 +41,7 @@ A whole session is in [session.txt](../../../docs/frontier/rfc02/walk/session.tx
 
 All in [docs/frontier/rfc02/walk](../../../docs/frontier/rfc02/walk):
 
-- `laws.sh` tries 18 laws at random points of every conformance program: going back after `next` or `into` is where you were; a run that was
+- `laws.sh` tries 19 laws at random points of every conformance program: going back after `next` or `into` is where you were; a run that was
   walked about in ends as one that wasn't, and as `verne --machine` does; a saved run, pasted, is the same moment and goes on to the same end;
   what `print x` says is what the next line prints; `run back` finds the breaks that `run` found. `make_programs.py` writes more programs.
 - `against_verne.py` compares output, errors and exit status with the real binary.
@@ -52,7 +52,8 @@ All in [docs/frontier/rfc02/walk](../../../docs/frontier/rfc02/walk):
 
 ## Limits
 
-- A saved line is checked against damage, not against a forger: who writes one by hand can put the machine in a state that no program reaches.
+- A saved line is checked against damage when it is pasted, not against a forger: who writes one by hand can put the machine in a state that
+  no program reaches. The command `check` runs the program from its start and says whether it comes to that state.
 - A pasted line names a version by its format alone. One from another version of Verne is refused if its code or its state differs.
 - A page has the last 4,000 steps at most, and is at most some 24 MB.
 - Going back copies the live state, so it takes longer with many live objects.

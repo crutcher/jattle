@@ -646,6 +646,19 @@ fn digest(b: &[u8]) -> Vec<u8> {
     sha256(b)[..CHECK].to_vec()
 }
 
+/// All that a moment is, but for its code and its output.
+pub fn moment(w: &Walk) -> (Vec<u8>, Vec<u64>) {
+    let m = &w.now;
+    let mut n = vec![m.clock, m.moves, m.stops, m.pending as u64, m.this_stop, m.prev_stop, m.this_line, m.prev_line, m.out_len as u64, m.seen as u64, m.ended.is_some() as u64];
+    if m.seen == Seen::Back {
+        n.push(m.came_from);
+    }
+    for a in &m.acts {
+        n.extend([a.born, a.last, a.prev, a.mark as u64, a.since, a.carried]);
+    }
+    (w.state_bytes(), n)
+}
+
 impl Walk {
     /// Everything the machine holds, as bytes: two moments with the same bytes are the same moment.
     pub fn state_bytes(&self) -> Vec<u8> {
@@ -729,6 +742,14 @@ impl Walk {
     }
 
     /// This moment as a moment line.
+    /// Whether the program, run from its start, comes to this moment, with the same code, lines and output.
+    pub fn reached(&self) -> bool {
+        Walk::paste(&self.save_short()).map_or(false, |w| {
+            let n = self.now.out_len;
+            moment(&w) == moment(self) && w.code_digest() == self.code_digest() && w.log[..w.now.out_len] == self.log[..n]
+        })
+    }
+
     pub fn save_short(&self) -> String {
         let mut o = Out::new();
         o.n(0);

@@ -50,6 +50,8 @@ Nothing is proved. Ran, on the build after the red team's fixes:
 7. **`verne walk` is a small script for now** (`docs/frontier/rfc02/walk/verne`): `cli` belongs to nobody tonight and its `main` is proved.
 8. **`more N` raises a limit** by adding N to every activation's fuel, in the state and in all kept ones. That is the state a run with N more from the start would have there; a law checks it.
 
+9. **A pasted state is trusted until you type `check`.** The line's hash finds damage. A forger can make a good hash. `check` replays the program from its start and compares the whole moment, code and output. It isn't done on every paste, because it costs a replay.
+
 ## What failed, and why
 
 - **The first version of the claim.** At 12:00 this log said that all lines and scopes were exact. The laws held, and a red team still broke it in ordinary programs: wrong names inside inner functions, the line not given back after a nested block, `when` blind to the last line, a break missed when a line's end made it true. The laws had compared the walker with itself. The new ones compare it with what the program prints.
