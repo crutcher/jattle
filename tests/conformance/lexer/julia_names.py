@@ -1,6 +1,6 @@
 """Julia's name for each of Verne's token kinds, as JuliaSyntax prints them. Used by
-tools/python/spec_lex.py, tools/python/spec_parse.py and crates/verne/syntax/matchers/names.py.
-tools/typescript/lib/julia_names.ts is its TypeScript copy, for classes.ts: change both (a test
+tools/python/spec_parse.py and crates/verne/syntax/matchers/names.py.
+tools/typescript/lib/julia_names.ts is its TypeScript copy, for classes.ts and spec_lex.ts: change both (a test
 compares their tables)."""
 
 NAMES = {

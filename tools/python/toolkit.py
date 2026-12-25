@@ -112,7 +112,8 @@ class AnttError(Exception):
 def antt_nf(lines, names):
     """Each name's normal form, in the module `lines` make: written as the project's `src/Try.antt`
     and evaluated with `antt nf`. The project is locked meanwhile, so two tools running at once
-    queue instead of overwriting each other's `Try.antt`."""
+    queue instead of overwriting each other's `Try.antt`. The lock is flock(2) on `Try.lock`, which
+    tools/typescript/lib/antt.ts's anttNf takes too (by /usr/bin/flock), so the two queue together."""
     import fcntl
     project = spec_project()
     env = dict(os.environ, ANTT_CACHE_DIR=str(project / "cache"))

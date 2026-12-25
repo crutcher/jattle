@@ -37,7 +37,7 @@ of one walk, `fold_from`. [`lemmas/Utf8.antt`](lemmas/Utf8.antt) exports the wal
   (`bazel build //crates/util/utf8`); the loops of `continuations`, `accumulate` and `valid_text` by
   their invariants (`proofs/Invariants.antt`) and `proofs/Lib.antt`'s answers. `tools/shell/spec_check.sh`
   checks the specs with AnTT alone.
-- **Against Julia:** `tools/python/spec_lex.py --utf8` compares `decode` with Julia's on random bytes,
+- **Against Julia:** `bun tools/typescript/src/spec_lex.ts --utf8` compares `decode` with Julia's on random bytes,
   by hand; the lexer's conformance corpus exercises it on every file.
 
 ## Pitfalls

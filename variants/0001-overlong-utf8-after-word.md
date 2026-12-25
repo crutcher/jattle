@@ -37,5 +37,5 @@ bytes, truncated sequences, `F8`, encoded surrogates and code points past U+10FF
 ## What Verne does
 
 The word ends where Julia's would, and the overlong character is a token `ErrorInvalidUTF8` of its
-whole width. `tools/python/spec_lex.py` sets aside any random text on which Julia's lexer throws, and
+whole width. `tools/typescript/src/spec_lex.ts` sets aside any random text on which Julia's lexer throws, and
 reports how many it set aside.

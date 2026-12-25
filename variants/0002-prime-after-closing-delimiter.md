@@ -44,6 +44,6 @@ delimiter is followed by the literal's text, which the lexer reads in the litera
 
 - `tests/conformance/fixed/prime_after_closer.jl` holds the cases, with tokens written by hand;
   `regenerate.sh` says when Julia starts to agree with them.
-- `tools/python/spec_lex.py` sets aside any random text where Julia's tokens have a `'` right after a
+- `tools/typescript/src/spec_lex.ts` sets aside any random text where Julia's tokens have a `'` right after a
   closing delimiter, reports how many, and checks that the tokens agree up to that `'` and that
   Verne reads it as the adjoint operator.

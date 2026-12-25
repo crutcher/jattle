@@ -69,7 +69,7 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
   returns; `tokenize` is proved equal to `lex`. Losslessness (`lex-total`) and that no
   token is `EndMarker` (`lex-no_end`) are proved of the spec, so they hold of `tokenize`. `bazel build //crates/verne/lexer` is the verdict; an edit reproves in about
   8 s (`bun tools/typescript/src/crate_size.ts --time lexer`).
-- **The spec against Julia:** [`tools/python/spec_lex.py`](../../../tools/python/spec_lex.py) evaluates `lex` with
+- **The spec against Julia:** [`tools/typescript/src/spec_lex.ts`](../../../tools/typescript/src/spec_lex.ts) evaluates `lex` with
   AnTT (after [`tools/shell/spec_check.sh`](../../../tools/shell/spec_check.sh)) and compares it with Julia's
   lexer, on files or on random texts (`--fuzz`; `--fuzz N SEED bidi` draws quotes, comments, continuations,
   line breaks and the nine bidirectional controls, #43), and `--utf8` compares decoding. `--binary` runs the
