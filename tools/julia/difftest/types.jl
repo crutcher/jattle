@@ -315,6 +315,19 @@ function open_side(bs, lo)
     try foldr((v, x) -> UnionAll(v, x), vars; init = body) catch; nothing end
 end
 
+# `gthash` (#1652): `n` (1 or 2), the binders' bound codes, and an open program for the body (`open_body`'s
+# bytes, but no `Union{}`, union or `UnitRange` leaf: any other byte is `error`); the `UnionAll`'s
+# `objectid`, `jl_type_hash` and `hash`.
+gt_byte(b, n) = (b < 16 && b != 9) || 32 <= b <= 36 || 48 <= b <= 51 || b == 64 || 80 <= b < 80 + n || b == 96
+function gthash_of(t)
+    (length(t) >= 1 && 1 <= t[1] <= 2 && length(t) >= 1 + t[1]) || return "error"
+    n = Int(t[1])
+    all(b -> gt_byte(b, n), t[2+n:end]) || return "error"
+    u = open_side(t, 1)
+    u === nothing && return "error"
+    string(objectid(u), " ", ccall(:jl_type_hash, UInt, (Any,), u), " ", hash(u))
+end
+
 # `subopen` (#1385): a left side with 1 or 2 binders, 255, a right side with 0 to 2 (`open_side`); `yes`
 # where `a <: b`, else `no`.
 function subopen_of(t)
@@ -435,6 +448,8 @@ const BYTE_OPS = Dict(
     "typeof" => typeof_of,
     # A value's objectid, hash and hash with a seed (#1652).
     "vhash" => vhash_of,
+    # A UnionAll's objectid, jl_type_hash and hash (#1652).
+    "gthash" => gthash_of,
     # The memoized flags: isconcretetype, isdispatchtuple, isbitstype.
     "flags" => flags_of,
     # The top type's objectid, jl_type_hash and hash (#1610).

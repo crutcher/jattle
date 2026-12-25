@@ -583,6 +583,46 @@ def gen_vhash_program(c):
     return Program(out)
 
 
+def gen_gthash_program(c):
+    """A `UnionAll` for `gthash` (#1652): 1 or 2 binders, each bounded none, `<:Integer` or `>:Integer`, over a
+    body of leaves (no `Union{}`), variables, tuples, `Vararg` tuples, `Type{…}` and `AbstractVector{…}`. Each
+    binder's variable occurs (Julia drops a binder whose variable doesn't), and no union is built, as the
+    driver doesn't normalize one."""
+    n = 1 + c.draw(1)
+    out = bytearray([n] + [c.draw(2) for _ in range(n)])
+    depth = 0
+    for k in range(n):
+        out.append(80 + k)
+        depth += 1
+    for _ in range(c.draw(8)):
+        r = c.draw(5)
+        if r == 0:
+            out.append([0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15][c.draw(14)])
+            depth += 1
+        elif r == 1:
+            out.append(80 + c.draw(n - 1))
+            depth += 1
+        elif r == 2 and depth >= 1:
+            out.append(64 if c.draw(1) else 96)
+        elif r == 3:
+            m = c.draw(min(depth, 4))
+            out.append(32 + m)
+            depth = depth - m + 1
+        elif r == 4 and depth >= 1:
+            m = c.draw(min(depth - 1, 3))
+            out.append(48 + m)
+            depth = depth - m
+    # Gather everything left into one tuple, so every variable stays in the body; a body that is a bare
+    # variable goes in a tuple too, as Julia makes `T where lb<:T<:ub` its upper bound.
+    while depth > 1:
+        m = min(depth, 4)
+        out.append(32 + m)
+        depth = depth - m + 1
+    if 80 <= out[-1] < 80 + n:
+        out.append(33)
+    return Program(out)
+
+
 GENERATORS = {
     "typeprog": gen_type_program,
     "rangeprog": lambda c: gen_type_program(c, ranges=True),
@@ -594,6 +634,7 @@ GENERATORS = {
     "dispatchprog": gen_dispatch_program,
     "valueprog": gen_value_program,
     "vhashprog": gen_vhash_program,
+    "gthashprog": gen_gthash_program,
     "gnormprog": gen_gnorm_program,
 }
 
@@ -609,6 +650,7 @@ CRATE = {
         "dispatch": ["dispatchprog"],
         "typeof": ["valueprog"],
         "vhash": ["vhashprog"],
+        "gthash": ["gthashprog"],
         "flags": ["rangeprog"],
         "thash": ["rangeprog"],
         "layout": ["typeprog"],
