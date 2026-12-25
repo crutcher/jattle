@@ -84,22 +84,64 @@ fn settle(e: Ending) -> Ending
     }
 }
 
-/// An `Expr` run through lowering from no globals (`specs.lowered`), by evaluator `root` (#1566): how it
-/// ends, with what it did in `trace` and the number of the statement that stopped it in `at`. Both roots
-/// have `run_program_at`'s contract (lower's `run_program_at_by`, by eval's `lemmas/Agree.antt`), so
-/// this one holds whichever runs.
-fn lowered(root: Root, x: ast::Expr, trace: &mut Vec<Event>, at: &mut u64) -> Ending
-    ensures { result ≡ (specs.lowered specs.fuel x).0 }
-    ensures trace { trace.new ≡ specs.trace_in (Some x) }
-    ensures at { at.new ≡ (rn.run_program_at specs.fuel x).2 }
+/// How a program's run ends its source (`specs.ending_at`), `broken` by a syntax error or not.
+fn ending_at(broken: bool, x: Ended) -> Ending
+    ensures { result ≡ specs.ending_at broken x }
 {
-    let (ended, p, k) = run_program_at_by(root, fuel(), x);
-    *at = k;
-    *trace = p.trace;
-    match ended {
+    let e = match x {
         Ended::Ran(o) => Ending::Ran(o),
         Ended::LoweringError(x) => Ending::LoweringError(x),
         Ended::RanOut => Ending::RanOut,
+    };
+    if broken { settle(e) } else { e }
+}
+
+/// The line of the statement that stopped a run, or else `error` (`specs.line_from`).
+fn line_from(src: &[u8], nodes: &[Node], error: &Option<usize>, k: u64) -> Option<usize>
+    requires { v.leaf_span nodes.now < 2 ^ 60 }
+    ensures { result ≡ specs.line_from src.now nodes.now error.now k }
+{
+    match lines::stmt_line(src, nodes, k) {
+        Some(l) => Some(l),
+        None => *error,
+    }
+}
+
+/// A source, ready to run (`specs.Prepared`): the `Expr` to run, the nodes it is from, whether a syntax
+/// error ends it, and that error's line.
+#[derive(Drop)]
+struct Prepared {
+    program: Option<ast::Expr>,
+    nodes: Vec<Node>,
+    broken: bool,
+    error: Option<usize>,
+    /// The nodes' leaves fit the source, as `line_from` needs.
+    ghost fits: { v.leaf_span nodes < 2 ^ 60 },
+}
+
+impl Model for Prepared {
+    ghost Value = { specs.Prepared };
+    ghost Prepared = { λ program nodes broken error. record { program = program; nodes = nodes; broken = broken; error = error } };
+}
+
+/// A source parsed (`specs.prepared`): with a syntax error, the statements before the first one run, as
+/// Julia's `include` runs them (#315).
+fn prepare(src: &[u8]) -> Prepared
+    requires { length src.now < 2 ^ 60 }
+    ensures { result ≡ specs.prepared src.now }
+{
+    let (nodes, found) = parse_validated(limits::cli().parse_depth, src);
+    if !has_error(&found) {
+        let program = to_expr(src, &nodes);
+        return Prepared { program, nodes, broken: false, error: None };
+    }
+    let error = err_line(src, &nodes);
+    match before_error(&nodes) {
+        None => Prepared { program: None, nodes: Vec::new(), broken: true, error },
+        Some(kept) => {
+            let program = to_expr(src, &kept);
+            Prepared { program, nodes: kept, broken: true, error }
+        }
     }
 }
 
@@ -1184,43 +1226,15 @@ pub fn interpret_trace_by(root: Root, src: &[u8], trace: &mut Vec<Event>, line: 
     if src.len() >= 0x1000000000000000 {
         return Ending::TooLarge;
     }
-    let (nodes, found) = parse_validated(limits::cli().parse_depth, src);
-    let mut at: u64 = 0;
-    if has_error(&found) {
-        // The statements before the first error run, as Julia's `include` runs them (#315).
-        let mut salvaged: Option<usize> = None;
-        let e = match before_error(&nodes) {
-            None => Ending::SyntaxError,
-            Some(kept) => match to_expr(src, &kept) {
-                None => {
-                    salvaged = lines::stmt_line(src, &kept, 0);
-                    Ending::SyntaxError
-                }
-                Some(x) => {
-                    let e = settle(lowered(root, x, trace, &mut at));
-                    salvaged = lines::stmt_line(src, &kept, at);
-                    e
-                }
-            },
-        };
-        // The statement that stopped the run, or else the error's.
-        *line = match salvaged {
-            Some(l) => Some(l),
-            None => err_line(src, &nodes),
-        };
-        return e;
-    }
-    match to_expr(src, &nodes) {
-        None => {
-            *line = lines::stmt_line(src, &nodes, 0);
-            Ending::SyntaxError
-        }
-        Some(x) => {
-            let e = lowered(root, x, trace, &mut at);
-            *line = lines::stmt_line(src, &nodes, at);
-            e
-        }
-    }
+    let Prepared { program, nodes, broken, error } = prepare(src);
+    let Some(x) = program else {
+        *line = error;
+        return Ending::SyntaxError
+    };
+    let (ended, p, k) = run_program_at_by(root, fuel(), x);
+    *trace = p.trace;
+    *line = line_from(src, &nodes, &error, k);
+    ending_at(broken, ended)
 }
 
 #[cfg(test)]

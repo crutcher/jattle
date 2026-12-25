@@ -1,0 +1,335 @@
+-- A run doesn't depend on its trace (#921, re-ported from #1165 onto the two evaluators): what a program
+-- does is the same whatever was written before. So whoever runs it may take the trace out between moves,
+-- write it, and go on from an empty one.
+--
+-- - `after t p` is process `p` with the events `t` before its own.
+-- - `Blind g k`: the action `k` doesn't see what `g` changes. Run from `g s` it gives what it gives from
+--   `s`, and leaves `g` of what it leaves. It holds of a sequence when it holds of its parts.
+-- - `move-after`, `s_go-after`, `s_run-after`: the machine is blind to `after t`.
+-- - `quiet-after`: a state is its events before its quiet self, so taking the events out (`take_events`)
+--   leaves the rest of the run as it was.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, get_or, take
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, function, thrown, unsupported, Exception
+from Rattle.facts.specs.Lemmas.State use Step as SStep, St, done, stop, bind as sbind, bind_step, each, ret, map_step
+from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, Target, Rhs
+use Rattle.ir.specs as i
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, read_m, with_process, machine_process, callee_m, invoke,
+    kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, builtin_call, fn_of, has_bodies, prog_bodies, isva_at, stored, store,
+    declare_m, define_vals, define_typed, define_m, new_type, declared_type, declare_type_v, declare_struct_v, new_m, step_with, runner, depth, code_at, stmt_at,
+    Called, ready, enter, ready_m, s_apply, s_user_call, s_call_with, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, plain_m,
+    deliver, on_called, s_step, Suspended, State, Moved, going, stopped, returned_to, resumed, moved, move, s_go, s_run, weight, quiet,
+    with_frame, suspend, body_at
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind
+from Rattle.eval.specs.Process use Process, Event
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Reflect as rf
+from Rattle.types.types use Node, Decl
+
+-- ---- Actions that don't see a part of the state
+
+abbrev pub Blind : {S X : Type 0} → (S → S) → (S → X × S) → Type 0
+Blind {S} g k = (s : S) → k (g s) ≡ ((k s).0, g (k s).1)
+
+pub blind-step : {S E A B : Type 0} (g : S → S) (r : SStep E A × S) (k : A → St S E B) → ((a : A) → Blind g (k a))
+    → bind_step (r.0, g r.1) k ≡ ((bind_step r k).0, g (bind_step r k).1)
+blind-step g (done a, s) k h = h a s
+blind-step g (stop e, s) k h = refl
+
+pub blind-bind : {S E A B : Type 0} (g : S → S) (m : St S E A) (k : A → St S E B) → Blind g m → ((a : A) → Blind g (k a)) → Blind g (sbind m k)
+blind-bind g m k hm hk s = ap (λ r. bind_step r k) (hm s) ∙ blind-step g (m s) k hk
+
+pub blind-each : {S E A B : Type 0} (g : S → S) (f : A → St S E B) → ((a : A) → Blind g (f a)) → (xs : List A) → Blind g (each f xs)
+blind-each g f h [] s = refl
+blind-each g f h (x ∷ xs) s = blind-bind g (f x) _ (h x) (λ b. blind-bind g (each f xs) _ (blind-each g f h xs) (λ bs u. refl)) s
+
+-- An action with a branch on what it doesn't see.
+pub blind-cond : {S X : Type 0} (g : S → S) (c : Bool) (k h : S → X × S) → Blind g k → Blind g h → Blind g (cond c k h)
+blind-cond g true k h hk hh s = hk s
+blind-cond g false k h hk hh s = hh s
+
+-- What `Blind` says of a result.
+abbrev pub left_after : {S X : Type 0} → (S → S) → X × S → X × S
+left_after g r = (r.0, g r.1)
+
+-- ---- Events before a process's own
+
+abbrev pub after : List Event → Process → Process
+after t p = record { globals = Process.globals p; trace = t ++ Process.trace p; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p }
+
+abbrev pub after_m : List Event → Machine → Machine
+after_m t m = with_process (after t (Machine.process m)) m
+
+-- An action on the process alone doesn't see it in the machine either.
+pub blind-zoom : {X : Type 0} (t : List Event) (f : Process → X × Process) → Blind (after t) f → Blind (after_m t) (zoom machine_process f)
+blind-zoom t f h m = ap (λ r. (r.0, with_process r.1 m)) (h (Machine.process m))
+
+-- What a builtin prints goes at the end, whatever is before.
+pub printed-after : (t : List Event) (ws : List ℕ) (p : Process) → pr.printed ws (after t p) ≡ after t (pr.printed ws p)
+printed-after t [] p = refl
+printed-after t (w ∷ ws) p =
+  ap (λ tr. record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p })
+    (append_assoc t (Process.trace p) (pr.write pr.stdout (w ∷ ws) ∷ []))
+
+-- ---- What a statement does
+
+pub blind-read : (t : List Event) (ci : CodeInfo) (x : Operand) → Blind (after_m t) (read_m ci x)
+blind-read t ci (i.slot s) m = refl
+blind-read t ci (i.ssa j) m = refl
+blind-read t ci (i.global i.main n) m = refl
+blind-read t ci (i.global i.base n) m = refl
+blind-read t ci (i.global i.core n) m = refl
+blind-read t ci (i.literal v) m = refl
+
+pub blind-reads : (t : List Event) (ci : CodeInfo) (xs : List Operand) → Blind (after_m t) (traverse (read_m ci) xs)
+blind-reads t ci xs = blind-each (after_m t) (read_m ci) (blind-read t ci) xs
+
+pub blind-run_builtin : (t : List Event) (n : List ℕ) (vs : List Value) → Blind (after t) (rf.run_builtin n vs)
+blind-run_builtin t n vs p =
+  elim (b.proc_op (b.op_of n)) as (λ c. b.proc_op (b.op_of n) ≡ c → rf.run_builtin n vs (after t p) ≡ ((rf.run_builtin n vs p).0, after t (rf.run_builtin n vs p).1)) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e. elim (rf.heap_args (pr.Defs.decls (Process.defs p)) (Process.heap p) n vs)
+        as (λ o. rf.heap_args (pr.Defs.decls (Process.defs p)) (Process.heap p) n vs ≡ o → rf.run_builtin n vs (after t p) ≡ ((rf.run_builtin n vs p).0, after t (rf.run_builtin n vs p).1)) [
+          | some ws ↦ λ h. grind (e, h, printed-after t (b.printed n ws) p)
+          | none ↦ λ h. grind (e, h)
+        ] refl
+  ] refl
+
+pub blind-invoke : (t : List Event) (n : List ℕ) (vs : List Value) → Blind (after_m t) (invoke n vs)
+blind-invoke t n vs = blind-zoom t (λ p. ((rf.run_builtin n vs p).0, (rf.run_builtin n vs p).1)) (blind-run_builtin t n vs)
+
+pub blind-callee : (t : List Event) (ci : CodeInfo) (f : Operand) → Blind (after_m t) (callee_m ci f)
+blind-callee t ci (i.global i.main n) m = refl
+blind-callee t ci (i.global i.base n) m = refl
+blind-callee t ci (i.global i.core n) m = refl
+blind-callee t ci (i.slot s) m = blind-bind (after_m t) (read_m ci (i.slot s)) (λ v. throw unsupported) (blind-read t ci (i.slot s)) (λ v u. refl) m
+blind-callee t ci (i.ssa j) m = blind-bind (after_m t) (read_m ci (i.ssa j)) (λ v. throw unsupported) (blind-read t ci (i.ssa j)) (λ v u. refl) m
+blind-callee t ci (i.literal v) m = blind-bind (after_m t) (read_m ci (i.literal v)) (λ w. throw unsupported) (blind-read t ci (i.literal v)) (λ w u. refl) m
+
+pub blind-apply_type : (t : List Event) (vs : List Value) → Blind (after_m t) (apply_type_m vs)
+blind-apply_type t vs m = refl
+
+pub blind-builtin_call : (t : List Event) (ci : CodeInfo) (f : Operand) (args : List Operand) → Blind (after_m t) (builtin_call ci f args)
+blind-builtin_call t ci f args =
+  blind-bind (after_m t) (callee_m ci f) _ (blind-callee t ci f) (λ n.
+    blind-bind (after_m t) (traverse (read_m ci) args) _ (blind-reads t ci args) (λ vs.
+      blind-cond (after_m t) (is_apply_type f) (apply_type_m vs) (invoke n vs) (blind-apply_type t vs) (blind-invoke t n vs)))
+
+-- ---- Calls
+
+pub blind-kwcall : (t : List Event) (ci : CodeInfo) (xs : List Operand) → Blind (after_m t) (kwcall_m ci xs)
+blind-kwcall t ci [] m = refl
+blind-kwcall t ci (x ∷ []) m = refl
+blind-kwcall t ci (nt ∷ f ∷ args) m =
+  blind-bind (after_m t) (read_m ci nt) _ (blind-read t ci nt) (λ a. blind-bind (after_m t) (read_m ci f) _ (blind-read t ci f) (λ fv.
+    blind-bind (after_m t) (traverse (read_m ci) args) _ (blind-reads t ci args) (λ vs u. refl))) m
+
+pub blind-ready : (t : List Event) (k : MS Machine Value) → Blind (after_m t) k → Blind (after_m t) (ready_m k)
+blind-ready t k h m = ap (λ r. (map_step ready r.0, r.1)) (h m)
+
+pub blind-plain : (t : List Event) (k : MS Machine Control) → Blind (after_m t) k → Blind (after_m t) (plain_m k)
+blind-plain t k h m = ap (λ r. (map_step plain r.0, r.1)) (h m)
+
+pub blind-s_apply : (t : List Event) (bs : Option (List CodeInfo)) (dl : ℕ) (fv : Value) (vs : List Value) → Blind (after_m t) (s_apply bs dl fv vs)
+blind-s_apply t bs dl fv vs m = grind
+
+-- The arguments read, then a builtin or a method called.
+pub blind-builtin : (t : List Event) (ci : CodeInfo) (n : List ℕ) (args : List Operand)
+    → Blind (after_m t) (ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs)))
+blind-builtin t ci n args =
+  blind-ready t _ (blind-bind (after_m t) (traverse (read_m ci) args) (λ vs. invoke n vs) (blind-reads t ci args) (λ vs. blind-invoke t n vs))
+
+pub blind-method : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (dl : ℕ) (fv : Value) (args : List Operand)
+    → Blind (after_m t) (bind (traverse (read_m ci) args) (λ vs. s_apply bs dl fv vs))
+blind-method t bs ci dl fv args =
+  blind-bind (after_m t) (traverse (read_m ci) args) (λ vs. s_apply bs dl fv vs) (blind-reads t ci args) (λ vs. blind-s_apply t bs dl fv vs)
+
+pub blind-s_user_call : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (f : Operand) (args : List Operand)
+    → Blind (after_m t) (s_user_call bs ci f args)
+blind-s_user_call t bs ci f args = blind-bind (after_m t) (read_m ci f) _ (blind-read t ci f) (λ fv m.
+  grind (λ (n : List ℕ). blind-builtin t ci n args m, λ (dl : ℕ). blind-method t bs ci dl fv args m))
+
+pub blind-s_call : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (xs : List Operand) → Blind (after_m t) (s_call_with bs ci xs)
+blind-s_call t bs ci [] m = refl
+blind-s_call t bs ci (f ∷ args) m = elim (is_kwcall f) as (λ c. cond c (ready_m (kwcall_m ci args))
+      (cond (by_name f) (ready_m (builtin_call ci f args)) (s_user_call bs ci f args)) (after_m t m)
+    ≡ left_after (after_m t) (cond c (ready_m (kwcall_m ci args)) (cond (by_name f) (ready_m (builtin_call ci f args)) (s_user_call bs ci f args)) m)) [
+  | true ↦ blind-ready t _ (blind-kwcall t ci args) m
+  | false ↦ elim (by_name f) as (λ c. cond c (ready_m (builtin_call ci f args)) (s_user_call bs ci f args) (after_m t m)
+        ≡ left_after (after_m t) (cond c (ready_m (builtin_call ci f args)) (s_user_call bs ci f args) m)) [
+      | true ↦ blind-ready t _ (blind-builtin_call t ci f args) m
+      | false ↦ blind-s_user_call t bs ci f args m
+    ]
+]
+
+pub blind-s_rhs : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (x : Rhs) → Blind (after_m t) (s_rhs_with bs ci x)
+blind-s_rhs t bs ci (i.rhs_call xs) = blind-s_call t bs ci xs
+blind-s_rhs t bs ci (i.rhs_atom x) = blind-ready t _ (blind-read t ci x)
+
+-- ---- Statements
+
+pub blind-store : (t : List Event) (x : Target) (v : Value) → Blind (after_m t) (store x v)
+blind-store t x v m = grind
+
+pub blind-deliver : (t : List Event) (d : Dest) (v : Value) → Blind (after_m t) (deliver d v)
+blind-deliver t (to_ssa j) v m = refl
+blind-deliver t (to_place x) v m = blind-store t x v m
+
+pub blind-on_called : (t : List Event) (d : Dest) (c : Called) → Blind (after_m t) (on_called d c)
+blind-on_called t d (ready v) m = blind-plain t (deliver d v) (blind-deliver t d v) m
+blind-on_called t d (enter k fr) m = refl
+
+pub blind-declare : (t : List Event) (f : List ℕ) → Blind (after_m t) (declare_m f)
+blind-declare t f m = grind
+
+pub blind-define_vals : (t : List Event) (dl : Node) (vs : List Value) (k : ℕ) (va : Bool) → Blind (after_m t) (define_vals dl vs k va)
+blind-define_vals t dl vs k va m = grind
+
+-- A method defined with no name (#1578): its callee's type is the first value.
+pub blind-define_typed : (t : List Event) (vs : List Value) (k : ℕ) (va : Bool) → Blind (after_m t) (define_typed vs k va)
+blind-define_typed t vs k va m = grind (λ (c : Node) (ws : List Value). blind-define_vals t c ws k va m)
+
+pub blind-define : (t : List Event) (ci : CodeInfo) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) → Blind (after_m t) (define_m ci f ts k va)
+blind-define t ci f ts k va m =
+  grind (λ (c : Node). blind-bind (after_m t) (traverse (read_m ci) ts) (λ vs. define_vals c vs k va) (blind-reads t ci ts) (λ vs. blind-define_vals t c vs k va) m,
+    blind-bind (after_m t) (traverse (read_m ci) ts) (λ vs. define_typed vs k va) (blind-reads t ci ts) (λ vs. blind-define_typed t vs k va) m)
+
+pub blind-new_type : (t : List Event) (n : List ℕ) (dc : Decl) → Blind (after_m t) (new_type n dc)
+blind-new_type t n dc m = grind
+
+pub blind-declared_type : (t : List Event) (n : List ℕ) (dc : Decl) → Blind (after_m t) (declared_type n dc)
+blind-declared_type t n dc m = grind (blind-new_type t n dc m)
+
+pub blind-declare_type : (t : List Event) (n : List ℕ) (v : Value) → Blind (after_m t) (declare_type_v n v)
+blind-declare_type t n v m = grind (λ (dc : Decl). blind-declared_type t n dc m)
+
+pub blind-declare_struct : (t : List Event) (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs : List Value)
+    → Blind (after_m t) (declare_struct_v n mu fs v vs)
+blind-declare_struct t n mu fs v vs m = grind (λ (dc : Decl). blind-declared_type t n dc m)
+
+pub blind-new : (t : List Event) (j : ℕ) (vs : List Value) → Blind (after_m t) (new_m j vs)
+blind-new t j vs m = grind
+
+-- **A statement.** Its calls and assignments through the machine; the others are `step_with`'s, one line
+-- each, so a new statement needs one more.
+pub blind-s_step : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (j : ℕ) (st : Stmt) → Blind (after_m t) (s_step bs ci j st)
+blind-s_step t bs ci j (i.call xs) m =
+  blind-bind (after_m t) (s_call_with bs ci xs) _ (blind-s_call t bs ci xs) (blind-on_called t (to_ssa j)) m
+blind-s_step t bs ci j (i.assign x r) m =
+  blind-bind (after_m t) (s_rhs_with bs ci r) _ (blind-s_rhs t bs ci r) (blind-on_called t (to_place x)) m
+blind-s_step t bs ci j (i.atom x) m =
+  blind-plain t _ (blind-bind (after_m t) (read_m ci x) _ (blind-read t ci x) (λ v u. refl)) m
+blind-s_step t bs ci j (i.goto l) m = refl
+blind-s_step t bs ci j (i.gotoifnot c l) m =
+  blind-plain t _ (blind-bind (after_m t) (read_m ci c) _ (blind-read t ci c) (λ v u. refl)) m
+blind-s_step t bs ci j (i.ret x) m =
+  blind-plain t _ (blind-bind (after_m t) (read_m ci x) _ (blind-read t ci x) (λ v u. refl)) m
+blind-s_step t bs ci j i.unreachable m = refl
+blind-s_step t bs ci j (i.newvar s) m = refl
+blind-s_step t bs ci j (i.isdefined s) m = refl
+blind-s_step t bs ci j (i.declare_function f) m =
+  blind-plain t _ (blind-declare t f) m
+blind-s_step t bs ci j (i.define_method f ts k) m =
+  blind-plain t _ (blind-define t ci f ts k (isva_at bs k)) m
+blind-s_step t bs ci j (i.declare_type n x) m =
+  blind-plain t _ (blind-bind (after_m t) (read_m ci x) _ (blind-read t ci x) (λ v. blind-declare_type t n v)) m
+blind-s_step t bs ci j (i.new_struct xs) m =
+  blind-plain t _ (blind-bind (after_m t) (traverse (read_m ci) xs) _ (blind-reads t ci xs) (λ vs. blind-new t j vs)) m
+blind-s_step t bs ci j (i.declare_struct n x mu fs ts) m =
+  blind-plain t _ (blind-bind (after_m t) (read_m ci x) _ (blind-read t ci x) (λ v.
+    blind-bind (after_m t) (traverse (read_m ci) ts) _ (blind-reads t ci ts) (λ vs. blind-declare_struct t n mu fs v vs))) m
+blind-s_step t bs ci j i.latestworld m = refl
+
+-- ---- The machine
+
+abbrev pub after_s : List Event → State → State
+after_s t s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = after_m t (State.m s); callers = State.callers s }
+
+abbrev pub after_moved : List Event → Moved → Moved
+after_moved t (going s) = going (after_s t s)
+after_moved t (stopped r m) = stopped r (after_m t m)
+
+pub returned_to-after : (t : List Event) (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine)
+    → returned_to c cs v (after_m t m) ≡ after_moved t (returned_to c cs v m)
+returned_to-after t c cs v m =
+  let h = blind-deliver t (Suspended.dest c) v (resumed c m) in
+  elim (deliver (Suspended.dest c) v (resumed c m)).0
+    as (λ x. (deliver (Suspended.dest c) v (resumed c m)).0 ≡ x → returned_to c cs v (after_m t m) ≡ after_moved t (returned_to c cs v m)) [
+      | done k ↦ λ e. grind (h, e)
+      | stop y ↦ λ e. grind (h, e)
+    ] refl
+
+pub moved-after : (t : List Event) (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k j f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
+    → moved lim ci bs k j f cs c (after_m t m) ≡ after_moved t (moved lim ci bs k j f cs c m)
+moved-after t lim ci bs k j f cs (plain next) m = refl
+moved-after t lim ci bs k j f cs (plain (jump l)) m = refl
+moved-after t lim ci bs k j f cs (plain (returned v)) m =
+  grind (λ (c : Suspended). returned_to-after t c (take (length cs - 1) cs) v m)
+moved-after t lim ci bs k j f cs (s_call l fr dst) m = grind
+
+-- What `move` does with a step, `f` fuel left after it.
+abbrev pub stepped : ℕ → CodeInfo → Option (List CodeInfo) → ℕ → State → Step SControl × Machine → Moved
+stepped lim ci bs f s r = elim r.0 [
+  | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc r.1
+  | stop y ↦ stopped (finished (thrown y)) r.1
+]
+
+pub after-step : (t : List Event) (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (f : ℕ) (s : State) (r : Step SControl × Machine)
+    → stepped lim ci bs f s (r.0, after_m t r.1) ≡ after_moved t (stepped lim ci bs f s r)
+after-step t lim ci bs f s (done sc, m) = moved-after t lim ci bs (State.code s) (State.pc s) f (State.callers s) sc m
+after-step t lim ci bs f s (stop y, m) = refl
+
+-- A move's step and what follows it.
+pub step-after : (t : List Event) (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (f : ℕ) (c : CodeInfo) (st : Stmt) (s : State)
+    → stepped lim ci bs f s (s_step bs c (State.pc s) st (after_m t (State.m s)))
+      ≡ after_moved t (stepped lim ci bs f s (s_step bs c (State.pc s) st (State.m s)))
+step-after t lim ci bs f c st s =
+  ap (stepped lim ci bs f s) (blind-s_step t bs c (State.pc s) st (State.m s)) ∙ after-step t lim ci bs f s (s_step bs c (State.pc s) st (State.m s))
+
+pub move-after : (t : List Event) (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+    → move lim ci bs (after_s t s) ≡ after_moved t (move lim ci bs s)
+move-after t lim ci bs s = grind (λ (f : ℕ) (c : CodeInfo) (st : Stmt). step-after t lim ci bs f c st s)
+
+pub s_go-after : (t : List Event) (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+    → s_go n lim ci bs (after_s t s) ≡ left_after (after_m t) (s_go n lim ci bs s)
+s_go-after t zero lim ci bs s = refl
+s_go-after t (suc n) lim ci bs s = ap (λ x. elim x [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ]) (move-after t lim ci bs s)
+  ∙ elim (move lim ci bs s) as (λ x. elim (after_moved t x) [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ]
+      ≡ left_after (after_m t) (elim x [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ])) [
+    | going s2 ↦ s_go-after t n lim ci bs s2
+    | stopped r m ↦ refl
+  ]
+
+-- The measure doesn't see the trace.
+pub weight-after : (t : List Event) (lim : ℕ) (s : State) → weight lim (after_s t s) ≡ weight lim s
+unfolding weight
+weight-after t lim s = refl
+
+-- **A run doesn't depend on its trace:** with `t` before its trace it ends the same, with `t` before what
+-- it leaves.
+pub s_run-after : (t : List Event) (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+    → s_run lim ci bs (after_s t s) ≡ left_after (after_m t) (s_run lim ci bs s)
+s_run-after t lim ci bs s =
+  ap (λ k. s_go k lim ci bs (after_s t s)) (weight-after t lim s) ∙ s_go-after t (weight lim s) lim ci bs s
+
+-- **A state is its events before its quiet self**, so the run from it is the run from the quiet state, with
+-- those events before what it leaves.
+pub quiet-after : (s : State) → after_s (Process.trace (Machine.process (State.m s))) (quiet s) ≡ s
+quiet-after s =
+  let p = Machine.process (State.m s) in
+  ap (λ tr. record { code = State.code s; pc = State.pc s; fuel = State.fuel s; callers = State.callers s;
+      m = with_process (record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p }) (State.m s) })
+    (append-nil (Process.trace p))
+
+pub s_run-quiet : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+    → s_run lim ci bs s ≡ left_after (after_m (Process.trace (Machine.process (State.m s)))) (s_run lim ci bs (quiet s))
+s_run-quiet lim ci bs s =
+  ap (s_run lim ci bs) (sym (quiet-after s)) ∙ s_run-after (Process.trace (Machine.process (State.m s))) lim ci bs (quiet s)

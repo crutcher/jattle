@@ -25,12 +25,17 @@ conformance test expects them to differ.
 
 Every check runs twice (#1566): as `verne FILE`, by the default evaluator (the recursion), and as
 `verne --machine FILE`, by the machine. `verne --help` must write the usage to stdout and exit 0.
+Programs that never end (`ENDLESS`, #921) must write what they print while they run, and one that prints
+for ever must keep its memory.
 """
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 from toolkit import ROOT
 from crate_dirs import crate_dir, crate_dirs, crate_path, label
@@ -110,6 +115,39 @@ def starts_like(source, got, want, work):
     n = want.count(b"\n")
     head = b"".join(line + b"\n" for line in got.split(b"\n")[:n]) if got.count(b"\n") >= n else got
     return same(source, head, want, work)
+# Programs that never end (#921), each with the options it is checked under: a print, then a loop, by
+# either evaluator (the print is a statement of its own, so even the recursion writes it before the loop);
+# and a loop that prints, by the machine only, which writes inside a statement (the recursion, the
+# default, writes a statement's output when it ends, so it writes none of this one's).
+ENDLESS = [("a loop after a print", "println(1); while true end\n", 1, [[], ["--machine"]]),
+           ("a loop that prints", "i = 0\nwhile true\n  global i = i + 1\n  println(i)\nend\n", 40000, [["--machine"]])]
+
+
+def endless(work):
+    """What is wrong with how verne runs programs that never end, and the number of runs: each must write
+    its first lines while it runs, and one that prints for ever must not grow (its peak, once it has
+    written 40,000 lines)."""
+    bad, runs = [], 0
+    for name, text, lines, ways in ENDLESS:
+        for flags in ways:
+            runs += 1
+            (work / "FILE").write_text(text)
+            with subprocess.Popen([str(BINARY), *flags, "FILE"], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as run:
+                stop = threading.Timer(60, run.kill)
+                stop.start()
+                got = [run.stdout.readline() for _ in range(lines)]
+                time.sleep(0.2)  # a run that has ended is seen to have
+                running = run.poll() is None
+                peak = pathlib.Path(f"/proc/{run.pid}/status")
+                grown = re.search(r"VmHWM:\s*(\d+)", peak.read_text()) if running and peak.exists() else None
+                stop.cancel()
+                run.kill()
+            how = f"{name}{' with ' + ' '.join(flags) if flags else ''}"
+            if got != [b"%d\n" % (i + 1) for i in range(lines)] or not running:
+                bad.append(f"{how}: its output doesn't come out while it runs")
+            elif grown and int(grown[1]) > 64 * 1024:
+                bad.append(f"{how}: it keeps what it wrote ({grown[1]} kB)")
+    return bad, runs
 
 
 # The lines that name the file with the home directory as `~` (Julia's `contractuser`, #487).
@@ -227,6 +265,9 @@ def main():
         checked += 1
         if not done.stdout.startswith(b"usage: verne ") or done.stderr or done.returncode != 0:
             bad.append(f"verne --help: wrote {done.stdout[:40]!r}, {done.stderr[:40]!r}, status {done.returncode}")
+        wrong, runs = endless(work)
+        checked += runs
+        bad += wrong
     for b in bad:
         print(f"error: {b}", file=sys.stderr)
     print(f"{checked} runs through the binary ({len(PASSES)} passes: {', '.join(' '.join(f) or 'no option' for f, _ in PASSES)}), {len(bad)} differ")

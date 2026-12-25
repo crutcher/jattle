@@ -244,8 +244,8 @@ The driver that reads files and writes output is proved memory safe and free of 
 functional claim is that it prints the output trace that `run` gives: each write and each log record to
 its stream, in the order they happened, as Julia does into a pipe. (Into a file, Julia buffers stdout, so
 its streams mix differently there; Verne's don't.) That is proved up to a pure
-pseudo-main (`cli::session`, every effect as data), which a thin `main` performs, accepted by
-inspection and checked byte for byte ([ADR 0002](../adr/0002-prove-to-a-proxy-at-the-boundary/README.md)).
+pseudo-main (`cli::session`, every effect as data, given a few at a time as the program runs), which a
+thin `main` performs, accepted by inspection and checked byte for byte ([ADR 0002](../adr/0002-prove-to-a-proxy-at-the-boundary/README.md)).
 
 ## How Rattle shapes the design
 
