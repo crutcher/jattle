@@ -24,3 +24,4 @@ What `bench` claims, and how each claim stands (#369; the format is `tools/types
 | `bench.report` | `read` reads back what `write` writes, every name as written (a space or control character, a `#` that starts it, and an empty name each become `_`, #1097), and refuses other text | checked: `reports_read_back`, `every_name_reads_back`, and `bad_reports_are_refused` | |
 | `bench.repeat` | `repeat` does its work as often as it is asked to | checked: `repeat_repeats` | |
 | `bench.host` | a real program reads its arguments and the wanted file, times what the session asks for by the real clock, and writes and exits as `program` says | checked: `crates/rattle/bench/tests/host/host_test.sh` | `bench.program`, `bench.session` |
+| `bench.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for the host's timing loop and clock, in `host.rt`); a caller's proof uses both | proved: `marks` | |
