@@ -4,6 +4,7 @@
 
 mod matches;
 mod specificity;
+mod typemap;
 
 use std::collections::HashMap;
 use crate::kernel::{K, R, HAS_FREE_TYPEVARS, IS_CONCRETE};
@@ -55,6 +56,10 @@ pub struct Calls {
     since: u64,
     /// For tests: turns the memory of choices off.
     pub forget: bool,
+    /// The empty table of the method table's tree.
+    empty_table: u64,
+    /// Why the tree no longer says in which order methods come, once it doesn't.
+    unsettled: Option<String>,
 }
 
 impl Calls {
@@ -67,6 +72,8 @@ impl Calls {
             memo_calls: Vec::new(),
             since: 0,
             forget: false,
+            empty_table: 0,
+            unsettled: None,
         }
     }
 }
@@ -156,6 +163,7 @@ impl K {
     /// Puts the image's methods into the tables.
     pub fn index_methods(&mut self) {
         self.find_special_types();
+        self.open_method_table();
         let list = self.roots.methods;
         let n = self.svec_len(list);
         self.calls.entries.reserve(n as usize + 1024);
@@ -193,6 +201,7 @@ impl K {
                 None => Vec::new(),
             }
         };
+        let mut replaced = 0;
         for i in near {
             let o = self.calls.entries[i as usize];
             if o.to != u64::MAX || o.fixed != e.fixed || o.more != e.more || o.heads != e.heads {
@@ -202,20 +211,26 @@ impl K {
                 self.calls.entries[i as usize].to = world - 1;
                 // its dispatch_status: no longer the latest
                 self.mem.set_byte(o.method + 28, 0);
+                replaced = o.method;
             }
         }
         self.mem.st(method + 40, world);
-        let status = self.mem.byte(method + 28);
-        self.mem.set_byte(method + 28, status | 1);
+        self.mem.set_byte(method + 28, typemap::LATEST_WHICH | typemap::NO_LOSERS);
         self.put_entry(e);
+        self.table_method(method, replaced, world)?;
         self.calls.since = world;
         self.calls.memo.clear();
         self.calls.memo_calls.clear();
         Ok(())
     }
 
-    /// `jl_method_table_disable`: the method isn't seen from the world `self.world` on (already raised by the caller).
-    pub fn remove_method(&mut self, method: u64) {
+    /// `jl_method_table_disable`: the method isn't seen from the next world on, and one that it had replaced is back. False if it wasn't
+    /// seen in this one.
+    pub fn remove_method(&mut self, method: u64) -> R<bool> {
+        if !self.untable_method(method, self.world)? {
+            return Ok(false);
+        }
+        self.world += 1;
         let world = self.world;
         let mut i = 0;
         while i < self.calls.entries.len() {
@@ -225,9 +240,18 @@ impl K {
             }
             i += 1;
         }
+        let old = self.method_under(method, world)?;
+        if old != 0 {
+            if let Some(e) = self.entry(old, world, u64::MAX) {
+                self.put_entry(e);
+            }
+        }
         self.calls.since = world;
         self.calls.memo.clear();
         self.calls.memo_calls.clear();
+        // whatever was remembered of calls that it took has to be asked anew, as after a new method
+        self.method_added(method);
+        Ok(true)
     }
 
     /// The names under which a value of a lookup type can be asked for: its type's and its supertypes'. `None` for a type of which

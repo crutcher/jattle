@@ -8,7 +8,7 @@
 
 use crate::decode::{CONST, Op, Opd, Other, REG, SLOT};
 use crate::intrinsics::Prim;
-use crate::kernel::K;
+use crate::kernel::{K, R};
 use crate::mem::Val;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -84,6 +84,49 @@ impl K {
             steps += 1;
         }
         found
+    }
+
+    /// Whether rc1 fuses the product and the sum at every level of optimization, for the statement that is running. Code in rc1's
+    /// image was compiled at a high one. What it compiles while the program runs is fused at `-O2`; at `-O1` LLVM's quick
+    /// instruction selection has no fused operation, and only a function without any branch is sure to be left to the other one.
+    pub fn is_always_fused(&mut self) -> R<bool> {
+        let mut at = self.run.frames.len();
+        let mut straight = true;
+        loop {
+            self.run.furthest.set(self.run.furthest.get().min(at as u32));
+            let frame = if at == self.run.frames.len() { self.run.cur } else { self.run.frames[at] };
+            let c = self.run.code.codes[frame.code as usize];
+            straight = straight && self.is_straight(frame.code, c.start + c.len - 1);
+            if c.method == 0 || at == 0 {
+                return Ok(straight);
+            }
+            let (native, inlineable) = self.compiled_frame(frame.base as usize, frame.code)?;
+            let called_by_value = self.run.code.codes[self.run.frames[at - 1].code as usize].interpreted;
+            if !inlineable || called_by_value || self.inlining(frame.code) == NOINLINE {
+                return Ok(native || straight);
+            }
+            at -= 1;
+        }
+    }
+
+    /// `compiled_instance` for a frame that is running.
+    fn compiled_frame(&mut self, base: usize, code: u32) -> R<(bool, bool)> {
+        let c = self.run.code.codes[code as usize];
+        let mut types = Vec::new();
+        let mut i = 0;
+        while i < c.nargs as usize {
+            let v = self.run.regs[base + i];
+            if c.isva && i + 1 == c.nargs as usize && self.is_tuple_type(v.t) {
+                types.extend(self.svec_items(self.type_params(v.t)));
+            } else if v.t == self.known.datatype || v.t == self.known.unionall || v.t == self.known.union_ {
+                types.push(self.type_egal(v.w)?);
+            } else {
+                types.push(v.t);
+            }
+            i += 1;
+        }
+        let t = self.tuple_type(&types)?;
+        self.compiled_instance(c.method, t)
     }
 
     pub fn inlining(&self, code: u32) -> u64 {

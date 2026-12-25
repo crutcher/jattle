@@ -1,20 +1,30 @@
 //! `IdSet`'s table (idset.c and smallintset.c at v1.14.0-rc1): keys in the order they came, and an index of small integers by object id.
+//! The method table's own tables have the same index (src/dispatch/typemap.rt).
 
 use crate::kernel::{K, R};
 use crate::mem::Val;
 
+/// Where the keys of an index are: in slots `first`, `first + step`, and so on of a memory.
+#[derive(Clone, Copy)]
+pub struct Keys {
+    pub memory: u64,
+    pub first: u64,
+    pub step: u64,
+}
+
 impl K {
-    fn idset_hash(&mut self, keys: u64, i: u64) -> R<u64> {
-        let k = if i < self.mem.ld(keys) { self.memory_word(keys, i) } else { 0 };
+    fn idset_hash(&mut self, keys: Keys, i: u64) -> R<u64> {
+        let i = keys.first + keys.step * i;
+        let k = if i < self.mem.ld(keys.memory) { self.memory_word(keys.memory, i) } else { 0 };
         if k == 0 { Ok(0) } else { let v = self.unbox(k); self.object_id(v) }
     }
 
-    fn index_width(&self, a: u64) -> u64 {
+    pub fn index_width(&self, a: u64) -> u64 {
         self.memory_layout(a).size
     }
 
     /// `jl_intref`
-    fn index_at(&self, a: u64, width: u64, i: u64) -> u64 {
+    pub fn index_at(&self, a: u64, width: u64, i: u64) -> u64 {
         let v = self.mem.ldn(self.mem.ld(a + 8) + width * i, width);
         if v == (1u64 << (8 * width)) - 1 { 0 } else { v }
     }
@@ -44,7 +54,7 @@ impl K {
         }
     }
 
-    fn index_rehash(&mut self, a: u64, keys: u64, size: u64, most: u64) -> R<u64> {
+    fn index_rehash(&mut self, a: u64, keys: Keys, size: u64, most: u64) -> R<u64> {
         let old = self.mem.ld(a);
         let width = self.index_width(a);
         let mut most = most;
@@ -76,7 +86,7 @@ impl K {
         }
     }
 
-    fn new_index(&mut self, one: u64, size: u64) -> R<u64> {
+    pub fn new_index(&mut self, one: u64, size: u64) -> R<u64> {
         let kind = self.sym("not_atomic");
         let cpu = self.cpu_space()?;
         let t = self.apply_type(self.known.genericmemory, &[kind, one, cpu])?;
@@ -85,7 +95,7 @@ impl K {
     }
 
     /// `jl_smallintset_insert`
-    fn index_add(&mut self, a: u64, keys: u64, i: u64) -> R<u64> {
+    pub fn index_add(&mut self, a: u64, keys: Keys, i: u64) -> R<u64> {
         let mut a = a;
         if i + 1 >= (1u64 << (8 * self.index_width(a))) - 1 {
             let n = self.mem.ld(a);
@@ -119,10 +129,20 @@ impl K {
     /// `jl_idset_put_key`: the keys with one more; `max` and `new` are where the program wants the new end and the key's place.
     pub fn idset_put_key(&mut self, keys: u64, key: Val, max: u64, new: u64) -> R<u64> {
         let key = self.boxed(key);
+        let end = self.mem.ld(max);
+        let (keys, end, place) = self.put_key(keys, key, end)?;
+        self.mem.st(new, place);
+        self.mem.st(max, end);
+        Ok(keys)
+    }
+
+    /// The same for a key that is an object: `end` is the slot after the last key. The answer is the keys, their new end, and the new
+    /// key's place, or minus that and one if the others moved.
+    pub fn put_key(&mut self, keys: u64, key: u64, end: u64) -> R<(u64, u64, u64)> {
         let mut keys = keys;
         let n = self.mem.ld(keys);
-        let mut i = self.mem.ld(max);
-        self.mem.st(new, i);
+        let mut i = end;
+        let mut new = i;
         if i == n {
             // idset_compact
             let data = self.mem.ld(keys + 8);
@@ -141,7 +161,7 @@ impl K {
             }
             i = to;
             if moved {
-                self.mem.st(new, 0u64.wrapping_sub(to).wrapping_sub(1));
+                new = 0u64.wrapping_sub(to).wrapping_sub(1);
             }
             if i >= n / 3 * 2 {
                 let size = if n < 4 { 4 } else { (n * 3) >> 1 };
@@ -158,14 +178,14 @@ impl K {
         }
         let data = self.mem.ld(keys + 8);
         self.mem.st(data + 8 * i, key);
-        self.mem.st(max, i + 1);
-        Ok(keys)
+        Ok((keys, i + 1, new))
     }
 
     /// `jl_idset_put_idx`: below zero, all of the first `-i` keys anew.
     pub fn idset_put_idx(&mut self, keys: u64, index: u64, i: i64) -> R<u64> {
+        let at = Keys { memory: keys, first: 0, step: 1 };
         if i >= 0 {
-            return self.index_add(index, keys, i as u64);
+            return self.index_add(index, at, i as u64);
         }
         let mut a = index;
         let width = self.index_width(a);
@@ -179,7 +199,7 @@ impl K {
         let mut j = 0;
         while j < n {
             if j < self.mem.ld(keys) && self.memory_word(keys, j) != 0 {
-                a = self.index_add(a, keys, j)?;
+                a = self.index_add(a, at, j)?;
             }
             j += 1;
         }

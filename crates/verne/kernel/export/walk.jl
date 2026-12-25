@@ -263,10 +263,10 @@ fill_code!(p, at, x, T) = (put_bytes!(at, p, Int(layout(T).size)); fill_fields!(
 
 # Fields that aren't carried over: caches, inferred and compiled code, back edges.
 const SKIP = Dict{Any,Vector{Symbol}}(
-    Method => [:specializations, :speckeyset, :unspecialized, :invokes, :roots, :root_blocks, :interferences],
+    Method => [:specializations, :speckeyset, :unspecialized, :invokes, :roots, :root_blocks],
     Core.Binding => [:backedges],
     Core.TypeName => [:cache, :linearcache, :partial],
-    table_type => [:defs, :cache, :backedges, :contributors],
+    table_type => [:cache, :backedges, :contributors],
     WeakRef => [:value],
 )
 
@@ -309,9 +309,59 @@ function drain()
         x = object(p); T = typeof(x)
         CURRENT[] = x
         if x isa Method; fill_method!(p, at, x)
+        elseif x === defs; fill_root!(p, at)
         elseif x isa Core.TypeName; fill_struct!(p, at, x, T)
         elseif haskey(SKIP, T); fill_skipping!(p, at, T, SKIP[T])
         else fill!(p, at) end
+    end
+end
+
+# The method table goes along as it is, a tree of `TypeMapLevel`s and lists of `TypeMapEntry`s (src/dispatch/typemap.rt says how it
+# works), but for what the exporter's own functions have in it. Those are found under keys of their own at the root: pairs of
+# its tables, which are left out.
+const defs = Core.methodtable.defs::Core.TypeMapLevel
+const left_out_entries = Ref(0)
+function entries(x, found::Vector{Any} = Any[])
+    if x isa Core.TypeMapEntry
+        while x !== nothing; push!(found, x); x = x.next; end
+    elseif x isa Core.TypeMapLevel
+        for i in 1:fieldcount(Core.TypeMapLevel); entries(getfield(x, i), found); end
+    elseif x isa Memory{Any}
+        for i in 3:2:length(x); isassigned(x, i) && entries(x[i], found); end
+    end
+    found
+end
+is_own(e) = (e.func::Method).module === @__MODULE__()
+function without_own(table::Memory{Any})
+    any(is_own, entries(table)) || return table
+    kept = Memory{Any}(undef, length(table)); n = 0
+    for i in 2:2:length(table)
+        isassigned(table, i) || break
+        own = count(is_own, entries(table[i+1]))
+        left_out_entries[] += own
+        if own == 0
+            kept[2n+2] = table[i]; kept[2n+3] = table[i+1]; n += 1
+        elseif own != length(entries(table[i+1]))
+            error("a method of the exporter's own is filed with others")
+        end
+    end
+    # the index: for each key 1 + its pair's number, at the first free place from the one that its object id names (smallintset.c)
+    old = table[1]; index = Base.fill!(similar(old), 0)
+    most = length(index) <= 1024 ? 16 : length(index) >> 6
+    for p in 0:n-1
+        at = objectid(kept[2p+2]) & (length(index) - 1); far = 0
+        while index[at+1] != 0; at = (at + 1) & (length(index) - 1); far += 1; end
+        far <= most || error("a key too far from its place in an index")
+        index[at+1] = p + 1
+    end
+    kept[1] = index
+    kept
+end
+function fill_root!(p::UInt64, at::UInt64)
+    for i in 1:fieldcount(Core.TypeMapLevel)
+        x = getfield(defs, i)
+        if x isa Memory{Any}; x = without_own(x); push!(keep, x) end
+        put!(at, i - 1, visit(address(x)))
     end
 end
 
@@ -446,7 +496,12 @@ function inference_cache()
         gone = isdefined(ci, :rettype_const) && const_ == 0
         put!(at, 0, gone ? UInt64(0) : visit(address(mi.def))); put!(at, 1, see(mi.specTypes)); put!(at, 2, see(mi.sparam_vals))
         put!(at, 3, see(ci.rettype)); put!(at, 4, see(ci.exctype)); put!(at, 5, const_); put!(at, 6, UInt64(ci.min_world))
-        put!(at, 7, UInt64(ci.ipo_purity_bits) | UInt64(ccall(:jl_invoke_api, Cint, (Any,), ci) == 2) << 32)
+        # the effects; whether it is a constant to call, whether the image has machine code for it, whether it is short enough to inline
+        api = ccall(:jl_invoke_api, Cint, (Any,), ci)
+        code = isdefined(ci, :inferred) ? ci.inferred : nothing
+        cost = code isa UInt8 ? ccall(:jl_decode_inlining_cost, UInt16, (UInt8,), code) :
+               code isa Union{String,Core.CodeInfo} ? ccall(:jl_ir_inlining_cost, UInt16, (Any,), code) : typemax(UInt16)
+        put!(at, 7, UInt64(ci.ipo_purity_bits) | UInt64(api == 2) << 32 | UInt64(api in (-1, 1, 3)) << 33 | UInt64(cost != typemax(UInt16)) << 34)
         put!(at, 8, UInt64(ccall(:jl_type_hash, UInt, (Any,), mi.specTypes)))
         edges = UInt64[]
         used(@nospecialize e) = (e isa Core.CodeInstance && (e = e.def); e isa Core.MethodInstance && haskey(number, e) && push!(edges, UInt64(8number[e] + 1)))
@@ -523,6 +578,7 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     end
     println(stderr, length(place), " objects, ", 8length(words) >> 20, " MB, ", length(table), " methods in the table, ",
             length(methods_seen), " in the image")
+    println(stderr, "the method table: ", length(entries(defs)) - left_out_entries[], " entries, and ", left_out_entries[], " of the exporter's own left out")
     println(stderr, "not carried over: ", sort!(collect(dropped); by = last, rev = true))
     for (T, (n, w)) in first(sort!(collect(count_by_type); by = p -> -p[2][2]), 25)
         println(stderr, lpad(n, 9), lpad(8w >> 10, 9), " KB  ", T)
