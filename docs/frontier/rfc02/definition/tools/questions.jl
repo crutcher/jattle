@@ -173,8 +173,63 @@ function counted()
     chance(0.6) && push!(members, draw(Any[Vararg{T,N}, Vararg{T,N}, Vararg{Int64,N}, Vararg{T}, Vararg{Int64}, Vararg{Any,N}, Vararg{T,2}, Vararg{NTuple{N,T}}]))
     UnionAll(T, UnionAll(N, Tuple{members...}))
 end
-const MAKERS = Dict("two tuples with variables" => braided, "two tuples with types inside types" => nested, "two tuples with counts" => counted)
-"One of the three, or the one that ONLY asks for."
+
+const PLAIN = Any[Int64, Int64, Nothing, Bool, Symbol, Integer, Real, Any, Vector, Array{Int64}, Function]
+"A type grown at random over these variables. `nothing` if Julia refuses it."
+function grown(vars, depth)
+    more() = grown(vars, depth - 1)
+    k = depth == 0 ? rand(RNG, 1:2) : rand(RNG, 1:14)
+    k == 1 && return draw(vars)
+    k == 2 && return draw(PLAIN)
+    k == 3 && return Vector{more()}
+    k == 4 && return AbstractVector{more()}
+    k == 5 && return Array{more(),draw(Any[1, 2])}
+    k == 6 && return Tuple{more()}
+    k == 7 && return Tuple{more(),more()}
+    k == 8 && return Tuple{more(),Vararg{more()}}
+    k <= 10 && return Union{more(),more()}
+    k == 11 && return Ref{more()}
+    k == 12 && return Pair{more(),more()}
+    k == 13 && return Type{more()}
+    P = chance(0.7) ? TypeVar(:P, more()) : TypeVar(:P, more(), Any)
+    UnionAll(P, draw(Any[X -> Vector{X}, X -> Type{X}, X -> Ref{X}, X -> Pair{X,X}, X -> Tuple{X}, X -> Tuple{X,X}])(P))
+end
+function scattered(vars, depth)
+    members = Any[grown(vars, draw(0:depth)) for _ in 1:draw(Any[1, 2, 2])]
+    chance(0.2) && push!(members, Vararg{grown(vars, draw(0:1))})
+    Tuple{members...}
+end
+two_variables(depth) = (T = TypeVar(:T, chance(0.5) ? Any : grown(Any[Int64, Any], depth)); (T, TypeVar(:S, chance(0.5) ? Any : grown(Any[T], depth))))
+"The type with some of its parts replaced by a variable, by a larger type or by a union."
+function loosened(@nospecialize(t), vars)
+    t isa Type || return t
+    chance(0.12) && return draw(vars)
+    chance(0.08) && return Union{loosened(t, vars),grown(vars, 0)}
+    t isa Union && return Union{loosened(t.a, vars),loosened(t.b, vars)}
+    t isa DataType && !isempty(t.parameters) && !(t <: Type) || return t
+    u = t.name.wrapper{Any[loosened(p, vars) for p in t.parameters]...}
+    chance(0.1) && u isa DataType && t.name !== Tuple.name ? supertype(u) : u
+end
+"Two types that Julia accepts, the second often made from the first."
+function grown_pair()
+    for _ in 1:100
+        pair = try
+            T, S = two_variables(1); a = scattered(Any[T, S, T, S], 2)
+            U, V = two_variables(1)
+            b = chance(0.25) ? scattered(Any[U, V, U, V], 2) : (l = loosened(Base.rename_unionall(UnionAll(S, a)).body, Any[U, V, U, V]); l isa DataType ? l : continue)
+            UnionAll(T, UnionAll(S, a)), UnionAll(U, UnionAll(V, b))
+        catch e
+            e isa InterruptException && rethrow(); nothing
+        end
+        pair === nothing && continue
+        any(Base.has_free_typevars, pair) && continue
+        return pair
+    end
+    nothing
+end
+grown_one() = (p = grown_pair(); p === nothing ? Tuple{Any} : draw(collect(p)))
+const MAKERS = Dict("two tuples with variables" => braided, "two tuples with types inside types" => nested, "two tuples with counts" => counted, "two tuples grown at random" => grown_one)
+"One of these, or the one that ONLY asks for."
 some_tuple() = get(() -> draw(collect(values(MAKERS))), MAKERS, ONLY)()
 
 const KINDS = Any[DataType, UnionAll, Union, Core.TypeofBottom, Core.TypeEq, Core.TypeEgal]
@@ -192,6 +247,7 @@ const PAIRS = [
     "a form with its variables filled in, and the form" => () -> (T = formed(small(), small()); (filled(T), T)),
     "two tuples with variables" => () -> (A = braided(); (A, chance(0.2) ? filled(A) : braided())),
     "two tuples with types inside types" => () -> (nested(), nested()),
+    "two tuples grown at random" => grown_pair,
     "two tuples with counts" => () -> (A = counted(); (A, chance(0.2) ? filled(A) : counted())),
     "the type of one type, and kinds of types" => () -> (A = draw(PIECES); (Type{chance(0.5) ? A : formed(A, small())}, Union{draw(KINDS),draw(KINDS)})),
 ]
@@ -254,7 +310,7 @@ function specific(n)
             s, draw(sigs)
         else
             make = get(() -> draw(collect(values(MAKERS))), MAKERS, ONLY)
-            make(), make()
+            make === grown_one ? something(grown_pair(), (Tuple{Any}, Tuple{Any})) : (make(), make())
         end
         names = Set((string(a), string(b)))
         (length(names) == 1 || names in asked || typeintersect(a, b) === Union{}) && continue
