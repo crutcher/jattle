@@ -26,6 +26,8 @@ from Prim.Native.Nat use ◌^◌
 use Rattle.base.specs.Print as p
 -- Julia's `repr` of a string and of a character (#744), as `syntax`'s error messages already write them.
 from Rattle.syntax.specs.Validate use repr_invalid, repr_char
+use Rattle.eval.specs.Text as tx
+from Rattle.lexer.specs.Widths use char_count
 
 -- ---- The builtins, one table (#350)
 --
@@ -107,6 +109,9 @@ table =
   entry (bytes "^") 49 false false 2 (some 2) ∷
   entry (bytes "string") 50 false false 0 none ∷
   entry (bytes "repr") 51 false false 1 (some 1) ∷
+  entry (bytes "ncodeunits") 52 false false 1 (some 1) ∷
+  entry (bytes "thisind") 53 false false 2 (some 2) ∷
+  entry (bytes "nextind") 54 false false 2 (some 3) ∷
   entry (bytes "add_float") 100 false false 2 (some 2) ∷
   entry (bytes "sub_float") 101 false false 2 (some 2) ∷
   entry (bytes "mul_float") 102 false false 2 (some 2) ∷
@@ -156,7 +161,7 @@ op_of n = lookup n table
 
 -- How many operations have a function value: the intrinsics after them (100 to 121) have none here.
 abbrev pub OPS : ℕ
-OPS = 51
+OPS = 54
 
 -- Each operation's name as Julia prints its function, from operation 1.
 abbrev pub fn_names : List (List ℕ)
@@ -212,6 +217,9 @@ fn_names =
   bytes "^" ∷
   bytes "string" ∷
   bytes "repr" ∷
+  bytes "ncodeunits" ∷
+  bytes "thisind" ∷
+  bytes "nextind" ∷
   []
 
 abbrev pub canon : ℕ → List ℕ
@@ -275,7 +283,8 @@ builtin_of v = cond (eqb (value_op v) 0) none (some (canon (value_op v)))
 -- (`== != < <= > >= === !==`), 23 is `!`, 24 `~`, 25 `println`, 26 `print`, 27 `/`, and 28 to 30 convert
 -- (`Float64`, `Int64`, `Bool`); 31 is `tuple` (as `Core.tuple`), 32 `length`, 33 `getindex`, 34 `getfield`
 -- (as `Core.getfield`) and 35 `indexed_iterate`, which destructuring calls (#378); 36 is `:`, 37 `first`,
--- 38 `last` and 39 `iterate` (#338). 49 is `^` (#940), 50 `string` and 51 `repr` (#744).
+-- 38 `last` and 39 `iterate` (#338). 49 is `^` (#940), 50 `string`, 51 `repr`, 52 `ncodeunits`, 53 `thisind` and
+-- 54 `nextind` (#744).
 
 -- A number as an Int64 word: a `Bool` is 0 or 1, as Julia promotes it.
 abbrev pub as_int : Value → Option ℕ
@@ -997,6 +1006,54 @@ repr_of name (v ∷ []) = cond (has_ref v) (thrown unsupported) (ok (str (show_e
 repr_of name (v ∷ w ∷ []) = thrown unsupported
 repr_of name other = thrown (method_error name [])
 
+-- ---- A string by its bytes (#744)
+
+-- The calls that read a string by its bytes, as `base/strings/string.jl` does (`Text`): `length` (32, its
+-- characters, as `iterate` splits them: lexer's `char_count`), `ncodeunits` (52), `getindex` (33),
+-- `iterate` (39, which a `for` loop calls), `lastindex` (40), `firstindex` (41), `thisind` (53) and
+-- `nextind` (54) of a `String` and an `Int64` index; `length` and `ncodeunits` of a `Char`.
+-- The operation is tested first, so that another's call computes without its arguments.
+abbrev pub text_args : ℕ → List Value → Bool
+text_args o (str b ∷ []) = eqb o 32 || eqb o 39 || eqb o 40 || eqb o 41 || eqb o 52
+text_args o (chr c ∷ []) = eqb o 32 || eqb o 52
+text_args o (str b ∷ int k ∷ []) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54
+text_args o other = false
+
+abbrev pub text_shape : ℕ → List Value → Bool
+text_shape o vs = (eqb o 32 || eqb o 33 || eqb o 39 || eqb o 40 || eqb o 41 || (leb 52 o && leb o 54)) && text_args o vs
+
+-- Index `k` out of bounds: `BoundsError(s, k)`.
+abbrev pub str_bounds : List ℕ → ℕ → Outcome
+str_bounds b k = thrown (bounds_error (str b) (int k ∷ []))
+
+-- `s[k]`: the character there; at a continuation byte that a lead owns, Julia's `StringIndexError`, not
+-- supported yet.
+abbrev pub str_index : List ℕ → ℕ → Outcome
+str_index b k = cond (tx.inbounds b k)
+  (elim (tx.getindex_in b k) [ | some u ↦ ok (chr u) | none ↦ thrown unsupported ]) (str_bounds b k)
+
+-- `iterate(s, k)`: the character at `k` and the next index, or `nothing` past the end.
+abbrev pub str_iterate : List ℕ → ℕ → Outcome
+str_iterate b k = cond (tx.inbounds b k)
+  (ok (tuple (of_list (chr (tx.iterate_in b k).0 ∷ int (tx.iterate_in b k).1 ∷ [])))) (ok nothing)
+
+-- `thisind(s, k)`: 0 and `ncodeunits(s) + 1` are their own.
+abbrev pub str_thisind : List ℕ → ℕ → Outcome
+str_thisind b k = cond (eqb k 0) (ok (int 0)) (cond (eqb k (length b + 1)) (ok (int k))
+  (cond (tx.inbounds b k) (ok (int (tx.thisind_in b k))) (str_bounds b k)))
+
+-- `nextind(s, k)`: 1 after 0.
+abbrev pub str_nextind : List ℕ → ℕ → Outcome
+str_nextind b k = cond (eqb k 0) (ok (int 1)) (cond (tx.inbounds b k) (ok (int (tx.nextind_in b k))) (str_bounds b k))
+
+abbrev pub text_call : ℕ → List Value → Outcome
+text_call o (str b ∷ []) = cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
+  (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))
+text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (ok (int (length (p.char_bytes c))))
+text_call o (str b ∷ int k ∷ []) = cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
+  (cond (eqb o 53) (str_thisind b k) (str_nextind b k)))
+text_call o other = thrown unsupported
+
 -- A call of a builtin: its outcome.
 unfoldable pub call : List ℕ → List Value → Outcome
 call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
@@ -1004,6 +1061,8 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 50) (string_of vs)
   (cond (eqb (op_of name) 51) (repr_of name vs)
   (cond (concat_call (op_of name) vs) (ok (str (print_all vs)))
+  (cond (text_shape (op_of name) vs) (text_call (op_of name) vs)
+  (cond (leb 52 (op_of name) && leb (op_of name) 54) (thrown unsupported)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
   (cond (eqb (op_of name) 32) (length_of name vs)
   (cond (eqb (op_of name) 33) (index_of name vs)
@@ -1016,7 +1075,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 40) (index_end false name vs)
   (cond (eqb (op_of name) 41) (index_end true name vs)
   (cond (leb 100 (op_of name)) (intrinsic (op_of name) vs)
-  (apply (op_of name) name vs)))))))))))))))))
+  (apply (op_of name) name vs)))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
@@ -1038,7 +1097,7 @@ text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26
 -- A call of another operation on a string or a character (#744): not supported yet, where Julia has
 -- methods (`'a' + 1`, `"a" * "b"`, `length`, indexing) that the operations here would answer wrongly.
 abbrev pub text_refusing : List ℕ → List Value → Bool
-text_refusing name vs = not (text_op (op_of name) || concat_call (op_of name) vs) && texts_in vs
+text_refusing name vs = not (text_op (op_of name) || concat_call (op_of name) vs || text_shape (op_of name) vs) && texts_in vs
 
 -- What a call refuses before running (#740, #744).
 abbrev pub refusing : List ℕ → List Value → Bool
